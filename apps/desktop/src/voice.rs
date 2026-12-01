@@ -414,6 +414,8 @@ pub struct Voice {
 	live: Option<Live>,
 	retiring: Option<mpsc::Receiver<()>>,
 	soundboard: crate::soundboard::Soundboard,
+	/// Soundboard effects received while audio handshake is still opening (max 8, 3 s lifetime).
+	early_effects: Vec<EarlyEffect>,
 	device_scan: Option<mpsc::Receiver<Result<discord_voice::audio::DeviceList, &'static str>>>,
 	camera_scan: Option<mpsc::Receiver<Result<discord_voice::camera::DeviceList, &'static str>>>,
 	/// Remote camera textures behind `ui.voice_remote_video`, by user.
@@ -425,6 +427,14 @@ pub struct Voice {
 	/// app should confirm that socket before the rejoin depends on it.
 	pub gateway_check: bool,
 }
+struct EarlyEffect {
+	generation: u64,
+	channel: Id,
+	user: Id,
+	sound: Id,
+	volume: f32,
+	received: Instant,
+}
 impl Voice {
 	#[allow(clippy::field_reassign_with_default)] // Voice owns Drop-managed workers.
 	pub fn for_adapter(adapter: model::VideoAdapter) -> Self {
@@ -435,6 +445,7 @@ impl Voice {
 
 	pub fn stop(&mut self) {
 		self.soundboard.clear();
+		self.early_effects.clear();
 		self.video_capabilities.cancel();
 		self.camera_test = None;
 		self.stop_mic_preview();
@@ -546,7 +557,8 @@ impl Voice {
 		Ok(())
 	}
 	/// Play a soundboard clip into the connected call's local playback. The sender hears its
-	/// own sound once the service accepted it; other participants' sounds arrive as effects.
+	/// own sound once accepted (or when server-dispatched as an entrance effect without a
+	/// duplicate local send); early join effects are buffered until audio opens.
 	pub fn soundboard(
 		&mut self,
 		runtime: &Runtime,
@@ -555,23 +567,55 @@ impl Voice {
 		context: &egui::Context,
 		event: &client_core::soundboard::Event,
 	) {
-		use client_core::soundboard::Event as E;
+		use client_core::soundboard::{Event as E, MAX_PLAYBACK_LATENESS};
+		if state.demo {
+			return;
+		}
+		if self.live.is_none() {
+			if let E::Effect {
+				channel,
+				user,
+				sound: Some(sound),
+				volume,
+				..
+			} = event && let Some(pending) = &self.pending
+				&& pending.generation == state.generation
+				&& pending.channel == *channel
+			{
+				let now = Instant::now();
+				self.early_effects.retain(|entry| {
+					now.saturating_duration_since(entry.received) <= MAX_PLAYBACK_LATENESS
+				});
+				if self.early_effects.len() >= 8 {
+					self.early_effects.remove(0);
+				}
+				self.early_effects.push(EarlyEffect {
+					generation: state.generation,
+					channel: *channel,
+					user: *user,
+					sound: *sound,
+					volume: *volume,
+					received: now,
+				});
+			}
+			return;
+		}
 		let Some(live) = &self.live else {
 			return;
 		};
-		if state.demo
-			|| live.generation != state.generation
-			|| !state.soundboard_playback_current(event)
-		{
+		if live.generation != state.generation || !state.soundboard_playback_current(event) {
 			return;
 		}
 		let (channel, user, sound, volume) = match event {
 			E::Effect {
 				channel,
 				user,
-				sound,
+				sound: Some(sound),
 				volume,
-			} if *user != live.user => (*channel, *user, *sound, *volume),
+				..
+			} if *user != live.user || !state.is_recent_local_soundboard_send(*channel, *sound) => {
+				(*channel, *user, *sound, *volume)
+			}
 			E::Sent {
 				channel,
 				sound,
@@ -1154,7 +1198,36 @@ impl Voice {
 			if deafened {
 				live.effects.clear();
 				self.soundboard.discard_waiting();
+				self.early_effects.clear();
 			} else {
+				if matches!(call.phase, Phase::Connected | Phase::Waiting)
+					&& call.reconnecting.is_none()
+					&& !self.early_effects.is_empty()
+				{
+					let now = Instant::now();
+					for entry in self.early_effects.drain(..) {
+						if entry.generation == state.generation
+							&& entry.channel == live.channel
+							&& now.saturating_duration_since(entry.received)
+								<= client_core::soundboard::MAX_PLAYBACK_LATENESS
+							&& (entry.user == me || state.user_blocked(entry.user) != Some(true))
+							&& (entry.user != me
+								|| !state
+									.is_recent_local_soundboard_send(entry.channel, entry.sound))
+						{
+							let gain = soundboard_gain(state, ui, me, entry.user);
+							self.soundboard.play(
+								runtime,
+								ctx,
+								&live.effects,
+								entry.sound,
+								entry.user,
+								entry.volume,
+								gain,
+							);
+						}
+					}
+				}
 				live.effects
 					.retune(|source| soundboard_gain(state, ui, me, Id(source)));
 				self.soundboard

@@ -163,6 +163,171 @@ pub fn report_demo(request: client_core::reporting::Request) -> client_core::Eve
 		result: Ok(result),
 	})
 }
+
+/// Synthetic offline Server Discovery catalog; never contacts Discord or joins a real server.
+pub fn discovery_demo(request: client_core::discovery::Request) -> client_core::Event {
+	use client_core::discovery::{Event as E, Request as R};
+	use model::discovery::{Category, DiscoverGuild, DiscoveryPage};
+	let categories = vec![
+		Category {
+			id: 1,
+			name: "Gaming".into(),
+			is_primary: true,
+		},
+		Category {
+			id: 2,
+			name: "Music".into(),
+			is_primary: true,
+		},
+		Category {
+			id: 3,
+			name: "Education".into(),
+			is_primary: true,
+		},
+		Category {
+			id: 5,
+			name: "Science & Tech".into(),
+			is_primary: true,
+		},
+		Category {
+			id: 14,
+			name: "Entertainment".into(),
+			is_primary: true,
+		},
+	];
+	let catalog = vec![
+		DiscoverGuild {
+			id: model::Id(88001),
+			name: "Rust & Systems".into(),
+			description: Some(
+				"Native Rust apps, graphics, audio, and low-level systems engineering.".into(),
+			),
+			icon: None,
+			splash: None,
+			banner: None,
+			member_count: 14820,
+			online_count: 2340,
+			vanity_url_code: Some("rust-systems".into()),
+			primary_category_id: Some(5),
+			keywords: vec!["rust".into(), "native".into(), "systems".into()],
+			verified: true,
+			partnered: false,
+		},
+		DiscoverGuild {
+			id: model::Id(88002),
+			name: "Indie Synth Workshop".into(),
+			description: Some(
+				"Synthesizers, DSP experiments, sound design, and weekend jam sessions.".into(),
+			),
+			icon: None,
+			splash: None,
+			banner: None,
+			member_count: 6410,
+			online_count: 890,
+			vanity_url_code: Some("synth-workshop".into()),
+			primary_category_id: Some(2),
+			keywords: vec!["music".into(), "audio".into(), "dsp".into()],
+			verified: false,
+			partnered: true,
+		},
+		DiscoverGuild {
+			id: model::Id(88003),
+			name: "Cozy Co-Op Night".into(),
+			description: Some(
+				"Friendly multiplayer sessions, strategy tournaments, and community game nights."
+					.into(),
+			),
+			icon: None,
+			splash: None,
+			banner: None,
+			member_count: 21500,
+			online_count: 4120,
+			vanity_url_code: None,
+			primary_category_id: Some(1),
+			keywords: vec!["gaming".into(), "coop".into(), "indie".into()],
+			verified: false,
+			partnered: true,
+		},
+		DiscoverGuild {
+			id: model::Id(88004),
+			name: "Open Learning Collective".into(),
+			description: Some(
+				"Study rooms, math & computer science Q&A, and project critiques.".into(),
+			),
+			icon: None,
+			splash: None,
+			banner: None,
+			member_count: 9320,
+			online_count: 1180,
+			vanity_url_code: Some("open-learning".into()),
+			primary_category_id: Some(3),
+			keywords: vec!["study".into(), "cs".into(), "math".into()],
+			verified: true,
+			partnered: false,
+		},
+	];
+	client_core::Event::Discovery(match request {
+		R::Categories { request } => E::Categories {
+			request,
+			result: Ok(categories),
+		},
+		R::Guilds {
+			request,
+			category,
+			query,
+			offset,
+			limit,
+		} => {
+			let needle = query.to_lowercase();
+			let filtered: Vec<_> = catalog
+				.into_iter()
+				.filter(|g| category.is_none_or(|c| g.primary_category_id == Some(c)))
+				.filter(|g| {
+					needle.is_empty()
+						|| g.name.to_lowercase().contains(&needle)
+						|| g.description
+							.as_deref()
+							.is_some_and(|d| d.to_lowercase().contains(&needle))
+						|| g.keywords
+							.iter()
+							.any(|k| k.to_lowercase().contains(&needle))
+				})
+				.collect();
+			let total = filtered.len() as u32;
+			let guilds = filtered
+				.into_iter()
+				.skip(offset as usize)
+				.take(limit as usize)
+				.collect();
+			E::Guilds {
+				request,
+				category,
+				query,
+				offset,
+				result: Ok(DiscoveryPage {
+					guilds,
+					total,
+					offset,
+					limit,
+				}),
+			}
+		}
+		R::Preview { request, guild } => E::Preview {
+			request,
+			guild,
+			result: catalog
+				.into_iter()
+				.find(|g| g.id == guild)
+				.map(Box::new)
+				.ok_or(client_core::auth::Failure::Protocol),
+		},
+		R::Join { request, guild, .. } => E::Joined {
+			request,
+			guild,
+			result: Ok(guild),
+		},
+	})
+}
 mod message_links;
 pub use message_links::{load_message_link_page, message_links_demo_state};
 /// Synthetic Tenor-shaped results. Previews under `/synthetic/` are painted locally; no request.

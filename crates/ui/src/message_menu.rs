@@ -73,10 +73,10 @@ impl crate::MessagingUi {
 		self.timeline.menu.reminder_dialog(ctx, state);
 		if let Some(owner) = self.timeline.menu.report.take()
 			&& valid_owner(state, owner)
-			&& let Some(command) = state.open_report(model::reporting::Target {
-				channel: owner.channel,
-				message: owner.message,
-			}) {
+			&& let Some(command) = state.open_report(model::reporting::Target::message(
+				owner.channel,
+				owner.message,
+			)) {
 			commands.push(command);
 		}
 		self.report_dialog(ctx, state, commands);
@@ -91,7 +91,7 @@ impl crate::MessagingUi {
 		state: &mut client_core::State,
 		commands: &mut Vec<client_core::Command>,
 	) {
-		use model::reporting::{Button, Kind};
+		use model::reporting::{Button, Kind, Scope};
 		state.sync_reporting();
 		let Some(target) = state.reporting.target else {
 			return;
@@ -102,13 +102,29 @@ impl crate::MessagingUi {
 		let mut submit = false;
 		let mut original = false;
 		let node = state.report_node().cloned();
-		let preview = self
-			.timeline
-			.speech_text(state, target.message)
-			.map(|text| text.chars().take(240).collect::<String>());
+		let preview = state
+			.report_message_preview(target)
+			.and_then(|message| {
+				if !message.content.trim().is_empty() {
+					Some(message.content.chars().take(240).collect::<String>())
+				} else {
+					self.timeline
+						.speech_text(state, target.message)
+						.map(|text| text.chars().take(240).collect::<String>())
+				}
+			})
+			.or_else(|| {
+				self.timeline
+					.speech_text(state, target.message)
+					.map(|text| text.chars().take(240).collect::<String>())
+			});
+		let title_key = match target.scope {
+			Scope::Message => "menu-report-message",
+			Scope::FirstDm => "dm-requests-report-title",
+		};
 		let response = crate::dialog::Dialog::new(
 			"report-message",
-			crate::i18n::translate("menu-report-message"),
+			crate::i18n::translate(title_key),
 		)
 		.show(ctx, |dialog| {
 			dialog.content(|ui| {

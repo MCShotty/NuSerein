@@ -1412,6 +1412,19 @@ impl MessagingUi {
 					self.voice_chat_open = !self.voice_chat_open;
 					self.focus_switched_composer = self.voice_chat_open;
 				}
+				if selected_voice
+					&& let Some(voice_id) = state.selected
+					&& state.can_set_voice_channel_status(voice_id)
+					&& icons::button(
+						ui,
+						icons::Icon::Pencil,
+						32.0,
+						&i18n::translate("voice-status-set-action"),
+					)
+					.clicked()
+				{
+					self.open_voice_status_editor(state, voice_id);
+				}
 				if let Some(c) = channel
 					.as_ref()
 					.filter(|c| c.guild.is_none() && c.kind == 3)
@@ -1584,15 +1597,22 @@ impl MessagingUi {
 						|| language.text("direct-messages"),
 						|c| state.conversation_name(c).to_owned(),
 					);
-					let subtitle = channel
-						.as_ref()
-						.filter(|_| dm)
-						.and_then(|c| c.recipients.first())
-						.and_then(|user| {
-							let (_, custom, activities, _) =
-								profiles::presence(state, user.id, None);
-							profiles::subtitle(custom, activities)
-						});
+					let subtitle = if selected_voice {
+						channel
+							.as_ref()
+							.and_then(|c| state.voice_channel_status(c.id))
+							.map(ToOwned::to_owned)
+					} else {
+						channel
+							.as_ref()
+							.filter(|_| dm)
+							.and_then(|c| c.recipients.first())
+							.and_then(|user| {
+								let (_, custom, activities, _) =
+									profiles::presence(state, user.id, None);
+								profiles::subtitle(custom, activities)
+							})
+					};
 					let in_call = state.voice.active.as_ref().is_some_and(|call| {
 						Some(call.channel) == state.selected
 							&& matches!(

@@ -2,7 +2,7 @@
 use super::{
 	Channel, ChannelPatch, CustomEmoji, Guild, GuildPatch, Id, Member, MemberList, MemberPresence,
 	MemberSlot, Message, MessagePatch, Patch, PreparedStartup, Reply, Sticker, User, UserProfile,
-	application_commands, auth, captcha, channel_actions, community, custom_emoji_bytes,
+	application_commands, auth, captcha, channel_actions, community, custom_emoji_bytes, discovery,
 	group_actions, inbox, interactions, member_guide, member_search, mfa, notifications,
 	onboarding, owned_cosmetics, permissions, polls, presence, reactions, read_state,
 	reply_previews, reporting, search, server_actions, server_admin, server_profile,
@@ -23,6 +23,7 @@ pub enum Event {
 	CommunityFence(u64),
 	Polls(polls::Event),
 	Soundboard(soundboard::Event),
+	Discovery(discovery::Event),
 	StickerEntitlement {
 		user: Id,
 		premium_type: Patch<u8>,
@@ -139,6 +140,17 @@ pub enum Event {
 	},
 	InboxInvalidated,
 	Report(reporting::Event),
+	FirstDirectMessage {
+		channel: Id,
+		request: u64,
+		result: Result<Option<Box<Message>>, auth::Failure>,
+	},
+	VoiceStatusSet {
+		channel: Id,
+		status: String,
+		request: u64,
+		result: Result<(), auth::Failure>,
+	},
 	Gifs {
 		request: u64,
 		result: Result<model::GifPage, auth::Failure>,
@@ -543,6 +555,11 @@ impl Event {
 					result.as_ref().map_or(0, model::archives::Page::bytes)
 				}
 				Self::ThreadStarter { result, .. } => result.as_ref().map_or(0, Message::bytes),
+				Self::FirstDirectMessage { result, .. } => result
+					.as_ref()
+					.ok()
+					.and_then(|msg| msg.as_deref())
+					.map_or(0, Message::bytes),
 				Self::ForumSummaries { results, .. } => {
 					results.capacity()
 						* size_of::<(Id, Result<model::forum::Summary, auth::Failure>)>()
@@ -638,6 +655,7 @@ impl Event {
 				Self::GuildEmojis { emojis, .. } => custom_emoji_bytes(emojis),
 				Self::GuildStickers { stickers, .. } => sticker_bytes(stickers),
 				Self::Soundboard(event) => event.bytes(),
+				Self::Discovery(event) => event.bytes(),
 				Self::StickerPacks(result) => result.as_ref().map_or(0, stickers::pack_bytes),
 				Self::Sticker { result, .. } => result.as_ref().map_or(0, Sticker::heap_bytes),
 				Self::GuildChanged(patch) => [&patch.name, &patch.icon]
@@ -750,6 +768,13 @@ impl Event {
 				Self::Polls(polls::Event::Result { result, .. }) => {
 					result.as_ref().map_or(0, |message| message.bytes())
 				}
+				Self::Polls(polls::Event::Voters { result, .. }) => {
+					result.as_ref().map_or(0, |users| {
+						users.capacity() * size_of::<model::User>()
+							+ users.iter().map(model::User::heap_bytes).sum::<usize>()
+					})
+				}
+				Self::VoiceStatusSet { status, .. } => status.capacity(),
 				Self::Message(m) => m.bytes(),
 				Self::Patch(p) => {
 					let content = match &p.content {

@@ -229,16 +229,30 @@ impl MessagingUi {
 						.iter()
 						.any(|event| matches!(event, egui::Event::Ime(_)))
 			}) {
+			let text_focused = ui.ctx().egui_wants_keyboard_input();
 			let action = [
+				model::KeybindAction::NextChannel,
+				model::KeybindAction::PreviousChannel,
+				model::KeybindAction::NextServer,
+				model::KeybindAction::PreviousServer,
 				model::KeybindAction::NextUnreadConversation,
 				model::KeybindAction::PreviousUnreadConversation,
 				model::KeybindAction::JumpToUnread,
+				model::KeybindAction::MarkServerRead,
+				model::KeybindAction::TogglePins,
+				model::KeybindAction::ToggleMembers,
+				model::KeybindAction::ToggleInbox,
+				model::KeybindAction::OpenSettings,
 			]
 			.into_iter()
 			.find(|action| {
-				ui.input_mut(|input| {
-					crate::keybinds::pressed_exact(input, self.keybinds.chord(*action))
-				})
+				let chord = self.keybinds.chord(*action);
+				// Plain or shift-only shortcuts (like Shift+Escape) skip active text input.
+				let needs_free_focus = chord.modifiers
+					& (model::keybinds::PRIMARY | model::keybinds::ALT | model::keybinds::CTRL)
+					== 0;
+				(!text_focused || !needs_free_focus)
+					&& ui.input_mut(|input| crate::keybinds::pressed_exact(input, chord))
 			});
 			match action {
 				Some(model::KeybindAction::JumpToUnread) => {
@@ -247,7 +261,10 @@ impl MessagingUi {
 					}
 					ui.ctx().request_repaint();
 				}
-				Some(action) => {
+				Some(
+					action @ (model::KeybindAction::NextUnreadConversation
+					| model::KeybindAction::PreviousUnreadConversation),
+				) => {
 					if let Some(channel) = state.next_unread_channel(
 						action == model::KeybindAction::PreviousUnreadConversation,
 					) {
@@ -257,7 +274,100 @@ impl MessagingUi {
 						}
 					}
 				}
-				None => {}
+				Some(
+					action @ (model::KeybindAction::NextChannel
+					| model::KeybindAction::PreviousChannel),
+				) => {
+					let scope_guild = self.guild.or_else(|| {
+						state
+							.selected
+							.and_then(|id| state.channel(id))
+							.and_then(|c| c.guild)
+					});
+					if let Some(channel) = state.next_channel_in_scope(
+						scope_guild,
+						action == model::KeybindAction::PreviousChannel,
+					) {
+						self.discovery.close();
+						self.guild = state.channel(channel).and_then(|c| c.guild);
+						if let Some(command) = state.select(channel) {
+							commands.push(command);
+						}
+						ui.ctx().request_repaint();
+					}
+				}
+				Some(
+					action @ (model::KeybindAction::NextServer
+					| model::KeybindAction::PreviousServer),
+				) => {
+					if let Some(next_guild) = state.next_guild_in_rail(
+						self.guild,
+						action == model::KeybindAction::PreviousServer,
+					) {
+						self.discovery.close();
+						self.guild = next_guild;
+						self.search.open = false;
+						match next_guild {
+							Some(guild) => {
+								if let Some(command) = state.select_guild(guild) {
+									commands.push(command);
+								}
+							}
+							None => {
+								if let Some(command) = state.open_messages() {
+									commands.push(command);
+								}
+							}
+						}
+						ui.ctx().request_repaint();
+					}
+				}
+				Some(model::KeybindAction::MarkServerRead) => {
+					if let Some(guild) = self.guild
+						&& let Some(command) = state.prepare_mark_guild_read(guild)
+					{
+						commands.push(command);
+						ui.ctx().request_repaint();
+					}
+				}
+				Some(model::KeybindAction::TogglePins) => {
+					if state.selected.is_some()
+						&& (state.can_search() || (self.search.open && self.search.pins()))
+						&& self.search.toggle(true)
+						&& let Some(command) = state.request_pins()
+					{
+						commands.push(command);
+					}
+					ui.ctx().request_repaint();
+				}
+				Some(model::KeybindAction::ToggleMembers) => {
+					if state.selected.is_some() {
+						let shown = self.members_preference(state);
+						*shown = !*shown;
+						self.members_narrow_open = *shown;
+						ui.ctx().request_repaint();
+					}
+				}
+				Some(model::KeybindAction::ToggleInbox) => {
+					self.inbox_open = !self.inbox_open;
+					if self.inbox_open {
+						commands.push(state.clear_mentions());
+						let command = match self.inbox_controls.tab {
+							crate::inbox::Tab::Unread => None,
+							crate::inbox::Tab::Mentions => state.request_mentions(None),
+							crate::inbox::Tab::Saved => {
+								state.request_inbox_action(client_core::inbox::Action::Saved)
+							}
+						};
+						commands.extend(command);
+					}
+					ui.ctx().request_repaint();
+				}
+				Some(model::KeybindAction::OpenSettings) => {
+					self.settings.open = true;
+					ui.ctx().request_repaint();
+				}
+				Some(_) | None => {}
 			}
 		}
 		self.sync_voice_connection(state);
@@ -658,6 +768,10 @@ impl MessagingUi {
 		if let Some((guild, channel)) = self.channel_menu.invite_requested.take() {
 			self.server_menu.open_invite(state, guild, channel);
 		}
+		if let Some(channel) = self.channel_menu.voice_status_requested.take() {
+			self.open_voice_status_editor(state, channel);
+		}
+		self.show_voice_status_dialog(&ctx, state, &mut commands);
 		self.server_menu
 			.show(&ctx, state, self.guild, &mut commands, &mut self.avatars);
 		if let Some(guild) = self.server_menu.guide_requested.take()
@@ -995,10 +1109,17 @@ impl MessagingUi {
 							);
 						});
 				}
+				if state.selected.is_some() || self.guild.is_some() {
+					self.discovery.close();
+				}
 				if state.selected.is_none() && self.guild.is_none() {
 					self.call_bar(ui, state, &mut commands, None);
 					self.timeline.download.show_status(ui);
-					self.friends_page(ui, state, &mut commands);
+					if self.discovery.open {
+						self.show_discover(ui, state, &mut commands);
+					} else {
+						self.friends_page(ui, state, &mut commands);
+					}
 					return;
 				}
 				if let Some(channel) = state.selected.filter(|channel| state.spam_direct(*channel))
@@ -1254,6 +1375,14 @@ impl MessagingUi {
 						);
 						if let Some((id, action)) = self.timeline.poll_action.take()
 							&& let Some(command) = state.prepare_poll(Some(id), action)
+						{
+							commands.push(command);
+						}
+						if let Some((id, action)) = self.timeline.polls.show_voters_dialog(
+							ui.ctx(),
+							state,
+							&mut self.avatars,
+						) && let Some(command) = state.prepare_poll(Some(id), action)
 						{
 							commands.push(command);
 						}

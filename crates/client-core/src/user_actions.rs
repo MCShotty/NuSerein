@@ -244,6 +244,15 @@ pub enum Event {
 		challenge: Box<crate::captcha::Challenge>,
 	},
 }
+struct FirstDirectMessage {
+	channel: Id,
+	request: u64,
+	loading: bool,
+	loaded: bool,
+	message: Option<Box<model::Message>>,
+	error: Option<Failure>,
+}
+
 #[derive(Default)]
 pub struct Actions {
 	note: Option<(Id, String)>,
@@ -265,6 +274,7 @@ pub struct Actions {
 	spam_failure: Option<(Id, Failure)>,
 	uncertain_spam: BTreeSet<Id>,
 	ignored_spam: Option<Id>,
+	first_dm: Option<FirstDirectMessage>,
 	spam_requests: BTreeSet<Id>,
 	known: bool,
 	view: u64,
@@ -528,6 +538,130 @@ impl State {
 	pub fn take_ignored_spam(&mut self) -> Option<Id> {
 		self.user_actions.ignored_spam.take()
 	}
+	pub fn first_direct_message(&self, channel: Id) -> Option<&model::Message> {
+		self.user_actions
+			.first_dm
+			.as_ref()
+			.filter(|entry| entry.channel == channel && entry.loaded)
+			.and_then(|entry| entry.message.as_deref())
+	}
+	pub fn first_direct_message_loaded(&self, channel: Id) -> bool {
+		self.user_actions
+			.first_dm
+			.as_ref()
+			.is_some_and(|entry| entry.channel == channel && entry.loaded)
+	}
+	pub fn first_direct_message_loading(&self, channel: Id) -> bool {
+		self.user_actions
+			.first_dm
+			.as_ref()
+			.is_some_and(|entry| entry.channel == channel && entry.loading)
+	}
+	pub fn first_direct_message_error(&self, channel: Id) -> Option<Failure> {
+		self.user_actions
+			.first_dm
+			.as_ref()
+			.filter(|entry| entry.channel == channel)
+			.and_then(|entry| entry.error)
+	}
+	pub fn clear_all_first_direct_message(&mut self) {
+		self.user_actions.first_dm = None;
+	}
+	pub fn clear_first_direct_message(&mut self, channel: Id) {
+		if self
+			.user_actions
+			.first_dm
+			.as_ref()
+			.is_some_and(|entry| entry.channel == channel)
+		{
+			self.user_actions.first_dm = None;
+		}
+	}
+	pub fn request_first_direct_message(&mut self, channel: Id) -> Option<Command> {
+		let connected =
+			self.demo || (self.auth == AuthState::Authenticated && self.gateway_connected);
+		if !connected
+			|| self.selected != Some(channel)
+			|| !self.can_review_spam_direct(channel)
+			|| self.first_direct_message_loading(channel)
+		{
+			return None;
+		}
+		self.user_actions.sequence = self.user_actions.sequence.wrapping_add(1);
+		let request = self.user_actions.sequence;
+		self.user_actions.first_dm = Some(FirstDirectMessage {
+			channel,
+			request,
+			loading: true,
+			loaded: false,
+			message: None,
+			error: None,
+		});
+		Some(Command::FirstDirectMessage { channel, request })
+	}
+	pub(crate) fn apply_first_direct_message(
+		&mut self,
+		channel: Id,
+		request: u64,
+		result: Result<Option<Box<model::Message>>, Failure>,
+	) {
+		let matches = self.user_actions.first_dm.as_ref().is_some_and(|entry| {
+			entry.channel == channel && entry.request == request && entry.loading
+		});
+		if !matches {
+			return;
+		}
+		if self.selected != Some(channel) || !self.can_review_spam_direct(channel) {
+			self.user_actions.first_dm = None;
+			return;
+		}
+		match result {
+			Ok(Some(message))
+				if message.channel == channel
+					&& session_cache::Timeline::valid_message(&message) =>
+			{
+				if let Some(entry) = self.user_actions.first_dm.as_mut() {
+					entry.loading = false;
+					entry.loaded = true;
+					entry.message = Some(message);
+					entry.error = None;
+				}
+			}
+			Ok(None) => {
+				if let Some(entry) = self.user_actions.first_dm.as_mut() {
+					entry.loading = false;
+					entry.loaded = true;
+					entry.message = None;
+					entry.error = None;
+				}
+			}
+			Ok(Some(_)) => {
+				if let Some(entry) = self.user_actions.first_dm.as_mut() {
+					entry.loading = false;
+					entry.error = Some(Failure::Protocol);
+				}
+			}
+			Err(failure) if failure.ends_session() => {
+				self.user_actions.first_dm = None;
+				self.fail(failure);
+			}
+			Err(failure) => {
+				if let Some(entry) = self.user_actions.first_dm.as_mut() {
+					entry.loading = false;
+					entry.error = Some(failure);
+				}
+			}
+		}
+	}
+	pub(crate) fn reject_first_direct_message(&mut self, channel: Id, request: u64) {
+		self.apply_first_direct_message(
+			channel,
+			request,
+			Err(Failure::ProtocolAt(
+				"First message lookup was not queued; try again",
+			)),
+		);
+	}
 	/// A single receipt deadline, not a retry timer.
 	pub fn expire_spam_request(&mut self, now: Instant) -> Option<Duration> {
 		let deadline = self.user_actions.spam_deadline?;
@@ -627,6 +761,7 @@ impl State {
 			self.user_actions.spam_directs.remove(&channel);
 			self.user_actions.spam_pending_requests.remove(&channel);
 			self.user_actions.uncertain_spam.remove(&channel);
+			self.clear_first_direct_message(channel);
 		}
 		self.user_actions.bump_view();
 		Ok(())
@@ -1663,6 +1798,14 @@ impl State {
 					.retain(|id| spam.contains(id));
 				self.user_actions.spam_directs = spam;
 				self.user_actions.spam_pending_requests = pending;
+				if self
+					.user_actions
+					.first_dm
+					.as_ref()
+					.is_some_and(|entry| !self.user_actions.spam_directs.contains(&entry.channel))
+				{
+					self.user_actions.first_dm = None;
+				}
 				self.user_actions.bump_view();
 			}
 			Event::DirectInbox {
@@ -1671,6 +1814,7 @@ impl State {
 				spam,
 			} => self.apply_direct_inbox(channel, pending, spam)?,
 			Event::DirectDeleted(channel) => {
+				self.clear_first_direct_message(channel);
 				if self.pending_spam_request() == Some((channel, false)) {
 					self.user_actions.pending = None;
 					self.user_actions.spam_deadline = None;
@@ -3176,5 +3320,110 @@ mod tests {
 			state.expire_account_challenge();
 			assert!(state.account_challenge().is_none() && !state.user_action_pending());
 		}
+	}
+
+	#[test]
+	fn first_direct_message_gates_first_dm_reports_and_clears_on_spam_exit() {
+		let mut state = state();
+		let mut dm = state.channels[0].clone();
+		dm.id = Id(88_001);
+		dm.kind = 1;
+		dm.guild = None;
+		let mut sender = state.user.as_ref().unwrap().clone();
+		sender.id = Id(88_002);
+		sender.name = "Sender".into();
+		dm.recipients = vec![sender.clone()];
+		state.channels.push(dm);
+		state.apply(Envelope {
+			generation: state.generation,
+			event: CoreEvent::UserAction(Event::MessageSpams(Some(vec![(Id(88_001), false)]))),
+		});
+		let _ = state.select(Id(88_001));
+		// Before resolving the exact first message, first_dm report cannot open.
+		assert!(
+			state
+				.open_report(model::reporting::Target::first_dm(Id(88_001), Id(555)))
+				.is_none()
+		);
+		let Some(Command::FirstDirectMessage { channel, request }) =
+			state.request_first_direct_message(Id(88_001))
+		else {
+			panic!("first dm lookup")
+		};
+		assert_eq!(channel, Id(88_001));
+		assert!(state.first_direct_message_loading(Id(88_001)));
+		// Duplicate request while loading is suppressed.
+		assert!(state.request_first_direct_message(Id(88_001)).is_none());
+		// Stale request id is ignored.
+		state.apply(Envelope {
+			generation: state.generation,
+			event: CoreEvent::FirstDirectMessage {
+				channel: Id(88_001),
+				request: request.wrapping_add(1),
+				result: Ok(None),
+			},
+		});
+		assert!(state.first_direct_message_loading(Id(88_001)));
+		let oldest = model::Message {
+			id: Id(555),
+			channel: Id(88_001),
+			author: sender,
+			content: "Hello spam".into(),
+			author_nick: None,
+			author_roles: vec![],
+			mention_roles: vec![],
+			mention_everyone: false,
+			suppress_notifications: false,
+			mentions: vec![],
+			reactions: Some(vec![]),
+			reply_preview: None,
+			poll: None,
+			sticker_items: vec![],
+			edited: false,
+			edited_at: None,
+			revision: 0,
+			nonce: None,
+			reply_to: None,
+			reply_deleted: false,
+			interaction: None,
+			forwarded: false,
+			kind: 0,
+			unsupported: false,
+			components: vec![],
+			application_id: None,
+			flags: 0,
+			ephemeral: false,
+			extra_content: Default::default(),
+			embeds: vec![],
+			attachments: vec![],
+			embeds_suppressed: false,
+		};
+		state.apply(Envelope {
+			generation: state.generation,
+			event: CoreEvent::FirstDirectMessage {
+				channel: Id(88_001),
+				request,
+				result: Ok(Some(Box::new(oldest))),
+			},
+		});
+		assert!(!state.first_direct_message_loading(Id(88_001)));
+		assert_eq!(
+			state.first_direct_message(Id(88_001)).map(|m| m.id),
+			Some(Id(555))
+		);
+		// Exact first message unlocks FirstDm report, while wrong ID stays blocked.
+		assert!(
+			state
+				.open_report(model::reporting::Target::first_dm(Id(88_001), Id(556)))
+				.is_none()
+		);
+		let opened = state.open_report(model::reporting::Target::first_dm(Id(88_001), Id(555)));
+		assert!(matches!(opened, Some(Command::Report(_))));
+		// Clearing spam flag clears cached first message.
+		state.apply(Envelope {
+			generation: state.generation,
+			event: CoreEvent::UserAction(Event::MessageSpams(Some(vec![]))),
+		});
+		assert!(state.first_direct_message(Id(88_001)).is_none());
 	}
 }

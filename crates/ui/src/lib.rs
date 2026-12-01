@@ -79,6 +79,7 @@ pub fn debug_channel_creation(state: client_core::State) {
 }
 mod channel_pill;
 mod community;
+mod discovery;
 mod formatting;
 mod forum;
 mod forum_settings;
@@ -299,6 +300,7 @@ pub struct MessagingUi {
 	mfa: mfa::MfaUi,
 	onboarding: onboarding::OnboardingUi,
 	pub extensions: ExtensionUi,
+	discovery: discovery::DiscoveryUi,
 	friends: friends::Friends,
 	inbox_open: bool,
 	inbox_controls: inbox::Controls,
@@ -537,6 +539,8 @@ pub struct MessagingUi {
 	voice_chrome_hidden: f32,
 	/// Session-only visibility of the selected guild voice channel's chat.
 	pub voice_chat_open: bool,
+	/// Active voice channel status editor modal: generation, channel, draft, submitted.
+	voice_status_editor: Option<(u64, Id, String, bool)>,
 	/// Tile click to start (`Some(user)`) or stop (`None`) watching, applied by the stage.
 	watch_request: Option<(u64, Id, u64, Id)>,
 	stop_watch_scope: Option<(u64, Id, u64, Id)>,

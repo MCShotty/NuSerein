@@ -234,11 +234,17 @@ only the sound you star or unstar. Local favorites are not merged or uploaded au
 **Settings → Voice & Video → Entrance Sound for All Servers** lets full-Nitro users load,
 set or remove the account default without joining a call. Choose built-in sounds or load one
 joined server’s catalog. **Entrance sound for this server** sets a server override; removing
-it reveals the global default if present. These unofficial preference operations do not send
-an entrance sound when joining a call. Actual join playback, emoji-only voice effects and
-animations remain outside this change. Private and group DMs cannot use Soundboard.
-Discord acceptance and the desktop UI are not yet verified. Server sounds are managed in
-[Server Settings](#managing-server-sounds).
+it reveals the global default if present. Joining a regular guild voice channel triggers the
+configured server override (or global default) once per initial join (`POST /channels/{channel}/send-soundboard-sound`,
+never repeated on reconnect), and buffers up to 8 early incoming `VOICE_CHANNEL_EFFECT_SEND`
+sound events (3 s lifetime) while the audio handshake opens. Inside the Soundboard panel,
+**Voice Reactions** sends quick emoji effects (`POST /channels/{channel}/voice-channel-effects`,
+unofficial and live-unverified), and participant tiles display transient effect badges (4 s TTL,
+up to 16 active entries). Private and group DMs cannot use Soundboard. Regular guild voice channels
+also support permission-gated (`SET_VOICE_CHANNEL_STATUS` / `MANAGE_CHANNELS`) status editing
+(`PUT /channels/{channel}/voice-status`, unofficial and live-unverified) from the channel header
+and context menu. Discord acceptance and live audio playback remain unverified. Server sounds are
+managed in [Server Settings](#managing-server-sounds).
 
 Sound audio is local playback only: it is never encoded into the microphone stream, and the
 service does not relay it as voice. Clips enter the same mix as participant voices, after

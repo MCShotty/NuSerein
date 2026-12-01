@@ -15,6 +15,10 @@ pub use settings::{
 pub const MAX_PLAYBACK_LATENESS: Duration = Duration::from_secs(3);
 /// Largest accepted catalog response.
 pub const MAX_WIRE_BYTES: usize = 256 * 1024;
+/// Bounded number of concurrent visual voice-channel effect badges.
+pub const MAX_ACTIVE_EFFECTS: usize = 16;
+/// How long an incoming soundboard or emoji voice effect badge stays visible.
+pub const EFFECT_DURATION: Duration = Duration::from_secs(4);
 pub use model::soundboard::MAX_FAVORITES;
 pub enum Request {
 	Settings(SettingsWork),
@@ -37,6 +41,24 @@ pub enum Request {
 		/// Required by the service only for a sound owned by another server.
 		source_guild: Option<Id>,
 	},
+	/// Automatic entrance sound sent once on initial join into a server voice channel.
+	SendEntrance {
+		request: u64,
+		call: u64,
+		channel: Id,
+		sound: Id,
+		source_guild: Option<Id>,
+	},
+	/// Explicit emoji-only voice channel reaction (`POST /channels/{id}/voice-channel-effects`).
+	SendEmojiEffect {
+		request: u64,
+		call: u64,
+		channel: Id,
+		emoji_id: Option<Id>,
+		emoji_name: String,
+		animation_type: u8,
+		animation_id: u8,
+	},
 }
 pub enum Event {
 	Settings {
@@ -58,12 +80,21 @@ pub enum Event {
 		sound: Id,
 		result: Result<(), Failure>,
 	},
-	/// Another participant played a sound in a voice channel. Not retained.
+	EmojiSent {
+		request: u64,
+		channel: Id,
+		result: Result<(), Failure>,
+	},
+	/// Another participant (or this account) played a sound or emoji reaction in voice.
 	Effect {
 		channel: Id,
 		user: Id,
-		sound: Id,
+		sound: Option<Id>,
 		volume: f32,
+		emoji_id: Option<Id>,
+		emoji_name: Option<String>,
+		animation_type: Option<u8>,
+		animation_id: Option<u8>,
 	},
 	/// A server's sounds changed; its catalog is reloaded when next shown.
 	Changed(Id),
@@ -80,6 +111,7 @@ impl Event {
 			| Self::Guild {
 				result: Ok(sounds), ..
 			} => model::soundboard::sound_bytes(sounds),
+			Self::Effect { emoji_name, .. } => emoji_name.as_ref().map_or(0, String::capacity),
 			_ => 0,
 		}
 	}
@@ -145,6 +177,15 @@ struct ExternalCatalog {
 	call: u64,
 	catalog: Catalog,
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveEffect {
+	pub channel: Id,
+	pub user: Id,
+	pub sound: Option<Id>,
+	pub emoji_id: Option<Id>,
+	pub emoji_name: Option<String>,
+	pub expires_at: Instant,
+}
 #[derive(Default)]
 pub struct Soundboard {
 	pub settings: Settings,
@@ -162,6 +203,15 @@ pub struct Soundboard {
 	pub favorites_storage: Option<bool>,
 	/// One unanswered play request; another waits for its outcome.
 	pub sending: Option<Pending>,
+	/// One unanswered emoji-only voice effect request.
+	emoji_sending: Option<(u64, u64, Id)>,
+	/// Call request IDs that already triggered entrance load/send once (never repeated on reconnect).
+	entrance_load_requested_call: Option<u64>,
+	entrance_triggered_call: Option<u64>,
+	/// Last locally played own sound, used to avoid double-playing echoed VOICE_CHANNEL_EFFECT_SEND.
+	recent_local_send: Option<(Id, Id, Instant)>,
+	/// Bounded recent visual sound/emoji effects for participant badges.
+	active_effects: Vec<ActiveEffect>,
 	pub error: Option<&'static str>,
 }
 impl Soundboard {
@@ -206,6 +256,9 @@ impl State {
 		if self.soundboard.sending.take().is_some() {
 			self.soundboard.error = Some("Soundboard request interrupted; try again");
 		}
+		self.soundboard.emoji_sending = None;
+		self.soundboard.recent_local_send = None;
+		self.soundboard.active_effects.clear();
 	}
 	/// The connected server voice channel and its guild; private calls have no soundboard.
 	pub fn soundboard_channel(&self) -> Option<(Id, Id)> {
@@ -445,6 +498,176 @@ impl State {
 			source_guild,
 		}))
 	}
+	/// Automatically loads and fires the configured entrance sound at most once per initial join
+	/// into a regular server voice channel (never on reconnect or rekey).
+	pub fn poll_entrance_sound(&mut self) -> Option<Command> {
+		if self.demo || self.auth != AuthState::Authenticated || !self.gateway_connected {
+			return None;
+		}
+		let call = self.voice.active.as_ref()?;
+		if !matches!(call.phase, Phase::Connected | Phase::Waiting)
+			|| call.reconnecting.is_some()
+			|| call.deafened
+			|| call.server_deafened
+			|| call.muted
+			|| call.server_muted
+		{
+			return None;
+		}
+		let guild = call.guild?;
+		let channel = call.channel;
+		let call_request = call.request;
+		if self.soundboard.entrance_triggered_call == Some(call_request) {
+			return None;
+		}
+		// Regular guild voice channels only (not Stage channels, kind 13).
+		if self.channel(channel).is_none_or(|c| c.kind != 2)
+			|| self.permission(channel, p::SPEAK | p::USE_SOUNDBOARD) != Some(true)
+		{
+			self.soundboard.entrance_triggered_call = Some(call_request);
+			return None;
+		}
+		let Some(server_override) = self.soundboard.settings.entrance(guild) else {
+			if self.entrance_sound_eligible()
+				&& self.soundboard.entrance_load_requested_call != Some(call_request)
+			{
+				self.soundboard.entrance_load_requested_call = Some(call_request);
+				return self.request_soundboard_settings(SettingsAction::LoadEntrance);
+			}
+			return None;
+		};
+		self.soundboard.entrance_triggered_call = Some(call_request);
+		let chosen =
+			server_override.or_else(|| self.soundboard.settings.global_entrance().flatten())?;
+		let (source_guild, sound_id) = chosen;
+		if sound_id.0 == 0 {
+			return None;
+		}
+		let external = source_guild.filter(|owner| *owner != guild);
+		if external.is_some() && self.external_soundboard_unavailable().is_some() {
+			return None;
+		}
+		if self.soundboard.sending.is_some() {
+			return None;
+		}
+		let request = self.soundboard.next_request();
+		self.soundboard.sending = Some(Pending {
+			channel,
+			sound: sound_id,
+			request,
+			call: call_request,
+			requested: Instant::now(),
+			source_guild: external,
+		});
+		Some(Command::Soundboard(Request::SendEntrance {
+			request,
+			call: call_request,
+			channel,
+			sound: sound_id,
+			source_guild: external,
+		}))
+	}
+	pub fn can_send_voice_emoji_effect(&self) -> bool {
+		let Some((channel, _)) = self.soundboard_channel() else {
+			return false;
+		};
+		let Some(call) = self.voice.active.as_ref() else {
+			return false;
+		};
+		(self.demo || (self.auth == AuthState::Authenticated && self.gateway_connected))
+			&& !call.deafened
+			&& !call.server_deafened
+			&& call.reconnecting.is_none()
+			&& self.channel(channel).is_some_and(|c| c.kind == 2)
+			&& self.soundboard.emoji_sending.is_none()
+	}
+	pub fn send_voice_emoji_effect(
+		&mut self,
+		emoji_name: String,
+		emoji_id: Option<Id>,
+	) -> Option<Command> {
+		if !self.can_send_voice_emoji_effect()
+			|| emoji_name.is_empty()
+			|| emoji_name.len() > 64
+			|| emoji_name.chars().any(char::is_control)
+			|| emoji_id.is_some_and(|id| id.0 == 0)
+		{
+			return None;
+		}
+		let (channel, _) = self.soundboard_channel()?;
+		let call = self.voice.active.as_ref()?.request;
+		let request = self.soundboard.next_request();
+		self.soundboard.emoji_sending = Some((request, call, channel));
+		if let Some(me) = self.user.as_ref().map(|u| u.id) {
+			self.record_voice_effect(
+				channel,
+				me,
+				None,
+				emoji_id,
+				Some(emoji_name.clone()),
+				Instant::now(),
+			);
+		}
+		Some(Command::Soundboard(Request::SendEmojiEffect {
+			request,
+			call,
+			channel,
+			emoji_id,
+			emoji_name,
+			animation_type: 1,
+			animation_id: 0,
+		}))
+	}
+	fn record_voice_effect(
+		&mut self,
+		channel: Id,
+		user: Id,
+		sound: Option<Id>,
+		emoji_id: Option<Id>,
+		emoji_name: Option<String>,
+		now: Instant,
+	) {
+		self.soundboard
+			.active_effects
+			.retain(|e| e.expires_at > now);
+		self.soundboard
+			.active_effects
+			.retain(|e| !(e.channel == channel && e.user == user));
+		if self.soundboard.active_effects.len() >= MAX_ACTIVE_EFFECTS {
+			self.soundboard.active_effects.remove(0);
+		}
+		self.soundboard.active_effects.push(ActiveEffect {
+			channel,
+			user,
+			sound,
+			emoji_id,
+			emoji_name,
+			expires_at: now + EFFECT_DURATION,
+		});
+	}
+	pub fn active_voice_effect(&self, channel: Id, user: Id) -> Option<&ActiveEffect> {
+		let now = Instant::now();
+		self.soundboard
+			.active_effects
+			.iter()
+			.rev()
+			.find(|e| e.channel == channel && e.user == user && e.expires_at > now)
+	}
+	pub fn prune_voice_effects(&mut self, now: Instant) -> Option<Duration> {
+		self.soundboard
+			.active_effects
+			.retain(|e| e.expires_at > now);
+		self.soundboard
+			.active_effects
+			.iter()
+			.map(|e| e.expires_at.saturating_duration_since(now))
+			.min()
+	}
+	pub fn is_recent_local_soundboard_send(&self, channel: Id, sound: Id) -> bool {
+		self.soundboard.recent_local_send.is_some_and(|(c, s, at)| {
+			c == channel && s == sound && at.elapsed() <= MAX_PLAYBACK_LATENESS
+		})
+	}
 	/// Recheck queued requests against the active call and current permissions.
 	pub fn soundboard_command_allowed(&self, action: &Request) -> bool {
 		if !self.demo && (self.auth != AuthState::Authenticated || !self.gateway_connected) {
@@ -492,6 +715,43 @@ impl State {
 							})
 					}) && source_guild.is_none_or(|id| self.external_sound(id, *sound).is_some())
 			}
+			Request::SendEntrance {
+				request,
+				call,
+				channel,
+				sound,
+				source_guild,
+			} => {
+				*request != 0
+					&& self.soundboard_unavailable().is_none()
+					&& self.soundboard.sending.is_some_and(|pending| {
+						pending.request == *request
+							&& pending.call == *call
+							&& pending.channel == *channel
+							&& pending.sound == *sound
+							&& pending.source_guild == *source_guild
+							&& self.voice.active.as_ref().is_some_and(|active| {
+								active.channel == *channel && active.request == pending.call
+							})
+					}) && source_guild.is_none_or(|_| self.external_soundboard_unavailable().is_none())
+			}
+			Request::SendEmojiEffect {
+				request,
+				call,
+				channel,
+				emoji_name,
+				..
+			} => {
+				*request != 0
+					&& !emoji_name.is_empty()
+					&& emoji_name.len() <= 64
+					&& self.soundboard.emoji_sending == Some((*request, *call, *channel))
+					&& self
+						.voice
+						.active
+						.as_ref()
+						.is_some_and(|active| active.channel == *channel && active.request == *call)
+			}
 		}
 	}
 	pub fn sent_soundboard_volume(&self, sound: Id) -> f32 {
@@ -513,7 +773,11 @@ impl State {
 			return false;
 		};
 		match event {
-			Event::Effect { channel, .. } => *channel == call.channel,
+			Event::Effect {
+				channel,
+				sound: Some(_),
+				..
+			} => *channel == call.channel,
 			Event::Sent {
 				request,
 				channel,
@@ -526,9 +790,10 @@ impl State {
 					&& pending.call == call.request
 					&& call.channel == *channel
 					&& pending.requested.elapsed() <= MAX_PLAYBACK_LATENESS
-					&& pending
-						.source_guild
-						.is_none_or(|id| self.external_sound(id, *sound).is_some())
+					&& (self.soundboard.entrance_triggered_call == Some(call.request)
+						|| pending
+							.source_guild
+							.is_none_or(|id| self.external_sound(id, *sound).is_some()))
 			}),
 			_ => false,
 		}
@@ -563,6 +828,12 @@ impl State {
 				sound,
 				request,
 				..
+			}
+			| Request::SendEntrance {
+				channel,
+				sound,
+				request,
+				..
 			} if self.soundboard.sending.is_some_and(|pending| {
 				pending.request == *request
 					&& pending.channel == *channel
@@ -571,6 +842,15 @@ impl State {
 			{
 				self.soundboard.sending = None;
 				self.soundboard.error = Some(MESSAGE);
+			}
+			Request::SendEmojiEffect {
+				request, channel, ..
+			} if self
+				.soundboard
+				.emoji_sending
+				.is_some_and(|(req, _, ch)| req == *request && ch == *channel) =>
+			{
+				self.soundboard.emoji_sending = None;
 			}
 			_ => {}
 		}
@@ -632,6 +912,21 @@ impl State {
 						.as_ref()
 						.is_some_and(|call| call.channel == channel && call.request == pending.call)
 					{
+						if result.is_ok() {
+							let now = Instant::now();
+							self.soundboard.recent_local_send = Some((channel, sound, now));
+							if let Some(me) = self.user.as_ref().map(|u| u.id) {
+								let info = self.soundboard.sound(sound).cloned();
+								self.record_voice_effect(
+									channel,
+									me,
+									Some(sound),
+									info.as_ref().and_then(|s| s.emoji_id),
+									info.and_then(|s| s.emoji_name),
+									now,
+								);
+							}
+						}
 						self.soundboard.error = result.err().map(|error| match error {
 							Failure::Forbidden => {
 								"Discord did not allow this sound in this channel"
@@ -640,6 +935,17 @@ impl State {
 							other => other.label(),
 						});
 					}
+				}
+			}
+			Event::EmojiSent {
+				request, channel, ..
+			} => {
+				if self
+					.soundboard
+					.emoji_sending
+					.is_some_and(|(req, _, ch)| req == request && ch == channel)
+				{
+					self.soundboard.emoji_sending = None;
 				}
 			}
 			Event::Changed(guild) => {
@@ -651,7 +957,31 @@ impl State {
 					self.server_admin.sounds_stale = true;
 				}
 			}
-			Event::Effect { .. } => {}
+			Event::Effect {
+				channel,
+				user,
+				sound,
+				emoji_id,
+				emoji_name,
+				..
+			} => {
+				if self
+					.voice
+					.active
+					.as_ref()
+					.is_some_and(|call| call.channel == channel)
+					&& self.user_blocked(user) != Some(true)
+				{
+					self.record_voice_effect(
+						channel,
+						user,
+						sound,
+						emoji_id,
+						emoji_name,
+						Instant::now(),
+					);
+				}
+			}
 		}
 	}
 }
@@ -1250,5 +1580,74 @@ mod tests {
 		assert!(state.soundboard.error.is_none());
 		state.interrupt_soundboard();
 		assert!(state.soundboard.sending.is_none());
+	}
+
+	#[test]
+	fn entrance_sound_fires_once_per_join_and_voice_emoji_effects_expire() {
+		let mut state = connected(ALLOWED);
+		state.set_premium_type(2);
+		// Initial poll requests LoadEntrance once before firing the entrance sound.
+		let Some(Command::Soundboard(Request::Settings(work))) = state.poll_entrance_sound() else {
+			panic!("initial poll should load entrance sound settings")
+		};
+		assert!(state.poll_entrance_sound().is_none());
+		state.apply_soundboard(Event::Settings {
+			work,
+			result: Ok(SettingsResult::Entrance(Some((Some(Id(9)), Id(333))), None)),
+		});
+		let Some(Command::Soundboard(Request::SendEntrance {
+			request,
+			channel,
+			sound,
+			source_guild,
+			..
+		})) = state.poll_entrance_sound()
+		else {
+			panic!("entrance sound should fire once on initial join")
+		};
+		assert_eq!((channel, sound, source_guild), (Id(2), Id(333), None));
+		// Must not repeat on subsequent polls or after reconnect of the same call.
+		state.apply_soundboard(Event::Sent {
+			request,
+			channel: Id(2),
+			sound: Id(333),
+			result: Ok(()),
+		});
+		assert!(state.poll_entrance_sound().is_none());
+		assert!(state.is_recent_local_soundboard_send(Id(2), Id(333)));
+		// Emoji reaction effect sends and records an active participant effect badge.
+		assert!(state.can_send_voice_emoji_effect());
+		let Some(Command::Soundboard(Request::SendEmojiEffect {
+			request: emoji_req,
+			channel: emoji_ch,
+			emoji_name,
+			..
+		})) = state.send_voice_emoji_effect("🎉".into(), None)
+		else {
+			panic!("emoji effect send")
+		};
+		assert_eq!((emoji_ch, emoji_name.as_str()), (Id(2), "🎉"));
+		state.apply_soundboard(Event::EmojiSent {
+			request: emoji_req,
+			channel: Id(2),
+			result: Ok(()),
+		});
+		state.apply_soundboard(Event::Effect {
+			channel: Id(2),
+			user: Id(77),
+			sound: None,
+			volume: 1.0,
+			emoji_id: None,
+			emoji_name: Some("🎉".into()),
+			animation_type: Some(1),
+			animation_id: Some(0),
+		});
+		let badge = state
+			.active_voice_effect(Id(2), Id(77))
+			.expect("active badge");
+		assert_eq!(badge.emoji_name.as_deref(), Some("🎉"));
+		// After EFFECT_DURATION, pruning removes the expired effect.
+		let _ = state.prune_voice_effects(Instant::now() + Duration::from_secs(10));
+		assert!(state.active_voice_effect(Id(2), Id(77)).is_none());
 	}
 }

@@ -298,7 +298,19 @@ fn answer_rows_accept_keyboard_activation_and_results_are_read_only() {
 	let answer = &message.poll.as_ref().unwrap().answers[0];
 	let ctx = context(false);
 	ctx.run_ui(input(Vec2::new(300.0, 200.0), vec![]), |ui| {
-		answer_row(ui, answer, None, false, false, true, 0).request_focus();
+		answer_row(
+			ui,
+			answer,
+			None,
+			AnswerRowState {
+				checked: false,
+				results: false,
+				known: true,
+				clickable_voters: false,
+				total: 0,
+			},
+		)
+		.request_focus();
 	})
 	.drop_without_applying_deltas();
 	let enter = || {
@@ -311,11 +323,39 @@ fn answer_rows_accept_keyboard_activation_and_results_are_read_only() {
 		}]
 	};
 	ctx.run_ui(input(Vec2::new(300.0, 200.0), enter()), |ui| {
-		assert!(answer_row(ui, answer, None, false, false, true, 0).clicked());
+		assert!(
+			answer_row(
+				ui,
+				answer,
+				None,
+				AnswerRowState {
+					checked: false,
+					results: false,
+					known: true,
+					clickable_voters: false,
+					total: 0,
+				},
+			)
+			.clicked()
+		);
 	})
 	.drop_without_applying_deltas();
 	ctx.run_ui(input(Vec2::new(300.0, 200.0), enter()), |ui| {
-		assert!(!answer_row(ui, answer, None, false, true, true, 0).clicked());
+		assert!(
+			!answer_row(
+				ui,
+				answer,
+				None,
+				AnswerRowState {
+					checked: false,
+					results: true,
+					known: true,
+					clickable_voters: false,
+					total: 0,
+				},
+			)
+			.clicked()
+		);
 	})
 	.drop_without_applying_deltas();
 }
@@ -342,7 +382,19 @@ fn bundled_emoji_artwork_fits_wrapped_answer_rows() {
 			24.0,
 			true,
 		);
-		row = answer_row(ui, &answer, image, true, true, true, 0).rect;
+		row = answer_row(
+			ui,
+			&answer,
+			image,
+			AnswerRowState {
+				checked: true,
+				results: true,
+				known: true,
+				clickable_voters: false,
+				total: 0,
+			},
+		)
+		.rect;
 	});
 	let mut artwork = Vec::new();
 	for shape in &output.shapes {

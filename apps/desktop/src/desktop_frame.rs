@@ -48,6 +48,12 @@ impl Desktop {
 		if let Some(deadline) = self.state.next_channel_preference_deadline() {
 			ctx.request_repaint_after(deadline.saturating_duration_since(preference_now));
 		}
+		if let Some(command) = self.state.poll_entrance_sound() {
+			self.command(command);
+		}
+		if let Some(delay) = self.state.prune_voice_effects(preference_now) {
+			ctx.request_repaint_after(delay);
+		}
 		self.sync_message_speech(ctx);
 		self.sync_fonts(ctx);
 		self.hotkeys.sync(&self.messaging.keybinds, &self.runtime);

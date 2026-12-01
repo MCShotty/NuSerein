@@ -16,6 +16,9 @@ pub(super) struct Friends {
 	requests: RequestView,
 	direct_requests: Option<(u64, bool)>,
 	spam_confirm: Option<(u64, model::Id)>,
+	spam_close_confirm: Option<(u64, model::Id)>,
+	spam_block_confirm: Option<(u64, model::Id, model::Id)>,
+	spam_report_pending: Option<(u64, model::Id)>,
 	spam_handoff: Option<(u64, model::Id)>,
 	list_key: Option<ListKey>,
 	list_query: String,
@@ -71,6 +74,9 @@ impl RequestView {
 	}
 }
 impl Friends {
+	pub(super) fn close_direct_requests_view(&mut self) {
+		self.direct_requests = None;
+	}
 	fn matches(&self, state: &State, user: &model::User, query: &str) -> bool {
 		if self.tab == Tab::Online {
 			let (status, _, _, _) = profiles::presence(state, user.id, None);
@@ -276,6 +282,36 @@ impl MessagingUi {
 			}) {
 			self.friends.spam_confirm = None;
 		}
+		if self
+			.friends
+			.spam_close_confirm
+			.is_some_and(|(generation, channel)| {
+				generation != state.generation
+					|| state.selected != Some(channel)
+					|| !state.can_review_spam_direct(channel)
+			}) {
+			self.friends.spam_close_confirm = None;
+		}
+		if self
+			.friends
+			.spam_block_confirm
+			.is_some_and(|(generation, channel, _)| {
+				generation != state.generation
+					|| state.selected != Some(channel)
+					|| !state.can_review_spam_direct(channel)
+			}) {
+			self.friends.spam_block_confirm = None;
+		}
+		if self
+			.friends
+			.spam_report_pending
+			.is_some_and(|(generation, channel)| {
+				generation != state.generation
+					|| state.selected != Some(channel)
+					|| !state.can_review_spam_direct(channel)
+			}) {
+			self.friends.spam_report_pending = None;
+		}
 		if let Some(channel) = state.take_ignored_spam()
 			&& state.channel(channel).is_none()
 			&& state.selected.is_none_or(|selected| selected == channel)
@@ -295,6 +331,18 @@ impl MessagingUi {
 	) {
 		use model::Freshness;
 		let allowed = state.selected == Some(channel) && state.can_review_spam_direct(channel);
+		let scope = (state.generation, channel);
+		if self.friends.spam_report_pending == Some(scope)
+			&& !state.first_direct_message_loading(channel)
+		{
+			self.friends.spam_report_pending = None;
+			if let Some(first) = state.first_direct_message(channel) {
+				let target = model::reporting::Target::first_dm(channel, first.id);
+				if let Some(command) = state.open_report(target) {
+					commands.push(command);
+				}
+			}
+		}
 		egui::Frame::new()
 			.inner_margin(egui::Margin::symmetric(design::WORKSPACE_INSET, 12))
 			.show(ui, |ui| {
@@ -320,7 +368,10 @@ impl MessagingUi {
 				ui.weak(crate::i18n::translate("dm-requests-review-text-only"));
 				if state.spam_request_is_resolvable(channel) {
 					self.spam_request_actions(ui, state, channel, commands);
+				} else {
+					self.spam_only_actions(ui, state, channel, commands);
 				}
+				self.spam_report_action(ui, state, channel, commands);
 				if state.spam_request_waiting(channel) {
 					ui.horizontal(|ui| {
 						ui.add(design::Busy::new());
@@ -369,6 +420,7 @@ impl MessagingUi {
 							&& !message.ephemeral && !state.timeline.is_deleted(message.id)
 					})
 					.take(50)
+					.cloned()
 					.collect();
 				if !state.history_pending {
 					if state.history_failure().is_some() {
@@ -394,6 +446,7 @@ impl MessagingUi {
 						ui.weak(crate::i18n::translate("dm-requests-review-no-history"));
 					}
 				}
+				let mut report_message = None;
 				self.scroll
 					.attach(
 						ui,
@@ -402,14 +455,27 @@ impl MessagingUi {
 					)
 					.show(ui, |ui| {
 						for message in rows.into_iter().rev() {
+							let target = model::reporting::Target::message(channel, message.id);
+							let reportable = state.can_report_message(target);
 							if state.user_blocked(message.author.id) == Some(true)
 								|| state.user_ignored(message.author.id) == Some(true)
 							{
 								ui.weak(crate::i18n::translate("dm-requests-review-hidden"));
 							} else {
-								ui.strong(&message.author.name);
+								ui.horizontal_wrapped(|ui| {
+									ui.strong(&message.author.name);
+									if reportable
+										&& ui
+											.small_button(crate::i18n::translate(
+												"dm-requests-review-report-message",
+											))
+											.clicked()
+									{
+										report_message = Some(target);
+									}
+								});
 								if message.content.is_empty()
-									|| crate::embeds::has_spoilers(message)
+									|| crate::embeds::has_spoilers(&message)
 								{
 									ui.weak(crate::i18n::translate("dm-requests-review-hidden"));
 								} else {
@@ -424,17 +490,212 @@ impl MessagingUi {
 							ui.separator();
 						}
 					});
+				if let Some(target) = report_message
+					&& let Some(command) = state.open_report(target)
+				{
+					commands.push(command);
+				}
 			});
+	}
+	fn spam_only_actions(
+		&mut self,
+		ui: &mut egui::Ui,
+		state: &mut State,
+		channel: model::Id,
+		commands: &mut Vec<Command>,
+	) {
+		let scope = (state.generation, channel);
+		let connected = !state.demo
+			&& state.auth == client_core::auth::AuthState::Authenticated
+			&& state.gateway_connected
+			&& !state.user_action_pending();
+		let recipient = state
+			.channel(channel)
+			.filter(|c| c.guild.is_none() && c.kind == 1)
+			.and_then(|c| c.recipients.first().map(|u| (u.id, u.name.clone())));
+		let can_close = connected
+			&& state
+				.channel(channel)
+				.is_some_and(|c| c.guild.is_none() && c.kind == 1);
+		let can_block = connected
+			&& recipient
+				.as_ref()
+				.is_some_and(|(id, _)| state.user_blocked(*id) != Some(true));
+		let can_ignore = connected
+			&& recipient.as_ref().is_some_and(|(id, _)| {
+				state.user_blocked(*id) == Some(false) && state.user_ignored(*id) == Some(false)
+			});
+		let no_modal = self.friends.spam_handoff.is_none()
+			&& self.friends.spam_close_confirm.is_none()
+			&& self.friends.spam_block_confirm.is_none();
+		let (close_btn, block_btn) = ui
+			.push_id(("spam-only-actions", scope), |ui| {
+				ui.horizontal_wrapped(|ui| {
+					let close_btn = ui
+						.add_enabled_ui(can_close && no_modal, |ui| {
+							design::secondary_button(
+								ui,
+								&crate::i18n::translate("dm-requests-review-close-dm"),
+							)
+						})
+						.inner;
+					let block_btn = if recipient.is_some() {
+						Some(
+							ui.add_enabled_ui(can_block && no_modal, |ui| {
+								design::secondary_button(
+									ui,
+									&crate::i18n::translate("dm-requests-review-block-sender"),
+								)
+							})
+							.inner,
+						)
+					} else {
+						None
+					};
+					if let Some((user_id, _)) = &recipient
+						&& ui
+							.add_enabled_ui(can_ignore && no_modal, |ui| {
+								design::secondary_button(
+									ui,
+									&crate::i18n::translate("dm-requests-review-ignore-sender"),
+								)
+							})
+							.inner
+							.clicked() && let Some(command) = state.set_user_ignored(*user_id, true)
+					{
+						commands.push(command);
+						ui.ctx().request_repaint();
+					}
+					(close_btn, block_btn)
+				})
+				.inner
+			})
+			.inner;
+		if close_btn.clicked() {
+			self.friends.spam_close_confirm = Some(scope);
+		}
+		if let Some(btn) = &block_btn
+			&& btn.clicked()
+			&& let Some((user_id, _)) = &recipient
+		{
+			self.friends.spam_block_confirm = Some((state.generation, channel, *user_id));
+		}
+		if self.friends.spam_close_confirm == Some(scope)
+			&& let Some(choice) = crate::dialog::Confirm::new(
+				("close-spam-dm", scope),
+				"dm-requests-review-close-dm-title",
+				"dm-requests-review-close-dm-description",
+			)
+			.confirm_label("dm-requests-review-close-dm")
+			.danger()
+			.enabled(can_close)
+			.show(ui.ctx())
+		{
+			self.friends.spam_close_confirm = None;
+			close_btn.request_focus();
+			if choice == crate::dialog::Choice::Confirmed
+				&& let Some(command) = state.close_dm(channel)
+			{
+				commands.push(command);
+				ui.ctx().request_repaint();
+			}
+		}
+		if let Some((generation, ch, user_id)) = self.friends.spam_block_confirm
+			&& (generation, ch) == scope
+			&& let Some(choice) = crate::dialog::Confirm::new(
+				("block-spam-sender", scope, user_id),
+				"dm-requests-review-block-title",
+				"dm-requests-review-block-description",
+			)
+			.confirm_label("dm-requests-review-block-sender")
+			.danger()
+			.enabled(can_block)
+			.show(ui.ctx())
+		{
+			self.friends.spam_block_confirm = None;
+			if let Some(btn) = &block_btn {
+				btn.request_focus();
+			}
+			if choice == crate::dialog::Choice::Confirmed
+				&& let Some(command) = state.set_user_blocked(user_id, true)
+			{
+				commands.push(command);
+				ui.ctx().request_repaint();
+			}
+		}
+	}
+	fn spam_report_action(
+		&mut self,
+		ui: &mut egui::Ui,
+		state: &mut State,
+		channel: model::Id,
+		commands: &mut Vec<Command>,
+	) {
+		let scope = (state.generation, channel);
+		let loading = state.first_direct_message_loading(channel);
+		let connected = state.demo
+			|| (state.auth == client_core::auth::AuthState::Authenticated
+				&& state.gateway_connected);
+		let can_click = connected
+			&& !loading
+			&& self.friends.spam_handoff.is_none()
+			&& self.friends.spam_confirm.is_none()
+			&& self.friends.spam_close_confirm.is_none()
+			&& self.friends.spam_block_confirm.is_none();
+		ui.horizontal_wrapped(|ui| {
+			if ui
+				.add_enabled_ui(can_click, |ui| {
+					design::secondary_button(
+						ui,
+						&crate::i18n::translate("dm-requests-review-report-request"),
+					)
+				})
+				.inner
+				.clicked()
+			{
+				if let Some(first) = state.first_direct_message(channel) {
+					let target = model::reporting::Target::first_dm(channel, first.id);
+					if let Some(command) = state.open_report(target) {
+						commands.push(command);
+						ui.ctx().request_repaint();
+					}
+				} else if let Some(command) = state.request_first_direct_message(channel) {
+					self.friends.spam_report_pending = Some(scope);
+					commands.push(command);
+					ui.ctx().request_repaint();
+				}
+			}
+			if loading {
+				ui.add(design::Busy::new());
+				ui.label(crate::i18n::translate(
+					"dm-requests-review-loading-first-message",
+				));
+			} else if let Some(error) = state.first_direct_message_error(channel) {
+				let colors = design::palette(ui);
+				ui.colored_label(colors.danger, crate::i18n::translate_if_key(error.label()));
+			} else if state.first_direct_message_loaded(channel)
+				&& state.first_direct_message(channel).is_none()
+			{
+				ui.weak(crate::i18n::translate(
+					"dm-requests-review-no-first-message",
+				));
+			}
+		});
 	}
 	fn spam_request_handoff(&mut self, ui: &mut egui::Ui, state: &State, channel: model::Id) {
 		let scope = (state.generation, channel);
 		let button = ui
-			.add_enabled_ui(self.friends.spam_confirm.is_none(), |ui| {
-				design::secondary_button(
-					ui,
-					&crate::i18n::translate("dm-requests-review-open-discord"),
-				)
-			})
+			.add_enabled_ui(
+				self.friends.spam_confirm.is_none()
+					&& self.friends.spam_close_confirm.is_none()
+					&& self.friends.spam_block_confirm.is_none(),
+				|ui| {
+					design::secondary_button(
+						ui,
+						&crate::i18n::translate("dm-requests-review-open-discord"),
+					)
+				},
+			)
 			.inner;
 		if button.clicked() {
 			self.friends.spam_handoff = Some(scope);
@@ -634,10 +895,9 @@ impl MessagingUi {
 				.wrap(),
 			);
 			ui.add_space(8.0);
-			ui.hyperlink_to(
-				language.text("friends-explore-servers"),
-				crate::join_server::PUBLIC_SERVER_DIRECTORY,
-			);
+			if design::secondary_button(ui, &language.text("friends-explore-servers")).clicked() {
+				self.open_discover(state, commands);
+			}
 		});
 	}
 	fn friend_requests_page(

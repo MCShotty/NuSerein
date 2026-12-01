@@ -203,6 +203,8 @@ pub struct State {
 	pub channel_statuses: std::collections::BTreeMap<Id, String>,
 	pub(crate) status_requested: Option<Id>,
 	pub(crate) status_retry: Option<Instant>,
+	pub(crate) status_edit_pending: Option<(Id, u64)>,
+	pub(crate) status_edit_error: Option<(Id, Failure)>,
 	pub preview: Option<StreamPreview>,
 	sequence: u64,
 }
@@ -482,8 +484,7 @@ impl ClientState {
 			.map(|time| time.duration_since(now))
 	}
 	pub fn voice_channel_status(&self, channel: Id) -> Option<&str> {
-		(self.auth == AuthState::Authenticated
-			&& self.gateway_connected
+		((self.demo || (self.auth == AuthState::Authenticated && self.gateway_connected))
 			&& self.can_view(channel)
 			&& self.channel(channel).is_some_and(|value| value.kind == 2))
 		.then(|| {
@@ -493,6 +494,113 @@ impl ClientState {
 				.map(String::as_str)
 		})
 		.flatten()
+	}
+	pub fn can_set_voice_channel_status(&self, channel: Id) -> bool {
+		let connected =
+			self.demo || (self.auth == AuthState::Authenticated && self.gateway_connected);
+		connected
+			&& self.can_view(channel)
+			&& self
+				.channel(channel)
+				.is_some_and(|value| value.kind == 2 && value.guild.is_some())
+			&& (self.demo
+				|| self.permission(channel, model::permissions::SET_VOICE_CHANNEL_STATUS)
+					== Some(true)
+				|| self.permission(channel, model::permissions::MANAGE_CHANNELS) == Some(true))
+	}
+	pub fn voice_status_edit_pending(&self, channel: Id) -> bool {
+		self.voice
+			.status_edit_pending
+			.is_some_and(|(ch, _)| ch == channel)
+	}
+	pub fn voice_status_edit_error(&self, channel: Id) -> Option<Failure> {
+		self.voice
+			.status_edit_error
+			.filter(|(ch, _)| *ch == channel)
+			.map(|(_, err)| err)
+	}
+	pub fn clear_voice_status_edit_error(&mut self, channel: Id) {
+		if self
+			.voice
+			.status_edit_error
+			.is_some_and(|(ch, _)| ch == channel)
+		{
+			self.voice.status_edit_error = None;
+		}
+	}
+	pub fn set_voice_channel_status(&mut self, channel: Id, raw: &str) -> Option<crate::Command> {
+		if !self.can_set_voice_channel_status(channel) || self.voice.status_edit_pending.is_some() {
+			return None;
+		}
+		let cleaned: String = raw
+			.chars()
+			.filter(|ch| !ch.is_control())
+			.take(MAX_CHANNEL_STATUS_CHARS)
+			.collect();
+		let status = cleaned.trim().to_owned();
+		if status.len() > MAX_CHANNEL_STATUS_CHARS * 4 {
+			return None;
+		}
+		self.voice.sequence = self.voice.sequence.wrapping_add(1);
+		let request = self.voice.sequence;
+		self.voice.status_edit_pending = Some((channel, request));
+		self.voice.status_edit_error = None;
+		Some(crate::Command::SetVoiceStatus {
+			channel,
+			status,
+			request,
+		})
+	}
+	pub(crate) fn apply_voice_status_set(
+		&mut self,
+		channel: Id,
+		status: String,
+		request: u64,
+		result: Result<(), Failure>,
+	) {
+		if self.voice.status_edit_pending != Some((channel, request)) {
+			return;
+		}
+		self.voice.status_edit_pending = None;
+		match result {
+			Ok(()) => {
+				self.voice.status_edit_error = None;
+				if status.is_empty() {
+					self.voice.channel_statuses.remove(&channel);
+				} else if self.can_view(channel)
+					&& self.channel(channel).is_some_and(|c| c.kind == 2)
+				{
+					let previous = self
+						.voice
+						.channel_statuses
+						.get(&channel)
+						.map_or(0, String::len);
+					let current_bytes: usize =
+						self.voice.channel_statuses.values().map(String::len).sum();
+					if (previous > 0 || self.voice.channel_statuses.len() < MAX_CHANNEL_STATUSES)
+						&& current_bytes
+							.saturating_sub(previous)
+							.saturating_add(status.len())
+							<= MAX_CHANNEL_STATUS_BYTES
+					{
+						self.voice.channel_statuses.insert(channel, status);
+					}
+				}
+				self.revision += 1;
+			}
+			Err(failure) if failure.ends_session() => {
+				self.fail(failure);
+			}
+			Err(failure) => {
+				self.voice.status_edit_error = Some((channel, failure));
+			}
+		}
+	}
+	pub(crate) fn reject_voice_status_set(&mut self, channel: Id, request: u64) {
+		if self.voice.status_edit_pending == Some((channel, request)) {
+			self.voice.status_edit_pending = None;
+			self.voice.status_edit_error = Some((channel, Failure::Capacity));
+		}
 	}
 	/// Initial ephemeral metadata is independent of member-list support and joining a call.
 	pub fn request_voice_channel_statuses(&mut self) -> Option<crate::Command> {
@@ -2863,5 +2971,89 @@ mod tests {
 				assert_eq!(state.outgoing_ring(), None, "{end} must consume the intent");
 			}
 		}
+	}
+
+	#[test]
+	fn voice_channel_status_editing_gates_on_permission_and_waits_for_confirmation() {
+		let mut state = stream_preview_state();
+		let voice_channel = Id(20);
+		let set_bits = |state: &mut ClientState, bits: u128| {
+			state
+				.permissions
+				.replace(model::permissions::Snapshot {
+					guilds: vec![model::permissions::Guild {
+						id: Id(10),
+						owner: Some(Id(999)),
+						roles: Some(vec![model::permissions::Role {
+							id: Id(10),
+							bits,
+							name: "@everyone".into(),
+							icon: None,
+							unicode_emoji: None,
+							color: 0,
+							secondary_color: None,
+							tertiary_color: None,
+							position: 0,
+							hoist: false,
+						}]),
+						member: Some(model::permissions::Member {
+							roles: vec![],
+							timeout_until: None,
+						}),
+					}],
+					channels: vec![model::permissions::Channel {
+						id: voice_channel,
+						guild: Id(10),
+						overwrites: Some(vec![]),
+					}],
+				})
+				.unwrap();
+		};
+		set_bits(&mut state, model::permissions::VIEW_CHANNEL);
+		assert!(!state.can_set_voice_channel_status(voice_channel));
+		assert!(
+			state
+				.set_voice_channel_status(voice_channel, "Chilling")
+				.is_none()
+		);
+
+		set_bits(
+			&mut state,
+			model::permissions::VIEW_CHANNEL | model::permissions::SET_VOICE_CHANNEL_STATUS,
+		);
+		assert!(state.can_set_voice_channel_status(voice_channel));
+		let Some(crate::Command::SetVoiceStatus {
+			channel,
+			status,
+			request,
+		}) = state.set_voice_channel_status(voice_channel, "  Raid\nNight\x07  ")
+		else {
+			panic!("status edit command")
+		};
+		assert_eq!(channel, voice_channel);
+		assert_eq!(status, "RaidNight");
+		// Does not update visible status until confirmed.
+		assert!(state.voice_channel_status(voice_channel).is_none());
+		assert!(state.voice_status_edit_pending(voice_channel));
+		// Duplicate request while pending is rejected.
+		assert!(
+			state
+				.set_voice_channel_status(voice_channel, "Other")
+				.is_none()
+		);
+		state.apply_voice_status_set(voice_channel, status, request, Ok(()));
+		assert_eq!(state.voice_channel_status(voice_channel), Some("RaidNight"));
+		// Clear status with empty string.
+		let Some(crate::Command::SetVoiceStatus {
+			status: cleared,
+			request: clear_req,
+			..
+		}) = state.set_voice_channel_status(voice_channel, "   ")
+		else {
+			panic!("clear status command")
+		};
+		assert!(cleared.is_empty());
+		state.apply_voice_status_set(voice_channel, cleared, clear_req, Ok(()));
+		assert!(state.voice_channel_status(voice_channel).is_none());
 	}
 }

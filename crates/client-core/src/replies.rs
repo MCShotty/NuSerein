@@ -2304,10 +2304,7 @@ mod tests {
 		let mut original = message(100);
 		original.author.id = Id(10);
 		apply(&mut state, Event::Message(original));
-		let target = Target {
-			channel: Id(1),
-			message: Id(100),
-		};
+		let target = Target::message(Id(1), Id(100));
 		let Command::Report(read) = state.open_report(target).unwrap() else {
 			panic!()
 		};
@@ -2427,14 +2424,7 @@ mod tests {
 		assert!(state.open_report(target).is_none());
 		let own = message(101);
 		apply(&mut state, Event::Message(own));
-		assert!(
-			state
-				.open_report(Target {
-					channel: Id(1),
-					message: Id(101)
-				})
-				.is_none()
-		);
+		assert!(state.open_report(Target::message(Id(1), Id(101))).is_none());
 	}
 
 	#[test]

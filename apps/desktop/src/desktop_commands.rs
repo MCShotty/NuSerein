@@ -593,18 +593,36 @@ impl Desktop {
 					polls_demo::respond(&self.state, request, &mut self.synthetic_id)
 				}
 				// The offline preview answers a play request without any audio or network use.
-				Command::Soundboard(client_core::soundboard::Request::Send {
-					request,
-					channel,
-					sound,
-					..
-				}) => Event::Soundboard(client_core::soundboard::Event::Sent {
+				Command::Soundboard(
+					client_core::soundboard::Request::Send {
+						request,
+						channel,
+						sound,
+						..
+					}
+					| client_core::soundboard::Request::SendEntrance {
+						request,
+						channel,
+						sound,
+						..
+					},
+				) => Event::Soundboard(client_core::soundboard::Event::Sent {
 					request,
 					channel,
 					sound,
 					result: Ok(()),
 				}),
+				Command::Soundboard(client_core::soundboard::Request::SendEmojiEffect {
+					request,
+					channel,
+					..
+				}) => Event::Soundboard(client_core::soundboard::Event::EmojiSent {
+					request,
+					channel,
+					result: Ok(()),
+				}),
 				Command::Soundboard(_) => return,
+				Command::Discovery(request) => test_support::discovery_demo(request),
 				Command::Reactions(command) => {
 					use client_core::reactions::{Command as R, Event as E};
 					Event::Reactions(match command {
@@ -689,6 +707,30 @@ impl Desktop {
 				| Command::CancelMentions
 				| Command::Prefetch(_) => return,
 				Command::Report(request) => test_support::report_demo(*request),
+				Command::FirstDirectMessage { channel, request } => {
+					let first = self
+						.state
+						.timeline
+						.display_iter()
+						.find(|message| message.channel == channel && !message.ephemeral)
+						.cloned()
+						.map(Box::new);
+					Event::FirstDirectMessage {
+						channel,
+						request,
+						result: Ok(first),
+					}
+				}
+				Command::SetVoiceStatus {
+					channel,
+					status,
+					request,
+				} => Event::VoiceStatusSet {
+					channel,
+					status,
+					request,
+					result: Ok(()),
+				},
 				command @ (Command::InboxAction { .. } | Command::Mentions { .. }) => {
 					self.inbox_demo.execute(&self.state, command)
 				}

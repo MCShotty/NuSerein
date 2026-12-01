@@ -6416,3 +6416,51 @@ event-menu-cancel = Cancel Event
 event-menu-end = End Event
 event-menu-delete = Delete Event
 event-create-choose-location = Choose a channel you can create events in, or enter a location.
+
+dm-requests-report-title = Report message request
+dm-requests-review-report-message = Report
+dm-requests-review-close-dm = Close DM
+dm-requests-review-close-dm-title = Close this spam DM?
+dm-requests-review-close-dm-description = This closes the direct message channel in Discord. You can also block or report the sender first.
+dm-requests-review-block-sender = Block sender
+dm-requests-review-block-title = Block this sender?
+dm-requests-review-block-description = Blocking prevents this user from messaging you directly. NuSerein waits for Discord to confirm before updating your list.
+dm-requests-review-ignore-sender = Ignore user
+dm-requests-review-report-request = Report request
+dm-requests-review-loading-first-message = Looking up the first message in this conversation…
+dm-requests-review-no-first-message = No reportable first message was found for this conversation.
+
+voice-reactions-title = Voice Reactions
+
+discover-title = Discover Servers
+discover-subtitle = Browse public Discord communities by category or keyword. Joining a server always asks for confirmation.
+discover-open-web-directory = Open web directory
+discover-search-placeholder = Search communities…
+discover-search-submit = Search
+discover-search-clear = Clear
+discover-category-all = All
+discover-retry = Retry
+discover-loading = Loading discoverable servers…
+discover-empty = No discoverable servers matched your search.
+discover-badge-verified = Verified
+discover-badge-partnered = Partnered
+discover-counts = { $online } online · { $members } members
+discover-open-server = Open server
+discover-join-server = Join server
+discover-joining = Joining…
+discover-prev-page = Previous
+discover-next-page = Next
+discover-join-confirm-title = Join this server?
+discover-join-confirm-description = Join { $server }? Your account will be added to this public community once Discord confirms.
+
+polls-card-view-voters = View voters
+polls-voters-title = Poll Voters
+polls-voters-loading = Loading voters…
+polls-voters-empty = No voters to show for this answer.
+
+voice-status-set-action = Set Voice Status
+voice-status-dialog-title = Set Voice Channel Status
+voice-status-dialog-hint = Share what you’re doing in this voice channel. Clear the field to remove the status.
+voice-status-dialog-placeholder = What are you up to?
+voice-status-save = Save Status
+voice-status-clear = Clear Status

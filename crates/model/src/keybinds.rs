@@ -51,9 +51,18 @@ pub enum KeybindAction {
 	ShowShortcuts,
 	SwitchConversation,
 	SearchConversation,
+	NextChannel,
+	PreviousChannel,
+	NextServer,
+	PreviousServer,
 	NextUnreadConversation,
 	PreviousUnreadConversation,
 	JumpToUnread,
+	MarkServerRead,
+	TogglePins,
+	ToggleMembers,
+	ToggleInbox,
+	OpenSettings,
 	CloseOverlay,
 	SendMessage,
 	InsertNewLine,
@@ -73,13 +82,22 @@ pub enum KeybindAction {
 }
 
 impl KeybindAction {
-	pub const ALL: [Self; 22] = [
+	pub const ALL: [Self; 31] = [
 		Self::ShowShortcuts,
 		Self::SwitchConversation,
 		Self::SearchConversation,
+		Self::NextChannel,
+		Self::PreviousChannel,
+		Self::NextServer,
+		Self::PreviousServer,
 		Self::NextUnreadConversation,
 		Self::PreviousUnreadConversation,
 		Self::JumpToUnread,
+		Self::MarkServerRead,
+		Self::TogglePins,
+		Self::ToggleMembers,
+		Self::ToggleInbox,
+		Self::OpenSettings,
 		Self::CloseOverlay,
 		Self::SendMessage,
 		Self::InsertNewLine,
@@ -103,9 +121,18 @@ impl KeybindAction {
 			Self::ShowShortcuts => "Show Keyboard Shortcuts List",
 			Self::SwitchConversation => "Switch Conversation",
 			Self::SearchConversation => "Search Current Conversation",
+			Self::NextChannel => "Next Channel",
+			Self::PreviousChannel => "Previous Channel",
+			Self::NextServer => "Next Server",
+			Self::PreviousServer => "Previous Server",
 			Self::NextUnreadConversation => "Next Unread Conversation",
 			Self::PreviousUnreadConversation => "Previous Unread Conversation",
 			Self::JumpToUnread => "Jump to First Unread",
+			Self::MarkServerRead => "Mark Server as Read",
+			Self::TogglePins => "Toggle Pinned Messages",
+			Self::ToggleMembers => "Toggle Member List",
+			Self::ToggleInbox => "Toggle Inbox",
+			Self::OpenSettings => "Open User Settings",
 			Self::CloseOverlay => "Close Settings or Dialog",
 			Self::SendMessage => "Send Message",
 			Self::InsertNewLine => "Insert New Line",
@@ -145,9 +172,18 @@ pub struct Keybinds {
 	pub show_shortcuts: KeyChord,
 	pub switch_conversation: KeyChord,
 	pub search_conversation: KeyChord,
+	pub next_channel: KeyChord,
+	pub previous_channel: KeyChord,
+	pub next_server: KeyChord,
+	pub previous_server: KeyChord,
 	pub next_unread_conversation: KeyChord,
 	pub previous_unread_conversation: KeyChord,
 	pub jump_to_unread: KeyChord,
+	pub mark_server_read: KeyChord,
+	pub toggle_pins: KeyChord,
+	pub toggle_members: KeyChord,
+	pub toggle_inbox: KeyChord,
+	pub open_settings: KeyChord,
 	pub close_overlay: KeyChord,
 	pub send_message: KeyChord,
 	pub insert_new_line: KeyChord,
@@ -175,9 +211,18 @@ impl Default for Keybinds {
 			show_shortcuts: KeyChord::new("Slash", PRIMARY),
 			switch_conversation: KeyChord::new("K", PRIMARY),
 			search_conversation: KeyChord::new("F", PRIMARY),
+			next_channel: KeyChord::new("ArrowDown", ALT),
+			previous_channel: KeyChord::new("ArrowUp", ALT),
+			next_server: KeyChord::new("ArrowDown", PRIMARY | ALT),
+			previous_server: KeyChord::new("ArrowUp", PRIMARY | ALT),
 			next_unread_conversation: KeyChord::new("ArrowDown", ALT | SHIFT),
 			previous_unread_conversation: KeyChord::new("ArrowUp", ALT | SHIFT),
 			jump_to_unread: KeyChord::new("U", PRIMARY | SHIFT),
+			mark_server_read: KeyChord::new("Escape", SHIFT),
+			toggle_pins: KeyChord::new("P", PRIMARY),
+			toggle_members: KeyChord::new("L", PRIMARY | SHIFT),
+			toggle_inbox: KeyChord::new("I", PRIMARY | SHIFT),
+			open_settings: KeyChord::new("Comma", PRIMARY),
 			close_overlay: KeyChord::new("Escape", 0),
 			send_message: KeyChord::new("Enter", 0),
 			insert_new_line: KeyChord::new("Enter", SHIFT),
@@ -204,9 +249,18 @@ impl Keybinds {
 			KeybindAction::ShowShortcuts => &self.show_shortcuts,
 			KeybindAction::SwitchConversation => &self.switch_conversation,
 			KeybindAction::SearchConversation => &self.search_conversation,
+			KeybindAction::NextChannel => &self.next_channel,
+			KeybindAction::PreviousChannel => &self.previous_channel,
+			KeybindAction::NextServer => &self.next_server,
+			KeybindAction::PreviousServer => &self.previous_server,
 			KeybindAction::NextUnreadConversation => &self.next_unread_conversation,
 			KeybindAction::PreviousUnreadConversation => &self.previous_unread_conversation,
 			KeybindAction::JumpToUnread => &self.jump_to_unread,
+			KeybindAction::MarkServerRead => &self.mark_server_read,
+			KeybindAction::TogglePins => &self.toggle_pins,
+			KeybindAction::ToggleMembers => &self.toggle_members,
+			KeybindAction::ToggleInbox => &self.toggle_inbox,
+			KeybindAction::OpenSettings => &self.open_settings,
 			KeybindAction::CloseOverlay => &self.close_overlay,
 			KeybindAction::SendMessage => &self.send_message,
 			KeybindAction::InsertNewLine => &self.insert_new_line,
@@ -231,9 +285,18 @@ impl Keybinds {
 			KeybindAction::ShowShortcuts => &mut self.show_shortcuts,
 			KeybindAction::SwitchConversation => &mut self.switch_conversation,
 			KeybindAction::SearchConversation => &mut self.search_conversation,
+			KeybindAction::NextChannel => &mut self.next_channel,
+			KeybindAction::PreviousChannel => &mut self.previous_channel,
+			KeybindAction::NextServer => &mut self.next_server,
+			KeybindAction::PreviousServer => &mut self.previous_server,
 			KeybindAction::NextUnreadConversation => &mut self.next_unread_conversation,
 			KeybindAction::PreviousUnreadConversation => &mut self.previous_unread_conversation,
 			KeybindAction::JumpToUnread => &mut self.jump_to_unread,
+			KeybindAction::MarkServerRead => &mut self.mark_server_read,
+			KeybindAction::TogglePins => &mut self.toggle_pins,
+			KeybindAction::ToggleMembers => &mut self.toggle_members,
+			KeybindAction::ToggleInbox => &mut self.toggle_inbox,
+			KeybindAction::OpenSettings => &mut self.open_settings,
 			KeybindAction::CloseOverlay => &mut self.close_overlay,
 			KeybindAction::SendMessage => &mut self.send_message,
 			KeybindAction::InsertNewLine => &mut self.insert_new_line,
@@ -280,5 +343,24 @@ mod tests {
 		assert!(bindings.is_valid());
 		bindings.send_message = KeyChord::new("", 0);
 		assert!(!bindings.is_valid());
+	}
+
+	#[test]
+	fn all_default_assigned_keybinds_are_unique() {
+		let bindings = Keybinds::default();
+		assert!(bindings.is_valid());
+		let assigned: Vec<_> = KeybindAction::ALL
+			.into_iter()
+			.filter(|action| !bindings.chord(*action).key.is_empty())
+			.collect();
+		for (i, left) in assigned.iter().enumerate() {
+			for right in &assigned[i + 1..] {
+				assert_ne!(
+					bindings.chord(*left),
+					bindings.chord(*right),
+					"default keybind conflict between {left:?} and {right:?}"
+				);
+			}
+		}
 	}
 }

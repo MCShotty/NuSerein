@@ -1,10 +1,10 @@
 //! Commands emitted by the state owner; transports execute them outside rendering.
 use super::{
 	Envelope, Event, Freshness, Id, Reply, State, application_commands, auth, captcha,
-	channel_actions, community, group_actions, guild_creation, inbox, interactions, member_guide,
-	member_search, mfa, onboarding, owned_cosmetics, polls, preload, reactions, read_state,
-	reply_previews, reporting, server_actions, server_admin, server_profile, server_settings,
-	soundboard, user_actions, voice,
+	channel_actions, community, discovery, group_actions, guild_creation, inbox, interactions,
+	member_guide, member_search, mfa, onboarding, owned_cosmetics, polls, preload, reactions,
+	read_state, reply_previews, reporting, server_actions, server_admin, server_profile,
+	server_settings, soundboard, user_actions, voice,
 };
 
 pub enum Command {
@@ -30,8 +30,18 @@ pub enum Command {
 		action: inbox::Action,
 	},
 	Report(Box<reporting::Request>),
+	FirstDirectMessage {
+		channel: Id,
+		request: u64,
+	},
+	SetVoiceStatus {
+		channel: Id,
+		status: String,
+		request: u64,
+	},
 	Polls(polls::Request),
 	Soundboard(soundboard::Request),
+	Discovery(discovery::Request),
 	StickerPacks,
 	Sticker(Id),
 	Interaction(interactions::Request),
@@ -326,18 +336,39 @@ impl State {
 			});
 			return;
 		}
+		if let Command::FirstDirectMessage { channel, request } = command {
+			self.reject_first_direct_message(channel, request);
+			return;
+		}
+		if let Command::SetVoiceStatus {
+			channel, request, ..
+		} = command
+		{
+			self.reject_voice_status_set(channel, request);
+			return;
+		}
 		if matches!(command, Command::CancelReplyPreviews) {
 			// Core retired these request IDs before asking the worker to cancel. A full
 			// queue cannot make their late results current or invalidate this conversation.
 			return;
 		}
 		if let Command::Polls(request) = command {
-			let _ = self.apply_poll(polls::Event::Result {
-				channel: request.channel,
-				message: request.message,
-				request: request.request,
-				result: Err(auth::Failure::Capacity),
-			});
+			let event = match request.action {
+				polls::Action::Voters { answer } => polls::Event::Voters {
+					channel: request.channel,
+					message: request.message.unwrap_or(Id(0)),
+					answer,
+					request: request.request,
+					result: Err(auth::Failure::Capacity),
+				},
+				_ => polls::Event::Result {
+					channel: request.channel,
+					message: request.message,
+					request: request.request,
+					result: Err(auth::Failure::Capacity),
+				},
+			};
+			let _ = self.apply_poll(event);
 			return;
 		}
 		if let Command::Mfa(request) = &command {
@@ -346,6 +377,10 @@ impl State {
 		}
 		if let Command::Soundboard(request) = &command {
 			self.soundboard_rejected(request);
+			return;
+		}
+		if let Command::Discovery(request) = &command {
+			self.discovery_rejected(request);
 			return;
 		}
 		match &command {

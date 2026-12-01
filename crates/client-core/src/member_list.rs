@@ -349,16 +349,23 @@ impl State {
 			let start = (i / 100) * 100;
 			[start, start + 99]
 		};
-		let mut ranges = vec![chunk(first)];
+		let mut viewport = vec![chunk(first)];
 		let last_chunk = chunk(last);
-		if last_chunk != ranges[0] {
-			if last_chunk[0] > ranges[0][1].saturating_add(1) {
+		if last_chunk != viewport[0] {
+			if last_chunk[0] > viewport[0][1].saturating_add(1) {
 				let start = last_chunk[0] - 100;
-				ranges = vec![[start, start + 99], last_chunk];
+				viewport = vec![[start, start + 99], last_chunk];
 			} else {
-				ranges.push(last_chunk);
+				viewport.push(last_chunk);
 			}
 		}
+		// Discord's lazy guild member list subscription expects [0, 99] anchored first alongside
+		// up to two scrolled viewport chunks (at most 3 ranges total).
+		let mut ranges = Vec::with_capacity(3);
+		if viewport[0] != [0, 99] {
+			ranges.push([0, 99]);
+		}
+		ranges.extend(viewport);
 		let unchanged = ranges == list.ranges;
 		if unchanged {
 			self.member_chunks.look_at(first, &ranges);

@@ -182,15 +182,26 @@ pub fn valid_sound_file(content_type: &str, bytes: &[u8]) -> bool {
 			_ => false,
 		}
 }
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Effect {
 	pub channel: Id,
 	pub user: Id,
-	pub sound: Id,
+	pub sound: Option<Id>,
 	pub volume: f32,
+	pub emoji_id: Option<Id>,
+	pub emoji_name: Option<String>,
+	pub animation_type: Option<u8>,
+	pub animation_id: Option<u8>,
 }
-/// Voice Channel Effect Send. Emoji-only effects carry no sound and decode to `None`.
+/// Voice Channel Effect Send: admits sound effects, emoji-only reactions, or both.
 pub fn effect(bytes: &[u8]) -> Result<Option<Effect>, crate::DecodeError> {
+	#[derive(Deserialize)]
+	struct EmojiDto {
+		#[serde(default)]
+		id: Option<Loose>,
+		#[serde(default)]
+		name: Option<String>,
+	}
 	#[derive(Deserialize)]
 	struct Dto {
 		channel_id: Id,
@@ -199,9 +210,29 @@ pub fn effect(bytes: &[u8]) -> Result<Option<Effect>, crate::DecodeError> {
 		sound_id: Option<Loose>,
 		#[serde(default)]
 		sound_volume: Option<f64>,
+		#[serde(default)]
+		emoji: Option<EmojiDto>,
+		#[serde(default)]
+		animation_type: Option<u8>,
+		#[serde(default)]
+		animation_id: Option<u8>,
 	}
 	let dto: Dto = crate::decode(bytes)?;
-	Ok(dto.sound_id.and_then(|id| id.0).map(|sound| Effect {
+	let sound = dto.sound_id.and_then(|id| id.0);
+	let (emoji_id, emoji_name) = match dto.emoji {
+		Some(emoji) => {
+			let id = emoji.id.and_then(|id| id.0);
+			let name = emoji.name.filter(|name| {
+				!name.is_empty() && name.len() <= 64 && !name.chars().any(char::is_control)
+			});
+			(id, name)
+		}
+		None => (None, None),
+	};
+	if sound.is_none() && emoji_id.is_none() && emoji_name.is_none() {
+		return Ok(None);
+	}
+	Ok(Some(Effect {
 		channel: dto.channel_id,
 		user: dto.user_id,
 		sound,
@@ -209,6 +240,10 @@ pub fn effect(bytes: &[u8]) -> Result<Option<Effect>, crate::DecodeError> {
 			Some(volume) if volume.is_finite() => volume.clamp(0.0, 1.0) as f32,
 			_ => 1.0,
 		},
+		emoji_id,
+		emoji_name,
+		animation_type: dto.animation_type,
+		animation_id: dto.animation_id,
 	}))
 }
 /// Guild Soundboard Sound Create/Update/Delete and Sounds Update all name their guild.
@@ -276,26 +311,43 @@ mod tests {
 		assert!(default_sounds(many.as_bytes()).is_err());
 	}
 	#[test]
-	fn effects_keep_sounds_and_ignore_emoji_only_reactions() {
+	fn effects_keep_sounds_and_emoji_reactions_and_ignore_empty_payloads() {
 		assert_eq!(
 			effect(br#"{"channel_id":"2","guild_id":"9","user_id":"3","sound_id":"30","sound_volume":0.5,"emoji":{"id":null,"name":"x"},"animation_type":1,"animation_id":4}"#)
 				.unwrap(),
 			Some(Effect {
 				channel: Id(2),
 				user: Id(3),
-				sound: Id(30),
-				volume: 0.5
+				sound: Some(Id(30)),
+				volume: 0.5,
+				emoji_id: None,
+				emoji_name: Some("x".into()),
+				animation_type: Some(1),
+				animation_id: Some(4),
 			})
 		);
 		assert_eq!(
 			effect(br#"{"channel_id":"2","user_id":"3","sound_id":4,"sound_volume":9}"#)
 				.unwrap()
 				.map(|effect| (effect.sound, effect.volume)),
-			Some((Id(4), 1.0))
+			Some((Some(Id(4)), 1.0))
 		);
 		assert_eq!(
 			effect(br#"{"channel_id":"2","guild_id":"9","user_id":"3","emoji":{"id":null,"name":"x"}}"#)
 				.unwrap(),
+			Some(Effect {
+				channel: Id(2),
+				user: Id(3),
+				sound: None,
+				volume: 1.0,
+				emoji_id: None,
+				emoji_name: Some("x".into()),
+				animation_type: None,
+				animation_id: None,
+			})
+		);
+		assert_eq!(
+			effect(br#"{"channel_id":"2","guild_id":"9","user_id":"3"}"#).unwrap(),
 			None
 		);
 		assert!(effect(br#"{"channel_id":"2","sound_id":"30"}"#).is_err());

@@ -77,6 +77,10 @@ impl State {
 			self.interrupt_reaction_preferences();
 			self.interrupt_stickers();
 			self.interrupt_soundboard();
+			self.discovery.reset();
+			self.clear_all_first_direct_message();
+			self.voice.status_edit_pending = None;
+			self.voice.status_edit_error = None;
 			self.posts.clear_summaries();
 			self.interactions.reset();
 			self.application_commands.clear();
@@ -562,6 +566,10 @@ impl State {
 				self.apply_soundboard(event);
 				Ok(())
 			}
+			Event::Discovery(event) => {
+				self.apply_discovery(event);
+				Ok(())
+			}
 			Event::Reactions(event) => self.apply_reactions(event),
 			Event::InviteChallenge { request, challenge } => {
 				self.apply_invite_challenge(request, *challenge);
@@ -975,6 +983,23 @@ impl State {
 			}
 			Event::Report(event) => {
 				self.apply_report(event);
+				Ok(())
+			}
+			Event::FirstDirectMessage {
+				channel,
+				request,
+				result,
+			} => {
+				self.apply_first_direct_message(channel, request, result);
+				Ok(())
+			}
+			Event::VoiceStatusSet {
+				channel,
+				status,
+				request,
+				result,
+			} => {
+				self.apply_voice_status_set(channel, status, request, result);
 				Ok(())
 			}
 			Event::InboxInvalidated => {

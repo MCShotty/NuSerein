@@ -12,11 +12,16 @@ pub(super) const RAIL_AVATAR: f32 = 42.0;
 /// Inset from the rail edge; centres a tile in the column.
 const RAIL_MARGIN: i8 = ((RAIL_WIDTH - RAIL_TILE) / 2.0) as i8;
 
-fn server_rail_action(ui: &mut egui::Ui, icon: crate::icons::Icon, key: &str) -> egui::Response {
+fn server_rail_action(
+	ui: &mut egui::Ui,
+	icon: crate::icons::Icon,
+	key: &str,
+	active: bool,
+) -> egui::Response {
 	let colors = design::palette(ui);
 	let (rect, response) =
 		ui.allocate_exact_size(egui::Vec2::splat(RAIL_TILE), egui::Sense::click());
-	let highlighted = response.hovered() || response.has_focus();
+	let highlighted = active || response.hovered() || response.has_focus();
 	ui.painter().rect_filled(
 		rect,
 		14,
@@ -37,23 +42,18 @@ fn server_rail_action(ui: &mut egui::Ui, icon: crate::icons::Icon, key: &str) ->
 		},
 	);
 	let label = crate::i18n::translate(key);
-	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
+	response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, &label));
 	design::rail_name(&response, label);
 	response
 }
 
-fn discover_servers(ui: &mut egui::Ui) -> egui::Response {
-	let response = server_rail_action(
+fn discover_servers(ui: &mut egui::Ui, active: bool) -> egui::Response {
+	server_rail_action(
 		ui,
 		crate::icons::Icon::Compass,
 		"notifications-rail-discover-servers",
-	);
-	if response.clicked() {
-		ui.ctx().open_url(egui::OpenUrl::new_tab(
-			crate::join_server::PUBLIC_SERVER_DIRECTORY,
-		));
-	}
-	response
+		active,
+	)
 }
 
 #[derive(Default)]
@@ -385,6 +385,7 @@ impl MessagingUi {
 				});
 				if response.clicked() {
 					self.guild = None;
+					self.discovery.close();
 					if let Some(command) = state.open_messages() {
 						commands.push(command);
 					}
@@ -471,6 +472,7 @@ impl MessagingUi {
 							self.preload.conversation(&response, || Some(channel.id));
 							if response.clicked() {
 								self.guild = None;
+								self.discovery.close();
 								selected = Some(channel.id);
 							}
 						}
@@ -486,12 +488,15 @@ impl MessagingUi {
 							ui,
 							crate::icons::Icon::Plus,
 							"notifications-notification-rail-add-a-server",
+							false,
 						)
 						.clicked()
 						{
 							self.join_server.open_picker(state.generation);
 						}
-						discover_servers(ui);
+						if discover_servers(ui, self.discovery.open).clicked() {
+							self.open_discover(state, commands);
+						}
 					});
 			});
 		if let Some(id) = selected
@@ -515,49 +520,36 @@ mod tests {
 	}
 
 	#[test]
-	fn discover_opens_only_the_public_directory_on_release() {
+	fn discover_triggers_only_on_release() {
 		let ctx = egui::Context::default();
 		let frame = |events| {
 			let mut pos = egui::Pos2::ZERO;
+			let mut clicked = false;
 			let output = ctx.run_ui(
 				egui::RawInput {
 					events,
 					..Default::default()
 				},
 				|ui| {
-					pos = discover_servers(ui).rect.center();
+					let response = discover_servers(ui, false);
+					pos = response.rect.center();
+					clicked = response.clicked();
 				},
 			);
-			let urls: Vec<_> = output
-				.platform_output
-				.commands
-				.iter()
-				.filter_map(|command| {
-					if let egui::OutputCommand::OpenUrl(url) = command {
-						Some(url.url.clone())
-					} else {
-						None
-					}
-				})
-				.collect();
 			output.drop_without_applying_deltas();
-			(pos, urls)
+			(pos, clicked)
 		};
-		let (pos, urls) = frame(vec![]);
-		assert!(urls.is_empty());
-		assert!(frame(vec![egui::Event::PointerMoved(pos)]).1.is_empty());
+		let (pos, clicked) = frame(vec![]);
+		assert!(!clicked);
+		assert!(!frame(vec![egui::Event::PointerMoved(pos)]).1);
 		for pressed in [true, false] {
-			let (_, urls) = frame(vec![egui::Event::PointerButton {
+			let (_, clicked) = frame(vec![egui::Event::PointerButton {
 				pos,
 				button: egui::PointerButton::Primary,
 				pressed,
 				modifiers: egui::Modifiers::NONE,
 			}]);
-			if pressed {
-				assert!(urls.is_empty());
-			} else {
-				assert_eq!(urls, [crate::join_server::PUBLIC_SERVER_DIRECTORY]);
-			}
+			assert_eq!(clicked, !pressed);
 		}
 	}
 

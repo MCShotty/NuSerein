@@ -19,6 +19,7 @@ use model::{
 #[derive(Default)]
 pub struct Cards {
 	selection: Option<(Id, Id, Vec<u32>, bool)>,
+	voters_dialog: Option<(u64, Id, Id, u32)>,
 }
 impl Cards {
 	pub fn show(
@@ -43,6 +44,8 @@ impl Cards {
 		selected.retain(|id| poll.answers.iter().any(|a| a.id == *id));
 		let results = ended || voted || *preview;
 		let enabled = state.can_vote_poll(message) && state.polls.pending.is_none();
+		let can_view_voters =
+			results && poll.results_known && (state.demo || state.gateway_connected);
 		let mut action = None;
 		let width = (ui.available_width() - 32.0).clamp(48.0, 440.0);
 		egui::Frame::new()
@@ -79,28 +82,44 @@ impl Cards {
 						answer.media.emoji.as_ref().and_then(|emoji| {
 							emoji_image(ui.ctx(), avatars, emoji, 24.0, state.demo)
 						});
+					let clickable_voters = can_view_voters && answer.votes > 0;
 					let response = ui
 						.add_enabled_ui(results || enabled, |ui| {
 							answer_row(
 								ui,
 								answer,
 								emoji,
-								checked,
-								results,
-								poll.results_known,
-								total,
+								AnswerRowState {
+									checked,
+									results,
+									known: poll.results_known,
+									clickable_voters,
+									total,
+								},
 							)
 						})
 						.inner;
 					if response.clicked() {
-						changed = true;
-						if checked {
-							selected.retain(|id| *id != answer.id);
-						} else {
-							if !poll.multiselect {
-								selected.clear();
+						if results {
+							if clickable_voters {
+								self.voters_dialog = Some((
+									state.generation,
+									message.channel,
+									message.id,
+									answer.id,
+								));
+								action = Some(Action::Voters { answer: answer.id });
 							}
-							selected.push(answer.id);
+						} else {
+							changed = true;
+							if checked {
+								selected.retain(|id| *id != answer.id);
+							} else {
+								if !poll.multiselect {
+									selected.clear();
+								}
+								selected.push(answer.id);
+							}
 						}
 					}
 				}
@@ -173,6 +192,19 @@ impl Cards {
 							action = Some(Action::Read);
 						}
 					}
+					if can_view_voters
+						&& poll.votes() > 0
+						&& design::text_action(ui, "polls-card-view-voters").clicked()
+						&& let Some(first) = poll
+							.answers
+							.iter()
+							.find(|a| a.votes > 0)
+							.or_else(|| poll.answers.first())
+					{
+						self.voters_dialog =
+							Some((state.generation, message.channel, message.id, first.id));
+						action = Some(Action::Voters { answer: first.id });
+					}
 					if width < 320.0 {
 						ui.end_row();
 					}
@@ -235,6 +267,120 @@ impl Cards {
 		}
 		action
 	}
+
+	pub fn show_voters_dialog(
+		&mut self,
+		ctx: &egui::Context,
+		state: &mut State,
+		avatars: &mut Avatars,
+	) -> Option<(Id, Action)> {
+		let (generation, channel, message_id, mut active_answer) = self.voters_dialog?;
+		if generation != state.generation || state.selected != Some(channel) {
+			self.voters_dialog = None;
+			state.clear_poll_voters();
+			return None;
+		}
+		let Some(poll) = state
+			.timeline
+			.get(message_id)
+			.and_then(|message| message.poll.as_ref())
+			.cloned()
+		else {
+			self.voters_dialog = None;
+			state.clear_poll_voters();
+			return None;
+		};
+		let mut switch_answer = None;
+		let response = dialog::Dialog::new(
+			("poll-voters", generation, channel, message_id),
+			translate("polls-voters-title"),
+		)
+		.subtitle(poll.question.clone())
+		.width(460.0)
+		.show(ctx, |d| {
+			d.content(|ui| {
+				let colors = design::palette(ui);
+				ui.horizontal_wrapped(|ui| {
+					for answer in &poll.answers {
+						let selected = answer.id == active_answer;
+						let tab_label = format!("{} ({})", answer.media.text, answer.votes);
+						if ui.selectable_label(selected, tab_label).clicked() && !selected {
+							switch_answer = Some(answer.id);
+						}
+					}
+				});
+				ui.add_space(10.0);
+				let roster = state.polls.voters.as_ref().filter(|v| {
+					v.channel == channel && v.message == message_id && v.answer == active_answer
+				});
+				match roster {
+					Some(roster) if roster.loading => {
+						ui.horizontal(|ui| {
+							ui.add(design::Busy::new());
+							ui.label(translate("polls-voters-loading"));
+						});
+					}
+					Some(roster) if roster.error.is_some() => {
+						dialog::notice(ui, dialog::Level::Error, roster.error.unwrap());
+					}
+					Some(roster) if roster.users.is_empty() => {
+						ui.weak(translate("polls-voters-empty"));
+					}
+					Some(roster) => {
+						egui::ScrollArea::vertical()
+							.max_height(280.0)
+							.show(ui, |ui| {
+								ui.spacing_mut().item_spacing.y = 6.0;
+								for user in &roster.users {
+									ui.horizontal(|ui| {
+										let _ = avatars.show_plain(ui, user, 28.0, state.demo);
+										ui.vertical(|ui| {
+											ui.label(
+												design::semibold(ui, &user.name, 14.0)
+													.color(colors.text_strong),
+											);
+											if let Some(username) =
+												user.username.as_deref().filter(|u| *u != user.name)
+											{
+												ui.label(
+													RichText::new(format!("@{username}"))
+														.size(12.0)
+														.color(colors.muted),
+												);
+											}
+										});
+									});
+								}
+							});
+					}
+					None => {
+						ui.weak(translate("polls-voters-empty"));
+					}
+				}
+			});
+			d.footer(|ui| {
+				if dialog::action(ui, "dialog-module-close", dialog::Action::Neutral).clicked() {
+					self.voters_dialog = None;
+				}
+			});
+		});
+		if response.close || self.voters_dialog.is_none() {
+			self.voters_dialog = None;
+			state.clear_poll_voters();
+			return None;
+		}
+		if let Some(next_answer) = switch_answer {
+			active_answer = next_answer;
+			self.voters_dialog = Some((generation, channel, message_id, active_answer));
+			return Some((
+				message_id,
+				Action::Voters {
+					answer: next_answer,
+				},
+			));
+		}
+		None
+	}
 }
 
 fn vote_label(votes: u64) -> String {
@@ -262,15 +408,27 @@ fn emoji_image(
 	}
 }
 
+struct AnswerRowState {
+	checked: bool,
+	results: bool,
+	known: bool,
+	clickable_voters: bool,
+	total: u64,
+}
+
 fn answer_row(
 	ui: &mut egui::Ui,
 	answer: &model::polls::Answer,
 	emoji_image: Option<egui::Image<'static>>,
-	checked: bool,
-	results: bool,
-	known: bool,
-	total: u64,
+	row: AnswerRowState,
 ) -> egui::Response {
+	let AnswerRowState {
+		checked,
+		results,
+		known,
+		clickable_voters,
+		total,
+	} = row;
 	let p = design::palette(ui);
 	let fraction = if total == 0 {
 		0.0
@@ -316,7 +474,7 @@ fn answer_row(
 	let height = (text.size().y + 24.0 + if stacked { 24.0 } else { 0.0 }).max(48.0);
 	let (rect, response) = ui.allocate_exact_size(
 		egui::vec2(width, height),
-		if results {
+		if results && !clickable_voters {
 			egui::Sense::hover()
 		} else {
 			egui::Sense::click()

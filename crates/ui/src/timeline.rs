@@ -31,7 +31,7 @@ struct RevealScroll {
 #[derive(Default)]
 pub struct TimelineView {
 	restricted: crate::restricted::Visibility,
-	polls: crate::polls::Cards,
+	pub(super) polls: crate::polls::Cards,
 	pub(super) poll_action: Option<(Id, client_core::polls::Action)>,
 	pub(super) forward_request: Option<Id>,
 	pub(super) sticker_request: Option<Id>,
@@ -1746,10 +1746,10 @@ fn message_actions(
 						"menu-report-message",
 						Icon::ShieldWarning,
 						state.is_some_and(|state| {
-							state.can_report_message(model::reporting::Target {
-								channel: message.channel,
-								message: message.id,
-							})
+							state.can_report_message(model::reporting::Target::message(
+								message.channel,
+								message.id,
+							))
 						}),
 						true,
 					)

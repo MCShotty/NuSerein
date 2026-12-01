@@ -170,6 +170,31 @@ impl eframe::App for Preview {
 				),
 
 				client_core::Command::Report(request) => test_support::report_demo(*request),
+				client_core::Command::Discovery(request) => test_support::discovery_demo(request),
+				client_core::Command::FirstDirectMessage { channel, request } => {
+					let first = self
+						.state
+						.timeline
+						.display_iter()
+						.find(|message| message.channel == channel && !message.ephemeral)
+						.cloned()
+						.map(Box::new);
+					client_core::Event::FirstDirectMessage {
+						channel,
+						request,
+						result: Ok(first),
+					}
+				}
+				client_core::Command::SetVoiceStatus {
+					channel,
+					status,
+					request,
+				} => client_core::Event::VoiceStatusSet {
+					channel,
+					status,
+					request,
+					result: Ok(()),
+				},
 				command @ (client_core::Command::Mentions { .. }
 				| client_core::Command::InboxAction { .. }) => self.inbox_demo.execute(&self.state, command),
 				client_core::Command::ApplicationCommands {
@@ -1228,6 +1253,7 @@ const PREVIEW_PAGES: &[&str] = &[
 	"screen-share",
 	"call-soundboard",
 	"spam-review",
+	"discover",
 	"emoji",
 	"gif-favorites",
 ];
@@ -1635,7 +1661,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 					| "conversation"
 					| "channel-links"
 					| "channel-link-replies"
-					| "embeds"
+					| "embeds" | "spam-review"
 			) {
 				// State is primed above; the normal offline messaging surface renders the list.
 			} else if page == "slash-commands" {
@@ -1871,6 +1897,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 						generation: state.generation,
 						event,
 					});
+				}
+			} else if page == "discover" {
+				let mut init_commands = Vec::new();
+				messaging.open_discover(&mut state, &mut init_commands);
+				for command in init_commands {
+					if let client_core::Command::Discovery(request) = command {
+						state.apply(client_core::Envelope {
+							generation: state.generation,
+							event: test_support::discovery_demo(request),
+						});
+					}
 				}
 			} else {
 				if page == "voice" {

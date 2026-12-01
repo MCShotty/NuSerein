@@ -399,7 +399,7 @@ const RETIRED_LISTS: usize = 8;
 type RetiredList = (Id, String, Option<String>);
 
 fn validate_member_ranges(ranges: &[[usize; 2]]) -> bool {
-	if !(1..=2).contains(&ranges.len()) {
+	if !(1..=3).contains(&ranges.len()) {
 		return false;
 	}
 	for window in ranges.windows(2) {
@@ -412,12 +412,24 @@ fn validate_member_ranges(ranges: &[[usize; 2]]) -> bool {
 			return false;
 		}
 	}
-	true
+	match ranges {
+		[first, second, third] => *first == [0, 99] && third[0] == second[1].saturating_add(1),
+		[first, second] if second[0] > first[1].saturating_add(1) => *first == [0, 99],
+		_ => true,
+	}
 }
 
 fn subscription_span(ranges: &[[usize; 2]]) -> (usize, usize) {
-	let start = ranges[0][0];
-	let end = ranges[ranges.len() - 1][1];
+	let viewport = if ranges.len() >= 2
+		&& ranges[0] == [0, 99]
+		&& ranges[1][0] > ranges[0][1].saturating_add(1)
+	{
+		&ranges[1..]
+	} else {
+		ranges
+	};
+	let start = viewport[0][0];
+	let end = viewport[viewport.len() - 1][1];
 	(start, end - start + 1)
 }
 
@@ -2780,7 +2792,7 @@ async fn run_observed_inner(
 									// Best-effort playback metadata: an unsupported effect never ends the session.
 									"VOICE_CHANNEL_EFFECT_SEND" => {
 										if let Ok(Some(effect)) = discord_protocol::soundboard::effect(packet.d.get().as_bytes()) {
-											emit(Event::Soundboard(client_core::soundboard::Event::Effect { channel: effect.channel, user: effect.user, sound: effect.sound, volume: effect.volume }))?;
+											emit(Event::Soundboard(client_core::soundboard::Event::Effect { channel: effect.channel, user: effect.user, sound: effect.sound, volume: effect.volume, emoji_id: effect.emoji_id, emoji_name: effect.emoji_name, animation_type: effect.animation_type, animation_id: effect.animation_id }))?;
 										}
 									}
 									"GUILD_SOUNDBOARD_SOUND_CREATE" | "GUILD_SOUNDBOARD_SOUND_UPDATE" | "GUILD_SOUNDBOARD_SOUND_DELETE" | "GUILD_SOUNDBOARD_SOUNDS_UPDATE" => {
@@ -4046,8 +4058,9 @@ mod tests {
                     }
                     if let Event::Soundboard(sound)=&event {
                         match (sound_events.fetch_add(1,std::sync::atomic::Ordering::Relaxed),sound) {
-                            (0,client_core::soundboard::Event::Effect{channel,user,sound,volume}) => assert_eq!((*channel,*user,*sound,*volume),(Id(4),Id(8),Id(40),0.5)),
-                            (1,client_core::soundboard::Event::Changed(guild)) => assert_eq!(*guild,Id(2)),
+                            (0,client_core::soundboard::Event::Effect{channel,user,sound,volume,emoji_name,..}) => assert_eq!((*channel,*user,*sound,*volume,emoji_name.as_deref()),(Id(4),Id(8),Some(Id(40)),0.5,Some("x"))),
+                            (1,client_core::soundboard::Event::Effect{channel,user,sound,emoji_name,..}) => assert_eq!((*channel,*user,*sound,emoji_name.as_deref()),(Id(4),Id(8),None,Some("x"))),
+                            (2,client_core::soundboard::Event::Changed(guild)) => assert_eq!(*guild,Id(2)),
                             _ => panic!("unexpected soundboard event"),
                         }
                     }
@@ -4088,7 +4101,7 @@ mod tests {
             assert_eq!(permission_changes.load(std::sync::atomic::Ordering::Relaxed),11);
             assert_eq!(emoji_changes.load(std::sync::atomic::Ordering::Relaxed),3);
             assert!(state.guilds[0].emojis.as_ref().unwrap().is_empty());
-            assert_eq!(sound_events.load(std::sync::atomic::Ordering::Relaxed),2);
+            assert_eq!(sound_events.load(std::sync::atomic::Ordering::Relaxed),3);
             assert_eq!(reaction_changes.load(std::sync::atomic::Ordering::Relaxed),4);
             assert_eq!(thread_events.load(std::sync::atomic::Ordering::Relaxed),8);
         }).await.unwrap();
@@ -5531,6 +5544,55 @@ mod member_tests {
 	            let ((),result)=tokio::join!(server,client);assert_eq!(result,Err(Failure::Expired));
 	        }).await.unwrap();
 		}
+	}
+
+	#[test]
+	fn three_range_member_subscriptions_keep_anchor_and_bound_viewport() {
+		assert!(validate_member_ranges(&[[0, 99]]));
+		assert!(validate_member_ranges(&[[0, 99], [100, 199]]));
+		assert!(validate_member_ranges(&[[0, 99], [300, 399]]));
+		assert!(validate_member_ranges(&[[0, 99], [200, 299], [300, 399]]));
+		// Disjoint 2-range or 3-range without [0, 99] anchor is rejected.
+		assert!(!validate_member_ranges(&[[100, 199], [300, 399]]));
+		assert!(!validate_member_ranges(&[
+			[100, 199],
+			[200, 299],
+			[300, 399]
+		]));
+		assert!(!validate_member_ranges(&[[0, 99], [200, 299], [400, 499]]));
+		assert!(!validate_member_ranges(&[
+			[0, 99],
+			[100, 199],
+			[200, 299],
+			[300, 399]
+		]));
+
+		assert_eq!(subscription_span(&[[0, 99]]), (0, 100));
+		assert_eq!(subscription_span(&[[0, 99], [100, 199]]), (0, 200));
+		assert_eq!(subscription_span(&[[0, 99], [300, 399]]), (300, 100));
+		assert_eq!(
+			subscription_span(&[[0, 99], [200, 299], [300, 399]]),
+			(200, 200)
+		);
+
+		let mut list = ActiveMembers::new(MemberSubscription {
+			thread: false,
+			guild: Id(1),
+			channel: Id(2),
+			request: 1,
+			list_id: "everyone".into(),
+			ranges: vec![[0, 99], [200, 299], [300, 399]],
+		});
+		assert_eq!(list.start, 200);
+		assert_eq!(list.slots.len(), 200);
+		// Anchor [0, 99] SYNC is cleanly ignored without disturbing the [200, 399] mirror.
+		list.update(
+			decode(br#"{"guild_id":"1","id":"everyone","member_count":450,"ops":[{"op":"SYNC","range":[0,99],"items":[{"member":{"user":{"id":"10","username":"Anchor"}}}]},{"op":"SYNC","range":[200,299],"items":[{"member":{"user":{"id":"210","username":"Scrolled"}}}]}]}"#)
+				.unwrap(),
+		)
+		.unwrap();
+		assert!(list.synced);
+		assert_eq!(person(&list, 0).user.id, Id(210));
 	}
 }
 

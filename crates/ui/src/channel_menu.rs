@@ -50,6 +50,7 @@ struct Dialog {
 pub(super) struct ChannelMenu {
 	posts: crate::post_menu::PostMenu,
 	pub invite_requested: Option<(Id, Id)>,
+	pub voice_status_requested: Option<Id>,
 	pub shortcut_requested: Option<crate::shortcuts::Intent>,
 	pub device_shortcut_requested: Option<crate::shortcuts::Intent>,
 	pub categories_collapsed_requested: Option<bool>,
@@ -296,6 +297,20 @@ impl ChannelMenu {
 				.clicked()
 			{
 				self.invite_requested = Some((guild, channel.id));
+				self.generation = state.generation;
+				ui.close();
+			}
+			if channel.kind == 2
+				&& state.can_set_voice_channel_status(channel.id)
+				&& row(
+					ui,
+					"voice-status-set-action",
+					!state.voice_status_edit_pending(channel.id),
+					false,
+				)
+				.clicked()
+			{
+				self.voice_status_requested = Some(channel.id);
 				self.generation = state.generation;
 				ui.close();
 			}

@@ -2799,6 +2799,47 @@ impl MessagingUi {
 				);
 			}
 		}
+		if let Some(effect) = state.active_voice_effect(entry.channel, entry.participant.user) {
+			let pill = egui::Rect::from_min_size(
+				rect.left_top() + egui::vec2(8.0, 8.0),
+				egui::vec2(28.0, 24.0),
+			);
+			ui.painter().rect(
+				pill,
+				12,
+				colors.surface,
+				egui::Stroke::new(1.0, colors.accent),
+				egui::StrokeKind::Inside,
+			);
+			if let Some(emoji) = effect.emoji_name.as_deref() {
+				if let Some(image) = effect
+					.emoji_id
+					.is_none()
+					.then(|| crate::emoji::image(ui.ctx(), emoji, 16.0))
+					.flatten()
+				{
+					image.paint_at(
+						ui,
+						egui::Rect::from_center_size(pill.center(), egui::vec2(16.0, 16.0)),
+					);
+				} else {
+					ui.painter().text(
+						pill.center(),
+						egui::Align2::CENTER_CENTER,
+						emoji,
+						egui::FontId::proportional(14.0),
+						colors.text_strong,
+					);
+				}
+			} else {
+				crate::icons::paint(
+					ui.painter(),
+					crate::icons::Icon::Soundboard,
+					pill.shrink(5.0),
+					colors.accent,
+				);
+			}
+		}
 		self.voice_participant_menu(&avatar, state, entry);
 		if inactive {
 			let label = crate::i18n::translate(if ringing {
@@ -5250,6 +5291,136 @@ impl MessagingUi {
 		}
 	}
 
+	pub(super) fn open_voice_status_editor(&mut self, state: &mut State, channel: Id) {
+		if !state.can_set_voice_channel_status(channel) {
+			return;
+		}
+		state.clear_voice_status_edit_error(channel);
+		let current = state
+			.voice_channel_status(channel)
+			.unwrap_or_default()
+			.to_owned();
+		self.voice_status_editor = Some((state.generation, channel, current, false));
+	}
+
+	pub(super) fn show_voice_status_dialog(
+		&mut self,
+		ctx: &egui::Context,
+		state: &mut State,
+		commands: &mut Vec<Command>,
+	) {
+		let Some((generation, channel, mut draft, mut submitted)) = self.voice_status_editor.take()
+		else {
+			return;
+		};
+		if generation != state.generation || !state.can_set_voice_channel_status(channel) {
+			return;
+		}
+		let pending = state.voice_status_edit_pending(channel);
+		let error = state.voice_status_edit_error(channel);
+		if submitted && !pending && error.is_none() {
+			return;
+		}
+		let channel_name = state
+			.channel(channel)
+			.map(|c| c.name.clone())
+			.unwrap_or_default();
+		let mut keep_open = true;
+		let mut submit_text: Option<String> = None;
+		let response = crate::dialog::Dialog::new(
+			("voice-channel-status", generation, channel),
+			crate::i18n::translate("voice-status-dialog-title"),
+		)
+		.subtitle(channel_name)
+		.width(440.0)
+		.show(ctx, |d| {
+			d.content(|ui| {
+				let colors = design::palette(ui);
+				ui.label(
+					RichText::new(crate::i18n::translate("voice-status-dialog-hint"))
+						.size(13.0)
+						.color(colors.muted),
+				);
+				ui.add_space(8.0);
+				let edit = ui.add_enabled(
+					!pending,
+					egui::TextEdit::singleline(&mut draft)
+						.desired_width(f32::INFINITY)
+						.hint_text(crate::i18n::translate("voice-status-dialog-placeholder"))
+						.char_limit(client_core::voice::MAX_CHANNEL_STATUS_CHARS),
+				);
+				if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !pending {
+					submit_text = Some(draft.clone());
+				}
+				ui.add_space(4.0);
+				ui.label(
+					RichText::new(format!(
+						"{} / {}",
+						draft.chars().count(),
+						client_core::voice::MAX_CHANNEL_STATUS_CHARS
+					))
+					.size(11.0)
+					.color(colors.muted),
+				);
+				if let Some(failure) = error {
+					ui.add_space(6.0);
+					crate::dialog::notice(
+						ui,
+						crate::dialog::Level::Error,
+						&crate::i18n::translate_if_key(failure.label()),
+					);
+				}
+			});
+			d.footer(|ui| {
+				if ui
+					.add_enabled_ui(!pending, |ui| {
+						crate::dialog::action(
+							ui,
+							"voice-status-save",
+							crate::dialog::Action::Primary,
+						)
+					})
+					.inner
+					.clicked()
+				{
+					submit_text = Some(draft.clone());
+				}
+				if state.voice_channel_status(channel).is_some()
+					&& ui
+						.add_enabled_ui(!pending, |ui| {
+							crate::dialog::action(
+								ui,
+								"voice-status-clear",
+								crate::dialog::Action::Outline,
+							)
+						})
+						.inner
+						.clicked()
+				{
+					submit_text = Some(String::new());
+				}
+				if crate::dialog::action(ui, "dialog-module-cancel", crate::dialog::Action::Neutral)
+					.clicked()
+				{
+					keep_open = false;
+				}
+			});
+		});
+		if response.close || !keep_open {
+			state.clear_voice_status_edit_error(channel);
+			return;
+		}
+		if let Some(text) = submit_text
+			&& let Some(command) = state.set_voice_channel_status(channel, &text)
+		{
+			draft = text;
+			submitted = true;
+			commands.push(command);
+			ctx.request_repaint();
+		}
+		self.voice_status_editor = Some((generation, channel, draft, submitted));
+	}
+
 	/// Session-only soundboard playback level; unset is 100%.
 	pub fn voice_soundboard_volume(&self) -> u16 {
 		self.voice_soundboard_volume.unwrap_or(100).min(100)
@@ -5269,7 +5440,9 @@ impl MessagingUi {
 				egui::Frame::popup(ui.style())
 					.inner_margin(16)
 					.show(ui, |ui| {
-						self.soundboard_panel(ui, state, &mut commands);
+						ui.vertical(|ui| {
+							self.soundboard_panel(ui, state, &mut commands);
+						});
 					});
 			});
 		}
@@ -5640,6 +5813,27 @@ impl MessagingUi {
 		} else {
 			false
 		};
+		let mut emoji_reaction: Option<&'static str> = None;
+		if state.can_send_voice_emoji_effect() {
+			ui.separator();
+			ui.label(
+				RichText::new(crate::i18n::translate("voice-reactions-title"))
+					.size(13.0)
+					.color(colors.muted),
+			);
+			ui.horizontal_wrapped(|ui| {
+				for emoji in ["👍", "❤️", "😂", "🎉", "🔥", "👏"] {
+					let button = match crate::emoji::image(ui.ctx(), emoji, 18.0) {
+						Some(image) => egui::Button::image(image).min_size(egui::vec2(32.0, 28.0)),
+						None => egui::Button::new(RichText::new(emoji).size(15.0))
+							.min_size(egui::vec2(32.0, 28.0)),
+					};
+					if ui.add(button).clicked() {
+						emoji_reaction = Some(emoji);
+					}
+				}
+			});
+		}
 		ui.separator();
 		ui.scope(|ui| {
 			ui.spacing_mut().item_spacing.y = 4.0;
@@ -5656,6 +5850,12 @@ impl MessagingUi {
 			)
 			.labelled_by(label.id);
 		});
+		if let Some(emoji) = emoji_reaction
+			&& let Some(command) = state.send_voice_emoji_effect(emoji.into(), None)
+		{
+			commands.push(command);
+			ui.ctx().request_repaint();
+		}
 		if let Some(choice) = source_choice {
 			commands.extend(state.choose_soundboard_source(choice));
 			return;
