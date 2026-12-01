@@ -383,7 +383,6 @@ impl Connection {
                 let mut sticker_detail:Option<AbortTask>=None;
                 // Default, current and external catalogs, playback, and one preference transaction.
                 let mut soundboard:[Option<AbortTask>;6]=[None,None,None,None,None,None];
-                let mut discovery_read:[Option<AbortTask>;2]=[None,None];
                 let mut poll_voters:Option<AbortTask>=None;
                 let mut reaction_read:Option<AbortTask>=None;
                 let mut ringing:Option<AbortTask>=None;
@@ -757,26 +756,6 @@ impl Connection {
                                 gifs=Some(AbortTask(tokio::spawn(async move {
                                     let event=api.execute(command).await;
                                     let failure=match &event {Event::Gifs{result:Err(f),..} if f.ends_session() && *f!=Failure::Capacity=>Some(*f),_=>None};
-                                    let error=emit(event).err().or(failure);
-                                    if let Some(error)=error {api.stop();let _=finished.send(Some(error));}
-                                    wake.request_repaint();
-                                })));
-                                continue;
-                            }
-                            if let Command::Discovery(request)=&command && !matches!(request,client_core::discovery::Request::Join{..}) {
-                                let slot=usize::from(!matches!(request,client_core::discovery::Request::Categories{..}));
-                                drop(discovery_read[slot].take());
-                                let api=api.clone();let emit=emit.clone();let finished=finished.clone();let wake=wake.clone();
-                                discovery_read[slot]=Some(AbortTask(tokio::spawn(async move {
-                                    let event=api.execute(command).await;
-                                    let failure=match &event {
-                                        Event::Discovery(
-                                            client_core::discovery::Event::Categories{result:Err(f),..}
-                                            | client_core::discovery::Event::Guilds{result:Err(f),..}
-                                            | client_core::discovery::Event::Preview{result:Err(f),..}
-                                        ) if f.ends_session() && *f!=Failure::Capacity=>Some(*f),
-                                        _=>None,
-                                    };
                                     let error=emit(event).err().or(failure);
                                     if let Some(error)=error {api.stop();let _=finished.send(Some(error));}
                                     wake.request_repaint();

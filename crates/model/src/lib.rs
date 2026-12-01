@@ -24,7 +24,6 @@ pub mod application_commands;
 pub mod automod;
 pub mod command_permissions;
 pub mod community_admin;
-pub mod discovery;
 mod image_sharing;
 pub mod moderation;
 

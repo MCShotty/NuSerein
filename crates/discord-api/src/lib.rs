@@ -17,7 +17,6 @@ mod preferences_sync;
 
 mod community;
 pub mod detectable;
-mod discovery;
 pub mod external_assets;
 mod forum;
 mod gif_favorites;

@@ -4,16 +4,16 @@ Recent synthetic/offline measurements are workload-specific. They do not establi
 performance, universal device results or application-wide memory bounds. The older upstream PR screenshot,
 log and per-run evidence archive has been removed; the summaries below retain the useful results.
 
-## Discord desktop parity wave (`a9e551e` baseline)
+## Discord desktop parity wave (`a9e551e` baseline → `a7003e8`)
 
-Compared baseline `a9e551e` with the Discord desktop parity pass (native Server Discovery,
-spam-only DM management & `first_dm`/per-message reporting, audible entrance playback & Voice
-Reactions, desktop keyboard shortcuts, voice channel status editing, poll voter lists, and
-3-range member subscriptions) on Linux 6.18.65 x86_64 (2 vCPU Intel Xeon @ 2.30 GHz, 7.8 GiB RAM),
+Compared baseline `a9e551e` with `a7003e8` (spam-only DM management & `first_dm`/per-message
+reporting, audible entrance playback & Voice Reactions, desktop keyboard shortcuts, voice channel
+status editing, poll voter lists, 3-range member subscriptions, plus native Server Discovery prior
+to its subsequent removal) on Linux 6.18.65 x86_64 (2 vCPU Intel Xeon @ 2.30 GHz, 7.8 GiB RAM),
 using locked Rust 1.98.1 release builds (`opt-level = 3`, `lto = "fat"`, `codegen-units = 1`,
 `strip = "symbols"`, `--no-default-features` with voice included for packaging).
 
-| Metric / method | Baseline (`a9e551e`) | After | Delta |
+| Metric / method | Baseline (`a9e551e`) | `a7003e8` | Delta |
 | --- | ---: | ---: | ---: |
 | Synthetic reducer replay, 100,000 events (unpinned, 1 warmup + 5 alternating) | 146.96 ms (143.28–158.31) | 154.75 ms (145.47–157.34) | +7.79 ms (+5.3%, overlapping ranges) |
 | Synthetic reducer replay, 100,000 events (`taskset -c 0`, 1 warmup + 5 alternating) | 135.02 ms (133.93–138.92) | 141.93 ms (134.28–150.43) | +6.91 ms (+5.1%) |
@@ -23,11 +23,11 @@ using locked Rust 1.98.1 release builds (`opt-level = 3`, `lto = "fat"`, `codege
 | Linux compressed `.deb` package | 144,019,964 B | 144,098,936 B | +78,972 B (+0.05%) |
 
 Distinct binary SHA-256 prefixes were verified for each pair (`replay-bench`: `909def76` vs
-`5f0af9e4`; `serein`: `5de40c6b` vs `b8e843cf`; `.deb`: `baf247fe` vs `974f3248`). Both
-batches of `replay-bench` showed a ~5% median increase on this shared virtualized 2-vCPU host
-(with overlapping unpinned sample ranges); the cause was not profiled separately. `replay-bench`
-does not measure process RSS, idle CPU, UI frame latency, Windows/macOS package sizes, or live
-Discord behavior; native Windows and macOS package sizes rely on hosted CI.
+`5f0af9e4`; `serein`: `5de40c6b` vs `b8e843cf`; `.deb`: `baf247fe` vs `974f3248`). A subsequent
+commit on the same branch removed native Server Discovery (reducing code surface) without
+re-running the 30-minute fat-LTO Linux `.deb` package build locally; updated package sizes are
+covered by hosted CI. `replay-bench` does not measure process RSS, idle CPU, UI frame latency,
+Windows/macOS package sizes, or live Discord behavior.
 
 ## Chat actions and Gateway recovery
 

@@ -170,7 +170,6 @@ impl eframe::App for Preview {
 				),
 
 				client_core::Command::Report(request) => test_support::report_demo(*request),
-				client_core::Command::Discovery(request) => test_support::discovery_demo(request),
 				client_core::Command::FirstDirectMessage { channel, request } => {
 					let first = self
 						.state
@@ -1253,7 +1252,6 @@ const PREVIEW_PAGES: &[&str] = &[
 	"screen-share",
 	"call-soundboard",
 	"spam-review",
-	"discover",
 	"emoji",
 	"gif-favorites",
 ];
@@ -1897,17 +1895,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 						generation: state.generation,
 						event,
 					});
-				}
-			} else if page == "discover" {
-				let mut init_commands = Vec::new();
-				messaging.open_discover(&mut state, &mut init_commands);
-				for command in init_commands {
-					if let client_core::Command::Discovery(request) = command {
-						state.apply(client_core::Envelope {
-							generation: state.generation,
-							event: test_support::discovery_demo(request),
-						});
-					}
 				}
 			} else {
 				if page == "voice" {

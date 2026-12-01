@@ -2,7 +2,7 @@
 use super::{
 	Channel, ChannelPatch, CustomEmoji, Guild, GuildPatch, Id, Member, MemberList, MemberPresence,
 	MemberSlot, Message, MessagePatch, Patch, PreparedStartup, Reply, Sticker, User, UserProfile,
-	application_commands, auth, captcha, channel_actions, community, custom_emoji_bytes, discovery,
+	application_commands, auth, captcha, channel_actions, community, custom_emoji_bytes,
 	group_actions, inbox, interactions, member_guide, member_search, mfa, notifications,
 	onboarding, owned_cosmetics, permissions, polls, presence, reactions, read_state,
 	reply_previews, reporting, search, server_actions, server_admin, server_profile,
@@ -23,7 +23,6 @@ pub enum Event {
 	CommunityFence(u64),
 	Polls(polls::Event),
 	Soundboard(soundboard::Event),
-	Discovery(discovery::Event),
 	StickerEntitlement {
 		user: Id,
 		premium_type: Patch<u8>,
@@ -655,7 +654,6 @@ impl Event {
 				Self::GuildEmojis { emojis, .. } => custom_emoji_bytes(emojis),
 				Self::GuildStickers { stickers, .. } => sticker_bytes(stickers),
 				Self::Soundboard(event) => event.bytes(),
-				Self::Discovery(event) => event.bytes(),
 				Self::StickerPacks(result) => result.as_ref().map_or(0, stickers::pack_bytes),
 				Self::Sticker { result, .. } => result.as_ref().map_or(0, Sticker::heap_bytes),
 				Self::GuildChanged(patch) => [&patch.name, &patch.icon]

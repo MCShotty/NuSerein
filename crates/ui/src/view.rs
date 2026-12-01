@@ -288,7 +288,6 @@ impl MessagingUi {
 						scope_guild,
 						action == model::KeybindAction::PreviousChannel,
 					) {
-						self.discovery.close();
 						self.guild = state.channel(channel).and_then(|c| c.guild);
 						if let Some(command) = state.select(channel) {
 							commands.push(command);
@@ -304,7 +303,6 @@ impl MessagingUi {
 						self.guild,
 						action == model::KeybindAction::PreviousServer,
 					) {
-						self.discovery.close();
 						self.guild = next_guild;
 						self.search.open = false;
 						match next_guild {
@@ -1109,17 +1107,10 @@ impl MessagingUi {
 							);
 						});
 				}
-				if state.selected.is_some() || self.guild.is_some() {
-					self.discovery.close();
-				}
 				if state.selected.is_none() && self.guild.is_none() {
 					self.call_bar(ui, state, &mut commands, None);
 					self.timeline.download.show_status(ui);
-					if self.discovery.open {
-						self.show_discover(ui, state, &mut commands);
-					} else {
-						self.friends_page(ui, state, &mut commands);
-					}
+					self.friends_page(ui, state, &mut commands);
 					return;
 				}
 				if let Some(channel) = state.selected.filter(|channel| state.spam_direct(*channel))

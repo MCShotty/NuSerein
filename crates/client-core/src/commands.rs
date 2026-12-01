@@ -1,10 +1,10 @@
 //! Commands emitted by the state owner; transports execute them outside rendering.
 use super::{
 	Envelope, Event, Freshness, Id, Reply, State, application_commands, auth, captcha,
-	channel_actions, community, discovery, group_actions, guild_creation, inbox, interactions,
-	member_guide, member_search, mfa, onboarding, owned_cosmetics, polls, preload, reactions,
-	read_state, reply_previews, reporting, server_actions, server_admin, server_profile,
-	server_settings, soundboard, user_actions, voice,
+	channel_actions, community, group_actions, guild_creation, inbox, interactions, member_guide,
+	member_search, mfa, onboarding, owned_cosmetics, polls, preload, reactions, read_state,
+	reply_previews, reporting, server_actions, server_admin, server_profile, server_settings,
+	soundboard, user_actions, voice,
 };
 
 pub enum Command {
@@ -41,7 +41,6 @@ pub enum Command {
 	},
 	Polls(polls::Request),
 	Soundboard(soundboard::Request),
-	Discovery(discovery::Request),
 	StickerPacks,
 	Sticker(Id),
 	Interaction(interactions::Request),
@@ -377,10 +376,6 @@ impl State {
 		}
 		if let Command::Soundboard(request) = &command {
 			self.soundboard_rejected(request);
-			return;
-		}
-		if let Command::Discovery(request) = &command {
-			self.discovery_rejected(request);
 			return;
 		}
 		match &command {

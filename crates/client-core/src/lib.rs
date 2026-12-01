@@ -20,7 +20,6 @@ pub mod auth;
 pub mod captcha;
 pub mod channel_actions;
 pub mod community;
-pub mod discovery;
 pub mod expressions;
 pub mod fingerprint;
 pub mod force_sync_apply;
@@ -154,7 +153,6 @@ pub struct State {
 	pub premium_type: u8,
 	pub stickers: stickers::Stickers,
 	pub soundboard: soundboard::Soundboard,
-	pub discovery: discovery::Discovery,
 	pub interactions: interactions::Interactions,
 	pub application_commands: application_commands::Catalog,
 	pub game_mentions: game_mentions::Catalog,
@@ -461,7 +459,6 @@ impl Default for State {
 			search: None,
 			inbox: Default::default(),
 			reporting: Default::default(),
-			discovery: Default::default(),
 			search_request: 0,
 			gifs: gifs::Gifs::default(),
 			pins_changed: None,

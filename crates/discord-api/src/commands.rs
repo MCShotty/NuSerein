@@ -985,7 +985,6 @@ impl DiscordApi {
 					},
 				})
 			}
-			Command::Discovery(request) => Event::Discovery(self.discovery(request).await),
 			Command::StickerPacks => Event::StickerPacks(
 				self.request_limited(
 					Method::GET,

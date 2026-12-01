@@ -622,7 +622,6 @@ impl Desktop {
 					result: Ok(()),
 				}),
 				Command::Soundboard(_) => return,
-				Command::Discovery(request) => test_support::discovery_demo(request),
 				Command::Reactions(command) => {
 					use client_core::reactions::{Command as R, Event as E};
 					Event::Reactions(match command {

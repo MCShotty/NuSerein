@@ -74,9 +74,6 @@ impl RequestView {
 	}
 }
 impl Friends {
-	pub(super) fn close_direct_requests_view(&mut self) {
-		self.direct_requests = None;
-	}
 	fn matches(&self, state: &State, user: &model::User, query: &str) -> bool {
 		if self.tab == Tab::Online {
 			let (status, _, _, _) = profiles::presence(state, user.id, None);
@@ -895,9 +892,10 @@ impl MessagingUi {
 				.wrap(),
 			);
 			ui.add_space(8.0);
-			if design::secondary_button(ui, &language.text("friends-explore-servers")).clicked() {
-				self.open_discover(state, commands);
-			}
+			ui.hyperlink_to(
+				language.text("friends-explore-servers"),
+				crate::join_server::PUBLIC_SERVER_DIRECTORY,
+			);
 		});
 	}
 	fn friend_requests_page(

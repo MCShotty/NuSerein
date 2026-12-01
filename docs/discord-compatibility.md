@@ -480,7 +480,7 @@ workflow/schema evidence, not a completed client comparison.
 | Privacy / notification overview | Native profile visibility, content-filter preferences and private account overview in #13; notifications extended in #8 | Service classification remains authoritative; preference acknowledgement does not prove enforcement |
 | Accessibility / desktop layout | Native focus, scaling, reduced motion and IME-safe settings; added accessibility controls in #13 | Full assistive-technology, RTL and physical narrow-window/platform comparison remains unverified |
 | Activities | Games and Activities excluded by the owner | No embedded-app webview or game integration added |
-| Overlay / discovery / commerce | Native Server Discovery added (categories, search, cards, confirmed join; `/guilds/{id}/preview` documented, catalog/search/join unofficial & live-unverified); external handoffs do not count as native parity | No purchase, subscription checkout, or OS-level in-game overlay support is implied |
+| Overlay / discovery / commerce | Capability assessment required; external handoffs do not count as native parity | No purchase, subscription or overlay support is implied |
 
 Integration candidates were checked against their remote heads on October 17: recent
 mentions #599 (`d253542`), soundboard #579 (`aa9c1dc`), playback controls #662
@@ -2587,10 +2587,6 @@ and uses the unofficial `/reporting/menu/first_dm` and `/reporting/first_dm` rou
 previewed rows and the confirmed **Continue in Discord** handoff; normal-account acceptance remains
 **live-unverified**.
 
-Native **Discover Servers** uses the documented `GET /guilds/{id}/preview` route alongside the
-unofficial `/discovery-categories`, `/discoverable-guilds`, `/guild-discovery/search`, and
-`PUT /guilds/{id}/members/@me?lurker=false` routes (all bounded in wire size and item count, with
-explicit join confirmation and captcha handoff; normal-account acceptance is **live-unverified**).
 Poll voter lists use the documented `GET /channels/{id}/polls/{message}/answers/{answer}?limit=100`
 route (bounded to 100 users per single-slot roster). OP 37 `GUILD_SUBSCRIPTIONS_BULK` member list
 subscriptions preserve `[0, 99]` anchored first alongside up to two contiguous scrolled chunks

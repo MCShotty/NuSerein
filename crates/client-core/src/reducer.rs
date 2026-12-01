@@ -77,7 +77,6 @@ impl State {
 			self.interrupt_reaction_preferences();
 			self.interrupt_stickers();
 			self.interrupt_soundboard();
-			self.discovery.reset();
 			self.clear_all_first_direct_message();
 			self.voice.status_edit_pending = None;
 			self.voice.status_edit_error = None;
@@ -564,10 +563,6 @@ impl State {
 			Event::Polls(event) => self.apply_poll(event),
 			Event::Soundboard(event) => {
 				self.apply_soundboard(event);
-				Ok(())
-			}
-			Event::Discovery(event) => {
-				self.apply_discovery(event);
 				Ok(())
 			}
 			Event::Reactions(event) => self.apply_reactions(event),

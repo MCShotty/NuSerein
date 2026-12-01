@@ -79,7 +79,6 @@ pub fn debug_channel_creation(state: client_core::State) {
 }
 mod channel_pill;
 mod community;
-mod discovery;
 mod formatting;
 mod forum;
 mod forum_settings;
@@ -300,7 +299,6 @@ pub struct MessagingUi {
 	mfa: mfa::MfaUi,
 	onboarding: onboarding::OnboardingUi,
 	pub extensions: ExtensionUi,
-	discovery: discovery::DiscoveryUi,
 	friends: friends::Friends,
 	inbox_open: bool,
 	inbox_controls: inbox::Controls,

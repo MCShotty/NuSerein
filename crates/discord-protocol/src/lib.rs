@@ -19,7 +19,6 @@ pub mod community_admin;
 
 pub mod community;
 mod diagnostics;
-pub mod discovery;
 mod embeds;
 mod extra_content;
 pub mod forum;

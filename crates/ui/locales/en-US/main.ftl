@@ -6432,27 +6432,6 @@ dm-requests-review-no-first-message = No reportable first message was found for 
 
 voice-reactions-title = Voice Reactions
 
-discover-title = Discover Servers
-discover-subtitle = Browse public Discord communities by category or keyword. Joining a server always asks for confirmation.
-discover-open-web-directory = Open web directory
-discover-search-placeholder = Search communities…
-discover-search-submit = Search
-discover-search-clear = Clear
-discover-category-all = All
-discover-retry = Retry
-discover-loading = Loading discoverable servers…
-discover-empty = No discoverable servers matched your search.
-discover-badge-verified = Verified
-discover-badge-partnered = Partnered
-discover-counts = { $online } online · { $members } members
-discover-open-server = Open server
-discover-join-server = Join server
-discover-joining = Joining…
-discover-prev-page = Previous
-discover-next-page = Next
-discover-join-confirm-title = Join this server?
-discover-join-confirm-description = Join { $server }? Your account will be added to this public community once Discord confirms.
-
 polls-card-view-voters = View voters
 polls-voters-title = Poll Voters
 polls-voters-loading = Loading voters…
