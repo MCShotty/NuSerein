@@ -1,6 +1,7 @@
 //! Friends overview using the retained relationship/presence state and existing user actions.
 use crate::{
-	MessagingUi, design,
+	MessagingUi,
+	design::{self, LazyHover as _},
 	icons::{self, Icon},
 	profiles, user_menu,
 };
@@ -163,14 +164,27 @@ impl MessagingUi {
 		egui::Frame::new()
 			.inner_margin(egui::Margin::symmetric(design::WORKSPACE_INSET, 12))
 			.show(ui, |ui| {
-				ui.horizontal_wrapped(|ui| {
-					ui.label(design::workspace_title(
-						ui,
-						crate::i18n::translate("channel-list-heading-message-requests"),
-					));
-					if design::text_action(ui, "dm-requests-back-to-friends").clicked() {
-						self.close_direct_requests();
-					}
+				ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+					ui.spacing_mut().item_spacing.x = 8.0;
+					self.inbox_header_button(ui, state, commands);
+					let width = ui.available_width();
+					ui.allocate_ui_with_layout(
+						vec2(width, 0.0),
+						egui::Layout::top_down(egui::Align::Min),
+						|ui| {
+							ui.set_width(width);
+							ui.horizontal_wrapped(|ui| {
+								ui.label(design::workspace_title(
+									ui,
+									crate::i18n::translate("channel-list-heading-message-requests"),
+								));
+								if design::text_action(ui, "dm-requests-back-to-friends").clicked()
+								{
+									self.close_direct_requests();
+								}
+							});
+						},
+					);
 				});
 				if self.friends.direct_requests.is_none() {
 					return;
@@ -219,14 +233,12 @@ impl MessagingUi {
 								} else {
 									channel.name.as_str()
 								};
-								if ui
-									.add_sized(
-										[ui.available_width(), 36.0],
-										egui::Button::new(label).truncate(),
-									)
-									.on_hover_text(label)
-									.clicked()
-								{
+								let icon = if channel.kind == 1 {
+									Icon::Profile
+								} else {
+									Icon::People
+								};
+								if direct_request_row(ui, icon, label).clicked() {
 									selected = Some(channel.id);
 								}
 							});
@@ -340,71 +352,101 @@ impl MessagingUi {
 				}
 			}
 		}
+		let colors = design::palette(ui);
 		egui::Frame::new()
 			.inner_margin(egui::Margin::symmetric(design::WORKSPACE_INSET, 12))
 			.show(ui, |ui| {
-				ui.horizontal_wrapped(|ui| {
-					ui.label(design::workspace_title(
-						ui,
-						crate::i18n::translate("dm-requests-spam"),
-					));
-					if design::text_action(ui, "dm-requests-back-to-requests").clicked() {
-						state.open_home();
-						self.guild = None;
-						self.search.open = false;
-						self.friends.direct_requests = Some((state.generation, true));
-					}
+				ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+					ui.spacing_mut().item_spacing.x = 8.0;
+					self.inbox_header_button(ui, state, commands);
+					let width = ui.available_width();
+					ui.allocate_ui_with_layout(
+						vec2(width, 0.0),
+						egui::Layout::top_down(egui::Align::Min),
+						|ui| {
+							ui.set_width(width);
+							ui.horizontal_wrapped(|ui| {
+								ui.label(design::workspace_title(
+									ui,
+									crate::i18n::translate("dm-requests-spam"),
+								));
+								if design::text_action(ui, "dm-requests-back-to-requests").clicked()
+								{
+									state.open_home();
+									self.guild = None;
+									self.search.open = false;
+									self.friends.direct_requests = Some((state.generation, true));
+								}
+							});
+						},
+					);
 				});
 				if state.selected != Some(channel) {
 					return;
 				}
 				if !allowed {
+					ui.add_space(6.0);
 					ui.weak(crate::i18n::translate("dm-requests-review-unavailable"));
 					return;
 				}
-				ui.weak(crate::i18n::translate("dm-requests-review-text-only"));
-				if state.spam_request_is_resolvable(channel) {
-					self.spam_request_actions(ui, state, channel, commands);
-				} else {
-					self.spam_only_actions(ui, state, channel, commands);
-				}
-				self.spam_report_action(ui, state, channel, commands);
+				ui.add_space(6.0);
+				design::notice(ui, design::Level::Info, "dm-requests-review-text-only");
+				ui.add_space(8.0);
+				let resolvable = state.spam_request_is_resolvable(channel);
+				let reload_clicked =
+					self.spam_review_actions(ui, state, channel, resolvable, commands);
 				if state.spam_request_waiting(channel) {
-					ui.horizontal(|ui| {
+					ui.add_space(4.0);
+					ui.horizontal_wrapped(|ui| {
 						ui.add(design::Busy::new());
 						ui.label(crate::i18n::translate("dm-requests-review-confirming"));
 					});
 				} else if let Some(failure) = state.spam_request_failure(channel) {
-					let colors = design::palette(ui);
-					ui.colored_label(
-						colors.danger,
-						crate::i18n::translate_if_key(failure.label()),
-					);
+					ui.add_space(4.0);
+					design::notice(ui, design::Level::Error, failure.label());
 				}
-				ui.weak(crate::i18n::translate(
-					if state.spam_request_is_resolvable(channel) {
-						"dm-requests-review-report-in-discord"
-					} else {
-						"dm-requests-review-manage-in-discord"
-					},
-				));
-				self.spam_request_handoff(ui, state, channel);
+				let first_loading = state.first_direct_message_loading(channel);
+				let first_error = state.first_direct_message_error(channel);
+				let first_missing = state.first_direct_message_loaded(channel)
+					&& state.first_direct_message(channel).is_none();
+				if first_loading {
+					ui.add_space(4.0);
+					ui.horizontal_wrapped(|ui| {
+						ui.add(design::Busy::new());
+						ui.label(crate::i18n::translate(
+							"dm-requests-review-loading-first-message",
+						));
+					});
+				} else if let Some(error) = first_error {
+					ui.add_space(4.0);
+					design::notice(ui, design::Level::Error, error.label());
+				} else if first_missing {
+					ui.add_space(4.0);
+					design::hint(ui, "dm-requests-review-no-first-message");
+				}
 				if state.freshness == Freshness::Loading || state.history_pending {
+					ui.add_space(4.0);
 					ui.horizontal_wrapped(|ui| {
 						ui.add(design::Busy::new());
 						ui.label(crate::i18n::translate("dm-review-loading-history"));
 					});
-				} else if ui
-					.add_enabled(
-						state.demo || state.gateway_connected,
-						egui::Button::new(crate::i18n::translate("dm-requests-reload-history")),
-					)
-					.clicked()
-				{
+				}
+				ui.add_space(4.0);
+				self.spam_request_handoff(
+					ui,
+					state,
+					channel,
+					resolvable,
+					first_error.is_some() || first_missing,
+				);
+				if reload_clicked {
 					commands.push(state.history(None));
 					return;
 				}
+				ui.add_space(6.0);
+				ui.separator();
 				if state.freshness == Freshness::Unavailable {
+					ui.add_space(6.0);
 					ui.weak(crate::i18n::translate("dm-requests-review-unavailable"));
 					return;
 				}
@@ -421,6 +463,7 @@ impl MessagingUi {
 					.collect();
 				if !state.history_pending {
 					if state.history_failure().is_some() {
+						ui.add_space(6.0);
 						design::notice(
 							ui,
 							design::Level::Warning,
@@ -440,6 +483,7 @@ impl MessagingUi {
 							},
 						);
 					} else if rows.is_empty() && state.freshness == Freshness::Fresh {
+						ui.add_space(6.0);
 						ui.weak(crate::i18n::translate("dm-requests-review-no-history"));
 					}
 				}
@@ -454,36 +498,79 @@ impl MessagingUi {
 						for message in rows.into_iter().rev() {
 							let target = model::reporting::Target::message(channel, message.id);
 							let reportable = state.can_report_message(target);
-							if state.user_blocked(message.author.id) == Some(true)
-								|| state.user_ignored(message.author.id) == Some(true)
-							{
-								ui.weak(crate::i18n::translate("dm-requests-review-hidden"));
-							} else {
-								ui.horizontal_wrapped(|ui| {
-									ui.strong(&message.author.name);
-									if reportable
-										&& ui
-											.small_button(crate::i18n::translate(
-												"dm-requests-review-report-message",
-											))
-											.clicked()
+							egui::Frame::new()
+								.inner_margin(egui::Margin::symmetric(4, 8))
+								.show(ui, |ui| {
+									ui.set_width(ui.available_width());
+									if state.user_blocked(message.author.id) == Some(true)
+										|| state.user_ignored(message.author.id) == Some(true)
 									{
-										report_message = Some(target);
+										ui.weak(crate::i18n::translate(
+											"dm-requests-review-hidden",
+										));
+									} else {
+										ui.horizontal(|ui| {
+											ui.set_width(ui.available_width());
+											ui.with_layout(
+												egui::Layout::right_to_left(egui::Align::Center),
+												|ui| {
+													if reportable
+														&& design::text_action(
+															ui,
+															"dm-requests-review-report-message",
+														)
+														.clicked()
+													{
+														report_message = Some(target);
+													}
+													ui.with_layout(
+														egui::Layout::left_to_right(
+															egui::Align::Center,
+														),
+														|ui| {
+															ui.spacing_mut().item_spacing.x = 8.0;
+															design::truncated_label(
+																ui,
+																design::semibold(
+																	ui,
+																	&message.author.name,
+																	14.0,
+																)
+																.color(colors.text_strong),
+															);
+															if let Some(time) =
+																spam_message_timestamp(message.id)
+															{
+																ui.label(
+																	RichText::new(
+																		crate::local_time::header(
+																			time,
+																		),
+																	)
+																	.size(12.0)
+																	.color(colors.muted),
+																)
+																.on_hover_text_with(|| {
+																	crate::local_time::full(time)
+																});
+															}
+														},
+													);
+												},
+											);
+										});
+										ui.add_space(4.0);
+										if message.content.is_empty()
+											|| crate::embeds::has_spoilers(&message)
+										{
+											ui.weak(crate::i18n::translate(
+												"dm-requests-review-hidden",
+											));
+										} else {
+											paint_spam_preview_text(ui, &message.content);
+										}
 									}
 								});
-								if message.content.is_empty()
-									|| crate::embeds::has_spoilers(&message)
-								{
-									ui.weak(crate::i18n::translate("dm-requests-review-hidden"));
-								} else {
-									let mut text: String =
-										message.content.chars().take(1200).collect();
-									if text.len() < message.content.len() {
-										text.push('…');
-									}
-									ui.add(egui::Label::new(text).wrap());
-								}
-							}
 							ui.separator();
 						}
 					});
@@ -494,88 +581,177 @@ impl MessagingUi {
 				}
 			});
 	}
-	fn spam_only_actions(
+	fn spam_review_actions(
 		&mut self,
 		ui: &mut egui::Ui,
 		state: &mut State,
 		channel: model::Id,
+		resolvable: bool,
 		commands: &mut Vec<Command>,
-	) {
+	) -> bool {
+		use model::Freshness;
 		let scope = (state.generation, channel);
-		let connected = !state.demo
+		let mut reload_clicked = false;
+		let mut ignore_btn = None;
+		let mut close_btn = None;
+		let mut block_btn = None;
+
+		let connected_for_user_actions = !state.demo
 			&& state.auth == client_core::auth::AuthState::Authenticated
 			&& state.gateway_connected
 			&& !state.user_action_pending();
-		let recipient = state
-			.channel(channel)
-			.filter(|c| c.guild.is_none() && c.kind == 1)
-			.and_then(|c| c.recipients.first().map(|u| (u.id, u.name.clone())));
-		let can_close = connected
+		let recipient = (!resolvable)
+			.then(|| {
+				state
+					.channel(channel)
+					.filter(|c| c.guild.is_none() && c.kind == 1)
+					.and_then(|c| c.recipients.first().map(|u| (u.id, u.name.clone())))
+			})
+			.flatten();
+		let can_close = !resolvable
+			&& connected_for_user_actions
 			&& state
 				.channel(channel)
 				.is_some_and(|c| c.guild.is_none() && c.kind == 1);
-		let can_block = connected
+		let can_block = !resolvable
+			&& connected_for_user_actions
 			&& recipient
 				.as_ref()
 				.is_some_and(|(id, _)| state.user_blocked(*id) != Some(true));
-		let can_ignore = connected
+		let can_ignore_user = !resolvable
+			&& connected_for_user_actions
 			&& recipient.as_ref().is_some_and(|(id, _)| {
 				state.user_blocked(*id) == Some(false) && state.user_ignored(*id) == Some(false)
 			});
 		let no_modal = self.friends.spam_handoff.is_none()
+			&& self.friends.spam_confirm.is_none()
 			&& self.friends.spam_close_confirm.is_none()
 			&& self.friends.spam_block_confirm.is_none();
-		let (close_btn, block_btn) = ui
-			.push_id(("spam-only-actions", scope), |ui| {
-				ui.horizontal_wrapped(|ui| {
-					let close_btn = ui
-						.add_enabled_ui(can_close && no_modal, |ui| {
-							design::secondary_button(
-								ui,
-								&crate::i18n::translate("dm-requests-review-close-dm"),
-							)
-						})
-						.inner;
-					let block_btn = if recipient.is_some() {
-						Some(
-							ui.add_enabled_ui(can_block && no_modal, |ui| {
-								design::secondary_button(
-									ui,
-									&crate::i18n::translate("dm-requests-review-block-sender"),
-								)
-							})
-							.inner,
-						)
-					} else {
-						None
-					};
-					if let Some((user_id, _)) = &recipient
-						&& ui
-							.add_enabled_ui(can_ignore && no_modal, |ui| {
-								design::secondary_button(
-									ui,
-									&crate::i18n::translate("dm-requests-review-ignore-sender"),
-								)
-							})
-							.inner
-							.clicked() && let Some(command) = state.set_user_ignored(*user_id, true)
+
+		let can_resolve =
+			self.friends.spam_handoff.is_none() && state.can_resolve_spam_request(channel);
+		let report_loading = state.first_direct_message_loading(channel);
+		let connected_for_report = state.demo
+			|| (state.auth == client_core::auth::AuthState::Authenticated
+				&& state.gateway_connected);
+		let can_report = connected_for_report && !report_loading && no_modal;
+		let history_busy = state.freshness == Freshness::Loading || state.history_pending;
+		let can_reload = (state.demo || state.gateway_connected) && !history_busy && no_modal;
+
+		ui.push_id(("spam-review-actions", scope), |ui| {
+			ui.horizontal_wrapped(|ui| {
+				ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+				if resolvable {
+					if design::button_enabled(
+						ui,
+						can_resolve,
+						"dm-requests-review-accept",
+						design::ButtonKind::Primary,
+					)
+					.clicked() && self.friends.spam_confirm.is_none()
+						&& let Some(command) = state.resolve_spam_request(channel, true)
 					{
 						commands.push(command);
 						ui.ctx().request_repaint();
 					}
-					(close_btn, block_btn)
-				})
-				.inner
-			})
-			.inner;
-		if close_btn.clicked() {
-			self.friends.spam_close_confirm = Some(scope);
-		}
-		if let Some(btn) = &block_btn
-			&& btn.clicked()
-			&& let Some((user_id, _)) = &recipient
+					ignore_btn = Some(design::button_enabled(
+						ui,
+						can_resolve,
+						"dm-requests-review-ignore",
+						design::ButtonKind::Outline,
+					));
+				} else {
+					close_btn = Some(design::button_enabled(
+						ui,
+						can_close && no_modal,
+						"dm-requests-review-close-dm",
+						design::ButtonKind::Outline,
+					));
+					if let Some((user_id, _)) = &recipient {
+						if design::button_enabled(
+							ui,
+							can_ignore_user && no_modal,
+							"dm-requests-review-ignore-sender",
+							design::ButtonKind::Outline,
+						)
+						.clicked() && let Some(command) = state.set_user_ignored(*user_id, true)
+						{
+							commands.push(command);
+							ui.ctx().request_repaint();
+						}
+						block_btn = Some(design::button_enabled(
+							ui,
+							can_block && no_modal,
+							"dm-requests-review-block-sender",
+							design::ButtonKind::Danger,
+						));
+					}
+				}
+				if design::button_enabled(
+					ui,
+					can_report,
+					"dm-requests-review-report-request",
+					design::ButtonKind::Outline,
+				)
+				.clicked()
+				{
+					if let Some(first) = state.first_direct_message(channel) {
+						let target = model::reporting::Target::first_dm(channel, first.id);
+						if let Some(command) = state.open_report(target) {
+							commands.push(command);
+							ui.ctx().request_repaint();
+						}
+					} else if let Some(command) = state.request_first_direct_message(channel) {
+						self.friends.spam_report_pending = Some(scope);
+						commands.push(command);
+						ui.ctx().request_repaint();
+					}
+				}
+				if !history_busy
+					&& design::button_enabled(
+						ui,
+						can_reload,
+						"dm-requests-reload-history",
+						design::ButtonKind::Outline,
+					)
+					.clicked()
+				{
+					reload_clicked = true;
+				}
+			});
+		});
+
+		if let Some(ignore) = &ignore_btn
+			&& ignore.clicked()
 		{
-			self.friends.spam_block_confirm = Some((state.generation, channel, *user_id));
+			self.friends.spam_confirm = Some(scope);
+		}
+		if self.friends.spam_confirm == Some(scope)
+			&& let Some(choice) = crate::dialog::Confirm::new(
+				("ignore-spam-request", scope),
+				"dm-requests-review-ignore-title",
+				"dm-requests-review-ignore-description",
+			)
+			.confirm_label("dm-requests-review-ignore")
+			.danger()
+			.enabled(state.can_resolve_spam_request(channel))
+			.show(ui.ctx())
+		{
+			self.friends.spam_confirm = None;
+			if let Some(ignore) = &ignore_btn {
+				ignore.request_focus();
+			}
+			if choice == crate::dialog::Choice::Confirmed
+				&& let Some(command) = state.resolve_spam_request(channel, false)
+			{
+				commands.push(command);
+				ui.ctx().request_repaint();
+			}
+		}
+		if let Some(close) = &close_btn
+			&& close.clicked()
+		{
+			self.friends.spam_close_confirm = Some(scope);
 		}
 		if self.friends.spam_close_confirm == Some(scope)
 			&& let Some(choice) = crate::dialog::Confirm::new(
@@ -589,13 +765,21 @@ impl MessagingUi {
 			.show(ui.ctx())
 		{
 			self.friends.spam_close_confirm = None;
-			close_btn.request_focus();
+			if let Some(close) = &close_btn {
+				close.request_focus();
+			}
 			if choice == crate::dialog::Choice::Confirmed
 				&& let Some(command) = state.close_dm(channel)
 			{
 				commands.push(command);
 				ui.ctx().request_repaint();
 			}
+		}
+		if let Some(btn) = &block_btn
+			&& btn.clicked()
+			&& let Some((user_id, _)) = &recipient
+		{
+			self.friends.spam_block_confirm = Some((state.generation, channel, *user_id));
 		}
 		if let Some((generation, ch, user_id)) = self.friends.spam_block_confirm
 			&& (generation, ch) == scope
@@ -620,78 +804,28 @@ impl MessagingUi {
 				ui.ctx().request_repaint();
 			}
 		}
+		reload_clicked
 	}
-	fn spam_report_action(
+	fn spam_request_handoff(
 		&mut self,
 		ui: &mut egui::Ui,
-		state: &mut State,
+		state: &State,
 		channel: model::Id,
-		commands: &mut Vec<Command>,
+		resolvable: bool,
+		report_unavailable: bool,
 	) {
 		let scope = (state.generation, channel);
-		let loading = state.first_direct_message_loading(channel);
-		let connected = state.demo
-			|| (state.auth == client_core::auth::AuthState::Authenticated
-				&& state.gateway_connected);
-		let can_click = connected
-			&& !loading
-			&& self.friends.spam_handoff.is_none()
-			&& self.friends.spam_confirm.is_none()
-			&& self.friends.spam_close_confirm.is_none()
-			&& self.friends.spam_block_confirm.is_none();
-		ui.horizontal_wrapped(|ui| {
-			if ui
-				.add_enabled_ui(can_click, |ui| {
-					design::secondary_button(
-						ui,
-						&crate::i18n::translate("dm-requests-review-report-request"),
-					)
-				})
-				.inner
-				.clicked()
-			{
-				if let Some(first) = state.first_direct_message(channel) {
-					let target = model::reporting::Target::first_dm(channel, first.id);
-					if let Some(command) = state.open_report(target) {
-						commands.push(command);
-						ui.ctx().request_repaint();
-					}
-				} else if let Some(command) = state.request_first_direct_message(channel) {
-					self.friends.spam_report_pending = Some(scope);
-					commands.push(command);
-					ui.ctx().request_repaint();
-				}
-			}
-			if loading {
-				ui.add(design::Busy::new());
-				ui.label(crate::i18n::translate(
-					"dm-requests-review-loading-first-message",
-				));
-			} else if let Some(error) = state.first_direct_message_error(channel) {
-				let colors = design::palette(ui);
-				ui.colored_label(colors.danger, crate::i18n::translate_if_key(error.label()));
-			} else if state.first_direct_message_loaded(channel)
-				&& state.first_direct_message(channel).is_none()
-			{
-				ui.weak(crate::i18n::translate(
-					"dm-requests-review-no-first-message",
-				));
-			}
-		});
-	}
-	fn spam_request_handoff(&mut self, ui: &mut egui::Ui, state: &State, channel: model::Id) {
-		let scope = (state.generation, channel);
+		if !resolvable {
+			design::hint(ui, "dm-requests-review-accept-in-discord");
+		} else if report_unavailable {
+			design::hint(ui, "dm-requests-review-report-in-discord");
+		}
 		let button = ui
 			.add_enabled_ui(
 				self.friends.spam_confirm.is_none()
 					&& self.friends.spam_close_confirm.is_none()
 					&& self.friends.spam_block_confirm.is_none(),
-				|ui| {
-					design::secondary_button(
-						ui,
-						&crate::i18n::translate("dm-requests-review-open-discord"),
-					)
-				},
+				|ui| design::text_action(ui, "dm-requests-review-open-discord"),
 			)
 			.inner;
 		if button.clicked() {
@@ -714,64 +848,6 @@ impl MessagingUi {
 			{
 				ui.ctx()
 					.open_url(egui::OpenUrl::new_tab("https://discord.com/app"));
-			}
-		}
-	}
-	fn spam_request_actions(
-		&mut self,
-		ui: &mut egui::Ui,
-		state: &mut State,
-		channel: model::Id,
-		commands: &mut Vec<Command>,
-	) {
-		let scope = (state.generation, channel);
-		let enabled =
-			self.friends.spam_handoff.is_none() && state.can_resolve_spam_request(channel);
-		let ignore = ui
-			.push_id(("spam-request-actions", scope), |ui| {
-				ui.horizontal_wrapped(|ui| {
-					ui.add_enabled_ui(enabled, |ui| {
-						if design::primary_button(
-							ui,
-							&crate::i18n::translate("dm-requests-review-accept"),
-						)
-						.clicked() && self.friends.spam_confirm.is_none()
-							&& let Some(command) = state.resolve_spam_request(channel, true)
-						{
-							commands.push(command);
-							ui.ctx().request_repaint();
-						}
-						design::secondary_button(
-							ui,
-							&crate::i18n::translate("dm-requests-review-ignore"),
-						)
-					})
-					.inner
-				})
-				.inner
-			})
-			.inner;
-		if ignore.clicked() {
-			self.friends.spam_confirm = Some(scope);
-		}
-		if self.friends.spam_confirm == Some(scope)
-			&& let Some(choice) = crate::dialog::Confirm::new(
-				("ignore-spam-request", scope),
-				"dm-requests-review-ignore-title",
-				"dm-requests-review-ignore-description",
-			)
-			.confirm_label("dm-requests-review-ignore")
-			.danger()
-			.enabled(state.can_resolve_spam_request(channel))
-			.show(ui.ctx())
-		{
-			self.friends.spam_confirm = None;
-			ignore.request_focus();
-			if choice == crate::dialog::Choice::Confirmed
-				&& let Some(command) = state.resolve_spam_request(channel, false)
-			{
-				commands.push(command);
-				ui.ctx().request_repaint();
 			}
 		}
 	}
@@ -1043,31 +1119,28 @@ impl MessagingUi {
 							);
 							let mut text =
 								ui.new_child(egui::UiBuilder::new().max_rect(layout.text));
+							text.style_mut().interaction.selectable_labels = false;
 							text.spacing_mut().item_spacing.y = 1.0;
-							text.add(
-								egui::Label::new(
-									design::semibold(ui, state.user_display_name(user), 15.0)
-										.color(colors.text_strong),
-								)
-								.truncate(),
+							design::truncated_label(
+								&mut text,
+								design::semibold(ui, state.user_display_name(user), 15.0)
+									.color(colors.text_strong),
 							);
-							text.add(
-								egui::Label::new(
-									RichText::new(if *incoming {
-										format!(
-											"{name} · {}",
-											language.text("friends-incoming-request")
-										)
-									} else {
-										format!(
-											"{name} · {}",
-											language.text("friends-outgoing-request")
-										)
-									})
-									.size(13.0)
-									.color(colors.muted),
-								)
-								.truncate(),
+							design::truncated_label(
+								&mut text,
+								RichText::new(if *incoming {
+									format!(
+										"{name} · {}",
+										language.text("friends-incoming-request")
+									)
+								} else {
+									format!(
+										"{name} · {}",
+										language.text("friends-outgoing-request")
+									)
+								})
+								.size(13.0)
+								.color(colors.muted),
 							);
 							let mut row = ui.new_child(
 								egui::UiBuilder::new()
@@ -1124,47 +1197,71 @@ impl MessagingUi {
 		egui::Frame::new()
 			.inner_margin(egui::Margin::symmetric(design::WORKSPACE_INSET, 8))
 			.show(ui, |ui| {
-				ui.horizontal_wrapped(|ui| {
-					ui.set_min_height(32.0);
-					ui.spacing_mut().item_spacing.x = 8.0;
-					icons::inline(ui, Icon::People, 20.0, colors.muted);
-					ui.label(design::workspace_title(ui, language.text("friends")));
-					let (rule, _) = ui.allocate_exact_size(vec2(17.0, 24.0), egui::Sense::hover());
-					ui.painter().vline(
-						rule.center().x,
-						rule.y_range(),
-						egui::Stroke::new(1.0, colors.border),
-					);
-					for (tab, title) in [
-						(Tab::Online, language.text("friends-online")),
-						(Tab::All, language.text("friends-all")),
-						(Tab::Pending, language.text("friends-pending")),
-						(Tab::Restricted, language.text("friends-blocked-ignored")),
-						(Tab::Add, language.text("friends-add")),
-					] {
-						let count = (tab == Tab::Pending && state.friend_requests_known())
-							.then(|| {
-								state
-									.pending_friends()
-									.filter(|(user, _, incoming)| {
-										*incoming && !state.friend_request_is_spam(user.id)
-									})
-									.count()
-							})
-							.filter(|count| *count > 0);
-						if header_tab(ui, &title, count, self.friends.tab == tab, tab == Tab::Add)
-							.clicked() && self.friends.tab != tab
-						{
-							self.friends.tab = tab;
-							self.friends.query.clear();
-						}
-					}
-					if ui
-						.button(crate::i18n::translate("group-create-title"))
-						.clicked()
+				ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+					ui.spacing_mut().item_spacing.x = 4.0;
+					self.inbox_header_button(ui, state, commands);
+					if icons::button(
+						ui,
+						Icon::AddPeople,
+						32.0,
+						&crate::i18n::translate("group-create-title"),
+					)
+					.clicked()
 					{
 						self.group_create.open(state);
 					}
+					let width = ui.available_width();
+					ui.allocate_ui_with_layout(
+						vec2(width, 0.0),
+						egui::Layout::top_down(egui::Align::Min),
+						|ui| {
+							ui.set_width(width);
+							ui.horizontal_wrapped(|ui| {
+								ui.set_min_height(32.0);
+								ui.spacing_mut().item_spacing.x = 8.0;
+								icons::inline(ui, Icon::People, 20.0, colors.muted);
+								ui.label(design::workspace_title(ui, language.text("friends")));
+								let (rule, _) =
+									ui.allocate_exact_size(vec2(17.0, 24.0), egui::Sense::hover());
+								ui.painter().vline(
+									rule.center().x,
+									rule.y_range(),
+									egui::Stroke::new(1.0, colors.border),
+								);
+								for (tab, title) in [
+									(Tab::Online, language.text("friends-online")),
+									(Tab::All, language.text("friends-all")),
+									(Tab::Pending, language.text("friends-pending")),
+									(Tab::Restricted, language.text("friends-blocked-ignored")),
+									(Tab::Add, language.text("friends-add")),
+								] {
+									let count = (tab == Tab::Pending
+										&& state.friend_requests_known())
+									.then(|| {
+										state
+											.pending_friends()
+											.filter(|(user, _, incoming)| {
+												*incoming && !state.friend_request_is_spam(user.id)
+											})
+											.count()
+									})
+									.filter(|count| *count > 0);
+									if header_tab(
+										ui,
+										&title,
+										count,
+										self.friends.tab == tab,
+										tab == Tab::Add,
+									)
+									.clicked() && self.friends.tab != tab
+									{
+										self.friends.tab = tab;
+										self.friends.query.clear();
+									}
+								}
+							});
+						},
+					);
 				});
 			});
 		let rule = ui.separator().rect;
@@ -1398,34 +1495,23 @@ impl MessagingUi {
 										.max_rect(layout.text)
 										.layout(egui::Layout::top_down(egui::Align::Min)),
 								);
+								text.style_mut().interaction.selectable_labels = false;
 								text.spacing_mut().item_spacing.y = 1.0;
 								text.spacing_mut().interact_size.y = 0.0;
 								text.horizontal(|ui| {
 									ui.spacing_mut().item_spacing.x = 6.0;
-									ui.add(
-										egui::Label::new(
-											design::semibold(
-												ui,
-												state.user_display_name(user),
-												15.0,
-											)
+									design::truncated_label(
+										ui,
+										design::semibold(ui, state.user_display_name(user), 15.0)
 											.color(colors.text_strong),
-										)
-										.truncate()
-										.selectable(false),
 									);
 									let username = restricted
 										.map(|(_, name, _)| name.as_str())
 										.or_else(|| state.friend_username(user.id));
 									if hot && let Some(username) = username {
-										ui.add(
-											egui::Label::new(
-												RichText::new(username)
-													.size(13.0)
-													.color(colors.muted),
-											)
-											.truncate()
-											.selectable(false),
+										design::truncated_label(
+											ui,
+											RichText::new(username).size(13.0).color(colors.muted),
 										);
 									}
 								});
@@ -1463,14 +1549,10 @@ impl MessagingUi {
 											colors.positive,
 										);
 									}
-									ui.add(
-										egui::Label::new(
-											RichText::new(&subtitle).size(13.0).color(colors.muted),
-										)
-										.truncate()
-										.selectable(false),
-									)
-									.on_hover_text(&subtitle);
+									design::truncated_label(
+										ui,
+										RichText::new(&subtitle).size(13.0).color(colors.muted),
+									);
 								});
 								let mut actions = ui.new_child(
 									egui::UiBuilder::new()
@@ -1704,7 +1786,7 @@ fn header_tab(
 			),
 			vec2(badge.size().x.max(8.0) + 8.0, 16.0),
 		);
-		painter.rect_filled(pill, 8, colors.danger);
+		painter.rect_filled(pill, 8, colors.danger_fill());
 		painter.galley_with_override_text_color(
 			pill.center() - badge.size() / 2.0,
 			badge,
@@ -1713,6 +1795,152 @@ fn header_tab(
 	}
 	response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, selected, title));
 	response
+}
+
+fn direct_request_row(ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::Response {
+	let colors = design::palette(ui);
+	let (rect, response) =
+		ui.allocate_exact_size(vec2(ui.available_width(), 36.0), egui::Sense::click());
+	let hot = response.hovered() || response.has_focus();
+	if hot {
+		ui.painter()
+			.rect_filled(rect, 6, design::row_highlight(ui, colors.hover, 1.0));
+	}
+	let icon_color = if hot {
+		colors.text_strong
+	} else {
+		colors.muted
+	};
+	let text_color = if hot { colors.text_strong } else { colors.text };
+	let glyph = egui::Rect::from_center_size(
+		rect.left_center() + vec2(18.0, 0.0),
+		egui::Vec2::splat(18.0),
+	);
+	icons::paint(ui.painter(), icon, glyph, icon_color);
+	let text_left = rect.left() + 36.0;
+	let text_width = (rect.right() - 10.0 - text_left).max(1.0);
+	let mut job = egui::text::LayoutJob::simple_singleline(
+		label.to_owned(),
+		egui::FontId::new(14.0, design::medium_family(ui.ctx())),
+		text_color,
+	);
+	job.wrap = egui::text::TextWrapping::truncate_at_width(text_width);
+	let galley = ui.painter().layout_job(job);
+	let elided = galley.elided;
+	ui.painter().galley(
+		egui::pos2(text_left, rect.center().y - galley.size().y * 0.5),
+		galley,
+		text_color,
+	);
+	design::focus_outline(ui, &response, 6);
+	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+	if elided {
+		response.on_hover_text(label)
+	} else {
+		response
+	}
+}
+
+fn spam_message_timestamp(id: model::Id) -> Option<time::OffsetDateTime> {
+	let millis = id.0 >> 22;
+	(millis > 0)
+		.then(|| {
+			time::OffsetDateTime::from_unix_timestamp((millis / 1000) as i64 + 1_420_070_400).ok()
+		})
+		.flatten()
+}
+
+/// Strictly read-only spam preview text: links are never clickable, media is never loaded,
+/// and content is bounded to 1,200 characters while formatting fenced code blocks cleanly.
+fn paint_spam_preview_text(ui: &mut egui::Ui, content: &str) {
+	let colors = design::palette(ui);
+	let mut text: String = content.chars().take(1200).collect();
+	if text.len() < content.len() {
+		text.push('…');
+	}
+	if !text.contains("```") {
+		ui.add(egui::Label::new(RichText::new(text).color(colors.text)).wrap());
+		return;
+	}
+	let mut plain = String::new();
+	let mut code = String::new();
+	let mut code_lang = String::new();
+	let mut in_code = false;
+	let flush_plain = |ui: &mut egui::Ui, buf: &mut String| {
+		if !buf.is_empty() {
+			ui.add(egui::Label::new(RichText::new(buf.as_str()).color(colors.text)).wrap());
+			buf.clear();
+		}
+	};
+	let flush_code = |ui: &mut egui::Ui, lang: &mut String, buf: &mut String| {
+		if !lang.is_empty() || !buf.is_empty() {
+			egui::Frame::new()
+				.fill(colors.raised)
+				.stroke(egui::Stroke::new(1.0, colors.border))
+				.corner_radius(6)
+				.inner_margin(egui::Margin::symmetric(10, 8))
+				.show(ui, |ui| {
+					ui.set_width(ui.available_width());
+					if !lang.is_empty() {
+						ui.label(
+							RichText::new(lang.as_str())
+								.monospace()
+								.size(11.0)
+								.color(colors.muted),
+						);
+					}
+					if !buf.is_empty() {
+						ui.add(
+							egui::Label::new(
+								RichText::new(buf.as_str())
+									.monospace()
+									.size(13.0)
+									.color(colors.text),
+							)
+							.wrap(),
+						);
+					}
+				});
+		}
+		lang.clear();
+		buf.clear();
+	};
+	for line in text.lines() {
+		if let Some(rest) = line.strip_prefix("```") {
+			if in_code {
+				flush_code(ui, &mut code_lang, &mut code);
+				in_code = false;
+			} else if let Some(inline) = rest.strip_suffix("```") {
+				flush_plain(ui, &mut plain);
+				code.push_str(inline);
+				flush_code(ui, &mut code_lang, &mut code);
+			} else {
+				flush_plain(ui, &mut plain);
+				code_lang = rest
+					.trim()
+					.chars()
+					.take(24)
+					.filter(|c| !c.is_control())
+					.collect();
+				in_code = true;
+			}
+		} else if in_code {
+			if !code.is_empty() {
+				code.push('\n');
+			}
+			code.push_str(line);
+		} else {
+			if !plain.is_empty() {
+				plain.push('\n');
+			}
+			plain.push_str(line);
+		}
+	}
+	if in_code {
+		flush_code(ui, &mut code_lang, &mut code);
+	} else {
+		flush_plain(ui, &mut plain);
+	}
 }
 
 /// Rounded search field with a trailing search glyph that becomes a clear button.
@@ -2162,5 +2390,83 @@ mod tests {
 			assert_eq!(friends.list, restored);
 			check_cache(&mut friends, &state);
 		}
+	}
+
+	#[test]
+	fn spam_review_hides_contradictory_report_copy_and_renders_code_read_only() {
+		let mut state = test_support::demo_state();
+		let mut spam = state.channels[0].clone();
+		spam.id = Id(900_010);
+		spam.kind = 1;
+		spam.guild = None;
+		let mut sender = state.user.as_ref().unwrap().clone();
+		sender.id = Id(900_011);
+		sender.name = "Synthetic spammer".into();
+		spam.recipients = vec![sender.clone()];
+		let spam_id = spam.id;
+		state.channels.push(spam);
+		apply(
+			&mut state,
+			Event::UserAction(Relationship::MessageSpams(Some(vec![(spam_id, true)]))),
+		);
+		let _ = state.select(spam_id);
+		state.freshness = model::Freshness::Fresh;
+		let mut msg = test_support::message(900_012, spam_id);
+		msg.author = sender;
+		msg.content = "Visit https://example.com\n```rust\nlet x = 1;\n```".into();
+		state.timeline.clear();
+		state.timeline.insert(msg, false, false).unwrap();
+
+		let ctx = egui::Context::default();
+		design::apply(&ctx);
+		let mut view = MessagingUi::default();
+		let mut commands = Vec::new();
+		let output = ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					egui::vec2(720.0, 520.0),
+				)),
+				..Default::default()
+			},
+			|ui| view.show_spam_direct(ui, &mut state, spam_id, &mut commands),
+		);
+		let mut labels = Vec::new();
+		for shape in &output.shapes {
+			crate::test_ui::logical_text(&shape.shape, &mut labels);
+		}
+		output.drop_without_applying_deltas();
+
+		let find = |needle: &str| {
+			labels
+				.iter()
+				.find(|(text, _)| text == needle)
+				.map(|(_, rect)| *rect)
+		};
+		let accept = find(&crate::i18n::translate("dm-requests-review-accept"))
+			.expect("Accept request button");
+		let ignore = find(&crate::i18n::translate("dm-requests-review-ignore"))
+			.expect("Ignore request button");
+		assert!(
+			(accept.center().y - ignore.center().y).abs() < 4.0,
+			"Accept and Ignore must sit horizontally on the same row: {accept:?} vs {ignore:?}"
+		);
+		assert!(
+			find(&crate::i18n::translate("dm-requests-review-report-request")).is_some(),
+			"native Report request button should be present"
+		);
+		let contradictory = crate::i18n::translate("dm-requests-review-report-in-discord");
+		assert!(
+			!labels.iter().any(|(text, _)| text == &contradictory),
+			"must not show contradictory report-in-Discord copy while native report is available"
+		);
+		assert!(
+			labels.iter().any(|(text, _)| text == "let x = 1;"),
+			"fenced code body should render cleanly: {labels:?}"
+		);
+		assert!(
+			!labels.iter().any(|(text, _)| text.contains("```")),
+			"raw markdown fences should not leak into preview: {labels:?}"
+		);
 	}
 }

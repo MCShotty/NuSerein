@@ -108,7 +108,7 @@ impl IntegrationsUi {
 				));
 			}
 			Ok(None) => {}
-			Ok(Some(_)) => self.error = Some("Prepared webhook avatar exceeds its limits"),
+			Ok(Some(_)) => self.error = Some("server-integrations-avatar-exceeds-limits"),
 			Err(error) => self.error = Some(error),
 		}
 	}
@@ -440,9 +440,7 @@ impl IntegrationsUi {
 				}
 				self.error = None;
 			} else {
-				self.error = Some(
-					"Could not update integrations. Check your permissions and connection, then reload.",
-				);
+				self.error = Some("server-integrations-update-failed");
 			}
 		}
 	}
@@ -587,9 +585,13 @@ impl IntegrationsUi {
 													if count > 0 {
 														chip(
 															ui,
-															&format!(
-																"{count} webhook{}",
-																if count == 1 { "" } else { "s" }
+															&crate::i18n::translate_args(
+																if count == 1 {
+																	"server-integrations-count-one-webhook"
+																} else {
+																	"server-integrations-count-many-webhooks"
+																},
+																&[("count", &count.to_string())],
 															),
 														);
 													}
@@ -597,14 +599,13 @@ impl IntegrationsUi {
 											});
 										},
 									);
-									if ui
-										.add(
-											egui::Button::new(crate::i18n::translate(
-												"server-integrations-overview-manage",
-											))
-											.frame(false),
-										)
-										.clicked()
+									if design::text_action(
+										ui,
+										&crate::i18n::translate(
+											"server-integrations-overview-manage",
+										),
+									)
+									.clicked()
 									{
 										self.page = Page::App(integration.id);
 									}
@@ -688,10 +689,10 @@ impl IntegrationsUi {
 				);
 			});
 		}
-		let row_height = if ui.available_width() < 360.0 {
-			148.0
+		let row_height = if ui.available_width() < 460.0 {
+			176.0
 		} else {
-			120.0
+			128.0
 		};
 		egui::ScrollArea::vertical()
 			.id_salt(("integration-webhooks", follows))
@@ -722,12 +723,16 @@ impl IntegrationsUi {
 									&& webhook.channel.is_some_and(|id| {
 										state.can_manage_webhook_channel(guild, id)
 									}) && ui
-									.add_enabled(
-										writable(state),
-										egui::Button::new(crate::i18n::translate(
-											"server-integrations-webhooks-edit",
-										)),
-									)
+									.add_enabled_ui(writable(state), |ui| {
+										design::button(
+											ui,
+											&crate::i18n::translate(
+												"server-integrations-webhooks-edit",
+											),
+											design::ButtonKind::Outline,
+										)
+									})
+									.inner
 									.clicked()
 								{
 									let draft = Draft {
@@ -745,24 +750,23 @@ impl IntegrationsUi {
 								};
 								if allowed(state, guild, &action)
 									&& ui
-										.add_enabled(
-											writable(state),
-											egui::Button::new(
-												RichText::new(crate::i18n::translate_if_key(
-													if follows {
-														"server-integrations-webhooks-unfollow"
-													} else {
-														"server-integrations-webhooks-delete"
-													},
-												))
-												.color(design::palette(ui).danger),
-											),
-										)
+										.add_enabled_ui(writable(state), |ui| {
+											design::button(
+												ui,
+												&crate::i18n::translate(if follows {
+													"server-integrations-webhooks-unfollow"
+												} else {
+													"server-integrations-webhooks-delete"
+												}),
+												design::ButtonKind::Danger,
+											)
+										})
+										.inner
 										.clicked()
 								{
 									self.delete = Some(Deletion {
 										action,
-										name: webhook_name(webhook).to_owned(),
+										name: webhook_name(webhook),
 									});
 								}
 							});
@@ -783,18 +787,18 @@ impl IntegrationsUi {
 		if webhook.kind == 1
 			&& allowed(state, guild, &action)
 			&& ui
-				.add_enabled(
-					writable(state),
-					egui::Button::new(crate::i18n::translate_if_key(
-						&(if self.copied == Some(webhook.id) {
-							crate::i18n::translate("server-integrations-copy-button-copied")
+				.add_enabled_ui(writable(state), |ui| {
+					design::button(
+						ui,
+						&crate::i18n::translate(if self.copied == Some(webhook.id) {
+							"server-integrations-copy-button-copied"
 						} else {
-							crate::i18n::translate(
-								"server-integrations-copy-button-copy-webhook-url",
-							)
+							"server-integrations-copy-button-copy-webhook-url"
 						}),
-					)),
-				)
+						design::ButtonKind::Outline,
+					)
+				})
+				.inner
 				.clicked()
 		{
 			self.copy_requested = Some(webhook.id);
@@ -884,15 +888,14 @@ impl IntegrationsUi {
 		if allowed(state, guild, &action) {
 			ui.add_space(24.0);
 			if ui
-				.add_enabled(
-					writable(state),
-					egui::Button::new(
-						RichText::new(crate::i18n::translate(
-							"server-integrations-app-remove-integration",
-						))
-						.color(design::palette(ui).danger),
-					),
-				)
+				.add_enabled_ui(writable(state), |ui| {
+					design::button(
+						ui,
+						&crate::i18n::translate("server-integrations-app-remove-integration"),
+						design::ButtonKind::Danger,
+					)
+				})
+				.inner
 				.clicked()
 			{
 				self.delete = Some(Deletion {
@@ -931,10 +934,14 @@ impl IntegrationsUi {
 					ui.image((texture.id(), egui::vec2(48.0, 48.0)));
 				}
 				if ui
-					.add_enabled(
-						!self.avatar_pending && writable(state),
-						egui::Button::new("Choose avatar…"),
-					)
+					.add_enabled_ui(!self.avatar_pending && writable(state), |ui| {
+						design::button(
+							ui,
+							&crate::i18n::translate("server-integrations-editor-choose-avatar"),
+							design::ButtonKind::Outline,
+						)
+					})
+					.inner
 					.clicked()
 				{
 					static NEXT: std::sync::atomic::AtomicU64 =
@@ -944,10 +951,14 @@ impl IntegrationsUi {
 					self.avatar_pending = true;
 				}
 				if ui
-					.add_enabled(
-						!self.avatar_pending && writable(state),
-						egui::Button::new("Remove avatar"),
-					)
+					.add_enabled_ui(!self.avatar_pending && writable(state), |ui| {
+						design::button(
+							ui,
+							&crate::i18n::translate("server-integrations-editor-remove-avatar"),
+							design::ButtonKind::Neutral,
+						)
+					})
+					.inner
 					.clicked()
 				{
 					self.avatar = model::Patch::Null;
@@ -960,10 +971,14 @@ impl IntegrationsUi {
 			if !matches!(self.avatar, model::Patch::Absent) {
 				ui.horizontal(|ui| {
 					if ui
-						.add_enabled(
-							writable(state) && !self.avatar_pending,
-							egui::Button::new("Save avatar"),
-						)
+						.add_enabled_ui(writable(state) && !self.avatar_pending, |ui| {
+							design::button(
+								ui,
+								&crate::i18n::translate("server-integrations-editor-save-avatar"),
+								design::ButtonKind::Primary,
+							)
+						})
+						.inner
 						.clicked()
 					{
 						*action = Some(Action::SetWebhookAvatar {
@@ -972,7 +987,13 @@ impl IntegrationsUi {
 							avatar: self.avatar.clone(),
 						});
 					}
-					if ui.button("Discard avatar change").clicked() {
+					if design::button(
+						ui,
+						&crate::i18n::translate("server-integrations-editor-discard-avatar"),
+						design::ButtonKind::Neutral,
+					)
+					.clicked()
+					{
 						self.avatar = model::Patch::Absent;
 						self.avatar_texture = None;
 					}
@@ -1079,17 +1100,18 @@ impl IntegrationsUi {
 				*action = save;
 			}
 			if ui
-				.add_enabled(
-					!self.submitted,
-					egui::Button::new(crate::i18n::translate_if_key(
-						&(if self.baseline.is_some() {
-							crate::i18n::translate("server-integrations-editor-reset")
+				.add_enabled_ui(!self.submitted, |ui| {
+					design::button(
+						ui,
+						&crate::i18n::translate(if self.baseline.is_some() {
+							"server-integrations-editor-reset"
 						} else {
-							crate::i18n::translate("server-integrations-editor-cancel")
+							"server-integrations-editor-cancel"
 						}),
-					))
-					.frame(false),
-				)
+						design::ButtonKind::Neutral,
+					)
+				})
+				.inner
 				.clicked()
 			{
 				self.draft.clone_from(&self.baseline);
@@ -1116,25 +1138,26 @@ impl IntegrationsUi {
 		let integration = matches!(deletion.action, Action::DeleteIntegration { .. });
 		let mut confirm = dialog::Confirm::new(
 			"delete-server-integration",
-			if integration {
-				"Remove integration?"
+			crate::i18n::translate(if integration {
+				"server-integrations-delete-integration-title"
 			} else {
-				"Delete webhook?"
-			},
-			if integration {
-				format!(
-					"Removing {} also removes its bot and every webhook it owns from this server.",
-					deletion.name
-				)
-			} else {
-				format!(
-					"{} will stop delivering messages. A followed channel will also stop sending posts to this server.",
-					deletion.name
-				)
-			},
+				"server-integrations-delete-webhook-title"
+			}),
+			crate::i18n::translate_args(
+				if integration {
+					"server-integrations-delete-integration-message"
+				} else {
+					"server-integrations-delete-webhook-message"
+				},
+				&[("name", &deletion.name)],
+			),
 		)
 		.danger()
-		.confirm_label(if integration { "Remove" } else { "Delete" })
+		.confirm_label(crate::i18n::translate(if integration {
+			"server-integrations-delete-remove"
+		} else {
+			"server-integrations-webhooks-delete"
+		}))
 		.enabled(writable(state));
 		if let Some(error) = state.server_admin.error {
 			confirm = confirm.note(dialog::Level::Error, error);
@@ -1162,23 +1185,27 @@ fn writable(state: &State) -> bool {
 		&& !state.server_settings.saving
 		&& (state.demo || state.gateway_connected)
 }
-fn webhook_name(webhook: &Webhook) -> &str {
+fn webhook_name(webhook: &Webhook) -> String {
 	webhook
 		.source_channel
 		.as_ref()
 		.and_then(|s| s.name.as_deref())
 		.or(webhook.name.as_deref())
-		.unwrap_or("Webhook")
+		.map_or_else(
+			|| crate::i18n::translate("server-integrations-webhook-fallback-name"),
+			str::to_owned,
+		)
 }
 fn webhook_identity(ui: &mut egui::Ui, state: &State, webhook: &Webhook, avatars: &mut Avatars) {
 	ui.horizontal(|ui| {
+		let name = webhook_name(webhook);
 		let user = model::User {
 			member_avatar: None,
 			username: None,
 			kind: model::AccountKind::Bot,
 			webhook: true,
 			id: webhook.id,
-			name: webhook_name(webhook).to_owned(),
+			name: name.clone(),
 			avatar: webhook.avatar.clone(),
 			discriminator: 0,
 			primary_guild: None,
@@ -1186,12 +1213,15 @@ fn webhook_identity(ui: &mut egui::Ui, state: &State, webhook: &Webhook, avatars
 		};
 		avatars.show_plain(ui, &user, 40.0, state.demo);
 		ui.vertical(|ui| {
-			ui.add(egui::Label::new(design::semibold(ui, webhook_name(webhook), 15.0)).truncate())
-				.on_hover_text(webhook_name(webhook));
+			ui.add(egui::Label::new(design::semibold(ui, &name, 15.0)).truncate())
+				.on_hover_text(&name);
 			let destination = webhook
 				.channel
 				.and_then(|id| state.channel(id))
-				.map_or("Unknown channel", |c| c.name.as_str());
+				.map_or_else(
+					|| crate::i18n::translate("server-integrations-unknown-channel"),
+					|c| c.name.clone(),
+				);
 			ui.add(
 				egui::Label::new(
 					RichText::new(format!("#{destination}"))

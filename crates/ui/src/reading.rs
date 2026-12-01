@@ -26,7 +26,7 @@ impl MessagingUi {
 		if std::mem::take(&mut self.reading_zoom_pending) {
 			return;
 		}
-		let percent = (ctx.zoom_factor() * 100.0).round().clamp(50.0, 150.0) as u16;
+		let percent = (ctx.zoom_factor() * 100.0).round().clamp(50.0, 200.0) as u16;
 		self.reading_preferences.zoom_percent = percent;
 		let zoom = f32::from(percent) / 100.0;
 		if (ctx.zoom_factor() - zoom).abs() > 0.001 {
@@ -42,7 +42,7 @@ impl MessagingUi {
 			"reading-zoom-row-zoom",
 			Some("reading-zoom-row-scales-text-and-controls-across-the-app"),
 			&mut zoom,
-			50..=150,
+			50..=200,
 			"%",
 		);
 		// Applying zoom rescales this slider under the pointer, so commit only
@@ -468,7 +468,7 @@ mod tests {
 		view.apply_reading_preferences(
 			&ctx,
 			ReadingPreferences {
-				zoom_percent: 151,
+				zoom_percent: 201,
 				..custom
 			},
 		);
@@ -525,12 +525,12 @@ mod tests {
 		draw(click(button, false));
 		let nav = draw(vec![]);
 		let back = nav.iter().find(|(s, _)| s == "Back").unwrap().1.center();
-		assert!(nav.iter().any(|(s, _)| s == "Inbox"));
+		assert!(nav.iter().any(|(s, _)| s == "Browse Channels"));
 		draw(click(back, true));
 		draw(click(back, false));
 		let restored = draw(vec![]);
 		assert!(restored.iter().any(|(s, _)| s == "Navigation"));
-		assert!(!restored.iter().any(|(s, _)| s == "Inbox"));
+		assert!(!restored.iter().any(|(s, _)| s == "Browse Channels"));
 		assert_eq!(view.reading_preferences.sidebar_width, saved);
 	}
 	#[test]
@@ -622,8 +622,12 @@ mod tests {
 		ctx.set_zoom_factor(1.7);
 		sidebar_frame(&mut view, 900.0, vec![]);
 		view.sync_reading_zoom(&ctx);
+		assert_eq!(view.reading_preferences.zoom_percent, 170);
+		ctx.set_zoom_factor(2.2);
 		sidebar_frame(&mut view, 900.0, vec![]);
-		assert_eq!(view.reading_preferences.zoom_percent, 150);
-		assert!((ctx.zoom_factor() - 1.5).abs() < 0.001);
+		view.sync_reading_zoom(&ctx);
+		sidebar_frame(&mut view, 900.0, vec![]);
+		assert_eq!(view.reading_preferences.zoom_percent, 200);
+		assert!((ctx.zoom_factor() - 2.0).abs() < 0.001);
 	}
 }

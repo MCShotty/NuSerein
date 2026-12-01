@@ -183,7 +183,7 @@ impl JoinDialog {
 				));
 				self.icon_error = None;
 			}
-			Ok(Some(_)) => self.icon_error = Some("Prepared icon is too large"),
+			Ok(Some(_)) => self.icon_error = Some("join-server-icon-too-large"),
 			Ok(None) => {}
 			Err(error) => self.icon_error = Some(error),
 		}
@@ -228,11 +228,11 @@ impl JoinDialog {
 				let busy = loading || state.invite_join.pending;
 				let enabled = !state.demo && !busy && !member && !accepted;
 				let text = if busy {
-					"Please wait…"
+					"join-server-show-join-please-wait"
 				} else if ready {
-					"Join Server"
+					"join-server-show-join-confirm"
 				} else {
-					"Check Invite"
+					"join-server-show-join-check-invite"
 				};
 				ui.add_enabled_ui(enabled, |ui| {
 					if dialog::action(ui, text, dialog::Action::Primary).clicked() {
@@ -285,21 +285,21 @@ impl JoinDialog {
 		}
 		let (title, subtitle) = match self.page {
 			Page::Choose => (
-				"Create Your Server",
-				"Your server is where you and your friends hang out. Make yours and start talking.",
+				"join-server-picker-choose-title",
+				"join-server-picker-choose-subtitle",
 			),
 			Page::Audience => (
-				"Tell Us More About Your Server",
-				"Is your new server for a few friends or a larger community?",
+				"join-server-picker-audience-title",
+				"join-server-picker-audience-subtitle",
 			),
 			Page::Customize => (
-				"Customize Your Server",
-				"Give your new server a name and icon. You can change them later.",
+				"join-server-picker-customize-title",
+				"join-server-picker-customize-subtitle",
 			),
 			Page::Join => unreachable!(),
 		};
-		let response = dialog::Dialog::new("add-server-dialog", title)
-			.subtitle(subtitle)
+		let response = dialog::Dialog::new("add-server-dialog", crate::i18n::translate(title))
+			.subtitle(crate::i18n::translate(subtitle))
 			.width(460.0)
 			.show(ctx, |d| match self.page {
 				Page::Choose => self.choose(d, state),
@@ -360,7 +360,10 @@ impl JoinDialog {
 			ui.add_space(8.0);
 			ui.horizontal_wrapped(|ui| {
 				ui.label(crate::i18n::translate("join-server-audience-not-sure"));
-				if ui.link("Skip this question").clicked() {
+				if ui
+					.link(crate::i18n::translate("join-server-audience-skip"))
+					.clicked()
+				{
 					self.begin_customize(state);
 				}
 				ui.label(crate::i18n::translate("join-server-audience-for-now"));
@@ -526,7 +529,7 @@ impl JoinDialog {
 							self.submitted = true;
 							self.status = "";
 						}
-						None => self.status = "Unable to create this server right now.",
+						None => self.status = "join-server-customize-unable-to-create",
 					}
 				}
 			});
@@ -665,14 +668,14 @@ impl JoinDialog {
 											ui,
 											colors.positive,
 											online,
-											"Online",
+											"status-online",
 										);
 										ui.add_space(6.0);
 										crate::invites::dot_stat(
 											ui,
 											colors.muted,
 											members,
-											"Members",
+											"members",
 										);
 									});
 								}
@@ -781,7 +784,7 @@ impl JoinDialog {
 		commands: &mut Vec<Command>,
 	) {
 		let Some(code) = parsed else {
-			self.status = "Enter a valid Discord invite link or invite code.";
+			self.status = "join-server-status-invalid-invite";
 			return;
 		};
 		let command = if ready {
@@ -797,7 +800,7 @@ impl JoinDialog {
 				self.status = "";
 			}
 			None => {
-				self.status = "Unable to proceed. Check your connection or try again after the current request.";
+				self.status = "join-server-status-unable-to-proceed";
 			}
 		}
 	}

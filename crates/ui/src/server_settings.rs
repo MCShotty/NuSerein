@@ -984,7 +984,7 @@ impl MessagingUi {
 				));
 				editor.icon_error = None;
 			}
-			Ok(Some(_)) => editor.icon_error = Some("The prepared icon is too large."),
+			Ok(Some(_)) => editor.icon_error = Some("server-settings-icon-too-large"),
 			Ok(None) => {}
 			Err(error) => editor.icon_error = Some(error),
 		}
@@ -1429,8 +1429,7 @@ impl Editor {
 			&& !self.show_all_pages
 			&& self.navigation_search.trim().is_empty()
 		{
-			if ui
-				.button(crate::i18n::translate("server-settings-all-pages"))
+			if design::button(ui, "server-settings-all-pages", design::ButtonKind::Outline)
 				.clicked()
 			{
 				self.show_all_pages = true;
@@ -1849,9 +1848,12 @@ impl Editor {
 					Some("server-settings-events-help"),
 					|_| {},
 				);
-				if ui
-					.button(crate::i18n::translate("server-settings-open-events"))
-					.clicked()
+				if design::button(
+					ui,
+					"server-settings-open-events",
+					design::ButtonKind::Primary,
+				)
+				.clicked()
 				{
 					if self.dirty()
 						|| self.page_has_draft()
@@ -1985,11 +1987,12 @@ impl Editor {
 		if let Some(error) = state.server_settings.error {
 			dialog::notice(ui, dialog::Level::Error, error);
 			if !state.server_settings.pending
-				&& ui
-					.button(crate::i18n::translate(
-						"server-settings-page-body-reload-server-settings",
-					))
-					.clicked() && let Some(command) = state.load_server_settings(guild)
+				&& design::button(
+					ui,
+					"server-settings-page-body-reload-server-settings",
+					design::ButtonKind::Outline,
+				)
+				.clicked() && let Some(command) = state.load_server_settings(guild)
 			{
 				commands.push(command);
 			}
@@ -2006,11 +2009,12 @@ impl Editor {
 				ui.weak(crate::i18n::translate(
 					"server-settings-page-body-reconnect-to-load-server-settings",
 				));
-			} else if ui
-				.button(crate::i18n::translate(
-					"server-settings-page-body-load-server-settings",
-				))
-				.clicked() && let Some(command) = state.load_server_settings(guild)
+			} else if design::button(
+				ui,
+				"server-settings-page-body-load-server-settings",
+				design::ButtonKind::Primary,
+			)
+			.clicked() && let Some(command) = state.load_server_settings(guild)
 			{
 				commands.push(command);
 			}
@@ -2093,9 +2097,7 @@ impl Editor {
 			}
 			edit.icon = self.icon.clone();
 			if !edit.valid() {
-				self.form_error = Some(
-					"Use a server name of 2–100 characters, a description of up to 300 characters, and valid traits without control characters.",
-				);
+				self.form_error = Some("server-settings-form-error-invalid");
 				return;
 			}
 			if let Some(command) = state.save_server_settings(edit) {
@@ -2103,24 +2105,28 @@ impl Editor {
 				self.submitted = true;
 				self.form_error = None;
 			} else {
-				self.form_error = Some(
-					"Could not save these changes. Check the selected channels, reconnect, or reload the server settings and try again.",
-				);
+				self.form_error = Some("server-settings-form-error-save-failed");
 			}
 		}
 		if self.refresh_conflict {
 			dialog::notice(ui, dialog::Level::Warning, "server-settings-conflict");
 			ui.add_enabled_ui(available, |ui| {
 				ui.horizontal_wrapped(|ui| {
-					if ui
-						.button(crate::i18n::translate("server-settings-conflict-reload"))
-						.clicked()
+					if design::button(
+						ui,
+						"server-settings-conflict-reload",
+						design::ButtonKind::Outline,
+					)
+					.clicked()
 					{
 						self.accept_latest(state, false);
 					}
-					if ui
-						.button(crate::i18n::translate("server-settings-conflict-reapply"))
-						.clicked()
+					if design::button(
+						ui,
+						"server-settings-conflict-reapply",
+						design::ButtonKind::Primary,
+					)
+					.clicked()
 					{
 						self.accept_latest(state, true);
 					}
@@ -2556,7 +2562,9 @@ fn banner_swatch(
 			Color32::WHITE,
 		);
 	}
-	let name = format!("Banner color #{color:06X}");
+	let hex = format!("{color:06X}");
+	let name =
+		crate::i18n::translate_args("server-settings-banner-color", &[("hex", hex.as_str())]);
 	response.widget_info(|| {
 		egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), selected, &name)
 	});

@@ -567,7 +567,7 @@ impl Picker {
 		egui::Popup::menu(&button)
 			.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
 			.show(|ui| {
-				ui.set_width(280.0);
+				ui.set_width(crate::design::clamped_popup_width(ui.ctx(), 280.0));
 				let colors = crate::design::palette(ui);
 				if ui
 					.add(
@@ -1083,7 +1083,7 @@ impl Picker {
 			self.server = None;
 		}
 		let bounds = ui.ctx().content_rect().shrink(8.0);
-		let width = WIDTH.min(bounds.width());
+		let width = crate::design::clamped_popup_width(ui.ctx(), WIDTH).min(bounds.width());
 		let height = HEIGHT.min(bounds.height());
 		let clearable = match self.reaction {
 			Some((Target::Choose { clearable }, _, _)) => Some(clearable),

@@ -252,7 +252,13 @@ impl ChannelMenu {
 				ui.close();
 			}
 			if view.contains(Shortcut::Favorite, channel.id)
-				&& row(ui, "Remove from device favorites", view.available(), false).clicked()
+				&& row(
+					ui,
+					&crate::i18n::translate("channel-menu-context-remove-from-device-favorites"),
+					view.available(),
+					false,
+				)
+				.clicked()
 			{
 				self.device_shortcut_requested = Some(view.toggle(Shortcut::Favorite, channel.id));
 				self.generation = state.generation;
@@ -268,15 +274,15 @@ impl ChannelMenu {
 				} else {
 					state.channel_personally_selected(channel.id)
 				};
-				let label = match (channel.kind == 4, shown) {
-					(true, true) => "Hide Category",
-					(true, false) => "Show Category",
-					(false, true) => "Hide Channel",
-					(false, false) => "Show Channel",
-				};
+				let label = crate::i18n::translate(match (channel.kind == 4, shown) {
+					(true, true) => "channel-menu-context-hide-category",
+					(true, false) => "channel-menu-context-show-category",
+					(false, true) => "channel-menu-context-hide-channel",
+					(false, false) => "channel-menu-context-show-channel",
+				});
 				if row(
 					ui,
-					label,
+					&label,
 					state.personal_channel_controls_available(guild),
 					false,
 				)
@@ -684,7 +690,12 @@ impl ChannelMenu {
 									Some(id),
 									commands,
 								);
-								if ui.small_button("Dismiss").clicked() {
+								if design::text_action(
+									ui,
+									&crate::i18n::translate("channel-menu-show-feedback-dismiss"),
+								)
+								.clicked()
+								{
 									self.preference_feedback = None;
 								}
 							});
@@ -1034,21 +1045,23 @@ impl ChannelMenu {
 		}
 		let mut message = String::new();
 		if self.preference_error {
-			message.push_str(
-				"Saved channel preferences are full. Remove a favorite or pin, or expand a category.",
-			);
+			message.push_str(&crate::i18n::translate(
+				"channel-menu-feedback-preferences-full",
+			));
 		}
 		if let Some(id) = self.feedback {
 			if !message.is_empty() {
 				message.push_str("\n\n");
 			}
-			message.push_str(if state.channel_action_pending() {
-				"Updating channel settings…"
+			if state.channel_action_pending() {
+				message.push_str(&crate::i18n::translate("channel-menu-feedback-updating"));
+			} else if let Some(status) = state.channel_action_status(id) {
+				message.push_str(&crate::i18n::translate_if_key(status));
 			} else {
-				state
-					.channel_action_status(id)
-					.unwrap_or("The channel action could not be started.")
-			});
+				message.push_str(&crate::i18n::translate(
+					"channel-menu-feedback-start-failed",
+				));
+			}
 		}
 		let dismissed = dialog::Dialog::new(
 			"channel-feedback",
@@ -1084,22 +1097,28 @@ impl Dialog {
 				for (kind, label, description) in [
 					(
 						CreateKind::Text,
-						"Text",
-						"Send messages, images, and files.",
+						"channel-menu-create-type-text",
+						"channel-menu-create-type-text-desc",
 					),
-					(CreateKind::Voice, "Voice", "Hang out and talk together."),
+					(
+						CreateKind::Voice,
+						"channel-menu-create-type-voice",
+						"channel-menu-create-type-voice-desc",
+					),
 					(
 						CreateKind::Announcement,
-						"Announcement",
-						"Share updates. Requires a Community server.",
+						"channel-menu-create-type-announcement",
+						"channel-menu-create-type-announcement-desc",
 					),
 					(
 						CreateKind::Forum,
-						"Forum",
-						"Organize discussions into separate posts.",
+						"channel-menu-create-type-forum",
+						"channel-menu-create-type-forum-desc",
 					),
 				] {
-					if design::radio_row(ui, self.create_kind == kind, label, Some(description))
+					let label = crate::i18n::translate(label);
+					let description = crate::i18n::translate(description);
+					if design::radio_row(ui, self.create_kind == kind, &label, Some(&description))
 						.clicked()
 					{
 						self.create_kind = kind;

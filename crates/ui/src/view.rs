@@ -37,9 +37,10 @@ impl MessagingUi {
 			return;
 		};
 		let allowed = state.can_delete(channel, message);
+		let fallback = self.language.text("delete-message-this-conversation");
 		let conversation = state
 			.channel(channel)
-			.map_or("this conversation", |c| c.name.as_str());
+			.map_or(fallback.as_str(), |c| c.name.as_str());
 		let mut confirm = dialog::Confirm::new(
 			(
 				"delete-message",
@@ -48,19 +49,20 @@ impl MessagingUi {
 				message,
 				empty_edit.map(|(_, revision)| revision),
 			),
-			"Delete message?",
-			format!(
-				"This permanently removes the selected message from {conversation} for everyone."
+			self.language.text("delete-message-confirm-title"),
+			crate::i18n::translate_args(
+				"delete-message-confirm-body",
+				&[("conversation", conversation)],
 			),
 		)
 		.danger()
-		.confirm_label("Delete")
-		.cancel_label("Keep Message")
+		.confirm_label(self.language.text("delete-message-confirm-action"))
+		.cancel_label(self.language.text("delete-message-keep-action"))
 		.enabled(allowed);
 		if !allowed {
 			confirm = confirm.note(
 				dialog::Level::Warning,
-				"Deleting this message is unavailable.",
+				self.language.text("delete-message-unavailable"),
 			);
 		}
 		if let Some(choice) = confirm.show(ctx) {
@@ -347,17 +349,10 @@ impl MessagingUi {
 					}
 				}
 				Some(model::KeybindAction::ToggleInbox) => {
-					self.inbox_open = !self.inbox_open;
 					if self.inbox_open {
-						commands.push(state.clear_mentions());
-						let command = match self.inbox_controls.tab {
-							crate::inbox::Tab::Unread => None,
-							crate::inbox::Tab::Mentions => state.request_mentions(None),
-							crate::inbox::Tab::Saved => {
-								state.request_inbox_action(client_core::inbox::Action::Saved)
-							}
-						};
-						commands.extend(command);
+						self.inbox_open = false;
+					} else {
+						self.open_inbox(state, &mut commands);
 					}
 					ui.ctx().request_repaint();
 				}
@@ -610,10 +605,10 @@ impl MessagingUi {
 						} else {
 							"workspace-navigation"
 						};
-						if ui.button(language.text(key)).clicked() {
+						if design::text_action(ui, key).clicked() {
 							self.compact_navigation_open = !self.compact_navigation_open;
 						}
-						ui.add(egui::Label::new(design::medium(ui, &title, 13.0)).truncate());
+						design::truncated_label(ui, design::medium(ui, &title, 13.0));
 					})
 				});
 		} else {
@@ -1084,27 +1079,27 @@ impl MessagingUi {
 					self.friends.presence_warning_dismissed = None;
 				}
 				let unavailable: Vec<_> = [
-					(warnings.read_state, "read status"),
-					(warnings.notifications, "notification settings"),
-					(warnings.sessions, "session status"),
-					(warnings.emojis, "some server emoji"),
-					(warnings.stickers, "some server stickers"),
-					(warnings.entries, "some malformed channels, DMs or contacts"),
+					(warnings.read_state, "startup-warning-read-state"),
+					(warnings.notifications, "startup-warning-notifications"),
+					(warnings.sessions, "startup-warning-sessions"),
+					(warnings.emojis, "startup-warning-emojis"),
+					(warnings.stickers, "startup-warning-stickers"),
+					(warnings.entries, "startup-warning-entries"),
 				]
 				.into_iter()
-				.filter_map(|(unavailable, label)| unavailable.then_some(label))
+				.filter(|&(unavailable, _)| unavailable)
+				.map(|(_, key)| language.text(key))
 				.collect();
 				if !unavailable.is_empty() {
+					let summary = crate::i18n::translate_args(
+						"startup-warning-partial-data",
+						&[("items", &unavailable.join(", "))],
+					)
+					.replace(['\u{2068}', '\u{2069}'], "");
 					egui::Frame::new()
 						.inner_margin(egui::Margin::symmetric(16, 6))
 						.show(ui, |ui| {
-							ui.colored_label(
-								colors.warning,
-								format!(
-									"Connected with some data unavailable: {}. Reconnect to retry.",
-									unavailable.join(", ")
-								),
-							);
+							design::notice(ui, design::Level::Warning, &summary);
 						});
 				}
 				if state.selected.is_none() && self.guild.is_none() {
@@ -1311,15 +1306,19 @@ impl MessagingUi {
 					match state.freshness {
 						Freshness::Fresh | Freshness::Loading => None,
 						Freshness::Stale if state.timeline.display_iter().next().is_some() => {
-							Some("Cached history · awaiting sync")
+							Some(language.text("conversation-notice-cached-history"))
 						}
 						Freshness::Stale => None,
-						Freshness::Unavailable => Some("Conversation unavailable"),
-					}
-					.map(str::to_owned),
-					state.read_state.status(channel).map(str::to_owned),
+						Freshness::Unavailable => {
+							Some(language.text("conversation-notice-unavailable"))
+						}
+					},
+					state
+						.read_state
+						.status(channel)
+						.map(crate::i18n::translate_if_key),
 					(state.archived_thread.is_some() && state.archived_thread == state.selected)
-						.then(|| "Opened from archive".to_owned()),
+						.then(|| language.text("conversation-notice-opened-from-archive")),
 				]
 				.into_iter()
 				.flatten()
@@ -1328,11 +1327,7 @@ impl MessagingUi {
 					egui::Frame::new()
 						.inner_margin(egui::Margin::symmetric(16, 4))
 						.show(ui, |ui| {
-							ui.label(
-								RichText::new(notices.join(" · "))
-									.size(11.0)
-									.color(colors.muted),
-							);
+							design::notice_banner(ui, &notices.join(" · "));
 						});
 				}
 				egui::Frame::new()
@@ -1961,7 +1956,10 @@ impl MessagingUi {
 						model::Attachment {
 							id: Id(0),
 							filename: format!("avatar.{ext}"),
-							description: Some(format!("{}’s profile picture", user.name)),
+							description: Some(crate::i18n::translate_args(
+								"profile-avatar-alt",
+								&[("name", &user.name)],
+							)),
 							content_type: Some(format!("image/{ext}")),
 							size: 0,
 							media,
@@ -1983,7 +1981,10 @@ impl MessagingUi {
 						model::Attachment {
 							id: Id(0),
 							filename: format!("banner.{ext}"),
-							description: Some(format!("{}’s banner", user.name)),
+							description: Some(crate::i18n::translate_args(
+								"profile-banner-alt",
+								&[("name", &user.name)],
+							)),
 							content_type: Some(format!("image/{ext}")),
 							size: 0,
 							media,

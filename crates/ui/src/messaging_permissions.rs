@@ -114,12 +114,18 @@ impl MessagingUi {
 					Some(&crate::i18n::translate("messaging-permissions-messaging-permissions-settings-discord-can-filter-out-some-messages-that-contain-spam-these")),
 				);
 				for (value, label, hint) in [
-					(3, "Filter all spam", None),
-					(2, "Filter messages from non-friends", Some("Recommended")),
-					(1, "Don't filter spam", None),
+					(3, "messaging-permissions-spam-filter-all", None),
+					(
+						2,
+						"messaging-permissions-spam-filter-non-friends",
+						Some("messaging-permissions-spam-filter-recommended"),
+					),
+					(1, "messaging-permissions-spam-filter-none", None),
 				] {
 					let selected = settings.spam_filter == value || (settings.spam_filter == 0 && value == 2);
-					if design::radio_row(ui, selected, label, hint).clicked() && !selected {
+					let label = crate::i18n::translate(label);
+					let hint = hint.map(crate::i18n::translate);
+					if design::radio_row(ui, selected, &label, hint.as_deref()).clicked() && !selected {
 						change = Some(Change::SpamFilter(value));
 					}
 				}
@@ -170,14 +176,26 @@ impl MessagingUi {
 				);
 				design::card_divider(ui);
 				ui.add_enabled_ui(!all || state.guilds.len() <= MAX_GUILDS, |ui| {
-					if let Some(enabled) = toggle(ui, "Allow DMs from other server members", None, allow) {
+					if let Some(enabled) = toggle(
+						ui,
+						&crate::i18n::translate("messaging-permissions-dm-allow-server-members"),
+						None,
+						allow,
+					) {
 						change = Some(match nav.guild {
 							Some(id) => Change::AllowGuildDms(id, enabled),
 							None => Change::AllowAllDms { guilds: state.guilds.iter().map(|guild| guild.id).collect(), enabled },
 						});
 					}
 					design::card_divider(ui);
-					if let Some(enabled) = toggle(ui, "Filter messages from server members I may not know", Some("Move messages from people you may not know into Message Requests."), filter) {
+					if let Some(enabled) = toggle(
+						ui,
+						&crate::i18n::translate("messaging-permissions-dm-filter-unknown-members"),
+						Some(&crate::i18n::translate(
+							"messaging-permissions-dm-filter-unknown-members-desc",
+						)),
+						filter,
+					) {
 						change = Some(match nav.guild {
 							Some(id) => Change::FilterGuildRequests(id, enabled),
 							None => Change::FilterAllRequests { guilds: state.guilds.iter().map(|guild| guild.id).collect(), enabled },
@@ -193,16 +211,45 @@ impl MessagingUi {
 			design::card(ui, |ui| {
 				design::section(ui, &crate::i18n::translate("messaging-permissions-messaging-permissions-settings-allow-friend-requests-from"), Some(&crate::i18n::translate("messaging-permissions-messaging-permissions-settings-control-who-can-send-you-friend-requests-and-how-they")));
 				for (label, bit, make, description) in [
-					("Everyone", 8, Change::Everyone as fn(bool) -> Change, None),
-					("Friends of friends", 2, Change::FriendsOfFriends, None),
-					("Server members", 4, Change::ServerMembers, Some("Only from servers where you also allow Direct Messages.")),
+					(
+						"messaging-permissions-friends-everyone",
+						8,
+						Change::Everyone as fn(bool) -> Change,
+						None,
+					),
+					(
+						"messaging-permissions-friends-of-friends",
+						2,
+						Change::FriendsOfFriends,
+						None,
+					),
+					(
+						"messaging-permissions-friends-server-members",
+						4,
+						Change::ServerMembers,
+						Some("messaging-permissions-friends-server-members-desc"),
+					),
 				] {
-					if let Some(value) = toggle(ui, label, description, settings.friend_source_flags & bit != 0) {
+					let label = crate::i18n::translate(label);
+					let description = description.map(crate::i18n::translate);
+					if let Some(value) = toggle(
+						ui,
+						&label,
+						description.as_deref(),
+						settings.friend_source_flags & bit != 0,
+					) {
 						change = Some(make(value));
 					}
 				}
 				design::card_divider(ui);
-				if let Some(value) = toggle(ui, "Show personalized messages", Some("Show personalized messages on incoming friend requests. If you accept, the message will still appear in your DMs."), settings.personalized_requests) {
+				if let Some(value) = toggle(
+					ui,
+					&crate::i18n::translate("messaging-permissions-friends-personalized-messages"),
+					Some(&crate::i18n::translate(
+						"messaging-permissions-friends-personalized-messages-desc",
+					)),
+					settings.personalized_requests,
+				) {
 					change = Some(Change::PersonalizedRequests(value));
 				}
 			});
@@ -211,14 +258,25 @@ impl MessagingUi {
 			design::card(ui, |ui| {
 				design::hint(ui, &crate::i18n::translate("messaging-permissions-messaging-permissions-settings-settings-for-games-that-use-discord-to-power-their-social"));
 				ui.add_space(4.0);
-				if let Some(value) = toggle(ui, "Allow friends from games to send direct messages and invites", Some("Let friends from connected games send DMs and invite you to play, even when the game isn't open."), settings.game_friend_dms) {
+				if let Some(value) = toggle(
+					ui,
+					&crate::i18n::translate("messaging-permissions-games-allow-friend-dms"),
+					Some(&crate::i18n::translate(
+						"messaging-permissions-games-allow-friend-dms-desc",
+					)),
+					settings.game_friend_dms,
+				) {
 					change = Some(Change::GameFriendDms(value));
 				}
 				design::card_divider(ui);
 				design::section(ui, &crate::i18n::translate("messaging-permissions-messaging-permissions-settings-show-direct-messages-in-games"), Some(&crate::i18n::translate("messaging-permissions-messaging-permissions-settings-read-and-respond-to-dms-directly-from-in-game-chats")));
-				for (value, label) in [(1, "Show all DMs"), (2, "Show only DMs from people who also play the game"), (3, "Don't show DMs")] {
+				for (value, label) in [
+					(1, "messaging-permissions-games-dms-all"),
+					(2, "messaging-permissions-games-dms-shared-game"),
+					(3, "messaging-permissions-games-dms-none"),
+				] {
 					let selected = settings.game_dms == value || (settings.game_dms == 0 && value == 1);
-					if design::radio_row(ui, selected, label, None).clicked() && !selected {
+					if design::radio_row(ui, selected, &crate::i18n::translate(label), None).clicked() && !selected {
 						change = Some(Change::GameDms(value));
 					}
 				}

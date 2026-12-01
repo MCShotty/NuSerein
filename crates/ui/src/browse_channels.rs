@@ -291,17 +291,11 @@ impl Browser {
 			if let Some(error) = self.edit_error {
 				ui.horizontal_wrapped(|ui| {
 					ui.colored_label(colors.danger, i18n::translate(error));
-					if ui
-						.small_button(i18n::translate("screen-body-refresh"))
-						.clicked()
-					{
+					if design::text_action(ui, "screen-body-refresh").clicked() {
 						commands.extend(state.refresh_channel_preferences(guild));
 						self.edit_error = None;
 					}
-					if ui
-						.small_button(i18n::translate("channel-menu-show-feedback-dismiss"))
-						.clicked()
-					{
+					if design::text_action(ui, "channel-menu-show-feedback-dismiss").clicked() {
 						self.edit_error = None;
 					}
 				});
@@ -322,12 +316,17 @@ impl Browser {
 						ui.label(i18n::translate("browse-channels-import-confirm"));
 						ui.horizontal(|ui| {
 							if ui
-								.add_enabled(
+								.add_enabled_ui(
 									state.personal_channel_controls_available(guild),
-									egui::Button::new(i18n::translate(
-										"browse-channels-import-favorites",
-									)),
+									|ui| {
+										design::button(
+											ui,
+											"browse-channels-import-favorites",
+											design::ButtonKind::Primary,
+										)
+									},
 								)
+								.inner
 								.clicked()
 							{
 								action = state.personal_import_favorites(
@@ -336,9 +335,12 @@ impl Browser {
 								);
 								self.import = false;
 							}
-							if ui
-								.button(i18n::translate("channel-menu-show-cancel"))
-								.clicked()
+							if design::button(
+								ui,
+								"channel-menu-show-cancel",
+								design::ButtonKind::Neutral,
+							)
+							.clicked()
 							{
 								self.import = false;
 							}

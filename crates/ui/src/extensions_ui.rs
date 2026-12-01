@@ -797,13 +797,15 @@ impl ExtensionUi {
 		ui.painter().text(
 			inset.center() + egui::vec2(0.0, 23.0),
 			egui::Align2::CENTER_CENTER,
-			if self.previews.get(id).is_some_and(|preview| preview.loading) {
-				"Loading preview..."
-			} else if entry.preview.is_some() && !self.previews.contains_key(id) {
-				"Preview not loaded"
-			} else {
-				"Preview unavailable"
-			},
+			crate::i18n::translate(
+				if self.previews.get(id).is_some_and(|preview| preview.loading) {
+					"extensions-ui-preview-loading"
+				} else if entry.preview.is_some() && !self.previews.contains_key(id) {
+					"extensions-ui-preview-not-loaded"
+				} else {
+					"extensions-ui-preview-unavailable"
+				},
+			),
 			egui::FontId::proportional(12.0),
 			colors.muted,
 		);
@@ -875,7 +877,13 @@ impl ExtensionUi {
 						}
 					}
 					if entry.manifest.kind == ExtensionKind::Theme {
-						crate::dialog::hint(ui, &format!("by {}", entry.manifest.author));
+						crate::dialog::hint(
+							ui,
+							&crate::i18n::translate_args(
+								"extensions-ui-by-author",
+								&[("author", entry.manifest.author.as_str())],
+							),
+						);
 						if !entry.description.is_empty() {
 							ui.add(egui::Label::new(&entry.description).wrap());
 						}
@@ -997,8 +1005,7 @@ impl ExtensionUi {
 			self.requests.push(request);
 			ctx.request_repaint();
 		} else {
-			self.status =
-				"Extensions are busy. Try again after the current action finishes.".into();
+			self.status = crate::i18n::translate("extensions-ui-status-busy");
 		}
 	}
 	pub(crate) fn message_actions(&self) -> Arc<Vec<MenuAction>> {
@@ -1177,7 +1184,7 @@ impl ExtensionUi {
 			if self.themes {
 				if toolbar_button(
 					ui,
-					"Create theme",
+					"extensions-ui-toolbar-create-theme",
 					true,
 					!self.busy,
 					egui::vec2(132.0, height),
@@ -1188,8 +1195,14 @@ impl ExtensionUi {
 					self.status.clear();
 					self.theme_editor = Some(crate::theme_editor::ThemeEditor::new());
 				}
-				let more =
-					toolbar_button(ui, "More", false, true, egui::vec2(84.0, height), colors);
+				let more = toolbar_button(
+					ui,
+					"extensions-ui-toolbar-more",
+					false,
+					true,
+					egui::vec2(84.0, height),
+					colors,
+				);
 				egui::Popup::menu(&more).show(|ui| {
 					ui.set_min_width(176.0);
 					if ui
@@ -1224,7 +1237,7 @@ impl ExtensionUi {
 			}
 			if toolbar_button(
 				ui,
-				"Refresh",
+				"extensions-ui-toolbar-refresh",
 				false,
 				!self.busy,
 				egui::vec2(92.0, height),
@@ -1241,7 +1254,7 @@ impl ExtensionUi {
 			}
 			if toolbar_button(
 				ui,
-				"Import package…",
+				"extensions-ui-toolbar-import-package",
 				true,
 				!self.busy,
 				egui::vec2(150.0, height),
@@ -1570,17 +1583,15 @@ impl ExtensionUi {
 						);
 					} else if entry.enabled && entry.update_available {
 						update_requested = ui
-							.add_enabled(
-								!self.busy,
-								egui::Button::new(
-									egui::RichText::new(crate::i18n::translate(
-										"extensions-ui-card-body-update",
-									))
-									.size(11.5)
-									.color(colors.accent),
+							.add_enabled_ui(!self.busy, |ui| {
+								quiet_action(
+									ui,
+									"extensions-ui-card-body-update",
+									colors.accent,
+									colors.accent.linear_multiply(1.15),
 								)
-								.frame(false),
-							)
+							})
+							.inner
 							.on_hover_text(crate::i18n::translate(
 								"extensions-ui-card-body-review-the-new-release-before-it-replaces-this-version",
 							))
@@ -1695,13 +1706,13 @@ impl ExtensionUi {
 			.on_hover_text(&entry.manifest.author);
 			ui.spacing_mut().item_spacing.y = 8.0;
 			let description = if entry.description.is_empty() {
-				"Add a new tool to your conversations."
+				crate::i18n::translate("extensions-ui-card-body-default-description")
 			} else {
-				&entry.description
+				entry.description.clone()
 			};
 			ui.allocate_ui(egui::vec2(ui.available_width(), 36.0), |ui| {
 				let mut text = egui::text::LayoutJob::simple(
-					description.into(),
+					description,
 					egui::FontId::proportional(13.0),
 					colors.text,
 					ui.available_width(),
@@ -1724,7 +1735,7 @@ impl ExtensionUi {
 			if entry.cleanup_pending {
 				if card_button(
 					ui,
-					"Retry cleanup",
+					"extensions-ui-card-body-retry-cleanup",
 					egui::vec2(ui.available_width(), FOOTER_HEIGHT),
 					neutral,
 					outline,
@@ -1752,9 +1763,9 @@ impl ExtensionUi {
 						card_button(
 							ui,
 							if self.themes {
-								"Install theme"
+								"extensions-ui-card-body-install-theme"
 							} else {
-								"Review & enable"
+								"extensions-ui-card-body-review-and-enable"
 							},
 							egui::vec2(width, FOOTER_HEIGHT),
 							if self.themes { neutral } else { colors.accent },
@@ -1813,7 +1824,7 @@ impl ExtensionUi {
 						.add_enabled_ui(!self.busy, |ui| {
 							card_button(
 								ui,
-								"Use theme",
+								"extensions-ui-card-body-use-theme",
 								egui::vec2(width, FOOTER_HEIGHT),
 								colors.accent,
 								egui::Stroke::NONE,
@@ -1840,7 +1851,7 @@ impl ExtensionUi {
 							card_button(
 								ui,
 								if entry.local_theme {
-									"Edit theme"
+									"extensions-ui-card-body-edit-theme"
 								} else {
 									"extensions-ui-theme-preview-bar-customize"
 								},
@@ -1931,7 +1942,7 @@ impl ExtensionUi {
 			}
 			if card_button(
 				ui,
-				"Disable",
+				"extensions-ui-card-body-disable",
 				egui::vec2(ui.available_width().max(1.0), FOOTER_HEIGHT),
 				neutral,
 				outline,
@@ -2059,11 +2070,15 @@ impl ExtensionUi {
 										colors.muted,
 										colors.sidebar.to_opaque(),
 									);
+									let size = format!(
+										"{:.1}",
+										consent.entry.download_bytes as f64 / 1024.0
+									);
 									badge(
 										ui,
-										&format!(
-											"{:.1} KiB",
-											consent.entry.download_bytes as f64 / 1024.0
+										&crate::i18n::translate_args(
+											"extensions-ui-consent-modal-size-kib",
+											&[("size", size.as_str())],
 										),
 										colors.muted,
 										colors.sidebar.to_opaque(),
@@ -2151,7 +2166,7 @@ impl ExtensionUi {
 					for capability in &consent.entry.manifest.capabilities {
 						let mut granted = consent.grants.contains(capability);
 						let changed =
-							design::switch(ui, capability_label(*capability), None, &mut granted)
+							design::switch(ui, &capability_label(*capability), None, &mut granted)
 								.changed();
 						if changed {
 							if granted {
@@ -2300,8 +2315,10 @@ impl ExtensionUi {
 			.entries
 			.iter()
 			.find(|entry| entry.manifest.id == result.id)
-			.map_or("Extension tool", |entry| entry.manifest.name.as_str())
-			.to_owned();
+			.map_or_else(
+				|| crate::i18n::translate("extensions-ui-show-result-default-title"),
+				|entry| entry.manifest.name.clone(),
+			);
 		let rich = self.entries.iter().any(|entry| {
 			entry.manifest.id == result.id
 				&& entry
@@ -2318,13 +2335,11 @@ impl ExtensionUi {
 		}
 		let mut close = false;
 		let response = crate::dialog::Dialog::new("extension-result", title)
-			.subtitle(if rich {
-				"Create your activity, preview it, then apply when ready.".into()
+			.subtitle(crate::i18n::translate(if rich {
+				"extensions-ui-show-result-rich-presence-subtitle"
 			} else {
-				crate::i18n::translate(
-					"extensions-ui-show-result-review-the-result-app-actions-and-draft-changes-need-your",
-				)
-			})
+				"extensions-ui-show-result-review-the-result-app-actions-and-draft-changes-need-your"
+			}))
 			.width(if rich { 820.0 } else { 520.0 })
 			.show(ctx, |d| {
 				d.scroll(if rich { 200.0 } else { 240.0 }, |ui| {
@@ -2423,9 +2438,9 @@ impl ExtensionUi {
 									}
 									applied = true;
 								} else {
-									self.status =
-										"The draft changed or the proposal exceeds the draft limit."
-											.into();
+									self.status = crate::i18n::translate(
+										"extensions-ui-show-result-draft-changed",
+									);
 								}
 							}
 						});
@@ -2573,7 +2588,7 @@ fn draw_native_preview(
 			painter.text(
 				at(0.5, 0.68),
 				egui::Align2::CENTER_CENTER,
-				"Image attachment",
+				crate::i18n::translate("extensions-ui-preview-image-attachment"),
 				egui::FontId::proportional((rect.width() / 24.0).clamp(10.0, 20.0)),
 				colors.text_strong,
 			);
@@ -2605,7 +2620,7 @@ fn draw_native_preview(
 		painter.text(
 			at(0.35, 0.09),
 			egui::Align2::LEFT_CENTER,
-			"# general",
+			crate::i18n::translate("extensions-ui-preview-sample-channel"),
 			font.clone(),
 			colors.text_strong,
 		);
@@ -2638,14 +2653,17 @@ fn draw_native_preview(
 			},
 		);
 		if labelled && (entry.theme_preview.is_none() || rect.width() >= 500.0) {
+			let author = if deleted {
+				crate::i18n::translate("extensions-ui-preview-deleted-message")
+			} else if i == 2 {
+				crate::i18n::translate("extensions-ui-preview-sample-you")
+			} else {
+				["Robin", "Alex"][i].to_owned()
+			};
 			painter.text(
 				at(0.41, y),
 				egui::Align2::LEFT_CENTER,
-				if deleted {
-					"Deleted message"
-				} else {
-					["Robin", "Alex", "You"][i]
-				},
+				author,
 				font.clone(),
 				if deleted {
 					colors.danger
@@ -2819,105 +2837,63 @@ fn badge(ui: &mut egui::Ui, text: &str, foreground: egui::Color32, background: e
 		.galley(rect.center() - galley.size() / 2.0, galley, foreground);
 }
 
-fn capability_label(capability: Capability) -> &'static str {
-	match capability {
-		Capability::ApiProxy => {
-			"Route the Discord REST API through a proxy across accounts (not calls or media)"
-		}
-		Capability::VoiceMessages => {
-			"Enable the native voice-message recorder (explicit Record and Send only)"
-		}
-		Capability::RichPresence => "Publish custom activity while activity sharing is enabled",
-		Capability::ImageSharing => "Enable explicit emoji and sticker image attachment selection",
-		Capability::Appearance => "Customize app colors, typography and control styling",
-		Capability::MessageEvents => "Read live message events and text in the active conversation",
-		Capability::SelectedMessage => "Read the message I choose for an action",
-		Capability::Composer => "Read my draft and propose text changes",
-		Capability::Storage => "Store up to 1 MiB of local data for this account",
-		Capability::AppContext => "Read my account and current conversation details",
-		Capability::AccountProfile => "Read my loaded profile, including biography and pronouns",
-		Capability::GuildDirectory => "Read my loaded server names and identifiers",
-		Capability::ChannelDetails => "Read current channel metadata, recipients and permissions",
-		Capability::DataEvents => {
-			"Receive changes to separately granted account and conversation data"
-		}
-		Capability::MessageContent => {
-			"Read loaded embed text, stickers and message reference metadata"
-		}
-		Capability::ForumData => "Read loaded forum and thread summaries",
-		Capability::ConversationActivity => {
-			"Read current typing users and loaded pins; observe reactions"
-		}
-		Capability::ChannelMetadata => {
-			"Read loaded channel topics, categories, thread details and permissions"
-		}
-		Capability::MemberDetails => "Read loaded server members, roles and server profiles",
-		Capability::ChannelDirectory => "Read the list of loaded, readable conversations",
-		Capability::MessageDetails => {
-			"Read loaded message replies, mentions, attachment metadata and reactions"
-		}
-		Capability::Relationships => "Read my loaded friends, requests, blocked and ignored users",
-		Capability::Timeline => "Read loaded messages in the active conversation",
-		Capability::Members => "Read loaded members of the active conversation",
-		Capability::Presence => "Read loaded user presence status",
-		Capability::VoiceState => "Read current call state and participant identifiers",
-		Capability::ReadState => "Read unread and mention counts in the active conversation",
-		Capability::LocalSettings => "Read local reading settings and propose changes for approval",
-		Capability::NotificationSettings => {
-			"Read local sound and notification settings and propose changes for approval"
-		}
-		Capability::MessageSend => "Propose sending messages for approval",
-		Capability::MessageManage => "Propose editing, deleting or pinning messages for approval",
-		Capability::ReactionsControl => "Propose adding or removing my reactions for approval",
-		Capability::ReadStateControl => "Propose marking conversations read or unread for approval",
-		Capability::ThreadsControl => {
-			"Propose creating and managing threads or forum posts for approval"
-		}
-		Capability::ChannelControl => {
-			"Propose channel, category, group conversation and mute changes for approval"
-		}
-		Capability::ServerControl => {
-			"Propose server settings, invites, emoji and membership changes for approval"
-		}
-		Capability::RoleControl => "Propose server role changes for approval",
-		Capability::ModerationControl => {
-			"Propose member role, nickname, kick and prune actions for approval"
-		}
-		Capability::MediaControl => {
-			"Propose camera, screen-share and local media-device changes for approval"
-		}
-		Capability::ActionFeedback => {
-			"Receive whether a confirmed app action was accepted by NuSerein"
-		}
-		Capability::DataQueries => {
-			"Request and read bounded search, pin, thread, member, profile and GIF results"
-		}
-		Capability::MessagingSettings => {
-			"Read and propose account messaging privacy changes for approval"
-		}
-		Capability::GuildFolders => "Read and propose server-folder changes for approval",
-		Capability::RelationshipControl => {
-			"Propose friend, block, nickname and note changes for approval"
-		}
-		Capability::AccountControl => {
-			"Read own presence and activity-sharing preferences; propose account changes for approval"
-		}
-		Capability::AudioSettings => {
-			"Read audio preferences; propose audio settings, participant and stream volume changes for approval"
-		}
-		Capability::VoiceConnect => "Propose joining, ringing or declining calls for approval",
-		Capability::CameraControl => "Propose enabling or disabling my camera for approval",
-		Capability::Navigation => "Propose opening conversations, profiles, search and app views",
-		Capability::LocalNotices => "Propose local notices for approval",
-		Capability::ClipboardWrite => "Propose clipboard text for approval",
-		Capability::VoiceControl => {
-			"Propose call mute/deafen, leaving or watching a stream for approval"
-		}
-		Capability::AppEvents => "Receive app lifecycle and navigation events while enabled",
-		Capability::DeletedMessages => {
-			"Keep loaded deleted messages in session memory while enabled"
-		}
-	}
+fn capability_label(capability: Capability) -> String {
+	crate::i18n::translate(match capability {
+		Capability::ApiProxy => "extensions-ui-capability-api-proxy",
+		Capability::VoiceMessages => "extensions-ui-capability-voice-messages",
+		Capability::RichPresence => "extensions-ui-capability-rich-presence",
+		Capability::ImageSharing => "extensions-ui-capability-image-sharing",
+		Capability::Appearance => "extensions-ui-capability-appearance",
+		Capability::MessageEvents => "extensions-ui-capability-message-events",
+		Capability::SelectedMessage => "extensions-ui-capability-selected-message",
+		Capability::Composer => "extensions-ui-capability-composer",
+		Capability::Storage => "extensions-ui-capability-storage",
+		Capability::AppContext => "extensions-ui-capability-app-context",
+		Capability::AccountProfile => "extensions-ui-capability-account-profile",
+		Capability::GuildDirectory => "extensions-ui-capability-guild-directory",
+		Capability::ChannelDetails => "extensions-ui-capability-channel-details",
+		Capability::DataEvents => "extensions-ui-capability-data-events",
+		Capability::MessageContent => "extensions-ui-capability-message-content",
+		Capability::ForumData => "extensions-ui-capability-forum-data",
+		Capability::ConversationActivity => "extensions-ui-capability-conversation-activity",
+		Capability::ChannelMetadata => "extensions-ui-capability-channel-metadata",
+		Capability::MemberDetails => "extensions-ui-capability-member-details",
+		Capability::ChannelDirectory => "extensions-ui-capability-channel-directory",
+		Capability::MessageDetails => "extensions-ui-capability-message-details",
+		Capability::Relationships => "extensions-ui-capability-relationships",
+		Capability::Timeline => "extensions-ui-capability-timeline",
+		Capability::Members => "extensions-ui-capability-members",
+		Capability::Presence => "extensions-ui-capability-presence",
+		Capability::VoiceState => "extensions-ui-capability-voice-state",
+		Capability::ReadState => "extensions-ui-capability-read-state",
+		Capability::LocalSettings => "extensions-ui-capability-local-settings",
+		Capability::NotificationSettings => "extensions-ui-capability-notification-settings",
+		Capability::MessageSend => "extensions-ui-capability-message-send",
+		Capability::MessageManage => "extensions-ui-capability-message-manage",
+		Capability::ReactionsControl => "extensions-ui-capability-reactions-control",
+		Capability::ReadStateControl => "extensions-ui-capability-read-state-control",
+		Capability::ThreadsControl => "extensions-ui-capability-threads-control",
+		Capability::ChannelControl => "extensions-ui-capability-channel-control",
+		Capability::ServerControl => "extensions-ui-capability-server-control",
+		Capability::RoleControl => "extensions-ui-capability-role-control",
+		Capability::ModerationControl => "extensions-ui-capability-moderation-control",
+		Capability::MediaControl => "extensions-ui-capability-media-control",
+		Capability::ActionFeedback => "extensions-ui-capability-action-feedback",
+		Capability::DataQueries => "extensions-ui-capability-data-queries",
+		Capability::MessagingSettings => "extensions-ui-capability-messaging-settings",
+		Capability::GuildFolders => "extensions-ui-capability-guild-folders",
+		Capability::RelationshipControl => "extensions-ui-capability-relationship-control",
+		Capability::AccountControl => "extensions-ui-capability-account-control",
+		Capability::AudioSettings => "extensions-ui-capability-audio-settings",
+		Capability::VoiceConnect => "extensions-ui-capability-voice-connect",
+		Capability::CameraControl => "extensions-ui-capability-camera-control",
+		Capability::Navigation => "extensions-ui-capability-navigation",
+		Capability::LocalNotices => "extensions-ui-capability-local-notices",
+		Capability::ClipboardWrite => "extensions-ui-capability-clipboard-write",
+		Capability::VoiceControl => "extensions-ui-capability-voice-control",
+		Capability::AppEvents => "extensions-ui-capability-app-events",
+		Capability::DeletedMessages => "extensions-ui-capability-deleted-messages",
+	})
 }
 pub(crate) fn render_elements(
 	ui: &mut egui::Ui,
@@ -2944,7 +2920,13 @@ pub(crate) fn render_elements(
 				ui.horizontal_wrapped(|ui| render_elements(ui, children, values, action, inputs));
 			}
 			Element::Button { id, label } => {
-				if ui.push_id(id, |ui| ui.button(label)).inner.clicked() {
+				if ui
+					.push_id(id, |ui| {
+						design::button(ui, label, design::ButtonKind::Outline)
+					})
+					.inner
+					.clicked()
+				{
 					*action = Some(id.clone());
 				}
 			}
@@ -3418,7 +3400,7 @@ mod tests {
 					&mut extensions,
 					width,
 					&labels,
-					capability_label(Capability::Composer),
+					&capability_label(Capability::Composer),
 				);
 				let labels = frame(&ctx, &mut extensions, width, vec![]);
 				click(&ctx, &mut extensions, width, &labels, "Enable");
@@ -3442,7 +3424,7 @@ mod tests {
 					&mut extensions,
 					width,
 					&labels,
-					capability_label(Capability::Composer),
+					&capability_label(Capability::Composer),
 				);
 				let labels = frame(&ctx, &mut extensions, width, vec![]);
 				click(&ctx, &mut extensions, width, &labels, "Enable");

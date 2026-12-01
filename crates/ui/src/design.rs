@@ -145,7 +145,7 @@ impl Variant {
 			.into_iter()
 			.find(|v| v.key() == key || v.legacy_key() == key)
 	}
-	/// Gradient variants ignore the light/dark preference and always use dark text.
+	/// Gradient variants ignore the light/dark preference and always use light text on dark translucent surfaces.
 	pub fn is_gradient(self) -> bool {
 		matches!(
 			self,
@@ -244,6 +244,18 @@ pub struct Palette {
 	/// Alias of `sidebar`, kept for older call sites.
 	pub surface: Color32,
 }
+impl Palette {
+	/// Deep positive surface fill guaranteed to keep white labels at >= 4.5:1 contrast.
+	/// Preserves custom extension colors that already meet WCAG AA against white.
+	pub fn positive_fill(self) -> Color32 {
+		accessible_white_fill(self.positive)
+	}
+	/// Deep destructive surface fill guaranteed to keep white labels at >= 4.5:1 contrast.
+	/// Preserves custom extension colors that already meet WCAG AA against white.
+	pub fn danger_fill(self) -> Color32 {
+		accessible_white_fill(self.danger)
+	}
+}
 const fn rgb(value: u32) -> Color32 {
 	Color32::from_rgb((value >> 16) as u8, (value >> 8) as u8, value as u8)
 }
@@ -285,15 +297,15 @@ fn dark_common(
 		hover,
 		selected,
 		border,
-		text_strong: rgb(0xededef),
-		text: rgb(0xcfcfd4),
-		muted: rgb(0x94949c),
-		link: rgb(0x54abff),
+		text_strong: rgb(0xeef0f4),
+		text: rgb(0xd8dce4),
+		muted: rgb(0xacb2bd),
+		link: rgb(0x6cb8ff),
 		accent: PRIMARY,
 		accent_text: Color32::WHITE,
-		positive: rgb(0x2fb87a),
-		warning: rgb(0xe8a33d),
-		danger: rgb(0xef5561),
+		positive: rgb(0x40ca8b),
+		warning: rgb(0xeca843),
+		danger: rgb(0xff848e),
 		mention_bg: MENTION_BG,
 		mention_text: rgb(0xbcd9ff),
 		backdrop: None,
@@ -303,16 +315,18 @@ fn dark_common(
 }
 fn gradient(stops: [u32; 2]) -> Palette {
 	let mut p = dark_common(
-		Color32::from_black_alpha(140),
-		Color32::from_black_alpha(90),
-		Color32::from_black_alpha(90),
-		Color32::from_black_alpha(120),
-		Color32::from_white_alpha(18),
-		Color32::from_white_alpha(34),
-		Color32::from_white_alpha(28),
+		Color32::from_black_alpha(166),
+		Color32::from_black_alpha(134),
+		Color32::from_black_alpha(134),
+		Color32::from_black_alpha(154),
+		Color32::from_white_alpha(16),
+		Color32::from_white_alpha(26),
+		Color32::from_white_alpha(32),
 	);
-	p.text = rgb(0xe6eaf2);
-	p.muted = rgb(0xafb6c4);
+	p.text = rgb(0xe8ecf5);
+	p.muted = rgb(0xb8c0cf);
+	p.link = rgb(0x7ac1ff);
+	p.danger = rgb(0xff8c95);
 	p.backdrop = Some([rgb(stops[0]), rgb(stops[1])]);
 	p
 }
@@ -337,13 +351,13 @@ pub fn builtin_colors(dark: bool, variant: Variant) -> Palette {
 			border: rgb(0xcbd7e8),
 			text_strong: rgb(0x0f0f11),
 			text: rgb(0x2f2f34),
-			muted: rgb(0x62626a),
-			link: rgb(0x0b63d6),
+			muted: rgb(0x5a616d),
+			link: rgb(0x095cc7),
 			accent: PRIMARY,
 			accent_text: Color32::WHITE,
-			positive: rgb(0x1c9c63),
-			warning: rgb(0xc8860f),
-			danger: rgb(0xd23742),
+			positive: rgb(0x106f44),
+			warning: rgb(0x824f00),
+			danger: rgb(0xb5212c),
 			mention_bg: MENTION_BG,
 			mention_text: rgb(0x14508f),
 			backdrop: None,
@@ -363,15 +377,15 @@ pub fn builtin_colors(dark: bool, variant: Variant) -> Palette {
 			rgb(0x1b1f2a),
 			rgb(0x262b38),
 			rgb(0x2c3140),
-			rgb(0x343a4b),
-			rgb(0x313747),
-			rgb(0x3d4456),
+			rgb(0x323849),
+			rgb(0x303647),
+			rgb(0x373e50),
 			rgb(0x3a4152),
 		),
 		Variant::Nightfall => gradient([0x35519f, 0x1b1440]),
 		Variant::Ember => gradient([0x8c2340, 0x140609]),
 		Variant::Verdant => gradient([0x2b6350, 0x081a15]),
-		Variant::Afterglow => gradient([0xd9663c, 0x35205e]),
+		Variant::Afterglow => gradient([0x9e3f22, 0x35205e]),
 	};
 	customize(palette, primary_color())
 }
@@ -1270,6 +1284,11 @@ pub fn apply(ctx: &egui::Context) {
 		style.visuals.popup_shadow = style.visuals.window_shadow;
 		style.visuals.override_text_color = Some(p.text);
 		style.visuals.weak_text_color = Some(p.muted);
+		style.visuals.disabled_alpha = if theme == egui::Theme::Dark {
+			0.65
+		} else {
+			0.72
+		};
 		style.visuals.hyperlink_color = p.link;
 		style.visuals.extreme_bg_color = p.raised;
 		style.visuals.text_edit_bg_color = Some(p.raised);
@@ -1294,15 +1313,19 @@ pub fn apply(ctx: &egui::Context) {
 		style.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
 		style.visuals.widgets.inactive.bg_fill = p.raised;
 		style.visuals.widgets.inactive.weak_bg_fill = p.raised;
+		style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, p.border);
 		style.visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, p.text);
 		style.visuals.widgets.hovered.bg_fill = p.selected;
 		style.visuals.widgets.hovered.weak_bg_fill = p.hover;
+		style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, p.border);
 		style.visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, p.text_strong);
 		style.visuals.widgets.active.bg_fill = p.selected;
 		style.visuals.widgets.active.weak_bg_fill = p.selected;
+		style.visuals.widgets.active.bg_stroke = Stroke::new(1.0, p.accent);
 		style.visuals.widgets.active.fg_stroke = Stroke::new(1.0, p.text_strong);
 		style.visuals.widgets.open.bg_fill = p.selected;
 		style.visuals.widgets.open.weak_bg_fill = p.selected;
+		style.visuals.widgets.open.bg_stroke = Stroke::new(1.0, p.accent);
 		style.visuals.widgets.open.fg_stroke = Stroke::new(1.0, p.text_strong);
 		ctx.set_style_of(theme, style);
 	}
@@ -1584,7 +1607,7 @@ pub fn positive_icon_button(
 		ui,
 		label,
 		Some(icon),
-		p.positive,
+		p.positive_fill(),
 		Stroke::NONE,
 		Color32::WHITE,
 	)
@@ -1642,19 +1665,17 @@ fn wide_button(
 	);
 	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &label));
 	let enabled = ui.is_enabled();
-	let fill = if !enabled {
-		fill.gamma_multiply(0.5)
-	} else if response.is_pointer_button_down_on() {
-		fill.gamma_multiply(0.85)
-	} else if response.hovered() {
-		fill.linear_multiply(1.12)
+	let (fill, stroke, text) = if !enabled {
+		(p.raised, Stroke::new(1.0, p.border), p.muted)
 	} else {
-		fill
-	};
-	let text = if enabled {
-		text
-	} else {
-		text.gamma_multiply(0.6)
+		let fill = if response.is_pointer_button_down_on() {
+			fill.gamma_multiply(0.85)
+		} else if response.hovered() {
+			fill.linear_multiply(1.12)
+		} else {
+			fill
+		};
+		(fill, stroke, text)
 	};
 	let painter = ui.painter();
 	painter.rect(rect, 8, fill, stroke, egui::StrokeKind::Inside);
@@ -1916,6 +1937,31 @@ pub(crate) fn luminance(c: Color32) -> f32 {
 fn contrast(a: Color32, b: Color32) -> f32 {
 	let (l1, l2) = (luminance(a) + 0.05, luminance(b) + 0.05);
 	l1.max(l2) / l1.min(l2)
+}
+/// Preserve colors already at >= 4.5:1 against white; otherwise darken with a chroma-preserving
+/// curve until white text keeps >= 5.3:1 contrast (staying >= 4.5:1 even under hover lightening).
+fn accessible_white_fill(color: Color32) -> Color32 {
+	let [r, g, b, _] = color.to_srgba_unmultiplied();
+	let opaque = Color32::from_rgb(r, g, b);
+	if contrast(Color32::WHITE, opaque) >= 4.5 {
+		return opaque;
+	}
+	let channels = [
+		f32::from(r) / 255.0,
+		f32::from(g) / 255.0,
+		f32::from(b) / 255.0,
+	];
+	for step in 1..=100u8 {
+		let t = f32::from(step) / 100.0;
+		let scale = 1.0 - t;
+		let power = 1.0 + 4.0 * t;
+		let map = |v: f32| ((v * scale).powf(power) * 255.0).round().clamp(0.0, 255.0) as u8;
+		let candidate = Color32::from_rgb(map(channels[0]), map(channels[1]), map(channels[2]));
+		if contrast(Color32::WHITE, candidate) >= 5.3 {
+			return candidate;
+		}
+	}
+	Color32::BLACK
 }
 
 #[cfg(test)]
@@ -2179,6 +2225,164 @@ mod tests {
 			}
 		}
 	}
+
+	#[test]
+	fn all_presets_meet_wcag_aa_contrast_and_accessible_fills() {
+		let assert_surface = |label: &str, p: Palette, surface_name: &str, surface: Color32| {
+			for (token_name, fg) in [
+				("text_strong", p.text_strong),
+				("text", p.text),
+				("muted", p.muted),
+				("link", p.link),
+				("positive", p.positive),
+				("warning", p.warning),
+				("danger", p.danger),
+			] {
+				let ratio = contrast(fg, surface);
+				assert!(
+					ratio >= 4.5,
+					"{label}: {token_name} on {surface_name} contrast {ratio:.2} < 4.5"
+				);
+			}
+		};
+
+		for variant in Variant::ALL {
+			for dark in [true, false] {
+				let p = builtin_colors(dark, variant);
+				let mode = if dark { "dark" } else { "light" };
+				let label = format!("{variant:?}/{mode}");
+				assert!(
+					contrast(p.accent_text, p.accent) >= 4.5,
+					"{label}: accent_text on accent"
+				);
+				assert!(
+					contrast(Color32::WHITE, p.positive_fill()) >= 4.5,
+					"{label}: white on positive_fill"
+				);
+				assert!(
+					contrast(Color32::WHITE, p.danger_fill()) >= 4.5,
+					"{label}: white on danger_fill"
+				);
+				if let Some([stop_a, stop_b]) = p.backdrop {
+					assert!(variant.is_gradient());
+					let mid = mix(stop_a, stop_b, 0.5);
+					for (stop_name, stop) in
+						[("stop[0]", stop_a), ("stop[1]", stop_b), ("mid", mid)]
+					{
+						let chat = stop.blend(p.chat);
+						let sidebar = stop.blend(p.sidebar);
+						let raised = stop.blend(p.raised);
+						let hover = chat.blend(p.hover);
+						let selected = chat.blend(p.selected);
+						for (surface_name, surface) in [
+							("chat", chat),
+							("sidebar", sidebar),
+							("raised", raised),
+							("hover", hover),
+							("selected", selected),
+						] {
+							assert_surface(
+								&format!("{label}/{stop_name}"),
+								p,
+								surface_name,
+								surface,
+							);
+						}
+					}
+					let popup = opaque_surfaces(p);
+					assert!(
+						contrast(popup.muted, popup.raised) >= 4.5,
+						"{label}: muted on opaque raised"
+					);
+				} else {
+					assert!(
+						contrast(p.text, p.chat) >= 7.0,
+						"{label}: body text on chat < 7.0"
+					);
+					for (surface_name, surface) in [
+						("chat", p.chat),
+						("sidebar", p.sidebar),
+						("raised", p.raised),
+						("hover", p.hover),
+						("selected", p.selected),
+					] {
+						assert_surface(&label, p, surface_name, surface);
+					}
+				}
+			}
+		}
+
+		let mut custom = builtin_colors(true, Variant::Standard);
+		custom.positive = rgb(0x147a4c);
+		custom.danger = rgb(0xc42836);
+		assert_eq!(custom.positive_fill(), rgb(0x147a4c));
+		assert_eq!(custom.danger_fill(), rgb(0xc42836));
+
+		for bright in [Color32::WHITE, rgb(0x4ade80), rgb(0xf87171), rgb(0xfde047)] {
+			custom.positive = bright;
+			custom.danger = bright;
+			assert!(contrast(Color32::WHITE, custom.positive_fill()) >= 4.5);
+			assert!(contrast(Color32::WHITE, custom.danger_fill()) >= 4.5);
+		}
+	}
+
+	#[test]
+	fn shared_a11y_helpers_clamp_elide_and_configure_disabled_alpha() {
+		let ctx = egui::Context::default();
+		apply(&ctx);
+		assert!(ctx.style_of(egui::Theme::Dark).visuals.disabled_alpha >= 0.6);
+		assert!(ctx.style_of(egui::Theme::Light).visuals.disabled_alpha >= 0.7);
+
+		for (viewport_width, preferred, expected) in [
+			(1000.0_f32, 320.0_f32, 320.0_f32),
+			(280.0, 320.0, 248.0),
+			(180.0, 320.0, 200.0),
+			(180.0, 160.0, 160.0),
+		] {
+			let mut actual = 0.0;
+			ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(viewport_width, 200.0),
+					)),
+					..Default::default()
+				},
+				|_| {
+					actual = clamped_popup_width(&ctx, preferred);
+				},
+			)
+			.drop_without_applying_deltas();
+			assert!(
+				(actual - expected).abs() < 0.5,
+				"viewport={viewport_width} preferred={preferred} actual={actual} expected={expected}"
+			);
+		}
+
+		let long = "A deliberately long channel or setting label that must elide cleanly";
+		let mut label_rect = egui::Rect::NOTHING;
+		let output = ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					egui::vec2(260.0, 200.0),
+				)),
+				..Default::default()
+			},
+			|ui| {
+				ui.set_width(96.0);
+				label_rect = truncated_label(ui, long).rect;
+				notice_banner(ui, "Controls in this section are disabled while offline.");
+				ui.add_enabled_ui(false, |ui| {
+					let _ = button(ui, "Save", ButtonKind::Primary);
+					let _ = button(ui, "Cancel", ButtonKind::Neutral);
+					let _ = primary_button(ui, "Continue");
+				});
+			},
+		);
+		assert!(label_rect.width() > 0.0 && label_rect.width() <= 96.5);
+		output.drop_without_applying_deltas();
+	}
 }
 
 /// Release channel shown in the title bar; stable builds show nothing.
@@ -2425,11 +2629,23 @@ pub enum ButtonKind {
 /// Compact inline button. Sizes, radius, focus ring and disabled styling are identical
 /// everywhere: dialog footers, settings toolbars and page headers all use this.
 pub fn button(ui: &mut egui::Ui, label: &str, kind: ButtonKind) -> egui::Response {
+	button_enabled(ui, true, label, kind)
+}
+
+/// Compact inline button with an explicit enabled flag so callers inside
+/// `horizontal_wrapped` can disable it without opening a constrained child `Ui`.
+pub fn button_enabled(
+	ui: &mut egui::Ui,
+	enabled: bool,
+	label: &str,
+	kind: ButtonKind,
+) -> egui::Response {
+	let enabled = enabled && ui.is_enabled();
 	let label = crate::i18n::translate_if_key(label);
 	let p = palette(ui);
 	let (fill, stroke, text) = match kind {
 		ButtonKind::Primary => (p.accent, Stroke::NONE, p.accent_text),
-		ButtonKind::Danger => (p.danger, Stroke::NONE, Color32::WHITE),
+		ButtonKind::Danger => (p.danger_fill(), Stroke::NONE, Color32::WHITE),
 		ButtonKind::Neutral => (Color32::TRANSPARENT, Stroke::NONE, p.text),
 		ButtonKind::Outline => (
 			Color32::TRANSPARENT,
@@ -2452,24 +2668,34 @@ pub fn button(ui: &mut egui::Ui, label: &str, kind: ButtonKind) -> egui::Respons
 	};
 	let width = (galley.size().x + 32.0).max(min_width).min(max_width);
 	let height = BUTTON_HEIGHT.max(galley.size().y + 12.0);
-	let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
-	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &label));
-	let enabled = ui.is_enabled();
-	let hot = response.hovered() || response.has_focus();
-	let fill = if !enabled {
-		fill.gamma_multiply(0.4)
-	} else if response.is_pointer_button_down_on() {
-		fill.gamma_multiply(0.82)
-	} else if hot {
-		match kind {
-			ButtonKind::Neutral | ButtonKind::Outline => p.hover,
-			_ => fill.linear_multiply(1.1),
+	let sense = if enabled {
+		egui::Sense::click()
+	} else {
+		egui::Sense::hover()
+	};
+	let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), sense);
+	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, &label));
+	let hot = enabled && (response.hovered() || response.has_focus());
+	let (fill, stroke, text) = if !enabled {
+		if kind == ButtonKind::Neutral {
+			(Color32::TRANSPARENT, Stroke::NONE, p.muted)
+		} else {
+			(p.raised, Stroke::new(1.0, p.border), p.muted)
 		}
 	} else {
-		fill
-	};
-	let text =
-		if matches!(kind, ButtonKind::Primary | ButtonKind::Danger) && contrast(text, fill) < 4.5 {
+		let fill = if response.is_pointer_button_down_on() {
+			fill.gamma_multiply(0.82)
+		} else if hot {
+			match kind {
+				ButtonKind::Neutral | ButtonKind::Outline => p.hover,
+				_ => fill.linear_multiply(1.1),
+			}
+		} else {
+			fill
+		};
+		let text = if matches!(kind, ButtonKind::Primary | ButtonKind::Danger)
+			&& contrast(text, fill) < 4.5
+		{
 			if contrast(Color32::BLACK, fill) > contrast(Color32::WHITE, fill) {
 				Color32::BLACK
 			} else {
@@ -2478,10 +2704,7 @@ pub fn button(ui: &mut egui::Ui, label: &str, kind: ButtonKind) -> egui::Respons
 		} else {
 			text
 		};
-	let text = if enabled {
-		text
-	} else {
-		text.gamma_multiply(0.5)
+		(fill, stroke, text)
 	};
 	let painter = ui.painter();
 	painter.rect(rect, 8, fill, stroke, egui::StrokeKind::Inside);
@@ -2576,6 +2799,49 @@ pub fn notice(ui: &mut egui::Ui, level: Level, text: &str) {
 				ui.add(egui::Label::new(RichText::new(text).size(13.0).color(colors.text)).wrap());
 			});
 		});
+}
+
+/// Compact neutral callout banner for explaining why a settings section or action is unavailable.
+pub fn notice_banner(ui: &mut egui::Ui, text: &str) {
+	let text = crate::i18n::translate_if_key(text);
+	let p = palette(ui);
+	egui::Frame::new()
+		.fill(p.raised)
+		.stroke(Stroke::new(1.0, p.border))
+		.corner_radius(8)
+		.inner_margin(egui::Margin::symmetric(10, 8))
+		.show(ui, |ui| {
+			ui.set_width(ui.available_width());
+			ui.add(egui::Label::new(RichText::new(text).size(13.0).color(p.text)).wrap());
+		});
+}
+
+/// Clamp a preferred popup or popover width to the viewport with 16px horizontal breathing room.
+pub fn clamped_popup_width(ctx: &egui::Context, preferred: f32) -> f32 {
+	preferred.min((ctx.content_rect().width() - 32.0).max(200.0))
+}
+
+/// Single-line truncated label that reveals its full plain text on hover whenever elided.
+pub fn truncated_label(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>) -> egui::Response {
+	let galley = text.into().into_galley(
+		ui,
+		Some(egui::TextWrapMode::Truncate),
+		ui.available_width().max(0.0),
+		egui::FontSelection::Default,
+	);
+	let elided = galley.elided && !galley.text().is_empty();
+	let hover_galley = elided.then(|| std::sync::Arc::clone(&galley));
+	let response = ui.add(egui::Label::new(galley).show_tooltip_when_elided(false));
+	if let Some(hover_galley) = hover_galley {
+		if ui.is_enabled() {
+			response.on_hover_ui(|ui| crate::icons::wrapped_tooltip(ui, hover_galley.text()))
+		} else {
+			response
+				.on_disabled_hover_ui(|ui| crate::icons::wrapped_tooltip(ui, hover_galley.text()))
+		}
+	} else {
+		response
+	}
 }
 
 /// Horizontal rule between settings sections. One spacing rhythm everywhere.

@@ -214,7 +214,11 @@ fn preview_card(
 	activity_status: (&str, bool),
 ) {
 	let colors = design::palette(ui);
-	ui.label(design::eyebrow(ui, "PROFILE PREVIEW", colors.muted));
+	ui.label(design::eyebrow(
+		ui,
+		crate::i18n::translate("rich-presence-profile-preview"),
+		colors.muted,
+	));
 	ui.add_space(8.0);
 	if let Some(presence) = presence {
 		let kind = match presence.kind {
@@ -253,14 +257,16 @@ fn preview_card(
 		if presence.large_image.is_some() || presence.small_image.is_some() {
 			design::hint(
 				ui,
-				"Artwork resolves when applied. This draft preview uses placeholders.",
+				&crate::i18n::translate("rich-presence-artwork-placeholder-hint"),
 			);
 		}
 	} else {
 		design::card(ui, |ui| {
 			crate::icons::inline(ui, crate::icons::Icon::GameController, 32.0, colors.muted);
-			ui.label(egui::RichText::new("Your activity goes here").strong());
-			ui.label("Enter an application ID and activity name, then choose Preview.");
+			ui.label(
+				egui::RichText::new(crate::i18n::translate("rich-presence-empty-title")).strong(),
+			);
+			ui.label(crate::i18n::translate("rich-presence-empty-body"));
 		});
 	}
 	ui.add_space(12.0);
@@ -269,7 +275,7 @@ fn preview_card(
 			crate::dialog::notice(
 				ui,
 				crate::dialog::Level::Warning,
-				"Activity sharing is off. Enable it in Settings > Registered Games to publish your presence.",
+				&crate::i18n::translate("rich-presence-activity-sharing-off"),
 			);
 		} else if !activity_status.0.is_empty() {
 			design::hint(ui, activity_status.0);
@@ -277,37 +283,45 @@ fn preview_card(
 	}
 	design::hint(
 		ui,
-		if state.demo {
-			"Offline demo. Nothing is published."
+		&crate::i18n::translate(if state.demo {
+			"rich-presence-status-offline-demo"
 		} else if !state.gateway_connected {
-			"Offline. Your saved activity will wait for a connection."
+			"rich-presence-status-offline"
 		} else {
-			"Enable activity sharing in Settings > Registered Games. Invisible hides your activity."
-		},
+			"rich-presence-status-sharing-hint"
+		}),
 	);
 }
 
 pub(crate) fn summary(ui: &mut egui::Ui, presence: &CustomRichPresence) {
 	if let Some(party) = &presence.party {
-		ui.label(format!("Party: {} / {}", party.current, party.max));
+		let current = party.current.to_string();
+		let max = party.max.to_string();
+		ui.label(crate::i18n::translate_args(
+			"rich-presence-party-count",
+			&[("current", current.as_str()), ("max", max.as_str())],
+		));
 	}
 	match presence.timer {
 		RichPresenceTimer::Elapsed => {
 			design::hint(
 				ui,
-				"Elapsed since starting; applying edits keeps the timer.",
+				&crate::i18n::translate("rich-presence-timer-elapsed-hint"),
 			);
 		}
 		RichPresenceTimer::LocalDay => {
-			design::hint(ui, "Timer starts at local midnight.");
+			design::hint(
+				ui,
+				&crate::i18n::translate("rich-presence-timer-local-day-hint"),
+			);
 		}
 		_ => {}
 	}
 	for button in &presence.buttons {
-		ui.add_enabled(
-			false,
-			egui::Button::new(&button.label).min_size(egui::vec2(ui.available_width(), 30.0)),
-		)
+		ui.add_enabled_ui(false, |ui| {
+			design::button(ui, &button.label, design::ButtonKind::Outline)
+		})
+		.inner
 		.on_disabled_hover_text(&button.url);
 	}
 }

@@ -59,32 +59,32 @@ pub(super) fn show(
 ) {
 	section(
 		ui,
-		"Navigation",
-		"Move around NuSerein without reaching for the mouse.",
+		"keybinds-section-navigation",
+		"keybinds-section-navigation-desc",
 		NAVIGATION,
 		bindings,
 		capturing,
 	);
 	section(
 		ui,
-		"Messages",
-		"Composer shortcuts are only active while you are writing.",
+		"keybinds-section-messages",
+		"keybinds-section-messages-desc",
 		MESSAGES,
 		bindings,
 		capturing,
 	);
 	section(
 		ui,
-		"Text Formatting",
-		"Apply or remove formatting in the composer.",
+		"keybinds-section-formatting",
+		"keybinds-section-formatting-desc",
 		FORMATTING,
 		bindings,
 		capturing,
 	);
 	section(
 		ui,
-		"Development",
-		"Copy build and environment information for an issue report.",
+		"keybinds-section-development",
+		"keybinds-section-development-desc",
 		&[KeybindAction::CopyIssueDiagnostics],
 		bindings,
 		capturing,
@@ -125,8 +125,8 @@ fn voice_section(
 ) {
 	section(
 		ui,
-		"Voice",
-		"Control your microphone and incoming audio during a connected call.",
+		"keybinds-section-voice",
+		"keybinds-section-voice-desc",
 		VOICE,
 		bindings,
 		capturing,
@@ -255,8 +255,10 @@ fn section(
 	bindings: &mut Keybinds,
 	capturing: &mut Option<KeybindAction>,
 ) {
-	design::group(ui, title, |ui| {
-		design::hint(ui, description);
+	let title = crate::i18n::translate(title);
+	let description = crate::i18n::translate(description);
+	design::group(ui, &title, |ui| {
+		design::hint(ui, &description);
 		ui.add_space(4.0);
 		for (index, action) in actions.iter().copied().enumerate() {
 			if index > 0 {
@@ -298,9 +300,9 @@ fn row(
 				fade_alpha =
 					(1.0 - (elapsed - FADE_START) / (TOTAL_DURATION - FADE_START)).clamp(0.0, 1.0);
 			}
-			conflict_text = Some(format!(
-				"Already bound to {}.",
-				action_label(n.conflicting_action)
+			conflict_text = Some(crate::i18n::translate_args(
+				"keybinds-row-already-bound",
+				&[("action", &action_label(n.conflicting_action))],
 			));
 		}
 	}
@@ -501,7 +503,7 @@ fn shortcut_button(
 		ui.painter().text(
 			rect.center(),
 			egui::Align2::CENTER_CENTER,
-			"Press keys…",
+			crate::i18n::translate("keybinds-capture-press-keys"),
 			egui::FontId::new(12.0, design::medium_family(ui.ctx())),
 			colors.text_strong,
 		);
@@ -557,7 +559,7 @@ fn shortcut_button(
 
 fn display_key(name: &str) -> String {
 	match name {
-		"" => "Unassigned".into(),
+		"" => crate::i18n::translate("keybinds-key-unassigned"),
 		"ArrowUp" => "↑".into(),
 		"ArrowDown" => "↓".into(),
 		"ArrowLeft" => "←".into(),
@@ -570,22 +572,22 @@ fn display_key(name: &str) -> String {
 		"PageDown" => "PgDn".into(),
 		"PageUp" => "PgUp".into(),
 		"Insert" => "Ins".into(),
-		"MediaPlayPause" => "Play / Pause".into(),
-		"MediaTrackNext" => "Next Track".into(),
-		"MediaTrackPrevious" => "Previous Track".into(),
-		"MediaStop" => "Media Stop".into(),
-		"AudioVolumeMute" => "Volume Mute".into(),
-		"AudioVolumeDown" => "Volume Down".into(),
-		"AudioVolumeUp" => "Volume Up".into(),
-		"CapsLock" => "Caps Lock".into(),
-		"NumLock" => "Num Lock".into(),
-		"ScrollLock" => "Scroll Lock".into(),
+		"MediaPlayPause" => crate::i18n::translate("keybinds-key-media-play-pause"),
+		"MediaTrackNext" => crate::i18n::translate("keybinds-key-media-track-next"),
+		"MediaTrackPrevious" => crate::i18n::translate("keybinds-key-media-track-previous"),
+		"MediaStop" => crate::i18n::translate("keybinds-key-media-stop"),
+		"AudioVolumeMute" => crate::i18n::translate("keybinds-key-volume-mute"),
+		"AudioVolumeDown" => crate::i18n::translate("keybinds-key-volume-down"),
+		"AudioVolumeUp" => crate::i18n::translate("keybinds-key-volume-up"),
+		"CapsLock" => crate::i18n::translate("keybinds-key-caps-lock"),
+		"NumLock" => crate::i18n::translate("keybinds-key-num-lock"),
+		"ScrollLock" => crate::i18n::translate("keybinds-key-scroll-lock"),
 		"PrintScreen" => "PrtSc".into(),
-		"Menu" => "Menu".into(),
+		"Menu" => crate::i18n::translate("keybinds-key-menu"),
 		"Fn" => "Fn".into(),
-		"MouseMiddle" => "Mouse 3".into(),
-		"MouseExtra1" => "Mouse 4".into(),
-		"MouseExtra2" => "Mouse 5".into(),
+		"MouseMiddle" => crate::i18n::translate("keybinds-key-mouse-3"),
+		"MouseExtra1" => crate::i18n::translate("keybinds-key-mouse-4"),
+		"MouseExtra2" => crate::i18n::translate("keybinds-key-mouse-5"),
 		name if name
 			.strip_prefix("Num")
 			.is_some_and(|digit| digit.len() == 1) =>

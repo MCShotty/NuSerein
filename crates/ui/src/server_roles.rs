@@ -146,7 +146,7 @@ impl RolesUi {
 				self.error = None;
 			}
 			Ok(None) => {}
-			Ok(Some(_)) => self.error = Some("The prepared role icon exceeds its image limits."),
+			Ok(Some(_)) => self.error = Some("server-roles-icon-exceeds-limits"),
 			Err(error) => self.error = Some(error),
 		}
 	}
@@ -270,33 +270,37 @@ impl RolesUi {
 		let width = ui.available_width();
 		ui.horizontal(|ui| {
 			if ui
-				.add_sized(
-					[width - 36.0, 32.0],
-					egui::Button::new(crate::i18n::translate("server-roles-navigation-back"))
-						.frame(false),
-				)
+				.allocate_ui(egui::vec2((width - 36.0).max(1.0), 32.0), |ui| {
+					design::text_action(ui, &crate::i18n::translate("server-roles-navigation-back"))
+				})
+				.inner
 				.clicked()
 			{
 				self.switch(None, guild);
 			}
 			if state.can_create_guild_role(guild)
 				&& ui
-					.add_enabled(
+					.add_enabled_ui(
 						!state.server_admin.pending
 							&& !state.server_admin.needs_refresh
 							&& !self.has_changes(),
-						egui::Button::new("+"),
+						|ui| {
+							icons::button(
+								ui,
+								icons::Icon::Plus,
+								28.0,
+								&crate::i18n::translate("server-roles-navigation-create-role"),
+							)
+						},
 					)
-					.on_hover_text(crate::i18n::translate(
-						"server-roles-navigation-create-role",
-					))
+					.inner
 					.clicked()
 			{
 				self.creating = Self::dispatch(
 					state,
 					guild,
 					Action::Create(Edit {
-						name: Some("new role".into()),
+						name: Some(crate::i18n::translate("server-roles-default-new-role")),
 						..Edit::default()
 					}),
 					commands,
@@ -364,7 +368,7 @@ impl RolesUi {
 	) {
 		self.sync(state, guild);
 		if self.role_preview.active() {
-			ui.weak("Role preview is open. Disable preview to edit roles.");
+			ui.weak(crate::i18n::translate("server-roles-preview-open-hint"));
 			return;
 		}
 		ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
@@ -395,7 +399,7 @@ impl RolesUi {
 							state,
 							guild,
 							Action::Create(Edit {
-								name: Some("new role".into()),
+								name: Some(crate::i18n::translate("server-roles-default-new-role")),
 								..Edit::default()
 							}),
 							commands,
@@ -407,10 +411,14 @@ impl RolesUi {
 		if let Some(error) = state.server_admin.error.or(self.error) {
 			design::notice(ui, design::Level::Error, error);
 			if ui
-				.add_enabled(
-					!state.server_admin.pending,
-					egui::Button::new(crate::i18n::translate("server-roles-show-reload-roles")),
-				)
+				.add_enabled_ui(!state.server_admin.pending, |ui| {
+					design::button(
+						ui,
+						&crate::i18n::translate("server-roles-show-reload-roles"),
+						design::ButtonKind::Outline,
+					)
+				})
+				.inner
 				.clicked()
 			{
 				Self::dispatch(state, guild, Action::Load, commands);
@@ -422,26 +430,37 @@ impl RolesUi {
 			design::notice(
 				ui,
 				design::Level::Warning,
-				"This role changed in another client. Your edits are retained. Review the latest role before saving.",
+				&crate::i18n::translate("server-roles-conflict-warning"),
 			);
 			ui.horizontal_wrapped(|ui| {
 				if ui
-					.add_enabled(
-						!state.server_admin.pending,
-						egui::Button::new("Discard edits and use latest role"),
-					)
+					.add_enabled_ui(!state.server_admin.pending, |ui| {
+						design::button(
+							ui,
+							&crate::i18n::translate("server-roles-conflict-discard"),
+							design::ButtonKind::Danger,
+						)
+					})
+					.inner
 					.clicked()
 				{
 					self.use_latest(false);
 				}
 				if ui
-					.add_enabled(
+					.add_enabled_ui(
 						!state.server_admin.pending
 							&& self
 								.selected
 								.is_some_and(|id| state.can_edit_guild_role(guild, id)),
-						egui::Button::new("Reapply my edits to latest role"),
+						|ui| {
+							design::button(
+								ui,
+								&crate::i18n::translate("server-roles-conflict-reapply"),
+								design::ButtonKind::Primary,
+							)
+						},
 					)
+					.inner
 					.clicked()
 				{
 					self.use_latest(true);
@@ -602,20 +621,31 @@ impl RolesUi {
 							boxed_icon(ui, icons::Icon::More, "server-roles-list-role-actions");
 						egui::Popup::menu(&menu).show(|ui| {
 							if state.guild_permission(guild, p::ADMINISTRATOR)
-								&& ui.button("View Server As Role").clicked()
+								&& ui
+									.button(crate::i18n::translate(
+										"server-roles-list-view-as-role",
+									))
+									.clicked()
 							{
 								self.preview_as_role(state, guild, role.id);
 								ui.close();
 							}
 							if !role.managed
 								&& state.can_create_guild_role(guild)
-								&& ui.button("Duplicate Role").clicked()
+								&& ui
+									.button(crate::i18n::translate(
+										"server-roles-list-duplicate-role",
+									))
+									.clicked()
 							{
+								let base: String = role.name.chars().take(95).collect();
+								let name = crate::i18n::translate_args(
+									"server-roles-duplicate-name",
+									&[("name", &base)],
+								)
+								.replace(['\u{2068}', '\u{2069}'], "");
 								action = Some(Action::Create(Edit {
-									name: Some(format!(
-										"{} copy",
-										role.name.chars().take(95).collect::<String>()
-									)),
+									name: Some(name),
 									colors: Some(role.colors),
 									permissions: Some(role.permissions),
 									permission_mask: role.permissions,
@@ -705,8 +735,7 @@ impl RolesUi {
 		if let Some(action) = action
 			&& !Self::dispatch(state, guild, action, commands)
 		{
-			self.error =
-				Some("This role cannot be moved. Reload the roles and check your permissions.");
+			self.error = Some("server-roles-cannot-move");
 		}
 	}
 	fn editor(
@@ -721,9 +750,12 @@ impl RolesUi {
 		if ui.ctx().content_rect().width() < 752.0 {
 			let mut selected = self.selected;
 			ui.horizontal_wrapped(|ui| {
-				if ui
-					.button(crate::i18n::translate("server-roles-editor-back-to-roles"))
-					.clicked()
+				if design::button(
+					ui,
+					&crate::i18n::translate("server-roles-editor-back-to-roles"),
+					design::ButtonKind::Neutral,
+				)
+				.clicked()
 				{
 					selected = None;
 				}
@@ -809,15 +841,16 @@ impl RolesUi {
 			if role != guild
 				&& (state.can_open_member_settings(guild) || state.can_edit_guild_role(guild, role))
 			{
+				let count = draft
+					.member_count
+					.map_or_else(|| "?".into(), |count| count.to_string());
 				tab_button(
 					ui,
 					&mut self.tab,
 					Tab::Members,
-					&format!(
-						"Manage Members ({})",
-						draft
-							.member_count
-							.map_or_else(|| "?".into(), |count| count.to_string())
+					&crate::i18n::translate_args(
+						"server-roles-editor-manage-members",
+						&[("count", &count)],
 					),
 				);
 			}
@@ -872,7 +905,10 @@ impl RolesUi {
 				.char_limit(100),
 		)
 		.labelled_by(label.id);
-		section(ui, "Role Style");
+		section(
+			ui,
+			&crate::i18n::translate("server-roles-display-role-style"),
+		);
 		let enhanced = state.can_use_enhanced_role_colors(guild);
 		let style = if draft.colors.tertiary.is_some() {
 			2
@@ -885,10 +921,15 @@ impl RolesUi {
 			/ if enhanced || style != 0 { 3.0 } else { 1.0 })
 		.min(180.0);
 		ui.horizontal(|ui| {
-			for (choice, name) in [(0, "Solid"), (1, "Gradient"), (2, "Holographic")] {
+			for (choice, name_key) in [
+				(0, "server-roles-style-solid"),
+				(1, "server-roles-style-gradient"),
+				(2, "server-roles-style-holographic"),
+			] {
 				if choice != 0 && !enhanced && choice != style {
 					continue;
 				}
+				let name = crate::i18n::translate(name_key);
 				let sample = match choice {
 					1 => Colors {
 						primary: if draft.colors.primary == 0 {
@@ -959,7 +1000,7 @@ impl RolesUi {
 										.truncate(),
 									);
 									ui.add_space(8.0);
-									ui.add(egui::Label::new(name).truncate());
+									ui.add(egui::Label::new(&name).truncate());
 								});
 							});
 						ui.interact(
@@ -974,7 +1015,7 @@ impl RolesUi {
 						egui::Role::RadioButton,
 						choice == 0 || enhanced,
 						style == choice,
-						name,
+						&name,
 					)
 				});
 				if response.clicked() {
@@ -1002,7 +1043,10 @@ impl RolesUi {
 				}
 			}
 		});
-		section(ui, "Role color");
+		section(
+			ui,
+			&crate::i18n::translate("server-roles-display-role-color"),
+		);
 		ui.weak(crate::i18n::translate(
 			"server-roles-display-members-use-the-color-of-their-highest-role-on-the",
 		));
@@ -1098,23 +1142,27 @@ impl RolesUi {
 			});
 		}
 		if state.can_edit_role_icon(guild, draft.id) {
-			section(ui, "Role icon");
+			section(
+				ui,
+				&crate::i18n::translate("server-roles-display-role-icon"),
+			);
 			ui.weak(crate::i18n::translate(
 				"server-roles-display-upload-an-image-under-256-kib-or-choose-a-unicode",
 			));
 			ui.horizontal(|ui| {
 				if ui
-					.add_enabled(
-						!self.icon_pending,
-						egui::Button::new(crate::i18n::translate_if_key(
-							&(if self.icon_pending {
-								crate::i18n::translate("server-roles-display-preparing")
+					.add_enabled_ui(!self.icon_pending, |ui| {
+						design::button(
+							ui,
+							&crate::i18n::translate(if self.icon_pending {
+								"server-roles-display-preparing"
 							} else {
-								crate::i18n::translate("server-roles-display-choose-image")
+								"server-roles-display-choose-image"
 							}),
-						))
-						.min_size(egui::vec2(120.0, 36.0)),
-					)
+							design::ButtonKind::Outline,
+						)
+					})
+					.inner
 					.clicked()
 				{
 					self.icon_pending = true;
@@ -1133,9 +1181,12 @@ impl RolesUi {
 				if (draft.icon.is_some()
 					|| draft.unicode_emoji.is_some()
 					|| !matches!(self.icon, Patch::Absent))
-					&& ui
-						.button(crate::i18n::translate("server-roles-display-remove-icon"))
-						.clicked()
+					&& design::button(
+						ui,
+						&crate::i18n::translate("server-roles-display-remove-icon"),
+						design::ButtonKind::Neutral,
+					)
+					.clicked()
 				{
 					draft.icon = None;
 					draft.unicode_emoji = None;
@@ -1159,15 +1210,11 @@ impl RolesUi {
 						}
 						ui.vertical(|ui| {
 							ui.horizontal(|ui| {
-								colored_name(
-									ui,
-									state
-										.user
-										.as_ref()
-										.map_or("Preview", |user| user.name.as_str()),
-									draft.colors,
-									14.0,
+								let preview_name = state.user.as_ref().map_or_else(
+									|| crate::i18n::translate("server-roles-display-preview"),
+									|user| user.name.clone(),
 								);
+								colored_name(ui, &preview_name, draft.colors, 14.0);
 								if let Some(texture) = &self.icon_texture {
 									ui.add(
 										egui::Image::from_texture(texture)
@@ -1188,7 +1235,7 @@ impl RolesUi {
 										Some(format!("role-icon-{}-{hash}", draft.id)),
 										18.0,
 										state.demo,
-										"Role icon",
+										&crate::i18n::translate("server-roles-display-role-icon"),
 									);
 								}
 							});
@@ -1263,9 +1310,7 @@ impl RolesUi {
 				commands,
 			);
 			if !self.submitted {
-				self.error = Some(
-					"Could not save this role. Check the name, permissions, and your role hierarchy.",
-				);
+				self.error = Some("server-roles-save-failed");
 			}
 		}
 	}
@@ -1303,16 +1348,22 @@ impl RolesUi {
 				self.member_search_changed = Some(ui.input(|input| input.time));
 			}
 			if ui
-				.add_enabled(
-					!state.server_admin.pending,
-					egui::Button::new(crate::i18n::translate_if_key(
-						&(if self.adding_members {
-							crate::i18n::translate("server-roles-members-back-to-role-members")
+				.add_enabled_ui(!state.server_admin.pending, |ui| {
+					design::button(
+						ui,
+						&crate::i18n::translate(if self.adding_members {
+							"server-roles-members-back-to-role-members"
 						} else {
-							crate::i18n::translate("server-roles-members-add-members")
+							"server-roles-members-add-members"
 						}),
-					)),
-				)
+						if self.adding_members {
+							design::ButtonKind::Neutral
+						} else {
+							design::ButtonKind::Primary
+						},
+					)
+				})
+				.inner
 				.clicked()
 			{
 				self.adding_members = !self.adding_members;
@@ -1345,9 +1396,7 @@ impl RolesUi {
 			) {
 				self.error = None;
 			} else {
-				self.error = Some(
-					"Role members could not be loaded. Reload or change the search to try again.",
-				);
+				self.error = Some("server-roles-members-load-failed");
 			}
 		}
 		let mut action = None;
@@ -1370,14 +1419,25 @@ impl RolesUi {
 					);
 					if state.can_edit_member_role(guild, member.user.id, role)
 						&& ui
-							.add_enabled(
+							.add_enabled_ui(
 								!state.server_admin.pending && !state.server_admin.needs_refresh,
-								egui::Button::new(crate::i18n::translate_if_key(if assigned {
-									"server-roles-members-remove"
-								} else {
-									"server-roles-members-add"
-								})),
+								|ui| {
+									design::button(
+										ui,
+										&crate::i18n::translate(if assigned {
+											"server-roles-members-remove"
+										} else {
+											"server-roles-members-add"
+										}),
+										if assigned {
+											design::ButtonKind::Outline
+										} else {
+											design::ButtonKind::Primary
+										},
+									)
+								},
 							)
+							.inner
 							.clicked()
 					{
 						action = Some(server_admin::Action::SetRole {
@@ -1398,12 +1458,14 @@ impl RolesUi {
 				));
 				if self.member_query.after.is_some()
 					&& ui
-						.add_enabled(
-							!state.server_admin.pending,
-							egui::Button::new(crate::i18n::translate(
-								"server-roles-members-first-page",
-							)),
-						)
+						.add_enabled_ui(!state.server_admin.pending, |ui| {
+							design::button(
+								ui,
+								&crate::i18n::translate("server-roles-members-first-page"),
+								design::ButtonKind::Outline,
+							)
+						})
+						.inner
 						.clicked()
 				{
 					self.member_query.after = None;
@@ -1411,12 +1473,14 @@ impl RolesUi {
 				}
 				if let Some(next) = members.next
 					&& ui
-						.add_enabled(
-							!state.server_admin.pending,
-							egui::Button::new(crate::i18n::translate(
-								"server-roles-members-next-page",
-							)),
-						)
+						.add_enabled_ui(!state.server_admin.pending, |ui| {
+							design::button(
+								ui,
+								&crate::i18n::translate("server-roles-members-next-page"),
+								design::ButtonKind::Outline,
+							)
+						})
+						.inner
 						.clicked()
 				{
 					self.member_query.after = Some(next);
@@ -1441,17 +1505,21 @@ impl RolesUi {
 		avatars: &mut Avatars,
 		commands: &mut Vec<Command>,
 	) {
-		ui.weak("Search a member to add or remove this role. A complete role-member roster requires Manage Server.");
+		ui.weak(crate::i18n::translate("server-roles-gateway-members-hint"));
 		let Some(channel) = state.selected.filter(|id| {
 			state.channel(*id).and_then(|row| row.guild) == Some(guild) && state.can_view(*id)
 		}) else {
-			ui.weak("Open an accessible channel in this server to search members.");
+			ui.weak(crate::i18n::translate(
+				"server-roles-gateway-members-no-channel",
+			));
 			return;
 		};
 		if ui
 			.add(
 				egui::TextEdit::singleline(&mut self.member_query.search)
-					.hint_text("Search nickname, username or member ID")
+					.hint_text(crate::i18n::translate(
+						"server-roles-gateway-members-search-hint",
+					))
 					.char_limit(64),
 			)
 			.changed()
@@ -1480,7 +1548,13 @@ impl RolesUi {
 			}
 			if let Some(error) = lookup.error {
 				ui.weak(error);
-				if ui.button("Retry member search").clicked() {
+				if design::button(
+					ui,
+					&crate::i18n::translate("server-roles-gateway-members-retry"),
+					design::ButtonKind::Outline,
+				)
+				.clicked()
+				{
 					self.member_search_changed = Some(0.0);
 				}
 			}
@@ -1488,12 +1562,12 @@ impl RolesUi {
 		let query = self.member_query.search.to_lowercase();
 		let candidates = role_member_candidates(state, channel, &query);
 		if candidates.is_empty() {
-			ui.weak("No matching members. Type a name to search the server.");
+			ui.weak(crate::i18n::translate("server-roles-gateway-members-empty"));
 		}
 		let mut action = None;
 		egui::ScrollArea::vertical().max_height(360.0).show_rows(
 			ui,
-			48.0,
+			56.0,
 			candidates.len(),
 			|ui, range| {
 				for user in &candidates[range] {
@@ -1524,16 +1598,27 @@ impl RolesUi {
 							{
 								let assigned = member.roles.contains(&role);
 								if ui
-									.add_enabled(
+									.add_enabled_ui(
 										!state.server_admin.pending
 											&& !state.server_admin.needs_refresh
 											&& state.can_edit_member_role(guild, user.id, role),
-										egui::Button::new(if assigned {
-											"Remove role"
-										} else {
-											"Add role"
-										}),
+										|ui| {
+											design::button(
+												ui,
+												&crate::i18n::translate(if assigned {
+													"server-roles-gateway-members-remove-role"
+												} else {
+													"server-roles-gateway-members-add-role"
+												}),
+												if assigned {
+													design::ButtonKind::Outline
+												} else {
+													design::ButtonKind::Primary
+												},
+											)
+										},
 									)
+									.inner
 									.clicked()
 								{
 									action = Some(server_admin::Action::SetRole {
@@ -1543,10 +1628,16 @@ impl RolesUi {
 									});
 								}
 							} else if ui
-								.add_enabled(
-									!state.server_admin.pending,
-									egui::Button::new("Load member"),
-								)
+								.add_enabled_ui(!state.server_admin.pending, |ui| {
+									design::button(
+										ui,
+										&crate::i18n::translate(
+											"server-roles-gateway-members-load-member",
+										),
+										design::ButtonKind::Outline,
+									)
+								})
+								.inner
 								.clicked()
 							{
 								action = Some(server_admin::Action::Moderation(
@@ -1562,9 +1653,7 @@ impl RolesUi {
 			if let Some(command) = state.request_server_admin(guild, action) {
 				commands.push(command);
 			} else {
-				self.error = Some(
-					"This member action is unavailable. Check your role hierarchy and reload the member.",
-				);
+				self.error = Some("server-roles-member-action-unavailable");
 			}
 		}
 	}
@@ -1578,12 +1667,12 @@ impl RolesUi {
 		if let Some(target) = self.switch_to {
 			match dialog::Confirm::new(
 				"discard-role-draft",
-				"Discard role changes?",
-				"Your unsaved changes to this role will be lost.",
+				crate::i18n::translate("server-roles-discard-title"),
+				crate::i18n::translate("server-roles-discard-message"),
 			)
 			.danger()
-			.confirm_label("Discard Changes")
-			.cancel_label("Keep Editing")
+			.confirm_label(crate::i18n::translate("server-roles-discard-confirm"))
+			.cancel_label(crate::i18n::translate("server-roles-discard-cancel"))
 			.enabled(!state.server_admin.saving)
 			.show(ctx)
 			{
@@ -1601,14 +1690,17 @@ impl RolesUi {
 				.roles
 				.as_ref()
 				.and_then(|catalog| catalog.items.iter().find(|known| known.id == role))
-				.map_or("this role", |role| role.name.as_str());
+				.map_or_else(
+					|| crate::i18n::translate("server-roles-delete-fallback-name"),
+					|role| role.name.clone(),
+				);
 			let mut confirm = dialog::Confirm::new(
 				"delete-server-role",
-				"Delete role?",
-				format!("Members will lose every permission {name} grants. This cannot be undone."),
+				crate::i18n::translate("server-roles-delete-title"),
+				crate::i18n::translate_args("server-roles-delete-message", &[("name", &name)]),
 			)
 			.danger()
-			.confirm_label("Delete Role")
+			.confirm_label(crate::i18n::translate("server-roles-editor-delete-role"))
 			.enabled(
 				!state.server_admin.pending
 					&& !state.server_admin.needs_refresh

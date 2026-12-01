@@ -23,11 +23,15 @@ using locked Rust 1.98.1 release builds (`opt-level = 3`, `lto = "fat"`, `codege
 | Linux compressed `.deb` package | 144,019,964 B | 144,098,936 B | +78,972 B (+0.05%) |
 
 Distinct binary SHA-256 prefixes were verified for each pair (`replay-bench`: `909def76` vs
-`5f0af9e4`; `serein`: `5de40c6b` vs `b8e843cf`; `.deb`: `baf247fe` vs `974f3248`). A subsequent
-commit on the same branch removed native Server Discovery (reducing code surface) without
-re-running the 30-minute fat-LTO Linux `.deb` package build locally; updated package sizes are
-covered by hosted CI. `replay-bench` does not measure process RSS, idle CPU, UI frame latency,
-Windows/macOS package sizes, or live Discord behavior.
+`5f0af9e4`; `serein`: `5de40c6b` vs `b8e843cf`; `.deb`: `baf247fe` vs `974f3248`). Subsequent
+commits on the same branch removed native Server Discovery and landed the accessibility, contrast,
+sidebar/Stage/Spam-review/soundboard layout, 200% zoom, and 850-key Fluent i18n polish pass.
+Re-packaging that final tree on the same host with the same locked release flags passed the Debian
+package smoke check (328 files) at `103,705,208 B` (`+508,416 B` / `+0.49%` vs `a9e551e`,
+SHA-256 `dfe3ec58`) for `dist/serein`, `234,014,720 B` (`228,491 KiB` Installed-Size, `+0.22%`)
+for the installed payload, and `144,069,472 B` (`+49,508 B` / `+0.03%`, SHA-256 `789d9a1f`) for
+the compressed `.deb` (`-29,464 B` smaller than `a7003e8`). `replay-bench` does not measure
+process RSS, idle CPU, UI frame latency, Windows/macOS package sizes, or live Discord behavior.
 
 ## Chat actions and Gateway recovery
 

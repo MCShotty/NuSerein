@@ -257,7 +257,9 @@ pub(super) fn contents_scoped(
 	if let Some(guild) = guild.filter(|guild| state.can_open_mod_view(*guild))
 		&& !user.webhook
 		&& state.user.as_ref().is_some_and(|own| own.id != user.id)
-		&& ui.button("Open Mod View").clicked()
+		&& ui
+			.button(crate::i18n::translate("user-menu-contents-open-mod-view"))
+			.clicked()
 	{
 		*action = Some(Action::ModView {
 			guild,

@@ -106,7 +106,7 @@ impl Editor {
 		ctx: &egui::Context,
 		scope: (u64, Id, u64),
 		result: Result<Option<(String, egui::ColorImage)>, &'static str>,
-	) -> Result<(), &'static str> {
+	) -> Result<(), String> {
 		let Some((revision, banner)) = self.choosing else {
 			return Ok(());
 		};
@@ -123,7 +123,7 @@ impl Editor {
 				|| image.size[1] > 512
 				|| image.size.contains(&0)
 			{
-				return Err("That picture is too large; choose a simpler image");
+				return Err(crate::i18n::translate("server-profile-picture-too-large"));
 			}
 			let index = usize::from(banner);
 			if banner {
@@ -185,7 +185,10 @@ impl Editor {
 					.map(|guild| guild.id)
 			});
 		let Some(guild) = initial else {
-			design::hint(ui, "Join a server to customize your server profile.");
+			design::hint(
+				ui,
+				&crate::i18n::translate("server-profile-join-server-hint"),
+			);
 			return;
 		};
 		if self.guild != Some(guild) {
@@ -200,13 +203,16 @@ impl Editor {
 		ui.add_enabled_ui(
 			!state.own_server_profile.saving && self.choosing.is_none(),
 			|ui| {
-				let label = ui.label(design::eyebrow(ui, "Server", design::palette(ui).muted));
+				let label = ui.label(design::eyebrow(
+					ui,
+					crate::i18n::translate("server-profile-server-label"),
+					design::palette(ui).muted,
+				));
 				egui::ComboBox::from_id_salt("own-server-profile-guild")
-					.selected_text(
-						state
-							.guild(guild)
-							.map_or("Server", |guild| guild.name.as_str()),
-					)
+					.selected_text(state.guild(guild).map_or_else(
+						|| crate::i18n::translate("server-profile-server-label"),
+						|guild| guild.name.clone(),
+					))
 					.width(ui.available_width().min(340.0))
 					.height(280.0)
 					.show_ui(ui, |ui| {
@@ -231,13 +237,25 @@ impl Editor {
 			design::notice(
 				ui,
 				design::Level::Warning,
-				"Switching servers will discard this server's unsaved changes.",
+				&crate::i18n::translate("server-profile-switch-discard-warning"),
 			);
 			ui.horizontal_wrapped(|ui| {
-				if design::button(ui, "Discard and switch", design::ButtonKind::Danger).clicked() {
+				if design::button(
+					ui,
+					&crate::i18n::translate("server-profile-discard-and-switch"),
+					design::ButtonKind::Danger,
+				)
+				.clicked()
+				{
 					self.switch(state, next, commands);
 				}
-				if design::button(ui, "Keep editing", design::ButtonKind::Neutral).clicked() {
+				if design::button(
+					ui,
+					&crate::i18n::translate("server-profile-keep-editing"),
+					design::ButtonKind::Neutral,
+				)
+				.clicked()
+				{
 					self.pending_guild = None;
 				}
 			});
@@ -257,18 +275,19 @@ impl Editor {
 		if state.own_server_profile.pending {
 			ui.horizontal(|ui| {
 				ui.add(crate::design::Busy::new().size(14.0));
-				ui.label(if state.own_server_profile.saving {
-					"Saving server profile…"
+				ui.label(crate::i18n::translate(if state.own_server_profile.saving {
+					"server-profile-saving"
 				} else {
-					"Loading server profile…"
-				});
+					"server-profile-loading"
+				}));
 			});
 		}
 		if let Some(error) = state.own_server_profile.error {
 			design::notice(ui, design::Level::Error, error);
 			if !state.own_server_profile.pending
-				&& design::text_action(ui, "Reload server profile").clicked()
-				&& let Some(command) = state.load_server_profile(self.guild.unwrap_or(guild))
+				&& design::text_action(ui, &crate::i18n::translate("server-profile-reload"))
+					.clicked() && let Some(command) =
+				state.load_server_profile(self.guild.unwrap_or(guild))
 			{
 				commands.push(command);
 			}
@@ -318,10 +337,7 @@ impl Editor {
 		let nickname = state.can_change_own_nickname(guild);
 		ui.add_space(12.0);
 		if !nitro {
-			design::hint(
-				ui,
-				"Full Nitro is required to set a server avatar, banner, bio or profile theme. You can still change pronouns, change your nickname where permitted, or remove existing overrides.",
-			);
+			design::hint(ui, &crate::i18n::translate("server-profile-nitro-hint"));
 		}
 		let mut pick = None;
 		ui.add_enabled_ui(editable, |ui| {
@@ -362,15 +378,19 @@ impl Editor {
 			design::notice(
 				ui,
 				design::Level::Error,
-				"Check the character limits and remove control characters before saving.",
+				&crate::i18n::translate("server-profile-validation-error"),
 			);
 		}
 		ui.add_space(12.0);
 		let mut reset = false;
 		ui.horizontal_wrapped(|ui| {
 			ui.add_enabled_ui(state.can_save_server_profile(edit), |ui| {
-				if design::button(ui, "Save changes", design::ButtonKind::Primary).clicked()
-					&& let Some(command) = state.save_server_profile(edit.clone())
+				if design::button(
+					ui,
+					&crate::i18n::translate("server-profile-save-changes"),
+					design::ButtonKind::Primary,
+				)
+				.clicked() && let Some(command) = state.save_server_profile(edit.clone())
 				{
 					self.submitted = Some(state.own_server_profile.request);
 					self.saved = false;
@@ -378,21 +398,27 @@ impl Editor {
 				}
 			});
 			ui.add_enabled_ui(dirty && editable, |ui| {
-				if design::button(ui, "Reset changes", design::ButtonKind::Neutral).clicked() {
+				if design::button(
+					ui,
+					&crate::i18n::translate("server-profile-reset-changes"),
+					design::ButtonKind::Neutral,
+				)
+				.clicked()
+				{
 					reset = true;
 				}
 			});
 			if self.saved {
 				ui.colored_label(
 					design::palette(ui).positive,
-					if state.demo {
-						"Saved in preview"
+					crate::i18n::translate(if state.demo {
+						"server-profile-saved-preview"
 					} else {
-						"Server profile saved"
-					},
+						"server-profile-saved"
+					}),
 				);
 			} else if dirty {
-				ui.weak("You have unsaved changes");
+				ui.weak(crate::i18n::translate("server-profile-unsaved-changes"));
 			}
 		});
 		if reset {
@@ -433,7 +459,7 @@ fn form(
 	let mut pick = None;
 	text_override(
 		ui,
-		"Server nickname",
+		&crate::i18n::translate("server-profile-nickname"),
 		"own-server-profile-nick",
 		&mut draft.values.nick,
 		&snapshot.profile.user.name,
@@ -444,12 +470,12 @@ fn form(
 	if !nickname {
 		design::hint(
 			ui,
-			"You need Change Nickname permission to edit your nickname in this server.",
+			&crate::i18n::translate("server-profile-nickname-permission-hint"),
 		);
 	}
 	text_override(
 		ui,
-		"Pronouns",
+		&crate::i18n::translate("server-profile-pronouns"),
 		"own-server-profile-pronouns",
 		&mut draft.values.pronouns,
 		&snapshot.profile.pronouns,
@@ -459,7 +485,7 @@ fn form(
 	);
 	text_override(
 		ui,
-		"About me",
+		&crate::i18n::translate("server-profile-about-me"),
 		"own-server-profile-bio",
 		&mut draft.values.bio,
 		&snapshot.profile.bio,
@@ -467,14 +493,14 @@ fn form(
 		true,
 		(nitro, true),
 	);
-	for (index, (label, change, present)) in [
+	for (index, (label_key, change, present)) in [
 		(
-			"Server avatar",
+			"server-profile-avatar",
 			&mut draft.edit.avatar,
 			snapshot.values.avatar.is_some(),
 		),
 		(
-			"Server banner",
+			"server-profile-banner",
 			&mut draft.edit.banner,
 			snapshot.values.banner.is_some(),
 		),
@@ -483,41 +509,62 @@ fn form(
 	.enumerate()
 	{
 		design::card(ui, |ui| {
-			ui.label(design::semibold(ui, label, 14.0));
+			ui.label(design::semibold(
+				ui,
+				crate::i18n::translate(label_key),
+				14.0,
+			));
 			ui.horizontal_wrapped(|ui| {
 				if ui
-					.add_enabled(nitro && !choosing, egui::Button::new("Change image"))
+					.add_enabled_ui(nitro && !choosing, |ui| {
+						design::button(
+							ui,
+							&crate::i18n::translate("server-profile-change-image"),
+							design::ButtonKind::Outline,
+						)
+					})
+					.inner
 					.clicked()
 				{
 					pick = Some(index == 1);
 				}
 				if (present || matches!(change, Patch::Value(_)))
-					&& design::text_action(ui, "Use my user profile").clicked()
+					&& design::text_action(
+						ui,
+						&crate::i18n::translate("server-profile-use-user-profile"),
+					)
+					.clicked()
 				{
 					*change = Patch::Null;
 				}
-				if !matches!(change, Patch::Absent) && design::text_action(ui, "Undo").clicked() {
+				if !matches!(change, Patch::Absent)
+					&& design::text_action(ui, &crate::i18n::translate("server-profile-undo"))
+						.clicked()
+				{
 					*change = Patch::Absent;
 				}
 			});
-			ui.weak(match change {
-				Patch::Value(_) => "New image chosen. Save changes to upload it.",
-				Patch::Null => "The user profile image will be used after saving.",
+			ui.weak(crate::i18n::translate(match change {
+				Patch::Value(_) => "server-profile-image-new",
+				Patch::Null => "server-profile-image-cleared",
 				Patch::Absent => {
 					if present {
-						"Using this server's image."
+						"server-profile-image-using-server"
 					} else {
-						"Using your user profile image."
+						"server-profile-image-using-user"
 					}
 				}
-			});
+			}));
 		});
 	}
 	ui.add_space(8.0);
 	let mut theme = draft.values.theme_colors.is_some();
 	ui.add_enabled_ui(nitro || theme, |ui| {
 		if ui
-			.checkbox(&mut theme, "Customize server profile theme")
+			.checkbox(
+				&mut theme,
+				crate::i18n::translate("server-profile-customize-theme"),
+			)
 			.changed()
 		{
 			draft.values.theme_colors = theme.then_some(
@@ -537,7 +584,7 @@ fn form(
 		ui,
 		&mut draft.values.name_style,
 		nitro,
-		"Customize server display name",
+		&crate::i18n::translate("server-profile-customize-display-name"),
 	);
 	pick
 }
@@ -551,7 +598,10 @@ pub(super) fn name_style_controls(
 	ui.add_space(10.0);
 	let mut enabled = value.is_some();
 	ui.add_enabled_ui(nitro || enabled, |ui| {
-		if ui.checkbox(&mut enabled, label).changed() {
+		if ui
+			.checkbox(&mut enabled, crate::i18n::translate_if_key(label))
+			.changed()
+		{
 			*value = enabled.then_some(model::ProfileNameStyle {
 				font: 11,
 				effect: 1,
@@ -565,60 +615,61 @@ pub(super) fn name_style_controls(
 	if !style.valid() {
 		design::hint(
 			ui,
-			"This style uses unsupported values. Choose supported options to replace it, or turn customization off to remove it.",
+			&crate::i18n::translate("server-profile-name-style-unsupported"),
 		);
 	}
 	ui.add_enabled_ui(nitro, |ui| {
 		let fonts = [
-			(11, "Default"),
-			(3, "Sakura"),
-			(4, "Jellybean"),
-			(6, "Modern"),
-			(7, "Medieval"),
-			(8, "8Bit"),
-			(10, "Vampyre"),
-			(12, "Tempo"),
-			(13, "Monkey Bars"),
-			(14, "Mainframe"),
-			(15, "Headbang"),
-			(16, "Journal"),
+			(11, "server-profile-font-default"),
+			(3, "server-profile-font-sakura"),
+			(4, "server-profile-font-jellybean"),
+			(6, "server-profile-font-modern"),
+			(7, "server-profile-font-medieval"),
+			(8, "server-profile-font-8bit"),
+			(10, "server-profile-font-vampyre"),
+			(12, "server-profile-font-tempo"),
+			(13, "server-profile-font-monkey-bars"),
+			(14, "server-profile-font-mainframe"),
+			(15, "server-profile-font-headbang"),
+			(16, "server-profile-font-journal"),
 		];
 		ui.horizontal_wrapped(|ui| {
-			ui.label("Font");
+			ui.label(crate::i18n::translate("server-profile-font"));
 			egui::ComboBox::from_id_salt((label, "font"))
-				.selected_text(
+				.selected_text(crate::i18n::translate(
 					fonts
 						.iter()
 						.find(|(id, _)| *id == style.font)
-						.map_or("Unsupported font", |(_, name)| *name),
-				)
+						.map_or("server-profile-unsupported-font", |(_, key)| *key),
+				))
 				.show_ui(ui, |ui| {
-					for (id, name) in fonts {
-						ui.selectable_value(&mut style.font, id, name);
+					for (id, key) in fonts {
+						ui.selectable_value(&mut style.font, id, crate::i18n::translate(key));
 					}
 				});
-			ui.label("Effect");
+			ui.label(crate::i18n::translate("server-profile-effect"));
 			let effects = [
-				(1, "Solid"),
-				(2, "Gradient"),
-				(3, "Neon"),
-				(4, "Toon"),
-				(5, "Pop"),
-				(6, "Glow"),
-				(7, "Prism"),
-				(8, "Gummy"),
+				(1, "server-profile-effect-solid"),
+				(2, "server-profile-effect-gradient"),
+				(3, "server-profile-effect-neon"),
+				(4, "server-profile-effect-toon"),
+				(5, "server-profile-effect-pop"),
+				(6, "server-profile-effect-glow"),
+				(7, "server-profile-effect-prism"),
+				(8, "server-profile-effect-gummy"),
 			];
 			egui::ComboBox::from_id_salt((label, "effect"))
-				.selected_text(
+				.selected_text(crate::i18n::translate(
 					effects
 						.iter()
 						.find(|(id, _)| *id == style.effect)
-						.map_or("Unsupported effect", |(_, name)| *name),
-				)
+						.map_or("server-profile-unsupported-effect", |(_, key)| *key),
+				))
 				.show_ui(ui, |ui| {
-					for (id, name) in effects {
-						if ui.selectable_value(&mut style.effect, id, name).changed()
-							&& !matches!(id, 2 | 6 | 7 | 8)
+					for (id, key) in effects {
+						if ui
+							.selectable_value(&mut style.effect, id, crate::i18n::translate(key))
+							.changed() && !matches!(id, 2 | 6 | 7 | 8)
 						{
 							style.colors.truncate(1);
 						}
@@ -638,11 +689,18 @@ pub(super) fn name_style_controls(
 		ui.horizontal_wrapped(|ui| {
 			if style.colors.len() < 2
 				&& matches!(style.effect, 2 | 6 | 7 | 8)
-				&& design::text_action(ui, "Add second color").clicked()
+				&& design::text_action(
+					ui,
+					&crate::i18n::translate("server-profile-add-second-color"),
+				)
+				.clicked()
 			{
 				style.colors.push(0x5865f2);
 			}
-			if style.colors.len() > 1 && design::text_action(ui, "Use one color").clicked() {
+			if style.colors.len() > 1
+				&& design::text_action(ui, &crate::i18n::translate("server-profile-use-one-color"))
+					.clicked()
+			{
 				style.colors.truncate(1);
 			}
 		});
@@ -664,7 +722,13 @@ fn text_override(
 	let heading = ui.label(design::eyebrow(ui, label, design::palette(ui).muted));
 	let mut inherit = value.is_none();
 	ui.add_enabled_ui(permissions.0 || (permissions.1 && value.is_some()), |ui| {
-		if ui.checkbox(&mut inherit, "Use my user profile").changed() {
+		if ui
+			.checkbox(
+				&mut inherit,
+				crate::i18n::translate("server-profile-use-user-profile"),
+			)
+			.changed()
+		{
 			*value = (!inherit).then(|| fallback.chars().take(limit).collect());
 		}
 	});
@@ -685,7 +749,11 @@ pub(super) fn theme_colors(ui: &mut egui::Ui, colors: &mut [u32; 2]) {
 	ui.horizontal_wrapped(|ui| {
 		for (index, color) in colors.iter_mut().enumerate() {
 			ui.push_id(index, |ui| {
-				ui.label(if index == 0 { "Primary" } else { "Accent" });
+				ui.label(crate::i18n::translate(if index == 0 {
+					"server-profile-color-primary"
+				} else {
+					"server-profile-color-accent"
+				}));
 				let mut rgb = [(*color >> 16) as u8, (*color >> 8) as u8, *color as u8];
 				if design::color_edit(ui, &mut rgb).changed() {
 					*color = u32::from_be_bytes([0, rgb[0], rgb[1], rgb[2]]);
@@ -776,7 +844,7 @@ fn preview(
 	};
 	ui.label(design::eyebrow(
 		ui,
-		"Server profile preview",
+		crate::i18n::translate("server-profile-preview-heading"),
 		design::palette(ui).muted,
 	));
 	ui.scope(|ui| {

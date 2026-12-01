@@ -104,9 +104,16 @@ impl ModViewUi {
 		let has_child = self.actions.has_changes();
 		let mut content = |ui: &mut egui::Ui| {
 			ui.horizontal(|ui| {
-				ui.weak("Member review");
+				ui.weak(crate::i18n::translate("mod-view-member-review"));
 				if ui
-					.add_enabled(!state.server_admin.pending, egui::Button::new("Refresh"))
+					.add_enabled_ui(!state.server_admin.pending, |ui| {
+						crate::design::button(
+							ui,
+							"mod-view-refresh",
+							crate::design::ButtonKind::Outline,
+						)
+					})
+					.inner
 					.clicked() && let Some(command) = self.open(state, guild, user)
 				{
 					commands.push(command);
@@ -116,7 +123,10 @@ impl ModViewUi {
 				ui.add(crate::design::Busy::new());
 			}
 			if let Some(error) = state.server_admin.error {
-				ui.colored_label(crate::design::palette(ui).danger, error);
+				ui.colored_label(
+					crate::design::palette(ui).danger,
+					crate::i18n::translate_if_key(error),
+				);
 			}
 			let Some(review) = state
 				.server_admin
@@ -124,11 +134,11 @@ impl ModViewUi {
 				.as_ref()
 				.filter(|review| review.guild == guild && review.member.user.id == user)
 			else {
-				ui.weak(if state.server_admin.pending {
-					"Loading member information…"
+				ui.weak(crate::i18n::translate(if state.server_admin.pending {
+					"mod-view-loading-member"
 				} else {
-					"Member details are unavailable. Refresh to try again."
-				});
+					"mod-view-member-unavailable"
+				}));
 				return;
 			};
 			let loading = state.server_admin.member_review_loading;
@@ -137,36 +147,49 @@ impl ModViewUi {
 			if let Some(username) = member.user.username.as_deref() {
 				ui.weak(format!("@{username} · {user}"));
 			} else {
-				ui.weak(format!("Account ID: {user}"));
+				ui.weak(crate::i18n::translate_args(
+					"mod-view-account-id",
+					&[("id", &user.to_string())],
+				));
 			}
 			if let Some(joined) = member
 				.joined_at
 				.and_then(|at| crate::local_time::discord_timestamp((at / 1000) as i64, b'f'))
 			{
-				ui.label(format!("Joined server: {joined}"));
+				ui.label(crate::i18n::translate_args(
+					"mod-view-joined-server",
+					&[("date", &joined)],
+				));
 			}
 			if let Some(created) = crate::local_time::discord_timestamp(
 				(((user.0 >> 22) + 1_420_070_400_000) / 1000) as i64,
 				b'f',
 			) {
-				ui.label(format!("Account created: {created}"));
+				ui.label(crate::i18n::translate_args(
+					"mod-view-account-created",
+					&[("date", &created)],
+				));
 			}
-			ui.label(format!(
-				"Join method: {}",
-				member.join_source.map_or("Unknown", |source| match source {
-					1 => "Bot",
-					2 => "Integration",
-					3 => "Discovery",
-					4 => "Hub",
-					5 => "Invite",
-					6 => "Custom invite link",
-					7 => "Application",
-					8 => "Linked channel",
-					_ => "Unknown",
-				})
+			let join_method = crate::i18n::translate(member.join_source.map_or(
+				"mod-view-join-source-unknown",
+				|source| match source {
+					1 => "mod-view-join-source-bot",
+					2 => "mod-view-join-source-integration",
+					3 => "mod-view-join-source-discovery",
+					4 => "mod-view-join-source-hub",
+					5 => "mod-view-join-source-invite",
+					6 => "mod-view-join-source-custom-invite",
+					7 => "mod-view-join-source-application",
+					8 => "mod-view-join-source-linked-channel",
+					_ => "mod-view-join-source-unknown",
+				},
+			));
+			ui.label(crate::i18n::translate_args(
+				"mod-view-join-method",
+				&[("method", &join_method)],
 			));
 			ui.horizontal_wrapped(|ui| {
-				ui.label("Roles:");
+				ui.label(crate::i18n::translate("mod-view-roles-label"));
 				if loading & REVIEW_ROLES != 0 {
 					ui.add(crate::design::Busy::new());
 				}
@@ -180,66 +203,72 @@ impl ModViewUi {
 					ui.label(&role.name);
 				}
 				if member.roles.is_empty() {
-					ui.weak("No additional roles");
+					ui.weak(crate::i18n::translate("mod-view-no-roles"));
 				}
 			});
 			let now = time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
 			if member.unusual_dm_until.is_some_and(|until| until > now) {
-				ui.label("Discord signal: unusual DM activity");
+				ui.label(crate::i18n::translate("mod-view-signal-unusual-dm"));
 			}
 			if member.flags.is_some_and(|flags| flags & (1 << 7) != 0) {
-				ui.label("Discord signal: quarantined name");
+				ui.label(crate::i18n::translate("mod-view-signal-quarantined-name"));
 			}
 			if member.flags.is_none() && member.unusual_dm_until.is_none() {
-				ui.weak("No safety information supplied.");
+				ui.weak(crate::i18n::translate("mod-view-no-safety-info"));
 			}
 			ui.separator();
-			egui::CollapsingHeader::new("Recent server messages")
+			egui::CollapsingHeader::new(crate::i18n::translate("mod-view-recent-messages"))
+				.id_salt("mod-view-recent-messages")
 				.default_open(true)
 				.show(ui, |ui| {
 					if ui
-						.add_enabled(
-							search_channel(state, guild).is_some(),
-							egui::Button::new("Search messages from member"),
-						)
-						.on_disabled_hover_text(
-							"Open a text channel in this server to search its messages.",
-						)
+						.add_enabled_ui(search_channel(state, guild).is_some(), |ui| {
+							crate::design::button(
+								ui,
+								"mod-view-search-messages",
+								crate::design::ButtonKind::Outline,
+							)
+						})
+						.inner
+						.on_disabled_hover_text(crate::i18n::translate(
+							"mod-view-search-messages-disabled",
+						))
 						.clicked()
 					{
 						jump = Some(Intent::Messages { guild, user });
 					}
 					if state.user_content_restriction(user).is_some() {
-						ui.weak("Messages are hidden for this blocked or ignored member.");
+						ui.weak(crate::i18n::translate(
+							"mod-view-messages-hidden-restricted",
+						));
 						return;
 					}
 					if loading & REVIEW_MESSAGES != 0 {
 						ui.horizontal(|ui| {
 							ui.add(crate::design::Busy::new());
-							ui.weak("Loading recent messages…");
+							ui.weak(crate::i18n::translate("mod-view-loading-messages"));
 						});
 					}
 					if let Some(error) = review.messages_error {
-						ui.weak(error);
+						ui.weak(crate::i18n::translate_if_key(error));
 					}
 					if review.messages.is_empty()
 						&& review.messages_error.is_none()
 						&& loading & REVIEW_MESSAGES == 0
 					{
-						ui.weak("No recent messages returned.");
+						ui.weak(crate::i18n::translate("mod-view-no-recent-messages"));
 					}
 					for row in &review.messages {
 						if !state.can_view(row.channel) {
 							continue;
 						}
 						ui.separator();
-						ui.weak(
-							state
-								.channel(row.channel)
-								.map_or("Channel", |channel| channel.name.as_str()),
-						);
+						ui.weak(state.channel(row.channel).map_or_else(
+							|| crate::i18n::translate("mod-view-channel-fallback"),
+							|channel| channel.name.clone(),
+						));
 						ui.label(visible_excerpt(&row.excerpt));
-						if ui.small_button("Open original").clicked() {
+						if crate::design::text_action(ui, "mod-view-open-original").clicked() {
 							jump = Some(Intent::Original(format!(
 								"https://discord.com/channels/{guild}/{}/{}",
 								row.channel, row.id
@@ -248,24 +277,73 @@ impl ModViewUi {
 					}
 				});
 			if state.guild_permission(guild, model::permissions::VIEW_AUDIT_LOG) {
-				egui::CollapsingHeader::new("Recent audit activity").show(ui,|ui| {
-					if ui.add_enabled(!state.server_admin.pending,egui::Button::new("Open member audit log")).clicked(){jump=Some(Intent::Audit {guild,user});}
-					ui.weak("Matching entries from the latest 50 audit events; this is not a complete disciplinary history.");
-					if let Some((oldest,newest))=review.audit_window {
-						let date=|id:Id|crate::local_time::discord_timestamp((((id.0>>22)+1_420_070_400_000)/1000)as i64,b'f').unwrap_or_else(||id.to_string());
-						ui.weak(format!("Loaded window: {} – {}",date(oldest),date(newest)));
-					}
-					if loading & REVIEW_AUDIT != 0 {ui.horizontal(|ui|{ui.add(crate::design::Busy::new());ui.weak("Loading audit activity…");});}
-					if let Some(error)=review.audit_error{ui.weak(error);}
-					if review.audit.is_empty()&&review.audit_error.is_none()&&loading & REVIEW_AUDIT == 0{ui.weak("No matching entries in this window.");}
-					for entry in &review.audit {
-						ui.separator();
-						ui.label(crate::i18n::translate_if_key(crate::server_audit_log::action_text(entry.action)));
-						if let Some(actor)=entry.actor {ui.weak(format!("Moderator: {actor}"));}
-						if let Some(at)=crate::local_time::discord_timestamp((((entry.id.0>>22)+1_420_070_400_000)/1000)as i64,b'f'){ui.weak(at);}
-						if let Some(reason)=&entry.reason{ui.label(reason);}
-					}
-				});
+				egui::CollapsingHeader::new(crate::i18n::translate("mod-view-recent-audit"))
+					.id_salt("mod-view-recent-audit")
+					.show(ui, |ui| {
+						if ui
+							.add_enabled_ui(!state.server_admin.pending, |ui| {
+								crate::design::button(
+									ui,
+									"mod-view-open-audit-log",
+									crate::design::ButtonKind::Outline,
+								)
+							})
+							.inner
+							.clicked()
+						{
+							jump = Some(Intent::Audit { guild, user });
+						}
+						ui.weak(crate::i18n::translate("mod-view-audit-disclaimer"));
+						if let Some((oldest, newest)) = review.audit_window {
+							let date = |id: Id| {
+								crate::local_time::discord_timestamp(
+									(((id.0 >> 22) + 1_420_070_400_000) / 1000) as i64,
+									b'f',
+								)
+								.unwrap_or_else(|| id.to_string())
+							};
+							ui.weak(crate::i18n::translate_args(
+								"mod-view-audit-window",
+								&[("oldest", &date(oldest)), ("newest", &date(newest))],
+							));
+						}
+						if loading & REVIEW_AUDIT != 0 {
+							ui.horizontal(|ui| {
+								ui.add(crate::design::Busy::new());
+								ui.weak(crate::i18n::translate("mod-view-loading-audit"));
+							});
+						}
+						if let Some(error) = review.audit_error {
+							ui.weak(crate::i18n::translate_if_key(error));
+						}
+						if review.audit.is_empty()
+							&& review.audit_error.is_none()
+							&& loading & REVIEW_AUDIT == 0
+						{
+							ui.weak(crate::i18n::translate("mod-view-no-audit-entries"));
+						}
+						for entry in &review.audit {
+							ui.separator();
+							ui.label(crate::i18n::translate_if_key(
+								crate::server_audit_log::action_text(entry.action),
+							));
+							if let Some(actor) = entry.actor {
+								ui.weak(crate::i18n::translate_args(
+									"mod-view-audit-moderator",
+									&[("actor", &actor.to_string())],
+								));
+							}
+							if let Some(at) = crate::local_time::discord_timestamp(
+								(((entry.id.0 >> 22) + 1_420_070_400_000) / 1000) as i64,
+								b'f',
+							) {
+								ui.weak(at);
+							}
+							if let Some(reason) = &entry.reason {
+								ui.label(reason);
+							}
+						}
+					});
 			}
 			ui.separator();
 			let available = !state.server_admin.pending && !state.server_admin.needs_refresh;
@@ -307,13 +385,17 @@ impl ModViewUi {
 					ui.add(
 						egui::TextEdit::singleline(&mut self.nickname)
 							.char_limit(32)
-							.hint_text("Server nickname"),
+							.hint_text(crate::i18n::translate("mod-view-nickname-hint")),
 					);
 					if ui
-						.add_enabled(
-							available && !conflict && self.nickname != actual,
-							egui::Button::new("Save nickname"),
-						)
+						.add_enabled_ui(available && !conflict && self.nickname != actual, |ui| {
+							crate::design::button(
+								ui,
+								"mod-view-save-nickname",
+								crate::design::ButtonKind::Primary,
+							)
+						})
+						.inner
 						.clicked()
 					{
 						member_action = Some(server_admin::Action::SetNickname {
@@ -329,11 +411,11 @@ impl ModViewUi {
 				.any(|role| state.can_edit_member_role(guild, user, role.role.id))
 			{
 				ui.add_enabled_ui(available, |ui| {
-					ui.menu_button("Edit roles", |ui| {
+					ui.menu_button(crate::i18n::translate("mod-view-edit-roles"), |ui| {
 						ui.add(
 							egui::TextEdit::singleline(&mut self.role_search)
 								.char_limit(100)
-								.hint_text("Search roles"),
+								.hint_text(crate::i18n::translate("mod-view-search-roles")),
 						);
 						let query = self.role_search.to_lowercase();
 						egui::ScrollArea::vertical()
@@ -373,7 +455,7 @@ impl ModViewUi {
 			.frame(egui::Frame::new().fill(colors.sidebar).inner_margin(12))
 			.show(host, |ui| {
 				ui.horizontal(|ui| {
-					ui.heading("Mod View");
+					ui.heading(crate::i18n::translate("mod-view-title"));
 					ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
 						if crate::icons::button(
 							ui,
@@ -394,7 +476,7 @@ impl ModViewUi {
 		} else {
 			let response = crate::dialog::Dialog::new(
 				("member-mod-view", generation, guild, user),
-				"Mod View",
+				crate::i18n::translate("mod-view-title"),
 			)
 			.width(440.0)
 			.show(ctx, |d| {
@@ -458,9 +540,10 @@ fn visible_excerpt(text: &str) -> String {
 	let mut result = String::new();
 	let mut parts = text.split("||");
 	result.push_str(parts.next().unwrap_or_default());
+	let spoiler = crate::i18n::translate("mod-view-spoiler");
 	for (index, part) in parts.enumerate() {
 		if index % 2 == 0 {
-			result.push_str("[Spoiler]");
+			result.push_str(&spoiler);
 		} else {
 			result.push_str(part);
 		}

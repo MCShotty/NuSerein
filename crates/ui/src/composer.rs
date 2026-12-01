@@ -903,20 +903,9 @@ impl MessagingUi {
 			.inner_margin(egui::Margin::symmetric(14, 10))
 			.show(ui, |ui| {
 				ui.set_width(ui.available_width());
-				let button = |ui: &mut egui::Ui, label: String, fill, text| {
-					ui.add_enabled(
-						enabled,
-						egui::Button::new(design::medium(ui, &label, 14.0).color(text))
-							.fill(fill)
-							.stroke(egui::Stroke::NONE)
-							.corner_radius(6)
-							.min_size(egui::vec2(88.0, 32.0)),
-					)
-					.clicked()
-				};
 				ui.horizontal(|ui| {
 					ui.spacing_mut().item_spacing.x = 8.0;
-					let actions = 2.0 * 88.0 + 8.0 + 16.0;
+					let actions = 2.0 * 96.0 + 8.0 + 16.0;
 					ui.allocate_ui_with_layout(
 						egui::vec2((ui.available_width() - actions).max(120.0), 0.0),
 						egui::Layout::top_down(egui::Align::Min),
@@ -937,23 +926,33 @@ impl MessagingUi {
 						},
 					);
 					ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-						if button(
-							ui,
-							language.text("message-request-ignore"),
-							colors.hover,
-							colors.text_strong,
-						) {
+						if ui
+							.add_enabled_ui(enabled, |ui| {
+								design::button(
+									ui,
+									&language.text("message-request-ignore"),
+									design::ButtonKind::Outline,
+								)
+							})
+							.inner
+							.clicked()
+						{
 							self.user_action = Some(user_menu::Action::MessageRequest {
 								channel,
 								accept: false,
 							});
 						}
-						if button(
-							ui,
-							language.text("message-request-accept"),
-							colors.accent,
-							colors.accent_text,
-						) {
+						if ui
+							.add_enabled_ui(enabled, |ui| {
+								design::button(
+									ui,
+									&language.text("message-request-accept"),
+									design::ButtonKind::Primary,
+								)
+							})
+							.inner
+							.clicked()
+						{
 							self.user_action = Some(user_menu::Action::MessageRequest {
 								channel,
 								accept: true,
@@ -1164,18 +1163,11 @@ impl MessagingUi {
 				)
 				.clicked();
 				if unavailable
-					&& ui
-						.add(
-							egui::Button::new(
-								RichText::new(crate::i18n::translate(
-									"lib-ime-updates-text-copy-edit-text",
-								))
-								.size(12.0)
-								.color(colors.muted),
-							)
-							.frame(false),
-						)
-						.clicked() && let Some((_, _, text)) = &self.editing
+					&& design::text_action(
+						ui,
+						&crate::i18n::translate("lib-ime-updates-text-copy-edit-text"),
+					)
+					.clicked() && let Some((_, _, text)) = &self.editing
 				{
 					ui.ctx().copy_text(text.clone());
 				}
@@ -1217,17 +1209,13 @@ impl MessagingUi {
 					mention_switch(ui, &colors, &mut reply.mention);
 				}
 				if ui
-					.add_enabled(
-						state.can_open_reply_target(reply.target()),
-						egui::Button::new(
-							RichText::new(crate::i18n::translate(
-								"lib-ime-updates-text-view-original",
-							))
-							.size(12.0)
-							.color(colors.muted),
+					.add_enabled_ui(state.can_open_reply_target(reply.target()), |ui| {
+						design::text_action(
+							ui,
+							&crate::i18n::translate("lib-ime-updates-text-view-original"),
 						)
-						.frame(false),
-					)
+					})
+					.inner
 					.on_disabled_hover_text(crate::i18n::translate_if_key(
 						if state.timeline.is_deleted(reply.target()) {
 							"lib-ime-updates-text-the-original-message-was-deleted"
@@ -1269,11 +1257,12 @@ impl MessagingUi {
 				"lib-ime-updates-text-draft-budget-full-clear-an-existing-draft-to-continue",
 			));
 			if state.drafts.contains_key(&channel)
-				&& ui
-					.button(crate::i18n::translate(
-						"lib-ime-updates-text-clear-this-draft",
-					))
-					.clicked()
+				&& design::button(
+					ui,
+					&crate::i18n::translate("lib-ime-updates-text-clear-this-draft"),
+					design::ButtonKind::Outline,
+				)
+				.clicked()
 			{
 				self.clear_draft(state, channel);
 			}

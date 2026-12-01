@@ -116,11 +116,7 @@ impl AccessUi {
 			self.reason.clear();
 			self.transfer_name.clear();
 			self.recipient.clear();
-			dialog::notice(
-				ui,
-				dialog::Level::Warning,
-				"Your current server permissions do not allow this page.",
-			);
+			dialog::notice(ui, dialog::Level::Warning, "server-access-no-permission");
 			return;
 		}
 		if self.submitted && !state.server_admin.pending {
@@ -165,13 +161,16 @@ impl AccessUi {
 		let available = !state.server_admin.pending && (state.demo || state.gateway_connected);
 		let mut action = None;
 		ui.horizontal_wrapped(|ui| {
-			ui.heading(match page {
-				Page::Applications => "Member applications",
-				Page::Safety => "Security actions",
-				Page::Access => "Server access",
-			});
+			ui.heading(crate::i18n::translate(match page {
+				Page::Applications => "server-access-heading-applications",
+				Page::Safety => "server-access-heading-safety",
+				Page::Access => "server-access-heading-access",
+			}));
 			if ui
-				.add_enabled(available, egui::Button::new("Reload"))
+				.add_enabled_ui(available, |ui| {
+					design::button(ui, "server-access-reload", design::ButtonKind::Outline)
+				})
+				.inner
 				.clicked()
 			{
 				action = Some(if page == Page::Applications {
@@ -221,9 +220,7 @@ impl AccessUi {
 			self.open_interview = interview;
 			self.error = None;
 		} else {
-			self.error = Some(
-				"This action is unavailable. Reload and check your current permissions before trying again.",
-			);
+			self.error = Some("server-access-action-unavailable");
 		}
 	}
 	pub fn overlays(
@@ -259,23 +256,19 @@ impl AccessUi {
 			dialog::notice(
 				ui,
 				dialog::Level::Info,
-				"Applications changed in Discord. Reload this view before reviewing another application.",
+				"server-access-applications-changed",
 			);
 		}
 		if self.selected == state.server_admin.access.removed_application && self.selected.is_some()
 		{
-			ui.weak("This application was withdrawn or removed.");
+			ui.weak(crate::i18n::translate("server-access-application-removed"));
 			self.selected = None;
 		}
 		let before = self.status;
 		ui.add_enabled_ui(available, |ui| {
 			ui.horizontal_wrapped(|ui| {
-				for (status, label) in [
-					(Status::Pending, "Pending"),
-					(Status::Approved, "Approved"),
-					(Status::Rejected, "Rejected"),
-				] {
-					ui.selectable_value(&mut self.status, status, label);
+				for status in [Status::Pending, Status::Approved, Status::Rejected] {
+					ui.selectable_value(&mut self.status, status, status_label(status));
 				}
 			});
 		});
@@ -295,18 +288,26 @@ impl AccessUi {
 			.filter(|v| v.guild == guild && v.status == self.status)
 		else {
 			if !state.server_admin.pending && action.is_none() {
-				ui.weak("No application list is loaded for this tab. Reload to try again.");
+				ui.weak(crate::i18n::translate(
+					"server-access-applications-not-loaded",
+				));
 			}
 			return;
 		};
 		if let Some(total) = page.total {
-			ui.weak(format!(
-				"{total} {} applications",
-				status_label(page.status).to_lowercase()
+			let key = match page.status {
+				Status::Pending => "server-access-applications-count-pending",
+				Status::Approved => "server-access-applications-count-approved",
+				Status::Rejected => "server-access-applications-count-rejected",
+			};
+			ui.weak(crate::i18n::translate_count(
+				key,
+				usize::try_from(total).unwrap_or(usize::MAX),
+				&[],
 			));
 		}
 		if page.items.is_empty() {
-			ui.label("No applications in this view.");
+			ui.label(crate::i18n::translate("server-access-applications-empty"));
 		}
 		egui::ScrollArea::vertical()
 			.id_salt("application-rows")
@@ -317,7 +318,12 @@ impl AccessUi {
 						.user
 						.as_ref()
 						.map(|u| u.name.clone())
-						.unwrap_or_else(|| format!("User {}", row.user_id));
+						.unwrap_or_else(|| {
+							crate::i18n::translate_args(
+								"server-access-user-fallback",
+								&[("id", &row.user_id.to_string())],
+							)
+						});
 					let response = ui.add_enabled(
 						available,
 						egui::Button::new(format!("{name}\n{}", date(Some(row.created_at))))
@@ -333,7 +339,14 @@ impl AccessUi {
 			});
 		if let Some(before) = page.next
 			&& ui
-				.add_enabled(available, egui::Button::new("Older applications"))
+				.add_enabled_ui(available, |ui| {
+					design::button(
+						ui,
+						"server-access-older-applications",
+						design::ButtonKind::Outline,
+					)
+				})
+				.inner
 				.clicked()
 		{
 			*action = Some(Action::Applications {
@@ -359,17 +372,19 @@ impl AccessUi {
 				ui.weak(format!("@{username}"));
 			}
 		}
-		ui.label(format!(
-			"{} · submitted {}",
-			status_label(row.status),
-			date(Some(row.created_at))
+		ui.label(crate::i18n::translate_args(
+			"server-access-application-submitted",
+			&[
+				("status", &status_label(row.status)),
+				("date", &date(Some(row.created_at))),
+			],
 		));
-		ui.weak(format!(
-			"Discord account created {}",
-			snowflake_date(row.user_id)
+		ui.weak(crate::i18n::translate_args(
+			"server-access-account-created",
+			&[("date", &snowflake_date(row.user_id))],
 		));
 		if row.answers.is_empty() {
-			ui.weak("No answers were supplied.");
+			ui.weak(crate::i18n::translate("server-access-no-answers"));
 		}
 		for answer in &row.answers {
 			ui.strong(&answer.label);
@@ -377,13 +392,18 @@ impl AccessUi {
 			ui.add_space(8.0);
 		}
 		if let Some(reason) = &row.reason {
-			ui.label(format!("Rejection reason: {reason}"));
+			ui.label(crate::i18n::translate_args(
+				"server-access-rejection-reason",
+				&[("reason", reason)],
+			));
 		}
 		if let Some(moderator) = &row.moderator {
-			ui.weak(format!(
-				"Reviewed by {} · {}",
-				moderator.name,
-				date(row.reviewed_at)
+			ui.weak(crate::i18n::translate_args(
+				"server-access-reviewed-by",
+				&[
+					("moderator", &moderator.name),
+					("date", &date(row.reviewed_at)),
+				],
 			));
 		}
 		ui.add_enabled_ui(
@@ -393,36 +413,49 @@ impl AccessUi {
 			|ui| {
 				ui.horizontal_wrapped(|ui| {
 					if row.status == Status::Pending {
-						if ui.button("Approve").clicked() {
+						if design::button(ui, "server-access-approve", design::ButtonKind::Primary)
+							.clicked()
+						{
 							self.confirmation = Some(Confirmation::Decision {
 								request: row.id,
 								status: Status::Approved,
 							});
 						}
-						if ui.button("Reject").clicked() {
+						if design::button(ui, "server-access-reject", design::ButtonKind::Danger)
+							.clicked()
+						{
 							self.confirmation = Some(Confirmation::Decision {
 								request: row.id,
 								status: Status::Rejected,
 							});
 						}
-						if ui
-							.button(if row.interview.is_some() {
-								"Open interview"
+						if design::button(
+							ui,
+							if row.interview.is_some() {
+								"server-access-open-interview"
 							} else {
-								"Create interview"
-							})
-							.clicked()
+								"server-access-create-interview"
+							},
+							design::ButtonKind::Outline,
+						)
+						.clicked()
 						{
 							*action = Some(Action::Interview { request: row.id });
 						}
 					}
-					if ui.button("Reload application").clicked() {
+					if design::button(
+						ui,
+						"server-access-reload-application",
+						design::ButtonKind::Outline,
+					)
+					.clicked()
+					{
 						*action = Some(Action::Application(row.id));
 					}
 				});
 			},
 		);
-		ui.weak("Opening an interview does not send a message.");
+		ui.weak(crate::i18n::translate("server-access-interview-note"));
 	}
 	fn safety(
 		&mut self,
@@ -454,41 +487,45 @@ impl AccessUi {
 			.iter()
 			.any(|v| v == model::server_invites::PAUSED_FEATURE)
 		{
-			dialog::notice(
-				ui,
-				dialog::Level::Info,
-				"Invitation links are also paused in Invites. Timed security actions do not remove that separate pause.",
-			);
+			dialog::notice(ui, dialog::Level::Info, "server-access-invites-also-paused");
 		}
 		let Some(before) = settings.incident else {
-			ui.weak(
-				"Discord did not provide security-action state. Reload or manage these actions in Discord.",
-			);
+			ui.weak(crate::i18n::translate("server-access-incident-unavailable"));
 			return;
 		};
-		for (label, until) in [
-			("Invitations", before.invites_until),
-			("DMs between non-friends", before.dms_until),
+		for (label_key, until) in [
+			("server-access-invitations", before.invites_until),
+			("server-access-non-friend-dms-full", before.dms_until),
 		] {
-			ui.label(format!(
-				"{label}: {}",
-				until.filter(|v| *v > now).map_or_else(
-					|| "not paused".into(),
-					|v| format!("paused until {}", date(Some(v)))
-				)
-			));
+			let label = crate::i18n::translate(label_key);
+			ui.label(match until.filter(|v| *v > now) {
+				Some(v) => crate::i18n::translate_args(
+					"server-access-status-paused-until",
+					&[("label", &label), ("date", &date(Some(v)))],
+				),
+				None => crate::i18n::translate_args(
+					"server-access-status-not-paused",
+					&[("label", &label)],
+				),
+			});
 		}
 		ui.add_enabled_ui(available && !state.server_admin.needs_refresh, |ui| {
 			let invites_active = before.invites_until.is_some_and(|at| at > now);
 			let dms_active = before.dms_until.is_some_and(|at| at > now);
 			let mut invites = self.invites.unwrap_or(invites_active);
 			let mut dms = self.dms.unwrap_or(dms_active);
-			if ui.checkbox(&mut invites, "Pause invitations").changed() {
+			if ui
+				.checkbox(
+					&mut invites,
+					crate::i18n::translate("server-access-pause-invitations"),
+				)
+				.changed()
+			{
 				self.invites = (invites != invites_active).then_some(invites);
 				self.change_invite_expiry = false;
 			}
 			if ui
-				.checkbox(&mut dms, "Pause DMs between non-friend server members")
+				.checkbox(&mut dms, crate::i18n::translate("server-access-pause-dms"))
 				.changed()
 			{
 				self.dms = (dms != dms_active).then_some(dms);
@@ -514,7 +551,13 @@ impl AccessUi {
 						ui.selectable_value(&mut self.duration, seconds, duration(seconds));
 					}
 				});
-			if ui.button("Apply security actions").clicked() {
+			if design::button(
+				ui,
+				"server-access-apply-security-actions",
+				design::ButtonKind::Primary,
+			)
+			.clicked()
+			{
 				let until = now + i128::from(self.duration) * 1_000_000_000;
 				let after = Incident {
 					invites_until: incident_choice(
@@ -538,7 +581,12 @@ impl AccessUi {
 			}
 			ui.horizontal_wrapped(|ui| {
 				if before.invites_until.is_some_and(|v| v > now)
-					&& ui.button("Resume invitations now").clicked()
+					&& design::button(
+						ui,
+						"server-access-resume-invitations-now",
+						design::ButtonKind::Outline,
+					)
+					.clicked()
 				{
 					self.confirmation = Some(Confirmation::Incident {
 						before,
@@ -546,14 +594,26 @@ impl AccessUi {
 					});
 				}
 				if before.dms_until.is_some_and(|v| v > now)
-					&& ui.button("Resume DMs now").clicked()
+					&& design::button(
+						ui,
+						"server-access-resume-dms-now",
+						design::ButtonKind::Outline,
+					)
+					.clicked()
 				{
 					self.confirmation = Some(Confirmation::Incident {
 						before,
 						after: resume_incident(before, false, true, now),
 					});
 				}
-				if before.active(now) && ui.button("Resume both now").clicked() {
+				if before.active(now)
+					&& design::button(
+						ui,
+						"server-access-resume-both-now",
+						design::ButtonKind::Outline,
+					)
+					.clicked()
+				{
 					self.confirmation = Some(Confirmation::Incident {
 						before,
 						after: Incident::default(),
@@ -562,22 +622,32 @@ impl AccessUi {
 			});
 		});
 		ui.separator();
-		ui.strong("Moderator verification");
-		ui.label(if settings.mfa_level == 1 {
-			"Moderators must use two-factor authentication for protected actions."
+		ui.strong(crate::i18n::translate(
+			"server-access-moderator-verification",
+		));
+		ui.label(crate::i18n::translate(if settings.mfa_level == 1 {
+			"server-access-mfa-required-desc"
 		} else {
-			"This server does not require moderator two-factor authentication."
-		});
+			"server-access-mfa-not-required-desc"
+		}));
 		if state.owns_guild(guild) {
 			if ui
-				.add_enabled(
-					available && !state.server_admin.needs_refresh,
-					egui::Button::new(if settings.mfa_level == 1 {
-						"Remove moderator MFA requirement"
-					} else {
-						"Require moderator MFA"
-					}),
-				)
+				.add_enabled_ui(available && !state.server_admin.needs_refresh, |ui| {
+					design::button(
+						ui,
+						if settings.mfa_level == 1 {
+							"server-access-remove-mfa"
+						} else {
+							"server-access-require-mfa"
+						},
+						if settings.mfa_level == 1 {
+							design::ButtonKind::Danger
+						} else {
+							design::ButtonKind::Outline
+						},
+					)
+				})
+				.inner
 				.clicked()
 			{
 				self.confirmation = Some(Confirmation::Mfa {
@@ -586,7 +656,7 @@ impl AccessUi {
 				});
 			}
 		} else {
-			ui.weak("Only the server owner can change this requirement.");
+			ui.weak(crate::i18n::translate("server-access-owner-only-mfa"));
 		}
 		let _ = action;
 	}
@@ -615,19 +685,27 @@ impl AccessUi {
 		let mut after = self.draft.unwrap_or(before);
 		let conflicted = settings.configuration != before;
 		if conflicted {
-			dialog::notice(
-				ui,
-				dialog::Level::Warning,
-				"Server access changed elsewhere. Review the current settings before reapplying or discarding your changes.",
-			);
+			dialog::notice(ui, dialog::Level::Warning, "server-access-conflict-notice");
 			ui.add_enabled_ui(available && !state.server_admin.needs_refresh, |ui| {
 				ui.horizontal_wrapped(|ui| {
-					if ui.button("Reapply my changes").clicked() {
+					if design::button(
+						ui,
+						"server-access-reapply-changes",
+						design::ButtonKind::Outline,
+					)
+					.clicked()
+					{
 						self.baseline = Some(settings.configuration);
 						self.draft =
 							Some(reapply_configuration(before, after, settings.configuration));
 					}
-					if ui.button("Use current settings").clicked() {
+					if design::button(
+						ui,
+						"server-access-use-current-settings",
+						design::ButtonKind::Neutral,
+					)
+					.clicked()
+					{
 						self.baseline = Some(settings.configuration);
 						self.draft = self.baseline;
 					}
@@ -635,16 +713,31 @@ impl AccessUi {
 			});
 		}
 		ui.add_enabled_ui(available && !state.server_admin.needs_refresh, |ui| {
-			ui.checkbox(&mut after.community, "Enable Community");
-			channel_picker(ui, state, guild, "Rules channel", &mut after.rules);
+			ui.checkbox(
+				&mut after.community,
+				crate::i18n::translate("server-access-enable-community"),
+			);
 			channel_picker(
 				ui,
 				state,
 				guild,
-				"Community updates channel",
+				"server-access-rules-channel",
+				&mut after.rules,
+			);
+			channel_picker(
+				ui,
+				state,
+				guild,
+				"server-access-updates-channel",
 				&mut after.updates,
 			);
-			channel_picker(ui, state, guild, "Safety alerts channel", &mut after.alerts);
+			channel_picker(
+				ui,
+				state,
+				guild,
+				"server-access-alerts-channel",
+				&mut after.alerts,
+			);
 		});
 		// Conflict choices above replace the draft; do not overwrite that choice
 		// with this frame's old values.
@@ -654,12 +747,15 @@ impl AccessUi {
 		let prerequisites =
 			!after.community || settings.verification_level >= 1 && settings.content_filter == 2;
 		if !prerequisites {
-			ui.colored_label(design::palette(ui).danger,"Community requires verification level Low or higher and the content filter for all members. Set these in Safety Setup first.");
+			ui.colored_label(
+				design::palette(ui).danger,
+				crate::i18n::translate("server-access-community-prerequisites"),
+			);
 			if ui
-				.add_enabled(
-					available,
-					egui::Button::new(crate::i18n::translate("access-fix-prerequisites")),
-				)
+				.add_enabled_ui(available, |ui| {
+					design::button(ui, "access-fix-prerequisites", design::ButtonKind::Outline)
+				})
+				.inner
 				.clicked()
 			{
 				self.open_safety_requirements = true;
@@ -668,7 +764,7 @@ impl AccessUi {
 		if before != after {
 			ui.horizontal_wrapped(|ui| {
 				if ui
-					.add_enabled(
+					.add_enabled_ui(
 						available
 							&& !state.server_admin.needs_refresh
 							&& !conflicted && after.valid()
@@ -676,14 +772,24 @@ impl AccessUi {
 							guild,
 							&server_admin::Action::Access(Action::Configure { before, after }),
 						),
-						egui::Button::new("Save changes"),
+						|ui| {
+							design::button(
+								ui,
+								"server-access-save-changes",
+								design::ButtonKind::Primary,
+							)
+						},
 					)
+					.inner
 					.clicked()
 				{
 					*action = Some(Action::Configure { before, after });
 				}
 				if ui
-					.add_enabled(available, egui::Button::new("Reset"))
+					.add_enabled_ui(available, |ui| {
+						design::button(ui, "server-access-reset", design::ButtonKind::Neutral)
+					})
+					.inner
 					.clicked()
 				{
 					self.draft = Some(before);
@@ -694,23 +800,25 @@ impl AccessUi {
 			return;
 		}
 		ui.separator();
-		ui.heading("Transfer ownership");
-		ui.weak(
-			"The chosen member becomes the server owner. This cannot be undone by your account.",
-		);
+		ui.heading(crate::i18n::translate("server-access-transfer-heading"));
+		ui.weak(crate::i18n::translate("server-access-transfer-warning"));
 		ui.add_enabled_ui(available && !state.server_admin.needs_refresh, |ui| {
 			ui.horizontal_wrapped(|ui| {
-				ui.label("New owner's user ID");
+				ui.label(crate::i18n::translate("server-access-new-owner-id"));
 				ui.add(
 					egui::TextEdit::singleline(&mut self.recipient)
 						.char_limit(20)
 						.desired_width(190.0),
 				);
 				if ui
-					.add_enabled(
-						self.recipient.parse::<Id>().is_ok(),
-						egui::Button::new("Verify member"),
-					)
+					.add_enabled_ui(self.recipient.parse::<Id>().is_ok(), |ui| {
+						design::button(
+							ui,
+							"server-access-verify-member",
+							design::ButtonKind::Outline,
+						)
+					})
+					.inner
 					.clicked()
 				{
 					*action = self.recipient.parse().ok().map(Action::Recipient);
@@ -718,12 +826,12 @@ impl AccessUi {
 			});
 			if let Some(members) = &state.server_admin.members {
 				egui::ComboBox::from_id_salt("owner-member")
-					.selected_text("Choose a loaded member")
+					.selected_text(crate::i18n::translate("server-access-choose-loaded-member"))
 					.show_ui(ui, |ui| {
 						for member in &members.items {
 							if member.user.id != settings.owner
 								&& member.user.kind == model::AccountKind::Human
-								&& ui.button(&member.user.name).clicked()
+								&& ui.selectable_label(false, &member.user.name).clicked()
 							{
 								self.recipient = member.user.id.to_string();
 								*action = Some(Action::Recipient(member.user.id));
@@ -738,11 +846,20 @@ impl AccessUi {
 				.as_ref()
 				.filter(|v| self.recipient.parse::<Id>() == Ok(v.user.id))
 			{
-				ui.strong(format!("Verified server member: {}", member.user.name));
+				ui.strong(crate::i18n::translate_args(
+					"server-access-verified-member",
+					&[("name", &member.user.name)],
+				));
 				if let Some(username) = &member.user.username {
 					ui.weak(format!("@{username}"));
 				}
-				if ui.button("Transfer ownership…").clicked() {
+				if design::button(
+					ui,
+					"server-access-transfer-action",
+					design::ButtonKind::Danger,
+				)
+				.clicked()
+				{
 					self.transfer_name.clear();
 					self.confirmation = Some(Confirmation::Transfer {
 						owner: settings.owner,
@@ -764,123 +881,174 @@ impl AccessUi {
 			return;
 		};
 		let mut dismiss = false;
-		let response = dialog::Dialog::new("access-confirmation", "Confirm server action")
-			.width(420.0)
-			.show(ctx, |body| {
-				body.content(|ui| match &confirmation {
-					Confirmation::Decision { request, status } => {
-						let detail = state.server_admin.access.detail.as_ref().filter(|row| row.guild == guild && row.id == *request);
-						if let Some(user) = detail.and_then(|row| row.user.as_ref()) {
-							ui.strong(&user.name);
-							if let Some(handle) = &user.username { ui.label(format!("@{handle}")); }
-						}
-						let target = detail.map_or_else(|| crate::i18n::translate_args("access-confirm-application-id", &[("id", &request.to_string())]),
-							|row| crate::i18n::translate_args("moderation-confirm-target", &[("id", &row.user_id.to_string())]));
-						ui.weak(target);
-						ui.label(if *status == Status::Approved {
-							"Approve this member application?"
-						} else {
-							"Reject this member application?"
-						});
-						if *status == Status::Rejected {
-							ui.label("Reason (optional)");
-							ui.add(
-								egui::TextEdit::multiline(&mut self.reason)
-									.char_limit(160)
-									.desired_rows(3),
-							);
-						}
-					}
-					Confirmation::Incident { before, after } => {
-							let before = active_incident(*before, time::OffsetDateTime::now_utc().unix_timestamp_nanos());
-							ui.label("Apply these server security actions?");
-						ui.label(format!(
-							"Invitations: {}",
-							incident_change(before.invites_until, after.invites_until)
-						));
-						ui.label(format!(
-							"Non-friend DMs: {}",
-							incident_change(before.dms_until, after.dms_until)
-						));
-					}
-					Confirmation::Mfa { after, .. } => {
-						ui.label(if *after == 1 {
-							"Require moderator two-factor authentication?"
-						} else {
-							"Remove the moderator two-factor requirement?"
-						});
-					}
-					Confirmation::Transfer { recipient, .. } => {
-						if let Some(server) = state.guild(guild) { ui.strong(&server.name); }
-						if let Some(member) = state.server_admin.access.recipient.as_ref().filter(|member| member.user.id == *recipient) {
-							ui.label(&member.user.name);
-							if let Some(handle) = &member.user.username { ui.label(format!("@{handle}")); }
-						}
-						ui.weak(crate::i18n::translate_args("moderation-confirm-target", &[("id", &recipient.to_string())]));
-						dialog::hint(ui, "access-confirm-transfer-impact");
-						ui.label("Type the server name to confirm.");
-						ui.add(egui::TextEdit::singleline(&mut self.transfer_name).char_limit(100));
-					}
-				});
-				body.footer(|ui| {
-					let ready = available
-						&& !state.server_admin.needs_refresh
-						&& !self.submitted && (!matches!(
-						confirmation,
-						Confirmation::Decision { .. }
-					) || !state
+		let response = dialog::Dialog::new(
+			"access-confirmation",
+			crate::i18n::translate("server-access-confirm-title"),
+		)
+		.width(420.0)
+		.show(ctx, |body| {
+			body.content(|ui| match &confirmation {
+				Confirmation::Decision { request, status } => {
+					let detail = state
 						.server_admin
 						.access
-						.applications_changed);
-					let incident_ready = !matches!(confirmation, Confirmation::Incident { before, after }
-						if !state.server_admin_action_allowed(guild, &server_admin::Action::Access(Action::Incident { before, after })));
-					if !incident_ready {
-						design::hint(ui, "access-incident-review-again");
+						.detail
+						.as_ref()
+						.filter(|row| row.guild == guild && row.id == *request);
+					if let Some(user) = detail.and_then(|row| row.user.as_ref()) {
+						ui.strong(&user.name);
+						if let Some(handle) = &user.username {
+							ui.label(format!("@{handle}"));
+						}
 					}
-					let name_matches = !matches!(confirmation, Confirmation::Transfer { .. })
-						|| state
-							.guild(guild)
-							.is_some_and(|g| g.name == self.transfer_name);
-					if ui
-						.add_enabled_ui(ready && name_matches && incident_ready, |ui| {
-							dialog::action(ui, "Confirm", dialog::Action::Primary)
-						})
-						.inner
-						.clicked()
+					let target = detail.map_or_else(
+						|| {
+							crate::i18n::translate_args(
+								"access-confirm-application-id",
+								&[("id", &request.to_string())],
+							)
+						},
+						|row| {
+							crate::i18n::translate_args(
+								"moderation-confirm-target",
+								&[("id", &row.user_id.to_string())],
+							)
+						},
+					);
+					ui.weak(target);
+					ui.label(crate::i18n::translate(if *status == Status::Approved {
+						"server-access-confirm-approve"
+					} else {
+						"server-access-confirm-reject"
+					}));
+					if *status == Status::Rejected {
+						ui.label(crate::i18n::translate("server-access-reason-optional"));
+						ui.add(
+							egui::TextEdit::multiline(&mut self.reason)
+								.char_limit(160)
+								.desired_rows(3),
+						);
+					}
+				}
+				Confirmation::Incident { before, after } => {
+					let before = active_incident(
+						*before,
+						time::OffsetDateTime::now_utc().unix_timestamp_nanos(),
+					);
+					ui.label(crate::i18n::translate("server-access-confirm-incident"));
+					ui.label(crate::i18n::translate_args(
+						"server-access-confirm-invitations",
+						&[(
+							"change",
+							&incident_change(before.invites_until, after.invites_until),
+						)],
+					));
+					ui.label(crate::i18n::translate_args(
+						"server-access-confirm-non-friend-dms",
+						&[("change", &incident_change(before.dms_until, after.dms_until))],
+					));
+				}
+				Confirmation::Mfa { after, .. } => {
+					ui.label(crate::i18n::translate(if *after == 1 {
+						"server-access-confirm-require-mfa"
+					} else {
+						"server-access-confirm-remove-mfa"
+					}));
+				}
+				Confirmation::Transfer { recipient, .. } => {
+					if let Some(server) = state.guild(guild) {
+						ui.strong(&server.name);
+					}
+					if let Some(member) = state
+						.server_admin
+						.access
+						.recipient
+						.as_ref()
+						.filter(|member| member.user.id == *recipient)
 					{
-						*action = Some(match confirmation.clone() {
-							Confirmation::Decision { request, status } => Action::Decide {
-								request,
-								status,
-								reason: if status == Status::Rejected {
-									self.reason.trim().to_owned()
-								} else {
-									String::new()
-								},
-							},
-							Confirmation::Incident { before, after } => {
-								Action::Incident { before, after }
-							}
-							Confirmation::Mfa { before, after } => {
-								Action::MfaLevel { before, after }
-							}
-							Confirmation::Transfer { owner, recipient } => Action::Transfer {
-								before_owner: owner,
-								recipient,
-							},
-						});
+						ui.label(&member.user.name);
+						if let Some(handle) = &member.user.username {
+							ui.label(format!("@{handle}"));
+						}
 					}
-					if ui
-						.add_enabled_ui(!self.submitted, |ui| {
-							dialog::action(ui, "Cancel", dialog::Action::Neutral)
-						})
-						.inner
-						.clicked()
-					{
-						dismiss = true;
-					}
-				});
+					ui.weak(crate::i18n::translate_args(
+						"moderation-confirm-target",
+						&[("id", &recipient.to_string())],
+					));
+					dialog::hint(ui, "access-confirm-transfer-impact");
+					ui.label(crate::i18n::translate("server-access-confirm-type-name"));
+					ui.add(egui::TextEdit::singleline(&mut self.transfer_name).char_limit(100));
+				}
 			});
+			body.footer(|ui| {
+				let ready = available
+					&& !state.server_admin.needs_refresh
+					&& !self.submitted
+					&& (!matches!(confirmation, Confirmation::Decision { .. })
+						|| !state.server_admin.access.applications_changed);
+				let incident_ready = !matches!(confirmation, Confirmation::Incident { before, after }
+					if !state.server_admin_action_allowed(guild, &server_admin::Action::Access(Action::Incident { before, after })));
+				if !incident_ready {
+					design::hint(ui, "access-incident-review-again");
+				}
+				let name_matches = !matches!(confirmation, Confirmation::Transfer { .. })
+					|| state
+						.guild(guild)
+						.is_some_and(|g| g.name == self.transfer_name);
+				let destructive = matches!(
+					confirmation,
+					Confirmation::Decision {
+						status: Status::Rejected,
+						..
+					} | Confirmation::Mfa { after: 0, .. }
+						| Confirmation::Transfer { .. }
+				);
+				if ui
+					.add_enabled_ui(ready && name_matches && incident_ready, |ui| {
+						dialog::action(
+							ui,
+							"server-access-confirm",
+							if destructive {
+								dialog::Action::Danger
+							} else {
+								dialog::Action::Primary
+							},
+						)
+					})
+					.inner
+					.clicked()
+				{
+					*action = Some(match confirmation.clone() {
+						Confirmation::Decision { request, status } => Action::Decide {
+							request,
+							status,
+							reason: if status == Status::Rejected {
+								self.reason.trim().to_owned()
+							} else {
+								String::new()
+							},
+						},
+						Confirmation::Incident { before, after } => {
+							Action::Incident { before, after }
+						}
+						Confirmation::Mfa { before, after } => Action::MfaLevel { before, after },
+						Confirmation::Transfer { owner, recipient } => Action::Transfer {
+							before_owner: owner,
+							recipient,
+						},
+					});
+				}
+				if ui
+					.add_enabled_ui(!self.submitted, |ui| {
+						dialog::action(ui, "server-access-cancel", dialog::Action::Neutral)
+					})
+					.inner
+					.clicked()
+				{
+					dismiss = true;
+				}
+			});
+		});
 		if response.close || dismiss {
 			self.confirmation = None;
 			self.reason.clear();
@@ -902,16 +1070,27 @@ impl AccessUi {
 			.corner_radius(6)
 			.show(ui, |ui| {
 				ui.horizontal_wrapped(|ui| {
-					for (label, until) in [
-						("Invitations", incident.invites_until),
-						("Non-friend DMs", incident.dms_until),
+					for (key, until) in [
+						(
+							"server-access-banner-invitations-paused",
+							incident.invites_until,
+						),
+						("server-access-banner-dms-paused", incident.dms_until),
 					] {
 						if let Some(until) = until.filter(|until| *until > now) {
-							ui.label(format!("{label} paused until {}", date(Some(until))));
+							ui.label(crate::i18n::translate_args(
+								key,
+								&[("date", &date(Some(until)))],
+							));
 						}
 					}
 					if state.can_manage_guild(guild)
-						&& ui.button("Review security actions").clicked()
+						&& design::button(
+							ui,
+							"server-access-review-security-actions",
+							design::ButtonKind::Outline,
+						)
+						.clicked()
 					{
 						review = true;
 					}
@@ -1043,24 +1222,24 @@ fn channel_picker(
 	ui: &mut egui::Ui,
 	state: &State,
 	guild: Id,
-	label: &str,
+	label_key: &str,
 	selected: &mut Option<Id>,
 ) {
 	let name = selected
 		.and_then(|id| state.channel(id))
 		.map(|c| format!("#{}", c.name))
 		.unwrap_or_else(|| {
-			if selected.is_some() {
-				"Unavailable channel".into()
+			crate::i18n::translate(if selected.is_some() {
+				"server-access-unavailable-channel"
 			} else {
-				"None".into()
-			}
+				"server-access-none"
+			})
 		});
-	ui.label(label);
-	egui::ComboBox::from_id_salt(("access-channel", label))
+	ui.label(crate::i18n::translate(label_key));
+	egui::ComboBox::from_id_salt(("access-channel", label_key))
 		.selected_text(name)
 		.show_ui(ui, |ui| {
-			ui.selectable_value(selected, None, "None");
+			ui.selectable_value(selected, None, crate::i18n::translate("server-access-none"));
 			for channel in state.channels.iter().filter(|c| {
 				c.guild == Some(guild) && matches!(c.kind, 0 | 5) && state.can_view(c.id)
 			}) {
@@ -1071,27 +1250,27 @@ fn channel_picker(
 fn date(at: Option<i128>) -> String {
 	at.and_then(|at| i64::try_from(at / 1_000_000_000).ok())
 		.and_then(|at| local_time::discord_timestamp(at, b'f'))
-		.unwrap_or_else(|| "Unknown".into())
+		.unwrap_or_else(|| crate::i18n::translate("server-access-unknown"))
 }
 fn snowflake_date(id: Id) -> String {
 	date(Some(
 		i128::from((id.0 >> 22) + 1_420_070_400_000) * 1_000_000,
 	))
 }
-fn status_label(status: Status) -> &'static str {
-	match status {
-		Status::Pending => "Pending",
-		Status::Approved => "Approved",
-		Status::Rejected => "Rejected",
-	}
+fn status_label(status: Status) -> String {
+	crate::i18n::translate(match status {
+		Status::Pending => "server-access-status-pending",
+		Status::Approved => "server-access-status-approved",
+		Status::Rejected => "server-access-status-rejected",
+	})
 }
-fn duration(seconds: u32) -> &'static str {
-	match seconds {
-		900 => "15 minutes",
-		14400 => "4 hours",
-		86400 => "24 hours",
-		_ => "1 hour",
-	}
+fn duration(seconds: u32) -> String {
+	crate::i18n::translate(match seconds {
+		900 => "server-access-duration-15m",
+		14400 => "server-access-duration-4h",
+		86400 => "server-access-duration-24h",
+		_ => "server-access-duration-1h",
+	})
 }
 
 #[cfg(test)]

@@ -34,7 +34,14 @@ impl Controls {
 	) -> bool {
 		let trigger = ui
 			.push_id((channel, message), |ui| {
-				ui.add_enabled(enabled, egui::Button::new(i18n::translate("inbox-remind")))
+				ui.add_enabled_ui(enabled, |ui| {
+					design::button(
+						ui,
+						&i18n::translate("inbox-remind"),
+						design::ButtonKind::Outline,
+					)
+				})
+				.inner
 			})
 			.inner;
 		let ctx = ui.ctx();
@@ -66,7 +73,9 @@ impl Controls {
 						(86400, "inbox-in-day"),
 						(604800, "inbox-in-week"),
 					] {
-						if ui.button(i18n::translate(label)).clicked() {
+						if design::button(ui, &i18n::translate(label), design::ButtonKind::Neutral)
+							.clicked()
+						{
 							due = Some(Some(now + seconds * 1_000_000_000));
 						}
 					}
@@ -80,7 +89,7 @@ impl Controls {
 									(ui.ctx().content_rect().width() - 20.0).clamp(1.0, 180.0),
 								)
 								.char_limit(16)
-								.hint_text("YYYY-MM-DD HH:MM"),
+								.hint_text(i18n::translate("inbox-custom-reminder-hint")),
 						)
 						.labelled_by(label.id);
 					if !was_open && trigger.clicked() {
@@ -88,15 +97,26 @@ impl Controls {
 					}
 					let at = custom_reminder(&draft.custom, now);
 					if ui
-						.add_enabled(
-							at.is_some(),
-							egui::Button::new(i18n::translate("inbox-set-reminder")),
-						)
+						.add_enabled_ui(at.is_some(), |ui| {
+							design::button(
+								ui,
+								&i18n::translate("inbox-set-reminder"),
+								design::ButtonKind::Primary,
+							)
+						})
+						.inner
 						.clicked()
 					{
 						due = at.map(Some);
 					}
-					if has_due && ui.button(i18n::translate("inbox-clear-reminder")).clicked() {
+					if has_due
+						&& design::button(
+							ui,
+							&i18n::translate("inbox-clear-reminder"),
+							design::ButtonKind::Neutral,
+						)
+						.clicked()
+					{
 						due = Some(None);
 					}
 					if let Some(due_at) = due {
@@ -313,12 +333,19 @@ impl MessagingUi {
 								&rows[..rows.len().min(client_core::read_state::INBOX_PAGE_LIMIT)];
 							if !shown_rows.is_empty()
 								&& ui
-									.add_enabled(
+									.add_enabled_ui(
 										shown_rows
 											.iter()
 											.any(|channel| state.can_mark_channel_read(channel.id)),
-										egui::Button::new(i18n::translate("inbox-mark-shown-read")),
+										|ui| {
+											design::button(
+												ui,
+												&i18n::translate("inbox-mark-shown-read"),
+												design::ButtonKind::Outline,
+											)
+										},
 									)
+									.inner
 									.clicked()
 							{
 								mark_page = Some(
@@ -336,17 +363,27 @@ impl MessagingUi {
 								}
 								ui.horizontal_wrapped(|ui| {
 									ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-									if ui
-										.button(i18n::translate("inbox-open-conversation"))
-										.clicked()
+									if design::button(
+										ui,
+										&i18n::translate("inbox-open-conversation"),
+										design::ButtonKind::Outline,
+									)
+									.clicked()
 									{
 										open = Some((channel.guild, channel.id, None));
 									}
 									if ui
-										.add_enabled(
+										.add_enabled_ui(
 											state.can_mark_channel_read(channel.id),
-											egui::Button::new(i18n::translate("inbox-mark-read")),
+											|ui| {
+												design::button(
+													ui,
+													&i18n::translate("inbox-mark-read"),
+													design::ButtonKind::Neutral,
+												)
+											},
 										)
+										.inner
 										.clicked()
 									{
 										mark_read = Some(channel.id);
@@ -370,14 +407,24 @@ impl MessagingUi {
 								preview(ui, state, &mut self.inbox_controls.restricted, message);
 								ui.horizontal_wrapped(|ui| {
 									ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-									if ui.button(i18n::translate("inbox-open-message")).clicked() {
+									if design::button(
+										ui,
+										&i18n::translate("inbox-open-message"),
+										design::ButtonKind::Outline,
+									)
+									.clicked()
+									{
 										open = Some((channel.guild, channel.id, Some(message.id)));
 									}
 									if ui
-										.add_enabled(
-											!state.inbox.loading,
-											egui::Button::new(i18n::translate("inbox-dismiss")),
-										)
+										.add_enabled_ui(!state.inbox.loading, |ui| {
+											design::button(
+												ui,
+												&i18n::translate("inbox-dismiss"),
+												design::ButtonKind::Neutral,
+											)
+										})
+										.inner
 										.clicked()
 									{
 										action = Some(Action::Dismiss {
@@ -386,10 +433,14 @@ impl MessagingUi {
 										});
 									}
 									if ui
-										.add_enabled(
-											!state.inbox.loading,
-											egui::Button::new(i18n::translate("inbox-bookmark")),
-										)
+										.add_enabled_ui(!state.inbox.loading, |ui| {
+											design::button(
+												ui,
+												&i18n::translate("inbox-bookmark"),
+												design::ButtonKind::Outline,
+											)
+										})
+										.inner
 										.clicked()
 									{
 										action = Some(Action::Save {
@@ -430,9 +481,12 @@ impl MessagingUi {
 									}
 									ui.horizontal_wrapped(|ui| {
 										ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-										if ui
-											.button(i18n::translate("inbox-open-message"))
-											.clicked()
+										if design::button(
+											ui,
+											&i18n::translate("inbox-open-message"),
+											design::ButtonKind::Outline,
+										)
+										.clicked()
 										{
 											open = Some((
 												channel.guild,
@@ -441,10 +495,14 @@ impl MessagingUi {
 											));
 										}
 										if ui
-											.add_enabled(
-												!state.inbox.loading,
-												egui::Button::new(i18n::translate("inbox-unsave")),
-											)
+											.add_enabled_ui(!state.inbox.loading, |ui| {
+												design::button(
+													ui,
+													&i18n::translate("inbox-unsave"),
+													design::ButtonKind::Neutral,
+												)
+											})
+											.inner
 											.clicked()
 										{
 											action = Some(Action::Unsave {
@@ -470,10 +528,14 @@ impl MessagingUi {
 									shown += 1;
 									ui.weak(i18n::translate("inbox-message-unavailable"));
 									if ui
-										.add_enabled(
-											!state.inbox.loading,
-											egui::Button::new(i18n::translate("inbox-unsave")),
-										)
+										.add_enabled_ui(!state.inbox.loading, |ui| {
+											design::button(
+												ui,
+												&i18n::translate("inbox-unsave"),
+												design::ButtonKind::Neutral,
+											)
+										})
+										.inner
 										.clicked()
 									{
 										action = Some(Action::Unsave {
@@ -501,10 +563,14 @@ impl MessagingUi {
 						let enabled = state.can_load_mentions() && !state.inbox.loading;
 						if self.inbox_controls.tab != Tab::Unread
 							&& ui
-								.add_enabled(
-									enabled,
-									egui::Button::new(i18n::translate("inbox-refresh")),
-								)
+								.add_enabled_ui(enabled, |ui| {
+									design::button(
+										ui,
+										&i18n::translate("inbox-refresh"),
+										design::ButtonKind::Outline,
+									)
+								})
+								.inner
 								.clicked()
 						{
 							if self.inbox_controls.tab == Tab::Saved {
@@ -515,10 +581,14 @@ impl MessagingUi {
 						}
 						if self.inbox_controls.tab == Tab::Mentions
 							&& ui
-								.add_enabled(
-									enabled && state.inbox.next.is_some(),
-									egui::Button::new(i18n::translate("inbox-older")),
-								)
+								.add_enabled_ui(enabled && state.inbox.next.is_some(), |ui| {
+									design::button(
+										ui,
+										&i18n::translate("inbox-older"),
+										design::ButtonKind::Neutral,
+									)
+								})
+								.inner
 								.clicked()
 						{
 							load = Some(state.inbox.next);

@@ -51,26 +51,41 @@ impl MessagingUi {
 		state: &mut State,
 		commands: &mut Vec<Command>,
 	) {
-		ui.collapsing("Owned profile cosmetics", |ui| {
+		ui.collapsing(crate::i18n::translate("owned-cosmetics-heading"), |ui| {
 			let nav = &mut self.settings.owned_cosmetics;
 			nav.sync_scope(state);
-			design::hint(ui, "Equip items Discord confirms you own. Expired items and subscription items without the required subscription cannot be equipped.");
+			design::hint(ui, &crate::i18n::translate("owned-cosmetics-hint"));
 			let mut guild = nav.guild;
-			ui.add_enabled_ui(!state.owned_cosmetics.pending && state.owned_cosmetics.draft.is_none(), |ui| {
-				let label = ui.label(design::eyebrow(ui, "Apply to", design::palette(ui).muted));
-				egui::ComboBox::from_id_salt("owned-cosmetics-scope")
-					.width(ui.available_width().min(340.0))
-					.selected_text(guild.and_then(|guild| state.guild(guild)).map_or("User Profile", |guild| guild.name.as_str()))
-					.show_ui(ui, |ui| {
-						ui.selectable_value(&mut guild, None, "User Profile");
-						for server in &state.guilds {
-							if state.can_edit_server_profile(server.id) {
-								ui.selectable_value(&mut guild, Some(server.id), &server.name);
+			ui.add_enabled_ui(
+				!state.owned_cosmetics.pending && state.owned_cosmetics.draft.is_none(),
+				|ui| {
+					let label = ui.label(design::eyebrow(
+						ui,
+						crate::i18n::translate("owned-cosmetics-apply-to"),
+						design::palette(ui).muted,
+					));
+					egui::ComboBox::from_id_salt("owned-cosmetics-scope")
+						.width(ui.available_width().min(340.0))
+						.selected_text(guild.and_then(|guild| state.guild(guild)).map_or_else(
+							|| crate::i18n::translate("owned-cosmetics-scope-user-profile"),
+							|guild| guild.name.clone(),
+						))
+						.show_ui(ui, |ui| {
+							ui.selectable_value(
+								&mut guild,
+								None,
+								crate::i18n::translate("owned-cosmetics-scope-user-profile"),
+							);
+							for server in &state.guilds {
+								if state.can_edit_server_profile(server.id) {
+									ui.selectable_value(&mut guild, Some(server.id), &server.name);
+								}
 							}
-						}
-					})
-					.response.labelled_by(label.id);
-			});
+						})
+						.response
+						.labelled_by(label.id);
+				},
+			);
 			if guild != nav.guild {
 				state.close_owned_cosmetics();
 				nav.select_scope(guild);
@@ -82,81 +97,215 @@ impl MessagingUi {
 			if state.owned_cosmetics.pending {
 				ui.horizontal(|ui| {
 					ui.add(crate::design::Busy::new().size(14.0));
-					ui.label(if state.owned_cosmetics.saving { "Applying cosmetic…" } else { "Loading owned cosmetics…" });
+					ui.label(crate::i18n::translate(if state.owned_cosmetics.saving {
+						"owned-cosmetics-applying"
+					} else {
+						"owned-cosmetics-loading"
+					}));
 				});
 			}
 			if let Some(error) = state.owned_cosmetics.error {
 				design::notice(ui, design::Level::Error, error);
 			}
-			if !state.owned_cosmetics.pending && design::text_action(ui, "Reload owned cosmetics").clicked() {
+			if !state.owned_cosmetics.pending
+				&& design::text_action(ui, &crate::i18n::translate("owned-cosmetics-reload"))
+					.clicked()
+			{
 				commands.extend(state.load_owned_cosmetics(nav.guild));
 			}
 			if !nav.matches(state) {
 				return;
 			}
-			if let Some(draft) = state.owned_cosmetics.draft.filter(|_| !state.owned_cosmetics.pending) {
-				design::notice(ui, design::Level::Warning, "Your previous equip is kept as an unsaved change. Reload to check what Discord applied before trying again.");
+			if let Some(draft) = state
+				.owned_cosmetics
+				.draft
+				.filter(|_| !state.owned_cosmetics.pending)
+			{
+				design::notice(
+					ui,
+					design::Level::Warning,
+					&crate::i18n::translate("owned-cosmetics-unsaved-draft-warning"),
+				);
 				ui.horizontal_wrapped(|ui| {
-					if ui.add_enabled(state.can_equip_owned_cosmetic(draft), egui::Button::new("Apply saved change")).clicked() {
+					if ui
+						.add_enabled_ui(state.can_equip_owned_cosmetic(draft), |ui| {
+							design::button(
+								ui,
+								&crate::i18n::translate("owned-cosmetics-apply-saved-change"),
+								design::ButtonKind::Primary,
+							)
+						})
+						.inner
+						.clicked()
+					{
 						commands.extend(state.equip_owned_cosmetic(draft));
 					}
-					if design::text_action(ui, "Discard saved change").clicked() {
+					if design::text_action(
+						ui,
+						&crate::i18n::translate("owned-cosmetics-discard-saved-change"),
+					)
+					.clicked()
+					{
 						state.discard_owned_cosmetic_draft();
 					}
 				});
 			}
-			let Some(snapshot) = &state.owned_cosmetics.data else { return; };
+			let Some(snapshot) = &state.owned_cosmetics.data else {
+				return;
+			};
 			let equipped = KINDS.map(|kind| snapshot.current.equipped(kind));
-			if nav.synced != Some(state.owned_cosmetics.request) && !state.owned_cosmetics.pending && state.owned_cosmetics.error.is_none() {
+			if nav.synced != Some(state.owned_cosmetics.request)
+				&& !state.owned_cosmetics.pending
+				&& state.owned_cosmetics.error.is_none()
+			{
 				nav.selection = equipped;
 				nav.synced = Some(state.owned_cosmetics.request);
 			}
-			if snapshot.inventory.unsupported { design::hint(ui, "Some owned product types are unsupported and are left unchanged."); }
-			if snapshot.inventory.items.is_empty() { design::hint(ui, "Discord returned no supported owned cosmetics for this account."); }
-			let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |duration| duration.as_secs());
+			if snapshot.inventory.unsupported {
+				design::hint(
+					ui,
+					&crate::i18n::translate("owned-cosmetics-unsupported-hint"),
+				);
+			}
+			if snapshot.inventory.items.is_empty() {
+				design::hint(ui, &crate::i18n::translate("owned-cosmetics-empty-hint"));
+			}
+			let now = std::time::SystemTime::now()
+				.duration_since(std::time::UNIX_EPOCH)
+				.map_or(0, |duration| duration.as_secs());
 			let mut apply = None;
-			ui.add_enabled_ui(!state.owned_cosmetics.pending && !state.owned_cosmetics.reload_required && state.owned_cosmetics.draft.is_none(), |ui| {
-				if nav.selection != equipped && design::text_action(ui, "owned-cosmetics-reset-selection").clicked() {
-					nav.selection = equipped;
-				}
-				for (index, kind) in KINDS.into_iter().enumerate() {
-					let equipped = equipped[index];
-					ui.label(design::eyebrow(ui, kind.label(), design::palette(ui).muted));
-					egui::ComboBox::from_id_salt(("owned-cosmetic-kind", kind.wire()))
-						.width(ui.available_width().min(340.0))
-						.selected_text(nav.selection[index].map_or_else(|| "None / use account default".into(), |sku| {
-							snapshot.inventory.find(kind, sku).map_or_else(|| format!("Equipped item {sku}"), |item| item.name.clone())
-						}))
-						.show_ui(ui, |ui| {
-							ui.selectable_value(&mut nav.selection[index], None, "None / use account default");
-							if let Some(sku) = equipped.filter(|sku| snapshot.inventory.find(kind, *sku).is_none()) {
-								ui.selectable_value(&mut nav.selection[index], Some(sku), format!("Keep equipped item {sku}"));
-							}
-							for item in snapshot.inventory.items.iter().filter(|item| item.kind == kind) {
-								let allowed = Change { kind, sku: Some(item.sku) }.allowed(snapshot, state.premium_type == 2, now);
-								let label = if item.expires_at.is_some_and(|expiry| expiry <= now) {
-									format!("{} (expired)", item.name)
-								} else if !allowed {
-									format!("{} (subscription required)", item.name)
-								} else {
-									item.name.clone()
-								};
-								ui.add_enabled_ui(allowed, |ui| { ui.selectable_value(&mut nav.selection[index], Some(item.sku), label); });
-							}
-						});
-					if nav.selection[index] != equipped {
-						let change = Change { kind, sku: nav.selection[index] };
-						let label = if change.sku.is_some() { "Equip" } else { "Remove / use account default" };
-						if ui.add_enabled(state.can_equip_owned_cosmetic(change), egui::Button::new(label)).clicked() {
-							apply = Some(change);
-						}
+			ui.add_enabled_ui(
+				!state.owned_cosmetics.pending
+					&& !state.owned_cosmetics.reload_required
+					&& state.owned_cosmetics.draft.is_none(),
+				|ui| {
+					if nav.selection != equipped
+						&& design::text_action(
+							ui,
+							&crate::i18n::translate("owned-cosmetics-reset-selection"),
+						)
+						.clicked()
+					{
+						nav.selection = equipped;
 					}
-					ui.add_space(8.0);
-				}
-			});
-			if let Some(change) = apply { commands.extend(state.equip_owned_cosmetic(change)); }
+					for (index, kind) in KINDS.into_iter().enumerate() {
+						let equipped = equipped[index];
+						ui.label(design::eyebrow(
+							ui,
+							cosmetic_kind_label(kind),
+							design::palette(ui).muted,
+						));
+						egui::ComboBox::from_id_salt(("owned-cosmetic-kind", kind.wire()))
+							.width(ui.available_width().min(340.0))
+							.selected_text(nav.selection[index].map_or_else(
+								|| crate::i18n::translate("owned-cosmetics-none-default"),
+								|sku| {
+									snapshot.inventory.find(kind, sku).map_or_else(
+										|| {
+											crate::i18n::translate_args(
+												"owned-cosmetics-equipped-item",
+												&[("sku", &sku.to_string())],
+											)
+										},
+										|item| item.name.clone(),
+									)
+								},
+							))
+							.show_ui(ui, |ui| {
+								ui.selectable_value(
+									&mut nav.selection[index],
+									None,
+									crate::i18n::translate("owned-cosmetics-none-default"),
+								);
+								if let Some(sku) = equipped
+									.filter(|sku| snapshot.inventory.find(kind, *sku).is_none())
+								{
+									ui.selectable_value(
+										&mut nav.selection[index],
+										Some(sku),
+										crate::i18n::translate_args(
+											"owned-cosmetics-keep-equipped-item",
+											&[("sku", &sku.to_string())],
+										),
+									);
+								}
+								for item in snapshot
+									.inventory
+									.items
+									.iter()
+									.filter(|item| item.kind == kind)
+								{
+									let allowed = Change {
+										kind,
+										sku: Some(item.sku),
+									}
+									.allowed(snapshot, state.premium_type == 2, now);
+									let label =
+										if item.expires_at.is_some_and(|expiry| expiry <= now) {
+											crate::i18n::translate_args(
+												"owned-cosmetics-item-expired",
+												&[("name", &item.name)],
+											)
+										} else if !allowed {
+											crate::i18n::translate_args(
+												"owned-cosmetics-item-subscription-required",
+												&[("name", &item.name)],
+											)
+										} else {
+											item.name.clone()
+										};
+									ui.add_enabled_ui(allowed, |ui| {
+										ui.selectable_value(
+											&mut nav.selection[index],
+											Some(item.sku),
+											label,
+										);
+									});
+								}
+							});
+						if nav.selection[index] != equipped {
+							let change = Change {
+								kind,
+								sku: nav.selection[index],
+							};
+							let label = crate::i18n::translate(if change.sku.is_some() {
+								"owned-cosmetics-equip"
+							} else {
+								"owned-cosmetics-remove-default"
+							});
+							let button_kind = if change.sku.is_some() {
+								design::ButtonKind::Primary
+							} else {
+								design::ButtonKind::Outline
+							};
+							if ui
+								.add_enabled_ui(state.can_equip_owned_cosmetic(change), |ui| {
+									design::button(ui, &label, button_kind)
+								})
+								.inner
+								.clicked()
+							{
+								apply = Some(change);
+							}
+						}
+						ui.add_space(8.0);
+					}
+				},
+			);
+			if let Some(change) = apply {
+				commands.extend(state.equip_owned_cosmetic(change));
+			}
 		});
 	}
+}
+
+fn cosmetic_kind_label(kind: Kind) -> String {
+	crate::i18n::translate(match kind {
+		Kind::Decoration => "owned-cosmetics-kind-decoration",
+		Kind::Effect => "owned-cosmetics-kind-effect",
+		Kind::Nameplate => "owned-cosmetics-kind-nameplate",
+		Kind::Frame => "owned-cosmetics-kind-frame",
+	})
 }
 
 #[cfg(test)]

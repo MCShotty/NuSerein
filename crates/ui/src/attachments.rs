@@ -358,7 +358,7 @@ fn file_card(
 			// A missing source changes the contents, not the chat/search card surface.
 			// Keep the display name but do not invent a size or offer a transfer.
 			if !has_source {
-				ui.add(egui::Label::new(attachment.filename.as_str()).truncate());
+				design::truncated_label(ui, attachment.filename.as_str());
 				ui.label(crate::i18n::translate("attachments-media-unavailable"));
 				return;
 			}
@@ -965,12 +965,18 @@ fn quality_pill(ui: &egui::Ui, stage: Rect, quality: Quality) {
 			egui::pos2(pill.right() - size.y / 2.0, pill.bottom() - 1.0),
 		);
 		let sweep = track.width() * 0.3;
-		let phase = (ui.input(|input| input.time) % 1.2 / 1.2) as f32;
-		let left = track.left() - sweep + (track.width() + sweep) * phase;
-		let bar = Rect::from_min_max(
-			egui::pos2(left.max(track.left()), track.top()),
-			egui::pos2((left + sweep).min(track.right()), track.bottom()),
-		);
+		let animate = ui.style().animation_time > 0.0;
+		let bar = if animate {
+			let phase = (ui.input(|input| input.time) % 1.2 / 1.2) as f32;
+			let left = track.left() - sweep + (track.width() + sweep) * phase;
+			Rect::from_min_max(
+				egui::pos2(left.max(track.left()), track.top()),
+				egui::pos2((left + sweep).min(track.right()), track.bottom()),
+			)
+		} else {
+			Rect::from_center_size(track.center(), egui::vec2(sweep, track.height()))
+				.intersect(track)
+		};
 		if bar.is_positive() {
 			painter.rect_filled(
 				bar,
@@ -978,8 +984,10 @@ fn quality_pill(ui: &egui::Ui, stage: Rect, quality: Quality) {
 				Color32::from_white_alpha(160).gamma_multiply(opacity),
 			);
 		}
-		ui.ctx()
-			.request_repaint_after(std::time::Duration::from_millis(33));
+		if animate {
+			ui.ctx()
+				.request_repaint_after(std::time::Duration::from_millis(33));
+		}
 	}
 }
 
@@ -1039,6 +1047,13 @@ pub fn viewer(
 			ui.visuals_mut().override_text_color = Some(Color32::WHITE);
 			// Everything not covered by a later control is "away": clicking it closes the viewer.
 			let (full, backdrop) = ui.allocate_exact_size(size, Sense::click());
+			backdrop.widget_info(|| {
+				egui::WidgetInfo::labeled(
+					egui::Role::Button,
+					true,
+					crate::i18n::translate("attachments-close-preview"),
+				)
+			});
 			const TOP: f32 = 56.0;
 			let bottom = if count > 1 { 116.0 } else { 60.0 };
 			let side = if count > 1 { 84.0 } else { 24.0 };
@@ -1101,6 +1116,16 @@ pub fn viewer(
 					} else {
 						egui::CursorIcon::ZoomIn
 					});
+				response.widget_info(|| {
+					egui::WidgetInfo::labeled(
+						egui::Role::Button,
+						true,
+						attachment
+							.description
+							.as_deref()
+							.unwrap_or(&attachment.filename),
+					)
+				});
 				// Zoomed in, the description tooltip would cover the detail being inspected.
 				if zoom <= 1.0 {
 					response = response
@@ -1248,13 +1273,11 @@ pub fn viewer(
 				caption_ui = caption_ui.invisible();
 			}
 			ui.scope_builder(caption_ui, |ui| {
+				ui.style_mut().interaction.selectable_labels = false;
 				ui.spacing_mut().item_spacing.x = 10.0;
-				ui.add(
-					egui::Label::new(
-						design::semibold(ui, &attachment.filename, 14.0).color(Color32::WHITE),
-					)
-					.truncate()
-					.selectable(false),
+				design::truncated_label(
+					ui,
+					design::semibold(ui, &attachment.filename, 14.0).color(Color32::WHITE),
 				);
 				let mut meta = format_size(attachment.size);
 				if let Some([width, height]) = images.media_dimensions(&attachment.media) {
@@ -1268,52 +1291,52 @@ pub fn viewer(
 					)
 					.selectable(false),
 				);
-				if let Some(target) = attachment.media.url.as_deref().and_then(external_url)
-					&& ui
+				if let Some(target) = attachment.media.url.as_deref().and_then(external_url) {
+					let label = crate::i18n::translate("attachments-viewer-open-in-browser");
+					let response = ui
 						.add(
 							egui::Label::new(
-								design::medium(
-									ui,
-									crate::i18n::translate("attachments-viewer-open-in-browser"),
-									13.0,
-								)
-								.color(Color32::from_rgb(0, 168, 252)),
+								design::medium(ui, &label, 13.0)
+									.color(Color32::from_rgb(0, 168, 252)),
 							)
 							.sense(Sense::click())
 							.selectable(false),
 						)
-						.on_hover_cursor(egui::CursorIcon::PointingHand)
-						.clicked()
-				{
-					*opening = Some(target);
+						.on_hover_cursor(egui::CursorIcon::PointingHand);
+					response.widget_info(|| {
+						egui::WidgetInfo::labeled(egui::Role::Button, true, &label)
+					});
+					design::focus_outline(ui, &response, 4);
+					if response.clicked() {
+						*opening = Some(target);
+					}
 				}
 				if download.active || !download.status.is_empty() {
-					ui.add(
-						egui::Label::new(
-							RichText::new(&download.status)
-								.size(13.0)
-								.color(Color32::from_gray(170)),
-						)
-						.truncate()
-						.selectable(false),
+					design::truncated_label(
+						ui,
+						RichText::new(&download.status)
+							.size(13.0)
+							.color(Color32::from_gray(170)),
 					);
-					if download.active
-						&& ui
+					if download.active {
+						let label = crate::i18n::translate("attachments-viewer-cancel");
+						let response = ui
 							.add(
 								egui::Label::new(
-									design::medium(
-										ui,
-										crate::i18n::translate("attachments-viewer-cancel"),
-										13.0,
-									)
-									.color(Color32::from_rgb(0, 168, 252)),
+									design::medium(ui, &label, 13.0)
+										.color(Color32::from_rgb(0, 168, 252)),
 								)
 								.sense(Sense::click())
 								.selectable(false),
 							)
-							.clicked()
-					{
-						download.cancel_requested = true;
+							.on_hover_cursor(egui::CursorIcon::PointingHand);
+						response.widget_info(|| {
+							egui::WidgetInfo::labeled(egui::Role::Button, true, &label)
+						});
+						design::focus_outline(ui, &response, 4);
+						if response.clicked() {
+							download.cancel_requested = true;
+						}
 					}
 				}
 			});
@@ -1344,9 +1367,20 @@ pub fn viewer(
 									)
 									.response
 									.interact(Sense::click())
+									.on_hover_cursor(egui::CursorIcon::PointingHand)
 									.on_hover_text(&thumb.filename);
+								response.widget_info(|| {
+									egui::WidgetInfo::labeled(
+										egui::Role::Button,
+										true,
+										crate::i18n::translate_args(
+											"attachments-viewer-view-image",
+											&[("name", &thumb.filename)],
+										),
+									)
+								});
 								let rect = response.rect;
-								if thumb.id == current {
+								if thumb.id == current || response.has_focus() {
 									ui.painter().rect_stroke(
 										rect.expand(2.0),
 										10,
@@ -1615,6 +1649,50 @@ mod tests {
 		assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
 			egui::Shape::Circle(circle) if circle.stroke.width == 1.5 && circle.stroke.color == Color32::WHITE)));
 		output.drop_without_applying_deltas();
+	}
+
+	#[test]
+	fn viewer_quality_pill_is_static_under_reduced_motion() {
+		crate::i18n::set_current(crate::i18n::Language::English);
+		let ctx = egui::Context::default();
+		design::set_reduced_motion(&ctx, true);
+		let stage = Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(240.0, 120.0));
+		let frame = |time| {
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(320.0, 200.0),
+					)),
+					time: Some(time),
+					focused: true,
+					..Default::default()
+				},
+				|ui| quality_pill(ui, stage, Quality::Upgrading),
+			);
+			let rects: Vec<_> = output
+				.shapes
+				.iter()
+				.filter_map(|shape| match &shape.shape {
+					egui::Shape::Rect(rect) => Some(rect.rect),
+					_ => None,
+				})
+				.collect();
+			let repaint = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+			output.drop_without_applying_deltas();
+			(rects, repaint)
+		};
+		// Warm up egui's two initial layout frames before measuring idle repaint delay.
+		let _ = frame(0.0);
+		let _ = frame(0.1);
+		let (a, repaint_a) = frame(0.3);
+		let (b, repaint_b) = frame(0.9);
+		assert_eq!(a, b, "reduced-motion loading indicator must stay static");
+		assert!(
+			repaint_a > std::time::Duration::from_millis(100)
+				&& repaint_b > std::time::Duration::from_millis(100),
+			"reduced-motion loading indicator must not schedule 33 ms repaints: {repaint_a:?}, {repaint_b:?}"
+		);
 	}
 
 	#[test]

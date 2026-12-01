@@ -513,7 +513,16 @@ fn thread_card(
 ) -> egui::Response {
 	let width = ui.available_width().min(520.0);
 	let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 56.0), egui::Sense::click());
+	let activity_text = thread_activity(thread);
+	response.widget_info(|| {
+		egui::WidgetInfo::labeled(
+			egui::Role::Button,
+			true,
+			format!("{}, {activity_text}", thread.name),
+		)
+	});
 	let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+	let mut activity_elided = false;
 	if ui.is_rect_visible(rect) {
 		let hovered = response.hovered() || response.has_focus();
 		let painter = ui.painter();
@@ -524,6 +533,7 @@ fn thread_card(
 			egui::Stroke::new(1.0, colors.border),
 			egui::StrokeKind::Inside,
 		);
+		crate::design::focus_outline(ui, &response, 8);
 		let icon = egui::Rect::from_center_size(
 			egui::pos2(rect.left() + 26.0, rect.center().y),
 			egui::Vec2::splat(20.0),
@@ -561,27 +571,27 @@ fn thread_card(
 			name,
 			colors.text_strong,
 		);
-		let activity = egui::WidgetText::from(
-			RichText::new(thread_activity(thread))
-				.size(12.5)
-				.color(colors.muted),
-		)
-		.into_galley(
-			ui,
-			Some(egui::TextWrapMode::Truncate),
-			name_width,
-			egui::FontSelection::Default,
-		);
+		let activity =
+			egui::WidgetText::from(RichText::new(&activity_text).size(12.5).color(colors.muted))
+				.into_galley(
+					ui,
+					Some(egui::TextWrapMode::Truncate),
+					name_width,
+					egui::FontSelection::Default,
+				);
+		activity_elided = activity.elided;
 		painter.galley(
 			egui::pos2(text_left, rect.top() + 30.0),
 			activity,
 			colors.muted,
 		);
 	}
-	response.on_hover_text(crate::i18n::translate_args(
-		"timeline-open-thread",
-		&[("thread", &thread.name)],
-	))
+	let tip = crate::i18n::translate_args("timeline-open-thread", &[("thread", &thread.name)]);
+	if activity_elided {
+		response.on_hover_text(format!("{tip}\n{activity_text}"))
+	} else {
+		response.on_hover_text(tip)
+	}
 }
 /// The message a thread hangs off, shown above its replies like Discord's thread view.
 fn starter_row(
@@ -849,6 +859,8 @@ fn dm_intro(
 				.sense(egui::Sense::click())
 				.selectable(false),
 			);
+			heading.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
+			crate::design::focus_outline(ui, &heading, 4);
 			profile.person_click(ui, &heading, None, user);
 			// The username is shown only when known and when it adds to the heading.
 			if let Some(username) = intro_username(state, user, &name) {
@@ -1227,20 +1239,25 @@ fn copy_action_button(
 	if response.hovered() || response.has_focus() {
 		ui.painter().rect_filled(rect, 6, colors.hover);
 	}
+	crate::design::focus_outline(ui, &response, 6);
 	let label = crate::i18n::translate(if age.is_some() {
 		"updates-update-settings-copied"
 	} else {
 		label
 	});
 	let (icon, scale, color) = if let Some(age) = age {
-		let t = (age as f32 / 0.2).clamp(0.0, 1.0);
-		let scale =
-			0.65 + 0.35 * (1.0 - (1.0 - t).powi(3)) + 0.12 * (std::f32::consts::PI * t).sin();
-		if age < 0.2 {
+		let animate = ui.style().animation_time > 0.0;
+		let scale = if animate {
+			let t = (age as f32 / 0.2).clamp(0.0, 1.0);
+			0.65 + 0.35 * (1.0 - (1.0 - t).powi(3)) + 0.12 * (std::f32::consts::PI * t).sin()
+		} else {
+			1.0
+		};
+		if animate && age < 0.2 {
 			ui.ctx().request_repaint();
 		} else {
 			ui.ctx()
-				.request_repaint_after(std::time::Duration::from_secs_f64(1.5 - age));
+				.request_repaint_after(std::time::Duration::from_secs_f64((1.5 - age).max(0.0)));
 		}
 		(crate::icons::Icon::Check, scale, colors.positive)
 	} else {
@@ -1989,23 +2006,17 @@ fn unread_banner(
 					jump_unread = true;
 				}
 				ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-					ui.add(
-						egui::Label::new(
-							crate::design::medium(
-								ui,
-								summary.map_or_else(
-									|| {
-										crate::i18n::translate(
-											"timeline-unread-banner-unread-messages",
-										)
-									},
-									str::to_owned,
-								),
-								13.0,
-							)
-							.color(text),
+					crate::design::truncated_label(
+						ui,
+						crate::design::medium(
+							ui,
+							summary.map_or_else(
+								|| crate::i18n::translate("timeline-unread-banner-unread-messages"),
+								str::to_owned,
+							),
+							13.0,
 						)
-						.truncate(),
+						.color(text),
 					);
 				});
 			});
@@ -2046,13 +2057,18 @@ fn show_system(
 				let Some(user) = &segment.user else {
 					// The thread name in a "started a thread" row opens the thread itself.
 					if let Some((Some(id), _)) = thread {
+						let open_label = crate::i18n::translate_args(
+							"timeline-open-thread",
+							&[("thread", &segment.text)],
+						);
 						let response = ui
 							.add(egui::Label::new(text).sense(egui::Sense::click()))
 							.on_hover_cursor(egui::CursorIcon::PointingHand)
-							.on_hover_text(crate::i18n::translate_args(
-								"timeline-open-thread",
-								&[("thread", &segment.text)],
-							));
+							.on_hover_text(&open_label);
+						response.widget_info(|| {
+							egui::WidgetInfo::labeled(egui::Role::Button, true, &open_label)
+						});
+						crate::design::focus_outline(ui, &response, 4);
 						surface.keep(&response);
 						if response.clicked() {
 							*open_thread = Some(id);
@@ -2069,6 +2085,10 @@ fn show_system(
 				let response = ui
 					.add(egui::Label::new(text).sense(egui::Sense::click()))
 					.on_hover_cursor(egui::CursorIcon::PointingHand);
+				response.widget_info(|| {
+					egui::WidgetInfo::labeled(egui::Role::Button, true, &segment.text)
+				});
+				crate::design::focus_outline(ui, &response, 4);
 				surface.keep(&response);
 				crate::user_menu::show(&response, state, user, profile, user_action);
 				profile.person_click(ui, &response, None, user);
@@ -2083,6 +2103,8 @@ fn show_system(
 				.layout_in_ui(ui);
 				surface.run(ui, &response, pos, galley, Vec::new());
 				ui.add_space(4.0);
+				let threads_tip =
+					crate::i18n::translate("timeline-show-system-open-this-channels-threads");
 				let all = ui
 					.add(
 						egui::Label::new(
@@ -2096,9 +2118,11 @@ fn show_system(
 						.sense(egui::Sense::click()),
 					)
 					.on_hover_cursor(egui::CursorIcon::PointingHand)
-					.on_hover_text(crate::i18n::translate(
-						"timeline-show-system-open-this-channels-threads",
-					));
+					.on_hover_text(&threads_tip);
+				all.widget_info(|| {
+					egui::WidgetInfo::labeled(egui::Role::Button, true, &threads_tip)
+				});
+				crate::design::focus_outline(ui, &all, 4);
 				surface.keep(&all);
 				if all.clicked() {
 					*open_all = Some(parent);
@@ -10934,6 +10958,148 @@ mod tests {
 				"opening onto loaded history walked the tail {arrived:?}, settled at {settled}"
 			);
 		}
+	}
+
+	#[test]
+	fn thread_card_exposes_accessible_button_label_and_focus_outline() {
+		crate::i18n::set_current(crate::i18n::Language::English);
+		let ctx = egui::Context::default();
+		ctx.enable_accesskit();
+		crate::icons::install(&ctx);
+		let thread = model::Channel {
+			icon: None,
+			last_message: None,
+			id: Id(77),
+			guild: Some(Id(10)),
+			parent_id: None,
+			position: 0,
+			name: "Design review thread".into(),
+			kind: 11,
+			recipients: Vec::new(),
+			member_list_id: None,
+			message_count: Some(4),
+			tags: None,
+		};
+		let mut card_id = None;
+		let input = || egui::RawInput {
+			screen_rect: Some(egui::Rect::from_min_size(
+				egui::Pos2::ZERO,
+				egui::vec2(420.0, 160.0),
+			)),
+			focused: true,
+			..Default::default()
+		};
+		ctx.run_ui(input(), |ui| {
+			let colors = crate::design::palette(ui);
+			card_id = Some(thread_card(ui, &thread, &colors).id);
+		})
+		.drop_without_applying_deltas();
+		ctx.memory_mut(|memory| memory.request_focus(card_id.unwrap()));
+		let output = ctx.run_ui(input(), |ui| {
+			let colors = crate::design::palette(ui);
+			let response = thread_card(ui, &thread, &colors);
+			assert!(response.has_focus());
+		});
+		let update = output.platform_output.accesskit_update.as_ref().unwrap();
+		assert!(update.nodes.iter().any(|(_, node)| {
+			node.role() == egui::Role::Button
+				&& node.label().is_some_and(|label| {
+					label.contains("Design review thread") && label.contains('4')
+				})
+		}));
+		let link_color = crate::design::palette_for(&ctx).link;
+		assert!(output.shapes.iter().any(|shape| matches!(
+			&shape.shape,
+			egui::Shape::Rect(rect) if rect.stroke.width == 2.0 && rect.stroke.color == link_color
+		)));
+		output.drop_without_applying_deltas();
+	}
+
+	#[test]
+	fn copy_action_button_is_static_under_reduced_motion() {
+		crate::i18n::set_current(crate::i18n::Language::English);
+		let ctx = egui::Context::default();
+		crate::design::apply(&ctx);
+		crate::icons::install(&ctx);
+		crate::design::set_reduced_motion(&ctx, true);
+		let key = egui::Id::unique("reduced-motion-copy");
+		let mut feedback = None;
+		let mut frame = |time, events| {
+			let mut button_rect = egui::Rect::NOTHING;
+			let output = ctx.run_ui(
+				egui::RawInput {
+					time: Some(time),
+					events,
+					focused: true,
+					..Default::default()
+				},
+				|ui| {
+					let response = copy_action_button(
+						ui,
+						crate::icons::Icon::Copy,
+						"message-menu-copy",
+						key,
+						&mut feedback,
+						|| "Synthetic copied text".into(),
+					);
+					button_rect = response.rect;
+				},
+			);
+			let width = output
+				.shapes
+				.iter()
+				.find_map(|shape| match &shape.shape {
+					egui::Shape::Mesh(mesh) => Some(mesh.calc_bounds().width()),
+					_ => None,
+				})
+				.expect("copy check icon");
+			let repaint = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+			output.drop_without_applying_deltas();
+			(button_rect, width, repaint)
+		};
+		let (button_rect, _, _) = frame(0.0, vec![]);
+		let point = button_rect.center();
+		let _ = frame(
+			0.1,
+			vec![
+				egui::Event::PointerMoved(point),
+				egui::Event::PointerButton {
+					pos: point,
+					button: egui::PointerButton::Primary,
+					pressed: true,
+					modifiers: egui::Modifiers::NONE,
+				},
+			],
+		);
+		let (_, copied_width, _) = frame(
+			0.2,
+			vec![egui::Event::PointerButton {
+				pos: point,
+				button: egui::PointerButton::Primary,
+				pressed: false,
+				modifiers: egui::Modifiers::NONE,
+			}],
+		);
+		let _ = frame(
+			0.22,
+			vec![egui::Event::PointerMoved(egui::pos2(200.0, 200.0))],
+		);
+		let _ = frame(0.24, vec![]);
+		let (_, _, repaint) = frame(0.25, vec![]);
+		let causes = ctx.repaint_causes();
+		let (_, settled_width, _) = frame(0.5, vec![]);
+		assert!(
+			feedback.is_some(),
+			"clicking copy_action_button must record copy feedback"
+		);
+		assert!(
+			(copied_width - settled_width).abs() < 0.01,
+			"reduced-motion checkmark must start at final scale: {copied_width} vs {settled_width}"
+		);
+		assert!(
+			repaint > std::time::Duration::from_millis(500),
+			"reduced-motion checkmark must not request per-frame animation repaints: {repaint:?} causes={causes:?}"
+		);
 	}
 }
 

@@ -117,23 +117,19 @@ impl TimelineView {
 						reference_spine(ui, &colors);
 						let avatar = avatars.show(ui, &interaction.user, 16.0, state.demo);
 						surface.keep(&avatar);
-						let name = ui.add(
-							egui::Label::new(
-								RichText::new(&interaction.user.name)
-									.size(13.0)
-									.family(crate::design::semibold_family(ui.ctx()))
-									.color(colors.text),
-							)
-							.truncate(),
+						let name = crate::design::truncated_label(
+							ui,
+							RichText::new(&interaction.user.name)
+								.size(13.0)
+								.family(crate::design::semibold_family(ui.ctx()))
+								.color(colors.text),
 						);
 						surface.keep(&name);
-						let used = ui.add(
-							egui::Label::new(
-								RichText::new(crate::i18n::translate("timeline-command-used"))
-									.size(13.0)
-									.color(colors.muted),
-							)
-							.truncate(),
+						let used = crate::design::truncated_label(
+							ui,
+							RichText::new(crate::i18n::translate("timeline-command-used"))
+								.size(13.0)
+								.color(colors.muted),
 						);
 						surface.keep(&used);
 						let label = if interaction.command.is_empty() {
@@ -146,14 +142,12 @@ impl TimelineView {
 							.corner_radius(3)
 							.inner_margin(egui::Margin::symmetric(4, 0))
 							.show(ui, |ui| {
-								ui.add(
-									egui::Label::new(
-										RichText::new(label)
-											.size(13.0)
-											.family(crate::design::semibold_family(ui.ctx()))
-											.color(colors.mention_text),
-									)
-									.truncate(),
+								crate::design::truncated_label(
+									ui,
+									RichText::new(label)
+										.size(13.0)
+										.family(crate::design::semibold_family(ui.ctx()))
+										.color(colors.mention_text),
 								)
 							})
 							.inner;
@@ -172,16 +166,14 @@ impl TimelineView {
 							|| state.reply_preview_status(reply)
 								== client_core::reply_previews::Status::Deleted
 						{
-							let deleted = ui.add(
-								egui::Label::new(
-									RichText::new(crate::i18n::translate(
-										"timeline-show-with-scroll-message-deleted",
-									))
-									.size(13.0)
-									.italics()
-									.color(colors.muted),
-								)
-								.truncate(),
+							let deleted = crate::design::truncated_label(
+								ui,
+								RichText::new(crate::i18n::translate(
+									"timeline-show-with-scroll-message-deleted",
+								))
+								.size(13.0)
+								.italics()
+								.color(colors.muted),
 							);
 							surface.keep(&deleted);
 						} else if let Some(restriction) = state
@@ -355,14 +347,34 @@ impl TimelineView {
 										avatars,
 										state.demo,
 									);
+									let elided = preview_galley.elided;
+									crate::design::focus_outline(ui, &reply_preview, 4);
 									let reply_preview = reply_preview
 										.on_hover_cursor(egui::CursorIcon::PointingHand)
-										.on_hover_text(crate::i18n::translate(
-											"timeline-show-with-scroll-view-original-message",
-										))
-										.on_disabled_hover_text(crate::i18n::translate(
-											"timeline-show-with-scroll-wait-for-readable-current-message-history",
-										));
+										.on_hover_text_with(|| {
+											let action = crate::i18n::translate(
+												"timeline-show-with-scroll-view-original-message",
+											);
+											if elided && !accessible.is_empty() {
+												format!("{accessible}\n{action}")
+											} else {
+												action
+											}
+										})
+										.on_disabled_hover_text(
+											if elided && !accessible.is_empty() {
+												format!(
+													"{accessible}\n{}",
+													crate::i18n::translate(
+														"timeline-show-with-scroll-wait-for-readable-current-message-history",
+													)
+												)
+											} else {
+												crate::i18n::translate(
+													"timeline-show-with-scroll-wait-for-readable-current-message-history",
+												)
+											},
+										);
 									surface.keep(&reply_preview);
 									if failed {
 										let retry = ui.small_button(retry_label);

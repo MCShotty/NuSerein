@@ -707,6 +707,7 @@ fn header_search_button(ui: &mut egui::Ui, enabled: bool, label: &str) -> egui::
 		);
 		job.wrap = egui::text::TextWrapping::truncate_at_width(pill.width() - 40.0);
 		let galley = ui.painter().layout_job(job);
+		let elided = galley.elided;
 		ui.painter().galley(
 			pill.left_center() + egui::vec2(10.0, -galley.size().y * 0.5),
 			galley,
@@ -721,7 +722,11 @@ fn header_search_button(ui: &mut egui::Ui, enabled: bool, label: &str) -> egui::
 			),
 			color,
 		);
-		response
+		if elided {
+			response.on_hover_text(label)
+		} else {
+			response
+		}
 	})
 	.inner
 }
@@ -729,28 +734,36 @@ fn header_search_button(ui: &mut egui::Ui, enabled: bool, label: &str) -> egui::
 fn mention_switch(ui: &mut egui::Ui, colors: &design::Palette, on: &mut bool) {
 	let font = egui::FontId::new(12.0, design::semibold_family(ui.ctx()));
 	let padding = egui::vec2(6.0, 3.0);
-	let hit =
-		ui.painter()
-			.layout_no_wrap("@ OFF".to_owned(), font.clone(), colors.muted)
-			.size() + 2.0 * padding;
+	let on_label = crate::i18n::translate("lib-mention-switch-on");
+	let off_label = crate::i18n::translate("lib-mention-switch-off");
+	let on_size = ui
+		.painter()
+		.layout_no_wrap(on_label.clone(), font.clone(), colors.muted)
+		.size();
+	let off_size = ui
+		.painter()
+		.layout_no_wrap(off_label.clone(), font.clone(), colors.muted)
+		.size();
+	let hit = on_size.max(off_size) + 2.0 * padding;
 	let (rect, mut response) = ui.allocate_exact_size(hit, egui::Sense::click());
 	if response.clicked() {
 		*on = !*on;
 		response.mark_changed();
 	}
-	let label = if *on { "@ ON" } else { "@ OFF" };
+	let label = if *on { on_label } else { off_label };
 	let color = if *on { colors.link } else { colors.muted };
-	let hover = if *on {
-		"Click to disable pinging the original author."
+	let hover = crate::i18n::translate(if *on {
+		"lib-mention-switch-disable-ping"
 	} else {
-		"Click to enable pinging the original author."
-	};
+		"lib-mention-switch-enable-ping"
+	});
 	if response.hovered() || response.has_focus() {
 		ui.painter().rect_filled(rect, 6, colors.hover);
 	}
-	let galley = ui.painter().layout_no_wrap(label.to_owned(), font, color);
+	let galley = ui.painter().layout_no_wrap(label, font, color);
 	ui.painter()
 		.galley(rect.center() - galley.size() / 2.0, galley, color);
+	design::focus_outline(ui, &response, 6);
 	response.widget_info(|| {
 		egui::WidgetInfo::selected(
 			egui::Role::CheckBox,
@@ -1330,7 +1343,7 @@ impl MessagingUi {
 		if self.server_settings.is_open() {
 			self.toasts.push(
 				design::Level::Info,
-				"Close server settings to open this notification.",
+				crate::i18n::translate("notification-close-server-settings"),
 			);
 			return None;
 		}

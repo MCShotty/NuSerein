@@ -348,10 +348,10 @@ pub fn wire(query: &str, state: &State, labels: &Labels) -> Result<String, &'sta
 		let next = match key {
 			"from" | "mentions" => user_id(value, state, labels)
 				.map(|id| format!("{key}:{id}"))
-				.ok_or("Choose a user from the suggestions.")?,
+				.ok_or("search-filters-error-choose-user")?,
 			"in" if guild(state).is_some() => channel_id(value, state, labels)
 				.map(|id| format!("in:{id}"))
-				.ok_or("Choose a channel from the suggestions.")?,
+				.ok_or("search-filters-error-choose-channel")?,
 			"before" | "after" => date_picker::parse_date(value)
 				.and_then(date_picker::day_start)
 				.map(|id| format!("{key}_id:{id}"))
@@ -620,7 +620,9 @@ fn replace(query: &mut String, key: &str, value: &str, multi: bool) {
 }
 
 fn heading(ui: &mut egui::Ui, name: &str, help: &str) {
-	design::section(ui, name, Some(help));
+	let name = crate::i18n::translate(name);
+	let help = crate::i18n::translate(help);
+	design::section(ui, &name, Some(&help));
 }
 
 fn caption(query: &str, key: &str, names: &[(Id, &str)], placeholder: &str) -> String {
@@ -834,7 +836,11 @@ impl Draft {
 					ui.visuals_mut().widgets.inactive.weak_bg_fill = colors.base;
 					ui.visuals_mut().widgets.inactive.bg_stroke =
 						egui::Stroke::new(1.0, colors.border);
-					heading(ui, "From", "Sent by any of the selected users");
+					heading(
+						ui,
+						"search-filters-from-heading",
+						"search-filters-from-help",
+					);
 					user_picker(
 						ui,
 						state,
@@ -846,11 +852,11 @@ impl Draft {
 					);
 					ui.add_space(22.0);
 					if !channels.is_empty() {
-						heading(ui, "In", "Sent in any of the selected channels");
+						heading(ui, "search-filters-in-heading", "search-filters-in-help");
 						channel_picker(ui, state, &mut self.query, &mut self.in_search, &channels);
 						ui.add_space(22.0);
 					}
-					heading(ui, "Has", "Includes any of the selected types of data");
+					heading(ui, "search-filters-has-heading", "search-filters-has-help");
 					choices(
 						ui,
 						&mut self.query,
@@ -867,7 +873,11 @@ impl Draft {
 						true,
 					);
 					ui.add_space(22.0);
-					heading(ui, "Mentions", "Mentions any of the selected users");
+					heading(
+						ui,
+						"search-filters-mentions-heading",
+						"search-filters-mentions-help",
+					);
 					user_picker(
 						ui,
 						state,
@@ -885,8 +895,8 @@ impl Draft {
 					ui.add_space(22.0);
 					heading(
 						ui,
-						"Author Type",
-						"Sent by any of the selected types of author",
+						"search-filters-author-type-heading",
+						"search-filters-author-type-help",
 					);
 					choices(
 						ui,
@@ -901,7 +911,11 @@ impl Draft {
 						true,
 					);
 					ui.add_space(22.0);
-					heading(ui, "Pinned", "If the message is pinned or not");
+					heading(
+						ui,
+						"search-filters-pinned-heading",
+						"search-filters-pinned-help",
+					);
 					choices(
 						ui,
 						&mut self.query,
@@ -939,17 +953,11 @@ impl Draft {
 					action = Action::Cancel;
 				}
 				ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-					if ui
-						.add(
-							egui::Button::new(
-								RichText::new(crate::i18n::translate(
-									"search-filters-show-clear-filters",
-								))
-								.color(colors.accent),
-							)
-							.frame(false),
-						)
-						.clicked()
+					if design::text_action(
+						ui,
+						&crate::i18n::translate("search-filters-show-clear-filters"),
+					)
+					.clicked()
 					{
 						self.query = model::search_terms(&self.query)
 							.map(|(content, _)| content)

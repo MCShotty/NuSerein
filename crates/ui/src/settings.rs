@@ -1512,8 +1512,16 @@ impl MessagingUi {
 		commands: &mut Vec<client_core::Command>,
 	) {
 		ui.horizontal_wrapped(|ui| {
-			ui.selectable_value(&mut self.settings.server_profile, false, "User Profile");
-			ui.selectable_value(&mut self.settings.server_profile, true, "Server Profiles");
+			ui.selectable_value(
+				&mut self.settings.server_profile,
+				false,
+				crate::i18n::translate("settings-profile-tab-user"),
+			);
+			ui.selectable_value(
+				&mut self.settings.server_profile,
+				true,
+				crate::i18n::translate("settings-profile-tab-server"),
+			);
 		});
 		ui.add_space(8.0);
 		if self.settings.server_profile {
@@ -1778,8 +1786,7 @@ impl MessagingUi {
 		let name = state
 			.user
 			.as_ref()
-			.map_or("Your account", |u| u.name.as_str())
-			.to_owned();
+			.map_or_else(|| self.language.text("your-account"), |u| u.name.clone());
 		egui::Frame::new()
 			.fill(colors.raised)
 			.stroke(egui::Stroke::new(1.0, colors.border))
@@ -1814,12 +1821,10 @@ impl MessagingUi {
 							ui.add_space(96.0);
 							ui.vertical(|ui| {
 								ui.spacing_mut().item_spacing.y = 2.0;
-								ui.add(
-									egui::Label::new(
-										design::semibold(ui, name.clone(), 20.0)
-											.color(colors.text_strong),
-									)
-									.truncate(),
+								design::truncated_label(
+									ui,
+									design::semibold(ui, name.clone(), 20.0)
+										.color(colors.text_strong),
 								);
 								ui.label(
 									RichText::new(crate::i18n::translate_if_key(if state.demo {
@@ -1881,24 +1886,24 @@ impl MessagingUi {
 				});
 			});
 		self.account_overview_details(ui, state, commands);
-		let label = if state.demo {
-			"Exit preview"
+		let label = self.language.text(if state.demo {
+			"exit-preview"
 		} else {
-			"Log out"
-		};
+			"log-out"
+		});
 		design::group(
 			ui,
 			&crate::i18n::translate("settings-account-page-session"),
 			|ui| {
 				if design::row(
 					ui,
-					label,
+					&label,
 					Some(if state.demo {
 						"settings-account-page-closes-the-offline-fixture-nothing-is-stored-for-the-preview"
 					} else {
 						"settings-account-page-removes-the-saved-login-and-clears-this-account-s-local"
 					}),
-					|ui| design::button(ui, label, design::ButtonKind::Danger),
+					|ui| design::button(ui, &label, design::ButtonKind::Danger),
 				)
 				.clicked()
 				{
@@ -1999,10 +2004,14 @@ impl MessagingUi {
 						let parsed =
 							model::TimeZonePreference::parse_fixed(&self.settings.timezone_fixed);
 						if ui
-							.add_enabled(
-								parsed.is_some(),
-								egui::Button::new(language.text("timezone-apply")),
-							)
+							.add_enabled_ui(parsed.is_some(), |ui| {
+								design::button(
+									ui,
+									&language.text("timezone-apply"),
+									design::ButtonKind::Outline,
+								)
+							})
+							.inner
 							.clicked()
 						{
 							self.time_zone = parsed.unwrap_or_default();
@@ -2114,6 +2123,9 @@ impl MessagingUi {
 		let language = self.language;
 		let title = language.text("general-startup");
 		design::group(ui, &title, |ui| {
+			if !self.startup_available {
+				design::notice_banner(ui, &language.text("general-startup-unavailable"));
+			}
 			ui.add_enabled_ui(self.startup_available && !self.startup_busy, |ui| {
 				let label = language.text("general-open-at-startup");
 				let description = language.text("general-open-at-startup-description");
@@ -2127,9 +2139,7 @@ impl MessagingUi {
 					design::switch(ui, &label, Some(&description), &mut self.startup_minimized);
 				});
 			});
-			if !self.startup_available {
-				design::hint(ui, &language.text("general-startup-unavailable"));
-			} else if !self.startup_status.is_empty() {
+			if self.startup_available && !self.startup_status.is_empty() {
 				design::hint(ui, self.startup_status);
 			}
 		});
@@ -2154,6 +2164,9 @@ impl MessagingUi {
 				design::switch(ui, &label, Some(&description), &mut self.hide_title_bar);
 				design::card_divider(ui);
 			}
+			if !self.tray_available {
+				design::notice_banner(ui, &language.text("general-tray-unavailable"));
+			}
 			ui.add_enabled_ui(self.tray_available, |ui| {
 				let label = language.text(if cfg!(target_os = "macos") {
 					"general-keep-menu-bar"
@@ -2169,9 +2182,7 @@ impl MessagingUi {
 				});
 				design::switch(ui, &label, Some(&description), &mut self.minimize_to_tray);
 			});
-			if !self.tray_available {
-				design::hint(ui, &language.text("general-tray-unavailable"));
-			} else if !self.tray_status.is_empty() {
+			if self.tray_available && !self.tray_status.is_empty() {
 				design::hint(ui, self.tray_status);
 			}
 		});
@@ -2211,8 +2222,9 @@ impl MessagingUi {
 	/// Deliberately narrower than the settings page; everything else lives in Settings.
 	pub fn appearance_menu(&mut self, ui: &mut egui::Ui) {
 		let colors = design::palette(ui);
-		ui.set_min_width(324.0);
-		ui.set_max_width(324.0);
+		let width = design::clamped_popup_width(ui.ctx(), 324.0);
+		ui.set_min_width(width);
+		ui.set_max_width(width);
 		ui.spacing_mut().item_spacing.y = 6.0;
 		ui.label(design::eyebrow(
 			ui,
@@ -2403,7 +2415,7 @@ impl MessagingUi {
 			|ui| {
 				design::switch(
 					ui,
-					"Show Permission-Locked Channels",
+					"settings-chat-show-permission-locked-channels",
 					Some("settings-chat-settings-show-channels-you-cannot-currently-access"),
 					&mut self.show_hidden_channels,
 				);
@@ -2487,6 +2499,12 @@ impl MessagingUi {
 	}
 
 	fn activity_settings(&mut self, ui: &mut egui::Ui, state: &State) {
+		if state.demo {
+			design::notice_banner(
+				ui,
+				&crate::i18n::translate("settings-activity-status-offline-preview"),
+			);
+		}
 		design::card(ui, |ui| {
 			design::switch(
 				ui,
@@ -2542,6 +2560,12 @@ impl MessagingUi {
 	}
 
 	fn storage_page(&mut self, ui: &mut egui::Ui, state: &State) {
+		if state.demo {
+			design::notice_banner(
+				ui,
+				&crate::i18n::translate("settings-storage-offline-disabled"),
+			);
+		}
 		self.force_sync_settings(ui, state);
 		design::group(
 			ui,
@@ -2742,9 +2766,9 @@ fn account_row(ui: &mut egui::Ui, label: &str, value: &str) {
 			ui.set_width((ui.available_width() - 160.0).max(100.0));
 			ui.spacing_mut().item_spacing.y = 2.0;
 			ui.label(design::eyebrow(ui, label, colors.muted));
-			ui.add(
-				egui::Label::new(RichText::new(value).size(15.0).color(colors.text_strong))
-					.truncate(),
+			design::truncated_label(
+				ui,
+				RichText::new(value).size(15.0).color(colors.text_strong),
 			);
 		});
 	});

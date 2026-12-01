@@ -118,7 +118,7 @@ impl OccurrenceEditor {
 			Some(parse_event_time(&self.end)?)
 		};
 		if end.is_some_and(|e| e <= start) {
-			return Err("The occurrence end must be after its start");
+			return Err("event-occurrence-end-after-start");
 		}
 		let default_end = self
 			.before
@@ -220,8 +220,8 @@ impl Editor {
 		} else {
 			Some(parse_event_time(&self.end)?)
 		};
-		let at = OffsetDateTime::from_unix_timestamp(start)
-			.map_err(|_| "Start date is outside the supported range")?;
+		let at =
+			OffsetDateTime::from_unix_timestamp(start).map_err(|_| "event-start-out-of-range")?;
 		let recurrence = if self.repeat == 1 {
 			self.before
 				.as_ref()
@@ -259,7 +259,7 @@ impl Editor {
 					r.by_month = vec![u8::from(at.month())];
 					r.by_month_day = vec![at.day()];
 				}
-				_ => return Err("Choose a supported recurrence"),
+				_ => return Err("event-recurrence-unsupported"),
 			}
 			Some(r)
 		} else {
@@ -284,16 +284,14 @@ impl Editor {
 			recurrence,
 		};
 		if !draft.valid() {
-			return Err(
-				"Enter a name, matching channel or location, and an end time after the start",
-			);
+			return Err("event-draft-incomplete");
 		}
 		Ok(draft)
 	}
 }
 fn parse_time(value: &str) -> Result<i64, &'static str> {
 	if value.len() > 64 {
-		return Err("Timestamp is too long");
+		return Err("event-timestamp-too-long");
 	}
 	let value = value.trim();
 	let normalized = value.split_once('T').and_then(|(date, rest)| {
@@ -405,7 +403,7 @@ fn time_label(value: i64) -> String {
 	OffsetDateTime::from_unix_timestamp(value)
 		.ok()
 		.map(crate::local_time::full)
-		.unwrap_or_else(|| "Unknown time".into())
+		.unwrap_or_else(|| crate::i18n::translate("event-time-unknown"))
 }
 fn submit(
 	state: &mut State,
@@ -637,30 +635,31 @@ impl CommunityUi {
 			.show(ctx, |body| {
 				body.scroll(180.0, |ui| {
 					ui.horizontal_wrapped(|ui| {
-						if ui
-							.add_enabled(!state.community.pending(), egui::Button::new(crate::i18n::translate("server-events-refresh")))
-							.clicked()
-						{
+						if stage_button(ui, !state.community.pending(), "server-events-refresh", false) {
 							submit(state, guild, Action::ListEvents, commands);
 						}
-							if confirm.is_none() && !occurrence && self.replacement.is_none()
-								&& Self::can_offer_create(state, guild)
-								&& ui.add_enabled(
-									!state.community.pending(),
-									egui::Button::new(crate::i18n::translate("server-events-create")),
-								).clicked()
-							{
-								self.start_event_draft(state, guild);
-							}
+						if confirm.is_none()
+							&& !occurrence
+							&& self.replacement.is_none()
+							&& Self::can_offer_create(state, guild)
+							&& stage_button(
+								ui,
+								!state.community.pending(),
+								"server-events-create",
+								true,
+							)
+						{
+							self.start_event_draft(state, guild);
+						}
 						if state.community.pending() {
 							ui.add(crate::design::Busy::new());
-							ui.label("Loading…");
+							ui.label(crate::i18n::translate("event-loading"));
 						}
 					});
 					if state.community.stale {
 						ui.colored_label(
 							crate::design::palette(ui).warning,
-							"Event information changed. Refresh before making changes.",
+							crate::i18n::translate("event-stale-refresh-warning"),
 						);
 					}
 					if let Some(error) = state.community.error {
@@ -700,22 +699,20 @@ impl CommunityUi {
 								design_event_series_scope(ui, action);
 							}
 						}
-						ui.label(match action {
-							Action::Delete(_) => "Permanently delete this event?",
+						ui.label(crate::i18n::translate(match action {
+							Action::Delete(_) => "event-confirm-delete",
 							Action::EditOccurrence { canceled: true, .. } => {
-								"Cancel only this occurrence? The recurring series remains scheduled."
+								"event-confirm-cancel-occurrence"
 							}
-							Action::EditOccurrence { .. } => "Update only this occurrence?",
-							Action::RestoreOccurrence { .. } => {
-								"Restore this occurrence to the series schedule?"
-							}
-							Action::Status { status: 4, .. } => {
-								"Cancel this event? Interested members will see it as canceled."
-							}
-							Action::Status { status: 3, .. } => "End this event?",
-							_ => "Start this event now?",
-						});
-						if !allowed { ui.small("The event or its permissions changed. Refresh, go back and review the current event before confirming."); }
+							Action::EditOccurrence { .. } => "event-confirm-update-occurrence",
+							Action::RestoreOccurrence { .. } => "event-confirm-restore-occurrence",
+							Action::Status { status: 4, .. } => "event-confirm-cancel",
+							Action::Status { status: 3, .. } => "event-confirm-end",
+							_ => "event-confirm-start",
+						}));
+						if !allowed {
+							ui.small(crate::i18n::translate("event-confirm-changed-warning"));
+						}
 						return;
 					}
 					if occurrence {
@@ -752,7 +749,7 @@ impl CommunityUi {
 					}
 					ui.separator();
 					ui.horizontal_wrapped(|ui| {
-						ui.label("Event link");
+						ui.label(crate::i18n::translate("event-link-label"));
 						let inputs=self.inputs.get_or_insert_with(||TextInputStates::new(egui::Id::unique("community-inputs"),8));
 						owned_input(inputs,ui.add(
 							egui::TextEdit::singleline(&mut self.link)
@@ -760,28 +757,34 @@ impl CommunityUi {
 								.char_limit(128)
 								.hint_text("https://discord.com/events/server/event"),
 						));
-						if ui
-							.add_enabled(!state.community.pending(), egui::Button::new("Open"))
-							.clicked()
-						{
+						if stage_button(ui, !state.community.pending(), "event-open", false) {
 							if let Some((linked, id)) = event_link(self.link.trim()) {
 								if linked == guild {
 									self.link_error = None;
 									self.selected = Some(id);
 									submit(state, guild, Action::GetEvent(id), commands);
 								} else {
-									self.link_error = Some("Open the link's server first");
+									self.link_error = Some("event-link-open-server-first");
 								}
 							} else {
-								self.link_error = Some("Enter a canonical Discord event link");
+								self.link_error = Some("event-link-invalid");
 							}
 						}
 					});
 					if let Some(error) = self.link_error {
-						ui.colored_label(crate::design::palette(ui).danger, error);
+						ui.colored_label(
+							crate::design::palette(ui).danger,
+							crate::i18n::translate_if_key(error),
+						);
 					}
 					if let Some(id) = self.selected {
-						if ui.button("← All events").clicked() {
+						if crate::design::button(
+							ui,
+							"event-all-events",
+							crate::design::ButtonKind::Neutral,
+						)
+						.clicked()
+						{
 							self.selected = None;
 						}
 						let event = state
@@ -798,7 +801,7 @@ impl CommunityUi {
 						if let Some(event) = event {
 							self.detail(ui, state, event, commands);
 						} else if !state.community.pending() {
-							ui.label("Event is unavailable or no longer visible.");
+							ui.label(crate::i18n::translate("event-unavailable"));
 						}
 						return;
 					}
@@ -810,13 +813,13 @@ impl CommunityUi {
 						.map(|p| p.events.as_slice())
 						.unwrap_or(&[]);
 					if !events.iter().any(|event| state.event_visible(event)) && !state.community.pending() {
-						ui.label(
+						ui.label(crate::i18n::translate(
 							if state.community.error.is_some() || state.community.events.is_none() {
-								"Event information is unavailable. Use Refresh to try again."
+								"event-list-unavailable"
 							} else {
-								"No scheduled events. Use Refresh to check for new events."
+								"event-list-empty"
 							},
-						);
+						));
 					}
 					let mut menu_action = None;
 					for event in events.iter().filter(|e| state.event_visible(e)) {
@@ -876,7 +879,23 @@ impl CommunityUi {
 						}
 						false
 					} else if let Some(action) = confirm {
-						if ui.add_enabled(!state.community.pending() && allowed, egui::Button::new(crate::i18n::translate("event-action-confirm"))).clicked() {
+						let tone = if matches!(
+							action,
+							Action::Delete(_)
+								| Action::Status { status: 4, .. }
+								| Action::EditOccurrence { canceled: true, .. }
+						) {
+							Tone::Danger
+						} else {
+							Tone::Primary
+						};
+						if ui
+							.add_enabled_ui(!state.community.pending() && allowed, |ui| {
+								dialog::action(ui, "event-action-confirm", tone)
+							})
+							.inner
+							.clicked()
+						{
 							let saved = occurrence && matches!(&action, Action::EditOccurrence { before, original, .. }
 								if self.occurrence_draft.as_ref().is_some_and(|draft| draft.before.id == before.id && draft.original == *original));
 							let request = submit(state, guild, action, commands);
@@ -889,7 +908,17 @@ impl CommunityUi {
 					} else if occurrence {
 						let action = self.occurrence_draft.as_ref().and_then(|editor| editor.action().ok())
 							.filter(|action| state.community_action_allowed(guild, action));
-						if ui.add_enabled(!state.community.pending() && !state.community.stale && !state.community.needs_refresh && action.is_some(), egui::Button::new(crate::i18n::translate("event-occurrence-review"))).clicked() {
+						if ui
+							.add_enabled_ui(
+								!state.community.pending()
+									&& !state.community.stale
+									&& !state.community.needs_refresh
+									&& action.is_some(),
+								|ui| dialog::action(ui, "event-occurrence-review", Tone::Primary),
+							)
+							.inner
+							.clicked()
+						{
 							self.confirm = action;
 						}
 						if dialog::action(ui, "event-action-back", Tone::Neutral).clicked() {
@@ -927,26 +956,34 @@ impl CommunityUi {
 		ui.label(event_status(event.status));
 		ui.label(time_label(event.draft.start));
 		if let Some(end) = event.draft.end {
-			ui.label(format!("Ends {}", time_label(end)));
+			ui.label(crate::i18n::translate_args(
+				"event-ends-at",
+				&[("time", &time_label(end))],
+			));
 		}
 		if let Some(r) = &event.draft.recurrence {
-			ui.label(format!(
-				"Repeats {} · every {} · UTC schedule",
-				match r.frequency {
-					0 => "yearly",
-					1 => "monthly",
-					2 => "weekly",
-					_ => "daily",
-				},
-				r.interval
+			let frequency = crate::i18n::translate(match r.frequency {
+				0 => "event-frequency-yearly",
+				1 => "event-frequency-monthly",
+				2 => "event-frequency-weekly",
+				_ => "event-frequency-daily",
+			});
+			ui.label(crate::i18n::translate_args(
+				"event-repeats-schedule",
+				&[
+					("frequency", &frequency),
+					("interval", &r.interval.to_string()),
+				],
 			));
 		}
 		if let Some(channel) = event.draft.channel {
 			ui.label(
 				state
 					.channel(channel)
-					.map(|c| format!("In {}", c.name))
-					.unwrap_or_else(|| "Channel unavailable".into()),
+					.map(|c| {
+						crate::i18n::translate_args("event-in-channel", &[("channel", &c.name)])
+					})
+					.unwrap_or_else(|| crate::i18n::translate("event-channel-unavailable")),
 			);
 		} else {
 			ui.label(&event.draft.location);
@@ -955,7 +992,10 @@ impl CommunityUi {
 			ui.label(&event.draft.description);
 		}
 		if let Some(count) = event.user_count {
-			ui.small(format!("{count} interested"));
+			ui.small(crate::i18n::translate_args(
+				"event-interested-count",
+				&[("count", &count.to_string())],
+			));
 		}
 		let subscribed = state.community.events.as_ref().and_then(|p| {
 			p.subscriptions
@@ -971,17 +1011,16 @@ impl CommunityUi {
 			!state.community.pending() && !state.community.stale && !state.community.needs_refresh;
 		ui.horizontal_wrapped(|ui| {
 			if matches!(event.status, 1 | 2) {
-				if ui
-					.add_enabled(
-						ready,
-						egui::Button::new(if subscribed == Some(true) {
-							"Interested ✓"
-						} else {
-							"Interested"
-						}),
-					)
-					.clicked()
-				{
+				if stage_button(
+					ui,
+					ready,
+					if subscribed == Some(true) {
+						"event-rsvp-interested-checked"
+					} else {
+						"event-rsvp-interested"
+					},
+					subscribed == Some(true),
+				) {
 					submit(
 						state,
 						guild,
@@ -992,10 +1031,7 @@ impl CommunityUi {
 						commands,
 					);
 				}
-				if ui
-					.add_enabled(ready, egui::Button::new("Not interested"))
-					.clicked()
-				{
+				if stage_button(ui, ready, "event-rsvp-not-interested", false) {
 					submit(
 						state,
 						guild,
@@ -1007,22 +1043,23 @@ impl CommunityUi {
 					);
 				}
 			}
-			if ui.button("Copy event link").clicked() {
+			if crate::design::button(ui, "event-copy-link", crate::design::ButtonKind::Outline)
+				.clicked()
+			{
 				ui.ctx().copy_text(event.link());
 			}
 			if let Some(channel) = event.draft.channel
 				&& event.status == 2
-				&& ui
-					.add_enabled(
-						state.can_call(channel),
-						egui::Button::new(if state.is_stage(channel) {
-							"Join audience"
-						} else {
-							"Join voice"
-						}),
-					)
-					.clicked()
-			{
+				&& stage_button(
+					ui,
+					state.can_call(channel),
+					if state.is_stage(channel) {
+						"voice-join-audience"
+					} else {
+						"event-join-voice"
+					},
+					true,
+				) {
 				if let Some(c) = state.select(channel) {
 					commands.push(c);
 				}
@@ -1032,9 +1069,7 @@ impl CommunityUi {
 			}
 		});
 		if subscribed.is_none() {
-			ui.small(
-				"Your current RSVP is unavailable. Each choice is an explicit subscription update.",
-			);
+			ui.small(crate::i18n::translate("event-rsvp-unavailable-hint"));
 		}
 		self.occurrences(ui, state, &event, commands);
 		if let Some(action) = Self::event_menu(ui, state, &event) {
@@ -1180,7 +1215,7 @@ impl CommunityUi {
 			return;
 		};
 		if !rule.writable() {
-			ui.small("This series uses service-only recurrence fields. Its existing rule is preserved; occurrence editing is unavailable for that rule.");
+			ui.small(crate::i18n::translate("event-recurrence-service-only"));
 			return;
 		}
 		let after = if event.status == 2 {
@@ -1199,7 +1234,10 @@ impl CommunityUi {
 		occurrences.sort_unstable();
 		let ready =
 			!state.community.pending() && !state.community.stale && !state.community.needs_refresh;
-		egui::CollapsingHeader::new("Upcoming occurrences and exceptions").show(ui, |ui| {
+		let occurrences_id =
+			egui::Id::unique(("event-occurrences-open", self.generation, event.id));
+		let occurrences_label = crate::i18n::translate("event-occurrences-heading");
+		if section_disclosure(ui, occurrences_id, &occurrences_label) {
 			egui::ScrollArea::vertical()
 				.max_height(240.0)
 				.show(ui, |ui| {
@@ -1214,9 +1252,12 @@ impl CommunityUi {
 								exception.and_then(|e| e.start).unwrap_or(original),
 							));
 							if canceled {
-								ui.label("This occurrence is canceled");
+								ui.label(crate::i18n::translate("event-occurrence-canceled"));
 							} else if exception.is_some() {
-								ui.small(format!("Originally {}", time_label(original)));
+								ui.small(crate::i18n::translate_args(
+									"event-occurrence-originally",
+									&[("time", &time_label(original))],
+								));
 							}
 							let subscriptions = state
 								.community
@@ -1227,28 +1268,27 @@ impl CommunityUi {
 								s.iter()
 									.find(|s| s.event == event.id && s.occurrence == Some(id))
 							});
-							ui.small(match response {
-								Some(s) if s.interested => "You are interested in this occurrence",
-								Some(_) => "You are skipping this occurrence",
+							ui.small(crate::i18n::translate(match response {
+								Some(s) if s.interested => "event-occurrence-rsvp-interested",
+								Some(_) => "event-occurrence-rsvp-skipping",
 								None if state
 									.community
 									.events
 									.as_ref()
 									.is_some_and(|p| p.subscriptions_complete) =>
 								{
-									"Using your series response"
+									"event-occurrence-rsvp-series"
 								}
-								None => "Your occurrence response is unavailable",
-							});
+								None => "event-occurrence-rsvp-unavailable",
+							}));
 							let has_override = response.is_some();
 							ui.horizontal_wrapped(|ui| {
 								if !canceled && matches!(event.status, 1 | 2) {
 									for (interested, label) in [
-										(true, "Interested in this occurrence"),
-										(false, "Skip this occurrence"),
+										(true, "event-occurrence-interested-action"),
+										(false, "event-occurrence-skip-action"),
 									] {
-										if ui.add_enabled(ready, egui::Button::new(label)).clicked()
-										{
+										if stage_button(ui, ready, label, false) {
 											submit(
 												state,
 												event.guild,
@@ -1262,13 +1302,12 @@ impl CommunityUi {
 										}
 									}
 									if has_override
-										&& ui
-											.add_enabled(
-												ready,
-												egui::Button::new("Use series response"),
-											)
-											.clicked()
-									{
+										&& stage_button(
+											ui,
+											ready,
+											"event-occurrence-use-series",
+											false,
+										) {
 										submit(
 											state,
 											event.guild,
@@ -1281,13 +1320,12 @@ impl CommunityUi {
 									}
 								}
 								if state.can_manage_event(event) && matches!(event.status, 1 | 2) {
-									if ui
-										.add_enabled(
-											ready && self.replacement.is_none(),
-											egui::Button::new("Edit occurrence"),
-										)
-										.clicked()
-									{
+									if stage_button(
+										ui,
+										ready && self.replacement.is_none(),
+										"event-occurrence-edit",
+										false,
+									) {
 										if self.occurrence_draft.as_ref().is_some_and(|old| {
 											old.before.guild == event.guild
 												&& old.before.id == event.id && old.original == original
@@ -1307,12 +1345,7 @@ impl CommunityUi {
 										}
 									}
 									if !canceled
-										&& ui
-											.add_enabled(
-												ready,
-												egui::Button::new("Cancel occurrence"),
-											)
-											.clicked()
+										&& stage_button(ui, ready, "event-occurrence-cancel", false)
 									{
 										self.confirm = Some(Action::EditOccurrence {
 											before: event.clone(),
@@ -1323,13 +1356,12 @@ impl CommunityUi {
 										});
 									}
 									if exception.is_some()
-										&& ui
-											.add_enabled(
-												ready,
-												egui::Button::new("Restore schedule"),
-											)
-											.clicked()
-									{
+										&& stage_button(
+											ui,
+											ready,
+											"event-occurrence-restore",
+											false,
+										) {
 										self.confirm = Some(Action::RestoreOccurrence {
 											before: event.clone(),
 											exception: id,
@@ -1340,20 +1372,20 @@ impl CommunityUi {
 						});
 					}
 				});
-		});
+		}
 	}
 	fn occurrence_editor(&mut self, ui: &mut egui::Ui, state: &State, guild: Id) {
 		let Some(editor) = &mut self.occurrence_draft else {
 			return;
 		};
 		if editor.before.guild != guild {
-			ui.label("An occurrence draft for another server is preserved.");
+			ui.label(crate::i18n::translate("event-occurrence-other-server"));
 			return;
 		}
-		ui.heading("Edit one occurrence");
-		ui.label(format!(
-			"Original schedule: {}",
-			time_label(editor.original)
+		ui.heading(crate::i18n::translate("event-occurrence-editor-title"));
+		ui.label(crate::i18n::translate_args(
+			"event-occurrence-original-schedule",
+			&[("time", &time_label(editor.original))],
 		));
 		Self::clock_fields(
 			ui,
@@ -1369,7 +1401,10 @@ impl CommunityUi {
 			"event-clock-end",
 			&mut editor.end,
 		);
-		ui.checkbox(&mut editor.canceled, "Cancel this occurrence");
+		ui.checkbox(
+			&mut editor.canceled,
+			crate::i18n::translate("event-occurrence-cancel-checkbox"),
+		);
 		let current = state
 			.community
 			.events
@@ -1607,11 +1642,19 @@ impl CommunityUi {
 	}
 	fn event_location_fields(editor: &mut Editor, ui: &mut egui::Ui, state: &State, guild: Id) {
 		ui.horizontal_wrapped(|ui| {
-			for (kind, label) in [(1, "Stage"), (2, "Voice"), (3, "Somewhere else")] {
+			for (kind, label) in [
+				(1, "event-location-stage"),
+				(2, "event-location-voice"),
+				(3, "event-location-external"),
+			] {
 				let enabled = editor.before.is_some() || can_create_event_type(state, guild, kind);
 				ui.add_enabled_ui(enabled, |ui| {
 					if ui
-						.selectable_value(&mut editor.entity_type, kind, label)
+						.selectable_value(
+							&mut editor.entity_type,
+							kind,
+							crate::i18n::translate(label),
+						)
 						.changed() && editor.before.is_none()
 					{
 						editor.channel = None;
@@ -1620,7 +1663,7 @@ impl CommunityUi {
 			}
 		});
 		if editor.entity_type == 3 {
-			ui.label("Location");
+			ui.label(crate::i18n::translate("event-location-label"));
 			let id = editor.inputs.id("location");
 			owned_input(
 				&mut editor.inputs,
@@ -1632,13 +1675,13 @@ impl CommunityUi {
 				),
 			);
 		} else {
+			let choose = crate::i18n::translate("event-choose-channel");
 			egui::ComboBox::from_id_salt("event-channel")
 				.selected_text(
 					editor
 						.channel
 						.and_then(|id| state.channel(id))
-						.map(|c| c.name.as_str())
-						.unwrap_or("Choose channel"),
+						.map_or(choose.as_str(), |c| c.name.as_str()),
 				)
 				.show_ui(ui, |ui| {
 					for c in state.channels.iter().filter(|c| {
@@ -1654,7 +1697,7 @@ impl CommunityUi {
 		}
 	}
 	fn event_details_fields(editor: &mut Editor, ui: &mut egui::Ui) {
-		ui.label("Name");
+		ui.label(crate::i18n::translate("event-name-label"));
 		let id = editor.inputs.id("name");
 		owned_input(
 			&mut editor.inputs,
@@ -1665,7 +1708,7 @@ impl CommunityUi {
 					.desired_width(f32::INFINITY),
 			),
 		);
-		ui.label("Description");
+		ui.label(crate::i18n::translate("event-description-label"));
 		let id = editor.inputs.id("description");
 		owned_input(
 			&mut editor.inputs,
@@ -1692,17 +1735,19 @@ impl CommunityUi {
 			&mut editor.end,
 		);
 		let names = [
-			"Does not repeat",
-			"Keep existing recurrence",
-			"Daily",
-			"Weekdays",
-			"Weekly",
-			"Every other week",
-			"Monthly (same weekday)",
-			"Yearly",
+			"event-repeat-none",
+			"event-repeat-keep",
+			"event-repeat-daily",
+			"event-repeat-weekdays",
+			"event-repeat-weekly",
+			"event-repeat-biweekly",
+			"event-repeat-monthly-weekday",
+			"event-repeat-yearly",
 		];
 		egui::ComboBox::from_id_salt("event-repeat")
-			.selected_text(names[usize::from(editor.repeat.min(7))])
+			.selected_text(crate::i18n::translate(
+				names[usize::from(editor.repeat.min(7))],
+			))
 			.show_ui(ui, |ui| {
 				for (i, name) in names.iter().enumerate() {
 					if i != 1
@@ -1711,7 +1756,11 @@ impl CommunityUi {
 							.as_ref()
 							.is_some_and(|e| e.draft.recurrence.is_some())
 					{
-						ui.selectable_value(&mut editor.repeat, i as u8, *name);
+						ui.selectable_value(
+							&mut editor.repeat,
+							i as u8,
+							crate::i18n::translate(name),
+						);
 					}
 				}
 			});
@@ -1815,13 +1864,13 @@ impl CommunityUi {
 						};
 						let offset = option.offset().to_string();
 						let offset = offset.get(..6).unwrap_or(&offset);
-						if ui
-							.button(translate_args(
-								"event-clock-choose-offset",
-								&[("offset", offset)],
-							))
-							.on_hover_text(&label)
-							.clicked()
+						if crate::design::button(
+							ui,
+							&translate_args("event-clock-choose-offset", &[("offset", offset)]),
+							crate::design::ButtonKind::Outline,
+						)
+						.on_hover_text(&label)
+						.clicked()
 						{
 							*value = label;
 						}
@@ -1879,23 +1928,45 @@ impl CommunityUi {
 				commands,
 			);
 		}
+		let colors = crate::design::palette(ui);
 		let topic = state
 			.community
 			.stage
 			.as_ref()
 			.filter(|s| s.channel == channel)
 			.map(|s| s.topic.clone());
-		if let Some(topic) = topic.as_deref() {
-			ui.heading(topic);
-		} else {
-			ui.heading(crate::i18n::translate("stage-channel"));
-		}
-		ui.small(crate::i18n::translate("stage-transport-privacy"));
-		let ready = !state.community.pending()
-			&& !state.community.stage_stale
-			&& !state.community.needs_refresh;
-		stage_action_row(ui, |ui| {
-			if stage_button(ui, !state.community.pending(), "stage-refresh", false) {
+		let heading = topic
+			.as_deref()
+			.map(str::to_owned)
+			.unwrap_or_else(|| crate::i18n::translate("stage-channel"));
+		ui.horizontal_top(|ui| {
+			let heading_width =
+				(ui.available_width() - 28.0 - ui.spacing().item_spacing.x).max(1.0);
+			ui.allocate_ui_with_layout(
+				egui::vec2(heading_width, 0.0),
+				egui::Layout::top_down(egui::Align::Min),
+				|ui| {
+					ui.set_width(heading_width);
+					ui.add(
+						egui::Label::new(
+							crate::design::semibold(ui, heading, 18.0).color(colors.text_strong),
+						)
+						.wrap(),
+					);
+				},
+			);
+			if ui
+				.add_enabled_ui(!state.community.pending(), |ui| {
+					crate::icons::button(
+						ui,
+						crate::icons::Icon::Reload,
+						28.0,
+						&crate::i18n::translate("stage-refresh"),
+					)
+				})
+				.inner
+				.clicked()
+			{
 				submit(
 					state,
 					guild,
@@ -1911,27 +1982,18 @@ impl CommunityUi {
 					commands,
 				);
 			}
-			if state.stage_moderator(channel)
-				&& stage_button(
-					ui,
-					ready,
-					if topic.is_some() {
-						"stage-edit-topic"
-					} else {
-						"stage-start"
-					},
-					topic.is_none(),
-				) {
-				self.open_stage_editor(
-					state,
-					channel,
-					topic.as_deref().unwrap_or_default().to_owned(),
-					None,
-				);
-			}
 		});
+		let ready = !state.community.pending()
+			&& !state.community.stage_stale
+			&& !state.community.needs_refresh;
+		let moderator_edit_label = if topic.is_some() {
+			"stage-edit-topic"
+		} else {
+			"stage-start"
+		};
+		let mut open_editor = false;
 		if let Some(error) = state.community.error {
-			ui.colored_label(crate::design::palette(ui).danger, error);
+			ui.colored_label(colors.danger, error);
 		}
 		let call = state
 			.voice
@@ -1944,6 +2006,13 @@ impl CommunityUi {
 				phase,
 				client_core::voice::Phase::Connected | client_core::voice::Phase::Waiting
 			) {
+				if state.stage_moderator(channel) {
+					stage_action_row(ui, |ui| {
+						if stage_button(ui, ready, moderator_edit_label, topic.is_none()) {
+							open_editor = true;
+						}
+					});
+				}
 				if phase == client_core::voice::Phase::Failed {
 					crate::design::notice(
 						ui,
@@ -1953,22 +2022,53 @@ impl CommunityUi {
 				} else {
 					ui.label(crate::i18n::translate_if_key(phase.label()));
 				}
+				stage_privacy_row(ui);
+				if open_editor {
+					self.open_stage_editor(
+						state,
+						channel,
+						topic.as_deref().unwrap_or_default().to_owned(),
+						None,
+					);
+				}
+				ui.separator();
 				return;
 			}
 			if phase == client_core::voice::Phase::Waiting {
-				ui.label(crate::i18n::translate_if_key(phase.label()));
+				ui.label(
+					egui::RichText::new(crate::i18n::translate_if_key(phase.label()))
+						.size(13.0)
+						.color(colors.muted),
+				);
 			}
+			let status_key = match stage {
+				StageParticipation::Speaker => "stage-you-are-speaker",
+				StageParticipation::Invited => "stage-invitation-hint",
+				StageParticipation::Audience { requested: true } => "stage-request-sent",
+				StageParticipation::Audience { requested: false } => "stage-audience-muted",
+				StageParticipation::Unknown => "stage-waiting-for-state",
+			};
+			ui.add(
+				egui::Label::new(
+					egui::RichText::new(crate::i18n::translate(status_key))
+						.size(13.0)
+						.color(colors.muted),
+				)
+				.wrap(),
+			);
+			let has_primary_cta = matches!(
+				stage,
+				StageParticipation::Invited | StageParticipation::Audience { requested: false }
+			);
 			let mut action = None;
 			stage_action_row(ui, |ui| {
 				match stage {
 					StageParticipation::Speaker => {
-						ui.label(crate::i18n::translate("stage-you-are-speaker"));
 						if stage_button(ui, ready, "stage-move-audience", false) {
 							action = Some(StageVoiceChange::Audience);
 						}
 					}
 					StageParticipation::Invited => {
-						ui.label(crate::i18n::translate("stage-invitation-hint"));
 						if stage_button(ui, ready, "stage-accept-invitation", true) {
 							action = Some(StageVoiceChange::AcceptInvitation);
 						}
@@ -1977,11 +2077,6 @@ impl CommunityUi {
 						}
 					}
 					StageParticipation::Audience { requested } => {
-						ui.label(crate::i18n::translate(if requested {
-							"stage-request-sent"
-						} else {
-							"stage-audience-muted"
-						}));
 						if stage_button(
 							ui,
 							ready
@@ -1999,15 +2094,22 @@ impl CommunityUi {
 							action = Some(StageVoiceChange::RequestToSpeak(!requested));
 						}
 					}
-					StageParticipation::Unknown => {
-						ui.label(crate::i18n::translate("stage-waiting-for-state"));
-					}
+					StageParticipation::Unknown => {}
 				}
 				if stage != StageParticipation::Speaker
 					&& state.permission(channel, model::permissions::MUTE_MEMBERS) == Some(true)
 					&& stage_button(ui, ready, "stage-moderator-become-speaker", false)
 				{
 					action = Some(StageVoiceChange::BecomeSpeaker);
+				}
+				if state.stage_moderator(channel)
+					&& stage_button(
+						ui,
+						ready,
+						moderator_edit_label,
+						topic.is_none() && !has_primary_cta,
+					) {
+					open_editor = true;
 				}
 			});
 			if let Some(change) = action {
@@ -2022,6 +2124,7 @@ impl CommunityUi {
 					commands,
 				);
 			}
+			stage_privacy_row(ui);
 
 			let moderator =
 				state.permission(channel, model::permissions::MUTE_MEMBERS) == Some(true);
@@ -2051,11 +2154,10 @@ impl CommunityUi {
 					)
 				})
 				.collect::<Vec<_>>();
-			egui::CollapsingHeader::new(crate::i18n::translate_args(
-				"stage-members",
-				&[("count", &total.to_string())],
-			))
-			.show(ui, |ui| {
+			let members_label =
+				crate::i18n::translate_args("stage-members", &[("count", &total.to_string())]);
+			let members_id = egui::Id::unique(("stage-members-open", self.generation, channel));
+			if section_disclosure(ui, members_id, &members_label) {
 				stage_action_row(ui, |ui| {
 					if stage_button(
 						ui,
@@ -2086,7 +2188,7 @@ impl CommunityUi {
 					.show(ui, |ui| {
 						for (p, name) in participants {
 							stage_action_row(ui, |ui| {
-								ui.label(name);
+								crate::design::truncated_label(ui, name);
 								ui.small(crate::i18n::translate(match p.stage {
 									StageParticipation::Speaker => "stage-speaker",
 									StageParticipation::Invited => "stage-invitation-pending",
@@ -2128,9 +2230,32 @@ impl CommunityUi {
 							});
 						}
 					});
-			});
+			}
 		} else {
-			ui.small(crate::i18n::translate("stage-join-audience-hint"));
+			if state.stage_moderator(channel) {
+				stage_action_row(ui, |ui| {
+					if stage_button(ui, ready, moderator_edit_label, topic.is_none()) {
+						open_editor = true;
+					}
+				});
+			}
+			ui.add(
+				egui::Label::new(
+					egui::RichText::new(crate::i18n::translate("stage-join-audience-hint"))
+						.size(12.0)
+						.color(colors.muted),
+				)
+				.wrap(),
+			);
+			stage_privacy_row(ui);
+		}
+		if open_editor {
+			self.open_stage_editor(
+				state,
+				channel,
+				topic.as_deref().unwrap_or_default().to_owned(),
+				None,
+			);
 		}
 		ui.separator();
 	}
@@ -2333,19 +2458,101 @@ fn stage_action_row(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
 }
 
 fn stage_button(ui: &mut egui::Ui, enabled: bool, label: &str, primary: bool) -> bool {
-	ui.add_enabled_ui(enabled, |ui| {
-		crate::design::button(
-			ui,
-			label,
-			if primary {
-				crate::design::ButtonKind::Primary
-			} else {
-				crate::design::ButtonKind::Outline
-			},
-		)
-	})
-	.inner
+	crate::design::button_enabled(
+		ui,
+		enabled,
+		label,
+		if primary {
+			crate::design::ButtonKind::Primary
+		} else {
+			crate::design::ButtonKind::Outline
+		},
+	)
 	.clicked()
+}
+
+fn stage_privacy_row(ui: &mut egui::Ui) {
+	let colors = crate::design::palette(ui);
+	ui.add_space(2.0);
+	ui.horizontal_top(|ui| {
+		ui.spacing_mut().item_spacing.x = 6.0;
+		let (icon_rect, _) = ui.allocate_exact_size(egui::Vec2::splat(13.0), egui::Sense::hover());
+		crate::icons::paint(
+			ui.painter(),
+			crate::icons::Icon::Lock,
+			icon_rect.translate(egui::vec2(0.0, 1.5)),
+			colors.muted,
+		);
+		ui.add(
+			egui::Label::new(
+				egui::RichText::new(crate::i18n::translate("stage-transport-privacy"))
+					.size(11.5)
+					.color(colors.muted),
+			)
+			.wrap(),
+		);
+	});
+}
+
+fn section_disclosure(ui: &mut egui::Ui, id: egui::Id, label: &str) -> bool {
+	let colors = crate::design::palette(ui);
+	let mut open = ui.ctx().data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+	let (rect, response) =
+		ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
+	let hot = response.hovered() || response.has_focus();
+	let mut elided = false;
+	if ui.is_rect_visible(rect) {
+		if hot {
+			ui.painter().rect_filled(rect, 6, colors.hover);
+		}
+		let icon = if open {
+			crate::icons::Icon::ChevronDown
+		} else {
+			crate::icons::Icon::ChevronRight
+		};
+		crate::icons::paint(
+			ui.painter(),
+			icon,
+			egui::Rect::from_center_size(
+				egui::pos2(rect.left() + 12.0, rect.center().y),
+				egui::Vec2::splat(14.0),
+			),
+			if hot {
+				colors.text_strong
+			} else {
+				colors.muted
+			},
+		);
+		let text_color = if hot { colors.text_strong } else { colors.text };
+		let mut job = egui::text::LayoutJob::simple_singleline(
+			label.to_owned(),
+			egui::FontId::new(13.0, crate::design::medium_family(ui.ctx())),
+			text_color,
+		);
+		job.wrap = egui::text::TextWrapping::truncate_at_width((rect.width() - 36.0).max(1.0));
+		let galley = ui.painter().layout_job(job);
+		elided = galley.elided;
+		ui.painter().galley(
+			egui::pos2(rect.left() + 28.0, rect.center().y - galley.size().y * 0.5),
+			galley,
+			text_color,
+		);
+		crate::design::focus_outline(ui, &response, 6);
+	}
+	if response.hovered() {
+		ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+	}
+	response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, open, label));
+	let clicked = if elided {
+		response.on_hover_text(label).clicked()
+	} else {
+		response.clicked()
+	};
+	if clicked {
+		open = !open;
+		ui.ctx().data_mut(|d| d.insert_temp(id, open));
+	}
+	open
 }
 
 fn design_event_series_scope(ui: &mut egui::Ui, action: &Action) {
@@ -2360,14 +2567,14 @@ fn design_event_series_scope(ui: &mut egui::Ui, action: &Action) {
 	);
 }
 
-fn event_status(status: u8) -> &'static str {
-	match status {
-		1 => "Scheduled",
-		2 => "Live now",
-		3 => "Completed",
-		4 => "Canceled",
-		_ => "Unknown",
-	}
+fn event_status(status: u8) -> String {
+	crate::i18n::translate(match status {
+		1 => "event-status-scheduled",
+		2 => "event-status-live",
+		3 => "event-status-completed",
+		4 => "event-status-canceled",
+		_ => "event-status-unknown",
+	})
 }
 
 #[cfg(test)]

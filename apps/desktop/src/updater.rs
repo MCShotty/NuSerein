@@ -394,7 +394,7 @@ impl Updater {
 		runtime.spawn(async move {
 			let result = work(worker_cancel, worker_progress)
 				.await
-				.map_err(|error| format!("Update failed: {error}"));
+				.map_err(summarize_update_error);
 			let _ = sender.send(PendingOutcome::from(result));
 			ctx.request_repaint();
 		});
@@ -458,6 +458,23 @@ impl Drop for Updater {
 				}
 			});
 		}
+	}
+}
+
+fn summarize_update_error(error: String) -> String {
+	let summary: String = error
+		.lines()
+		.map(str::trim)
+		.find(|line| !line.is_empty())
+		.unwrap_or_default()
+		.chars()
+		.filter(|c| !c.is_control())
+		.take(200)
+		.collect();
+	if summary.is_empty() {
+		"Could not complete the update. Check your connection and try again.".into()
+	} else {
+		summary
 	}
 }
 
@@ -1054,6 +1071,24 @@ mod lifecycle_tests {
 		drop(updater);
 		release.send(()).unwrap();
 		await_cleanup(&storage.0);
+	}
+
+	#[test]
+	fn update_error_summary_is_plain_language_and_bounded() {
+		assert_eq!(
+			summarize_update_error(
+				"Could not reach GitHub. Check your connection and try again.".into()
+			),
+			"Could not reach GitHub. Check your connection and try again."
+		);
+		assert_eq!(
+			summarize_update_error("  \n\tDownload interrupted.\nraw stack trace".into()),
+			"Download interrupted."
+		);
+		assert_eq!(
+			summarize_update_error(" \n\t ".into()),
+			"Could not complete the update. Check your connection and try again."
+		);
 	}
 }
 

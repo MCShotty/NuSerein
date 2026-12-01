@@ -477,6 +477,7 @@ fn activity_row(
 			fill
 		},
 	);
+	design::focus_outline(ui, &response, 8);
 	let icon = Rect::from_center_size(pos2(rect.left() + 20.0, rect.center().y), Vec2::splat(24.0));
 	if let Some(image) = &activity.image {
 		let mut ui = ui.new_child(UiBuilder::new().max_rect(icon));
@@ -512,12 +513,21 @@ fn activity_row(
 	if !verb.is_empty() {
 		text.add(egui::Label::new(RichText::new(verb).size(12.0).color(muted)).selectable(false));
 	}
-	text.add(
-		egui::Label::new(design::semibold(ui, &activity.name, 13.0))
-			.truncate()
-			.selectable(false),
-	);
-	response.on_hover_cursor(egui::CursorIcon::PointingHand)
+	let name_galley = egui::WidgetText::from(design::semibold(ui, &activity.name, 13.0))
+		.into_galley(
+			&text,
+			Some(egui::TextWrapMode::Truncate),
+			text.available_width().max(0.0),
+			egui::FontSelection::Default,
+		);
+	let elided = name_galley.elided;
+	text.add(egui::Label::new(name_galley).selectable(false));
+	let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+	if elided {
+		response.on_hover_text(activity_summary(activity))
+	} else {
+		response
+	}
 }
 
 fn activity_timer(start: Option<u64>, end: Option<u64>, now: u64) -> Option<String> {
@@ -1047,12 +1057,12 @@ pub fn presence_label(status: &str) -> String {
 		_ => "friends-presence-unavailable",
 	})
 }
-pub(crate) fn presence_color(status: &str) -> Color32 {
+pub(crate) fn presence_color(colors: &design::Palette, status: &str) -> Color32 {
 	match status {
-		"online" => Color32::from_rgb(35, 165, 89),
-		"idle" => Color32::from_rgb(240, 178, 50),
-		"dnd" => Color32::from_rgb(242, 63, 67),
-		_ => Color32::from_rgb(128, 132, 142),
+		"online" => colors.positive,
+		"idle" => colors.warning,
+		"dnd" => colors.danger,
+		_ => colors.muted,
 	}
 }
 /// Dot radius, ring width and centre. Banner avatars use a ~19 px dot tucked onto the avatar's
@@ -1139,7 +1149,8 @@ pub(crate) fn paint_status(
 	mobile: bool,
 	(ring, ring_width): (Color32, f32),
 ) {
-	let color = presence_color(status);
+	let colors = design::palette_for(painter.ctx());
+	let color = presence_color(&colors, status);
 	if mobile {
 		// Discord's phone: a 3:5 rounded body, a large screen and a round home button.
 		let body = phone_body(center, radius);
@@ -1360,11 +1371,8 @@ impl Theme {
 					Self::overlaid(rgb(top), bright),
 					Self::overlaid(rgb(bottom), bright),
 				);
-				let text = if bright {
-					Color32::from_rgb(24, 27, 31)
-				} else {
-					Color32::from_rgb(242, 243, 245)
-				};
+				let reference = design::builtin_colors(!bright, design::Variant::Standard);
+				let text = reference.text_strong;
 				// Bound every channel so contrast also holds between gradient endpoints.
 				let channel = |a: u8, b: u8| if bright { a.min(b) } else { a.max(b) };
 				let background = Color32::from_rgb(
@@ -1381,16 +1389,8 @@ impl Theme {
 				Self {
 					gradient: Some((top, bottom)),
 					text,
-					muted: readable(if bright {
-						Color32::from_rgb(70, 76, 84)
-					} else {
-						Color32::from_rgb(190, 195, 201)
-					}),
-					link: readable(if bright {
-						Color32::from_rgb(0, 75, 160)
-					} else {
-						Color32::from_rgb(0, 176, 244)
-					}),
+					muted: readable(reference.muted),
+					link: readable(reference.link),
 					// The overlaid gradient already carries the contrast; the body only
 					// separates itself slightly, as Discord's sections do.
 					panel: if bright {
@@ -1699,7 +1699,8 @@ fn mutuals_panel(
 	user: Id,
 ) -> (Rect, Option<Action>) {
 	let mut action = None;
-	let left = card.left() - 12.0 - MUTUALS_WIDTH;
+	let mutuals_width = design::clamped_popup_width(ctx, MUTUALS_WIDTH);
+	let left = card.left() - 12.0 - mutuals_width;
 	let on_left = left >= bounds.left();
 	let x = if on_left { left } else { card.right() + 12.0 };
 	let (title, count) = match kind {
@@ -1728,7 +1729,7 @@ fn mutuals_panel(
 					color: Color32::from_black_alpha(140),
 				})
 				.show(ui, |ui| {
-					ui.set_width(MUTUALS_WIDTH);
+					ui.set_width(mutuals_width);
 					ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
 					egui::Frame::new()
 						.inner_margin(egui::Margin {
@@ -1910,7 +1911,7 @@ fn connection_icons(
 				ui.painter(),
 				icon,
 				tile.shrink(6.0),
-				Color32::from_rgb(24, 27, 31),
+				design::builtin_colors(false, design::Variant::Standard).text_strong,
 			);
 			let text = pos2(tile.right() + 8.0, rect.center().y - name.size().y * 0.5);
 			let name_right = (text.x + name.size().x).min(rect.right() - arrow);
@@ -2875,7 +2876,7 @@ fn message_input(
 		None
 	};
 	if let Some((text, color)) = hint {
-		ui.add(egui::Label::new(RichText::new(text).size(11.0).color(color)).truncate());
+		design::truncated_label(ui, RichText::new(text).size(11.0).color(color));
 	}
 	session.message_height = ui.cursor().top() - top;
 	// TextEdit caps Unicode characters, which also bounds UTF-8 bytes to four per character.
@@ -2987,7 +2988,12 @@ pub fn show_with_session(
 	let (width, banner_height, avatar_size, pad) = if full {
 		(width, FULL_BANNER, FULL_AVATAR, FULL_PAD)
 	} else {
-		(WIDTH, 105.0, AVATAR, PAD)
+		(
+			design::clamped_popup_width(ui.ctx(), WIDTH),
+			105.0,
+			AVATAR,
+			PAD,
+		)
 	};
 	// Height shared by both full-profile columns below the close button.
 	let column = (bounds.height() - 48.0).max(80.0) - 36.0;
@@ -3439,25 +3445,35 @@ pub fn show_with_session(
 						});
 						ui.horizontal(|ui| {
 							ui.spacing_mut().item_spacing.x = 8.0;
+							let name_avail = (ui.available_width() - tag_width).max(0.0);
 							ui.allocate_ui_with_layout(
-								vec2(
-									(ui.available_width() - tag_width).max(0.0),
-									if full { 34.0 } else { 24.0 },
-								),
+								vec2(name_avail, if full { 34.0 } else { 24.0 }),
 								egui::Layout::left_to_right(egui::Align::Center),
 								|ui| {
 									// Like Discord, the profile name stays neutral (roles show as
 									// chips) unless the account wears a Nitro name style.
+									let name_font = egui::FontId::new(
+										if full { 26.0 } else { 20.0 },
+										design::semibold_family(ui.ctx()),
+									);
+									let name_style = crate::name_styles::style(
+										data.map_or(user, |data| &data.user),
+									);
+									let name_elided = name_style.is_none()
+										&& ui
+											.painter()
+											.layout_no_wrap(
+												display.clone(),
+												name_font.clone(),
+												theme.text,
+											)
+											.size()
+											.x > name_avail;
 									let name = crate::name_styles::label(
 										ui,
-										crate::name_styles::style(
-											data.map_or(user, |data| &data.user),
-										),
+										name_style,
 										&display,
-										egui::FontId::new(
-											if full { 26.0 } else { 20.0 },
-											design::semibold_family(ui.ctx()),
-										),
+										name_font,
 										None,
 										if full { theme.card } else { theme.panel },
 										theme.text,
@@ -3468,15 +3484,31 @@ pub fn show_with_session(
 										},
 										true,
 									);
-									if !full
-										&& !user.webhook && name
-										.on_hover_cursor(egui::CursorIcon::PointingHand)
-										.on_hover_text(crate::i18n::translate(
-											"profiles-view-full-profile",
-										))
-										.clicked()
-									{
-										expand = true;
+									if !full && !user.webhook {
+										name.widget_info(|| {
+											egui::WidgetInfo::labeled(
+												egui::Role::Button,
+												true,
+												&display,
+											)
+										});
+										design::focus_outline(ui, &name, 4);
+										let view_full =
+											crate::i18n::translate("profiles-view-full-profile");
+										let tip = if name_elided {
+											format!("{display}\n{view_full}")
+										} else {
+											view_full
+										};
+										if name
+											.on_hover_cursor(egui::CursorIcon::PointingHand)
+											.on_hover_text(tip)
+											.clicked()
+										{
+											expand = true;
+										}
+									} else if name_elided {
+										name.on_hover_text(&display);
 									}
 								},
 							);
@@ -3535,13 +3567,11 @@ pub fn show_with_session(
 								}
 							});
 						} else {
-							ui.add(
-								egui::Label::new(
-									RichText::new(identity.join(" • "))
-										.size(14.0)
-										.color(theme.muted),
-								)
-								.truncate(),
+							design::truncated_label(
+								ui,
+								RichText::new(identity.join(" • "))
+									.size(14.0)
+									.color(theme.muted),
 							);
 							if thought.is_some() && (!icon_badges.is_empty() || manage_badges) {
 								ui.horizontal_wrapped(|ui| {

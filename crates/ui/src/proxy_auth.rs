@@ -1,4 +1,5 @@
 //! Host-owned proxy credentials; never added to plugin form values.
+use crate::design;
 use zeroize::{Zeroize, Zeroizing};
 
 pub struct Request {
@@ -26,27 +27,48 @@ impl Form {
 	}
 
 	pub fn show(&mut self, ui: &mut egui::Ui, endpoint: &str, manual: bool) {
-		ui.collapsing("Proxy authentication", |ui| {
-            ui.label("Credentials stay in NuSerein's OS credential store and are never shared with the plugin. Apply the proxy URL before saving credentials.");
-            ui.add_enabled_ui(manual && !self.busy, |ui| {
-                if url::Url::parse(endpoint).is_ok_and(|url| url.scheme() == "http") {
-                    ui.label("HTTP proxy authentication is unencrypted: anyone observing the connection to the proxy can recover these credentials. Use an HTTPS proxy for encrypted authentication.");
-                }
-                credential_input(ui, "Username", &mut self.username, false, 256);
-                credential_input(ui, "Password", &mut self.password, true, 1024);
-                ui.horizontal(|ui| {
-                    if ui.button("Save credentials").clicked() {
-                        self.queue_save(endpoint);
-                    }
-                    if ui.button("Remove saved credentials").clicked() {
-                        self.clear_draft();
-                        self.request = Some(Request { endpoint: endpoint.into(), credentials: None });
-                    }
-                });
-            });
-            if !manual { ui.label("Choose URL mode to configure proxy authentication."); }
-            if !self.status.is_empty() { ui.label(&self.status); }
-        });
+		ui.collapsing(crate::i18n::translate("proxy-auth-heading"), |ui| {
+			ui.label(crate::i18n::translate("proxy-auth-description"));
+			ui.add_enabled_ui(manual && !self.busy, |ui| {
+				if url::Url::parse(endpoint).is_ok_and(|url| url.scheme() == "http") {
+					ui.label(crate::i18n::translate("proxy-auth-http-warning"));
+				}
+				credential_input(
+					ui,
+					&crate::i18n::translate("proxy-auth-username"),
+					&mut self.username,
+					false,
+					256,
+				);
+				credential_input(
+					ui,
+					&crate::i18n::translate("proxy-auth-password"),
+					&mut self.password,
+					true,
+					1024,
+				);
+				ui.horizontal(|ui| {
+					if design::button(ui, "proxy-auth-save", design::ButtonKind::Primary).clicked()
+					{
+						self.queue_save(endpoint);
+					}
+					if design::button(ui, "proxy-auth-remove", design::ButtonKind::Danger).clicked()
+					{
+						self.clear_draft();
+						self.request = Some(Request {
+							endpoint: endpoint.into(),
+							credentials: None,
+						});
+					}
+				});
+			});
+			if !manual {
+				ui.label(crate::i18n::translate("proxy-auth-url-mode-required"));
+			}
+			if !self.status.is_empty() {
+				ui.label(crate::i18n::translate_if_key(&self.status));
+			}
+		});
 	}
 }
 
