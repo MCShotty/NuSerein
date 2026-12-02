@@ -2821,7 +2821,12 @@ pub(super) fn nav_item(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::
 	});
 	let hot = response.hovered() || response.has_focus();
 	if selected {
-		design::selection_surface(ui, rect);
+		design::gliding_selection(
+			ui,
+			egui::Id::unique("settings-nav-selection"),
+			egui::Id::unique(&label),
+			rect,
+		);
 	} else if hot {
 		ui.painter().rect_filled(rect, 8, colors.hover);
 	}

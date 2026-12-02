@@ -69,7 +69,11 @@ pub struct Flow {
 	pub outcome: Option<Outcome>,
 	/// Opened by the member rather than by a fresh join.
 	pub explicit: bool,
+	/// Channels & Roles → Customize: every prompt, editable after onboarding was completed.
+	pub customize: bool,
 	submitted_onboarding: bool,
+	/// Customize answers in flight; they become the saved responses once Discord accepts them.
+	submitted: Option<Vec<Id>>,
 	request: u64,
 }
 #[derive(Default)]
@@ -109,17 +113,36 @@ impl State {
 	}
 
 	pub fn open_onboarding(&mut self, guild: Id) {
+		if let Some(flow) = &self.onboarding.flow
+			&& ((flow.guild == guild && !flow.customize) || (flow.customize && flow.submitting))
+		{
+			return;
+		}
+		self.start_flow(guild, true, false);
+	}
+	/// Channels & Roles → Customize: every prompt, including after onboarding was completed.
+	pub fn open_channels_roles(&mut self, guild: Id) {
+		if let Some(flow) = &self.onboarding.flow
+			&& ((flow.guild == guild && flow.customize) || flow.submitting)
+		{
+			return;
+		}
+		self.start_flow(guild, true, true);
+	}
+	/// Leaves Channels & Roles; an outstanding write stays admitted until it completes.
+	pub fn close_channels_roles(&mut self) {
 		if self
 			.onboarding
 			.flow
 			.as_ref()
-			.is_some_and(|f| f.guild == guild)
+			.is_some_and(|f| f.customize && !f.submitting)
 		{
-			return;
+			self.onboarding.flow = None;
+			// A fresh join that was still being watched can prompt now.
+			self.reconcile_onboarding();
 		}
-		self.start_flow(guild, true);
 	}
-	fn start_flow(&mut self, guild: Id, explicit: bool) {
+	fn start_flow(&mut self, guild: Id, explicit: bool, customize: bool) {
 		self.onboarding.sequence = self.onboarding.sequence.wrapping_add(1);
 		self.onboarding.flow = Some(Flow {
 			guild,
@@ -129,12 +152,18 @@ impl State {
 			error: None,
 			outcome: None,
 			explicit,
+			customize,
 			submitted_onboarding: false,
+			submitted: None,
 			request: self.onboarding.sequence,
 		});
 	}
 	fn online(&self) -> bool {
 		self.demo || (self.auth == AuthState::Authenticated && self.gateway_connected)
+	}
+	/// Whether onboarding forms can be loaded or submitted right now.
+	pub fn onboarding_online(&self) -> bool {
+		self.online()
 	}
 	/// Issues the one form load the open dialog still needs.
 	pub fn load_onboarding(&mut self) -> Option<Command> {
@@ -150,9 +179,16 @@ impl State {
 		}
 		// An unknown member (a server that hides itself until the rules are accepted) loads both.
 		let member = gate.and_then(|g| g.member);
-		let verification = member.is_none_or(|m| m.pending);
-		let onboarding = member.is_none_or(|m| m.flags & COMPLETED_ONBOARDING == 0)
-			&& gate.is_none_or(|g| g.features.onboarding || g.member.is_none());
+		let (verification, onboarding) = if flow.customize {
+			// Channels & Roles always shows the questions, even after onboarding was completed.
+			(member.is_some_and(|m| m.pending), true)
+		} else {
+			(
+				member.is_none_or(|m| m.pending),
+				member.is_none_or(|m| m.flags & COMPLETED_ONBOARDING == 0)
+					&& gate.is_none_or(|g| g.features.onboarding || g.member.is_none()),
+			)
+		};
 		self.onboarding.sequence = self.onboarding.sequence.wrapping_add(1);
 		flow.request = self.onboarding.sequence;
 		flow.loading = true;
@@ -178,10 +214,15 @@ impl State {
 	}
 	pub fn submit_onboarding(&mut self, mut submission: Submission) -> Option<Command> {
 		let online = self.online();
-		let guild = self.onboarding.flow.as_ref()?.guild;
+		let (guild, customize) = self
+			.onboarding
+			.flow
+			.as_ref()
+			.map(|f| (f.guild, f.customize))?;
 		// Answers the gateway already recorded (for example after a partial failure) are not resent.
+		// Channels & Roles deliberately rewrites the responses of a member who already finished.
 		let member = self.gate(guild).and_then(|g| g.member);
-		if member.is_some_and(|m| m.flags & COMPLETED_ONBOARDING != 0) {
+		if !customize && member.is_some_and(|m| m.flags & COMPLETED_ONBOARDING != 0) {
 			submission.onboarding = None;
 		}
 		if member.is_some_and(|m| !m.pending) {
@@ -193,7 +234,7 @@ impl State {
 			return None;
 		}
 		let onboarding_ok = match (&form.onboarding, &submission.onboarding) {
-			(Some(o), Some(chosen)) => o.complete(chosen),
+			(Some(o), Some(chosen)) => o.complete_for(chosen, customize),
 			(_, None) => true,
 			(None, Some(_)) => false,
 		};
@@ -213,6 +254,7 @@ impl State {
 		flow.submitting = true;
 		flow.error = None;
 		flow.submitted_onboarding = submission.onboarding.is_some();
+		flow.submitted = submission.onboarding.clone().filter(|_| customize);
 		Some(Command::Onboarding {
 			guild,
 			request: flow.request,
@@ -242,16 +284,19 @@ impl State {
 		form: &Form,
 		submission: &Submission,
 	) -> bool {
-		self.onboarding.flow.as_ref().is_some_and(|flow| {
+		let Some(flow) = self.onboarding.flow.as_ref().filter(|flow| {
 			flow.guild == guild
 				&& flow.request == request
 				&& flow.submitting
 				&& flow.form.as_ref() == Some(form)
-		}) && match (&form.onboarding, &submission.onboarding) {
-			(Some(form), Some(chosen)) => form.complete(chosen),
+		}) else {
+			return false;
+		};
+		(match (&form.onboarding, &submission.onboarding) {
+			(Some(form), Some(chosen)) => form.complete_for(chosen, flow.customize),
 			(_, None) => true,
 			_ => false,
-		} && match (&form.verification, &submission.verification) {
+		}) && match (&form.verification, &submission.verification) {
 			(Some(form), Some(answers)) => form.complete(answers),
 			(_, None) => true,
 			_ => false,
@@ -286,7 +331,7 @@ impl State {
 		} else if self.guild(guild).is_none() {
 			// The server may stay hidden until its rules are accepted; probe the forms directly.
 			if self.onboarding.flow.is_none() {
-				self.start_flow(guild, false);
+				self.start_flow(guild, false, false);
 			}
 		} else {
 			// Already visible without a gate: nothing stands in the way.
@@ -299,7 +344,7 @@ impl State {
 			&& self.gate(guild).is_some_and(|g| g.member.is_some())
 		{
 			if self.needs_onboarding(guild) {
-				self.start_flow(guild, false);
+				self.start_flow(guild, false, false);
 			} else {
 				self.onboarding.watch = None;
 			}
@@ -364,8 +409,21 @@ impl State {
 						if member.is_some_and(|m| !m.pending) {
 							form.verification = None;
 						}
-						if member.is_some_and(|m| m.flags & COMPLETED_ONBOARDING != 0) {
-							form.onboarding = None;
+						if !flow.customize {
+							if member.is_some_and(|m| m.flags & COMPLETED_ONBOARDING != 0) {
+								form.onboarding = None;
+							}
+							// The join questions show, and later mark as seen, only join prompts.
+							if let Some(onboarding) = form.onboarding.as_mut() {
+								onboarding.retain_onboarding();
+							}
+							if form
+								.onboarding
+								.as_ref()
+								.is_some_and(|o| o.prompts.is_empty())
+							{
+								form.onboarding = None;
+							}
 						}
 						if form.is_empty() && !flow.explicit {
 							// Nothing to answer; keep watching only while the member is unknown.
@@ -404,8 +462,25 @@ impl State {
 				match result {
 					Ok(outcome) => {
 						let onboarding = flow.submitted_onboarding;
-						flow.outcome = Some(outcome);
-						self.onboarding.watch = None;
+						let customize = flow.customize;
+						if customize {
+							// Stay on Channels & Roles; the accepted answers are now the saved ones.
+							if let Some(chosen) = flow.submitted.take()
+								&& let Some(saved) =
+									flow.form.as_mut().and_then(|f| f.onboarding.as_mut())
+							{
+								saved.responses = chosen;
+							}
+							if outcome == Outcome::Approved
+								&& let Some(form) = flow.form.as_mut()
+							{
+								form.verification = None;
+							}
+							flow.outcome = (outcome != Outcome::Approved).then_some(outcome);
+						} else {
+							flow.outcome = Some(outcome);
+							self.onboarding.watch = None;
+						}
 						if let Some(member) = self
 							.onboarding
 							.gates
@@ -419,7 +494,7 @@ impl State {
 								member.flags |= COMPLETED_ONBOARDING;
 							}
 						}
-						if outcome == Outcome::Approved {
+						if outcome == Outcome::Approved && !customize {
 							self.onboarding.flow = None;
 							self.status = "You're in · welcome to the server";
 						}
@@ -548,5 +623,214 @@ mod tests {
 			.unwrap();
 		state.watch_onboarding(Id(10));
 		assert!(state.onboarding.flow.is_none());
+	}
+
+	fn questions(responses: Vec<Id>) -> Form {
+		use model::onboarding::{Prompt, PromptOption};
+		let option = |id| PromptOption {
+			id: Id(id),
+			title: "Synthetic option".into(),
+			description: None,
+			emoji: None,
+		};
+		let prompt = |id, in_onboarding, options| Prompt {
+			id: Id(id),
+			title: "Synthetic question".into(),
+			single_select: true,
+			required: true,
+			in_onboarding,
+			options,
+		};
+		Form {
+			verification: None,
+			onboarding: Some(model::onboarding::Onboarding {
+				prompts: vec![
+					prompt(1, true, vec![option(11), option(12)]),
+					prompt(2, false, vec![option(21), option(22)]),
+				],
+				responses,
+			}),
+		}
+	}
+
+	fn gated(flags: u64) -> State {
+		let mut state = State {
+			demo: true,
+			..State::default()
+		};
+		state
+			.apply_onboarding(Event::Gates {
+				snapshot: false,
+				gates: vec![GuildGate {
+					guild: Id(10),
+					features: Some(Features {
+						verification: false,
+						onboarding: true,
+					}),
+					member: Some(MemberGate {
+						pending: false,
+						flags,
+					}),
+				}],
+			})
+			.unwrap();
+		state
+	}
+
+	fn load(state: &mut State, form: Form) -> (bool, bool) {
+		let Some(Command::Onboarding {
+			guild,
+			request,
+			action: Action::Load {
+				verification,
+				onboarding,
+			},
+		}) = state.load_onboarding()
+		else {
+			panic!("expected a form load");
+		};
+		state
+			.apply_onboarding(Event::Loaded {
+				guild,
+				request,
+				result: Ok(Box::new(form)),
+			})
+			.unwrap();
+		(verification, onboarding)
+	}
+
+	#[test]
+	fn completed_member_customize_loads_every_prompt_with_saved_answers() {
+		let mut state = gated(COMPLETED_ONBOARDING);
+		state.open_channels_roles(Id(10));
+		let flow = state.onboarding.flow.as_ref().unwrap();
+		assert!(flow.customize && flow.explicit);
+		assert_eq!(
+			load(&mut state, questions(vec![Id(11), Id(21)])),
+			(false, true),
+			"questions load after completion; rules only while pending"
+		);
+		let onboarding = state
+			.onboarding
+			.flow
+			.as_ref()
+			.unwrap()
+			.form
+			.as_ref()
+			.unwrap();
+		let onboarding = onboarding.onboarding.as_ref().expect("questions kept");
+		assert_eq!(
+			onboarding.prompts.len(),
+			2,
+			"customization-only prompt kept"
+		);
+		assert_eq!(onboarding.responses, [Id(11), Id(21)]);
+	}
+
+	#[test]
+	fn customize_submits_changed_answers_after_completion_and_stays_open() {
+		let mut state = gated(COMPLETED_ONBOARDING);
+		state.open_channels_roles(Id(10));
+		load(&mut state, questions(vec![Id(11), Id(21)]));
+		assert!(
+			state
+				.submit_onboarding(Submission {
+					onboarding: Some(vec![Id(12)]),
+					verification: None,
+				})
+				.is_none(),
+			"Customize requires every shown required prompt"
+		);
+		let Some(Command::Onboarding {
+			guild,
+			request,
+			action: Action::Submit { submission, .. },
+		}) = state.submit_onboarding(Submission {
+			onboarding: Some(vec![Id(12), Id(22)]),
+			verification: None,
+		})
+		else {
+			panic!("expected a customize submission");
+		};
+		assert_eq!(
+			submission.onboarding.as_deref(),
+			Some(&[Id(12), Id(22)][..])
+		);
+		assert!(state.onboarding_command_allowed(guild, request));
+		state.close_channels_roles();
+		assert!(
+			state.onboarding.flow.is_some(),
+			"an outstanding write stays admitted"
+		);
+		state
+			.apply_onboarding(Event::Submitted {
+				guild,
+				request,
+				result: Ok(Outcome::Approved),
+			})
+			.unwrap();
+		let flow = state.onboarding.flow.as_ref().expect("page stays open");
+		assert!(flow.customize && flow.outcome.is_none() && !flow.submitting);
+		let saved = flow.form.as_ref().unwrap().onboarding.as_ref().unwrap();
+		assert_eq!(saved.responses, [Id(12), Id(22)]);
+		state.close_channels_roles();
+		assert!(state.onboarding.flow.is_none());
+	}
+
+	#[test]
+	fn join_flows_keep_skipping_completed_answers_and_customization_prompts() {
+		// A completed member's explicit dialog still has nothing left to answer.
+		let mut state = gated(COMPLETED_ONBOARDING);
+		state.open_onboarding(Id(10));
+		assert!(!state.onboarding.flow.as_ref().unwrap().customize);
+		assert_eq!(load(&mut state, questions(Vec::new())), (false, false));
+		let flow = state.onboarding.flow.as_ref().unwrap();
+		assert!(flow.form.as_ref().is_some_and(Form::is_empty));
+		assert!(
+			state
+				.submit_onboarding(Submission {
+					onboarding: Some(vec![Id(11)]),
+					verification: None,
+				})
+				.is_none()
+		);
+		// An incomplete member answers only join prompts and marks only those as seen.
+		let mut state = gated(0);
+		state.watch_onboarding(Id(10));
+		assert!(!state.onboarding.flow.as_ref().unwrap().customize);
+		assert_eq!(load(&mut state, questions(Vec::new())), (false, true));
+		let form = state
+			.onboarding
+			.flow
+			.as_ref()
+			.unwrap()
+			.form
+			.clone()
+			.unwrap();
+		assert_eq!(form.onboarding.as_ref().unwrap().prompts.len(), 1);
+		let Some(Command::Onboarding {
+			guild,
+			request,
+			action: Action::Submit { form: sent, .. },
+		}) = state.submit_onboarding(Submission {
+			onboarding: Some(vec![Id(11)]),
+			verification: None,
+		})
+		else {
+			panic!("expected a join submission");
+		};
+		assert_eq!(*sent, form);
+		state
+			.apply_onboarding(Event::Submitted {
+				guild,
+				request,
+				result: Ok(Outcome::Approved),
+			})
+			.unwrap();
+		assert!(
+			state.onboarding.flow.is_none(),
+			"the join gate still closes"
+		);
+		assert!(!state.onboarding_incomplete(Id(10)));
 	}
 }

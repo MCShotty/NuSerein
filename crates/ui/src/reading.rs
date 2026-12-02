@@ -525,12 +525,12 @@ mod tests {
 		draw(click(button, false));
 		let nav = draw(vec![]);
 		let back = nav.iter().find(|(s, _)| s == "Back").unwrap().1.center();
-		assert!(nav.iter().any(|(s, _)| s == "Browse Channels"));
+		assert!(nav.iter().any(|(s, _)| s == "Channels & Roles"));
 		draw(click(back, true));
 		draw(click(back, false));
 		let restored = draw(vec![]);
 		assert!(restored.iter().any(|(s, _)| s == "Navigation"));
-		assert!(!restored.iter().any(|(s, _)| s == "Browse Channels"));
+		assert!(!restored.iter().any(|(s, _)| s == "Channels & Roles"));
 		assert_eq!(view.reading_preferences.sidebar_width, saved);
 	}
 	#[test]

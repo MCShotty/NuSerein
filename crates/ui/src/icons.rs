@@ -125,13 +125,15 @@ pub enum Icon {
 	/// Stacked servers, for mutual-server counts.
 	Servers,
 	Fullscreen,
+	/// Saved messages (Discord's Bookmarks), appended after the brand marks.
+	Bookmark,
 	/// Horizontally mirrored reply glyph from the shared atlas.
 	Forward,
 }
 
 impl Icon {
 	/// Canonical atlas cells; Forward reuses the mirrored Reply cell.
-	pub const ALL: [Icon; 107] = [
+	pub const ALL: [Icon; 108] = [
 		Icon::ChevronDown,
 		Icon::ChevronRight,
 		Icon::Gear,
@@ -239,6 +241,7 @@ impl Icon {
 		Icon::DeviceMobile,
 		Icon::Servers,
 		Icon::Fullscreen,
+		Icon::Bookmark,
 	];
 	/// Upstream icon name recorded in `index.tsv`.
 	fn asset(self) -> &'static str {
@@ -350,6 +353,7 @@ impl Icon {
 			Icon::DeviceMobile => "device-mobile",
 			Icon::Servers => "hard-drives",
 			Icon::Fullscreen => "corners-out",
+			Icon::Bookmark => "bookmark-simple",
 		}
 	}
 	fn cell(self) -> usize {

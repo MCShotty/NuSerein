@@ -302,6 +302,14 @@ pub struct MessagingUi {
 	friends: friends::Friends,
 	inbox_open: bool,
 	inbox_controls: inbox::Controls,
+	/// Inbox and Bookmarks icon rects painted this frame (title strip or header fallback) and
+	/// whether each was enabled. The popover hangs below them; a click on an enabled icon is
+	/// the icon's own toggle, not an outside click. Cleared by the popover every frame.
+	inbox_icons: [Option<(egui::Rect, bool)>; 2],
+	/// Last resolved popover anchor, reused while neither icon is painted.
+	inbox_anchor: Option<egui::Rect>,
+	/// Input time of the popover's first open frame, for its one-shot entrance.
+	inbox_opened_at: Option<f64>,
 	account_menu: account_menu::AccountMenu,
 	pub own_presence: model::OwnPresence,
 	/// When the custom status clears itself, in milliseconds since the Unix epoch. The
@@ -368,8 +376,6 @@ pub struct MessagingUi {
 	profile_formatted: markdown::FormatCache,
 	pub reading_preferences: model::ReadingPreferences,
 	pub show_hidden_channels: bool,
-	/// Folds the home list's message requests away; session-local like hover state.
-	message_requests_collapsed: bool,
 	/// Custom emoji that need Nitro stay out of `:` suggestions and are locked in pickers.
 	pub hide_nitro_emojis: bool,
 	/// Profile cosmetics shown on this device; hidden ones are not downloaded.

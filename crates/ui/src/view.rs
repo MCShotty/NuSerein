@@ -1063,10 +1063,21 @@ impl MessagingUi {
 						self.guild,
 						(browse_shortcuts, self.show_hidden_channels),
 						&mut self.channel_menu,
+						&mut self.onboarding,
 						&mut commands,
 					);
 					return;
 				}
+				let (_, workspace_alpha) = design::destination_transition(
+					ui,
+					egui::Id::unique("workspace-destination"),
+					egui::Id::unique((
+						self.guild,
+						state.selected,
+						self.direct_requests_open(state),
+					)),
+				);
+				ui.multiply_opacity(workspace_alpha);
 				let message_surface =
 					design::section_surface(ui, background.chat, design::ImageSection::MessageList);
 				if design::has_section_background(ui)

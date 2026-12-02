@@ -23,13 +23,10 @@ fn sidebar_rank(channel: &Channel) -> (bool, i32, Id) {
 enum Slot {
 	Tree,
 	Roster(Shortcut),
-	/// A pending message request in the home list's collapsible requests section.
-	Request,
 }
 
 enum Row<'a> {
 	Heading(Heading),
-	Requests(usize, bool),
 	Category(&'a Channel, usize),
 	Channel(&'a Channel, Slot, bool),
 	Participant(&'a client_core::voice::RosterEntry),
@@ -38,7 +35,6 @@ enum Row<'a> {
 #[derive(Clone, Copy)]
 enum CachedRow {
 	Heading(Heading),
-	Requests(usize, bool),
 	Category(usize, usize),
 	Channel(usize, Slot, bool),
 	Participant(usize),
@@ -54,7 +50,6 @@ struct CacheKey {
 	show_hidden: bool,
 	hide_muted: bool,
 	relationships: u64,
-	requests_collapsed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -353,23 +348,7 @@ fn rows<'a>(
 			.sum::<usize>()
 	};
 	let mut rows = Vec::new();
-	if guild.is_none() {
-		let mut requests: Vec<_> = channels
-			.iter()
-			.filter(|c| c.guild.is_none() && state.message_request(c.id))
-			.collect();
-		if !requests.is_empty() {
-			requests.sort_unstable_by_key(|c| std::cmp::Reverse((state.channel_activity(c), c.id)));
-			rows.push(Row::Requests(requests.len(), requests_collapsed));
-			if !requests_collapsed {
-				rows.extend(
-					requests
-						.into_iter()
-						.map(|c| Row::Channel(c, Slot::Request, false)),
-				);
-			}
-		}
-	}
+	let _ = requests_collapsed;
 	for section in roster.sections() {
 		rows.push(Row::Heading(section.heading));
 		for channel in &section.channels {
@@ -510,8 +489,7 @@ fn eyebrow_row(ui: &mut egui::Ui, label: &str, row_height: f32) -> egui::Rect {
 fn shelf_row(rows: &[CachedRow], index: usize) -> bool {
 	match rows.get(index).copied() {
 		Some(CachedRow::Heading(heading)) => heading.shelf(),
-		Some(CachedRow::Requests(..)) => true,
-		Some(CachedRow::Channel(_, Slot::Roster(_) | Slot::Request, _)) => true,
+		Some(CachedRow::Channel(_, Slot::Roster(_), _)) => true,
 		Some(CachedRow::Participant(_)) => rows[..index]
 			.iter()
 			.rev()
@@ -581,7 +559,6 @@ impl MessagingUi {
 			show_hidden: self.show_hidden_channels,
 			hide_muted,
 			relationships: state.relationship_view(),
-			requests_collapsed: self.message_requests_collapsed,
 		};
 		if self.channel_cache.key != Some(key) {
 			self.channel_cache.mute_expiry = state.next_mute_deadline();
@@ -624,7 +601,7 @@ impl MessagingUi {
 				&roster,
 				&collapsed,
 				self.show_hidden_channels,
-				self.message_requests_collapsed,
+				false,
 			);
 			if hide_muted {
 				channel_rows.retain(|row| {
@@ -675,7 +652,6 @@ impl MessagingUi {
 				.into_iter()
 				.map(|row| match row {
 					Row::Heading(heading) => CachedRow::Heading(heading),
-					Row::Requests(count, collapsed) => CachedRow::Requests(count, collapsed),
 					Row::Category(c, n) => CachedRow::Category(
 						state.channel_index(c.id).expect("current channel row"),
 						n,
@@ -733,32 +709,6 @@ impl MessagingUi {
 								row_height,
 							);
 							paint_shelf_rule(ui, rect, &self.channel_cache.rows, index);
-						}
-						CachedRow::Requests(count, collapsed) => {
-							let response = category_header(
-								ui,
-								"message-requests",
-								&crate::i18n::translate(Heading::MessageRequests.key()),
-								count,
-								collapsed,
-								row_height,
-								false,
-							);
-							// The count stays visible while folded, so a hidden list still reports.
-							crate::notifications::badge(
-								ui,
-								egui::pos2(
-									response.rect.right() - 16.0,
-									response.rect.bottom() - 13.0,
-								),
-								u32::try_from(count).unwrap_or(u32::MAX),
-								colors.sidebar,
-							);
-							if response.clicked() {
-								self.message_requests_collapsed = !collapsed;
-								self.channel_cache.key = None;
-							}
-							paint_shelf_rule(ui, response.rect, &self.channel_cache.rows, index);
 						}
 						CachedRow::Participant(entry) => {
 							let entry = &state.voice.roster[entry];
@@ -954,7 +904,12 @@ impl MessagingUi {
 							}
 							let hovered = enabled && (response.hovered() || response.has_focus());
 							if active {
-								design::selection_surface(ui, row);
+								design::gliding_selection(
+									ui,
+									egui::Id::unique(("sidebar-selection", self.guild)),
+									egui::Id::unique(("channel", channel.id)),
+									row,
+								);
 							} else if hovered {
 								ui.painter().rect_filled(
 									row,
@@ -1025,13 +980,9 @@ impl MessagingUi {
 								.map_or(if count > 0 { 34.0 } else { 0.0 }, |label| {
 									label.size().x + 12.0
 								});
-							let request = slot == Slot::Request;
 							let trailing = badge_width
-								+ if external.is_some() || request {
-									30.0
-								} else {
-									0.0
-								} + channel_marks::trailing(access);
+								+ if external.is_some() { 30.0 } else { 0.0 }
+								+ channel_marks::trailing(access);
 							let content = egui::Rect::from_min_max(
 								egui::pos2(
 									row.left() + 8.0 + if nested { 14.0 } else { 0.0 },
@@ -1267,30 +1218,6 @@ impl MessagingUi {
 									self.timeline.browser_opening = Some(url.clone());
 								}
 							}
-							if request {
-								let mut ignore = ui.new_child(
-									egui::UiBuilder::new()
-										.max_rect(egui::Rect::from_center_size(
-											row.right_center() - egui::vec2(18.0 + lane, 0.0),
-											egui::Vec2::splat(28.0),
-										))
-										.layout(egui::Layout::left_to_right(egui::Align::Center)),
-								);
-								if crate::icons::button(
-									&mut ignore,
-									crate::icons::Icon::Close,
-									28.0,
-									&language.text("message-request-ignore-tooltip"),
-								)
-								.clicked()
-								{
-									self.user_action =
-										Some(crate::user_menu::Action::MessageRequest {
-											channel: channel.id,
-											accept: false,
-										});
-								}
-							}
 							if let Some(label) = new_label {
 								let pos = row.right_center()
 									- egui::vec2(8.0 + lane + label.size().x, label.size().y * 0.5);
@@ -1302,11 +1229,7 @@ impl MessagingUi {
 									row.right_center()
 										- egui::vec2(
 											20.0 + lane
-												+ if external.is_some() || request {
-													30.0
-												} else {
-													0.0
-												},
+												+ if external.is_some() { 30.0 } else { 0.0 },
 											0.0,
 										),
 									count,
@@ -1847,8 +1770,14 @@ mod tests {
 				.find(|(s, _)| s == "Find conversation")
 				.unwrap()
 				.1;
-			// Friends is the icon-only button pinned to the right of the search row.
-			let friends = egui::pos2(width - 8.0 - 15.0, find.center().y);
+			// Friends sits as a pinned navigation row directly below the search bar.
+			let friends = before
+				.iter()
+				.find(|(s, _)| s == "Friends")
+				.expect("Friends navigation row visible")
+				.1
+				.center();
+			assert!(friends.y > find.bottom());
 			for pressed in [true, false] {
 				render(
 					&mut view,
@@ -2625,7 +2554,7 @@ mod tests {
 				.map(|r| match r {
 					Row::Channel(c, ..) | Row::Category(c, _) => c.id.0,
 					Row::Participant(entry) => entry.participant.user.0,
-					Row::Heading(..) | Row::Requests(..) => 0,
+					Row::Heading(..) => 0,
 				})
 				.collect::<Vec<_>>()
 		};

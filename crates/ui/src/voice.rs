@@ -3469,12 +3469,31 @@ impl MessagingUi {
 						self.voice_popup_content(ui, demo, active, input);
 					});
 				ui.separator();
+				// A left-aligned navigation row, like the popout's other menu rows: it leads
+				// to the Voice & Video settings page rather than acting in place.
+				let colors = design::palette(ui);
 				if ui
-					.add_sized(
-						[ui.available_width(), 32.0],
-						egui::Button::new(crate::i18n::translate(
-							"voice-voice-settings-popup-all-voice-settings",
-						)),
+					.add(
+						egui::Button::new((
+							crate::icons::atom(crate::icons::Icon::Gear, 18.0, colors.muted),
+							design::medium(
+								ui,
+								crate::i18n::translate(
+									"voice-voice-settings-popup-all-voice-settings",
+								),
+								14.0,
+							)
+							.color(colors.text),
+							egui::Atom::grow(),
+							crate::icons::atom(
+								crate::icons::Icon::ChevronRight,
+								16.0,
+								colors.muted,
+							),
+						))
+						.frame_when_inactive(false)
+						.corner_radius(8)
+						.min_size(egui::vec2(ui.available_width(), 32.0)),
 					)
 					.clicked()
 				{

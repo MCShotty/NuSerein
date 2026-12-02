@@ -1252,6 +1252,9 @@ const PREVIEW_PAGES: &[&str] = &[
 	"screen-share",
 	"call-soundboard",
 	"spam-review",
+	"channels-roles",
+	"inbox",
+	"bookmarks",
 	"emoji",
 	"gif-favorites",
 ];
@@ -1260,7 +1263,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let args: Vec<_> = std::env::args().skip(1).collect();
 	let value = |prefix: &str| args.iter().find_map(|arg| arg.strip_prefix(prefix));
 	if !args.iter().any(|arg| arg == "--demo") {
-		return Err("Usage: profile_preview --demo [--output=PATH.png | --smoke | --interactive] [--page=events|event-detail|event-edit|stage|stickers|slash-commands|slash-command-search|slash-command-options|profile|conversation|markdown|embeds|channel-links|channel-link-replies|profile-card|collectibles|member-tags|dm-tags|account|appearance|storage|voice|general|chat|language|keybinds|extensions|server|server-engagement|server-safety|server-emoji|server-stickers|server-members|server-roles|server-invites|server-integrations|server-audit-log|server-soundboard|server-automod|server-moderation|server-applications|server-access|server-bans|server-mfa|mod-view|force-sync|channels|screen-share|emoji|gif-favorites] [--screen-audio-controls] [--video-backend=ffmpeg] [--video-codec=h264|h265|av1] [--camera-resolution=480p|720p|1080p|1440p|4k|8k] [--camera-fps=15|30|60] [--command=help|weather] [--themes] [--extension=ID] [--thumbnail] [--voice-debug | --voice-connection] [--voice-channel-status] [--lavasr] [--width=1120] [--height=760] [--scroll=PIXELS] [--light] [--compact] [--inline-media] [--conversation-qol] [--reaction-history] [--metrics=PATH.json] [--timeline-churn] [--media-embeds] [--provider-embed] [--transparency=0..100]".into());
+		return Err("Usage: profile_preview --demo [--output=PATH.png | --smoke | --interactive] [--page=events|event-detail|event-edit|stage|stickers|slash-commands|slash-command-search|slash-command-options|profile|conversation|markdown|embeds|channel-links|channel-link-replies|profile-card|collectibles|member-tags|dm-tags|account|appearance|storage|voice|general|chat|language|keybinds|extensions|server|server-engagement|server-safety|server-emoji|server-stickers|server-members|server-roles|server-invites|server-integrations|server-audit-log|server-soundboard|server-automod|server-moderation|server-applications|server-access|server-bans|server-mfa|mod-view|force-sync|channels|channels-roles|inbox|bookmarks|screen-share|emoji|gif-favorites] [--screen-audio-controls] [--video-backend=ffmpeg] [--video-codec=h264|h265|av1] [--camera-resolution=480p|720p|1080p|1440p|4k|8k] [--camera-fps=15|30|60] [--command=help|weather] [--themes] [--extension=ID] [--thumbnail] [--voice-debug | --voice-connection] [--voice-channel-status] [--lavasr] [--width=1120] [--height=760] [--scroll=PIXELS] [--light] [--compact] [--inline-media] [--conversation-qol] [--reaction-history] [--metrics=PATH.json] [--timeline-churn] [--media-embeds] [--provider-embed] [--transparency=0..100]".into());
 	}
 	if args.iter().any(|arg| arg == "--list-pages") {
 		println!(
@@ -1845,7 +1848,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 						});
 					}
 				}
-			} else if page == "channels" {
+			} else if page == "channels" || page == "channels-roles" {
 				// The historical fixture omits this setting; demonstrate the loaded
 				// controls while separate regressions cover unknown preferences.
 				state.apply(client_core::Envelope {
@@ -1864,7 +1867,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 						},
 					),
 				});
-				messaging.preview_browse_channels(&mut state, model::Id(10));
+				if page == "channels-roles" {
+					messaging.preview_channels_roles(
+						&mut state,
+						model::Id(10),
+						friends_tab == "browse",
+						Some(test_support::onboarding_form()),
+					);
+				} else {
+					messaging.preview_browse_channels(&mut state, model::Id(10));
+				}
+			} else if page == "inbox" || page == "bookmarks" {
+				prime_conversation(&mut state, false);
+				messaging.preview_inbox(&mut state, page == "bookmarks");
 			} else if page == "force-sync" {
 				messaging.preview_force_sync();
 			} else if page == "mod-view" {

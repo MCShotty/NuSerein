@@ -73,6 +73,13 @@ impl RequestView {
 			Self::Spam => "friends-no-spam-requests",
 		}
 	}
+	fn empty_help(self) -> &'static str {
+		match self {
+			Self::Incoming => "friends-no-incoming-help",
+			Self::Outgoing => "friends-no-outgoing-help",
+			Self::Spam => "friends-no-spam-requests-help",
+		}
+	}
 }
 impl Friends {
 	fn matches(&self, state: &State, user: &model::User, query: &str) -> bool {
@@ -1032,7 +1039,7 @@ impl MessagingUi {
 				if reset_scroll {
 					crate::scroll::reset_wheel(ui.ctx());
 				}
-				ui.add_space(16.0);
+				ui.add_space(12.0);
 				let query = self.friends.query.trim().to_lowercase();
 				let mut rows: Vec<_> = state
 					.pending_friends()
@@ -1049,32 +1056,32 @@ impl MessagingUi {
 				rows.sort_unstable_by(|a, b| a.0.name.cmp(&b.0.name).then(a.0.id.cmp(&b.0.id)));
 				if rows.is_empty() {
 					let (title, detail) = if !known {
-						(language.text("friends-requests-unavailable"), String::new())
+						("friends-requests-unavailable", "friends-loading-help")
 					} else if !query.is_empty() {
-						(
-							language.text("friends-no-request-search"),
-							language.text("friends-try-different"),
-						)
+						("friends-no-request-search", "friends-try-different")
 					} else {
-						(language.text(self.friends.requests.empty()), String::new())
+						(
+							self.friends.requests.empty(),
+							self.friends.requests.empty_help(),
+						)
 					};
-					design::empty_state(ui, Icon::People, &title, &detail);
+					design::empty_state(
+						ui,
+						Icon::People,
+						&language.text(title),
+						&language.text(detail),
+					);
 					return;
 				}
+				ui.spacing_mut().item_spacing.y = 0.0;
 				section_label(
 					ui,
-					design::eyebrow(
-						ui,
-						format!(
-							"{} — {}",
-							language.text(self.friends.requests.label()),
-							rows.len()
-						),
-						colors.muted,
+					&format!(
+						"{} \u{2014} {}",
+						language.text(self.friends.requests.label()),
+						rows.len()
 					),
 				);
-				ui.add_space(8.0);
-				ui.spacing_mut().item_spacing.y = 0.0;
 				let enabled = known
 					&& !state.user_action_pending()
 					&& (state.demo || state.gateway_connected);
@@ -1114,13 +1121,17 @@ impl MessagingUi {
 							self.avatars.show_plain(
 								&mut ui.new_child(egui::UiBuilder::new().max_rect(layout.avatar)),
 								user,
-								40.0,
+								AVATAR,
 								state.demo,
 							);
-							let mut text =
-								ui.new_child(egui::UiBuilder::new().max_rect(layout.text));
+							let mut text = ui.new_child(
+								egui::UiBuilder::new()
+									.max_rect(layout.text)
+									.layout(egui::Layout::top_down(egui::Align::Min)),
+							);
 							text.style_mut().interaction.selectable_labels = false;
 							text.spacing_mut().item_spacing.y = 1.0;
+							text.spacing_mut().interact_size.y = 0.0;
 							design::truncated_label(
 								&mut text,
 								design::semibold(ui, state.user_display_name(user), 15.0)
@@ -1161,12 +1172,13 @@ impl MessagingUi {
 										Icon::Check,
 										&language.text("friends-accept-request"),
 										colors.positive,
+										hot,
 									)
 									.clicked()
 								{
 									resolve = Some((user.id, true));
 								}
-								if round_action(ui, Icon::Close, &reject_label, colors.danger)
+								if round_action(ui, Icon::Close, &reject_label, colors.danger, hot)
 									.clicked()
 								{
 									resolve = Some((user.id, false));
@@ -1222,42 +1234,17 @@ impl MessagingUi {
 								icons::inline(ui, Icon::People, 20.0, colors.muted);
 								ui.label(design::workspace_title(ui, language.text("friends")));
 								let (rule, _) =
-									ui.allocate_exact_size(vec2(17.0, 24.0), egui::Sense::hover());
+									ui.allocate_exact_size(vec2(9.0, 24.0), egui::Sense::hover());
 								ui.painter().vline(
 									rule.center().x,
 									rule.y_range(),
 									egui::Stroke::new(1.0, colors.border),
 								);
-								for (tab, title) in [
-									(Tab::Online, language.text("friends-online")),
-									(Tab::All, language.text("friends-all")),
-									(Tab::Pending, language.text("friends-pending")),
-									(Tab::Restricted, language.text("friends-blocked-ignored")),
-									(Tab::Add, language.text("friends-add")),
-								] {
-									let count = (tab == Tab::Pending
-										&& state.friend_requests_known())
-									.then(|| {
-										state
-											.pending_friends()
-											.filter(|(user, _, incoming)| {
-												*incoming && !state.friend_request_is_spam(user.id)
-											})
-											.count()
-									})
-									.filter(|count| *count > 0);
-									if header_tab(
-										ui,
-										&title,
-										count,
-										self.friends.tab == tab,
-										tab == Tab::Add,
-									)
-									.clicked() && self.friends.tab != tab
-									{
-										self.friends.tab = tab;
-										self.friends.query.clear();
-									}
+								if let Some(tab) =
+									header_tabs(ui, state, language, self.friends.tab)
+								{
+									self.friends.tab = tab;
+									self.friends.query.clear();
 								}
 							});
 						},
@@ -1334,65 +1321,56 @@ impl MessagingUi {
 				}
 				#[cfg(not(feature = "demo"))]
 				let _ = search;
-				ui.add_space(20.0);
+				ui.add_space(12.0);
 				self.friends.sync_list(state);
-				section_label(
-					ui,
-					design::eyebrow(
-						ui,
-						format!(
-							"{} \u{2014} {}",
-							match self.friends.tab {
-								Tab::All => language.text("friends-all-heading"),
-								Tab::Restricted => language.text("friends-blocked-heading"),
-								_ => language.text("friends-online"),
-							},
-							self.friends.list.len()
-						),
-						colors.muted,
-					),
-				);
-				ui.add_space(8.0);
 				ui.spacing_mut().item_spacing.y = 0.0;
 				if self.friends.list.is_empty() {
+					let restricted = self.friends.tab == Tab::Restricted;
 					let searching = !self.friends.query.trim().is_empty();
-					let title =
-						if self.friends.tab == Tab::Restricted && !state.restricted_users_known() {
-							language.text("friends-blocked-unavailable")
-						} else if self.friends.tab != Tab::Restricted && !state.friends_known() {
-							language.text("friends-unavailable")
-						} else if searching {
-							language.text(if self.friends.tab == Tab::Restricted {
+					let (title, detail) = if restricted && !state.restricted_users_known() {
+						("friends-blocked-unavailable", "friends-loading-help")
+					} else if !restricted && !state.friends_known() {
+						("friends-unavailable", "friends-loading-help")
+					} else if searching {
+						(
+							if restricted {
 								"friends-no-blocked-search"
 							} else {
 								"friends-no-search"
-							})
-						} else if self.friends.tab == Tab::Restricted {
-							language.text("friends-no-blocked")
-						} else if self.friends.tab == Tab::All {
-							language.text("friends-none-yet")
-						} else {
-							language.text("friends-none-online")
-						};
-					let detail = if searching {
-						language.text("friends-try-different")
-					} else if self.friends.tab == Tab::Restricted {
-						language.text("friends-blocked-help")
+							},
+							"friends-try-different",
+						)
+					} else if restricted {
+						("friends-no-blocked", "friends-blocked-help")
+					} else if self.friends.tab == Tab::All {
+						("friends-none-yet", "friends-add-help")
 					} else {
-						language.text("friends-add-help")
+						("friends-none-online", "friends-none-online-help")
 					};
 					design::empty_state(
 						ui,
-						if self.friends.tab == Tab::Restricted {
+						if restricted {
 							Icon::ShieldWarning
 						} else {
 							Icon::People
 						},
-						&title,
-						&detail,
+						&language.text(title),
+						&language.text(detail),
 					);
 					return;
 				}
+				section_label(
+					ui,
+					&format!(
+						"{} \u{2014} {}",
+						match self.friends.tab {
+							Tab::All => language.text("friends-all-heading"),
+							Tab::Restricted => language.text("friends-blocked-heading"),
+							_ => language.text("friends-online"),
+						},
+						self.friends.list.len()
+					),
+				);
 				let mut after_hot = false;
 				self.scroll
 					.attach(
@@ -1478,7 +1456,7 @@ impl MessagingUi {
 									&mut ui
 										.new_child(egui::UiBuilder::new().max_rect(layout.avatar)),
 									user,
-									40.0,
+									AVATAR,
 									state.demo,
 								);
 								if let Some(status) = status {
@@ -1568,6 +1546,7 @@ impl MessagingUi {
 												Icon::Threads,
 												&language.text("friends-message"),
 												colors.text_strong,
+												hot,
 											)
 										})
 										.inner;
@@ -1580,6 +1559,7 @@ impl MessagingUi {
 									Icon::More,
 									&language.text("friends-more"),
 									colors.text_strong,
+									hot,
 								);
 								egui::Popup::menu(&more).show(|ui| {
 									user_menu::contents(
@@ -1603,17 +1583,21 @@ impl MessagingUi {
 	}
 }
 
-/// List heading aligned with the row content inset.
-fn section_label(ui: &mut egui::Ui, text: RichText) {
+/// List heading aligned with the row content inset: 12px semibold caps with open tracking,
+/// set closer to the rows it labels than to the controls above it.
+fn section_label(ui: &mut egui::Ui, text: &str) {
+	let colors = design::palette(ui);
 	ui.horizontal(|ui| {
 		ui.spacing_mut().interact_size.y = 0.0;
 		ui.add_space(10.0);
-		ui.label(text);
+		ui.label(design::eyebrow(ui, text, colors.muted).extra_letter_spacing(0.24));
 	});
+	ui.add_space(8.0);
 }
 
 /// Row height shared by the friend, request and restricted lists.
 const ROW: f32 = 62.0;
+const AVATAR: f32 = 32.0;
 const ACTION: f32 = 36.0;
 const ACTION_GAP: f32 = 10.0;
 
@@ -1631,16 +1615,17 @@ impl RowLayout {
 			egui::pos2(inner.right() - width, rect.center().y - ACTION / 2.0),
 			egui::pos2(inner.right(), rect.center().y + ACTION / 2.0),
 		);
+		let text_left = inner.left() + AVATAR + 12.0;
 		Self {
 			avatar: egui::Rect::from_min_size(
-				egui::pos2(inner.left(), rect.center().y - 20.0),
-				vec2(40.0, 40.0),
+				egui::pos2(inner.left(), rect.center().y - AVATAR / 2.0),
+				egui::Vec2::splat(AVATAR),
 			),
 			text: egui::Rect::from_min_max(
-				egui::pos2(inner.left() + 52.0, rect.center().y - 19.0),
+				egui::pos2(text_left, rect.center().y - 17.0),
 				egui::pos2(
-					(actions.left() - 12.0).max(inner.left() + 53.0),
-					rect.center().y + 21.0,
+					(actions.left() - 12.0).max(text_left + 1.0),
+					rect.center().y + 19.0,
 				),
 			),
 			actions,
@@ -1671,22 +1656,35 @@ fn person_row(
 	(rect, response, hot)
 }
 
-/// Round row action; `tint` colours the glyph while hovered.
-fn round_action(ui: &mut egui::Ui, icon: Icon, label: &str, tint: Color32) -> egui::Response {
+/// Round row action. It rests quietly on the list and strengthens with its row, so a row's
+/// actions read as one group; `tint` colours the glyph while the button itself is targeted.
+fn round_action(
+	ui: &mut egui::Ui,
+	icon: Icon,
+	label: &str,
+	tint: Color32,
+	row_hot: bool,
+) -> egui::Response {
 	let colors = design::palette(ui);
 	let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(ACTION), egui::Sense::click());
 	let enabled = ui.is_enabled();
 	let hot = enabled && (response.hovered() || response.has_focus());
-	let painter = ui.painter();
-	painter.circle_filled(
-		rect.center(),
-		ACTION / 2.0,
-		if hot {
-			design::mix(colors.base, colors.text, 0.08)
-		} else {
-			colors.base
-		},
+	// A 100 ms hand-off between rest and row hover; snaps under Reduce interface motion.
+	let lift = ui.ctx().animate_bool_with_time(
+		response.id.with("row-hot"),
+		row_hot || hot,
+		design::motion_duration(ui, 0.1),
 	);
+	let rest = design::mix(colors.chat, colors.base, 0.55);
+	let fill = if enabled && response.is_pointer_button_down_on() {
+		design::mix(colors.base, colors.text, 0.04)
+	} else if hot {
+		design::mix(colors.base, colors.text, 0.1)
+	} else {
+		rest.lerp_to_gamma(colors.base, lift)
+	};
+	let painter = ui.painter();
+	painter.circle_filled(rect.center(), ACTION / 2.0, fill);
 	if response.has_focus() {
 		painter.circle_stroke(
 			rect.center(),
@@ -1703,97 +1701,109 @@ fn round_action(ui: &mut egui::Ui, icon: Icon, label: &str, tint: Color32) -> eg
 		} else if hot {
 			tint
 		} else {
-			colors.text
+			colors.muted.lerp_to_gamma(colors.text, lift)
 		},
 	);
 	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
 	response.on_hover_text(label)
 }
 
-/// Pill tab in the friends header; `accent` is the filled Add Friend call to action.
-fn header_tab(
+/// Incoming, non-spam friend requests, as shown on the Pending tab badge.
+fn pending_badge(state: &State) -> u32 {
+	if !state.friend_requests_known() {
+		return 0;
+	}
+	let count = state
+		.pending_friends()
+		.filter(|(user, _, incoming)| *incoming && !state.friend_request_is_spam(user.id))
+		.count();
+	u32::try_from(count).unwrap_or(u32::MAX)
+}
+
+/// The Friends header: Online, All, Pending and Blocked as gliding header tabs, then the
+/// filled Add Friend button. Returns the destination chosen this frame.
+fn header_tabs(
 	ui: &mut egui::Ui,
-	title: &str,
-	count: Option<usize>,
-	selected: bool,
-	accent: bool,
-) -> egui::Response {
+	state: &State,
+	language: crate::i18n::Language,
+	current: Tab,
+) -> Option<Tab> {
+	const TABS: [Tab; 4] = [Tab::Online, Tab::All, Tab::Pending, Tab::Restricted];
+	let labels = [
+		language.text("friends-online"),
+		language.text("friends-all"),
+		language.text("friends-pending"),
+		language.text("friends-blocked-ignored"),
+	];
+	let labels = labels.each_ref().map(String::as_str);
+	// Out of range while Add Friend is open, so no header tab claims the selection.
+	let selected = TABS
+		.iter()
+		.position(|tab| *tab == current)
+		.unwrap_or(TABS.len());
+	let mut chosen = design::tab_bar(
+		ui,
+		"friends-tabs",
+		&labels,
+		&[(2, pending_badge(state))],
+		selected,
+	)
+	.map(|index| TABS[index]);
+	if add_friend_button(ui, &language.text("friends-add"), current == Tab::Add).clicked()
+		&& current != Tab::Add
+	{
+		chosen = Some(Tab::Add);
+	}
+	chosen
+}
+
+/// Discord's small filled Add Friend button after the header tabs. It reads as a call to
+/// action until its page opens, then settles into a tinted selected state.
+fn add_friend_button(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
 	let colors = design::palette(ui);
-	let font = egui::FontId::new(14.0, design::medium_family(ui.ctx()));
-	let galley = ui
-		.painter()
-		.layout_no_wrap(title.to_owned(), font, Color32::WHITE);
-	let badge = count.map(|count| {
-		ui.painter().layout_no_wrap(
-			if count > 99 {
-				"99+".to_owned()
-			} else {
-				count.to_string()
-			},
-			egui::FontId::new(11.0, design::semibold_family(ui.ctx())),
-			Color32::WHITE,
-		)
-	});
-	let badge_width = badge.as_ref().map_or(0.0, |b| b.size().x.max(8.0) + 14.0);
-	let (rect, response) = ui.allocate_exact_size(
-		vec2(galley.size().x + 20.0 + badge_width, 30.0),
-		egui::Sense::click(),
+	let galley = ui.painter().layout_no_wrap(
+		label.to_owned(),
+		egui::FontId::new(14.0, design::medium_family(ui.ctx())),
+		Color32::WHITE,
 	);
-	let hot = response.hovered() || response.has_focus();
-	let (fill, text) = if accent && selected {
-		(colors.accent.gamma_multiply(0.18), colors.accent)
-	} else if accent {
-		(
-			if hot {
-				colors.accent.linear_multiply(1.1)
-			} else {
-				colors.accent
-			},
-			colors.accent_text,
-		)
-	} else if selected {
-		(colors.selected, colors.text_strong)
+	let (rect, response) =
+		ui.allocate_exact_size(vec2(galley.size().x + 20.0, 28.0), egui::Sense::click());
+	let enabled = ui.is_enabled();
+	response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, enabled, selected, label));
+	let hot = enabled && (response.hovered() || response.has_focus());
+	// Cross-fade between call to action and open page; snaps under Reduce interface motion.
+	let open = ui.ctx().animate_bool_with_time(
+		response.id.with("open"),
+		selected,
+		design::motion_duration(ui, 0.15),
+	);
+	let call = colors.positive_fill();
+	let call = if enabled && response.is_pointer_button_down_on() {
+		design::mix(call, Color32::BLACK, 0.12)
 	} else if hot {
-		(colors.hover, colors.text)
+		design::mix(call, Color32::WHITE, 0.08)
 	} else {
-		(Color32::TRANSPARENT, colors.muted)
+		call
+	};
+	let tint = colors
+		.positive
+		.gamma_multiply(if hot { 0.22 } else { 0.16 });
+	let (fill, text) = if enabled {
+		(
+			call.lerp_to_gamma(tint, open),
+			Color32::WHITE.lerp_to_gamma(colors.positive, open),
+		)
+	} else {
+		(colors.raised, colors.muted)
 	};
 	let painter = ui.painter();
-	if selected && !accent {
-		design::selection_surface(ui, rect);
-	} else {
-		painter.rect_filled(rect, 6, fill);
-	}
-	if response.has_focus() {
-		painter.rect_stroke(
-			rect.expand(1.0),
-			7,
-			egui::Stroke::new(2.0, colors.accent),
-			egui::StrokeKind::Outside,
-		);
-	}
-	let left = rect.left() + 10.0;
+	painter.rect_filled(rect, 6, fill);
 	painter.galley_with_override_text_color(
-		egui::pos2(left, rect.center().y - galley.size().y / 2.0),
-		galley.clone(),
+		egui::pos2(rect.left() + 10.0, rect.center().y - galley.size().y / 2.0),
+		galley,
 		text,
 	);
-	if let Some(badge) = badge {
-		let pill = egui::Rect::from_center_size(
-			egui::pos2(
-				left + galley.size().x + 6.0 + badge_width / 2.0 - 3.0,
-				rect.center().y,
-			),
-			vec2(badge.size().x.max(8.0) + 8.0, 16.0),
-		);
-		painter.rect_filled(pill, 8, colors.danger_fill());
-		painter.galley_with_override_text_color(
-			pill.center() - badge.size() / 2.0,
-			badge,
-			Color32::WHITE,
-		);
-	}
-	response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, selected, title));
+	design::focus_outline(ui, &response, 6);
 	response
 }
 
@@ -1943,47 +1953,48 @@ fn paint_spam_preview_text(ui: &mut egui::Ui, content: &str) {
 	}
 }
 
-/// Rounded search field with a trailing search glyph that becomes a clear button.
+/// Height of the Friends and requests search fields.
+const SEARCH: f32 = 34.0;
+
+/// Rounded 34px search field with a trailing search glyph that becomes a clear button.
 fn search(ui: &mut egui::Ui, query: &mut String, id: egui::Id, hint: &str) -> egui::Response {
 	let colors = design::palette(ui);
-	let frame = egui::Frame::new()
-		.fill(colors.base)
-		.corner_radius(8)
-		.inner_margin(egui::Margin::symmetric(12, 6))
-		.show(ui, |ui| {
-			ui.horizontal(|ui| {
-				let mut edit = ui.add(
-					egui::TextEdit::singleline(query)
-						.align(egui::Align2::LEFT_CENTER)
-						.id(id)
-						.hint_text(hint)
-						.char_limit(128)
-						.frame(egui::Frame::NONE)
-						.desired_width((ui.available_width() - 30.0).max(40.0)),
-				);
-				ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-					if query.is_empty() {
-						icons::inline(ui, Icon::Search, 18.0, colors.muted);
-					} else if icons::button(
-						ui,
-						Icon::Close,
-						22.0,
-						&crate::i18n::translate("friends-search-clear-search"),
-					)
-					.clicked()
-					{
-						query.clear();
-						edit.mark_changed();
-						edit.request_focus();
-					}
-				});
-				edit
-			})
-			.inner
-		});
-	let edit = frame.inner;
+	let (rect, _) =
+		ui.allocate_exact_size(vec2(ui.available_width(), SEARCH), egui::Sense::hover());
+	ui.painter().rect_filled(rect, 8, colors.base);
+	let mut field = ui.new_child(
+		egui::UiBuilder::new()
+			.max_rect(rect.shrink2(vec2(10.0, 0.0)))
+			.layout(egui::Layout::left_to_right(egui::Align::Center)),
+	);
+	field.spacing_mut().item_spacing.x = 6.0;
+	let mut edit = field.add(
+		egui::TextEdit::singleline(query)
+			.align(egui::Align2::LEFT_CENTER)
+			.id(id)
+			.hint_text(hint)
+			.char_limit(128)
+			.frame(egui::Frame::NONE)
+			.desired_width((field.available_width() - 28.0).max(40.0)),
+	);
+	field.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+		if query.is_empty() {
+			icons::inline(ui, Icon::Search, 18.0, colors.muted);
+		} else if icons::button(
+			ui,
+			Icon::Close,
+			22.0,
+			&crate::i18n::translate("friends-search-clear-search"),
+		)
+		.clicked()
+		{
+			query.clear();
+			edit.mark_changed();
+			edit.request_focus();
+		}
+	});
 	ui.painter().rect_stroke(
-		frame.response.rect,
+		rect,
 		8,
 		if edit.has_focus() {
 			egui::Stroke::new(2.0, colors.accent)
@@ -2467,6 +2478,178 @@ mod tests {
 		assert!(
 			!labels.iter().any(|(text, _)| text.contains("```")),
 			"raw markdown fences should not leak into preview: {labels:?}"
+		);
+	}
+
+	fn click(pos: egui::Pos2) -> Vec<egui::Event> {
+		let button = |pressed| egui::Event::PointerButton {
+			pos,
+			button: egui::PointerButton::Primary,
+			pressed,
+			modifiers: egui::Modifiers::NONE,
+		};
+		vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+	}
+
+	/// Runs one Friends page frame and returns its text labels and the root repaint delay.
+	fn friends_frame(
+		ctx: &egui::Context,
+		view: &mut MessagingUi,
+		state: &mut State,
+		time: &mut f64,
+		events: Vec<egui::Event>,
+	) -> (Vec<(String, egui::Rect)>, std::time::Duration) {
+		*time += 1.0 / 60.0;
+		let mut commands = Vec::new();
+		let output = ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					egui::vec2(960.0, 640.0),
+				)),
+				time: Some(*time),
+				events,
+				..Default::default()
+			},
+			|ui| view.friends_page(ui, state, &mut commands),
+		);
+		let mut labels = Vec::new();
+		for shape in &output.shapes {
+			crate::test_ui::logical_text(&shape.shape, &mut labels);
+		}
+		let delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+		output.drop_without_applying_deltas();
+		(labels, delay)
+	}
+
+	/// The topmost label with exactly this text: header tabs sit above any row status text.
+	fn topmost(labels: &[(String, egui::Rect)], text: &str) -> egui::Rect {
+		labels
+			.iter()
+			.filter(|(label, _)| label == text)
+			.map(|(_, rect)| *rect)
+			.min_by(|a, b| a.top().total_cmp(&b.top()))
+			.unwrap_or_else(|| panic!("{text:?} missing from {labels:?}"))
+	}
+
+	#[test]
+	fn friends_header_keeps_tabs_and_add_friend_on_one_row_and_switches_destinations() {
+		let ctx = egui::Context::default();
+		design::apply(&ctx);
+		design::set_reduced_motion(&ctx, true);
+		let mut state = test_support::friends_demo_state();
+		let mut view = MessagingUi::default();
+		let language = view.language;
+		let mut time = 0.0;
+		assert_eq!(pending_badge(&state), 1, "one incoming, non-spam request");
+
+		friends_frame(&ctx, &mut view, &mut state, &mut time, vec![]);
+		let (labels, _) = friends_frame(&ctx, &mut view, &mut state, &mut time, vec![]);
+		let header = [
+			"friends-online",
+			"friends-all",
+			"friends-pending",
+			"friends-blocked-ignored",
+			"friends-add",
+		]
+		.map(|key| topmost(&labels, &language.text(key)));
+		for pair in header.windows(2) {
+			assert!(
+				(pair[0].center().y - pair[1].center().y).abs() < 4.0,
+				"header destinations share one row: {header:?}"
+			);
+			assert!(
+				pair[0].right() < pair[1].left(),
+				"header reads left to right: {header:?}"
+			);
+		}
+		let sections = labels
+			.iter()
+			.filter(|(text, _)| text.contains('\u{2014}'))
+			.collect::<Vec<_>>();
+		assert_eq!(sections.len(), 1, "one section label: {sections:?}");
+		assert!(
+			sections[0]
+				.0
+				.ends_with(&format!("\u{2014} {}", view.friends.list.len())),
+			"the section label counts the listed friends: {sections:?}"
+		);
+		assert_eq!(
+			sections[0].0,
+			sections[0].0.to_uppercase(),
+			"section labels are caps"
+		);
+		assert!(sections[0].1.top() > header[0].bottom());
+
+		view.friends.query = "avery".into();
+		friends_frame(
+			&ctx,
+			&mut view,
+			&mut state,
+			&mut time,
+			click(header[4].center()),
+		);
+		assert!(view.friends.tab == Tab::Add, "Add Friend opens its page");
+		assert!(
+			view.friends.query.is_empty(),
+			"switching destinations clears the search"
+		);
+
+		let (labels, _) = friends_frame(&ctx, &mut view, &mut state, &mut time, vec![]);
+		let blocked = topmost(&labels, &language.text("friends-blocked-ignored"));
+		friends_frame(
+			&ctx,
+			&mut view,
+			&mut state,
+			&mut time,
+			click(blocked.center()),
+		);
+		assert!(
+			view.friends.tab == Tab::Restricted,
+			"header tabs leave Add Friend"
+		);
+
+		// Under Reduce interface motion the switch snaps: once the pointer leaves, the page
+		// settles without scheduling another frame.
+		friends_frame(
+			&ctx,
+			&mut view,
+			&mut state,
+			&mut time,
+			vec![egui::Event::PointerGone],
+		);
+		let mut delay = std::time::Duration::ZERO;
+		for _ in 0..4 {
+			delay = friends_frame(&ctx, &mut view, &mut state, &mut time, vec![]).1;
+		}
+		assert_eq!(
+			delay,
+			std::time::Duration::MAX,
+			"no idle repaints after a tab switch"
+		);
+	}
+
+	#[test]
+	fn friends_empty_search_uses_the_shared_empty_state_without_a_section_label() {
+		let ctx = egui::Context::default();
+		design::apply(&ctx);
+		let mut state = test_support::friends_demo_state();
+		let mut view = MessagingUi::default();
+		let language = view.language;
+		view.friends.tab = Tab::Restricted;
+		view.friends.query = "no synthetic user matches this".into();
+		let mut time = 0.0;
+		friends_frame(&ctx, &mut view, &mut state, &mut time, vec![]);
+		let (labels, _) = friends_frame(&ctx, &mut view, &mut state, &mut time, vec![]);
+		let has = |key: &str| {
+			let text = language.text(key);
+			labels.iter().any(|(label, _)| *label == text)
+		};
+		assert!(has("friends-no-blocked-search"), "{labels:?}");
+		assert!(has("friends-try-different"), "{labels:?}");
+		assert!(
+			!labels.iter().any(|(text, _)| text.contains('\u{2014}')),
+			"empty lists do not announce a count: {labels:?}"
 		);
 	}
 }

@@ -359,3 +359,64 @@ fn resize_handles_leave_caption_clicks_to_close() {
 		);
 	}
 }
+
+#[test]
+fn title_strip_inbox_and_bookmarks_icons_toggle_their_surfaces() {
+	let ctx = egui::Context::default();
+	crate::design::apply(&ctx);
+	let mut state = test_support::demo_state();
+	let mut view = MessagingUi::default();
+	let run = |view: &mut MessagingUi, state: &mut State, events: Vec<InputEvent>| {
+		let mut commands = Vec::new();
+		let output = ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					egui::vec2(1200.0, 600.0),
+				)),
+				focused: true,
+				events,
+				..Default::default()
+			},
+			|ui| {
+				view.title_bar(ui, state, &mut commands, "Synthetic context title");
+			},
+		);
+		output.drop_without_applying_deltas();
+		commands
+	};
+	run(&mut view, &mut state, vec![]);
+	let inbox_rect = view.inbox_icons[0]
+		.expect("inbox icon painted in title strip")
+		.0;
+	let bookmarks_rect = view.inbox_icons[1]
+		.expect("bookmarks icon painted in title strip")
+		.0;
+	assert!(bookmarks_rect.right() <= inbox_rect.left() + 1.0);
+	for pressed in [true, false] {
+		run(
+			&mut view,
+			&mut state,
+			pointer(bookmarks_rect.center(), PointerButton::Primary, pressed),
+		);
+	}
+	assert!(view.inbox_open);
+	assert!(view.inbox_surface_active(true));
+	for pressed in [true, false] {
+		run(
+			&mut view,
+			&mut state,
+			pointer(inbox_rect.center(), PointerButton::Primary, pressed),
+		);
+	}
+	assert!(view.inbox_open);
+	assert!(view.inbox_surface_active(false));
+	for pressed in [true, false] {
+		run(
+			&mut view,
+			&mut state,
+			pointer(inbox_rect.center(), PointerButton::Primary, pressed),
+		);
+	}
+	assert!(!view.inbox_open);
+}

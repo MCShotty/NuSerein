@@ -6,7 +6,7 @@
 fetched through the jsDelivr npm mirror on September 10, 2026. The unmodified license is
 `LICENSE` and is staged in both packages as `licenses/Phosphor-Icons-MIT.txt`.
 
-Ninety-four unmodified Phosphor `assets/fill/*.svg` and `assets/bold/*.svg` files are scaled
+Ninety-five unmodified Phosphor `assets/fill/*.svg` and `assets/bold/*.svg` files are scaled
 to 56×56 pixels, filled white, and rasterized by `resvg` 0.45.1 into one transparent PNG atlas
 with 64×64 cells (8 columns, 14 rows). `headphones-slash` is derived from `headphones-fill.svg`
 by masking a diagonal knockout and adding a 16-unit round-capped stroke, matching the style of
@@ -26,10 +26,11 @@ legal disclaimer applies. The license file is staged in both packages as
 One repository-drawn glyph, `thread.svg` (four slanted round-capped bars on the same 256-unit
 grid), marks threads; it is rasterized with the Phosphor set and carries no upstream license.
 
-- `atlas.png`: 512×896 RGBA, 58,189 bytes.
-  SHA-256 `8ffa076cb9969f3dfb337f18dba24a9c53670dd77e55637b0bc3600c1866c227`.
+- `atlas.png`: 512×896 indexed PNG with alpha (decodes to RGBA), 26,748 bytes after
+  `oxipng -o max --strip all`.
+  SHA-256 `f5be640301e64416c9fc1ebc4cf688e26befa3e9169f99efbf6103bf50473ae6`.
 - `index.tsv`: icon name, tab, zero-based cell; SHA-256
-  `cc8a5f5cebe0bcb916e6a12c4dae58c6feabee0487b2ca3e8bb1a3f1c6f378de`.
+  `5fa46e979b219948cb53a0157e73ffb6befd2e87b66d33de859165c0d2f77273`.
 
 Every upstream SVG's SHA-256 is pinned in `tools/generate-icons.py`, which refuses to build
 from mismatching files. Regenerate from the repository root:
@@ -52,6 +53,11 @@ The media-viewer caret and download glyphs are unmodified Phosphor `caret-left-b
 
 The screen-share fullscreen glyph is unmodified Phosphor `corners-out-bold.svg`, fetched from the
 same pinned 2.1.1 package on September 27, 2026.
+
+The Bookmarks glyph is unmodified Phosphor `bookmark-simple-fill.svg`, fetched from the same
+pinned 2.1.1 package on December 2, 2026. It is appended after the Simple Icons marks (cell 107)
+so every earlier cell index stays stable; the regeneration kept the Inkscape-rendered
+`serein-mark` cell from the previous atlas pixel-for-pixel, and every other cell is unchanged.
 
 The `serein-mark` cell is our own artwork, not an upstream icon: it is the solid silhouette of
 the NuSerein Signal N and waveform from `assets/brand/serein-mark.svg`, sized to match

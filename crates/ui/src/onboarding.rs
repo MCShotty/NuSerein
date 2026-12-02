@@ -1,17 +1,22 @@
-//! Rules screening and onboarding questions a server asks before a new member can talk.
+//! Rules screening and onboarding questions a server asks before a new member can talk, and the
+//! Channels & Roles → Customize page where members revisit those answers.
 use crate::{
 	design, dialog,
 	i18n::{translate, translate_args},
 };
 use client_core::{Command, State};
+use egui::RichText;
 use model::{
 	Id,
-	onboarding::{Answer, Field, FieldKind, Form, Outcome, Prompt, Submission, Verification},
+	onboarding::{
+		Answer, Field, FieldKind, Form, Outcome, Prompt, PromptOption, Submission, Verification,
+	},
 };
 
 #[derive(Default)]
 pub struct OnboardingUi {
-	key: Option<(Id, u64)>,
+	/// Guild, session generation and whether this is the inline Customize page.
+	key: Option<(Id, u64, bool)>,
 	seeded: bool,
 	chosen: Vec<Id>,
 	answers: Vec<Answer>,
@@ -23,12 +28,25 @@ enum Footer {
 	Close,
 }
 
+/// What the Customize page asked for this frame, applied once its borrows end.
+enum Intent {
+	Retry,
+	Save(Submission),
+	Browse,
+}
+
 impl OnboardingUi {
 	fn seed(&mut self, form: &Form) {
 		self.chosen = form
 			.onboarding
 			.as_ref()
-			.map(|o| o.responses.clone())
+			.map(|o| {
+				o.responses
+					.iter()
+					.copied()
+					.filter(|id| o.owns(*id))
+					.collect()
+			})
 			.unwrap_or_default();
 		self.answers = form
 			.verification
@@ -68,13 +86,22 @@ impl OnboardingUi {
 		state: &mut State,
 		commands: &mut Vec<Command>,
 	) {
-		let Some(guild) = state.onboarding.flow.as_ref().map(|f| f.guild) else {
+		let Some((guild, customize)) = state
+			.onboarding
+			.flow
+			.as_ref()
+			.map(|f| (f.guild, f.customize))
+		else {
 			*self = Self::default();
 			return;
 		};
-		if self.key != Some((guild, state.generation)) {
+		if customize {
+			// Channels & Roles → Customize is an inline page in the main pane, never a dialog.
+			return;
+		}
+		if self.key != Some((guild, state.generation, false)) {
 			*self = Self {
-				key: Some((guild, state.generation)),
+				key: Some((guild, state.generation, false)),
 				..Self::default()
 			};
 		}
@@ -185,8 +212,8 @@ impl OnboardingUi {
 		}
 		ui.add_enabled_ui(!flow.submitting, |ui| {
 			if let Some(onboarding) = &form.onboarding {
-				for prompt in &onboarding.prompts {
-					self.prompt(ui, prompt);
+				for prompt in onboarding.shown(false) {
+					self.prompt(ui, prompt, 1);
 					ui.add_space(8.0);
 				}
 			}
@@ -196,7 +223,180 @@ impl OnboardingUi {
 		});
 	}
 
-	fn prompt(&mut self, ui: &mut egui::Ui, prompt: &Prompt) {
+	/// Channels & Roles → Customize, drawn inline in the main pane instead of a dialog. Every
+	/// prompt is shown (customization-only ones included) with the saved answers preselected.
+	/// Returns `true` when the member asked to browse channels instead.
+	pub(super) fn show_customize(
+		&mut self,
+		ui: &mut egui::Ui,
+		state: &mut State,
+		guild: Id,
+		commands: &mut Vec<Command>,
+	) -> bool {
+		if !state
+			.onboarding
+			.flow
+			.as_ref()
+			.is_some_and(|f| f.guild == guild && f.customize)
+		{
+			state.open_channels_roles(guild);
+		}
+		let key = Some((guild, state.generation, true));
+		if self.key != key {
+			*self = Self {
+				key,
+				..Self::default()
+			};
+		}
+		if let Some(command) = state.load_onboarding() {
+			commands.push(command);
+		}
+		let online = state.onboarding_online();
+		let colors = design::palette(ui);
+		ui.add(
+			egui::Label::new(
+				RichText::new(translate("channels-roles-description"))
+					.size(14.0)
+					.color(colors.muted),
+			)
+			.wrap(),
+		);
+		ui.add_space(16.0);
+		let Some(flow) = state
+			.onboarding
+			.flow
+			.as_ref()
+			.filter(|f| f.guild == guild && f.customize)
+		else {
+			// Another server's answers are still being saved; this page opens once they land.
+			customize_loading(ui);
+			return false;
+		};
+		match &flow.form {
+			None => self.seeded = false,
+			Some(form) if !self.seeded => self.seed(form),
+			Some(_) => {}
+		}
+		let mut intent = None;
+		let Some(form) = flow.form.as_ref() else {
+			if let Some(error) = flow.error {
+				design::notice(ui, design::Level::Error, error);
+				ui.add_space(8.0);
+				if design::button(ui, "onboarding-show-try-again", design::ButtonKind::Outline)
+					.clicked()
+				{
+					intent = Some(Intent::Retry);
+				}
+			} else if !online {
+				design::notice(ui, design::Level::Warning, "channels-roles-offline");
+			} else {
+				customize_loading(ui);
+			}
+			return apply_intent(intent, state, commands);
+		};
+		let prompts = form.onboarding.as_ref().map_or(0, |o| o.prompts.len());
+		if prompts == 0 && form.verification.is_none() {
+			design::empty_state(
+				ui,
+				crate::icons::Icon::Sparkle,
+				"channels-roles-empty-title",
+				"channels-roles-empty-detail",
+			);
+			ui.vertical_centered(|ui| {
+				if design::button(ui, "browse-channels-title", design::ButtonKind::Primary)
+					.clicked()
+				{
+					intent = Some(Intent::Browse);
+				}
+			});
+			return apply_intent(intent, state, commands);
+		}
+		let busy = flow.submitting;
+		let changed = form.onboarding.as_ref().is_some_and(|o| {
+			let saved = o.responses.iter().filter(|id| o.owns(**id)).count();
+			saved != self.chosen.len() || self.chosen.iter().any(|id| !o.responses.contains(id))
+		});
+		let dirty = changed || form.verification.is_some();
+		let valid = form
+			.onboarding
+			.as_ref()
+			.is_none_or(|o| o.complete_for(&self.chosen, true))
+			&& form
+				.verification
+				.as_ref()
+				.is_none_or(|v| v.complete(&self.answers));
+		let show_bar = dirty || busy;
+		let bar_height = if show_bar {
+			design::BUTTON_HEIGHT + 16.0 + 14.0
+		} else {
+			0.0
+		};
+		egui::ScrollArea::vertical()
+			.id_salt(("channels-roles-customize", guild.0))
+			.auto_shrink([false, false])
+			.max_height((ui.available_height() - bar_height).max(96.0))
+			.show(ui, |ui| {
+				ui.spacing_mut().item_spacing.y = 8.0;
+				if let Some(error) = flow.error {
+					design::notice(ui, design::Level::Error, error);
+				}
+				match flow.outcome {
+					Some(Outcome::Submitted) => {
+						design::notice(ui, design::Level::Success, "onboarding-body-submitted");
+					}
+					Some(Outcome::Rejected) => {
+						design::notice(ui, design::Level::Error, "onboarding-body-rejected");
+					}
+					_ => {}
+				}
+				let columns = if ui.available_width() >= 560.0 { 2 } else { 1 };
+				ui.add_enabled_ui(!busy, |ui| {
+					if let Some(onboarding) = &form.onboarding {
+						for prompt in onboarding.shown(true) {
+							ui.push_id(("channels-roles-prompt", prompt.id.0), |ui| {
+								self.prompt(ui, prompt, columns);
+							});
+							ui.add_space(20.0);
+						}
+					}
+					if let Some(verification) = &form.verification {
+						self.verification(ui, verification);
+					}
+				});
+			});
+		if show_bar {
+			ui.add_space(14.0);
+			let label = if busy {
+				Some("channels-roles-saving")
+			} else if !valid {
+				Some("channels-roles-required")
+			} else {
+				None
+			};
+			let (save, reset) = egui::Frame::new()
+				.fill(colors.raised)
+				.stroke(egui::Stroke::new(1.0, colors.border))
+				.corner_radius(8)
+				.inner_margin(egui::Margin::symmetric(14, 8))
+				.show(ui, |ui| {
+					design::save_bar(
+						ui,
+						label,
+						dirty && valid && !busy && online,
+						changed && !busy,
+					)
+				})
+				.inner;
+			if save {
+				intent = Some(Intent::Save(self.submission(form)));
+			} else if reset {
+				self.seed(form);
+			}
+		}
+		apply_intent(intent, state, commands)
+	}
+
+	fn prompt(&mut self, ui: &mut egui::Ui, prompt: &Prompt, columns: usize) {
 		let colors = design::palette(ui);
 		ui.horizontal_wrapped(|ui| {
 			ui.label(design::semibold(ui, &prompt.title, 16.0).color(colors.text_strong));
@@ -213,28 +413,49 @@ impl OnboardingUi {
 			.size(12.5)
 			.color(colors.muted),
 		);
-		for option in &prompt.options {
-			let selected = self.chosen.contains(&option.id);
-			if option_card(
-				ui,
-				selected,
-				prompt.single_select,
-				option.emoji.as_deref(),
-				&option.title,
-				option.description.as_deref(),
-			)
-			.clicked()
-			{
-				if selected {
-					self.chosen.retain(|id| *id != option.id);
-				} else {
-					if prompt.single_select {
-						self.chosen
-							.retain(|id| !prompt.options.iter().any(|o| o.id == *id));
-					}
-					self.chosen.push(option.id);
-				}
+		ui.add_space(2.0);
+		if columns <= 1 {
+			for option in &prompt.options {
+				self.option(ui, prompt, option);
 			}
+			return;
+		}
+		for row in prompt.options.chunks(columns) {
+			ui.columns(columns, |cells| {
+				for (cell, option) in cells.iter_mut().zip(row) {
+					self.option(cell, prompt, option);
+				}
+			});
+		}
+	}
+
+	/// One answer card; single-select prompts keep at most one of their options chosen.
+	fn option(&mut self, ui: &mut egui::Ui, prompt: &Prompt, option: &PromptOption) {
+		let selected = self.chosen.contains(&option.id);
+		let clicked = ui
+			.push_id(("onboarding-option", option.id.0), |ui| {
+				option_card(
+					ui,
+					selected,
+					prompt.single_select,
+					option.emoji.as_deref(),
+					&option.title,
+					option.description.as_deref(),
+				)
+				.clicked()
+			})
+			.inner;
+		if !clicked {
+			return;
+		}
+		if selected {
+			self.chosen.retain(|id| *id != option.id);
+		} else {
+			if prompt.single_select {
+				self.chosen
+					.retain(|id| !prompt.options.iter().any(|o| o.id == *id));
+			}
+			self.chosen.push(option.id);
 		}
 	}
 
@@ -327,8 +548,9 @@ fn field_ui(ui: &mut egui::Ui, field: &Field, answer: &mut Answer) {
 	}
 }
 
-/// One selectable onboarding answer: emoji, title and optional detail in an outlined row.
-fn option_card(
+/// One selectable onboarding answer: emoji, title and optional detail in an outlined card. Used
+/// by the join dialog and the inline Channels & Roles → Customize page.
+pub(super) fn option_card(
 	ui: &mut egui::Ui,
 	selected: bool,
 	single_select: bool,
@@ -361,10 +583,20 @@ fn option_card(
 					ui.add(image);
 				}
 				ui.vertical(|ui| {
+					// Leave room for the check mark so grid cells wrap instead of overflowing.
+					ui.set_max_width((ui.available_width() - 28.0).max(48.0));
 					ui.spacing_mut().item_spacing.y = 2.0;
-					ui.label(design::medium(ui, title, 14.5).color(colors.text_strong));
+					ui.add(
+						egui::Label::new(design::medium(ui, title, 14.5).color(colors.text_strong))
+							.wrap(),
+					);
 					if let Some(detail) = detail {
-						ui.label(egui::RichText::new(detail).size(12.5).color(colors.muted));
+						ui.add(
+							egui::Label::new(
+								egui::RichText::new(detail).size(12.5).color(colors.muted),
+							)
+							.wrap(),
+						);
 					}
 				});
 				ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -395,6 +627,15 @@ fn option_card(
 			title,
 		)
 	});
+	if enabled && response.hovered() && !selected {
+		ui.painter().rect(
+			response.rect,
+			8,
+			colors.text.gamma_multiply(0.04),
+			egui::Stroke::new(1.0, colors.muted),
+			egui::StrokeKind::Inside,
+		);
+	}
 	if enabled && response.has_focus() {
 		ui.painter().rect_stroke(
 			response.rect.shrink(1.0),
@@ -407,6 +648,25 @@ fn option_card(
 		ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
 	}
 	response
+}
+
+fn customize_loading(ui: &mut egui::Ui) {
+	ui.horizontal(|ui| {
+		ui.add(design::Busy::new());
+		ui.label(translate("channels-roles-loading"));
+	});
+}
+
+/// Applies a Customize page request once the frame no longer borrows the flow.
+/// Returns `true` when the member asked for Browse Channels.
+fn apply_intent(intent: Option<Intent>, state: &mut State, commands: &mut Vec<Command>) -> bool {
+	match intent {
+		Some(Intent::Retry) => state.retry_onboarding(),
+		Some(Intent::Save(submission)) => commands.extend(state.submit_onboarding(submission)),
+		Some(Intent::Browse) => return true,
+		None => {}
+	}
+	false
 }
 
 fn server_name(state: &State, guild: Id) -> String {
@@ -427,7 +687,6 @@ fn server_name(state: &State, guild: Id) -> String {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use model::onboarding::PromptOption;
 	use std::cell::Cell;
 
 	fn input(events: Vec<egui::Event>) -> egui::RawInput {
@@ -514,6 +773,7 @@ mod tests {
 				title: "Question".into(),
 				single_select: single,
 				required: false,
+				in_onboarding: true,
 				options: ["First answer", "Second answer"]
 					.into_iter()
 					.enumerate()
@@ -526,7 +786,7 @@ mod tests {
 					.collect(),
 			};
 			let frame = |view: &mut OnboardingUi, events| {
-				ctx.run_ui(input(events), |ui| view.prompt(ui, &prompt))
+				ctx.run_ui(input(events), |ui| view.prompt(ui, &prompt, 1))
 			};
 			let output = frame(&mut view, vec![]);
 			let nodes = &output
@@ -569,6 +829,121 @@ mod tests {
 				}
 			}
 			assert_eq!(view.chosen, if single { vec![] } else { vec![Id(10)] });
+		}
+	}
+
+	fn texts(output: &egui::FullOutput) -> Vec<String> {
+		fn walk(shape: &egui::Shape, found: &mut Vec<String>) {
+			match shape {
+				egui::Shape::Text(text) => found.push(text.galley.text().to_owned()),
+				egui::Shape::Vec(shapes) => {
+					for shape in shapes {
+						walk(shape, found);
+					}
+				}
+				_ => {}
+			}
+		}
+		let mut found = Vec::new();
+		for clipped in &output.shapes {
+			walk(&clipped.shape, &mut found);
+		}
+		found
+	}
+
+	fn page(width: f32) -> egui::RawInput {
+		egui::RawInput {
+			screen_rect: Some(egui::Rect::from_min_size(
+				egui::Pos2::ZERO,
+				egui::vec2(width, 1400.0),
+			)),
+			focused: true,
+			..Default::default()
+		}
+	}
+
+	#[test]
+	fn channels_and_roles_customize_never_opens_the_join_dialog() {
+		let ctx = egui::Context::default();
+		let mut state = test_support::demo_state();
+		test_support::seed_onboarding(&mut state);
+		state.open_channels_roles(test_support::ONBOARDING_GUILD);
+		let mut view = OnboardingUi::default();
+		let mut commands = Vec::new();
+		let output = ctx.run_ui(input(vec![]), |ui| {
+			view.show(ui.ctx(), &mut state, &mut commands);
+		});
+		output.drop_without_applying_deltas();
+		assert!(commands.is_empty(), "the inline page owns the form load");
+		assert!(view.key.is_none());
+		assert!(state.onboarding.flow.as_ref().is_some_and(|f| f.customize));
+	}
+
+	#[test]
+	fn customize_page_preselects_saved_answers_and_offers_save_only_after_a_change() {
+		let guild = test_support::ONBOARDING_GUILD;
+		for width in [480.0, 900.0] {
+			let ctx = egui::Context::default();
+			let mut state = test_support::demo_state();
+			test_support::seed_onboarding(&mut state);
+			let mut view = OnboardingUi::default();
+			let mut commands = Vec::new();
+			let output = ctx.run_ui(page(width), |ui| {
+				assert!(!view.show_customize(ui, &mut state, guild, &mut commands));
+			});
+			output.drop_without_applying_deltas();
+			let [
+				Command::Onboarding {
+					guild: loaded,
+					request,
+					action: client_core::onboarding::Action::Load { onboarding, .. },
+				},
+			] = commands.as_slice()
+			else {
+				panic!("one Customize form load");
+			};
+			assert_eq!((*loaded, *onboarding), (guild, true));
+			let request = *request;
+			state.apply(client_core::Envelope {
+				generation: state.generation,
+				event: client_core::Event::Onboarding(client_core::onboarding::Event::Loaded {
+					guild,
+					request,
+					result: Ok(Box::new(test_support::onboarding_form())),
+				}),
+			});
+			commands.clear();
+			let output = ctx.run_ui(page(width), |ui| {
+				view.show_customize(ui, &mut state, guild, &mut commands);
+			});
+			let shown = texts(&output);
+			output.drop_without_applying_deltas();
+			assert!(commands.is_empty());
+			for title in [
+				"What brings you here?",
+				"Pick your topics",
+				"Notification style",
+			] {
+				assert!(shown.iter().any(|t| t == title), "{title} in {shown:?}");
+			}
+			assert_eq!(view.chosen, vec![Id(9102), Id(9201), Id(9202)]);
+			assert!(
+				!shown
+					.iter()
+					.any(|t| t == "Careful — you have unsaved changes!")
+			);
+			view.chosen.push(Id(9203));
+			let output = ctx.run_ui(page(width), |ui| {
+				view.show_customize(ui, &mut state, guild, &mut commands);
+			});
+			let shown = texts(&output);
+			output.drop_without_applying_deltas();
+			assert!(
+				shown
+					.iter()
+					.any(|t| t == "Careful — you have unsaved changes!")
+			);
+			assert!(state.onboarding.flow.as_ref().is_some_and(|f| f.customize));
 		}
 	}
 }

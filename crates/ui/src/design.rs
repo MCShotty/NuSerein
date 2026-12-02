@@ -1164,6 +1164,307 @@ pub(crate) fn motion_duration(ui: &egui::Ui, seconds: f32) -> f32 {
 	}
 }
 
+/// Exponential ease-out (`1 - 2^(-10t)`), the curve Signal Desk uses for state handoffs.
+pub(crate) fn ease_out_expo(t: f32) -> f32 {
+	if t >= 1.0 {
+		1.0
+	} else {
+		1.0 - 2.0_f32.powf(-10.0 * t.max(0.0))
+	}
+}
+
+/// A painted coordinate that glides to `target` with exponential ease-out. Only the latest
+/// segment is stored per `id`; it repaints while moving and snaps under Reduce interface
+/// motion, on the first frame and when the window is unfocused.
+pub(crate) fn glide(ui: &egui::Ui, id: egui::Id, target: f32, seconds: f32) -> f32 {
+	let duration = f64::from(motion_duration(ui, seconds));
+	let (now, focused) = ui.input(|input| (input.time, input.focused));
+	let frame = ui.ctx().cumulative_frame_nr();
+	let value = ui.ctx().data_mut(|data| {
+		// (from, to, start, last painted frame)
+		let entry = data.get_temp_mut_or_insert_with(id.with("glide"), || {
+			(target, target, f64::NEG_INFINITY, frame)
+		});
+		let sample = |entry: &(f32, f32, f64, u64)| {
+			if duration <= 0.0 {
+				return entry.1;
+			}
+			let t = ((now - entry.2) / duration).clamp(0.0, 1.0) as f32;
+			entry.0 + (entry.1 - entry.0) * ease_out_expo(t)
+		};
+		// A surface that was hidden for a frame or more resumes at rest, never mid-flight.
+		if duration <= 0.0 || !focused || frame.saturating_sub(entry.3) > 1 {
+			*entry = (target, target, f64::NEG_INFINITY, frame);
+		} else if (entry.1 - target).abs() > 0.25 {
+			let current = sample(entry);
+			*entry = (current, target, now, frame);
+		}
+		entry.3 = frame;
+		sample(entry)
+	});
+	if (value - target).abs() > 0.05 {
+		ui.ctx().request_repaint();
+		value
+	} else {
+		target
+	}
+}
+
+/// Glides the shared selection surface from the previously selected item in `lane` to `item`.
+/// Only starts a transition when `item` changes, so scrolling a list while keeping the same
+/// selection never lags. Snaps immediately under Reduce interface motion and never repaints idle.
+pub(crate) fn gliding_selection(ui: &egui::Ui, lane: egui::Id, item: egui::Id, rect: egui::Rect) {
+	let duration = f64::from(motion_duration(ui, 0.18));
+	let (now, focused) = ui.input(|input| (input.time, input.focused));
+	let frame = ui.ctx().cumulative_frame_nr();
+	let painted = ui.ctx().data_mut(|data| {
+		// (item, from_top, from_bottom, to_top, to_bottom, start_time, last_frame)
+		let entry = data.get_temp_mut_or_insert_with(lane.with("gliding-selection"), || {
+			(
+				item,
+				rect.top(),
+				rect.bottom(),
+				rect.top(),
+				rect.bottom(),
+				f64::NEG_INFINITY,
+				frame,
+			)
+		});
+		let sample = |e: &(egui::Id, f32, f32, f32, f32, f64, u64)| {
+			if duration <= 0.0 {
+				return (e.3, e.4, 1.0_f32);
+			}
+			let raw = ((now - e.5) / duration).clamp(0.0, 1.0) as f32;
+			let t = ease_out_expo(raw);
+			(e.1 + (e.3 - e.1) * t, e.2 + (e.4 - e.2) * t, raw)
+		};
+		if duration <= 0.0 || !focused || frame.saturating_sub(entry.6) > 1 {
+			*entry = (
+				item,
+				rect.top(),
+				rect.bottom(),
+				rect.top(),
+				rect.bottom(),
+				f64::NEG_INFINITY,
+				frame,
+			);
+		} else if entry.0 != item {
+			let (cur_top, cur_bottom, _) = sample(entry);
+			// Clamp extreme off-screen jumps (e.g. virtualized list jumps) to keep travel tight.
+			let max_travel = 240.0;
+			let start_top = cur_top.clamp(rect.top() - max_travel, rect.top() + max_travel);
+			let start_bottom = start_top + (cur_bottom - cur_top).max(1.0);
+			*entry = (
+				item,
+				start_top,
+				start_bottom,
+				rect.top(),
+				rect.bottom(),
+				now,
+				frame,
+			);
+		} else {
+			// Same item: follow scroll immediately while preserving any in-flight handoff.
+			let dy = rect.top() - entry.3;
+			entry.1 += dy;
+			entry.2 += dy;
+			entry.3 = rect.top();
+			entry.4 = rect.bottom();
+		}
+		entry.6 = frame;
+		sample(entry)
+	});
+	let (top, bottom, raw) = painted;
+	let active_rect = if raw < 1.0
+		&& ((top - rect.top()).abs() > 0.25 || (bottom - rect.bottom()).abs() > 0.25)
+	{
+		ui.ctx().request_repaint();
+		egui::Rect::from_x_y_ranges(rect.x_range(), top..=bottom.max(top + 1.0))
+	} else {
+		rect
+	};
+	selection_surface(ui, active_rect);
+}
+
+/// Subtle `(y_offset, alpha)` handoff (`+6px -> 0`, `0.88 -> 1.0`) when a workspace destination
+/// changes. Always starts from an already-visible state and snaps under Reduce interface motion.
+pub(crate) fn destination_transition(
+	ui: &egui::Ui,
+	lane: egui::Id,
+	destination: egui::Id,
+) -> (f32, f32) {
+	let duration = f64::from(motion_duration(ui, 0.17));
+	let (now, focused) = ui.input(|input| (input.time, input.focused));
+	let frame = ui.ctx().cumulative_frame_nr();
+	let raw = ui.ctx().data_mut(|data| {
+		let entry = data.get_temp_mut_or_insert_with(lane.with("destination-transition"), || {
+			(destination, frame, f64::NEG_INFINITY)
+		});
+		if !focused || duration <= 0.0 || frame.saturating_sub(entry.1) > 1 {
+			entry.2 = f64::NEG_INFINITY;
+		} else if entry.0 != destination {
+			entry.2 = now;
+		}
+		entry.0 = destination;
+		entry.1 = frame;
+		if duration > 0.0 {
+			((now - entry.2) / duration).clamp(0.0, 1.0) as f32
+		} else {
+			1.0
+		}
+	});
+	if raw < 1.0 {
+		ui.ctx().request_repaint();
+		let t = ease_out_expo(raw);
+		((1.0 - t) * 6.0, 0.88 + 0.12 * t)
+	} else {
+		(0.0, 1.0)
+	}
+}
+
+/// Brief scale pulse (`1.0 -> 1.18 -> 1.0`) when an unread/mention badge count increases.
+/// Snaps to `1.0` under Reduce interface motion and never repaints at rest.
+pub(crate) fn badge_pop(ui: &egui::Ui, id: egui::Id, count: u32) -> f32 {
+	let duration = f64::from(motion_duration(ui, 0.2));
+	let (now, focused) = ui.input(|input| (input.time, input.focused));
+	let frame = ui.ctx().cumulative_frame_nr();
+	let raw = ui.ctx().data_mut(|data| {
+		let entry = data.get_temp_mut_or_insert_with(id.with("badge-pop"), || {
+			(count, frame, f64::NEG_INFINITY)
+		});
+		if !focused || duration <= 0.0 || frame.saturating_sub(entry.1) > 1 {
+			entry.2 = f64::NEG_INFINITY;
+		} else if count > entry.0 {
+			entry.2 = now;
+		}
+		entry.0 = count;
+		entry.1 = frame;
+		if duration > 0.0 {
+			((now - entry.2) / duration).clamp(0.0, 1.0) as f32
+		} else {
+			1.0
+		}
+	});
+	if raw < 1.0 {
+		ui.ctx().request_repaint();
+		let envelope = if raw < 0.28 {
+			ease_out_expo(raw / 0.28)
+		} else {
+			1.0 - ease_out_expo((raw - 0.28) / 0.72)
+		};
+		1.0 + 0.18 * envelope
+	} else {
+		1.0
+	}
+}
+
+/// Discord-style header tabs: text labels on the bar, the selected one in a filled pill that
+/// glides between tabs. `badges` pairs a count with a label index (for example Pending).
+/// Returns the index clicked this frame.
+pub fn tab_bar(
+	ui: &mut egui::Ui,
+	id_salt: impl std::hash::Hash + std::fmt::Debug,
+	labels: &[&str],
+	badges: &[(usize, u32)],
+	selected: usize,
+) -> Option<usize> {
+	if labels.is_empty() {
+		return None;
+	}
+	let p = palette(ui);
+	let id = ui.make_persistent_id(id_salt);
+	let font = FontId::new(14.0, medium_family(ui.ctx()));
+	let badge_font = FontId::new(11.0, semibold_family(ui.ctx()));
+	let enabled = ui.is_enabled();
+	let height = 28.0;
+	let mut tabs = Vec::with_capacity(labels.len());
+	ui.horizontal(|ui| {
+		ui.spacing_mut().item_spacing.x = 4.0;
+		for (index, label) in labels.iter().enumerate() {
+			let label = crate::i18n::translate_if_key(label);
+			let galley = ui
+				.painter()
+				.layout_no_wrap(label.clone(), font.clone(), p.text);
+			let badge = badges
+				.iter()
+				.find(|(at, count)| *at == index && *count > 0)
+				.map(|(_, count)| {
+					ui.painter().layout_no_wrap(
+						if *count > 99 {
+							"99+".to_owned()
+						} else {
+							count.to_string()
+						},
+						badge_font.clone(),
+						egui::Color32::WHITE,
+					)
+				});
+			let badge_width = badge
+				.as_ref()
+				.map_or(0.0, |badge| (badge.size().x + 10.0).max(16.0) + 6.0);
+			let width = galley.size().x + 20.0 + badge_width;
+			let (rect, response) =
+				ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
+			tabs.push((label, galley, badge, rect, response));
+		}
+	});
+	let painter = ui.painter();
+	// An out-of-range `selected` means no tab is selected (for example a separate action view).
+	if let Some(target) = tabs.get(selected).map(|tab| tab.3) {
+		let left = glide(ui, id.with("left"), target.left(), 0.18);
+		let right = glide(ui, id.with("right"), target.right(), 0.18);
+		let pill = egui::Rect::from_x_y_ranges(left..=right.max(left), target.y_range());
+		painter.rect_filled(pill, 6, if enabled { p.selected } else { p.raised });
+	}
+	let mut clicked = None;
+	for (index, (label, galley, badge, rect, response)) in tabs.into_iter().enumerate() {
+		let active = index == selected;
+		let hot = enabled && (response.hovered() || response.has_focus());
+		if hot && !active {
+			painter.rect_filled(rect, 6, row_highlight(ui, p.hover, 1.0));
+		}
+		let color = if !enabled {
+			p.muted.gamma_multiply(0.7)
+		} else if active || hot {
+			p.text_strong
+		} else {
+			p.muted
+		};
+		let text_pos = egui::pos2(rect.left() + 10.0, rect.center().y - galley.size().y * 0.5);
+		let text_width = galley.size().x;
+		painter.galley(text_pos, galley, color);
+		if let Some(badge) = badge {
+			let count = badges
+				.iter()
+				.find(|(at, _)| *at == index)
+				.map_or(0, |(_, count)| *count);
+			let pop = badge_pop(ui, id.with(("badge", index)), count);
+			let base_size = egui::vec2((badge.size().x + 10.0).max(16.0), 16.0);
+			let center = egui::pos2(
+				text_pos.x + text_width + 6.0 + base_size.x * 0.5,
+				rect.center().y,
+			);
+			let badge_rect = egui::Rect::from_center_size(center, base_size * pop);
+			painter.rect_filled(badge_rect, (8.0 * pop).round() as u8, p.danger_fill());
+			painter.galley(
+				badge_rect.center() - badge.size() * 0.5,
+				badge,
+				egui::Color32::WHITE,
+			);
+		}
+		focus_outline(ui, &response, 6);
+		if hot {
+			ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+		}
+		response
+			.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, enabled, active, &label));
+		if response.clicked() && !active {
+			clicked = Some(index);
+		}
+	}
+	clicked
+}
+
 /// One short, paint-only handoff when the active destination changes. Remember
 /// only the most recent destination, not an animation for every channel ID.
 pub(crate) fn destination_signal(
@@ -3050,12 +3351,19 @@ pub fn segmented(ui: &mut egui::Ui, labels: &[&str], selected: usize) -> Option<
 		p.base.gamma_multiply(if enabled { 1.0 } else { 0.5 }),
 	);
 	let mut clicked = None;
+	if let Some((target, _)) = segments.get(selected) {
+		let left = glide(ui, base.id.with("left"), target.left(), 0.18);
+		let right = glide(ui, base.id.with("right"), target.right(), 0.18);
+		painter.rect_filled(
+			egui::Rect::from_x_y_ranges(left..=right.max(left), target.y_range()),
+			8,
+			p.selected,
+		);
+	}
 	for (index, (segment, response)) in segments.iter().enumerate() {
 		let active = index == selected;
 		let hot = enabled && (response.hovered() || response.has_focus());
-		if active {
-			painter.rect_filled(*segment, 8, p.selected);
-		} else if hot {
+		if hot && !active {
 			painter.rect_filled(*segment, 8, p.hover);
 		}
 		if response.has_focus() {

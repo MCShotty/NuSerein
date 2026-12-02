@@ -1,9 +1,20 @@
-//! Account channel selection in the main pane; browsing never acknowledges messages.
-use crate::{MessagingUi, channel_menu::ChannelMenu, design, i18n, icons, shortcuts::ShortcutView};
+//! Account channel selection and Channels & Roles customization in the main pane; browsing never
+//! acknowledges messages.
+use crate::{
+	MessagingUi, channel_menu::ChannelMenu, design, i18n, icons, onboarding::OnboardingUi,
+	shortcuts::ShortcutView,
+};
 use client_core::{Command, State, channel_actions::Action, preferences_sync::Status};
 use egui::{RichText, Vec2};
 use model::Id;
 use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(super) enum Tab {
+	Customize,
+	#[default]
+	Browse,
+}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Filter {
@@ -13,13 +24,7 @@ enum Filter {
 	Hidden,
 }
 impl Filter {
-	fn label(self) -> String {
-		match self {
-			Self::All => i18n::translate("browse-channels-all"),
-			Self::Shown => i18n::translate("browse-channels-shown"),
-			Self::Hidden => i18n::translate("browse-channels-hidden"),
-		}
-	}
+	const ALL: [Filter; 3] = [Filter::All, Filter::Shown, Filter::Hidden];
 }
 #[derive(Clone, Copy)]
 enum Row {
@@ -46,6 +51,7 @@ struct Key {
 #[derive(Default)]
 pub(super) struct Browser {
 	scope: Option<(u64, Id)>,
+	tab: Tab,
 	search: String,
 	filter: Filter,
 	muted_only: bool,
@@ -64,18 +70,30 @@ pub(super) struct Browser {
 }
 impl Browser {
 	pub fn open(&mut self, state: &mut State, guild: Id) {
+		self.open_tab(state, guild, Tab::Browse);
+	}
+	pub fn open_tab(&mut self, state: &mut State, guild: Id, tab: Tab) {
 		if !state.open_channel_browser(guild) {
 			return;
 		}
 		self.sync(state, Some(guild));
-		self.focus_search = true;
+		let tab = if tab == Tab::Customize && state.has_member_onboarding(guild) {
+			state.open_channels_roles(guild);
+			Tab::Customize
+		} else {
+			Tab::Browse
+		};
+		self.tab = tab;
+		self.focus_search = tab == Tab::Browse;
 	}
 	pub fn sync(&mut self, state: &mut State, active: Option<Id>) {
 		let Some(guild) = state.browse_channels else {
+			state.close_channels_roles();
 			return;
 		};
 		if state.guild(guild).is_none() || Some(guild) != active {
 			state.browse_channels = None;
+			state.close_channels_roles();
 			state.flush_channel_preferences();
 			*self = Self::default();
 			return;
@@ -83,14 +101,22 @@ impl Browser {
 		if self.scope != Some((state.generation, guild)) {
 			*self = Self {
 				scope: Some((state.generation, guild)),
+				tab: Tab::Browse,
 				focus_search: true,
 				..Default::default()
 			};
 		}
+		if self.tab == Tab::Customize && !state.has_member_onboarding(guild) {
+			self.tab = Tab::Browse;
+			state.close_channels_roles();
+		}
 	}
 	pub fn focus_search(&mut self) {
-		self.focus_search = true;
+		if self.tab == Tab::Browse {
+			self.focus_search = true;
+		}
 	}
+	#[allow(clippy::too_many_arguments)]
 	pub fn show(
 		&mut self,
 		ui: &mut egui::Ui,
@@ -98,6 +124,7 @@ impl Browser {
 		active: Option<Id>,
 		(view, show_locked): (ShortcutView<'_>, bool),
 		menu: &mut ChannelMenu,
+		onboarding: &mut OnboardingUi,
 		commands: &mut Vec<Command>,
 	) {
 		self.sync(state, active);
@@ -107,7 +134,11 @@ impl Browser {
 		if generation != state.generation || state.browse_channels != Some(guild) {
 			return;
 		}
-		if !state.channel_preferences_known(guild) && !self.preferences_requested {
+		let has_onboarding = state.has_member_onboarding(guild);
+		if self.tab == Tab::Browse
+			&& !state.channel_preferences_known(guild)
+			&& !self.preferences_requested
+		{
 			commands.extend(state.refresh_channel_preferences(guild));
 			self.preferences_requested = true;
 		}
@@ -151,9 +182,14 @@ impl Browser {
 					{
 						back = true;
 					}
+					let title_key = if has_onboarding {
+						"sidebar-channels-roles"
+					} else {
+						"browse-channels-title"
+					};
 					ui.add(
 						egui::Label::new(
-							design::semibold(ui, i18n::translate("browse-channels-title"), 24.0)
+							design::semibold(ui, i18n::translate(title_key), 24.0)
 								.color(colors.text_strong),
 						)
 						.truncate(),
@@ -168,34 +204,80 @@ impl Browser {
 					))
 					.layout(egui::Layout::right_to_left(egui::Align::Center)),
 				|ui| {
-					let more = icons::button(
-						ui,
-						icons::Icon::More,
-						32.0,
-						&i18n::translate("browse-channels-more"),
-					);
-					egui::Popup::menu(&more).show(|ui| {
-						if ui
-							.button(i18n::translate("browse-channels-import-device"))
-							.clicked()
+					if self.tab == Tab::Browse {
+						let more = icons::button(
+							ui,
+							icons::Icon::More,
+							32.0,
+							&i18n::translate("browse-channels-more"),
+						);
+						egui::Popup::menu(&more).show(|ui| {
+							if ui
+								.button(i18n::translate("browse-channels-import-device"))
+								.clicked()
+							{
+								self.import = true;
+								ui.close();
+							}
+						});
+						if icons::button(
+							ui,
+							icons::Icon::Reload,
+							32.0,
+							&i18n::translate("browse-channels-refresh-preferences"),
+						)
+						.clicked()
 						{
-							self.import = true;
-							ui.close();
+							commands.extend(state.refresh_channel_preferences(guild));
 						}
-					});
-					if icons::button(
+					} else if icons::button(
 						ui,
 						icons::Icon::Reload,
 						32.0,
-						&i18n::translate("browse-channels-refresh-preferences"),
+						&i18n::translate("channels-roles-refresh"),
 					)
 					.clicked()
 					{
-						commands.extend(state.refresh_channel_preferences(guild));
+						state.close_channels_roles();
+						state.open_channels_roles(guild);
 					}
 				},
 			);
-			ui.add_space(6.0);
+			if has_onboarding {
+				ui.add_space(10.0);
+				let selected = usize::from(self.tab == Tab::Browse);
+				if let Some(index) = design::tab_bar(
+					ui,
+					("channels-roles-tabs", guild),
+					&["channels-roles-tab-customize", "browse-channels-title"],
+					&[],
+					selected,
+				) {
+					self.tab = if index == 0 {
+						state.open_channels_roles(guild);
+						Tab::Customize
+					} else {
+						self.focus_search = true;
+						Tab::Browse
+					};
+				}
+				ui.add_space(4.0);
+				ui.separator();
+			}
+			let (slide_y, alpha) = design::destination_transition(
+				ui,
+				egui::Id::unique(("channels-roles-body", guild)),
+				egui::Id::unique(self.tab),
+			);
+			ui.multiply_opacity(alpha);
+			ui.add_space(8.0 + slide_y);
+			if self.tab == Tab::Customize && has_onboarding {
+				if onboarding.show_customize(ui, state, guild, commands) {
+					self.tab = Tab::Browse;
+					self.focus_search = true;
+				}
+				return;
+			}
 			ui.add(
 				egui::Label::new(
 					RichText::new(i18n::translate("browse-channels-description"))
@@ -204,7 +286,7 @@ impl Browser {
 				)
 				.wrap(),
 			);
-			ui.add_space(18.0);
+			ui.add_space(16.0);
 			let response = ui.add_sized(
 				[ui.available_width(), 36.0],
 				egui::TextEdit::singleline(&mut self.search)
@@ -223,15 +305,62 @@ impl Browser {
 			}
 			ui.add_space(10.0);
 			ui.horizontal_wrapped(|ui| {
+				ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
 				let before = (self.filter, self.muted_only);
-				for filter in [Filter::All, Filter::Shown, Filter::Hidden] {
-					ui.selectable_value(&mut self.filter, filter, filter.label());
+				let selected = Filter::ALL
+					.iter()
+					.position(|filter| *filter == self.filter)
+					.unwrap_or(0);
+				if ui.available_width() >= 460.0 {
+					if let Some(index) = design::tab_bar(
+						ui,
+						("browse-channels-filter", guild),
+						&[
+							"browse-channels-all",
+							"browse-channels-shown",
+							"browse-channels-hidden",
+						],
+						&[],
+						selected,
+					) && let Some(&filter) = Filter::ALL.get(index)
+					{
+						self.filter = filter;
+					}
+					ui.separator();
+				} else {
+					for (filter, key) in [
+						(Filter::All, "browse-channels-all"),
+						(Filter::Shown, "browse-channels-shown"),
+						(Filter::Hidden, "browse-channels-hidden"),
+					] {
+						if design::button(
+							ui,
+							key,
+							if self.filter == filter {
+								design::ButtonKind::Primary
+							} else {
+								design::ButtonKind::Outline
+							},
+						)
+						.clicked()
+						{
+							self.filter = filter;
+						}
+					}
 				}
-				ui.separator();
-				ui.toggle_value(
-					&mut self.muted_only,
-					i18n::translate("browse-channels-muted"),
-				);
+				if design::button(
+					ui,
+					"browse-channels-muted",
+					if self.muted_only {
+						design::ButtonKind::Primary
+					} else {
+						design::ButtonKind::Outline
+					},
+				)
+				.clicked()
+				{
+					self.muted_only = !self.muted_only;
+				}
 				if before != (self.filter, self.muted_only) {
 					self.anchor = None;
 					self.restore_offset = Some(0.0);
@@ -1084,6 +1213,38 @@ impl MessagingUi {
 		self.guild = Some(guild);
 		self.browse_channels.open(state, guild);
 	}
+	#[cfg(feature = "demo")]
+	pub fn preview_channels_roles(
+		&mut self,
+		state: &mut State,
+		guild: Id,
+		browse: bool,
+		form: Option<model::onboarding::Form>,
+	) {
+		self.guild = Some(guild);
+		self.browse_channels.open_tab(
+			state,
+			guild,
+			if browse { Tab::Browse } else { Tab::Customize },
+		);
+		if !browse
+			&& let Some(form) = form
+			&& let Some(Command::Onboarding {
+				guild,
+				request,
+				action: _,
+			}) = state.load_onboarding()
+		{
+			state.apply(client_core::Envelope {
+				generation: state.generation,
+				event: client_core::Event::Onboarding(client_core::onboarding::Event::Loaded {
+					guild,
+					request,
+					result: Ok(Box::new(form)),
+				}),
+			});
+		}
+	}
 }
 
 #[cfg(test)]
@@ -1094,6 +1255,7 @@ mod tests {
 		state: State,
 		browser: Browser,
 		menu: ChannelMenu,
+		onboarding: OnboardingUi,
 		local: model::ChannelPreferences,
 		commands: Vec<Command>,
 		copied: Vec<String>,
@@ -1132,6 +1294,7 @@ mod tests {
 				state,
 				browser,
 				menu: ChannelMenu::default(),
+				onboarding: OnboardingUi::default(),
 				local: Default::default(),
 				commands: vec![],
 				copied: vec![],
@@ -1164,6 +1327,7 @@ mod tests {
 						Some(Id(10)),
 						(ShortcutView::new(&self.local, true), self.show_locked),
 						&mut self.menu,
+						&mut self.onboarding,
 						&mut self.commands,
 					);
 					self.menu.show(

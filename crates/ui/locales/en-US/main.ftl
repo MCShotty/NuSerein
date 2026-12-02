@@ -7384,3 +7384,19 @@ event-status-canceled = Canceled
 event-status-unknown = Unknown
 
 attachments-close-preview = Close image preview
+
+channels-roles-tab-customize = Customize
+channels-roles-description = Answer questions to pick roles and channels that match your interests.
+channels-roles-refresh = Refresh Channels & Roles
+channels-roles-loading = Loading questions…
+channels-roles-offline = Connect to Discord to load or update your answers.
+channels-roles-empty-title = No customization questions
+channels-roles-empty-detail = This server does not have any customization questions right now. Browse channels to choose what shows in your sidebar.
+channels-roles-saving = Saving your changes…
+channels-roles-required = Answer all required questions before saving.
+
+friends-loading-help = Your list appears here once it finishes loading.
+friends-none-online-help = Friends who are online, idle or busy show up here. Check All to see everyone.
+friends-no-incoming-help = When someone sends you a friend request, it shows up here.
+friends-no-outgoing-help = Requests you send from Add Friend wait here until they are answered.
+friends-no-spam-requests-help = Requests marked as likely spam stay here, apart from your other requests.

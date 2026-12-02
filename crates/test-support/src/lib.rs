@@ -3,6 +3,8 @@ use client_core::{Envelope, Event, State};
 use model::*;
 mod community;
 pub use community::community_state;
+mod onboarding;
+pub use onboarding::{ONBOARDING_GUILD, onboarding_form, seed_onboarding};
 
 /// Synthetic People rows with presence; never a Discord member directory.
 pub fn demo_members(
@@ -900,6 +902,7 @@ pub fn demo_state() -> State {
 			.collect(),
 		))),
 	});
+	seed_onboarding(&mut state);
 	state.status = "Offline fixture · no network access";
 	state
 }

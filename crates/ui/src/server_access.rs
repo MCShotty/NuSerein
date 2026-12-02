@@ -326,8 +326,11 @@ impl AccessUi {
 						});
 					let response = ui.add_enabled(
 						available,
-						egui::Button::new(format!("{name}\n{}", date(Some(row.created_at))))
+						egui::Button::new(())
+							.left_text(format!("{name}\n{}", date(Some(row.created_at))))
 							.selected(self.selected == Some(row.id))
+							.frame_when_inactive(false)
+							.corner_radius(8)
 							.min_size(egui::vec2(ui.available_width(), 44.0)),
 					);
 					if response.clicked() {

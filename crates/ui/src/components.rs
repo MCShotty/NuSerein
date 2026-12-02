@@ -874,10 +874,13 @@ fn select(
 					.and_then(|option| option.emoji.as_ref())
 					.and_then(|emoji| emoji.id)
 					.and_then(|id| avatars.custom_image(ui.ctx(), id, 24.0, state.demo));
+				// Options read as a left-aligned list, not a stack of raised buttons; the trailing
+				// grow atom keeps the label at the leading edge of the full-width row.
 				let button = if let Some(image) = image {
-					egui::Button::image_and_text(image, job).image_tint_follows_text_color(false)
+					egui::Button::new((image, job, egui::Atom::grow()))
+						.image_tint_follows_text_color(false)
 				} else {
-					egui::Button::new(job)
+					egui::Button::new((job, egui::Atom::grow()))
 				};
 				if ui
 					.add_enabled(
@@ -885,6 +888,8 @@ fn select(
 							|| selected || values.len() < usize::from(c.max_values.unwrap_or(1)),
 						button
 							.selected(selected)
+							.frame_when_inactive(false)
+							.corner_radius(6)
 							.min_size(egui::vec2(ui.available_width(), 40.0)),
 					)
 					.clicked()

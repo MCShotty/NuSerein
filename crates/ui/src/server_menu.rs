@@ -378,9 +378,13 @@ impl ServerMenu {
 					}
 					self.settings_item(ui, state, guild);
 					self.force_sync_item(ui, state, guild);
-					if ui
-						.button(crate::i18n::translate("browse-channels-title"))
-						.clicked()
+					if menu_row(
+						ui,
+						icons::Icon::Compass,
+						"browse-channels-title",
+						colors.text,
+					)
+					.clicked()
 					{
 						self.browse_requested = Some(guild);
 						ui.close();

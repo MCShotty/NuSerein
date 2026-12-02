@@ -1,7 +1,7 @@
 //! Native navigation, member, account and channel panels.
 use super::{
 	Command, Freshness, Id, MessagingUi, RichText, State, account_badge, account_menu, design,
-	header_search_button, i18n, icons, inbox, mentions, name_styles, profiles, shortcuts,
+	header_search_button, i18n, icons, mentions, name_styles, profiles, shortcuts,
 	thread_member_rows, user_menu,
 };
 
@@ -108,6 +108,9 @@ impl MessagingUi {
 						.layout(egui::Layout::right_to_left(egui::Align::Center)),
 					|ui| {
 						design::window_controls(ui);
+						ui.spacing_mut().item_spacing.x = 4.0;
+						self.inbox_icon_pair(ui, state, commands, 28.0);
+						ui.add_space(4.0);
 						ui.spacing_mut().item_spacing.x = 10.0;
 						if self.updates.available || self.updates.ready {
 							let (label, icon) = if self.updates.ready {
@@ -821,18 +824,34 @@ impl MessagingUi {
 						{
 							self.community_ui.open_events(state, guild, commands);
 						}
-						if state.has_member_onboarding(guild)
-							&& sidebar_shortcut_row(
+						if state.has_member_onboarding(guild) {
+							if sidebar_shortcut_row(
 								ui,
 								(guild, "sidebar-channels-roles"),
 								icons::Icon::Thread,
 								&language.text("sidebar-channels-roles"),
-								false,
+								state.browse_channels == Some(guild),
 								None,
 							)
 							.clicked()
+							{
+								self.browse_channels.open_tab(
+									state,
+									guild,
+									crate::browse_channels::Tab::Customize,
+								);
+							}
+						} else if sidebar_shortcut_row(
+							ui,
+							(guild, "browse-channels-title"),
+							icons::Icon::Hash,
+							&language.text("browse-channels-title"),
+							state.browse_channels == Some(guild),
+							None,
+						)
+						.clicked()
 						{
-							state.open_onboarding(guild);
+							self.browse_channels.open(state, guild);
 						}
 						if directory
 							&& sidebar_shortcut_row(
@@ -863,18 +882,6 @@ impl MessagingUi {
 							state.browse_channels = None;
 							ui.ctx().request_repaint();
 						}
-						if sidebar_shortcut_row(
-							ui,
-							(guild, "browse-channels-title"),
-							icons::Icon::Hash,
-							&language.text("browse-channels-title"),
-							state.browse_channels == Some(guild),
-							None,
-						)
-						.clicked()
-						{
-							self.browse_channels.open(state, guild);
-						}
 					});
 					if !state.channel_preferences_known(guild) {
 						ui.small(language.text("sidebar-channel-list-not-synced"))
@@ -891,97 +898,65 @@ impl MessagingUi {
 					ui.separator();
 					ui.add_space(4.0);
 				} else {
-					// Search and Friends share one row; Friends is the compact glyph beside it.
-					ui.horizontal(|ui| {
-						ui.spacing_mut().item_spacing.x = 6.0;
-						let search_enabled = !self.ime_active
-							&& !ctx.input(|input| {
-								input
-									.events
-									.iter()
-									.any(|event| matches!(event, egui::Event::Ime(_)))
-							});
-						let find = ui
-							.add_enabled_ui(search_enabled, |ui| {
-								sidebar_search_button(
-									ui,
-									(ui.available_width() - 36.0).max(60.0),
-									&language.text("find-conversation"),
-									&language.text("find-conversation-tooltip"),
-								)
-							})
-							.inner;
-						if find.clicked() {
-							self.switcher.open(&ctx);
-						}
-						let friends = state.selected.is_none() && !self.direct_requests_open(state);
-						let (rect, response) =
-							ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::click());
-						let hovered = response.hovered() || response.has_focus();
-						if friends {
-							ui.painter().rect(
-								rect,
-								6,
-								colors.selected,
-								egui::Stroke::new(
-									1.0,
-									design::mix(colors.border, colors.accent, 0.65),
-								),
-								egui::StrokeKind::Inside,
-							);
-						} else if hovered {
-							ui.painter().rect_filled(
-								rect,
-								6,
-								design::row_highlight(ui, colors.hover, 1.0),
-							);
-						}
-						icons::paint(
-							ui.painter(),
-							icons::Icon::People,
-							rect.shrink(7.0),
-							if friends || hovered {
-								colors.text_strong
-							} else {
-								colors.muted
-							},
-						);
-						design::focus_outline(ui, &response, 6);
-						response.widget_info(|| {
-							egui::WidgetInfo::selected(
-								egui::Role::Button,
-								true,
-								friends,
-								language.text("friends"),
-							)
+					let search_enabled = !self.ime_active
+						&& !ctx.input(|input| {
+							input
+								.events
+								.iter()
+								.any(|event| matches!(event, egui::Event::Ime(_)))
 						});
-						if response.on_hover_text(language.text("friends")).clicked() {
+					let find = ui
+						.add_enabled_ui(search_enabled, |ui| {
+							sidebar_search_button(
+								ui,
+								ui.available_width().max(60.0),
+								&language.text("find-conversation"),
+								&language.text("find-conversation-tooltip"),
+							)
+						})
+						.inner;
+					if find.clicked() {
+						self.switcher.open(&ctx);
+					}
+					ui.add_space(6.0);
+					ui.vertical(|ui| {
+						ui.spacing_mut().item_spacing.y = 2.0;
+						let friends = state.selected.is_none() && !self.direct_requests_open(state);
+						if sidebar_shortcut_row(
+							ui,
+							"sidebar-friends",
+							icons::Icon::People,
+							&language.text("friends"),
+							friends,
+							None,
+						)
+						.clicked()
+						{
 							self.close_direct_requests();
 							state.open_home();
 							self.guild = None;
 							self.search.open = false;
 						}
-					});
-					if self.direct_requests_open(state)
-						|| state.direct_request_channels(false).next().is_some()
-						|| state.direct_request_channels(true).next().is_some()
-					{
-						ui.add_space(4.0);
-						let request_count = state.home_request_parts().1;
-						let badge = (request_count > 0).then_some(request_count);
-						if sidebar_shortcut_row(
-							ui,
-							"sidebar-message-requests",
-							icons::Icon::Inbox,
-							&language.text("channel-list-heading-message-requests"),
-							self.direct_requests_open(state),
-							badge,
-						)
-						.clicked()
+						if self.direct_requests_open(state)
+							|| state.direct_request_channels(false).next().is_some()
+							|| state.direct_request_channels(true).next().is_some()
 						{
-							self.open_direct_requests(state);
+							let request_count = state.home_request_parts().1;
+							let badge = (request_count > 0).then_some(request_count);
+							if sidebar_shortcut_row(
+								ui,
+								"sidebar-message-requests",
+								icons::Icon::Inbox,
+								&language.text("channel-list-heading-message-requests"),
+								self.direct_requests_open(state),
+								badge,
+							)
+							.clicked()
+							{
+								self.open_direct_requests(state);
+							}
 						}
-					}
+					});
 					ui.add_space(6.0);
 				}
 				if !self.channel_preferences_status.is_empty() {
@@ -1794,33 +1769,65 @@ impl MessagingUi {
 		});
 	}
 
+	/// Keybind entry point: the Inbox on its last non-Bookmarks tab.
 	pub(super) fn open_inbox(&mut self, state: &mut State, commands: &mut Vec<Command>) {
-		self.inbox_open = true;
-		commands.push(state.clear_mentions());
-		let command = match self.inbox_controls.tab {
-			inbox::Tab::Unread => None,
-			inbox::Tab::Mentions => state.request_mentions(None),
-			inbox::Tab::Saved => state.request_inbox_action(client_core::inbox::Action::Saved),
-		};
-		commands.extend(command);
+		self.open_inbox_surface(state, commands, false);
 	}
 
+	/// Header fallback for Inbox and Bookmarks. Discord keeps both at the right end of the
+	/// title strip; when that strip is hidden (Linux, or the owner's setting) they sit in
+	/// the conversation and Friends headers instead, and draw nothing here otherwise.
 	pub(super) fn inbox_header_button(
 		&mut self,
 		ui: &mut egui::Ui,
 		state: &mut State,
 		commands: &mut Vec<Command>,
 	) {
-		if icons::toggle(
-			ui,
-			icons::Icon::Inbox,
-			32.0,
-			self.inbox_open,
-			&self.language.text("inbox-title"),
-		)
-		.clicked()
-		{
-			self.open_inbox(state, commands);
+		if self.shows_title_bar() {
+			return;
+		}
+		self.inbox_icon_pair(ui, state, commands, 32.0);
+	}
+
+	/// Inbox then Bookmarks, for right-to-left rows: Inbox lands outermost. Each icon is
+	/// selected while its popover surface is open, and records its rect so the popover
+	/// can hang below it.
+	fn inbox_icon_pair(
+		&mut self,
+		ui: &mut egui::Ui,
+		state: &mut State,
+		commands: &mut Vec<Command>,
+		size: f32,
+	) {
+		let language = self.language;
+		for (slot, bookmarks) in [(0, false), (1, true)] {
+			let active = self.inbox_surface_active(bookmarks);
+			let (icon, label) = if bookmarks {
+				(icons::Icon::Bookmark, language.text("inbox-saved"))
+			} else {
+				(icons::Icon::Inbox, language.text("inbox-title"))
+			};
+			let response = icons::toggle(ui, icon, size, active, &label);
+			// Unread mentions mark the closed Inbox with a small dot, like Discord's badge.
+			if !bookmarks
+				&& !active && state
+				.channels
+				.iter()
+				.any(|channel| state.mention_count(channel.id) > 0)
+			{
+				let colors = design::palette(ui);
+				let center = response.rect.right_top() + egui::vec2(-size * 0.24, size * 0.24);
+				ui.painter().circle(
+					center,
+					4.0,
+					colors.danger_fill(),
+					egui::Stroke::new(1.5, colors.base),
+				);
+			}
+			self.inbox_icons[slot] = Some((response.rect, response.enabled()));
+			if response.clicked() {
+				self.toggle_inbox_surface(state, commands, bookmarks);
+			}
 		}
 	}
 }
@@ -1836,19 +1843,21 @@ fn sidebar_shortcut_row(
 	let colors = design::palette(ui);
 	ui.push_id(id, |ui| {
 		let (rect, response) =
-			ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), egui::Sense::click());
+			ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
 		let hovered = response.hovered() || response.has_focus();
 		if selected {
-			ui.painter().rect(
+			design::gliding_selection(
+				ui,
+				egui::Id::unique("sidebar-shortcut-selection"),
+				response.id,
 				rect,
-				6,
-				colors.selected,
-				egui::Stroke::new(1.0, design::mix(colors.border, colors.accent, 0.65)),
-				egui::StrokeKind::Inside,
 			);
 		} else if hovered {
 			ui.painter()
-				.rect_filled(rect, 6, design::row_highlight(ui, colors.hover, 1.0));
+				.rect_filled(rect, 8, design::row_highlight(ui, colors.hover, 1.0));
+		}
+		if hovered {
+			ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
 		}
 		let active = selected || hovered;
 		let icon_color = if active {
@@ -1862,8 +1871,8 @@ fn sidebar_shortcut_row(
 			colors.text
 		};
 		let glyph = egui::Rect::from_center_size(
-			rect.left_center() + egui::vec2(16.0, 0.0),
-			egui::Vec2::splat(16.0),
+			rect.left_center() + egui::vec2(17.0, 0.0),
+			egui::Vec2::splat(18.0),
 		);
 		icons::paint(ui.painter(), icon, glyph, icon_color);
 		let badge_count = badge.filter(|&count| count > 0);
@@ -1882,7 +1891,7 @@ fn sidebar_shortcut_row(
 		let badge_reserve = badge_galley
 			.as_ref()
 			.map_or(0.0, |galley| (galley.size().x + 10.0).max(18.0) + 8.0);
-		let text_left = rect.left() + 32.0;
+		let text_left = rect.left() + 34.0;
 		let text_width = (rect.right() - 8.0 - badge_reserve - text_left).max(1.0);
 		let mut job = egui::text::LayoutJob::simple_singleline(
 			label.to_owned(),
@@ -1898,19 +1907,23 @@ fn sidebar_shortcut_row(
 			text_color,
 		);
 		if let Some(badge_galley) = badge_galley {
-			let pill_width = (badge_galley.size().x + 10.0).max(18.0);
-			let pill = egui::Rect::from_center_size(
-				egui::pos2(rect.right() - 8.0 - pill_width * 0.5, rect.center().y),
-				egui::vec2(pill_width, 18.0),
+			let pop = design::badge_pop(
+				ui,
+				response.id.with("shortcut-badge"),
+				badge_count.unwrap_or(0),
 			);
-			ui.painter().rect_filled(pill, 9, colors.danger_fill());
+			let pill_width = (badge_galley.size().x + 10.0).max(18.0);
+			let center = egui::pos2(rect.right() - 8.0 - pill_width * 0.5, rect.center().y);
+			let pill = egui::Rect::from_center_size(center, egui::vec2(pill_width, 18.0) * pop);
+			ui.painter()
+				.rect_filled(pill, (9.0 * pop).round() as u8, colors.danger_fill());
 			ui.painter().galley(
 				pill.center() - badge_galley.size() * 0.5,
 				badge_galley,
 				egui::Color32::WHITE,
 			);
 		}
-		design::focus_outline(ui, &response, 6);
+		design::focus_outline(ui, &response, 8);
 		response.widget_info(|| {
 			let accessible = match badge_count {
 				Some(count) => format!("{label}, {count}"),
@@ -1934,37 +1947,40 @@ fn sidebar_search_button(
 	tooltip: &str,
 ) -> egui::Response {
 	let colors = design::palette(ui);
-	let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 30.0), egui::Sense::click());
+	let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 28.0), egui::Sense::click());
 	let enabled = ui.is_enabled();
 	let hot = enabled && (response.hovered() || response.has_focus());
+	if hot {
+		ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+	}
 	let fill = if !enabled {
 		colors.raised.gamma_multiply(0.5)
 	} else if hot {
-		colors.hover
+		design::mix(colors.base, colors.hover, 0.55)
 	} else {
 		colors.base
 	};
-	ui.painter().rect(
-		rect,
-		6,
-		fill,
-		egui::Stroke::new(1.0, colors.border),
-		egui::StrokeKind::Inside,
-	);
+	let stroke = if hot {
+		egui::Stroke::new(1.0, colors.border)
+	} else {
+		egui::Stroke::new(1.0, colors.border.gamma_multiply(0.5))
+	};
+	ui.painter()
+		.rect(rect, 6, fill, stroke, egui::StrokeKind::Inside);
 	let text_color = if !enabled {
 		colors.muted.gamma_multiply(0.5)
 	} else if hot {
-		colors.text_strong
+		colors.text
 	} else {
 		colors.muted
 	};
 	let icon_rect = egui::Rect::from_center_size(
-		rect.left_center() + egui::vec2(14.0, 0.0),
-		egui::Vec2::splat(14.0),
+		rect.right_center() - egui::vec2(14.0, 0.0),
+		egui::Vec2::splat(13.0),
 	);
 	icons::paint(ui.painter(), icons::Icon::Search, icon_rect, text_color);
-	let text_left = rect.left() + 26.0;
-	let text_width = (rect.right() - 8.0 - text_left).max(1.0);
+	let text_left = rect.left() + 10.0;
+	let text_width = (icon_rect.left() - 6.0 - text_left).max(1.0);
 	let mut job = egui::text::LayoutJob::simple_singleline(
 		label.to_owned(),
 		egui::FontId::new(13.0, design::medium_family(ui.ctx())),

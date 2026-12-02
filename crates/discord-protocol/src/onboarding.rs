@@ -283,7 +283,8 @@ struct WireOnboarding {
 	#[serde(default, deserialize_with = "null_default")]
 	responses: List<Id, 750>,
 }
-/// `GET /guilds/{id}/onboarding`; disabled onboarding or no onboarding prompts means nothing to ask.
+/// `GET /guilds/{id}/onboarding`; disabled onboarding or no answerable prompts means nothing to ask.
+/// Customization-only prompts (`in_onboarding: false`) are kept for Channels & Roles → Customize.
 pub fn onboarding(bytes: &[u8]) -> Result<Option<m::Onboarding>, DecodeError> {
 	if bytes.len() > MAX_FORM_WIRE {
 		return Err(DecodeError);
@@ -296,12 +297,13 @@ pub fn onboarding(bytes: &[u8]) -> Result<Option<m::Onboarding>, DecodeError> {
 		.prompts
 		.0
 		.into_iter()
-		.filter(|p| p.in_onboarding && p.id.0 != 0)
+		.filter(|p| p.id.0 != 0)
 		.map(|p| Prompt {
 			id: p.id,
 			title: text(Some(p.title), 100).unwrap_or_default(),
 			single_select: p.single_select,
 			required: p.required,
+			in_onboarding: p.in_onboarding,
 			options: p
 				.options
 				.0
@@ -362,7 +364,9 @@ pub fn join_request_body(form: &Verification, answers: &[Answer]) -> Value {
 		.collect();
 	json!({ "version": form.version, "form_fields": fields })
 }
-/// `POST /guilds/{id}/onboarding-responses` body; every shown prompt and option counts as seen.
+/// `POST /guilds/{id}/onboarding-responses` body; every prompt and option in `form` counts as seen.
+/// Callers pass only what the member was shown: the join gate strips customization-only prompts
+/// ([`m::Onboarding::retain_onboarding`]) while Channels & Roles → Customize shows them all.
 pub fn onboarding_body(form: &m::Onboarding, chosen: &[Id], now_ms: u64) -> Value {
 	let prompts: Map<String, Value> = form
 		.prompts
@@ -450,11 +454,19 @@ mod tests {
 			{"id":"2","type":0,"title":"Games","single_select":false,"required":true,"in_onboarding":true,"options":[{"id":"3","title":"Chess","description":null,"emoji":{"id":null,"name":"\u265f"},"role_ids":["4"],"channel_ids":[]}]},
 			{"id":"6","type":0,"title":"Later","single_select":false,"required":false,"in_onboarding":false,"options":[{"id":"7","title":"X"}]}
 		],"responses":[]}"#).unwrap().unwrap();
-		assert_eq!(onboarding.prompts.len(), 1);
+		assert_eq!(onboarding.prompts.len(), 2);
+		assert!(onboarding.prompts[0].in_onboarding);
+		assert!(!onboarding.prompts[1].in_onboarding);
 		assert_eq!(onboarding.prompts[0].options[0].emoji.as_deref(), Some("♟"));
 		let body = onboarding_body(&onboarding, &[Id(3)], 5);
 		assert_eq!(body["onboarding_responses"], json!(["3"]));
 		assert_eq!(body["onboarding_responses_seen"]["3"], json!(5));
+		assert_eq!(body["onboarding_prompts_seen"]["6"], json!(5));
+		let mut joining = onboarding.clone();
+		joining.retain_onboarding();
+		let body = onboarding_body(&joining, &[Id(3)], 5);
+		assert!(body["onboarding_prompts_seen"].get("6").is_none());
+		assert!(body["onboarding_responses_seen"].get("7").is_none());
 		assert_eq!(
 			join_request(br#"{"application_status":"SUBMITTED"}"#).unwrap(),
 			Outcome::Submitted

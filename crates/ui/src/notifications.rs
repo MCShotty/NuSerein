@@ -265,12 +265,13 @@ pub(super) fn rail_badge(ui: &egui::Ui, id: egui::Id, rect: egui::Rect, count: u
 	if count == 0 || shown <= 0.0 {
 		return;
 	}
+	let pop = design::badge_pop(ui, id.with("rail-badge-count"), count);
 	badge_scaled(
 		ui,
 		rect.right_bottom() - egui::vec2(8.0, 8.0),
 		count,
 		ring,
-		shown,
+		shown * pop,
 	);
 }
 /// Green speaker badge on the rail avatar of the conversation you are calling in.

@@ -300,63 +300,81 @@ impl Cards {
 		.show(ctx, |d| {
 			d.content(|ui| {
 				let colors = design::palette(ui);
-				ui.horizontal_wrapped(|ui| {
-					for answer in &poll.answers {
-						let selected = answer.id == active_answer;
-						let tab_label = format!("{} ({})", answer.media.text, answer.votes);
-						if ui.selectable_label(selected, tab_label).clicked() && !selected {
-							switch_answer = Some(answer.id);
-						}
-					}
-				});
-				ui.add_space(10.0);
-				let roster = state.polls.voters.as_ref().filter(|v| {
-					v.channel == channel && v.message == message_id && v.answer == active_answer
-				});
-				match roster {
-					Some(roster) if roster.loading => {
-						ui.horizontal(|ui| {
-							ui.add(design::Busy::new());
-							ui.label(translate("polls-voters-loading"));
-						});
-					}
-					Some(roster) if roster.error.is_some() => {
-						dialog::notice(ui, dialog::Level::Error, roster.error.unwrap());
-					}
-					Some(roster) if roster.users.is_empty() => {
-						ui.weak(translate("polls-voters-empty"));
-					}
-					Some(roster) => {
-						egui::ScrollArea::vertical()
-							.max_height(280.0)
-							.show(ui, |ui| {
-								ui.spacing_mut().item_spacing.y = 6.0;
-								for user in &roster.users {
-									ui.horizontal(|ui| {
-										let _ = avatars.show_plain(ui, user, 28.0, state.demo);
-										ui.vertical(|ui| {
-											ui.label(
-												design::semibold(ui, &user.name, 14.0)
-													.color(colors.text_strong),
-											);
-											if let Some(username) =
-												user.username.as_deref().filter(|u| *u != user.name)
-											{
-												ui.label(
-													RichText::new(format!("@{username}"))
-														.size(12.0)
-														.color(colors.muted),
-												);
-											}
-										});
-									});
+				ui.horizontal_top(|ui| {
+					ui.spacing_mut().item_spacing.x = 12.0;
+					// Discord's answer rail: one left-aligned row per answer with its count, the
+					// open answer on the selection surface.
+					ui.allocate_ui_with_layout(
+						egui::vec2(ANSWER_RAIL, 0.0),
+						egui::Layout::top_down(egui::Align::Min),
+						|ui| {
+							ui.set_width(ANSWER_RAIL);
+							ui.spacing_mut().item_spacing.y = 2.0;
+							for answer in &poll.answers {
+								let selected = answer.id == active_answer;
+								if voter_answer_row(ui, &answer.media.text, answer.votes, selected)
+									.clicked() && !selected
+								{
+									switch_answer = Some(answer.id);
 								}
-							});
-					}
-					None => {
-						ui.weak(translate("polls-voters-empty"));
-					}
-				}
+							}
+						},
+					);
+					ui.vertical(|ui| {
+						let roster = state.polls.voters.as_ref().filter(|v| {
+							v.channel == channel
+								&& v.message == message_id
+								&& v.answer == active_answer
+						});
+						match roster {
+							Some(roster) if roster.loading => {
+								ui.horizontal(|ui| {
+									ui.add(design::Busy::new());
+									ui.label(translate("polls-voters-loading"));
+								});
+							}
+							Some(roster) if roster.error.is_some() => {
+								dialog::notice(ui, dialog::Level::Error, roster.error.unwrap());
+							}
+							Some(roster) if roster.users.is_empty() => {
+								ui.weak(translate("polls-voters-empty"));
+							}
+							Some(roster) => {
+								egui::ScrollArea::vertical()
+									.max_height(280.0)
+									.show(ui, |ui| {
+										ui.spacing_mut().item_spacing.y = 6.0;
+										for user in &roster.users {
+											ui.horizontal(|ui| {
+												let _ =
+													avatars.show_plain(ui, user, 28.0, state.demo);
+												ui.vertical(|ui| {
+													ui.label(
+														design::semibold(ui, &user.name, 14.0)
+															.color(colors.text_strong),
+													);
+													if let Some(username) = user
+														.username
+														.as_deref()
+														.filter(|u| *u != user.name)
+													{
+														ui.label(
+															RichText::new(format!("@{username}"))
+																.size(12.0)
+																.color(colors.muted),
+														);
+													}
+												});
+											});
+										}
+									});
+							}
+							None => {
+								ui.weak(translate("polls-voters-empty"));
+							}
+						}
+					});
+				});
 			});
 			d.footer(|ui| {
 				if dialog::action(ui, "dialog-module-close", dialog::Action::Neutral).clicked() {
@@ -380,6 +398,73 @@ impl Cards {
 			));
 		}
 		None
+	}
+}
+
+/// Width of the voters dialog answer rail.
+const ANSWER_RAIL: f32 = 156.0;
+
+/// One answer in the voters dialog rail: a 32px left-aligned row with the answer truncated to
+/// fit and its vote count at the trailing edge. The open answer sits on the selection surface.
+fn voter_answer_row(ui: &mut egui::Ui, text: &str, votes: u32, selected: bool) -> egui::Response {
+	let colors = design::palette(ui);
+	let (rect, response) =
+		ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
+	let enabled = ui.is_enabled();
+	response.widget_info(|| {
+		egui::WidgetInfo::selected(
+			egui::Role::Tab,
+			enabled,
+			selected,
+			format!("{text} ({votes})"),
+		)
+	});
+	let hot = response.hovered() || response.has_focus();
+	if selected {
+		design::selection_surface(ui, rect);
+	} else if hot {
+		ui.painter()
+			.rect_filled(rect, 8, design::row_highlight(ui, colors.hover, 1.0));
+	}
+	let color = if selected || hot {
+		colors.text_strong
+	} else {
+		colors.muted
+	};
+	let count = ui.painter().layout_no_wrap(
+		votes.to_string(),
+		egui::FontId::new(12.0, design::semibold_family(ui.ctx())),
+		if selected { colors.text } else { colors.muted },
+	);
+	let mut job = egui::text::LayoutJob::simple_singleline(
+		text.to_owned(),
+		egui::FontId::new(14.0, design::medium_family(ui.ctx())),
+		color,
+	);
+	job.wrap = egui::text::TextWrapping::truncate_at_width(
+		(rect.width() - 28.0 - count.size().x).max(0.0),
+	);
+	let label = ui.painter().layout_job(job);
+	let truncated = label.elided;
+	let painter = ui.painter();
+	painter.galley(
+		egui::pos2(rect.left() + 10.0, rect.center().y - label.size().y / 2.0),
+		label,
+		color,
+	);
+	painter.galley(
+		egui::pos2(
+			rect.right() - 10.0 - count.size().x,
+			rect.center().y - count.size().y / 2.0,
+		),
+		count,
+		colors.muted,
+	);
+	design::focus_outline(ui, &response, 8);
+	if truncated {
+		response.on_hover_text(text)
+	} else {
+		response
 	}
 }
 
