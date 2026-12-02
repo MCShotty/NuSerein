@@ -59,7 +59,7 @@ impl ConnectionReason {
 			Self::SessionEnded => "Discord account session ended",
 		}
 	}
-	fn failure(self) -> bool {
+	pub(crate) fn failure(self) -> bool {
 		!matches!(self, Self::Connecting | Self::Connected | Self::Resumed)
 	}
 }

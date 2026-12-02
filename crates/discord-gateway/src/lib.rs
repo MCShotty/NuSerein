@@ -37,11 +37,14 @@ use tokio::{
 };
 use tokio_tungstenite::{
 	connect_async_with_config,
-	tungstenite::{Message as Frame, protocol::WebSocketConfig},
+	tungstenite::{
+		Error as WsError, Message as Frame, client::IntoClientRequest,
+		handshake::client::Request as WsRequest, http::header, protocol::WebSocketConfig,
+	},
 };
 use zeroize::Zeroizing;
 
-/// Queues a redacted, user-copyable decode cause ahead of the fixed failure label.
+/// Queues a redacted, user-copyable cause ahead of the fixed failure label.
 fn diagnosed(
 	emit: impl Fn(Event) -> Result<(), Failure>,
 	failure: Failure,
@@ -49,6 +52,78 @@ fn diagnosed(
 ) -> Failure {
 	let _ = emit(Event::FailureDetail(cause.into()));
 	failure
+}
+
+/// Builds the WebSocket upgrade request with the same User-Agent and Origin headers the REST
+/// adapter sends so edge proxies and Discord see consistent browser-like handshake metadata.
+fn gateway_request(url: &str) -> Result<WsRequest, WsError> {
+	let mut request = url.into_client_request()?;
+	let headers = request.headers_mut();
+	if let Ok(ua) = header::HeaderValue::from_str(&client_core::fingerprint::user_agent()) {
+		headers.insert(header::USER_AGENT, ua);
+	}
+	headers.insert(
+		header::ORIGIN,
+		header::HeaderValue::from_static("https://discord.com"),
+	);
+	Ok(request)
+}
+
+/// Redacted, bounded transport cause for a failed Gateway dial. Never retains URLs, hostnames,
+/// response bodies, headers or account identities.
+fn dial_failure_detail(error: &WsError) -> (Option<u16>, String) {
+	match error {
+		WsError::Http(response) => {
+			let status = response.status().as_u16();
+			(Some(status), format!("Gateway dial failed: HTTP {status}"))
+		}
+		WsError::HttpFormat(_) => (
+			None,
+			"Gateway dial failed: malformed HTTP upgrade response".into(),
+		),
+		WsError::Tls(_) => (None, "Gateway dial failed: TLS handshake error".into()),
+		WsError::Io(io) => (
+			None,
+			format!("Gateway dial failed: {}", redact_io_error(io)),
+		),
+		WsError::Protocol(protocol) => {
+			let label = format!("{protocol:?}");
+			let truncated = label.chars().take(64).collect::<String>();
+			(
+				None,
+				format!("Gateway dial failed: WebSocket protocol ({truncated})"),
+			)
+		}
+		WsError::Url(_) => (None, "Gateway dial failed: invalid gateway URL".into()),
+		WsError::Capacity(_) => (None, "Gateway dial failed: handshake capacity limit".into()),
+		_ => (None, "Gateway dial failed: transport error".into()),
+	}
+}
+
+/// Maps `std::io::Error` (including `tokio-rustls` wrapped TLS errors) onto safe fixed labels
+/// plus `ErrorKind` / numeric OS code, never echoing raw messages that may contain hostnames.
+fn redact_io_error(io: &std::io::Error) -> String {
+	if let Some(inner) = io.get_ref() {
+		let lower = inner.to_string().to_ascii_lowercase();
+		if lower.contains("unknownissuer")
+			|| lower.contains("unknown issuer")
+			|| lower.contains("certificate")
+			|| lower.contains("cert")
+		{
+			return "TLS certificate verification failed".into();
+		}
+		if lower.contains("alert") {
+			return "TLS alert from remote peer".into();
+		}
+		if lower.contains("tls") || lower.contains("handshake") || lower.contains("corruptmessage")
+		{
+			return "TLS handshake failed".into();
+		}
+	}
+	match io.raw_os_error() {
+		Some(code) => format!("IO {:?} (os {code})", io.kind()),
+		None => format!("IO {:?}", io.kind()),
+	}
 }
 
 fn socket_failure(error: tokio_tungstenite::tungstenite::Error) -> Failure {
@@ -1652,25 +1727,20 @@ async fn run_observed(
 	if let Err(failure) = result
 		&& let Ok(mut history) = diagnostics.lock()
 	{
-		// An explicit close has already retained its numeric code. Other terminal
-		// errors can originate from any bounded decoder or downstream emitter.
-		if !history.ended_with_close() {
+		// An explicit close or a recorded network attempt failure already captured its code and
+		// attempt count; avoid appending a redundant attempt=0 line on exit.
+		let already_recorded = history.ended_with_close()
+			|| (failure == Failure::Network
+				&& history
+					.latest_reason()
+					.is_some_and(ConnectionReason::failure));
+		if !already_recorded {
 			let reason = match failure {
 				Failure::Capacity | Failure::CapacityAt(_) => ConnectionReason::LocalCapacity,
 				Failure::Expired | Failure::InvalidCredential | Failure::Challenged => {
 					ConnectionReason::SessionEnded
 				}
-				Failure::Network => history
-					.latest_reason()
-					.filter(|reason| {
-						!matches!(
-							reason,
-							ConnectionReason::Connecting
-								| ConnectionReason::Connected
-								| ConnectionReason::Resumed
-						)
-					})
-					.unwrap_or(ConnectionReason::SocketRead),
+				Failure::Network => ConnectionReason::SocketRead,
 				_ => ConnectionReason::Protocol,
 			};
 			history.record(reason, None, 0, (0, 0));
@@ -1768,6 +1838,7 @@ async fn run_observed_inner(
 	let mut skip_backoff = false;
 	let mut immediate_reconnect_used = false;
 	let mut queries = member_search::Search::default();
+	let mut last_dial_detail: Option<String> = None;
 	// Initial login is bounded, but an established session must survive long outages.
 	while was_ready || attempt < 6 {
 		if attempt == 0 {
@@ -1825,10 +1896,21 @@ async fn run_observed_inner(
 			.max_frame_size(Some(MAX_GATEWAY_WIRE))
 			.write_buffer_size(0)
 			.max_write_buffer_size(64 * 1024);
+		let request = match gateway_request(url) {
+			Ok(request) => request,
+			Err(error) => {
+				let (code, detail) = dial_failure_detail(&error);
+				last_dial_detail = Some(detail);
+				record(ConnectionReason::DialFailed, code, attempt, (0, 0));
+				state.failed();
+				attempt = next_attempt(attempt, None);
+				continue;
+			}
+		};
 		let Some(connection) = recoverable_wait(
 			timeout(
 				Duration::from_secs(15),
-				connect_async_with_config(url, Some(config), true),
+				connect_async_with_config(request, Some(config), true),
 			),
 			if was_ready { reconnect } else { None },
 		)
@@ -1837,20 +1919,26 @@ async fn run_observed_inner(
 			skip_backoff = true;
 			continue;
 		};
-		let Ok(Ok((mut socket, _))) = connection else {
-			record(
-				if connection.is_err() {
-					ConnectionReason::DialTimeout
-				} else {
-					ConnectionReason::DialFailed
-				},
-				None,
-				attempt,
-				(0, 0),
-			);
-			state.failed();
-			attempt = next_attempt(attempt, None);
-			continue;
+		let mut socket = match connection {
+			Ok(Ok((socket, _))) => {
+				last_dial_detail = None;
+				socket
+			}
+			Err(_) => {
+				last_dial_detail = Some("Gateway dial timed out after 15s".into());
+				record(ConnectionReason::DialTimeout, None, attempt, (0, 0));
+				state.failed();
+				attempt = next_attempt(attempt, None);
+				continue;
+			}
+			Ok(Err(error)) => {
+				let (code, detail) = dial_failure_detail(&error);
+				last_dial_detail = Some(detail);
+				record(ConnectionReason::DialFailed, code, attempt, (0, 0));
+				state.failed();
+				attempt = next_attempt(attempt, None);
+				continue;
+			}
 		};
 		let mut compression = compression::Decoder::default();
 		let Some(hello) = recoverable_wait(
@@ -2933,6 +3021,9 @@ async fn run_observed_inner(
 
 		attempt = next_attempt(attempt, ready_at.map(|ready| ready.elapsed()));
 	}
+	if let Some(detail) = last_dial_detail {
+		return Err(diagnosed(emit, Failure::Network, detail));
+	}
 	Err(Failure::Network)
 }
 fn notification_settings(
@@ -2957,6 +3048,63 @@ fn notification_preferences(
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn gateway_request_sets_browser_user_agent_and_discord_origin() {
+		let request =
+			gateway_request("wss://gateway.discord.gg/?v=10&encoding=json&compress=zlib-stream")
+				.expect("valid gateway handshake request");
+		assert_eq!(
+			request
+				.headers()
+				.get(header::ORIGIN)
+				.and_then(|v| v.to_str().ok()),
+			Some("https://discord.com")
+		);
+		assert_eq!(
+			request
+				.headers()
+				.get(header::USER_AGENT)
+				.and_then(|v| v.to_str().ok()),
+			Some(client_core::fingerprint::user_agent().as_str())
+		);
+	}
+
+	#[test]
+	fn dial_failure_detail_records_http_status_and_redacts_io_and_tls_causes() {
+		let http = WsError::Http(Box::new(
+			tokio_tungstenite::tungstenite::http::Response::builder()
+				.status(403)
+				.body(Some(b"secret body with token".to_vec()))
+				.unwrap(),
+		));
+		let (code, detail) = dial_failure_detail(&http);
+		assert_eq!(code, Some(403));
+		assert_eq!(detail, "Gateway dial failed: HTTP 403");
+		assert!(!detail.contains("secret"));
+
+		let cert = WsError::Io(std::io::Error::new(
+			std::io::ErrorKind::InvalidData,
+			"invalid peer certificate: UnknownIssuer for gateway.discord.gg",
+		));
+		let (code, detail) = dial_failure_detail(&cert);
+		assert_eq!(code, None);
+		assert_eq!(
+			detail,
+			"Gateway dial failed: TLS certificate verification failed"
+		);
+		assert!(!detail.contains("gateway.discord.gg"));
+
+		let refused = WsError::Io(std::io::Error::new(
+			std::io::ErrorKind::ConnectionRefused,
+			"connection refused to 127.0.0.1:443",
+		));
+		let (code, detail) = dial_failure_detail(&refused);
+		assert_eq!(code, None);
+		assert_eq!(detail, "Gateway dial failed: IO ConnectionRefused");
+		assert!(!detail.contains("127.0.0.1"));
+	}
+
 	#[test]
 	fn replayed_presence_buffer_requests_recovery_at_its_bound() {
 		let mut pending = Vec::new();

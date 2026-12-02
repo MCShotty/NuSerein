@@ -1050,7 +1050,7 @@ impl Desktop {
 				self.state
 					.failure_detail
 					.as_deref()
-					.unwrap_or("No decode detail recorded"),
+					.unwrap_or("No failure detail recorded"),
 				self.messaging.diagnostic_info(ui.ctx())
 			);
 			ui.ctx().copy_text(report);
