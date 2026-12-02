@@ -173,6 +173,164 @@ fn paint_texture(
 	}
 }
 
+/// Fraction of a server banner's height that smoothly feathers down to transparent.
+const BANNER_FADE_FRACTION: f32 = 0.50;
+const BANNER_FADE_BANDS: usize = 16;
+
+fn banner_fade_split(ui: &egui::Ui, rect: egui::Rect, nw_radius: u8) -> f32 {
+	let raw = (rect.top() + rect.height() * (1.0 - BANNER_FADE_FRACTION))
+		.max(rect.top() + f32::from(nw_radius))
+		.min(rect.bottom());
+	let ppp = ui.ctx().pixels_per_point().max(1.0);
+	((raw * ppp).round() / ppp).clamp(rect.top(), rect.bottom())
+}
+
+fn banner_fade_alpha(t: f32) -> f32 {
+	let s = (1.0 - t.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+	(s * s * (3.0 - 2.0 * s)).powf(1.25)
+}
+
+fn paint_faded_banner_texture(
+	ui: &egui::Ui,
+	texture: &TextureHandle,
+	rect: egui::Rect,
+	nw_radius: u8,
+) {
+	let source = texture.size_vec2();
+	if source.x <= 0.0 || source.y <= 0.0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
+		return;
+	}
+	let scale = (rect.width() / source.x).max(rect.height() / source.y);
+	let uv_size = rect.size() / (source * scale);
+	let uv = egui::Rect::from_center_size(egui::pos2(0.5, 0.5), uv_size);
+	let split_y = banner_fade_split(ui, rect, nw_radius);
+	let split_t = ((split_y - rect.top()) / rect.height()).clamp(0.0, 1.0);
+	let uv_split = egui::lerp(uv.min.y..=uv.max.y, split_t);
+
+	if split_y > rect.top() {
+		let top_rect = egui::Rect::from_min_max(rect.min, egui::pos2(rect.right(), split_y));
+		let top_uv = egui::Rect::from_min_max(uv.min, egui::pos2(uv.max.x, uv_split));
+		egui::Image::new(texture)
+			.uv(top_uv)
+			.corner_radius(egui::CornerRadius {
+				nw: nw_radius,
+				ne: 0,
+				sw: 0,
+				se: 0,
+			})
+			.paint_at(ui, top_rect);
+	}
+
+	if rect.bottom() > split_y {
+		let mut mesh = egui::Mesh::with_texture(texture.id());
+		mesh.vertices.reserve((BANNER_FADE_BANDS + 1) * 2);
+		mesh.indices.reserve(BANNER_FADE_BANDS * 6);
+		for step in 0..=BANNER_FADE_BANDS {
+			let t = step as f32 / BANNER_FADE_BANDS as f32;
+			let y = egui::lerp(split_y..=rect.bottom(), t);
+			let v = egui::lerp(uv_split..=uv.max.y, t);
+			let alpha = (banner_fade_alpha(t) * 255.0).round() as u8;
+			let color = egui::Color32::from_white_alpha(alpha);
+			mesh.vertices.push(egui::epaint::Vertex {
+				pos: egui::pos2(rect.left(), y),
+				uv: egui::pos2(uv.min.x, v),
+				color,
+			});
+			mesh.vertices.push(egui::epaint::Vertex {
+				pos: egui::pos2(rect.right(), y),
+				uv: egui::pos2(uv.max.x, v),
+				color,
+			});
+		}
+		for band in 0..BANNER_FADE_BANDS {
+			let base = (band * 2) as u32;
+			mesh.add_triangle(base, base + 1, base + 2);
+			mesh.add_triangle(base + 1, base + 3, base + 2);
+		}
+		ui.painter().add(mesh);
+	}
+}
+
+fn paint_faded_banner_placeholder(
+	ui: &egui::Ui,
+	rect: egui::Rect,
+	nw_radius: u8,
+	fill: egui::Color32,
+) {
+	let split_y = banner_fade_split(ui, rect, nw_radius);
+	if split_y > rect.top() {
+		let top_rect = egui::Rect::from_min_max(rect.min, egui::pos2(rect.right(), split_y));
+		ui.painter().rect_filled(
+			top_rect,
+			egui::CornerRadius {
+				nw: nw_radius,
+				ne: 0,
+				sw: 0,
+				se: 0,
+			},
+			fill,
+		);
+	}
+	if rect.bottom() > split_y {
+		let mut mesh = egui::Mesh::default();
+		for step in 0..=BANNER_FADE_BANDS {
+			let t = step as f32 / BANNER_FADE_BANDS as f32;
+			let y = egui::lerp(split_y..=rect.bottom(), t);
+			let color = fill.gamma_multiply(banner_fade_alpha(t));
+			mesh.colored_vertex(egui::pos2(rect.left(), y), color);
+			mesh.colored_vertex(egui::pos2(rect.right(), y), color);
+		}
+		for band in 0..BANNER_FADE_BANDS {
+			let base = (band * 2) as u32;
+			mesh.add_triangle(base, base + 1, base + 2);
+			mesh.add_triangle(base + 1, base + 3, base + 2);
+		}
+		ui.painter().add(mesh);
+	}
+}
+
+#[cfg(any(test, feature = "demo"))]
+fn synthetic_guild_banner(guild: model::Id, hash: &str) -> ColorImage {
+	let seed = hash.bytes().fold(guild.0 as u32, |acc, byte| {
+		acc.wrapping_mul(31).wrapping_add(u32::from(byte))
+	});
+	let width = 240usize;
+	let height = 135usize;
+	let left = egui::Color32::from_rgb(
+		24 + (seed % 32) as u8,
+		34 + ((seed >> 6) % 44) as u8,
+		62 + ((seed >> 12) % 64) as u8,
+	);
+	let mid = egui::Color32::from_rgb(
+		58 + ((seed >> 4) % 56) as u8,
+		72 + ((seed >> 10) % 64) as u8,
+		146 + ((seed >> 16) % 72) as u8,
+	);
+	let accent = egui::Color32::from_rgb(
+		148 + ((seed >> 8) % 64) as u8,
+		92 + ((seed >> 14) % 58) as u8,
+		224,
+	);
+	let mut image = ColorImage::filled([width, height], left);
+	for y in 0..height {
+		let fy = y as f32 / (height - 1) as f32;
+		for x in 0..width {
+			let fx = x as f32 / (width - 1) as f32;
+			let diag = (fx * 0.72 + fy * 0.38).clamp(0.0, 1.0);
+			let mut color = left.lerp_to_gamma(mid, diag);
+			let ribbon = ((fx * 1.15 - fy * 0.55 - 0.35).abs() * 7.5).clamp(0.0, 1.0);
+			let glow = (1.0 - ribbon).powf(2.2) * 0.55;
+			color = color.lerp_to_gamma(accent, glow);
+			let dx = fx - 0.78;
+			let dy = fy - 0.42;
+			let halo = (1.0 - ((dx * dx + dy * dy).sqrt() * 2.4).min(1.0)).powf(2.0) * 0.38;
+			color = color.lerp_to_gamma(egui::Color32::from_rgb(120, 195, 255), halo);
+			image.pixels[y * width + x] = color;
+		}
+	}
+	image
+}
+
 /// Playback key for an animated custom emoji, or `None` when it should show its still.
 fn animated_emoji_key(id: model::Id, play: bool) -> Option<String> {
 	(play && id.0 != 0).then(|| format!("anim:emoji-{id}"))
@@ -991,15 +1149,44 @@ impl Avatars {
 		guild: model::Id,
 		hash: &str,
 		rect: egui::Rect,
+		nw_radius: u8,
 		demo: bool,
 	) {
 		if !ui.is_rect_visible(rect) || !model::valid_avatar_hash(hash) {
 			return;
 		}
 		let key = format!("guild-banner-{guild}-{hash}");
-		if !self.paint_fitted(ui, &key, rect, 0, true) && !demo {
-			self.request(key);
+		#[cfg(any(test, feature = "demo"))]
+		if demo && !self.textures.contains_key(&key) {
+			self.attempts.insert(key.clone(), (Instant::now(), false));
+			self.accept(
+				ui.ctx(),
+				key.clone(),
+				Some(synthetic_guild_banner(guild, hash)),
+			);
 		}
+		let animated_texture = {
+			let is_animated = is_animated_profile_or_avatar_key(&key);
+			if is_animated
+				&& self.animate_gifs
+				&& !self.animations.contains_key(&key)
+				&& !self.no_animations.contains(&key)
+				&& !self.released.contains(&key)
+			{
+				self.request(key.clone());
+			}
+			self.advance_animation(ui.ctx(), &key, ui.rect_contains_pointer(rect))
+		};
+		let Some(entry) = self.textures.get_mut(&key) else {
+			paint_faded_banner_placeholder(ui, rect, nw_radius, crate::design::palette(ui).raised);
+			if !demo {
+				self.request(key);
+			}
+			return;
+		};
+		entry.0 = Instant::now();
+		let texture = animated_texture.as_ref().unwrap_or(&entry.1);
+		paint_faded_banner_texture(ui, texture, rect, nw_radius);
 	}
 
 	/// Server Guide welcome artwork uses the same bounded, credential-free image worker.

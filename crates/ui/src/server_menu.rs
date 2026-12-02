@@ -311,29 +311,84 @@ impl ServerMenu {
 		guild: Id,
 		title: &str,
 	) -> egui::Response {
+		self.header_inner(ui, state, guild, title, false)
+	}
+	pub fn header_over_banner(
+		&mut self,
+		ui: &mut egui::Ui,
+		state: &mut State,
+		guild: Id,
+		title: &str,
+	) -> egui::Response {
+		self.header_inner(ui, state, guild, title, true)
+	}
+	fn header_inner(
+		&mut self,
+		ui: &mut egui::Ui,
+		state: &mut State,
+		guild: Id,
+		title: &str,
+		over_banner: bool,
+	) -> egui::Response {
 		ui.push_id(("server-menu", guild), |ui| {
 			let colors = design::palette(ui);
 			let button = ui.add_sized(
 				[ui.available_width(), 40.0],
 				egui::Button::new(()).frame(false),
 			);
+			if button.hovered() || button.has_focus() {
+				ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+				if over_banner {
+					ui.painter().rect_filled(
+						button.rect.expand2(egui::vec2(4.0, -4.0)),
+						6,
+						egui::Color32::from_black_alpha(68),
+					);
+				}
+			}
+			let text_color = if over_banner {
+				egui::Color32::WHITE
+			} else {
+				colors.text_strong
+			};
+			let chevron_color = if over_banner {
+				egui::Color32::from_white_alpha(230)
+			} else {
+				colors.muted
+			};
+			if over_banner {
+				let shadow = egui::Color32::from_black_alpha(150);
+				egui::ContainerAtom::new((
+					design::semibold(ui, title, 15.0).color(shadow),
+					egui::Atom::paint(egui::Vec2::splat(14.0), |ui, args| {
+						icons::paint(ui.painter(), icons::Icon::ChevronDown, args.rect, shadow);
+					}),
+				))
+				.gap(5.0)
+				.align2(egui::Align2::LEFT_CENTER)
+				.wrap_mode(egui::TextWrapMode::Truncate)
+				.fallback_text_color(shadow)
+				.measure(ui, button.rect.size())
+				.paint_at(ui, button.rect.translate(egui::vec2(0.0, 1.0)));
+			}
 			egui::ContainerAtom::new((
-				design::semibold(ui, title, 15.0),
+				design::semibold(ui, title, 15.0).color(text_color),
 				egui::Atom::paint(egui::Vec2::splat(14.0), |ui, args| {
 					icons::paint(
 						ui.painter(),
 						icons::Icon::ChevronDown,
 						args.rect,
-						colors.muted,
+						chevron_color,
 					);
 				}),
 			))
 			.gap(5.0)
 			.align2(egui::Align2::LEFT_CENTER)
 			.wrap_mode(egui::TextWrapMode::Truncate)
-			.fallback_text_color(colors.text_strong)
+			.fallback_text_color(text_color)
 			.measure(ui, button.rect.size())
 			.paint_at(ui, button.rect);
+			design::focus_outline(ui, &button, 6);
 			button.widget_info(|| {
 				egui::WidgetInfo::labeled(
 					egui::Role::Button,

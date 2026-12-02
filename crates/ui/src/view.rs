@@ -2151,49 +2151,210 @@ impl MessagingUi {
 					language.text("sidebar-server-boosts"),
 				)
 				.subtitle(server.name.clone())
-				.width(400.0)
+				.width(440.0)
 				.show(&ctx, |d| {
 					d.content(|ui| {
+						let colors = design::palette(ui);
+						let (_, grad_end, boost_text) = crate::panels::boost_accent(ui);
 						let goal = state.server_boost_goal(guild);
-						if let Some(goal) = goal {
-							let summary = crate::panels::boost_goal_label(goal);
-							ui.heading(&summary);
-							crate::panels::boost_goal_meter(ui, goal, &summary);
-						} else if let Some(count) = state.server_boost_count(guild) {
-							ui.heading(crate::panels::boost_count_label(state, count));
-						} else {
-							design::hint(ui, "sidebar-boost-unknown");
-						}
-						if let Some(tier) = state.server_boost_tier(guild) {
-							ui.label(crate::i18n::translate_args(
-								"sidebar-boost-tier",
-								&[("tier", &tier.to_string())],
-							));
+						let count = state.server_boost_count(guild);
+						let tier = state.server_boost_tier(guild);
+
+						egui::Frame::new()
+							.fill(design::mix(colors.raised, grad_end, 0.05))
+							.stroke(egui::Stroke::new(
+								1.0,
+								design::mix(colors.border, grad_end, 0.35),
+							))
+							.corner_radius(10)
+							.inner_margin(14)
+							.show(ui, |ui| {
+								ui.set_width(ui.available_width());
+								ui.horizontal(|ui| {
+									ui.spacing_mut().item_spacing.x = 12.0;
+									let (emblem, _) = ui.allocate_exact_size(
+										egui::Vec2::splat(38.0),
+										egui::Sense::hover(),
+									);
+									ui.painter().circle_filled(
+										emblem.center(),
+										19.0,
+										grad_end.gamma_multiply(0.16),
+									);
+									crate::icons::paint(
+										ui.painter(),
+										crate::icons::Icon::Sparkle,
+										egui::Rect::from_center_size(
+											emblem.center(),
+											egui::Vec2::splat(20.0),
+										),
+										boost_text,
+									);
+									ui.vertical(|ui| {
+										ui.spacing_mut().item_spacing.y = 4.0;
+										if let Some(goal) = goal {
+											let summary = crate::panels::boost_goal_label(goal);
+											ui.label(
+												design::semibold(ui, &summary, 16.0)
+													.color(colors.text_strong),
+											);
+										} else if let Some(count) = count {
+											ui.label(
+												design::semibold(
+													ui,
+													crate::panels::boost_count_label(state, count),
+													16.0,
+												)
+												.color(colors.text_strong),
+											);
+										} else {
+											design::hint(ui, "sidebar-boost-unknown");
+										}
+										if let Some(tier) = tier {
+											let badge = crate::i18n::translate_args(
+												"sidebar-boost-tier",
+												&[("tier", &tier.to_string())],
+											);
+											egui::Frame::new()
+												.fill(if tier > 0 {
+													grad_end.gamma_multiply(0.16)
+												} else {
+													colors.base
+												})
+												.corner_radius(10)
+												.inner_margin(egui::Margin::symmetric(8, 2))
+												.show(ui, |ui| {
+													ui.label(
+														design::semibold(ui, &badge, 12.0).color(
+															if tier > 0 {
+																boost_text
+															} else {
+																colors.muted
+															},
+														),
+													);
+												});
+										}
+									});
+								});
+								if let Some(goal) = goal {
+									let summary = crate::panels::boost_goal_label(goal);
+									ui.add_space(10.0);
+									crate::panels::boost_goal_meter(ui, goal, &summary);
+								}
+							});
+
+						if let Some(tier) = tier {
+							ui.add_space(10.0);
+							let gap = 8.0;
+							let tile_width = ((ui.available_width() - gap * 2.0) / 3.0).max(80.0);
+							ui.horizontal(|ui| {
+								ui.spacing_mut().item_spacing.x = gap;
+								for (level, required) in [(1u8, 2u8), (2, 7), (3, 14)] {
+									let unlocked = tier >= level;
+									let fill = if unlocked {
+										design::mix(colors.raised, grad_end, 0.08)
+									} else {
+										colors.sidebar
+									};
+									let stroke = if unlocked {
+										design::mix(colors.border, grad_end, 0.45)
+									} else {
+										colors.border.gamma_multiply(0.65)
+									};
+									egui::Frame::new()
+										.fill(fill)
+										.stroke(egui::Stroke::new(1.0, stroke))
+										.corner_radius(8)
+										.inner_margin(10)
+										.show(ui, |ui| {
+											ui.set_width((tile_width - 20.0).max(40.0));
+											ui.vertical(|ui| {
+												ui.spacing_mut().item_spacing.y = 3.0;
+												ui.horizontal(|ui| {
+													ui.label(
+														design::semibold(
+															ui,
+															format!("LVL {level}"),
+															12.5,
+														)
+														.color(if unlocked {
+															boost_text
+														} else {
+															colors.muted
+														}),
+													);
+													if unlocked {
+														ui.with_layout(
+															egui::Layout::right_to_left(
+																egui::Align::Center,
+															),
+															|ui| {
+																crate::icons::inline(
+																	ui,
+																	crate::icons::Icon::Check,
+																	13.0,
+																	boost_text,
+																);
+															},
+														);
+													}
+												});
+												ui.label(
+													RichText::new(format!("{required} boosts"))
+														.size(12.0)
+														.color(if unlocked {
+															colors.text
+														} else {
+															colors.muted
+														}),
+												);
+											});
+										});
+								}
+							});
+							ui.add_space(8.0);
 							if let Some((next, required)) = next_boost_level(tier) {
-								ui.label(crate::i18n::translate_args(
-									"sidebar-boost-level-requirement",
-									&[
-										("tier", &next.to_string()),
-										("count", &required.to_string()),
-									],
-								));
+								ui.label(
+									RichText::new(crate::i18n::translate_args(
+										"sidebar-boost-level-requirement",
+										&[
+											("tier", &next.to_string()),
+											("count", &required.to_string()),
+										],
+									))
+									.size(12.5)
+									.color(colors.text),
+								);
 							} else if tier == 3 {
 								design::hint(ui, "sidebar-boost-top-tier");
 							}
 						}
-						if goal.is_none() {
-							design::hint(
-								ui,
-								if !state.gateway_connected {
-									"sidebar-boost-goal-offline"
-								} else if state.freshness != model::Freshness::Fresh {
-									"sidebar-boost-goal-syncing"
-								} else {
-									"sidebar-boost-goal-unknown"
-								},
-							);
-						}
-						design::hint(ui, "sidebar-boost-level-allocation");
+
+						ui.add_space(8.0);
+						egui::Frame::new()
+							.fill(colors.base)
+							.corner_radius(8)
+							.inner_margin(10)
+							.show(ui, |ui| {
+								ui.set_width(ui.available_width());
+								ui.vertical(|ui| {
+									ui.spacing_mut().item_spacing.y = 4.0;
+									if goal.is_none() {
+										design::hint(
+											ui,
+											if !state.gateway_connected {
+												"sidebar-boost-goal-offline"
+											} else if state.freshness != model::Freshness::Fresh {
+												"sidebar-boost-goal-syncing"
+											} else {
+												"sidebar-boost-goal-unknown"
+											},
+										);
+									}
+									design::hint(ui, "sidebar-boost-level-allocation");
+								});
+							});
 					});
 					d.footer(|ui| {
 						dialog::action(ui, "server-events-done", dialog::Action::Neutral).clicked()
@@ -2262,6 +2423,12 @@ impl MessagingUi {
 		self.retire_menu_paste(state);
 		commands
 	}
+
+	#[cfg(any(test, feature = "demo"))]
+	pub fn preview_boost_overview(&mut self, state: &State, guild: Id) {
+		self.guild = Some(guild);
+		self.boost_overview = Some((state.generation, guild));
+	}
 }
 
 // Published level thresholds, not the Boost Goal or a remaining balance.
@@ -2281,4 +2448,121 @@ fn boost_tier_requirements_do_not_extrapolate_past_level_three() {
 		(0..=4).map(next_boost_level).collect::<Vec<_>>(),
 		[Some((1, 2)), Some((2, 7)), Some((3, 14)), None, None]
 	);
+}
+
+#[cfg(test)]
+#[test]
+fn guild_banner_renders_taller_with_bottom_fade_and_unified_boost_card() {
+	let mut state = test_support::demo_state();
+	state.gateway_connected = true;
+	state.freshness = model::Freshness::Fresh;
+	state.apply(client_core::Envelope {
+		generation: state.generation,
+		event: client_core::Event::GuildChanged(model::GuildPatch {
+			id: Id(10),
+			banner: model::Patch::Value("a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4".into()),
+			boost_count: model::Patch::Value(8),
+			boost_tier: model::Patch::Value(2),
+			boost_progress_visible: model::Patch::Absent,
+			boost_tier_override: model::Patch::Absent,
+			boost_game_servers: model::Patch::Absent,
+			default_message_notifications: model::Patch::Absent,
+			name: model::Patch::Absent,
+			icon: model::Patch::Absent,
+		}),
+	});
+	let mut view = MessagingUi {
+		guild: Some(Id(10)),
+		..Default::default()
+	};
+	let ctx = egui::Context::default();
+	let run = |ctx: &egui::Context, view: &mut MessagingUi, state: &mut State| {
+		let input = egui::RawInput {
+			screen_rect: Some(egui::Rect::from_min_size(
+				egui::Pos2::ZERO,
+				egui::vec2(1120.0, 760.0),
+			)),
+			..Default::default()
+		};
+		let mut out = ctx.run_ui(input, |ui| {
+			let _ = view.show(ui, state);
+		});
+		out.textures_delta.clear();
+		out
+	};
+	let _ = run(&ctx, &mut view, &mut state);
+	let output = run(&ctx, &mut view, &mut state);
+
+	let mut has_faded_banner_mesh = false;
+	let mut labels: Vec<(String, egui::Rect)> = Vec::new();
+	fn inspect(
+		shape: &egui::Shape,
+		has_faded_banner_mesh: &mut bool,
+		labels: &mut Vec<(String, egui::Rect)>,
+	) {
+		match shape {
+			egui::Shape::Vec(shapes) => {
+				for child in shapes {
+					inspect(child, has_faded_banner_mesh, labels);
+				}
+			}
+			egui::Shape::Mesh(mesh)
+				if mesh.texture_id != egui::TextureId::default() && mesh.vertices.len() >= 4 =>
+			{
+				let bounds = mesh.calc_bounds();
+				let first_alpha = mesh.vertices.first().map(|v| v.color.a()).unwrap_or(0);
+				let last_alpha = mesh.vertices.last().map(|v| v.color.a()).unwrap_or(255);
+				if bounds.width() >= 200.0
+					&& bounds.bottom() >= 134.0
+					&& first_alpha == 255
+					&& last_alpha == 0
+				{
+					*has_faded_banner_mesh = true;
+				}
+			}
+			egui::Shape::Text(text) => {
+				labels.push((text.galley.text().to_owned(), text.visual_bounding_rect()));
+			}
+			_ => {}
+		}
+	}
+	for clipped in &output.shapes {
+		inspect(&clipped.shape, &mut has_faded_banner_mesh, &mut labels);
+	}
+	assert!(
+		has_faded_banner_mesh,
+		"expected tall guild banner with textured opacity fade down to alpha=0"
+	);
+	assert!(
+		labels.iter().any(|(text, _)| text == "Server Boosts"),
+		"expected Server Boosts title in sidebar card"
+	);
+	assert!(
+		labels.iter().any(|(text, _)| text == "8"),
+		"expected compact boost count badge in sidebar card"
+	);
+	let expected_tier = crate::i18n::translate_args("sidebar-boost-tier", &[("tier", "2")]);
+	let old_hint = crate::i18n::translate_args("sidebar-boost-count", &[("count", "8")]);
+	assert!(
+		labels.iter().any(|(text, _)| text == &expected_tier),
+		"expected {expected_tier:?} label in sidebar card"
+	);
+	assert!(
+		!labels.iter().any(|(text, _)| text == &old_hint),
+		"old indented {old_hint:?} hint should no longer appear in the sidebar"
+	);
+
+	view.preview_boost_overview(&state, Id(10));
+	let modal_output = run(&ctx, &mut view, &mut state);
+	let mut modal_labels = Vec::new();
+	let mut ignored = false;
+	for clipped in &modal_output.shapes {
+		inspect(&clipped.shape, &mut ignored, &mut modal_labels);
+	}
+	for tier_tag in ["LVL 1", "LVL 2", "LVL 3"] {
+		assert!(
+			modal_labels.iter().any(|(text, _)| text == tier_tag),
+			"expected {tier_tag} tile in Server Boosts overview modal"
+		);
+	}
 }

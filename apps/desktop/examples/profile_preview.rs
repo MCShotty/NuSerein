@@ -1253,6 +1253,8 @@ const PREVIEW_PAGES: &[&str] = &[
 	"call-soundboard",
 	"spam-review",
 	"channels-roles",
+	"banner-boosts",
+	"banner-boosts-modal",
 	"inbox",
 	"bookmarks",
 	"emoji",
@@ -1876,6 +1878,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 					);
 				} else {
 					messaging.preview_browse_channels(&mut state, model::Id(10));
+				}
+			} else if page == "banner-boosts" || page == "banner-boosts-modal" {
+				prime_conversation(&mut state, false);
+				state.gateway_connected = true;
+				state.freshness = model::Freshness::Fresh;
+				let with_goal = page == "banner-boosts-modal";
+				state.apply(client_core::Envelope {
+					generation: state.generation,
+					event: client_core::Event::GuildChanged(model::GuildPatch {
+						id: model::Id(10),
+						banner: model::Patch::Value("a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4".into()),
+						boost_count: model::Patch::Value(8),
+						boost_tier: model::Patch::Value(2),
+						boost_progress_visible: if with_goal {
+							model::Patch::Value(true)
+						} else {
+							model::Patch::Absent
+						},
+						boost_tier_override: if with_goal {
+							model::Patch::Value(false)
+						} else {
+							model::Patch::Absent
+						},
+						boost_game_servers: if with_goal {
+							model::Patch::Value(false)
+						} else {
+							model::Patch::Absent
+						},
+						default_message_notifications: model::Patch::Absent,
+						name: model::Patch::Absent,
+						icon: model::Patch::Absent,
+					}),
+				});
+				if page == "banner-boosts-modal" {
+					messaging.preview_boost_overview(&state, model::Id(10));
 				}
 			} else if page == "inbox" || page == "bookmarks" {
 				prime_conversation(&mut state, false);

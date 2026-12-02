@@ -692,8 +692,21 @@ impl MessagingUi {
 				.flatten()
 				.map(|hash| (guild, hash.to_owned()))
 		});
+		let has_banner = banner.is_some();
+		let nw_radius = if design::has_window_background(ui) {
+			0
+		} else {
+			8
+		};
+		let header_height = if has_banner {
+			(ui.available_width() * 9.0 / 16.0)
+				.clamp(135.0, 168.0)
+				.round()
+		} else {
+			48.0
+		};
 		egui::Panel::top("sidebar-header")
-			.exact_size(if banner.is_some() { 120.0 } else { 48.0 })
+			.exact_size(header_height)
 			.show_separator_line(false)
 			.frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(16, 0)))
 			.show(ui, |ui| {
@@ -701,36 +714,48 @@ impl MessagingUi {
 				if let Some((guild, hash)) = &banner {
 					let art = egui::Rect::from_min_size(
 						rect.left_top() - egui::vec2(16.0, 0.0),
-						egui::vec2(rect.width() + 32.0, 72.0),
+						egui::vec2(rect.width() + 32.0, header_height),
 					);
-					ui.painter().rect_filled(art, 0, colors.raised);
 					self.avatars
-						.paint_guild_banner(ui, *guild, hash, art, state.demo);
-					ui.add_space(72.0);
+						.paint_guild_banner(ui, *guild, hash, art, nw_radius, state.demo);
+					paint_banner_top_scrim(ui.painter(), art, nw_radius);
 				}
-				ui.horizontal_centered(|ui| {
+				let header_bar = |ui: &mut egui::Ui| {
 					if let Some(guild) = self.guild {
-						if let Some(server) = state.guild(guild) {
+						if !has_banner && let Some(server) = state.guild(guild) {
 							let (_, icon) = ui.allocate_space(egui::Vec2::splat(25.0));
 							self.avatars.paint_guild(ui, server, icon, state.demo, 6);
 						}
 						ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
 							if let Some(channel) = state.invite_channel(guild)
 								&& (state.demo || state.gateway_connected)
-								&& icons::button(
-									ui,
-									icons::Icon::AddPeople,
-									28.0,
-									&language.text("server-menu-header-create-invite"),
-								)
-								.clicked()
 							{
-								self.server_menu.open_invite(state, guild, channel);
+								let invite_label =
+									language.text("server-menu-header-create-invite");
+								let clicked = if has_banner {
+									banner_icon_button(
+										ui,
+										icons::Icon::AddPeople,
+										28.0,
+										&invite_label,
+									)
+									.clicked()
+								} else {
+									icons::button(ui, icons::Icon::AddPeople, 28.0, &invite_label)
+										.clicked()
+								};
+								if clicked {
+									self.server_menu.open_invite(state, guild, channel);
+								}
 							}
 							ui.with_layout(
 								egui::Layout::left_to_right(egui::Align::Center),
 								|ui| {
-									let header = self.server_menu.header(ui, state, guild, title);
+									let header = if has_banner {
+										self.server_menu.header_over_banner(ui, state, guild, title)
+									} else {
+										self.server_menu.header(ui, state, guild, title)
+									};
 									let header_width = (header.rect.width() - 19.0).max(0.0);
 									if (header.hovered() || header.has_focus())
 										&& !header.context_menu_opened()
@@ -760,18 +785,27 @@ impl MessagingUi {
 						ui,
 						design::semibold(ui, title, 15.0).color(colors.text_strong),
 					);
-				});
-				ui.painter().hline(
-					rect.x_range().expand(16.0),
-					rect.bottom(),
-					egui::Stroke::new(1.0, colors.border),
-				);
+				};
+				if has_banner {
+					ui.allocate_ui_with_layout(
+						egui::vec2(ui.available_width(), 48.0),
+						egui::Layout::left_to_right(egui::Align::Center),
+						header_bar,
+					);
+				} else {
+					ui.horizontal_centered(header_bar);
+					ui.painter().hline(
+						rect.x_range().expand(16.0),
+						rect.bottom(),
+						egui::Stroke::new(1.0, colors.border),
+					);
+				}
 			});
 		egui::Frame::new()
 			.inner_margin(egui::Margin {
 				left: 8,
 				right: 8,
-				top: 8,
+				top: if has_banner { 2 } else { 8 },
 				bottom: 0,
 			})
 			.show(ui, |ui| {
@@ -786,30 +820,16 @@ impl MessagingUi {
 					let directory = state.server_members_shortcut(guild);
 					ui.vertical(|ui| {
 						ui.spacing_mut().item_spacing.y = 2.0;
-						if sidebar_shortcut_row(
+						if sidebar_boost_widget(
 							ui,
-							(guild, "sidebar-server-boosts"),
-							icons::Icon::Star,
-							&language.text("sidebar-server-boosts"),
+							state,
+							guild,
 							self.boost_overview == Some((state.generation, guild)),
-							None,
+							&language.text("sidebar-server-boosts"),
 						)
 						.clicked()
 						{
 							self.boost_overview = Some((state.generation, guild));
-						}
-						if state.sidebar_boost_goal(guild).is_some()
-							|| state.sidebar_boost_count(guild).is_some()
-						{
-							ui.indent(("boost-summary", guild), |ui| {
-								if let Some(goal) = state.sidebar_boost_goal(guild) {
-									let summary = boost_goal_label(goal);
-									design::hint(ui, &summary);
-									boost_goal_meter(ui, goal, &summary);
-								} else if let Some(count) = state.sidebar_boost_count(guild) {
-									design::hint(ui, &boost_count_label(state, count));
-								}
-							});
 						}
 						if state.can_browse_events(guild)
 							&& sidebar_shortcut_row(
@@ -2026,17 +2046,478 @@ pub(super) fn boost_goal_label(goal: client_core::server_display::BoostGoal) -> 
 	}
 }
 
+pub(super) fn boost_accent(ui: &egui::Ui) -> (egui::Color32, egui::Color32, egui::Color32) {
+	if ui.visuals().dark_mode {
+		(
+			egui::Color32::from_rgb(0xb4, 0x73, 0xf5),
+			egui::Color32::from_rgb(0xff, 0x73, 0xfa),
+			egui::Color32::from_rgb(0xff, 0x73, 0xfa),
+		)
+	} else {
+		(
+			egui::Color32::from_rgb(0x9b, 0x4d, 0xe0),
+			egui::Color32::from_rgb(0xe0, 0x40, 0xd8),
+			egui::Color32::from_rgb(0x9d, 0x1e, 0x99),
+		)
+	}
+}
+
+/// Top readability gradient behind the white server title over a guild banner.
+fn paint_banner_top_scrim(painter: &egui::Painter, art: egui::Rect, nw_radius: u8) {
+	let height = 64.0_f32.min(art.height());
+	if height <= 1.0 || art.width() <= 1.0 {
+		return;
+	}
+	let r = f32::from(nw_radius).min(height).min(art.width() * 0.5);
+	let mut rows: Vec<(f32, f32)> = Vec::with_capacity(18);
+	if r > 0.0 {
+		const CORNER_STEPS: usize = 8;
+		for step in 0..=CORNER_STEPS {
+			let y_rel = r * (step as f32 / CORNER_STEPS as f32);
+			let dy = r - y_rel;
+			let x_left = art.left() + r - (r * r - dy * dy).max(0.0).sqrt();
+			rows.push((y_rel, x_left));
+		}
+	} else {
+		rows.push((0.0, art.left()));
+	}
+	const BODY_STEPS: usize = 8;
+	for step in 1..=BODY_STEPS {
+		let y_rel = egui::lerp(r..=height, step as f32 / BODY_STEPS as f32);
+		rows.push((y_rel, art.left()));
+	}
+	let mut mesh = egui::Mesh::default();
+	mesh.vertices.reserve(rows.len() * 2);
+	mesh.indices.reserve(rows.len().saturating_sub(1) * 6);
+	for (y_rel, x_left) in &rows {
+		let t = (*y_rel / height).clamp(0.0, 1.0);
+		let alpha = ((1.0 - t).powf(1.75) * 165.0).round() as u8;
+		let color = egui::Color32::from_black_alpha(alpha);
+		let y = art.top() + *y_rel;
+		mesh.colored_vertex(egui::pos2(*x_left, y), color);
+		mesh.colored_vertex(egui::pos2(art.right(), y), color);
+	}
+	for band in 0..rows.len().saturating_sub(1) {
+		let base = (band * 2) as u32;
+		mesh.add_triangle(base, base + 1, base + 2);
+		mesh.add_triangle(base + 1, base + 3, base + 2);
+	}
+	painter.add(mesh);
+}
+
+/// High-contrast white icon button overlaid on top of a server banner.
+fn banner_icon_button(
+	ui: &mut egui::Ui,
+	icon: icons::Icon,
+	size: f32,
+	label: &str,
+) -> egui::Response {
+	let label = crate::i18n::translate_if_key(label);
+	let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(size), egui::Sense::click());
+	let hot = response.hovered() || response.has_focus();
+	if hot {
+		ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+		ui.painter()
+			.rect_filled(rect, 6, egui::Color32::from_black_alpha(72));
+	}
+	let glyph = rect.shrink(size * 0.2);
+	icons::paint(
+		ui.painter(),
+		icon,
+		glyph.translate(egui::vec2(0.0, 1.0)),
+		egui::Color32::from_black_alpha(150),
+	);
+	icons::paint(
+		ui.painter(),
+		icon,
+		glyph,
+		if hot {
+			egui::Color32::WHITE
+		} else {
+			egui::Color32::from_white_alpha(232)
+		},
+	);
+	design::focus_outline(ui, &response, 6);
+	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &label));
+	response.on_hover_text(label)
+}
+
+fn paint_rounded_horizontal_gradient(
+	painter: &egui::Painter,
+	rect: egui::Rect,
+	left: egui::Color32,
+	right: egui::Color32,
+) {
+	if rect.width() <= 0.5 || rect.height() <= 0.5 {
+		return;
+	}
+	let radius = (rect.height() * 0.5).min(rect.width() * 0.5);
+	let mut outline: Vec<egui::Pos2> = Vec::with_capacity(28);
+	let corners = [
+		(
+			egui::pos2(rect.right() - radius, rect.top() + radius),
+			-90.0_f32,
+		),
+		(
+			egui::pos2(rect.right() - radius, rect.bottom() - radius),
+			0.0,
+		),
+		(
+			egui::pos2(rect.left() + radius, rect.bottom() - radius),
+			90.0,
+		),
+		(egui::pos2(rect.left() + radius, rect.top() + radius), 180.0),
+	];
+	for (center, start) in corners {
+		for step in 0..=6 {
+			let angle = (start + step as f32 * 90.0 / 6.0).to_radians();
+			outline.push(center + egui::vec2(angle.cos(), angle.sin()) * radius);
+		}
+	}
+	let color = |x: f32| {
+		let t = ((x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+		left.lerp_to_gamma(right, t)
+	};
+	let mut mesh = egui::Mesh::default();
+	mesh.colored_vertex(rect.center(), color(rect.center().x));
+	for point in &outline {
+		mesh.colored_vertex(*point, color(point.x));
+	}
+	let count = outline.len() as u32;
+	for index in 0..count {
+		mesh.add_triangle(0, 1 + index, 1 + (index + 1) % count);
+	}
+	painter.add(egui::Shape::mesh(mesh));
+}
+
+pub(super) fn paint_boost_gradient_bar(
+	painter: &egui::Painter,
+	rect: egui::Rect,
+	fill: f32,
+	track: egui::Color32,
+	start: egui::Color32,
+	end: egui::Color32,
+) {
+	let radius = (rect.height() * 0.5).ceil() as u8;
+	painter.rect_filled(rect, radius, track);
+	let progress = fill.clamp(0.0, 1.0);
+	if progress > 0.0 {
+		let width = (rect.width() * progress)
+			.max(rect.height())
+			.min(rect.width());
+		let filled = egui::Rect::from_min_size(rect.min, egui::vec2(width, rect.height()));
+		paint_rounded_horizontal_gradient(painter, filled, start, end);
+	}
+}
+
+fn paint_boost_tier_segments(
+	painter: &egui::Painter,
+	rect: egui::Rect,
+	tier: u8,
+	track: egui::Color32,
+	start: egui::Color32,
+	end: egui::Color32,
+) {
+	const LEVELS: usize = 3;
+	let gap = 3.0;
+	let seg_width = ((rect.width() - gap * (LEVELS - 1) as f32) / LEVELS as f32).max(4.0);
+	let radius = (rect.height() * 0.5).ceil() as u8;
+	for index in 0..LEVELS {
+		let x = rect.left() + index as f32 * (seg_width + gap);
+		let seg = egui::Rect::from_min_size(
+			egui::pos2(x, rect.top()),
+			egui::vec2(seg_width, rect.height()),
+		);
+		if u8::try_from(index + 1).is_ok_and(|level| level <= tier) {
+			let t0 = index as f32 / LEVELS as f32;
+			let t1 = (index + 1) as f32 / LEVELS as f32;
+			paint_rounded_horizontal_gradient(
+				painter,
+				seg,
+				start.lerp_to_gamma(end, t0),
+				start.lerp_to_gamma(end, t1),
+			);
+		} else {
+			painter.rect_filled(seg, radius, track);
+		}
+	}
+}
+
+/// Cohesive Discord-style Server Boosts sidebar widget (replaces the old indented hint row).
+fn sidebar_boost_widget(
+	ui: &mut egui::Ui,
+	state: &State,
+	guild: Id,
+	selected: bool,
+	label: &str,
+) -> egui::Response {
+	let goal = state.sidebar_boost_goal(guild);
+	let count = state.sidebar_boost_count(guild);
+	if goal.is_none() && count.is_none() {
+		return sidebar_shortcut_row(
+			ui,
+			(guild, "sidebar-server-boosts"),
+			icons::Icon::Sparkle,
+			label,
+			selected,
+			None,
+		);
+	}
+	let tier = state.server_boost_tier(guild);
+	let fresh = state.gateway_connected && state.freshness == Freshness::Fresh;
+	let show_goal_bar = goal.is_some();
+	let show_tier_row = !show_goal_bar && tier.is_some();
+	let show_stale_row = !show_goal_bar && !show_tier_row && !fresh;
+	let has_second_row = show_goal_bar || show_tier_row || show_stale_row;
+	let height = if has_second_row { 54.0 } else { 36.0 };
+
+	let colors = design::palette(ui);
+	let (grad_start, grad_end, boost_text) = boost_accent(ui);
+
+	let response = ui
+		.push_id((guild, "sidebar-server-boosts"), |ui| {
+			let (rect, response) = ui.allocate_exact_size(
+				egui::vec2(ui.available_width().max(1.0), height),
+				egui::Sense::click(),
+			);
+			let hot = ui.is_enabled() && (response.hovered() || response.has_focus());
+			if hot {
+				ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+			}
+			let fill = if selected {
+				design::mix(colors.hover, grad_end, 0.12)
+			} else if hot {
+				design::mix(colors.hover, grad_end, 0.08)
+			} else {
+				design::mix(
+					design::mix(colors.sidebar, colors.raised, 0.55),
+					grad_end,
+					0.04,
+				)
+			};
+			let border = if selected {
+				design::mix(colors.border, grad_end, 0.50)
+			} else if hot {
+				design::mix(colors.border, grad_end, 0.35)
+			} else {
+				colors.border.gamma_multiply(0.70)
+			};
+			ui.painter().rect(
+				rect,
+				8,
+				fill,
+				egui::Stroke::new(1.0, border),
+				egui::StrokeKind::Inside,
+			);
+			if selected {
+				design::selection_surface(ui, rect);
+			}
+
+			let pad_x = 10.0;
+			let row1_y = if has_second_row {
+				rect.top() + 17.0
+			} else {
+				rect.center().y
+			};
+			let icon_rect = egui::Rect::from_center_size(
+				egui::pos2(rect.left() + pad_x + 7.5, row1_y),
+				egui::Vec2::splat(15.0),
+			);
+			icons::paint(ui.painter(), icons::Icon::Sparkle, icon_rect, boost_text);
+
+			let chevron_size = 12.0;
+			let chevron_rect = egui::Rect::from_center_size(
+				egui::pos2(rect.right() - pad_x - chevron_size * 0.5, row1_y),
+				egui::Vec2::splat(chevron_size),
+			);
+			icons::paint(
+				ui.painter(),
+				icons::Icon::ChevronRight,
+				chevron_rect,
+				if selected || hot {
+					colors.text
+				} else {
+					colors.muted
+				},
+			);
+
+			let pill_text = if let Some(goal) = goal {
+				if goal.reached() {
+					goal.count.to_string()
+				} else {
+					format!("{}/{}", goal.count, goal.target)
+				}
+			} else {
+				count.map(|c| c.to_string()).unwrap_or_default()
+			};
+			let pill_galley = ui.painter().layout_no_wrap(
+				pill_text,
+				egui::FontId::new(11.5, design::semibold_family(ui.ctx())),
+				boost_text,
+			);
+			let pill_width = (pill_galley.size().x + 12.0).max(24.0);
+			let pill_rect = egui::Rect::from_center_size(
+				egui::pos2(chevron_rect.left() - 5.0 - pill_width * 0.5, row1_y),
+				egui::vec2(pill_width, 18.0),
+			);
+			let pill_fill = if ui.visuals().dark_mode {
+				grad_end.gamma_multiply(0.16)
+			} else {
+				grad_end.gamma_multiply(0.14)
+			};
+			ui.painter().rect_filled(pill_rect, 9, pill_fill);
+			ui.painter().galley(
+				pill_rect.center() - pill_galley.size() * 0.5,
+				pill_galley,
+				boost_text,
+			);
+
+			let text_left = icon_rect.right() + 7.0;
+			let text_width = (pill_rect.left() - 6.0 - text_left).max(1.0);
+			let mut job = egui::text::LayoutJob::simple_singleline(
+				label.to_owned(),
+				egui::FontId::new(13.5, design::semibold_family(ui.ctx())),
+				colors.text_strong,
+			);
+			job.wrap = egui::text::TextWrapping::truncate_at_width(text_width);
+			let galley = ui.painter().layout_job(job);
+			ui.painter().galley(
+				egui::pos2(text_left, row1_y - galley.size().y * 0.5),
+				galley,
+				colors.text_strong,
+			);
+
+			let track = boost_track_color(ui, &colors);
+			if show_goal_bar && let Some(goal) = goal {
+				let bar_rect = egui::Rect::from_min_max(
+					egui::pos2(rect.left() + pad_x, rect.bottom() - 15.0),
+					egui::pos2(rect.right() - pad_x, rect.bottom() - 9.5),
+				);
+				let fill_ratio = if goal.count > 0 {
+					goal.fill().max(0.06)
+				} else {
+					0.0
+				};
+				paint_boost_gradient_bar(
+					ui.painter(),
+					bar_rect,
+					fill_ratio,
+					track,
+					grad_start,
+					grad_end,
+				);
+			} else if show_tier_row && let Some(tier) = tier {
+				let row2_y = rect.bottom() - 13.0;
+				let seg_width = ((rect.width() - pad_x * 2.0) * 0.42).clamp(48.0, 82.0);
+				let seg_rect = egui::Rect::from_center_size(
+					egui::pos2(rect.right() - pad_x - seg_width * 0.5, row2_y),
+					egui::vec2(seg_width, 5.0),
+				);
+				paint_boost_tier_segments(
+					ui.painter(),
+					seg_rect,
+					tier,
+					track,
+					grad_start,
+					grad_end,
+				);
+				let tier_label = crate::i18n::translate_args(
+					"sidebar-boost-tier",
+					&[("tier", &tier.to_string())],
+				);
+				let tier_color = if tier > 0 { colors.text } else { colors.muted };
+				let tier_max = (seg_rect.left() - 8.0 - (rect.left() + pad_x)).max(1.0);
+				let mut tier_job = egui::text::LayoutJob::simple_singleline(
+					tier_label,
+					egui::FontId::new(11.5, design::medium_family(ui.ctx())),
+					tier_color,
+				);
+				tier_job.wrap = egui::text::TextWrapping::truncate_at_width(tier_max);
+				let tier_galley = ui.painter().layout_job(tier_job);
+				ui.painter().galley(
+					egui::pos2(rect.left() + pad_x, row2_y - tier_galley.size().y * 0.5),
+					tier_galley,
+					tier_color,
+				);
+			} else if show_stale_row && let Some(count) = count {
+				let row2_y = rect.bottom() - 13.0;
+				let mut stale_job = egui::text::LayoutJob::simple_singleline(
+					boost_count_label(state, count),
+					egui::FontId::new(11.5, design::medium_family(ui.ctx())),
+					colors.muted,
+				);
+				stale_job.wrap = egui::text::TextWrapping::truncate_at_width(
+					(rect.width() - pad_x * 2.0).max(1.0),
+				);
+				let stale_galley = ui.painter().layout_job(stale_job);
+				ui.painter().galley(
+					egui::pos2(rect.left() + pad_x, row2_y - stale_galley.size().y * 0.5),
+					stale_galley,
+					colors.muted,
+				);
+			}
+
+			design::focus_outline(ui, &response, 8);
+			response
+		})
+		.inner;
+
+	let mut summary = if let Some(goal) = goal {
+		boost_goal_label(goal)
+	} else if let Some(count) = count {
+		boost_count_label(state, count)
+	} else {
+		label.to_owned()
+	};
+	if let Some(tier) = tier {
+		summary.push_str(" · ");
+		summary.push_str(&crate::i18n::translate_args(
+			"sidebar-boost-tier",
+			&[("tier", &tier.to_string())],
+		));
+	}
+	response.widget_info(|| {
+		egui::WidgetInfo::selected(
+			egui::Role::Button,
+			ui.is_enabled(),
+			selected,
+			format!("{label}, {summary}"),
+		)
+	});
+	response.on_hover_text(summary)
+}
+
+fn boost_track_color(ui: &egui::Ui, colors: &design::Palette) -> egui::Color32 {
+	if ui.visuals().dark_mode {
+		colors.base
+	} else {
+		design::mix(colors.base, colors.border, 0.55)
+	}
+}
+
 pub(super) fn boost_goal_meter(
 	ui: &mut egui::Ui,
 	goal: client_core::server_display::BoostGoal,
 	summary: &str,
 ) {
 	let colors = design::palette(ui);
-	ui.add(
-		egui::ProgressBar::new(goal.fill())
-			.desired_height(5.0)
-			.corner_radius(3)
-			.fill(colors.accent),
-	)
-	.on_hover_text(summary);
+	let (grad_start, grad_end, _) = boost_accent(ui);
+	let (rect, response) = ui.allocate_exact_size(
+		egui::vec2(ui.available_width().max(1.0), 7.0),
+		egui::Sense::hover(),
+	);
+	let fill = if goal.count > 0 {
+		goal.fill().max(0.05)
+	} else {
+		0.0
+	};
+	paint_boost_gradient_bar(
+		ui.painter(),
+		rect,
+		fill,
+		boost_track_color(ui, &colors),
+		grad_start,
+		grad_end,
+	);
+	response.on_hover_text(summary);
 }
