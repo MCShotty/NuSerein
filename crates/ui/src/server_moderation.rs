@@ -29,6 +29,9 @@ impl ModerationUi {
 	pub fn has_changes(&self) -> bool {
 		self.confirmation.is_some()
 	}
+	pub fn overlay_open(&self) -> bool {
+		self.confirmation.is_some()
+	}
 	pub fn select(&mut self, generation: u64, guild: Id, user: Id) {
 		*self = Self {
 			scope: Some((generation, guild)),

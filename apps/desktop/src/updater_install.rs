@@ -757,11 +757,164 @@ pub(super) fn unpack(
 		return Err(
 			"The update is missing its executable, media dependencies or bundled notices.".into(),
 		);
+	} else {
+		verify_windows(&destination, installed)?;
 	}
 	fs::remove_file(directory.join("package.zip"))
 		.map_err(|_| "Cannot clean the verified update archive.".to_owned())?;
 	Ok(())
 }
+
+#[cfg(any(target_os = "windows", test, feature = "demo"))]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+struct AuthenticodeEntry {
+	name: String,
+	status: String,
+	subject: Option<String>,
+	thumbprint: Option<String>,
+	root_thumbprint: Option<String>,
+}
+
+#[cfg(any(target_os = "windows", test, feature = "demo"))]
+#[derive(Debug, serde::Deserialize)]
+struct AuthenticodeReport {
+	installed: AuthenticodeEntry,
+	staged_exe: AuthenticodeEntry,
+	staged_dlls: Vec<AuthenticodeEntry>,
+}
+
+#[cfg(any(target_os = "windows", test, feature = "demo"))]
+fn verify_authenticode_report(report: &AuthenticodeReport) -> Result<(), String> {
+	fn valid_signer(entry: &AuthenticodeEntry) -> Option<(&str, &str, &str)> {
+		if entry.status != "Valid" {
+			return None;
+		}
+		let subject = entry.subject.as_deref()?.trim();
+		let thumbprint = entry.thumbprint.as_deref()?.trim();
+		let root = entry.root_thumbprint.as_deref()?.trim();
+		if subject.is_empty()
+			|| thumbprint.is_empty()
+			|| root.is_empty()
+			|| !thumbprint.bytes().all(|b| b.is_ascii_hexdigit())
+			|| !root.bytes().all(|b| b.is_ascii_hexdigit())
+		{
+			return None;
+		}
+		Some((subject, thumbprint, root))
+	}
+
+	let candidates = std::iter::once(&report.staged_exe).chain(report.staged_dlls.iter());
+	match report.installed.status.as_str() {
+		"Valid" => {
+			let (expected_subject, expected_thumbprint, expected_root) =
+				valid_signer(&report.installed)
+					.ok_or("Cannot inspect the installed application signing identity.")?;
+			for entry in candidates {
+				let (subject, thumbprint, root) = valid_signer(entry)
+					.ok_or("The update's Windows Authenticode signature is invalid.")?;
+				let matches_publisher = thumbprint.eq_ignore_ascii_case(expected_thumbprint)
+					|| (subject == expected_subject && root.eq_ignore_ascii_case(expected_root));
+				if !matches_publisher {
+					return Err("The update was not signed by this NuSerein publisher.".into());
+				}
+			}
+			Ok(())
+		}
+		"NotSigned" => {
+			for entry in candidates {
+				match entry.status.as_str() {
+					"NotSigned" => {}
+					"Valid" if valid_signer(entry).is_some() => {}
+					_ => {
+						return Err(
+							"The update contains a tampered or untrusted Windows signature.".into(),
+						);
+					}
+				}
+			}
+			Ok(())
+		}
+		_ => Err("The installed application has an invalid Windows signature.".into()),
+	}
+}
+
+#[cfg(target_os = "windows")]
+const WINDOWS_VERIFY_SCRIPT: &str = r#"$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+function Get-Entry([string]$Path, [string]$Name) {
+  if (!(Test-Path -LiteralPath $Path -PathType Leaf)) {
+    throw "Missing binary: $Name"
+  }
+  $sig = Get-AuthenticodeSignature -LiteralPath $Path
+  $subject = $null
+  $thumbprint = $null
+  $root = $null
+  if ($null -ne $sig.SignerCertificate) {
+    $subject = [string]$sig.SignerCertificate.Subject
+    $thumbprint = [string]$sig.SignerCertificate.Thumbprint
+    $chain = [Security.Cryptography.X509Certificates.X509Chain]::new()
+    try {
+      $chain.ChainPolicy.RevocationMode = [Security.Cryptography.X509Certificates.X509RevocationMode]::NoCheck
+      $chain.ChainPolicy.RevocationFlag = [Security.Cryptography.X509Certificates.X509RevocationFlag]::ExcludeRoot
+      $null = $chain.Build($sig.SignerCertificate)
+      if ($chain.ChainElements.Count -gt 0) {
+        $root = [string]$chain.ChainElements[$chain.ChainElements.Count - 1].Certificate.Thumbprint
+      }
+    } finally {
+      $chain.Reset()
+    }
+  }
+  [pscustomobject]@{
+    name = $Name
+    status = [string]$sig.Status
+    subject = $subject
+    thumbprint = $thumbprint
+    root_thumbprint = $root
+  }
+}
+$installedExe = $env:SEREIN_INSTALLED_EXE
+$stagedDir = $env:SEREIN_STAGED_DIR
+$stagedExe = Join-Path $stagedDir 'serein.exe'
+$dlls = @(Get-ChildItem -LiteralPath $stagedDir -Recurse -File |
+  Where-Object { $_.Extension -ieq '.dll' -or ($_.Extension -ieq '.exe' -and $_.FullName -ne $stagedExe) } |
+  ForEach-Object { Get-Entry $_.FullName $_.FullName.Substring($stagedDir.Length).TrimStart('\', '/') })
+$report = [pscustomobject]@{
+  installed = Get-Entry $installedExe 'installed/serein.exe'
+  staged_exe = Get-Entry $stagedExe 'serein.exe'
+  staged_dlls = @($dlls)
+}
+$report | ConvertTo-Json -Compress -Depth 4
+"#;
+
+#[cfg(target_os = "windows")]
+fn verify_windows(candidate: &Path, installed: &Path) -> Result<(), String> {
+	let output = powershell()
+		.args([
+			"-NoProfile",
+			"-NonInteractive",
+			"-Command",
+			WINDOWS_VERIFY_SCRIPT,
+		])
+		.env("SEREIN_INSTALLED_EXE", installed.join("serein.exe"))
+		.env("SEREIN_STAGED_DIR", candidate)
+		.current_dir(std::env::temp_dir())
+		.stdin(Stdio::null())
+		.output()
+		.map_err(|_| "Cannot verify the update's Windows signature.".to_owned())?;
+	if !output.status.success() || output.stdout.len() > 256 * 1024 {
+		return Err("Cannot verify the update's Windows signature.".into());
+	}
+	let report: AuthenticodeReport = serde_json::from_slice(&output.stdout)
+		.map_err(|_| "Cannot parse the update's Windows signature report.".to_owned())?;
+	verify_authenticode_report(&report)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn verify_windows(candidate: &Path, installed: &Path) -> Result<(), String> {
+	let _ = (candidate, installed);
+	Ok(())
+}
+
 fn verify_mac(candidate: &Path, installed: &Path) -> Result<(), String> {
 	if !cfg!(target_os = "macos") {
 		return Ok(());
@@ -949,6 +1102,7 @@ pub(super) fn prepare_restart(
 	};
 	#[cfg(windows)]
 	let mut child = {
+		verify_windows(&directory.join("package"), installation)?;
 		let script = directory.join("install.ps1");
 		fs::write(&script, WINDOWS_HELPER)
 			.map_err(|_| "Cannot prepare the update helper.".to_owned())?;
@@ -1245,6 +1399,38 @@ pub(super) fn debug_check() -> Result<(), String> {
 mod ffmpeg_update_tests {
 	use super::*;
 
+	fn minimal_unsigned_pe() -> Vec<u8> {
+		let mut pe = vec![0_u8; 1024];
+		pe[0..2].copy_from_slice(b"MZ");
+		pe[0x3c..0x40].copy_from_slice(&0x40_u32.to_le_bytes());
+		pe[0x40..0x44].copy_from_slice(b"PE\0\0");
+		let machine: u16 = if cfg!(target_arch = "aarch64") {
+			0xaa64
+		} else {
+			0x8664
+		};
+		pe[0x44..0x46].copy_from_slice(&machine.to_le_bytes());
+		pe[0x46..0x48].copy_from_slice(&1_u16.to_le_bytes());
+		pe[0x54..0x56].copy_from_slice(&0x00f0_u16.to_le_bytes());
+		pe[0x56..0x58].copy_from_slice(&0x0002_u16.to_le_bytes());
+		pe[0x58..0x5a].copy_from_slice(&0x020b_u16.to_le_bytes());
+		pe[0x78..0x7c].copy_from_slice(&0x1000_u32.to_le_bytes());
+		pe[0x7c..0x80].copy_from_slice(&0x0200_u32.to_le_bytes());
+		pe[0x90..0x94].copy_from_slice(&0x2000_u32.to_le_bytes());
+		pe[0x94..0x98].copy_from_slice(&0x0200_u32.to_le_bytes());
+		pe[0x9c..0x9e].copy_from_slice(&2_u16.to_le_bytes());
+		pe[0xc4..0xc8].copy_from_slice(&16_u32.to_le_bytes());
+		pe[0x148..0x150].copy_from_slice(b".rdata\0\0");
+		pe[0x150..0x154].copy_from_slice(&32_u32.to_le_bytes());
+		pe[0x154..0x158].copy_from_slice(&0x1000_u32.to_le_bytes());
+		pe[0x158..0x15c].copy_from_slice(&0x0200_u32.to_le_bytes());
+		pe[0x15c..0x160].copy_from_slice(&0x0200_u32.to_le_bytes());
+		pe[0x16c..0x170].copy_from_slice(&0x4000_0040_u32.to_le_bytes());
+		let marker = b"offline fixture; never executed";
+		pe[0x200..0x200 + marker.len()].copy_from_slice(marker);
+		pe
+	}
+
 	#[test]
 	fn windows_update_extracts_complete_codecs_and_rejects_missing_or_unexpected_dlls() {
 		let mut nonce = [0; 8];
@@ -1254,6 +1440,8 @@ mod ffmpeg_update_tests {
 			u64::from_ne_bytes(nonce)
 		));
 		fs::create_dir(&root).unwrap();
+		let pe_fixture = minimal_unsigned_pe();
+		fs::write(root.join("serein.exe"), &pe_fixture).unwrap();
 		for (case, omit, extra, valid) in [
 			("complete", None, None, true),
 			("missing", Some("avutil-serein-59.dll"), None, false),
@@ -1340,7 +1528,11 @@ mod ffmpeg_update_tests {
 				}
 				zip.start_file(name, zip::write::SimpleFileOptions::default())
 					.unwrap();
-				zip.write_all(b"offline fixture; never executed").unwrap();
+				if name.ends_with(".exe") || name.ends_with(".dll") {
+					zip.write_all(&pe_fixture).unwrap();
+				} else {
+					zip.write_all(b"offline fixture; never executed").unwrap();
+				}
 			}
 			fs::write(
 				stage.join("package.zip"),
@@ -1355,7 +1547,7 @@ mod ffmpeg_update_tests {
 			if valid {
 				assert_eq!(
 					fs::read(stage.join("package/avcodec-serein-61.dll")).unwrap(),
-					b"offline fixture; never executed"
+					pe_fixture
 				);
 				assert!(!stage.join("package.zip").exists());
 			}
@@ -1366,8 +1558,127 @@ mod ffmpeg_update_tests {
 
 #[cfg(test)]
 mod tests {
+	use super::{AuthenticodeEntry, AuthenticodeReport, verify_authenticode_report};
+
+	fn signed(name: &str, subject: &str, thumbprint: &str, root: &str) -> AuthenticodeEntry {
+		AuthenticodeEntry {
+			name: name.into(),
+			status: "Valid".into(),
+			subject: Some(subject.into()),
+			thumbprint: Some(thumbprint.into()),
+			root_thumbprint: Some(root.into()),
+		}
+	}
+
+	fn status_only(name: &str, status: &str) -> AuthenticodeEntry {
+		AuthenticodeEntry {
+			name: name.into(),
+			status: status.into(),
+			subject: None,
+			thumbprint: None,
+			root_thumbprint: None,
+		}
+	}
+
 	#[test]
 	fn guarded_zip_reader_and_archive_limits() {
 		super::debug_check().unwrap();
+	}
+
+	#[test]
+	fn windows_authenticode_continuity_enforces_publisher_and_rejects_tampered_binaries() {
+		let publisher = "CN=NuSerein Publisher, O=NuSerein, C=CZ";
+		let thumb_v1 = "0123456789abcdef0123456789abcdef01234567";
+		let thumb_v2 = "fedcba9876543210fedcba9876543210fedcba98";
+		let root_ca = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+		let other_root = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+		// Signed install accepts exact thumbprint match and renewed cert under same Subject + Root CA.
+		assert!(
+			verify_authenticode_report(&AuthenticodeReport {
+				installed: signed("installed/serein.exe", publisher, thumb_v1, root_ca),
+				staged_exe: signed("serein.exe", publisher, thumb_v2, root_ca),
+				staged_dlls: vec![signed(
+					"avcodec-serein-61.dll",
+					publisher,
+					thumb_v2,
+					root_ca
+				)],
+			})
+			.is_ok()
+		);
+
+		// Signed install rejects downgrade to unsigned exe or unsigned DLL.
+		assert!(
+			verify_authenticode_report(&AuthenticodeReport {
+				installed: signed("installed/serein.exe", publisher, thumb_v1, root_ca),
+				staged_exe: status_only("serein.exe", "NotSigned"),
+				staged_dlls: vec![],
+			})
+			.is_err()
+		);
+		assert!(
+			verify_authenticode_report(&AuthenticodeReport {
+				installed: signed("installed/serein.exe", publisher, thumb_v1, root_ca),
+				staged_exe: signed("serein.exe", publisher, thumb_v1, root_ca),
+				staged_dlls: vec![status_only("avcodec-serein-61.dll", "NotSigned")],
+			})
+			.is_err()
+		);
+
+		// Signed install rejects different publisher Subject or different Root CA chain.
+		assert!(
+			verify_authenticode_report(&AuthenticodeReport {
+				installed: signed("installed/serein.exe", publisher, thumb_v1, root_ca),
+				staged_exe: signed("serein.exe", "CN=Other Publisher, C=US", thumb_v2, root_ca),
+				staged_dlls: vec![],
+			})
+			.is_err()
+		);
+		assert!(
+			verify_authenticode_report(&AuthenticodeReport {
+				installed: signed("installed/serein.exe", publisher, thumb_v1, root_ca),
+				staged_exe: signed("serein.exe", publisher, thumb_v2, other_root),
+				staged_dlls: vec![],
+			})
+			.is_err()
+		);
+
+		// Unsigned nightly install allows SHA-256-verified unsigned or validly signed binaries,
+		// while still rejecting HashMismatch / NotTrusted tampered signatures.
+		assert!(
+			verify_authenticode_report(&AuthenticodeReport {
+				installed: status_only("installed/serein.exe", "NotSigned"),
+				staged_exe: status_only("serein.exe", "NotSigned"),
+				staged_dlls: vec![
+					status_only("avcodec-serein-61.dll", "NotSigned"),
+					signed(
+						"vcruntime140.dll",
+						"CN=Microsoft Corporation",
+						thumb_v1,
+						root_ca
+					),
+				],
+			})
+			.is_ok()
+		);
+		for bad_status in ["HashMismatch", "NotTrusted", "UnknownError"] {
+			assert!(
+				verify_authenticode_report(&AuthenticodeReport {
+					installed: status_only("installed/serein.exe", "NotSigned"),
+					staged_exe: status_only("serein.exe", bad_status),
+					staged_dlls: vec![],
+				})
+				.is_err()
+			);
+			assert!(
+				verify_authenticode_report(&AuthenticodeReport {
+					installed: status_only("installed/serein.exe", "NotSigned"),
+					staged_exe: status_only("serein.exe", "NotSigned"),
+					staged_dlls: vec![status_only("openh264.dll", bad_status)],
+				})
+				.is_err()
+			);
+		}
 	}
 }

@@ -23,7 +23,10 @@ pub struct ChannelDto {
 	/// An unreadable recipient is dropped without losing the conversation.
 	#[serde(default, deserialize_with = "lossy::recipients")]
 	pub recipients: Vec<UserDto>,
-	#[serde(default)]
+	#[serde(
+		default,
+		deserialize_with = "lossy::opt_bounded_vec::<_, _, { model::permissions::MAX_OVERWRITES + 1 }>"
+	)]
 	pub permission_overwrites: Option<Vec<Overwrite>>,
 	#[serde(default)]
 	pub message_count: Option<u32>,
@@ -118,7 +121,10 @@ pub struct ChannelPatchDto {
 	pub position: Patch<i32>,
 	#[serde(rename = "type", default)]
 	pub kind: Patch<u8>,
-	#[serde(default)]
+	#[serde(
+		default,
+		deserialize_with = "lossy::patch_bounded_vec::<_, _, { model::permissions::MAX_OVERWRITES + 1 }>"
+	)]
 	pub permission_overwrites: Patch<Vec<Overwrite>>,
 	#[serde(default)]
 	pub flags: Patch<u64>,

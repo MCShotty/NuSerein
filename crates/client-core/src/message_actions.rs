@@ -187,7 +187,7 @@ impl State {
 					.failed_edits
 					.push((channel, message, edit.after));
 				let failure = result.err().unwrap_or(Failure::Protocol);
-				if failure.ends_session() {
+				if failure.ends_session() && failure != Failure::Capacity {
 					self.fail(failure);
 				} else {
 					self.status = "Message edit failed; your edit was kept for retry";
@@ -254,7 +254,7 @@ impl State {
 			if matches!(failure, Failure::Ambiguous | Failure::Network) {
 				self.pins_changed = Some(channel);
 			}
-			if failure.ends_session() {
+			if failure.ends_session() && failure != Failure::Capacity {
 				self.fail(failure);
 			} else {
 				self.status = "Pin action failed; the previous state was restored";

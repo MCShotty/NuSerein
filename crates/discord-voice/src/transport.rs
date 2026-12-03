@@ -645,8 +645,14 @@ async fn run_inner(
 				if waiting && !waiting_announced {deadline=None;waiting_announced=true;emit(Status::WaitingForPeer).map_err(|_|"Call interface closed")?;}
 				if !waiting {waiting_announced=false;}
 				if enabled && !ready_announced {
-					deadline=None;ready_announced=true;
+					if stage || (!dave.transitioning() && !dave.awaiting_group_sync()) {
+						deadline=None;
+					}
+					ready_announced=true;
 					emit(Status::Ready{privacy_code:if stage {String::new()}else{dave.session.voice_privacy_code().unwrap_or_default().into()}}).map_err(|_|"Call interface closed")?;
+				}
+				if !stage && !waiting && (!enabled || dave.transitioning() || dave.awaiting_group_sync()) {
+					deadline.get_or_insert(now+Duration::from_secs(30));
 				}
 				watch.tick(&mut metrics,&mut receivers,decoder.as_ref(),now);
 				if let Some(decoder)=&decoder && let Ok(mut failures)=decoder.counters.failures.lock() {
@@ -886,9 +892,12 @@ async fn run_inner(
 								if dave.connect(&ids)? {
 									if was_ready {
 										dave.ready=true;
+										if dave.transitioning() || dave.awaiting_group_sync() {
+											deadline.get_or_insert(Instant::now()+Duration::from_secs(30));
+										}
 									} else {
 										video.clear();
-										deadline=Some(Instant::now()+Duration::from_secs(90));
+										deadline.get_or_insert(Instant::now()+Duration::from_secs(90));
 										capture_reset=true;
 										mixer.clear();
 									}
@@ -909,15 +918,19 @@ async fn run_inner(
 										waiting_announced=true;
 										ready_announced=false;
 										emit(Status::WaitingForPeer).map_err(|_|"Call interface closed")?;
-									} else if was_ready {
-										// The remaining members still share the current epoch until the removal commit.
-										dave.ready=true;
-										deadline=None;
 									} else if was_group_member {
+										dave.ready=false;
 										video.clear();
 										deadline=Some(Instant::now()+Duration::from_secs(30));
 										capture_reset=true;
 										mixer.clear();
+									} else if was_ready {
+										dave.ready=true;
+										if dave.transitioning() || dave.awaiting_group_sync() {
+											deadline.get_or_insert(Instant::now()+Duration::from_secs(30));
+										} else {
+											deadline=None;
+										}
 									}
 								}
 							},
@@ -930,6 +943,11 @@ async fn run_inner(
 								if id == 0 {
 									if dave.session.is_ready(){
 										dave.execute(0)?;
+										if dave.ready && !dave.transitioning() && !dave.awaiting_group_sync() {
+											deadline=None;
+										} else {
+											deadline.get_or_insert(Instant::now()+Duration::from_secs(30));
+										}
 									} else if dave.alone(){
 										dave.enter_sole_member_waiting()?;
 										deadline=None;
@@ -938,12 +956,22 @@ async fn run_inner(
 										emit(Status::WaitingForPeer).map_err(|_|"Call interface closed")?;
 									} else {
 										dave.pending_protocol=None;dave.ready=false;
+										deadline.get_or_insert(Instant::now()+Duration::from_secs(30));
 									}
 								} else {
+									deadline.get_or_insert(Instant::now()+Duration::from_secs(30));
 									json_send(&mut ws,json!({"op":23,"d":{"transition_id":id}})).await?;
 								}
 							},
-							22=>{video.clear();dave.execute(transition(data)?)?;},
+							22=>{
+								video.clear();
+								dave.execute(transition(data)?)?;
+								if dave.ready && !dave.transitioning() && !dave.awaiting_group_sync() {
+									deadline=None;
+								} else {
+									deadline.get_or_insert(Instant::now()+Duration::from_secs(30));
+								}
+							},
 							24=>{
 								video.clear();
 								if number(data,"protocol_version")?!=1 {return Err("Unsupported DAVE protocol version; call stopped");}
@@ -995,7 +1023,11 @@ async fn run_inner(
 								}
 								// A live call only re-announces Ready with the new privacy code.
 								if dave.ready {
-									deadline=None;
+									if dave.transitioning() || dave.awaiting_group_sync() {
+										deadline.get_or_insert(Instant::now()+Duration::from_secs(30));
+									} else {
+										deadline=None;
+									}
 								} else {
 									capture_reset=true;mixer.clear();
 									deadline=Some(Instant::now()+Duration::from_secs(30));
@@ -1789,7 +1821,7 @@ async fn run_stream_inner(
 				// processing must continue while approved source geometry is still unknown.
 				if secure && video.is_some() && resolved.is_none() {deadline=None;}
 				// A rekey can begin after initial readiness cleared the allocation deadline.
-				if !secure && !waiting {deadline.get_or_insert(now+Duration::from_secs(30));}
+				if (!secure || dave.awaiting_group_sync()) && !waiting {deadline.get_or_insert(now+Duration::from_secs(30));}
 				if secure && let Some(video)=&video && let Some(target)=rate.tick(now) {
 					video.bitrate.store(target,Ordering::Release);
 				}
@@ -1811,7 +1843,8 @@ async fn run_stream_inner(
 						next_sink_wants=now+SINK_WANTS_INTERVAL;
 						emit(Status::Ready{privacy_code:dave.session.voice_privacy_code().unwrap_or_default().into()}).map_err(|_|"Stream interface closed")?;
 					}
-					announced=true; deadline=None;
+					announced=true;
+					if !dave.awaiting_group_sync() {deadline=None;}
 				}
 				if !secure && announced {announced=false;awaiting_keyframe=true;invalidate_stream(&mut video, &mut share_audio);emit(Status::Securing).map_err(|_|"Stream interface closed")?;}
 				let encoder_enabled=secure && announced && video.as_ref().is_some_and(|video|video.ready.load(Ordering::Acquire));
@@ -3816,6 +3849,440 @@ mod tests {
 		let res = task.await.unwrap();
 		assert!(res.is_ok());
 		server.await.unwrap();
+	}
+
+	#[derive(Clone, Copy)]
+	enum RekeyCase {
+		DepartedMemberWithheldCommit,
+		DepartedMemberWithheldExecute,
+		DepartedMemberRekeyCompleted,
+		UngroupedPeerWithheldCommit,
+		UngroupedPeerDisconnectedBeforeJoin,
+		PrepareProtocolWithheldExecute,
+		PrepareProtocolExecuted,
+	}
+
+	#[tokio::test]
+	async fn guild_departed_member_pauses_media_and_bounds_rekey_or_recovers() {
+		for case in [
+			RekeyCase::DepartedMemberWithheldCommit,
+			RekeyCase::DepartedMemberWithheldExecute,
+			RekeyCase::DepartedMemberRekeyCompleted,
+		] {
+			run_guild_rekey_case(case).await;
+		}
+	}
+
+	#[tokio::test]
+	async fn guild_pending_member_and_protocol_transitions_enforce_and_clear_deadlines() {
+		for case in [
+			RekeyCase::UngroupedPeerWithheldCommit,
+			RekeyCase::UngroupedPeerDisconnectedBeforeJoin,
+			RekeyCase::PrepareProtocolWithheldExecute,
+			RekeyCase::PrepareProtocolExecuted,
+		] {
+			run_guild_rekey_case(case).await;
+		}
+	}
+
+	async fn run_guild_rekey_case(case: RekeyCase) {
+		use client_core::voice::Secret;
+		use model::Id;
+		use tokio::net::TcpListener;
+
+		async fn fence_ws(ws: &mut WebSocketStream<TcpStream>, tag: &[u8]) {
+			ws.send(Message::Ping(tag.to_vec().into())).await.unwrap();
+			loop {
+				match ws.next().await.unwrap().unwrap() {
+					Message::Pong(data) if data.as_ref() == tag => break,
+					Message::Text(text) => {
+						let value: Value = serde_json::from_str(&text).unwrap();
+						if value["op"] == 3 {
+							ws.send(Message::Text(
+								json!({"op":6,"d":{"t":value["d"]["t"]}}).to_string().into(),
+							))
+							.await
+							.unwrap();
+						}
+					}
+					_ => {}
+				}
+			}
+		}
+
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let address = listener.local_addr().unwrap();
+		let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		let port = udp.local_addr().unwrap().port();
+
+		let credentials = VoiceConnection {
+			mode: Default::default(),
+			channel: Id(3),
+			user: Id(1),
+			peer: None,
+			guild: Some(Id(30)),
+			session: Secret::new("synthetic-session".into()).unwrap(),
+			token: Secret::new("synthetic-token".into()).unwrap(),
+			endpoint: "not-used-in-test".into(),
+			request: 1,
+		};
+		let (capture_tx, capture) = std::sync::mpsc::sync_channel(8);
+		let (playback, _playback_rx) = std::sync::mpsc::sync_channel(8);
+		let (control_tx, control_rx) = watch::channel(Controls::default());
+		let (status_tx, mut status_rx) = tokio::sync::mpsc::channel(32);
+		let mut task = tokio::spawn(run_inner(
+			credentials,
+			capture,
+			playback,
+			control_rx,
+			None,
+			None,
+			None,
+			None,
+			move |status| match status {
+				Status::Diagnostics(_) => Ok(()),
+				other => status_tx.try_send(other).map_err(|_| ()),
+			},
+			Identity::generate(),
+			format!("ws://{address}"),
+			true,
+		));
+
+		let (tcp, _) = listener.accept().await.unwrap();
+		let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+		let _identify = ws.next().await.unwrap().unwrap();
+		ws.send(Message::Text(
+			json!({"op":8,"d":{"heartbeat_interval":5000}})
+				.to_string()
+				.into(),
+		))
+		.await
+		.unwrap();
+		ws.send(Message::Text(
+			json!({"op":2,"d":{"ssrc":42,"ip":"127.0.0.1","port":port,"modes":[MODE]}})
+				.to_string()
+				.into(),
+		))
+		.await
+		.unwrap();
+
+		let mut probe = [0u8; 4096];
+		let (n, client) = udp.recv_from(&mut probe).await.unwrap();
+		assert_eq!(n, 74);
+		probe[..4].copy_from_slice(&[0, 2, 0, 70]);
+		probe[8..17].copy_from_slice(b"127.0.0.1");
+		probe[72..74].copy_from_slice(&client.port().to_be_bytes());
+		udp.send_to(&probe[..74], client).await.unwrap();
+
+		loop {
+			let frame = ws.next().await.unwrap().unwrap();
+			let event: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+			if event["op"] == 3 {
+				ws.send(Message::Text(
+					json!({"op":6,"d":{"t":event["d"]["t"]}}).to_string().into(),
+				))
+				.await
+				.unwrap();
+				continue;
+			}
+			assert_eq!(event["op"], 1);
+			break;
+		}
+
+		let delivery = crate::test_mls::Delivery::new();
+		let mut bob = Dave::new(2, None, 3).unwrap();
+		let mut charlie = Dave::new(4, None, 3).unwrap();
+		for peer in [&mut bob, &mut charlie] {
+			peer.session
+				.set_external_sender(&delivery.external)
+				.unwrap();
+			peer.connect(&[1, 2, 4]).unwrap();
+		}
+		let (commit_bc, welcome_c) = delivery.add(&mut bob, &charlie.key_package().unwrap());
+		bob.group_changed(29, &[&[0, 0], commit_bc.as_slice()].concat())
+			.unwrap();
+		charlie
+			.group_changed(30, &[&[0, 0], welcome_c.as_slice()].concat())
+			.unwrap();
+
+		let mut external = vec![0, 1, 25];
+		external.extend(&delivery.external);
+		ws.send(Message::Binary(external.into())).await.unwrap();
+		ws.send(Message::Text(
+			json!({"op":4,"d":{"mode":MODE,"secret_key":vec![7;32],"dave_protocol_version":1}})
+				.to_string()
+				.into(),
+		))
+		.await
+		.unwrap();
+		ws.send(Message::Text(
+			json!({"op":11,"d":{"user_ids":["1","2","4"]}})
+				.to_string()
+				.into(),
+		))
+		.await
+		.unwrap();
+
+		let package = loop {
+			match ws.next().await.unwrap().unwrap() {
+				Message::Binary(bytes) => break bytes,
+				Message::Text(text) => {
+					let value: Value = serde_json::from_str(&text).unwrap();
+					if value["op"] == 3 {
+						ws.send(Message::Text(
+							json!({"op":6,"d":{"t":value["d"]["t"]}}).to_string().into(),
+						))
+						.await
+						.unwrap();
+					}
+				}
+				_ => {}
+			}
+		};
+		let prop_a = delivery.add_proposal(&bob, &package);
+		charlie.proposals(&prop_a).unwrap();
+		let (commit_a, welcome_a) = delivery.add(&mut bob, &package);
+		bob.group_changed(29, &[&[0, 0], commit_a.as_slice()].concat())
+			.unwrap();
+		charlie
+			.group_changed(29, &[&[0, 0], commit_a.as_slice()].concat())
+			.unwrap();
+
+		let mut welcome_frame = vec![0, 2, 30, 0, 0];
+		welcome_frame.extend(welcome_a);
+		ws.send(Message::Binary(welcome_frame.into()))
+			.await
+			.unwrap();
+
+		timeout(Duration::from_secs(5), async {
+			while let Some(status) = status_rx.recv().await {
+				if matches!(status, Status::Ready { .. }) {
+					break;
+				}
+			}
+		})
+		.await
+		.unwrap();
+
+		let expect_cleared_deadline = match case {
+			RekeyCase::DepartedMemberWithheldCommit
+			| RekeyCase::DepartedMemberWithheldExecute
+			| RekeyCase::DepartedMemberRekeyCompleted => {
+				// Group member 4 departs: call must immediately pause media and emit Securing.
+				ws.send(Message::Text(
+					json!({"op":13,"d":{"user_id":"4"}}).to_string().into(),
+				))
+				.await
+				.unwrap();
+				timeout(Duration::from_secs(5), async {
+					while let Some(status) = status_rx.recv().await {
+						if matches!(status, Status::Securing) {
+							break;
+						}
+					}
+				})
+				.await
+				.expect("departed MLS member must pause readiness and emit Securing");
+
+				// Ensure queued microphone audio is not encrypted/transmitted under the departed member's epoch.
+				capture_tx
+					.try_send(CapturedFrame {
+						generation: 0,
+						pcm: [0.4; 960],
+					})
+					.unwrap();
+				assert!(
+					timeout(Duration::from_millis(60), receive_media(&udp, &mut probe))
+						.await
+						.is_err(),
+					"media must not transmit before the departed member is removed"
+				);
+
+				if matches!(case, RekeyCase::DepartedMemberWithheldCommit) {
+					tokio::time::pause();
+					tokio::time::advance(Duration::from_secs(31)).await;
+					tokio::time::resume();
+					assert_eq!(
+						task.await.unwrap(),
+						Err(
+							"Discord DAVE group negotiation timed out; no accepted commit or welcome was received"
+						)
+					);
+					return;
+				}
+
+				bob.disconnect(4).unwrap();
+				let remove = delivery.remove_proposal(&bob, 4);
+				let mut proposal_frame = vec![0, 3, 27];
+				proposal_frame.extend_from_slice(&remove);
+				ws.send(Message::Binary(proposal_frame.into()))
+					.await
+					.unwrap();
+				loop {
+					match ws.next().await.unwrap().unwrap() {
+						Message::Binary(bytes) => {
+							assert_eq!(bytes.first().copied(), Some(28));
+							break;
+						}
+						Message::Text(text) => {
+							let value: Value = serde_json::from_str(&text).unwrap();
+							if value["op"] == 3 {
+								ws.send(Message::Text(
+									json!({"op":6,"d":{"t":value["d"]["t"]}}).to_string().into(),
+								))
+								.await
+								.unwrap();
+							}
+						}
+						_ => {}
+					}
+				}
+				let committed = bob.proposals(&remove).unwrap().unwrap();
+				let (commit_rm, welcome_rm) = crate::test_mls::Delivery::split(&committed);
+				assert!(welcome_rm.is_empty());
+				bob.group_changed(29, &[&[0, 8], commit_rm.as_slice()].concat())
+					.unwrap();
+				bob.execute(8).unwrap();
+
+				let mut commit_frame = vec![0, 4, 29, 0, 8];
+				commit_frame.extend(commit_rm);
+				ws.send(Message::Binary(commit_frame.into())).await.unwrap();
+
+				loop {
+					let frame = ws.next().await.unwrap().unwrap();
+					let value: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+					if value["op"] == 3 {
+						ws.send(Message::Text(
+							json!({"op":6,"d":{"t":value["d"]["t"]}}).to_string().into(),
+						))
+						.await
+						.unwrap();
+						continue;
+					}
+					assert_eq!(value, json!({"op":23,"d":{"transition_id":8}}));
+					break;
+				}
+
+				if matches!(case, RekeyCase::DepartedMemberWithheldExecute) {
+					tokio::time::pause();
+					tokio::time::advance(Duration::from_secs(31)).await;
+					tokio::time::resume();
+					assert_eq!(
+						task.await.unwrap(),
+						Err("Discord DAVE transition execution timed out; no audio was enabled")
+					);
+					return;
+				}
+
+				ws.send(Message::Text(
+					json!({"op":22,"d":{"transition_id":8}}).to_string().into(),
+				))
+				.await
+				.unwrap();
+				timeout(Duration::from_secs(5), async {
+					while let Some(status) = status_rx.recv().await {
+						if matches!(status, Status::Ready { .. }) {
+							break;
+						}
+					}
+				})
+				.await
+				.unwrap();
+				true
+			}
+			RekeyCase::UngroupedPeerWithheldCommit
+			| RekeyCase::UngroupedPeerDisconnectedBeforeJoin => {
+				ws.send(Message::Text(
+					json!({"op":11,"d":{"user_ids":["5"]}}).to_string().into(),
+				))
+				.await
+				.unwrap();
+				fence_ws(&mut ws, b"op11").await;
+
+				if matches!(case, RekeyCase::UngroupedPeerWithheldCommit) {
+					tokio::time::pause();
+					tokio::time::advance(Duration::from_secs(31)).await;
+					tokio::time::resume();
+					assert_eq!(
+						task.await.unwrap(),
+						Err(
+							"Discord DAVE group negotiation timed out; no accepted commit or welcome was received"
+						)
+					);
+					return;
+				}
+
+				ws.send(Message::Text(
+					json!({"op":13,"d":{"user_id":"5"}}).to_string().into(),
+				))
+				.await
+				.unwrap();
+				fence_ws(&mut ws, b"op13-ungrouped").await;
+				true
+			}
+			RekeyCase::PrepareProtocolWithheldExecute | RekeyCase::PrepareProtocolExecuted => {
+				ws.send(Message::Text(
+					json!({"op":21,"d":{"protocol_version":1,"transition_id":9}})
+						.to_string()
+						.into(),
+				))
+				.await
+				.unwrap();
+				loop {
+					let frame = ws.next().await.unwrap().unwrap();
+					let value: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+					if value["op"] == 3 {
+						ws.send(Message::Text(
+							json!({"op":6,"d":{"t":value["d"]["t"]}}).to_string().into(),
+						))
+						.await
+						.unwrap();
+						continue;
+					}
+					assert_eq!(value, json!({"op":23,"d":{"transition_id":9}}));
+					break;
+				}
+
+				if matches!(case, RekeyCase::PrepareProtocolWithheldExecute) {
+					tokio::time::pause();
+					tokio::time::advance(Duration::from_secs(31)).await;
+					tokio::time::resume();
+					assert_eq!(
+						task.await.unwrap(),
+						Err("Discord DAVE transition execution timed out; no audio was enabled")
+					);
+					return;
+				}
+
+				ws.send(Message::Text(
+					json!({"op":22,"d":{"transition_id":9}}).to_string().into(),
+				))
+				.await
+				.unwrap();
+				fence_ws(&mut ws, b"op22-proto").await;
+				true
+			}
+		};
+
+		assert!(expect_cleared_deadline);
+		for step in 0..11u8 {
+			tokio::time::pause();
+			tokio::time::advance(Duration::from_secs(3)).await;
+			tokio::time::resume();
+			fence_ws(&mut ws, &[b'k', step]).await;
+			assert!(
+				!task.is_finished(),
+				"completed transition must clear the 30s negotiation deadline"
+			);
+		}
+		drop(control_tx);
+		assert_eq!(
+			timeout(Duration::from_secs(5), &mut task)
+				.await
+				.unwrap()
+				.unwrap(),
+			Ok(())
+		);
 	}
 }
 

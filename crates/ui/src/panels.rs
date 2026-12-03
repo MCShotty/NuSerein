@@ -5,6 +5,43 @@ use super::{
 	thread_member_rows, user_menu,
 };
 
+fn title_bar_side_slots(
+	strip: egui::Rect,
+	traffic_light_inset: f32,
+	right_inset: f32,
+) -> (egui::Rect, egui::Rect) {
+	let left_min = (strip.left() + traffic_light_inset + 8.0).min(strip.right());
+	let left_max = (left_min + 60.0).min(strip.right()).max(left_min);
+	let right_max = (strip.right() - right_inset).max(left_max);
+	let right_min = (left_max + 8.0).min(right_max);
+	(
+		egui::Rect::from_min_max(
+			egui::pos2(left_min, strip.top()),
+			egui::pos2(left_max, strip.bottom()),
+		),
+		egui::Rect::from_min_max(
+			egui::pos2(right_min, strip.top()),
+			egui::pos2(right_max, strip.bottom()),
+		),
+	)
+}
+
+fn title_bar_title_slot(
+	strip: egui::Rect,
+	left_used_right: f32,
+	right_used_left: f32,
+	desired_width: f32,
+) -> egui::Rect {
+	let gap_min = (left_used_right + 10.0).min(strip.right());
+	let gap_max = (right_used_left - 10.0).max(gap_min);
+	let width = desired_width.clamp(0.0, (gap_max - gap_min).max(0.0));
+	let left = (strip.center().x - width * 0.5).clamp(gap_min, (gap_max - width).max(gap_min));
+	egui::Rect::from_min_max(
+		egui::pos2(left, strip.top()),
+		egui::pos2(left + width, strip.bottom()),
+	)
+}
+
 impl MessagingUi {
 	/// Window title strip: traffic-light inset, centred context title and session state.
 	pub(super) fn title_bar(
@@ -28,20 +65,22 @@ impl MessagingUi {
 				ui.style_mut().interaction.selectable_labels = false;
 				let rect = ui.max_rect();
 				design::window_drag(ui, rect);
-				let title_rect = egui::Rect::from_center_size(
-					rect.center(),
-					egui::vec2(rect.width() * 0.3, rect.height()),
-				);
+				let right_inset = if design::WINDOW_CONTROLS_WIDTH > 0.0 {
+					0.0
+				} else {
+					12.0
+				};
+				let (left_slot, right_slot) =
+					title_bar_side_slots(rect, design::TRAFFIC_LIGHT_INSET, right_inset);
+				let mut left_used_right = left_slot.left();
 				ui.scope_builder(
 					egui::UiBuilder::new()
-						.max_rect(egui::Rect::from_min_max(
-							egui::pos2(rect.left() + design::TRAFFIC_LIGHT_INSET + 8.0, rect.top()),
-							egui::pos2(title_rect.left() - 10.0, rect.bottom()),
-						))
+						.max_rect(left_slot)
 						.layout(egui::Layout::left_to_right(egui::Align::Center)),
 					|ui| {
+						ui.set_clip_rect(ui.clip_rect().intersect(left_slot));
 						ui.spacing_mut().item_spacing.x = 4.0;
-						if ui
+						let back = ui
 							.add_enabled_ui(
 								self.settings.open
 									|| self.server_settings.is_open()
@@ -56,12 +95,12 @@ impl MessagingUi {
 									)
 								},
 							)
-							.inner
-							.clicked()
-						{
+							.inner;
+						left_used_right = left_used_right.max(back.rect.right());
+						if back.clicked() {
 							self.navigate_history(state, commands, true);
 						}
-						if ui
+						let forward = ui
 							.add_enabled_ui(
 								!self.settings.open
 									&& !self.server_settings.is_open()
@@ -75,45 +114,35 @@ impl MessagingUi {
 									)
 								},
 							)
-							.inner
-							.clicked()
-						{
+							.inner;
+						left_used_right = left_used_right.max(forward.rect.right());
+						if forward.clicked() {
 							self.navigate_history(state, commands, false);
 						}
 					},
 				);
-				ui.scope_builder(
-					egui::UiBuilder::new().max_rect(title_rect).layout(
-						egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
-					),
-					|ui| {
-						design::truncated_label(
-							ui,
-							design::semibold(ui, title, 13.0).color(colors.text),
-						);
-					},
-				);
 
-				let right_inset = if design::WINDOW_CONTROLS_WIDTH > 0.0 {
-					0.0
-				} else {
-					12.0
-				};
+				let mut right_used_left = right_slot.right();
 				ui.scope_builder(
 					egui::UiBuilder::new()
-						.max_rect(egui::Rect::from_min_max(
-							egui::pos2(title_rect.right() + 10.0, rect.top()),
-							rect.right_bottom() - egui::vec2(right_inset, 0.0),
-						))
+						.max_rect(right_slot)
 						.layout(egui::Layout::right_to_left(egui::Align::Center)),
 					|ui| {
+						ui.set_clip_rect(ui.clip_rect().intersect(right_slot));
 						design::window_controls(ui);
+						if design::WINDOW_CONTROLS_WIDTH > 0.0 {
+							right_used_left = right_used_left
+								.min(right_slot.right() - design::WINDOW_CONTROLS_WIDTH);
+						}
 						ui.spacing_mut().item_spacing.x = 4.0;
 						self.inbox_icon_pair(ui, state, commands, 28.0);
+						for &(icon_rect, _) in self.inbox_icons.iter().flatten() {
+							right_used_left = right_used_left.min(icon_rect.left());
+						}
 						ui.add_space(4.0);
 						ui.spacing_mut().item_spacing.x = 10.0;
 						if self.updates.available || self.updates.ready {
-							let (label, icon) = if self.updates.ready {
+							let (label_key, icon) = if self.updates.ready {
 								(
 									"updates-shows-update-banner-restart-to-update",
 									icons::Icon::Reload,
@@ -129,7 +158,7 @@ impl MessagingUi {
 									icons::Icon::Download,
 								)
 							};
-							let label = crate::i18n::translate(label);
+							let label = crate::i18n::translate(label_key);
 							let font = egui::FontId::new(12.0, design::medium_family(ui.ctx()));
 							let galley =
 								ui.painter()
@@ -137,45 +166,82 @@ impl MessagingUi {
 							let icon_size = 13.0;
 							let gap = 5.0;
 							let pad = egui::vec2(6.0, 2.0);
-							let size = egui::vec2(
-								galley.size().x + icon_size + gap + pad.x * 2.0,
-								galley.size().y.max(icon_size) + pad.y * 2.0,
-							);
-							let (rect, response) =
+							let full_width = galley.size().x + icon_size + gap + pad.x * 2.0;
+							let compact =
+								rect.width() < 720.0 || ui.available_width() < full_width + 96.0;
+							let size = if compact {
+								egui::vec2(icon_size + pad.x * 2.0 + 2.0, 22.0)
+							} else {
+								egui::vec2(full_width, galley.size().y.max(icon_size) + pad.y * 2.0)
+							};
+							let (pill_rect, response) =
 								ui.allocate_exact_size(size, egui::Sense::click());
+							right_used_left = right_used_left.min(pill_rect.left());
+							response.widget_info(|| {
+								egui::WidgetInfo::labeled(
+									egui::Role::Button,
+									ui.is_enabled(),
+									&label,
+								)
+							});
 							ui.painter().rect_filled(
-								rect,
+								pill_rect,
 								255,
-								colors.accent.gamma_multiply(if response.hovered() {
-									0.24
-								} else {
-									0.16
-								}),
-							);
-							let icon_rect = egui::Rect::from_center_size(
-								egui::pos2(rect.left() + pad.x + icon_size / 2.0, rect.center().y),
-								egui::Vec2::splat(icon_size),
-							);
-							icons::paint(ui.painter(), icon, icon_rect, colors.accent);
-							ui.painter().galley(
-								egui::pos2(
-									icon_rect.right() + gap,
-									rect.center().y - galley.size().y / 2.0,
+								colors.accent.gamma_multiply(
+									if response.hovered() || response.has_focus() {
+										0.24
+									} else {
+										0.16
+									},
 								),
-								galley,
-								colors.accent,
 							);
-							if response
-								.on_hover_text(crate::i18n::translate_if_key(&self.updates.status))
-								.clicked()
-							{
+							if compact {
+								let icon_rect = egui::Rect::from_center_size(
+									pill_rect.center(),
+									egui::Vec2::splat(icon_size),
+								);
+								icons::paint(ui.painter(), icon, icon_rect, colors.accent);
+							} else {
+								let icon_rect = egui::Rect::from_center_size(
+									egui::pos2(
+										pill_rect.left() + pad.x + icon_size / 2.0,
+										pill_rect.center().y,
+									),
+									egui::Vec2::splat(icon_size),
+								);
+								icons::paint(ui.painter(), icon, icon_rect, colors.accent);
+								ui.painter().galley(
+									egui::pos2(
+										icon_rect.right() + gap,
+										pill_rect.center().y - galley.size().y / 2.0,
+									),
+									galley,
+									colors.accent,
+								);
+							}
+							design::focus_outline(ui, &response, 11);
+							let status = crate::i18n::translate_if_key(&self.updates.status);
+							let hover_text = if compact && !status.is_empty() {
+								format!("{label} · {status}")
+							} else if compact {
+								label
+							} else {
+								status
+							};
+							if response.on_hover_text(hover_text).clicked() {
 								self.open_update_settings();
 							}
-						} else {
-							design::build_badge(ui, self.build);
+						} else if rect.width() >= 920.0
+							&& let Some(badge) = design::build_badge(ui, self.build)
+						{
+							right_used_left = right_used_left.min(badge.rect.left() - 3.0);
 						}
-						if state.demo && !self.updates.available && !self.updates.ready {
-							egui::Frame::new()
+						if state.demo
+							&& !self.updates.available
+							&& !self.updates.ready
+							&& rect.width() >= 760.0
+						{
+							let demo_badge = egui::Frame::new()
 								.stroke(egui::Stroke::new(1.0, colors.border))
 								.corner_radius(10)
 								.inner_margin(egui::Margin::symmetric(8, 3))
@@ -189,19 +255,52 @@ impl MessagingUi {
 										.color(colors.muted),
 									);
 								})
-								.response
-								.on_hover_text(crate::i18n::translate(
-									"lib-title-bar-synthetic-data-no-network-or-local-storage",
-								));
+								.response;
+							right_used_left = right_used_left.min(demo_badge.rect.left());
+							demo_badge.on_hover_text(crate::i18n::translate(
+								"lib-title-bar-synthetic-data-no-network-or-local-storage",
+							));
 						}
 						if !state.demo
 							&& state.auth != client_core::auth::AuthState::Authenticated
-							&& design::text_action(ui, "lib-title-bar-sign-in-again").clicked()
+							&& ui.available_width() >= 48.0
 						{
-							self.reconnect_requested = true;
+							let sign_in = design::text_action(ui, "lib-title-bar-sign-in-again");
+							right_used_left = right_used_left.min(sign_in.rect.left());
+							if sign_in.clicked() {
+								self.reconnect_requested = true;
+							}
 						}
 					},
 				);
+
+				let title_rich = design::semibold(ui, title, 13.0).color(colors.text);
+				let natural_width = egui::WidgetText::from(title_rich.clone())
+					.into_galley(
+						ui,
+						Some(egui::TextWrapMode::Extend),
+						f32::INFINITY,
+						egui::FontSelection::Default,
+					)
+					.size()
+					.x + 2.0;
+				let title_rect = title_bar_title_slot(
+					rect,
+					left_used_right,
+					right_used_left,
+					natural_width.ceil(),
+				);
+				if title_rect.width() >= 20.0 {
+					ui.scope_builder(
+						egui::UiBuilder::new().max_rect(title_rect).layout(
+							egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+						),
+						|ui| {
+							ui.set_clip_rect(ui.clip_rect().intersect(title_rect));
+							design::truncated_label(ui, title_rich);
+						},
+					);
+				}
 			});
 	}
 	pub(super) fn guild_member_view_channel(&self, state: &State) -> Option<Id> {
@@ -2520,4 +2619,119 @@ pub(super) fn boost_goal_meter(
 		grad_end,
 	);
 	response.on_hover_text(summary);
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn title_bar_slots_never_invert_on_narrow_macos_or_windows() {
+		for width in [40.0, 100.0, 160.0, 240.0, 420.0, 600.0, 920.0, 1200.0] {
+			let strip = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 36.0));
+			for (traffic, right_inset) in [(0.0, 0.0), (0.0, 12.0), (72.0, 12.0)] {
+				let (left, right) = title_bar_side_slots(strip, traffic, right_inset);
+				assert!(left.max.x >= left.min.x, "width={width} left={left:?}");
+				assert!(right.max.x >= right.min.x, "width={width} right={right:?}");
+				let right_used = (right.right() - 180.0).max(left.right());
+				let title = title_bar_title_slot(strip, left.right(), right_used, 220.0);
+				assert!(title.max.x >= title.min.x, "width={width} title={title:?}");
+				if title.width() >= 20.0 {
+					assert!(title.left() >= left.right() + 9.5);
+					assert!(title.right() <= right_used - 9.5);
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn title_bar_keeps_title_clear_of_controls_across_narrow_and_zoomed_viewports() {
+		let ctx = egui::Context::default();
+		design::apply(&ctx);
+		let long_title = "Very long synthetic server and channel context title at 200 percent zoom";
+		for width in [420.0, 600.0, 760.0, 960.0, 1200.0] {
+			for mode in 0..4 {
+				let mut state = if mode == 3 {
+					State::default()
+				} else {
+					test_support::demo_state()
+				};
+				let mut view = MessagingUi {
+					build: design::Build {
+						channel: design::Channel::Nightly,
+						version: "0.1.1-nightly.20261118.1",
+					},
+					..Default::default()
+				};
+				if mode == 1 {
+					view.updates.available = true;
+				} else if mode == 2 {
+					view.updates.ready = true;
+				}
+				let output = ctx.run_ui(
+					egui::RawInput {
+						screen_rect: Some(egui::Rect::from_min_size(
+							egui::Pos2::ZERO,
+							egui::vec2(width, 400.0),
+						)),
+						focused: true,
+						..Default::default()
+					},
+					|ui| {
+						view.title_bar(ui, &mut state, &mut Vec::new(), long_title);
+					},
+				);
+				let mut title_bounds = Vec::new();
+				let mut right_text_left = width;
+				fn walk_texts(
+					clip: egui::Rect,
+					shape: &egui::Shape,
+					out: &mut Vec<(String, egui::Rect)>,
+				) {
+					match shape {
+						egui::Shape::Text(text) => {
+							let bounds = clip
+								.intersect(egui::Rect::from_min_size(text.pos, text.galley.size()));
+							if bounds.is_positive() {
+								out.push((text.galley.text().to_owned(), bounds));
+							}
+						}
+						egui::Shape::Vec(children) => {
+							for child in children {
+								walk_texts(clip, child, out);
+							}
+						}
+						_ => {}
+					}
+				}
+				let mut texts = Vec::new();
+				for clipped in &output.shapes {
+					walk_texts(clipped.clip_rect, &clipped.shape, &mut texts);
+				}
+				output.drop_without_applying_deltas();
+				for (text, bounds) in &texts {
+					if text.starts_with("Very long") {
+						title_bounds.push(*bounds);
+					} else {
+						right_text_left = right_text_left.min(bounds.left());
+					}
+				}
+				let left_limit = design::TRAFFIC_LIGHT_INSET + 68.0;
+				let mut right_limit = right_text_left;
+				for &(icon_rect, _) in view.inbox_icons.iter().flatten() {
+					right_limit = right_limit.min(icon_rect.left());
+				}
+				for bounds in &title_bounds {
+					assert!(
+						bounds.left() >= left_limit,
+						"width={width} mode={mode}: {bounds:?} < {left_limit}"
+					);
+					assert!(
+						bounds.right() <= right_limit,
+						"width={width} mode={mode}: {bounds:?} > {right_limit}"
+					);
+				}
+			}
+		}
+	}
 }

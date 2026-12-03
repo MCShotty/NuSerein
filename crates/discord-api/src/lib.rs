@@ -37,6 +37,7 @@ pub use profile_edit::debug_profile_board_request_check;
 mod command_permissions;
 mod inbox;
 pub mod proxy;
+pub use proxy::ApiProxy;
 #[cfg(test)]
 mod proxy_tests;
 mod reporting;
@@ -101,7 +102,6 @@ pub struct DiscordApi {
 	ack_token: Mutex<zeroize::Zeroizing<Option<String>>>,
 	client: Client,
 	proxy: Mutex<ProxyState>,
-	upload_client: tokio::sync::OnceCell<Client>,
 	secret: Arc<SessionSecret>,
 	cooldown: Mutex<rate_limits::Limits>,
 	stop_signal: tokio::sync::Notify,
@@ -122,6 +122,7 @@ pub struct DiscordApi {
 struct ProxyState {
 	receiver: tokio::sync::watch::Receiver<Option<proxy::ApiProxy>>,
 	cached: Option<(proxy::ApiProxy, Client)>,
+	cached_upload: Option<(proxy::ApiProxy, Client)>,
 }
 
 enum RequestContent {
@@ -256,6 +257,22 @@ fn api_client(route: &proxy::ApiProxy) -> Result<Client, Failure> {
 		.build()
 		.map_err(|_| Failure::ProtocolAt("API proxy connection unavailable"))
 }
+pub(crate) fn upload_api_client(route: &proxy::ApiProxy) -> Result<Client, Failure> {
+	let builder = Client::builder()
+		.redirect(reqwest::redirect::Policy::none())
+		.retry(reqwest::retry::never())
+		.connect_timeout(Duration::from_secs(10))
+		.read_timeout(Duration::from_secs(30))
+		.timeout(Duration::from_secs(300))
+		.pool_max_idle_per_host(1)
+		.pool_idle_timeout(Duration::from_secs(30))
+		.user_agent(client_core::fingerprint::user_agent());
+	route
+		.client_builder(builder)
+		.map_err(Failure::ProtocolAt)?
+		.build()
+		.map_err(|_| Failure::ProtocolAt("API proxy connection unavailable"))
+}
 /// How long a profile card waits for its optional board-game names and collectible artwork;
 /// a card without them is still complete, so it opens rather than waiting on a slow read.
 const PROFILE_EXTRAS: Duration = Duration::from_millis(600);
@@ -274,12 +291,12 @@ impl DiscordApi {
 		let client = api_client(&proxy::ApiProxy::Direct)?;
 		Ok(Self {
 			interaction_session: std::sync::Mutex::new(None),
-			upload_client: tokio::sync::OnceCell::new(),
 			ack_token: Mutex::new(zeroize::Zeroizing::new(None)),
 			client,
 			proxy: Mutex::new(ProxyState {
 				receiver,
 				cached: None,
+				cached_upload: None,
 			}),
 			secret,
 			cooldown: Mutex::new(rate_limits::Limits::default()),

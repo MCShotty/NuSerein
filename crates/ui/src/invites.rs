@@ -125,7 +125,7 @@ pub fn show(
 	for code in codes(message) {
 		ui.push_id(("invite", &code), |ui| {
 			let colors = crate::design::palette(ui);
-			let width = ui.available_width().min(432.0);
+			let width = ui.available_width().clamp(1.0, 432.0);
 			let entry = state
 				.invites
 				.get(&code)
@@ -158,8 +158,8 @@ pub fn show(
 						.stroke(egui::Stroke::new(1.0, colors.border))
 						.inner_margin(16)
 						.show(ui, |ui| {
-							ui.set_width(width - 32.0);
-							ui.set_height(CARD_HEIGHT - 32.0);
+							ui.set_width((width - 32.0).max(1.0));
+							ui.set_height((CARD_HEIGHT - 32.0).max(1.0));
 							ui.spacing_mut().item_spacing.y = 0.0;
 							let eyebrow = crate::i18n::translate_if_key(if member {
 								"invites-show-you-re-a-member-of"
@@ -219,17 +219,12 @@ pub fn show(
 										let enabled =
 											member || verification || state.can_join_invite(&code);
 										ui.add_enabled_ui(enabled, |ui| {
-											let fill = if verification {
-												colors.accent
+											let (fill, text) = if verification {
+												(colors.accent, colors.accent_text)
 											} else if enabled {
-												colors.positive
+												(colors.positive_fill(), egui::Color32::WHITE)
 											} else {
-												colors.selected
-											};
-											let text = if enabled {
-												egui::Color32::WHITE
-											} else {
-												colors.muted
+												(colors.selected, colors.muted)
 											};
 											let button = egui::Button::new(
 												crate::design::semibold(ui, label, 14.0)
@@ -401,5 +396,39 @@ mod tests {
 		] {
 			assert!(super::code(bad).is_none());
 		}
+	}
+
+	#[test]
+	fn narrow_invite_cards_clamp_inner_dimensions_and_keep_accessible_button_fill() {
+		let ctx = egui::Context::default();
+		crate::design::apply(&ctx);
+		let mut state = test_support::demo_state();
+		state.demo = true;
+		let mut message = test_support::message(1, model::Id(2));
+		message.content = "https://discord.gg/synthetic".into();
+		let mut images = crate::avatars::Avatars::default();
+		let mut requests = Vec::new();
+		let mut action = None;
+		let output = ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					egui::vec2(12.0, 20.0),
+				)),
+				..Default::default()
+			},
+			|ui| {
+				ui.set_max_width(8.0);
+				super::show(
+					ui,
+					&message,
+					&state,
+					&mut images,
+					&mut requests,
+					&mut action,
+				);
+			},
+		);
+		output.drop_without_applying_deltas();
 	}
 }

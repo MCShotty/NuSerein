@@ -143,17 +143,16 @@ pub fn guild(bytes: &[u8], user: Id) -> Option<GuildGate> {
 /// GUILD_MEMBER_UPDATE for the current user.
 pub fn member(bytes: &[u8], user: Id) -> Option<GuildGate> {
 	#[derive(Deserialize)]
-	struct Update {
+	struct Scope {
 		guild_id: Id,
-		#[serde(flatten)]
-		member: Member,
 	}
-	let update = decode::<Update>(bytes).ok()?;
-	(update.guild_id.0 != 0)
-		.then(|| update.member.gate(user))
+	let scope = decode::<Scope>(bytes).ok()?;
+	let member = decode::<Member>(bytes).ok()?;
+	(scope.guild_id.0 != 0)
+		.then(|| member.gate(user))
 		.flatten()
 		.map(|member| GuildGate {
-			guild: update.guild_id,
+			guild: scope.guild_id,
 			features: None,
 			member: Some(member),
 		})

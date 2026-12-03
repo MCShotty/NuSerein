@@ -307,13 +307,14 @@ fn row(
 		}
 	}
 
+	let label = action_label(action);
 	ui.horizontal(|ui| {
 		ui.set_min_height(46.0);
 		ui.allocate_ui_with_layout(
 			egui::vec2((ui.available_width() - 210.0).max(0.0), 46.0),
 			egui::Layout::left_to_right(egui::Align::Center),
 			|ui| {
-				ui.label(action_label(action));
+				ui.label(&label);
 				if action.is_global() && bindings.global_enabled {
 					ui.label(
 						RichText::new(crate::i18n::translate("keybinds-row-global"))
@@ -340,7 +341,7 @@ fn row(
 					*capturing = None;
 				}
 			}
-			if shortcut_button(ui, bindings.chord(action), active, blink_factor).clicked() {
+			if shortcut_button(ui, &label, bindings.chord(action), active, blink_factor).clicked() {
 				*capturing = Some(action);
 				ui.data_mut(|data| {
 					data.remove_temp::<ConflictNotice>(egui::Id::unique("keybind_conflict"));
@@ -469,17 +470,31 @@ fn chord_parts(chord: &KeyChord) -> Vec<String> {
 
 fn shortcut_button(
 	ui: &mut egui::Ui,
+	action_label: &str,
 	chord: &KeyChord,
 	active: bool,
 	blink: f32,
 ) -> egui::Response {
 	let colors = design::palette(ui);
-	let (rect, response) = ui.allocate_exact_size(egui::vec2(152.0, 34.0), egui::Sense::click());
+	let enabled = ui.is_enabled();
+	let width = 152.0_f32.min(ui.available_width().max(48.0));
+	let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 34.0), egui::Sense::click());
+	let labels = chord_parts(chord);
+	let chord_summary = labels.join(" + ");
+	let capture_prompt = active.then(|| crate::i18n::translate("keybinds-capture-press-keys"));
+	response.widget_info(|| {
+		let value = capture_prompt.as_deref().unwrap_or(&chord_summary);
+		egui::WidgetInfo::labeled(
+			egui::Role::Button,
+			enabled,
+			format!("{action_label}, {value}"),
+		)
+	});
 	let fill = if active {
 		colors.accent.gamma_multiply(0.18)
 	} else if blink > 0.0 {
 		colors.danger.gamma_multiply(0.12 + 0.18 * blink)
-	} else if response.hovered() {
+	} else if enabled && (response.hovered() || response.has_focus()) {
 		colors.hover
 	} else {
 		colors.raised
@@ -499,62 +514,108 @@ fn shortcut_button(
 		egui::Stroke::new(stroke_width, border_color),
 		egui::StrokeKind::Inside,
 	);
-	if active {
-		ui.painter().text(
-			rect.center(),
-			egui::Align2::CENTER_CENTER,
-			crate::i18n::translate("keybinds-capture-press-keys"),
+	let clipped = ui
+		.painter()
+		.with_clip_rect(ui.clip_rect().intersect(rect.shrink(2.0)));
+	let bounds = rect.shrink(4.0);
+	let max_total = bounds.width().max(1.0);
+	let mut truncated = false;
+	if let Some(prompt) = &capture_prompt {
+		let mut job = egui::text::LayoutJob::simple_singleline(
+			prompt.clone(),
 			egui::FontId::new(12.0, design::medium_family(ui.ctx())),
 			colors.text_strong,
 		);
-		return response;
-	}
-
-	let font = egui::FontId::new(11.0, design::medium_family(ui.ctx()));
-	let labels = chord_parts(chord);
-	let widths: Vec<f32> = labels
-		.iter()
-		.map(|label| {
-			ui.painter()
-				.layout_no_wrap(label.clone(), font.clone(), colors.text_strong)
-				.size()
-				.x + 14.0
-		})
-		.collect();
-	let total = widths.iter().sum::<f32>() + (widths.len().saturating_sub(1) as f32 * 4.0);
-	let mut x = rect.center().x - total * 0.5;
-	for (label, width) in labels.iter().zip(widths) {
-		let key_rect = egui::Rect::from_min_size(
-			egui::pos2(x, rect.center().y - 12.0),
-			egui::vec2(width, 24.0),
-		);
-		ui.painter().rect_filled(
-			egui::Rect::from_min_max(
-				key_rect.left_top(),
-				key_rect.right_bottom() + egui::vec2(0.0, 2.0),
-			),
-			4,
-			colors.border,
-		);
-		let face = key_rect.translate(egui::vec2(0.0, -1.0));
-		ui.painter().rect(
-			face,
-			4,
-			colors.chat,
-			egui::Stroke::new(1.0, colors.border),
-			egui::StrokeKind::Inside,
-		);
-		let galley = ui
-			.painter()
-			.layout_no_wrap(label.clone(), font.clone(), colors.text_strong);
-		ui.painter().galley(
-			face.center() - galley.size() * 0.5,
+		job.wrap = egui::text::TextWrapping::truncate_at_width(max_total);
+		let galley = clipped.layout_job(job);
+		clipped.galley(
+			rect.center() - galley.size() * 0.5,
 			galley,
 			colors.text_strong,
 		);
-		x += width + 4.0;
+	} else {
+		let normal_font = egui::FontId::new(11.0, design::medium_family(ui.ctx()));
+		let natural_widths: Vec<f32> = labels
+			.iter()
+			.map(|part| {
+				clipped
+					.layout_no_wrap(part.clone(), normal_font.clone(), colors.text_strong)
+					.size()
+					.x + 14.0
+			})
+			.collect();
+		let gaps = labels.len().saturating_sub(1) as f32;
+		let natural_total = natural_widths.iter().sum::<f32>() + gaps * 4.0;
+		let (font, gap, widths) = if natural_total <= max_total {
+			(normal_font, 4.0, natural_widths)
+		} else {
+			let compact_font = egui::FontId::new(10.0, design::medium_family(ui.ctx()));
+			let mut compact_widths: Vec<f32> = labels
+				.iter()
+				.map(|part| {
+					clipped
+						.layout_no_wrap(part.clone(), compact_font.clone(), colors.text_strong)
+						.size()
+						.x + 8.0
+				})
+				.collect();
+			let compact_gap = 2.0;
+			let compact_total = compact_widths.iter().sum::<f32>() + gaps * compact_gap;
+			if compact_total > max_total {
+				truncated = true;
+				let available_caps = (max_total - gaps * compact_gap).max(labels.len() as f32);
+				let sum = compact_widths.iter().sum::<f32>().max(1.0);
+				let scale = available_caps / sum;
+				for w in &mut compact_widths {
+					*w = (*w * scale).max(1.0);
+				}
+			}
+			(compact_font, compact_gap, compact_widths)
+		};
+		let total = (widths.iter().sum::<f32>() + gaps * gap).min(max_total);
+		let mut x = (rect.center().x - total * 0.5).max(bounds.left());
+		for (part, cap_width) in labels.iter().zip(widths) {
+			let key_rect = egui::Rect::from_min_size(
+				egui::pos2(x, rect.center().y - 12.0),
+				egui::vec2(cap_width, 24.0),
+			);
+			clipped.rect_filled(
+				egui::Rect::from_min_max(
+					key_rect.left_top(),
+					key_rect.right_bottom() + egui::vec2(0.0, 2.0),
+				),
+				4,
+				colors.border,
+			);
+			let face = key_rect.translate(egui::vec2(0.0, -1.0));
+			clipped.rect(
+				face,
+				4,
+				colors.chat,
+				egui::Stroke::new(1.0, colors.border),
+				egui::StrokeKind::Inside,
+			);
+			let mut job = egui::text::LayoutJob::simple_singleline(
+				part.clone(),
+				font.clone(),
+				colors.text_strong,
+			);
+			job.wrap = egui::text::TextWrapping::truncate_at_width((cap_width - 6.0).max(1.0));
+			let galley = clipped.layout_job(job);
+			clipped.galley(
+				face.center() - galley.size() * 0.5,
+				galley,
+				colors.text_strong,
+			);
+			x += cap_width + gap;
+		}
 	}
-	response
+	design::focus_outline(ui, &response, 6);
+	if truncated {
+		response.on_hover_text(chord_summary)
+	} else {
+		response
+	}
 }
 
 fn display_key(name: &str) -> String {
@@ -982,5 +1043,128 @@ mod tests {
 		capture_frame(&ctx, vec![enter], &mut bindings, &mut capturing);
 		assert_eq!(capturing, Some(KeybindAction::PushToTalk));
 		assert_eq!(bindings, Keybinds::default());
+	}
+
+	#[test]
+	fn shortcut_button_exposes_widget_info_focus_outline_and_clips_wide_chords() {
+		let ctx = egui::Context::default();
+		ctx.enable_accesskit();
+		design::apply(&ctx);
+		let link_color = design::palette_for(&ctx).link;
+		let wide = KeyChord::new(
+			"MediaPlayPause",
+			model::keybinds::PRIMARY
+				| model::keybinds::CTRL
+				| model::keybinds::ALT
+				| model::keybinds::SHIFT,
+		);
+		let slot = egui::Rect::from_min_size(egui::pos2(100.0, 20.0), egui::vec2(152.0, 34.0));
+		let render = |events: Vec<Event>, active: bool, enabled: bool| {
+			let mut btn_rect = egui::Rect::NOTHING;
+			let mut focused = false;
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(400.0, 100.0),
+					)),
+					focused: true,
+					events,
+					..Default::default()
+				},
+				|ui| {
+					ui.scope_builder(egui::UiBuilder::new().max_rect(slot), |ui| {
+						let response = ui
+							.add_enabled_ui(enabled, |ui| {
+								shortcut_button(ui, "Toggle Mute", &wide, active, 0.0)
+							})
+							.inner;
+						btn_rect = response.rect;
+						focused = response.has_focus();
+					});
+				},
+			);
+			let nodes = output
+				.platform_output
+				.accesskit_update
+				.as_ref()
+				.map(|u| u.nodes.clone())
+				.unwrap_or_default();
+			let shapes = output.shapes.clone();
+			output.drop_without_applying_deltas();
+			(btn_rect, focused, nodes, shapes)
+		};
+
+		let (btn_rect, _, nodes, shapes) = render(vec![], false, true);
+		assert!(
+			nodes.iter().any(|(_, node)| {
+				node.role() == egui::Role::Button
+					&& !node.is_disabled()
+					&& node.label().is_some_and(|l| {
+						l.starts_with("Toggle Mute, ") && l.contains("Play / Pause")
+					})
+			}),
+			"missing accessible shortcut button label: {nodes:?}"
+		);
+		for clipped in &shapes {
+			match &clipped.shape {
+				egui::Shape::Rect(rect) => {
+					let vis = clipped.clip_rect.intersect(rect.rect);
+					if vis.is_positive() {
+						assert!(
+							vis.left() >= btn_rect.left() - 0.5
+								&& vis.right() <= btn_rect.right() + 0.5,
+							"keycap rect overflowed shortcut button: {vis:?} vs {btn_rect:?}"
+						);
+					}
+				}
+				egui::Shape::Text(text) => {
+					let vis = clipped
+						.clip_rect
+						.intersect(egui::Rect::from_min_size(text.pos, text.galley.size()));
+					if vis.is_positive() {
+						assert!(
+							vis.left() >= btn_rect.left() - 0.5
+								&& vis.right() <= btn_rect.right() + 0.5,
+							"keycap text overflowed shortcut button: {vis:?} vs {btn_rect:?}"
+						);
+					}
+				}
+				_ => {}
+			}
+		}
+
+		let (_, focused, _, focused_shapes) = render(
+			vec![Event::Key {
+				key: Key::Tab,
+				physical_key: None,
+				pressed: true,
+				repeat: false,
+				modifiers: Modifiers::NONE,
+			}],
+			false,
+			true,
+		);
+		assert!(focused, "Tab should focus shortcut_button");
+		assert!(
+			focused_shapes.iter().any(|clipped| {
+				matches!(
+					&clipped.shape,
+					egui::Shape::Rect(r)
+						if r.stroke.width == 2.0 && r.stroke.color == link_color
+				)
+			}),
+			"focused shortcut_button must draw design::focus_outline"
+		);
+
+		let (_, _, disabled_nodes, _) = render(vec![], true, false);
+		assert!(
+			disabled_nodes.iter().any(|(_, node)| {
+				node.role() == egui::Role::Button
+					&& node.is_disabled()
+					&& node.label() == Some("Toggle Mute, Press keys…")
+			}),
+			"capturing disabled button must report disabled state and capture prompt"
+		);
 	}
 }

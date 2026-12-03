@@ -293,6 +293,10 @@ pub struct State {
 	pub newer_cursor: Option<Id>,
 	pub newer_may_have_more: bool,
 	pub history_pending: bool,
+	/// True while the visible window comes from an unvalidated cache/resident preview or a
+	/// page-replacing fetch, blocking local reply-jump promotion until an authoritative page lands.
+	#[doc(hidden)]
+	pub timeline_unvalidated_load: bool,
 	/// Only a classified outcome of the active history request, never a response body.
 	#[doc(hidden)]
 	pub history_failure: Option<(Id, u64, auth::Failure)>,
@@ -540,6 +544,7 @@ impl Default for State {
 			newer_cursor: None,
 			newer_may_have_more: false,
 			history_pending: false,
+			timeline_unvalidated_load: false,
 			history_failure: None,
 			older_exhausted: false,
 			gateway_connected: false,

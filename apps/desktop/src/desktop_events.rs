@@ -24,6 +24,7 @@ impl Desktop {
 				user.id,
 				ctx.clone(),
 				self.messaging.image_cache,
+				self.api_proxy.subscribe(),
 			) {
 				Ok(worker) => self.avatars = Some(worker),
 				Err(error) => {
@@ -64,6 +65,7 @@ impl Desktop {
 				account,
 				ctx.clone(),
 				self.messaging.image_cache,
+				self.api_proxy.subscribe(),
 			) {
 				Ok(worker) => self.avatar_cleanup = Some(worker.shutdown_and_clear()),
 				Err(error) => {
@@ -91,6 +93,7 @@ impl Desktop {
 					user.id,
 					ctx.clone(),
 					self.messaging.image_cache,
+					self.api_proxy.subscribe(),
 				)
 			} {
 				Ok(worker) => {

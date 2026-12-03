@@ -249,6 +249,15 @@ impl State {
 			&& self.freshness == Freshness::Fresh
 			&& self.selected.is_some_and(|id| self.can_view(id))
 	}
+	pub(crate) fn interactions_channel_retained(&self) -> bool {
+		self.auth == AuthState::Authenticated
+			&& self.gateway_connected
+			&& (self.freshness == Freshness::Fresh
+				|| (self.freshness == Freshness::Loading
+					&& self.history_pending
+					&& !self.timeline_unvalidated_load))
+			&& self.selected.is_some_and(|id| self.can_view(id))
+	}
 	pub fn prepare_component(
 		&mut self,
 		message: Id,
@@ -343,7 +352,7 @@ impl State {
 		}))
 	}
 	pub fn submit_interaction_modal(&mut self, components: Vec<Component>) -> Option<Command> {
-		if !self.interactions_allowed()
+		if !self.interactions_channel_retained()
 			|| self.interactions.busy()
 			|| self.selected != self.interactions.modal_channel
 		{
@@ -376,7 +385,7 @@ impl State {
 	/// Upload time is separate from the application's response deadline. The host
 	/// calls this before expiry while the matching native transfer owns its slot.
 	pub fn renew_interaction_upload(&mut self, nonce: &str, now: Instant) {
-		if self.interactions_allowed()
+		if self.interactions_channel_retained()
 			&& let Some(pending) = &mut self.interactions.pending
 			&& pending.nonce == nonce
 		{
@@ -385,7 +394,7 @@ impl State {
 	}
 	pub fn expire_interaction(&mut self, now: Instant) {
 		self.expire_autocomplete(now);
-		if !self.interactions_allowed()
+		if !self.interactions_channel_retained()
 			&& (self.interactions.busy()
 				|| self.interactions.modal.is_some()
 				|| !self.interactions.ephemeral.is_empty())
@@ -413,7 +422,7 @@ impl State {
 		}
 	}
 	pub fn apply_interaction(&mut self, event: Event) -> Result<(), &'static str> {
-		if !self.interactions_allowed() {
+		if !self.interactions_channel_retained() {
 			return Ok(());
 		}
 		match event {

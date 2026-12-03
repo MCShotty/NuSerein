@@ -122,6 +122,21 @@ async function generateAnnotatedNotes(pluginConfig, context, previousRef) {
     },
   };
   const notes = await defaultGenerateNotes({ ...pluginConfig, writerOpts }, context);
+  const repoUrl = (() => {
+    const raw = context?.options?.repositoryUrl?.trim() || '';
+    const ssh = raw.match(/^git@github\.com:([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?$/);
+    if (ssh) return `https://github.com/${ssh[1]}`;
+    const cleaned = raw.replace(/^git\+/, '').replace(/\.git$/, '').replace(/\/+$/, '');
+    if (/^https?:\/\/[^/\s]+\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(cleaned)) {
+      try {
+        const parsed = new URL(cleaned);
+        parsed.username = '';
+        parsed.password = '';
+        return parsed.toString().replace(/\/+$/, '');
+      } catch {}
+    }
+    return `https://github.com/${process.env.GITHUB_REPOSITORY?.trim() || 'MCShotty/NuSerein'}`;
+  })();
   return `${notes}
 ## Windows upgrades
 
@@ -130,7 +145,7 @@ need one manual upgrade. Close Serein and run the matching X64 or ARM64 \`-Setup
 existing installation. Portable users should extract the complete \`X64-media-v5.zip\` or
 \`ARM64-media-v6.zip\` into a new folder.
 Subsequent in-app updates are supported. See the
-[Windows migration guide](https://github.com/ViceVerse-cz/Serein/blob/main/packaging/windows/README.md).
+[Windows migration guide](${repoUrl}/blob/main/packaging/windows/README.md).
 `;
 }
 

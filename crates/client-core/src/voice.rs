@@ -1611,6 +1611,11 @@ impl ClientState {
 		}
 	}
 	pub fn disconnect_voice(&mut self, reason: &'static str) {
+		let changed = !self.voice.roster.is_empty()
+			|| self.voice.active.is_some()
+			|| !self.voice.dm_calls.is_empty()
+			|| !self.voice.dm_participants.is_empty()
+			|| !self.voice.dm_ringing.is_empty();
 		self.voice.outgoing = None;
 		self.voice.dm_calls.clear();
 		self.voice.dm_participants.clear();
@@ -1626,6 +1631,9 @@ impl ClientState {
 			call.reconnecting = None;
 			call.error.get_or_insert(reason);
 			call.participants.clear();
+		}
+		if changed {
+			self.invalidate_navigation();
 		}
 	}
 }

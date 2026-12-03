@@ -126,6 +126,14 @@ pub enum ProcessProposalsError {
 	RemovingPendingCommitFailed(MemoryStorageError),
 	#[error("failed to commit to pending proposals: {0}")]
 	CommitToPendingProposalsFailed(CommitToPendingProposalsError<MemoryStorageError>),
+	#[error("failed to serialize commit: {0}")]
+	SerializeCommitFailed(tls_codec::Error),
+	#[error("welcome was not returned when committing add proposals")]
+	MissingWelcome,
+	#[error("welcome message body was not a welcome")]
+	UnexpectedWelcomeBody,
+	#[error("failed to serialize welcome: {0}")]
+	SerializeWelcomeFailed(tls_codec::Error),
 }
 
 #[derive(Error, Debug)]

@@ -53,6 +53,7 @@ impl State {
 		self.revision += 1;
 		let command = self.history_range(None, Some(after));
 		self.timeline.begin_page(false);
+		self.timeline_unvalidated_load = true;
 		self.history_targeted = true;
 		self.search_target = Some(message);
 		self.restore_scroll = true;
@@ -131,14 +132,19 @@ impl State {
 			self.search_target = None;
 		}
 		self.reactions.cancel_read();
+		let was_validated_fresh =
+			self.freshness == Freshness::Fresh && !self.timeline_unvalidated_load;
 		self.request += 1;
 		self.history_before = before;
 		self.history_after = after;
 		self.history_pending = true;
 		self.freshness = Freshness::Loading;
 		if before.is_none() && after.is_some() {
+			self.timeline_unvalidated_load = !was_validated_fresh || self.timeline.is_empty();
 			self.timeline.begin_append();
 		} else {
+			self.timeline_unvalidated_load =
+				before.is_none() || !was_validated_fresh || self.timeline.is_empty();
 			self.timeline.begin_page(before.is_some());
 		}
 		Command::History {

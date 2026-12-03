@@ -81,6 +81,7 @@ struct NavigationMetadata {
 	newer_cursor: Option<Id>,
 	newer_more: bool,
 	older_exhausted: bool,
+	unvalidated: bool,
 	freshness: Freshness,
 }
 struct ReturnWindow {
@@ -174,8 +175,10 @@ impl State {
 			newer_cursor: self.newer_cursor,
 			newer_more: self.newer_may_have_more,
 			older_exhausted: self.older_exhausted,
+			unvalidated: self.timeline_unvalidated_load,
 			freshness: if self.history_pending && self.freshness == Freshness::Loading {
 				if self.gateway_connected
+					&& !self.timeline_unvalidated_load
 					&& !self.timeline.is_empty()
 					&& (self.history_before.is_some() || self.history_after.is_some())
 				{
@@ -183,6 +186,8 @@ impl State {
 				} else {
 					Freshness::Stale
 				}
+			} else if self.timeline_unvalidated_load && self.freshness == Freshness::Fresh {
+				Freshness::Stale
 			} else {
 				self.freshness
 			},
@@ -195,6 +200,7 @@ impl State {
 		self.newer_cursor = metadata.newer_cursor;
 		self.newer_may_have_more = metadata.newer_more;
 		self.older_exhausted = metadata.older_exhausted;
+		self.timeline_unvalidated_load = metadata.unvalidated;
 		self.freshness = metadata.freshness;
 	}
 	pub fn can_return_from_reply(&self) -> bool {
@@ -255,6 +261,7 @@ impl State {
 		};
 		self.timeline = timeline;
 		self.history_navigation.provisional = false;
+		self.timeline_unvalidated_load = back.metadata.unvalidated;
 		self.history_targeted = back.metadata.targeted;
 		self.search_target = back.cursor.and_then(|cursor| cursor.message);
 		self.restore_scroll = self.search_target.is_some();
@@ -690,6 +697,7 @@ impl State {
 		};
 		self.auth == AuthState::Authenticated
 			&& self.gateway_connected
+			&& !self.timeline_unvalidated_load
 			&& (self.freshness == Freshness::Fresh
 				|| (self.freshness == Freshness::Loading
 					&& self.history_pending
@@ -735,6 +743,7 @@ impl State {
 				self.freshness = Freshness::Fresh;
 			}
 			self.search_target = Some(target);
+			self.restore_scroll = false;
 			self.revision += 1;
 			return None;
 		}

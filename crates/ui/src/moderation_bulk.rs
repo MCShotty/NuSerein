@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 pub(super) struct BulkUi {
 	selected: BTreeSet<Id>,
 	query: Option<Query>,
-	confirmation: Option<Vec<Id>>,
+	pub(super) confirmation: Option<Vec<Id>>,
 	reason: String,
 	delete_seconds: u32,
 }

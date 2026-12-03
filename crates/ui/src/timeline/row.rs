@@ -790,6 +790,8 @@ impl TimelineView {
 												audio: &mut self.audio,
 												video: &mut self.video,
 											},
+											profile,
+											&mut self.channel_reference,
 										)
 									});
 									surface.exclude(shown.response.rect);

@@ -58,6 +58,8 @@ pub struct Catalog {
 	pub completion: CompletionState,
 	/// Guild id for guild channels, the channel id for a bot DM.
 	pub scope: Option<Id>,
+	#[doc(hidden)]
+	pub loading_channel: Option<Id>,
 	pub request: u64,
 	pub loading: bool,
 	pub commands: Vec<schema::Command>,
@@ -67,6 +69,7 @@ impl Catalog {
 	pub fn clear(&mut self) {
 		self.request = self.request.wrapping_add(1);
 		self.scope = None;
+		self.loading_channel = None;
 		self.loading = false;
 		self.commands = Vec::new();
 		self.completion = CompletionState::default();
@@ -180,6 +183,7 @@ impl State {
 		let catalog = &mut self.application_commands;
 		catalog.clear();
 		catalog.scope = scope;
+		catalog.loading_channel = Some(channel);
 		catalog.loading = true;
 		Some(Command::ApplicationCommands {
 			channel,
@@ -196,13 +200,22 @@ impl State {
 	) {
 		// The reply may land after a switch to a sibling channel; the guild index still applies.
 		if self.auth != AuthState::Authenticated
-			|| !self.application_commands_cover(channel)
 			|| self.application_commands.request != request
 			|| !self.application_commands.loading
+			|| self
+				.application_commands
+				.loading_channel
+				.is_some_and(|origin| origin != channel)
 		{
 			return;
 		}
+		if !self.application_commands_cover(channel) {
+			self.application_commands.clear();
+			self.revision = self.revision.wrapping_add(1);
+			return;
+		}
 		self.application_commands.loading = false;
+		self.application_commands.loading_channel = None;
 		match result {
 			Ok(commands) => {
 				let guild = self.channel(channel).and_then(|c| c.guild);
@@ -274,7 +287,7 @@ impl State {
 						invocation.command.kind,
 						target,
 					)
-				})) && self.interactions_allowed()
+				})) && self.interactions_channel_retained()
 			&& self.selected == Some(request.channel_id)
 			&& self.interactions.pending.as_ref().is_some_and(|pending| {
 				pending.nonce == request.nonce

@@ -433,7 +433,14 @@ impl MessagingUi {
 		guild: Id,
 		user: Option<Id>,
 	) -> Option<Command> {
-		if !state.can_open_moderation(guild) {
+		if !state.can_open_moderation(guild)
+			|| self.has_server_settings_changes()
+			|| self.server_settings.write_pending(state)
+		{
+			if self.has_server_settings_changes() || self.server_settings.write_pending(state) {
+				self.server_settings.navigation_error =
+					Some("server-settings-save-before-navigation");
+			}
 			return None;
 		}
 		self.settings.open = false;
@@ -455,7 +462,14 @@ impl MessagingUi {
 		}
 	}
 	pub fn preview_server_automod(&mut self, state: &mut State, guild: Id) -> Option<Command> {
-		if !state.can_manage_guild(guild) {
+		if !state.can_manage_guild(guild)
+			|| self.has_server_settings_changes()
+			|| self.server_settings.write_pending(state)
+		{
+			if self.has_server_settings_changes() || self.server_settings.write_pending(state) {
+				self.server_settings.navigation_error =
+					Some("server-settings-save-before-navigation");
+			}
 			return None;
 		}
 		self.settings.open = false;
@@ -488,7 +502,14 @@ impl MessagingUi {
 		guild: Id,
 		role: Option<Id>,
 	) -> Option<Command> {
-		if !state.can_open_role_settings(guild) {
+		if !state.can_open_role_settings(guild)
+			|| self.has_server_settings_changes()
+			|| self.server_settings.write_pending(state)
+		{
+			if self.has_server_settings_changes() || self.server_settings.write_pending(state) {
+				self.server_settings.navigation_error =
+					Some("server-settings-save-before-navigation");
+			}
 			return None;
 		}
 		self.settings.open = false;
@@ -560,7 +581,14 @@ impl MessagingUi {
 		guild: Id,
 		page: &str,
 	) -> Option<Command> {
+		if self.has_server_settings_changes() || self.server_settings.write_pending(state) {
+			self.server_settings.navigation_error = Some("server-settings-save-before-navigation");
+			return None;
+		}
 		if matches!(page, "roles" | "role-editor" | "role-permissions") {
+			if !state.can_open_role_settings(guild) {
+				return None;
+			}
 			let command = self.preview_server_roles(state, guild, None);
 			if page != "roles" {
 				self.server_settings
@@ -579,7 +607,7 @@ impl MessagingUi {
 				"bans" => Page::Bans,
 				_ => Page::Events,
 			};
-			if !destination.allowed(state, guild) || self.has_server_settings_changes() {
+			if !destination.allowed(state, guild) {
 				return None;
 			}
 			self.settings.open = false;
@@ -1014,7 +1042,7 @@ impl Editor {
 			|| self.invites.busy()
 			|| self.admin.has_changes()
 	}
-	fn write_pending(&self, state: &State) -> bool {
+	pub(super) fn write_pending(&self, state: &State) -> bool {
 		state.server_admin.saving || state.server_settings.saving || self.invites.busy()
 	}
 	fn close(&mut self, state: &mut State) {
@@ -1201,10 +1229,19 @@ impl Editor {
 		let child_overlay = self.discard
 			|| self.delete
 			|| (self.page == Page::AutoMod && self.automod.overlay_open())
+			|| (matches!(
+				self.page,
+				Page::Onboarding | Page::ChannelsRoles | Page::Screening | Page::Guide
+			) && self.community.overlay_open())
 			|| self.invites.overlay_open()
 			|| self.integrations.overlay_open()
 			|| self.access.overlay_open()
-			|| (self.page == Page::Roles && self.roles.preview_open());
+			|| (self.page == Page::Roles && self.roles.overlay_open())
+			|| (matches!(self.page, Page::Members | Page::Emoji) && self.admin.overlay_open())
+			|| (matches!(self.page, Page::Moderation | Page::Bans)
+				&& self.moderation.overlay_open())
+			|| (self.page == Page::Soundboard && self.sounds.overlay_open())
+			|| (self.page == Page::Stickers && self.stickers.overlay_open());
 		let settings_bar = manages_guild
 			&& (self.dirty() || self.refresh_conflict || state.server_settings.saving);
 		let roles_bar = self.page == Page::Roles && self.roles.has_changes();

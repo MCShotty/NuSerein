@@ -56,6 +56,9 @@ impl RolesUi {
 	pub fn preview_open(&self) -> bool {
 		self.role_preview.active()
 	}
+	pub fn overlay_open(&self) -> bool {
+		self.preview_open() || self.delete.is_some() || self.switch_to.is_some()
+	}
 	pub fn overlays(&mut self, ctx: &egui::Context, state: &State) {
 		self.role_preview.show(ctx, state);
 	}

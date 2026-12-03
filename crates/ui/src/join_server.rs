@@ -174,7 +174,12 @@ impl JoinDialog {
 		}
 		self.icon_pending = false;
 		match result {
-			Ok(Some((data, image))) if data.len() <= model::server_settings::MAX_ICON_DATA_URI => {
+			Ok(Some((data, image)))
+				if model::valid_avatar_uri(&data)
+					&& !image.size.contains(&0)
+					&& image.size[0] <= 512
+					&& image.size[1] <= 512 =>
+			{
 				self.icon = Some(data);
 				self.icon_preview = Some(ctx.load_texture(
 					"create-server-icon",
@@ -1036,6 +1041,45 @@ mod tests {
 			state.generation += 1;
 			frame(&ctx, &mut dialog, &mut state, &mut commands, size, vec![]);
 			assert!(dialog.generation.is_none());
+		}
+	}
+
+	#[test]
+	fn accept_icon_bounds_uri_and_dimensions() {
+		let ctx = egui::Context::default();
+		let mut dialog = JoinDialog::default();
+		dialog.open_picker(1);
+		let valid_uri = "data:image/png;base64,AAAA";
+		for (uri, size, accepted) in [
+			("not-a-data-uri", [64, 64], false),
+			(valid_uri, [0, 64], false),
+			(valid_uri, [64, 0], false),
+			(valid_uri, [513, 64], false),
+			(valid_uri, [64, 513], false),
+			(valid_uri, [512, 512], true),
+		] {
+			dialog.icon_requested = true;
+			dialog.icon_pending = true;
+			let request = dialog.take_icon_request().unwrap();
+			let mut output = ctx.run_ui(Default::default(), |ui| {
+				dialog.accept_icon(
+					ui.ctx(),
+					request,
+					Ok(Some((
+						uri.to_owned(),
+						egui::ColorImage::filled(size, egui::Color32::WHITE),
+					))),
+				);
+			});
+			output.textures_delta.clear();
+			assert_eq!(dialog.icon.is_some(), accepted, "{uri} {size:?}");
+			assert_eq!(dialog.icon_preview.is_some(), accepted, "{uri} {size:?}");
+			assert_eq!(
+				dialog.icon_error,
+				(!accepted).then_some("join-server-icon-too-large")
+			);
+			dialog.icon = None;
+			dialog.icon_preview = None;
 		}
 	}
 }

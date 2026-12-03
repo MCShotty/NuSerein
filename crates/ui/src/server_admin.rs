@@ -50,7 +50,14 @@ impl Admin {
 		self.preparing || self.uploading
 	}
 	pub fn has_changes(&self) -> bool {
-		self.preparing || !self.uploads.is_empty() || self.dialog.is_some() || self.dialog_submitted
+		self.preparing
+			|| !self.uploads.is_empty()
+			|| self.dialog.is_some()
+			|| self.dialog_submitted
+			|| self.bulk.confirmation.is_some()
+	}
+	pub fn overlay_open(&self) -> bool {
+		self.dialog.is_some() || self.bulk.confirmation.is_some()
 	}
 	pub fn queue_files(&mut self, paths: Vec<std::path::PathBuf>) {
 		if self.preparing() {

@@ -743,10 +743,11 @@ impl HistorySafety {
 	pub fn epoch(&self) -> u64 {
 		self.epoch.load(Ordering::SeqCst)
 	}
+	pub fn failed(&self) -> bool {
+		self.failed.load(Ordering::SeqCst)
+	}
 	pub fn allows(&self, epoch: u64) -> bool {
-		!self.failed.load(Ordering::SeqCst)
-			&& !self.blocked.load(Ordering::SeqCst)
-			&& self.epoch() == epoch
+		!self.failed() && !self.blocked.load(Ordering::SeqCst) && self.epoch() == epoch
 	}
 }
 /// At most sixteen distinct account cleanups await queue space; drafts are unaffected.
@@ -1060,10 +1061,12 @@ impl Cache {
 		if is_sync_operation(&operation) && !self.history.allows(epoch) {
 			return false;
 		}
+		if matches!(operation, Operation::ObserveHistoryChange { .. }) && self.history.failed() {
+			return false;
+		}
 		if matches!(
 			operation,
 			Operation::LoadChannel { .. }
-				| Operation::ObserveHistoryChange { .. }
 				| Operation::FindMemberDisplays { .. }
 				| Operation::LoadHistoryPage { .. }
 				| Operation::SaveChannel { .. }
@@ -1506,6 +1509,9 @@ fn execute_with_disk_budget(
 	budget: Option<&Arc<local_store::cache_budget::CacheBudget>>,
 	protected: &HistoryPins,
 ) -> Outcome {
+	if history.failed() && matches!(&operation, Operation::ObserveHistoryChange { .. }) {
+		return execute(store, history, account, epoch, operation);
+	}
 	if !history.allows(epoch)
 		&& (is_sync_operation(&operation)
 			|| matches!(
@@ -1516,7 +1522,6 @@ fn execute_with_disk_budget(
 					| Operation::SaveExpressions(_)
 					| Operation::SaveStickerPackHints(_)
 					| Operation::SaveServers { .. }
-					| Operation::ObserveHistoryChange { .. }
 			)) {
 		return execute(store, history, account, epoch, operation);
 	}
@@ -1797,17 +1802,21 @@ fn execute_sync(
 				.and_then(|store| store.load_history_page(account, channel, page)),
 		},
 		Operation::ObserveHistoryChange { channel, message } => {
-			match sync_store(store, history, epoch)
-				.and_then(|store| store.observe_history_change(account, channel, message, false))
-			{
-				Ok(_) => Outcome::Saved,
-				Err(error) => {
-					history.fail();
-					Outcome::Failed {
-						error,
-						message: "Could not invalidate changed cached messages; history cache disabled until restart",
-						draft_restore: false,
-						history_cleanup: true,
+			if history.failed() {
+				Outcome::Saved
+			} else {
+				match store.as_mut().map_err(|error| *error).and_then(|store| {
+					store.observe_history_change(account, channel, message, false)
+				}) {
+					Ok(_) => Outcome::Saved,
+					Err(error) => {
+						history.fail();
+						Outcome::Failed {
+							error,
+							message: "Could not invalidate changed cached messages; history cache disabled until restart",
+							draft_restore: false,
+							history_cleanup: true,
+						}
 					}
 				}
 			}
@@ -3530,6 +3539,105 @@ mod tests {
 				..
 			}
 		));
+	}
+
+	#[test]
+	fn observe_history_change_survives_epoch_bump_without_disabling_cache() {
+		let mut store = LocalStore::open(std::path::Path::new(":memory:"));
+		let (send, commands) = mpsc::sync_channel(16);
+		let (_, receive) = mpsc::sync_channel(16);
+		let cache = Cache {
+			send,
+			receive,
+			budget: Arc::new(Budget::default()),
+			sync_budget: Arc::new(Budget {
+				limit: SYNC_QUEUE_BYTES,
+				..Budget::default()
+			}),
+			protected_history: Arc::new(Mutex::new(HistoryPins::default())),
+			history: Arc::new(HistorySafety::default()),
+		};
+		let account = Id(1);
+		let channel = Id(2);
+		let initial_revision = store
+			.as_ref()
+			.unwrap()
+			.history_revision(account, channel)
+			.unwrap();
+
+		// Queue ObserveHistoryChange at epoch 0, then immediately bump epoch via delete_messages.
+		assert!(cache.queue(
+			1,
+			account,
+			Operation::ObserveHistoryChange {
+				channel,
+				message: Id(10),
+			},
+		));
+		assert!(cache.delete_messages(1, account, channel, vec![Id(11)]));
+		assert_eq!(cache.history.epoch(), 1);
+
+		let (_, queued_account, queued_epoch, queued_op, _res1) = commands.try_recv().unwrap();
+		assert_eq!(queued_epoch, 0);
+		assert_ne!(queued_epoch, cache.history.epoch());
+		assert!(matches!(
+			execute_with_disk_budget(
+				&mut store,
+				&cache.history,
+				queued_account,
+				queued_epoch,
+				queued_op,
+				None,
+				&HistoryPins::default(),
+			),
+			Outcome::Saved
+		));
+		assert!(!cache.history.failed());
+		assert!(cache.history.allows(cache.history.epoch()));
+
+		let (_, del_account, del_epoch, del_op, _res2) = commands.try_recv().unwrap();
+		assert!(matches!(
+			execute_with_disk_budget(
+				&mut store,
+				&cache.history,
+				del_account,
+				del_epoch,
+				del_op,
+				None,
+				&HistoryPins::default(),
+			),
+			Outcome::Saved
+		));
+		assert!(!cache.history.failed());
+
+		let updated_revision = store
+			.as_ref()
+			.unwrap()
+			.history_revision(account, channel)
+			.unwrap();
+		assert!(updated_revision > initial_revision);
+
+		// Real store failure still trips history.fail().
+		let mut broken = Err(StoreError::Unavailable);
+		assert!(matches!(
+			execute_with_disk_budget(
+				&mut broken,
+				&cache.history,
+				account,
+				cache.history.epoch(),
+				Operation::ObserveHistoryChange {
+					channel,
+					message: Id(12),
+				},
+				None,
+				&HistoryPins::default(),
+			),
+			Outcome::Failed {
+				history_cleanup: true,
+				..
+			}
+		));
+		assert!(cache.history.failed());
 	}
 
 	#[test]

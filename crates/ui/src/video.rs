@@ -492,7 +492,8 @@ impl VideoUi {
 	}
 	/// Shows a frame the desktop already uploaded (and converted) on the GPU.
 	pub fn show_frame(&mut self, texture: egui::load::SizedTexture) -> bool {
-		if self.active.is_none() {
+		let size = texture.size;
+		if self.active.is_none() || size.x <= 0.0 || size.y <= 0.0 || !size.is_finite() {
 			return false;
 		}
 		self.media = None;
@@ -503,7 +504,8 @@ impl VideoUi {
 	}
 	/// Switch to the HDR-capable media renderer without retaining an obsolete SDR frame.
 	pub fn show_media(&mut self, media: MediaView) -> bool {
-		if self.active.is_none() {
+		let size = media.size;
+		if self.active.is_none() || size.x <= 0.0 || size.y <= 0.0 || !size.is_finite() {
 			return false;
 		}
 		self.texture = None;
@@ -739,18 +741,23 @@ impl VideoUi {
 			}
 		}
 		if let Some(media) = self.media.as_ref().filter(|_| active) {
-			let scale = (stage.width() / media.size.x).min(stage.height() / media.size.y);
-			media.paint(
-				ui,
-				egui::Rect::from_center_size(stage.center(), media.size * scale),
-			);
+			let size = media.size;
+			if size.x > 0.0 && size.y > 0.0 && size.is_finite() {
+				let scale = (stage.width() / size.x).min(stage.height() / size.y);
+				media.paint(
+					ui,
+					egui::Rect::from_center_size(stage.center(), size * scale),
+				);
+			}
 		} else if let Some(texture) = self.texture.filter(|_| active) {
 			let size = texture.size;
-			let scale = (stage.width() / size.x).min(stage.height() / size.y);
-			let image_rect = egui::Rect::from_center_size(stage.center(), size * scale);
-			egui::Image::new(egui::load::SizedTexture::new(texture.id, image_rect.size()))
-				.corner_radius(CORNER)
-				.paint_at(ui, image_rect);
+			if size.x > 0.0 && size.y > 0.0 && size.is_finite() {
+				let scale = (stage.width() / size.x).min(stage.height() / size.y);
+				let image_rect = egui::Rect::from_center_size(stage.center(), size * scale);
+				egui::Image::new(egui::load::SizedTexture::new(texture.id, image_rect.size()))
+					.corner_radius(CORNER)
+					.paint_at(ui, image_rect);
+			}
 		}
 		let hovered = response.hovered() || ui.rect_contains_pointer(stage);
 		let show_controls = active
@@ -2066,6 +2073,101 @@ mod tests {
 		assert!(!video.posters.contains_key(&Id(4)));
 		assert!(!video.poster_seen.contains(&Id(3)));
 		assert!(video.poster_bytes <= POSTER_BUDGET);
+	}
+
+	#[test]
+	fn show_frame_and_show_media_reject_non_positive_or_non_finite_dimensions() {
+		let ctx = egui::Context::default();
+		let channel = Id(1);
+		let mut message = test_support::message(2, channel);
+		let attachment = Attachment {
+			id: Id(3),
+			filename: "clip.mp4".into(),
+			description: None,
+			content_type: Some("video/mp4".into()),
+			size: 1024,
+			media: model::EmbedMedia {
+				url: Some("https://cdn.discordapp.com/attachments/1/3/clip.mp4".into()),
+				width: 640,
+				height: 360,
+				..Default::default()
+			},
+			spoiler: false,
+			duration_ms: None,
+			waveform: Vec::new(),
+		};
+		message.attachments = vec![attachment.clone()];
+		let mut video = VideoUi::default();
+		video.active = Some((channel, message.id, attachment.clone()));
+		video.state = VideoState::Playing;
+		let handle = ctx.load_texture(
+			"valid-frame",
+			egui::ColorImage::filled([2, 2], egui::Color32::WHITE),
+			egui::TextureOptions::LINEAR,
+		);
+		assert!(video.show_frame(egui::load::SizedTexture::new(
+			handle.id(),
+			egui::vec2(64.0, 36.0)
+		)));
+		for bad in [
+			egui::Vec2::ZERO,
+			egui::vec2(0.0, 10.0),
+			egui::vec2(10.0, 0.0),
+			egui::vec2(-4.0, 10.0),
+			egui::vec2(10.0, -4.0),
+			egui::vec2(f32::NAN, 10.0),
+			egui::vec2(10.0, f32::INFINITY),
+			egui::vec2(f32::NEG_INFINITY, 10.0),
+		] {
+			assert!(!video.show_frame(egui::load::SizedTexture::new(handle.id(), bad)));
+			assert_eq!(video.texture.unwrap().size, egui::vec2(64.0, 36.0));
+			assert!(!video.show_media(MediaView {
+				size: bad,
+				resource: std::sync::Arc::new(()),
+				failure: Default::default(),
+				callback: std::sync::Arc::new(|rect| egui::PaintCallback {
+					rect,
+					callback: std::sync::Arc::new(()),
+				}),
+			}));
+			assert!(video.media.is_none());
+		}
+		// Direct field mutation with a zero-size MediaView must also skip division in show_player.
+		let invoked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+		let flag = invoked.clone();
+		video.media = Some(MediaView {
+			size: egui::Vec2::ZERO,
+			resource: std::sync::Arc::new(()),
+			failure: Default::default(),
+			callback: std::sync::Arc::new(move |rect| {
+				flag.store(true, std::sync::atomic::Ordering::Relaxed);
+				egui::PaintCallback {
+					rect,
+					callback: std::sync::Arc::new(()),
+				}
+			}),
+		});
+		ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					egui::vec2(400.0, 300.0),
+				)),
+				..Default::default()
+			},
+			|ui| {
+				video.show(
+					ui,
+					&message,
+					&attachment,
+					&mut crate::DownloadUi::default(),
+					&mut None,
+					true,
+				);
+			},
+		)
+		.drop_without_applying_deltas();
+		assert!(!invoked.load(std::sync::atomic::Ordering::Relaxed));
 	}
 }
 

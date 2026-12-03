@@ -1,14 +1,14 @@
 """Generate reviewed wiki pages from an immutable, pushed Serein source commit."""
 import argparse
+import os
 import posixpath
 import re
 import subprocess
 from pathlib import Path
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 REPOSITORY = Path(__file__).resolve().parents[4]
-GITHUB = "https://github.com/ViceVerse-cz/Serein"
-WIKI_ORIGINS = {GITHUB + ".wiki.git", "git@github.com:ViceVerse-cz/Serein.wiki.git"}
+DEFAULT_REPOSITORY = "MCShotty/NuSerein"
 SOURCES = (
     "examples/extensions/README.md", "docs/extensions.md", "docs/theme-api.md",
     "docs/extension-sdk-reference.md", "docs/extension-sdk-actions.md",
@@ -43,6 +43,67 @@ def git(directory, *arguments):
         capture_output=True, text=True, encoding="utf-8", check=True,
     )
     return result.stdout.strip()
+
+
+def _valid_repo_slug(slug):
+    parts = slug.split("/")
+    return (
+        len(parts) == 2
+        and all(re.fullmatch(r"[A-Za-z0-9_.-]+", part) and part not in {".", ".."} for part in parts)
+    )
+
+
+def _slug_from_remote(remote):
+    remote = remote.strip()
+    ssh_match = re.fullmatch(r"git@github\.com:([^/\s]+/[^/\s]+?)(?:\.wiki)?(?:\.git)?/?", remote)
+    if ssh_match and _valid_repo_slug(ssh_match[1]):
+        return ssh_match[1]
+    parsed = urlsplit(remote)
+    if parsed.hostname and parsed.hostname.lower() == "github.com":
+        cleaned = re.sub(r"(?:\.wiki)?(?:\.git)?$", "", parsed.path.strip("/"))
+        if _valid_repo_slug(cleaned):
+            return cleaned
+    return None
+
+
+def resolve_repository_slug(directory=REPOSITORY):
+    override = os.environ.get("GITHUB_REPOSITORY", "").strip()
+    if override:
+        if not _valid_repo_slug(override):
+            raise ValueError(f"invalid GITHUB_REPOSITORY: {override}")
+        return override
+    try:
+        origin = git(directory, "remote", "get-url", "origin")
+    except (OSError, subprocess.CalledProcessError):
+        origin = ""
+    return _slug_from_remote(origin) or DEFAULT_REPOSITORY
+
+
+def wiki_origins(slug):
+    repo_url = f"https://github.com/{slug}"
+    return {
+        f"{repo_url}.wiki.git",
+        f"{repo_url}.wiki",
+        f"git@github.com:{slug}.wiki.git",
+        f"git@github.com:{slug}.wiki",
+        f"ssh://git@github.com/{slug}.wiki.git",
+        f"ssh://git@github.com/{slug}.wiki",
+    }
+
+
+def _strip_remote_credentials(remote):
+    parsed = urlsplit(remote.strip())
+    if parsed.scheme in {"http", "https"} and parsed.hostname:
+        netloc = parsed.hostname + (f":{parsed.port}" if parsed.port else "")
+        return urlunsplit((parsed.scheme, netloc, parsed.path.rstrip("/"), "", ""))
+    return remote.strip().rstrip("/")
+
+
+REPO_SLUG = resolve_repository_slug()
+REPO_URL = f"https://github.com/{REPO_SLUG}"
+GITHUB = REPO_URL
+EXPECTED_WIKI_URL = f"{REPO_URL}.wiki.git"
+WIKI_ORIGINS = wiki_origins(REPO_SLUG)
 
 
 def prose_lines(text):
@@ -100,8 +161,9 @@ def section(text, heading, level=2):
     return text[start:end].strip()
 
 
-def repository_links(text, source, revision, tracked, guides=None):
+def repository_links(text, source, revision, tracked, guides=None, repo_url=None):
     guides = GUIDES if guides is None else guides
+    base_url = REPO_URL if repo_url is None else repo_url.rstrip("/")
 
     def rewrite(match):
         target = match[2]
@@ -124,7 +186,7 @@ def repository_links(text, source, revision, tracked, guides=None):
             # Dynamic entries carry the final page-local anchor after extraction.
             destination = page if "#" in page or not url.fragment else page + "#" + url.fragment
             return match[1] + destination + match[3]
-        return match[1] + f"{GITHUB}/{kind}/{revision}/{quote(path)}{suffix}" + match[3]
+        return match[1] + f"{base_url}/{kind}/{revision}/{quote(path)}{suffix}" + match[3]
 
     output = []
     at = 0
@@ -182,8 +244,9 @@ def validate_links(generated):
                     raise ValueError(f"broken wiki link: {name} -> {match[1]}")
 
 
-def build_pages(sources, revision, status, tracked):
-    notice = f"> **{status}**\n> Source: [Serein `{revision[:12]}`]({GITHUB}/tree/{revision}).\n\n"
+def build_pages(sources, revision, status, tracked, repo_url=None):
+    base_url = REPO_URL if repo_url is None else repo_url.rstrip("/")
+    notice = f"> **{status}**\n> Source: [Serein `{revision[:12]}`]({base_url}/tree/{revision}).\n\n"
     generated = {}
     guides = {source: {} for source in sources}
     pieces = {}
@@ -261,23 +324,23 @@ def build_pages(sources, revision, status, tracked):
     # Rewrite each extracted fragment with its original source context, including # links.
     for page, chunks in pieces.items():
         for source, chunk in chunks:
-            generated[page + ".md"] = generated[page + ".md"].replace(chunk, repository_links(chunk, source, revision, tracked, guides), 1)
+            generated[page + ".md"] = generated[page + ".md"].replace(chunk, repository_links(chunk, source, revision, tracked, guides, repo_url=base_url), 1)
     start = "- [SDK overview](SDK-Overview)\n- [First plugin](Creating-a-Plugin)\n- [Create a theme](Creating-a-Theme)\n"
     resources = "".join(f"- [{title}]({page})\n" for page, (title, _, _) in RESOURCE_SECTIONS.items())
     reference = "- [App data index](SDK-App-Data)\n- [Inputs and events](SDK-Inputs-and-Events)\n- [Outputs and actions](SDK-Outputs-and-Actions)\n- [Panels and storage](SDK-Panels-and-Storage)\n- [Capabilities, ABI and limits](API-and-Security-Reference)\n"
     help_links = "- [Troubleshooting](SDK-Troubleshooting)\n- [Test and package](Testing-and-Packaging)\n- [Publish to the catalog](Publishing-to-the-Community-Catalog)\n"
-    generated["Home.md"] = "# Serein extension SDK\n\nBuild local Wasm plugins and native themes. Start with a working example, then find the resource or action you need.\n\n## Start\n\n" + start + "\n## Choose a task\n\n| Task | Read |\n| --- | --- |\n| Understand how plugins run | [SDK overview](SDK-Overview) |\n| Identify users and relationships | [Users and relationships](SDK-Users-and-Relationships) |\n| Inspect servers, channels or forum threads | [Channels and guilds](SDK-Channels-and-Guilds) |\n| Read loaded messages, attachments, pins or typing | [Messages](SDK-Messages) |\n| Inspect members, roles or presence | [Members and roles](SDK-Members-and-Roles) |\n| Read current call or unread state | [Voice and read state](SDK-Voice-and-Read-State) |\n| Read or propose local preferences | [Settings](SDK-Settings) |\n| Navigate, copy text or propose an action | [Outputs and actions](SDK-Outputs-and-Actions) |\n| Build forms and save plugin state | [Panels and storage](SDK-Panels-and-Storage) |\n| Diagnose an error | [Troubleshooting](SDK-Troubleshooting) |\n\n## Reference\n\n" + reference + "\n## Help\n\n" + help_links + f"\n[SDK examples and source]({GITHUB}/tree/{revision}/examples/extensions)\n\nPlugins cannot directly call Discord, access credentials, open files or use the network. Typed app actions, including messages and calls, require separate capabilities and explicit Apply confirmation.\n"
-    generated["_Sidebar.md"] = "- [Home](Home)\n\n## Start\n\n" + start + "\n## Resources\n\n" + resources + "\n## Reference\n\n" + reference + "\n## Help\n\n" + help_links + f"\n[Serein source]({GITHUB}/tree/{revision})\n"
+    generated["Home.md"] = "# Serein extension SDK\n\nBuild local Wasm plugins and native themes. Start with a working example, then find the resource or action you need.\n\n## Start\n\n" + start + "\n## Choose a task\n\n| Task | Read |\n| --- | --- |\n| Understand how plugins run | [SDK overview](SDK-Overview) |\n| Identify users and relationships | [Users and relationships](SDK-Users-and-Relationships) |\n| Inspect servers, channels or forum threads | [Channels and guilds](SDK-Channels-and-Guilds) |\n| Read loaded messages, attachments, pins or typing | [Messages](SDK-Messages) |\n| Inspect members, roles or presence | [Members and roles](SDK-Members-and-Roles) |\n| Read current call or unread state | [Voice and read state](SDK-Voice-and-Read-State) |\n| Read or propose local preferences | [Settings](SDK-Settings) |\n| Navigate, copy text or propose an action | [Outputs and actions](SDK-Outputs-and-Actions) |\n| Build forms and save plugin state | [Panels and storage](SDK-Panels-and-Storage) |\n| Diagnose an error | [Troubleshooting](SDK-Troubleshooting) |\n\n## Reference\n\n" + reference + "\n## Help\n\n" + help_links + f"\n[SDK examples and source]({base_url}/tree/{revision}/examples/extensions)\n\nPlugins cannot directly call Discord, access credentials, open files or use the network. Typed app actions, including messages and calls, require separate capabilities and explicit Apply confirmation.\n"
+    generated["_Sidebar.md"] = "- [Home](Home)\n\n## Start\n\n" + start + "\n## Resources\n\n" + resources + "\n## Reference\n\n" + reference + "\n## Help\n\n" + help_links + f"\n[Serein source]({base_url}/tree/{revision})\n"
     generated = {name: (notice + (text if name == "SDK-App-Data.md" else with_contents(text)) if name != "_Sidebar.md" else text) for name, text in generated.items()}
     generated = {name: text.rstrip() + "\n" for name, text in generated.items()}
     validate_links(generated)
     return generated
 
 
-def pages(revision, status):
+def pages(revision, status, repo_url=None):
     tracked = set(git(REPOSITORY, "ls-tree", "-r", "--name-only", revision).splitlines())
     sources = {source: git(REPOSITORY, "show", f"{revision}:{source}") for source in SOURCES}
-    return build_pages(sources, revision, status, tracked)
+    return build_pages(sources, revision, status, tracked, repo_url=repo_url)
 
 
 def main():
@@ -288,6 +351,9 @@ def main():
     parser.add_argument("--check", action="store_true", help="compare generated pages without writing")
     args = parser.parse_args()
     try:
+        repo_slug = resolve_repository_slug()
+        repo_url = f"https://github.com/{repo_slug}"
+        expected_wiki_url = f"{repo_url}.wiki.git"
         if not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", args.source_ref):
             raise ValueError("--source-ref must be a full immutable commit ID")
         revision = git(REPOSITORY, "rev-parse", "--verify", args.source_ref + "^{commit}")
@@ -298,11 +364,11 @@ def main():
         directory = args.wiki_dir.resolve(strict=True)
         if Path(git(directory, "rev-parse", "--show-toplevel")).resolve() != directory:
             raise ValueError("--wiki-dir must name the wiki checkout root")
-        if git(directory, "remote", "get-url", "origin") not in WIKI_ORIGINS:
-            raise ValueError("wiki origin must be the existing ViceVerse-cz/Serein.wiki.git remote")
+        if _strip_remote_credentials(git(directory, "remote", "get-url", "origin")) not in wiki_origins(repo_slug):
+            raise ValueError(f"wiki origin must be the existing {expected_wiki_url} remote")
         if not args.status.strip() or len(args.status) > 256 or any(ord(c) < 32 for c in args.status):
             raise ValueError("--status must be one nonempty line, at most 256 characters")
-        generated = pages(revision, args.status)
+        generated = pages(revision, args.status, repo_url=repo_url)
         changed = []
         for name, content in generated.items():
             path = directory / name

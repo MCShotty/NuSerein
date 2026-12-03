@@ -725,8 +725,11 @@ pub fn poll_result(ui: &mut egui::Ui, message: &Message, can_open: bool) -> bool
 									egui::Vec2::splat(18.0),
 									egui::Sense::hover(),
 								);
-								ui.painter()
-									.circle_filled(rect.center(), 9.0, colors.positive);
+								ui.painter().circle_filled(
+									rect.center(),
+									9.0,
+									colors.positive_fill(),
+								);
 								crate::icons::paint(
 									ui.painter(),
 									crate::icons::Icon::Check,
@@ -1479,6 +1482,7 @@ mod tests {
 				..Default::default()
 			});
 			let ctx = egui::Context::default();
+			let mut badge_fill = None;
 			let output = ctx.run_ui(
 				egui::RawInput {
 					screen_rect: Some(egui::Rect::from_min_size(
@@ -1488,6 +1492,7 @@ mod tests {
 					..Default::default()
 				},
 				|ui| {
+					badge_fill = Some(crate::design::palette(ui).positive_fill());
 					assert!(!poll_result(ui, &message, false));
 				},
 			);
@@ -1497,6 +1502,12 @@ mod tests {
 				}),
 				"expected {expected} for {votes}/{total}"
 			);
+			assert!(output.shapes.iter().any(|shape| {
+				matches!(
+					&shape.shape,
+					egui::Shape::Circle(circle) if Some(circle.fill) == badge_fill
+				)
+			}));
 			output.drop_without_applying_deltas();
 		}
 	}

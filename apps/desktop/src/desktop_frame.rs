@@ -1462,8 +1462,13 @@ impl Desktop {
 		self.sync_own_presence(&ctx);
 		self.sync_game_activity(&ctx);
 		let offline = self.fixture_only || self.state.demo;
-		self.game_mentions
-			.sync(&mut self.state, &self.runtime, &ctx, offline);
+		self.game_mentions.sync(
+			&mut self.state,
+			&self.runtime,
+			&ctx,
+			self.api_proxy.subscribe(),
+			offline,
+		);
 		self.startup.sync(
 			&ctx,
 			&self.runtime,

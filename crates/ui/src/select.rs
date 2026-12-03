@@ -266,6 +266,8 @@ impl Surface {
 	}
 }
 
+const MAX_CACHED_COPY_BYTES: usize = 64 * 1024;
+
 #[derive(Default)]
 struct Pointer {
 	menu: bool,
@@ -371,23 +373,27 @@ impl egui::Plugin for Pointer {
 	}
 
 	fn output_hook(&mut self, ctx: &egui::Context, output: &mut FullOutput) {
-		if let Some(text) = output
-			.platform_output
-			.commands
-			.iter()
-			.find_map(|command| match command {
-				egui::OutputCommand::CopyText(text) => Some(text.clone()),
-				_ => None,
-			}) {
-			self.cached = text;
-			if self.silent {
+		if self.silent {
+			if let Some(text) =
 				output
 					.platform_output
 					.commands
-					.retain(|command| !matches!(command, egui::OutputCommand::CopyText(_)));
+					.iter()
+					.find_map(|command| match command {
+						egui::OutputCommand::CopyText(text) => Some(text.as_str()),
+						_ => None,
+					}) {
+				let end = text.floor_char_boundary(MAX_CACHED_COPY_BYTES);
+				self.cached.clear();
+				self.cached.push_str(&text[..end]);
+				self.cached.shrink_to_fit();
 			}
+			output
+				.platform_output
+				.commands
+				.retain(|command| !matches!(command, egui::OutputCommand::CopyText(_)));
+			self.silent = false;
 		}
-		self.silent = false;
 		if output.platform_output.cursor_icon == CursorIcon::Text && !hovering_edit(ctx) {
 			output.platform_output.cursor_icon = CursorIcon::Default;
 		}
@@ -413,6 +419,9 @@ pub fn has_selection(ctx: &egui::Context) -> bool {
 /// Drop a label range, e.g. the word a row double-click selected beside its text.
 pub fn clear(ctx: &egui::Context) {
 	ctx.plugin::<LabelSelectionState>().lock().clear_selection();
+	if let Some(plugin) = ctx.plugin_opt::<Pointer>() {
+		plugin.lock().cached = String::new();
+	}
 }
 
 pub fn open_menu(ctx: &egui::Context) -> bool {
@@ -424,7 +433,7 @@ pub fn open_menu(ctx: &egui::Context) -> bool {
 pub fn request_copy(ctx: &egui::Context) {
 	let text = ctx
 		.plugin_opt::<Pointer>()
-		.map(|plugin| plugin.lock().cached.clone())
+		.map(|plugin| std::mem::take(&mut plugin.lock().cached))
 		.unwrap_or_default();
 	if !text.is_empty() {
 		ctx.copy_text(text);
@@ -850,5 +859,83 @@ mod tests {
 			drag(Pos2::new(120.0, 22.0), Pos2::new(60.0, 7.0)),
 			"o charlie delta echo foxtrot golf hotel https://exa"
 		);
+	}
+
+	#[test]
+	fn pointer_cache_only_captures_silent_copies_bounds_bytes_and_clears() {
+		let ctx = egui::Context::default();
+		install(&ctx);
+		let copied_in = |output: FullOutput| -> Vec<String> {
+			let items = output
+				.platform_output
+				.commands
+				.iter()
+				.filter_map(|command| match command {
+					egui::OutputCommand::CopyText(text) => Some(text.clone()),
+					_ => None,
+				})
+				.collect();
+			output.drop_without_applying_deltas();
+			items
+		};
+
+		// Ordinary CopyText commands must pass through without being retained in Pointer::cached.
+		let emitted = copied_in(ctx.run_ui(RawInput::default(), |ui| {
+			ui.ctx().copy_text("synthetic-sensitive-code".into());
+		}));
+		assert_eq!(emitted, ["synthetic-sensitive-code"]);
+		{
+			let pointer = ctx.plugin_opt::<Pointer>().unwrap();
+			let guard = pointer.lock();
+			assert!(guard.cached.is_empty());
+			assert_eq!(guard.cached.capacity(), 0);
+		}
+
+		// Silent selection capture bounds multibyte UTF-8 at <= 64 KiB and suppresses immediate output.
+		let mut oversized = "a".repeat(MAX_CACHED_COPY_BYTES - 1);
+		oversized.push_str(&"🦀".repeat(4_096));
+		ctx.plugin_opt::<Pointer>().unwrap().lock().silent = true;
+		let suppressed = copied_in(ctx.run_ui(RawInput::default(), |ui| {
+			ui.ctx().copy_text(oversized.clone());
+		}));
+		assert!(suppressed.is_empty());
+		{
+			let pointer = ctx.plugin_opt::<Pointer>().unwrap();
+			let guard = pointer.lock();
+			assert_eq!(guard.cached.len(), MAX_CACHED_COPY_BYTES - 1);
+			assert!(guard.cached.capacity() <= MAX_CACHED_COPY_BYTES);
+		}
+
+		// request_copy dispatches once and releases cached memory.
+		let dispatched = copied_in(ctx.run_ui(RawInput::default(), |ui| {
+			request_copy(ui.ctx());
+		}));
+		assert_eq!(dispatched.len(), 1);
+		assert_eq!(dispatched[0].len(), MAX_CACHED_COPY_BYTES - 1);
+		{
+			let pointer = ctx.plugin_opt::<Pointer>().unwrap();
+			let guard = pointer.lock();
+			assert!(guard.cached.is_empty());
+			assert_eq!(guard.cached.capacity(), 0);
+		}
+		let second = copied_in(ctx.run_ui(RawInput::default(), |ui| {
+			request_copy(ui.ctx());
+		}));
+		assert!(second.is_empty());
+
+		// select::clear drops any retained cached selection text across session/row resets.
+		ctx.plugin_opt::<Pointer>().unwrap().lock().silent = true;
+		let _ = copied_in(ctx.run_ui(RawInput::default(), |ui| {
+			ui.ctx().copy_text("retained-selection".into());
+		}));
+		assert_eq!(
+			ctx.plugin_opt::<Pointer>().unwrap().lock().cached,
+			"retained-selection"
+		);
+		clear(&ctx);
+		let pointer = ctx.plugin_opt::<Pointer>().unwrap();
+		let guard = pointer.lock();
+		assert!(guard.cached.is_empty());
+		assert_eq!(guard.cached.capacity(), 0);
 	}
 }

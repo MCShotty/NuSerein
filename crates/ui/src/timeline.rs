@@ -593,97 +593,201 @@ fn thread_card(
 		response.on_hover_text(tip)
 	}
 }
-/// The message a thread hangs off, shown above its replies like Discord's thread view.
-fn starter_row(
-	ui: &mut egui::Ui,
-	message: &Message,
-	state: &State,
-	avatars: &mut crate::avatars::Avatars,
-	width: f32,
-) {
-	let colors = crate::design::palette(ui);
-	egui::Frame::NONE
-		.inner_margin(egui::Margin {
-			left: 16,
-			right: 16,
-			top: group_gap(false),
-			bottom: 6,
-		})
-		.show(ui, |ui| {
-			ui.set_min_width((width - 32.0).max(1.0));
-			ui.spacing_mut().item_spacing = egui::vec2(16.0, 4.0);
-			ui.horizontal_top(|ui| {
-				avatars.show_plain(ui, &message.author, 40.0, state.demo);
-				ui.vertical(|ui| {
-					ui.set_width(ui.available_width());
-					ui.allocate_ui_with_layout(
-						egui::vec2(ui.available_width(), 22.0),
-						egui::Layout::left_to_right(egui::Align::Center),
-						|ui| {
-							ui.spacing_mut().item_spacing.x = 8.0;
-							crate::account_badge::name(
-								ui,
-								&message.author,
-								state.message_author_name(message),
-								15.5,
-								(
-									colors.text_strong,
-									state.message_author_colors(message),
-									colors.chat,
-								),
-								egui::Sense::hover(),
-								0.0,
-							);
-							let time = timestamp(message.id);
-							ui.label(
-								RichText::new(crate::local_time::header(time))
-									.size(12.0)
-									.color(colors.muted),
-							)
-							.on_hover_text_with(|| crate::local_time::full(time));
-						},
+impl TimelineView {
+	/// The message a thread hangs off, shown above its replies like Discord's thread view.
+	fn starter_row(
+		&mut self,
+		ui: &mut egui::Ui,
+		message: &Message,
+		state: &State,
+		avatars: &mut crate::avatars::Avatars,
+		profile: &mut crate::profiles::ProfileSession,
+		width: f32,
+	) {
+		let colors = crate::design::palette(ui);
+		let author_colors = state.message_author_colors(message);
+		let name_color = author_colors.map_or(colors.text_strong, |role| {
+			crate::design::role_name_color(role.primary, colors.chat, colors.text_strong)
+		});
+		let system = message.system_message();
+		let mut surface = crate::select::Surface::new(ui, ("starter-body", message.id));
+		egui::Frame::NONE
+			.inner_margin(egui::Margin {
+				left: 16,
+				right: 16,
+				top: group_gap(false),
+				bottom: 6,
+			})
+			.show(ui, |ui| {
+				ui.set_min_width((width - 32.0).max(1.0));
+				ui.spacing_mut().item_spacing = egui::vec2(16.0, 4.0);
+				ui.horizontal_top(|ui| {
+					let avatar = avatars
+						.show(ui, &message.author, 40.0, state.demo)
+						.on_hover_cursor(egui::CursorIcon::PointingHand);
+					let avatar_hot = avatar.hovered();
+					crate::user_menu::show(
+						&avatar,
+						state,
+						&message.author,
+						profile,
+						&mut self.user_action,
 					);
-					ui.add(
-						egui::Label::new(
-							RichText::new(crate::i18n::message_text(message)).color(colors.text),
-						)
-						.wrap()
-						.selectable(false),
+					profile.person_click(ui, &avatar, None, &message.author);
+					surface.keep(&avatar);
+					ui.vertical(|ui| {
+						ui.set_width(ui.available_width());
+						if system.is_none() {
+							ui.allocate_ui_with_layout(
+								egui::vec2(ui.available_width(), 22.0),
+								egui::Layout::left_to_right(egui::Align::Center),
+								|ui| {
+									ui.spacing_mut().item_spacing.x = 8.0;
+									let author = crate::account_badge::name(
+										ui,
+										&message.author,
+										state.message_author_name(message),
+										15.5,
+										(colors.text_strong, author_colors, colors.chat),
+										egui::Sense::click(),
+										0.0,
+									)
+									.on_hover_cursor(egui::CursorIcon::PointingHand);
+									if avatar_hot || author.hovered() {
+										ui.painter().hline(
+											author.rect.x_range(),
+											author.rect.bottom() - 1.0,
+											egui::Stroke::new(1.0, name_color),
+										);
+									}
+									crate::user_menu::show(
+										&author,
+										state,
+										&message.author,
+										profile,
+										&mut self.user_action,
+									);
+									profile.person_click(ui, &author, None, &message.author);
+									surface.keep(&author);
+									let time = timestamp(message.id);
+									let time = ui
+										.label(
+											RichText::new(crate::local_time::header(time))
+												.size(12.0)
+												.color(colors.muted),
+										)
+										.on_hover_text_with(|| crate::local_time::full(time));
+									surface.exclude(time.rect);
+								},
+							);
+						}
+						if let Some(system) = &system {
+							show_system(
+								ui,
+								system,
+								timestamp(message.id),
+								state,
+								profile,
+								&mut self.user_action,
+								&mut surface,
+								None,
+								(&mut self.channel_reference, &mut self.threads_request),
+							);
+						}
+						let formatted = self.formatted.get(message.id, &message.content);
+						let reveal = self
+							.revealed
+							.get(&message.id)
+							.filter(|reveal| reveal.matches(message));
+						let before =
+							reveal.map_or((0, false), |reveal| (reveal.text, reveal.media));
+						let mut text = if formatted.spoilers { before.0 } else { 0 };
+						queue_missing_channel_reference(
+							&mut self.channel_reference_load,
+							formatted,
+							state,
+							text,
+						);
+						let content_shown = system.as_ref().is_some_and(|s| s.content_shown);
+						if !content_shown && !message.content.is_empty() {
+							let jumbo = formatted.jumbo();
+							ui.scope(|ui| {
+								if jumbo {
+									crate::design::jumbo_emoji(ui);
+								}
+								let source = crate::mentions::MentionSource {
+									state,
+									channel: message.channel,
+								};
+								formatted.show_references(
+									ui,
+									&mut self.opening,
+									&message.mentions,
+									Some(&source),
+									profile,
+									(
+										&state.channels,
+										&mut self.channel_reference,
+										&state.guilds,
+										crate::mentions::known_roles(state, message.channel),
+									),
+									(avatars, state.demo, &mut text),
+									&mut surface,
+									crate::design::MessageCardSurface::Conversation,
+								);
+							});
+						}
+						if before.0 != text {
+							if text == 0 && !before.1 {
+								self.revealed.remove(&message.id);
+							} else {
+								self.revealed
+									.insert(message.id, Revealed::new(message, text, before.1));
+							}
+							self.heights.remove(&message.id);
+							ui.ctx().request_repaint();
+						}
+					});
+				});
+				ui.add_space(10.0);
+				let rule_top = ui.cursor().top();
+				// A labelled rule separates the starter from the replies that followed it.
+				ui.horizontal(|ui| {
+					ui.spacing_mut().item_spacing.x = 8.0;
+					let (line, _) = ui.allocate_exact_size(
+						egui::vec2((ui.available_width() - 220.0).max(24.0), 1.0),
+						egui::Sense::hover(),
+					);
+					ui.painter().hline(
+						line.x_range(),
+						line.center().y,
+						egui::Stroke::new(1.0, colors.border),
+					);
+					crate::icons::inline(ui, crate::icons::Icon::Thread, 14.0, colors.muted);
+					ui.label(
+						RichText::new(crate::i18n::translate(
+							"timeline-starter-row-thread-started-from-this-message",
+						))
+						.size(12.0)
+						.color(colors.muted),
+					);
+					let (line, _) = ui.allocate_exact_size(
+						egui::vec2(ui.available_width(), 1.0),
+						egui::Sense::hover(),
+					);
+					ui.painter().hline(
+						line.x_range(),
+						line.center().y,
+						egui::Stroke::new(1.0, colors.border),
 					);
 				});
+				surface.exclude(egui::Rect::from_min_max(
+					egui::pos2(ui.max_rect().left(), rule_top),
+					egui::pos2(ui.max_rect().right(), ui.min_rect().bottom()),
+				));
 			});
-			ui.add_space(10.0);
-			// A labelled rule separates the starter from the replies that followed it.
-			ui.horizontal(|ui| {
-				ui.spacing_mut().item_spacing.x = 8.0;
-				let (line, _) = ui.allocate_exact_size(
-					egui::vec2((ui.available_width() - 220.0).max(24.0), 1.0),
-					egui::Sense::hover(),
-				);
-				ui.painter().hline(
-					line.x_range(),
-					line.center().y,
-					egui::Stroke::new(1.0, colors.border),
-				);
-				crate::icons::inline(ui, crate::icons::Icon::Thread, 14.0, colors.muted);
-				ui.label(
-					RichText::new(crate::i18n::translate(
-						"timeline-starter-row-thread-started-from-this-message",
-					))
-					.size(12.0)
-					.color(colors.muted),
-				);
-				let (line, _) = ui.allocate_exact_size(
-					egui::vec2(ui.available_width(), 1.0),
-					egui::Sense::hover(),
-				);
-				ui.painter().hline(
-					line.x_range(),
-					line.center().y,
-					egui::Stroke::new(1.0, colors.border),
-				);
-			});
-		});
+		surface.finish(ui);
+	}
 }
 /// Row id of the direct-message introduction; no message uses snowflake 0.
 const INTRO: Id = Id(0);
@@ -2726,12 +2830,14 @@ impl TimelineView {
 			self.suppressed_deleted_highlight
 				.retain(|id| row_ids.binary_search(id).is_ok());
 			self.formatted
-				.retain(|id| display_message(state, id).is_some());
+				.retain(|id| display_message(state, id).is_some() || starter_id == Some(id));
 			self.toolbar = self
 				.toolbar
 				.filter(|(id, _)| display_message(state, *id).is_some());
 			self.revealed.retain(|id, content| {
-				display_message(state, *id).is_some_and(|m| content.matches(m))
+				display_message(state, *id)
+					.or_else(|| starter.filter(|m| m.id == *id))
+					.is_some_and(|m| content.matches(m))
 			});
 			let mut previous = None;
 			let mut lead_basis = 0.0;
@@ -3335,7 +3441,7 @@ impl TimelineView {
 								self.heights.remove(&id);
 								return;
 							}
-							starter_row(ui, starter, state, avatars, width);
+							self.starter_row(ui, starter, state, avatars, profile, width);
 						})
 						.response;
 					measurements.push((
@@ -6594,6 +6700,181 @@ mod tests {
 				"missing {label}: {painted:?}"
 			);
 		}
+	}
+	#[test]
+	fn thread_starter_masks_spoilers_until_revealed_and_wires_references_and_author_profile() {
+		fn texts(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
+			match shape {
+				egui::Shape::Text(t) => {
+					out.push((t.galley.job.text.clone(), t.pos + t.galley.size() / 2.0))
+				}
+				egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| texts(s, out)),
+				_ => {}
+			}
+		}
+		let ctx = egui::Context::default();
+		crate::design::apply(&ctx);
+		ctx.enable_accesskit();
+		let mut state = test_support::chat_demo_state();
+		state
+			.permissions
+			.replace(test_support::permission_snapshot(&state))
+			.unwrap();
+		let (thread, parent) = state
+			.channels
+			.iter()
+			.find(|c| {
+				matches!(c.kind, 10..=12)
+					&& c.parent_id
+						.and_then(|id| state.channel(id))
+						.is_some_and(|p| matches!(p.kind, 0 | 5))
+			})
+			.map(|c| (c.id, c.parent_id.unwrap()))
+			.expect("fixture thread under a text channel");
+		let parent_name = state.channel(parent).unwrap().name.clone();
+		state.select(thread);
+		state
+			.timeline
+			.insert(test_support::message(thread.0 + 10, thread), false, false)
+			.unwrap();
+		state.history_pending = false;
+		state.freshness = model::Freshness::Fresh;
+		state.older_exhausted = true;
+		let Some(client_core::Command::ThreadStarter { request, .. }) =
+			state.request_thread_starter()
+		else {
+			panic!("thread requests its starter");
+		};
+		let mut mentioned = test_support::message(1, parent).author;
+		mentioned.id = Id(8888);
+		mentioned.name = "StarterPeer".into();
+		let mut starter = test_support::message(thread.0, parent);
+		starter.author.id = Id(7777);
+		starter.author.name = "StarterOwner".into();
+		starter.mentions = vec![mentioned.clone()];
+		starter.content = format!("**Bold** <@{}> <#{parent}> ||secret||", mentioned.id);
+		state.apply(client_core::Envelope {
+			generation: state.generation,
+			event: client_core::Event::ThreadStarter {
+				thread,
+				request,
+				result: Ok(starter),
+			},
+		});
+		let mut view = TimelineView::default();
+		let mut avatars = crate::avatars::Avatars::default();
+		let mut profile = crate::profiles::ProfileSession::default();
+		let reveal_label = crate::i18n::translate("markdown-show-run-reveal-spoiler");
+		let mut run = |events: Vec<egui::Event>,
+		               state: &mut State,
+		               view: &mut TimelineView,
+		               profile: &mut crate::profiles::ProfileSession| {
+			let mut painted = Vec::new();
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(900.0, 1400.0),
+					)),
+					events,
+					..Default::default()
+				},
+				|ui| {
+					view.show(
+						ui,
+						state,
+						&mut None,
+						&mut None,
+						(&mut avatars, profile),
+						None,
+					);
+				},
+			);
+			for shape in &output.shapes {
+				texts(&shape.shape, &mut painted);
+			}
+			let spoiler_center = output
+				.platform_output
+				.accesskit_update
+				.as_ref()
+				.and_then(|u| {
+					u.nodes.iter().find_map(|(_, node)| {
+						(node.label() == Some(reveal_label.as_str()))
+							.then(|| node.bounds())
+							.flatten()
+					})
+				})
+				.map(|b| egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32));
+			output.drop_without_applying_deltas();
+			(painted, spoiler_center)
+		};
+		let mut painted = Vec::new();
+		let mut spoiler_pos = None;
+		for _ in 0..4 {
+			let (p, s) = run(vec![], &mut state, &mut view, &mut profile);
+			painted = p;
+			spoiler_pos = s;
+		}
+		assert!(
+			!painted.iter().any(|(t, _)| t.contains("secret")),
+			"unrevealed thread starter spoiler must stay concealed: {painted:?}"
+		);
+		assert!(
+			!painted
+				.iter()
+				.any(|(t, _)| t.contains("||") || t.contains("<@")),
+			"starter Markdown and mentions must be parsed: {painted:?}"
+		);
+		assert!(painted.iter().any(|(t, _)| t.contains("@StarterPeer")));
+		assert!(painted.iter().any(|(t, _)| t.contains(&parent_name)));
+
+		// Reveal the concealed spoiler and verify it stays revealed across frames.
+		let target = spoiler_pos.expect("concealed spoiler pill has accessible bounds");
+		for pressed in [true, false] {
+			run(
+				vec![
+					egui::Event::PointerMoved(target),
+					egui::Event::PointerButton {
+						pos: target,
+						button: egui::PointerButton::Primary,
+						pressed,
+						modifiers: egui::Modifiers::NONE,
+					},
+				],
+				&mut state,
+				&mut view,
+				&mut profile,
+			);
+		}
+		let (revealed_painted, _) = run(vec![], &mut state, &mut view, &mut profile);
+		assert!(
+			revealed_painted.iter().any(|(t, _)| t.contains("secret")),
+			"clicking thread starter spoiler reveals its text: {revealed_painted:?}"
+		);
+
+		// Clicking the starter author's name opens their profile.
+		let author_pos = revealed_painted
+			.iter()
+			.find(|(t, _)| t == "StarterOwner")
+			.expect("starter author name rendered")
+			.1;
+		for pressed in [true, false] {
+			run(
+				vec![
+					egui::Event::PointerMoved(author_pos),
+					egui::Event::PointerButton {
+						pos: author_pos,
+						button: egui::PointerButton::Primary,
+						pressed,
+						modifiers: egui::Modifiers::NONE,
+					},
+				],
+				&mut state,
+				&mut view,
+				&mut profile,
+			);
+		}
+		assert_eq!(profile.open_user().map(|u| u.id), Some(Id(7777)));
 	}
 	#[test]
 	fn system_events_render_wrap_and_keep_unknown_fallbacks() {

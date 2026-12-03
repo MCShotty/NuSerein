@@ -141,7 +141,7 @@ supports 54 capabilities, with at most 64 distinct declarations per manifest.
 | `selected_message` | Read selected message text | A user-invoked `message` action only |
 | `composer` | Read the current draft and propose replacement | A `composer` action; replacement requires Apply |
 | `storage` | Read/replace one opaque local UTF-8 value | Per-account/plugin; 1 MiB disk limit and 256 KiB invocation budget |
-| `api_proxy` | Configure the Discord REST API HTTP/HTTPS proxy | Preview; device-wide, available before login; only `storage` may accompany this grant; no account data, Gateway, CDN or calls |
+| `api_proxy` | Configure the Discord REST API and Gateway HTTP/HTTPS proxy | Preview; device-wide, available before login; only `storage` may accompany this grant; no account data, CDN or calls |
 | `rich_presence` | Contribute one bounded custom activity and restore it during activation | Preview; explicit panel/activation actions only; separate activity-sharing preference; revoked on disable/account change |
 | `deleted_messages` | Enable host retention of already-loaded deleted messages | Activation only; bounded session memory, no deleted text sent to Wasm |
 | `image_sharing` | Legacy compatibility capability | Activation output still validates, but emoji/sticker image fallback is now built in and cannot be controlled by a plugin |
@@ -544,8 +544,8 @@ community theme if its colors make controls difficult to read.
 
 The optional API Proxy plugin uses the native extension panel to select Direct,
 Automatic (environment variables), or a custom HTTP/HTTPS proxy origin. An explicit Apply action changes
-REST routing and saves its configuration with the separately granted `storage`
-capability. No calls, voice sockets, Gateway WebSockets, CDN/media fetches or
+Discord REST (including attachment uploads and RPC metadata fetches) and Gateway WebSocket (`CONNECT`) routing, saving its configuration with the separately granted `storage`
+capability. No calls, voice sockets, CDN/media fetches or
 external extension downloads are proxied by this capability.
 
 This is a connection plugin, available in Settings > Extensions before login.

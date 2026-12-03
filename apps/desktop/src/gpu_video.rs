@@ -276,6 +276,12 @@ pub struct VideoTexture {
 	size: egui::Vec2,
 }
 
+const FALLBACK_MAX_TEXTURE_DIMENSION: u32 = 8192;
+
+fn within_texture_limit(picture: &Picture<&[u8]>, limit: u32) -> bool {
+	picture.width <= limit && picture.height <= limit
+}
+
 impl VideoTexture {
 	pub fn texture(&self) -> Option<egui::load::SizedTexture> {
 		let id = match (&self.gpu, &self.cpu) {
@@ -298,8 +304,17 @@ impl VideoTexture {
 		}
 		let (width, height) = picture.display_size();
 		match CONVERTER.get() {
-			Some(converter) => self.upload_gpu(converter, name, &picture),
+			Some(converter) => {
+				let limit = converter.device.limits().max_texture_dimension_2d;
+				if !within_texture_limit(&picture, limit) {
+					return None;
+				}
+				self.upload_gpu(converter, name, &picture);
+			}
 			None => {
+				if !within_texture_limit(&picture, FALLBACK_MAX_TEXTURE_DIMENSION) {
+					return None;
+				}
 				let (width, height, rgba) = picture.to_rgba()?;
 				let image = egui::ColorImage::from_rgba_premultiplied(
 					[width as usize, height as usize],
@@ -489,5 +504,73 @@ fn planes(converter: &Converter, layout: Layout, size: (u32, u32)) -> Planes {
 		chroma,
 		params,
 		bind_group,
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use platform::video::Color;
+
+	#[test]
+	fn upload_rejects_dimensions_above_texture_limit_without_replacing_valid_frame() {
+		let ctx = egui::Context::default();
+		let mut texture = VideoTexture::default();
+		let valid_bytes = vec![0_u8; Layout::Nv12.len(4, 4).unwrap()];
+		let valid = Picture {
+			width: 4,
+			height: 4,
+			layout: Layout::Nv12,
+			color: Color::WEBRTC,
+			rotation: 0,
+			data: valid_bytes.as_slice(),
+		};
+		assert!(within_texture_limit(&valid, 4));
+		assert!(!within_texture_limit(&valid, 3));
+		let uploaded = texture.upload(&ctx, "test-video", valid).unwrap();
+		assert_eq!(uploaded.size, egui::vec2(4.0, 4.0));
+
+		let oversized_width_bytes = vec![
+			0_u8;
+			Layout::Nv12
+				.len(FALLBACK_MAX_TEXTURE_DIMENSION + 1, 2)
+				.unwrap()
+		];
+		let oversized_width = Picture {
+			width: FALLBACK_MAX_TEXTURE_DIMENSION + 1,
+			height: 2,
+			layout: Layout::Nv12,
+			color: Color::WEBRTC,
+			rotation: 0,
+			data: oversized_width_bytes.as_slice(),
+		};
+		assert!(oversized_width.is_valid());
+		assert!(
+			texture
+				.upload(&ctx, "test-video", oversized_width)
+				.is_none()
+		);
+
+		let oversized_height_bytes = vec![
+			0_u8;
+			Layout::Nv12
+				.len(2, FALLBACK_MAX_TEXTURE_DIMENSION + 1)
+				.unwrap()
+		];
+		let oversized_height = Picture {
+			width: 2,
+			height: FALLBACK_MAX_TEXTURE_DIMENSION + 1,
+			layout: Layout::Nv12,
+			color: Color::WEBRTC,
+			rotation: 90,
+			data: oversized_height_bytes.as_slice(),
+		};
+		assert!(oversized_height.is_valid());
+		assert!(
+			texture
+				.upload(&ctx, "test-video", oversized_height)
+				.is_none()
+		);
+		assert_eq!(texture.texture().unwrap().size, egui::vec2(4.0, 4.0));
 	}
 }

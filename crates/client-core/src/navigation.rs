@@ -285,6 +285,7 @@ impl State {
 		self.revision += 1;
 		if self.channel(channel).is_some_and(|c| !c.supports_text()) {
 			self.cancel_history();
+			self.timeline_unvalidated_load = false;
 			self.freshness = Freshness::Fresh;
 			return Apply::Opened(None);
 		}
@@ -295,13 +296,14 @@ impl State {
 			// live mutations mark it stale and access changes retire it. Only a
 			// window holding the live target is presented as loaded: a deletion-only or
 			// unrelated window stays Stale, and the caller requests the target's page.
-			self.freshness = if target_current
+			let validated = target_current
 				&& self
 					.timeline
 					.get(target)
 					.is_some_and(|message| message.channel == channel)
-				&& !self.timeline.is_deleted(target)
-			{
+				&& !self.timeline.is_deleted(target);
+			self.timeline_unvalidated_load = !validated && !self.timeline.is_empty();
+			self.freshness = if validated {
 				Freshness::Fresh
 			} else {
 				Freshness::Stale
@@ -319,11 +321,13 @@ impl State {
 				self.search_target = Some(message);
 				self.restore_scroll = true;
 				self.revision += 1;
+				self.timeline_unvalidated_load = !self.gateway_connected;
 				if self.gateway_connected {
 					self.freshness = Freshness::Fresh;
 				}
 				return Apply::Opened(None);
 			}
+			self.timeline_unvalidated_load = true;
 			if let Some(command) = self.open_scrolled_window(message) {
 				return Apply::Opened(Some(command));
 			}
@@ -332,6 +336,7 @@ impl State {
 			self.cancel_history();
 			self.history_before = None;
 			self.older_exhausted = trusted.older_exhausted;
+			self.timeline_unvalidated_load = false;
 			self.freshness = Freshness::Fresh;
 			return Apply::Opened(self.call_sync(channel));
 		}

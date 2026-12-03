@@ -87,6 +87,9 @@ impl MessagingUi {
 	}
 
 	pub fn show(&mut self, ui: &mut egui::Ui, state: &mut State) -> Vec<Command> {
+		if std::mem::take(&mut self.clear_selection_cache) {
+			crate::select::clear(ui.ctx());
+		}
 		self.retire_watch_mute(state);
 		self.retire_menu_paste(state);
 		self.sync_spam_review(state);
@@ -1799,13 +1802,20 @@ impl MessagingUi {
 					.sync(&ctx, state, channel, 0, &mut commands);
 			}
 		}
-		self.interaction_components.dialogs(
+		let mut modal_channel_ref = None;
+		self.interaction_components.dialogs_with_references(
 			&ctx,
 			state,
 			&mut commands,
 			&mut self.avatars,
 			&mut self.timeline.opening,
+			&mut self.profile,
+			&mut modal_channel_ref,
 		);
+		if let Some(id) = modal_channel_ref {
+			self.timeline.channel_reference = Some(id);
+			ctx.request_repaint();
+		}
 		self.interaction_file_request = self
 			.interaction_components
 			.file_request
@@ -2247,9 +2257,14 @@ impl MessagingUi {
 						if let Some(tier) = tier {
 							ui.add_space(10.0);
 							let gap = 8.0;
-							let tile_width = ((ui.available_width() - gap * 2.0) / 3.0).max(80.0);
-							ui.horizontal(|ui| {
-								ui.spacing_mut().item_spacing.x = gap;
+							let avail = ui.available_width();
+							let stacked = avail < 280.0;
+							let tile_width = if stacked {
+								avail.max(60.0)
+							} else {
+								((avail - gap * 2.0) / 3.0).max(80.0)
+							};
+							let render_tiles = |ui: &mut egui::Ui| {
 								for (level, required) in [(1u8, 2u8), (2, 7), (3, 14)] {
 									let unlocked = tier >= level;
 									let fill = if unlocked {
@@ -2268,7 +2283,7 @@ impl MessagingUi {
 										.corner_radius(8)
 										.inner_margin(10)
 										.show(ui, |ui| {
-											ui.set_width((tile_width - 20.0).max(40.0));
+											ui.set_width((tile_width - 22.0).max(40.0));
 											ui.vertical(|ui| {
 												ui.spacing_mut().item_spacing.y = 3.0;
 												ui.horizontal(|ui| {
@@ -2312,7 +2327,18 @@ impl MessagingUi {
 											});
 										});
 								}
-							});
+							};
+							if stacked {
+								ui.vertical(|ui| {
+									ui.spacing_mut().item_spacing.y = gap;
+									render_tiles(ui);
+								});
+							} else {
+								ui.horizontal(|ui| {
+									ui.spacing_mut().item_spacing.x = gap;
+									render_tiles(ui);
+								});
+							}
 							ui.add_space(8.0);
 							if let Some((next, required)) = next_boost_level(tier) {
 								ui.label(

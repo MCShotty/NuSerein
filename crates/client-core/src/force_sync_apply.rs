@@ -149,6 +149,11 @@ impl State {
 							metadata.owner = old.owner;
 						}
 					}
+					if let (Some(roles), Some(member)) = (&metadata.roles, &mut metadata.member) {
+						let valid_roles: std::collections::BTreeSet<Id> =
+							roles.iter().map(|role| role.id).collect();
+						member.roles.retain(|id| valid_roles.contains(id));
+					}
 					apply(
 						self,
 						Event::Permissions(crate::permissions::Event::Guild(metadata)),

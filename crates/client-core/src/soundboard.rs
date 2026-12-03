@@ -517,39 +517,47 @@ impl State {
 		let guild = call.guild?;
 		let channel = call.channel;
 		let call_request = call.request;
-		if self.soundboard.entrance_triggered_call == Some(call_request) {
+		let initial_request = call.initial_request;
+		if self.soundboard.entrance_triggered_call == Some(initial_request) {
 			return None;
 		}
 		// Regular guild voice channels only (not Stage channels, kind 13).
 		if self.channel(channel).is_none_or(|c| c.kind != 2)
 			|| self.permission(channel, p::SPEAK | p::USE_SOUNDBOARD) != Some(true)
 		{
-			self.soundboard.entrance_triggered_call = Some(call_request);
+			self.soundboard.entrance_triggered_call = Some(initial_request);
 			return None;
 		}
 		let Some(server_override) = self.soundboard.settings.entrance(guild) else {
 			if self.entrance_sound_eligible()
-				&& self.soundboard.entrance_load_requested_call != Some(call_request)
+				&& self.soundboard.entrance_load_requested_call != Some(initial_request)
+				&& let Some(command) =
+					self.request_soundboard_settings(SettingsAction::LoadEntrance)
 			{
-				self.soundboard.entrance_load_requested_call = Some(call_request);
-				return self.request_soundboard_settings(SettingsAction::LoadEntrance);
+				self.soundboard.entrance_load_requested_call = Some(initial_request);
+				return Some(command);
 			}
 			return None;
 		};
-		self.soundboard.entrance_triggered_call = Some(call_request);
-		let chosen =
-			server_override.or_else(|| self.soundboard.settings.global_entrance().flatten())?;
-		let (source_guild, sound_id) = chosen;
+		let Some((source_guild, sound_id)) =
+			server_override.or_else(|| self.soundboard.settings.global_entrance().flatten())
+		else {
+			self.soundboard.entrance_triggered_call = Some(initial_request);
+			return None;
+		};
 		if sound_id.0 == 0 {
+			self.soundboard.entrance_triggered_call = Some(initial_request);
 			return None;
 		}
 		let external = source_guild.filter(|owner| *owner != guild);
 		if external.is_some() && self.external_soundboard_unavailable().is_some() {
+			self.soundboard.entrance_triggered_call = Some(initial_request);
 			return None;
 		}
 		if self.soundboard.sending.is_some() {
 			return None;
 		}
+		self.soundboard.entrance_triggered_call = Some(initial_request);
 		let request = self.soundboard.next_request();
 		self.soundboard.sending = Some(Pending {
 			channel,

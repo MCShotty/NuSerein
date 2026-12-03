@@ -311,18 +311,6 @@ pub struct Context<Crypto: 'static + HpkeCrypto> {
     _crypto: core::marker::PhantomData<Crypto>,
 }
 
-#[cfg(feature = "hazmat")]
-impl<Crypto: HpkeCrypto> core::fmt::Debug for Context<Crypto> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(
-            f,
-            "Context {{\n  key: {:?}\n  nonce: {:?}\n exporter_secret: {:?}\n seq no: {:?}\n}}",
-            self.key, self.nonce, self.exporter_secret, self.sequence_number
-        )
-    }
-}
-
-#[cfg(not(feature = "hazmat"))]
 impl<Crypto: HpkeCrypto> core::fmt::Debug for Context<Crypto> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
@@ -1093,20 +1081,10 @@ impl PartialEq for HpkePrivateKey {
     }
 }
 
-#[cfg(not(feature = "hazmat"))]
 impl core::fmt::Debug for HpkePrivateKey {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> Result<(), core::fmt::Error> {
         f.debug_struct("HpkePrivateKey")
             .field("value", &"***")
-            .finish()
-    }
-}
-
-#[cfg(feature = "hazmat")]
-impl core::fmt::Debug for HpkePrivateKey {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> Result<(), core::fmt::Error> {
-        f.debug_struct("HpkePrivateKey")
-            .field("value", &self.value)
             .finish()
     }
 }

@@ -264,15 +264,27 @@ pub struct GuildDto {
 	pub icon: Patch<String>,
 	#[serde(default)]
 	pub name: Patch<String>,
-	#[serde(default)]
+	#[serde(
+		default,
+		deserialize_with = "lossy::bounded_vec::<_, _, { model::account::MAX_ENTRIES + 1 }>"
+	)]
 	pub channels: Vec<ChannelDto>,
 	#[serde(default, deserialize_with = "threads::list")]
 	pub threads: Vec<ChannelDto>,
-	#[serde(default)]
+	#[serde(
+		default,
+		deserialize_with = "lossy::bounded_vec::<_, _, { model::account::MAX_ENTRIES + 1 }>"
+	)]
 	pub roles: Vec<RoleDto>,
-	#[serde(default)]
+	#[serde(
+		default,
+		deserialize_with = "lossy::bounded_vec::<_, _, { model::account::MAX_ENTRIES + 1 }>"
+	)]
 	pub voice_states: Vec<VoiceStateDto>,
-	#[serde(default)]
+	#[serde(
+		default,
+		deserialize_with = "lossy::strict_voice_members::<_, { model::account::MAX_ENTRIES + 1 }>"
+	)]
 	pub members: Vec<VoiceMemberDto>,
 }
 impl GuildDto {
@@ -436,10 +448,19 @@ impl GuildPatchDto {
 			boost_progress_visible: self.premium_progress_bar_enabled,
 			boost_tier_override: self.boost_tier_override,
 			boost_game_servers: Patch::Absent,
-			default_message_notifications: self.default_message_notifications,
+			default_message_notifications: match self.default_message_notifications {
+				Patch::Value(level) if level > 1 => Patch::Null,
+				value => value,
+			},
 			id: self.id,
-			name: self.name,
-			icon: self.icon,
+			name: match self.name {
+				Patch::Value(value) => Patch::Value(value.chars().take(128).collect()),
+				other => other,
+			},
+			icon: match self.icon {
+				Patch::Value(hash) if !model::valid_avatar_hash(&hash) => Patch::Null,
+				other => other,
+			},
 		}
 	}
 }
@@ -451,7 +472,10 @@ pub struct Ready {
 	pub presences: Option<Box<RawValue>>,
 	#[serde(default)]
 	pub merged_presences: Option<presence::MergedPresences>,
-	#[serde(default)]
+	#[serde(
+		default,
+		deserialize_with = "lossy::bounded_vec::<_, _, { model::account::MAX_ENTRIES + 1 }>"
+	)]
 	pub users: Vec<UserDto>,
 	#[serde(default)]
 	pub read_state: Option<read_state::Snapshot>,
@@ -462,9 +486,15 @@ pub struct Ready {
 	pub user: UserDto,
 	pub session_id: String,
 	pub resume_gateway_url: String,
-	#[serde(default)]
+	#[serde(
+		default,
+		deserialize_with = "lossy::bounded_vec::<_, _, { model::account::MAX_ENTRIES + 1 }>"
+	)]
 	pub guilds: Vec<GuildDto>,
-	#[serde(default)]
+	#[serde(
+		default,
+		deserialize_with = "lossy::bounded_vec::<_, _, { model::account::MAX_ENTRIES + 1 }>"
+	)]
 	pub private_channels: Vec<ChannelDto>,
 	/// Set when decoding or [`Ready::navigation`] dropped malformed or conflicting entries.
 	#[serde(skip)]
@@ -1190,6 +1220,7 @@ pub struct Deleted {
 }
 #[derive(Deserialize)]
 pub struct BulkDeleted {
+	#[serde(deserialize_with = "lossy::bounded_vec::<_, _, 1024>")]
 	pub ids: Vec<Id>,
 	pub channel_id: Id,
 }
@@ -2045,7 +2076,7 @@ impl<'de> Deserialize<'de> for MemberOp {
 			range: Option<[usize; 2]>,
 			#[serde(default)]
 			index: Option<usize>,
-			#[serde(default)]
+			#[serde(default, deserialize_with = "lossy::opt_bounded_vec::<_, _, 1024>")]
 			items: Option<Vec<MemberItem>>,
 			#[serde(default)]
 			item: Option<MemberItem>,
@@ -2087,7 +2118,9 @@ pub struct MemberUpdate {
 	pub guild_id: Id,
 	pub id: String,
 	pub member_count: Option<u64>,
+	#[serde(deserialize_with = "lossy::bounded_vec::<_, _, 1024>")]
 	pub ops: Vec<MemberOp>,
+	#[serde(default, deserialize_with = "lossy::opt_bounded_vec::<_, _, 1024>")]
 	pub groups: Option<Vec<MemberGroupCount>>,
 }
 
@@ -2429,9 +2462,9 @@ pub struct RecipientRemoved {
 #[derive(Deserialize)]
 pub struct CallDto {
 	pub channel_id: Id,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "lossy::opt_bounded_vec::<_, _, 256>")]
 	pub ringing: Option<Vec<Id>>,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "lossy::opt_bounded_vec::<_, _, 256>")]
 	pub voice_states: Option<Vec<VoiceStateDto>>,
 	#[serde(default)]
 	pub unavailable: bool,
@@ -2476,7 +2509,10 @@ pub struct VoiceServerDto {
 #[derive(Deserialize)]
 pub struct ChannelInfoDto {
 	pub guild_id: Id,
-	#[serde(default)]
+	#[serde(
+		default,
+		deserialize_with = "lossy::bounded_vec::<_, _, { model::account::MAX_ENTRIES + 1 }>"
+	)]
 	pub channels: Vec<ChannelInfoChannelDto>,
 }
 #[derive(Deserialize)]
@@ -2506,11 +2542,24 @@ pub struct VoiceChannelStartTimeDto {
 #[derive(Deserialize)]
 pub struct VoiceMemberDto {
 	#[serde(default)]
-	pub user: Option<UserDto>,
+	pub user: Option<Box<UserDto>>,
 	#[serde(default)]
 	pub user_id: Option<Id>,
 	#[serde(default)]
 	pub nick: Option<String>,
+}
+impl VoiceMemberDto {
+	pub(crate) fn has_identity(&self) -> bool {
+		self.user.is_some() || self.user_id.is_some()
+	}
+	pub(crate) fn estimated_bytes(&self) -> usize {
+		size_of::<Self>()
+			+ self.nick.as_ref().map_or(0, String::capacity)
+			+ self
+				.user
+				.as_ref()
+				.map_or(0, |u| size_of::<UserDto>() + u.username.capacity() + 128)
+	}
 }
 #[derive(Deserialize)]
 pub struct ReadySupplemental {
@@ -2518,9 +2567,12 @@ pub struct ReadySupplemental {
 	pub presences: Option<Box<RawValue>>,
 	#[serde(default)]
 	pub merged_presences: Option<presence::MergedPresences>,
-	#[serde(default)]
+	#[serde(
+		default,
+		deserialize_with = "lossy::bounded_vec::<_, _, { model::account::MAX_ENTRIES + 1 }>"
+	)]
 	pub guilds: Vec<GuildDto>,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "lossy::bounded_merged_members")]
 	pub merged_members: Vec<Vec<VoiceMemberDto>>,
 }
 #[derive(Deserialize)]
@@ -2529,10 +2581,19 @@ pub struct PassiveVoiceUpdate {
 	pub updated_channels: Vec<read_state::LatestChannel>,
 	#[serde(default)]
 	pub guild_id: Option<Id>,
-	#[serde(default)]
+	#[serde(
+		default,
+		deserialize_with = "lossy::bounded_vec::<_, _, { model::account::MAX_ENTRIES + 1 }>"
+	)]
 	pub updated_voice_states: Vec<VoiceStateDto>,
-	#[serde(default)]
+	#[serde(
+		default,
+		deserialize_with = "lossy::bounded_vec::<_, _, { model::account::MAX_ENTRIES + 1 }>"
+	)]
 	pub removed_voice_states: Vec<Id>,
-	#[serde(default)]
+	#[serde(
+		default,
+		deserialize_with = "lossy::strict_voice_members::<_, { model::account::MAX_ENTRIES + 1 }>"
+	)]
 	pub updated_members: Vec<VoiceMemberDto>,
 }

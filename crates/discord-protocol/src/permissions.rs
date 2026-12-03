@@ -59,7 +59,7 @@ pub(crate) fn member_role_patch<'de, D: Deserializer<'de>>(
 	member_roles(d).map(Patch::Value)
 }
 #[derive(Deserialize)]
-struct Bits(#[serde(deserialize_with = "bits")] u128);
+pub(crate) struct Bits(#[serde(deserialize_with = "bits")] pub(crate) u128);
 pub(crate) fn bits<'de, D: Deserializer<'de>>(d: D) -> Result<u128, D::Error> {
 	struct BitsVisitor;
 	impl Visitor<'_> for BitsVisitor {
@@ -83,31 +83,31 @@ pub(crate) fn bits<'de, D: Deserializer<'de>>(d: D) -> Result<u128, D::Error> {
 }
 #[derive(Deserialize)]
 pub(crate) struct Role {
-	id: Id,
-	permissions: Bits,
+	pub(crate) id: Id,
+	pub(crate) permissions: Bits,
 	#[serde(default, deserialize_with = "null_default")]
-	name: String,
+	pub(crate) name: String,
 	#[serde(default)]
-	icon: Option<String>,
+	pub(crate) icon: Option<String>,
 	#[serde(default)]
-	unicode_emoji: Option<String>,
+	pub(crate) unicode_emoji: Option<String>,
 	#[serde(default, deserialize_with = "null_default")]
-	color: u32,
+	pub(crate) color: u32,
 	#[serde(default)]
-	colors: Option<RoleColors>,
+	pub(crate) colors: Option<RoleColors>,
 	#[serde(default, deserialize_with = "null_default")]
-	position: i32,
+	pub(crate) position: i32,
 	#[serde(default, deserialize_with = "null_default")]
-	hoist: bool,
+	pub(crate) hoist: bool,
 }
 #[derive(Deserialize)]
-struct RoleColors {
+pub(crate) struct RoleColors {
 	#[serde(default)]
-	primary_color: Option<u32>,
+	pub(crate) primary_color: Option<u32>,
 	#[serde(default)]
-	secondary_color: Option<u32>,
+	pub(crate) secondary_color: Option<u32>,
 	#[serde(default)]
-	tertiary_color: Option<u32>,
+	pub(crate) tertiary_color: Option<u32>,
 }
 impl Role {
 	pub(crate) fn checked(self) -> Result<p::Role, DecodeError> {
@@ -365,9 +365,10 @@ fn checked_snapshot(
 			Ok(Patch::Value(id)) => Some(id),
 			_ => None,
 		};
-		let roles = guild.roles.filter(|rows| !rows.skipped).and_then(|rows| {
+		let role_set = guild.roles.filter(|rows| !rows.skipped).and_then(|rows| {
 			let mut seen = BTreeSet::new();
-			rows.items
+			let items = rows
+				.items
 				.into_iter()
 				.map(|r| {
 					let role = r.checked()?;
@@ -377,8 +378,13 @@ fn checked_snapshot(
 					Ok(role)
 				})
 				.collect::<Result<Vec<_>, DecodeError>>()
-				.ok()
+				.ok()?;
+			Some((items, seen))
 		});
+		let (roles, role_ids) = match role_set {
+			Some((items, ids)) => (Some(items), Some(ids)),
+			None => (None, None),
+		};
 		let member = self_member(
 			guild.members.items.into_iter().chain(extra),
 			user,
@@ -386,13 +392,19 @@ fn checked_snapshot(
 			true,
 		)?
 		.and_then(|(_, roles, until)| match roles {
-			Patch::Value(roles) => Some(p::Member {
-				roles,
-				timeout_until: match until {
-					Patch::Value(t) => Some(t),
-					_ => None,
-				},
-			}),
+			Patch::Value(mut roles) => {
+				if let Some(role_ids) = &role_ids {
+					roles.retain(|id| role_ids.contains(id));
+					roles.shrink_to_fit();
+				}
+				Some(p::Member {
+					roles,
+					timeout_until: match until {
+						Patch::Value(t) => Some(t),
+						_ => None,
+					},
+				})
+			}
 			_ => None,
 		});
 		role_count += roles.as_ref().map_or(0, Vec::len);
@@ -412,7 +424,15 @@ fn checked_snapshot(
 				continue;
 			}
 			let overwrites = match channel.permission_overwrites {
-				Patch::Value(rows) => overwrites(rows, user).ok(),
+				Patch::Value(rows) => overwrites(rows, user).ok().map(|mut rows| {
+					if let Some(role_ids) = &role_ids {
+						rows.retain(|overwrite| {
+							overwrite.kind != 0 || role_ids.contains(&overwrite.id)
+						});
+						rows.shrink_to_fit();
+					}
+					rows
+				}),
 				_ => None,
 			};
 			// Threads use the admitted parent's overwrites; hidden channels never become permission sources.

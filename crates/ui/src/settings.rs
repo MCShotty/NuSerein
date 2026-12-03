@@ -633,6 +633,7 @@ pub(super) struct Settings {
 	pub(super) notifications: crate::notification_settings::Navigation,
 	pub(super) messaging_permissions: crate::messaging_permissions::Navigation,
 	pub(super) games: crate::registered_games::Page,
+	confirm_clear_cache: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1454,6 +1455,8 @@ impl MessagingUi {
 										self.global_keybind_status,
 									),
 									Page::Extensions | Page::Themes => {
+										self.extensions.confirm_external_links =
+											self.reading_preferences.confirm_external_links;
 										self.extensions
 											.select_themes(self.settings.page == Page::Themes);
 										self.extensions.settings(ui, state);
@@ -1499,6 +1502,9 @@ impl MessagingUi {
 		}
 		if !self.settings.open || self.settings.page != Page::MessagingPermissions {
 			self.settings.messaging_permissions.jump = None;
+		}
+		if !self.settings.open || self.settings.page != Page::Storage {
+			self.settings.confirm_clear_cache = false;
 		}
 		if !self.settings.open || self.settings.page != Page::Account {
 			self.settings.account.conceal();
@@ -2586,11 +2592,35 @@ impl MessagingUi {
 							)
 							.clicked()
 							{
-								self.clear_cache_requested = true;
+								self.settings.confirm_clear_cache = true;
 							}
 						});
 					},
 				);
+				if self.settings.confirm_clear_cache {
+					if state.demo {
+						self.settings.confirm_clear_cache = false;
+					} else {
+						match crate::dialog::Confirm::new(
+							"confirm-clear-local-cache",
+							"settings-storage-clear-cache-confirm-title",
+							"settings-storage-clear-cache-confirm-message",
+						)
+						.danger()
+						.confirm_label("settings-storage-clear-cache-confirm-action")
+						.show(ui.ctx())
+						{
+							Some(crate::dialog::Choice::Confirmed) => {
+								self.settings.confirm_clear_cache = false;
+								self.clear_cache_requested = true;
+							}
+							Some(crate::dialog::Choice::Cancelled) => {
+								self.settings.confirm_clear_cache = false;
+							}
+							None => {}
+						}
+					}
+				}
 				if !state.demo && !self.storage_status.is_empty() {
 					design::hint(ui, self.storage_status);
 				}
@@ -3291,5 +3321,83 @@ mod keybind_tests {
 				assert!(view.settings.query.is_empty());
 			}
 		}
+	}
+
+	#[test]
+	fn clear_local_cache_requires_confirmation_and_cancels_cleanly() {
+		let ctx = egui::Context::default();
+		crate::design::apply(&ctx);
+		let mut view = MessagingUi::default();
+		view.settings.open = true;
+		view.settings.page = Page::Storage;
+		let mut state = State {
+			demo: false,
+			auth: client_core::auth::AuthState::Authenticated,
+			gateway_connected: true,
+			..test_support::demo_state()
+		};
+		let step = |view: &mut MessagingUi, state: &mut State, events| {
+			let mut labels = Vec::new();
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(1000.0, 800.0),
+					)),
+					focused: true,
+					events,
+					..Default::default()
+				},
+				|ui| view.show_settings(ui.ctx(), state, &mut Vec::new()),
+			);
+			for shape in &output.shapes {
+				crate::test_ui::visual_text(&shape.shape, &mut labels);
+			}
+			output.drop_without_applying_deltas();
+			labels
+		};
+		let click = |view: &mut MessagingUi,
+		             state: &mut State,
+		             labels: &[(String, egui::Rect)],
+		             label: &str| {
+			let pos = labels
+				.iter()
+				.rfind(|(text, _)| text == label)
+				.unwrap_or_else(|| panic!("missing {label}: {labels:?}"))
+				.1
+				.center();
+			for pressed in [true, false] {
+				step(
+					view,
+					state,
+					vec![
+						egui::Event::PointerMoved(pos),
+						egui::Event::PointerButton {
+							pos,
+							button: egui::PointerButton::Primary,
+							pressed,
+							modifiers: egui::Modifiers::NONE,
+						},
+					],
+				);
+			}
+		};
+
+		let _ = step(&mut view, &mut state, vec![]);
+		let labels = step(&mut view, &mut state, vec![]);
+		click(&mut view, &mut state, &labels, "Clear cache");
+		assert!(!view.clear_cache_requested);
+		let _ = step(&mut view, &mut state, vec![]);
+		let labels = step(&mut view, &mut state, vec![]);
+		click(&mut view, &mut state, &labels, "Cancel");
+		assert!(!view.clear_cache_requested);
+		assert!(view.settings.open);
+
+		let labels = step(&mut view, &mut state, vec![]);
+		click(&mut view, &mut state, &labels, "Clear cache");
+		let _ = step(&mut view, &mut state, vec![]);
+		let labels = step(&mut view, &mut state, vec![]);
+		click(&mut view, &mut state, &labels, "Clear local cache");
+		assert!(view.clear_cache_requested);
 	}
 }

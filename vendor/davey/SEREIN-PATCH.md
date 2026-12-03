@@ -15,3 +15,8 @@ Upstream provenance is retained in `Cargo.toml.orig` and `.cargo_vcs_info.json`.
 Validation belongs to the consuming workspace: run the existing two-party DAVE/MLS encryption, tampering, and transition tests, the voice suite, and the strict dependency audit after lockfile resolution. This manifest change is not evidence of live Discord compatibility or an independent cryptographic audit.
 
 The native crypto migration additionally selects P-256 0.14 and uses its published key-generation and SEC1 interfaces in `src/signing_key_pair.rs`. It retains the same key formats and DAVE ciphersuite, with no changes to the MLS state machine. The consuming OpenMLS adapters select the compatible HPKE provider. The earlier native-only description above records the original patch.
+
+## Security & MLS correctness patches
+
+- Bounded `read_leb128` in `src/cryptor/leb128.rs` to at most 10 bytes (`u64`) and rejected unused high bits at `shift == 63`, preventing shift-overflow panics (`<< 70`) or wraparound on untrusted pre-auth RTP frames.
+- Preserved `Welcome` output in `DaveSession::process_proposals` (`src/session.rs`) when `REVOKE` commits pending `Add` proposals, and replaced reachable `panic!`/`expect` calls with typed `SessionError` variants.

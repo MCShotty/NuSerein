@@ -587,12 +587,21 @@ impl State {
 				}
 				if let Some(voice) = voice
 					&& let Some(call) = &mut self.voice.active
+					&& call.channel == channel
 				{
+					let preserve_consented_speaker = instance.is_some()
+						&& call.stage == StageParticipation::Speaker
+						&& voice.participation == StageParticipation::Speaker
+						&& call.stage_consent;
+					if call.stage != voice.participation || instance.is_none() {
+						call.stage_revision = call.stage_revision.wrapping_add(1);
+					}
 					call.stage = voice.participation;
-					call.stage_consent = false;
-					call.stage_revision = call.stage_revision.wrapping_add(1);
-					call.muted = true;
-					call.camera = false;
+					if !preserve_consented_speaker {
+						call.stage_consent = false;
+						call.muted = true;
+						call.camera = false;
+					}
 				}
 				self.community.stage_channel = Some(channel);
 				self.community.stage = instance;

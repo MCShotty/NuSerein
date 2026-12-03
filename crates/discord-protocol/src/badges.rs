@@ -13,9 +13,41 @@ pub const MAX_CATALOG_WIRE: usize = 256 * 1024;
 /// Tiers read per badge before the retained window is chosen.
 const MAX_WIRE_TIERS: usize = 64;
 
+const MAX_WIRE_BADGES: usize = 256;
+
+struct TierDates(HashMap<String, Lenient<Instant>>);
+impl<'de> Deserialize<'de> for TierDates {
+	fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+		struct MapVisitor;
+		impl<'de> serde::de::Visitor<'de> for MapVisitor {
+			type Value = TierDates;
+			fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+				f.write_str("a bounded tier timestamp map")
+			}
+			fn visit_map<A: serde::de::MapAccess<'de>>(
+				self,
+				mut map: A,
+			) -> Result<Self::Value, A::Error> {
+				let mut out = HashMap::new();
+				while let Some(key) = map.next_key::<String>()? {
+					if out.len() >= 64 {
+						return Err(serde::de::Error::custom("Tier timestamp map exceeds 64"));
+					}
+					let val = map.next_value::<Lenient<Instant>>()?;
+					if key.len() <= 64 {
+						out.insert(key, val);
+					}
+				}
+				Ok(TierDates(out))
+			}
+		}
+		d.deserialize_map(MapVisitor)
+	}
+}
+
 #[derive(Deserialize)]
 struct CatalogDto {
-	badges: Vec<Lenient<BadgeDto>>,
+	badges: crate::lossy::Truncated<Lenient<BadgeDto>, MAX_WIRE_BADGES>,
 }
 #[derive(Deserialize)]
 struct BadgeDto {
@@ -30,27 +62,36 @@ struct BadgeDto {
 	hidden: Option<bool>,
 	#[serde(default)]
 	is_earnable: Option<bool>,
-	#[serde(flatten)]
-	art: ArtDto,
+	#[serde(default)]
+	simple_icon_url: Option<Lenient<String>>,
+	#[serde(default)]
+	simple_icon_raster_url: Option<Lenient<String>>,
+	#[serde(default)]
+	complex_icon_static_url: Option<Lenient<String>>,
 	#[serde(default)]
 	rarity: Option<Lenient<u8>>,
-	#[serde(default)]
+	#[serde(
+		default,
+		deserialize_with = "crate::lossy::opt_truncating_vec::<_, _, MAX_WIRE_TIERS>"
+	)]
 	tiers: Option<Vec<Lenient<TierDto>>>,
 	#[serde(default)]
 	current_tier: Option<Lenient<String>>,
 	#[serde(default)]
 	next_tier: Option<Lenient<String>>,
-	#[serde(default)]
+	#[serde(
+		default,
+		deserialize_with = "crate::lossy::opt_truncating_vec::<_, _, 8>"
+	)]
 	progress: Option<Vec<Lenient<ProgressDto>>>,
 	#[serde(default)]
 	obtained_at: Option<Lenient<Instant>>,
 	#[serde(default)]
-	tier_obtained_at: Option<Lenient<HashMap<String, Lenient<Instant>>>>,
+	tier_obtained_at: Option<Lenient<TierDates>>,
 	#[serde(default)]
 	info_label: Option<Lenient<String>>,
 }
-#[derive(Deserialize, Default)]
-#[serde(default)]
+#[derive(Default)]
 struct ArtDto {
 	simple_icon_url: Option<Lenient<String>>,
 	simple_icon_raster_url: Option<Lenient<String>>,
@@ -82,13 +123,20 @@ struct TierDto {
 	key: String,
 	#[serde(default)]
 	name: Option<String>,
-	#[serde(flatten)]
-	art: ArtDto,
+	#[serde(default)]
+	simple_icon_url: Option<Lenient<String>>,
+	#[serde(default)]
+	simple_icon_raster_url: Option<Lenient<String>>,
+	#[serde(default)]
+	complex_icon_static_url: Option<Lenient<String>>,
 	#[serde(default)]
 	rarity: Option<Lenient<u8>>,
 	#[serde(default)]
 	milestone_text: Option<Lenient<String>>,
-	#[serde(default)]
+	#[serde(
+		default,
+		deserialize_with = "crate::lossy::opt_truncating_vec::<_, _, 16>"
+	)]
 	requirements: Option<Vec<Lenient<RequirementDto>>>,
 }
 #[derive(Deserialize)]
@@ -156,16 +204,20 @@ fn values<T>(list: Option<Vec<Lenient<T>>>) -> impl Iterator<Item = T> {
 }
 
 fn badge(dto: BadgeDto) -> Option<CatalogBadge> {
-	let tier_dates: HashMap<String, Lenient<Instant>> = match dto.tier_obtained_at {
-		Some(Lenient::Value(map)) if map.len() <= 64 => map,
+	let mut tier_dates: HashMap<String, Lenient<Instant>> = match dto.tier_obtained_at {
+		Some(Lenient::Value(TierDates(map))) => map,
 		_ => HashMap::new(),
 	};
-	let mut tier_dates = tier_dates;
 	let mut tiers: Vec<BadgeTier> = values(dto.tiers)
 		.take(MAX_WIRE_TIERS)
 		.filter(|tier| !tier.key.is_empty() && tier.key.len() <= 64)
 		.map(|tier| {
-			let (icon, art) = tier.art.split();
+			let (icon, art) = ArtDto {
+				simple_icon_url: tier.simple_icon_url,
+				simple_icon_raster_url: tier.simple_icon_raster_url,
+				complex_icon_static_url: tier.complex_icon_static_url,
+			}
+			.split();
 			let obtained_at = Instant::seconds(tier_dates.remove(&tier.key));
 			BadgeTier {
 				name: text(tier.name),
@@ -200,7 +252,12 @@ fn badge(dto: BadgeDto) -> Option<CatalogBadge> {
 		tiers.drain(..start);
 	}
 	tiers.shrink_to_fit();
-	let (icon, art) = dto.art.split();
+	let (icon, art) = ArtDto {
+		simple_icon_url: dto.simple_icon_url,
+		simple_icon_raster_url: dto.simple_icon_raster_url,
+		complex_icon_static_url: dto.complex_icon_static_url,
+	}
+	.split();
 	let progress = values(dto.progress).next().and_then(|progress| {
 		(progress.threshold.is_finite() && progress.current.is_finite()).then(|| BadgeProgress {
 			current: progress.current,
@@ -233,8 +290,11 @@ pub fn decode_catalog(bytes: &[u8]) -> Result<BadgeCatalog, DecodeError> {
 		return Err(DecodeError);
 	}
 	let dto: CatalogDto = crate::decode(bytes)?;
-	let mut catalog = BadgeCatalog::default();
-	for item in dto.badges {
+	let mut catalog = BadgeCatalog {
+		limited: dto.badges.truncated,
+		..BadgeCatalog::default()
+	};
+	for item in dto.badges.items {
 		let Lenient::Value(item) = item else {
 			continue;
 		};

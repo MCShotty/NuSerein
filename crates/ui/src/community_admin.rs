@@ -37,6 +37,10 @@ impl CommunityUi {
 			|| self.draft != self.baseline
 			|| self.artwork_pending
 			|| self.artwork_uri.is_some()
+			|| self.artwork_remove.is_some()
+	}
+	pub fn overlay_open(&self) -> bool {
+		self.artwork_remove.is_some()
 	}
 	pub fn take_artwork_request(&mut self) -> Option<(Option<Id>, bool, u64)> {
 		let (channel, resource) = self.artwork_requested.take()?;
@@ -254,15 +258,37 @@ impl CommunityUi {
 			},
 		);
 		self.draft = Some(draft);
-		if let Some((channel, resource)) = self.artwork_remove.take()
-			&& let Some(Data::Guide(guide)) = &self.baseline
-		{
-			action = Some(Action::Artwork {
-				channel,
-				resource,
-				before: artwork_hash(guide, channel, resource),
-				image: model::Patch::Null,
-			});
+		if let Some((channel, resource)) = self.artwork_remove {
+			if let Some(Data::Guide(guide)) = &self.baseline {
+				let mut confirm = dialog::Confirm::new(
+					("confirm-remove-community-artwork", channel, resource),
+					"community-remove-artwork-confirm-title",
+					"community-remove-artwork-confirm-message",
+				)
+				.danger()
+				.confirm_label("community-remove-artwork-confirm-action")
+				.enabled(available && snapshot_current && !state.server_admin.needs_refresh);
+				if let Some(error) = state.server_admin.error {
+					confirm = confirm.note(dialog::Level::Error, error);
+				}
+				match confirm.show(ui.ctx()) {
+					Some(dialog::Choice::Confirmed) => {
+						self.artwork_remove = None;
+						action = Some(Action::Artwork {
+							channel,
+							resource,
+							before: artwork_hash(guide, channel, resource),
+							image: model::Patch::Null,
+						});
+					}
+					Some(dialog::Choice::Cancelled) => {
+						self.artwork_remove = None;
+					}
+					None => {}
+				}
+			} else {
+				self.artwork_remove = None;
+			}
 		}
 		if self.draft != self.baseline {
 			ui.add_space(16.0);
@@ -1697,5 +1723,116 @@ mod tests {
 		render(&mut editor, &mut state, guild);
 		assert_eq!(editor.draft, Some(after));
 		assert!(editor.has_changes());
+	}
+
+	#[test]
+	fn guide_artwork_removal_requires_confirmation_and_cancels_cleanly() {
+		let (mut state, guild) = fixture();
+		state.server_admin.community = Some(m::Snapshot {
+			guild,
+			roles: vec![],
+			data: Data::Guide(m::Guide {
+				header_available: true,
+				header: Some("0123456789abcdef0123456789abcdef".into()),
+				message: "Welcome [@username]".into(),
+				..Default::default()
+			}),
+		});
+		let ctx = egui::Context::default();
+		design::apply(&ctx);
+		let mut editor = CommunityUi::default();
+		let step = |editor: &mut CommunityUi, state: &mut State, events| {
+			let mut commands = Vec::new();
+			let mut labels = Vec::new();
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(1024.0, 900.0),
+					)),
+					focused: true,
+					events,
+					..Default::default()
+				},
+				|ui| {
+					editor.show(
+						ui,
+						state,
+						guild,
+						(Section::Guide, false),
+						&mut Avatars::default(),
+						&mut commands,
+					);
+				},
+			);
+			for shape in &output.shapes {
+				crate::test_ui::visual_text(&shape.shape, &mut labels);
+			}
+			output.drop_without_applying_deltas();
+			(commands, labels)
+		};
+		let click = |labels: &[(String, egui::Rect)], label: &str| {
+			let pos = labels
+				.iter()
+				.rfind(|(text, _)| text == label)
+				.unwrap_or_else(|| panic!("missing {label}: {labels:?}"))
+				.1
+				.center();
+			[true, false].map(|pressed| {
+				vec![
+					egui::Event::PointerMoved(pos),
+					egui::Event::PointerButton {
+						pos,
+						button: egui::PointerButton::Primary,
+						pressed,
+						modifiers: egui::Modifiers::NONE,
+					},
+				]
+			})
+		};
+
+		let (_, labels) = step(&mut editor, &mut state, vec![]);
+		for events in click(&labels, "Remove image") {
+			let (commands, _) = step(&mut editor, &mut state, events);
+			assert!(
+				commands.is_empty(),
+				"clicking Remove image only opens confirmation"
+			);
+		}
+		assert!(editor.overlay_open());
+		let _ = step(&mut editor, &mut state, vec![]);
+		let (_, labels) = step(&mut editor, &mut state, vec![]);
+		for events in click(&labels, "Cancel") {
+			let (commands, _) = step(&mut editor, &mut state, events);
+			assert!(commands.is_empty());
+		}
+		assert!(!editor.overlay_open());
+
+		let (_, labels) = step(&mut editor, &mut state, vec![]);
+		for events in click(&labels, "Remove image") {
+			let (commands, _) = step(&mut editor, &mut state, events);
+			assert!(commands.is_empty());
+		}
+		let _ = step(&mut editor, &mut state, vec![]);
+		let (_, labels) = step(&mut editor, &mut state, vec![]);
+		let mut dispatched = Vec::new();
+		for events in click(&labels, "Delete image") {
+			let (commands, _) = step(&mut editor, &mut state, events);
+			dispatched.extend(commands);
+		}
+		assert_eq!(dispatched.len(), 1);
+		assert!(matches!(
+			&dispatched[0],
+			Command::ServerAdmin { action, .. }
+				if matches!(
+					&**action,
+					server_admin::Action::Community(Action::Artwork {
+						channel: None,
+						resource: false,
+						image: model::Patch::Null,
+						..
+					})
+				)
+		));
 	}
 }

@@ -2725,11 +2725,13 @@ impl MessagingUi {
 			ui.painter().rect_filled(rect, 8, TILE_FILL);
 		}
 		if let Some(media) = hdr {
-			let scale = (rect.width() / media.size.x).min(rect.height() / media.size.y);
-			media.paint(
-				ui,
-				egui::Rect::from_center_size(rect.center(), media.size * scale),
-			);
+			if rect.is_positive() && media.size.x > 0.0 && media.size.y > 0.0 {
+				let scale = (rect.width() / media.size.x).min(rect.height() / media.size.y);
+				media.paint(
+					ui,
+					egui::Rect::from_center_size(rect.center(), media.size * scale),
+				);
+			}
 		} else if let Some((id, image, mirror)) = video {
 			cover_image(ui, rect, id, image, mirror);
 		}
@@ -4359,17 +4361,19 @@ impl MessagingUi {
 			let has_picture = texture.is_some();
 			if let Some(texture) = texture {
 				let size = texture.size_vec2();
-				let scale = (rect.width() / size.x).min(rect.height() / size.y);
-				egui::Image::new(texture)
-					.uv(egui::Rect::from_min_max(
-						egui::pos2(1.0, 0.0),
-						egui::pos2(0.0, 1.0),
-					))
-					.corner_radius(12)
-					.paint_at(
-						ui,
-						egui::Rect::from_center_size(rect.center(), size * scale),
-					);
+				if rect.is_positive() && size.x > 0.0 && size.y > 0.0 {
+					let scale = (rect.width() / size.x).min(rect.height() / size.y);
+					egui::Image::new(texture)
+						.uv(egui::Rect::from_min_max(
+							egui::pos2(1.0, 0.0),
+							egui::pos2(0.0, 1.0),
+						))
+						.corner_radius(12)
+						.paint_at(
+							ui,
+							egui::Rect::from_center_size(rect.center(), size * scale),
+						);
+				}
 			}
 			if !has_picture || self.camera_test_requested {
 				let center = if has_picture {

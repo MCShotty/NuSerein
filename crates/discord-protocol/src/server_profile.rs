@@ -43,6 +43,9 @@ struct Member {
 struct NameStyle {
 	font_id: u32,
 	effect_id: u32,
+	#[serde(
+		deserialize_with = "crate::lossy::bounded_vec::<_, _, { model::NameStyle::MAX_COLORS }>"
+	)]
 	colors: Vec<u32>,
 }
 impl NameStyle {

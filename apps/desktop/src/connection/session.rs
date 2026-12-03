@@ -246,6 +246,7 @@ impl Connection {
             // HTTP completion loss triggers a fresh snapshot, never a repeated mutation.
             let emit=move |event| {let result=emit_scoped(event,None);if result==Err(Failure::Busy){Ok(())}else{result}};
             let result=async {
+                let gateway_proxy = api_proxy.clone();
                 let api=DiscordApi::with_proxy(secret.clone(), api_proxy)?;
                 let (user,gateway)=api.bootstrap().await?;
                 if expected_user.is_some_and(|id|id!=user.id){return Err(Failure::InvalidCredential);}
@@ -295,7 +296,7 @@ impl Connection {
                 let activity_wake=wake.clone();
                 let gateway_delivery_gate=delivery_gate.clone();
                 let mut gateway_task=AbortTask(tokio::spawn(async move {
-					let error=discord_gateway::run_with_activity_recovery_diagnostics_sync(secret,gateway,member_receive,voice_receive,gateway_reconnect,(activity_receive,presence_receive,member_query_receive,spotify_receive),Some(member_watch_receive),Some(sync_roster_input),gateway_delivery_gate,gateway_diagnostics,move |observation| {
+					let error=discord_gateway::run_with_activity_recovery_diagnostics_sync_proxy(secret,gateway,member_receive,voice_receive,gateway_reconnect,(activity_receive,presence_receive,member_query_receive,spotify_receive),Some(member_watch_receive),Some(sync_roster_input),gateway_delivery_gate,gateway_diagnostics,Some(gateway_proxy),move |observation| {
                         if activity_observed.send_if_modified(|current| { if *current == observation { false } else { *current = observation; true } }) { activity_wake.request_repaint(); }
                         Ok(())
                     },|event,epoch|{

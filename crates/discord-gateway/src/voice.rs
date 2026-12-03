@@ -170,7 +170,7 @@ impl Calls {
 			roles: vec![],
 			user: member
 				.user
-				.map(UserDto::into_model)
+				.map(|user| (*user).into_model())
 				.or_else(|| member.user_id.and_then(|id| self.users.get(&id).cloned()))?,
 			nick: member.nick.map(|n| n.chars().take(128).collect()),
 			status: None,

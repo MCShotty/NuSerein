@@ -819,6 +819,8 @@ dialog-header-close-dialog-esc = Close dialog (Esc)
 # Context: module
 dialog-module-cancel = Cancel
 # Context: module
+dialog-module-close = Close
+# Context: module
 dialog-module-delete = Delete
 # Context: module
 dialog-module-delete-channel = Delete channel?
@@ -5485,7 +5487,7 @@ inbox-clear-reminder = Clear reminder
 inbox-message-unavailable = Message unavailable
 inbox-service-availability = Availability depends on your Discord account.
 inbox-spoiler = Spoiler
-inbox-custom-reminder = Custom date and time (UTC)
+inbox-custom-reminder = Custom date and time
 inbox-set-reminder = Set reminder
 restricted-blocked-message = Blocked message
 restricted-ignored-message = Ignored message
@@ -7400,3 +7402,19 @@ friends-none-online-help = Friends who are online, idle or busy show up here. Ch
 friends-no-incoming-help = When someone sends you a friend request, it shows up here.
 friends-no-outgoing-help = Requests you send from Add Friend wait here until they are answered.
 friends-no-spam-requests-help = Requests marked as likely spam stay here, apart from your other requests.
+
+community-remove-artwork-confirm-title = Remove guide image?
+community-remove-artwork-confirm-message = This removes the image from the Server Guide immediately. This cannot be undone.
+community-remove-artwork-confirm-action = Delete image
+
+extensions-ui-remove-local-theme-title = Remove custom theme?
+extensions-ui-remove-local-theme-message = Remove { $name } and permanently delete its local theme files? This cannot be undone.
+extensions-ui-remove-local-theme-confirm = Remove theme
+
+settings-storage-clear-cache-confirm-title = Clear local cache?
+settings-storage-clear-cache-confirm-message = Cached messages and media on this device will be removed. Your login and unsent drafts will stay.
+settings-storage-clear-cache-confirm-action = Clear local cache
+
+proxy-auth-remove-confirm-title = Remove saved proxy login?
+proxy-auth-remove-confirm-message = Saved proxy credentials will be removed from your credential store immediately.
+proxy-auth-remove-confirm-action = Remove saved proxy login

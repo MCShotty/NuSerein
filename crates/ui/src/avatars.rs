@@ -151,6 +151,9 @@ fn paint_texture(
 	tint: egui::Color32,
 ) -> egui::Rect {
 	let source = texture.size_vec2();
+	if !rect.is_positive() || source.x <= 0.0 || source.y <= 0.0 {
+		return rect;
+	}
 	let image = egui::Image::new(texture).tint(tint);
 	if cover {
 		let scale = (rect.width() / source.x).max(rect.height() / source.y);
@@ -524,6 +527,8 @@ impl Avatars {
 				self.animations.remove(key);
 				self.released.remove(key);
 				self.wanted.remove(key);
+				self.effect_decoding.remove(key);
+				self.effect_reloaded.remove(key);
 				false
 			});
 		}
@@ -649,6 +654,10 @@ impl Avatars {
 				.map(|(key, _)| key.clone())
 				.expect("texture cache over budget");
 			self.animations.remove(&oldest);
+			self.released.remove(&oldest);
+			self.wanted.remove(&oldest);
+			self.effect_decoding.remove(&oldest);
+			self.effect_reloaded.remove(&oldest);
 			let removed = textures.remove(&oldest).expect("oldest texture").1;
 			*bytes -= artwork_bytes(removed.size(), mipmaps);
 		}
@@ -1072,6 +1081,9 @@ impl Avatars {
 				entry.0 = Instant::now();
 				let texture = animated_texture.as_ref().unwrap_or(&entry.1);
 				let source = texture.size_vec2();
+				if !rect.is_positive() || source.x <= 0.0 || source.y <= 0.0 {
+					return;
+				}
 				let scale = (rect.width() / source.x).max(rect.height() / source.y);
 				let uv_size = rect.size() / (source * scale);
 				let uv = egui::Rect::from_center_size(egui::pos2(0.5, 0.5), uv_size);

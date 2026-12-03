@@ -214,7 +214,10 @@ impl Permissions {
 		let mut channel_ids = BTreeSet::new();
 		if matches!(
 			&event,
-			Event::Snapshot(_) | Event::RoleRemoved { .. } | Event::UnavailableGuild(_)
+			Event::Snapshot(_)
+				| Event::Guild(_)
+				| Event::RoleRemoved { .. }
+				| Event::UnavailableGuild(_)
 		) {
 			channel_ids.extend(
 				self.channels
@@ -305,7 +308,24 @@ impl Permissions {
 					next.channels.insert(channel.id, channel);
 				}
 			}
-			Event::Guild(guild) => {
+			Event::Guild(mut guild) => {
+				if let Some(roles) = &guild.roles {
+					let valid_roles: BTreeSet<Id> = roles.iter().map(|role| role.id).collect();
+					if let Some(member) = &mut guild.member {
+						member.roles.retain(|id| valid_roles.contains(id));
+					}
+					for channel in next
+						.channels
+						.values_mut()
+						.filter(|channel| channel.guild == guild.id)
+					{
+						if let Some(overwrites) = &mut channel.overwrites {
+							overwrites.retain(|overwrite| {
+								overwrite.kind != 0 || valid_roles.contains(&overwrite.id)
+							});
+						}
+					}
+				}
 				next.guilds.insert(guild.id, guild);
 			}
 			Event::Role { guild, role } => {
@@ -694,7 +714,10 @@ impl State {
 					0
 				},
 			)
-			.map(|permissions| permissions & bits == bits)
+			.map(|permissions| {
+				let required = bits | p::VIEW_CHANNEL;
+				permissions & required == required
+			})
 	}
 	pub(crate) fn permission_time() -> i64 {
 		std::time::SystemTime::now()
@@ -933,7 +956,7 @@ impl State {
 		let Some(message) = self.timeline.get(message) else {
 			return false;
 		};
-		if message.channel != channel || message.reactions.is_none() {
+		if message.channel != channel || message.ephemeral || message.reactions.is_none() {
 			return false;
 		}
 		let existing = emoji.is_some_and(|emoji| {
@@ -1016,17 +1039,20 @@ impl State {
 				&& matches!(target.kind, 0 | 5 | 10..=12)
 				&& self.permission(channel, p::MANAGE_MESSAGES) == Some(true))
 	}
-	/// Pinning needs Manage Messages in servers; direct and group messages allow any member.
+	/// Pinning needs Pin Messages in servers; direct and group messages allow any member.
 	pub fn can_pin(&self, channel: Id, message: Id) -> bool {
 		if self.auth != AuthState::Authenticated
 			|| !self.gateway_connected
-			|| !self.can_view(channel)
+			|| !self.can_read_history(channel)
 			|| self.user.as_ref().is_none_or(|user| user.id.0 == 0)
 		{
 			return false;
 		}
 		if !self.timeline.get(message).is_some_and(|message| {
-			message.channel == channel && message.id.0 != 0 && matches!(message.kind, 0 | 19)
+			message.channel == channel
+				&& message.id.0 != 0
+				&& !message.ephemeral
+				&& matches!(message.kind, 0 | 19)
 		}) {
 			return false;
 		}
@@ -1036,7 +1062,7 @@ impl State {
 		else {
 			return false;
 		};
-		target.guild.is_none() || self.permission(channel, p::MANAGE_MESSAGES) == Some(true)
+		target.guild.is_none() || self.permission(channel, p::PIN_MESSAGES) == Some(true)
 	}
 	/// True when the current pins page lists `message`.
 	pub fn is_pinned(&self, channel: Id, message: Id) -> bool {

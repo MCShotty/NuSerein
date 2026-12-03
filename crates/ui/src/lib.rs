@@ -441,6 +441,7 @@ pub struct MessagingUi {
 	member_extent: Option<((u64, Id, u64), usize)>,
 	guild: Option<Id>,
 	navigation_channel: Option<Id>,
+	clear_selection_cache: bool,
 	pub logout_requested: bool,
 	/// Accounts remembered on this device, most recently used first.
 	pub accounts: Vec<model::SavedAccount>,
@@ -1288,6 +1289,7 @@ impl MessagingUi {
 			startup_busy: self.startup_busy,
 			startup_status: self.startup_status,
 			startup_disable_requested: self.startup_disable_requested,
+			clear_selection_cache: true,
 			..Self::default()
 		};
 		self.timeline.video.fullscreen_request = video_fullscreen_request;

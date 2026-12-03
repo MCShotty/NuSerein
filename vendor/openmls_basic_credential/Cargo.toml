@@ -35,7 +35,7 @@ name = "openmls_basic_credential"
 path = "src/lib.rs"
 
 [dependencies.ed25519-dalek]
-version = "2.0"
+version = "3.0"
 features = ["rand_core"]
 
 [dependencies.openmls_traits]

@@ -209,9 +209,9 @@ struct PreviewImage {
 	used: u64,
 	loading: bool,
 }
-#[derive(Default)]
 pub struct ExtensionUi {
 	pub proxy_auth: crate::proxy_auth::Form,
+	pub confirm_external_links: bool,
 	pub active_theme: Option<String>,
 	pub entries: Vec<ExtensionEntry>,
 	pub status: String,
@@ -219,6 +219,8 @@ pub struct ExtensionUi {
 	pub catalog_refreshing: bool,
 	pub requests: Vec<ExtensionRequest>,
 	consent: Option<Consent>,
+	opening_link: Option<String>,
+	confirm_remove_theme: Option<(String, String)>,
 	result: Option<ResultPanel>,
 	result_generation: u64,
 	discarded_in_generation: Option<u64>,
@@ -232,6 +234,36 @@ pub struct ExtensionUi {
 	theme_editor: Option<crate::theme_editor::ThemeEditor>,
 	theme_editor_visible: bool,
 	gallery_preview: Option<String>,
+}
+impl Default for ExtensionUi {
+	fn default() -> Self {
+		Self {
+			proxy_auth: Default::default(),
+			confirm_external_links: true,
+			active_theme: None,
+			entries: Vec::new(),
+			status: String::new(),
+			busy: false,
+			catalog_refreshing: false,
+			requests: Vec::new(),
+			consent: None,
+			opening_link: None,
+			confirm_remove_theme: None,
+			result: None,
+			result_generation: 0,
+			discarded_in_generation: None,
+			error: None,
+			message_actions: Arc::default(),
+			themes: false,
+			query: String::new(),
+			previews: BTreeMap::new(),
+			preview_clock: 0,
+			enlarged: None,
+			theme_editor: None,
+			theme_editor_visible: false,
+			gallery_preview: None,
+		}
+	}
 }
 impl ExtensionUi {
 	pub fn editing_theme(&self) -> bool {
@@ -939,6 +971,8 @@ impl ExtensionUi {
 		self.error = None;
 		self.result = None;
 		self.consent = None;
+		self.opening_link = None;
+		self.confirm_remove_theme = None;
 		self.requests.clear();
 		self.previews.clear();
 		self.enlarged = None;
@@ -946,6 +980,13 @@ impl ExtensionUi {
 	pub fn remove_runtime(&mut self, id: &str) {
 		if self.result.as_ref().is_some_and(|result| result.id == id) {
 			self.result = None;
+		}
+		if self
+			.confirm_remove_theme
+			.as_ref()
+			.is_some_and(|(target, _)| target == id)
+		{
+			self.confirm_remove_theme = None;
 		}
 		self.requests.retain(
 			|request| !matches!(request, ExtensionRequest::Invoke { id: plugin, .. } if plugin == id),
@@ -1529,6 +1570,40 @@ impl ExtensionUi {
 				});
 		}
 		self.preview_modal(ui.ctx());
+		if let Some((id, name)) = self.confirm_remove_theme.clone() {
+			let still_removable = self.entries.iter().any(|entry| {
+				entry.manifest.id == id
+					&& entry.local_theme
+					&& entry.enabled
+					&& !entry.cleanup_pending
+			});
+			if !still_removable {
+				self.confirm_remove_theme = None;
+			} else {
+				match crate::dialog::Confirm::new(
+					"remove-local-theme",
+					"extensions-ui-remove-local-theme-title",
+					crate::i18n::translate_args(
+						"extensions-ui-remove-local-theme-message",
+						&[("name", &name)],
+					),
+				)
+				.danger()
+				.confirm_label("extensions-ui-remove-local-theme-confirm")
+				.enabled(!self.busy)
+				.show(ui.ctx())
+				{
+					Some(crate::dialog::Choice::Confirmed) => {
+						self.confirm_remove_theme = None;
+						disable = Some(id);
+					}
+					Some(crate::dialog::Choice::Cancelled) => {
+						self.confirm_remove_theme = None;
+					}
+					None => {}
+				}
+			}
+		}
 		if let Some(entry) = enable {
 			self.offer_import(entry);
 		}
@@ -1631,7 +1706,12 @@ impl ExtensionUi {
 							))
 							.clicked()
 					{
-						*disable = Some(entry.manifest.id.clone());
+						if entry.local_theme {
+							self.confirm_remove_theme =
+								Some((entry.manifest.id.clone(), entry.manifest.name.clone()));
+						} else {
+							*disable = Some(entry.manifest.id.clone());
+						}
 					}
 					ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
 						ui.add(
@@ -1959,8 +2039,10 @@ impl ExtensionUi {
 	}
 	fn consent_modal(&mut self, ctx: &egui::Context, colors: &design::Palette) {
 		let Some(mut consent) = self.consent.take() else {
+			self.opening_link = None;
 			return;
 		};
+		let link_overlay = self.opening_link.is_some();
 		let mut close = false;
 		let theme = consent.entry.manifest.kind == ExtensionKind::Theme;
 		let illustrated =
@@ -2084,14 +2166,17 @@ impl ExtensionUi {
 										colors.sidebar.to_opaque(),
 									);
 								});
-								if !consent.entry.manifest.source.is_empty() {
-									ui.hyperlink_to(
-										egui::RichText::new(crate::i18n::translate(
-											"extensions-ui-consent-modal-view-source",
-										))
-										.size(12.0),
-										&consent.entry.manifest.source,
-									);
+								if !consent.entry.manifest.source.is_empty()
+									&& ui
+										.link(
+											egui::RichText::new(crate::i18n::translate(
+												"extensions-ui-consent-modal-view-source",
+											))
+											.size(12.0),
+										)
+										.clicked()
+								{
+									self.opening_link = Some(consent.entry.manifest.source.clone());
 								}
 							});
 						});
@@ -2225,8 +2310,15 @@ impl ExtensionUi {
 				.clicked();
 			});
 		});
-		if !close && !response.close {
+		crate::markdown::confirm_external_link(
+			ctx,
+			&mut self.opening_link,
+			self.confirm_external_links,
+		);
+		if !close && (link_overlay || !response.close) {
 			self.consent = Some(consent);
+		} else {
+			self.opening_link = None;
 		}
 	}
 	pub(crate) fn reset_theme_shortcut(&mut self, ctx: &egui::Context) {
@@ -2333,6 +2425,7 @@ impl ExtensionUi {
 		if !proxy {
 			self.proxy_auth.clear_draft();
 		}
+		let proxy_overlay = self.proxy_auth.overlay_open();
 		let mut close = false;
 		let response = crate::dialog::Dialog::new("extension-result", title)
 			.subtitle(crate::i18n::translate(if rich {
@@ -2412,7 +2505,11 @@ impl ExtensionUi {
 						&& crate::dialog::action(
 							ui,
 							crate::extension_app::effect_button(effect),
-							crate::dialog::Action::Primary,
+							if crate::extension_app::effect_is_destructive(effect) {
+								crate::dialog::Action::Danger
+							} else {
+								crate::dialog::Action::Primary
+							},
 						)
 						.clicked()
 					{
@@ -2468,7 +2565,7 @@ impl ExtensionUi {
 				},
 			);
 		}
-		if !close && !response.close && !applied {
+		if !close && (proxy_overlay || !response.close) && !applied {
 			self.result = Some(result);
 		} else {
 			self.proxy_auth.clear_draft();
@@ -3622,5 +3719,131 @@ mod tests {
 		));
 		assert!(apply_proposal(&mut state, &context, "changed"));
 		assert_eq!(state.drafts[&Id(1)], "changed");
+	}
+
+	#[test]
+	fn local_theme_removal_and_consent_source_link_require_confirmation() {
+		let ctx = egui::Context::default();
+		crate::design::apply(&ctx);
+		let mut extensions = ExtensionUi::default();
+		extensions.select_themes(true);
+		let mut custom = entry();
+		custom.local_theme = true;
+		custom.enabled = true;
+		custom.manifest.kind = ExtensionKind::Theme;
+		custom.manifest.capabilities.clear();
+		custom.manifest.name = "Synthetic Custom Theme".into();
+		extensions.set_entries(vec![custom]);
+
+		let labels = frame(&ctx, &mut extensions, 900.0, vec![]);
+		extensions.requests.clear();
+		click(&ctx, &mut extensions, 900.0, &labels, "Remove");
+		assert!(
+			extensions.requests.is_empty(),
+			"clicking Remove on a local theme must wait for confirmation"
+		);
+		let _ = frame(&ctx, &mut extensions, 900.0, vec![]);
+		let labels = frame(&ctx, &mut extensions, 900.0, vec![]);
+		click(&ctx, &mut extensions, 900.0, &labels, "Cancel");
+		assert!(extensions.requests.is_empty());
+
+		let labels = frame(&ctx, &mut extensions, 900.0, vec![]);
+		click(&ctx, &mut extensions, 900.0, &labels, "Remove");
+		let _ = frame(&ctx, &mut extensions, 900.0, vec![]);
+		let labels = frame(&ctx, &mut extensions, 900.0, vec![]);
+		click(&ctx, &mut extensions, 900.0, &labels, "Remove theme");
+		assert!(matches!(
+			extensions.requests.as_slice(),
+			[ExtensionRequest::Disable { id }] if id == "synthetic.words"
+		));
+
+		// Consent "View source" routes through confirm_external_link instead of opening immediately.
+		let mut shop = ExtensionUi::default();
+		shop.offer_import(entry());
+		let step = |shop: &mut ExtensionUi, events| {
+			let mut labels = Vec::new();
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(900.0, 1000.0),
+					)),
+					focused: true,
+					events,
+					..Default::default()
+				},
+				|ui| shop.settings(ui, &State::default()),
+			);
+			for shape in &output.shapes {
+				crate::test_ui::visual_text(&shape.shape, &mut labels);
+			}
+			let opened = output
+				.platform_output
+				.commands
+				.iter()
+				.filter_map(|cmd| match cmd {
+					egui::OutputCommand::OpenUrl(open) => Some(open.url.clone()),
+					_ => None,
+				})
+				.collect::<Vec<_>>();
+			output.drop_without_applying_deltas();
+			(labels, opened)
+		};
+		let _ = step(&mut shop, vec![]);
+		let (labels, opened) = step(&mut shop, vec![]);
+		assert!(opened.is_empty());
+		let pos = labels
+			.iter()
+			.rfind(|(text, _)| text == "View source")
+			.unwrap()
+			.1
+			.center();
+		for pressed in [true, false] {
+			let (_, opened) = step(
+				&mut shop,
+				vec![
+					egui::Event::PointerMoved(pos),
+					egui::Event::PointerButton {
+						pos,
+						button: egui::PointerButton::Primary,
+						pressed,
+						modifiers: egui::Modifiers::NONE,
+					},
+				],
+			);
+			assert!(
+				opened.is_empty(),
+				"View source must require link confirmation"
+			);
+		}
+		assert!(shop.opening_link.is_some());
+		let _ = step(&mut shop, vec![]);
+		let (labels, _) = step(&mut shop, vec![]);
+		let cancel = labels
+			.iter()
+			.rfind(|(text, _)| text == "Cancel")
+			.unwrap()
+			.1
+			.center();
+		for pressed in [true, false] {
+			let (_, opened) = step(
+				&mut shop,
+				vec![
+					egui::Event::PointerMoved(cancel),
+					egui::Event::PointerButton {
+						pos: cancel,
+						button: egui::PointerButton::Primary,
+						pressed,
+						modifiers: egui::Modifiers::NONE,
+					},
+				],
+			);
+			assert!(opened.is_empty());
+		}
+		assert!(shop.opening_link.is_none());
+		assert!(
+			shop.consent.is_some(),
+			"cancelling link confirmation keeps consent open"
+		);
 	}
 }

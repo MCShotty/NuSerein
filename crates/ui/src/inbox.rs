@@ -65,19 +65,29 @@ impl Controls {
 			egui::Popup::from_toggle_button_response(&trigger)
 				.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
 				.show(|ui| {
+					let now_utc = time::OffsetDateTime::now_utc();
 					if self
 						.reminder
 						.as_ref()
 						.is_none_or(|draft| draft.popup != popup)
 					{
 						self.close_reminder(ui.ctx());
+						let default_at =
+							crate::local_time::local(now_utc + time::Duration::hours(1));
 						self.reminder = Some(ReminderDraft {
 							popup,
-							custom: String::new(),
+							custom: format!(
+								"{:04}-{:02}-{:02} {:02}:{:02}",
+								default_at.year(),
+								u8::from(default_at.month()),
+								default_at.day(),
+								default_at.hour(),
+								default_at.minute(),
+							),
 						});
 					}
 					let draft = self.reminder.as_mut().expect("open reminder draft");
-					let now = time::OffsetDateTime::now_utc().unix_timestamp_nanos();
+					let now = now_utc.unix_timestamp_nanos();
 					let mut due = None;
 					for (seconds, label) in [
 						(3600, "inbox-in-hour"),
@@ -197,10 +207,12 @@ fn custom_reminder(value: &str, now: i128) -> Option<i128> {
 	let format =
 		time::format_description::parse_borrowed::<2>("[year]-[month]-[day] [hour]:[minute]")
 			.ok()?;
-	let at = time::PrimitiveDateTime::parse(value, &format)
-		.ok()?
-		.assume_utc()
-		.unix_timestamp_nanos();
+	let _ = time::PrimitiveDateTime::parse(value, &format).ok()?;
+	let candidates = crate::local_time::wall_time(value);
+	let [at] = candidates.as_slice() else {
+		return None;
+	};
+	let at = at.unix_timestamp_nanos();
 	(at > now && at - now <= 366 * 86400 * 1_000_000_000_i128).then_some(at)
 }
 
@@ -1022,6 +1034,20 @@ mod tests {
 		] {
 			assert_eq!(custom_reminder(text, now), None);
 		}
+		let _zone = crate::local_time::pin_timezone("America/New_York");
+		assert_eq!(
+			custom_reminder("2026-10-18 12:00", now),
+			Some(now + (86400 + 4 * 3600) * 1_000_000_000)
+		);
+		// DST spring-forward gap and fall-back fold are rejected rather than guessed.
+		let march_now = time::OffsetDateTime::parse(
+			"2026-03-01T12:00:00Z",
+			&time::format_description::well_known::Rfc3339,
+		)
+		.unwrap()
+		.unix_timestamp_nanos();
+		assert_eq!(custom_reminder("2026-03-08 02:30", march_now), None);
+		assert_eq!(custom_reminder("2026-11-01 01:30", now), None);
 	}
 
 	#[test]

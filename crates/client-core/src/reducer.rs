@@ -1504,6 +1504,7 @@ impl State {
 					}
 				}
 				if r.is_ok() {
+					self.timeline_unvalidated_load = false;
 					self.finish_history_navigation(channel, request);
 					self.freshness = if self.gateway_connected {
 						Freshness::Fresh
@@ -1843,6 +1844,17 @@ impl State {
 		self.enforce_resident_budget();
 	}
 	pub(super) fn remove_channels(&mut self, removed: &BTreeSet<Id>) {
+		if self
+			.application_commands
+			.scope
+			.is_some_and(|scope| removed.contains(&scope))
+			|| self
+				.application_commands
+				.loading_channel
+				.is_some_and(|channel| removed.contains(&channel))
+		{
+			self.application_commands.clear();
+		}
 		self.voice
 			.channel_statuses
 			.retain(|channel, _| !removed.contains(channel));
@@ -1891,6 +1903,7 @@ impl State {
 			self.reply = None;
 			self.invalidate_members();
 			self.timeline.clear();
+			self.timeline_unvalidated_load = false;
 			self.freshness = Freshness::Unavailable;
 			self.cancel_history();
 			self.status = "Conversation no longer available in navigation";

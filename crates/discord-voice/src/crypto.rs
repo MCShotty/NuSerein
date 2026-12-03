@@ -606,7 +606,7 @@ impl Dave {
 		if transition == 0 {
 			self.execute(transition)?;
 		} else {
-			self.ready = was_ready;
+			self.ready = was_ready && !self.has_departed_group_member();
 		}
 		Ok(transition)
 	}
@@ -648,6 +648,20 @@ impl Dave {
 		}
 		Ok(())
 	}
+	fn has_departed_group_member(&self) -> bool {
+		self.peer.is_none()
+			&& self.session.get_user_ids().is_some_and(|ids| {
+				ids.iter()
+					.any(|id| *id != self.own && !self.announced.contains(id))
+			})
+	}
+	/// Whether announced peers are awaiting MLS group addition or a departed guild member awaits removal.
+	pub fn awaiting_group_sync(&self) -> bool {
+		self.announced
+			.iter()
+			.any(|&user| user != self.own && !self.is_group_member(user))
+			|| self.has_departed_group_member()
+	}
 	/// A transition Discord has prepared but not yet executed.
 	pub fn transitioning(&self) -> bool {
 		self.pending.is_some() || self.pending_protocol.is_some()
@@ -678,7 +692,7 @@ impl Dave {
 		}
 		self.validate_group()?;
 		self.pending = None;
-		self.ready = true;
+		self.ready = !self.has_departed_group_member();
 		Ok(())
 	}
 }

@@ -2102,18 +2102,18 @@ connection plugin. Explicit disable removes its package/data using the existing
 bounded cleanup path and restores the remaining selected route or Direct.
 
 One validated mode and at most 2,048 UTF-8 bytes of credential-free endpoint
-configuration are coalesced in a watch channel. The API task caches the current
-client pool and snapshots it for new requests; it never builds clients while
-rendering. Already-started requests can finish using the prior route, including
-across a configuration change. Global plugin package, invocation, storage and
+configuration are coalesced in a watch channel. The API and Gateway tasks cache the current
+route and snapshot it for new requests or WebSocket `CONNECT` tunnels; clients are never built while
+rendering. Already-started REST requests can finish using the prior route, while active Gateway sessions reconnect onto the updated route.
+Global plugin package, invocation, storage and
 queue budgets remain the existing extension limits. Invalid initial configuration
-blocks REST routing rather than quietly using Direct; runtime failures retain
+blocks REST and Gateway routing rather than quietly using Direct; runtime failures retain
 an already selected route until repaired or explicitly disabled.
 
 Automatic mode reads bounded validated HTTP/HTTPS proxy environment values,
 including `NO_PROXY` selection. These values are never supplied to plugins,
 written to plugin data or included in errors. URL credentials are unsupported.
-The Gateway, media/CDN, updater, extension downloads, webviews and voice transport
+Media/CDN, updater, extension downloads, webviews and voice transport
 keep their existing routing. No new network listener or telemetry is introduced.
 
 Proxy authentication uses one device-wide, profile-scoped OS credential entry,
@@ -2127,9 +2127,9 @@ pause configured manual routing, rather than sending credentials to another endp
 The plugin receives no proxy username/password fields. Demo neither reads nor writes
 proxy credentials.
 
-Accepting Save or Remove pauses new REST client acquisition immediately, before
+Accepting Save or Remove pauses new REST and Gateway acquisition immediately, before
 the credential-store job completes. A failed deletion leaves routing paused; it
-does not resume stored credentials. In-flight requests retain their earlier
+does not resume stored credentials. In-flight REST requests retain their earlier
 snapshot. Rejected saves retain the credential draft until a valid job can start.
 
 The embed image lightbox retains one cloned, validated media reference (at most

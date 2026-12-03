@@ -11,6 +11,7 @@ mod interactions;
 mod login_tests;
 mod member_search;
 mod presence;
+mod proxy;
 #[cfg(test)]
 mod recovery_tests;
 pub mod roster;
@@ -35,12 +36,9 @@ use tokio::{
 	sync::{Notify, mpsc, watch},
 	time::{Instant, interval_at, sleep, timeout},
 };
-use tokio_tungstenite::{
-	connect_async_with_config,
-	tungstenite::{
-		Error as WsError, Message as Frame, client::IntoClientRequest,
-		handshake::client::Request as WsRequest, http::header, protocol::WebSocketConfig,
-	},
+use tokio_tungstenite::tungstenite::{
+	Error as WsError, Message as Frame, client::IntoClientRequest,
+	handshake::client::Request as WsRequest, http::header, protocol::WebSocketConfig,
 };
 use zeroize::Zeroizing;
 
@@ -495,17 +493,39 @@ fn validate_member_ranges(ranges: &[[usize; 2]]) -> bool {
 }
 
 fn subscription_span(ranges: &[[usize; 2]]) -> (usize, usize) {
-	let viewport = if ranges.len() >= 2
-		&& ranges[0] == [0, 99]
-		&& ranges[1][0] > ranges[0][1].saturating_add(1)
-	{
-		&ranges[1..]
-	} else {
-		ranges
+	let viewport = match ranges {
+		[first, second, ..] if *first == [0, 99] && second[0] > first[1].saturating_add(1) => {
+			&ranges[1..]
+		}
+		_ => ranges,
 	};
-	let start = viewport[0][0];
-	let end = viewport[viewport.len() - 1][1];
-	(start, end - start + 1)
+	let Some(&[start, _]) = viewport.first() else {
+		return (0, 0);
+	};
+	let end = viewport.last().map_or(start, |&[_, end]| end);
+	if end < start {
+		return (start, 0);
+	}
+	(start, end.saturating_sub(start).saturating_add(1))
+}
+
+fn sanitize_user_note(raw: Option<&str>) -> String {
+	const MAX_NOTE_BYTES: usize = 256;
+	let Some(raw) = raw else {
+		return String::new();
+	};
+	let mut out = String::with_capacity(raw.len().min(MAX_NOTE_BYTES));
+	for ch in raw.chars() {
+		if ch.is_control() && !matches!(ch, '\n' | '\t') {
+			continue;
+		}
+		if out.len().saturating_add(ch.len_utf8()) > MAX_NOTE_BYTES {
+			break;
+		}
+		out.push(ch);
+	}
+	out.shrink_to_fit();
+	out
 }
 
 fn subscription_packet(
@@ -862,12 +882,14 @@ impl ActiveMembers {
 	fn retarget_ranges(&mut self, ranges: Vec<[usize; 2]>) {
 		let (new_start, new_len) = subscription_span(&ranges);
 		let new_len = new_len.min(200);
-		let new_end = new_start + new_len.saturating_sub(1);
+		let new_end = new_start.saturating_add(new_len.saturating_sub(1));
 		let mut next = vec![None; new_len];
-		for (offset, slot) in self.slots.iter().enumerate() {
-			let absolute = self.start + offset;
-			if absolute >= new_start && absolute <= new_end {
-				next[absolute - new_start] = slot.clone();
+		if new_len > 0 {
+			for (offset, slot) in self.slots.iter().enumerate() {
+				let absolute = self.start.saturating_add(offset);
+				if absolute >= new_start && absolute <= new_end {
+					next[absolute - new_start] = slot.clone();
+				}
 			}
 		}
 		let has_people = next
@@ -1573,7 +1595,52 @@ pub async fn run_with_activity_recovery_diagnostics_sync(
 	observe: impl Fn(ActivityObservation) -> Result<(), Failure> + Sync,
 	emit: impl Fn(Event, u64) -> Result<(), Failure>,
 ) -> Result<(), Failure> {
-	run_observed(
+	run_with_activity_recovery_diagnostics_sync_proxy(
+		secret,
+		initial_url,
+		subscriptions,
+		controls,
+		reconnect,
+		activity,
+		member_watches,
+		roster,
+		delivery,
+		diagnostics,
+		None,
+		observe,
+		emit,
+	)
+	.await
+}
+
+/// As `run_with_activity_recovery_diagnostics_sync`, tunneling WebSocket dials through `proxy`
+/// (`None` pauses dialing until configured; route changes reconnect cleanly without direct fallback).
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub async fn run_with_activity_recovery_diagnostics_sync_proxy<F, A>(
+	secret: Arc<SessionSecret>,
+	initial_url: String,
+	subscriptions: watch::Receiver<Option<MemberSubscription>>,
+	controls: mpsc::Receiver<client_core::voice::Command>,
+	reconnect: Arc<Notify>,
+	activity: (
+		watch::Receiver<Option<discord_protocol::rpc::Activity>>,
+		watch::Receiver<model::OwnPresence>,
+		watch::Receiver<[Option<client_core::member_search::Request>; 2]>,
+		watch::Receiver<Option<discord_protocol::spotify::Activity>>,
+	),
+	member_watches: Option<watch::Receiver<Option<MemberWatch>>>,
+	roster: Option<roster::RosterInput>,
+	delivery: watch::Receiver<DeliveryState>,
+	diagnostics: Arc<Mutex<ConnectionDiagnostics>>,
+	proxy: Option<watch::Receiver<Option<discord_api::ApiProxy>>>,
+	observe: A,
+	emit: F,
+) -> Result<(), Failure>
+where
+	A: Fn(ActivityObservation) -> Result<(), Failure> + Sync,
+	F: Fn(Event, u64) -> Result<(), Failure>,
+{
+	run_observed_with_proxy(
 		secret,
 		initial_url,
 		subscriptions,
@@ -1590,6 +1657,7 @@ pub async fn run_with_activity_recovery_diagnostics_sync(
 		Some(&reconnect),
 		Some(delivery),
 		diagnostics,
+		proxy,
 		emit,
 		#[cfg(test)]
 		None,
@@ -1659,11 +1727,41 @@ async fn run_observed(
 	secret: Arc<SessionSecret>,
 	initial_url: String,
 	subscriptions: watch::Receiver<Option<MemberSubscription>>,
+	voice_controls: mpsc::Receiver<client_core::voice::Command>,
+	activity: Option<ActivityInput<'_>>,
+	reconnect: Option<&Notify>,
+	delivery: Option<watch::Receiver<DeliveryState>>,
+	diagnostics: Arc<Mutex<ConnectionDiagnostics>>,
+	emit: impl Fn(Event, u64) -> Result<(), Failure>,
+	#[cfg(test)] test_endpoints: Option<(&str, &str)>,
+) -> Result<(), Failure> {
+	run_observed_with_proxy(
+		secret,
+		initial_url,
+		subscriptions,
+		voice_controls,
+		activity,
+		reconnect,
+		delivery,
+		diagnostics,
+		None,
+		emit,
+		#[cfg(test)]
+		test_endpoints,
+	)
+	.await
+}
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_observed_with_proxy(
+	secret: Arc<SessionSecret>,
+	initial_url: String,
+	subscriptions: watch::Receiver<Option<MemberSubscription>>,
 	mut voice_controls: mpsc::Receiver<client_core::voice::Command>,
 	activity: Option<ActivityInput<'_>>,
 	reconnect: Option<&Notify>,
 	delivery: Option<watch::Receiver<DeliveryState>>,
 	diagnostics: Arc<Mutex<ConnectionDiagnostics>>,
+	proxy: Option<watch::Receiver<Option<discord_api::ApiProxy>>>,
 	emit: impl Fn(Event, u64) -> Result<(), Failure>,
 	#[cfg(test)] test_endpoints: Option<(&str, &str)>,
 ) -> Result<(), Failure> {
@@ -1682,6 +1780,7 @@ async fn run_observed(
 			reconnect,
 			delivery.clone(),
 			diagnostics.clone(),
+			proxy.clone(),
 			limits.clone(),
 			recovering,
 			|event| emit(event, epoch),
@@ -1758,6 +1857,7 @@ async fn run_observed_inner(
 	reconnect: Option<&Notify>,
 	mut delivery: Option<watch::Receiver<DeliveryState>>,
 	diagnostics: Arc<Mutex<ConnectionDiagnostics>>,
+	mut proxy: Option<watch::Receiver<Option<discord_api::ApiProxy>>>,
 	limits: Arc<Mutex<outgoing::Cooldowns>>,
 	recovering: bool,
 	emit: impl Fn(Event) -> Result<(), Failure>,
@@ -1839,8 +1939,10 @@ async fn run_observed_inner(
 	let mut immediate_reconnect_used = false;
 	let mut queries = member_search::Search::default();
 	let mut last_dial_detail: Option<String> = None;
+	let mut proxy_open = proxy.is_some();
 	// Initial login is bounded, but an established session must survive long outages.
 	while was_ready || attempt < 6 {
+		let mut route_changed = false;
 		if attempt == 0 {
 			let penalty = limits
 				.lock()
@@ -1875,6 +1977,42 @@ async fn run_observed_inner(
 				.await;
 			}
 		}
+		let active_proxy = if let Some(rx) = proxy.as_mut() {
+			loop {
+				if delivery.as_ref().is_some_and(|d| {
+					let state = *d.borrow();
+					state.blocked || state.generation != delivery_epoch
+				}) {
+					return Err(Failure::Busy);
+				}
+				if let Some(route) = rx.borrow_and_update().clone() {
+					route.validate().map_err(|_| Failure::Protocol)?;
+					break route;
+				}
+				if !proxy_open {
+					return Err(Failure::Protocol);
+				}
+				tokio::select! {
+					changed = rx.changed() => {
+						if changed.is_err() {
+							return Err(Failure::Protocol);
+						}
+					}
+					changed = async {
+						match delivery.as_mut() {
+							Some(d) => d.changed().await,
+							None => std::future::pending().await,
+						}
+					}, if delivery_open => {
+						if changed.is_err() {
+							delivery_open = false;
+						}
+					}
+				}
+			}
+		} else {
+			discord_api::ApiProxy::Direct
+		};
 		// The imminent fresh dial already satisfies a queued recovery request.
 		// In particular, Disconnected can synchronously queue one while an
 		// immediate server-directed reconnect deliberately skips the backoff.
@@ -1889,6 +2027,7 @@ async fn run_observed_inner(
 				if url == initial_url { initial } else { resume }
 			},
 		);
+		let proxy_target = proxy::resolve_gateway_proxy(&active_proxy, url)?;
 		// Application admission already coalesces optional messages; TCP_NODELAY
 		// keeps small heartbeat and Stop packets out of Nagle/delayed-ACK waits.
 		let config = WebSocketConfig::default()
@@ -1910,7 +2049,7 @@ async fn run_observed_inner(
 		let Some(connection) = recoverable_wait(
 			timeout(
 				Duration::from_secs(15),
-				connect_async_with_config(request, Some(config), true),
+				proxy::dial_gateway(request, config, proxy_target),
 			),
 			if was_ready { reconnect } else { None },
 		)
@@ -2083,6 +2222,15 @@ async fn run_observed_inner(
 				state.blocked || state.generation != delivery_epoch
 			}) {
 				return Err(Failure::Busy);
+			}
+			if proxy_open
+				&& proxy
+					.as_mut()
+					.is_some_and(|rx| rx.borrow_and_update().as_ref() != Some(&active_proxy))
+			{
+				route_changed = true;
+				skip_backoff = true;
+				break;
 			}
 			if watches_open && member_watches.has_changed().unwrap_or(false) {
 				writer.clear_queries(queries.watch(&member_watches.borrow_and_update()));
@@ -2265,6 +2413,15 @@ async fn run_observed_inner(
 				changed=async {match delivery.as_mut() {Some(d)=>d.changed().await,None=>std::future::pending().await}}, if delivery_open => {
 					if changed.is_err(){delivery_open=false;}else if delivery.as_ref().is_some_and(|d| {let state=*d.borrow();state.blocked || state.generation!=delivery_epoch}){return Err(Failure::Busy);}
 				}
+				changed=async {match proxy.as_mut() {Some(rx)=>rx.changed().await,None=>std::future::pending().await}}, if proxy_open => {
+					if changed.is_err() {
+						proxy_open = false;
+					} else if proxy.as_mut().is_some_and(|rx| rx.borrow_and_update().as_ref() != Some(&active_proxy)) {
+						route_changed = true;
+						skip_backoff = true;
+						break;
+					}
+				}
 				changed=writer.progress.changed() => {
 					if changed.is_err() {record(ConnectionReason::SocketWrite,None,attempt,writer.occupancy());break;}
 					let progress=*writer.progress.borrow_and_update();
@@ -2401,6 +2558,12 @@ async fn run_observed_inner(
 				changed=subscriptions.changed(), if subscriptions_open && ready_at.is_some() && writer.optional_capacity(2) => {
 					subscriptions_open=changed.is_ok();
 					let next = subscriptions.borrow().clone();
+					if let Some(next_sub) = next.as_ref()
+						&& ((!next_sub.thread && !validate_member_ranges(&next_sub.ranges))
+							|| next_sub.list_id.len() > 32)
+					{
+						return Err(Failure::Protocol);
+					}
 					let mut range_only = false;
 					let same_list = subscriptions_open && (active_members.as_ref().is_some_and(|active|active.awaiting_sync || active.synced)) && active_members.as_ref().is_some_and(|active| {
 						next.as_ref().is_some_and(|next| {
@@ -2410,6 +2573,11 @@ async fn run_observed_inner(
 					if same_list
 						&& let (Some(active), Some(next)) = (active_members.as_mut(), next.as_ref())
 					{
+						if (!next.thread && !validate_member_ranges(&next.ranges))
+							|| next.list_id.len() > 32
+						{
+							return Err(Failure::Protocol);
+						}
 						let same_identity = next.channel == active.subscription.channel
 							&& next.request == active.subscription.request;
 						if same_identity && next.ranges == active.subscription.ranges {continue;}
@@ -2745,10 +2913,54 @@ async fn run_observed_inner(
 									"CHANNEL_RECIPIENT_ADD" => {let d:RecipientAdded=decode(packet.d.get().as_bytes()).map_err(|_|Failure::Protocol)?;emit(Event::RecipientAdded {channel:d.channel_id,user:d.user.into_model()})?;}
 									"CHANNEL_RECIPIENT_REMOVE" => {let d:RecipientRemoved=decode(packet.d.get().as_bytes()).map_err(|_|Failure::Protocol)?;if owner_id==Some(d.user.id) {calls.allowed.remove(&d.channel_id);}emit(Event::RecipientRemoved {channel:d.channel_id,user:d.user.id})?;}
 									"USER_NOTE_UPDATE" => {
+										struct BoundedNote(String);
+										impl<'de> serde::Deserialize<'de> for BoundedNote {
+											fn deserialize<D: serde::Deserializer<'de>>(
+												deserializer: D,
+											) -> Result<Self, D::Error> {
+												struct NoteVisitor;
+												impl serde::de::Visitor<'_> for NoteVisitor {
+													type Value = BoundedNote;
+													fn expecting(
+														&self,
+														f: &mut std::fmt::Formatter<'_>,
+													) -> std::fmt::Result {
+														f.write_str("a user note string")
+													}
+													fn visit_str<E: serde::de::Error>(
+														self,
+														v: &str,
+													) -> Result<Self::Value, E> {
+														Ok(BoundedNote(sanitize_user_note(Some(v))))
+													}
+													fn visit_string<E: serde::de::Error>(
+														self,
+														v: String,
+													) -> Result<Self::Value, E> {
+														Ok(BoundedNote(sanitize_user_note(Some(&v))))
+													}
+												}
+												deserializer.deserialize_str(NoteVisitor)
+											}
+										}
 										#[derive(serde::Deserialize)]
-										struct NoteUpdate { id: Id, note: Option<String> }
-										let note: NoteUpdate = decode(packet.d.get().as_bytes()).map_err(|_| Failure::Protocol)?;
-										emit(Event::UserAction(client_core::user_actions::Event::NoteChanged { user: note.id, text: note.note.unwrap_or_default() }))?;
+										struct NoteUpdate {
+											id: Id,
+											#[serde(default)]
+											note: Option<BoundedNote>,
+										}
+										let note: NoteUpdate =
+											decode(packet.d.get().as_bytes()).map_err(|_| Failure::Protocol)?;
+										if note.id.0 == 0 {
+											return Err(Failure::Protocol);
+										}
+										let text = note.note.map_or_else(String::new, |n| n.0);
+										emit(Event::UserAction(
+											client_core::user_actions::Event::NoteChanged {
+												user: note.id,
+												text,
+											},
+										))?;
 									}
 									"RELATIONSHIP_ADD" | "RELATIONSHIP_UPDATE" | "RELATIONSHIP_REMOVE" => {
 										let relationship: discord_protocol::relationships::Relationship = decode(packet.d.get().as_bytes()).map_err(|_| Failure::ProtocolAt("Unsupported relationship update"))?;
@@ -3019,7 +3231,9 @@ async fn run_observed_inner(
 			state.failed();
 		}
 
-		attempt = next_attempt(attempt, ready_at.map(|ready| ready.elapsed()));
+		if !(route_changed && !was_ready) {
+			attempt = next_attempt(attempt, ready_at.map(|ready| ready.elapsed()));
+		}
 	}
 	if let Some(detail) = last_dial_detail {
 		return Err(diagnosed(emit, Failure::Network, detail));
@@ -5741,6 +5955,246 @@ mod member_tests {
 		.unwrap();
 		assert!(list.synced);
 		assert_eq!(person(&list, 0).user.id, Id(210));
+	}
+
+	#[tokio::test]
+	async fn subscription_span_never_panics_and_invalid_retarget_ranges_are_rejected() {
+		assert_eq!(subscription_span(&[]), (0, 0));
+		assert_eq!(subscription_span(&[[500, 100]]), (500, 0));
+		assert_eq!(subscription_span(&[[0, usize::MAX]]), (0, usize::MAX));
+		assert_eq!(
+			subscription_span(&[[usize::MAX, usize::MAX]]),
+			(usize::MAX, 1)
+		);
+
+		let mut active = ActiveMembers::new(MemberSubscription {
+			thread: false,
+			guild: Id(1),
+			channel: Id(2),
+			request: 1,
+			list_id: "everyone".into(),
+			ranges: vec![[0, 99]],
+		});
+		active.retarget_ranges(vec![]);
+		assert_eq!(active.slots.len(), 0);
+		active.retarget_ranges(vec![[500, 100]]);
+		assert_eq!(active.slots.len(), 0);
+		active.retarget_ranges(vec![[usize::MAX, usize::MAX]]);
+		assert_eq!(active.slots.len(), 1);
+
+		// End-to-end check: sending invalid ranges on the active list returns Err(Failure::Protocol) instead of panicking.
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let endpoint = format!("ws://{}/", listener.local_addr().unwrap());
+		let (selection, receive) = watch::channel(Some(MemberSubscription {
+			thread: false,
+			guild: Id(1),
+			channel: Id(2),
+			request: 1,
+			list_id: "everyone".into(),
+			ranges: vec![[0, 99]],
+		}));
+		let subscribed = Arc::new(Notify::new());
+		let subscribed_wait = subscribed.clone();
+		let server = async move {
+			let (stream, _) = listener.accept().await.unwrap();
+			let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+			socket
+				.send(Frame::Text(
+					serde_json::json!({"op":10,"d":{"heartbeat_interval":60000}})
+						.to_string()
+						.into(),
+				))
+				.await
+				.unwrap();
+			let _ = socket.next().await.unwrap().unwrap();
+			socket
+				.send(Frame::Text(
+					serde_json::json!({
+						"op": 0,
+						"t": "READY",
+						"s": 1,
+						"d": {
+							"user": {"id": "1", "username": "Synthetic"},
+							"session_id": "synthetic-range-session",
+							"resume_gateway_url": "wss://gateway.discord.gg/",
+							"users": [],
+							"guilds": [{"id": "1", "name": "Guild", "owner_id": "1", "roles": [], "channels": [{"id": "2", "type": 0, "name": "general", "permission_overwrites": []}]}],
+							"private_channels": []
+						}
+					})
+					.to_string()
+					.into(),
+				))
+				.await
+				.unwrap();
+			// Receive guild typing subscribe + initial [0, 99] ranges subscribe.
+			let _ = socket.next().await.unwrap().unwrap();
+			let _ = socket.next().await.unwrap().unwrap();
+			subscribed_wait.notify_one();
+			// Keep socket open until client terminates with Failure::Protocol.
+			while socket.next().await.is_some() {}
+		};
+		let client = async move {
+			let updater = async move {
+				subscribed.notified().await;
+				selection.send_replace(Some(MemberSubscription {
+					thread: false,
+					guild: Id(1),
+					channel: Id(2),
+					request: 1,
+					list_id: "everyone".into(),
+					ranges: vec![],
+				}));
+			};
+			let (_, res) = tokio::join!(
+				updater,
+				run_inner(
+					Arc::new(
+						SessionSecret::from_owner_input("synthetic-range-secret".into()).unwrap(),
+					),
+					"wss://gateway.discord.gg/".into(),
+					receive,
+					mpsc::channel(1).1,
+					None,
+					|_| Ok(()),
+					Some(&endpoint),
+				)
+			);
+			res
+		};
+		let ((), res) = timeout(Duration::from_secs(5), async {
+			tokio::join!(server, client)
+		})
+		.await
+		.unwrap();
+		assert_eq!(res, Err(Failure::Protocol));
+	}
+
+	#[tokio::test]
+	async fn user_note_update_sanitizes_control_chars_bounds_utf8_bytes_and_rejects_zero_id() {
+		let sanitized = sanitize_user_note(Some("line1\r\nline2\t\x00\x07ok"));
+		assert_eq!(sanitized, "line1\nline2\tok");
+		assert!(client_core::user_actions::valid_personal_text(
+			&sanitized, false
+		));
+
+		// 255 ASCII bytes + 4-byte emoji (259 bytes) must truncate cleanly on UTF-8 boundary at 255 bytes.
+		let boundary_input = format!("{}🌙extra", "a".repeat(255));
+		let truncated = sanitize_user_note(Some(&boundary_input));
+		assert_eq!(truncated.len(), 255);
+		assert!(truncated.capacity() <= 256);
+		assert!(client_core::user_actions::valid_personal_text(
+			&truncated, false
+		));
+
+		// 100 4-byte emojis (400 bytes) must truncate to 64 emojis (256 bytes).
+		let multibyte = sanitize_user_note(Some(&"🌙".repeat(100)));
+		assert_eq!(multibyte.len(), 256);
+		assert_eq!(multibyte.capacity(), 256);
+		assert!(client_core::user_actions::valid_personal_text(
+			&multibyte, false
+		));
+
+		// End-to-end Gateway dispatch test: valid oversized CRLF note is sanitized; id == 0 fails with Protocol.
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let endpoint = format!("ws://{}/", listener.local_addr().unwrap());
+		let observed_notes = Arc::new(Mutex::new(Vec::new()));
+		let observed_clone = observed_notes.clone();
+		let server = async move {
+			let (stream, _) = listener.accept().await.unwrap();
+			let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+			socket
+				.send(Frame::Text(
+					serde_json::json!({"op":10,"d":{"heartbeat_interval":60000}})
+						.to_string()
+						.into(),
+				))
+				.await
+				.unwrap();
+			let _ = socket.next().await.unwrap().unwrap();
+			socket
+				.send(Frame::Text(
+					serde_json::json!({
+						"op": 0,
+						"t": "READY",
+						"s": 1,
+						"d": {
+							"user": {"id": "1", "username": "Synthetic"},
+							"session_id": "synthetic-note-session",
+							"resume_gateway_url": "wss://gateway.discord.gg/",
+							"users": [],
+							"guilds": [],
+							"private_channels": []
+						}
+					})
+					.to_string()
+					.into(),
+				))
+				.await
+				.unwrap();
+			let long_note = format!("hello\r\nworld\u{0000}{}", "🌙".repeat(80));
+			socket
+				.send(Frame::Text(
+					serde_json::json!({
+						"op": 0,
+						"t": "USER_NOTE_UPDATE",
+						"s": 2,
+						"d": {"id": "42", "note": long_note}
+					})
+					.to_string()
+					.into(),
+				))
+				.await
+				.unwrap();
+			socket
+				.send(Frame::Text(
+					serde_json::json!({
+						"op": 0,
+						"t": "USER_NOTE_UPDATE",
+						"s": 3,
+						"d": {"id": "0", "note": "invalid"}
+					})
+					.to_string()
+					.into(),
+				))
+				.await
+				.unwrap();
+			while socket.next().await.is_some() {}
+		};
+		let client = run_inner(
+			Arc::new(SessionSecret::from_owner_input("synthetic-note-secret".into()).unwrap()),
+			"wss://gateway.discord.gg/".into(),
+			watch::channel(None).1,
+			mpsc::channel(1).1,
+			None,
+			move |event| {
+				if let Event::UserAction(client_core::user_actions::Event::NoteChanged {
+					user,
+					text,
+				}) = event
+				{
+					assert!(client_core::user_actions::valid_personal_text(&text, false));
+					assert!(text.len() <= 256);
+					assert!(text.capacity() <= 256);
+					observed_clone.lock().unwrap().push((user, text));
+				}
+				Ok(())
+			},
+			Some(&endpoint),
+		);
+		let ((), res) = timeout(Duration::from_secs(5), async {
+			tokio::join!(server, client)
+		})
+		.await
+		.unwrap();
+		assert_eq!(res, Err(Failure::Protocol));
+		let notes = observed_notes.lock().unwrap();
+		assert_eq!(notes.len(), 1);
+		assert_eq!(notes[0].0, Id(42));
+		assert!(notes[0].1.starts_with("hello\nworld🌙"));
+		assert!(!notes[0].1.contains('\r'));
+		assert!(!notes[0].1.contains('\0'));
+		assert!(notes[0].1.len() <= 256);
 	}
 }
 

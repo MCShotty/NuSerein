@@ -368,10 +368,8 @@ impl MessagingUi {
 			egui::pos2(rect.left() + 48.0, rect.top() + 3.0),
 			egui::pos2(bin.left() - 8.0, rect.bottom() - 3.0),
 		);
-		let over_bin = ui.rect_contains_pointer(bin);
-		if ui.rect_contains_pointer(rect) {
-			ui.painter().rect_filled(rect, 6, colors.hover);
-		}
+		let enabled = ui.is_enabled();
+		let bg_slot = ui.painter().add(egui::Shape::Noop);
 		ui.scope_builder(egui::UiBuilder::new().max_rect(avatar), |ui| {
 			self.avatars.show_plain(ui, &user, 32.0, demo);
 		});
@@ -390,17 +388,6 @@ impl MessagingUi {
 					.selectable(false),
 			);
 		});
-		// Same affordance as the sign-in screen's saved accounts.
-		icons::paint(
-			ui.painter(),
-			icons::Icon::Close,
-			bin.shrink(8.0),
-			if over_bin {
-				colors.danger
-			} else {
-				colors.muted
-			},
-		);
 		// Registered after the contents so the row, not a label, receives the click.
 		let row = ui.interact(
 			rect,
@@ -412,18 +399,37 @@ impl MessagingUi {
 			ui.scope_id().with(("forget-account", account.id.0)),
 			egui::Sense::click(),
 		);
-		if row.has_focus() || forget.has_focus() {
-			ui.painter().rect_stroke(
-				rect.shrink(1.0),
-				6,
-				egui::Stroke::new(1.0, colors.accent),
-				egui::StrokeKind::Inside,
-			);
+		let row_hot = enabled && (row.hovered() || row.has_focus());
+		let forget_hot = enabled && (forget.hovered() || forget.has_focus());
+		if row_hot {
+			ui.painter()
+				.set(bg_slot, egui::Shape::rect_filled(rect, 6, colors.hover));
+		}
+		if forget_hot {
+			ui.painter()
+				.rect_filled(bin, 6, colors.danger.gamma_multiply(0.16));
+		}
+		// Same affordance as the sign-in screen's saved accounts.
+		icons::paint(
+			ui.painter(),
+			icons::Icon::Close,
+			bin.shrink(8.0),
+			if forget_hot {
+				colors.danger
+			} else {
+				colors.muted
+			},
+		);
+		if row.has_focus() {
+			design::focus_outline(ui, &row, 6);
+		}
+		if forget.has_focus() {
+			design::focus_outline(ui, &forget, 6);
 		}
 		row.widget_info(|| {
 			egui::WidgetInfo::labeled(
 				egui::Role::Button,
-				true,
+				enabled,
 				format!(
 					"{} {}",
 					crate::i18n::translate("account-menu-account-switcher-row-switch-to"),
@@ -434,7 +440,7 @@ impl MessagingUi {
 		forget.widget_info(|| {
 			egui::WidgetInfo::labeled(
 				egui::Role::Button,
-				true,
+				enabled,
 				format!(
 					"{} {}",
 					crate::i18n::translate("account-menu-account-switcher-row-forget"),
@@ -1306,6 +1312,152 @@ mod tests {
 				assert!(!view.account_menu.open && view.account_menu.draft.is_empty());
 				assert!(view.take_avatar_requests().is_empty());
 			}
+		}
+	}
+
+	#[test]
+	fn switcher_row_separates_keyboard_focus_hover_layers_and_enabled_state() {
+		let account = alt_account();
+		let run_step = |ctx: &egui::Context,
+		                view: &mut MessagingUi,
+		                events: Vec<Event>,
+		                enabled: bool,
+		                cover: bool| {
+			let colors = design::palette_for(ctx);
+			let bounds = Rect::from_min_size(Pos2::ZERO, vec2(300.0, 44.0));
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(300.0, 120.0))),
+					focused: true,
+					events,
+					..Default::default()
+				},
+				|ui| {
+					ui.scope_builder(egui::UiBuilder::new().max_rect(bounds), |ui| {
+						ui.add_enabled_ui(enabled, |ui| {
+							view.account_switcher_row(ui, &account, false);
+						});
+					});
+					if cover {
+						egui::Area::new(egui::Id::unique("submenu-cover"))
+							.order(egui::Order::Foreground)
+							.fixed_pos(Pos2::ZERO)
+							.show(ui.ctx(), |ui| {
+								ui.allocate_exact_size(vec2(300.0, 44.0), egui::Sense::click());
+							});
+					}
+				},
+			);
+			let mut focus_widths = Vec::new();
+			let mut row_hovered = false;
+			let mut bin_danger = false;
+			let danger_fill = colors.danger.gamma_multiply(0.16);
+			for clipped in &output.shapes {
+				if let egui::Shape::Rect(r) = &clipped.shape {
+					if r.stroke.width == 2.0 && r.stroke.color == colors.link {
+						focus_widths.push(r.rect.width());
+					}
+					if r.fill == colors.hover && (r.rect.width() - 300.0).abs() < 1.0 {
+						row_hovered = true;
+					}
+					if r.fill == danger_fill && (r.rect.width() - 28.0).abs() < 1.0 {
+						bin_danger = true;
+					}
+				}
+			}
+			let nodes = output
+				.platform_output
+				.accesskit_update
+				.as_ref()
+				.map(|u| u.nodes.clone())
+				.unwrap_or_default();
+			output.drop_without_applying_deltas();
+			(focus_widths, row_hovered, bin_danger, nodes)
+		};
+
+		let ctx = egui::Context::default();
+		ctx.enable_accesskit();
+		design::apply(&ctx);
+		let mut view = MessagingUi::default();
+		let (_, _, _, nodes) = run_step(&ctx, &mut view, vec![], true, false);
+		for prefix in ["Switch to ", "Forget "] {
+			assert!(
+				nodes.iter().any(|(_, n)| {
+					n.role() == egui::Role::Button
+						&& !n.is_disabled()
+						&& n.label().is_some_and(|l| l.starts_with(prefix))
+				}),
+				"missing enabled {prefix} button: {nodes:?}"
+			);
+		}
+
+		let tab = Event::Key {
+			key: egui::Key::Tab,
+			physical_key: None,
+			pressed: true,
+			repeat: false,
+			modifiers: egui::Modifiers::NONE,
+		};
+		let (focus_row, row_hot, bin_hot, _) =
+			run_step(&ctx, &mut view, vec![tab.clone()], true, false);
+		assert_eq!(focus_row, [300.0], "row focus must outline only the row");
+		assert!(row_hot && !bin_hot);
+
+		let (focus_bin, row_hot, bin_hot, _) = run_step(&ctx, &mut view, vec![tab], true, false);
+		assert_eq!(focus_bin, [28.0], "forget focus must outline only the bin");
+		assert!(!row_hot && bin_hot);
+
+		run_step(
+			&ctx,
+			&mut view,
+			vec![Event::Key {
+				key: egui::Key::Enter,
+				physical_key: None,
+				pressed: true,
+				repeat: false,
+				modifiers: egui::Modifiers::NONE,
+			}],
+			true,
+			false,
+		);
+		assert_eq!(view.forget_account_requested, Some(account.id));
+		assert_eq!(view.switch_account_requested, None);
+
+		// Covered by a foreground submenu: hover must not bleed into row or bin.
+		let cover_ctx = egui::Context::default();
+		design::apply(&cover_ctx);
+		let mut cover_view = MessagingUi::default();
+		run_step(&cover_ctx, &mut cover_view, vec![], true, true);
+		run_step(&cover_ctx, &mut cover_view, vec![], true, true);
+		for pos in [Pos2::new(120.0, 22.0), Pos2::new(280.0, 22.0)] {
+			let (_, row_hot, bin_hot, _) = run_step(
+				&cover_ctx,
+				&mut cover_view,
+				vec![Event::PointerMoved(pos)],
+				true,
+				true,
+			);
+			assert!(
+				!row_hot && !bin_hot,
+				"hover bled beneath foreground cover at {pos:?}"
+			);
+		}
+
+		// Disabled UI propagates disabled state to both buttons' WidgetInfo.
+		let disabled_ctx = egui::Context::default();
+		disabled_ctx.enable_accesskit();
+		design::apply(&disabled_ctx);
+		let mut disabled_view = MessagingUi::default();
+		let (_, _, _, disabled_nodes) =
+			run_step(&disabled_ctx, &mut disabled_view, vec![], false, false);
+		for prefix in ["Switch to ", "Forget "] {
+			assert!(
+				disabled_nodes.iter().any(|(_, n)| {
+					n.role() == egui::Role::Button
+						&& n.is_disabled() && n.label().is_some_and(|l| l.starts_with(prefix))
+				}),
+				"disabled row must mark {prefix} button disabled"
+			);
 		}
 	}
 }

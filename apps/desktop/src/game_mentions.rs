@@ -19,6 +19,7 @@ impl Loader {
 		state: &mut client_core::State,
 		runtime: &tokio::runtime::Runtime,
 		ctx: &egui::Context,
+		api_proxy: tokio::sync::watch::Receiver<Option<discord_api::proxy::ApiProxy>>,
 		demo: bool,
 	) {
 		let revision = (state.generation, state.revision);
@@ -81,9 +82,20 @@ impl Loader {
 		self.pending = Some(receive);
 		let ctx = ctx.clone();
 		let mut cooldown = self.cooldown.unwrap_or_else(tokio::time::Instant::now);
+		let mut api_proxy = api_proxy;
 		runtime.spawn(async move {
 			let result = async {
-				let client = discord_api::rpc::client()?;
+				let route = loop {
+					let current = api_proxy.borrow_and_update().clone();
+					if let Some(route) = current {
+						break route;
+					}
+					api_proxy
+						.changed()
+						.await
+						.map_err(|_| "The game catalog is unavailable.")?;
+				};
+				let client = discord_api::rpc::client_for_proxy(&route)?;
 				let bytes = discord_api::detectable::download_list(&client, &mut cooldown).await?;
 				tokio::task::spawn_blocking(move || {
 					discord_api::detectable::decode_mentions(&bytes)
@@ -110,17 +122,43 @@ mod tests {
 		let mut loader = Loader::default();
 		let mut state = client_core::State::default();
 		let ctx = egui::Context::default();
-		loader.sync(&mut state, &runtime, &ctx, true);
+		let (_proxy_send, proxy_receive) = tokio::sync::watch::channel(None);
+		loader.sync(&mut state, &runtime, &ctx, proxy_receive.clone(), true);
 		assert!(state.game_mentions.status == Status::Idle);
 		assert!(loader.pending.is_none());
 		state.game_mentions.request();
-		loader.sync(&mut state, &runtime, &ctx, true);
+		loader.sync(&mut state, &runtime, &ctx, proxy_receive, true);
 		assert!(state.game_mentions.status == Status::Ready);
 		assert_eq!(state.game_mentions.games().len(), 10);
 		assert!(state.local_game_activity.is_none());
 		assert!(loader.pending.is_none());
 		let revision = state.game_mentions.revision;
-		loader.sync(&mut state, &runtime, &ctx, true);
+		let (_proxy_send, proxy_receive) = tokio::sync::watch::channel(None);
+		loader.sync(&mut state, &runtime, &ctx, proxy_receive, true);
 		assert_eq!(state.game_mentions.revision, revision);
+	}
+
+	#[test]
+	fn live_game_catalog_waits_for_api_proxy_and_never_falls_back_to_direct() {
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_all()
+			.build()
+			.unwrap();
+		let mut loader = Loader::default();
+		let mut state = client_core::State::default();
+		let ctx = egui::Context::default();
+		let (proxy_send, proxy_receive) = tokio::sync::watch::channel(None);
+		state.game_mentions.request();
+		loader.sync(&mut state, &runtime, &ctx, proxy_receive.clone(), false);
+		runtime.block_on(async {
+			tokio::task::yield_now().await;
+		});
+		assert!(state.game_mentions.status == Status::Loading);
+		drop(proxy_send);
+		runtime.block_on(async {
+			tokio::task::yield_now().await;
+		});
+		loader.sync(&mut state, &runtime, &ctx, proxy_receive, false);
+		assert!(state.game_mentions.status == Status::Unavailable);
 	}
 }

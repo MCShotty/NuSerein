@@ -250,7 +250,7 @@ mod native {
 	pub fn running() -> std::io::Result<Vec<String>> {
 		let account = current_account()?;
 		let filter = format!("USERNAME eq {account}");
-		let mut command = Command::new("tasklist.exe");
+		let mut command = Command::new(crate::windows_system32()?.join("tasklist.exe"));
 		command
 			.args(["/nh", "/fo", "csv", "/fi", &filter])
 			.creation_flags(CREATE_NO_WINDOW);

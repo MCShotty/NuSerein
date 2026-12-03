@@ -9,10 +9,10 @@ use std::{
 	time::{Duration, Instant},
 };
 
-pub const MAX_RELATIONSHIPS: usize = 4000;
-pub const MAX_RELATIONSHIP_BYTES: usize = 128 * 1024;
-pub const MAX_FRIEND_BYTES: usize = 2 * 1024 * 1024;
-pub const MAX_RESTRICTED_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_RELATIONSHIPS: usize = 10_000;
+pub const MAX_RELATIONSHIP_BYTES: usize = 512 * 1024;
+pub const MAX_FRIEND_BYTES: usize = 6 * 1024 * 1024;
+pub const MAX_RESTRICTED_BYTES: usize = 6 * 1024 * 1024;
 
 /// Account relationship that collapses a person's messages until explicitly revealed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

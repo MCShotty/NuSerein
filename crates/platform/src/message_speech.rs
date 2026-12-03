@@ -210,7 +210,10 @@ fn start(text: String) -> Result<Box<dyn Engine>> {
 	#[cfg(target_os = "windows")]
 	let mut command = {
 		use std::os::windows::process::CommandExt;
-		let mut command = Command::new("powershell.exe");
+		let exe = crate::windows_system32()
+			.map_err(|_| UNAVAILABLE)?
+			.join(r"WindowsPowerShell\v1.0\powershell.exe");
+		let mut command = Command::new(exe);
 		// Fixed script: the message is stdin data and can never become PowerShell code.
 		command.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false); $text = [Console]::In.ReadToEnd(); $voice = New-Object -ComObject SAPI.SpVoice; [void]$voice.Speak($text, 16)"]).creation_flags(0x08000000);
 		command

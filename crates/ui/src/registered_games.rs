@@ -5,14 +5,20 @@ use crate::{MessagingUi, design, i18n::translate as tr, icons};
 use egui::RichText;
 use model::registered_games::{self as games, RegisteredGame};
 
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+enum EditSurface {
+	Running,
+	Added,
+}
+
 #[derive(Default)]
 pub(super) struct Page {
 	/// The "Add it!" picker is open.
 	adding: bool,
 	query: String,
 	selected: Option<String>,
-	/// Executable being renamed and its draft name.
-	editing: Option<(String, String)>,
+	/// Surface, executable being renamed, and its draft name.
+	editing: Option<(EditSurface, String, String)>,
 }
 
 /// Rows past this stay reachable through the filter instead of one very long list.
@@ -34,7 +40,13 @@ impl MessagingUi {
 				ui.horizontal(|ui| {
 					ui.vertical(|ui| {
 						ui.spacing_mut().item_spacing.y = 2.0;
-						self.editable_name(ui, &game.executable, &game.name, game.application);
+						self.editable_name(
+							ui,
+							EditSurface::Running,
+							&game.executable,
+							&game.name,
+							game.application,
+						);
 						ui.label(
 							RichText::new(tr("settings-activity-now-playing"))
 								.size(13.0)
@@ -139,7 +151,13 @@ impl MessagingUi {
 						if game.hidden {
 							ui.label(design::semibold(ui, &game.name, 16.0).color(p.muted));
 						} else {
-							self.editable_name(ui, &game.executable, &game.name, game.application);
+							self.editable_name(
+								ui,
+								EditSurface::Added,
+								&game.executable,
+								&game.name,
+								game.application,
+							);
 						}
 						let (detail, color) = if game.hidden {
 							(tr("settings-activity-hidden"), p.muted)
@@ -186,12 +204,20 @@ impl MessagingUi {
 			self.registered_games[index].hidden = false;
 		}
 		if let Some(index) = remove {
+			let executable = self.registered_games[index].executable.clone();
 			// A game Discord knows would be detected right back, so it stays as hidden.
 			let game = &mut self.registered_games[index];
 			if game.detected() {
 				game.hidden = true;
 			} else {
 				self.registered_games.remove(index);
+			}
+			if self
+				.running_game
+				.as_ref()
+				.is_some_and(|running| running.executable == executable)
+			{
+				self.running_game = None;
 			}
 		}
 	}
@@ -200,52 +226,66 @@ impl MessagingUi {
 	fn editable_name(
 		&mut self,
 		ui: &mut egui::Ui,
+		surface: EditSurface,
 		executable: &str,
 		name: &str,
 		application: Option<model::Id>,
 	) {
 		let p = design::palette(ui);
-		let editing = &mut self.settings.games.editing;
-		if let Some((target, draft)) = editing.as_mut().filter(|(target, _)| target == executable) {
-			let response = design::input(
-				ui,
-				egui::TextEdit::singleline(draft)
-					.align(egui::Align2::LEFT_CENTER)
-					.char_limit(games::MAX_NAME)
-					.font(egui::FontId::new(15.0, design::medium_family(ui.ctx()))),
-			);
-			if !response.has_focus() && !response.lost_focus() {
-				response.request_focus();
-			}
-			let cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
-			if response.lost_focus() || cancel {
-				let draft = clamp(draft);
-				let target = target.clone();
-				*editing = None;
-				if !cancel && games::valid_name(&draft) && draft != name {
-					rename(&mut self.registered_games, &target, draft, application);
+		ui.push_id((surface, executable), |ui| {
+			let editing = &mut self.settings.games.editing;
+			if let Some((_, target, draft)) = editing
+				.as_mut()
+				.filter(|(active, target, _)| *active == surface && target == executable)
+			{
+				let response = design::input(
+					ui,
+					egui::TextEdit::singleline(draft)
+						.align(egui::Align2::LEFT_CENTER)
+						.char_limit(games::MAX_NAME)
+						.font(egui::FontId::new(15.0, design::medium_family(ui.ctx()))),
+				);
+				if !response.has_focus() && !response.lost_focus() {
+					response.request_focus();
 				}
+				let cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
+				if response.lost_focus() || cancel {
+					let draft = clamp(draft);
+					let target = target.clone();
+					*editing = None;
+					if !cancel && games::valid_name(&draft) && draft != name {
+						if let Some(running) = self
+							.running_game
+							.as_mut()
+							.filter(|running| running.executable == target)
+						{
+							running.name.clone_from(&draft);
+							running.renamed = true;
+						}
+						rename(&mut self.registered_games, &target, draft, application);
+					}
+				}
+				return;
 			}
-			return;
-		}
-		let label = ui
-			.add(
-				egui::Label::new(design::semibold(ui, name, 16.0).color(p.text_strong))
-					.truncate()
-					.sense(egui::Sense::click()),
-			)
-			.on_hover_cursor(egui::CursorIcon::Text)
-			.on_hover_text(tr("settings-activity-click-to-rename"));
-		if label.hovered() {
-			let rect = egui::Rect::from_min_size(
-				egui::pos2(label.rect.right() + 6.0, label.rect.center().y - 7.0),
-				egui::Vec2::splat(14.0),
-			);
-			icons::paint(ui.painter(), icons::Icon::Pencil, rect, p.muted);
-		}
-		if label.clicked() {
-			*editing = Some((executable.to_owned(), name.to_owned()));
-		}
+			let label = ui
+				.add(
+					egui::Label::new(design::semibold(ui, name, 16.0).color(p.text_strong))
+						.truncate()
+						.sense(egui::Sense::click()),
+				)
+				.on_hover_cursor(egui::CursorIcon::Text)
+				.on_hover_text(tr("settings-activity-click-to-rename"));
+			if label.hovered() {
+				let rect = egui::Rect::from_min_size(
+					egui::pos2(label.rect.right() + 6.0, label.rect.center().y - 7.0),
+					egui::Vec2::splat(14.0),
+				);
+				icons::paint(ui.painter(), icons::Icon::Pencil, rect, p.muted);
+			}
+			if label.clicked() {
+				*editing = Some((surface, executable.to_owned(), name.to_owned()));
+			}
+		});
 	}
 
 	fn process_picker(&mut self, ui: &mut egui::Ui, demo: bool) {
@@ -538,5 +578,81 @@ mod tests {
 		assert!(list[0].hidden);
 		assert_eq!(list[0].name, "Renamed");
 		assert_eq!(clamp(&format!("  {}é ", "x".repeat(127))).len(), 127);
+	}
+
+	#[test]
+	fn inline_rename_keeps_focus_when_listed_twice_and_syncs_running_game() {
+		let ctx = egui::Context::default();
+		crate::design::apply(&ctx);
+		let mut view = MessagingUi {
+			running_game: Some(games::RunningGame {
+				executable: "opt/game".into(),
+				name: "Old Name".into(),
+				application: None,
+				renamed: false,
+			}),
+			..Default::default()
+		};
+		view.registered_games.push(RegisteredGame {
+			executable: "opt/game".into(),
+			name: "Old Name".into(),
+			application: None,
+			hidden: false,
+			last_played: None,
+		});
+		view.settings.games.editing =
+			Some((EditSurface::Added, "opt/game".into(), "Old Name".into()));
+		let frame = |view: &mut MessagingUi, events| {
+			let mut labels = Vec::new();
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(720.0, 600.0),
+					)),
+					focused: true,
+					events,
+					..Default::default()
+				},
+				|ui| view.registered_games_settings(ui, false),
+			);
+			for shape in &output.shapes {
+				crate::test_ui::visual_text(&shape.shape, &mut labels);
+			}
+			output.drop_without_applying_deltas();
+			labels
+		};
+		for _ in 0..3 {
+			frame(&mut view, vec![]);
+		}
+		assert!(
+			view.settings.games.editing.is_some(),
+			"duplicate executable must not steal focus and cancel editing"
+		);
+		frame(
+			&mut view,
+			vec![
+				egui::Event::Key {
+					key: egui::Key::A,
+					physical_key: None,
+					pressed: true,
+					repeat: false,
+					modifiers: egui::Modifiers::COMMAND,
+				},
+				egui::Event::Text("New Name".into()),
+				egui::Event::Key {
+					key: egui::Key::Enter,
+					physical_key: None,
+					pressed: true,
+					repeat: false,
+					modifiers: egui::Modifiers::NONE,
+				},
+			],
+		);
+		assert_eq!(view.registered_games[0].name, "New Name");
+		assert_eq!(
+			view.running_game.as_ref().map(|g| (&*g.name, g.renamed)),
+			Some(("New Name", true))
+		);
 	}
 }

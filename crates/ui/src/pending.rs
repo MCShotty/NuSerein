@@ -243,23 +243,18 @@ pub fn show(
 							);
 						}
 						ui.horizontal(|ui| {
-							if ui
-								.button(crate::i18n::translate_if_key(
-									&(if pending.sticker.is_some() {
-										crate::i18n::translate("pending-show-dismiss")
-									} else {
-										crate::i18n::translate("pending-show-restore-to-composer")
-									}),
-								))
-								.clicked()
+							if pending.sticker.is_none()
+								&& ui
+									.button(crate::i18n::translate(
+										"pending-show-restore-to-composer",
+									))
+									.clicked()
 							{
 								*restore = Some(pending.nonce.clone());
 							}
-							// A sticker row's only action already dismisses it.
-							if pending.sticker.is_none()
-								&& ui
-									.button(crate::i18n::translate("pending-show-dismiss"))
-									.clicked()
+							if ui
+								.button(crate::i18n::translate("pending-show-dismiss"))
+								.clicked()
 							{
 								*dismiss = Some(pending.nonce.clone());
 							}
@@ -569,6 +564,123 @@ mod tests {
 			);
 			// A failed row can also be dropped without touching the composer.
 			assert_eq!(painted.contains("Dismiss"), delivery != Delivery::Sending);
+		}
+	}
+
+	#[test]
+	fn failed_pending_sticker_dismiss_sets_dismiss_instead_of_restore() {
+		fn text(shape: &egui::Shape, output: &mut String) {
+			match shape {
+				egui::Shape::Text(t) => {
+					output.push_str(&t.galley.job.text);
+					output.push('\n');
+				}
+				egui::Shape::Vec(shapes) => {
+					for s in shapes {
+						text(s, output);
+					}
+				}
+				_ => {}
+			}
+		}
+		fn dismiss_pos(shape: &egui::Shape) -> Option<egui::Pos2> {
+			match shape {
+				egui::Shape::Text(t) if t.galley.job.text == "Dismiss" => {
+					Some(t.visual_bounding_rect().center())
+				}
+				egui::Shape::Vec(shapes) => shapes.iter().find_map(dismiss_pos),
+				_ => None,
+			}
+		}
+		for delivery in [Delivery::Rejected, Delivery::Ambiguous] {
+			let ctx = egui::Context::default();
+			crate::design::apply(&ctx);
+			let state = State::default();
+			let pending = Pending {
+				channel: model::Id(1),
+				content: String::new(),
+				sticker: Some(model::Sticker {
+					id: model::Id(77),
+					name: "Synthetic wave".into(),
+					description: String::new(),
+					tags: String::new(),
+					format_type: 1,
+					guild_id: None,
+					pack_id: None,
+					available: true,
+				}),
+				attachments: vec![],
+				nonce: "sticker-nonce".into(),
+				delivery,
+				confirmed: None,
+				reply: None,
+			};
+			let mut pos = None;
+			let mut painted = String::new();
+			let run = |events: Vec<egui::Event>,
+			           restore: &mut Option<String>,
+			           dismiss: &mut Option<String>| {
+				ctx.run_ui(
+					egui::RawInput {
+						screen_rect: Some(egui::Rect::from_min_size(
+							egui::Pos2::ZERO,
+							egui::vec2(400.0, 400.0),
+						)),
+						events,
+						..Default::default()
+					},
+					|ui| {
+						show(
+							ui,
+							&pending,
+							(false, 10, false),
+							&state,
+							(
+								&mut crate::avatars::Avatars::default(),
+								&mut None,
+								&mut crate::profiles::ProfileSession::default(),
+								&mut None,
+								&mut crate::markdown::FormatCache::default(),
+							),
+							None,
+							(restore, dismiss, &mut false),
+						);
+					},
+				)
+			};
+			for _ in 0..2 {
+				let mut restore = None;
+				let mut dismiss = None;
+				let output = run(vec![], &mut restore, &mut dismiss);
+				painted.clear();
+				for shape in &output.shapes {
+					text(&shape.shape, &mut painted);
+				}
+				pos = output.shapes.iter().find_map(|s| dismiss_pos(&s.shape));
+				output.drop_without_applying_deltas();
+			}
+			assert!(!painted.contains("Restore to composer"), "{painted}");
+			let target = pos.expect("failed sticker row renders Dismiss button");
+			let mut restore = None;
+			let mut dismiss = None;
+			for pressed in [true, false] {
+				run(
+					vec![
+						egui::Event::PointerMoved(target),
+						egui::Event::PointerButton {
+							pos: target,
+							button: egui::PointerButton::Primary,
+							pressed,
+							modifiers: egui::Modifiers::NONE,
+						},
+					],
+					&mut restore,
+					&mut dismiss,
+				)
+				.drop_without_applying_deltas();
+			}
+			assert_eq!(restore, None);
+			assert_eq!(dismiss.as_deref(), Some("sticker-nonce"));
 		}
 	}
 }

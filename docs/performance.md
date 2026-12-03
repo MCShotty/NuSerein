@@ -30,7 +30,7 @@ Re-packaging that final tree on the same host with the same locked release flags
 package smoke check (328 files) at `103,705,208 B` (`+508,416 B` / `+0.49%` vs `a9e551e`,
 SHA-256 `dfe3ec58`) for `dist/serein`, `234,014,720 B` (`228,491 KiB` Installed-Size, `+0.22%`)
 for the installed payload, and `144,069,472 B` (`+49,508 B` / `+0.03%`, SHA-256 `789d9a1f`) for
-the compressed `.deb` (`-29,464 B` smaller than `a7003e8`). `replay-bench` does not measure
+the compressed `.deb` (`-29,464 B` smaller than `a7003e8`). Following the 62-finding full-codebase audit remediation (`C-1`–`C-7` and 55 High fixes, including Gateway `CONNECT` proxy tunneling and `curve25519-dalek` `5.1.0` / `ed25519-dalek` `3.0.0`), `replay-bench` (SHA-256 `76c46db1`) ran 100,000 events in `144.78 ms` unpinned median (`143.74–146.06 ms`, `-2.18 ms` / `-1.5%` vs `a9e551e`) with an unchanged `417,492–417,977 B` retained timeline, and the repackaged Linux release passed the 328-file Debian smoke check at `103,904,248 B` (`+707,456 B (+0.69%)` vs `a9e551e`, SHA-256 `5063bb59`) for `dist/serein`, `234,209,280 B` (`228686 KiB` Installed-Size, `+1,009,211 B (+0.43%)`) for the installed payload, and `144,139,220 B` (`+119,256 B (+0.08%)`, SHA-256 `ba886f40`) for the compressed `.deb`. `replay-bench` does not measure
 process RSS, idle CPU, UI frame latency, Windows/macOS package sizes, or live Discord behavior.
 
 ## Chat actions and Gateway recovery

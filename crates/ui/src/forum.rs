@@ -1886,7 +1886,7 @@ fn tile(
 				design::interactive_card_frame(ui, &response)
 					.inner_margin(egui::Margin::same(8))
 					.show(ui, |ui| {
-						let inner = width - 18.0;
+						let inner = (width - 18.0).max(1.0);
 						ui.set_width(inner);
 						ui.set_max_width(inner);
 						ui.spacing_mut().item_spacing.y = 8.0;
@@ -1918,7 +1918,7 @@ fn tile(
 						egui::Frame::new()
 							.inner_margin(egui::Margin::symmetric(6, 0))
 							.show(ui, |ui| {
-								ui.set_width(inner - 12.0);
+								ui.set_width((inner - 12.0).max(1.0));
 								ui.spacing_mut().item_spacing.y = 6.0;
 								// Every tile keeps a tag row so a gallery row lines up.
 								let tags = state.post_tags(post);

@@ -73,9 +73,78 @@ pub(crate) fn convert(text: &str) -> String {
 	result
 }
 
+/// Whether the composer's scalar-index `cursor` rests inside an inline code span or fenced block.
+pub(crate) fn cursor_in_code(text: &str, cursor: usize) -> bool {
+	if cursor == 0 || !text.contains('`') {
+		return false;
+	}
+	let byte_cursor = text
+		.char_indices()
+		.nth(cursor)
+		.map_or(text.len(), |(index, _)| index);
+	let mut runs = Vec::new();
+	let mut scan = 0;
+	while let Some(at) = text[scan..].find('`') {
+		let start = scan + at;
+		let end = start
+			+ text[start..]
+				.bytes()
+				.take_while(|byte| *byte == b'`')
+				.count();
+		runs.push((start, end, None));
+		scan = end;
+	}
+	let mut next = std::collections::HashMap::new();
+	for (start, end, closing) in runs.iter_mut().rev() {
+		*closing = next.insert(*end - *start, *end);
+	}
+	let mut runs = runs.into_iter();
+	let mut offset = 0;
+	while let Some((start, end, closing)) = runs.next() {
+		if start < offset {
+			continue;
+		}
+		if start >= byte_cursor {
+			return false;
+		}
+		let escaped = text[..start]
+			.bytes()
+			.rev()
+			.take_while(|byte| *byte == b'\\')
+			.count() % 2
+			== 1;
+		if escaped {
+			offset = end;
+			continue;
+		}
+		let len = end - start;
+		if len >= 3 {
+			let Some((_, close_end, _)) = runs.by_ref().find(|(s, e, _)| e - s >= len) else {
+				return true;
+			};
+			if byte_cursor < close_end {
+				return true;
+			}
+			offset = close_end;
+			continue;
+		}
+		if let Some(close_end) = closing {
+			if byte_cursor < close_end {
+				return true;
+			}
+			offset = close_end;
+		} else if byte_cursor >= end && !text[end..byte_cursor].contains('\n') {
+			return true;
+		} else {
+			offset = end;
+		}
+	}
+	false
+}
+
 #[cfg(test)]
 mod tests {
-	use super::convert;
+	use super::{convert, cursor_in_code};
 
 	#[test]
 	fn converts_standalone_emoticons_and_preserves_embedded_tokens() {
@@ -112,5 +181,21 @@ mod tests {
 		assert_eq!(convert("``` :) ``` :D"), "``` :) ``` 😃");
 		let unclosed = "```js\n:)\n` :D";
 		assert_eq!(convert(unclosed), unclosed);
+	}
+
+	#[test]
+	fn cursor_in_code_handles_inline_fenced_escaped_and_multibyte_boundaries() {
+		let inline = "日本語 `テスト @alice` @bob";
+		assert!(!cursor_in_code(inline, 0));
+		assert!(!cursor_in_code(inline, 4));
+		assert!(cursor_in_code(inline, 15));
+		assert!(!cursor_in_code(inline, 16));
+		assert!(!cursor_in_code(inline, inline.chars().count()));
+		assert!(cursor_in_code("check `open @alice", 18));
+		assert!(!cursor_in_code("check `\n@alice", 14));
+		assert!(!cursor_in_code(r"escaped \` @alice", 17));
+		assert!(cursor_in_code("```rust\n@alice\n``` @bob", 14));
+		assert!(!cursor_in_code("```rust\n@alice\n``` @bob", 23));
+		assert!(cursor_in_code("```rust\n@alice", 14));
 	}
 }

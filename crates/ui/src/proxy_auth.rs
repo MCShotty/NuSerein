@@ -10,6 +10,7 @@ pub struct Request {
 pub struct Form {
 	username: Zeroizing<String>,
 	password: Zeroizing<String>,
+	confirm_remove: bool,
 	pub request: Option<Request>,
 	pub status: String,
 	pub busy: bool,
@@ -18,6 +19,10 @@ impl Form {
 	pub fn clear_draft(&mut self) {
 		self.username.zeroize();
 		self.password.zeroize();
+		self.confirm_remove = false;
+	}
+	pub(crate) fn overlay_open(&self) -> bool {
+		self.confirm_remove
 	}
 	fn queue_save(&mut self, endpoint: &str) {
 		self.request = Some(Request {
@@ -54,11 +59,7 @@ impl Form {
 					}
 					if design::button(ui, "proxy-auth-remove", design::ButtonKind::Danger).clicked()
 					{
-						self.clear_draft();
-						self.request = Some(Request {
-							endpoint: endpoint.into(),
-							credentials: None,
-						});
+						self.confirm_remove = true;
 					}
 				});
 			});
@@ -69,6 +70,34 @@ impl Form {
 				ui.label(crate::i18n::translate_if_key(&self.status));
 			}
 		});
+		if self.confirm_remove {
+			if !manual {
+				self.confirm_remove = false;
+			} else {
+				match crate::dialog::Confirm::new(
+					"confirm-remove-proxy-credentials",
+					"proxy-auth-remove-confirm-title",
+					"proxy-auth-remove-confirm-message",
+				)
+				.danger()
+				.confirm_label("proxy-auth-remove-confirm-action")
+				.enabled(!self.busy)
+				.show(ui.ctx())
+				{
+					Some(crate::dialog::Choice::Confirmed) => {
+						self.clear_draft();
+						self.request = Some(Request {
+							endpoint: endpoint.into(),
+							credentials: None,
+						});
+					}
+					Some(crate::dialog::Choice::Cancelled) => {
+						self.confirm_remove = false;
+					}
+					None => {}
+				}
+			}
+		}
 	}
 }
 
@@ -133,5 +162,81 @@ mod tests {
 		);
 		assert!(!state.undoer().has_undo(&current));
 		assert!(password.is_empty());
+	}
+
+	#[test]
+	fn removing_saved_proxy_credentials_requires_confirmation_and_cancels_cleanly() {
+		let ctx = egui::Context::default();
+		crate::design::apply(&ctx);
+		ctx.all_styles_mut(|style| style.animation_time = 0.0);
+		let mut form = Form {
+			username: Zeroizing::new("owner".into()),
+			password: Zeroizing::new("synthetic-password".into()),
+			..Default::default()
+		};
+		let step = |form: &mut Form, events| {
+			let mut labels = Vec::new();
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(800.0, 600.0),
+					)),
+					focused: true,
+					events,
+					..Default::default()
+				},
+				|ui| form.show(ui, "https://proxy.invalid/", true),
+			);
+			for shape in &output.shapes {
+				crate::test_ui::visual_text(&shape.shape, &mut labels);
+			}
+			output.drop_without_applying_deltas();
+			labels
+		};
+		let click = |form: &mut Form, labels: &[(String, egui::Rect)], label: &str| {
+			let pos = labels
+				.iter()
+				.rfind(|(text, _)| text == label)
+				.unwrap_or_else(|| panic!("missing {label}: {labels:?}"))
+				.1
+				.center();
+			for pressed in [true, false] {
+				step(
+					form,
+					vec![
+						egui::Event::PointerMoved(pos),
+						egui::Event::PointerButton {
+							pos,
+							button: egui::PointerButton::Primary,
+							pressed,
+							modifiers: egui::Modifiers::NONE,
+						},
+					],
+				);
+			}
+		};
+
+		let labels = step(&mut form, vec![]);
+		click(&mut form, &labels, "Proxy authentication");
+		let labels = step(&mut form, vec![]);
+		click(&mut form, &labels, "Remove saved credentials");
+		assert!(form.request.is_none());
+		assert_eq!(form.username.as_str(), "owner");
+		let _ = step(&mut form, vec![]);
+		let labels = step(&mut form, vec![]);
+		click(&mut form, &labels, "Cancel");
+		assert!(form.request.is_none());
+		assert_eq!(form.username.as_str(), "owner");
+
+		let labels = step(&mut form, vec![]);
+		click(&mut form, &labels, "Remove saved credentials");
+		let _ = step(&mut form, vec![]);
+		let labels = step(&mut form, vec![]);
+		click(&mut form, &labels, "Remove saved proxy login");
+		let removed = form.request.take().expect("confirmed credential removal");
+		assert_eq!(removed.endpoint, "https://proxy.invalid/");
+		assert!(removed.credentials.is_none());
+		assert!(form.username.is_empty() && form.password.is_empty());
 	}
 }

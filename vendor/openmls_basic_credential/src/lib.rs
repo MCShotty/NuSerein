@@ -16,7 +16,6 @@ use openmls_traits::{
 use p256::ecdsa::{signature::Signer as P256Signer, Signature, SigningKey};
 
 use p256::elliptic_curve::Generate;
-use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use tls_codec::{TlsDeserialize, TlsDeserializeBytes, TlsSerialize, TlsSize};
 
@@ -91,7 +90,7 @@ impl SignatureKeyPair {
                 (k.to_bytes().as_slice().into(), pk)
             }
             SignatureScheme::ED25519 => {
-                let sk = ed25519_dalek::SigningKey::generate(&mut OsRng);
+                let sk = ed25519_dalek::SigningKey::generate(&mut rand_p256::rng());
                 let pk = sk.verifying_key().to_bytes().into();
                 (sk.to_bytes().into(), pk)
             }

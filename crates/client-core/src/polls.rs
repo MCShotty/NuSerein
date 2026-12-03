@@ -241,12 +241,14 @@ impl State {
 					}
 					result => {
 						let failure = result.err().unwrap_or(Failure::Protocol);
-						if failure.ends_session() {
+						if failure.ends_session() && failure != Failure::Capacity {
 							self.fail(failure);
 						}
 						self.polls.error = Some(
 							if matches!(failure, Failure::Network | Failure::Ambiguous) {
 								"Poll action could not be confirmed. Refresh before trying again."
+							} else if failure == Failure::Capacity {
+								"Work queue full; poll action was not sent."
 							} else {
 								"Poll action failed. Check permissions and refresh the conversation."
 							},
@@ -285,7 +287,7 @@ impl State {
 							roster.error = None;
 						}
 					}
-					Err(failure) if failure.ends_session() => {
+					Err(failure) if failure.ends_session() && failure != Failure::Capacity => {
 						self.polls.voters = None;
 						self.fail(failure);
 					}

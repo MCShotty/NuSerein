@@ -15,6 +15,7 @@ struct Guild {
 	id: Id,
 	system_channel_id: Option<Id>,
 	system_channel_flags: u64,
+	#[serde(deserialize_with = "crate::lossy::bounded_vec::<_, _, 256>")]
 	features: Vec<String>,
 	default_message_notifications: u8,
 	afk_channel_id: Option<Id>,
@@ -31,6 +32,7 @@ struct Profile {
 	icon_hash: Option<String>,
 	description: Option<String>,
 	brand_color_primary: Option<String>,
+	#[serde(deserialize_with = "crate::lossy::bounded_vec::<_, _, 5>")]
 	traits: Vec<ProfileTrait>,
 	online_count: Option<u64>,
 	member_count: Option<u64>,
@@ -53,11 +55,7 @@ pub fn decode_settings(
 	}
 	let metadata: Guild = crate::decode(guild_bytes)?;
 	let mut profile: Profile = crate::decode(profile_bytes)?;
-	if metadata.id != guild
-		|| profile.id != guild
-		|| profile.traits.len() > 5
-		|| metadata.features.len() > 256
-	{
+	if metadata.id != guild || profile.id != guild {
 		return Err(DecodeError);
 	}
 	profile.traits.sort_by_key(|value| value.position);

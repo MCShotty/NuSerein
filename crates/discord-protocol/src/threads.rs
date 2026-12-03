@@ -50,13 +50,83 @@ pub struct Sync {
 	pub threads: Vec<Channel>,
 	pub removed: Vec<Id>,
 }
-#[derive(Deserialize)]
 pub struct ThreadUpdate {
 	pub guild_id: Id,
-	#[serde(flatten)]
 	pub patch: crate::ChannelPatchDto,
-	#[serde(default)]
 	pub thread_metadata: Option<ThreadMetadata>,
+}
+impl<'de> Deserialize<'de> for ThreadUpdate {
+	fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+		#[derive(Deserialize)]
+		struct Wire {
+			guild_id: Id,
+			#[serde(default)]
+			thread_metadata: Option<ThreadMetadata>,
+			#[serde(default)]
+			icon: model::Patch<String>,
+			#[serde(default)]
+			last_message_id: model::Patch<Id>,
+			id: Id,
+			#[serde(default)]
+			name: model::Patch<String>,
+			#[serde(default)]
+			parent_id: model::Patch<Id>,
+			#[serde(default)]
+			position: model::Patch<i32>,
+			#[serde(rename = "type", default)]
+			kind: model::Patch<u8>,
+			#[serde(
+				default,
+				deserialize_with = "crate::lossy::patch_bounded_vec::<_, _, { model::permissions::MAX_OVERWRITES + 1 }>"
+			)]
+			permission_overwrites: model::Patch<Vec<crate::Overwrite>>,
+			#[serde(default)]
+			flags: model::Patch<u64>,
+			#[serde(default)]
+			message_count: model::Patch<u32>,
+			#[serde(default)]
+			is_message_request: model::Patch<bool>,
+			#[serde(default)]
+			is_spam: model::Patch<bool>,
+			#[serde(default)]
+			available_tags: model::Patch<crate::forum::TagList>,
+			#[serde(default)]
+			applied_tags: model::Patch<crate::forum::AppliedTags>,
+			#[serde(default)]
+			default_reaction_emoji: Option<crate::forum::DefaultReaction>,
+			#[serde(default)]
+			default_forum_layout: Option<u8>,
+			#[serde(default)]
+			default_sort_order: Option<u8>,
+			#[serde(default)]
+			default_tag_setting: Option<String>,
+		}
+		let wire = Wire::deserialize(d)?;
+		Ok(Self {
+			guild_id: wire.guild_id,
+			thread_metadata: wire.thread_metadata,
+			patch: crate::ChannelPatchDto {
+				icon: wire.icon,
+				last_message_id: wire.last_message_id,
+				id: wire.id,
+				name: wire.name,
+				parent_id: wire.parent_id,
+				position: wire.position,
+				kind: wire.kind,
+				permission_overwrites: wire.permission_overwrites,
+				flags: wire.flags,
+				message_count: wire.message_count,
+				is_message_request: wire.is_message_request,
+				is_spam: wire.is_spam,
+				available_tags: wire.available_tags,
+				applied_tags: wire.applied_tags,
+				default_reaction_emoji: wire.default_reaction_emoji,
+				default_forum_layout: wire.default_forum_layout,
+				default_sort_order: wire.default_sort_order,
+				default_tag_setting: wire.default_tag_setting,
+			},
+		})
+	}
 }
 #[derive(Deserialize)]
 pub struct ThreadMetadata {

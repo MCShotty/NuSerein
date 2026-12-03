@@ -670,6 +670,10 @@ struct WebViewAttributes<'a> {
 	/// `true` allows to navigate and `false` does not.
 	pub navigation_handler: Option<Box<dyn Fn(String) -> bool>>,
 
+	/// Optional subframe navigation handler. When `None`, `navigation_handler` also governs subframe navigations.
+	#[allow(dead_code)]
+	pub subframe_navigation_handler: Option<Box<dyn Fn(String) -> bool>>,
+
 	/// A download started handler to manage incoming downloads.
 	///
 	/// The closure takes two parameters, the first is a `String` representing the url being downloaded from and the
@@ -865,6 +869,7 @@ impl Default for WebViewAttributes<'_> {
 			ipc_handler: None,
 			drag_drop_handler: None,
 			navigation_handler: None,
+			subframe_navigation_handler: None,
 			download_started_handler: Some(Box::new(|_, _| true)),
 			download_completed_handler: None,
 			new_window_req_handler: None,
@@ -1306,6 +1311,16 @@ impl<'a> WebViewBuilder<'a> {
 	/// `true` allows to navigate and `false` does not.
 	pub fn with_navigation_handler(mut self, callback: impl Fn(String) -> bool + 'static) -> Self {
 		self.attrs.navigation_handler = Some(Box::new(callback));
+		self
+	}
+
+	/// Set an optional subframe navigation handler for `<iframe>` navigations.
+	/// When omitted, `with_navigation_handler` governs both top-level and subframe navigations.
+	pub fn with_subframe_navigation_handler(
+		mut self,
+		callback: impl Fn(String) -> bool + 'static,
+	) -> Self {
+		self.attrs.subframe_navigation_handler = Some(Box::new(callback));
 		self
 	}
 

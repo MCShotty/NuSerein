@@ -2983,13 +2983,13 @@ pub fn show_with_session(
 	let width = if split {
 		(full_width - 72.0) * 0.46
 	} else {
-		full_width - 48.0
+		(full_width - 48.0).max(1.0)
 	};
 	let (width, banner_height, avatar_size, pad) = if full {
-		(width, FULL_BANNER, FULL_AVATAR, FULL_PAD)
+		(width.max(1.0), FULL_BANNER, FULL_AVATAR, FULL_PAD)
 	} else {
 		(
-			design::clamped_popup_width(ui.ctx(), WIDTH),
+			design::clamped_popup_width(ui.ctx(), WIDTH).max(1.0),
 			105.0,
 			AVATAR,
 			PAD,
@@ -4029,7 +4029,7 @@ pub fn show_with_session(
 					.inner_margin(24),
 			)
 			.show(ui.ctx(), |ui| {
-				ui.set_width(full_width - 48.0);
+				ui.set_width((full_width - 48.0).max(1.0));
 				let origin = ui.cursor().min;
 				let close_rect = Rect::from_min_size(
 					pos2(origin.x + ui.available_width() - 28.0, origin.y),

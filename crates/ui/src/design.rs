@@ -3670,21 +3670,24 @@ pub fn slider<T: egui::emath::Numeric>(
 	let (min, max) = (range.start().to_f64(), range.end().to_f64());
 	let span = (max - min).max(f64::EPSILON);
 	let width = ui.available_width();
-	let readout_width = 64.0;
 	let (id, rect) = ui.allocate_space(egui::vec2(width, 28.0));
+	let readout_width = 64.0_f32.min((rect.width() * 0.4).floor()).max(0.0);
 	let mut response = ui.interact(
-		rect.with_max_x(rect.right() - readout_width),
+		rect.with_max_x((rect.right() - readout_width).max(rect.left())),
 		id,
 		egui::Sense::click_and_drag(),
 	);
-	let track = egui::Rect::from_min_max(
+	let mut track = egui::Rect::from_min_max(
 		egui::pos2(rect.left() + 9.0, rect.center().y - 3.0),
 		egui::pos2(rect.right() - readout_width - 9.0, rect.center().y + 3.0),
 	);
+	track.max.x = track.max.x.max(track.min.x + 1.0);
 	let enabled = ui.is_enabled();
 	let mut current = value.to_f64();
 	if enabled {
-		if (response.dragged() || response.clicked() || response.drag_started())
+		let primary_down_on =
+			response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
+		if (response.dragged() || response.clicked() || response.drag_started() || primary_down_on)
 			&& let Some(pointer) = response.interact_pointer_pos()
 		{
 			let t = ((pointer.x - track.left()) / track.width()).clamp(0.0, 1.0) as f64;
@@ -3707,13 +3710,17 @@ pub fn slider<T: egui::emath::Numeric>(
 			current += delta;
 		}
 	}
-	if T::INTEGRAL {
-		current = current.round();
-	}
-	current = current.clamp(min, max);
-	if current != value.to_f64() {
-		*value = T::from_f64(current);
-		response.mark_changed();
+	if current.is_finite() {
+		if T::INTEGRAL {
+			current = current.round();
+		}
+		current = current.clamp(min, max);
+		if current != value.to_f64() {
+			*value = T::from_f64(current);
+			response.mark_changed();
+		}
+	} else {
+		current = min;
 	}
 	let readout = if T::INTEGRAL {
 		format!("{}{suffix}", current as i64)
@@ -4326,6 +4333,68 @@ mod sign_in_widget_tests {
 				}
 				assert_eq!(clicks, (row, !row));
 			}
+		}
+	}
+
+	#[test]
+	fn narrow_sliders_stay_finite_and_keep_positive_track_direction() {
+		for width in [60.0_f32, 82.0_f32] {
+			let ctx = egui::Context::default();
+			apply(&ctx);
+			let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 28.0));
+			let mut value = 50.0_f32;
+			let mut step = |events: Vec<egui::Event>| {
+				ctx.run_ui(
+					egui::RawInput {
+						screen_rect: Some(egui::Rect::from_min_size(
+							egui::Pos2::ZERO,
+							egui::vec2(200.0, 80.0),
+						)),
+						focused: true,
+						events,
+						..Default::default()
+					},
+					|ui| {
+						ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
+							let _ = slider(ui, &mut value, 0.0..=100.0, "%");
+						});
+					},
+				)
+				.drop_without_applying_deltas();
+				value
+			};
+			let readout_width = 64.0_f32.min((width * 0.4).floor()).max(0.0);
+			let left_x = 9.0;
+			let right_x = (width - readout_width - 9.0).max(left_x + 1.0);
+			let mid_x = (left_x + right_x) * 0.5;
+			step(vec![]);
+			let press = |x: f32, pressed: bool| {
+				let pos = egui::pos2(x, 14.0);
+				vec![
+					egui::Event::PointerMoved(pos),
+					egui::Event::PointerButton {
+						pos,
+						button: egui::PointerButton::Primary,
+						pressed,
+						modifiers: egui::Modifiers::NONE,
+					},
+				]
+			};
+			let at_left = step(press(left_x, true));
+			assert!(
+				at_left.is_finite(),
+				"width={width} produced non-finite {at_left}"
+			);
+			assert_eq!(at_left, 0.0, "width={width}");
+			let at_mid = step(vec![egui::Event::PointerMoved(egui::pos2(mid_x, 14.0))]);
+			assert!(
+				at_mid.is_finite() && at_mid > at_left && at_mid < 100.0,
+				"width={width}: drag right must increase monotonically, got {at_mid}"
+			);
+			let at_right = step(vec![egui::Event::PointerMoved(egui::pos2(right_x, 14.0))]);
+			assert!(at_right.is_finite(), "width={width}");
+			assert_eq!(at_right, 100.0, "width={width}");
+			step(press(right_x, false));
 		}
 	}
 }

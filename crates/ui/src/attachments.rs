@@ -941,8 +941,9 @@ fn quality_pill(ui: &egui::Ui, stage: Rect, quality: Quality) {
 		(stage.width() - 28.0).max(1.0),
 	);
 	let size = (galley.size() + egui::vec2(28.0, 14.0)).min(stage.size());
-	let center_y = (stage.bottom() - 16.0 - size.y / 2.0)
-		.clamp(stage.top() + size.y / 2.0, stage.bottom() - size.y / 2.0);
+	let min_y = stage.top() + size.y / 2.0;
+	let max_y = (stage.bottom() - size.y / 2.0).max(min_y);
+	let center_y = (stage.bottom() - 16.0 - size.y / 2.0).clamp(min_y, max_y);
 	let pill = Rect::from_center_size(egui::pos2(stage.center().x, center_y), size);
 	// Keep fading visuals independent from the current accessibility state.
 	if state.is_some() {
@@ -2238,5 +2239,14 @@ mod tests {
 			frame(&ctx, Some(key), |ui| download.show_status(ui));
 		}
 		assert!(download.cancel_requested);
+
+		// Fractional f32 stage bounds where `top + height / 2 > bottom - height / 2` by 1 ULP.
+		let stage = Rect::from_min_max(egui::pos2(0.0, 0.1), egui::pos2(120.0, 0.31));
+		let half = stage.height() / 2.0;
+		assert!(stage.top() + half > stage.bottom() - half);
+		let ctx = egui::Context::default();
+		frame(&ctx, None, |ui| {
+			quality_pill(ui, stage, Quality::Upgrading);
+		});
 	}
 }

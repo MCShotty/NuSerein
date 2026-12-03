@@ -7,10 +7,7 @@ pub use voice::VoiceMessage;
 use crate::{DiscordApi, Failure};
 use client_core::{Command, Event};
 use reqwest::{Method, Url};
-use std::{
-	path::PathBuf,
-	time::{Duration, SystemTime},
-};
+use std::{path::PathBuf, time::SystemTime};
 use tokio::{fs::File, io::AsyncReadExt, sync::watch};
 
 pub const MAX_BYTES: u64 = 500_000_000;
@@ -513,23 +510,10 @@ impl DiscordApi {
 		if self.stopped() {
 			return Err(Failure::Expired);
 		}
-		let client = self
-			.upload_client
-			.get_or_try_init(|| async {
-				reqwest::Client::builder()
-					.redirect(reqwest::redirect::Policy::none())
-					.retry(reqwest::retry::never())
-					.no_proxy()
-					.connect_timeout(Duration::from_secs(10))
-					.read_timeout(Duration::from_secs(30))
-					.timeout(Duration::from_secs(300))
-					.pool_max_idle_per_host(1)
-					.pool_idle_timeout(Duration::from_secs(30))
-					.user_agent(client_core::fingerprint::user_agent())
-					.build()
-					.map_err(|_| Failure::Network)
-			})
-			.await?;
+		let client = self.upload_client().await?;
+		if self.stopped() {
+			return Err(Failure::Expired);
+		}
 		let total = source.size();
 		progress.send_replace(Status::Uploading {
 			sent: completed,
@@ -746,9 +730,12 @@ mod tests {
 	}
 	use super::*;
 	use client_core::{Reply, auth::SessionSecret};
-	use std::sync::{
-		Arc,
-		atomic::{AtomicU64, Ordering},
+	use std::{
+		sync::{
+			Arc,
+			atomic::{AtomicU64, Ordering},
+		},
+		time::Duration,
 	};
 	use tokio::{
 		io::AsyncWriteExt,

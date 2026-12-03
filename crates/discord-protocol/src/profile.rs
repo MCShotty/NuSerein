@@ -232,14 +232,63 @@ pub fn apply_board_games(
 }
 #[derive(Deserialize)]
 struct ProfileUser {
-	#[serde(flatten)]
-	user: UserDto,
+	#[serde(default)]
+	premium_type: model::Patch<u8>,
+	id: Id,
+	username: String,
+	#[serde(default)]
+	global_name: model::Patch<String>,
+	#[serde(default, deserialize_with = "crate::lossy::null_default")]
+	bot: bool,
+	#[serde(default, deserialize_with = "crate::lossy::null_default")]
+	public_flags: u64,
+	#[serde(default, deserialize_with = "crate::lossy::null_default")]
+	flags: u64,
+	#[serde(default)]
+	avatar: Option<String>,
+	#[serde(default, deserialize_with = "crate::lossy::null_default")]
+	discriminator: String,
+	#[serde(default)]
+	primary_guild: Option<crate::users::PrimaryGuildDto>,
+	#[serde(default)]
+	clan: Option<crate::users::PrimaryGuildDto>,
+	#[serde(default)]
+	avatar_decoration_data: collectibles::DecorationField,
+	#[serde(default)]
+	collectibles: collectibles::CollectiblesField,
+	#[serde(default)]
+	display_name_styles: collectibles::NameStyleField,
 	#[serde(default)]
 	bio: Option<String>,
 	#[serde(default)]
 	banner: Option<String>,
 	#[serde(default)]
 	accent_color: Option<u32>,
+}
+impl ProfileUser {
+	fn into_parts(self) -> (UserDto, Option<String>, Option<String>, Option<u32>) {
+		(
+			UserDto {
+				premium_type: self.premium_type,
+				id: self.id,
+				username: self.username,
+				global_name: self.global_name,
+				bot: self.bot,
+				public_flags: self.public_flags,
+				flags: self.flags,
+				avatar: self.avatar,
+				discriminator: self.discriminator,
+				primary_guild: self.primary_guild,
+				clan: self.clan,
+				avatar_decoration_data: self.avatar_decoration_data,
+				collectibles: self.collectibles,
+				display_name_styles: self.display_name_styles,
+			},
+			self.bio,
+			self.banner,
+			self.accent_color,
+		)
+	}
 }
 #[derive(Deserialize, Default)]
 #[serde(default)]
@@ -251,7 +300,7 @@ struct Metadata {
 	theme_colors: Option<Small<u32, 2>>,
 	guild_id: Option<GuildId>,
 	profile_effect: Option<Lenient<collectibles::LegacyEffectDto>>,
-	collectibles: Option<Lenient<Vec<Lenient<collectibles::EquippedDto>>>>,
+	collectibles: Option<Lenient<crate::lossy::Truncated<Lenient<collectibles::EquippedDto>, 16>>>,
 }
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -384,7 +433,8 @@ pub(crate) fn decode_profile_appearance(
 		return Err(DecodeError);
 	}
 	let dto: ProfileDto = crate::decode(bytes)?;
-	let user_id = dto.user.user.id;
+	let (raw_user, user_bio, user_banner, user_accent_color) = dto.user.into_parts();
+	let user_id = raw_user.id;
 	if dto
 		.guild_member
 		.as_ref()
@@ -453,8 +503,8 @@ pub(crate) fn decode_profile_appearance(
 		board.shrink_to_fit();
 		board
 	});
-	let username = text(dto.user.user.username.clone(), 128, &mut limited);
-	let global_name = match &dto.user.user.global_name {
+	let username = text(raw_user.username.clone(), 128, &mut limited);
+	let global_name = match &raw_user.global_name {
 		model::Patch::Value(name) => Some(text(name.clone(), 128, &mut limited)),
 		model::Patch::Null | model::Patch::Absent => None,
 	};
@@ -534,7 +584,7 @@ pub(crate) fn decode_profile_appearance(
 			};
 			(top <= 0xff_ffff && bottom <= 0xff_ffff).then_some([top, bottom])
 		});
-	let mut user = dto.user.user.into_model();
+	let mut user = raw_user.into_model();
 	if let Some((decoration, nameplate, style)) = member_cosmetics
 		&& server_appearance
 	{
@@ -546,13 +596,13 @@ pub(crate) fn decode_profile_appearance(
 		user,
 		username,
 		global_name,
-		banner: hash(metadata.banner.or(dto.user.banner)),
+		banner: hash(metadata.banner.or(user_banner)),
 		accent_color: metadata
 			.accent_color
-			.or(dto.user.accent_color)
+			.or(user_accent_color)
 			.filter(|c| *c <= 0xff_ffff),
 		bio: text(
-			metadata.bio.or(dto.user.bio).unwrap_or_default(),
+			metadata.bio.or(user_bio).unwrap_or_default(),
 			1024,
 			&mut limited,
 		),

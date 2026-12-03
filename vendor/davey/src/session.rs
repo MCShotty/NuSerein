@@ -390,7 +390,6 @@ impl DaveSession {
 		let proposals: Vec<u8> = VLBytes::tls_deserialize_exact_bytes(proposals)
 			.map_err(ProcessProposalsError::DeserializeProposalFailed)?
 			.into();
-		let mut commit_adds_members = false;
 
 		if operation_type == ProposalsOperationType::APPEND {
 			let mut remaining_bytes: &[u8] = &proposals;
@@ -429,8 +428,6 @@ impl DaveSession {
 									incoming_user_id,
 								));
 							}
-
-							commit_adds_members = true;
 						} else if let Proposal::Remove(remove_proposal) = proposal.proposal() {
 							let leaf_index = remove_proposal.removed();
 							let member = group.member(leaf_index);
@@ -503,6 +500,10 @@ impl DaveSession {
 				.map_err(ProcessProposalsError::RemovingPendingCommitFailed)?;
 		}
 
+		let commit_adds_members = group
+			.pending_proposals()
+			.any(|proposal| matches!(proposal.proposal(), Proposal::Add(_)));
+
 		let (commit, welcome, _group_info) = group
 			.commit_to_pending_proposals(&self.provider, &self.signer)
 			.map_err(ProcessProposalsError::CommitToPendingProposalsFailed)?;
@@ -511,20 +512,18 @@ impl DaveSession {
 
 		let commit = commit
 			.tls_serialize_detached()
-			.expect("failed to serialize commit");
+			.map_err(ProcessProposalsError::SerializeCommitFailed)?;
 
-		let welcome = if commit_adds_members {
-			let Some(mls_message_out) = welcome else {
-				panic!("welcome was not returned when there are new members")
-			};
+		let welcome = if commit_adds_members || welcome.is_some() {
+			let mls_message_out = welcome.ok_or(ProcessProposalsError::MissingWelcome)?;
 			let MlsMessageBodyOut::Welcome(welcome) = mls_message_out.body() else {
-				panic!("message was not a welcome")
+				return Err(ProcessProposalsError::UnexpectedWelcomeBody);
 			};
 
 			Some(
 				welcome
 					.tls_serialize_detached()
-					.expect("failed to serialize welcome"),
+					.map_err(ProcessProposalsError::SerializeWelcomeFailed)?,
 			)
 		} else {
 			None
@@ -923,5 +922,164 @@ impl Debug for DaveSession {
 			.field("is_ready", &self.is_ready)
 			.field("status", &self.status)
 			.finish()
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn external_add(
+		signer: &SignatureKeyPair,
+		session: &DaveSession,
+		key_package_bytes: &[u8],
+	) -> Vec<u8> {
+		let provider = OpenMlsRustCrypto::default();
+		let package = KeyPackageIn::tls_deserialize_exact_bytes(key_package_bytes)
+			.unwrap()
+			.validate(provider.crypto(), ProtocolVersion::Mls10)
+			.unwrap();
+		let group = session.group().unwrap();
+		ExternalProposal::new_add::<OpenMlsRustCrypto>(
+			package,
+			group.group_id().clone(),
+			group.epoch(),
+			signer,
+			SenderExtensionIndex::new(0),
+		)
+		.unwrap()
+		.tls_serialize_detached()
+		.unwrap()
+	}
+
+	#[test]
+	fn revoke_preserves_welcome_when_add_proposal_remains_pending() {
+		let signer = SignatureKeyPair::new(SignatureScheme::ECDSA_SECP256R1_SHA256).unwrap();
+		let external = ExternalSender::new(
+			signer.public().to_vec().into(),
+			BasicCredential::new(b"synthetic delivery".to_vec()).into(),
+		)
+		.tls_serialize_detached()
+		.unwrap();
+
+		let version = NonZeroU16::new(1).unwrap();
+		let mut alice = DaveSession::new(version, 1, 42, None).unwrap();
+		let mut bob = DaveSession::new(version, 2, 42, None).unwrap();
+		let mut charlie = DaveSession::new(version, 3, 42, None).unwrap();
+		for session in [&mut alice, &mut bob, &mut charlie] {
+			session.set_external_sender(&external).unwrap();
+		}
+
+		let bob_kp = bob.create_key_package().unwrap();
+		let charlie_kp = charlie.create_key_package().unwrap();
+		let mut append_bytes = external_add(&signer, &alice, &bob_kp);
+		append_bytes.extend(external_add(&signer, &alice, &charlie_kp));
+		let append_payload = VLBytes::new(append_bytes).tls_serialize_detached().unwrap();
+
+		let initial = alice
+			.process_proposals(
+				ProposalsOperationType::APPEND,
+				&append_payload,
+				Some(&[1, 2, 3]),
+			)
+			.unwrap()
+			.unwrap();
+		assert!(initial.welcome.is_some());
+
+		let charlie_ref = alice
+			.group()
+			.unwrap()
+			.pending_proposals()
+			.find(|proposal| {
+				matches!(
+					proposal.proposal(),
+					Proposal::Add(add)
+						if add.key_package().leaf_node().credential().serialized_content()
+							== 3u64.to_be_bytes()
+				)
+			})
+			.unwrap()
+			.proposal_reference_ref()
+			.tls_serialize_detached()
+			.unwrap();
+		let revoke_payload = VLBytes::new(charlie_ref).tls_serialize_detached().unwrap();
+
+		let after_revoke = alice
+			.process_proposals(
+				ProposalsOperationType::REVOKE,
+				&revoke_payload,
+				Some(&[1, 2, 3]),
+			)
+			.unwrap()
+			.expect("commit and welcome should still be produced for Bob");
+		let welcome = after_revoke
+			.welcome
+			.expect("welcome must be preserved when Add(Bob) remains pending");
+
+		alice.process_commit(&after_revoke.commit).unwrap();
+		bob.process_welcome(&welcome).unwrap();
+		assert!(charlie.process_welcome(&welcome).is_err());
+		assert_eq!(alice.get_user_ids().unwrap(), vec![1, 2]);
+		assert_eq!(alice.voice_privacy_code(), bob.voice_privacy_code());
+
+		let ciphertext = alice.encrypt_opus(b"synthetic audio").unwrap();
+		assert_eq!(
+			bob.decrypt(1, MediaType::AUDIO, &ciphertext).unwrap(),
+			b"synthetic audio"
+		);
+
+		// Also verify REVOKE of an Add leaving only a Remove produces welcome = None.
+		let mut dave = DaveSession::new(version, 4, 42, None).unwrap();
+		dave.set_external_sender(&external).unwrap();
+		let dave_kp = dave.create_key_package().unwrap();
+		let dave_add = external_add(&signer, &alice, &dave_kp);
+		let group = alice.group().unwrap();
+		let bob_leaf = group
+			.members()
+			.find(|member| member.credential.serialized_content() == 2u64.to_be_bytes())
+			.unwrap()
+			.index;
+		let bob_remove = ExternalProposal::new_remove::<OpenMlsRustCrypto>(
+			bob_leaf,
+			group.group_id().clone(),
+			group.epoch(),
+			&signer,
+			SenderExtensionIndex::new(0),
+		)
+		.unwrap()
+		.tls_serialize_detached()
+		.unwrap();
+		let mixed_payload = VLBytes::new([bob_remove, dave_add].concat())
+			.tls_serialize_detached()
+			.unwrap();
+		let mixed = alice
+			.process_proposals(
+				ProposalsOperationType::APPEND,
+				&mixed_payload,
+				Some(&[1, 2, 4]),
+			)
+			.unwrap()
+			.unwrap();
+		assert!(mixed.welcome.is_some());
+
+		let dave_ref = alice
+			.group()
+			.unwrap()
+			.pending_proposals()
+			.find(|proposal| matches!(proposal.proposal(), Proposal::Add(_)))
+			.unwrap()
+			.proposal_reference_ref()
+			.tls_serialize_detached()
+			.unwrap();
+		let revoke_dave = VLBytes::new(dave_ref).tls_serialize_detached().unwrap();
+		let remove_only = alice
+			.process_proposals(
+				ProposalsOperationType::REVOKE,
+				&revoke_dave,
+				Some(&[1, 2, 4]),
+			)
+			.unwrap()
+			.expect("Remove(Bob) remains pending");
+		assert!(remove_only.welcome.is_none());
 	}
 }

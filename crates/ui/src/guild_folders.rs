@@ -501,14 +501,13 @@ impl MessagingUi {
 							response
 						}
 						Item::Folder(id) => {
-							let folder = state
+							let Some(folder) = state
 								.guild_folders
 								.as_ref()
-								.unwrap()
-								.folders
-								.iter()
-								.find(|f| f.id == Some(id))
-								.unwrap();
+								.and_then(|s| s.folders.iter().find(|f| f.id == Some(id)))
+							else {
+								return;
+							};
 							let rgb = folder.color.unwrap_or(design::DEFAULT_PRIMARY_RGB);
 							let tint =
 								Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8);
@@ -669,20 +668,18 @@ impl MessagingUi {
 									))
 									.clicked()
 								{
-									let f = state
+									if let Some(f) = state
 										.guild_folders
 										.as_ref()
-										.unwrap()
-										.folders
-										.iter()
-										.find(|f| f.id == Some(id))
-										.unwrap();
-									let color = f.color.unwrap_or(design::DEFAULT_PRIMARY_RGB);
-									self.folder_ui.editor = Some((
-										id,
-										f.name.clone().unwrap_or_default(),
-										[(color >> 16) as u8, (color >> 8) as u8, color as u8],
-									));
+										.and_then(|s| s.folders.iter().find(|f| f.id == Some(id)))
+									{
+										let color = f.color.unwrap_or(design::DEFAULT_PRIMARY_RGB);
+										self.folder_ui.editor = Some((
+											id,
+											f.name.clone().unwrap_or_default(),
+											[(color >> 16) as u8, (color >> 8) as u8, color as u8],
+										));
+									}
 									ui.close();
 								}
 								if ui
@@ -1473,5 +1470,62 @@ mod tests {
 		);
 		assert_eq!(ticks, 3, "centered Busy signal should paint three ticks");
 		assert!(commands.is_empty());
+	}
+
+	#[test]
+	fn stale_folder_rows_skip_missing_guild_folders_without_panicking() {
+		let mut state = State {
+			demo: true,
+			guilds: (1..=2)
+				.map(|id| model::Guild {
+					default_message_notifications: None,
+					stickers: None,
+					id: Id(id),
+					name: format!("Synthetic {id}"),
+					icon: None,
+					emojis: None,
+				})
+				.collect(),
+			guild_folders: Some(Settings {
+				folders: vec![Folder {
+					id: Some(7),
+					guild_ids: vec![Id(1), Id(2)],
+					name: Some("Synthetic folder".into()),
+					color: Some(0x123456),
+				}],
+				..Default::default()
+			}),
+			..State::default()
+		};
+		let ctx = egui::Context::default();
+		design::apply(&ctx);
+		let mut view = MessagingUi::default();
+		let render = |view: &mut MessagingUi, state: &mut State, events: Vec<egui::Event>| {
+			let mut commands = Vec::new();
+			ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(320.0, 320.0),
+					)),
+					events,
+					..Default::default()
+				},
+				|ui| view.server_folders(ui, state, &mut commands),
+			)
+			.drop_without_applying_deltas();
+		};
+
+		render(&mut view, &mut state, vec![]);
+		assert_eq!(&*view.folder_ui.rows, &[(Item::Folder(7), None)]);
+
+		// Clear folders and then clear guild_folders without bumping catalog_revision so
+		// cached FolderUi::rows still holds Item::Folder(7).
+		state.guild_folders = Some(Settings::default());
+		render(&mut view, &mut state, vec![]);
+		state.folders_pending = true;
+		state.guild_folders = None;
+		render(&mut view, &mut state, vec![]);
+		assert!(view.folder_ui.editor.is_none());
 	}
 }

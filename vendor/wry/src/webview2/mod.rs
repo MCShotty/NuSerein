@@ -505,7 +505,12 @@ impl InnerWebView {
 
 		// Initialize main and subframe scripts
 		for init_script in attributes.initialization_scripts {
-			Self::add_script_to_execute_on_document_created(&webview, init_script.script)?;
+			let script = if init_script.for_main_frame_only {
+				format!("if (window === window.top) {{\n{}\n}}", init_script.script)
+			} else {
+				init_script.script
+			};
+			Self::add_script_to_execute_on_document_created(&webview, script)?;
 		}
 
 		// Enable clipboard
@@ -737,8 +742,14 @@ impl InnerWebView {
 			)?;
 		}
 
-		// Navigation handler
-		if let Some(nav_callback) = attributes.navigation_handler.take() {
+		// Navigation handler (main frame + subframe)
+		let nav_callback = attributes.navigation_handler.take().map(Rc::new);
+		let subframe_nav_callback = attributes
+			.subframe_navigation_handler
+			.take()
+			.map(Rc::new)
+			.or_else(|| nav_callback.clone());
+		if let Some(nav_callback) = nav_callback {
 			webview.add_NavigationStarting(
 				&NavigationStartingEventHandler::create(Box::new(move |_, args| {
 					let Some(args) = args else {
@@ -752,6 +763,27 @@ impl InnerWebView {
 					};
 
 					let allow = nav_callback(uri);
+					args.SetCancel(!allow)?;
+
+					Ok(())
+				})),
+				token,
+			)?;
+		}
+		if let Some(subframe_nav_callback) = subframe_nav_callback {
+			webview.add_FrameNavigationStarting(
+				&NavigationStartingEventHandler::create(Box::new(move |_, args| {
+					let Some(args) = args else {
+						return Ok(());
+					};
+
+					let uri = {
+						let mut uri = PWSTR::null();
+						args.Uri(&mut uri)?;
+						take_pwstr(uri)
+					};
+
+					let allow = subframe_nav_callback(uri);
 					args.SetCancel(!allow)?;
 
 					Ok(())
@@ -946,10 +978,29 @@ impl InnerWebView {
 		ipc_handler: Box<dyn Fn(Request<String>)>,
 		token: &mut EventRegistrationToken,
 	) -> Result<()> {
+		const MAX_IPC_CODE_UNITS: usize = 65_536;
+
+		unsafe fn take_bounded_pwstr(source: PWSTR, max_code_units: usize) -> Option<String> {
+			let guard = CoTaskMemPWSTR::from(source);
+			let raw = guard.as_ref().as_pcwstr().0;
+			if raw.is_null() {
+				return Some(String::new());
+			}
+			let mut len = 0usize;
+			while len <= max_code_units && *raw.add(len) != 0 {
+				len += 1;
+			}
+			if len > max_code_units {
+				return None;
+			}
+			let slice = std::slice::from_raw_parts(raw, len);
+			Some(String::from_utf16_lossy(slice))
+		}
+
 		Self::add_script_to_execute_on_document_created(
 			webview,
 			String::from(
-				r#"Object.defineProperty(window, 'ipc', { value: Object.freeze({ postMessage: s => window.chrome.webview.postMessage(s) }) });"#,
+				r#"if (window === window.top) { Object.defineProperty(window, 'ipc', { value: Object.freeze({ postMessage: s => window.chrome.webview.postMessage(s) }) }); }"#,
 			),
 		)?;
 
@@ -959,16 +1010,20 @@ impl InnerWebView {
 					return Ok(());
 				};
 
-				let url = {
+				let Some(url) = ({
 					let mut url = PWSTR::null();
 					args.Source(&mut url)?;
-					take_pwstr(url)
+					take_bounded_pwstr(url, MAX_IPC_CODE_UNITS)
+				}) else {
+					return Ok(());
 				};
 
-				let js = {
+				let Some(js) = ({
 					let mut js = PWSTR::null();
 					args.TryGetWebMessageAsString(&mut js)?;
-					take_pwstr(js)
+					take_bounded_pwstr(js, MAX_IPC_CODE_UNITS)
+				}) else {
+					return Ok(());
 				};
 
 				#[cfg(feature = "tracing")]

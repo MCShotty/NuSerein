@@ -104,7 +104,10 @@ pub struct NameStyleDto {
 	font_id: Option<u32>,
 	#[serde(default)]
 	effect_id: Option<u32>,
-	#[serde(default)]
+	#[serde(
+		default,
+		deserialize_with = "crate::lossy::opt_bounded_vec::<_, _, { model::NameStyle::MAX_COLORS }>"
+	)]
 	colors: Option<Vec<i64>>,
 }
 pub type NameStyleField = Option<Lenient<NameStyleDto>>;
@@ -194,13 +197,14 @@ pub(crate) struct Equipped {
 }
 impl Equipped {
 	pub(crate) fn parse(
-		collectibles: Option<Lenient<Vec<Lenient<EquippedDto>>>>,
+		collectibles: Option<Lenient<crate::lossy::Truncated<Lenient<EquippedDto>, 16>>>,
 		legacy: Option<Lenient<LegacyEffectDto>>,
 	) -> Self {
 		let now = model::unix_now();
 		let mut equipped = Self::default();
 		for item in Lenient::value(collectibles)
 			.unwrap_or_default()
+			.items
 			.into_iter()
 			.take(16)
 			.filter_map(|item| Lenient::value(Some(item)))
@@ -232,7 +236,7 @@ impl Equipped {
 #[derive(Deserialize)]
 struct ProductDto {
 	sku_id: Id,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "crate::lossy::truncating_vec::<_, _, 8>")]
 	items: Vec<serde_json::Value>,
 }
 #[derive(Deserialize)]
@@ -250,6 +254,7 @@ struct EffectDto {
 	reduced_motion_src: Option<String>,
 	#[serde(default)]
 	static_frame_src: Option<String>,
+	#[serde(deserialize_with = "crate::lossy::truncating_vec::<_, _, 64>")]
 	effects: Vec<Lenient<EffectLayerDto>>,
 }
 #[derive(Deserialize)]
@@ -272,7 +277,7 @@ struct EffectLayerDto {
 	position: Option<PositionDto>,
 	#[serde(default)]
 	z_index: i32,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "crate::lossy::truncating_vec::<_, _, 32>")]
 	randomized_sources: Vec<Lenient<SourceDto>>,
 }
 #[derive(Deserialize)]
@@ -291,6 +296,7 @@ struct FrameDto {
 	sku_id: Id,
 	#[serde(default)]
 	label: Option<String>,
+	#[serde(deserialize_with = "crate::lossy::truncating_vec::<_, _, 32>")]
 	layers: Vec<Lenient<FrameLayerDto>>,
 	#[serde(default)]
 	inner_width: Option<u32>,

@@ -34,17 +34,24 @@ impl Metadata {
 	}
 }
 
-/// One client per sharing session; no credentials, proxy, redirects, persistence or retries.
-pub fn client() -> Result<Client, &'static str> {
-	Client::builder()
+/// One client per sharing session; no credentials, redirects, persistence or retries.
+pub fn client_for_proxy(route: &crate::ApiProxy) -> Result<Client, &'static str> {
+	let builder = Client::builder()
 		.https_only(true)
-		.no_proxy()
 		.redirect(reqwest::redirect::Policy::none())
+		.retry(reqwest::retry::never())
 		.timeout(Duration::from_secs(10))
 		.connect_timeout(Duration::from_secs(5))
 		.pool_max_idle_per_host(1)
+		.user_agent(client_core::fingerprint::user_agent());
+	route
+		.client_builder(builder)?
 		.build()
 		.map_err(|_| "Game application lookup is unavailable.")
+}
+
+pub fn client() -> Result<Client, &'static str> {
+	client_for_proxy(&crate::ApiProxy::Direct)
 }
 
 pub async fn metadata(
@@ -225,5 +232,48 @@ mod tests {
 			vec![r#"{"id":"9","name":"map"}"#; MAX_ASSETS + 1].join(",")
 		);
 		assert!(decode_assets(assets.as_bytes()).is_none());
+	}
+
+	#[tokio::test]
+	async fn client_for_proxy_tunnels_lookup_via_configured_proxy_and_rejects_invalid_route() {
+		use tokio::io::{AsyncReadExt, AsyncWriteExt};
+		assert!(
+			client_for_proxy(&crate::ApiProxy::Url {
+				url: "http://user:pass@proxy.invalid".into(),
+			})
+			.is_err()
+		);
+		let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let client = client_for_proxy(&crate::ApiProxy::Url {
+			url: format!("http://{}", proxy.local_addr().unwrap()),
+		})
+		.unwrap();
+		let server = tokio::spawn(async move {
+			let (mut socket, _) = proxy.accept().await.unwrap();
+			let mut head = Vec::new();
+			while !head.ends_with(b"\r\n\r\n") {
+				head.push(socket.read_u8().await.unwrap());
+				assert!(head.len() < 4096);
+			}
+			let head = String::from_utf8(head).unwrap();
+			assert!(head.starts_with("CONNECT synthetic-rpc.invalid:443 HTTP/1.1\r\n"));
+			assert!(!head.to_ascii_lowercase().contains("authorization:"));
+			socket
+				.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+				.await
+				.unwrap();
+		});
+		let mut cooldown = Instant::now();
+		assert!(
+			download(
+				&client,
+				&mut cooldown,
+				"https://synthetic-rpc.invalid/api/v10/applications/1/rpc",
+				MAX_METADATA,
+			)
+			.await
+			.is_err()
+		);
+		server.await.unwrap();
 	}
 }

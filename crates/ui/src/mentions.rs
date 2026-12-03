@@ -565,6 +565,9 @@ pub(super) fn user_query(draft: &str, cursor: Option<usize>) -> Option<&str> {
 }
 
 fn query(draft: &str, cursor: usize) -> Option<(Range<usize>, &str, Kind)> {
+	if crate::emoticons::cursor_in_code(draft, cursor) {
+		return None;
+	}
 	let end = draft
 		.char_indices()
 		.nth(cursor)
@@ -1101,7 +1104,7 @@ impl Menu {
 		}
 		let colors = crate::design::palette(ui);
 		let bounds = ui.ctx().content_rect().shrink(8.0);
-		let width = anchor.width().min(bounds.width());
+		let width = anchor.width().min(bounds.width()).max(1.0);
 		const HEADER: f32 = 34.0;
 		const PADDING: f32 = 8.0;
 		let section_count = if self.kind == Some(Kind::User) {
@@ -1120,7 +1123,9 @@ impl Menu {
 			+ f32::from(self.cooldown_seconds.is_some()))
 		.min(VISIBLE_ROWS)
 		.min(((bounds.height() - HEADER - PADDING) / ROW).max(1.0));
-		let height = (HEADER + rows * ROW + PADDING).min(bounds.height());
+		let height = (HEADER + rows * ROW + PADDING)
+			.min(bounds.height())
+			.max(1.0);
 		let x = anchor
 			.left()
 			.clamp(bounds.left(), (bounds.right() - width).max(bounds.left()));
@@ -1154,11 +1159,12 @@ impl Menu {
 						color: egui::Color32::from_black_alpha(96),
 					})
 					.show(ui, |ui| {
-						ui.set_width(width - 2.0);
+						let inner_width = (width - 2.0).max(1.0);
+						ui.set_width(inner_width);
 						ui.style_mut().interaction.selectable_labels = false;
 						ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
 						ui.allocate_ui_with_layout(
-							egui::vec2(width - 2.0, HEADER),
+							egui::vec2(inner_width, HEADER),
 							egui::Layout::left_to_right(egui::Align::Center),
 							|ui| {
 								ui.add_space(12.0);
@@ -1192,7 +1198,7 @@ impl Menu {
 							.max_height(rows * ROW)
 							.auto_shrink([false, false])
 							.show(ui, |ui| {
-								ui.set_width(width - 2.0);
+								ui.set_width(inner_width);
 								if let Some(seconds) = self.cooldown_seconds {
 									ui.label(crate::i18n::translate_args(
 										"mentions-member-cooldown",
@@ -1237,7 +1243,7 @@ impl Menu {
 											_ => "mentions-section-special",
 										};
 										ui.allocate_ui_with_layout(
-											egui::vec2(width - 2.0, 24.0),
+											egui::vec2(inner_width, 24.0),
 											egui::Layout::left_to_right(egui::Align::Center),
 											|ui| {
 												ui.add_space(12.0);
@@ -1256,7 +1262,7 @@ impl Menu {
 										avatars,
 										demo,
 										&colors,
-										width - 2.0,
+										inner_width,
 									);
 									if index == selected && follow {
 										response.scroll_to_me(None);
@@ -3505,6 +3511,74 @@ mod tests {
 				code: ":thumbsup:"
 			}
 		)));
+	}
+
+	#[test]
+	fn autocomplete_suppresses_triggers_inside_inline_and_fenced_code_and_clamps_tiny_viewports() {
+		let state = test_support::demo_state();
+		let channel = state.selected.unwrap();
+		let mut user = test_support::message(1, channel).author;
+		user.id = Id(42);
+		user.name = "Alice".into();
+		for (draft, cursor) in [
+			("`@Ali`", 5),
+			("`run @Ali`", 9),
+			("`run @Ali", 9),
+			("`see #gen`", 9),
+			("`say :wave`", 10),
+			("`say :wave", 10),
+			("```\n@Ali\n```", 8),
+			("```rust\n#gen\n```", 12),
+			("```sh\n:wave\n```", 11),
+			("```\n@Ali", 8),
+			("日本語 `テスト @Ali`", 13),
+		] {
+			assert!(query(draft, cursor).is_none(), "{draft} @ {cursor}");
+			let mut menu = Menu::default();
+			menu.refresh(
+				&state,
+				channel,
+				draft,
+				Some(cursor),
+				std::slice::from_ref(&user),
+			);
+			assert!(menu.candidates.is_empty(), "{draft} @ {cursor}");
+		}
+		for (draft, cursor) in [
+			("`code` @Ali", 11),
+			("```\ncode\n``` @Ali", 17),
+			(r"\` @Ali", 7),
+			("日本語 `テスト` @Ali", 14),
+		] {
+			assert!(query(draft, cursor).is_some(), "{draft} @ {cursor}");
+		}
+
+		// Tiny viewport bounds (< 16px) clamp popup inner width/height to >= 1.0 without panicking.
+		let mut menu = Menu::default();
+		menu.refresh(
+			&state,
+			channel,
+			"@Ali",
+			Some(4),
+			std::slice::from_ref(&user),
+		);
+		assert!(!menu.candidates.is_empty());
+		let ctx = egui::Context::default();
+		crate::design::apply(&ctx);
+		ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					egui::vec2(6.0, 6.0),
+				)),
+				..Default::default()
+			},
+			|ui| {
+				let anchor = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1.0, 1.0));
+				let _ = menu.show(ui, anchor, &mut Avatars::default(), true);
+			},
+		)
+		.drop_without_applying_deltas();
 	}
 }
 

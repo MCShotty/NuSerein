@@ -402,10 +402,7 @@ fn evaluate(
 	let mut role_deny = 0;
 	let mut own = None;
 	for overwrite in overwrites {
-		if overwrite.id.0 == 0
-			|| overwrite.kind > 1
-			|| !seen.insert((overwrite.kind, overwrite.id))
-			|| (overwrite.kind == 0 && !role_bits.contains_key(&overwrite.id))
+		if overwrite.id.0 == 0 || overwrite.kind > 1 || !seen.insert((overwrite.kind, overwrite.id))
 		{
 			return None;
 		}
@@ -788,11 +785,11 @@ mod tests {
 		};
 		for invalid in [
 			vec![Overwrite {
-				kind: 2,
+				id: Id(0),
 				..overwrite
 			}],
 			vec![Overwrite {
-				id: Id(42),
+				kind: 2,
 				..overwrite
 			}],
 			vec![overwrite; 2],
@@ -800,6 +797,16 @@ mod tests {
 		] {
 			assert_eq!(effective(&valid, Id(7), Some(&invalid), 0), None);
 		}
+		let orphaned = [Overwrite {
+			id: Id(42),
+			allow: 0,
+			deny: VIEW_CHANNEL | SEND_MESSAGES,
+			..overwrite
+		}];
+		assert_eq!(
+			effective(&valid, Id(7), Some(&orphaned), 0),
+			effective(&valid, Id(7), Some(&[]), 0),
+		);
 		let mut snapshot = Snapshot {
 			guilds: vec![valid],
 			channels: vec![Channel {

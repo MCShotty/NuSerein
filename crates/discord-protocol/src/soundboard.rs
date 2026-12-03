@@ -55,8 +55,9 @@ struct SoundDto {
 	available: bool,
 	/// Present only for members allowed to manage the server's expressions.
 	#[serde(default)]
-	user: Option<crate::UserDto>,
+	user: Option<Box<crate::UserDto>>,
 }
+pub const MAX_SOUNDBOARD_WIRE: usize = 2 * 1024 * 1024;
 impl SoundDto {
 	/// Bind the sound to its authoritative owner: `None` for the default set.
 	fn checked(
@@ -84,7 +85,7 @@ impl SoundDto {
 		if !sound.valid() {
 			return Err(crate::DecodeError);
 		}
-		Ok((sound, self.user.map(crate::UserDto::into_model)))
+		Ok((sound, self.user.map(|user| (*user).into_model())))
 	}
 }
 fn catalog(items: Vec<SoundDto>, guild: Option<Id>) -> Result<Vec<Sound>, crate::DecodeError> {
@@ -102,15 +103,23 @@ fn catalog(items: Vec<SoundDto>, guild: Option<Id>) -> Result<Vec<Sound>, crate:
 }
 /// `GET /soundboard-default-sounds`: a bare array.
 pub fn default_sounds(bytes: &[u8]) -> Result<Vec<Sound>, crate::DecodeError> {
-	catalog(crate::decode(bytes)?, None)
+	if bytes.len() > MAX_SOUNDBOARD_WIRE {
+		return Err(crate::DecodeError);
+	}
+	let list: crate::permissions::List<SoundDto, { model::soundboard::MAX_SOUNDS }> =
+		crate::decode(bytes)?;
+	catalog(list.0, None)
 }
 /// `GET /guilds/{guild.id}/soundboard-sounds`: `{"items": [...]}`.
 pub fn guild_sounds(bytes: &[u8], guild: Id) -> Result<Vec<Sound>, crate::DecodeError> {
 	#[derive(Deserialize)]
 	struct Page {
+		#[serde(
+			deserialize_with = "crate::lossy::bounded_vec::<_, _, { model::soundboard::MAX_SOUNDS }>"
+		)]
 		items: Vec<SoundDto>,
 	}
-	if guild.0 == 0 {
+	if guild.0 == 0 || bytes.len() > MAX_SOUNDBOARD_WIRE {
 		return Err(crate::DecodeError);
 	}
 	catalog(crate::decode::<Page>(bytes)?.items, Some(guild))
@@ -122,12 +131,15 @@ pub fn admin_sounds(
 ) -> Result<model::server_admin::Sounds, crate::DecodeError> {
 	#[derive(Deserialize)]
 	struct Page {
+		#[serde(
+			deserialize_with = "crate::lossy::bounded_vec::<_, _, { model::soundboard::MAX_SOUNDS }>"
+		)]
 		items: Vec<SoundDto>,
 	}
-	let items = crate::decode::<Page>(bytes)?.items;
-	if guild.0 == 0 || items.len() > model::soundboard::MAX_SOUNDS {
+	if guild.0 == 0 || bytes.len() > MAX_SOUNDBOARD_WIRE {
 		return Err(crate::DecodeError);
 	}
+	let items = crate::decode::<Page>(bytes)?.items;
 	let page = model::server_admin::Sounds {
 		items: items
 			.into_iter()
@@ -145,7 +157,7 @@ pub fn admin_sounds(
 }
 /// One created or edited server sound.
 pub fn admin_sound(bytes: &[u8], guild: Id) -> Result<Sound, crate::DecodeError> {
-	if guild.0 == 0 {
+	if guild.0 == 0 || bytes.len() > MAX_SOUNDBOARD_WIRE {
 		return Err(crate::DecodeError);
 	}
 	crate::decode::<SoundDto>(bytes)?

@@ -824,68 +824,85 @@ pub fn snapshot(
 }
 
 pub fn query_snapshot(state: &State, manifest: &Manifest) -> Option<Box<QuerySnapshot>> {
-	if !available(state) || !manifest.capabilities.contains(&Capability::DataQueries) {
+	if !available(state)
+		|| !state.gateway_connected
+		|| state.freshness == Freshness::Unavailable
+		|| !manifest.capabilities.contains(&Capability::DataQueries)
+	{
 		return None;
 	}
-	let messages = state.search.as_ref().map(|view| {
-		let page = view.page.as_ref();
-		MessageQuerySnapshot {
-			channel_id: view.channel.0.to_string(),
-			pins: view.pins,
-			query: view.query.clone(),
+	let messages = state
+		.search
+		.as_ref()
+		.filter(|view| state.can_view(view.channel) && state.can_read_history(view.channel))
+		.map(|view| {
+			let page = view.page.as_ref();
+			MessageQuerySnapshot {
+				channel_id: view.channel.0.to_string(),
+				pins: view.pins,
+				query: view.query.clone(),
+				loading: view.loading,
+				error: view.error.map(str::to_owned),
+				total: page.map_or(0, |page| page.total),
+				partial: page.is_some_and(|page| page.partial),
+				next: page.and_then(|page| {
+					if view.pins {
+						page.pin_cursor.map(|cursor| cursor.to_string())
+					} else {
+						page.partial
+							.then(|| page.hits.last().map(|hit| hit.id.0.to_string()))
+							.flatten()
+					}
+				}),
+				items: page
+					.into_iter()
+					.flat_map(|page| page.hits.iter())
+					.take(20)
+					.map(|hit| MessageQueryItem {
+						id: hit.id.0.to_string(),
+						author: user(&hit.author),
+						excerpt: text(&hit.excerpt, 512),
+					})
+					.collect(),
+			}
+		});
+	let archives = state
+		.archives
+		.as_ref()
+		.filter(|view| {
+			state.can_view(view.parent)
+				&& state.can_read_history(view.parent)
+				&& state.can_archive(view.parent, view.kind)
+		})
+		.map(|view| ArchiveQuerySnapshot {
+			parent_id: view.parent.0.to_string(),
+			kind: match view.kind {
+				model::archives::Kind::Public => ArchiveQueryKind::Public,
+				model::archives::Kind::Private => ArchiveQueryKind::Private,
+				model::archives::Kind::JoinedPrivate => ArchiveQueryKind::JoinedPrivate,
+			},
 			loading: view.loading,
 			error: view.error.map(str::to_owned),
-			total: page.map_or(0, |page| page.total),
-			partial: page.is_some_and(|page| page.partial),
-			next: page.and_then(|page| {
-				if view.pins {
-					page.pin_cursor.map(|cursor| cursor.to_string())
-				} else {
-					page.partial
-						.then(|| page.hits.last().map(|hit| hit.id.0.to_string()))
-						.flatten()
-				}
-			}),
-			items: page
+			items: view
+				.page
+				.as_ref()
 				.into_iter()
-				.flat_map(|page| page.hits.iter())
+				.flat_map(|page| page.threads.iter())
 				.take(20)
-				.map(|hit| MessageQueryItem {
-					id: hit.id.0.to_string(),
-					author: user(&hit.author),
-					excerpt: text(&hit.excerpt, 512),
-				})
+				.map(channel)
 				.collect(),
-		}
-	});
-	let archives = state.archives.as_ref().map(|view| ArchiveQuerySnapshot {
-		parent_id: view.parent.0.to_string(),
-		kind: match view.kind {
-			model::archives::Kind::Public => ArchiveQueryKind::Public,
-			model::archives::Kind::Private => ArchiveQueryKind::Private,
-			model::archives::Kind::JoinedPrivate => ArchiveQueryKind::JoinedPrivate,
-		},
-		loading: view.loading,
-		error: view.error.map(str::to_owned),
-		items: view
-			.page
-			.as_ref()
-			.into_iter()
-			.flat_map(|page| page.threads.iter())
-			.take(20)
-			.map(channel)
-			.collect(),
-		next: view.page.as_ref().and_then(|page| {
-			page.next.map(|cursor| match cursor {
-				model::archives::Cursor::Time(value) => value.to_string(),
-				model::archives::Cursor::Id(value) => value.0.to_string(),
-			})
-		}),
-	});
+			next: view.page.as_ref().and_then(|page| {
+				page.next.map(|cursor| match cursor {
+					model::archives::Cursor::Time(value) => value.to_string(),
+					model::archives::Cursor::Id(value) => value.0.to_string(),
+				})
+			}),
+		});
 	let member_view = &state.member_search[0];
 	let members = member_view
 		.request
 		.as_ref()
+		.filter(|req| state.can_view(req.channel))
 		.map(|request| MemberQuerySnapshot {
 			channel_id: request.channel.0.to_string(),
 			query: request.query.clone(),
@@ -908,39 +925,46 @@ pub fn query_snapshot(state: &State, manifest: &Manifest) -> Option<Box<QuerySna
 				})
 				.collect(),
 		});
-	let profile = state.profile.as_ref().map(|view| ProfileQuerySnapshot {
-		user_id: view.user.0.to_string(),
-		guild_id: view.guild.map(|id| id.0.to_string()),
-		loading: view.loading,
-		error: view.error.map(str::to_owned),
-		data: view.data.as_ref().map(|profile| ProfileQueryData {
-			user: user(&profile.user),
-			display_name: profile.global_name.as_ref().map(|value| text(value, 256)),
-			bio: if profile.private {
-				String::new()
-			} else {
-				text(&profile.bio, 4096)
-			},
-			pronouns: if profile.private {
-				String::new()
-			} else {
-				text(&profile.pronouns, 256)
-			},
-			nickname: profile
-				.guild
-				.as_ref()
-				.and_then(|guild| guild.nick.as_ref())
-				.map(|value| text(value, 256)),
-			role_ids: profile
-				.guild
-				.as_ref()
-				.into_iter()
-				.flat_map(|guild| guild.roles.iter())
-				.take(32)
-				.map(|id| id.0.to_string())
-				.collect(),
-			limited: profile.limited,
-		}),
+	let profile = state.profile.as_ref().map(|view| {
+		let guild_available = !view.guild.is_some_and(|g| state.guild(g).is_none());
+		ProfileQuerySnapshot {
+			user_id: view.user.0.to_string(),
+			guild_id: view.guild.map(|id| id.0.to_string()),
+			loading: view.loading,
+			error: view.error.map(str::to_owned),
+			data: view.data.as_ref().map(|profile| {
+				let guild = profile.guild.as_ref().filter(|guild| {
+					!profile.private
+						&& !profile.limited
+						&& guild_available && view.guild.is_none_or(|g| guild.guild == g)
+						&& state.guild(guild.guild).is_some()
+				});
+				ProfileQueryData {
+					user: user(&profile.user),
+					display_name: profile.global_name.as_ref().map(|value| text(value, 256)),
+					bio: if profile.private {
+						String::new()
+					} else {
+						text(&profile.bio, 4096)
+					},
+					pronouns: if profile.private {
+						String::new()
+					} else {
+						text(&profile.pronouns, 256)
+					},
+					nickname: guild
+						.and_then(|guild| guild.nick.as_ref())
+						.map(|value| text(value, 256)),
+					role_ids: guild
+						.into_iter()
+						.flat_map(|guild| guild.roles.iter())
+						.take(32)
+						.map(|id| id.0.to_string())
+						.collect(),
+					limited: profile.limited,
+				}
+			}),
+		}
 	});
 	let gifs = state.gifs.view.as_ref().map(|view| {
 		let page = view.page.as_ref();
@@ -986,6 +1010,7 @@ pub fn messaging_settings_snapshot(
 	manifest: &Manifest,
 ) -> Option<Box<MessagingSettingsSnapshot>> {
 	if !available(state)
+		|| !state.gateway_connected
 		|| !manifest
 			.capabilities
 			.contains(&Capability::MessagingSettings)
@@ -1024,6 +1049,11 @@ pub fn messaging_settings_snapshot(
 pub fn extended_change_key(state: &State) -> u64 {
 	use std::hash::{Hash, Hasher};
 	let mut hash = std::collections::hash_map::DefaultHasher::new();
+	(
+		state.gateway_connected,
+		state.freshness != Freshness::Unavailable,
+	)
+		.hash(&mut hash);
 	if let Some(view) = &state.search {
 		(
 			view.request,
@@ -1031,6 +1061,7 @@ pub fn extended_change_key(state: &State) -> u64 {
 			view.error,
 			view.pins,
 			view.channel,
+			state.can_view(view.channel) && state.can_read_history(view.channel),
 		)
 			.hash(&mut hash);
 		if let Some(page) = &view.page {
@@ -1041,7 +1072,16 @@ pub fn extended_change_key(state: &State) -> u64 {
 		}
 	}
 	if let Some(view) = &state.archives {
-		(view.request, view.loading, view.error, view.parent).hash(&mut hash);
+		(
+			view.request,
+			view.loading,
+			view.error,
+			view.parent,
+			state.can_view(view.parent)
+				&& state.can_read_history(view.parent)
+				&& state.can_archive(view.parent, view.kind),
+		)
+			.hash(&mut hash);
 		if let Some(page) = &view.page {
 			for channel in &page.threads {
 				channel.id.hash(&mut hash);
@@ -1051,7 +1091,13 @@ pub fn extended_change_key(state: &State) -> u64 {
 	let members = &state.member_search[0];
 	(members.finished, members.error).hash(&mut hash);
 	if let Some(request) = &members.request {
-		(request.nonce, request.channel, request.query.as_str()).hash(&mut hash);
+		(
+			request.nonce,
+			request.channel,
+			request.query.as_str(),
+			state.can_view(request.channel),
+		)
+			.hash(&mut hash);
 	}
 	for member in &members.rows {
 		member.user.id.hash(&mut hash);
@@ -1063,6 +1109,14 @@ pub fn extended_change_key(state: &State) -> u64 {
 			view.error,
 			view.user,
 			view.guild,
+			view.guild.is_none_or(|g| state.guild(g).is_some()),
+			view.data.as_ref().map(|p| {
+				(
+					p.private,
+					p.limited,
+					p.guild.as_ref().map(|g| state.guild(g.guild).is_some()),
+				)
+			}),
 		)
 			.hash(&mut hash);
 	}
@@ -1104,7 +1158,10 @@ pub fn guild_folders_snapshot(
 	state: &State,
 	manifest: &Manifest,
 ) -> Option<Box<GuildFoldersSnapshot>> {
-	if !available(state) || !manifest.capabilities.contains(&Capability::GuildFolders) {
+	if !available(state)
+		|| !state.gateway_connected
+		|| !manifest.capabilities.contains(&Capability::GuildFolders)
+	{
 		return None;
 	}
 	let value = state.guild_folders.as_ref()?;
@@ -2130,5 +2187,248 @@ mod tests {
 			ChangeKey::capture(&state, &messaging).changed(&first),
 			Some(AppEventKind::Connection)
 		);
+	}
+
+	#[test]
+	fn extension_queries_enforce_connection_permission_and_profile_privacy_gates() {
+		use model::permissions as p;
+
+		let mut state = test_support::demo_state();
+		state.demo = false;
+		state.auth = AuthState::Authenticated;
+		let guild = Id(10);
+		let channel = Id(20);
+		state.permissions.guilds.get_mut(&guild).unwrap().owner = Some(Id(999_999));
+		state.permissions.clear_cache();
+
+		state.messaging_permissions.snapshot =
+			Some(model::messaging_permissions::Snapshot::default());
+		state.guild_folders = Some(model::guild_folders::Settings::default());
+		state.search = Some(client_core::search::SearchView {
+			pins: false,
+			channel,
+			guild: Some(guild),
+			query: "secret".into(),
+			before: None,
+			oldest: false,
+			offset: 0,
+			total: Some(1),
+			pin_before: None,
+			request: 1,
+			loading: false,
+			error: None,
+			changed: false,
+			mutations: Vec::new(),
+			page: Some(model::SearchPage {
+				hits: vec![],
+				total: 1,
+				partial: false,
+				pin_cursor: None,
+			}),
+		});
+		state.archives = Some(client_core::archives::View {
+			parent: channel,
+			guild,
+			kind: model::archives::Kind::Private,
+			before: None,
+			request: 1,
+			loading: false,
+			error: None,
+			page: Some(model::archives::Page {
+				threads: vec![],
+				next: None,
+			}),
+		});
+		let current_user = state.user.clone().unwrap();
+		state.member_search[0].request = Some(client_core::member_search::Request {
+			guild,
+			channel,
+			query: "mod".into(),
+			users: Vec::new(),
+			nonce: 1,
+			slot: 0,
+		});
+		state.member_search[0].finished = true;
+		state.member_search[0].rows = vec![model::Member {
+			user: current_user.clone(),
+			roles: vec![Id(101)],
+			nick: Some("Staff".into()),
+			status: None,
+			custom_status: None,
+			clients: model::ClientPlatforms::default(),
+			activities: Vec::new(),
+		}];
+
+		let base_profile = model::UserProfile {
+			user: current_user.clone(),
+			username: current_user.name.clone(),
+			global_name: Some("Synthetic".into()),
+			banner: None,
+			accent_color: None,
+			bio: String::new(),
+			pronouns: String::new(),
+			badges: vec![],
+			connections: vec![],
+			mutual_guilds: vec![],
+			mutual_friends: vec![],
+			guild: Some(model::GuildProfile {
+				guild,
+				roles: vec![Id(101)],
+				nick: Some("GuildNick".into()),
+				avatar: None,
+				banner: None,
+				bio: String::new(),
+				pronouns: String::new(),
+				joined_at: None,
+			}),
+			theme_colors: None,
+			clan: None,
+			board: None,
+			effect_sku: None,
+			frame_sku: None,
+			effect: None,
+			frame: None,
+			badge_catalog: None,
+			private: false,
+			limited: false,
+		};
+		state.profile = Some(client_core::profile::ProfileView {
+			user: base_profile.user.id,
+			guild: Some(guild),
+			request: 1,
+			loading: false,
+			error: None,
+			data: Some(base_profile.clone()),
+		});
+
+		let query_manifest = manifest(vec![Capability::DataQueries]);
+		let messaging_manifest = manifest(vec![Capability::MessagingSettings]);
+		let folders_manifest = manifest(vec![Capability::GuildFolders]);
+
+		let full = query_snapshot(&state, &query_manifest).unwrap();
+		assert!(full.messages.is_some());
+		assert!(full.archives.is_some());
+		assert!(full.members.is_some());
+		let profile_data = full.profile.as_ref().unwrap().data.as_ref().unwrap();
+		assert_eq!(profile_data.nickname.as_deref(), Some("GuildNick"));
+		assert_eq!(profile_data.role_ids, vec!["101"]);
+		assert!(messaging_settings_snapshot(&state, &messaging_manifest).is_some());
+		assert!(guild_folders_snapshot(&state, &folders_manifest).is_some());
+
+		// Revoke MANAGE_THREADS: Private archives must be withheld while search & members remain.
+		state
+			.permissions
+			.channels
+			.get_mut(&channel)
+			.unwrap()
+			.overwrites = Some(vec![p::Overwrite {
+			id: guild,
+			kind: 0,
+			allow: 0,
+			deny: p::MANAGE_THREADS,
+		}]);
+		state.permissions.clear_cache();
+		let without_manage_threads = query_snapshot(&state, &query_manifest).unwrap();
+		assert!(without_manage_threads.messages.is_some());
+		assert!(without_manage_threads.archives.is_none());
+		assert!(without_manage_threads.members.is_some());
+
+		// Revoke READ_MESSAGE_HISTORY: search and archives must be withheld while members remain.
+		state
+			.permissions
+			.channels
+			.get_mut(&channel)
+			.unwrap()
+			.overwrites = Some(vec![p::Overwrite {
+			id: guild,
+			kind: 0,
+			allow: 0,
+			deny: p::READ_MESSAGE_HISTORY,
+		}]);
+		state.permissions.clear_cache();
+		let without_history = query_snapshot(&state, &query_manifest).unwrap();
+		assert!(without_history.messages.is_none());
+		assert!(without_history.archives.is_none());
+		assert!(without_history.members.is_some());
+
+		// Revoke VIEW_CHANNEL: search, archives, and member_search must all be withheld.
+		state
+			.permissions
+			.channels
+			.get_mut(&channel)
+			.unwrap()
+			.overwrites = Some(vec![p::Overwrite {
+			id: guild,
+			kind: 0,
+			allow: 0,
+			deny: p::VIEW_CHANNEL,
+		}]);
+		state.permissions.clear_cache();
+		let without_view = query_snapshot(&state, &query_manifest).unwrap();
+		assert!(without_view.messages.is_none());
+		assert!(without_view.archives.is_none());
+		assert!(without_view.members.is_none());
+
+		// Private profile, limited profile, and departed guild each withhold guild nick & roles.
+		state
+			.profile
+			.as_mut()
+			.unwrap()
+			.data
+			.as_mut()
+			.unwrap()
+			.private = true;
+		let private_snap = query_snapshot(&state, &query_manifest).unwrap();
+		let private_data = private_snap
+			.profile
+			.as_ref()
+			.unwrap()
+			.data
+			.as_ref()
+			.unwrap();
+		assert!(private_data.nickname.is_none() && private_data.role_ids.is_empty());
+
+		state.profile.as_mut().unwrap().data = Some({
+			let mut limited = base_profile.clone();
+			limited.limited = true;
+			limited
+		});
+		let limited_snap = query_snapshot(&state, &query_manifest).unwrap();
+		let limited_data = limited_snap
+			.profile
+			.as_ref()
+			.unwrap()
+			.data
+			.as_ref()
+			.unwrap();
+		assert!(limited_data.limited);
+		assert!(limited_data.nickname.is_none() && limited_data.role_ids.is_empty());
+
+		state.profile = Some(client_core::profile::ProfileView {
+			user: base_profile.user.id,
+			guild: Some(Id(777_777)),
+			request: 2,
+			loading: false,
+			error: None,
+			data: Some(base_profile),
+		});
+		let unknown_guild_snap = query_snapshot(&state, &query_manifest).unwrap();
+		let unknown_guild_data = unknown_guild_snap
+			.profile
+			.as_ref()
+			.unwrap()
+			.data
+			.as_ref()
+			.unwrap();
+		assert!(unknown_guild_data.nickname.is_none() && unknown_guild_data.role_ids.is_empty());
+
+		// Unavailable freshness withholds query_snapshot; disconnected gateway withholds all three.
+		state.freshness = Freshness::Unavailable;
+		assert!(query_snapshot(&state, &query_manifest).is_none());
+		state.freshness = Freshness::Fresh;
+		state.gateway_connected = false;
+		assert!(query_snapshot(&state, &query_manifest).is_none());
+		assert!(messaging_settings_snapshot(&state, &messaging_manifest).is_none());
+		assert!(guild_folders_snapshot(&state, &folders_manifest).is_none());
 	}
 }

@@ -549,20 +549,20 @@ pub(crate) fn effect_description(effect: &HostEffect) -> String {
 
 pub(crate) fn effect_button(effect: &HostEffect) -> &'static str {
 	match effect {
-		HostEffect::AppAction {
-			action: AppAction::DeleteMessage { .. },
-		} => "Apply: Delete message",
-		HostEffect::AppAction {
-			action: AppAction::SendMessage { .. },
-		} => "Apply: Send message",
-		HostEffect::AppAction {
-			action: AppAction::JoinVoice { .. },
-		} => "Apply: Join call",
-		HostEffect::AppAction {
-			action: AppAction::SetCamera { enabled: true },
-		} => "Apply: Enable camera",
-		HostEffect::AppAction { .. } | HostEffect::TrackedAppAction { .. } => {
-			"Apply: Confirm action"
+		HostEffect::AppAction { action } | HostEffect::TrackedAppAction { action, .. } => {
+			match action {
+				AppAction::DeleteMessage { .. } => "Apply: Delete message",
+				AppAction::DeleteChannel { .. } => "Apply: Delete channel",
+				AppAction::DeleteRole { .. } => "Apply: Delete role",
+				AppAction::DeleteServerEmoji { .. } => "Apply: Delete emoji",
+				AppAction::KickMember { .. } => "Apply: Kick member",
+				AppAction::LeaveServer { .. } => "Apply: Leave server",
+				AppAction::PruneMembers { execute: true, .. } => "Apply: Prune members",
+				AppAction::SendMessage { .. } => "Apply: Send message",
+				AppAction::JoinVoice { .. } => "Apply: Join call",
+				AppAction::SetCamera { enabled: true } => "Apply: Enable camera",
+				_ => "Apply: Confirm action",
+			}
 		}
 		HostEffect::CopyText { .. } => "Apply: Copy text",
 		HostEffect::Notice { .. } => "Apply: Show notice",
@@ -573,6 +573,30 @@ pub(crate) fn effect_button(effect: &HostEffect) -> &'static str {
 		HostEffect::Search { .. } => "Apply: Search",
 		_ => "Apply: Open view",
 	}
+}
+
+pub(crate) fn effect_is_destructive(effect: &HostEffect) -> bool {
+	matches!(
+		effect,
+		HostEffect::AppAction {
+			action: AppAction::DeleteMessage { .. }
+				| AppAction::DeleteChannel { .. }
+				| AppAction::DeleteRole { .. }
+				| AppAction::DeleteServerEmoji { .. }
+				| AppAction::KickMember { .. }
+				| AppAction::LeaveServer { .. }
+				| AppAction::PruneMembers { execute: true, .. },
+		} | HostEffect::TrackedAppAction {
+			action: AppAction::DeleteMessage { .. }
+				| AppAction::DeleteChannel { .. }
+				| AppAction::DeleteRole { .. }
+				| AppAction::DeleteServerEmoji { .. }
+				| AppAction::KickMember { .. }
+				| AppAction::LeaveServer { .. }
+				| AppAction::PruneMembers { execute: true, .. },
+			..
+		}
+	)
 }
 
 fn view_label(view: AppView) -> &'static str {
@@ -1514,11 +1538,31 @@ mod tests {
 			},
 		};
 		assert_eq!(effect_button(&deletion), "Apply: Delete message");
+		assert!(effect_is_destructive(&deletion));
 		assert!(effect_description(&deletion).contains("cannot be undone"));
+		let tracked_kick = HostEffect::TrackedAppAction {
+			request_id: "req-1".into(),
+			action: AppAction::KickMember {
+				guild_id: "1".into(),
+				user_id: "2".into(),
+			},
+		};
+		assert_eq!(effect_button(&tracked_kick), "Apply: Kick member");
+		assert!(effect_is_destructive(&tracked_kick));
+		let preview_prune = HostEffect::TrackedAppAction {
+			request_id: "req-2".into(),
+			action: AppAction::PruneMembers {
+				guild_id: "1".into(),
+				days: 7,
+				execute: false,
+			},
+		};
+		assert!(!effect_is_destructive(&preview_prune));
 		let camera = HostEffect::AppAction {
 			action: AppAction::SetCamera { enabled: true },
 		};
 		assert_eq!(effect_button(&camera), "Apply: Enable camera");
+		assert!(!effect_is_destructive(&camera));
 		assert!(effect_description(&camera).contains("shared with call participants"));
 	}
 

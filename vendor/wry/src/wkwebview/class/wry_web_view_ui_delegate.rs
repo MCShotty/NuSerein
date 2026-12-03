@@ -10,7 +10,7 @@ use objc2::{
 	DefinedClass, MainThreadOnly, define_class, msg_send, rc::Retained, runtime::NSObject,
 };
 #[cfg(target_os = "macos")]
-use objc2_app_kit::{NSModalResponse, NSModalResponseOK, NSOpenPanel, NSWindowDelegate};
+use objc2_app_kit::NSWindowDelegate;
 use objc2_foundation::{MainThreadMarker, NSObjectProtocol};
 #[cfg(target_os = "macos")]
 use objc2_foundation::{NSArray, NSURL};
@@ -101,27 +101,11 @@ define_class!(
 		fn run_file_upload_panel(
 			&self,
 			_webview: &WryWebView,
-			open_panel_params: &WKOpenPanelParameters,
+			_open_panel_params: &WKOpenPanelParameters,
 			_frame: &WKFrameInfo,
 			handler: &block2::Block<dyn Fn(*const NSArray<NSURL>)>,
 		) {
-			unsafe {
-				if let Some(mtm) = MainThreadMarker::new() {
-					let open_panel = NSOpenPanel::openPanel(mtm);
-					open_panel.setCanChooseFiles(true);
-					let allow_multi = open_panel_params.allowsMultipleSelection();
-					open_panel.setAllowsMultipleSelection(allow_multi);
-					let allow_dir = open_panel_params.allowsDirectories();
-					open_panel.setCanChooseDirectories(allow_dir);
-					let ok: NSModalResponse = open_panel.runModal();
-					if ok == NSModalResponseOK {
-						let url = open_panel.URLs();
-						(*handler).call((Retained::as_ptr(&url),));
-					} else {
-						(*handler).call((null_mut(),));
-					}
-				}
-			}
+			(*handler).call((null_mut(),));
 		}
 
 		// TODO: Remove in objc2 0.7.0, ref <https://github.com/madsmtm/objc2/issues/645>
@@ -162,7 +146,7 @@ define_class!(
 					_ => translate_response(handler(PermissionKind::Other)),
 				}
 			} else {
-				WKPermissionDecision::Grant
+				WKPermissionDecision::Deny
 			};
 
 			(*decision_handler).call((decision,));

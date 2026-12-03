@@ -87,7 +87,11 @@ async fn connect(
         })
         .ok_or(Error::Url(UrlError::UnsupportedUrlScheme))?;
 
-    let addr = format!("{domain}:{port}");
+    let addr = if domain.contains(':') && !domain.starts_with('[') {
+        format!("[{domain}]:{port}")
+    } else {
+        format!("{domain}:{port}")
+    };
     let socket = TcpStream::connect(addr).await.map_err(Error::Io)?;
 
     if disable_nagle {

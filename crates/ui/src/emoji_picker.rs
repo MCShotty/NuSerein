@@ -83,6 +83,9 @@ pub(crate) fn complete_shortcode(
 	remaining: usize,
 	editing: bool,
 ) -> Option<usize> {
+	if crate::emoticons::cursor_in_code(draft, cursor) {
+		return None;
+	}
 	let end = draft
 		.char_indices()
 		.nth(cursor)
@@ -1083,8 +1086,10 @@ impl Picker {
 			self.server = None;
 		}
 		let bounds = ui.ctx().content_rect().shrink(8.0);
-		let width = crate::design::clamped_popup_width(ui.ctx(), WIDTH).min(bounds.width());
-		let height = HEIGHT.min(bounds.height());
+		let width = crate::design::clamped_popup_width(ui.ctx(), WIDTH)
+			.min(bounds.width())
+			.max(1.0);
+		let height = HEIGHT.min(bounds.height()).max(1.0);
 		let clearable = match self.reaction {
 			Some((Target::Choose { clearable }, _, _)) => Some(clearable),
 			_ => None,
@@ -1309,7 +1314,9 @@ impl Picker {
 									.inner_margin(egui::Margin::symmetric(10, 0))
 									.show(ui, |ui| {
 										ui.set_width(
-											ui.available_width() - if remove { 38.0 } else { 0.0 },
+											(ui.available_width()
+												- if remove { 38.0 } else { 0.0 })
+											.max(1.0),
 										);
 										ui.set_height(30.0);
 										ui.horizontal_centered(|ui| {
@@ -2198,7 +2205,10 @@ fn status_row(ui: &mut egui::Ui, colors: &crate::design::Palette, spinner: bool,
 
 /// Object-fit cover: the part of the texture that fills `rect` without distortion.
 fn cover_uv(texture: [usize; 2], rect: egui::Rect) -> egui::Rect {
-	let (tw, th) = (texture[0].max(1) as f32, texture[1].max(1) as f32);
+	let (tw, th) = (texture[0] as f32, texture[1] as f32);
+	if tw <= 0.0 || th <= 0.0 || rect.width() <= 0.0 || rect.height() <= 0.0 || !rect.is_finite() {
+		return egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
+	}
 	let scale = (rect.width() / tw).max(rect.height() / th);
 	let (vw, vh) = (rect.width() / scale / tw, rect.height() / scale / th);
 	egui::Rect::from_min_size(
@@ -2330,8 +2340,8 @@ fn gif_home(
 		.id_salt("gif-home")
 		.auto_shrink([false, false])
 		.show(ui, |ui| {
-			let width = ui.available_width();
-			let column = (width - TILE_GAP) / 2.0;
+			let width = ui.available_width().max(1.0);
+			let column = ((width - TILE_GAP) / 2.0).max(1.0);
 			let (area, _) = ui.allocate_exact_size(egui::vec2(width, total), egui::Sense::hover());
 			let cell = |index: usize| {
 				let (col, row) = (index % 2, index / 2);
@@ -2455,8 +2465,8 @@ fn gif_grid(
 		.id_salt(("gif-grid", salt))
 		.auto_shrink([false, false])
 		.show(ui, |ui| {
-			let width = ui.available_width();
-			let column = (width - TILE_GAP) / 2.0;
+			let width = ui.available_width().max(1.0);
+			let column = ((width - TILE_GAP) / 2.0).max(1.0);
 			let mut heights = [0.0f32; 2];
 			let mut placed = Vec::with_capacity(gifs.len());
 			for gif in gifs {
@@ -4196,6 +4206,69 @@ mod tests {
 		output.textures_delta.clear();
 		assert!(!picker.open && picker.server.is_none() && picker.query.is_empty());
 		assert_eq!(picker.custom.len(), 0);
+	}
+
+	#[test]
+	fn complete_shortcode_skips_inline_and_fenced_code_and_cover_uv_guards_empty_bounds() {
+		let mut state = test_support::demo_state();
+		let channel = state.selected.unwrap();
+		state.guilds[0].emojis.as_mut().unwrap()[0].name = "wave".into();
+		for (initial, cursor) in [
+			("`:wave:`", 7),
+			("`echo :wave:`", 12),
+			("`echo :wave:", 12),
+			("```\n:wave:\n```", 10),
+			("```sh\n:heart:\n```", 13),
+			("```\n:wave:", 10),
+			("日本語 `テスト :wave:`", 15),
+		] {
+			let mut draft = initial.to_owned();
+			assert!(
+				complete_shortcode(&state, channel, false, &mut draft, cursor, 1024, false)
+					.is_none(),
+				"{initial} @ {cursor}"
+			);
+			assert_eq!(draft, initial);
+		}
+		for initial in ["`code` :wave:", "```\ncode\n``` :wave:", r"\` :wave:"] {
+			let mut draft = initial.to_owned();
+			let cursor = draft.chars().count();
+			assert!(
+				complete_shortcode(&state, channel, false, &mut draft, cursor, 1024, false)
+					.is_some(),
+				"{initial}"
+			);
+			assert!(draft.ends_with("<:wave:9001>"), "{draft}");
+		}
+
+		for (tex, rect) in [
+			(
+				[0, 0],
+				egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(40.0, 20.0)),
+			),
+			(
+				[10, 0],
+				egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(40.0, 20.0)),
+			),
+			(
+				[10, 10],
+				egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::ZERO),
+			),
+			(
+				[10, 10],
+				egui::Rect::from_min_max(egui::pos2(5.0, 5.0), egui::pos2(2.0, 1.0)),
+			),
+			(
+				[10, 10],
+				egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(f32::NAN, 10.0)),
+			),
+		] {
+			let uv = cover_uv(tex, rect);
+			assert_eq!(
+				uv,
+				egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0))
+			);
+		}
 	}
 }
 
