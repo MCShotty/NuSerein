@@ -951,6 +951,17 @@ fn verify_windows(candidate: &Path, installed: &Path) -> Result<(), String> {
 		.output()
 		.map_err(|_| "Cannot verify the update's Windows signature.".to_owned())?;
 	if !output.status.success() || output.stdout.len() > 256 * 1024 {
+		#[cfg(test)]
+		{
+			let stderr = String::from_utf8_lossy(&output.stderr);
+			let snippet: String = stderr.trim().chars().take(400).collect();
+			return Err(format!(
+				"Cannot verify the update's Windows signature (status={:?}, stdout={}B, stderr={snippet}).",
+				output.status.code(),
+				output.stdout.len()
+			));
+		}
+		#[cfg(not(test))]
 		return Err("Cannot verify the update's Windows signature.".into());
 	}
 	let report: AuthenticodeReport = serde_json::from_slice(&output.stdout)
@@ -1209,6 +1220,13 @@ fn powershell() -> Command {
 		.map(PathBuf::from)
 		.unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
 	let mut command = Command::new(root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"));
+	// Pin PSModulePath to built-in 5.1 modules so parent PowerShell 7 (pwsh) sessions
+	// cannot leak incompatible .NET Core modules (e.g. Microsoft.PowerShell.Security 7.x)
+	// or user-writable module paths into Windows PowerShell 5.1.
+	command.env(
+		"PSModulePath",
+		root.join(r"System32\WindowsPowerShell\v1.0\Modules"),
+	);
 	command.creation_flags(0x0800_0000);
 	command
 }
