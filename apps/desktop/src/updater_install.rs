@@ -838,9 +838,50 @@ fn verify_authenticode_report(report: &AuthenticodeReport) -> Result<(), String>
 	}
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+	if let Some(text) = path.to_str() {
+		if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+			return PathBuf::from(format!(r"\\{unc}"));
+		}
+		if let Some(local) = text.strip_prefix(r"\\?\") {
+			return PathBuf::from(local);
+		}
+	}
+	path.to_path_buf()
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn encode_powershell_utf16_base64(script: &str) -> String {
+	const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+	let mut bytes = Vec::with_capacity(script.len() * 2);
+	for unit in script.encode_utf16() {
+		bytes.extend_from_slice(&unit.to_le_bytes());
+	}
+	let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+	for chunk in bytes.chunks(3) {
+		let b0 = u32::from(chunk[0]);
+		let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
+		let b2 = u32::from(chunk.get(2).copied().unwrap_or(0));
+		let n = (b0 << 16) | (b1 << 8) | b2;
+		out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+		out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+		out.push(if chunk.len() > 1 {
+			TABLE[((n >> 6) & 0x3f) as usize] as char
+		} else {
+			'='
+		});
+		out.push(if chunk.len() > 2 {
+			TABLE[(n & 0x3f) as usize] as char
+		} else {
+			'='
+		});
+	}
+	out
+}
+
 #[cfg(target_os = "windows")]
 const WINDOWS_VERIFY_SCRIPT: &str = r#"$ErrorActionPreference = 'Stop'
-[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 function Get-Entry([string]$Path, [string]$Name) {
   if (!(Test-Path -LiteralPath $Path -PathType Leaf)) {
     throw "Missing binary: $Name"
@@ -873,30 +914,38 @@ function Get-Entry([string]$Path, [string]$Name) {
   }
 }
 $installedExe = $env:SEREIN_INSTALLED_EXE
-$stagedDir = $env:SEREIN_STAGED_DIR
-$stagedExe = Join-Path $stagedDir 'serein.exe'
-$dlls = @(Get-ChildItem -LiteralPath $stagedDir -Recurse -File |
+$stagedRoot = (Get-Item -LiteralPath $env:SEREIN_STAGED_DIR).FullName
+$stagedExe = Join-Path $stagedRoot 'serein.exe'
+$dlls = @(Get-ChildItem -LiteralPath $stagedRoot -Recurse -File |
   Where-Object { $_.Extension -ieq '.dll' -or ($_.Extension -ieq '.exe' -and $_.FullName -ne $stagedExe) } |
-  ForEach-Object { Get-Entry $_.FullName $_.FullName.Substring($stagedDir.Length).TrimStart('\', '/') })
+  ForEach-Object { Get-Entry $_.FullName $_.FullName.Substring($stagedRoot.Length).TrimStart([char[]]@('\', '/')) })
 $report = [pscustomobject]@{
   installed = Get-Entry $installedExe 'installed/serein.exe'
   staged_exe = Get-Entry $stagedExe 'serein.exe'
   staged_dlls = @($dlls)
 }
-$report | ConvertTo-Json -Compress -Depth 4
+$json = $report | ConvertTo-Json -Compress -Depth 4
+$sb = [System.Text.StringBuilder]::new($json.Length)
+foreach ($ch in $json.ToCharArray()) {
+  $code = [int]$ch
+  if ($code -gt 0x7f) {
+    $null = $sb.AppendFormat([System.Globalization.CultureInfo]::InvariantCulture, '\u{0:x4}', $code)
+  } else {
+    $null = $sb.Append($ch)
+  }
+}
+[Console]::Out.WriteLine($sb.ToString())
 "#;
 
 #[cfg(target_os = "windows")]
 fn verify_windows(candidate: &Path, installed: &Path) -> Result<(), String> {
+	let encoded = encode_powershell_utf16_base64(WINDOWS_VERIFY_SCRIPT);
+	let installed_exe = strip_windows_verbatim_prefix(&installed.join("serein.exe"));
+	let staged_dir = strip_windows_verbatim_prefix(candidate);
 	let output = powershell()
-		.args([
-			"-NoProfile",
-			"-NonInteractive",
-			"-Command",
-			WINDOWS_VERIFY_SCRIPT,
-		])
-		.env("SEREIN_INSTALLED_EXE", installed.join("serein.exe"))
-		.env("SEREIN_STAGED_DIR", candidate)
+		.args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
+		.env("SEREIN_INSTALLED_EXE", installed_exe)
+		.env("SEREIN_STAGED_DIR", staged_dir)
 		.current_dir(std::env::temp_dir())
 		.stdin(Stdio::null())
 		.output()
@@ -1414,8 +1463,11 @@ mod ffmpeg_update_tests {
 		pe[0x54..0x56].copy_from_slice(&0x00f0_u16.to_le_bytes());
 		pe[0x56..0x58].copy_from_slice(&0x0002_u16.to_le_bytes());
 		pe[0x58..0x5a].copy_from_slice(&0x020b_u16.to_le_bytes());
+		pe[0x70..0x78].copy_from_slice(&0x0000_0001_4000_0000_u64.to_le_bytes());
 		pe[0x78..0x7c].copy_from_slice(&0x1000_u32.to_le_bytes());
 		pe[0x7c..0x80].copy_from_slice(&0x0200_u32.to_le_bytes());
+		pe[0x80..0x82].copy_from_slice(&6_u16.to_le_bytes());
+		pe[0x88..0x8a].copy_from_slice(&6_u16.to_le_bytes());
 		pe[0x90..0x94].copy_from_slice(&0x2000_u32.to_le_bytes());
 		pe[0x94..0x98].copy_from_slice(&0x0200_u32.to_le_bytes());
 		pe[0x9c..0x9e].copy_from_slice(&2_u16.to_le_bytes());
@@ -1539,11 +1591,8 @@ mod ffmpeg_update_tests {
 				zip.finish().unwrap().into_inner(),
 			)
 			.unwrap();
-			assert_eq!(
-				unpack(&stage, &root, &AtomicBool::new(false)).is_ok(),
-				valid,
-				"{case}"
-			);
+			let result = unpack(&stage, &root, &AtomicBool::new(false));
+			assert_eq!(result.is_ok(), valid, "{case}: {result:?}");
 			if valid {
 				assert_eq!(
 					fs::read(stage.join("package/avcodec-serein-61.dll")).unwrap(),
@@ -1558,7 +1607,11 @@ mod ffmpeg_update_tests {
 
 #[cfg(test)]
 mod tests {
-	use super::{AuthenticodeEntry, AuthenticodeReport, verify_authenticode_report};
+	use super::{
+		AuthenticodeEntry, AuthenticodeReport, encode_powershell_utf16_base64,
+		strip_windows_verbatim_prefix, verify_authenticode_report,
+	};
+	use std::path::Path;
 
 	fn signed(name: &str, subject: &str, thumbprint: &str, root: &str) -> AuthenticodeEntry {
 		AuthenticodeEntry {
@@ -1583,6 +1636,26 @@ mod tests {
 	#[test]
 	fn guarded_zip_reader_and_archive_limits() {
 		super::debug_check().unwrap();
+	}
+
+	#[test]
+	fn powershell_encoded_command_and_verbatim_path_helpers() {
+		assert_eq!(encode_powershell_utf16_base64(""), "");
+		assert_eq!(encode_powershell_utf16_base64("a"), "YQA=");
+		assert_eq!(encode_powershell_utf16_base64("ab"), "YQBiAA==");
+		assert_eq!(encode_powershell_utf16_base64("abc"), "YQBiAGMA");
+		assert_eq!(
+			strip_windows_verbatim_prefix(Path::new(r"\\?\C:\Users\Serein\serein.exe")),
+			Path::new(r"C:\Users\Serein\serein.exe")
+		);
+		assert_eq!(
+			strip_windows_verbatim_prefix(Path::new(r"\\?\UNC\server\share\serein.exe")),
+			Path::new(r"\\server\share\serein.exe")
+		);
+		assert_eq!(
+			strip_windows_verbatim_prefix(Path::new(r"C:\Users\Serein\serein.exe")),
+			Path::new(r"C:\Users\Serein\serein.exe")
+		);
 	}
 
 	#[test]
