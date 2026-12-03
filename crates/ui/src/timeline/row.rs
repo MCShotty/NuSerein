@@ -27,6 +27,59 @@ pub(super) struct RowActions<'a> {
 	pub(super) editing: &'a mut Option<(Id, Id, String)>,
 	pub(super) deleting: &'a mut Option<(Id, Id)>,
 	pub(super) selected_reply: &'a mut Option<Id>,
+	pub(super) active_toolbar: &'a mut Option<(Id, egui::Rect)>,
+}
+
+fn hover_toolbar_ui(
+	ui: &mut egui::Ui,
+	channel: Id,
+	toolbar_rect: egui::Rect,
+	clip: egui::Rect,
+	colors: &crate::design::Palette,
+) -> egui::Ui {
+	// Paint and hit-test the floating action bar on a sublayer directly above the
+	// timeline rows so adjacent row selection bands and touch-scroll backgrounds
+	// cannot paint over it or steal drag/press interactions before button clicks fire.
+	let parent = ui.layer_id();
+	let mut builder = egui::UiBuilder::new()
+		.id_salt("hover-actions")
+		.max_rect(toolbar_rect)
+		.layout(egui::Layout::left_to_right(egui::Align::Center));
+	if ui
+		.ctx()
+		.memory(|memory| memory.areas().parent_layer(parent).is_none())
+	{
+		let layer = egui::LayerId::new(
+			parent.order,
+			egui::Id::unique(("timeline-hover-actions", channel)),
+		);
+		ui.ctx().set_sublayer(parent, layer);
+		builder = builder.layer_id(layer);
+	}
+	let mut toolbar = ui.new_child(builder);
+	toolbar.set_clip_rect(clip);
+	toolbar.spacing_mut().item_spacing = egui::vec2(2.0, 0.0);
+	toolbar.spacing_mut().button_padding = egui::vec2(4.0, 2.0);
+	toolbar.spacing_mut().interact_size.y = 28.0;
+	toolbar
+		.painter()
+		.rect_filled(toolbar_rect, 6.0, colors.raised);
+	toolbar.painter().rect_stroke(
+		toolbar_rect,
+		6.0,
+		egui::Stroke::new(1.0, colors.border),
+		egui::StrokeKind::Inside,
+	);
+	// Absorb drag hits across the entire bar so ScrollArea (DRAG-only on touch-capable
+	// systems) and underlying row select::Surface bands never start a drag on button press.
+	// Using CLICK | DRAG (without FOCUSABLE) preserves keyboard Tab order and defers drag
+	// decisions while the pointer remains inside the bar.
+	toolbar.interact(
+		toolbar_rect,
+		toolbar.scope_id().with("backdrop"),
+		egui::Sense::CLICK | egui::Sense::DRAG,
+	);
+	toolbar
 }
 
 impl TimelineView {
@@ -45,6 +98,7 @@ impl TimelineView {
 			editing,
 			deleting,
 			selected_reply,
+			active_toolbar,
 		} = actions;
 		let MessageRow {
 			message,
@@ -1162,24 +1216,8 @@ impl TimelineView {
 					),
 					clip,
 				);
-				let mut toolbar = ui.new_child(
-					egui::UiBuilder::new()
-						.id_salt("hover-actions")
-						.max_rect(toolbar_rect)
-						.layout(egui::Layout::left_to_right(egui::Align::Center)),
-				);
-				toolbar.spacing_mut().item_spacing = egui::vec2(2.0, 0.0);
-				toolbar.spacing_mut().button_padding = egui::vec2(4.0, 2.0);
-				toolbar.spacing_mut().interact_size.y = 28.0;
-				toolbar
-					.painter()
-					.rect_filled(toolbar_rect, 6.0, colors.raised);
-				toolbar.painter().rect_stroke(
-					toolbar_rect,
-					6.0,
-					egui::Stroke::new(1.0, colors.border),
-					egui::StrokeKind::Inside,
-				);
+				let mut toolbar =
+					hover_toolbar_ui(ui, message.channel, toolbar_rect, clip, &colors);
 				let menu =
 					action_button(&mut toolbar, crate::icons::Icon::More, "profiles-show-more");
 				menu.widget_info(|| {
@@ -1215,7 +1253,9 @@ impl TimelineView {
 					}
 					None => {}
 				}
-				self.toolbar = Some((id, toolbar_rect));
+				if hovered || retained || context_menu || active_toolbar.is_none() {
+					*active_toolbar = Some((id, toolbar_rect));
+				}
 			} else {
 				let react = state.can_open_reaction_picker(id);
 				// Holding Shift exposes direct actions alongside the menu.
@@ -1246,25 +1286,10 @@ impl TimelineView {
 					),
 					clip,
 				);
-				// A child overlay keeps hover from changing wrapping or cached row heights.
-				let mut toolbar = ui.new_child(
-					egui::UiBuilder::new()
-						.id_salt("hover-actions")
-						.max_rect(toolbar_rect)
-						.layout(egui::Layout::left_to_right(egui::Align::Center)),
-				);
-				toolbar.spacing_mut().item_spacing = egui::vec2(2.0, 0.0);
-				toolbar.spacing_mut().button_padding = egui::vec2(4.0, 2.0);
-				toolbar.spacing_mut().interact_size.y = 28.0;
-				toolbar
-					.painter()
-					.rect_filled(toolbar_rect, 6.0, colors.raised);
-				toolbar.painter().rect_stroke(
-					toolbar_rect,
-					6.0,
-					egui::Stroke::new(1.0, colors.border),
-					egui::StrokeKind::Inside,
-				);
+				// A sublayer overlay keeps hover from changing wrapping or cached row heights
+				// while staying above adjacent rows and scroll-area drag surfaces.
+				let mut toolbar =
+					hover_toolbar_ui(ui, message.channel, toolbar_rect, clip, &colors);
 				if react && !shift {
 					let quick = self.menu.quick(
 						state,
@@ -1523,7 +1548,9 @@ impl TimelineView {
 							.unwrap_or(crate::reactions::QUICK_DEFAULTS),
 					),
 				);
-				self.toolbar = Some((id, toolbar_rect));
+				if hovered || retained || context_menu || active_toolbar.is_none() {
+					*active_toolbar = Some((id, toolbar_rect));
+				}
 			}
 		}
 		if selected_reply.or(state.reply_target()) == Some(id)

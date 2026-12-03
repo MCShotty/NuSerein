@@ -3814,3 +3814,23 @@ eligibility from mere presence of `GAME_SERVERS`. Missing, malformed, holdout-de
 unsupported data leaves the target unknown; a newly joined guild without READY context shows
 only the known count. The sidebar respects the server visibility setting. Freshness and the
 scheduled test suite remain unverified against Discord on this patch.
+
+### Targeted member autocomplete queries (Opcode 8)
+
+Discord's documented 30-second per-guild sub-rate-limit applies to full-roster member dumps
+(`query: ""`, `limit: 0`) rather than targeted prefix or `user_ids` lookups. NuSerein retains the
+proactive 30-second per-guild cooldown on full-roster requests, while targeted composer prefix
+searches and visible-author lookups share the connection-wide Gateway budget (120 events per 60s),
+a 150 ms UI debounce, a 250 ms per-guild query spacing interval, and explicit `"presences": false`
+in Opcode 8 payloads. Server-issued `RATE_LIMITED` responses still apply a per-guild cooldown
+preserved across reconnects/resumes and surface a live-updating countdown notice in the mention
+menu.
+
+`GUILD_MEMBERS_CHUNK` responses decode each member individually through the lenient member decoder
+(matching the member sidebar) so a single unreadable entry does not drop the entire chunk, accept
+empty `chunk_count: 0` results, and retain every valid member that fits within the 128 KiB byte
+budget rather than failing empty on rich chunks. Composer mention suggestions also consult
+already-loaded lazy sidebar chunks and retain observed display members as a fallback on bare `@`.
+These paths are covered by synthetic offline tests; live normal-account Gateway acceptance remains
+unofficial and unverified.
+

@@ -1898,6 +1898,29 @@ impl<'de> Deserialize<'de> for MemberItem {
 	}
 }
 
+impl From<LenientMemberDto> for MemberDto {
+	fn from(member: LenientMemberDto) -> Self {
+		Self {
+			avatar: member.avatar,
+			roles: member.roles,
+			user: member.user,
+			nick: member.nick,
+			presence: member.presence,
+			avatar_decoration_data: member.avatar_decoration_data,
+			collectibles: member.collectibles,
+			display_name_styles: member.display_name_styles,
+		}
+	}
+}
+
+/// Decode one guild member object, falling back to lenient presence parsing so an unusual
+/// presence/activity payload cannot drop an otherwise valid member search result.
+pub fn decode_member(bytes: &[u8]) -> Option<MemberDto> {
+	decode::<MemberDto>(bytes)
+		.ok()
+		.or_else(|| decode::<LenientMemberDto>(bytes).ok().map(MemberDto::from))
+}
+
 impl MemberDto {
 	/// Bind a server avatar to its approved containing guild, never to the global user record.
 	pub fn into_guild_member(self, guild: Id) -> Option<model::Member> {

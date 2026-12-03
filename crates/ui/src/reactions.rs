@@ -337,9 +337,9 @@ pub fn quick_button(
 		);
 	}
 	let size = if response.hovered() && ui.is_enabled() {
-		24.0
-	} else {
 		22.0
+	} else {
+		20.0
 	};
 	let target = egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(size));
 	let tint = if ui.is_enabled() {

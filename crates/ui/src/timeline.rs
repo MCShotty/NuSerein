@@ -3328,6 +3328,18 @@ impl TimelineView {
 					|| keyboard_focus
 						.as_ref()
 						.is_some_and(|r| rect.contains_rect(r.rect))
+					|| ui.input(|input| {
+						(input.pointer.any_down()
+							&& input
+								.pointer
+								.press_origin()
+								.is_some_and(|origin| rect.contains(origin)))
+							|| (input.pointer.any_released()
+								&& input
+									.pointer
+									.interact_pos()
+									.is_some_and(|pos| rect.contains(pos)))
+					})
 			});
 			let reuse_leading = keyboard_focus.is_none()
 				&& retained_toolbar.is_none()
@@ -3335,6 +3347,7 @@ impl TimelineView {
 				&& !crate::select::has_selection(ui.ctx())
 				&& !ui.input(|input| input.pointer.any_down() || input.pointer.any_released());
 			let name_hover = self.name_hover.take();
+			let mut active_toolbar = None;
 			let mut end = first;
 			for index in first..self.rows.len() {
 				let row_id = ui.make_persistent_id(self.rows[index].0.0);
@@ -3529,8 +3542,8 @@ impl TimelineView {
 							can_mark_read,
 							can_mark_unread,
 							name_hover,
-							allow_hover,
-							retained_toolbar,
+							allow_hover: allow_hover && index >= anchor,
+							retained_toolbar: retained_toolbar.filter(|_| index >= anchor),
 							keyboard_focus: &keyboard_focus,
 							context_key,
 							clip,
@@ -3540,6 +3553,7 @@ impl TimelineView {
 							editing,
 							deleting,
 							selected_reply: &mut selected_reply,
+							active_toolbar: &mut active_toolbar,
 						},
 					)
 				});
@@ -3549,6 +3563,7 @@ impl TimelineView {
 					response.response.rect.height(),
 				));
 			}
+			self.toolbar = active_toolbar;
 			// Names follow the hovered row a pass late; draw that pass even if the pointer stops.
 			if self.name_hover != name_hover {
 				ui.ctx().request_repaint();
@@ -11381,6 +11396,314 @@ mod tests {
 			repaint > std::time::Duration::from_millis(500),
 			"reduced-motion checkmark must not request per-frame animation repaints: {repaint:?} causes={causes:?}"
 		);
+	}
+
+	#[test]
+	fn scrollable_hover_quick_actions_work_with_touch_seam_jitter_and_row_overlap() {
+		fn texts(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+			match shape {
+				egui::Shape::Text(t) => out.push((
+					t.galley.job.text.clone(),
+					t.galley.rect.translate(t.pos.to_vec2()),
+				)),
+				egui::Shape::Vec(shapes) => {
+					for shape in shapes {
+						texts(shape, out);
+					}
+				}
+				_ => {}
+			}
+		}
+		for has_touch in [false, true] {
+			let ctx = egui::Context::default();
+			crate::design::apply(&ctx);
+			let mut state = test_support::demo_state();
+			state.timeline.clear();
+			state.read_state.reset();
+			let guild_id = state
+				.channel(state.selected.unwrap())
+				.unwrap()
+				.guild
+				.unwrap();
+			let custom_emoji = model::ReactionEmoji {
+				id: Some(Id(880_001)),
+				name: Some("pepe".into()),
+			};
+			if let Some(guild) = state.guilds.iter_mut().find(|g| g.id == guild_id) {
+				guild
+					.emojis
+					.get_or_insert_with(Vec::new)
+					.push(model::CustomEmoji {
+						id: Id(880_001),
+						name: "pepe".into(),
+						animated: false,
+						available: true,
+						managed: false,
+						roles: Some(vec![]),
+					});
+			}
+			let mut author = text_message(1 << 22).author;
+			author.name = "Sender".into();
+			state.user = Some(author.clone());
+			let mut ids = Vec::new();
+			// Populate enough grouped messages to guarantee vertical scrolling (`content_is_too_large`).
+			for index in 0_u64..24 {
+				let id = Id(((index + 1) * 1_000) << 22);
+				let mut message = text_message(id.0);
+				message.author = author.clone();
+				message.content = format!("Scrollable row {index:02}");
+				state.timeline.insert(message, false, false).unwrap();
+				ids.push(id);
+			}
+			let mut view = TimelineView {
+				quick_reactions: Some(["👍", "❤️", "😂"]),
+				..Default::default()
+			};
+			let mut avatars = crate::avatars::Avatars::default();
+			let mut editing: Option<(Id, Id, String)> = None;
+			let mut deleting: Option<(Id, Id)> = None;
+			let clock = std::cell::Cell::new(0.0);
+			let mut render = |view: &mut TimelineView,
+			                  state: &mut State,
+			                  editing: &mut Option<(Id, Id, String)>,
+			                  deleting: &mut Option<(Id, Id)>,
+			                  events: Vec<egui::Event>| {
+				let output = ctx.run_ui(
+					egui::RawInput {
+						screen_rect: Some(egui::Rect::from_min_size(
+							egui::Pos2::ZERO,
+							egui::vec2(720.0, 360.0),
+						)),
+						time: Some(clock.replace(clock.get() + 1.0 / 60.0)),
+						events,
+						..Default::default()
+					},
+					|ui| {
+						view.show(
+							ui,
+							state,
+							editing,
+							deleting,
+							(
+								&mut avatars,
+								&mut crate::profiles::ProfileSession::default(),
+							),
+							None,
+						)
+					},
+				);
+				let mut painted = vec![];
+				for shape in &output.shapes {
+					texts(&shape.shape, &mut painted);
+				}
+				output.drop_without_applying_deltas();
+				painted
+			};
+
+			if has_touch {
+				// One prior touch tap enables `InputState::has_touch_screen()` for the
+				// session, activating ScrollArea's `DragScroll::OnTouch` background.
+				for phase in [egui::TouchPhase::Start, egui::TouchPhase::End] {
+					render(
+						&mut view,
+						&mut state,
+						&mut editing,
+						&mut deleting,
+						vec![egui::Event::Touch {
+							device_id: egui::TouchDeviceId(1),
+							id: egui::TouchId(1),
+							phase,
+							pos: egui::pos2(2.0, 2.0),
+							force: None,
+						}],
+					);
+				}
+				assert!(ctx.input(|i| i.has_touch_screen()));
+			}
+			for _ in 0..6 {
+				render(&mut view, &mut state, &mut editing, &mut deleting, vec![]);
+			}
+			view.menu.record(&custom_emoji);
+			assert!(
+				view.scroll_offset > 40.0,
+				"timeline must actually scroll to exercise ScrollArea drag background (touch={has_touch})"
+			);
+
+			let idle = render(&mut view, &mut state, &mut editing, &mut deleting, vec![]);
+			// Pick a visible grouped row near the bottom that has both a row above and a row below.
+			let target_idx = 20_usize;
+			let target_id = ids[target_idx];
+			let target_rect = idle
+				.iter()
+				.find(|(text, _)| text == "Scrollable row 20")
+				.expect("row 20 must be visible")
+				.1;
+
+			// Hover row 20 so its quick actions bar appears.
+			render(
+				&mut view,
+				&mut state,
+				&mut editing,
+				&mut deleting,
+				vec![egui::Event::PointerMoved(target_rect.center())],
+			);
+			let (toolbar_id, toolbar) = view.toolbar.expect("hover toolbar must appear");
+			assert_eq!(toolbar_id, target_id);
+			assert_eq!(toolbar.width(), 240.0);
+
+			// Realistic multi-frame click with 2px vertical jitter across the row seam (`rect.top()`).
+			let click_with_seam_jitter = |pos: egui::Pos2, bar: egui::Rect| {
+				let jittered = egui::pos2(
+					pos.x,
+					if pos.y + 2.0 <= bar.bottom() - 2.0 {
+						pos.y + 2.0
+					} else {
+						(pos.y - 2.0).max(bar.top() + 2.0)
+					},
+				);
+				[
+					vec![egui::Event::PointerMoved(pos)],
+					vec![egui::Event::PointerButton {
+						pos,
+						button: egui::PointerButton::Primary,
+						pressed: true,
+						modifiers: egui::Modifiers::NONE,
+					}],
+					vec![egui::Event::PointerMoved(jittered)],
+					vec![egui::Event::PointerButton {
+						pos: jittered,
+						button: egui::PointerButton::Primary,
+						pressed: false,
+						modifiers: egui::Modifiers::NONE,
+					}],
+				]
+			};
+
+			// 1. Custom quick reaction (slot 0, pressed in the upper half overlapping row 19).
+			let quick0 = egui::pos2(toolbar.left() + 14.0, toolbar.top() + 6.0);
+			for events in click_with_seam_jitter(quick0, toolbar) {
+				render(&mut view, &mut state, &mut editing, &mut deleting, events);
+			}
+			assert_eq!(
+				view.reaction.take(),
+				Some((target_id, Some(custom_emoji.clone()))),
+				"quick reaction click must fire (touch={has_touch})"
+			);
+
+			// 2. Add reaction button (slot 3).
+			let add_react = egui::pos2(toolbar.left() + 104.0, toolbar.top() + 8.0);
+			for events in click_with_seam_jitter(add_react, toolbar) {
+				render(&mut view, &mut state, &mut editing, &mut deleting, events);
+			}
+			assert_eq!(
+				view.reaction_picker.take().map(|(id, _, _)| id),
+				Some(target_id),
+				"add reaction button must fire (touch={has_touch})"
+			);
+
+			// 3. Reply button (slot 4).
+			let reply_btn = egui::pos2(toolbar.left() + 134.0, toolbar.top() + 8.0);
+			for events in click_with_seam_jitter(reply_btn, toolbar) {
+				render(&mut view, &mut state, &mut editing, &mut deleting, events);
+			}
+			assert_eq!(
+				state.reply.take(),
+				Some(client_core::Reply::to(target_id)),
+				"reply button must fire (touch={has_touch})"
+			);
+
+			// 4. Forward button (slot 5).
+			let forward_btn = egui::pos2(toolbar.left() + 164.0, toolbar.top() + 8.0);
+			for events in click_with_seam_jitter(forward_btn, toolbar) {
+				render(&mut view, &mut state, &mut editing, &mut deleting, events);
+			}
+			assert_eq!(
+				view.forward_request.take(),
+				Some(target_id),
+				"forward button must fire (touch={has_touch})"
+			);
+
+			// 5. Edit button (slot 6, own message).
+			let edit_btn = egui::pos2(toolbar.left() + 194.0, toolbar.top() + 8.0);
+			for events in click_with_seam_jitter(edit_btn, toolbar) {
+				render(&mut view, &mut state, &mut editing, &mut deleting, events);
+			}
+			assert_eq!(
+				editing.take().map(|(_, id, _)| id),
+				Some(target_id),
+				"edit button must fire (touch={has_touch})"
+			);
+
+			// 6. More (`...`) button (slot 7) opens the message menu popup.
+			let more_btn = egui::pos2(toolbar.right() - 14.0, toolbar.top() + 8.0);
+			for events in click_with_seam_jitter(more_btn, toolbar) {
+				render(&mut view, &mut state, &mut editing, &mut deleting, events);
+			}
+			render(&mut view, &mut state, &mut editing, &mut deleting, vec![]);
+			assert!(
+				egui::Popup::is_any_open(&ctx),
+				"more button must open popup menu (touch={has_touch})"
+			);
+			// Dismiss popup with Escape and verify toolbar clears when pointer leaves.
+			render(
+				&mut view,
+				&mut state,
+				&mut editing,
+				&mut deleting,
+				vec![egui::Event::Key {
+					key: egui::Key::Escape,
+					physical_key: None,
+					pressed: true,
+					repeat: false,
+					modifiers: egui::Modifiers::NONE,
+				}],
+			);
+			render(
+				&mut view,
+				&mut state,
+				&mut editing,
+				&mut deleting,
+				vec![egui::Event::PointerGone],
+			);
+			assert!(
+				view.toolbar.is_none(),
+				"leaving timeline must clear stale toolbar state (touch={has_touch})"
+			);
+
+			// 7. Compact/top-clamped overlap: hovering the topmost visible row clamps its
+			// toolbar downward over the next row; clicking the overlapping bottom portion must
+			// still hit the toolbar and not the row below.
+			let top_visible = idle
+				.iter()
+				.filter(|(text, rect)| text.starts_with("Scrollable row ") && rect.top() >= 4.0)
+				.min_by(|(_, a), (_, b)| a.top().total_cmp(&b.top()))
+				.expect("a visible row near top");
+			let top_index: usize = top_visible
+				.0
+				.strip_prefix("Scrollable row ")
+				.unwrap()
+				.parse()
+				.unwrap();
+			let top_id = ids[top_index];
+			render(
+				&mut view,
+				&mut state,
+				&mut editing,
+				&mut deleting,
+				vec![egui::Event::PointerMoved(top_visible.1.center())],
+			);
+			let (clamped_id, clamped_bar) = view.toolbar.expect("top row toolbar");
+			assert_eq!(clamped_id, top_id);
+			let lower_reply = egui::pos2(clamped_bar.left() + 134.0, clamped_bar.bottom() - 4.0);
+			for events in click_with_seam_jitter(lower_reply, clamped_bar) {
+				render(&mut view, &mut state, &mut editing, &mut deleting, events);
+			}
+			assert_eq!(
+				state.reply.take(),
+				Some(client_core::Reply::to(top_id)),
+				"bottom half of clamped toolbar overlapping next row must still click Reply (touch={has_touch})"
+			);
+		}
 	}
 }
 
