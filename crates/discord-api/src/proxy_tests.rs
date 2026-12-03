@@ -15,6 +15,23 @@ async fn headers(stream: &mut TcpStream) -> String {
 	}
 	String::from_utf8(bytes).unwrap()
 }
+async fn read_request(stream: &mut TcpStream) -> (String, Vec<u8>) {
+	let head = headers(stream).await;
+	let length = head
+		.lines()
+		.find_map(|line| {
+			let (name, value) = line.split_once(':')?;
+			name.eq_ignore_ascii_case("content-length")
+				.then(|| value.trim().parse::<usize>().unwrap())
+		})
+		.unwrap_or(0);
+	assert!(length <= 64 * 1024);
+	let mut body = vec![0u8; length];
+	if length > 0 {
+		stream.read_exact(&mut body).await.unwrap();
+	}
+	(head, body)
+}
 fn api(receiver: watch::Receiver<Option<ApiProxy>>) -> DiscordApi {
 	DiscordApi::with_proxy(
 		Arc::new(SessionSecret::from_owner_input("SYNTHETIC_PROXY_TOKEN".into()).unwrap()),
@@ -260,7 +277,7 @@ async fn upload_honors_proxy_pause_and_rebuilds_on_route_change_without_credenti
 		let server = tokio::spawn(async move {
 			// 1. Attachment slot allocation POST via proxy
 			let (mut s1, _) = proxy.accept().await.unwrap();
-			let req1 = headers(&mut s1).await;
+			let (req1, _) = read_request(&mut s1).await;
 			assert!(req1.starts_with(
 				"POST http://synthetic-upload-api.invalid/api/v10/channels/1/attachments HTTP/1.1\r\n"
 			));
@@ -277,25 +294,25 @@ async fn upload_honors_proxy_pause_and_rebuilds_on_route_change_without_credenti
 			)
 			.await
 			.unwrap();
+			let _ = s1.shutdown().await;
 
 			// 2. Signed storage PUT via proxy (credential-free!)
 			let (mut s2, _) = proxy.accept().await.unwrap();
-			let req2 = headers(&mut s2).await;
+			let (req2, body) = read_request(&mut s2).await;
 			assert!(req2.starts_with(&format!(
 				"PUT http://{storage_addr}/signed-{index} HTTP/1.1\r\n"
 			)));
 			assert!(!req2.to_ascii_lowercase().contains("authorization:"));
 			assert!(!req2.contains("SYNTHETIC_PROXY_TOKEN"));
-			let mut body = [0u8; 9];
-			s2.read_exact(&mut body).await.unwrap();
-			assert_eq!(&body, b"synthetic");
+			assert_eq!(body.as_slice(), b"synthetic");
 			s2.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 				.await
 				.unwrap();
+			let _ = s2.shutdown().await;
 
 			// 3. Final message POST via proxy
 			let (mut s3, _) = proxy.accept().await.unwrap();
-			let req3 = headers(&mut s3).await;
+			let (req3, _) = read_request(&mut s3).await;
 			assert!(req3.starts_with(
 				"POST http://synthetic-upload-api.invalid/api/v10/channels/1/messages HTTP/1.1\r\n"
 			));
@@ -309,6 +326,7 @@ async fn upload_honors_proxy_pause_and_rebuilds_on_route_change_without_credenti
 			)
 			.await
 			.unwrap();
+			let _ = s3.shutdown().await;
 		});
 		let source = upload::Source::image_bytes("emoji-7.png".into(), b"synthetic".to_vec())
 			.expect("valid image fixture");
@@ -327,13 +345,16 @@ async fn upload_honors_proxy_pause_and_rebuilds_on_route_change_without_credenti
 		)
 		.await
 		.unwrap();
-		assert!(matches!(
-			event,
+		match event {
 			Event::SendResult {
 				result: Ok(message),
 				..
-			} if message.id == Id(3)
-		));
+			} => assert_eq!(message.id, Id(3), "unexpected message id on route {index}"),
+			Event::SendResult {
+				result: Err(error), ..
+			} => panic!("upload failed on route {index}: {error:?}"),
+			_ => panic!("unexpected non-SendResult event on route {index}"),
+		}
 		server.await.unwrap();
 		assert!(
 			timeout(Duration::from_millis(25), direct_storage.accept())

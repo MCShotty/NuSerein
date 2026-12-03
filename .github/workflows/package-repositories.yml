@@ -200,7 +200,7 @@ jobs:
           base = os.environ["BASE_URL"].rstrip("/")
           script = re.sub(
               r'^BASE_URL="\$\{SEREIN_REPO_BASE_URL:-[^}]+\}"$',
-              f'BASE_URL="${{SEREIN_REPO_BASE_URL:-{base}}}"',
+              lambda _: 'BASE_URL="${SEREIN_REPO_BASE_URL:-' + base + '}"',
               script,
               count=1,
               flags=re.M,
@@ -209,7 +209,7 @@ jobs:
           if re.fullmatch(r"[A-F0-9]{40}|[A-F0-9]{64}", fp):
               script = re.sub(
                   r'^EXPECTED_FINGERPRINT="\$\{SEREIN_FINGERPRINT:-[^}]+\}"$',
-                  f'EXPECTED_FINGERPRINT="${{SEREIN_FINGERPRINT:-{fp}}}"',
+                  lambda _: 'EXPECTED_FINGERPRINT="${SEREIN_FINGERPRINT:-' + fp + '}"',
                   script,
                   count=1,
                   flags=re.M,
