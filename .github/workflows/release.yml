@@ -10,6 +10,11 @@ on:
         options: [nightly, production]
         default: nightly
         required: true
+      publish_run_id:
+        description: Optional completed Release (manual) run ID whose verified artifacts should be published
+        type: string
+        default: ''
+        required: false
 
 permissions:
   contents: read
@@ -23,6 +28,7 @@ concurrency:
 
 jobs:
   prepare:
+    if: inputs.publish_run_id == ''
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -312,6 +318,81 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: bun .github/release/release.mjs publish
+
+  publish_from_run:
+    if: inputs.publish_run_id != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SOURCE_RUN: ${{ inputs.publish_run_id }}
+    steps:
+      - name: Verify source release build run succeeded across all platforms
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_RUN" =~ ^[0-9]+$ ]] || { echo "Invalid publish_run_id: $SOURCE_RUN" >&2; exit 1; }
+          run_name=$(gh api "repos/$GH_REPO/actions/runs/$SOURCE_RUN" --jq '.name')
+          run_branch=$(gh api "repos/$GH_REPO/actions/runs/$SOURCE_RUN" --jq '.head_branch')
+          test "$run_name" = "Release (manual)" || { echo "Unexpected workflow: $run_name" >&2; exit 1; }
+          test "$run_branch" = "main" || { echo "Source run must be on main, got: $run_branch" >&2; exit 1; }
+          jobs_json=$(gh api "repos/$GH_REPO/actions/runs/$SOURCE_RUN/jobs?per_page=100" --jq '.jobs')
+          python3 - "$jobs_json" <<'PY'
+          import json, sys
+          jobs = json.loads(sys.argv[1])
+          by_name = {}
+          for job in jobs:
+              by_name[job["name"]] = job.get("conclusion")
+          required = [
+              "prepare",
+              "build (macos-latest)",
+              "build (windows-latest)",
+              "build (windows-11-arm)",
+              "linux / appimage",
+              "linux / flatpak",
+              "linux / native (ubuntu-26.04, ubuntu:26.04, deb)",
+              "linux / native (ubuntu-26.04, ubuntu:26.04, deb, ubuntu-24.04-arm)",
+              "linux / native (fedora-43, fedora:43, rpm)",
+              "linux / native (fedora-44, fedora:44, rpm)",
+              "linux / native (opensuse-tumbleweed, opensuse/tumbleweed:latest, rpm)",
+              "linux / native (arch, archlinux:base, arch)",
+          ]
+          bad = [name for name in required if by_name.get(name) != "success"]
+          if bad:
+              raise SystemExit(f"Source run missing successful build jobs: {bad}")
+          print(f"Verified all {len(required)} release build jobs succeeded in source run.")
+          PY
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.2
+      - run: bun install --cwd .github/release --frozen-lockfile --ignore-scripts
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.publish_run_id }}
+          name: release-manifests
+          path: .
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.publish_run_id }}
+          pattern: serein-*
+          path: release-assets
+          merge-multiple: true
+      - name: Checksums
+        working-directory: release-assets
+        run: sha256sum ./* > SHA256SUMS.txt
+      - name: Publish verified release assets
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: bun .github/release/release.mjs recover
 
   repositories:
     needs: [prepare, build, linux, publish]

@@ -48,6 +48,21 @@ function previousAuthors(ref) {
   }
 }
 
+export function boundReleaseNotes(body, repoUrl, ref = 'main') {
+  const MAX_BODY = 120_000;
+  if (body.length <= MAX_BODY) return body;
+  const marker = '\n## Windows upgrades\n';
+  const idx = body.lastIndexOf(marker);
+  const head = idx >= 0 ? body.slice(0, idx) : body;
+  const footer = idx >= 0 ? body.slice(idx) : '';
+  const notice = `\n\n_Changelog truncated to fit GitHub's release-body size limit. See the [full commit history](${repoUrl}/commits/${ref})._\n`;
+  const budget = Math.max(0, MAX_BODY - footer.length - notice.length);
+  const sliced = head.slice(0, budget);
+  const cut = sliced.lastIndexOf('\n');
+  const trimmed = (cut > 0 ? sliced.slice(0, cut) : sliced).trimEnd();
+  return `${trimmed}${notice}${footer}`;
+}
+
 async function generateAnnotatedNotes(pluginConfig, context, previousRef) {
   const preset = await conventionalCommits(pluginConfig.presetConfig);
   const baseTransform = preset.writer.transform;
@@ -147,16 +162,7 @@ existing installation. Portable users should extract the complete \`X64-media-v5
 Subsequent in-app updates are supported. See the
 [Windows migration guide](${repoUrl}/blob/main/packaging/windows/README.md).
 `;
-  const MAX_BODY = 120_000;
-  const full = `${notes}${footer}`;
-  if (full.length <= MAX_BODY) return full;
-  const ref = context?.nextRelease?.gitTag || 'main';
-  const notice = `\n\n_Changelog truncated to fit GitHub's release-body size limit. See the [full commit history](${repoUrl}/commits/${ref})._\n`;
-  const budget = Math.max(0, MAX_BODY - footer.length - notice.length);
-  const sliced = notes.slice(0, budget);
-  const cut = sliced.lastIndexOf('\n');
-  const trimmed = (cut > 0 ? sliced.slice(0, cut) : sliced).trimEnd();
-  return `${trimmed}${notice}${footer}`;
+  return boundReleaseNotes(`${notes}${footer}`, repoUrl, context?.nextRelease?.gitTag || 'main');
 }
 
 export function getLatestReleaseTag(ref = 'HEAD') {

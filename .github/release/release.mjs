@@ -4,16 +4,16 @@ import { appendFileSync, mkdirSync, readFileSync, readdirSync, writeFileSync } f
 import { createRequire } from 'node:module';
 import { execFileSync } from 'node:child_process';
 import semanticRelease from 'semantic-release';
-import { generateReleaseNotes } from './notes.mjs';
+import { boundReleaseNotes, generateReleaseNotes } from './notes.mjs';
 
 const require = createRequire(import.meta.url);
 const mode = process.argv[2];
-assert(['plan', 'publish'].includes(mode), 'Use release.mjs plan|publish');
+assert(['plan', 'publish', 'recover'].includes(mode), 'Use release.mjs plan|publish|recover');
 assert.equal(process.env.GITHUB_REF_NAME, 'main', 'Release from main only');
 const channel = process.env.RELEASE_CHANNEL;
 assert(['nightly', 'production'].includes(channel), 'Choose nightly or production');
 const planPath = 'target/release-plan.json';
-const plan = mode === 'publish' ? JSON.parse(readFileSync(planPath, 'utf8')) : null;
+const plan = mode === 'plan' ? null : JSON.parse(readFileSync(planPath, 'utf8'));
 if (plan) assert.equal(channel, plan.channel, 'Release channel changed');
 const tapRepo = process.env.HOMEBREW_TAP_REPO || 'MCShotty/homebrew-serein';
 assert.match(tapRepo, /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/, 'Invalid HOMEBREW_TAP_REPO');
@@ -83,6 +83,35 @@ if (plan && channel === 'production') {
       releaseNameTemplate: 'NuSerein <%= nextRelease.version %>',
     }],
   );
+}
+if (mode === 'recover') {
+  const repoUrl = `https://github.com/${process.env.GITHUB_REPOSITORY?.trim() || 'MCShotty/NuSerein'}`;
+  const notes = boundReleaseNotes(plan.notes || '', repoUrl, plan.gitTag);
+  mkdirSync('target', { recursive: true });
+  writeFileSync('target/release-notes.md', notes);
+  if (!resumed) {
+    const assets = readdirSync('release-assets').map(name => `release-assets/${name}`);
+    assert(assets.length > 0, 'No release assets found to publish');
+    const createArgs = [
+      'release', 'create', plan.gitTag, ...assets,
+      '--title', `NuSerein ${plan.version}`,
+      '--notes-file', 'target/release-notes.md',
+      '--draft',
+    ];
+    if (channel === 'nightly') {
+      createArgs.push('--target', plan.gitHead, '--prerelease', '--latest=false');
+    } else {
+      execFileSync('git', ['rev-parse', '--verify', `refs/tags/${plan.gitTag}`], { stdio: 'ignore' });
+      createArgs.push('--prerelease=false', '--latest');
+    }
+    execFileSync('gh', createArgs, { stdio: 'inherit' });
+  }
+  const editArgs = channel === 'nightly'
+    ? ['release', 'edit', plan.gitTag, '--draft=false', '--prerelease', '--latest=false']
+    : ['release', 'edit', plan.gitTag, '--draft=false', '--prerelease=false', '--latest'];
+  execFileSync('gh', editArgs, { stdio: 'inherit' });
+  if (Boolean(tapToken)) publishCask();
+  process.exit(0);
 }
 // Nightly assets are published from the immutable plan commit; no branch mutation needs semantic-release.
 const result = mode === 'publish' && (channel === 'nightly' || resumed)
