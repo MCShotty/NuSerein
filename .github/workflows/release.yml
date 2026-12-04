@@ -125,9 +125,6 @@ jobs:
       TAG: ${{ needs.prepare.outputs.tag }}
       VERSION: ${{ needs.prepare.outputs.version }}
       PACKAGE_ROOT: dist
-    defaults:
-      run:
-        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -170,6 +167,7 @@ jobs:
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Prepare native build paths
+        shell: bash
         run: |
           ffmpeg_root="${{ runner.temp }}/serein-ffmpeg"
           echo "FFMPEG_DIR=$ffmpeg_root/prefix" >> "$GITHUB_ENV"
@@ -191,6 +189,7 @@ jobs:
         run: cargo xtask check
       - name: Offline checks with native library paths
         if: runner.os != 'Windows'
+        shell: bash
         run: |
           if [[ "$RUNNER_OS" == 'macOS' ]]; then
             export DYLD_LIBRARY_PATH="$FFMPEG_DIR/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
@@ -199,6 +198,7 @@ jobs:
           fi
           cargo xtask check
       - name: FFmpeg native libraries and packaging regression (offline)
+        shell: bash
         run: |
           if [[ "$RUNNER_OS" == 'Windows' ]]; then
             python packaging/ffmpeg/test_bundle.py
@@ -210,20 +210,25 @@ jobs:
         with:
           bun-version: 1.4.2
       - name: Login handoff regression (offline)
+        shell: bash
         run: |
           if [[ "$RUNNER_OS" == 'Windows' && "$RUNNER_ARCH" == 'ARM64' ]]; then
             node tests/login-handoff.cjs
           else
             bun tests/login-handoff.cjs
           fi
-      - name: Package app
+      - name: Prepare clean package output
+        shell: bash
         run: |
-          cargo build --locked -p xtask
           rm -rf dist dist-installer release-assets
-          cargo xtask package
-          mkdir release-assets
+          mkdir -p release-assets
           echo "ASSET=serein-$TAG-$RUNNER_OS-$RUNNER_ARCH" >> "$GITHUB_ENV"
+      - name: Rebuild packager
+        run: cargo build --locked -p xtask
+      - name: Package app
+        run: cargo xtask package
       - name: Verify packaged speech worker without devices
+        shell: bash
         run: |
           if [[ "$RUNNER_OS" == 'Windows' ]]; then
             dist/serein.exe --self-test-lavasr
