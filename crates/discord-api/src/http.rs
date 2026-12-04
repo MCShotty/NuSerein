@@ -3,7 +3,7 @@ use super::{
 	ADMIN_READ, AUTHORIZATION, CONTENT_TYPE, Client, DiscordApi, FOREGROUND_PERMITS, Failure,
 	HeaderValue, Instant, MAX_RATE_LIMIT_WAIT, Method, Ordering, READ_RATE_LIMIT_RETRIES,
 	RequestContent, ResponsePolicy, SPECULATIVE, StatusCode, api_client, invite_captcha, mfa,
-	proxy, safe_delay, sleep_until,
+	proxy, safe_delay, sleep_until, upload_api_client,
 };
 #[cfg(not(test))]
 use super::{API_ON_TEST_HOST, API_ORIGINS, api_v10_base};
@@ -43,6 +43,7 @@ impl DiscordApi {
 				break route;
 			}
 			state.cached = None;
+			state.cached_upload = None;
 			state
 				.receiver
 				.changed()
@@ -62,6 +63,33 @@ impl DiscordApi {
 			api_client(&route)?
 		};
 		state.cached = Some((route, client.clone()));
+		Ok(client)
+	}
+
+	/// Credential-free upload client honoring the active proxy and None pause gate.
+	pub(crate) async fn upload_client(&self) -> Result<Client, Failure> {
+		let mut state = self.proxy.lock().await;
+		let route = loop {
+			let current = state.receiver.borrow_and_update().clone();
+			if let Some(route) = current {
+				break route;
+			}
+			state.cached = None;
+			state.cached_upload = None;
+			state
+				.receiver
+				.changed()
+				.await
+				.map_err(|_| Failure::ProtocolAt("API proxy configuration unavailable"))?;
+		};
+		if let Some((previous, client)) = &state.cached_upload
+			&& previous == &route
+		{
+			return Ok(client.clone());
+		}
+		state.cached_upload = None;
+		let client = upload_api_client(&route)?;
+		state.cached_upload = Some((route, client.clone()));
 		Ok(client)
 	}
 	pub(super) async fn request(
@@ -294,7 +322,8 @@ impl DiscordApi {
 			// Four permits bound concurrent REST work. A slow profile body must not hold the
 			// cooldown mutex and delay a message write; only service rate admission is shared.
 
-			if Instant::now() < self.cooldown.lock().await.deadline(&route)? {
+			let (next, _in_flight) = self.cooldown.lock().await.reserve(&route)?;
+			if Instant::now() < next {
 				continue;
 			}
 			if self.stopped() {

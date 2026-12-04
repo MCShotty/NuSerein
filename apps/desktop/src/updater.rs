@@ -394,7 +394,7 @@ impl Updater {
 		runtime.spawn(async move {
 			let result = work(worker_cancel, worker_progress)
 				.await
-				.map_err(|error| format!("Update failed: {error}"));
+				.map_err(summarize_update_error);
 			let _ = sender.send(PendingOutcome::from(result));
 			ctx.request_repaint();
 		});
@@ -458,6 +458,23 @@ impl Drop for Updater {
 				}
 			});
 		}
+	}
+}
+
+fn summarize_update_error(error: String) -> String {
+	let summary: String = error
+		.lines()
+		.map(str::trim)
+		.find(|line| !line.is_empty())
+		.unwrap_or_default()
+		.chars()
+		.filter(|c| !c.is_control())
+		.take(200)
+		.collect();
+	if summary.is_empty() {
+		"Could not complete the update. Check your connection and try again.".into()
+	} else {
+		summary
 	}
 }
 
@@ -747,9 +764,7 @@ fn select_release_with_asset(
 }
 
 fn fork_release_asset(url: &str, tag: &str, name: &str) -> bool {
-	["Serein", "NuSerein"].iter().any(|repo| {
-		url == format!("https://github.com/MCShotty/{repo}/releases/download/{tag}/{name}")
-	})
+	url == format!("https://github.com/MCShotty/NuSerein/releases/download/{tag}/{name}")
 }
 
 async fn check_release(
@@ -1055,6 +1070,24 @@ mod lifecycle_tests {
 		release.send(()).unwrap();
 		await_cleanup(&storage.0);
 	}
+
+	#[test]
+	fn update_error_summary_is_plain_language_and_bounded() {
+		assert_eq!(
+			summarize_update_error(
+				"Could not reach GitHub. Check your connection and try again.".into()
+			),
+			"Could not reach GitHub. Check your connection and try again."
+		);
+		assert_eq!(
+			summarize_update_error("  \n\tDownload interrupted.\nraw stack trace".into()),
+			"Download interrupted."
+		);
+		assert_eq!(
+			summarize_update_error(" \n\t ".into()),
+			"Could not complete the update. Check your connection and try again."
+		);
+	}
 }
 
 /// Offline checks used by the explicit demo debug path, never by release startup.
@@ -1123,28 +1156,24 @@ mod windows_asset_tests {
 	}
 
 	#[test]
-	fn fork_release_assets_allow_the_rename_but_not_upstream_or_other_repositories() {
+	fn fork_release_assets_allow_only_nuserein_and_reject_legacy_or_other_repositories() {
 		let tag = "v1.2.3";
 		let current = semver::Version::parse("1.0.0").unwrap();
 		let archive_name: fn(&str) -> Option<String> =
 			|tag| Some(zip_asset_name(tag, "Windows", "X64"));
 		let name = archive_name(tag).unwrap();
 		let fixture = release(tag, &[&name, "SHA256SUMS.txt"]);
-		for repository in ["Serein", "NuSerein"] {
-			let mut candidate = fixture.clone();
-			for asset in &mut candidate.assets {
-				asset.browser_download_url = format!(
-					"https://github.com/MCShotty/{repository}/releases/download/{tag}/{}",
-					asset.name
-				);
-			}
-			assert!(
-				select_release_with_asset(vec![candidate], false, &current, archive_name)
-					.unwrap()
-					.is_some()
-			);
-		}
-		for repository in ["ViceVerse-cz/Serein", "attacker/NuSerein", "MCShotty/other"] {
+		assert!(
+			select_release_with_asset(vec![fixture.clone()], false, &current, archive_name)
+				.unwrap()
+				.is_some()
+		);
+		for repository in [
+			"MCShotty/Serein",
+			"ViceVerse-cz/Serein",
+			"attacker/NuSerein",
+			"MCShotty/other",
+		] {
 			let mut candidate = fixture.clone();
 			candidate.assets[0].browser_download_url =
 				format!("https://github.com/{repository}/releases/download/{tag}/{name}");

@@ -7,6 +7,7 @@ pub const REQUEST_TO_SPEAK: u128 = 1 << 32;
 pub const MANAGE_EVENTS: u128 = 1 << 33;
 pub const CREATE_EVENTS: u128 = 1 << 44;
 pub const SEND_POLLS: u128 = 1 << 49;
+pub const SET_VOICE_CHANNEL_STATUS: u128 = 1 << 48;
 pub const SEND_VOICE_MESSAGES: u128 = 1 << 46;
 pub const ADMINISTRATOR: u128 = 1 << 3;
 pub const KICK_MEMBERS: u128 = 1 << 1;
@@ -154,7 +155,8 @@ pub fn everyone_can_view(everyone: u128, guild: Id, overwrites: &[Overwrite]) ->
 	}
 	Some(bits & VIEW_CHANNEL != 0)
 }
-fn murmur3(bytes: &[u8]) -> u32 {
+/// Non-cryptographic Murmur3 x86/32 with seed zero for Discord wire identifiers.
+pub fn murmur3(bytes: &[u8]) -> u32 {
 	let mix = |n: u32| {
 		n.wrapping_mul(0xcc9e2d51)
 			.rotate_left(15)
@@ -400,10 +402,7 @@ fn evaluate(
 	let mut role_deny = 0;
 	let mut own = None;
 	for overwrite in overwrites {
-		if overwrite.id.0 == 0
-			|| overwrite.kind > 1
-			|| !seen.insert((overwrite.kind, overwrite.id))
-			|| (overwrite.kind == 0 && !role_bits.contains_key(&overwrite.id))
+		if overwrite.id.0 == 0 || overwrite.kind > 1 || !seen.insert((overwrite.kind, overwrite.id))
 		{
 			return None;
 		}
@@ -786,11 +785,11 @@ mod tests {
 		};
 		for invalid in [
 			vec![Overwrite {
-				kind: 2,
+				id: Id(0),
 				..overwrite
 			}],
 			vec![Overwrite {
-				id: Id(42),
+				kind: 2,
 				..overwrite
 			}],
 			vec![overwrite; 2],
@@ -798,6 +797,16 @@ mod tests {
 		] {
 			assert_eq!(effective(&valid, Id(7), Some(&invalid), 0), None);
 		}
+		let orphaned = [Overwrite {
+			id: Id(42),
+			allow: 0,
+			deny: VIEW_CHANNEL | SEND_MESSAGES,
+			..overwrite
+		}];
+		assert_eq!(
+			effective(&valid, Id(7), Some(&orphaned), 0),
+			effective(&valid, Id(7), Some(&[]), 0),
+		);
 		let mut snapshot = Snapshot {
 			guilds: vec![valid],
 			channels: vec![Channel {

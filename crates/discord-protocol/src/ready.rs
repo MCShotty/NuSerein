@@ -32,6 +32,8 @@ pub struct Envelope<'a> {
 	#[serde(default = "empty_array", borrow)]
 	guilds: &'a RawValue,
 	#[serde(default, borrow)]
+	guild_experiments: Option<&'a RawValue>,
+	#[serde(default, borrow)]
 	merged_members: Option<&'a RawValue>,
 	#[serde(default, borrow)]
 	presences: Option<&'a RawValue>,
@@ -65,7 +67,16 @@ impl Envelope<'_> {
 	}
 	pub fn navigation(self) -> Result<(Ready, Warnings), DecodeError> {
 		let mut warnings = Warnings::default();
-		let guilds: Guilds = crate::decode_gateway(self.guilds.get().as_bytes())?;
+		let mut guilds: Guilds = crate::decode_gateway(self.guilds.get().as_bytes())?;
+		let portkey = self
+			.guild_experiments
+			.and_then(crate::boost_goal::Portkey::parse);
+		for guild in guilds.items.iter_mut().take(4096) {
+			guild.boost_game_servers = portkey
+				.as_ref()
+				.and_then(|config| config.enabled(guild.id))
+				.map_or(model::Patch::Null, model::Patch::Value);
+		}
 		warnings.emojis = guilds.emojis;
 		warnings.stickers = guilds.stickers;
 		let skipped = guilds.skipped
@@ -168,7 +179,7 @@ struct Supplemental<'a> {
 	#[serde(default = "empty_array", borrow)]
 	guilds: &'a RawValue,
 	#[serde(default)]
-	merged_members: Slots<Lossy<crate::VoiceMemberDto, MAX_ENTRIES, true>, MAX_ENTRIES>,
+	merged_members: Slots<crate::lossy::VoiceMembers<MAX_ENTRIES, true>, MAX_ENTRIES>,
 	#[serde(default, borrow)]
 	presences: Option<&'a RawValue>,
 	#[serde(default, borrow)]
@@ -187,11 +198,32 @@ pub fn supplemental(bytes: &[u8]) -> Result<(crate::ReadySupplemental, Warnings)
 		.items
 		.iter()
 		.any(|row| row.as_ref().is_none_or(|r| r.skipped));
+	let mut total_items = 0usize;
+	let mut total_bytes = 0usize;
 	let mut merged_members: Vec<_> = raw
 		.merged_members
 		.items
 		.into_iter()
-		.map(|row| row.map(|row| row.items).unwrap_or_default())
+		.map(|row| {
+			let mut items = row.map(|row| row.items).unwrap_or_default();
+			let mut keep = 0usize;
+			for member in &items {
+				let next_items = total_items + 1;
+				let next_bytes = total_bytes.saturating_add(member.estimated_bytes());
+				if next_items > MAX_ENTRIES || next_bytes > crate::lossy::MAX_AUX_BYTES {
+					entries = true;
+					break;
+				}
+				total_items = next_items;
+				total_bytes = next_bytes;
+				keep += 1;
+			}
+			if keep < items.len() {
+				items.truncate(keep);
+				items.shrink_to_fit();
+			}
+			items
+		})
 		.collect();
 	for &index in guilds.dropped.iter().rev() {
 		if index < merged_members.len() {
@@ -264,6 +296,20 @@ fn checked_presences(raw: Option<&RawValue>, warning: &mut bool) -> Option<Box<R
 struct Guild<'a> {
 	#[serde(default, deserialize_with = "crate::server_access::incident_patch")]
 	incidents_data: model::Patch<model::server_access::Incident>,
+	#[serde(default, deserialize_with = "crate::sidebar_field")]
+	banner: model::Patch<String>,
+	#[serde(default, deserialize_with = "crate::sidebar_field")]
+	premium_subscription_count: model::Patch<u32>,
+	#[serde(default, deserialize_with = "crate::sidebar_field")]
+	premium_tier: model::Patch<u8>,
+	#[serde(default, deserialize_with = "crate::sidebar_field")]
+	premium_progress_bar_enabled: model::Patch<bool>,
+	#[serde(
+		default,
+		rename = "features",
+		deserialize_with = "crate::boost_goal::tier_override"
+	)]
+	boost_tier_override: model::Patch<bool>,
 	#[serde(default)]
 	default_message_notifications: model::Patch<u8>,
 	#[serde(default, borrow)]
@@ -286,7 +332,7 @@ struct Guild<'a> {
 	#[serde(default)]
 	voice_states: Lossy<crate::VoiceStateDto, MAX_ENTRIES, true>,
 	#[serde(default)]
-	members: Lossy<crate::VoiceMemberDto, MAX_ENTRIES, true>,
+	members: crate::lossy::VoiceMembers<MAX_ENTRIES, true>,
 }
 #[derive(Default)]
 struct Guilds {
@@ -311,10 +357,13 @@ impl<'de> Deserialize<'de> for Guilds {
 				let mut unavailable = false;
 				let mut stickers_unavailable = false;
 				let mut entries = 0usize;
+				let mut role_entries = 0usize;
+				let mut aux_items = 0usize;
+				let mut aux_bytes = 0usize;
 				let mut index = 0;
 				while let Some(raw) = seq.next_element::<&'de RawValue>()? {
 					index += 1;
-					let Ok(guild) = serde_json::from_str::<Guild<'de>>(raw.get()) else {
+					let Ok(mut guild) = serde_json::from_str::<Guild<'de>>(raw.get()) else {
 						out.skipped = true;
 						out.dropped.push(index - 1);
 						continue;
@@ -325,13 +374,60 @@ impl<'de> Deserialize<'de> for Guilds {
 						|| guild.voice_states.skipped
 						|| guild.members.skipped;
 					entries += 1 + guild.channels.items.len() + guild.threads.items.len();
-					if entries > model::account::MAX_ENTRIES {
+					role_entries = role_entries.saturating_add(guild.roles.items.len());
+					if entries > model::account::MAX_ENTRIES
+						|| role_entries > model::account::MAX_ENTRIES
+					{
 						return Err(serde::de::Error::custom(
 							"Account navigation capacity exceeded",
 						));
 					}
+					let mut keep_vs = 0usize;
+					for vs in &guild.voice_states.items {
+						let cost = size_of::<crate::VoiceStateDto>()
+							+ vs.session_id.as_ref().map_or(0, String::capacity)
+							+ vs.member
+								.as_ref()
+								.map_or(0, crate::VoiceMemberDto::estimated_bytes);
+						if aux_items + 1 > MAX_ENTRIES
+							|| aux_bytes.saturating_add(cost) > crate::lossy::MAX_AUX_BYTES
+						{
+							out.skipped = true;
+							break;
+						}
+						aux_items += 1;
+						aux_bytes = aux_bytes.saturating_add(cost);
+						keep_vs += 1;
+					}
+					if keep_vs < guild.voice_states.items.len() {
+						guild.voice_states.items.truncate(keep_vs);
+						guild.voice_states.items.shrink_to_fit();
+					}
+					let mut keep_members = 0usize;
+					for member in &guild.members.items {
+						let cost = member.estimated_bytes();
+						if aux_items + 1 > MAX_ENTRIES
+							|| aux_bytes.saturating_add(cost) > crate::lossy::MAX_AUX_BYTES
+						{
+							out.skipped = true;
+							break;
+						}
+						aux_items += 1;
+						aux_bytes = aux_bytes.saturating_add(cost);
+						keep_members += 1;
+					}
+					if keep_members < guild.members.items.len() {
+						guild.members.items.truncate(keep_members);
+						guild.members.items.shrink_to_fit();
+					}
 					out.items.push(crate::GuildDto {
 						incidents_data: guild.incidents_data,
+						banner: guild.banner,
+						premium_subscription_count: guild.premium_subscription_count,
+						premium_tier: guild.premium_tier,
+						premium_progress_bar_enabled: guild.premium_progress_bar_enabled,
+						boost_tier_override: guild.boost_tier_override,
+						boost_game_servers: model::Patch::Absent,
 						default_message_notifications: guild.default_message_notifications,
 						id: guild.id,
 						emojis: optional(guild.emojis, &mut unavailable),
@@ -372,9 +468,15 @@ impl<'de> Deserialize<'de> for Guilds {
 pub struct PassiveEnvelope<'a> {
 	#[serde(default)]
 	guild_id: Option<model::Id>,
-	#[serde(default)]
+	#[serde(
+		default,
+		deserialize_with = "crate::lossy::bounded_vec::<_, _, { MAX_ENTRIES + 1 }>"
+	)]
 	updated_voice_states: Vec<crate::VoiceStateDto>,
-	#[serde(default)]
+	#[serde(
+		default,
+		deserialize_with = "crate::lossy::bounded_vec::<_, _, { MAX_ENTRIES + 1 }>"
+	)]
 	removed_voice_states: Vec<model::Id>,
 	#[serde(default, deserialize_with = "read_state::account_entries")]
 	updated_channels: Vec<read_state::LatestChannel>,
@@ -417,11 +519,19 @@ impl PassiveEnvelope<'_> {
 		permissions::passive_fields(self.guild_id, self.updated_members.get().as_bytes(), user)
 	}
 	pub fn voice(self) -> Result<crate::PassiveVoiceUpdate, DecodeError> {
+		#[derive(Deserialize)]
+		struct Members(
+			#[serde(
+				deserialize_with = "crate::lossy::strict_voice_members::<_, { MAX_ENTRIES + 1 }>"
+			)]
+			Vec<crate::VoiceMemberDto>,
+		);
+		let updated_members = crate::decode::<Members>(self.updated_members.get().as_bytes())?.0;
 		Ok(crate::PassiveVoiceUpdate {
 			guild_id: self.guild_id,
 			updated_voice_states: self.updated_voice_states,
 			removed_voice_states: self.removed_voice_states,
-			updated_members: crate::decode(self.updated_members.get().as_bytes())?,
+			updated_members,
 			updated_channels: self.updated_channels,
 		})
 	}
@@ -767,5 +877,36 @@ mod tests {
 			assert_eq!(voice.updated_members.len(), 1);
 			assert_eq!(voice.updated_channels[0].id, Id(2));
 		}
+	}
+
+	#[test]
+	fn empty_voice_member_objects_do_not_amplify_supplemental_or_passive_memory() {
+		assert!(size_of::<crate::VoiceMemberDto>() <= 96);
+		let empty_list = format!("[{}]", vec!["{}"; 4096].join(","));
+		let supplemental_bytes = format!(
+			r#"{{"guilds":[{{"id":"1"}},{{"id":"2"}}],"merged_members":[{empty_list},{empty_list}]}}"#
+		);
+		let (extra, warnings) = supplemental(supplemental_bytes.as_bytes()).unwrap();
+		assert!(!warnings.entries);
+		assert_eq!(extra.merged_members.len(), 2);
+		assert!(
+			extra
+				.merged_members
+				.iter()
+				.all(|members| members.is_empty() && members.capacity() == 0)
+		);
+
+		let passive_bytes = format!(
+			r#"{{"guild_id":"1","updated_members":[{},{{"user":{{"id":"9","username":"Synthetic"}}}}]}}"#,
+			vec!["{}"; 2048].join(",")
+		);
+		let envelope = passive(passive_bytes.as_bytes()).unwrap();
+		let voice = envelope.voice().unwrap();
+		assert_eq!(voice.updated_members.len(), 1);
+		assert!(voice.updated_members.capacity() <= 1);
+		assert_eq!(
+			voice.updated_members[0].user.as_ref().map(|u| u.id),
+			Some(Id(9))
+		);
 	}
 }

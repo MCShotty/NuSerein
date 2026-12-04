@@ -137,7 +137,7 @@ impl ThemeEditor {
 				manifest: Manifest {
 					api_version: extensions::API_VERSION,
 					id: identity(),
-					name: "My theme".into(),
+					name: crate::i18n::translate("theme-editor-default-name"),
 					version: "1.0.0".into(),
 					author: String::new(),
 					license: "CC0-1.0".into(),
@@ -190,10 +190,10 @@ impl ThemeEditor {
 		cover: Option<Arc<egui::ColorImage>>,
 	) -> Self {
 		package.manifest.id = identity();
-		package.manifest.name = format!(
-			"{} copy",
-			package.manifest.name.chars().take(30).collect::<String>()
-		);
+		let base: String = package.manifest.name.chars().take(30).collect();
+		package.manifest.name =
+			crate::i18n::translate_args("theme-editor-duplicate-name", &[("name", &base)])
+				.replace(['\u{2068}', '\u{2069}'], "");
 		let mut editor = Self::edit(package, image, cover);
 		editor.dirty = true;
 		editor
@@ -260,7 +260,7 @@ impl ThemeEditor {
 		if manifest.name.trim().is_empty() || manifest.author.trim().is_empty() {
 			return (
 				EditorTab::Basics,
-				"Add a theme name and creator name before saving.",
+				"theme-editor-error-name-and-creator",
 				None,
 				false,
 			);
@@ -268,7 +268,7 @@ impl ThemeEditor {
 		if manifest.license.trim().is_empty() || manifest.version.trim().is_empty() {
 			return (
 				EditorTab::Advanced,
-				"Add a license and version before saving.",
+				"theme-editor-error-license-and-version",
 				None,
 				false,
 			);
@@ -276,7 +276,7 @@ impl ThemeEditor {
 		if manifest.validate().is_err() {
 			return (
 				EditorTab::Advanced,
-				"Check the license, version, and optional source URL.",
+				"theme-editor-error-manifest-fields",
 				None,
 				false,
 			);
@@ -296,7 +296,7 @@ impl ThemeEditor {
 						} else {
 							EditorTab::Advanced
 						},
-						"Correct the highlighted color value.",
+						"theme-editor-error-color-value",
 						Some(dark),
 						!basic,
 					);
@@ -318,7 +318,7 @@ impl ThemeEditor {
 				}) {
 					return (
 						EditorTab::Background,
-						"Keep image and section opacity between 0% and 100%.",
+						"theme-editor-error-opacity-range",
 						Some(dark),
 						false,
 					);
@@ -330,7 +330,7 @@ impl ThemeEditor {
 				}) {
 					return (
 						EditorTab::Advanced,
-						"Correct the highlighted gradient value.",
+						"theme-editor-error-gradient-value",
 						Some(dark),
 						false,
 					);
@@ -339,7 +339,7 @@ impl ThemeEditor {
 		}
 		(
 			EditorTab::Advanced,
-			"Check the remaining theme settings before saving.",
+			"theme-editor-error-remaining-settings",
 			None,
 			false,
 		)
@@ -465,7 +465,7 @@ impl ThemeEditor {
 		ui.add_enabled_ui(!busy, |ui| {
 			ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
 			if let Some((_, message)) = self.validation_error.filter(|(tab, _)| *tab == self.tab) {
-				design::notice(ui, design::Level::Error, message);
+				design::notice(ui, design::Level::Error, &crate::i18n::translate(message));
 				ui.add_space(12.0);
 			}
 			match self.tab {
@@ -485,7 +485,7 @@ impl ThemeEditor {
 							"theme-editor-show-theme-name",
 							&mut manifest.name,
 							32,
-							"My theme",
+							&crate::i18n::translate("theme-editor-default-name"),
 						);
 						if show_errors && manifest.name.trim().is_empty() {
 							design::notice(
@@ -499,7 +499,7 @@ impl ThemeEditor {
 							"theme-editor-show-created-by",
 							&mut manifest.author,
 							32,
-							"Your name",
+							&crate::i18n::translate("theme-editor-hint-your-name"),
 						);
 						if show_errors && manifest.author.trim().is_empty() {
 							design::notice(
@@ -576,7 +576,7 @@ impl ThemeEditor {
 								.changed();
 							}
 						}
-						changed |= row(ui, "Image fit", |ui| {
+						changed |= row(ui, "theme-editor-show-image-fit", |ui| {
 							let mut changed = false;
 							egui::ComboBox::from_id_salt("image-fit")
 								.selected_text(crate::i18n::translate_if_key(
@@ -754,9 +754,9 @@ impl ThemeEditor {
 										changed |= row(
 											ui,
 											if index == 0 {
-												"Start color"
+												"theme-editor-gradient-start-color"
 											} else {
-												"End color"
+												"theme-editor-gradient-end-color"
 											},
 											|ui| color_input(ui, stop),
 										);
@@ -860,31 +860,79 @@ impl ThemeEditor {
 								);
 								let style = &mut theme.style;
 								for (label, value, default, min, max) in [
-									("Body text", &mut style.body_size, 15, 10, 28),
-									("Headings", &mut style.heading_size, 20, 12, 40),
-									("Buttons", &mut style.button_size, 14, 10, 28),
-									("Small text", &mut style.small_size, 12, 10, 28),
-									("Code", &mut style.monospace_size, 14, 10, 28),
-									("Control height", &mut style.control_height, 32, 24, 56),
+									(
+										"theme-editor-metric-body-text",
+										&mut style.body_size,
+										15,
+										10,
+										28,
+									),
+									(
+										"theme-editor-metric-headings",
+										&mut style.heading_size,
+										20,
+										12,
+										40,
+									),
+									(
+										"theme-editor-metric-buttons",
+										&mut style.button_size,
+										14,
+										10,
+										28,
+									),
+									(
+										"theme-editor-metric-small-text",
+										&mut style.small_size,
+										12,
+										10,
+										28,
+									),
+									(
+										"theme-editor-metric-code",
+										&mut style.monospace_size,
+										14,
+										10,
+										28,
+									),
+									(
+										"theme-editor-metric-control-height",
+										&mut style.control_height,
+										32,
+										24,
+										56,
+									),
 								] {
 									changed |= metric(ui, label, value, default, min..=max);
 								}
 								changed |= pair_metric(
 									ui,
-									"Item spacing",
+									"theme-editor-metric-item-spacing",
 									&mut style.item_spacing,
 									[8, 8],
 								);
 								changed |= pair_metric(
 									ui,
-									"Button padding",
+									"theme-editor-metric-button-padding",
 									&mut style.button_padding,
 									[12, 6],
 								);
 								for (label, value, default) in [
-									("Control corners", &mut style.widget_radius, 8),
-									("Window corners", &mut style.window_radius, 12),
-									("Menu corners", &mut style.menu_radius, 12),
+									(
+										"theme-editor-metric-control-corners",
+										&mut style.widget_radius,
+										8,
+									),
+									(
+										"theme-editor-metric-window-corners",
+										&mut style.window_radius,
+										12,
+									),
+									(
+										"theme-editor-metric-menu-corners",
+										&mut style.menu_radius,
+										12,
+									),
 								] {
 									changed |= metric(ui, label, value, default, 0..=24);
 								}
@@ -920,7 +968,7 @@ impl ThemeEditor {
 							"theme-editor-show-source-url",
 							&mut manifest.source,
 							512,
-							"Optional",
+							&crate::i18n::translate("theme-editor-hint-optional"),
 						);
 						if self.show_errors
 							&& !manifest.source.is_empty()
@@ -1004,11 +1052,11 @@ impl ThemeEditor {
 		if self.discard {
 			match dialog::Confirm::new(
 				"discard-theme-draft",
-				"Discard unsaved theme?",
-				"Your changes have not been saved.",
+				crate::i18n::translate("theme-editor-discard-title"),
+				crate::i18n::translate("theme-editor-discard-message"),
 			)
-			.confirm_label("Discard changes")
-			.cancel_label("Keep editing")
+			.confirm_label(crate::i18n::translate("theme-editor-discard-confirm"))
+			.cancel_label(crate::i18n::translate("theme-editor-discard-cancel"))
 			.danger()
 			.show(ui.ctx())
 			{
@@ -1383,36 +1431,46 @@ fn section_diagram(
 		)
 	};
 	let regions = [
-		(ImageRegion::TopBars, area(0.0, 0.0, 1.0, 0.11), "Top", 0_u8),
-		(ImageRegion::ServerList, area(0.0, 0.11, 0.09, 0.89), "S", 0),
+		(
+			ImageRegion::TopBars,
+			area(0.0, 0.0, 1.0, 0.11),
+			"theme-editor-diagram-top",
+			0_u8,
+		),
+		(
+			ImageRegion::ServerList,
+			area(0.0, 0.11, 0.09, 0.89),
+			"theme-editor-diagram-servers-short",
+			0,
+		),
 		(
 			ImageRegion::PeopleChannels,
 			area(0.09, 0.11, 0.23, 0.89),
-			"People",
+			"theme-editor-diagram-people",
 			0,
 		),
 		(
 			ImageRegion::TopBars,
 			area(0.32, 0.11, 0.46, 0.11),
-			"Header",
+			"theme-editor-diagram-header",
 			1,
 		),
 		(
 			ImageRegion::MessageList,
 			area(0.32, 0.22, 0.46, 0.63),
-			"Messages",
+			"theme-editor-diagram-messages",
 			0,
 		),
 		(
 			ImageRegion::MemberList,
 			area(0.78, 0.11, 0.22, 0.89),
-			"Members",
+			"theme-editor-diagram-members",
 			0,
 		),
 		(
 			ImageRegion::InputArea,
 			area(0.32, 0.85, 0.46, 0.15),
-			"Input",
+			"theme-editor-diagram-input",
 			0,
 		),
 	];
@@ -1467,19 +1525,19 @@ fn section_diagram(
 		);
 		if region_rect.width() >= 16.0 {
 			let font = egui::FontId::proportional((rect.width() / 38.0).clamp(10.0, 13.0));
-			let label = if region_rect.width() < 60.0 {
+			let label = crate::i18n::translate(if region_rect.width() < 60.0 {
 				match region {
-					ImageRegion::TopBars => "T",
-					ImageRegion::ServerList => "S",
-					ImageRegion::PeopleChannels => "P",
-					ImageRegion::MessageList => "M",
-					ImageRegion::MemberList => "M",
-					ImageRegion::InputArea => "I",
+					ImageRegion::TopBars => "theme-editor-diagram-top-short",
+					ImageRegion::ServerList => "theme-editor-diagram-servers-short",
+					ImageRegion::PeopleChannels => "theme-editor-diagram-people-short",
+					ImageRegion::MessageList => "theme-editor-diagram-messages-short",
+					ImageRegion::MemberList => "theme-editor-diagram-members-short",
+					ImageRegion::InputArea => "theme-editor-diagram-input-short",
 				}
 			} else {
 				short_label
-			};
-			let galley = painter.layout_no_wrap(label.into(), font, colors.text_strong);
+			});
+			let galley = painter.layout_no_wrap(label, font, colors.text_strong);
 			let label_rect = egui::Rect::from_center_size(
 				region_rect.center(),
 				galley.size() + egui::vec2(6.0, 4.0),
@@ -1571,24 +1629,24 @@ fn color_input(ui: &mut egui::Ui, value: &mut String) -> bool {
 }
 fn color_label(key: &str) -> &str {
 	match key {
-		"base" => "Window background",
-		"sidebar" => "Sidebar",
-		"chat" => "Message area",
-		"raised" => "Cards & message input",
-		"hover" => "Hover",
-		"selected" => "Selection",
-		"border" => "Borders",
-		"text_strong" => "Headings",
-		"text" => "Body text",
-		"muted" => "Secondary text",
-		"link" => "Links",
-		"accent" => "Accent",
-		"accent_text" => "Text on accent",
-		"positive" => "Success",
-		"warning" => "Warning",
-		"danger" => "Error & danger",
-		"mention_bg" => "Mention background",
-		"mention_text" => "Mention text",
+		"base" => "theme-editor-color-base",
+		"sidebar" => "theme-editor-color-sidebar",
+		"chat" => "theme-editor-color-chat",
+		"raised" => "theme-editor-color-raised",
+		"hover" => "theme-editor-color-hover",
+		"selected" => "theme-editor-color-selected",
+		"border" => "theme-editor-color-border",
+		"text_strong" => "theme-editor-color-text-strong",
+		"text" => "theme-editor-color-text",
+		"muted" => "theme-editor-color-muted",
+		"link" => "theme-editor-color-link",
+		"accent" => "theme-editor-color-accent",
+		"accent_text" => "theme-editor-color-accent-text",
+		"positive" => "theme-editor-color-positive",
+		"warning" => "theme-editor-color-warning",
+		"danger" => "theme-editor-color-danger",
+		"mention_bg" => "theme-editor-color-mention-bg",
+		"mention_text" => "theme-editor-color-mention-text",
 		_ => key,
 	}
 }
@@ -1693,11 +1751,11 @@ fn color_override(
 	fallback: egui::Color32,
 ) -> bool {
 	let description = match key {
-		"accent" => Some("Buttons, selection and highlights"),
-		"text" => Some("Messages and regular labels"),
-		"muted" => Some("Timestamps and supporting text"),
-		"sidebar" => Some("Channel, conversation and member lists"),
-		"chat" => Some("Background behind your messages"),
+		"accent" => Some("theme-editor-color-desc-accent"),
+		"text" => Some("theme-editor-color-desc-text"),
+		"muted" => Some("theme-editor-color-desc-muted"),
+		"sidebar" => Some("theme-editor-color-desc-sidebar"),
+		"chat" => Some("theme-editor-color-desc-chat"),
 		_ => None,
 	};
 	let changed = settings_row(ui, color_label(key), description, |ui| {
@@ -1795,7 +1853,11 @@ fn pair_metric(
 		}
 		let mut edited = false;
 		for (index, n) in pair.iter_mut().enumerate() {
-			let axis = if index == 0 { "Horizontal" } else { "Vertical" };
+			let axis = crate::i18n::translate(if index == 0 {
+				"theme-editor-axis-horizontal"
+			} else {
+				"theme-editor-axis-vertical"
+			});
 			ui.label(
 				egui::RichText::new(axis)
 					.size(12.0)

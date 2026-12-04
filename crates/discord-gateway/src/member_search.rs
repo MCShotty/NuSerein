@@ -4,12 +4,16 @@ use client_core::{
 	auth::Failure,
 	member_search::{LIMIT, MAX_BYTES, Request},
 };
-use discord_protocol::MemberDto;
 use model::Id;
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use std::collections::BTreeMap;
 use tokio::time::{Duration, Instant};
 use tokio_tungstenite::tungstenite::Message as Frame;
+
+/// Lightweight pacing between targeted Gateway op-8 lookups; keeps autocomplete snappy
+/// while avoiding bursty traffic against the connection-wide 120/60s budget.
+const QUERY_SPACING: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Purpose {
@@ -35,7 +39,7 @@ struct Chunk {
 	nonce: Option<String>,
 	chunk_index: usize,
 	chunk_count: usize,
-	members: Vec<MemberDto>,
+	members: Vec<Box<RawValue>>,
 }
 pub(super) struct Search {
 	pub queued: [Option<Request>; 2],
@@ -268,6 +272,9 @@ impl Search {
 		emit: &impl Fn(Event) -> Result<(), Failure>,
 	) -> Result<Option<Query>, Failure> {
 		self.cooldowns.retain(|_, deadline| *deadline > now);
+		if self.blocked_until.is_some_and(|at| at <= now) {
+			self.blocked_until = None;
+		}
 		for active in &mut self.active {
 			if active
 				.as_ref()
@@ -298,16 +305,12 @@ impl Search {
 		if !request.valid() {
 			return Ok(None);
 		}
-		// Only two queued searches, and 64 retained unexpired guild cooldowns.
-		// Capacity cannot erase an active cooldown and accidentally permit early traffic.
-		if self.cooldowns.len() >= 64 && !self.cooldowns.contains_key(&request.guild) {
-			self.blocked_until = self.cooldowns.values().copied().max();
-			self.queued[slot] = Some(request);
-			return Ok(None);
-		}
-		self.cooldowns
-			.insert(request.guild, now + Duration::from_secs(30));
-		let mut data = serde_json::json!({"guild_id":request.guild.to_string(),"limit":LIMIT,"nonce":request.nonce.to_string()});
+		let mut data = serde_json::json!({
+			"guild_id": request.guild.to_string(),
+			"limit": LIMIT,
+			"presences": false,
+			"nonce": request.nonce.to_string(),
+		});
 		if !request.users.is_empty() {
 			data["user_ids"] = serde_json::json!(
 				request
@@ -324,7 +327,7 @@ impl Search {
 			data["query"] = serde_json::json!(request.query);
 		}
 		self.active[slot] = Some((request, None));
-		self.next_send = now + Duration::from_secs(1);
+		self.next_send = now + QUERY_SPACING;
 		Ok(Some(Query {
 			purpose: if slot == 0 {
 				Purpose::Composer
@@ -334,18 +337,7 @@ impl Search {
 			frame: Frame::Text(serde_json::json!({"op":8,"d":data}).to_string().into()),
 		}))
 	}
-	pub fn sent(&mut self, guild: Id, nonce: u64, sent: Instant) {
-		// Keep the service session's cooldown even when the old view was replaced
-		// before this completion arrived. The writer knows its real send time.
-		let until = sent + Duration::from_secs(30);
-		if self.cooldowns.len() < 64 || self.cooldowns.contains_key(&guild) {
-			self.cooldowns
-				.entry(guild)
-				.and_modify(|at| *at = (*at).max(until))
-				.or_insert(until);
-		} else {
-			self.blocked_until = Some(self.blocked_until.map_or(until, |at| at.max(until)));
-		}
+	pub fn sent(&mut self, _guild: Id, nonce: u64, sent: Instant) {
 		for (request, deadline) in self.active.iter_mut().flatten() {
 			if request.nonce == nonce && deadline.is_none() {
 				*deadline = Some(sent + Duration::from_secs(15));
@@ -359,7 +351,9 @@ impl Search {
 		delay: Duration,
 		emit: &impl Fn(Event) -> Result<(), Failure>,
 	) -> Result<(), Failure> {
-		let until = Instant::now() + delay;
+		let now = Instant::now();
+		let until = now + delay;
+		self.cooldowns.retain(|_, deadline| *deadline > now);
 		if let Some(guild) = guild {
 			if self.cooldowns.len() < 64 || self.cooldowns.contains_key(&guild) {
 				self.cooldowns
@@ -384,6 +378,7 @@ impl Search {
 				})?;
 			}
 		}
+		self.report_cooldowns(emit)?;
 		Ok(())
 	}
 	pub fn chunk(&mut self, bytes: &[u8]) -> Option<Event> {
@@ -399,12 +394,19 @@ impl Search {
 		})?;
 		let (request, _) = self.active[slot].take()?;
 		let result = (|| {
-			if chunk.chunk_index != 0 || chunk.chunk_count != 1 || chunk.members.len() > LIMIT {
+			let valid_count =
+				chunk.chunk_count == 1 || (chunk.chunk_count == 0 && chunk.members.is_empty());
+			if chunk.chunk_index != 0 || !valid_count || chunk.members.len() > LIMIT {
 				return Err(Failure::Protocol);
 			}
 			let mut rows = Vec::with_capacity(chunk.members.len());
 			let mut missing = Vec::new();
-			for member in chunk.members {
+			let mut used_bytes = 0usize;
+			for raw in chunk.members {
+				// One unreadable member must never drop the rest of a valid search page.
+				let Some(member) = discord_protocol::decode_member(raw.get().as_bytes()) else {
+					continue;
+				};
 				let fields = model::MissingMemberFields {
 					user: member.user.id,
 					global_name: model::GlobalNameUpdate::from_patch(&member.user.global_name),
@@ -414,18 +416,23 @@ impl Search {
 				let Some(member) = member.into_guild_member(request.guild) else {
 					continue;
 				};
+				if !member.valid() {
+					continue;
+				}
+				let next_missing = missing.len() + usize::from(fields.needs_metadata());
+				let next_bytes = used_bytes
+					+ member.bytes()
+					+ next_missing * size_of::<model::MissingMemberFields>();
+				if next_bytes > MAX_BYTES {
+					break;
+				}
+				used_bytes += member.bytes();
 				if fields.needs_metadata() {
 					missing.push(fields);
 				}
 				rows.push(member);
 			}
-			if rows.iter().any(|m| !m.valid())
-				|| rows.iter().map(model::Member::bytes).sum::<usize>()
-					+ missing.capacity() * size_of::<model::MissingMemberFields>()
-					> MAX_BYTES
-			{
-				return Err(Failure::Capacity);
-			}
+			missing.shrink_to_fit();
 			Ok((rows, missing))
 		})();
 		if self.following == Some((request.guild, request.channel))
@@ -474,6 +481,7 @@ pub fn debug_check(request: Request) -> Event {
 		assert!(packet["d"].get("query").is_none());
 	}
 	assert_eq!(packet["d"]["limit"], 100);
+	assert_eq!(packet["d"]["presences"], false);
 	let user = request.users.first().copied().unwrap_or(Id(987654321));
 	let mut chunk = serde_json::json!({"guild_id":request.guild.to_string(),"nonce":"wrong","chunk_index":0,"chunk_count":1,"members":[{"user":{"id":user.to_string(),"username":"remote-person","global_name":"remote-person"},"nick":"OutsideFirstHundred","roles":[]}]});
 	assert!(search.chunk(&serde_json::to_vec(&chunk).unwrap()).is_none());
@@ -822,7 +830,7 @@ mod tests {
 		}
 	}
 	#[test]
-	fn foreground_query_wins_queued_author_query_and_reports_real_cooldown() {
+	fn foreground_query_wins_queued_author_query_and_reports_service_cooldown() {
 		let now = Instant::now();
 		let mut search = Search {
 			next_send: now,
@@ -837,26 +845,37 @@ mod tests {
 			search.tick_at(now, &|_| Ok(())).unwrap().unwrap().purpose,
 			Purpose::Composer
 		);
+		// Background author lookup does not wait 30s; only lightweight pacing applies.
 		assert!(
 			search
-				.tick_at(now + Duration::from_secs(1), &|_| Ok(()))
+				.tick_at(now + Duration::from_millis(100), &|_| Ok(()))
 				.unwrap()
 				.is_none()
 		);
+		assert_eq!(
+			search
+				.tick_at(now + QUERY_SPACING, &|_| Ok(()))
+				.unwrap()
+				.unwrap()
+				.purpose,
+			Purpose::Authors
+		);
+		// Only a real service RATE_LIMITED response triggers MemberSearchCooldown.
 		let reports = std::sync::Mutex::new(vec![]);
+		search.update(&[Some(request(1, 3)), None]);
 		search
-			.report_cooldowns(&|event| {
+			.limited(Some(Id(1)), None, Duration::from_secs(30), &|event| {
 				reports.lock().unwrap().push(event);
 				Ok(())
 			})
 			.unwrap();
-		assert!(matches!(
-			reports.lock().unwrap().first(),
-			Some(Event::MemberSearchCooldown {
+		assert!(reports.lock().unwrap().iter().any(|event| matches!(
+			event,
+			Event::MemberSearchCooldown {
+				request,
 				seconds: 1..=30,
-				..
-			})
-		));
+			} if request.nonce == 3
+		)));
 		search.update(&[None, None]);
 		assert!(search.queued.iter().all(Option::is_none));
 		assert!(
@@ -877,7 +896,10 @@ mod tests {
 		search.update(&[Some(request(1, 1)), None]);
 		search.tick_at(now, &|_| Ok(())).unwrap().unwrap();
 		search.sent(Id(1), 1, now);
-		assert_eq!(search.watch(&None), 1 << Purpose::Composer.slot());
+		search
+			.limited(Some(Id(1)), Some("1"), Duration::from_secs(30), &|_| Ok(()))
+			.unwrap();
+		assert_eq!(search.watch(&None), 0);
 		assert!(search.active.iter().all(Option::is_none));
 		assert!(search.cooldowns.contains_key(&Id(1)));
 		search.update(&[Some(request(1, 2)), None]);
@@ -967,42 +989,69 @@ mod tests {
 			let packet: serde_json::Value =
 				serde_json::from_str(query.frame.to_text().unwrap()).unwrap();
 			assert_eq!(packet["d"]["user_ids"], serde_json::json!(["123456789"]));
+			assert_eq!(packet["d"]["presences"], false);
 		}
 	}
 	#[test]
-	fn per_guild_cooldown_retains_latest_query_and_uses_actual_send_time() {
+	fn background_author_lookup_does_not_lock_out_composer_mentions_for_30_seconds() {
 		let now = Instant::now();
 		let mut search = Search {
 			next_send: now,
 			..Default::default()
 		};
-		search.update(&[Some(request(1, 1)), None]);
-		assert!(search.tick_at(now, &|_| Ok(())).unwrap().is_some());
-		assert!(search.active[0].as_ref().unwrap().1.is_none());
-		search.sent(Id(1), 1, now + Duration::from_secs(5));
-		search.update(&[Some(request(1, 2)), None]);
-		assert!(
-			search
-				.tick_at(now + Duration::from_secs(30), &|_| Ok(()))
-				.unwrap()
-				.is_none()
+		let mut author = request(1, 1);
+		author.slot = 1;
+		author.query.clear();
+		author.users = vec![Id(7)];
+		search.update(&[None, Some(author)]);
+		assert_eq!(
+			search.tick_at(now, &|_| Ok(())).unwrap().unwrap().purpose,
+			Purpose::Authors
 		);
-		assert_eq!(search.queued[0].as_ref().unwrap().nonce, 2);
+		search.sent(Id(1), 1, now);
+		// User immediately types `@alice` in the same guild: no 30s cooldown, no notice.
+		let mut first = request(1, 2);
+		first.query = "a".into();
+		search.update(&[Some(first), None]);
+		let reports = std::sync::Mutex::new(vec![]);
+		search
+			.report_cooldowns(&|event| {
+				reports.lock().unwrap().push(event);
+				Ok(())
+			})
+			.unwrap();
+		assert!(reports.lock().unwrap().is_empty());
+		assert_eq!(
+			search
+				.tick_at(now + QUERY_SPACING, &|_| Ok(()))
+				.unwrap()
+				.unwrap()
+				.purpose,
+			Purpose::Composer
+		);
+		// Refining `@a` -> `@al` right after also dispatches after QUERY_SPACING, never 30s.
+		let mut refined = request(1, 3);
+		refined.query = "al".into();
+		search.update(&[Some(refined), None]);
 		assert!(
 			search
-				.tick_at(now + Duration::from_secs(35), &|_| Ok(()))
+				.tick_at(now + QUERY_SPACING * 2, &|_| Ok(()))
 				.unwrap()
 				.is_some()
 		);
-		assert_eq!(search.active[0].as_ref().unwrap().0.nonce, 2);
+		assert_eq!(search.active[0].as_ref().unwrap().0.nonce, 3);
 	}
 	#[test]
-	fn resume_and_fresh_identify_preserve_member_cooldowns() {
+	fn service_rate_limit_retains_latest_query_and_preserves_across_reconnects() {
 		let mut search = Search::default();
 		let now = Instant::now();
 		search.next_send = now;
 		search.update(&[Some(request(1, 1)), None]);
-		search.tick_at(now, &|_| Ok(())).unwrap();
+		assert!(search.tick_at(now, &|_| Ok(())).unwrap().is_some());
+		search
+			.limited(Some(Id(1)), Some("1"), Duration::from_secs(30), &|_| Ok(()))
+			.unwrap();
+		let until = search.cooldowns[&Id(1)];
 		for (resumable, nonce) in [(true, 2), (false, 3)] {
 			search.reconnect(resumable);
 			search.update(&[Some(request(1, nonce)), None]);
@@ -1012,13 +1061,10 @@ mod tests {
 					.unwrap()
 					.is_none()
 			);
+			assert_eq!(search.queued[0].as_ref().unwrap().nonce, nonce);
 		}
-		assert!(
-			search
-				.tick_at(now + Duration::from_secs(30), &|_| Ok(()))
-				.unwrap()
-				.is_some()
-		);
+		assert!(search.tick_at(until, &|_| Ok(())).unwrap().is_some());
+		assert_eq!(search.active[0].as_ref().unwrap().0.nonce, 3);
 	}
 	#[test]
 	fn send_receipt_cannot_shorten_an_existing_service_penalty() {
@@ -1036,5 +1082,99 @@ mod tests {
 			search.active[0].as_ref().unwrap().1,
 			Some(now + Duration::from_secs(16))
 		);
+	}
+	#[test]
+	fn malformed_member_or_empty_chunk_does_not_drop_valid_search_results() {
+		let mut search = Search::default();
+		let now = search.next_send;
+		search.update(&[Some(request(1, 1)), None]);
+		search.tick_at(now, &|_| Ok(())).unwrap().unwrap();
+		// Mix one completely invalid row, one lenient-presence row, and one normal row.
+		let mixed = serde_json::json!({
+			"guild_id": "1",
+			"nonce": "1",
+			"chunk_index": 0,
+			"chunk_count": 1,
+			"members": [
+				{"bad_shape": true},
+				{
+					"user": {"id": "7", "username": "lenient", "global_name": "Lenient"},
+					"nick": null,
+					"roles": [],
+					"presence": {"status": "online", "activities": "unexpected-shape"}
+				},
+				{
+					"user": {"id": "8", "username": "valid", "global_name": "Valid"},
+					"nick": "GoodNick",
+					"roles": []
+				}
+			]
+		});
+		let event = search.chunk(&serde_json::to_vec(&mixed).unwrap()).unwrap();
+		match event {
+			Event::MemberSearch {
+				result: Ok(rows), ..
+			} => {
+				let ids: Vec<_> = rows.iter().map(|m| m.user.id).collect();
+				assert_eq!(ids, [Id(7), Id(8)]);
+			}
+			_ => panic!("valid members must survive one unreadable row"),
+		}
+		// Empty result with chunk_count: 0 succeeds cleanly instead of Protocol error.
+		search.update(&[Some(request(1, 2)), None]);
+		search
+			.tick_at(now + QUERY_SPACING, &|_| Ok(()))
+			.unwrap()
+			.unwrap();
+		let empty = serde_json::json!({
+			"guild_id": "1",
+			"nonce": "2",
+			"chunk_index": 0,
+			"chunk_count": 0,
+			"members": []
+		});
+		assert!(matches!(
+			search.chunk(&serde_json::to_vec(&empty).unwrap()),
+			Some(Event::MemberSearch { result: Ok(rows), .. }) if rows.is_empty()
+		));
+	}
+	#[test]
+	fn rich_chunk_exceeding_byte_budget_retains_bounded_prefix_instead_of_empty_failure() {
+		let mut search = Search::default();
+		let now = search.next_send;
+		search.update(&[Some(request(1, 1)), None]);
+		search.tick_at(now, &|_| Ok(())).unwrap().unwrap();
+		let roles: Vec<String> = (1000..1240).map(|id| id.to_string()).collect();
+		let members: Vec<_> = (1..=LIMIT)
+			.map(|i| {
+				serde_json::json!({
+					"user": {
+						"id": (10_000 + i).to_string(),
+						"username": format!("member_{i}"),
+						"global_name": format!("Display Member {i}")
+					},
+					"nick": format!("Longer Guild Nickname {i}"),
+					"roles": roles,
+				})
+			})
+			.collect();
+		let wire = serde_json::json!({
+			"guild_id": "1",
+			"nonce": "1",
+			"chunk_index": 0,
+			"chunk_count": 1,
+			"members": members
+		});
+		let event = search.chunk(&serde_json::to_vec(&wire).unwrap()).unwrap();
+		match event {
+			Event::MemberSearch {
+				result: Ok(rows), ..
+			} => {
+				assert!(!rows.is_empty());
+				assert!(rows.len() < LIMIT);
+				assert!(rows.iter().map(model::Member::bytes).sum::<usize>() <= MAX_BYTES);
+			}
+			_ => panic!("rich member chunk must retain bounded prefix"),
+		}
 	}
 }

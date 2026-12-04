@@ -181,8 +181,18 @@ fn protect_url_markup(input: &str) -> Option<std::borrow::Cow<'_, str>> {
 
 fn bare_url(word: &str) -> Option<&str> {
 	let mut target = word.trim_end_matches(['.', ',', ';', '!', '?', ']', '}']);
-	while target.ends_with(')') && target.matches(')').count() > target.matches('(').count() {
+	let mut open = 0usize;
+	let mut close = 0usize;
+	for &byte in target.as_bytes() {
+		if byte == b'(' {
+			open += 1;
+		} else if byte == b')' {
+			close += 1;
+		}
+	}
+	while target.ends_with(')') && close > open {
 		target = &target[..target.len() - 1];
+		close -= 1;
 	}
 	(target
 		.get(..8)
@@ -6856,5 +6866,23 @@ mod tests {
 		}
 		assert_eq!(cache.entries.len(), 500);
 		assert!(cache.bytes <= 1024 * 1024);
+	}
+
+	#[test]
+	fn bare_url_strips_large_trailing_parenthesis_runs_in_linear_time() {
+		let input = format!("https://a.b/{}", ")".repeat(8170));
+		let started = std::time::Instant::now();
+		assert_eq!(bare_url(&input), Some("https://a.b/"));
+		let parsed = Formatted::parse(&input);
+		assert!(
+			started.elapsed() < std::time::Duration::from_millis(200),
+			"8 KiB trailing parenthesis URL took {:?}",
+			started.elapsed()
+		);
+		assert_eq!(parsed.links, ["https://a.b/"]);
+		assert_eq!(
+			bare_url("https://example.com/a_(b_(c)))))."),
+			Some("https://example.com/a_(b_(c))")
+		);
 	}
 }

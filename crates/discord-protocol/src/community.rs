@@ -25,15 +25,18 @@ struct RecurrenceDto {
 	end: Option<String>,
 	frequency: u8,
 	interval: u8,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "crate::lossy::opt_bounded_vec::<_, _, 7>")]
 	by_weekday: Option<Vec<u8>>,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "crate::lossy::opt_bounded_vec::<_, _, 1>")]
 	by_n_weekday: Option<Vec<NWeekday>>,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "crate::lossy::opt_bounded_vec::<_, _, 1>")]
 	by_month: Option<Vec<u8>>,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "crate::lossy::opt_bounded_vec::<_, _, 1>")]
 	by_month_day: Option<Vec<u8>>,
-	#[serde(default)]
+	#[serde(
+		default,
+		deserialize_with = "crate::lossy::opt_bounded_vec::<_, _, 366>"
+	)]
 	by_year_day: Option<Vec<u16>>,
 	#[serde(default)]
 	count: Option<u32>,
@@ -63,7 +66,10 @@ struct Metadata {
 }
 #[derive(Deserialize)]
 struct EventDto {
-	#[serde(default)]
+	#[serde(
+		default,
+		deserialize_with = "crate::lossy::bounded_vec::<_, _, MAX_EXCEPTIONS>"
+	)]
 	guild_scheduled_event_exceptions: Vec<ExceptionDto>,
 	id: Id,
 	guild_id: Id,
@@ -139,10 +145,9 @@ pub fn events(bytes: &[u8], guild: Id) -> Result<EventPage, &'static str> {
 	if bytes.len() > MAX_WIRE {
 		return Err("events response exceeds limit");
 	}
-	let wire = crate::decode::<Vec<EventDto>>(bytes).map_err(|_| "invalid events response")?;
-	if wire.len() > MAX_EVENTS {
-		return Err("too many scheduled events");
-	}
+	let wire = crate::decode::<crate::permissions::List<EventDto, MAX_EVENTS>>(bytes)
+		.map_err(|_| "invalid events response")?
+		.0;
 	let events = wire
 		.into_iter()
 		.map(|e| e.model(guild))
@@ -211,11 +216,12 @@ pub fn subscriptions(bytes: &[u8], user: Id) -> Result<Vec<Subscription>, &'stat
 		return Err("subscriptions exceed wire budget");
 	}
 	let values =
-		crate::decode::<Vec<SubscriptionDto>>(bytes).map_err(|_| "invalid subscriptions")?;
-	if values.len() > MAX_EVENTS * 4
-		|| values
-			.iter()
-			.any(|s| s.user_id != user || s.guild_scheduled_event_id.0 == 0 || s.response > 1)
+		crate::decode::<crate::permissions::List<SubscriptionDto, { MAX_EVENTS * 4 }>>(bytes)
+			.map_err(|_| "invalid subscriptions")?
+			.0;
+	if values
+		.iter()
+		.any(|s| s.user_id != user || s.guild_scheduled_event_id.0 == 0 || s.response > 1)
 	{
 		return Err("subscriptions exceed scope or budget");
 	}

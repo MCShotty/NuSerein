@@ -85,6 +85,9 @@ impl DiscordApi {
 				request: request.request,
 				result: self.report(&request).await,
 			}),
+			Command::FirstDirectMessage { channel, request } => {
+				self.first_direct_message(channel, request).await
+			}
 			Command::CancelAutocomplete => Event::Autocomplete(
 				client_core::application_commands::CompletionEvent::Submitted {
 					nonce: String::new(),
@@ -449,10 +452,76 @@ impl DiscordApi {
 					result,
 				})
 			}
+			Command::SetVoiceStatus {
+				channel,
+				status,
+				request,
+			} => {
+				// Unofficial normal-account voice channel status route; live acceptance unverified.
+				let result = if channel == Id(0)
+					|| status.chars().count() > 500
+					|| status.chars().any(char::is_control)
+				{
+					Err(Failure::Protocol)
+				} else {
+					self.request(
+						Method::PUT,
+						&format!("/channels/{channel}/voice-status"),
+						Some(serde_json::json!({ "status": status })),
+					)
+					.await
+					.map(|_| ())
+				};
+				Event::VoiceStatusSet {
+					channel,
+					status,
+					request,
+					result,
+				}
+			}
 			Command::Polls(command) => {
 				use client_core::polls::{Action, Event as E};
 				let channel = command.channel;
 				let message = command.message;
+				if let Action::Voters { answer } = command.action {
+					let result = async {
+						let id = message.filter(|id| *id != Id(0)).ok_or(Failure::Protocol)?;
+						if channel == Id(0) || answer == 0 {
+							return Err(Failure::Protocol);
+						}
+						// Documented Get Answer Voters route, bounded to 100 users.
+						let bytes = self
+							.request(
+								Method::GET,
+								&format!(
+									"/channels/{channel}/polls/{id}/answers/{answer}?limit={}",
+									client_core::polls::MAX_VOTERS
+								),
+								None,
+							)
+							.await?;
+						#[derive(serde::Deserialize)]
+						struct VotersDto {
+							#[serde(default)]
+							users: Vec<discord_protocol::UserDto>,
+						}
+						let dto = decode::<VotersDto>(&bytes).map_err(|_| Failure::Protocol)?;
+						Ok(dto
+							.users
+							.into_iter()
+							.take(client_core::polls::MAX_VOTERS)
+							.map(discord_protocol::UserDto::into_model)
+							.collect())
+					}
+					.await;
+					return Event::Polls(E::Voters {
+						channel,
+						message: message.unwrap_or(Id(0)),
+						answer,
+						request: command.request,
+						result,
+					});
+				}
 				let result = async {
 					if channel == Id(0) {
 						return Err(Failure::Protocol);
@@ -522,7 +591,7 @@ impl DiscordApi {
 									.await?;
 								}
 								Action::Read => {}
-								Action::Create(_) => unreachable!(),
+								Action::Create(_) | Action::Voters { .. } => unreachable!(),
 							}
 							let bytes = self
 								.request(
@@ -811,43 +880,29 @@ impl DiscordApi {
 				Box::pin(SPECULATIVE.scope((), self.execute(*command))).await
 			}
 			Command::Soundboard(command) => {
-				use client_core::soundboard::{Event as E, MAX_WIRE_BYTES, Request as R};
+				use client_core::soundboard::{Event as E, Request as R};
 				Event::Soundboard(match command {
+					R::Settings(work) => E::Settings {
+						work,
+						result: self.soundboard_settings(work).await,
+					},
 					R::Default { request } => E::Default {
 						request,
-						result: self
-							.request_limited(
-								Method::GET,
-								"/soundboard-default-sounds",
-								None,
-								MAX_WIRE_BYTES,
-							)
-							.await
-							.and_then(|bytes| {
-								discord_protocol::soundboard::default_sounds(&bytes)
-									.map_err(|_| Failure::Protocol)
-							}),
+						result: self.soundboard_catalog(None).await,
 					},
-					R::Guild { guild, request } => E::Guild {
+					R::Guild { guild, request } | R::ExternalGuild { guild, request } => E::Guild {
 						request,
 						guild,
-						result: if guild.0 == 0 {
-							Err(Failure::Protocol)
-						} else {
-							self.request_limited(
-								Method::GET,
-								&format!("/guilds/{guild}/soundboard-sounds"),
-								None,
-								MAX_WIRE_BYTES,
-							)
-							.await
-							.and_then(|bytes| {
-								discord_protocol::soundboard::guild_sounds(&bytes, guild)
-									.map_err(|_| Failure::Protocol)
-							})
-						},
+						result: self.soundboard_catalog(Some(guild)).await,
 					},
 					R::Send {
+						request,
+						channel,
+						sound,
+						source_guild,
+						..
+					}
+					| R::SendEntrance {
 						request,
 						channel,
 						sound,
@@ -890,6 +945,42 @@ impl DiscordApi {
 									Err(Failure::Ambiguous)
 								}
 							})
+						},
+					},
+					// Unofficial normal-account voice reaction route; documented payload shape.
+					R::SendEmojiEffect {
+						request,
+						channel,
+						emoji_id,
+						emoji_name,
+						animation_type,
+						animation_id,
+						..
+					} => E::EmojiSent {
+						request,
+						channel,
+						result: if channel.0 == 0
+							|| emoji_name.is_empty()
+							|| emoji_name.len() > 64
+							|| emoji_name.chars().any(char::is_control)
+							|| emoji_id.is_some_and(|id| id.0 == 0)
+						{
+							Err(Failure::Protocol)
+						} else {
+							let body = serde_json::json!({
+								"emoji_id": emoji_id,
+								"emoji_name": emoji_name,
+								"animation_type": animation_type,
+								"animation_id": animation_id,
+							});
+							self.request_limited(
+								Method::POST,
+								&format!("/channels/{channel}/voice-channel-effects"),
+								Some(body),
+								4096,
+							)
+							.await
+							.map(|_| ())
 						},
 					},
 				})

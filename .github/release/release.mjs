@@ -15,10 +15,10 @@ assert(['nightly', 'production'].includes(channel), 'Choose nightly or productio
 const planPath = 'target/release-plan.json';
 const plan = mode === 'publish' ? JSON.parse(readFileSync(planPath, 'utf8')) : null;
 if (plan) assert.equal(channel, plan.channel, 'Release channel changed');
-const tapRepo = 'ViceVerse-cz/homebrew-serein';
+const tapRepo = process.env.HOMEBREW_TAP_REPO || 'MCShotty/homebrew-serein';
+assert.match(tapRepo, /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/, 'Invalid HOMEBREW_TAP_REPO');
 const caskPath = 'Casks/serein.rb';
-const tapToken = process.env.HOMEBREW_TAP_TOKEN;
-if (plan) assert(tapToken, 'HOMEBREW_TAP_TOKEN is required to publish the Homebrew cask');
+const tapToken = process.env.HOMEBREW_TAP_TOKEN?.trim() || '';
 
 function checkTapAccess() {
   const push = execFileSync('gh', ['api', `repos/${tapRepo}`, '--jq', '.permissions.push'], {
@@ -37,11 +37,12 @@ function releaseExists() {
   }
 }
 const resumed = plan !== null && releaseExists();
-if (plan && !resumed) checkTapAccess();
+if (plan && !resumed && Boolean(tapToken)) checkTapAccess();
 
 // The cask lives in its own tap repository so users do not clone this one. The tap file is the
 // single source of truth; releases only rewrite its version and checksum.
 function publishCask() {
+  if (!tapToken) return;
   const asset = `release-assets/serein-${plan.gitTag}-macOS-ARM64.zip`;
   const checksum = createHash('sha256').update(readFileSync(asset)).digest('hex');
   const gh = args => execFileSync('gh', args, {
@@ -79,7 +80,7 @@ if (plan && channel === 'production') {
       successComment: false,
       failComment: false,
       releasedLabels: false,
-      releaseNameTemplate: 'Serein <%= nextRelease.version %>',
+      releaseNameTemplate: 'NuSerein <%= nextRelease.version %>',
     }],
   );
 }
@@ -121,12 +122,12 @@ if (mode === 'plan') {
       const assets = readdirSync('release-assets')
         .map(name => `release-assets/${name}`);
       execFileSync('gh', ['release', 'create', plan.gitTag, ...assets,
-        '--target', plan.gitHead, '--title', `Serein ${plan.version}`,
+        '--target', plan.gitHead, '--title', `NuSerein ${plan.version}`,
         '--notes-file', 'target/release-notes.md', '--prerelease', '--latest=false', '--draft'],
       { stdio: 'inherit' });
     }
     execFileSync('gh', ['release', 'edit', plan.gitTag, '--draft=false', '--prerelease', '--latest=false'],
     { stdio: 'inherit' });
   }
-  publishCask();
+  if (Boolean(tapToken)) publishCask();
 }

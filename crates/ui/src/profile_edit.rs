@@ -132,7 +132,11 @@ impl Editor {
 		self.choosing = false;
 		match result {
 			Ok(Some((uri, image))) => {
-				if !model::valid_avatar_uri(&uri) || image.size[0] > 512 || image.size[1] > 512 {
+				if !model::valid_avatar_uri(&uri)
+					|| image.size[0] > 512
+					|| image.size[1] > 512
+					|| image.size.contains(&0)
+				{
 					return Err("That picture is too large; choose a simpler image");
 				}
 				let Some(draft) = self.draft.as_mut() else {
@@ -369,15 +373,23 @@ impl Editor {
 							.color(colors.muted),
 						);
 					} else if self.saved {
-						ui.label(
-							egui::RichText::new(crate::i18n::translate_if_key(if state.demo {
-								"profile-edit-show-saved-in-preview"
-							} else {
-								"profile-edit-show-profile-saved"
-							}))
-							.size(13.0)
-							.color(colors.positive),
-						);
+						ui.horizontal_wrapped(|ui| {
+							crate::icons::inline(
+								ui,
+								crate::icons::Icon::Check,
+								14.0,
+								colors.text_strong,
+							);
+							ui.label(
+								egui::RichText::new(crate::i18n::translate_if_key(if state.demo {
+									"profile-edit-show-saved-in-preview"
+								} else {
+									"profile-edit-show-profile-saved"
+								}))
+								.size(13.0)
+								.color(colors.text_strong),
+							);
+						});
 					} else if changed {
 						ui.label(
 							egui::RichText::new(crate::i18n::translate(

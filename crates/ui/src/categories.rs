@@ -23,13 +23,10 @@ fn sidebar_rank(channel: &Channel) -> (bool, i32, Id) {
 enum Slot {
 	Tree,
 	Roster(Shortcut),
-	/// A pending message request in the home list's collapsible requests section.
-	Request,
 }
 
 enum Row<'a> {
 	Heading(Heading),
-	Requests(usize, bool),
 	Category(&'a Channel, usize),
 	Channel(&'a Channel, Slot, bool),
 	Participant(&'a client_core::voice::RosterEntry),
@@ -38,13 +35,12 @@ enum Row<'a> {
 #[derive(Clone, Copy)]
 enum CachedRow {
 	Heading(Heading),
-	Requests(usize, bool),
 	Category(usize, usize),
 	Channel(usize, Slot, bool),
 	Participant(usize),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CacheKey {
 	generation: u64,
 	revision: u64,
@@ -54,7 +50,8 @@ struct CacheKey {
 	show_hidden: bool,
 	hide_muted: bool,
 	relationships: u64,
-	requests_collapsed: bool,
+	channels_len: usize,
+	voice_roster_len: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -353,23 +350,7 @@ fn rows<'a>(
 			.sum::<usize>()
 	};
 	let mut rows = Vec::new();
-	if guild.is_none() {
-		let mut requests: Vec<_> = channels
-			.iter()
-			.filter(|c| c.guild.is_none() && state.message_request(c.id))
-			.collect();
-		if !requests.is_empty() {
-			requests.sort_unstable_by_key(|c| std::cmp::Reverse((state.channel_activity(c), c.id)));
-			rows.push(Row::Requests(requests.len(), requests_collapsed));
-			if !requests_collapsed {
-				rows.extend(
-					requests
-						.into_iter()
-						.map(|c| Row::Channel(c, Slot::Request, false)),
-				);
-			}
-		}
-	}
+	let _ = requests_collapsed;
 	for section in roster.sections() {
 		rows.push(Row::Heading(section.heading));
 		for channel in &section.channels {
@@ -510,8 +491,7 @@ fn eyebrow_row(ui: &mut egui::Ui, label: &str, row_height: f32) -> egui::Rect {
 fn shelf_row(rows: &[CachedRow], index: usize) -> bool {
 	match rows.get(index).copied() {
 		Some(CachedRow::Heading(heading)) => heading.shelf(),
-		Some(CachedRow::Requests(..)) => true,
-		Some(CachedRow::Channel(_, Slot::Roster(_) | Slot::Request, _)) => true,
+		Some(CachedRow::Channel(_, Slot::Roster(_), _)) => true,
 		Some(CachedRow::Participant(_)) => rows[..index]
 			.iter()
 			.rev()
@@ -581,7 +561,8 @@ impl MessagingUi {
 			show_hidden: self.show_hidden_channels,
 			hide_muted,
 			relationships: state.relationship_view(),
-			requests_collapsed: self.message_requests_collapsed,
+			channels_len: state.channels.len(),
+			voice_roster_len: state.voice.roster.len(),
 		};
 		if self.channel_cache.key != Some(key) {
 			self.channel_cache.mute_expiry = state.next_mute_deadline();
@@ -624,7 +605,7 @@ impl MessagingUi {
 				&roster,
 				&collapsed,
 				self.show_hidden_channels,
-				self.message_requests_collapsed,
+				false,
 			);
 			if hide_muted {
 				channel_rows.retain(|row| {
@@ -673,21 +654,16 @@ impl MessagingUi {
 				.collect();
 			self.channel_cache.rows = rows
 				.into_iter()
-				.map(|row| match row {
-					Row::Heading(heading) => CachedRow::Heading(heading),
-					Row::Requests(count, collapsed) => CachedRow::Requests(count, collapsed),
-					Row::Category(c, n) => CachedRow::Category(
-						state.channel_index(c.id).expect("current channel row"),
-						n,
-					),
-					Row::Channel(c, slot, nested) => CachedRow::Channel(
-						state.channel_index(c.id).expect("current channel row"),
-						slot,
-						nested,
-					),
-					Row::Participant(p) => {
-						CachedRow::Participant(participants[&(p.channel, p.participant.user)])
+				.filter_map(|row| match row {
+					Row::Heading(heading) => Some(CachedRow::Heading(heading)),
+					Row::Category(c, n) => Some(CachedRow::Category(state.channel_index(c.id)?, n)),
+					Row::Channel(c, slot, nested) => {
+						Some(CachedRow::Channel(state.channel_index(c.id)?, slot, nested))
 					}
+					Row::Participant(p) => participants
+						.get(&(p.channel, p.participant.user))
+						.copied()
+						.map(CachedRow::Participant),
 				})
 				.collect();
 			self.channel_cache.key = Some(key);
@@ -734,34 +710,10 @@ impl MessagingUi {
 							);
 							paint_shelf_rule(ui, rect, &self.channel_cache.rows, index);
 						}
-						CachedRow::Requests(count, collapsed) => {
-							let response = category_header(
-								ui,
-								"message-requests",
-								&crate::i18n::translate(Heading::MessageRequests.key()),
-								count,
-								collapsed,
-								row_height,
-								false,
-							);
-							// The count stays visible while folded, so a hidden list still reports.
-							crate::notifications::badge(
-								ui,
-								egui::pos2(
-									response.rect.right() - 16.0,
-									response.rect.bottom() - 13.0,
-								),
-								u32::try_from(count).unwrap_or(u32::MAX),
-								colors.sidebar,
-							);
-							if response.clicked() {
-								self.message_requests_collapsed = !collapsed;
-								self.channel_cache.key = None;
-							}
-							paint_shelf_rule(ui, response.rect, &self.channel_cache.rows, index);
-						}
 						CachedRow::Participant(entry) => {
-							let entry = &state.voice.roster[entry];
+							let Some(entry) = state.voice.roster.get(entry) else {
+								continue;
+							};
 							let response = ui.horizontal(|ui| {
 								ui.add_space(28.0);
 								if self.voice_participant(ui, state, entry) {
@@ -776,7 +728,9 @@ impl MessagingUi {
 							);
 						}
 						CachedRow::Category(category, count) => {
-							let category = &state.channels[category];
+							let Some(category) = state.channels.get(category) else {
+								continue;
+							};
 							let draggable = !state.channel_action_pending()
 								&& state.can_manage_channel(category.id);
 							let collapsed = state
@@ -805,8 +759,9 @@ impl MessagingUi {
 								});
 							}
 							if response.clicked()
+								&& let Some(guild) = category.guild
 								&& let Some(action) = state.personal_collapse_change(
-									category.guild.unwrap(),
+									guild,
 									&[category.id],
 									!collapsed,
 								) {
@@ -820,15 +775,20 @@ impl MessagingUi {
 							);
 						}
 						CachedRow::Channel(channel, slot, nested) => {
-							let channel = &state.channels[channel];
+							let Some(channel) = state.channels.get(channel) else {
+								continue;
+							};
 							let draggable = slot == Slot::Tree
 								&& !nested && !state.channel_action_pending()
 								&& state.can_manage_channel(channel.id);
 							let active = state.browse_channels.is_none()
 								&& state.selected == Some(channel.id);
 							if matches!(channel.kind, 2 | 13) {
+								let mut voice_clip = ui.clip_rect();
+								voice_clip.min.x = (voice_clip.min.x - 8.0).max(0.0);
 								let response = ui
 									.push_id(slot, |ui| {
+										ui.set_clip_rect(voice_clip);
 										self.voice_channel_button(
 											ui, state, channel, active, draggable,
 										)
@@ -940,6 +900,7 @@ impl MessagingUi {
 								})
 								.inner;
 							let row = rect.shrink2(egui::vec2(0.0, 1.0));
+							let settings_row = row;
 							if draggable && response.drag_started_by(egui::PointerButton::Primary) {
 								response.dnd_set_drag_payload(ChannelDrag(channel.id));
 							}
@@ -953,7 +914,12 @@ impl MessagingUi {
 							}
 							let hovered = enabled && (response.hovered() || response.has_focus());
 							if active {
-								design::selection_surface(ui, row);
+								design::gliding_selection(
+									ui,
+									egui::Id::unique(("sidebar-selection", self.guild)),
+									egui::Id::unique(("channel", channel.id)),
+									row,
+								);
 							} else if hovered {
 								ui.painter().rect_filled(
 									row,
@@ -975,15 +941,25 @@ impl MessagingUi {
 								);
 							}
 							if unread && !active && !access.muted() {
-								ui.painter().rect_filled(
-									egui::Rect::from_center_size(
-										egui::pos2(row.left() - 6.0, row.center().y),
-										egui::vec2(4.0, 8.0),
-									),
+								let pill = egui::Rect::from_center_size(
+									egui::pos2(row.left() - 6.0, row.center().y),
+									egui::vec2(4.0, 8.0),
+								);
+								let mut pill_clip = ui.clip_rect();
+								pill_clip.min.x = (pill_clip.min.x - 8.0).max(0.0);
+								ui.painter().with_clip_rect(pill_clip).rect_filled(
+									pill,
 									2,
 									colors.text_strong,
 								);
 							}
+							// Unread badges and access marks must not share the gear's hit box.
+							let mut row = row;
+							row.max.x -= crate::channel_menu::ChannelMenu::settings_lane(
+								state,
+								channel.id,
+								row.width(),
+							);
 							let name_color = channel_marks::tint(
 								&colors,
 								access,
@@ -1017,13 +993,9 @@ impl MessagingUi {
 								.map_or(if count > 0 { 34.0 } else { 0.0 }, |label| {
 									label.size().x + 12.0
 								});
-							let request = slot == Slot::Request;
 							let trailing = badge_width
-								+ if external.is_some() || request {
-									30.0
-								} else {
-									0.0
-								} + channel_marks::trailing(access);
+								+ if external.is_some() { 30.0 } else { 0.0 }
+								+ channel_marks::trailing(access);
 							let content = egui::Rect::from_min_max(
 								egui::pos2(
 									row.left() + 8.0 + if nested { 14.0 } else { 0.0 },
@@ -1149,7 +1121,7 @@ impl MessagingUi {
 								(dm_list && channel.kind == 3).then(|| {
 									format!(
 										"{} {}",
-										channel.recipients.len().max(1),
+										channel.recipients.len() + 1,
 										language.text("members-count")
 									)
 								})
@@ -1259,30 +1231,6 @@ impl MessagingUi {
 									self.timeline.browser_opening = Some(url.clone());
 								}
 							}
-							if request {
-								let mut ignore = ui.new_child(
-									egui::UiBuilder::new()
-										.max_rect(egui::Rect::from_center_size(
-											row.right_center() - egui::vec2(18.0 + lane, 0.0),
-											egui::Vec2::splat(28.0),
-										))
-										.layout(egui::Layout::left_to_right(egui::Align::Center)),
-								);
-								if crate::icons::button(
-									&mut ignore,
-									crate::icons::Icon::Close,
-									28.0,
-									&language.text("message-request-ignore-tooltip"),
-								)
-								.clicked()
-								{
-									self.user_action =
-										Some(crate::user_menu::Action::MessageRequest {
-											channel: channel.id,
-											accept: false,
-										});
-								}
-							}
 							if let Some(label) = new_label {
 								let pos = row.right_center()
 									- egui::vec2(8.0 + lane + label.size().x, label.size().y * 0.5);
@@ -1294,11 +1242,7 @@ impl MessagingUi {
 									row.right_center()
 										- egui::vec2(
 											20.0 + lane
-												+ if external.is_some() || request {
-													30.0
-												} else {
-													0.0
-												},
+												+ if external.is_some() { 30.0 } else { 0.0 },
 											0.0,
 										),
 									count,
@@ -1377,6 +1321,13 @@ impl MessagingUi {
 								self.group_menu.context(&response, state, channel, view);
 							}
 							if channel.guild.is_some() {
+								self.channel_menu.row_settings(
+									ui,
+									state,
+									channel,
+									settings_row,
+									response.id,
+								);
 								self.channel_menu.context(&response, state, channel, view);
 							}
 							if enabled {
@@ -1832,8 +1783,14 @@ mod tests {
 				.find(|(s, _)| s == "Find conversation")
 				.unwrap()
 				.1;
-			// Friends is the icon-only button pinned to the right of the search row.
-			let friends = egui::pos2(width - 8.0 - 15.0, find.center().y);
+			// Friends sits as a pinned navigation row directly below the search bar.
+			let friends = before
+				.iter()
+				.find(|(s, _)| s == "Friends")
+				.expect("Friends navigation row visible")
+				.1
+				.center();
+			assert!(friends.y > find.bottom());
 			for pressed in [true, false] {
 				render(
 					&mut view,
@@ -2610,7 +2567,7 @@ mod tests {
 				.map(|r| match r {
 					Row::Channel(c, ..) | Row::Category(c, _) => c.id.0,
 					Row::Participant(entry) => entry.participant.user.0,
-					Row::Heading(..) | Row::Requests(..) => 0,
+					Row::Heading(..) => 0,
 				})
 				.collect::<Vec<_>>()
 		};
@@ -2826,24 +2783,35 @@ mod tests {
 		assert!(state.select(Id(7)).is_none());
 		let ctx = egui::Context::default();
 		let mut picked = None;
-		// The forum row itself is a destination; the second Tab reaches the loaded post.
-		for key in [egui::Key::Tab, egui::Key::Tab, egui::Key::Enter] {
-			ctx.run_ui(
-				egui::RawInput {
-					events: vec![egui::Event::Key {
-						key,
-						physical_key: None,
-						pressed: true,
-						repeat: false,
-						modifiers: egui::Modifiers::NONE,
-					}],
-					..Default::default()
-				},
-				|ui| {
-					picked = view.channel_list(ui, &mut state).or(picked);
-				},
-			)
-			.drop_without_applying_deltas();
+		// Establish the focus order before keyboard input, including the reserved gear lane.
+		ctx.run_ui(egui::RawInput::default(), |ui| {
+			assert!(view.channel_list(ui, &mut state).is_none());
+		})
+		.drop_without_applying_deltas();
+		for key in [
+			egui::Key::Tab,
+			egui::Key::Tab,
+			egui::Key::Tab,
+			egui::Key::Enter,
+		] {
+			for pressed in [true, false] {
+				ctx.run_ui(
+					egui::RawInput {
+						events: vec![egui::Event::Key {
+							key,
+							physical_key: None,
+							pressed,
+							repeat: false,
+							modifiers: egui::Modifiers::NONE,
+						}],
+						..Default::default()
+					},
+					|ui| {
+						picked = view.channel_list(ui, &mut state).or(picked);
+					},
+				)
+				.drop_without_applying_deltas();
+			}
 		}
 		assert_eq!(picked, Some(Id(8)));
 		assert!(view.archive_parent.is_none());
@@ -2980,7 +2948,15 @@ mod tests {
 						&& near(*rect) && rect.width() <= 6.0
 						&& rect.height() <= 12.0
 				});
-				let label = labels.iter().find(|label| label.contains(name)).cloned();
+				// Match the row's accessible name and notification suffix, not the settings gear.
+				let label = labels
+					.iter()
+					.find(|label| {
+						label
+							.strip_prefix(name)
+							.is_some_and(|suffix| suffix.contains("; "))
+					})
+					.unwrap_or_else(|| panic!("missing accessible channel row for {name}"));
 				format!(
 					"name={name} painted={} strong={} accent={} badge={badge} pill={pill} label={label:?}",
 					name_row.is_some(),
@@ -3236,5 +3212,235 @@ mod tests {
 				.all(|row| !matches!(row,Row::Channel(channel,..) if !state.can_view(channel.id))),
 			"unsynced is never permission access"
 		);
+	}
+
+	#[test]
+	fn stale_cached_channel_and_roster_indices_never_panic() {
+		let mut state = test_support::demo_state();
+		state.voice.roster.push(client_core::voice::RosterEntry {
+			guild: Id(10),
+			channel: Id(25),
+			member: None,
+			participant: client_core::voice::Participant {
+				user: Id(999),
+				muted: false,
+				deafened: false,
+				server_muted: false,
+				server_deafened: false,
+				stage: Default::default(),
+				video: false,
+				streaming: false,
+			},
+		});
+		let mut view = MessagingUi {
+			guild: Some(Id(10)),
+			..Default::default()
+		};
+		let ctx = egui::Context::default();
+		design::apply(&ctx);
+		let run = |view: &mut MessagingUi, state: &mut State, events: Vec<egui::Event>| {
+			ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(260.0, 400.0),
+					)),
+					events,
+					..Default::default()
+				},
+				|ui| {
+					let _ = view.channel_list(ui, state);
+				},
+			)
+			.drop_without_applying_deltas();
+		};
+		run(&mut view, &mut state, vec![]);
+		let initial_key = view.channel_cache.key;
+		// Direct slice length mutations without bumping revision must still invalidate CacheKey.
+		state.voice.roster.clear();
+		run(&mut view, &mut state, vec![]);
+		assert_ne!(view.channel_cache.key, initial_key);
+		let roster_cleared_key = view.channel_cache.key;
+		state.channels.pop();
+		run(&mut view, &mut state, vec![]);
+		assert_ne!(view.channel_cache.key, roster_cleared_key);
+
+		// Force stale out-of-bounds indices and a guildless category into a matching cache key.
+		let mut orphan_category = channel(999_001, 4, 0, None);
+		orphan_category.guild = None;
+		state.channels.push(orphan_category);
+		let orphan_idx = state.channels.len() - 1;
+		run(&mut view, &mut state, vec![]);
+		view.channel_cache.rows = vec![
+			CachedRow::Participant(999),
+			CachedRow::Category(999, 2),
+			CachedRow::Channel(999, Slot::Tree, false),
+			CachedRow::Category(orphan_idx, 0),
+		];
+		for key in [egui::Key::Tab, egui::Key::Enter] {
+			run(
+				&mut view,
+				&mut state,
+				vec![egui::Event::Key {
+					key,
+					physical_key: None,
+					pressed: true,
+					repeat: false,
+					modifiers: egui::Modifiers::NONE,
+				}],
+			);
+		}
+		assert!(view.channel_move.is_none());
+	}
+
+	#[test]
+	fn sidebar_unread_channel_pill_stays_visible_in_gutter_and_clips_vertically() {
+		let mut state = test_support::demo_state();
+		state.gateway_connected = true;
+		for id in [Id(20), Id(25)] {
+			state
+				.channels
+				.iter_mut()
+				.find(|channel| channel.id == id)
+				.unwrap()
+				.last_message = Some(Id(800));
+		}
+		for extra in 0..24 {
+			let mut ch = channel(5_000 + extra, 0, 50 + extra as i32, Some(Id(24)));
+			ch.guild = Some(Id(10));
+			state.channels.push(ch);
+		}
+		state.invalidate_navigation();
+		state
+			.permissions
+			.replace(test_support::permission_snapshot(&state))
+			.unwrap();
+		state.apply(client_core::Envelope {
+			generation: state.generation,
+			event: client_core::Event::ReadState(client_core::read_state::Event::Snapshot {
+				partial: false,
+				entries: Some(vec![(Id(20), Some(Id(100)), 0), (Id(25), Some(Id(100)), 0)]),
+				version: Some(2),
+			}),
+		});
+		state.select(Id(21));
+		state.voice.active = Some(client_core::voice::Call {
+			channel: Id(25),
+			stage_revision: 0,
+			media_mode: client_core::voice::MediaMode::Dave,
+			stage_consent: false,
+			stage: client_core::voice::StageParticipation::Unknown,
+			guild: Some(Id(10)),
+			connected_at: None,
+			channel_started_at: None,
+			server_muted: false,
+			server_deafened: false,
+			initial_request: 1,
+			request: 1,
+			phase: client_core::voice::Phase::Connected,
+			muted: false,
+			deafened: false,
+			participants: vec![],
+			camera: false,
+			watching: None,
+			error: None,
+			reconnecting: None,
+		});
+		let mut view = MessagingUi {
+			guild: Some(Id(10)),
+			..Default::default()
+		};
+		let ctx = egui::Context::default();
+		design::apply(&ctx);
+		let colors = design::palette_for(&ctx);
+		let collect_pills =
+			|shapes: &[egui::epaint::ClippedShape]| -> Vec<(egui::Rect, egui::Rect)> {
+				fn walk_pills(
+					clip: egui::Rect,
+					shape: &egui::Shape,
+					strong: egui::Color32,
+					out: &mut Vec<(egui::Rect, egui::Rect)>,
+				) {
+					match shape {
+						egui::Shape::Rect(rect)
+							if rect.fill == strong
+								&& (rect.rect.width() - 4.0).abs() < 0.5
+								&& (rect.rect.height() - 8.0).abs() < 0.5 =>
+						{
+							out.push((clip, rect.rect));
+						}
+						egui::Shape::Vec(children) => {
+							for child in children {
+								walk_pills(clip, child, strong, out);
+							}
+						}
+						_ => {}
+					}
+				}
+				let mut pills = Vec::new();
+				for clipped in shapes {
+					walk_pills(
+						clipped.clip_rect,
+						&clipped.shape,
+						colors.text_strong,
+						&mut pills,
+					);
+				}
+				pills
+			};
+
+		let output = ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					egui::vec2(260.0, 900.0),
+				)),
+				..Default::default()
+			},
+			|ui| view.sidebar(ui, &mut state, "Server", &mut Vec::new()),
+		);
+		let pills = collect_pills(&output.shapes);
+		output.drop_without_applying_deltas();
+		assert_eq!(
+			pills.len(),
+			2,
+			"expected unread pills for both unread text and connected voice channels: {pills:?}"
+		);
+		for (clip_rect, pill_bounds) in &pills {
+			let visible = clip_rect.intersect(*pill_bounds);
+			assert!(
+				visible.width() >= 4.0 && visible.height() >= 8.0,
+				"unread pill clipped horizontally or vertically: clip={clip_rect:?}, pill={pill_bounds:?}, visible={visible:?}"
+			);
+		}
+
+		// Scroll past the top rows in a short viewport and verify scrolled-out pills still clip vertically.
+		for scroll in [true, false] {
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(260.0, 320.0),
+					)),
+					focused: true,
+					events: vec![egui::Event::PointerMoved(egui::pos2(120.0, 270.0))],
+					..Default::default()
+				},
+				|ui| {
+					if scroll {
+						ui.input_mut(|input| input.smooth_scroll_delta.y = -500.0);
+					}
+					view.sidebar(ui, &mut state, "Server", &mut Vec::new());
+				},
+			);
+			let pills = collect_pills(&output.shapes);
+			output.drop_without_applying_deltas();
+			if !scroll {
+				assert!(
+					pills.is_empty(),
+					"scrolled-out top unread rows must not remain visible: {pills:?}"
+				);
+			}
+		}
 	}
 }

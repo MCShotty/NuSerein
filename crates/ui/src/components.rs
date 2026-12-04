@@ -69,6 +69,7 @@ impl Components {
 			self.files.push((custom_id.to_owned(), files));
 		}
 	}
+	#[allow(clippy::too_many_arguments)]
 	pub(crate) fn show(
 		&mut self,
 		ui: &mut egui::Ui,
@@ -77,6 +78,8 @@ impl Components {
 		avatars: &mut Avatars,
 		opening: &mut Option<String>,
 		media_ui: &mut MediaUi<'_>,
+		profile: &mut crate::profiles::ProfileSession,
+		selected_channel: &mut Option<Id>,
 	) -> Option<Action> {
 		if self.generation != state.generation || self.channel != state.selected {
 			self.generation = state.generation;
@@ -118,6 +121,8 @@ impl Components {
 					&mut action,
 					media_ui,
 					design::MessageCardSurface::Conversation,
+					profile,
+					selected_channel,
 				);
 			}
 		});
@@ -138,6 +143,8 @@ impl Components {
 		action: &mut Option<Action>,
 		media_ui: &mut MediaUi<'_>,
 		card_surface: design::MessageCardSurface,
+		profile: &mut crate::profiles::ProfileSession,
+		selected_channel: &mut Option<Id>,
 	) {
 		let colors = design::palette(ui);
 		// A container paints an opaque card even when its parent is translucent chat.
@@ -206,6 +213,8 @@ impl Components {
 										action,
 										media_ui,
 										card_surface,
+										profile,
+										selected_channel,
 									);
 								}
 							});
@@ -236,6 +245,8 @@ impl Components {
 											action,
 											media_ui,
 											card_surface,
+											profile,
+											selected_channel,
 										);
 										self.accessory = false;
 									});
@@ -258,6 +269,8 @@ impl Components {
 												action,
 												media_ui,
 												card_surface,
+												profile,
+												selected_channel,
 											);
 										}
 									},
@@ -277,6 +290,8 @@ impl Components {
 									action,
 									media_ui,
 									card_surface,
+									profile,
+									selected_channel,
 								);
 							}
 						}
@@ -295,6 +310,8 @@ impl Components {
 								action,
 								media_ui,
 								card_surface,
+								profile,
+								selected_channel,
 							);
 						}
 					});
@@ -303,31 +320,35 @@ impl Components {
 					if c.style == Some(6) {
 						return;
 					}
-					let label = component_label(c);
 					let linked = c.style == Some(5);
-					let text = egui::RichText::new(label);
-					let text = if matches!(c.style, Some(1 | 3 | 4)) {
-						text.color(colors.accent_text)
-					} else {
-						text
+					let enabled_button = !c.disabled && (linked || enabled);
+					let image = c.emoji.as_ref().and_then(|emoji| match emoji.id {
+						Some(id) => avatars.custom_image(ui.ctx(), id, 18.0, state.demo),
+						None => emoji
+							.name
+							.as_deref()
+							.and_then(|name| crate::emoji::image(ui.ctx(), name, 18.0)),
+					});
+					let label = component_label(c, image.is_some());
+					let text = match c.style {
+						Some(1) => egui::RichText::new(&label).color(colors.accent_text),
+						Some(3 | 4) => egui::RichText::new(&label).color(egui::Color32::WHITE),
+						_ => egui::RichText::new(&label),
 					};
-					let image = c
-						.emoji
-						.as_ref()
-						.and_then(|emoji| emoji.id)
-						.and_then(|id| avatars.custom_image(ui.ctx(), id, 18.0, state.demo));
-					let mut button = if let Some(image) = image {
-						egui::Button::image_and_text(image, text)
-							.image_tint_follows_text_color(false)
-					} else {
-						egui::Button::new(text)
+					let mut button = match (image, label.is_empty()) {
+						(Some(image), true) => {
+							egui::Button::image(image).image_tint_follows_text_color(false)
+						}
+						(Some(image), false) => egui::Button::image_and_text(image, text)
+							.image_tint_follows_text_color(false),
+						(None, _) => egui::Button::new(text),
 					}
 					.wrap_mode(if self.accessory {
 						egui::TextWrapMode::Truncate
 					} else {
 						egui::TextWrapMode::Extend
 					})
-					.min_size(egui::vec2(0.0, 32.0))
+					.min_size(egui::vec2(if label.is_empty() { 32.0 } else { 0.0 }, 32.0))
 					.corner_radius(6)
 					.stroke(egui::Stroke::new(1.0, colors.border));
 					if linked {
@@ -335,11 +356,21 @@ impl Components {
 					}
 					button = match c.style {
 						Some(1) => button.fill(colors.accent),
-						Some(3) => button.fill(colors.positive),
-						Some(4) => button.fill(colors.danger),
+						Some(3) => button.fill(colors.positive_fill()),
+						Some(4) => button.fill(colors.danger_fill()),
 						_ => button,
 					};
-					let response = ui.add_enabled(!c.disabled && (linked || enabled), button);
+					let response = ui.add_enabled(enabled_button, button);
+					if c.label.as_ref().is_none_or(|l| l.is_empty()) {
+						let accessible = component_accessible_label(c);
+						response.widget_info(|| {
+							egui::WidgetInfo::labeled(
+								egui::Role::Button,
+								enabled_button,
+								&accessible,
+							)
+						});
+					}
 					if linked {
 						crate::icons::paint(
 							ui.painter(),
@@ -422,10 +453,10 @@ impl Components {
 							opening,
 							&message.mentions,
 							Some(&source),
-							&mut crate::profiles::ProfileSession::default(),
+							profile,
 							(
 								&state.channels,
-								&mut None,
+								selected_channel,
 								&state.guilds,
 								crate::mentions::known_roles(state, message.channel),
 							),
@@ -526,13 +557,36 @@ impl Components {
 		});
 	}
 
-	pub(crate) fn dialogs(
+	#[allow(dead_code)]
+	pub fn dialogs(
 		&mut self,
 		ctx: &egui::Context,
 		state: &mut State,
 		commands: &mut Vec<Command>,
 		avatars: &mut Avatars,
 		opening: &mut Option<String>,
+	) {
+		self.dialogs_with_references(
+			ctx,
+			state,
+			commands,
+			avatars,
+			opening,
+			&mut crate::profiles::ProfileSession::default(),
+			&mut None,
+		);
+	}
+
+	#[allow(clippy::too_many_arguments)]
+	pub fn dialogs_with_references(
+		&mut self,
+		ctx: &egui::Context,
+		state: &mut State,
+		commands: &mut Vec<Command>,
+		avatars: &mut Avatars,
+		opening: &mut Option<String>,
+		profile: &mut crate::profiles::ProfileSession,
+		selected_channel: &mut Option<Id>,
 	) {
 		let Some(modal) = state.interactions.modal.as_ref() else {
 			if self.modal.take().is_some() {
@@ -597,6 +651,8 @@ impl Components {
 										&mut self.formatted,
 										&mut self.text_revealed,
 										&mut draft.inputs,
+										profile,
+										selected_channel,
 									);
 								});
 							}
@@ -629,19 +685,41 @@ impl Components {
 	}
 }
 
-fn component_label(c: &Component) -> String {
-	let emoji = c
-		.emoji
-		.as_ref()
-		.filter(|emoji| emoji.id.is_none())
-		.and_then(|emoji| emoji.name.as_deref())
-		.unwrap_or_default();
-	let label = c.label.as_deref().unwrap_or("Button");
-	if emoji.is_empty() {
+fn component_label(c: &Component, has_image: bool) -> String {
+	let emoji = if has_image {
+		""
+	} else {
+		c.emoji
+			.as_ref()
+			.filter(|emoji| emoji.id.is_none())
+			.and_then(|emoji| emoji.name.as_deref())
+			.unwrap_or_default()
+	};
+	let label = c.label.as_deref().unwrap_or_default();
+	if label.is_empty() {
+		if c.emoji.is_some() {
+			emoji.to_owned()
+		} else {
+			"Button".to_owned()
+		}
+	} else if emoji.is_empty() {
 		label.to_owned()
 	} else {
 		format!("{emoji} {label}")
 	}
+}
+
+fn component_accessible_label(c: &Component) -> String {
+	if let Some(label) = c.label.as_deref().filter(|label| !label.is_empty()) {
+		return label.to_owned();
+	}
+	c.emoji
+		.as_ref()
+		.and_then(|emoji| emoji.name.as_deref())
+		.filter(|name| !name.is_empty())
+		.or(c.url.as_deref())
+		.unwrap_or("Button")
+		.to_owned()
 }
 fn default_values(c: &Component) -> Vec<String> {
 	if !c.values.is_empty() {
@@ -874,10 +952,13 @@ fn select(
 					.and_then(|option| option.emoji.as_ref())
 					.and_then(|emoji| emoji.id)
 					.and_then(|id| avatars.custom_image(ui.ctx(), id, 24.0, state.demo));
+				// Options read as a left-aligned list, not a stack of raised buttons; the trailing
+				// grow atom keeps the label at the leading edge of the full-width row.
 				let button = if let Some(image) = image {
-					egui::Button::image_and_text(image, job).image_tint_follows_text_color(false)
+					egui::Button::new((image, job, egui::Atom::grow()))
+						.image_tint_follows_text_color(false)
 				} else {
-					egui::Button::new(job)
+					egui::Button::new((job, egui::Atom::grow()))
 				};
 				if ui
 					.add_enabled(
@@ -885,6 +966,8 @@ fn select(
 							|| selected || values.len() < usize::from(c.max_values.unwrap_or(1)),
 						button
 							.selected(selected)
+							.frame_when_inactive(false)
+							.corner_radius(6)
 							.min_size(egui::vec2(ui.available_width(), 40.0)),
 					)
 					.clicked()
@@ -933,6 +1016,8 @@ fn field(
 	formatted: &mut markdown::FormatCache,
 	revealed: &mut std::collections::BTreeMap<u64, u32>,
 	inputs: &mut TextInputStates,
+	profile: &mut crate::profiles::ProfileSession,
+	selected_channel: &mut Option<Id>,
 ) -> bool {
 	let mut valid = true;
 	ui.push_id((c.id, c.custom_id.clone()), |ui| {
@@ -959,6 +1044,8 @@ fn field(
 							formatted,
 							revealed,
 							inputs,
+							profile,
+							selected_channel,
 						);
 					});
 				}
@@ -976,6 +1063,8 @@ fn field(
 						formatted,
 						revealed,
 						inputs,
+						profile,
+						selected_channel,
 					);
 				}
 			}
@@ -1073,10 +1162,8 @@ fn field(
 					revealed.clear();
 				}
 				let mut surface = crate::select::Surface::new(ui, "modal-markdown");
-				let source = crate::mentions::MentionSource {
-					state,
-					channel: state.selected.unwrap_or(Id(0)),
-				};
+				let channel = state.selected.unwrap_or(Id(0));
+				let source = crate::mentions::MentionSource { state, channel };
 				formatted
 					.get(Id(key), c.content.as_deref().unwrap_or_default())
 					.show_references(
@@ -1084,8 +1171,13 @@ fn field(
 						opening,
 						&[],
 						Some(&source),
-						&mut crate::profiles::ProfileSession::default(),
-						(&state.channels, &mut None, &state.guilds, &[]),
+						profile,
+						(
+							&state.channels,
+							selected_channel,
+							&state.guilds,
+							crate::mentions::known_roles(state, channel),
+						),
 						(avatars, state.demo, revealed.entry(key).or_default()),
 						&mut surface,
 						crate::design::MessageCardSurface::Opaque,
@@ -1511,5 +1603,335 @@ mod tests {
 			components[0].component.as_ref().unwrap().checked,
 			Some(false)
 		);
+	}
+
+	#[test]
+	fn emoji_only_and_semantic_buttons_render_twemoji_accessible_labels_and_wcag_fills() {
+		fn texts_and_rects(
+			shape: &egui::Shape,
+			texts: &mut Vec<(String, egui::Color32)>,
+			fills: &mut Vec<egui::Color32>,
+		) {
+			match shape {
+				egui::Shape::Text(run) => {
+					let color = run
+						.galley
+						.job
+						.sections
+						.first()
+						.map_or(run.fallback_color, |s| s.format.color);
+					texts.push((run.galley.job.text.clone(), color));
+				}
+				egui::Shape::Rect(rect) => fills.push(rect.fill),
+				egui::Shape::Vec(shapes) => {
+					for s in shapes {
+						texts_and_rects(s, texts, fills);
+					}
+				}
+				_ => {}
+			}
+		}
+		let ctx = egui::Context::default();
+		crate::design::apply(&ctx);
+		crate::emoji::install(&ctx).unwrap();
+		ctx.enable_accesskit();
+		let mut state = test_support::demo_state();
+		state.gateway_connected = true;
+		state.freshness = model::Freshness::Fresh;
+		let channel = state.selected.unwrap();
+		let mut message = test_support::message(500, channel);
+		message.components = vec![Component {
+			kind: 1,
+			components: vec![
+				Component {
+					kind: 2,
+					style: Some(2),
+					custom_id: Some("emoji-only".into()),
+					label: None,
+					emoji: Some(model::ComponentEmoji {
+						id: None,
+						name: Some("🎉".into()),
+						animated: false,
+					}),
+					..Default::default()
+				},
+				Component {
+					kind: 2,
+					style: Some(3),
+					custom_id: Some("approve".into()),
+					label: Some("Approve".into()),
+					..Default::default()
+				},
+				Component {
+					kind: 2,
+					style: Some(4),
+					custom_id: Some("reject".into()),
+					label: Some("Reject".into()),
+					..Default::default()
+				},
+			],
+			..Default::default()
+		}];
+		let mut components = Components::default();
+		let mut avatars = Avatars::default();
+		let mut texts = Vec::new();
+		let mut fills = Vec::new();
+		let mut expected_positive = egui::Color32::TRANSPARENT;
+		let mut expected_danger = egui::Color32::TRANSPARENT;
+		let output = ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					egui::vec2(800.0, 400.0),
+				)),
+				..Default::default()
+			},
+			|ui| {
+				let palette = design::palette(ui);
+				expected_positive = palette.positive_fill();
+				expected_danger = palette.danger_fill();
+				components.show(
+					ui,
+					&message,
+					&state,
+					&mut avatars,
+					&mut None,
+					&mut MediaUi {
+						component_viewing: &mut None,
+						viewing: &mut None,
+						download: &mut crate::attachments::DownloadUi::default(),
+						audio: &mut crate::audio::AudioUi::default(),
+						video: &mut crate::video::VideoUi::default(),
+					},
+					&mut crate::profiles::ProfileSession::default(),
+					&mut None,
+				);
+			},
+		);
+		for clipped in &output.shapes {
+			texts_and_rects(&clipped.shape, &mut texts, &mut fills);
+		}
+		assert!(
+			!texts.iter().any(|(t, _)| t.contains("Button")),
+			"emoji-only button must not append visible Button text: {texts:?}"
+		);
+		assert!(texts.contains(&("Approve".into(), egui::Color32::WHITE)));
+		assert!(texts.contains(&("Reject".into(), egui::Color32::WHITE)));
+		assert!(fills.contains(&expected_positive));
+		assert!(fills.contains(&expected_danger));
+		let update = output
+			.platform_output
+			.accesskit_update
+			.as_ref()
+			.expect("accesskit enabled");
+		assert!(
+			update
+				.nodes
+				.iter()
+				.any(|(_, node)| node.label() == Some("🎉")),
+			"emoji-only button keeps accessible fallback label"
+		);
+		output.drop_without_applying_deltas();
+	}
+
+	#[test]
+	fn text_display_wires_user_and_channel_pills_in_messages_and_modals() {
+		fn find_text(shape: &egui::Shape, needle: &str) -> Option<egui::Pos2> {
+			match shape {
+				egui::Shape::Text(run)
+					if run.galley.job.text.contains(needle)
+						&& run
+							.galley
+							.rows
+							.iter()
+							.any(|row| !row.visuals.mesh.is_empty()) =>
+				{
+					run.galley.rows.first().map(|row| {
+						row.rect_without_leading_space()
+							.translate(run.pos.to_vec2())
+							.center()
+					})
+				}
+				egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| find_text(s, needle)),
+				_ => None,
+			}
+		}
+		let ctx = egui::Context::default();
+		crate::design::apply(&ctx);
+		let mut state = test_support::demo_state();
+		let channel = state.selected.unwrap();
+		let guild = state.channel(channel).unwrap().guild.unwrap();
+		let other_channel = state
+			.channels
+			.iter()
+			.find(|c| c.guild == Some(guild) && c.id != channel && c.kind == 0)
+			.unwrap()
+			.clone();
+		let mut mentioned = test_support::message(1, channel).author;
+		mentioned.id = Id(777);
+		mentioned.name = "ComponentPeer".into();
+		let mut message = test_support::message(501, channel);
+		message.mentions = vec![mentioned.clone()];
+		message.components = vec![Component {
+			kind: 10,
+			content: Some(format!("<@{}> <#{}>", mentioned.id, other_channel.id)),
+			..Default::default()
+		}];
+		let mut components = Components::default();
+		let mut profile = crate::profiles::ProfileSession::default();
+		let mut selected_channel = None;
+		let run_msg = |events: Vec<egui::Event>,
+		               components: &mut Components,
+		               profile: &mut crate::profiles::ProfileSession,
+		               selected_channel: &mut Option<Id>| {
+			ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(800.0, 400.0),
+					)),
+					focused: true,
+					events,
+					..Default::default()
+				},
+				|ui| {
+					components.show(
+						ui,
+						&message,
+						&state,
+						&mut Avatars::default(),
+						&mut None,
+						&mut MediaUi {
+							component_viewing: &mut None,
+							viewing: &mut None,
+							download: &mut crate::attachments::DownloadUi::default(),
+							audio: &mut crate::audio::AudioUi::default(),
+							video: &mut crate::video::VideoUi::default(),
+						},
+						profile,
+						selected_channel,
+					);
+				},
+			)
+		};
+		run_msg(vec![], &mut components, &mut profile, &mut selected_channel)
+			.drop_without_applying_deltas();
+		let output = run_msg(vec![], &mut components, &mut profile, &mut selected_channel);
+		let user_pos = output
+			.shapes
+			.iter()
+			.find_map(|s| find_text(&s.shape, "@ComponentPeer"))
+			.expect("user mention pill rendered");
+		let chan_pos = output
+			.shapes
+			.iter()
+			.find_map(|s| find_text(&s.shape, &other_channel.name))
+			.expect("channel mention pill rendered");
+		output.drop_without_applying_deltas();
+		for (pos, is_user) in [(user_pos, true), (chan_pos, false)] {
+			for pressed in [true, false] {
+				run_msg(
+					vec![
+						egui::Event::PointerMoved(pos),
+						egui::Event::PointerButton {
+							pos,
+							button: egui::PointerButton::Primary,
+							pressed,
+							modifiers: egui::Modifiers::NONE,
+						},
+					],
+					&mut components,
+					&mut profile,
+					&mut selected_channel,
+				)
+				.drop_without_applying_deltas();
+			}
+			if is_user {
+				assert_eq!(profile.open_user().map(|u| u.id), Some(mentioned.id));
+			} else {
+				assert_eq!(selected_channel, Some(other_channel.id));
+			}
+		}
+
+		// Also verify modal dialogs_with_references forwards channel pill clicks.
+		let mut modal_components = Components::default();
+		state.interactions.modal = Some(application_modal(
+			99,
+			Component {
+				kind: 10,
+				content: Some(format!("<#{}>", other_channel.id)),
+				..Default::default()
+			},
+		));
+		let mut modal_channel = None;
+		let mut modal_profile = crate::profiles::ProfileSession::default();
+		let run_modal = |events: Vec<egui::Event>,
+		                 state: &mut State,
+		                 modal_components: &mut Components,
+		                 modal_profile: &mut crate::profiles::ProfileSession,
+		                 modal_channel: &mut Option<Id>| {
+			ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(900.0, 700.0),
+					)),
+					events,
+					focused: true,
+					..Default::default()
+				},
+				|_| {
+					modal_components.dialogs_with_references(
+						&ctx,
+						state,
+						&mut vec![],
+						&mut Avatars::default(),
+						&mut None,
+						modal_profile,
+						modal_channel,
+					);
+				},
+			)
+		};
+		run_modal(
+			vec![],
+			&mut state,
+			&mut modal_components,
+			&mut modal_profile,
+			&mut modal_channel,
+		)
+		.drop_without_applying_deltas();
+		let output = run_modal(
+			vec![],
+			&mut state,
+			&mut modal_components,
+			&mut modal_profile,
+			&mut modal_channel,
+		);
+		let modal_chan_pos = output
+			.shapes
+			.iter()
+			.find_map(|s| find_text(&s.shape, &other_channel.name))
+			.expect("modal channel pill rendered");
+		output.drop_without_applying_deltas();
+		for pressed in [true, false] {
+			run_modal(
+				vec![
+					egui::Event::PointerMoved(modal_chan_pos),
+					egui::Event::PointerButton {
+						pos: modal_chan_pos,
+						button: egui::PointerButton::Primary,
+						pressed,
+						modifiers: egui::Modifiers::NONE,
+					},
+				],
+				&mut state,
+				&mut modal_components,
+				&mut modal_profile,
+				&mut modal_channel,
+			)
+			.drop_without_applying_deltas();
+		}
+		assert_eq!(modal_channel, Some(other_channel.id));
 	}
 }

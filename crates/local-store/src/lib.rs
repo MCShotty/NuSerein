@@ -27,8 +27,8 @@ use std::{
 
 const MAX_MEDIA_JSON: usize = 256 * 1024;
 const MAX_WINDOW_BYTES: usize = 4 * 1024 * 1024;
-const NATIVE_SCHEMA: u32 = 32;
-const READABLE_SCHEMA: u32 = 32;
+const NATIVE_SCHEMA: u32 = 33;
+const READABLE_SCHEMA: u32 = 33;
 #[derive(serde::Deserialize)]
 struct CachedMentions(#[serde(deserialize_with = "model::deserialize_mentions")] Vec<User>);
 fn parse_author_roles(raw: &str) -> std::result::Result<Vec<Id>, StoreError> {
@@ -457,6 +457,37 @@ mod tests {
 		assert_eq!(restored[0].name, "界".repeat(21));
 		assert_eq!(restored[0].label(), "🦀".repeat(16));
 		assert!(restored[0].has_token);
+	}
+
+	#[test]
+	fn soundboard_favorites_round_trip_and_leave_with_the_account() {
+		let mut store = LocalStore::initialize(Connection::open_in_memory().unwrap()).unwrap();
+		for id in [1, 2] {
+			store
+				.save_account(&model::SavedAccount {
+					id: Id(id),
+					name: format!("Synthetic {id}"),
+					display: None,
+					avatar: None,
+					discriminator: 0,
+					has_token: false,
+				})
+				.unwrap();
+		}
+		let first = [(None, Id(11)), (Some(Id(7)), Id(12))];
+		let second = [(None, Id(13))];
+		store.save_soundboard_favorites(Id(1), &first).unwrap();
+		store.save_soundboard_favorites(Id(2), &second).unwrap();
+		assert!(
+			store
+				.save_soundboard_favorites(Id(1), &[first[0], first[0]])
+				.is_err()
+		);
+		assert!(store.save_soundboard_favorites(Id(3), &first).is_err());
+		assert_eq!(store.soundboard_favorites(Id(1)).unwrap(), first);
+		store.forget_account(Id(1)).unwrap();
+		assert!(store.soundboard_favorites(Id(1)).unwrap().is_empty());
+		assert_eq!(store.soundboard_favorites(Id(2)).unwrap(), second);
 	}
 
 	#[test]
@@ -1786,80 +1817,106 @@ mod tests {
 
 	#[test]
 	fn older_zoom_constraint_migrates_without_losing_reading_settings() {
-		let store = LocalStore::initialize(Connection::open_in_memory().unwrap()).unwrap();
-		let preferences = ReadingPreferences {
-			zoom_percent: 80,
-			sidebar_width: 310,
-			show_members: false,
-			show_members_dms: false,
-			animate_gifs: true,
-			hide_media_links: false,
-			confirm_external_links: false,
-			smooth_scrolling: false,
-			compact_messages: true,
-			double_click_reaction_enabled: false,
-			double_click_reaction: 0,
-			scroll_speed_percent: 140,
-		};
-		store.save_reading_preferences(preferences).unwrap();
-		let sql: String = store
-			.0
-			.query_row(
-				"SELECT sql FROM sqlite_schema WHERE name='reading_preferences'",
-				[],
-				|row| row.get(0),
-			)
-			.unwrap();
-		let old = sql
-			.replace("reading_preferences", "old_reading_preferences")
-			.replace("BETWEEN 50 AND 150", "BETWEEN 80 AND 150");
-		store.0.execute_batch(&format!("{old}; INSERT INTO old_reading_preferences SELECT * FROM reading_preferences; DROP TABLE reading_preferences; ALTER TABLE old_reading_preferences RENAME TO reading_preferences; PRAGMA user_version=25;")).unwrap();
-		assert!(
-			store
-				.0
-				.execute("UPDATE reading_preferences SET zoom_percent=50", [])
-				.is_err()
-		);
-		store.0.execute_batch("DELETE FROM reading_preferences; INSERT INTO reading_preferences(singleton,zoom_percent,sidebar_width,show_members) VALUES(1,80,236,1);").unwrap();
-		assert_eq!(
-			store.reading_preferences().unwrap(),
-			ReadingPreferences {
+		for (legacy_constraint, legacy_version, rejects_50) in [
+			("BETWEEN 80 AND 150", 25, true),
+			("BETWEEN 50 AND 150", 32, false),
+		] {
+			let store = LocalStore::initialize(Connection::open_in_memory().unwrap()).unwrap();
+			let preferences = ReadingPreferences {
 				zoom_percent: 80,
-				animate_gifs: false,
-				..ReadingPreferences::default()
-			}
-		);
-		store.save_reading_preferences(preferences).unwrap();
-		let upgraded = LocalStore::initialize(store.0).unwrap();
-		assert_eq!(upgraded.reading_preferences().unwrap(), preferences);
-		let smaller = ReadingPreferences {
-			zoom_percent: 50,
-			..preferences
-		};
-		upgraded.save_reading_preferences(smaller).unwrap();
-		let reopened = LocalStore::initialize(upgraded.0).unwrap();
-		assert_eq!(reopened.reading_preferences().unwrap(), smaller);
-		reopened.0.execute_batch("DELETE FROM reading_preferences; INSERT INTO reading_preferences(singleton,zoom_percent,sidebar_width,show_members) VALUES(1,50,236,1);").unwrap();
-		assert_eq!(
-			reopened.reading_preferences().unwrap(),
-			ReadingPreferences {
-				zoom_percent: 50,
-				animate_gifs: false,
-				..ReadingPreferences::default()
-			}
-		);
-		assert!(
-			reopened
+				sidebar_width: 310,
+				show_members: false,
+				show_members_dms: false,
+				animate_gifs: true,
+				hide_media_links: false,
+				confirm_external_links: false,
+				smooth_scrolling: false,
+				compact_messages: true,
+				double_click_reaction_enabled: true,
+				double_click_reaction: 3,
+				scroll_speed_percent: 140,
+			};
+			store.save_reading_preferences(preferences).unwrap();
+			let sql: String = store
 				.0
-				.execute("UPDATE reading_preferences SET zoom_percent=49", [])
-				.is_err()
-		);
+				.query_row(
+					"SELECT sql FROM sqlite_schema WHERE name='reading_preferences'",
+					[],
+					|row| row.get(0),
+				)
+				.unwrap();
+			let old = sql
+				.replace("reading_preferences", "old_reading_preferences")
+				.replace("BETWEEN 50 AND 200", legacy_constraint);
+			store.0.execute_batch(&format!("{old}; INSERT INTO old_reading_preferences SELECT * FROM reading_preferences; DROP TABLE reading_preferences; ALTER TABLE old_reading_preferences RENAME TO reading_preferences; PRAGMA user_version={legacy_version};")).unwrap();
+			if rejects_50 {
+				assert!(
+					store
+						.0
+						.execute("UPDATE reading_preferences SET zoom_percent=50", [])
+						.is_err()
+				);
+			}
+			assert!(
+				store
+					.0
+					.execute("UPDATE reading_preferences SET zoom_percent=200", [])
+					.is_err()
+			);
+			store.0.execute_batch("DELETE FROM reading_preferences; INSERT INTO reading_preferences(singleton,zoom_percent,sidebar_width,show_members) VALUES(1,80,236,1);").unwrap();
+			assert_eq!(
+				store.reading_preferences().unwrap(),
+				ReadingPreferences {
+					zoom_percent: 80,
+					animate_gifs: false,
+					..ReadingPreferences::default()
+				}
+			);
+			store.save_reading_preferences(preferences).unwrap();
+			let upgraded = LocalStore::initialize(store.0).unwrap();
+			assert_eq!(upgraded.reading_preferences().unwrap(), preferences);
+			for zoom_percent in [50, 200] {
+				let target = ReadingPreferences {
+					zoom_percent,
+					..preferences
+				};
+				upgraded.save_reading_preferences(target).unwrap();
+				assert_eq!(upgraded.reading_preferences().unwrap(), target);
+			}
+			let larger = ReadingPreferences {
+				zoom_percent: 200,
+				..preferences
+			};
+			let reopened = LocalStore::initialize(upgraded.0).unwrap();
+			assert_eq!(reopened.reading_preferences().unwrap(), larger);
+			reopened.0.execute_batch("DELETE FROM reading_preferences; INSERT INTO reading_preferences(singleton,zoom_percent,sidebar_width,show_members) VALUES(1,200,236,1);").unwrap();
+			assert_eq!(
+				reopened.reading_preferences().unwrap(),
+				ReadingPreferences {
+					zoom_percent: 200,
+					animate_gifs: false,
+					..ReadingPreferences::default()
+				}
+			);
+			assert!(
+				reopened
+					.0
+					.execute("UPDATE reading_preferences SET zoom_percent=49", [])
+					.is_err()
+			);
+			assert!(
+				reopened
+					.0
+					.execute("UPDATE reading_preferences SET zoom_percent=201", [])
+					.is_err()
+			);
+		}
 	}
 
 	#[test]
 	fn reading_preferences_validate_storage_types_bounds_and_atomic_replacement() {
 		let store = LocalStore::initialize(Connection::open_in_memory().unwrap()).unwrap();
-		for (zoom_percent, sidebar_width) in [(50, 190), (80, 190), (150, 360)] {
+		for (zoom_percent, sidebar_width) in [(50, 190), (80, 190), (150, 360), (200, 360)] {
 			for show_members in [false, true] {
 				let preferences = ReadingPreferences {
 					zoom_percent,
@@ -1883,7 +1940,7 @@ mod tests {
 		for (zoom_percent, sidebar_width) in [
 			(0, 236),
 			(49, 236),
-			(151, 236),
+			(201, 236),
 			(u16::MAX, 236),
 			(100, 189),
 			(100, 361),
@@ -1949,7 +2006,7 @@ mod tests {
 			.unwrap();
 		for invalid in [
 			"zoom_percent=49",
-			"zoom_percent=151",
+			"zoom_percent=201",
 			"zoom_percent=-1",
 			"zoom_percent=65536",
 			"zoom_percent=80.5",

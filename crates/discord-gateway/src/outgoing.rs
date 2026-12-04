@@ -37,6 +37,7 @@ struct Meta {
 	key: Option<Key>,
 	heartbeat: bool,
 	critical: bool,
+	full_roster: bool,
 }
 impl Meta {
 	fn of(frame: &Frame) -> Self {
@@ -47,6 +48,7 @@ impl Meta {
 			key: None,
 			heartbeat: false,
 			critical: true,
+			full_roster: false,
 		};
 		let Frame::Text(text) = frame else {
 			return meta;
@@ -69,6 +71,8 @@ impl Meta {
 				meta.nonce = value["d"]["nonce"]
 					.as_str()
 					.and_then(|v| v.parse::<u64>().ok());
+				meta.full_roster = value["d"]["query"].as_str() == Some("")
+					&& value["d"]["limit"].as_u64() == Some(0);
 				meta.critical = false;
 			}
 			Some(37) => {
@@ -355,7 +359,11 @@ impl Outgoing {
 				}
 				if let Ok(mut limits) = worker_limits.lock()
 					&& packet.meta.opcode == Some(8)
+					&& (packet.meta.full_roster || matches!(packet.meta.key, Some(Key::Roster(_))))
 				{
+					// Discord's 1/30s/guild opcode-8 sub-rate-limit applies to full-roster dumps
+					// (`query: "", limit: 0`). Targeted autocomplete/author queries only back off
+					// when the service actually emits `RATE_LIMITED`.
 					let until = sent + Duration::from_secs(30);
 					if limits.deadlines.len() < COOL_DOWN_KEYS
 						|| limits.deadlines.contains_key(&(8, packet.meta.guild))
@@ -1274,8 +1282,81 @@ mod tests {
 		);
 		let limits = writer.limits.lock().unwrap();
 		for guild in [2, 3, 4] {
-			assert!(limits.deadlines[&(8, Some(Id(guild)))] > Instant::now());
+			assert!(
+				!limits.deadlines.contains_key(&(8, Some(Id(guild)))),
+				"targeted member lookups must not self-impose a 30s guild lockout"
+			);
 		}
+	}
+	#[tokio::test(start_paused = true)]
+	async fn full_roster_requests_retain_per_guild_cooldown_while_targeted_queries_do_not() {
+		use crate::member_search::{Purpose, Query};
+		let (sink, ready, _, frames) = fixture();
+		ready.store(true, Ordering::Release);
+		let mut writer = Outgoing::start(sink, Duration::from_secs(45));
+		// Two targeted composer searches in the same guild should both transmit without a 30s ban.
+		for (nonce, query) in [("1", "a"), ("2", "al")] {
+			writer
+				.send_query(Query {
+					purpose: Purpose::Composer,
+					frame: frame(serde_json::json!({
+						"op": 8,
+						"d": {
+							"guild_id": "2",
+							"limit": 100,
+							"presences": false,
+							"query": query,
+							"nonce": nonce,
+						}
+					})),
+				})
+				.await
+				.unwrap();
+			timeout(Duration::from_secs(1), async {
+				while writer.occupancy().0 > 0 {
+					writer.progress.changed().await.unwrap();
+				}
+			})
+			.await
+			.unwrap();
+		}
+		assert_eq!(frames.lock().unwrap().len(), 2);
+		assert!(
+			!writer
+				.limits
+				.lock()
+				.unwrap()
+				.deadlines
+				.contains_key(&(8, Some(Id(2))))
+		);
+		// Full-roster requests (`query: "", limit: 0`) still impose the 30s per-guild cooldown.
+		writer
+			.send_roster(
+				frame(serde_json::json!({
+					"op": 8,
+					"d": {
+						"guild_id": "2",
+						"query": "",
+						"limit": 0,
+						"presences": false,
+						"nonce": "serein-sync-1",
+					}
+				})),
+				1,
+			)
+			.await
+			.unwrap();
+		timeout(Duration::from_secs(1), async {
+			while writer.occupancy().0 > 0 {
+				writer.progress.changed().await.unwrap();
+			}
+		})
+		.await
+		.unwrap();
+		assert!(
+			writer.limits.lock().unwrap().deadlines[&(8, Some(Id(2)))] > Instant::now(),
+			"full-roster requests must preserve the 30s per-guild cooldown"
+		);
 	}
 	#[tokio::test]
 	async fn each_requested_heartbeat_has_its_own_send_ticket() {

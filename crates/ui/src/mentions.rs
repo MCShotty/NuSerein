@@ -270,8 +270,10 @@ pub(super) fn matching_users(state: &State, channel: Id, query: Option<&str>) ->
 		&& guild == Some(request.guild)
 		&& readable
 	{
-		let observed_query = request.query.to_lowercase();
-		let current = query.as_ref().is_none_or(|query| *query == observed_query);
+		let observed_query = request.query.trim().to_lowercase();
+		let current = query
+			.as_ref()
+			.is_none_or(|query| query.trim() == observed_query);
 		for member in &state.member_search[0].rows {
 			add(&member.user, member.nick.as_deref(), current);
 		}
@@ -313,6 +315,9 @@ pub(super) fn matching_users(state: &State, channel: Id, query: Option<&str>) ->
 			add(&member.user, member.nick.as_deref(), false);
 		}
 	}
+	for member in state.cached_member_chunk_people(channel) {
+		add(&member.user, member.nick.as_deref(), false);
+	}
 	if let Some(request) = &state.member_search[0].request
 		&& request.channel == channel
 		&& guild == Some(request.guild)
@@ -341,6 +346,11 @@ pub(super) fn matching_users(state: &State, channel: Id, query: Option<&str>) ->
 			for user in &message.mentions {
 				add(user, None, false);
 			}
+		}
+	}
+	if query.is_none() {
+		for member in state.observed_display_members(channel) {
+			add(&member.user, member.nick.as_deref(), false);
 		}
 	}
 
@@ -565,6 +575,9 @@ pub(super) fn user_query(draft: &str, cursor: Option<usize>) -> Option<&str> {
 }
 
 fn query(draft: &str, cursor: usize) -> Option<(Range<usize>, &str, Kind)> {
+	if crate::emoticons::cursor_in_code(draft, cursor) {
+		return None;
+	}
 	let end = draft
 		.char_indices()
 		.nth(cursor)
@@ -858,7 +871,8 @@ impl Menu {
 							.or_else(|| {
 								let search = &state.member_search[0];
 								(search.request.as_ref().is_some_and(|r| {
-									r.channel == channel && r.query.to_lowercase() == query
+									r.channel == channel
+										&& r.query.trim().to_lowercase() == query.trim()
 								}) && search.rows.iter().any(|m| m.user.id == user.id))
 								.then_some(6)
 							})
@@ -1101,7 +1115,7 @@ impl Menu {
 		}
 		let colors = crate::design::palette(ui);
 		let bounds = ui.ctx().content_rect().shrink(8.0);
-		let width = anchor.width().min(bounds.width());
+		let width = anchor.width().min(bounds.width()).max(1.0);
 		const HEADER: f32 = 34.0;
 		const PADDING: f32 = 8.0;
 		let section_count = if self.kind == Some(Kind::User) {
@@ -1120,7 +1134,9 @@ impl Menu {
 			+ f32::from(self.cooldown_seconds.is_some()))
 		.min(VISIBLE_ROWS)
 		.min(((bounds.height() - HEADER - PADDING) / ROW).max(1.0));
-		let height = (HEADER + rows * ROW + PADDING).min(bounds.height());
+		let height = (HEADER + rows * ROW + PADDING)
+			.min(bounds.height())
+			.max(1.0);
 		let x = anchor
 			.left()
 			.clamp(bounds.left(), (bounds.right() - width).max(bounds.left()));
@@ -1154,11 +1170,12 @@ impl Menu {
 						color: egui::Color32::from_black_alpha(96),
 					})
 					.show(ui, |ui| {
-						ui.set_width(width - 2.0);
+						let inner_width = (width - 2.0).max(1.0);
+						ui.set_width(inner_width);
 						ui.style_mut().interaction.selectable_labels = false;
 						ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
 						ui.allocate_ui_with_layout(
-							egui::vec2(width - 2.0, HEADER),
+							egui::vec2(inner_width, HEADER),
 							egui::Layout::left_to_right(egui::Align::Center),
 							|ui| {
 								ui.add_space(12.0);
@@ -1192,12 +1209,27 @@ impl Menu {
 							.max_height(rows * ROW)
 							.auto_shrink([false, false])
 							.show(ui, |ui| {
-								ui.set_width(width - 2.0);
+								ui.set_width(inner_width);
 								if let Some(seconds) = self.cooldown_seconds {
-									ui.label(crate::i18n::translate_args(
-										"mentions-member-cooldown",
-										&[("seconds", &seconds.to_string())],
-									));
+									ui.ctx()
+										.request_repaint_after(std::time::Duration::from_secs(1));
+									egui::Frame::new()
+										.inner_margin(egui::Margin::symmetric(12, 6))
+										.show(ui, |ui| {
+											ui.add(
+												egui::Label::new(
+													egui::RichText::new(
+														crate::i18n::translate_args(
+															"mentions-member-cooldown",
+															&[("seconds", &seconds.to_string())],
+														),
+													)
+													.size(12.0)
+													.color(colors.muted),
+												)
+												.wrap(),
+											);
+										});
 								}
 								if self.candidates.is_empty() && self.kind == Some(Kind::Game) {
 									ui.horizontal_wrapped(|ui| {
@@ -1237,7 +1269,7 @@ impl Menu {
 											_ => "mentions-section-special",
 										};
 										ui.allocate_ui_with_layout(
-											egui::vec2(width - 2.0, 24.0),
+											egui::vec2(inner_width, 24.0),
 											egui::Layout::left_to_right(egui::Align::Center),
 											|ui| {
 												ui.add_space(12.0);
@@ -1256,7 +1288,7 @@ impl Menu {
 										avatars,
 										demo,
 										&colors,
-										width - 2.0,
+										inner_width,
 									);
 									if index == selected && follow {
 										response.scroll_to_me(None);
@@ -2669,6 +2701,12 @@ mod tests {
 		state.apply(client_core::Envelope {
 			generation: state.generation,
 			event: client_core::Event::GuildChanged(model::GuildPatch {
+				banner: model::Patch::Absent,
+				boost_count: model::Patch::Absent,
+				boost_tier: model::Patch::Absent,
+				boost_progress_visible: model::Patch::Absent,
+				boost_tier_override: model::Patch::Absent,
+				boost_game_servers: model::Patch::Absent,
 				id: Id(10),
 				name: model::Patch::Value("Longer foreign server name".into()),
 				icon: model::Patch::Value("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into()),
@@ -2751,6 +2789,7 @@ mod tests {
 		};
 		let target = Id(20199);
 		state.members = Some(model::MemberList {
+			server_member_count: None,
 			missing_identity: vec![],
 			guild,
 			channel,
@@ -3498,6 +3537,235 @@ mod tests {
 				code: ":thumbsup:"
 			}
 		)));
+	}
+
+	#[test]
+	fn autocomplete_suppresses_triggers_inside_inline_and_fenced_code_and_clamps_tiny_viewports() {
+		let state = test_support::demo_state();
+		let channel = state.selected.unwrap();
+		let mut user = test_support::message(1, channel).author;
+		user.id = Id(42);
+		user.name = "Alice".into();
+		for (draft, cursor) in [
+			("`@Ali`", 5),
+			("`run @Ali`", 9),
+			("`run @Ali", 9),
+			("`see #gen`", 9),
+			("`say :wave`", 10),
+			("`say :wave", 10),
+			("```\n@Ali\n```", 8),
+			("```rust\n#gen\n```", 12),
+			("```sh\n:wave\n```", 11),
+			("```\n@Ali", 8),
+			("日本語 `テスト @Ali`", 13),
+		] {
+			assert!(query(draft, cursor).is_none(), "{draft} @ {cursor}");
+			let mut menu = Menu::default();
+			menu.refresh(
+				&state,
+				channel,
+				draft,
+				Some(cursor),
+				std::slice::from_ref(&user),
+			);
+			assert!(menu.candidates.is_empty(), "{draft} @ {cursor}");
+		}
+		for (draft, cursor) in [
+			("`code` @Ali", 11),
+			("```\ncode\n``` @Ali", 17),
+			(r"\` @Ali", 7),
+			("日本語 `テスト` @Ali", 14),
+		] {
+			assert!(query(draft, cursor).is_some(), "{draft} @ {cursor}");
+		}
+
+		// Tiny viewport bounds (< 16px) clamp popup inner width/height to >= 1.0 without panicking.
+		let mut menu = Menu::default();
+		menu.refresh(
+			&state,
+			channel,
+			"@Ali",
+			Some(4),
+			std::slice::from_ref(&user),
+		);
+		assert!(!menu.candidates.is_empty());
+		let ctx = egui::Context::default();
+		crate::design::apply(&ctx);
+		ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					egui::vec2(6.0, 6.0),
+				)),
+				..Default::default()
+			},
+			|ui| {
+				let anchor = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1.0, 1.0));
+				let _ = menu.show(ui, anchor, &mut Avatars::default(), true);
+			},
+		)
+		.drop_without_applying_deltas();
+	}
+
+	#[test]
+	fn lazy_member_chunks_bare_at_fallback_trimmed_remote_query_and_cooldown_repaint() {
+		let mut state = test_support::demo_state();
+		state.demo = false;
+		state.auth = client_core::auth::AuthState::Authenticated;
+		state.gateway_connected = true;
+		let channel = state.selected.unwrap();
+		let guild = state.channel(channel).unwrap().guild.unwrap();
+		let make_member = |id: u64, name: &str, nick: Option<&str>| model::Member {
+			user: user(id, name),
+			roles: vec![],
+			nick: nick.map(str::to_owned),
+			status: None,
+			custom_status: None,
+			activities: vec![],
+			clients: Default::default(),
+		};
+
+		// 1. Lazy scrolled member_chunks remain discoverable even when outside the active window.
+		let _ = state.request_members();
+		let member_req = state.members.as_ref().map(|m| m.request).unwrap_or(1);
+		let scrolled_member = make_member(51001, "ScrolledZeph", Some("Zeph Display"));
+		let scrolled_list = model::MemberList {
+			server_member_count: None,
+			missing_identity: vec![],
+			guild: Some(guild),
+			channel,
+			request: member_req,
+			start: 100,
+			total: 250,
+			lazy: true,
+			freshness: model::Freshness::Fresh,
+			groups: vec![],
+			ranges: vec![[0, 99], [100, 199]],
+			slots: vec![Some(model::MemberSlot::Person(scrolled_member.clone()))],
+		};
+		state.apply(client_core::Envelope {
+			generation: state.generation,
+			event: client_core::Event::Members(scrolled_list),
+		});
+		let visible_list = model::MemberList {
+			server_member_count: None,
+			missing_identity: vec![],
+			guild: Some(guild),
+			channel,
+			request: member_req,
+			start: 0,
+			total: 250,
+			lazy: true,
+			freshness: model::Freshness::Fresh,
+			groups: vec![],
+			ranges: vec![[0, 99], [100, 199]],
+			slots: vec![Some(model::MemberSlot::Person(make_member(
+				51000,
+				"VisibleRow",
+				None,
+			)))],
+		};
+		state.apply(client_core::Envelope {
+			generation: state.generation,
+			event: client_core::Event::Members(visible_list),
+		});
+		let users = known_users(&state, channel);
+		assert!(
+			users.iter().any(|u| u.id == scrolled_member.user.id),
+			"lazy scrolled member_chunks must be included in mention candidates"
+		);
+
+		// 2. Trailing whitespace in `@query ` keeps remote member_search[0] matches ranked.
+		let remote_member = make_member(51002, "RemoteAlpha", Some("Alpha Two Words"));
+		state.member_search[0].request = Some(client_core::member_search::Request {
+			guild,
+			channel,
+			query: "alpha".into(),
+			users: vec![],
+			nonce: 11,
+			slot: 0,
+		});
+		state.member_search[0].rows = vec![remote_member.clone()];
+		let mut menu = Menu::default();
+		let matched = matching_users(&state, channel, Some("alpha "));
+		assert!(
+			matched.iter().any(|u| u.id == remote_member.user.id),
+			"trimmed query should match active remote search"
+		);
+		menu.refresh(&state, channel, "@alpha ", Some(7), &matched);
+		assert!(
+			menu.candidates
+				.iter()
+				.any(|c| c.id() == remote_member.user.id),
+			"menu must keep active remote search rows when query has trailing space"
+		);
+
+		// 3. Previously observed display members appear as fallback on bare `@`.
+		let observed_member = make_member(51003, "ObservedFallback", Some("Observed Nick"));
+		let obs_req = client_core::member_search::Request {
+			guild,
+			channel,
+			query: "obs".into(),
+			users: vec![],
+			nonce: 12,
+			slot: 0,
+		};
+		state.member_search[0].request = Some(obs_req.clone());
+		state.apply(client_core::Envelope {
+			generation: state.generation,
+			event: client_core::Event::MemberSearch {
+				request: obs_req,
+				result: Ok(vec![observed_member.clone()]),
+			},
+		});
+		state.member_search[0].request = None;
+		state.member_search[0].rows.clear();
+		state.member_search[0].retained.clear();
+		let bare = matching_users(&state, channel, None);
+		assert!(
+			bare.iter().any(|u| u.id == observed_member.user.id),
+			"bare `@` should include previously observed display members as fallback"
+		);
+
+		// 4. An active server cooldown notice schedules a live repaint to tick down.
+		state.member_search[0].request = Some(client_core::member_search::Request {
+			guild,
+			channel,
+			query: "wait".into(),
+			users: vec![],
+			nonce: 13,
+			slot: 0,
+		});
+		state.member_search[0].cooldown_until =
+			Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
+		menu.refresh(&state, channel, "@wait", Some(5), &[]);
+		assert!(menu.cooldown_seconds.is_some());
+		let ctx = egui::Context::default();
+		crate::design::apply(&ctx);
+		let output = ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					egui::vec2(640.0, 480.0),
+				)),
+				..Default::default()
+			},
+			|ui| {
+				let anchor =
+					egui::Rect::from_min_size(egui::pos2(20.0, 380.0), egui::vec2(500.0, 44.0));
+				let _ = menu.show(ui, anchor, &mut Avatars::default(), true);
+			},
+		);
+		let delay = output
+			.viewport_output
+			.get(&egui::ViewportId::ROOT)
+			.map(|vp| vp.repaint_delay)
+			.unwrap_or(std::time::Duration::MAX);
+		assert!(
+			delay <= std::time::Duration::from_secs(1),
+			"active cooldown banner must schedule a live repaint, got {delay:?}"
+		);
+		output.drop_without_applying_deltas();
 	}
 }
 

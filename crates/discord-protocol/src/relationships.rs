@@ -7,7 +7,7 @@ pub struct Relationship {
 	pub id: Id,
 	#[serde(rename = "type")]
 	pub kind: u8,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "nickname_patch")]
 	pub nickname: model::Patch<String>,
 	#[serde(default)]
 	pub user: Option<crate::UserDto>,
@@ -19,6 +19,44 @@ pub struct Relationship {
 	/// malformed timestamp is dropped without rejecting the row.
 	#[serde(default, deserialize_with = "since")]
 	pub since: Option<i64>,
+}
+fn sanitize_nickname(raw: &str) -> Option<String> {
+	let mut out = String::new();
+	for (chars, ch) in raw.chars().filter(|c| !c.is_control()).enumerate() {
+		if chars == 32 || out.len() + ch.len_utf8() > 128 {
+			break;
+		}
+		out.push(ch);
+	}
+	if out.trim().is_empty() {
+		return None;
+	}
+	out.shrink_to_fit();
+	Some(out)
+}
+fn nickname_patch<'de, D: serde::Deserializer<'de>>(
+	d: D,
+) -> Result<model::Patch<String>, D::Error> {
+	struct Nickname;
+	impl<'de> serde::de::Visitor<'de> for Nickname {
+		type Value = model::Patch<String>;
+		fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+			f.write_str("an optional nickname string")
+		}
+		fn visit_unit<E>(self) -> Result<Self::Value, E> {
+			Ok(model::Patch::Null)
+		}
+		fn visit_none<E>(self) -> Result<Self::Value, E> {
+			Ok(model::Patch::Null)
+		}
+		fn visit_some<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+			d.deserialize_str(self)
+		}
+		fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<Self::Value, E> {
+			Ok(sanitize_nickname(text).map_or(model::Patch::Null, model::Patch::Value))
+		}
+	}
+	d.deserialize_option(Nickname)
 }
 fn since<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Error> {
 	use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -66,6 +104,57 @@ fn since<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Error
 	}
 	d.deserialize_any(Since)
 }
+/// Bounded `USER_NOTE_UPDATE` decoder: strips disallowed control characters (retaining `\n` and
+/// `\t`) and truncates on a UTF-8 character boundary to at most 256 bytes.
+pub fn decode_note_update(raw: &str) -> Result<(model::Id, String), crate::DecodeError> {
+	fn note_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+		struct Note;
+		impl<'de> serde::de::Visitor<'de> for Note {
+			type Value = String;
+			fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+				f.write_str("an optional note string")
+			}
+			fn visit_unit<E>(self) -> Result<Self::Value, E> {
+				Ok(String::new())
+			}
+			fn visit_none<E>(self) -> Result<Self::Value, E> {
+				Ok(String::new())
+			}
+			fn visit_some<D: serde::Deserializer<'de>>(
+				self,
+				d: D,
+			) -> Result<Self::Value, D::Error> {
+				d.deserialize_str(self)
+			}
+			fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<Self::Value, E> {
+				let mut out = String::new();
+				for ch in text
+					.chars()
+					.filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+				{
+					if out.len() + ch.len_utf8() > 256 {
+						break;
+					}
+					out.push(ch);
+				}
+				out.shrink_to_fit();
+				Ok(out)
+			}
+		}
+		d.deserialize_option(Note)
+	}
+	#[derive(Deserialize)]
+	struct NoteUpdate {
+		id: Id,
+		#[serde(default, deserialize_with = "note_text")]
+		note: String,
+	}
+	let update: NoteUpdate = crate::decode(raw.as_bytes())?;
+	if update.id.0 == 0 {
+		return Err(crate::DecodeError);
+	}
+	Ok((update.id, update.note))
+}
 /// Busy accounts can hold thousands of requests and blocks: past the bound, or on a malformed
 /// row, entries are dropped and `.1` reports it instead of rejecting the login.
 pub struct Snapshot(pub Vec<Relationship>, pub bool);
@@ -77,21 +166,25 @@ impl<'de> Deserialize<'de> for Snapshot {
 	}
 }
 impl Snapshot {
-	pub fn nicknames(&self) -> Vec<(Id, String)> {
+	fn unique(&self) -> impl Iterator<Item = &Relationship> {
+		let mut seen = std::collections::BTreeSet::new();
 		self.0
 			.iter()
+			.filter(move |r| r.id.0 != 0 && seen.insert(r.id))
+	}
+	pub fn nicknames(&self) -> Vec<(Id, String)> {
+		self.unique()
 			.filter(|r| r.kind == 1)
 			.filter_map(|r| match &r.nickname {
-				model::Patch::Value(text) => Some((r.id, text.clone())),
+				model::Patch::Value(text) => Some((r.id, sanitize_nickname(text)?)),
 				_ => None,
 			})
 			.collect()
 	}
 	/// Start of each friendship that reported one.
 	pub fn friends_since(&self) -> Vec<(Id, i64)> {
-		self.0
-			.iter()
-			.filter(|r| r.kind == 1 && r.id.0 != 0)
+		self.unique()
+			.filter(|r| r.kind == 1)
 			.filter_map(|r| Some((r.id, r.since?)))
 			.collect()
 	}
@@ -100,9 +193,8 @@ impl Snapshot {
 		users: &[crate::UserDto],
 	) -> Result<Vec<(model::User, String, bool)>, crate::DecodeError> {
 		let users: std::collections::BTreeMap<_, _> = users.iter().map(|u| (u.id, u)).collect();
-		self.0
-			.iter()
-			.filter(|r| matches!(r.kind, 3 | 4) && r.id.0 != 0)
+		self.unique()
+			.filter(|r| matches!(r.kind, 3 | 4))
 			.map(|r| {
 				// A mismatched or malformed profile is shown like a missing one.
 				let profile = r.user.as_ref().or_else(|| users.get(&r.id).copied());
@@ -130,15 +222,14 @@ impl Snapshot {
 			.collect()
 	}
 	pub fn entries(&self) -> Vec<(Id, bool)> {
-		self.0.iter().map(|r| (r.id, r.kind == 2)).collect()
+		self.unique().map(|r| (r.id, r.kind == 2)).collect()
 	}
 	pub fn restricted(
 		&self,
 		users: &[crate::UserDto],
 	) -> Result<Vec<(model::User, String, bool)>, crate::DecodeError> {
 		let users: std::collections::BTreeMap<_, _> = users.iter().map(|u| (u.id, u)).collect();
-		self.0
-			.iter()
+		self.unique()
 			.filter(|r| r.kind == 2 || r.user_ignored)
 			.filter_map(|r| {
 				let profile = r.user.as_ref().or_else(|| users.get(&r.id).copied());
@@ -148,8 +239,7 @@ impl Snapshot {
 			.collect()
 	}
 	pub fn spam_incoming_ids(&self) -> Vec<Id> {
-		self.0
-			.iter()
+		self.unique()
 			.filter(|row| row.kind == 3 && row.is_spam_request)
 			.map(|row| row.id)
 			.collect()
@@ -160,7 +250,7 @@ impl Snapshot {
 	) -> Result<Vec<(model::User, String)>, crate::DecodeError> {
 		let users: std::collections::BTreeMap<_, _> = users.iter().map(|u| (u.id, u)).collect();
 		let mut friends = Vec::new();
-		for relationship in self.0.iter().filter(|r| r.kind == 1) {
+		for relationship in self.unique().filter(|r| r.kind == 1) {
 			let profile = relationship
 				.user
 				.as_ref()
@@ -203,6 +293,10 @@ mod tests {
 				r#"{"id":"2","type":1,"nickname":"Bestie"}"#,
 				model::Patch::Value("Bestie".into()),
 			),
+			(
+				r#"{"id":"2","type":1,"nickname":" \r\n\t "}"#,
+				model::Patch::Null,
+			),
 		] {
 			let row: Relationship = crate::decode(json.as_bytes()).unwrap();
 			assert_eq!(row.nickname, expected);
@@ -226,6 +320,7 @@ mod tests {
 		);
 		let large = crate::decode::<Snapshot>(large.as_bytes()).unwrap();
 		assert!(large.1 && large.0.len() == MAX_RELATIONSHIPS);
+		assert_eq!(large.entries(), vec![(Id(1), true)]);
 		let rows:Snapshot=crate::decode(br#"[{"id":"2","type":1},{"id":"3","type":2,"user":{"id":"3","username":"blocked"}},{"id":"4","type":3},{"id":"5","type":1,"user_ignored":true,"user":{"id":"5","username":"ignored"}}]"#).unwrap();
 		let users=crate::decode::<Vec<crate::UserDto>>(br#"[{"id":"2","username":"friend_name","global_name":"Friend display"},{"id":"4","username":"pending"}]"#).unwrap();
 		let friends = rows.friends(&users).unwrap();
@@ -255,5 +350,52 @@ mod tests {
 			invalid.friends(&[]).unwrap().is_empty(),
 			"A mismatched profile is never attributed to the relationship"
 		);
+	}
+
+	#[test]
+	fn nicknames_deduplication_and_note_updates_are_sanitized_and_bounded() {
+		let dirty_nick = format!("hi\n\x07{}", "🌙".repeat(40));
+		let payload = serde_json::json!([
+			{"id":"2","type":1,"nickname":dirty_nick,"user":{"id":"2","username":"two"}},
+			{"id":"2","type":1,"nickname":"Duplicate","user":{"id":"2","username":"two"}},
+			{"id":"3","type":3,"is_spam_request":true},
+			{"id":"3","type":4,"is_spam_request":false}
+		]);
+		let mut snapshot: Snapshot = crate::decode(&serde_json::to_vec(&payload).unwrap()).unwrap();
+		snapshot.0.push(Relationship {
+			id: Id(0),
+			kind: 1,
+			nickname: model::Patch::Value("zero".into()),
+			user: None,
+			is_spam_request: true,
+			user_ignored: true,
+			since: Some(1),
+		});
+		let nicknames = snapshot.nicknames();
+		assert_eq!(nicknames.len(), 1);
+		assert_eq!(nicknames[0].0, Id(2));
+		assert_eq!(nicknames[0].1.chars().count(), 32);
+		assert!(nicknames[0].1.len() <= 128);
+		assert!(!nicknames[0].1.chars().any(char::is_control));
+		assert_eq!(snapshot.entries(), vec![(Id(2), false), (Id(3), false)]);
+		assert_eq!(snapshot.friends(&[]).unwrap().len(), 1);
+		assert_eq!(snapshot.requests(&[]).unwrap().len(), 1);
+		assert_eq!(snapshot.spam_incoming_ids(), vec![Id(3)]);
+
+		let note_json = serde_json::json!({
+			"id": "7",
+			"note": format!("line1\n\x00line2\t{}", "界".repeat(100)),
+		})
+		.to_string();
+		let (id, note) = decode_note_update(&note_json).unwrap();
+		assert_eq!(id, Id(7));
+		assert!(note.len() <= 256);
+		assert!(note.starts_with("line1\nline2\t"));
+		assert!(!note.contains('\0'));
+		assert_eq!(
+			decode_note_update(r#"{"id":"7","note":null}"#).unwrap(),
+			(Id(7), String::new())
+		);
+		assert!(decode_note_update(r#"{"id":"0","note":"bad"}"#).is_err());
 	}
 }

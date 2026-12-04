@@ -30,12 +30,14 @@ jobs:
       release: ${{ steps.version.outputs.release }}
       tag: ${{ steps.version.outputs.tag }}
       version: ${{ steps.version.outputs.version }}
+      macos_signed: ${{ steps.signing.outputs.macos_signed }}
+      publish_repositories: ${{ steps.repo_signing.outputs.publish_repositories }}
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: oven-sh/setup-bun@v2.2.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.4.2
       - run: bun install --cwd .github/release --frozen-lockfile --ignore-scripts
@@ -45,7 +47,8 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: bun .github/release/release.mjs plan
-      - name: Require Mac signing credentials before building
+      - name: Check Mac signing credentials
+        id: signing
         if: steps.version.outputs.release == 'true'
         env:
           MACOS_CERTIFICATE_BASE64: ${{ secrets.MACOS_CERTIFICATE_BASE64 }}
@@ -55,15 +58,48 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
         run: |
+          set -euo pipefail
+          present=0
+          missing=()
           for name in MACOS_CERTIFICATE_BASE64 MACOS_CERTIFICATE_PASSWORD MACOS_SIGNING_IDENTITY APPLE_ID APPLE_TEAM_ID APPLE_APP_SPECIFIC_PASSWORD; do
-            test -n "${!name}" || { echo "Missing Actions secret: $name"; exit 1; }
+            if [ -n "${!name}" ]; then
+              present=$((present + 1))
+            else
+              missing+=("$name")
+            fi
           done
+          if [ "$present" -eq 6 ]; then
+            echo "macos_signed=true" >> "$GITHUB_OUTPUT"
+          elif [ "$present" -eq 0 ]; then
+            echo "No Apple Developer signing secrets configured; macOS will ship locally ad-hoc signed without notarization."
+            echo "macos_signed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Incomplete Apple signing configuration; missing Actions secrets: ${missing[*]}" >&2
+            exit 1
+          fi
+      - name: Check package repository signing credentials
+        id: repo_signing
+        if: steps.version.outputs.release == 'true'
+        env:
+          PACKAGE_SIGNING_KEY: ${{ secrets.PACKAGE_SIGNING_KEY }}
+          PACKAGE_SIGNING_FINGERPRINT: ${{ vars.PACKAGE_SIGNING_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          if [ -n "$PACKAGE_SIGNING_KEY" ] && [ -n "$PACKAGE_SIGNING_FINGERPRINT" ]; then
+            echo "publish_repositories=true" >> "$GITHUB_OUTPUT"
+          elif [ -z "$PACKAGE_SIGNING_KEY" ] && [ -z "$PACKAGE_SIGNING_FINGERPRINT" ]; then
+            echo "Package repository signing credentials not configured; skipping signed GitHub Pages repository publishing."
+            echo "publish_repositories=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Incomplete package repository signing configuration: set both secret PACKAGE_SIGNING_KEY and variable PACKAGE_SIGNING_FINGERPRINT." >&2
+            exit 1
+          fi
       - name: Apply planned version to manifests
         if: steps.version.outputs.release == 'true'
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: python3 .github/release/version.py "$VERSION"
-      - uses: actions/upload-artifact@v7.0.1
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: steps.version.outputs.release == 'true'
         with:
           name: release-manifests
@@ -84,24 +120,23 @@ jobs:
       matrix:
         os: [macos-latest, windows-latest, windows-11-arm]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: 150
     env:
       TAG: ${{ needs.prepare.outputs.tag }}
       VERSION: ${{ needs.prepare.outputs.version }}
       PACKAGE_ROOT: dist
-      FFMPEG_DIR: ${{ github.workspace }}/target/ffmpeg/prefix
     defaults:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v8.0.1
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: release-manifests
           path: .
-      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
         with:
           components: rustfmt, clippy
       - name: Install NSIS
@@ -110,40 +145,81 @@ jobs:
       - name: macOS encoder build tools
         if: runner.os == 'macOS'
         run: brew install nasm pkg-config meson ninja
-      - uses: ilammy/msvc-dev-cmd@v1.13.0
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
         if: runner.os == 'Windows'
         with:
           arch: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
-      - uses: msys2/setup-msys2@v2
+      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
         if: runner.os == 'Windows'
         with:
           msystem: MSYS
           path-type: inherit
-          install: make pkgconf nasm diffutils
+          install: ${{ runner.arch != 'ARM64' && 'make pkgconf nasm diffutils' || '' }}
+      - name: Install signed MSYS2 build tools (Windows ARM64)
+        if: runner.os == 'Windows' && runner.arch == 'ARM64'
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          /usr/bin/pacman-key --populate msys2
+          /usr/bin/pacman -S --needed --noconfirm make pkgconf nasm diffutils
       - name: FFmpeg decoder build tools
         if: runner.os == 'Windows'
         run: python -m pip install meson==1.9.2 ninja==1.13.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Prepare native build paths
+        run: |
+          ffmpeg_root="${{ runner.temp }}/serein-ffmpeg"
+          echo "FFMPEG_DIR=$ffmpeg_root/prefix" >> "$GITHUB_ENV"
+          echo "FFMPEG_WORK=$ffmpeg_root/build" >> "$GITHUB_ENV"
+          echo "FFMPEG_CACHE=$ffmpeg_root/sources" >> "$GITHUB_ENV"
       - name: Build pinned FFmpeg encoders
         if: runner.os != 'Windows'
-        run: python3 scripts/build-ffmpeg.py
+        run: python3 scripts/build-ffmpeg.py --prefix "$FFMPEG_DIR" --work-dir "$FFMPEG_WORK" --cache-dir "$FFMPEG_CACHE"
       - name: Build pinned FFmpeg encoders (MSVC)
         if: runner.os == 'Windows'
         shell: msys2 {0}
-        run: python scripts/build-ffmpeg.py
+        run: python scripts/build-ffmpeg.py --prefix "$FFMPEG_DIR" --work-dir "$FFMPEG_WORK" --cache-dir "$FFMPEG_CACHE"
       - name: Make encoder DLLs available to offline tests
         if: runner.os == 'Windows'
         shell: pwsh
         run: '"$env:FFMPEG_DIR/bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append'
-      - name: Offline checks
+      - name: Offline checks (Windows)
+        if: runner.os == 'Windows'
         run: cargo xtask check
+      - name: Offline checks with native library paths
+        if: runner.os != 'Windows'
+        run: |
+          if [[ "$RUNNER_OS" == 'macOS' ]]; then
+            export DYLD_LIBRARY_PATH="$FFMPEG_DIR/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+          else
+            export LD_LIBRARY_PATH="$FFMPEG_DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          fi
+          cargo xtask check
       - name: FFmpeg native libraries and packaging regression (offline)
-        run: python packaging/ffmpeg/test_bundle.py
-      - uses: oven-sh/setup-bun@v2.2.0
+        run: |
+          if [[ "$RUNNER_OS" == 'Windows' ]]; then
+            python packaging/ffmpeg/test_bundle.py
+          else
+            python3 packaging/ffmpeg/test_bundle.py
+          fi
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        if: runner.os != 'Windows' || runner.arch != 'ARM64'
         with:
           bun-version: 1.4.2
-      - run: bun tests/login-handoff.cjs
+      - name: Login handoff regression (offline)
+        run: |
+          if [[ "$RUNNER_OS" == 'Windows' && "$RUNNER_ARCH" == 'ARM64' ]]; then
+            node tests/login-handoff.cjs
+          else
+            bun tests/login-handoff.cjs
+          fi
       - name: Package app
         run: |
+          cargo build --locked -p xtask
+          rm -rf dist dist-installer release-assets
           cargo xtask package
           mkdir release-assets
           echo "ASSET=serein-$TAG-$RUNNER_OS-$RUNNER_ARCH" >> "$GITHUB_ENV"
@@ -155,7 +231,7 @@ jobs:
             dist/Serein.app/Contents/MacOS/serein --self-test-lavasr
           fi
       - name: Sign, notarize and verify Mac app
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && needs.prepare.outputs.macos_signed == 'true'
         env:
           MACOS_CERTIFICATE_BASE64: ${{ secrets.MACOS_CERTIFICATE_BASE64 }}
           MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
@@ -181,7 +257,7 @@ jobs:
           $installers = @(Get-ChildItem -Path "dist-installer/*-setup.exe" -File -ErrorAction SilentlyContinue)
           if ($installers.Count -ne 1) { throw "The Windows migration requires exactly one Setup.exe" }
           Copy-Item -LiteralPath $installers[0].FullName -Destination "release-assets/${env:ASSET}-Setup.exe"
-      - uses: actions/upload-artifact@v7.0.1
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: ${{ env.ASSET }}
           path: release-assets/*
@@ -206,19 +282,19 @@ jobs:
       GH_REPO: ${{ github.repository }}
       TAG: ${{ needs.prepare.outputs.tag }}
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: oven-sh/setup-bun@v2.2.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.4.2
       - run: bun install --cwd .github/release --frozen-lockfile --ignore-scripts
-      - uses: actions/download-artifact@v8.0.1
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: release-manifests
           path: .
-      - uses: actions/download-artifact@v8.0.1
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           pattern: serein-*
           path: release-assets
@@ -234,7 +310,7 @@ jobs:
 
   repositories:
     needs: [prepare, build, linux, publish]
-    if: needs.prepare.outputs.release == 'true'
+    if: needs.prepare.outputs.release == 'true' && needs.prepare.outputs.publish_repositories == 'true'
     permissions:
       contents: read
       pages: write

@@ -210,14 +210,8 @@ pub(crate) fn derive_key_pair<Crypto: HpkeCrypto>(
 /// the crypto provider's KDF — that way it works for any provider whose
 /// ML-KEM/X-Wing KEMs route through here.
 fn pq_derive_keypair_seed(alg: KemAlgorithm, ikm: &[u8], len: usize) -> Result<SecretBytes, Error> {
-    #[cfg(feature = "draft-connolly-cfrg-hpke-mlkem")]
-    let _ = alg;
-
-    // The deprecated `draft-connolly-cfrg-hpke-mlkem` derives the seed from the
-    // unlabeled `ikm`; every other (current) configuration labels it first with the
-    // `SHAKE256.LabeledDerive(ikm, "DeriveKeyPair", "", len)` input:
+    // Label `ikm` with the `SHAKE256.LabeledDerive(ikm, "DeriveKeyPair", "", len)` input:
     // `ikm ‖ "HPKE-v1" ‖ suite_id ‖ I2OSP(len(label),2) ‖ label ‖ I2OSP(L,2)`.
-    #[cfg(not(feature = "draft-connolly-cfrg-hpke-mlkem"))]
     let ikm = &SecretBytes::from(util::concat(&[
         ikm,
         crate::kdf::HPKE_VERSION,

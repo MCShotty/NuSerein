@@ -9,6 +9,7 @@ pub struct MembersDto {
 	#[serde(default)]
 	pub guild_id: Option<model::Id>,
 	pub owner_id: model::Id,
+	#[serde(deserialize_with = "crate::lossy::bounded_vec::<_, _, 9>")]
 	pub recipients: Vec<crate::UserDto>,
 }
 

@@ -27,6 +27,59 @@ pub(super) struct RowActions<'a> {
 	pub(super) editing: &'a mut Option<(Id, Id, String)>,
 	pub(super) deleting: &'a mut Option<(Id, Id)>,
 	pub(super) selected_reply: &'a mut Option<Id>,
+	pub(super) active_toolbar: &'a mut Option<(Id, egui::Rect)>,
+}
+
+fn hover_toolbar_ui(
+	ui: &mut egui::Ui,
+	channel: Id,
+	toolbar_rect: egui::Rect,
+	clip: egui::Rect,
+	colors: &crate::design::Palette,
+) -> egui::Ui {
+	// Paint and hit-test the floating action bar on a sublayer directly above the
+	// timeline rows so adjacent row selection bands and touch-scroll backgrounds
+	// cannot paint over it or steal drag/press interactions before button clicks fire.
+	let parent = ui.layer_id();
+	let mut builder = egui::UiBuilder::new()
+		.id_salt("hover-actions")
+		.max_rect(toolbar_rect)
+		.layout(egui::Layout::left_to_right(egui::Align::Center));
+	if ui
+		.ctx()
+		.memory(|memory| memory.areas().parent_layer(parent).is_none())
+	{
+		let layer = egui::LayerId::new(
+			parent.order,
+			egui::Id::unique(("timeline-hover-actions", channel)),
+		);
+		ui.ctx().set_sublayer(parent, layer);
+		builder = builder.layer_id(layer);
+	}
+	let mut toolbar = ui.new_child(builder);
+	toolbar.set_clip_rect(clip);
+	toolbar.spacing_mut().item_spacing = egui::vec2(2.0, 0.0);
+	toolbar.spacing_mut().button_padding = egui::vec2(4.0, 2.0);
+	toolbar.spacing_mut().interact_size.y = 28.0;
+	toolbar
+		.painter()
+		.rect_filled(toolbar_rect, 6.0, colors.raised);
+	toolbar.painter().rect_stroke(
+		toolbar_rect,
+		6.0,
+		egui::Stroke::new(1.0, colors.border),
+		egui::StrokeKind::Inside,
+	);
+	// Absorb drag hits across the entire bar so ScrollArea (DRAG-only on touch-capable
+	// systems) and underlying row select::Surface bands never start a drag on button press.
+	// Using CLICK | DRAG (without FOCUSABLE) preserves keyboard Tab order and defers drag
+	// decisions while the pointer remains inside the bar.
+	toolbar.interact(
+		toolbar_rect,
+		toolbar.scope_id().with("backdrop"),
+		egui::Sense::CLICK | egui::Sense::DRAG,
+	);
+	toolbar
 }
 
 impl TimelineView {
@@ -45,6 +98,7 @@ impl TimelineView {
 			editing,
 			deleting,
 			selected_reply,
+			active_toolbar,
 		} = actions;
 		let MessageRow {
 			message,
@@ -117,23 +171,19 @@ impl TimelineView {
 						reference_spine(ui, &colors);
 						let avatar = avatars.show(ui, &interaction.user, 16.0, state.demo);
 						surface.keep(&avatar);
-						let name = ui.add(
-							egui::Label::new(
-								RichText::new(&interaction.user.name)
-									.size(13.0)
-									.family(crate::design::semibold_family(ui.ctx()))
-									.color(colors.text),
-							)
-							.truncate(),
+						let name = crate::design::truncated_label(
+							ui,
+							RichText::new(&interaction.user.name)
+								.size(13.0)
+								.family(crate::design::semibold_family(ui.ctx()))
+								.color(colors.text),
 						);
 						surface.keep(&name);
-						let used = ui.add(
-							egui::Label::new(
-								RichText::new(crate::i18n::translate("timeline-command-used"))
-									.size(13.0)
-									.color(colors.muted),
-							)
-							.truncate(),
+						let used = crate::design::truncated_label(
+							ui,
+							RichText::new(crate::i18n::translate("timeline-command-used"))
+								.size(13.0)
+								.color(colors.muted),
 						);
 						surface.keep(&used);
 						let label = if interaction.command.is_empty() {
@@ -146,14 +196,12 @@ impl TimelineView {
 							.corner_radius(3)
 							.inner_margin(egui::Margin::symmetric(4, 0))
 							.show(ui, |ui| {
-								ui.add(
-									egui::Label::new(
-										RichText::new(label)
-											.size(13.0)
-											.family(crate::design::semibold_family(ui.ctx()))
-											.color(colors.mention_text),
-									)
-									.truncate(),
+								crate::design::truncated_label(
+									ui,
+									RichText::new(label)
+										.size(13.0)
+										.family(crate::design::semibold_family(ui.ctx()))
+										.color(colors.mention_text),
 								)
 							})
 							.inner;
@@ -172,16 +220,14 @@ impl TimelineView {
 							|| state.reply_preview_status(reply)
 								== client_core::reply_previews::Status::Deleted
 						{
-							let deleted = ui.add(
-								egui::Label::new(
-									RichText::new(crate::i18n::translate(
-										"timeline-show-with-scroll-message-deleted",
-									))
-									.size(13.0)
-									.italics()
-									.color(colors.muted),
-								)
-								.truncate(),
+							let deleted = crate::design::truncated_label(
+								ui,
+								RichText::new(crate::i18n::translate(
+									"timeline-show-with-scroll-message-deleted",
+								))
+								.size(13.0)
+								.italics()
+								.color(colors.muted),
 							);
 							surface.keep(&deleted);
 						} else if let Some(restriction) = state
@@ -355,14 +401,34 @@ impl TimelineView {
 										avatars,
 										state.demo,
 									);
+									let elided = preview_galley.elided;
+									crate::design::focus_outline(ui, &reply_preview, 4);
 									let reply_preview = reply_preview
 										.on_hover_cursor(egui::CursorIcon::PointingHand)
-										.on_hover_text(crate::i18n::translate(
-											"timeline-show-with-scroll-view-original-message",
-										))
-										.on_disabled_hover_text(crate::i18n::translate(
-											"timeline-show-with-scroll-wait-for-readable-current-message-history",
-										));
+										.on_hover_text_with(|| {
+											let action = crate::i18n::translate(
+												"timeline-show-with-scroll-view-original-message",
+											);
+											if elided && !accessible.is_empty() {
+												format!("{accessible}\n{action}")
+											} else {
+												action
+											}
+										})
+										.on_disabled_hover_text(
+											if elided && !accessible.is_empty() {
+												format!(
+													"{accessible}\n{}",
+													crate::i18n::translate(
+														"timeline-show-with-scroll-wait-for-readable-current-message-history",
+													)
+												)
+											} else {
+												crate::i18n::translate(
+													"timeline-show-with-scroll-wait-for-readable-current-message-history",
+												)
+											},
+										);
 									surface.keep(&reply_preview);
 									if failed {
 										let retry = ui.small_button(retry_label);
@@ -778,6 +844,8 @@ impl TimelineView {
 												audio: &mut self.audio,
 												video: &mut self.video,
 											},
+											profile,
+											&mut self.channel_reference,
 										)
 									});
 									surface.exclude(shown.response.rect);
@@ -1148,24 +1216,8 @@ impl TimelineView {
 					),
 					clip,
 				);
-				let mut toolbar = ui.new_child(
-					egui::UiBuilder::new()
-						.id_salt("hover-actions")
-						.max_rect(toolbar_rect)
-						.layout(egui::Layout::left_to_right(egui::Align::Center)),
-				);
-				toolbar.spacing_mut().item_spacing = egui::vec2(2.0, 0.0);
-				toolbar.spacing_mut().button_padding = egui::vec2(4.0, 2.0);
-				toolbar.spacing_mut().interact_size.y = 28.0;
-				toolbar
-					.painter()
-					.rect_filled(toolbar_rect, 6.0, colors.raised);
-				toolbar.painter().rect_stroke(
-					toolbar_rect,
-					6.0,
-					egui::Stroke::new(1.0, colors.border),
-					egui::StrokeKind::Inside,
-				);
+				let mut toolbar =
+					hover_toolbar_ui(ui, message.channel, toolbar_rect, clip, &colors);
 				let menu =
 					action_button(&mut toolbar, crate::icons::Icon::More, "profiles-show-more");
 				menu.widget_info(|| {
@@ -1201,7 +1253,9 @@ impl TimelineView {
 					}
 					None => {}
 				}
-				self.toolbar = Some((id, toolbar_rect));
+				if hovered || retained || context_menu || active_toolbar.is_none() {
+					*active_toolbar = Some((id, toolbar_rect));
+				}
 			} else {
 				let react = state.can_open_reaction_picker(id);
 				// Holding Shift exposes direct actions alongside the menu.
@@ -1232,25 +1286,10 @@ impl TimelineView {
 					),
 					clip,
 				);
-				// A child overlay keeps hover from changing wrapping or cached row heights.
-				let mut toolbar = ui.new_child(
-					egui::UiBuilder::new()
-						.id_salt("hover-actions")
-						.max_rect(toolbar_rect)
-						.layout(egui::Layout::left_to_right(egui::Align::Center)),
-				);
-				toolbar.spacing_mut().item_spacing = egui::vec2(2.0, 0.0);
-				toolbar.spacing_mut().button_padding = egui::vec2(4.0, 2.0);
-				toolbar.spacing_mut().interact_size.y = 28.0;
-				toolbar
-					.painter()
-					.rect_filled(toolbar_rect, 6.0, colors.raised);
-				toolbar.painter().rect_stroke(
-					toolbar_rect,
-					6.0,
-					egui::Stroke::new(1.0, colors.border),
-					egui::StrokeKind::Inside,
-				);
+				// A sublayer overlay keeps hover from changing wrapping or cached row heights
+				// while staying above adjacent rows and scroll-area drag surfaces.
+				let mut toolbar =
+					hover_toolbar_ui(ui, message.channel, toolbar_rect, clip, &colors);
 				if react && !shift {
 					let quick = self.menu.quick(
 						state,
@@ -1261,8 +1300,10 @@ impl TimelineView {
 					let mut last = egui::Rect::NOTHING;
 					for (index, emoji) in quick.into_iter().take(3).enumerate() {
 						let (emoji, reacted, enabled) = quick_reaction_emoji(state, message, emoji);
+						// A new ranking can replace the glyph under a held pointer. An old
+						// press must not be delivered to the replacement occupying its slot.
 						let response = toolbar
-							.push_id(("quick-reaction", index), |ui| {
+							.push_id(("quick-reaction", index, &emoji), |ui| {
 								ui.add_enabled_ui(enabled, |ui| {
 									crate::reactions::quick_button(
 										ui, &emoji, reacted, avatars, state.demo,
@@ -1507,7 +1548,9 @@ impl TimelineView {
 							.unwrap_or(crate::reactions::QUICK_DEFAULTS),
 					),
 				);
-				self.toolbar = Some((id, toolbar_rect));
+				if hovered || retained || context_menu || active_toolbar.is_none() {
+					*active_toolbar = Some((id, toolbar_rect));
+				}
 			}
 		}
 		if selected_reply.or(state.reply_target()) == Some(id)

@@ -7,14 +7,29 @@ use crate::{
 };
 use model::{Id, permissions as p, soundboard::Sound};
 use std::time::{Duration, Instant};
+#[path = "soundboard_settings.rs"]
+mod settings;
+pub use settings::{
+	MAX_SYNCED_FAVORITES, Settings, SettingsAction, SettingsResult, SettingsScope, SettingsWork,
+};
 pub const MAX_PLAYBACK_LATENESS: Duration = Duration::from_secs(3);
 /// Largest accepted catalog response.
 pub const MAX_WIRE_BYTES: usize = 256 * 1024;
+/// Bounded number of concurrent visual voice-channel effect badges.
+pub const MAX_ACTIVE_EFFECTS: usize = 16;
+/// How long an incoming soundboard or emoji voice effect badge stays visible.
+pub const EFFECT_DURATION: Duration = Duration::from_secs(4);
+pub use model::soundboard::MAX_FAVORITES;
 pub enum Request {
+	Settings(SettingsWork),
 	Default {
 		request: u64,
 	},
 	Guild {
+		guild: Id,
+		request: u64,
+	},
+	ExternalGuild {
 		guild: Id,
 		request: u64,
 	},
@@ -26,8 +41,30 @@ pub enum Request {
 		/// Required by the service only for a sound owned by another server.
 		source_guild: Option<Id>,
 	},
+	/// Automatic entrance sound sent once on initial join into a server voice channel.
+	SendEntrance {
+		request: u64,
+		call: u64,
+		channel: Id,
+		sound: Id,
+		source_guild: Option<Id>,
+	},
+	/// Explicit emoji-only voice channel reaction (`POST /channels/{id}/voice-channel-effects`).
+	SendEmojiEffect {
+		request: u64,
+		call: u64,
+		channel: Id,
+		emoji_id: Option<Id>,
+		emoji_name: String,
+		animation_type: u8,
+		animation_id: u8,
+	},
 }
 pub enum Event {
+	Settings {
+		work: SettingsWork,
+		result: Result<SettingsResult, Failure>,
+	},
 	Default {
 		request: u64,
 		result: Result<Vec<Sound>, Failure>,
@@ -43,12 +80,21 @@ pub enum Event {
 		sound: Id,
 		result: Result<(), Failure>,
 	},
-	/// Another participant played a sound in a voice channel. Not retained.
+	EmojiSent {
+		request: u64,
+		channel: Id,
+		result: Result<(), Failure>,
+	},
+	/// Another participant (or this account) played a sound or emoji reaction in voice.
 	Effect {
 		channel: Id,
 		user: Id,
-		sound: Id,
+		sound: Option<Id>,
 		volume: f32,
+		emoji_id: Option<Id>,
+		emoji_name: Option<String>,
+		animation_type: Option<u8>,
+		animation_id: Option<u8>,
 	},
 	/// A server's sounds changed; its catalog is reloaded when next shown.
 	Changed(Id),
@@ -56,12 +102,16 @@ pub enum Event {
 impl Event {
 	pub fn bytes(&self) -> usize {
 		match self {
+			Self::Settings {
+				result: Ok(result), ..
+			} => result.bytes(),
 			Self::Default {
 				result: Ok(sounds), ..
 			}
 			| Self::Guild {
 				result: Ok(sounds), ..
 			} => model::soundboard::sound_bytes(sounds),
+			Self::Effect { emoji_name, .. } => emoji_name.as_ref().map_or(0, String::capacity),
 			_ => 0,
 		}
 	}
@@ -119,22 +169,73 @@ pub struct Pending {
 	sound: Id,
 	call: u64,
 	requested: Instant,
+	source_guild: Option<Id>,
+}
+struct ExternalCatalog {
+	guild: Id,
+	channel: Id,
+	call: u64,
+	catalog: Catalog,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveEffect {
+	pub channel: Id,
+	pub user: Id,
+	pub sound: Option<Id>,
+	pub emoji_id: Option<Id>,
+	pub emoji_name: Option<String>,
+	pub expires_at: Instant,
 }
 #[derive(Default)]
 pub struct Soundboard {
+	pub settings: Settings,
 	/// Monotonic within the account generation, including interrupted requests.
 	pub sequence: u64,
 	pub default: Catalog,
 	/// Sounds of the one server whose voice channel was last shown.
 	pub guild: Option<(Id, Catalog)>,
+	// An explicitly chosen source for this call only. No catalog fan-out.
+	external: Option<ExternalCatalog>,
+	// Per-account identities only. Restoring a favorite never admits audio playback.
+	favorites: Vec<model::soundboard::Favorite>,
+	pub favorites_changed: bool,
+	/// None until local storage resolves; false when changes are session-only.
+	pub favorites_storage: Option<bool>,
 	/// One unanswered play request; another waits for its outcome.
 	pub sending: Option<Pending>,
+	/// One unanswered emoji-only voice effect request.
+	emoji_sending: Option<(u64, u64, Id)>,
+	/// Call request IDs that already triggered entrance load/send once (never repeated on reconnect).
+	entrance_load_requested_call: Option<u64>,
+	entrance_triggered_call: Option<u64>,
+	/// Last locally played own sound, used to avoid double-playing echoed VOICE_CHANNEL_EFFECT_SEND.
+	recent_local_send: Option<(Id, Id, Instant)>,
+	/// Bounded recent visual sound/emoji effects for participant badges.
+	active_effects: Vec<ActiveEffect>,
 	pub error: Option<&'static str>,
 }
 impl Soundboard {
 	fn next_request(&mut self) -> u64 {
 		self.sequence = self.sequence.wrapping_add(1).max(1);
 		self.sequence
+	}
+	pub fn is_favorite(&self, sound: &Sound) -> bool {
+		self.favorites.contains(&(sound.guild, sound.id))
+	}
+	pub fn favorites(&self) -> &[model::soundboard::Favorite] {
+		&self.favorites
+	}
+
+	pub fn restore_favorites(&mut self, favorites: Vec<model::soundboard::Favorite>) -> bool {
+		if self.favorites_changed || !model::soundboard::valid_favorites(&favorites) {
+			return false;
+		}
+		self.favorites = favorites;
+		true
+	}
+
+	pub fn favorites_full(&self) -> bool {
+		self.favorites.len() == MAX_FAVORITES
 	}
 	pub fn sound(&self, id: Id) -> Option<&Sound> {
 		self.default
@@ -146,6 +247,8 @@ impl Soundboard {
 }
 impl State {
 	pub(crate) fn interrupt_soundboard(&mut self) {
+		self.soundboard.settings.interrupt();
+		self.soundboard.external = None;
 		self.soundboard.default.interrupt();
 		if let Some((_, catalog)) = &mut self.soundboard.guild {
 			catalog.interrupt();
@@ -153,6 +256,9 @@ impl State {
 		if self.soundboard.sending.take().is_some() {
 			self.soundboard.error = Some("Soundboard request interrupted; try again");
 		}
+		self.soundboard.emoji_sending = None;
+		self.soundboard.recent_local_send = None;
+		self.soundboard.active_effects.clear();
 	}
 	/// The connected server voice channel and its guild; private calls have no soundboard.
 	pub fn soundboard_channel(&self) -> Option<(Id, Id)> {
@@ -183,8 +289,127 @@ impl State {
 			None
 		}
 	}
+	/// The service-reported full Nitro tier and the destination permission are both needed.
+	pub fn external_soundboard_unavailable(&self) -> Option<&'static str> {
+		self.soundboard_unavailable().or_else(|| {
+			let (channel, _) = self.soundboard_channel()?;
+			if self.permission(channel, p::USE_EXTERNAL_SOUNDS) != Some(true) {
+				Some("voice-soundboard-external-permission")
+			} else if self.premium_type != 2 {
+				Some("voice-soundboard-external-tier")
+			} else {
+				None
+			}
+		})
+	}
+	fn external_soundboard_scope(&self, source: Id) -> Option<(Id, u64)> {
+		let (channel, destination) = self.soundboard_channel()?;
+		(source != destination
+			&& self.external_soundboard_unavailable().is_none()
+			&& self.guild(source).is_some())
+		.then_some((channel, self.voice.active.as_ref()?.request))
+	}
+	pub fn external_soundboard(&self) -> Option<(Id, &Catalog)> {
+		let entry = self.soundboard.external.as_ref()?;
+		(self.external_soundboard_scope(entry.guild) == Some((entry.channel, entry.call)))
+			.then_some((entry.guild, &entry.catalog))
+	}
+	/// Called by an explicit source selection or retry, never by opening the picker.
+	pub fn choose_soundboard_source(&mut self, source: Option<Id>) -> Option<Command> {
+		let Some(guild) = source else {
+			self.soundboard.external = None;
+			return None;
+		};
+		let (channel, call) = self.external_soundboard_scope(guild)?;
+		if self.external_soundboard().map(|(id, _)| id) != Some(guild) {
+			self.soundboard.external = Some(ExternalCatalog {
+				guild,
+				channel,
+				call,
+				catalog: Catalog::default(),
+			});
+		}
+		let catalog = &mut self.soundboard.external.as_mut()?.catalog;
+		catalog.error = None;
+		if !catalog.begin() {
+			return None;
+		}
+		let request = self.soundboard.next_request();
+		self.soundboard.external.as_mut()?.catalog.request = request;
+		Some(Command::Soundboard(Request::ExternalGuild {
+			guild,
+			request,
+		}))
+	}
+	pub(crate) fn retire_external_soundboard(&mut self) {
+		if self.external_soundboard().is_none() {
+			self.soundboard.external = None;
+		}
+	}
+	fn external_sound(&self, guild: Id, sound: Id) -> Option<&Sound> {
+		let (source, catalog) = self.external_soundboard()?;
+		if source != guild || !catalog.loaded {
+			return None;
+		}
+		catalog
+			.sounds
+			.iter()
+			.find(|entry| entry.id == sound && entry.available)
+	}
+	/// Removing a saved key needs no catalog or playback permission. The key is account-local.
+	pub fn remove_device_soundboard_favorite(&mut self, key: (Option<Id>, Id)) -> bool {
+		let Some(index) = self
+			.soundboard
+			.favorites
+			.iter()
+			.position(|item| *item == key)
+		else {
+			return false;
+		};
+		self.soundboard.favorites.remove(index);
+		self.soundboard.favorites_changed = true;
+		true
+	}
+
+	pub fn can_add_device_soundboard_favorite(&self, sound: &Sound) -> bool {
+		let Some((_, destination)) = self.soundboard_channel() else {
+			return false;
+		};
+		if !sound.available || self.soundboard.favorites_full() {
+			return false;
+		}
+		match sound.guild {
+			None => {
+				self.soundboard.default.loaded && self.soundboard.default.sounds.contains(sound)
+			}
+			Some(source) if source == destination => {
+				self.soundboard
+					.guild
+					.as_ref()
+					.is_some_and(|(guild, catalog)| {
+						*guild == source && catalog.loaded && catalog.sounds.contains(sound)
+					})
+			}
+			Some(source) => self.external_sound(source, sound.id) == Some(sound),
+		}
+	}
+
+	/// Favorite only a current catalog entry. This never sends a service command.
+	pub fn toggle_soundboard_favorite(&mut self, sound: &Sound) -> bool {
+		let key = (sound.guild, sound.id);
+		if self.remove_device_soundboard_favorite(key) {
+			return true;
+		}
+		if !self.can_add_device_soundboard_favorite(sound) {
+			return false;
+		}
+		self.soundboard.favorites.push(key);
+		self.soundboard.favorites_changed = true;
+		true
+	}
 	/// Load the catalogs for the connected channel once; at most two bounded reads.
 	pub fn request_soundboard(&mut self) -> [Option<Command>; 2] {
+		self.retire_external_soundboard();
 		let Some((_, guild)) = self.soundboard_channel() else {
 			return [None, None];
 		};
@@ -221,7 +446,6 @@ impl State {
 		if let Some((_, catalog)) = &mut self.soundboard.guild {
 			catalog.error = None;
 		}
-		self.soundboard.error = None;
 	}
 	pub fn soundboard_sending(&self, sound: Id) -> bool {
 		self.soundboard.sending.is_some_and(|pending| {
@@ -232,7 +456,7 @@ impl State {
 		})
 	}
 	pub fn can_play_sound(&self, sound: &Sound) -> bool {
-		let Some((channel, guild)) = self.soundboard_channel() else {
+		let Some((_, guild)) = self.soundboard_channel() else {
 			return false;
 		};
 		sound.valid()
@@ -244,7 +468,10 @@ impl State {
 			}) && self.soundboard_unavailable().is_none()
 			&& (sound.guild.is_none()
 				|| sound.guild == Some(guild)
-				|| self.permission(channel, p::USE_EXTERNAL_SOUNDS) == Some(true))
+				|| sound
+					.guild
+					.and_then(|source| self.external_sound(source, sound.id))
+					== Some(sound))
 	}
 	pub fn play_sound(&mut self, sound: &Sound) -> Option<Command> {
 		if !self.can_play_sound(sound) {
@@ -253,12 +480,14 @@ impl State {
 		let (channel, guild) = self.soundboard_channel()?;
 		let call = self.voice.active.as_ref()?.request;
 		let request = self.soundboard.next_request();
+		let source_guild = sound.guild.filter(|owner| *owner != guild);
 		self.soundboard.sending = Some(Pending {
 			channel,
 			sound: sound.id,
 			request,
 			call,
 			requested: Instant::now(),
+			source_guild,
 		});
 		self.soundboard.error = None;
 		Some(Command::Soundboard(Request::Send {
@@ -266,8 +495,186 @@ impl State {
 			call,
 			channel,
 			sound: sound.id,
-			source_guild: sound.guild.filter(|owner| *owner != guild),
+			source_guild,
 		}))
+	}
+	/// Automatically loads and fires the configured entrance sound at most once per initial join
+	/// into a regular server voice channel (never on reconnect or rekey).
+	pub fn poll_entrance_sound(&mut self) -> Option<Command> {
+		if self.demo || self.auth != AuthState::Authenticated || !self.gateway_connected {
+			return None;
+		}
+		let call = self.voice.active.as_ref()?;
+		if !matches!(call.phase, Phase::Connected | Phase::Waiting)
+			|| call.reconnecting.is_some()
+			|| call.deafened
+			|| call.server_deafened
+			|| call.muted
+			|| call.server_muted
+		{
+			return None;
+		}
+		let guild = call.guild?;
+		let channel = call.channel;
+		let call_request = call.request;
+		let initial_request = call.initial_request;
+		if self.soundboard.entrance_triggered_call == Some(initial_request) {
+			return None;
+		}
+		// Regular guild voice channels only (not Stage channels, kind 13).
+		if self.channel(channel).is_none_or(|c| c.kind != 2)
+			|| self.permission(channel, p::SPEAK | p::USE_SOUNDBOARD) != Some(true)
+		{
+			self.soundboard.entrance_triggered_call = Some(initial_request);
+			return None;
+		}
+		let Some(server_override) = self.soundboard.settings.entrance(guild) else {
+			if self.entrance_sound_eligible()
+				&& self.soundboard.entrance_load_requested_call != Some(initial_request)
+				&& let Some(command) =
+					self.request_soundboard_settings(SettingsAction::LoadEntrance)
+			{
+				self.soundboard.entrance_load_requested_call = Some(initial_request);
+				return Some(command);
+			}
+			return None;
+		};
+		let Some((source_guild, sound_id)) =
+			server_override.or_else(|| self.soundboard.settings.global_entrance().flatten())
+		else {
+			self.soundboard.entrance_triggered_call = Some(initial_request);
+			return None;
+		};
+		if sound_id.0 == 0 {
+			self.soundboard.entrance_triggered_call = Some(initial_request);
+			return None;
+		}
+		let external = source_guild.filter(|owner| *owner != guild);
+		if external.is_some() && self.external_soundboard_unavailable().is_some() {
+			self.soundboard.entrance_triggered_call = Some(initial_request);
+			return None;
+		}
+		if self.soundboard.sending.is_some() {
+			return None;
+		}
+		self.soundboard.entrance_triggered_call = Some(initial_request);
+		let request = self.soundboard.next_request();
+		self.soundboard.sending = Some(Pending {
+			channel,
+			sound: sound_id,
+			request,
+			call: call_request,
+			requested: Instant::now(),
+			source_guild: external,
+		});
+		Some(Command::Soundboard(Request::SendEntrance {
+			request,
+			call: call_request,
+			channel,
+			sound: sound_id,
+			source_guild: external,
+		}))
+	}
+	pub fn can_send_voice_emoji_effect(&self) -> bool {
+		let Some((channel, _)) = self.soundboard_channel() else {
+			return false;
+		};
+		let Some(call) = self.voice.active.as_ref() else {
+			return false;
+		};
+		(self.demo || (self.auth == AuthState::Authenticated && self.gateway_connected))
+			&& !call.deafened
+			&& !call.server_deafened
+			&& call.reconnecting.is_none()
+			&& self.channel(channel).is_some_and(|c| c.kind == 2)
+			&& self.soundboard.emoji_sending.is_none()
+	}
+	pub fn send_voice_emoji_effect(
+		&mut self,
+		emoji_name: String,
+		emoji_id: Option<Id>,
+	) -> Option<Command> {
+		if !self.can_send_voice_emoji_effect()
+			|| emoji_name.is_empty()
+			|| emoji_name.len() > 64
+			|| emoji_name.chars().any(char::is_control)
+			|| emoji_id.is_some_and(|id| id.0 == 0)
+		{
+			return None;
+		}
+		let (channel, _) = self.soundboard_channel()?;
+		let call = self.voice.active.as_ref()?.request;
+		let request = self.soundboard.next_request();
+		self.soundboard.emoji_sending = Some((request, call, channel));
+		if let Some(me) = self.user.as_ref().map(|u| u.id) {
+			self.record_voice_effect(
+				channel,
+				me,
+				None,
+				emoji_id,
+				Some(emoji_name.clone()),
+				Instant::now(),
+			);
+		}
+		Some(Command::Soundboard(Request::SendEmojiEffect {
+			request,
+			call,
+			channel,
+			emoji_id,
+			emoji_name,
+			animation_type: 1,
+			animation_id: 0,
+		}))
+	}
+	fn record_voice_effect(
+		&mut self,
+		channel: Id,
+		user: Id,
+		sound: Option<Id>,
+		emoji_id: Option<Id>,
+		emoji_name: Option<String>,
+		now: Instant,
+	) {
+		self.soundboard
+			.active_effects
+			.retain(|e| e.expires_at > now);
+		self.soundboard
+			.active_effects
+			.retain(|e| !(e.channel == channel && e.user == user));
+		if self.soundboard.active_effects.len() >= MAX_ACTIVE_EFFECTS {
+			self.soundboard.active_effects.remove(0);
+		}
+		self.soundboard.active_effects.push(ActiveEffect {
+			channel,
+			user,
+			sound,
+			emoji_id,
+			emoji_name,
+			expires_at: now + EFFECT_DURATION,
+		});
+	}
+	pub fn active_voice_effect(&self, channel: Id, user: Id) -> Option<&ActiveEffect> {
+		let now = Instant::now();
+		self.soundboard
+			.active_effects
+			.iter()
+			.rev()
+			.find(|e| e.channel == channel && e.user == user && e.expires_at > now)
+	}
+	pub fn prune_voice_effects(&mut self, now: Instant) -> Option<Duration> {
+		self.soundboard
+			.active_effects
+			.retain(|e| e.expires_at > now);
+		self.soundboard
+			.active_effects
+			.iter()
+			.map(|e| e.expires_at.saturating_duration_since(now))
+			.min()
+	}
+	pub fn is_recent_local_soundboard_send(&self, channel: Id, sound: Id) -> bool {
+		self.soundboard.recent_local_send.is_some_and(|(c, s, at)| {
+			c == channel && s == sound && at.elapsed() <= MAX_PLAYBACK_LATENESS
+		})
 	}
 	/// Recheck queued requests against the active call and current permissions.
 	pub fn soundboard_command_allowed(&self, action: &Request) -> bool {
@@ -275,6 +682,7 @@ impl State {
 			return false;
 		}
 		match action {
+			Request::Settings(work) => self.soundboard_settings_allowed(*work),
 			Request::Default { request } => {
 				*request != 0
 					&& self.soundboard.default.loading
@@ -287,6 +695,12 @@ impl State {
 						.is_some_and(|(_, current)| current == *guild)
 					&& self.soundboard.guild.as_ref().is_some_and(|(id, catalog)| {
 						id == guild && catalog.loading && catalog.request == *request
+					})
+			}
+			Request::ExternalGuild { guild, request } => {
+				*request != 0
+					&& self.external_soundboard().is_some_and(|(id, catalog)| {
+						id == *guild && catalog.loading && catalog.request == *request
 					})
 			}
 			Request::Send {
@@ -303,14 +717,58 @@ impl State {
 							&& pending.call == *call
 							&& pending.channel == *channel
 							&& pending.sound == *sound
+							&& pending.source_guild == *source_guild
 							&& self.voice.active.as_ref().is_some_and(|call| {
 								call.channel == *channel && call.request == pending.call
 							})
-					}) && source_guild.is_none_or(|id| {
-					id.0 != 0 && self.permission(*channel, p::USE_EXTERNAL_SOUNDS) == Some(true)
-				})
+					}) && source_guild.is_none_or(|id| self.external_sound(id, *sound).is_some())
+			}
+			Request::SendEntrance {
+				request,
+				call,
+				channel,
+				sound,
+				source_guild,
+			} => {
+				*request != 0
+					&& self.soundboard_unavailable().is_none()
+					&& self.soundboard.sending.is_some_and(|pending| {
+						pending.request == *request
+							&& pending.call == *call
+							&& pending.channel == *channel
+							&& pending.sound == *sound
+							&& pending.source_guild == *source_guild
+							&& self.voice.active.as_ref().is_some_and(|active| {
+								active.channel == *channel && active.request == pending.call
+							})
+					}) && source_guild.is_none_or(|_| self.external_soundboard_unavailable().is_none())
+			}
+			Request::SendEmojiEffect {
+				request,
+				call,
+				channel,
+				emoji_name,
+				..
+			} => {
+				*request != 0
+					&& !emoji_name.is_empty()
+					&& emoji_name.len() <= 64
+					&& self.soundboard.emoji_sending == Some((*request, *call, *channel))
+					&& self
+						.voice
+						.active
+						.as_ref()
+						.is_some_and(|active| active.channel == *channel && active.request == *call)
 			}
 		}
+	}
+	pub fn sent_soundboard_volume(&self, sound: Id) -> f32 {
+		self.soundboard
+			.sending
+			.and_then(|pending| pending.source_guild)
+			.and_then(|source| self.external_sound(source, sound))
+			.or_else(|| self.soundboard.sound(sound))
+			.map_or(1.0, |sound| sound.volume)
 	}
 	/// Called before reducing an acknowledgement, so an old call cannot play into a new one.
 	pub fn soundboard_playback_current(&self, event: &Event) -> bool {
@@ -323,7 +781,11 @@ impl State {
 			return false;
 		};
 		match event {
-			Event::Effect { channel, .. } => *channel == call.channel,
+			Event::Effect {
+				channel,
+				sound: Some(_),
+				..
+			} => *channel == call.channel,
 			Event::Sent {
 				request,
 				channel,
@@ -336,6 +798,10 @@ impl State {
 					&& pending.call == call.request
 					&& call.channel == *channel
 					&& pending.requested.elapsed() <= MAX_PLAYBACK_LATENESS
+					&& (self.soundboard.entrance_triggered_call == Some(call.request)
+						|| pending
+							.source_guild
+							.is_none_or(|id| self.external_sound(id, *sound).is_some()))
 			}),
 			_ => false,
 		}
@@ -343,9 +809,19 @@ impl State {
 	pub(crate) fn soundboard_rejected(&mut self, request: &Request) {
 		const MESSAGE: &str = "Soundboard request was not queued; try again";
 		match request {
+			Request::Settings(work) => self.soundboard_settings_rejected(*work),
 			Request::Default { request } if self.soundboard.default.request == *request => {
 				self.soundboard.default.loading = false;
 				self.soundboard.default.error = Some(MESSAGE);
+			}
+			Request::ExternalGuild { guild, request } => {
+				if let Some(entry) = &mut self.soundboard.external
+					&& entry.guild == *guild
+					&& entry.catalog.request == *request
+				{
+					entry.catalog.loading = false;
+					entry.catalog.error = Some(MESSAGE);
+				}
 			}
 			Request::Guild { guild, request } => {
 				if let Some((id, catalog)) = &mut self.soundboard.guild
@@ -360,6 +836,12 @@ impl State {
 				sound,
 				request,
 				..
+			}
+			| Request::SendEntrance {
+				channel,
+				sound,
+				request,
+				..
 			} if self.soundboard.sending.is_some_and(|pending| {
 				pending.request == *request
 					&& pending.channel == *channel
@@ -369,11 +851,26 @@ impl State {
 				self.soundboard.sending = None;
 				self.soundboard.error = Some(MESSAGE);
 			}
+			Request::SendEmojiEffect {
+				request, channel, ..
+			} if self
+				.soundboard
+				.emoji_sending
+				.is_some_and(|(req, _, ch)| req == *request && ch == *channel) =>
+			{
+				self.soundboard.emoji_sending = None;
+			}
 			_ => {}
 		}
 	}
 	/// Mark the call panel's copy of a server's sounds for another read.
 	pub(crate) fn call_sounds_changed(&mut self, guild: Id) {
+		if let Some(entry) = &mut self.soundboard.external
+			&& entry.guild == guild
+		{
+			entry.catalog.stale = entry.catalog.loading;
+			entry.catalog.loaded = false;
+		}
 		if let Some((id, catalog)) = &mut self.soundboard.guild
 			&& *id == guild
 		{
@@ -383,7 +880,9 @@ impl State {
 		}
 	}
 	pub(crate) fn apply_soundboard(&mut self, event: Event) {
+		self.retire_external_soundboard();
 		match event {
+			Event::Settings { work, result } => self.apply_soundboard_settings(work, result),
 			Event::Default { request, result } => {
 				self.soundboard.default.finish(request, result, None)
 			}
@@ -392,7 +891,12 @@ impl State {
 				request,
 				result,
 			} => {
-				if let Some((id, catalog)) = &mut self.soundboard.guild
+				if let Some(entry) = &mut self.soundboard.external
+					&& entry.guild == guild
+					&& entry.catalog.request == request
+				{
+					entry.catalog.finish(request, result, Some(guild));
+				} else if let Some((id, catalog)) = &mut self.soundboard.guild
 					&& *id == guild
 				{
 					catalog.finish(request, result, Some(guild));
@@ -416,6 +920,21 @@ impl State {
 						.as_ref()
 						.is_some_and(|call| call.channel == channel && call.request == pending.call)
 					{
+						if result.is_ok() {
+							let now = Instant::now();
+							self.soundboard.recent_local_send = Some((channel, sound, now));
+							if let Some(me) = self.user.as_ref().map(|u| u.id) {
+								let info = self.soundboard.sound(sound).cloned();
+								self.record_voice_effect(
+									channel,
+									me,
+									Some(sound),
+									info.as_ref().and_then(|s| s.emoji_id),
+									info.and_then(|s| s.emoji_name),
+									now,
+								);
+							}
+						}
 						self.soundboard.error = result.err().map(|error| match error {
 							Failure::Forbidden => {
 								"Discord did not allow this sound in this channel"
@@ -426,7 +945,19 @@ impl State {
 					}
 				}
 			}
+			Event::EmojiSent {
+				request, channel, ..
+			} => {
+				if self
+					.soundboard
+					.emoji_sending
+					.is_some_and(|(req, _, ch)| req == request && ch == channel)
+				{
+					self.soundboard.emoji_sending = None;
+				}
+			}
 			Event::Changed(guild) => {
+				self.soundboard.settings.catalog_changed(guild);
 				self.call_sounds_changed(guild);
 				// The open management page reloads too, once its current request settles. A
 				// read in flight may predate the change, so its response keeps this marker.
@@ -434,7 +965,31 @@ impl State {
 					self.server_admin.sounds_stale = true;
 				}
 			}
-			Event::Effect { .. } => {}
+			Event::Effect {
+				channel,
+				user,
+				sound,
+				emoji_id,
+				emoji_name,
+				..
+			} => {
+				if self
+					.voice
+					.active
+					.as_ref()
+					.is_some_and(|call| call.channel == channel)
+					&& self.user_blocked(user) != Some(true)
+				{
+					self.record_voice_effect(
+						channel,
+						user,
+						sound,
+						emoji_id,
+						emoji_name,
+						Instant::now(),
+					);
+				}
+			}
 		}
 	}
 }
@@ -550,6 +1105,151 @@ mod tests {
 		});
 		state
 	}
+	#[test]
+	fn account_sound_settings_recheck_entitlement_and_never_enqueue_playback() {
+		let mut state = connected(ALLOWED);
+		assert!(
+			state
+				.request_soundboard_settings(SettingsAction::LoadEntrance)
+				.is_none()
+		);
+		state.premium_type = 2;
+		state.request_soundboard();
+		state.apply_soundboard(Event::Default {
+			request: state.soundboard.default.request,
+			result: Ok(vec![sound(1, None)]),
+		});
+		let Some(Command::Soundboard(Request::Settings(load))) =
+			state.request_soundboard_settings(SettingsAction::LoadEntrance)
+		else {
+			panic!("expected scoped entrance read");
+		};
+		state.apply_soundboard(Event::Settings {
+			work: load,
+			result: Ok(SettingsResult::Entrance(None, None)),
+		});
+		let action = SettingsAction::Entrance {
+			before: None,
+			after: Some((None, Id(1))),
+		};
+		let Some(Command::Soundboard(request @ Request::Settings(save))) =
+			state.request_soundboard_settings(action)
+		else {
+			panic!("expected settings-only save");
+		};
+		assert!(state.soundboard_command_allowed(&request));
+		state.premium_type = 0;
+		assert!(!state.soundboard_command_allowed(&request));
+		let result = Event::Settings {
+			work: save,
+			result: Ok(SettingsResult::Entrance(Some((None, Id(1))), None)),
+		};
+		assert!(!state.soundboard_playback_current(&result));
+		state.apply_soundboard(result);
+		assert_eq!(state.soundboard.settings.entrance(Id(9)), None);
+		assert!(state.soundboard.sending.is_none());
+	}
+
+	#[test]
+	fn global_entrance_settings_do_not_require_a_call_and_reject_stale_catalogs() {
+		let mut state = connected(ALLOWED);
+		state.voice.active = None;
+		assert!(
+			state
+				.request_soundboard_settings(SettingsAction::LoadGlobalEntrance)
+				.is_none()
+		);
+		state.premium_type = 2;
+		let Some(Command::Soundboard(Request::Settings(load))) =
+			state.request_soundboard_settings(SettingsAction::LoadGlobalEntrance)
+		else {
+			panic!("expected account read without a call")
+		};
+		assert_eq!(load.call_owner(), None);
+		state.apply_soundboard(Event::Settings {
+			work: load,
+			result: Ok(SettingsResult::Entrance(None, None)),
+		});
+		let Some(Command::Soundboard(Request::Settings(stale))) =
+			state.request_soundboard_settings(SettingsAction::EntranceCatalog(Some(Id(9))))
+		else {
+			panic!("expected guild catalog")
+		};
+		state.apply_soundboard(Event::Changed(Id(9)));
+		state.apply_soundboard(Event::Settings {
+			work: stale,
+			result: Ok(SettingsResult::Catalog(vec![sound(2, Some(9))])),
+		});
+		assert!(state.soundboard.settings.catalog().is_none());
+		let Some(Command::Soundboard(Request::Settings(catalog))) =
+			state.request_soundboard_settings(SettingsAction::EntranceCatalog(None))
+		else {
+			panic!("expected default catalog")
+		};
+		state.apply_soundboard(Event::Settings {
+			work: catalog,
+			result: Ok(SettingsResult::Catalog(vec![sound(1, None)])),
+		});
+		assert!(
+			state
+				.request_soundboard_settings(SettingsAction::GlobalEntrance {
+					before: None,
+					after: Some((Some(Id(9)), Id(1)))
+				})
+				.is_none()
+		);
+		let Some(Command::Soundboard(request @ Request::Settings(write))) = state
+			.request_soundboard_settings(SettingsAction::GlobalEntrance {
+				before: None,
+				after: Some((None, Id(1))),
+			})
+		else {
+			panic!("expected settings write, never a send")
+		};
+		assert!(state.soundboard_command_allowed(&request));
+		state.generation += 1;
+		assert!(!state.soundboard_command_allowed(&request));
+		let event = Event::Settings {
+			work: write,
+			result: Ok(SettingsResult::Entrance(Some((None, Id(1))), None)),
+		};
+		assert!(!state.soundboard_playback_current(&event));
+		state.apply_soundboard(event);
+		assert_ne!(
+			state.soundboard.settings.global_entrance(),
+			Some(Some((None, Id(1))))
+		);
+		assert!(state.soundboard.sending.is_none());
+	}
+
+	#[test]
+	fn synced_favorites_ignore_a_stale_call_or_account() {
+		let mut state = connected(ALLOWED);
+		let Some(Command::Soundboard(Request::Settings(stale))) =
+			state.request_soundboard_settings(SettingsAction::LoadFavorites)
+		else {
+			panic!("expected favorites read");
+		};
+		state.voice.active.as_mut().unwrap().request += 1;
+		let Some(Command::Soundboard(Request::Settings(current))) =
+			state.request_soundboard_settings(SettingsAction::LoadFavorites)
+		else {
+			panic!("expected replacement request");
+		};
+		state.apply_soundboard(Event::Settings {
+			work: stale,
+			result: Ok(SettingsResult::Favorites(vec![Id(9)])),
+		});
+		assert!(state.soundboard.settings.favorites().is_none());
+		state.generation += 1;
+		state.apply_soundboard(Event::Settings {
+			work: current,
+			result: Ok(SettingsResult::Favorites(vec![Id(10)])),
+		});
+		assert!(state.soundboard.settings.favorites().is_none());
+		assert!(!state.soundboard.settings.pending());
+	}
+
 	#[test]
 	fn soundboard_retries_reject_stale_catalogs_and_old_call_playbacks() {
 		let mut state = connected(ALLOWED);
@@ -731,6 +1431,106 @@ mod tests {
 		assert!(state.soundboard_unavailable().is_some());
 	}
 	#[test]
+	fn late_favorites_restore_never_replaces_an_edit_or_admits_playback() {
+		let mut board = Soundboard::default();
+		let restored = vec![(Some(Id(17)), Id(40))];
+		assert!(board.restore_favorites(restored.clone()));
+		assert!(board.sound(Id(40)).is_none());
+		assert!(board.sending.is_none());
+		board.favorites_changed = true;
+		assert!(!board.restore_favorites(vec![]));
+		assert_eq!(board.favorites(), restored.as_slice());
+	}
+
+	#[test]
+	fn an_orphaned_device_favorite_can_be_removed_without_a_call_or_catalog() {
+		let mut state = State::default();
+		let orphan = (Some(Id(17)), Id(40));
+		let retained = (None, Id(41));
+		assert!(state.soundboard.restore_favorites(vec![orphan, retained]));
+		assert!(state.remove_device_soundboard_favorite(orphan));
+		assert!(!state.remove_device_soundboard_favorite(orphan));
+		assert_eq!(state.soundboard.favorites(), &[retained]);
+		assert!(state.soundboard.favorites_changed);
+		assert!(state.soundboard.sending.is_none());
+	}
+
+	#[test]
+	fn favorites_are_bounded_and_do_not_queue_playback() {
+		let mut state = connected(ALLOWED);
+		let count = u64::try_from(MAX_FAVORITES).unwrap();
+		state.soundboard.default.sounds = (1..=count + 1).map(|id| sound(id, None)).collect();
+		state.soundboard.default.loaded = true;
+		assert!(!state.toggle_soundboard_favorite(&sound(count + 2, None)));
+		for id in 1..=count {
+			assert!(state.toggle_soundboard_favorite(&sound(id, None)));
+		}
+		assert!(state.soundboard.favorites_full());
+		assert!(!state.toggle_soundboard_favorite(&sound(count + 1, None)));
+		assert!(state.toggle_soundboard_favorite(&sound(1, None)));
+		assert!(state.toggle_soundboard_favorite(&sound(count + 1, None)));
+		assert!(!state.soundboard.is_favorite(&sound(1, None)));
+		assert!(state.soundboard.is_favorite(&sound(count + 1, None)));
+		assert!(state.soundboard.sending.is_none());
+	}
+	#[test]
+	fn external_sound_sources_require_membership_entitlement_and_a_fresh_catalog() {
+		let mut state = connected(ALLOWED | p::USE_EXTERNAL_SOUNDS);
+		let extend = |state: &mut State, id| {
+			let mut source = state.guilds[0].clone();
+			source.id = Id(id);
+			state.guilds.push(source);
+		};
+		extend(&mut state, 8);
+		extend(&mut state, 7);
+		assert!(state.choose_soundboard_source(Some(Id(8))).is_none());
+		state.premium_type = 2;
+		assert!(state.choose_soundboard_source(Some(Id(6))).is_none());
+		let Some(Command::Soundboard(first @ Request::ExternalGuild { request, .. })) =
+			state.choose_soundboard_source(Some(Id(8)))
+		else {
+			panic!()
+		};
+		assert!(state.soundboard_command_allowed(&first));
+		let Some(Command::Soundboard(
+			second @ Request::ExternalGuild {
+				request: second_id, ..
+			},
+		)) = state.choose_soundboard_source(Some(Id(7)))
+		else {
+			panic!()
+		};
+		assert!(!state.soundboard_command_allowed(&first));
+		assert!(state.soundboard_command_allowed(&second));
+		state.apply_soundboard(Event::Guild {
+			guild: Id(8),
+			request,
+			result: Ok(vec![sound(4, Some(8))]),
+		});
+		assert!(state.play_sound(&sound(4, Some(8))).is_none());
+		assert!(state.play_sound(&sound(5, Some(7))).is_none());
+		state.apply_soundboard(Event::Guild {
+			guild: Id(7),
+			request: second_id,
+			result: Ok(vec![sound(5, Some(7))]),
+		});
+		let Some(Command::Soundboard(
+			send @ Request::Send {
+				source_guild: Some(Id(7)),
+				..
+			},
+		)) = state.play_sound(&sound(5, Some(7)))
+		else {
+			panic!()
+		};
+		assert!(state.soundboard_command_allowed(&send));
+		assert!(state.play_sound(&sound(5, Some(7))).is_none());
+		state.guilds.retain(|guild| guild.id != Id(7));
+		assert!(!state.soundboard_command_allowed(&send));
+		state.retire_external_soundboard();
+		assert!(state.soundboard.external.is_none());
+	}
+	#[test]
 	fn playing_requires_permission_an_undeafened_call_and_one_request_at_a_time() {
 		let quack = sound(1, None);
 		// Missing SPEAK or USE_SOUNDBOARD never authorizes a write.
@@ -756,13 +1556,7 @@ mod tests {
 		// Another server's sound needs the external-sounds permission and names its source.
 		assert!(state.play_sound(&sound(4, Some(8))).is_none());
 		let mut external = connected(ALLOWED | p::USE_EXTERNAL_SOUNDS);
-		assert!(matches!(
-			external.play_sound(&sound(4, Some(8))),
-			Some(Command::Soundboard(Request::Send {
-				source_guild: Some(Id(8)),
-				..
-			}))
-		));
+		assert!(external.play_sound(&sound(4, Some(8))).is_none());
 
 		assert!(matches!(
 			state.play_sound(&sound(3, Some(9))),
@@ -794,5 +1588,74 @@ mod tests {
 		assert!(state.soundboard.error.is_none());
 		state.interrupt_soundboard();
 		assert!(state.soundboard.sending.is_none());
+	}
+
+	#[test]
+	fn entrance_sound_fires_once_per_join_and_voice_emoji_effects_expire() {
+		let mut state = connected(ALLOWED);
+		state.set_premium_type(2);
+		// Initial poll requests LoadEntrance once before firing the entrance sound.
+		let Some(Command::Soundboard(Request::Settings(work))) = state.poll_entrance_sound() else {
+			panic!("initial poll should load entrance sound settings")
+		};
+		assert!(state.poll_entrance_sound().is_none());
+		state.apply_soundboard(Event::Settings {
+			work,
+			result: Ok(SettingsResult::Entrance(Some((Some(Id(9)), Id(333))), None)),
+		});
+		let Some(Command::Soundboard(Request::SendEntrance {
+			request,
+			channel,
+			sound,
+			source_guild,
+			..
+		})) = state.poll_entrance_sound()
+		else {
+			panic!("entrance sound should fire once on initial join")
+		};
+		assert_eq!((channel, sound, source_guild), (Id(2), Id(333), None));
+		// Must not repeat on subsequent polls or after reconnect of the same call.
+		state.apply_soundboard(Event::Sent {
+			request,
+			channel: Id(2),
+			sound: Id(333),
+			result: Ok(()),
+		});
+		assert!(state.poll_entrance_sound().is_none());
+		assert!(state.is_recent_local_soundboard_send(Id(2), Id(333)));
+		// Emoji reaction effect sends and records an active participant effect badge.
+		assert!(state.can_send_voice_emoji_effect());
+		let Some(Command::Soundboard(Request::SendEmojiEffect {
+			request: emoji_req,
+			channel: emoji_ch,
+			emoji_name,
+			..
+		})) = state.send_voice_emoji_effect("🎉".into(), None)
+		else {
+			panic!("emoji effect send")
+		};
+		assert_eq!((emoji_ch, emoji_name.as_str()), (Id(2), "🎉"));
+		state.apply_soundboard(Event::EmojiSent {
+			request: emoji_req,
+			channel: Id(2),
+			result: Ok(()),
+		});
+		state.apply_soundboard(Event::Effect {
+			channel: Id(2),
+			user: Id(77),
+			sound: None,
+			volume: 1.0,
+			emoji_id: None,
+			emoji_name: Some("🎉".into()),
+			animation_type: Some(1),
+			animation_id: Some(0),
+		});
+		let badge = state
+			.active_voice_effect(Id(2), Id(77))
+			.expect("active badge");
+		assert_eq!(badge.emoji_name.as_deref(), Some("🎉"));
+		// After EFFECT_DURATION, pruning removes the expired effect.
+		let _ = state.prune_voice_effects(Instant::now() + Duration::from_secs(10));
+		assert!(state.active_voice_effect(Id(2), Id(77)).is_none());
 	}
 }

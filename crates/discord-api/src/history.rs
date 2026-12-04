@@ -121,6 +121,34 @@ impl DiscordApi {
 			Err(f) => Event::Failure(f),
 		}
 	}
+	/// Bounded read of the earliest message in a DM (`limit=1&after=0`) for first-DM reporting.
+	pub(super) async fn first_direct_message(&self, channel: Id, request: u64) -> Event {
+		let result = if channel.0 == 0 {
+			Err(Failure::Protocol)
+		} else {
+			let path = format!("/channels/{channel}/messages?limit=1&after=0");
+			self.request_limited(Method::GET, &path, None, crate::MAX_WIRE)
+				.await
+				.and_then(|bytes| history_page(&bytes))
+				.and_then(|mut messages| {
+					if messages.len() > 1 {
+						return Err(Failure::Protocol);
+					}
+					let first = messages.pop();
+					if let Some(message) = &first
+						&& message.channel != channel
+					{
+						return Err(Failure::Protocol);
+					}
+					Ok(first.map(Box::new))
+				})
+		};
+		Event::FirstDirectMessage {
+			channel,
+			request,
+			result,
+		}
+	}
 	pub(super) async fn pins(
 		&self,
 		channel: model::Id,

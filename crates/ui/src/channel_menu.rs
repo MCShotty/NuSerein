@@ -50,6 +50,7 @@ struct Dialog {
 pub(super) struct ChannelMenu {
 	posts: crate::post_menu::PostMenu,
 	pub invite_requested: Option<(Id, Id)>,
+	pub voice_status_requested: Option<Id>,
 	pub shortcut_requested: Option<crate::shortcuts::Intent>,
 	pub device_shortcut_requested: Option<crate::shortcuts::Intent>,
 	pub categories_collapsed_requested: Option<bool>,
@@ -90,6 +91,70 @@ impl ChannelMenu {
 
 	pub fn is_open(&self) -> bool {
 		self.dialog.is_some()
+	}
+
+	/// Keep the trailing hit box and label space stable through a row hover or press.
+	pub(super) fn settings_lane(state: &State, channel: Id, width: f32) -> f32 {
+		if width >= 116.0 && state.can_view(channel) && state.can_open_channel_settings(channel) {
+			30.0
+		} else {
+			0.0
+		}
+	}
+
+	fn edit_available(state: &State, channel: Id) -> bool {
+		(state.demo || state.gateway_connected)
+			&& (!state.channel_action_pending() || state.channel_description_pending())
+			&& state.can_view(channel)
+			&& state.can_open_channel_settings(channel)
+	}
+
+	pub(super) fn row_settings(
+		&mut self,
+		ui: &mut egui::Ui,
+		state: &State,
+		channel: &Channel,
+		row: egui::Rect,
+		row_id: egui::Id,
+	) {
+		if Self::settings_lane(state, channel.id, row.width()) == 0.0 {
+			return;
+		}
+		let rect = egui::Rect::from_center_size(
+			row.right_center() - egui::vec2(16.0, 0.0),
+			egui::Vec2::splat(26.0),
+		);
+		let label =
+			crate::i18n::translate_args("channel-menu-row-settings", &[("channel", &channel.name)]);
+		// Register the reserved lane before a pointer can enter and press in the same frame.
+		// Only its paint is hidden; keyboard focus can also reveal the control.
+		let scope = row_id.with("edit-channel");
+		let mut control = ui.new_child(
+			egui::UiBuilder::new()
+				.scope_id(scope)
+				.max_rect(rect)
+				.layout(egui::Layout::left_to_right(egui::Align::Center)),
+		);
+		let control_id = control.next_auto_id();
+		if !ui.rect_contains_pointer(row)
+			&& !ui.memory(|memory| memory.has_focus(row_id) || memory.has_focus(control_id))
+		{
+			control.set_opacity(0.0);
+		}
+		if !Self::edit_available(state, channel.id) {
+			control.disable();
+		}
+		let button = icons::button(&mut control, icons::Icon::Gear, 26.0, &label);
+		if button.clicked() {
+			self.settings_requested(state, channel.id);
+		}
+	}
+
+	fn settings_requested(&mut self, state: &State, channel: Id) {
+		if Self::edit_available(state, channel) {
+			self.generation = state.generation;
+			self.requested = Some((channel, Intent::Dialog(Kind::Edit)));
+		}
 	}
 
 	/// Fixture-only: open the settings dialog for `channel`, as its context menu would.
@@ -187,7 +252,13 @@ impl ChannelMenu {
 				ui.close();
 			}
 			if view.contains(Shortcut::Favorite, channel.id)
-				&& row(ui, "Remove from device favorites", view.available(), false).clicked()
+				&& row(
+					ui,
+					&crate::i18n::translate("channel-menu-context-remove-from-device-favorites"),
+					view.available(),
+					false,
+				)
+				.clicked()
 			{
 				self.device_shortcut_requested = Some(view.toggle(Shortcut::Favorite, channel.id));
 				self.generation = state.generation;
@@ -203,15 +274,15 @@ impl ChannelMenu {
 				} else {
 					state.channel_personally_selected(channel.id)
 				};
-				let label = match (channel.kind == 4, shown) {
-					(true, true) => "Hide Category",
-					(true, false) => "Show Category",
-					(false, true) => "Hide Channel",
-					(false, false) => "Show Channel",
-				};
+				let label = crate::i18n::translate(match (channel.kind == 4, shown) {
+					(true, true) => "channel-menu-context-hide-category",
+					(true, false) => "channel-menu-context-show-category",
+					(false, true) => "channel-menu-context-hide-channel",
+					(false, false) => "channel-menu-context-show-channel",
+				});
 				if row(
 					ui,
-					label,
+					&label,
 					state.personal_channel_controls_available(guild),
 					false,
 				)
@@ -232,6 +303,20 @@ impl ChannelMenu {
 				.clicked()
 			{
 				self.invite_requested = Some((guild, channel.id));
+				self.generation = state.generation;
+				ui.close();
+			}
+			if channel.kind == 2
+				&& state.can_set_voice_channel_status(channel.id)
+				&& row(
+					ui,
+					"voice-status-set-action",
+					!state.voice_status_edit_pending(channel.id),
+					false,
+				)
+				.clicked()
+			{
+				self.voice_status_requested = Some(channel.id);
 				self.generation = state.generation;
 				ui.close();
 			}
@@ -536,6 +621,7 @@ impl ChannelMenu {
 					commands.extend(state.request_channel_action(id, action));
 					self.feedback = Some(id);
 				}
+				Intent::Dialog(Kind::Edit) if !Self::edit_available(state, id) => {}
 				Intent::Dialog(kind) => {
 					let name = if matches!(kind, Kind::Create | Kind::CreateCategory) {
 						String::new()
@@ -604,7 +690,12 @@ impl ChannelMenu {
 									Some(id),
 									commands,
 								);
-								if ui.small_button("Dismiss").clicked() {
+								if design::text_action(
+									ui,
+									&crate::i18n::translate("channel-menu-show-feedback-dismiss"),
+								)
+								.clicked()
+								{
 									self.preference_feedback = None;
 								}
 							});
@@ -954,21 +1045,23 @@ impl ChannelMenu {
 		}
 		let mut message = String::new();
 		if self.preference_error {
-			message.push_str(
-				"Saved channel preferences are full. Remove a favorite or pin, or expand a category.",
-			);
+			message.push_str(&crate::i18n::translate(
+				"channel-menu-feedback-preferences-full",
+			));
 		}
 		if let Some(id) = self.feedback {
 			if !message.is_empty() {
 				message.push_str("\n\n");
 			}
-			message.push_str(if state.channel_action_pending() {
-				"Updating channel settings…"
+			if state.channel_action_pending() {
+				message.push_str(&crate::i18n::translate("channel-menu-feedback-updating"));
+			} else if let Some(status) = state.channel_action_status(id) {
+				message.push_str(&crate::i18n::translate_if_key(status));
 			} else {
-				state
-					.channel_action_status(id)
-					.unwrap_or("The channel action could not be started.")
-			});
+				message.push_str(&crate::i18n::translate(
+					"channel-menu-feedback-start-failed",
+				));
+			}
 		}
 		let dismissed = dialog::Dialog::new(
 			"channel-feedback",
@@ -1004,22 +1097,28 @@ impl Dialog {
 				for (kind, label, description) in [
 					(
 						CreateKind::Text,
-						"Text",
-						"Send messages, images, and files.",
+						"channel-menu-create-type-text",
+						"channel-menu-create-type-text-desc",
 					),
-					(CreateKind::Voice, "Voice", "Hang out and talk together."),
+					(
+						CreateKind::Voice,
+						"channel-menu-create-type-voice",
+						"channel-menu-create-type-voice-desc",
+					),
 					(
 						CreateKind::Announcement,
-						"Announcement",
-						"Share updates. Requires a Community server.",
+						"channel-menu-create-type-announcement",
+						"channel-menu-create-type-announcement-desc",
 					),
 					(
 						CreateKind::Forum,
-						"Forum",
-						"Organize discussions into separate posts.",
+						"channel-menu-create-type-forum",
+						"channel-menu-create-type-forum-desc",
 					),
 				] {
-					if design::radio_row(ui, self.create_kind == kind, label, Some(description))
+					let label = crate::i18n::translate(label);
+					let description = crate::i18n::translate(description);
+					if design::radio_row(ui, self.create_kind == kind, &label, Some(&description))
 						.clicked()
 					{
 						self.create_kind = kind;
@@ -1672,6 +1771,100 @@ mod tests {
 			}
 		}
 	}
+	#[test]
+	fn gear_opens_each_eligible_row_without_activating_it_or_dispatching_a_write() {
+		for id in [Id(20), Id(25), Id(26)] {
+			let ctx = egui::Context::default();
+			let mut state = test_support::chat_demo_state();
+			let mut permissions = test_support::permission_snapshot(&state);
+			for guild in &mut permissions.guilds {
+				guild.owner = state.user.as_ref().map(|user| user.id);
+			}
+			state.permissions.replace(permissions).unwrap();
+			let channel = state.channel(id).unwrap().clone();
+			let mut menu = ChannelMenu::default();
+			let mut activated = false;
+			let mut frame = |events| {
+				let mut rect = Rect::NOTHING;
+				ctx.run_ui(
+					egui::RawInput {
+						events,
+						..Default::default()
+					},
+					|ui| {
+						let (row, response) =
+							ui.allocate_exact_size(egui::vec2(190.0, 34.0), egui::Sense::click());
+						menu.row_settings(ui, &state, &channel, row, response.id);
+						activated |= response.clicked();
+						rect = row;
+					},
+				)
+				.drop_without_applying_deltas();
+				rect
+			};
+			let rect = frame(vec![]);
+			let gear = rect.right_center() - egui::vec2(16.0, 0.0);
+			for pressed in [true, false] {
+				frame(pointer(gear, PointerButton::Primary, pressed));
+			}
+			assert!(!activated);
+			assert!(
+				matches!(menu.requested, Some((target, Intent::Dialog(Kind::Edit))) if target == id)
+			);
+			let mut commands = Vec::new();
+			ctx.run_ui(egui::RawInput::default(), |ui| {
+				menu.show(
+					ui.ctx(),
+					&mut state,
+					channel.guild,
+					&mut crate::avatars::Avatars::default(),
+					&mut commands,
+				);
+			})
+			.drop_without_applying_deltas();
+			assert!(menu.is_open());
+			assert!(matches!(
+				commands.as_slice(),
+				[Command::ChannelAction {
+					action: Action::Load,
+					..
+				}]
+			));
+		}
+	}
+
+	#[test]
+	fn queued_settings_open_rechecks_permission_and_conversation_scope() {
+		for revoke in [false, true] {
+			let ctx = egui::Context::default();
+			let mut state = test_support::chat_demo_state();
+			let mut permissions = test_support::permission_snapshot(&state);
+			for guild in &mut permissions.guilds {
+				guild.owner = state.user.as_ref().map(|user| user.id);
+			}
+			state.permissions.replace(permissions).unwrap();
+			let mut menu = ChannelMenu::default();
+			menu.settings_requested(&state, Id(20));
+			assert!(menu.requested.is_some());
+			if revoke {
+				state.permissions.replace(Default::default()).unwrap();
+			}
+			let mut commands = Vec::new();
+			ctx.run_ui(egui::RawInput::default(), |ui| {
+				menu.show(
+					ui.ctx(),
+					&mut state,
+					revoke.then_some(Id(10)),
+					&mut crate::avatars::Avatars::default(),
+					&mut commands,
+				);
+			})
+			.drop_without_applying_deltas();
+			assert!(!menu.is_open());
+			assert!(commands.is_empty());
+		}
+	}
+
 	#[test]
 	fn leaving_channel_settings_retires_its_inflight_read() {
 		let ctx = egui::Context::default();

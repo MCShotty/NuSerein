@@ -32,7 +32,7 @@ use super::wry_download_delegate::WryDownloadDelegate;
 pub struct WryNavigationDelegateIvars {
 	pub pending_scripts: Arc<Mutex<Option<Vec<String>>>>,
 	pub has_download_handler: bool,
-	pub navigation_policy_function: Box<dyn Fn(String) -> bool>,
+	pub navigation_policy_function: Box<dyn Fn(String, bool) -> bool>,
 	pub download_delegate: Option<Retained<WryDownloadDelegate>>,
 	pub on_page_load_handler: Option<Box<dyn Fn(PageLoadEvent)>>,
 	pub on_web_content_process_terminate_handler: Option<Box<dyn Fn()>>,
@@ -111,15 +111,24 @@ impl WryNavigationDelegate {
 		pending_scripts: Arc<Mutex<Option<Vec<String>>>>,
 		has_download_handler: bool,
 		navigation_handler: Option<Box<dyn Fn(String) -> bool>>,
+		subframe_navigation_handler: Option<Box<dyn Fn(String) -> bool>>,
 		download_delegate: Option<Retained<WryDownloadDelegate>>,
 		on_page_load_handler: Option<Box<dyn Fn(PageLoadEvent, String)>>,
 		on_web_content_process_terminate_handler: Option<Box<dyn Fn()>>,
 		mtm: MainThreadMarker,
 	) -> Retained<Self> {
-		let navigation_policy_function = Box::new(move |url: String| -> bool {
-			navigation_handler
-				.as_ref()
-				.map_or(true, |navigation_handler| (navigation_handler)(url))
+		let navigation_policy_function = Box::new(move |url: String, is_main_frame: bool| -> bool {
+			if is_main_frame {
+				navigation_handler
+					.as_ref()
+					.map_or(true, |navigation_handler| (navigation_handler)(url))
+			} else if let Some(subframe_handler) = subframe_navigation_handler.as_ref() {
+				(subframe_handler)(url)
+			} else {
+				navigation_handler
+					.as_ref()
+					.map_or(true, |navigation_handler| (navigation_handler)(url))
+			}
 		});
 
 		let on_page_load_handler = if let Some(handler) = on_page_load_handler {

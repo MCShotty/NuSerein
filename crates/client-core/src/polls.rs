@@ -5,11 +5,14 @@ use crate::{
 };
 use model::{Freshness, Id, Message, Patch, polls::Create};
 
+pub const MAX_VOTERS: usize = 100;
+
 pub enum Action {
 	Create(Box<Create>),
 	Vote(Vec<u32>),
 	End,
 	Read,
+	Voters { answer: u32 },
 }
 pub struct Request {
 	pub channel: Id,
@@ -32,10 +35,28 @@ pub enum Event {
 		answer: u32,
 		add: bool,
 	},
+	Voters {
+		channel: Id,
+		message: Id,
+		answer: u32,
+		request: u64,
+		result: Result<Vec<model::User>, Failure>,
+	},
+}
+#[derive(Clone)]
+pub struct Voters {
+	pub channel: Id,
+	pub message: Id,
+	pub answer: u32,
+	pub request: u64,
+	pub loading: bool,
+	pub users: Vec<model::User>,
+	pub error: Option<&'static str>,
 }
 #[derive(Default)]
 pub struct Polls {
 	pub pending: Option<(Id, Option<Id>, u64)>,
+	pub voters: Option<Voters>,
 	pub created: u64,
 	pub error: Option<&'static str>,
 	sequence: u64,
@@ -44,6 +65,7 @@ pub struct Polls {
 impl Polls {
 	pub fn reset(&mut self) {
 		self.pending = None;
+		self.voters = None;
 		self.error = None;
 		self.sequence = self.sequence.wrapping_add(1);
 	}
@@ -71,8 +93,46 @@ impl State {
 			&& !self.timeline.is_deleted(message.id)
 			&& message.poll.as_ref().is_some_and(|p| !p.ended(now_ms()))
 	}
+	pub fn clear_poll_voters(&mut self) {
+		self.polls.voters = None;
+	}
 	pub fn prepare_poll(&mut self, message: Option<Id>, action: Action) -> Option<crate::Command> {
 		let channel = self.selected?;
+		if let Action::Voters { answer } = action {
+			let id = message?;
+			let source = self.timeline.get(id)?;
+			let poll = source.poll.as_ref()?;
+			let connected =
+				self.demo || (self.auth == AuthState::Authenticated && self.gateway_connected);
+			if !connected
+				|| source.channel != channel
+				|| !self.can_read_history(channel)
+				|| source.forwarded
+				|| source.ephemeral
+				|| self.timeline.is_deleted(source.id)
+				|| !poll.answers.iter().any(|a| a.id == answer)
+			{
+				return None;
+			}
+			self.polls.sequence = self.polls.sequence.wrapping_add(1);
+			let request = self.polls.sequence;
+			self.polls.voters = Some(Voters {
+				channel,
+				message: id,
+				answer,
+				request,
+				loading: true,
+				users: Vec::new(),
+				error: None,
+			});
+			return Some(crate::Command::Polls(Request {
+				channel,
+				message: Some(id),
+				request,
+				nonce: String::new(),
+				action: Action::Voters { answer },
+			}));
+		}
 		if self.polls.pending.is_some() {
 			self.status = "Wait for the current poll action";
 			return None;
@@ -110,7 +170,7 @@ impl State {
 							&& self.gateway_connected
 							&& self.can_read_history(channel)
 					}
-					Action::Create(_) => false,
+					Action::Create(_) | Action::Voters { .. } => false,
 				}
 			}
 		};
@@ -181,17 +241,62 @@ impl State {
 					}
 					result => {
 						let failure = result.err().unwrap_or(Failure::Protocol);
-						if failure.ends_session() {
+						if failure.ends_session() && failure != Failure::Capacity {
 							self.fail(failure);
 						}
 						self.polls.error = Some(
 							if matches!(failure, Failure::Network | Failure::Ambiguous) {
 								"Poll action could not be confirmed. Refresh before trying again."
+							} else if failure == Failure::Capacity {
+								"Work queue full; poll action was not sent."
 							} else {
 								"Poll action failed. Check permissions and refresh the conversation."
 							},
 						);
 						self.status = self.polls.error.unwrap();
+					}
+				}
+			}
+			Event::Voters {
+				channel,
+				message,
+				answer,
+				request,
+				result,
+			} => {
+				let matches = self.polls.voters.as_ref().is_some_and(|roster| {
+					roster.channel == channel
+						&& roster.message == message
+						&& roster.answer == answer
+						&& roster.request == request
+						&& roster.loading
+				});
+				if !matches {
+					return Ok(());
+				}
+				if self.selected != Some(channel) || !self.can_read_history(channel) {
+					self.polls.voters = None;
+					return Ok(());
+				}
+				match result {
+					Ok(mut users) => {
+						users.truncate(MAX_VOTERS);
+						if let Some(roster) = self.polls.voters.as_mut() {
+							roster.loading = false;
+							roster.users = users;
+							roster.error = None;
+						}
+					}
+					Err(failure) if failure.ends_session() && failure != Failure::Capacity => {
+						self.polls.voters = None;
+						self.fail(failure);
+					}
+					Err(_) => {
+						if let Some(roster) = self.polls.voters.as_mut() {
+							roster.loading = false;
+							roster.users.clear();
+							roster.error = Some("Could not load poll voters.");
+						}
 					}
 				}
 			}
@@ -318,5 +423,135 @@ mod tests {
 			.unwrap();
 		assert!(state.polls.pending.is_none() && state.polls.error.is_none());
 		assert_eq!(state.drafts[&Id(10)], "Keep ordinary composer draft");
+	}
+
+	#[test]
+	fn poll_voters_load_rejects_stale_responses_and_caps_at_limit() {
+		let mut state = State {
+			auth: AuthState::Authenticated,
+			gateway_connected: true,
+			selected: Some(Id(10)),
+			freshness: Freshness::Fresh,
+			user: Some(model::User {
+				member_avatar: None,
+				username: None,
+				id: Id(1),
+				name: "Synthetic".into(),
+				avatar: None,
+				webhook: false,
+				kind: Default::default(),
+				discriminator: 0,
+				primary_guild: None,
+				cosmetics: None,
+			}),
+			channels: vec![model::Channel {
+				id: Id(10),
+				guild: None,
+				kind: 1,
+				name: "Synthetic DM".into(),
+				parent_id: None,
+				position: 0,
+				recipients: vec![],
+				last_message: None,
+				icon: None,
+				member_list_id: None,
+				tags: None,
+				message_count: None,
+			}],
+			..State::default()
+		};
+		let create = Create {
+			question: "Choose one".into(),
+			duration: 24,
+			multiselect: false,
+			answers: vec![
+				model::polls::Media {
+					text: "One".into(),
+					emoji: None,
+				},
+				model::polls::Media {
+					text: "Two".into(),
+					emoji: None,
+				},
+			],
+		};
+		let msg = model::Message {
+			id: Id(50),
+			channel: Id(10),
+			author: state.user.clone().unwrap(),
+			content: String::new(),
+			poll: Some(Box::new(create.fixture(now_ms()))),
+			author_nick: None,
+			author_roles: vec![],
+			mention_roles: vec![],
+			mention_everyone: false,
+			suppress_notifications: false,
+			mentions: vec![],
+			reactions: Some(vec![]),
+			reply_preview: None,
+			sticker_items: vec![],
+			edited: false,
+			edited_at: None,
+			revision: 0,
+			nonce: None,
+			reply_to: None,
+			reply_deleted: false,
+			interaction: None,
+			forwarded: false,
+			kind: 0,
+			unsupported: false,
+			components: vec![],
+			application_id: None,
+			flags: 0,
+			ephemeral: false,
+			extra_content: Default::default(),
+			embeds: vec![],
+			attachments: vec![],
+			embeds_suppressed: false,
+		};
+		state.timeline.insert(msg, true, false).unwrap();
+		// Unknown answer ID is rejected.
+		assert!(
+			state
+				.prepare_poll(Some(Id(50)), Action::Voters { answer: 99 })
+				.is_none()
+		);
+		let Some(crate::Command::Polls(req)) =
+			state.prepare_poll(Some(Id(50)), Action::Voters { answer: 1 })
+		else {
+			panic!("voters request")
+		};
+		assert!(state.polls.voters.as_ref().is_some_and(|v| v.loading));
+		// Stale request ID is ignored.
+		state
+			.apply_poll(Event::Voters {
+				channel: Id(10),
+				message: Id(50),
+				answer: 1,
+				request: req.request.wrapping_add(1),
+				result: Ok(vec![]),
+			})
+			.unwrap();
+		assert!(state.polls.voters.as_ref().is_some_and(|v| v.loading));
+		// Valid response truncates at MAX_VOTERS.
+		let oversized: Vec<_> = (0..120)
+			.map(|i| {
+				let mut u = state.user.clone().unwrap();
+				u.id = Id(100 + i);
+				u
+			})
+			.collect();
+		state
+			.apply_poll(Event::Voters {
+				channel: Id(10),
+				message: Id(50),
+				answer: 1,
+				request: req.request,
+				result: Ok(oversized),
+			})
+			.unwrap();
+		let roster = state.polls.voters.as_ref().expect("voters roster");
+		assert!(!roster.loading);
+		assert_eq!(roster.users.len(), MAX_VOTERS);
 	}
 }

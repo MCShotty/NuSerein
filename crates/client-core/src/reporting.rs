@@ -57,19 +57,43 @@ impl View {
 	}
 }
 impl State {
+	pub fn report_message_preview(&self, target: Target) -> Option<&model::Message> {
+		match target.scope {
+			model::reporting::Scope::Message => self.timeline.get(target.message),
+			model::reporting::Scope::FirstDm => self
+				.first_direct_message(target.channel)
+				.filter(|message| message.id == target.message)
+				.or_else(|| self.timeline.get(target.message)),
+		}
+	}
 	pub fn can_report_message(&self, target: Target) -> bool {
-		(self.demo || (self.auth == AuthState::Authenticated && self.gateway_connected))
-			&& self.selected == Some(target.channel)
-			&& self.can_read_history(target.channel)
-			&& !self.timeline.is_deleted(target.message)
-			&& self.timeline.get(target.message).is_some_and(|message| {
-				message.channel == target.channel
-					&& !message.ephemeral
-					&& self
-						.user
-						.as_ref()
-						.is_some_and(|user| user.id != message.author.id)
-			})
+		let connected =
+			self.demo || (self.auth == AuthState::Authenticated && self.gateway_connected);
+		if !connected
+			|| self.selected != Some(target.channel)
+			|| !self.can_read_history(target.channel)
+			|| self.timeline.is_deleted(target.message)
+		{
+			return false;
+		}
+		let message = match target.scope {
+			model::reporting::Scope::Message => self.timeline.get(target.message),
+			model::reporting::Scope::FirstDm => {
+				if !self.can_review_spam_direct(target.channel) {
+					return false;
+				}
+				self.first_direct_message(target.channel)
+					.filter(|message| message.id == target.message)
+			}
+		};
+		message.is_some_and(|message| {
+			message.channel == target.channel
+				&& !message.ephemeral
+				&& self
+					.user
+					.as_ref()
+					.is_some_and(|user| user.id != message.author.id)
+		})
 	}
 	pub fn sync_reporting(&mut self) {
 		let Some(target) = self.reporting.target else {

@@ -54,7 +54,11 @@ impl<'de> Deserialize<'de> for MessageStickers {
 		Ok(Self(list, present))
 	}
 }
+pub const MAX_STICKER_WIRE: usize = 2 * 1024 * 1024;
 pub fn sticker(bytes: &[u8]) -> Result<Sticker, crate::DecodeError> {
+	if bytes.len() > MAX_STICKER_WIRE {
+		return Err(crate::DecodeError);
+	}
 	let item: Sticker = crate::decode(bytes)?;
 	if !item.valid() {
 		return Err(crate::DecodeError);
@@ -70,12 +74,13 @@ pub fn sticker_packs(bytes: &[u8]) -> Result<Vec<StickerPack>, crate::DecodeErro
 	}
 	#[derive(Deserialize)]
 	struct Packs {
+		#[serde(deserialize_with = "crate::lossy::bounded_vec::<_, _, 128>")]
 		sticker_packs: Vec<Pack>,
 	}
-	let packs: Packs = crate::decode(bytes)?;
-	if packs.sticker_packs.len() > 128 {
+	if bytes.len() > MAX_STICKER_WIRE {
 		return Err(crate::DecodeError);
 	}
+	let packs: Packs = crate::decode(bytes)?;
 	let mut total = 0;
 	packs
 		.sticker_packs

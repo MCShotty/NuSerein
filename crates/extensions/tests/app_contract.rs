@@ -634,7 +634,7 @@ fn snapshot_and_proposal_limits_include_escaped_wire_bytes() {
 	invalid.timeline.as_mut().unwrap().messages[0].content = "\0".repeat(MAX_EVENT_CONTENT_BYTES);
 	assert!(matches!(invalid.validate(&manifest), Err(Error::Limit)));
 	invalid = original;
-	invalid.settings.as_mut().unwrap().zoom_percent = 151;
+	invalid.settings.as_mut().unwrap().zoom_percent = 201;
 	assert!(invalid.validate(&manifest).is_err());
 	let manifest = test_manifest(vec![Capability::ClipboardWrite, Capability::LocalSettings]);
 	for effect in [
@@ -1138,7 +1138,9 @@ fn local_settings_accept_smaller_zoom_and_reject_below_supported_range() {
 		(79, true),
 		(80, true),
 		(150, true),
-		(151, false),
+		(151, true),
+		(200, true),
+		(201, false),
 	] {
 		let patch = LocalSettingsPatch {
 			zoom_percent: Some(zoom),

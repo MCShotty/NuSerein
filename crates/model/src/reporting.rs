@@ -275,8 +275,34 @@ impl Submission {
 	}
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Scope {
+	#[default]
+	Message,
+	FirstDm,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Target {
 	pub channel: Id,
 	pub message: Id,
+	pub scope: Scope,
+}
+
+impl Target {
+	pub const fn message(channel: Id, message: Id) -> Self {
+		Self {
+			channel,
+			message,
+			scope: Scope::Message,
+		}
+	}
+
+	pub const fn first_dm(channel: Id, message: Id) -> Self {
+		Self {
+			channel,
+			message,
+			scope: Scope::FirstDm,
+		}
+	}
 }

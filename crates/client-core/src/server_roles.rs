@@ -185,7 +185,13 @@ impl State {
 	) {
 		let guild = catalog.guild;
 		if let Some(mut metadata) = self.permissions.guilds.get(&guild).cloned() {
-			metadata.roles = Some(catalog.items.iter().map(Role::permission_role).collect());
+			let roles: Vec<_> = catalog.items.iter().map(Role::permission_role).collect();
+			if let Some(member) = &mut metadata.member {
+				let valid_roles: std::collections::BTreeSet<Id> =
+					roles.iter().map(|role| role.id).collect();
+				member.roles.retain(|id| valid_roles.contains(id));
+			}
+			metadata.roles = Some(roles);
 			if self
 				.update_permissions(crate::permissions::Event::Guild(metadata))
 				.is_err()

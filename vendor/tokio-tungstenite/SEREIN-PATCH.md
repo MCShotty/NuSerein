@@ -13,7 +13,10 @@ rustls-webpki >=0.103.16 and webpki-root-certs >=1.0.10 to address
 RUSTSEC-2026-0382 and RUSTSEC-2026-0383.
 
 No certificate checks, audit findings, TLS features or platform trust policies
-are disabled. Remove this patch when an upstream release supports patched roots.
+are disabled. `connect.rs` also brackets IPv6 literals for `TcpStream::connect`,
+and `tls.rs` exposes `client_tls_stream` so HTTPS proxy `CONNECT` tunnels share
+the same TLS root configuration. Remove this patch when an upstream release
+supports patched roots and IPv6 literal dials.
 
 Validation: cargo audit --deny warnings, the workspace check and synthetic
 WebSocket/voice transport regressions. Live Discord connections remain owner-controlled.

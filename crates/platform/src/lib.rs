@@ -342,6 +342,30 @@ fn forget_entry(name: &str) -> Result<(), CredentialError> {
 		Err(_) => Err(CredentialError::Unavailable),
 	}
 }
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+pub(crate) fn windows_system32() -> std::io::Result<std::path::PathBuf> {
+	use std::ffi::OsString;
+	use std::os::windows::ffi::OsStringExt;
+	use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+	let mut buf = vec![0u16; 512];
+	let mut len = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
+	if len > buf.len() {
+		buf.resize(len, 0);
+		len = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
+	}
+	if len == 0 || len > buf.len() {
+		return Err(std::io::Error::last_os_error());
+	}
+	let path = std::path::PathBuf::from(OsString::from_wide(&buf[..len]));
+	if !path.is_absolute() {
+		return Err(std::io::Error::new(
+			std::io::ErrorKind::InvalidData,
+			"non-absolute System32 path",
+		));
+	}
+	Ok(path)
+}
 fn discord_origin(value: &str) -> bool {
 	url::Url::parse(value).is_ok_and(|url| {
 		url.scheme() == "https"
@@ -383,8 +407,10 @@ impl LoginView {
 			.with_url("https://discord.com/login")
 			.with_incognito(true)
 			.with_devtools(false)
+			.with_permission_handler(|_| wry::PermissionResponse::Deny)
 			.with_initialization_script_for_main_only(script, true)
-			.with_navigation_handler(|url| login_navigation(&url))
+			.with_navigation_handler(|url| discord_origin(&url))
+			.with_subframe_navigation_handler(|url| login_navigation(&url))
 			.with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
 			.with_download_started_handler(|_, _| false)
 			.with_ipc_handler(move |request| {

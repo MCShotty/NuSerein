@@ -246,6 +246,7 @@ impl Connection {
             // HTTP completion loss triggers a fresh snapshot, never a repeated mutation.
             let emit=move |event| {let result=emit_scoped(event,None);if result==Err(Failure::Busy){Ok(())}else{result}};
             let result=async {
+                let gateway_proxy = api_proxy.clone();
                 let api=DiscordApi::with_proxy(secret.clone(), api_proxy)?;
                 let (user,gateway)=api.bootstrap().await?;
                 if expected_user.is_some_and(|id|id!=user.id){return Err(Failure::InvalidCredential);}
@@ -295,7 +296,7 @@ impl Connection {
                 let activity_wake=wake.clone();
                 let gateway_delivery_gate=delivery_gate.clone();
                 let mut gateway_task=AbortTask(tokio::spawn(async move {
-					let error=discord_gateway::run_with_activity_recovery_diagnostics_sync(secret,gateway,member_receive,voice_receive,gateway_reconnect,(activity_receive,presence_receive,member_query_receive,spotify_receive),Some(member_watch_receive),Some(sync_roster_input),gateway_delivery_gate,gateway_diagnostics,move |observation| {
+					let error=discord_gateway::run_with_activity_recovery_diagnostics_sync_proxy(secret,gateway,member_receive,voice_receive,gateway_reconnect,(activity_receive,presence_receive,member_query_receive,spotify_receive),Some(member_watch_receive),Some(sync_roster_input),gateway_delivery_gate,gateway_diagnostics,Some(gateway_proxy),move |observation| {
                         if activity_observed.send_if_modified(|current| { if *current == observation { false } else { *current = observation; true } }) { activity_wake.request_repaint(); }
                         Ok(())
                     },|event,epoch|{
@@ -381,8 +382,9 @@ impl Connection {
                 let mut autocomplete:Option<AbortTask>=None;
                 let mut sticker_packs:Option<AbortTask>=None;
                 let mut sticker_detail:Option<AbortTask>=None;
-                // Default catalog, server catalog and the one unanswered play request.
-                let mut soundboard:[Option<AbortTask>;3]=[None,None,None];
+                // Default, current and external catalogs, playback, and one preference transaction.
+                let mut soundboard:[Option<AbortTask>;6]=[None,None,None,None,None,None];
+                let mut poll_voters:Option<AbortTask>=None;
                 let mut reaction_read:Option<AbortTask>=None;
                 let mut ringing:Option<AbortTask>=None;
                 let mut recipient_ringing:Option<(client_core::voice::Command,AbortTask)>=None;
@@ -705,20 +707,44 @@ impl Connection {
                             }
                             if let Command::Soundboard(request)=&command {
                                 use client_core::soundboard::{Event as E,Request as R};
-								let scope=match request {R::Send {request,call,channel,sound,..}=>Some((*request,*channel,*sound,*call)),_=>None};
+								let scope=match request {R::Send {request,call,channel,sound,..}|R::SendEntrance {request,call,channel,sound,..}=>Some((*request,*channel,*sound,*call)),_=>None};
 								if let Some((request,channel,sound,call))=scope && *soundboard_owner.borrow()!=Some((channel,call)) {
 									emit(Event::Soundboard(E::Sent {request,channel,sound,result:Err(Failure::ProtocolAt("Call changed; the sound was not sent"))}))?;
 									continue;
 								}
-                                let task=&mut soundboard[match request {R::Default{..}=>0,R::Guild{..}=>1,R::Send{..}=>2}];
+								let emoji_scope=match request {R::SendEmojiEffect {request,call,channel,..}=>Some((*request,*channel,*call)),_=>None};
+								if let Some((request,channel,call))=emoji_scope && *soundboard_owner.borrow()!=Some((channel,call)) {
+									emit(Event::Soundboard(E::EmojiSent {request,channel,result:Err(Failure::ProtocolAt("Call changed; the reaction was not sent"))}))?;
+									continue;
+								}
+                                let settings=match request {R::Settings(work)=>Some(*work),_=>None};
+                                if let Some(work)=settings && (work.generation!=generation || work.call_owner().is_some_and(|owner| *soundboard_owner.borrow()!=Some(owner))) {
+                                    emit(Event::Soundboard(E::Settings {work,result:Err(Failure::ProtocolAt("voice-soundboard-settings-interrupted"))}))?;
+                                    wake.request_repaint();
+                                    continue;
+                                }
+                                let task=&mut soundboard[match request {R::Default{..}=>0,R::Guild{..}=>1,R::Send{..}|R::SendEntrance{..}=>2,R::ExternalGuild{..}=>3,R::Settings(..)=>4,R::SendEmojiEffect{..}=>5}];
                                 drop(task.take());
                                 let api=api.clone();let emit=emit.clone();let finished=finished.clone();let wake=wake.clone();
 								let owner=soundboard_owner_changed.clone();let lifecycle=lifecycle_changed.clone();let revision=current_lifecycle.interruption;
                                 *task=Some(AbortTask(tokio::spawn(async move {
 									let event=if let Some((request,channel,sound,call))=scope {
 										scoped_soundboard_event(api.execute(command),owner,(channel,call),lifecycle,revision).await.unwrap_or(Event::Soundboard(E::Sent {request,channel,sound,result:Err(Failure::Ambiguous)}))
-									} else {api.execute(command).await};
-                                    let failure=match &event {Event::Soundboard(E::Default{result:Err(f),..}|E::Guild{result:Err(f),..}|E::Sent{result:Err(f),..}) if f.ends_session() && *f!=Failure::Capacity=>Some(*f),_=>None};
+									} else if let Some((request,channel,call))=emoji_scope {
+										scoped_soundboard_event(api.execute(command),owner,(channel,call),lifecycle,revision).await.unwrap_or(Event::Soundboard(E::EmojiSent {request,channel,result:Err(Failure::Ambiguous)}))
+									} else if let Some(work)=settings {
+                                            let result = if let Some(call_owner)=work.call_owner() {
+                                                scoped_soundboard_event(api.execute(command),owner,call_owner,lifecycle,revision).await
+                                            } else {
+                                                tokio::select! {
+                                                    biased;
+                                                    _ = super::voice::wait_for_voice_interruption(lifecycle, revision) => None,
+                                                    event = api.execute(command) => Some(event),
+                                                }
+                                            };
+                                            result.unwrap_or(Event::Soundboard(E::Settings {work,result:Err(Failure::Ambiguous)}))
+                                        } else {api.execute(command).await};
+                                    let failure=match &event {Event::Soundboard(E::Default{result:Err(f),..}|E::Guild{result:Err(f),..}|E::Sent{result:Err(f),..}|E::EmojiSent{result:Err(f),..}|E::Settings{result:Err(f),..}) if f.ends_session() && *f!=Failure::Capacity=>Some(*f),_=>None};
                                     let error=emit(event).err().or(failure);
                                     if let Some(error)=error {api.stop();let _=finished.send(Some(error));}
                                     wake.request_repaint();
@@ -731,6 +757,21 @@ impl Connection {
                                 gifs=Some(AbortTask(tokio::spawn(async move {
                                     let event=api.execute(command).await;
                                     let failure=match &event {Event::Gifs{result:Err(f),..} if f.ends_session() && *f!=Failure::Capacity=>Some(*f),_=>None};
+                                    let error=emit(event).err().or(failure);
+                                    if let Some(error)=error {api.stop();let _=finished.send(Some(error));}
+                                    wake.request_repaint();
+                                })));
+                                continue;
+                            }
+                            if let Command::Polls(request)=&command && matches!(request.action,client_core::polls::Action::Voters{..}) {
+                                drop(poll_voters.take());
+                                let api=api.clone();let emit=emit.clone();let finished=finished.clone();let wake=wake.clone();
+                                poll_voters=Some(AbortTask(tokio::spawn(async move {
+                                    let event=api.execute(command).await;
+                                    let failure=match &event {
+                                        Event::Polls(client_core::polls::Event::Voters{result:Err(f),..}) if f.ends_session() && *f!=Failure::Capacity=>Some(*f),
+                                        _=>None,
+                                    };
                                     let error=emit(event).err().or(failure);
                                     if let Some(error)=error {api.stop();let _=finished.send(Some(error));}
                                     wake.request_repaint();

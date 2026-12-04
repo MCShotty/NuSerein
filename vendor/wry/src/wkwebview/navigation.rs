@@ -63,7 +63,13 @@ pub(crate) fn navigation_policy(
 			false
 		};
 		let request = action.request();
-		let url = request.URL().unwrap().absoluteString().unwrap();
+		let Some(url) = request.URL().and_then(|url| url.absoluteString()) else {
+			(*handler).call((WKNavigationActionPolicy::Cancel,));
+			return;
+		};
+		let is_main_frame = action
+			.targetFrame()
+			.is_none_or(|frame| frame.isMainFrame());
 
 		if should_download {
 			let has_download_handler = this.ivars().has_download_handler;
@@ -74,7 +80,7 @@ pub(crate) fn navigation_policy(
 			}
 		} else {
 			let function = &this.ivars().navigation_policy_function;
-			match function(url.to_string()) {
+			match function(url.to_string(), is_main_frame) {
 				true => (*handler).call((WKNavigationActionPolicy::Allow,)),
 				false => (*handler).call((WKNavigationActionPolicy::Cancel,)),
 			};

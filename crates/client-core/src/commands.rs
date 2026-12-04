@@ -30,6 +30,15 @@ pub enum Command {
 		action: inbox::Action,
 	},
 	Report(Box<reporting::Request>),
+	FirstDirectMessage {
+		channel: Id,
+		request: u64,
+	},
+	SetVoiceStatus {
+		channel: Id,
+		status: String,
+		request: u64,
+	},
 	Polls(polls::Request),
 	Soundboard(soundboard::Request),
 	StickerPacks,
@@ -326,18 +335,39 @@ impl State {
 			});
 			return;
 		}
+		if let Command::FirstDirectMessage { channel, request } = command {
+			self.reject_first_direct_message(channel, request);
+			return;
+		}
+		if let Command::SetVoiceStatus {
+			channel, request, ..
+		} = command
+		{
+			self.reject_voice_status_set(channel, request);
+			return;
+		}
 		if matches!(command, Command::CancelReplyPreviews) {
 			// Core retired these request IDs before asking the worker to cancel. A full
 			// queue cannot make their late results current or invalidate this conversation.
 			return;
 		}
 		if let Command::Polls(request) = command {
-			let _ = self.apply_poll(polls::Event::Result {
-				channel: request.channel,
-				message: request.message,
-				request: request.request,
-				result: Err(auth::Failure::Capacity),
-			});
+			let event = match request.action {
+				polls::Action::Voters { answer } => polls::Event::Voters {
+					channel: request.channel,
+					message: request.message.unwrap_or(Id(0)),
+					answer,
+					request: request.request,
+					result: Err(auth::Failure::Capacity),
+				},
+				_ => polls::Event::Result {
+					channel: request.channel,
+					message: request.message,
+					request: request.request,
+					result: Err(auth::Failure::Capacity),
+				},
+			};
+			let _ = self.apply_poll(event);
 			return;
 		}
 		if let Command::Mfa(request) = &command {
@@ -902,8 +932,19 @@ impl State {
 			}
 			return;
 		}
-		if matches!(&command, Command::Members { .. }) {
-			self.invalidate_members();
+		if let Command::Members {
+			channel,
+			request,
+			ranges,
+			..
+		} = &command
+		{
+			if self.members.as_ref().is_some_and(|list| {
+				list.request == *request && channel.is_none_or(|id| list.channel == id)
+			}) && !channel.is_some_and(|id| self.reject_full_roster(id, *request, ranges))
+			{
+				self.invalidate_members();
+			}
 			return;
 		}
 		if let Command::Prefetch(command) = command {

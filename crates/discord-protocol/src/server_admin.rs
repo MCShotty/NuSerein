@@ -21,8 +21,22 @@ pub struct GuildMetadata {
 }
 #[derive(Deserialize)]
 pub struct RoleWire {
-	#[serde(flatten)]
-	role: crate::permissions::Role,
+	id: Id,
+	permissions: crate::permissions::Bits,
+	#[serde(default, deserialize_with = "crate::lossy::null_default")]
+	name: String,
+	#[serde(default)]
+	icon: Option<String>,
+	#[serde(default)]
+	unicode_emoji: Option<String>,
+	#[serde(default, deserialize_with = "crate::lossy::null_default")]
+	color: u32,
+	#[serde(default)]
+	colors: Option<crate::permissions::RoleColors>,
+	#[serde(default, deserialize_with = "crate::lossy::null_default")]
+	position: i32,
+	#[serde(default, deserialize_with = "crate::lossy::null_default")]
+	hoist: bool,
 	managed: bool,
 }
 impl GuildMetadata {
@@ -33,7 +47,18 @@ impl GuildMetadata {
 			.into_iter()
 			.map(|role| {
 				Ok(Role {
-					role: role.role.checked()?,
+					role: crate::permissions::Role {
+						id: role.id,
+						permissions: role.permissions,
+						name: role.name,
+						icon: role.icon,
+						unicode_emoji: role.unicode_emoji,
+						color: role.color,
+						colors: role.colors,
+						position: role.position,
+						hoist: role.hoist,
+					}
+					.checked()?,
 					managed: role.managed,
 				})
 			})
@@ -52,6 +77,9 @@ impl GuildMetadata {
 	}
 }
 pub fn guild_metadata(bytes: &[u8], guild: Id) -> Result<GuildMetadata, DecodeError> {
+	if bytes.len() > MAX_WIRE {
+		return Err(DecodeError);
+	}
 	let result: GuildMetadata = crate::decode(bytes)?;
 	if result.id != guild {
 		return Err(DecodeError);
@@ -66,8 +94,12 @@ struct EmojiWire {
 	animated: bool,
 	available: Option<bool>,
 	managed: bool,
+	#[serde(
+		default,
+		deserialize_with = "crate::lossy::opt_bounded_vec::<_, _, 512>"
+	)]
 	roles: Option<Vec<Id>>,
-	user: Option<UserDto>,
+	user: Option<Box<UserDto>>,
 }
 fn emoji_model(value: EmojiWire) -> Emoji {
 	Emoji {
@@ -79,10 +111,13 @@ fn emoji_model(value: EmojiWire) -> Emoji {
 			managed: value.managed,
 			roles: value.roles,
 		},
-		uploader: value.user.map(UserDto::into_model),
+		uploader: value.user.map(|user| (*user).into_model()),
 	}
 }
 pub fn emojis(bytes: &[u8]) -> Result<Emojis, DecodeError> {
+	if bytes.len() > MAX_WIRE {
+		return Err(DecodeError);
+	}
 	let rows: List<EmojiWire, 1000> = crate::decode(bytes)?;
 	let result = Emojis {
 		items: rows.0.into_iter().map(emoji_model).collect(),
@@ -99,31 +134,63 @@ pub fn emojis(bytes: &[u8]) -> Result<Emojis, DecodeError> {
 	Ok(result)
 }
 pub fn emoji(bytes: &[u8]) -> Result<Emoji, DecodeError> {
+	if bytes.len() > MAX_WIRE {
+		return Err(DecodeError);
+	}
 	let row = emoji_model(crate::decode(bytes)?);
 	if !row.emoji.valid() {
 		return Err(DecodeError);
 	}
 	Ok(row)
 }
+fn sticker_available() -> bool {
+	true
+}
 #[derive(Deserialize)]
 struct StickerWire {
-	#[serde(flatten)]
-	sticker: model::Sticker,
+	id: Id,
+	name: String,
+	#[serde(default, deserialize_with = "crate::lossy::null_default")]
+	description: String,
+	#[serde(default, deserialize_with = "crate::lossy::null_default")]
+	tags: String,
+	format_type: u8,
+	#[serde(default)]
+	guild_id: Option<Id>,
+	#[serde(default)]
+	pack_id: Option<Id>,
+	#[serde(default = "sticker_available")]
+	available: bool,
 	#[serde(rename = "type")]
 	kind: u8,
-	user: Option<UserDto>,
+	user: Option<Box<UserDto>>,
 }
 impl StickerWire {
 	fn checked(self, guild: Id) -> Result<m::Sticker, DecodeError> {
-		if self.kind != 2 || !matches!(self.sticker.format_type, 1..=4) {
+		if self.kind != 2
+			|| !matches!(self.format_type, 1..=4)
+			|| self.name.len() > 120
+			|| self.description.len() > 1024
+			|| self.tags.len() > 1024
+		{
 			return Err(DecodeError);
 		}
-		let sticker = crate::stickers::guild_catalog(vec![self.sticker], guild)?
+		let sticker = model::Sticker {
+			id: self.id,
+			name: self.name,
+			description: self.description,
+			tags: self.tags,
+			format_type: self.format_type,
+			guild_id: self.guild_id,
+			pack_id: self.pack_id,
+			available: self.available,
+		};
+		let sticker = crate::stickers::guild_catalog(vec![sticker], guild)?
 			.pop()
 			.ok_or(DecodeError)?;
 		let row = m::Sticker {
 			sticker,
-			uploader: self.user.map(UserDto::into_model),
+			uploader: self.user.map(|user| (*user).into_model()),
 		};
 		if !m::Result::Stickers(m::Stickers {
 			items: vec![row.clone()],
@@ -137,6 +204,9 @@ impl StickerWire {
 	}
 }
 pub fn stickers(bytes: &[u8], guild: Id) -> Result<m::Stickers, DecodeError> {
+	if bytes.len() > MAX_WIRE {
+		return Err(DecodeError);
+	}
 	let rows: List<StickerWire, { model::MAX_GUILD_STICKERS }> = crate::decode(bytes)?;
 	let result = m::Stickers {
 		items: rows
@@ -155,6 +225,9 @@ pub fn stickers(bytes: &[u8], guild: Id) -> Result<m::Stickers, DecodeError> {
 	Ok(result)
 }
 pub fn sticker(bytes: &[u8], guild: Id) -> Result<m::Sticker, DecodeError> {
+	if bytes.len() > MAX_WIRE {
+		return Err(DecodeError);
+	}
 	crate::decode::<StickerWire>(bytes)?.checked(guild)
 }
 #[derive(Deserialize)]
@@ -192,6 +265,9 @@ impl MemberWire {
 	}
 }
 pub fn member(bytes: &[u8], user: Id) -> Result<Member, DecodeError> {
+	if bytes.len() > MAX_WIRE {
+		return Err(DecodeError);
+	}
 	let row = crate::decode::<MemberWire>(bytes)?.checked()?;
 	if row.user.id != user {
 		return Err(DecodeError);
@@ -212,6 +288,9 @@ struct Search {
 	total_result_count: u64,
 }
 pub fn members(bytes: &[u8], guild: Id, metadata: GuildMetadata) -> Result<Members, DecodeError> {
+	if bytes.len() > MAX_WIRE {
+		return Err(DecodeError);
+	}
 	let response: Search = crate::decode(bytes)?;
 	if response.guild_id != guild || response.page_result_count != response.members.0.len() {
 		return Err(DecodeError);

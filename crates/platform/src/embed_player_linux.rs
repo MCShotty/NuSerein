@@ -9,17 +9,24 @@ use std::{
 };
 use webkit6::{glib, prelude::*};
 
+const HANDLER: &str = "sereinPlayer";
+
 #[derive(Default)]
 struct Status {
 	closed: Cell<bool>,
 	failed: Cell<bool>,
 	loaded: Cell<bool>,
+	pending: Cell<bool>,
+	querying: Cell<bool>,
 	playback: Cell<PlaybackStatus>,
 }
 pub struct ProviderPlayer {
 	view: webkit6::WebView,
 	window: gtk4::Window,
 	display: gtk4::gdk::Display,
+	manager: webkit6::UserContentManager,
+	cancel: gtk4::gio::Cancellable,
+	take_script: String,
 	status: Rc<Status>,
 	progress: RefCell<Progress>,
 	visible: Cell<bool>,
@@ -42,6 +49,41 @@ impl ProviderPlayer {
 		gtk4::init().map_err(|_| "video-provider-load-failed")?;
 		crate::ensure_webkit_locale().map_err(|_| "video-provider-load-failed")?;
 		crate::ensure_gtk_application_id();
+		let mut random = [0_u8; 32];
+		getrandom::fill(&mut random).map_err(|_| "video-provider-load-failed")?;
+		let capability = random
+			.iter()
+			.map(|byte| format!("{byte:02x}"))
+			.collect::<String>();
+		let take_fn = format!("__serein_player_take_{capability}");
+		let take_script = format!("window.{take_fn} ? window.{take_fn}() : null");
+		let bridge_script = format!(
+			r#"(() => {{
+  'use strict';
+  if (window !== window.top) return;
+  const raw = window.webkit?.messageHandlers?.{HANDLER};
+  if (!raw || typeof raw.postMessage !== 'function') return;
+  const post = raw.postMessage.bind(raw);
+  let latest = null;
+  Object.defineProperty(window, '{take_fn}', {{
+    value() {{ const v = latest; latest = null; return v; }},
+    configurable: false, enumerable: false, writable: false
+  }});
+  Object.defineProperty(window, 'ipc', {{
+    value: Object.freeze({{
+      postMessage(s) {{
+        if (typeof s === 'string' && s.length <= 256) {{
+          latest = s;
+          post(true);
+        }}
+      }}
+    }}),
+    configurable: false, enumerable: false, writable: false
+  }});
+}})();"#
+		);
+		let cancel = gtk4::gio::Cancellable::new();
+		let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
 		let session = webkit6::NetworkSession::new_ephemeral();
 		session.set_persistent_credential_storage_enabled(false);
 		session.set_tls_errors_policy(webkit6::TLSErrorsPolicy::Fail);
@@ -59,7 +101,14 @@ impl ProviderPlayer {
 		settings.set_enable_webrtc(false);
 		settings.set_media_playback_requires_user_gesture(false);
 		let manager = webkit6::UserContentManager::new();
-		if !manager.register_script_message_handler("sereinPlayer", None) {
+		manager.add_script(&webkit6::UserScript::new(
+			&bridge_script,
+			webkit6::UserContentInjectedFrames::TopFrame,
+			webkit6::UserScriptInjectionTime::Start,
+			&["https://github.com/*"],
+			&[],
+		));
+		if !manager.register_script_message_handler(HANDLER, None) {
 			return Err("video-provider-load-failed");
 		}
 		let view = webkit6::WebView::builder()
@@ -117,18 +166,18 @@ impl ProviderPlayer {
 		let status = Rc::new(Status::default());
 		let events = Rc::downgrade(&status);
 		let document = view.downgrade();
-		manager.connect_script_message_received(Some("sereinPlayer"), move |_, value| {
-			if !document
-				.upgrade()
-				.and_then(|v| v.uri())
-				.is_some_and(|uri| uri.as_str() == APP_BASE)
-			{
+		let notify = wake.clone();
+		manager.connect_script_message_received(Some(HANDLER), move |_, value| {
+			let (Some(status), Some(view)) = (events.upgrade(), document.upgrade()) else {
 				return;
-			}
-			if let Some(status) = events.upgrade()
-				&& let Some(update) = status_message(value.to_str().as_str())
+			};
+			if !status.closed.get()
+				&& value.is_boolean()
+				&& value.to_boolean()
+				&& view.uri().is_some_and(|uri| uri.as_str() == APP_BASE)
+				&& !status.pending.replace(true)
 			{
-				status.playback.set(update);
+				notify();
 			}
 		});
 		let loaded = Rc::downgrade(&status);
@@ -160,15 +209,18 @@ impl ProviderPlayer {
 			.build();
 		let closed = Rc::downgrade(&status);
 		let stop = view.downgrade();
+		let close_cancel = cancel.clone();
+		let close_wake = wake;
 		window.connect_close_request(move |_| {
 			if let Some(s) = closed.upgrade() {
 				s.closed.set(true);
 			}
+			close_cancel.cancel();
 			if let Some(view) = stop.upgrade() {
 				view.stop_loading();
 				view.terminate_web_process();
 			}
-			wake();
+			close_wake();
 			glib::Propagation::Proceed
 		});
 		if let Some(html) = fixture {
@@ -183,6 +235,9 @@ impl ProviderPlayer {
 			view,
 			window,
 			display,
+			manager,
+			cancel,
+			take_script,
 			status,
 			progress: Default::default(),
 			visible: Cell::new(true),
@@ -204,7 +259,7 @@ impl ProviderPlayer {
 				},
 				None,
 				None,
-				None::<&gtk4::gio::Cancellable>,
+				Some(&self.cancel),
 				|_| {},
 			);
 			self.visibility_applied.set(ready);
@@ -218,14 +273,55 @@ impl ProviderPlayer {
 	pub fn status(&self) -> PlaybackStatus {
 		self.status.playback.get()
 	}
+	fn request_main_frame_status(&self) {
+		if self.status.closed.get()
+			|| self.status.querying.get()
+			|| !self.status.pending.replace(false)
+			|| !self.view.uri().is_some_and(|uri| uri.as_str() == APP_BASE)
+		{
+			return;
+		}
+		self.status.querying.set(true);
+		let weak_status = Rc::downgrade(&self.status);
+		let weak_view = self.view.downgrade();
+		self.view.evaluate_javascript(
+			&self.take_script,
+			None,
+			None,
+			Some(&self.cancel),
+			move |result| {
+				let Some(status) = weak_status.upgrade() else {
+					return;
+				};
+				status.querying.set(false);
+				if !status.closed.get()
+					&& weak_view
+						.upgrade()
+						.and_then(|v| v.uri())
+						.is_some_and(|uri| uri.as_str() == APP_BASE)
+					&& let Ok(value) = result
+					&& value.is_string()
+				{
+					let raw = value.to_str();
+					if raw.len() <= 256
+						&& let Some(update) = status_message(raw.as_str())
+					{
+						status.playback.set(update);
+					}
+				}
+			},
+		);
+	}
 	pub fn poll(&self) -> Result<bool, &'static str> {
 		let context = glib::MainContext::default();
 		for _ in 0..8 {
+			self.request_main_frame_status();
 			if !context.pending() {
 				break;
 			}
 			context.iteration(false);
 		}
+		self.request_main_frame_status();
 		self.display.flush();
 		if self.status.closed.get() {
 			Ok(false)
@@ -244,6 +340,10 @@ impl ProviderPlayer {
 impl Drop for ProviderPlayer {
 	fn drop(&mut self) {
 		self.status.closed.set(true);
+		self.cancel.cancel();
+		self.manager
+			.unregister_script_message_handler(HANDLER, None);
+		self.manager.remove_all_scripts();
 		self.view.stop_loading();
 		self.view.terminate_web_process();
 		self.window.set_child(None::<&gtk4::Widget>);

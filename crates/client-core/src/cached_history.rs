@@ -66,6 +66,7 @@ impl State {
 			self.rollback_provisional_history();
 			return false;
 		}
+		self.timeline_unvalidated_load = true;
 		self.revision = self.revision.wrapping_add(1);
 		self.enforce_resident_budget();
 		true

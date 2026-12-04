@@ -242,6 +242,16 @@ impl MessagingUi {
 						"Server administration is unavailable with the current permissions".into(),
 					);
 				}
+				if self.has_server_settings_changes() {
+					let message = "Save or discard server settings changes before opening server administration.";
+					state.status = message;
+					return Err(message.into());
+				}
+				if self.server_settings.write_pending(state) {
+					let message = "Finish the current server settings write before opening server administration.";
+					state.status = message;
+					return Err(message.into());
+				}
 				let page = match page {
 					ServerAdminPage::Emoji => "emoji",
 					ServerAdminPage::Members => "members",
@@ -898,5 +908,48 @@ mod tests {
 			)
 			.is_err()
 		);
+	}
+
+	#[test]
+	fn open_server_admin_preserves_unsaved_drafts_and_pending_writes() {
+		let mut state = test_state();
+		let guild = state.guilds[0].id;
+		let mut permissions = test_support::permission_snapshot(&state);
+		for entry in &mut permissions.guilds {
+			entry.owner = state.user.as_ref().map(|u| u.id);
+		}
+		state.permissions.replace(permissions).unwrap();
+		let mut view = MessagingUi::default();
+		let mut commands = Vec::new();
+
+		// Clean open works normally.
+		view.apply_extension_app_action(
+			&mut state,
+			AppAction::OpenServerAdmin {
+				guild_id: guild.to_string(),
+				page: ServerAdminPage::Roles,
+			},
+			&mut commands,
+		)
+		.unwrap();
+
+		// Pending server settings write blocks navigation with a clear error.
+		state.server_settings.saving = true;
+		let err = view
+			.apply_extension_app_action(
+				&mut state,
+				AppAction::OpenServerAdmin {
+					guild_id: guild.to_string(),
+					page: ServerAdminPage::Members,
+				},
+				&mut commands,
+			)
+			.unwrap_err();
+		assert!(err.contains("Finish the current server settings write"));
+		assert!(
+			view.preview_server_admin(&mut state, guild, "members")
+				.is_none()
+		);
+		state.server_settings.saving = false;
 	}
 }

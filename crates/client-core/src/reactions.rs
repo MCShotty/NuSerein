@@ -118,7 +118,7 @@ impl State {
 			.as_ref()
 			.err()
 			.copied()
-			.filter(|failure| failure.ends_session());
+			.filter(|failure| failure.ends_session() && *failure != Failure::Capacity);
 		match result {
 			Ok(mut ranked)
 				if ranked.len() <= MAX_PREFERRED_REACTIONS

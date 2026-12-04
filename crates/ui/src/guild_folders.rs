@@ -318,7 +318,7 @@ impl MessagingUi {
 					&& (response.contains_pointer() || response.hovered() || response.has_focus()),
 			)
 			.gap(8.0)
-			.width(200.0)
+			.width(design::clamped_popup_width(&response.ctx, 200.0))
 			.interactable(false)
 			.show(|ui| {
 				ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
@@ -501,14 +501,13 @@ impl MessagingUi {
 							response
 						}
 						Item::Folder(id) => {
-							let folder = state
+							let Some(folder) = state
 								.guild_folders
 								.as_ref()
-								.unwrap()
-								.folders
-								.iter()
-								.find(|f| f.id == Some(id))
-								.unwrap();
+								.and_then(|s| s.folders.iter().find(|f| f.id == Some(id)))
+							else {
+								return;
+							};
 							let rgb = folder.color.unwrap_or(design::DEFAULT_PRIMARY_RGB);
 							let tint =
 								Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8);
@@ -584,17 +583,18 @@ impl MessagingUi {
 								if open { 0 } else { count },
 								colors.base,
 							);
-							let name = folder.name.as_deref().unwrap_or("Server folder");
+							let default_name =
+								crate::i18n::translate("guild-folders-server-folder");
+							let name = folder.name.as_deref().unwrap_or(&default_name);
+							let servers_label =
+								crate::i18n::translate("guild-folders-server-folders-servers");
 							response.widget_info(|| {
 								egui::WidgetInfo::labeled(
 									egui::Role::Button,
 									true,
 									format!(
-										"{name}, {} {}, {}",
+										"{name}, {} {servers_label}, {}",
 										folder.guild_ids.len(),
-										crate::i18n::translate(
-											"guild-folders-server-folders-servers"
-										),
 										crate::i18n::translate_if_key(if open {
 											"guild-folders-server-folders-expanded"
 										} else {
@@ -610,14 +610,14 @@ impl MessagingUi {
 							}
 							design::rail_name(
 								&response,
-								format!("{name} · {} servers", folder.guild_ids.len()),
+								format!("{name} · {} {servers_label}", folder.guild_ids.len()),
 							);
 							response
 						}
 					};
 					response.context_menu(|ui| {
 						if let Item::Server(id) = item {
-							ui.set_width(232.0);
+							ui.set_width(design::clamped_popup_width(ui.ctx(), 232.0));
 							// The invite dialog belongs to the active server, so choosing it
 							// from the rail also opens that server, like settings do.
 							let invite = self.server_menu.invite_item(ui, state, id);
@@ -637,7 +637,7 @@ impl MessagingUi {
 							ui.separator();
 						}
 						if let Item::Folder(id) = item {
-							ui.set_width(232.0);
+							ui.set_width(design::clamped_popup_width(ui.ctx(), 232.0));
 							let guilds = state
 								.guild_folders
 								.as_ref()
@@ -668,20 +668,18 @@ impl MessagingUi {
 									))
 									.clicked()
 								{
-									let f = state
+									if let Some(f) = state
 										.guild_folders
 										.as_ref()
-										.unwrap()
-										.folders
-										.iter()
-										.find(|f| f.id == Some(id))
-										.unwrap();
-									let color = f.color.unwrap_or(design::DEFAULT_PRIMARY_RGB);
-									self.folder_ui.editor = Some((
-										id,
-										f.name.clone().unwrap_or_default(),
-										[(color >> 16) as u8, (color >> 8) as u8, color as u8],
-									));
+										.and_then(|s| s.folders.iter().find(|f| f.id == Some(id)))
+									{
+										let color = f.color.unwrap_or(design::DEFAULT_PRIMARY_RGB);
+										self.folder_ui.editor = Some((
+											id,
+											f.name.clone().unwrap_or_default(),
+											[(color >> 16) as u8, (color >> 8) as u8, color as u8],
+										));
+									}
 									ui.close();
 								}
 								if ui
@@ -862,22 +860,34 @@ impl MessagingUi {
 				});
 		}
 		if state.folders_pending {
-			ui.label(
-				egui::RichText::new(crate::i18n::translate("guild-folders-server-folders-sync"))
-					.small(),
-			)
-			.on_hover_text(crate::i18n::translate(
+			let label = crate::i18n::translate(
 				"guild-folders-server-folders-syncing-server-folders-with-discord",
-			));
+			);
+			let (rect, response) =
+				ui.allocate_exact_size(egui::vec2(RAIL_TILE, 24.0), Sense::hover());
+			let busy_rect = egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(20.0));
+			design::Busy::new().paint_at(ui, busy_rect);
+			response.widget_info(|| {
+				egui::WidgetInfo::labeled(egui::Role::ProgressIndicator, true, &label)
+			});
+			response.on_hover_text(&label);
 		}
-		if let Some(error) = state.folders_error
-			&& ui
-				.small_button(crate::i18n::translate("guild-folders-server-folders-retry"))
-				.on_hover_text(error)
-				.clicked()
-			&& let Some(command) = state.load_guild_folders()
-		{
-			commands.push(command);
+		if let Some(error) = state.folders_error {
+			let tooltip = format!(
+				"{} — {}",
+				crate::i18n::translate("guild-folders-server-folders-retry"),
+				crate::i18n::translate_if_key(error),
+			);
+			let clicked = ui
+				.allocate_ui_with_layout(
+					egui::vec2(RAIL_TILE, 32.0),
+					egui::Layout::top_down(egui::Align::Center),
+					|ui| icons::button(ui, Icon::Reload, 32.0, &tooltip).clicked(),
+				)
+				.inner;
+			if clicked && let Some(command) = state.load_guild_folders() {
+				commands.push(command);
+			}
 		}
 		let mut close = false;
 		if let Some((id, name, color)) = &mut self.folder_ui.editor {
@@ -1417,5 +1427,105 @@ mod tests {
 		assert_eq!(settings.folders[0].id, folder);
 		assert_eq!(settings.folders[0].guild_ids, vec![Id(1), Id(2)]);
 		assert!(settings.valid());
+	}
+
+	#[test]
+	fn pending_server_folders_paint_centered_busy_indicator_without_clipped_sync_text() {
+		let mut state = test_support::demo_state();
+		state.guilds.clear();
+		state.guild_folders = Some(Settings::default());
+		state.folders_pending = true;
+		let ctx = egui::Context::default();
+		design::apply(&ctx);
+		design::set_reduced_motion(&ctx, true);
+		let mut view = MessagingUi::default();
+		let mut commands = Vec::new();
+		let output = ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					egui::vec2(RAIL_TILE, 200.0),
+				)),
+				..Default::default()
+			},
+			|ui| view.server_folders(ui, &mut state, &mut commands),
+		);
+		let mut labels = Vec::new();
+		let mut ticks = 0usize;
+		let muted = design::palette_for(&ctx).muted;
+		for shape in &output.shapes {
+			crate::test_ui::logical_text(&shape.shape, &mut labels);
+			if let egui::Shape::Rect(rect) = &shape.shape
+				&& rect.fill == muted
+				&& rect.rect.width() <= 6.0
+				&& rect.rect.right() <= RAIL_TILE
+			{
+				ticks += 1;
+			}
+		}
+		output.drop_without_applying_deltas();
+		assert!(
+			!labels.iter().any(|(text, _)| text.contains("Sync")),
+			"rail must not render clipped Sync label: {labels:?}"
+		);
+		assert_eq!(ticks, 3, "centered Busy signal should paint three ticks");
+		assert!(commands.is_empty());
+	}
+
+	#[test]
+	fn stale_folder_rows_skip_missing_guild_folders_without_panicking() {
+		let mut state = State {
+			demo: true,
+			guilds: (1..=2)
+				.map(|id| model::Guild {
+					default_message_notifications: None,
+					stickers: None,
+					id: Id(id),
+					name: format!("Synthetic {id}"),
+					icon: None,
+					emojis: None,
+				})
+				.collect(),
+			guild_folders: Some(Settings {
+				folders: vec![Folder {
+					id: Some(7),
+					guild_ids: vec![Id(1), Id(2)],
+					name: Some("Synthetic folder".into()),
+					color: Some(0x123456),
+				}],
+				..Default::default()
+			}),
+			..State::default()
+		};
+		let ctx = egui::Context::default();
+		design::apply(&ctx);
+		let mut view = MessagingUi::default();
+		let render = |view: &mut MessagingUi, state: &mut State, events: Vec<egui::Event>| {
+			let mut commands = Vec::new();
+			ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(320.0, 320.0),
+					)),
+					events,
+					..Default::default()
+				},
+				|ui| view.server_folders(ui, state, &mut commands),
+			)
+			.drop_without_applying_deltas();
+		};
+
+		render(&mut view, &mut state, vec![]);
+		assert_eq!(&*view.folder_ui.rows, &[(Item::Folder(7), None)]);
+
+		// Clear folders and then clear guild_folders without bumping catalog_revision so
+		// cached FolderUi::rows still holds Item::Folder(7).
+		state.guild_folders = Some(Settings::default());
+		render(&mut view, &mut state, vec![]);
+		state.folders_pending = true;
+		state.guild_folders = None;
+		render(&mut view, &mut state, vec![]);
+		assert!(view.folder_ui.editor.is_none());
 	}
 }

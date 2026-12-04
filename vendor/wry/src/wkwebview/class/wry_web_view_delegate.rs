@@ -14,6 +14,8 @@ use objc2_foundation::{MainThreadMarker, NSObjectProtocol, NSString, ns_string};
 use objc2_web_kit::{WKScriptMessage, WKScriptMessageHandler, WKUserContentController};
 
 pub const IPC_MESSAGE_HANDLER_NAME: &str = "ipc";
+const MAX_IPC_MESSAGE_LEN: usize = 65_536;
+const MAX_IPC_URL_LEN: usize = 8_192;
 
 pub struct WryWebViewDelegateIvars {
 	pub controller: Retained<WKUserContentController>,
@@ -41,21 +43,42 @@ define_class!(
 				#[cfg(feature = "tracing")]
 				let _span = tracing::info_span!(parent: None, "wry::ipc::handle").entered();
 
+				let frame_info = msg.frameInfo();
+				if !frame_info.isMainFrame() {
+					return;
+				}
+
 				let ipc_handler = &this.ivars().ipc_handler;
 				let body = msg.body();
 				if let Ok(body) = body.downcast::<NSString>() {
-					let js_utf8 = body.UTF8String();
+					if body.len_utf16() > MAX_IPC_MESSAGE_LEN || body.len() > MAX_IPC_MESSAGE_LEN {
+						return;
+					}
 
-					let frame_info = msg.frameInfo();
 					let request = frame_info.request();
-					let url = request.URL().unwrap();
-					let absolute_url = url.absoluteString().unwrap();
+					let Some(url) = request.URL() else {
+						return;
+					};
+					let Some(absolute_url) = url.absoluteString() else {
+						return;
+					};
+					if absolute_url.len_utf16() > MAX_IPC_URL_LEN || absolute_url.len() > MAX_IPC_URL_LEN {
+						return;
+					}
+
+					let js_utf8 = body.UTF8String();
 					let url_utf8 = absolute_url.UTF8String();
+					if js_utf8.is_null() || url_utf8.is_null() {
+						return;
+					}
 
 					if let (Ok(url), Ok(js)) = (
 						CStr::from_ptr(url_utf8).to_str(),
 						CStr::from_ptr(js_utf8).to_str(),
 					) {
+						if js.len() > MAX_IPC_MESSAGE_LEN || url.len() > MAX_IPC_URL_LEN {
+							return;
+						}
 						if let Ok(r) = Request::builder().uri(url).body(js.to_string()) {
 							ipc_handler(r);
 						} else {

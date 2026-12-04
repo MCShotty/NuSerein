@@ -1,9 +1,46 @@
 //! Native navigation, member, account and channel panels.
 use super::{
 	Command, Freshness, Id, MessagingUi, RichText, State, account_badge, account_menu, design,
-	header_search_button, i18n, icons, inbox, mentions, name_styles, profiles, shortcuts,
+	header_search_button, i18n, icons, mentions, name_styles, profiles, shortcuts,
 	thread_member_rows, user_menu,
 };
+
+fn title_bar_side_slots(
+	strip: egui::Rect,
+	traffic_light_inset: f32,
+	right_inset: f32,
+) -> (egui::Rect, egui::Rect) {
+	let left_min = (strip.left() + traffic_light_inset + 8.0).min(strip.right());
+	let left_max = (left_min + 60.0).min(strip.right()).max(left_min);
+	let right_max = (strip.right() - right_inset).max(left_max);
+	let right_min = (left_max + 8.0).min(right_max);
+	(
+		egui::Rect::from_min_max(
+			egui::pos2(left_min, strip.top()),
+			egui::pos2(left_max, strip.bottom()),
+		),
+		egui::Rect::from_min_max(
+			egui::pos2(right_min, strip.top()),
+			egui::pos2(right_max, strip.bottom()),
+		),
+	)
+}
+
+fn title_bar_title_slot(
+	strip: egui::Rect,
+	left_used_right: f32,
+	right_used_left: f32,
+	desired_width: f32,
+) -> egui::Rect {
+	let gap_min = (left_used_right + 10.0).min(strip.right());
+	let gap_max = (right_used_left - 10.0).max(gap_min);
+	let width = desired_width.clamp(0.0, (gap_max - gap_min).max(0.0));
+	let left = (strip.center().x - width * 0.5).clamp(gap_min, (gap_max - width).max(gap_min));
+	egui::Rect::from_min_max(
+		egui::pos2(left, strip.top()),
+		egui::pos2(left + width, strip.bottom()),
+	)
+}
 
 impl MessagingUi {
 	/// Window title strip: traffic-light inset, centred context title and session state.
@@ -28,75 +65,84 @@ impl MessagingUi {
 				ui.style_mut().interaction.selectable_labels = false;
 				let rect = ui.max_rect();
 				design::window_drag(ui, rect);
-				let title_rect = egui::Rect::from_center_size(
-					rect.center(),
-					egui::vec2(rect.width() * 0.3, rect.height()),
-				);
-				ui.scope_builder(
-					egui::UiBuilder::new()
-						.max_rect(egui::Rect::from_min_max(
-							egui::pos2(rect.left() + design::TRAFFIC_LIGHT_INSET + 8.0, rect.top()),
-							egui::pos2(title_rect.left() - 10.0, rect.bottom()),
-						))
-						.layout(egui::Layout::left_to_right(egui::Align::Center)),
-					|ui| {
-						ui.spacing_mut().item_spacing.x = 4.0;
-						if ui
-							.add_enabled_ui(
-								self.settings.open
-									|| self.server_settings.is_open()
-									|| state.can_return_from_reply()
-									|| state.trail.can_go_back(),
-								|ui| icons::button(ui, icons::Icon::ArrowLeft, 28.0, "Back"),
-							)
-							.inner
-							.clicked()
-						{
-							self.navigate_history(state, commands, true);
-						}
-						if ui
-							.add_enabled_ui(
-								!self.settings.open
-									&& !self.server_settings.is_open()
-									&& state.trail.can_go_forward(),
-								|ui| icons::button(ui, icons::Icon::ArrowRight, 28.0, "Forward"),
-							)
-							.inner
-							.clicked()
-						{
-							self.navigate_history(state, commands, false);
-						}
-					},
-				);
-				ui.scope_builder(
-					egui::UiBuilder::new().max_rect(title_rect).layout(
-						egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
-					),
-					|ui| {
-						ui.add(
-							egui::Label::new(design::semibold(ui, title, 13.0).color(colors.text))
-								.truncate(),
-						);
-					},
-				);
-
 				let right_inset = if design::WINDOW_CONTROLS_WIDTH > 0.0 {
 					0.0
 				} else {
 					12.0
 				};
+				let (left_slot, right_slot) =
+					title_bar_side_slots(rect, design::TRAFFIC_LIGHT_INSET, right_inset);
+				let mut left_used_right = left_slot.left();
 				ui.scope_builder(
 					egui::UiBuilder::new()
-						.max_rect(egui::Rect::from_min_max(
-							egui::pos2(title_rect.right() + 10.0, rect.top()),
-							rect.right_bottom() - egui::vec2(right_inset, 0.0),
-						))
+						.max_rect(left_slot)
+						.layout(egui::Layout::left_to_right(egui::Align::Center)),
+					|ui| {
+						ui.set_clip_rect(ui.clip_rect().intersect(left_slot));
+						ui.spacing_mut().item_spacing.x = 4.0;
+						let back = ui
+							.add_enabled_ui(
+								self.settings.open
+									|| self.server_settings.is_open()
+									|| state.can_return_from_reply()
+									|| state.trail.can_go_back(),
+								|ui| {
+									icons::button(
+										ui,
+										icons::Icon::ArrowLeft,
+										28.0,
+										&self.language.text("menu-back"),
+									)
+								},
+							)
+							.inner;
+						left_used_right = left_used_right.max(back.rect.right());
+						if back.clicked() {
+							self.navigate_history(state, commands, true);
+						}
+						let forward = ui
+							.add_enabled_ui(
+								!self.settings.open
+									&& !self.server_settings.is_open()
+									&& state.trail.can_go_forward(),
+								|ui| {
+									icons::button(
+										ui,
+										icons::Icon::ArrowRight,
+										28.0,
+										&self.language.text("navigation-forward"),
+									)
+								},
+							)
+							.inner;
+						left_used_right = left_used_right.max(forward.rect.right());
+						if forward.clicked() {
+							self.navigate_history(state, commands, false);
+						}
+					},
+				);
+
+				let mut right_used_left = right_slot.right();
+				ui.scope_builder(
+					egui::UiBuilder::new()
+						.max_rect(right_slot)
 						.layout(egui::Layout::right_to_left(egui::Align::Center)),
 					|ui| {
+						ui.set_clip_rect(ui.clip_rect().intersect(right_slot));
 						design::window_controls(ui);
+						if design::WINDOW_CONTROLS_WIDTH > 0.0 {
+							right_used_left = right_used_left
+								.min(right_slot.right() - design::WINDOW_CONTROLS_WIDTH);
+						}
+						ui.spacing_mut().item_spacing.x = 4.0;
+						self.inbox_icon_pair(ui, state, commands, 28.0);
+						for &(icon_rect, _) in self.inbox_icons.iter().flatten() {
+							right_used_left = right_used_left.min(icon_rect.left());
+						}
+						ui.add_space(4.0);
 						ui.spacing_mut().item_spacing.x = 10.0;
 						if self.updates.available || self.updates.ready {
-							let (label, icon) = if self.updates.ready {
+							let (label_key, icon) = if self.updates.ready {
 								(
 									"updates-shows-update-banner-restart-to-update",
 									icons::Icon::Reload,
@@ -112,7 +158,7 @@ impl MessagingUi {
 									icons::Icon::Download,
 								)
 							};
-							let label = crate::i18n::translate(label);
+							let label = crate::i18n::translate(label_key);
 							let font = egui::FontId::new(12.0, design::medium_family(ui.ctx()));
 							let galley =
 								ui.painter()
@@ -120,45 +166,82 @@ impl MessagingUi {
 							let icon_size = 13.0;
 							let gap = 5.0;
 							let pad = egui::vec2(6.0, 2.0);
-							let size = egui::vec2(
-								galley.size().x + icon_size + gap + pad.x * 2.0,
-								galley.size().y.max(icon_size) + pad.y * 2.0,
-							);
-							let (rect, response) =
+							let full_width = galley.size().x + icon_size + gap + pad.x * 2.0;
+							let compact =
+								rect.width() < 720.0 || ui.available_width() < full_width + 96.0;
+							let size = if compact {
+								egui::vec2(icon_size + pad.x * 2.0 + 2.0, 22.0)
+							} else {
+								egui::vec2(full_width, galley.size().y.max(icon_size) + pad.y * 2.0)
+							};
+							let (pill_rect, response) =
 								ui.allocate_exact_size(size, egui::Sense::click());
+							right_used_left = right_used_left.min(pill_rect.left());
+							response.widget_info(|| {
+								egui::WidgetInfo::labeled(
+									egui::Role::Button,
+									ui.is_enabled(),
+									&label,
+								)
+							});
 							ui.painter().rect_filled(
-								rect,
+								pill_rect,
 								255,
-								colors.accent.gamma_multiply(if response.hovered() {
-									0.24
-								} else {
-									0.16
-								}),
-							);
-							let icon_rect = egui::Rect::from_center_size(
-								egui::pos2(rect.left() + pad.x + icon_size / 2.0, rect.center().y),
-								egui::Vec2::splat(icon_size),
-							);
-							icons::paint(ui.painter(), icon, icon_rect, colors.accent);
-							ui.painter().galley(
-								egui::pos2(
-									icon_rect.right() + gap,
-									rect.center().y - galley.size().y / 2.0,
+								colors.accent.gamma_multiply(
+									if response.hovered() || response.has_focus() {
+										0.24
+									} else {
+										0.16
+									},
 								),
-								galley,
-								colors.accent,
 							);
-							if response
-								.on_hover_text(crate::i18n::translate_if_key(&self.updates.status))
-								.clicked()
-							{
+							if compact {
+								let icon_rect = egui::Rect::from_center_size(
+									pill_rect.center(),
+									egui::Vec2::splat(icon_size),
+								);
+								icons::paint(ui.painter(), icon, icon_rect, colors.accent);
+							} else {
+								let icon_rect = egui::Rect::from_center_size(
+									egui::pos2(
+										pill_rect.left() + pad.x + icon_size / 2.0,
+										pill_rect.center().y,
+									),
+									egui::Vec2::splat(icon_size),
+								);
+								icons::paint(ui.painter(), icon, icon_rect, colors.accent);
+								ui.painter().galley(
+									egui::pos2(
+										icon_rect.right() + gap,
+										pill_rect.center().y - galley.size().y / 2.0,
+									),
+									galley,
+									colors.accent,
+								);
+							}
+							design::focus_outline(ui, &response, 11);
+							let status = crate::i18n::translate_if_key(&self.updates.status);
+							let hover_text = if compact && !status.is_empty() {
+								format!("{label} · {status}")
+							} else if compact {
+								label
+							} else {
+								status
+							};
+							if response.on_hover_text(hover_text).clicked() {
 								self.open_update_settings();
 							}
-						} else {
-							design::build_badge(ui, self.build);
+						} else if rect.width() >= 920.0
+							&& let Some(badge) = design::build_badge(ui, self.build)
+						{
+							right_used_left = right_used_left.min(badge.rect.left() - 3.0);
 						}
-						if state.demo && !self.updates.available && !self.updates.ready {
-							egui::Frame::new()
+						if state.demo
+							&& !self.updates.available
+							&& !self.updates.ready
+							&& rect.width() >= 760.0
+						{
+							let demo_badge = egui::Frame::new()
 								.stroke(egui::Stroke::new(1.0, colors.border))
 								.corner_radius(10)
 								.inner_margin(egui::Margin::symmetric(8, 3))
@@ -172,23 +255,117 @@ impl MessagingUi {
 										.color(colors.muted),
 									);
 								})
-								.response
-								.on_hover_text(crate::i18n::translate(
-									"lib-title-bar-synthetic-data-no-network-or-local-storage",
-								));
+								.response;
+							right_used_left = right_used_left.min(demo_badge.rect.left());
+							demo_badge.on_hover_text(crate::i18n::translate(
+								"lib-title-bar-synthetic-data-no-network-or-local-storage",
+							));
 						}
 						if !state.demo
 							&& state.auth != client_core::auth::AuthState::Authenticated
-							&& ui
-								.small_button(crate::i18n::translate("lib-title-bar-sign-in-again"))
-								.clicked()
+							&& ui.available_width() >= 48.0
 						{
-							self.reconnect_requested = true;
+							let sign_in = design::text_action(ui, "lib-title-bar-sign-in-again");
+							right_used_left = right_used_left.min(sign_in.rect.left());
+							if sign_in.clicked() {
+								self.reconnect_requested = true;
+							}
 						}
 					},
 				);
+
+				let title_rich = design::semibold(ui, title, 13.0).color(colors.text);
+				let natural_width = egui::WidgetText::from(title_rich.clone())
+					.into_galley(
+						ui,
+						Some(egui::TextWrapMode::Extend),
+						f32::INFINITY,
+						egui::FontSelection::Default,
+					)
+					.size()
+					.x + 2.0;
+				let title_rect = title_bar_title_slot(
+					rect,
+					left_used_right,
+					right_used_left,
+					natural_width.ceil(),
+				);
+				if title_rect.width() >= 20.0 {
+					ui.scope_builder(
+						egui::UiBuilder::new().max_rect(title_rect).layout(
+							egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+						),
+						|ui| {
+							ui.set_clip_rect(ui.clip_rect().intersect(title_rect));
+							design::truncated_label(ui, title_rich);
+						},
+					);
+				}
 			});
 	}
+	pub(super) fn guild_member_view_channel(&self, state: &State) -> Option<Id> {
+		let (generation, guild, channel) = self.guild_members_view?;
+		(generation == state.generation
+			&& self.guild == Some(guild)
+			&& state.selected == Some(channel)
+			&& state.guild(guild).is_some()
+			&& state.can_view(channel)
+			&& state
+				.channel(channel)
+				.is_some_and(|entry| entry.guild == Some(guild) && entry.supports_text()))
+		.then_some(channel)
+	}
+
+	pub(super) fn member_view_summary(state: &State, channel: Id, complete: Option<u16>) -> String {
+		let name = state
+			.channel(channel)
+			.map_or("", |entry| entry.name.as_str());
+		if let Some(count) = complete {
+			crate::i18n::translate_args(
+				"sidebar-full-server-roster",
+				&[("channel", name), ("count", &count.to_string())],
+			)
+		} else {
+			crate::i18n::translate_args("sidebar-members-scope", &[("channel", name)])
+		}
+	}
+
+	pub(super) fn load_full_roster_action(
+		ui: &mut egui::Ui,
+		state: &mut State,
+		channel: Id,
+		commands: &mut Vec<Command>,
+	) {
+		let wait = state.full_roster_wait(channel);
+		if let Some(wait) = wait
+			&& !wait.is_zero()
+		{
+			ui.ctx().request_repaint_after(wait);
+			ui.horizontal_wrapped(|ui| {
+				ui.add(design::Busy::new());
+				ui.label(crate::i18n::translate("sidebar-full-roster-loading"));
+			});
+			return;
+		}
+		if wait.is_some() {
+			design::hint(ui, "sidebar-full-roster-incomplete");
+		}
+		if state.can_load_full_server_roster(channel)
+			&& design::text_action(
+				ui,
+				if wait.is_some() {
+					"sidebar-full-roster-retry"
+				} else {
+					"sidebar-load-full-roster"
+				},
+			)
+			.clicked()
+			&& let Some(command) = state.load_full_server_roster(channel)
+		{
+			commands.push(command);
+		}
+	}
+
 	pub(super) fn member_rows(
 		&mut self,
 		ui: &mut egui::Ui,
@@ -220,11 +397,10 @@ impl MessagingUi {
 			egui::Frame::new()
 				.inner_margin(egui::Margin::same(8))
 				.show(ui, |ui| {
-					ui.add(
-						egui::Label::new(design::medium(ui, &text, 12.0).color(colors.muted))
-							.truncate(),
-					)
-					.on_hover_text(&text);
+					design::truncated_label(
+						ui,
+						design::medium(ui, &text, 12.0).color(colors.muted),
+					);
 				});
 		}
 		if !has_entry {
@@ -254,6 +430,7 @@ impl MessagingUi {
 		let lazy = list.lazy;
 		let start = list.start;
 		let guild = list.guild;
+		let complete_roster = state.complete_server_roster(channel).is_some();
 		let voice_users = profiles::voice_users(state);
 		let guild_or_channel = guild.unwrap_or(channel);
 		let member_key = (state.generation, guild_or_channel, list.request);
@@ -280,7 +457,9 @@ impl MessagingUi {
 			.show_rows(ui, 42.0, row_count, |ui, range| {
 				visible = range.clone();
 				for index in range {
-					let slot = if lazy {
+					let slot = if complete_roster {
+						list.slots.get(index).and_then(Option::as_ref)
+					} else if lazy {
 						state.member_slot(index).or_else(|| {
 							if index >= start {
 								list.slots.get(index - start).and_then(|slot| slot.as_ref())
@@ -332,21 +511,21 @@ impl MessagingUi {
 									))
 									.layout(egui::Layout::left_to_right(egui::Align::Center)),
 							);
-							header
-								.add(
-									egui::Label::new(crate::role_names::galley(
-										&header,
-										&text,
-										egui::FontId::new(12.0, design::medium_family(ui.ctx())),
-										// Group headers stay neutral; role colours belong to names.
-										None,
-										colors.sidebar,
-										colors.text,
-										header.available_width(),
-									))
-									.truncate(),
-								)
-								.on_hover_text(&text);
+							let galley = crate::role_names::galley(
+								&header,
+								&text,
+								egui::FontId::new(12.0, design::medium_family(ui.ctx())),
+								// Group headers stay neutral; role colours belong to names.
+								None,
+								colors.sidebar,
+								colors.text,
+								header.available_width(),
+							);
+							let elided = galley.elided;
+							let label = header.add(egui::Label::new(galley).truncate());
+							if elided {
+								label.on_hover_text(&text);
+							}
 						}
 						Some(model::MemberSlot::Person(member)) => {
 							let name = state
@@ -513,6 +692,8 @@ impl MessagingUi {
 											egui::vec2(ui.available_width(), 14.0),
 											egui::Layout::left_to_right(egui::Align::Center),
 											|ui| {
+												ui.style_mut().interaction.selectable_labels =
+													false;
 												ui.spacing_mut().item_spacing.x = 4.0;
 												profiles::voice_badge(
 													ui,
@@ -531,14 +712,11 @@ impl MessagingUi {
 															colors.positive,
 														);
 													}
-													ui.add(
-														egui::Label::new(
-															RichText::new(subtitle)
-																.size(12.0)
-																.color(colors.muted),
-														)
-														.truncate()
-														.selectable(false),
+													design::truncated_label(
+														ui,
+														RichText::new(subtitle)
+															.size(12.0)
+															.color(colors.muted),
 													);
 												}
 											},
@@ -607,175 +785,305 @@ impl MessagingUi {
 	) {
 		let colors = design::palette(ui);
 		let language = self.language;
+		let banner = self.guild.and_then(|guild| {
+			state
+				.synced_server_banner(guild)
+				.flatten()
+				.map(|hash| (guild, hash.to_owned()))
+		});
+		let has_banner = banner.is_some();
+		let nw_radius = if design::has_window_background(ui) {
+			0
+		} else {
+			8
+		};
+		let header_height = if has_banner {
+			(ui.available_width() * 9.0 / 16.0)
+				.clamp(135.0, 168.0)
+				.round()
+		} else {
+			48.0
+		};
 		egui::Panel::top("sidebar-header")
-			.exact_size(48.0)
+			.exact_size(header_height)
 			.show_separator_line(false)
 			.frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(16, 0)))
 			.show(ui, |ui| {
 				let rect = ui.max_rect();
-				ui.horizontal_centered(|ui| {
+				if let Some((guild, hash)) = &banner {
+					let art = egui::Rect::from_min_size(
+						rect.left_top() - egui::vec2(16.0, 0.0),
+						egui::vec2(rect.width() + 32.0, header_height),
+					);
+					self.avatars
+						.paint_guild_banner(ui, *guild, hash, art, nw_radius, state.demo);
+					paint_banner_top_scrim(ui.painter(), art, nw_radius);
+				}
+				let header_bar = |ui: &mut egui::Ui| {
 					if let Some(guild) = self.guild {
-						self.server_menu.header(ui, state, guild, title);
+						if !has_banner && let Some(server) = state.guild(guild) {
+							let (_, icon) = ui.allocate_space(egui::Vec2::splat(25.0));
+							self.avatars.paint_guild(ui, server, icon, state.demo, 6);
+						}
+						ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+							if let Some(channel) = state.invite_channel(guild)
+								&& (state.demo || state.gateway_connected)
+							{
+								let invite_label =
+									language.text("server-menu-header-create-invite");
+								let clicked = if has_banner {
+									banner_icon_button(
+										ui,
+										icons::Icon::AddPeople,
+										28.0,
+										&invite_label,
+									)
+									.clicked()
+								} else {
+									icons::button(ui, icons::Icon::AddPeople, 28.0, &invite_label)
+										.clicked()
+								};
+								if clicked {
+									self.server_menu.open_invite(state, guild, channel);
+								}
+							}
+							ui.with_layout(
+								egui::Layout::left_to_right(egui::Align::Center),
+								|ui| {
+									let header = if has_banner {
+										self.server_menu.header_over_banner(ui, state, guild, title)
+									} else {
+										self.server_menu.header(ui, state, guild, title)
+									};
+									let header_width = (header.rect.width() - 19.0).max(0.0);
+									if (header.hovered() || header.has_focus())
+										&& !header.context_menu_opened()
+										&& !egui::Popup::is_any_open(ui.ctx())
+										&& ui
+											.painter()
+											.layout_no_wrap(
+												title.to_owned(),
+												egui::FontId::new(
+													15.0,
+													design::semibold_family(ui.ctx()),
+												),
+												colors.text_strong,
+											)
+											.size()
+											.x > header_width + 0.5
+									{
+										header.on_hover_text(title);
+									}
+								},
+							);
+						});
 						return;
 					}
-					ui.add(
-						egui::Label::new(
-							design::semibold(ui, title, 15.0).color(colors.text_strong),
-						)
-						.truncate()
-						.selectable(false),
+					ui.style_mut().interaction.selectable_labels = false;
+					design::truncated_label(
+						ui,
+						design::semibold(ui, title, 15.0).color(colors.text_strong),
 					);
-				});
-				ui.painter().hline(
-					rect.x_range().expand(16.0),
-					rect.bottom(),
-					egui::Stroke::new(1.0, colors.border),
-				);
+				};
+				if has_banner {
+					ui.allocate_ui_with_layout(
+						egui::vec2(ui.available_width(), 48.0),
+						egui::Layout::left_to_right(egui::Align::Center),
+						header_bar,
+					);
+				} else {
+					ui.horizontal_centered(header_bar);
+					ui.painter().hline(
+						rect.x_range().expand(16.0),
+						rect.bottom(),
+						egui::Stroke::new(1.0, colors.border),
+					);
+				}
 			});
 		egui::Frame::new()
 			.inner_margin(egui::Margin {
 				left: 8,
 				right: 8,
-				top: 8,
+				top: if has_banner { 2 } else { 8 },
 				bottom: 0,
 			})
 			.show(ui, |ui| {
 				let ctx = ui.ctx().clone();
-				if ui
-					.add_sized(
-						[ui.available_width(), 30.0],
-						egui::Button::new(language.text("inbox-title")),
-					)
-					.clicked()
-				{
-					self.inbox_open = true;
-					commands.push(state.clear_mentions());
-					let command = match self.inbox_controls.tab {
-						inbox::Tab::Unread => None,
-						inbox::Tab::Mentions => state.request_mentions(None),
-						inbox::Tab::Saved => {
-							state.request_inbox_action(client_core::inbox::Action::Saved)
-						}
-					};
-					commands.extend(command);
-				}
-				if let Some(guild) = self.guild
-					&& ui
-						.add_sized(
-							[ui.available_width(), 30.0],
-							egui::Button::new("Browse Channels")
-								.selected(state.browse_channels == Some(guild)),
+				if let Some(guild) = self.guild {
+					let members_here = state.selected.is_some_and(|id| {
+						state
+							.channel(id)
+							.is_some_and(|c| c.guild == Some(guild) && c.supports_text())
+							&& state.can_view(id)
+					});
+					let directory = state.server_members_shortcut(guild);
+					ui.vertical(|ui| {
+						ui.spacing_mut().item_spacing.y = 2.0;
+						if sidebar_boost_widget(
+							ui,
+							state,
+							guild,
+							self.boost_overview == Some((state.generation, guild)),
+							&language.text("sidebar-server-boosts"),
 						)
 						.clicked()
-				{
-					self.browse_channels.open(state, guild);
-				}
-				if let Some(guild) = self.guild
-					&& !state.channel_preferences_known(guild)
-				{
-					ui.small("Channel list not synced").on_hover_text(
-						"Open Browse Channels to load or retry your saved channel list.",
-					);
-				}
-				if let Some(guild) = self.guild
-					&& state.browse_channels != Some(guild)
-				{
-					crate::browse_channels::preference_feedback(ui, state, guild, None, commands);
-				}
-				ui.add_space(6.0);
-				if self.guild.is_none() {
-					// Search and Friends share one row; Friends is the compact glyph beside it.
-					ui.horizontal(|ui| {
-						ui.spacing_mut().item_spacing.x = 6.0;
-						let find = ui
-							.add_enabled_ui(
-								!self.ime_active
-									&& !ctx.input(|input| {
-										input
-											.events
-											.iter()
-											.any(|event| matches!(event, egui::Event::Ime(_)))
-									}),
-								|ui| {
-									ui.add_sized(
-										[(ui.available_width() - 36.0).max(60.0), 30.0],
-										egui::Button::new(language.text("find-conversation"))
-											.truncate(),
-									)
-								},
-							)
-							.inner
-							.on_hover_text(language.text("find-conversation-tooltip"));
-						find.widget_info(|| {
-							egui::WidgetInfo::labeled(
-								egui::Role::Button,
-								ui.is_enabled(),
-								language.text("find-conversation"),
-							)
-						});
-						if find.clicked() {
-							self.switcher.open(&ctx);
+						{
+							self.boost_overview = Some((state.generation, guild));
 						}
-						let friends = state.selected.is_none();
-						let (rect, response) =
-							ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::click());
-						let hovered = response.hovered() || response.has_focus();
-						if friends || hovered {
-							ui.painter().rect_filled(
-								rect,
-								6,
-								if friends {
-									colors.selected
-								} else {
-									colors.hover
-								},
+						if state.can_browse_events(guild)
+							&& sidebar_shortcut_row(
+								ui,
+								(guild, "server-events-title"),
+								icons::Icon::Calendar,
+								&language.text("server-events-title"),
+								false,
+								None,
+							)
+							.clicked()
+						{
+							self.community_ui.open_events(state, guild, commands);
+						}
+						if state.has_member_onboarding(guild) {
+							if sidebar_shortcut_row(
+								ui,
+								(guild, "sidebar-channels-roles"),
+								icons::Icon::Thread,
+								&language.text("sidebar-channels-roles"),
+								state.browse_channels == Some(guild),
+								None,
+							)
+							.clicked()
+							{
+								self.browse_channels.open_tab(
+									state,
+									guild,
+									crate::browse_channels::Tab::Customize,
+								);
+							}
+						} else if sidebar_shortcut_row(
+							ui,
+							(guild, "browse-channels-title"),
+							icons::Icon::Hash,
+							&language.text("browse-channels-title"),
+							state.browse_channels == Some(guild),
+							None,
+						)
+						.clicked()
+						{
+							self.browse_channels.open(state, guild);
+						}
+						if directory
+							&& sidebar_shortcut_row(
+								ui,
+								(guild, "members"),
+								icons::Icon::People,
+								&language.text("members"),
+								false,
+								None,
+							)
+							.clicked()
+						{
+							commands.extend(self.open_member_sidebar(state, guild));
+						}
+						if let Some(channel) = state.selected.filter(|_| members_here)
+							&& sidebar_shortcut_row(
+								ui,
+								(guild, "sidebar-channel-members"),
+								icons::Icon::People,
+								&language.text("sidebar-channel-members"),
+								self.guild_member_view_channel(state).is_some(),
+								None,
+							)
+							.clicked()
+						{
+							self.guild_members_view = Some((state.generation, guild, channel));
+							self.compact_navigation_open = false;
+							state.browse_channels = None;
+							ui.ctx().request_repaint();
+						}
+					});
+					if !state.channel_preferences_known(guild) {
+						ui.small(language.text("sidebar-channel-list-not-synced"))
+							.on_hover_text(
+								language.text("sidebar-channel-list-not-synced-tooltip"),
 							);
-						}
-						icons::paint(
-							ui.painter(),
-							icons::Icon::People,
-							rect.shrink(7.0),
-							if friends || hovered {
-								colors.text_strong
-							} else {
-								colors.muted
-							},
+					}
+					if state.browse_channels != Some(guild) {
+						crate::browse_channels::preference_feedback(
+							ui, state, guild, None, commands,
 						);
-						response.widget_info(|| {
-							egui::WidgetInfo::selected(
-								egui::Role::Button,
-								true,
-								friends,
-								language.text("friends"),
-							)
+					}
+					ui.add_space(4.0);
+					ui.separator();
+					ui.add_space(4.0);
+				} else {
+					let search_enabled = !self.ime_active
+						&& !ctx.input(|input| {
+							input
+								.events
+								.iter()
+								.any(|event| matches!(event, egui::Event::Ime(_)))
 						});
-						if response.on_hover_text(language.text("friends")).clicked() {
+					let find = ui
+						.add_enabled_ui(search_enabled, |ui| {
+							sidebar_search_button(
+								ui,
+								ui.available_width().max(60.0),
+								&language.text("find-conversation"),
+								&language.text("find-conversation-tooltip"),
+							)
+						})
+						.inner;
+					if find.clicked() {
+						self.switcher.open(&ctx);
+					}
+					ui.add_space(6.0);
+					ui.vertical(|ui| {
+						ui.spacing_mut().item_spacing.y = 2.0;
+						let friends = state.selected.is_none() && !self.direct_requests_open(state);
+						if sidebar_shortcut_row(
+							ui,
+							"sidebar-friends",
+							icons::Icon::People,
+							&language.text("friends"),
+							friends,
+							None,
+						)
+						.clicked()
+						{
+							self.close_direct_requests();
 							state.open_home();
 							self.guild = None;
 							self.search.open = false;
 						}
+						if self.direct_requests_open(state)
+							|| state.direct_request_channels(false).next().is_some()
+							|| state.direct_request_channels(true).next().is_some()
+						{
+							let request_count = state.home_request_parts().1;
+							let badge = (request_count > 0).then_some(request_count);
+							if sidebar_shortcut_row(
+								ui,
+								"sidebar-message-requests",
+								icons::Icon::Inbox,
+								&language.text("channel-list-heading-message-requests"),
+								self.direct_requests_open(state),
+								badge,
+							)
+							.clicked()
+							{
+								self.open_direct_requests(state);
+							}
+						}
 					});
-					ui.add_space(8.0);
-				}
-				if let Some(guild) = self.guild
-					&& state.can_open_member_settings(guild)
-					&& state.server_members_shortcut(guild)
-					&& ui
-						.add_sized(
-							[ui.available_width(), 32.0],
-							egui::Button::new(language.text("members")).frame(false),
-						)
-						.clicked() && let Some(command) =
-					self.preview_server_admin(state, guild, "members")
-				{
-					commands.push(command);
+					ui.add_space(6.0);
 				}
 				if !self.channel_preferences_status.is_empty() {
 					ui.colored_label(
 						design::palette(ui).warning,
 						crate::i18n::translate_if_key(self.channel_preferences_status),
 					);
-					if ui.button(language.text("retry-shortcuts")).clicked() {
+					if design::text_action(ui, "retry-shortcuts").clicked() {
 						if self.channel_preferences_loaded {
 							self.channel_preferences_changed = true;
 						} else {
@@ -925,13 +1233,33 @@ impl MessagingUi {
 									ui.with_layout(
 										egui::Layout::left_to_right(egui::Align::Center),
 										|ui| {
+											let name = state.user.as_ref().map_or_else(
+												|| language.text("your-account"),
+												|u| u.name.clone(),
+											);
+											let status_text =
+												if !self.own_presence.custom_status.is_empty() {
+													self.own_presence.custom_status.clone()
+												} else if let Some(game) = self
+													.own_game
+													.as_deref()
+													.filter(|_| self.share_game_activity)
+												{
+													game.to_owned()
+												} else if state.demo {
+													language.text("offline-preview")
+												} else if state.gateway_connected {
+													language.text(
+														account_menu::presence_status_key(
+															self.own_presence.status,
+														),
+													)
+												} else {
+													language.text("reconnecting")
+												};
 											let identity = ui
 												.vertical(|ui| {
 													ui.spacing_mut().item_spacing.y = 0.0;
-													let name = state.user.as_ref().map_or_else(
-														|| language.text("your-account"),
-														|u| u.name.clone(),
-													);
 													name_styles::label(
 														ui,
 														state
@@ -951,45 +1279,79 @@ impl MessagingUi {
 													);
 													ui.add(
 														egui::Label::new(
-															RichText::new(
-																if !self
-																	.own_presence
-																	.custom_status
-																	.is_empty()
-																{
-																	self.own_presence
-																		.custom_status
-																		.clone()
-																} else if let Some(game) = self
-																	.own_game
-																	.as_deref()
-																	.filter(|_| {
-																		self.share_game_activity
-																	}) {
-																	game.to_owned()
-																} else if state.demo {
-																	language.text("offline-preview")
-																} else if state.gateway_connected {
-																	language.text(account_menu::presence_status_key(self.own_presence.status))
-																} else {
-																	language.text("reconnecting")
-																},
-															)
-															.size(12.0)
-															.color(colors.muted),
+															RichText::new(&status_text)
+																.size(12.0)
+																.color(colors.muted),
 														)
 														.truncate()
 														.selectable(false),
 													);
 												})
 												.response;
+											let identity_width = identity.rect.width();
 											let identity = ui
 												.interact(
 													identity.rect,
 													ui.scope_id().with("account-identity"),
 													egui::Sense::click(),
 												)
-												.on_hover_text(language.text("profile-and-status"));
+												.on_hover_ui(|ui| {
+													let name_width = ui
+														.painter()
+														.layout_no_wrap(
+															name.clone(),
+															egui::FontId::new(
+																14.0,
+																design::semibold_family(ui.ctx()),
+															),
+															colors.text_strong,
+														)
+														.size()
+														.x;
+													let status_width = ui
+														.painter()
+														.layout_no_wrap(
+															status_text.clone(),
+															egui::FontId::proportional(12.0),
+															colors.muted,
+														)
+														.size()
+														.x;
+													let hint = language.text("profile-and-status");
+													if name_width > identity_width + 0.5
+														|| status_width > identity_width + 0.5
+													{
+														ui.set_max_width(
+															ui.spacing().tooltip_width,
+														);
+														ui.add(
+															egui::Label::new(
+																design::semibold(ui, &name, 13.0)
+																	.color(colors.text_strong),
+															)
+															.wrap(),
+														);
+														ui.add(
+															egui::Label::new(
+																RichText::new(&status_text)
+																	.size(12.0)
+																	.color(colors.muted),
+															)
+															.wrap(),
+														);
+														ui.add_space(2.0);
+														ui.add(
+															egui::Label::new(
+																RichText::new(hint)
+																	.size(11.0)
+																	.color(colors.muted),
+															)
+															.wrap(),
+														);
+													} else {
+														icons::wrapped_tooltip(ui, &hint);
+													}
+												});
 											identity.widget_info(|| {
 												egui::WidgetInfo::labeled(
 													egui::Role::Button,
@@ -1027,7 +1389,9 @@ impl MessagingUi {
 			if state.is_forum(id) {
 				state.can_load_posts(id) && !state.posts.loading
 			} else {
-				state.freshness != Freshness::Loading && state.can_read_history(id)
+				!state.history_pending
+					&& state.freshness != Freshness::Loading
+					&& state.can_read_history(id)
 			}
 		})
 	}
@@ -1037,10 +1401,19 @@ impl MessagingUi {
 	}
 
 	pub(super) fn reload_history(&mut self, state: &mut State, commands: &mut Vec<Command>) {
-		self.reconnect_requested |= Self::can_reconnect_gateway(state);
-		if Self::can_reload_history(state) {
-			commands.push(state.history(None));
-			self.timeline.follow_latest(state);
+		if Self::can_reconnect_gateway(state) {
+			self.reconnect_requested = true;
+			return;
+		}
+		if Self::can_reload_history(state) && !state.history_pending {
+			if let Some((channel, anchor)) = state.selected.zip(self.timeline.refresh_anchor())
+				&& !state.is_forum(channel)
+			{
+				self.timeline.remember_position(state);
+				commands.extend(state.refresh_history_at(channel, anchor));
+			} else {
+				commands.push(state.history(None));
+			}
 		}
 	}
 
@@ -1185,6 +1558,7 @@ impl MessagingUi {
 			}
 			ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
 				ui.spacing_mut().item_spacing.x = 4.0;
+				self.inbox_header_button(ui, state, commands);
 				if selected_voice
 					&& icons::toggle(
 						ui,
@@ -1197,6 +1571,19 @@ impl MessagingUi {
 				{
 					self.voice_chat_open = !self.voice_chat_open;
 					self.focus_switched_composer = self.voice_chat_open;
+				}
+				if selected_voice
+					&& let Some(voice_id) = state.selected
+					&& state.can_set_voice_channel_status(voice_id)
+					&& icons::button(
+						ui,
+						icons::Icon::Pencil,
+						32.0,
+						&i18n::translate("voice-status-set-action"),
+					)
+					.clicked()
+				{
+					self.open_voice_status_editor(state, voice_id);
 				}
 				if let Some(c) = channel
 					.as_ref()
@@ -1233,11 +1620,36 @@ impl MessagingUi {
 							egui::Layout::left_to_right(egui::Align::Center),
 							|ui| self.search.header_input(ui, state, commands),
 						);
+					} else if self.search.can_return_to_results(state) {
+						let label = language.text("search-return-to-results");
+						let activate = if ui.ctx().content_rect().width() < 620.0 {
+							icons::button(ui, icons::Icon::Search, 32.0, &label).clicked()
+						} else {
+							header_search_button(ui, true, &label).clicked()
+						};
+						if activate {
+							self.search.return_to_results(state);
+						}
 					} else {
-						if header_search_button(ui, state.can_search(), &language.text("search"))
-							.on_hover_text(language.text("search-conversation"))
-							.clicked()
-						{
+						let forum = channel.as_ref().is_some_and(|c| state.is_forum(c.id));
+						let label = language.text(if forum {
+							"forum-search-messages"
+						} else {
+							"search"
+						});
+						let clicked = if forum && ui.ctx().content_rect().width() < 620.0 {
+							state.can_search()
+								&& icons::button(ui, icons::Icon::Search, 32.0, &label).clicked()
+						} else {
+							header_search_button(ui, state.can_search(), &label)
+								.on_hover_text(if forum {
+									label
+								} else {
+									language.text("search-conversation")
+								})
+								.clicked()
+						};
+						if clicked {
 							if state.archives.is_some() {
 								commands.push(state.clear_archives());
 							}
@@ -1254,7 +1666,9 @@ impl MessagingUi {
 					)
 					.clicked()
 					{
-						if wide_members {
+						if self.guild_member_view_channel(state).is_some() {
+							self.guild_members_view = None;
+						} else if wide_members {
 							let shown = self.members_preference(state);
 							*shown = !*shown;
 						} else {
@@ -1281,6 +1695,9 @@ impl MessagingUi {
 					}
 					self.pins_anchor =
 						(self.search.open && self.search.pins()).then_some(pins.rect);
+					if self.pins_anchor.is_some() {
+						self.search.remember_pins_trigger(state, pins.id);
+					}
 					if let Some(c) = channel
 						.as_ref()
 						.filter(|c| c.guild.is_some() && matches!(c.kind, 0 | 5 | 15 | 16))
@@ -1314,7 +1731,11 @@ impl MessagingUi {
 								ui,
 								icons::Icon::Reload,
 								32.0,
-								&language.text("reload-history"),
+								&language.text(if Self::can_reconnect_gateway(state) {
+									"history-reconnect-action"
+								} else {
+									"reload-history"
+								}),
 							)
 						})
 						.inner;
@@ -1336,15 +1757,22 @@ impl MessagingUi {
 						|| language.text("direct-messages"),
 						|c| state.conversation_name(c).to_owned(),
 					);
-					let subtitle = channel
-						.as_ref()
-						.filter(|_| dm)
-						.and_then(|c| c.recipients.first())
-						.and_then(|user| {
-							let (_, custom, activities, _) =
-								profiles::presence(state, user.id, None);
-							profiles::subtitle(custom, activities)
-						});
+					let subtitle = if selected_voice {
+						channel
+							.as_ref()
+							.and_then(|c| state.voice_channel_status(c.id))
+							.map(ToOwned::to_owned)
+					} else {
+						channel
+							.as_ref()
+							.filter(|_| dm)
+							.and_then(|c| c.recipients.first())
+							.and_then(|user| {
+								let (_, custom, activities, _) =
+									profiles::presence(state, user.id, None);
+								profiles::subtitle(custom, activities)
+							})
+					};
 					let in_call = state.voice.active.as_ref().is_some_and(|call| {
 						Some(call.channel) == state.selected
 							&& matches!(
@@ -1419,29 +1847,20 @@ impl MessagingUi {
 							ui.spacing_mut().item_spacing.y = 1.0;
 							// Keep the status row at its text height so the measured centring holds.
 							ui.spacing_mut().interact_size.y = 0.0;
-							ui.add(
-								egui::Label::new(design::workspace_title(ui, name.as_str()))
-									.truncate(),
-							)
-							.on_hover_text(name);
-							{
-								if subtitle.is_some() || in_voice {
-									ui.horizontal(|ui| {
-										ui.spacing_mut().item_spacing.x = 4.0;
-										profiles::voice_badge(ui, in_voice, subtitle.is_some());
-										if let Some(text) = subtitle {
-											ui.add(
-												egui::Label::new(
-													RichText::new(&text)
-														.size(design::METADATA_SIZE)
-														.color(colors.muted),
-												)
-												.truncate(),
-											)
-											.on_hover_text(text);
-										}
-									});
-								}
+							design::truncated_label(ui, design::workspace_title(ui, name.as_str()));
+							if subtitle.is_some() || in_voice {
+								ui.horizontal(|ui| {
+									ui.spacing_mut().item_spacing.x = 4.0;
+									profiles::voice_badge(ui, in_voice, subtitle.is_some());
+									if let Some(text) = subtitle {
+										design::truncated_label(
+											ui,
+											RichText::new(&text)
+												.size(design::METADATA_SIZE)
+												.color(colors.muted),
+										);
+									}
+								});
 							}
 						},
 					);
@@ -1467,5 +1886,852 @@ impl MessagingUi {
 				});
 			});
 		});
+	}
+
+	/// Keybind entry point: the Inbox on its last non-Bookmarks tab.
+	pub(super) fn open_inbox(&mut self, state: &mut State, commands: &mut Vec<Command>) {
+		self.open_inbox_surface(state, commands, false);
+	}
+
+	/// Header fallback for Inbox and Bookmarks. Discord keeps both at the right end of the
+	/// title strip; when that strip is hidden (Linux, or the owner's setting) they sit in
+	/// the conversation and Friends headers instead, and draw nothing here otherwise.
+	pub(super) fn inbox_header_button(
+		&mut self,
+		ui: &mut egui::Ui,
+		state: &mut State,
+		commands: &mut Vec<Command>,
+	) {
+		if self.shows_title_bar() {
+			return;
+		}
+		self.inbox_icon_pair(ui, state, commands, 32.0);
+	}
+
+	/// Inbox then Bookmarks, for right-to-left rows: Inbox lands outermost. Each icon is
+	/// selected while its popover surface is open, and records its rect so the popover
+	/// can hang below it.
+	fn inbox_icon_pair(
+		&mut self,
+		ui: &mut egui::Ui,
+		state: &mut State,
+		commands: &mut Vec<Command>,
+		size: f32,
+	) {
+		let language = self.language;
+		for (slot, bookmarks) in [(0, false), (1, true)] {
+			let active = self.inbox_surface_active(bookmarks);
+			let (icon, label) = if bookmarks {
+				(icons::Icon::Bookmark, language.text("inbox-saved"))
+			} else {
+				(icons::Icon::Inbox, language.text("inbox-title"))
+			};
+			let response = icons::toggle(ui, icon, size, active, &label);
+			// Unread mentions mark the closed Inbox with a small dot, like Discord's badge.
+			if !bookmarks
+				&& !active && state
+				.channels
+				.iter()
+				.any(|channel| state.mention_count(channel.id) > 0)
+			{
+				let colors = design::palette(ui);
+				let center = response.rect.right_top() + egui::vec2(-size * 0.24, size * 0.24);
+				ui.painter().circle(
+					center,
+					4.0,
+					colors.danger_fill(),
+					egui::Stroke::new(1.5, colors.base),
+				);
+			}
+			self.inbox_icons[slot] = Some((response.rect, response.enabled()));
+			if response.clicked() {
+				self.toggle_inbox_surface(state, commands, bookmarks);
+			}
+		}
+	}
+}
+
+fn sidebar_shortcut_row(
+	ui: &mut egui::Ui,
+	id: impl std::hash::Hash + std::fmt::Debug,
+	icon: icons::Icon,
+	label: &str,
+	selected: bool,
+	badge: Option<u32>,
+) -> egui::Response {
+	let colors = design::palette(ui);
+	ui.push_id(id, |ui| {
+		let (rect, response) =
+			ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
+		let hovered = response.hovered() || response.has_focus();
+		if selected {
+			design::gliding_selection(
+				ui,
+				egui::Id::unique("sidebar-shortcut-selection"),
+				response.id,
+				rect,
+			);
+		} else if hovered {
+			ui.painter()
+				.rect_filled(rect, 8, design::row_highlight(ui, colors.hover, 1.0));
+		}
+		if hovered {
+			ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+		}
+		let active = selected || hovered;
+		let icon_color = if active {
+			colors.text_strong
+		} else {
+			colors.muted
+		};
+		let text_color = if active {
+			colors.text_strong
+		} else {
+			colors.text
+		};
+		let glyph = egui::Rect::from_center_size(
+			rect.left_center() + egui::vec2(17.0, 0.0),
+			egui::Vec2::splat(18.0),
+		);
+		icons::paint(ui.painter(), icon, glyph, icon_color);
+		let badge_count = badge.filter(|&count| count > 0);
+		let badge_galley = badge_count.map(|count| {
+			let text = if count > 99 {
+				"99+".to_owned()
+			} else {
+				count.to_string()
+			};
+			ui.painter().layout_no_wrap(
+				text,
+				egui::FontId::new(11.0, design::semibold_family(ui.ctx())),
+				egui::Color32::WHITE,
+			)
+		});
+		let badge_reserve = badge_galley
+			.as_ref()
+			.map_or(0.0, |galley| (galley.size().x + 10.0).max(18.0) + 8.0);
+		let text_left = rect.left() + 34.0;
+		let text_width = (rect.right() - 8.0 - badge_reserve - text_left).max(1.0);
+		let mut job = egui::text::LayoutJob::simple_singleline(
+			label.to_owned(),
+			egui::FontId::new(14.0, design::medium_family(ui.ctx())),
+			text_color,
+		);
+		job.wrap = egui::text::TextWrapping::truncate_at_width(text_width);
+		let galley = ui.painter().layout_job(job);
+		let elided = galley.elided;
+		ui.painter().galley(
+			egui::pos2(text_left, rect.center().y - galley.size().y * 0.5),
+			galley,
+			text_color,
+		);
+		if let Some(badge_galley) = badge_galley {
+			let pop = design::badge_pop(
+				ui,
+				response.id.with("shortcut-badge"),
+				badge_count.unwrap_or(0),
+			);
+			let pill_width = (badge_galley.size().x + 10.0).max(18.0);
+			let center = egui::pos2(rect.right() - 8.0 - pill_width * 0.5, rect.center().y);
+			let pill = egui::Rect::from_center_size(center, egui::vec2(pill_width, 18.0) * pop);
+			ui.painter()
+				.rect_filled(pill, (9.0 * pop).round() as u8, colors.danger_fill());
+			ui.painter().galley(
+				pill.center() - badge_galley.size() * 0.5,
+				badge_galley,
+				egui::Color32::WHITE,
+			);
+		}
+		design::focus_outline(ui, &response, 8);
+		response.widget_info(|| {
+			let accessible = match badge_count {
+				Some(count) => format!("{label}, {count}"),
+				None => label.to_owned(),
+			};
+			egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, accessible)
+		});
+		if elided {
+			response.on_hover_text(label)
+		} else {
+			response
+		}
+	})
+	.inner
+}
+
+fn sidebar_search_button(
+	ui: &mut egui::Ui,
+	width: f32,
+	label: &str,
+	tooltip: &str,
+) -> egui::Response {
+	let colors = design::palette(ui);
+	let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 28.0), egui::Sense::click());
+	let enabled = ui.is_enabled();
+	let hot = enabled && (response.hovered() || response.has_focus());
+	if hot {
+		ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+	}
+	let fill = if !enabled {
+		colors.raised.gamma_multiply(0.5)
+	} else if hot {
+		design::mix(colors.base, colors.hover, 0.55)
+	} else {
+		colors.base
+	};
+	let stroke = if hot {
+		egui::Stroke::new(1.0, colors.border)
+	} else {
+		egui::Stroke::new(1.0, colors.border.gamma_multiply(0.5))
+	};
+	ui.painter()
+		.rect(rect, 6, fill, stroke, egui::StrokeKind::Inside);
+	let text_color = if !enabled {
+		colors.muted.gamma_multiply(0.5)
+	} else if hot {
+		colors.text
+	} else {
+		colors.muted
+	};
+	let icon_rect = egui::Rect::from_center_size(
+		rect.right_center() - egui::vec2(14.0, 0.0),
+		egui::Vec2::splat(13.0),
+	);
+	icons::paint(ui.painter(), icons::Icon::Search, icon_rect, text_color);
+	let text_left = rect.left() + 10.0;
+	let text_width = (icon_rect.left() - 6.0 - text_left).max(1.0);
+	let mut job = egui::text::LayoutJob::simple_singleline(
+		label.to_owned(),
+		egui::FontId::new(13.0, design::medium_family(ui.ctx())),
+		text_color,
+	);
+	job.wrap = egui::text::TextWrapping::truncate_at_width(text_width);
+	let galley = ui.painter().layout_job(job);
+	ui.painter().galley(
+		egui::pos2(text_left, rect.center().y - galley.size().y * 0.5),
+		galley,
+		text_color,
+	);
+	design::focus_outline(ui, &response, 6);
+	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+	response.on_hover_text(tooltip)
+}
+
+pub(super) fn boost_count_label(state: &State, count: u32) -> String {
+	crate::i18n::translate_args(
+		if state.gateway_connected && state.freshness == Freshness::Fresh {
+			"sidebar-boost-count"
+		} else {
+			"sidebar-boost-last-known"
+		},
+		&[("count", &count.to_string())],
+	)
+}
+
+pub(super) fn boost_goal_label(goal: client_core::server_display::BoostGoal) -> String {
+	if goal.reached() {
+		crate::i18n::translate_args(
+			"sidebar-boost-goal-reached",
+			&[("count", &goal.count.to_string())],
+		)
+	} else {
+		crate::i18n::translate_args(
+			"sidebar-boost-goal-progress",
+			&[
+				("count", &goal.count.to_string()),
+				("target", &goal.target.to_string()),
+			],
+		)
+	}
+}
+
+pub(super) fn boost_accent(ui: &egui::Ui) -> (egui::Color32, egui::Color32, egui::Color32) {
+	if ui.visuals().dark_mode {
+		(
+			egui::Color32::from_rgb(0xb4, 0x73, 0xf5),
+			egui::Color32::from_rgb(0xff, 0x73, 0xfa),
+			egui::Color32::from_rgb(0xff, 0x73, 0xfa),
+		)
+	} else {
+		(
+			egui::Color32::from_rgb(0x9b, 0x4d, 0xe0),
+			egui::Color32::from_rgb(0xe0, 0x40, 0xd8),
+			egui::Color32::from_rgb(0x9d, 0x1e, 0x99),
+		)
+	}
+}
+
+/// Top readability gradient behind the white server title over a guild banner.
+fn paint_banner_top_scrim(painter: &egui::Painter, art: egui::Rect, nw_radius: u8) {
+	let height = 64.0_f32.min(art.height());
+	if height <= 1.0 || art.width() <= 1.0 {
+		return;
+	}
+	let r = f32::from(nw_radius).min(height).min(art.width() * 0.5);
+	let mut rows: Vec<(f32, f32)> = Vec::with_capacity(18);
+	if r > 0.0 {
+		const CORNER_STEPS: usize = 8;
+		for step in 0..=CORNER_STEPS {
+			let y_rel = r * (step as f32 / CORNER_STEPS as f32);
+			let dy = r - y_rel;
+			let x_left = art.left() + r - (r * r - dy * dy).max(0.0).sqrt();
+			rows.push((y_rel, x_left));
+		}
+	} else {
+		rows.push((0.0, art.left()));
+	}
+	const BODY_STEPS: usize = 8;
+	for step in 1..=BODY_STEPS {
+		let y_rel = egui::lerp(r..=height, step as f32 / BODY_STEPS as f32);
+		rows.push((y_rel, art.left()));
+	}
+	let mut mesh = egui::Mesh::default();
+	mesh.vertices.reserve(rows.len() * 2);
+	mesh.indices.reserve(rows.len().saturating_sub(1) * 6);
+	for (y_rel, x_left) in &rows {
+		let t = (*y_rel / height).clamp(0.0, 1.0);
+		let alpha = ((1.0 - t).powf(1.75) * 165.0).round() as u8;
+		let color = egui::Color32::from_black_alpha(alpha);
+		let y = art.top() + *y_rel;
+		mesh.colored_vertex(egui::pos2(*x_left, y), color);
+		mesh.colored_vertex(egui::pos2(art.right(), y), color);
+	}
+	for band in 0..rows.len().saturating_sub(1) {
+		let base = (band * 2) as u32;
+		mesh.add_triangle(base, base + 1, base + 2);
+		mesh.add_triangle(base + 1, base + 3, base + 2);
+	}
+	painter.add(mesh);
+}
+
+/// High-contrast white icon button overlaid on top of a server banner.
+fn banner_icon_button(
+	ui: &mut egui::Ui,
+	icon: icons::Icon,
+	size: f32,
+	label: &str,
+) -> egui::Response {
+	let label = crate::i18n::translate_if_key(label);
+	let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(size), egui::Sense::click());
+	let hot = response.hovered() || response.has_focus();
+	if hot {
+		ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+		ui.painter()
+			.rect_filled(rect, 6, egui::Color32::from_black_alpha(72));
+	}
+	let glyph = rect.shrink(size * 0.2);
+	icons::paint(
+		ui.painter(),
+		icon,
+		glyph.translate(egui::vec2(0.0, 1.0)),
+		egui::Color32::from_black_alpha(150),
+	);
+	icons::paint(
+		ui.painter(),
+		icon,
+		glyph,
+		if hot {
+			egui::Color32::WHITE
+		} else {
+			egui::Color32::from_white_alpha(232)
+		},
+	);
+	design::focus_outline(ui, &response, 6);
+	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &label));
+	response.on_hover_text(label)
+}
+
+fn paint_rounded_horizontal_gradient(
+	painter: &egui::Painter,
+	rect: egui::Rect,
+	left: egui::Color32,
+	right: egui::Color32,
+) {
+	if rect.width() <= 0.5 || rect.height() <= 0.5 {
+		return;
+	}
+	let radius = (rect.height() * 0.5).min(rect.width() * 0.5);
+	let mut outline: Vec<egui::Pos2> = Vec::with_capacity(28);
+	let corners = [
+		(
+			egui::pos2(rect.right() - radius, rect.top() + radius),
+			-90.0_f32,
+		),
+		(
+			egui::pos2(rect.right() - radius, rect.bottom() - radius),
+			0.0,
+		),
+		(
+			egui::pos2(rect.left() + radius, rect.bottom() - radius),
+			90.0,
+		),
+		(egui::pos2(rect.left() + radius, rect.top() + radius), 180.0),
+	];
+	for (center, start) in corners {
+		for step in 0..=6 {
+			let angle = (start + step as f32 * 90.0 / 6.0).to_radians();
+			outline.push(center + egui::vec2(angle.cos(), angle.sin()) * radius);
+		}
+	}
+	let color = |x: f32| {
+		let t = ((x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+		left.lerp_to_gamma(right, t)
+	};
+	let mut mesh = egui::Mesh::default();
+	mesh.colored_vertex(rect.center(), color(rect.center().x));
+	for point in &outline {
+		mesh.colored_vertex(*point, color(point.x));
+	}
+	let count = outline.len() as u32;
+	for index in 0..count {
+		mesh.add_triangle(0, 1 + index, 1 + (index + 1) % count);
+	}
+	painter.add(egui::Shape::mesh(mesh));
+}
+
+pub(super) fn paint_boost_gradient_bar(
+	painter: &egui::Painter,
+	rect: egui::Rect,
+	fill: f32,
+	track: egui::Color32,
+	start: egui::Color32,
+	end: egui::Color32,
+) {
+	let radius = (rect.height() * 0.5).ceil() as u8;
+	painter.rect_filled(rect, radius, track);
+	let progress = fill.clamp(0.0, 1.0);
+	if progress > 0.0 {
+		let width = (rect.width() * progress)
+			.max(rect.height())
+			.min(rect.width());
+		let filled = egui::Rect::from_min_size(rect.min, egui::vec2(width, rect.height()));
+		paint_rounded_horizontal_gradient(painter, filled, start, end);
+	}
+}
+
+fn paint_boost_tier_segments(
+	painter: &egui::Painter,
+	rect: egui::Rect,
+	tier: u8,
+	track: egui::Color32,
+	start: egui::Color32,
+	end: egui::Color32,
+) {
+	const LEVELS: usize = 3;
+	let gap = 3.0;
+	let seg_width = ((rect.width() - gap * (LEVELS - 1) as f32) / LEVELS as f32).max(4.0);
+	let radius = (rect.height() * 0.5).ceil() as u8;
+	for index in 0..LEVELS {
+		let x = rect.left() + index as f32 * (seg_width + gap);
+		let seg = egui::Rect::from_min_size(
+			egui::pos2(x, rect.top()),
+			egui::vec2(seg_width, rect.height()),
+		);
+		if u8::try_from(index + 1).is_ok_and(|level| level <= tier) {
+			let t0 = index as f32 / LEVELS as f32;
+			let t1 = (index + 1) as f32 / LEVELS as f32;
+			paint_rounded_horizontal_gradient(
+				painter,
+				seg,
+				start.lerp_to_gamma(end, t0),
+				start.lerp_to_gamma(end, t1),
+			);
+		} else {
+			painter.rect_filled(seg, radius, track);
+		}
+	}
+}
+
+/// Cohesive Discord-style Server Boosts sidebar widget (replaces the old indented hint row).
+fn sidebar_boost_widget(
+	ui: &mut egui::Ui,
+	state: &State,
+	guild: Id,
+	selected: bool,
+	label: &str,
+) -> egui::Response {
+	let goal = state.sidebar_boost_goal(guild);
+	let count = state.sidebar_boost_count(guild);
+	if goal.is_none() && count.is_none() {
+		return sidebar_shortcut_row(
+			ui,
+			(guild, "sidebar-server-boosts"),
+			icons::Icon::Sparkle,
+			label,
+			selected,
+			None,
+		);
+	}
+	let tier = state.server_boost_tier(guild);
+	let fresh = state.gateway_connected && state.freshness == Freshness::Fresh;
+	let show_goal_bar = goal.is_some();
+	let show_tier_row = !show_goal_bar && tier.is_some();
+	let show_stale_row = !show_goal_bar && !show_tier_row && !fresh;
+	let has_second_row = show_goal_bar || show_tier_row || show_stale_row;
+	let height = if has_second_row { 54.0 } else { 36.0 };
+
+	let colors = design::palette(ui);
+	let (grad_start, grad_end, boost_text) = boost_accent(ui);
+
+	let response = ui
+		.push_id((guild, "sidebar-server-boosts"), |ui| {
+			let (rect, response) = ui.allocate_exact_size(
+				egui::vec2(ui.available_width().max(1.0), height),
+				egui::Sense::click(),
+			);
+			let hot = ui.is_enabled() && (response.hovered() || response.has_focus());
+			if hot {
+				ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+			}
+			let fill = if selected {
+				design::mix(colors.hover, grad_end, 0.12)
+			} else if hot {
+				design::mix(colors.hover, grad_end, 0.08)
+			} else {
+				design::mix(
+					design::mix(colors.sidebar, colors.raised, 0.55),
+					grad_end,
+					0.04,
+				)
+			};
+			let border = if selected {
+				design::mix(colors.border, grad_end, 0.50)
+			} else if hot {
+				design::mix(colors.border, grad_end, 0.35)
+			} else {
+				colors.border.gamma_multiply(0.70)
+			};
+			ui.painter().rect(
+				rect,
+				8,
+				fill,
+				egui::Stroke::new(1.0, border),
+				egui::StrokeKind::Inside,
+			);
+			if selected {
+				design::selection_surface(ui, rect);
+			}
+
+			let pad_x = 10.0;
+			let row1_y = if has_second_row {
+				rect.top() + 17.0
+			} else {
+				rect.center().y
+			};
+			let icon_rect = egui::Rect::from_center_size(
+				egui::pos2(rect.left() + pad_x + 7.5, row1_y),
+				egui::Vec2::splat(15.0),
+			);
+			icons::paint(ui.painter(), icons::Icon::Sparkle, icon_rect, boost_text);
+
+			let chevron_size = 12.0;
+			let chevron_rect = egui::Rect::from_center_size(
+				egui::pos2(rect.right() - pad_x - chevron_size * 0.5, row1_y),
+				egui::Vec2::splat(chevron_size),
+			);
+			icons::paint(
+				ui.painter(),
+				icons::Icon::ChevronRight,
+				chevron_rect,
+				if selected || hot {
+					colors.text
+				} else {
+					colors.muted
+				},
+			);
+
+			let pill_text = if let Some(goal) = goal {
+				if goal.reached() {
+					goal.count.to_string()
+				} else {
+					format!("{}/{}", goal.count, goal.target)
+				}
+			} else {
+				count.map(|c| c.to_string()).unwrap_or_default()
+			};
+			let pill_galley = ui.painter().layout_no_wrap(
+				pill_text,
+				egui::FontId::new(11.5, design::semibold_family(ui.ctx())),
+				boost_text,
+			);
+			let pill_width = (pill_galley.size().x + 12.0).max(24.0);
+			let pill_rect = egui::Rect::from_center_size(
+				egui::pos2(chevron_rect.left() - 5.0 - pill_width * 0.5, row1_y),
+				egui::vec2(pill_width, 18.0),
+			);
+			let pill_fill = if ui.visuals().dark_mode {
+				grad_end.gamma_multiply(0.16)
+			} else {
+				grad_end.gamma_multiply(0.14)
+			};
+			ui.painter().rect_filled(pill_rect, 9, pill_fill);
+			ui.painter().galley(
+				pill_rect.center() - pill_galley.size() * 0.5,
+				pill_galley,
+				boost_text,
+			);
+
+			let text_left = icon_rect.right() + 7.0;
+			let text_width = (pill_rect.left() - 6.0 - text_left).max(1.0);
+			let mut job = egui::text::LayoutJob::simple_singleline(
+				label.to_owned(),
+				egui::FontId::new(13.5, design::semibold_family(ui.ctx())),
+				colors.text_strong,
+			);
+			job.wrap = egui::text::TextWrapping::truncate_at_width(text_width);
+			let galley = ui.painter().layout_job(job);
+			ui.painter().galley(
+				egui::pos2(text_left, row1_y - galley.size().y * 0.5),
+				galley,
+				colors.text_strong,
+			);
+
+			let track = boost_track_color(ui, &colors);
+			if show_goal_bar && let Some(goal) = goal {
+				let bar_rect = egui::Rect::from_min_max(
+					egui::pos2(rect.left() + pad_x, rect.bottom() - 15.0),
+					egui::pos2(rect.right() - pad_x, rect.bottom() - 9.5),
+				);
+				let fill_ratio = if goal.count > 0 {
+					goal.fill().max(0.06)
+				} else {
+					0.0
+				};
+				paint_boost_gradient_bar(
+					ui.painter(),
+					bar_rect,
+					fill_ratio,
+					track,
+					grad_start,
+					grad_end,
+				);
+			} else if show_tier_row && let Some(tier) = tier {
+				let row2_y = rect.bottom() - 13.0;
+				let seg_width = ((rect.width() - pad_x * 2.0) * 0.42).clamp(48.0, 82.0);
+				let seg_rect = egui::Rect::from_center_size(
+					egui::pos2(rect.right() - pad_x - seg_width * 0.5, row2_y),
+					egui::vec2(seg_width, 5.0),
+				);
+				paint_boost_tier_segments(
+					ui.painter(),
+					seg_rect,
+					tier,
+					track,
+					grad_start,
+					grad_end,
+				);
+				let tier_label = crate::i18n::translate_args(
+					"sidebar-boost-tier",
+					&[("tier", &tier.to_string())],
+				);
+				let tier_color = if tier > 0 { colors.text } else { colors.muted };
+				let tier_max = (seg_rect.left() - 8.0 - (rect.left() + pad_x)).max(1.0);
+				let mut tier_job = egui::text::LayoutJob::simple_singleline(
+					tier_label,
+					egui::FontId::new(11.5, design::medium_family(ui.ctx())),
+					tier_color,
+				);
+				tier_job.wrap = egui::text::TextWrapping::truncate_at_width(tier_max);
+				let tier_galley = ui.painter().layout_job(tier_job);
+				ui.painter().galley(
+					egui::pos2(rect.left() + pad_x, row2_y - tier_galley.size().y * 0.5),
+					tier_galley,
+					tier_color,
+				);
+			} else if show_stale_row && let Some(count) = count {
+				let row2_y = rect.bottom() - 13.0;
+				let mut stale_job = egui::text::LayoutJob::simple_singleline(
+					boost_count_label(state, count),
+					egui::FontId::new(11.5, design::medium_family(ui.ctx())),
+					colors.muted,
+				);
+				stale_job.wrap = egui::text::TextWrapping::truncate_at_width(
+					(rect.width() - pad_x * 2.0).max(1.0),
+				);
+				let stale_galley = ui.painter().layout_job(stale_job);
+				ui.painter().galley(
+					egui::pos2(rect.left() + pad_x, row2_y - stale_galley.size().y * 0.5),
+					stale_galley,
+					colors.muted,
+				);
+			}
+
+			design::focus_outline(ui, &response, 8);
+			response
+		})
+		.inner;
+
+	let mut summary = if let Some(goal) = goal {
+		boost_goal_label(goal)
+	} else if let Some(count) = count {
+		boost_count_label(state, count)
+	} else {
+		label.to_owned()
+	};
+	if let Some(tier) = tier {
+		summary.push_str(" · ");
+		summary.push_str(&crate::i18n::translate_args(
+			"sidebar-boost-tier",
+			&[("tier", &tier.to_string())],
+		));
+	}
+	response.widget_info(|| {
+		egui::WidgetInfo::selected(
+			egui::Role::Button,
+			ui.is_enabled(),
+			selected,
+			format!("{label}, {summary}"),
+		)
+	});
+	response.on_hover_text(summary)
+}
+
+fn boost_track_color(ui: &egui::Ui, colors: &design::Palette) -> egui::Color32 {
+	if ui.visuals().dark_mode {
+		colors.base
+	} else {
+		design::mix(colors.base, colors.border, 0.55)
+	}
+}
+
+pub(super) fn boost_goal_meter(
+	ui: &mut egui::Ui,
+	goal: client_core::server_display::BoostGoal,
+	summary: &str,
+) {
+	let colors = design::palette(ui);
+	let (grad_start, grad_end, _) = boost_accent(ui);
+	let (rect, response) = ui.allocate_exact_size(
+		egui::vec2(ui.available_width().max(1.0), 7.0),
+		egui::Sense::hover(),
+	);
+	let fill = if goal.count > 0 {
+		goal.fill().max(0.05)
+	} else {
+		0.0
+	};
+	paint_boost_gradient_bar(
+		ui.painter(),
+		rect,
+		fill,
+		boost_track_color(ui, &colors),
+		grad_start,
+		grad_end,
+	);
+	response.on_hover_text(summary);
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn title_bar_slots_never_invert_on_narrow_macos_or_windows() {
+		for width in [40.0, 100.0, 160.0, 240.0, 420.0, 600.0, 920.0, 1200.0] {
+			let strip = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 36.0));
+			for (traffic, right_inset) in [(0.0, 0.0), (0.0, 12.0), (72.0, 12.0)] {
+				let (left, right) = title_bar_side_slots(strip, traffic, right_inset);
+				assert!(left.max.x >= left.min.x, "width={width} left={left:?}");
+				assert!(right.max.x >= right.min.x, "width={width} right={right:?}");
+				let right_used = (right.right() - 180.0).max(left.right());
+				let title = title_bar_title_slot(strip, left.right(), right_used, 220.0);
+				assert!(title.max.x >= title.min.x, "width={width} title={title:?}");
+				if title.width() >= 20.0 {
+					assert!(title.left() >= left.right() + 9.5);
+					assert!(title.right() <= right_used - 9.5);
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn title_bar_keeps_title_clear_of_controls_across_narrow_and_zoomed_viewports() {
+		let ctx = egui::Context::default();
+		design::apply(&ctx);
+		let long_title = "Very long synthetic server and channel context title at 200 percent zoom";
+		for width in [420.0, 600.0, 760.0, 960.0, 1200.0] {
+			for mode in 0..4 {
+				let mut state = if mode == 3 {
+					State::default()
+				} else {
+					test_support::demo_state()
+				};
+				let mut view = MessagingUi {
+					build: design::Build {
+						channel: design::Channel::Nightly,
+						version: "0.1.1-nightly.20261118.1",
+					},
+					..Default::default()
+				};
+				if mode == 1 {
+					view.updates.available = true;
+				} else if mode == 2 {
+					view.updates.ready = true;
+				}
+				let output = ctx.run_ui(
+					egui::RawInput {
+						screen_rect: Some(egui::Rect::from_min_size(
+							egui::Pos2::ZERO,
+							egui::vec2(width, 400.0),
+						)),
+						focused: true,
+						..Default::default()
+					},
+					|ui| {
+						view.title_bar(ui, &mut state, &mut Vec::new(), long_title);
+					},
+				);
+				let mut title_bounds = Vec::new();
+				let mut right_text_left = width;
+				fn walk_texts(
+					clip: egui::Rect,
+					shape: &egui::Shape,
+					out: &mut Vec<(String, egui::Rect)>,
+				) {
+					match shape {
+						egui::Shape::Text(text) => {
+							let bounds = clip
+								.intersect(egui::Rect::from_min_size(text.pos, text.galley.size()));
+							if bounds.is_positive() {
+								out.push((text.galley.text().to_owned(), bounds));
+							}
+						}
+						egui::Shape::Vec(children) => {
+							for child in children {
+								walk_texts(clip, child, out);
+							}
+						}
+						_ => {}
+					}
+				}
+				let mut texts = Vec::new();
+				for clipped in &output.shapes {
+					walk_texts(clipped.clip_rect, &clipped.shape, &mut texts);
+				}
+				output.drop_without_applying_deltas();
+				for (text, bounds) in &texts {
+					if text.starts_with("Very long") {
+						title_bounds.push(*bounds);
+					} else {
+						right_text_left = right_text_left.min(bounds.left());
+					}
+				}
+				let left_limit = design::TRAFFIC_LIGHT_INSET + 68.0;
+				let mut right_limit = right_text_left;
+				for &(icon_rect, _) in view.inbox_icons.iter().flatten() {
+					right_limit = right_limit.min(icon_rect.left());
+				}
+				for bounds in &title_bounds {
+					assert!(
+						bounds.left() >= left_limit,
+						"width={width} mode={mode}: {bounds:?} < {left_limit}"
+					);
+					assert!(
+						bounds.right() <= right_limit,
+						"width={width} mode={mode}: {bounds:?} > {right_limit}"
+					);
+				}
+			}
+		}
 	}
 }

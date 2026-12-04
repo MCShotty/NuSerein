@@ -120,20 +120,40 @@ fn element(value: &Value) -> Result<Option<Element>, &'static str> {
 }
 
 pub fn menu(bytes: &[u8]) -> Result<Menu, &'static str> {
+	menu_for(bytes, model::reporting::Scope::Message)
+}
+
+pub fn menu_for(bytes: &[u8], scope: model::reporting::Scope) -> Result<Menu, &'static str> {
 	if bytes.len() > MAX_WIRE {
 		return Err("Report menu exceeds capacity");
 	}
 	let value: Value = crate::decode(bytes).map_err(|_| "Invalid report menu")?;
-	if value["name"] != "message"
-		|| !matches!(
-			value["postback_url"].as_str(),
-			Some(
-				"/api/reporting/message"
-					| "/reporting/message"
-					| "/api/v9/reporting/message"
-					| "/api/v10/reporting/message"
-			)
-		) {
+	let approved =
+		match scope {
+			model::reporting::Scope::Message => {
+				value["name"] == "message"
+					&& matches!(
+						value["postback_url"].as_str(),
+						Some(
+							"/api/reporting/message"
+								| "/reporting/message" | "/api/v9/reporting/message"
+								| "/api/v10/reporting/message"
+						)
+					)
+			}
+			model::reporting::Scope::FirstDm => {
+				value["name"] == "first_dm"
+					&& matches!(
+						value["postback_url"].as_str(),
+						Some(
+							"/api/reporting/first_dm"
+								| "/reporting/first_dm" | "/api/v9/reporting/first_dm"
+								| "/api/v10/reporting/first_dm"
+						)
+					)
+			}
+		};
+	if !approved {
 		return Err("Unapproved reporting endpoint");
 	}
 	let nodes = value["nodes"].as_object().ok_or("Missing report nodes")?;
@@ -225,5 +245,29 @@ mod tests {
 		wire["postback_url"] = "/api/reporting/message".into();
 		wire["nodes"]["1"]["children"][0][1] = 3.into();
 		assert!(menu(&serde_json::to_vec(&wire).unwrap()).is_err());
+
+		let mut first_dm = serde_json::json!({"name":"first_dm","version":"1.0","variant":"1","root_node_id":1,"postback_url":"/api/reporting/first_dm","nodes":{"1":{"id":1,"header":"Report DM","children":[["Spam",2]],"elements":[]},"2":{"id":2,"header":"Confirm","button":{"type":"submit"},"elements":[]}}});
+		assert!(
+			menu_for(
+				&serde_json::to_vec(&first_dm).unwrap(),
+				model::reporting::Scope::FirstDm
+			)
+			.is_ok()
+		);
+		assert!(
+			menu_for(
+				&serde_json::to_vec(&first_dm).unwrap(),
+				model::reporting::Scope::Message
+			)
+			.is_err()
+		);
+		first_dm["postback_url"] = "/api/reporting/message".into();
+		assert!(
+			menu_for(
+				&serde_json::to_vec(&first_dm).unwrap(),
+				model::reporting::Scope::FirstDm
+			)
+			.is_err()
+		);
 	}
 }

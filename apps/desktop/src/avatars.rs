@@ -95,6 +95,7 @@ fn decode_edge(key: &str) -> u32 {
 		|| key.starts_with("banner-")
 		|| key.starts_with("member-banner-")
 		|| key.starts_with("guide-header-")
+		|| key.starts_with("guild-banner-")
 	{
 		ui::EMBED_EDGE
 	} else if key.starts_with("badge-art:") {
@@ -448,11 +449,12 @@ impl AvatarWorker {
 		account: Id,
 		ctx: egui::Context,
 		limits: model::CachePreferences,
+		api_proxy: watch::Receiver<Option<discord_api::proxy::ApiProxy>>,
 	) -> Result<Self, &'static str> {
 		let root = local_store::data_dir()
 			.ok()
 			.map(|root| root.join("avatars").join(account.to_string()));
-		Self::start_inner(runtime, root, ctx, false, limits)
+		Self::start_inner(runtime, root, ctx, false, limits, api_proxy)
 	}
 	#[cfg(test)]
 	fn start_at(
@@ -460,13 +462,27 @@ impl AvatarWorker {
 		root: Option<PathBuf>,
 		ctx: egui::Context,
 	) -> Result<Self, &'static str> {
-		Self::start_inner(runtime, root, ctx, false, Default::default())
+		Self::start_inner(
+			runtime,
+			root,
+			ctx,
+			false,
+			Default::default(),
+			watch::channel(Some(discord_api::proxy::ApiProxy::Direct)).1,
+		)
 	}
 	pub fn start_bundled(
 		runtime: &tokio::runtime::Runtime,
 		ctx: egui::Context,
 	) -> Result<Self, &'static str> {
-		Self::start_inner(runtime, None, ctx, true, Default::default())
+		Self::start_inner(
+			runtime,
+			None,
+			ctx,
+			true,
+			Default::default(),
+			watch::channel(None).1,
+		)
 	}
 	fn start_inner(
 		runtime: &tokio::runtime::Runtime,
@@ -474,6 +490,7 @@ impl AvatarWorker {
 		ctx: egui::Context,
 		bundled_only: bool,
 		limits: model::CachePreferences,
+		api_proxy: watch::Receiver<Option<discord_api::proxy::ApiProxy>>,
 	) -> Result<Self, &'static str> {
 		let (requests, receive) = async_mpsc::channel(1024);
 		let (send, results) = result_channel(ctx.clone());
@@ -495,6 +512,7 @@ impl AvatarWorker {
 					send,
 					cancelled,
 					bundled_only,
+					api_proxy,
 					Control {
 						limits: watched_limits,
 						clears,
@@ -649,6 +667,7 @@ fn cdn_url(key: &str) -> Option<String> {
 	// Published CDN paths, constructed from typed IDs and hashes; no arbitrary host is accepted.
 	for (prefix, route, edge) in [
 		("guide-header-", "home-headers", 512),
+		("guild-banner-", "banners", 512),
 		("guide-action-", "new-member-actions", 128),
 		("guide-resource-", "resource-channels", 128),
 	] {
@@ -1261,12 +1280,53 @@ fn open_disks(root: Option<&Path>, limits: model::CachePreferences) -> [Option<D
 	disks
 }
 
+struct ApiClient {
+	proxy: watch::Receiver<Option<discord_api::proxy::ApiProxy>>,
+	cached: Option<(discord_api::proxy::ApiProxy, reqwest::Client)>,
+}
+
+impl ApiClient {
+	fn new(proxy: watch::Receiver<Option<discord_api::proxy::ApiProxy>>) -> Self {
+		Self {
+			proxy,
+			cached: None,
+		}
+	}
+
+	async fn client(&mut self) -> Option<reqwest::Client> {
+		let route = loop {
+			let current = self.proxy.borrow_and_update().clone();
+			if let Some(route) = current {
+				break route;
+			}
+			self.cached = None;
+			self.proxy.changed().await.ok()?;
+		};
+		if let Some((previous, client)) = &self.cached
+			&& previous == &route
+		{
+			return Some(client.clone());
+		}
+		self.cached = None;
+		let client = discord_api::rpc::client_for_proxy(&route).ok()?;
+		self.cached = Some((route, client.clone()));
+		Some(client)
+	}
+}
+
+fn is_discord_api_url(url: &str) -> bool {
+	url.starts_with(discord_api::api_v10_base())
+		|| url.starts_with("https://discord.com/api/v10")
+		|| url.starts_with("https://ptb.discord.com/api/v10")
+}
+
 async fn run(
 	root: Option<&Path>,
 	mut requests: async_mpsc::Receiver<String>,
 	results: ResultSender,
 	mut cancelled: watch::Receiver<bool>,
 	bundled_only: bool,
+	api_proxy: watch::Receiver<Option<discord_api::proxy::ApiProxy>>,
 	mut control: Control,
 ) {
 	let limits = *control.limits.borrow_and_update();
@@ -1286,7 +1346,10 @@ async fn run(
 				.ok()
 		})
 		.flatten();
-	let mut cooldown = Instant::now();
+	let api_client =
+		(!bundled_only).then(|| Arc::new(tokio::sync::Mutex::new(ApiClient::new(api_proxy))));
+	let mut cdn_cooldown = Instant::now();
+	let mut api_cooldown = Instant::now();
 	// Eight bounded loads overlap; each downloads and decodes off this loop, which owns the disk.
 	let mut jobs = tokio::task::JoinSet::new();
 	// Each partition's clear generation. Every job carries the generation it began in, so a
@@ -1314,13 +1377,15 @@ async fn run(
 							.ok()
 							.flatten();
 					// Bundled shapes are never written to disk.
+					let now = Instant::now();
 					let loaded = Loaded {
 						key,
 						fetched: None,
 						image,
 						frames: Vec::new(),
 						error: None,
-						until: Instant::now(),
+						cdn_until: now,
+						api_until: now,
 					};
 					(u64::MAX, loaded)
 				});
@@ -1346,7 +1411,9 @@ async fn run(
 				cache,
 				error,
 				client: client.clone(),
-				cooldown,
+				api_client: api_client.clone(),
+				cdn_cooldown,
+				api_cooldown,
 				early: results.clone(),
 			});
 			jobs.spawn(async move { (generation, job.await) });
@@ -1406,10 +1473,12 @@ async fn run(
 				image,
 				frames,
 				mut error,
-				until,
+				cdn_until,
+				api_until,
 			},
 		) = loaded;
-		cooldown = cooldown.max(until);
+		cdn_cooldown = cdn_cooldown.max(cdn_until);
+		api_cooldown = api_cooldown.max(api_until);
 		if *cancelled.borrow() {
 			break;
 		}
@@ -1505,7 +1574,9 @@ struct Job {
 	cache: Option<DiskReader>,
 	error: Option<&'static str>,
 	client: Option<reqwest::Client>,
-	cooldown: Instant,
+	api_client: Option<Arc<tokio::sync::Mutex<ApiClient>>>,
+	cdn_cooldown: Instant,
+	api_cooldown: Instant,
 	/// Animated sources post their first frame here while the remaining frames decode.
 	early: ResultSender,
 }
@@ -1516,7 +1587,8 @@ struct Loaded {
 	image: Option<egui::ColorImage>,
 	frames: ui::GifFrames,
 	error: Option<&'static str>,
-	until: Instant,
+	cdn_until: Instant,
+	api_until: Instant,
 }
 
 async fn load(job: Job) -> Loaded {
@@ -1528,7 +1600,9 @@ async fn load(job: Job) -> Loaded {
 		cache,
 		mut error,
 		client,
-		cooldown,
+		api_client,
+		cdn_cooldown,
+		api_cooldown,
 		early,
 	} = job;
 	let cached = match cache {
@@ -1545,7 +1619,8 @@ async fn load(job: Job) -> Loaded {
 		None => None,
 	};
 	let animated = budget.frames.is_some();
-	let mut until = cooldown;
+	let mut cdn_until = cdn_cooldown;
+	let mut api_until = api_cooldown;
 	let mut early = animated.then_some(early);
 	let mut stale = None;
 	if let Some(bytes) = cached {
@@ -1560,7 +1635,8 @@ async fn load(job: Job) -> Loaded {
 				image,
 				frames,
 				error,
-				until,
+				cdn_until,
+				api_until,
 			};
 		}
 		if image.is_some() {
@@ -1569,11 +1645,18 @@ async fn load(job: Job) -> Loaded {
 		stale = image;
 	}
 	let (mut image, mut frames, mut fetched) = (None, Vec::new(), None);
-	if let Some(client) = &client
-		&& Instant::now() >= cooldown
-	{
+	if let Some(client) = &client {
 		for url in std::iter::once(url).chain(fallback) {
-			let Some(bytes) = fetch(client, &key, url, &mut until).await else {
+			let Some(bytes) = fetch(
+				client,
+				api_client.as_ref(),
+				&key,
+				url,
+				&mut cdn_until,
+				&mut api_until,
+			)
+			.await
+			else {
 				continue;
 			};
 			(image, frames, fetched) =
@@ -1591,18 +1674,48 @@ async fn load(job: Job) -> Loaded {
 		image,
 		frames,
 		error,
-		until,
+		cdn_until,
+		api_until,
+	}
+}
+
+async fn download_routed(
+	cdn_client: &reqwest::Client,
+	api_client: Option<&Arc<tokio::sync::Mutex<ApiClient>>>,
+	url: &str,
+	cdn_until: &mut Instant,
+	api_until: &mut Instant,
+	limit: usize,
+) -> Option<Vec<u8>> {
+	if is_discord_api_url(url) {
+		if Instant::now() < *api_until {
+			return None;
+		}
+		let routed = api_client?.lock().await.client().await?;
+		download(&routed, url, api_until, limit).await
+	} else {
+		download(cdn_client, url, cdn_until, limit).await
 	}
 }
 
 async fn fetch(
 	client: &reqwest::Client,
+	api_client: Option<&Arc<tokio::sync::Mutex<ApiClient>>>,
 	key: &str,
 	url: String,
-	until: &mut Instant,
+	cdn_until: &mut Instant,
+	api_until: &mut Instant,
 ) -> Option<Vec<u8>> {
-	let url = if key.starts_with("app-icon-") {
-		let metadata = download(client, &url, until, MAX_APPLICATION_METADATA).await?;
+	let url = if is_discord_api_url(&url) || key.starts_with("app-icon-") {
+		let metadata = download_routed(
+			client,
+			api_client,
+			&url,
+			cdn_until,
+			api_until,
+			MAX_APPLICATION_METADATA,
+		)
+		.await?;
 		application_icon_url(key, &metadata)?
 	} else {
 		url
@@ -1612,7 +1725,7 @@ async fn fetch(
 	} else {
 		encoded_limit(key)
 	};
-	download(client, &url, until, limit).await
+	download_routed(client, api_client, &url, cdn_until, api_until, limit).await
 }
 
 /// Decode on a blocking thread so loads decode in parallel. Returns the stored bytes too:
@@ -4028,6 +4141,84 @@ mod tests {
 				.is_none()
 		);
 		assert_eq!(cooldown, retry_at);
+	}
+
+	#[tokio::test]
+	async fn app_icon_api_proxy_waits_for_route_and_isolates_rest_rate_limits() {
+		let app_url = cdn_url("app-icon-7").unwrap();
+		assert!(is_discord_api_url(&app_url));
+		assert!(!is_discord_api_url(
+			"https://cdn.discordapp.com/avatars/1/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png?size=128"
+		));
+
+		let (proxy_send, proxy_receive) = watch::channel(None);
+		let api_client = Arc::new(tokio::sync::Mutex::new(ApiClient::new(proxy_receive)));
+		let waiter = {
+			let api_client = api_client.clone();
+			tokio::spawn(async move { api_client.lock().await.client().await.is_some() })
+		};
+		tokio::task::yield_now().await;
+		assert!(!waiter.is_finished());
+		proxy_send
+			.send(Some(discord_api::proxy::ApiProxy::Direct))
+			.unwrap();
+		assert!(waiter.await.unwrap());
+
+		// An API cooldown in the future must reject Discord REST URLs while still allowing CDN fetches.
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let address = listener.local_addr().unwrap();
+		let bytes = png(2, 2);
+		let expected = bytes.clone();
+		let server = tokio::spawn(async move {
+			let (mut stream, _) = listener.accept().await.unwrap();
+			let mut request = vec![0; 1024];
+			let _ = stream.read(&mut request).await.unwrap();
+			let response = [
+				format!(
+					"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+					bytes.len()
+				)
+				.into_bytes(),
+				bytes,
+			]
+			.concat();
+			let _ = stream.write_all(&response).await;
+		});
+		let cdn_client = reqwest::Client::builder()
+			.no_proxy()
+			.redirect(reqwest::redirect::Policy::none())
+			.timeout(Duration::from_secs(2))
+			.build()
+			.unwrap();
+		let mut cdn_until = Instant::now();
+		let mut api_until = Instant::now() + Duration::from_secs(120);
+		assert!(
+			download_routed(
+				&cdn_client,
+				Some(&api_client),
+				&app_url,
+				&mut cdn_until,
+				&mut api_until,
+				MAX_APPLICATION_METADATA,
+			)
+			.await
+			.is_none()
+		);
+		let cdn_test_url = format!("http://{address}/avatar.png");
+		assert_eq!(
+			download_routed(
+				&cdn_client,
+				Some(&api_client),
+				&cdn_test_url,
+				&mut cdn_until,
+				&mut api_until,
+				MAX_ENCODED,
+			)
+			.await
+			.unwrap(),
+			expected
+		);
+		server.await.unwrap();
 	}
 }
 

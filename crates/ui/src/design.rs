@@ -145,7 +145,7 @@ impl Variant {
 			.into_iter()
 			.find(|v| v.key() == key || v.legacy_key() == key)
 	}
-	/// Gradient variants ignore the light/dark preference and always use dark text.
+	/// Gradient variants ignore the light/dark preference and always use light text on dark translucent surfaces.
 	pub fn is_gradient(self) -> bool {
 		matches!(
 			self,
@@ -244,6 +244,18 @@ pub struct Palette {
 	/// Alias of `sidebar`, kept for older call sites.
 	pub surface: Color32,
 }
+impl Palette {
+	/// Deep positive surface fill guaranteed to keep white labels at >= 4.5:1 contrast.
+	/// Preserves custom extension colors that already meet WCAG AA against white.
+	pub fn positive_fill(self) -> Color32 {
+		accessible_white_fill(self.positive)
+	}
+	/// Deep destructive surface fill guaranteed to keep white labels at >= 4.5:1 contrast.
+	/// Preserves custom extension colors that already meet WCAG AA against white.
+	pub fn danger_fill(self) -> Color32 {
+		accessible_white_fill(self.danger)
+	}
+}
 const fn rgb(value: u32) -> Color32 {
 	Color32::from_rgb((value >> 16) as u8, (value >> 8) as u8, value as u8)
 }
@@ -285,15 +297,15 @@ fn dark_common(
 		hover,
 		selected,
 		border,
-		text_strong: rgb(0xededef),
-		text: rgb(0xcfcfd4),
-		muted: rgb(0x94949c),
-		link: rgb(0x54abff),
+		text_strong: rgb(0xeef0f4),
+		text: rgb(0xd8dce4),
+		muted: rgb(0xacb2bd),
+		link: rgb(0x6cb8ff),
 		accent: PRIMARY,
 		accent_text: Color32::WHITE,
-		positive: rgb(0x2fb87a),
-		warning: rgb(0xe8a33d),
-		danger: rgb(0xef5561),
+		positive: rgb(0x40ca8b),
+		warning: rgb(0xeca843),
+		danger: rgb(0xff848e),
 		mention_bg: MENTION_BG,
 		mention_text: rgb(0xbcd9ff),
 		backdrop: None,
@@ -303,16 +315,18 @@ fn dark_common(
 }
 fn gradient(stops: [u32; 2]) -> Palette {
 	let mut p = dark_common(
-		Color32::from_black_alpha(140),
-		Color32::from_black_alpha(90),
-		Color32::from_black_alpha(90),
-		Color32::from_black_alpha(120),
-		Color32::from_white_alpha(18),
-		Color32::from_white_alpha(34),
-		Color32::from_white_alpha(28),
+		Color32::from_black_alpha(166),
+		Color32::from_black_alpha(134),
+		Color32::from_black_alpha(134),
+		Color32::from_black_alpha(154),
+		Color32::from_white_alpha(16),
+		Color32::from_white_alpha(26),
+		Color32::from_white_alpha(32),
 	);
-	p.text = rgb(0xe6eaf2);
-	p.muted = rgb(0xafb6c4);
+	p.text = rgb(0xe8ecf5);
+	p.muted = rgb(0xb8c0cf);
+	p.link = rgb(0x7ac1ff);
+	p.danger = rgb(0xff8c95);
 	p.backdrop = Some([rgb(stops[0]), rgb(stops[1])]);
 	p
 }
@@ -337,13 +351,13 @@ pub fn builtin_colors(dark: bool, variant: Variant) -> Palette {
 			border: rgb(0xcbd7e8),
 			text_strong: rgb(0x0f0f11),
 			text: rgb(0x2f2f34),
-			muted: rgb(0x62626a),
-			link: rgb(0x0b63d6),
+			muted: rgb(0x5a616d),
+			link: rgb(0x095cc7),
 			accent: PRIMARY,
 			accent_text: Color32::WHITE,
-			positive: rgb(0x1c9c63),
-			warning: rgb(0xc8860f),
-			danger: rgb(0xd23742),
+			positive: rgb(0x106f44),
+			warning: rgb(0x824f00),
+			danger: rgb(0xb5212c),
 			mention_bg: MENTION_BG,
 			mention_text: rgb(0x14508f),
 			backdrop: None,
@@ -363,15 +377,15 @@ pub fn builtin_colors(dark: bool, variant: Variant) -> Palette {
 			rgb(0x1b1f2a),
 			rgb(0x262b38),
 			rgb(0x2c3140),
-			rgb(0x343a4b),
-			rgb(0x313747),
-			rgb(0x3d4456),
+			rgb(0x323849),
+			rgb(0x303647),
+			rgb(0x373e50),
 			rgb(0x3a4152),
 		),
 		Variant::Nightfall => gradient([0x35519f, 0x1b1440]),
 		Variant::Ember => gradient([0x8c2340, 0x140609]),
 		Variant::Verdant => gradient([0x2b6350, 0x081a15]),
-		Variant::Afterglow => gradient([0xd9663c, 0x35205e]),
+		Variant::Afterglow => gradient([0x9e3f22, 0x35205e]),
 	};
 	customize(palette, primary_color())
 }
@@ -1150,6 +1164,307 @@ pub(crate) fn motion_duration(ui: &egui::Ui, seconds: f32) -> f32 {
 	}
 }
 
+/// Exponential ease-out (`1 - 2^(-10t)`), the curve Signal Desk uses for state handoffs.
+pub(crate) fn ease_out_expo(t: f32) -> f32 {
+	if t >= 1.0 {
+		1.0
+	} else {
+		1.0 - 2.0_f32.powf(-10.0 * t.max(0.0))
+	}
+}
+
+/// A painted coordinate that glides to `target` with exponential ease-out. Only the latest
+/// segment is stored per `id`; it repaints while moving and snaps under Reduce interface
+/// motion, on the first frame and when the window is unfocused.
+pub(crate) fn glide(ui: &egui::Ui, id: egui::Id, target: f32, seconds: f32) -> f32 {
+	let duration = f64::from(motion_duration(ui, seconds));
+	let (now, focused) = ui.input(|input| (input.time, input.focused));
+	let frame = ui.ctx().cumulative_frame_nr();
+	let value = ui.ctx().data_mut(|data| {
+		// (from, to, start, last painted frame)
+		let entry = data.get_temp_mut_or_insert_with(id.with("glide"), || {
+			(target, target, f64::NEG_INFINITY, frame)
+		});
+		let sample = |entry: &(f32, f32, f64, u64)| {
+			if duration <= 0.0 {
+				return entry.1;
+			}
+			let t = ((now - entry.2) / duration).clamp(0.0, 1.0) as f32;
+			entry.0 + (entry.1 - entry.0) * ease_out_expo(t)
+		};
+		// A surface that was hidden for a frame or more resumes at rest, never mid-flight.
+		if duration <= 0.0 || !focused || frame.saturating_sub(entry.3) > 1 {
+			*entry = (target, target, f64::NEG_INFINITY, frame);
+		} else if (entry.1 - target).abs() > 0.25 {
+			let current = sample(entry);
+			*entry = (current, target, now, frame);
+		}
+		entry.3 = frame;
+		sample(entry)
+	});
+	if (value - target).abs() > 0.05 {
+		ui.ctx().request_repaint();
+		value
+	} else {
+		target
+	}
+}
+
+/// Glides the shared selection surface from the previously selected item in `lane` to `item`.
+/// Only starts a transition when `item` changes, so scrolling a list while keeping the same
+/// selection never lags. Snaps immediately under Reduce interface motion and never repaints idle.
+pub(crate) fn gliding_selection(ui: &egui::Ui, lane: egui::Id, item: egui::Id, rect: egui::Rect) {
+	let duration = f64::from(motion_duration(ui, 0.18));
+	let (now, focused) = ui.input(|input| (input.time, input.focused));
+	let frame = ui.ctx().cumulative_frame_nr();
+	let painted = ui.ctx().data_mut(|data| {
+		// (item, from_top, from_bottom, to_top, to_bottom, start_time, last_frame)
+		let entry = data.get_temp_mut_or_insert_with(lane.with("gliding-selection"), || {
+			(
+				item,
+				rect.top(),
+				rect.bottom(),
+				rect.top(),
+				rect.bottom(),
+				f64::NEG_INFINITY,
+				frame,
+			)
+		});
+		let sample = |e: &(egui::Id, f32, f32, f32, f32, f64, u64)| {
+			if duration <= 0.0 {
+				return (e.3, e.4, 1.0_f32);
+			}
+			let raw = ((now - e.5) / duration).clamp(0.0, 1.0) as f32;
+			let t = ease_out_expo(raw);
+			(e.1 + (e.3 - e.1) * t, e.2 + (e.4 - e.2) * t, raw)
+		};
+		if duration <= 0.0 || !focused || frame.saturating_sub(entry.6) > 1 {
+			*entry = (
+				item,
+				rect.top(),
+				rect.bottom(),
+				rect.top(),
+				rect.bottom(),
+				f64::NEG_INFINITY,
+				frame,
+			);
+		} else if entry.0 != item {
+			let (cur_top, cur_bottom, _) = sample(entry);
+			// Clamp extreme off-screen jumps (e.g. virtualized list jumps) to keep travel tight.
+			let max_travel = 240.0;
+			let start_top = cur_top.clamp(rect.top() - max_travel, rect.top() + max_travel);
+			let start_bottom = start_top + (cur_bottom - cur_top).max(1.0);
+			*entry = (
+				item,
+				start_top,
+				start_bottom,
+				rect.top(),
+				rect.bottom(),
+				now,
+				frame,
+			);
+		} else {
+			// Same item: follow scroll immediately while preserving any in-flight handoff.
+			let dy = rect.top() - entry.3;
+			entry.1 += dy;
+			entry.2 += dy;
+			entry.3 = rect.top();
+			entry.4 = rect.bottom();
+		}
+		entry.6 = frame;
+		sample(entry)
+	});
+	let (top, bottom, raw) = painted;
+	let active_rect = if raw < 1.0
+		&& ((top - rect.top()).abs() > 0.25 || (bottom - rect.bottom()).abs() > 0.25)
+	{
+		ui.ctx().request_repaint();
+		egui::Rect::from_x_y_ranges(rect.x_range(), top..=bottom.max(top + 1.0))
+	} else {
+		rect
+	};
+	selection_surface(ui, active_rect);
+}
+
+/// Subtle `(y_offset, alpha)` handoff (`+6px -> 0`, `0.88 -> 1.0`) when a workspace destination
+/// changes. Always starts from an already-visible state and snaps under Reduce interface motion.
+pub(crate) fn destination_transition(
+	ui: &egui::Ui,
+	lane: egui::Id,
+	destination: egui::Id,
+) -> (f32, f32) {
+	let duration = f64::from(motion_duration(ui, 0.17));
+	let (now, focused) = ui.input(|input| (input.time, input.focused));
+	let frame = ui.ctx().cumulative_frame_nr();
+	let raw = ui.ctx().data_mut(|data| {
+		let entry = data.get_temp_mut_or_insert_with(lane.with("destination-transition"), || {
+			(destination, frame, f64::NEG_INFINITY)
+		});
+		if !focused || duration <= 0.0 || frame.saturating_sub(entry.1) > 1 {
+			entry.2 = f64::NEG_INFINITY;
+		} else if entry.0 != destination {
+			entry.2 = now;
+		}
+		entry.0 = destination;
+		entry.1 = frame;
+		if duration > 0.0 {
+			((now - entry.2) / duration).clamp(0.0, 1.0) as f32
+		} else {
+			1.0
+		}
+	});
+	if raw < 1.0 {
+		ui.ctx().request_repaint();
+		let t = ease_out_expo(raw);
+		((1.0 - t) * 6.0, 0.88 + 0.12 * t)
+	} else {
+		(0.0, 1.0)
+	}
+}
+
+/// Brief scale pulse (`1.0 -> 1.18 -> 1.0`) when an unread/mention badge count increases.
+/// Snaps to `1.0` under Reduce interface motion and never repaints at rest.
+pub(crate) fn badge_pop(ui: &egui::Ui, id: egui::Id, count: u32) -> f32 {
+	let duration = f64::from(motion_duration(ui, 0.2));
+	let (now, focused) = ui.input(|input| (input.time, input.focused));
+	let frame = ui.ctx().cumulative_frame_nr();
+	let raw = ui.ctx().data_mut(|data| {
+		let entry = data.get_temp_mut_or_insert_with(id.with("badge-pop"), || {
+			(count, frame, f64::NEG_INFINITY)
+		});
+		if !focused || duration <= 0.0 || frame.saturating_sub(entry.1) > 1 {
+			entry.2 = f64::NEG_INFINITY;
+		} else if count > entry.0 {
+			entry.2 = now;
+		}
+		entry.0 = count;
+		entry.1 = frame;
+		if duration > 0.0 {
+			((now - entry.2) / duration).clamp(0.0, 1.0) as f32
+		} else {
+			1.0
+		}
+	});
+	if raw < 1.0 {
+		ui.ctx().request_repaint();
+		let envelope = if raw < 0.28 {
+			ease_out_expo(raw / 0.28)
+		} else {
+			1.0 - ease_out_expo((raw - 0.28) / 0.72)
+		};
+		1.0 + 0.18 * envelope
+	} else {
+		1.0
+	}
+}
+
+/// Discord-style header tabs: text labels on the bar, the selected one in a filled pill that
+/// glides between tabs. `badges` pairs a count with a label index (for example Pending).
+/// Returns the index clicked this frame.
+pub fn tab_bar(
+	ui: &mut egui::Ui,
+	id_salt: impl std::hash::Hash + std::fmt::Debug,
+	labels: &[&str],
+	badges: &[(usize, u32)],
+	selected: usize,
+) -> Option<usize> {
+	if labels.is_empty() {
+		return None;
+	}
+	let p = palette(ui);
+	let id = ui.make_persistent_id(id_salt);
+	let font = FontId::new(14.0, medium_family(ui.ctx()));
+	let badge_font = FontId::new(11.0, semibold_family(ui.ctx()));
+	let enabled = ui.is_enabled();
+	let height = 28.0;
+	let mut tabs = Vec::with_capacity(labels.len());
+	ui.horizontal(|ui| {
+		ui.spacing_mut().item_spacing.x = 4.0;
+		for (index, label) in labels.iter().enumerate() {
+			let label = crate::i18n::translate_if_key(label);
+			let galley = ui
+				.painter()
+				.layout_no_wrap(label.clone(), font.clone(), p.text);
+			let badge = badges
+				.iter()
+				.find(|(at, count)| *at == index && *count > 0)
+				.map(|(_, count)| {
+					ui.painter().layout_no_wrap(
+						if *count > 99 {
+							"99+".to_owned()
+						} else {
+							count.to_string()
+						},
+						badge_font.clone(),
+						egui::Color32::WHITE,
+					)
+				});
+			let badge_width = badge
+				.as_ref()
+				.map_or(0.0, |badge| (badge.size().x + 10.0).max(16.0) + 6.0);
+			let width = galley.size().x + 20.0 + badge_width;
+			let (rect, response) =
+				ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
+			tabs.push((label, galley, badge, rect, response));
+		}
+	});
+	let painter = ui.painter();
+	// An out-of-range `selected` means no tab is selected (for example a separate action view).
+	if let Some(target) = tabs.get(selected).map(|tab| tab.3) {
+		let left = glide(ui, id.with("left"), target.left(), 0.18);
+		let right = glide(ui, id.with("right"), target.right(), 0.18);
+		let pill = egui::Rect::from_x_y_ranges(left..=right.max(left), target.y_range());
+		painter.rect_filled(pill, 6, if enabled { p.selected } else { p.raised });
+	}
+	let mut clicked = None;
+	for (index, (label, galley, badge, rect, response)) in tabs.into_iter().enumerate() {
+		let active = index == selected;
+		let hot = enabled && (response.hovered() || response.has_focus());
+		if hot && !active {
+			painter.rect_filled(rect, 6, row_highlight(ui, p.hover, 1.0));
+		}
+		let color = if !enabled {
+			p.muted.gamma_multiply(0.7)
+		} else if active || hot {
+			p.text_strong
+		} else {
+			p.muted
+		};
+		let text_pos = egui::pos2(rect.left() + 10.0, rect.center().y - galley.size().y * 0.5);
+		let text_width = galley.size().x;
+		painter.galley(text_pos, galley, color);
+		if let Some(badge) = badge {
+			let count = badges
+				.iter()
+				.find(|(at, _)| *at == index)
+				.map_or(0, |(_, count)| *count);
+			let pop = badge_pop(ui, id.with(("badge", index)), count);
+			let base_size = egui::vec2((badge.size().x + 10.0).max(16.0), 16.0);
+			let center = egui::pos2(
+				text_pos.x + text_width + 6.0 + base_size.x * 0.5,
+				rect.center().y,
+			);
+			let badge_rect = egui::Rect::from_center_size(center, base_size * pop);
+			painter.rect_filled(badge_rect, (8.0 * pop).round() as u8, p.danger_fill());
+			painter.galley(
+				badge_rect.center() - badge.size() * 0.5,
+				badge,
+				egui::Color32::WHITE,
+			);
+		}
+		focus_outline(ui, &response, 6);
+		if hot {
+			ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+		}
+		response
+			.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, enabled, active, &label));
+		if response.clicked() && !active {
+			clicked = Some(index);
+		}
+	}
+	clicked
+}
+
 /// One short, paint-only handoff when the active destination changes. Remember
 /// only the most recent destination, not an animation for every channel ID.
 pub(crate) fn destination_signal(
@@ -1270,6 +1585,11 @@ pub fn apply(ctx: &egui::Context) {
 		style.visuals.popup_shadow = style.visuals.window_shadow;
 		style.visuals.override_text_color = Some(p.text);
 		style.visuals.weak_text_color = Some(p.muted);
+		style.visuals.disabled_alpha = if theme == egui::Theme::Dark {
+			0.65
+		} else {
+			0.72
+		};
 		style.visuals.hyperlink_color = p.link;
 		style.visuals.extreme_bg_color = p.raised;
 		style.visuals.text_edit_bg_color = Some(p.raised);
@@ -1294,15 +1614,19 @@ pub fn apply(ctx: &egui::Context) {
 		style.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
 		style.visuals.widgets.inactive.bg_fill = p.raised;
 		style.visuals.widgets.inactive.weak_bg_fill = p.raised;
+		style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, p.border);
 		style.visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, p.text);
 		style.visuals.widgets.hovered.bg_fill = p.selected;
 		style.visuals.widgets.hovered.weak_bg_fill = p.hover;
+		style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, p.border);
 		style.visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, p.text_strong);
 		style.visuals.widgets.active.bg_fill = p.selected;
 		style.visuals.widgets.active.weak_bg_fill = p.selected;
+		style.visuals.widgets.active.bg_stroke = Stroke::new(1.0, p.accent);
 		style.visuals.widgets.active.fg_stroke = Stroke::new(1.0, p.text_strong);
 		style.visuals.widgets.open.bg_fill = p.selected;
 		style.visuals.widgets.open.weak_bg_fill = p.selected;
+		style.visuals.widgets.open.bg_stroke = Stroke::new(1.0, p.accent);
 		style.visuals.widgets.open.fg_stroke = Stroke::new(1.0, p.text_strong);
 		ctx.set_style_of(theme, style);
 	}
@@ -1336,8 +1660,8 @@ pub const WINDOW_CAPTION_HEIGHT: f32 = if cfg!(target_os = "windows") {
 	TITLE_BAR_HEIGHT
 };
 
-/// Make `rect` behave like a native title bar: drag moves the window and, where the app
-/// draws its own frame (Windows), a double click toggles maximize.
+/// Make `rect` behave like a native title bar: drag moves the window and a double click
+/// toggles maximize.
 pub fn window_drag(ui: &mut egui::Ui, rect: egui::Rect) {
 	// The OS owns dragging. Sensing only clicks lets child caption buttons win hit testing.
 	let response = ui.interact(
@@ -1346,16 +1670,40 @@ pub fn window_drag(ui: &mut egui::Ui, rect: egui::Rect) {
 		egui::Sense::click(),
 	);
 	// StartDrag must reach the window backend on the press, before egui's drag threshold.
-	if response.is_pointer_button_down_on()
-		&& ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary))
+	if !response.is_pointer_button_down_on()
+		|| !ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary))
 	{
-		ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+		return;
 	}
-	if cfg!(target_os = "windows") && response.double_clicked() {
-		let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+	// The OS drag loop swallows the release on macOS and Linux, so egui never reports a
+	// double click there; pair consecutive presses instead.
+	let press_id = response.id.with("last-press");
+	let (time, pos, maximized) = ui.input(|i| {
+		(
+			i.time,
+			i.pointer.interact_pos(),
+			i.viewport().maximized.unwrap_or(false),
+		)
+	});
+	let (delay, distance) = ui.ctx().options(|options| {
+		(
+			options.input_options.max_double_click_delay,
+			options.input_options.max_click_dist,
+		)
+	});
+	let last = ui.data_mut(|data| data.remove_temp::<(f64, egui::Pos2)>(press_id));
+	let double = last.zip(pos).is_some_and(|((last_time, last_pos), pos)| {
+		time - last_time < delay && last_pos.distance(pos) <= distance
+	});
+	if double {
 		ui.ctx()
 			.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+		return;
 	}
+	if let Some(pos) = pos {
+		ui.data_mut(|data| data.insert_temp(press_id, (time, pos)));
+	}
+	ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
 }
 
 /// Hit boxes for the native Windows resize handles within `rect`, each paired
@@ -1560,7 +1908,7 @@ pub fn positive_icon_button(
 		ui,
 		label,
 		Some(icon),
-		p.positive,
+		p.positive_fill(),
 		Stroke::NONE,
 		Color32::WHITE,
 	)
@@ -1618,19 +1966,17 @@ fn wide_button(
 	);
 	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &label));
 	let enabled = ui.is_enabled();
-	let fill = if !enabled {
-		fill.gamma_multiply(0.5)
-	} else if response.is_pointer_button_down_on() {
-		fill.gamma_multiply(0.85)
-	} else if response.hovered() {
-		fill.linear_multiply(1.12)
+	let (fill, stroke, text) = if !enabled {
+		(p.raised, Stroke::new(1.0, p.border), p.muted)
 	} else {
-		fill
-	};
-	let text = if enabled {
-		text
-	} else {
-		text.gamma_multiply(0.6)
+		let fill = if response.is_pointer_button_down_on() {
+			fill.gamma_multiply(0.85)
+		} else if response.hovered() {
+			fill.linear_multiply(1.12)
+		} else {
+			fill
+		};
+		(fill, stroke, text)
 	};
 	let painter = ui.painter();
 	painter.rect(rect, 8, fill, stroke, egui::StrokeKind::Inside);
@@ -1892,6 +2238,31 @@ pub(crate) fn luminance(c: Color32) -> f32 {
 fn contrast(a: Color32, b: Color32) -> f32 {
 	let (l1, l2) = (luminance(a) + 0.05, luminance(b) + 0.05);
 	l1.max(l2) / l1.min(l2)
+}
+/// Preserve colors already at >= 4.5:1 against white; otherwise darken with a chroma-preserving
+/// curve until white text keeps >= 5.3:1 contrast (staying >= 4.5:1 even under hover lightening).
+fn accessible_white_fill(color: Color32) -> Color32 {
+	let [r, g, b, _] = color.to_srgba_unmultiplied();
+	let opaque = Color32::from_rgb(r, g, b);
+	if contrast(Color32::WHITE, opaque) >= 4.5 {
+		return opaque;
+	}
+	let channels = [
+		f32::from(r) / 255.0,
+		f32::from(g) / 255.0,
+		f32::from(b) / 255.0,
+	];
+	for step in 1..=100u8 {
+		let t = f32::from(step) / 100.0;
+		let scale = 1.0 - t;
+		let power = 1.0 + 4.0 * t;
+		let map = |v: f32| ((v * scale).powf(power) * 255.0).round().clamp(0.0, 255.0) as u8;
+		let candidate = Color32::from_rgb(map(channels[0]), map(channels[1]), map(channels[2]));
+		if contrast(Color32::WHITE, candidate) >= 5.3 {
+			return candidate;
+		}
+	}
+	Color32::BLACK
 }
 
 #[cfg(test)]
@@ -2155,6 +2526,164 @@ mod tests {
 			}
 		}
 	}
+
+	#[test]
+	fn all_presets_meet_wcag_aa_contrast_and_accessible_fills() {
+		let assert_surface = |label: &str, p: Palette, surface_name: &str, surface: Color32| {
+			for (token_name, fg) in [
+				("text_strong", p.text_strong),
+				("text", p.text),
+				("muted", p.muted),
+				("link", p.link),
+				("positive", p.positive),
+				("warning", p.warning),
+				("danger", p.danger),
+			] {
+				let ratio = contrast(fg, surface);
+				assert!(
+					ratio >= 4.5,
+					"{label}: {token_name} on {surface_name} contrast {ratio:.2} < 4.5"
+				);
+			}
+		};
+
+		for variant in Variant::ALL {
+			for dark in [true, false] {
+				let p = builtin_colors(dark, variant);
+				let mode = if dark { "dark" } else { "light" };
+				let label = format!("{variant:?}/{mode}");
+				assert!(
+					contrast(p.accent_text, p.accent) >= 4.5,
+					"{label}: accent_text on accent"
+				);
+				assert!(
+					contrast(Color32::WHITE, p.positive_fill()) >= 4.5,
+					"{label}: white on positive_fill"
+				);
+				assert!(
+					contrast(Color32::WHITE, p.danger_fill()) >= 4.5,
+					"{label}: white on danger_fill"
+				);
+				if let Some([stop_a, stop_b]) = p.backdrop {
+					assert!(variant.is_gradient());
+					let mid = mix(stop_a, stop_b, 0.5);
+					for (stop_name, stop) in
+						[("stop[0]", stop_a), ("stop[1]", stop_b), ("mid", mid)]
+					{
+						let chat = stop.blend(p.chat);
+						let sidebar = stop.blend(p.sidebar);
+						let raised = stop.blend(p.raised);
+						let hover = chat.blend(p.hover);
+						let selected = chat.blend(p.selected);
+						for (surface_name, surface) in [
+							("chat", chat),
+							("sidebar", sidebar),
+							("raised", raised),
+							("hover", hover),
+							("selected", selected),
+						] {
+							assert_surface(
+								&format!("{label}/{stop_name}"),
+								p,
+								surface_name,
+								surface,
+							);
+						}
+					}
+					let popup = opaque_surfaces(p);
+					assert!(
+						contrast(popup.muted, popup.raised) >= 4.5,
+						"{label}: muted on opaque raised"
+					);
+				} else {
+					assert!(
+						contrast(p.text, p.chat) >= 7.0,
+						"{label}: body text on chat < 7.0"
+					);
+					for (surface_name, surface) in [
+						("chat", p.chat),
+						("sidebar", p.sidebar),
+						("raised", p.raised),
+						("hover", p.hover),
+						("selected", p.selected),
+					] {
+						assert_surface(&label, p, surface_name, surface);
+					}
+				}
+			}
+		}
+
+		let mut custom = builtin_colors(true, Variant::Standard);
+		custom.positive = rgb(0x147a4c);
+		custom.danger = rgb(0xc42836);
+		assert_eq!(custom.positive_fill(), rgb(0x147a4c));
+		assert_eq!(custom.danger_fill(), rgb(0xc42836));
+
+		for bright in [Color32::WHITE, rgb(0x4ade80), rgb(0xf87171), rgb(0xfde047)] {
+			custom.positive = bright;
+			custom.danger = bright;
+			assert!(contrast(Color32::WHITE, custom.positive_fill()) >= 4.5);
+			assert!(contrast(Color32::WHITE, custom.danger_fill()) >= 4.5);
+		}
+	}
+
+	#[test]
+	fn shared_a11y_helpers_clamp_elide_and_configure_disabled_alpha() {
+		let ctx = egui::Context::default();
+		apply(&ctx);
+		assert!(ctx.style_of(egui::Theme::Dark).visuals.disabled_alpha >= 0.6);
+		assert!(ctx.style_of(egui::Theme::Light).visuals.disabled_alpha >= 0.7);
+
+		for (viewport_width, preferred, expected) in [
+			(1000.0_f32, 320.0_f32, 320.0_f32),
+			(280.0, 320.0, 248.0),
+			(180.0, 320.0, 200.0),
+			(180.0, 160.0, 160.0),
+		] {
+			let mut actual = 0.0;
+			ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(viewport_width, 200.0),
+					)),
+					..Default::default()
+				},
+				|_| {
+					actual = clamped_popup_width(&ctx, preferred);
+				},
+			)
+			.drop_without_applying_deltas();
+			assert!(
+				(actual - expected).abs() < 0.5,
+				"viewport={viewport_width} preferred={preferred} actual={actual} expected={expected}"
+			);
+		}
+
+		let long = "A deliberately long channel or setting label that must elide cleanly";
+		let mut label_rect = egui::Rect::NOTHING;
+		let output = ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					egui::vec2(260.0, 200.0),
+				)),
+				..Default::default()
+			},
+			|ui| {
+				ui.set_width(96.0);
+				label_rect = truncated_label(ui, long).rect;
+				notice_banner(ui, "Controls in this section are disabled while offline.");
+				ui.add_enabled_ui(false, |ui| {
+					let _ = button(ui, "Save", ButtonKind::Primary);
+					let _ = button(ui, "Cancel", ButtonKind::Neutral);
+					let _ = primary_button(ui, "Continue");
+				});
+			},
+		);
+		assert!(label_rect.width() > 0.0 && label_rect.width() <= 96.5);
+		output.drop_without_applying_deltas();
+	}
 }
 
 /// Release channel shown in the title bar; stable builds show nothing.
@@ -2401,11 +2930,23 @@ pub enum ButtonKind {
 /// Compact inline button. Sizes, radius, focus ring and disabled styling are identical
 /// everywhere: dialog footers, settings toolbars and page headers all use this.
 pub fn button(ui: &mut egui::Ui, label: &str, kind: ButtonKind) -> egui::Response {
+	button_enabled(ui, true, label, kind)
+}
+
+/// Compact inline button with an explicit enabled flag so callers inside
+/// `horizontal_wrapped` can disable it without opening a constrained child `Ui`.
+pub fn button_enabled(
+	ui: &mut egui::Ui,
+	enabled: bool,
+	label: &str,
+	kind: ButtonKind,
+) -> egui::Response {
+	let enabled = enabled && ui.is_enabled();
 	let label = crate::i18n::translate_if_key(label);
 	let p = palette(ui);
 	let (fill, stroke, text) = match kind {
 		ButtonKind::Primary => (p.accent, Stroke::NONE, p.accent_text),
-		ButtonKind::Danger => (p.danger, Stroke::NONE, Color32::WHITE),
+		ButtonKind::Danger => (p.danger_fill(), Stroke::NONE, Color32::WHITE),
 		ButtonKind::Neutral => (Color32::TRANSPARENT, Stroke::NONE, p.text),
 		ButtonKind::Outline => (
 			Color32::TRANSPARENT,
@@ -2428,24 +2969,34 @@ pub fn button(ui: &mut egui::Ui, label: &str, kind: ButtonKind) -> egui::Respons
 	};
 	let width = (galley.size().x + 32.0).max(min_width).min(max_width);
 	let height = BUTTON_HEIGHT.max(galley.size().y + 12.0);
-	let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
-	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &label));
-	let enabled = ui.is_enabled();
-	let hot = response.hovered() || response.has_focus();
-	let fill = if !enabled {
-		fill.gamma_multiply(0.4)
-	} else if response.is_pointer_button_down_on() {
-		fill.gamma_multiply(0.82)
-	} else if hot {
-		match kind {
-			ButtonKind::Neutral | ButtonKind::Outline => p.hover,
-			_ => fill.linear_multiply(1.1),
+	let sense = if enabled {
+		egui::Sense::click()
+	} else {
+		egui::Sense::hover()
+	};
+	let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), sense);
+	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, &label));
+	let hot = enabled && (response.hovered() || response.has_focus());
+	let (fill, stroke, text) = if !enabled {
+		if kind == ButtonKind::Neutral {
+			(Color32::TRANSPARENT, Stroke::NONE, p.muted)
+		} else {
+			(p.raised, Stroke::new(1.0, p.border), p.muted)
 		}
 	} else {
-		fill
-	};
-	let text =
-		if matches!(kind, ButtonKind::Primary | ButtonKind::Danger) && contrast(text, fill) < 4.5 {
+		let fill = if response.is_pointer_button_down_on() {
+			fill.gamma_multiply(0.82)
+		} else if hot {
+			match kind {
+				ButtonKind::Neutral | ButtonKind::Outline => p.hover,
+				_ => fill.linear_multiply(1.1),
+			}
+		} else {
+			fill
+		};
+		let text = if matches!(kind, ButtonKind::Primary | ButtonKind::Danger)
+			&& contrast(text, fill) < 4.5
+		{
 			if contrast(Color32::BLACK, fill) > contrast(Color32::WHITE, fill) {
 				Color32::BLACK
 			} else {
@@ -2454,10 +3005,7 @@ pub fn button(ui: &mut egui::Ui, label: &str, kind: ButtonKind) -> egui::Respons
 		} else {
 			text
 		};
-	let text = if enabled {
-		text
-	} else {
-		text.gamma_multiply(0.5)
+		(fill, stroke, text)
 	};
 	let painter = ui.painter();
 	painter.rect(rect, 8, fill, stroke, egui::StrokeKind::Inside);
@@ -2552,6 +3100,49 @@ pub fn notice(ui: &mut egui::Ui, level: Level, text: &str) {
 				ui.add(egui::Label::new(RichText::new(text).size(13.0).color(colors.text)).wrap());
 			});
 		});
+}
+
+/// Compact neutral callout banner for explaining why a settings section or action is unavailable.
+pub fn notice_banner(ui: &mut egui::Ui, text: &str) {
+	let text = crate::i18n::translate_if_key(text);
+	let p = palette(ui);
+	egui::Frame::new()
+		.fill(p.raised)
+		.stroke(Stroke::new(1.0, p.border))
+		.corner_radius(8)
+		.inner_margin(egui::Margin::symmetric(10, 8))
+		.show(ui, |ui| {
+			ui.set_width(ui.available_width());
+			ui.add(egui::Label::new(RichText::new(text).size(13.0).color(p.text)).wrap());
+		});
+}
+
+/// Clamp a preferred popup or popover width to the viewport with 16px horizontal breathing room.
+pub fn clamped_popup_width(ctx: &egui::Context, preferred: f32) -> f32 {
+	preferred.min((ctx.content_rect().width() - 32.0).max(200.0))
+}
+
+/// Single-line truncated label that reveals its full plain text on hover whenever elided.
+pub fn truncated_label(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>) -> egui::Response {
+	let galley = text.into().into_galley(
+		ui,
+		Some(egui::TextWrapMode::Truncate),
+		ui.available_width().max(0.0),
+		egui::FontSelection::Default,
+	);
+	let elided = galley.elided && !galley.text().is_empty();
+	let hover_galley = elided.then(|| std::sync::Arc::clone(&galley));
+	let response = ui.add(egui::Label::new(galley).show_tooltip_when_elided(false));
+	if let Some(hover_galley) = hover_galley {
+		if ui.is_enabled() {
+			response.on_hover_ui(|ui| crate::icons::wrapped_tooltip(ui, hover_galley.text()))
+		} else {
+			response
+				.on_disabled_hover_ui(|ui| crate::icons::wrapped_tooltip(ui, hover_galley.text()))
+		}
+	} else {
+		response
+	}
 }
 
 /// Horizontal rule between settings sections. One spacing rhythm everywhere.
@@ -2760,12 +3351,19 @@ pub fn segmented(ui: &mut egui::Ui, labels: &[&str], selected: usize) -> Option<
 		p.base.gamma_multiply(if enabled { 1.0 } else { 0.5 }),
 	);
 	let mut clicked = None;
+	if let Some((target, _)) = segments.get(selected) {
+		let left = glide(ui, base.id.with("left"), target.left(), 0.18);
+		let right = glide(ui, base.id.with("right"), target.right(), 0.18);
+		painter.rect_filled(
+			egui::Rect::from_x_y_ranges(left..=right.max(left), target.y_range()),
+			8,
+			p.selected,
+		);
+	}
 	for (index, (segment, response)) in segments.iter().enumerate() {
 		let active = index == selected;
 		let hot = enabled && (response.hovered() || response.has_focus());
-		if active {
-			painter.rect_filled(*segment, 8, p.selected);
-		} else if hot {
+		if hot && !active {
 			painter.rect_filled(*segment, 8, p.hover);
 		}
 		if response.has_focus() {
@@ -3072,21 +3670,24 @@ pub fn slider<T: egui::emath::Numeric>(
 	let (min, max) = (range.start().to_f64(), range.end().to_f64());
 	let span = (max - min).max(f64::EPSILON);
 	let width = ui.available_width();
-	let readout_width = 64.0;
 	let (id, rect) = ui.allocate_space(egui::vec2(width, 28.0));
+	let readout_width = 64.0_f32.min((rect.width() * 0.4).floor()).max(0.0);
 	let mut response = ui.interact(
-		rect.with_max_x(rect.right() - readout_width),
+		rect.with_max_x((rect.right() - readout_width).max(rect.left())),
 		id,
 		egui::Sense::click_and_drag(),
 	);
-	let track = egui::Rect::from_min_max(
+	let mut track = egui::Rect::from_min_max(
 		egui::pos2(rect.left() + 9.0, rect.center().y - 3.0),
 		egui::pos2(rect.right() - readout_width - 9.0, rect.center().y + 3.0),
 	);
+	track.max.x = track.max.x.max(track.min.x + 1.0);
 	let enabled = ui.is_enabled();
 	let mut current = value.to_f64();
 	if enabled {
-		if (response.dragged() || response.clicked() || response.drag_started())
+		let primary_down_on =
+			response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
+		if (response.dragged() || response.clicked() || response.drag_started() || primary_down_on)
 			&& let Some(pointer) = response.interact_pointer_pos()
 		{
 			let t = ((pointer.x - track.left()) / track.width()).clamp(0.0, 1.0) as f64;
@@ -3109,13 +3710,17 @@ pub fn slider<T: egui::emath::Numeric>(
 			current += delta;
 		}
 	}
-	if T::INTEGRAL {
-		current = current.round();
-	}
-	current = current.clamp(min, max);
-	if current != value.to_f64() {
-		*value = T::from_f64(current);
-		response.mark_changed();
+	if current.is_finite() {
+		if T::INTEGRAL {
+			current = current.round();
+		}
+		current = current.clamp(min, max);
+		if current != value.to_f64() {
+			*value = T::from_f64(current);
+			response.mark_changed();
+		}
+	} else {
+		current = min;
 	}
 	let readout = if T::INTEGRAL {
 		format!("{}{suffix}", current as i64)
@@ -3728,6 +4333,68 @@ mod sign_in_widget_tests {
 				}
 				assert_eq!(clicks, (row, !row));
 			}
+		}
+	}
+
+	#[test]
+	fn narrow_sliders_stay_finite_and_keep_positive_track_direction() {
+		for width in [60.0_f32, 82.0_f32] {
+			let ctx = egui::Context::default();
+			apply(&ctx);
+			let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 28.0));
+			let mut value = 50.0_f32;
+			let mut step = |events: Vec<egui::Event>| {
+				ctx.run_ui(
+					egui::RawInput {
+						screen_rect: Some(egui::Rect::from_min_size(
+							egui::Pos2::ZERO,
+							egui::vec2(200.0, 80.0),
+						)),
+						focused: true,
+						events,
+						..Default::default()
+					},
+					|ui| {
+						ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
+							let _ = slider(ui, &mut value, 0.0..=100.0, "%");
+						});
+					},
+				)
+				.drop_without_applying_deltas();
+				value
+			};
+			let readout_width = 64.0_f32.min((width * 0.4).floor()).max(0.0);
+			let left_x = 9.0;
+			let right_x = (width - readout_width - 9.0).max(left_x + 1.0);
+			let mid_x = (left_x + right_x) * 0.5;
+			step(vec![]);
+			let press = |x: f32, pressed: bool| {
+				let pos = egui::pos2(x, 14.0);
+				vec![
+					egui::Event::PointerMoved(pos),
+					egui::Event::PointerButton {
+						pos,
+						button: egui::PointerButton::Primary,
+						pressed,
+						modifiers: egui::Modifiers::NONE,
+					},
+				]
+			};
+			let at_left = step(press(left_x, true));
+			assert!(
+				at_left.is_finite(),
+				"width={width} produced non-finite {at_left}"
+			);
+			assert_eq!(at_left, 0.0, "width={width}");
+			let at_mid = step(vec![egui::Event::PointerMoved(egui::pos2(mid_x, 14.0))]);
+			assert!(
+				at_mid.is_finite() && at_mid > at_left && at_mid < 100.0,
+				"width={width}: drag right must increase monotonically, got {at_mid}"
+			);
+			let at_right = step(vec![egui::Event::PointerMoved(egui::pos2(right_x, 14.0))]);
+			assert!(at_right.is_finite(), "width={width}");
+			assert_eq!(at_right, 100.0, "width={width}");
+			step(press(right_x, false));
 		}
 	}
 }

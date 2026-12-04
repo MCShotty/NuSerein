@@ -65,8 +65,10 @@ impl CaptchaView {
 					.body(Cow::Owned(if valid {html.as_bytes().to_vec()} else {Vec::new()})).expect("static response headers")
 			})
 			.with_url("serein-captcha://verification.invalid/")
+			.with_permission_handler(|_| wry::PermissionResponse::Deny)
 			.with_initialization_script_for_main_only(script, true)
-			.with_navigation_handler(|url| own_origin(&url) || hcaptcha_origin(&url))
+			.with_navigation_handler(|url| own_origin(&url))
+			.with_subframe_navigation_handler(|url| own_origin(&url) || hcaptcha_origin(&url))
 			.with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
 			.with_download_started_handler(|_, _| false)
 			.with_ipc_handler(move |request| {

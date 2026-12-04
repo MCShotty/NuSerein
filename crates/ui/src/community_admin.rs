@@ -1,5 +1,5 @@
 //! Native community setup. Drafts are session-only and remain available after rejected writes.
-use crate::{avatars::Avatars, design, dialog, i18n};
+use crate::{avatars::Avatars, design, dialog, i18n, icons};
 use client_core::{Command, State};
 use model::{
 	Id,
@@ -37,6 +37,10 @@ impl CommunityUi {
 			|| self.draft != self.baseline
 			|| self.artwork_pending
 			|| self.artwork_uri.is_some()
+			|| self.artwork_remove.is_some()
+	}
+	pub fn overlay_open(&self) -> bool {
+		self.artwork_remove.is_some()
 	}
 	pub fn take_artwork_request(&mut self) -> Option<(Option<Id>, bool, u64)> {
 		let (channel, resource) = self.artwork_requested.take()?;
@@ -72,7 +76,7 @@ impl CommunityUi {
 				));
 			}
 			Ok(None) => self.artwork_target = None,
-			Ok(Some(_)) => self.error = Some("The prepared image exceeds the artwork limits."),
+			Ok(Some(_)) => self.error = Some("community-admin-artwork-exceeds-limits"),
 			Err(error) => self.error = Some(error),
 		}
 	}
@@ -97,7 +101,7 @@ impl CommunityUi {
 				dialog::notice(
 					ui,
 					dialog::Level::Warning,
-					"Save or discard the current community changes before switching pages.",
+					"community-admin-unsaved-before-switch",
 				);
 				return;
 			}
@@ -185,23 +189,27 @@ impl CommunityUi {
 		}
 		ui.horizontal_wrapped(|ui| {
 			if ui
-				.add_enabled(
-					available,
-					egui::Button::new(i18n::translate("community-reload")),
-				)
+				.add_enabled_ui(available, |ui| {
+					design::button(ui, "community-reload", design::ButtonKind::Outline)
+				})
+				.inner
 				.clicked()
 			{
 				action = Some(Action::Load(section));
 			}
 			if ui
-				.add_enabled(
-					self.draft.is_some(),
-					egui::Button::new(if self.preview {
-						"Hide member preview"
-					} else {
-						"Preview member experience"
-					}),
-				)
+				.add_enabled_ui(self.draft.is_some(), |ui| {
+					design::button(
+						ui,
+						if self.preview {
+							"community-admin-hide-member-preview"
+						} else {
+							"community-admin-preview-member-experience"
+						},
+						design::ButtonKind::Outline,
+					)
+				})
+				.inner
 				.clicked()
 			{
 				self.preview = !self.preview;
@@ -218,8 +226,8 @@ impl CommunityUi {
 				.inner_margin(12)
 				.corner_radius(8)
 				.show(ui, |ui| {
-					ui.strong("Member experience preview");
-					ui.weak("Preview of your unsaved configuration. No answers are submitted and no roles or channels are changed.");
+					ui.strong(i18n::translate("community-admin-member-preview-title"));
+					ui.weak(i18n::translate("community-admin-member-preview-note"));
 					egui::ScrollArea::vertical()
 						.id_salt("community-member-preview")
 						.max_height(320.0)
@@ -250,15 +258,37 @@ impl CommunityUi {
 			},
 		);
 		self.draft = Some(draft);
-		if let Some((channel, resource)) = self.artwork_remove.take()
-			&& let Some(Data::Guide(guide)) = &self.baseline
-		{
-			action = Some(Action::Artwork {
-				channel,
-				resource,
-				before: artwork_hash(guide, channel, resource),
-				image: model::Patch::Null,
-			});
+		if let Some((channel, resource)) = self.artwork_remove {
+			if let Some(Data::Guide(guide)) = &self.baseline {
+				let mut confirm = dialog::Confirm::new(
+					("confirm-remove-community-artwork", channel, resource),
+					"community-remove-artwork-confirm-title",
+					"community-remove-artwork-confirm-message",
+				)
+				.danger()
+				.confirm_label("community-remove-artwork-confirm-action")
+				.enabled(available && snapshot_current && !state.server_admin.needs_refresh);
+				if let Some(error) = state.server_admin.error {
+					confirm = confirm.note(dialog::Level::Error, error);
+				}
+				match confirm.show(ui.ctx()) {
+					Some(dialog::Choice::Confirmed) => {
+						self.artwork_remove = None;
+						action = Some(Action::Artwork {
+							channel,
+							resource,
+							before: artwork_hash(guide, channel, resource),
+							image: model::Patch::Null,
+						});
+					}
+					Some(dialog::Choice::Cancelled) => {
+						self.artwork_remove = None;
+					}
+					None => {}
+				}
+			} else {
+				self.artwork_remove = None;
+			}
 		}
 		if self.draft != self.baseline {
 			ui.add_space(16.0);
@@ -299,12 +329,19 @@ impl CommunityUi {
 			}
 			ui.horizontal_wrapped(|ui| {
 				if ui
-					.add_enabled(
+					.add_enabled_ui(
 						available
 							&& snapshot_current && self.artwork_uri.is_some()
 							&& !state.server_admin.needs_refresh,
-						egui::Button::new(i18n::translate("community-save-artwork")),
+						|ui| {
+							design::button(
+								ui,
+								"community-save-artwork",
+								design::ButtonKind::Primary,
+							)
+						},
 					)
+					.inner
 					.clicked() && let (Some(Data::Guide(guide)), Some(uri)) =
 					(&self.baseline, &self.artwork_uri)
 				{
@@ -317,10 +354,10 @@ impl CommunityUi {
 					});
 				}
 				if ui
-					.add_enabled(
-						available && !self.artwork_pending,
-						egui::Button::new(i18n::translate("community-discard-artwork")),
-					)
+					.add_enabled_ui(available && !self.artwork_pending, |ui| {
+						design::button(ui, "community-discard-artwork", design::ButtonKind::Danger)
+					})
+					.inner
 					.clicked()
 				{
 					self.artwork_target = None;
@@ -348,9 +385,7 @@ impl CommunityUi {
 			self.submitted = write;
 			self.error = None;
 		} else {
-			self.error = Some(
-				"Check channel access, role hierarchy and the setup requirements before saving.",
-			);
+			self.error = Some("community-admin-check-requirements");
 		}
 	}
 	fn next_id(&mut self, config: &m::Onboarding) -> Id {
@@ -458,24 +493,17 @@ impl CommunityUi {
 						{
 							selected = Some(prompt.id);
 						}
-						if ui
-							.small_button("↑")
-							.on_hover_text(i18n::translate("community-move-up"))
+						if icons::button(ui, icons::Icon::ArrowUp, 24.0, "community-move-up")
 							.clicked() && index > 0
 						{
 							shift = Some((index, index - 1));
 						}
-						if ui
-							.small_button("↓")
-							.on_hover_text(i18n::translate("community-move-down"))
+						if icons::button(ui, icons::Icon::ArrowDown, 24.0, "community-move-down")
 							.clicked()
 						{
 							shift = Some((index, index + 1));
 						}
-						if ui
-							.small_button(i18n::translate("community-remove"))
-							.clicked()
-						{
+						if design::text_action(ui, "community-remove").clicked() {
 							remove = Some(index);
 						}
 					});
@@ -495,10 +523,10 @@ impl CommunityUi {
 			config.prompts.remove(index);
 		}
 		if ui
-			.add_enabled(
-				config.prompts.len() < m::MAX_PROMPTS,
-				egui::Button::new(i18n::translate("community-add-question")),
-			)
+			.add_enabled_ui(config.prompts.len() < m::MAX_PROMPTS, |ui| {
+				design::button(ui, "community-add-question", design::ButtonKind::Outline)
+			})
+			.inner
 			.clicked()
 		{
 			let id = self.next_id(config);
@@ -587,24 +615,17 @@ impl CommunityUi {
 					);
 					role_picker(ui, state, guild, &mut option.roles);
 					ui.horizontal_wrapped(|ui| {
-						if ui
-							.small_button("↑")
-							.on_hover_text(i18n::translate("community-move-up"))
+						if icons::button(ui, icons::Icon::ArrowUp, 24.0, "community-move-up")
 							.clicked() && index > 0
 						{
 							shift = Some((index, index - 1));
 						}
-						if ui
-							.small_button("↓")
-							.on_hover_text(i18n::translate("community-move-down"))
+						if icons::button(ui, icons::Icon::ArrowDown, 24.0, "community-move-down")
 							.clicked()
 						{
 							shift = Some((index, index + 1));
 						}
-						if ui
-							.small_button(i18n::translate("community-remove-answer"))
-							.clicked()
-						{
+						if design::text_action(ui, "community-remove-answer").clicked() {
 							remove = Some(index);
 						}
 					});
@@ -620,10 +641,10 @@ impl CommunityUi {
 			prompt.options.remove(index);
 		}
 		if ui
-			.add_enabled(
-				prompt.options.len() < m::MAX_OPTIONS,
-				egui::Button::new(i18n::translate("community-add-answer")),
-			)
+			.add_enabled_ui(prompt.options.len() < m::MAX_OPTIONS, |ui| {
+				design::button(ui, "community-add-answer", design::ButtonKind::Outline)
+			})
+			.inner
 			.clicked()
 		{
 			self.sequence = self.sequence.wrapping_add(1).max(1);
@@ -705,24 +726,17 @@ impl CommunityUi {
 						ui.label(&field.label);
 					}
 					ui.horizontal_wrapped(|ui| {
-						if ui
-							.small_button("↑")
-							.on_hover_text(i18n::translate("community-move-up"))
+						if icons::button(ui, icons::Icon::ArrowUp, 24.0, "community-move-up")
 							.clicked() && index > 0
 						{
 							shift = Some((index, index - 1));
 						}
-						if ui
-							.small_button("↓")
-							.on_hover_text(i18n::translate("community-move-down"))
+						if icons::button(ui, icons::Icon::ArrowDown, 24.0, "community-move-down")
 							.clicked()
 						{
 							shift = Some((index, index + 1));
 						}
-						if ui
-							.small_button(i18n::translate("community-remove"))
-							.clicked()
-						{
+						if design::text_action(ui, "community-remove").clicked() {
 							remove = Some(index);
 						}
 					});
@@ -745,11 +759,12 @@ impl CommunityUi {
 				("MULTIPLE_CHOICE", "community-add-multiple-choice"),
 			] {
 				if ui
-					.add_enabled(
+					.add_enabled_ui(
 						config.fields.len() < m::MAX_FIELDS
 							&& (kind == "TERMS" || config.manual_approval),
-						egui::Button::new(i18n::translate(label)),
+						|ui| design::button(ui, label, design::ButtonKind::Outline),
 					)
+					.inner
 					.clicked()
 				{
 					config.fields.push(m::Field {
@@ -815,7 +830,9 @@ impl CommunityUi {
 			for author in config.authors.clone() {
 				ui.push_id(author, |ui| {
 					let name = author_name(state, author);
-					if ui.button(format!("{name} ×")).clicked() {
+					if design::button(ui, &format!("{name} ×"), design::ButtonKind::Outline)
+						.clicked()
+					{
 						config.authors.retain(|id| *id != author);
 					}
 				});
@@ -824,7 +841,7 @@ impl CommunityUi {
 		if let Some(own) = &state.user
 			&& !config.authors.contains(&own.id)
 			&& config.authors.len() < 10
-			&& ui.button(i18n::translate("community-add-me")).clicked()
+			&& design::button(ui, "community-add-me", design::ButtonKind::Outline).clicked()
 		{
 			config.authors.push(own.id);
 		}
@@ -834,7 +851,7 @@ impl CommunityUi {
 					.char_limit(100)
 					.hint_text(i18n::translate("community-find-author")),
 			);
-			if ui.button(i18n::translate("community-search")).clicked()
+			if design::button(ui, "community-search", design::ButtonKind::Outline).clicked()
 				&& let Some(command) = state.request_server_admin(
 					guild,
 					server_admin::Action::LoadMembers(model::server_admin::Query {
@@ -850,12 +867,12 @@ impl CommunityUi {
 				if state.community_author_allowed(guild, member.user.id)
 					&& !config.authors.contains(&member.user.id)
 					&& config.authors.len() < 10
-					&& ui
-						.button(format!(
-							"+ {}",
-							member.nick.as_deref().unwrap_or(&member.user.name)
-						))
-						.clicked()
+					&& design::button(
+						ui,
+						&format!("+ {}", member.nick.as_deref().unwrap_or(&member.user.name)),
+						design::ButtonKind::Outline,
+					)
+					.clicked()
 				{
 					config.authors.push(member.user.id);
 				}
@@ -887,10 +904,16 @@ impl CommunityUi {
 			if let Some(hash) = &config.header {
 				avatars.show_guide_header(ui, guild, hash, state.demo);
 			}
-			ui.strong(config.message.replace(
-				"[@username]",
-				state.user.as_ref().map_or("member", |u| &u.name),
-			));
+			let fallback = i18n::translate("community-admin-member-fallback");
+			ui.strong(
+				config.message.replace(
+					"[@username]",
+					state
+						.user
+						.as_ref()
+						.map_or(fallback.as_str(), |u| u.name.as_str()),
+				),
+			);
 			for row in &config.actions {
 				ui.horizontal(|ui| {
 					guide_icon(ui, avatars, row, false, state.demo);
@@ -913,18 +936,16 @@ impl CommunityUi {
 		present: bool,
 	) {
 		ui.horizontal_wrapped(|ui| {
-			if ui
-				.button(i18n::translate("community-choose-artwork"))
-				.clicked()
+			if design::button(ui, "community-choose-artwork", design::ButtonKind::Outline).clicked()
 			{
 				self.artwork_pending = true;
 				self.artwork_requested = Some((channel, resource));
 			}
 			if ui
-				.add_enabled(
-					present,
-					egui::Button::new(i18n::translate("community-remove-artwork")),
-				)
+				.add_enabled_ui(present, |ui| {
+					design::button(ui, "community-remove-artwork", design::ButtonKind::Danger)
+				})
+				.inner
 				.clicked()
 			{
 				self.artwork_remove = Some((channel, resource));
@@ -989,19 +1010,18 @@ fn string_rows(ui: &mut egui::Ui, rows: &mut Vec<String>, max: usize, chars: usi
 					egui::TextEdit::multiline(row)
 						.desired_rows(2)
 						.char_limit(chars)
-						.desired_width((ui.available_width() - 94.0).max(90.0)),
+						.desired_width((ui.available_width() - 98.0).max(90.0)),
 				);
-				if ui.small_button("↑").clicked() && index > 0 {
+				if icons::button(ui, icons::Icon::ArrowUp, 24.0, "community-move-up").clicked()
+					&& index > 0
+				{
 					shift = Some((index, index - 1));
 				}
-				if ui.small_button("↓").clicked() {
+				if icons::button(ui, icons::Icon::ArrowDown, 24.0, "community-move-down").clicked()
+				{
 					shift = Some((index, index + 1));
 				}
-				if ui
-					.small_button("×")
-					.on_hover_text(i18n::translate("community-remove"))
-					.clicked()
-				{
+				if icons::button(ui, icons::Icon::Close, 24.0, "community-remove").clicked() {
 					remove = Some(index);
 				}
 			});
@@ -1016,7 +1036,10 @@ fn string_rows(ui: &mut egui::Ui, rows: &mut Vec<String>, max: usize, chars: usi
 		rows.remove(index);
 	}
 	if ui
-		.add_enabled(rows.len() < max, egui::Button::new(i18n::translate(add)))
+		.add_enabled_ui(rows.len() < max, |ui| {
+			design::button(ui, add, design::ButtonKind::Outline)
+		})
+		.inner
 		.clicked()
 	{
 		rows.push(String::new());
@@ -1073,12 +1096,15 @@ fn channel_picker(
 				}
 				for id in chosen.clone() {
 					if state.channel(id).is_none()
-						&& ui
-							.button(format!(
+						&& design::button(
+							ui,
+							&format!(
 								"{} {id} ×",
 								i18n::translate("community-unavailable-channel")
-							))
-							.clicked()
+							),
+							design::ButtonKind::Outline,
+						)
+						.clicked()
 					{
 						chosen.retain(|v| *v != id);
 					}
@@ -1121,12 +1147,15 @@ fn role_picker(ui: &mut egui::Ui, state: &State, guild: Id, chosen: &mut Vec<Id>
 					}
 					for id in chosen.clone() {
 						if !snapshot.roles.iter().any(|r| r.id == id)
-							&& ui
-								.button(format!(
+							&& design::button(
+								ui,
+								&format!(
 									"{} {id} ×",
 									i18n::translate("community-unavailable-role")
-								))
-								.clicked()
+								),
+								design::ButtonKind::Outline,
+							)
+							.clicked()
 						{
 							chosen.retain(|v| *v != id);
 						}
@@ -1169,10 +1198,7 @@ fn emoji_picker(ui: &mut egui::Ui, state: &State, guild: Id, emoji: &mut m::Emoj
 					}
 				}
 			});
-		if ui
-			.small_button(i18n::translate("community-clear"))
-			.clicked()
-		{
+		if design::text_action(ui, "community-clear").clicked() {
 			*emoji = m::Emoji::default();
 		}
 	});
@@ -1247,24 +1273,17 @@ fn guide_channels(
 				}
 				emoji_picker(ui, state, guild, &mut row.emoji);
 				ui.horizontal_wrapped(|ui| {
-					if ui
-						.small_button("↑")
-						.on_hover_text(i18n::translate("community-move-up"))
-						.clicked() && index > 0
+					if icons::button(ui, icons::Icon::ArrowUp, 24.0, "community-move-up").clicked()
+						&& index > 0
 					{
 						shift = Some((index, index - 1));
 					}
-					if ui
-						.small_button("↓")
-						.on_hover_text(i18n::translate("community-move-down"))
+					if icons::button(ui, icons::Icon::ArrowDown, 24.0, "community-move-down")
 						.clicked()
 					{
 						shift = Some((index, index + 1));
 					}
-					if ui
-						.small_button(i18n::translate("community-remove"))
-						.clicked()
-					{
+					if design::text_action(ui, "community-remove").clicked() {
 						remove = Some(index);
 					}
 				});
@@ -1285,14 +1304,18 @@ fn guide_channels(
 		m::MAX_RESOURCES
 	};
 	if ui
-		.add_enabled(
-			rows.len() < max,
-			egui::Button::new(i18n::translate(if actions {
-				"community-add-action"
-			} else {
-				"community-add-resource"
-			})),
-		)
+		.add_enabled_ui(rows.len() < max, |ui| {
+			design::button(
+				ui,
+				if actions {
+					"community-add-action"
+				} else {
+					"community-add-resource"
+				},
+				design::ButtonKind::Outline,
+			)
+		})
+		.inner
 		.clicked()
 	{
 		rows.push(m::GuideChannel::default());
@@ -1301,18 +1324,19 @@ fn guide_channels(
 fn member_preview(ui: &mut egui::Ui, state: &State, data: &Data) {
 	match data {
 		Data::Onboarding(config) => {
-			ui.heading("Channels & Roles");
+			ui.heading(i18n::translate("community-channels-roles"));
+			let unavailable_role = i18n::translate("community-unavailable-role");
 			for prompt in &config.prompts {
 				ui.strong(format!(
 					"{}{}",
 					prompt.title,
 					if prompt.required { " *" } else { "" }
 				));
-				ui.weak(if prompt.single_select {
-					"Choose one answer"
+				ui.weak(i18n::translate(if prompt.single_select {
+					"community-admin-choose-one-answer"
 				} else {
-					"Choose any answers"
-				});
+					"community-admin-choose-any-answers"
+				}));
 				for option in &prompt.options {
 					egui::Frame::new()
 						.fill(design::palette(ui).raised)
@@ -1330,7 +1354,9 @@ fn member_preview(ui: &mut egui::Ui, state: &State, data: &Data) {
 									state
 										.channel(*id)
 										.map(|c| format!("#{}", c.name))
-										.unwrap_or_else(|| "Unavailable channel".into())
+										.unwrap_or_else(|| {
+											i18n::translate("community-unavailable-channel")
+										})
 								})
 								.collect();
 							if !channels.is_empty() {
@@ -1346,7 +1372,7 @@ fn member_preview(ui: &mut egui::Ui, state: &State, data: &Data) {
 										.as_ref()
 										.and_then(|s| s.roles.iter().find(|r| r.id == *id))
 										.map(|r| r.name.as_str())
-										.unwrap_or("Unavailable role")
+										.unwrap_or(unavailable_role.as_str())
 								})
 								.collect();
 							if !roles.is_empty() {
@@ -1357,7 +1383,7 @@ fn member_preview(ui: &mut egui::Ui, state: &State, data: &Data) {
 				ui.add_space(12.0);
 			}
 			ui.separator();
-			ui.strong("Default channels");
+			ui.strong(i18n::translate("community-default-channels"));
 			for id in &config.default_channels {
 				if let Some(channel) = state.channel(*id) {
 					ui.label(format!("#{}", channel.name));
@@ -1365,7 +1391,7 @@ fn member_preview(ui: &mut egui::Ui, state: &State, data: &Data) {
 			}
 		}
 		Data::Screening(config) => {
-			ui.heading("Before you can participate");
+			ui.heading(i18n::translate("community-admin-before-participate"));
 			if let Some(description) = &config.description {
 				ui.label(description);
 			}
@@ -1381,7 +1407,10 @@ fn member_preview(ui: &mut egui::Ui, state: &State, data: &Data) {
 					let mut checked = false;
 					ui.add_enabled(
 						false,
-						egui::Checkbox::new(&mut checked, "I have read and agree to the rules"),
+						egui::Checkbox::new(
+							&mut checked,
+							i18n::translate("community-agree-preview"),
+						),
 					);
 				} else if field.kind == "MULTIPLE_CHOICE" {
 					for choice in &field.choices {
@@ -1391,20 +1420,22 @@ fn member_preview(ui: &mut egui::Ui, state: &State, data: &Data) {
 					let mut placeholder = field
 						.placeholder
 						.clone()
-						.unwrap_or_else(|| "Your answer".into());
+						.unwrap_or_else(|| i18n::translate("community-admin-your-answer"));
 					ui.add_enabled(false, egui::TextEdit::singleline(&mut placeholder));
 				}
 				ui.add_space(12.0);
 			}
 			if config.manual_approval {
-				ui.weak("Submitted applications require moderator review.");
+				ui.weak(i18n::translate(
+					"community-admin-applications-require-review",
+				));
 			}
 		}
 		Data::Guide(config) => {
-			ui.heading("Server Guide");
+			ui.heading(i18n::translate("community-guide"));
 			ui.label(&config.message);
 			ui.separator();
-			ui.strong("Get started");
+			ui.strong(i18n::translate("community-admin-get-started"));
 			for row in &config.actions {
 				ui.strong(&row.title);
 				ui.label(&row.description);
@@ -1413,7 +1444,7 @@ fn member_preview(ui: &mut egui::Ui, state: &State, data: &Data) {
 				}
 			}
 			ui.separator();
-			ui.strong("Resources");
+			ui.strong(i18n::translate("community-admin-resources"));
 			for row in &config.resources {
 				ui.strong(&row.title);
 				ui.label(&row.description);
@@ -1692,5 +1723,116 @@ mod tests {
 		render(&mut editor, &mut state, guild);
 		assert_eq!(editor.draft, Some(after));
 		assert!(editor.has_changes());
+	}
+
+	#[test]
+	fn guide_artwork_removal_requires_confirmation_and_cancels_cleanly() {
+		let (mut state, guild) = fixture();
+		state.server_admin.community = Some(m::Snapshot {
+			guild,
+			roles: vec![],
+			data: Data::Guide(m::Guide {
+				header_available: true,
+				header: Some("0123456789abcdef0123456789abcdef".into()),
+				message: "Welcome [@username]".into(),
+				..Default::default()
+			}),
+		});
+		let ctx = egui::Context::default();
+		design::apply(&ctx);
+		let mut editor = CommunityUi::default();
+		let step = |editor: &mut CommunityUi, state: &mut State, events| {
+			let mut commands = Vec::new();
+			let mut labels = Vec::new();
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(1024.0, 900.0),
+					)),
+					focused: true,
+					events,
+					..Default::default()
+				},
+				|ui| {
+					editor.show(
+						ui,
+						state,
+						guild,
+						(Section::Guide, false),
+						&mut Avatars::default(),
+						&mut commands,
+					);
+				},
+			);
+			for shape in &output.shapes {
+				crate::test_ui::visual_text(&shape.shape, &mut labels);
+			}
+			output.drop_without_applying_deltas();
+			(commands, labels)
+		};
+		let click = |labels: &[(String, egui::Rect)], label: &str| {
+			let pos = labels
+				.iter()
+				.rfind(|(text, _)| text == label)
+				.unwrap_or_else(|| panic!("missing {label}: {labels:?}"))
+				.1
+				.center();
+			[true, false].map(|pressed| {
+				vec![
+					egui::Event::PointerMoved(pos),
+					egui::Event::PointerButton {
+						pos,
+						button: egui::PointerButton::Primary,
+						pressed,
+						modifiers: egui::Modifiers::NONE,
+					},
+				]
+			})
+		};
+
+		let (_, labels) = step(&mut editor, &mut state, vec![]);
+		for events in click(&labels, "Remove image") {
+			let (commands, _) = step(&mut editor, &mut state, events);
+			assert!(
+				commands.is_empty(),
+				"clicking Remove image only opens confirmation"
+			);
+		}
+		assert!(editor.overlay_open());
+		let _ = step(&mut editor, &mut state, vec![]);
+		let (_, labels) = step(&mut editor, &mut state, vec![]);
+		for events in click(&labels, "Cancel") {
+			let (commands, _) = step(&mut editor, &mut state, events);
+			assert!(commands.is_empty());
+		}
+		assert!(!editor.overlay_open());
+
+		let (_, labels) = step(&mut editor, &mut state, vec![]);
+		for events in click(&labels, "Remove image") {
+			let (commands, _) = step(&mut editor, &mut state, events);
+			assert!(commands.is_empty());
+		}
+		let _ = step(&mut editor, &mut state, vec![]);
+		let (_, labels) = step(&mut editor, &mut state, vec![]);
+		let mut dispatched = Vec::new();
+		for events in click(&labels, "Delete image") {
+			let (commands, _) = step(&mut editor, &mut state, events);
+			dispatched.extend(commands);
+		}
+		assert_eq!(dispatched.len(), 1);
+		assert!(matches!(
+			&dispatched[0],
+			Command::ServerAdmin { action, .. }
+				if matches!(
+					&**action,
+					server_admin::Action::Community(Action::Artwork {
+						channel: None,
+						resource: false,
+						image: model::Patch::Null,
+						..
+					})
+				)
+		));
 	}
 }

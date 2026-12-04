@@ -259,7 +259,11 @@ impl OpenMlsCrypto for RustCrypto {
                     .rng
                     .write()
                     .map_err(|_| CryptoError::InsufficientRandomness)?;
-                let sk = ed25519_dalek::SigningKey::generate(&mut *rng);
+                let mut secret = [0u8; ed25519_dalek::SECRET_KEY_LENGTH];
+                rng.try_fill_bytes(&mut secret)
+                    .map_err(|_| CryptoError::InsufficientRandomness)?;
+                let sk = ed25519_dalek::SigningKey::from_bytes(&secret);
+                secret.fill(0);
                 let pk = sk.verifying_key().to_bytes().into();
                 Ok((sk.to_bytes().into(), pk))
             }

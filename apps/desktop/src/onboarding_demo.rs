@@ -5,20 +5,8 @@ use client_core::{
 };
 use model::{
 	Id,
-	onboarding::{
-		Features, Field, FieldKind, Form, GuildGate, MemberGate, Onboarding, Outcome, Prompt,
-		PromptOption, Verification,
-	},
+	onboarding::{Features, Field, FieldKind, Form, GuildGate, MemberGate, Outcome, Verification},
 };
-
-fn option(id: u64, emoji: &str, title: &str, description: &str) -> PromptOption {
-	PromptOption {
-		id: Id(id),
-		title: title.into(),
-		description: Some(description.into()),
-		emoji: Some(emoji.into()),
-	}
-}
 
 fn form() -> Form {
 	Form {
@@ -40,42 +28,35 @@ fn form() -> Form {
 				required: true,
 			}],
 		}),
-		onboarding: Some(Onboarding {
-			prompts: vec![
-				Prompt {
-					id: Id(9001),
-					title: "What brings you here?".into(),
-					single_select: false,
-					required: true,
-					options: vec![
-						option(9101, "🎨", "Design", "Mockups, icons and themes"),
-						option(9102, "🦀", "Rust", "Native code and performance"),
-						option(9103, "🎧", "Hanging out", "Voice chat and music"),
-					],
-				},
-				Prompt {
-					id: Id(9002),
-					title: "Pick a notification style".into(),
-					single_select: true,
-					required: false,
-					options: vec![
-						option(9201, "🔔", "Everything", "Get pinged for announcements"),
-						option(9202, "🌙", "Quiet", "Only direct mentions"),
-					],
-				},
-			],
-			responses: Vec::new(),
-		}),
+		// The same synthetic questions back the join prompt and Channels & Roles → Customize.
+		onboarding: test_support::onboarding_form().onboarding,
 	}
 }
 
 pub fn execute(guild: Id, request: u64, action: Action) -> Event {
 	Event::Onboarding(match action {
-		Action::Load { .. } => OnboardingEvent::Loaded {
-			guild,
-			request,
-			result: Ok(Box::new(form())),
-		},
+		Action::Load {
+			verification,
+			onboarding,
+		} => {
+			let mut form = form();
+			if verification {
+				// A member still behind the rules is a fresh join with nothing answered yet.
+				if let Some(questions) = form.onboarding.as_mut() {
+					questions.responses.clear();
+				}
+			} else {
+				form.verification = None;
+			}
+			if !onboarding {
+				form.onboarding = None;
+			}
+			OnboardingEvent::Loaded {
+				guild,
+				request,
+				result: Ok(Box::new(form)),
+			}
+		}
 		Action::Submit { .. } => OnboardingEvent::Submitted {
 			guild,
 			request,

@@ -706,7 +706,7 @@ them.
 
 | Optional field | Type and allowed values | Meaning |
 | --- | --- | --- |
-| `zoom_percent` | Integer, 50 through 150 inclusive. | App zoom percentage. |
+| `zoom_percent` | Integer, 50 through 200 inclusive. | App zoom percentage. |
 | `sidebar_width` | Integer, 190 through 360 inclusive. | Channel/conversation sidebar width in logical pixels, before display scaling. |
 | `show_members` | Boolean. | Keep the People/member list open in wide windows. |
 | `animate_gifs` | Boolean. | Allow visible chat GIFs to animate automatically. |
@@ -1061,12 +1061,12 @@ Omitting `api_proxy` leaves the current routing unchanged. Use the SDK's
 `ApiProxyConfig::validate()` before returning user input. The host independently
 validates output and consent.
 
-Only the Discord REST API is affected. Gateway, CDN, media and calls keep their
+Discord REST requests (including attachment uploads and RPC metadata fetches) and Gateway WebSockets (`CONNECT` tunnel) use the configured route; active Gateway sessions reconnect when the route changes and pause while proxy credentials are loading. CDN, media and calls keep their
 existing transports. Custom HTTP/HTTPS origins are capped at 2048 bytes and cannot
 contain credentials, a non-root path, a query or a fragment. HTTP Basic proxy authentication is configured separately in Serein's host-managed
 masked form and OS credential store; it never enters Wasm input or plugin storage.
 SOCKS and PAC are unsupported. Saved invalid configuration should trap during
-activation rather than silently return Direct; the host then blocks initial API
+activation rather than silently return Direct; the host then blocks initial API and Gateway
 routing and preserves an already configured route during reload.
 
 ## Panels and storage

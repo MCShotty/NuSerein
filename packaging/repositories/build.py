@@ -146,28 +146,42 @@ def build(args):
 
 
 
-def generate_index(destination: Path):
-    html = """<!DOCTYPE html>
+def validate_https_url(raw: str, flag: str) -> str:
+    url = urlsplit(raw)
+    if (url.scheme != "https" or not url.hostname or url.username or url.password
+            or url.query or url.fragment or any(c.isspace() or c in '<>"\'' for c in raw)):
+        raise ValueError(f"{flag} must be an HTTPS URL without credentials/query/fragment")
+    return raw.rstrip("/")
+
+
+def generate_index(
+    destination: Path,
+    base_url: str = "https://mcshotty.github.io/NuSerein",
+    repo_url: str = "https://github.com/MCShotty/NuSerein",
+):
+    base_url = validate_https_url(base_url, "--base-url")
+    repo_url = validate_https_url(repo_url, "--repo-url")
+    html = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
   <title>Serein Linux Repositories</title>
-  <meta http-equiv="refresh" content="0; url=https://github.com/ViceVerse-cz/Serein">
+  <meta http-equiv="refresh" content="0; url={repo_url}">
   <style>
-    body { font-family: system-ui, -apple-system, sans-serif; background: #111214; color: #dbdee1; display: flex; align-items: center; justify-content: center; height: 100vh; margin: 0; }
-    .card { background: #2b2d31; padding: 2rem; border-radius: 8px; text-align: center; max-width: 480px; box-shadow: 0 8px 24px rgba(0,0,0,0.4); }
-    h1 { margin-top: 0; color: #fff; }
-    a { color: #5865f2; text-decoration: none; font-weight: bold; }
-    a:hover { text-decoration: underline; }
-    code { background: #1e1f22; padding: 0.2rem 0.4rem; border-radius: 4px; font-size: 0.9em; }
+    body {{ font-family: system-ui, -apple-system, sans-serif; background: #111214; color: #dbdee1; display: flex; align-items: center; justify-content: center; height: 100vh; margin: 0; }}
+    .card {{ background: #2b2d31; padding: 2rem; border-radius: 8px; text-align: center; max-width: 480px; box-shadow: 0 8px 24px rgba(0,0,0,0.4); }}
+    h1 {{ margin-top: 0; color: #fff; }}
+    a {{ color: #5865f2; text-decoration: none; font-weight: bold; }}
+    a:hover {{ text-decoration: underline; }}
+    code {{ background: #1e1f22; padding: 0.2rem 0.4rem; border-radius: 4px; font-size: 0.9em; }}
   </style>
 </head>
 <body>
   <div class="card">
     <h1>Serein Linux Repositories</h1>
     <p>Signed native packages and Flatpak repository for Serein.</p>
-    <p>Run <code>curl -fsSL https://viceverse-cz.github.io/Serein/setup.sh | sh</code> to install.</p>
-    <p><a href="https://github.com/ViceVerse-cz/Serein">View project on GitHub &rarr;</a></p>
+    <p>Run <code>curl -fsSL {base_url}/setup.sh | sh</code> to install.</p>
+    <p><a href="{repo_url}">View project on GitHub &rarr;</a></p>
   </div>
 </body>
 </html>
@@ -179,6 +193,8 @@ def generate_index(destination: Path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--generate-index", type=Path, help="Generate landing index.html into directory")
+    parser.add_argument("--repo-url", default="https://github.com/MCShotty/NuSerein",
+                        help="GitHub repository HTTPS URL for index.html")
     parser.add_argument("--input", type=Path)
     parser.add_argument("--release-assets", action="store_true",
                         help="Select distribution/architecture from a mixed release download directory")
@@ -191,7 +207,11 @@ def main():
     parser.add_argument("--base-url")
     args = parser.parse_args()
     if args.generate_index:
-        generate_index(args.generate_index)
+        generate_index(
+            args.generate_index,
+            base_url=args.base_url or "https://mcshotty.github.io/NuSerein",
+            repo_url=args.repo_url,
+        )
         return
     if not (args.input and args.output and args.channel and args.distribution and args.format and args.architecture and args.key and args.base_url):
         parser.error("missing required repository build arguments")

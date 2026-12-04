@@ -293,6 +293,10 @@ pub struct State {
 	pub newer_cursor: Option<Id>,
 	pub newer_may_have_more: bool,
 	pub history_pending: bool,
+	/// True while the visible window comes from an unvalidated cache/resident preview or a
+	/// page-replacing fetch, blocking local reply-jump promotion until an authoritative page lands.
+	#[doc(hidden)]
+	pub timeline_unvalidated_load: bool,
 	/// Only a classified outcome of the active history request, never a response body.
 	#[doc(hidden)]
 	pub history_failure: Option<(Id, u64, auth::Failure)>,
@@ -316,6 +320,7 @@ pub struct MemberChunks {
 	viewport: usize,
 	anchor: Option<usize>,
 	chunks: BTreeMap<usize, Vec<Option<MemberSlot>>>,
+	full_roster_load: Option<member_list::FullRosterLoad>,
 }
 
 impl MemberChunks {
@@ -539,6 +544,7 @@ impl Default for State {
 			newer_cursor: None,
 			newer_may_have_more: false,
 			history_pending: false,
+			timeline_unvalidated_load: false,
 			history_failure: None,
 			older_exhausted: false,
 			gateway_connected: false,
@@ -1889,6 +1895,12 @@ mod tests {
 		apply(
 			&mut state,
 			Event::GuildChanged(GuildPatch {
+				banner: model::Patch::Absent,
+				boost_count: model::Patch::Absent,
+				boost_tier: model::Patch::Absent,
+				boost_progress_visible: model::Patch::Absent,
+				boost_tier_override: model::Patch::Absent,
+				boost_game_servers: model::Patch::Absent,
 				default_message_notifications: model::Patch::Absent,
 				id: Id(2),
 				name: Patch::Value("Renamed".into()),
@@ -1900,6 +1912,12 @@ mod tests {
 		apply(
 			&mut state,
 			Event::GuildChanged(GuildPatch {
+				banner: model::Patch::Absent,
+				boost_count: model::Patch::Absent,
+				boost_tier: model::Patch::Absent,
+				boost_progress_visible: model::Patch::Absent,
+				boost_tier_override: model::Patch::Absent,
+				boost_game_servers: model::Patch::Absent,
 				default_message_notifications: model::Patch::Absent,
 				id: Id(2),
 				name: Patch::Absent,
@@ -1911,6 +1929,12 @@ mod tests {
 		apply(
 			&mut state,
 			Event::GuildChanged(GuildPatch {
+				banner: model::Patch::Absent,
+				boost_count: model::Patch::Absent,
+				boost_tier: model::Patch::Absent,
+				boost_progress_visible: model::Patch::Absent,
+				boost_tier_override: model::Patch::Absent,
+				boost_game_servers: model::Patch::Absent,
 				default_message_notifications: model::Patch::Absent,
 				id: Id(2),
 				name: Patch::Absent,
@@ -1921,6 +1945,12 @@ mod tests {
 		apply(
 			&mut state,
 			Event::GuildChanged(GuildPatch {
+				banner: model::Patch::Absent,
+				boost_count: model::Patch::Absent,
+				boost_tier: model::Patch::Absent,
+				boost_progress_visible: model::Patch::Absent,
+				boost_tier_override: model::Patch::Absent,
+				boost_game_servers: model::Patch::Absent,
 				default_message_notifications: model::Patch::Absent,
 				id: Id(2),
 				name: Patch::Value("x".repeat(1024)),
@@ -1932,6 +1962,12 @@ mod tests {
 		apply(
 			&mut state,
 			Event::GuildChanged(GuildPatch {
+				banner: model::Patch::Absent,
+				boost_count: model::Patch::Absent,
+				boost_tier: model::Patch::Absent,
+				boost_progress_visible: model::Patch::Absent,
+				boost_tier_override: model::Patch::Absent,
+				boost_game_servers: model::Patch::Absent,
 				default_message_notifications: model::Patch::Absent,
 				id: Id(3),
 				name: Patch::Value("Unknown".into()),
@@ -1942,6 +1978,12 @@ mod tests {
 		state.apply(Envelope {
 			generation: state.generation + 1,
 			event: Event::GuildChanged(GuildPatch {
+				banner: model::Patch::Absent,
+				boost_count: model::Patch::Absent,
+				boost_tier: model::Patch::Absent,
+				boost_progress_visible: model::Patch::Absent,
+				boost_tier_override: model::Patch::Absent,
+				boost_game_servers: model::Patch::Absent,
 				default_message_notifications: model::Patch::Absent,
 				id: Id(2),
 				name: Patch::Value("Late event".into()),
@@ -2382,6 +2424,7 @@ mod tests {
 			})
 			.unwrap();
 		let kept = MemberList {
+			server_member_count: None,
 			missing_identity: vec![],
 			guild: Some(Id(10)),
 			channel: Id(1),
@@ -2405,6 +2448,7 @@ mod tests {
 		state.members = Some(kept.clone());
 		state.member_chunks.merge(&kept);
 		let holes = MemberList {
+			server_member_count: None,
 			missing_identity: vec![],
 			start: 100,
 			slots: vec![None; 100],
@@ -2431,6 +2475,7 @@ mod tests {
 		apply(
 			&mut state,
 			Event::Members(MemberList {
+				server_member_count: None,
 				missing_identity: vec![],
 				start: 100,
 				slots: later_slots,
@@ -2447,6 +2492,7 @@ mod tests {
 		apply(
 			&mut state,
 			Event::Members(MemberList {
+				server_member_count: None,
 				missing_identity: vec![],
 				start: 0,
 				slots: vec![None; 100],

@@ -319,7 +319,7 @@ impl LocalStore {
 						row.get_ref(11)?,
 					) {
 						(
-							ValueRef::Integer(zoom @ 50..=150),
+							ValueRef::Integer(zoom @ 50..=200),
 							ValueRef::Integer(width @ 190..=360),
 							ValueRef::Integer(members @ 0..=1),
 							ValueRef::Integer(animate_gifs @ 0..=1),

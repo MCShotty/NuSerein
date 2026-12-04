@@ -19,8 +19,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
       - run: choco install nsis --no-progress -y
       - run: python packaging/windows/test_installer.py
   replay-comparison:
@@ -38,10 +38,10 @@ jobs:
       SEREIN_REPLAY_NIGHTLY: ${{ github.repository == 'MCShotty/Serein' && github.event.pull_request.head.ref == 'refactor/codebase-simplification' && 'v1.0.0-nightly.20261023.62' || github.repository == 'MCShotty/Serein' && (github.event.pull_request.head.ref == 'feat/conversation-qol' || github.event.pull_request.head.ref == 'feat/server-controls-and-moderation') && 'v1.0.0-nightly.20261022.61' || '' }}
       SEREIN_REPLAY_BASE: ${{ github.repository == 'MCShotty/Serein' && github.event.pull_request.head.ref == 'refactor/codebase-simplification' && '6d71c738d6e4d48bb91599658e0f1048b74656be' || github.event.pull_request.base.sha || (github.ref == 'refs/heads/integration/desktop-parity-20261017' && 'f9e39f792b2fe0af02f2c1e791e1516147084824') || github.event.before }}
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
       - name: Compare upstream nightly and previous fork (offline workload)
         env:
           GH_TOKEN: ${{ github.token }}
@@ -52,7 +52,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/compare-replay.py --fork-base "$SEREIN_REPLAY_BASE" --checkpoint "$SEREIN_REPLAY_CHECKPOINT" --nightly-tag "$SEREIN_REPLAY_NIGHTLY" --output target/parity-replay.json
         if: runner.os != 'Windows'
-      - uses: actions/upload-artifact@v7.0.1
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: parity-replay-${{ runner.os }}-${{ runner.arch }}
           path: target/parity-replay.json
@@ -71,7 +71,7 @@ jobs:
       # Node runs these dependency-free CommonJS fixtures without an archive install.
       FIXTURE_JS: ${{ matrix.os == 'windows-11-arm' && 'node' || 'bun' }}
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Steps in one parallel group must not share a Cargo target directory.
       - parallel:
           - name: Mac signing regression (offline)
@@ -86,11 +86,11 @@ jobs:
           - name: Windows installer build tools
             if: runner.os == 'Windows'
             run: choco install nsis --no-progress -y
-          - uses: dtolnay/rust-toolchain@1.98.1
+          - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
             with:
               components: rustfmt, clippy
       # Parallel actions both open the runner event file; Windows can fail on the shared lock.
-      - uses: oven-sh/setup-bun@v2.2.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         if: env.FIXTURE_JS == 'bun'
         with:
           bun-version: 1.4.2
@@ -100,11 +100,11 @@ jobs:
           # h264parse belongs to Bad; the software decoder belongs to libav.
           gst-inspect-1.0 --exists h264parse
           gst-inspect-1.0 --exists avdec_h264
-      - uses: ilammy/msvc-dev-cmd@v1.13.0
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
         if: runner.os == 'Windows'
         with:
           arch: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
-      - uses: msys2/setup-msys2@v2
+      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
         if: runner.os == 'Windows'
         with:
           msystem: MSYS
@@ -124,7 +124,7 @@ jobs:
         run: python -m pip install meson==1.9.2 ninja==1.13.0
       # Cache restoration cleans target paths, including a freshly built FFmpeg
       # prefix. Restore Cargo artifacts before generating the native libraries.
-      - uses: Swatinem/rust-cache@v2.9.2
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -148,7 +148,7 @@ jobs:
         run: python scripts/build-ffmpeg.py --prefix "$FFMPEG_DIR" --work-dir "$FFMPEG_WORK" --cache-dir "$FFMPEG_CACHE"
       - name: Preserve FFmpeg configure diagnostics
         if: failure() && (steps.ffmpeg_unix.outcome == 'failure' || steps.ffmpeg_msvc.outcome == 'failure')
-        uses: actions/upload-artifact@v7.0.1
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: ffmpeg-configure-${{ runner.os }}-${{ runner.arch }}
           path: ${{ runner.temp }}/serein-ffmpeg/build/**/ffbuild/config.log
@@ -198,7 +198,7 @@ jobs:
           xvfb-run -a python3 scripts/capture-design-gallery.py target/debug/examples/profile_preview "$RUNNER_TEMP/signal-desk-gallery"
       - name: Preserve synthetic native frames and capture manifest
         if: ${{ !cancelled() && runner.os == 'Linux' && github.event_name == 'pull_request' && startsWith(github.head_ref, 'design/') }}
-        uses: actions/upload-artifact@v7.0.1
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: offline-native-design-gallery
           path: ${{ runner.temp }}/signal-desk-gallery/
@@ -377,7 +377,7 @@ jobs:
           } finally { $env:PATH = $buildPath }
       - name: Preserve owner-operated Windows capture diagnostic tool
         if: runner.os == 'Windows'
-        uses: actions/upload-artifact@v7.0.1
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: windows-capture-diagnostics-${{ runner.arch }}
           path: ${{ runner.temp }}/serein-capture-diagnostics/
@@ -385,7 +385,7 @@ jobs:
           retention-days: 30
       - name: Preserve clean and cached package evidence
         if: runner.os == 'Windows' && always()
-        uses: actions/upload-artifact@v7.0.1
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: windows-package-evidence-${{ runner.arch }}
           path: |
@@ -396,7 +396,7 @@ jobs:
             ${{ runner.temp }}/serein-package-cached/launch.log
             ${{ runner.temp }}/serein-package-cached/speech.log
           if-no-files-found: ignore
-      - uses: actions/upload-artifact@v7.0.1
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: serein-${{ runner.os }}-${{ runner.arch }}-unsigned
           path: |
@@ -405,14 +405,14 @@ jobs:
   extension-sdk:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
         with:
           components: rustfmt, clippy
           targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2.9.2
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -445,9 +445,9 @@ jobs:
     if: github.event_name == 'push' || github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: dtolnay/rust-toolchain@1.98.1
-      - uses: Swatinem/rust-cache@v2.9.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: cargo-audit-0.22.2
           cache-targets: false
@@ -459,9 +459,9 @@ jobs:
     if: github.event_name == 'push' || github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: dtolnay/rust-toolchain@1.98.1
-      - uses: Swatinem/rust-cache@v2.9.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: cargo-deny-0.20.2
           cache-on-failure: true
@@ -470,7 +470,7 @@ jobs:
           - run: cargo install cargo-deny --version 0.20.2 --locked
           - run: cargo fetch --locked
           - run: cargo fetch --locked --manifest-path fuzz/Cargo.toml
-          - uses: oven-sh/setup-bun@v2.2.0
+          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
             with:
               bun-version: 1.4.2
       - parallel:
@@ -481,11 +481,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
         with:
           components: rustfmt
-      - uses: Swatinem/rust-cache@v2.9.2
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: cargo-fuzz-0.13.2
           cache-on-failure: true
@@ -499,7 +499,7 @@ jobs:
           - run: cargo fetch --locked --manifest-path fuzz/Cargo.toml
           - run: cargo fmt --manifest-path fuzz/Cargo.toml --all -- --check
       - run: cargo xtask fuzz
-      - uses: actions/upload-artifact@v7.0.1
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: failure()
         with:
           name: synthetic-fuzz-failures

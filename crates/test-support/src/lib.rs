@@ -3,6 +3,8 @@ use client_core::{Envelope, Event, State};
 use model::*;
 mod community;
 pub use community::community_state;
+mod onboarding;
+pub use onboarding::{ONBOARDING_GUILD, onboarding_form, seed_onboarding};
 
 /// Synthetic People rows with presence; never a Discord member directory.
 pub fn demo_members(
@@ -100,6 +102,7 @@ pub fn demo_members(
 		}
 	}
 	model::MemberList {
+		server_member_count: None,
 		missing_identity: vec![],
 		guild,
 		channel,
@@ -867,7 +870,7 @@ pub fn demo_state() -> State {
 	state.apply(Envelope {
 		generation: state.generation,
 		event: Event::UserAction(client_core::user_actions::Event::MessageSpams(Some(vec![
-			Id(43),
+			(Id(43), true),
 		]))),
 	});
 	state.apply(Envelope {
@@ -899,6 +902,7 @@ pub fn demo_state() -> State {
 			.collect(),
 		))),
 	});
+	seed_onboarding(&mut state);
 	state.status = "Offline fixture · no network access";
 	state
 }
@@ -1783,6 +1787,31 @@ pub fn video_demo_state() -> State {
 }
 
 /// Offline friends overview using existing synthetic relationship data.
+pub fn spam_review_demo_state() -> State {
+	let mut state = demo_state();
+	let channel = Id(900_003);
+	let mut dm = state.channels[0].clone();
+	dm.id = channel;
+	dm.guild = None;
+	dm.parent_id = None;
+	dm.kind = 1;
+	dm.name = "Synthetic request".into();
+	let mut sender = state.user.as_ref().expect("synthetic viewer").clone();
+	sender.id = Id(900_002);
+	sender.name = "Synthetic sender".into();
+	dm.recipients = vec![sender];
+	state.channels.push(dm);
+	state.invalidate_navigation();
+	state.apply(Envelope {
+		generation: state.generation,
+		event: Event::UserAction(client_core::user_actions::Event::MessageSpams(Some(vec![
+			(channel, true),
+		]))),
+	});
+	state.select(channel);
+	load_page(&mut state, None);
+	state
+}
 pub fn friends_demo_state() -> State {
 	let mut state = demo_state();
 	state.apply(Envelope {

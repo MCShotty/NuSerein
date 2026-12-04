@@ -50,20 +50,25 @@ impl Admin {
 		self.preparing || self.uploading
 	}
 	pub fn has_changes(&self) -> bool {
-		self.preparing || !self.uploads.is_empty() || self.dialog_submitted
+		self.preparing
+			|| !self.uploads.is_empty()
+			|| self.dialog.is_some()
+			|| self.dialog_submitted
+			|| self.bulk.confirmation.is_some()
+	}
+	pub fn overlay_open(&self) -> bool {
+		self.dialog.is_some() || self.bulk.confirmation.is_some()
 	}
 	pub fn queue_files(&mut self, paths: Vec<std::path::PathBuf>) {
 		if self.preparing() {
-			self.error =
-				Some("Wait for the current emoji images to finish preparing or uploading.");
+			self.error = Some("server-admin-error-wait-emoji-preparing");
 			return;
 		}
 		if paths.len() > 10
 			|| paths.iter().any(|path| path.as_os_str().len() > 32768)
 			|| !self.uploads.is_empty()
 		{
-			self.error =
-				Some("Finish the current uploads first. Choose up to 10 images at a time.");
+			self.error = Some("server-admin-error-finish-uploads-first");
 			return;
 		}
 		self.files = Some(paths);
@@ -74,8 +79,7 @@ impl Admin {
 		self.files.take()
 	}
 	pub fn navigation_error(&mut self) {
-		self.error =
-			Some("Save or discard your server settings changes before opening the conversation.");
+		self.error = Some("server-admin-error-unsaved-changes-before-chat");
 	}
 	pub fn accept_files(
 		&mut self,
@@ -113,21 +117,24 @@ impl Admin {
 					})
 					.collect();
 			}
-			Ok(_) => self.error = Some("The selected images exceed the emoji upload limits."),
+			Ok(_) => self.error = Some("server-admin-error-emoji-upload-limits"),
 		}
 	}
 	pub fn load(&mut self, state: &mut State, guild: Id, members: bool) -> Option<Command> {
 		if members && !self.query_initialized {
-			if state.server_admin.guild == Some(guild) {
-				self.query.clone_from(&state.server_admin.query);
+			if let Some(query) = state.server_admin.confirmed_member_query(guild) {
+				self.query.clone_from(query);
 			}
 			self.query_initialized = true;
 		}
 		if state.server_admin.pending
+			|| (members
+				&& (self.query_changed.is_some()
+					|| self.error == Some("server-admin-members-query-not-loaded")))
 			|| (state.server_admin.guild == Some(guild)
 				&& (state.server_admin.error.is_some()
 					|| if members {
-						state.server_admin.members.is_some()
+						state.server_admin.member_page(guild, &self.query).is_some()
 					} else {
 						state.server_admin.emojis.is_some()
 					})) {
@@ -191,9 +198,7 @@ impl Admin {
 					commands.push(command);
 				} else {
 					self.uploading = false;
-					self.error = Some(
-						"This emoji cannot be uploaded. Check its name, available slots, and your permissions.",
-					);
+					self.error = Some("server-admin-error-emoji-upload-unavailable");
 				}
 			} else {
 				self.uploading = false;
@@ -258,10 +263,10 @@ impl Admin {
 		if let Some(error) = state.server_admin.error.or(self.error) {
 			design::notice(ui, design::Level::Error, error);
 			if ui
-				.add_enabled(
-					!state.server_admin.pending,
-					egui::Button::new(crate::i18n::translate("server-admin-show-reload")),
-				)
+				.add_enabled_ui(!state.server_admin.pending, |ui| {
+					design::button(ui, "server-admin-show-reload", design::ButtonKind::Outline)
+				})
+				.inner
 				.clicked() && let Some(command) = state.request_server_admin(
 				guild,
 				if members {
@@ -272,6 +277,9 @@ impl Admin {
 			) {
 				commands.push(command);
 				self.error = None;
+				if members {
+					self.query_changed = None;
+				}
 			}
 		}
 		if state.server_admin.pending {
@@ -342,12 +350,10 @@ impl Admin {
 								"server-admin-emojis-static"
 							}));
 							if ui
-								.add_enabled(
-									!self.uploading,
-									egui::Button::new(crate::i18n::translate(
-										"server-admin-emojis-remove",
-									)),
-								)
+								.add_enabled_ui(!self.uploading, |ui| {
+									design::text_action(ui, "server-admin-emojis-remove")
+								})
+								.inner
 								.clicked()
 							{
 								remove = Some(index);
@@ -569,8 +575,7 @@ impl Admin {
 		let mut action = None;
 		if let Some(mut enabled) = state
 			.server_admin
-			.members
-			.as_ref()
+			.member_page(guild, &self.query)
 			.and_then(|members| members.show_in_channel_list)
 			&& state.can_show_members_in_channel_list(guild)
 		{
@@ -653,8 +658,27 @@ impl Admin {
 			}
 		});
 		let before_filters = self.query.filters.clone();
-		egui::CollapsingHeader::new("Filter members").show(ui, |ui| {
+		if (self.query.recent || self.query.filters != Default::default())
+			&& design::button(
+				ui,
+				"server-admin-members-clear-filters",
+				design::ButtonKind::Outline,
+			)
+			.clicked()
+		{
+			self.query.recent = false;
+			self.query.filters = Default::default();
+			self.query.after = None;
+			self.query_changed = Some(ui.input(|input| input.time));
+		}
+		egui::CollapsingHeader::new(crate::i18n::translate(
+			"server-admin-members-filter-members",
+		))
+		.id_salt(("member-filters", state.generation, guild))
+		.default_open(self.query.filters != Default::default())
+		.show(ui, |ui| {
 			ui.horizontal_wrapped(|ui| {
+				let any_role = crate::i18n::translate("server-admin-members-any-role");
 				egui::ComboBox::from_id_salt("member-filter-role")
 					.selected_text(
 						self.query
@@ -665,10 +689,10 @@ impl Admin {
 									page.roles.iter().find(|row| row.role.id == id)
 								})
 							})
-							.map_or("Any role", |row| row.role.name.as_str()),
+							.map_or(any_role.as_str(), |row| row.role.name.as_str()),
 					)
 					.show_ui(ui, |ui| {
-						ui.selectable_value(&mut self.query.filters.role, None, "Any role");
+						ui.selectable_value(&mut self.query.filters.role, None, any_role.as_str());
 						if let Some(page) = &state.server_admin.members {
 							for role in &page.roles {
 								ui.selectable_value(
@@ -679,85 +703,105 @@ impl Admin {
 							}
 						}
 					});
-				for (key, label, value) in [
+				for (key, label_key, value) in [
 					(
 						"member-joined-window",
-						"Joined within",
+						"server-admin-members-joined-within",
 						&mut self.query.filters.joined_within_days,
 					),
 					(
 						"member-age-window",
-						"Account younger than",
+						"server-admin-members-account-younger-than",
 						&mut self.query.filters.account_younger_than_days,
 					),
 				] {
+					let label = crate::i18n::translate(label_key);
 					egui::ComboBox::from_id_salt(key)
 						.selected_text(value.map_or_else(
-							|| format!("{label}: any time"),
-							|days| format!("{label}: {days} days"),
+							|| {
+								crate::i18n::translate_args(
+									"server-admin-members-window-any-time",
+									&[("label", label.as_str())],
+								)
+							},
+							|days| {
+								crate::i18n::translate_count(
+									"server-admin-members-window-days",
+									usize::from(days),
+									&[("label", label.as_str())],
+								)
+							},
 						))
 						.show_ui(ui, |ui| {
-							ui.selectable_value(value, None, "Any time");
-							for days in [1, 7, 30, 90, 365] {
-								ui.selectable_value(value, Some(days), format!("{days} days"));
+							ui.selectable_value(
+								value,
+								None,
+								crate::i18n::translate("server-admin-members-any-time"),
+							);
+							for days in [1u16, 7, 30, 90, 365] {
+								ui.selectable_value(
+									value,
+									Some(days),
+									crate::i18n::translate_count(
+										"server-admin-members-days",
+										usize::from(days),
+										&[],
+									),
+								);
 							}
 						});
 				}
 				egui::ComboBox::from_id_salt("member-source-filter")
 					.selected_text(self.query.filters.join_source.map_or_else(
-						|| "Any join method".into(),
-						|source| format!("Join method: {source}"),
+						|| crate::i18n::translate("server-admin-members-any-join-method"),
+						|source| crate::i18n::translate(join_method_key(Some(source))),
 					))
 					.show_ui(ui, |ui| {
 						ui.selectable_value(
 							&mut self.query.filters.join_source,
 							None,
-							"Any join method",
+							crate::i18n::translate("server-admin-members-any-join-method"),
 						);
-						for (source, label) in [
-							(1, "Bot"),
-							(2, "Integration"),
-							(3, "Discovery"),
-							(5, "Invite"),
-							(6, "Custom invite link"),
-							(7, "Application"),
-						] {
+						for source in [1, 2, 3, 5, 6, 7] {
 							ui.selectable_value(
 								&mut self.query.filters.join_source,
 								Some(source),
-								label,
+								crate::i18n::translate(join_method_key(Some(source))),
 							);
 						}
 					});
 				use model::server_admin::MemberSignal;
+				let signal_key = |signal| match signal {
+					MemberSignal::TimedOut => "server-admin-signals-timed-out",
+					MemberSignal::UnusualDm => "server-admin-signals-unusual-dm-activity",
+					MemberSignal::Quarantined => "server-admin-members-signal-quarantined",
+					MemberSignal::Rejoined => "server-admin-signals-rejoined",
+					MemberSignal::Pending => "server-admin-members-signal-pending",
+				};
 				egui::ComboBox::from_id_salt("member-signal-filter")
-					.selected_text(self.query.filters.signal.map_or(
-						"Any safety signal",
-						|signal| match signal {
-							MemberSignal::TimedOut => "Timed out",
-							MemberSignal::UnusualDm => "Unusual DM activity",
-							MemberSignal::Quarantined => "Quarantined name",
-							MemberSignal::Rejoined => "Rejoined",
-							MemberSignal::Pending => "Pending screening",
-						},
+					.selected_text(crate::i18n::translate(
+						self.query
+							.filters
+							.signal
+							.map_or("server-admin-members-any-safety-signal", signal_key),
 					))
 					.show_ui(ui, |ui| {
 						ui.selectable_value(
 							&mut self.query.filters.signal,
 							None,
-							"Any safety signal",
+							crate::i18n::translate("server-admin-members-any-safety-signal"),
 						);
-						for (signal, label) in [
-							(MemberSignal::TimedOut, "Timed out"),
-							(MemberSignal::UnusualDm, "Unusual DM activity"),
-							(MemberSignal::Quarantined, "Quarantined name"),
-							(MemberSignal::Rejoined, "Rejoined"),
-							(MemberSignal::Pending, "Pending screening"),
+						for signal in [
+							MemberSignal::TimedOut,
+							MemberSignal::UnusualDm,
+							MemberSignal::Quarantined,
+							MemberSignal::Rejoined,
+							MemberSignal::Pending,
 						] {
 							ui.selectable_value(
 								&mut self.query.filters.signal,
 								Some(signal),
-								label,
+								crate::i18n::translate(signal_key(signal)),
 							);
 						}
 					});
@@ -770,12 +814,19 @@ impl Admin {
 		if self
 			.query_changed
 			.is_some_and(|at| ui.input(|input| input.time) - at >= 0.3)
+			&& action.is_none()
 			&& !state.server_admin.saving
+			&& !state.server_settings.saving
 		{
 			action = Some(Action::LoadMembers(self.query.clone()));
 			self.query_changed = None;
 		}
 		if self.query_changed.is_some() {
+			if !state.server_admin.pending {
+				ui.weak(crate::i18n::translate(
+					"server-admin-members-updating-results",
+				));
+			}
 			ui.ctx()
 				.request_repaint_after(std::time::Duration::from_millis(300));
 		}
@@ -788,7 +839,7 @@ impl Admin {
 				std::time::Duration::from_secs(30).saturating_sub(started.elapsed()),
 			);
 		}
-		if let Some(members) = &state.server_admin.members {
+		if let Some(members) = state.server_admin.member_page(guild, &self.query) {
 			if ui.available_width() < 820.0 {
 				for member in &members.items {
 					ui.push_id(member.user.id, |ui| {
@@ -1002,12 +1053,19 @@ impl Admin {
 				));
 				if self.query.after.is_some()
 					&& ui
-						.add_enabled(
-							!state.server_admin.pending,
-							egui::Button::new(crate::i18n::translate(
-								"server-admin-members-first-page",
-							)),
+						.add_enabled_ui(
+							action.is_none()
+								&& !state.server_admin.pending
+								&& !state.server_settings.saving,
+							|ui| {
+								design::button(
+									ui,
+									"server-admin-members-first-page",
+									design::ButtonKind::Outline,
+								)
+							},
 						)
+						.inner
 						.clicked()
 				{
 					self.query.after = None;
@@ -1015,12 +1073,19 @@ impl Admin {
 				}
 				if let Some(cursor) = members.next
 					&& ui
-						.add_enabled(
-							!state.server_admin.pending,
-							egui::Button::new(crate::i18n::translate(
-								"server-admin-members-next-page",
-							)),
+						.add_enabled_ui(
+							action.is_none()
+								&& !state.server_admin.pending
+								&& !state.server_settings.saving,
+							|ui| {
+								design::button(
+									ui,
+									"server-admin-members-next-page",
+									design::ButtonKind::Outline,
+								)
+							},
 						)
+						.inner
 						.clicked()
 				{
 					self.query.after = Some(cursor);
@@ -1028,10 +1093,16 @@ impl Admin {
 				}
 			});
 		}
-		if let Some(action) = action
-			&& let Some(command) = state.request_server_admin(guild, action)
-		{
-			commands.push(command);
+		if let Some(action) = action {
+			let roster_read = matches!(&action, Action::LoadMembers(_));
+			if let Some(command) = state.request_server_admin(guild, action) {
+				commands.push(command);
+				if roster_read {
+					self.error = None;
+				}
+			} else if roster_read {
+				self.error = Some("server-admin-members-query-not-loaded");
+			}
 		}
 	}
 	#[allow(clippy::too_many_arguments)]
@@ -1145,7 +1216,13 @@ impl Admin {
 	) {
 		ui.set_width(190.0);
 		let colors = design::palette(ui);
-		if state.can_open_mod_view(guild) && ui.button("Open Mod View").clicked() {
+		if state.can_open_mod_view(guild)
+			&& ui
+				.button(crate::i18n::translate(
+					"server-admin-member-menu-open-mod-view",
+				))
+				.clicked()
+		{
 			self.user_action = Some(user_menu::Action::ModView {
 				guild,
 				user: member.user.id,
@@ -1288,24 +1365,30 @@ impl Admin {
 		let ready = !state.server_admin.pending && !state.server_admin.needs_refresh;
 		let (title, subtitle) = match &*dialog {
 			Dialog::Rename { .. } => (
-				"Rename emoji".to_owned(),
-				"Names use letters, numbers and underscores.".to_owned(),
+				crate::i18n::translate("server-admin-dialog-rename-title"),
+				crate::i18n::translate("server-admin-dialog-rename-subtitle"),
 			),
 			Dialog::Delete { name, .. } => (
-				"Delete emoji?".to_owned(),
-				format!("Removing :{name}: cannot be undone."),
+				crate::i18n::translate("server-admin-dialog-delete-title"),
+				crate::i18n::translate_args(
+					"server-admin-dialog-delete-subtitle",
+					&[("name", name.as_str())],
+				),
 			),
 			Dialog::Nickname { .. } => (
-				"Change nickname".to_owned(),
-				"Only affects how this member appears in this server.".to_owned(),
+				crate::i18n::translate("server-admin-dialog-nickname-title"),
+				crate::i18n::translate("server-admin-dialog-nickname-subtitle"),
 			),
 			Dialog::Kick { name, .. } => (
-				format!("Kick {name}?"),
-				"They can rejoin using a new invite.".to_owned(),
+				crate::i18n::translate_args(
+					"server-admin-dialog-kick-title",
+					&[("name", name.as_str())],
+				),
+				crate::i18n::translate("server-admin-dialog-kick-subtitle"),
 			),
 			Dialog::Prune { .. } => (
-				"Prune members".to_owned(),
-				"Removes inactive members who hold no additional roles.".to_owned(),
+				crate::i18n::translate("server-admin-dialog-prune-title"),
+				crate::i18n::translate("server-admin-dialog-prune-subtitle"),
 			),
 		};
 		let destructive = matches!(
@@ -1377,7 +1460,11 @@ impl Admin {
 							crate::dialog::notice(
 								ui,
 								crate::dialog::Level::Warning,
-								&format!("{count} members would be removed."),
+								&crate::i18n::translate_count(
+									"server-admin-dialog-prune-count",
+									usize::try_from(count).unwrap_or(usize::MAX),
+									&[],
+								),
 							);
 						}
 					}
@@ -1544,7 +1631,10 @@ fn join_method(member: &Member) -> String {
 	if member.invite_code.is_some() {
 		return crate::i18n::translate("server-admin-join-method-invite");
 	}
-	crate::i18n::translate_if_key(match member.join_source {
+	crate::i18n::translate(join_method_key(member.join_source))
+}
+fn join_method_key(source: Option<u8>) -> &'static str {
+	match source {
 		Some(1) => "server-admin-join-method-bot",
 		Some(2) => "server-admin-join-method-integration",
 		Some(3) => "server-admin-join-method-discovery",
@@ -1554,7 +1644,7 @@ fn join_method(member: &Member) -> String {
 		Some(7) => "server-admin-join-method-application",
 		Some(8) => "server-admin-join-method-linked-lobby",
 		_ => "server-admin-join-method-unknown",
-	})
+	}
 }
 fn date(millis: Option<i128>) -> String {
 	millis

@@ -27,7 +27,14 @@ fn app_action_description(action: &AppAction) -> String {
 		AppAction::RequestPins { .. } => "Load pinned messages in the current conversation".into(),
 		AppAction::RequestArchives {
 			parent_id, kind, ..
-		} => format!("Load {kind:?} archived threads for channel {parent_id}"),
+		} => {
+			let kind = match kind {
+				extensions::ArchiveQueryKind::Public => "public",
+				extensions::ArchiveQueryKind::Private => "private",
+				extensions::ArchiveQueryKind::JoinedPrivate => "joined private",
+			};
+			format!("Load {kind} archived threads for channel {parent_id}")
+		}
 		AppAction::RequestMemberSearch { channel_id, query } => {
 			format!("Search members in channel {channel_id} for:\n{query}")
 		}
@@ -49,7 +56,14 @@ fn app_action_description(action: &AppAction) -> String {
 			format!("Send an invite to server {guild_id} to friend {user_id}")
 		}
 		AppAction::OpenServerAdmin { guild_id, page } => {
-			format!("Open the {page:?} settings page for server {guild_id}")
+			let page = match page {
+				extensions::ServerAdminPage::Emoji => "Emoji",
+				extensions::ServerAdminPage::Members => "Members",
+				extensions::ServerAdminPage::Roles => "Roles",
+				extensions::ServerAdminPage::Invites => "Invites",
+				extensions::ServerAdminPage::AuditLog => "Audit Log",
+			};
+			format!("Open the {page} settings page for server {guild_id}")
 		}
 		AppAction::OpenGroupEditor { channel_id } => {
 			format!("Open group conversation settings for channel {channel_id}")
@@ -535,20 +549,20 @@ pub(crate) fn effect_description(effect: &HostEffect) -> String {
 
 pub(crate) fn effect_button(effect: &HostEffect) -> &'static str {
 	match effect {
-		HostEffect::AppAction {
-			action: AppAction::DeleteMessage { .. },
-		} => "Apply: Delete message",
-		HostEffect::AppAction {
-			action: AppAction::SendMessage { .. },
-		} => "Apply: Send message",
-		HostEffect::AppAction {
-			action: AppAction::JoinVoice { .. },
-		} => "Apply: Join call",
-		HostEffect::AppAction {
-			action: AppAction::SetCamera { enabled: true },
-		} => "Apply: Enable camera",
-		HostEffect::AppAction { .. } | HostEffect::TrackedAppAction { .. } => {
-			"Apply: Confirm action"
+		HostEffect::AppAction { action } | HostEffect::TrackedAppAction { action, .. } => {
+			match action {
+				AppAction::DeleteMessage { .. } => "Apply: Delete message",
+				AppAction::DeleteChannel { .. } => "Apply: Delete channel",
+				AppAction::DeleteRole { .. } => "Apply: Delete role",
+				AppAction::DeleteServerEmoji { .. } => "Apply: Delete emoji",
+				AppAction::KickMember { .. } => "Apply: Kick member",
+				AppAction::LeaveServer { .. } => "Apply: Leave server",
+				AppAction::PruneMembers { execute: true, .. } => "Apply: Prune members",
+				AppAction::SendMessage { .. } => "Apply: Send message",
+				AppAction::JoinVoice { .. } => "Apply: Join call",
+				AppAction::SetCamera { enabled: true } => "Apply: Enable camera",
+				_ => "Apply: Confirm action",
+			}
 		}
 		HostEffect::CopyText { .. } => "Apply: Copy text",
 		HostEffect::Notice { .. } => "Apply: Show notice",
@@ -559,6 +573,30 @@ pub(crate) fn effect_button(effect: &HostEffect) -> &'static str {
 		HostEffect::Search { .. } => "Apply: Search",
 		_ => "Apply: Open view",
 	}
+}
+
+pub(crate) fn effect_is_destructive(effect: &HostEffect) -> bool {
+	matches!(
+		effect,
+		HostEffect::AppAction {
+			action: AppAction::DeleteMessage { .. }
+				| AppAction::DeleteChannel { .. }
+				| AppAction::DeleteRole { .. }
+				| AppAction::DeleteServerEmoji { .. }
+				| AppAction::KickMember { .. }
+				| AppAction::LeaveServer { .. }
+				| AppAction::PruneMembers { execute: true, .. },
+		} | HostEffect::TrackedAppAction {
+			action: AppAction::DeleteMessage { .. }
+				| AppAction::DeleteChannel { .. }
+				| AppAction::DeleteRole { .. }
+				| AppAction::DeleteServerEmoji { .. }
+				| AppAction::KickMember { .. }
+				| AppAction::LeaveServer { .. }
+				| AppAction::PruneMembers { execute: true, .. },
+			..
+		}
+	)
 }
 
 fn view_label(view: AppView) -> &'static str {
@@ -1399,10 +1437,22 @@ mod tests {
 			}
 		);
 		assert_eq!(view.extension_local_settings().zoom_percent, 120);
+		let max_zoom = proposal(
+			&state,
+			HostEffect::SetLocalSettings {
+				settings: LocalSettingsPatch {
+					zoom_percent: Some(200),
+					..Default::default()
+				},
+			},
+		);
+		view.apply_extension_effect(&ctx, &mut state, max_zoom, &mut Vec::new())
+			.unwrap();
+		assert_eq!(view.reading_preferences.zoom_percent, 200);
 		let applied = view.reading_preferences;
 		for settings in [
 			LocalSettingsPatch {
-				zoom_percent: Some(151),
+				zoom_percent: Some(201),
 				..Default::default()
 			},
 			LocalSettingsPatch {
@@ -1418,6 +1468,25 @@ mod tests {
 			);
 			assert_eq!(view.reading_preferences, applied);
 		}
+	}
+
+	#[test]
+	fn archive_and_server_admin_descriptions_use_human_readable_labels() {
+		assert_eq!(
+			app_action_description(&AppAction::RequestArchives {
+				parent_id: "42".into(),
+				kind: extensions::ArchiveQueryKind::JoinedPrivate,
+				before: None,
+			}),
+			"Load joined private archived threads for channel 42"
+		);
+		assert_eq!(
+			app_action_description(&AppAction::OpenServerAdmin {
+				guild_id: "99".into(),
+				page: extensions::ServerAdminPage::AuditLog,
+			}),
+			"Open the Audit Log settings page for server 99"
+		);
 	}
 	#[test]
 	fn app_actions_recheck_grants_and_replacement_streams_before_mutating() {
@@ -1469,11 +1538,31 @@ mod tests {
 			},
 		};
 		assert_eq!(effect_button(&deletion), "Apply: Delete message");
+		assert!(effect_is_destructive(&deletion));
 		assert!(effect_description(&deletion).contains("cannot be undone"));
+		let tracked_kick = HostEffect::TrackedAppAction {
+			request_id: "req-1".into(),
+			action: AppAction::KickMember {
+				guild_id: "1".into(),
+				user_id: "2".into(),
+			},
+		};
+		assert_eq!(effect_button(&tracked_kick), "Apply: Kick member");
+		assert!(effect_is_destructive(&tracked_kick));
+		let preview_prune = HostEffect::TrackedAppAction {
+			request_id: "req-2".into(),
+			action: AppAction::PruneMembers {
+				guild_id: "1".into(),
+				days: 7,
+				execute: false,
+			},
+		};
+		assert!(!effect_is_destructive(&preview_prune));
 		let camera = HostEffect::AppAction {
 			action: AppAction::SetCamera { enabled: true },
 		};
 		assert_eq!(effect_button(&camera), "Apply: Enable camera");
+		assert!(!effect_is_destructive(&camera));
 		assert!(effect_description(&camera).contains("shared with call participants"));
 	}
 

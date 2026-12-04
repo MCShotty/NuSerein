@@ -24,8 +24,9 @@ pub(super) struct ServerMenu {
 	pub force_sync_requested: Option<Id>,
 	pub browse_requested: Option<Id>,
 	pub channel_preferences_requested: Option<(Id, client_core::channel_actions::Action)>,
-	pub settings_requested: Option<Id>,
+	pub settings_requested: Option<(u64, Id)>,
 	pub events_requested: Option<Id>,
+	pub create_event_requested: Option<(u64, Id)>,
 	pub mark_read_requested: Option<Id>,
 	pub mark_all_read_requested: bool,
 	pub mark_read_folder_requested: Option<Vec<Id>>,
@@ -216,13 +217,7 @@ impl ServerMenu {
 		}
 	}
 	pub fn settings_item(&mut self, ui: &mut egui::Ui, state: &State, guild: Id) -> bool {
-		if (state.can_manage_guild(guild)
-			|| state.can_open_role_settings(guild)
-			|| state.can_open_emoji_settings(guild)
-			|| state.can_open_integration_settings(guild)
-			|| state.can_open_audit_log_settings(guild)
-			|| state.can_open_member_settings(guild)
-			|| state.can_open_moderation(guild))
+		if crate::server_settings::Editor::available(state, guild)
 			&& menu_row(
 				ui,
 				icons::Icon::Gear,
@@ -231,7 +226,7 @@ impl ServerMenu {
 			)
 			.clicked()
 		{
-			self.settings_requested = Some(guild);
+			self.settings_requested = Some((state.generation, guild));
 			ui.close();
 			return true;
 		}
@@ -316,29 +311,84 @@ impl ServerMenu {
 		guild: Id,
 		title: &str,
 	) -> egui::Response {
+		self.header_inner(ui, state, guild, title, false)
+	}
+	pub fn header_over_banner(
+		&mut self,
+		ui: &mut egui::Ui,
+		state: &mut State,
+		guild: Id,
+		title: &str,
+	) -> egui::Response {
+		self.header_inner(ui, state, guild, title, true)
+	}
+	fn header_inner(
+		&mut self,
+		ui: &mut egui::Ui,
+		state: &mut State,
+		guild: Id,
+		title: &str,
+		over_banner: bool,
+	) -> egui::Response {
 		ui.push_id(("server-menu", guild), |ui| {
 			let colors = design::palette(ui);
 			let button = ui.add_sized(
 				[ui.available_width(), 40.0],
 				egui::Button::new(()).frame(false),
 			);
+			if button.hovered() || button.has_focus() {
+				ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+				if over_banner {
+					ui.painter().rect_filled(
+						button.rect.expand2(egui::vec2(4.0, -4.0)),
+						6,
+						egui::Color32::from_black_alpha(68),
+					);
+				}
+			}
+			let text_color = if over_banner {
+				egui::Color32::WHITE
+			} else {
+				colors.text_strong
+			};
+			let chevron_color = if over_banner {
+				egui::Color32::from_white_alpha(230)
+			} else {
+				colors.muted
+			};
+			if over_banner {
+				let shadow = egui::Color32::from_black_alpha(150);
+				egui::ContainerAtom::new((
+					design::semibold(ui, title, 15.0).color(shadow),
+					egui::Atom::paint(egui::Vec2::splat(14.0), |ui, args| {
+						icons::paint(ui.painter(), icons::Icon::ChevronDown, args.rect, shadow);
+					}),
+				))
+				.gap(5.0)
+				.align2(egui::Align2::LEFT_CENTER)
+				.wrap_mode(egui::TextWrapMode::Truncate)
+				.fallback_text_color(shadow)
+				.measure(ui, button.rect.size())
+				.paint_at(ui, button.rect.translate(egui::vec2(0.0, 1.0)));
+			}
 			egui::ContainerAtom::new((
-				design::semibold(ui, title, 15.0),
+				design::semibold(ui, title, 15.0).color(text_color),
 				egui::Atom::paint(egui::Vec2::splat(14.0), |ui, args| {
 					icons::paint(
 						ui.painter(),
 						icons::Icon::ChevronDown,
 						args.rect,
-						colors.muted,
+						chevron_color,
 					);
 				}),
 			))
 			.gap(5.0)
 			.align2(egui::Align2::LEFT_CENTER)
 			.wrap_mode(egui::TextWrapMode::Truncate)
-			.fallback_text_color(colors.text_strong)
+			.fallback_text_color(text_color)
 			.measure(ui, button.rect.size())
 			.paint_at(ui, button.rect);
+			design::focus_outline(ui, &button, 6);
 			button.widget_info(|| {
 				egui::WidgetInfo::labeled(
 					egui::Role::Button,
@@ -365,18 +415,31 @@ impl ServerMenu {
 					ui.separator();
 					self.guide_item(ui, state, guild);
 
-					if ui
-						.button(crate::i18n::translate("server-settings-page-events"))
-						.clicked()
+					if crate::community::CommunityUi::can_offer_create(state, guild)
+						&& ui
+							.add_enabled_ui(!state.community.pending(), |ui| {
+								menu_row(
+									ui,
+									icons::Icon::Calendar,
+									"server-events-create",
+									colors.text,
+								)
+								.clicked()
+							})
+							.inner
 					{
-						self.events_requested = Some(guild);
+						self.create_event_requested = Some((state.generation, guild));
 						ui.close();
 					}
 					self.settings_item(ui, state, guild);
 					self.force_sync_item(ui, state, guild);
-					if ui
-						.button(crate::i18n::translate("browse-channels-title"))
-						.clicked()
+					if menu_row(
+						ui,
+						icons::Icon::Compass,
+						"browse-channels-title",
+						colors.text,
+					)
+					.clicked()
 					{
 						self.browse_requested = Some(guild);
 						ui.close();

@@ -3,12 +3,23 @@ use super::{Failure, Instant, Method};
 use std::{
 	collections::BTreeMap,
 	hash::{Hash, Hasher},
+	sync::{
+		Arc,
+		atomic::{AtomicUsize, Ordering},
+	},
 	time::Duration,
 };
 
 const ENTRIES: usize = 256;
 const BYTES: usize = 64 * 1024;
 const RETAIN: Duration = Duration::from_secs(60);
+
+pub(super) struct InFlightGuard(Arc<AtomicUsize>);
+impl Drop for InFlightGuard {
+	fn drop(&mut self) {
+		self.0.fetch_sub(1, Ordering::AcqRel);
+	}
+}
 
 pub(super) struct Route {
 	key: String,
@@ -54,16 +65,20 @@ struct Entry {
 	bucket: Option<String>,
 	deadline: Instant,
 	expires: Instant,
+	in_flight: Arc<AtomicUsize>,
+	order: u64,
 }
 pub(super) struct Limits {
 	pub global: Instant,
 	routes: BTreeMap<String, Entry>,
+	next_order: u64,
 }
 impl Default for Limits {
 	fn default() -> Self {
 		Self {
 			global: Instant::now(),
 			routes: BTreeMap::new(),
+			next_order: 0,
 		}
 	}
 }
@@ -80,14 +95,41 @@ impl Limits {
 			})
 			.sum()
 	}
+	fn entry_penalized(&self, entry: &Entry, now: Instant) -> bool {
+		entry.deadline > now
+			|| entry.bucket.as_ref().is_some_and(|bucket| {
+				self.routes
+					.values()
+					.any(|other| other.deadline > now && other.bucket.as_ref() == Some(bucket))
+			})
+	}
 	pub fn deadline(&mut self, route: &Route) -> Result<Instant, Failure> {
 		let now = Instant::now();
-		self.routes
-			.retain(|_, entry| entry.expires > now || entry.deadline > now);
-		if !self.routes.contains_key(&route.key) {
-			if self.routes.len() >= ENTRIES || self.bytes() + route.key.len() + 512 > BYTES {
-				return Err(Failure::Busy);
+		self.routes.retain(|_, entry| {
+			entry.expires > now
+				|| entry.deadline > now
+				|| entry.in_flight.load(Ordering::Acquire) > 0
+		});
+		if let Some(entry) = self.routes.get_mut(&route.key) {
+			self.next_order = self.next_order.wrapping_add(1);
+			entry.order = self.next_order;
+		} else {
+			while self.routes.len() >= ENTRIES || self.bytes() + route.key.len() + 512 > BYTES {
+				let victim = self
+					.routes
+					.iter()
+					.filter(|(_, entry)| {
+						!self.entry_penalized(entry, now)
+							&& entry.in_flight.load(Ordering::Acquire) == 0
+					})
+					.min_by_key(|(_, entry)| (entry.expires, entry.order))
+					.map(|(key, _)| key.clone());
+				let Some(victim) = victim else {
+					return Err(Failure::Busy);
+				};
+				self.routes.remove(&victim);
 			}
+			self.next_order = self.next_order.wrapping_add(1);
 			// A response can arrive after other requests have filled the table. Reserve
 			// its route and maximum bucket space before transmission, so its debt fits.
 			self.routes.insert(
@@ -96,6 +138,8 @@ impl Limits {
 					bucket: None,
 					deadline: now,
 					expires: now + RETAIN,
+					in_flight: Arc::new(AtomicUsize::new(0)),
+					order: self.next_order,
 				},
 			);
 		}
@@ -111,6 +155,17 @@ impl Limits {
 			}
 		}
 		Ok(deadline)
+	}
+	pub fn reserve(&mut self, route: &Route) -> Result<(Instant, InFlightGuard), Failure> {
+		let deadline = self.deadline(route)?;
+		let counter = self
+			.routes
+			.get(&route.key)
+			.ok_or(Failure::Busy)?
+			.in_flight
+			.clone();
+		counter.fetch_add(1, Ordering::AcqRel);
+		Ok((deadline, InFlightGuard(counter)))
 	}
 	pub fn observe(
 		&mut self,
@@ -128,11 +183,7 @@ impl Limits {
 			.filter(|v| !v.is_empty() && v.len() <= 128 && v.bytes().all(|b| b.is_ascii_graphic()))
 			.map(|v| format!("{}/{v}", route.major));
 		self.deadline(route)?;
-		let entry = self.routes.entry(route.key.clone()).or_insert(Entry {
-			bucket: None,
-			deadline: now,
-			expires: now + RETAIN,
-		});
+		let entry = self.routes.get_mut(&route.key).ok_or(Failure::Busy)?;
 		if bucket.is_some() {
 			entry.bucket = bucket;
 		}
@@ -209,6 +260,48 @@ mod tests {
 			)
 			.key
 			.contains("SYNTHETIC_SECRET")
+		);
+	}
+	#[test]
+	fn unpenalized_channel_routes_evict_cleanly_while_active_penalties_never_evict() {
+		let started = Instant::now();
+		let mut limits = Limits::default();
+		let in_flight_route = Route::new(&Method::GET, "/channels/999999/messages");
+		let (_, guard) = limits.reserve(&in_flight_route).unwrap();
+
+		for channel in 1..=300 {
+			let route = Route::new(&Method::GET, &format!("/channels/{channel}/messages"));
+			let (_, req_guard) = limits
+				.reserve(&route)
+				.expect("unpenalized channel route must not starve rate-limit table");
+			limits
+				.observe(&route, Some("history"), None, false)
+				.expect("observing unpenalized response must succeed");
+			drop(req_guard);
+		}
+		assert!(started.elapsed() < Duration::from_secs(1));
+		assert!(limits.routes.contains_key(&in_flight_route.key));
+		assert!(limits.routes.len() <= ENTRIES && limits.bytes() <= BYTES);
+		drop(guard);
+
+		let mut penalized_busy = false;
+		for channel in 1..=260 {
+			let route = Route::new(&Method::POST, &format!("/channels/{channel}/messages"));
+			match limits.observe(&route, Some("send"), Some(Duration::from_secs(60)), false) {
+				Ok(()) => {}
+				Err(Failure::Busy) => {
+					penalized_busy = true;
+				}
+				Err(other) => panic!("unexpected failure {other:?}"),
+			}
+		}
+		assert!(
+			penalized_busy,
+			"256+ actively penalized routes must return Failure::Busy instead of evicting penalties"
+		);
+		let first_penalized = Route::new(&Method::POST, "/channels/1/messages");
+		assert!(
+			limits.deadline(&first_penalized).unwrap() > Instant::now() + Duration::from_secs(55)
 		);
 	}
 }

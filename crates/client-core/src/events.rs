@@ -139,6 +139,17 @@ pub enum Event {
 	},
 	InboxInvalidated,
 	Report(reporting::Event),
+	FirstDirectMessage {
+		channel: Id,
+		request: u64,
+		result: Result<Option<Box<Message>>, auth::Failure>,
+	},
+	VoiceStatusSet {
+		channel: Id,
+		status: String,
+		request: u64,
+		result: Result<(), auth::Failure>,
+	},
 	Gifs {
 		request: u64,
 		result: Result<model::GifPage, auth::Failure>,
@@ -534,8 +545,7 @@ impl Event {
 				Self::UserAction(user_actions::Event::MessageRequest { .. }) => size_of::<Id>(),
 				Self::UserAction(user_actions::Event::MessageSpams(entries)) => entries
 					.as_ref()
-					.map_or(0, |e| e.capacity() * size_of::<Id>()),
-				Self::UserAction(user_actions::Event::MessageSpam { .. }) => size_of::<Id>(),
+					.map_or(0, |e| e.capacity() * size_of::<(Id, bool)>()),
 				Self::UserAction(user_actions::Event::RequestSpams(entries)) => entries
 					.as_ref()
 					.map_or(0, |e| e.capacity() * size_of::<Id>()),
@@ -544,6 +554,11 @@ impl Event {
 					result.as_ref().map_or(0, model::archives::Page::bytes)
 				}
 				Self::ThreadStarter { result, .. } => result.as_ref().map_or(0, Message::bytes),
+				Self::FirstDirectMessage { result, .. } => result
+					.as_ref()
+					.ok()
+					.and_then(|msg| msg.as_deref())
+					.map_or(0, Message::bytes),
 				Self::ForumSummaries { results, .. } => {
 					results.capacity()
 						* size_of::<(Id, Result<model::forum::Summary, auth::Failure>)>()
@@ -652,7 +667,7 @@ impl Event {
 					patches.capacity() * size_of::<GuildPatch>()
 						+ patches
 							.iter()
-							.flat_map(|p| [&p.name, &p.icon])
+							.flat_map(|p| [&p.name, &p.icon, &p.banner])
 							.map(|p| match p {
 								Patch::Value(s) => s.capacity(),
 								_ => 0,
@@ -751,6 +766,13 @@ impl Event {
 				Self::Polls(polls::Event::Result { result, .. }) => {
 					result.as_ref().map_or(0, |message| message.bytes())
 				}
+				Self::Polls(polls::Event::Voters { result, .. }) => {
+					result.as_ref().map_or(0, |users| {
+						users.capacity() * size_of::<model::User>()
+							+ users.iter().map(model::User::heap_bytes).sum::<usize>()
+					})
+				}
+				Self::VoiceStatusSet { status, .. } => status.capacity(),
 				Self::Message(m) => m.bytes(),
 				Self::Patch(p) => {
 					let content = match &p.content {

@@ -3,6 +3,8 @@ use crate::{design, dialog, icons, invites::input_code};
 use client_core::{Command, State};
 use model::Id;
 
+pub(super) const PUBLIC_SERVER_DIRECTORY: &str = "https://discord.com/servers";
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Page {
 	#[default]
@@ -172,7 +174,12 @@ impl JoinDialog {
 		}
 		self.icon_pending = false;
 		match result {
-			Ok(Some((data, image))) if data.len() <= model::server_settings::MAX_ICON_DATA_URI => {
+			Ok(Some((data, image)))
+				if model::valid_avatar_uri(&data)
+					&& !image.size.contains(&0)
+					&& image.size[0] <= 512
+					&& image.size[1] <= 512 =>
+			{
 				self.icon = Some(data);
 				self.icon_preview = Some(ctx.load_texture(
 					"create-server-icon",
@@ -181,7 +188,7 @@ impl JoinDialog {
 				));
 				self.icon_error = None;
 			}
-			Ok(Some(_)) => self.icon_error = Some("Prepared icon is too large"),
+			Ok(Some(_)) => self.icon_error = Some("join-server-icon-too-large"),
 			Ok(None) => {}
 			Err(error) => self.icon_error = Some(error),
 		}
@@ -226,11 +233,11 @@ impl JoinDialog {
 				let busy = loading || state.invite_join.pending;
 				let enabled = !state.demo && !busy && !member && !accepted;
 				let text = if busy {
-					"Please wait…"
+					"join-server-show-join-please-wait"
 				} else if ready {
-					"Join Server"
+					"join-server-show-join-confirm"
 				} else {
-					"Check Invite"
+					"join-server-show-join-check-invite"
 				};
 				ui.add_enabled_ui(enabled, |ui| {
 					if dialog::action(ui, text, dialog::Action::Primary).clicked() {
@@ -283,21 +290,21 @@ impl JoinDialog {
 		}
 		let (title, subtitle) = match self.page {
 			Page::Choose => (
-				"Create Your Server",
-				"Your server is where you and your friends hang out. Make yours and start talking.",
+				"join-server-picker-choose-title",
+				"join-server-picker-choose-subtitle",
 			),
 			Page::Audience => (
-				"Tell Us More About Your Server",
-				"Is your new server for a few friends or a larger community?",
+				"join-server-picker-audience-title",
+				"join-server-picker-audience-subtitle",
 			),
 			Page::Customize => (
-				"Customize Your Server",
-				"Give your new server a name and icon. You can change them later.",
+				"join-server-picker-customize-title",
+				"join-server-picker-customize-subtitle",
 			),
 			Page::Join => unreachable!(),
 		};
-		let response = dialog::Dialog::new("add-server-dialog", title)
-			.subtitle(subtitle)
+		let response = dialog::Dialog::new("add-server-dialog", crate::i18n::translate(title))
+			.subtitle(crate::i18n::translate(subtitle))
 			.width(460.0)
 			.show(ctx, |d| match self.page {
 				Page::Choose => self.choose(d, state),
@@ -358,7 +365,10 @@ impl JoinDialog {
 			ui.add_space(8.0);
 			ui.horizontal_wrapped(|ui| {
 				ui.label(crate::i18n::translate("join-server-audience-not-sure"));
-				if ui.link("Skip this question").clicked() {
+				if ui
+					.link(crate::i18n::translate("join-server-audience-skip"))
+					.clicked()
+				{
 					self.begin_customize(state);
 				}
 				ui.label(crate::i18n::translate("join-server-audience-for-now"));
@@ -524,7 +534,7 @@ impl JoinDialog {
 							self.submitted = true;
 							self.status = "";
 						}
-						None => self.status = "Unable to create this server right now.",
+						None => self.status = "join-server-customize-unable-to-create",
 					}
 				}
 			});
@@ -663,14 +673,14 @@ impl JoinDialog {
 											ui,
 											colors.positive,
 											online,
-											"Online",
+											"status-online",
 										);
 										ui.add_space(6.0);
 										crate::invites::dot_stat(
 											ui,
 											colors.muted,
 											members,
-											"Members",
+											"members",
 										);
 									});
 								}
@@ -764,7 +774,7 @@ impl JoinDialog {
 					))
 					.size(13.0)
 					.color(colors.link),
-					"https://discord.com/servers",
+					PUBLIC_SERVER_DIRECTORY,
 				);
 			});
 		(ready, member, loading, accepted, parsed)
@@ -779,7 +789,7 @@ impl JoinDialog {
 		commands: &mut Vec<Command>,
 	) {
 		let Some(code) = parsed else {
-			self.status = "Enter a valid Discord invite link or invite code.";
+			self.status = "join-server-status-invalid-invite";
 			return;
 		};
 		let command = if ready {
@@ -795,7 +805,7 @@ impl JoinDialog {
 				self.status = "";
 			}
 			None => {
-				self.status = "Unable to proceed. Check your connection or try again after the current request.";
+				self.status = "join-server-status-unable-to-proceed";
 			}
 		}
 	}
@@ -1031,6 +1041,45 @@ mod tests {
 			state.generation += 1;
 			frame(&ctx, &mut dialog, &mut state, &mut commands, size, vec![]);
 			assert!(dialog.generation.is_none());
+		}
+	}
+
+	#[test]
+	fn accept_icon_bounds_uri_and_dimensions() {
+		let ctx = egui::Context::default();
+		let mut dialog = JoinDialog::default();
+		dialog.open_picker(1);
+		let valid_uri = "data:image/png;base64,AAAA";
+		for (uri, size, accepted) in [
+			("not-a-data-uri", [64, 64], false),
+			(valid_uri, [0, 64], false),
+			(valid_uri, [64, 0], false),
+			(valid_uri, [513, 64], false),
+			(valid_uri, [64, 513], false),
+			(valid_uri, [512, 512], true),
+		] {
+			dialog.icon_requested = true;
+			dialog.icon_pending = true;
+			let request = dialog.take_icon_request().unwrap();
+			let mut output = ctx.run_ui(Default::default(), |ui| {
+				dialog.accept_icon(
+					ui.ctx(),
+					request,
+					Ok(Some((
+						uri.to_owned(),
+						egui::ColorImage::filled(size, egui::Color32::WHITE),
+					))),
+				);
+			});
+			output.textures_delta.clear();
+			assert_eq!(dialog.icon.is_some(), accepted, "{uri} {size:?}");
+			assert_eq!(dialog.icon_preview.is_some(), accepted, "{uri} {size:?}");
+			assert_eq!(
+				dialog.icon_error,
+				(!accepted).then_some("join-server-icon-too-large")
+			);
+			dialog.icon = None;
+			dialog.icon_preview = None;
 		}
 	}
 }

@@ -6,9 +6,93 @@ use super::{
 };
 
 impl MessagingUi {
+	pub(super) fn show_message_delete_confirmation(
+		&mut self,
+		ctx: &egui::Context,
+		state: &mut State,
+		commands: &mut Vec<Command>,
+	) {
+		// Keeping an edit open must not keep its earlier delete intent alive after a
+		// channel, account, message revision or authorization change.
+		if self.empty_edit_delete.is_some_and(|(owner, revision)| {
+			owner.generation != state.generation
+				|| !self.editing.as_ref().is_some_and(|(c, m, text)| {
+					(*c, *m) == (owner.channel, owner.message) && text.trim().is_empty()
+				}) || Self::empty_edit_delete_revision(state, owner.channel, owner.message)
+				!= Some(revision)
+		}) {
+			self.empty_edit_delete = None;
+			self.focus_switched_composer = true;
+		}
+		if self.deleting.is_some_and(|(channel, message)| {
+			state.selected != Some(channel) || state.timeline.get(message).is_none()
+		}) {
+			self.deleting = None;
+		}
+		let empty_edit = self.empty_edit_delete;
+		let Some((channel, message)) = empty_edit
+			.map(|(owner, _)| (owner.channel, owner.message))
+			.or(self.deleting)
+		else {
+			return;
+		};
+		let allowed = state.can_delete(channel, message);
+		let fallback = self.language.text("delete-message-this-conversation");
+		let conversation = state
+			.channel(channel)
+			.map_or(fallback.as_str(), |c| c.name.as_str());
+		let mut confirm = dialog::Confirm::new(
+			(
+				"delete-message",
+				state.generation,
+				channel,
+				message,
+				empty_edit.map(|(_, revision)| revision),
+			),
+			self.language.text("delete-message-confirm-title"),
+			crate::i18n::translate_args(
+				"delete-message-confirm-body",
+				&[("conversation", conversation)],
+			),
+		)
+		.danger()
+		.confirm_label(self.language.text("delete-message-confirm-action"))
+		.cancel_label(self.language.text("delete-message-keep-action"))
+		.enabled(allowed);
+		if !allowed {
+			confirm = confirm.note(
+				dialog::Level::Warning,
+				self.language.text("delete-message-unavailable"),
+			);
+		}
+		if let Some(choice) = confirm.show(ctx) {
+			let issued = if choice == dialog::Choice::Confirmed
+				&& let Some(command) = state.prepare_delete(channel, message)
+			{
+				commands.push(command);
+				true
+			} else {
+				false
+			};
+			if empty_edit.is_some() {
+				self.empty_edit_delete = None;
+				if issued {
+					self.editing = None;
+					self.edit_sent = None;
+				}
+				self.focus_switched_composer = true;
+			}
+			self.deleting = None;
+		}
+	}
+
 	pub fn show(&mut self, ui: &mut egui::Ui, state: &mut State) -> Vec<Command> {
+		if std::mem::take(&mut self.clear_selection_cache) {
+			crate::select::clear(ui.ctx());
+		}
 		self.retire_watch_mute(state);
 		self.retire_menu_paste(state);
+		self.sync_spam_review(state);
 		message_menu::set_owner(
 			ui.ctx(),
 			message_menu::Owner {
@@ -150,16 +234,30 @@ impl MessagingUi {
 						.iter()
 						.any(|event| matches!(event, egui::Event::Ime(_)))
 			}) {
+			let text_focused = ui.ctx().egui_wants_keyboard_input();
 			let action = [
+				model::KeybindAction::NextChannel,
+				model::KeybindAction::PreviousChannel,
+				model::KeybindAction::NextServer,
+				model::KeybindAction::PreviousServer,
 				model::KeybindAction::NextUnreadConversation,
 				model::KeybindAction::PreviousUnreadConversation,
 				model::KeybindAction::JumpToUnread,
+				model::KeybindAction::MarkServerRead,
+				model::KeybindAction::TogglePins,
+				model::KeybindAction::ToggleMembers,
+				model::KeybindAction::ToggleInbox,
+				model::KeybindAction::OpenSettings,
 			]
 			.into_iter()
 			.find(|action| {
-				ui.input_mut(|input| {
-					crate::keybinds::pressed_exact(input, self.keybinds.chord(*action))
-				})
+				let chord = self.keybinds.chord(*action);
+				// Plain or shift-only shortcuts (like Shift+Escape) skip active text input.
+				let needs_free_focus = chord.modifiers
+					& (model::keybinds::PRIMARY | model::keybinds::ALT | model::keybinds::CTRL)
+					== 0;
+				(!text_focused || !needs_free_focus)
+					&& ui.input_mut(|input| crate::keybinds::pressed_exact(input, chord))
 			});
 			match action {
 				Some(model::KeybindAction::JumpToUnread) => {
@@ -168,7 +266,10 @@ impl MessagingUi {
 					}
 					ui.ctx().request_repaint();
 				}
-				Some(action) => {
+				Some(
+					action @ (model::KeybindAction::NextUnreadConversation
+					| model::KeybindAction::PreviousUnreadConversation),
+				) => {
 					if let Some(channel) = state.next_unread_channel(
 						action == model::KeybindAction::PreviousUnreadConversation,
 					) {
@@ -178,7 +279,91 @@ impl MessagingUi {
 						}
 					}
 				}
-				None => {}
+				Some(
+					action @ (model::KeybindAction::NextChannel
+					| model::KeybindAction::PreviousChannel),
+				) => {
+					let scope_guild = self.guild.or_else(|| {
+						state
+							.selected
+							.and_then(|id| state.channel(id))
+							.and_then(|c| c.guild)
+					});
+					if let Some(channel) = state.next_channel_in_scope(
+						scope_guild,
+						action == model::KeybindAction::PreviousChannel,
+					) {
+						self.guild = state.channel(channel).and_then(|c| c.guild);
+						if let Some(command) = state.select(channel) {
+							commands.push(command);
+						}
+						ui.ctx().request_repaint();
+					}
+				}
+				Some(
+					action @ (model::KeybindAction::NextServer
+					| model::KeybindAction::PreviousServer),
+				) => {
+					if let Some(next_guild) = state.next_guild_in_rail(
+						self.guild,
+						action == model::KeybindAction::PreviousServer,
+					) {
+						self.guild = next_guild;
+						self.search.open = false;
+						match next_guild {
+							Some(guild) => {
+								if let Some(command) = state.select_guild(guild) {
+									commands.push(command);
+								}
+							}
+							None => {
+								if let Some(command) = state.open_messages() {
+									commands.push(command);
+								}
+							}
+						}
+						ui.ctx().request_repaint();
+					}
+				}
+				Some(model::KeybindAction::MarkServerRead) => {
+					if let Some(guild) = self.guild
+						&& let Some(command) = state.prepare_mark_guild_read(guild)
+					{
+						commands.push(command);
+						ui.ctx().request_repaint();
+					}
+				}
+				Some(model::KeybindAction::TogglePins) => {
+					if state.selected.is_some()
+						&& (state.can_search() || (self.search.open && self.search.pins()))
+						&& self.search.toggle(true)
+						&& let Some(command) = state.request_pins()
+					{
+						commands.push(command);
+					}
+					ui.ctx().request_repaint();
+				}
+				Some(model::KeybindAction::ToggleMembers) => {
+					if state.selected.is_some() {
+						let shown = self.members_preference(state);
+						*shown = !*shown;
+						self.members_narrow_open = *shown;
+						ui.ctx().request_repaint();
+					}
+				}
+				Some(model::KeybindAction::ToggleInbox) => {
+					if self.inbox_open {
+						self.inbox_open = false;
+					} else {
+						self.open_inbox(state, &mut commands);
+					}
+					ui.ctx().request_repaint();
+				}
+				Some(model::KeybindAction::OpenSettings) => {
+					self.settings.open = true;
+					ui.ctx().request_repaint();
+				}
+				Some(_) | None => {}
 			}
 		}
 		self.sync_voice_connection(state);
@@ -221,6 +406,15 @@ impl MessagingUi {
 		) && let Err(error) = self.apply_extension_effect(&ctx, state, effect, &mut commands)
 		{
 			self.extensions.report_error(error);
+		}
+		if self
+			.extensions
+			.take_workspace_discard_notice(state.generation)
+		{
+			self.toasts.push(
+				design::Level::Info,
+				crate::i18n::translate("extension-result-discarded"),
+			);
 		}
 		self.keybinds_shortcut(&ctx);
 		self.theme_preview_navigation(ui);
@@ -283,6 +477,13 @@ impl MessagingUi {
 			}
 			ui.disable();
 		}
+		if settings_open || self.switcher.is_open() || self.compact_navigation_open {
+			self.staged_image = None;
+		}
+		let image_open = self.show_staged_image(&ctx, state);
+		if image_open {
+			ui.disable();
+		}
 		// Foreground confirmation handles Escape before background search/archive shortcuts.
 		self.confirm_friend_removal(&ctx, state, &mut commands);
 		if let Some(link) = self
@@ -321,6 +522,7 @@ impl MessagingUi {
 		let colors = crate::design::palette(ui);
 		let background = crate::design::window_palette(ui);
 		if !settings_open
+			&& !image_open
 			&& !self.switcher.is_open()
 			&& !self.ime_active
 			&& ctx.input(|input| {
@@ -406,10 +608,10 @@ impl MessagingUi {
 						} else {
 							"workspace-navigation"
 						};
-						if ui.button(language.text(key)).clicked() {
+						if design::text_action(ui, key).clicked() {
 							self.compact_navigation_open = !self.compact_navigation_open;
 						}
-						ui.add(egui::Label::new(design::medium(ui, &title, 13.0)).truncate());
+						design::truncated_label(ui, design::medium(ui, &title, 13.0));
 					})
 				});
 		} else {
@@ -562,6 +764,10 @@ impl MessagingUi {
 		if let Some((guild, channel)) = self.channel_menu.invite_requested.take() {
 			self.server_menu.open_invite(state, guild, channel);
 		}
+		if let Some(channel) = self.channel_menu.voice_status_requested.take() {
+			self.open_voice_status_editor(state, channel);
+		}
+		self.show_voice_status_dialog(&ctx, state, &mut commands);
 		self.server_menu
 			.show(&ctx, state, self.guild, &mut commands, &mut self.avatars);
 		if let Some(guild) = self.server_menu.guide_requested.take()
@@ -572,6 +778,13 @@ impl MessagingUi {
 
 		if let Some(guild) = self.server_menu.events_requested.take() {
 			self.community_ui.open_events(state, guild, &mut commands);
+		}
+		if let Some((generation, guild)) = self.server_menu.create_event_requested.take()
+			&& generation == state.generation
+			&& self.guild == Some(guild)
+		{
+			self.community_ui
+				.open_create_event(state, guild, &mut commands);
 		}
 		self.community_ui.show(&ctx, state, &mut commands);
 		if let Some(guild) = self.server_menu.browse_requested.take() {
@@ -598,10 +811,8 @@ impl MessagingUi {
 			self.focus_switched_composer =
 				state.browse_channels.is_none() && state.selected.is_some();
 		}
-		if let Some(guild) = self.server_menu.settings_requested.take()
-			&& let Some(command) = self.preview_server_settings(state, guild)
-		{
-			commands.push(command);
+		if let Some(request) = self.server_menu.settings_requested.take() {
+			commands.extend(self.open_server_settings_request(state, request));
 		}
 		if let Some(guild) = self.server_menu.mark_read_requested.take()
 			&& let Some(command) = state.prepare_mark_guild_read(guild)
@@ -667,21 +878,43 @@ impl MessagingUi {
 			self.browse_channels.focus_search();
 		}
 		self.search.sync(&ctx, state, &mut commands);
-		let search_open = !navigation_page
+		let member_destination = self.guild_member_view_channel(state);
+		let complete_roster =
+			member_destination.and_then(|channel| state.complete_server_roster(channel));
+		if member_destination.is_none() {
+			self.guild_members_view = None;
+		}
+		let search_open = member_destination.is_none()
+			&& !navigation_page
 			&& !browsing_channels
 			&& self.search.results_visible(state)
 			&& state.selected.is_some()
 			&& !selected_voice;
-		let show_members = !navigation_page
+		let docked_mod_view = self.mod_view.active()
+			&& !navigation_page
+			&& !search_open
+			&& !browsing_channels
+			&& !selected_voice
+			&& ui.available_width() >= 690.0;
+		if docked_mod_view
+			&& let Some(intent) = self.mod_view.show_in(Some(ui), &ctx, state, &mut commands)
+		{
+			self.apply_mod_view_intent(intent, state, &mut commands);
+		}
+		let show_members = !docked_mod_view
+			&& !navigation_page
 			&& !browsing_channels
 			&& !selected_voice
 			&& !search_open
 			&& state.selected.is_some()
-			&& if wide_members {
-				*self.members_preference(state)
-			} else {
-				self.members_narrow_open
-			};
+			&& (member_destination.is_some()
+				|| if wide_members {
+					*self.members_preference(state)
+				} else {
+					self.members_narrow_open
+				});
+		let search_full = search_open && ui.available_width() < 540.0;
+		self.search.workspace_full = search_full;
 		if search_open {
 			self.channel_header(
 				ui,
@@ -692,10 +925,11 @@ impl MessagingUi {
 				true,
 				&mut commands,
 			);
-			let width = if wide_members {
-				search::PANE_WIDTH.min(ui.available_width() * 0.45)
+			let workspace = ui.available_width().max(1.0);
+			let width = if workspace < 540.0 {
+				workspace
 			} else {
-				(ui.available_width() * 0.6).max(240.0)
+				search::PANE_WIDTH.min(workspace * 0.5).max(260.0)
 			};
 			egui::Panel::right("search-pane")
 				.resizable(false)
@@ -754,21 +988,53 @@ impl MessagingUi {
 							}),
 					)
 					.show(ui, |ui| {
+						if let Some(channel) = member_destination {
+							ui.horizontal_wrapped(|ui| {
+								ui.strong(language.text(if complete_roster.is_some() {
+									"sidebar-server-roster"
+								} else {
+									"sidebar-channel-members"
+								}));
+								if design::text_action(ui, "sidebar-members-close").clicked() {
+									self.guild_members_view = None;
+								}
+							});
+							ui.small(Self::member_view_summary(state, channel, complete_roster));
+							Self::load_full_roster_action(ui, state, channel, &mut commands);
+							ui.separator();
+						}
 						self.member_rows(ui, state, &mut commands);
 					});
 			} else {
-				let response = dialog::Dialog::new("members-narrow", language.text("members"))
-					.subtitle(language.text("members-description"))
-					.width(360.0)
-					.show(&ctx, |d| {
-						let max = (d.available_height() - 180.0).clamp(120.0, 620.0);
-						d.content(|ui| {
-							ui.set_max_height(max);
-							self.member_rows(ui, state, &mut commands);
-						});
+				let response = dialog::Dialog::new(
+					("members-narrow", self.guild_members_view),
+					language.text(match member_destination {
+						Some(_) if complete_roster.is_some() => "sidebar-server-roster",
+						Some(_) => "sidebar-channel-members",
+						None => "members",
+					}),
+				)
+				.subtitle(member_destination.map_or_else(
+					|| language.text("members-description"),
+					|channel| Self::member_view_summary(state, channel, complete_roster),
+				))
+				.width(360.0)
+				.show(&ctx, |d| {
+					let max = (d.available_height() - 180.0).clamp(120.0, 620.0);
+					d.content(|ui| {
+						ui.set_max_height(max);
+						if let Some(channel) = member_destination {
+							Self::load_full_roster_action(ui, state, channel, &mut commands);
+						}
+						self.member_rows(ui, state, &mut commands);
 					});
+				});
 				if response.close {
-					self.members_narrow_open = false;
+					if member_destination.is_some() {
+						self.guild_members_view = None;
+					} else {
+						self.members_narrow_open = false;
+					}
 				}
 			}
 		} else if state.members.is_some() {
@@ -786,7 +1052,7 @@ impl MessagingUi {
 					.inner_margin(0),
 			)
 			.show(ui, |ui| {
-				if navigation_page {
+				if navigation_page || search_full {
 					return;
 				}
 				if browsing_channels {
@@ -800,10 +1066,21 @@ impl MessagingUi {
 						self.guild,
 						(browse_shortcuts, self.show_hidden_channels),
 						&mut self.channel_menu,
+						&mut self.onboarding,
 						&mut commands,
 					);
 					return;
 				}
+				let (_, workspace_alpha) = design::destination_transition(
+					ui,
+					egui::Id::unique("workspace-destination"),
+					egui::Id::unique((
+						self.guild,
+						state.selected,
+						self.direct_requests_open(state),
+					)),
+				);
+				ui.multiply_opacity(workspace_alpha);
 				let message_surface =
 					design::section_surface(ui, background.chat, design::ImageSection::MessageList);
 				if design::has_section_background(ui)
@@ -816,33 +1093,38 @@ impl MessagingUi {
 					self.friends.presence_warning_dismissed = None;
 				}
 				let unavailable: Vec<_> = [
-					(warnings.read_state, "read status"),
-					(warnings.notifications, "notification settings"),
-					(warnings.sessions, "session status"),
-					(warnings.emojis, "some server emoji"),
-					(warnings.stickers, "some server stickers"),
-					(warnings.entries, "some malformed channels, DMs or contacts"),
+					(warnings.read_state, "startup-warning-read-state"),
+					(warnings.notifications, "startup-warning-notifications"),
+					(warnings.sessions, "startup-warning-sessions"),
+					(warnings.emojis, "startup-warning-emojis"),
+					(warnings.stickers, "startup-warning-stickers"),
+					(warnings.entries, "startup-warning-entries"),
 				]
 				.into_iter()
-				.filter_map(|(unavailable, label)| unavailable.then_some(label))
+				.filter(|&(unavailable, _)| unavailable)
+				.map(|(_, key)| language.text(key))
 				.collect();
 				if !unavailable.is_empty() {
+					let summary = crate::i18n::translate_args(
+						"startup-warning-partial-data",
+						&[("items", &unavailable.join(", "))],
+					)
+					.replace(['\u{2068}', '\u{2069}'], "");
 					egui::Frame::new()
 						.inner_margin(egui::Margin::symmetric(16, 6))
 						.show(ui, |ui| {
-							ui.colored_label(
-								colors.warning,
-								format!(
-									"Connected with some data unavailable: {}. Reconnect to retry.",
-									unavailable.join(", ")
-								),
-							);
+							design::notice(ui, design::Level::Warning, &summary);
 						});
 				}
 				if state.selected.is_none() && self.guild.is_none() {
 					self.call_bar(ui, state, &mut commands, None);
 					self.timeline.download.show_status(ui);
 					self.friends_page(ui, state, &mut commands);
+					return;
+				}
+				if let Some(channel) = state.selected.filter(|channel| state.spam_direct(*channel))
+				{
+					self.show_spam_direct(ui, state, channel, &mut commands);
 					return;
 				}
 				// In a DM call the header moves onto the call stage, shown while hovered.
@@ -863,10 +1145,8 @@ impl MessagingUi {
 					.and_then(|id| state.channel(id))
 					.and_then(|channel| channel.guild)
 					&& crate::server_access::AccessUi::banner(ui, state, guild)
-					&& let Some(command) = self.preview_server_settings(state, guild)
 				{
-					self.preview_server_safety();
-					commands.push(command);
+					commands.extend(self.open_server_safety(state, guild));
 				}
 				let message_fill = (design::has_section_background(ui)
 					&& state.selected.is_some()
@@ -923,13 +1203,14 @@ impl MessagingUi {
 					if let Some(field) = self.forum.paste.take() {
 						self.menu_paste = Some(field);
 					}
-					if let Some(field) =
-						[forum::title_id(), forum::body_id()]
-							.into_iter()
-							.find(|id| {
-								self.menu_paste.is_some_and(|(_, _, field)| field == *id)
-									|| ui.ctx().memory(|m| m.has_focus(*id))
-							}) {
+					if !image_open
+						&& let Some(field) =
+							[forum::title_id(), forum::body_id()]
+								.into_iter()
+								.find(|id| {
+									self.menu_paste.is_some_and(|(_, _, field)| field == *id)
+										|| ui.ctx().memory(|m| m.has_focus(*id))
+								}) {
 						let ctx = ui.ctx().clone();
 						self.clipboard_paste(
 							&ctx,
@@ -946,9 +1227,14 @@ impl MessagingUi {
 						&self.channel_preferences,
 						self.shortcuts_available(state),
 					);
+					let mut toggle_spoiler = None;
+					let mut preview = None;
 					let mut staged = forum::Staged {
 						files: &files,
 						textures: &textures,
+						spoilers: &self.attachment_spoilers,
+						toggle_spoiler: &mut toggle_spoiler,
+						preview: &mut preview,
 						choose: &mut self.attach_requested,
 						remove: &mut self.remove_attachment_index,
 						clear: &mut self.remove_attachment_requested,
@@ -962,6 +1248,28 @@ impl MessagingUi {
 						(&mut self.scroll, &mut staged, &mut self.avatars),
 						(&mut self.channel_menu, view),
 					);
+					if let Some(index) = toggle_spoiler {
+						self.toggle_attachment_spoiler(index, state.generation, channel);
+						ui.ctx().request_repaint();
+					}
+					if let Some((key, trigger)) = preview
+						&& !self.remove_attachment_requested
+						&& self.forum.can_preview_draft(channel)
+						&& state.selected == Some(channel)
+						&& let Some(index) = self
+							.attachment_spoilers
+							.iter()
+							.position(|entry| *entry == (key, false))
+						&& self.remove_attachment_index != Some(index)
+						&& let Some(Some(texture)) = textures.get(index)
+					{
+						self.open_staged_image(
+							ui.ctx(),
+							(state.generation, channel, key),
+							trigger,
+							texture,
+						);
+					}
 					return;
 				}
 				egui::Panel::bottom("composer")
@@ -1012,15 +1320,19 @@ impl MessagingUi {
 					match state.freshness {
 						Freshness::Fresh | Freshness::Loading => None,
 						Freshness::Stale if state.timeline.display_iter().next().is_some() => {
-							Some("Cached history · awaiting sync")
+							Some(language.text("conversation-notice-cached-history"))
 						}
 						Freshness::Stale => None,
-						Freshness::Unavailable => Some("Conversation unavailable"),
-					}
-					.map(str::to_owned),
-					state.read_state.status(channel).map(str::to_owned),
+						Freshness::Unavailable => {
+							Some(language.text("conversation-notice-unavailable"))
+						}
+					},
+					state
+						.read_state
+						.status(channel)
+						.map(crate::i18n::translate_if_key),
 					(state.archived_thread.is_some() && state.archived_thread == state.selected)
-						.then(|| "Opened from archive".to_owned()),
+						.then(|| language.text("conversation-notice-opened-from-archive")),
 				]
 				.into_iter()
 				.flatten()
@@ -1029,11 +1341,7 @@ impl MessagingUi {
 					egui::Frame::new()
 						.inner_margin(egui::Margin::symmetric(16, 4))
 						.show(ui, |ui| {
-							ui.label(
-								RichText::new(notices.join(" · "))
-									.size(11.0)
-									.color(colors.muted),
-							);
+							design::notice_banner(ui, &notices.join(" · "));
 						});
 				}
 				egui::Frame::new()
@@ -1070,6 +1378,14 @@ impl MessagingUi {
 						{
 							commands.push(command);
 						}
+						if let Some((id, action)) = self.timeline.polls.show_voters_dialog(
+							ui.ctx(),
+							state,
+							&mut self.avatars,
+						) && let Some(command) = state.prepare_poll(Some(id), action)
+						{
+							commands.push(command);
+						}
 						if let Some(id) = self.timeline.sticker_request.take() {
 							if let Some(command) = state.request_sticker(id) {
 								commands.push(command);
@@ -1090,9 +1406,18 @@ impl MessagingUi {
 							self.extensions
 								.invoke_message(action, text, state, ui.ctx());
 						}
-						if let Some((message, anchor, trigger)) =
-							self.timeline.reaction_picker.take()
-						{
+						// Both entry points can have been activated by the timeline above. Open the
+						// picker in this pass, before drawing overlays or moving on to the composer.
+						let toolbar_picker =
+							self.timeline
+								.reaction_picker
+								.take()
+								.filter(|(message, _, _)| {
+									state.can_open_reaction_picker(*message)
+										&& !state.reactions.busy()
+								});
+						let menu_picker = self.timeline.menu.take_picker(state);
+						if let Some((message, anchor, trigger)) = menu_picker.or(toolbar_picker) {
 							self.emoji_picker.dismiss(state, &mut commands);
 							self.reaction_picker
 								.open_reaction(state, message, anchor, trigger);
@@ -1477,13 +1802,20 @@ impl MessagingUi {
 					.sync(&ctx, state, channel, 0, &mut commands);
 			}
 		}
-		self.interaction_components.dialogs(
+		let mut modal_channel_ref = None;
+		self.interaction_components.dialogs_with_references(
 			&ctx,
 			state,
 			&mut commands,
 			&mut self.avatars,
 			&mut self.timeline.opening,
+			&mut self.profile,
+			&mut modal_channel_ref,
 		);
+		if let Some(id) = modal_channel_ref {
+			self.timeline.channel_reference = Some(id);
+			ctx.request_repaint();
+		}
 		self.interaction_file_request = self
 			.interaction_components
 			.file_request
@@ -1498,9 +1830,6 @@ impl MessagingUi {
 		}
 		if let Some((message, emoji)) = self.timeline.menu.reaction.take() {
 			self.timeline.reaction = Some((message, Some(emoji)));
-		}
-		if let Some(picker) = self.timeline.menu.picker.take() {
-			self.timeline.reaction_picker = Some(picker);
 		}
 		if let Some(url) = ctx
 			.data_mut(|data| data.remove_temp::<String>(egui::Id::unique("message-menu-open-link")))
@@ -1648,7 +1977,10 @@ impl MessagingUi {
 						model::Attachment {
 							id: Id(0),
 							filename: format!("avatar.{ext}"),
-							description: Some(format!("{}’s profile picture", user.name)),
+							description: Some(crate::i18n::translate_args(
+								"profile-avatar-alt",
+								&[("name", &user.name)],
+							)),
 							content_type: Some(format!("image/{ext}")),
 							size: 0,
 							media,
@@ -1670,7 +2002,10 @@ impl MessagingUi {
 						model::Attachment {
 							id: Id(0),
 							filename: format!("banner.{ext}"),
-							description: Some(format!("{}’s banner", user.name)),
+							description: Some(crate::i18n::translate_args(
+								"profile-banner-alt",
+								&[("name", &user.name)],
+							)),
 							content_type: Some(format!("image/{ext}")),
 							size: 0,
 							media,
@@ -1800,44 +2135,7 @@ impl MessagingUi {
 				}
 			}
 		}
-		if self.deleting.is_some_and(|(channel, message)| {
-			state.selected != Some(channel) || state.timeline.get(message).is_none()
-		}) {
-			self.deleting = None;
-		}
-		if let Some((channel, message)) = self.deleting {
-			let allowed = state.can_delete(channel, message);
-			let conversation = state
-				.channel(channel)
-				.map_or("this conversation", |c| c.name.as_str());
-			let mut confirm = dialog::Confirm::new(
-				"delete-message",
-				"Delete message?",
-				format!(
-					"This permanently removes the selected message from {conversation} for everyone."
-				),
-			)
-			.danger()
-			.confirm_label("Delete")
-			.cancel_label("Keep Message")
-			.enabled(allowed);
-			if !allowed {
-				confirm = confirm.note(
-					dialog::Level::Warning,
-					"Deleting this message is unavailable.",
-				);
-			}
-			match confirm.show(&ctx) {
-				Some(dialog::Choice::Confirmed) => {
-					if let Some(command) = state.prepare_delete(channel, message) {
-						commands.push(command);
-					}
-					self.deleting = None;
-				}
-				Some(dialog::Choice::Cancelled) => self.deleting = None,
-				None => {}
-			}
-		}
+		self.show_message_delete_confirmation(&ctx, state, &mut commands);
 		self.apply_stream_preview_watch(state, &mut commands);
 		self.show_call_switch(&ctx, state, &mut commands);
 		self.mentions_inbox(&ctx, state, &mut commands);
@@ -1853,11 +2151,253 @@ impl MessagingUi {
 			) {
 			commands.push(command);
 		}
+		if let Some((generation, guild)) = self.boost_overview {
+			if generation == state.generation
+				&& self.guild == Some(guild)
+				&& let Some(server) = state.guild(guild)
+			{
+				let modal = dialog::Dialog::new(
+					("server-boosts", generation, guild),
+					language.text("sidebar-server-boosts"),
+				)
+				.subtitle(server.name.clone())
+				.width(440.0)
+				.show(&ctx, |d| {
+					d.content(|ui| {
+						let colors = design::palette(ui);
+						let (_, grad_end, boost_text) = crate::panels::boost_accent(ui);
+						let goal = state.server_boost_goal(guild);
+						let count = state.server_boost_count(guild);
+						let tier = state.server_boost_tier(guild);
+
+						egui::Frame::new()
+							.fill(design::mix(colors.raised, grad_end, 0.05))
+							.stroke(egui::Stroke::new(
+								1.0,
+								design::mix(colors.border, grad_end, 0.35),
+							))
+							.corner_radius(10)
+							.inner_margin(14)
+							.show(ui, |ui| {
+								ui.set_width(ui.available_width());
+								ui.horizontal(|ui| {
+									ui.spacing_mut().item_spacing.x = 12.0;
+									let (emblem, _) = ui.allocate_exact_size(
+										egui::Vec2::splat(38.0),
+										egui::Sense::hover(),
+									);
+									ui.painter().circle_filled(
+										emblem.center(),
+										19.0,
+										grad_end.gamma_multiply(0.16),
+									);
+									crate::icons::paint(
+										ui.painter(),
+										crate::icons::Icon::Sparkle,
+										egui::Rect::from_center_size(
+											emblem.center(),
+											egui::Vec2::splat(20.0),
+										),
+										boost_text,
+									);
+									ui.vertical(|ui| {
+										ui.spacing_mut().item_spacing.y = 4.0;
+										if let Some(goal) = goal {
+											let summary = crate::panels::boost_goal_label(goal);
+											ui.label(
+												design::semibold(ui, &summary, 16.0)
+													.color(colors.text_strong),
+											);
+										} else if let Some(count) = count {
+											ui.label(
+												design::semibold(
+													ui,
+													crate::panels::boost_count_label(state, count),
+													16.0,
+												)
+												.color(colors.text_strong),
+											);
+										} else {
+											design::hint(ui, "sidebar-boost-unknown");
+										}
+										if let Some(tier) = tier {
+											let badge = crate::i18n::translate_args(
+												"sidebar-boost-tier",
+												&[("tier", &tier.to_string())],
+											);
+											egui::Frame::new()
+												.fill(if tier > 0 {
+													grad_end.gamma_multiply(0.16)
+												} else {
+													colors.base
+												})
+												.corner_radius(10)
+												.inner_margin(egui::Margin::symmetric(8, 2))
+												.show(ui, |ui| {
+													ui.label(
+														design::semibold(ui, &badge, 12.0).color(
+															if tier > 0 {
+																boost_text
+															} else {
+																colors.muted
+															},
+														),
+													);
+												});
+										}
+									});
+								});
+								if let Some(goal) = goal {
+									let summary = crate::panels::boost_goal_label(goal);
+									ui.add_space(10.0);
+									crate::panels::boost_goal_meter(ui, goal, &summary);
+								}
+							});
+
+						if let Some(tier) = tier {
+							ui.add_space(10.0);
+							let gap = 8.0;
+							let avail = ui.available_width();
+							let stacked = avail < 280.0;
+							let tile_width = if stacked {
+								avail.max(60.0)
+							} else {
+								((avail - gap * 2.0) / 3.0).max(80.0)
+							};
+							let render_tiles = |ui: &mut egui::Ui| {
+								for (level, required) in [(1u8, 2u8), (2, 7), (3, 14)] {
+									let unlocked = tier >= level;
+									let fill = if unlocked {
+										design::mix(colors.raised, grad_end, 0.08)
+									} else {
+										colors.sidebar
+									};
+									let stroke = if unlocked {
+										design::mix(colors.border, grad_end, 0.45)
+									} else {
+										colors.border.gamma_multiply(0.65)
+									};
+									egui::Frame::new()
+										.fill(fill)
+										.stroke(egui::Stroke::new(1.0, stroke))
+										.corner_radius(8)
+										.inner_margin(10)
+										.show(ui, |ui| {
+											ui.set_width((tile_width - 22.0).max(40.0));
+											ui.vertical(|ui| {
+												ui.spacing_mut().item_spacing.y = 3.0;
+												ui.horizontal(|ui| {
+													ui.label(
+														design::semibold(
+															ui,
+															format!("LVL {level}"),
+															12.5,
+														)
+														.color(if unlocked {
+															boost_text
+														} else {
+															colors.muted
+														}),
+													);
+													if unlocked {
+														ui.with_layout(
+															egui::Layout::right_to_left(
+																egui::Align::Center,
+															),
+															|ui| {
+																crate::icons::inline(
+																	ui,
+																	crate::icons::Icon::Check,
+																	13.0,
+																	boost_text,
+																);
+															},
+														);
+													}
+												});
+												ui.label(
+													RichText::new(format!("{required} boosts"))
+														.size(12.0)
+														.color(if unlocked {
+															colors.text
+														} else {
+															colors.muted
+														}),
+												);
+											});
+										});
+								}
+							};
+							if stacked {
+								ui.vertical(|ui| {
+									ui.spacing_mut().item_spacing.y = gap;
+									render_tiles(ui);
+								});
+							} else {
+								ui.horizontal(|ui| {
+									ui.spacing_mut().item_spacing.x = gap;
+									render_tiles(ui);
+								});
+							}
+							ui.add_space(8.0);
+							if let Some((next, required)) = next_boost_level(tier) {
+								ui.label(
+									RichText::new(crate::i18n::translate_args(
+										"sidebar-boost-level-requirement",
+										&[
+											("tier", &next.to_string()),
+											("count", &required.to_string()),
+										],
+									))
+									.size(12.5)
+									.color(colors.text),
+								);
+							} else if tier == 3 {
+								design::hint(ui, "sidebar-boost-top-tier");
+							}
+						}
+
+						ui.add_space(8.0);
+						egui::Frame::new()
+							.fill(colors.base)
+							.corner_radius(8)
+							.inner_margin(10)
+							.show(ui, |ui| {
+								ui.set_width(ui.available_width());
+								ui.vertical(|ui| {
+									ui.spacing_mut().item_spacing.y = 4.0;
+									if goal.is_none() {
+										design::hint(
+											ui,
+											if !state.gateway_connected {
+												"sidebar-boost-goal-offline"
+											} else if state.freshness != model::Freshness::Fresh {
+												"sidebar-boost-goal-syncing"
+											} else {
+												"sidebar-boost-goal-unknown"
+											},
+										);
+									}
+									design::hint(ui, "sidebar-boost-level-allocation");
+								});
+							});
+					});
+					d.footer(|ui| {
+						dialog::action(ui, "server-events-done", dialog::Action::Neutral).clicked()
+					})
+				});
+				if modal.close || modal.inner {
+					self.boost_overview = None;
+				}
+			} else {
+				self.boost_overview = None;
+			}
+		}
 		if let Some(notice) = self.mod_view.take_notice() {
 			self.toasts
 				.push(design::Level::Warning, crate::i18n::translate(notice));
 		}
-		if let Some(intent) = self.mod_view.show(&ctx, state, &mut commands) {
+		if !docked_mod_view && let Some(intent) = self.mod_view.show(&ctx, state, &mut commands) {
 			self.apply_mod_view_intent(intent, state, &mut commands);
 			ctx.request_repaint();
 		}
@@ -1908,5 +2448,147 @@ impl MessagingUi {
 		}
 		self.retire_menu_paste(state);
 		commands
+	}
+
+	#[cfg(any(test, feature = "demo"))]
+	pub fn preview_boost_overview(&mut self, state: &State, guild: Id) {
+		self.guild = Some(guild);
+		self.boost_overview = Some((state.generation, guild));
+	}
+}
+
+// Published level thresholds, not the Boost Goal or a remaining balance.
+fn next_boost_level(tier: u8) -> Option<(u8, u8)> {
+	match tier {
+		0 => Some((1, 2)),
+		1 => Some((2, 7)),
+		2 => Some((3, 14)),
+		_ => None,
+	}
+}
+
+#[cfg(test)]
+#[test]
+fn boost_tier_requirements_do_not_extrapolate_past_level_three() {
+	assert_eq!(
+		(0..=4).map(next_boost_level).collect::<Vec<_>>(),
+		[Some((1, 2)), Some((2, 7)), Some((3, 14)), None, None]
+	);
+}
+
+#[cfg(test)]
+#[test]
+fn guild_banner_renders_taller_with_bottom_fade_and_unified_boost_card() {
+	let mut state = test_support::demo_state();
+	state.gateway_connected = true;
+	state.freshness = model::Freshness::Fresh;
+	state.apply(client_core::Envelope {
+		generation: state.generation,
+		event: client_core::Event::GuildChanged(model::GuildPatch {
+			id: Id(10),
+			banner: model::Patch::Value("a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4".into()),
+			boost_count: model::Patch::Value(8),
+			boost_tier: model::Patch::Value(2),
+			boost_progress_visible: model::Patch::Absent,
+			boost_tier_override: model::Patch::Absent,
+			boost_game_servers: model::Patch::Absent,
+			default_message_notifications: model::Patch::Absent,
+			name: model::Patch::Absent,
+			icon: model::Patch::Absent,
+		}),
+	});
+	let mut view = MessagingUi {
+		guild: Some(Id(10)),
+		..Default::default()
+	};
+	let ctx = egui::Context::default();
+	let run = |ctx: &egui::Context, view: &mut MessagingUi, state: &mut State| {
+		let input = egui::RawInput {
+			screen_rect: Some(egui::Rect::from_min_size(
+				egui::Pos2::ZERO,
+				egui::vec2(1120.0, 760.0),
+			)),
+			..Default::default()
+		};
+		let mut out = ctx.run_ui(input, |ui| {
+			let _ = view.show(ui, state);
+		});
+		out.textures_delta.clear();
+		out
+	};
+	let _ = run(&ctx, &mut view, &mut state);
+	let output = run(&ctx, &mut view, &mut state);
+
+	let mut has_faded_banner_mesh = false;
+	let mut labels: Vec<(String, egui::Rect)> = Vec::new();
+	fn inspect(
+		shape: &egui::Shape,
+		has_faded_banner_mesh: &mut bool,
+		labels: &mut Vec<(String, egui::Rect)>,
+	) {
+		match shape {
+			egui::Shape::Vec(shapes) => {
+				for child in shapes {
+					inspect(child, has_faded_banner_mesh, labels);
+				}
+			}
+			egui::Shape::Mesh(mesh)
+				if mesh.texture_id != egui::TextureId::default() && mesh.vertices.len() >= 4 =>
+			{
+				let bounds = mesh.calc_bounds();
+				let first_alpha = mesh.vertices.first().map(|v| v.color.a()).unwrap_or(0);
+				let last_alpha = mesh.vertices.last().map(|v| v.color.a()).unwrap_or(255);
+				if bounds.width() >= 200.0
+					&& bounds.bottom() >= 134.0
+					&& first_alpha == 255
+					&& last_alpha == 0
+				{
+					*has_faded_banner_mesh = true;
+				}
+			}
+			egui::Shape::Text(text) => {
+				labels.push((text.galley.text().to_owned(), text.visual_bounding_rect()));
+			}
+			_ => {}
+		}
+	}
+	for clipped in &output.shapes {
+		inspect(&clipped.shape, &mut has_faded_banner_mesh, &mut labels);
+	}
+	assert!(
+		has_faded_banner_mesh,
+		"expected tall guild banner with textured opacity fade down to alpha=0"
+	);
+	assert!(
+		labels.iter().any(|(text, _)| text == "Server Boosts"),
+		"expected Server Boosts title in sidebar card"
+	);
+	assert!(
+		labels.iter().any(|(text, _)| text == "8"),
+		"expected compact boost count badge in sidebar card"
+	);
+	let expected_tier = crate::i18n::translate_args("sidebar-boost-tier", &[("tier", "2")]);
+	let old_hint = crate::i18n::translate_args("sidebar-boost-count", &[("count", "8")]);
+	assert!(
+		labels.iter().any(|(text, _)| text == &expected_tier),
+		"expected {expected_tier:?} label in sidebar card"
+	);
+	assert!(
+		!labels.iter().any(|(text, _)| text == &old_hint),
+		"old indented {old_hint:?} hint should no longer appear in the sidebar"
+	);
+
+	view.preview_boost_overview(&state, Id(10));
+	let modal_output = run(&ctx, &mut view, &mut state);
+	let mut modal_labels = Vec::new();
+	let mut ignored = false;
+	for clipped in &modal_output.shapes {
+		inspect(&clipped.shape, &mut ignored, &mut modal_labels);
+	}
+	for tier_tag in ["LVL 1", "LVL 2", "LVL 3"] {
+		assert!(
+			modal_labels.iter().any(|(text, _)| text == tier_tag),
+			"expected {tier_tag} tile in Server Boosts overview modal"
+		);
 	}
 }

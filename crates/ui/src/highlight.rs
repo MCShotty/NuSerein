@@ -1477,6 +1477,7 @@ fn char_len(bytes: &[u8], at: usize) -> usize {
 fn generic(syntax: &Syntax, code: &str, out: &mut Segments) {
 	let bytes = code.as_bytes();
 	let mut i = 0;
+	let mut no_rbrace_until = 0;
 	let mut line_start = true;
 	// The identifier after `fn`/`def`/`function` names a definition even before `<T>(`.
 	let mut after_definer = false;
@@ -1573,10 +1574,16 @@ fn generic(syntax: &Syntax, code: &str, out: &mut Segments) {
 		}
 		if syntax.dollar && byte == b'$' && i + 1 < bytes.len() {
 			let end = match bytes[i + 1] {
-				b'{' => bytes[i..line_end(bytes, i)]
-					.iter()
-					.position(|byte| *byte == b'}')
-					.map_or(i + 2, |offset| i + offset + 1),
+				b'{' if i < no_rbrace_until => i + 2,
+				b'{' => {
+					let end = line_end(bytes, i);
+					if let Some(offset) = bytes[i..end].iter().position(|byte| *byte == b'}') {
+						i + offset + 1
+					} else {
+						no_rbrace_until = end;
+						i + 2
+					}
+				}
 				next if is_ident_start(next) => ident_end(bytes, i + 1),
 				b'?' | b'@' | b'#' | b'!' | b'0'..=b'9' => i + 2,
 				_ => i + 1,
@@ -2179,5 +2186,37 @@ mod tests {
 			tokens(language, "");
 			tokens(language, "\u{1F600}");
 		}
+	}
+
+	#[test]
+	fn repeated_unclosed_shell_braces_tokenize_in_linear_time() {
+		let repeated = "${".repeat(4000);
+		let started = std::time::Instant::now();
+		let toks = tokens(Language::Shell, &repeated);
+		assert!(
+			started.elapsed() < std::time::Duration::from_millis(200),
+			"4000 contiguous unclosed ${{ tokens took {:?}",
+			started.elapsed()
+		);
+		assert_eq!(toks, [(repeated.as_str(), Token::Attribute)]);
+
+		let spaced = "${ ".repeat(4000);
+		let started = std::time::Instant::now();
+		let spaced_toks = tokens(Language::Shell, &spaced);
+		assert!(
+			started.elapsed() < std::time::Duration::from_millis(200),
+			"4000 spaced unclosed ${{ tokens took {:?}",
+			started.elapsed()
+		);
+		assert_eq!(spaced_toks.len(), 4000);
+		assert!(
+			spaced_toks
+				.iter()
+				.all(|&(slice, kind)| slice == "${" && kind == Token::Attribute)
+		);
+
+		let mixed = tokens(Language::Shell, "${ok} ${ ${x\n${next}");
+		assert!(mixed.contains(&("${ok}", Token::Attribute)));
+		assert!(mixed.contains(&("${next}", Token::Attribute)));
 	}
 }

@@ -365,7 +365,7 @@ impl State {
 					timeline,
 					parked: Instant::now(),
 					older_exhausted,
-					stale: self.freshness != Freshness::Fresh,
+					stale: self.freshness != Freshness::Fresh || self.timeline_unvalidated_load,
 					speculative: false,
 					validated: None,
 				});

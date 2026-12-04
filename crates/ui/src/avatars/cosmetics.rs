@@ -226,14 +226,28 @@ impl Avatars {
 				ready = false;
 				continue;
 			}
+			// Idle frames released after `IDLE_FRAMES` reload from the disk cache without
+			// counting against the pool-eviction guard.
+			if self.released.contains(&key) {
+				if self.effect_decoding.len() < 256 {
+					ready = false;
+					self.request(key.clone());
+					if self.attempts.contains_key(&key) {
+						self.released.remove(&key);
+						self.effect_decoding.insert(key);
+					}
+				}
+				continue;
+			}
 			// Frames lost a second time cannot fit beside the other layers; play it still.
 			if self.effect_reloaded.contains(&key) {
 				continue;
 			}
-			ready = false;
-			// Frames released while idle, discarded when animation was toggled or evicted from
-			// the pool: decode them again, once.
+			// Frames discarded when animation was toggled or evicted from the pool: decode
+			// them again, once. If either cap blocks a reload, keep `ready` so the static
+			// preview frame renders instead of blanking forever.
 			if self.effect_decoding.len() < 256 && self.effect_reloaded.len() < 256 {
+				ready = false;
 				self.request(key.clone());
 				// Only a queued request is pending; a full queue retries next frame.
 				if self.attempts.contains_key(&key) {
@@ -795,6 +809,109 @@ mod tests {
 		assert!(!ready(&mut avatars));
 		assert_eq!(avatars.take_requests(), std::slice::from_ref(&key));
 		avatars.accept(&ctx, key.clone(), None);
+		assert!(!avatars.effect_decoding.contains(&key));
+	}
+
+	#[test]
+	fn effects_reopen_repeatedly_after_idle_release_and_never_blank_at_reload_cap() {
+		let ctx = egui::Context::default();
+		let effect = ProfileEffect {
+			sku: Id(2),
+			title: String::new(),
+			label: String::new(),
+			still: None,
+			layers: vec![model::EffectLayer {
+				asset: model::EffectAsset {
+					shop: false,
+					hash: "b".repeat(64),
+				},
+				looping: true,
+				position: [0, 0],
+				size: model::EFFECT_CANVAS,
+				start_ms: 0,
+				duration_ms: 500,
+				loop_delay_ms: 0,
+				z: 0,
+			}],
+		};
+		let key = effect.layers[0].asset.key();
+		let mut avatars = Avatars::default();
+		avatars.set_animation(true);
+		let ready = |avatars: &mut Avatars| {
+			let mut ready = false;
+			ctx.run_ui(Default::default(), |ui| {
+				ready = avatars.effect_ready(ui, &effect, false);
+			})
+			.drop_without_applying_deltas();
+			ready
+		};
+		let deliver = |avatars: &mut Avatars, key: &str| {
+			avatars.accept(
+				&ctx,
+				key.to_owned(),
+				Some(ColorImage::filled([4, 4], Color32::WHITE)),
+			);
+			avatars.accept_animation(
+				key.to_owned(),
+				vec![
+					(
+						Duration::from_millis(50),
+						std::sync::Arc::new(ColorImage::filled([4, 4], Color32::WHITE)),
+					),
+					(
+						Duration::from_millis(50),
+						std::sync::Arc::new(ColorImage::filled([4, 4], Color32::BLACK)),
+					),
+				],
+			);
+		};
+		for open in 0..4 {
+			assert!(!ready(&mut avatars), "open {open} waits for frames");
+			assert_eq!(avatars.take_requests(), std::slice::from_ref(&key));
+			deliver(&mut avatars, &key);
+			assert!(ready(&mut avatars), "open {open} plays");
+			assert!(avatars.animations.contains_key(&key));
+			assert!(!avatars.effect_reloaded.contains(&key));
+			assert!(!avatars.effect_decoding.contains(&key));
+			avatars.release_idle(Instant::now() + crate::avatars::IDLE_FRAMES);
+			assert!(!avatars.animations.contains_key(&key));
+			assert!(avatars.released.contains(&key));
+		}
+
+		// Even if `effect_reloaded` reaches 256, an uncached-frames layer stays ready so
+		// `paint_effect` renders its static preview frame instead of blanking forever.
+		avatars.released.remove(&key);
+		for index in 0..256 {
+			avatars
+				.effect_reloaded
+				.insert(format!("effect-{index:064x}"));
+		}
+		assert!(ready(&mut avatars));
+		let card = Rect::from_min_size(Pos2::ZERO, vec2(225.0, 440.0));
+		let output = ctx.run_ui(Default::default(), |ui| {
+			avatars.paint_effect(
+				ui,
+				&effect,
+				card,
+				Some(Duration::from_millis(model::EFFECT_INTRO_MS)),
+				1.0,
+				false,
+			);
+		});
+		assert!(
+			output
+				.shapes
+				.iter()
+				.any(|clipped| matches!(clipped.shape, Shape::Mesh(_))),
+			"static preview frame must render when reload cap is full"
+		);
+		output.drop_without_applying_deltas();
+
+		// Expiring textures prunes `effect_reloaded` and `effect_decoding`.
+		avatars.effect_reloaded.insert(key.clone());
+		avatars.effect_decoding.insert(key.clone());
+		avatars.release_idle(Instant::now() + Duration::from_secs(60));
+		assert!(!avatars.effect_reloaded.contains(&key));
 		assert!(!avatars.effect_decoding.contains(&key));
 	}
 

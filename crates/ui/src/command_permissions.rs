@@ -28,8 +28,7 @@ impl PermissionsUi {
 	pub fn rejected(&mut self) {
 		self.submitted = false;
 		self.reload_required = true;
-		self.error =
-			Some("Could not save permissions; your draft is retained. Check access and reload.");
+		self.error = Some("command-permissions-save-rejected");
 	}
 	pub fn has_changes(&self) -> bool {
 		self.baseline != self.draft || self.submitted
@@ -50,7 +49,7 @@ impl PermissionsUi {
 			};
 		}
 		if !state.can_manage_command_permissions(guild) {
-			ui.weak("Manage Server and Manage Roles are required to edit command permissions.");
+			ui.weak(crate::i18n::translate("command-permissions-no-permission"));
 			return None;
 		}
 		self.member_popup = false;
@@ -80,22 +79,29 @@ impl PermissionsUi {
 			}
 		}
 		ui.separator();
-		ui.heading("Command permissions");
-		ui.weak(
-			"Set who can use this app and where. Individual commands can override its defaults.",
-		);
+		ui.heading(crate::i18n::translate("command-permissions-heading"));
+		ui.weak(crate::i18n::translate("command-permissions-description"));
 		if let Some(error) = self.error.or(state.server_admin.error) {
-			ui.colored_label(crate::design::palette(ui).danger, error);
+			ui.colored_label(
+				crate::design::palette(ui).danger,
+				crate::i18n::translate_if_key(error),
+			);
 		}
 		if self.reload_required {
-			ui.weak("Reload command permissions before saving again. Your draft is retained.");
+			ui.weak(crate::i18n::translate(
+				"command-permissions-reload-required",
+			));
 		}
 		ui.horizontal_wrapped(|ui| {
 			if ui
-				.add_enabled(
-					!state.server_admin.pending,
-					egui::Button::new("Reload command permissions"),
-				)
+				.add_enabled_ui(!state.server_admin.pending, |ui| {
+					crate::design::button(
+						ui,
+						"command-permissions-reload",
+						crate::design::ButtonKind::Outline,
+					)
+				})
+				.inner
 				.clicked()
 			{
 				action = Some(m::Action::Load { application: app });
@@ -112,28 +118,37 @@ impl PermissionsUi {
 			return Some(m::Action::Load { application: app });
 		}
 		let Some(snapshot) = snapshot else {
-			ui.weak("Permissions have not loaded. Reload to try again.");
+			ui.weak(crate::i18n::translate("command-permissions-not-loaded"));
 			return action;
 		};
 		let mut selected = self.selected.unwrap_or(app);
 		egui::ComboBox::from_id_salt(("admin-command", app))
 			.selected_text(if selected == app {
-				"All commands · App defaults"
+				crate::i18n::translate("command-permissions-all-commands")
 			} else {
 				snapshot
 					.commands
 					.iter()
 					.find(|row| row.id == selected)
-					.map_or("Unavailable command", |row| row.name.as_str())
+					.map_or_else(
+						|| crate::i18n::translate("command-permissions-unavailable-command"),
+						|row| row.name.clone(),
+					)
 			})
 			.show_ui(ui, |ui| {
 				ui.add(
 					egui::TextEdit::singleline(&mut self.search)
-						.hint_text("Search commands")
+						.hint_text(crate::i18n::translate(
+							"command-permissions-search-commands",
+						))
 						.char_limit(100),
 				);
 				ui.add_enabled_ui(!self.has_changes(), |ui| {
-					ui.selectable_value(&mut selected, app, "All commands · App defaults");
+					ui.selectable_value(
+						&mut selected,
+						app,
+						crate::i18n::translate("command-permissions-all-commands"),
+					);
 					let query = self.search.to_lowercase();
 					for command in snapshot
 						.commands
@@ -155,7 +170,9 @@ impl PermissionsUi {
 			self.draft = actual.clone();
 		}
 		let Some(baseline) = &self.baseline else {
-			ui.weak("This command no longer exists. Reload the application.");
+			ui.weak(crate::i18n::translate(
+				"command-permissions-command-missing",
+			));
 			return action;
 		};
 		let Some(draft) = &mut self.draft else {
@@ -168,13 +185,17 @@ impl PermissionsUi {
 		if stale {
 			ui.colored_label(
 				crate::design::palette(ui).warning,
-				"Permissions changed in another client. Your draft is retained; Reset loads the latest rules.",
+				crate::i18n::translate("command-permissions-stale-notice"),
 			);
 			if ui
-				.add_enabled(
-					!state.server_admin.pending,
-					egui::Button::new("Reapply my edits to the latest rules"),
-				)
+				.add_enabled_ui(!state.server_admin.pending, |ui| {
+					crate::design::button(
+						ui,
+						"command-permissions-reapply",
+						crate::design::ButtonKind::Outline,
+					)
+				})
+				.inner
 				.clicked()
 			{
 				reapply = true;
@@ -191,30 +212,55 @@ impl PermissionsUi {
 							.get(&guild)
 							.and_then(|g| g.roles.as_ref())
 							.and_then(|roles| roles.iter().find(|r| r.id == row.id))
-							.map_or_else(|| format!("Role {}", row.id), |r| r.name.clone()),
-						2 => state
-							.user
-							.as_ref()
-							.filter(|u| u.id == row.id)
-							.map_or_else(|| format!("Member {}", row.id), |u| u.name.clone()),
+							.map_or_else(
+								|| {
+									crate::i18n::translate_args(
+										"command-permissions-role-fallback",
+										&[("id", &row.id.to_string())],
+									)
+								},
+								|r| r.name.clone(),
+							),
+						2 => state.user.as_ref().filter(|u| u.id == row.id).map_or_else(
+							|| {
+								crate::i18n::translate_args(
+									"command-permissions-member-fallback",
+									&[("id", &row.id.to_string())],
+								)
+							},
+							|u| u.name.clone(),
+						),
 						3 => {
 							if row.id == Id(guild.0.saturating_sub(1)) {
-								"All channels".into()
+								crate::i18n::translate("command-permissions-all-channels")
 							} else {
 								state.channel(row.id).map_or_else(
-									|| format!("Channel {}", row.id),
+									|| {
+										crate::i18n::translate_args(
+											"command-permissions-channel-fallback",
+											&[("id", &row.id.to_string())],
+										)
+									},
 									|c| c.name.clone(),
 								)
 							}
 						}
-						_ => format!("Unsupported target type {} · {}", row.kind, row.id),
+						_ => crate::i18n::translate_args(
+							"command-permissions-unsupported-target",
+							&[("kind", &row.kind.to_string()), ("id", &row.id.to_string())],
+						),
 					};
 					ui.label(label);
 					ui.add_enabled_ui(
 						(1..=3).contains(&row.kind) && !state.server_admin.pending,
 						|ui| {
-							ui.checkbox(&mut row.permission, "Allow");
-							if ui.button("Remove override").clicked() {
+							ui.checkbox(
+								&mut row.permission,
+								crate::i18n::translate("command-permissions-allow"),
+							);
+							if crate::design::text_action(ui, "command-permissions-remove-override")
+								.clicked()
+							{
 								remove = Some(index);
 							}
 						},
@@ -226,36 +272,49 @@ impl PermissionsUi {
 			draft.overrides.remove(index);
 		}
 		if draft.overrides.is_empty() {
-			ui.weak("No overrides · uses the app's defaults and the member's permissions.");
+			ui.weak(crate::i18n::translate("command-permissions-no-overrides"));
 		}
-		ui.weak(format!(
-			"{} / {} permission overrides{}",
-			draft.overrides.len(),
-			m::MAX_OVERRIDES,
+		ui.weak(crate::i18n::translate_args(
 			if draft.overrides.len() >= m::MAX_OVERRIDES {
-				" · remove an override before adding another"
+				"command-permissions-override-count-full"
 			} else {
-				""
-			}
+				"command-permissions-override-count"
+			},
+			&[
+				("count", &draft.overrides.len().to_string()),
+				("max", &m::MAX_OVERRIDES.to_string()),
+			],
 		));
 		ui.add_enabled_ui(
 			!state.server_admin.pending && draft.overrides.len() < m::MAX_OVERRIDES,
 			|ui| {
 				ui.horizontal_wrapped(|ui| {
 					egui::ComboBox::from_id_salt("command-target-kind")
-						.selected_text(match self.kind {
-							2 => "Member",
-							3 => "Channel",
-							_ => "Role",
-						})
+						.selected_text(crate::i18n::translate(match self.kind {
+							2 => "command-permissions-target-member",
+							3 => "command-permissions-target-channel",
+							_ => "command-permissions-target-role",
+						}))
 						.show_ui(ui, |ui| {
-							ui.selectable_value(&mut self.kind, 1, "Role");
-							ui.selectable_value(&mut self.kind, 2, "Member");
-							ui.selectable_value(&mut self.kind, 3, "Channel");
+							ui.selectable_value(
+								&mut self.kind,
+								1,
+								crate::i18n::translate("command-permissions-target-role"),
+							);
+							ui.selectable_value(
+								&mut self.kind,
+								2,
+								crate::i18n::translate("command-permissions-target-member"),
+							);
+							ui.selectable_value(
+								&mut self.kind,
+								3,
+								crate::i18n::translate("command-permissions-target-channel"),
+							);
 						});
 					ui.add(
 						egui::TextEdit::singleline(&mut self.target)
-							.hint_text("Target ID")
+							.hint_text(crate::i18n::translate("command-permissions-target-id-hint"))
 							.char_limit(20)
 							.desired_width(170.0),
 					);
@@ -275,102 +334,189 @@ impl PermissionsUi {
 						_ => false,
 					});
 					if ui
-						.add_enabled(valid, egui::Button::new("Add override"))
-						.clicked()
-						&& let Some(id) = id
-							&& !draft
-								.overrides
-								.iter()
-								.any(|r| r.id == id && r.kind == self.kind)
-							{
-								draft.overrides.push(m::Override {
-									id,
-									kind: self.kind,
-									permission: true,
-								});
-								self.target.clear();
-							}
+						.add_enabled_ui(valid, |ui| {
+							crate::design::button(
+								ui,
+								"command-permissions-add-override",
+								crate::design::ButtonKind::Outline,
+							)
+						})
+						.inner
+						.clicked() && let Some(id) = id
+						&& !draft
+							.overrides
+							.iter()
+							.any(|r| r.id == id && r.kind == self.kind)
+					{
+						draft.overrides.push(m::Override {
+							id,
+							kind: self.kind,
+							permission: true,
+						});
+						self.target.clear();
+					}
 				});
 				if self.kind == 2 {
-					ui.menu_button("Choose a member",|ui|{
-						self.member_popup=true;
-						if ui.add(egui::TextEdit::singleline(&mut self.member_query).hint_text("Search nickname or username").char_limit(64)).changed(){self.member_due=Some(ui.input(|input|input.time));}
-						let active=state.selected.filter(|id|state.channel(*id).and_then(|channel|channel.guild)==Some(guild) && state.can_view(*id));
-						if let Some(active)=active {
-							let lookup=&state.member_search[0];
-							if lookup.request.as_ref().is_some_and(|request|request.guild==guild && request.channel==active && request.query==self.member_query){
-								if !lookup.finished{ui.add(crate::design::Busy::new());}
-								if let Some(error)=lookup.error{ui.weak(error);if ui.button("Retry member search").clicked(){self.member_due=Some(0.0);}}
+					ui.menu_button(
+						crate::i18n::translate("command-permissions-choose-member"),
+						|ui| {
+							self.member_popup = true;
+							if ui
+								.add(
+									egui::TextEdit::singleline(&mut self.member_query)
+										.hint_text(crate::i18n::translate(
+											"command-permissions-search-member-hint",
+										))
+										.char_limit(64),
+								)
+								.changed()
+							{
+								self.member_due = Some(ui.input(|input| input.time));
 							}
-							egui::ScrollArea::vertical().max_height(260.0).show(ui,|ui|{
-								let matches=member_matches(state,active,&self.member_query);
-								if matches.is_empty(){ui.weak("No matching members. Type a name to search the server.");}
-								for(id,name,username) in matches {
-									if ui.selectable_label(false,format!("{name}  ·  @{username}")).clicked(){self.target=id.to_string();ui.close();}
-								}
+							let active = state.selected.filter(|id| {
+								state.channel(*id).and_then(|channel| channel.guild) == Some(guild)
+									&& state.can_view(*id)
 							});
-						}else{ui.weak("Open an accessible channel in this server to search members. An exact member ID can also be entered above.");}
-					});
+							if let Some(active) = active {
+								let lookup = &state.member_search[0];
+								if lookup.request.as_ref().is_some_and(|request| {
+									request.guild == guild
+										&& request.channel == active && request.query
+										== self.member_query
+								}) {
+									if !lookup.finished {
+										ui.add(crate::design::Busy::new());
+									}
+									if let Some(error) = lookup.error {
+										ui.weak(crate::i18n::translate_if_key(error));
+										if crate::design::button(
+											ui,
+											"command-permissions-retry-member-search",
+											crate::design::ButtonKind::Outline,
+										)
+										.clicked()
+										{
+											self.member_due = Some(0.0);
+										}
+									}
+								}
+								egui::ScrollArea::vertical()
+									.max_height(260.0)
+									.show(ui, |ui| {
+										let matches =
+											member_matches(state, active, &self.member_query);
+										if matches.is_empty() {
+											ui.weak(crate::i18n::translate(
+												"command-permissions-no-matching-members",
+											));
+										}
+										for (id, name, username) in matches {
+											if ui
+												.selectable_label(
+													false,
+													format!("{name}  ·  @{username}"),
+												)
+												.clicked()
+											{
+												self.target = id.to_string();
+												ui.close();
+											}
+										}
+									});
+							} else {
+								ui.weak(crate::i18n::translate(
+									"command-permissions-open-channel-to-search",
+								));
+							}
+						},
+					);
 				}
 				if self.kind == 1 {
-					ui.menu_button("Choose a role", |ui| {
-						if let Some(roles) = state
-							.permissions
-							.guilds
-							.get(&guild)
-							.and_then(|g| g.roles.as_ref())
-						{
-							for role in roles {
-								if ui.button(&role.name).clicked() {
-									self.target = role.id.to_string();
+					ui.menu_button(
+						crate::i18n::translate("command-permissions-choose-role"),
+						|ui| {
+							if let Some(roles) = state
+								.permissions
+								.guilds
+								.get(&guild)
+								.and_then(|g| g.roles.as_ref())
+							{
+								for role in roles {
+									if ui.selectable_label(false, &role.name).clicked() {
+										self.target = role.id.to_string();
+										ui.close();
+									}
+								}
+							}
+						},
+					);
+				}
+				if self.kind == 3 {
+					ui.menu_button(
+						crate::i18n::translate("command-permissions-choose-channel"),
+						|ui| {
+							for channel in state
+								.channels
+								.iter()
+								.filter(|c| c.guild == Some(guild) && state.can_view(c.id))
+							{
+								if ui.selectable_label(false, &channel.name).clicked() {
+									self.target = channel.id.to_string();
 									ui.close();
 								}
 							}
-						}
-					});
-				}
-				if self.kind == 3 {
-					ui.menu_button("Choose a channel", |ui| {
-						for channel in state
-							.channels
-							.iter()
-							.filter(|c| c.guild == Some(guild) && state.can_view(c.id))
-						{
-							if ui.button(&channel.name).clicked() {
-								self.target = channel.id.to_string();
-								ui.close();
-							}
-						}
-					});
+						},
+					);
 				}
 			},
 		);
 		if self.reset_defaults {
 			ui.group(|ui| {
-				ui.label(
-					"Remove all custom overrides from this selection? Save changes will apply the reset.",
-				);
-				if ui.button("Clear overrides in draft").clicked() {
-					draft.overrides.clear();
-					self.reset_defaults = false;
-				}
-				if ui.button("Cancel reset").clicked() {
-					self.reset_defaults = false;
-				}
+				ui.label(crate::i18n::translate(
+					"command-permissions-reset-defaults-prompt",
+				));
+				ui.horizontal_wrapped(|ui| {
+					if crate::design::button(
+						ui,
+						"command-permissions-clear-overrides",
+						crate::design::ButtonKind::Danger,
+					)
+					.clicked()
+					{
+						draft.overrides.clear();
+						self.reset_defaults = false;
+					}
+					if crate::design::button(
+						ui,
+						"command-permissions-cancel-reset",
+						crate::design::ButtonKind::Neutral,
+					)
+					.clicked()
+					{
+						self.reset_defaults = false;
+					}
+				});
 			});
 		}
 		let mut reset = false;
 		ui.horizontal_wrapped(|ui| {
 			if ui
-				.add_enabled(
+				.add_enabled_ui(
 					!stale
 						&& !self.reload_required
 						&& !state.server_admin.needs_refresh
 						&& (state.demo || state.gateway_connected)
 						&& !state.server_admin.pending
 						&& draft.valid() && !baseline.equivalent(draft),
-					egui::Button::new("Save changes"),
+					|ui| {
+						crate::design::button(
+							ui,
+							"command-permissions-save-changes",
+							crate::design::ButtonKind::Primary,
+						)
+					},
 				)
+				.inner
 				.clicked()
 			{
 				action = Some(m::Action::Save {
@@ -381,19 +527,27 @@ impl PermissionsUi {
 				self.submitted = true;
 			}
 			if ui
-				.add_enabled(
-					!state.server_admin.pending,
-					egui::Button::new("Reset draft"),
-				)
+				.add_enabled_ui(!state.server_admin.pending, |ui| {
+					crate::design::button(
+						ui,
+						"command-permissions-reset-draft",
+						crate::design::ButtonKind::Neutral,
+					)
+				})
+				.inner
 				.clicked()
 			{
 				reset = true;
 			}
 			if ui
-				.add_enabled(
-					!state.server_admin.pending,
-					egui::Button::new("Reset to defaults…"),
-				)
+				.add_enabled_ui(!state.server_admin.pending, |ui| {
+					crate::design::button(
+						ui,
+						"command-permissions-reset-defaults",
+						crate::design::ButtonKind::Outline,
+					)
+				})
+				.inner
 				.clicked()
 			{
 				self.reset_defaults = true;

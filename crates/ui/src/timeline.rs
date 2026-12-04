@@ -31,7 +31,7 @@ struct RevealScroll {
 #[derive(Default)]
 pub struct TimelineView {
 	restricted: crate::restricted::Visibility,
-	polls: crate::polls::Cards,
+	pub(super) polls: crate::polls::Cards,
 	pub(super) poll_action: Option<(Id, client_core::polls::Action)>,
 	pub(super) forward_request: Option<Id>,
 	pub(super) sticker_request: Option<Id>,
@@ -513,7 +513,16 @@ fn thread_card(
 ) -> egui::Response {
 	let width = ui.available_width().min(520.0);
 	let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 56.0), egui::Sense::click());
+	let activity_text = thread_activity(thread);
+	response.widget_info(|| {
+		egui::WidgetInfo::labeled(
+			egui::Role::Button,
+			true,
+			format!("{}, {activity_text}", thread.name),
+		)
+	});
 	let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+	let mut activity_elided = false;
 	if ui.is_rect_visible(rect) {
 		let hovered = response.hovered() || response.has_focus();
 		let painter = ui.painter();
@@ -524,6 +533,7 @@ fn thread_card(
 			egui::Stroke::new(1.0, colors.border),
 			egui::StrokeKind::Inside,
 		);
+		crate::design::focus_outline(ui, &response, 8);
 		let icon = egui::Rect::from_center_size(
 			egui::pos2(rect.left() + 26.0, rect.center().y),
 			egui::Vec2::splat(20.0),
@@ -561,119 +571,223 @@ fn thread_card(
 			name,
 			colors.text_strong,
 		);
-		let activity = egui::WidgetText::from(
-			RichText::new(thread_activity(thread))
-				.size(12.5)
-				.color(colors.muted),
-		)
-		.into_galley(
-			ui,
-			Some(egui::TextWrapMode::Truncate),
-			name_width,
-			egui::FontSelection::Default,
-		);
+		let activity =
+			egui::WidgetText::from(RichText::new(&activity_text).size(12.5).color(colors.muted))
+				.into_galley(
+					ui,
+					Some(egui::TextWrapMode::Truncate),
+					name_width,
+					egui::FontSelection::Default,
+				);
+		activity_elided = activity.elided;
 		painter.galley(
 			egui::pos2(text_left, rect.top() + 30.0),
 			activity,
 			colors.muted,
 		);
 	}
-	response.on_hover_text(crate::i18n::translate_args(
-		"timeline-open-thread",
-		&[("thread", &thread.name)],
-	))
+	let tip = crate::i18n::translate_args("timeline-open-thread", &[("thread", &thread.name)]);
+	if activity_elided {
+		response.on_hover_text(format!("{tip}\n{activity_text}"))
+	} else {
+		response.on_hover_text(tip)
+	}
 }
-/// The message a thread hangs off, shown above its replies like Discord's thread view.
-fn starter_row(
-	ui: &mut egui::Ui,
-	message: &Message,
-	state: &State,
-	avatars: &mut crate::avatars::Avatars,
-	width: f32,
-) {
-	let colors = crate::design::palette(ui);
-	egui::Frame::NONE
-		.inner_margin(egui::Margin {
-			left: 16,
-			right: 16,
-			top: group_gap(false),
-			bottom: 6,
-		})
-		.show(ui, |ui| {
-			ui.set_min_width((width - 32.0).max(1.0));
-			ui.spacing_mut().item_spacing = egui::vec2(16.0, 4.0);
-			ui.horizontal_top(|ui| {
-				avatars.show_plain(ui, &message.author, 40.0, state.demo);
-				ui.vertical(|ui| {
-					ui.set_width(ui.available_width());
-					ui.allocate_ui_with_layout(
-						egui::vec2(ui.available_width(), 22.0),
-						egui::Layout::left_to_right(egui::Align::Center),
-						|ui| {
-							ui.spacing_mut().item_spacing.x = 8.0;
-							crate::account_badge::name(
-								ui,
-								&message.author,
-								state.message_author_name(message),
-								15.5,
-								(
-									colors.text_strong,
-									state.message_author_colors(message),
-									colors.chat,
-								),
-								egui::Sense::hover(),
-								0.0,
-							);
-							let time = timestamp(message.id);
-							ui.label(
-								RichText::new(crate::local_time::header(time))
-									.size(12.0)
-									.color(colors.muted),
-							)
-							.on_hover_text_with(|| crate::local_time::full(time));
-						},
+impl TimelineView {
+	/// The message a thread hangs off, shown above its replies like Discord's thread view.
+	fn starter_row(
+		&mut self,
+		ui: &mut egui::Ui,
+		message: &Message,
+		state: &State,
+		avatars: &mut crate::avatars::Avatars,
+		profile: &mut crate::profiles::ProfileSession,
+		width: f32,
+	) {
+		let colors = crate::design::palette(ui);
+		let author_colors = state.message_author_colors(message);
+		let name_color = author_colors.map_or(colors.text_strong, |role| {
+			crate::design::role_name_color(role.primary, colors.chat, colors.text_strong)
+		});
+		let system = message.system_message();
+		let mut surface = crate::select::Surface::new(ui, ("starter-body", message.id));
+		egui::Frame::NONE
+			.inner_margin(egui::Margin {
+				left: 16,
+				right: 16,
+				top: group_gap(false),
+				bottom: 6,
+			})
+			.show(ui, |ui| {
+				ui.set_min_width((width - 32.0).max(1.0));
+				ui.spacing_mut().item_spacing = egui::vec2(16.0, 4.0);
+				ui.horizontal_top(|ui| {
+					let avatar = avatars
+						.show(ui, &message.author, 40.0, state.demo)
+						.on_hover_cursor(egui::CursorIcon::PointingHand);
+					let avatar_hot = avatar.hovered();
+					crate::user_menu::show(
+						&avatar,
+						state,
+						&message.author,
+						profile,
+						&mut self.user_action,
 					);
-					ui.add(
-						egui::Label::new(
-							RichText::new(crate::i18n::message_text(message)).color(colors.text),
-						)
-						.wrap()
-						.selectable(false),
+					profile.person_click(ui, &avatar, None, &message.author);
+					surface.keep(&avatar);
+					ui.vertical(|ui| {
+						ui.set_width(ui.available_width());
+						if system.is_none() {
+							ui.allocate_ui_with_layout(
+								egui::vec2(ui.available_width(), 22.0),
+								egui::Layout::left_to_right(egui::Align::Center),
+								|ui| {
+									ui.spacing_mut().item_spacing.x = 8.0;
+									let author = crate::account_badge::name(
+										ui,
+										&message.author,
+										state.message_author_name(message),
+										15.5,
+										(colors.text_strong, author_colors, colors.chat),
+										egui::Sense::click(),
+										0.0,
+									)
+									.on_hover_cursor(egui::CursorIcon::PointingHand);
+									if avatar_hot || author.hovered() {
+										ui.painter().hline(
+											author.rect.x_range(),
+											author.rect.bottom() - 1.0,
+											egui::Stroke::new(1.0, name_color),
+										);
+									}
+									crate::user_menu::show(
+										&author,
+										state,
+										&message.author,
+										profile,
+										&mut self.user_action,
+									);
+									profile.person_click(ui, &author, None, &message.author);
+									surface.keep(&author);
+									let time = timestamp(message.id);
+									let time = ui
+										.label(
+											RichText::new(crate::local_time::header(time))
+												.size(12.0)
+												.color(colors.muted),
+										)
+										.on_hover_text_with(|| crate::local_time::full(time));
+									surface.exclude(time.rect);
+								},
+							);
+						}
+						if let Some(system) = &system {
+							show_system(
+								ui,
+								system,
+								timestamp(message.id),
+								state,
+								profile,
+								&mut self.user_action,
+								&mut surface,
+								None,
+								(&mut self.channel_reference, &mut self.threads_request),
+							);
+						}
+						let formatted = self.formatted.get(message.id, &message.content);
+						let reveal = self
+							.revealed
+							.get(&message.id)
+							.filter(|reveal| reveal.matches(message));
+						let before =
+							reveal.map_or((0, false), |reveal| (reveal.text, reveal.media));
+						let mut text = if formatted.spoilers { before.0 } else { 0 };
+						queue_missing_channel_reference(
+							&mut self.channel_reference_load,
+							formatted,
+							state,
+							text,
+						);
+						let content_shown = system.as_ref().is_some_and(|s| s.content_shown);
+						if !content_shown && !message.content.is_empty() {
+							let jumbo = formatted.jumbo();
+							ui.scope(|ui| {
+								if jumbo {
+									crate::design::jumbo_emoji(ui);
+								}
+								let source = crate::mentions::MentionSource {
+									state,
+									channel: message.channel,
+								};
+								formatted.show_references(
+									ui,
+									&mut self.opening,
+									&message.mentions,
+									Some(&source),
+									profile,
+									(
+										&state.channels,
+										&mut self.channel_reference,
+										&state.guilds,
+										crate::mentions::known_roles(state, message.channel),
+									),
+									(avatars, state.demo, &mut text),
+									&mut surface,
+									crate::design::MessageCardSurface::Conversation,
+								);
+							});
+						}
+						if before.0 != text {
+							if text == 0 && !before.1 {
+								self.revealed.remove(&message.id);
+							} else {
+								self.revealed
+									.insert(message.id, Revealed::new(message, text, before.1));
+							}
+							self.heights.remove(&message.id);
+							ui.ctx().request_repaint();
+						}
+					});
+				});
+				ui.add_space(10.0);
+				let rule_top = ui.cursor().top();
+				// A labelled rule separates the starter from the replies that followed it.
+				ui.horizontal(|ui| {
+					ui.spacing_mut().item_spacing.x = 8.0;
+					let (line, _) = ui.allocate_exact_size(
+						egui::vec2((ui.available_width() - 220.0).max(24.0), 1.0),
+						egui::Sense::hover(),
+					);
+					ui.painter().hline(
+						line.x_range(),
+						line.center().y,
+						egui::Stroke::new(1.0, colors.border),
+					);
+					crate::icons::inline(ui, crate::icons::Icon::Thread, 14.0, colors.muted);
+					ui.label(
+						RichText::new(crate::i18n::translate(
+							"timeline-starter-row-thread-started-from-this-message",
+						))
+						.size(12.0)
+						.color(colors.muted),
+					);
+					let (line, _) = ui.allocate_exact_size(
+						egui::vec2(ui.available_width(), 1.0),
+						egui::Sense::hover(),
+					);
+					ui.painter().hline(
+						line.x_range(),
+						line.center().y,
+						egui::Stroke::new(1.0, colors.border),
 					);
 				});
+				surface.exclude(egui::Rect::from_min_max(
+					egui::pos2(ui.max_rect().left(), rule_top),
+					egui::pos2(ui.max_rect().right(), ui.min_rect().bottom()),
+				));
 			});
-			ui.add_space(10.0);
-			// A labelled rule separates the starter from the replies that followed it.
-			ui.horizontal(|ui| {
-				ui.spacing_mut().item_spacing.x = 8.0;
-				let (line, _) = ui.allocate_exact_size(
-					egui::vec2((ui.available_width() - 220.0).max(24.0), 1.0),
-					egui::Sense::hover(),
-				);
-				ui.painter().hline(
-					line.x_range(),
-					line.center().y,
-					egui::Stroke::new(1.0, colors.border),
-				);
-				crate::icons::inline(ui, crate::icons::Icon::Thread, 14.0, colors.muted);
-				ui.label(
-					RichText::new(crate::i18n::translate(
-						"timeline-starter-row-thread-started-from-this-message",
-					))
-					.size(12.0)
-					.color(colors.muted),
-				);
-				let (line, _) = ui.allocate_exact_size(
-					egui::vec2(ui.available_width(), 1.0),
-					egui::Sense::hover(),
-				);
-				ui.painter().hline(
-					line.x_range(),
-					line.center().y,
-					egui::Stroke::new(1.0, colors.border),
-				);
-			});
-		});
+		surface.finish(ui);
+	}
 }
 /// Row id of the direct-message introduction; no message uses snowflake 0.
 const INTRO: Id = Id(0);
@@ -849,6 +963,8 @@ fn dm_intro(
 				.sense(egui::Sense::click())
 				.selectable(false),
 			);
+			heading.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
+			crate::design::focus_outline(ui, &heading, 4);
 			profile.person_click(ui, &heading, None, user);
 			// The username is shown only when known and when it adds to the heading.
 			if let Some(username) = intro_username(state, user, &name) {
@@ -1227,20 +1343,25 @@ fn copy_action_button(
 	if response.hovered() || response.has_focus() {
 		ui.painter().rect_filled(rect, 6, colors.hover);
 	}
+	crate::design::focus_outline(ui, &response, 6);
 	let label = crate::i18n::translate(if age.is_some() {
 		"updates-update-settings-copied"
 	} else {
 		label
 	});
 	let (icon, scale, color) = if let Some(age) = age {
-		let t = (age as f32 / 0.2).clamp(0.0, 1.0);
-		let scale =
-			0.65 + 0.35 * (1.0 - (1.0 - t).powi(3)) + 0.12 * (std::f32::consts::PI * t).sin();
-		if age < 0.2 {
+		let animate = ui.style().animation_time > 0.0;
+		let scale = if animate {
+			let t = (age as f32 / 0.2).clamp(0.0, 1.0);
+			0.65 + 0.35 * (1.0 - (1.0 - t).powi(3)) + 0.12 * (std::f32::consts::PI * t).sin()
+		} else {
+			1.0
+		};
+		if animate && age < 0.2 {
 			ui.ctx().request_repaint();
 		} else {
 			ui.ctx()
-				.request_repaint_after(std::time::Duration::from_secs_f64(1.5 - age));
+				.request_repaint_after(std::time::Duration::from_secs_f64((1.5 - age).max(0.0)));
 		}
 		(crate::icons::Icon::Check, scale, colors.positive)
 	} else {
@@ -1438,28 +1559,31 @@ fn message_actions(
 				ui.horizontal(|ui| {
 					ui.spacing_mut().item_spacing.x = 6.0;
 					for emoji in quick {
-						if menu_ui::quick_button(ui, state, &emoji, images).clicked()
-							&& !state.reactions.busy()
+						if ui
+							.add_enabled_ui(!state.reactions.busy(), |ui| {
+								menu_ui::quick_button(ui, state, &emoji, images)
+							})
+							.inner
+							.clicked()
 						{
-							controls.record(&emoji);
 							controls.reaction = Some((message.id, emoji));
 							ui.close();
 						}
 					}
 				});
-				if menu_ui::row(
+				let add_reaction = menu_ui::row(
 					ui,
 					"menu-add-reaction",
 					Icon::Smile,
 					state.can_open_reaction_picker(message.id) && !state.reactions.busy(),
 					false,
-				)
-				.clicked()
-				{
+				);
+				if add_reaction.clicked() {
+					// Distinct proxy ID: the menu item still exists in the opening pass.
 					controls.picker = Some((
-						message.id,
-						ui.min_rect(),
-						ui.scope_id().with("menu-reaction-picker"),
+						owner,
+						add_reaction.rect,
+						add_reaction.id.with("reaction-picker-anchor"),
 					));
 					ui.close();
 				}
@@ -1743,10 +1867,10 @@ fn message_actions(
 						"menu-report-message",
 						Icon::ShieldWarning,
 						state.is_some_and(|state| {
-							state.can_report_message(model::reporting::Target {
-								channel: message.channel,
-								message: message.id,
-							})
+							state.can_report_message(model::reporting::Target::message(
+								message.channel,
+								message.id,
+							))
 						}),
 						true,
 					)
@@ -1986,23 +2110,17 @@ fn unread_banner(
 					jump_unread = true;
 				}
 				ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-					ui.add(
-						egui::Label::new(
-							crate::design::medium(
-								ui,
-								summary.map_or_else(
-									|| {
-										crate::i18n::translate(
-											"timeline-unread-banner-unread-messages",
-										)
-									},
-									str::to_owned,
-								),
-								13.0,
-							)
-							.color(text),
+					crate::design::truncated_label(
+						ui,
+						crate::design::medium(
+							ui,
+							summary.map_or_else(
+								|| crate::i18n::translate("timeline-unread-banner-unread-messages"),
+								str::to_owned,
+							),
+							13.0,
 						)
-						.truncate(),
+						.color(text),
 					);
 				});
 			});
@@ -2043,13 +2161,18 @@ fn show_system(
 				let Some(user) = &segment.user else {
 					// The thread name in a "started a thread" row opens the thread itself.
 					if let Some((Some(id), _)) = thread {
+						let open_label = crate::i18n::translate_args(
+							"timeline-open-thread",
+							&[("thread", &segment.text)],
+						);
 						let response = ui
 							.add(egui::Label::new(text).sense(egui::Sense::click()))
 							.on_hover_cursor(egui::CursorIcon::PointingHand)
-							.on_hover_text(crate::i18n::translate_args(
-								"timeline-open-thread",
-								&[("thread", &segment.text)],
-							));
+							.on_hover_text(&open_label);
+						response.widget_info(|| {
+							egui::WidgetInfo::labeled(egui::Role::Button, true, &open_label)
+						});
+						crate::design::focus_outline(ui, &response, 4);
 						surface.keep(&response);
 						if response.clicked() {
 							*open_thread = Some(id);
@@ -2066,6 +2189,10 @@ fn show_system(
 				let response = ui
 					.add(egui::Label::new(text).sense(egui::Sense::click()))
 					.on_hover_cursor(egui::CursorIcon::PointingHand);
+				response.widget_info(|| {
+					egui::WidgetInfo::labeled(egui::Role::Button, true, &segment.text)
+				});
+				crate::design::focus_outline(ui, &response, 4);
 				surface.keep(&response);
 				crate::user_menu::show(&response, state, user, profile, user_action);
 				profile.person_click(ui, &response, None, user);
@@ -2080,6 +2207,8 @@ fn show_system(
 				.layout_in_ui(ui);
 				surface.run(ui, &response, pos, galley, Vec::new());
 				ui.add_space(4.0);
+				let threads_tip =
+					crate::i18n::translate("timeline-show-system-open-this-channels-threads");
 				let all = ui
 					.add(
 						egui::Label::new(
@@ -2093,9 +2222,11 @@ fn show_system(
 						.sense(egui::Sense::click()),
 					)
 					.on_hover_cursor(egui::CursorIcon::PointingHand)
-					.on_hover_text(crate::i18n::translate(
-						"timeline-show-system-open-this-channels-threads",
-					));
+					.on_hover_text(&threads_tip);
+				all.widget_info(|| {
+					egui::WidgetInfo::labeled(egui::Role::Button, true, &threads_tip)
+				});
+				crate::design::focus_outline(ui, &all, 4);
 				surface.keep(&all);
 				if all.clicked() {
 					*open_all = Some(parent);
@@ -2395,6 +2526,12 @@ impl TimelineView {
 			},
 		);
 	}
+	pub(super) fn refresh_anchor(&self) -> Option<Id> {
+		(!self.following)
+			.then(|| self.anchor.map(|(id, _)| id))
+			.flatten()
+	}
+
 	pub(super) fn remember_position(&self, state: &mut State) {
 		if let Some(channel) = self
 			.channel
@@ -2693,12 +2830,14 @@ impl TimelineView {
 			self.suppressed_deleted_highlight
 				.retain(|id| row_ids.binary_search(id).is_ok());
 			self.formatted
-				.retain(|id| display_message(state, id).is_some());
+				.retain(|id| display_message(state, id).is_some() || starter_id == Some(id));
 			self.toolbar = self
 				.toolbar
 				.filter(|(id, _)| display_message(state, *id).is_some());
 			self.revealed.retain(|id, content| {
-				display_message(state, *id).is_some_and(|m| content.matches(m))
+				display_message(state, *id)
+					.or_else(|| starter.filter(|m| m.id == *id))
+					.is_some_and(|m| content.matches(m))
 			});
 			let mut previous = None;
 			let mut lead_basis = 0.0;
@@ -2827,6 +2966,8 @@ impl TimelineView {
 		}
 		let history_error = match state.history_failure() {
 			Some(Failure::Network) => Some("history-connection-failed"),
+			Some(Failure::Forbidden) => Some("history-refresh-denied"),
+			Some(Failure::ProtocolAt("history-anchor-missing")) => Some("history-anchor-missing"),
 			Some(Failure::ProtocolAt(
 				key @ ("history-page-format"
 				| "history-message-format"
@@ -2851,6 +2992,30 @@ impl TimelineView {
 			Some(Failure::Busy) => Some("history-queue-busy"),
 			_ => None,
 		};
+		if !empty
+			&& history_available
+			&& (state.freshness == model::Freshness::Stale
+				|| history_error.is_some()
+				|| !state.gateway_connected)
+		{
+			ui.horizontal_wrapped(|ui| {
+				ui.strong(crate::i18n::translate("history-showing-saved"));
+				if let Some(key) = history_error {
+					ui.weak(crate::i18n::translate(key));
+				}
+				if !state.history_pending
+					&& ui
+						.small_button(crate::i18n::translate(if state.gateway_connected {
+							"reload-history"
+						} else {
+							"history-reconnect-action"
+						}))
+						.clicked()
+				{
+					self.reload_requested = true;
+				}
+			});
+		}
 		if empty
 			&& history_available
 			&& state.freshness == model::Freshness::Stale
@@ -2877,7 +3042,11 @@ impl TimelineView {
 			&& state.freshness == model::Freshness::Stale
 			&& !state.history_pending
 			&& ui
-				.button(crate::i18n::translate("reload-history"))
+				.button(crate::i18n::translate(if state.gateway_connected {
+					"reload-history"
+				} else {
+					"history-reconnect-action"
+				}))
 				.clicked()
 		{
 			self.reload_requested = true;
@@ -3159,6 +3328,18 @@ impl TimelineView {
 					|| keyboard_focus
 						.as_ref()
 						.is_some_and(|r| rect.contains_rect(r.rect))
+					|| ui.input(|input| {
+						(input.pointer.any_down()
+							&& input
+								.pointer
+								.press_origin()
+								.is_some_and(|origin| rect.contains(origin)))
+							|| (input.pointer.any_released()
+								&& input
+									.pointer
+									.interact_pos()
+									.is_some_and(|pos| rect.contains(pos)))
+					})
 			});
 			let reuse_leading = keyboard_focus.is_none()
 				&& retained_toolbar.is_none()
@@ -3166,6 +3347,7 @@ impl TimelineView {
 				&& !crate::select::has_selection(ui.ctx())
 				&& !ui.input(|input| input.pointer.any_down() || input.pointer.any_released());
 			let name_hover = self.name_hover.take();
+			let mut active_toolbar = None;
 			let mut end = first;
 			for index in first..self.rows.len() {
 				let row_id = ui.make_persistent_id(self.rows[index].0.0);
@@ -3272,7 +3454,7 @@ impl TimelineView {
 								self.heights.remove(&id);
 								return;
 							}
-							starter_row(ui, starter, state, avatars, width);
+							self.starter_row(ui, starter, state, avatars, profile, width);
 						})
 						.response;
 					measurements.push((
@@ -3360,8 +3542,8 @@ impl TimelineView {
 							can_mark_read,
 							can_mark_unread,
 							name_hover,
-							allow_hover,
-							retained_toolbar,
+							allow_hover: allow_hover && index >= anchor,
+							retained_toolbar: retained_toolbar.filter(|_| index >= anchor),
 							keyboard_focus: &keyboard_focus,
 							context_key,
 							clip,
@@ -3371,6 +3553,7 @@ impl TimelineView {
 							editing,
 							deleting,
 							selected_reply: &mut selected_reply,
+							active_toolbar: &mut active_toolbar,
 						},
 					)
 				});
@@ -3380,6 +3563,7 @@ impl TimelineView {
 					response.response.rect.height(),
 				));
 			}
+			self.toolbar = active_toolbar;
 			// Names follow the hovered row a pass late; draw that pass even if the pointer stops.
 			if self.name_hover != name_hover {
 				ui.ctx().request_repaint();
@@ -6533,6 +6717,181 @@ mod tests {
 		}
 	}
 	#[test]
+	fn thread_starter_masks_spoilers_until_revealed_and_wires_references_and_author_profile() {
+		fn texts(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
+			match shape {
+				egui::Shape::Text(t) => {
+					out.push((t.galley.job.text.clone(), t.pos + t.galley.size() / 2.0))
+				}
+				egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| texts(s, out)),
+				_ => {}
+			}
+		}
+		let ctx = egui::Context::default();
+		crate::design::apply(&ctx);
+		ctx.enable_accesskit();
+		let mut state = test_support::chat_demo_state();
+		state
+			.permissions
+			.replace(test_support::permission_snapshot(&state))
+			.unwrap();
+		let (thread, parent) = state
+			.channels
+			.iter()
+			.find(|c| {
+				matches!(c.kind, 10..=12)
+					&& c.parent_id
+						.and_then(|id| state.channel(id))
+						.is_some_and(|p| matches!(p.kind, 0 | 5))
+			})
+			.map(|c| (c.id, c.parent_id.unwrap()))
+			.expect("fixture thread under a text channel");
+		let parent_name = state.channel(parent).unwrap().name.clone();
+		state.select(thread);
+		state
+			.timeline
+			.insert(test_support::message(thread.0 + 10, thread), false, false)
+			.unwrap();
+		state.history_pending = false;
+		state.freshness = model::Freshness::Fresh;
+		state.older_exhausted = true;
+		let Some(client_core::Command::ThreadStarter { request, .. }) =
+			state.request_thread_starter()
+		else {
+			panic!("thread requests its starter");
+		};
+		let mut mentioned = test_support::message(1, parent).author;
+		mentioned.id = Id(8888);
+		mentioned.name = "StarterPeer".into();
+		let mut starter = test_support::message(thread.0, parent);
+		starter.author.id = Id(7777);
+		starter.author.name = "StarterOwner".into();
+		starter.mentions = vec![mentioned.clone()];
+		starter.content = format!("**Bold** <@{}> <#{parent}> ||secret||", mentioned.id);
+		state.apply(client_core::Envelope {
+			generation: state.generation,
+			event: client_core::Event::ThreadStarter {
+				thread,
+				request,
+				result: Ok(starter),
+			},
+		});
+		let mut view = TimelineView::default();
+		let mut avatars = crate::avatars::Avatars::default();
+		let mut profile = crate::profiles::ProfileSession::default();
+		let reveal_label = crate::i18n::translate("markdown-show-run-reveal-spoiler");
+		let mut run = |events: Vec<egui::Event>,
+		               state: &mut State,
+		               view: &mut TimelineView,
+		               profile: &mut crate::profiles::ProfileSession| {
+			let mut painted = Vec::new();
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(900.0, 1400.0),
+					)),
+					events,
+					..Default::default()
+				},
+				|ui| {
+					view.show(
+						ui,
+						state,
+						&mut None,
+						&mut None,
+						(&mut avatars, profile),
+						None,
+					);
+				},
+			);
+			for shape in &output.shapes {
+				texts(&shape.shape, &mut painted);
+			}
+			let spoiler_center = output
+				.platform_output
+				.accesskit_update
+				.as_ref()
+				.and_then(|u| {
+					u.nodes.iter().find_map(|(_, node)| {
+						(node.label() == Some(reveal_label.as_str()))
+							.then(|| node.bounds())
+							.flatten()
+					})
+				})
+				.map(|b| egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32));
+			output.drop_without_applying_deltas();
+			(painted, spoiler_center)
+		};
+		let mut painted = Vec::new();
+		let mut spoiler_pos = None;
+		for _ in 0..4 {
+			let (p, s) = run(vec![], &mut state, &mut view, &mut profile);
+			painted = p;
+			spoiler_pos = s;
+		}
+		assert!(
+			!painted.iter().any(|(t, _)| t.contains("secret")),
+			"unrevealed thread starter spoiler must stay concealed: {painted:?}"
+		);
+		assert!(
+			!painted
+				.iter()
+				.any(|(t, _)| t.contains("||") || t.contains("<@")),
+			"starter Markdown and mentions must be parsed: {painted:?}"
+		);
+		assert!(painted.iter().any(|(t, _)| t.contains("@StarterPeer")));
+		assert!(painted.iter().any(|(t, _)| t.contains(&parent_name)));
+
+		// Reveal the concealed spoiler and verify it stays revealed across frames.
+		let target = spoiler_pos.expect("concealed spoiler pill has accessible bounds");
+		for pressed in [true, false] {
+			run(
+				vec![
+					egui::Event::PointerMoved(target),
+					egui::Event::PointerButton {
+						pos: target,
+						button: egui::PointerButton::Primary,
+						pressed,
+						modifiers: egui::Modifiers::NONE,
+					},
+				],
+				&mut state,
+				&mut view,
+				&mut profile,
+			);
+		}
+		let (revealed_painted, _) = run(vec![], &mut state, &mut view, &mut profile);
+		assert!(
+			revealed_painted.iter().any(|(t, _)| t.contains("secret")),
+			"clicking thread starter spoiler reveals its text: {revealed_painted:?}"
+		);
+
+		// Clicking the starter author's name opens their profile.
+		let author_pos = revealed_painted
+			.iter()
+			.find(|(t, _)| t == "StarterOwner")
+			.expect("starter author name rendered")
+			.1;
+		for pressed in [true, false] {
+			run(
+				vec![
+					egui::Event::PointerMoved(author_pos),
+					egui::Event::PointerButton {
+						pos: author_pos,
+						button: egui::PointerButton::Primary,
+						pressed,
+						modifiers: egui::Modifiers::NONE,
+					},
+				],
+				&mut state,
+				&mut view,
+				&mut profile,
+			);
+		}
+		assert_eq!(profile.open_user().map(|u| u.id), Some(Id(7777)));
+	}
+	#[test]
 	fn system_events_render_wrap_and_keep_unknown_fallbacks() {
 		fn text(shape: &egui::Shape, out: &mut Vec<String>) {
 			match shape {
@@ -7619,6 +7978,15 @@ mod tests {
 		};
 		assert_eq!(view.reaction.take(), Some((id, Some(rocket.clone()))));
 		assert_eq!(view.quick_reaction_used.take(), Some("🚀"));
+
+		// An account preference changes the first glyph between press and release.
+		clock.set(clock.get() + 1.0);
+		let [press, release] = click(toolbar.left_center() + egui::vec2(14.0, 0.0), none);
+		render(&mut view, &mut state, press, none);
+		view.quick_reactions = Some(["👍", "🚀", "❤️"]);
+		render(&mut view, &mut state, vec![], none);
+		render(&mut view, &mut state, release, none);
+		assert!(view.reaction.is_none() && view.quick_reaction_used.is_none());
 
 		// Shift hides quick reactions, adds direct actions and swaps the menu for quick delete.
 		let shift = egui::Modifiers::SHIFT;
@@ -10884,6 +11252,456 @@ mod tests {
 					.iter()
 					.all(|y| y.is_some_and(|y| (y - settled).abs() < 1.0)),
 				"opening onto loaded history walked the tail {arrived:?}, settled at {settled}"
+			);
+		}
+	}
+
+	#[test]
+	fn thread_card_exposes_accessible_button_label_and_focus_outline() {
+		crate::i18n::set_current(crate::i18n::Language::English);
+		let ctx = egui::Context::default();
+		ctx.enable_accesskit();
+		crate::icons::install(&ctx);
+		let thread = model::Channel {
+			icon: None,
+			last_message: None,
+			id: Id(77),
+			guild: Some(Id(10)),
+			parent_id: None,
+			position: 0,
+			name: "Design review thread".into(),
+			kind: 11,
+			recipients: Vec::new(),
+			member_list_id: None,
+			message_count: Some(4),
+			tags: None,
+		};
+		let mut card_id = None;
+		let input = || egui::RawInput {
+			screen_rect: Some(egui::Rect::from_min_size(
+				egui::Pos2::ZERO,
+				egui::vec2(420.0, 160.0),
+			)),
+			focused: true,
+			..Default::default()
+		};
+		ctx.run_ui(input(), |ui| {
+			let colors = crate::design::palette(ui);
+			card_id = Some(thread_card(ui, &thread, &colors).id);
+		})
+		.drop_without_applying_deltas();
+		ctx.memory_mut(|memory| memory.request_focus(card_id.unwrap()));
+		let output = ctx.run_ui(input(), |ui| {
+			let colors = crate::design::palette(ui);
+			let response = thread_card(ui, &thread, &colors);
+			assert!(response.has_focus());
+		});
+		let update = output.platform_output.accesskit_update.as_ref().unwrap();
+		assert!(update.nodes.iter().any(|(_, node)| {
+			node.role() == egui::Role::Button
+				&& node.label().is_some_and(|label| {
+					label.contains("Design review thread") && label.contains('4')
+				})
+		}));
+		let link_color = crate::design::palette_for(&ctx).link;
+		assert!(output.shapes.iter().any(|shape| matches!(
+			&shape.shape,
+			egui::Shape::Rect(rect) if rect.stroke.width == 2.0 && rect.stroke.color == link_color
+		)));
+		output.drop_without_applying_deltas();
+	}
+
+	#[test]
+	fn copy_action_button_is_static_under_reduced_motion() {
+		crate::i18n::set_current(crate::i18n::Language::English);
+		let ctx = egui::Context::default();
+		crate::design::apply(&ctx);
+		crate::icons::install(&ctx);
+		crate::design::set_reduced_motion(&ctx, true);
+		let key = egui::Id::unique("reduced-motion-copy");
+		let mut feedback = None;
+		let mut frame = |time, events| {
+			let mut button_rect = egui::Rect::NOTHING;
+			let output = ctx.run_ui(
+				egui::RawInput {
+					time: Some(time),
+					events,
+					focused: true,
+					..Default::default()
+				},
+				|ui| {
+					let response = copy_action_button(
+						ui,
+						crate::icons::Icon::Copy,
+						"message-menu-copy",
+						key,
+						&mut feedback,
+						|| "Synthetic copied text".into(),
+					);
+					button_rect = response.rect;
+				},
+			);
+			let width = output
+				.shapes
+				.iter()
+				.find_map(|shape| match &shape.shape {
+					egui::Shape::Mesh(mesh) => Some(mesh.calc_bounds().width()),
+					_ => None,
+				})
+				.expect("copy check icon");
+			let repaint = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+			output.drop_without_applying_deltas();
+			(button_rect, width, repaint)
+		};
+		let (button_rect, _, _) = frame(0.0, vec![]);
+		let point = button_rect.center();
+		let _ = frame(
+			0.1,
+			vec![
+				egui::Event::PointerMoved(point),
+				egui::Event::PointerButton {
+					pos: point,
+					button: egui::PointerButton::Primary,
+					pressed: true,
+					modifiers: egui::Modifiers::NONE,
+				},
+			],
+		);
+		let (_, copied_width, _) = frame(
+			0.2,
+			vec![egui::Event::PointerButton {
+				pos: point,
+				button: egui::PointerButton::Primary,
+				pressed: false,
+				modifiers: egui::Modifiers::NONE,
+			}],
+		);
+		let _ = frame(
+			0.22,
+			vec![egui::Event::PointerMoved(egui::pos2(200.0, 200.0))],
+		);
+		let _ = frame(0.24, vec![]);
+		let (_, _, repaint) = frame(0.25, vec![]);
+		let causes = ctx.repaint_causes();
+		let (_, settled_width, _) = frame(0.5, vec![]);
+		assert!(
+			feedback.is_some(),
+			"clicking copy_action_button must record copy feedback"
+		);
+		assert!(
+			(copied_width - settled_width).abs() < 0.01,
+			"reduced-motion checkmark must start at final scale: {copied_width} vs {settled_width}"
+		);
+		assert!(
+			repaint > std::time::Duration::from_millis(500),
+			"reduced-motion checkmark must not request per-frame animation repaints: {repaint:?} causes={causes:?}"
+		);
+	}
+
+	#[test]
+	fn scrollable_hover_quick_actions_work_with_touch_seam_jitter_and_row_overlap() {
+		fn texts(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+			match shape {
+				egui::Shape::Text(t) => out.push((
+					t.galley.job.text.clone(),
+					t.galley.rect.translate(t.pos.to_vec2()),
+				)),
+				egui::Shape::Vec(shapes) => {
+					for shape in shapes {
+						texts(shape, out);
+					}
+				}
+				_ => {}
+			}
+		}
+		for has_touch in [false, true] {
+			let ctx = egui::Context::default();
+			crate::design::apply(&ctx);
+			let mut state = test_support::demo_state();
+			state.timeline.clear();
+			state.read_state.reset();
+			let guild_id = state
+				.channel(state.selected.unwrap())
+				.unwrap()
+				.guild
+				.unwrap();
+			let custom_emoji = model::ReactionEmoji {
+				id: Some(Id(880_001)),
+				name: Some("pepe".into()),
+			};
+			if let Some(guild) = state.guilds.iter_mut().find(|g| g.id == guild_id) {
+				guild
+					.emojis
+					.get_or_insert_with(Vec::new)
+					.push(model::CustomEmoji {
+						id: Id(880_001),
+						name: "pepe".into(),
+						animated: false,
+						available: true,
+						managed: false,
+						roles: Some(vec![]),
+					});
+			}
+			let mut author = text_message(1 << 22).author;
+			author.name = "Sender".into();
+			state.user = Some(author.clone());
+			let mut ids = Vec::new();
+			// Populate enough grouped messages to guarantee vertical scrolling (`content_is_too_large`).
+			for index in 0_u64..24 {
+				let id = Id(((index + 1) * 1_000) << 22);
+				let mut message = text_message(id.0);
+				message.author = author.clone();
+				message.content = format!("Scrollable row {index:02}");
+				state.timeline.insert(message, false, false).unwrap();
+				ids.push(id);
+			}
+			let mut view = TimelineView {
+				quick_reactions: Some(["👍", "❤️", "😂"]),
+				..Default::default()
+			};
+			let mut avatars = crate::avatars::Avatars::default();
+			let mut editing: Option<(Id, Id, String)> = None;
+			let mut deleting: Option<(Id, Id)> = None;
+			let clock = std::cell::Cell::new(0.0);
+			let mut render = |view: &mut TimelineView,
+			                  state: &mut State,
+			                  editing: &mut Option<(Id, Id, String)>,
+			                  deleting: &mut Option<(Id, Id)>,
+			                  events: Vec<egui::Event>| {
+				let output = ctx.run_ui(
+					egui::RawInput {
+						screen_rect: Some(egui::Rect::from_min_size(
+							egui::Pos2::ZERO,
+							egui::vec2(720.0, 360.0),
+						)),
+						time: Some(clock.replace(clock.get() + 1.0 / 60.0)),
+						events,
+						..Default::default()
+					},
+					|ui| {
+						view.show(
+							ui,
+							state,
+							editing,
+							deleting,
+							(
+								&mut avatars,
+								&mut crate::profiles::ProfileSession::default(),
+							),
+							None,
+						)
+					},
+				);
+				let mut painted = vec![];
+				for shape in &output.shapes {
+					texts(&shape.shape, &mut painted);
+				}
+				output.drop_without_applying_deltas();
+				painted
+			};
+
+			if has_touch {
+				// One prior touch tap enables `InputState::has_touch_screen()` for the
+				// session, activating ScrollArea's `DragScroll::OnTouch` background.
+				for phase in [egui::TouchPhase::Start, egui::TouchPhase::End] {
+					render(
+						&mut view,
+						&mut state,
+						&mut editing,
+						&mut deleting,
+						vec![egui::Event::Touch {
+							device_id: egui::TouchDeviceId(1),
+							id: egui::TouchId(1),
+							phase,
+							pos: egui::pos2(2.0, 2.0),
+							force: None,
+						}],
+					);
+				}
+				assert!(ctx.input(|i| i.has_touch_screen()));
+			}
+			for _ in 0..6 {
+				render(&mut view, &mut state, &mut editing, &mut deleting, vec![]);
+			}
+			view.menu.record(&custom_emoji);
+			assert!(
+				view.scroll_offset > 40.0,
+				"timeline must actually scroll to exercise ScrollArea drag background (touch={has_touch})"
+			);
+
+			let idle = render(&mut view, &mut state, &mut editing, &mut deleting, vec![]);
+			// Pick a visible grouped row near the bottom that has both a row above and a row below.
+			let target_idx = 20_usize;
+			let target_id = ids[target_idx];
+			let target_rect = idle
+				.iter()
+				.find(|(text, _)| text == "Scrollable row 20")
+				.expect("row 20 must be visible")
+				.1;
+
+			// Hover row 20 so its quick actions bar appears.
+			render(
+				&mut view,
+				&mut state,
+				&mut editing,
+				&mut deleting,
+				vec![egui::Event::PointerMoved(target_rect.center())],
+			);
+			let (toolbar_id, toolbar) = view.toolbar.expect("hover toolbar must appear");
+			assert_eq!(toolbar_id, target_id);
+			assert_eq!(toolbar.width(), 240.0);
+
+			// Realistic multi-frame click with 2px vertical jitter across the row seam (`rect.top()`).
+			let click_with_seam_jitter = |pos: egui::Pos2, bar: egui::Rect| {
+				let jittered = egui::pos2(
+					pos.x,
+					if pos.y + 2.0 <= bar.bottom() - 2.0 {
+						pos.y + 2.0
+					} else {
+						(pos.y - 2.0).max(bar.top() + 2.0)
+					},
+				);
+				[
+					vec![egui::Event::PointerMoved(pos)],
+					vec![egui::Event::PointerButton {
+						pos,
+						button: egui::PointerButton::Primary,
+						pressed: true,
+						modifiers: egui::Modifiers::NONE,
+					}],
+					vec![egui::Event::PointerMoved(jittered)],
+					vec![egui::Event::PointerButton {
+						pos: jittered,
+						button: egui::PointerButton::Primary,
+						pressed: false,
+						modifiers: egui::Modifiers::NONE,
+					}],
+				]
+			};
+
+			// 1. Custom quick reaction (slot 0, pressed in the upper half overlapping row 19).
+			let quick0 = egui::pos2(toolbar.left() + 14.0, toolbar.top() + 6.0);
+			for events in click_with_seam_jitter(quick0, toolbar) {
+				render(&mut view, &mut state, &mut editing, &mut deleting, events);
+			}
+			assert_eq!(
+				view.reaction.take(),
+				Some((target_id, Some(custom_emoji.clone()))),
+				"quick reaction click must fire (touch={has_touch})"
+			);
+
+			// 2. Add reaction button (slot 3).
+			let add_react = egui::pos2(toolbar.left() + 104.0, toolbar.top() + 8.0);
+			for events in click_with_seam_jitter(add_react, toolbar) {
+				render(&mut view, &mut state, &mut editing, &mut deleting, events);
+			}
+			assert_eq!(
+				view.reaction_picker.take().map(|(id, _, _)| id),
+				Some(target_id),
+				"add reaction button must fire (touch={has_touch})"
+			);
+
+			// 3. Reply button (slot 4).
+			let reply_btn = egui::pos2(toolbar.left() + 134.0, toolbar.top() + 8.0);
+			for events in click_with_seam_jitter(reply_btn, toolbar) {
+				render(&mut view, &mut state, &mut editing, &mut deleting, events);
+			}
+			assert_eq!(
+				state.reply.take(),
+				Some(client_core::Reply::to(target_id)),
+				"reply button must fire (touch={has_touch})"
+			);
+
+			// 4. Forward button (slot 5).
+			let forward_btn = egui::pos2(toolbar.left() + 164.0, toolbar.top() + 8.0);
+			for events in click_with_seam_jitter(forward_btn, toolbar) {
+				render(&mut view, &mut state, &mut editing, &mut deleting, events);
+			}
+			assert_eq!(
+				view.forward_request.take(),
+				Some(target_id),
+				"forward button must fire (touch={has_touch})"
+			);
+
+			// 5. Edit button (slot 6, own message).
+			let edit_btn = egui::pos2(toolbar.left() + 194.0, toolbar.top() + 8.0);
+			for events in click_with_seam_jitter(edit_btn, toolbar) {
+				render(&mut view, &mut state, &mut editing, &mut deleting, events);
+			}
+			assert_eq!(
+				editing.take().map(|(_, id, _)| id),
+				Some(target_id),
+				"edit button must fire (touch={has_touch})"
+			);
+
+			// 6. More (`...`) button (slot 7) opens the message menu popup.
+			let more_btn = egui::pos2(toolbar.right() - 14.0, toolbar.top() + 8.0);
+			for events in click_with_seam_jitter(more_btn, toolbar) {
+				render(&mut view, &mut state, &mut editing, &mut deleting, events);
+			}
+			render(&mut view, &mut state, &mut editing, &mut deleting, vec![]);
+			assert!(
+				egui::Popup::is_any_open(&ctx),
+				"more button must open popup menu (touch={has_touch})"
+			);
+			// Dismiss popup with Escape and verify toolbar clears when pointer leaves.
+			render(
+				&mut view,
+				&mut state,
+				&mut editing,
+				&mut deleting,
+				vec![egui::Event::Key {
+					key: egui::Key::Escape,
+					physical_key: None,
+					pressed: true,
+					repeat: false,
+					modifiers: egui::Modifiers::NONE,
+				}],
+			);
+			render(
+				&mut view,
+				&mut state,
+				&mut editing,
+				&mut deleting,
+				vec![egui::Event::PointerGone],
+			);
+			assert!(
+				view.toolbar.is_none(),
+				"leaving timeline must clear stale toolbar state (touch={has_touch})"
+			);
+
+			// 7. Compact/top-clamped overlap: hovering the topmost visible row clamps its
+			// toolbar downward over the next row; clicking the overlapping bottom portion must
+			// still hit the toolbar and not the row below.
+			let top_visible = idle
+				.iter()
+				.filter(|(text, rect)| text.starts_with("Scrollable row ") && rect.top() >= 4.0)
+				.min_by(|(_, a), (_, b)| a.top().total_cmp(&b.top()))
+				.expect("a visible row near top");
+			let top_index: usize = top_visible
+				.0
+				.strip_prefix("Scrollable row ")
+				.unwrap()
+				.parse()
+				.unwrap();
+			let top_id = ids[top_index];
+			render(
+				&mut view,
+				&mut state,
+				&mut editing,
+				&mut deleting,
+				vec![egui::Event::PointerMoved(top_visible.1.center())],
+			);
+			let (clamped_id, clamped_bar) = view.toolbar.expect("top row toolbar");
+			assert_eq!(clamped_id, top_id);
+			let lower_reply = egui::pos2(clamped_bar.left() + 134.0, clamped_bar.bottom() - 4.0);
+			for events in click_with_seam_jitter(lower_reply, clamped_bar) {
+				render(&mut view, &mut state, &mut editing, &mut deleting, events);
+			}
+			assert_eq!(
+				state.reply.take(),
+				Some(client_core::Reply::to(top_id)),
+				"bottom half of clamped toolbar overlapping next row must still click Reply (touch={has_touch})"
 			);
 		}
 	}

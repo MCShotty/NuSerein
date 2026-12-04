@@ -166,6 +166,40 @@ mod encryption {
     }
 }
 
+/// Upgrades an existing stream to TLS for the given domain using the configured TLS roots.
+#[cfg(any(feature = "native-tls", feature = "__rustls-tls"))]
+pub async fn client_tls_stream<S>(socket: S, domain: String) -> Result<MaybeTlsStream<S>, Error>
+where
+    S: 'static + AsyncRead + AsyncWrite + Send + Unpin,
+{
+    let domain = if let Some(stripped) = domain.strip_prefix('[').and_then(|d| d.strip_suffix(']'))
+    {
+        stripped.to_owned()
+    } else {
+        domain
+    };
+    #[cfg(feature = "native-tls")]
+    {
+        self::encryption::native_tls::wrap_stream(
+            socket,
+            domain,
+            tungstenite::stream::Mode::Tls,
+            None,
+        )
+        .await
+    }
+    #[cfg(all(feature = "__rustls-tls", not(feature = "native-tls")))]
+    {
+        self::encryption::rustls::wrap_stream(
+            socket,
+            domain,
+            tungstenite::stream::Mode::Tls,
+            None,
+        )
+        .await
+    }
+}
+
 /// Creates a WebSocket handshake from a request and a stream,
 /// upgrading the stream to TLS if required.
 #[cfg(any(feature = "native-tls", feature = "__rustls-tls"))]

@@ -216,6 +216,29 @@ impl State {
 			.map(|member| member.roles.as_slice())
 	}
 
+	/// Already-loaded lazy member-list chunks for the currently readable channel.
+	pub fn cached_member_chunk_people(&self, channel: Id) -> impl Iterator<Item = &Member> {
+		let allowed = self.can_view(channel).then(|| {
+			let guild = self.channel(channel)?.guild?;
+			self.members.as_ref().filter(|list| {
+				list.guild == Some(guild)
+					&& list.channel == channel
+					&& list.lazy && list.request == self.member_chunks.request
+			})?;
+			Some(())
+		});
+		allowed
+			.flatten()
+			.into_iter()
+			.flat_map(|()| self.member_chunks.chunks.values())
+			.flatten()
+			.flatten()
+			.filter_map(|slot| match slot {
+				model::MemberSlot::Person(member) => Some(member),
+				_ => None,
+			})
+	}
+
 	/// Presentation metadata only; callers must use the permission state to authorize actions.
 	pub fn display_member(&self, channel: Id, user: Id) -> Option<&Member> {
 		self.current_display_member(channel, user).or_else(|| {

@@ -1,6 +1,8 @@
 use client_core::{Command, State};
 use model::Id;
 
+const DEBOUNCE_SECONDS: f64 = 0.15;
+
 #[derive(Default)]
 pub struct Search {
 	pub text: String,
@@ -58,14 +60,14 @@ impl Search {
 			self.prepared = Some(request.clone());
 			commands.push(Command::MemberSearchLocal(request));
 		}
-		if now - self.changed >= 0.35 {
+		if now - self.changed >= DEBOUNCE_SECONDS {
 			if let Some(command) = state.dispatch_member_search(self.prepared.as_ref().unwrap()) {
 				commands.push(command);
 				self.sent = true;
 			}
 		} else {
 			ctx.request_repaint_after(std::time::Duration::from_secs_f64(
-				(0.35 - (now - self.changed)).clamp(0.0, 0.35),
+				(DEBOUNCE_SECONDS - (now - self.changed)).clamp(0.0, DEBOUNCE_SECONDS),
 			));
 		}
 	}
@@ -141,8 +143,8 @@ mod tests {
 		);
 		assert!(!state.member_search[0].finished);
 		assert!(state.member_search[0].cooldown_until.is_none());
-		assert!(frame(&mut search, &ctx, &mut state, channel, 0.349).is_empty());
-		let commands = frame(&mut search, &ctx, &mut state, channel, 0.351);
+		assert!(frame(&mut search, &ctx, &mut state, channel, 0.149).is_empty());
+		let commands = frame(&mut search, &ctx, &mut state, channel, 0.151);
 		assert!(matches!(&commands[..], [Command::MemberSearch(live)] if live == &request));
 		assert!(!state.member_search[0].local_only);
 		assert!(frame(&mut search, &ctx, &mut state, channel, 1.0).is_empty());
@@ -164,7 +166,7 @@ mod tests {
 		let Command::MemberSearchLocal(first) = commands.pop().unwrap() else {
 			panic!("first local query");
 		};
-		for (text, time) in [("Second", 0.1), ("Third", 0.2)] {
+		for (text, time) in [("Second", 0.05), ("Third", 0.10)] {
 			search.text = text.into();
 			let commands = frame(&mut search, &ctx, &mut state, channel, time);
 			assert!(
@@ -176,8 +178,8 @@ mod tests {
 			state.member_display_revision(),
 			vec![]
 		));
-		assert!(frame(&mut search, &ctx, &mut state, channel, 0.4).is_empty());
-		let commands = frame(&mut search, &ctx, &mut state, channel, 0.551);
+		assert!(frame(&mut search, &ctx, &mut state, channel, 0.24).is_empty());
+		let commands = frame(&mut search, &ctx, &mut state, channel, 0.251);
 		assert!(
 			matches!(&commands[..], [Command::MemberSearch(request)] if request.query == "Third")
 		);
@@ -205,14 +207,14 @@ mod tests {
 			[Command::MemberSearchLocal(_)]
 		));
 		assert!(matches!(
-			&frame(&mut second, &ctx, &mut state, channel, 0.1)[..],
+			&frame(&mut second, &ctx, &mut state, channel, 0.05)[..],
 			[Command::MemberSearchLocal(_)]
 		));
-		assert!(frame(&mut first, &ctx, &mut state, channel, 0.4).is_empty());
+		assert!(frame(&mut first, &ctx, &mut state, channel, 0.18).is_empty());
 		assert!(
-			matches!(&frame(&mut second, &ctx, &mut state, channel, 0.5)[..], [Command::MemberSearch(request)] if request.query == "Second")
+			matches!(&frame(&mut second, &ctx, &mut state, channel, 0.21)[..], [Command::MemberSearch(request)] if request.query == "Second")
 		);
-		for time in [0.6, 0.8, 1.0] {
+		for time in [0.4, 0.6, 0.8] {
 			assert!(frame(&mut first, &ctx, &mut state, channel, time).is_empty());
 			assert!(frame(&mut second, &ctx, &mut state, channel, time).is_empty());
 		}
@@ -220,11 +222,11 @@ mod tests {
 		assert!(
 			matches!(&frame(&mut first, &ctx, &mut state, channel, 1.1)[..], [Command::MemberSearchLocal(request)] if request.query == "Third")
 		);
-		assert!(frame(&mut second, &ctx, &mut state, channel, 1.2).is_empty());
+		assert!(frame(&mut second, &ctx, &mut state, channel, 1.15).is_empty());
 		assert!(
-			matches!(&frame(&mut first, &ctx, &mut state, channel, 1.5)[..], [Command::MemberSearch(request)] if request.query == "Third")
+			matches!(&frame(&mut first, &ctx, &mut state, channel, 1.26)[..], [Command::MemberSearch(request)] if request.query == "Third")
 		);
-		assert!(frame(&mut second, &ctx, &mut state, channel, 1.6).is_empty());
+		assert!(frame(&mut second, &ctx, &mut state, channel, 1.3).is_empty());
 		state.member_search[0] = Default::default();
 		assert!(
 			matches!(&frame(&mut first, &ctx, &mut state, channel, 2.0)[..], [Command::MemberSearchLocal(local), Command::MemberSearch(live)] if local == live && local.query == "Third")

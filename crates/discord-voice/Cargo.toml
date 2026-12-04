@@ -30,6 +30,7 @@ image = { version = "=0.25.10", default-features = false }
 
 [dev-dependencies]
 platform = { workspace = true, features = ["gpu-test"] }
+tokio = { workspace = true, features = ["test-util"] }
 flate2.workspace = true
 openmls_traits = "=0.5.0"
 openmls_rust_crypto = "=0.5.1"

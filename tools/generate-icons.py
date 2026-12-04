@@ -146,6 +146,12 @@ SIMPLE_ICONS = [
 SIMPLE_LICENSE_SHA256 = "9046848b63a5c92bff14e4accca80bd987e0623b74adf9226ce5198d312b79d5"
 SIMPLE_SCALE = 0.8  # Phosphor fill glyphs span roughly 205 of their 256 units.
 
+# Phosphor icons added after the brand marks. Appending keeps every earlier cell index stable,
+# which the Windows tray and `tools/generate-brand-assets.py` rely on.
+APPENDED_ICONS = [
+    ("bookmark-simple", "fill/bookmark-simple-fill.svg", "379dfd32059dc79b50e9e51a92ff94e028f0325262a985ad8136b0d4c661db65"),
+]
+
 
 def fetch(path, base=BASE):
     with urllib.request.urlopen(f"{base}/{path}", timeout=60) as response:
@@ -180,6 +186,7 @@ def main():
 
     sources = [(name, asset, sha256, False) for name, asset, sha256 in ICONS]
     sources += [(name, asset, sha256, True) for name, asset, sha256 in SIMPLE_ICONS]
+    sources += [(name, asset, sha256, False) for name, asset, sha256 in APPENDED_ICONS]
     names = [name for name, _, _, _ in sources]
     assert len(set(names)) == len(names)
     rows = (len(sources) + COLUMNS - 1) // COLUMNS

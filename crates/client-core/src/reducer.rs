@@ -77,6 +77,9 @@ impl State {
 			self.interrupt_reaction_preferences();
 			self.interrupt_stickers();
 			self.interrupt_soundboard();
+			self.clear_all_first_direct_message();
+			self.voice.status_edit_pending = None;
+			self.voice.status_edit_error = None;
 			self.posts.clear_summaries();
 			self.interactions.reset();
 			self.application_commands.clear();
@@ -977,6 +980,23 @@ impl State {
 				self.apply_report(event);
 				Ok(())
 			}
+			Event::FirstDirectMessage {
+				channel,
+				request,
+				result,
+			} => {
+				self.apply_first_direct_message(channel, request, result);
+				Ok(())
+			}
+			Event::VoiceStatusSet {
+				channel,
+				status,
+				request,
+				result,
+			} => {
+				self.apply_voice_status_set(channel, status, request, result);
+				Ok(())
+			}
 			Event::InboxInvalidated => {
 				// Gateway echoes can precede or follow REST confirmation. Retain both
 				// its correlation and the visible page; Refresh reconciles other clients.
@@ -1484,6 +1504,7 @@ impl State {
 					}
 				}
 				if r.is_ok() {
+					self.timeline_unvalidated_load = false;
 					self.finish_history_navigation(channel, request);
 					self.freshness = if self.gateway_connected {
 						Freshness::Fresh
@@ -1819,9 +1840,21 @@ impl State {
 			self.prune_thread_starter();
 		}
 		self.reconcile_feature_access(access_changed);
+		self.retire_external_soundboard();
 		self.enforce_resident_budget();
 	}
 	pub(super) fn remove_channels(&mut self, removed: &BTreeSet<Id>) {
+		if self
+			.application_commands
+			.scope
+			.is_some_and(|scope| removed.contains(&scope))
+			|| self
+				.application_commands
+				.loading_channel
+				.is_some_and(|channel| removed.contains(&channel))
+		{
+			self.application_commands.clear();
+		}
 		self.voice
 			.channel_statuses
 			.retain(|channel, _| !removed.contains(channel));
@@ -1870,6 +1903,7 @@ impl State {
 			self.reply = None;
 			self.invalidate_members();
 			self.timeline.clear();
+			self.timeline_unvalidated_load = false;
 			self.freshness = Freshness::Unavailable;
 			self.cancel_history();
 			self.status = "Conversation no longer available in navigation";

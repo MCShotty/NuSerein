@@ -21,3 +21,10 @@ compatible released Wry eliminates the old bindings or permits their complete ex
 
 Sources: <https://crates.io/crates/wry/0.57.0>,
 <https://github.com/tauri-apps/wry/pull/1530> (upstream GTK4/WebKit6 migration).
+
+## Security hardening patches
+
+- Default WKWebView media permission decision changed from `Grant` to `Deny`, and file upload panels cancel when no handler is configured.
+- Added `WebViewBuilder::with_subframe_navigation_handler` and hooked `ICoreWebView2::add_FrameNavigationStarting` on Windows and subframe policy checks on macOS so cross-origin iframes cannot bypass navigation policy.
+- Restricted `window.ipc` and `for_main_frame_only` initialization scripts to main frames (`isMainFrame` on WKWebView; `window === window.top` on WebView2) and bounded incoming IPC message lengths (`<= 65,536` units) prior to Rust `String` allocation.
+- Replaced `LoadLibraryW` with `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)` in `src/webview2/util.rs`.

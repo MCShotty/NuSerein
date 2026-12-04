@@ -53,81 +53,136 @@ impl MessagingUi {
 		if state.account_settings.overview_pending {
 			ui.horizontal(|ui| {
 				ui.add(crate::design::Busy::new().size(14.0));
-				ui.label("Loading account details…");
+				ui.label(crate::i18n::translate("account-settings-loading-overview"));
 			});
 		}
 		if let Some(error) = state.account_settings.overview_error {
 			design::notice(ui, design::Level::Error, error);
 		}
 		if !state.account_settings.overview_pending
-			&& design::text_action(ui, "Reload account details").clicked()
+			&& design::text_action(
+				ui,
+				&crate::i18n::translate("account-settings-reload-overview"),
+			)
+			.clicked()
 			&& let Some(command) = state.request_account_overview()
 		{
 			commands.push(command);
 		}
 		if let Some(overview) = &state.account_settings.overview {
-			design::group(ui, "Account information", |ui| {
-				detail_row(ui, "Username", &overview.username);
-				design::row(ui, "User ID", None, |ui| {
-					ui.horizontal_wrapped(|ui| {
-						ui.label(overview.user.id.to_string());
-						if design::text_action(ui, "Copy").clicked() {
-							ui.ctx().copy_text(overview.user.id.to_string());
-						}
-					});
-				});
-				private_row(
-					ui,
-					"Email",
-					overview.email.as_deref(),
-					&mut self.settings.account.email_revealed,
-				);
-				private_row(
-					ui,
-					"Phone number",
-					overview.phone.as_deref(),
-					&mut self.settings.account.phone_revealed,
-				);
-				detail_row(
-					ui,
-					"Email verification",
-					match overview.verified {
-						Some(true) => "Verified",
-						Some(false) => "Not verified",
-						None => "Unavailable",
-					},
-				);
-				detail_row(
-					ui,
-					"Multi-factor authentication",
-					match overview.mfa_enabled {
-						Some(true) => "Enabled",
-						Some(false) => "Not enabled",
-						None => "Unavailable",
-					},
-				);
-				detail_row(
-					ui,
-					"Subscription",
-					match overview.premium_type {
-						Some(0) => "No Nitro subscription",
-						Some(1) => "Nitro Classic",
-						Some(2) => "Nitro",
-						Some(3) => "Nitro Basic",
-						_ => "Managed in Discord",
-					},
-				);
-			});
-		}
-		design::group(ui, "Account security and billing", |ui| {
-			design::hint(
+			design::group(
 				ui,
-				"Use Discord for password and email changes, multi-factor setup, account recovery, purchases and subscription management.",
+				&crate::i18n::translate("account-settings-info-heading"),
+				|ui| {
+					detail_row(
+						ui,
+						&crate::i18n::translate("account-settings-username"),
+						&overview.username,
+					);
+					design::row(
+						ui,
+						&crate::i18n::translate("account-settings-user-id"),
+						None,
+						|ui| {
+							ui.horizontal_wrapped(|ui| {
+								ui.label(overview.user.id.to_string());
+								if design::text_action(
+									ui,
+									&crate::i18n::translate("account-settings-copy"),
+								)
+								.clicked()
+								{
+									ui.ctx().copy_text(overview.user.id.to_string());
+								}
+							});
+						},
+					);
+					private_row(
+						ui,
+						&crate::i18n::translate("account-settings-email"),
+						overview.email.as_deref(),
+						&mut self.settings.account.email_revealed,
+					);
+					private_row(
+						ui,
+						&crate::i18n::translate("account-settings-phone"),
+						overview.phone.as_deref(),
+						&mut self.settings.account.phone_revealed,
+					);
+					detail_row(
+						ui,
+						&crate::i18n::translate("account-settings-email-verification"),
+						&crate::i18n::translate(match overview.verified {
+							Some(true) => "account-settings-verified",
+							Some(false) => "account-settings-not-verified",
+							None => "account-settings-unavailable",
+						}),
+					);
+					detail_row(
+						ui,
+						&crate::i18n::translate("account-settings-mfa"),
+						&crate::i18n::translate(match overview.mfa_enabled {
+							Some(true) => "account-settings-enabled",
+							Some(false) => "account-settings-not-enabled",
+							None => "account-settings-unavailable",
+						}),
+					);
+				},
 			);
-			if design::button(ui, "Open official Discord", design::ButtonKind::Outline).clicked() {
-				self.settings.account.opening = Some("https://discord.com/app".into());
-			}
-		});
+		}
+		if let Some(tier) = state
+			.account_settings
+			.overview
+			.as_ref()
+			.and_then(|overview| overview.premium_type)
+		{
+			design::group(ui, "account-subscription-heading", |ui| {
+				detail_row(
+					ui,
+					&crate::i18n::translate("account-settings-subscription"),
+					&crate::i18n::translate(match tier {
+						0 => "account-settings-subscription-none",
+						1 => "account-settings-subscription-nitro-classic",
+						2 => "account-settings-subscription-nitro",
+						3 => "account-settings-subscription-nitro-basic",
+						_ => "account-settings-subscription-managed",
+					}),
+				);
+				if matches!(tier, 1..=3) {
+					design::hint(ui, "account-subscription-handoff-help");
+					if design::button(
+						ui,
+						"account-subscription-handoff",
+						design::ButtonKind::Outline,
+					)
+					.clicked()
+					{
+						self.settings.account.opening = Some("https://discord.com/app".into());
+					}
+				}
+			});
+		} else if state.account_settings.overview.is_some() {
+			design::hint(ui, "account-subscription-unavailable");
+		}
+		design::group(
+			ui,
+			&crate::i18n::translate("account-settings-security-heading"),
+			|ui| {
+				design::hint(
+					ui,
+					&crate::i18n::translate("account-settings-security-hint"),
+				);
+				if design::button(
+					ui,
+					&crate::i18n::translate("account-settings-open-official-discord"),
+					design::ButtonKind::Outline,
+				)
+				.clicked()
+				{
+					self.settings.account.opening = Some("https://discord.com/app".into());
+				}
+			},
+		);
 		crate::markdown::confirm_external_link(ui.ctx(), &mut self.settings.account.opening, true);
 	}
 	pub(super) fn connection_settings(
@@ -147,18 +202,24 @@ impl MessagingUi {
 		if state.account_settings.connections_pending {
 			ui.horizontal(|ui| {
 				ui.add(crate::design::Busy::new().size(14.0));
-				ui.label(if state.account_settings.connections_saving {
-					"Saving connection…"
-				} else {
-					"Loading connections…"
-				});
+				ui.label(crate::i18n::translate(
+					if state.account_settings.connections_saving {
+						"account-settings-saving-connection"
+					} else {
+						"account-settings-loading-connections"
+					},
+				));
 			});
 		}
 		if let Some(error) = state.account_settings.connections_error {
 			design::notice(ui, design::Level::Error, error);
 		}
 		if !state.account_settings.connections_pending
-			&& design::text_action(ui, "Reload connections").clicked()
+			&& design::text_action(
+				ui,
+				&crate::i18n::translate("account-settings-reload-connections"),
+			)
+			.clicked()
 			&& let Some(command) = state.request_account_connections()
 		{
 			commands.push(command);
@@ -172,12 +233,13 @@ impl MessagingUi {
 			.as_ref()
 			.filter(|_| !state.account_settings.connections_pending)
 		{
+			let change_label = connection_change_label(draft);
 			design::notice(
 				ui,
 				design::Level::Warning,
-				&format!(
-					"Unsaved change: {}. Reload to check the connection before applying again.",
-					connection_change_label(draft)
+				&crate::i18n::translate_args(
+					"account-settings-unsaved-connection-change",
+					&[("change", &change_label)],
 				),
 			);
 			let draft = draft.clone();
@@ -190,15 +252,19 @@ impl MessagingUi {
 			if !supported && !state.account_settings.connections_reload_required {
 				design::hint(
 					ui,
-					"The saved connection change is no longer available. Discard it to continue.",
+					&crate::i18n::translate("account-settings-saved-change-unavailable"),
 				);
 			}
 			ui.horizontal_wrapped(|ui| {
 				if ui
-					.add_enabled(
-						editable && supported,
-						egui::Button::new("Apply saved change"),
-					)
+					.add_enabled_ui(editable && supported, |ui| {
+						design::button(
+							ui,
+							&crate::i18n::translate("account-settings-apply-saved-change"),
+							design::ButtonKind::Primary,
+						)
+					})
+					.inner
 					.clicked()
 				{
 					if draft.setting == ConnectionSetting::Remove {
@@ -207,35 +273,137 @@ impl MessagingUi {
 						change = Some(draft);
 					}
 				}
-				if design::text_action(ui, "Discard saved change").clicked() {
+				if design::text_action(
+					ui,
+					&crate::i18n::translate("account-settings-discard-saved-change"),
+				)
+				.clicked()
+				{
 					state.account_settings.connection_draft = None;
 				}
 			});
 		}
 		if let Some(connections) = &state.account_settings.connections {
 			if connections.items.is_empty() {
-				design::hint(ui, "You have no connected accounts.");
+				design::hint(
+					ui,
+					&crate::i18n::translate("account-settings-no-connections"),
+				);
 			}
 			for connection in &connections.items {
 				ui.push_id((&connection.key.kind, &connection.key.id), |ui| {
 					design::card(ui, |ui| {
-						ui.add(egui::Label::new(design::semibold(ui, provider_name(&connection.key.kind), 16.0)).wrap());
+						ui.add(
+							egui::Label::new(design::semibold(
+								ui,
+								provider_name(&connection.key.kind),
+								16.0,
+							))
+							.wrap(),
+						);
 						ui.add(egui::Label::new(&connection.name).wrap());
-						if connection.verified { ui.weak("Verified"); }
-						if connection.revoked { design::notice(ui, design::Level::Warning, "This connection needs to be linked again in Discord."); }
+						if connection.verified {
+							ui.weak(crate::i18n::translate("account-settings-verified"));
+						}
+						if connection.revoked {
+							design::notice(
+								ui,
+								design::Level::Warning,
+								&crate::i18n::translate("account-settings-connection-revoked"),
+							);
+						}
 						ui.add_enabled_ui(editable && !connection.revoked, |ui| {
-							for (label, current, make) in [("Display on profile", connection.visibility.filter(|value| *value <= 1).map(|value| value == 1), ConnectionSetting::DisplayOnProfile as fn(bool)->ConnectionSetting),
-								("Display account details on profile", connection.metadata_visibility.filter(|value| *value <= 1).map(|value| value == 1), ConnectionSetting::DisplayMetadata),
-								("Display activity as a status", connection.show_activity, ConnectionSetting::DisplayActivity), ("Sync friends", connection.friend_sync, ConnectionSetting::SyncFriends)] {
-								if let Some(mut value) = current && design::switch(ui, label, None, &mut value).changed() { change = Some(ConnectionChange { key: connection.key.clone(), setting: make(value) }); }
+							for (label_key, current, make) in [
+								(
+									"account-settings-display-on-profile",
+									connection
+										.visibility
+										.filter(|value| *value <= 1)
+										.map(|value| value == 1),
+									ConnectionSetting::DisplayOnProfile
+										as fn(bool) -> ConnectionSetting,
+								),
+								(
+									"account-settings-display-metadata",
+									connection
+										.metadata_visibility
+										.filter(|value| *value <= 1)
+										.map(|value| value == 1),
+									ConnectionSetting::DisplayMetadata,
+								),
+								(
+									"account-settings-display-activity",
+									connection.show_activity,
+									ConnectionSetting::DisplayActivity,
+								),
+								(
+									"account-settings-sync-friends",
+									connection.friend_sync,
+									ConnectionSetting::SyncFriends,
+								),
+							] {
+								if let Some(mut value) = current
+									&& design::switch(
+										ui,
+										&crate::i18n::translate(label_key),
+										None,
+										&mut value,
+									)
+									.changed()
+								{
+									change = Some(ConnectionChange {
+										key: connection.key.clone(),
+										setting: make(value),
+									});
+								}
 							}
 						});
-						if ui.add_enabled(editable, egui::Button::new("Disconnect")).clicked() { self.settings.account.disconnect = Some(connection.key.clone()); }
+						if ui
+							.add_enabled_ui(editable, |ui| {
+								design::button(
+									ui,
+									&crate::i18n::translate("account-settings-disconnect"),
+									design::ButtonKind::Outline,
+								)
+							})
+							.inner
+							.clicked()
+						{
+							self.settings.account.disconnect = Some(connection.key.clone());
+						}
 						if self.settings.account.disconnect.as_ref() == Some(&connection.key) {
-							design::notice(ui, design::Level::Warning, "Disconnecting removes this account from your Discord connections and may remove you from servers joined through its integrations.");
+							design::notice(
+								ui,
+								design::Level::Warning,
+								&crate::i18n::translate("account-settings-disconnect-warning"),
+							);
 							ui.horizontal_wrapped(|ui| {
-								ui.add_enabled_ui(editable, |ui| { if design::button(ui, "Confirm disconnect", design::ButtonKind::Danger).clicked() { change = Some(ConnectionChange { key: connection.key.clone(), setting: ConnectionSetting::Remove }); self.settings.account.disconnect = None; } });
-								if design::button(ui, "Cancel", design::ButtonKind::Neutral).clicked() { self.settings.account.disconnect = None; }
+								ui.add_enabled_ui(editable, |ui| {
+									if design::button(
+										ui,
+										&crate::i18n::translate(
+											"account-settings-confirm-disconnect",
+										),
+										design::ButtonKind::Danger,
+									)
+									.clicked()
+									{
+										change = Some(ConnectionChange {
+											key: connection.key.clone(),
+											setting: ConnectionSetting::Remove,
+										});
+										self.settings.account.disconnect = None;
+									}
+								});
+								if design::button(
+									ui,
+									&crate::i18n::translate("account-settings-cancel"),
+									design::ButtonKind::Neutral,
+								)
+								.clicked()
+								{
+									self.settings.account.disconnect = None;
+								}
 							});
 						}
 					});
@@ -248,15 +416,25 @@ impl MessagingUi {
 		{
 			commands.push(command);
 		}
-		design::group(ui, "Connect another account", |ui| {
-			design::hint(
-				ui,
-				"Link or reauthorize external accounts through official Discord. Reload this page after completing the connection.",
-			);
-			if design::button(ui, "Open official Discord", design::ButtonKind::Outline).clicked() {
-				self.settings.account.opening = Some("https://discord.com/app".into());
-			}
-		});
+		design::group(
+			ui,
+			&crate::i18n::translate("account-settings-connect-another-heading"),
+			|ui| {
+				design::hint(
+					ui,
+					&crate::i18n::translate("account-settings-connect-another-hint"),
+				);
+				if design::button(
+					ui,
+					&crate::i18n::translate("account-settings-open-official-discord"),
+					design::ButtonKind::Outline,
+				)
+				.clicked()
+				{
+					self.settings.account.opening = Some("https://discord.com/app".into());
+				}
+			},
+		);
 		crate::markdown::confirm_external_link(ui.ctx(), &mut self.settings.account.opening, true);
 	}
 }
@@ -268,16 +446,22 @@ fn detail_row(ui: &mut egui::Ui, label: &str, value: &str) {
 fn private_row(ui: &mut egui::Ui, label: &str, value: Option<&str>, revealed: &mut bool) {
 	design::row(ui, label, None, |ui| {
 		ui.horizontal_wrapped(|ui| {
-			ui.add(
-				egui::Label::new(match value {
-					Some(value) if *revealed => value,
-					Some(_) => "Hidden",
-					None => "Not added",
-				})
-				.wrap(),
-			);
+			let text = match value {
+				Some(value) if *revealed => value.to_owned(),
+				Some(_) => crate::i18n::translate("account-settings-hidden"),
+				None => crate::i18n::translate("account-settings-not-added"),
+			};
+			ui.add(egui::Label::new(text).wrap());
 			if value.is_some()
-				&& design::text_action(ui, if *revealed { "Hide" } else { "Reveal" }).clicked()
+				&& design::text_action(
+					ui,
+					&crate::i18n::translate(if *revealed {
+						"account-settings-hide"
+					} else {
+						"account-settings-reveal"
+					}),
+				)
+				.clicked()
 			{
 				*revealed = !*revealed;
 			}
@@ -304,20 +488,27 @@ fn provider_name(kind: &str) -> &str {
 	}
 }
 fn connection_change_label(change: &ConnectionChange) -> String {
-	let (setting, value) = match change.setting {
-		ConnectionSetting::DisplayOnProfile(value) => ("profile visibility", Some(value)),
-		ConnectionSetting::DisplayMetadata(value) => ("profile details", Some(value)),
-		ConnectionSetting::DisplayActivity(value) => ("activity display", Some(value)),
-		ConnectionSetting::SyncFriends(value) => ("friend sync", Some(value)),
-		ConnectionSetting::Remove => ("disconnect", None),
+	let (setting_key, value) = match change.setting {
+		ConnectionSetting::DisplayOnProfile(value) => {
+			("account-settings-change-profile-visibility", Some(value))
+		}
+		ConnectionSetting::DisplayMetadata(value) => {
+			("account-settings-change-profile-details", Some(value))
+		}
+		ConnectionSetting::DisplayActivity(value) => {
+			("account-settings-change-activity-display", Some(value))
+		}
+		ConnectionSetting::SyncFriends(value) => {
+			("account-settings-change-friend-sync", Some(value))
+		}
+		ConnectionSetting::Remove => ("account-settings-change-disconnect", None),
 	};
-	format!(
-		"{} · {setting}{}",
-		provider_name(&change.key.kind),
-		value.map_or(String::new(), |value| if value {
-			" — enabled".into()
-		} else {
-			" — disabled".into()
-		})
-	)
+	let provider = provider_name(&change.key.kind);
+	let setting = crate::i18n::translate(setting_key);
+	let key = match value {
+		Some(true) => "account-settings-connection-change-enabled",
+		Some(false) => "account-settings-connection-change-disabled",
+		None => "account-settings-connection-change-action",
+	};
+	crate::i18n::translate_args(key, &[("provider", provider), ("setting", &setting)])
 }

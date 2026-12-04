@@ -4,6 +4,35 @@ Recent synthetic/offline measurements are workload-specific. They do not establi
 performance, universal device results or application-wide memory bounds. The older upstream PR screenshot,
 log and per-run evidence archive has been removed; the summaries below retain the useful results.
 
+## Discord desktop parity wave (`a9e551e` baseline → `a7003e8`)
+
+Compared baseline `a9e551e` with `a7003e8` (spam-only DM management & `first_dm`/per-message
+reporting, audible entrance playback & Voice Reactions, desktop keyboard shortcuts, voice channel
+status editing, poll voter lists, 3-range member subscriptions, plus native Server Discovery prior
+to its subsequent removal) on Linux 6.18.65 x86_64 (2 vCPU Intel Xeon @ 2.30 GHz, 7.8 GiB RAM),
+using locked Rust 1.98.1 release builds (`opt-level = 3`, `lto = "fat"`, `codegen-units = 1`,
+`strip = "symbols"`, `--no-default-features` with voice included for packaging).
+
+| Metric / method | Baseline (`a9e551e`) | `a7003e8` | Delta |
+| --- | ---: | ---: | ---: |
+| Synthetic reducer replay, 100,000 events (unpinned, 1 warmup + 5 alternating) | 146.96 ms (143.28–158.31) | 154.75 ms (145.47–157.34) | +7.79 ms (+5.3%, overlapping ranges) |
+| Synthetic reducer replay, 100,000 events (`taskset -c 0`, 1 warmup + 5 alternating) | 135.02 ms (133.93–138.92) | 141.93 ms (134.28–150.43) | +6.91 ms (+5.1%) |
+| Estimated retained timeline, 500 records | 417,492–417,977 B | 417,492–417,977 B | Unchanged |
+| Linux release executable (`dist/serein`) | 103,196,792 B | 103,453,816 B | +257,024 B (+0.25%) |
+| Linux installed payload (328 files, `.deb` fsys tar) | 233,200,069 B (227,995 KiB) | 233,457,093 B (228,246 KiB) | +257,024 B (+0.11%) |
+| Linux compressed `.deb` package | 144,019,964 B | 144,098,936 B | +78,972 B (+0.05%) |
+
+Distinct binary SHA-256 prefixes were verified for each pair (`replay-bench`: `909def76` vs
+`5f0af9e4`; `serein`: `5de40c6b` vs `b8e843cf`; `.deb`: `baf247fe` vs `974f3248`). Subsequent
+commits on the same branch removed native Server Discovery and landed the accessibility, contrast,
+sidebar/Stage/Spam-review/soundboard layout, 200% zoom, and 850-key Fluent i18n polish pass.
+Re-packaging that final tree on the same host with the same locked release flags passed the Debian
+package smoke check (328 files) at `103,705,208 B` (`+508,416 B` / `+0.49%` vs `a9e551e`,
+SHA-256 `dfe3ec58`) for `dist/serein`, `234,014,720 B` (`228,491 KiB` Installed-Size, `+0.22%`)
+for the installed payload, and `144,069,472 B` (`+49,508 B` / `+0.03%`, SHA-256 `789d9a1f`) for
+the compressed `.deb` (`-29,464 B` smaller than `a7003e8`). Following the 62-finding full-codebase audit remediation (`C-1`–`C-7` and 55 High fixes, including Gateway `CONNECT` proxy tunneling and `curve25519-dalek` `5.1.0` / `ed25519-dalek` `3.0.0`), `replay-bench` (SHA-256 `76c46db1`) ran 100,000 events in `144.78 ms` unpinned median (`143.74–146.06 ms`, `-2.18 ms` / `-1.5%` vs `a9e551e`) with an unchanged `417,492–417,977 B` retained timeline, and the repackaged Linux release passed the 328-file Debian smoke check at `103,904,248 B` (`+707,456 B (+0.69%)` vs `a9e551e`, SHA-256 `5063bb59`) for `dist/serein`, `234,209,280 B` (`228686 KiB` Installed-Size, `+1,009,211 B (+0.43%)`) for the installed payload, and `144,139,220 B` (`+119,256 B (+0.08%)`, SHA-256 `ba886f40`) for the compressed `.deb`. `replay-bench` does not measure
+process RSS, idle CPU, UI frame latency, Windows/macOS package sizes, or live Discord behavior.
+
 ## Chat actions and Gateway recovery
 
 Compared `c64eca25` with the chat-action and Gateway recovery fixes on Windows 11 x64

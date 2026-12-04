@@ -42,7 +42,11 @@ pub(super) struct StickersUi {
 
 impl StickersUi {
 	pub fn has_changes(&self) -> bool {
-		self.choosing || self.upload.is_some() || self.dialog_submitted
+		self.choosing || self.upload.is_some() || self.dialog.is_some() || self.dialog_submitted
+	}
+
+	pub fn overlay_open(&self) -> bool {
+		self.dialog.is_some()
 	}
 
 	pub fn load(&mut self, state: &mut State, guild: Id) -> Option<Command> {

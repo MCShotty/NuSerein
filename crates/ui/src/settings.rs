@@ -633,6 +633,7 @@ pub(super) struct Settings {
 	pub(super) notifications: crate::notification_settings::Navigation,
 	pub(super) messaging_permissions: crate::messaging_permissions::Navigation,
 	pub(super) games: crate::registered_games::Page,
+	confirm_clear_cache: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -989,6 +990,7 @@ const SEARCH_TARGETS: &[SearchTarget] = &[
 	),
 	target(Page::Voice, "voice-voice-processing-controls-push-to-talk"),
 	target(Page::Voice, "voice-voice-settings-content-camera"),
+	target(Page::Voice, "voice-soundboard-global-entrance"),
 	target(Page::Voice, "voice-video-settings-title"),
 ];
 
@@ -1435,12 +1437,15 @@ impl MessagingUi {
 										self.notification_settings(ui, state.demo)
 									}
 									Page::Activity => self.activity_settings(ui, state),
-									Page::Voice => self.voice_settings_content(
-										ui,
-										state.demo,
-										state.voice.active.is_some(),
-										false,
-									),
+									Page::Voice => {
+										self.voice_settings_content(
+											ui,
+											state.demo,
+											state.voice.active.is_some(),
+											false,
+										);
+										crate::voice::global_entrance_settings(ui, state, commands);
+									}
 									Page::Storage => self.storage_page(ui, state),
 									Page::Updates => self.update_settings(ui, state.demo),
 									Page::Keybinds => crate::keybinds::show(
@@ -1450,6 +1455,8 @@ impl MessagingUi {
 										self.global_keybind_status,
 									),
 									Page::Extensions | Page::Themes => {
+										self.extensions.confirm_external_links =
+											self.reading_preferences.confirm_external_links;
 										self.extensions
 											.select_themes(self.settings.page == Page::Themes);
 										self.extensions.settings(ui, state);
@@ -1496,6 +1503,9 @@ impl MessagingUi {
 		if !self.settings.open || self.settings.page != Page::MessagingPermissions {
 			self.settings.messaging_permissions.jump = None;
 		}
+		if !self.settings.open || self.settings.page != Page::Storage {
+			self.settings.confirm_clear_cache = false;
+		}
 		if !self.settings.open || self.settings.page != Page::Account {
 			self.settings.account.conceal();
 		}
@@ -1508,8 +1518,16 @@ impl MessagingUi {
 		commands: &mut Vec<client_core::Command>,
 	) {
 		ui.horizontal_wrapped(|ui| {
-			ui.selectable_value(&mut self.settings.server_profile, false, "User Profile");
-			ui.selectable_value(&mut self.settings.server_profile, true, "Server Profiles");
+			ui.selectable_value(
+				&mut self.settings.server_profile,
+				false,
+				crate::i18n::translate("settings-profile-tab-user"),
+			);
+			ui.selectable_value(
+				&mut self.settings.server_profile,
+				true,
+				crate::i18n::translate("settings-profile-tab-server"),
+			);
 		});
 		ui.add_space(8.0);
 		if self.settings.server_profile {
@@ -1774,8 +1792,7 @@ impl MessagingUi {
 		let name = state
 			.user
 			.as_ref()
-			.map_or("Your account", |u| u.name.as_str())
-			.to_owned();
+			.map_or_else(|| self.language.text("your-account"), |u| u.name.clone());
 		egui::Frame::new()
 			.fill(colors.raised)
 			.stroke(egui::Stroke::new(1.0, colors.border))
@@ -1810,12 +1827,10 @@ impl MessagingUi {
 							ui.add_space(96.0);
 							ui.vertical(|ui| {
 								ui.spacing_mut().item_spacing.y = 2.0;
-								ui.add(
-									egui::Label::new(
-										design::semibold(ui, name.clone(), 20.0)
-											.color(colors.text_strong),
-									)
-									.truncate(),
+								design::truncated_label(
+									ui,
+									design::semibold(ui, name.clone(), 20.0)
+										.color(colors.text_strong),
 								);
 								ui.label(
 									RichText::new(crate::i18n::translate_if_key(if state.demo {
@@ -1852,6 +1867,7 @@ impl MessagingUi {
 									)
 									.clicked()
 									{
+										self.settings.server_profile = false;
 										self.settings.page = Page::Profile;
 									}
 								},
@@ -1876,24 +1892,24 @@ impl MessagingUi {
 				});
 			});
 		self.account_overview_details(ui, state, commands);
-		let label = if state.demo {
-			"Exit preview"
+		let label = self.language.text(if state.demo {
+			"exit-preview"
 		} else {
-			"Log out"
-		};
+			"log-out"
+		});
 		design::group(
 			ui,
 			&crate::i18n::translate("settings-account-page-session"),
 			|ui| {
 				if design::row(
 					ui,
-					label,
+					&label,
 					Some(if state.demo {
 						"settings-account-page-closes-the-offline-fixture-nothing-is-stored-for-the-preview"
 					} else {
 						"settings-account-page-removes-the-saved-login-and-clears-this-account-s-local"
 					}),
-					|ui| design::button(ui, label, design::ButtonKind::Danger),
+					|ui| design::button(ui, &label, design::ButtonKind::Danger),
 				)
 				.clicked()
 				{
@@ -1994,10 +2010,14 @@ impl MessagingUi {
 						let parsed =
 							model::TimeZonePreference::parse_fixed(&self.settings.timezone_fixed);
 						if ui
-							.add_enabled(
-								parsed.is_some(),
-								egui::Button::new(language.text("timezone-apply")),
-							)
+							.add_enabled_ui(parsed.is_some(), |ui| {
+								design::button(
+									ui,
+									&language.text("timezone-apply"),
+									design::ButtonKind::Outline,
+								)
+							})
+							.inner
 							.clicked()
 						{
 							self.time_zone = parsed.unwrap_or_default();
@@ -2109,6 +2129,9 @@ impl MessagingUi {
 		let language = self.language;
 		let title = language.text("general-startup");
 		design::group(ui, &title, |ui| {
+			if !self.startup_available {
+				design::notice_banner(ui, &language.text("general-startup-unavailable"));
+			}
 			ui.add_enabled_ui(self.startup_available && !self.startup_busy, |ui| {
 				let label = language.text("general-open-at-startup");
 				let description = language.text("general-open-at-startup-description");
@@ -2122,9 +2145,7 @@ impl MessagingUi {
 					design::switch(ui, &label, Some(&description), &mut self.startup_minimized);
 				});
 			});
-			if !self.startup_available {
-				design::hint(ui, &language.text("general-startup-unavailable"));
-			} else if !self.startup_status.is_empty() {
+			if self.startup_available && !self.startup_status.is_empty() {
 				design::hint(ui, self.startup_status);
 			}
 		});
@@ -2149,6 +2170,9 @@ impl MessagingUi {
 				design::switch(ui, &label, Some(&description), &mut self.hide_title_bar);
 				design::card_divider(ui);
 			}
+			if !self.tray_available {
+				design::notice_banner(ui, &language.text("general-tray-unavailable"));
+			}
 			ui.add_enabled_ui(self.tray_available, |ui| {
 				let label = language.text(if cfg!(target_os = "macos") {
 					"general-keep-menu-bar"
@@ -2164,9 +2188,7 @@ impl MessagingUi {
 				});
 				design::switch(ui, &label, Some(&description), &mut self.minimize_to_tray);
 			});
-			if !self.tray_available {
-				design::hint(ui, &language.text("general-tray-unavailable"));
-			} else if !self.tray_status.is_empty() {
+			if self.tray_available && !self.tray_status.is_empty() {
 				design::hint(ui, self.tray_status);
 			}
 		});
@@ -2206,8 +2228,9 @@ impl MessagingUi {
 	/// Deliberately narrower than the settings page; everything else lives in Settings.
 	pub fn appearance_menu(&mut self, ui: &mut egui::Ui) {
 		let colors = design::palette(ui);
-		ui.set_min_width(324.0);
-		ui.set_max_width(324.0);
+		let width = design::clamped_popup_width(ui.ctx(), 324.0);
+		ui.set_min_width(width);
+		ui.set_max_width(width);
 		ui.spacing_mut().item_spacing.y = 6.0;
 		ui.label(design::eyebrow(
 			ui,
@@ -2398,7 +2421,7 @@ impl MessagingUi {
 			|ui| {
 				design::switch(
 					ui,
-					"Show Permission-Locked Channels",
+					"settings-chat-show-permission-locked-channels",
 					Some("settings-chat-settings-show-channels-you-cannot-currently-access"),
 					&mut self.show_hidden_channels,
 				);
@@ -2482,6 +2505,12 @@ impl MessagingUi {
 	}
 
 	fn activity_settings(&mut self, ui: &mut egui::Ui, state: &State) {
+		if state.demo {
+			design::notice_banner(
+				ui,
+				&crate::i18n::translate("settings-activity-status-offline-preview"),
+			);
+		}
 		design::card(ui, |ui| {
 			design::switch(
 				ui,
@@ -2537,6 +2566,12 @@ impl MessagingUi {
 	}
 
 	fn storage_page(&mut self, ui: &mut egui::Ui, state: &State) {
+		if state.demo {
+			design::notice_banner(
+				ui,
+				&crate::i18n::translate("settings-storage-offline-disabled"),
+			);
+		}
 		self.force_sync_settings(ui, state);
 		design::group(
 			ui,
@@ -2557,11 +2592,35 @@ impl MessagingUi {
 							)
 							.clicked()
 							{
-								self.clear_cache_requested = true;
+								self.settings.confirm_clear_cache = true;
 							}
 						});
 					},
 				);
+				if self.settings.confirm_clear_cache {
+					if state.demo {
+						self.settings.confirm_clear_cache = false;
+					} else {
+						match crate::dialog::Confirm::new(
+							"confirm-clear-local-cache",
+							"settings-storage-clear-cache-confirm-title",
+							"settings-storage-clear-cache-confirm-message",
+						)
+						.danger()
+						.confirm_label("settings-storage-clear-cache-confirm-action")
+						.show(ui.ctx())
+						{
+							Some(crate::dialog::Choice::Confirmed) => {
+								self.settings.confirm_clear_cache = false;
+								self.clear_cache_requested = true;
+							}
+							Some(crate::dialog::Choice::Cancelled) => {
+								self.settings.confirm_clear_cache = false;
+							}
+							None => {}
+						}
+					}
+				}
 				if !state.demo && !self.storage_status.is_empty() {
 					design::hint(ui, self.storage_status);
 				}
@@ -2737,9 +2796,9 @@ fn account_row(ui: &mut egui::Ui, label: &str, value: &str) {
 			ui.set_width((ui.available_width() - 160.0).max(100.0));
 			ui.spacing_mut().item_spacing.y = 2.0;
 			ui.label(design::eyebrow(ui, label, colors.muted));
-			ui.add(
-				egui::Label::new(RichText::new(value).size(15.0).color(colors.text_strong))
-					.truncate(),
+			design::truncated_label(
+				ui,
+				RichText::new(value).size(15.0).color(colors.text_strong),
 			);
 		});
 	});
@@ -2792,7 +2851,12 @@ pub(super) fn nav_item(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::
 	});
 	let hot = response.hovered() || response.has_focus();
 	if selected {
-		design::selection_surface(ui, rect);
+		design::gliding_selection(
+			ui,
+			egui::Id::unique("settings-nav-selection"),
+			egui::Id::unique(&label),
+			rect,
+		);
 	} else if hot {
 		ui.painter().rect_filled(rect, 8, colors.hover);
 	}
@@ -3257,5 +3321,83 @@ mod keybind_tests {
 				assert!(view.settings.query.is_empty());
 			}
 		}
+	}
+
+	#[test]
+	fn clear_local_cache_requires_confirmation_and_cancels_cleanly() {
+		let ctx = egui::Context::default();
+		crate::design::apply(&ctx);
+		let mut view = MessagingUi::default();
+		view.settings.open = true;
+		view.settings.page = Page::Storage;
+		let mut state = State {
+			demo: false,
+			auth: client_core::auth::AuthState::Authenticated,
+			gateway_connected: true,
+			..test_support::demo_state()
+		};
+		let step = |view: &mut MessagingUi, state: &mut State, events| {
+			let mut labels = Vec::new();
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(1000.0, 800.0),
+					)),
+					focused: true,
+					events,
+					..Default::default()
+				},
+				|ui| view.show_settings(ui.ctx(), state, &mut Vec::new()),
+			);
+			for shape in &output.shapes {
+				crate::test_ui::visual_text(&shape.shape, &mut labels);
+			}
+			output.drop_without_applying_deltas();
+			labels
+		};
+		let click = |view: &mut MessagingUi,
+		             state: &mut State,
+		             labels: &[(String, egui::Rect)],
+		             label: &str| {
+			let pos = labels
+				.iter()
+				.rfind(|(text, _)| text == label)
+				.unwrap_or_else(|| panic!("missing {label}: {labels:?}"))
+				.1
+				.center();
+			for pressed in [true, false] {
+				step(
+					view,
+					state,
+					vec![
+						egui::Event::PointerMoved(pos),
+						egui::Event::PointerButton {
+							pos,
+							button: egui::PointerButton::Primary,
+							pressed,
+							modifiers: egui::Modifiers::NONE,
+						},
+					],
+				);
+			}
+		};
+
+		let _ = step(&mut view, &mut state, vec![]);
+		let labels = step(&mut view, &mut state, vec![]);
+		click(&mut view, &mut state, &labels, "Clear cache");
+		assert!(!view.clear_cache_requested);
+		let _ = step(&mut view, &mut state, vec![]);
+		let labels = step(&mut view, &mut state, vec![]);
+		click(&mut view, &mut state, &labels, "Cancel");
+		assert!(!view.clear_cache_requested);
+		assert!(view.settings.open);
+
+		let labels = step(&mut view, &mut state, vec![]);
+		click(&mut view, &mut state, &labels, "Clear cache");
+		let _ = step(&mut view, &mut state, vec![]);
+		let labels = step(&mut view, &mut state, vec![]);
+		click(&mut view, &mut state, &labels, "Clear local cache");
+		assert!(view.clear_cache_requested);
 	}
 }

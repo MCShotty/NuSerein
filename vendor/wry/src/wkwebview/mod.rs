@@ -588,6 +588,7 @@ impl InnerWebView {
 				pending_scripts.clone(),
 				has_download_handler,
 				attributes.navigation_handler,
+				attributes.subframe_navigation_handler,
 				download_delegate.clone(),
 				attributes.on_page_load_handler,
 				pl_attrs.on_web_content_process_terminate_handler,
@@ -640,9 +641,9 @@ impl InnerWebView {
 			if w.ipc_handler_delegate.is_some() {
 				// Initialize scripts
 				w.init(
-          r#"Object.defineProperty(window, 'ipc', { value: Object.freeze({ postMessage: function(s) { window.webkit.messageHandlers.ipc.postMessage(s) } }) });"#,
-          true,
-        );
+					r#"if (window === window.top) { Object.defineProperty(window, 'ipc', { value: Object.freeze({ postMessage: function(s) { window.webkit.messageHandlers.ipc.postMessage(s) } }) }); }"#,
+					true,
+				);
 			}
 			for init_script in attributes.initialization_scripts {
 				w.init(&init_script.script, init_script.for_main_frame_only);

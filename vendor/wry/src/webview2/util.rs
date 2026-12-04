@@ -9,7 +9,7 @@ use windows::{
 		Graphics::Gdi::{
 			GetDC, GetDeviceCaps, HMONITOR, LOGPIXELSX, MONITOR_DEFAULTTONEAREST, MonitorFromWindow,
 		},
-		System::LibraryLoader::{GetProcAddress, LoadLibraryW},
+		System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
 		UI::{
 			HiDpi::{MDT_EFFECTIVE_DPI, MONITOR_DPI_TYPE},
 			WindowsAndMessaging::IsProcessDPIAware,
@@ -22,8 +22,8 @@ fn get_function_impl(library: &str, function: &str) -> FARPROC {
 	let library = HSTRING::from(library);
 	assert_eq!(function.chars().last(), Some('\0'));
 
-	// Library names we will use are ASCII so we can use the A version to avoid string conversion.
-	let module = unsafe { LoadLibraryW(&library) }.unwrap_or_default();
+	let module =
+		unsafe { LoadLibraryExW(&library, None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.unwrap_or_default();
 	if module.is_invalid() {
 		return None;
 	}

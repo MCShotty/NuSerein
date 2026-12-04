@@ -40,6 +40,16 @@ fn draft() -> Create {
 	}
 }
 pub fn respond(state: &State, request: Request, synthetic_id: &mut u64) -> Event {
+	if let Action::Voters { answer } = request.action {
+		let users = state.user.clone().into_iter().collect();
+		return Event::Polls(client_core::polls::Event::Voters {
+			channel: request.channel,
+			message: request.message.unwrap_or(Id(0)),
+			answer,
+			request: request.request,
+			result: Ok(users),
+		});
+	}
 	let result = match request.action {
 		Action::Create(create) => {
 			*synthetic_id += 1;

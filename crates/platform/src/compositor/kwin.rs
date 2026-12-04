@@ -38,19 +38,26 @@ impl KWin {
 			return None;
 		}
 		let runtime = tokio::runtime::Handle::try_current().ok()?;
-		let mut dir = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?);
+		let base = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?);
+		let self_uid = current_euid()?;
+		if !valid_private_dir(&base, self_uid) {
+			return None;
+		}
 		// A Flatpak's process IDs are namespaced, so match its Wayland app ID instead. Its
 		// per-app runtime directory is the only one KWin can read at the same path.
-		let target = match std::env::var("FLATPAK_ID") {
+		let (dir, target) = match std::env::var("FLATPAK_ID") {
 			Ok(id) if valid_app_id(&id) => {
-				dir = dir.join("app").join(&id);
-				Target::App(id)
+				let app_dir = base.join("app").join(&id);
+				if !valid_private_dir(&app_dir, self_uid) {
+					return None;
+				}
+				(app_dir, Target::App(id))
 			}
-			_ => Target::Pid(std::process::id()),
+			_ => (base, Target::Pid(std::process::id())),
 		};
 		let (desired, changes) = watch::channel(State::Shown);
 		let available = Arc::new(AtomicBool::new(false));
-		runtime.spawn(worker(changes, available.clone(), dir, target));
+		runtime.spawn(worker(changes, available.clone(), dir, target, self_uid));
 		Some(Self { desired, available })
 	}
 
@@ -62,6 +69,54 @@ impl KWin {
 	pub fn set(&self, state: State) {
 		self.desired.send_replace(state);
 	}
+}
+
+fn current_euid() -> Option<u32> {
+	use std::os::unix::fs::MetadataExt;
+	std::fs::metadata("/proc/self").ok().map(|meta| meta.uid())
+}
+
+fn valid_private_dir(path: &Path, expected_uid: u32) -> bool {
+	use std::os::unix::fs::MetadataExt;
+	path.is_absolute()
+		&& std::fs::symlink_metadata(path).is_ok_and(|meta| {
+			meta.is_dir()
+				&& !meta.file_type().is_symlink()
+				&& meta.uid() == expected_uid
+				&& (meta.mode() & 0o077) == 0
+		})
+}
+
+fn write_private_scripts(
+	private_dir: &Path,
+	paths: &[PathBuf; 3],
+	scripts: &[String; 3],
+	expected_uid: u32,
+) -> std::io::Result<()> {
+	use std::io::Write;
+	use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+	match std::fs::DirBuilder::new().mode(0o700).create(private_dir) {
+		Ok(()) => {}
+		Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+		Err(err) => return Err(err),
+	}
+	if !valid_private_dir(private_dir, expected_uid) {
+		return Err(std::io::Error::new(
+			std::io::ErrorKind::PermissionDenied,
+			"KWin script directory is not private to current user",
+		));
+	}
+	for (path, body) in paths.iter().zip(scripts) {
+		let _ = std::fs::remove_file(path);
+		let mut file = std::fs::OpenOptions::new()
+			.write(true)
+			.create_new(true)
+			.mode(0o600)
+			.open(path)?;
+		file.write_all(body.as_bytes())?;
+		file.sync_data()?;
+	}
+	Ok(())
 }
 
 enum Target {
@@ -120,27 +175,49 @@ async fn worker(
 	available: Arc<AtomicBool>,
 	dir: PathBuf,
 	target: Target,
+	expected_uid: u32,
 ) {
+	let mut nonce = [0u8; 8];
+	let suffix = if getrandom::fill(&mut nonce).is_ok() {
+		hex::encode(nonce)
+	} else {
+		std::process::id().to_string()
+	};
 	let name = format!("serein-tray-{}", std::process::id());
+	let private_dir = dir.join(format!("serein-kwin-{}-{suffix}", std::process::id()));
 	let paths = [State::Shown, State::Hidden, State::Minimized]
-		.map(|state| dir.join(format!("{name}-{}.js", state as u8)));
+		.map(|state| private_dir.join(format!("{name}-{}.js", state as u8)));
+	let scripts = [
+		script(State::Shown, &target),
+		script(State::Hidden, &target),
+		script(State::Minimized, &target),
+	];
 	let connected = tokio::time::timeout(TIMEOUT, async {
 		let bus = zbus::Connection::session().await?;
 		let scripting =
 			zbus::Proxy::new(&bus, "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting").await?;
 		let _: bool = scripting.call("isScriptLoaded", &(name.as_str(),)).await?;
-		for (state, path) in [State::Shown, State::Hidden, State::Minimized]
-			.into_iter()
-			.zip(&paths)
-		{
-			std::fs::write(path, script(state, &target))?;
-		}
+		let write_dir = private_dir.clone();
+		let write_paths = paths.clone();
+		tokio::task::spawn_blocking(move || {
+			write_private_scripts(&write_dir, &write_paths, &scripts, expected_uid)
+		})
+		.await??;
 		Ok::<_, Error>((bus, scripting))
 	})
 	.await;
 	let (bus, scripting) = match connected {
 		Ok(Ok(connected)) => connected,
 		failure => {
+			let cleanup_dir = private_dir.clone();
+			let cleanup_paths = paths.clone();
+			let _ = tokio::task::spawn_blocking(move || {
+				for path in &cleanup_paths {
+					let _ = std::fs::remove_file(path);
+				}
+				let _ = std::fs::remove_dir(&cleanup_dir);
+			})
+			.await;
 			let reason = match failure {
 				Ok(Err(error)) => error.to_string(),
 				_ => "timed out".into(),
@@ -164,9 +241,13 @@ async fn worker(
 		scripting.call::<_, _, bool>("unloadScript", &(name.as_str(),)),
 	)
 	.await;
-	for path in &paths {
-		let _ = std::fs::remove_file(path);
-	}
+	let _ = tokio::task::spawn_blocking(move || {
+		for path in &paths {
+			let _ = std::fs::remove_file(path);
+		}
+		let _ = std::fs::remove_dir(&private_dir);
+	})
+	.await;
 }
 
 async fn run(

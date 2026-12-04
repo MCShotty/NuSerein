@@ -101,16 +101,16 @@ history-page-format = NuSerein expected a list of messages but received a differ
 history-message-format = NuSerein couldn’t read a message in this history page.
 history-people-format = NuSerein couldn’t read author, member, or mention details in this history page.
 history-media-format = NuSerein couldn’t read attachment or embed details in this history page.
-history-attachment-list = Couldn’t load this history page. The attachments field is not a list. (H-A01)
-history-attachment-count = Couldn’t load this history page. The attachment list exceeds the supported count. (H-A02)
-history-attachment-object = Couldn’t load this history page. An attachment entry is not an object. (H-A03)
-history-attachment-id = Couldn’t load this history page. An attachment ID is missing or invalid. (H-A04)
-history-attachment-flags = Couldn’t load this history page. Attachment flags are not a valid unsigned integer. (H-A05)
-history-attachment-duplicate = Couldn’t load this history page. An attachment contains a duplicate field. (H-A06)
-history-attachment-fields = Couldn’t load this history page. An attachment exceeds the field count or field-name length limit. (H-A07)
-history-attachment-context = Couldn’t load this history page. The message decoder rejected the attachments field; no more specific check was identified. (H-A09)
-history-embed-list = Couldn’t load this history page. The embeds field is not a list or null. (H-E01)
-history-embed-context = Couldn’t load this history page. The message decoder rejected the embeds field; no more specific check was identified. (H-E09)
+history-attachment-list = Couldn’t load this history page because an attachment list had an unexpected format. Try reloading. (H-A01)
+history-attachment-count = Couldn’t load this history page because a message contained more attachments than supported. Try reloading. (H-A02)
+history-attachment-object = Couldn’t load this history page because an attachment entry couldn’t be read. Try reloading. (H-A03)
+history-attachment-id = Couldn’t load this history page because an attachment was missing a valid ID. Try reloading. (H-A04)
+history-attachment-flags = Couldn’t load this history page because an attachment’s metadata couldn’t be read. Try reloading. (H-A05)
+history-attachment-duplicate = Couldn’t load this history page because an attachment repeated a field unexpectedly. Try reloading. (H-A06)
+history-attachment-fields = Couldn’t load this history page because an attachment exceeded the supported metadata limit. Try reloading. (H-A07)
+history-attachment-context = Couldn’t load this history page because a message’s attachments couldn’t be read. Try reloading. (H-A09)
+history-embed-list = Couldn’t load this history page because a message’s embeds had an unexpected format. Try reloading. (H-E01)
+history-embed-context = Couldn’t load this history page because a message’s embeds couldn’t be read. Try reloading. (H-E09)
 history-feature-format = NuSerein couldn’t read a poll, sticker, component, or forwarded message in this history page.
 history-page-scope = NuSerein couldn’t verify that this page matched the requested conversation and message range.
 history-response-too-large = Discord’s history response exceeded NuSerein’s size limit.
@@ -154,6 +154,32 @@ friends-incoming = Incoming
 friends-outgoing = Outgoing
 friends-search-requests = Search requests
 friends-requests-unavailable = Friend requests are not available yet.
+friends-requests-spam = Spam
+friends-no-spam-requests = No spam friend requests.
+dm-requests-back-to-friends = Back to Friends
+dm-requests-pending = Pending
+dm-requests-spam = Spam
+dm-requests-spam-read-only = Discord flagged these conversations. Open one to review its recent text without marking it as read.
+dm-requests-back-to-requests = Back to Message Requests
+dm-requests-reload-history = Reload messages
+dm-requests-review-unavailable = This conversation’s history is unavailable.
+dm-requests-review-text-only = Read-only review. Links in messages aren’t clickable, media is hidden, and you can’t reply or call here.
+dm-requests-review-manage-in-discord = To manage this request, open Discord and go to Home → Message Requests → Spam.
+dm-requests-review-report-in-discord = To report this request, open Discord and go to Home → Message Requests → Spam.
+dm-requests-review-accept = Accept request
+dm-requests-review-ignore = Ignore request
+dm-requests-review-ignore-title = Ignore this message request?
+dm-requests-review-ignore-description = This removes the request from your Spam list if Discord confirms. It does not report or block the sender.
+dm-requests-review-confirming = Waiting for Discord to confirm…
+dm-requests-review-manage-guide = How to manage message requests (opens browser)
+dm-requests-review-open-discord = Continue in Discord
+dm-requests-review-open-discord-title = Open Discord in your browser?
+dm-requests-review-open-discord-description = This opens Discord Home. Go to Message Requests → Spam to manage or report the request. NuSerein won’t send the conversation ID or take any action on the request.
+dm-requests-review-open-discord-confirm = Open Discord
+dm-requests-review-no-history = No recent messages are available to review.
+dm-requests-review-hidden = Message content hidden.
+dm-requests-no-pending = No pending message requests
+dm-requests-no-spam = No known spam conversations
 friends-no-request-search = No requests match your search.
 friends-no-outgoing = No outgoing friend requests.
 friends-no-incoming = No incoming friend requests.
@@ -326,7 +352,13 @@ attachments-media-menu-unavailable-for-synthetic-attachments = Unavailable for s
 # Context: open_original
 attachments-open-original-open-original = Open original…
 # Context: pending_card
+attachments-mark-spoiler = Mark attachment as spoiler
+attachments-remove-spoiler = Remove attachment spoiler
+attachments-spoiler-label = Spoiler
 attachments-pending-card-remove-attachment = Remove attachment
+attachments-pending-viewer-open = Preview { $file }
+attachments-pending-viewer-full-size-unavailable = Full-size preview unavailable. Close and reopen to try again.
+attachments-pending-viewer-loading = Loading full-size image…
 attachments-loading-card-preparing = Preparing…
 attachments-media-unavailable = Media unavailable
 # Context: show_status
@@ -435,6 +467,7 @@ channel-menu-context-create-channel = Create Channel
 channel-menu-context-edit-category = Edit Category
 # Context: context
 channel-menu-context-edit-channel = Edit Channel
+channel-menu-row-settings = Edit channel: { $channel }
 # Context: context
 channel-menu-context-favorites-are-saved-on-this-device = Favorites are saved on this device.
 # Context: context
@@ -786,6 +819,8 @@ dialog-header-close-dialog-esc = Close dialog (Esc)
 # Context: module
 dialog-module-cancel = Cancel
 # Context: module
+dialog-module-close = Close
+# Context: module
 dialog-module-delete = Delete
 # Context: module
 dialog-module-delete-channel = Delete channel?
@@ -1115,7 +1150,7 @@ forum-describe-unread = , unread
 # Context: latest_row
 forum-latest-row-attachment-or-non-text-message = Attachment or non-text message
 # Context: latest_row
-forum-latest-row-latest-message-unavailable = Latest message unavailable
+forum-post-no-message-preview = No message preview
 # Context: post_tags
 forum-post-tags-a-post-can-carry-up-to-5-tags = A post can carry up to 5 tags.
 # Context: post_tags
@@ -1339,7 +1374,8 @@ forum-toolbar-new-post = New Post
 # Context: toolbar
 forum-toolbar-posting-requires-a-connected-session-with-permission-to-send-here = Posting requires a connected session with permission to send here.
 # Context: toolbar
-forum-toolbar-search-or-create-a-post = Search or create a post...
+forum-toolbar-search-posts = Search posts
+forum-search-messages = Search messages
 
 ## crates/ui/src/forwarding.rs
 # Context: show
@@ -1832,6 +1868,7 @@ notification-settings-tab-sounds = Sounds
 ## crates/ui/src/notifications.rs
 # Context: notification_rail
 notifications-notification-rail-add-a-server = Add a Server
+notifications-rail-discover-servers = Discover servers (opens browser)
 # Context: notification_rail
 notifications-notification-rail-in-a-call = , in a call
 # Context: notification_rail
@@ -2388,6 +2425,7 @@ search-filters-user-picker-search-users = Search users
 # Context: header_input
 search-header-input-close-search = Close search
 # Context: header_input
+search-return-to-results = Back to search results
 search-header-input-search = Search
 # Context: open_filters
 search-open-filters-dates-author-type-and-more = dates, author type, and more
@@ -2606,6 +2644,11 @@ server-admin-member-menu-roles = Roles
 # Context: member_menu
 server-admin-member-menu-unblock = Unblock
 # Context: members
+server-admin-members-filter-members = Filter members
+server-admin-members-clear-filters = Clear filters
+server-admin-members-any-join-method = Any join method
+server-admin-members-query-not-loaded = Could not load this member search. Check your connection and filters, then reload.
+server-admin-members-updating-results = Updating member results…
 server-admin-members-first-page = First page
 # Context: members
 server-admin-members-joined-in-the-last-7-days = Joined in the last 7 days
@@ -3119,7 +3162,7 @@ server-roles-list-edit-role-2 = Edit Role
 # Context: list
 server-roles-list-members = MEMBERS
 # Context: list
-server-roles-list-members-use-the-color-of-the-highest-role-they-have = Members use the color of the highest role they have on this list. Drag roles to reorder them.
+server-roles-list-members-use-the-color-of-the-highest-role-they-have = Members use the color of the highest role they have on this list. Drag roles or choose Move up or Move down in the role menu.
 # Context: list
 server-roles-list-move-down = Move Down
 # Context: list
@@ -4271,6 +4314,7 @@ voice-mute-toggle-with-settings-input-settings = Input settings
 voice-mute-toggle-with-settings-output-settings = Output settings
 # Context: soundboard_panel
 voice-soundboard-title = Soundboard
+voice-soundboard-back-to-more = Back to call options
 # Context: soundboard_panel
 voice-soundboard-open = Play a sound in this voice channel
 # Context: soundboard_panel
@@ -4279,12 +4323,45 @@ voice-soundboard-server-only = Soundboard is available in server voice channels
 voice-soundboard-server-sounds = Server sounds
 # Context: soundboard_panel
 voice-soundboard-default-sounds = Default sounds
+voice-soundboard-source-current = This server and defaults
+voice-soundboard-discord-favorites = Discord favorites
+voice-soundboard-device-favorites = On this device
+voice-soundboard-load-favorites = Load Discord favorites
+voice-soundboard-refresh-favorites = Refresh Discord favorites
+voice-soundboard-settings-offline = Join server voice and reconnect to Discord to load or change these settings.
+voice-soundboard-settings-working = Waiting for Discord…
+voice-soundboard-settings-unavailable = Discord did not provide a usable settings snapshot.
+voice-soundboard-settings-interrupted = The request was interrupted. Refresh before making another change.
+voice-soundboard-settings-unconfirmed = Discord did not confirm the exact change. Refresh before trying again.
+voice-soundboard-entrance-title = Entrance sound for this server
+voice-soundboard-entrance-ineligible = This needs full Nitro and permission to use the Soundboard in a regular voice channel.
+voice-soundboard-load-entrance = Load this server’s entrance sound
+voice-soundboard-refresh-entrance = Refresh entrance sound
+voice-soundboard-clear-entrance = Remove server override
+voice-soundboard-current-entrance = { $sound } · { $source }
+voice-soundboard-no-server-entrance = No entrance sound override for this server.
+voice-soundboard-set-entrance = Set entrance sound…
+voice-soundboard-entrance-choice = { $sound } · { $source }
+voice-soundboard-entrance-changed = The entrance sound changed in Discord. Refresh to see the current setting.
+voice-soundboard-favorites-filter = Favorites only
+voice-soundboard-favorites-empty = No favorite sounds in this catalog.
+voice-soundboard-favorites-restoring = Loading your saved favorites…
+voice-soundboard-favorites-session = Local storage is unavailable. Favorite changes apply to this session only.
+voice-soundboard-favorites-device = Favorites are saved for this account on this device.
+voice-soundboard-favorites-full = 32 favorites saved for this session. Remove one to add another.
+voice-soundboard-favorite = Favorite { $sound }
+voice-soundboard-unfavorite = Remove { $sound } from favorites
+voice-soundboard-source-other = Sounds from this server
+voice-soundboard-external-permission = This channel does not allow sounds from other servers.
+voice-soundboard-external-tier = Sounds from other servers require an eligible Nitro account.
+voice-soundboard-external-stale = Sounds have changed. Reload this server’s catalog.
 # Context: soundboard_panel
 voice-soundboard-loading = Loading sounds…
 # Context: soundboard_panel
 voice-soundboard-empty = No sounds are available here.
 # Context: soundboard_panel
-voice-soundboard-retry = Try again
+voice-soundboard-reload = Reload sounds
+voice-soundboard-dismiss-playback = Dismiss
 # Context: soundboard_panel
 voice-soundboard-volume = Soundboard volume
 # Context: soundboard_panel
@@ -4451,6 +4528,9 @@ voice-voice-settings-content-voice-processing-input-mode = Voice processing & in
 voice-voice-settings-output-settings = Output settings
 # Context: voice_settings_popup
 voice-voice-settings-popup-all-voice-settings = All voice settings
+voice-popout-reset-input = Reset microphone gain
+voice-popout-reset-output = Reset speaker volume
+voice-popout-choose-input = Choose input device
 # Context: voice_settings_popup
 voice-voice-settings-popup-input = Input
 # Context: voice_settings_popup
@@ -5234,8 +5314,9 @@ automod-concurrent = This rule changed while you were editing. Review and reappl
 automod-reapply = Reapply my changes
 moderation-title = Moderation
 moderation-reason = Reason (optional; recorded in the server audit log)
-moderation-member = Member name or ID
-moderation-choose-member = Choose a loaded member
+moderation-user-id = User ID
+moderation-choose-conversation-member = Choose from this conversation
+moderation-search-server-members = Search server members
 moderation-lookup = Find member
 moderation-lookup-help = Choose a member from this conversation or enter their user ID.
 moderation-timeout-until = Timed out until
@@ -5247,6 +5328,12 @@ moderation-kick = Kick
 moderation-bans = Banned members
 moderation-refresh-bans = Refresh bans
 moderation-no-bans = No banned members on this page.
+moderation-bans-unloaded = Ban list not loaded. Choose Refresh bans to load it.
+moderation-bans-loading = Loading banned members…
+moderation-bans-offline = Reconnect to load or refresh banned members.
+moderation-bans-unavailable = The ban list is unavailable. Choose Refresh bans to try again.
+moderation-bans-no-matches = No banned members match this search.
+moderation-bans-matches-for = Search results for { $query }
 moderation-unban = Unban
 moderation-next-bans = Next page
 moderation-confirm-unban = Unban this member?
@@ -5259,6 +5346,19 @@ moderation-days = days
 moderation-hours = hours
 moderation-minutes = minutes
 server-roles-permissions-ban-members = Ban members
+
+## Server event editor
+server-events-create = Create event
+server-events-edit = Edit event
+server-events-save = Save event
+server-events-discard-draft = Discard draft
+server-events-refresh = Refresh events
+server-events-working = Working…
+server-events-different-server = Your draft belongs to another server. Open that server to continue it.
+server-events-save-changed = This event changed or is no longer available. Your draft is kept. If the event is still editable, you can review your changes on its current version.
+server-events-save-denied = You can’t save an event at this location with your current permissions.
+server-events-save-stale = Refresh the event list before saving. Your draft is kept.
+server-events-save-offline = Reconnect before saving. Your draft is kept.
 
 ## Native community administration
 community-onboarding = Onboarding
@@ -5372,6 +5472,9 @@ inbox-include-muted = Include muted conversations
 inbox-current-place = Current server or direct messages
 inbox-open-conversation = Open conversation
 inbox-mark-read = Mark as read
+inbox-mark-shown-read = Mark shown as read
+search-pins-not-loaded = Pinned messages aren’t loaded. Use Reload pins to try again.
+owned-cosmetics-reset-selection = Reset choices
 inbox-more-unread = Showing the 100 most recent unread conversations. Mark some as read to see more.
 inbox-dismiss = Dismiss
 inbox-bookmark = Bookmark message
@@ -5384,7 +5487,7 @@ inbox-clear-reminder = Clear reminder
 inbox-message-unavailable = Message unavailable
 inbox-service-availability = Availability depends on your Discord account.
 inbox-spoiler = Spoiler
-inbox-custom-reminder = Custom date and time (UTC)
+inbox-custom-reminder = Custom date and time
 inbox-set-reminder = Set reminder
 restricted-blocked-message = Blocked message
 restricted-ignored-message = Ignored message
@@ -5605,6 +5708,7 @@ server-audit-view-role = View role
 server-audit-copy-target-id = Copy target ID
 
 server-settings-page-applications = Applications
+server-settings-applications-back-to-members = Back to Members
 server-settings-page-access = Access & Ownership
 server-settings-page-bans = Bans
 server-settings-page-events = Events
@@ -5746,6 +5850,20 @@ voice-stream-participant = Participant
 voice-stream-owner-screen = { $name }’s screen
 voice-stream-fullscreen-hint = View this screen share in fullscreen
 voice-stream-connecting = Connecting to the stream…
+voice-stream-popout-open = Pop out stream
+voice-stream-popout-show = Show stream window
+voice-stream-popout-title = NuSerein · Stream
+voice-stream-popout-pin = Stay on top
+voice-stream-popout-unpin = Remove from top
+voice-stream-popout-close = Close pop-out
+voice-stream-popout-waiting = Waiting for a stream picture…
+voice-stream-popout-playing = Stream is playing in a separate window
+voice-call-popout-open = Pop out call
+voice-call-popout-show = Show call window
+voice-call-popout-title = NuSerein · Call
+voice-call-popout-playing = Call video is in a separate window
+voice-call-popout-empty = No participants to display
+voice-call-popout-more = Showing the first { $count } participants
 accessibility-text-and-display = Text and display
 accessibility-compact-description = Use tighter spacing between message groups.
 accessibility-motion-and-scrolling = Motion and scrolling
@@ -6085,6 +6203,9 @@ watch-confirm-switch = Leave this call and join { $channel } with your mic muted
 share-cancel-start = Cancel share startup
 share-stopping = Stopping share…
 share-audio-off = Audio off
+screen-confirmation-audio-application = Audio: Selected application only
+screen-confirmation-audio-system = Audio: System
+screen-confirmation-audio-pending = Audio: Depends on the source you choose
 share-source-lost = That source is no longer available. Choose another screen or window.
 channel-unread-badges = Unread Badges
 channel-use-notification-setting = Use notification setting
@@ -6099,3 +6220,1201 @@ archive-joined-private = Joined private
 archive-private = Private
 tray-show-app = Show NuSerein
 workspace-navigation = Navigation
+
+search-date-heading = Date
+search-date-help = When the message was sent (UTC)
+search-date-before = Before
+search-date-after = After
+search-date-during = During
+search-date-remove = Remove date
+search-date-previous-month = Previous month
+search-date-next-month = Next month
+search-date-invalid = Choose a date after January 1, 2015.
+search-date-invalid-range = After must be earlier than Before.
+search-date-month-year =
+    { $count ->
+        [1] January { $year }
+        [2] February { $year }
+        [3] March { $year }
+        [4] April { $year }
+        [5] May { $year }
+        [6] June { $year }
+        [7] July { $year }
+        [8] August { $year }
+        [9] September { $year }
+        [10] October { $year }
+        [11] November { $year }
+        *[12] December { $year }
+    }
+search-date-weekday =
+    { $count ->
+        [0] Su
+        [1] Mo
+        [2] Tu
+        [3] We
+        [4] Th
+        [5] Fr
+        *[6] Sa
+    }
+
+## Signal Desk review and recovery
+safety-change-invite-expiry = Change the existing invitation pause expiry
+safety-change-dm-expiry = Change the existing DM pause expiry
+safety-duration-scope = Duration applies only to new pauses and pauses you mark for an expiry change.
+safety-unchanged-until = unchanged · paused until { $expiry }
+safety-change-until = change pause to end at { $expiry }
+safety-pause-until = pause until { $expiry }
+safety-resume-now = resume now
+safety-unchanged-open = unchanged · not paused
+mod-nickname-conflict = The nickname changed on the server. Your edit is still here.
+mod-nickname-current = Current server name: { $name }
+mod-nickname-use-current = Use current
+mod-nickname-keep-draft = Keep my edit
+stage-moderator-become-speaker = Move myself to speakers
+history-showing-saved = Showing saved messages
+history-reconnect-action = Reconnect
+
+server-events-title = Server Events
+server-events-view = View event
+server-events-continue = Continue draft
+server-events-back = Back to Events
+event-action-confirm = Confirm
+event-action-back = Back
+event-occurrence-continue = Continue occurrence draft
+event-occurrence-discard = Discard occurrence draft
+event-occurrence-different-server = An occurrence draft from another server is preserved.
+event-occurrence-review = Review occurrence change
+server-events-done = Done
+event-clock-start = Starts
+event-clock-end = Ends · required for external events
+event-clock-date = Date
+event-clock-time = Time (24-hour)
+event-clock-use-local = Use my time zone instead
+event-clock-local-zone = Time zone: { $zone }
+event-clock-gap = That time does not exist in this time zone. Choose another time or enter a UTC offset.
+event-clock-fold = This time occurs twice. Choose the UTC offset for the occurrence you mean.
+event-clock-choose-offset = Use UTC{ $offset }
+event-clock-zone = UTC offset
+event-clock-local-preview = Your time: { $time }
+event-clock-invalid = Enter a valid date, time and UTC offset.
+event-clock-recurrence = Repeats on a fixed UTC schedule. The local time may shift when daylight saving time changes.
+stream-card-live = LIVE
+stream-card-watch = Watch Stream
+
+sidebar-channels-roles = Channels & Roles
+sidebar-members-scope = Showing people in #{ $channel }, not the full server directory.
+sidebar-members-close = Close
+account-subscription-heading = Existing subscription
+account-subscription-handoff-help = In Discord, open User Settings → Subscriptions to manage your existing plan.
+account-subscription-handoff = Continue in Discord
+account-subscription-unavailable = Discord has not provided subscription status.
+sidebar-server-boosts = Server Boosts
+sidebar-boost-count = Server boosts: { $count }
+sidebar-boost-tier = Boost level { $tier }
+sidebar-boost-unknown = Discord did not provide a boost count for this server.
+sidebar-boost-goal-unknown = The exact Boost Goal is unavailable until Discord provides the required server details.
+sidebar-channel-members = Channel Members
+voice-soundboard-global-entrance = Entrance Sound for All Servers
+voice-soundboard-global-nitro = An active Nitro subscription is required to set an entrance sound.
+voice-soundboard-global-scope = This is your default. A server-specific entrance sound takes precedence.
+voice-soundboard-no-global-entrance = No default entrance sound is set.
+voice-soundboard-clear-global = Remove default sound
+voice-soundboard-choose-catalog = Choose a sound source
+voice-soundboard-entrance-empty-catalog = This source has no available sounds. Choose another source.
+voice-soundboard-entrance-catalog-changed = This sound list changed. Choose the source again to reload it.
+voice-soundboard-settings-pending = Waiting for Discord…
+voice-soundboard-inherited-entrance = Using your default: { $sound } · { $source }
+voice-soundboard-unknown-global-entrance = No server override is set. Refresh to check the default sound.
+sidebar-server-roster = Server Roster
+sidebar-full-server-roster = All { $count } members reported by Discord, via #{ $channel }.
+sidebar-load-full-roster = Load full roster
+sidebar-boost-level-requirement = Level { $tier } requires { $count } boosts allocated to server levels.
+sidebar-boost-top-tier = This server has reached the highest boost level.
+sidebar-boost-goal-progress = Boost Goal: { $count }/{ $target } Boosts
+sidebar-boost-goal-reached = Boost Goal: { $count } Boosts
+sidebar-boost-level-allocation = Boosts used for extra perks do not count toward server levels.
+
+search-jump-loading = Loading the matching message…
+search-jump-failed = Could not open the matching message. Your search results are still here. Use Jump to try again.
+history-anchor-missing = The message at your reading position was not returned. Your saved history is still here.
+history-refresh-denied = Could not refresh this part of the conversation with the current permissions.
+
+access-fix-prerequisites = Open Safety Setup
+access-prerequisites-draft-kept = Your Server Access draft is kept. Save or reset these Safety changes before going back.
+access-prerequisites-back = Back to Server Access draft
+access-incident-review-again = These restrictions changed or expired while you were reviewing them. Cancel and review the current state.
+moderation-confirm-target = User ID: { $id }
+moderation-confirm-remove-timeout = Remove this member’s timeout?
+moderation-confirm-delete-history = Delete this member’s messages from the last { $duration }.
+moderation-confirm-expires = This timeout ends at { $expiry }.
+moderation-confirm-expiry-unavailable = unavailable
+
+event-draft-untitled = New event
+event-draft-replace-note = You have a draft for “{ $old }”. Discard it to start editing “{ $next }”, or keep the existing draft.
+event-draft-keep = Keep existing draft
+event-draft-replace = Discard and open requested draft
+event-draft-saved-name = Occurrence draft: { $name }
+event-draft-saved-scope = Saved draft: { $name } · { $server }
+event-draft-changed-review = The occurrence changed. Reload the series, then review your edits against the current schedule before saving.
+event-draft-reapply = Reapply my edits to the current version
+stage-draft-target-conflict = This topic draft belongs to another Stage or event. Keep it or discard it before opening the requested Stage.
+
+main-restoring-preparing-saved-account = Preparing your saved account
+voice-stream-audio-output-failed = Stream audio unavailable
+voice-stream-open-output-settings = Choose another Media output in Voice & Video
+
+server-settings-back-to-current-form = Back to current form
+
+forum-no-loaded-titles-match = No loaded post titles match this search. Archived posts are loaded on request.
+forum-clear-post-filters = Clear search and tags
+dm-review-loading-history = Loading request history…
+dm-review-history-failed = Could not load this history. Use Reload history to try again.
+dm-review-history-failed-cached = Could not refresh this history. Showing saved messages.
+dm-review-history-stale-empty = History isn’t current and there are no saved messages to show.
+dm-review-history-cached = Showing saved messages. This history isn’t current.
+sidebar-full-roster-loading = Checking for the full server roster…
+sidebar-full-roster-incomplete = A complete roster wasn’t confirmed. These are still channel members.
+sidebar-full-roster-retry = Retry full roster
+sidebar-boost-last-known = Last known: { $count } boosts
+sidebar-boost-goal-offline = Reconnect to confirm the current Boost Goal.
+sidebar-boost-goal-syncing = Waiting for current server details before showing the Boost Goal.
+
+server-notifications-personal-defaults = Your defaults for this server
+server-notifications-save-immediately = Changes apply as you make them. Closing this window does not undo them.
+server-notifications-overrides-scope = These choices apply only to the selected channel or category.
+access-confirm-application-id = Application ID: { $id }
+access-confirm-transfer-impact = This member will become the server owner. You cannot undo the transfer yourself.
+event-confirm-id = Event ID: { $id }
+event-confirm-occurrence = Only this occurrence: { $time }
+event-confirm-entire-series = This affects the entire recurring series.
+event-confirm-scheduled-series = This is the scheduled series, not an individual occurrence edit.
+
+voice-soundboard-favorite-unavailable = This favorite can’t be changed yet. Refresh the sound list and check available space.
+voice-soundboard-saved-elsewhere = Device favorites outside this list
+voice-soundboard-saved-elsewhere-help = Remove a saved sound even if its server or catalog is no longer available. Removing it affects only this device.
+voice-soundboard-saved-key = { $source } · sound { $id }
+voice-soundboard-remove-device-favorite = Remove favorite
+voice-soundboard-load-global-entrance = Load your default entrance sound
+voice-soundboard-refresh-global-entrance = Refresh your default entrance sound
+voice-mic-temporarily-muted = Microphone muted while Push to Mute is held
+stage-connection-failed = Could not connect to the audience. Dismiss the failed call and try joining again.
+
+extension-result-discarded = Extension result discarded because the conversation or draft changed. Nothing was applied to your conversation or draft.
+
+event-create-where = Where is your event?
+event-create-details = Event details
+event-create-review = Review your event
+event-create-next = Next
+event-create-end = Ends { $time }
+event-create-repeats = Repeats on the schedule you selected
+screen-source-applications = Applications
+screen-source-screens = Screens
+screen-source-no-applications = No application windows are available. Open a window or choose Screens.
+screen-source-no-screens = No displays are available. Try Applications or refresh the list.
+screen-go-live = Go Live
+event-more-options = Event options
+event-menu-start = Start Event
+event-menu-cancel = Cancel Event
+event-menu-end = End Event
+event-menu-delete = Delete Event
+event-create-choose-location = Choose a channel you can create events in, or enter a location.
+
+dm-requests-report-title = Report message request
+dm-requests-review-report-message = Report
+dm-requests-review-close-dm = Close DM
+dm-requests-review-close-dm-title = Close this spam DM?
+dm-requests-review-close-dm-description = This closes the direct message channel in Discord. You can also block or report the sender first.
+dm-requests-review-block-sender = Block sender
+dm-requests-review-block-title = Block this sender?
+dm-requests-review-block-description = Blocking prevents this user from messaging you directly. NuSerein waits for Discord to confirm before updating your list.
+dm-requests-review-ignore-sender = Ignore user
+dm-requests-review-report-request = Report request
+dm-requests-review-loading-first-message = Looking up the first message in this conversation…
+dm-requests-review-no-first-message = No reportable first message was found for this conversation.
+
+voice-reactions-title = Voice Reactions
+
+polls-card-view-voters = View voters
+polls-voters-title = Poll Voters
+polls-voters-loading = Loading voters…
+polls-voters-empty = No voters to show for this answer.
+
+voice-status-set-action = Set Voice Status
+voice-status-dialog-title = Set Voice Channel Status
+voice-status-dialog-hint = Share what you’re doing in this voice channel. Clear the field to remove the status.
+voice-status-dialog-placeholder = What are you up to?
+voice-status-save = Save Status
+voice-status-clear = Clear Status
+
+# Context: server_access
+server-access-no-permission = Your current server permissions do not allow this page.
+server-access-heading-applications = Member applications
+server-access-heading-safety = Security actions
+server-access-heading-access = Server access
+server-access-reload = Reload
+server-access-action-unavailable = This action is unavailable. Reload and check your current permissions before trying again.
+server-access-applications-changed = Applications changed in Discord. Reload this view before reviewing another application.
+server-access-application-removed = This application was withdrawn or removed.
+server-access-status-pending = Pending
+server-access-status-approved = Approved
+server-access-status-rejected = Rejected
+server-access-applications-not-loaded = No application list is loaded for this tab. Reload to try again.
+server-access-applications-count-pending =
+    { $count ->
+        [one] { $count } pending application
+       *[other] { $count } pending applications
+    }
+server-access-applications-count-approved =
+    { $count ->
+        [one] { $count } approved application
+       *[other] { $count } approved applications
+    }
+server-access-applications-count-rejected =
+    { $count ->
+        [one] { $count } rejected application
+       *[other] { $count } rejected applications
+    }
+server-access-applications-empty = No applications in this view.
+server-access-user-fallback = User { $id }
+server-access-older-applications = Older applications
+server-access-application-submitted = { $status } · submitted { $date }
+server-access-account-created = Discord account created { $date }
+server-access-no-answers = No answers were supplied.
+server-access-rejection-reason = Rejection reason: { $reason }
+server-access-reviewed-by = Reviewed by { $moderator } · { $date }
+server-access-approve = Approve
+server-access-reject = Reject
+server-access-open-interview = Open interview
+server-access-create-interview = Create interview
+server-access-reload-application = Reload application
+server-access-interview-note = Opening an interview does not send a message.
+server-access-invites-also-paused = Invitation links are also paused in Invites. Timed security actions do not remove that separate pause.
+server-access-incident-unavailable = Discord did not provide security-action state. Reload or manage these actions in Discord.
+server-access-invitations = Invitations
+server-access-non-friend-dms-full = DMs between non-friends
+server-access-status-not-paused = { $label }: not paused
+server-access-status-paused-until = { $label }: paused until { $date }
+server-access-pause-invitations = Pause invitations
+server-access-pause-dms = Pause DMs between non-friend server members
+server-access-apply-security-actions = Apply security actions
+server-access-resume-invitations-now = Resume invitations now
+server-access-resume-dms-now = Resume DMs now
+server-access-resume-both-now = Resume both now
+server-access-moderator-verification = Moderator verification
+server-access-mfa-required-desc = Moderators must use two-factor authentication for protected actions.
+server-access-mfa-not-required-desc = This server does not require moderator two-factor authentication.
+server-access-remove-mfa = Remove moderator MFA requirement
+server-access-require-mfa = Require moderator MFA
+server-access-owner-only-mfa = Only the server owner can change this requirement.
+server-access-conflict-notice = Server access changed elsewhere. Review the current settings before reapplying or discarding your changes.
+server-access-reapply-changes = Reapply my changes
+server-access-use-current-settings = Use current settings
+server-access-enable-community = Enable Community
+server-access-rules-channel = Rules channel
+server-access-updates-channel = Community updates channel
+server-access-alerts-channel = Safety alerts channel
+server-access-community-prerequisites = Community requires verification level Low or higher and the content filter for all members. Set these in Safety Setup first.
+server-access-save-changes = Save changes
+server-access-reset = Reset
+server-access-transfer-heading = Transfer ownership
+server-access-transfer-warning = The chosen member becomes the server owner. This cannot be undone by your account.
+server-access-new-owner-id = New owner's user ID
+server-access-verify-member = Verify member
+server-access-choose-loaded-member = Choose a loaded member
+server-access-verified-member = Verified server member: { $name }
+server-access-transfer-action = Transfer ownership…
+server-access-confirm-title = Confirm server action
+server-access-confirm-approve = Approve this member application?
+server-access-confirm-reject = Reject this member application?
+server-access-reason-optional = Reason (optional)
+server-access-confirm-incident = Apply these server security actions?
+server-access-confirm-invitations = Invitations: { $change }
+server-access-confirm-non-friend-dms = Non-friend DMs: { $change }
+server-access-confirm-require-mfa = Require moderator two-factor authentication?
+server-access-confirm-remove-mfa = Remove the moderator two-factor requirement?
+server-access-confirm-type-name = Type the server name to confirm.
+server-access-confirm = Confirm
+server-access-cancel = Cancel
+server-access-banner-invitations-paused = Invitations paused until { $date }
+server-access-banner-dms-paused = Non-friend DMs paused until { $date }
+server-access-review-security-actions = Review security actions
+server-access-unavailable-channel = Unavailable channel
+server-access-none = None
+server-access-unknown = Unknown
+server-access-duration-15m = 15 minutes
+server-access-duration-1h = 1 hour
+server-access-duration-4h = 4 hours
+server-access-duration-24h = 24 hours
+
+# Context: mod_view
+mod-view-member-review = Member review
+mod-view-refresh = Refresh
+mod-view-loading-member = Loading member information…
+mod-view-member-unavailable = Member details are unavailable. Refresh to try again.
+mod-view-account-id = Account ID: { $id }
+mod-view-joined-server = Joined server: { $date }
+mod-view-account-created = Account created: { $date }
+mod-view-join-method = Join method: { $method }
+mod-view-join-source-unknown = Unknown
+mod-view-join-source-bot = Bot
+mod-view-join-source-integration = Integration
+mod-view-join-source-discovery = Discovery
+mod-view-join-source-hub = Hub
+mod-view-join-source-invite = Invite
+mod-view-join-source-custom-invite = Custom invite link
+mod-view-join-source-application = Application
+mod-view-join-source-linked-channel = Linked channel
+mod-view-roles-label = Roles:
+mod-view-no-roles = No additional roles
+mod-view-signal-unusual-dm = Discord signal: unusual DM activity
+mod-view-signal-quarantined-name = Discord signal: quarantined name
+mod-view-no-safety-info = No safety information supplied.
+mod-view-recent-messages = Recent server messages
+mod-view-search-messages = Search messages from member
+mod-view-search-messages-disabled = Open a text channel in this server to search its messages.
+mod-view-messages-hidden-restricted = Messages are hidden for this blocked or ignored member.
+mod-view-loading-messages = Loading recent messages…
+mod-view-no-recent-messages = No recent messages returned.
+mod-view-channel-fallback = Channel
+mod-view-open-original = Open original
+mod-view-recent-audit = Recent audit activity
+mod-view-open-audit-log = Open member audit log
+mod-view-audit-disclaimer = Matching entries from the latest 50 audit events; this is not a complete disciplinary history.
+mod-view-audit-window = Loaded window: { $oldest } – { $newest }
+mod-view-loading-audit = Loading audit activity…
+mod-view-no-audit-entries = No matching entries in this window.
+mod-view-audit-moderator = Moderator: { $actor }
+mod-view-nickname-hint = Server nickname
+mod-view-save-nickname = Save nickname
+mod-view-edit-roles = Edit roles
+mod-view-search-roles = Search roles
+mod-view-title = Mod View
+mod-view-spoiler = [Spoiler]
+
+# Context: command_permissions
+command-permissions-save-rejected = Could not save permissions; your draft is retained. Check access and reload.
+command-permissions-no-permission = Manage Server and Manage Roles are required to edit command permissions.
+command-permissions-heading = Command permissions
+command-permissions-description = Set who can use this app and where. Individual commands can override its defaults.
+command-permissions-reload-required = Reload command permissions before saving again. Your draft is retained.
+command-permissions-reload = Reload command permissions
+command-permissions-not-loaded = Permissions have not loaded. Reload to try again.
+command-permissions-all-commands = All commands · App defaults
+command-permissions-unavailable-command = Unavailable command
+command-permissions-search-commands = Search commands
+command-permissions-command-missing = This command no longer exists. Reload the application.
+command-permissions-stale-notice = Permissions changed in another client. Your draft is retained; Reset loads the latest rules.
+command-permissions-reapply = Reapply my edits to the latest rules
+command-permissions-role-fallback = Role { $id }
+command-permissions-member-fallback = Member { $id }
+command-permissions-all-channels = All channels
+command-permissions-channel-fallback = Channel { $id }
+command-permissions-unsupported-target = Unsupported target type { $kind } · { $id }
+command-permissions-allow = Allow
+command-permissions-remove-override = Remove override
+command-permissions-no-overrides = No overrides · uses the app's defaults and the member's permissions.
+command-permissions-override-count = { $count } / { $max } permission overrides
+command-permissions-override-count-full = { $count } / { $max } permission overrides · remove an override before adding another
+command-permissions-target-role = Role
+command-permissions-target-member = Member
+command-permissions-target-channel = Channel
+command-permissions-target-id-hint = Target ID
+command-permissions-add-override = Add override
+command-permissions-choose-member = Choose a member
+command-permissions-search-member-hint = Search nickname or username
+command-permissions-retry-member-search = Retry member search
+command-permissions-no-matching-members = No matching members. Type a name to search the server.
+command-permissions-open-channel-to-search = Open an accessible channel in this server to search members. An exact member ID can also be entered above.
+command-permissions-choose-role = Choose a role
+command-permissions-choose-channel = Choose a channel
+command-permissions-reset-defaults-prompt = Remove all custom overrides from this selection? Save changes will apply the reset.
+command-permissions-clear-overrides = Clear overrides in draft
+command-permissions-cancel-reset = Cancel reset
+command-permissions-save-changes = Save changes
+command-permissions-reset-draft = Reset draft
+command-permissions-reset-defaults = Reset to defaults…
+
+# Context: moderation_bulk
+moderation-bulk-select-member = Select member
+moderation-bulk-select-page = Select this page
+moderation-bulk-clear-selection = Clear selection
+moderation-bulk-selected-count = { $count } selected
+moderation-bulk-ban-selected = Ban selected members…
+moderation-bulk-results-heading = Bulk moderation results
+moderation-bulk-results-pending-heading = Bulk moderation request pending
+moderation-bulk-results-hint = Accepted requests may still be processing. Refresh checks current bans without submitting another ban.
+moderation-bulk-result-row = { $name } · { $status }
+moderation-bulk-status-pending = Awaiting completion
+moderation-bulk-status-banned = Banned
+moderation-bulk-status-failed = Failed
+moderation-bulk-status-not-banned = Not currently banned
+moderation-bulk-status-unknown = Could not verify
+moderation-bulk-refresh-results = Refresh results
+moderation-bulk-done = Done
+moderation-bulk-confirm-title = Ban selected members?
+moderation-bulk-confirm-body =
+    { $count ->
+        [one] Review this { $count } member. They will be removed and cannot rejoin until unbanned.
+       *[other] Review these { $count } members. They will be removed and cannot rejoin until unbanned.
+    }
+moderation-bulk-keep-history = Keep message history
+moderation-bulk-delete-hours =
+    { $count ->
+        [one] Delete previous { $count } hour
+       *[other] Delete previous { $count } hours
+    }
+moderation-bulk-previous-hour = Previous hour
+moderation-bulk-previous-day = Previous day
+moderation-bulk-previous-week = Previous week
+moderation-bulk-confirm-changed = Selection or permissions changed. Close this confirmation and review the members again.
+moderation-bulk-ban-members = Ban members
+moderation-bulk-cancel = Cancel
+
+# Context: role_preview
+role-preview-title = View Server As Role
+role-preview-banner = Previewing selected roles · Read only
+role-preview-disable = Disable preview / Back to Roles
+role-preview-disclaimer = Voice suppression, private-thread membership and member-specific restrictions are not simulated.
+role-preview-select-roles = Select Roles
+role-preview-search-roles = Search roles
+role-preview-everyone-included = @everyone is always included
+role-preview-visible = Visible
+role-preview-hidden = Hidden by permissions
+role-preview-unavailable = Permissions unavailable
+role-preview-channel-permissions = Channel permissions
+role-preview-perm-view-channel = View channel
+role-preview-perm-read-history = Read history
+role-preview-perm-send-messages = Send messages
+role-preview-perm-connect = Connect
+role-preview-perm-speak = Speak
+role-preview-perm-manage-channel = Manage channel
+role-preview-why-permissions = Why these permissions?
+role-preview-why-description = Explicit permissions are combined in this order. Channel access and action prerequisites still apply.
+role-preview-source-owner = Server owner: all permissions
+role-preview-source-everyone = Start with @everyone
+role-preview-source-assigned-roles = Combine assigned role permissions
+role-preview-source-administrator = Administrator bypasses channel restrictions
+role-preview-source-everyone-overwrite = Apply @everyone channel override
+role-preview-source-role-overwrites = Combine role channel overrides; allows win within this stage
+role-preview-source-member-overwrite = Apply the member-specific channel override
+role-preview-source-timeout = Timeout restricts interaction
+role-preview-short-view = View
+role-preview-short-send = Send
+role-preview-short-history = History
+role-preview-short-connect = Connect
+role-preview-short-speak = Speak
+role-preview-step-allowed = { $permission }: allowed
+role-preview-step-denied = { $permission }: denied
+
+# Context: community_admin
+community-admin-artwork-exceeds-limits = The prepared image exceeds the artwork limits.
+community-admin-unsaved-before-switch = Save or discard the current community changes before switching pages.
+community-admin-hide-member-preview = Hide member preview
+community-admin-preview-member-experience = Preview member experience
+community-admin-member-preview-title = Member experience preview
+community-admin-member-preview-note = Preview of your unsaved configuration. No answers are submitted and no roles or channels are changed.
+community-admin-check-requirements = Check channel access, role hierarchy and the setup requirements before saving.
+community-admin-member-fallback = member
+community-admin-choose-one-answer = Choose one answer
+community-admin-choose-any-answers = Choose any answers
+community-admin-before-participate = Before you can participate
+community-admin-your-answer = Your answer
+community-admin-applications-require-review = Submitted applications require moderator review.
+community-admin-get-started = Get started
+community-admin-resources = Resources
+
+## crates/ui/src/account_settings.rs
+account-settings-loading-overview = Loading account details…
+account-settings-reload-overview = Reload account details
+account-settings-info-heading = Account information
+account-settings-username = Username
+account-settings-user-id = User ID
+account-settings-copy = Copy
+account-settings-email = Email
+account-settings-phone = Phone number
+account-settings-email-verification = Email verification
+account-settings-verified = Verified
+account-settings-not-verified = Not verified
+account-settings-unavailable = Unavailable
+account-settings-mfa = Multi-factor authentication
+account-settings-enabled = Enabled
+account-settings-not-enabled = Not enabled
+account-settings-subscription = Subscription
+account-settings-subscription-none = No Nitro subscription
+account-settings-subscription-nitro-classic = Nitro Classic
+account-settings-subscription-nitro = Nitro
+account-settings-subscription-nitro-basic = Nitro Basic
+account-settings-subscription-managed = Managed in Discord
+account-settings-security-heading = Account security
+account-settings-security-hint = Use Discord for password and email changes, multi-factor setup and account recovery.
+account-settings-open-official-discord = Open official Discord
+account-settings-saving-connection = Saving connection…
+account-settings-loading-connections = Loading connections…
+account-settings-reload-connections = Reload connections
+account-settings-unsaved-connection-change = Unsaved change: { $change }. Reload to check the connection before applying again.
+account-settings-saved-change-unavailable = The saved connection change is no longer available. Discard it to continue.
+account-settings-apply-saved-change = Apply saved change
+account-settings-discard-saved-change = Discard saved change
+account-settings-no-connections = You have no connected accounts.
+account-settings-connection-revoked = This connection needs to be linked again in Discord.
+account-settings-display-on-profile = Display on profile
+account-settings-display-metadata = Display account details on profile
+account-settings-display-activity = Display activity as a status
+account-settings-sync-friends = Sync friends
+account-settings-disconnect = Disconnect
+account-settings-disconnect-warning = Disconnecting removes this account from your Discord connections and may remove you from servers joined through its integrations.
+account-settings-confirm-disconnect = Confirm disconnect
+account-settings-cancel = Cancel
+account-settings-connect-another-heading = Connect another account
+account-settings-connect-another-hint = Link or reauthorize external accounts through official Discord. Reload this page after completing the connection.
+account-settings-hidden = Hidden
+account-settings-not-added = Not added
+account-settings-hide = Hide
+account-settings-reveal = Reveal
+account-settings-change-profile-visibility = profile visibility
+account-settings-change-profile-details = profile details
+account-settings-change-activity-display = activity display
+account-settings-change-friend-sync = friend sync
+account-settings-change-disconnect = disconnect
+account-settings-connection-change-enabled = { $provider } · { $setting } — enabled
+account-settings-connection-change-disabled = { $provider } · { $setting } — disabled
+account-settings-connection-change-action = { $provider } · { $setting }
+
+## crates/ui/src/server_profile.rs
+server-profile-picture-too-large = That picture is too large; choose a simpler image
+server-profile-join-server-hint = Join a server to customize your server profile.
+server-profile-server-label = Server
+server-profile-switch-discard-warning = Switching servers will discard this server's unsaved changes.
+server-profile-discard-and-switch = Discard and switch
+server-profile-keep-editing = Keep editing
+server-profile-saving = Saving server profile…
+server-profile-loading = Loading server profile…
+server-profile-reload = Reload server profile
+server-profile-nitro-hint = Full Nitro is required to set a server avatar, banner, bio or profile theme. You can still change pronouns, change your nickname where permitted, or remove existing overrides.
+server-profile-validation-error = Check the character limits and remove control characters before saving.
+server-profile-save-changes = Save changes
+server-profile-reset-changes = Reset changes
+server-profile-saved-preview = Saved in preview
+server-profile-saved = Server profile saved
+server-profile-unsaved-changes = You have unsaved changes
+server-profile-nickname = Server nickname
+server-profile-nickname-permission-hint = You need Change Nickname permission to edit your nickname in this server.
+server-profile-pronouns = Pronouns
+server-profile-about-me = About me
+server-profile-avatar = Server avatar
+server-profile-banner = Server banner
+server-profile-change-image = Change image
+server-profile-use-user-profile = Use my user profile
+server-profile-undo = Undo
+server-profile-image-new = New image chosen. Save changes to upload it.
+server-profile-image-cleared = The user profile image will be used after saving.
+server-profile-image-using-server = Using this server's image.
+server-profile-image-using-user = Using your user profile image.
+server-profile-customize-theme = Customize server profile theme
+server-profile-customize-display-name = Customize server display name
+server-profile-name-style-unsupported = This style uses unsupported values. Choose supported options to replace it, or turn customization off to remove it.
+server-profile-font = Font
+server-profile-unsupported-font = Unsupported font
+server-profile-font-default = Default
+server-profile-font-sakura = Sakura
+server-profile-font-jellybean = Jellybean
+server-profile-font-modern = Modern
+server-profile-font-medieval = Medieval
+server-profile-font-8bit = 8Bit
+server-profile-font-vampyre = Vampyre
+server-profile-font-tempo = Tempo
+server-profile-font-monkey-bars = Monkey Bars
+server-profile-font-mainframe = Mainframe
+server-profile-font-headbang = Headbang
+server-profile-font-journal = Journal
+server-profile-effect = Effect
+server-profile-unsupported-effect = Unsupported effect
+server-profile-effect-solid = Solid
+server-profile-effect-gradient = Gradient
+server-profile-effect-neon = Neon
+server-profile-effect-toon = Toon
+server-profile-effect-pop = Pop
+server-profile-effect-glow = Glow
+server-profile-effect-prism = Prism
+server-profile-effect-gummy = Gummy
+server-profile-add-second-color = Add second color
+server-profile-use-one-color = Use one color
+server-profile-color-primary = Primary
+server-profile-color-accent = Accent
+server-profile-preview-heading = Server profile preview
+
+## crates/ui/src/server_roles.rs
+server-roles-icon-exceeds-limits = The prepared role icon exceeds its image limits.
+server-roles-default-new-role = new role
+server-roles-preview-open-hint = Role preview is open. Disable preview to edit roles.
+server-roles-conflict-warning = This role changed in another client. Your edits are retained. Review the latest role before saving.
+server-roles-conflict-discard = Discard edits and use latest role
+server-roles-conflict-reapply = Reapply my edits to latest role
+server-roles-list-view-as-role = View Server As Role
+server-roles-list-duplicate-role = Duplicate Role
+server-roles-duplicate-name = { $name } copy
+server-roles-cannot-move = This role cannot be moved. Reload the roles and check your permissions.
+server-roles-editor-manage-members = Manage Members ({ $count })
+server-roles-display-role-style = Role Style
+server-roles-style-solid = Solid
+server-roles-style-gradient = Gradient
+server-roles-style-holographic = Holographic
+server-roles-display-role-color = Role color
+server-roles-display-role-icon = Role icon
+server-roles-save-failed = Could not save this role. Check the name, permissions, and your role hierarchy.
+server-roles-members-load-failed = Role members could not be loaded. Reload or change the search to try again.
+server-roles-gateway-members-hint = Search a member to add or remove this role. A complete role-member roster requires Manage Server.
+server-roles-gateway-members-no-channel = Open an accessible channel in this server to search members.
+server-roles-gateway-members-search-hint = Search nickname, username or member ID
+server-roles-gateway-members-retry = Retry member search
+server-roles-gateway-members-empty = No matching members. Type a name to search the server.
+server-roles-gateway-members-remove-role = Remove role
+server-roles-gateway-members-add-role = Add role
+server-roles-gateway-members-load-member = Load member
+server-roles-member-action-unavailable = This member action is unavailable. Check your role hierarchy and reload the member.
+server-roles-discard-title = Discard role changes?
+server-roles-discard-message = Your unsaved changes to this role will be lost.
+server-roles-discard-confirm = Discard Changes
+server-roles-discard-cancel = Keep Editing
+server-roles-delete-fallback-name = this role
+server-roles-delete-title = Delete role?
+server-roles-delete-message = Members will lose every permission { $name } grants. This cannot be undone.
+
+## crates/ui/src/server_integrations.rs
+server-integrations-avatar-exceeds-limits = Prepared webhook avatar exceeds its limits
+server-integrations-update-failed = Could not update integrations. Check your permissions and connection, then reload.
+server-integrations-editor-choose-avatar = Choose avatar…
+server-integrations-editor-remove-avatar = Remove avatar
+server-integrations-editor-save-avatar = Save avatar
+server-integrations-editor-discard-avatar = Discard avatar change
+server-integrations-delete-integration-title = Remove integration?
+server-integrations-delete-webhook-title = Delete webhook?
+server-integrations-delete-integration-message = Removing { $name } also removes its bot and every webhook it owns from this server.
+server-integrations-delete-webhook-message = { $name } will stop delivering messages. A followed channel will also stop sending posts to this server.
+server-integrations-delete-remove = Remove
+server-integrations-webhook-fallback-name = Webhook
+server-integrations-unknown-channel = Unknown channel
+
+## crates/ui/src/owned_cosmetics.rs
+owned-cosmetics-heading = Owned profile cosmetics
+owned-cosmetics-hint = Equip items Discord confirms you own. Expired items and subscription items without the required subscription cannot be equipped.
+owned-cosmetics-apply-to = Apply to
+owned-cosmetics-scope-user-profile = User Profile
+owned-cosmetics-applying = Applying cosmetic…
+owned-cosmetics-loading = Loading owned cosmetics…
+owned-cosmetics-reload = Reload owned cosmetics
+owned-cosmetics-unsaved-draft-warning = Your previous equip is kept as an unsaved change. Reload to check what Discord applied before trying again.
+owned-cosmetics-apply-saved-change = Apply saved change
+owned-cosmetics-discard-saved-change = Discard saved change
+owned-cosmetics-unsupported-hint = Some owned product types are unsupported and are left unchanged.
+owned-cosmetics-empty-hint = Discord returned no supported owned cosmetics for this account.
+owned-cosmetics-kind-decoration = Avatar decoration
+owned-cosmetics-kind-effect = Profile effect
+owned-cosmetics-kind-nameplate = Nameplate
+owned-cosmetics-kind-frame = Profile frame
+owned-cosmetics-none-default = None / use account default
+owned-cosmetics-equipped-item = Equipped item { $sku }
+owned-cosmetics-keep-equipped-item = Keep equipped item { $sku }
+owned-cosmetics-item-expired = { $name } (expired)
+owned-cosmetics-item-subscription-required = { $name } (subscription required)
+owned-cosmetics-equip = Equip
+owned-cosmetics-remove-default = Remove / use account default
+
+## crates/ui/src/theme_editor.rs
+theme-editor-default-name = My theme
+theme-editor-duplicate-name = { $name } copy
+theme-editor-error-name-and-creator = Add a theme name and creator name before saving.
+theme-editor-error-license-and-version = Add a license and version before saving.
+theme-editor-error-manifest-fields = Check the license, version, and optional source URL.
+theme-editor-error-color-value = Correct the highlighted color value.
+theme-editor-error-opacity-range = Keep image and section opacity between 0% and 100%.
+theme-editor-error-gradient-value = Correct the highlighted gradient value.
+theme-editor-error-remaining-settings = Check the remaining theme settings before saving.
+theme-editor-hint-your-name = Your name
+theme-editor-hint-optional = Optional
+theme-editor-show-image-fit = Image fit
+theme-editor-gradient-start-color = Start color
+theme-editor-gradient-end-color = End color
+theme-editor-metric-body-text = Body text
+theme-editor-metric-headings = Headings
+theme-editor-metric-buttons = Buttons
+theme-editor-metric-small-text = Small text
+theme-editor-metric-code = Code
+theme-editor-metric-control-height = Control height
+theme-editor-metric-item-spacing = Item spacing
+theme-editor-metric-button-padding = Button padding
+theme-editor-metric-control-corners = Control corners
+theme-editor-metric-window-corners = Window corners
+theme-editor-metric-menu-corners = Menu corners
+theme-editor-discard-title = Discard unsaved theme?
+theme-editor-discard-message = Your changes have not been saved.
+theme-editor-discard-confirm = Discard changes
+theme-editor-discard-cancel = Keep editing
+theme-editor-diagram-top = Top
+theme-editor-diagram-people = People
+theme-editor-diagram-header = Header
+theme-editor-diagram-messages = Messages
+theme-editor-diagram-members = Members
+theme-editor-diagram-input = Input
+theme-editor-diagram-top-short = T
+theme-editor-diagram-servers-short = S
+theme-editor-diagram-people-short = P
+theme-editor-diagram-messages-short = M
+theme-editor-diagram-members-short = M
+theme-editor-diagram-input-short = I
+theme-editor-color-base = Window background
+theme-editor-color-sidebar = Sidebar
+theme-editor-color-chat = Message area
+theme-editor-color-raised = Cards & message input
+theme-editor-color-hover = Hover
+theme-editor-color-selected = Selection
+theme-editor-color-border = Borders
+theme-editor-color-text-strong = Headings
+theme-editor-color-text = Body text
+theme-editor-color-muted = Secondary text
+theme-editor-color-link = Links
+theme-editor-color-accent = Accent
+theme-editor-color-accent-text = Text on accent
+theme-editor-color-positive = Success
+theme-editor-color-warning = Warning
+theme-editor-color-danger = Error & danger
+theme-editor-color-mention-bg = Mention background
+theme-editor-color-mention-text = Mention text
+theme-editor-color-desc-accent = Buttons, selection and highlights
+theme-editor-color-desc-text = Messages and regular labels
+theme-editor-color-desc-muted = Timestamps and supporting text
+theme-editor-color-desc-sidebar = Channel, conversation and member lists
+theme-editor-color-desc-chat = Background behind your messages
+theme-editor-axis-horizontal = Horizontal
+theme-editor-axis-vertical = Vertical
+
+## crates/ui/src/inbox.rs
+inbox-custom-reminder-hint = YYYY-MM-DD HH:MM
+
+## crates/ui/src/user_menu.rs
+user-menu-contents-open-mod-view = Open Mod View
+
+# Context: proxy_auth
+proxy-auth-heading = Proxy authentication
+proxy-auth-description = Credentials stay in NuSerein's OS credential store and are never shared with the plugin. Apply the proxy URL before saving credentials.
+proxy-auth-http-warning = HTTP proxy authentication is unencrypted: anyone observing the connection to the proxy can recover these credentials. Use an HTTPS proxy for encrypted authentication.
+proxy-auth-username = Username
+proxy-auth-password = Password
+proxy-auth-save = Save credentials
+proxy-auth-remove = Remove saved credentials
+proxy-auth-url-mode-required = Choose URL mode to configure proxy authentication.
+
+# Context: join_server
+join-server-icon-too-large = Prepared icon is too large
+join-server-show-join-please-wait = Please wait…
+join-server-show-join-confirm = Join Server
+join-server-show-join-check-invite = Check Invite
+join-server-picker-choose-title = Create Your Server
+join-server-picker-choose-subtitle = Your server is where you and your friends hang out. Make yours and start talking.
+join-server-picker-audience-title = Tell Us More About Your Server
+join-server-picker-audience-subtitle = Is your new server for a few friends or a larger community?
+join-server-picker-customize-title = Customize Your Server
+join-server-picker-customize-subtitle = Give your new server a name and icon. You can change them later.
+join-server-audience-skip = Skip this question
+join-server-customize-unable-to-create = Unable to create this server right now.
+join-server-status-invalid-invite = Enter a valid Discord invite link or invite code.
+join-server-status-unable-to-proceed = Unable to proceed. Check your connection or try again after the current request.
+
+# Context: server_admin
+server-admin-error-wait-emoji-preparing = Wait for the current emoji images to finish preparing or uploading.
+server-admin-error-finish-uploads-first = Finish the current uploads first. Choose up to 10 images at a time.
+server-admin-error-unsaved-changes-before-chat = Save or discard your server settings changes before opening the conversation.
+server-admin-error-emoji-upload-limits = The selected images exceed the emoji upload limits.
+server-admin-error-emoji-upload-unavailable = This emoji cannot be uploaded. Check its name, available slots, and your permissions.
+server-admin-members-any-role = Any role
+server-admin-members-joined-within = Joined within
+server-admin-members-account-younger-than = Account younger than
+server-admin-members-any-time = Any time
+server-admin-members-window-any-time = { $label }: any time
+server-admin-members-window-days =
+    { $count ->
+        [one] { $label }: { $count } day
+       *[other] { $label }: { $count } days
+    }
+server-admin-members-days =
+    { $count ->
+        [one] { $count } day
+       *[other] { $count } days
+    }
+server-admin-members-any-safety-signal = Any safety signal
+server-admin-members-signal-quarantined = Quarantined name
+server-admin-members-signal-pending = Pending screening
+server-admin-member-menu-open-mod-view = Open Mod View
+server-admin-dialog-rename-title = Rename emoji
+server-admin-dialog-rename-subtitle = Names use letters, numbers and underscores.
+server-admin-dialog-delete-title = Delete emoji?
+server-admin-dialog-delete-subtitle = Removing :{ $name }: cannot be undone.
+server-admin-dialog-nickname-title = Change nickname
+server-admin-dialog-nickname-subtitle = Only affects how this member appears in this server.
+server-admin-dialog-kick-title = Kick { $name }?
+server-admin-dialog-kick-subtitle = They can rejoin using a new invite.
+server-admin-dialog-prune-title = Prune members
+server-admin-dialog-prune-subtitle = Removes inactive members who hold no additional roles.
+server-admin-dialog-prune-count =
+    { $count ->
+        [one] { $count } member would be removed.
+       *[other] { $count } members would be removed.
+    }
+
+# Context: server_settings
+server-settings-icon-too-large = The prepared icon is too large.
+server-settings-form-error-invalid = Use a server name of 2–100 characters, a description of up to 300 characters, and valid traits without control characters.
+server-settings-form-error-save-failed = Could not save these changes. Check the selected channels, reconnect, or reload the server settings and try again.
+server-settings-banner-color = Banner color #{ $hex }
+
+# Context: extensions_ui
+extensions-ui-preview-loading = Loading preview...
+extensions-ui-preview-not-loaded = Preview not loaded
+extensions-ui-preview-unavailable = Preview unavailable
+extensions-ui-by-author = by { $author }
+extensions-ui-status-busy = Extensions are busy. Try again after the current action finishes.
+extensions-ui-toolbar-create-theme = Create theme
+extensions-ui-toolbar-more = More
+extensions-ui-toolbar-refresh = Refresh
+extensions-ui-toolbar-import-package = Import package…
+extensions-ui-card-body-default-description = Add a new tool to your conversations.
+extensions-ui-card-body-retry-cleanup = Retry cleanup
+extensions-ui-card-body-install-theme = Install theme
+extensions-ui-card-body-review-and-enable = Review & enable
+extensions-ui-card-body-use-theme = Use theme
+extensions-ui-card-body-edit-theme = Edit theme
+extensions-ui-card-body-disable = Disable
+extensions-ui-consent-modal-size-kib = { $size } KiB
+extensions-ui-show-result-default-title = Extension tool
+extensions-ui-show-result-rich-presence-subtitle = Create your activity, preview it, then apply when ready.
+extensions-ui-show-result-draft-changed = The draft changed or the proposal exceeds the draft limit.
+extensions-ui-preview-image-attachment = Image attachment
+extensions-ui-preview-sample-channel = # general
+extensions-ui-preview-deleted-message = Deleted message
+extensions-ui-preview-sample-you = You
+extensions-ui-capability-api-proxy = Route the Discord REST API through a proxy across accounts (not calls or media)
+extensions-ui-capability-voice-messages = Enable the native voice-message recorder (explicit Record and Send only)
+extensions-ui-capability-rich-presence = Publish custom activity while activity sharing is enabled
+extensions-ui-capability-image-sharing = Enable explicit emoji and sticker image attachment selection
+extensions-ui-capability-appearance = Customize app colors, typography and control styling
+extensions-ui-capability-message-events = Read live message events and text in the active conversation
+extensions-ui-capability-selected-message = Read the message I choose for an action
+extensions-ui-capability-composer = Read my draft and propose text changes
+extensions-ui-capability-storage = Store up to 1 MiB of local data for this account
+extensions-ui-capability-app-context = Read my account and current conversation details
+extensions-ui-capability-account-profile = Read my loaded profile, including biography and pronouns
+extensions-ui-capability-guild-directory = Read my loaded server names and identifiers
+extensions-ui-capability-channel-details = Read current channel metadata, recipients and permissions
+extensions-ui-capability-data-events = Receive changes to separately granted account and conversation data
+extensions-ui-capability-message-content = Read loaded embed text, stickers and message reference metadata
+extensions-ui-capability-forum-data = Read loaded forum and thread summaries
+extensions-ui-capability-conversation-activity = Read current typing users and loaded pins; observe reactions
+extensions-ui-capability-channel-metadata = Read loaded channel topics, categories, thread details and permissions
+extensions-ui-capability-member-details = Read loaded server members, roles and server profiles
+extensions-ui-capability-channel-directory = Read the list of loaded, readable conversations
+extensions-ui-capability-message-details = Read loaded message replies, mentions, attachment metadata and reactions
+extensions-ui-capability-relationships = Read my loaded friends, requests, blocked and ignored users
+extensions-ui-capability-timeline = Read loaded messages in the active conversation
+extensions-ui-capability-members = Read loaded members of the active conversation
+extensions-ui-capability-presence = Read loaded user presence status
+extensions-ui-capability-voice-state = Read current call state and participant identifiers
+extensions-ui-capability-read-state = Read unread and mention counts in the active conversation
+extensions-ui-capability-local-settings = Read local reading settings and propose changes for approval
+extensions-ui-capability-notification-settings = Read local sound and notification settings and propose changes for approval
+extensions-ui-capability-message-send = Propose sending messages for approval
+extensions-ui-capability-message-manage = Propose editing, deleting or pinning messages for approval
+extensions-ui-capability-reactions-control = Propose adding or removing my reactions for approval
+extensions-ui-capability-read-state-control = Propose marking conversations read or unread for approval
+extensions-ui-capability-threads-control = Propose creating and managing threads or forum posts for approval
+extensions-ui-capability-channel-control = Propose channel, category, group conversation and mute changes for approval
+extensions-ui-capability-server-control = Propose server settings, invites, emoji and membership changes for approval
+extensions-ui-capability-role-control = Propose server role changes for approval
+extensions-ui-capability-moderation-control = Propose member role, nickname, kick and prune actions for approval
+extensions-ui-capability-media-control = Propose camera, screen-share and local media-device changes for approval
+extensions-ui-capability-action-feedback = Receive whether a confirmed app action was accepted by NuSerein
+extensions-ui-capability-data-queries = Request and read bounded search, pin, thread, member, profile and GIF results
+extensions-ui-capability-messaging-settings = Read and propose account messaging privacy changes for approval
+extensions-ui-capability-guild-folders = Read and propose server-folder changes for approval
+extensions-ui-capability-relationship-control = Propose friend, block, nickname and note changes for approval
+extensions-ui-capability-account-control = Read own presence and activity-sharing preferences; propose account changes for approval
+extensions-ui-capability-audio-settings = Read audio preferences; propose audio settings, participant and stream volume changes for approval
+extensions-ui-capability-voice-connect = Propose joining, ringing or declining calls for approval
+extensions-ui-capability-camera-control = Propose enabling or disabling my camera for approval
+extensions-ui-capability-navigation = Propose opening conversations, profiles, search and app views
+extensions-ui-capability-local-notices = Propose local notices for approval
+extensions-ui-capability-clipboard-write = Propose clipboard text for approval
+extensions-ui-capability-voice-control = Propose call mute/deafen, leaving or watching a stream for approval
+extensions-ui-capability-app-events = Receive app lifecycle and navigation events while enabled
+extensions-ui-capability-deleted-messages = Keep loaded deleted messages in session memory while enabled
+
+# Context: keybinds
+keybinds-section-navigation = Navigation
+keybinds-section-navigation-desc = Move around NuSerein without reaching for the mouse.
+keybinds-section-messages = Messages
+keybinds-section-messages-desc = Composer shortcuts are only active while you are writing.
+keybinds-section-formatting = Text Formatting
+keybinds-section-formatting-desc = Apply or remove formatting in the composer.
+keybinds-section-development = Development
+keybinds-section-development-desc = Copy build and environment information for an issue report.
+keybinds-section-voice = Voice
+keybinds-section-voice-desc = Control your microphone and incoming audio during a connected call.
+keybinds-row-already-bound = Already bound to { $action }.
+keybinds-capture-press-keys = Press keys…
+keybinds-key-unassigned = Unassigned
+keybinds-key-media-play-pause = Play / Pause
+keybinds-key-media-track-next = Next Track
+keybinds-key-media-track-previous = Previous Track
+keybinds-key-media-stop = Media Stop
+keybinds-key-volume-mute = Volume Mute
+keybinds-key-volume-down = Volume Down
+keybinds-key-volume-up = Volume Up
+keybinds-key-caps-lock = Caps Lock
+keybinds-key-num-lock = Num Lock
+keybinds-key-scroll-lock = Scroll Lock
+keybinds-key-menu = Menu
+keybinds-key-mouse-3 = Mouse 3
+keybinds-key-mouse-4 = Mouse 4
+keybinds-key-mouse-5 = Mouse 5
+
+# Context: channel_menu
+channel-menu-context-remove-from-device-favorites = Remove from device favorites
+channel-menu-context-hide-category = Hide Category
+channel-menu-context-show-category = Show Category
+channel-menu-context-hide-channel = Hide Channel
+channel-menu-context-show-channel = Show Channel
+channel-menu-feedback-preferences-full = Saved channel preferences are full. Remove a favorite or pin, or expand a category.
+channel-menu-feedback-updating = Updating channel settings…
+channel-menu-feedback-start-failed = The channel action could not be started.
+channel-menu-create-type-text = Text
+channel-menu-create-type-text-desc = Send messages, images, and files.
+channel-menu-create-type-voice = Voice
+channel-menu-create-type-voice-desc = Hang out and talk together.
+channel-menu-create-type-announcement = Announcement
+channel-menu-create-type-announcement-desc = Share updates. Requires a Community server.
+channel-menu-create-type-forum = Forum
+channel-menu-create-type-forum-desc = Organize discussions into separate posts.
+
+# Context: messaging_permissions
+messaging-permissions-spam-filter-all = Filter all spam
+messaging-permissions-spam-filter-non-friends = Filter messages from non-friends
+messaging-permissions-spam-filter-recommended = Recommended
+messaging-permissions-spam-filter-none = Don't filter spam
+messaging-permissions-dm-allow-server-members = Allow DMs from other server members
+messaging-permissions-dm-filter-unknown-members = Filter messages from server members I may not know
+messaging-permissions-dm-filter-unknown-members-desc = Move messages from people you may not know into Message Requests.
+messaging-permissions-friends-everyone = Everyone
+messaging-permissions-friends-of-friends = Friends of friends
+messaging-permissions-friends-server-members = Server members
+messaging-permissions-friends-server-members-desc = Only from servers where you also allow Direct Messages.
+messaging-permissions-friends-personalized-messages = Show personalized messages
+messaging-permissions-friends-personalized-messages-desc = Show personalized messages on incoming friend requests. If you accept, the message will still appear in your DMs.
+messaging-permissions-games-allow-friend-dms = Allow friends from games to send direct messages and invites
+messaging-permissions-games-allow-friend-dms-desc = Let friends from connected games send DMs and invite you to play, even when the game isn't open.
+messaging-permissions-games-dms-all = Show all DMs
+messaging-permissions-games-dms-shared-game = Show only DMs from people who also play the game
+messaging-permissions-games-dms-none = Don't show DMs
+
+# Context: search_filters
+search-filters-error-choose-user = Choose a user from the suggestions.
+search-filters-error-choose-channel = Choose a channel from the suggestions.
+search-filters-from-heading = From
+search-filters-from-help = Sent by any of the selected users
+search-filters-in-heading = In
+search-filters-in-help = Sent in any of the selected channels
+search-filters-has-heading = Has
+search-filters-has-help = Includes any of the selected types of data
+search-filters-mentions-heading = Mentions
+search-filters-mentions-help = Mentions any of the selected users
+search-filters-author-type-heading = Author Type
+search-filters-author-type-help = Sent by any of the selected types of author
+search-filters-pinned-heading = Pinned
+search-filters-pinned-help = If the message is pinned or not
+
+# Context: rich_presence
+rich-presence-profile-preview = Profile preview
+rich-presence-artwork-placeholder-hint = Artwork resolves when applied. This draft preview uses placeholders.
+rich-presence-empty-title = Your activity goes here
+rich-presence-empty-body = Enter an application ID and activity name, then choose Preview.
+rich-presence-activity-sharing-off = Activity sharing is off. Enable it in Settings > Registered Games to publish your presence.
+rich-presence-status-offline-demo = Offline demo. Nothing is published.
+rich-presence-status-offline = Offline. Your saved activity will wait for a connection.
+rich-presence-status-sharing-hint = Enable activity sharing in Settings > Registered Games. Invisible hides your activity.
+rich-presence-party-count = Party: { $current } / { $max }
+rich-presence-timer-elapsed-hint = Elapsed since starting; applying edits keeps the timer.
+rich-presence-timer-local-day-hint = Timer starts at local midnight.
+
+# Sidebar, navigation, spam review, and shell chrome
+navigation-forward = Forward
+sidebar-channel-list-not-synced = Channel list not synced
+sidebar-channel-list-not-synced-tooltip = Open Browse Channels to load or retry your saved channel list.
+guild-folders-server-folder = Server folder
+dm-requests-review-accept-in-discord = To accept this conversation or use options unavailable here, open Discord and go to Home → Message Requests → Spam.
+delete-message-this-conversation = this conversation
+delete-message-confirm-title = Delete message?
+delete-message-confirm-body = This permanently removes the selected message from { $conversation } for everyone.
+delete-message-confirm-action = Delete
+delete-message-keep-action = Keep Message
+delete-message-unavailable = Deleting this message is unavailable.
+startup-warning-read-state = read status
+startup-warning-notifications = notification settings
+startup-warning-sessions = session status
+startup-warning-emojis = some server emoji
+startup-warning-stickers = some server stickers
+startup-warning-entries = some malformed channels, DMs or contacts
+startup-warning-partial-data = Connected with some data unavailable: { $items }. Reconnect to retry.
+conversation-notice-cached-history = Cached history · awaiting sync
+conversation-notice-unavailable = Conversation unavailable
+conversation-notice-opened-from-archive = Opened from archive
+profile-avatar-alt = { $name }’s profile picture
+profile-banner-alt = { $name }’s banner
+lib-mention-switch-on = @ ON
+lib-mention-switch-off = @ OFF
+lib-mention-switch-disable-ping = Click to disable pinging the original author.
+lib-mention-switch-enable-ping = Click to enable pinging the original author.
+notification-close-server-settings = Close server settings to open this notification.
+
+# Disabled reason banners
+voice-settings-offline-disabled = Audio device, microphone test, and voice processing controls are disabled in offline preview.
+voice-camera-offline-disabled = Camera refresh and preview controls are disabled in offline preview.
+voice-camera-preview-unavailable = Camera preview is unavailable in this session.
+settings-storage-offline-disabled = Cache clearing and saved login controls are disabled in offline preview.
+
+# Settings localization additions
+settings-profile-tab-user = User Profile
+settings-profile-tab-server = Server Profiles
+settings-chat-show-permission-locked-channels = Show Permission-Locked Channels
+
+# Voice localization additions
+voice-server-deafen = Server Deafen
+voice-server-undeafen = Server Undeafen
+voice-channel-hover-view = View voice channel
+voice-channel-hover-connected = Connected
+voice-switch-selected-channel = the selected channel
+voice-looking-for-audio-devices = Looking for audio devices...
+voice-looking-for-cameras = Looking for cameras...
+voice-camera-preview-start = Preview camera
+voice-camera-preview-stop = Stop preview
+voice-profile-isolation = Voice Isolation
+voice-profile-isolation-description = RNNoise suppression, echo cancellation and automatic gain for speech.
+voice-profile-studio = Studio
+voice-profile-studio-description = Open microphone without suppression, echo cancellation or automatic gain.
+voice-profile-custom = Custom
+voice-profile-custom-description = Choose your noise suppression, sensitivity and processing.
+voice-suppression-strength-low = Low
+voice-suppression-strength-moderate = Moderate
+voice-suppression-strength-high = High
+voice-suppression-strength-very-high = Very high
+voice-speaking-status = { $name } · Speaking
+
+# Community / Events localization additions
+event-occurrence-end-after-start = The occurrence end must be after its start
+event-start-out-of-range = Start date is outside the supported range
+event-recurrence-unsupported = Choose a supported recurrence
+event-draft-incomplete = Enter a name, matching channel or location, and an end time after the start
+event-timestamp-too-long = Timestamp is too long
+event-time-unknown = Unknown time
+event-loading = Loading…
+event-stale-refresh-warning = Event information changed. Refresh before making changes.
+event-confirm-delete = Permanently delete this event?
+event-confirm-cancel-occurrence = Cancel only this occurrence? The recurring series remains scheduled.
+event-confirm-update-occurrence = Update only this occurrence?
+event-confirm-restore-occurrence = Restore this occurrence to the series schedule?
+event-confirm-cancel = Cancel this event? Interested members will see it as canceled.
+event-confirm-end = End this event?
+event-confirm-start = Start this event now?
+event-confirm-changed-warning = The event or its permissions changed. Refresh, go back and review the current event before confirming.
+event-link-label = Event link
+event-open = Open
+event-link-open-server-first = Open the link's server first
+event-link-invalid = Enter a canonical Discord event link
+event-all-events = ← All events
+event-unavailable = Event is unavailable or no longer visible.
+event-list-unavailable = Event information is unavailable. Use Refresh to try again.
+event-list-empty = No scheduled events. Use Refresh to check for new events.
+event-ends-at = Ends { $time }
+event-repeats-schedule = Repeats { $frequency } · every { $interval } · UTC schedule
+event-frequency-yearly = yearly
+event-frequency-monthly = monthly
+event-frequency-weekly = weekly
+event-frequency-daily = daily
+event-in-channel = In { $channel }
+event-channel-unavailable = Channel unavailable
+event-interested-count = { $count } interested
+event-rsvp-interested-checked = Interested ✓
+event-rsvp-interested = Interested
+event-rsvp-not-interested = Not interested
+event-copy-link = Copy event link
+event-join-voice = Join voice
+event-rsvp-unavailable-hint = Your current RSVP is unavailable. Each choice is an explicit subscription update.
+event-recurrence-service-only = This series uses service-only recurrence fields. Its existing rule is preserved; occurrence editing is unavailable for that rule.
+event-occurrences-heading = Upcoming occurrences and exceptions
+event-occurrence-canceled = This occurrence is canceled
+event-occurrence-originally = Originally { $time }
+event-occurrence-rsvp-interested = You are interested in this occurrence
+event-occurrence-rsvp-skipping = You are skipping this occurrence
+event-occurrence-rsvp-series = Using your series response
+event-occurrence-rsvp-unavailable = Your occurrence response is unavailable
+event-occurrence-interested-action = Interested in this occurrence
+event-occurrence-skip-action = Skip this occurrence
+event-occurrence-use-series = Use series response
+event-occurrence-edit = Edit occurrence
+event-occurrence-cancel = Cancel occurrence
+event-occurrence-restore = Restore schedule
+event-occurrence-other-server = An occurrence draft for another server is preserved.
+event-occurrence-editor-title = Edit one occurrence
+event-occurrence-original-schedule = Original schedule: { $time }
+event-occurrence-cancel-checkbox = Cancel this occurrence
+event-location-stage = Stage
+event-location-voice = Voice
+event-location-external = Somewhere else
+event-location-label = Location
+event-choose-channel = Choose channel
+event-name-label = Name
+event-description-label = Description
+event-repeat-none = Does not repeat
+event-repeat-keep = Keep existing recurrence
+event-repeat-daily = Daily
+event-repeat-weekdays = Weekdays
+event-repeat-weekly = Weekly
+event-repeat-biweekly = Every other week
+event-repeat-monthly-weekday = Monthly (same weekday)
+event-repeat-yearly = Yearly
+event-status-scheduled = Scheduled
+event-status-live = Live now
+event-status-completed = Completed
+event-status-canceled = Canceled
+event-status-unknown = Unknown
+
+attachments-close-preview = Close image preview
+
+channels-roles-tab-customize = Customize
+channels-roles-description = Answer questions to pick roles and channels that match your interests.
+channels-roles-refresh = Refresh Channels & Roles
+channels-roles-loading = Loading questions…
+channels-roles-offline = Connect to Discord to load or update your answers.
+channels-roles-empty-title = No customization questions
+channels-roles-empty-detail = This server does not have any customization questions right now. Browse channels to choose what shows in your sidebar.
+channels-roles-saving = Saving your changes…
+channels-roles-required = Answer all required questions before saving.
+
+friends-loading-help = Your list appears here once it finishes loading.
+friends-none-online-help = Friends who are online, idle or busy show up here. Check All to see everyone.
+friends-no-incoming-help = When someone sends you a friend request, it shows up here.
+friends-no-outgoing-help = Requests you send from Add Friend wait here until they are answered.
+friends-no-spam-requests-help = Requests marked as likely spam stay here, apart from your other requests.
+
+community-remove-artwork-confirm-title = Remove guide image?
+community-remove-artwork-confirm-message = This removes the image from the Server Guide immediately. This cannot be undone.
+community-remove-artwork-confirm-action = Delete image
+
+extensions-ui-remove-local-theme-title = Remove custom theme?
+extensions-ui-remove-local-theme-message = Remove { $name } and permanently delete its local theme files? This cannot be undone.
+extensions-ui-remove-local-theme-confirm = Remove theme
+
+settings-storage-clear-cache-confirm-title = Clear local cache?
+settings-storage-clear-cache-confirm-message = Cached messages and media on this device will be removed. Your login and unsent drafts will stay.
+settings-storage-clear-cache-confirm-action = Clear local cache
+
+proxy-auth-remove-confirm-title = Remove saved proxy login?
+proxy-auth-remove-confirm-message = Saved proxy credentials will be removed from your credential store immediately.
+proxy-auth-remove-confirm-action = Remove saved proxy login

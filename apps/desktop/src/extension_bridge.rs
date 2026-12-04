@@ -680,8 +680,13 @@ impl Bridge {
 						if let Some(schedule) = self.ticks.get_mut(id) {
 							schedule.paused = true;
 						}
+						let name = self
+							.installed
+							.iter()
+							.find(|entry| entry.manifest.id == *id)
+							.map_or(id.as_str(), |entry| entry.manifest.name.as_str());
 						messaging.extensions.status = format!(
-							"{id} animation paused after a failed tick; disable and re-enable it to retry. {error}"
+							"{name} animation paused because an update failed. Disable and re-enable it to retry."
 						);
 						continue;
 					}
@@ -700,7 +705,8 @@ impl Bridge {
 					}
 					if pending.as_ref().is_some_and(|pending| pending.catalog) {
 						messaging.extensions.status =
-							format!("Catalog refresh failed; keeping saved packages. {error}");
+							"Could not refresh the catalog. Saved packages remain available; try again later."
+								.into();
 					} else {
 						messaging.extensions.report_error(error);
 					}
@@ -1514,10 +1520,15 @@ impl Bridge {
 							},
 						);
 					}
-					Err(error) => {
+					Err(_) => {
 						self.ticks.get_mut(&id).unwrap().paused = true;
+						let name = self
+							.installed
+							.iter()
+							.find(|entry| entry.manifest.id == id)
+							.map_or(id.as_str(), |entry| entry.manifest.name.as_str());
 						messaging.extensions.status = format!(
-							"{id} animation paused because its tick could not start; disable and re-enable it to retry. {error}"
+							"{name} animation paused because it could not start. Disable and re-enable it to retry."
 						);
 					}
 				}
@@ -2016,6 +2027,7 @@ mod tests {
 		let envelope = client_core::Envelope {
 			generation: state.generation,
 			event: client_core::Event::Members(model::MemberList {
+				server_member_count: None,
 				missing_identity: vec![],
 				guild: Some(model::Id(10)),
 				channel: state.selected.unwrap(),

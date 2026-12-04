@@ -11,6 +11,7 @@ mod interactions;
 mod login_tests;
 mod member_search;
 mod presence;
+mod proxy;
 #[cfg(test)]
 mod recovery_tests;
 pub mod roster;
@@ -35,13 +36,13 @@ use tokio::{
 	sync::{Notify, mpsc, watch},
 	time::{Instant, interval_at, sleep, timeout},
 };
-use tokio_tungstenite::{
-	connect_async_with_config,
-	tungstenite::{Message as Frame, protocol::WebSocketConfig},
+use tokio_tungstenite::tungstenite::{
+	Error as WsError, Message as Frame, client::IntoClientRequest,
+	handshake::client::Request as WsRequest, http::header, protocol::WebSocketConfig,
 };
 use zeroize::Zeroizing;
 
-/// Queues a redacted, user-copyable decode cause ahead of the fixed failure label.
+/// Queues a redacted, user-copyable cause ahead of the fixed failure label.
 fn diagnosed(
 	emit: impl Fn(Event) -> Result<(), Failure>,
 	failure: Failure,
@@ -49,6 +50,78 @@ fn diagnosed(
 ) -> Failure {
 	let _ = emit(Event::FailureDetail(cause.into()));
 	failure
+}
+
+/// Builds the WebSocket upgrade request with the same User-Agent and Origin headers the REST
+/// adapter sends so edge proxies and Discord see consistent browser-like handshake metadata.
+fn gateway_request(url: &str) -> Result<WsRequest, WsError> {
+	let mut request = url.into_client_request()?;
+	let headers = request.headers_mut();
+	if let Ok(ua) = header::HeaderValue::from_str(&client_core::fingerprint::user_agent()) {
+		headers.insert(header::USER_AGENT, ua);
+	}
+	headers.insert(
+		header::ORIGIN,
+		header::HeaderValue::from_static("https://discord.com"),
+	);
+	Ok(request)
+}
+
+/// Redacted, bounded transport cause for a failed Gateway dial. Never retains URLs, hostnames,
+/// response bodies, headers or account identities.
+fn dial_failure_detail(error: &WsError) -> (Option<u16>, String) {
+	match error {
+		WsError::Http(response) => {
+			let status = response.status().as_u16();
+			(Some(status), format!("Gateway dial failed: HTTP {status}"))
+		}
+		WsError::HttpFormat(_) => (
+			None,
+			"Gateway dial failed: malformed HTTP upgrade response".into(),
+		),
+		WsError::Tls(_) => (None, "Gateway dial failed: TLS handshake error".into()),
+		WsError::Io(io) => (
+			None,
+			format!("Gateway dial failed: {}", redact_io_error(io)),
+		),
+		WsError::Protocol(protocol) => {
+			let label = format!("{protocol:?}");
+			let truncated = label.chars().take(64).collect::<String>();
+			(
+				None,
+				format!("Gateway dial failed: WebSocket protocol ({truncated})"),
+			)
+		}
+		WsError::Url(_) => (None, "Gateway dial failed: invalid gateway URL".into()),
+		WsError::Capacity(_) => (None, "Gateway dial failed: handshake capacity limit".into()),
+		_ => (None, "Gateway dial failed: transport error".into()),
+	}
+}
+
+/// Maps `std::io::Error` (including `tokio-rustls` wrapped TLS errors) onto safe fixed labels
+/// plus `ErrorKind` / numeric OS code, never echoing raw messages that may contain hostnames.
+fn redact_io_error(io: &std::io::Error) -> String {
+	if let Some(inner) = io.get_ref() {
+		let lower = inner.to_string().to_ascii_lowercase();
+		if lower.contains("unknownissuer")
+			|| lower.contains("unknown issuer")
+			|| lower.contains("certificate")
+			|| lower.contains("cert")
+		{
+			return "TLS certificate verification failed".into();
+		}
+		if lower.contains("alert") {
+			return "TLS alert from remote peer".into();
+		}
+		if lower.contains("tls") || lower.contains("handshake") || lower.contains("corruptmessage")
+		{
+			return "TLS handshake failed".into();
+		}
+	}
+	match io.raw_os_error() {
+		Some(code) => format!("IO {:?} (os {code})", io.kind()),
+		None => format!("IO {:?}", io.kind()),
+	}
 }
 
 fn socket_failure(error: tokio_tungstenite::tungstenite::Error) -> Failure {
@@ -399,7 +472,7 @@ const RETIRED_LISTS: usize = 8;
 type RetiredList = (Id, String, Option<String>);
 
 fn validate_member_ranges(ranges: &[[usize; 2]]) -> bool {
-	if !(1..=2).contains(&ranges.len()) {
+	if !(1..=3).contains(&ranges.len()) {
 		return false;
 	}
 	for window in ranges.windows(2) {
@@ -412,13 +485,47 @@ fn validate_member_ranges(ranges: &[[usize; 2]]) -> bool {
 			return false;
 		}
 	}
-	true
+	match ranges {
+		[first, second, third] => *first == [0, 99] && third[0] == second[1].saturating_add(1),
+		[first, second] if second[0] > first[1].saturating_add(1) => *first == [0, 99],
+		_ => true,
+	}
 }
 
 fn subscription_span(ranges: &[[usize; 2]]) -> (usize, usize) {
-	let start = ranges[0][0];
-	let end = ranges[ranges.len() - 1][1];
-	(start, end - start + 1)
+	let viewport = match ranges {
+		[first, second, ..] if *first == [0, 99] && second[0] > first[1].saturating_add(1) => {
+			&ranges[1..]
+		}
+		_ => ranges,
+	};
+	let Some(&[start, _]) = viewport.first() else {
+		return (0, 0);
+	};
+	let end = viewport.last().map_or(start, |&[_, end]| end);
+	if end < start {
+		return (start, 0);
+	}
+	(start, end.saturating_sub(start).saturating_add(1))
+}
+
+fn sanitize_user_note(raw: Option<&str>) -> String {
+	const MAX_NOTE_BYTES: usize = 256;
+	let Some(raw) = raw else {
+		return String::new();
+	};
+	let mut out = String::with_capacity(raw.len().min(MAX_NOTE_BYTES));
+	for ch in raw.chars() {
+		if ch.is_control() && !matches!(ch, '\n' | '\t') {
+			continue;
+		}
+		if out.len().saturating_add(ch.len_utf8()) > MAX_NOTE_BYTES {
+			break;
+		}
+		out.push(ch);
+	}
+	out.shrink_to_fit();
+	out
 }
 
 fn subscription_packet(
@@ -465,6 +572,7 @@ struct ActiveMembers {
 	retries: u32,
 	/// Identity Discord actually replied with when it differs from the computed one.
 	wire_list: Option<String>,
+	server_member_count: Option<model::ServerRosterEvidence>,
 	total: u64,
 	groups: Vec<(String, u64)>,
 	pending_presence: BTreeMap<Id, model::MemberPresence>,
@@ -640,6 +748,7 @@ impl ActiveMembers {
 			awaiting_sync: true,
 			retries: 0,
 			wire_list: None,
+			server_member_count: None,
 			total: 0,
 			groups: vec![],
 			pending_presence: BTreeMap::new(),
@@ -773,12 +882,14 @@ impl ActiveMembers {
 	fn retarget_ranges(&mut self, ranges: Vec<[usize; 2]>) {
 		let (new_start, new_len) = subscription_span(&ranges);
 		let new_len = new_len.min(200);
-		let new_end = new_start + new_len.saturating_sub(1);
+		let new_end = new_start.saturating_add(new_len.saturating_sub(1));
 		let mut next = vec![None; new_len];
-		for (offset, slot) in self.slots.iter().enumerate() {
-			let absolute = self.start + offset;
-			if absolute >= new_start && absolute <= new_end {
-				next[absolute - new_start] = slot.clone();
+		if new_len > 0 {
+			for (offset, slot) in self.slots.iter().enumerate() {
+				let absolute = self.start.saturating_add(offset);
+				if absolute >= new_start && absolute <= new_end {
+					next[absolute - new_start] = slot.clone();
+				}
 			}
 		}
 		let has_people = next
@@ -816,6 +927,9 @@ impl ActiveMembers {
 	}
 	fn snapshot(&self, freshness: Freshness) -> MemberList {
 		MemberList {
+			server_member_count: self
+				.server_member_count
+				.filter(|_| freshness == Freshness::Fresh),
 			missing_identity: self.missing_identity.values().copied().collect(),
 			guild: Some(self.subscription.guild),
 			channel: self.subscription.channel,
@@ -902,8 +1016,43 @@ impl ActiveMembers {
 		if update.ops.len() > MAX_MEMBER_OPS {
 			return Err(Failure::Capacity);
 		}
+		self.server_member_count = None;
 		if let Some(groups) = update.groups {
 			self.groups = Self::parse_groups(groups)?;
+			if self.subscription.list_id == "everyone"
+				&& update.id == "everyone"
+				&& let Some(count) = update
+					.member_count
+					.filter(|count| (1..=200).contains(count))
+				&& self
+					.groups
+					.iter()
+					.try_fold(0_u64, |sum, (_, size)| sum.checked_add(*size))
+					== Some(count)
+			{
+				let total = (count as usize).saturating_add(self.groups.len());
+				let mut synced = [false; 200];
+				let untouched = update.ops.iter().all(|op| match op {
+					MemberOp::Sync {
+						range: [start, end],
+						items,
+					} => {
+						let from = (*start).min(synced.len());
+						let to = start.saturating_add(items.len()).min(synced.len());
+						if *start <= *end {
+							synced[from..to].fill(true);
+						}
+						true
+					}
+					_ => false,
+				});
+				self.server_member_count = Some(model::ServerRosterEvidence {
+					count: count as u16,
+					full_sync: untouched
+						&& total <= synced.len()
+						&& synced[..total].iter().all(|synced| *synced),
+				});
+			}
 			// List positions include group headers and only the members visible in this list.
 			self.total = self.groups.iter().fold(0u64, |total, (_, count)| {
 				total.saturating_add(count.saturating_add(1))
@@ -1446,7 +1595,52 @@ pub async fn run_with_activity_recovery_diagnostics_sync(
 	observe: impl Fn(ActivityObservation) -> Result<(), Failure> + Sync,
 	emit: impl Fn(Event, u64) -> Result<(), Failure>,
 ) -> Result<(), Failure> {
-	run_observed(
+	run_with_activity_recovery_diagnostics_sync_proxy(
+		secret,
+		initial_url,
+		subscriptions,
+		controls,
+		reconnect,
+		activity,
+		member_watches,
+		roster,
+		delivery,
+		diagnostics,
+		None,
+		observe,
+		emit,
+	)
+	.await
+}
+
+/// As `run_with_activity_recovery_diagnostics_sync`, tunneling WebSocket dials through `proxy`
+/// (`None` pauses dialing until configured; route changes reconnect cleanly without direct fallback).
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub async fn run_with_activity_recovery_diagnostics_sync_proxy<F, A>(
+	secret: Arc<SessionSecret>,
+	initial_url: String,
+	subscriptions: watch::Receiver<Option<MemberSubscription>>,
+	controls: mpsc::Receiver<client_core::voice::Command>,
+	reconnect: Arc<Notify>,
+	activity: (
+		watch::Receiver<Option<discord_protocol::rpc::Activity>>,
+		watch::Receiver<model::OwnPresence>,
+		watch::Receiver<[Option<client_core::member_search::Request>; 2]>,
+		watch::Receiver<Option<discord_protocol::spotify::Activity>>,
+	),
+	member_watches: Option<watch::Receiver<Option<MemberWatch>>>,
+	roster: Option<roster::RosterInput>,
+	delivery: watch::Receiver<DeliveryState>,
+	diagnostics: Arc<Mutex<ConnectionDiagnostics>>,
+	proxy: Option<watch::Receiver<Option<discord_api::ApiProxy>>>,
+	observe: A,
+	emit: F,
+) -> Result<(), Failure>
+where
+	A: Fn(ActivityObservation) -> Result<(), Failure> + Sync,
+	F: Fn(Event, u64) -> Result<(), Failure>,
+{
+	run_observed_with_proxy(
 		secret,
 		initial_url,
 		subscriptions,
@@ -1463,6 +1657,7 @@ pub async fn run_with_activity_recovery_diagnostics_sync(
 		Some(&reconnect),
 		Some(delivery),
 		diagnostics,
+		proxy,
 		emit,
 		#[cfg(test)]
 		None,
@@ -1532,11 +1727,41 @@ async fn run_observed(
 	secret: Arc<SessionSecret>,
 	initial_url: String,
 	subscriptions: watch::Receiver<Option<MemberSubscription>>,
+	voice_controls: mpsc::Receiver<client_core::voice::Command>,
+	activity: Option<ActivityInput<'_>>,
+	reconnect: Option<&Notify>,
+	delivery: Option<watch::Receiver<DeliveryState>>,
+	diagnostics: Arc<Mutex<ConnectionDiagnostics>>,
+	emit: impl Fn(Event, u64) -> Result<(), Failure>,
+	#[cfg(test)] test_endpoints: Option<(&str, &str)>,
+) -> Result<(), Failure> {
+	run_observed_with_proxy(
+		secret,
+		initial_url,
+		subscriptions,
+		voice_controls,
+		activity,
+		reconnect,
+		delivery,
+		diagnostics,
+		None,
+		emit,
+		#[cfg(test)]
+		test_endpoints,
+	)
+	.await
+}
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_observed_with_proxy(
+	secret: Arc<SessionSecret>,
+	initial_url: String,
+	subscriptions: watch::Receiver<Option<MemberSubscription>>,
 	mut voice_controls: mpsc::Receiver<client_core::voice::Command>,
 	activity: Option<ActivityInput<'_>>,
 	reconnect: Option<&Notify>,
 	delivery: Option<watch::Receiver<DeliveryState>>,
 	diagnostics: Arc<Mutex<ConnectionDiagnostics>>,
+	proxy: Option<watch::Receiver<Option<discord_api::ApiProxy>>>,
 	emit: impl Fn(Event, u64) -> Result<(), Failure>,
 	#[cfg(test)] test_endpoints: Option<(&str, &str)>,
 ) -> Result<(), Failure> {
@@ -1555,6 +1780,7 @@ async fn run_observed(
 			reconnect,
 			delivery.clone(),
 			diagnostics.clone(),
+			proxy.clone(),
 			limits.clone(),
 			recovering,
 			|event| emit(event, epoch),
@@ -1600,25 +1826,20 @@ async fn run_observed(
 	if let Err(failure) = result
 		&& let Ok(mut history) = diagnostics.lock()
 	{
-		// An explicit close has already retained its numeric code. Other terminal
-		// errors can originate from any bounded decoder or downstream emitter.
-		if !history.ended_with_close() {
+		// An explicit close or a recorded network attempt failure already captured its code and
+		// attempt count; avoid appending a redundant attempt=0 line on exit.
+		let already_recorded = history.ended_with_close()
+			|| (failure == Failure::Network
+				&& history
+					.latest_reason()
+					.is_some_and(ConnectionReason::failure));
+		if !already_recorded {
 			let reason = match failure {
 				Failure::Capacity | Failure::CapacityAt(_) => ConnectionReason::LocalCapacity,
 				Failure::Expired | Failure::InvalidCredential | Failure::Challenged => {
 					ConnectionReason::SessionEnded
 				}
-				Failure::Network => history
-					.latest_reason()
-					.filter(|reason| {
-						!matches!(
-							reason,
-							ConnectionReason::Connecting
-								| ConnectionReason::Connected
-								| ConnectionReason::Resumed
-						)
-					})
-					.unwrap_or(ConnectionReason::SocketRead),
+				Failure::Network => ConnectionReason::SocketRead,
 				_ => ConnectionReason::Protocol,
 			};
 			history.record(reason, None, 0, (0, 0));
@@ -1636,6 +1857,7 @@ async fn run_observed_inner(
 	reconnect: Option<&Notify>,
 	mut delivery: Option<watch::Receiver<DeliveryState>>,
 	diagnostics: Arc<Mutex<ConnectionDiagnostics>>,
+	mut proxy: Option<watch::Receiver<Option<discord_api::ApiProxy>>>,
 	limits: Arc<Mutex<outgoing::Cooldowns>>,
 	recovering: bool,
 	emit: impl Fn(Event) -> Result<(), Failure>,
@@ -1716,8 +1938,11 @@ async fn run_observed_inner(
 	let mut skip_backoff = false;
 	let mut immediate_reconnect_used = false;
 	let mut queries = member_search::Search::default();
+	let mut last_dial_detail: Option<String> = None;
+	let mut proxy_open = proxy.is_some();
 	// Initial login is bounded, but an established session must survive long outages.
 	while was_ready || attempt < 6 {
+		let mut route_changed = false;
 		if attempt == 0 {
 			let penalty = limits
 				.lock()
@@ -1752,6 +1977,42 @@ async fn run_observed_inner(
 				.await;
 			}
 		}
+		let active_proxy = if let Some(rx) = proxy.as_mut() {
+			loop {
+				if delivery.as_ref().is_some_and(|d| {
+					let state = *d.borrow();
+					state.blocked || state.generation != delivery_epoch
+				}) {
+					return Err(Failure::Busy);
+				}
+				if let Some(route) = rx.borrow_and_update().clone() {
+					route.validate().map_err(|_| Failure::Protocol)?;
+					break route;
+				}
+				if !proxy_open {
+					return Err(Failure::Protocol);
+				}
+				tokio::select! {
+					changed = rx.changed() => {
+						if changed.is_err() {
+							return Err(Failure::Protocol);
+						}
+					}
+					changed = async {
+						match delivery.as_mut() {
+							Some(d) => d.changed().await,
+							None => std::future::pending().await,
+						}
+					}, if delivery_open => {
+						if changed.is_err() {
+							delivery_open = false;
+						}
+					}
+				}
+			}
+		} else {
+			discord_api::ApiProxy::Direct
+		};
 		// The imminent fresh dial already satisfies a queued recovery request.
 		// In particular, Disconnected can synchronously queue one while an
 		// immediate server-directed reconnect deliberately skips the backoff.
@@ -1766,6 +2027,7 @@ async fn run_observed_inner(
 				if url == initial_url { initial } else { resume }
 			},
 		);
+		let proxy_target = proxy::resolve_gateway_proxy(&active_proxy, url)?;
 		// Application admission already coalesces optional messages; TCP_NODELAY
 		// keeps small heartbeat and Stop packets out of Nagle/delayed-ACK waits.
 		let config = WebSocketConfig::default()
@@ -1773,10 +2035,21 @@ async fn run_observed_inner(
 			.max_frame_size(Some(MAX_GATEWAY_WIRE))
 			.write_buffer_size(0)
 			.max_write_buffer_size(64 * 1024);
+		let request = match gateway_request(url) {
+			Ok(request) => request,
+			Err(error) => {
+				let (code, detail) = dial_failure_detail(&error);
+				last_dial_detail = Some(detail);
+				record(ConnectionReason::DialFailed, code, attempt, (0, 0));
+				state.failed();
+				attempt = next_attempt(attempt, None);
+				continue;
+			}
+		};
 		let Some(connection) = recoverable_wait(
 			timeout(
 				Duration::from_secs(15),
-				connect_async_with_config(url, Some(config), true),
+				proxy::dial_gateway(request, config, proxy_target),
 			),
 			if was_ready { reconnect } else { None },
 		)
@@ -1785,20 +2058,26 @@ async fn run_observed_inner(
 			skip_backoff = true;
 			continue;
 		};
-		let Ok(Ok((mut socket, _))) = connection else {
-			record(
-				if connection.is_err() {
-					ConnectionReason::DialTimeout
-				} else {
-					ConnectionReason::DialFailed
-				},
-				None,
-				attempt,
-				(0, 0),
-			);
-			state.failed();
-			attempt = next_attempt(attempt, None);
-			continue;
+		let mut socket = match connection {
+			Ok(Ok((socket, _))) => {
+				last_dial_detail = None;
+				socket
+			}
+			Err(_) => {
+				last_dial_detail = Some("Gateway dial timed out after 15s".into());
+				record(ConnectionReason::DialTimeout, None, attempt, (0, 0));
+				state.failed();
+				attempt = next_attempt(attempt, None);
+				continue;
+			}
+			Ok(Err(error)) => {
+				let (code, detail) = dial_failure_detail(&error);
+				last_dial_detail = Some(detail);
+				record(ConnectionReason::DialFailed, code, attempt, (0, 0));
+				state.failed();
+				attempt = next_attempt(attempt, None);
+				continue;
+			}
 		};
 		let mut compression = compression::Decoder::default();
 		let Some(hello) = recoverable_wait(
@@ -1943,6 +2222,15 @@ async fn run_observed_inner(
 				state.blocked || state.generation != delivery_epoch
 			}) {
 				return Err(Failure::Busy);
+			}
+			if proxy_open
+				&& proxy
+					.as_mut()
+					.is_some_and(|rx| rx.borrow_and_update().as_ref() != Some(&active_proxy))
+			{
+				route_changed = true;
+				skip_backoff = true;
+				break;
 			}
 			if watches_open && member_watches.has_changed().unwrap_or(false) {
 				writer.clear_queries(queries.watch(&member_watches.borrow_and_update()));
@@ -2125,6 +2413,15 @@ async fn run_observed_inner(
 				changed=async {match delivery.as_mut() {Some(d)=>d.changed().await,None=>std::future::pending().await}}, if delivery_open => {
 					if changed.is_err(){delivery_open=false;}else if delivery.as_ref().is_some_and(|d| {let state=*d.borrow();state.blocked || state.generation!=delivery_epoch}){return Err(Failure::Busy);}
 				}
+				changed=async {match proxy.as_mut() {Some(rx)=>rx.changed().await,None=>std::future::pending().await}}, if proxy_open => {
+					if changed.is_err() {
+						proxy_open = false;
+					} else if proxy.as_mut().is_some_and(|rx| rx.borrow_and_update().as_ref() != Some(&active_proxy)) {
+						route_changed = true;
+						skip_backoff = true;
+						break;
+					}
+				}
 				changed=writer.progress.changed() => {
 					if changed.is_err() {record(ConnectionReason::SocketWrite,None,attempt,writer.occupancy());break;}
 					let progress=*writer.progress.borrow_and_update();
@@ -2261,6 +2558,12 @@ async fn run_observed_inner(
 				changed=subscriptions.changed(), if subscriptions_open && ready_at.is_some() && writer.optional_capacity(2) => {
 					subscriptions_open=changed.is_ok();
 					let next = subscriptions.borrow().clone();
+					if let Some(next_sub) = next.as_ref()
+						&& ((!next_sub.thread && !validate_member_ranges(&next_sub.ranges))
+							|| next_sub.list_id.len() > 32)
+					{
+						return Err(Failure::Protocol);
+					}
 					let mut range_only = false;
 					let same_list = subscriptions_open && (active_members.as_ref().is_some_and(|active|active.awaiting_sync || active.synced)) && active_members.as_ref().is_some_and(|active| {
 						next.as_ref().is_some_and(|next| {
@@ -2270,6 +2573,11 @@ async fn run_observed_inner(
 					if same_list
 						&& let (Some(active), Some(next)) = (active_members.as_mut(), next.as_ref())
 					{
+						if (!next.thread && !validate_member_ranges(&next.ranges))
+							|| next.list_id.len() > 32
+						{
+							return Err(Failure::Protocol);
+						}
 						let same_identity = next.channel == active.subscription.channel
 							&& next.request == active.subscription.request;
 						if same_identity && next.ranges == active.subscription.ranges {continue;}
@@ -2421,12 +2729,11 @@ async fn run_observed_inner(
 										let mut message_spams = Vec::new();
 										inbox.reset();
 										for channel in &ready.private_channels {
-											inbox.observe(channel);
-											if channel.is_obfuscated() {
+											if !inbox.observe(channel) || channel.is_obfuscated() {
 												continue;
 											}
 											if channel.pending_spam_direct() {
-												message_spams.push(channel.id);
+												message_spams.push((channel.id, channel.is_message_request));
 											} else if channel.pending_message_request() {
 												message_requests.push(channel.id);
 											}
@@ -2606,10 +2913,54 @@ async fn run_observed_inner(
 									"CHANNEL_RECIPIENT_ADD" => {let d:RecipientAdded=decode(packet.d.get().as_bytes()).map_err(|_|Failure::Protocol)?;emit(Event::RecipientAdded {channel:d.channel_id,user:d.user.into_model()})?;}
 									"CHANNEL_RECIPIENT_REMOVE" => {let d:RecipientRemoved=decode(packet.d.get().as_bytes()).map_err(|_|Failure::Protocol)?;if owner_id==Some(d.user.id) {calls.allowed.remove(&d.channel_id);}emit(Event::RecipientRemoved {channel:d.channel_id,user:d.user.id})?;}
 									"USER_NOTE_UPDATE" => {
+										struct BoundedNote(String);
+										impl<'de> serde::Deserialize<'de> for BoundedNote {
+											fn deserialize<D: serde::Deserializer<'de>>(
+												deserializer: D,
+											) -> Result<Self, D::Error> {
+												struct NoteVisitor;
+												impl serde::de::Visitor<'_> for NoteVisitor {
+													type Value = BoundedNote;
+													fn expecting(
+														&self,
+														f: &mut std::fmt::Formatter<'_>,
+													) -> std::fmt::Result {
+														f.write_str("a user note string")
+													}
+													fn visit_str<E: serde::de::Error>(
+														self,
+														v: &str,
+													) -> Result<Self::Value, E> {
+														Ok(BoundedNote(sanitize_user_note(Some(v))))
+													}
+													fn visit_string<E: serde::de::Error>(
+														self,
+														v: String,
+													) -> Result<Self::Value, E> {
+														Ok(BoundedNote(sanitize_user_note(Some(&v))))
+													}
+												}
+												deserializer.deserialize_str(NoteVisitor)
+											}
+										}
 										#[derive(serde::Deserialize)]
-										struct NoteUpdate { id: Id, note: Option<String> }
-										let note: NoteUpdate = decode(packet.d.get().as_bytes()).map_err(|_| Failure::Protocol)?;
-										emit(Event::UserAction(client_core::user_actions::Event::NoteChanged { user: note.id, text: note.note.unwrap_or_default() }))?;
+										struct NoteUpdate {
+											id: Id,
+											#[serde(default)]
+											note: Option<BoundedNote>,
+										}
+										let note: NoteUpdate =
+											decode(packet.d.get().as_bytes()).map_err(|_| Failure::Protocol)?;
+										if note.id.0 == 0 {
+											return Err(Failure::Protocol);
+										}
+										let text = note.note.map_or_else(String::new, |n| n.0);
+										emit(Event::UserAction(
+											client_core::user_actions::Event::NoteChanged {
+												user: note.id,
+												text,
+											},
+										))?;
 									}
 									"RELATIONSHIP_ADD" | "RELATIONSHIP_UPDATE" | "RELATIONSHIP_REMOVE" => {
 										let relationship: discord_protocol::relationships::Relationship = decode(packet.d.get().as_bytes()).map_err(|_| Failure::ProtocolAt("Unsupported relationship update"))?;
@@ -2699,21 +3050,18 @@ async fn run_observed_inner(
 									"MESSAGE_DELETE_BULK" => { let d: BulkDeleted = decode(packet.d.get().as_bytes()).map_err(|_| Failure::Protocol)?; if d.ids.len() > 100 { return Err(Failure::Capacity); } emit(Event::DeleteBulk { channel:d.channel_id, ids: d.ids })?; }
 									// Only the auth-session hash changed; revocation arrives as HTTP 401 or close 4004.
 									"AUTH_SESSION_CHANGE" => {}
-									"CHANNEL_DELETE" => { let c: ChannelDto = decode(packet.d.get().as_bytes()).map_err(|_| Failure::Protocol)?; inbox.forget(c.id); calls.invalidate(c.id); emit(Event::Unavailable(c.id))?; }
+									"CHANNEL_DELETE" => { let c: ChannelDto = decode(packet.d.get().as_bytes()).map_err(|_| Failure::Protocol)?; inbox.forget(c.id); calls.invalidate(c.id); if c.guild_id.is_none() && c.kind == 1 { emit(Event::UserAction(client_core::user_actions::Event::DirectDeleted(c.id)))?; } emit(Event::Unavailable(c.id))?; }
 									"CHANNEL_CREATE" => {
 										let permissions=owner_id.map(|owner|channel_events::permission_metadata(packet.d.get().as_bytes(),owner)).transpose()?.flatten();
-										let (event, request, spam)=channel_events::create(packet.d.get().as_bytes(),&mut inbox)?;
+										let (event, inbox_update)=channel_events::create(packet.d.get().as_bytes(),&mut inbox)?;
 										match &event {
 											Event::ChannelCreated(c) => channel_events::admit_call(c,&known_guilds,&mut calls),
 											Event::Unavailable(id) => calls.invalidate(*id),
 											_=>{}
 										}
 										emit(event)?;
-										if let Some(channel) = request {
-											emit(Event::UserAction(client_core::user_actions::Event::MessageRequest { channel, pending: true }))?;
-										}
-										if let Some(channel) = spam {
-											emit(Event::UserAction(client_core::user_actions::Event::MessageSpam { channel, spam: true }))?;
+										if let Some((channel, pending, spam)) = inbox_update {
+											emit(Event::UserAction(client_core::user_actions::Event::DirectInbox { channel, pending, spam }))?;
 										}
 										if let Some(permissions)=permissions {emit(permissions)?;}
 									}
@@ -2724,11 +3072,8 @@ async fn run_observed_inner(
 										if let Event::Unavailable(id)=&update.event {calls.invalidate(*id);}
 										if let Event::ChannelChanged(patch)=&update.event && let model::Patch::Value(kind)=patch.kind && !matches!(kind,1..=3) {calls.invalidate(patch.id);}
 										emit(update.event)?;
-										if let Some((channel, pending)) = update.message_request {
-											emit(Event::UserAction(client_core::user_actions::Event::MessageRequest { channel, pending }))?;
-										}
-										if let Some((channel, spam)) = update.spam_direct {
-											emit(Event::UserAction(client_core::user_actions::Event::MessageSpam { channel, spam }))?;
+										if let Some((channel, pending, spam)) = update.inbox {
+											emit(Event::UserAction(client_core::user_actions::Event::DirectInbox { channel, pending, spam }))?;
 										}
 										if let Some(permissions)=permissions {emit(permissions)?;}
 									}
@@ -2747,7 +3092,7 @@ async fn run_observed_inner(
 									// Best-effort playback metadata: an unsupported effect never ends the session.
 									"VOICE_CHANNEL_EFFECT_SEND" => {
 										if let Ok(Some(effect)) = discord_protocol::soundboard::effect(packet.d.get().as_bytes()) {
-											emit(Event::Soundboard(client_core::soundboard::Event::Effect { channel: effect.channel, user: effect.user, sound: effect.sound, volume: effect.volume }))?;
+											emit(Event::Soundboard(client_core::soundboard::Event::Effect { channel: effect.channel, user: effect.user, sound: effect.sound, volume: effect.volume, emoji_id: effect.emoji_id, emoji_name: effect.emoji_name, animation_type: effect.animation_type, animation_id: effect.animation_id }))?;
 										}
 									}
 									"GUILD_SOUNDBOARD_SOUND_CREATE" | "GUILD_SOUNDBOARD_SOUND_UPDATE" | "GUILD_SOUNDBOARD_SOUND_DELETE" | "GUILD_SOUNDBOARD_SOUNDS_UPDATE" => {
@@ -2886,7 +3231,12 @@ async fn run_observed_inner(
 			state.failed();
 		}
 
-		attempt = next_attempt(attempt, ready_at.map(|ready| ready.elapsed()));
+		if !(route_changed && !was_ready) {
+			attempt = next_attempt(attempt, ready_at.map(|ready| ready.elapsed()));
+		}
+	}
+	if let Some(detail) = last_dial_detail {
+		return Err(diagnosed(emit, Failure::Network, detail));
 	}
 	Err(Failure::Network)
 }
@@ -2912,6 +3262,63 @@ fn notification_preferences(
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn gateway_request_sets_browser_user_agent_and_discord_origin() {
+		let request =
+			gateway_request("wss://gateway.discord.gg/?v=10&encoding=json&compress=zlib-stream")
+				.expect("valid gateway handshake request");
+		assert_eq!(
+			request
+				.headers()
+				.get(header::ORIGIN)
+				.and_then(|v| v.to_str().ok()),
+			Some("https://discord.com")
+		);
+		assert_eq!(
+			request
+				.headers()
+				.get(header::USER_AGENT)
+				.and_then(|v| v.to_str().ok()),
+			Some(client_core::fingerprint::user_agent().as_str())
+		);
+	}
+
+	#[test]
+	fn dial_failure_detail_records_http_status_and_redacts_io_and_tls_causes() {
+		let http = WsError::Http(Box::new(
+			tokio_tungstenite::tungstenite::http::Response::builder()
+				.status(403)
+				.body(Some(b"secret body with token".to_vec()))
+				.unwrap(),
+		));
+		let (code, detail) = dial_failure_detail(&http);
+		assert_eq!(code, Some(403));
+		assert_eq!(detail, "Gateway dial failed: HTTP 403");
+		assert!(!detail.contains("secret"));
+
+		let cert = WsError::Io(std::io::Error::new(
+			std::io::ErrorKind::InvalidData,
+			"invalid peer certificate: UnknownIssuer for gateway.discord.gg",
+		));
+		let (code, detail) = dial_failure_detail(&cert);
+		assert_eq!(code, None);
+		assert_eq!(
+			detail,
+			"Gateway dial failed: TLS certificate verification failed"
+		);
+		assert!(!detail.contains("gateway.discord.gg"));
+
+		let refused = WsError::Io(std::io::Error::new(
+			std::io::ErrorKind::ConnectionRefused,
+			"connection refused to 127.0.0.1:443",
+		));
+		let (code, detail) = dial_failure_detail(&refused);
+		assert_eq!(code, None);
+		assert_eq!(detail, "Gateway dial failed: IO ConnectionRefused");
+		assert!(!detail.contains("127.0.0.1"));
+	}
+
 	#[test]
 	fn replayed_presence_buffer_requests_recovery_at_its_bound() {
 		let mut pending = Vec::new();
@@ -4013,8 +4420,9 @@ mod tests {
                     }
                     if let Event::Soundboard(sound)=&event {
                         match (sound_events.fetch_add(1,std::sync::atomic::Ordering::Relaxed),sound) {
-                            (0,client_core::soundboard::Event::Effect{channel,user,sound,volume}) => assert_eq!((*channel,*user,*sound,*volume),(Id(4),Id(8),Id(40),0.5)),
-                            (1,client_core::soundboard::Event::Changed(guild)) => assert_eq!(*guild,Id(2)),
+                            (0,client_core::soundboard::Event::Effect{channel,user,sound,volume,emoji_name,..}) => assert_eq!((*channel,*user,*sound,*volume,emoji_name.as_deref()),(Id(4),Id(8),Some(Id(40)),0.5,Some("x"))),
+                            (1,client_core::soundboard::Event::Effect{channel,user,sound,emoji_name,..}) => assert_eq!((*channel,*user,*sound,emoji_name.as_deref()),(Id(4),Id(8),None,Some("x"))),
+                            (2,client_core::soundboard::Event::Changed(guild)) => assert_eq!(*guild,Id(2)),
                             _ => panic!("unexpected soundboard event"),
                         }
                     }
@@ -4055,7 +4463,7 @@ mod tests {
             assert_eq!(permission_changes.load(std::sync::atomic::Ordering::Relaxed),11);
             assert_eq!(emoji_changes.load(std::sync::atomic::Ordering::Relaxed),3);
             assert!(state.guilds[0].emojis.as_ref().unwrap().is_empty());
-            assert_eq!(sound_events.load(std::sync::atomic::Ordering::Relaxed),2);
+            assert_eq!(sound_events.load(std::sync::atomic::Ordering::Relaxed),3);
             assert_eq!(reaction_changes.load(std::sync::atomic::Ordering::Relaxed),4);
             assert_eq!(thread_events.load(std::sync::atomic::Ordering::Relaxed),8);
         }).await.unwrap();
@@ -4459,6 +4867,57 @@ mod member_tests {
 			_ => panic!("expected person at {index}"),
 		}
 	}
+	#[test]
+	fn public_roster_evidence_requires_matching_count_groups_and_full_sync() {
+		let mut list = ActiveMembers::new(MemberSubscription {
+			thread: false,
+			guild: Id(1),
+			channel: Id(2),
+			request: 7,
+			list_id: "everyone".into(),
+			ranges: vec![[0, 99]],
+		});
+		let mut wire = json!({"guild_id":"1","id":"everyone","member_count":1,"groups":[{"id":"offline","count":1}],"ops":[{"op":"SYNC","range":[0,99],"items":[{"group":{"id":"offline"}},{"member":{"user":{"id":"3","username":"Synthetic"}}}]}]});
+		list.update(decode(wire.to_string().as_bytes()).unwrap())
+			.unwrap();
+		assert!(
+			list.snapshot(Freshness::Fresh)
+				.server_member_count
+				.is_some_and(|e| e.count == 1 && e.full_sync)
+		);
+		assert!(
+			list.snapshot(Freshness::Stale)
+				.server_member_count
+				.is_none()
+		);
+		wire["ops"] = json!([{"op":"SYNC","range":[0,99],"items":[{"group":{"id":"offline"}}]}]);
+		list.update(decode(wire.to_string().as_bytes()).unwrap())
+			.unwrap();
+		assert!(
+			list.snapshot(Freshness::Fresh)
+				.server_member_count
+				.is_some_and(|e| !e.full_sync)
+		);
+		wire["member_count"] = json!(2);
+		list.update(decode(wire.to_string().as_bytes()).unwrap())
+			.unwrap();
+		assert!(
+			list.snapshot(Freshness::Fresh)
+				.server_member_count
+				.is_none()
+		);
+		wire["member_count"] = json!(1);
+		list.subscription.list_id = "restricted".into();
+		list.wire_list = Some("everyone".into());
+		list.update(decode(wire.to_string().as_bytes()).unwrap())
+			.unwrap();
+		assert!(
+			list.snapshot(Freshness::Fresh)
+				.server_member_count
+				.is_none()
+		);
+	}
+
 	#[test]
 	fn member_presence_burst_delivers_every_user() {
 		let mut list = ActiveMembers::new(MemberSubscription {
@@ -5447,6 +5906,295 @@ mod member_tests {
 	            let ((),result)=tokio::join!(server,client);assert_eq!(result,Err(Failure::Expired));
 	        }).await.unwrap();
 		}
+	}
+
+	#[test]
+	fn three_range_member_subscriptions_keep_anchor_and_bound_viewport() {
+		assert!(validate_member_ranges(&[[0, 99]]));
+		assert!(validate_member_ranges(&[[0, 99], [100, 199]]));
+		assert!(validate_member_ranges(&[[0, 99], [300, 399]]));
+		assert!(validate_member_ranges(&[[0, 99], [200, 299], [300, 399]]));
+		// Disjoint 2-range or 3-range without [0, 99] anchor is rejected.
+		assert!(!validate_member_ranges(&[[100, 199], [300, 399]]));
+		assert!(!validate_member_ranges(&[
+			[100, 199],
+			[200, 299],
+			[300, 399]
+		]));
+		assert!(!validate_member_ranges(&[[0, 99], [200, 299], [400, 499]]));
+		assert!(!validate_member_ranges(&[
+			[0, 99],
+			[100, 199],
+			[200, 299],
+			[300, 399]
+		]));
+
+		assert_eq!(subscription_span(&[[0, 99]]), (0, 100));
+		assert_eq!(subscription_span(&[[0, 99], [100, 199]]), (0, 200));
+		assert_eq!(subscription_span(&[[0, 99], [300, 399]]), (300, 100));
+		assert_eq!(
+			subscription_span(&[[0, 99], [200, 299], [300, 399]]),
+			(200, 200)
+		);
+
+		let mut list = ActiveMembers::new(MemberSubscription {
+			thread: false,
+			guild: Id(1),
+			channel: Id(2),
+			request: 1,
+			list_id: "everyone".into(),
+			ranges: vec![[0, 99], [200, 299], [300, 399]],
+		});
+		assert_eq!(list.start, 200);
+		assert_eq!(list.slots.len(), 200);
+		// Anchor [0, 99] SYNC is cleanly ignored without disturbing the [200, 399] mirror.
+		list.update(
+			decode(br#"{"guild_id":"1","id":"everyone","member_count":450,"ops":[{"op":"SYNC","range":[0,99],"items":[{"member":{"user":{"id":"10","username":"Anchor"}}}]},{"op":"SYNC","range":[200,299],"items":[{"member":{"user":{"id":"210","username":"Scrolled"}}}]}]}"#)
+				.unwrap(),
+		)
+		.unwrap();
+		assert!(list.synced);
+		assert_eq!(person(&list, 0).user.id, Id(210));
+	}
+
+	#[tokio::test]
+	async fn subscription_span_never_panics_and_invalid_retarget_ranges_are_rejected() {
+		assert_eq!(subscription_span(&[]), (0, 0));
+		assert_eq!(subscription_span(&[[500, 100]]), (500, 0));
+		assert_eq!(subscription_span(&[[0, usize::MAX]]), (0, usize::MAX));
+		assert_eq!(
+			subscription_span(&[[usize::MAX, usize::MAX]]),
+			(usize::MAX, 1)
+		);
+
+		let mut active = ActiveMembers::new(MemberSubscription {
+			thread: false,
+			guild: Id(1),
+			channel: Id(2),
+			request: 1,
+			list_id: "everyone".into(),
+			ranges: vec![[0, 99]],
+		});
+		active.retarget_ranges(vec![]);
+		assert_eq!(active.slots.len(), 0);
+		active.retarget_ranges(vec![[500, 100]]);
+		assert_eq!(active.slots.len(), 0);
+		active.retarget_ranges(vec![[usize::MAX, usize::MAX]]);
+		assert_eq!(active.slots.len(), 1);
+
+		// End-to-end check: sending invalid ranges on the active list returns Err(Failure::Protocol) instead of panicking.
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let endpoint = format!("ws://{}/", listener.local_addr().unwrap());
+		let (selection, receive) = watch::channel(Some(MemberSubscription {
+			thread: false,
+			guild: Id(1),
+			channel: Id(2),
+			request: 1,
+			list_id: "everyone".into(),
+			ranges: vec![[0, 99]],
+		}));
+		let subscribed = Arc::new(Notify::new());
+		let subscribed_wait = subscribed.clone();
+		let server = async move {
+			let (stream, _) = listener.accept().await.unwrap();
+			let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+			socket
+				.send(Frame::Text(
+					serde_json::json!({"op":10,"d":{"heartbeat_interval":60000}})
+						.to_string()
+						.into(),
+				))
+				.await
+				.unwrap();
+			let _ = socket.next().await.unwrap().unwrap();
+			socket
+				.send(Frame::Text(
+					serde_json::json!({
+						"op": 0,
+						"t": "READY",
+						"s": 1,
+						"d": {
+							"user": {"id": "1", "username": "Synthetic"},
+							"session_id": "synthetic-range-session",
+							"resume_gateway_url": "wss://gateway.discord.gg/",
+							"users": [],
+							"guilds": [{"id": "1", "name": "Guild", "owner_id": "1", "roles": [], "channels": [{"id": "2", "type": 0, "name": "general", "permission_overwrites": []}]}],
+							"private_channels": []
+						}
+					})
+					.to_string()
+					.into(),
+				))
+				.await
+				.unwrap();
+			// Receive guild typing subscribe + initial [0, 99] ranges subscribe.
+			let _ = socket.next().await.unwrap().unwrap();
+			let _ = socket.next().await.unwrap().unwrap();
+			subscribed_wait.notify_one();
+			// Keep socket open until client terminates with Failure::Protocol.
+			while socket.next().await.is_some() {}
+		};
+		let client = async move {
+			let updater = async move {
+				subscribed.notified().await;
+				selection.send_replace(Some(MemberSubscription {
+					thread: false,
+					guild: Id(1),
+					channel: Id(2),
+					request: 1,
+					list_id: "everyone".into(),
+					ranges: vec![],
+				}));
+			};
+			let (_, res) = tokio::join!(
+				updater,
+				run_inner(
+					Arc::new(
+						SessionSecret::from_owner_input("synthetic-range-secret".into()).unwrap(),
+					),
+					"wss://gateway.discord.gg/".into(),
+					receive,
+					mpsc::channel(1).1,
+					None,
+					|_| Ok(()),
+					Some(&endpoint),
+				)
+			);
+			res
+		};
+		let ((), res) = timeout(Duration::from_secs(5), async {
+			tokio::join!(server, client)
+		})
+		.await
+		.unwrap();
+		assert_eq!(res, Err(Failure::Protocol));
+	}
+
+	#[tokio::test]
+	async fn user_note_update_sanitizes_control_chars_bounds_utf8_bytes_and_rejects_zero_id() {
+		let sanitized = sanitize_user_note(Some("line1\r\nline2\t\x00\x07ok"));
+		assert_eq!(sanitized, "line1\nline2\tok");
+		assert!(client_core::user_actions::valid_personal_text(
+			&sanitized, false
+		));
+
+		// 255 ASCII bytes + 4-byte emoji (259 bytes) must truncate cleanly on UTF-8 boundary at 255 bytes.
+		let boundary_input = format!("{}🌙extra", "a".repeat(255));
+		let truncated = sanitize_user_note(Some(&boundary_input));
+		assert_eq!(truncated.len(), 255);
+		assert!(truncated.capacity() <= 256);
+		assert!(client_core::user_actions::valid_personal_text(
+			&truncated, false
+		));
+
+		// 100 4-byte emojis (400 bytes) must truncate to 64 emojis (256 bytes).
+		let multibyte = sanitize_user_note(Some(&"🌙".repeat(100)));
+		assert_eq!(multibyte.len(), 256);
+		assert_eq!(multibyte.capacity(), 256);
+		assert!(client_core::user_actions::valid_personal_text(
+			&multibyte, false
+		));
+
+		// End-to-end Gateway dispatch test: valid oversized CRLF note is sanitized; id == 0 fails with Protocol.
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let endpoint = format!("ws://{}/", listener.local_addr().unwrap());
+		let observed_notes = Arc::new(Mutex::new(Vec::new()));
+		let observed_clone = observed_notes.clone();
+		let server = async move {
+			let (stream, _) = listener.accept().await.unwrap();
+			let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+			socket
+				.send(Frame::Text(
+					serde_json::json!({"op":10,"d":{"heartbeat_interval":60000}})
+						.to_string()
+						.into(),
+				))
+				.await
+				.unwrap();
+			let _ = socket.next().await.unwrap().unwrap();
+			socket
+				.send(Frame::Text(
+					serde_json::json!({
+						"op": 0,
+						"t": "READY",
+						"s": 1,
+						"d": {
+							"user": {"id": "1", "username": "Synthetic"},
+							"session_id": "synthetic-note-session",
+							"resume_gateway_url": "wss://gateway.discord.gg/",
+							"users": [],
+							"guilds": [],
+							"private_channels": []
+						}
+					})
+					.to_string()
+					.into(),
+				))
+				.await
+				.unwrap();
+			let long_note = format!("hello\r\nworld\u{0000}{}", "🌙".repeat(80));
+			socket
+				.send(Frame::Text(
+					serde_json::json!({
+						"op": 0,
+						"t": "USER_NOTE_UPDATE",
+						"s": 2,
+						"d": {"id": "42", "note": long_note}
+					})
+					.to_string()
+					.into(),
+				))
+				.await
+				.unwrap();
+			socket
+				.send(Frame::Text(
+					serde_json::json!({
+						"op": 0,
+						"t": "USER_NOTE_UPDATE",
+						"s": 3,
+						"d": {"id": "0", "note": "invalid"}
+					})
+					.to_string()
+					.into(),
+				))
+				.await
+				.unwrap();
+			while socket.next().await.is_some() {}
+		};
+		let client = run_inner(
+			Arc::new(SessionSecret::from_owner_input("synthetic-note-secret".into()).unwrap()),
+			"wss://gateway.discord.gg/".into(),
+			watch::channel(None).1,
+			mpsc::channel(1).1,
+			None,
+			move |event| {
+				if let Event::UserAction(client_core::user_actions::Event::NoteChanged {
+					user,
+					text,
+				}) = event
+				{
+					assert!(client_core::user_actions::valid_personal_text(&text, false));
+					assert!(text.len() <= 256);
+					assert!(text.capacity() <= 256);
+					observed_clone.lock().unwrap().push((user, text));
+				}
+				Ok(())
+			},
+			Some(&endpoint),
+		);
+		let ((), res) = timeout(Duration::from_secs(5), async {
+			tokio::join!(server, client)
+		})
+		.await
+		.unwrap();
+		assert_eq!(res, Err(Failure::Protocol));
+		let notes = observed_notes.lock().unwrap();
+		assert_eq!(notes.len(), 1);
+		assert_eq!(notes[0].0, Id(42));
+		assert!(notes[0].1.starts_with("hello\nworld🌙"));
+		assert!(!notes[0].1.contains('\r'));
+		assert!(!notes[0].1.contains('\0'));
+		assert!(notes[0].1.len() <= 256);
 	}
 }
 

@@ -31,6 +31,7 @@ struct Preview {
 	interactive: bool,
 	metrics: Option<NativeMetrics>,
 	timeline_churn: bool,
+	call_soundboard: bool,
 	smoke: bool,
 	messaging: ui::MessagingUi,
 	state: client_core::State,
@@ -96,7 +97,11 @@ impl eframe::App for Preview {
 				.count()
 		});
 		let measured = Instant::now();
-		let mut commands = self.messaging.show(ui, &mut self.state);
+		let mut commands = if self.call_soundboard {
+			self.messaging.preview_call_soundboard(ui, &mut self.state)
+		} else {
+			self.messaging.show(ui, &mut self.state)
+		};
 		commands.extend(self.state.poll_channel_preferences(Instant::now()));
 		if let Some(deadline) = self.state.next_channel_preference_deadline() {
 			ctx.request_repaint_after(deadline.saturating_duration_since(Instant::now()));
@@ -165,6 +170,30 @@ impl eframe::App for Preview {
 				),
 
 				client_core::Command::Report(request) => test_support::report_demo(*request),
+				client_core::Command::FirstDirectMessage { channel, request } => {
+					let first = self
+						.state
+						.timeline
+						.display_iter()
+						.find(|message| message.channel == channel && !message.ephemeral)
+						.cloned()
+						.map(Box::new);
+					client_core::Event::FirstDirectMessage {
+						channel,
+						request,
+						result: Ok(first),
+					}
+				}
+				client_core::Command::SetVoiceStatus {
+					channel,
+					status,
+					request,
+				} => client_core::Event::VoiceStatusSet {
+					channel,
+					status,
+					request,
+					result: Ok(()),
+				},
 				command @ (client_core::Command::Mentions { .. }
 				| client_core::Command::InboxAction { .. }) => self.inbox_demo.execute(&self.state, command),
 				client_core::Command::ApplicationCommands {
@@ -1052,6 +1081,7 @@ fn prime_conversation(state: &mut client_core::State, inline_media: bool) {
 		})
 		.collect();
 	state.members = Some(model::MemberList {
+		server_member_count: None,
 		missing_identity: vec![],
 		channel,
 		guild: Some(model::Id(10)),
@@ -1173,6 +1203,8 @@ const PREVIEW_PAGES: &[&str] = &[
 	"collectibles",
 	"member-tags",
 	"conversation",
+	"composer-spoilers",
+	"composer-staged-image",
 	"channels",
 	"markdown",
 	"embeds",
@@ -1192,6 +1224,7 @@ const PREVIEW_PAGES: &[&str] = &[
 	"keybinds",
 	"extensions",
 	"server",
+	"server-settings-search",
 	"server-engagement",
 	"server-stickers",
 	"server-safety",
@@ -1212,10 +1245,18 @@ const PREVIEW_PAGES: &[&str] = &[
 	"force-sync",
 	"forum",
 	"forum-post",
+	"forum-staged-image",
 	"forum-gallery",
 	"forum-settings",
 	"friends",
 	"screen-share",
+	"call-soundboard",
+	"spam-review",
+	"channels-roles",
+	"banner-boosts",
+	"banner-boosts-modal",
+	"inbox",
+	"bookmarks",
 	"emoji",
 	"gif-favorites",
 ];
@@ -1224,7 +1265,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let args: Vec<_> = std::env::args().skip(1).collect();
 	let value = |prefix: &str| args.iter().find_map(|arg| arg.strip_prefix(prefix));
 	if !args.iter().any(|arg| arg == "--demo") {
-		return Err("Usage: profile_preview --demo [--output=PATH.png | --smoke | --interactive] [--page=events|event-detail|event-edit|stage|stickers|slash-commands|slash-command-search|slash-command-options|profile|conversation|markdown|embeds|channel-links|channel-link-replies|profile-card|collectibles|member-tags|dm-tags|account|appearance|storage|voice|general|chat|language|keybinds|extensions|server|server-engagement|server-safety|server-emoji|server-stickers|server-members|server-roles|server-invites|server-integrations|server-audit-log|server-soundboard|server-automod|server-moderation|server-applications|server-access|server-bans|server-mfa|mod-view|force-sync|channels|screen-share|emoji|gif-favorites] [--screen-audio-controls] [--video-backend=ffmpeg] [--video-codec=h264|h265|av1] [--camera-resolution=480p|720p|1080p|1440p|4k|8k] [--camera-fps=15|30|60] [--command=help|weather] [--themes] [--extension=ID] [--thumbnail] [--voice-debug | --voice-connection] [--voice-channel-status] [--lavasr] [--width=1120] [--height=760] [--scroll=PIXELS] [--light] [--compact] [--inline-media] [--conversation-qol] [--reaction-history] [--metrics=PATH.json] [--timeline-churn] [--media-embeds] [--provider-embed] [--transparency=0..100]".into());
+		return Err("Usage: profile_preview --demo [--output=PATH.png | --smoke | --interactive] [--page=events|event-detail|event-edit|stage|stickers|slash-commands|slash-command-search|slash-command-options|profile|conversation|markdown|embeds|channel-links|channel-link-replies|profile-card|collectibles|member-tags|dm-tags|account|appearance|storage|voice|general|chat|language|keybinds|extensions|server|server-engagement|server-safety|server-emoji|server-stickers|server-members|server-roles|server-invites|server-integrations|server-audit-log|server-soundboard|server-automod|server-moderation|server-applications|server-access|server-bans|server-mfa|mod-view|force-sync|channels|channels-roles|inbox|bookmarks|screen-share|emoji|gif-favorites] [--screen-audio-controls] [--video-backend=ffmpeg] [--video-codec=h264|h265|av1] [--camera-resolution=480p|720p|1080p|1440p|4k|8k] [--camera-fps=15|30|60] [--command=help|weather] [--themes] [--extension=ID] [--thumbnail] [--voice-debug | --voice-connection] [--voice-channel-status] [--lavasr] [--width=1120] [--height=760] [--scroll=PIXELS] [--light] [--compact] [--inline-media] [--conversation-qol] [--reaction-history] [--metrics=PATH.json] [--timeline-churn] [--media-embeds] [--provider-embed] [--transparency=0..100]".into());
 	}
 	if args.iter().any(|arg| arg == "--list-pages") {
 		println!(
@@ -1342,6 +1383,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 				test_support::friends_demo_state()
 			} else if page == "screen-share" {
 				test_support::call_demo_state()
+			} else if page == "call-soundboard" {
+				let mut state = test_support::voice_demo_state();
+				if let Some(sound) = state.soundboard.sound(model::Id(9200)).cloned() {
+					state.toggle_soundboard_favorite(&sound);
+				}
+				state
+			} else if page == "spam-review" {
+				test_support::spam_review_demo_state()
 			} else {
 				test_support::demo_state()
 			};
@@ -1435,6 +1484,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 				let mut user = test_support::message(1, model::Id(20)).author;
 				style_name(&mut user);
 				state.members = Some(model::MemberList {
+					server_member_count: None,
 					missing_identity: vec![],
 					channel: model::Id(20),
 					guild: Some(model::Id(10)),
@@ -1516,7 +1566,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 					status: Some("Building something together".into()),
 				});
 			}
-			if page == "conversation" {
+			if matches!(
+				page.as_str(),
+				"conversation" | "composer-spoilers" | "composer-staged-image"
+			) {
 				prime_conversation(&mut state, args.iter().any(|arg| arg == "--inline-media"));
 			}
 			let mut messaging = ui::MessagingUi::default();
@@ -1545,6 +1598,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 					model::Id(10),
 					page == "event-detail",
 					page == "event-edit",
+				);
+			} else if matches!(
+				page.as_str(),
+				"composer-staged-image" | "forum-staged-image"
+			) {
+				if page == "forum-staged-image" {
+					messaging.preview_forum(
+						model::Id(26),
+						&[model::Id(2603)],
+						Some("Photos for the trip report"),
+					);
+				}
+				let pixels = (0..480 * 320)
+					.map(|index| {
+						let (x, y) = (index % 480, index / 480);
+						egui::Color32::from_rgb(
+							22 + (x / 4) as u8,
+							50 + (y / 3) as u8,
+							108 + (x / 8) as u8,
+						)
+					})
+					.collect();
+				messaging.preview_attachment(
+					"synthetic-landscape.png",
+					36_000,
+					Some(egui::ColorImage::new([480, 320], pixels)),
+				);
+				messaging.preview_staged_image(&cc.egui_ctx, &state, 0);
+			} else if page == "composer-spoilers" {
+				let preview =
+					|r, g, b| egui::ColorImage::filled([96, 64], egui::Color32::from_rgb(r, g, b));
+				messaging.preview_attachment("desk.png", 8064, Some(preview(74, 126, 176)));
+				messaging.preview_attachment(
+					"SPOILER_surprise.png",
+					8080,
+					Some(preview(247, 88, 82)),
 				);
 			} else if page == "friends" {
 				messaging.preview_friends_tab(&friends_tab);
@@ -1575,7 +1664,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 					| "conversation"
 					| "channel-links"
 					| "channel-link-replies"
-					| "embeds"
+					| "embeds" | "spam-review"
 			) {
 				// State is primed above; the normal offline messaging surface renders the list.
 			} else if page == "slash-commands" {
@@ -1630,6 +1719,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 					}))
 				};
 				state.members = Some(model::MemberList {
+					server_member_count: None,
 					missing_identity: vec![],
 					channel: model::Id(20),
 					guild: Some(model::Id(10)),
@@ -1669,6 +1759,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 				let mut user = test_support::message(1, model::Id(20)).author;
 				style_name(&mut user);
 				state.members = Some(model::MemberList {
+					server_member_count: None,
 					missing_identity: vec![],
 					channel: model::Id(20),
 					guild: Some(model::Id(10)),
@@ -1759,7 +1850,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 						});
 					}
 				}
-			} else if page == "channels" {
+			} else if page == "channels" || page == "channels-roles" {
 				// The historical fixture omits this setting; demonstrate the loaded
 				// controls while separate regressions cover unknown preferences.
 				state.apply(client_core::Envelope {
@@ -1778,7 +1869,54 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 						},
 					),
 				});
-				messaging.preview_browse_channels(&mut state, model::Id(10));
+				if page == "channels-roles" {
+					messaging.preview_channels_roles(
+						&mut state,
+						model::Id(10),
+						friends_tab == "browse",
+						Some(test_support::onboarding_form()),
+					);
+				} else {
+					messaging.preview_browse_channels(&mut state, model::Id(10));
+				}
+			} else if page == "banner-boosts" || page == "banner-boosts-modal" {
+				prime_conversation(&mut state, false);
+				state.gateway_connected = true;
+				state.freshness = model::Freshness::Fresh;
+				let with_goal = page == "banner-boosts-modal";
+				state.apply(client_core::Envelope {
+					generation: state.generation,
+					event: client_core::Event::GuildChanged(model::GuildPatch {
+						id: model::Id(10),
+						banner: model::Patch::Value("a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4".into()),
+						boost_count: model::Patch::Value(8),
+						boost_tier: model::Patch::Value(2),
+						boost_progress_visible: if with_goal {
+							model::Patch::Value(true)
+						} else {
+							model::Patch::Absent
+						},
+						boost_tier_override: if with_goal {
+							model::Patch::Value(false)
+						} else {
+							model::Patch::Absent
+						},
+						boost_game_servers: if with_goal {
+							model::Patch::Value(false)
+						} else {
+							model::Patch::Absent
+						},
+						default_message_notifications: model::Patch::Absent,
+						name: model::Patch::Absent,
+						icon: model::Patch::Absent,
+					}),
+				});
+				if page == "banner-boosts-modal" {
+					messaging.preview_boost_overview(&state, model::Id(10));
+				}
+			} else if page == "inbox" || page == "bookmarks" {
+				prime_conversation(&mut state, false);
+				messaging.preview_inbox(&mut state, page == "bookmarks");
 			} else if page == "force-sync" {
 				messaging.preview_force_sync();
 			} else if page == "mod-view" {
@@ -1787,6 +1925,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 				server_settings_demo::open(&mut state, &mut messaging);
 				if page == "server-mfa" {
 					mfa_fixture_target = Some(prime_mfa(&mut state));
+				} else if page == "server-settings-search" {
+					messaging.preview_server_settings_search();
 				} else if page == "server-engagement" {
 					messaging.preview_server_engagement();
 				} else if page == "server-safety" {
@@ -1973,6 +2113,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 			Ok(Box::new(Preview {
 				inbox_demo: inbox_demo::Store::default(),
 				mfa_fixture_target,
+				call_soundboard: page == "call-soundboard",
 				timeline_churn: args.iter().any(|arg| arg == "--timeline-churn"),
 				interactive,
 				metrics: args

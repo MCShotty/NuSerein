@@ -70,11 +70,13 @@ pub struct Prompt {
 	pub title: String,
 	pub single_select: bool,
 	pub required: bool,
+	/// Asked while joining. `false` prompts appear only in Channels & Roles → Customize.
+	pub in_onboarding: bool,
 	pub options: Vec<PromptOption>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Onboarding {
-	/// Only prompts shown during onboarding; customization-only prompts are dropped.
+	/// Join prompts and customization-only prompts (`in_onboarding: false`).
 	pub prompts: Vec<Prompt>,
 	/// Option IDs the member already chose.
 	pub responses: Vec<Id>,
@@ -157,19 +159,47 @@ impl Verification {
 	}
 }
 impl Onboarding {
+	/// Prompts a member sees: Channels & Roles → Customize shows every prompt, while the join
+	/// questions show only `in_onboarding` ones.
+	pub fn shown(&self, customize: bool) -> impl Iterator<Item = &Prompt> {
+		self.prompts
+			.iter()
+			.filter(move |prompt| customize || prompt.in_onboarding)
+	}
+	/// The fresh-join gate: only join prompts must be answered.
 	pub fn complete(&self, chosen: &[Id]) -> bool {
-		self.prompts.iter().all(|prompt| {
-			let picked = prompt
-				.options
-				.iter()
-				.filter(|option| chosen.contains(&option.id))
-				.count();
-			(!prompt.required || picked > 0) && (!prompt.single_select || picked <= 1)
-		}) && chosen.iter().all(|id| {
-			self.prompts
+		self.complete_for(chosen, false)
+	}
+	/// Required answers are checked for the prompts shown in this mode; single-select limits and
+	/// option membership are checked for every prompt.
+	pub fn complete_for(&self, chosen: &[Id], customize: bool) -> bool {
+		chosen.len() <= MAX_PROMPTS * MAX_OPTIONS
+			&& self.prompts.iter().all(|prompt| {
+				let picked = prompt
+					.options
+					.iter()
+					.filter(|option| chosen.contains(&option.id))
+					.count();
+				let shown = customize || prompt.in_onboarding;
+				(!shown || !prompt.required || picked > 0) && (!prompt.single_select || picked <= 1)
+			}) && chosen.iter().all(|id| self.owns(*id))
+	}
+	/// Whether `id` is one of this server's answer options.
+	pub fn owns(&self, id: Id) -> bool {
+		self.prompts
+			.iter()
+			.any(|prompt| prompt.options.iter().any(|option| option.id == id))
+	}
+	/// Keeps only the join prompts and the answers that belong to them, so a join submission
+	/// marks exactly the shown prompts as seen.
+	pub fn retain_onboarding(&mut self) {
+		self.prompts.retain(|prompt| prompt.in_onboarding);
+		let prompts = &self.prompts;
+		self.responses.retain(|id| {
+			prompts
 				.iter()
 				.any(|prompt| prompt.options.iter().any(|option| option.id == *id))
-		})
+		});
 	}
 }
 impl Form {
@@ -289,6 +319,7 @@ mod tests {
 				title: "Pick".into(),
 				single_select: true,
 				required: true,
+				in_onboarding: true,
 				options: vec![option(10), option(11)],
 			}],
 			responses: Vec::new(),
@@ -297,5 +328,45 @@ mod tests {
 		assert!(onboarding.complete(&[Id(10)]));
 		assert!(!onboarding.complete(&[Id(10), Id(11)]));
 		assert!(!onboarding.complete(&[Id(99)]));
+	}
+
+	#[test]
+	fn customization_only_prompts_are_required_only_in_customize() {
+		let option = |id| PromptOption {
+			id: Id(id),
+			title: "Option".into(),
+			description: None,
+			emoji: None,
+		};
+		let prompt = |id, in_onboarding, options| Prompt {
+			id: Id(id),
+			title: "Pick".into(),
+			single_select: true,
+			required: true,
+			in_onboarding,
+			options,
+		};
+		let mut onboarding = Onboarding {
+			prompts: vec![
+				prompt(1, true, vec![option(10), option(11)]),
+				prompt(2, false, vec![option(20), option(21)]),
+			],
+			responses: vec![Id(10), Id(20)],
+		};
+		assert_eq!(onboarding.shown(false).count(), 1);
+		assert_eq!(onboarding.shown(true).count(), 2);
+		assert!(
+			onboarding.complete(&[Id(10)]),
+			"join gate skips Customize prompts"
+		);
+		assert!(!onboarding.complete_for(&[Id(10)], true));
+		assert!(onboarding.complete_for(&[Id(10), Id(20)], true));
+		assert!(
+			!onboarding.complete(&[Id(10), Id(20), Id(21)]),
+			"single-select applies to every prompt"
+		);
+		onboarding.retain_onboarding();
+		assert_eq!(onboarding.prompts.len(), 1);
+		assert_eq!(onboarding.responses, [Id(10)]);
 	}
 }

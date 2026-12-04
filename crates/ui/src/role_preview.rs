@@ -1,5 +1,8 @@
 //! Read-only role simulation. It never changes State or dispatches a command.
-use crate::{design, dialog};
+use crate::{
+	design::{self, LazyHover},
+	dialog,
+};
 use client_core::State;
 use model::{Id, permissions as p};
 
@@ -99,69 +102,164 @@ impl Preview {
 			return;
 		};
 		self.refresh(state, guild, metadata);
-		let response = dialog::Dialog::new("server-role-preview", "View Server As Role")
-			.width(760.0)
-			.show(ctx, |body| body.scroll(130.0, |ui| {
-				egui::Frame::new().fill(design::palette(ui).raised).inner_margin(12).corner_radius(8).show(ui, |ui| {
-					ui.horizontal_wrapped(|ui| {
-						ui.strong("Previewing selected roles · Read only");
-						if ui.button("Disable preview / Back to Roles").clicked() { self.scope = None; }
-					});
-					ui.weak("Voice suppression, private-thread membership and member-specific restrictions are not simulated.");
-				});
-				ui.horizontal_wrapped(|ui| {
-					ui.menu_button("Select Roles", |ui| {
-						ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search roles").char_limit(100));
-						let query = self.search.to_lowercase();
-						egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-							ui.weak("@everyone is always included");
-							for role in roles.iter().filter(|role| role.id != guild && role.name.to_lowercase().contains(&query)) {
-								let mut selected = self.roles.contains(&role.id);
-								if ui.checkbox(&mut selected, &role.name).changed() {
-									if selected && self.roles.len() < p::MAX_MEMBER_ROLES { self.roles.push(role.id); }
-									else { self.roles.retain(|id| *id != role.id); }
-								}
+		let response = dialog::Dialog::new(
+			"server-role-preview",
+			crate::i18n::translate("role-preview-title"),
+		)
+		.width(760.0)
+		.show(ctx, |body| {
+			body.scroll(130.0, |ui| {
+				egui::Frame::new()
+					.fill(design::palette(ui).raised)
+					.inner_margin(12)
+					.corner_radius(8)
+					.show(ui, |ui| {
+						ui.horizontal_wrapped(|ui| {
+							ui.strong(crate::i18n::translate("role-preview-banner"));
+							if design::button(
+								ui,
+								"role-preview-disable",
+								design::ButtonKind::Outline,
+							)
+							.clicked()
+							{
+								self.scope = None;
 							}
 						});
+						ui.weak(crate::i18n::translate("role-preview-disclaimer"));
 					});
-					ui.label(if self.roles.is_empty() { "@everyone".into() } else { roles.iter().filter(|role| self.roles.contains(&role.id)).map(|role| role.name.as_str()).collect::<Vec<_>>().join(", ") });
+				ui.horizontal_wrapped(|ui| {
+					ui.menu_button(crate::i18n::translate("role-preview-select-roles"), |ui| {
+						ui.add(
+							egui::TextEdit::singleline(&mut self.search)
+								.hint_text(crate::i18n::translate("role-preview-search-roles"))
+								.char_limit(100),
+						);
+						let query = self.search.to_lowercase();
+						egui::ScrollArea::vertical()
+							.max_height(260.0)
+							.show(ui, |ui| {
+								ui.weak(crate::i18n::translate("role-preview-everyone-included"));
+								for role in roles.iter().filter(|role| {
+									role.id != guild && role.name.to_lowercase().contains(&query)
+								}) {
+									let mut selected = self.roles.contains(&role.id);
+									if ui.checkbox(&mut selected, &role.name).changed() {
+										if selected && self.roles.len() < p::MAX_MEMBER_ROLES {
+											self.roles.push(role.id);
+										} else {
+											self.roles.retain(|id| *id != role.id);
+										}
+									}
+								}
+							});
+					});
+					ui.label(if self.roles.is_empty() {
+						"@everyone".into()
+					} else {
+						roles
+							.iter()
+							.filter(|role| self.roles.contains(&role.id))
+							.map(|role| role.name.as_str())
+							.collect::<Vec<_>>()
+							.join(", ")
+					});
 				});
 				ui.separator();
 				self.refresh(state, guild, metadata);
 				let row_height = ui.text_style_height(&egui::TextStyle::Body).max(28.0);
 				#[cfg(test)]
-				{ self.visited_rows = 0; }
-				egui::ScrollArea::vertical().id_salt("role-preview-channels").max_height(300.0).show_rows(ui, row_height, self.rows.len(), |ui, range| {
-					for row in &self.rows[range] {
-						#[cfg(test)]
-						{ self.visited_rows += 1; }
-						let Some(channel) = state.channels.get(row.index).filter(|channel| channel.id == row.id) else { continue; };
-						let visible = row.bits.is_some_and(|bits| bits & p::VIEW_CHANNEL != 0);
-						ui.horizontal(|ui| {
-							ui.set_min_height(row_height);
-							ui.label(if visible { "✓" } else if row.bits.is_some() { "—" } else { "?" });
-							if ui.add(egui::Button::selectable(self.channel == Some(row.id), &channel.name).truncate()).clicked() { self.channel = Some(row.id); }
-							ui.weak(if visible { "Visible" } else if row.bits.is_some() { "Hidden by permissions" } else { "Permissions unavailable" });
-						});
-					}
-				});
+				{
+					self.visited_rows = 0;
+				}
+				egui::ScrollArea::vertical()
+					.id_salt("role-preview-channels")
+					.max_height(300.0)
+					.show_rows(ui, row_height, self.rows.len(), |ui, range| {
+						for row in &self.rows[range] {
+							#[cfg(test)]
+							{
+								self.visited_rows += 1;
+							}
+							let Some(channel) = state
+								.channels
+								.get(row.index)
+								.filter(|channel| channel.id == row.id)
+							else {
+								continue;
+							};
+							let visible = row.bits.is_some_and(|bits| bits & p::VIEW_CHANNEL != 0);
+							ui.horizontal(|ui| {
+								ui.set_min_height(row_height);
+								ui.label(if visible {
+									"✓"
+								} else if row.bits.is_some() {
+									"—"
+								} else {
+									"?"
+								});
+								if ui
+									.add(
+										egui::Button::selectable(
+											self.channel == Some(row.id),
+											&channel.name,
+										)
+										.truncate(),
+									)
+									.on_hover_text_with(|| channel.name.clone())
+									.clicked()
+								{
+									self.channel = Some(row.id);
+								}
+								ui.weak(crate::i18n::translate(if visible {
+									"role-preview-visible"
+								} else if row.bits.is_some() {
+									"role-preview-hidden"
+								} else {
+									"role-preview-unavailable"
+								}));
+							});
+						}
+					});
 				if let Some(channel) = self.channel {
 					if self.detail.as_ref().is_none_or(|(id, _)| *id != channel) {
-						let overwrites = state.permissions.channels.get(&channel).and_then(|row| row.overwrites.as_deref());
-						self.detail = Some((channel, p::preview_roles(metadata, &self.roles, overwrites)));
+						let overwrites = state
+							.permissions
+							.channels
+							.get(&channel)
+							.and_then(|row| row.overwrites.as_deref());
+						self.detail =
+							Some((channel, p::preview_roles(metadata, &self.roles, overwrites)));
 					}
 					ui.separator();
-					ui.strong(state.channel(channel).map_or("Channel permissions", |channel| channel.name.as_str()));
+					ui.strong(state.channel(channel).map_or_else(
+						|| crate::i18n::translate("role-preview-channel-permissions"),
+						|channel| channel.name.clone(),
+					));
 					if let Some((_, Some(result))) = &self.detail {
 						ui.horizontal_wrapped(|ui| {
-							for (bit, name) in [(p::VIEW_CHANNEL,"View channel"),(p::READ_MESSAGE_HISTORY,"Read history"),(p::SEND_MESSAGES,"Send messages"),(p::CONNECT,"Connect"),(p::SPEAK,"Speak"),(p::MANAGE_CHANNELS,"Manage channel")] {
-								ui.label(format!("{} {name}", if result.bits & bit != 0 { "✓" } else { "—" }));
+							for (bit, key) in [
+								(p::VIEW_CHANNEL, "role-preview-perm-view-channel"),
+								(p::READ_MESSAGE_HISTORY, "role-preview-perm-read-history"),
+								(p::SEND_MESSAGES, "role-preview-perm-send-messages"),
+								(p::CONNECT, "role-preview-perm-connect"),
+								(p::SPEAK, "role-preview-perm-speak"),
+								(p::MANAGE_CHANNELS, "role-preview-perm-manage-channel"),
+							] {
+								ui.label(format!(
+									"{} {}",
+									if result.bits & bit != 0 { "✓" } else { "—" },
+									crate::i18n::translate(key)
+								));
 							}
 						});
 						explanation(ui, result);
-					} else { ui.weak("Permissions unavailable"); }
+					} else {
+						ui.weak(crate::i18n::translate("role-preview-unavailable"));
+					}
 				}
-			}));
+			})
+		});
 		if response.close || self.scope.is_none() {
 			*self = Self::default();
 		}
@@ -169,25 +267,45 @@ impl Preview {
 }
 
 pub(super) fn explanation(ui: &mut egui::Ui, result: &p::PermissionEvaluation) {
-	ui.collapsing("Why these permissions?", |ui| {
-		ui.weak("Explicit permissions are combined in this order. Channel access and action prerequisites still apply.");
-		for step in &result.steps {
-			let label = match step.source {
-				p::PermissionSource::Owner => "Server owner: all permissions",
-				p::PermissionSource::Everyone => "Start with @everyone",
-				p::PermissionSource::AssignedRoles => "Combine assigned role permissions",
-				p::PermissionSource::Administrator => "Administrator bypasses channel restrictions",
-				p::PermissionSource::EveryoneOverwrite => "Apply @everyone channel override",
-				p::PermissionSource::RoleOverwrites => "Combine role channel overrides; allows win within this stage",
-				p::PermissionSource::MemberOverwrite => "Apply the member-specific channel override",
-				p::PermissionSource::Timeout => "Timeout restricts interaction",
-			};
-			ui.label(label);
-			for (bit,name) in [(p::VIEW_CHANNEL,"View"),(p::SEND_MESSAGES,"Send"),(p::READ_MESSAGE_HISTORY,"History"),(p::CONNECT,"Connect"),(p::SPEAK,"Speak")] {
-				if step.before & bit != step.after & bit { ui.weak(format!("{name}: {}", if step.after & bit != 0 {"allowed"}else{"denied"})); }
+	egui::CollapsingHeader::new(crate::i18n::translate("role-preview-why-permissions"))
+		.id_salt("role-preview-why-permissions")
+		.show(ui, |ui| {
+			ui.weak(crate::i18n::translate("role-preview-why-description"));
+			for step in &result.steps {
+				let key = match step.source {
+					p::PermissionSource::Owner => "role-preview-source-owner",
+					p::PermissionSource::Everyone => "role-preview-source-everyone",
+					p::PermissionSource::AssignedRoles => "role-preview-source-assigned-roles",
+					p::PermissionSource::Administrator => "role-preview-source-administrator",
+					p::PermissionSource::EveryoneOverwrite => {
+						"role-preview-source-everyone-overwrite"
+					}
+					p::PermissionSource::RoleOverwrites => "role-preview-source-role-overwrites",
+					p::PermissionSource::MemberOverwrite => "role-preview-source-member-overwrite",
+					p::PermissionSource::Timeout => "role-preview-source-timeout",
+				};
+				ui.label(crate::i18n::translate(key));
+				for (bit, key) in [
+					(p::VIEW_CHANNEL, "role-preview-short-view"),
+					(p::SEND_MESSAGES, "role-preview-short-send"),
+					(p::READ_MESSAGE_HISTORY, "role-preview-short-history"),
+					(p::CONNECT, "role-preview-short-connect"),
+					(p::SPEAK, "role-preview-short-speak"),
+				] {
+					if step.before & bit != step.after & bit {
+						let name = crate::i18n::translate(key);
+						ui.weak(crate::i18n::translate_args(
+							if step.after & bit != 0 {
+								"role-preview-step-allowed"
+							} else {
+								"role-preview-step-denied"
+							},
+							&[("permission", &name)],
+						));
+					}
+				}
 			}
-		}
-	});
+		});
 }
 
 #[cfg(test)]

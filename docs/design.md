@@ -100,6 +100,20 @@ motion enabled advances it. Reduce interface motion keeps its shape still, holds
 artwork still, and removes the toast fade without changing how long a notice can be read.
 Pending feedback must never announce a completed action or enable a permission-gated control.
 
+### Server navigation and recovery
+
+The server navigation header shows the server's own icon and any admitted banner. Server
+shortcuts sit above the categories. Channel settings are revealed on pointer hover or keyboard
+focus and remain in the channel context menu. Member shortcuts reuse the admitted roster;
+a channel roster is not a server directory. Boost counts, when present, reflect guild metadata,
+not a guessed target. An explicit server setting can hide the sidebar count. The overview shows the applicable published next-level requirement separately from total boosts.
+The exact goal appears only when both guild inputs are known. No boost management is implemented. The Members surface names a
+complete server roster only when the public-channel response proves it; otherwise it stays scoped.
+
+A message search pane takes the workspace when the split would be too narrow. Jump has a
+reserved slot before author/timestamp layout. A stale conversation preserves readable cached
+messages; reconnect, history refresh, and jumping to latest are separate intents.
+
 ### Stream controls
 
 Sharing requires choosing a source; refreshing a missing window never substitutes a display.
@@ -131,7 +145,7 @@ A process-wide `Variant` recolours the whole application on top of egui's light/
 | Nightfall, Ember, Verdant, Afterglow | Gradient backdrop painted under translucent dark surfaces |
 
 Gradient presets paint a full-window mesh in the background layer each frame and use
-translucent panel fills; they always use dark text. Presets are chosen from the account card's
+translucent dark panel fills; they always use light text. Presets are chosen from the account card's
 settings menu (swatch row) and persist in the application-wide SQLite `theme_variant` row next
 to the light/dark appearance; unknown keys fall back to Serein. The keys written by earlier
 builds (`onyx`, `ash`, `midnight-blurple`, `crimson-moon`, `forest`, `sunset`) still resolve to
@@ -196,10 +210,11 @@ The conversation header collapses its closed search field to a keyboard-accessib
 in narrow panes. Reply/edit context reserves the action buttons first and elides long names
 or status text; hover reveals the full context. Message actions stay inside the timeline
 viewport when the start of a tall message scrolls away, without changing its cached height.
+Reading zoom scales text and controls across `50%–200%`, with popovers clamped to the viewport.
 
 ## Layout
 
-The sidebar's Inbox button opens one native dialog with Unread, Mentions and Bookmarks
+The workspace header’s Inbox button opens one native dialog with Unread, Mentions and Bookmarks
 tabs. Filters apply to known accessible conversations and can include muted conversations
 or restrict results to the current server/direct-message area. Opening the dialog alone
 never acknowledges messages. Read, dismiss, save and reminder changes are explicit;
@@ -221,7 +236,8 @@ messages expose confirmed Publish. All of these keep the ordinary conversation d
 
 - 36px title strip (`base`): hidden native title bar on macOS with traffic lights inline, centred
   context title, session status text and an OFFLINE PREVIEW / EXPERIMENTAL pill. Eframe centres the
-  native macOS buttons in the active title strip every frame, including after resizing or zooming;
+  native macOS buttons in the active title strip every frame, including after resizing or zooming
+  (`50%–200%`);
   sign-in and login use their taller headers. Windows renders native-fidelity caption buttons
   (minimize, maximize/restore, close) flush in the top-right corner, and resize hit testing excludes
   the caption area so corner clicks hit Close. Windows and macOS General settings can hide the app strip
@@ -328,9 +344,11 @@ inspected on September 10, 2026 with the offline fixtures (`--demo`, `--demo-cha
 `--demo-notifications`, `--demo-voice`). Keyboard reachability of channel rows, the forum row,
 toolbar actions and members is covered by headless egui tests. Screen-reader/IME behaviour and
 Windows/Linux rendering (including the inline title bar, which is macOS-only) remain unverified.
-Palette contrast is asserted by a unit test for every opaque preset: body text ≥ 7:1 on `chat`,
-muted text ≥ 4.5:1 on `sidebar`, accent text ≥ 4.5:1 on `accent`. Gradient presets are not
-contrast-certified because their surfaces are translucent.
+Palette contrast is asserted by unit tests across every built-in preset (both opaque presets and
+gradient presets composited against both backdrop stops): opaque body text ≥ 7:1 on `chat`; body,
+muted, link, and status text (`positive`, `warning`, `danger`) ≥ 4.5:1 across `chat`, `sidebar`,
+`raised`, `hover`, and `selected`; `accent_text` ≥ 4.5:1 on `accent`; and white labels ≥ 4.5:1 on
+`Palette::positive_fill` and `Palette::danger_fill`.
 
 The empty-channel welcome was inspected natively on Ubuntu 26.04.1 at 1120×760
 and at 760×520 with a long Unicode name in light/dark mode. The committed pair
@@ -339,8 +357,9 @@ and pressing Enter, which replaced the welcome with the synthetic message.
 
 Server Notification Settings are available from the server dropdown and server
 icon context menu, independently of administrative Server Settings. The shared
-modal uses four radio choices, mute and mention-suppression switches, and an
-explicit Save changes action. Muting offers the standard 15-minute, 1-hour,
+modal uses four radio choices plus mute and mention-suppression switches. The
+server choices apply immediately to your account; Close only dismisses the
+modal. Delivery feedback stays with its server or channel scope. Muting offers the standard 15-minute, 1-hour,
 3-hour, 8-hour, 24-hour and indefinite durations. A searchable channel/category
 chooser exposes notification overrides without requiring administrative permissions;
 choosing a source alone never changes its settings. Override choices apply explicitly,
