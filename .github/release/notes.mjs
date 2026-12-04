@@ -137,7 +137,7 @@ async function generateAnnotatedNotes(pluginConfig, context, previousRef) {
     }
     return `https://github.com/${process.env.GITHUB_REPOSITORY?.trim() || 'MCShotty/NuSerein'}`;
   })();
-  return `${notes}
+  const footer = `
 ## Windows upgrades
 
 Windows builds using the legacy or media-v2/v3/v4 update format, and ARM64 builds using media-v5,
@@ -147,6 +147,16 @@ existing installation. Portable users should extract the complete \`X64-media-v5
 Subsequent in-app updates are supported. See the
 [Windows migration guide](${repoUrl}/blob/main/packaging/windows/README.md).
 `;
+  const MAX_BODY = 120_000;
+  const full = `${notes}${footer}`;
+  if (full.length <= MAX_BODY) return full;
+  const ref = context?.nextRelease?.gitTag || 'main';
+  const notice = `\n\n_Changelog truncated to fit GitHub's release-body size limit. See the [full commit history](${repoUrl}/commits/${ref})._\n`;
+  const budget = Math.max(0, MAX_BODY - footer.length - notice.length);
+  const sliced = notes.slice(0, budget);
+  const cut = sliced.lastIndexOf('\n');
+  const trimmed = (cut > 0 ? sliced.slice(0, cut) : sliced).trimEnd();
+  return `${trimmed}${notice}${footer}`;
 }
 
 export function getLatestReleaseTag(ref = 'HEAD') {

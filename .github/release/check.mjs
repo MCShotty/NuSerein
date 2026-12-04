@@ -81,6 +81,19 @@ try {
   assert(nightlyNotes.includes('\n## Windows upgrades\n'));
   assert(nightlyNotes.includes('-media-v5.zip'));
   assert(nightlyNotes.includes('ARM64-media-v6.zip'));
+
+  const hugeNotes = await generateReleaseNotes('production', { preset: 'conventionalcommits' }, {
+    ...releaseNotesContext,
+    commits: Array.from({ length: 1200 }, (_, i) => ({
+      hash: permissionsHash,
+      author: { name: 'Release Note Author', email: 'release-note-author@example.invalid' },
+      message: `fix(ui): synthetic long commit entry ${i} ${'x'.repeat(120)}`,
+    })),
+    nextRelease: { version: '1.0.0', gitTag: 'v1.0.0', gitHead: 'v1.0.0-nightly.10.1' },
+  });
+  assert(hugeNotes.length <= 120_000, `oversized release notes must stay within GitHub limit, got ${hugeNotes.length}`);
+  assert(hugeNotes.includes('Changelog truncated to fit GitHub'));
+  assert(hugeNotes.includes('\n## Windows upgrades\n'));
 } finally {
   process.chdir(sourceRoot);
   rmSync(notesFixture, { recursive: true, force: true });
