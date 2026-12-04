@@ -30,6 +30,8 @@ jobs:
       release: ${{ steps.version.outputs.release }}
       tag: ${{ steps.version.outputs.tag }}
       version: ${{ steps.version.outputs.version }}
+      macos_signed: ${{ steps.signing.outputs.macos_signed }}
+      publish_repositories: ${{ steps.repo_signing.outputs.publish_repositories }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -45,7 +47,8 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: bun .github/release/release.mjs plan
-      - name: Require Mac signing credentials before building
+      - name: Check Mac signing credentials
+        id: signing
         if: steps.version.outputs.release == 'true'
         env:
           MACOS_CERTIFICATE_BASE64: ${{ secrets.MACOS_CERTIFICATE_BASE64 }}
@@ -55,9 +58,42 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
         run: |
+          set -euo pipefail
+          present=0
+          missing=()
           for name in MACOS_CERTIFICATE_BASE64 MACOS_CERTIFICATE_PASSWORD MACOS_SIGNING_IDENTITY APPLE_ID APPLE_TEAM_ID APPLE_APP_SPECIFIC_PASSWORD; do
-            test -n "${!name}" || { echo "Missing Actions secret: $name"; exit 1; }
+            if [ -n "${!name}" ]; then
+              present=$((present + 1))
+            else
+              missing+=("$name")
+            fi
           done
+          if [ "$present" -eq 6 ]; then
+            echo "macos_signed=true" >> "$GITHUB_OUTPUT"
+          elif [ "$present" -eq 0 ]; then
+            echo "No Apple Developer signing secrets configured; macOS will ship locally ad-hoc signed without notarization."
+            echo "macos_signed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Incomplete Apple signing configuration; missing Actions secrets: ${missing[*]}" >&2
+            exit 1
+          fi
+      - name: Check package repository signing credentials
+        id: repo_signing
+        if: steps.version.outputs.release == 'true'
+        env:
+          PACKAGE_SIGNING_KEY: ${{ secrets.PACKAGE_SIGNING_KEY }}
+          PACKAGE_SIGNING_FINGERPRINT: ${{ vars.PACKAGE_SIGNING_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          if [ -n "$PACKAGE_SIGNING_KEY" ] && [ -n "$PACKAGE_SIGNING_FINGERPRINT" ]; then
+            echo "publish_repositories=true" >> "$GITHUB_OUTPUT"
+          elif [ -z "$PACKAGE_SIGNING_KEY" ] && [ -z "$PACKAGE_SIGNING_FINGERPRINT" ]; then
+            echo "Package repository signing credentials not configured; skipping signed GitHub Pages repository publishing."
+            echo "publish_repositories=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Incomplete package repository signing configuration: set both secret PACKAGE_SIGNING_KEY and variable PACKAGE_SIGNING_FINGERPRINT." >&2
+            exit 1
+          fi
       - name: Apply planned version to manifests
         if: steps.version.outputs.release == 'true'
         env:
@@ -84,12 +120,11 @@ jobs:
       matrix:
         os: [macos-latest, windows-latest, windows-11-arm]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: 150
     env:
       TAG: ${{ needs.prepare.outputs.tag }}
       VERSION: ${{ needs.prepare.outputs.version }}
       PACKAGE_ROOT: dist
-      FFMPEG_DIR: ${{ github.workspace }}/target/ffmpeg/prefix
     defaults:
       run:
         shell: bash
@@ -125,19 +160,28 @@ jobs:
         shell: msys2 {0}
         run: |
           set -euo pipefail
-          /usr/bin/pacman-key --init
           /usr/bin/pacman-key --populate msys2
           /usr/bin/pacman -S --needed --noconfirm make pkgconf nasm diffutils
       - name: FFmpeg decoder build tools
         if: runner.os == 'Windows'
         run: python -m pip install meson==1.9.2 ninja==1.13.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Prepare native build paths
+        run: |
+          ffmpeg_root="${{ runner.temp }}/serein-ffmpeg"
+          echo "FFMPEG_DIR=$ffmpeg_root/prefix" >> "$GITHUB_ENV"
+          echo "FFMPEG_WORK=$ffmpeg_root/build" >> "$GITHUB_ENV"
+          echo "FFMPEG_CACHE=$ffmpeg_root/sources" >> "$GITHUB_ENV"
       - name: Build pinned FFmpeg encoders
         if: runner.os != 'Windows'
-        run: python3 scripts/build-ffmpeg.py
+        run: python3 scripts/build-ffmpeg.py --prefix "$FFMPEG_DIR" --work-dir "$FFMPEG_WORK" --cache-dir "$FFMPEG_CACHE"
       - name: Build pinned FFmpeg encoders (MSVC)
         if: runner.os == 'Windows'
         shell: msys2 {0}
-        run: python scripts/build-ffmpeg.py
+        run: python scripts/build-ffmpeg.py --prefix "$FFMPEG_DIR" --work-dir "$FFMPEG_WORK" --cache-dir "$FFMPEG_CACHE"
       - name: Make encoder DLLs available to offline tests
         if: runner.os == 'Windows'
         shell: pwsh
@@ -155,7 +199,12 @@ jobs:
           fi
           cargo xtask check
       - name: FFmpeg native libraries and packaging regression (offline)
-        run: python packaging/ffmpeg/test_bundle.py
+        run: |
+          if [[ "$RUNNER_OS" == 'Windows' ]]; then
+            python packaging/ffmpeg/test_bundle.py
+          else
+            python3 packaging/ffmpeg/test_bundle.py
+          fi
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         if: runner.os != 'Windows' || runner.arch != 'ARM64'
         with:
@@ -169,6 +218,8 @@ jobs:
           fi
       - name: Package app
         run: |
+          cargo build --locked -p xtask
+          rm -rf dist dist-installer release-assets
           cargo xtask package
           mkdir release-assets
           echo "ASSET=serein-$TAG-$RUNNER_OS-$RUNNER_ARCH" >> "$GITHUB_ENV"
@@ -180,7 +231,7 @@ jobs:
             dist/Serein.app/Contents/MacOS/serein --self-test-lavasr
           fi
       - name: Sign, notarize and verify Mac app
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && needs.prepare.outputs.macos_signed == 'true'
         env:
           MACOS_CERTIFICATE_BASE64: ${{ secrets.MACOS_CERTIFICATE_BASE64 }}
           MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
@@ -259,7 +310,7 @@ jobs:
 
   repositories:
     needs: [prepare, build, linux, publish]
-    if: needs.prepare.outputs.release == 'true'
+    if: needs.prepare.outputs.release == 'true' && needs.prepare.outputs.publish_repositories == 'true'
     permissions:
       contents: read
       pages: write
