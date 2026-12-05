@@ -39,6 +39,16 @@ fn is_animated_key(key: &str) -> bool {
 			.split_once('-')
 			.is_some_and(|(_, hash)| hash.starts_with("a_"));
 	}
+	if let Some(value) = key.strip_prefix("guild-banner-") {
+		return value
+			.split_once('-')
+			.is_some_and(|(_, hash)| hash.starts_with("a_"));
+	}
+	if let Some(value) = key.strip_prefix("guild-") {
+		return value
+			.split_once('-')
+			.is_some_and(|(id, hash)| id.parse::<Id>().is_ok() && hash.starts_with("a_"));
+	}
 	if let Some(value) = key.strip_prefix("member-banner-") {
 		let mut parts = value.split('-');
 		return parts.nth(2).is_some_and(|hash| hash.starts_with("a_"));
@@ -290,10 +300,14 @@ fn budget(key: &str) -> Budget {
 	}
 	let Some(rendition) = Rendition::parse(key) else {
 		let edge = decode_edge(key);
-		return Budget {
-			frames: is_animated_key(key).then(|| FrameBudget::legacy(edge)),
-			..Budget::legacy(edge)
-		};
+		let mut budget = Budget::legacy(edge);
+		if is_animated_key(key) {
+			budget.encoded = MAX_ANIMATED_ENCODED;
+			budget.canvas = budget.canvas.max(1024);
+			budget.alloc = budget.alloc.max(8 * 1024 * 1024);
+			budget.frames = Some(FrameBudget::legacy(edge));
+		}
+		return budget;
 	};
 	let longest = rendition.size.longest();
 	match rendition.motion {
@@ -665,9 +679,15 @@ fn cdn_url(key: &str) -> Option<String> {
 		return Cosmetic::url(key);
 	}
 	// Published CDN paths, constructed from typed IDs and hashes; no arbitrary host is accepted.
+	if let Some(value) = key.strip_prefix("guild-banner-") {
+		let (id, hash) = value.split_once('-')?;
+		let id: Id = id.parse().ok()?;
+		let ext = if hash.starts_with("a_") { "gif" } else { "png" };
+		return (id.0 != 0 && model::valid_avatar_hash(hash))
+			.then(|| format!("https://cdn.discordapp.com/banners/{id}/{hash}.{ext}?size=512"));
+	}
 	for (prefix, route, edge) in [
 		("guide-header-", "home-headers", 512),
-		("guild-banner-", "banners", 512),
 		("guide-action-", "new-member-actions", 128),
 		("guide-resource-", "resource-channels", 128),
 	] {
@@ -823,8 +843,9 @@ fn cdn_url(key: &str) -> Option<String> {
 	if let Some(icon) = key.strip_prefix("guild-") {
 		let (id, hash) = icon.split_once('-')?;
 		let id: Id = id.parse().ok()?;
+		let ext = if hash.starts_with("a_") { "gif" } else { "png" };
 		return model::valid_avatar_hash(hash)
-			.then(|| format!("https://cdn.discordapp.com/icons/{id}/{hash}.png?size=128"));
+			.then(|| format!("https://cdn.discordapp.com/icons/{id}/{hash}.{ext}?size=128"));
 	}
 	if let Some(index) = key.strip_prefix("default-") {
 		return (index.len() == 1 && matches!(index.as_bytes()[0], b'0'..=b'5'))
@@ -1164,8 +1185,9 @@ fn partition(key: &str) -> model::CachePartition {
 		"decoration-",
 		"nameplate-",
 	];
-	// Hover-only nameplate animations and badge catalog art are large and rarely replayed.
+	// Hover-only nameplate animations, server banners and badge catalog art are large.
 	if ARTWORK.iter().any(|prefix| key.starts_with(prefix))
+		&& !key.starts_with("guild-banner-")
 		&& !key.starts_with("nameplate-anim-")
 		&& !key.starts_with("badge-art:")
 		&& !key.starts_with("emoji-unicode-")
@@ -3850,7 +3872,51 @@ mod tests {
 		);
 		assert_eq!(
 			cdn_url("guild-1-a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap(),
-			"https://cdn.discordapp.com/icons/1/a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png?size=128"
+			"https://cdn.discordapp.com/icons/1/a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.gif?size=128"
+		);
+		assert_eq!(
+			cdn_url("guild-1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap(),
+			"https://cdn.discordapp.com/icons/1/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png?size=128"
+		);
+		assert_eq!(
+			cdn_url("guild-banner-1-a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap(),
+			"https://cdn.discordapp.com/banners/1/a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.gif?size=512"
+		);
+		assert_eq!(
+			cdn_url("guild-banner-1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap(),
+			"https://cdn.discordapp.com/banners/1/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png?size=512"
+		);
+		assert!(is_animated_key(
+			"guild-1-a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		));
+		assert!(!is_animated_key("guild-1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+		assert!(is_animated_key(
+			"guild-banner-1-a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		));
+		assert!(!is_animated_key(
+			"guild-banner-1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		));
+		assert_eq!(
+			budget("1-a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").encoded,
+			MAX_ANIMATED_ENCODED
+		);
+		assert_eq!(
+			budget("guild-1-a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").encoded,
+			MAX_ANIMATED_ENCODED
+		);
+		assert!(
+			budget("guild-1-a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+				.frames
+				.is_some()
+		);
+		assert!(
+			budget("guild-banner-1-a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+				.frames
+				.is_some()
+		);
+		assert_eq!(
+			partition("guild-banner-1-a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+			model::CachePartition::Media
 		);
 		for source in [
 			"http://media.discordapp.net/attachments/1/2/image.png",

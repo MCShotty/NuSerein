@@ -1000,7 +1000,8 @@ impl MessagingUi {
 		editor.icon_pending = false;
 		match result {
 			Ok(Some((data, image)))
-				if data.len() <= model::server_settings::MAX_ICON_DATA_URI
+				if model::valid_avatar_uri(&data)
+					&& !image.size.contains(&0)
 					&& image.size[0] <= 512
 					&& image.size[1] <= 512 =>
 			{
@@ -2431,7 +2432,9 @@ impl Editor {
 							guild.icon = None;
 						}
 						ui.scope_builder(egui::UiBuilder::new().max_rect(icon_rect), |ui| {
-							avatars.show_guild_sized(ui, &guild, true, state.demo, 72.0);
+							avatars.with_avatar_animation(true, |avatars| {
+								avatars.show_guild_sized(ui, &guild, true, state.demo, 72.0);
+							});
 						});
 					}
 					ui.advance_cursor_after_rect(icon_rect);
