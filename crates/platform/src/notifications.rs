@@ -1,8 +1,14 @@
 //! Device-preference-controlled OS alerts. Message previews are bounded before reaching this worker.
-use std::sync::{
-	Arc,
-	atomic::{AtomicU64, Ordering},
-	mpsc::{self, Receiver, SyncSender},
+#[cfg(not(target_os = "windows"))]
+use std::task::Context;
+use std::{
+	collections::VecDeque,
+	sync::{
+		Arc, Condvar, Mutex,
+		atomic::{AtomicU64, Ordering},
+		mpsc::{self, Receiver, SyncSender},
+	},
+	task::{Wake, Waker},
 };
 
 // Windows delivers activation through its callback; other platforms retain one cancellable future.
@@ -100,11 +106,102 @@ struct Command {
 	alert: Option<Alert>,
 }
 
+struct MailboxState {
+	queue: VecDeque<Command>,
+	closed: bool,
+	response_woken: bool,
+}
+
+/// Bounded command queue + async future waker backed by one Condvar (0 Hz when idle).
+struct Mailbox {
+	state: Mutex<MailboxState>,
+	signal: Condvar,
+}
+
+impl Mailbox {
+	fn new() -> Arc<Self> {
+		Arc::new(Self {
+			state: Mutex::new(MailboxState {
+				queue: VecDeque::with_capacity(QUEUE_ITEMS),
+				closed: false,
+				response_woken: false,
+			}),
+			signal: Condvar::new(),
+		})
+	}
+	fn try_send(&self, command: Command) -> Result<(), mpsc::TrySendError<Command>> {
+		let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+		if state.closed {
+			return Err(mpsc::TrySendError::Disconnected(command));
+		}
+		if state.queue.len() >= QUEUE_ITEMS {
+			return Err(mpsc::TrySendError::Full(command));
+		}
+		state.queue.push_back(command);
+		self.signal.notify_one();
+		Ok(())
+	}
+	fn close(&self) {
+		let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+		state.closed = true;
+		self.signal.notify_one();
+	}
+	fn wait_next(&self, watch_response: bool) -> WorkerEvent {
+		let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+		loop {
+			if let Some(command) = state.queue.pop_front() {
+				return WorkerEvent::Command(command);
+			}
+			if watch_response && std::mem::take(&mut state.response_woken) {
+				return WorkerEvent::ResponseWoken;
+			}
+			if state.closed {
+				return WorkerEvent::Closed;
+			}
+			state = self.signal.wait(state).unwrap_or_else(|e| e.into_inner());
+		}
+	}
+	#[cfg(test)]
+	fn try_recv(&self) -> Option<Command> {
+		self.state
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.queue
+			.pop_front()
+	}
+	#[cfg(test)]
+	fn drain(&self) -> Vec<Command> {
+		self.state
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.queue
+			.drain(..)
+			.collect()
+	}
+}
+
+impl Wake for Mailbox {
+	fn wake(self: Arc<Self>) {
+		self.wake_by_ref();
+	}
+	fn wake_by_ref(self: &Arc<Self>) {
+		let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+		state.response_woken = true;
+		self.signal.notify_one();
+	}
+}
+
+enum WorkerEvent {
+	Command(Command),
+	ResponseWoken,
+	Closed,
+}
+
 /// Created without OS calls or a thread. The worker starts only when the device setting is enabled.
 pub struct Notifications {
 	activated: Receiver<(u64, model::Id, Option<model::Id>)>,
 	activation_send: SyncSender<(u64, model::Id, Option<model::Id>)>,
-	send: Option<SyncSender<Command>>,
+	send: Option<Arc<Mailbox>>,
 	generation: Arc<AtomicU64>,
 	status: Arc<AtomicU64>,
 	wake: Arc<dyn Fn() + Send + Sync>,
@@ -148,7 +245,8 @@ impl Notifications {
 			Ordering::Release,
 		);
 		if enabled && self.send.is_none() {
-			let (send, receive) = mpsc::sync_channel(QUEUE_ITEMS);
+			let mailbox = Mailbox::new();
+			let receive = Arc::clone(&mailbox);
 			let current = Arc::clone(&self.generation);
 			let status = Arc::clone(&self.status);
 			let wake = Arc::clone(&self.wake);
@@ -163,7 +261,7 @@ impl Notifications {
 					.store(encoded(generation, Status::Unavailable), Ordering::Release);
 				return;
 			}
-			self.send = Some(send);
+			self.send = Some(mailbox);
 		}
 		// If full, the next queued command also observes the changed generation and clears.
 		if let Some(send) = &self.send {
@@ -328,7 +426,10 @@ impl Notifications {
 impl Drop for Notifications {
 	fn drop(&mut self) {
 		self.clear();
-		// Dropping the sole sender wakes the worker; never join an OS call on the UI thread.
+		if let Some(send) = self.send.take() {
+			send.close();
+		}
+		// Closing the mailbox wakes the worker; never join an OS call on the UI thread.
 	}
 }
 
@@ -337,7 +438,7 @@ fn encoded(generation: u64, status: Status) -> u64 {
 }
 
 fn worker(
-	receive: Receiver<Command>,
+	receive: Arc<Mailbox>,
 	current: Arc<AtomicU64>,
 	status: Arc<AtomicU64>,
 	wake: Arc<dyn Fn() + Send + Sync>,
@@ -347,32 +448,30 @@ fn worker(
 	let mut generation = 0;
 	let mut outcome = Status::Disabled;
 	let mut outstanding: Option<NotificationHandle> = None;
+	let waker = Waker::from(Arc::clone(&receive));
 	loop {
 		#[cfg(not(target_os = "windows"))]
 		if let Some(handle) = &mut outstanding
 			&& let Some(response) = &mut handle.response
-			&& response
-				.as_mut()
-				.poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
-				.is_ready()
 		{
-			handle.response = None;
+			let mut cx = Context::from_waker(&waker);
+			if response.as_mut().poll(&mut cx).is_ready() {
+				handle.response = None;
+			}
 		}
 		#[cfg(not(target_os = "windows"))]
 		let waiting = outstanding
 			.as_ref()
 			.is_some_and(|handle| handle.response.is_some());
 		#[cfg(target_os = "windows")]
-		let waiting = false;
-		let command = if waiting {
-			match receive.recv_timeout(std::time::Duration::from_millis(100)) {
-				Ok(command) => command,
-				Err(mpsc::RecvTimeoutError::Timeout) => continue,
-				Err(mpsc::RecvTimeoutError::Disconnected) => break,
-			}
-		} else {
-			let Ok(command) = receive.recv() else { break };
-			command
+		let waiting = {
+			let _ = &waker;
+			false
+		};
+		let command = match receive.wait_next(waiting) {
+			WorkerEvent::Command(command) => command,
+			WorkerEvent::ResponseWoken => continue,
+			WorkerEvent::Closed => break,
 		};
 		let active = current.load(Ordering::Acquire);
 		if active != generation {
@@ -717,8 +816,8 @@ mod tests {
 		assert!(notifications.send.is_none());
 		assert!(!notifications.notify());
 		// Substitute only the queue; tests never authorize or contact an OS notification service.
-		let (send, receive) = mpsc::sync_channel(QUEUE_ITEMS);
-		notifications.send = Some(send);
+		let mailbox = Mailbox::new();
+		notifications.send = Some(Arc::clone(&mailbox));
 		notifications.generation.store(1, Ordering::Release);
 		notifications
 			.status
@@ -730,7 +829,11 @@ mod tests {
 		assert_eq!(notifications.status(), Status::QueueFull);
 		notifications.dismiss();
 		assert_eq!(notifications.status(), Status::Ready);
-		for command in receive.try_iter().filter(|command| command.alert.is_some()) {
+		for command in mailbox
+			.drain()
+			.into_iter()
+			.filter(|command| command.alert.is_some())
+		{
 			assert_ne!(
 				command.generation,
 				notifications.generation.load(Ordering::Acquire)
@@ -740,7 +843,11 @@ mod tests {
 		notifications.clear();
 		assert_eq!(notifications.status(), Status::Disabled);
 		assert!(!notifications.notify());
-		for command in receive.try_iter().filter(|command| command.alert.is_some()) {
+		for command in mailbox
+			.drain()
+			.into_iter()
+			.filter(|command| command.alert.is_some())
+		{
 			assert_ne!(
 				command.generation,
 				notifications.generation.load(Ordering::Acquire)
@@ -758,21 +865,33 @@ mod tests {
 
 		{
 			let mut notifications = Notifications::new(|| {}, || {});
-			let (send, receive) = mpsc::sync_channel(QUEUE_ITEMS);
-			notifications.send = Some(send);
+			let mailbox = Mailbox::new();
+			notifications.send = Some(Arc::clone(&mailbox));
 			notifications.generation.store(1, Ordering::Release);
 			notifications
 				.status
 				.store(encoded(1, Status::Ready), Ordering::Release);
 			assert!(notifications.notify_message("A sender".into(), "Hello there".into(), None));
-			let alert = receive.try_recv().unwrap().alert.unwrap();
+			let alert = mailbox.try_recv().unwrap().alert.unwrap();
 			assert_eq!((&*alert.title, &*alert.body), ("A sender", "Hello there"));
 			assert!(!notifications.notify_message(
 				"x".repeat(TITLE_BYTES + 1),
 				"Message".into(),
 				None
 			));
-			assert!(receive.try_recv().is_err());
+			assert!(mailbox.try_recv().is_none());
 		}
+	}
+
+	#[test]
+	fn mailbox_wakes_on_future_waker_without_polling() {
+		let mailbox = Mailbox::new();
+		let waker = Waker::from(Arc::clone(&mailbox));
+		let waiter = Arc::clone(&mailbox);
+		let handle = std::thread::spawn(move || {
+			matches!(waiter.wait_next(true), WorkerEvent::ResponseWoken)
+		});
+		waker.wake();
+		assert!(handle.join().unwrap());
 	}
 }

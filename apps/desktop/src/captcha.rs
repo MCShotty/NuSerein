@@ -77,7 +77,11 @@ impl Captcha {
 			(bounds.height() * scale).round() as u32,
 		);
 		ctx.request_repaint_after(if cfg!(target_os = "linux") {
-			Duration::from_millis(20)
+			if ctx.input(|input| input.focused) {
+				Duration::from_millis(33)
+			} else {
+				Duration::from_millis(100)
+			}
 		} else {
 			Duration::from_secs(1)
 		});

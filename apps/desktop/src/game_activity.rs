@@ -794,8 +794,8 @@ async fn scan<A: Applications>(
 	let games = Index::new(&detectable(&service).await.unwrap_or_default());
 	let mut current: Option<(RunningGame, u64)> = None;
 	loop {
-		let paths = tokio::task::spawn_blocking(platform::processes::running).await;
-		let found = paths.ok().and_then(Result::ok).and_then(|paths| {
+		let paths = platform::processes::running_async().await;
+		let found = paths.ok().and_then(|paths| {
 			choose(
 				&games,
 				&registered.borrow_and_update(),

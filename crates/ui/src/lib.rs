@@ -1254,7 +1254,7 @@ impl MessagingUi {
 	}
 	/// Next idle animation/inline texture release; see `take_avatar_requests`.
 	pub fn avatar_release_at(&self) -> Option<std::time::Instant> {
-		self.avatars.next_release()
+		self.avatars.next_idle_wakeup()
 	}
 	pub fn accept_gif_animation(&mut self, key: String, frames: GifFrames) {
 		self.avatars.accept_animation(key, frames);

@@ -152,8 +152,19 @@ where
 	true
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn portal_backoff(consecutive_failures: u32) -> std::time::Duration {
+	match consecutive_failures {
+		0 | 1 => std::time::Duration::from_secs(3),
+		2 => std::time::Duration::from_secs(10),
+		3 => std::time::Duration::from_secs(30),
+		4 => std::time::Duration::from_secs(60),
+		_ => std::time::Duration::from_secs(300),
+	}
+}
+
 // One connection and one subscription at a time; reconnect after a closed stream
-// or unavailable portal, retaining the latest preference during the bounded delay.
+// or unavailable portal, backing off exponentially when no portal answers.
 #[cfg(any(target_os = "linux", test))]
 async fn reconnect_portal<C, F, B, BF>(mut connect: C, mut fallback: B)
 where
@@ -163,12 +174,18 @@ where
 	BF: std::future::Future<Output = ()>,
 {
 	let mut fallback_checked = false;
+	let mut failures: u32 = 0;
 	loop {
-		if !connect().await && !fallback_checked {
-			fallback().await;
+		if connect().await {
+			failures = 0;
+		} else {
+			if !fallback_checked {
+				fallback().await;
+			}
+			failures = failures.saturating_add(1);
 		}
 		fallback_checked = true;
-		tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+		tokio::time::sleep(portal_backoff(failures)).await;
 	}
 }
 
@@ -334,5 +351,16 @@ mod tests {
 		let started = std::time::Instant::now();
 		assert_eq!(run("sleep 5", std::time::Duration::from_millis(50)), None);
 		assert!(started.elapsed() < std::time::Duration::from_secs(4));
+	}
+
+	#[test]
+	fn portal_backoff_grows_and_caps_at_five_minutes() {
+		assert_eq!(portal_backoff(0), std::time::Duration::from_secs(3));
+		assert_eq!(portal_backoff(1), std::time::Duration::from_secs(3));
+		assert_eq!(portal_backoff(2), std::time::Duration::from_secs(10));
+		assert_eq!(portal_backoff(3), std::time::Duration::from_secs(30));
+		assert_eq!(portal_backoff(4), std::time::Duration::from_secs(60));
+		assert_eq!(portal_backoff(5), std::time::Duration::from_secs(300));
+		assert_eq!(portal_backoff(99), std::time::Duration::from_secs(300));
 	}
 }

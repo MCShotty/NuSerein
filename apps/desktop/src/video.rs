@@ -5,7 +5,7 @@ pub(crate) mod output;
 mod source;
 use platform::video::ffmpeg::AttachmentDecoder;
 use std::sync::{
-	Arc, Mutex,
+	Arc, Condvar, Mutex,
 	atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 use ui::{VideoCommand, VideoState, VideoUi};
@@ -22,6 +22,7 @@ struct Session {
 	paused: Arc<AtomicBool>,
 	volume: Arc<AtomicU32>,
 	seek: Arc<AtomicU64>,
+	wake: (Mutex<()>, Condvar),
 	update: Mutex<Update>,
 	startup: source::Startup,
 	#[cfg(test)]
@@ -34,6 +35,7 @@ impl Session {
 			paused: Arc::new(AtomicBool::new(false)),
 			volume: Arc::new(AtomicU32::new(volume.to_bits())),
 			seek: Arc::new(AtomicU64::new(u64::MAX)),
+			wake: (Mutex::new(()), Condvar::new()),
 			startup: source::Startup::new(
 				std::time::Instant::now() + std::time::Duration::from_secs(30),
 			),
@@ -44,6 +46,10 @@ impl Session {
 				..Default::default()
 			}),
 		}
+	}
+	fn notify(&self) {
+		let _guard = self.wake.0.lock().unwrap_or_else(|e| e.into_inner());
+		self.wake.1.notify_all();
 	}
 }
 #[derive(Clone)]
@@ -164,6 +170,7 @@ impl Video {
 		self.provider = None;
 		if let Some(session) = self.session.take() {
 			session.cancelled.store(true, Ordering::Release);
+			session.notify();
 		}
 		self.texture = Default::default();
 		if let Some(requests) = &self.requests {
@@ -269,7 +276,11 @@ impl Video {
 
 		match result {
 			Ok(true) => ctx.request_repaint_after(if cfg!(target_os = "linux") {
-				std::time::Duration::from_millis(20)
+				if request.state == VideoState::Paused || !ctx.input(|input| input.focused) {
+					std::time::Duration::from_millis(250)
+				} else {
+					std::time::Duration::from_millis(33)
+				}
 			} else {
 				std::time::Duration::from_secs(1)
 			}),
@@ -360,6 +371,7 @@ impl Video {
 			VideoCommand::Pause(paused) => {
 				if let Some(s) = &self.session {
 					s.paused.store(paused, Ordering::Release);
+					s.notify();
 				}
 			}
 			VideoCommand::Volume(volume) => {
@@ -376,6 +388,7 @@ impl Video {
 				{
 					s.seek
 						.store((seconds.clamp(0., 7200.) * 1000.) as u64, Ordering::Release);
+					s.notify();
 				}
 			}
 		}
@@ -975,8 +988,23 @@ fn play_decoded(
 			}
 			if paused && !preview_needed {
 				session.startup.progressed();
-				last_progress = now;
-				std::thread::sleep(Duration::from_millis(20));
+				let mut guard = session.wake.0.lock().unwrap_or_else(|e| e.into_inner());
+				while session.paused.load(Ordering::Acquire)
+					&& !session.cancelled.load(Ordering::Acquire)
+					&& session.seek.load(Ordering::Acquire) == u64::MAX
+					&& !failed.load(Ordering::Acquire)
+				{
+					// Wait with a 1s fallback only to observe audio device failure; otherwise 0 Hz.
+					let (next, _) = session
+						.wake
+						.1
+						.wait_timeout(guard, Duration::from_secs(1))
+						.unwrap_or_else(|e| e.into_inner());
+					guard = next;
+				}
+				last_tick = Instant::now();
+				last_progress = last_tick;
+				session.startup.progressed();
 				continue;
 			}
 			if session.startup.expired() {

@@ -57,6 +57,8 @@ impl Desktop {
 		self.sync_message_speech(ctx);
 		self.sync_fonts(ctx);
 		self.hotkeys.sync(&self.messaging.keybinds, &self.runtime);
+		self.hotkeys
+			.set_voice_active(self.state.voice.active.is_some());
 		self.messaging.global_keybind_status = self.hotkeys.status();
 		self.messaging.retire_watch_mute(&self.state);
 		let voice_toggles = self.hotkeys.take_toggle_pending()

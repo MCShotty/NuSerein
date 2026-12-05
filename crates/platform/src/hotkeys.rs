@@ -134,6 +134,8 @@ pub struct Hotkeys {
 	status: &'static str,
 	#[cfg(target_os = "windows")]
 	mouse: Option<mouse::Poller>,
+	#[cfg(target_os = "windows")]
+	voice_active: bool,
 	#[cfg(target_os = "linux")]
 	portal: Option<tokio::task::JoinHandle<()>>,
 	#[cfg(target_os = "linux")]
@@ -181,6 +183,8 @@ impl Hotkeys {
 			status,
 			#[cfg(target_os = "windows")]
 			mouse: None,
+			#[cfg(target_os = "windows")]
+			voice_active: false,
 			#[cfg(target_os = "linux")]
 			portal: None,
 			#[cfg(target_os = "linux")]
@@ -302,7 +306,7 @@ impl Hotkeys {
 		}
 		#[cfg(target_os = "windows")]
 		{
-			self.mouse = mouse::Poller::start(&next, self.native.clone());
+			self.mouse = mouse::Poller::start(&next, self.native.clone(), self.voice_active);
 		}
 		if failed {
 			self.status = INVALID;
@@ -311,6 +315,21 @@ impl Hotkeys {
 		} else {
 			self.status = READY;
 		}
+	}
+
+	/// Lets platform mouse-button polling park or slow down when not in a voice call.
+	pub fn set_voice_active(&mut self, active: bool) {
+		#[cfg(target_os = "windows")]
+		{
+			if self.voice_active != active {
+				self.voice_active = active;
+				if let Some(mouse) = &self.mouse {
+					mouse.set_voice_active(active);
+				}
+			}
+		}
+		#[cfg(not(target_os = "windows"))]
+		let _ = active;
 	}
 
 	fn unregister_all(&mut self) {
@@ -684,7 +703,7 @@ mod mouse {
 	use super::{KeyChord, NativeInput, TOGGLE_DEAFEN, TOGGLE_MUTE};
 	use model::keybinds::{ALT, CTRL, PRIMARY, SHIFT};
 	use std::sync::{
-		Arc,
+		Arc, Condvar, Mutex,
 		atomic::{AtomicBool, Ordering},
 	};
 	use std::time::Duration;
@@ -693,18 +712,25 @@ mod mouse {
 		VK_XBUTTON2,
 	};
 
-	/// Well under an ordinary click, which stays down for tens of milliseconds.
-	const PERIOD: Duration = Duration::from_millis(10);
+	/// Active-call poll period: well under an ordinary click.
+	const ACTIVE_PERIOD: Duration = Duration::from_millis(10);
+	/// Idle-call poll period when toggle mute/deafen uses a mouse button; cuts wakeups 5x.
+	const IDLE_TOGGLE_PERIOD: Duration = Duration::from_millis(50);
 
 	/// Runs only while a global voice action is bound to a mouse button.
 	pub(super) struct Poller {
 		stop: Arc<AtomicBool>,
+		voice_active: Arc<(Mutex<bool>, Condvar)>,
 		thread: Option<std::thread::JoinHandle<()>>,
 		toggles: u8,
 	}
 
 	impl Poller {
-		pub(super) fn start(bindings: &[KeyChord; 4], native: Arc<NativeInput>) -> Option<Self> {
+		pub(super) fn start(
+			bindings: &[KeyChord; 4],
+			native: Arc<NativeInput>,
+			active: bool,
+		) -> Option<Self> {
 			let watched: Vec<_> = bindings
 				.iter()
 				.enumerate()
@@ -722,11 +748,25 @@ mod mouse {
 			});
 			let stop = Arc::new(AtomicBool::new(false));
 			let stopped = stop.clone();
+			let voice_active = Arc::new((Mutex::new(active), Condvar::new()));
+			let gate = voice_active.clone();
 			let thread = std::thread::Builder::new()
 				.name("serein-mouse-keybinds".into())
 				.spawn(move || {
 					let mut held = vec![false; watched.len()];
 					while !stopped.load(Ordering::Relaxed) {
+						let in_call = {
+							let mut guard = gate.0.lock().unwrap_or_else(|e| e.into_inner());
+							if toggles == 0 {
+								while !*guard && !stopped.load(Ordering::Relaxed) {
+									guard = gate.1.wait(guard).unwrap_or_else(|e| e.into_inner());
+								}
+							}
+							*guard
+						};
+						if stopped.load(Ordering::Relaxed) {
+							break;
+						}
 						for ((index, button, modifiers), held) in watched.iter().zip(&mut held) {
 							let down = key_down(*button) && modifiers_match(*modifiers);
 							if down != *held {
@@ -734,15 +774,34 @@ mod mouse {
 								native.apply(*index, down);
 							}
 						}
-						std::thread::sleep(PERIOD);
+						let period = if in_call {
+							ACTIVE_PERIOD
+						} else {
+							IDLE_TOGGLE_PERIOD
+						};
+						let guard = gate.0.lock().unwrap_or_else(|e| e.into_inner());
+						let _ = gate.1.wait_timeout(guard, period);
 					}
 				})
 				.ok()?;
 			Some(Self {
 				stop,
+				voice_active,
 				thread: Some(thread),
 				toggles,
 			})
+		}
+
+		pub(super) fn set_voice_active(&self, active: bool) {
+			let mut guard = self
+				.voice_active
+				.0
+				.lock()
+				.unwrap_or_else(|e| e.into_inner());
+			if *guard != active {
+				*guard = active;
+				self.voice_active.1.notify_all();
+			}
 		}
 
 		/// Mute/deafen bits this poller owns, so focused input does not toggle them twice.
@@ -754,6 +813,14 @@ mod mouse {
 	impl Drop for Poller {
 		fn drop(&mut self) {
 			self.stop.store(true, Ordering::Relaxed);
+			{
+				let _guard = self
+					.voice_active
+					.0
+					.lock()
+					.unwrap_or_else(|e| e.into_inner());
+				self.voice_active.1.notify_all();
+			}
 			if let Some(thread) = self.thread.take() {
 				let _ = thread.join();
 			}

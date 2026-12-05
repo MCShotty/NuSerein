@@ -1343,7 +1343,8 @@ impl MessagingUi {
 				},
 			);
 		}
-		if elapsed.is_some() && ui.is_rect_visible(response.rect) {
+		if elapsed.is_some() && ui.is_rect_visible(response.rect) && ui.input(|input| input.focused)
+		{
 			ui.ctx()
 				.request_repaint_after(std::time::Duration::from_secs(1));
 		}
@@ -6568,7 +6569,7 @@ impl MessagingUi {
 					self.screen.launch(state);
 				}
 			});
-		if connected && ui.is_rect_visible(ui.max_rect()) {
+		if connected && ui.is_rect_visible(ui.max_rect()) && ui.input(|input| input.focused) {
 			ui.ctx()
 				.request_repaint_after(std::time::Duration::from_secs(1));
 		}
@@ -6867,8 +6868,8 @@ fn chrome_shade(ui: &egui::Ui, stage: egui::Rect, height: f32, top: bool, reveal
 fn ringing_pulse(ui: &egui::Ui, avatar: egui::Rect) {
 	const PERIOD: f32 = 1.6;
 	let period = f64::from(design::motion_duration(ui, PERIOD));
-	let phase = if period > 0.0 {
-		// The pulse only needs 30 fps while someone is being rung.
+	let phase = if period > 0.0 && ui.is_rect_visible(avatar) && ui.input(|input| input.focused) {
+		// The pulse only needs 30 fps while someone is being rung and the window is focused.
 		ui.ctx()
 			.request_repaint_after(std::time::Duration::from_millis(33));
 		(ui.input(|input| input.time) % period / period) as f32
