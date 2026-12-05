@@ -46,7 +46,7 @@ fn keep_author_identity(message: &mut Message, previous: &Message, updated: Memb
 #[derive(Default)]
 pub struct Timeline {
 	// None preserves only the position of a message deleted while it was loaded.
-	messages: BTreeMap<Id, Option<Message>>,
+	messages: BTreeMap<Id, Option<Box<Message>>>,
 	payload_count: usize,
 	bytes: usize,
 	changed: BTreeSet<Id>,
@@ -66,17 +66,17 @@ impl Timeline {
 		self.messages
 			.iter()
 			.filter(|(id, _)| !self.deleted.contains(id))
-			.filter_map(|(_, message)| message.as_ref())
+			.filter_map(|(_, message)| message.as_deref())
 	}
 	pub fn get(&self, id: Id) -> Option<&Message> {
 		self.get_display(id).filter(|_| !self.is_deleted(id))
 	}
 	/// Includes deleted payloads for display only; never service actions or persistence.
 	pub fn display_iter(&self) -> impl DoubleEndedIterator<Item = &Message> {
-		self.messages.values().filter_map(Option::as_ref)
+		self.messages.values().filter_map(Option::as_deref)
 	}
 	pub fn get_display(&self, id: Id) -> Option<&Message> {
-		self.messages.get(&id).and_then(Option::as_ref)
+		self.messages.get(&id).and_then(Option::as_deref)
 	}
 	pub fn apply_author_membership(&mut self, user: Id, roles: &[Id], nick: Option<&str>) -> bool {
 		self.apply_author_membership_inner(user, roles, nick, None)
@@ -353,14 +353,14 @@ impl Timeline {
 		self.bytes
 	}
 	fn row_bytes(&self) -> usize {
-		self.bytes - self.payload_count * size_of::<Message>()
-			+ self.row_count() * size_of::<Option<Message>>()
+		self.bytes + self.row_count() * size_of::<Option<Box<Message>>>()
 	}
 	/// Conservative retained allocation estimate, including reconciliation state and
 	/// B-tree node slack. This is a budget charge, not an allocator/RSS measurement.
 	pub fn retained_bytes(&self) -> usize {
-		size_of::<Self>() + self.bytes - self.payload_count * size_of::<Message>()
-			+ tree_bytes::<(Id, Option<Message>)>(self.messages.len())
+		size_of::<Self>()
+			+ self.bytes
+			+ tree_bytes::<(Id, Option<Box<Message>>)>(self.messages.len())
 			+ tree_bytes::<Id>(self.changed.len())
 			+ tree_bytes::<(Id, MemberChanges)>(self.member_changes.len())
 			+ tree_bytes::<Id>(self.provisional.len())
@@ -471,7 +471,7 @@ impl Timeline {
 				);
 		}
 		self.bytes += message.bytes();
-		match self.messages.insert(message.id, Some(message)) {
+		match self.messages.insert(message.id, Some(Box::new(message))) {
 			Some(Some(old)) => self.bytes -= old.bytes(),
 			_ => self.payload_count += 1,
 		}
@@ -661,7 +661,7 @@ impl Timeline {
 				self.patch_bytes -= patch_bytes(&old);
 			}
 			apply_patch(&mut message, &patch);
-			self.insert(message, true, false)?;
+			self.insert(*message, true, false)?;
 		} else if self.loading {
 			if self.patches.get(&patch.id).is_some_and(|previous| {
                 matches!((&previous.edited, &patch.edited), (Patch::Value(old), Patch::Value(new)) if new < old)

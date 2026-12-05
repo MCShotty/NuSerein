@@ -111,6 +111,7 @@ impl Previews {
 	}
 	fn clear_entries(&mut self) {
 		self.entries.clear();
+		self.entries.shrink_to_fit();
 		self.payload_bytes = 0;
 	}
 	fn pop_front(&mut self) -> Option<Entry> {

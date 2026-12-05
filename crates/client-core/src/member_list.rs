@@ -385,6 +385,14 @@ impl State {
 			ranges,
 		})
 	}
+	pub(super) fn prune_expired_parked_members(&mut self) {
+		if self.parked_members.as_ref().is_some_and(|parked| {
+			parked.generation != self.generation
+				|| parked.parked.elapsed() >= std::time::Duration::from_secs(5 * 60)
+		}) {
+			self.parked_members = None;
+		}
+	}
 	pub(super) fn invalidate_members(&mut self) {
 		self.parked_members = None;
 		self.member_search = Default::default();
@@ -394,10 +402,13 @@ impl State {
 		if let Some(list) = &mut self.members {
 			list.request = self.member_request;
 			list.slots.clear();
+			list.slots.shrink_to_fit();
 			list.start = 0;
 			list.groups.clear();
+			list.groups.shrink_to_fit();
 			list.server_member_count = None;
 			list.ranges.clear();
+			list.ranges.shrink_to_fit();
 			list.freshness = Freshness::Unavailable;
 		}
 	}

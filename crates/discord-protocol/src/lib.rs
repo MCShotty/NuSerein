@@ -104,6 +104,16 @@ pub fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, DecodeE
 pub fn decode_gateway<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, DecodeError> {
 	decode_limited(bytes, MAX_GATEWAY_WIRE)
 }
+/// Zero-copy Gateway packet decoding that borrows `t` and raw `d` directly from the input slice,
+/// avoiding duplicating multi-megabyte `READY` payloads in memory.
+pub fn decode_gateway_borrowed<'a, T: serde::Deserialize<'a>>(
+	bytes: &'a [u8],
+) -> Result<T, DecodeError> {
+	if bytes.len() > MAX_GATEWAY_WIRE {
+		return Err(DecodeError);
+	}
+	serde_json::from_slice(bytes).map_err(|_| DecodeError)
+}
 fn decode_limited<T: serde::de::DeserializeOwned>(
 	bytes: &[u8],
 	limit: usize,
@@ -1243,6 +1253,17 @@ pub struct GatewayPacket {
 	#[serde(default)]
 	pub t: Option<String>,
 	pub d: Box<RawValue>,
+}
+/// Zero-copy counterpart of [`GatewayPacket`] borrowing `t` and raw `d` from the WebSocket frame.
+#[derive(Deserialize)]
+pub struct BorrowedGatewayPacket<'a> {
+	pub op: u8,
+	#[serde(default)]
+	pub s: Option<u64>,
+	#[serde(default, borrow)]
+	pub t: Option<std::borrow::Cow<'a, str>>,
+	#[serde(borrow)]
+	pub d: &'a RawValue,
 }
 #[derive(Deserialize)]
 pub struct Hello {

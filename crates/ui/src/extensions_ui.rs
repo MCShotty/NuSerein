@@ -730,7 +730,20 @@ impl ExtensionUi {
 			&& !self.previews.contains_key(id)
 			&& self.reserve_preview(id)
 		{
-			self.receive_preview(id.clone(), Some((**cover).clone()));
+			let texture = ui.ctx().load_texture(
+				format!("extension-preview-{id}"),
+				egui::ImageData::Color(cover.clone()),
+				egui::TextureOptions::LINEAR,
+			);
+			self.previews.insert(
+				id.clone(),
+				PreviewImage {
+					image: None,
+					texture: Some(texture),
+					loading: false,
+					used: self.preview_clock,
+				},
+			);
 		}
 		if entry.cover_image.is_none()
 			&& entry.preview.is_some()

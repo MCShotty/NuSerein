@@ -256,6 +256,10 @@ impl Labels {
 			self.member_bytes -= old.bytes();
 			self.retire(guild, old.user.id);
 		}
+		let floor = self.members.len().max(32);
+		if self.members.capacity() > floor * 4 {
+			self.members.shrink_to(floor * 2);
+		}
 	}
 	pub(crate) fn get(&self, guild: Id, user: Id) -> Option<&MemberIdentity> {
 		self.entries
@@ -296,6 +300,10 @@ impl Labels {
 	}
 	fn trim_overlay(&mut self) {
 		if self.entries.len() <= LIMIT && self.overlay_bytes() <= MAX_BYTES {
+			let floor = self.entries.len().max(32);
+			if self.entries.capacity() > floor * 4 {
+				self.entries.shrink_to(floor * 2);
+			}
 			return;
 		}
 		let mut hints = self
@@ -328,6 +336,10 @@ impl Labels {
 			if revision != 0 {
 				self.retire(old.guild, old.user);
 			}
+		}
+		let floor = self.entries.len().max(32);
+		if self.entries.capacity() > floor * 4 {
+			self.entries.shrink_to(floor * 2);
 		}
 	}
 	fn insert(&mut self, mut update: MemberIdentity, display_changed: bool) {
@@ -2254,5 +2266,33 @@ mod cache_search_tests {
 		assert!(state.member_labels.entries.len() <= LIMIT);
 		assert!(state.member_labels.overlay_bytes() <= MAX_BYTES);
 		assert!(!state.member_search[0].finished);
+	}
+
+	#[test]
+	fn labels_shrink_ring_capacity_after_eviction() {
+		let mut labels = Labels::default();
+		for idx in 1..=200_u64 {
+			labels.entries.push_back((
+				idx,
+				model::MemberIdentity {
+					guild: Id(1),
+					user: Id(idx),
+					profile: None,
+					global_name: model::GlobalNameUpdate::Unchanged,
+					nick: Patch::Absent,
+					roles: Patch::Absent,
+					avatar: Patch::Absent,
+					departed: false,
+				},
+			));
+		}
+		assert!(labels.entries.capacity() >= 200);
+		labels.entries.truncate(4);
+		labels.trim_overlay();
+		assert!(
+			labels.entries.capacity() < 128,
+			"unused VecDeque capacity should shrink after eviction (got {})",
+			labels.entries.capacity()
+		);
 	}
 }

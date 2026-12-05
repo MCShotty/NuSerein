@@ -5,6 +5,16 @@ use std::sync::Arc;
 
 mod gpu;
 
+/// Register the renderer's GPU handles at startup without compiling shaders until needed.
+pub fn register_gpu(device: wgpu::Device, queue: wgpu::Queue, wake: Arc<dyn Fn() + Send + Sync>) {
+	gpu::register(device, queue, wake);
+}
+
+/// Start the deferred GPU verification probe once Voice & Video settings or a camera is used.
+pub fn probe_gpu() {
+	gpu::probe();
+}
+
 /// Initialize and verify the filter against the renderer's actual GPU without
 /// opening a camera. The callback requests a UI refresh when the result changes.
 pub fn initialize_gpu(device: wgpu::Device, queue: wgpu::Queue, wake: Arc<dyn Fn() + Send + Sync>) {

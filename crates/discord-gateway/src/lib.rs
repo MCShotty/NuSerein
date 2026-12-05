@@ -2142,8 +2142,8 @@ async fn run_observed_inner(
 			attempt = next_attempt(attempt, None);
 			continue;
 		};
-		let packet: GatewayPacket =
-			decode_gateway(text.as_bytes()).map_err(|_| Failure::Protocol)?;
+		let packet: BorrowedGatewayPacket<'_> =
+			decode_gateway_borrowed(text.as_bytes()).map_err(|_| Failure::Protocol)?;
 		if packet.op != 10 {
 			return Err(Failure::Protocol);
 		}
@@ -2653,7 +2653,7 @@ async fn run_observed_inner(
 					};
 					match frame {
 						Some(Ok(Frame::Text(text))) => {
-							let packet: GatewayPacket = decode_gateway(text.as_bytes()).map_err(|_| diagnosed(emit, Failure::Protocol, diagnose_packet(text.as_bytes())))?;
+							let packet: BorrowedGatewayPacket<'_> = decode_gateway_borrowed(text.as_bytes()).map_err(|_| diagnosed(emit, Failure::Protocol, diagnose_packet(text.as_bytes())))?;
 							// Every dispatch shares one monotonic replay cursor. READY starts a new session.
 							if packet.op == 0 && packet.t.as_deref()!=Some("READY")
 								&& packet.s.zip(state.sequence).is_some_and(|(next,last)|next<=last) {continue;}

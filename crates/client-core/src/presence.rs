@@ -335,6 +335,7 @@ impl State {
 			self.direct_presence_epoch = self.direct_presence_epoch.wrapping_add(1);
 		}
 		self.direct_presences.clear();
+		self.direct_presences.shrink_to_fit();
 		self.direct_presence_bytes = None;
 	}
 	pub(crate) fn apply_member_presence(

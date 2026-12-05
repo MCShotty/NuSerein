@@ -24,24 +24,32 @@ impl Decoder {
 			}
 			return Ok(Some(frame));
 		};
-		if bytes.len() > MAX_GATEWAY_WIRE.saturating_sub(self.pending.len()) {
+		let unfragmented = self.pending.is_empty() && bytes.ends_with(&[0, 0, 255, 255]);
+		if !unfragmented {
+			if bytes.len() > MAX_GATEWAY_WIRE.saturating_sub(self.pending.len()) {
+				return Err(Failure::CapacityAt(
+					"Compressed Gateway payload exceeds 64 MiB; connection stopped",
+				));
+			}
+			self.pending.extend_from_slice(&bytes);
+			if !self.pending.ends_with(&[0, 0, 255, 255]) {
+				return Ok(None);
+			}
+		} else if bytes.len() > MAX_GATEWAY_WIRE {
 			return Err(Failure::CapacityAt(
 				"Compressed Gateway payload exceeds 64 MiB; connection stopped",
 			));
 		}
-		self.pending.extend_from_slice(&bytes);
-		if !self.pending.ends_with(&[0, 0, 255, 255]) {
-			return Ok(None);
-		}
-		let mut output = Vec::new();
+		let input: &[u8] = if unfragmented { &bytes } else { &self.pending };
+		let mut output = Vec::with_capacity(input.len().saturating_mul(3).min(MAX_GATEWAY_WIRE));
+		let mut chunk = [0_u8; 16 * 1024];
 		let mut consumed = 0;
 		loop {
-			let mut chunk = [0; 16 * 1024];
 			let before_in = self.inflater.total_in();
 			let before_out = self.inflater.total_out();
 			let status = self
 				.inflater
-				.decompress(&self.pending[consumed..], &mut chunk, FlushDecompress::Sync)
+				.decompress(&input[consumed..], &mut chunk, FlushDecompress::Sync)
 				.map_err(|_| Failure::Protocol)?;
 			let read = (self.inflater.total_in() - before_in) as usize;
 			let written = (self.inflater.total_out() - before_out) as usize;
@@ -55,18 +63,20 @@ impl Decoder {
 			}
 			output.extend_from_slice(&chunk[..written]);
 			consumed += read;
-			if consumed == self.pending.len() && written < chunk.len() {
+			if consumed == input.len() && written < chunk.len() {
 				break;
 			}
 			if read == 0 && written == 0 {
 				return Err(Failure::Protocol);
 			}
 		}
-		self.pending.clear();
-		// Keep ordinary packet reuse without retaining a large READY allocation for
-		// the connection's lifetime. The streaming inflater dictionary stays intact.
-		if self.pending.capacity() > RETAINED_PENDING_BYTES {
-			self.pending = Vec::new();
+		if !unfragmented {
+			self.pending.clear();
+			// Keep ordinary packet reuse without retaining a large READY allocation for
+			// the connection's lifetime. The streaming inflater dictionary stays intact.
+			if self.pending.capacity() > RETAINED_PENDING_BYTES {
+				self.pending = Vec::new();
+			}
 		}
 		let text = String::from_utf8(output).map_err(|_| Failure::Protocol)?;
 		Ok(Some(Frame::Text(text.into())))
@@ -78,6 +88,22 @@ mod tests {
 	use super::*;
 	use std::io::Write;
 
+	#[test]
+	fn unfragmented_frame_inflates_without_allocating_pending_buffer() {
+		let payload = r#"{"op":0,"s":1,"t":"READY","d":{"v":9}}"#;
+		let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+		encoder.write_all(payload.as_bytes()).unwrap();
+		encoder.flush().unwrap();
+		let compressed = encoder.get_ref().clone();
+		assert!(compressed.ends_with(&[0, 0, 255, 255]));
+		let mut decoder = Decoder::default();
+		let frame = decoder
+			.frame(Frame::Binary(compressed.into()))
+			.unwrap()
+			.unwrap();
+		assert_eq!(frame, Frame::Text(payload.into()));
+		assert_eq!(decoder.pending.capacity(), 0);
+	}
 	#[test]
 	fn large_fragmented_payload_releases_capacity_but_keeps_stream_dictionary() {
 		let mut seed = 1_u64;
