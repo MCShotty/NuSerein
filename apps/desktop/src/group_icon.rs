@@ -34,9 +34,38 @@ impl GroupIcon {
 		title: &'static str,
 		output_edge: u32,
 	) -> Result<(), &'static str> {
-		self.start_image(scope, runtime, context, parent, title, output_edge, true)
+		self.start_image_options(
+			scope,
+			runtime,
+			context,
+			parent,
+			title,
+			output_edge,
+			true,
+			false,
+		)
 	}
-	pub fn start_banner(
+	pub fn start_animated(
+		&mut self,
+		scope: Scope,
+		runtime: &tokio::runtime::Handle,
+		context: &egui::Context,
+		parent: Arc<winit::window::Window>,
+		title: &'static str,
+		output_edge: u32,
+	) -> Result<(), &'static str> {
+		self.start_image_options(
+			scope,
+			runtime,
+			context,
+			parent,
+			title,
+			output_edge,
+			true,
+			true,
+		)
+	}
+	pub fn start_animated_banner(
 		&mut self,
 		scope: Scope,
 		runtime: &tokio::runtime::Handle,
@@ -44,7 +73,7 @@ impl GroupIcon {
 		parent: Arc<winit::window::Window>,
 		title: &'static str,
 	) -> Result<(), &'static str> {
-		self.start_image(scope, runtime, context, parent, title, 512, false)
+		self.start_image_options(scope, runtime, context, parent, title, 512, false, true)
 	}
 	#[allow(clippy::too_many_arguments)]
 	pub fn start_image(
@@ -56,6 +85,29 @@ impl GroupIcon {
 		title: &'static str,
 		output_edge: u32,
 		square: bool,
+	) -> Result<(), &'static str> {
+		self.start_image_options(
+			scope,
+			runtime,
+			context,
+			parent,
+			title,
+			output_edge,
+			square,
+			false,
+		)
+	}
+	#[allow(clippy::too_many_arguments)]
+	fn start_image_options(
+		&mut self,
+		scope: Scope,
+		runtime: &tokio::runtime::Handle,
+		context: &egui::Context,
+		parent: Arc<winit::window::Window>,
+		title: &'static str,
+		output_edge: u32,
+		square: bool,
+		allow_gif: bool,
 	) -> Result<(), &'static str> {
 		if self.choosing.is_some() {
 			return Err("Close the previous image picker first");
@@ -73,7 +125,7 @@ impl GroupIcon {
 						if decode_flag.load(Ordering::Acquire) {
 							Ok(None)
 						} else {
-							read(&path, output_edge, square).map(Some)
+							read(&path, output_edge, square, allow_gif, &decode_flag).map(Some)
 						}
 					})
 					.await
@@ -138,6 +190,8 @@ fn read(
 	path: &Path,
 	output_edge: u32,
 	square: bool,
+	allow_gif: bool,
+	cancelled: &AtomicBool,
 ) -> Result<(String, egui::ColorImage), &'static str> {
 	let metadata =
 		std::fs::symlink_metadata(path).map_err(|_| "Could not open the chosen image")?;
@@ -152,7 +206,7 @@ fn read(
 	file.take(MAX_INPUT as u64 + 1)
 		.read_to_end(&mut bytes)
 		.map_err(|_| "Could not read the chosen image")?;
-	decode_image(&bytes, output_edge, square)
+	decode_image_with_gif(&bytes, output_edge, square, allow_gif, cancelled)
 }
 
 #[cfg(test)]
@@ -169,6 +223,80 @@ pub(crate) fn decode_image(
 	let uri = discord_protocol::group_actions::image_data_uri(&png, output_edge.clamp(1, 512))
 		.ok_or("Prepared icon exceeds 256 KB; choose a simpler image")?;
 	Ok((uri, preview))
+}
+
+fn decode_image_with_gif(
+	bytes: &[u8],
+	output_edge: u32,
+	square: bool,
+	allow_gif: bool,
+	cancelled: &AtomicBool,
+) -> Result<(String, egui::ColorImage), &'static str> {
+	if allow_gif && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+		use image::{AnimationDecoder, ImageDecoder};
+		let mut decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes))
+			.map_err(|_| "Invalid GIF image")?;
+		let mut limits = image::Limits::default();
+		limits.max_image_width = Some(4096);
+		limits.max_image_height = Some(4096);
+		limits.max_alloc = Some(64 * 1024 * 1024);
+		decoder
+			.set_limits(limits)
+			.map_err(|_| "GIF image is too large; use at most 4096 × 4096 pixels")?;
+		let mut first_frame = None;
+		let mut frames = 0usize;
+		let mut total = 0usize;
+		for frame in decoder.into_frames() {
+			if cancelled.load(Ordering::Acquire) {
+				return Err("Image preparation interrupted; choose it again");
+			}
+			if frames >= 200 {
+				return Err("Choose a GIF with at most 200 frames");
+			}
+			let buffer = frame.map_err(|_| "Invalid GIF animation")?.into_buffer();
+			total = total.saturating_add(buffer.as_raw().len());
+			if total > 64 * 1024 * 1024 {
+				return Err("Choose a smaller GIF animation");
+			}
+			if first_frame.is_none() {
+				first_frame = Some(buffer);
+			}
+			frames += 1;
+		}
+		if frames >= 2 {
+			if bytes.len() > discord_protocol::group_actions::MAX_ANIMATED_IMAGE_BYTES {
+				return Err("Animated GIF must be at most 2 MB");
+			}
+			let uri =
+				discord_protocol::group_actions::gif_data_uri(bytes).ok_or("Invalid GIF image")?;
+			let first = first_frame.ok_or("GIF has no frames")?;
+			let preview = preview_from_rgba(&first, output_edge, square);
+			return Ok((uri, preview));
+		}
+	}
+	decode_image(bytes, output_edge, square)
+}
+
+fn preview_from_rgba(image: &image::RgbaImage, output_edge: u32, square: bool) -> egui::ColorImage {
+	let edge = image.width().min(image.height());
+	let crop = if square {
+		image.view(
+			(image.width() - edge) / 2,
+			(image.height() - edge) / 2,
+			edge,
+			edge,
+		)
+	} else {
+		image.view(0, 0, image.width(), image.height())
+	};
+	let longest = u64::from(crop.width().max(crop.height()));
+	let target = longest.min(u64::from(output_edge.clamp(1, 512)));
+	let scaled = |side: u32| ((u64::from(side) * target + longest / 2) / longest).max(1) as u32;
+	let pixels = image::imageops::thumbnail(&*crop, scaled(crop.width()), scaled(crop.height()));
+	egui::ColorImage::from_rgba_unmultiplied(
+		[pixels.width() as usize, pixels.height() as usize],
+		pixels.as_raw(),
+	)
 }
 
 pub(crate) fn decode_png(
@@ -323,5 +451,54 @@ mod tests {
 		let (received_scope, result) = picker.poll(&state).unwrap();
 		assert_eq!(received_scope, scope);
 		assert!(result.unwrap().is_none());
+	}
+	#[test]
+	fn animated_gif_preservation_and_bounds_for_profiles_and_servers() {
+		let make_gif = |frame_count: usize| {
+			let mut encoded = Vec::new();
+			{
+				let mut encoder = image::codecs::gif::GifEncoder::new(&mut encoded);
+				for index in 0..frame_count {
+					let color = if index % 2 == 0 {
+						image::Rgba([255, 0, 0, 255])
+					} else {
+						image::Rgba([0, 0, 255, 255])
+					};
+					let buffer = image::RgbaImage::from_pixel(64, 32, color);
+					encoder
+						.encode_frame(image::Frame::from_parts(
+							buffer,
+							0,
+							0,
+							image::Delay::from_numer_denom_ms(50, 1),
+						))
+						.unwrap();
+				}
+			}
+			encoded
+		};
+		let cancelled = AtomicBool::new(false);
+		let animated = make_gif(2);
+		// Multi-frame GIF is preserved as data:image/gif when allowed.
+		let (uri, preview) = decode_image_with_gif(&animated, 256, true, true, &cancelled).unwrap();
+		assert!(uri.starts_with("data:image/gif;base64,"));
+		assert!(model::valid_avatar_uri(&uri));
+		assert!(discord_protocol::group_actions::valid_server_icon_data_uri(
+			&uri
+		));
+		assert_eq!(preview.size, [32, 32]);
+		// Banner preview preserves non-square aspect ratio while keeping GIF URI.
+		let (banner_uri, banner_preview) =
+			decode_image_with_gif(&animated, 512, false, true, &cancelled).unwrap();
+		assert!(banner_uri.starts_with("data:image/gif;base64,"));
+		assert_eq!(banner_preview.size, [64, 32]);
+		// Static-only pickers (group icons, role icons) flatten GIFs to PNG.
+		let (static_uri, _) =
+			decode_image_with_gif(&animated, 256, true, false, &cancelled).unwrap();
+		assert!(static_uri.starts_with("data:image/png;base64,"));
+		// Single-frame GIF encodes as compact PNG even when GIFs are allowed.
+		let single = make_gif(1);
+		let (single_uri, _) = decode_image_with_gif(&single, 256, true, true, &cancelled).unwrap();
+		assert!(single_uri.starts_with("data:image/png;base64,"));
 	}
 }

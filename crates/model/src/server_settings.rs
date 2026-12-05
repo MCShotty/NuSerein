@@ -2,7 +2,11 @@
 use crate::{Id, Patch};
 
 pub const MAX_SETTINGS_BYTES: usize = 32 * 1024;
-pub const MAX_ICON_DATA_URI: usize = 22 + 4 * (256_usize * 1024).div_ceil(3);
+pub const MAX_PNG_DATA_URI: usize = 22 + 4 * (256_usize * 1024).div_ceil(3);
+/// Animated GIF server icons and profile images are bounded to 2 MiB raw GIF bytes.
+pub const MAX_GIF_IMAGE_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_GIF_DATA_URI: usize = 22 + 4 * MAX_GIF_IMAGE_BYTES.div_ceil(3);
+pub const MAX_ICON_DATA_URI: usize = MAX_GIF_DATA_URI;
 pub const SYSTEM_MESSAGE_MASK: u64 = 0b1111;
 pub const ACTIVITY_ENABLED: &str = "ACTIVITY_FEED_ENABLED_BY_USER";
 pub const ACTIVITY_DISABLED: &str = "ACTIVITY_FEED_DISABLED_BY_USER";
@@ -199,15 +203,7 @@ impl Edit {
 			&& !matches!(self.afk_channel_id, Patch::Value(Id(0)))
 			&& match &self.icon {
 				Patch::Value(uri) => {
-					uri.capacity() <= MAX_ICON_DATA_URI
-						&& uri
-							.strip_prefix("data:image/png;base64,")
-							.is_some_and(|data| {
-								!data.is_empty()
-									&& data
-										.bytes()
-										.all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
-							})
+					uri.capacity() <= MAX_ICON_DATA_URI && crate::valid_avatar_uri(uri)
 				}
 				_ => true,
 			}

@@ -1086,7 +1086,7 @@ impl Desktop {
 					Err("Sign in before changing your profile picture")
 				} else {
 					if self.messaging.profile_picture_is_banner() {
-						self.profile_avatar.start_banner(
+						self.profile_avatar.start_animated_banner(
 							scope,
 							self.runtime.handle(),
 							&ctx,
@@ -1094,7 +1094,7 @@ impl Desktop {
 							"Choose profile banner",
 						)
 					} else {
-						self.profile_avatar.start(
+						self.profile_avatar.start_animated(
 							scope,
 							self.runtime.handle(),
 							&ctx,
@@ -1115,7 +1115,7 @@ impl Desktop {
 				{
 					Err("This server is no longer available")
 				} else if banner {
-					self.server_profile_image.start_banner(
+					self.server_profile_image.start_animated_banner(
 						scope,
 						self.runtime.handle(),
 						&ctx,
@@ -1123,7 +1123,7 @@ impl Desktop {
 						"Choose server profile banner",
 					)
 				} else {
-					self.server_profile_image.start(
+					self.server_profile_image.start_animated(
 						scope,
 						self.runtime.handle(),
 						&ctx,
@@ -1247,7 +1247,7 @@ impl Desktop {
 					if scope.0 != self.state.generation || !self.state.can_manage_guild(scope.1) {
 						Err("You can no longer manage this server")
 					} else {
-						self.server_icon.start(
+						self.server_icon.start_animated(
 							scope,
 							self.runtime.handle(),
 							&ctx,
