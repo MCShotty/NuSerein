@@ -340,7 +340,7 @@ fn animated_emoji_key(id: model::Id, play: bool) -> Option<String> {
 }
 
 fn is_animated_profile_or_avatar_key(key: &str) -> bool {
-	// Decorations and nameplates animate while hovered, like the avatar beside them.
+	// Decorations, nameplates, and server icons/banners animate on hover or in open previews.
 	if let Some(asset) = key.strip_prefix("decoration-") {
 		return asset.starts_with("a_");
 	}
@@ -351,6 +351,16 @@ fn is_animated_profile_or_avatar_key(key: &str) -> bool {
 		return value
 			.split_once('-')
 			.is_some_and(|(_, hash)| hash.starts_with("a_"));
+	}
+	if let Some(value) = key.strip_prefix("guild-banner-") {
+		return value
+			.split_once('-')
+			.is_some_and(|(_, hash)| hash.starts_with("a_"));
+	}
+	if let Some(value) = key.strip_prefix("guild-") {
+		return value
+			.split_once('-')
+			.is_some_and(|(id, hash)| id.parse::<model::Id>().is_ok() && hash.starts_with("a_"));
 	}
 	if let Some(value) = key.strip_prefix("member-banner-") {
 		let mut parts = value.split('-');
@@ -1184,6 +1194,7 @@ impl Avatars {
 				&& !self.animations.contains_key(&key)
 				&& !self.no_animations.contains(&key)
 				&& !self.released.contains(&key)
+				&& !demo
 			{
 				self.request(key.clone());
 			}
@@ -3431,5 +3442,98 @@ mod tests {
 		);
 		avatars.request("x".repeat(2055));
 		assert!(avatars.attempts.keys().all(|key| key.len() <= 2054));
+	}
+
+	#[test]
+	fn animated_guild_icon_and_banner_play_on_hover_and_obey_settings() {
+		let ctx = egui::Context::default();
+		let mut avatars = Avatars::default();
+		avatars.set_animation(true);
+		let icon_hash = "a_0123456789abcdef0123456789abcdef";
+		let banner_hash = "a_fedcba9876543210fedcba9876543210";
+		let guild = model::Guild {
+			default_message_notifications: None,
+			stickers: None,
+			emojis: None,
+			id: model::Id(42),
+			name: "Animated Guild".into(),
+			icon: Some(icon_hash.into()),
+		};
+		let icon_key = guild.icon_key().unwrap();
+		let banner_key = format!("guild-banner-42-{banner_hash}");
+		assert!(is_animated_profile_or_avatar_key(&icon_key));
+		assert!(is_animated_profile_or_avatar_key(&banner_key));
+		assert!(!is_animated_profile_or_avatar_key(
+			"guild-42-0123456789abcdef0123456789abcdef"
+		));
+		assert!(!is_animated_profile_or_avatar_key(
+			"guild-banner-42-fedcba9876543210fedcba9876543210"
+		));
+
+		let deliver = |avatars: &mut Avatars, key: &str| {
+			avatars.accept(
+				&ctx,
+				key.to_owned(),
+				Some(ColorImage::filled([32, 32], egui::Color32::RED)),
+			);
+			avatars.accept_animation(
+				key.to_owned(),
+				vec![
+					(
+						Duration::from_millis(50),
+						std::sync::Arc::new(ColorImage::filled([32, 32], egui::Color32::RED)),
+					),
+					(
+						Duration::from_millis(50),
+						std::sync::Arc::new(ColorImage::filled([32, 32], egui::Color32::BLUE)),
+					),
+				],
+			);
+		};
+
+		// Unhovered first paint requests both still/animation, then drops frames to released.
+		let banner_rect =
+			egui::Rect::from_min_size(egui::pos2(0.0, 60.0), egui::vec2(200.0, 100.0));
+		let mut output = ctx.run_ui(Default::default(), |ui| {
+			avatars.show_guild_rail(ui, &guild, false, false);
+			avatars.paint_guild_banner(ui, guild.id, banner_hash, banner_rect, 8, false);
+		});
+		output.textures_delta.clear();
+		let requested = avatars.take_requests();
+		assert!(requested.contains(&icon_key));
+		assert!(requested.contains(&banner_key));
+		deliver(&mut avatars, &icon_key);
+		deliver(&mut avatars, &banner_key);
+		assert!(avatars.released.contains(&icon_key));
+		assert!(avatars.released.contains(&banner_key));
+		assert!(!avatars.animations.contains_key(&icon_key));
+		assert!(!avatars.animations.contains_key(&banner_key));
+
+		// With avatar animation enabled (e.g. Server Settings preview or hover), both reload and play.
+		let mut input = egui::RawInput {
+			focused: true,
+			..Default::default()
+		};
+		input
+			.events
+			.push(egui::Event::PointerMoved(banner_rect.center()));
+		let mut output = ctx.run_ui(input.clone(), |ui| {
+			avatars.with_avatar_animation(true, |avatars| {
+				avatars.show_guild_sized(ui, &guild, true, false, 72.0);
+			});
+			avatars.paint_guild_banner(ui, guild.id, banner_hash, banner_rect, 8, false);
+		});
+		output.textures_delta.clear();
+		let reload = avatars.take_requests();
+		assert!(reload.contains(&icon_key));
+		assert!(reload.contains(&banner_key));
+		deliver(&mut avatars, &icon_key);
+		deliver(&mut avatars, &banner_key);
+		assert!(avatars.animations.contains_key(&icon_key));
+		assert!(avatars.animations.contains_key(&banner_key));
+
+		// Disabling GIF animation clears active guild animations.
+		avatars.set_animation(false);
+		assert!(avatars.animations.is_empty());
 	}
 }
