@@ -2202,9 +2202,11 @@ impl MediaView {
 				egui::Color32::WHITE,
 			);
 		}
-		// Also revisit presentation capabilities while paused, without polling
-		// capture devices or changing the user's playback state.
-		ui.ctx()
-			.request_repaint_after(std::time::Duration::from_secs(1));
+		// Revisit presentation capabilities while focused and visible; monitor moves already
+		// trigger platform redraws, so unfocused or occluded windows stay idle.
+		if ui.is_rect_visible(rect) && ui.input(|input| input.focused) {
+			ui.ctx()
+				.request_repaint_after(std::time::Duration::from_secs(1));
+		}
 	}
 }

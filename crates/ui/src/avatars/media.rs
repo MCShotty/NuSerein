@@ -315,6 +315,7 @@ struct Held {
 	painted: Instant,
 	used: u64,
 	painted_pass: u64,
+	frame_pass: u64,
 }
 
 impl Held {
@@ -466,6 +467,8 @@ pub(crate) struct MediaLibrary {
 	canonical: HashMap<Box<str>, Option<Source>>,
 	clock: u64,
 	swept_pass: u64,
+	frame_pass: u64,
+	last_frame_pass: u64,
 	viewer_painted: bool,
 }
 
@@ -545,10 +548,12 @@ impl MediaLibrary {
 		pass: u64,
 	) -> Option<TextureHandle> {
 		self.clock += 1;
+		let frame_pass = self.frame_pass.max(1);
 		let held = self.slots.get_mut(source)?.held.get_mut(index)?;
 		held.used = self.clock;
 		held.painted = Instant::now();
 		held.painted_pass = pass;
+		held.frame_pass = frame_pass;
 		// Borrowing viewer pixels for a thumbnail must not move them out of the viewer budget.
 		Some(match &mut held.pixels {
 			Pixels::Still(still) => still.clone(),
@@ -649,6 +654,7 @@ impl MediaLibrary {
 					painted: Instant::now(),
 					used,
 					painted_pass: self.swept_pass,
+					frame_pass: 0,
 				};
 				let pool = held.pool();
 				slot.held.push(held);
@@ -770,6 +776,9 @@ impl MediaLibrary {
 
 	/// Once per frame after painting: a closed viewer releases its full-size pixels at once.
 	pub(super) fn end_frame(&mut self) {
+		let pass = self.frame_pass.max(1);
+		self.last_frame_pass = pass;
+		self.frame_pass = pass.wrapping_add(1).max(1);
 		if !std::mem::take(&mut self.viewer_painted) {
 			for slot in self.slots.values_mut() {
 				slot.held.retain(|held| held.lane == Lane::Inline);
@@ -799,6 +808,7 @@ impl MediaLibrary {
 			});
 		}
 	}
+	#[cfg(test)]
 	pub(super) fn next_release(&self) -> Option<Instant> {
 		self.slots
 			.values()
@@ -809,6 +819,32 @@ impl MediaLibrary {
 					(animation.played + super::IDLE_FRAMES).min(held.painted + IDLE_TEXTURES)
 				}
 				Pixels::Still(_) => held.painted + IDLE_TEXTURES,
+			})
+			.min()
+	}
+
+	/// Next idle wakeup that can actually reclaim memory: active animations (which release
+	/// decoded frames after `IDLE_FRAMES` when unfocused) and off-screen/stale stills not
+	/// painted on the latest pass. Visible static stills do not schedule 60 s no-op wakeups.
+	pub(super) fn next_idle_wakeup(&self) -> Option<Instant> {
+		let last = self.last_frame_pass;
+		self.slots
+			.values()
+			.flat_map(|slot| &slot.held)
+			.filter(|held| held.lane == Lane::Inline)
+			.filter_map(|held| {
+				let stale = last == 0 || held.frame_pass != last;
+				match &held.pixels {
+					Pixels::Playing { animation, .. } => {
+						let anim = animation.played + super::IDLE_FRAMES;
+						Some(if stale {
+							anim.min(held.painted + IDLE_TEXTURES)
+						} else {
+							anim
+						})
+					}
+					Pixels::Still(_) => stale.then(|| held.painted + IDLE_TEXTURES),
+				}
 			})
 			.min()
 	}

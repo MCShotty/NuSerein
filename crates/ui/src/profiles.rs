@@ -408,6 +408,7 @@ pub(crate) fn activity_card(
 						.ends_at
 						.map_or(activity.started_at.is_some(), |end| end > now)
 						&& ui.is_rect_visible(ui.min_rect())
+						&& ui.input(|input| input.focused)
 					{
 						ui.ctx()
 							.request_repaint_after(std::time::Duration::from_secs(1));
