@@ -23,7 +23,7 @@ fn artwork_bytes(mut size: [usize; 2], mipmaps: bool) -> usize {
 	bytes
 }
 const ANIMATIONS: usize = 128;
-const ANIMATION_BYTES: usize = 48 * 1024 * 1024;
+const ANIMATION_BYTES: usize = 96 * 1024 * 1024;
 const ANIMATION_INTERVAL: Duration = Duration::from_millis(16);
 /// Decoded frames unplayed for this long are released; the still stays, and the frames are decoded
 /// again from the disk cache once the artwork would play. Off-screen GIFs and hover-only avatars
@@ -357,7 +357,7 @@ fn animated_emoji_key(id: model::Id, play: bool) -> Option<String> {
 }
 
 fn is_animated_profile_or_avatar_key(key: &str) -> bool {
-	// Decorations and nameplates animate while hovered, like the avatar beside them.
+	// Decorations, nameplates, and server icons/banners animate on hover or in open previews.
 	if let Some(asset) = key.strip_prefix("decoration-") {
 		return asset.starts_with("a_");
 	}
@@ -368,6 +368,16 @@ fn is_animated_profile_or_avatar_key(key: &str) -> bool {
 		return value
 			.split_once('-')
 			.is_some_and(|(_, hash)| hash.starts_with("a_"));
+	}
+	if let Some(value) = key.strip_prefix("guild-banner-") {
+		return value
+			.split_once('-')
+			.is_some_and(|(_, hash)| hash.starts_with("a_"));
+	}
+	if let Some(value) = key.strip_prefix("guild-") {
+		return value
+			.split_once('-')
+			.is_some_and(|(id, hash)| id.parse::<model::Id>().is_ok() && hash.starts_with("a_"));
 	}
 	if let Some(value) = key.strip_prefix("member-banner-") {
 		let mut parts = value.split('-');
@@ -458,7 +468,10 @@ impl Avatars {
 		self.no_animations.remove(&key);
 		// The worker decodes an animated avatar's frames with its still. Hover-only artwork keeps
 		// them only when it is about to play; otherwise they would sit unused in the pool.
-		if is_animated_profile_or_avatar_key(&key) && !self.wanted.remove(&key) {
+		if is_animated_profile_or_avatar_key(&key)
+			&& !self.wanted.remove(&key)
+			&& !self.animations.contains_key(&key)
+		{
 			self.release(key);
 			return;
 		}
@@ -478,14 +491,15 @@ impl Avatars {
 			}) {
 			return;
 		}
+		self.animations.remove(&key);
 		while self.animations.len() >= ANIMATIONS
 			|| self.animations.values().map(|a| a.bytes).sum::<usize>() + bytes > ANIMATION_BYTES
 		{
 			let Some(oldest) = self
 				.animations
-				.keys()
-				.min_by_key(|key| self.textures.get(*key).map(|v| v.0))
-				.cloned()
+				.iter()
+				.min_by_key(|(_, animation)| animation.played)
+				.map(|(key, _)| key.clone())
 			else {
 				break;
 			};
@@ -637,6 +651,20 @@ impl Avatars {
 		self.attempts.len() < ATTEMPTS
 	}
 	pub fn accept(&mut self, ctx: &egui::Context, key: String, image: Option<ColorImage>) {
+		self.accept_stage(ctx, key, image, true);
+	}
+	/// Uploads the opening frame of an animated decode while keeping `self.attempts` marked
+	/// in-flight until `DecodeStage::Settled` arrives, preventing duplicate per-frame decode requests.
+	pub fn accept_preview(&mut self, ctx: &egui::Context, key: String, image: Option<ColorImage>) {
+		self.accept_stage(ctx, key, image, false);
+	}
+	fn accept_stage(
+		&mut self,
+		ctx: &egui::Context,
+		key: String,
+		image: Option<ColorImage>,
+		settled: bool,
+	) {
 		if key.starts_with("media:") {
 			if let Some(rendition) = media::Rendition::parse(&key)
 				&& self.media.accept_still(ctx, rendition, image)
@@ -676,6 +704,9 @@ impl Avatars {
 				&& image.size[1] <= limit
 				&& image.pixels.len() == image.size[0] * image.size[1]
 		}) else {
+			if !settled {
+				return;
+			}
 			// A failed or rejected load ends any decode an effect layer was waiting for.
 			self.effect_decoding.remove(&key);
 			if let Some(attempt) = self.attempts.get_mut(&key) {
@@ -692,8 +723,10 @@ impl Avatars {
 			self.no_animations.insert(key);
 			return;
 		};
-		self.attempts.remove(&key);
-		self.retry_counts.remove(&key);
+		if settled {
+			self.attempts.remove(&key);
+			self.retry_counts.remove(&key);
+		}
 		let mipmaps = key.starts_with("emoji-");
 		let incoming_bytes = artwork_bytes(image.size, mipmaps);
 		let (textures, bytes, limit, byte_limit) = if key.starts_with("emoji-") {
@@ -1270,6 +1303,7 @@ impl Avatars {
 				&& !self.animations.contains_key(&key)
 				&& !self.no_animations.contains(&key)
 				&& !self.released.contains(&key)
+				&& !demo
 			{
 				self.request(key.clone());
 			}
@@ -3632,5 +3666,165 @@ mod tests {
 		);
 		out_done.drop_without_applying_deltas();
 		assert!(avatars.take_requests().is_empty());
+	}
+
+	#[test]
+	fn animated_guild_icon_and_banner_play_on_hover_and_obey_settings() {
+		let ctx = egui::Context::default();
+		let mut avatars = Avatars::default();
+		avatars.set_animation(true);
+		let icon_hash = "a_0123456789abcdef0123456789abcdef";
+		let banner_hash = "a_fedcba9876543210fedcba9876543210";
+		let guild = model::Guild {
+			default_message_notifications: None,
+			stickers: None,
+			emojis: None,
+			id: model::Id(42),
+			name: "Animated Guild".into(),
+			icon: Some(icon_hash.into()),
+		};
+		let icon_key = guild.icon_key().unwrap();
+		let banner_key = format!("guild-banner-42-{banner_hash}");
+		assert!(is_animated_profile_or_avatar_key(&icon_key));
+		assert!(is_animated_profile_or_avatar_key(&banner_key));
+		assert!(!is_animated_profile_or_avatar_key(
+			"guild-42-0123456789abcdef0123456789abcdef"
+		));
+		assert!(!is_animated_profile_or_avatar_key(
+			"guild-banner-42-fedcba9876543210fedcba9876543210"
+		));
+
+		let deliver = |avatars: &mut Avatars, key: &str| {
+			avatars.accept(
+				&ctx,
+				key.to_owned(),
+				Some(ColorImage::filled([32, 32], egui::Color32::RED)),
+			);
+			avatars.accept_animation(
+				key.to_owned(),
+				vec![
+					(
+						Duration::from_millis(50),
+						std::sync::Arc::new(ColorImage::filled([32, 32], egui::Color32::RED)),
+					),
+					(
+						Duration::from_millis(50),
+						std::sync::Arc::new(ColorImage::filled([32, 32], egui::Color32::BLUE)),
+					),
+				],
+			);
+		};
+
+		// Unhovered first paint requests both still/animation, then drops frames to released.
+		let banner_rect =
+			egui::Rect::from_min_size(egui::pos2(0.0, 60.0), egui::vec2(200.0, 100.0));
+		let mut output = ctx.run_ui(Default::default(), |ui| {
+			avatars.show_guild_rail(ui, &guild, false, false);
+			avatars.paint_guild_banner(ui, guild.id, banner_hash, banner_rect, 8, false);
+		});
+		output.textures_delta.clear();
+		let requested = avatars.take_requests();
+		assert!(requested.contains(&icon_key));
+		assert!(requested.contains(&banner_key));
+		deliver(&mut avatars, &icon_key);
+		deliver(&mut avatars, &banner_key);
+		assert!(avatars.released.contains(&icon_key));
+		assert!(avatars.released.contains(&banner_key));
+		assert!(!avatars.animations.contains_key(&icon_key));
+		assert!(!avatars.animations.contains_key(&banner_key));
+
+		// With avatar animation enabled (e.g. Server Settings preview or hover), both reload and play.
+		let mut input = egui::RawInput {
+			focused: true,
+			..Default::default()
+		};
+		input
+			.events
+			.push(egui::Event::PointerMoved(banner_rect.center()));
+		let mut output = ctx.run_ui(input.clone(), |ui| {
+			avatars.with_avatar_animation(true, |avatars| {
+				avatars.show_guild_sized(ui, &guild, true, false, 72.0);
+			});
+			avatars.paint_guild_banner(ui, guild.id, banner_hash, banner_rect, 8, false);
+		});
+		output.textures_delta.clear();
+		let reload = avatars.take_requests();
+		assert!(reload.contains(&icon_key));
+		assert!(reload.contains(&banner_key));
+		deliver(&mut avatars, &icon_key);
+		deliver(&mut avatars, &banner_key);
+		assert!(avatars.animations.contains_key(&icon_key));
+		assert!(avatars.animations.contains_key(&banner_key));
+
+		// Disabling GIF animation clears active guild animations.
+		avatars.set_animation(false);
+		assert!(avatars.animations.is_empty());
+	}
+
+	#[test]
+	fn preview_stage_keeps_attempt_in_flight_until_settled() {
+		let ctx = egui::Context::default();
+		let mut avatars = Avatars::default();
+		avatars.set_animation(true);
+		let icon_hash = "a_0123456789abcdef0123456789abcdef";
+		let guild = model::Guild {
+			default_message_notifications: None,
+			stickers: None,
+			emojis: None,
+			id: model::Id(7),
+			name: "Preview Guild".into(),
+			icon: Some(icon_hash.into()),
+		};
+		let key = guild.icon_key().unwrap();
+		let focused = egui::RawInput {
+			focused: true,
+			..Default::default()
+		};
+		ctx.run_ui(focused.clone(), |ui| {
+			avatars.with_avatar_animation(true, |avatars| {
+				avatars.show_guild_sized(ui, &guild, true, false, 72.0);
+			});
+		})
+		.drop_without_applying_deltas();
+		assert_eq!(avatars.take_requests(), vec![key.clone()]);
+
+		// Preview stage uploads the opening frame but must NOT clear the in-flight attempt.
+		avatars.accept_preview(
+			&ctx,
+			key.clone(),
+			Some(ColorImage::filled([32, 32], egui::Color32::RED)),
+		);
+		assert!(avatars.textures.contains_key(&key));
+		ctx.run_ui(focused.clone(), |ui| {
+			avatars.with_avatar_animation(true, |avatars| {
+				avatars.show_guild_sized(ui, &guild, true, false, 72.0);
+			});
+		})
+		.drop_without_applying_deltas();
+		assert!(
+			avatars.take_requests().is_empty(),
+			"preview stage must not trigger duplicate decode requests before Settled arrives"
+		);
+
+		// Settled stage completes the attempt and starts animation playback.
+		avatars.accept(
+			&ctx,
+			key.clone(),
+			Some(ColorImage::filled([32, 32], egui::Color32::RED)),
+		);
+		avatars.accept_animation(
+			key.clone(),
+			vec![
+				(
+					Duration::from_millis(40),
+					std::sync::Arc::new(ColorImage::filled([32, 32], egui::Color32::RED)),
+				),
+				(
+					Duration::from_millis(40),
+					std::sync::Arc::new(ColorImage::filled([32, 32], egui::Color32::BLUE)),
+				),
+			],
+		);
+		assert!(avatars.animations.contains_key(&key));
 	}
 }

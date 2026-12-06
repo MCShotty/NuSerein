@@ -200,7 +200,7 @@ impl Edit {
 				(Patch::Value(_), Patch::Value(_))
 			) && match &self.icon {
 			Patch::Value(value) => {
-				value.capacity() <= crate::server_settings::MAX_ICON_DATA_URI
+				value.capacity() <= crate::server_settings::MAX_PNG_DATA_URI
 					&& value.starts_with("data:image/png;base64,")
 			}
 			_ => true,

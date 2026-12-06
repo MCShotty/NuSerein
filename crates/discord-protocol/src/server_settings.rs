@@ -138,7 +138,7 @@ pub fn encode_edit(edit: &Edit, latest: &Settings) -> Result<(Value, Value), Dec
 			profile.insert("icon".into(), Value::Null);
 		}
 		Patch::Value(uri) => {
-			if !crate::group_actions::valid_icon_data_uri(uri) {
+			if !crate::group_actions::valid_server_icon_data_uri(uri) {
 				return Err(DecodeError);
 			}
 			profile.insert("icon".into(), json!(uri));

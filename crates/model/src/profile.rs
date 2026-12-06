@@ -129,17 +129,20 @@ impl ProfileEdit {
 	}
 }
 
-/// PNG data URI small enough to send as a profile picture.
+/// PNG (up to 256 KiB) or GIF (up to 2 MiB) data URI accepted for a profile picture or banner.
 pub fn valid_avatar_uri(uri: &str) -> bool {
-	uri.len() <= MAX_PROFILE_AVATAR_URI
-		&& uri
-			.strip_prefix("data:image/png;base64,")
-			.is_some_and(|data| {
-				!data.is_empty()
-					&& data
-						.bytes()
-						.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
-			})
+	let (limit, data) = if let Some(data) = uri.strip_prefix("data:image/png;base64,") {
+		(crate::server_settings::MAX_PNG_DATA_URI, data)
+	} else if let Some(data) = uri.strip_prefix("data:image/gif;base64,") {
+		(crate::server_settings::MAX_GIF_DATA_URI, data)
+	} else {
+		return false;
+	};
+	uri.len() <= limit
+		&& !data.is_empty()
+		&& data
+			.bytes()
+			.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
 }
 
 #[cfg(test)]
@@ -184,10 +187,17 @@ mod edit_tests {
 			..Default::default()
 		};
 		assert!(edit.valid());
+		edit.avatar = Some(Some("data:image/gif;base64,R0lGODlhAQABAAAAACw=".into()));
+		assert!(edit.valid());
 		edit.avatar = Some(Some("data:image/jpeg;base64,/9j/".into()));
 		assert!(!edit.valid());
 		edit.avatar = Some(Some(format!(
 			"data:image/png;base64,{}",
+			"A".repeat(crate::server_settings::MAX_PNG_DATA_URI)
+		)));
+		assert!(!edit.valid());
+		edit.avatar = Some(Some(format!(
+			"data:image/gif;base64,{}",
 			"A".repeat(MAX_PROFILE_AVATAR_URI)
 		)));
 		assert!(!edit.valid());

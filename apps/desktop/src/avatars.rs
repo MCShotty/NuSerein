@@ -39,6 +39,16 @@ fn is_animated_key(key: &str) -> bool {
 			.split_once('-')
 			.is_some_and(|(_, hash)| hash.starts_with("a_"));
 	}
+	if let Some(value) = key.strip_prefix("guild-banner-") {
+		return value
+			.split_once('-')
+			.is_some_and(|(_, hash)| hash.starts_with("a_"));
+	}
+	if let Some(value) = key.strip_prefix("guild-") {
+		return value
+			.split_once('-')
+			.is_some_and(|(id, hash)| id.parse::<Id>().is_ok() && hash.starts_with("a_"));
+	}
 	if let Some(value) = key.strip_prefix("member-banner-") {
 		let mut parts = value.split('-');
 		return parts.nth(2).is_some_and(|hash| hash.starts_with("a_"));
@@ -141,13 +151,23 @@ impl Budget {
 }
 
 impl FrameBudget {
-	/// Bounded frame and memory budget for animated avatars and previews.
+	/// Bounded frame and memory budget for animated avatars, server icons, banners, and previews.
+	/// Prefer shrinking resolution before dropping frames so long GIFs stay smooth.
 	fn legacy(edge: u32) -> Self {
-		Self {
-			fit: edge.min(ui::EMBED_EDGE),
-			bytes: 12 * 1024 * 1024,
-			count: 80,
-			shrinks: 0,
+		if edge <= 128 {
+			Self {
+				fit: edge,
+				bytes: 16 * 1024 * 1024,
+				count: 200,
+				shrinks: 1,
+			}
+		} else {
+			Self {
+				fit: edge.min(ui::EMBED_EDGE),
+				bytes: 24 * 1024 * 1024,
+				count: 160,
+				shrinks: 3,
+			}
 		}
 	}
 }
@@ -290,10 +310,14 @@ fn budget(key: &str) -> Budget {
 	}
 	let Some(rendition) = Rendition::parse(key) else {
 		let edge = decode_edge(key);
-		return Budget {
-			frames: is_animated_key(key).then(|| FrameBudget::legacy(edge)),
-			..Budget::legacy(edge)
-		};
+		let mut budget = Budget::legacy(edge);
+		if is_animated_key(key) {
+			budget.encoded = MAX_ANIMATED_ENCODED;
+			budget.canvas = budget.canvas.max(1024);
+			budget.alloc = budget.alloc.max(8 * 1024 * 1024);
+			budget.frames = Some(FrameBudget::legacy(edge));
+		}
+		return budget;
 	};
 	let longest = rendition.size.longest();
 	match rendition.motion {
@@ -313,7 +337,7 @@ fn budget(key: &str) -> Budget {
 				fit: longest,
 				bytes: rendition.lane.frame_bytes(),
 				count: ui::MAX_FRAMES,
-				shrinks: 2,
+				shrinks: 3,
 			}),
 		},
 	}
@@ -665,9 +689,15 @@ fn cdn_url(key: &str) -> Option<String> {
 		return Cosmetic::url(key);
 	}
 	// Published CDN paths, constructed from typed IDs and hashes; no arbitrary host is accepted.
+	if let Some(value) = key.strip_prefix("guild-banner-") {
+		let (id, hash) = value.split_once('-')?;
+		let id: Id = id.parse().ok()?;
+		let ext = if hash.starts_with("a_") { "gif" } else { "png" };
+		return (id.0 != 0 && model::valid_avatar_hash(hash))
+			.then(|| format!("https://cdn.discordapp.com/banners/{id}/{hash}.{ext}?size=512"));
+	}
 	for (prefix, route, edge) in [
 		("guide-header-", "home-headers", 512),
-		("guild-banner-", "banners", 512),
 		("guide-action-", "new-member-actions", 128),
 		("guide-resource-", "resource-channels", 128),
 	] {
@@ -823,8 +853,9 @@ fn cdn_url(key: &str) -> Option<String> {
 	if let Some(icon) = key.strip_prefix("guild-") {
 		let (id, hash) = icon.split_once('-')?;
 		let id: Id = id.parse().ok()?;
+		let ext = if hash.starts_with("a_") { "gif" } else { "png" };
 		return model::valid_avatar_hash(hash)
-			.then(|| format!("https://cdn.discordapp.com/icons/{id}/{hash}.png?size=128"));
+			.then(|| format!("https://cdn.discordapp.com/icons/{id}/{hash}.{ext}?size=128"));
 	}
 	if let Some(index) = key.strip_prefix("default-") {
 		return (index.len() == 1 && matches!(index.as_bytes()[0], b'0'..=b'5'))
@@ -1164,8 +1195,9 @@ fn partition(key: &str) -> model::CachePartition {
 		"decoration-",
 		"nameplate-",
 	];
-	// Hover-only nameplate animations and badge catalog art are large and rarely replayed.
+	// Hover-only nameplate animations, server banners and badge catalog art are large.
 	if ARTWORK.iter().any(|prefix| key.starts_with(prefix))
+		&& !key.starts_with("guild-banner-")
 		&& !key.starts_with("nameplate-anim-")
 		&& !key.starts_with("badge-art:")
 		&& !key.starts_with("emoji-unicode-")
@@ -3436,20 +3468,21 @@ mod tests {
 		let mut bytes = Vec::new();
 		{
 			let mut encoder = image::codecs::gif::GifEncoder::new(&mut bytes);
-			for index in 0..100 {
+			for index in 0..200_u8 {
 				encoder
 					.encode_frame(image::Frame::from_parts(
-						// Exercise temporal compaction without spending the decode deadline resizing 100 frames.
+						// Exercise temporal compaction without spending the decode deadline resizing 200 frames.
 						image::RgbaImage::from_pixel(16, 16, image::Rgba([index, 0, 255, 255])),
 						0,
 						0,
-						image::Delay::from_numer_denom_ms(100, 1),
+						image::Delay::from_numer_denom_ms(50, 1),
 					))
 					.unwrap();
 			}
 		}
-		let frames = super::decode_animation(&bytes, &FrameBudget::legacy(160), |_| {}).unwrap();
-		assert!(frames.len() > 1 && frames.len() <= 80);
+		let budget = FrameBudget::legacy(160);
+		let frames = super::decode_animation(&bytes, &budget, |_| {}).unwrap();
+		assert!(frames.len() > 1 && frames.len() <= budget.count);
 		assert_eq!(
 			frames
 				.iter()
@@ -3462,11 +3495,70 @@ mod tests {
 				.iter()
 				.map(|(_, image)| image.pixels.len() * 4)
 				.sum::<usize>()
-				<= 8 * 1024 * 1024
+				<= budget.bytes
 		);
 		assert!(super::cdn_url("anim:https://media.tenor.com/x/tenor.gif").is_some());
 		assert!(super::cdn_url("anim:https://static.klipy.com/x.gif").is_some());
 		assert!(super::cdn_url("anim:https://evil.example/x.gif").is_none());
+	}
+
+	#[test]
+	fn server_and_user_gif_budgets_preserve_smooth_framerate() {
+		// 80-frame 512x288 banner at 25 FPS (40 ms/frame): shrinks resolution instead of dropping frames.
+		let mut banner = Vec::new();
+		{
+			let mut encoder = image::codecs::gif::GifEncoder::new(&mut banner);
+			for index in 0..80_u8 {
+				encoder
+					.encode_frame(image::Frame::from_parts(
+						image::RgbaImage::from_pixel(512, 288, image::Rgba([index, 40, 200, 255])),
+						0,
+						0,
+						image::Delay::from_numer_denom_ms(40, 1),
+					))
+					.unwrap();
+			}
+		}
+		let banner_budget = super::budget("guild-banner-1-a_0123456789abcdef0123456789abcdef")
+			.frames
+			.unwrap();
+		let banner_frames = super::decode_animation(&banner, &banner_budget, |_| {}).unwrap();
+		assert_eq!(
+			banner_frames.len(),
+			80,
+			"banner should shrink resolution rather than decimating framerate"
+		);
+		assert!(
+			banner_frames
+				.iter()
+				.all(|(delay, _)| *delay == Duration::from_millis(40))
+		);
+
+		// 120-frame 128x128 avatar/server icon at 25 FPS (40 ms/frame): keeps full 128x128 and all 120 frames.
+		let mut icon = Vec::new();
+		{
+			let mut encoder = image::codecs::gif::GifEncoder::new(&mut icon);
+			for index in 0..120_u8 {
+				encoder
+					.encode_frame(image::Frame::from_parts(
+						image::RgbaImage::from_pixel(128, 128, image::Rgba([index, 120, 40, 255])),
+						0,
+						0,
+						image::Delay::from_numer_denom_ms(40, 1),
+					))
+					.unwrap();
+			}
+		}
+		let icon_budget = super::budget("guild-1-a_0123456789abcdef0123456789abcdef")
+			.frames
+			.unwrap();
+		let icon_frames = super::decode_animation(&icon, &icon_budget, |_| {}).unwrap();
+		assert_eq!(icon_frames.len(), 120);
+		assert!(
+			icon_frames
+				.iter()
+				.all(|(delay, img)| *delay == Duration::from_millis(40) && img.size == [128, 128])
+		);
 	}
 
 	#[test]
@@ -3850,7 +3942,51 @@ mod tests {
 		);
 		assert_eq!(
 			cdn_url("guild-1-a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap(),
-			"https://cdn.discordapp.com/icons/1/a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png?size=128"
+			"https://cdn.discordapp.com/icons/1/a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.gif?size=128"
+		);
+		assert_eq!(
+			cdn_url("guild-1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap(),
+			"https://cdn.discordapp.com/icons/1/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png?size=128"
+		);
+		assert_eq!(
+			cdn_url("guild-banner-1-a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap(),
+			"https://cdn.discordapp.com/banners/1/a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.gif?size=512"
+		);
+		assert_eq!(
+			cdn_url("guild-banner-1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap(),
+			"https://cdn.discordapp.com/banners/1/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png?size=512"
+		);
+		assert!(is_animated_key(
+			"guild-1-a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		));
+		assert!(!is_animated_key("guild-1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+		assert!(is_animated_key(
+			"guild-banner-1-a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		));
+		assert!(!is_animated_key(
+			"guild-banner-1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		));
+		assert_eq!(
+			budget("1-a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").encoded,
+			MAX_ANIMATED_ENCODED
+		);
+		assert_eq!(
+			budget("guild-1-a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").encoded,
+			MAX_ANIMATED_ENCODED
+		);
+		assert!(
+			budget("guild-1-a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+				.frames
+				.is_some()
+		);
+		assert!(
+			budget("guild-banner-1-a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+				.frames
+				.is_some()
+		);
+		assert_eq!(
+			partition("guild-banner-1-a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+			model::CachePartition::Media
 		);
 		for source in [
 			"http://media.discordapp.net/attachments/1/2/image.png",
