@@ -1269,6 +1269,14 @@ impl MessagingUi {
 	) {
 		self.avatars.accept(ctx, key, image);
 	}
+	pub fn accept_avatar_preview(
+		&mut self,
+		ctx: &egui::Context,
+		key: String,
+		image: Option<egui::ColorImage>,
+	) {
+		self.avatars.accept_preview(ctx, key, image);
+	}
 	pub fn clear(&mut self) {
 		// The native window must not stay in media fullscreen after the account is gone.
 		self.exit_voice_fullscreen();

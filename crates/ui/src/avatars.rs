@@ -23,7 +23,7 @@ fn artwork_bytes(mut size: [usize; 2], mipmaps: bool) -> usize {
 	bytes
 }
 const ANIMATIONS: usize = 128;
-const ANIMATION_BYTES: usize = 48 * 1024 * 1024;
+const ANIMATION_BYTES: usize = 96 * 1024 * 1024;
 const ANIMATION_INTERVAL: Duration = Duration::from_millis(16);
 /// Decoded frames unplayed for this long are released; the still stays, and the frames are decoded
 /// again from the disk cache once the artwork would play. Off-screen GIFs and hover-only avatars
@@ -468,7 +468,10 @@ impl Avatars {
 		self.no_animations.remove(&key);
 		// The worker decodes an animated avatar's frames with its still. Hover-only artwork keeps
 		// them only when it is about to play; otherwise they would sit unused in the pool.
-		if is_animated_profile_or_avatar_key(&key) && !self.wanted.remove(&key) {
+		if is_animated_profile_or_avatar_key(&key)
+			&& !self.wanted.remove(&key)
+			&& !self.animations.contains_key(&key)
+		{
 			self.release(key);
 			return;
 		}
@@ -488,14 +491,15 @@ impl Avatars {
 			}) {
 			return;
 		}
+		self.animations.remove(&key);
 		while self.animations.len() >= ANIMATIONS
 			|| self.animations.values().map(|a| a.bytes).sum::<usize>() + bytes > ANIMATION_BYTES
 		{
 			let Some(oldest) = self
 				.animations
-				.keys()
-				.min_by_key(|key| self.textures.get(*key).map(|v| v.0))
-				.cloned()
+				.iter()
+				.min_by_key(|(_, animation)| animation.played)
+				.map(|(key, _)| key.clone())
 			else {
 				break;
 			};
@@ -647,6 +651,20 @@ impl Avatars {
 		self.attempts.len() < ATTEMPTS
 	}
 	pub fn accept(&mut self, ctx: &egui::Context, key: String, image: Option<ColorImage>) {
+		self.accept_stage(ctx, key, image, true);
+	}
+	/// Uploads the opening frame of an animated decode while keeping `self.attempts` marked
+	/// in-flight until `DecodeStage::Settled` arrives, preventing duplicate per-frame decode requests.
+	pub fn accept_preview(&mut self, ctx: &egui::Context, key: String, image: Option<ColorImage>) {
+		self.accept_stage(ctx, key, image, false);
+	}
+	fn accept_stage(
+		&mut self,
+		ctx: &egui::Context,
+		key: String,
+		image: Option<ColorImage>,
+		settled: bool,
+	) {
 		if key.starts_with("media:") {
 			if let Some(rendition) = media::Rendition::parse(&key)
 				&& self.media.accept_still(ctx, rendition, image)
@@ -686,6 +704,9 @@ impl Avatars {
 				&& image.size[1] <= limit
 				&& image.pixels.len() == image.size[0] * image.size[1]
 		}) else {
+			if !settled {
+				return;
+			}
 			// A failed or rejected load ends any decode an effect layer was waiting for.
 			self.effect_decoding.remove(&key);
 			if let Some(attempt) = self.attempts.get_mut(&key) {
@@ -702,8 +723,10 @@ impl Avatars {
 			self.no_animations.insert(key);
 			return;
 		};
-		self.attempts.remove(&key);
-		self.retry_counts.remove(&key);
+		if settled {
+			self.attempts.remove(&key);
+			self.retry_counts.remove(&key);
+		}
 		let mipmaps = key.starts_with("emoji-");
 		let incoming_bytes = artwork_bytes(image.size, mipmaps);
 		let (textures, bytes, limit, byte_limit) = if key.starts_with("emoji-") {
@@ -3736,5 +3759,72 @@ mod tests {
 		// Disabling GIF animation clears active guild animations.
 		avatars.set_animation(false);
 		assert!(avatars.animations.is_empty());
+	}
+
+	#[test]
+	fn preview_stage_keeps_attempt_in_flight_until_settled() {
+		let ctx = egui::Context::default();
+		let mut avatars = Avatars::default();
+		avatars.set_animation(true);
+		let icon_hash = "a_0123456789abcdef0123456789abcdef";
+		let guild = model::Guild {
+			default_message_notifications: None,
+			stickers: None,
+			emojis: None,
+			id: model::Id(7),
+			name: "Preview Guild".into(),
+			icon: Some(icon_hash.into()),
+		};
+		let key = guild.icon_key().unwrap();
+		let focused = egui::RawInput {
+			focused: true,
+			..Default::default()
+		};
+		ctx.run_ui(focused.clone(), |ui| {
+			avatars.with_avatar_animation(true, |avatars| {
+				avatars.show_guild_sized(ui, &guild, true, false, 72.0);
+			});
+		})
+		.drop_without_applying_deltas();
+		assert_eq!(avatars.take_requests(), vec![key.clone()]);
+
+		// Preview stage uploads the opening frame but must NOT clear the in-flight attempt.
+		avatars.accept_preview(
+			&ctx,
+			key.clone(),
+			Some(ColorImage::filled([32, 32], egui::Color32::RED)),
+		);
+		assert!(avatars.textures.contains_key(&key));
+		ctx.run_ui(focused.clone(), |ui| {
+			avatars.with_avatar_animation(true, |avatars| {
+				avatars.show_guild_sized(ui, &guild, true, false, 72.0);
+			});
+		})
+		.drop_without_applying_deltas();
+		assert!(
+			avatars.take_requests().is_empty(),
+			"preview stage must not trigger duplicate decode requests before Settled arrives"
+		);
+
+		// Settled stage completes the attempt and starts animation playback.
+		avatars.accept(
+			&ctx,
+			key.clone(),
+			Some(ColorImage::filled([32, 32], egui::Color32::RED)),
+		);
+		avatars.accept_animation(
+			key.clone(),
+			vec![
+				(
+					Duration::from_millis(40),
+					std::sync::Arc::new(ColorImage::filled([32, 32], egui::Color32::RED)),
+				),
+				(
+					Duration::from_millis(40),
+					std::sync::Arc::new(ColorImage::filled([32, 32], egui::Color32::BLUE)),
+				),
+			],
+		);
+		assert!(avatars.animations.contains_key(&key));
 	}
 }

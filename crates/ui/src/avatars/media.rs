@@ -21,7 +21,7 @@ const SIZING: [&str; 7] = [
 ];
 const INLINE_STILL_BYTES: usize = 96 * 1024 * 1024;
 const INLINE_STILLS: usize = 384;
-const INLINE_FRAME_BYTES: usize = 64 * 1024 * 1024;
+const INLINE_FRAME_BYTES: usize = 96 * 1024 * 1024;
 const INLINE_ANIMATIONS: usize = 96;
 const VIEWER_BYTES: usize = 128 * 1024 * 1024;
 const SLOTS: usize = 2048;
