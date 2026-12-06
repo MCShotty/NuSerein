@@ -1062,6 +1062,7 @@ impl ActiveMembers {
 		}
 		let span_start = self.start;
 		let span_end = self.span_end();
+		let mut dirty_global_names = false;
 		for op in update.ops {
 			match op {
 				MemberOp::Sync {
@@ -1079,6 +1080,9 @@ impl ActiveMembers {
 					}
 					if items.is_empty() && update.member_count != Some(0) {
 						continue;
+					}
+					if dirty_global_names {
+						self.prune_global_names();
 					}
 					if !items.is_empty() {
 						self.total = self.total.max(start.saturating_add(items.len()) as u64);
@@ -1108,7 +1112,7 @@ impl ActiveMembers {
 					for (index, item) in items.into_iter().enumerate() {
 						self.write_slot(start + index, item);
 					}
-					self.prune_global_names();
+					dirty_global_names = true;
 					self.synced = true;
 					self.awaiting_sync = false;
 					self.retries = 0;
@@ -1133,6 +1137,10 @@ impl ActiveMembers {
 				| MemberOp::Unknown => {}
 				MemberOp::Update { index, mut item } => {
 					if self.synced && index >= span_start && index <= span_end {
+						if dirty_global_names {
+							self.prune_global_names();
+							dirty_global_names = false;
+						}
 						let old_user = match &self.slots[index - span_start] {
 							Some(model::MemberSlot::Person(member)) => Some(member.user.id),
 							_ => None,
@@ -1152,7 +1160,7 @@ impl ActiveMembers {
 							_ => None,
 						};
 						if old_user != new_user {
-							self.prune_global_names();
+							dirty_global_names = true;
 						}
 					}
 				}
@@ -1166,7 +1174,7 @@ impl ActiveMembers {
 					if index < span_start {
 						self.slots.pop();
 						self.slots.insert(0, None);
-						self.prune_global_names();
+						dirty_global_names = true;
 						continue;
 					}
 					let relative = index - span_start;
@@ -1176,7 +1184,7 @@ impl ActiveMembers {
 					if self.slots.len() > span_end - span_start + 1 {
 						self.slots.pop();
 					}
-					self.prune_global_names();
+					dirty_global_names = true;
 				}
 				MemberOp::Delete { index } => {
 					if !self.synced || self.slots.is_empty() {
@@ -1188,15 +1196,18 @@ impl ActiveMembers {
 					if index < span_start {
 						self.slots.remove(0);
 						self.slots.push(None);
-						self.prune_global_names();
+						dirty_global_names = true;
 						continue;
 					}
 					let relative = index - span_start;
 					self.slots.remove(relative);
 					self.slots.push(None);
-					self.prune_global_names();
+					dirty_global_names = true;
 				}
 			}
+		}
+		if dirty_global_names {
+			self.prune_global_names();
 		}
 		if self.slots.len() > 200 {
 			return Err(Failure::Capacity);

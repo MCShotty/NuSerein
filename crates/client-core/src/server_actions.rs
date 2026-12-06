@@ -596,7 +596,7 @@ impl State {
 			self.arrived_home();
 		}
 		self.guilds.retain(|g| g.id != guild);
-		self.permissions.guilds.remove(&guild);
+		self.permissions.remove_guild(&guild);
 		self.permissions.clear_cache();
 		self.invalidate_navigation();
 		self.clear_server_action_result(guild);

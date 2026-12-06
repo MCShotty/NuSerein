@@ -230,7 +230,7 @@ impl State {
 		entries.retain(|entry| {
 			self.archived_thread != Some(entry.identity.id)
 				&& self.can_read_history(entry.identity.id)
-				&& self.channels.iter().any(|channel| {
+				&& self.channel(entry.identity.id).is_some_and(|channel| {
 					channel.supports_text() && Identity::from(channel) == entry.identity
 				})
 		});

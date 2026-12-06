@@ -76,12 +76,29 @@ impl State {
 		self.channel_index(id)
 			.and_then(|index| self.channels.get(index))
 	}
+	pub(crate) fn with_dm_channels<R>(&self, f: impl FnOnce(&[usize]) -> R) -> R {
+		let stamp = self.channel_stamp();
+		if self.navigation_index.dm_stamp.get() != Some(stamp) {
+			let mut dms = self.navigation_index.dm_channels.borrow_mut();
+			dms.clear();
+			dms.extend(self.channels.iter().take(MAX_NAV).enumerate().filter_map(
+				|(pos, channel)| {
+					(channel.guild.is_none() && matches!(channel.kind, 1 | 3)).then_some(pos)
+				},
+			));
+			self.navigation_index.dm_stamp.set(Some(stamp));
+		}
+		let dms = self.navigation_index.dm_channels.borrow();
+		f(&dms)
+	}
 	/// Call after replacing IDs or payloads directly in synthetic navigation vectors.
 	pub fn invalidate_navigation(&self) {
 		self.navigation_index
 			.invalidations
 			.set(self.navigation_index.invalidations.get().wrapping_add(1));
 		self.navigation_index.channel_stamp.set(None);
+		self.navigation_index.dm_stamp.set(None);
+		self.navigation_index.dm_channels.borrow_mut().clear();
 		self.navigation_index.last_channel.set(None);
 		self.navigation_index.guild_stamp.set(None);
 		self.navigation_index.guilds.borrow_mut().clear();

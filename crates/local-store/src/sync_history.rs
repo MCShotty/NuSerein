@@ -306,7 +306,7 @@ impl LocalStore {
 		) + " ORDER BY length(id),id LIMIT 129";
 		let mut validated = false;
 		loop {
-			let mut statement = self.0.prepare_cached(&select)?;
+			let mut statement = self.0.prepare(&select)?;
 			let rows = statement
 				.query_map(rusqlite::params_from_iter(values), |row| {
 					Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))

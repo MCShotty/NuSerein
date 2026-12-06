@@ -43,6 +43,14 @@ fn main() {
 		member_cache();
 		return;
 	}
+	if std::env::args().nth(1).as_deref() == Some("--permissions-churn") {
+		permissions_churn();
+		return;
+	}
+	if std::env::args().nth(1).as_deref() == Some("--member-list-burst") {
+		member_list_burst();
+		return;
+	}
 	let start = Instant::now();
 	let mut state = test_support::demo_state();
 	let mut samples = Vec::new();
@@ -597,4 +605,140 @@ fn loading_sample() -> LoadingSample {
 	assert_eq!(state.timeline.row_count(), 0);
 	assert!(!state.has_unsent());
 	result
+}
+
+/// 10,000 incremental role and channel overwrite updates across 100 guilds and 5,000 channels.
+fn permissions_churn() {
+	let mut guilds = Vec::with_capacity(100);
+	let mut channels = Vec::with_capacity(5000);
+	for g in 1..=100_u64 {
+		let guild_id = Id(g);
+		let roles: Vec<model::permissions::Role> = (0..10_u64)
+			.map(|r| model::permissions::Role {
+				id: Id(g * 100 + r + 1),
+				name: format!("Role {r}"),
+				bits: 0,
+				position: r as i32,
+				color: 0,
+				secondary_color: None,
+				tertiary_color: None,
+				hoist: false,
+				icon: None,
+				unicode_emoji: None,
+			})
+			.collect();
+		guilds.push(model::permissions::Guild {
+			id: guild_id,
+			owner: Some(Id(1)),
+			roles: Some(roles),
+			member: Some(model::permissions::Member {
+				roles: vec![Id(g * 100 + 2)],
+				timeout_until: None,
+			}),
+		});
+		for c in 0..50_u64 {
+			channels.push(model::permissions::Channel {
+				id: Id(10_000 + g * 100 + c),
+				guild: guild_id,
+				overwrites: Some(vec![model::permissions::Overwrite {
+					id: Id(g * 100 + 1),
+					kind: 0,
+					allow: 1 << 10,
+					deny: 0,
+				}]),
+			});
+		}
+	}
+	let mut permissions = client_core::permissions::Permissions::default();
+	permissions
+		.replace(model::permissions::Snapshot { guilds, channels })
+		.expect("valid permissions snapshot");
+	let start = Instant::now();
+	for i in 0..10_000_u64 {
+		let g = (i % 100) + 1;
+		if i % 2 == 0 {
+			permissions
+				.update(client_core::permissions::Event::Role {
+					guild: Id(g),
+					role: model::permissions::Role {
+						id: Id(g * 100 + 3),
+						name: format!("Role updated {}", i % 17),
+						bits: (i as u128) & 0xff,
+						position: 3,
+						color: 0x336699,
+						secondary_color: None,
+						tertiary_color: None,
+						hoist: false,
+						icon: None,
+						unicode_emoji: None,
+					},
+				})
+				.expect("role update");
+		} else {
+			let c = i % 50;
+			permissions
+				.update(client_core::permissions::Event::Channel {
+					channel: Id(10_000 + g * 100 + c),
+					guild: Some(Id(g)),
+					overwrites: model::Patch::Value(vec![model::permissions::Overwrite {
+						id: Id(g * 100 + 1),
+						kind: 0,
+						allow: 1 << 10,
+						deny: (i as u128) & 1,
+					}]),
+				})
+				.expect("channel overwrite update");
+		}
+	}
+	println!(
+		"Synthetic permissions churn: 10000 role/overwrite updates across 100 guilds / 5000 channels in {:?}; retained {} bytes. Excludes UI, storage and live compatibility.",
+		start.elapsed(),
+		permissions.bytes()
+	);
+}
+
+/// 2,000 200-slot member list updates with a 500-message active timeline.
+fn member_list_burst() {
+	let mut state = loading_state();
+	state.timeline.clear();
+	for id in 1..=500_u64 {
+		let mut message = test_support::message(5_000_000 + id, Id(20));
+		message.author.id = Id(20_000 + (id % 5));
+		state.apply(Envelope {
+			generation: state.generation,
+			event: Event::Message(message),
+		});
+	}
+	let _ = state.request_members();
+	let request = state.members.as_ref().unwrap().request;
+	let slots: Vec<Option<model::MemberSlot>> = (0..200_u64)
+		.map(|idx| Some(model::MemberSlot::Person(loading_person(30_000 + idx))))
+		.collect();
+	let start = Instant::now();
+	for tick in 0..2_000_u64 {
+		let list = model::MemberList {
+			server_member_count: None,
+			missing_identity: vec![],
+			guild: Some(Id(10)),
+			channel: Id(20),
+			request,
+			start: 0,
+			total: 200,
+			slots: slots.clone(),
+			lazy: true,
+			freshness: model::Freshness::Fresh,
+			groups: vec![],
+			ranges: vec![[0, 99], [100, 199]],
+		};
+		state.apply(Envelope {
+			generation: state.generation,
+			event: Event::Members(list),
+		});
+		std::hint::black_box(tick);
+	}
+	println!(
+		"Synthetic member-list burst: 2000 x 200-slot updates with 500-row timeline in {:?}. Excludes UI, storage, network and RSS.",
+		start.elapsed()
+	);
+	state.logout();
 }

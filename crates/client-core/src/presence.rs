@@ -175,11 +175,15 @@ impl State {
 		if self.friend_username(user).is_some() && self.user_blocked(user) == Some(false) {
 			return true;
 		}
-		self.channels.iter().any(|c| {
-			c.guild.is_none()
-				&& matches!(c.kind, 1 | 3)
-				&& self.can_view(c.id)
-				&& c.recipients.iter().any(|recipient| recipient.id == user)
+		self.with_dm_channels(|dms| {
+			dms.iter().any(|&index| {
+				self.channels.get(index).is_some_and(|c| {
+					c.guild.is_none()
+						&& matches!(c.kind, 1 | 3)
+						&& c.recipients.iter().any(|recipient| recipient.id == user)
+						&& self.can_view(c.id)
+				})
+			})
 		})
 	}
 	pub fn presence_for(&self, user: Id) -> Option<&MemberPresence> {
@@ -196,13 +200,13 @@ impl State {
 			&& !self.direct_presence_lossy
 			&& self.known_presence_user(user)
 			&& self.friend_count()
-				+ self
-					.channels
-					.iter()
-					.filter(|c| c.guild.is_none() && matches!(c.kind, 1 | 3))
-					.map(|c| c.recipients.len())
-					.sum::<usize>()
-				<= MAX_DIRECT_PRESENCES
+				+ self.with_dm_channels(|dms| {
+					dms.iter()
+						.filter_map(|&index| self.channels.get(index))
+						.filter(|c| c.guild.is_none() && matches!(c.kind, 1 | 3))
+						.map(|c| c.recipients.len())
+						.sum::<usize>()
+				}) <= MAX_DIRECT_PRESENCES
 	}
 	pub(crate) fn apply_direct_presence(&mut self, updates: &[Update]) {
 		if !self.gateway_connected {
@@ -348,9 +352,10 @@ impl State {
 		if !self.gateway_connected
 			|| self.selected != Some(channel)
 			|| !self.can_view(channel)
-			|| !self.channels.iter().any(|known| {
-				known.id == channel && known.guild == Some(guild) && known.supports_text()
-			}) || updates.len() > 100
+			|| !self
+				.channel(channel)
+				.is_some_and(|known| known.guild == Some(guild) && known.supports_text())
+			|| updates.len() > 100
 			|| updates.iter().enumerate().any(|(index, update)| {
 				!update.valid()
 					|| updates[..index]

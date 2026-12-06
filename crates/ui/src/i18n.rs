@@ -35,6 +35,13 @@ struct ActiveBundle {
 	bundle: FluentBundle<FluentResource>,
 }
 
+const MAX_CACHED_TRANSLATIONS: usize = 2048;
+
+struct TranslationCache {
+	language: Language,
+	entries: std::collections::HashMap<Box<str>, Option<std::sync::Arc<str>>>,
+}
+
 thread_local! {
 	// Synthetic UI fixtures must not share locale changes with parallel tests.
 	#[cfg(test)]
@@ -42,6 +49,7 @@ thread_local! {
 	// Lazily keep one bounded English bundle for untranslated messages, with English plural rules.
 	static ENGLISH_FALLBACK: ActiveBundle = Language::English.load();
 	static ACTIVE_BUNDLE: RefCell<Option<ActiveBundle>> = const { RefCell::new(None) };
+	static TRANSLATION_CACHE: RefCell<Option<TranslationCache>> = const { RefCell::new(None) };
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -207,7 +215,17 @@ impl Language {
 
 	fn lookup(self, key: &str, args: Option<&FluentArgs<'_>>) -> Option<String> {
 		let language = self.resolved();
-		ACTIVE_BUNDLE.with_borrow_mut(|active| {
+		if args.is_none()
+			&& let Some(cached) = TRANSLATION_CACHE.with_borrow(|cache| {
+				cache
+					.as_ref()
+					.filter(|cache| cache.language == language)
+					.and_then(|cache| cache.entries.get(key))
+					.map(|value| value.as_deref().map(str::to_owned))
+			}) {
+			return cached;
+		}
+		let resolved = ACTIVE_BUNDLE.with_borrow_mut(|active| {
 			if active
 				.as_ref()
 				.is_none_or(|active| active.language != language)
@@ -225,7 +243,24 @@ impl Language {
 				}
 				ENGLISH_FALLBACK.with(|fallback| render(&fallback.bundle, key, args))
 			})
-		})
+		});
+		if args.is_none() && key.len() <= 128 {
+			TRANSLATION_CACHE.with_borrow_mut(|cache| {
+				let entry = cache.get_or_insert_with(|| TranslationCache {
+					language,
+					entries: std::collections::HashMap::new(),
+				});
+				if entry.language != language || entry.entries.len() >= MAX_CACHED_TRANSLATIONS {
+					entry.language = language;
+					entry.entries.clear();
+				}
+				entry.entries.insert(
+					Box::from(key),
+					resolved.as_deref().map(std::sync::Arc::<str>::from),
+				);
+			});
+		}
+		resolved
 	}
 
 	fn identifier(self) -> &'static LanguageIdentifier {
@@ -256,6 +291,7 @@ pub fn set_current(language: Language) {
 pub fn set_current(language: Language) {
 	if CURRENT.swap(language as u8, Ordering::Relaxed) != language as u8 {
 		ACTIVE_BUNDLE.with_borrow_mut(|active| *active = None);
+		TRANSLATION_CACHE.with_borrow_mut(|cache| *cache = None);
 	}
 }
 
@@ -318,8 +354,9 @@ pub(crate) fn current() -> Language {
 pub(crate) fn current() -> Language {
 	let value = CURRENT.load(Ordering::Relaxed);
 	Language::ALL
-		.into_iter()
-		.find(|language| *language as u8 == value)
+		.get(usize::from(value))
+		.copied()
+		.filter(|language| *language as u8 == value)
 		.unwrap_or_default()
 }
 

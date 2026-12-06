@@ -11,6 +11,7 @@ pub(super) struct Revisions {
 	mention_evictions: u64,
 	labels_skipped: u64,
 	rail_skipped: u64,
+	timeline_skipped: u64,
 }
 
 impl State {
@@ -47,6 +48,13 @@ impl State {
 		self.filtered_revision(self.navigation_index.view_revisions.rail_skipped)
 	}
 
+	/// Selected timeline content, geometry, mentions, and author display state.
+	/// Unrelated traffic (typing, presence, voice, read states, or off-channel messages)
+	/// leaves this revision unchanged so the timeline skips full-window fingerprinting.
+	pub fn timeline_revision(&self) -> u64 {
+		self.filtered_revision(self.navigation_index.view_revisions.timeline_skipped)
+	}
+
 	/// Display-only identity updates do not change server/channel membership, labels or badges.
 	pub(super) fn skip_identity_navigation(&mut self) {
 		let revisions = &mut self.navigation_index.view_revisions;
@@ -70,6 +78,29 @@ impl State {
 					&& message.mention_roles.is_empty())
 					|| !self.counts_toward_mention_badge(message))
 		}));
+		let selected = self.selected;
+		let off_timeline = match event {
+			Event::Typing(_)
+			| Event::DirectPresence(_)
+			| Event::MemberPresence { .. }
+			| Event::Voice(_)
+			| Event::ReadState(_) => true,
+			Event::Message(message) => selected != Some(message.channel),
+			Event::Patch(patch) => selected != Some(patch.channel),
+			Event::Delete { channel, .. } | Event::DeleteBulk { channel, .. } => {
+				selected != Some(*channel)
+			}
+			Event::ReplyPreview(preview) => selected != Some(preview.channel),
+			Event::Reactions(
+				crate::reactions::Event::Delta { channel, .. }
+				| crate::reactions::Event::Cleared { channel, .. }
+				| crate::reactions::Event::Changed { channel, .. }
+				| crate::reactions::Event::Read { channel, .. }
+				| crate::reactions::Event::Written { channel, .. }
+				| crate::reactions::Event::Users { channel, .. },
+			) => selected != Some(*channel),
+			_ => false,
+		};
 		let revisions = &mut self.navigation_index.view_revisions;
 		// These events cannot replace guild catalogs or channel/role labels. Message
 		// arrival still changes unread badges and DM sorting; member lists affect text
@@ -98,6 +129,9 @@ impl State {
 		}
 		if metadata_unchanged {
 			revisions.rail_skipped = revisions.rail_skipped.wrapping_add(1);
+		}
+		if off_timeline {
+			revisions.timeline_skipped = revisions.timeline_skipped.wrapping_add(1);
 		}
 	}
 }
@@ -278,5 +312,61 @@ mod tests {
 		assert_eq!(keys(&state), before);
 		state.logout();
 		assert_eq!(keys(&state), [0; 4]);
+	}
+
+	#[test]
+	fn timeline_revision_ignores_unrelated_events() {
+		let mut state = State {
+			auth: crate::auth::AuthState::Authenticated,
+			gateway_connected: true,
+			freshness: model::Freshness::Fresh,
+			selected: Some(Id(1)),
+			channels: vec![
+				Channel {
+					id: Id(1),
+					guild: Some(Id(10)),
+					parent_id: None,
+					position: 0,
+					name: "selected".into(),
+					kind: 0,
+					recipients: vec![],
+					last_message: None,
+					icon: None,
+					member_list_id: None,
+					tags: None,
+					message_count: None,
+				},
+				Channel {
+					id: Id(2),
+					guild: Some(Id(10)),
+					parent_id: None,
+					position: 1,
+					name: "other".into(),
+					kind: 0,
+					recipients: vec![],
+					last_message: None,
+					icon: None,
+					member_list_id: None,
+					tags: None,
+					message_count: None,
+				},
+			],
+			..State::default()
+		};
+		let before = state.timeline_revision();
+		let mut off_channel = crate::tests::message(10);
+		off_channel.channel = Id(2);
+		state.apply(Envelope {
+			generation: state.generation,
+			event: Event::Message(off_channel),
+		});
+		assert_eq!(state.timeline_revision(), before);
+		let mut on_channel = crate::tests::message(11);
+		on_channel.channel = Id(1);
+		state.apply(Envelope {
+			generation: state.generation,
+			event: Event::Message(on_channel),
+		});
+		assert_eq!(state.timeline_revision(), before + 1);
 	}
 }

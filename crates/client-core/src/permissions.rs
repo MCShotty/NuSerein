@@ -16,6 +16,11 @@ const DECISION_BYTES: usize = 128;
 pub struct Permissions {
 	cache: RefCell<BTreeMap<(Id, Id, Id), Decision>>,
 	decision_limit: usize,
+	revision: u64,
+	metadata_bytes: usize,
+	role_count: usize,
+	overwrite_count: usize,
+	tracked_counts: Option<(usize, usize)>,
 	pub guilds: BTreeMap<Id, p::Guild>,
 	pub channels: BTreeMap<Id, p::Channel>,
 }
@@ -32,6 +37,11 @@ impl Clone for Permissions {
 			channels: self.channels.clone(),
 			cache: RefCell::default(),
 			decision_limit: self.decision_limit,
+			revision: self.revision,
+			metadata_bytes: self.metadata_bytes,
+			role_count: self.role_count,
+			overwrite_count: self.overwrite_count,
+			tracked_counts: self.tracked_counts,
 		}
 	}
 }
@@ -151,10 +161,85 @@ impl Permissions {
 		);
 		bits
 	}
+	fn guild_valid(g: &p::Guild) -> bool {
+		g.id.0 != 0
+			&& g.roles.as_ref().is_none_or(|roles| {
+				roles.len() <= 512
+					&& roles
+						.iter()
+						.all(|role| role.name.chars().count() <= 100 && role.colors().valid())
+			}) && g
+			.member
+			.as_ref()
+			.is_none_or(|member| member.roles.len() <= 512)
+	}
+	fn channel_valid(c: &p::Channel) -> bool {
+		c.id.0 != 0
+			&& c.guild.0 != 0
+			&& c.overwrites
+				.as_ref()
+				.is_none_or(|overwrites| overwrites.len() <= 1000)
+	}
+	fn sync_totals(&mut self) {
+		self.metadata_bytes = self.guilds.values().map(p::Guild::bytes).sum::<usize>()
+			+ self.channels.values().map(p::Channel::bytes).sum::<usize>();
+		self.role_count = self
+			.guilds
+			.values()
+			.map(|g| g.roles.as_ref().map_or(0, Vec::len))
+			.sum();
+		self.overwrite_count = self
+			.channels
+			.values()
+			.map(|c| c.overwrites.as_ref().map_or(0, Vec::len))
+			.sum();
+		self.tracked_counts = Some((self.guilds.len(), self.channels.len()));
+	}
+	pub fn revision(&self) -> u64 {
+		self.revision
+	}
+	pub(crate) fn remove_guild(&mut self, id: &Id) {
+		if let Some(old) = self.guilds.remove(id) {
+			self.revision = self.revision.wrapping_add(1);
+			if self
+				.tracked_counts
+				.is_some_and(|(g, c)| g == self.guilds.len() + 1 && c == self.channels.len())
+			{
+				self.metadata_bytes = self.metadata_bytes.saturating_sub(old.bytes());
+				self.role_count = self
+					.role_count
+					.saturating_sub(old.roles.as_ref().map_or(0, Vec::len));
+				self.tracked_counts = Some((self.guilds.len(), self.channels.len()));
+			} else {
+				self.tracked_counts = None;
+			}
+		}
+	}
+	pub(crate) fn remove_channel(&mut self, id: &Id) {
+		if let Some(old) = self.channels.remove(id) {
+			self.revision = self.revision.wrapping_add(1);
+			if self
+				.tracked_counts
+				.is_some_and(|(g, c)| g == self.guilds.len() && c == self.channels.len() + 1)
+			{
+				self.metadata_bytes = self.metadata_bytes.saturating_sub(old.bytes());
+				self.overwrite_count = self
+					.overwrite_count
+					.saturating_sub(old.overwrites.as_ref().map_or(0, Vec::len));
+				self.tracked_counts = Some((self.guilds.len(), self.channels.len()));
+			} else {
+				self.tracked_counts = None;
+			}
+		}
+	}
 	pub fn bytes(&self) -> usize {
+		let entry_overhead = (self.guilds.len() + self.channels.len()) * 64;
+		if self.tracked_counts == Some((self.guilds.len(), self.channels.len())) {
+			return self.metadata_bytes + entry_overhead;
+		}
 		self.guilds.values().map(p::Guild::bytes).sum::<usize>()
 			+ self.channels.values().map(p::Channel::bytes).sum::<usize>()
-			+ (self.guilds.len() + self.channels.len()) * 64
+			+ entry_overhead
 	}
 	fn valid(&self) -> bool {
 		self.guilds.len() + self.channels.len() <= crate::MAX_NAV
@@ -171,28 +256,14 @@ impl Permissions {
 				.map(|c| c.overwrites.as_ref().map_or(0, Vec::len))
 				.sum::<usize>()
 				<= model::account::MAX_OVERWRITES
-			&& self.guilds.values().all(|g| {
-				g.id.0 != 0
-					&& g.roles.as_ref().is_none_or(|roles| {
-						roles.len() <= 512
-							&& roles.iter().all(|role| {
-								role.name.chars().count() <= 100 && role.colors().valid()
-							})
-					}) && g
-					.member
-					.as_ref()
-					.is_none_or(|member| member.roles.len() <= 512)
-			}) && self.channels.values().all(|c| {
-			c.id.0 != 0
-				&& c.guild.0 != 0
-				&& c.overwrites
-					.as_ref()
-					.is_none_or(|overwrites| overwrites.len() <= 1000)
-		})
+			&& self.guilds.values().all(Self::guild_valid)
+			&& self.channels.values().all(Self::channel_valid)
 	}
 	pub fn replace(&mut self, snapshot: p::Snapshot) -> Result<(), &'static str> {
+		let next_revision = self.revision.wrapping_add(1);
 		let mut next = Self::default();
 		next.update(Event::Snapshot(snapshot))?;
+		next.revision = next_revision;
 		*self = next;
 		Ok(())
 	}
@@ -200,6 +271,16 @@ impl Permissions {
 		self.update_changed(event).map(|_| ())
 	}
 	fn update_changed(&mut self, event: Event) -> Result<bool, &'static str> {
+		let was_tracked = self.tracked_counts == Some((self.guilds.len(), self.channels.len()));
+		if !was_tracked {
+			self.sync_totals();
+		}
+		let saved_totals = (
+			self.metadata_bytes,
+			self.role_count,
+			self.overwrite_count,
+			self.tracked_counts,
+		);
 		let guild_ids: BTreeSet<Id> = match &event {
 			Event::Snapshot(snapshot) => snapshot.guilds.iter().map(|guild| guild.id).collect(),
 			Event::Guild(guild) => [guild.id].into(),
@@ -244,7 +325,53 @@ impl Permissions {
 			.iter()
 			.map(|id| (*id, self.channels.get(id).cloned()))
 			.collect();
-		if let Err(error) = self.update_in_place(event) {
+		let apply_result = self.apply_in_place(event).and_then(|()| {
+			let mut delta_valid = true;
+			for (id, old) in &guilds {
+				if let Some(old) = old {
+					self.metadata_bytes = self.metadata_bytes.saturating_sub(old.bytes());
+					self.role_count = self
+						.role_count
+						.saturating_sub(old.roles.as_ref().map_or(0, Vec::len));
+				}
+				if let Some(new) = self.guilds.get(id) {
+					self.metadata_bytes = self.metadata_bytes.saturating_add(new.bytes());
+					self.role_count = self
+						.role_count
+						.saturating_add(new.roles.as_ref().map_or(0, Vec::len));
+					delta_valid &= Self::guild_valid(new);
+				}
+			}
+			for (id, old) in &channels {
+				if let Some(old) = old {
+					self.metadata_bytes = self.metadata_bytes.saturating_sub(old.bytes());
+					self.overwrite_count = self
+						.overwrite_count
+						.saturating_sub(old.overwrites.as_ref().map_or(0, Vec::len));
+				}
+				if let Some(new) = self.channels.get(id) {
+					self.metadata_bytes = self.metadata_bytes.saturating_add(new.bytes());
+					self.overwrite_count = self
+						.overwrite_count
+						.saturating_add(new.overwrites.as_ref().map_or(0, Vec::len));
+					delta_valid &= Self::channel_valid(new);
+				}
+			}
+			self.tracked_counts = Some((self.guilds.len(), self.channels.len()));
+			let within_bounds = delta_valid
+				&& self.guilds.len() + self.channels.len() <= crate::MAX_NAV
+				&& self.bytes() + MIN_DECISIONS * DECISION_BYTES <= MAX_BYTES
+				&& self.role_count <= model::account::MAX_ROLES
+				&& self.overwrite_count <= model::account::MAX_OVERWRITES
+				&& (was_tracked || self.valid());
+			if !within_bounds {
+				return Err("Permission metadata exceeds safe capacity");
+			}
+			self.decision_limit = (MAX_BYTES.saturating_sub(self.bytes()) / DECISION_BYTES)
+				.clamp(MIN_DECISIONS, MAX_DECISIONS);
+			Ok(())
+		});
+		if let Err(error) = apply_result {
 			for (id, old) in guilds {
 				if let Some(old) = old {
 					self.guilds.insert(id, old);
@@ -259,6 +386,12 @@ impl Permissions {
 					self.channels.remove(&id);
 				}
 			}
+			(
+				self.metadata_bytes,
+				self.role_count,
+				self.overwrite_count,
+				self.tracked_counts,
+			) = saved_totals;
 			return Err(error);
 		}
 		let changed = guilds
@@ -268,6 +401,9 @@ impl Permissions {
 				.iter()
 				.any(|(id, old)| self.channels.get(id) != old.as_ref());
 		let limit = self.decision_limit.max(MIN_DECISIONS);
+		if changed {
+			self.revision = self.revision.wrapping_add(1);
+		}
 		let cache = self.cache.get_mut();
 		// Decisions are pure functions of the guild and channel records, so an event that left
 		// them equal (a repeated member or role sync) keeps every cached decision valid.
@@ -282,7 +418,7 @@ impl Permissions {
 		}
 		Ok(changed)
 	}
-	fn update_in_place(&mut self, event: Event) -> Result<(), &'static str> {
+	fn apply_in_place(&mut self, event: Event) -> Result<(), &'static str> {
 		let next = self;
 		match event {
 			Event::Snapshot(snapshot) => {
@@ -412,11 +548,6 @@ impl Permissions {
 				next.channels.retain(|_, channel| channel.guild != guild);
 			}
 		}
-		if !next.valid() {
-			return Err("Permission metadata exceeds safe capacity");
-		}
-		next.decision_limit = (MAX_BYTES.saturating_sub(next.bytes()) / DECISION_BYTES)
-			.clamp(MIN_DECISIONS, MAX_DECISIONS);
 		Ok(())
 	}
 	fn update_member(&mut self, guild: Id, roles: Patch<Vec<Id>>, timeout_until: Patch<i64>) {
@@ -626,19 +757,28 @@ impl State {
 		else {
 			return (None, None);
 		};
-		let assigned: BTreeSet<_> = member_roles.iter().copied().collect();
-		let assigned = roles
-			.iter()
-			.filter(|role| role.id != guild && assigned.contains(&role.id));
-		(
-			assigned
-				.clone()
-				.filter(|role| role.hoist)
-				.max_by(|a, b| a.cmp_hierarchy(b)),
-			assigned
-				.filter(|role| role.color != 0)
-				.max_by(|a, b| a.cmp_hierarchy(b)),
-		)
+		let mut hoist: Option<&p::Role> = None;
+		let mut colored: Option<&p::Role> = None;
+		for role in roles {
+			if role.id == guild || (!role.hoist && role.color == 0) {
+				continue;
+			}
+			if !member_roles.contains(&role.id) {
+				continue;
+			}
+			if role.hoist
+				&& hoist.is_none_or(|best| role.cmp_hierarchy(best) == std::cmp::Ordering::Greater)
+			{
+				hoist = Some(role);
+			}
+			if role.color != 0
+				&& colored
+					.is_none_or(|best| role.cmp_hierarchy(best) == std::cmp::Ordering::Greater)
+			{
+				colored = Some(role);
+			}
+		}
+		(hoist, colored)
 	}
 }
 

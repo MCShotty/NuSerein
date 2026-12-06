@@ -27,10 +27,8 @@ impl State {
 			&& self.can_read_history(parent)
 			&& (kind != Kind::Private
 				|| self.permission(parent, model::permissions::MANAGE_THREADS) == Some(true))
-			&& self.channels.iter().any(|c| {
-				c.id == parent
-					&& c.guild
-						.is_some_and(|guild| self.guilds.iter().any(|g| g.id == guild))
+			&& self.channel(parent).is_some_and(|c| {
+				c.guild.is_some_and(|guild| self.guild(guild).is_some())
 					&& match kind {
 						Kind::Public => matches!(c.kind, 0 | 5 | 15 | 16),
 						Kind::Private | Kind::JoinedPrivate => c.kind == 0,

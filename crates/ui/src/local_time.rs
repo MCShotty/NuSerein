@@ -204,7 +204,7 @@ fn format_clock(at: time::OffsetDateTime, seconds: bool, twelve: bool) -> String
 
 /// Shifts `instant` to the local offset in effect at that moment; falls back to UTC.
 pub fn local(instant: time::OffsetDateTime) -> time::OffsetDateTime {
-	zone::convert(&zone::display_zone(), instant)
+	zone::with_display_zone(|zone| zone::convert(zone, instant))
 }
 
 /// Current wall-clock time in the local zone.
