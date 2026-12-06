@@ -966,7 +966,7 @@ fn quality_pill(ui: &egui::Ui, stage: Rect, quality: Quality) {
 			egui::pos2(pill.right() - size.y / 2.0, pill.bottom() - 1.0),
 		);
 		let sweep = track.width() * 0.3;
-		let animate = ui.style().animation_time > 0.0;
+		let animate = ui.style().animation_time > 0.0 && ui.input(|input| input.focused);
 		let bar = if animate {
 			let phase = (ui.input(|input| input.time) % 1.2 / 1.2) as f32;
 			let left = track.left() - sweep + (track.width() + sweep) * phase;

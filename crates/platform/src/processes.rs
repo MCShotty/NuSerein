@@ -20,9 +20,9 @@ fn effective_uid() -> u32 {
 	unsafe { geteuid() }
 }
 
-/// Reads stdout incrementally. Failure kills and reaps the helper without a retained reader thread.
+/// Reads stdout incrementally on the caller's Tokio runtime. Failure kills and reaps the helper.
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", test))]
-pub(crate) fn command_output(
+pub(crate) async fn command_output_async(
 	command: std::process::Command,
 	max_bytes: usize,
 	deadline: std::time::Duration,
@@ -30,61 +30,74 @@ pub(crate) fn command_output(
 	use std::io;
 	use std::process::Stdio;
 	use tokio::io::AsyncReadExt;
+	let mut command = tokio::process::Command::from(command);
+	let mut child = command
+		.stdin(Stdio::null())
+		.stdout(Stdio::piped())
+		.stderr(Stdio::null())
+		.kill_on_drop(true)
+		.spawn()?;
+	let mut stdout = child
+		.stdout
+		.take()
+		.ok_or_else(|| io::Error::other("process list is unavailable"))?;
+	let result = tokio::time::timeout(deadline, async {
+		let mut output = Vec::with_capacity(max_bytes.min(4096));
+		let mut buffer = [0_u8; 4096];
+		loop {
+			let count = stdout.read(&mut buffer).await?;
+			if count == 0 {
+				break;
+			}
+			if output.len().saturating_add(count) > max_bytes {
+				return Err(io::Error::other("process list is too large"));
+			}
+			output.extend_from_slice(&buffer[..count]);
+		}
+		if !child.wait().await?.success() {
+			return Err(io::Error::other("process list is unavailable"));
+		}
+		Ok(output)
+	})
+	.await;
+	match result {
+		Ok(Ok(output)) => Ok(output),
+		failure => {
+			let error = match failure {
+				Ok(Err(error)) => error,
+				Err(_) => io::Error::new(io::ErrorKind::TimedOut, "process list timed out"),
+				Ok(Ok(_)) => unreachable!(),
+			};
+			let _ = child.start_kill();
+			let _ = tokio::time::timeout(std::time::Duration::from_millis(500), child.wait()).await;
+			Err(error)
+		}
+	}
+}
+
+/// Reads stdout incrementally. Failure kills and reaps the helper without a retained reader thread.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", test))]
+pub(crate) fn command_output(
+	command: std::process::Command,
+	max_bytes: usize,
+	deadline: std::time::Duration,
+) -> std::io::Result<Vec<u8>> {
 	let runtime = tokio::runtime::Builder::new_current_thread()
 		.enable_all()
 		.build()?;
-	runtime.block_on(async move {
-		let mut command = tokio::process::Command::from(command);
-		let mut child = command
-			.stdin(Stdio::null())
-			.stdout(Stdio::piped())
-			.stderr(Stdio::null())
-			.kill_on_drop(true)
-			.spawn()?;
-		let mut stdout = child
-			.stdout
-			.take()
-			.ok_or_else(|| io::Error::other("process list is unavailable"))?;
-		let result = tokio::time::timeout(deadline, async {
-			let mut output = Vec::with_capacity(max_bytes.min(4096));
-			let mut buffer = [0_u8; 4096];
-			loop {
-				let count = stdout.read(&mut buffer).await?;
-				if count == 0 {
-					break;
-				}
-				if output.len().saturating_add(count) > max_bytes {
-					return Err(io::Error::other("process list is too large"));
-				}
-				output.extend_from_slice(&buffer[..count]);
-			}
-			if !child.wait().await?.success() {
-				return Err(io::Error::other("process list is unavailable"));
-			}
-			Ok(output)
-		})
-		.await;
-		match result {
-			Ok(Ok(output)) => Ok(output),
-			failure => {
-				let error = match failure {
-					Ok(Err(error)) => error,
-					Err(_) => io::Error::new(io::ErrorKind::TimedOut, "process list timed out"),
-					Ok(Ok(_)) => unreachable!(),
-				};
-				let _ = child.start_kill();
-				let _ =
-					tokio::time::timeout(std::time::Duration::from_millis(500), child.wait()).await;
-				Err(error)
-			}
-		}
-	})
+	runtime.block_on(command_output_async(command, max_bytes, deadline))
 }
 
 /// Executable paths of the processes visible to this user, in no particular order.
 /// A partial list is normal: processes exit while the table is read.
 pub fn running() -> std::io::Result<Vec<String>> {
 	native::running()
+}
+
+/// Async counterpart of [`running`] that reuses the caller's Tokio runtime instead of
+/// creating a fresh runtime on every poll tick.
+pub async fn running_async() -> std::io::Result<Vec<String>> {
+	native::running_async().await
 }
 
 fn accept(path: &str, into: &mut Vec<String>) {
@@ -100,12 +113,16 @@ fn accept(path: &str, into: &mut Vec<String>) {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn accept_cmdline(reader: impl std::io::Read, into: &mut Vec<String>) -> std::io::Result<()> {
+fn accept_cmdline_into(
+	reader: impl std::io::Read,
+	bytes: &mut Vec<u8>,
+	into: &mut Vec<String>,
+) -> std::io::Result<()> {
 	use std::io::Read;
 
 	// One extra byte distinguishes an overlong argv[0] from an exactly bounded path.
-	let mut bytes = Vec::with_capacity(MAX_PATH + 1);
-	reader.take((MAX_PATH + 1) as u64).read_to_end(&mut bytes)?;
+	bytes.clear();
+	reader.take((MAX_PATH + 1) as u64).read_to_end(bytes)?;
 	if let Some(first) = bytes.split(|byte| *byte == 0).next()
 		&& first.len() <= MAX_PATH
 		&& let Ok(first) = std::str::from_utf8(first)
@@ -113,6 +130,12 @@ fn accept_cmdline(reader: impl std::io::Read, into: &mut Vec<String>) -> std::io
 		accept(first, into);
 	}
 	Ok(())
+}
+
+#[cfg(test)]
+fn accept_cmdline(reader: impl std::io::Read, into: &mut Vec<String>) -> std::io::Result<()> {
+	let mut bytes = Vec::with_capacity(MAX_PATH + 1);
+	accept_cmdline_into(reader, &mut bytes, into)
 }
 
 /// `"image.exe","1234","Console","1","12,345 K"`: the image name, unless it runs in the
@@ -127,12 +150,15 @@ fn interactive_image(line: &str) -> Option<&str> {
 
 #[cfg(target_os = "linux")]
 mod native {
-	use super::{MAX_PROCESSES, accept, accept_cmdline, effective_uid};
+	use super::{MAX_PATH, MAX_PROCESSES, accept, accept_cmdline_into, effective_uid};
 	use std::fs;
 	use std::io::Read;
 	use std::os::fd::AsRawFd;
 	use std::path::{Path, PathBuf};
 	const MAX_STATUS: usize = 4096;
+	/// `Uid:` appears within the first ~260 bytes of `/proc/<pid>/status`; read one small
+	/// chunk first to avoid copying the rest of the proc file for non-matching PIDs.
+	const STATUS_HEAD: usize = 512;
 
 	/// `/proc/<pid>/exe` is the real image; `cmdline`'s first word covers interpreted
 	/// launches (and Wine/Proton, where the Windows executable only appears there).
@@ -145,8 +171,16 @@ mod native {
 		Ok(scan(entries, owner))
 	}
 
+	pub async fn running_async() -> std::io::Result<Vec<String>> {
+		tokio::task::spawn_blocking(running)
+			.await
+			.map_err(|_| std::io::Error::other("process scan cancelled"))?
+	}
+
 	pub(super) fn scan(entries: impl IntoIterator<Item = PathBuf>, owner: u32) -> Vec<String> {
 		let mut paths = Vec::new();
+		let mut status_buf = Vec::with_capacity(STATUS_HEAD);
+		let mut cmdline_buf = Vec::with_capacity(MAX_PATH + 1);
 		for directory in entries.into_iter().take(MAX_PROCESSES) {
 			if paths.len() >= MAX_PROCESSES {
 				break;
@@ -163,19 +197,29 @@ mod native {
 				continue;
 			};
 			let directory = PathBuf::from(format!("/proc/self/fd/{}", handle.as_raw_fd()));
-			if owner_of(&directory) != Some(owner) {
+			if owner_of(&directory, &mut status_buf) != Some(owner) {
 				continue;
 			}
-			append(&directory, &mut paths);
+			append(&directory, &mut cmdline_buf, &mut paths);
 		}
 		paths
 	}
 
-	fn owner_of(directory: &Path) -> Option<u32> {
-		let file = fs::File::open(directory.join("status")).ok()?;
-		let mut status = Vec::with_capacity(1024);
-		file.take(MAX_STATUS as u64).read_to_end(&mut status).ok()?;
-		status_owner(&status)
+	fn owner_of(directory: &Path, status: &mut Vec<u8>) -> Option<u32> {
+		let mut file = fs::File::open(directory.join("status")).ok()?;
+		status.clear();
+		let mut head = [0_u8; STATUS_HEAD];
+		let n = file.read(&mut head).ok()?;
+		status.extend_from_slice(&head[..n]);
+		if let Some(uid) = status_owner(status) {
+			return Some(uid);
+		}
+		if n == STATUS_HEAD {
+			let remaining = (MAX_STATUS - STATUS_HEAD) as u64;
+			let _ = file.take(remaining).read_to_end(status);
+			return status_owner(status);
+		}
+		None
 	}
 
 	pub(super) fn status_owner(status: &[u8]) -> Option<u32> {
@@ -190,7 +234,7 @@ mod native {
 			.ok()
 	}
 
-	fn append(directory: &Path, paths: &mut Vec<String>) {
+	fn append(directory: &Path, cmdline_buf: &mut Vec<u8>, paths: &mut Vec<String>) {
 		if let Ok(target) = fs::read_link(directory.join("exe"))
 			&& let Some(target) = target.to_str()
 		{
@@ -198,7 +242,7 @@ mod native {
 		}
 		// Bounded read: a command line may be megabytes, but only argv[0] is used.
 		if let Ok(cmdline) = fs::File::open(directory.join("cmdline")) {
-			let _ = accept_cmdline(cmdline, paths);
+			let _ = accept_cmdline_into(cmdline, cmdline_buf, paths);
 		}
 	}
 }
@@ -206,13 +250,12 @@ mod native {
 #[cfg(target_os = "macos")]
 mod native {
 	use super::{
-		COMMAND_TIMEOUT, MAX_OUTPUT, MAX_PROCESSES, accept, command_output, effective_uid,
+		COMMAND_TIMEOUT, MAX_OUTPUT, MAX_PROCESSES, accept, command_output, command_output_async,
+		effective_uid,
 	};
 	use std::process::Command;
 
-	/// `ps` reports executable paths owned by this effective user, without
-	/// arguments and without the private-API entitlements a direct sysctl walk needs.
-	pub fn running() -> std::io::Result<Vec<String>> {
+	fn ps_command() -> Command {
 		let mut command = Command::new("/bin/ps");
 		// macOS's legacy BSD -u is a formatting flag; POSIX mode makes it a UID filter.
 		command.env("COMMAND_MODE", "unix2003").args([
@@ -221,42 +264,65 @@ mod native {
 			"-o",
 			"comm=",
 		]);
-		let output = command_output(command, MAX_OUTPUT, COMMAND_TIMEOUT)?;
+		command
+	}
+
+	fn parse_output(output: &[u8]) -> Vec<String> {
 		let mut paths = Vec::new();
-		for line in String::from_utf8_lossy(&output).lines().take(MAX_PROCESSES) {
+		for line in String::from_utf8_lossy(output).lines().take(MAX_PROCESSES) {
 			if paths.len() >= MAX_PROCESSES {
 				break;
 			}
 			accept(line, &mut paths);
 		}
-		Ok(paths)
+		paths
+	}
+
+	/// `ps` reports executable paths owned by this effective user, without
+	/// arguments and without the private-API entitlements a direct sysctl walk needs.
+	pub fn running() -> std::io::Result<Vec<String>> {
+		let output = command_output(ps_command(), MAX_OUTPUT, COMMAND_TIMEOUT)?;
+		Ok(parse_output(&output))
+	}
+
+	pub async fn running_async() -> std::io::Result<Vec<String>> {
+		let output = command_output_async(ps_command(), MAX_OUTPUT, COMMAND_TIMEOUT).await?;
+		Ok(parse_output(&output))
 	}
 }
 
 #[cfg(target_os = "windows")]
 mod native {
 	use super::{
-		COMMAND_TIMEOUT, MAX_OUTPUT, MAX_PROCESSES, accept, command_output, interactive_image,
+		COMMAND_TIMEOUT, MAX_OUTPUT, MAX_PROCESSES, accept, command_output, command_output_async,
+		interactive_image,
 	};
 	use std::os::windows::process::CommandExt;
 	use std::process::Command;
+	use std::sync::OnceLock;
 
 	const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-	/// `tasklist` lists this account's images without opening another process' handle. Paths are
-	/// unavailable this way, which is fine: detectable entries are image names on Windows.
-	/// Session 0 holds only services, never a game the user is playing; Intel's `LMS.exe`
-	/// service there otherwise matches "Last Man Standing".
-	pub fn running() -> std::io::Result<Vec<String>> {
-		let account = current_account()?;
+	fn tasklist_command() -> std::io::Result<Command> {
+		static ACCOUNT: OnceLock<String> = OnceLock::new();
+		let account = match ACCOUNT.get() {
+			Some(account) => account.as_str(),
+			None => {
+				let resolved = current_account()?;
+				ACCOUNT.get_or_init(|| resolved).as_str()
+			}
+		};
 		let filter = format!("USERNAME eq {account}");
 		let mut command = Command::new(crate::windows_system32()?.join("tasklist.exe"));
 		command
 			.args(["/nh", "/fo", "csv", "/fi", &filter])
 			.creation_flags(CREATE_NO_WINDOW);
-		let output = command_output(command, MAX_OUTPUT, COMMAND_TIMEOUT)?;
+		Ok(command)
+	}
+
+	fn parse_output(output: &[u8]) -> Vec<String> {
 		let mut paths = Vec::new();
-		for line in String::from_utf8_lossy(&output).lines().take(MAX_PROCESSES) {
+		for line in String::from_utf8_lossy(output).lines().take(MAX_PROCESSES) {
 			if paths.len() >= MAX_PROCESSES {
 				break;
 			}
@@ -264,7 +330,21 @@ mod native {
 				accept(name, &mut paths);
 			}
 		}
-		Ok(paths)
+		paths
+	}
+
+	/// `tasklist` lists this account's images without opening another process' handle. Paths are
+	/// unavailable this way, which is fine: detectable entries are image names on Windows.
+	/// Session 0 holds only services, never a game the user is playing; Intel's `LMS.exe`
+	/// service there otherwise matches "Last Man Standing".
+	pub fn running() -> std::io::Result<Vec<String>> {
+		let output = command_output(tasklist_command()?, MAX_OUTPUT, COMMAND_TIMEOUT)?;
+		Ok(parse_output(&output))
+	}
+
+	pub async fn running_async() -> std::io::Result<Vec<String>> {
+		let output = command_output_async(tasklist_command()?, MAX_OUTPUT, COMMAND_TIMEOUT).await?;
+		Ok(parse_output(&output))
 	}
 
 	#[allow(unsafe_code)]

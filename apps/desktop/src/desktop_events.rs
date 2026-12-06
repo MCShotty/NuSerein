@@ -1408,8 +1408,14 @@ impl Desktop {
 
 		#[cfg(target_os = "linux")]
 		if self.login.is_some() {
-			ctx.request_repaint_after(self.frame_period().unwrap_or(Duration::from_millis(16)));
+			let wait = if ctx.input(|input| input.focused) {
+				Duration::from_millis(33)
+			} else {
+				Duration::from_millis(100)
+			};
+			ctx.request_repaint_after(wait);
 		}
+		#[cfg(not(target_os = "linux"))]
 		if self.login.is_some() {
 			ctx.request_repaint_after(Duration::from_secs(1));
 		}

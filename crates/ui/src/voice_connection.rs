@@ -1429,7 +1429,9 @@ impl MessagingUi {
 			open = false;
 		}
 		self.voice_connection_view.debug_open = open;
-		ctx.request_repaint_after(Duration::from_secs(1));
+		if open && ctx.input(|input| input.focused) {
+			ctx.request_repaint_after(Duration::from_secs(1));
+		}
 	}
 
 	/// Explicit offline preview data; never read from a real transport or account.

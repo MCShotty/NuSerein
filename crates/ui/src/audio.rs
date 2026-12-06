@@ -338,7 +338,9 @@ impl AudioUi {
 				*channel == message.channel && *id == message.id && file == attachment
 			}) {
 			self.seen = true;
-			if matches!(state, AudioState::Playing | AudioState::Loading) {
+			if matches!(state, AudioState::Playing | AudioState::Loading)
+				&& ui.input(|input| input.focused)
+			{
 				ui.ctx()
 					.request_repaint_after(std::time::Duration::from_millis(100));
 			}

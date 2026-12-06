@@ -5,6 +5,7 @@ use std::sync::{
 	atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 	mpsc::{self, SyncSender},
 };
+#[cfg(test)]
 use std::time::Duration;
 
 pub fn choose(host: &cpal::Host, selected: Option<&str>) -> Result<cpal::Device, &'static str> {
@@ -37,6 +38,7 @@ pub struct StreamRoute {
 	pub sender: SyncSender<discord_voice::Frame>,
 	selected: tokio::sync::watch::Sender<Option<String>>,
 	controls: crate::video::output::Controls,
+	wake_frames: Arc<std::sync::atomic::AtomicUsize>,
 	finished: Arc<AtomicBool>,
 }
 impl StreamRoute {
@@ -54,6 +56,8 @@ impl StreamRoute {
 			revision: Arc::new(AtomicU64::new(0)),
 		};
 		let gate = controls.clone();
+		let wake_frames = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+		let wake_count = wake_frames.clone();
 		let finished = Arc::new(AtomicBool::new(false));
 		let completed = finished.clone();
 		std::thread::Builder::new()
@@ -63,12 +67,35 @@ impl StreamRoute {
 				let mut output = None;
 				let mut paused = false;
 				let mut revision = 0;
+				let consume_wake = |frame: &discord_voice::Frame| {
+					*frame == [0.0; 960]
+						&& wake_count
+							.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+							.is_ok()
+				};
 				while !gate.cancelled.load(Ordering::Acquire) {
+					let Ok(first) = receive.recv() else {
+						break;
+					};
+					let mut frame = (!consume_wake(&first)).then_some(first);
+					// Prefer current audio over a network burst; never replay a backlog after mute.
+					for _ in 0..8 {
+						match receive.try_recv() {
+							Ok(newer) => {
+								if !consume_wake(&newer) {
+									frame = Some(newer);
+								}
+							}
+							Err(_) => break,
+						}
+					}
 					let preference = selection.borrow_and_update().clone();
 					let latest_revision = gate.revision.load(Ordering::Acquire);
 					let muted = gate.paused.load(Ordering::Acquire);
 					let changed_device = current != preference;
-					if changed_device || paused != muted || latest_revision != revision {
+					let state_changed =
+						changed_device || paused != muted || latest_revision != revision;
+					if state_changed {
 						output = None;
 						if changed_device {
 							gate.failed.store(false, Ordering::Release);
@@ -76,23 +103,17 @@ impl StreamRoute {
 						current = preference;
 						paused = muted;
 						revision = latest_revision;
-						for _ in 0..8 {
-							if receive.try_recv().is_err() {
-								break;
-							}
-						}
 					}
-					let Ok(mut frame) = receive.recv_timeout(Duration::from_millis(20)) else {
+					if gate.cancelled.load(Ordering::Acquire) {
+						break;
+					}
+					let Some(frame) = frame else {
 						continue;
 					};
-					// Prefer current audio over a network burst; never replay a backlog after mute.
-					for _ in 0..8 {
-						match receive.try_recv() {
-							Ok(newer) => frame = newer,
-							Err(_) => break,
-						}
+					if muted || changed_device {
+						continue;
 					}
-					// Selection can change while recv_timeout or a native open is pending.
+					// Selection can change while waiting or a native open is pending.
 					// Discard this packet instead of sending it through the previous route.
 					if *selection.borrow() != current
 						|| gate.revision.load(Ordering::Acquire) != revision
@@ -145,13 +166,26 @@ impl StreamRoute {
 			sender,
 			selected,
 			controls,
+			wake_frames,
 			finished,
 		})
 	}
+	fn wake(&self) {
+		self.wake_frames.fetch_add(1, Ordering::AcqRel);
+		if self.sender.try_send([0.0; 960]).is_err() {
+			let _ = self
+				.wake_frames
+				.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+		}
+	}
 	pub fn configure(&self, selected: &Option<String>, volume: u16, deafened: bool) {
 		let paused = deafened || volume == 0;
+		let mut need_wake = false;
 		if self.controls.paused.swap(paused, Ordering::AcqRel) != paused {
 			self.controls.revision.fetch_add(1, Ordering::AcqRel);
+			if paused {
+				need_wake = true;
+			}
 		}
 		self.selected.send_if_modified(|current| {
 			if current == selected {
@@ -159,6 +193,7 @@ impl StreamRoute {
 			} else {
 				self.controls.revision.fetch_add(1, Ordering::AcqRel);
 				current.clone_from(selected);
+				need_wake = true;
 				true
 			}
 		});
@@ -166,12 +201,16 @@ impl StreamRoute {
 			(f32::from(volume.min(200)) / 100.0).to_bits(),
 			Ordering::Release,
 		);
+		if need_wake {
+			self.wake();
+		}
 	}
 	pub fn failed(&self) -> bool {
 		self.controls.failed.load(Ordering::Acquire)
 	}
 	pub fn cancel(&self) {
 		self.controls.cancelled.store(true, Ordering::Release);
+		self.wake();
 	}
 	pub fn finished(&self) -> bool {
 		self.finished.load(Ordering::Acquire)

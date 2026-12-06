@@ -79,8 +79,10 @@ impl Avatars {
 			}
 		}
 		let _ = ctx;
-		if let Some((used, texture)) = self.textures.get_mut(key) {
+		let pass = self.pass.max(1);
+		if let Some((used, texture, painted_pass)) = self.textures.get_mut(key) {
 			*used = Instant::now();
+			*painted_pass = pass;
 			return Some(texture.clone());
 		}
 		if !demo {
@@ -159,8 +161,10 @@ impl Avatars {
 		if hovered && !demo && self.animate_gifs {
 			let animated = nameplate.animated_key();
 			if self.textures.contains_key(&animated) {
-				if let Some((used, _)) = self.textures.get_mut(&animated) {
+				let pass = self.pass.max(1);
+				if let Some((used, _, painted_pass)) = self.textures.get_mut(&animated) {
 					*used = Instant::now();
+					*painted_pass = pass;
 				}
 				if let Some(frame) = self.advance_animation(ui.ctx(), &animated, true) {
 					texture = Some(frame);
@@ -305,22 +309,39 @@ impl Avatars {
 		};
 		let timeline = timeline.as_millis() as u64;
 		let mut next: Option<u64> = None;
+		let mut schedule = |at: u64| {
+			next = Some(next.map_or(at, |current| current.min(at)));
+		};
 		for layer in &effect.layers {
 			let Some(local) = layer.local_ms(timeline) else {
 				if let Some(at) = layer.next_visible_ms(timeline) {
-					next = Some(next.map_or(at, |next| next.min(at)));
+					schedule(at);
 				}
 				continue;
 			};
-			next = Some(timeline);
+			// Finite visibility windows hide at `duration + 1` ms past the current window start.
+			let hide_at = if !layer.looping || layer.loop_delay_ms > 0 {
+				Some(
+					timeline
+						.saturating_add(u64::from(layer.duration_ms).saturating_sub(local))
+						.saturating_add(1),
+				)
+			} else {
+				None
+			};
 			let key = layer.asset.key();
 			let Some(still) = self.cosmetic(ui.ctx(), &key, demo) else {
+				if let Some(at) = hide_at {
+					schedule(at);
+				}
 				continue;
 			};
+			let mut layer_next = hide_at;
 			let texture = match self.animations.get_mut(&key) {
 				Some(animation) if !animation.total.is_zero() => {
 					let total = animation.total.as_millis().max(1) as u64;
-					let local = if layer.looping && layer.loop_delay_ms == 0 {
+					let holding = !layer.looping && local >= total;
+					let pos = if layer.looping && layer.loop_delay_ms == 0 {
 						// A continuous loop follows the file itself: endless files repeat and
 						// one-shot files (held last frame) stay stopped, never restarting.
 						(timeline - u64::from(layer.start_ms)) % total
@@ -329,7 +350,17 @@ impl Avatars {
 					} else {
 						local.min(total - 1)
 					};
-					animation.seek(ui.ctx(), Duration::from_millis(local))
+					let (texture, remaining) =
+						animation.seek_at(ui.ctx(), Duration::from_millis(pos), false);
+					if !holding {
+						let step_ms = remaining
+							.max(EFFECT_FRAME)
+							.as_millis()
+							.min(u128::from(u64::MAX)) as u64;
+						let frame_at = timeline.saturating_add(step_ms);
+						layer_next = Some(layer_next.map_or(frame_at, |at| at.min(frame_at)));
+					}
+					texture
 				}
 				_ => {
 					// Idle frames were released; decode them again from the disk cache.
@@ -340,16 +371,16 @@ impl Avatars {
 				}
 			}
 			.unwrap_or(still);
+			if let Some(at) = layer_next {
+				schedule(at);
+			}
 			if let Some(shape) = clipped(&texture, place(layer.position, layer.size), clip, tint) {
 				painter.add(shape);
 			}
 		}
-		match next {
-			Some(at) if at <= timeline => ui.ctx().request_repaint_after(EFFECT_FRAME),
-			Some(at) => ui
-				.ctx()
-				.request_repaint_after(Duration::from_millis(at - timeline)),
-			None => {}
+		if let Some(at) = next {
+			let wait = Duration::from_millis(at.saturating_sub(timeline));
+			ui.ctx().request_repaint_after(wait.max(EFFECT_FRAME));
 		}
 	}
 
@@ -937,5 +968,75 @@ mod tests {
 			.min_by(|a, b| a.pos.x.total_cmp(&b.pos.x))
 			.unwrap();
 		assert_eq!(leftmost.color.a(), 0);
+	}
+
+	#[test]
+	fn held_oneshot_effect_layer_does_not_spin_at_1ms() {
+		let ctx = egui::Context::default();
+		let mut avatars = Avatars::default();
+		avatars.set_animation(true);
+		let asset = model::EffectAsset {
+			shop: false,
+			hash: "a".repeat(64),
+		};
+		let key = asset.key();
+		let effect = model::ProfileEffect {
+			sku: model::Id(1),
+			title: "OneShot".into(),
+			label: "OneShot".into(),
+			still: None,
+			layers: vec![model::EffectLayer {
+				asset,
+				looping: false,
+				position: [0, 0],
+				size: [450, 880],
+				start_ms: 0,
+				duration_ms: 5_000,
+				loop_delay_ms: 0,
+				z: 0,
+			}],
+		};
+		avatars.request(key.clone());
+		avatars.take_requests();
+		avatars.accept(
+			&ctx,
+			key.clone(),
+			Some(ColorImage::filled([4, 4], Color32::WHITE)),
+		);
+		avatars.accept_animation(
+			key.clone(),
+			vec![
+				(
+					Duration::from_millis(200),
+					std::sync::Arc::new(ColorImage::filled([4, 4], Color32::RED)),
+				),
+				(
+					Duration::from_millis(200),
+					std::sync::Arc::new(ColorImage::filled([4, 4], Color32::BLUE)),
+				),
+			],
+		);
+		let card = Rect::from_min_size(Pos2::ZERO, vec2(225.0, 440.0));
+		for _ in 0..2 {
+			ctx.run_ui(Default::default(), |_| {})
+				.drop_without_applying_deltas();
+		}
+		// Timeline is at 1000 ms past intro: animation (400 ms) finished and is holding until 5000 ms.
+		let output = ctx.run_ui(Default::default(), |ui| {
+			avatars.paint_effect(
+				ui,
+				&effect,
+				card,
+				Some(Duration::from_millis(model::EFFECT_INTRO_MS + 1_000)),
+				1.0,
+				false,
+			);
+		});
+		let delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+		output.drop_without_applying_deltas();
+		assert!(
+			delay >= Duration::from_millis(3_500),
+			"held one-shot frame must wait until layer hide (~4000ms), got {delay:?}"
+		);
 	}
 }

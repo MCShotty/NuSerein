@@ -29,6 +29,11 @@ impl Playback {
 		self.token = None;
 	}
 
+	/// True when the last successful connections check found a Spotify account sharing activity.
+	pub fn has_linked_connection(&self) -> bool {
+		self.account.is_some()
+	}
+
 	pub fn new() -> Result<Self, Failure> {
 		Ok(Self {
 			client: Client::builder()

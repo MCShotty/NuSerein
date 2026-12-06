@@ -14,6 +14,7 @@ pub async fn run(
 	let Ok(mut playback) = discord_api::spotify::Playback::new() else {
 		return;
 	};
+	let mut unlinked_misses: u32 = 0;
 	loop {
 		if api.stopped() {
 			publish(&activity, None, &ctx);
@@ -22,6 +23,7 @@ pub async fn run(
 		if presence.borrow_and_update().status == model::PresenceStatus::Invisible {
 			publish(&activity, None, &ctx);
 			playback.clear_token();
+			unlinked_misses = 0;
 			if presence.changed().await.is_err() {
 				return;
 			}
@@ -34,6 +36,7 @@ pub async fn run(
 			biased;
 			changed = presence.changed() => {
 				if changed.is_err() { publish(&activity, None, &ctx); return; }
+				unlinked_misses = 0;
 				continue;
 			}
 			result = tokio::time::timeout(deadline, playback.poll(&api, user)) => {
@@ -41,13 +44,30 @@ pub async fn run(
 			}
 		};
 		publish(&activity, result.ok().flatten(), &ctx);
-		let delay = remaining(&activity).clamp(Duration::from_secs(1), Duration::from_secs(15));
+		let delay = if playback.has_linked_connection() {
+			unlinked_misses = 0;
+			remaining(&activity).clamp(Duration::from_secs(1), Duration::from_secs(15))
+		} else {
+			let wait = unlinked_backoff(unlinked_misses);
+			unlinked_misses = unlinked_misses.saturating_add(1);
+			wait
+		};
 		tokio::select! {
 			changed = presence.changed() => {
 				if changed.is_err() { publish(&activity, None, &ctx); return; }
+				unlinked_misses = 0;
 			}
 			_ = tokio::time::sleep(delay) => {}
 		}
+	}
+}
+
+fn unlinked_backoff(misses: u32) -> Duration {
+	match misses {
+		0 => Duration::from_secs(15),
+		1 => Duration::from_secs(60),
+		2 => Duration::from_secs(300),
+		_ => Duration::from_secs(900),
 	}
 }
 
@@ -98,4 +118,23 @@ pub fn debug_check() {
 		poll_timeout(Duration::from_secs(90)),
 		Duration::from_secs(30)
 	);
+	assert_eq!(unlinked_backoff(0), Duration::from_secs(15));
+	assert_eq!(unlinked_backoff(1), Duration::from_secs(60));
+	assert_eq!(unlinked_backoff(2), Duration::from_secs(300));
+	assert_eq!(unlinked_backoff(3), Duration::from_secs(900));
+	assert_eq!(unlinked_backoff(99), Duration::from_secs(900));
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn unlinked_spotify_polling_backs_off_to_fifteen_minutes() {
+		assert_eq!(unlinked_backoff(0), Duration::from_secs(15));
+		assert_eq!(unlinked_backoff(1), Duration::from_secs(60));
+		assert_eq!(unlinked_backoff(2), Duration::from_secs(300));
+		assert_eq!(unlinked_backoff(3), Duration::from_secs(900));
+		assert_eq!(unlinked_backoff(10), Duration::from_secs(900));
+	}
 }
