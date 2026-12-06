@@ -133,6 +133,8 @@ pub struct NavigationIndex {
 	invalidations: std::cell::Cell<u64>,
 	bytes: std::cell::Cell<Option<(usize, usize, usize)>>,
 	channels: std::cell::RefCell<BTreeMap<Id, usize>>,
+	dm_channels: std::cell::RefCell<Vec<usize>>,
+	dm_stamp: std::cell::Cell<Option<(usize, usize)>>,
 	channel_stamp: std::cell::Cell<Option<(usize, usize)>>,
 	last_channel: std::cell::Cell<Option<(Id, usize)>>,
 	guilds: std::cell::RefCell<BTreeMap<Id, usize>>,
@@ -320,6 +322,7 @@ pub struct MemberChunks {
 	viewport: usize,
 	anchor: Option<usize>,
 	chunks: BTreeMap<usize, Vec<Option<MemberSlot>>>,
+	bytes: usize,
 	full_roster_load: Option<member_list::FullRosterLoad>,
 }
 
@@ -340,11 +343,7 @@ impl MemberChunks {
 	}
 
 	fn bytes(&self) -> usize {
-		self.chunks
-			.values()
-			.flat_map(|chunk| chunk.iter().flatten())
-			.map(MemberSlot::bytes)
-			.sum()
+		self.bytes
 	}
 
 	fn merge(&mut self, list: &MemberList) {
@@ -353,6 +352,7 @@ impl MemberChunks {
 		}
 		if self.request != list.request {
 			self.chunks.clear();
+			self.bytes = 0;
 			self.anchor = None;
 			self.request = list.request;
 		}
@@ -371,6 +371,12 @@ impl MemberChunks {
 					.or_insert_with(|| vec![None; MEMBER_CHUNK]);
 				let relative = absolute - start;
 				if relative < chunk.len() {
+					let old_bytes = chunk[relative].as_ref().map_or(0, MemberSlot::bytes);
+					let new_bytes = slot.as_ref().map_or(0, MemberSlot::bytes);
+					self.bytes = self
+						.bytes
+						.saturating_sub(old_bytes)
+						.saturating_add(new_bytes);
 					chunk[relative] = slot.clone();
 				}
 			}
@@ -391,7 +397,7 @@ impl MemberChunks {
 					.any(|[from, to]| start <= *to && start + MEMBER_CHUNK > *from)
 		};
 		let viewport_chunk = (self.viewport / MEMBER_CHUNK) * MEMBER_CHUNK;
-		while self.chunks.len() > MEMBER_CACHE_CHUNKS || self.bytes() > MEMBER_CACHE_BYTES {
+		while self.chunks.len() > MEMBER_CACHE_CHUNKS || self.bytes > MEMBER_CACHE_BYTES {
 			let Some(victim) = self
 				.chunks
 				.keys()
@@ -401,7 +407,10 @@ impl MemberChunks {
 			else {
 				break;
 			};
-			self.chunks.remove(&victim);
+			if let Some(removed) = self.chunks.remove(&victim) {
+				let removed_bytes: usize = removed.iter().flatten().map(MemberSlot::bytes).sum();
+				self.bytes = self.bytes.saturating_sub(removed_bytes);
+			}
 		}
 	}
 }

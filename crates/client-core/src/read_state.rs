@@ -562,9 +562,10 @@ impl State {
 				.selected
 				.is_some_and(|channel| self.can_read_history(channel))
 			&& self.forward_cursor().is_some_and(|last| {
-				self.channels.iter().any(|channel| {
-					Some(channel.id) == self.selected
-						&& channel.last_message.map_or(
+				self.selected
+					.and_then(|id| self.channel(id))
+					.is_some_and(|channel| {
+						channel.last_message.map_or(
 							self.newer_may_have_more
 								|| (self.history_targeted && self.history_after.is_none()),
 							|latest| {
@@ -574,7 +575,7 @@ impl State {
 										|| self.history_after.is_none())
 							},
 						)
-				})
+					})
 			})
 	}
 	pub fn newer_history(&mut self) -> Option<crate::Command> {

@@ -5,6 +5,8 @@ use super::{
 	parse_author_roles,
 };
 
+const MESSAGE_SELECT_COLUMNS: &str = "SELECT id,author,name,content,edited,reply,unsupported,avatar,discriminator,embeds,embeds_suppressed,attachments,mentions,extra_content,message_kind,reply_deleted,webhook,account_kind,forwarded,author_roles,author_nick,components,application_id,original_flags,sticker_items,interaction,reactions,verified_bot FROM messages WHERE account=?1 AND channel=?2";
+
 impl LocalStore {
 	/// Apply a bounded changed-row batch. `retained` describes the display window, not disk retention.
 	/// `start`: the saved window reaches the channel's first message.
@@ -22,26 +24,185 @@ impl LocalStore {
 		{
 			return Err(StoreError::Capacity);
 		}
-		let retained: std::collections::BTreeSet<_> = retained.iter().copied().collect();
-		let existing = self.load_channel(account, channel)?;
-		let mut window: BTreeMap<_, _> = existing
-			.iter()
-			.filter(|m| retained.contains(&m.id))
-			.map(|m| (m.id, m))
-			.collect();
+		let retained_set: BTreeSet<Id> = retained.iter().copied().collect();
+		let mut changed: BTreeMap<Id, &Message> = BTreeMap::new();
 		for message in messages {
-			if !retained.contains(&message.id) {
+			if !retained_set.contains(&message.id) {
 				return Err(StoreError::Capacity);
 			}
-			window.insert(message.id, message);
+			changed.insert(message.id, message);
 		}
-		self.save_channel_loaded(
+		let changed_slice: Vec<&Message> = changed.values().copied().collect();
+		let incoming_bytes: usize = changed_slice.iter().map(|m| m.bytes()).sum();
+		let other_retained: Vec<Id> = retained_set
+			.iter()
+			.copied()
+			.filter(|id| !changed.contains_key(id))
+			.collect();
+		// Check whether untouched retained neighbors can possibly push the display window past
+		// MAX_WINDOW_BYTES without JSON-decoding all 500 rows. Fall back to the exact full-load
+		// path only if the conservative SQL upper bound could exceed the window budget.
+		let neighbor_upper =
+			self.estimate_retained_bytes_upper(account, channel, &other_retained)?;
+		if incoming_bytes.saturating_add(neighbor_upper) > MAX_WINDOW_BYTES {
+			let existing = self.load_channel(account, channel)?;
+			let mut window: BTreeMap<_, _> = existing
+				.iter()
+				.filter(|m| retained_set.contains(&m.id))
+				.map(|m| (m.id, m))
+				.collect();
+			for (id, message) in changed {
+				window.insert(id, message);
+			}
+			return self.save_channel_loaded(
+				account,
+				channel,
+				&window.into_values().collect::<Vec<_>>(),
+				&existing,
+				start,
+			);
+		}
+		if account.0 == 0 || channel.0 == 0 {
+			return Err(StoreError::Capacity);
+		}
+		let changed_ids: Vec<Id> = changed.keys().copied().collect();
+		let existing_changed = self.load_messages_by_ids(account, channel, &changed_ids)?;
+		let start_first = if start {
+			let min_changed = changed.keys().next().copied();
+			let min_other = self.min_existing_id(account, channel, &other_retained)?;
+			match (min_changed, min_other) {
+				(Some(a), Some(b)) => Some(a.min(b)),
+				(a, b) => a.or(b),
+			}
+		} else {
+			None
+		};
+		let transaction = self.0.transaction()?;
+		write_messages_with_start(
+			&transaction,
 			account,
 			channel,
-			&window.into_values().collect::<Vec<_>>(),
-			&existing,
-			start,
-		)
+			&changed_slice,
+			&existing_changed,
+			start_first,
+		)?;
+		transaction.commit()?;
+		Ok(())
+	}
+	fn estimate_retained_bytes_upper(&self, account: Id, channel: Id, ids: &[Id]) -> Result<usize> {
+		if ids.is_empty() {
+			return Ok(0);
+		}
+		if account.0 == 0 || channel.0 == 0 {
+			return Err(StoreError::Capacity);
+		}
+		let mut sql = String::from(
+			"SELECT count(*),\
+			coalesce(sum(length(CAST(name AS BLOB))+length(CAST(content AS BLOB))+coalesce(length(CAST(avatar AS BLOB)),0)+coalesce(length(CAST(discriminator AS BLOB)),0)+coalesce(length(CAST(author_nick AS BLOB)),0)),0),\
+			coalesce(sum(\
+			(CASE WHEN embeds='[]' THEN 0 ELSE length(CAST(embeds AS BLOB))*12+256 END)\
+			+(CASE WHEN attachments='[]' THEN 0 ELSE length(CAST(attachments AS BLOB))*12+256 END)\
+			+(CASE WHEN mentions='[]' THEN 0 ELSE length(CAST(mentions AS BLOB))*12+256 END)\
+			+(CASE WHEN author_roles='[]' THEN 0 ELSE length(CAST(author_roles AS BLOB))*12+256 END)\
+			+(CASE WHEN components='[]' THEN 0 ELSE length(CAST(components AS BLOB))*12+256 END)\
+			+(CASE WHEN sticker_items='[]' THEN 0 ELSE length(CAST(sticker_items AS BLOB))*12+256 END)\
+			+(CASE WHEN interaction IS NULL THEN 0 ELSE length(CAST(interaction AS BLOB))*12+256 END)\
+			+(CASE WHEN reactions IS NULL OR reactions='[]' THEN 0 ELSE length(CAST(reactions AS BLOB))*12+256 END)\
+			),0) FROM messages WHERE account=?1 AND channel=?2 AND id IN (",
+		);
+		for index in 0..ids.len() {
+			if index > 0 {
+				sql.push(',');
+			}
+			sql.push('?');
+		}
+		sql.push(')');
+		let mut values = Vec::with_capacity(ids.len() + 2);
+		values.push(account.to_string());
+		values.push(channel.to_string());
+		for id in ids {
+			values.push(id.to_string());
+		}
+		let mut query = self.0.prepare(&sql)?;
+		let (count, plain_bytes, json_upper): (i64, i64, i64) = query
+			.query_row(rusqlite::params_from_iter(values), |row| {
+				Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+			})?;
+		let count = usize::try_from(count).unwrap_or(usize::MAX);
+		let plain_bytes = usize::try_from(plain_bytes).unwrap_or(usize::MAX);
+		let json_upper = usize::try_from(json_upper).unwrap_or(usize::MAX);
+		Ok(count
+			.saturating_mul(size_of::<Message>() + 64)
+			.saturating_add(plain_bytes)
+			.saturating_add(json_upper))
+	}
+	fn min_existing_id(&self, account: Id, channel: Id, ids: &[Id]) -> Result<Option<Id>> {
+		if ids.is_empty() {
+			return Ok(None);
+		}
+		let mut sql =
+			String::from("SELECT id FROM messages WHERE account=?1 AND channel=?2 AND id IN (");
+		for index in 0..ids.len() {
+			if index > 0 {
+				sql.push(',');
+			}
+			sql.push('?');
+		}
+		sql.push_str(") ORDER BY length(id),id LIMIT 1");
+		let mut values = Vec::with_capacity(ids.len() + 2);
+		values.push(account.to_string());
+		values.push(channel.to_string());
+		for id in ids {
+			values.push(id.to_string());
+		}
+		let mut query = self.0.prepare(&sql)?;
+		let id: Option<String> = query
+			.query_row(rusqlite::params_from_iter(values), |row| row.get(0))
+			.optional()?;
+		id.map(|value| value.parse::<Id>().map_err(|_| StoreError::Incompatible))
+			.transpose()
+	}
+	fn load_messages_by_ids(&self, account: Id, channel: Id, ids: &[Id]) -> Result<Vec<Message>> {
+		if ids.is_empty() {
+			return Ok(Vec::new());
+		}
+		let mut messages = Vec::with_capacity(ids.len());
+		let account_text = account.to_string();
+		let channel_text = channel.to_string();
+		if ids.len() <= 8 {
+			let mut query = self
+				.0
+				.prepare_cached(&format!("{MESSAGE_SELECT_COLUMNS} AND id=?3"))?;
+			for id in ids {
+				if let Some(row) = query
+					.query(params![account_text, channel_text, id.to_string()])?
+					.next()?
+				{
+					messages.push(decode_message_row(channel, row)?);
+				}
+			}
+		} else {
+			let mut sql = format!("{MESSAGE_SELECT_COLUMNS} AND id IN (");
+			for index in 0..ids.len() {
+				if index > 0 {
+					sql.push(',');
+				}
+				sql.push('?');
+			}
+			sql.push(')');
+			let mut values = Vec::with_capacity(ids.len() + 2);
+			values.push(account_text);
+			values.push(channel_text);
+			for id in ids {
+				values.push(id.to_string());
+			}
+			let mut query = self.0.prepare(&sql)?;
+			let mut rows = query.query(rusqlite::params_from_iter(values))?;
+			while let Some(row) = rows.next()? {
+				messages.push(decode_message_row(channel, row)?);
+			}
+		}
+		Ok(messages)
 	}
 	/// `start`: the saved window reaches the channel's first message.
 	pub fn save_channel(
@@ -115,7 +276,7 @@ impl LocalStore {
 			return Err(StoreError::Capacity);
 		}
 		use rusqlite::types::Value;
-		let columns = "SELECT id,author,name,content,edited,reply,unsupported,avatar,discriminator,embeds,embeds_suppressed,attachments,mentions,extra_content,message_kind,reply_deleted,webhook,account_kind,forwarded,author_roles,author_nick,components,application_id,original_flags,sticker_items,interaction,reactions,verified_bot FROM messages WHERE account=?1 AND channel=?2";
+		let columns = MESSAGE_SELECT_COLUMNS;
 		let mut values = vec![
 			Value::Text(account.to_string()),
 			Value::Text(channel.to_string()),
@@ -153,225 +314,7 @@ impl LocalStore {
 		let mut messages = Vec::new();
 		let mut bytes = 0;
 		while let Some(row) = rows.next()? {
-			let mut account_kind = match row.get_ref(17)? {
-				rusqlite::types::ValueRef::Integer(0) => model::AccountKind::Human,
-				rusqlite::types::ValueRef::Integer(1) => model::AccountKind::Bot,
-				rusqlite::types::ValueRef::Integer(2) => model::AccountKind::App,
-				_ => return Err(StoreError::Incompatible),
-			};
-			match row.get_ref(27)? {
-				rusqlite::types::ValueRef::Integer(0) => {}
-				rusqlite::types::ValueRef::Integer(1)
-					if account_kind == model::AccountKind::Bot =>
-				{
-					account_kind = model::AccountKind::VerifiedBot;
-				}
-				_ => return Err(StoreError::Incompatible),
-			}
-			let webhook = match row.get_ref(16)? {
-				rusqlite::types::ValueRef::Integer(0) => false,
-				rusqlite::types::ValueRef::Integer(1) => true,
-				_ => return Err(StoreError::Incompatible),
-			};
-			let reply_deleted = match row.get_ref(15)? {
-				rusqlite::types::ValueRef::Integer(0) => false,
-				rusqlite::types::ValueRef::Integer(1) => true,
-				_ => return Err(StoreError::Incompatible),
-			};
-			let extra_content = row
-				.get_ref(13)?
-				.as_i64()
-				.ok()
-				.and_then(|bits| u8::try_from(bits).ok())
-				.and_then(model::ExtraContent::from_bits)
-				.ok_or(StoreError::Incompatible)?;
-			// Inspect borrowed SQLite fields before allocating attacker-controlled cache strings.
-			for (column, maximum) in [
-				(0, 20),
-				(1, 20),
-				(2, 512),
-				(3, 64 * 1024),
-				(9, MAX_MEDIA_JSON),
-				(11, MAX_MEDIA_JSON),
-				(12, 128 * 1024),
-				(19, 16 * 1024),
-				(21, MAX_MEDIA_JSON),
-				(23, 20),
-				(24, 32768),
-			] {
-				if row
-					.get_ref(column)?
-					.as_str()
-					.map_err(|_| StoreError::Incompatible)?
-					.len() > maximum
-				{
-					return Err(StoreError::Capacity);
-				}
-			}
-			for (column, maximum) in [(5, 20), (7, 34), (20, 512), (22, 20), (25, 4096)] {
-				if !matches!(row.get_ref(column)?, rusqlite::types::ValueRef::Null)
-					&& row
-						.get_ref(column)?
-						.as_str()
-						.map_err(|_| StoreError::Incompatible)?
-						.len() > maximum
-				{
-					return Err(StoreError::Capacity);
-				}
-			}
-			let embeds = serde_json::from_str::<CachedEmbeds>(
-				row.get_ref(9)?
-					.as_str()
-					.map_err(|_| StoreError::Incompatible)?,
-			)
-			.map_err(|_| StoreError::Incompatible)?
-			.0;
-			let attachments = serde_json::from_str::<model::AttachmentList>(
-				row.get_ref(11)?
-					.as_str()
-					.map_err(|_| StoreError::Incompatible)?,
-			)
-			.map_err(|_| StoreError::Incompatible)?
-			.0;
-			let mentions = serde_json::from_str::<CachedMentions>(
-				row.get_ref(12)?
-					.as_str()
-					.map_err(|_| StoreError::Incompatible)?,
-			)
-			.map_err(|_| StoreError::Incompatible)?
-			.0;
-			if !model::valid_mentions(&mentions)
-				|| !model::valid_embeds(&embeds)
-				|| !model::valid_attachments(&attachments)
-			{
-				return Err(StoreError::Capacity);
-			}
-			let parse = |value: String| value.parse::<Id>().map_err(|_| StoreError::Incompatible);
-			let author_roles = parse_author_roles(
-				row.get_ref(19)?
-					.as_str()
-					.map_err(|_| StoreError::Incompatible)?,
-			)?;
-			let author_nick = match row.get_ref(20)? {
-				rusqlite::types::ValueRef::Null => None,
-				rusqlite::types::ValueRef::Text(bytes) => {
-					let nick = std::str::from_utf8(bytes).map_err(|_| StoreError::Incompatible)?;
-					if nick.is_empty() {
-						None
-					} else {
-						Some(nick.chars().take(128).collect())
-					}
-				}
-				_ => return Err(StoreError::Incompatible),
-			};
-			let flags_text = row
-				.get_ref(23)?
-				.as_str()
-				.map_err(|_| StoreError::Incompatible)?;
-			if flags_text.is_empty() || !flags_text.bytes().all(|b| b.is_ascii_digit()) {
-				return Err(StoreError::Incompatible);
-			}
-			let flags = flags_text
-				.parse::<u64>()
-				.map_err(|_| StoreError::Incompatible)?;
-			if flags & 64 != 0 {
-				return Err(StoreError::Incompatible);
-			}
-			let interaction = match row.get_ref(25)? {
-				rusqlite::types::ValueRef::Null => None,
-				rusqlite::types::ValueRef::Text(bytes) => {
-					let interaction = serde_json::from_slice::<model::Interaction>(bytes)
-						.map_err(|_| StoreError::Incompatible)?;
-					if interaction.user.name.len() > 512 || interaction.command.len() > 256 {
-						return Err(StoreError::Capacity);
-					}
-					Some(Box::new(interaction))
-				}
-				_ => return Err(StoreError::Incompatible),
-			};
-			let reactions = match row.get_ref(26)? {
-				rusqlite::types::ValueRef::Null => None,
-				rusqlite::types::ValueRef::Text(bytes) => {
-					let text = std::str::from_utf8(bytes).map_err(|_| StoreError::Incompatible)?;
-					if text.len() > 16384 {
-						return Err(StoreError::Capacity);
-					}
-					let reactions = serde_json::from_str::<Vec<model::Reaction>>(text)
-						.map_err(|_| StoreError::Incompatible)?;
-					if !model::valid_reactions(&reactions) {
-						return Err(StoreError::Incompatible);
-					}
-					Some(reactions)
-				}
-				_ => return Err(StoreError::Incompatible),
-			};
-			let message = Message {
-				reply_preview: None,
-				poll: None,
-				sticker_items: serde_json::from_str::<
-					model::StickerList<{ model::MAX_MESSAGE_STICKERS }>,
-				>(
-					row.get_ref(24)?
-						.as_str()
-						.map_err(|_| StoreError::Incompatible)?,
-				)
-				.map_err(|_| StoreError::Incompatible)?
-				.0,
-				flags,
-				ephemeral: false,
-				application_id: row.get::<_, Option<String>>(22)?.map(parse).transpose()?,
-				components: serde_json::from_str::<model::ComponentList>(
-					row.get_ref(21)?
-						.as_str()
-						.map_err(|_| StoreError::Incompatible)?,
-				)
-				.map_err(|_| StoreError::Incompatible)?
-				.0,
-				reactions,
-				id: parse(row.get(0)?)?,
-				channel,
-				author: User {
-					member_avatar: None,
-					username: None,
-					primary_guild: None,
-					cosmetics: None,
-					id: parse(row.get(1)?)?,
-					name: row.get(2)?,
-					avatar: row.get(7)?,
-					webhook,
-					kind: account_kind,
-					discriminator: row.get(8)?,
-				},
-				content: row.get(3)?,
-				edited: row.get(4)?,
-				edited_at: None,
-				reply_to: row.get::<_, Option<String>>(5)?.map(parse).transpose()?,
-				unsupported: row.get(6)?,
-				extra_content,
-				kind: row.get(14)?,
-				reply_deleted,
-				forwarded: row.get(18)?,
-				interaction,
-				nonce: None,
-				revision: 0,
-				embeds,
-				author_nick,
-				author_roles,
-				mention_roles: vec![],
-				mention_everyone: false,
-				suppress_notifications: false,
-				mentions,
-				embeds_suppressed: row.get(10)?,
-				attachments,
-			};
-			if message.reply_deleted
-				&& (!matches!(message.kind, 19 | 23)
-					|| !message
-						.reply_to
-						.is_some_and(|id| id.0 > 0 && id < message.id))
-			{
-				return Err(StoreError::Incompatible);
-			}
+			let message = decode_message_row(channel, row)?;
 			bytes += message.bytes();
 			if bytes > MAX_WINDOW_BYTES {
 				if messages.is_empty() {
@@ -488,6 +431,255 @@ impl LocalStore {
 	}
 }
 
+fn decode_message_row(channel: Id, row: &rusqlite::Row<'_>) -> Result<Message> {
+	let mut account_kind = match row.get_ref(17)? {
+		rusqlite::types::ValueRef::Integer(0) => model::AccountKind::Human,
+		rusqlite::types::ValueRef::Integer(1) => model::AccountKind::Bot,
+		rusqlite::types::ValueRef::Integer(2) => model::AccountKind::App,
+		_ => return Err(StoreError::Incompatible),
+	};
+	match row.get_ref(27)? {
+		rusqlite::types::ValueRef::Integer(0) => {}
+		rusqlite::types::ValueRef::Integer(1) if account_kind == model::AccountKind::Bot => {
+			account_kind = model::AccountKind::VerifiedBot;
+		}
+		_ => return Err(StoreError::Incompatible),
+	}
+	let webhook = match row.get_ref(16)? {
+		rusqlite::types::ValueRef::Integer(0) => false,
+		rusqlite::types::ValueRef::Integer(1) => true,
+		_ => return Err(StoreError::Incompatible),
+	};
+	let reply_deleted = match row.get_ref(15)? {
+		rusqlite::types::ValueRef::Integer(0) => false,
+		rusqlite::types::ValueRef::Integer(1) => true,
+		_ => return Err(StoreError::Incompatible),
+	};
+	let extra_content = row
+		.get_ref(13)?
+		.as_i64()
+		.ok()
+		.and_then(|bits| u8::try_from(bits).ok())
+		.and_then(model::ExtraContent::from_bits)
+		.ok_or(StoreError::Incompatible)?;
+	// Inspect borrowed SQLite fields before allocating attacker-controlled cache strings.
+	for (column, maximum) in [
+		(0, 20),
+		(1, 20),
+		(2, 512),
+		(3, 64 * 1024),
+		(9, MAX_MEDIA_JSON),
+		(11, MAX_MEDIA_JSON),
+		(12, 128 * 1024),
+		(19, 16 * 1024),
+		(21, MAX_MEDIA_JSON),
+		(23, 20),
+		(24, 32768),
+	] {
+		if row
+			.get_ref(column)?
+			.as_str()
+			.map_err(|_| StoreError::Incompatible)?
+			.len() > maximum
+		{
+			return Err(StoreError::Capacity);
+		}
+	}
+	for (column, maximum) in [(5, 20), (7, 34), (20, 512), (22, 20), (25, 4096)] {
+		if !matches!(row.get_ref(column)?, rusqlite::types::ValueRef::Null)
+			&& row
+				.get_ref(column)?
+				.as_str()
+				.map_err(|_| StoreError::Incompatible)?
+				.len() > maximum
+		{
+			return Err(StoreError::Capacity);
+		}
+	}
+	let embeds_raw = row
+		.get_ref(9)?
+		.as_str()
+		.map_err(|_| StoreError::Incompatible)?;
+	let embeds = if embeds_raw == "[]" {
+		Vec::new()
+	} else {
+		serde_json::from_str::<CachedEmbeds>(embeds_raw)
+			.map_err(|_| StoreError::Incompatible)?
+			.0
+	};
+	let attachments_raw = row
+		.get_ref(11)?
+		.as_str()
+		.map_err(|_| StoreError::Incompatible)?;
+	let attachments = if attachments_raw == "[]" {
+		Vec::new()
+	} else {
+		serde_json::from_str::<model::AttachmentList>(attachments_raw)
+			.map_err(|_| StoreError::Incompatible)?
+			.0
+	};
+	let mentions_raw = row
+		.get_ref(12)?
+		.as_str()
+		.map_err(|_| StoreError::Incompatible)?;
+	let mentions = if mentions_raw == "[]" {
+		Vec::new()
+	} else {
+		serde_json::from_str::<CachedMentions>(mentions_raw)
+			.map_err(|_| StoreError::Incompatible)?
+			.0
+	};
+	if !model::valid_mentions(&mentions)
+		|| !model::valid_embeds(&embeds)
+		|| !model::valid_attachments(&attachments)
+	{
+		return Err(StoreError::Capacity);
+	}
+	let parse = |value: String| value.parse::<Id>().map_err(|_| StoreError::Incompatible);
+	let author_roles_raw = row
+		.get_ref(19)?
+		.as_str()
+		.map_err(|_| StoreError::Incompatible)?;
+	let author_roles = if author_roles_raw == "[]" {
+		Vec::new()
+	} else {
+		parse_author_roles(author_roles_raw)?
+	};
+	let author_nick = match row.get_ref(20)? {
+		rusqlite::types::ValueRef::Null => None,
+		rusqlite::types::ValueRef::Text(bytes) => {
+			let nick = std::str::from_utf8(bytes).map_err(|_| StoreError::Incompatible)?;
+			if nick.is_empty() {
+				None
+			} else {
+				Some(nick.chars().take(128).collect())
+			}
+		}
+		_ => return Err(StoreError::Incompatible),
+	};
+	let flags_text = row
+		.get_ref(23)?
+		.as_str()
+		.map_err(|_| StoreError::Incompatible)?;
+	if flags_text.is_empty() || !flags_text.bytes().all(|b| b.is_ascii_digit()) {
+		return Err(StoreError::Incompatible);
+	}
+	let flags = flags_text
+		.parse::<u64>()
+		.map_err(|_| StoreError::Incompatible)?;
+	if flags & 64 != 0 {
+		return Err(StoreError::Incompatible);
+	}
+	let interaction = match row.get_ref(25)? {
+		rusqlite::types::ValueRef::Null => None,
+		rusqlite::types::ValueRef::Text(bytes) => {
+			let interaction = serde_json::from_slice::<model::Interaction>(bytes)
+				.map_err(|_| StoreError::Incompatible)?;
+			if interaction.user.name.len() > 512 || interaction.command.len() > 256 {
+				return Err(StoreError::Capacity);
+			}
+			Some(Box::new(interaction))
+		}
+		_ => return Err(StoreError::Incompatible),
+	};
+	let reactions = match row.get_ref(26)? {
+		rusqlite::types::ValueRef::Null => None,
+		rusqlite::types::ValueRef::Text(bytes) => {
+			let text = std::str::from_utf8(bytes).map_err(|_| StoreError::Incompatible)?;
+			if text.len() > 16384 {
+				return Err(StoreError::Capacity);
+			}
+			let reactions = if text == "[]" {
+				Vec::new()
+			} else {
+				serde_json::from_str::<Vec<model::Reaction>>(text)
+					.map_err(|_| StoreError::Incompatible)?
+			};
+			if !model::valid_reactions(&reactions) {
+				return Err(StoreError::Incompatible);
+			}
+			Some(reactions)
+		}
+		_ => return Err(StoreError::Incompatible),
+	};
+	let stickers_raw = row
+		.get_ref(24)?
+		.as_str()
+		.map_err(|_| StoreError::Incompatible)?;
+	let sticker_items = if stickers_raw == "[]" {
+		Vec::new()
+	} else {
+		serde_json::from_str::<model::StickerList<{ model::MAX_MESSAGE_STICKERS }>>(stickers_raw)
+			.map_err(|_| StoreError::Incompatible)?
+			.0
+	};
+	let components_raw = row
+		.get_ref(21)?
+		.as_str()
+		.map_err(|_| StoreError::Incompatible)?;
+	let components = if components_raw == "[]" {
+		Vec::new()
+	} else {
+		serde_json::from_str::<model::ComponentList>(components_raw)
+			.map_err(|_| StoreError::Incompatible)?
+			.0
+	};
+	let message = Message {
+		reply_preview: None,
+		poll: None,
+		sticker_items,
+		flags,
+		ephemeral: false,
+		application_id: row.get::<_, Option<String>>(22)?.map(parse).transpose()?,
+		components,
+		reactions,
+		id: parse(row.get(0)?)?,
+		channel,
+		author: User {
+			member_avatar: None,
+			username: None,
+			primary_guild: None,
+			cosmetics: None,
+			id: parse(row.get(1)?)?,
+			name: row.get(2)?,
+			avatar: row.get(7)?,
+			webhook,
+			kind: account_kind,
+			discriminator: row.get(8)?,
+		},
+		content: row.get(3)?,
+		edited: row.get(4)?,
+		edited_at: None,
+		reply_to: row.get::<_, Option<String>>(5)?.map(parse).transpose()?,
+		unsupported: row.get(6)?,
+		extra_content,
+		kind: row.get(14)?,
+		reply_deleted,
+		forwarded: row.get(18)?,
+		interaction,
+		nonce: None,
+		revision: 0,
+		embeds,
+		author_nick,
+		author_roles,
+		mention_roles: vec![],
+		mention_everyone: false,
+		suppress_notifications: false,
+		mentions,
+		embeds_suppressed: row.get(10)?,
+		attachments,
+	};
+	if message.reply_deleted
+		&& (!matches!(message.kind, 19 | 23)
+			|| !message
+				.reply_to
+				.is_some_and(|id| id.0 > 0 && id < message.id))
+	{
+		return Err(StoreError::Incompatible);
+	}
+	Ok(message)
+}
+
 fn validate_message_batch(channel: Id, messages: &[&Message]) -> Result<()> {
 	if messages.len() > 500
 		|| messages
@@ -529,8 +721,11 @@ struct EncodedMessage {
 }
 
 fn encode_message(message: &Message) -> Result<EncodedMessage> {
-	let mentions =
-		serde_json::to_string(&message.mentions).map_err(|_| StoreError::Incompatible)?;
+	let mentions = if message.mentions.is_empty() {
+		"[]".to_owned()
+	} else {
+		serde_json::to_string(&message.mentions).map_err(|_| StoreError::Incompatible)?
+	};
 	if mentions.len() > 128 * 1024 {
 		return Err(StoreError::Capacity);
 	}
@@ -539,20 +734,24 @@ fn encode_message(message: &Message) -> Result<EncodedMessage> {
 	{
 		return Err(StoreError::Capacity);
 	}
-	{
-		let mut seen = BTreeSet::new();
-		if message.author_roles.iter().any(|role| !seen.insert(*role)) {
-			return Err(StoreError::Capacity);
+	let author_roles = if message.author_roles.is_empty() {
+		"[]".to_owned()
+	} else {
+		{
+			let mut seen = BTreeSet::new();
+			if message.author_roles.iter().any(|role| !seen.insert(*role)) {
+				return Err(StoreError::Capacity);
+			}
 		}
-	}
-	let author_roles = serde_json::to_string(
-		&message
-			.author_roles
-			.iter()
-			.map(|role| role.to_string())
-			.collect::<Vec<_>>(),
-	)
-	.map_err(|_| StoreError::Incompatible)?;
+		serde_json::to_string(
+			&message
+				.author_roles
+				.iter()
+				.map(|role| role.to_string())
+				.collect::<Vec<_>>(),
+		)
+		.map_err(|_| StoreError::Incompatible)?
+	};
 	if author_roles.len() > 16 * 1024
 		|| message
 			.author_nick
@@ -561,8 +760,11 @@ fn encode_message(message: &Message) -> Result<EncodedMessage> {
 	{
 		return Err(StoreError::Capacity);
 	}
-	let sticker_items =
-		serde_json::to_string(&message.sticker_items).map_err(|_| StoreError::Incompatible)?;
+	let sticker_items = if message.sticker_items.is_empty() {
+		"[]".to_owned()
+	} else {
+		serde_json::to_string(&message.sticker_items).map_err(|_| StoreError::Incompatible)?
+	};
 	if sticker_items.len() > 32768 {
 		return Err(StoreError::Capacity);
 	}
@@ -578,20 +780,36 @@ fn encode_message(message: &Message) -> Result<EncodedMessage> {
 	let reactions = message
 		.reactions
 		.as_ref()
-		.map(serde_json::to_string)
+		.map(|reactions| {
+			if reactions.is_empty() {
+				Ok("[]".to_owned())
+			} else {
+				serde_json::to_string(reactions)
+			}
+		})
 		.transpose()
 		.map_err(|_| StoreError::Incompatible)?;
 	if reactions.as_ref().is_some_and(|json| json.len() > 16384) {
 		return Err(StoreError::Capacity);
 	}
-	let components =
-		serde_json::to_string(&message.components).map_err(|_| StoreError::Incompatible)?;
+	let components = if message.components.is_empty() {
+		"[]".to_owned()
+	} else {
+		serde_json::to_string(&message.components).map_err(|_| StoreError::Incompatible)?
+	};
 	if components.len() > MAX_MEDIA_JSON {
 		return Err(StoreError::Capacity);
 	}
-	let embeds = serde_json::to_string(&message.embeds).map_err(|_| StoreError::Incompatible)?;
-	let attachments =
-		serde_json::to_string(&message.attachments).map_err(|_| StoreError::Incompatible)?;
+	let embeds = if message.embeds.is_empty() {
+		"[]".to_owned()
+	} else {
+		serde_json::to_string(&message.embeds).map_err(|_| StoreError::Incompatible)?
+	};
+	let attachments = if message.attachments.is_empty() {
+		"[]".to_owned()
+	} else {
+		serde_json::to_string(&message.attachments).map_err(|_| StoreError::Incompatible)?
+	};
 	if embeds.len() > MAX_MEDIA_JSON || attachments.len() > MAX_MEDIA_JSON {
 		return Err(StoreError::Capacity);
 	}
@@ -625,21 +843,60 @@ pub(super) fn write_messages(
 	existing: &[Message],
 	start: bool,
 ) -> Result<usize> {
+	let start_first = messages
+		.iter()
+		.map(|message| message.id)
+		.min()
+		.filter(|_| start);
+	write_messages_with_start(
+		transaction,
+		account,
+		channel,
+		messages,
+		existing,
+		start_first,
+	)
+}
+
+fn write_messages_with_start(
+	transaction: &rusqlite::Transaction<'_>,
+	account: Id,
+	channel: Id,
+	messages: &[&Message],
+	existing: &[Message],
+	start_first: Option<Id>,
+) -> Result<usize> {
 	validate_message_batch(channel, messages)?;
 	let account = account.to_string();
 	let channel = channel.to_string();
 	let previous: BTreeMap<_, _> = existing.iter().map(|m| (m.id, m)).collect();
 	let mut written = 0;
+	let has_tombstones: bool = if messages.is_empty() {
+		false
+	} else {
+		let mut check = transaction.prepare_cached(
+			"SELECT EXISTS(SELECT 1 FROM history_tombstones WHERE account=?1 AND channel=?2)",
+		)?;
+		check.query_row(params![account, channel], |row| row.get(0))?
+	};
+	let mut tombstone_check = if has_tombstones {
+		Some(transaction.prepare_cached(
+			"SELECT EXISTS(SELECT 1 FROM history_tombstones WHERE account=?1 AND channel=?2 AND id=?3)",
+		)?)
+	} else {
+		None
+	};
 	let mut insert = transaction.prepare_cached(
             "INSERT INTO messages(account,channel,id,author,name,content,edited,reply,unsupported,avatar,discriminator,embeds,embeds_suppressed,attachments,mentions,extra_content,message_kind,reply_deleted,webhook,account_kind,forwarded,author_roles,author_nick,components,application_id,original_flags,sticker_items,interaction,reactions,verified_bot) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30) ON CONFLICT(account,channel,id) DO UPDATE SET author=excluded.author,name=excluded.name,content=excluded.content,edited=excluded.edited,reply=excluded.reply,unsupported=excluded.unsupported,avatar=excluded.avatar,discriminator=excluded.discriminator,embeds=excluded.embeds,embeds_suppressed=excluded.embeds_suppressed,attachments=excluded.attachments,mentions=excluded.mentions,extra_content=excluded.extra_content,message_kind=excluded.message_kind,reply_deleted=excluded.reply_deleted,webhook=excluded.webhook,account_kind=excluded.account_kind,forwarded=excluded.forwarded,author_roles=excluded.author_roles,author_nick=excluded.author_nick,components=excluded.components,application_id=excluded.application_id,original_flags=excluded.original_flags,sticker_items=excluded.sticker_items,interaction=excluded.interaction,reactions=excluded.reactions,verified_bot=excluded.verified_bot")?;
 	for message in messages {
-		let tombstone: bool = transaction.query_row(
-			"SELECT EXISTS(SELECT 1 FROM history_tombstones WHERE account=?1 AND channel=?2 AND id=?3)",
-			params![account, channel, message.id.to_string()],
-			|row| row.get(0),
-		)?;
-		if tombstone {
-			continue;
+		if let Some(check) = tombstone_check.as_mut() {
+			let tombstone: bool = check
+				.query_row(params![account, channel, message.id.to_string()], |row| {
+					row.get(0)
+				})?;
+			if tombstone {
+				continue;
+			}
 		}
 		if previous
 			.get(&message.id)
@@ -697,14 +954,10 @@ pub(super) fn write_messages(
 		])?;
 	}
 	drop(insert);
+	drop(tombstone_check);
 	transaction.execute("INSERT INTO channels VALUES(?1,?2,unixepoch('subsec')*1000) ON CONFLICT(account,channel) DO UPDATE SET touched=excluded.touched",params![account,channel])?;
 	// The start holds only while the window still begins at the same first message.
-	match messages
-		.iter()
-		.map(|message| message.id)
-		.min()
-		.filter(|_| start)
-	{
+	match start_first {
 		Some(first) => transaction.execute(
 			"INSERT OR REPLACE INTO history_starts VALUES(?1,?2,?3)",
 			params![account, channel, first.to_string()],

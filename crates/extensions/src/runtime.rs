@@ -4,24 +4,45 @@ use wasmi::{
 	StoreLimits, StoreLimitsBuilder, TrapCode, ValType,
 };
 
+use std::{
+	collections::VecDeque,
+	sync::{Arc, Mutex, OnceLock},
+};
+
 const MEMORY_BYTES: usize = 16 * 1024 * 1024;
 const FUEL: u64 = 10_000_000;
+const MAX_CACHED_MODULES: usize = 8;
+const MAX_CACHED_WASM_BYTES: usize = 4 * 1024 * 1024;
 
-fn engine() -> Engine {
-	let mut config = Config::default();
-	config
-		.consume_fuel(true)
-		.allow_start_fn(false)
-		.ignore_custom_sections(true)
-		.set_max_recursion_depth(128)
-		.set_min_stack_height(4096)
-		.set_max_stack_height(256 * 1024)
-		.set_max_cached_stacks(0)
-		.enforced_limits(EnforcedLimits::strict());
-	Engine::new(&config)
+struct CachedModule {
+	bytes: Arc<[u8]>,
+	module: Module,
 }
 
-fn module(engine: &Engine, bytes: &[u8]) -> Result<Module, Error> {
+#[derive(Default)]
+struct ModuleCache {
+	entries: VecDeque<CachedModule>,
+	bytes: usize,
+}
+
+fn shared_engine() -> &'static Engine {
+	static ENGINE: OnceLock<Engine> = OnceLock::new();
+	ENGINE.get_or_init(|| {
+		let mut config = Config::default();
+		config
+			.consume_fuel(true)
+			.allow_start_fn(false)
+			.ignore_custom_sections(true)
+			.set_max_recursion_depth(128)
+			.set_min_stack_height(4096)
+			.set_max_stack_height(256 * 1024)
+			.set_max_cached_stacks(0)
+			.enforced_limits(EnforcedLimits::strict());
+		Engine::new(&config)
+	})
+}
+
+fn compile_module(engine: &Engine, bytes: &[u8]) -> Result<Module, Error> {
 	if bytes.len() > MAX_MODULE_BYTES {
 		return Err(Error::Limit);
 	}
@@ -38,10 +59,52 @@ fn module(engine: &Engine, bytes: &[u8]) -> Result<Module, Error> {
 	Ok(module)
 }
 
+fn cached_module(engine: &Engine, bytes: &[u8]) -> Result<Module, Error> {
+	if bytes.len() > MAX_MODULE_BYTES {
+		return Err(Error::Limit);
+	}
+	static CACHE: OnceLock<Mutex<ModuleCache>> = OnceLock::new();
+	let cache = CACHE.get_or_init(|| Mutex::new(ModuleCache::default()));
+	if let Ok(mut guard) = cache.lock()
+		&& let Some(pos) = guard
+			.entries
+			.iter()
+			.position(|entry| entry.bytes.as_ref() == bytes)
+	{
+		let entry = guard.entries.remove(pos).unwrap();
+		let compiled = entry.module.clone();
+		guard.entries.push_back(entry);
+		return Ok(compiled);
+	}
+	let compiled = compile_module(engine, bytes)?;
+	if bytes.len() <= MAX_CACHED_WASM_BYTES
+		&& let Ok(mut guard) = cache.lock()
+		&& !guard
+			.entries
+			.iter()
+			.any(|entry| entry.bytes.as_ref() == bytes)
+	{
+		while guard.entries.len() >= MAX_CACHED_MODULES
+			|| guard.bytes + bytes.len() > MAX_CACHED_WASM_BYTES
+		{
+			let Some(evicted) = guard.entries.pop_front() else {
+				break;
+			};
+			guard.bytes = guard.bytes.saturating_sub(evicted.bytes.len());
+		}
+		guard.bytes += bytes.len();
+		guard.entries.push_back(CachedModule {
+			bytes: Arc::from(bytes),
+			module: compiled.clone(),
+		});
+	}
+	Ok(compiled)
+}
+
 pub(crate) fn validate_module(bytes: &[u8]) -> Result<(), Error> {
-	let engine = engine();
-	let module = module(&engine, bytes)?;
-	instantiate(&engine, &module).map(|_| ())
+	let engine = shared_engine();
+	let module = cached_module(engine, bytes)?;
+	instantiate(engine, &module).map(|_| ())
 }
 
 // Classify only engine-owned codes: never surface Wasm-provided text or input/output bytes.
@@ -107,9 +170,9 @@ pub fn invoke(package: &Package, input: &Invocation) -> Result<Output, Error> {
 	if bytes.len() > MAX_IO_BYTES {
 		return Err(Error::InputLimit);
 	}
-	let engine = engine();
-	let module = module(&engine, &package.wasm)?;
-	let (mut store, instance) = instantiate(&engine, &module)?;
+	let engine = shared_engine();
+	let module = cached_module(engine, &package.wasm)?;
+	let (mut store, instance) = instantiate(engine, &module)?;
 	let memory = instance.get_memory(&store, "memory").ok_or(Error::Module)?;
 	let alloc = instance
 		.get_typed_func::<i32, i32>(&store, "serein_alloc")

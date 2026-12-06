@@ -1,7 +1,35 @@
 //! Static role gradients painted on shaped glyphs, without animation or extra textures.
 use egui::{Color32, FontId, Galley, Ui, text::LayoutJob};
 use model::server_roles::Colors;
-use std::sync::Arc;
+use std::{
+	cell::RefCell,
+	collections::{HashMap, hash_map::DefaultHasher},
+	hash::{Hash, Hasher},
+	sync::Arc,
+};
+
+const MAX_GRADIENT_GALLEYS: usize = 256;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct GradientKey {
+	text_hash: u64,
+	text_len: usize,
+	font_size_bits: u32,
+	font_family: egui::FontFamily,
+	primary: Option<u32>,
+	stops: [u32; 4],
+	stops_len: u8,
+	background: Color32,
+	fallback: Color32,
+	width_bits: u32,
+	pixels_per_point_bits: u32,
+	font_revision: (usize, usize, u32),
+}
+
+thread_local! {
+	static GRADIENT_CACHE: RefCell<HashMap<GradientKey, Arc<Galley>>> =
+		RefCell::new(HashMap::new());
+}
 
 pub(crate) fn galley(
 	ui: &Ui,
@@ -39,13 +67,47 @@ pub(crate) fn gradient(
 	fallback: Color32,
 	width: f32,
 ) -> Arc<Galley> {
-	let primary = primary.map_or(fallback, |primary| {
+	let stops = stops.filter(|stops| stops.len() >= 2);
+	let clamped_width = width.max(0.0);
+	let cache_key = stops.filter(|stops| stops.len() <= 4).map(|stops| {
+		let mut hasher = DefaultHasher::new();
+		text.hash(&mut hasher);
+		let mut fixed_stops = [0u32; 4];
+		for (dst, &src) in fixed_stops.iter_mut().zip(stops.iter()) {
+			*dst = src;
+		}
+		GradientKey {
+			text_hash: hasher.finish(),
+			text_len: text.len(),
+			font_size_bits: font.size.to_bits(),
+			font_family: font.family.clone(),
+			primary,
+			stops: fixed_stops,
+			stops_len: stops.len() as u8,
+			background,
+			fallback,
+			width_bits: clamped_width.to_bits(),
+			pixels_per_point_bits: ui.ctx().pixels_per_point().to_bits(),
+			font_revision: crate::fonts::revision(ui.ctx()),
+		}
+	});
+	if let Some(key) = &cache_key
+		&& let Some(cached) = GRADIENT_CACHE.with(|cache| {
+			cache
+				.borrow()
+				.get(key)
+				.filter(|galley| galley.job.text == text)
+				.cloned()
+		}) {
+		return cached;
+	}
+	let primary_color = primary.map_or(fallback, |primary| {
 		crate::design::role_name_color(primary, background, fallback)
 	});
-	let mut job = LayoutJob::simple(text.to_owned(), font, primary, width.max(0.0));
-	job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(0.0));
+	let mut job = LayoutJob::simple(text.to_owned(), font, primary_color, clamped_width);
+	job.wrap = egui::text::TextWrapping::truncate_at_width(clamped_width);
 	let mut galley = ui.painter().layout_job(job);
-	let Some(stops) = stops.filter(|stops| stops.len() >= 2) else {
+	let Some(stops) = stops else {
 		return galley;
 	};
 	// Leave the font cache untouched; shaping, elision and accessibility retain the original text.
@@ -74,6 +136,15 @@ pub(crate) fn gradient(
 				vertices[index].color = color;
 			}
 		}
+	}
+	if let Some(key) = cache_key {
+		GRADIENT_CACHE.with(|cache| {
+			let mut cache = cache.borrow_mut();
+			if cache.len() >= MAX_GRADIENT_GALLEYS {
+				cache.clear();
+			}
+			cache.insert(key, Arc::clone(&galley));
+		});
 	}
 	galley
 }
@@ -190,5 +261,40 @@ mod tests {
 			})
 			.drop_without_applying_deltas();
 		}
+	}
+
+	#[test]
+	fn gradient_reuses_cached_galley_across_frames() {
+		let ctx = egui::Context::default();
+		let colors = Colors {
+			primary: 0xe78284,
+			secondary: Some(0x89b4fa),
+			tertiary: None,
+		};
+		ctx.run_ui(Default::default(), |ui| {
+			let first = galley(
+				ui,
+				"Cached Gradient Name",
+				FontId::proportional(14.0),
+				Some(colors),
+				Color32::BLACK,
+				Color32::WHITE,
+				180.0,
+			);
+			let second = galley(
+				ui,
+				"Cached Gradient Name",
+				FontId::proportional(14.0),
+				Some(colors),
+				Color32::BLACK,
+				Color32::WHITE,
+				180.0,
+			);
+			assert!(
+				Arc::ptr_eq(&first, &second),
+				"repeated gradient calls with identical inputs must reuse the cached Arc<Galley>"
+			);
+		})
+		.drop_without_applying_deltas();
 	}
 }

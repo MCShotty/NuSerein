@@ -4,6 +4,40 @@ Recent synthetic/offline measurements are workload-specific. They do not establi
 performance, universal device results or application-wide memory bounds. The older upstream PR screenshot,
 log and per-run evidence archive has been removed; the summaries below retain the useful results.
 
+## Active CPU hotpaths (`4193a6e` baseline → `perf/active-cpu-hotpaths`)
+
+Compared clean `main` baseline `4193a6e` (`replay-bench` SHA-256 `1d92ef7f`) with `perf/active-cpu-hotpaths`
+(`replay-bench` SHA-256 `26959715`, stacked on `perf/resident-peak-ram` `5bf1ab5`) on Linux 6.18.65 x86_64
+(2 vCPU Intel Xeon @ 2.30 GHz, 7.8 GiB RAM) using locked Rust 1.98.1 release builds (`opt-level = 3`,
+`lto = "fat"`, `codegen-units = 1`, `strip = "symbols"`), pinned to CPU 0 (`taskset -c 0`) with 1 warmup
+and 5 alternating runs per workload.
+
+| Metric / method | Baseline (`4193a6e`) | `perf/active-cpu-hotpaths` | Delta |
+| --- | ---: | ---: | ---: |
+| Synthetic reducer replay, 100,000 events (`taskset -c 0`, 1 warmup + 5 alternating) | 146.04 ms (142.54–148.52) | 123.95 ms (121.29–125.37) | −22.09 ms (−15.1%) |
+| Wide-channel reducer, 10,000 messages into last of 20,001 channels (`taskset -c 0`) | 15.57 ms (15.39–15.98) | 13.40 ms (13.31–13.76) | −2.17 ms (−13.9%) |
+| Navigation retained estimate (2 dormant windows, 150 active + dormant rows) | 348,588 B | 144,300 B | −204,288 B (−58.6%) |
+| Hover navigation retained estimate (8 dormant windows) | 1,044,441 B | 431,577 B | −612,864 B (−58.7%) |
+| Navigation selection latency (10,000 selections across 3 × 50-row channels) | 658 ns (656–666) | 677 ns (668–679) | +19 ns (+2.9%) |
+| Member-cache validation, 100,000 checks across 128 live identities | 14.38 ms (14.27–15.06) | 15.48 ms (15.12–15.97) | +1.10 ms (+7.6%) |
+| New `--permissions-churn` (10,000 role/overwrite updates, 100 guilds / 5,000 channels) | — | 7.93 ms (7.86–8.21), 1,152,363 B | New synthetic mode (~0.79 µs/update) |
+| New `--member-list-burst` (2,000 × 200-slot updates, 500-row active timeline) | — | 142.72 ms (138.65–144.94) | New synthetic mode |
+| `local-store` `benchmark_changed_row_save` (200 saves, 500 rows / 3,760,500 B in-memory SQLite, `taskset -c 0`) | 1,092.55 ms (1,061.96–1,150.05) full-load path | 416.20 ms (404.77–424.86) fast delta path | −676.35 ms (−61.9%, 2.62× faster) |
+
+Phase 3 eliminates per-update full-map scans in `Permissions::bytes()` / `update_changed()` (incremental
+metadata bytes, role/overwrite counts, and monotonic `revision`), removes O(N) timeline/author and
+channel/guild scans across `client-core`, hoists `ActiveMembers::prune_global_names()` across consecutive
+`Insert`/`Delete` gateway ops, introduces a conservative SQL byte-budget fast path in
+`LocalStore::save_changes()` (with `"[]"` JSON fast paths and batched tombstone checks), caches compiled
+Wasm extension modules (max 8 / 4 MiB) on a shared `wasmi::Engine`, caches Hann-windowed sinc resampling
+kernels and reuses FFT scratch buffers in `platform::speech`, reuses shared `reqwest::Client` instances
+for video streaming, and adds bounded caches / revision guards across `ui` (`timeline_revision()`,
+per-pass author lookup in `TimelineView`, `Menu::refresh` caching for all 4 mention kinds, 256-entry
+gradient `Arc<Galley>` cache, 2,048-entry argument-free Fluent translation cache, borrow-only
+`with_display_zone()`, and `has_viewer_held` short-circuit in `MediaLibrary::end_frame()`). These
+synthetic offline benchmarks do not measure live Discord traffic, real disk I/O, GUI frame times, or
+native process RSS/VRAM.
+
 ## Resident and peak RAM/VRAM reduction (`4193a6e` baseline → `perf/resident-peak-ram`)
 
 Compared clean `main` baseline `4193a6e` (`replay-bench` SHA-256 `1d92ef7f`) with `perf/resident-peak-ram`

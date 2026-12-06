@@ -127,24 +127,42 @@ struct Transform {
 	window: Vec<f32>,
 	forward: Arc<dyn Fft<f32>>,
 	inverse: Arc<dyn Fft<f32>>,
+	buffer: std::cell::RefCell<Vec<Complex32>>,
+	forward_scratch: std::cell::RefCell<Vec<Complex32>>,
+	inverse_scratch: std::cell::RefCell<Vec<Complex32>>,
 }
 impl Transform {
 	fn new(n: usize) -> Self {
 		let mut planner = FftPlanner::new();
+		let forward = planner.plan_fft_forward(n);
+		let inverse = planner.plan_fft_inverse(n);
+		let forward_scratch = vec![Complex32::ZERO; forward.get_inplace_scratch_len()];
+		let inverse_scratch = vec![Complex32::ZERO; inverse.get_inplace_scratch_len()];
 		Self {
 			n,
 			window: (0..n)
 				.map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / n as f32).cos())
 				.collect(),
-			forward: planner.plan_fft_forward(n),
-			inverse: planner.plan_fft_inverse(n),
+			forward,
+			inverse,
+			buffer: std::cell::RefCell::new(vec![Complex32::ZERO; n]),
+			forward_scratch: std::cell::RefCell::new(forward_scratch),
+			inverse_scratch: std::cell::RefCell::new(inverse_scratch),
 		}
+	}
+	fn process_forward(&self, data: &mut [Complex32]) {
+		let mut scratch = self.forward_scratch.borrow_mut();
+		self.forward.process_with_scratch(data, &mut scratch);
+	}
+	fn process_inverse(&self, data: &mut [Complex32]) {
+		let mut scratch = self.inverse_scratch.borrow_mut();
+		self.inverse.process_with_scratch(data, &mut scratch);
 	}
 	fn stft(&self, wave: &[f32], hop: usize, pad: usize) -> Vec<Complex32> {
 		let frames = (wave.len() + 2 * pad - self.n) / hop + 1;
 		let mut result = Vec::with_capacity(frames * (self.n / 2 + 1));
-		let mut buffer = vec![Complex32::ZERO; self.n];
-		let mut scratch = vec![Complex32::ZERO; self.forward.get_inplace_scratch_len()];
+		let mut buffer = self.buffer.borrow_mut();
+		let mut scratch = self.forward_scratch.borrow_mut();
 		for frame in 0..frames {
 			for (i, value) in buffer.iter_mut().enumerate() {
 				let index = frame as isize * hop as isize + i as isize - pad as isize;
@@ -168,8 +186,8 @@ impl Transform {
 		let total = (frames - 1) * hop + self.n;
 		let mut result = vec![0.0; total];
 		let mut weights = vec![0.0; total];
-		let mut buffer = vec![Complex32::ZERO; self.n];
-		let mut scratch = vec![Complex32::ZERO; self.inverse.get_inplace_scratch_len()];
+		let mut buffer = self.buffer.borrow_mut();
+		let mut scratch = self.inverse_scratch.borrow_mut();
 		for frame in 0..frames {
 			buffer[..bins].copy_from_slice(&spectrum[frame * bins..(frame + 1) * bins]);
 			buffer[0].im = 0.0;
@@ -192,28 +210,63 @@ impl Transform {
 	}
 }
 
+struct SincKernels {
+	width: isize,
+	phases: Vec<Vec<f32>>,
+}
+
+impl SincKernels {
+	fn build(original: usize, new: usize) -> Self {
+		let base = original.min(new) as f64 * 0.99;
+		let width = (6.0 * original as f64 / base).ceil() as isize;
+		let phases = (0..new)
+			.map(|phase| {
+				(-width..width + original as isize)
+					.map(|index| {
+						let t = (index as f64 / original as f64 - phase as f64 / new as f64) * base;
+						if t.abs() >= 6.0 {
+							return 0.0;
+						}
+						let x = t * std::f64::consts::PI;
+						let sinc = if x.abs() < 1e-12 { 1.0 } else { x.sin() / x };
+						(sinc * (x / 12.0).cos().powi(2) * base / original as f64) as f32
+					})
+					.collect()
+			})
+			.collect();
+		Self { width, phases }
+	}
+}
+
+fn cached_sinc_kernels(original: usize, new: usize) -> Arc<SincKernels> {
+	type SincKernelCache = std::sync::Mutex<Vec<((usize, usize), Arc<SincKernels>)>>;
+	const MAX_CACHED_RATIOS: usize = 8;
+	static CACHE: std::sync::OnceLock<SincKernelCache> = std::sync::OnceLock::new();
+	let cache = CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+	if let Ok(guard) = cache.lock()
+		&& let Some((_, kernels)) = guard.iter().find(|(ratio, _)| *ratio == (original, new))
+	{
+		return Arc::clone(kernels);
+	}
+	let built = Arc::new(SincKernels::build(original, new));
+	if let Ok(mut guard) = cache.lock()
+		&& !guard.iter().any(|(ratio, _)| *ratio == (original, new))
+	{
+		if guard.len() >= MAX_CACHED_RATIOS {
+			guard.remove(0);
+		}
+		guard.push(((original, new), Arc::clone(&built)));
+	}
+	built
+}
+
 // Torchaudio's default Hann-windowed sinc kernel, reduced to the rational rate ratio.
 fn resample(wave: &[f32], original: usize, new: usize) -> Vec<f32> {
-	let base = original.min(new) as f64 * 0.99;
-	let width = (6.0 * original as f64 / base).ceil() as isize;
-	let kernels: Vec<Vec<f32>> = (0..new)
-		.map(|phase| {
-			(-width..width + original as isize)
-				.map(|index| {
-					let t = (index as f64 / original as f64 - phase as f64 / new as f64) * base;
-					if t.abs() >= 6.0 {
-						return 0.0;
-					}
-					let x = t * std::f64::consts::PI;
-					let sinc = if x.abs() < 1e-12 { 1.0 } else { x.sin() / x };
-					(sinc * (x / 12.0).cos().powi(2) * base / original as f64) as f32
-				})
-				.collect()
-		})
-		.collect();
+	let kernels = cached_sinc_kernels(original, new);
+	let width = kernels.width;
 	(0..(wave.len() * new).div_ceil(original))
 		.map(|index| {
-			kernels[index % new]
+			kernels.phases[index % new]
 				.iter()
 				.enumerate()
 				.map(|(k, coefficient)| {
@@ -405,8 +458,8 @@ impl Enhancer {
 		let restored = self.large.istft(&spectrum, 512, 768, ENHANCER_WINDOW);
 		let mut a: Vec<_> = restored.iter().map(|x| Complex32::new(*x, 0.0)).collect();
 		let mut b: Vec<_> = original.iter().map(|x| Complex32::new(*x, 0.0)).collect();
-		self.merge.forward.process(&mut a);
-		self.merge.forward.process(&mut b);
+		self.merge.process_forward(&mut a);
+		self.merge.process_forward(&mut b);
 		let bins = ENHANCER_WINDOW / 2 + 1;
 		let cutoff = bins / 3;
 		let start = cutoff - 512;
@@ -426,7 +479,7 @@ impl Enhancer {
 		for i in 1..ENHANCER_WINDOW / 2 {
 			b[ENHANCER_WINDOW - i] = b[i].conj();
 		}
-		self.merge.inverse.process(&mut b);
+		self.merge.process_inverse(&mut b);
 		let result: Vec<_> = b
 			.iter()
 			.map(|x| (x.re / ENHANCER_WINDOW as f32).clamp(-1.0, 1.0))
@@ -512,6 +565,12 @@ mod tests {
 				.sum::<f32>()
 				/ (high.len() - 200) as f32)
 				.sqrt() < 0.001
+		);
+		let repeat = resample(&tone(20_000.0), 3, 1);
+		assert_eq!(
+			high.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+			repeat.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+			"cached sinc kernels must produce bit-exact output"
 		);
 	}
 	#[test]

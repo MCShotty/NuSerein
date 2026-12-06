@@ -187,6 +187,7 @@ impl<'de> serde::Deserialize<'de> for CachedEmojis {
 			) -> std::result::Result<Self::Value, A::Error> {
 				let mut values = Vec::new();
 				let mut ids = BTreeSet::new();
+				let mut heap_bytes = 0usize;
 				while let Some(emoji) = seq.next_element::<CachedEmoji>()? {
 					let emoji = CustomEmoji::from(emoji);
 					if values.len() >= model::MAX_GUILD_EMOJIS
@@ -194,8 +195,14 @@ impl<'de> serde::Deserialize<'de> for CachedEmojis {
 					{
 						return Err(A::Error::custom("Invalid emoji catalog"));
 					}
+					heap_bytes = heap_bytes.saturating_add(emoji.heap_bytes());
 					values.push(emoji);
-					if model::custom_emoji_bytes(&values) > model::MAX_GUILD_EMOJI_BYTES {
+					if values
+						.capacity()
+						.saturating_mul(std::mem::size_of::<CustomEmoji>())
+						.saturating_add(heap_bytes)
+						> model::MAX_GUILD_EMOJI_BYTES
+					{
 						return Err(A::Error::custom("Emoji catalog capacity"));
 					}
 				}

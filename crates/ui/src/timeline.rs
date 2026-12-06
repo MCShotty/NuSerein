@@ -1196,6 +1196,15 @@ fn row_key(
 	boundary: Option<Id>,
 	state: &State,
 ) -> u64 {
+	row_key_with_authors(message, previous, boundary, state, None)
+}
+fn row_key_with_authors(
+	message: &Message,
+	previous: Option<&Message>,
+	boundary: Option<Id>,
+	state: &State,
+	authors: Option<&std::collections::HashMap<Id, &model::User>>,
+) -> u64 {
 	let mut key = DefaultHasher::new();
 	layout_key(message).hash(&mut key);
 	state
@@ -1211,7 +1220,7 @@ fn row_key(
 		.is_none_or(|previous| timestamp(previous.id).date() != timestamp(message.id).date())
 		.hash(&mut key);
 	(boundary == Some(message.id)).hash(&mut key);
-	crate::mentions::presentation_fingerprint(state, message).hash(&mut key);
+	crate::mentions::presentation_fingerprint_with_authors(state, message, authors).hash(&mut key);
 	key.finish()
 }
 fn row_height_key(
@@ -2775,16 +2784,37 @@ impl TimelineView {
 				.any(|p| Some(p.channel) == state.selected);
 		let intro = intro(state, intro_empty);
 		let intro_height_key = intro.as_ref().map(|intro| intro_key(intro, state));
+		let timeline_revision = state.timeline_revision();
 		let mut layout_changed = false;
-		if self.revision != state.revision {
+		if self.revision != timeline_revision {
 			// Member/presence and other unrelated updates must not restore the scroll
 			// anchor or reintroduce estimates for already settled message geometry.
+			let mut authors: std::collections::HashMap<Id, &model::User> =
+				std::collections::HashMap::new();
+			if let Some(selected) = state.selected {
+				for message in state.timeline.iter() {
+					if message.channel != selected {
+						continue;
+					}
+					authors.entry(message.author.id).or_insert(&message.author);
+					for mentioned in &message.mentions {
+						authors.entry(mentioned.id).or_insert(mentioned);
+					}
+				}
+			}
 			let mut fingerprint = DefaultHasher::new();
 			let mut previous = None;
 			for message in starter.into_iter().chain(display_rows(state)) {
 				let deleted = state.timeline.is_deleted(message.id);
 				message.id.hash(&mut fingerprint);
-				row_key(message, previous, self.unread_boundary, state).hash(&mut fingerprint);
+				row_key_with_authors(
+					message,
+					previous,
+					self.unread_boundary,
+					state,
+					Some(&authors),
+				)
+				.hash(&mut fingerprint);
 				deleted.hash(&mut fingerprint);
 				previous = Some(message);
 			}
@@ -2912,7 +2942,7 @@ impl TimelineView {
 				offset = Some(anchor_offset(&self.rows, id, inset));
 			}
 		}
-		self.revision = state.revision;
+		self.revision = timeline_revision;
 		let history_available = state
 			.selected
 			.is_some_and(|channel| state.can_read_history(channel));

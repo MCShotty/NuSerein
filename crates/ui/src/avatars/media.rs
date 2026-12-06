@@ -470,6 +470,7 @@ pub(crate) struct MediaLibrary {
 	frame_pass: u64,
 	last_frame_pass: u64,
 	viewer_painted: bool,
+	has_viewer_held: bool,
 }
 
 impl MediaLibrary {
@@ -661,6 +662,9 @@ impl MediaLibrary {
 				pool
 			}
 		};
+		if lane == Lane::Viewer {
+			self.has_viewer_held = true;
+		}
 		self.evict(pool, (&source, motion, size));
 		true
 	}
@@ -779,10 +783,11 @@ impl MediaLibrary {
 		let pass = self.frame_pass.max(1);
 		self.last_frame_pass = pass;
 		self.frame_pass = pass.wrapping_add(1).max(1);
-		if !std::mem::take(&mut self.viewer_painted) {
+		if !std::mem::take(&mut self.viewer_painted) && self.has_viewer_held {
 			for slot in self.slots.values_mut() {
 				slot.held.retain(|held| held.lane == Lane::Inline);
 			}
+			self.has_viewer_held = false;
 		}
 	}
 
@@ -1071,6 +1076,7 @@ mod retention_tests {
 			}
 		}
 		library.slots.get_mut(&viewer.source).unwrap().held[0].lane = Lane::Viewer;
+		library.has_viewer_held = true;
 		drop(library.texture(&visible.source, 0, &ctx, false, 1));
 		library.release_idle(Instant::now());
 		assert!(library.texture_id(&visible).is_some());

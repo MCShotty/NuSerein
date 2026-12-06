@@ -171,9 +171,10 @@ impl State {
 		if let Event::ChannelRestored(channel) = &envelope.event
 			&& (channel.id.0 == 0
 				|| !matches!(channel.kind, 0 | 2 | 4 | 5 | 13..=16)
-				|| !channel.guild.is_some_and(|guild| {
-					guild.0 != 0 && self.guilds.iter().any(|known| known.id == guild)
-				}) || self.channel(channel.id).is_some())
+				|| !channel
+					.guild
+					.is_some_and(|guild| guild.0 != 0 && self.guild(guild).is_some())
+				|| self.channel(channel.id).is_some())
 		{
 			return;
 		}
@@ -803,10 +804,14 @@ impl State {
 					self.channels[index] = channel;
 				} else {
 					let id = channel.id;
-					self.navigation_index
-						.channels
-						.get_mut()
-						.insert(id, self.channels.len());
+					let is_dm = channel.guild.is_none() && matches!(channel.kind, 1 | 3);
+					let dm_indexed =
+						self.navigation_index.dm_stamp.get() == Some(self.channel_stamp());
+					let pos = self.channels.len();
+					self.navigation_index.channels.get_mut().insert(id, pos);
+					if dm_indexed && is_dm {
+						self.navigation_index.dm_channels.get_mut().push(pos);
+					}
 					self.channels.push(channel);
 					navigation_bytes +=
 						(self.channels.capacity() - capacity) * size_of::<Channel>();
@@ -817,9 +822,11 @@ impl State {
 						self.fail(auth::Failure::Capacity);
 						return;
 					}
-					self.navigation_index
-						.channel_stamp
-						.set(Some(self.channel_stamp()));
+					let stamp = self.channel_stamp();
+					self.navigation_index.channel_stamp.set(Some(stamp));
+					if dm_indexed {
+						self.navigation_index.dm_stamp.set(Some(stamp));
+					}
 				}
 				self.set_navigation_bytes(navigation_bytes);
 				Ok(())
@@ -1203,59 +1210,81 @@ impl State {
 					} else {
 						let kept_ranges = self.members.as_ref().map(|m| m.ranges.clone());
 						self.refresh_member_labels(&list);
-						for slot in list.slots.iter().flatten() {
-							if let MemberSlot::Person(member) = slot {
-								if let Some(fields) = list
-									.missing_identity
-									.iter()
-									.find(|fields| fields.user == member.user.id)
-								{
-									let global_name = if fields.global_name
-										== model::GlobalNameUpdate::Unchanged
+						let timeline_authors: std::collections::HashSet<Id> = self
+							.timeline
+							.display_iter()
+							.filter(|message| !message.author.webhook)
+							.map(|message| message.author.id)
+							.collect();
+						if !timeline_authors.is_empty() {
+							for slot in list.slots.iter().flatten() {
+								if let MemberSlot::Person(member) = slot {
+									if !timeline_authors.contains(&member.user.id) {
+										continue;
+									}
+									if let Some(fields) = list
+										.missing_identity
+										.iter()
+										.find(|fields| fields.user == member.user.id)
 									{
-										self.member_identity(list.channel, member.user.id).map_or(
-											model::GlobalNameUpdate::Unchanged,
-											|identity| identity.global_name,
-										)
+										let global_name = if fields.global_name
+											== model::GlobalNameUpdate::Unchanged
+										{
+											self.member_identity(list.channel, member.user.id)
+												.map_or(
+													model::GlobalNameUpdate::Unchanged,
+													|identity| identity.global_name,
+												)
+										} else {
+											fields.global_name
+										};
+										self.timeline.apply_author_identity(
+											&model::MemberIdentity {
+												global_name,
+												guild: list.guild.unwrap_or(Id(0)),
+												user: member.user.id,
+												profile: Some(member.user.clone()),
+												avatar: Patch::Absent,
+												nick: if fields.nick {
+													Patch::Absent
+												} else {
+													member
+														.nick
+														.clone()
+														.map_or(Patch::Null, Patch::Value)
+												},
+												roles: if fields.roles {
+													Patch::Absent
+												} else {
+													Patch::Value(member.roles.clone())
+												},
+												departed: false,
+											},
+										);
+									} else if let Some(guild) = list.guild {
+										self.timeline.apply_author_identity(
+											&model::MemberIdentity {
+												global_name: model::GlobalNameUpdate::Set,
+												guild,
+												user: member.user.id,
+												profile: Some(member.user.clone()),
+												avatar: Patch::Absent,
+												nick: member
+													.nick
+													.clone()
+													.map_or(Patch::Null, Patch::Value),
+												roles: Patch::Value(member.roles.clone()),
+												departed: false,
+											},
+										);
 									} else {
-										fields.global_name
-									};
-									self.timeline.apply_author_identity(&model::MemberIdentity {
-										global_name,
-										guild: list.guild.unwrap_or(Id(0)),
-										user: member.user.id,
-										profile: Some(member.user.clone()),
-										avatar: Patch::Absent,
-										nick: if fields.nick {
-											Patch::Absent
-										} else {
-											member.nick.clone().map_or(Patch::Null, Patch::Value)
-										},
-										roles: if fields.roles {
-											Patch::Absent
-										} else {
-											Patch::Value(member.roles.clone())
-										},
-										departed: false,
-									});
-								} else if let Some(guild) = list.guild {
-									self.timeline.apply_author_identity(&model::MemberIdentity {
-										global_name: model::GlobalNameUpdate::Set,
-										guild,
-										user: member.user.id,
-										profile: Some(member.user.clone()),
-										avatar: Patch::Absent,
-										nick: member.nick.clone().map_or(Patch::Null, Patch::Value),
-										roles: Patch::Value(member.roles.clone()),
-										departed: false,
-									});
-								} else {
-									self.timeline.apply_author_membership_with_profile(
-										member.user.id,
-										&member.roles,
-										member.nick.as_deref(),
-										&member.user,
-									);
+										self.timeline.apply_author_membership_with_profile(
+											member.user.id,
+											&member.roles,
+											member.nick.as_deref(),
+											&member.user,
+										);
+									}
 								}
 							}
 						}
@@ -1896,7 +1925,7 @@ impl State {
 		}
 		self.permissions.forget_channels(removed);
 		for id in removed {
-			self.permissions.channels.remove(id);
+			self.permissions.remove_channel(id);
 			self.end_voice_channel(*id);
 			self.read_state.forget(*id);
 			self.forget_direct_inbox(*id);

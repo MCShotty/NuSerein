@@ -209,27 +209,36 @@ pub fn timezone_status() -> Option<&'static str> {
 }
 
 pub fn timezone_label() -> String {
-	let zone = display_zone();
-	let offset = zone.to_offset(
-		jiff::Timestamp::from_second(frame_now().unix_timestamp()).expect("current timestamp"),
-	);
-	let label = TimeZonePreference::fixed_label((offset.seconds() / 60) as i16);
-	if let Some(name) = zone.iana_name() {
-		format!("{name} · {label}")
-	} else {
-		label
-	}
+	with_display_zone(|zone| {
+		let offset = zone.to_offset(
+			jiff::Timestamp::from_second(frame_now().unix_timestamp()).expect("current timestamp"),
+		);
+		let label = TimeZonePreference::fixed_label((offset.seconds() / 60) as i16);
+		if let Some(name) = zone.iana_name() {
+			format!("{name} · {label}")
+		} else {
+			label
+		}
+	})
 }
 
-pub(super) fn display_zone() -> TimeZone {
+pub(super) fn with_display_zone<R>(f: impl FnOnce(&TimeZone) -> R) -> R {
 	#[cfg(test)]
 	{
-		TEST_ZONE.with(|zone| zone.borrow().clone().unwrap_or(TimeZone::UTC))
+		TEST_ZONE.with(|zone| match zone.borrow().as_ref() {
+			Some(zone) => f(zone),
+			None => f(&TimeZone::UTC),
+		})
 	}
 	#[cfg(not(test))]
 	{
-		FRAME.with(|frame| frame.borrow().zone.clone())
+		FRAME.with(|frame| f(&frame.borrow().zone))
 	}
+}
+
+#[cfg(test)]
+pub(super) fn display_zone() -> TimeZone {
+	with_display_zone(TimeZone::clone)
 }
 
 pub(super) fn frame_now() -> time::OffsetDateTime {
@@ -255,43 +264,46 @@ pub fn wall_time(value: &str) -> Vec<time::OffsetDateTime> {
 	let Ok(civil) = value.replace(' ', "T").parse::<jiff::civil::DateTime>() else {
 		return Vec::new();
 	};
-	let zone = display_zone();
-	let ambiguous = zone.to_ambiguous_zoned_datetime(civil);
-	let mut result = Vec::with_capacity(2);
-	for resolved in [ambiguous.clone().earlier(), ambiguous.later()]
-		.into_iter()
-		.flatten()
-	{
-		if resolved.datetime() != civil {
-			continue;
-		}
-		if let Ok(utc) =
-			time::OffsetDateTime::from_unix_timestamp_nanos(resolved.timestamp().as_nanosecond())
+	with_display_zone(|zone| {
+		let ambiguous = zone.to_ambiguous_zoned_datetime(civil);
+		let mut result = Vec::with_capacity(2);
+		for resolved in [ambiguous.clone().earlier(), ambiguous.later()]
+			.into_iter()
+			.flatten()
 		{
-			let at = convert(&zone, utc);
-			if !result.contains(&at) {
-				result.push(at);
+			if resolved.datetime() != civil {
+				continue;
+			}
+			if let Ok(utc) = time::OffsetDateTime::from_unix_timestamp_nanos(
+				resolved.timestamp().as_nanosecond(),
+			) {
+				let at = convert(zone, utc);
+				if !result.contains(&at) {
+					result.push(at);
+				}
 			}
 		}
-	}
-	result
+		result
+	})
 }
 
 /// The next local day's start, including zones whose midnight falls in a DST gap or fold.
 pub(crate) fn next_midnight(instant: time::OffsetDateTime) -> Option<time::OffsetDateTime> {
-	let zone = display_zone();
-	let date = convert(&zone, instant).date().next_day()?;
-	let civil = jiff::civil::Date::new(
-		i16::try_from(date.year()).ok()?,
-		u8::from(date.month()) as i8,
-		date.day() as i8,
-	)
-	.ok()?
-	.at(0, 0, 0, 0);
-	let zoned = zone.to_ambiguous_zoned_datetime(civil).compatible().ok()?;
-	let utc =
-		time::OffsetDateTime::from_unix_timestamp_nanos(zoned.timestamp().as_nanosecond()).ok()?;
-	(utc > instant).then(|| convert(&zone, utc))
+	with_display_zone(|zone| {
+		let date = convert(zone, instant).date().next_day()?;
+		let civil = jiff::civil::Date::new(
+			i16::try_from(date.year()).ok()?,
+			u8::from(date.month()) as i8,
+			date.day() as i8,
+		)
+		.ok()?
+		.at(0, 0, 0, 0);
+		let zoned = zone.to_ambiguous_zoned_datetime(civil).compatible().ok()?;
+		let utc =
+			time::OffsetDateTime::from_unix_timestamp_nanos(zoned.timestamp().as_nanosecond())
+				.ok()?;
+		(utc > instant).then(|| convert(zone, utc))
+	})
 }
 
 pub(super) fn convert(zone: &TimeZone, instant: time::OffsetDateTime) -> time::OffsetDateTime {

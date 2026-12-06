@@ -17,6 +17,49 @@ const CACHE_CHUNKS: usize = 8;
 const INVALID: &str = "Video download failed or changed; reload the conversation";
 const UNSUPPORTED: &str = "Video server does not support buffering; download to play externally";
 const WEB_PAGE: &str = "This embed links to a web page; open the original to watch it";
+
+fn shared_video_client(allow_embed_redirect: bool) -> Result<reqwest::Client, &'static str> {
+	use std::sync::OnceLock;
+	fn build(allow_embed_redirect: bool) -> Result<reqwest::Client, &'static str> {
+		reqwest::Client::builder()
+			.user_agent(concat!(
+				"Serein/",
+				env!("CARGO_PKG_VERSION"),
+				" (+https://github.com/ViceVerse-cz/Serein)"
+			))
+			.no_gzip()
+			.no_brotli()
+			.no_deflate()
+			.no_zstd()
+			.redirect(if allow_embed_redirect {
+				reqwest::redirect::Policy::custom(|attempt| {
+					if embed_redirect_allowed(attempt.url(), attempt.previous().len()) {
+						attempt.follow()
+					} else {
+						attempt.stop()
+					}
+				})
+			} else {
+				reqwest::redirect::Policy::none()
+			})
+			.timeout(Duration::from_secs(15))
+			.build()
+			.map_err(|_| INVALID)
+	}
+	if allow_embed_redirect {
+		static EMBED_CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+		EMBED_CLIENT
+			.get_or_init(|| build(true).ok())
+			.clone()
+			.ok_or(INVALID)
+	} else {
+		static DIRECT_CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+		DIRECT_CLIENT
+			.get_or_init(|| build(false).ok())
+			.clone()
+			.ok_or(INVALID)
+	}
+}
 fn html_bytes(bytes: &[u8]) -> bool {
 	let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
 	bytes.iter().copied().find(|b| !b.is_ascii_whitespace()) == Some(b'<')
@@ -126,31 +169,9 @@ pub(super) fn source_until(
 		let page = (expected == 0)
 			.then(|| ui::social_video_page(url.as_str()))
 			.flatten();
-		// Use reqwest's configured proxy for direct clips as well as provider lookups.
-		let client = reqwest::Client::builder()
-			.user_agent(concat!(
-				"Serein/",
-				env!("CARGO_PKG_VERSION"),
-				" (+https://github.com/ViceVerse-cz/Serein)"
-			))
-			.no_gzip()
-			.no_brotli()
-			.no_deflate()
-			.no_zstd()
-			.redirect(if expected == 0 {
-				reqwest::redirect::Policy::custom(|attempt| {
-					if embed_redirect_allowed(attempt.url(), attempt.previous().len()) {
-						attempt.follow()
-					} else {
-						attempt.stop()
-					}
-				})
-			} else {
-				reqwest::redirect::Policy::none()
-			})
-			.timeout(Duration::from_secs(15))
-			.build()
-			.map_err(|_| INVALID)?;
+		// Use reqwest's configured proxy for direct clips as well as provider lookups,
+		// reusing a shared TLS client per redirect policy instead of constructing one per clip.
+		let client = shared_video_client(expected == 0)?;
 		let url = if let Some(page) = page {
 			runtime.block_on(async {
 				tokio::select! { biased;

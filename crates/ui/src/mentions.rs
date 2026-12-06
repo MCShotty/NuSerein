@@ -20,6 +20,9 @@ const VISIBLE_ROWS: f32 = 8.5;
 pub struct Menu {
 	cooldown_seconds: Option<u64>,
 	catalog_revision: u64,
+	cache_revision: u64,
+	cache_users_hash: u64,
+	cache_hide_nitro: bool,
 	game_status: client_core::game_mentions::Status,
 	pub retry_games: bool,
 	channel: Option<Id>,
@@ -521,7 +524,83 @@ pub fn mention_label(id: Id, mentions: &[User], source: Option<&MentionSource<'_
 	}
 }
 
+fn hash_mention_label(
+	id: Id,
+	mentions: &[User],
+	source: &MentionSource<'_>,
+	authors: Option<&std::collections::HashMap<Id, &User>>,
+	hasher: &mut std::collections::hash_map::DefaultHasher,
+) {
+	"@".hash(hasher);
+	if let Some(nick) = source
+		.state
+		.member_nickname(source.channel, id)
+		.flatten()
+		.filter(|nick| !nick.is_empty())
+	{
+		nick.hash(hasher);
+		return;
+	}
+	let user = source
+		.state
+		.member_identity(source.channel, id)
+		.and_then(|update| update.profile.as_ref())
+		.or_else(|| mentions.iter().find(|user| user.id == id))
+		.or_else(|| source.state.user.as_ref().filter(|user| user.id == id))
+		.or_else(|| source.state.friend(id))
+		.or_else(|| {
+			source
+				.state
+				.channel(source.channel)
+				.and_then(|channel| channel.recipients.iter().find(|user| user.id == id))
+		})
+		.or_else(|| member(source.state, source.channel, id).map(|member| &member.user))
+		.or_else(|| {
+			let request = source.state.member_search[0].request.as_ref()?;
+			if request.channel == source.channel && source.state.can_view(source.channel) {
+				source.state.member_search[0]
+					.rows
+					.iter()
+					.find(|member| member.user.id == id)
+					.map(|member| &member.user)
+			} else {
+				None
+			}
+		})
+		.or_else(|| match authors {
+			Some(authors) => authors.get(&id).copied(),
+			None => source.state.timeline.iter().find_map(|message| {
+				if message.channel != source.channel {
+					return None;
+				}
+				if message.author.id == id {
+					Some(&message.author)
+				} else {
+					message.mentions.iter().find(|user| user.id == id)
+				}
+			}),
+		});
+	match user {
+		Some(user) => {
+			0u8.hash(hasher);
+			source.state.user_display_name(user).hash(hasher);
+		}
+		None => {
+			1u8.hash(hasher);
+			id.0.hash(hasher);
+		}
+	}
+}
+
 pub fn presentation_fingerprint(state: &State, message: &model::Message) -> u64 {
+	presentation_fingerprint_with_authors(state, message, None)
+}
+
+pub fn presentation_fingerprint_with_authors(
+	state: &State,
+	message: &model::Message,
+	authors: Option<&std::collections::HashMap<Id, &User>>,
+) -> u64 {
 	let mut hasher = std::collections::hash_map::DefaultHasher::new();
 	let source = MentionSource {
 		state,
@@ -547,14 +626,16 @@ pub fn presentation_fingerprint(state: &State, message: &model::Message) -> u64 
 		};
 		rest = &rest[start..];
 		if let Some((id, len)) = model::user_mention_prefix(rest) {
-			mention_label(id, &message.mentions, Some(&source)).hash(&mut hasher);
+			hash_mention_label(id, &message.mentions, &source, authors, &mut hasher);
 			rest = &rest[len..];
 		} else if let Some((id, len)) = model::role_mention_prefix(rest) {
-			let name = roles
-				.iter()
-				.find(|role| role.id == id)
-				.map_or_else(|| format!("unknown-role ({id})"), |role| role.name.clone());
-			format!("@{name}").hash(&mut hasher);
+			if let Some(role) = roles.iter().find(|role| role.id == id) {
+				0u8.hash(&mut hasher);
+				role.name.hash(&mut hasher);
+			} else {
+				1u8.hash(&mut hasher);
+				id.0.hash(&mut hasher);
+			}
 			rest = &rest[len..];
 		} else if let Some((_, len)) = model::channel_mention_prefix(rest) {
 			rest = &rest[len..];
@@ -791,18 +872,77 @@ impl Menu {
 			};
 			return;
 		};
-		if kind == Kind::Game
-			&& self.kind == Some(kind)
+		let cooldown_seconds = (kind == Kind::User)
+			.then(|| {
+				let view = &state.member_search[0];
+				view.request.as_ref().filter(|r| r.channel == channel)?;
+				let remaining = view
+					.cooldown_until?
+					.saturating_duration_since(std::time::Instant::now());
+				(!remaining.is_zero())
+					.then_some(remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0))
+			})
+			.flatten();
+		let users_hash = if kind == Kind::User {
+			let mut hasher = std::collections::hash_map::DefaultHasher::new();
+			users.len().hash(&mut hasher);
+			for user in users {
+				user.id.hash(&mut hasher);
+				user.name.hash(&mut hasher);
+				user.username.hash(&mut hasher);
+			}
+			hasher.finish()
+		} else {
+			0
+		};
+		let guild = state.channel(channel).and_then(|c| c.guild);
+		let relevant_revision = {
+			let mut hasher = std::collections::hash_map::DefaultHasher::new();
+			guild.hash(&mut hasher);
+			match kind {
+				Kind::Game => {
+					state.game_mentions.revision.hash(&mut hasher);
+				}
+				Kind::Channel => {
+					state.channel_list_revision().hash(&mut hasher);
+					state.permissions.revision().hash(&mut hasher);
+				}
+				Kind::Emoji => {
+					state.catalog_revision().hash(&mut hasher);
+					state.premium_type.hash(&mut hasher);
+					state.permissions.revision().hash(&mut hasher);
+					state.guilds.len().hash(&mut hasher);
+					for g in &state.guilds {
+						g.id.hash(&mut hasher);
+						g.emojis.as_ref().map(Vec::len).hash(&mut hasher);
+					}
+				}
+				Kind::User => {
+					state.revision.hash(&mut hasher);
+					state.permissions.revision().hash(&mut hasher);
+				}
+			}
+			hasher.finish()
+		};
+		if self.kind == Some(kind)
 			&& self.channel == Some(channel)
 			&& self.generation == state.generation
 			&& self.range == range
 			&& self.query == query
-			&& self.catalog_revision == state.game_mentions.revision
-			&& self.game_status == state.game_mentions.status
+			&& self.cache_revision == relevant_revision
+			&& self.cache_users_hash == users_hash
+			&& self.cache_hide_nitro == self.hide_nitro_emojis
+			&& (kind != Kind::Game
+				|| (self.catalog_revision == state.game_mentions.revision
+					&& self.game_status == state.game_mentions.status))
 		{
+			self.cooldown_seconds = cooldown_seconds;
 			return;
 		}
 		self.catalog_revision = state.game_mentions.revision;
+		self.cache_revision = relevant_revision;
+		self.cache_users_hash = users_hash;
+		self.cache_hide_nitro = self.hide_nitro_emojis;
 		self.game_status = state.game_mentions.status;
 		let previous_selection = (self.channel == Some(channel)
 			&& self.generation == state.generation
@@ -826,23 +966,8 @@ impl Menu {
 		self.range = range;
 		self.query = query.into();
 		self.kind = Some(kind);
-		self.cooldown_seconds = (kind == Kind::User)
-			.then(|| {
-				let view = &state.member_search[0];
-				view.request.as_ref().filter(|r| r.channel == channel)?;
-				let remaining = view
-					.cooldown_until?
-					.saturating_duration_since(std::time::Instant::now());
-				(!remaining.is_zero())
-					.then_some(remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0))
-			})
-			.flatten();
+		self.cooldown_seconds = cooldown_seconds;
 		let query = query.to_lowercase();
-		let guild = state
-			.channels
-			.iter()
-			.find(|c| c.id == channel)
-			.and_then(|c| c.guild);
 		let mut ranked: Vec<Ranked> = match kind {
 			Kind::Game => {
 				let mut out = Vec::with_capacity(EMOJI_LIMIT);
