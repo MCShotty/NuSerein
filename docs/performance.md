@@ -4,6 +4,34 @@ Recent synthetic/offline measurements are workload-specific. They do not establi
 performance, universal device results or application-wide memory bounds. The older upstream PR screenshot,
 log and per-run evidence archive has been removed; the summaries below retain the useful results.
 
+## Resident and peak RAM/VRAM reduction (`4193a6e` baseline → `perf/resident-peak-ram`)
+
+Compared clean `main` baseline `4193a6e` (`replay-bench` SHA-256 `1d92ef7f`) with `perf/resident-peak-ram`
+(`replay-bench` SHA-256 `0f306faa`, stacked on `perf/idle-cpu-wakeups` `81d1ac5`) on Linux 6.18.65 x86_64
+(2 vCPU Intel Xeon @ 2.30 GHz, 7.8 GiB RAM) using locked Rust 1.98.1 release builds (`opt-level = 3`,
+`lto = "fat"`, `codegen-units = 1`, `strip = "symbols"`), pinned to CPU 0 (`taskset -c 0`) with 1 warmup
+and 5 alternating runs per workload.
+
+| Metric / method | Baseline (`4193a6e`) | `perf/resident-peak-ram` | Delta |
+| --- | ---: | ---: | ---: |
+| Synthetic reducer replay, 100,000 events (`taskset -c 0`, 1 warmup + 5 alternating) | 143.42 ms (143.10–156.25) | 118.17 ms (117.77–122.82) | −25.25 ms (−17.6%) |
+| Wide-channel reducer, 10,000 messages into last of 20,001 channels (`taskset -c 0`) | 15.98 ms (15.65–18.84) | 13.94 ms (13.00–17.53) | −2.04 ms (−12.8%) |
+| Navigation retained estimate (2 dormant windows, 150 active + dormant rows) | 348,588 B | 144,300 B | −204,288 B (−58.6%) |
+| Hover navigation retained estimate (8 dormant windows) | 1,044,441 B | 431,577 B | −612,864 B (−58.7%) |
+| Navigation selection latency (10,000 selections across 3 × 50-row channels) | 658 ns (657–665) | 660 ns (657–672) | +2 ns (+0.3%, overlapping ranges) |
+| Member-cache validation, 100,000 checks across 128 live identities | 14.73 ms (14.27–15.90) | 15.66 ms (15.39–15.94) | +0.93 ms (+6.3%, overlapping ranges) |
+
+Boxing `Message` inside `session_cache::Timeline` (`BTreeMap<Id, Option<Box<Message>>>`) cuts B-tree node
+slack and tombstone overhead across active and dormant windows while keeping live `Message::bytes()`
+accounting intact, and speeds up 100,000-event insertion/eviction by eliminating large inline node moves.
+The branch also drops CPU `ColorImage` buffers after GPU texture upload for theme backgrounds and
+extension covers, defers Twemoji atlas decode and GPU camera-denoiser shader compilation/probe until first
+use, switches gateway packet framing to zero-copy `BorrowedGatewayPacket<'a>` + direct unfragmented zlib
+inflate, tightens animated/inline media budgets (`ANIMATION_BYTES` `128 → 48 MiB`, `INLINE_FRAME_BYTES`
+`128 → 64 MiB`), prunes idle empty media slots and expired parked members, and shrinks oversized ring/staging
+capacities. `replay-bench` does not measure process RSS, GPU VRAM, UI frame latency, package size, or live
+Discord traffic.
+
 ## Discord desktop parity wave (`a9e551e` baseline → `a7003e8`)
 
 Compared baseline `a9e551e` with `a7003e8` (spam-only DM management & `first_dm`/per-message

@@ -84,8 +84,20 @@ fn decode_atlas() -> Result<egui::ColorImage, image::ImageError> {
 	Ok(image)
 }
 
-/// Decode once during application creation, outside the render callback.
+/// Opt this `egui::Context` into lazy Twemoji decoding: the 2048×2016 atlas (~15.75 MiB CPU
+/// transient / ~21 MiB VRAM) stays unloaded until the first Unicode emoji is painted.
+pub fn enable_lazy(ctx: &Context) {
+	ctx.data_mut(|data| data.insert_temp(egui::Id::unique("twemoji-lazy"), true));
+}
+
+/// Decode once during application creation or lazily on first Unicode emoji use.
 pub fn install(ctx: &Context) -> Result<(), image::ImageError> {
+	if ctx.data(|data| {
+		data.get_temp::<TextureHandle>(egui::Id::unique("twemoji"))
+			.is_some()
+	}) {
+		return Ok(());
+	}
 	let texture = ctx.load_texture(
 		"Twemoji 17.0.3",
 		decode_atlas()?,
@@ -103,6 +115,9 @@ pub(crate) fn ready(ctx: &Context) -> bool {
 	ctx.data(|data| {
 		data.get_temp::<TextureHandle>(egui::Id::unique("twemoji"))
 			.is_some()
+			|| data
+				.get_temp::<bool>(egui::Id::unique("twemoji-lazy"))
+				.unwrap_or(false)
 	})
 }
 
@@ -150,8 +165,21 @@ pub(crate) fn image(ctx: &Context, text: &str, size: f32) -> Option<Image<'stati
 }
 
 pub(crate) fn atlas(ctx: &Context) -> Option<egui::load::SizedTexture> {
-	let texture = ctx.data(|data| data.get_temp::<TextureHandle>(egui::Id::unique("twemoji")))?;
-	Some((&texture).into())
+	if let Some(texture) =
+		ctx.data(|data| data.get_temp::<TextureHandle>(egui::Id::unique("twemoji")))
+	{
+		return Some((&texture).into());
+	}
+	if ctx.data(|data| {
+		data.get_temp::<bool>(egui::Id::unique("twemoji-lazy"))
+			.unwrap_or(false)
+	}) && install(ctx).is_ok()
+	{
+		let texture =
+			ctx.data(|data| data.get_temp::<TextureHandle>(egui::Id::unique("twemoji")))?;
+		return Some((&texture).into());
+	}
+	None
 }
 
 pub(crate) fn image_cell(
@@ -221,6 +249,24 @@ pub(crate) fn custom_prefix(text: &str) -> Option<(model::Id, usize)> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	#[test]
+	fn lazy_atlas_defers_decode_until_first_use() {
+		let ctx = egui::Context::default();
+		assert!(!ready(&ctx));
+		assert!(atlas(&ctx).is_none());
+		enable_lazy(&ctx);
+		assert!(ready(&ctx));
+		// Still unloaded in egui texture store before any Unicode emoji is drawn.
+		assert!(ctx.data(|data| {
+			data.get_temp::<TextureHandle>(egui::Id::unique("twemoji"))
+				.is_none()
+		}));
+		assert!(atlas(&ctx).is_some());
+		assert!(ctx.data(|data| {
+			data.get_temp::<TextureHandle>(egui::Id::unique("twemoji"))
+				.is_some()
+		}));
+	}
 	#[test]
 	fn animated_custom_markup_is_recognized() {
 		assert!(custom_animated("<a:wave_animated:1169784511555452928>"));

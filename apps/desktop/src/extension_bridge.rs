@@ -173,6 +173,9 @@ pub struct Bridge {
 	rich_presence_changed: bool,
 	api_proxy_loaded: bool,
 	api_proxy_saved: extensions::ApiProxyConfig,
+	background_token: Option<(String, u64)>,
+	next_background_token: u64,
+	background_oversized: bool,
 	host: Option<ExtensionHost>,
 	scope: Option<(u64, Option<String>)>,
 	pending: BTreeMap<u64, Pending>,
@@ -1320,11 +1323,12 @@ impl Bridge {
 				}),
 		);
 		let max_texture = ctx.input(|input| input.max_texture_side);
-		if self
-			.installed
-			.iter()
-			.filter_map(|entry| entry.background_image.as_ref())
-			.any(|image| image.size.iter().any(|side| *side > max_texture))
+		if self.background_oversized
+			|| self
+				.installed
+				.iter()
+				.filter_map(|entry| entry.background_image.as_ref())
+				.any(|image| image.size.iter().any(|side| *side > max_texture))
 		{
 			messaging.extensions.status = format!(
 				"This device supports background images up to {max_texture} pixels per edge. Choose a smaller image."
@@ -1746,7 +1750,7 @@ impl Bridge {
 		};
 		Some(blend_theme(&transition.from, &transition.to, t))
 	}
-	fn apply_theme(&self, ctx: &egui::Context) {
+	fn apply_theme(&mut self, ctx: &egui::Context) {
 		// Explicit theme first, then enabled plugin appearances in stable ID order.
 		let mut entries: Vec<_> = self
 			.installed
@@ -1777,21 +1781,42 @@ impl Bridge {
 					.unwrap_or_else(|| entry.theme.as_ref().unwrap()),
 			);
 		}
+		let active_theme_id = entries
+			.iter()
+			.find(|entry| entry.active_theme)
+			.map(|entry| entry.manifest.id.clone());
 		ui::design::set_extension_theme(
 			(!entries.is_empty() || self.theme_preview.is_some()).then_some(&appearance),
 		);
-		ui::design::set_background_image(
-			ctx,
-			self.theme_preview.as_ref().map_or_else(
-				|| {
-					entries
-						.iter()
-						.find(|entry| entry.active_theme)
-						.and_then(|entry| entry.background_image.clone())
-				},
-				|(_, image)| image.clone(),
-			),
-		);
+		if let Some((_, image)) = &self.theme_preview {
+			ui::design::set_preview_background_image(ctx, image.clone());
+		} else if let Some(id) = active_theme_id {
+			let max_texture = ctx.input(|input| input.max_texture_side);
+			let pending_image = self
+				.installed
+				.iter_mut()
+				.find(|entry| entry.manifest.id == id && entry.active_theme)
+				.and_then(|entry| entry.background_image.take());
+			if let Some(image) = pending_image {
+				self.background_oversized = image.size.iter().any(|side| *side > max_texture);
+				self.next_background_token = self.next_background_token.wrapping_add(1).max(1);
+				let token = self.next_background_token;
+				self.background_token = Some((id, token));
+				ui::design::set_background_image_keyed(ctx, Some((token, Some(image))));
+			} else if let Some((cached_id, token)) = &self.background_token
+				&& *cached_id == id
+			{
+				ui::design::set_background_image_keyed(ctx, Some((*token, None)));
+			} else {
+				self.background_token = None;
+				self.background_oversized = false;
+				ui::design::set_background_image_keyed(ctx, None);
+			}
+		} else {
+			self.background_token = None;
+			self.background_oversized = false;
+			ui::design::set_background_image_keyed(ctx, None);
+		}
 		ui::design::apply(ctx);
 	}
 }

@@ -179,7 +179,7 @@ impl Desktop {
 		self.app_settings.apply(&mut self.messaging);
 		self.messaging.share_game_activity = self.game_activity.enabled;
 		ui::fonts::reset_session_memory(ctx);
-		let _ = ui::emoji::install(ctx);
+		ui::emoji::enable_lazy(ctx);
 		ui::design::apply(ctx);
 		ui::design::set_reduced_motion(ctx, self.messaging.reduce_interface_motion);
 		ctx.set_theme(self.appearance);

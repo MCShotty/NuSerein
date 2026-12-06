@@ -3908,6 +3908,7 @@ impl MessagingUi {
 			.wrap(),
 		);
 		ui.add_space(8.0);
+		self.camera_denoising_probe_requested = true;
 		let mut denoising = self.video_settings.camera_denoising == CameraDenoising::On;
 		let (width, height) = self.video_settings.camera_resolution.camera_dimensions();
 		let resolution_supported = u64::from(width) * u64::from(height) <= 1920 * 1080;

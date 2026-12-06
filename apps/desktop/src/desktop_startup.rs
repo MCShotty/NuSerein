@@ -23,7 +23,7 @@ impl Desktop {
 		preferences: Result<local_store::AppPreferences, local_store::StoreError>,
 	) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
 		ui::fonts::install(&cc.egui_ctx);
-		ui::emoji::install(&cc.egui_ctx)?;
+		ui::emoji::enable_lazy(&cc.egui_ctx);
 		ui::icons::install(&cc.egui_ctx);
 		#[cfg(feature = "demo")]
 		if demo {
@@ -337,7 +337,7 @@ impl Desktop {
 			messaging.gpu_adapter = gpu::describe(&render_state.adapter.get_info());
 			gpu_video::install(render_state);
 			let wake = cc.egui_ctx.clone();
-			platform::video::denoise::initialize_gpu(
+			platform::video::denoise::register_gpu(
 				render_state.device.clone(),
 				render_state.queue.clone(),
 				std::sync::Arc::new(move || wake.request_repaint()),

@@ -21,7 +21,7 @@ const SIZING: [&str; 7] = [
 ];
 const INLINE_STILL_BYTES: usize = 96 * 1024 * 1024;
 const INLINE_STILLS: usize = 384;
-const INLINE_FRAME_BYTES: usize = 128 * 1024 * 1024;
+const INLINE_FRAME_BYTES: usize = 64 * 1024 * 1024;
 const INLINE_ANIMATIONS: usize = 96;
 const VIEWER_BYTES: usize = 128 * 1024 * 1024;
 const SLOTS: usize = 2048;
@@ -791,7 +791,7 @@ impl MediaLibrary {
 	/// frames are requested again once the rendition can play. Entire inline renditions expire
 	/// after a minute without painting, even when the still pool has not filled.
 	pub(super) fn release_idle(&mut self, now: Instant) {
-		for slot in self.slots.values_mut() {
+		self.slots.retain(|_, slot| {
 			slot.held.retain_mut(|held| {
 				if held.lane != Lane::Inline {
 					return true;
@@ -806,7 +806,14 @@ impl MediaLibrary {
 				}
 				true
 			});
-		}
+			slot.attempts.retain(|(_, _, attempt)| match attempt {
+				Attempt::Failed(at) => now.saturating_duration_since(*at) < RETRY,
+				Attempt::Pending | Attempt::Rejected => true,
+			});
+			!slot.held.is_empty()
+				|| !slot.attempts.is_empty()
+				|| !matches!(slot.learned, Learned::Unknown)
+		});
 	}
 	#[cfg(test)]
 	pub(super) fn next_release(&self) -> Option<Instant> {

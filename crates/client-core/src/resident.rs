@@ -178,6 +178,7 @@ impl State {
 	}
 	/// Also call after direct disk hydration of the public active timeline.
 	pub fn enforce_resident_budget(&mut self) {
+		self.prune_expired_parked_members();
 		let mut bytes = self.resident_history_bytes();
 		let mut rows = self.resident_history_rows();
 		if (bytes > MAX_BYTES || rows > MAX_ROWS) && self.rollback_provisional_history() {

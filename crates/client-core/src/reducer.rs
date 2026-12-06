@@ -1338,13 +1338,17 @@ impl State {
 					self.freshness = Freshness::Stale;
 				}
 				self.voice.roster.clear();
+				self.voice.roster.shrink_to_fit();
 				self.voice.channel_statuses.clear();
 				self.voice.status_requested = None;
 				self.voice.status_retry = None;
 				self.voice.preview = None;
 				self.voice.dm_calls.clear();
+				self.voice.dm_calls.shrink_to_fit();
 				self.voice.dm_participants.clear();
+				self.voice.dm_participants.shrink_to_fit();
 				self.voice.dm_ringing.clear();
+				self.voice.dm_ringing.shrink_to_fit();
 				self.voice.ring_error = None;
 				self.members = None;
 				self.member_search = Default::default();

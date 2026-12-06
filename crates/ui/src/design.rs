@@ -399,7 +399,8 @@ thread_local! {
 	static EXTENSION_THEME: std::cell::Cell<Option<[ExtensionPalette; 2]>> = const { std::cell::Cell::new(None) };
 	static EXTENSION_STYLE: std::cell::Cell<extensions::ThemeStyle> = std::cell::Cell::new(extensions::ThemeStyle::default());
 	static WINDOW_EFFECTS: std::cell::Cell<(bool, u8, u8)> = const { std::cell::Cell::new((false, 15, 50)) };
-	static BACKGROUND_IMAGE: std::cell::RefCell<Option<(std::sync::Arc<egui::ColorImage>, egui::TextureHandle)>> = const { std::cell::RefCell::new(None) };
+	static BACKGROUND_IMAGE: std::cell::RefCell<Option<(u64, egui::TextureHandle)>> = const { std::cell::RefCell::new(None) };
+	static PREVIEW_BACKGROUND_IMAGE: std::cell::RefCell<Option<(u64, egui::TextureHandle)>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Transparency always covers every surface: rail, sidebars, headers, chat and composer.
@@ -478,42 +479,70 @@ pub fn set_extension_theme(theme: Option<&extensions::Theme>) {
 	EXTENSION_STYLE.set(theme.map_or_else(extensions::ThemeStyle::default, |theme| theme.style));
 	if theme.is_none() {
 		BACKGROUND_IMAGE.with(|image| *image.borrow_mut() = None);
+		PREVIEW_BACKGROUND_IMAGE.with(|image| *image.borrow_mut() = None);
 	}
 }
 
-/// Upload only a changed worker-decoded image; slider changes reuse the texture.
+fn upload_background_slot(
+	slot: &std::cell::RefCell<Option<(u64, egui::TextureHandle)>>,
+	ctx: &egui::Context,
+	name: &str,
+	entry: Option<(u64, Option<std::sync::Arc<egui::ColorImage>>)>,
+) {
+	let mut current = slot.borrow_mut();
+	let Some((token, image)) = entry else {
+		*current = None;
+		return;
+	};
+	if current.as_ref().is_some_and(|(old, _)| *old == token) {
+		return;
+	}
+	let Some(image) = image else {
+		*current = None;
+		return;
+	};
+	if image
+		.size
+		.iter()
+		.any(|side| *side > ctx.input(|input| input.max_texture_side))
+	{
+		*current = None;
+		return;
+	}
+	let texture = ctx.load_texture(name, image, egui::TextureOptions::LINEAR);
+	*current = Some((token, texture));
+}
+
+/// Upload only a changed worker-decoded image; drops the CPU pixel buffer immediately after
+/// GPU upload and reuses the texture across slider changes.
 pub fn set_background_image(ctx: &egui::Context, image: Option<std::sync::Arc<egui::ColorImage>>) {
-	BACKGROUND_IMAGE.with(|current| {
-		let mut current = current.borrow_mut();
-		if let Some(image) = image {
-			if image
-				.size
-				.iter()
-				.any(|side| *side > ctx.input(|input| input.max_texture_side))
-			{
-				*current = None;
-				return;
-			}
-			if current
-				.as_ref()
-				.is_some_and(|(old, _)| std::sync::Arc::ptr_eq(old, &image))
-			{
-				return;
-			}
-			let texture = ctx.load_texture(
-				"theme-background",
-				image.clone(),
-				egui::TextureOptions::LINEAR,
-			);
-			*current = Some((image, texture));
-		} else {
-			*current = None;
-		}
-	});
+	PREVIEW_BACKGROUND_IMAGE.with(|slot| *slot.borrow_mut() = None);
+	let entry = image.map(|image| (std::sync::Arc::as_ptr(&image) as u64, Some(image)));
+	BACKGROUND_IMAGE.with(|slot| upload_background_slot(slot, ctx, "theme-background", entry));
+}
+
+/// Upload a keyed installed-theme background without retaining the CPU `ColorImage` after GPU upload.
+pub fn set_background_image_keyed(
+	ctx: &egui::Context,
+	entry: Option<(u64, Option<std::sync::Arc<egui::ColorImage>>)>,
+) {
+	PREVIEW_BACKGROUND_IMAGE.with(|slot| *slot.borrow_mut() = None);
+	BACKGROUND_IMAGE.with(|slot| upload_background_slot(slot, ctx, "theme-background", entry));
+}
+
+/// Override the drawn background while previewing a draft theme without evicting the installed GPU texture.
+pub fn set_preview_background_image(
+	ctx: &egui::Context,
+	image: Option<std::sync::Arc<egui::ColorImage>>,
+) {
+	let entry = image.map(|image| (std::sync::Arc::as_ptr(&image) as u64, Some(image)));
+	PREVIEW_BACKGROUND_IMAGE
+		.with(|slot| upload_background_slot(slot, ctx, "theme-background-preview", entry));
 }
 
 pub fn has_window_background(ui: &egui::Ui) -> bool {
-	BACKGROUND_IMAGE.with(|image| image.borrow().is_some())
+	(PREVIEW_BACKGROUND_IMAGE.with(|image| image.borrow().is_some())
+		|| BACKGROUND_IMAGE.with(|image| image.borrow().is_some()))
 		&& EXTENSION_THEME.get().is_some_and(|palettes| {
 			palettes[usize::from(ui.visuals().dark_mode)]
 				.background
@@ -723,6 +752,20 @@ pub fn row_highlight(ui: &egui::Ui, color: Color32, strength: f32) -> Color32 {
 	}
 }
 
+fn with_background_texture<R>(draw: impl FnOnce(&egui::TextureHandle) -> R) -> Option<R> {
+	if PREVIEW_BACKGROUND_IMAGE.with(|image| image.borrow().is_some()) {
+		PREVIEW_BACKGROUND_IMAGE
+			.with(|image| image.borrow().as_ref().map(|(_, texture)| draw(texture)))
+	} else {
+		BACKGROUND_IMAGE.with(|image| image.borrow().as_ref().map(|(_, texture)| draw(texture)))
+	}
+}
+
+fn has_any_background_texture() -> bool {
+	PREVIEW_BACKGROUND_IMAGE.with(|image| image.borrow().is_some())
+		|| BACKGROUND_IMAGE.with(|image| image.borrow().is_some())
+}
+
 /// A message-area image sits above the chat surface and below message content.
 pub fn paint_chat_background(ui: &egui::Ui, rect: egui::Rect) {
 	let background = EXTENSION_THEME
@@ -732,15 +775,13 @@ pub fn paint_chat_background(ui: &egui::Ui, rect: egui::Rect) {
 	if background.target != extensions::BackgroundTarget::Chat {
 		return;
 	}
-	BACKGROUND_IMAGE.with(|image| {
-		if let Some((_, texture)) = image.borrow().as_ref() {
-			paint_background_image(
-				ui.painter(),
-				rect,
-				texture,
-				translucent_background(background),
-			);
-		}
+	with_background_texture(|texture| {
+		paint_background_image(
+			ui.painter(),
+			rect,
+			texture,
+			translucent_background(background),
+		);
 	});
 }
 
@@ -940,7 +981,7 @@ fn opaque_surfaces(mut palette: Palette) -> Palette {
 pub fn paint_backdrop(ctx: &egui::Context) {
 	let dark = ctx.theme() == egui::Theme::Dark;
 	let palette = colors(dark, variant());
-	let has_image = BACKGROUND_IMAGE.with(|image| image.borrow().is_some());
+	let has_image = has_any_background_texture();
 	if palette.backdrop.is_none() && !has_image {
 		return;
 	}
@@ -968,22 +1009,20 @@ pub fn paint_backdrop(ctx: &egui::Context) {
 	mesh.add_triangle(0, 2, 3);
 	ctx.layer_painter(egui::LayerId::background())
 		.add(egui::Shape::mesh(mesh));
-	BACKGROUND_IMAGE.with(|image| {
-		if let Some((_, texture)) = image.borrow().as_ref() {
-			let background = EXTENSION_THEME
-				.get()
-				.and_then(|palettes| palettes[usize::from(dark)].background)
-				.unwrap_or_default();
-			if background.target != extensions::BackgroundTarget::Window {
-				return;
-			}
-			paint_background_image(
-				&ctx.layer_painter(egui::LayerId::background()),
-				rect,
-				texture,
-				translucent_background(background),
-			);
+	with_background_texture(|texture| {
+		let background = EXTENSION_THEME
+			.get()
+			.and_then(|palettes| palettes[usize::from(dark)].background)
+			.unwrap_or_default();
+		if background.target != extensions::BackgroundTarget::Window {
+			return;
 		}
+		paint_background_image(
+			&ctx.layer_painter(egui::LayerId::background()),
+			rect,
+			texture,
+			translucent_background(background),
+		);
 	});
 }
 
@@ -4396,5 +4435,45 @@ mod sign_in_widget_tests {
 			assert_eq!(at_right, 100.0, "width={width}");
 			step(press(right_x, false));
 		}
+	}
+
+	#[test]
+	fn background_image_drops_cpu_pixels_after_upload_and_restores_after_preview() {
+		use std::sync::Arc;
+		let ctx = egui::Context::default();
+		let installed = Arc::new(egui::ColorImage::new([8, 8], vec![egui::Color32::RED; 64]));
+		let installed_weak = Arc::downgrade(&installed);
+		set_background_image_keyed(&ctx, Some((701, Some(installed))));
+		ctx.tex_manager().write().take_delta().clear();
+		assert!(
+			installed_weak.upgrade().is_none(),
+			"CPU ColorImage must be dropped once uploaded to GPU texture"
+		);
+		assert!(has_any_background_texture());
+		// Subsequent calls with the same token and None image keep the uploaded GPU texture.
+		set_background_image_keyed(&ctx, Some((701, None)));
+		assert_eq!(
+			with_background_texture(|texture| texture.size()),
+			Some([8, 8])
+		);
+
+		let preview = Arc::new(egui::ColorImage::new([4, 4], vec![egui::Color32::BLUE; 16]));
+		let preview_weak = Arc::downgrade(&preview);
+		set_preview_background_image(&ctx, Some(preview));
+		ctx.tex_manager().write().take_delta().clear();
+		assert!(preview_weak.upgrade().is_none());
+		assert_eq!(
+			with_background_texture(|texture| texture.size()),
+			Some([4, 4])
+		);
+
+		set_preview_background_image(&ctx, None);
+		assert_eq!(
+			with_background_texture(|texture| texture.size()),
+			Some([8, 8])
+		);
+
+		set_background_image_keyed(&ctx, None);
+		assert!(!has_any_background_texture());
 	}
 }

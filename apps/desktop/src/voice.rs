@@ -327,6 +327,9 @@ fn store_remote_frame(
 	};
 	let mut data = std::mem::take(&mut entry.1.data);
 	data.clear();
+	if data.capacity() > picture.data.len().max(64 * 1024) * 4 {
+		data.shrink_to(picture.data.len());
+	}
 	data.extend_from_slice(picture.data);
 	entry.1 = picture.with_data(data);
 	entry.2 = true;
@@ -982,6 +985,13 @@ impl Voice {
 	) -> Option<Command> {
 		ui.voice_call_picture_scope = None;
 		ui.voice_lavasr_status = None;
+		if std::mem::take(&mut ui.camera_denoising_probe_requested)
+			|| self.camera_test.is_some()
+			|| self.camera.is_some()
+			|| state.voice.active.as_ref().is_some_and(|call| call.camera)
+		{
+			platform::video::denoise::probe_gpu();
+		}
 		ui.camera_denoising_availability = platform::video::denoise::availability();
 		// Project only this frame's still-owned connection; early returns retire old data.
 		if !state.demo {

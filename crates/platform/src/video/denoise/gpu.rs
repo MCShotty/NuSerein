@@ -19,6 +19,7 @@ use model::voice_settings::CameraDenoisingAvailability;
 const UNAVAILABLE: u8 = 0;
 const CHECKING: u8 = 1;
 const AVAILABLE: u8 = 2;
+const REGISTERED: u8 = 3;
 const MAX_PIXELS: usize = 1920 * 1080;
 #[cfg(not(any(test, feature = "gpu-test")))]
 const WAIT: Duration = Duration::from_secs(1);
@@ -26,10 +27,17 @@ const WAIT: Duration = Duration::from_secs(1);
 const WAIT: Duration = Duration::from_secs(10);
 static STATE: AtomicU8 = AtomicU8::new(UNAVAILABLE);
 static CONTEXT: OnceLock<Arc<Context>> = OnceLock::new();
+static PENDING: std::sync::Mutex<Option<PendingGpu>> = std::sync::Mutex::new(None);
+
+struct PendingGpu {
+	device: wgpu::Device,
+	queue: wgpu::Queue,
+	wake: Arc<dyn Fn() + Send + Sync>,
+}
 
 pub(super) fn availability() -> CameraDenoisingAvailability {
 	match STATE.load(Ordering::Acquire) {
-		CHECKING => CameraDenoisingAvailability::Checking,
+		CHECKING | REGISTERED => CameraDenoisingAvailability::Checking,
 		AVAILABLE => CameraDenoisingAvailability::Available,
 		_ => CameraDenoisingAvailability::Unavailable,
 	}
@@ -43,6 +51,48 @@ fn is_hardware(device_type: wgpu::DeviceType) -> bool {
 	)
 }
 
+/// Store lightweight renderer handles at startup without compiling compute shaders or
+/// allocating probe textures until Voice & Video settings or a webcam is used.
+pub(super) fn register(
+	device: wgpu::Device,
+	queue: wgpu::Queue,
+	wake: Arc<dyn Fn() + Send + Sync>,
+) {
+	if !is_hardware(device.adapter_info().device_type) {
+		STATE.store(UNAVAILABLE, Ordering::Release);
+		return;
+	}
+	if STATE
+		.compare_exchange(UNAVAILABLE, REGISTERED, Ordering::AcqRel, Ordering::Acquire)
+		.is_err()
+	{
+		return;
+	}
+	let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+	*pending = Some(PendingGpu {
+		device,
+		queue,
+		wake,
+	});
+}
+
+/// Trigger the deferred GPU shader compilation and 16×16 verification probe once.
+pub(super) fn probe() {
+	if STATE.load(Ordering::Acquire) != REGISTERED {
+		return;
+	}
+	let pending = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
+	let Some(PendingGpu {
+		device,
+		queue,
+		wake,
+	}) = pending
+	else {
+		return;
+	};
+	start_probe(device, queue, wake, REGISTERED);
+}
+
 pub(super) fn initialize(
 	device: wgpu::Device,
 	queue: wgpu::Queue,
@@ -53,20 +103,36 @@ pub(super) fn initialize(
 		wake();
 		return;
 	}
+	start_probe(device, queue, wake, UNAVAILABLE);
+}
+
+fn start_probe(
+	device: wgpu::Device,
+	queue: wgpu::Queue,
+	wake: Arc<dyn Fn() + Send + Sync>,
+	expected: u8,
+) {
 	if STATE
-		.compare_exchange(UNAVAILABLE, CHECKING, Ordering::AcqRel, Ordering::Acquire)
+		.compare_exchange(expected, CHECKING, Ordering::AcqRel, Ordering::Acquire)
 		.is_err()
 	{
 		return;
 	}
+	let done = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+	let timeout_done = done.clone();
 	let timeout_wake = wake.clone();
 	if std::thread::Builder::new()
 		.name("camera-gpu-timeout".into())
 		.spawn(move || {
-			std::thread::sleep(Duration::from_secs(5));
-			if STATE
-				.compare_exchange(CHECKING, UNAVAILABLE, Ordering::AcqRel, Ordering::Acquire)
-				.is_ok()
+			let (lock, condvar) = &*timeout_done;
+			let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+			let (guard, _) = condvar
+				.wait_timeout_while(guard, Duration::from_secs(5), |finished| !*finished)
+				.unwrap_or_else(|e| e.into_inner());
+			if !*guard
+				&& STATE
+					.compare_exchange(CHECKING, UNAVAILABLE, Ordering::AcqRel, Ordering::Acquire)
+					.is_ok()
 			{
 				timeout_wake();
 			}
@@ -77,6 +143,7 @@ pub(super) fn initialize(
 		wake();
 		return;
 	}
+	let worker_done = done.clone();
 	let worker_wake = wake.clone();
 	if std::thread::Builder::new()
 		.name("camera-gpu-probe".into())
@@ -113,16 +180,29 @@ pub(super) fn initialize(
 					Ordering::Acquire,
 				);
 			}
+			{
+				let (lock, condvar) = &*worker_done;
+				let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+				*finished = true;
+				condvar.notify_all();
+			}
 			worker_wake();
 		})
 		.is_err()
 	{
+		{
+			let (lock, condvar) = &*done;
+			let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+			*finished = true;
+			condvar.notify_all();
+		}
 		STATE.store(UNAVAILABLE, Ordering::Release);
 		wake();
 	}
 }
 
 pub(super) fn session(width: usize, height: usize) -> Option<Session> {
+	probe();
 	if availability() != CameraDenoisingAvailability::Available {
 		return None;
 	}

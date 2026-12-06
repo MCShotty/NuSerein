@@ -1090,8 +1090,11 @@ impl State {
 			if update.channels_unknown {
 				setting.overrides_known = false;
 				setting.channels.clear();
+				setting.channels.shrink_to_fit();
 				setting.channel_flags.clear();
+				setting.channel_flags.shrink_to_fit();
 				setting.channel_mute_until.clear();
+				setting.channel_mute_until.shrink_to_fit();
 			}
 			if let Some(rows) = &update.channels {
 				for row in rows {
