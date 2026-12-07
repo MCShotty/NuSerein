@@ -16,6 +16,8 @@ pub(crate) const MEDIA_MAX_WIDTH: f32 = 550.0;
 pub(crate) const MEDIA_MAX_HEIGHT: f32 = 350.0;
 const MAX_SOURCE: usize = 2048;
 pub const MAX_FRAMES: usize = 240;
+/// Matches the worker's `ANIMATION_CANVAS` limit so animated renditions never fail decode in a loop.
+const ANIMATION_MAX_EDGE: u32 = 2048;
 const SIZING: [&str; 7] = [
 	"width", "height", "size", "format", "quality", "animated", "fit",
 ];
@@ -32,6 +34,15 @@ const FADE: Duration = Duration::from_millis(150);
 const DIM: f32 = 48.0;
 // Keep recent scroll-back cheap without retaining a day's inline image textures.
 const IDLE_TEXTURES: Duration = Duration::from_secs(60);
+
+fn media_retry_delay(count: u8) -> Option<Duration> {
+	match count {
+		0 | 1 => Some(RETRY),
+		2 => Some(RETRY * 3),
+		3 => Some(RETRY * 12),
+		_ => None,
+	}
+}
 
 /// Scale `width`×`height` so the longer side is at most `edge`, never upscaling.
 pub fn fit_edge(width: u32, height: u32, edge: u32) -> (u32, u32) {
@@ -79,6 +90,17 @@ impl Size {
 		match self {
 			Self::Exact { width, height } => width.max(height),
 			Self::Longest(edge) => edge.0,
+		}
+	}
+	pub fn capped(self, max_edge: u32) -> Self {
+		let max_edge = max_edge.max(1);
+		match self {
+			Self::Exact { width, height } if width.max(height) > max_edge => {
+				let (width, height) = fit_edge(width, height, max_edge);
+				Self::Exact { width, height }
+			}
+			Self::Exact { .. } => self,
+			Self::Longest(edge) => Self::Longest(Edge(edge.0.min(max_edge))),
 		}
 	}
 	fn parse(text: &str) -> Option<Self> {
@@ -137,6 +159,40 @@ impl Lane {
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct Source(Arc<str>);
 
+fn matches_sizing_key(raw_key: &str) -> bool {
+	let mut buf = [0u8; 16];
+	let mut len = 0usize;
+	let bytes = raw_key.as_bytes();
+	let mut i = 0;
+	while i < bytes.len() {
+		let b = if bytes[i] == b'%' && i + 2 < bytes.len() {
+			let Some(hi) = (bytes[i + 1] as char).to_digit(16) else {
+				return false;
+			};
+			let Some(lo) = (bytes[i + 2] as char).to_digit(16) else {
+				return false;
+			};
+			i += 3;
+			((hi << 4) | lo) as u8
+		} else {
+			let b = bytes[i];
+			i += 1;
+			b
+		};
+		if len == buf.len() {
+			return false;
+		}
+		buf[len] = b;
+		len += 1;
+	}
+	let Ok(decoded) = std::str::from_utf8(&buf[..len]) else {
+		return false;
+	};
+	SIZING
+		.iter()
+		.any(|sizing| sizing.eq_ignore_ascii_case(decoded))
+}
+
 impl Source {
 	fn canonical(raw: &str) -> Option<Self> {
 		if raw.len() > MAX_SOURCE {
@@ -145,21 +201,38 @@ impl Source {
 		if model::valid_gif_url(raw) || model::valid_gif_preview(raw) {
 			return Some(Self(raw.into()));
 		}
-		let Ok(mut url) = url::Url::parse(raw) else {
+		// Preserve fragments verbatim so the download worker can enforce its trust policy.
+		let (before_frag, frag) = match raw.split_once('#') {
+			Some((before, frag)) => (before, Some(frag)),
+			None => (raw, None),
+		};
+		let Some((base, query)) = before_frag.split_once('?') else {
 			return Some(Self(raw.into()));
 		};
-		if url.query().is_some() {
-			let kept: Vec<(String, String)> = url
-				.query_pairs()
-				.filter(|(key, _)| !SIZING.contains(&key.as_ref()))
-				.map(|(key, value)| (key.into_owned(), value.into_owned()))
-				.collect();
-			url.set_query(None);
-			if !kept.is_empty() {
-				url.query_pairs_mut().extend_pairs(kept);
+		// Filter sizing keys verbatim so signed query percent-encoding and `+` are never mutated.
+		let mut kept = String::new();
+		for pair in query.split('&') {
+			if pair.is_empty() {
+				continue;
 			}
+			let key = pair.split_once('=').map_or(pair, |(key, _)| key);
+			if matches_sizing_key(key) {
+				continue;
+			}
+			if !kept.is_empty() {
+				kept.push('&');
+			}
+			kept.push_str(pair);
 		}
-		let text = String::from(url);
+		let mut text = if kept.is_empty() {
+			base.to_owned()
+		} else {
+			format!("{base}?{kept}")
+		};
+		if let Some(frag) = frag {
+			text.push('#');
+			text.push_str(frag);
+		}
 		(text.len() <= MAX_SOURCE).then(|| Self(text.into()))
 	}
 	pub fn as_str(&self) -> &str {
@@ -236,7 +309,7 @@ impl Surface {
 	fn point_limit(self) -> f32 {
 		match self {
 			Self::Viewer => 4096.0,
-			Self::Inline | Self::Banner | Self::Tile => 512.0,
+			Self::Inline | Self::Banner | Self::Tile => MEDIA_MAX_WIDTH,
 		}
 	}
 	fn allows_upscale(self) -> bool {
@@ -276,8 +349,8 @@ enum Learned {
 
 #[derive(Clone, Copy)]
 enum Attempt {
-	Pending,
-	Failed(Instant),
+	Pending { prior_failures: u8 },
+	Failed { at: Instant, count: u8 },
 	Rejected,
 }
 
@@ -342,6 +415,7 @@ struct Slot {
 	held: Vec<Held>,
 	attempts: Vec<(Motion, Size, Attempt)>,
 	learned: Learned,
+	learned_dimensions: Option<[u32; 2]>,
 	used: u64,
 }
 
@@ -358,7 +432,21 @@ impl Slot {
 			.map(|(_, _, attempt)| *attempt)
 	}
 	fn pending(&self, motion: Motion, size: Size) -> bool {
-		matches!(self.attempt(motion, size), Some(Attempt::Pending))
+		matches!(self.attempt(motion, size), Some(Attempt::Pending { .. }))
+	}
+	fn pending_failures(&self, motion: Motion, size: Size) -> Option<u8> {
+		match self.attempt(motion, size) {
+			Some(Attempt::Pending { prior_failures }) => Some(prior_failures),
+			_ => None,
+		}
+	}
+	fn record_pending(&mut self, motion: Motion, size: Size) {
+		let prior_failures = match self.attempt(motion, size) {
+			Some(Attempt::Failed { count, .. }) => count,
+			Some(Attempt::Pending { prior_failures }) => prior_failures,
+			_ => 0,
+		};
+		self.record(motion, size, Attempt::Pending { prior_failures });
 	}
 	fn record(&mut self, motion: Motion, size: Size, attempt: Attempt) {
 		if let Some(entry) = self
@@ -374,7 +462,7 @@ impl Slot {
 			let oldest = self
 				.attempts
 				.iter()
-				.position(|(.., attempt)| !matches!(attempt, Attempt::Pending))
+				.position(|(.., attempt)| !matches!(attempt, Attempt::Pending { .. }))
 				.unwrap_or(0);
 			self.attempts.remove(oldest);
 		}
@@ -382,6 +470,18 @@ impl Slot {
 	}
 	fn forget(&mut self, motion: Motion, size: Size) {
 		self.attempts.retain(|(m, s, _)| *m != motion || *s != size);
+	}
+	fn record_dimensions(&mut self, size: [u32; 2]) {
+		let area = u64::from(size[0]) * u64::from(size[1]);
+		if area == 0 {
+			return;
+		}
+		let replace = self
+			.learned_dimensions
+			.is_none_or(|[w, h]| area >= u64::from(w) * u64::from(h));
+		if replace {
+			self.learned_dimensions = Some(size);
+		}
 	}
 	fn carried_start(&self, size: Size, now: Instant) -> Instant {
 		self.held
@@ -444,10 +544,14 @@ fn choose(slot: &Slot, motion: Motion, size: Size, now: Instant) -> Choice {
 		.or_else(|| ranked().max_by_key(longest))
 		.map(|(index, _)| index);
 	let (failed, request) = match slot.attempt(motion, size) {
-		Some(Attempt::Pending) => (false, false),
+		Some(Attempt::Pending { .. }) => (false, false),
 		Some(Attempt::Rejected) => (true, false),
-		Some(Attempt::Failed(at)) if now.saturating_duration_since(at) < RETRY => (true, false),
-		_ => (false, true),
+		Some(Attempt::Failed { at, count }) => match media_retry_delay(count) {
+			Some(delay) if now.saturating_duration_since(at) < delay => (true, false),
+			None => (true, false),
+			Some(_) => (false, true),
+		},
+		None => (false, true),
 	};
 	Choice {
 		base: shown,
@@ -512,19 +616,29 @@ impl MediaLibrary {
 		now: Instant,
 	) -> (Rendition, Choice) {
 		let slot = self.slot(source);
+		// Clamp animated requests to the worker's animation canvas so >2048 px WebP/GIF
+		// images never enter an endless decode-rejection loop on HiDPI or in the lightbox.
+		let animated_size = size.capped(ANIMATION_MAX_EDGE);
 		// Temporary failures show a still during backoff, then retry this rendition.
-		let animation_failed = matches!(
-			slot.attempt(Motion::Animated, size),
-			Some(Attempt::Failed(at)) if now.saturating_duration_since(at) < RETRY
-		);
+		let animation_failed = match slot.attempt(Motion::Animated, animated_size) {
+			Some(Attempt::Rejected) => true,
+			Some(Attempt::Failed { at, count }) => media_retry_delay(count)
+				.is_none_or(|delay| now.saturating_duration_since(at) < delay),
+			_ => false,
+		};
 		let motion = if may_animate && slot.learned == Learned::Unknown && !animation_failed {
 			Motion::Animated
 		} else {
 			Motion::Still
 		};
-		let mut choice = choose(slot, motion, size, now);
+		let target_size = if motion == Motion::Animated {
+			animated_size
+		} else {
+			size
+		};
+		let mut choice = choose(slot, motion, target_size, now);
 		if motion == Motion::Animated && choice.base.is_none() {
-			choice.base = choose(slot, Motion::Still, size, now).base;
+			choice.base = choose(slot, Motion::Still, target_size, now).base;
 			if choice.base.is_some() {
 				choice.quality = Quality::Upgrading;
 			}
@@ -533,7 +647,7 @@ impl MediaLibrary {
 			Rendition {
 				source: source.clone(),
 				motion,
-				size,
+				size: target_size,
 				lane,
 			},
 			choice,
@@ -583,6 +697,7 @@ impl MediaLibrary {
 		ctx: &egui::Context,
 		rendition: Rendition,
 		image: Option<ColorImage>,
+		failure: super::LoadFailure,
 	) -> bool {
 		let Rendition {
 			source,
@@ -593,9 +708,9 @@ impl MediaLibrary {
 		let Some(slot) = self.slots.get_mut(&source) else {
 			return false;
 		};
-		if !slot.pending(motion, size) {
+		let Some(prior_failures) = slot.pending_failures(motion, size) else {
 			return false;
-		}
+		};
 		let limit = size.longest() as usize;
 		let Some(image) = image.filter(|image| {
 			image.size[0] > 0
@@ -604,18 +719,28 @@ impl MediaLibrary {
 				&& image.size[1] <= limit
 				&& image.pixels.len() == image.size[0] * image.size[1]
 		}) else {
-			if motion == Motion::Animated && is_motion_video(source.as_str()) {
-				// Retrying cannot help a clip this decoder rejects, and it is not cached on disk.
-				slot.learned = Learned::Unplayable;
-				slot.forget(motion, size);
-			} else if is_motion_video(source.as_str()) {
-				// A rejected clip still must not download and start a decoder on every backoff.
-				slot.record(motion, size, Attempt::Rejected);
+			if failure == super::LoadFailure::Permanent && is_motion_video(source.as_str()) {
+				if motion == Motion::Animated {
+					// Retrying cannot help a clip this decoder rejects, and it is not cached on disk.
+					slot.learned = Learned::Unplayable;
+					slot.forget(motion, size);
+				} else {
+					// A rejected clip still must not download and start a decoder on every backoff.
+					slot.record(motion, size, Attempt::Rejected);
+				}
 			} else {
-				slot.record(motion, size, Attempt::Failed(Instant::now()));
+				slot.record(
+					motion,
+					size,
+					Attempt::Failed {
+						at: Instant::now(),
+						count: prior_failures.saturating_add(1),
+					},
+				);
 			}
 			return true;
 		};
+		slot.record_dimensions([image.size[0] as u32, image.size[1] as u32]);
 		if motion == Motion::Still {
 			slot.forget(motion, size);
 		}
@@ -812,12 +937,14 @@ impl MediaLibrary {
 				true
 			});
 			slot.attempts.retain(|(_, _, attempt)| match attempt {
-				Attempt::Failed(at) => now.saturating_duration_since(*at) < RETRY,
-				Attempt::Pending | Attempt::Rejected => true,
+				Attempt::Failed { at, count } => media_retry_delay(*count)
+					.is_none_or(|delay| now.saturating_duration_since(*at) < delay + IDLE_TEXTURES),
+				Attempt::Pending { .. } | Attempt::Rejected => true,
 			});
 			!slot.held.is_empty()
 				|| !slot.attempts.is_empty()
 				|| !matches!(slot.learned, Learned::Unknown)
+				|| slot.learned_dimensions.is_some()
 		});
 	}
 	#[cfg(test)]
@@ -904,8 +1031,13 @@ impl MediaLibrary {
 			}
 		}
 		self.slot(&rendition.source)
-			.record(rendition.motion, rendition.size, Attempt::Pending);
-		self.accept_still(ctx, rendition.clone(), Some(image));
+			.record_pending(rendition.motion, rendition.size);
+		self.accept_still(
+			ctx,
+			rendition.clone(),
+			Some(image),
+			super::LoadFailure::Permanent,
+		);
 	}
 }
 
@@ -943,22 +1075,37 @@ pub fn is_motion_video(url: &str) -> bool {
 		extension.eq_ignore_ascii_case("mp4")
 			|| extension.eq_ignore_ascii_case("mov")
 			|| extension.eq_ignore_ascii_case("m4v")
+			|| extension.eq_ignore_ascii_case("webm")
 	})
+}
+
+fn is_admitted_motion_video_host(url: &str) -> bool {
+	model::valid_gif_url(url)
+		|| model::valid_gif_video_source(url)
+		|| model::valid_discord_media_url(url)
 }
 
 fn pick(media: &model::EmbedMedia, animate: bool) -> Option<(&str, bool)> {
 	fn path(url: &str) -> &str {
-		url.split('?').next().unwrap_or(url)
+		url.split(['?', '#']).next().unwrap_or(url)
+	}
+	fn has_ext(url: &str, expected: &str) -> bool {
+		path(url)
+			.rsplit_once('.')
+			.is_some_and(|(_, extension)| extension.eq_ignore_ascii_case(expected))
 	}
 	if animate
 		&& let Some(video) = media
 			.url
 			.as_deref()
-			.filter(|url| is_motion_video(url))
-			.or(media
-				.proxy_url
-				.as_deref()
-				.filter(|url| is_motion_video(url)))
+			.filter(|url| is_motion_video(url) && is_admitted_motion_video_host(url))
+			.or_else(|| {
+				media
+					.proxy_url
+					.as_deref()
+					.filter(|url| is_motion_video(url))
+			})
+			.or_else(|| media.url.as_deref().filter(|url| is_motion_video(url)))
 	{
 		return Some((video, true));
 	}
@@ -967,15 +1114,12 @@ fn pick(media: &model::EmbedMedia, animate: bool) -> Option<(&str, bool)> {
 			&& (model::valid_gif_url(url)
 				|| url.starts_with("https://cdn.discordapp.com/")
 				|| url.starts_with("https://media.discordapp.net/"))
-			&& path(url).ends_with(".gif")
+			&& has_ext(url, "gif")
 	});
 	let raw = original_gif
 		.or(media.proxy_url.as_deref())
 		.or(media.url.as_deref())?;
-	let may_animate = animate
-		&& path(raw).rsplit_once('.').is_some_and(|(_, extension)| {
-			extension.eq_ignore_ascii_case("gif") || extension.eq_ignore_ascii_case("webp")
-		});
+	let may_animate = animate && (has_ext(raw, "gif") || has_ext(raw, "webp"));
 	Some((raw, may_animate))
 }
 
@@ -1001,11 +1145,12 @@ mod retention_tests {
 		);
 		library
 			.slot(&source)
-			.record(rendition.motion, rendition.size, Attempt::Pending);
+			.record_pending(rendition.motion, rendition.size);
 		assert!(library.accept_still(
 			ctx,
 			rendition.clone(),
-			Some(ColorImage::filled([512, 288], Color32::WHITE))
+			Some(ColorImage::filled([512, 288], Color32::WHITE)),
+			super::super::LoadFailure::Permanent,
 		));
 		rendition
 	}
@@ -1024,10 +1169,8 @@ mod retention_tests {
 		let (animated, choice) = library.want(&source, true, size, Lane::Inline, Instant::now());
 		assert_eq!(animated.motion, Motion::Animated);
 		assert!(choice.request);
-		library
-			.slot(&source)
-			.record(Motion::Animated, size, Attempt::Pending);
-		assert!(library.accept_still(&ctx, animated, None));
+		library.slot(&source).record_pending(Motion::Animated, size);
+		assert!(library.accept_still(&ctx, animated, None, super::super::LoadFailure::Transient,));
 		let (still, choice) = library.want(&source, true, size, Lane::Inline, Instant::now());
 		assert_eq!(still.motion, Motion::Still);
 		assert!(choice.request, "The still is requested right away");
@@ -1116,6 +1259,138 @@ mod retention_tests {
 			library.bytes()
 		);
 	}
+
+	#[test]
+	fn animated_edge_clamps_to_2048_and_static_webp_upgrades_after_learning_still() {
+		let ctx = egui::Context::default();
+		let mut library = MediaLibrary::default();
+		let source = library
+			.source("https://cdn.discordapp.com/attachments/1/2/huge.webp?ex=1&is=2&hm=3")
+			.unwrap();
+		let size = Size::Exact {
+			width: 4096,
+			height: 2048,
+		};
+		let (want, choice) = library.want(&source, true, size, Lane::Viewer, Instant::now());
+		assert_eq!(want.motion, Motion::Animated);
+		assert_eq!(
+			want.size,
+			Size::Exact {
+				width: 2048,
+				height: 1024
+			}
+		);
+		assert!(choice.request);
+		library.slot(&source).record_pending(want.motion, want.size);
+		assert!(library.accept_still(
+			&ctx,
+			want.clone(),
+			Some(ColorImage::filled([2048, 1024], Color32::WHITE)),
+			super::super::LoadFailure::Permanent,
+		));
+		library.accept_frames(want, Vec::new());
+		// Learned Still now allows requesting full 4096x2048 in Viewer without looping.
+		let (upgraded, choice) = library.want(&source, true, size, Lane::Viewer, Instant::now());
+		assert_eq!(upgraded.motion, Motion::Still);
+		assert_eq!(upgraded.size, size);
+		assert!(choice.request);
+	}
+
+	#[test]
+	fn media_retry_backoff_caps_at_three_retries_and_transient_video_failure_does_not_poison() {
+		let ctx = egui::Context::default();
+		let mut library = MediaLibrary::default();
+		let source = library
+			.source("https://cdn.discordapp.com/attachments/1/2/missing.png")
+			.unwrap();
+		let size = Size::Exact {
+			width: 128,
+			height: 128,
+		};
+		let mut now = Instant::now();
+		for expected_wait in [RETRY, RETRY * 3, RETRY * 12] {
+			let (want, choice) = library.want(&source, false, size, Lane::Inline, now);
+			assert!(choice.request);
+			library.slot(&source).record_pending(want.motion, want.size);
+			assert!(library.accept_still(&ctx, want, None, super::super::LoadFailure::Transient,));
+			let (_, during_backoff) = library.want(&source, false, size, Lane::Inline, now);
+			assert!(!during_backoff.request);
+			now = Instant::now() + expected_wait + Duration::from_secs(1);
+		}
+		// 4th attempt fails -> retries exhausted permanently.
+		let (want, choice) = library.want(&source, false, size, Lane::Inline, now);
+		assert!(choice.request);
+		library.slot(&source).record_pending(want.motion, want.size);
+		assert!(library.accept_still(&ctx, want, None, super::super::LoadFailure::Transient,));
+		let (_, exhausted) = library.want(
+			&source,
+			false,
+			size,
+			Lane::Inline,
+			Instant::now() + Duration::from_secs(3600),
+		);
+		assert!(!exhausted.request);
+		assert_eq!(exhausted.quality, Quality::Placeholder { failed: true });
+
+		// Transient failure on a gifv video must NOT mark it Learned::Unplayable.
+		let clip = "https://images-ext-1.discordapp.net/external/abcdef0123456789/https/media.giphy.com/media/1/giphy.mp4";
+		let clip_source = library.source(clip).unwrap();
+		let (want, _) = library.want(&clip_source, true, size, Lane::Inline, Instant::now());
+		library
+			.slot(&clip_source)
+			.record_pending(want.motion, want.size);
+		assert!(library.accept_still(&ctx, want, None, super::super::LoadFailure::Transient,));
+		assert!(library.playable(clip));
+	}
+
+	#[test]
+	fn canonical_source_preserves_signed_query_encoding_and_strips_sizing() {
+		let raw = "https://cdn.discordapp.com/attachments/1/2/pic.png?ex=67A0&sig=a%2Bb%2fc&flag&width=1024&%68eight=512&format=webp";
+		let canonical = Source::canonical(raw).unwrap();
+		assert_eq!(
+			canonical.as_str(),
+			"https://cdn.discordapp.com/attachments/1/2/pic.png?ex=67A0&sig=a%2Bb%2fc&flag"
+		);
+		let with_frag =
+			"https://cdn.discordapp.com/attachments/1/2/pic.png?ex=67A0&width=100#section";
+		assert_eq!(
+			Source::canonical(with_frag).unwrap().as_str(),
+			"https://cdn.discordapp.com/attachments/1/2/pic.png?ex=67A0#section"
+		);
+	}
+
+	#[test]
+	fn learned_dimensions_survive_idle_texture_eviction() {
+		let ctx = egui::Context::default();
+		let mut avatars = Avatars::default();
+		let media = model::EmbedMedia {
+			url: Some("https://cdn.discordapp.com/attachments/1/2/nodims.png".into()),
+			..Default::default()
+		};
+		let source = avatars.media.source(media.url.as_deref().unwrap()).unwrap();
+		let (rendition, _) = avatars.media.want(
+			&source,
+			false,
+			Size::Longest(Edge::for_target(512.0, None)),
+			Lane::Inline,
+			Instant::now(),
+		);
+		avatars
+			.media
+			.slot(&source)
+			.record_pending(rendition.motion, rendition.size);
+		assert!(avatars.media.accept_still(
+			&ctx,
+			rendition.clone(),
+			Some(ColorImage::filled([400, 300], Color32::WHITE)),
+			super::super::LoadFailure::Permanent,
+		));
+		assert_eq!(avatars.media_dimensions(&media), Some([400, 300]));
+		let painted = avatars.media.find(&rendition).unwrap().painted;
+		avatars.media.release_idle(painted + IDLE_TEXTURES);
+		assert_eq!(avatars.media.bytes(), 0);
+		assert_eq!(avatars.media_dimensions(&media), Some([400, 300]));
+	}
 }
 
 impl Avatars {
@@ -1151,17 +1426,15 @@ impl Avatars {
 		)
 	}
 
-	/// Service dimensions when present, otherwise the largest decoded rendition.
+	/// Service dimensions when present, otherwise the largest decoded rendition (surviving idle eviction).
 	pub(crate) fn media_dimensions(&mut self, media: &model::EmbedMedia) -> Option<[u32; 2]> {
 		if media.width > 0 && media.height > 0 {
 			return Some([media.width.min(16384), media.height.min(16384)]);
 		}
 		let (raw, _) = pick(media, self.animate_gifs)?;
 		let source = self.media.source(raw)?;
-		self.media
-			.slots
-			.get(&source)?
-			.held
+		let slot = self.media.slots.get(&source)?;
+		slot.held
 			.iter()
 			.map(|held| {
 				let texture = match &held.pixels {
@@ -1171,6 +1444,7 @@ impl Avatars {
 				[width as u32, height as u32]
 			})
 			.max_by_key(|[width, height]| u64::from(*width) * u64::from(*height))
+			.or(slot.learned_dimensions)
 	}
 
 	/// Paint only an already retained still. The stage must not fan out preview requests.
@@ -1321,7 +1595,21 @@ impl Avatars {
 			self.requests.push(want.key());
 			self.media
 				.slot(&source)
-				.record(want.motion, want.size, Attempt::Pending);
+				.record_pending(want.motion, want.size);
+		} else if !demo
+			&& ui.input(|input| input.focused)
+			&& let Some(Attempt::Failed { at, count }) = self
+				.media
+				.slots
+				.get(&source)
+				.and_then(|slot| slot.attempt(want.motion, want.size))
+			&& let Some(delay) = media_retry_delay(count)
+		{
+			ui.ctx().request_repaint_after(
+				delay
+					.saturating_sub(now.saturating_duration_since(at))
+					.max(Duration::from_secs(1)),
+			);
 		}
 		let mut texture = |index| self.media.texture(&source, index, ui.ctx(), playing, pass);
 		let base = choice.base.and_then(&mut texture);

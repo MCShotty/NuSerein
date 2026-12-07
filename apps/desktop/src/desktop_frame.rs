@@ -1338,12 +1338,24 @@ impl Desktop {
 				});
 			self.sound_upload.retain(review);
 			for key in self.messaging.take_avatar_requests() {
-				if !self
+				match self
 					.avatars
 					.as_ref()
-					.is_some_and(|worker| worker.request(key.clone()))
+					.map(|worker| worker.submit(key.clone()))
 				{
-					self.messaging.accept_avatar(&ctx, key, None);
+					Some(Ok(())) => {}
+					Some(Err(failure)) => {
+						self.messaging
+							.accept_avatar_with_failure(&ctx, key, None, failure);
+					}
+					None => {
+						self.messaging.accept_avatar_with_failure(
+							&ctx,
+							key,
+							None,
+							ui::LoadFailure::Transient,
+						);
+					}
 				}
 			}
 			// Idle frames are freed on a pass, so an otherwise idle window wakes once for them.

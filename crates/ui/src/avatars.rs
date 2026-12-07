@@ -13,6 +13,15 @@ pub(crate) use media::{Quality, Surface};
 
 pub type GifFrames = Vec<(Duration, std::sync::Arc<ColorImage>)>;
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum LoadFailure {
+	/// Network error, timeout, rate limit, or full worker queue: safe to retry with backoff.
+	#[default]
+	Transient,
+	/// Rejected URL or downloaded bytes failed decoding: retrying cannot help.
+	Permanent,
+}
+
 /// Include every GPU level in the existing artwork byte budget.
 fn artwork_bytes(mut size: [usize; 2], mipmaps: bool) -> usize {
 	let mut bytes = size[0] * size[1] * 4;
@@ -177,12 +186,7 @@ fn paint_texture(
 		let uv_size = rect.size() / (source * scale);
 		image
 			.uv(egui::Rect::from_center_size(egui::pos2(0.5, 0.5), uv_size))
-			.corner_radius(egui::CornerRadius {
-				nw: radius,
-				ne: radius,
-				sw: 0,
-				se: 0,
-			})
+			.corner_radius(radius)
 			.paint_at(ui, rect);
 		rect
 	} else {
@@ -451,18 +455,18 @@ impl Avatars {
 			}
 			return;
 		}
-		if !self.animate_gifs
-			|| !self.textures.contains_key(&key)
-			|| frames.len() < 2
-			|| frames.len() > 200
-		{
-			if frames.len() < 2 {
-				self.released.remove(&key);
-				if self.no_animations.len() >= 2048 {
-					self.no_animations.clear();
-				}
-				self.no_animations.insert(key);
+		if !self.animate_gifs || !self.textures.contains_key(&key) {
+			return;
+		}
+		let mark_no_animation = |this: &mut Self, key: String| {
+			this.released.remove(&key);
+			if this.no_animations.len() >= 2048 {
+				this.no_animations.clear();
 			}
+			this.no_animations.insert(key);
+		};
+		if frames.len() < 2 || frames.len() > 200 {
+			mark_no_animation(self, key);
 			return;
 		}
 		self.no_animations.remove(&key);
@@ -478,6 +482,7 @@ impl Avatars {
 		self.released.remove(&key);
 		let total: Duration = frames.iter().map(|(delay, _)| *delay).sum();
 		if total.is_zero() {
+			mark_no_animation(self, key);
 			return;
 		}
 		// Reserve the playback texture too; the shared still stays unchanged for other widgets.
@@ -489,6 +494,7 @@ impl Avatars {
 					|| image.size[0] > EMBED_EDGE as usize
 					|| image.size[1] > EMBED_EDGE as usize
 			}) {
+			mark_no_animation(self, key);
 			return;
 		}
 		self.animations.remove(&key);
@@ -651,12 +657,21 @@ impl Avatars {
 		self.attempts.len() < ATTEMPTS
 	}
 	pub fn accept(&mut self, ctx: &egui::Context, key: String, image: Option<ColorImage>) {
-		self.accept_stage(ctx, key, image, true);
+		self.accept_stage(ctx, key, image, true, LoadFailure::Permanent);
+	}
+	pub fn accept_with_failure(
+		&mut self,
+		ctx: &egui::Context,
+		key: String,
+		image: Option<ColorImage>,
+		failure: LoadFailure,
+	) {
+		self.accept_stage(ctx, key, image, true, failure);
 	}
 	/// Uploads the opening frame of an animated decode while keeping `self.attempts` marked
 	/// in-flight until `DecodeStage::Settled` arrives, preventing duplicate per-frame decode requests.
 	pub fn accept_preview(&mut self, ctx: &egui::Context, key: String, image: Option<ColorImage>) {
-		self.accept_stage(ctx, key, image, false);
+		self.accept_stage(ctx, key, image, false, LoadFailure::Transient);
 	}
 	fn accept_stage(
 		&mut self,
@@ -664,10 +679,11 @@ impl Avatars {
 		key: String,
 		image: Option<ColorImage>,
 		settled: bool,
+		failure: LoadFailure,
 	) {
 		if key.starts_with("media:") {
 			if let Some(rendition) = media::Rendition::parse(&key)
-				&& self.media.accept_still(ctx, rendition, image)
+				&& self.media.accept_still(ctx, rendition, image, failure)
 			{
 				self.revision += 1;
 			}
@@ -717,10 +733,12 @@ impl Avatars {
 			}
 			let retries = self.retry_counts.entry(key.clone()).or_insert(0);
 			*retries = retries.saturating_add(1);
-			if self.no_animations.len() >= 2048 {
-				self.no_animations.clear();
+			if failure == LoadFailure::Permanent {
+				if self.no_animations.len() >= 2048 {
+					self.no_animations.clear();
+				}
+				self.no_animations.insert(key);
 			}
-			self.no_animations.insert(key);
 			return;
 		};
 		if settled {
@@ -1811,27 +1829,37 @@ impl Avatars {
 			.then_some(embed.video.as_ref())
 			.flatten()
 			.and_then(|video| {
+				let candidate = |this: &mut Self, url: &str| {
+					media::is_motion_video(url) && this.media.playable(url)
+				};
 				let url = video
 					.url
 					.as_deref()
-					.filter(|url| media::is_motion_video(url))
-					.or(video
-						.proxy_url
-						.as_deref()
-						.filter(|url| media::is_motion_video(url)))
-					.filter(|url| self.media.playable(url))?;
+					.filter(|url| {
+						(model::valid_gif_url(url)
+							|| model::valid_gif_video_source(url)
+							|| model::valid_discord_media_url(url))
+							&& candidate(self, url)
+					})
+					.or_else(|| {
+						video
+							.proxy_url
+							.as_deref()
+							.filter(|url| candidate(self, url))
+					})
+					.or_else(|| video.url.as_deref().filter(|url| candidate(self, url)))?;
 				Some(model::EmbedMedia {
 					url: Some(url.to_owned()),
 					proxy_url: video
 						.proxy_url
 						.clone()
-						.filter(|proxy| media::is_motion_video(proxy)),
-					width: if video.width > 0 {
+						.filter(|proxy| proxy != url && media::is_motion_video(proxy)),
+					width: if video.width > 1 || video.height > 1 {
 						video.width
 					} else {
 						poster.map(|poster| poster.width).unwrap_or(0)
 					},
-					height: if video.height > 0 {
+					height: if video.width > 1 || video.height > 1 {
 						video.height
 					} else {
 						poster.map(|poster| poster.height).unwrap_or(0)
@@ -1849,18 +1877,28 @@ impl Avatars {
 		// refused; the embed's own media is the same GIF, freshly signed, and plays as is.
 		let original = gif
 			.filter(|gif| {
+				let path = gif.url.split(['?', '#']).next().unwrap_or(&gif.url);
 				self.animate_gifs
-					&& gif.url.ends_with(".gif")
+					&& path
+						.rsplit_once('.')
+						.is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("gif"))
 					&& !model::valid_discord_media_url(&gif.url)
 			})
-			.map(|gif| model::EmbedMedia {
-				url: Some(gif.url.clone()),
-				proxy_url: (!model::valid_gif_preview(&gif.url)).then(|| gif.preview.clone()),
-				width: gif.width,
-				height: gif.height,
-				placeholder: poster
-					.map(|poster| poster.placeholder.clone())
-					.unwrap_or_default(),
+			.map(|gif| {
+				let gif_dims = (gif.width > 1 || gif.height > 1).then_some((gif.width, gif.height));
+				let poster_dims = poster
+					.filter(|poster| poster.width > 1 || poster.height > 1)
+					.map(|poster| (poster.width, poster.height));
+				let (width, height) = gif_dims.or(poster_dims).unwrap_or((0, 0));
+				model::EmbedMedia {
+					url: Some(gif.url.clone()),
+					proxy_url: (!model::valid_gif_preview(&gif.url)).then(|| gif.preview.clone()),
+					width,
+					height,
+					placeholder: poster
+						.map(|poster| poster.placeholder.clone())
+						.unwrap_or_default(),
+				}
 			});
 		let media = video
 			.as_ref()
@@ -2736,7 +2774,7 @@ mod tests {
 			height: 1024,
 			..Default::default()
 		};
-		let canonical = "https://cdn.discordapp.com/attachments/1/2/a.png?ex=abc&is=def&hm=a%2Fb%2Bc+d&tag=x&tag=y&empty=";
+		let canonical = "https://cdn.discordapp.com/attachments/1/2/a.png?ex=abc&is=def&hm=a%2fb%2Bc+d&tag=x&tag=y&empty=";
 		let keys = media_requests(&media, false, Surface::Viewer);
 		assert_eq!(keys, [format!("media:vs:128x32:{canonical}")]);
 		assert_eq!(
@@ -3826,5 +3864,87 @@ mod tests {
 			],
 		);
 		assert!(avatars.animations.contains_key(&key));
+	}
+
+	#[test]
+	fn giphy_and_imgur_gifv_use_proxy_url_and_one_by_one_gif_does_not_collapse() {
+		let ctx = egui::Context::default();
+		let mut images = Avatars::default();
+		images.set_animation(true);
+		let proxy = "https://images-ext-3.discordapp.net/external/abcdef0123456789/https/media.giphy.com/media/1/giphy.mp4";
+		let giphy = model::Embed {
+			kind: "gifv".into(),
+			video: Some(model::EmbedMedia {
+				url: Some("https://media.giphy.com/media/1/giphy.mp4".into()),
+				proxy_url: Some(proxy.into()),
+				width: 320,
+				height: 180,
+				..Default::default()
+			}),
+			thumbnail: Some(model::EmbedMedia {
+				url: Some("https://media.giphy.com/media/1/giphy.gif".into()),
+				proxy_url: Some(
+					"https://images-ext-3.discordapp.net/external/abcdef0123456789/https/media.giphy.com/media/1/giphy.gif"
+						.into(),
+				),
+				width: 320,
+				height: 180,
+				..Default::default()
+			}),
+			..Default::default()
+		};
+		ctx.run_ui(Default::default(), |ui| {
+			images.show_gif_embed(ui, &giphy, None, egui::vec2(550.0, 350.0), false);
+		})
+		.drop_without_applying_deltas();
+		let requests = images.take_requests();
+		assert_eq!(requests, vec![format!("media:ia:320x180:{proxy}")]);
+
+		// A synced 1x1 placeholder favorite must fall back to poster dimensions, not 1x1 pt.
+		let placeholder_fav = model::Gif {
+			id: "fav1".into(),
+			title: "Wave".into(),
+			url: "https://media1.tenor.com/m/abc/wave.gif".into(),
+			preview: "https://media1.tenor.com/m/abc/wave.webp".into(),
+			width: 1,
+			height: 1,
+		};
+		let poster_embed = model::Embed {
+			kind: "gifv".into(),
+			thumbnail: Some(model::EmbedMedia {
+				url: Some("https://media1.tenor.com/m/abc/wave.png".into()),
+				width: 320,
+				height: 240,
+				..Default::default()
+			}),
+			..Default::default()
+		};
+		let mut rect = egui::Rect::NOTHING;
+		ctx.run_ui(Default::default(), |ui| {
+			rect = images
+				.show_gif_embed(
+					ui,
+					&poster_embed,
+					Some(&placeholder_fav),
+					egui::vec2(550.0, 350.0),
+					false,
+				)
+				.rect;
+		})
+		.drop_without_applying_deltas();
+		assert!(rect.width() >= 300.0 && rect.height() >= 200.0, "{rect:?}");
+	}
+
+	#[test]
+	fn transient_fetch_failure_does_not_poison_no_animations() {
+		let ctx = egui::Context::default();
+		let mut avatars = Avatars::default();
+		avatars.set_animation(true);
+		let key = "anim:emoji-77".to_owned();
+		avatars.request(key.clone());
+		assert_eq!(avatars.take_requests(), vec![key.clone()]);
+		avatars.accept_with_failure(&ctx, key.clone(), None, LoadFailure::Transient);
+		avatars.accept_animation(key.clone(), Vec::new());
+		assert!(!avatars.no_animations.contains(&key));
 	}
 }
