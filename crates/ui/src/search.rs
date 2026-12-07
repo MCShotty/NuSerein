@@ -57,6 +57,9 @@ pub struct SearchUi {
 	previews: std::collections::HashMap<Id, model::Message>,
 	/// Attachment viewer open on a result: (message, attachment).
 	viewing: Option<(Id, Id)>,
+	/// Embed image/gallery viewer open on a result: (message, attachments, active id).
+	embed_viewing: Option<(Id, Vec<model::Attachment>, Id)>,
+	pub(crate) suppress_embeds_request: Option<(Id, Id)>,
 	pub opening: Option<String>,
 	pub channel_reference: Option<Id>,
 	pub channel_reference_load: Option<Id>,
@@ -67,7 +70,12 @@ impl SearchUi {
 	pub fn focus_conversation(&mut self, channel: Id, state: &State) {
 		let retained = self.can_return_to_results(state) && state.selected == Some(channel);
 		self.return_to_results = None;
-		if self.open && (self.composing || self.filter_draft.is_some() || self.viewing.is_some()) {
+		if self.open
+			&& (self.composing
+				|| self.filter_draft.is_some()
+				|| self.viewing.is_some()
+				|| self.embed_viewing.is_some())
+		{
 			return;
 		}
 		if !retained && (self.channel != Some(channel) || !self.open || self.pins) {
@@ -89,6 +97,7 @@ impl SearchUi {
 		self.filters_open = false;
 		self.filter_draft = None;
 		self.viewing = None;
+		self.embed_viewing = None;
 	}
 	pub(super) fn open_extension(&mut self, channel: Id, pins: bool, query: Option<String>) {
 		self.return_to_results = None;
@@ -103,6 +112,7 @@ impl SearchUi {
 		self.filter_draft = None;
 		self.pending_submit = false;
 		self.viewing = None;
+		self.embed_viewing = None;
 	}
 
 	pub fn toggle(&mut self, pins: bool) -> bool {
@@ -178,6 +188,7 @@ impl SearchUi {
 		if self.open
 			&& self.filter_draft.is_none()
 			&& self.viewing.is_none()
+			&& self.embed_viewing.is_none()
 			&& ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
 		{
 			if self.pins {
@@ -236,6 +247,7 @@ impl SearchUi {
 			self.formats.retain(|_| false);
 			self.previews.clear();
 			self.viewing = None;
+			self.embed_viewing = None;
 			self.filters_open = false;
 			self.filter_draft = None;
 			if self.return_to_results.is_none() && state.search.is_some() {
@@ -283,6 +295,13 @@ impl SearchUi {
 		});
 		if self.viewing.is_some_and(|(message, _)| !on_page(message)) {
 			self.viewing = None;
+		}
+		if self
+			.embed_viewing
+			.as_ref()
+			.is_some_and(|(message, _, _)| !on_page(*message))
+		{
+			self.embed_viewing = None;
 		}
 		self.ime_frame = self.composing;
 		ctx.input(|i| {
@@ -937,7 +956,7 @@ impl SearchUi {
 			commands.push(command);
 		}
 		let ctx = ui.ctx().clone();
-		let viewing = self.viewing.is_some();
+		let viewing = self.viewing.is_some() || self.embed_viewing.is_some();
 		let colors = design::palette_for(&ctx);
 		let bounds = ctx.content_rect().shrink(8.0);
 		let width = PANE_WIDTH.min(bounds.width());
@@ -1819,6 +1838,67 @@ impl SearchUi {
 		avatars: &mut crate::avatars::Avatars,
 		download: &mut crate::attachments::DownloadUi,
 	) {
+		if let Some((message, _, _)) = &download.embed_view_request
+			&& self.previews.contains_key(message)
+			&& let Some((message, items, index)) = download.embed_view_request.take()
+			&& !items.is_empty()
+		{
+			self.viewing = None;
+			let attachments: Vec<model::Attachment> = items
+				.into_iter()
+				.enumerate()
+				.map(|(i, media)| crate::attachments::embed_attachment(Id(i as u64 + 1), media))
+				.collect();
+			let selected = attachments
+				.get(index)
+				.map_or(Id(1), |attachment| attachment.id);
+			self.embed_viewing = Some((message, attachments, selected));
+		}
+		if let Some((message, attachments, current)) = &mut self.embed_viewing {
+			let preview_allowed = self.previews.get(message).is_some_and(|preview| {
+				!preview.embeds_suppressed
+					&& (state.user_content_restriction(preview.author.id).is_none()
+						|| state
+							.search
+							.as_ref()
+							.and_then(|view| view.page.as_ref())
+							.and_then(|page| page.hits.iter().find(|hit| hit.id == *message))
+							.is_some_and(|hit| {
+								self.restricted
+									.allows(state, crate::restricted::Key::hit(hit))
+							}))
+			});
+			let channel = self
+				.previews
+				.get(message)
+				.map_or(state.selected.unwrap_or(Id(0)), |p| p.channel);
+			crate::message_menu::set_owner(
+				ui.ctx(),
+				crate::message_menu::Owner {
+					generation: state.generation,
+					channel,
+					message: *message,
+				},
+			);
+			let next = preview_allowed
+				.then(|| {
+					crate::attachments::embed_viewer(
+						ui,
+						attachments,
+						*current,
+						avatars,
+						download,
+						&mut self.opening,
+						state.demo,
+					)
+				})
+				.flatten();
+			if let Some(next_id) = next {
+				*current = next_id;
+			} else {
+				self.embed_viewing = None;
+			}
+		}
 		if let Some((message, attachment)) = self.viewing {
 			self.viewing = self
 				.previews
@@ -1987,6 +2067,13 @@ impl SearchUi {
 				if self.viewing.is_some_and(|(id, _)| id == hit.id) {
 					self.viewing = None;
 				}
+				if self
+					.embed_viewing
+					.as_ref()
+					.is_some_and(|(id, _, _)| *id == hit.id)
+				{
+					self.embed_viewing = None;
+				}
 				if media
 					.audio
 					.active
@@ -2133,6 +2220,20 @@ impl SearchUi {
 							}
 						}
 
+						if hit.forwarded {
+							ui.horizontal(|ui| {
+								ui.spacing_mut().item_spacing.x = 4.0;
+								icons::inline(ui, icons::Icon::Forward, 12.0, colors.muted);
+								ui.label(
+									RichText::new(crate::i18n::translate(
+										"search-result-forwarded",
+									))
+									.size(11.0)
+									.italics()
+									.color(colors.muted),
+								);
+							});
+						}
 						let id = ui.scope_id().with(("search-spoilers", &hit.excerpt));
 						let mut revealed = ui.data(|data| data.get_temp::<u32>(id).unwrap_or(0));
 						let mut surface = crate::select::Surface::new(ui, "search-result");
@@ -2181,23 +2282,33 @@ impl SearchUi {
 							} else {
 								let previous_origin = media.video.rendering;
 								media.video.rendering = crate::video::Origin::Search;
-								if !preview.embeds.is_empty()
-									&& let Some(gif) = crate::embeds::show(
+								if !preview.embeds.is_empty() {
+									if crate::embeds::poll_result(ui, preview, jumpable) {
+										*target = Some(hit.id);
+									}
+									let embed_actions = crate::embeds::show(
 										ui,
 										preview,
 										&mut self.formats,
 										avatars,
 										&mut self.opening,
+										&mut self.channel_reference,
 										media.download,
 										profile,
 										media.video,
 										state,
 										crate::design::MessageCardSurface::Opaque,
 										false,
-									) {
-									media.download.gif_favorite_request = Some(gif);
+									);
+									if let Some(gif) = embed_actions.gif_favorite {
+										media.download.gif_favorite_request = Some(gif);
+									}
+									if embed_actions.suppress_embeds {
+										self.suppress_embeds_request = Some((hit.channel, hit.id));
+									}
 								}
 								if !preview.attachments.is_empty() {
+									let previous_view = self.viewing;
 									crate::attachments::show(
 										ui,
 										preview,
@@ -2211,6 +2322,9 @@ impl SearchUi {
 										&mut surface,
 										crate::design::MessageCardSurface::Opaque,
 									);
+									if self.viewing != previous_view {
+										self.embed_viewing = None;
+									}
 								}
 								media.video.rendering = previous_origin;
 							}
@@ -3534,5 +3648,118 @@ mod tests {
 			"a changed search excerpt without the source must restore its action: {text}"
 		);
 		assert_eq!(view.channel_reference_load, Some(Id(99)));
+	}
+
+	#[test]
+	fn search_embed_click_opens_local_embed_viewer_and_keeps_context_menu_open() {
+		let mut state = test_support::chat_demo_state();
+		let channel = state.selected.unwrap();
+		let media = model::EmbedMedia {
+			url: Some("https://cdn.discordapp.com/attachments/1/2/search-photo.png".into()),
+			width: 320,
+			height: 200,
+			..Default::default()
+		};
+		let hit_id = Id(9_999_999 << 22);
+		let make_hit = || model::SearchHit {
+			id: hit_id,
+			channel,
+			author: test_support::message(1, channel).author,
+			mentions: vec![],
+			excerpt: "Pinned item".into(),
+			attachments: vec![],
+			embeds: vec![model::Embed {
+				kind: "image".into(),
+				url: Some("https://example.org/pinned".into()),
+				image: Some(media.clone()),
+				..Default::default()
+			}],
+			embeds_suppressed: false,
+			forwarded: true,
+		};
+		let hit = make_hit();
+		state.search = Some(client_core::search::SearchView {
+			pins: true,
+			channel,
+			guild: None,
+			query: String::new(),
+			before: None,
+			oldest: false,
+			offset: 0,
+			total: Some(1),
+			pin_before: None,
+			request: 1,
+			loading: false,
+			error: None,
+			page: Some(model::SearchPage {
+				hits: vec![make_hit()],
+				total: 1,
+				partial: false,
+				pin_cursor: None,
+			}),
+			changed: false,
+			mutations: Vec::new(),
+		});
+		let owner = crate::message_menu::Owner {
+			generation: state.generation,
+			channel,
+			message: hit_id,
+		};
+		assert!(
+			crate::message_menu::valid_owner(&state, owner),
+			"open Search/Pins hit must be recognized as a valid context-menu owner"
+		);
+
+		let ctx = egui::Context::default();
+		let mut view = SearchUi {
+			open: true,
+			pins: true,
+			..SearchUi::default()
+		};
+		let mut avatars = crate::avatars::Avatars::default();
+		let mut download = crate::attachments::DownloadUi::default();
+		let mut audio = crate::audio::AudioUi::default();
+		let mut video = crate::video::VideoUi::default();
+		let mut profile = crate::profiles::ProfileSession::default();
+		let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420.0, 640.0));
+		let output = ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(screen),
+				..Default::default()
+			},
+			|ui| {
+				view.result_card(
+					ui,
+					&state,
+					&hit,
+					"",
+					&mut avatars,
+					&mut MediaUi {
+						download: &mut download,
+						audio: &mut audio,
+						video: &mut video,
+					},
+					&mut profile,
+					&mut None,
+				);
+				download.view_embed(hit.id, &media);
+				view.viewer(ui, &state, &mut avatars, &mut download);
+			},
+		);
+		let mut labels = Vec::new();
+		for shape in &output.shapes {
+			crate::test_ui::visual_text(&shape.shape, &mut labels);
+		}
+		output.drop_without_applying_deltas();
+		let joined: String = labels.iter().map(|(t, _)| t.as_str()).collect();
+		assert!(
+			joined.contains(&crate::i18n::translate("search-result-forwarded")),
+			"forwarded hit must display Forwarded indicator: {joined}"
+		);
+		assert!(
+			view.embed_viewing.is_some(),
+			"SearchUi must open embed lightbox locally for hits outside state.timeline"
+		);
+		assert!(download.embed_view_request.is_none());
 	}
 }

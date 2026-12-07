@@ -13,6 +13,36 @@ const GIF_CACHE_PAGES: usize = 8;
 const GIF_CACHE_BYTES: usize = 768 * 1024;
 const GIF_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 
+/// Compare GIF favorite URLs while ignoring rotating Discord CDN `ex`/`is`/`hm` signatures.
+pub fn same_gif_url(a: &str, b: &str) -> bool {
+	if a == b {
+		return true;
+	}
+	fn canonical(raw: &str) -> Option<(&str, String)> {
+		let is_discord = raw.starts_with("https://cdn.discordapp.com/")
+			|| raw.starts_with("https://media.discordapp.net/");
+		if !is_discord {
+			return None;
+		}
+		let no_frag = raw.split('#').next().unwrap_or(raw);
+		let (base, query) = no_frag.split_once('?').unwrap_or((no_frag, ""));
+		let kept: Vec<&str> = query
+			.split('&')
+			.filter(|pair| {
+				if pair.is_empty() {
+					return false;
+				}
+				let key = pair.split_once('=').map_or(*pair, |(k, _)| k);
+				!matches!(key, "ex" | "is" | "hm")
+			})
+			.collect();
+		Some((base, kept.join("&")))
+	}
+	canonical(a)
+		.zip(canonical(b))
+		.is_some_and(|(left, right)| left == right)
+}
+
 struct CachedPage {
 	query: Option<String>,
 	page: GifPage,
@@ -236,7 +266,10 @@ impl State {
 		}
 	}
 	pub fn is_gif_favorite(&self, gif: &Gif) -> bool {
-		self.gifs.favorites.iter().any(|known| known.url == gif.url)
+		self.gifs
+			.favorites
+			.iter()
+			.any(|known| same_gif_url(&known.url, &gif.url))
 	}
 	/// False when bounded pre-restore removals were insufficient to reconcile safely.
 	pub fn gif_favorites_cache_safe(&self) -> bool {
@@ -362,26 +395,36 @@ impl State {
 		if !gif.valid() || self.gifs.sync_pending.is_some() {
 			return false;
 		}
-		let favorite = !self.is_gif_favorite(gif);
+		let existing = self
+			.gifs
+			.favorites
+			.iter()
+			.position(|known| same_gif_url(&known.url, &gif.url));
+		let favorite = existing.is_none();
+		let sync_gif = existing
+			.map(|index| self.gifs.favorites[index].clone())
+			.unwrap_or_else(|| gif.clone());
 		if !self.gifs.favorites_restored {
 			if favorite {
 				self.gifs
 					.sync_removed_before_restore
-					.retain(|url| *url != gif.url);
-			} else if !self.gifs.sync_removed_before_restore.contains(&gif.url) {
+					.retain(|url| !same_gif_url(url, &gif.url));
+			} else if !self
+				.gifs
+				.sync_removed_before_restore
+				.iter()
+				.any(|url| same_gif_url(url, &sync_gif.url))
+			{
 				if self.gifs.sync_removed_before_restore.len() == MAX_GIF_FAVORITES {
 					self.gifs.sync_restore_ambiguous = true;
 				} else {
-					self.gifs.sync_removed_before_restore.push(gif.url.clone());
+					self.gifs
+						.sync_removed_before_restore
+						.push(sync_gif.url.clone());
 				}
 			}
 		}
-		if let Some(index) = self
-			.gifs
-			.favorites
-			.iter()
-			.position(|known| known.url == gif.url)
-		{
+		if let Some(index) = existing {
 			self.gifs.favorites.remove(index);
 		} else if gif.valid() {
 			self.gifs.favorites.insert(0, gif.clone());
@@ -395,7 +438,7 @@ impl State {
 			self.gifs.sync_request = self.gifs.sync_request.wrapping_add(1);
 			self.gifs.sync_pending = Some(self.gifs.sync_request);
 			self.gifs.sync_writing = true;
-			self.gifs.sync_command = Some((gif.clone(), favorite));
+			self.gifs.sync_command = Some((sync_gif, favorite));
 			self.gifs.sync_error = None;
 		}
 		true
@@ -1313,5 +1356,34 @@ mod tests {
 		assert_eq!(state.auth, AuthState::Authenticated);
 		state.logout();
 		assert!(state.gifs.favorites.is_empty() && state.gifs.sync_remote.is_empty());
+	}
+
+	#[test]
+	fn same_gif_url_ignores_rotating_discord_cdn_signatures() {
+		let old_url = "https://cdn.discordapp.com/attachments/1/2/wave.gif?ex=66a0&is=6690&hm=aaaa";
+		let new_url = "https://cdn.discordapp.com/attachments/1/2/wave.gif?ex=77b0&is=77a0&hm=bbbb";
+		let other_url =
+			"https://cdn.discordapp.com/attachments/1/2/other.gif?ex=77b0&is=77a0&hm=bbbb";
+		let extra_param = "https://cdn.discordapp.com/attachments/1/2/wave.gif?ex=77b0&width=200";
+		assert!(same_gif_url(old_url, new_url));
+		assert!(!same_gif_url(old_url, other_url));
+		assert!(!same_gif_url(old_url, extra_param));
+		assert!(!same_gif_url(
+			"https://example.com/a.gif?ex=1&hm=2",
+			"https://example.com/a.gif?ex=3&hm=4"
+		));
+
+		let mut state = test_state();
+		let mut saved = gif("cdn");
+		saved.url = old_url.into();
+		saved.preview = old_url.into();
+		assert!(state.toggle_gif_favorite(&saved));
+		let mut rotated = saved.clone();
+		rotated.url = new_url.into();
+		rotated.preview = new_url.into();
+		assert!(state.is_gif_favorite(&rotated));
+		assert!(state.toggle_gif_favorite(&rotated));
+		assert!(!state.is_gif_favorite(&saved));
+		assert!(state.gifs.favorites.is_empty());
 	}
 }

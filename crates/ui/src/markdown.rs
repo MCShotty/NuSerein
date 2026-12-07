@@ -778,6 +778,10 @@ struct Render<'a> {
 	/// Row height reserved for artwork, so emoji and text share one baseline.
 	line: Option<f32>,
 	card_surface: crate::design::MessageCardSurface,
+	/// Default bold emphasis for embed titles and field names.
+	default_strong: bool,
+	/// Fallback link target applied to non-link spans inside an embed title.
+	title_link: Option<&'a str>,
 }
 
 /// Whitespace, controls and zero-width characters: content with no visible text.
@@ -1672,6 +1676,75 @@ impl Formatted {
 			query,
 			line,
 			card_surface,
+			default_strong: false,
+			title_link: None,
+		};
+		self.show_run(ui, &self.spans, &mut render, false);
+	}
+	/// Normalized link destinations that sit inside at least one real spoiler region.
+	pub(crate) fn spoilered_links(&self) -> Vec<&str> {
+		let mut urls = Vec::new();
+		for (_, style) in &self.spans {
+			if style.spoiler.is_some()
+				&& let Some(link) = style.link.and_then(|idx| self.links.get(idx))
+				&& !urls.contains(&link.as_str())
+			{
+				urls.push(link.as_str());
+			}
+		}
+		urls
+	}
+	/// Render an embed title or field name with inline Markdown, emojis, timestamps, and optional title link.
+	#[allow(clippy::too_many_arguments)]
+	pub(crate) fn show_inline_heading(
+		&self,
+		ui: &mut egui::Ui,
+		opening: &mut Option<String>,
+		users: &[model::User],
+		source: Option<&crate::mentions::MentionSource<'_>>,
+		profile: &mut crate::profiles::ProfileSession,
+		references: (
+			&[model::Channel],
+			&mut Option<Id>,
+			&[model::Guild],
+			&[model::permissions::Role],
+		),
+		media: (&mut crate::avatars::Avatars, bool, &mut u32),
+		surface: &mut crate::select::Surface,
+		card_surface: crate::design::MessageCardSurface,
+		title_link: Option<&str>,
+	) {
+		let (channels, channel, guilds, roles) = references;
+		let (images, demo, revealed) = media;
+		if ui.input(|input| input.focused)
+			&& self
+				.spans
+				.iter()
+				.any(|(_, style)| matches!(style.timestamp, Some((_, b'R'))))
+		{
+			ui.ctx()
+				.request_repaint_after(std::time::Duration::from_secs(20));
+		}
+		let line = self.artwork.then(|| crate::emoji::inline_size(ui));
+		let mut render = Render {
+			edited: false,
+			opening,
+			users,
+			source,
+			profile,
+			channels,
+			channel,
+			guilds,
+			roles,
+			images,
+			demo,
+			revealed,
+			surface,
+			query: "",
+			line,
+			card_surface,
+			default_strong: true,
+			title_link,
 		};
 		self.show_run(ui, &self.spans, &mut render, false);
 	}
@@ -2010,18 +2083,29 @@ impl Formatted {
 						&spans[start..start + count]
 					};
 					let resolved;
-					let spans = if spans.iter().any(|(_, style)| style.timestamp.is_some()) {
+					let needs_override =
+						render.default_strong || (target.is_none() && render.title_link.is_some());
+					let spans = if needs_override
+						|| spans.iter().any(|(_, style)| style.timestamp.is_some())
+					{
 						resolved = spans
 							.iter()
 							.map(|(text, style)| {
+								let mut style = *style;
+								if render.default_strong {
+									style.strong = true;
+								}
+								if target.is_none() && render.title_link.is_some() {
+									style.link = Some(0);
+								}
 								if let Some((seconds, kind)) = style.timestamp {
 									(
 										crate::local_time::discord_timestamp(seconds, kind)
 											.unwrap_or_else(|| text.clone()),
-										*style,
+										style,
 									)
 								} else {
-									(text.clone(), *style)
+									(text.clone(), style)
 								}
 							})
 							.collect::<Vec<_>>();
@@ -2030,10 +2114,12 @@ impl Formatted {
 						spans
 					};
 					reserve(ui);
-					if let Some(index) = target {
-						let url = &self.links[index];
+					if let Some(url) = target
+						.map(|index| self.links[index].as_str())
+						.or(render.title_link)
+					{
 						let label: String = spans.iter().map(|(text, _)| text.as_str()).collect();
-						let message_link = native_message_link
+						let message_link = (target.is_some() && native_message_link)
 							.then(|| discord_chat_link(url))
 							.flatten();
 						let pill = message_link.as_ref().map(|link| {
@@ -2044,8 +2130,9 @@ impl Formatted {
 								render.source,
 							)
 						});
-						let response = if let Some(asset) =
-							model::ImageShare::from_url(url).filter(|_| label != *url)
+						let response = if target.is_some()
+							&& let Some(asset) =
+								model::ImageShare::from_url(url).filter(|_| label != url)
 						{
 							Self::show_emoji(
 								&[(label.clone(), Style::default())],
@@ -2075,7 +2162,7 @@ impl Formatted {
 								spans,
 								ui,
 								true,
-								self.jumbo,
+								self.jumbo && !render.default_strong,
 								render.images,
 								render.demo,
 								render.guilds,
@@ -2086,6 +2173,9 @@ impl Formatted {
 							)
 							.on_hover_text(url)
 						};
+						if response.has_focus() {
+							crate::design::focus_outline(ui, &response, 3);
+						}
 						response.widget_info(|| {
 							egui::WidgetInfo::labeled(
 								egui::Role::Link,
@@ -2096,17 +2186,17 @@ impl Formatted {
 						});
 						crate::message_menu::register_hit(
 							&response,
-							crate::message_menu::Target::Link(url.clone()),
+							crate::message_menu::Target::Link(url.to_owned()),
 						);
 						if response.clicked() {
-							*render.opening = Some(url.clone());
+							*render.opening = Some(url.to_owned());
 						}
 					} else {
 						Self::show_emoji(
 							spans,
 							ui,
 							false,
-							self.jumbo,
+							self.jumbo && !render.default_strong,
 							render.images,
 							render.demo,
 							render.guilds,

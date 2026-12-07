@@ -607,44 +607,59 @@ pub fn presentation_fingerprint_with_authors(
 		channel: message.channel,
 	};
 	let roles = known_roles(state, message.channel);
-	let content = &message.content[..message
-		.content
-		.floor_char_boundary(crate::markdown::MAX_INPUT)];
-	if content.contains("<@$") {
-		state.game_mentions.revision.hash(&mut hasher);
-	}
-	// Reuse the metadata revision: types, parents, guilds and resolved names can all
-	// change pill geometry. Message traffic is filtered out; no Markdown parse is needed.
-	if content.contains("<#") || content.contains("/channels/") {
-		state.channel_labels_revision().hash(&mut hasher);
-	}
-	let mut rest = content;
 	let mut seen = 0usize;
-	while seen < model::MAX_MENTIONS {
-		let Some(start) = rest.find('<') else {
-			break;
-		};
-		rest = &rest[start..];
-		if let Some((id, len)) = model::user_mention_prefix(rest) {
-			hash_mention_label(id, &message.mentions, &source, authors, &mut hasher);
-			rest = &rest[len..];
-		} else if let Some((id, len)) = model::role_mention_prefix(rest) {
-			if let Some(role) = roles.iter().find(|role| role.id == id) {
-				0u8.hash(&mut hasher);
-				role.name.hash(&mut hasher);
-			} else {
-				1u8.hash(&mut hasher);
-				id.0.hash(&mut hasher);
-			}
-			rest = &rest[len..];
-		} else if let Some((_, len)) = model::channel_mention_prefix(rest) {
-			rest = &rest[len..];
-		} else {
-			let skip = rest.chars().next().map_or(1, char::len_utf8);
-			rest = &rest[skip..];
-			continue;
+	let mut scan = |raw: &str| {
+		let text = &raw[..raw.floor_char_boundary(crate::markdown::MAX_INPUT)];
+		if text.contains("<@$") {
+			state.game_mentions.revision.hash(&mut hasher);
 		}
-		seen += 1;
+		// Reuse the metadata revision: types, parents, guilds and resolved names can all
+		// change pill geometry. Message traffic is filtered out; no Markdown parse is needed.
+		if text.contains("<#") || text.contains("/channels/") {
+			state.channel_labels_revision().hash(&mut hasher);
+		}
+		let mut rest = text;
+		while seen < model::MAX_MENTIONS {
+			let Some(start) = rest.find('<') else {
+				break;
+			};
+			rest = &rest[start..];
+			if let Some((id, len)) = model::user_mention_prefix(rest) {
+				hash_mention_label(id, &message.mentions, &source, authors, &mut hasher);
+				rest = &rest[len..];
+			} else if let Some((id, len)) = model::role_mention_prefix(rest) {
+				if let Some(role) = roles.iter().find(|role| role.id == id) {
+					0u8.hash(&mut hasher);
+					role.name.hash(&mut hasher);
+				} else {
+					1u8.hash(&mut hasher);
+					id.0.hash(&mut hasher);
+				}
+				rest = &rest[len..];
+			} else if let Some((_, len)) = model::channel_mention_prefix(rest) {
+				rest = &rest[len..];
+			} else {
+				let skip = rest.chars().next().map_or(1, char::len_utf8);
+				rest = &rest[skip..];
+				continue;
+			}
+			seen += 1;
+		}
+	};
+	scan(&message.content);
+	if !message.embeds_suppressed {
+		for embed in &message.embeds {
+			if let Some(title) = &embed.title {
+				scan(title);
+			}
+			if let Some(description) = &embed.description {
+				scan(description);
+			}
+			for field in &embed.fields {
+				scan(&field.name);
+				scan(&field.value);
+			}
+		}
 	}
 	hasher.finish()
 }
@@ -4395,4 +4410,48 @@ pub fn debug_role_mentions_check(state: &mut State) {
 		menu.refresh(state, dm.id, "@Role", Some(5), &[]);
 		assert!(menu.candidates.is_empty(), "roles must not leak into DMs");
 	}
+}
+
+#[cfg(test)]
+#[test]
+fn presentation_fingerprint_updates_when_embed_mentions_resolve() {
+	let state = test_support::chat_demo_state();
+	let channel = state.selected.unwrap();
+	let guild = state.channel(channel).unwrap().guild.unwrap();
+	let mut message = test_support::message(91, channel);
+	message.content = "No mentions in content".into();
+	message.embeds = vec![model::Embed {
+		kind: "rich".into(),
+		description: Some("Ping <@999999>".into()),
+		..Default::default()
+	}];
+	let before = presentation_fingerprint_with_authors(&state, &message, None);
+	let user = model::User {
+		id: Id(999999),
+		name: "EmbedUser".into(),
+		username: Some("embeduser".into()),
+		discriminator: 0,
+		avatar: None,
+		member_avatar: None,
+		kind: model::AccountKind::Human,
+		webhook: false,
+		primary_guild: None,
+		cosmetics: None,
+	};
+	let mut authors = std::collections::HashMap::new();
+	authors.insert(user.id, &user);
+	let after = presentation_fingerprint_with_authors(&state, &message, Some(&authors));
+	assert_ne!(
+		before, after,
+		"embed mention resolution must invalidate timeline presentation fingerprint"
+	);
+
+	message.embeds_suppressed = true;
+	let suppressed_before = presentation_fingerprint_with_authors(&state, &message, None);
+	let suppressed_after = presentation_fingerprint_with_authors(&state, &message, Some(&authors));
+	assert_eq!(
+		suppressed_before, suppressed_after,
+		"suppressed embeds must not affect fingerprint"
+	);
+	let _ = guild;
 }

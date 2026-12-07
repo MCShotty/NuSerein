@@ -1581,6 +1581,11 @@ impl MessagingUi {
 		if let Some((channel, message)) = self.timeline.publish_request.take() {
 			self.publishing = Some((state.generation, channel, message));
 		}
+		if let Some((channel, message)) = self.search.suppress_embeds_request.take()
+			&& let Some(command) = state.prepare_suppress_embeds(channel, message)
+		{
+			commands.push(command);
+		}
 		if let Some(channel) = state.pins_changed.take()
 			&& self.search.open
 			&& self.search.pins()

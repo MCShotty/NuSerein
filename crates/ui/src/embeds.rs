@@ -2,35 +2,98 @@
 use crate::{
 	attachments::{DownloadUi, embed_context_menu},
 	avatars::{Avatars, Surface},
+	design::LazyHover,
 	markdown::{FormatCache, external_url},
 };
 use egui::RichText;
 use model::{Embed, Gif, Message};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-pub fn has_spoilers(message: &Message) -> bool {
-	has_media_spoilers(message) || message.content.contains("||")
+/// Actions emitted by rendered embed cards on a frame.
+#[derive(Default)]
+pub struct EmbedActions {
+	pub gif_favorite: Option<Gif>,
+	pub suppress_embeds: bool,
 }
+
+fn normalized_link_key(raw: &str) -> Option<String> {
+	let url = crate::markdown::external_target(raw)?;
+	let host = url.host_str()?.to_ascii_lowercase();
+	let path = url.path().trim_end_matches('/');
+	Some(format!("{}://{host}{path}", url.scheme()))
+}
+
+fn text_has_real_spoilers(text: &str) -> bool {
+	text.contains("||") && crate::markdown::Formatted::parse(text).spoilers
+}
+
+pub fn has_spoilers(message: &Message) -> bool {
+	has_media_spoilers(message) || text_has_real_spoilers(&message.content)
+}
+
 pub fn has_media_spoilers(message: &Message) -> bool {
-	message.attachments.iter().any(|a| {
+	let attachment_spoiler = message.attachments.iter().any(|a| {
 		a.spoiler
 			|| a.filename.starts_with("SPOILER_")
-			|| a.description.as_deref().is_some_and(|s| s.contains("||"))
-	}) || message.embeds.iter().any(|e| {
+			|| a.description.as_deref().is_some_and(text_has_real_spoilers)
+	});
+	if attachment_spoiler {
+		return true;
+	}
+	if message.embeds_suppressed || message.embeds.is_empty() {
+		return false;
+	}
+	if message.content.contains("||") {
+		let parsed = crate::markdown::Formatted::parse(&message.content);
+		let spoilered_links = parsed.spoilered_links();
+		if !spoilered_links.is_empty() {
+			if !parsed.links.is_empty() && spoilered_links.len() >= parsed.links.len() {
+				return true;
+			}
+			let hidden_keys: Vec<String> = spoilered_links
+				.iter()
+				.filter_map(|url| normalized_link_key(url))
+				.collect();
+			if message.embeds.iter().any(|embed| {
+				[
+					embed.url.as_deref(),
+					embed.image.as_ref().and_then(|m| m.url.as_deref()),
+					embed.image.as_ref().and_then(|m| m.proxy_url.as_deref()),
+					embed.thumbnail.as_ref().and_then(|m| m.url.as_deref()),
+					embed
+						.thumbnail
+						.as_ref()
+						.and_then(|m| m.proxy_url.as_deref()),
+					embed.video.as_ref().and_then(|m| m.url.as_deref()),
+					embed.video.as_ref().and_then(|m| m.proxy_url.as_deref()),
+				]
+				.into_iter()
+				.flatten()
+				.filter_map(normalized_link_key)
+				.any(|key| hidden_keys.iter().any(|hidden| hidden == &key))
+			}) {
+				return true;
+			}
+		}
+	}
+	message.embeds.iter().any(|e| {
 		[&e.title, &e.description]
 			.into_iter()
 			.flatten()
-			.any(|s| s.contains("||"))
+			.any(|s| text_has_real_spoilers(s))
 			|| e.fields
 				.iter()
-				.any(|f| f.name.contains("||") || f.value.contains("||"))
+				.any(|f| text_has_real_spoilers(&f.name) || text_has_real_spoilers(&f.value))
 			|| [&e.author, &e.provider]
 				.into_iter()
 				.flatten()
-				.any(|a| a.name.contains("||"))
-			|| e.footer.as_ref().is_some_and(|f| f.text.contains("||"))
+				.any(|a| text_has_real_spoilers(&a.name))
+			|| e.footer
+				.as_ref()
+				.is_some_and(|f| text_has_real_spoilers(&f.text))
 	})
 }
+
 fn link(
 	ui: &mut egui::Ui,
 	label: &str,
@@ -56,10 +119,14 @@ fn link(
 			&response,
 			crate::message_menu::Target::Link(target.clone()),
 		);
+		if response.has_focus() {
+			crate::design::focus_outline(ui, &response, 3);
+		}
 		response
 			.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, ui.is_enabled(), label));
 		if response
-			.on_hover_text(crate::i18n::translate("embeds-link-open-link"))
+			.on_hover_cursor(egui::CursorIcon::PointingHand)
+			.on_hover_text(&target)
 			.clicked()
 		{
 			*opening = Some(target);
@@ -75,30 +142,39 @@ fn source_fallback(
 	message_links_shown: bool,
 ) -> Option<String> {
 	let inline = inline_image(embed).is_some();
-	if (!inline
-		&& embed
-			.title
-			.as_deref()
-			.is_some_and(|title| !title.is_empty()))
+	if (inline && !message_links_shown)
+		|| (!inline
+			&& embed
+				.title
+				.as_deref()
+				.is_some_and(|title| !title.trim().is_empty()))
 		|| web_video(embed)
 		|| embed.kind == "gifv"
 	{
 		return None;
 	}
 	let url = embed.url.as_deref().and_then(external_url)?;
-	if (message_links_shown && cache.get(message.id, &message.content).links.contains(&url))
-		|| (!inline
-			&& [&embed.author, &embed.provider]
-				.into_iter()
-				.flatten()
-				.any(|author| {
-					!author.name.is_empty()
-						&& author.url.as_deref().and_then(external_url).as_ref() == Some(&url)
-				})) {
+	let url_key = normalized_link_key(&url);
+	if (message_links_shown
+		&& cache
+			.get(message.id, &message.content)
+			.links
+			.iter()
+			.any(|link| {
+				link == &url || (url_key.is_some() && normalized_link_key(link) == url_key)
+			})) || (!inline
+		&& [&embed.author, &embed.provider]
+			.into_iter()
+			.flatten()
+			.any(|author| {
+				!author.name.trim().is_empty()
+					&& author.url.as_deref().and_then(external_url).as_ref() == Some(&url)
+			})) {
 		return None;
 	}
 	Some(url)
 }
+
 #[allow(clippy::too_many_arguments)]
 fn text(
 	ui: &mut egui::Ui,
@@ -106,42 +182,105 @@ fn text(
 	part: (u16, &str),
 	cache: &mut FormatCache,
 	opening: &mut Option<String>,
+	channel_reference: &mut Option<model::Id>,
 	profile: &mut crate::profiles::ProfileSession,
 	card_surface: crate::design::MessageCardSurface,
 	media: (
 		&mut Avatars,
-		bool,
-		&[model::Guild],
+		&client_core::State,
 		&crate::mentions::MentionSource<'_>,
 	),
 ) {
-	let (images, demo, guilds, source) = media;
+	let (images, state, source) = media;
 	let formatted = cache.get_part(message.id, part.0, part.1);
-	formatted.show_with_images(
+	// Callers gate spoiler-bearing embeds behind "Reveal spoiler media"; once the card is
+	// rendered, its inline spoilers are already revealed rather than requiring a second click.
+	let mut revealed = u32::MAX;
+	let mut surface = crate::select::Surface::new(ui, ("embed-text", message.id, part.0));
+	formatted.show_references(
 		ui,
 		opening,
 		&message.mentions,
 		Some(source),
 		profile,
-		(images, demo, guilds),
+		(
+			&state.channels,
+			channel_reference,
+			&state.guilds,
+			crate::mentions::known_roles(state, message.channel),
+		),
+		(images, state.demo, &mut revealed),
+		&mut surface,
 		card_surface,
 	);
+	surface.finish(ui);
 	if formatted.limited {
 		ui.small(crate::i18n::translate("embeds-text-text-display-limited"));
 	}
 }
+
+#[allow(clippy::too_many_arguments)]
+fn heading(
+	ui: &mut egui::Ui,
+	message: &Message,
+	part: (u16, &str),
+	url: Option<&str>,
+	cache: &mut FormatCache,
+	opening: &mut Option<String>,
+	channel_reference: &mut Option<model::Id>,
+	profile: &mut crate::profiles::ProfileSession,
+	card_surface: crate::design::MessageCardSurface,
+	media: (
+		&mut Avatars,
+		&client_core::State,
+		&crate::mentions::MentionSource<'_>,
+	),
+) {
+	let (images, state, source) = media;
+	let target = url.and_then(external_url);
+	let formatted = cache.get_part(message.id, part.0, part.1);
+	let mut revealed = u32::MAX;
+	let mut surface = crate::select::Surface::new(ui, ("embed-heading", message.id, part.0));
+	formatted.show_inline_heading(
+		ui,
+		opening,
+		&message.mentions,
+		Some(source),
+		profile,
+		(
+			&state.channels,
+			channel_reference,
+			&state.guilds,
+			crate::mentions::known_roles(state, message.channel),
+		),
+		(images, state.demo, &mut revealed),
+		&mut surface,
+		card_surface,
+		target.as_deref(),
+	);
+	surface.finish(ui);
+}
+
 pub fn standalone_media_links(message: &Message) -> bool {
 	!message.embeds_suppressed
 		&& !has_spoilers(message)
 		&& !message.content.trim().is_empty()
-		&& message.content.split_whitespace().all(|link| {
+		&& message.content.split_whitespace().all(|raw| {
+			let link_key = normalized_link_key(raw);
 			message.embeds.iter().any(|embed| {
 				inline_image(embed).is_some()
-					&& (embed.url.as_deref() == Some(link)
-						|| [&embed.image, &embed.thumbnail]
-							.into_iter()
-							.flatten()
-							.any(|media| media.url.as_deref() == Some(link)))
+					&& [
+						embed.url.as_deref(),
+						embed.image.as_ref().and_then(|m| m.url.as_deref()),
+						embed.thumbnail.as_ref().and_then(|m| m.url.as_deref()),
+						embed.video.as_ref().and_then(|m| m.url.as_deref()),
+					]
+					.into_iter()
+					.flatten()
+					.any(|candidate| {
+						candidate == raw
+							|| (link_key.is_some() && normalized_link_key(candidate) == link_key)
+					})
 			})
 		})
 }
@@ -286,7 +425,7 @@ fn gallery_len(embeds: &[Embed]) -> usize {
 				&& (e.timestamp.is_none() || e.timestamp == first.timestamp)
 				&& (e.thumbnail.is_none()
 					|| e.thumbnail == first.thumbnail
-					|| (first.image.is_none() && e.image.is_none() && large_thumbnail(e).is_some()))
+					|| large_thumbnail(e).is_some())
 				&& (e.fields.is_empty() || e.fields == first.fields)
 		})
 		.count()
@@ -357,16 +496,32 @@ fn gallery(
 				let response =
 					ui.interact(image.rect, image.id.with("media"), egui::Sense::click());
 				embed_context_menu(&response, media, download, demo);
-				let star =
-					gif_for_media(media, embed.url.as_deref(), embed.kind == "gifv").map(|gif| {
-						let favorite = download.gif_favorites.contains(&gif.url);
-						let star =
-							favorite_star(ui, &response, favorite, images.gifs_playing(ui.ctx()));
-						if star.clicked() {
-							download.gif_favorite_request = Some(gif);
-						}
-						star
-					});
+				let cur_media = media.url.as_deref().or(media.proxy_url.as_deref());
+				let distinct_gif_in_gallery = embeds.iter().any(|other| {
+					let Some(other_media) = other.image.as_ref().or_else(|| large_thumbnail(other))
+					else {
+						return false;
+					};
+					gif_for_media(other_media, None, other.kind == "gifv").is_some()
+						&& other_media
+							.url
+							.as_deref()
+							.or(other_media.proxy_url.as_deref())
+							.zip(cur_media)
+							.is_some_and(|(a, b)| !client_core::gifs::same_gif_url(a, b))
+				});
+				let page = (!distinct_gif_in_gallery)
+					.then_some(embed.url.as_deref())
+					.flatten();
+				let star = gif_for_media(media, page, embed.kind == "gifv").map(|gif| {
+					let favorite = download.is_gif_favorite(&gif.url);
+					let star =
+						favorite_star(ui, &response, favorite, images.gifs_playing(ui.ctx()));
+					if star.clicked() {
+						download.gif_favorite_request = Some(gif);
+					}
+					star
+				});
 				response.widget_info(|| {
 					egui::WidgetInfo::labeled(
 						if target.is_some() {
@@ -400,7 +555,11 @@ fn gallery(
 						.on_hover_text(crate::i18n::translate("embeds-gallery-open-image"))
 						.clicked()
 				{
-					download.view_embed(message, media);
+					let items: Vec<model::EmbedMedia> = embeds
+						.iter()
+						.filter_map(|e| e.image.as_ref().or_else(|| large_thumbnail(e)).cloned())
+						.collect();
+					download.view_embed_gallery(message, items, index);
 				}
 			},
 		);
@@ -414,12 +573,15 @@ fn gif_for_embed(embed: &Embed, gifs: &client_core::gifs::Gifs) -> Option<Gif> {
 		embed.thumbnail.as_ref(),
 	];
 	let matches = |gif: &&Gif| {
-		embed.url.as_deref() == Some(gif.url.as_str())
+		embed
+			.url
+			.as_deref()
+			.is_some_and(|url| client_core::gifs::same_gif_url(url, &gif.url))
 			|| media.iter().flatten().any(|image| {
-				image
-					.url
-					.as_deref()
-					.is_some_and(|url| url == gif.url || url == gif.preview)
+				image.url.as_deref().is_some_and(|url| {
+					client_core::gifs::same_gif_url(url, &gif.url)
+						|| client_core::gifs::same_gif_url(url, &gif.preview)
+				})
 			})
 	};
 	if let Some(gif) = gifs
@@ -750,15 +912,17 @@ pub fn poll_result(ui: &mut egui::Ui, message: &Message, can_open: bool) -> bool
 	clicked && can_open
 }
 
+#[allow(clippy::too_many_arguments)]
 fn image_preview(
 	ui: &mut egui::Ui,
 	message: model::Id,
 	image: &model::EmbedMedia,
+	page_url: Option<&str>,
 	size: egui::Vec2,
 	images: &mut Avatars,
 	download: &mut DownloadUi,
 	demo: bool,
-) {
+) -> Option<Gif> {
 	let painted = images
 		.show_media(ui, image, size, demo, Surface::Inline)
 		.response;
@@ -771,9 +935,160 @@ fn image_preview(
 		)
 	});
 	embed_context_menu(&response, image, download, demo);
-	if response.clicked() {
+	let mut favorite_action = None;
+	let star = gif_for_media(image, page_url, false).map(|gif| {
+		let favorite = download.is_gif_favorite(&gif.url);
+		let star = favorite_star(ui, &response, favorite, images.gifs_playing(ui.ctx()));
+		if star.clicked() {
+			favorite_action = Some(gif);
+		}
+		star
+	});
+	if !star
+		.as_ref()
+		.is_some_and(|star| star.hovered() || star.clicked())
+		&& response.clicked()
+	{
 		download.view_embed(message, image);
 	}
+	favorite_action
+}
+
+fn dismiss_embed_button(
+	ui: &mut egui::Ui,
+	container: egui::Rect,
+	id: egui::Id,
+) -> Option<egui::Response> {
+	let size = 22.0;
+	let rect = egui::Rect::from_min_size(
+		egui::pos2(container.right() - size - 6.0, container.top() + 6.0),
+		egui::Vec2::splat(size),
+	);
+	let focused = ui.memory(|m| m.has_focus(id));
+	let visible = ui.rect_contains_pointer(container.expand(2.0)) || focused;
+	let sense = if visible {
+		egui::Sense::click()
+	} else {
+		egui::Sense::focusable_noninteractive()
+	};
+	let response = ui.interact(rect, id, sense);
+	let label = crate::i18n::translate("embeds-dismiss-remove-embeds");
+	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &label));
+	if !visible {
+		return None;
+	}
+	let hot = response.hovered() || focused;
+	ui.painter().circle_filled(
+		rect.center(),
+		size * 0.5,
+		egui::Color32::from_black_alpha(if hot { 205 } else { 150 }),
+	);
+	crate::icons::paint(
+		ui.painter(),
+		crate::icons::Icon::Close,
+		rect.shrink(5.0),
+		egui::Color32::WHITE,
+	);
+	if focused {
+		crate::design::focus_outline(ui, &response, 11);
+	}
+	Some(
+		response
+			.on_hover_cursor(egui::CursorIcon::PointingHand)
+			.on_hover_text(label),
+	)
+}
+
+/// Choose the animating media representation for a `gifv` lightbox or copy/save action.
+fn gifv_active_media(embed: &Embed, gif: Option<&Gif>) -> Option<model::EmbedMedia> {
+	if embed.kind != "gifv" {
+		return None;
+	}
+	let poster = embed.image.as_ref().or(embed.thumbnail.as_ref());
+	if let Some(video) = embed.video.as_ref()
+		&& (video.url.is_some() || video.proxy_url.is_some())
+	{
+		let (width, height) = if video.width > 1 || video.height > 1 {
+			(video.width, video.height)
+		} else {
+			poster.map_or((0, 0), |p| (p.width, p.height))
+		};
+		return Some(model::EmbedMedia {
+			url: video.url.clone(),
+			proxy_url: video.proxy_url.clone(),
+			width,
+			height,
+			placeholder: if video.placeholder.is_empty() {
+				poster.map(|p| p.placeholder.clone()).unwrap_or_default()
+			} else {
+				video.placeholder.clone()
+			},
+			content_type: video.content_type.clone(),
+			flags: video.flags,
+		});
+	}
+	let gif = gif.filter(|gif| model::valid_gif_preview(&gif.url))?;
+	Some(model::EmbedMedia {
+		url: Some(gif.url.clone()),
+		proxy_url: None,
+		width: if gif.width > 1 || gif.height > 1 {
+			gif.width
+		} else {
+			poster.map_or(0, |p| p.width)
+		},
+		height: if gif.width > 1 || gif.height > 1 {
+			gif.height
+		} else {
+			poster.map_or(0, |p| p.height)
+		},
+		placeholder: poster.map(|p| p.placeholder.clone()).unwrap_or_default(),
+		..Default::default()
+	})
+}
+
+fn non_empty_trimmed(text: Option<&str>) -> Option<&str> {
+	text.filter(|s| !s.trim().is_empty())
+}
+
+fn is_blank_embed(
+	embed: &Embed,
+	group: &[Embed],
+	playable: bool,
+	web_video: bool,
+	source_url: Option<&str>,
+) -> bool {
+	let supported_kind = matches!(
+		embed.kind.as_str(),
+		"rich" | "article" | "link" | "image" | "video" | "gifv"
+	);
+	!playable
+		&& !web_video
+		&& group.len() == 1
+		&& source_url.is_none()
+		&& supported_kind
+		&& !group.iter().any(|e| e.limited)
+		&& embed
+			.provider
+			.as_ref()
+			.and_then(|p| non_empty_trimmed(Some(&p.name)))
+			.is_none()
+		&& embed
+			.author
+			.as_ref()
+			.and_then(|a| non_empty_trimmed(Some(&a.name)))
+			.is_none()
+		&& non_empty_trimmed(embed.title.as_deref()).is_none()
+		&& non_empty_trimmed(embed.description.as_deref()).is_none()
+		&& embed.fields.is_empty()
+		&& embed.image.is_none()
+		&& embed.thumbnail.is_none()
+		&& embed.video.is_none()
+		&& embed
+			.footer
+			.as_ref()
+			.and_then(|f| non_empty_trimmed(Some(&f.text)))
+			.is_none()
+		&& embed.timestamp.is_none()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -844,13 +1159,16 @@ fn browser_video_preview(
 	}
 	let center = response.rect.center();
 	if provider.is_none() {
+		let badge_center = response.rect.right_top() + egui::vec2(-20.0, 20.0);
+		painter.circle_filled(
+			badge_center,
+			15.0,
+			egui::Color32::from_black_alpha(if response.hovered() { 215 } else { 180 }),
+		);
 		crate::icons::paint(
 			&painter,
 			crate::icons::Icon::External,
-			egui::Rect::from_center_size(
-				response.rect.right_top() + egui::vec2(-20.0, 20.0),
-				egui::vec2(20.0, 20.0),
-			),
+			egui::Rect::from_center_size(badge_center, egui::vec2(16.0, 16.0)),
 			egui::Color32::WHITE,
 		);
 	} else {
@@ -897,13 +1215,14 @@ pub fn show(
 	cache: &mut FormatCache,
 	images: &mut Avatars,
 	opening: &mut Option<String>,
+	channel_reference: &mut Option<model::Id>,
 	download: &mut DownloadUi,
 	profile: &mut crate::profiles::ProfileSession,
 	video: &mut crate::video::VideoUi,
 	state: &client_core::State,
 	card_surface: crate::design::MessageCardSurface,
 	hide_media_links: bool,
-) -> Option<Gif> {
+) -> EmbedActions {
 	crate::message_menu::set_owner(
 		ui.ctx(),
 		crate::message_menu::Owner {
@@ -912,15 +1231,16 @@ pub fn show(
 			message: message.id,
 		},
 	);
+	let mut actions = EmbedActions::default();
 	if message.embeds_suppressed {
-		return None;
+		return actions;
 	}
+	let can_dismiss = state.can_suppress_embeds(message.channel, message.id);
 	let source = crate::mentions::MentionSource {
 		state,
 		channel: message.channel,
 	};
 	let demo = state.demo;
-	let mut favorite_action = None;
 	let mut index = 0;
 	while index < message.embeds.len() {
 		let count = gallery_len(&message.embeds[index..]);
@@ -939,7 +1259,24 @@ pub fn show(
 		);
 		ui.push_id(("embed", index), |ui| {
 			if count > 1 && inline_image(embed).is_some() {
+				let start_y = ui.cursor().top();
 				gallery(ui, group, images, message.id, download, demo);
+				let gallery_rect = egui::Rect::from_min_max(
+					egui::pos2(ui.min_rect().left(), start_y),
+					egui::pos2(
+						(ui.min_rect().left()
+							+ ui.available_width()
+								.min(crate::avatars::media::MEDIA_MAX_WIDTH))
+						.min(ui.max_rect().right()),
+						ui.min_rect().bottom(),
+					),
+				);
+				if can_dismiss
+					&& dismiss_embed_button(ui, gallery_rect, ui.scope_id().with("dismiss"))
+						.is_some_and(|r| r.clicked())
+				{
+					actions.suppress_embeds = true;
+				}
 				if let Some(url) = &source_url {
 					link(
 						ui,
@@ -957,6 +1294,8 @@ pub fn show(
 			}
 			if let Some(image) = inline_image(embed) {
 				let gif = gif_for_embed(embed, &state.gifs);
+				let active_media =
+					gifv_active_media(embed, gif.as_ref()).unwrap_or_else(|| image.clone());
 				let painted = images.show_gif_embed(
 					ui,
 					embed,
@@ -977,24 +1316,39 @@ pub fn show(
 						crate::i18n::translate("embeds-show-open-image"),
 					)
 				});
-				embed_context_menu(&response, image, download, demo);
+				embed_context_menu(&response, &active_media, download, demo);
 				let star = gif.map(|gif| {
 					let favorite = state.is_gif_favorite(&gif);
 					let star =
 						favorite_star(ui, &response, favorite, images.gifs_playing(ui.ctx()));
 					if star.clicked() {
-						favorite_action = Some(gif);
+						actions.gif_favorite = Some(gif);
 					}
 					star
 				});
-				if !star
+				let dismiss = can_dismiss.then(|| {
+					dismiss_embed_button(ui, response.rect, ui.scope_id().with("dismiss"))
+				});
+				let dismiss_hit = dismiss
 					.as_ref()
-					.is_some_and(|star| star.hovered() || star.clicked())
+					.and_then(Option::as_ref)
+					.is_some_and(|r| r.hovered() || r.clicked());
+				if dismiss
+					.as_ref()
+					.and_then(Option::as_ref)
+					.is_some_and(egui::Response::clicked)
+				{
+					actions.suppress_embeds = true;
+				}
+				if !dismiss_hit
+					&& !star
+						.as_ref()
+						.is_some_and(|star| star.hovered() || star.clicked())
 					&& response
 						.on_hover_text(crate::i18n::translate("embeds-show-open-image-2"))
 						.clicked()
 				{
-					download.view_embed(message.id, image);
+					download.view_embed(message.id, &active_media);
 				}
 				if let Some(url) = &source_url {
 					link(
@@ -1008,8 +1362,19 @@ pub fn show(
 				ui.add_space(6.0);
 				return;
 			}
+			let (native, provider) = match playback_target(embed) {
+				PlaybackTarget::Native(clip) => (Some(clip), None),
+				PlaybackTarget::YouTube(target) => (None, Some(target)),
+				PlaybackTarget::External => (None, None),
+			};
+			let playable = native.is_some();
+			let web_video = provider.is_some() || web_video(embed);
+			if is_blank_embed(embed, group, playable, web_video, source_url.as_deref()) {
+				return;
+			}
 			let colors = crate::design::palette(ui);
-			let color = embed.color.map_or(colors.accent, |c| {
+			let default_bar = colors.border.lerp_to_gamma(colors.muted, 0.35);
+			let color = embed.color.map_or(default_bar, |c| {
 				egui::Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)
 			});
 			let width = ui.available_width().min(480.0);
@@ -1017,99 +1382,35 @@ pub fn show(
 				.fill(card_surface.fill(ui, colors.raised))
 				.stroke(crate::design::message_card_stroke(ui))
 				.corner_radius(5)
-				.inner_margin(12)
+				.inner_margin(egui::Margin {
+					left: 15,
+					right: 12,
+					top: 10,
+					bottom: 10,
+				})
 				.show(ui, |ui| {
-					ui.set_width((width - 24.0).max(1.0));
-					// Size independently of the remaining timeline viewport.
-					ui.set_max_height(640.0);
-					// Bound exceptional cards' geometry; normal cards grow to their content height.
-					egui::ScrollArea::vertical()
-						.id_salt("embed-content")
-						.max_height(640.0)
-						.auto_shrink([false, true])
-						.show(ui, |ui| {
-							let part = 1 + index as u16 * 64;
-							let (native, provider) = match playback_target(embed) {
-								PlaybackTarget::Native(clip) => (Some(clip), None),
-								PlaybackTarget::YouTube(target) => (None, Some(target)),
-								PlaybackTarget::External => (None, None),
-							};
-							let playable = native.is_some();
-							let web_video = provider.is_some() || web_video(embed);
-							let large = large_thumbnail(embed).filter(|_| count == 1);
-							let thumbnail = embed.thumbnail.as_ref().filter(|_| {
-								!playable
-									&& !web_video && large.is_none()
-									&& ui.available_width() >= 300.0
-							});
-							let body_width = (ui.available_width()
-								- if thumbnail.is_some() { 96.0 } else { 0.0 })
-							.max(1.0);
-							ui.horizontal_top(|ui| {
-								ui.vertical(|ui| {
-									ui.set_width(body_width);
-									if let Some(provider) = &embed.provider {
-										ui.scope(|ui| {
-											ui.style_mut().text_styles.insert(
-												egui::TextStyle::Body,
-												egui::FontId::proportional(12.0),
-											);
-											ui.visuals_mut().hyperlink_color = colors.muted;
-											link(
-												ui,
-												&provider.name,
-												provider.url.as_deref(),
-												opening,
-												false,
-											);
-										});
-									}
-									if let Some(author) = &embed.author {
-										// Discord: a 24 px icon and the name in strong text,
-										// a link only on hover.
-										ui.horizontal_wrapped(|ui| {
-											ui.spacing_mut().item_spacing.x = 8.0;
-											if let Some(icon) = &author.icon {
-												images.show_media(
-													ui,
-													icon,
-													egui::vec2(24.0, 24.0),
-													demo,
-													Surface::Inline,
-												);
-											}
-											author_name(ui, author, opening, colors.text_strong);
-										});
-										ui.add_space(2.0);
-									}
-									if let Some(title) = &embed.title {
-										link(ui, title, embed.url.as_deref(), opening, true);
-									}
-									if let Some(description) = &embed.description {
-										text(
-											ui,
-											message,
-											(part, description),
-											cache,
-											opening,
-											profile,
-											card_surface,
-											(images, demo, &state.guilds, &source),
-										);
-									}
-								});
-								if let Some(image) = thumbnail {
-									image_preview(
-										ui,
-										message.id,
-										image,
-										egui::vec2(84.0, 84.0),
-										images,
-										download,
-										demo,
-									);
-								}
-							});
+					ui.set_width((width - 27.0).max(1.0));
+					ui.spacing_mut().item_spacing.x = 8.0;
+					let part = 1 + index as u16 * 64;
+					let gallery_uses_thumbnail =
+						count > 1 && embed.image.is_none() && large_thumbnail(embed).is_some();
+					let large = large_thumbnail(embed).filter(|_| count == 1);
+					let thumbnail = embed.thumbnail.as_ref().filter(|_| {
+						!playable
+							&& !web_video && large.is_none()
+							&& !gallery_uses_thumbnail
+							&& ui.available_width() >= 300.0
+					});
+					let body_width = (ui.available_width()
+						- if thumbnail.is_some() { 96.0 } else { 0.0 })
+					.max(1.0);
+					let render_fields =
+						|ui: &mut egui::Ui,
+						 opening: &mut Option<String>,
+						 channel_reference: &mut Option<model::Id>,
+						 cache: &mut FormatCache,
+						 images: &mut Avatars,
+						 profile: &mut crate::profiles::ProfileSession| {
 							let mut field = 0;
 							while field < embed.fields.len() {
 								let columns = if ui.available_width() >= 360.0 {
@@ -1131,323 +1432,534 @@ pub fn show(
 								ui.columns(count, |columns| {
 									for (offset, column) in columns.iter_mut().enumerate() {
 										let f = &embed.fields[field + offset];
-										// Each field gets its own id namespace: unlike the cache
-										// key above, egui's auto-assigned widget ids aren't
-										// namespaced by field index, so adjacent fields can
-										// otherwise collide and clash (visible as egui's debug
-										// "used the same ID" warning in debug builds).
+										let field_idx = (field + offset) as u16;
+										// Each field gets its own id namespace so adjacent fields
+										// never collide on egui's auto-assigned widget IDs.
 										column.push_id(field + offset, |column| {
-											column.add(
-												egui::Label::new(RichText::new(&f.name).strong())
-													.wrap()
-													.selectable(true),
-											);
-											text(
-												column,
-												message,
-												(part + 1 + (field + offset) as u16, &f.value),
-												cache,
-												opening,
-												profile,
-												card_surface,
-												(images, demo, &state.guilds, &source),
-											);
+											column.spacing_mut().item_spacing.x = 8.0;
+											if !f.name.trim().is_empty() {
+												heading(
+													column,
+													message,
+													(part + 2 + field_idx * 2, &f.name),
+													None,
+													cache,
+													opening,
+													channel_reference,
+													profile,
+													card_surface,
+													(images, state, &source),
+												);
+											}
+											if !f.value.trim().is_empty() {
+												text(
+													column,
+													message,
+													(part + 3 + field_idx * 2, &f.value),
+													cache,
+													opening,
+													channel_reference,
+													profile,
+													card_surface,
+													(images, state, &source),
+												);
+											}
 										});
 									}
 								});
 								field += count;
 							}
-							let poster = embed.image.as_ref().or(embed.thumbnail.as_ref());
-							let provider_active = provider
-								.as_ref()
-								.is_some_and(|target| video.provider_matches(message, target));
-							if provider_active {
-								let dimensions = view_dimensions(embed.video.as_ref(), poster);
-								video.show_provider_card(ui, dimensions, opening);
-							} else if let Some(attachment) = &native {
-								let size =
-									crate::video::stage_size(attachment, ui.available_width());
-								let stage = egui::Rect::from_min_size(ui.cursor().min, size);
-								if let Some(poster) = poster {
-									ui.scope_builder(
-										egui::UiBuilder::new().max_rect(stage),
-										|ui| {
-											images.show_media(
-												ui,
-												poster,
-												size,
-												demo,
-												Surface::Banner,
-											);
-										},
+						};
+					ui.horizontal_top(|ui| {
+						ui.vertical(|ui| {
+							ui.set_width(body_width);
+							if let Some(provider) = &embed.provider
+								&& let Some(name) = non_empty_trimmed(Some(&provider.name))
+							{
+								ui.scope(|ui| {
+									ui.style_mut().text_styles.insert(
+										egui::TextStyle::Body,
+										egui::FontId::proportional(12.0),
 									);
-								}
-								ui.scope_builder(egui::UiBuilder::new().max_rect(stage), |ui| {
-									video.show_embedded(
-										ui,
-										message,
-										attachment,
-										embed.url.as_deref(),
-										poster.is_some(),
-										download,
-										opening,
-										demo,
-									);
+									ui.visuals_mut().hyperlink_color = colors.muted;
+									link(ui, name, provider.url.as_deref(), opening, false);
 								});
-							} else if count > 1 {
-								gallery(ui, group, images, message.id, download, demo);
-							} else if let Some(poster) = poster.filter(|_| web_video) {
-								browser_video_preview(
-									ui, message, embed, poster, images, download, opening, video,
-									state,
-								);
-							} else if let Some(image) = embed.image.as_ref().or(large) {
-								image_preview(
-									ui,
-									message.id,
-									image,
-									egui::vec2(
-										ui.available_width(),
-										crate::avatars::media::MEDIA_MAX_HEIGHT,
-									),
-									images,
-									download,
-									demo,
-								);
 							}
-							if thumbnail.is_none()
-								&& !playable && large.is_none()
-								&& !web_video && let Some(image) = &embed.thumbnail
+							if let Some(author) = &embed.author
+								&& let Some(name) = non_empty_trimmed(Some(&author.name))
 							{
-								image_preview(
-									ui,
-									message.id,
-									image,
-									egui::vec2(84.0, 84.0),
-									images,
-									download,
-									demo,
-								);
-							}
-							if !playable
-								&& !provider_active && poster.is_none()
-								&& let Some(target) = &provider
-								&& crate::design::button(
-									ui,
-									"video-provider-play",
-									crate::design::ButtonKind::Outline,
-								)
-								.clicked() && let Some(source) = provider_source(embed)
-							{
-								video.open_provider(
-									message,
-									target.clone(),
-									source,
-									state.generation,
-								);
-							}
-							if !playable
-								&& provider.is_none() && web_video
-								&& let Some(original) = provider_source(embed)
-							{
-								ui.small(crate::i18n::translate(
-									"embeds-show-video-preview-playback-opens-in-your-browser",
-								));
-								link(
-									ui,
-									&crate::i18n::translate("video-provider-open-original"),
-									Some(&original),
-									opening,
-									false,
-								);
-							}
-							// One footer line, as on Discord: icon, text, then " • " and the
-							// embed time in the chosen clock style.
-							let when = embed.timestamp.as_deref().map(|raw| {
-								time::OffsetDateTime::parse(
-									raw,
-									&time::format_description::well_known::Rfc3339,
-								)
-								.map_or_else(|_| raw.to_owned(), crate::local_time::calendar)
-							});
-							let footer_text = embed
-								.footer
-								.as_ref()
-								.map(|footer| footer.text.as_str())
-								.filter(|text| !text.is_empty());
-							if footer_text.is_some() || when.is_some() {
-								ui.add_space(4.0);
-								ui.horizontal_wrapped(|ui| {
+								// Discord: a 24 px circular icon vertically centered with strong name.
+								ui.horizontal(|ui| {
 									ui.spacing_mut().item_spacing.x = 8.0;
-									if let Some(icon) =
-										embed.footer.as_ref().and_then(|f| f.icon.as_ref())
-									{
-										images.show_media(
-											ui,
-											icon,
-											egui::vec2(20.0, 20.0),
-											demo,
-											Surface::Inline,
-										);
+									if let Some(icon) = &author.icon {
+										images.show_embed_icon(ui, icon, 24.0, demo);
 									}
-									let line = match (footer_text, when.as_deref()) {
-										(Some(text), Some(when)) => format!("{text} • {when}"),
-										(Some(text), None) => text.to_owned(),
-										(None, Some(when)) => when.to_owned(),
-										(None, None) => String::new(),
-									};
-									let mut text =
-										RichText::new(line).size(12.0).color(colors.muted);
-									if source_url.is_some() {
-										text = text.underline();
-									}
-									let response = ui.add(
-										egui::Label::new(text)
-											.wrap()
-											.selectable(source_url.is_none())
-											.sense(if source_url.is_some() {
-												egui::Sense::click()
-											} else {
-												egui::Sense::hover()
-											}),
+									author_name(
+										ui,
+										name,
+										author.url.as_deref(),
+										opening,
+										colors.text_strong,
 									);
-									if let Some(url) = &source_url {
-										response.widget_info(|| {
-											egui::WidgetInfo::labeled(
-												egui::Role::Link,
-												ui.is_enabled(),
-												url,
-											)
-										});
-										if response
-											.on_hover_text(url)
-											.on_hover_cursor(egui::CursorIcon::PointingHand)
-											.clicked()
-										{
-											*opening = Some(url.clone());
-										}
-									}
 								});
-							} else if let Some(url) = &source_url {
-								link(
+								ui.add_space(2.0);
+							}
+							if let Some(title) = non_empty_trimmed(embed.title.as_deref()) {
+								heading(
 									ui,
-									&crate::i18n::translate("embeds-link-open-link"),
-									Some(url),
+									message,
+									(part, title),
+									embed.url.as_deref(),
+									cache,
 									opening,
-									false,
+									channel_reference,
+									profile,
+									card_surface,
+									(images, state, &source),
 								);
 							}
-							if group.iter().any(|e| e.limited) {
-								ui.small(crate::i18n::translate(
-									"embeds-show-embed-display-limited",
-								));
+							if let Some(description) =
+								non_empty_trimmed(embed.description.as_deref())
+							{
+								text(
+									ui,
+									message,
+									(part + 1, description),
+									cache,
+									opening,
+									channel_reference,
+									profile,
+									card_surface,
+									(images, state, &source),
+								);
 							}
-							if !playable
-								&& provider.is_none() && !matches!(
-								embed.kind.as_str(),
-								"rich" | "article" | "link" | "image" | "video" | "gifv"
-							) {
-								ui.small(crate::i18n::translate(
-									"embeds-show-additional-embed-content-is-not-supported",
-								));
+							if thumbnail.is_some() && !embed.fields.is_empty() {
+								ui.add_space(4.0);
+								render_fields(
+									ui,
+									opening,
+									channel_reference,
+									cache,
+									images,
+									profile,
+								);
 							}
 						});
+						if let Some(image) = thumbnail
+							&& let Some(gif) = image_preview(
+								ui,
+								message.id,
+								image,
+								embed.url.as_deref(),
+								egui::vec2(84.0, 84.0),
+								images,
+								download,
+								demo,
+							) {
+							actions.gif_favorite = Some(gif);
+						}
+					});
+					if thumbnail.is_none() && !embed.fields.is_empty() {
+						ui.add_space(4.0);
+						render_fields(ui, opening, channel_reference, cache, images, profile);
+					}
+					let poster = embed.image.as_ref().or(embed.thumbnail.as_ref());
+					let provider_active = provider
+						.as_ref()
+						.is_some_and(|target| video.provider_matches(message, target));
+					let has_media_stage = provider_active
+						|| native.is_some()
+						|| count > 1 || (web_video && poster.is_some())
+						|| embed.image.is_some()
+						|| large.is_some();
+					if has_media_stage {
+						ui.add_space(4.0);
+					}
+					if provider_active {
+						let dimensions = view_dimensions(embed.video.as_ref(), poster);
+						video.show_provider_card(ui, dimensions, opening);
+					} else if let Some(attachment) = &native {
+						let size = crate::video::stage_size(attachment, ui.available_width());
+						let stage = egui::Rect::from_min_size(ui.cursor().min, size);
+						if let Some(poster) = poster {
+							ui.scope_builder(egui::UiBuilder::new().max_rect(stage), |ui| {
+								images.show_media(ui, poster, size, demo, Surface::Banner);
+							});
+						}
+						ui.scope_builder(egui::UiBuilder::new().max_rect(stage), |ui| {
+							video.show_embedded(
+								ui,
+								message,
+								attachment,
+								embed.url.as_deref(),
+								poster.is_some(),
+								download,
+								opening,
+								demo,
+							);
+						});
+					} else if count > 1 {
+						gallery(ui, group, images, message.id, download, demo);
+					} else if let Some(poster) = poster.filter(|_| web_video) {
+						browser_video_preview(
+							ui, message, embed, poster, images, download, opening, video, state,
+						);
+					} else if let Some(image) = embed.image.as_ref().or(large)
+						&& let Some(gif) = image_preview(
+							ui,
+							message.id,
+							image,
+							embed.url.as_deref(),
+							egui::vec2(
+								ui.available_width(),
+								crate::avatars::media::MEDIA_MAX_HEIGHT,
+							),
+							images,
+							download,
+							demo,
+						) {
+						actions.gif_favorite = Some(gif);
+					}
+					if thumbnail.is_none()
+						&& !playable && large.is_none()
+						&& !gallery_uses_thumbnail
+						&& !web_video && let Some(image) = &embed.thumbnail
+						&& let Some(gif) = image_preview(
+							ui,
+							message.id,
+							image,
+							embed.url.as_deref(),
+							egui::vec2(84.0, 84.0),
+							images,
+							download,
+							demo,
+						) {
+						actions.gif_favorite = Some(gif);
+					}
+					if !playable
+						&& !provider_active
+						&& poster.is_none()
+						&& let Some(target) = &provider
+						&& crate::design::button(
+							ui,
+							"video-provider-play",
+							crate::design::ButtonKind::Outline,
+						)
+						.clicked() && let Some(source) = provider_source(embed)
+					{
+						video.open_provider(message, target.clone(), source, state.generation);
+					}
+					if !playable
+						&& provider.is_none()
+						&& web_video && let Some(original) = provider_source(embed)
+					{
+						ui.small(crate::i18n::translate(
+							"embeds-show-video-preview-playback-opens-in-your-browser",
+						));
+						link(
+							ui,
+							&crate::i18n::translate("video-provider-open-original"),
+							Some(&original),
+							opening,
+							false,
+						);
+					}
+					// One footer line, as on Discord: circular icon, text, then " • " and the
+					// embed time in the chosen locale date + clock style.
+					let parsed_time = embed.timestamp.as_deref().and_then(|raw| {
+						time::OffsetDateTime::parse(
+							raw,
+							&time::format_description::well_known::Rfc3339,
+						)
+						.ok()
+					});
+					let when = parsed_time.map(crate::local_time::calendar).or_else(|| {
+						non_empty_trimmed(embed.timestamp.as_deref()).map(str::to_owned)
+					});
+					let footer_text = embed
+						.footer
+						.as_ref()
+						.and_then(|footer| non_empty_trimmed(Some(&footer.text)));
+					if footer_text.is_some() || when.is_some() {
+						ui.add_space(4.0);
+						ui.horizontal(|ui| {
+							ui.spacing_mut().item_spacing.x = 6.0;
+							if let Some(icon) = embed.footer.as_ref().and_then(|f| f.icon.as_ref())
+							{
+								images.show_embed_icon(ui, icon, 20.0, demo);
+							}
+							let line = match (footer_text, when.as_deref()) {
+								(Some(text), Some(when)) => format!("{text} • {when}"),
+								(Some(text), None) => text.to_owned(),
+								(None, Some(when)) => when.to_owned(),
+								(None, None) => String::new(),
+							};
+							let mut text = RichText::new(line).size(12.0).color(colors.muted);
+							if source_url.is_some() {
+								text = text.underline();
+							}
+							let response = ui.add(
+								egui::Label::new(text)
+									.wrap()
+									.selectable(source_url.is_none())
+									.sense(if source_url.is_some() {
+										egui::Sense::click()
+									} else {
+										egui::Sense::hover()
+									}),
+							);
+							if let Some(url) = &source_url {
+								crate::message_menu::register_hit(
+									&response,
+									crate::message_menu::Target::Link(url.clone()),
+								);
+								if response.has_focus() {
+									crate::design::focus_outline(ui, &response, 3);
+								}
+								response.widget_info(|| {
+									egui::WidgetInfo::labeled(
+										egui::Role::Link,
+										ui.is_enabled(),
+										url,
+									)
+								});
+								let hover = parsed_time.map_or_else(
+									|| url.clone(),
+									|utc| format!("{url}\n{}", crate::local_time::full(utc)),
+								);
+								if response
+									.on_hover_text(hover)
+									.on_hover_cursor(egui::CursorIcon::PointingHand)
+									.clicked()
+								{
+									*opening = Some(url.clone());
+								}
+							} else if let Some(utc) = parsed_time {
+								response.on_hover_text_with(|| crate::local_time::full(utc));
+							}
+						});
+					} else if let Some(url) = &source_url {
+						link(
+							ui,
+							&crate::i18n::translate("embeds-link-open-link"),
+							Some(url),
+							opening,
+							false,
+						);
+					}
+					if group.iter().any(|e| e.limited) {
+						ui.small(crate::i18n::translate("embeds-show-embed-display-limited"));
+					}
+					if !playable
+						&& provider.is_none()
+						&& !matches!(
+							embed.kind.as_str(),
+							"rich" | "article" | "link" | "image" | "video" | "gifv"
+						) {
+						ui.small(crate::i18n::translate(
+							"embeds-show-additional-embed-content-is-not-supported",
+						));
+					}
 				});
-			ui.painter().line_segment(
-				[
-					frame.response.rect.left_top() + egui::vec2(1.5, 5.0),
-					frame.response.rect.left_bottom() - egui::vec2(-1.5, 5.0),
-				],
-				egui::Stroke::new(3.0, color),
+			let accent = egui::Rect::from_min_max(
+				frame.response.rect.left_top(),
+				egui::pos2(
+					frame.response.rect.left() + 4.0,
+					frame.response.rect.bottom(),
+				),
 			);
+			ui.painter().rect_filled(
+				accent,
+				egui::CornerRadius {
+					nw: 5,
+					sw: 5,
+					ne: 0,
+					se: 0,
+				},
+				color,
+			);
+			if can_dismiss
+				&& dismiss_embed_button(ui, frame.response.rect, ui.scope_id().with("dismiss"))
+					.is_some_and(|r| r.clicked())
+			{
+				actions.suppress_embeds = true;
+			}
 			ui.add_space(6.0);
 		});
 		index += count;
 	}
-	favorite_action
+	actions
 }
-pub fn estimated_height(embeds: &[Embed]) -> f32 {
+
+fn estimated_media_height(media: &model::EmbedMedia, max_width: f32) -> f32 {
+	if media.width > 0 && media.height > 0 {
+		let (w, h) = (media.width as f32, media.height as f32);
+		let scale = (max_width / w)
+			.min(crate::avatars::media::MEDIA_MAX_HEIGHT / h)
+			.min(1.0);
+		(h * scale).max(24.0)
+	} else {
+		200.0
+	}
+}
+
+pub fn estimated_height(embeds: &[Embed], available_width: f32, text_size: f32) -> f32 {
+	let line_height = (text_size * 1.35).max(16.0);
+	let card_width = available_width.clamp(120.0, 480.0);
+	let inner_width = (card_width - 27.0).max(80.0);
+	let media_width = available_width.clamp(120.0, crate::avatars::media::MEDIA_MAX_WIDTH);
 	let mut height = 0.0;
 	let mut index = 0;
 	while index < embeds.len() {
 		let count = gallery_len(&embeds[index..]);
 		let e = &embeds[index];
 		let stage = native_video(e).map(|a| (a.media.width, a.media.height));
-		let web_video = web_video(e);
+		let yt = youtube_video(e).is_some();
+		let web_video = yt || web_video(e);
+		let gallery_uses_thumbnail = count > 1 && e.image.is_none() && large_thumbnail(e).is_some();
+		let large = large_thumbnail(e).filter(|_| count == 1);
 		let image_height = if let Some((width, height)) = stage {
-			crate::video::embed_stage_height(width, height, 456.0) + 6.0
+			crate::video::embed_stage_height(width, height, inner_width) + 10.0
 		} else if count > 1 {
-			gallery_rect(count, count - 1, 456.0).bottom()
-		} else if e.image.is_some()
-			|| (web_video && e.thumbnail.is_some())
-			|| large_thumbnail(e).is_some()
-		{
-			200.0
+			gallery_rect(count, count - 1, inner_width).bottom() + 4.0
+		} else if let Some(img) = e.image.as_ref().or(large) {
+			estimated_media_height(img, inner_width) + 4.0
+		} else if web_video && let Some(poster) = e.thumbnail.as_ref() {
+			estimated_media_height(poster, inner_width) + 4.0
 		} else {
 			0.0
 		};
-		height += if e.kind == "poll_result" {
-			72.0
-		} else if inline_image(e).is_some() {
-			let source = if e.kind == "image" && e.url.is_some() {
-				20.0
+		height +=
+			if e.kind == "poll_result" {
+				72.0
+			} else if let Some(inline) = inline_image(e) {
+				let source = if e.kind == "image" && e.url.is_some() {
+					line_height
+				} else {
+					0.0
+				};
+				let media_h = if count > 1 {
+					gallery_rect(count, count - 1, media_width).bottom() + 6.0
+				} else {
+					estimated_media_height(inline, media_width) + 6.0
+				};
+				media_h + source
 			} else {
-				0.0
+				let has_side_thumb = e.thumbnail.is_some()
+					&& stage.is_none()
+					&& !web_video && large.is_none()
+					&& !gallery_uses_thumbnail
+					&& inner_width >= 300.0;
+				let body_width = if has_side_thumb {
+					(inner_width - 96.0).max(80.0)
+				} else {
+					inner_width
+				};
+				let chars_per_line = (body_width / (text_size * 0.55).max(6.0)).max(12.0);
+				let mut lines = 0.0;
+				if e.provider
+					.as_ref()
+					.is_some_and(|provider| !provider.name.trim().is_empty())
+				{
+					lines += 0.9;
+				}
+				if e.author
+					.as_ref()
+					.is_some_and(|author| !author.name.trim().is_empty())
+				{
+					lines += 1.25;
+				}
+				if let Some(title) = non_empty_trimmed(e.title.as_deref()) {
+					lines += (title.chars().count() as f32 / chars_per_line)
+						.ceil()
+						.max(1.0);
+				}
+				if let Some(description) = non_empty_trimmed(e.description.as_deref()) {
+					lines += description
+						.lines()
+						.map(|line| {
+							(line.chars().count() as f32 / chars_per_line)
+								.ceil()
+								.max(1.0)
+						})
+						.sum::<f32>();
+				}
+				let mut field_height = 0.0;
+				let field_area_width = if has_side_thumb {
+					body_width
+				} else {
+					inner_width
+				};
+				let max_cols = if field_area_width >= 360.0 {
+					3
+				} else if field_area_width >= 240.0 {
+					2
+				} else {
+					1
+				};
+				let mut f_idx = 0;
+				while f_idx < e.fields.len() {
+					let cols = if e.fields[f_idx].inline {
+						e.fields[f_idx..]
+							.iter()
+							.take_while(|f| f.inline)
+							.take(max_cols)
+							.count()
+					} else {
+						1
+					};
+					let col_chars =
+						((field_area_width / cols as f32) / (text_size * 0.55).max(6.0)).max(8.0);
+					let row_lines = e.fields[f_idx..f_idx + cols]
+						.iter()
+						.map(|f| {
+							let name_lines =
+								(f.name.chars().count() as f32 / col_chars).ceil().max(1.0);
+							let val_lines: f32 = f
+								.value
+								.lines()
+								.map(|l| (l.chars().count() as f32 / col_chars).ceil().max(1.0))
+								.sum::<f32>()
+								.max(1.0);
+							name_lines + val_lines
+						})
+						.fold(0.0_f32, f32::max);
+					field_height += row_lines * line_height + 4.0;
+					f_idx += cols;
+				}
+				let mut footer_lines = 0.0;
+				if e.footer
+					.as_ref()
+					.is_some_and(|footer| !footer.text.trim().is_empty())
+					|| e.timestamp.is_some()
+					|| (!web_video
+						&& e.url.is_some() && non_empty_trimmed(e.title.as_deref()).is_none()
+						&& e.kind != "gifv")
+				{
+					footer_lines += 1.1;
+				}
+				if web_video && stage.is_none() && !yt && provider_source(e).is_some() {
+					footer_lines += 2.0;
+				}
+				let top_body =
+					lines * line_height + if has_side_thumb { field_height } else { 0.0 };
+				let top_height = if has_side_thumb {
+					top_body.max(88.0)
+				} else {
+					top_body + field_height
+				};
+				let bottom_thumb = if !has_side_thumb
+					&& e.thumbnail.is_some()
+					&& stage.is_none()
+					&& !web_video && large.is_none()
+					&& !gallery_uses_thumbnail
+				{
+					88.0
+				} else {
+					0.0
+				};
+				20.0 + top_height + image_height + bottom_thumb + footer_lines * line_height + 6.0
 			};
-			(if count > 1 { image_height + 6.0 } else { 206.0 }) + source
-		} else {
-			let mut lines = 0.0;
-			if e.provider
-				.as_ref()
-				.is_some_and(|provider| !provider.name.is_empty())
-			{
-				lines += 1.0;
-			}
-			if e.author.is_some() {
-				lines += 1.0;
-			}
-			if e.title.is_some() {
-				lines += 1.0;
-			}
-			if let Some(description) = e.description.as_deref().filter(|text| !text.is_empty()) {
-				lines += description
-					.lines()
-					.map(|line| (line.chars().count() as f32 / 48.0).ceil().max(1.0))
-					.sum::<f32>();
-			}
-			if e.footer
-				.as_ref()
-				.is_some_and(|footer| !footer.text.is_empty())
-				|| e.timestamp.is_some()
-				|| (!web_video
-					&& e.url.is_some()
-					&& e.title.as_deref().is_none_or(str::is_empty)
-					&& e.kind != "gifv")
-			{
-				lines += 1.0;
-			}
-			if web_video
-				&& stage.is_none()
-				&& youtube_video(e).is_none()
-				&& provider_source(e).is_some()
-			{
-				lines += 2.0;
-			}
-			if lines == 0.0 {
-				lines = 1.0;
-			}
-			let text = 24.0 + lines * 20.0 + 6.0;
-			let thumb = if e.thumbnail.is_some()
-				&& stage.is_none()
-				&& !web_video
-				&& large_thumbnail(e).is_none()
-			{
-				114.0
-			} else {
-				0.0
-			};
-			(text.max(thumb) + e.fields.len() as f32 * 44.0 + image_height).min(664.0)
-		};
 		index += count;
 	}
 	height
@@ -1655,6 +2167,7 @@ mod tests {
 							&mut FormatCache::default(),
 							&mut Avatars::default(),
 							&mut opening,
+							&mut None,
 							&mut download,
 							&mut crate::profiles::ProfileSession::default(),
 							&mut video,
@@ -1875,6 +2388,7 @@ mod tests {
 								&mut cache,
 								&mut images,
 								&mut opening,
+								&mut None,
 								&mut DownloadUi::default(),
 								&mut crate::profiles::ProfileSession::default(),
 								&mut crate::video::VideoUi::default(),
@@ -1968,6 +2482,7 @@ mod tests {
 									&mut cache,
 									&mut images,
 									&mut opening,
+									&mut None,
 									&mut download,
 									&mut profile,
 									&mut crate::video::VideoUi::default(),
@@ -1975,6 +2490,7 @@ mod tests {
 									crate::design::MessageCardSurface::Conversation,
 									hide_media_links,
 								)
+								.gif_favorite
 								.is_none()
 							);
 						},
@@ -1982,12 +2498,13 @@ mod tests {
 				};
 				frame(vec![]).drop_without_applying_deltas();
 				let output = frame(vec![]);
+				let expected_radius = egui::CornerRadius::same(if variant == 4 { 8 } else { 5 });
 				let pos = output
 					.shapes
 					.iter()
 					.filter_map(|shape| match &shape.shape {
 						egui::Shape::Rect(shape)
-							if shape.corner_radius == egui::CornerRadius::same(5)
+							if shape.corner_radius == expected_radius
 								&& shape.rect.width() > 40.0
 								&& shape.rect.height() > 30.0 =>
 						{
@@ -2001,7 +2518,7 @@ mod tests {
 					output.shapes.iter().any(|shape| matches!(&shape.shape,
 						egui::Shape::Text(text) if text.galley.job.text == crate::i18n::translate("embeds-link-open-link")
 					)),
-					variant != 1 && (!hide_media_links || matches!(variant, 0 | 4)),
+					variant != 1 && !hide_media_links,
 					"source action for media variant {variant}"
 				);
 				if variant == 5 {
@@ -2102,8 +2619,8 @@ mod tests {
 			let mut without_poster = embed.clone();
 			without_poster.thumbnail = None;
 			assert_eq!(
-				estimated_height(std::slice::from_ref(&embed)),
-				estimated_height(std::slice::from_ref(&without_poster)),
+				estimated_height(std::slice::from_ref(&embed), 480.0, 14.0),
+				estimated_height(std::slice::from_ref(&without_poster), 480.0, 14.0),
 				"a player poster must not reserve another thumbnail row"
 			);
 			let mut message = test_support::message(1, model::Id(2));
@@ -2126,6 +2643,7 @@ mod tests {
 							&message,
 							&mut FormatCache::default(),
 							&mut Avatars::default(),
+							&mut None,
 							&mut None,
 							&mut DownloadUi::default(),
 							&mut crate::profiles::ProfileSession::default(),
@@ -2178,7 +2696,7 @@ mod tests {
 		let mut embeds = gallery_embeds(3);
 		embeds[0].title = Some("Gallery title".into());
 		assert_eq!(gallery_len(&embeds), 3);
-		assert!(estimated_height(&embeds) < 3.0 * 300.0);
+		assert!(estimated_height(&embeds, 480.0, 14.0) < 3.0 * 300.0);
 		embeds[1].title = embeds[0].title.clone();
 		assert_eq!(gallery_len(&embeds), 3);
 		for variant in 0..7 {
@@ -2221,6 +2739,10 @@ mod tests {
 					let ctx = egui::Context::default();
 					ctx.set_theme(theme);
 					let embeds = gallery_embeds(count);
+					let expected_items: Vec<_> = embeds
+						.iter()
+						.map(|e| e.image.as_ref().unwrap().clone())
+						.collect();
 					let mut images = Avatars::default();
 					let mut download = DownloadUi::default();
 					let mut origin = egui::Pos2::ZERO;
@@ -2269,10 +2791,7 @@ mod tests {
 							pressed: false,
 							modifiers: Default::default(),
 						}]);
-						assert_eq!(
-							opened,
-							Some((model::Id(42), embeds[i].image.as_ref().unwrap().clone()))
-						);
+						assert_eq!(opened, Some((model::Id(42), expected_items.clone(), i)));
 					}
 					assert_eq!(images.take_requests().len(), count);
 				}
@@ -2415,6 +2934,7 @@ mod tests {
 					&mut cache,
 					&mut images,
 					&mut opening,
+					&mut None,
 					&mut download,
 					&mut profile,
 					&mut crate::video::VideoUi::default(),
@@ -2567,6 +3087,7 @@ mod tests {
 					&mut FormatCache::default(),
 					&mut Avatars::default(),
 					&mut None,
+					&mut None,
 					&mut DownloadUi::default(),
 					&mut crate::profiles::ProfileSession::default(),
 					&mut crate::video::VideoUi::default(),
@@ -2595,12 +3116,287 @@ mod tests {
 			.unwrap_or_else(|| panic!("{painted:?}"));
 		// Tests pin UTC; the clock style is whatever the process last set.
 		assert!(
-			footer == "X • 10/12/26, 17:37" || footer == "X • 10/12/26, 5:37 PM",
+			footer.contains("2026")
+				&& (footer.ends_with(", 17:37") || footer.ends_with(", 5:37 PM")),
 			"{footer}"
 		);
 		assert!(painted.iter().any(|text| text == "Synthetic (@synthetic)"));
 		assert!(!painted.iter().any(|text| text.contains("Open source")));
 		assert!(!painted.iter().any(|text| text.contains("2026-10-12T")));
+	}
+
+	#[test]
+	fn embed_mentions_inline_headings_and_channel_clicks_work() {
+		let mut state = test_support::chat_demo_state();
+		state
+			.permissions
+			.replace(test_support::permission_snapshot(&state))
+			.unwrap();
+		let channel = state.selected.unwrap();
+		let guild = state.channel(channel).unwrap().guild.unwrap();
+		let target_channel = state
+			.channels
+			.iter()
+			.find(|c| c.guild == Some(guild) && c.id != channel && c.kind == 0)
+			.unwrap()
+			.clone();
+		let target_role = model::permissions::Role {
+			icon: None,
+			unicode_emoji: None,
+			id: model::Id(777_001),
+			name: "ReleaseTeam".into(),
+			bits: 0,
+			color: 0xe67e22,
+			secondary_color: None,
+			tertiary_color: None,
+			position: 1,
+			hoist: false,
+		};
+		state
+			.permissions
+			.guilds
+			.get_mut(&guild)
+			.unwrap()
+			.roles
+			.get_or_insert_with(Vec::new)
+			.push(target_role.clone());
+		let mut message = test_support::message(50, channel);
+		message.embeds = vec![Embed {
+			kind: "rich".into(),
+			url: Some("https://example.org/formatted-title".into()),
+			title: Some("Release **v2** <t:1700000000:d>".into()),
+			description: Some(format!(
+				"See <#{}> and ping <@&{}>",
+				target_channel.id.0, target_role.id.0
+			)),
+			fields: vec![model::EmbedField {
+				name: "**Status** <t:1700000000:d>".into(),
+				value: format!("Jump to <#{}>", target_channel.id.0),
+				inline: false,
+			}],
+			..Default::default()
+		}];
+		let ctx = egui::Context::default();
+		let mut opening = None;
+		let mut channel_ref = None;
+		let mut cache = FormatCache::default();
+		let mut images = Avatars::default();
+		let mut download = DownloadUi::default();
+		let mut profile = crate::profiles::ProfileSession::default();
+		let mut video = crate::video::VideoUi::default();
+		let mut frame = |events| {
+			ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(640.0, 700.0),
+					)),
+					events,
+					..Default::default()
+				},
+				|ui| {
+					show(
+						ui,
+						&message,
+						&mut cache,
+						&mut images,
+						&mut opening,
+						&mut channel_ref,
+						&mut download,
+						&mut profile,
+						&mut video,
+						&state,
+						crate::design::MessageCardSurface::Conversation,
+						false,
+					);
+				},
+			)
+		};
+		frame(vec![]).drop_without_applying_deltas();
+		let output = frame(vec![]);
+		let mut texts = Vec::new();
+		for shape in &output.shapes {
+			crate::test_ui::visual_text(&shape.shape, &mut texts);
+		}
+		output.drop_without_applying_deltas();
+		let joined: String = texts.iter().map(|(t, _)| t.as_str()).collect();
+		assert!(
+			joined.contains("Release v2") && !joined.contains("**v2**"),
+			"inline markdown must format embed title: {joined}"
+		);
+		assert!(
+			!joined.contains("<t:1700000000:d>"),
+			"timestamps must format in embed titles and field names: {joined}"
+		);
+		assert!(
+			joined.contains(&target_channel.name),
+			"channel mention must resolve inside embed: {joined}"
+		);
+		assert!(
+			joined.contains(&format!("@{}", target_role.name)),
+			"role mention must resolve inside embed: {joined}"
+		);
+		let title_pos = texts
+			.iter()
+			.find(|(t, _)| t.contains("Release v2"))
+			.unwrap()
+			.1
+			.center();
+		for pressed in [true, false] {
+			frame(vec![
+				egui::Event::PointerMoved(title_pos),
+				egui::Event::PointerButton {
+					pos: title_pos,
+					button: egui::PointerButton::Primary,
+					pressed,
+					modifiers: egui::Modifiers::NONE,
+				},
+			])
+			.drop_without_applying_deltas();
+		}
+		let chan_pos = texts
+			.iter()
+			.find(|(t, _)| t.contains(&target_channel.name))
+			.unwrap()
+			.1
+			.center();
+		for pressed in [true, false] {
+			frame(vec![
+				egui::Event::PointerMoved(chan_pos),
+				egui::Event::PointerButton {
+					pos: chan_pos,
+					button: egui::PointerButton::Primary,
+					pressed,
+					modifiers: egui::Modifiers::NONE,
+				},
+			])
+			.drop_without_applying_deltas();
+		}
+		assert_eq!(
+			opening.as_deref(),
+			Some("https://example.org/formatted-title")
+		);
+		assert_eq!(channel_ref, Some(target_channel.id));
+	}
+
+	#[test]
+	fn spoilered_url_hides_embed_while_code_logical_or_and_suppressed_embeds_do_not() {
+		let mut message = test_support::message(60, model::Id(2));
+		message.content = "Check ||https://example.org/pic.png?width=100||".into();
+		message.embeds = vec![Embed {
+			kind: "image".into(),
+			url: Some("https://example.org/pic.png/".into()),
+			image: Some(model::EmbedMedia {
+				url: Some("https://example.org/pic.png".into()),
+				width: 320,
+				height: 200,
+				..Default::default()
+			}),
+			..Default::default()
+		}];
+		assert!(has_media_spoilers(&message));
+		assert!(has_spoilers(&message));
+
+		message.content = "Normal text".into();
+		message.embeds = vec![Embed {
+			kind: "rich".into(),
+			description: Some(
+				"Use `if (a || b)` or:\n```rust\nlet ok = x || y;\n```\nand unpaired || bars"
+					.into(),
+			),
+			..Default::default()
+		}];
+		assert!(!has_media_spoilers(&message));
+		assert!(!has_spoilers(&message));
+
+		message.embeds[0].title = Some("||real secret||".into());
+		assert!(has_media_spoilers(&message));
+		message.embeds_suppressed = true;
+		assert!(!has_media_spoilers(&message));
+	}
+
+	#[test]
+	fn thumbnail_gallery_does_not_double_render_and_gifv_lightbox_uses_video_media() {
+		let mut message = test_support::message(70, model::Id(2));
+		let mut embeds = gallery_embeds(2);
+		for embed in &mut embeds {
+			embed.url = Some("https://vxtwitter.com/synthetic/status/99".into());
+			embed.thumbnail = embed.image.take();
+		}
+		embeds[0].description = Some("Multi-image social post".into());
+		message.embeds = embeds.clone();
+		let ctx = egui::Context::default();
+		let mut images = Avatars::default();
+		let mut download = DownloadUi::default();
+		ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					egui::vec2(640.0, 800.0),
+				)),
+				..Default::default()
+			},
+			|ui| {
+				show(
+					ui,
+					&message,
+					&mut FormatCache::default(),
+					&mut images,
+					&mut None,
+					&mut None,
+					&mut download,
+					&mut crate::profiles::ProfileSession::default(),
+					&mut crate::video::VideoUi::default(),
+					&client_core::State::default(),
+					crate::design::MessageCardSurface::Conversation,
+					false,
+				);
+			},
+		)
+		.drop_without_applying_deltas();
+		assert_eq!(
+			images.take_requests().len(),
+			2,
+			"thumbnail gallery must request each tile once without duplicating tile 1 as side/bottom thumbnail"
+		);
+
+		let video_media = model::EmbedMedia {
+			url: Some("https://media.tenor.com/abc/clip.mp4".into()),
+			proxy_url: Some("https://images-ext-1.discordapp.net/external/abc/https/media.tenor.com/abc/clip.mp4".into()),
+			width: 480,
+			height: 270,
+			..Default::default()
+		};
+		let gifv = Embed {
+			kind: "gifv".into(),
+			url: Some("https://tenor.com/view/synthetic-123".into()),
+			thumbnail: Some(model::EmbedMedia {
+				url: Some("https://media.tenor.com/abc/still.png".into()),
+				width: 480,
+				height: 270,
+				..Default::default()
+			}),
+			video: Some(video_media.clone()),
+			..Default::default()
+		};
+		assert_eq!(gifv_active_media(&gifv, None), Some(video_media.clone()));
+		let att = crate::attachments::embed_attachment(model::Id(7), video_media);
+		assert_eq!(att.filename, "clip.mp4");
+		assert_eq!(att.size, 0);
+
+		let blank = Embed {
+			kind: "rich".into(),
+			title: Some("   ".into()),
+			description: Some("\n\t".into()),
+			..Default::default()
+		};
+		assert!(is_blank_embed(
+			&blank,
+			std::slice::from_ref(&blank),
+			false,
+			false,
+			None
+		));
 	}
 }
 
@@ -2713,13 +3509,14 @@ pub(crate) fn favorite_star(
 /// An embed author name: strong text that underlines on hover and opens its page if it has one.
 fn author_name(
 	ui: &mut egui::Ui,
-	author: &model::EmbedAuthor,
+	name: &str,
+	url: Option<&str>,
 	opening: &mut Option<String>,
 	color: egui::Color32,
 ) {
-	let url = author.url.as_deref().and_then(external_url);
+	let url = url.and_then(external_url);
 	let response = ui.add(
-		egui::Label::new(RichText::new(&author.name).size(14.0).strong().color(color))
+		egui::Label::new(RichText::new(name).size(14.0).strong().color(color))
 			.wrap()
 			.sense(if url.is_some() {
 				egui::Sense::click()
@@ -2728,9 +3525,14 @@ fn author_name(
 			}),
 	);
 	if let Some(url) = url {
-		response.widget_info(|| {
-			egui::WidgetInfo::labeled(egui::Role::Link, ui.is_enabled(), &author.name)
-		});
+		crate::message_menu::register_hit(
+			&response,
+			crate::message_menu::Target::Link(url.clone()),
+		);
+		if response.has_focus() {
+			crate::design::focus_outline(ui, &response, 3);
+		}
+		response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, ui.is_enabled(), name));
 		if response.hovered() {
 			ui.painter().hline(
 				response.rect.x_range(),
@@ -2740,6 +3542,7 @@ fn author_name(
 		}
 		if response
 			.on_hover_cursor(egui::CursorIcon::PointingHand)
+			.on_hover_text(&url)
 			.clicked()
 		{
 			*opening = Some(url);

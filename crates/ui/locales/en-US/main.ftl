@@ -862,6 +862,10 @@ embeds-show-remove-from-gif-favorites = Remove from GIF favorites
 embeds-show-save-to-gif-favorites = Save to GIF favorites
 # Context: show
 embeds-show-video-preview-playback-opens-in-your-browser = Video preview · playback opens in your browser
+# Context: show
+embeds-dismiss-remove-embeds = Remove embeds
+# Context: message_actions
+menu-remove-embeds = Remove Embeds
 # Context: text
 embeds-text-text-display-limited = Text display limited
 
@@ -2517,6 +2521,8 @@ search-result-card-jump-to-message-from = Jump to message from
 search-result-jump = Jump
 # Context: result_card
 search-result-card-spoiler-media-open-the-message-to-reveal-it = Spoiler media - open the message to reveal it.
+# Context: result_card
+search-result-forwarded = Forwarded
 
 ## crates/ui/src/select.rs
 # Context: on_end_pass

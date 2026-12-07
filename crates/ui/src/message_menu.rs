@@ -71,6 +71,12 @@ impl crate::MessagingUi {
 			self.message_speech_error = None;
 		}
 		self.timeline.menu.reminder_dialog(ctx, state);
+		if let Some(owner) = self.timeline.menu.suppress_embeds.take()
+			&& valid_owner(state, owner)
+			&& let Some(command) = state.prepare_suppress_embeds(owner.channel, owner.message)
+		{
+			commands.push(command);
+		}
 		if let Some(owner) = self.timeline.menu.report.take()
 			&& valid_owner(state, owner)
 			&& let Some(command) = state.open_report(model::reporting::Target::message(
@@ -347,6 +353,7 @@ pub(crate) struct Controls {
 	pub speech: Option<Owner>,
 	pub speaking: Option<Owner>,
 	pub report: Option<Owner>,
+	pub suppress_embeds: Option<Owner>,
 	pub reminder_text: String,
 	pub reminder_choice: Option<usize>,
 	reminder_revision: u64,
@@ -466,6 +473,7 @@ impl Controls {
 			self.reminder_choice = None;
 			self.speech = None;
 			self.report = None;
+			self.suppress_embeds = None;
 			self.save = None;
 			self.picker = None;
 			self.reaction = None;
@@ -715,10 +723,11 @@ pub(crate) fn mark_open(ctx: &egui::Context, owner: Owner, popup: egui::Id) {
 }
 
 pub(crate) fn valid_owner(state: &client_core::State, owner: Owner) -> bool {
-	owner.generation == state.generation
-		&& state.selected == Some(owner.channel)
+	if owner.generation != state.generation || state.timeline.is_deleted(owner.message) {
+		return false;
+	}
+	let in_timeline = state.selected == Some(owner.channel)
 		&& state.can_read_history(owner.channel)
-		&& !state.timeline.is_deleted(owner.message)
 		&& state
 			.timeline
 			.get(owner.message)
@@ -730,7 +739,19 @@ pub(crate) fn valid_owner(state: &client_core::State, owner: Owner) -> bool {
 					.iter()
 					.find(|m| m.id == owner.message)
 			})
-			.is_some_and(|message| message.channel == owner.channel)
+			.is_some_and(|message| message.channel == owner.channel);
+	if in_timeline {
+		return true;
+	}
+	state
+		.search
+		.as_ref()
+		.and_then(|view| view.page.as_ref())
+		.is_some_and(|page| {
+			page.hits
+				.iter()
+				.any(|hit| hit.id == owner.message && hit.channel == owner.channel)
+		})
 }
 
 pub(crate) fn frame(ctx: &egui::Context) -> egui::Frame {

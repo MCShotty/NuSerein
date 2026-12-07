@@ -340,7 +340,7 @@ pub(crate) fn short_date(date: time::Date) -> String {
 	}
 }
 
-/// Discord's calendar time: "Today at 2:05 PM", "Yesterday at 14:05", else "10/12/26, 5:37 PM".
+/// Discord's calendar time: "Today at 2:05 PM", "Yesterday at 14:05", else locale date + clock.
 pub fn calendar(utc: time::OffsetDateTime) -> String {
 	let at = local(utc);
 	let clock = clock(at);
@@ -350,14 +350,7 @@ pub fn calendar(utc: time::OffsetDateTime) -> String {
 	} else if today.previous_day() == Some(at.date()) {
 		crate::i18n::translate_args("search-result-yesterday-at", &[("time", &clock)])
 	} else {
-		// Discord writes older times as "10/12/26, 5:37 PM".
-		let date = at.date();
-		format!(
-			"{}/{}/{:02}, {clock}",
-			u8::from(date.month()),
-			date.day(),
-			date.year().rem_euclid(100)
-		)
+		format!("{}, {clock}", DateOrder::current().date(at.date()))
 	}
 }
 /// "… ago" for a past instant, measured against the current clock.
@@ -474,8 +467,10 @@ mod tests {
 			.replace_date(time::Date::from_calendar_date(2026, time::Month::April, 29).unwrap())
 			.replace_time(time::Time::from_hms(3, 42, 0).unwrap());
 		let label = super::calendar(older);
+		let expected_date = super::DateOrder::current().date(super::local(older).date());
 		assert!(
-			label == "4/29/26, 03:42" || label == "4/29/26, 3:42 AM",
+			label == format!("{expected_date}, 03:42")
+				|| label == format!("{expected_date}, 3:42 AM"),
 			"{label}"
 		);
 	}
@@ -688,7 +683,16 @@ mod tests {
 			);
 		}
 		let _clock = super::pin_now(at + time::Duration::days(2));
-		assert_eq!(super::calendar(at), format!("10/12/26, {clock}"));
+		assert_eq!(
+			super::calendar(at),
+			format!("{}, {clock}", super::DateOrder::current().date(at.date()))
+		);
+		assert_eq!(super::DateOrder::MonthDayYear.date(at.date()), "10/12/2026");
+		assert_eq!(super::DateOrder::DayMonthYear.date(at.date()), "12/10/2026");
+		assert_eq!(
+			super::DateOrder::YearMonthDayDashes.date(at.date()),
+			"2026-10-12"
+		);
 	}
 
 	#[test]
