@@ -17,21 +17,118 @@ pub struct EmbedDto {
 	author: Option<AuthorDto>,
 	provider: Option<AuthorDto>,
 	footer: Option<FooterDto>,
-	#[serde(deserialize_with = "model::deserialize_embed_fields")]
-	fields: Vec<EmbedField>,
+	fields: FieldsDto,
 	image: Option<MediaDto>,
 	thumbnail: Option<MediaDto>,
 	video: Option<MediaDto>,
+	#[serde(deserialize_with = "crate::lossy::null_default")]
+	flags: u32,
+}
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct FieldDto {
+	#[serde(deserialize_with = "crate::lossy::null_default")]
+	name: String,
+	#[serde(deserialize_with = "crate::lossy::null_default")]
+	value: String,
+	#[serde(deserialize_with = "crate::lossy::null_default")]
+	inline: bool,
+}
+#[derive(Default)]
+struct FieldsDto {
+	items: Vec<FieldDto>,
+	truncated: bool,
+}
+impl<'de> Deserialize<'de> for FieldsDto {
+	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		struct Visitor;
+		impl<'de> serde::de::Visitor<'de> for Visitor {
+			type Value = FieldsDto;
+			fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+				f.write_str("embed fields array or null")
+			}
+			fn visit_unit<E>(self) -> Result<Self::Value, E> {
+				Ok(FieldsDto::default())
+			}
+			fn visit_none<E>(self) -> Result<Self::Value, E> {
+				Ok(FieldsDto::default())
+			}
+			fn visit_seq<A: serde::de::SeqAccess<'de>>(
+				self,
+				mut seq: A,
+			) -> Result<Self::Value, A::Error> {
+				let mut items = Vec::new();
+				while items.len() < 25 {
+					match seq.next_element::<FieldDto>()? {
+						Some(field) => items.push(field),
+						None => {
+							items.shrink_to_fit();
+							return Ok(FieldsDto {
+								items,
+								truncated: false,
+							});
+						}
+					}
+				}
+				let mut truncated = false;
+				while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+					truncated = true;
+				}
+				items.shrink_to_fit();
+				Ok(FieldsDto { items, truncated })
+			}
+		}
+		deserializer.deserialize_any(Visitor)
+	}
+}
+fn lossy_dim<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<u32>, D::Error> {
+	struct Visitor;
+	impl<'de> serde::de::Visitor<'de> for Visitor {
+		type Value = Option<u32>;
+		fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+			f.write_str("optional non-negative media dimension")
+		}
+		fn visit_unit<E>(self) -> Result<Self::Value, E> {
+			Ok(None)
+		}
+		fn visit_none<E>(self) -> Result<Self::Value, E> {
+			Ok(None)
+		}
+		fn visit_some<D2: serde::Deserializer<'de>>(
+			self,
+			deserializer: D2,
+		) -> Result<Self::Value, D2::Error> {
+			deserializer.deserialize_any(self)
+		}
+		fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+			Ok(u32::try_from(value).ok())
+		}
+		fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+			Ok((value >= 0).then(|| u32::try_from(value).ok()).flatten())
+		}
+		fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E> {
+			Ok(
+				(value.is_finite() && value >= 0.0 && value <= f64::from(u32::MAX))
+					.then_some(value.round() as u32),
+			)
+		}
+	}
+	deserializer.deserialize_option(Visitor)
 }
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct MediaDto {
 	url: Option<String>,
 	proxy_url: Option<String>,
+	#[serde(deserialize_with = "lossy_dim")]
 	width: Option<u32>,
+	#[serde(deserialize_with = "lossy_dim")]
 	height: Option<u32>,
 	placeholder: Option<String>,
 	placeholder_version: Option<u32>,
+	content_type: Option<String>,
+	#[serde(deserialize_with = "crate::lossy::null_default")]
+	flags: u32,
 }
 #[derive(Deserialize, Default)]
 #[serde(default)]
@@ -60,20 +157,43 @@ fn text(value: String, chars: usize, limited: &mut bool) -> String {
 	value[..end].to_owned()
 }
 fn url(value: Option<String>, limited: &mut bool) -> Option<String> {
-	value.filter(|s| {
-		let valid = s.len() <= 2048 && !s.chars().any(char::is_control);
-		*limited |= !valid;
-		valid
-	})
+	value
+		.filter(|s| {
+			let valid = !s.is_empty() && s.len() <= 2048 && !s.chars().any(char::is_control);
+			*limited |= !s.is_empty() && !valid;
+			valid
+		})
+		.map(|mut s| {
+			s.shrink_to_fit();
+			s
+		})
+}
+fn content_type(value: Option<String>) -> Option<String> {
+	value
+		.filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
+		.map(|mut s| {
+			s.shrink_to_fit();
+			s
+		})
 }
 fn media(value: Option<MediaDto>, limited: &mut bool) -> Option<EmbedMedia> {
-	value.map(|m| EmbedMedia {
-		url: url(m.url, limited),
-		proxy_url: url(m.proxy_url, limited),
+	let m = value?;
+	let source_url = url(m.url, limited);
+	let proxy_url = url(m.proxy_url, limited);
+	if source_url.is_none() && proxy_url.is_none() && m.placeholder.is_none() {
+		return None;
+	}
+	let mut item = EmbedMedia {
+		url: source_url,
+		proxy_url,
 		width: m.width.unwrap_or_default(),
 		height: m.height.unwrap_or_default(),
 		placeholder: crate::attachments::placeholder(m.placeholder, m.placeholder_version),
-	})
+		content_type: content_type(m.content_type),
+		flags: m.flags,
+	};
+	item.shrink();
+	Some(item)
 }
 fn icon(original: Option<String>, proxy: Option<String>, limited: &mut bool) -> Option<EmbedMedia> {
 	if original.is_none() && proxy.is_none() {
@@ -83,8 +203,8 @@ fn icon(original: Option<String>, proxy: Option<String>, limited: &mut bool) -> 
 		Some(MediaDto {
 			url: original,
 			proxy_url: proxy,
-			width: Some(32),
-			height: Some(32),
+			width: None,
+			height: None,
 			..Default::default()
 		}),
 		limited,
@@ -99,12 +219,12 @@ fn author(a: AuthorDto, limited: &mut bool) -> EmbedAuthor {
 }
 impl EmbedDto {
 	fn into_model(self) -> Embed {
-		let mut limited = self.limited;
-		let mut fields = self.fields;
+		let mut limited = self.limited || self.fields.truncated;
+		let mut fields = self.fields.items;
 		limited |= fields.len() > 25;
 		fields.truncate(25);
 		let mut embed = Embed {
-			kind: text(self.kind.unwrap_or_else(|| "rich".into()), 32, &mut limited),
+			kind: text(self.kind.unwrap_or_else(|| "rich".into()), 48, &mut limited),
 			title: self.title.map(|s| text(s, 256, &mut limited)),
 			description: self.description.map(|s| text(s, 4096, &mut limited)),
 			url: url(self.url, &mut limited),
@@ -130,8 +250,10 @@ impl EmbedDto {
 			image: media(self.image, &mut limited),
 			thumbnail: media(self.thumbnail, &mut limited),
 			video: media(self.video, &mut limited),
+			flags: self.flags,
 			limited,
 		};
+		embed.shrink();
 		while embed.bytes() > model::MAX_EMBED_BYTES && !embed.fields.is_empty() {
 			embed.fields.pop();
 			embed.fields.shrink_to_fit();
@@ -159,11 +281,13 @@ pub fn bounded(values: Vec<EmbedDto>) -> Vec<Embed> {
 			last.limited = true;
 		} else {
 			result.push(Embed {
+				kind: "rich".into(),
 				limited: true,
 				..Default::default()
 			});
 		}
 	}
+	result.shrink_to_fit();
 	result
 }
 #[cfg(test)]
@@ -235,14 +359,16 @@ mod tests {
 			.map(|_| EmbedDto {
 				title: Some("世".repeat(2000)),
 				description: Some("文".repeat(10000)),
-				fields: vec![
-					EmbedField {
-						name: "n".repeat(2000),
-						value: "v".repeat(10000),
-						inline: true
-					};
-					50
-				],
+				fields: FieldsDto {
+					items: (0..50)
+						.map(|_| FieldDto {
+							name: "n".repeat(2000),
+							value: "v".repeat(10000),
+							inline: true,
+						})
+						.collect(),
+					truncated: false,
+				},
 				..Default::default()
 			})
 			.collect();
@@ -253,6 +379,63 @@ mod tests {
 		let p: crate::PatchDto =
 			crate::decode(br#"{"id":"1","channel_id":"2","flags":4}"#).unwrap();
 		assert_eq!(p.into_model().embeds_suppressed, model::Patch::Value(true));
+	}
+
+	#[test]
+	fn null_overflow_fields_lossy_dims_long_kind_flags_and_empty_media_are_handled() {
+		let fields: Vec<_> = (0..30)
+			.map(|i| {
+				if i == 0 {
+					serde_json::json!({"name": null, "value": null, "inline": null})
+				} else {
+					serde_json::json!({"name": format!("f{i}"), "value": "v", "inline": true})
+				}
+			})
+			.collect();
+		let wire = serde_json::json!({
+			"id": "10",
+			"channel_id": "2",
+			"author": {"id": "3", "username": "Bot"},
+			"content": "",
+			"embeds": [
+				{
+					"type": "age_verification_system_notification",
+					"title": "Long type",
+					"flags": 1,
+					"fields": fields,
+					"image": {"url": "https://cdn.discordapp.com/attachments/1/2/a.webp", "width": -1, "height": 720.0, "content_type": "image/webp", "flags": 1},
+					"thumbnail": {"width": 100, "height": 100},
+					"author": {"name": "Writer", "icon_url": "https://cdn.discordapp.com/emojis/123.png"}
+				},
+				{
+					"type": "rich",
+					"title": "Null fields",
+					"fields": null
+				}
+			]
+		});
+		let msg = crate::decode::<crate::MessageDto>(&serde_json::to_vec(&wire).unwrap())
+			.unwrap()
+			.into_model();
+		assert_eq!(msg.embeds.len(), 2);
+		let e = &msg.embeds[0];
+		assert_eq!(e.kind, "age_verification_system_notification");
+		assert_eq!(e.flags, 1);
+		assert!(e.limited, ">25 fields must truncate with limited=true");
+		assert_eq!(e.fields.len(), 25);
+		assert_eq!(e.fields[0].name, "");
+		assert_eq!(e.fields[0].value, "");
+		assert!(!e.fields[0].inline);
+		let img = e.image.as_ref().unwrap();
+		assert_eq!((img.width, img.height), (0, 720));
+		assert_eq!(img.content_type.as_deref(), Some("image/webp"));
+		assert!(img.is_animated());
+		assert!(e.thumbnail.is_none(), "phantom URL-less media must be None");
+		let icon = e.author.as_ref().unwrap().icon.as_ref().unwrap();
+		assert_eq!((icon.width, icon.height), (0, 0));
+		assert!(model::valid_embeds(&msg.embeds));
+		assert_eq!(msg.embeds[1].title.as_deref(), Some("Null fields"));
+		assert!(msg.embeds[1].fields.is_empty());
 	}
 }
 

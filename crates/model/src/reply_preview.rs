@@ -18,6 +18,75 @@ impl ReplyPreview {
 		message.components = Vec::new();
 		message.interaction = None;
 		message.reactions = None;
+		if message.content.trim().is_empty()
+			&& message.attachments.is_empty()
+			&& !message.embeds.is_empty()
+			&& !message.embeds_suppressed
+		{
+			let embed_has_spoiler = message.embeds.iter().any(|embed| {
+				embed
+					.title
+					.as_deref()
+					.is_some_and(|text| text.contains("||"))
+					|| embed
+						.description
+						.as_deref()
+						.is_some_and(|text| text.contains("||"))
+					|| embed
+						.author
+						.as_ref()
+						.is_some_and(|author| author.name.contains("||"))
+					|| embed
+						.provider
+						.as_ref()
+						.is_some_and(|provider| provider.name.contains("||"))
+					|| embed
+						.footer
+						.as_ref()
+						.is_some_and(|footer| footer.text.contains("||"))
+					|| embed
+						.fields
+						.iter()
+						.any(|field| field.name.contains("||") || field.value.contains("||"))
+			});
+			let summary = if embed_has_spoiler {
+				"||Spoiler||".to_owned()
+			} else {
+				message
+					.embeds
+					.iter()
+					.find_map(|embed| {
+						embed
+							.title
+							.as_deref()
+							.map(str::trim)
+							.filter(|text| !text.is_empty())
+							.or_else(|| {
+								embed
+									.author
+									.as_ref()
+									.map(|author| author.name.trim())
+									.filter(|text| !text.is_empty())
+							})
+							.or_else(|| {
+								embed
+									.description
+									.as_deref()
+									.and_then(|desc| {
+										desc.lines().find(|line| !line.trim().is_empty())
+									})
+									.map(str::trim)
+							})
+					})
+					.map(|line| {
+						let mut out: String = line.chars().take(120).collect();
+						truncate(&mut out, 256);
+						out
+					})
+					.unwrap_or_else(|| "Embed".to_owned())
+			};
+			message.content = summary;
+		}
 		message.embeds = Vec::new();
 		message.author.cosmetics = None;
 		message.author.primary_guild = None;

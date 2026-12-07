@@ -27,7 +27,9 @@ impl State {
 				| Event::MemberPresence { .. }
 				| Event::DirectPresence(_) => false,
 				Event::Message(message) => self.selected == Some(message.channel),
-				Event::Patch(patch) => self.selected == Some(patch.channel),
+				Event::Patch(patch) => {
+					self.selected == Some(patch.channel) && !patch.is_embed_only()
+				}
 				Event::Delete { channel, .. } | Event::DeleteBulk { channel, .. } => {
 					self.selected == Some(*channel)
 				}
@@ -232,6 +234,23 @@ impl State {
 			self.observe_group_change(*channel, true);
 		}
 		self.filter_view_revisions(&envelope.event);
+		if let Event::Patch(patch) = &envelope.event
+			&& patch.is_embed_only()
+		{
+			for message in &mut self.inbox.messages {
+				if message.channel == patch.channel && message.id == patch.id {
+					session_cache::apply_patch(message, patch);
+				}
+			}
+			for saved in &mut self.inbox.saved {
+				if let Some(body) = &mut saved.body
+					&& body.channel == patch.channel
+					&& body.id == patch.id
+				{
+					session_cache::apply_patch(body, patch);
+				}
+			}
+		}
 		if matches!(
 			&envelope.event,
 			Event::Disconnected
@@ -252,7 +271,11 @@ impl State {
 					.map(|saved| (saved.channel, saved.message)),
 			)
 			.any(|(message_channel, message_id)| match &envelope.event {
-				Event::Patch(patch) => patch.channel == message_channel && patch.id == message_id,
+				Event::Patch(patch) => {
+					!patch.is_embed_only()
+						&& patch.channel == message_channel
+						&& patch.id == message_id
+				}
 				Event::Delete { channel, id } => *channel == message_channel && *id == message_id,
 				Event::DeleteBulk { channel, ids } => {
 					*channel == message_channel && ids.contains(&message_id)

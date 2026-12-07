@@ -421,6 +421,7 @@ impl Timeline {
 		}
 		if live {
 			self.remember(message.id)?;
+			self.provisional.remove(&message.id);
 		}
 		let mut message = message;
 		message.reply_deleted |= matches!(message.kind, 19 | 23)
@@ -466,6 +467,9 @@ impl Timeline {
 						|| previous.embeds != message.embeds
 						|| previous.attachments != message.attachments
 						|| previous.embeds_suppressed != message.embeds_suppressed
+						|| previous.flags != message.flags
+						|| previous.components != message.components
+						|| previous.application_id != message.application_id
 						|| previous.author_roles != message.author_roles
 						|| previous.author_nick != message.author_nick,
 				);
@@ -652,6 +656,22 @@ impl Timeline {
 		{
 			return Err("Message patch exceeds capacity");
 		}
+		let provisional = self.loading && self.provisional.contains(&patch.id);
+		if provisional {
+			if self.patches.get(&patch.id).is_some_and(|previous| {
+				matches!((&previous.edited, &patch.edited), (Patch::Value(old), Patch::Value(new)) if new < old)
+			}) {
+				return Ok(());
+			}
+			let merged = self.merge_pending_patch(patch.clone())?;
+			if let Some(Some(message)) = self.messages.get_mut(&merged.id) {
+				let before = message.bytes();
+				apply_patch(message, &patch);
+				let after = message.bytes();
+				self.bytes = self.bytes - before + after;
+			}
+			return Ok(());
+		}
 		self.remember(patch.id)?;
 		if let Some(Some(mut message)) = self.messages.remove(&patch.id) {
 			self.bytes -= message.bytes();
@@ -664,61 +684,67 @@ impl Timeline {
 			self.insert(*message, true, false)?;
 		} else if self.loading {
 			if self.patches.get(&patch.id).is_some_and(|previous| {
-                matches!((&previous.edited, &patch.edited), (Patch::Value(old), Patch::Value(new)) if new < old)
-            }) {
-                return Ok(());
-            }
-			let bytes = self.patch_bytes;
-			let mut merged = self
-				.patches
-				.get(&patch.id)
-				.cloned()
-				.unwrap_or_else(|| patch.clone());
-			if !matches!(patch.poll, Patch::Absent) {
-				merged.poll = patch.poll;
+				matches!((&previous.edited, &patch.edited), (Patch::Value(old), Patch::Value(new)) if new < old)
+			}) {
+				return Ok(());
 			}
-			if !matches!(patch.flags, Patch::Absent) {
-				merged.flags = patch.flags;
-			}
-			if !matches!(patch.sticker_items, Patch::Absent) {
-				merged.sticker_items = patch.sticker_items;
-			}
-			if !matches!(patch.components, Patch::Absent) {
-				merged.components = patch.components;
-			}
-			if !matches!(patch.application_id, Patch::Absent) {
-				merged.application_id = patch.application_id;
-			}
-			if !matches!(patch.content, Patch::Absent) {
-				merged.content = patch.content;
-			}
-			if !matches!(patch.reactions, Patch::Absent) {
-				merged.reactions = patch.reactions;
-			}
-			if !matches!(patch.mentions, Patch::Absent) {
-				merged.mentions = patch.mentions;
-			}
-			if !matches!(patch.edited, Patch::Absent) {
-				merged.edited = patch.edited;
-			}
-			if !matches!(patch.embeds, Patch::Absent) {
-				merged.embeds = patch.embeds;
-			}
-			if !matches!(patch.attachments, Patch::Absent) {
-				merged.attachments = patch.attachments;
-			}
-			if !matches!(patch.embeds_suppressed, Patch::Absent) {
-				merged.embeds_suppressed = patch.embeds_suppressed;
-			}
-			merged.extra_content.merge(&patch.extra_content);
-			let replaced = self.patches.get(&patch.id).map_or(0, patch_bytes);
-			if bytes - replaced + patch_bytes(&merged) > 1024 * 1024 {
-				return Err("Pending patch byte budget exceeded; reload required");
-			}
-			self.patch_bytes = bytes - replaced + patch_bytes(&merged);
-			self.patches.insert(merged.id, merged);
+			let _ = self.merge_pending_patch(patch)?;
 		}
 		Ok(())
+	}
+	fn merge_pending_patch(&mut self, patch: MessagePatch) -> Result<MessagePatch, &'static str> {
+		let bytes = self.patch_bytes;
+		let mut merged = self
+			.patches
+			.get(&patch.id)
+			.cloned()
+			.unwrap_or_else(|| patch.clone());
+		if !matches!(patch.poll, Patch::Absent) {
+			merged.poll = patch.poll;
+		}
+		if !matches!(patch.flags, Patch::Absent) {
+			merged.flags = patch.flags;
+		}
+		if !matches!(patch.sticker_items, Patch::Absent) {
+			merged.sticker_items = patch.sticker_items;
+		}
+		if !matches!(patch.components, Patch::Absent) {
+			merged.components = patch.components;
+		}
+		if !matches!(patch.application_id, Patch::Absent) {
+			merged.application_id = patch.application_id;
+		}
+		if !matches!(patch.content, Patch::Absent) {
+			merged.content = patch.content;
+		}
+		if !matches!(patch.reactions, Patch::Absent) {
+			merged.reactions = patch.reactions;
+		}
+		if !matches!(patch.mentions, Patch::Absent) {
+			merged.mentions = patch.mentions;
+		}
+		if matches!(patch.edited, Patch::Value(_))
+			|| (matches!(patch.edited, Patch::Null) && !matches!(merged.edited, Patch::Value(_)))
+		{
+			merged.edited = patch.edited;
+		}
+		if !matches!(patch.embeds, Patch::Absent) {
+			merged.embeds = patch.embeds;
+		}
+		if !matches!(patch.attachments, Patch::Absent) {
+			merged.attachments = patch.attachments;
+		}
+		if !matches!(patch.embeds_suppressed, Patch::Absent) {
+			merged.embeds_suppressed = patch.embeds_suppressed;
+		}
+		merged.extra_content.merge(&patch.extra_content);
+		let replaced = self.patches.get(&patch.id).map_or(0, patch_bytes);
+		if bytes - replaced + patch_bytes(&merged) > 1024 * 1024 {
+			return Err("Pending patch byte budget exceeded; reload required");
+		}
+		self.patch_bytes = bytes - replaced + patch_bytes(&merged);
+		self.patches.insert(merged.id, merged.clone());
+		Ok(merged)
 	}
 	pub fn delete(&mut self, id: Id) -> Result<(), &'static str> {
 		if self.deleted.len() >= MAX_MUTATIONS && !self.deleted.contains(&id) {
@@ -861,6 +887,7 @@ pub fn apply_patch(message: &mut Message, patch: &MessagePatch) {
 		Patch::Null => message.reactions = Some(vec![]),
 		Patch::Value(r) => message.reactions = Some(r.clone()),
 	}
+	let was_wrapper_suppressed = message.flags & 4 != 0;
 	match patch.flags {
 		Patch::Value(flags) => {
 			message.flags = flags;
@@ -872,8 +899,16 @@ pub fn apply_patch(message: &mut Message, patch: &MessagePatch) {
 		}
 		Patch::Absent => {}
 	}
-	// Gateway updates describe the outer message, never edits to its frozen snapshot.
+	// Gateway updates describe the outer message, never edits to its frozen snapshot, except
+	// `SUPPRESS_EMBEDS` on the outer wrapper.
 	if message.forwarded {
+		match patch.embeds_suppressed {
+			Patch::Value(true) => message.embeds_suppressed = true,
+			Patch::Value(false) | Patch::Null if was_wrapper_suppressed => {
+				message.embeds_suppressed = false;
+			}
+			_ => {}
+		}
 		message.revision += 1;
 		return;
 	}
@@ -920,8 +955,11 @@ pub fn apply_patch(message: &mut Message, patch: &MessagePatch) {
 			message.edited_at = Some(*at);
 		}
 		Patch::Null => {
-			message.edited = false;
-			message.edited_at = None;
+			// Discord never un-edits a message; a partial unfurl/flag update can include
+			// `"edited_timestamp": null` without erasing an earlier edit.
+			if !message.edited {
+				message.edited_at = None;
+			}
 		}
 		Patch::Absent => {}
 	}
@@ -2316,5 +2354,54 @@ mod tests {
 		t.seed_cache(vec![message(1), message(2)]).unwrap();
 		t.finish_page(vec![message(2)], false).unwrap();
 		assert!(t.get(Id(1)).is_none());
+	}
+
+	#[test]
+	fn provisional_patch_survives_finish_page_and_forwarded_suppress_and_null_edited_work() {
+		let mut t = Timeline::default();
+		let mut cached = message(10);
+		cached.content = "stale cached".into();
+		cached.edited = true;
+		cached.edited_at = Some(500);
+		t.begin_page(false);
+		t.seed_cached_page(vec![cached], false).unwrap();
+		// Live embed unfurl arrives while the channel is still loading provisional rows.
+		let mut unfurl = empty_patch(10);
+		unfurl.embeds = Patch::Value(vec![model::Embed {
+			kind: "rich".into(),
+			title: Some("Unfurled".into()),
+			..Default::default()
+		}]);
+		unfurl.edited = Patch::Null;
+		t.patch(unfurl).unwrap();
+		// Immediately visible on provisional row, without erasing edited state.
+		assert_eq!(t.get(Id(10)).unwrap().embeds.len(), 1);
+		assert!(t.get(Id(10)).unwrap().edited);
+		// Authoritative REST page arrives with fresh content and no embeds yet; finish_page must
+		// replace stale content AND re-apply the live unfurl patch on top.
+		let mut fresh = message(10);
+		fresh.content = "fresh server content".into();
+		fresh.edited = true;
+		fresh.edited_at = Some(500);
+		t.finish_page(vec![fresh], false).unwrap();
+		let final_row = t.get(Id(10)).unwrap();
+		assert_eq!(final_row.content, "fresh server content");
+		assert_eq!(final_row.embeds.len(), 1);
+		assert_eq!(final_row.embeds[0].title.as_deref(), Some("Unfurled"));
+		assert!(final_row.edited);
+		// Forwarded message receives outer SUPPRESS_EMBEDS patch.
+		let mut forwarded = message(20);
+		forwarded.forwarded = true;
+		forwarded.embeds = vec![model::Embed {
+			kind: "rich".into(),
+			title: Some("Snapshot embed".into()),
+			..Default::default()
+		}];
+		t.insert(forwarded, true, false).unwrap();
+		let mut suppress = empty_patch(20);
+		suppress.flags = Patch::Value(4);
+		suppress.embeds_suppressed = Patch::Value(true);
+		t.patch(suppress).unwrap();
+		assert!(t.get(Id(20)).unwrap().embeds_suppressed);
 	}
 }

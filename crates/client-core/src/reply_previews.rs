@@ -411,7 +411,7 @@ impl State {
 		}
 		let key = match event {
 			Event::Delete { channel, id } => Some((*channel, *id)),
-			Event::Patch(patch) => Some((patch.channel, patch.id)),
+			Event::Patch(patch) if !patch.is_embed_only() => Some((patch.channel, patch.id)),
 			Event::Message(message) => Some((message.channel, message.id)),
 			Event::Edited {
 				channel,

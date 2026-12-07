@@ -50,6 +50,46 @@ pub enum Outcome {
 impl State {
 	/// Retire only the affected snippets, and fence changes racing a pending response.
 	pub(crate) fn search_message_changed(&mut self, event: &crate::Event) {
+		if let crate::Event::Patch(patch) = event
+			&& patch.is_embed_only()
+		{
+			if !self.search_covers_channel(patch.channel) {
+				return;
+			}
+			let Some(view) = self.search.as_mut() else {
+				return;
+			};
+			if let Some(page) = &mut view.page {
+				for hit in &mut page.hits {
+					if hit.channel != patch.channel || hit.id != patch.id {
+						continue;
+					}
+					if !hit.forwarded {
+						match &patch.embeds {
+							model::Patch::Value(embeds) if model::valid_embeds(embeds) => {
+								hit.embeds = embeds.clone();
+							}
+							model::Patch::Null => hit.embeds.clear(),
+							_ => {}
+						}
+					}
+					match patch.embeds_suppressed {
+						model::Patch::Value(suppressed) => {
+							if hit.forwarded {
+								hit.embeds_suppressed |= suppressed;
+							} else {
+								hit.embeds_suppressed = suppressed;
+							}
+						}
+						model::Patch::Null if !hit.forwarded => {
+							hit.embeds_suppressed = false;
+						}
+						_ => {}
+					}
+				}
+			}
+			return;
+		}
 		let (channel, ids): (Id, &[Id]) = match event {
 			crate::Event::Patch(patch) => (patch.channel, std::slice::from_ref(&patch.id)),
 			crate::Event::Delete { channel, id } => (*channel, std::slice::from_ref(id)),
@@ -472,6 +512,8 @@ mod tests {
 				excerpt: "Synthetic old snippet".into(),
 				attachments: vec![],
 				embeds: vec![],
+				embeds_suppressed: false,
+				forwarded: false,
 			}],
 			total: 1,
 			partial: false,
@@ -977,5 +1019,86 @@ mod tests {
 			);
 			assert!(state.search.as_ref().unwrap().page.is_some());
 		}
+	}
+
+	#[test]
+	fn embed_only_patch_updates_search_in_place_and_preserves_inbox_previews_and_suppress_embeds() {
+		let mut state = state();
+		let mut msg = crate::tests::message(100);
+		msg.channel = Id(1);
+		msg.author.id = state.user.as_ref().unwrap().id;
+		msg.content = "https://example.com".into();
+		state.timeline.insert(msg.clone(), true, false).unwrap();
+		// Populate search hit + inbox mention + reply preview for message 100.
+		let request = start(&mut state, false, Id(1)).1;
+		state.apply_search(Id(1), request, Ok(Outcome::Page(page(Id(1)))));
+		state.inbox.messages.push(msg.clone());
+		let mut reply = crate::tests::message(101);
+		reply.channel = Id(1);
+		reply.reply_to = Some(Id(100));
+		reply.reply_preview = model::ReplyPreview::from_message(msg.clone()).map(Box::new);
+		state.ingest_reply_preview(&mut reply);
+		let preview_bytes = state.reply_previews.bytes();
+		assert!(preview_bytes > 0);
+		let unfurl = model::MessagePatch {
+			poll: model::Patch::Absent,
+			sticker_items: model::Patch::Absent,
+			flags: model::Patch::Value(0),
+			components: model::Patch::Absent,
+			application_id: model::Patch::Absent,
+			extra_content: Default::default(),
+			reactions: model::Patch::Absent,
+			id: Id(100),
+			channel: Id(1),
+			content: model::Patch::Absent,
+			mentions: model::Patch::Absent,
+			edited: model::Patch::Null,
+			embeds: model::Patch::Value(vec![model::Embed {
+				kind: "rich".into(),
+				title: Some("Example".into()),
+				..Default::default()
+			}]),
+			embeds_suppressed: model::Patch::Value(false),
+			attachments: model::Patch::Absent,
+		};
+		assert!(unfurl.is_embed_only());
+		apply(&mut state, Event::Patch(unfurl));
+		// Search hit updated in place instead of deleted.
+		let hit = &state.search.as_ref().unwrap().page.as_ref().unwrap().hits[0];
+		assert_eq!(hit.id, Id(100));
+		assert_eq!(hit.embeds.len(), 1);
+		assert_eq!(hit.embeds[0].title.as_deref(), Some("Example"));
+		// Inbox mention and cached reply preview both survived the unfurl.
+		assert_eq!(state.inbox.messages.len(), 1);
+		assert_eq!(state.inbox.messages[0].embeds.len(), 1);
+		assert_eq!(state.reply_previews.bytes(), preview_bytes);
+		// Author can suppress embeds, and prepare_suppress_embeds sets bit 4.
+		assert!(state.can_suppress_embeds(Id(1), Id(100)));
+		let cmd = state.prepare_suppress_embeds(Id(1), Id(100)).unwrap();
+		assert!(matches!(
+			cmd,
+			Command::SuppressEmbeds {
+				channel: Id(1),
+				message: Id(100),
+				flags: 4
+			}
+		));
+		// apply_edit_result propagates updated embeds and flags.
+		let edit_cmd = state
+			.prepare_edit(Id(1), Id(100), "edited text".into())
+			.unwrap();
+		let Command::Edit { request, .. } = edit_cmd else {
+			panic!()
+		};
+		let mut edited_msg = state.timeline.get(Id(100)).unwrap().clone();
+		edited_msg.content = "edited text".into();
+		edited_msg.embeds.clear();
+		edited_msg.flags = 4;
+		edited_msg.embeds_suppressed = true;
+		state.apply_edit_result(Id(1), Id(100), request, Ok(edited_msg));
+		let after_edit = state.timeline.get(Id(100)).unwrap();
+		assert!(after_edit.embeds.is_empty());
+		assert!(after_edit.embeds_suppressed);
+		assert!(!state.can_suppress_embeds(Id(1), Id(100)));
 	}
 }

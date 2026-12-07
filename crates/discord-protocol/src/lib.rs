@@ -727,7 +727,7 @@ pub struct WireMessage<const HISTORY: bool> {
 	#[serde(default)]
 	pub attachments: AttachmentList<HISTORY>,
 	#[serde(default)]
-	pub embeds: EmbedList<HISTORY>,
+	pub embeds: EmbedList<true>,
 	#[serde(default)]
 	pub flags: u64,
 	#[serde(rename = "type", default)]
@@ -749,7 +749,7 @@ pub struct MessageMemberDto {
 	pub roles: Vec<Id>,
 }
 
-/// Deliberately one level: unknown fields, including nested replies and embeds, are ignored.
+/// Deliberately one level: nested replies are ignored; embeds are reduced to a URL-free summary.
 #[derive(Deserialize)]
 pub struct ReplyPreviewDto {
 	#[serde(default)]
@@ -763,7 +763,9 @@ pub struct ReplyPreviewDto {
 	#[serde(default)]
 	mentions: MentionList,
 	#[serde(default)]
-	attachments: AttachmentList,
+	attachments: AttachmentList<true>,
+	#[serde(default)]
+	embeds: EmbedList<true>,
 	#[serde(default)]
 	member: Option<MessageMemberDto>,
 	#[serde(default)]
@@ -878,8 +880,8 @@ impl ReplyPreviewDto {
 			interaction: None,
 			unsupported: false,
 			extra_content: Default::default(),
-			embeds: Vec::new(),
-			embeds_suppressed: true,
+			embeds: embeds::bounded(self.embeds.0),
+			embeds_suppressed: self.flags & 4 != 0,
 		};
 		model::ReplyPreview::from_message(message).map(Box::new)
 	}
@@ -921,7 +923,7 @@ pub struct Reference {
 	pub kind: u64,
 }
 #[derive(Default)]
-pub struct Snapshots<const HISTORY: bool = false>(Option<Snapshot<HISTORY>>);
+pub struct Snapshots<const HISTORY: bool = false>(pub(crate) Option<Snapshot<HISTORY>>);
 impl<'de, const HISTORY: bool> Deserialize<'de> for Snapshots<HISTORY> {
 	fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
 		struct Visitor<const HISTORY: bool>;
@@ -949,21 +951,23 @@ impl<'de, const HISTORY: bool> Deserialize<'de> for Snapshots<HISTORY> {
 	}
 }
 #[derive(Deserialize)]
-struct Snapshot<const HISTORY: bool> {
-	message: SnapshotBody<HISTORY>,
+pub(crate) struct Snapshot<const HISTORY: bool> {
+	pub(crate) message: SnapshotBody<HISTORY>,
 }
 #[derive(Deserialize)]
-struct SnapshotBody<const HISTORY: bool> {
-	#[serde(rename = "type")]
-	kind: u8,
+pub(crate) struct SnapshotBody<const HISTORY: bool> {
+	#[serde(rename = "type", default)]
+	pub(crate) kind: u8,
 	#[serde(default)]
-	content: String,
+	pub(crate) content: String,
 	#[serde(default)]
-	attachments: AttachmentList<HISTORY>,
+	pub(crate) mentions: MentionList,
 	#[serde(default)]
-	embeds: EmbedList<HISTORY>,
+	pub(crate) attachments: AttachmentList<HISTORY>,
 	#[serde(default)]
-	flags: u64,
+	pub(crate) embeds: EmbedList<true>,
+	#[serde(default)]
+	pub(crate) flags: u64,
 	#[serde(default)]
 	poll: Option<polls::PollDto>,
 	#[serde(default)]
@@ -978,13 +982,14 @@ impl<const HISTORY: bool> WireMessage<HISTORY> {
 		let snapshot = self.message_snapshots.0.take().filter(|snapshot| {
 			self.kind == 0
 				&& self.message_reference.as_ref().is_some_and(|r| r.kind == 1)
-				&& matches!(snapshot.message.kind, 0 | 19 | 20 | 23)
+				&& matches!(snapshot.message.kind, 0 | 19 | 20 | 21 | 23 | 46)
 				&& snapshot.message.content.len() <= 64 * 1024
 		});
 		let forwarded = snapshot.is_some();
 		let mut snapshot_flags = None;
 		if let Some(Snapshot { message }) = snapshot {
 			self.content = message.content;
+			self.mentions = message.mentions;
 			self.attachments = message.attachments;
 			self.embeds = message.embeds;
 			self.poll = message.poll;
@@ -1109,7 +1114,7 @@ impl<const HISTORY: bool> WireMessage<HISTORY> {
 			unsupported: !matches!(self.kind, 0 | 19 | 20 | 23) || unsupported_reference,
 			attachments: self.attachments.0,
 			embeds: embeds::bounded(self.embeds.0),
-			embeds_suppressed: snapshot_flags.unwrap_or(self.flags) & 4 != 0,
+			embeds_suppressed: (snapshot_flags.unwrap_or(0) | self.flags) & 4 != 0,
 		}
 	}
 }
@@ -1136,9 +1141,9 @@ pub struct PatchDto {
 	#[serde(default)]
 	pub edited_timestamp: Patch<Timestamp>,
 	#[serde(default)]
-	pub embeds: Patch<EmbedList>,
+	pub embeds: Patch<EmbedList<true>>,
 	#[serde(default)]
-	pub attachments: Patch<AttachmentList>,
+	pub attachments: Patch<AttachmentList<true>>,
 	#[serde(default)]
 	pub flags: Patch<u64>,
 }

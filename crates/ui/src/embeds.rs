@@ -149,13 +149,13 @@ pub fn standalone_media_links(message: &Message) -> bool {
 /// A media proxy or known public provider's video file for the native player.
 /// The desktop validates the URL again; HTML players must not reach a file decoder.
 enum PlaybackTarget {
-	Native(model::Attachment),
+	Native(Box<model::Attachment>),
 	YouTube(model::YouTubeVideo),
 	External,
 }
 fn playback_target(embed: &Embed) -> PlaybackTarget {
 	if let Some(clip) = native_media(embed) {
-		PlaybackTarget::Native(clip)
+		PlaybackTarget::Native(Box::new(clip))
 	} else if let Some(target) = youtube_video(embed) {
 		PlaybackTarget::YouTube(target)
 	} else {
@@ -164,7 +164,7 @@ fn playback_target(embed: &Embed) -> PlaybackTarget {
 }
 pub(crate) fn native_video(embed: &Embed) -> Option<model::Attachment> {
 	match playback_target(embed) {
-		PlaybackTarget::Native(clip) => Some(clip),
+		PlaybackTarget::Native(clip) => Some(*clip),
 		_ => None,
 	}
 }
@@ -224,6 +224,7 @@ fn native_media(embed: &Embed) -> Option<model::Attachment> {
 			width,
 			height,
 			placeholder: Vec::new(),
+			..Default::default()
 		},
 		spoiler: false,
 		duration_ms: None,

@@ -40,7 +40,7 @@ pub fn saved(bytes: &[u8]) -> Result<Vec<SavedMessage>, DecodeError> {
 		.collect::<Result<Vec<_>, _>>()?;
 	rows.shrink_to_fit();
 	if !valid_saved(&rows)
-		|| rows.capacity() * size_of::<SavedMessage>()
+		|| rows.capacity().saturating_sub(rows.len()) * size_of::<SavedMessage>()
 			+ rows.iter().map(SavedMessage::bytes).sum::<usize>()
 			> MAX_BYTES
 	{

@@ -276,10 +276,14 @@ mod tests {
 				let mut last = reply();
 				last["id"] = json!("13");
 				let bytes = serde_json::to_vec(&[reply(), middle.clone(), last]).unwrap();
-				assert_eq!(
-					crate::decode::<Vec<MessageDto>>(&bytes).is_ok(),
-					count == limit
-				);
+				// MessageDto also caps >10 embeds cleanly instead of crashing the gateway or read.
+				let decoded = crate::decode::<Vec<MessageDto>>(&bytes)
+					.unwrap()
+					.into_iter()
+					.map(MessageDto::into_model)
+					.collect::<Vec<_>>();
+				assert_eq!(decoded[1].embeds.len(), limit);
+				assert_eq!(decoded[1].embeds[limit - 1].limited, count > limit);
 				let rows = page(&bytes).unwrap();
 				assert_eq!(
 					rows.iter().map(|r| r.id.0).collect::<Vec<_>>(),

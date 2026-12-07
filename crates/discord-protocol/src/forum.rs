@@ -181,20 +181,51 @@ pub(crate) fn patched_tags(
 	tags(kind, value(available), value(applied), flags, defaults).map_or(Patch::Null, Patch::Value)
 }
 
+fn spoilered_in_content(content: &str, target: &str) -> bool {
+	if target.is_empty() || !content.contains("||") {
+		return false;
+	}
+	let mut rest = content;
+	while let Some(start) = rest.find("||") {
+		let after_open = &rest[start + 2..];
+		let Some(end) = after_open.find("||") else {
+			break;
+		};
+		let inner = &after_open[..end];
+		if inner.contains(target) {
+			return true;
+		}
+		rest = &after_open[end + 2..];
+	}
+	false
+}
+
 /// What a card shows of a starter: its first image (an attachment first, then an embed's
 /// artwork) and its reactions.
 fn preview(message: crate::MessageDto) -> Option<(Id, Starter)> {
 	let message = message.into_model();
+	let content = &message.content;
 	let image = message
 		.attachments
-		.into_iter()
+		.iter()
 		.find(|attachment| attachment.is_image() && !attachment.spoiler)
-		.map(|attachment| attachment.media)
+		.map(|attachment| attachment.media.clone())
 		.or_else(|| {
-			message
-				.embeds
-				.into_iter()
-				.find_map(|embed| embed.image.or(embed.thumbnail))
+			if message.embeds_suppressed {
+				return None;
+			}
+			message.embeds.iter().find_map(|embed| {
+				let media = embed.image.as_ref().or(embed.thumbnail.as_ref())?;
+				let spoilered = embed
+					.url
+					.as_deref()
+					.is_some_and(|u| spoilered_in_content(content, u))
+					|| media
+						.url
+						.as_deref()
+						.is_some_and(|u| spoilered_in_content(content, u));
+				(!spoilered).then(|| media.clone())
+			})
 		})
 		.filter(|media| media.valid() && (media.url.is_some() || media.proxy_url.is_some()));
 	let mut reactions = message.reactions.unwrap_or_default();
@@ -437,5 +468,46 @@ mod tests {
 				.into_page(Id(2), Id(1))
 				.is_err()
 		);
+	}
+
+	#[test]
+	fn forum_preview_hides_suppressed_and_spoilered_embed_artwork() {
+		let suppressed: crate::MessageDto = crate::decode(
+			&serde_json::to_vec(&json!({
+				"id": "10",
+				"channel_id": "3",
+				"author": {"id": "2", "username": "Poster"},
+				"content": "https://example.com/pic.png",
+				"flags": 4,
+				"embeds": [{"image": {"url": "https://example.com/pic.png", "width": 100, "height": 100}}]
+			}))
+			.unwrap(),
+		)
+		.unwrap();
+		assert!(preview(suppressed).is_none());
+		let spoilered: crate::MessageDto = crate::decode(
+			&serde_json::to_vec(&json!({
+				"id": "11",
+				"channel_id": "3",
+				"author": {"id": "2", "username": "Poster"},
+				"content": "||https://example.com/secret.png||",
+				"embeds": [{"url": "https://example.com/secret.png", "image": {"url": "https://example.com/secret.png", "width": 100, "height": 100}}]
+			}))
+			.unwrap(),
+		)
+		.unwrap();
+		assert!(preview(spoilered).is_none());
+		let visible: crate::MessageDto = crate::decode(
+			&serde_json::to_vec(&json!({
+				"id": "12",
+				"channel_id": "3",
+				"author": {"id": "2", "username": "Poster"},
+				"content": "https://example.com/public.png",
+				"embeds": [{"url": "https://example.com/public.png", "image": {"url": "https://example.com/public.png", "width": 100, "height": 100}}]
+			}))
+			.unwrap(),
+		)
+		.unwrap();
+		assert!(preview(visible).unwrap().1.image.is_some());
 	}
 }

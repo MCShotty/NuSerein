@@ -120,6 +120,7 @@ impl AttachmentDto {
 				width: self.width.unwrap_or_default(),
 				height: self.height.unwrap_or_default(),
 				placeholder: placeholder(self.placeholder, self.placeholder_version),
+				..Default::default()
 			},
 			spoiler,
 		};

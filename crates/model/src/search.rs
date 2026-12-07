@@ -3,7 +3,7 @@ use crate::Id;
 pub const SEARCH_PAGE_SIZE: usize = 25;
 /// Maximum offset accepted by the unofficial normal-client search route.
 pub const MAX_SEARCH_OFFSET: u32 = 9_975;
-pub const MAX_SEARCH_BYTES: usize = 256 * 1024;
+pub const MAX_SEARCH_BYTES: usize = 1024 * 1024;
 pub fn valid_search_query(query: &str) -> bool {
 	!query.trim().is_empty()
 		&& query.len() <= 1024
@@ -100,6 +100,8 @@ pub struct SearchHit {
 	/// Media shown under the excerpt, bounded like message attachments.
 	pub attachments: Vec<crate::Attachment>,
 	pub embeds: Vec<crate::Embed>,
+	pub embeds_suppressed: bool,
+	pub forwarded: bool,
 }
 pub struct SearchPage {
 	pub hits: Vec<SearchHit>,
@@ -118,11 +120,16 @@ impl SearchPage {
 					h.author.heap_bytes()
 						+ crate::mention_bytes(&h.mentions)
 						+ h.excerpt.capacity()
-						+ h.attachments.capacity() * size_of::<crate::Attachment>()
+						// Attachment::bytes and Embed::bytes already include size_of::<T>() for
+						// live elements; add only unused vector capacity here to avoid double counting.
+						+ h.attachments.capacity().saturating_sub(h.attachments.len())
+							* size_of::<crate::Attachment>()
 						+ h.attachments
 							.iter()
 							.map(crate::Attachment::bytes)
-							.sum::<usize>() + h.embeds.capacity() * size_of::<crate::Embed>()
+							.sum::<usize>()
+						+ h.embeds.capacity().saturating_sub(h.embeds.len())
+							* size_of::<crate::Embed>()
 						+ h.embeds.iter().map(crate::Embed::bytes).sum::<usize>()
 				})
 				.sum::<usize>()
@@ -159,8 +166,8 @@ impl SearchPage {
 					&& channel.is_none_or(|channel| h.channel == channel)
 					&& h.author.name.len() <= 512
 					&& crate::valid_mentions(&h.mentions)
-					&& h.attachments.len() <= crate::MAX_ATTACHMENTS
-					&& h.embeds.len() <= crate::MAX_EMBEDS
+					&& crate::valid_attachments(&h.attachments)
+					&& crate::valid_embeds(&h.embeds)
 					&& h.excerpt.len() <= 8192
 			}) && self
 			.hits

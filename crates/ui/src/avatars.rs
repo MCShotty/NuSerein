@@ -1871,6 +1871,8 @@ impl Avatars {
 					} else {
 						video.placeholder.clone()
 					},
+					content_type: video.content_type.clone(),
+					flags: video.flags,
 				})
 			});
 		// A favorite's saved Discord attachment link lacks the expiring signature and is
@@ -1898,6 +1900,7 @@ impl Avatars {
 					placeholder: poster
 						.map(|poster| poster.placeholder.clone())
 						.unwrap_or_default(),
+					..Default::default()
 				}
 			});
 		let media = video

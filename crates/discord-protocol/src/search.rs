@@ -5,7 +5,7 @@ use serde::{
 	de::{SeqAccess, Visitor},
 };
 
-pub const MAX_WIRE: usize = 512 * 1024;
+pub const MAX_WIRE: usize = 1024 * 1024;
 #[derive(Deserialize)]
 pub struct Reply {
 	#[serde(default)]
@@ -33,9 +33,17 @@ pub(crate) struct Hit {
 	#[serde(default)]
 	content: String,
 	#[serde(default)]
-	attachments: crate::attachments::AttachmentList,
+	attachments: crate::attachments::AttachmentList<true>,
 	#[serde(default)]
-	embeds: crate::embeds::EmbedList,
+	embeds: crate::embeds::EmbedList<true>,
+	#[serde(default)]
+	flags: u64,
+	#[serde(rename = "type", default)]
+	kind: u8,
+	#[serde(default)]
+	message_reference: Option<crate::Reference>,
+	#[serde(default)]
+	message_snapshots: crate::Snapshots<true>,
 	#[serde(default)]
 	hit: Option<bool>,
 }
@@ -102,25 +110,48 @@ impl Reply {
 }
 
 impl Hit {
-	pub(crate) fn into_hit(self) -> SearchHit {
-		let excerpt = if self.content.len() > 8192 {
+	pub(crate) fn into_hit(mut self) -> SearchHit {
+		let snapshot = self.message_snapshots.0.take().filter(|snapshot| {
+			self.kind == 0
+				&& self.message_reference.as_ref().is_some_and(|r| r.kind == 1)
+				&& matches!(snapshot.message.kind, 0 | 19 | 20 | 21 | 23 | 46)
+				&& snapshot.message.content.len() <= 64 * 1024
+		});
+		let forwarded = snapshot.is_some();
+		let mut snapshot_flags = None;
+		if let Some(crate::Snapshot { message }) = snapshot {
+			self.content = message.content;
+			self.mentions = message.mentions;
+			self.attachments = message.attachments;
+			self.embeds = message.embeds;
+			snapshot_flags = Some(message.flags);
+		}
+		let mut excerpt = if self.content.len() > 8192 {
 			"Message exceeds preview limit - open message to read".into()
 		} else {
 			self.content
 		};
+		excerpt.shrink_to_fit();
+		let mut mentions: Vec<_> = self
+			.mentions
+			.0
+			.into_iter()
+			.map(UserDto::into_model)
+			.collect();
+		mentions.shrink_to_fit();
+		let mut attachments = self.attachments.0;
+		attachments.shrink_to_fit();
+		let embeds = crate::embeds::bounded(self.embeds.0);
 		SearchHit {
 			id: self.id,
 			channel: self.channel_id,
 			author: self.author.into_model(),
-			mentions: self
-				.mentions
-				.0
-				.into_iter()
-				.map(UserDto::into_model)
-				.collect(),
+			mentions,
 			excerpt,
-			attachments: self.attachments.0,
-			embeds: crate::embeds::bounded(self.embeds.0),
+			attachments,
+			embeds,
+			embeds_suppressed: (snapshot_flags.unwrap_or(0) | self.flags) & 4 != 0,
+			forwarded,
 		}
 	}
 }
@@ -200,5 +231,78 @@ mod tests {
 			ids(reply().into_page(Some(Id(1)), None, false).unwrap()),
 			[9, 6, 5]
 		);
+	}
+
+	#[test]
+	fn search_hits_parse_suppressed_flags_forwarded_snapshots_and_large_embed_pages() {
+		let suppressed = json!({
+			"id": "10",
+			"channel_id": "1",
+			"author": {"id": "7", "username": "Synthetic"},
+			"content": "https://example.com",
+			"flags": 4,
+			"embeds": [{"title": "Suppressed"}]
+		});
+		let forwarded = json!({
+			"id": "11",
+			"channel_id": "1",
+			"author": {"id": "7", "username": "Synthetic"},
+			"type": 0,
+			"content": "",
+			"flags": 0,
+			"message_reference": {"type": 1, "channel_id": "9", "message_id": "1"},
+			"message_snapshots": [{
+				"message": {
+					"content": "Forwarded snapshot text",
+					"embeds": [{"title": "Forwarded card"}],
+					"flags": 4
+				}
+			}]
+		});
+		let page = crate::decode::<Reply>(
+			&serde_json::to_vec(&json!({
+				"total_results": 2,
+				"messages": [[suppressed], [forwarded]]
+			}))
+			.unwrap(),
+		)
+		.unwrap()
+		.into_page(Some(Id(1)), None, true)
+		.unwrap();
+		assert_eq!(page.hits.len(), 2);
+		assert!(page.hits[0].embeds_suppressed);
+		assert!(!page.hits[0].forwarded);
+		assert!(page.hits[1].forwarded);
+		assert!(page.hits[1].embeds_suppressed);
+		assert_eq!(page.hits[1].excerpt, "Forwarded snapshot text");
+		assert_eq!(page.hits[1].embeds.len(), 1);
+		assert_eq!(
+			page.hits[1].embeds[0].title.as_deref(),
+			Some("Forwarded card")
+		);
+		// 25 rich-embed hits must fit within MAX_SEARCH_BYTES without double-counting size_of.
+		let rich_hits: Vec<_> = (1..=25u64)
+			.map(|id| {
+				vec![json!({
+					"id": id.to_string(),
+					"channel_id": "1",
+					"author": {"id": "7", "username": "Bot"},
+					"content": "Pinned announcement",
+					"embeds": [{
+						"title": "Announcement",
+						"description": "a".repeat(3000),
+						"fields": [{"name": "Detail", "value": "b".repeat(500), "inline": true}]
+					}]
+				})]
+			})
+			.collect();
+		let rich_page = crate::decode::<Reply>(
+			&serde_json::to_vec(&json!({"total_results": 25, "messages": rich_hits})).unwrap(),
+		)
+		.unwrap()
+		.into_page(Some(Id(1)), None, false)
+		.unwrap();
+		assert_eq!(rich_page.hits.len(), 25);
+		assert!(rich_page.bytes() <= model::MAX_SEARCH_BYTES);
 	}
 }

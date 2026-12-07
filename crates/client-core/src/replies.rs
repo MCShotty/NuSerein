@@ -3317,6 +3317,8 @@ mod tests {
 						excerpt: "Synthetic".into(),
 						attachments: vec![],
 						embeds: vec![],
+						embeds_suppressed: false,
+						forwarded: false,
 					}],
 					total: 1,
 					partial: false,

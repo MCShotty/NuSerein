@@ -777,7 +777,7 @@ impl Desktop {
 							1.0
 						});
 						if let Err(error) = self.audio.start(
-							attachment,
+							*attachment,
 							self.runtime.handle(),
 							&ctx,
 							self.fixture_only || self.state.demo,

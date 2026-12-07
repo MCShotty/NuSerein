@@ -869,6 +869,8 @@ impl Desktop {
 							mentions: message.mentions,
 							attachments: message.attachments,
 							embeds: message.embeds,
+							embeds_suppressed: message.embeds_suppressed,
+							forwarded: message.forwarded,
 						}
 					})
 					.collect();
@@ -974,6 +976,8 @@ impl Desktop {
 									excerpt: message.content.clone(),
 									attachments: message.attachments,
 									embeds: message.embeds,
+									embeds_suppressed: message.embeds_suppressed,
+									forwarded: message.forwarded,
 								});
 							}
 						}
@@ -1204,6 +1208,27 @@ impl Desktop {
 					pinned,
 					result: Ok(()),
 				},
+				Command::SuppressEmbeds {
+					channel,
+					message,
+					flags,
+				} => Event::Patch(model::MessagePatch {
+					id: message,
+					channel,
+					flags: model::Patch::Value(flags | 4),
+					embeds: model::Patch::Absent,
+					embeds_suppressed: model::Patch::Value(true),
+					poll: model::Patch::Absent,
+					sticker_items: model::Patch::Absent,
+					components: model::Patch::Absent,
+					application_id: model::Patch::Absent,
+					extra_content: Default::default(),
+					reactions: model::Patch::Absent,
+					content: model::Patch::Absent,
+					mentions: model::Patch::Absent,
+					edited: model::Patch::Absent,
+					attachments: model::Patch::Absent,
+				}),
 			};
 			self.state.apply(Envelope {
 				generation: self.state.generation,

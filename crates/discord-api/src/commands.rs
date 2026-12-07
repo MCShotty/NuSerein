@@ -1148,6 +1148,45 @@ impl DiscordApi {
 					result,
 				}
 			}
+			Command::SuppressEmbeds {
+				channel,
+				message,
+				flags,
+			} => {
+				// Documented: `PATCH /channels/{c}/messages/{m}` with `flags` sets `SUPPRESS_EMBEDS` (1 << 2).
+				let body = serde_json::json!({ "flags": flags | 4 });
+				match self
+					.request(
+						Method::PATCH,
+						&format!("/channels/{channel}/messages/{message}"),
+						Some(body),
+					)
+					.await
+					.and_then(|bytes| {
+						decode::<MessageDto>(&bytes)
+							.map(MessageDto::into_model)
+							.map_err(|_| Failure::Ambiguous)
+					}) {
+					Ok(updated) => Event::Patch(model::MessagePatch {
+						id: updated.id,
+						channel: updated.channel,
+						flags: model::Patch::Value(updated.flags),
+						embeds: model::Patch::Value(updated.embeds),
+						embeds_suppressed: model::Patch::Value(updated.embeds_suppressed),
+						poll: model::Patch::Absent,
+						sticker_items: model::Patch::Absent,
+						components: model::Patch::Absent,
+						application_id: model::Patch::Absent,
+						extra_content: Default::default(),
+						reactions: model::Patch::Absent,
+						content: model::Patch::Absent,
+						mentions: model::Patch::Absent,
+						edited: model::Patch::Absent,
+						attachments: model::Patch::Absent,
+					}),
+					Err(failure) => Event::Failure(failure),
+				}
+			}
 		}
 	}
 }

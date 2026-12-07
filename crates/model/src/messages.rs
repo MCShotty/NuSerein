@@ -151,3 +151,23 @@ pub struct MessagePatch {
 	pub embeds_suppressed: Patch<bool>,
 	pub attachments: Patch<Vec<Attachment>>,
 }
+
+impl MessagePatch {
+	/// True when a partial `MESSAGE_UPDATE` changes only embed or flag state (such as a link
+	/// unfurl or `SUPPRESS_EMBEDS`), leaving message text, mentions, attachments, and structure
+	/// untouched.
+	pub fn is_embed_only(&self) -> bool {
+		matches!(self.content, Patch::Absent)
+			&& matches!(self.mentions, Patch::Absent)
+			&& matches!(self.attachments, Patch::Absent)
+			&& matches!(self.poll, Patch::Absent)
+			&& matches!(self.sticker_items, Patch::Absent)
+			&& matches!(self.components, Patch::Absent)
+			&& matches!(self.application_id, Patch::Absent)
+			&& matches!(self.reactions, Patch::Absent)
+			&& !matches!(self.edited, Patch::Value(_))
+			&& (!matches!(self.embeds, Patch::Absent)
+				|| !matches!(self.embeds_suppressed, Patch::Absent)
+				|| !matches!(self.flags, Patch::Absent))
+	}
+}
