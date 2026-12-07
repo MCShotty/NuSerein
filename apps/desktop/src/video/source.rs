@@ -14,9 +14,12 @@ use tokio::runtime::Handle;
 const MAX_BYTES: usize = 100 * 1024 * 1024;
 const CHUNK: usize = 256 * 1024;
 const CACHE_CHUNKS: usize = 8;
-const INVALID: &str = "Video download failed or changed; reload the conversation";
-const UNSUPPORTED: &str = "Video server does not support buffering; download to play externally";
-const WEB_PAGE: &str = "This embed links to a web page; open the original to watch it";
+const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+const INVALID: &str = "video-error-invalid";
+const UNSUPPORTED: &str = "video-error-unsupported";
+const EMBED_UNSUPPORTED: &str = "video-error-embed-unsupported";
+const WEB_PAGE: &str = "video-error-web-page";
+const LIMIT: &str = "video-error-limit";
 
 fn shared_video_client(allow_embed_redirect: bool) -> Result<reqwest::Client, &'static str> {
 	use std::sync::OnceLock;
@@ -25,7 +28,7 @@ fn shared_video_client(allow_embed_redirect: bool) -> Result<reqwest::Client, &'
 			.user_agent(concat!(
 				"Serein/",
 				env!("CARGO_PKG_VERSION"),
-				" (+https://github.com/ViceVerse-cz/Serein)"
+				" (+https://github.com/MCShotty/NuSerein)"
 			))
 			.no_gzip()
 			.no_brotli()
@@ -42,7 +45,7 @@ fn shared_video_client(allow_embed_redirect: bool) -> Result<reqwest::Client, &'
 			} else {
 				reqwest::redirect::Policy::none()
 			})
-			.timeout(Duration::from_secs(15))
+			.connect_timeout(Duration::from_secs(10))
 			.build()
 			.map_err(|_| INVALID)
 	}
@@ -74,8 +77,101 @@ fn web_page(headers: &reqwest::header::HeaderMap) -> bool {
 				|| value.eq_ignore_ascii_case("application/xhtml+xml")
 		})
 }
-pub(super) const STARTUP_TIMEOUT: &str = "Video took too long to start; retry or open the original";
-pub(super) const STALL_TIMEOUT: &str = "Video buffering stalled; retry or open the original";
+fn invalid_content_encoding(headers: &reqwest::header::HeaderMap) -> bool {
+	headers
+		.get(reqwest::header::CONTENT_ENCODING)
+		.is_some_and(|value| {
+			!value
+				.to_str()
+				.is_ok_and(|value| value.trim().eq_ignore_ascii_case("identity"))
+		})
+}
+fn status_error(status: reqwest::StatusCode, embed: bool) -> &'static str {
+	if status.is_redirection() {
+		WEB_PAGE
+	} else if matches!(
+		status,
+		reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::GONE
+	) || status.is_server_error()
+	{
+		INVALID
+	} else if embed {
+		EMBED_UNSUPPORTED
+	} else {
+		UNSUPPORTED
+	}
+}
+fn parse_probe_content_range(value: &str) -> Option<usize> {
+	let rest = value.trim().strip_prefix("bytes 0-")?;
+	let (end, total) = rest.split_once('/')?;
+	let end = end.parse::<usize>().ok()?;
+	let total = total.parse::<usize>().ok()?;
+	(total > 0 && end < total).then_some(total)
+}
+/// Bounded Reddit DASH companion audio URLs for `v.redd.it/<id>/DASH_*.mp4` video tracks
+/// (including Discord `/external/.../https/v.redd.it/<id>/DASH_*.mp4` proxied video URLs).
+pub(super) fn reddit_audio_candidates(video_url: &url::Url) -> Vec<url::Url> {
+	let extract_id = || -> Option<&str> {
+		let host = video_url.host_str()?;
+		if host == "v.redd.it" {
+			let mut parts = video_url.path().strip_prefix('/')?.split('/');
+			let id = parts.next()?;
+			let file = parts.next()?;
+			if parts.next().is_some() {
+				return None;
+			}
+			let lower = file.to_ascii_lowercase();
+			if (lower.starts_with("dash_") || lower.starts_with("cmaf_")) && lower.ends_with(".mp4")
+			{
+				return Some(id);
+			}
+			return None;
+		}
+		if host == "media.discordapp.net"
+			|| host
+				.strip_prefix("images-ext-")
+				.and_then(|rest| rest.strip_suffix(".discordapp.net"))
+				.is_some_and(|d| {
+					(1..=2).contains(&d.len()) && d.bytes().all(|b| b.is_ascii_digit())
+				}) {
+			let rest = video_url.path().strip_prefix("/external/")?;
+			let marker = "/https/v.redd.it/";
+			let pos = rest.to_ascii_lowercase().find(marker)?;
+			let tail = &rest[pos + marker.len()..];
+			let mut parts = tail.split('/');
+			let id = parts.next()?;
+			let file = parts.next()?;
+			let lower = file.to_ascii_lowercase();
+			if (lower.starts_with("dash_") || lower.starts_with("cmaf_")) && lower.ends_with(".mp4")
+			{
+				return Some(id);
+			}
+		}
+		None
+	};
+	let Some(id) = extract_id() else {
+		return Vec::new();
+	};
+	if id.is_empty()
+		|| id.len() > 64
+		|| !id
+			.bytes()
+			.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+	{
+		return Vec::new();
+	}
+	[
+		"DASH_AUDIO_128.mp4",
+		"DASH_AUDIO_64.mp4",
+		"DASH_audio.mp4",
+		"audio",
+	]
+	.into_iter()
+	.filter_map(|name| url::Url::parse(&format!("https://v.redd.it/{id}/{name}")).ok())
+	.collect()
+}
+pub(super) const STARTUP_TIMEOUT: &str = "video-error-startup-timeout";
+pub(super) const STALL_TIMEOUT: &str = "video-error-stall-timeout";
 #[derive(Clone)]
 pub(super) struct Startup {
 	deadline: std::time::Instant,
@@ -152,26 +248,34 @@ pub(super) fn source_until(
 	runtime: Handle,
 	startup: Option<Startup>,
 ) -> Result<Box<dyn platform::video::ReadSeek>, &'static str> {
+	source_resolved(url, expected, cancelled, runtime, startup).map(|(reader, _)| reader)
+}
+pub(super) fn source_resolved(
+	url: Option<url::Url>,
+	expected: usize,
+	cancelled: Arc<AtomicBool>,
+	runtime: Handle,
+	startup: Option<Startup>,
+) -> Result<(Box<dyn platform::video::ReadSeek>, Option<url::Url>), &'static str> {
 	if let Some(startup) = &startup
 		&& startup.expired()
 	{
 		return Err(startup.timeout_error());
 	}
 	if expected > MAX_BYTES {
-		return Err("Video preview limit: 100 MiB");
+		return Err(LIMIT);
 	}
 	let mut cache = VecDeque::new();
-	let (input, len) = if let Some(url) = url {
+	let embed = expected == 0;
+	let (input, len, resolved_url) = if let Some(url) = url {
 		// The caller has validated the service URL; never let URL userinfo add credentials.
 		if !url.username().is_empty() || url.password().is_some() {
 			return Err(INVALID);
 		}
-		let page = (expected == 0)
-			.then(|| ui::social_video_page(url.as_str()))
-			.flatten();
+		let page = embed.then(|| ui::social_video_page(url.as_str())).flatten();
 		// Use reqwest's configured proxy for direct clips as well as provider lookups,
 		// reusing a shared TLS client per redirect policy instead of constructing one per clip.
-		let client = shared_video_client(expected == 0)?;
+		let client = shared_video_client(embed)?;
 		let url = if let Some(page) = page {
 			runtime.block_on(async {
 				tokio::select! { biased;
@@ -182,7 +286,8 @@ pub(super) fn source_until(
 		} else {
 			url
 		};
-		let len = if expected == 0 {
+		let resolved_url = Some(url.clone());
+		let len = if embed {
 			let (len, whole) = probe(&client, &url, &cancelled, &runtime, startup.as_ref())?;
 			if let Some(bytes) = whole {
 				cache.push_back((0, bytes));
@@ -192,7 +297,7 @@ pub(super) fn source_until(
 			expected
 		};
 		if len == 0 || len > MAX_BYTES {
-			return Err("Video preview limit: 100 MiB");
+			return Err(LIMIT);
 		}
 		(
 			Input::Http {
@@ -201,6 +306,7 @@ pub(super) fn source_until(
 				runtime,
 			},
 			len,
+			resolved_url,
 		)
 	} else {
 		#[cfg(not(feature = "demo"))]
@@ -211,17 +317,21 @@ pub(super) fn source_until(
 			if bytes.is_empty() || bytes.len() > MAX_BYTES {
 				return Err(INVALID);
 			}
-			(Input::Demo(bytes), bytes.len())
+			(Input::Demo(bytes), bytes.len(), None)
 		}
 	};
-	Ok(Box::new(Source {
-		input,
-		cancelled,
-		len,
-		position: 0,
-		cache,
-		startup,
-	}))
+	Ok((
+		Box::new(Source {
+			input,
+			cancelled,
+			len,
+			embed,
+			position: 0,
+			cache,
+			startup,
+		}),
+		resolved_url,
+	))
 }
 
 // Only an explicit player (with a startup deadline) can spend its entire range-cache budget
@@ -238,7 +348,13 @@ async fn read_whole(
 	mut response: reqwest::Response,
 	known: Option<usize>,
 	limit: usize,
+	embed: bool,
 ) -> Result<Vec<u8>, &'static str> {
+	let unsupported = if embed {
+		EMBED_UNSUPPORTED
+	} else {
+		UNSUPPORTED
+	};
 	if response
 		.headers()
 		.contains_key(reqwest::header::CONTENT_RANGE)
@@ -247,7 +363,7 @@ async fn read_whole(
 	}
 	let declared = response.content_length();
 	if declared.is_some_and(|n| n > limit as u64) || known.is_some_and(|n| n > limit) {
-		return Err(UNSUPPORTED);
+		return Err(unsupported);
 	}
 	if known.zip(declared).is_some_and(|(a, b)| a as u64 != b) {
 		return Err(INVALID);
@@ -255,12 +371,16 @@ async fn read_whole(
 	let expected = known.or(declared.map(|n| n as usize));
 	let cap = expected.unwrap_or(limit);
 	let mut bytes = Vec::with_capacity(cap);
-	while let Some(chunk) = response.chunk().await.map_err(|_| INVALID)? {
+	while let Some(chunk) = tokio::time::timeout(IDLE_TIMEOUT, response.chunk())
+		.await
+		.map_err(|_| INVALID)?
+		.map_err(|_| INVALID)?
+	{
 		if chunk.len() > cap - bytes.len() {
 			return Err(if expected.is_some() {
 				INVALID
 			} else {
-				UNSUPPORTED
+				unsupported
 			});
 		}
 		bytes.extend_from_slice(&chunk);
@@ -285,36 +405,35 @@ fn probe(
 	runtime.block_on(async {
 		let cancelled = interruption(cancelled, startup);
 		let transfer = async {
-			let response = client
-				.get(url.clone())
-				.header(reqwest::header::ACCEPT_ENCODING, "identity")
-				.header(reqwest::header::RANGE, "bytes=0-0")
-				.send()
-				.await
-				.map_err(|_| INVALID)?;
+			let response = tokio::time::timeout(
+				IDLE_TIMEOUT,
+				client
+					.get(url.clone())
+					.header(reqwest::header::ACCEPT_ENCODING, "identity")
+					.header(reqwest::header::RANGE, "bytes=0-0")
+					.send(),
+			)
+			.await
+			.map_err(|_| INVALID)?
+			.map_err(|_| INVALID)?;
 			if web_page(response.headers()) {
 				return Err(WEB_PAGE);
 			}
-			if response
-				.headers()
-				.get(reqwest::header::CONTENT_ENCODING)
-				.is_some_and(|value| value != "identity")
-			{
+			if invalid_content_encoding(response.headers()) {
 				return Err(INVALID);
 			}
 			if response.status() == reqwest::StatusCode::OK {
-				let bytes = read_whole(response, None, whole_limit(startup)).await?;
+				let bytes = read_whole(response, None, whole_limit(startup), true).await?;
 				return Ok((bytes.len(), Some(bytes)));
 			}
 			if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
-				return Err(UNSUPPORTED);
+				return Err(status_error(response.status(), true));
 			}
 			response
 				.headers()
 				.get(reqwest::header::CONTENT_RANGE)
 				.and_then(|value| value.to_str().ok())
-				.and_then(|value| value.strip_prefix("bytes 0-0/"))
-				.and_then(|total| total.parse::<usize>().ok())
+				.and_then(parse_probe_content_range)
 				.map(|len| (len, None))
 				.ok_or(INVALID)
 		};
@@ -338,6 +457,7 @@ struct Source {
 	input: Input,
 	cancelled: Arc<AtomicBool>,
 	len: usize,
+	embed: bool,
 	position: usize,
 	cache: VecDeque<(usize, Vec<u8>)>,
 	startup: Option<Startup>,
@@ -383,41 +503,51 @@ impl Source {
 		let start = self.position / CHUNK * CHUNK;
 		let count = CHUNK.min(self.len - start);
 		let end = start + count - 1;
+		let embed = self.embed;
 		let (start, bytes) = runtime.block_on(async {
 			let cancelled = interruption(&self.cancelled, self.startup.as_ref());
 			let transfer = async {
-				let mut response = client
-					.get(url.clone())
-					.header(reqwest::header::ACCEPT_ENCODING, "identity")
-					.header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
-					.send()
-					.await
-					.map_err(|_| invalid())?;
+				let mut response = tokio::time::timeout(
+					IDLE_TIMEOUT,
+					client
+						.get(url.clone())
+						.header(reqwest::header::ACCEPT_ENCODING, "identity")
+						.header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
+						.send(),
+				)
+				.await
+				.map_err(|_| invalid())?
+				.map_err(|_| invalid())?;
 				if web_page(response.headers()) {
 					return Err(io::Error::new(io::ErrorKind::Unsupported, WEB_PAGE));
 				}
-				if response
-					.headers()
-					.get(reqwest::header::CONTENT_ENCODING)
-					.is_some_and(|value| value != "identity")
-				{
+				if invalid_content_encoding(response.headers()) {
 					return Err(invalid());
 				}
 				if response.status() == reqwest::StatusCode::OK && self.cache.is_empty() {
-					let bytes =
-						read_whole(response, Some(self.len), whole_limit(self.startup.as_ref()))
-							.await
-							.map_err(|error| {
-								if error == INVALID {
-									invalid()
-								} else {
-									io::Error::new(io::ErrorKind::Unsupported, error)
-								}
-							})?;
+					let bytes = read_whole(
+						response,
+						Some(self.len),
+						whole_limit(self.startup.as_ref()),
+						embed,
+					)
+					.await
+					.map_err(|error| {
+						if error == INVALID {
+							invalid()
+						} else {
+							io::Error::new(io::ErrorKind::Unsupported, error)
+						}
+					})?;
 					return Ok((0, bytes));
 				}
 				if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
-					return Err(io::Error::new(io::ErrorKind::Unsupported, UNSUPPORTED));
+					let error = status_error(response.status(), embed);
+					return Err(if error == INVALID {
+						invalid()
+					} else {
+						io::Error::new(io::ErrorKind::Unsupported, error)
+					});
 				}
 				let range = format!("bytes {start}-{end}/{}", self.len);
 				if response
@@ -432,7 +562,11 @@ impl Source {
 					return Err(invalid());
 				}
 				let mut bytes = Vec::with_capacity(count);
-				while let Some(chunk) = response.chunk().await.map_err(|_| invalid())? {
+				while let Some(chunk) = tokio::time::timeout(IDLE_TIMEOUT, response.chunk())
+					.await
+					.map_err(|_| invalid())?
+					.map_err(|_| invalid())?
+				{
 					if chunk.len() > count - bytes.len() {
 						return Err(invalid());
 					}
@@ -1217,5 +1351,93 @@ mod tests {
 			destination.accept().unwrap_err().kind(),
 			io::ErrorKind::WouldBlock
 		);
+	}
+
+	#[test]
+	fn probe_differentiates_errors_accepts_wider_range_and_extracts_reddit_audio_candidates() {
+		assert_eq!(parse_probe_content_range("bytes 0-1023/4096"), Some(4096));
+		assert_eq!(parse_probe_content_range("bytes 0-0/8"), Some(8));
+		assert_eq!(parse_probe_content_range("bytes 0-8/8"), None);
+		assert_eq!(parse_probe_content_range("bytes 1-2/8"), None);
+
+		let direct =
+			url::Url::parse("https://v.redd.it/clip123/DASH_720.mp4?source=fallback").unwrap();
+		let candidates = reddit_audio_candidates(&direct);
+		assert_eq!(candidates.len(), 4);
+		assert_eq!(
+			candidates[0].as_str(),
+			"https://v.redd.it/clip123/DASH_AUDIO_128.mp4"
+		);
+		let proxied = url::Url::parse(
+			"https://images-ext-1.discordapp.net/external/hash/https/v.redd.it/clip123/DASH_720.mp4",
+		)
+		.unwrap();
+		assert_eq!(reddit_audio_candidates(&proxied), candidates);
+		assert!(
+			reddit_audio_candidates(&url::Url::parse("https://example.org/DASH_720.mp4").unwrap())
+				.is_empty()
+		);
+
+		let runtime = tokio::runtime::Builder::new_multi_thread()
+			.worker_threads(1)
+			.enable_all()
+			.build()
+			.unwrap();
+		for (response_line, headers, expected) in [
+			(
+				"302 Found",
+				"Location: http://127.0.0.1:1/blocked\r\nContent-Length: 0\r\n",
+				Err(WEB_PAGE),
+			),
+			("404 Not Found", "Content-Length: 0\r\n", Err(INVALID)),
+			(
+				"405 Method Not Allowed",
+				"Content-Length: 0\r\n",
+				Err(EMBED_UNSUPPORTED),
+			),
+			(
+				"206 Partial Content",
+				"Content-Encoding: Identity\r\nContent-Range: bytes 0-3/8\r\nContent-Length: 4\r\n",
+				Ok(8),
+			),
+		] {
+			let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+			let url = url::Url::parse(&format!(
+				"http://{}/clip.mp4",
+				listener.local_addr().unwrap()
+			))
+			.unwrap();
+			let server = std::thread::spawn(move || {
+				let (mut socket, _) = listener.accept().unwrap();
+				socket
+					.set_read_timeout(Some(Duration::from_secs(5)))
+					.unwrap();
+				let mut req = Vec::new();
+				while !req.ends_with(b"\r\n\r\n") {
+					let mut byte = [0];
+					socket.read_exact(&mut byte).unwrap();
+					req.push(byte[0]);
+				}
+				write!(
+					socket,
+					"HTTP/1.1 {response_line}\r\n{headers}Connection: close\r\n\r\n"
+				)
+				.unwrap();
+				if response_line.starts_with("206") {
+					let _ = socket.write_all(b"abcd");
+				}
+			});
+			let res = source(
+				Some(url),
+				0,
+				Arc::new(AtomicBool::new(false)),
+				runtime.handle().clone(),
+			);
+			server.join().unwrap();
+			match expected {
+				Ok(len) => assert_eq!(res.unwrap().seek(SeekFrom::End(0)).unwrap(), len),
+				Err(code) => assert_eq!(res.err(), Some(code), "{response_line}"),
+			}
+		}
 	}
 }

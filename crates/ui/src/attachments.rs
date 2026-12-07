@@ -651,7 +651,7 @@ pub(super) fn media_context_menu(
 		response,
 		attachment.is_video(),
 		attachment.media.url.as_deref(),
-		download,
+		Some(download),
 		opening,
 		demo,
 	) {
@@ -672,18 +672,25 @@ pub(crate) fn embed_context_menu(
 		response,
 		false,
 		media.url.as_deref().or(media.proxy_url.as_deref()),
-		download,
+		Some(download),
 		&mut None,
 		demo,
 	) {
 		download.embed_request = Some((media.clone(), copy));
 	}
 }
+pub(crate) fn embed_video_context_menu(
+	response: &egui::Response,
+	url: Option<&str>,
+	opening: &mut Option<String>,
+) {
+	let _ = media_menu(response, true, url, None, opening, false);
+}
 fn media_menu(
 	response: &egui::Response,
 	video: bool,
 	url: Option<&str>,
-	download: &DownloadUi,
+	download: Option<&DownloadUi>,
 	opening: &mut Option<String>,
 	demo: bool,
 ) -> Option<bool> {
@@ -708,41 +715,47 @@ fn media_menu(
 			menu::mark_open(ui.ctx(), owner, popup_id);
 		}
 		menu::content(ui, |ui| {
-			let idle = !demo && !download.busy();
-			for (copy, key, icon) in [
-				(
-					true,
-					if video {
-						"attachments-media-menu-copy-video"
-					} else {
-						"attachments-media-menu-copy-image"
-					},
-					Icon::Image,
-				),
-				(
-					false,
-					if video {
-						"attachments-media-menu-save-video-as"
-					} else {
-						"menu-save-image"
-					},
-					Icon::Download,
-				),
-			] {
-				if menu::row(ui, key, icon, idle, false)
-					.on_disabled_hover_text(crate::i18n::translate(if demo {
-						"attachments-media-menu-unavailable-for-synthetic-attachments"
-					} else {
-						"attachments-media-menu-a-media-transfer-is-already-active"
-					}))
-					.clicked()
-				{
-					action = Some(copy);
-					ui.close();
+			let mut has_items = false;
+			if let Some(download) = download {
+				let idle = !demo && !download.busy();
+				for (copy, key, icon) in [
+					(
+						true,
+						if video {
+							"attachments-media-menu-copy-video"
+						} else {
+							"attachments-media-menu-copy-image"
+						},
+						Icon::Image,
+					),
+					(
+						false,
+						if video {
+							"attachments-media-menu-save-video-as"
+						} else {
+							"menu-save-image"
+						},
+						Icon::Download,
+					),
+				] {
+					if menu::row(ui, key, icon, idle, false)
+						.on_disabled_hover_text(crate::i18n::translate(if demo {
+							"attachments-media-menu-unavailable-for-synthetic-attachments"
+						} else {
+							"attachments-media-menu-a-media-transfer-is-already-active"
+						}))
+						.clicked()
+					{
+						action = Some(copy);
+						ui.close();
+					}
 				}
+				has_items = true;
 			}
-			menu::separator(ui);
 			if let Some(url) = url.and_then(external_url) {
+				if has_items {
+					menu::separator(ui);
+				}
 				if menu::row(ui, "menu-copy-media-link", Icon::Link, true, false).clicked() {
 					ui.ctx().copy_text(url.clone());
 					ui.close();
@@ -754,9 +767,12 @@ fn media_menu(
 					});
 					ui.close();
 				}
+				has_items = true;
 			}
 			if let Some(owner) = owner {
-				menu::separator(ui);
+				if has_items {
+					menu::separator(ui);
+				}
 				if menu::row(
 					ui,
 					"timeline-message-actions-copy-message-id",

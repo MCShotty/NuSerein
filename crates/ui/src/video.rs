@@ -47,6 +47,7 @@ pub struct ProviderPlayback {
 	pub message: Id,
 	pub target: model::YouTubeVideo,
 	pub source: String,
+	pub dimensions: (u32, u32),
 	pub bounds: Option<egui::Rect>,
 	pub clip: Option<egui::Rect>,
 	pub expanded: bool,
@@ -69,6 +70,7 @@ pub struct VideoUi {
 	pub state: VideoState,
 	pub position: f64,
 	pub duration: f64,
+	pub has_audio: Option<bool>,
 	pub command: Option<VideoCommand>,
 	pub seen: bool,
 	visibility_paused: bool,
@@ -101,6 +103,8 @@ pub struct VideoUi {
 	controls_focused: bool,
 	/// Keep the viewport's previous mode so leaving playback restores the window.
 	fullscreen: Option<(egui::Context, bool, egui::Id)>,
+	/// True once the OS viewport reports fullscreen=true, so external exits clear fullscreen.
+	fullscreen_entered: bool,
 	/// Native window transition for the desktop to apply after this UI frame.
 	pub(super) fullscreen_request: Option<bool>,
 }
@@ -114,6 +118,7 @@ impl Default for VideoUi {
 			state: VideoState::Idle,
 			position: 0.0,
 			duration: 0.0,
+			has_audio: None,
 			command: None,
 			seen: false,
 			visibility_paused: false,
@@ -130,6 +135,7 @@ impl Default for VideoUi {
 			poster_queue: Vec::new(),
 			controls_focused: false,
 			fullscreen: None,
+			fullscreen_entered: false,
 			fullscreen_request: None,
 		}
 	}
@@ -147,15 +153,28 @@ impl VideoUi {
 		self.state = VideoState::Idle;
 		self.position = 0.0;
 		self.duration = 0.0;
+		self.has_audio = None;
 		self.seen = false;
 		self.visibility_paused = false;
 		self.command = Some(VideoCommand::Stop);
 	}
 	pub(super) fn exit_fullscreen(&mut self) {
+		self.fullscreen_entered = false;
 		if let Some((ctx, previous, focus)) = self.fullscreen.take() {
 			self.fullscreen_request = Some(previous);
 			ctx.memory_mut(|memory| memory.request_focus(focus));
 			ctx.request_repaint();
+		}
+	}
+	fn sync_fullscreen(&mut self, ctx: &egui::Context) {
+		if self.fullscreen.is_none() {
+			self.fullscreen_entered = false;
+			return;
+		}
+		match ctx.input(|i| i.viewport().fullscreen) {
+			Some(true) => self.fullscreen_entered = true,
+			Some(false) if self.fullscreen_entered => self.exit_fullscreen(),
+			_ => {}
 		}
 	}
 	pub fn take_fullscreen_request(&mut self) -> Option<bool> {
@@ -176,6 +195,7 @@ impl VideoUi {
 			message: message.id,
 			target,
 			source,
+			dimensions: (0, 0),
 			bounds: None,
 			clip: None,
 			expanded: false,
@@ -185,6 +205,14 @@ impl VideoUi {
 			standalone: false,
 		});
 		self.seen = true;
+	}
+	pub(crate) fn set_provider_dimensions(&mut self, dimensions: (u32, u32)) {
+		if dimensions.0 > 0
+			&& dimensions.1 > 0
+			&& let Some(player) = &mut self.provider
+		{
+			player.dimensions = dimensions;
+		}
 	}
 	pub(crate) fn provider_matches(&self, message: &Message, target: &model::YouTubeVideo) -> bool {
 		self.provider.as_ref().is_some_and(|p| {
@@ -200,8 +228,8 @@ impl VideoUi {
 		let Some(player) = &mut self.provider else {
 			return;
 		};
-		if player.expanded {
-			return;
+		if dimensions.0 > 0 && dimensions.1 > 0 {
+			player.dimensions = dimensions;
 		}
 		let (width, height) = dimensions;
 		let w = ui.available_width().clamp(1.0, MAX_WIDTH);
@@ -212,6 +240,14 @@ impl VideoUi {
 		};
 		let h = (w * ratio).min(MAX_HEIGHT);
 		let w = h / ratio;
+		if player.expanded {
+			// Reserve inline stage height behind the expanded modal so the timeline does not
+			// jump by 250+ pt and trigger offscreen hide/resume flicker on return.
+			let (rect, _) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::hover());
+			ui.painter()
+				.rect_filled(rect, 4, crate::design::palette(ui).canvas);
+			return;
+		}
 		let (rect, _) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::hover());
 		Self::provider_stage(ui, player, rect);
 		self.seen |= ui.is_rect_visible(rect);
@@ -229,12 +265,13 @@ impl VideoUi {
 				player.state = VideoState::Loading;
 				player.start_requested = true;
 			}
-			if crate::design::button(
-				ui,
-				"video-provider-expand",
-				crate::design::ButtonKind::Neutral,
-			)
-			.clicked()
+			if !player.standalone
+				&& crate::design::button(
+					ui,
+					"video-provider-expand",
+					crate::design::ButtonKind::Neutral,
+				)
+				.clicked()
 			{
 				player.expanded = true;
 			}
@@ -288,6 +325,7 @@ impl VideoUi {
 	}
 	/// An enlarged view is opened only by the explicit Expand action.
 	pub(crate) fn show_provider(&mut self, ctx: &egui::Context, opening: &mut Option<String>) {
+		self.sync_fullscreen(ctx);
 		let fullscreen = self.is_fullscreen();
 		let Some(player) = &mut self.provider else {
 			return;
@@ -341,8 +379,18 @@ impl VideoUi {
 					}
 				}
 			});
-			let height = (width * 9.0 / 16.0).min((screen.height() - 120.0).max(1.0));
-			let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+			let max_height = (screen.height() - if fullscreen { 72.0 } else { 120.0 }).max(1.0);
+			let ratio = if player.dimensions.0 > 0 && player.dimensions.1 > 0 {
+				player.dimensions.1 as f32 / player.dimensions.0 as f32
+			} else {
+				9.0 / 16.0
+			};
+			let height = (width * ratio).min(max_height);
+			let stage_width = (height / ratio).min(width).max(1.0);
+			let (outer, _) =
+				ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+			let rect =
+				egui::Rect::from_center_size(outer.center(), egui::vec2(stage_width, height));
 			Self::provider_stage(ui, player, rect);
 			if player.error.is_some()
 				&& crate::design::button(
@@ -377,6 +425,7 @@ impl VideoUi {
 			} else {
 				let previous = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
 				self.fullscreen = Some((ctx.clone(), previous, focus));
+				self.fullscreen_entered = false;
 				self.fullscreen_request = Some(true);
 			}
 		}
@@ -413,6 +462,10 @@ impl VideoUi {
 		opening: &mut Option<String>,
 		demo: bool,
 	) {
+		self.sync_fullscreen(ctx);
+		if !self.is_fullscreen() {
+			return;
+		}
 		// A modal sizing pass is invisible; it must not stop the active decoder.
 		self.seen = true;
 		let screen = ctx.content_rect();
@@ -431,7 +484,12 @@ impl VideoUi {
 				let response = self.show_player(
 					ui, message, attachment, true, original, false, download, opening, demo,
 				);
-				if !is_embedded(attachment) {
+				if is_embedded(attachment) {
+					let menu_url = original
+						.or(attachment.media.url.as_deref())
+						.or(attachment.media.proxy_url.as_deref());
+					crate::attachments::embed_video_context_menu(&response, menu_url, opening);
+				} else {
 					crate::attachments::media_context_menu(
 						&response, attachment, download, opening, demo,
 					);
@@ -540,6 +598,7 @@ impl VideoUi {
 				self.state = VideoState::Loading;
 				self.position = 0.0;
 				self.duration = 0.0;
+				self.has_audio = None;
 				let post = is_embedded(attachment)
 					.then(|| original.and_then(social_video_page))
 					.flatten();
@@ -668,9 +727,14 @@ impl VideoUi {
 		opening: &mut Option<String>,
 		demo: bool,
 	) -> egui::Response {
-		self.show_player(
+		let response = self.show_player(
 			ui, message, attachment, false, original, poster, download, opening, demo,
-		)
+		);
+		let menu_url = original
+			.or(attachment.media.url.as_deref())
+			.or(attachment.media.proxy_url.as_deref());
+		crate::attachments::embed_video_context_menu(&response, menu_url, opening);
+		response
 	}
 	#[allow(clippy::too_many_arguments)]
 	fn show_player(
@@ -763,16 +827,25 @@ impl VideoUi {
 		let show_controls = active
 			&& state != VideoState::Idle
 			&& (hovered || state != VideoState::Playing || self.controls_focused);
-		// The controls are painted over the stage. Keep playback interaction out of both
-		// overlay bands so a control click cannot also become a play/pause click.
-		let action_top = (stage.top() + 44.0).min(stage.bottom());
-		let action_bottom =
-			(stage.bottom() - if show_controls { BAR_HEIGHT } else { 0.0 }).max(action_top);
-		let action = ui.interact(
+		let top_button_count = usize::from(!is_embedded(attachment))
+			+ usize::from(original.and_then(crate::markdown::external_url).is_some());
+		let top_buttons_rect = (top_button_count > 0).then(|| {
+			let buttons_width =
+				top_button_count as f32 * 28.0 + top_button_count.saturating_sub(1) as f32 * 6.0;
 			egui::Rect::from_min_max(
-				egui::pos2(stage.left(), action_top),
-				egui::pos2(stage.right(), action_bottom),
-			),
+				egui::pos2(
+					(stage.right() - 8.0 - buttons_width).max(stage.left()),
+					stage.top(),
+				),
+				egui::pos2(stage.right(), (stage.top() + 44.0).min(stage.bottom())),
+			)
+		});
+		// Keep playback interaction out of the bottom control bar and the actual top-right
+		// overlay button rect without making the entire top strip unclickable.
+		let action_bottom =
+			(stage.bottom() - if show_controls { BAR_HEIGHT } else { 0.0 }).max(stage.top());
+		let action = ui.interact(
+			egui::Rect::from_min_max(stage.left_top(), egui::pos2(stage.right(), action_bottom)),
 			response.id.with("playback"),
 			egui::Sense::click(),
 		);
@@ -840,6 +913,7 @@ impl VideoUi {
 			}
 		}
 		if let VideoState::Failed(error) = state {
+			let message = crate::i18n::translate_if_key(error);
 			let text_rect = egui::Rect::from_min_max(
 				egui::pos2(stage.left() + 12.0, center.y + 38.0),
 				egui::pos2(stage.right() - 12.0, stage.bottom()),
@@ -851,13 +925,13 @@ impl VideoUi {
 				|ui| {
 					ui.add(
 						egui::Label::new(
-							egui::RichText::new(error)
+							egui::RichText::new(&message)
 								.size(12.0)
 								.color(egui::Color32::from_white_alpha(230)),
 						)
 						.wrap(),
 					)
-					.on_hover_text(error);
+					.on_hover_text(&message);
 				},
 			);
 		}
@@ -894,7 +968,15 @@ impl VideoUi {
 			painter.rect_filled(badge, 4, egui::Color32::from_black_alpha(150));
 			painter.galley(badge.min + egui::vec2(6.0, 3.0), galley, white);
 		}
-		if action.clicked() {
+		let pointer_on_top_buttons = top_buttons_rect.is_some_and(|rect| {
+			ui.input(|i| {
+				i.pointer.button_released(egui::PointerButton::Primary)
+					&& i.pointer
+						.interact_pos()
+						.is_some_and(|pos| rect.contains(pos))
+			})
+		});
+		if action.clicked() && !pointer_on_top_buttons {
 			self.toggle(message, attachment, state, original);
 		}
 		response = action | response;
@@ -1087,41 +1169,63 @@ impl VideoUi {
 									let previous =
 										ui.input(|i| i.viewport().fullscreen.unwrap_or(false));
 									self.fullscreen = Some((ui.ctx().clone(), previous, button_id));
+									self.fullscreen_entered = false;
 									self.fullscreen_request = Some(true);
 								}
 							}
+							let has_audio = self.has_audio != Some(false);
 							ui.spacing_mut().slider_width =
 								(ui.available_width() - 24.0).clamp(24.0, 56.0);
-							let mut volume_value = self.volume;
-							let volume = ui.add(
+							let mut volume_value = if has_audio { self.volume } else { 0.0 };
+							let volume = ui.add_enabled(
+								has_audio,
 								egui::Slider::new(&mut volume_value, 0.0..=1.0)
 									.show_value(false)
 									.trailing_fill(true),
 							);
+							let volume_label = crate::i18n::translate(if has_audio {
+								"video-show-player-video-volume"
+							} else {
+								"video-show-player-no-audio"
+							});
 							volume.widget_info(|| {
 								egui::WidgetInfo::slider(
-									ui.is_enabled(),
+									has_audio && ui.is_enabled(),
 									volume_value as f64,
-									crate::i18n::translate("video-show-player-video-volume"),
+									&volume_label,
 								)
 							});
 							controls_focused |= volume.has_focus();
 							response |= volume.clone();
-							if volume
-								.on_hover_text(crate::i18n::translate(
-									"video-show-player-video-volume",
-								))
-								.changed() && !context_click
-							{
+							let volume = volume
+								.on_hover_text(&volume_label)
+								.on_disabled_hover_text(&volume_label);
+							if has_audio && volume.changed() && !context_click {
 								self.volume = volume_value;
 								self.command = Some(VideoCommand::Volume(self.volume));
 							}
-							crate::icons::inline(
-								ui,
+							let (speaker_rect, speaker_resp) = ui
+								.allocate_exact_size(egui::Vec2::splat(16.0), egui::Sense::hover());
+							crate::icons::paint(
+								ui.painter(),
 								crate::icons::Icon::Speaker,
-								16.0,
-								egui::Color32::from_white_alpha(220),
+								speaker_rect,
+								if has_audio {
+									egui::Color32::from_white_alpha(220)
+								} else {
+									egui::Color32::from_white_alpha(120)
+								},
 							);
+							if !has_audio {
+								ui.painter().line_segment(
+									[
+										speaker_rect.left_top() + egui::vec2(2.0, 2.0),
+										speaker_rect.right_bottom() - egui::vec2(2.0, 2.0),
+									],
+									egui::Stroke::new(1.8, egui::Color32::from_white_alpha(220)),
+								);
+								speaker_resp.on_hover_text(&volume_label);
+							}
 						});
 					});
 				},
@@ -1245,7 +1349,23 @@ pub fn social_video_page(raw: &str) -> Option<url::Url> {
 			&& s.bytes()
 				.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 	};
-	let valid = match (url.host_str()?, path.as_slice()) {
+	let user = |s: &str| {
+		!s.is_empty()
+			&& s.len() <= 64
+			&& s.bytes()
+				.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+	};
+	let host = url.host_str()?;
+	let reddit_host = matches!(
+		host,
+		"reddit.com"
+			| "www.reddit.com"
+			| "old.reddit.com"
+			| "m.reddit.com"
+			| "sh.reddit.com"
+			| "new.reddit.com"
+	);
+	let valid = match (host, path.as_slice()) {
 		(
 			"instagram.com"
 			| "www.instagram.com"
@@ -1254,17 +1374,24 @@ pub fn social_video_page(raw: &str) -> Option<url::Url> {
 			| "www.oginstagram.com",
 			["reel" | "reels" | "tv" | "p", code],
 		) => id(code),
-		("v.redd.it", [code]) => id(code),
-		("redd.it", [code])
-		| (
-			"reddit.com" | "www.reddit.com" | "old.reddit.com",
-			["comments", code] | ["comments", code, _],
-		) => id(code) && code.bytes().all(|b| b.is_ascii_alphanumeric()),
-		("reddit.com" | "www.reddit.com" | "old.reddit.com", ["mediaembed", code]) => id(code),
 		(
-			"reddit.com" | "www.reddit.com" | "old.reddit.com",
-			["r", sub, "comments", code] | ["r", sub, "comments", code, _],
-		) => id(sub) && id(code),
+			"instagram.com"
+			| "www.instagram.com"
+			| "m.instagram.com"
+			| "oginstagram.com"
+			| "www.oginstagram.com",
+			[account, "reel" | "reels" | "tv" | "p", code],
+		) => user(account) && id(code),
+		("v.redd.it", [code]) => id(code),
+		("redd.it", [code]) => id(code) && code.bytes().all(|b| b.is_ascii_alphanumeric()),
+		(_, ["comments", code] | ["comments", code, _]) if reddit_host => {
+			id(code) && code.bytes().all(|b| b.is_ascii_alphanumeric())
+		}
+		(_, ["mediaembed" | "video", code]) if reddit_host => id(code),
+		(_, ["r", sub, "comments", code] | ["r", sub, "comments", code, _]) if reddit_host => {
+			id(sub) && id(code)
+		}
+		(_, ["r", sub, "s", code]) if reddit_host => id(sub) && id(code),
 		_ => false,
 	};
 	if !valid {
@@ -1288,6 +1415,40 @@ pub(crate) fn embedded_video_candidate(raw: &str) -> Option<url::Url> {
 		&& url.fragment().is_none()
 		&& embedded_video_origin(&url))
 	.then_some(url)
+}
+fn is_images_ext_host(host: &str) -> bool {
+	let Some(rest) = host.strip_prefix("images-ext-") else {
+		return false;
+	};
+	let Some(digits) = rest.strip_suffix(".discordapp.net") else {
+		return false;
+	};
+	(1..=2).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
+}
+fn proxied_external_video(path: &str) -> bool {
+	let Some(rest) = path.strip_prefix("/external/") else {
+		return false;
+	};
+	if rest.is_empty() || rest.contains('\\') {
+		return false;
+	}
+	if video_filename(rest) {
+		return true;
+	}
+	let lower = rest.to_ascii_lowercase();
+	if lower.contains("/offload/") {
+		return true;
+	}
+	[
+		"/https/video.twimg.com/",
+		"/https/pbs.twimg.com/tweet_video/",
+		"/https/v.redd.it/",
+		"/https/packaged-media.redd.it/",
+		"/https/oginstagram.com/offload/",
+		"/https/www.oginstagram.com/offload/",
+	]
+	.iter()
+	.any(|prefix| lower.contains(prefix))
 }
 fn embedded_video_origin(url: &url::Url) -> bool {
 	let Some(host) = url.host_str() else {
@@ -1314,29 +1475,32 @@ fn embedded_video_origin(url: &url::Url) -> bool {
 			};
 			valid_path
 				&& url.query_pairs().all(|(key, value)| match key.as_ref() {
-					"ex" | "is" | "hm" => true,
-					"backend" => matches!(value.as_ref(), "b2" | "b3"),
+					"ex" | "is" | "hm" | "format" | "width" | "height" | "quality" => true,
+					"backend" => value.strip_prefix('b').is_some_and(|digits| {
+						!digits.is_empty()
+							&& digits.len() <= 3 && digits.bytes().all(|b| b.is_ascii_digit())
+					}),
 					_ => false,
 				})
 		}
-		"media.discordapp.net" | "images-ext-1.discordapp.net" | "images-ext-2.discordapp.net" => {
-			url.path().starts_with("/external/")
-		}
+		"media.discordapp.net" => proxied_external_video(url.path()),
+		host if is_images_ext_host(host) => proxied_external_video(url.path()),
 		"video.twimg.com" => {
 			["/ext_tw_video/", "/amplify_video/", "/tweet_video/"]
 				.into_iter()
 				.any(|prefix| url.path().starts_with(prefix))
-				&& url.path().ends_with(".mp4")
+				&& url.path().to_ascii_lowercase().ends_with(".mp4")
 		}
+		"pbs.twimg.com" => url.path().starts_with("/tweet_video/") && video_filename(url.path()),
 		"oginstagram.com" | "www.oginstagram.com" => url.path().starts_with("/offload/"),
-		"v.redd.it" => video_filename(url.path()),
+		"v.redd.it" | "packaged-media.redd.it" => video_filename(url.path()),
 		_ => {
 			// The offload endpoint can redirect to Instagram's public video CDN.
 			(host == "cdninstagram.com"
 				|| host.ends_with(".cdninstagram.com")
 				|| host == "fbcdn.net"
 				|| host.ends_with(".fbcdn.net"))
-				&& url.path().ends_with(".mp4")
+				&& url.path().to_ascii_lowercase().ends_with(".mp4")
 		}
 	}
 }
@@ -1626,7 +1790,7 @@ mod tests {
 				..Default::default()
 			};
 			assert_eq!(embedded_video_url(&media).unwrap().as_str(), raw);
-			let proxy = "https://media.discordapp.net/external/hash/https/example.org/clip";
+			let proxy = "https://media.discordapp.net/external/hash/https/example.org/clip.mp4";
 			assert_eq!(
 				embedded_video_url(&model::EmbedMedia {
 					proxy_url: Some(proxy.into()),
@@ -1641,6 +1805,10 @@ mod tests {
 		for raw in [
 			"https://example.org/video.mp4",
 			"https://www.youtube.com/embed/synthetic",
+			"https://media.discordapp.net/external/hash/https/example.org/clip",
+			"https://media.discordapp.net/external/hash/https/vimeo.com/12345678",
+			"https://media.discordapp.net/external/hash/https/www.tiktok.com/@user/video/123",
+			"https://images-ext-1.discordapp.net/external/hash/https/www.youtube.com/embed/synthet1c01",
 			"http://media.discordapp.net/external/h/clip.mp4",
 			"https://media.discordapp.net.evil.test/external/h/clip.mp4",
 			"https://user@media.discordapp.net/external/h/clip.mp4",
@@ -2168,6 +2336,181 @@ mod tests {
 		)
 		.drop_without_applying_deltas();
 		assert!(!invoked.load(std::sync::atomic::Ordering::Relaxed));
+	}
+
+	#[test]
+	fn wave4_video_origins_no_audio_and_provider_modal_geometry() {
+		for raw in [
+			"https://video.twimg.com/ext_tw_video/1/vid/clip.MP4",
+			"https://pbs.twimg.com/tweet_video/clip.mp4",
+			"https://packaged-media.redd.it/clip/pb/m2-res_720p.mp4?m=DASHPlaylist.mpd",
+			"https://images-ext-3.discordapp.net/external/hash/https/v.redd.it/abc/DASH_720.mp4",
+			"https://cdn.discordapp.com/attachments/1/2/clip.mp4?ex=1&format=mp4&quality=high&backend=b4",
+			"https://video.xx.fbcdn.net/v/clip.MP4?sig=1",
+		] {
+			assert!(
+				embedded_video_url(&model::EmbedMedia {
+					url: Some(raw.into()),
+					..Default::default()
+				})
+				.is_some(),
+				"{raw}"
+			);
+		}
+		for page in [
+			"https://sh.reddit.com/r/rust/s/AbCdEf123?utm_source=share",
+			"https://m.reddit.com/video/clip123",
+			"https://new.reddit.com/r/rust/comments/abc/title/",
+			"https://www.instagram.com/some.user/reel/Fixture/?igsh=1",
+		] {
+			let resolved = social_video_page(page).expect(page);
+			assert!(resolved.query().is_none(), "{page}");
+		}
+
+		// No-audio indicator disables the volume slider and uses the localized no-audio label.
+		let ctx = egui::Context::default();
+		ctx.enable_accesskit();
+		crate::design::apply(&ctx);
+		let message = test_support::message(1, Id(2));
+		let attachment = Attachment {
+			id: Id(1),
+			filename: "silent.mp4".into(),
+			description: None,
+			content_type: Some("video/mp4".into()),
+			size: 0,
+			media: model::EmbedMedia {
+				url: Some("https://v.redd.it/clip/DASH_720.mp4".into()),
+				width: 640,
+				height: 360,
+				..Default::default()
+			},
+			spoiler: false,
+			duration_ms: None,
+			waveform: Vec::new(),
+		};
+		let mut video = VideoUi::default();
+		video.active = Some((message.channel, message.id, attachment.clone()));
+		video.state = VideoState::Paused;
+		video.has_audio = Some(false);
+		let output = ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					egui::vec2(640.0, 480.0),
+				)),
+				focused: true,
+				..Default::default()
+			},
+			|ui| {
+				video.show_embedded(
+					ui,
+					&message,
+					&attachment,
+					Some("https://www.reddit.com/r/rust/comments/abc/"),
+					false,
+					&mut crate::DownloadUi::default(),
+					&mut None,
+					false,
+				);
+			},
+		);
+		let no_audio = crate::i18n::translate("video-show-player-no-audio");
+		let update = output.platform_output.accesskit_update.as_ref().unwrap();
+		assert!(
+			update
+				.nodes
+				.iter()
+				.any(|(_, node)| node.label() == Some(no_audio.as_str()) && node.is_disabled()),
+			"expected disabled volume slider labeled {no_audio}"
+		);
+		output.drop_without_applying_deltas();
+
+		// Localized error key translates instead of displaying the raw key.
+		video.state = VideoState::Failed("video-error-web-page");
+		let output = ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					egui::vec2(640.0, 480.0),
+				)),
+				..Default::default()
+			},
+			|ui| {
+				video.show_embedded(
+					ui,
+					&message,
+					&attachment,
+					None,
+					false,
+					&mut crate::DownloadUi::default(),
+					&mut None,
+					false,
+				);
+			},
+		);
+		let expected_err = crate::i18n::translate("video-error-web-page");
+		assert!(output.shapes.iter().any(|shape| {
+			matches!(&shape.shape, egui::Shape::Text(text) if text.galley.job.text == expected_err)
+		}));
+		output.drop_without_applying_deltas();
+
+		// Portrait Shorts preserve portrait aspect ratio in expanded modal and reserve inline stage.
+		video.open_provider(
+			&message,
+			model::YouTubeVideo::new("synthet1c01", 0).unwrap(),
+			"https://www.youtube.com/shorts/synthet1c01".into(),
+			1,
+		);
+		video.set_provider_dimensions((720, 1280));
+		video.provider.as_mut().unwrap().expanded = true;
+		let mut placeholder_height = 0.0;
+		ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					egui::vec2(1000.0, 800.0),
+				)),
+				..Default::default()
+			},
+			|ui| {
+				let top = ui.cursor().top();
+				video.show_provider_card(ui, (720, 1280), &mut None);
+				placeholder_height = ui.cursor().top() - top;
+				video.show_provider(&ctx, &mut None);
+			},
+		)
+		.drop_without_applying_deltas();
+		assert!(
+			placeholder_height > 200.0,
+			"expanded provider must reserve inline placeholder height, got {placeholder_height}"
+		);
+		let modal_bounds = video.provider.as_ref().unwrap().bounds.unwrap();
+		assert!(
+			modal_bounds.width() < modal_bounds.height(),
+			"portrait Short modal should stay portrait: {modal_bounds:?}"
+		);
+
+		// Standalone mode hides the Enlarge button.
+		let provider = video.provider.as_mut().unwrap();
+		provider.expanded = false;
+		provider.standalone = true;
+		let output = ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					egui::vec2(640.0, 480.0),
+				)),
+				..Default::default()
+			},
+			|ui| {
+				video.show_provider_card(ui, (1280, 720), &mut None);
+			},
+		);
+		let expand_label = crate::i18n::translate("video-provider-expand");
+		assert!(!output.shapes.iter().any(|shape| {
+			matches!(&shape.shape, egui::Shape::Text(text) if text.galley.job.text == expand_label)
+		}));
+		output.drop_without_applying_deltas();
 	}
 }
 

@@ -2,8 +2,8 @@
 use super::{
 	Adapter, Frame, MediaInfo, MemoryLease, NonNull, PhantomData, Picture, Rc, Reader, Sample,
 	VideoAdapter, c_void, decode_result, decoder_bytes, media_read, media_seek, serein_media_audio,
-	serein_media_close, serein_media_open, serein_media_poll, serein_media_seek,
-	serein_media_video,
+	serein_media_close, serein_media_open, serein_media_open_audio, serein_media_poll,
+	serein_media_seek, serein_media_video,
 };
 
 /// MOV/Matroska H264/HEVC/AV1 decoding from the application's anonymous reader.
@@ -97,6 +97,61 @@ impl File {
 				duration: info.duration,
 				sample_rate: info.sample_rate,
 				channels: if info.sample_rate > 0 { 2 } else { 0 },
+			},
+			_thread: PhantomData,
+		})
+	}
+	/// Audio-only container companion (e.g. separate DASH audio track) from an anonymous reader.
+	pub fn open_audio(
+		mut source: Box<dyn crate::video::ReadSeek>,
+	) -> Result<Self, (Box<dyn crate::video::ReadSeek>, &'static str)> {
+		use std::io::SeekFrom;
+		let length = match source.seek(SeekFrom::End(0)).and_then(|length| {
+			source.seek(SeekFrom::Start(0))?;
+			Ok(length)
+		}) {
+			Ok(length) if (1..=100 * 1024 * 1024).contains(&length) => length,
+			_ => return Err((source, crate::video::INVALID)),
+		};
+		let mut reader = Box::new(Reader { source, length });
+		let mut info = MediaInfo::default();
+		// SAFETY: Reader Box has a stable address and remains owned until native close.
+		let native = unsafe {
+			serein_media_open_audio(
+				(&mut *reader as *mut Reader).cast(),
+				media_read,
+				media_seek,
+				&mut info,
+			)
+		};
+		let Some(native) = NonNull::new(native) else {
+			return Err((reader.source, crate::video::UNSUPPORTED));
+		};
+		let mut memory = MemoryLease::default();
+		let result = if info.sample_rate == 0
+			|| !info.duration.is_finite()
+			|| !(0.0..=crate::video::MAX_SECONDS).contains(&info.duration)
+		{
+			Err(crate::video::INVALID)
+		} else {
+			memory.resize(8 * 1024 * 1024 + 2 * 512 * 2 * size_of::<usize>())
+		};
+		if let Err(error) = result {
+			// SAFETY: open returned an owned live context; no sample has been read.
+			unsafe { serein_media_close(native.as_ptr()) };
+			return Err((reader.source, error));
+		}
+		Ok(Self {
+			native,
+			_reader: reader,
+			_memory: memory,
+			restarted: false,
+			info: crate::video::Info {
+				width: 0,
+				height: 0,
+				duration: info.duration,
+				sample_rate: info.sample_rate,
+				channels: 2,
 			},
 			_thread: PhantomData,
 		})
@@ -203,5 +258,37 @@ impl File {
 		}
 		frames.truncate(written);
 		Ok(Poll::Ready(Some(Sample::Audio { pts, frames })))
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use std::task::Poll;
+
+	#[test]
+	fn open_audio_decodes_companion_track_seeks_and_returns_video_eof() {
+		let bytes = include_bytes!("../../../../test-support/fixtures/queued-video.mov");
+		let mut audio = File::open_audio(Box::new(std::io::Cursor::new(bytes.to_vec())))
+			.map_err(|(_, e)| e)
+			.unwrap();
+		assert_eq!(audio.info().sample_rate, 48_000);
+		assert_eq!(audio.info().channels, 2);
+		assert_eq!(audio.info().width, 0);
+		assert!(matches!(audio.poll_video(), Ok(Poll::Ready(None))));
+		let mut got_audio = false;
+		for _ in 0..32 {
+			match audio.poll_audio().unwrap() {
+				Poll::Ready(Some(Sample::Audio { frames, .. })) if !frames.is_empty() => {
+					got_audio = true;
+					break;
+				}
+				Poll::Ready(None) => break,
+				_ => {}
+			}
+		}
+		assert!(got_audio, "companion audio decoder should emit stereo PCM");
+		audio.seek(0.0).unwrap();
+		assert!(matches!(audio.poll_video(), Ok(Poll::Ready(None))));
 	}
 }

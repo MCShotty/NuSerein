@@ -1,9 +1,9 @@
 //! Audited clipping container for an inline WKWebView; both views stay on the main thread.
 #![allow(unsafe_code)]
 use super::Bounds;
-use objc2::{MainThreadMarker, MainThreadOnly, rc::Retained};
+use objc2::{MainThreadMarker, MainThreadOnly, msg_send, rc::Retained, runtime::AnyObject, sel};
 use objc2_app_kit::NSView;
-use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, NSURL};
+use objc2_foundation::{NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURL};
 use wry::WebViewExtMacOS;
 
 pub(super) fn attach(view: &wry::WebView, html: &str) -> Result<Retained<NSView>, &'static str> {
@@ -18,7 +18,20 @@ pub(super) fn attach(view: &wry::WebView, html: &str) -> Result<Retained<NSView>
 	let _navigation = unsafe { web.loadHTMLString_baseURL(&NSString::from_str(html), Some(&base)) }
 		.ok_or("video-provider-load-failed")?;
 	let clip = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
-	clip.setClipsToBounds(true);
+	if clip.respondsToSelector(sel!(setClipsToBounds:)) {
+		clip.setClipsToBounds(true);
+	} else {
+		// macOS 12/13 lack NSView.setClipsToBounds:; mask via the view's CoreAnimation layer.
+		// SAFETY: clip is a live main-thread NSView and layer/setMasksToBounds: are standard CALayer APIs.
+		unsafe {
+			let _: () = msg_send![&*clip, setWantsLayer: true];
+			let layer: Option<Retained<AnyObject>> = msg_send![&*clip, layer];
+			if let Some(layer) = layer {
+				let _: () = msg_send![&*layer, setMasksToBounds: true];
+			}
+		}
+	}
+	clip.setHidden(true);
 	web.removeFromSuperview();
 	parent.addSubview(&clip);
 	clip.addSubview(&web);

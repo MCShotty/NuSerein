@@ -1001,6 +1001,12 @@ unsafe extern "C" {
 		adapter: *const Adapter,
 		info: *mut MediaInfo,
 	) -> *mut c_void;
+	fn serein_media_open_audio(
+		reader: *mut c_void,
+		read: unsafe extern "C" fn(*mut c_void, *mut u8, i32) -> i32,
+		seek: unsafe extern "C" fn(*mut c_void, i64, i32) -> i64,
+		info: *mut MediaInfo,
+	) -> *mut c_void;
 	fn serein_media_close(media: *mut c_void);
 	fn serein_media_poll(media: *mut c_void, audio: i32) -> i32;
 	fn serein_media_video(

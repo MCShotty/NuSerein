@@ -2414,8 +2414,11 @@ impl TimelineView {
 			message
 				.embeds
 				.iter()
-				.find(|e| crate::embeds::native_video(e).as_ref() == Some(&attachment))
-				.and_then(|e| e.url.as_deref())
+				.enumerate()
+				.find(|(index, e)| {
+					crate::embeds::native_video_at(e, *index).as_ref() == Some(&attachment)
+				})
+				.and_then(|(_, e)| e.url.as_deref())
 		} else {
 			attachment.media.url.as_deref()
 		};
@@ -2489,8 +2492,8 @@ impl TimelineView {
 								&& (!crate::video::is_embedded(attachment)
 									|| !message.embeds_suppressed)
 								&& (message.attachments.contains(attachment)
-									|| message.embeds.iter().any(|embed| {
-										crate::embeds::native_video(embed).as_ref()
+									|| message.embeds.iter().enumerate().any(|(index, embed)| {
+										crate::embeds::native_video_at(embed, index).as_ref()
 											== Some(attachment)
 									})) && (self.component_viewing
 								== Some((
@@ -2513,10 +2516,12 @@ impl TimelineView {
 					message
 						.embeds
 						.iter()
-						.find(|embed| {
-							crate::embeds::native_video(embed).as_ref() == Some(&attachment)
+						.enumerate()
+						.find(|(index, embed)| {
+							crate::embeds::native_video_at(embed, *index).as_ref()
+								== Some(&attachment)
 						})
-						.and_then(|embed| embed.url.clone())
+						.and_then(|(_, embed)| embed.url.clone())
 				} else {
 					attachment.media.url.clone()
 				};

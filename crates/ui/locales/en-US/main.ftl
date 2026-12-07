@@ -4246,6 +4246,30 @@ video-show-player-seek-video = Seek video
 video-show-player-video = video
 # Context: show_player
 video-show-player-video-volume = Video volume
+# Context: show_player
+video-show-player-no-audio = No audio track
+# Context: show_player
+video-error-invalid = Video download failed or changed; reload the conversation
+# Context: show_player
+video-error-unsupported = Video server does not support buffering; download to play externally
+# Context: show_player
+video-error-embed-unsupported = Video server does not support inline buffering; open the original to watch it
+# Context: show_player
+video-error-web-page = This embed links to a web page; open the original to watch it
+# Context: show_player
+video-error-startup-timeout = Video took too long to start; retry or open the original
+# Context: show_player
+video-error-stall-timeout = Video buffering stalled; retry or open the original
+# Context: show_player
+video-error-limit = Video preview limit: 100 MiB
+# Context: show_player
+video-error-unavailable = Video embed unavailable
+# Context: show_player
+video-error-attachment-unavailable = Video attachment unavailable
+# Context: show_player
+video-error-audio-stopped = Video audio output stopped
+# Context: show_player
+video-error-no-pictures = Video has no playable pictures; retry or open the original
 
 ## crates/ui/src/voice.rs
 # Context: call_bar
