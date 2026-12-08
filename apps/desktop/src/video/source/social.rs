@@ -6,11 +6,42 @@ use html5ever::tokenizer::{
 use std::{cell::RefCell, time::Duration};
 use url::Url;
 
-const MAX_METADATA: usize = 192 * 1024;
+const MAX_METADATA: usize = 512 * 1024;
+fn shared_social_client() -> Result<reqwest::Client, &'static str> {
+	static CLIENT: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
+	CLIENT
+		.get_or_init(|| {
+			reqwest::Client::builder()
+				.no_gzip()
+				.no_brotli()
+				.no_deflate()
+				.no_zstd()
+				.redirect(reqwest::redirect::Policy::none())
+				.connect_timeout(Duration::from_secs(5))
+				.timeout(Duration::from_secs(10))
+				.user_agent(concat!(
+					"NuSerein/",
+					env!("CARGO_PKG_VERSION"),
+					" (+https://github.com/MCShotty/NuSerein)"
+				))
+				.build()
+				.ok()
+		})
+		.clone()
+		.ok_or(WEB_PAGE)
+}
 fn reddit(url: &Url) -> bool {
 	matches!(
 		url.host_str(),
-		Some("v.redd.it" | "redd.it" | "reddit.com" | "www.reddit.com" | "old.reddit.com")
+		Some(
+			"v.redd.it"
+				| "redd.it" | "reddit.com"
+				| "www.reddit.com"
+				| "old.reddit.com"
+				| "m.reddit.com"
+				| "sh.reddit.com"
+				| "new.reddit.com"
+		)
 	)
 }
 fn media(page: &Url, raw: &str) -> Option<Url> {
@@ -20,7 +51,7 @@ fn media(page: &Url, raw: &str) -> Option<Url> {
 	let url = page.join(raw).ok()?;
 	let host = url.host_str()?;
 	let same_provider = if reddit(page) {
-		host == "v.redd.it"
+		matches!(host, "v.redd.it" | "packaged-media.redd.it")
 	} else {
 		matches!(
 			host,
@@ -74,6 +105,13 @@ fn listing(page: &Url, post: &str, bytes: &[u8]) -> Option<Url> {
 		id: String,
 		secure_media: Option<Media>,
 		media: Option<Media>,
+		#[serde(default)]
+		crosspost_parent_list: Vec<Crosspost>,
+	}
+	#[derive(serde::Deserialize)]
+	struct Crosspost {
+		secure_media: Option<Media>,
+		media: Option<Media>,
 	}
 	#[derive(serde::Deserialize)]
 	struct Media {
@@ -91,6 +129,13 @@ fn listing(page: &Url, post: &str, bytes: &[u8]) -> Option<Url> {
 	}
 	[child.data.secure_media, child.data.media]
 		.into_iter()
+		.chain(
+			child
+				.data
+				.crosspost_parent_list
+				.into_iter()
+				.flat_map(|parent| [parent.secure_media, parent.media]),
+		)
 		.flatten()
 		.filter_map(|m| m.reddit_video)
 		.find_map(|v| media(page, &v.fallback_url))
@@ -150,15 +195,16 @@ fn metadata(page: &Url, bytes: &[u8]) -> Option<Url> {
 	tok.end();
 	tok.sink.target.into_inner()
 }
+fn next_redirect_page(page: &Url, raw: &str) -> Option<Url> {
+	let mut joined = page.join(raw).ok()?;
+	joined.set_fragment(None);
+	ui::social_video_page(joined.as_str()).filter(|u| reddit(u) == reddit(page))
+}
 pub(super) async fn resolve(mut page: Url) -> Result<Url, &'static str> {
-	let client = reqwest::Client::builder()
-		.no_gzip()
-		.redirect(reqwest::redirect::Policy::none())
-		.timeout(Duration::from_secs(8))
-		.user_agent(concat!("NuSerein/", env!("CARGO_PKG_VERSION")))
-		.build()
-		.map_err(|_| WEB_PAGE)?;
-	for _ in 0..3 {
+	let client = shared_social_client()?;
+	// Allow up to 3 redirects (e.g. v.redd.it -> /video/<id> -> /r/<sub>/comments/<id> -> info.json)
+	// and still fetch the final resolved target on the 4th iteration.
+	for hop in 0..4 {
 		let post = reddit_post(&page);
 		let endpoint = match post {
 			Some(id) => {
@@ -178,6 +224,9 @@ pub(super) async fn resolve(mut page: Url) -> Result<Url, &'static str> {
 			.await
 			.map_err(|_| WEB_PAGE)?;
 		if res.status().is_redirection() && post.is_none() {
+			if hop == 3 {
+				return Err(WEB_PAGE);
+			}
 			let raw = res
 				.headers()
 				.get(reqwest::header::LOCATION)
@@ -186,13 +235,7 @@ pub(super) async fn resolve(mut page: Url) -> Result<Url, &'static str> {
 			if let Some(url) = media(&page, raw) {
 				return Ok(url);
 			}
-			let next = page
-				.join(raw)
-				.ok()
-				.and_then(|u| ui::social_video_page(u.as_str()))
-				.filter(|u| reddit(u) == reddit(&page))
-				.ok_or(WEB_PAGE)?;
-			page = next;
+			page = next_redirect_page(&page, raw).ok_or(WEB_PAGE)?;
 			continue;
 		}
 		if !res.status().is_success() {
@@ -264,5 +307,40 @@ mod tests {
 		);
 		assert!(listing(&page, "xyz", raw).is_none());
 		assert!(media(&page, "https://example.invalid/DASH_720.mp4").is_none());
+	}
+
+	#[test]
+	fn reddit_crossposts_packaged_media_mobile_hosts_and_redirect_hops_work() {
+		for raw in [
+			"https://m.reddit.com/r/rust/comments/abc/title/",
+			"https://sh.reddit.com/r/rust/comments/abc/title/",
+			"https://new.reddit.com/r/rust/comments/abc/title/",
+		] {
+			assert_eq!(
+				reddit_post(&ui::social_video_page(raw).unwrap()),
+				Some("abc"),
+				"{raw}"
+			);
+		}
+		let page =
+			ui::social_video_page("https://sh.reddit.com/r/rust/comments/abc/title/").unwrap();
+		let crosspost = br#"{"data":{"children":[{"kind":"t3","data":{"id":"abc","crosspost_parent_list":[{"secure_media":{"reddit_video":{"fallback_url":"https://packaged-media.redd.it/clip/pb/m2-res_720p.mp4?m=DASHPlaylist.mpd"}}}]}}]}}"#;
+		assert_eq!(
+			listing(&page, "abc", crosspost).unwrap().as_str(),
+			"https://packaged-media.redd.it/clip/pb/m2-res_720p.mp4?m=DASHPlaylist.mpd"
+		);
+
+		// Redirect chain: v.redd.it -> /video/<id>#frag -> /r/rust/comments/abc/title/?utm=1
+		let start = ui::social_video_page("https://v.redd.it/clip123").unwrap();
+		let hop1 = next_redirect_page(&start, "https://www.reddit.com/video/clip123#top").unwrap();
+		assert_eq!(hop1.as_str(), "https://www.reddit.com/video/clip123");
+		let hop2 = next_redirect_page(
+			&hop1,
+			"https://sh.reddit.com/r/rust/comments/abc/title/?utm_source=share",
+		)
+		.unwrap();
+		assert_eq!(reddit_post(&hop2), Some("abc"));
+		// Cross-provider redirects are rejected.
+		assert!(next_redirect_page(&start, "https://www.instagram.com/reel/Fixture/").is_none());
 	}
 }

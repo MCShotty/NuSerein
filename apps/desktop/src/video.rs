@@ -15,6 +15,7 @@ struct Update {
 	state: VideoState,
 	position: f64,
 	duration: f64,
+	has_audio: Option<bool>,
 	frame: Option<DisplayFrame>,
 }
 struct Session {
@@ -124,6 +125,63 @@ fn provider_geometry(
 	Some((bounds(full, false)?, bounds(clip, true)?))
 }
 
+fn provider_occluded(
+	ctx: &eframe::egui::Context,
+	player_clip: Option<eframe::egui::Rect>,
+	expanded: bool,
+) -> bool {
+	let provider_id = eframe::egui::Id::unique("provider-video");
+	eframe::egui::Popup::is_any_open(ctx)
+		|| ctx.memory(|memory| {
+			if memory
+				.top_modal_layer()
+				.is_some_and(|layer| layer.id != provider_id)
+			{
+				return true;
+			}
+			let Some(clip) = player_clip else {
+				return false;
+			};
+			memory.areas().visible_layer_ids().into_iter().any(|layer| {
+				let above = if expanded {
+					layer.order == eframe::egui::Order::Foreground
+				} else {
+					matches!(
+						layer.order,
+						eframe::egui::Order::Foreground | eframe::egui::Order::Middle
+					)
+				};
+				if !above || layer.id == provider_id {
+					return false;
+				}
+				if (0..8usize)
+					.any(|index| layer.id == eframe::egui::Id::unique(("window-resize", index)))
+				{
+					return false;
+				}
+				memory
+					.area_rect(layer.id)
+					.is_some_and(|rect| rect.intersects(clip))
+			})
+		})
+}
+
+fn provider_repaint_interval(
+	standalone: bool,
+	state: VideoState,
+	focused: bool,
+) -> std::time::Duration {
+	if cfg!(target_os = "linux") || standalone {
+		if state == VideoState::Paused || (!standalone && !focused) {
+			std::time::Duration::from_millis(250)
+		} else {
+			std::time::Duration::from_millis(33)
+		}
+	} else {
+		std::time::Duration::from_secs(1)
+	}
+}
+
 struct ProviderSession {
 	generation: u64,
 	message: model::Id,
@@ -215,21 +273,20 @@ impl Video {
 			self.provider = None;
 			return;
 		}
-		let overlay = eframe::egui::Popup::is_any_open(ctx)
-			|| ctx.memory(|memory| {
-				memory
-					.top_modal_layer()
-					.is_some_and(|layer| layer.id != eframe::egui::Id::unique("provider-video"))
-			});
+		let overlay = provider_occluded(ctx, request.clip, request.expanded);
 		let geometry = request
 			.bounds
 			.zip(request.clip)
 			.and_then(|(full, clip)| provider_geometry(full, clip, ctx.pixels_per_point()));
-		let visible = geometry.is_some()
-			&& player.seen
-			&& request.bounds.is_some()
-			&& request.clip.is_some()
-			&& !overlay;
+		let mut visible = if request.standalone {
+			true
+		} else {
+			geometry.is_some()
+				&& player.seen
+				&& request.bounds.is_some()
+				&& request.clip.is_some()
+				&& !overlay
+		};
 		if request.start_requested && visible {
 			request.start_requested = false;
 			self.provider = None;
@@ -241,6 +298,7 @@ impl Video {
 			) {
 				Ok(view) => {
 					request.standalone = cfg!(target_os = "linux");
+					visible = visible || request.standalone;
 					self.provider = Some(ProviderSession {
 						generation,
 						message: request.message,
@@ -275,15 +333,11 @@ impl Video {
 		};
 
 		match result {
-			Ok(true) => ctx.request_repaint_after(if cfg!(target_os = "linux") {
-				if request.state == VideoState::Paused || !ctx.input(|input| input.focused) {
-					std::time::Duration::from_millis(250)
-				} else {
-					std::time::Duration::from_millis(33)
-				}
-			} else {
-				std::time::Duration::from_secs(1)
-			}),
+			Ok(true) => ctx.request_repaint_after(provider_repaint_interval(
+				request.standalone,
+				request.state,
+				ctx.input(|input| input.focused),
+			)),
 			Ok(false) => {
 				self.provider = None;
 				player.provider = None;
@@ -329,6 +383,7 @@ impl Video {
 			player.state = update.state;
 			player.position = update.position;
 			player.duration = update.duration;
+			player.has_audio = update.has_audio;
 			let frame = update.frame.take();
 			drop(update);
 			if let Some(frame) = frame
@@ -403,7 +458,7 @@ impl Video {
 		demo: bool,
 	) -> Result<(), &'static str> {
 		if !attachment.is_video() || attachment.size > 100 * 1024 * 1024 {
-			return Err("Video preview limit: 100 MiB");
+			return Err("video-error-limit");
 		}
 		let (url, fallbacks) = if demo {
 			(None, [None, None])
@@ -415,7 +470,7 @@ impl Video {
 			(
 				Some(
 					crate::downloads::original_url(&attachment)
-						.ok_or("Video attachment unavailable")?,
+						.ok_or("video-error-attachment-unavailable")?,
 				),
 				[None, None],
 			)
@@ -704,7 +759,7 @@ fn embed_sources(
 		sources.push(page);
 	}
 	let mut sources = sources.into_iter();
-	let primary = sources.next().ok_or("Video embed unavailable")?;
+	let primary = sources.next().ok_or("video-error-unavailable")?;
 	Ok((primary, [sources.next(), sources.next()]))
 }
 fn play(
@@ -750,21 +805,61 @@ fn play(
 	}
 }
 
+fn open_companion_audio(
+	video_url: Option<&url::Url>,
+	session: &Session,
+	runtime: &tokio::runtime::Handle,
+) -> Option<platform::video::ffmpeg::File> {
+	let url = video_url?;
+	let candidates = source::reddit_audio_candidates(url);
+	if candidates.is_empty() {
+		return None;
+	}
+	let audio_budget =
+		source::Startup::new(std::time::Instant::now() + std::time::Duration::from_secs(3));
+	for candidate in candidates {
+		if session.cancelled.load(Ordering::Acquire)
+			|| session.startup.expired()
+			|| audio_budget.expired()
+		{
+			break;
+		}
+		let Ok(audio_source) = source::source_until(
+			Some(candidate),
+			0,
+			session.cancelled.clone(),
+			runtime.clone(),
+			Some(audio_budget.clone()),
+		) else {
+			continue;
+		};
+		if let Ok(audio_file) = platform::video::ffmpeg::File::open_audio(audio_source) {
+			return Some(audio_file);
+		}
+	}
+	None
+}
+
 fn play_candidate(
 	request: &Request,
 	runtime: &tokio::runtime::Handle,
 	ctx: &eframe::egui::Context,
 ) -> Result<(), &'static str> {
 	let session = &request.session;
-	let source = source::source_until(
+	let (source, resolved_url) = source::source_resolved(
 		request.url.clone(),
 		request.size,
 		session.cancelled.clone(),
 		runtime.clone(),
 		Some(session.startup.clone()),
 	)?;
-	let result = AttachmentDecoder::open(source, request.adapter)
-		.and_then(|decoder| play_decoded(decoder, session, request.output.as_deref(), ctx));
+	let audio_url = resolved_url.as_ref().or(request.url.as_ref());
+	let result = AttachmentDecoder::open(source, request.adapter).and_then(|decoder| {
+		let companion = (decoder.info().sample_rate == 0)
+			.then(|| open_companion_audio(audio_url, session, runtime))
+			.flatten();
+		play_decoded_with_audio(decoder, companion, session, request.output.as_deref(), ctx)
+	});
 	#[cfg(target_os = "macos")]
 	let result = match result {
 		Err(error) if fallback::eligible(error) && !session.cancelled.load(Ordering::Acquire) => {
@@ -778,19 +873,23 @@ fn play_candidate(
 				0.
 			};
 			ctx.request_repaint();
-			let source = source::source_until(
+			let (source, resolved_url) = source::source_resolved(
 				request.url.clone(),
 				request.size,
 				session.cancelled.clone(),
 				runtime.clone(),
 				Some(session.startup.clone()),
 			)?;
+			let audio_url = resolved_url.as_ref().or(request.url.as_ref());
 			let decoder = fallback::open(source, &session.cancelled, request.adapter, || {
 				session
 					.startup
 					.expired()
 					.then(|| session.startup.timeout_error())
 			})?;
+			let companion = (decoder.info().sample_rate == 0)
+				.then(|| open_companion_audio(audio_url, session, runtime))
+				.flatten();
 			// A seek made during conversion takes precedence over automatic resumption.
 			let _ = session.seek.compare_exchange(
 				u64::MAX,
@@ -798,7 +897,7 @@ fn play_candidate(
 				Ordering::AcqRel,
 				Ordering::Acquire,
 			);
-			play_decoded(decoder, session, request.output.as_deref(), ctx)
+			play_decoded_with_audio(decoder, companion, session, request.output.as_deref(), ctx)
 		}
 		result => result,
 	};
@@ -809,8 +908,19 @@ fn play_candidate(
 	result
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn play_decoded(
 	decoder: impl Into<AttachmentDecoder>,
+	session: &Session,
+	selected_output: Option<&str>,
+	ctx: &eframe::egui::Context,
+) -> Result<(), &'static str> {
+	play_decoded_with_audio(decoder, None, session, selected_output, ctx)
+}
+
+fn play_decoded_with_audio(
+	decoder: impl Into<AttachmentDecoder>,
+	mut companion_audio: Option<platform::video::ffmpeg::File>,
 	session: &Session,
 	selected_output: Option<&str>,
 	ctx: &eframe::egui::Context,
@@ -823,6 +933,16 @@ fn play_decoded(
 		time::{Duration, Instant},
 	};
 	let info = decoder.info();
+	let sample_rate = if info.sample_rate > 0 {
+		info.sample_rate
+	} else {
+		companion_audio
+			.as_ref()
+			.map_or(0, |audio| audio.info().sample_rate)
+	};
+	if let Ok(mut update) = session.update.lock() {
+		update.has_audio = Some(sample_rate > 0);
+	}
 	let mut target = 0.;
 	let mut seeking = false;
 	'seek: loop {
@@ -831,11 +951,24 @@ fn play_decoded(
 		}
 		if seeking {
 			decoder.seek(target)?;
+			if let Some(audio) = &mut companion_audio {
+				let audio_target = target.min((audio.info().duration - 0.001).max(0.0));
+				if audio.seek(audio_target).is_err() {
+					companion_audio = None;
+				}
+			}
 		}
 		let position = Arc::new(AtomicU64::new(0));
 		let eof = Arc::new(AtomicBool::new(false));
 		let failed = Arc::new(AtomicBool::new(false));
-		let mut output = if info.sample_rate > 0 {
+		let active_sample_rate = if info.sample_rate > 0 {
+			info.sample_rate
+		} else {
+			companion_audio
+				.as_ref()
+				.map_or(0, |audio| audio.info().sample_rate)
+		};
+		let mut output = if active_sample_rate > 0 {
 			let controls = output::Controls {
 				cancelled: session.cancelled.clone(),
 				paused: session.paused.clone(),
@@ -854,8 +987,8 @@ fn play_decoded(
 				#[cfg(test)]
 				{
 					Some(output::synthetic(
-						info.sample_rate,
-						info.sample_rate as usize,
+						active_sample_rate,
+						active_sample_rate as usize,
 						controls,
 					))
 				}
@@ -865,9 +998,9 @@ fn play_decoded(
 				}
 			} else {
 				Some(output::open(
-					info.sample_rate,
+					active_sample_rate,
 					selected_output,
-					info.sample_rate as usize,
+					active_sample_rate as usize,
 					controls,
 				)?)
 			}
@@ -913,7 +1046,7 @@ fn play_decoded(
 				continue 'seek;
 			}
 			if failed.load(Ordering::Acquire) {
-				return Err("Video audio output stopped");
+				return Err("video-error-audio-stopped");
 			}
 			let now = Instant::now();
 			let elapsed = now.duration_since(last_tick).as_secs_f64();
@@ -923,7 +1056,7 @@ fn play_decoded(
 				wall += elapsed;
 			}
 			let audio_position = target
-				+ position.load(Ordering::Acquire) as f64 / f64::from(info.sample_rate.max(1));
+				+ position.load(Ordering::Acquire) as f64 / f64::from(active_sample_rate.max(1));
 			let audio_drained = audio_ended
 				&& pending_audio.is_none()
 				&& position.load(Ordering::Acquire) >= queued_audio;
@@ -953,7 +1086,7 @@ fn play_decoded(
 			}
 			let finished = video_ended && audio_drained && frames.is_empty();
 			if finished && preview_needed {
-				return Err("Video has no playable pictures; retry or open the original");
+				return Err("video-error-no-pictures");
 			}
 			let mut changed = false;
 			if let Ok(mut update) = session.update.lock() {
@@ -974,6 +1107,7 @@ fn play_decoded(
 				update.state = state;
 				update.position = current.min(info.duration);
 				update.duration = info.duration;
+				update.has_audio = Some(active_sample_rate > 0);
 				if frame.is_some() {
 					session.startup.progressed();
 					session.startup.first_picture.store(true, Ordering::Release);
@@ -1015,7 +1149,7 @@ fn play_decoded(
 				&& now.duration_since(preview_started) > Duration::from_secs(15))
 				|| (!preview_needed && now.duration_since(last_progress) > Duration::from_secs(15))
 			{
-				return Err("Video buffering stalled; retry or download to play externally");
+				return Err(source::STALL_TIMEOUT);
 			}
 			if let Some((samples, offset)) = &mut pending_audio {
 				let output = output.as_mut().ok_or("Unexpected video audio track")?;
@@ -1030,7 +1164,17 @@ fn play_decoded(
 			let mut decoded = false;
 			// Request each track independently so short/missing audio cannot hold video EOF hostage.
 			if !audio_ended && !paused && pending_audio.is_none() {
-				let sample = decoder.poll_audio()?;
+				let sample = if let Some(audio) = &mut companion_audio {
+					match audio.poll_audio() {
+						Ok(sample) => sample,
+						Err(_) => {
+							companion_audio = None;
+							Ready(None)
+						}
+					}
+				} else {
+					decoder.poll_audio()?
+				};
 				decoded |= sample.is_ready();
 				match sample {
 					Ready(Some(Sample::Audio {
@@ -1038,18 +1182,25 @@ fn play_decoded(
 						frames: samples,
 					})) => {
 						let packet_start =
-							((pts - target) * f64::from(info.sample_rate)).round() as i64;
+							((pts - target) * f64::from(active_sample_rate)).round() as i64;
 						let skip = (queued_audio as i64 - packet_start).max(0) as usize;
-						if packet_start > queued_audio as i64 + info.sample_rate as i64 * 2 {
-							return Err("Unsupported video audio timing");
-						}
-						let gap = (packet_start - queued_audio as i64).max(0) as usize;
-						if gap > 0 {
-							let mut padded = vec![[0.; 2]; gap];
-							padded.extend_from_slice(&samples);
-							pending_audio = Some((padded, 0));
-						} else if skip < samples.len() {
-							pending_audio = Some((samples, skip));
+						if packet_start > queued_audio as i64 + active_sample_rate as i64 * 2 {
+							if companion_audio.is_some() {
+								companion_audio = None;
+								audio_ended = true;
+								eof.store(true, Ordering::Release);
+							} else {
+								return Err("Unsupported video audio timing");
+							}
+						} else {
+							let gap = (packet_start - queued_audio as i64).max(0) as usize;
+							if gap > 0 {
+								let mut padded = vec![[0.; 2]; gap];
+								padded.extend_from_slice(&samples);
+								pending_audio = Some((padded, 0));
+							} else if skip < samples.len() {
+								pending_audio = Some((samples, skip));
+							}
 						}
 					}
 					Ready(None) => {
@@ -1602,6 +1753,104 @@ mod tests {
 			assert_eq!(session.update.lock().unwrap().state, VideoState::Ended);
 			assert!(session.update.lock().unwrap().position > 2.8);
 		}
+	}
+
+	#[test]
+	fn provider_occlusion_hides_under_overlapping_popouts_and_standalone_keeps_33ms_pump() {
+		let ctx = eframe::egui::Context::default();
+		let clip = eframe::egui::Rect::from_min_size(
+			eframe::egui::pos2(100.0, 100.0),
+			eframe::egui::vec2(400.0, 225.0),
+		);
+		let mut occluded_overlapping = false;
+		let mut occluded_disjoint = false;
+		let mut occluded_middle_inline = false;
+		let mut occluded_middle_expanded = false;
+		let mut occluded_resize = false;
+		ctx.run_ui(
+			eframe::egui::RawInput {
+				screen_rect: Some(eframe::egui::Rect::from_min_size(
+					eframe::egui::Pos2::ZERO,
+					eframe::egui::vec2(1200.0, 800.0),
+				)),
+				..Default::default()
+			},
+			|_| {
+				eframe::egui::Area::new(eframe::egui::Id::unique("user-profile-popout"))
+					.order(eframe::egui::Order::Foreground)
+					.fixed_pos(eframe::egui::pos2(200.0, 150.0))
+					.show(&ctx, |ui| {
+						ui.allocate_exact_size(
+							eframe::egui::vec2(260.0, 300.0),
+							eframe::egui::Sense::hover(),
+						);
+					});
+				occluded_overlapping = provider_occluded(&ctx, Some(clip), false);
+				let disjoint = eframe::egui::Rect::from_min_size(
+					eframe::egui::pos2(800.0, 500.0),
+					eframe::egui::vec2(200.0, 150.0),
+				);
+				occluded_disjoint = provider_occluded(&ctx, Some(disjoint), false);
+			},
+		)
+		.drop_without_applying_deltas();
+		assert!(occluded_overlapping);
+		assert!(!occluded_disjoint);
+
+		let ctx2 = eframe::egui::Context::default();
+		ctx2.run_ui(
+			eframe::egui::RawInput {
+				screen_rect: Some(eframe::egui::Rect::from_min_size(
+					eframe::egui::Pos2::ZERO,
+					eframe::egui::vec2(1200.0, 800.0),
+				)),
+				..Default::default()
+			},
+			|_| {
+				eframe::egui::Area::new(eframe::egui::Id::unique("floating-window"))
+					.order(eframe::egui::Order::Middle)
+					.fixed_pos(eframe::egui::pos2(120.0, 120.0))
+					.show(&ctx2, |ui| {
+						ui.allocate_exact_size(
+							eframe::egui::vec2(200.0, 150.0),
+							eframe::egui::Sense::hover(),
+						);
+					});
+				eframe::egui::Area::new(eframe::egui::Id::unique(("window-resize", 0usize)))
+					.order(eframe::egui::Order::Foreground)
+					.fixed_pos(eframe::egui::pos2(0.0, 0.0))
+					.show(&ctx2, |ui| {
+						ui.allocate_exact_size(
+							eframe::egui::vec2(1200.0, 8.0),
+							eframe::egui::Sense::hover(),
+						);
+					});
+				occluded_middle_inline = provider_occluded(&ctx2, Some(clip), false);
+				occluded_middle_expanded = provider_occluded(&ctx2, Some(clip), true);
+				let top_edge = eframe::egui::Rect::from_min_size(
+					eframe::egui::pos2(600.0, 0.0),
+					eframe::egui::vec2(200.0, 100.0),
+				);
+				occluded_resize = provider_occluded(&ctx2, Some(top_edge), false);
+			},
+		)
+		.drop_without_applying_deltas();
+		assert!(occluded_middle_inline);
+		assert!(!occluded_middle_expanded);
+		assert!(!occluded_resize);
+
+		assert_eq!(
+			provider_repaint_interval(true, VideoState::Playing, false),
+			Duration::from_millis(33)
+		);
+		assert_eq!(
+			provider_repaint_interval(true, VideoState::Loading, false),
+			Duration::from_millis(33)
+		);
+		assert_eq!(
+			provider_repaint_interval(true, VideoState::Paused, true),
+			Duration::from_millis(250)
+		);
 	}
 }
 

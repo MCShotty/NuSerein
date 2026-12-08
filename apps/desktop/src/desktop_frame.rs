@@ -838,6 +838,7 @@ impl Desktop {
 					&& !self.state.demo
 					&& !self.confirming_close
 					&& !self.confirming_logout
+					&& self.confirming_forget.is_none()
 					&& self.state.auth == AuthState::Authenticated
 					&& self.state.verification().is_none(),
 			);

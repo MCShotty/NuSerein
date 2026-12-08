@@ -704,6 +704,61 @@ failed:
     return NULL;
 }
 
+void *serein_media_open_audio(void *reader, SereinMediaRead read, SereinMediaSeek seek,
+                              SereinMediaInfo *info)
+{
+    if (!reader || !read || !seek || !info) return NULL;
+    memset(info, 0, sizeof(*info));
+    SereinMedia *media = calloc(1, sizeof(*media));
+    if (!media) return NULL;
+    media->video_stream = media->audio_stream = -1;
+    uint8_t *buffer = av_malloc(65536);
+    if (!buffer) goto failed;
+    media->io = avio_alloc_context(buffer, 65536, 0, reader, read, NULL, seek);
+    if (!media->io) { av_free(buffer); goto failed; }
+    media->format = avformat_alloc_context();
+    if (!media->format) goto failed;
+    media->format->pb = media->io;
+    media->format->flags |= AVFMT_FLAG_CUSTOM_IO;
+    media->format->probesize = 1024 * 1024;
+    media->format->max_analyze_duration = 500000;
+    media->format->max_streams = 8;
+    media->format->max_index_size = 1024 * 1024;
+    AVDictionary *options = NULL;
+    av_dict_set(&options, "format_whitelist", "mov,matroska,webm", 0);
+    av_dict_set(&options, "protocol_whitelist", "", 0);
+    const int opened = avformat_open_input(&media->format, NULL, NULL, &options);
+    av_dict_free(&options);
+    if (opened < 0 || !media->format || media->format->nb_streams > 8) goto failed;
+    media->audio_stream = av_find_best_stream(media->format, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0);
+    if (media->audio_stream < 0) goto failed;
+    AVStream *stream = media->format->streams[media->audio_stream];
+    AVCodecParameters *audio = stream->codecpar;
+    if (audio->ch_layout.nb_channels < 1 || audio->ch_layout.nb_channels > 8 ||
+        audio->sample_rate < 8000 || audio->sample_rate > 192000 ||
+        audio->extradata_size < 0 || audio->extradata_size > 65536) goto failed;
+    media->duration = media->format->duration > 0 ? media->format->duration / (double)AV_TIME_BASE :
+        stream->duration > 0 ? stream->duration * av_q2d(stream->time_base) : 0;
+    if (!isfinite(media->duration) || media->duration <= 0 || media->duration > 7200) goto failed;
+    const AVCodec *implementation = avcodec_find_decoder(audio->codec_id);
+    if (!implementation) goto failed;
+    media->audio = avcodec_alloc_context3(implementation);
+    media->audio_frame = av_frame_alloc();
+    if (!media->audio || !media->audio_frame || avcodec_parameters_to_context(media->audio, audio) < 0) goto failed;
+    media->audio->thread_count = 1;
+    media->audio->max_samples = 65536;
+    media->audio->pkt_timebase = stream->time_base;
+    if (avcodec_open2(media->audio, implementation, NULL) < 0) goto failed;
+    media->packet = av_packet_alloc();
+    if (!media->packet) goto failed;
+    info->sample_rate = 48000;
+    info->duration = media->duration;
+    return media;
+failed:
+    serein_media_close(media);
+    return NULL;
+}
+
 /* A first-frame hardware rejection restarts both tracks together. The player
  * receives a restart notification and retires its PCM ring before resuming. */
 static int media_software_fallback(SereinMedia *media)
@@ -731,7 +786,7 @@ static int media_software_fallback(SereinMedia *media)
 int serein_media_poll(void *pointer, int audio)
 {
     SereinMedia *media = pointer;
-    if (!media || (audio && !media->audio)) return 2;
+    if (!media || (audio && !media->audio) || (!audio && !media->video)) return 2;
     for (int step = 0; step < 16; step++) {
         if (audio) {
             if (media->audio_pending) return 1;
@@ -794,7 +849,7 @@ int serein_media_poll(void *pointer, int audio)
 int serein_media_video(void *pointer, SereinPicture *picture, uint8_t *output, size_t capacity, double *pts)
 {
     SereinMedia *media = pointer;
-    if (!media || !pts) return -1;
+    if (!media || !media->video || !pts) return -1;
     const int result = serein_decode_receive(media->video, picture, output, capacity);
     if (result == 1) {
         if (picture->pts == AV_NOPTS_VALUE) return -1;
@@ -866,10 +921,12 @@ int serein_media_seek(void *pointer, double seconds)
     if (avformat_seek_file(media->format, -1, INT64_MIN, (int64_t)(seconds * AV_TIME_BASE), INT64_MAX, 0) < 0) return -1;
     av_packet_unref(media->packet);
     media_clear_packets(media);
-    avcodec_flush_buffers(media->video->codec);
-    media->video->pending = 0;
-    av_frame_unref(media->video->frame);
-    av_frame_unref(media->video->downloaded);
+    if (media->video) {
+        avcodec_flush_buffers(media->video->codec);
+        media->video->pending = 0;
+        av_frame_unref(media->video->frame);
+        av_frame_unref(media->video->downloaded);
+    }
     if (media->audio) avcodec_flush_buffers(media->audio);
     media_reset_resampler(media);
     if (media->audio_frame) av_frame_unref(media->audio_frame);

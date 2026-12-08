@@ -1967,10 +1967,9 @@ impl SearchUi {
 		}
 		let matches = if let Some((_, _, attachment)) = &video.active {
 			preview.attachments.contains(attachment)
-				|| preview
-					.embeds
-					.iter()
-					.any(|e| crate::embeds::native_video(e).as_ref() == Some(attachment))
+				|| preview.embeds.iter().enumerate().any(|(index, e)| {
+					crate::embeds::native_video_at(e, index).as_ref() == Some(attachment)
+				})
 		} else {
 			let provider = video.provider.as_ref()?;
 			provider.generation == state.generation

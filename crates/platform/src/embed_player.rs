@@ -8,8 +8,9 @@ use std::{
 };
 
 pub(super) const LOAD_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const MAX_POSITION: f64 = 86400.0 * 30.0;
 pub(super) const WRAPPER: &str = "serein-player://localhost/";
-pub(super) const APP_BASE: &str = "https://github.com/ViceVerse-cz/Serein/player/";
+pub(super) const APP_BASE: &str = "https://github.com/MCShotty/NuSerein/player/";
 
 #[cfg(target_os = "linux")]
 #[path = "embed_player_linux.rs"]
@@ -68,7 +69,7 @@ pub(super) fn status_message(raw: &str) -> Option<PlaybackStatus> {
 	}
 	let data: serde_json::Value = serde_json::from_str(raw).ok()?;
 	let position = data.get("position")?.as_f64()?;
-	if !position.is_finite() || !(0.0..=86400.0).contains(&position) {
+	if !position.is_finite() || !(0.0..=MAX_POSITION).contains(&position) {
 		return None;
 	}
 	let state = match data.get("state")?.as_str()? {
@@ -162,6 +163,51 @@ pub struct Bounds {
 	pub height: u32,
 }
 
+/// Best-effort cleanup of abandoned WebView2/WKWebView temp profiles left by prior crashes
+/// or Windows file locks on drop. Skips recent entries so active conversions are untouched.
+#[cfg(not(target_os = "linux"))]
+fn cleanup_stale_storage(keep: std::path::PathBuf) {
+	let _ = std::thread::Builder::new()
+		.name("serein-video-cleanup".into())
+		.spawn(move || {
+			let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+				return;
+			};
+			let max_age = Duration::from_secs(3600);
+			let mut removed = 0usize;
+			for entry in entries.flatten() {
+				if removed >= 32 {
+					break;
+				}
+				let path = entry.path();
+				if path == keep {
+					continue;
+				}
+				let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+					continue;
+				};
+				if !name.starts_with("serein-video-") {
+					continue;
+				}
+				let Ok(meta) = entry.metadata() else {
+					continue;
+				};
+				if !meta.is_dir() {
+					continue;
+				}
+				if meta
+					.modified()
+					.ok()
+					.and_then(|modified| modified.elapsed().ok())
+					.is_some_and(|age| age >= max_age)
+				{
+					let _ = std::fs::remove_dir_all(&path);
+					removed += 1;
+				}
+			}
+		});
+}
+
 #[cfg(not(target_os = "linux"))]
 pub struct ProviderPlayer {
 	view: wry::WebView,
@@ -172,6 +218,7 @@ pub struct ProviderPlayer {
 	progress: std::cell::RefCell<Progress>,
 	visible: std::cell::Cell<bool>,
 	visibility_applied: std::cell::Cell<bool>,
+	last_bounds: std::cell::Cell<Option<(Bounds, Bounds)>>,
 	#[cfg(target_os = "macos")]
 	clip: objc2::rc::Retained<objc2_app_kit::NSView>,
 }
@@ -190,13 +237,17 @@ impl ProviderPlayer {
 			.prefix("serein-video-")
 			.tempdir()
 			.map_err(|_| "video-provider-load-failed")?;
+		cleanup_stale_storage(storage.path().to_path_buf());
 		let mut context = wry::WebContext::new(Some(storage.path().to_owned()));
 		let builder = wry::WebViewBuilder::new_with_web_context(&mut context)
 			.with_incognito(true)
 			.with_visible(false)
 			.with_devtools(false)
 			.with_autoplay(true)
-			.with_permission_handler(|_| wry::PermissionResponse::Deny)
+			.with_permission_handler(|kind| match kind {
+				wry::PermissionKind::Autoplay => wry::PermissionResponse::Allow,
+				_ => wry::PermissionResponse::Deny,
+			})
 			.with_navigation_handler(move |url| allowed_navigation(&url, &selected))
 			.with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
 			.with_download_started_handler(|_, _| false)
@@ -245,11 +296,15 @@ impl ProviderPlayer {
 			progress: Default::default(),
 			visible: std::cell::Cell::new(false),
 			visibility_applied: std::cell::Cell::new(false),
+			last_bounds: std::cell::Cell::new(None),
 			#[cfg(target_os = "macos")]
 			clip,
 		})
 	}
 	pub fn set_bounds(&self, full: Bounds, clip: Bounds) -> Result<(), &'static str> {
+		if self.last_bounds.get() == Some((full, clip)) {
+			return Ok(());
+		}
 		#[cfg(target_os = "windows")]
 		{
 			self.view
@@ -262,6 +317,7 @@ impl ProviderPlayer {
 		}
 		#[cfg(target_os = "macos")]
 		macos::bounds(&self.view, &self.clip, full, clip)?;
+		self.last_bounds.set(Some((full, clip)));
 		Ok(())
 	}
 	pub fn set_visible(&self, visible: bool) -> Result<(), &'static str> {
@@ -279,9 +335,14 @@ impl ProviderPlayer {
 			self.visibility_applied.set(ready);
 		}
 		if changed {
+			#[cfg(target_os = "macos")]
+			self.clip.setHidden(!visible);
 			self.view
 				.set_visible(visible)
 				.map_err(|_| "video-provider-load-failed")?;
+			if !visible {
+				let _ = self.view.focus_parent();
+			}
 		}
 		Ok(())
 	}
@@ -328,9 +389,11 @@ fn windows_clip(view: &wry::WebView, full: Bounds, clip: Bounds) -> Result<(), &
 #[cfg(target_os = "macos")]
 #[path = "embed_player_macos.rs"]
 mod macos;
-#[cfg(target_os = "macos")]
+#[cfg(not(target_os = "linux"))]
 impl Drop for ProviderPlayer {
 	fn drop(&mut self) {
+		let _ = self.view.focus_parent();
+		#[cfg(target_os = "macos")]
 		self.clip.removeFromSuperview();
 	}
 }
@@ -397,5 +460,15 @@ mod tests {
 			&YouTubeVideo::new("synthet1c01", 12).unwrap().embed_url(),
 			&video
 		));
+	}
+
+	#[test]
+	fn livestream_positions_past_24h_and_repo_origin_are_accepted() {
+		assert_eq!(APP_BASE, "https://github.com/MCShotty/NuSerein/player/");
+		assert!(wrapper_url(APP_BASE));
+		let long_stream = status_message(r#"{"state":"playing","position":100000.5,"error":0}"#)
+			.expect(">24h livestream position should be accepted");
+		assert_eq!(long_stream.state, PlaybackState::Playing);
+		assert_eq!(long_stream.position, 100000.5);
 	}
 }

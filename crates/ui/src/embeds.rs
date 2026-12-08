@@ -292,22 +292,31 @@ enum PlaybackTarget {
 	YouTube(model::YouTubeVideo),
 	External,
 }
-fn playback_target(embed: &Embed) -> PlaybackTarget {
-	if let Some(clip) = native_media(embed) {
-		PlaybackTarget::Native(Box::new(clip))
-	} else if let Some(target) = youtube_video(embed) {
+fn playback_target(embed: &Embed, index: usize) -> PlaybackTarget {
+	let direct_native = embed
+		.video
+		.as_ref()
+		.and_then(|video| video.url.as_deref())
+		.and_then(crate::video::embedded_video_candidate)
+		.is_some();
+	if !direct_native && let Some(target) = youtube_video(embed) {
 		PlaybackTarget::YouTube(target)
+	} else if let Some(clip) = native_media(embed, index) {
+		PlaybackTarget::Native(Box::new(clip))
 	} else {
 		PlaybackTarget::External
 	}
 }
 pub(crate) fn native_video(embed: &Embed) -> Option<model::Attachment> {
-	match playback_target(embed) {
+	native_video_at(embed, 0)
+}
+pub(crate) fn native_video_at(embed: &Embed, index: usize) -> Option<model::Attachment> {
+	match playback_target(embed, index) {
 		PlaybackTarget::Native(clip) => Some(*clip),
 		_ => None,
 	}
 }
-fn native_media(embed: &Embed) -> Option<model::Attachment> {
+fn native_media(embed: &Embed, index: usize) -> Option<model::Attachment> {
 	if embed.kind == "gifv" {
 		return None;
 	}
@@ -346,7 +355,7 @@ fn native_media(embed: &Embed) -> Option<model::Attachment> {
 	let poster = embed.image.as_ref().or(embed.thumbnail.as_ref());
 	let (width, height) = view_dimensions(video, poster);
 	Some(model::Attachment {
-		id: model::Id(0),
+		id: model::Id(index as u64 + 1),
 		filename: embed
 			.provider
 			.as_ref()
@@ -668,8 +677,10 @@ fn social_post(embed: &Embed) -> bool {
 						| "vxtwitter.com" | "fixvx.com"
 						| "bsky.app" | "reddit.com"
 						| "www.reddit.com" | "old.reddit.com"
-						| "redd.it" | "instagram.com"
-						| "www.instagram.com"
+						| "m.reddit.com" | "sh.reddit.com"
+						| "new.reddit.com" | "redd.it"
+						| "instagram.com" | "www.instagram.com"
+						| "m.instagram.com"
 						| "oginstagram.com"
 						| "www.oginstagram.com"
 				)
@@ -678,6 +689,15 @@ fn social_post(embed: &Embed) -> bool {
 }
 
 pub(crate) fn youtube_video(embed: &Embed) -> Option<model::YouTubeVideo> {
+	// Bot rich/link/article cards linking to YouTube without a video payload should keep
+	// their normal image preview instead of being hijacked into a YouTube video poster.
+	if embed.video.is_none()
+		&& matches!(
+			embed.kind.as_str(),
+			"rich" | "article" | "link" | "image" | "gifv"
+		) {
+		return None;
+	}
 	[
 		embed.url.as_deref(),
 		embed.video.as_ref().and_then(|video| video.url.as_deref()),
@@ -703,19 +723,20 @@ fn youtube_target(raw: &str) -> Option<model::YouTubeVideo> {
 		.find(|(key, _)| key == "v")
 		.map(|(_, value)| value.into_owned());
 	let id = match url.host_str()? {
-		"youtu.be" => url.path().strip_prefix('/')?,
+		"youtu.be" => url.path().strip_prefix('/')?.trim_end_matches('/'),
 		"youtube.com"
 		| "www.youtube.com"
 		| "m.youtube.com"
 		| "music.youtube.com"
 		| "youtube-nocookie.com"
 		| "www.youtube-nocookie.com" => {
-			if url.path() == "/watch" {
+			if url.path().trim_end_matches('/') == "/watch" {
 				query_id.as_deref()?
 			} else {
 				["/embed/", "/shorts/", "/live/"]
 					.into_iter()
 					.find_map(|prefix| url.path().strip_prefix(prefix))?
+					.trim_end_matches('/')
 			}
 		}
 		_ => return None,
@@ -754,24 +775,59 @@ fn web_video(embed: &Embed) -> bool {
 	let id = |id: &str| {
 		let id = id.trim_end_matches('/');
 		!id.is_empty()
+			&& id.len() <= 128
 			&& id
 				.bytes()
 				.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 	};
-	match url.host_str() {
-		Some(
-			"instagram.com"
-			| "www.instagram.com"
-			| "m.instagram.com"
-			| "oginstagram.com"
-			| "www.oginstagram.com",
-		) => ["/reel/", "/reels/", "/tv/"]
-			.into_iter()
-			.any(|prefix| url.path().strip_prefix(prefix).is_some_and(id)),
-		Some("reddit.com" | "www.reddit.com" | "old.reddit.com") => {
-			url.path().strip_prefix("/mediaembed/").is_some_and(id)
-		}
-		Some("v.redd.it") => url.path().strip_prefix('/').is_some_and(id),
+	let user = |s: &str| {
+		!s.is_empty()
+			&& s.len() <= 64
+			&& s.bytes()
+				.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+	};
+	let parts: Vec<_> = url
+		.path()
+		.trim_end_matches('/')
+		.strip_prefix('/')
+		.map(|rest| rest.split('/').collect())
+		.unwrap_or_default();
+	match (url.host_str(), parts.as_slice()) {
+		(
+			Some(
+				"instagram.com"
+				| "www.instagram.com"
+				| "m.instagram.com"
+				| "oginstagram.com"
+				| "www.oginstagram.com",
+			),
+			["reel" | "reels" | "tv", code],
+		) => id(code),
+		(
+			Some(
+				"instagram.com"
+				| "www.instagram.com"
+				| "m.instagram.com"
+				| "oginstagram.com"
+				| "www.oginstagram.com",
+			),
+			[account, "reel" | "reels" | "tv", code],
+		) => user(account) && id(code),
+		(
+			Some(
+				"reddit.com" | "www.reddit.com" | "old.reddit.com" | "m.reddit.com"
+				| "sh.reddit.com" | "new.reddit.com",
+			),
+			["mediaembed" | "video", code],
+		) => id(code),
+		(
+			Some(
+				"reddit.com" | "www.reddit.com" | "old.reddit.com" | "m.reddit.com"
+				| "sh.reddit.com" | "new.reddit.com",
+			),
+			["r", sub, "s", code],
+		) => id(sub) && id(code),
+		(Some("v.redd.it"), [code]) => id(code),
 		_ => false,
 	}
 }
@@ -789,9 +845,9 @@ fn youtube_start(raw: &str) -> Option<u32> {
 				return None;
 			}
 			let factor = match byte {
-				b'h' => 3600,
-				b'm' => 60,
-				b's' => 1,
+				b'h' | b'H' => 3600,
+				b'm' | b'M' => 60,
+				b's' | b'S' => 1,
 				_ => return None,
 			};
 			total = total.checked_add(value.checked_mul(factor)?)?;
@@ -1202,6 +1258,7 @@ fn browser_video_preview(
 	{
 		if let Some(provider) = provider {
 			video.open_provider(message, provider, target, state.generation);
+			video.set_provider_dimensions(view_dimensions(embed.video.as_ref(), Some(poster)));
 		} else {
 			*opening = Some(target);
 		}
@@ -1362,7 +1419,7 @@ pub fn show(
 				ui.add_space(6.0);
 				return;
 			}
-			let (native, provider) = match playback_target(embed) {
+			let (native, provider) = match playback_target(embed, index) {
 				PlaybackTarget::Native(clip) => (Some(clip), None),
 				PlaybackTarget::YouTube(target) => (None, Some(target)),
 				PlaybackTarget::External => (None, None),
@@ -1583,7 +1640,7 @@ pub fn show(
 						let stage = egui::Rect::from_min_size(ui.cursor().min, size);
 						if let Some(poster) = poster {
 							ui.scope_builder(egui::UiBuilder::new().max_rect(stage), |ui| {
-								images.show_media(ui, poster, size, demo, Surface::Banner);
+								images.show_media(ui, poster, size, demo, Surface::Inline);
 							});
 						}
 						ui.scope_builder(egui::UiBuilder::new().max_rect(stage), |ui| {
@@ -1648,6 +1705,7 @@ pub fn show(
 						.clicked() && let Some(source) = provider_source(embed)
 					{
 						video.open_provider(message, target.clone(), source, state.generation);
+						video.set_provider_dimensions(view_dimensions(embed.video.as_ref(), None));
 					}
 					if !playable
 						&& provider.is_none()
@@ -3397,6 +3455,91 @@ mod tests {
 			false,
 			None
 		));
+	}
+
+	#[test]
+	fn youtube_trailing_slashes_uppercase_start_rich_cards_and_unique_video_ids() {
+		for (url, start) in [
+			("https://youtu.be/fT6TIXnmv-s/", 0),
+			("https://www.youtube.com/shorts/fT6TIXnmv-s/", 0),
+			("https://www.youtube.com/live/fT6TIXnmv-s/", 0),
+			("https://www.youtube-nocookie.com/embed/fT6TIXnmv-s/", 0),
+			("https://youtu.be/fT6TIXnmv-s/?t=1H2M3S", 3723),
+		] {
+			assert_eq!(
+				youtube_video(&Embed {
+					kind: "video".into(),
+					url: Some(url.into()),
+					..Default::default()
+				}),
+				model::YouTubeVideo::new("fT6TIXnmv-s", start),
+				"{url}"
+			);
+		}
+		// Bot rich cards linking to YouTube without a video payload keep their image preview.
+		let bot_card = Embed {
+			kind: "rich".into(),
+			url: Some("https://youtu.be/fT6TIXnmv-s".into()),
+			image: Some(model::EmbedMedia {
+				url: Some("https://cdn.discordapp.com/attachments/1/2/banner.png".into()),
+				width: 640,
+				height: 360,
+				..Default::default()
+			}),
+			..Default::default()
+		};
+		assert!(youtube_video(&bot_card).is_none());
+		assert!(matches!(
+			playback_target(&bot_card, 0),
+			PlaybackTarget::External
+		));
+
+		// YouTube embed with a proxy URL on video.proxy_url stays YouTube instead of FFmpeg.
+		let proxied_yt = Embed {
+			kind: "video".into(),
+			url: Some("https://www.youtube.com/watch?v=fT6TIXnmv-s".into()),
+			video: Some(model::EmbedMedia {
+				url: None,
+				proxy_url: Some(
+					"https://media.discordapp.net/external/h/https/example.org/clip.mp4".into(),
+				),
+				..Default::default()
+			}),
+			..Default::default()
+		};
+		assert!(matches!(
+			playback_target(&proxied_yt, 0),
+			PlaybackTarget::YouTube(_)
+		));
+
+		// Multiple video embeds in one message get distinct synthetic attachment IDs.
+		let clip_embed = Embed {
+			kind: "video".into(),
+			video: Some(model::EmbedMedia {
+				url: Some("https://video.twimg.com/ext_tw_video/1/vid/clip.mp4".into()),
+				..Default::default()
+			}),
+			..Default::default()
+		};
+		let first = native_video_at(&clip_embed, 0).unwrap();
+		let second = native_video_at(&clip_embed, 1).unwrap();
+		assert_ne!(first.id, second.id);
+
+		// Mobile/new Reddit share links and Instagram user-prefixed reels classify as web video.
+		for url in [
+			"https://sh.reddit.com/r/rust/s/AbCdEf123",
+			"https://m.reddit.com/video/abc123",
+			"https://www.instagram.com/some.user/reel/Fixture/",
+		] {
+			assert!(
+				web_video(&Embed {
+					kind: "link".into(),
+					url: Some(url.into()),
+					..Default::default()
+				}),
+				"{url}"
+			);
+		}
 	}
 }
 
