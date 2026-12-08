@@ -35,7 +35,7 @@ mod avatars;
 #[cfg(feature = "demo")]
 pub use avatars::media::debug_heic_layout_check;
 pub use avatars::media::{Lane, MAX_FRAMES, Motion, Rendition, Size, fit_edge, is_motion_video};
-pub use avatars::{EMBED_EDGE, FRAME_EDGE, GifFrames};
+pub use avatars::{EMBED_EDGE, FRAME_EDGE, GifFrames, LoadFailure};
 mod browse_channels;
 mod categories;
 #[cfg(feature = "demo")]
@@ -1268,6 +1268,15 @@ impl MessagingUi {
 		image: Option<egui::ColorImage>,
 	) {
 		self.avatars.accept(ctx, key, image);
+	}
+	pub fn accept_avatar_with_failure(
+		&mut self,
+		ctx: &egui::Context,
+		key: String,
+		image: Option<egui::ColorImage>,
+		failure: LoadFailure,
+	) {
+		self.avatars.accept_with_failure(ctx, key, image, failure);
 	}
 	pub fn accept_avatar_preview(
 		&mut self,

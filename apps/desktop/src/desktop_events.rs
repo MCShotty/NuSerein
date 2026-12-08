@@ -127,8 +127,12 @@ impl Desktop {
 				}
 				let stage = result.stage;
 				if stage == avatars::DecodeStage::Settled {
-					self.messaging
-						.accept_avatar(ctx, result.key.clone(), result.image);
+					self.messaging.accept_avatar_with_failure(
+						ctx,
+						result.key.clone(),
+						result.image,
+						result.failure,
+					);
 					self.messaging
 						.accept_gif_animation(result.key, result.frames);
 				} else {

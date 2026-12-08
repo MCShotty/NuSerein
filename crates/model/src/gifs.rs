@@ -4,7 +4,7 @@ pub const GIF_PAGE_SIZE: usize = 50;
 pub const GIF_CATEGORIES: usize = 32;
 pub const MAX_GIF_BYTES: usize = 96 * 1024;
 pub const MAX_GIF_FAVORITES: usize = 100;
-const MAX_URL: usize = 512;
+const MAX_URL: usize = 2048;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Gif {
@@ -38,27 +38,60 @@ impl Gif {
 			&& valid_gif_favorite_source(&self.preview)
 			&& (1..=4096).contains(&self.width)
 			&& (1..=4096).contains(&self.height)
-			&& self.bytes() <= 2048
+			&& self.bytes() <= 4608
 	}
 }
 
-fn plain_https_path(url: &str, hosts: &[&str]) -> bool {
+fn has_dot_dot_segment(path: &str) -> bool {
+	path.split('/').any(|segment| {
+		segment == ".."
+			|| segment.eq_ignore_ascii_case("%2e%2e")
+			|| segment.eq_ignore_ascii_case("%2e.")
+			|| segment.eq_ignore_ascii_case(".%2e")
+	})
+}
+
+fn has_extension(url: &str, extensions: &[&str]) -> bool {
+	let path = url.split(['?', '#']).next().unwrap_or(url);
+	extensions.iter().any(|extension| {
+		path.len() >= extension.len()
+			&& path
+				.get(path.len() - extension.len()..)
+				.is_some_and(|tail| tail.eq_ignore_ascii_case(extension))
+	})
+}
+
+/// Admitted Discord external media proxy host (`images-ext-1.discordapp.net`, etc.).
+pub fn is_discord_images_ext_host(host: &str) -> bool {
+	host.strip_prefix("images-ext-")
+		.and_then(|rest| rest.strip_suffix(".discordapp.net"))
+		.is_some_and(|digits| {
+			(1..=2).contains(&digits.len())
+				&& digits.bytes().all(|b| b.is_ascii_digit())
+				&& digits != "0"
+				&& digits != "00"
+		})
+}
+
+fn https_path(url: &str, hosts: &[&str], allow_query: bool) -> bool {
 	url.len() <= MAX_URL
 		&& url
 			.bytes()
-			.all(|b| b.is_ascii_graphic() && b != b'\\' && b != b'?' && b != b'#')
-		&& !url.contains("..")
+			.all(|b| b.is_ascii_graphic() && b != b'\\' && b != b'#' && (allow_query || b != b'?'))
 		&& hosts.iter().any(|host| {
 			url.strip_prefix("https://")
 				.and_then(|rest| rest.strip_prefix(host))
 				.and_then(|rest| rest.strip_prefix('/'))
-				.is_some_and(|path| !path.is_empty() && !path.starts_with('/'))
+				.is_some_and(|rest| {
+					let path = rest.split('?').next().unwrap_or(rest);
+					!path.is_empty() && !path.starts_with('/') && !has_dot_dot_segment(path)
+				})
 		})
 }
 
 /// KLIPY results and previously saved Tenor favorites may be shared.
 pub fn valid_gif_url(url: &str) -> bool {
-	plain_https_path(
+	https_path(
 		url,
 		&[
 			"klipy.com",
@@ -67,63 +100,69 @@ pub fn valid_gif_url(url: &str) -> bool {
 			"static2.klipy.com",
 			"tenor.com",
 			"media.tenor.com",
+			"media1.tenor.com",
 		],
+		false,
 	)
 }
 
 /// Allow only provider media hosts and supported image formats.
 pub fn valid_gif_preview(url: &str) -> bool {
-	(plain_https_path(url, &["media.tenor.com", "c.tenor.com"])
-		&& (url.ends_with(".png") || url.ends_with(".gif")))
-		|| (plain_https_path(
-			url,
-			&["static.klipy.com", "static1.klipy.com", "static2.klipy.com"],
-		) && [".png", ".gif", ".jpg", ".jpeg", ".webp"]
-			.iter()
-			.any(|extension| url.ends_with(extension)))
-}
-
-/// Retain synchronized video metadata without enabling network preview decoding.
-pub fn valid_gif_video_source(url: &str) -> bool {
-	plain_https_path(
+	https_path(
 		url,
 		&[
 			"media.tenor.com",
+			"media1.tenor.com",
 			"c.tenor.com",
 			"static.klipy.com",
 			"static1.klipy.com",
 			"static2.klipy.com",
 		],
-	) && [".mp4", ".webm", ".mov"]
-		.iter()
-		.any(|extension| url.ends_with(extension))
+		true,
+	) && has_extension(url, &[".png", ".gif", ".jpg", ".jpeg", ".webp"])
+}
+
+/// Retain synchronized video metadata without enabling network preview decoding.
+pub fn valid_gif_video_source(url: &str) -> bool {
+	https_path(
+		url,
+		&[
+			"media.tenor.com",
+			"media1.tenor.com",
+			"c.tenor.com",
+			"static.klipy.com",
+			"static1.klipy.com",
+			"static2.klipy.com",
+		],
+		true,
+	) && has_extension(url, &[".mp4", ".webm", ".mov"])
 }
 
 /// Discord attachment or proxied media, as stored by GIFs favorited from messages.
 /// Signed attachment queries are kept verbatim; they are part of the address.
 pub fn valid_discord_media_url(url: &str) -> bool {
-	url.len() <= MAX_URL
-		&& url
+	if url.len() > MAX_URL
+		|| !url
 			.bytes()
 			.all(|b| b.is_ascii_graphic() && b != b'\\' && b != b'#')
-		&& !url.contains("..")
-		&& [
-			"cdn.discordapp.com",
-			"media.discordapp.net",
-			"images-ext-1.discordapp.net",
-			"images-ext-2.discordapp.net",
-		]
-		.iter()
-		.any(|host| {
-			url.strip_prefix("https://")
-				.and_then(|rest| rest.strip_prefix(host))
-				.and_then(|rest| rest.strip_prefix('/'))
-				.is_some_and(|path| {
-					let path = path.split('?').next().unwrap_or(path);
-					(path.starts_with("attachments/") || path.starts_with("external/"))
-						&& !path.ends_with('/')
-				})
-		})
+	{
+		return false;
+	}
+	let Some((host, rest)) = url
+		.strip_prefix("https://")
+		.and_then(|rest| rest.split_once('/'))
+	else {
+		return false;
+	};
+	if !matches!(host, "cdn.discordapp.com" | "media.discordapp.net")
+		&& !is_discord_images_ext_host(host)
+	{
+		return false;
+	}
+	let path = rest.split('?').next().unwrap_or(rest);
+	(path.starts_with("attachments/") || path.starts_with("external/"))
+		&& !path.ends_with('/')
+		&& !has_dot_dot_segment(path)
 }
 
 /// A favorite may share any bounded HTTPS page. This does not authorize fetching it;
@@ -161,10 +200,7 @@ pub fn valid_gif_favorite_source(url: &str) -> bool {
 
 /// Discord's favorite format: 2 for a video clip, 1 for an image.
 pub fn gif_source_is_video(url: &str) -> bool {
-	let path = url.split('?').next().unwrap_or(url);
-	[".mp4", ".webm", ".mov"]
-		.iter()
-		.any(|extension| path.ends_with(extension))
+	has_extension(url, &[".mp4", ".webm", ".mov"])
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -316,5 +352,50 @@ mod tests {
 		favorite = gif("bounded");
 		favorite.title.reserve(8192);
 		assert!(!favorite.valid());
+	}
+
+	#[test]
+	fn tenor_subdomains_case_insensitive_extensions_long_urls_and_double_dot_filenames_are_allowed()
+	{
+		assert!(valid_gif_url("https://media1.tenor.com/m/abc/tenor.gif"));
+		assert!(valid_gif_preview(
+			"https://media1.tenor.com/m/abc/tenor.WEBP?itemid=1"
+		));
+		assert!(valid_gif_preview(
+			"https://media.tenor.com/m/abc/poster.JPG"
+		));
+		assert!(valid_gif_video_source(
+			"https://media1.tenor.com/m/abc/clip.MP4?v=1"
+		));
+		assert!(valid_gif_video_source(
+			"https://media.tenor.com/m/abc/clip.WEBM"
+		));
+		assert!(gif_source_is_video(
+			"https://media1.tenor.com/m/abc/clip.MP4?v=1"
+		));
+		assert!(valid_discord_media_url(
+			"https://cdn.discordapp.com/attachments/1/2/wait..what.GIF?ex=1&is=2&hm=3"
+		));
+		assert!(!valid_discord_media_url(
+			"https://cdn.discordapp.com/attachments/1/../secret.gif"
+		));
+		assert!(!valid_discord_media_url(
+			"https://cdn.discordapp.com/attachments/1/%2e%2e/secret.gif"
+		));
+		assert!(valid_discord_media_url(
+			"https://images-ext-3.discordapp.net/external/abcdefghijklmnop/https/media.giphy.com/media/1/giphy.mp4"
+		));
+		assert!(!is_discord_images_ext_host("images-ext-0.discordapp.net"));
+		assert!(!is_discord_images_ext_host("images-ext-100.discordapp.net"));
+		assert!(is_discord_images_ext_host("images-ext-12.discordapp.net"));
+		let long_signed = format!(
+			"https://cdn.discordapp.com/attachments/1/2/{}.gif?ex=1&is=2&hm=3",
+			"a".repeat(600)
+		);
+		assert!(valid_discord_media_url(&long_signed));
+		let mut long_fav = gif("long-fav");
+		long_fav.url = long_signed.clone();
+		long_fav.preview = long_signed;
+		assert!(long_fav.valid());
 	}
 }

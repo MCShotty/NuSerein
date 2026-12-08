@@ -5,7 +5,7 @@ use model::Id;
 use rasterlottie::{Animation as Lottie, RenderConfig, Renderer, Rgba8};
 use sha2::{Digest, Sha256};
 use std::{
-	collections::{BinaryHeap, VecDeque},
+	collections::{BinaryHeap, HashMap, VecDeque},
 	fs::{self, OpenOptions},
 	io::{self, Cursor, Read, Write},
 	path::{Path, PathBuf},
@@ -17,7 +17,7 @@ use std::{
 	time::{Duration, Instant, SystemTime},
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc as async_mpsc, watch};
-use ui::{Lane, Motion, Rendition, Size};
+use ui::{Lane, LoadFailure, Motion, Rendition, Size};
 
 const MAX_ENCODED: usize = 2 * 1024 * 1024;
 const MAX_ANIMATED_ENCODED: usize = 16 * 1024 * 1024;
@@ -27,6 +27,9 @@ const ANIMATION_CANVAS: u32 = 2048;
 const ANIMATION_ALLOC: u64 = 3 * 2048 * 2048 * 4;
 const QUEUED: usize = 1024;
 const RESULT_BYTES: usize = 128 * 1024 * 1024;
+const MAX_COOLDOWN_HOSTS: usize = 32;
+const MAX_RETRY_AFTER_SECS: f64 = 300.0;
+const CDN_USER_AGENT: &str = concat!("Serein/", env!("CARGO_PKG_VERSION"));
 fn is_animated_key(key: &str) -> bool {
 	if key.starts_with("anim:") {
 		return true;
@@ -84,13 +87,21 @@ fn lottie_key(key: &str) -> bool {
 	key.starts_with("embed:sticker-") && key.ends_with("-3")
 }
 fn media_encoded(rendition: &Rendition) -> usize {
+	let source = rendition.source.as_str();
 	let (width, height) = match rendition.size {
 		Size::Exact { width, height } => (width, height),
 		Size::Longest(edge) => (edge.get(), edge.get()),
 	};
 	match rendition.motion {
 		Motion::Animated => MAX_ANIMATED_ENCODED,
-		Motion::Still if ui::is_motion_video(rendition.source.as_str()) => MAX_ANIMATED_ENCODED,
+		Motion::Still if ui::is_motion_video(source) || is_provider_media(source) => {
+			MAX_ANIMATED_ENCODED
+		}
+		Motion::Still
+			if source.contains("/attachments/") || source.contains("/ephemeral-attachments/") =>
+		{
+			MAX_MEDIA_ENCODED
+		}
 		Motion::Still => {
 			(width as usize * height as usize * 3).clamp(MAX_ENCODED, MAX_MEDIA_ENCODED)
 		}
@@ -361,6 +372,7 @@ pub struct AvatarResult {
 	pub frames: ui::GifFrames,
 	pub error: Option<&'static str>,
 	pub stage: DecodeStage,
+	pub failure: LoadFailure,
 	// Stays charged until the UI has consumed or discarded the complete result.
 	_reservation: Option<OwnedSemaphorePermit>,
 }
@@ -409,6 +421,7 @@ impl ResultSender {
 			result.image = None;
 			result.frames = Vec::new();
 			result.error = Some("Decoded image exceeds the memory limit");
+			result.failure = LoadFailure::Permanent;
 		}
 		let bytes = result.bytes();
 		if bytes > RESULT_BYTES {
@@ -590,8 +603,17 @@ impl AvatarWorker {
 		*self.usage.borrow()
 	}
 	pub fn request(&self, key: String) -> bool {
-		(ui::emoji::bundled_svg(&key).is_some() || (!self.bundled_only && cdn_url(&key).is_some()))
-			&& self.requests.try_send(key).is_ok()
+		self.submit(key).is_ok()
+	}
+	pub fn submit(&self, key: String) -> Result<(), LoadFailure> {
+		let allowed = ui::emoji::bundled_svg(&key).is_some()
+			|| (!self.bundled_only && cdn_url(&key).is_some());
+		if !allowed {
+			return Err(LoadFailure::Permanent);
+		}
+		self.requests
+			.try_send(key)
+			.map_err(|_| LoadFailure::Transient)
 	}
 	pub fn poll(&mut self) -> Option<AvatarResult> {
 		let result = self.results.try_recv().ok()?;
@@ -630,54 +652,26 @@ fn clear_directory(root: Option<&Path>) -> Result<(), &'static str> {
 	}
 }
 
+fn has_ext(path: &str, expected: &str) -> bool {
+	let path = path.split(['?', '#']).next().unwrap_or(path);
+	path.rsplit_once('.')
+		.is_some_and(|(_, ext)| ext.eq_ignore_ascii_case(expected))
+}
+
+#[cfg(target_os = "windows")]
+fn is_heic_path(path: &str) -> bool {
+	has_ext(path, "heic") || has_ext(path, "heif")
+}
+
+fn is_provider_media(source: &str) -> bool {
+	(model::valid_gif_url(source) && has_ext(source, "gif")) || model::valid_gif_preview(source)
+}
+
 fn is_direct_gif_url(url: &str) -> bool {
-	if model::valid_gif_url(url) && url.split('?').next().is_some_and(|p| p.ends_with(".gif")) {
-		return true;
-	}
-	let Ok(parsed) = url::Url::parse(url) else {
-		return false;
-	};
-	if parsed.scheme() != "https"
-		|| !parsed.username().is_empty()
-		|| parsed.password().is_some()
-		|| parsed.port().is_some()
-		|| parsed.fragment().is_some()
-	{
+	if !has_ext(url, "gif") {
 		return false;
 	}
-	let Some(host) = parsed.host_str() else {
-		return false;
-	};
-	if !matches!(host, "cdn.discordapp.com" | "media.discordapp.net") {
-		return false;
-	}
-	let path = parsed.path();
-	if !path.ends_with(".gif") {
-		return false;
-	}
-	if path.starts_with("/attachments/") {
-		let mut parts = path.trim_start_matches('/').split('/');
-		parts.next();
-		parts.next().is_some_and(|id| id.parse::<Id>().is_ok())
-			&& parts.next().is_some_and(|id| id.parse::<Id>().is_ok())
-			&& parts.next().is_some_and(|name| !name.is_empty())
-			&& parts.next().is_none()
-	} else if path.starts_with("/stickers/") || path.starts_with("/emojis/") {
-		let mut parts = path.trim_start_matches('/').split('/');
-		parts.next();
-		parts
-			.next()
-			.and_then(|file| file.strip_suffix(".gif"))
-			.is_some_and(|id| id.parse::<Id>().is_ok())
-			&& parts.next().is_none()
-	} else {
-		let parts: Vec<_> = path.trim_start_matches('/').split('/').collect();
-		matches!(parts.as_slice(), ["avatars" | "icons" | "banners", id, hash]
-			if id.parse::<Id>().is_ok() && hash.strip_suffix(".gif").is_some_and(model::valid_avatar_hash))
-			|| matches!(parts.as_slice(), ["guilds", guild, "users", user, "avatars" | "banners", hash]
-				if guild.parse::<Id>().is_ok() && user.parse::<Id>().is_ok()
-					&& hash.strip_suffix(".gif").is_some_and(model::valid_avatar_hash))
-	}
+	model::valid_gif_url(url) || proxy_base_raw(url).is_some()
 }
 
 // Build, rather than accept, URLs. Even malformed service metadata cannot choose a host/path.
@@ -898,12 +892,9 @@ fn media_urls(rendition: &Rendition) -> Option<MediaUrls> {
 	let source = rendition.source.as_str();
 	let size = rendition.size;
 	let path = source.split(['?', '#']).next().unwrap_or(source);
-	let webp = path
-		.rsplit_once('.')
-		.is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("webp"));
-	let provider = (model::valid_gif_url(source) && path.ends_with(".gif"))
-		|| (model::valid_gif_preview(source)
-			&& (path.ends_with(".gif") || path.ends_with(".webp")));
+	let webp = has_ext(path, "webp");
+	let provider = is_provider_media(source);
+	let unmodified = original_validated_url(source);
 	let (primary, fallback) = match rendition.motion {
 		Motion::Still
 			if path.starts_with("https://cdn.discordapp.com/streams/")
@@ -916,29 +907,32 @@ fn media_urls(rendition: &Rendition) -> Option<MediaUrls> {
 			motion_video_source(source).or(provider.then(|| source.to_owned())),
 			None,
 		),
-		Motion::Still => (
-			proxy_url(source, size, ProxyFormat::LosslessWebp),
-			proxy_base(source).and_then(|mut original| {
-				if !original.path().starts_with("/attachments/") {
-					return None;
-				}
-				original.set_host(Some("cdn.discordapp.com")).ok()?;
-				Some(original.into())
-			}),
-		),
+		Motion::Still => {
+			let primary = proxy_url(source, size, ProxyFormat::LosslessWebp);
+			let fallback = unmodified.filter(|orig| primary.as_deref() != Some(orig.as_str()));
+			(primary, fallback)
+		}
 		Motion::Animated if let Some(video) = motion_video_source(source) => (Some(video), None),
 		Motion::Animated if provider => (Some(source.to_owned()), None),
-		Motion::Animated if webp => (
-			proxy_url(source, size, ProxyFormat::AnimatedWebp),
-			proxy_url(source, size, ProxyFormat::Gif),
-		),
-		Motion::Animated => (
-			proxy_url(source, size, ProxyFormat::Gif),
-			direct_gif(source, size),
-		),
+		Motion::Animated if webp => {
+			let primary = proxy_url(source, size, ProxyFormat::AnimatedWebp);
+			let fallback = unmodified
+				.filter(|orig| primary.as_deref() != Some(orig.as_str()))
+				.or_else(|| proxy_url(source, size, ProxyFormat::Gif));
+			(primary, fallback)
+		}
+		Motion::Animated => {
+			let primary = proxy_url(source, size, ProxyFormat::Gif);
+			let fallback = direct_gif(source, size)
+				.or(unmodified)
+				.filter(|orig| primary.as_deref() != Some(orig.as_str()));
+			(primary, fallback)
+		}
 	};
 	#[cfg(target_os = "windows")]
 	if rendition.lane == Lane::Viewer
+		&& rendition.motion == Motion::Still
+		&& is_heic_path(path)
 		&& let Some(original) = fallback.clone()
 	{
 		return Some(MediaUrls {
@@ -970,24 +964,27 @@ fn motion_video_source(source: &str) -> Option<String> {
 	let host = url.host_str()?;
 	let allowed = model::valid_gif_url(source)
 		|| model::valid_gif_video_source(source)
-		|| matches!(
-			host,
-			"cdn.discordapp.com"
-				| "media.discordapp.net"
-				| "images-ext-1.discordapp.net"
-				| "images-ext-2.discordapp.net"
-		);
+		|| matches!(host, "cdn.discordapp.com" | "media.discordapp.net")
+		|| model::is_discord_images_ext_host(host);
 	allowed.then(|| source.to_owned())
 }
 
 fn direct_gif(source: &str, size: Size) -> Option<String> {
-	let mut url = url::Url::parse(source).ok()?;
+	let mut url = proxy_base_raw(source)?;
 	if url.host_str() == Some("media.discordapp.net") {
 		url.set_host(Some("cdn.discordapp.com")).ok()?;
 	}
-	if !url.path().starts_with("/attachments/") {
+	if matches!(
+		url.path().split('/').nth(1),
+		Some("avatars" | "banners" | "icons" | "guilds" | "emojis" | "stickers")
+	) {
 		let side = size.longest().next_power_of_two().clamp(16, 4096);
-		url.query_pairs_mut().append_pair("size", &side.to_string());
+		let mut query = filter_raw_query(url.query(), &["size"]);
+		if !query.is_empty() {
+			query.push('&');
+		}
+		query.push_str(&format!("size={side}"));
+		url.set_query(Some(&query));
 	}
 	let url = String::from(url);
 	is_direct_gif_url(&url).then_some(url)
@@ -1021,55 +1018,181 @@ pub(crate) fn embed_url(source: &str, edge: u32) -> Option<String> {
 	)
 }
 
+pub(crate) fn embed_download_url(source: &str, edge: u32, preserve_gif: bool) -> Option<String> {
+	if preserve_gif && has_ext(source, "gif") {
+		if let Some(original) = original_validated_url(source) {
+			return Some(original);
+		}
+		if model::valid_gif_url(source) || model::valid_gif_preview(source) {
+			return Some(source.to_owned());
+		}
+	}
+	embed_url(source, edge)
+		.or_else(|| original_validated_url(source))
+		.or_else(|| is_provider_media(source).then(|| source.to_owned()))
+}
+
+fn matches_stripped_key(raw_key: &str, strip: &[&str]) -> bool {
+	let mut buf = [0u8; 16];
+	let mut len = 0usize;
+	let bytes = raw_key.as_bytes();
+	let mut i = 0;
+	while i < bytes.len() {
+		let b = if bytes[i] == b'%' && i + 2 < bytes.len() {
+			let Some(hi) = (bytes[i + 1] as char).to_digit(16) else {
+				return false;
+			};
+			let Some(lo) = (bytes[i + 2] as char).to_digit(16) else {
+				return false;
+			};
+			i += 3;
+			((hi << 4) | lo) as u8
+		} else {
+			let b = bytes[i];
+			i += 1;
+			b
+		};
+		if len == buf.len() {
+			return false;
+		}
+		buf[len] = b;
+		len += 1;
+	}
+	let Ok(decoded) = std::str::from_utf8(&buf[..len]) else {
+		return false;
+	};
+	strip.iter().any(|name| name.eq_ignore_ascii_case(decoded))
+}
+
+fn filter_raw_query(query: Option<&str>, strip: &[&str]) -> String {
+	let Some(query) = query else {
+		return String::new();
+	};
+	let mut kept = String::with_capacity(query.len());
+	for pair in query.split('&') {
+		if pair.is_empty() {
+			continue;
+		}
+		let key = pair.split_once('=').map_or(pair, |(key, _)| key);
+		if matches_stripped_key(key, strip) {
+			continue;
+		}
+		if !kept.is_empty() {
+			kept.push('&');
+		}
+		kept.push_str(pair);
+	}
+	kept
+}
+
 fn proxy_query(
 	mut url: url::Url,
 	format: &[(&str, &str)],
 	width: u32,
 	height: Option<u32>,
 ) -> String {
-	// Profile CDN assets require `size` for the source resolution; width/height alone
+	// Profile and CDN asset endpoints require `size` for source resolution; width/height alone
 	// can upscale the default thumbnail. proxy_base has already validated this path.
-	let profile_asset = matches!(
-		url.path().split('/').nth(1),
-		Some("avatars" | "banners" | "icons" | "guilds")
-	);
-	let query: Vec<_> = url
-		.query_pairs()
-		.filter(|(key, _)| {
-			!(profile_asset && key == "size")
-				&& !matches!(
-					key.as_ref(),
-					"format" | "width" | "height" | "quality" | "animated" | "fit"
-				)
-		})
-		.map(|(key, value)| (key.into_owned(), value.into_owned()))
-		.collect();
-	url.set_query(None);
-	{
-		let mut pairs = url.query_pairs_mut();
-		pairs
-			.extend_pairs(query)
-			.extend_pairs(format.iter().copied())
-			.append_pair("width", &width.to_string());
-		if profile_asset {
-			let side = width
-				.max(height.unwrap_or(width))
-				.clamp(16, 4096)
-				.next_power_of_two();
-			pairs.append_pair("size", &side.to_string());
+	let size_asset =
+		matches!(
+			url.path().split('/').nth(1),
+			Some(
+				"avatars"
+					| "banners" | "icons"
+					| "guilds" | "emojis"
+					| "app-icons" | "app-assets"
+					| "team-icons" | "role-icons"
+					| "channel-icons"
+					| "splashes" | "discovery-splashes"
+					| "guild-events"
+					| "badge-icons" | "clan-badges"
+					| "avatar-decoration-presets"
+			)
+		);
+	let strip: &[&str] = if size_asset {
+		&[
+			"size", "format", "width", "height", "quality", "animated", "fit",
+		]
+	} else {
+		&["format", "width", "height", "quality", "animated", "fit"]
+	};
+	let mut query = filter_raw_query(url.query(), strip);
+	let mut append = |key: &str, value: &str| {
+		if !query.is_empty() {
+			query.push('&');
 		}
-		if let Some(height) = height {
-			pairs.append_pair("height", &height.to_string());
-		}
+		query.push_str(key);
+		query.push('=');
+		query.push_str(value);
+	};
+	for (key, value) in format {
+		append(key, value);
 	}
+	let width_text = width.to_string();
+	append("width", &width_text);
+	if size_asset {
+		let side = width
+			.max(height.unwrap_or(width))
+			.clamp(16, 4096)
+			.next_power_of_two();
+		let side_text = side.to_string();
+		append("size", &side_text);
+	}
+	if let Some(height) = height {
+		let height_text = height.to_string();
+		append("height", &height_text);
+	}
+	url.set_query((!query.is_empty()).then_some(query.as_str()));
 	url.into()
 }
 
-fn proxy_base(source: &str) -> Option<url::Url> {
+fn has_dot_dot_segment(path: &str) -> bool {
+	path.split('/').any(|segment| {
+		segment == ".."
+			|| segment.eq_ignore_ascii_case("%2e%2e")
+			|| segment.eq_ignore_ascii_case("%2e.")
+			|| segment.eq_ignore_ascii_case(".%2e")
+	})
+}
+
+fn valid_cdn_asset_ext(ext: &str) -> bool {
+	ext.eq_ignore_ascii_case("png")
+		|| ext.eq_ignore_ascii_case("jpg")
+		|| ext.eq_ignore_ascii_case("jpeg")
+		|| ext.eq_ignore_ascii_case("webp")
+		|| ext.eq_ignore_ascii_case("gif")
+		|| ext.eq_ignore_ascii_case("avif")
+}
+
+fn valid_hash_file(segment: &str, allow_extensionless: bool) -> bool {
+	match segment.rsplit_once('.') {
+		Some((hash, ext)) => model::valid_avatar_hash(hash) && valid_cdn_asset_ext(ext),
+		None => allow_extensionless && model::valid_avatar_hash(segment),
+	}
+}
+
+fn valid_id_file(segment: &str) -> bool {
+	segment
+		.rsplit_once('.')
+		.is_some_and(|(id, ext)| id.parse::<Id>().is_ok() && valid_cdn_asset_ext(ext))
+}
+
+fn valid_asset_name_file(segment: &str) -> bool {
+	segment.rsplit_once('.').is_some_and(|(name, ext)| {
+		(16..=128).contains(&name.len())
+			&& name
+				.bytes()
+				.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+			&& valid_cdn_asset_ext(ext)
+	})
+}
+
+/// Validates a Discord CDN or external proxy URL without rewriting its host.
+fn proxy_base_raw(source: &str) -> Option<url::Url> {
 	if source.len() > 2048 || source.bytes().any(|b| b.is_ascii_control() || b == b'\\') {
 		return None;
 	}
-	let mut url = url::Url::parse(source).ok()?;
+	let url = url::Url::parse(source).ok()?;
 	if url.scheme() != "https"
 		|| !url.username().is_empty()
 		|| url.password().is_some()
@@ -1079,58 +1202,122 @@ fn proxy_base(source: &str) -> Option<url::Url> {
 		return None;
 	}
 	let host = url.host_str()?;
-	let path = url.path();
-	let valid_path = if path.starts_with("/attachments/") {
-		let mut parts = path.trim_start_matches('/').split('/');
-		parts.next();
-		parts.next()?.parse::<Id>().is_ok()
-			&& parts.next()?.parse::<Id>().is_ok()
-			&& parts.next().is_some_and(|name| !name.is_empty())
-			&& parts.next().is_none()
-	} else if path.starts_with("/external/") {
-		let mut parts = path.trim_start_matches('/').split('/');
-		parts.next();
-		let hash = parts.next().is_some_and(|hash| {
-			(16..=256).contains(&hash.len())
-				&& hash
-					.bytes()
-					.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-		});
-		let mut scheme = parts.next();
-		if scheme.is_some_and(|part| {
-			part.get(..3)
-				.is_some_and(|part| part.eq_ignore_ascii_case("%3f"))
-		}) {
-			scheme = parts.next();
-		}
-		hash && matches!(scheme, Some("https" | "http"))
-			&& parts.next().is_some_and(|domain| !domain.is_empty())
-	} else {
-		let parts: Vec<_> = path.trim_start_matches('/').split('/').collect();
-		matches!(parts.as_slice(), ["avatars" | "icons" | "banners", id, hash]
-            if id.parse::<Id>().is_ok() && hash.rsplit_once('.').is_some_and(|(hash, _)| model::valid_avatar_hash(hash)))
-			|| matches!(parts.as_slice(), ["guilds", guild, "users", user, "avatars" | "banners", hash]
-                if guild.parse::<Id>().is_ok() && user.parse::<Id>().is_ok()
-                    && hash.rsplit_once('.').is_some_and(|(hash, _)| model::valid_avatar_hash(hash)))
-			|| matches!(parts.as_slice(), ["embed", "avatars", index]
-                if matches!(*index, "0.png" | "1.png" | "2.png" | "3.png" | "4.png" | "5.png"))
-			|| matches!(parts.as_slice(), ["streams", key, hash]
-				if valid_stream_key(key)
-					&& hash.strip_suffix(".png").unwrap_or(hash).len() >= 16
-					&& hash.strip_suffix(".png").unwrap_or(hash).len() <= 128
-					&& hash.strip_suffix(".png").unwrap_or(hash).bytes().all(|byte| byte.is_ascii_hexdigit()))
-	};
-	if !valid_path
-		|| !matches!(
-			host,
-			"cdn.discordapp.com"
-				| "media.discordapp.net"
-				| "images-ext-1.discordapp.net"
-				| "images-ext-2.discordapp.net"
-		) {
+	let allowed_host = matches!(host, "cdn.discordapp.com" | "media.discordapp.net")
+		|| model::is_discord_images_ext_host(host);
+	if !allowed_host {
 		return None;
 	}
-	if host == "cdn.discordapp.com" && !path.starts_with("/streams/") {
+	let path = url.path();
+	if has_dot_dot_segment(path) {
+		return None;
+	}
+	let parts: Vec<_> = path.trim_start_matches('/').split('/').collect();
+	let valid_path = match parts.as_slice() {
+		["attachments" | "ephemeral-attachments", channel, id, name] => {
+			channel.parse::<Id>().is_ok() && id.parse::<Id>().is_ok() && !name.is_empty()
+		}
+		[
+			"attachments" | "ephemeral-attachments",
+			channel,
+			message,
+			id,
+			name,
+		] => {
+			channel.parse::<Id>().is_ok()
+				&& message.parse::<Id>().is_ok()
+				&& id.parse::<Id>().is_ok()
+				&& !name.is_empty()
+		}
+		["external", hash, rest @ ..] => {
+			let valid_hash = (16..=256).contains(&hash.len())
+				&& hash
+					.bytes()
+					.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+			let scheme_index = match rest.first().copied() {
+				Some("https" | "http") => Some(0),
+				Some(first)
+					if first
+						.get(..3)
+						.is_some_and(|prefix| prefix.eq_ignore_ascii_case("%3f")) =>
+				{
+					rest.iter()
+						.enumerate()
+						.skip(1)
+						.take(16)
+						.find_map(|(idx, seg)| matches!(*seg, "https" | "http").then_some(idx))
+				}
+				_ => None,
+			};
+			valid_hash
+				&& scheme_index
+					.is_some_and(|idx| rest.get(idx + 1).is_some_and(|domain| !domain.is_empty()))
+		}
+		["avatars" | "icons" | "banners", id, hash] => {
+			id.parse::<Id>().is_ok() && valid_hash_file(hash, true)
+		}
+		["guilds", guild, "users", user, "avatars" | "banners", hash] => {
+			guild.parse::<Id>().is_ok() && user.parse::<Id>().is_ok() && valid_hash_file(hash, true)
+		}
+		["embed", "avatars", index] => matches!(
+			*index,
+			"0.png"
+				| "1.png" | "2.png"
+				| "3.png" | "4.png"
+				| "5.png" | "0.webp"
+				| "1.webp" | "2.webp"
+				| "3.webp" | "4.webp"
+				| "5.webp"
+		),
+		["emojis" | "stickers", file] => valid_id_file(file),
+		[
+			"app-icons" | "team-icons" | "role-icons" | "channel-icons" | "splashes"
+			| "discovery-splashes" | "guild-events" | "clan-badges",
+			id,
+			file,
+		] => id.parse::<Id>().is_ok() && valid_hash_file(file, false),
+		["app-assets", app_id, file] => {
+			app_id.parse::<Id>().is_ok() && (valid_id_file(file) || valid_hash_file(file, false))
+		}
+		["badge-icons" | "avatar-decoration-presets" | "assets", file] => {
+			valid_asset_name_file(file)
+		}
+		["streams", key, hash] => {
+			valid_stream_key(key)
+				&& hash.strip_suffix(".png").unwrap_or(hash).len() >= 16
+				&& hash.strip_suffix(".png").unwrap_or(hash).len() <= 128
+				&& hash
+					.strip_suffix(".png")
+					.unwrap_or(hash)
+					.bytes()
+					.all(|byte| byte.is_ascii_hexdigit())
+		}
+		_ => false,
+	};
+	valid_path.then_some(url)
+}
+
+fn original_validated_url(source: &str) -> Option<String> {
+	let mut url = proxy_base_raw(source)?;
+	if url.host_str() == Some("media.discordapp.net")
+		&& (url.path().starts_with("/attachments/")
+			|| url.path().starts_with("/ephemeral-attachments/"))
+	{
+		url.set_host(Some("cdn.discordapp.com")).ok()?;
+	}
+	Some(url.into())
+}
+
+fn proxy_base(source: &str) -> Option<url::Url> {
+	let mut url = proxy_base_raw(source)?;
+	let path = url.path();
+	let media_proxy_path = path.starts_with("/attachments/")
+		|| path.starts_with("/ephemeral-attachments/")
+		|| path.starts_with("/avatars/")
+		|| path.starts_with("/icons/")
+		|| path.starts_with("/banners/")
+		|| path.starts_with("/guilds/")
+		|| path.starts_with("/stickers/");
+	if url.host_str() == Some("cdn.discordapp.com") && media_proxy_path {
 		url.set_host(Some("media.discordapp.net")).ok()?;
 	}
 	Some(url)
@@ -1157,17 +1344,47 @@ fn application_icon_url(key: &str, bytes: &[u8]) -> Option<String> {
 		.then(|| format!("https://cdn.discordapp.com/app-icons/{application}/{icon}.png?size=128"))
 }
 
+fn strip_signature_params(source: &str) -> String {
+	let Some((base, query)) = source.split_once('?') else {
+		return source.to_owned();
+	};
+	let kept = filter_raw_query(Some(query), &["ex", "is", "hm"]);
+	if kept.is_empty() {
+		base.to_owned()
+	} else {
+		format!("{base}?{kept}")
+	}
+}
+
 fn disk_key(key: &str) -> Option<String> {
-	if Rendition::parse(key).is_some_and(|rendition| {
-		url::Url::parse(rendition.source.as_str())
+	if let Some(rendition) = Rendition::parse(key) {
+		if url::Url::parse(rendition.source.as_str())
 			.is_ok_and(|url| url.path().starts_with("/streams/"))
-	}) {
-		return None;
+		{
+			return None;
+		}
+		cdn_url(key)?;
+		let lane = match rendition.lane {
+			Lane::Inline => 'i',
+			Lane::Viewer => 'v',
+		};
+		let motion = match rendition.motion {
+			Motion::Still => 's',
+			Motion::Animated => 'a',
+		};
+		let stable = format!(
+			"media:{lane}{motion}:{}:{}",
+			rendition.size,
+			strip_signature_params(rendition.source.as_str())
+		);
+		return Some(format!(
+			"embed-{}",
+			hex::encode(Sha256::digest(stable.as_bytes()))
+		));
 	}
 	let url = cdn_url(key)?;
 	if key.starts_with("anim:")
 		|| key.starts_with("embed:")
-		|| key.starts_with("media:")
 		|| key.starts_with("gif:")
 		|| key.starts_with("game:")
 		|| key.starts_with("nameplate-")
@@ -1352,6 +1569,137 @@ fn is_discord_api_url(url: &str) -> bool {
 		|| url.starts_with("https://ptb.discord.com/api/v10")
 }
 
+fn url_host(url: &str) -> Option<String> {
+	url::Url::parse(url)
+		.ok()?
+		.host_str()
+		.map(|host| host.to_ascii_lowercase())
+}
+
+fn is_allowed_cdn_redirect(url: &reqwest::Url) -> bool {
+	if url.scheme() != "https"
+		|| !url.username().is_empty()
+		|| url.password().is_some()
+		|| url.port().is_some()
+		|| has_dot_dot_segment(url.path())
+		|| url.path().starts_with("/api/")
+	{
+		return false;
+	}
+	let Some(host) = url.host_str() else {
+		return false;
+	};
+	matches!(
+		host,
+		"cdn.discordapp.com"
+			| "media.discordapp.net"
+			| "media.tenor.com"
+			| "media1.tenor.com"
+			| "c.tenor.com"
+			| "static.klipy.com"
+			| "static1.klipy.com"
+			| "static2.klipy.com"
+			| "i.scdn.co"
+	) || model::is_discord_images_ext_host(host)
+}
+
+fn build_cdn_client(proxy: Option<&discord_api::proxy::ApiProxy>) -> Option<reqwest::Client> {
+	let builder = reqwest::Client::builder()
+		.https_only(true)
+		.user_agent(CDN_USER_AGENT)
+		.redirect(reqwest::redirect::Policy::custom(|attempt| {
+			if attempt.previous().len() >= 3 || !is_allowed_cdn_redirect(attempt.url()) {
+				attempt.stop()
+			} else {
+				attempt.follow()
+			}
+		}))
+		.timeout(Duration::from_secs(15))
+		.connect_timeout(Duration::from_secs(5))
+		// Keep one warm connection per concurrent job so bursts skip new TLS handshakes.
+		.pool_max_idle_per_host(JOBS);
+	let builder = match proxy {
+		Some(route) => route.client_builder(builder).ok()?,
+		None => builder.no_proxy(),
+	};
+	builder.build().ok()
+}
+
+struct CdnClient {
+	proxy: watch::Receiver<Option<discord_api::proxy::ApiProxy>>,
+	cached: Option<(Option<discord_api::proxy::ApiProxy>, reqwest::Client)>,
+}
+
+impl CdnClient {
+	fn new(proxy: watch::Receiver<Option<discord_api::proxy::ApiProxy>>) -> Self {
+		let route = proxy.borrow().clone();
+		let cached = build_cdn_client(route.as_ref()).map(|client| (route, client));
+		Self { proxy, cached }
+	}
+
+	fn client(&mut self) -> Option<reqwest::Client> {
+		let route = self.proxy.borrow_and_update().clone();
+		if let Some((previous, client)) = &self.cached
+			&& previous == &route
+		{
+			return Some(client.clone());
+		}
+		let client = build_cdn_client(route.as_ref())?;
+		self.cached = Some((route, client.clone()));
+		Some(client)
+	}
+}
+
+#[derive(Default)]
+struct HostCooldowns {
+	entries: HashMap<String, Instant>,
+}
+
+impl HostCooldowns {
+	fn set(&mut self, host: String, until: Instant) {
+		let now = Instant::now();
+		if until <= now {
+			return;
+		}
+		self.entries.retain(|_, existing| *existing > now);
+		if !self.entries.contains_key(&host)
+			&& self.entries.len() >= MAX_COOLDOWN_HOSTS
+			&& let Some(earliest) = self
+				.entries
+				.iter()
+				.min_by_key(|(_, existing)| *existing)
+				.map(|(h, _)| h.clone())
+		{
+			self.entries.remove(&earliest);
+		}
+		let entry = self.entries.entry(host).or_insert(until);
+		*entry = (*entry).max(until);
+	}
+
+	fn subset_for(&self, urls: &[&str]) -> Vec<(String, Instant)> {
+		let now = Instant::now();
+		let mut out = Vec::new();
+		for url in urls {
+			if let Some(host) = url_host(url)
+				&& let Some(&until) = self.entries.get(&host)
+				&& until > now
+				&& !out.iter().any(|(existing, _)| existing == &host)
+			{
+				out.push((host, until));
+			}
+		}
+		out
+	}
+}
+
+fn host_cooldown_mut<'a>(cooldowns: &'a mut Vec<(String, Instant)>, host: &str) -> &'a mut Instant {
+	if let Some(position) = cooldowns.iter().position(|(existing, _)| existing == host) {
+		return &mut cooldowns[position].1;
+	}
+	cooldowns.push((host.to_owned(), Instant::now()));
+	&mut cooldowns.last_mut().expect("pushed cooldown").1
+}
+
 async fn run(
 	root: Option<&Path>,
 	mut requests: async_mpsc::Receiver<String>,
@@ -1364,23 +1712,10 @@ async fn run(
 	let limits = *control.limits.borrow_and_update();
 	let mut disks = open_disks(root, limits);
 	control.publish(&disks);
-	let client = (!bundled_only)
-		.then(|| {
-			reqwest::Client::builder()
-				.https_only(true)
-				.no_proxy()
-				.redirect(reqwest::redirect::Policy::none())
-				.timeout(Duration::from_secs(15))
-				.connect_timeout(Duration::from_secs(5))
-				// Keep one warm connection per concurrent job so bursts skip new TLS handshakes.
-				.pool_max_idle_per_host(JOBS)
-				.build()
-				.ok()
-		})
-		.flatten();
+	let mut cdn_client = (!bundled_only).then(|| CdnClient::new(api_proxy.clone()));
 	let api_client =
 		(!bundled_only).then(|| Arc::new(tokio::sync::Mutex::new(ApiClient::new(api_proxy))));
-	let mut cdn_cooldown = Instant::now();
+	let mut cdn_cooldowns = HostCooldowns::default();
 	let mut api_cooldown = Instant::now();
 	// Eight bounded loads overlap; each downloads and decodes off this loop, which owns the disk.
 	let mut jobs = tokio::task::JoinSet::new();
@@ -1416,7 +1751,8 @@ async fn run(
 						image,
 						frames: Vec::new(),
 						error: None,
-						cdn_until: now,
+						failure: LoadFailure::Permanent,
+						cdn_cooldowns: Vec::new(),
 						api_until: now,
 					};
 					(u64::MAX, loaded)
@@ -1435,6 +1771,12 @@ async fn run(
 			// The job reads its cached copy, so a large stored clip never stalls dispatch.
 			let cache = disk.as_ref().filter(|_| persistent).map(Disk::reader);
 			let generation = cleared[partition(&key) as usize];
+			let mut urls = vec![primary.as_str()];
+			if let Some(fb) = fallback.as_deref() {
+				urls.push(fb);
+			}
+			let job_cooldowns = cdn_cooldowns.subset_for(&urls);
+			let client = cdn_client.as_mut().and_then(CdnClient::client);
 			let job = load(Job {
 				budget: budget(&key),
 				key,
@@ -1442,9 +1784,9 @@ async fn run(
 				fallback,
 				cache,
 				error,
-				client: client.clone(),
+				client,
 				api_client: api_client.clone(),
-				cdn_cooldown,
+				cdn_cooldowns: job_cooldowns,
 				api_cooldown,
 				early: results.clone(),
 			});
@@ -1505,11 +1847,14 @@ async fn run(
 				image,
 				frames,
 				mut error,
-				cdn_until,
+				failure,
+				cdn_cooldowns: updated_cooldowns,
 				api_until,
 			},
 		) = loaded;
-		cdn_cooldown = cdn_cooldown.max(cdn_until);
+		for (host, until) in updated_cooldowns {
+			cdn_cooldowns.set(host, until);
+		}
 		api_cooldown = api_cooldown.max(api_until);
 		if *cancelled.borrow() {
 			break;
@@ -1534,6 +1879,7 @@ async fn run(
 			frames,
 			error,
 			stage: DecodeStage::Settled,
+			failure,
 			_reservation: None,
 		}) => if !result { break },
 		}
@@ -1607,7 +1953,7 @@ struct Job {
 	error: Option<&'static str>,
 	client: Option<reqwest::Client>,
 	api_client: Option<Arc<tokio::sync::Mutex<ApiClient>>>,
-	cdn_cooldown: Instant,
+	cdn_cooldowns: Vec<(String, Instant)>,
 	api_cooldown: Instant,
 	/// Animated sources post their first frame here while the remaining frames decode.
 	early: ResultSender,
@@ -1619,7 +1965,8 @@ struct Loaded {
 	image: Option<egui::ColorImage>,
 	frames: ui::GifFrames,
 	error: Option<&'static str>,
-	cdn_until: Instant,
+	failure: LoadFailure,
+	cdn_cooldowns: Vec<(String, Instant)>,
 	api_until: Instant,
 }
 
@@ -1633,7 +1980,7 @@ async fn load(job: Job) -> Loaded {
 		mut error,
 		client,
 		api_client,
-		cdn_cooldown,
+		mut cdn_cooldowns,
 		api_cooldown,
 		early,
 	} = job;
@@ -1651,12 +1998,13 @@ async fn load(job: Job) -> Loaded {
 		None => None,
 	};
 	let animated = budget.frames.is_some();
-	let mut cdn_until = cdn_cooldown;
 	let mut api_until = api_cooldown;
 	let mut early = animated.then_some(early);
 	let mut stale = None;
+	let mut had_bytes = false;
 	if let Some(bytes) = cached {
-		let clip = is_isobmff(&bytes);
+		had_bytes = true;
+		let clip = is_motion_container(&bytes);
 		let (image, frames, _) = decode_blocking(&key, bytes, false, budget, early.clone()).await;
 		// A single stored frame is fetched again: a static rendition may share its cache name.
 		// A cached clip is already the full source; fetching it again cannot improve decoding.
@@ -1667,7 +2015,8 @@ async fn load(job: Job) -> Loaded {
 				image,
 				frames,
 				error,
-				cdn_until,
+				failure: LoadFailure::Transient,
+				cdn_cooldowns,
 				api_until,
 			};
 		}
@@ -1677,6 +2026,7 @@ async fn load(job: Job) -> Loaded {
 		stale = image;
 	}
 	let (mut image, mut frames, mut fetched) = (None, Vec::new(), None);
+	let mut stale_fetched = None;
 	if let Some(client) = &client {
 		for url in std::iter::once(url).chain(fallback) {
 			let Some(bytes) = fetch(
@@ -1684,29 +2034,46 @@ async fn load(job: Job) -> Loaded {
 				api_client.as_ref(),
 				&key,
 				url,
-				&mut cdn_until,
+				&mut cdn_cooldowns,
 				&mut api_until,
 			)
 			.await
 			else {
 				continue;
 			};
-			(image, frames, fetched) =
+			had_bytes = true;
+			let clip = is_motion_container(&bytes);
+			let (decoded_image, decoded_frames, decoded_fetched) =
 				decode_blocking(&key, bytes, lottie_key(&key), budget, early.clone()).await;
-			if image.is_some() {
+			// For animated renditions, keep trying the fallback URL when primary yields only 1 frame.
+			if decoded_image.is_some() && (!animated || decoded_frames.len() >= 2 || clip) {
+				image = decoded_image;
+				frames = decoded_frames;
+				fetched = decoded_fetched;
 				break;
+			}
+			if decoded_image.is_some() && stale.is_none() {
+				stale = decoded_image;
+				stale_fetched = decoded_fetched;
+				early = None;
 			}
 		}
 	}
-	let fetched = fetched.filter(|_| image.is_some());
+	let fetched = fetched.filter(|_| image.is_some()).or(stale_fetched);
 	let image = image.or(stale);
+	let failure = if image.is_none() && had_bytes {
+		LoadFailure::Permanent
+	} else {
+		LoadFailure::Transient
+	};
 	Loaded {
 		key,
 		fetched,
 		image,
 		frames,
 		error,
-		cdn_until,
+		failure,
+		cdn_cooldowns,
 		api_until,
 	}
 }
@@ -1715,7 +2082,7 @@ async fn download_routed(
 	cdn_client: &reqwest::Client,
 	api_client: Option<&Arc<tokio::sync::Mutex<ApiClient>>>,
 	url: &str,
-	cdn_until: &mut Instant,
+	cdn_cooldowns: &mut Vec<(String, Instant)>,
 	api_until: &mut Instant,
 	limit: usize,
 ) -> Option<Vec<u8>> {
@@ -1726,7 +2093,9 @@ async fn download_routed(
 		let routed = api_client?.lock().await.client().await?;
 		download(&routed, url, api_until, limit).await
 	} else {
-		download(cdn_client, url, cdn_until, limit).await
+		let host = url_host(url)?;
+		let cooldown = host_cooldown_mut(cdn_cooldowns, &host);
+		download(cdn_client, url, cooldown, limit).await
 	}
 }
 
@@ -1735,7 +2104,7 @@ async fn fetch(
 	api_client: Option<&Arc<tokio::sync::Mutex<ApiClient>>>,
 	key: &str,
 	url: String,
-	cdn_until: &mut Instant,
+	cdn_cooldowns: &mut Vec<(String, Instant)>,
 	api_until: &mut Instant,
 ) -> Option<Vec<u8>> {
 	let url = if is_discord_api_url(&url) || key.starts_with("app-icon-") {
@@ -1743,7 +2112,7 @@ async fn fetch(
 			client,
 			api_client,
 			&url,
-			cdn_until,
+			cdn_cooldowns,
 			api_until,
 			MAX_APPLICATION_METADATA,
 		)
@@ -1757,7 +2126,7 @@ async fn fetch(
 	} else {
 		encoded_limit(key)
 	};
-	download_routed(client, api_client, &url, cdn_until, api_until, limit).await
+	download_routed(client, api_client, &url, cdn_cooldowns, api_until, limit).await
 }
 
 /// Decode on a blocking thread so loads decode in parallel. Returns the stored bytes too:
@@ -1784,7 +2153,7 @@ async fn decode_blocking(
 		let preview = std::sync::Mutex::new(None);
 		let post = |image: &egui::ColorImage| {
 			// Keep the opening frame if decoding the rest fails, without opening the clip again.
-			if is_isobmff(&bytes) {
+			if is_motion_container(&bytes) {
 				*preview.lock().expect("preview decode owns its mutex") = Some(image.clone());
 			}
 			if let Some(results) = &early {
@@ -1794,6 +2163,7 @@ async fn decode_blocking(
 					frames: Vec::new(),
 					error: None,
 					stage: DecodeStage::Preview,
+					failure: LoadFailure::Transient,
 					_reservation: None,
 				});
 			}
@@ -1813,7 +2183,7 @@ async fn decode_blocking(
 			.or_else(|| preview.into_inner().ok().flatten())
 			.or_else(|| {
 				// A failed clip already tried to produce its first frame within the decode deadline.
-				if is_isobmff(&bytes) {
+				if is_motion_container(&bytes) {
 					None
 				} else {
 					decode(&bytes, &budget)
@@ -1887,11 +2257,9 @@ async fn download(
 			.and_then(|value| value.to_str().ok())
 			.and_then(|value| value.parse::<f64>().ok())
 			.filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
-			.unwrap_or(60.0);
-		// A nonsensical delay suspends this session's CDN requests, rather than retrying early.
-		*cooldown = Instant::now()
-			.checked_add(Duration::try_from_secs_f64(seconds.max(1.0)).unwrap_or(Duration::MAX))
-			.unwrap_or_else(|| Instant::now() + Duration::from_secs(100 * 365 * 24 * 60 * 60));
+			.unwrap_or(60.0)
+			.clamp(1.0, MAX_RETRY_AFTER_SECS);
+		*cooldown = Instant::now() + Duration::from_secs_f64(seconds);
 		return None;
 	}
 	if !response.status().is_success()
@@ -1925,7 +2293,7 @@ fn decode(bytes: &[u8], budget: &Budget) -> Option<egui::ColorImage> {
 			image.as_raw(),
 		));
 	}
-	if is_isobmff(bytes) {
+	if is_motion_container(bytes) {
 		return std::thread::scope(|scope| {
 			scope
 				.spawn(|| first_video_frame(bytes, budget.fit))
@@ -1947,10 +2315,14 @@ fn decode(bytes: &[u8], budget: &Budget) -> Option<egui::ColorImage> {
 	// `into_decoder` checks dimensions but, unlike `ImageReader::decode`, does not
 	// reserve the output allocation. Preserve that reservation before either path.
 	use image::ImageDecoder;
+	let orientation = decoder
+		.orientation()
+		.unwrap_or(image::metadata::Orientation::NoTransforms);
 	limits.reserve(decoder.total_bytes()).ok()?;
 	decoder.set_limits(limits).ok()?;
 	let (width, height) = decoder.dimensions();
-	if decoder.color_type() == image::ColorType::Rgba8
+	if orientation == image::metadata::Orientation::NoTransforms
+		&& decoder.color_type() == image::ColorType::Rgba8
 		&& width <= budget.fit
 		&& height <= budget.fit
 	{
@@ -1968,6 +2340,7 @@ fn decode(bytes: &[u8], budget: &Budget) -> Option<egui::ColorImage> {
 		return Some(image);
 	}
 	let mut image = image::DynamicImage::from_decoder(decoder).ok()?;
+	image.apply_orientation(orientation);
 	if image.width() > budget.fit || image.height() > budget.fit {
 		image = image.resize(
 			budget.fit,
@@ -2139,10 +2512,15 @@ fn decode_motion_video(
 						posted = false;
 						continue 'decode;
 					}
-					if frames.len() >= budget.count || total + 2 * frame_bytes > budget.bytes {
+					while frames.len() > 1
+						&& (frames.len() >= budget.count || total + 2 * frame_bytes > budget.bytes)
+					{
 						frames = frames.chunks(2).map(|pair| pair[0].clone()).collect();
 						total = frames.iter().map(|(_, image)| image.pixels.len() * 4).sum();
 						stride *= 2;
+					}
+					if total + 2 * frame_bytes > budget.bytes {
+						return None;
 					}
 					let stored = Arc::new(egui::ColorImage::from_rgba_unmultiplied(
 						[image.width() as usize, image.height() as usize],
@@ -2190,6 +2568,35 @@ fn is_isobmff(bytes: &[u8]) -> bool {
 		)
 }
 
+fn is_avif(bytes: &[u8]) -> bool {
+	if bytes.len() < 12 || &bytes[4..8] != b"ftyp" {
+		return false;
+	}
+	let major = &bytes[8..12];
+	if matches!(major, b"avif" | b"avis") {
+		return true;
+	}
+	if major != b"mif1" {
+		return false;
+	}
+	let box_len = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+	let end = box_len.min(bytes.len()).min(64);
+	end >= 20
+		&& bytes[16..end]
+			.as_chunks::<4>()
+			.0
+			.iter()
+			.any(|brand| matches!(brand, b"avif" | b"avis"))
+}
+
+fn is_webm(bytes: &[u8]) -> bool {
+	bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3])
+}
+
+fn is_motion_container(bytes: &[u8]) -> bool {
+	(is_isobmff(bytes) && !platform::heic::is_heic(bytes) && !is_avif(bytes)) || is_webm(bytes)
+}
+
 fn frame_delay(seconds: f64) -> Duration {
 	let millis = if seconds.is_finite() {
 		(seconds * 1000.0).round() as u64
@@ -2207,7 +2614,7 @@ fn decode_animation(
 	if bytes.len() > MAX_ANIMATED_ENCODED {
 		return None;
 	}
-	if is_isobmff(bytes) {
+	if is_motion_container(bytes) {
 		return std::thread::scope(|scope| {
 			scope
 				.spawn(move || decode_motion_video(bytes, budget, first))
@@ -2248,7 +2655,9 @@ fn decode_animation(
 				posted = false;
 				continue 'decode;
 			}
-			if frames.len() >= budget.count || total + 2 * frame_bytes > budget.bytes {
+			while frames.len() > 1
+				&& (frames.len() >= budget.count || total + 2 * frame_bytes > budget.bytes)
+			{
 				frames = frames
 					.chunks(2)
 					.map(|pair| {
@@ -2260,6 +2669,9 @@ fn decode_animation(
 					.collect();
 				total = frames.iter().map(|(_, image)| image.pixels.len() * 4).sum();
 				stride *= 2;
+			}
+			if total + 2 * frame_bytes > budget.bytes {
+				return None;
 			}
 			let image = Arc::new(egui::ColorImage::from_rgba_unmultiplied(
 				[image.width() as usize, image.height() as usize],
@@ -2590,7 +3002,12 @@ pub(crate) fn debug_heic_check() {
 		"media:is:e512:https://images-ext-1.discordapp.net/external/abcdefghijklmnop/https/example.com/photo.png",
 	)
 	.unwrap();
-	assert!(media_urls(&external).unwrap().fallback.is_none());
+	assert_eq!(
+		media_urls(&external).unwrap().fallback.as_deref(),
+		Some(
+			"https://images-ext-1.discordapp.net/external/abcdefghijklmnop/https/example.com/photo.png"
+		)
+	);
 
 	for (filename, content_type, image) in [
 		("shelf-christmas-decoration.heic", None, true),
@@ -2954,6 +3371,7 @@ mod tests {
 			frames: Vec::new(),
 			error: None,
 			stage: DecodeStage::Settled,
+			failure: LoadFailure::Transient,
 			_reservation: None,
 		}
 	}
@@ -4045,19 +4463,14 @@ mod tests {
 		);
 		let media_key = "media:vs:2048x512:https://cdn.discordapp.com/attachments/1/2/image.png?ex=abc&is=def&hm=synthetic";
 		let urls = media_urls(&Rendition::parse(media_key).unwrap()).unwrap();
-		// Windows viewers prefer the original so system codecs can decode HEIC.
-		let transformed = if cfg!(windows) {
-			assert!(
-				urls.primary
-					.starts_with("https://cdn.discordapp.com/attachments/1/2/image.png?")
-			);
-			urls.fallback.unwrap()
-		} else {
-			assert_eq!(cdn_url(media_key).as_deref(), Some(urls.primary.as_str()));
-			urls.primary
-		};
+		assert_eq!(cdn_url(media_key).as_deref(), Some(urls.primary.as_str()));
+		let transformed = urls.primary;
 		assert!(transformed.starts_with("https://media.discordapp.net/attachments/1/2/image.png?"));
 		assert!(transformed.ends_with("format=webp&quality=lossless&width=2048&height=512"));
+		assert_eq!(
+			urls.fallback.as_deref(),
+			Some("https://cdn.discordapp.com/attachments/1/2/image.png?ex=abc&is=def&hm=synthetic")
+		);
 		assert_ne!(disk_key(media_key).unwrap(), disk_key(embed_key).unwrap());
 		let legacy = Budget::legacy;
 		assert!(decode(&png(1025, 1), &legacy(512)).is_none());
@@ -4326,14 +4739,14 @@ mod tests {
 			.timeout(Duration::from_secs(2))
 			.build()
 			.unwrap();
-		let mut cdn_until = Instant::now();
+		let mut cdn_cooldowns = Vec::new();
 		let mut api_until = Instant::now() + Duration::from_secs(120);
 		assert!(
 			download_routed(
 				&cdn_client,
 				Some(&api_client),
 				&app_url,
-				&mut cdn_until,
+				&mut cdn_cooldowns,
 				&mut api_until,
 				MAX_APPLICATION_METADATA,
 			)
@@ -4346,7 +4759,7 @@ mod tests {
 				&cdn_client,
 				Some(&api_client),
 				&cdn_test_url,
-				&mut cdn_until,
+				&mut cdn_cooldowns,
 				&mut api_until,
 				MAX_ENCODED,
 			)
@@ -4355,6 +4768,228 @@ mod tests {
 			expected
 		);
 		server.await.unwrap();
+	}
+
+	#[test]
+	fn proxy_base_accepts_discord_cdn_embed_assets_and_preserves_raw_query() {
+		let hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+		for url in [
+			"https://cdn.discordapp.com/emojis/123456.png",
+			"https://cdn.discordapp.com/stickers/123456.webp",
+			&format!("https://cdn.discordapp.com/app-icons/12/{hash}.png"),
+			"https://cdn.discordapp.com/app-assets/12/999.png",
+			&format!("https://cdn.discordapp.com/team-icons/12/{hash}.png"),
+			&format!("https://cdn.discordapp.com/role-icons/12/{hash}.png"),
+			&format!("https://cdn.discordapp.com/channel-icons/12/{hash}.png"),
+			&format!("https://cdn.discordapp.com/splashes/12/{hash}.jpg"),
+			&format!("https://cdn.discordapp.com/discovery-splashes/12/{hash}.png"),
+			&format!("https://cdn.discordapp.com/guild-events/12/{hash}.png"),
+			&format!("https://cdn.discordapp.com/badge-icons/{hash}.png"),
+			&format!("https://cdn.discordapp.com/clan-badges/12/{hash}.png"),
+			&format!("https://cdn.discordapp.com/avatar-decoration-presets/a_{hash}.png"),
+			&format!("https://cdn.discordapp.com/assets/{hash}.png"),
+			&format!("https://cdn.discordapp.com/avatars/12/{hash}"),
+			"https://cdn.discordapp.com/embed/avatars/3.webp",
+			"https://cdn.discordapp.com/attachments/1/2/3/forwarded.png?ex=1&is=2&hm=3",
+			"https://cdn.discordapp.com/ephemeral-attachments/1/2/temp.png?ex=1&is=2&hm=3",
+			"https://images-ext-3.discordapp.net/external/abcdefghijklmnop/%3Furl%3Dhttps/foo/bar/https/example.com/a.jpg",
+		] {
+			assert!(proxy_base(url).is_some(), "expected admitted: {url}");
+		}
+		for rejected in [
+			"https://cdn.discordapp.com/emojis/0.png",
+			"https://cdn.discordapp.com/attachments/1/../2/evil.png",
+			"https://cdn.discordapp.com/api/v10/users/@me",
+			"https://images-ext-0.discordapp.net/external/abcdefghijklmnop/https/example.com/a.jpg",
+			"https://images-ext-3.discordapp.net/external/abcdefghijklmnop/bogus/https/example.com/a.jpg",
+		] {
+			assert!(
+				proxy_base(rejected).is_none(),
+				"expected rejected: {rejected}"
+			);
+		}
+
+		// Raw signed query encoding is preserved byte-for-byte.
+		let signed =
+			"https://cdn.discordapp.com/attachments/1/2/pic.png?ex=67A0&sig=a%2Bb%2Fc&hm=ABC";
+		let proxied = proxy_url(
+			signed,
+			Size::Exact {
+				width: 256,
+				height: 128,
+			},
+			ProxyFormat::LosslessWebp,
+		)
+		.unwrap();
+		assert!(proxied.contains("ex=67A0&sig=a%2Bb%2Fc&hm=ABC&format=webp"));
+	}
+
+	#[test]
+	fn media_disk_keys_isolate_sizes_and_survive_signature_rotation() {
+		let a = "media:vs:1024x512:https://cdn.discordapp.com/attachments/1/2/pic.png?ex=111&is=222&hm=aaa";
+		let a_rotated = "media:vs:1024x512:https://cdn.discordapp.com/attachments/1/2/pic.png?ex=999&is=888&hm=bbb";
+		let b_larger = "media:vs:2048x1024:https://cdn.discordapp.com/attachments/1/2/pic.png?ex=111&is=222&hm=aaa";
+		let c_inline = "media:is:1024x512:https://cdn.discordapp.com/attachments/1/2/pic.png?ex=111&is=222&hm=aaa";
+		assert_eq!(disk_key(a), disk_key(a_rotated));
+		assert_ne!(disk_key(a), disk_key(b_larger));
+		assert_ne!(disk_key(a), disk_key(c_inline));
+	}
+
+	#[tokio::test]
+	async fn single_frame_animated_primary_tries_fallback_and_recovers_animation() {
+		let still_png = png(4, 4);
+		let mut anim_gif = Vec::new();
+		{
+			let mut encoder = image::codecs::gif::GifEncoder::new(&mut anim_gif);
+			for color in [[255, 0, 0, 255], [0, 0, 255, 255]] {
+				encoder
+					.encode_frame(image::Frame::from_parts(
+						image::RgbaImage::from_pixel(4, 4, image::Rgba(color)),
+						0,
+						0,
+						image::Delay::from_numer_denom_ms(80, 1),
+					))
+					.unwrap();
+			}
+		}
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let address = listener.local_addr().unwrap();
+		let primary_body = still_png.clone();
+		let fallback_body = anim_gif.clone();
+		let server = tokio::spawn(async move {
+			for body in [primary_body, fallback_body] {
+				let (mut stream, _) = listener.accept().await.unwrap();
+				let mut req = [0u8; 4096];
+				let _ = stream.read(&mut req).await.unwrap();
+				let header = format!(
+					"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+					body.len()
+				);
+				stream.write_all(header.as_bytes()).await.unwrap();
+				stream.write_all(&body).await.unwrap();
+			}
+		});
+		let client = reqwest::Client::builder()
+			.no_proxy()
+			.redirect(reqwest::redirect::Policy::none())
+			.timeout(Duration::from_secs(2))
+			.build()
+			.unwrap();
+		let (early, _rx) = result_channel(egui::Context::default());
+		let key = "media:ia:64x64:https://cdn.discordapp.com/attachments/1/2/anim.gif".to_owned();
+		let loaded = load(Job {
+			budget: budget(&key),
+			key,
+			url: format!("http://{address}/primary"),
+			fallback: Some(format!("http://{address}/fallback")),
+			cache: None,
+			error: None,
+			client: Some(client),
+			api_client: None,
+			cdn_cooldowns: Vec::new(),
+			api_cooldown: Instant::now(),
+			early,
+		})
+		.await;
+		server.await.unwrap();
+		assert!(loaded.image.is_some());
+		assert_eq!(loaded.frames.len(), 2);
+		assert_eq!(loaded.fetched.as_deref(), Some(anim_gif.as_slice()));
+	}
+
+	#[tokio::test]
+	async fn per_host_cooldown_isolates_hosts_and_clamps_retry_after() {
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let address = listener.local_addr().unwrap();
+		let server = tokio::spawn(async move {
+			let (mut stream, _) = listener.accept().await.unwrap();
+			let mut req = [0u8; 4096];
+			let _ = stream.read(&mut req).await.unwrap();
+			let _ = stream
+				.write_all(
+					b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 999999999\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+				)
+				.await;
+		});
+		let client = reqwest::Client::builder()
+			.no_proxy()
+			.timeout(Duration::from_secs(2))
+			.build()
+			.unwrap();
+		let mut cooldown = Instant::now();
+		assert!(
+			download(
+				&client,
+				&format!("http://{address}/a"),
+				&mut cooldown,
+				MAX_ENCODED
+			)
+			.await
+			.is_none()
+		);
+		server.await.unwrap();
+		let remaining = cooldown.saturating_duration_since(Instant::now());
+		assert!(
+			remaining <= Duration::from_secs(301),
+			"Retry-After must be clamped to <= 300s, got {remaining:?}"
+		);
+
+		let mut map = HostCooldowns::default();
+		map.set(
+			"static.klipy.com".into(),
+			Instant::now() + Duration::from_secs(60),
+		);
+		assert!(
+			map.subset_for(&["https://cdn.discordapp.com/avatars/1/a.png"])
+				.is_empty()
+		);
+		assert_eq!(map.subset_for(&["https://static.klipy.com/x.gif"]).len(), 1);
+	}
+
+	#[test]
+	fn exif_orientation_rotates_jpeg_upright_and_avif_is_not_motion_container() {
+		// Encode a 4x2 JPEG (wide) with EXIF Orientation=6 (Rotate 90 CW -> 2x4 tall).
+		let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(4, 2, |x, _| {
+			if x == 0 {
+				image::Rgb([255, 0, 0])
+			} else {
+				image::Rgb([0, 0, 255])
+			}
+		}));
+		let mut raw = Cursor::new(Vec::new());
+		img.write_to(&mut raw, image::ImageFormat::Jpeg).unwrap();
+		let jpeg = raw.into_inner();
+		// Build minimal APP1 Exif segment (big-endian TIFF, 1 IFD entry: tag 0x0112 Orientation = 6).
+		let mut exif_payload: Vec<u8> = b"Exif\0\0".to_vec();
+		exif_payload.extend_from_slice(&[
+			b'M', b'M', 0x00, 0x2A, 0x00, 0x00, 0x00, 0x08, // TIFF header
+			0x00, 0x01, // 1 IFD0 entry
+			0x01, 0x12, // Tag: Orientation
+			0x00, 0x03, // Type: SHORT
+			0x00, 0x00, 0x00, 0x01, // Count: 1
+			0x00, 0x06, 0x00, 0x00, // Value: 6 (Rotate90)
+			0x00, 0x00, 0x00, 0x00, // Next IFD offset
+		]);
+		let seg_len = (exif_payload.len() + 2) as u16;
+		let mut rotated_jpeg = Vec::with_capacity(jpeg.len() + exif_payload.len() + 4);
+		rotated_jpeg.extend_from_slice(&jpeg[..2]); // SOI
+		rotated_jpeg.extend_from_slice(&[0xFF, 0xE1]); // APP1
+		rotated_jpeg.extend_from_slice(&seg_len.to_be_bytes());
+		rotated_jpeg.extend_from_slice(&exif_payload);
+		rotated_jpeg.extend_from_slice(&jpeg[2..]);
+
+		let decoded = decode(&rotated_jpeg, &Budget::legacy(128)).unwrap();
+		assert_eq!(
+			decoded.size,
+			[2, 4],
+			"EXIF Orientation 6 must rotate 4x2 -> 2x4"
+		);
+
+		assert!(is_avif(b"\0\0\0\x14ftypavif\0\0\0\0mif1"));
+		assert!(!is_motion_container(b"\0\0\0\x14ftypavif\0\0\0\0mif1"));
+		assert!(is_webm(b"\x1a\x45\xdf\xa3\x9f\x42\x86\x81\x01"));
+		assert!(is_motion_container(b"\x1a\x45\xdf\xa3\x9f\x42\x86\x81\x01"));
+		assert!(is_motion_container(b"\0\0\0\x18ftypmp42\0\0\0\0"));
 	}
 }
 

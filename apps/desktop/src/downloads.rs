@@ -82,22 +82,40 @@ impl Downloads {
 		context: &eframe::egui::Context,
 		parent: Arc<winit::window::Window>,
 	) -> Result<(), &'static str> {
+		let is_gif = |source: &str| {
+			source
+				.split(['?', '#'])
+				.next()
+				.unwrap_or(source)
+				.rsplit_once('.')
+				.is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("gif"))
+		};
+		let preserve_gif = !copy
+			&& [media.url.as_deref(), media.proxy_url.as_deref()]
+				.into_iter()
+				.flatten()
+				.any(is_gif);
 		let url = [media.proxy_url.as_deref(), media.url.as_deref()]
 			.into_iter()
 			.flatten()
 			.find_map(|source| {
-				crate::avatars::embed_url(source, DOWNLOAD_EDGE)
+				crate::avatars::embed_download_url(source, DOWNLOAD_EDGE, preserve_gif)
 					.and_then(|url| url::Url::parse(&url).ok())
 			})
 			.ok_or("Embedded image download unavailable")
 			.inspect_err(|&error| self.status = Status::Failed(error))?;
-		// Private transfer metadata: zero means a bounded PNG length from the proxy.
+		let (filename, content_type) = if preserve_gif && is_gif(url.as_str()) {
+			("image.gif", "image/gif")
+		} else {
+			("image.png", "image/png")
+		};
+		// Private transfer metadata: zero means a bounded image length from the proxy/CDN.
 		// Public attachment entry points still require valid nonzero original metadata.
 		let image = Attachment {
 			id: model::Id(0),
-			filename: "image.png".into(),
+			filename: filename.into(),
 			description: None,
-			content_type: Some("image/png".into()),
+			content_type: Some(content_type.into()),
 			size: 0,
 			media: model::EmbedMedia::default(),
 			spoiler: false,
@@ -587,40 +605,48 @@ async fn download(
 	if response
 		.headers()
 		.get(reqwest::header::CONTENT_ENCODING)
-		.is_some_and(|encoding| encoding != "identity")
-	{
+		.is_some_and(|encoding| {
+			!encoding
+				.to_str()
+				.is_ok_and(|value| value.eq_ignore_ascii_case("identity"))
+		}) {
 		return Err("Unexpected attachment encoding; reload the conversation");
 	}
-	let expected = if expected == 0 {
+	let (expected_exact, max_allowed, total) = if expected == 0 {
 		// Only the validated embedded-image entry point supplies an unknown size.
-		if !response
+		let mime = response
 			.headers()
 			.get(reqwest::header::CONTENT_TYPE)
 			.and_then(|value| value.to_str().ok())
-			.is_some_and(|value| {
-				value
-					.split(';')
-					.next()
-					.unwrap_or("")
-					.trim()
-					.eq_ignore_ascii_case("image/png")
-			}) {
-			return Err("Embedded image proxy did not return PNG");
+			.and_then(|value| value.split(';').next())
+			.map(str::trim)
+			.unwrap_or("");
+		if !(mime.eq_ignore_ascii_case("image/png")
+			|| mime.eq_ignore_ascii_case("image/webp")
+			|| mime.eq_ignore_ascii_case("image/jpeg")
+			|| mime.eq_ignore_ascii_case("image/gif"))
+		{
+			return Err("Embedded image proxy did not return a supported image");
 		}
-		response
-			.headers()
-			.get(reqwest::header::CONTENT_LENGTH)
-			.and_then(|value| value.to_str().ok())
-			.and_then(|value| value.parse::<u64>().ok())
-			.filter(|length| (1..=MAX_EMBED_BYTES).contains(length))
-			.ok_or("Embedded image needs a nonempty Content-Length of at most 16 MiB")?
+		match response.headers().get(reqwest::header::CONTENT_LENGTH) {
+			Some(header) => {
+				let length = header
+					.to_str()
+					.ok()
+					.and_then(|value| value.parse::<u64>().ok())
+					.filter(|length| (1..=MAX_EMBED_BYTES).contains(length))
+					.ok_or("Embedded image needs a nonempty Content-Length of at most 16 MiB")?;
+				(Some(length), length, length)
+			}
+			None => (None, MAX_EMBED_BYTES, 0),
+		}
 	} else if let Some(length) = response.content_length() {
 		if length == 0 || length > MAX_BYTES {
 			return Err("Attachment must be nonempty and at most 100 MiB");
 		}
-		length
+		(Some(length), length, length)
 	} else {
-		expected
+		(Some(expected), expected, expected)
 	};
 	let mut response = response;
 	let cleanup_failed = AtomicBool::new(false);
@@ -628,10 +654,7 @@ async fn download(
 	let result = async move {
 		let mut received = 0u64;
 		let mut repaint = Instant::now();
-		publish(Status::Downloading {
-			received,
-			total: expected,
-		});
+		publish(Status::Downloading { received, total });
 		loop {
 			if cancelled.load(Ordering::Acquire) {
 				return Err("Cancelled");
@@ -647,7 +670,7 @@ async fn download(
 			received = received
 				.checked_add(chunk.len() as u64)
 				.ok_or("Attachment exceeds download limit")?;
-			if received > expected || received > MAX_BYTES {
+			if received > max_allowed || received > MAX_BYTES {
 				return Err("Attachment exceeds download limit");
 			}
 			// reqwest supplies transport chunks; split disk writes without retaining a file buffer.
@@ -663,15 +686,16 @@ async fn download(
 					.map_err(|_| "Could not write attachment; check available disk space")?;
 			}
 			if repaint.elapsed() >= Duration::from_millis(100) {
-				publish(Status::Downloading {
-					received,
-					total: expected,
-				});
+				publish(Status::Downloading { received, total });
 				repaint = Instant::now();
 			}
 		}
-		if received != expected {
-			return Err("Attachment transfer incomplete");
+		if let Some(exact) = expected_exact {
+			if received != exact {
+				return Err("Attachment transfer incomplete");
+			}
+		} else if received == 0 {
+			return Err("Embedded image response was empty");
 		}
 		if cancelled.load(Ordering::Acquire) {
 			return Err("Cancelled");
@@ -915,31 +939,78 @@ mod tests {
 		.unwrap();
 		server.await.unwrap();
 		assert_eq!(fs::read(&file.path).unwrap(), body);
-		// A header is mandatory; a truncated declared body cannot replace a saved file.
-		for (chunked, truncated) in [(true, false), (false, true)] {
-			let (url, server) = endpoint(body.clone(), chunked, truncated).await;
-			assert!(
-				download(
-					&client,
-					url,
-					&file.path,
-					0,
-					true,
-					&cancelled,
-					&wake,
-					&|_| {}
-				)
-				.await
-				.is_err()
-			);
+		// Chunked embedded images succeed within the 16 MiB cap.
+		let (url, server) = endpoint(body.clone(), true, false).await;
+		download(
+			&client,
+			url,
+			&file.path,
+			0,
+			true,
+			&cancelled,
+			&wake,
+			&|_| {},
+		)
+		.await
+		.unwrap();
+		server.await.unwrap();
+		assert_eq!(fs::read(&file.path).unwrap(), body);
+		// Supported image MIME types (webp/jpeg/gif) succeed for embedded images.
+		for mime in ["image/webp", "image/jpeg", "image/gif"] {
+			let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+			let url = url::Url::parse(&format!("http://{}/image", listener.local_addr().unwrap()))
+				.unwrap();
+			let payload = body.clone();
+			let server = tokio::spawn(async move {
+				let (mut socket, _) = listener.accept().await.unwrap();
+				let mut request = [0; 8192];
+				let _ = socket.read(&mut request).await.unwrap();
+				let header = format!(
+					"HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+					payload.len()
+				);
+				socket.write_all(header.as_bytes()).await.unwrap();
+				socket.write_all(&payload).await.unwrap();
+			});
+			download(
+				&client,
+				url,
+				&file.path,
+				0,
+				true,
+				&cancelled,
+				&wake,
+				&|_| {},
+			)
+			.await
+			.unwrap();
 			server.await.unwrap();
-			assert_eq!(fs::read(&file.path).unwrap(), body);
 		}
+		// A truncated declared body cannot replace a saved file.
+		let (url, server) = endpoint(body.clone(), false, true).await;
+		assert!(
+			download(
+				&client,
+				url,
+				&file.path,
+				0,
+				true,
+				&cancelled,
+				&wake,
+				&|_| {}
+			)
+			.await
+			.is_err()
+		);
+		server.await.unwrap();
+		assert_eq!(fs::read(&file.path).unwrap(), body);
 		for headers in [
 			"Content-Length: 0\r\nContent-Type: image/png\r\n",
 			"Content-Length: 16777217\r\nContent-Type: image/png\r\n",
-			"Content-Length: 10\r\nContent-Type: image/jpeg\r\n",
+			"Content-Length: 10\r\nContent-Type: text/html\r\n",
+			"Content-Length: 10\r\nContent-Type: application/octet-stream\r\n",
 			"Content-Length: 10\r\n",
+			"Transfer-Encoding: chunked\r\nContent-Type: image/png\r\n",
 		] {
 			let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 			let url = url::Url::parse(&format!("http://{}/image", listener.local_addr().unwrap()))
@@ -948,9 +1019,15 @@ mod tests {
 				let (mut socket, _) = listener.accept().await.unwrap();
 				let mut request = [0; 8192];
 				let _ = socket.read(&mut request).await.unwrap();
+				let tail = if headers.contains("chunked") {
+					"0\r\n\r\n"
+				} else {
+					""
+				};
 				socket
 					.write_all(
-						format!("HTTP/1.1 200 OK\r\n{headers}Connection: close\r\n\r\n").as_bytes(),
+						format!("HTTP/1.1 200 OK\r\n{headers}Connection: close\r\n\r\n{tail}")
+							.as_bytes(),
 					)
 					.await
 					.unwrap();
