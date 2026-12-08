@@ -128,14 +128,21 @@ impl<'de> serde::Deserialize<'de> for CachedEmbeds {
 			) -> std::result::Result<Self::Value, A::Error> {
 				let mut embeds = Vec::new();
 				for _ in 0..model::MAX_EMBEDS {
-					match sequence.next_element()? {
-						Some(embed) => embeds.push(embed),
-						None => return Ok(CachedEmbeds(embeds)),
+					match sequence.next_element::<model::Embed>()? {
+						Some(mut embed) => {
+							embed.shrink();
+							embeds.push(embed);
+						}
+						None => {
+							embeds.shrink_to_fit();
+							return Ok(CachedEmbeds(embeds));
+						}
 					}
 				}
 				if sequence.next_element::<serde::de::IgnoredAny>()?.is_some() {
 					return Err(serde::de::Error::custom("cached embed limit"));
 				}
+				embeds.shrink_to_fit();
 				Ok(CachedEmbeds(embeds))
 			}
 		}

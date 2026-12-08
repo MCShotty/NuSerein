@@ -137,6 +137,8 @@ fn page(state: &mut State, total: u64) {
 				excerpt: "Synthetic result to revisit".into(),
 				attachments: vec![],
 				embeds: vec![],
+				embeds_suppressed: false,
+				forwarded: false,
 			}],
 			total,
 			partial: false,

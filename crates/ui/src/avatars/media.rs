@@ -1119,7 +1119,8 @@ fn pick(media: &model::EmbedMedia, animate: bool) -> Option<(&str, bool)> {
 	let raw = original_gif
 		.or(media.proxy_url.as_deref())
 		.or(media.url.as_deref())?;
-	let may_animate = animate && (has_ext(raw, "gif") || has_ext(raw, "webp"));
+	let may_animate =
+		animate && (has_ext(raw, "gif") || has_ext(raw, "webp") || media.is_animated());
 	Some((raw, may_animate))
 }
 

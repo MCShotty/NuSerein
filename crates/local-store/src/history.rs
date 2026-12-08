@@ -803,7 +803,22 @@ fn encode_message(message: &Message) -> Result<EncodedMessage> {
 	let embeds = if message.embeds.is_empty() {
 		"[]".to_owned()
 	} else {
-		serde_json::to_string(&message.embeds).map_err(|_| StoreError::Incompatible)?
+		let encoded =
+			serde_json::to_string(&message.embeds).map_err(|_| StoreError::Incompatible)?;
+		if encoded.len() <= MAX_MEDIA_JSON {
+			encoded
+		} else {
+			let mut trimmed = message.embeds.clone();
+			let mut encoded = encoded;
+			while encoded.len() > MAX_MEDIA_JSON && !trimmed.is_empty() {
+				trimmed.pop();
+				if let Some(last) = trimmed.last_mut() {
+					last.limited = true;
+				}
+				encoded = serde_json::to_string(&trimmed).map_err(|_| StoreError::Incompatible)?;
+			}
+			encoded
+		}
 	};
 	let attachments = if message.attachments.is_empty() {
 		"[]".to_owned()
@@ -1191,5 +1206,39 @@ mod projection_tests {
 		assert_eq!(store.load_channel(Id(1), Id(3)).unwrap().len(), 1);
 		assert_eq!(store.load_channel(Id(9), Id(2)).unwrap().len(), 1);
 		assert_eq!(store.load_drafts(Id(1)).unwrap()[&Id(2)], "draft survives");
+	}
+	#[test]
+	fn large_multi_embed_message_roundtrips_through_sqlite_without_capacity_failure() {
+		let (mut store, mut message) = fixture();
+		// Eight embeds with 25 fields each come close to MAX_EMBED_BYTES when capacities double.
+		message.embeds = (0..8)
+			.map(|i| model::Embed {
+				kind: "age_verification_system_notification".into(),
+				title: Some(format!("Card {i}")),
+				description: Some("Detail ".repeat(200)),
+				fields: (0..17)
+					.map(|j| model::EmbedField {
+						name: format!("Field {j}"),
+						value: "Value text ".repeat(5),
+						inline: true,
+					})
+					.collect(),
+				..Default::default()
+			})
+			.collect();
+		for embed in &mut message.embeds {
+			embed.shrink();
+		}
+		assert!(model::valid_embeds(&message.embeds));
+		store
+			.save_channel(Id(1), Id(2), std::slice::from_ref(&message), true)
+			.unwrap();
+		let loaded = store.load_channel(Id(1), Id(2)).unwrap();
+		assert_eq!(loaded.len(), 1);
+		assert_eq!(loaded[0].embeds.len(), 8);
+		assert_eq!(
+			loaded[0].embeds[0].kind,
+			"age_verification_system_notification"
+		);
 	}
 }

@@ -168,6 +168,18 @@ impl State {
 					let mut patch = content_patch(channel, message, updated.content);
 					patch.edited = updated.edited_at.map_or(Patch::Null, Patch::Value);
 					patch.mentions = Patch::Value(updated.mentions);
+					patch.embeds = Patch::Value(updated.embeds);
+					patch.embeds_suppressed = Patch::Value(updated.embeds_suppressed);
+					patch.flags = Patch::Value(updated.flags);
+					patch.attachments = Patch::Value(updated.attachments);
+					patch.components = Patch::Value(updated.components);
+					patch.extra_content = model::ExtraContentPatch {
+						poll: Patch::Value(updated.extra_content.poll),
+						sticker_items: Patch::Value(updated.extra_content.sticker_items),
+						stickers: Patch::Value(updated.extra_content.stickers),
+						components: Patch::Value(updated.extra_content.components),
+						components_v2: Patch::Value(updated.extra_content.components_v2),
+					};
 					let _ = self.timeline.patch(patch);
 				}
 			}

@@ -1166,7 +1166,7 @@ impl State {
 		let preview = if display.trim().is_empty() {
 			if !message.attachments.is_empty() {
 				"Sent an attachment".to_owned()
-			} else if !message.embeds.is_empty() {
+			} else if !message.embeds.is_empty() && !message.embeds_suppressed {
 				"Sent an embed".to_owned()
 			} else {
 				"Sent a message".to_owned()

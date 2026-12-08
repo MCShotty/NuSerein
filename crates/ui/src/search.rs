@@ -1935,11 +1935,11 @@ impl SearchUi {
 				kind: 0,
 				reply_deleted: false,
 				interaction: None,
-				forwarded: false,
+				forwarded: hit.forwarded,
 				unsupported: false,
 				extra_content: Default::default(),
 				embeds: hit.embeds.clone(),
-				embeds_suppressed: false,
+				embeds_suppressed: hit.embeds_suppressed,
 				attachments: hit.attachments.clone(),
 			});
 		// Source-link detection shares the displayed excerpt's markdown cache entry.
@@ -1950,6 +1950,8 @@ impl SearchUi {
 		preview.mentions.clone_from(&hit.mentions);
 		preview.attachments.clone_from(&hit.attachments);
 		preview.embeds.clone_from(&hit.embeds);
+		preview.embeds_suppressed = hit.embeds_suppressed;
+		preview.forwarded = hit.forwarded;
 	}
 	#[allow(clippy::too_many_arguments)]
 	fn result_card(
@@ -2599,6 +2601,8 @@ mod tests {
 			excerpt: "A video result".into(),
 			attachments: vec![attachment.clone()],
 			embeds: vec![],
+			embeds_suppressed: false,
+			forwarded: false,
 		};
 		state.request_search("has:video".into(), None).unwrap();
 		let mut search = SearchUi {
@@ -2669,6 +2673,8 @@ mod tests {
 				excerpt: "Sensitive result excerpt".into(),
 				attachments: vec![attachment.clone()],
 				embeds: vec![],
+				embeds_suppressed: false,
+				forwarded: false,
 			};
 			let mut view = SearchUi {
 				pins,
@@ -3118,6 +3124,8 @@ mod tests {
 						excerpt: "Synthetic pinned message".into(),
 						attachments: vec![],
 						embeds: vec![],
+						embeds_suppressed: false,
+						forwarded: false,
 					}],
 					total: 1,
 					partial: continuation.is_some(),
@@ -3465,6 +3473,8 @@ mod tests {
 				url: Some("https://example.com/source".into()),
 				..model::Embed::default()
 			}],
+			embeds_suppressed: false,
+			forwarded: false,
 		};
 		let ctx = egui::Context::default();
 		let mut view = SearchUi {

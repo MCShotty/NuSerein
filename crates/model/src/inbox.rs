@@ -2,7 +2,7 @@
 use crate::{Id, Message};
 
 pub const MAX_SAVED: usize = 500;
-pub const MAX_BYTES: usize = 1024 * 1024;
+pub const MAX_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct SavedMessage {

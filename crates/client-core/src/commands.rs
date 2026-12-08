@@ -320,6 +320,12 @@ pub enum Command {
 		message: Id,
 		pinned: bool,
 	},
+	/// Documented: sets `SUPPRESS_EMBEDS` (`1 << 2`) via `PATCH /channels/{c}/messages/{m}`.
+	SuppressEmbeds {
+		channel: Id,
+		message: Id,
+		flags: u64,
+	},
 }
 
 impl State {
@@ -770,6 +776,10 @@ impl State {
 					result: Err(auth::Failure::Capacity),
 				},
 			});
+			return;
+		}
+		if matches!(command, Command::SuppressEmbeds { .. }) {
+			self.status = "Embed removal was not queued; retry explicitly";
 			return;
 		}
 		if let Command::MarkRead {
