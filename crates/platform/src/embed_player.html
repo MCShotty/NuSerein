@@ -7,7 +7,7 @@
 <script nonce="serein-player">
 'use strict';
 const video = __VIDEO__;
-let player, ready = false, hidden = false, resume = false, observed = -1;
+let player, ready = false, hidden = true, resume = false, observed = -1;
 function send(state, error = 0) {
   const position = ready ? player.getCurrentTime() : 0;
   const data = JSON.stringify({state, error, position: Number.isFinite(position) ? position : 0});
