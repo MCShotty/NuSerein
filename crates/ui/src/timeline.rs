@@ -145,7 +145,7 @@ pub struct TimelineView {
 	// revealing edits, without cloning payloads. Pruned with the active window: at most 500 records.
 	revealed: BTreeMap<Id, Revealed>,
 	pub(super) viewing: Option<(Id, Id)>,
-	embed_viewing: Option<(Id, u64, model::Attachment)>,
+	embed_viewing: Option<(Id, u64, Vec<model::Attachment>, Id)>,
 	/// Fixture-only: viewer to open once its message has arrived in the timeline.
 	pending_viewer: Option<(Id, Id)>,
 	pub(super) download: crate::attachments::DownloadUi,
@@ -702,6 +702,11 @@ impl TimelineView {
 						let before =
 							reveal.map_or((0, false), |reveal| (reveal.text, reveal.media));
 						let mut text = if formatted.spoilers { before.0 } else { 0 };
+						let mut media = if crate::embeds::has_media_spoilers(message) {
+							before.1
+						} else {
+							false
+						};
 						queue_missing_channel_reference(
 							&mut self.channel_reference_load,
 							formatted,
@@ -709,7 +714,11 @@ impl TimelineView {
 							text,
 						);
 						let content_shown = system.as_ref().is_some_and(|s| s.content_shown);
-						if !content_shown && !message.content.is_empty() {
+						if !content_shown
+							&& !message.content.is_empty()
+							&& !(self.hide_media_links
+								&& crate::embeds::standalone_media_links(message))
+						{
 							let jumbo = formatted.jumbo();
 							ui.scope(|ui| {
 								if jumbo {
@@ -737,12 +746,95 @@ impl TimelineView {
 								);
 							});
 						}
-						if before.0 != text {
-							if text == 0 && !before.1 {
+						let media_spoilers = crate::embeds::has_media_spoilers(message);
+						if media_spoilers && !media {
+							if ui
+								.button(crate::i18n::translate(
+									"timeline-show-with-scroll-reveal-spoiler-media",
+								))
+								.clicked()
+							{
+								media = true;
+							}
+						} else {
+							let invite_top = ui.cursor().top();
+							crate::invites::show(
+								ui,
+								message,
+								state,
+								avatars,
+								&mut self.invite_requests,
+								&mut self.invite_action,
+							);
+							surface.exclude(egui::Rect::from_min_max(
+								egui::pos2(ui.max_rect().left(), invite_top),
+								egui::pos2(ui.max_rect().right(), ui.min_rect().bottom()),
+							));
+							let embed_top = ui.cursor().top();
+							let poll = message.reply_to.filter(|_| message.kind == 46);
+							if crate::embeds::poll_result(
+								ui,
+								message,
+								poll.is_some_and(|id| state.can_open_reply_target(id)),
+							) && let Some(poll) = poll
+							{
+								self.request_reply_target(poll);
+							}
+							let embed_actions = crate::embeds::show(
+								ui,
+								message,
+								&mut self.formatted,
+								avatars,
+								&mut self.opening,
+								&mut self.channel_reference,
+								&mut self.download,
+								profile,
+								&mut self.video,
+								state,
+								crate::design::MessageCardSurface::Conversation,
+								self.hide_media_links,
+							);
+							if let Some(gif) = embed_actions.gif_favorite {
+								self.gif_favorite = Some(gif);
+							}
+							if embed_actions.suppress_embeds {
+								self.menu.suppress_embeds = Some(crate::message_menu::Owner {
+									generation: state.generation,
+									channel: message.channel,
+									message: message.id,
+								});
+							}
+							surface.exclude(egui::Rect::from_min_max(
+								egui::pos2(ui.max_rect().left(), embed_top),
+								egui::pos2(ui.max_rect().right(), ui.min_rect().bottom()),
+							));
+							if !message.extra_content.components_v2 {
+								let previous_view = self.viewing;
+								crate::attachments::show(
+									ui,
+									message,
+									avatars,
+									&mut self.viewing,
+									&mut self.opening,
+									&mut self.download,
+									&mut self.audio,
+									&mut self.video,
+									state.demo,
+									&mut surface,
+									crate::design::MessageCardSurface::Conversation,
+								);
+								if self.viewing != previous_view {
+									self.component_viewing = None;
+									self.embed_viewing = None;
+								}
+							}
+						}
+						if before != (text, media) {
+							if text == 0 && !media {
 								self.revealed.remove(&message.id);
 							} else {
 								self.revealed
-									.insert(message.id, Revealed::new(message, text, before.1));
+									.insert(message.id, Revealed::new(message, text, media));
 							}
 							self.heights.remove(&message.id);
 							ui.ctx().request_repaint();
@@ -1849,12 +1941,21 @@ fn message_actions(
 					);
 				}
 			}
+			let can_suppress =
+				state.is_some_and(|s| s.can_suppress_embeds(message.channel, message.id));
 			if own
 				|| can_delete
+				|| can_suppress
 				|| state.is_some_and(|s| {
 					s.user.as_ref().is_some_and(|u| u.id != message.author.id) && !message.ephemeral
 				}) {
 				menu_ui::separator(ui);
+				if can_suppress
+					&& menu_ui::row(ui, "menu-remove-embeds", Icon::Close, true, false).clicked()
+				{
+					controls.suppress_embeds = Some(owner);
+					ui.close();
+				}
 				if (own || can_delete)
 					&& menu_ui::row(
 						ui,
@@ -2889,15 +2990,22 @@ impl TimelineView {
 								.max(1.0)
 						})
 						.sum::<f32>();
-					let mut estimate = (if m.embeds_suppressed {
-						0.0
+					let media_hidden = crate::embeds::has_media_spoilers(m)
+						&& !self
+							.revealed
+							.get(&m.id)
+							.is_some_and(|reveal| reveal.media && reveal.matches(m));
+					let media_width = (width - 88.0).max(1.0);
+					let mut estimate = (if media_hidden {
+						34.0
 					} else {
-						crate::embeds::estimated_height(&m.embeds)
-							+ crate::invites::estimated_height(m)
-					}) + crate::attachments::estimated_height(
-						&m.attachments,
-						(width - 88.0).max(1.0),
-					) + 58.0 + 18.0 * lines.min(128.0);
+						(if m.embeds_suppressed {
+							0.0
+						} else {
+							crate::embeds::estimated_height(&m.embeds, media_width, self.text_size)
+								+ crate::invites::estimated_height(m)
+						}) + crate::attachments::estimated_height(&m.attachments, media_width)
+					}) + 58.0 + 18.0 * lines.min(128.0);
 					if self.compact_messages || grouped(prior, m, self.unread_boundary) {
 						estimate = (estimate - GROUPED_ROW_SAVINGS).max(24.0);
 					}
@@ -4009,31 +4117,31 @@ impl TimelineView {
 			self.viewing = Some((message_id, attachment_id));
 		}
 		self.show_fullscreen_video(ui.ctx(), state);
-		if let Some((message, media)) = self.download.embed_view_request.take()
+		if let Some((message, items, index)) = self.download.embed_view_request.take()
 			&& let Some(source) = display_message(state, message)
 			&& self
 				.restricted
 				.allows(state, crate::restricted::Key::message(source))
+			&& !items.is_empty()
 		{
 			self.viewing = None;
 			self.component_viewing = None;
+			let attachments: Vec<model::Attachment> = items
+				.into_iter()
+				.enumerate()
+				.map(|(i, media)| crate::attachments::embed_attachment(Id(i as u64 + 1), media))
+				.collect();
+			let selected = attachments
+				.get(index)
+				.map_or(Id(1), |attachment| attachment.id);
 			self.embed_viewing = Some((
 				message,
 				Revealed::fingerprint(source),
-				model::Attachment {
-					id: Id(0),
-					filename: "Embed image.png".into(),
-					description: None,
-					content_type: Some("image/png".into()),
-					size: 0,
-					media,
-					spoiler: false,
-					duration_ms: None,
-					waveform: Vec::new(),
-				},
+				attachments,
+				selected,
 			));
 		}
-		if let Some((message, fingerprint, image)) = &self.embed_viewing {
+		if let Some((message, fingerprint, attachments, current)) = &mut self.embed_viewing {
 			let allowed = !state.timeline.is_deleted(*message)
 				&& display_message(state, *message).is_some_and(|source| {
 					self.restricted
@@ -4054,18 +4162,22 @@ impl TimelineView {
 					message: *message,
 				},
 			);
-			if !allowed
-				|| crate::attachments::viewer(
-					ui,
-					std::slice::from_ref(image),
-					image.id,
-					avatars,
-					&mut self.download,
-					&mut self.opening,
-					state.demo,
-				)
-				.is_none()
-			{
+			let next = allowed
+				.then(|| {
+					crate::attachments::embed_viewer(
+						ui,
+						attachments,
+						*current,
+						avatars,
+						&mut self.download,
+						&mut self.opening,
+						state.demo,
+					)
+				})
+				.flatten();
+			if let Some(next_id) = next {
+				*current = next_id;
+			} else {
 				self.embed_viewing = None;
 			}
 		}
@@ -10713,6 +10825,7 @@ mod tests {
 					&mut FormatCache::default(),
 					&mut crate::avatars::Avatars::default(),
 					&mut None,
+					&mut None,
 					&mut crate::attachments::DownloadUi::default(),
 					&mut profile,
 					&mut crate::video::VideoUi::default(),
@@ -11734,6 +11847,101 @@ mod tests {
 				"bottom half of clamped toolbar overlapping next row must still click Reply (touch={has_touch})"
 			);
 		}
+	}
+
+	#[test]
+	fn starter_row_renders_embeds_and_gates_spoilers() {
+		let ctx = egui::Context::default();
+		crate::design::apply(&ctx);
+		let mut state = test_support::chat_demo_state();
+		state
+			.permissions
+			.replace(test_support::permission_snapshot(&state))
+			.unwrap();
+		let (thread, parent) = state
+			.channels
+			.iter()
+			.find(|c| {
+				matches!(c.kind, 10..=12)
+					&& c.parent_id
+						.and_then(|id| state.channel(id))
+						.is_some_and(|p| matches!(p.kind, 0 | 5))
+			})
+			.map(|c| (c.id, c.parent_id.unwrap()))
+			.expect("fixture thread under a text channel");
+		state.select(thread);
+		state
+			.timeline
+			.insert(test_support::message(thread.0 + 10, thread), false, false)
+			.unwrap();
+		state.history_pending = false;
+		state.freshness = model::Freshness::Fresh;
+		state.older_exhausted = true;
+		let Some(client_core::Command::ThreadStarter { request, .. }) =
+			state.request_thread_starter()
+		else {
+			panic!("thread requests its starter");
+		};
+		let mut starter = test_support::message(thread.0, parent);
+		starter.content = "Starter body".into();
+		starter.embeds = vec![model::Embed {
+			kind: "rich".into(),
+			title: Some("Starter Embed Card".into()),
+			description: Some("Visible embed inside thread starter".into()),
+			..Default::default()
+		}];
+		state.apply(client_core::Envelope {
+			generation: state.generation,
+			event: client_core::Event::ThreadStarter {
+				request,
+				thread,
+				result: Ok(starter),
+			},
+		});
+		let mut view = TimelineView {
+			channel: state.selected,
+			..Default::default()
+		};
+		let mut avatars = crate::avatars::Avatars::default();
+		let mut profile = crate::profiles::ProfileSession::default();
+		let mut render = |view: &mut TimelineView, state: &mut State| {
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(900.0, 900.0),
+					)),
+					..Default::default()
+				},
+				|ui| {
+					view.show(
+						ui,
+						state,
+						&mut None,
+						&mut None,
+						(&mut avatars, &mut profile),
+						None,
+					);
+				},
+			);
+			let mut labels = Vec::new();
+			for shape in &output.shapes {
+				crate::test_ui::visual_text(&shape.shape, &mut labels);
+			}
+			output.drop_without_applying_deltas();
+			labels
+				.into_iter()
+				.map(|(text, _)| text)
+				.collect::<Vec<_>>()
+				.join("\n")
+		};
+		render(&mut view, &mut state);
+		let visible = render(&mut view, &mut state);
+		assert!(
+			visible.contains("Starter Embed Card")
+				&& visible.contains("Visible embed inside thread starter"),
+			"thread starter must render embed cards: {visible}"
+		);
 	}
 }
 

@@ -573,6 +573,7 @@ fn search_preview_cards_keep_their_surface_while_chat_cards_use_tint() {
 								&mut crate::markdown::FormatCache::default(),
 								&mut Avatars::default(),
 								&mut None,
+								&mut None,
 								&mut DownloadUi::default(),
 								&mut crate::profiles::ProfileSession::default(),
 								&mut crate::video::VideoUi::default(),

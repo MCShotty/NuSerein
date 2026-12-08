@@ -297,18 +297,21 @@ pub(crate) enum Surface {
 	Viewer,
 	/// A covering picker tile; its caller paints the loading and failed placeholders.
 	Tile,
+	/// A circular embed author or footer icon; collapses cleanly when unavailable.
+	Icon,
 }
 
 impl Surface {
 	fn lane(self) -> Lane {
 		match self {
 			Self::Viewer => Lane::Viewer,
-			Self::Inline | Self::Banner | Self::Tile => Lane::Inline,
+			Self::Inline | Self::Banner | Self::Tile | Self::Icon => Lane::Inline,
 		}
 	}
 	fn point_limit(self) -> f32 {
 		match self {
 			Self::Viewer => 4096.0,
+			Self::Icon => 64.0,
 			Self::Inline | Self::Banner | Self::Tile => MEDIA_MAX_WIDTH,
 		}
 	}
@@ -316,7 +319,7 @@ impl Surface {
 		matches!(self, Self::Viewer)
 	}
 	fn covers(self) -> bool {
-		matches!(self, Self::Banner | Self::Tile)
+		matches!(self, Self::Banner | Self::Tile | Self::Icon)
 	}
 }
 
@@ -1527,6 +1530,38 @@ impl Avatars {
 		Shown { response, quality }
 	}
 
+	/// Render a circular embed author/footer icon; omits the box when the icon failed permanently.
+	pub(crate) fn show_embed_icon(
+		&mut self,
+		ui: &mut egui::Ui,
+		media: &model::EmbedMedia,
+		diameter: f32,
+		demo: bool,
+	) {
+		let Some((raw, _)) = pick(media, self.animate_gifs) else {
+			return;
+		};
+		let Some(source) = self.media.source(raw) else {
+			return;
+		};
+		if !demo && let Some(slot) = self.media.slots.get(&source) {
+			let failed_permanently = slot.held.is_empty()
+				&& !slot.attempts.is_empty()
+				&& slot.attempts.iter().all(|(_, _, attempt)| {
+					matches!(attempt, Attempt::Rejected)
+						|| matches!(attempt, Attempt::Failed { count, .. } if media_retry_delay(*count).is_none())
+				});
+			if failed_permanently {
+				return;
+			}
+		}
+		let native = self.media_dimensions(media);
+		let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(diameter), egui::Sense::hover());
+		if ui.is_rect_visible(rect) {
+			self.paint_media(ui, media, rect, native, demo, Surface::Icon);
+		}
+	}
+
 	fn paint_media(
 		&mut self,
 		ui: &mut egui::Ui,
@@ -1538,11 +1573,17 @@ impl Avatars {
 	) -> Quality {
 		let cover = surface.covers();
 		let viewer = surface == Surface::Viewer;
-		let radius = if cover { 8 } else { 5 };
+		let radius = if surface == Surface::Icon {
+			(rect.width().min(rect.height()) * 0.5).ceil().min(255.0) as u8
+		} else if cover {
+			8
+		} else {
+			5
+		};
 		let Some((source, may_animate)) = pick(media, self.animate_gifs)
 			.and_then(|(raw, may_animate)| Some((self.media.source(raw)?, may_animate)))
 		else {
-			if surface != Surface::Tile {
+			if !matches!(surface, Surface::Tile | Surface::Icon) {
 				self.paint_stand_in(ui, media, rect, radius, cover, demo, false);
 			}
 			return Quality::Placeholder { failed: true };
@@ -1635,7 +1676,7 @@ impl Avatars {
 				cover,
 				Color32::WHITE,
 			)),
-			None if surface == Surface::Tile => None,
+			None if matches!(surface, Surface::Tile | Surface::Icon) => None,
 			None => {
 				let failed = choice.quality == Quality::Placeholder { failed: true };
 				match self.paint_stand_in(ui, media, rect, radius, cover, demo, failed) {
@@ -1683,7 +1724,13 @@ impl Avatars {
 		if self.paint_placeholder(ui, &media.placeholder, rect, radius, cover) {
 			return StandIn::ThumbHash;
 		}
-		ui.painter().rect_filled(rect, 5, colors.canvas);
+		ui.painter().rect(
+			rect,
+			radius.max(5),
+			colors.hover,
+			egui::Stroke::new(1.0, colors.border),
+			egui::StrokeKind::Inside,
+		);
 		#[cfg(any(test, feature = "demo"))]
 		if demo {
 			let ridge = vec![

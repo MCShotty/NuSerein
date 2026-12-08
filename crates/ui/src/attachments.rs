@@ -634,7 +634,7 @@ pub struct DownloadUi {
 	pub request: Option<Attachment>,
 	pub copy_request: Option<Attachment>,
 	pub embed_request: Option<(model::EmbedMedia, bool)>,
-	pub(crate) embed_view_request: Option<(Id, model::EmbedMedia)>,
+	pub(crate) embed_view_request: Option<(Id, Vec<model::EmbedMedia>, usize)>,
 	pub cancel_requested: bool,
 	pub dismiss_requested: bool,
 	pub active: bool,
@@ -696,6 +696,10 @@ fn media_menu(
 		popup = popup
 			.open_memory(Some(egui::SetOpenCommand::Bool(true)))
 			.at_pointer_fixed();
+	} else if response.has_focus() && menu::keyboard_requested(&response.ctx) {
+		popup = popup
+			.open_memory(Some(egui::SetOpenCommand::Bool(true)))
+			.at_position(response.rect.right_bottom());
 	}
 	let mut action = None;
 	let popup_id = popup.get_id();
@@ -789,9 +793,31 @@ impl DownloadUi {
 			.extend(favorites.iter().map(|gif| gif.url.clone()));
 	}
 
+	pub(crate) fn is_gif_favorite(&self, url: &str) -> bool {
+		self.gif_favorites
+			.iter()
+			.any(|known| client_core::gifs::same_gif_url(known, url))
+	}
+
 	pub(crate) fn view_embed(&mut self, message: Id, media: &model::EmbedMedia) {
 		if media.valid() && media.bytes() <= 8 * 1024 {
-			self.embed_view_request = Some((message, media.clone()));
+			self.embed_view_request = Some((message, vec![media.clone()], 0));
+		}
+	}
+
+	pub(crate) fn view_embed_gallery(
+		&mut self,
+		message: Id,
+		items: Vec<model::EmbedMedia>,
+		index: usize,
+	) {
+		if index < items.len()
+			&& items.len() <= model::MAX_EMBEDS
+			&& items
+				.iter()
+				.all(|media| media.valid() && media.bytes() <= 8 * 1024)
+		{
+			self.embed_view_request = Some((message, items, index));
 		}
 	}
 	pub(crate) fn busy(&self) -> bool {
@@ -851,8 +877,16 @@ fn download_button(
 	response
 }
 /// Resolve against the current message every frame: deleted or hidden media cannot linger.
-fn gallery_step(attachments: &[Attachment], current: Id, previous: bool) -> Option<Id> {
-	let images: Vec<_> = attachments.iter().filter(|a| a.is_image()).collect();
+fn gallery_step(
+	attachments: &[Attachment],
+	current: Id,
+	previous: bool,
+	is_embed: bool,
+) -> Option<Id> {
+	let images: Vec<_> = attachments
+		.iter()
+		.filter(|a| is_embed || a.is_image())
+		.collect();
 	let index = images.iter().position(|a| a.id == current)?;
 	let index = if previous {
 		(index + images.len() - 1) % images.len()
@@ -860,6 +894,44 @@ fn gallery_step(attachments: &[Attachment], current: Id, previous: bool) -> Opti
 		(index + 1) % images.len()
 	};
 	Some(images[index].id)
+}
+
+/// Build a synthetic lightbox attachment from embed media, inferring a readable filename from its URL.
+pub(crate) fn embed_attachment(id: Id, media: model::EmbedMedia) -> Attachment {
+	let raw = media.url.as_deref().or(media.proxy_url.as_deref());
+	let inferred = raw.and_then(|url| {
+		let path = url.split(['?', '#']).next()?;
+		let last = path.rsplit('/').next()?;
+		let trimmed = last.trim();
+		(!trimmed.is_empty()
+			&& trimmed.len() <= 128
+			&& trimmed.contains('.')
+			&& !trimmed.chars().any(char::is_control))
+		.then(|| trimmed.to_owned())
+	});
+	let filename = inferred.unwrap_or_else(|| "Embed image.png".into());
+	let content_type = media.content_type.clone().or_else(|| {
+		let ext = filename.rsplit_once('.')?.1.to_ascii_lowercase();
+		match ext.as_str() {
+			"png" => Some("image/png".into()),
+			"jpg" | "jpeg" => Some("image/jpeg".into()),
+			"gif" => Some("image/gif".into()),
+			"webp" => Some("image/webp".into()),
+			"avif" => Some("image/avif".into()),
+			_ => Some("image/png".into()),
+		}
+	});
+	Attachment {
+		id,
+		filename,
+		description: None,
+		content_type,
+		size: 0,
+		media,
+		spoiler: false,
+		duration_ms: None,
+		waveform: Vec::new(),
+	}
 }
 
 /// Translucent round control floating over the viewer backdrop; always light-on-dark.
@@ -1006,6 +1078,52 @@ pub fn viewer(
 	opening: &mut Option<String>,
 	demo: bool,
 ) -> Option<Id> {
+	viewer_with_mode(
+		ui,
+		attachments,
+		current,
+		images,
+		download,
+		opening,
+		demo,
+		false,
+	)
+}
+
+/// Full-window viewer for embed images, gifv clips, and multi-image embed galleries.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn embed_viewer(
+	ui: &mut egui::Ui,
+	attachments: &[Attachment],
+	current: Id,
+	images: &mut Avatars,
+	download: &mut DownloadUi,
+	opening: &mut Option<String>,
+	demo: bool,
+) -> Option<Id> {
+	viewer_with_mode(
+		ui,
+		attachments,
+		current,
+		images,
+		download,
+		opening,
+		demo,
+		true,
+	)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn viewer_with_mode(
+	ui: &mut egui::Ui,
+	attachments: &[Attachment],
+	current: Id,
+	images: &mut Avatars,
+	download: &mut DownloadUi,
+	opening: &mut Option<String>,
+	demo: bool,
+	is_embed: bool,
+) -> Option<Id> {
 	let mut current = current;
 	// Both bindings are consumed so a single gesture never steps twice.
 	let (previous, next) = ui.ctx().input_mut(|input| {
@@ -1020,9 +1138,12 @@ pub fn viewer(
 		)
 	});
 	if previous != next {
-		current = gallery_step(attachments, current, previous)?;
+		current = gallery_step(attachments, current, previous, is_embed)?;
 	}
-	let gallery: Vec<&Attachment> = attachments.iter().filter(|a| a.is_image()).collect();
+	let gallery: Vec<&Attachment> = attachments
+		.iter()
+		.filter(|a| is_embed || a.is_image())
+		.collect();
 	let index = gallery.iter().position(|a| a.id == current)?;
 	let attachment = gallery[index];
 	let count = gallery.len();
@@ -1161,8 +1282,8 @@ pub fn viewer(
 					let limit = ((fitted * zoom - stage.size()) * 0.5).max(egui::Vec2::ZERO);
 					pan = pan.clamp(-limit, limit);
 				}
-				// Zero-ID images are local viewer metadata, not service attachments.
-				if attachment.id == Id(0) {
+				// Zero-ID or embed viewer items use local viewer metadata, not service attachments.
+				if is_embed || attachment.id == Id(0) {
 					embed_context_menu(&response, &attachment.media, download, demo);
 				} else {
 					media_context_menu(&response, attachment, download, opening, demo);
@@ -1218,7 +1339,7 @@ pub fn viewer(
 						}))
 						.clicked()
 					{
-						if attachment.id == Id(0) {
+						if is_embed || attachment.id == Id(0) {
 							download.embed_request = Some((attachment.media.clone(), false));
 						} else {
 							download.request = Some(attachment.clone());
@@ -1249,8 +1370,8 @@ pub fn viewer(
 							if glass_button(ui, icon, 48.0, &crate::i18n::translate(label))
 								.clicked()
 							{
-								current =
-									gallery_step(attachments, current, previous).unwrap_or(current);
+								current = gallery_step(attachments, current, previous, is_embed)
+									.unwrap_or(current);
 							}
 						},
 					);
@@ -1280,18 +1401,27 @@ pub fn viewer(
 					ui,
 					design::semibold(ui, &attachment.filename, 14.0).color(Color32::WHITE),
 				);
-				let mut meta = format_size(attachment.size);
+				let mut meta = if attachment.size > 0 {
+					format_size(attachment.size)
+				} else {
+					String::new()
+				};
 				if let Some([width, height]) = images.media_dimensions(&attachment.media) {
-					meta = format!("{meta} · {width}×{height}");
+					if !meta.is_empty() {
+						meta.push_str(" · ");
+					}
+					meta.push_str(&format!("{width}×{height}"));
 				}
-				ui.add(
-					egui::Label::new(
-						RichText::new(meta)
-							.size(13.0)
-							.color(Color32::from_gray(170)),
-					)
-					.selectable(false),
-				);
+				if !meta.is_empty() {
+					ui.add(
+						egui::Label::new(
+							RichText::new(meta)
+								.size(13.0)
+								.color(Color32::from_gray(170)),
+						)
+						.selectable(false),
+					);
+				}
 				if let Some(target) = attachment.media.url.as_deref().and_then(external_url) {
 					let label = crate::i18n::translate("attachments-viewer-open-in-browser");
 					let response = ui
@@ -1797,21 +1927,24 @@ mod tests {
 		file.content_type = Some("application/pdf".into());
 		message.attachments.push(file);
 		assert_eq!(
-			gallery_step(&message.attachments, Id(10), true),
+			gallery_step(&message.attachments, Id(10), true, false),
 			Some(Id(12))
 		);
 		assert_eq!(
-			gallery_step(&message.attachments, Id(12), false),
+			gallery_step(&message.attachments, Id(12), false, false),
 			Some(Id(10))
 		);
 		assert_eq!(
-			gallery_step(&message.attachments, Id(10), false),
+			gallery_step(&message.attachments, Id(10), false, false),
 			Some(Id(11))
 		);
-		assert_eq!(gallery_step(&message.attachments, Id(20), false), None);
-		assert_eq!(gallery_step(&[], Id(10), false), None);
 		assert_eq!(
-			gallery_step(&message.attachments[..1], Id(10), true),
+			gallery_step(&message.attachments, Id(20), false, false),
+			None
+		);
+		assert_eq!(gallery_step(&[], Id(10), false, false), None);
+		assert_eq!(
+			gallery_step(&message.attachments[..1], Id(10), true, false),
 			Some(Id(10))
 		);
 

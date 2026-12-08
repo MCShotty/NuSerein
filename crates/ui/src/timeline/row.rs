@@ -770,20 +770,30 @@ impl TimelineView {
 									{
 										self.request_reply_target(poll);
 									}
-									if let Some(gif) = crate::embeds::show(
+									let embed_actions = crate::embeds::show(
 										ui,
 										message,
 										&mut self.formatted,
 										avatars,
 										&mut self.opening,
+										&mut self.channel_reference,
 										&mut self.download,
 										profile,
 										&mut self.video,
 										state,
 										crate::design::MessageCardSurface::Conversation,
 										self.hide_media_links,
-									) {
+									);
+									if let Some(gif) = embed_actions.gif_favorite {
 										self.gif_favorite = Some(gif);
+									}
+									if embed_actions.suppress_embeds {
+										self.menu.suppress_embeds =
+											Some(crate::message_menu::Owner {
+												generation: state.generation,
+												channel: message.channel,
+												message: message.id,
+											});
 									}
 									surface.exclude(egui::Rect::from_min_max(
 										egui::pos2(ui.max_rect().left(), embed_top),
