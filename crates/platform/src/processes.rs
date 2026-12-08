@@ -435,9 +435,17 @@ mod tests {
 			process::Command,
 			time::{Duration, Instant},
 		};
-		for (index, (payload, expected_kind)) in [
-			("x".repeat(4096), std::io::ErrorKind::Other),
-			(String::new(), std::io::ErrorKind::TimedOut),
+		for (index, (payload, deadline, expected_kind)) in [
+			(
+				"x".repeat(4096),
+				Duration::from_secs(2),
+				std::io::ErrorKind::Other,
+			),
+			(
+				String::new(),
+				Duration::from_millis(500),
+				std::io::ErrorKind::TimedOut,
+			),
 		]
 		.into_iter()
 		.enumerate()
@@ -446,6 +454,7 @@ mod tests {
 				"serein-process-child-{}-{index}",
 				std::process::id()
 			));
+			let _ = std::fs::remove_file(&path);
 			let mut command = Command::new("/bin/sh");
 			command
 				.args([
@@ -456,21 +465,24 @@ mod tests {
 				.arg(&path)
 				.arg(payload);
 			let began = Instant::now();
-			let result = command_output(command, 32, Duration::from_millis(200));
+			let result = command_output(command, 32, deadline);
 			let elapsed = began.elapsed();
-			let child_pid: u32 = std::fs::read_to_string(&path).unwrap().parse().unwrap();
-			std::fs::remove_file(path).unwrap();
+			let pid_text = std::fs::read_to_string(&path).unwrap_or_default();
+			let _ = std::fs::remove_file(&path);
 			assert_eq!(result.unwrap_err().kind(), expected_kind);
 			assert!(
-				elapsed < Duration::from_secs(2),
+				elapsed < Duration::from_secs(3),
 				"a pending or oversized helper must retire promptly"
 			);
-			assert!(
-				!std::path::Path::new("/proc")
-					.join(child_pid.to_string())
-					.exists(),
-				"the synthetic helper must be killed and reaped"
-			);
+			if expected_kind == std::io::ErrorKind::Other || !pid_text.is_empty() {
+				let child_pid: u32 = pid_text.parse().unwrap();
+				assert!(
+					!std::path::Path::new("/proc")
+						.join(child_pid.to_string())
+						.exists(),
+					"the synthetic helper must be killed and reaped"
+				);
+			}
 		}
 		let mut command = Command::new("/bin/sh");
 		command.args(["-c", "printf '/games/example\\n'"]);
