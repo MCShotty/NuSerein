@@ -62,6 +62,7 @@ impl State {
 		if matches!(envelope.event, Event::Ready { .. } | Event::Resync) {
 			self.startup_warnings = Default::default();
 			self.failure_detail = None;
+			self.slowmode.clear();
 		}
 		if matches!(envelope.event, Event::Resync) {
 			self.read_state.reset();
@@ -876,6 +877,23 @@ impl State {
 					match patch.name {
 						Patch::Value(name) => channel.name = name.chars().take(128).collect(),
 						Patch::Null => channel.name.clear(),
+						Patch::Absent => {}
+					}
+					match patch.topic {
+						Patch::Value(topic) => {
+							let mut bounded: String =
+								topic.chars().take(model::MAX_CHANNEL_TOPIC_CHARS).collect();
+							bounded.shrink_to_fit();
+							channel.topic = (!bounded.trim().is_empty()).then_some(bounded);
+						}
+						Patch::Null => channel.topic = None,
+						Patch::Absent => {}
+					}
+					match patch.rate_limit_per_user {
+						Patch::Value(seconds) => {
+							channel.rate_limit_per_user = seconds.min(model::MAX_SLOWMODE_SECONDS);
+						}
+						Patch::Null => channel.rate_limit_per_user = 0,
 						Patch::Absent => {}
 					}
 					match patch.icon {

@@ -430,6 +430,8 @@ mod tests {
 			freshness: Freshness::Fresh,
 			selected: Some(Id(2)),
 			channels: vec![Channel {
+				topic: None,
+				rate_limit_per_user: 0,
 				id: Id(2),
 				guild: None,
 				name: "Synthetic bot DM".into(),

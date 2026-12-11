@@ -44,6 +44,7 @@ pub struct TimelineView {
 	pub(super) extension_actions: std::sync::Arc<Vec<crate::extensions_ui::MenuAction>>,
 	pub(super) extension_request: Option<(crate::extensions_ui::MenuAction, String)>,
 	pub(super) user_action: Option<crate::user_menu::Action>,
+	pub(super) resend_pending: Option<String>,
 	pub(super) restore_pending: Option<String>,
 	/// A failed own row the reader dismissed this frame.
 	pub(super) dismiss_pending: Option<String>,
@@ -58,6 +59,18 @@ pub struct TimelineView {
 	pub(super) invite_requests: Vec<String>,
 	pub(super) invite_action: Option<crate::invites::Action>,
 	pub(super) edit_started: bool,
+	pub(super) inline_edit_enabled: bool,
+	pub(super) inline_edit_focus: bool,
+	pub(super) inline_edit_sent: bool,
+	pub(super) inline_edit_submit: Option<(Id, Id)>,
+	pub(super) inline_edit_cancel: bool,
+	pub(super) inline_edit_changed: bool,
+	pub(super) inline_edit_widget: Option<egui::Id>,
+	pub(super) inline_edit_menu_paste: Option<egui::Id>,
+	pub(super) inline_edit_keybinds: model::Keybinds,
+	inline_edit_target: Option<(Id, Id)>,
+	inline_mention_menu: crate::mentions::Menu,
+	inline_ime_active: bool,
 	pub(super) reply_started: bool,
 	pub(super) quick_delete: Option<(Id, Id)>,
 	pub(super) channel_reference: Option<Id>,
@@ -96,7 +109,10 @@ pub struct TimelineView {
 	pub(super) mark_channel_read: Option<Id>,
 	pub(super) reaction_picker: Option<(Id, egui::Rect, egui::Id)>,
 	pub(super) reaction: Option<(Id, Option<model::ReactionEmoji>)>,
-	pub(super) reaction_users: Option<(Id, model::ReactionEmoji, bool)>,
+	pub(super) reaction_burst: Option<(Id, model::ReactionEmoji)>,
+	pub(super) reaction_remove_emoji: Option<(Id, model::ReactionEmoji)>,
+	pub(super) reaction_remove_all: Option<Id>,
+	pub(super) reaction_users: Option<(Id, model::ReactionEmoji, bool, bool)>,
 	/// Hover-bar reactions, most used first; `None` uses the defaults.
 	pub(super) quick_reactions: Option<[&'static str; 3]>,
 	/// Explicit preset for the double-click gesture; `None` disables it.
@@ -702,7 +718,7 @@ impl TimelineView {
 						let before =
 							reveal.map_or((0, false), |reveal| (reveal.text, reveal.media));
 						let mut text = if formatted.spoilers { before.0 } else { 0 };
-						let mut media = if crate::embeds::has_media_spoilers(message) {
+						let media = if crate::embeds::has_media_spoilers(message) {
 							before.1
 						} else {
 							false
@@ -746,90 +762,84 @@ impl TimelineView {
 								);
 							});
 						}
-						let media_spoilers = crate::embeds::has_media_spoilers(message);
-						if media_spoilers && !media {
-							if ui
-								.button(crate::i18n::translate(
-									"timeline-show-with-scroll-reveal-spoiler-media",
-								))
-								.clicked()
-							{
-								media = true;
-							}
-						} else {
-							let invite_top = ui.cursor().top();
-							crate::invites::show(
+						let media_fp = crate::attachments::message_media_fingerprint(message);
+						self.download
+							.spoilers
+							.set_active_all(media.then_some((message.id, media_fp)));
+						let invite_top = ui.cursor().top();
+						crate::invites::show(
+							ui,
+							message,
+							state,
+							avatars,
+							&mut self.invite_requests,
+							&mut self.invite_action,
+						);
+						surface.exclude(egui::Rect::from_min_max(
+							egui::pos2(ui.max_rect().left(), invite_top),
+							egui::pos2(ui.max_rect().right(), ui.min_rect().bottom()),
+						));
+						let embed_top = ui.cursor().top();
+						let poll = message.reply_to.filter(|_| message.kind == 46);
+						if crate::embeds::poll_result(
+							ui,
+							message,
+							poll.is_some_and(|id| state.can_open_reply_target(id)),
+						) && let Some(poll) = poll
+						{
+							self.request_reply_target(poll);
+						}
+						let embed_actions = crate::embeds::show(
+							ui,
+							message,
+							&mut self.formatted,
+							avatars,
+							&mut self.opening,
+							&mut self.channel_reference,
+							&mut self.download,
+							profile,
+							&mut self.video,
+							state,
+							crate::design::MessageCardSurface::Conversation,
+							self.hide_media_links,
+						);
+						if let Some(gif) = embed_actions.gif_favorite {
+							self.gif_favorite = Some(gif);
+						}
+						if embed_actions.suppress_embeds {
+							self.menu.suppress_embeds = Some(crate::message_menu::Owner {
+								generation: state.generation,
+								channel: message.channel,
+								message: message.id,
+							});
+						}
+						surface.exclude(egui::Rect::from_min_max(
+							egui::pos2(ui.max_rect().left(), embed_top),
+							egui::pos2(ui.max_rect().right(), ui.min_rect().bottom()),
+						));
+						if !message.extra_content.components_v2 {
+							let previous_view = self.viewing;
+							crate::attachments::show(
 								ui,
 								message,
-								state,
 								avatars,
-								&mut self.invite_requests,
-								&mut self.invite_action,
-							);
-							surface.exclude(egui::Rect::from_min_max(
-								egui::pos2(ui.max_rect().left(), invite_top),
-								egui::pos2(ui.max_rect().right(), ui.min_rect().bottom()),
-							));
-							let embed_top = ui.cursor().top();
-							let poll = message.reply_to.filter(|_| message.kind == 46);
-							if crate::embeds::poll_result(
-								ui,
-								message,
-								poll.is_some_and(|id| state.can_open_reply_target(id)),
-							) && let Some(poll) = poll
-							{
-								self.request_reply_target(poll);
-							}
-							let embed_actions = crate::embeds::show(
-								ui,
-								message,
-								&mut self.formatted,
-								avatars,
+								&mut self.viewing,
 								&mut self.opening,
-								&mut self.channel_reference,
 								&mut self.download,
-								profile,
+								&mut self.audio,
 								&mut self.video,
-								state,
+								state.demo,
+								&mut surface,
 								crate::design::MessageCardSurface::Conversation,
-								self.hide_media_links,
 							);
-							if let Some(gif) = embed_actions.gif_favorite {
-								self.gif_favorite = Some(gif);
-							}
-							if embed_actions.suppress_embeds {
-								self.menu.suppress_embeds = Some(crate::message_menu::Owner {
-									generation: state.generation,
-									channel: message.channel,
-									message: message.id,
-								});
-							}
-							surface.exclude(egui::Rect::from_min_max(
-								egui::pos2(ui.max_rect().left(), embed_top),
-								egui::pos2(ui.max_rect().right(), ui.min_rect().bottom()),
-							));
-							if !message.extra_content.components_v2 {
-								let previous_view = self.viewing;
-								crate::attachments::show(
-									ui,
-									message,
-									avatars,
-									&mut self.viewing,
-									&mut self.opening,
-									&mut self.download,
-									&mut self.audio,
-									&mut self.video,
-									state.demo,
-									&mut surface,
-									crate::design::MessageCardSurface::Conversation,
-								);
-								if self.viewing != previous_view {
-									self.component_viewing = None;
-									self.embed_viewing = None;
-								}
+							if self.viewing != previous_view {
+								self.component_viewing = None;
+								self.embed_viewing = None;
 							}
 						}
-						if before != (text, media) {
+						self.download.spoilers.set_active_all(None);
+						let revealed_media = self.download.spoilers.take_revealed();
+						if before != (text, media) || revealed_media {
 							if text == 0 && !media {
 								self.revealed.remove(&message.id);
 							} else {
@@ -1625,7 +1635,8 @@ fn message_actions(
 	forward: (bool, &mut Option<Id>),
 	view_reactions: Option<(
 		model::ReactionEmoji,
-		&mut Option<(Id, model::ReactionEmoji, bool)>,
+		bool,
+		&mut Option<(Id, model::ReactionEmoji, bool, bool)>,
 	)>,
 	menu: (
 		Option<crate::message_menu::Target>,
@@ -1650,7 +1661,6 @@ fn message_actions(
 		channel: message.channel,
 		message: message.id,
 	};
-	let context = target.is_some();
 	popup.show(|ui| {
 		menu_ui::content(ui, |ui| {
 			if !message.ephemeral
@@ -1888,7 +1898,13 @@ fn message_actions(
 					}
 				});
 			}
-			if !context {
+			let can_manage_reactions =
+				state.is_some_and(|s| s.can_manage_reactions(message.channel, message.id));
+			let has_extra_section = mark_read.is_some()
+				|| view_reactions.is_some()
+				|| can_manage_reactions
+				|| publish.0 || !extension_actions.is_empty();
+			if has_extra_section {
 				menu_ui::separator(ui);
 				if menu_ui::row(
 					ui,
@@ -1904,7 +1920,7 @@ fn message_actions(
 					}
 					ui.close();
 				}
-				if let Some((emoji, view)) = view_reactions
+				if let Some((emoji, burst, view)) = view_reactions
 					&& menu_ui::row(
 						ui,
 						"timeline-message-actions-view-reactions",
@@ -1914,7 +1930,20 @@ fn message_actions(
 					)
 					.clicked()
 				{
-					*view = Some((message.id, emoji, true));
+					*view = Some((message.id, emoji, burst, true));
+					ui.close();
+				}
+				if can_manage_reactions
+					&& menu_ui::row(
+						ui,
+						"reactions-remove-all",
+						Icon::Trash,
+						state.is_some_and(|s| !s.reactions.busy()),
+						true,
+					)
+					.clicked()
+				{
+					controls.remove_all_reactions = Some(owner);
 					ui.close();
 				}
 				if publish.0
@@ -2434,37 +2463,101 @@ impl TimelineView {
 		true
 	}
 
+	fn is_attachment_revealed(&self, message: &Message, attachment_id: Id) -> bool {
+		self.download.spoilers.is_revealed(
+			message.id,
+			0,
+			attachment_id.0,
+			crate::attachments::message_media_fingerprint(message),
+		) || self
+			.revealed
+			.get(&message.id)
+			.is_some_and(|reveal| reveal.media && reveal.matches(message))
+	}
+
+	fn is_embed_revealed(&self, message: &Message, embed_index: usize) -> bool {
+		let group = crate::embeds::embed_group_index(&message.embeds, embed_index);
+		self.download.spoilers.is_revealed(
+			message.id,
+			1,
+			group as u64,
+			crate::attachments::message_media_fingerprint(message),
+		) || self
+			.revealed
+			.get(&message.id)
+			.is_some_and(|reveal| reveal.media && reveal.matches(message))
+	}
+
+	fn embed_media_revealed(&self, source: &Message, media_items: &[model::Attachment]) -> bool {
+		if source.embeds.is_empty() {
+			return true;
+		}
+		let mut matched_any = false;
+		for (idx, embed) in source.embeds.iter().enumerate() {
+			let matches = media_items.iter().any(|item| {
+				let item_url = item.media.url.as_deref();
+				let item_proxy = item.media.proxy_url.as_deref();
+				[&embed.image, &embed.thumbnail, &embed.video]
+					.into_iter()
+					.flatten()
+					.any(|m| {
+						(item_url.is_some() && m.url.as_deref() == item_url)
+							|| (item_proxy.is_some() && m.proxy_url.as_deref() == item_proxy)
+					})
+			});
+			if matches {
+				matched_any = true;
+				if source.embeds_suppressed {
+					return false;
+				}
+				if crate::embeds::embed_is_spoiler_at(source, idx)
+					&& !self.is_embed_revealed(source, idx)
+				{
+					return false;
+				}
+			}
+		}
+		if matched_any {
+			return true;
+		}
+		if source.extra_content.components_v2 {
+			return true;
+		}
+		!source.embeds_suppressed
+			&& source.embeds.iter().enumerate().all(|(idx, _)| {
+				!crate::embeds::embed_is_spoiler_at(source, idx)
+					|| self.is_embed_revealed(source, idx)
+			})
+	}
+
 	pub(super) fn show_fullscreen_video(&mut self, ctx: &egui::Context, state: &State) -> bool {
 		if self.video.origin == crate::video::Origin::Search {
 			return false;
 		}
 		if let Some(provider) = &self.video.provider {
-			let valid =
-				provider.generation == state.generation
-					&& display_message(state, provider.message)
-						.or_else(|| {
-							state
-								.thread_starter()
-								.filter(|message| message.id == provider.message)
-						})
-						.is_some_and(|message| {
-							state.selected == Some(provider.channel)
-								&& message.channel == provider.channel
-								&& self
-									.restricted
-									.allows(state, crate::restricted::Key::message(message))
-								&& !message.embeds_suppressed
-								&& (!crate::embeds::has_media_spoilers(message)
-									|| self.revealed.get(&message.id).is_some_and(|reveal| {
-										reveal.media && reveal.matches(message)
-									})) && message.embeds.iter().any(|embed| {
+			let valid = provider.generation == state.generation
+				&& display_message(state, provider.message)
+					.or_else(|| {
+						state
+							.thread_starter()
+							.filter(|message| message.id == provider.message)
+					})
+					.is_some_and(|message| {
+						state.selected == Some(provider.channel)
+							&& message.channel == provider.channel
+							&& self
+								.restricted
+								.allows(state, crate::restricted::Key::message(message))
+							&& !message.embeds_suppressed
+							&& message.embeds.iter().enumerate().any(|(idx, embed)| {
 								crate::embeds::youtube_video(embed).as_ref()
 									== Some(&provider.target) && crate::embeds::provider_source(embed)
 									.as_deref() == Some(
 									provider.source.as_str(),
-								)
+								) && (!crate::embeds::embed_is_spoiler_at(message, idx)
+									|| self.is_embed_revealed(message, idx))
 							})
-						});
+					});
 			if !valid {
 				self.video.stop();
 				return false;
@@ -2489,22 +2582,30 @@ impl TimelineView {
 									.restricted
 									.allows(state, crate::restricted::Key::message(message))
 								&& message.channel == *channel
-								&& (!crate::video::is_embedded(attachment)
-									|| !message.embeds_suppressed)
-								&& (message.attachments.contains(attachment)
-									|| message.embeds.iter().enumerate().any(|(index, embed)| {
-										crate::embeds::native_video_at(embed, index).as_ref()
-											== Some(attachment)
-									})) && (self.component_viewing
-								== Some((
-									message.id,
-									egui::Id::unique((&message.components, &message.attachments))
-										.value(),
-								)) || !crate::embeds::has_media_spoilers(message)
-								|| self
-									.revealed
-									.get(id)
-									.is_some_and(|reveal| reveal.media && reveal.matches(message)))
+								&& if crate::video::is_embedded(attachment) {
+									!message.embeds_suppressed
+										&& message.embeds.iter().enumerate().any(|(idx, embed)| {
+											crate::embeds::native_video_at(embed, idx).as_ref()
+												== Some(attachment)
+												&& (!crate::embeds::embed_is_spoiler_at(
+													message, idx,
+												) || self.is_embed_revealed(message, idx))
+										})
+								} else {
+									message.attachments.contains(attachment)
+										&& (self.component_viewing
+											== Some((
+												message.id,
+												egui::Id::unique((
+													&message.components,
+													&message.attachments,
+												))
+												.value(),
+											)) || !crate::attachments::attachment_is_spoiler(
+											attachment,
+										) || self
+											.is_attachment_revealed(message, attachment.id))
+								}
 						})
 						.map(|message| (message, attachment.clone()))
 				});
@@ -2741,7 +2842,13 @@ impl TimelineView {
 				channel: state.selected,
 				following,
 				anchor: restored.and_then(|cursor| cursor.message.map(|id| (id, cursor.inset))),
-				download: std::mem::take(&mut self.download),
+				download: {
+					let mut download = std::mem::take(&mut self.download);
+					download.spoilers.clear();
+					download
+				},
+				inline_edit_enabled: self.inline_edit_enabled,
+				inline_edit_keybinds: self.inline_edit_keybinds.clone(),
 				// Posters survive the switch so idle stages repaint from cache.
 				// Playback still halts: the unseen player hits the idle stop.
 				video: {
@@ -2757,6 +2864,11 @@ impl TimelineView {
 				leave_read: self.channel.zip(self.seen_latest),
 				..Self::default()
 			};
+		}
+		if editing.is_none() && self.inline_edit_target.is_some() {
+			self.inline_edit_target = None;
+			self.inline_mention_menu = crate::mentions::Menu::default();
+			self.inline_ime_active = false;
 		}
 		if self.restricted.sync(state, |id| {
 			display_message(state, id)
@@ -2975,6 +3087,11 @@ impl TimelineView {
 					.or_else(|| starter.filter(|m| m.id == *id))
 					.is_some_and(|m| content.matches(m))
 			});
+			self.download.spoilers.retain_fingerprints(|id, fp| {
+				display_message(state, id)
+					.or_else(|| starter.filter(|m| m.id == id))
+					.is_some_and(|m| crate::attachments::message_media_fingerprint(m) == fp)
+			});
 			let mut previous = None;
 			let mut lead_basis = 0.0;
 			let mut stale_heights = Vec::new();
@@ -2995,22 +3112,15 @@ impl TimelineView {
 								.max(1.0)
 						})
 						.sum::<f32>();
-					let media_hidden = crate::embeds::has_media_spoilers(m)
-						&& !self
-							.revealed
-							.get(&m.id)
-							.is_some_and(|reveal| reveal.media && reveal.matches(m));
 					let media_width = (width - 88.0).max(1.0);
-					let mut estimate = (if media_hidden {
-						34.0
-					} else {
+					let mut estimate =
 						(if m.embeds_suppressed {
 							0.0
 						} else {
 							crate::embeds::estimated_height(&m.embeds, media_width, self.text_size)
 								+ crate::invites::estimated_height(m)
 						}) + crate::attachments::estimated_height(&m.attachments, media_width)
-					}) + 58.0 + 18.0 * lines.min(128.0);
+							+ 58.0 + 18.0 * lines.min(128.0);
 					if self.compact_messages || grouped(prior, m, self.unread_boundary) {
 						estimate = (estimate - GROUPED_ROW_SAVINGS).max(24.0);
 					}
@@ -3643,6 +3753,8 @@ impl TimelineView {
 					&& message.kind == 0
 					&& !message.unsupported
 					&& !message.extra_content.any()
+					&& message.flags & (1 << 7) == 0
+					&& editing.as_ref().is_none_or(|(_, msg, _)| *msg != id)
 					&& message.reply_to.is_none()
 					&& message.interaction.is_none()
 					&& message.attachments.is_empty()
@@ -3732,7 +3844,7 @@ impl TimelineView {
 					continue;
 				}
 				let response = ui.push_id(("pending", &pending.nonce), |ui| {
-					crate::pending::show(
+					crate::pending::show_with_resend(
 						ui,
 						pending,
 						(
@@ -3750,6 +3862,7 @@ impl TimelineView {
 						),
 						upload,
 						(
+							&mut self.resend_pending,
 							&mut self.restore_pending,
 							&mut self.dismiss_pending,
 							&mut self.cancel_upload,
@@ -4146,33 +4259,28 @@ impl TimelineView {
 				selected,
 			));
 		}
-		if let Some((message, fingerprint, attachments, current)) = &mut self.embed_viewing {
-			let allowed = !state.timeline.is_deleted(*message)
-				&& display_message(state, *message).is_some_and(|source| {
+		if let Some((message, fingerprint, attachments, mut current)) = self.embed_viewing.take() {
+			let allowed = !state.timeline.is_deleted(message)
+				&& display_message(state, message).is_some_and(|source| {
 					self.restricted
 						.allows(state, crate::restricted::Key::message(source))
-						&& !source.embeds_suppressed
-						&& Revealed::fingerprint(source) == *fingerprint
-						&& (!crate::embeds::has_media_spoilers(source)
-							|| self
-								.revealed
-								.get(message)
-								.is_some_and(|reveal| reveal.media && reveal.matches(source)))
+						&& Revealed::fingerprint(source) == fingerprint
+						&& self.embed_media_revealed(source, &attachments)
 				});
 			crate::message_menu::set_owner(
 				ui.ctx(),
 				crate::message_menu::Owner {
 					generation: state.generation,
 					channel: state.selected.unwrap_or(Id(0)),
-					message: *message,
+					message,
 				},
 			);
 			let next = allowed
 				.then(|| {
 					crate::attachments::embed_viewer(
 						ui,
-						attachments,
-						*current,
+						&attachments,
+						current,
 						avatars,
 						&mut self.download,
 						&mut self.opening,
@@ -4181,9 +4289,8 @@ impl TimelineView {
 				})
 				.flatten();
 			if let Some(next_id) = next {
-				*current = next_id;
-			} else {
-				self.embed_viewing = None;
+				current = next_id;
+				self.embed_viewing = Some((message, fingerprint, attachments, current));
 			}
 		}
 		if let Some((message_id, attachment_id)) = self.viewing {
@@ -4211,11 +4318,13 @@ impl TimelineView {
 								egui::Id::unique((&m.components, &m.attachments)).value(),
 							)
 					} else {
-						!crate::embeds::has_media_spoilers(m)
-							|| self
-								.revealed
-								.get(&m.id)
-								.is_some_and(|reveal| reveal.media && reveal.matches(m))
+						m.attachments
+							.iter()
+							.find(|a| a.id == attachment_id)
+							.is_some_and(|a| {
+								!crate::attachments::attachment_is_spoiler(a)
+									|| self.is_attachment_revealed(m, a.id)
+							})
 					}
 				});
 			self.viewing = message.and_then(|m| {
@@ -4227,17 +4336,27 @@ impl TimelineView {
 						message: m.id,
 					},
 				);
-				crate::attachments::viewer(
-					ui,
+				let visible_attachments: Vec<model::Attachment> =
 					if self.component_viewing.is_some() {
 						m.attachments
 							.iter()
 							.find(|a| a.id == attachment_id)
-							.map(std::slice::from_ref)
-							.unwrap_or(&[])
+							.cloned()
+							.into_iter()
+							.collect()
 					} else {
-						&m.attachments
-					},
+						m.attachments
+							.iter()
+							.filter(|a| {
+								!crate::attachments::attachment_is_spoiler(a)
+									|| self.is_attachment_revealed(m, a.id)
+							})
+							.cloned()
+							.collect()
+					};
+				crate::attachments::viewer(
+					ui,
+					&visible_attachments,
 					attachment_id,
 					avatars,
 					&mut self.download,
@@ -4833,6 +4952,8 @@ mod tests {
 			older_exhausted: false,
 			selected: Some(Id(20)),
 			channels: vec![model::Channel {
+				topic: None,
+				rate_limit_per_user: 0,
 				id: Id(20),
 				guild: None,
 				parent_id: None,
@@ -4859,6 +4980,8 @@ mod tests {
 			let mut message = text_message(20);
 			message.reply_to = Some(Id(9));
 			message.reactions = Some(vec![model::Reaction {
+				count_details: Default::default(),
+				burst_colors: Vec::new(),
 				emoji: model::ReactionEmoji {
 					id: None,
 					name: Some("wave".into()),
@@ -5568,6 +5691,8 @@ mod tests {
 			state.history_after = None;
 			state.older_exhausted = true;
 			state.channels = vec![model::Channel {
+				topic: None,
+				rate_limit_per_user: 0,
 				id: Id(20),
 				guild: None,
 				parent_id: None,
@@ -5946,6 +6071,7 @@ mod tests {
 
 	fn text_message(id: u64) -> Message {
 		Message {
+			forward_origin: None,
 			reply_preview: None,
 			poll: None,
 			sticker_items: vec![],
@@ -6335,6 +6461,7 @@ mod tests {
 			"Mark Unread",
 			"Copy Message Link",
 			"Speak Message",
+			"Mark read through here",
 			"Delete Message",
 			"Copy Link",
 			"Open Link",
@@ -6349,9 +6476,7 @@ mod tests {
 			assert!(index >= last, "{label} is out of order: {painted:?}");
 			last = index;
 		}
-		assert!(!painted.iter().any(|text| text == "Mark read through here"
-			|| text == "Extensions"
-			|| text == "Report Message"));
+		assert!(!painted.iter().any(|text| text == "Report Message"));
 	}
 	#[test]
 	fn message_menu_allows_authorized_delete_without_exposing_other_authors_edit() {
@@ -6630,18 +6755,14 @@ mod tests {
 				render(&mut view, &mut state, events);
 			}
 			let labels = render(&mut view, &mut state, vec![]);
-			assert!(
-				labels
-					.iter()
-					.any(|(text, _)| text == "Reveal spoiler media")
-			);
+			assert!(labels.iter().any(|(text, _)| text == "SPOILER"));
 			assert!(!labels.iter().any(|(text, _)| text.contains("hidden card")));
-			for events in click("Reveal spoiler media", &labels) {
+			for events in click("SPOILER", &labels) {
 				render(&mut view, &mut state, events);
 			}
 			let labels = render(&mut view, &mut state, vec![]);
 			assert!(labels.iter().any(|(text, _)| text.contains("hidden card")));
-			assert!(view.revealed[&message.id].media);
+			assert!(view.is_embed_revealed(&message, 0));
 
 			message.content = "Public changed ||new secret||".into();
 			state.timeline.insert(message.clone(), true, false).unwrap();
@@ -6653,6 +6774,7 @@ mod tests {
 					.any(|(text, _)| text.contains("new secret") || text.contains("hidden card"))
 			);
 			assert!(view.revealed.is_empty());
+			assert!(!view.is_embed_revealed(&message, 0));
 			let current = labels
 				.iter()
 				.rfind(|(text, _)| text == "Reveal spoiler")
@@ -7937,11 +8059,7 @@ mod tests {
 							.contains(&label.as_str())
 							.then_some(label.as_str()))
 						.collect::<Vec<_>>(),
-					menu_labels
-						.into_iter()
-						.filter(|label| *label != "Mark read through here"
-							|| button == egui::PointerButton::Primary)
-						.collect::<Vec<_>>(),
+					menu_labels.to_vec(),
 				);
 				let reply = labels
 					.iter()
@@ -8209,6 +8327,8 @@ mod tests {
 		state.read_state.reset();
 		let mut message = text_message(1);
 		message.reactions = Some(vec![model::Reaction {
+			count_details: Default::default(),
+			burst_colors: Vec::new(),
 			emoji: model::ReactionEmoji {
 				id: None,
 				name: Some("\u{1f44d}".into()),
@@ -8278,18 +8398,39 @@ mod tests {
 				],
 			);
 		}
-		assert!(
-			matches!(view.reaction_users, Some((Id(1), _, true))),
-			"The right click must open the reaction details"
-		);
-		render(&mut view, &mut state, vec![]);
-		let labels = render(&mut view, &mut state, vec![]);
+		let menu_labels = render(&mut view, &mut state, vec![]);
 		for menu in ["Copy Text", "Reply", "Pin Message"] {
 			assert!(
-				!labels.iter().any(|(label, _)| label == menu),
-				"Reaction right click also opened the message menu: {labels:?}"
+				!menu_labels.iter().any(|(label, _)| label == menu),
+				"Reaction right click also opened the message menu: {menu_labels:?}"
 			);
 		}
+		let view_reactions = menu_labels
+			.iter()
+			.find(|(label, _)| label == "View reactions")
+			.unwrap_or_else(|| panic!("Missing View reactions in reaction menu: {menu_labels:?}"))
+			.1
+			.center();
+		for pressed in [true, false] {
+			render(
+				&mut view,
+				&mut state,
+				vec![
+					egui::Event::PointerMoved(view_reactions),
+					egui::Event::PointerButton {
+						pos: view_reactions,
+						button: egui::PointerButton::Primary,
+						pressed,
+						modifiers: egui::Modifiers::NONE,
+					},
+				],
+			);
+		}
+		assert!(
+			matches!(view.reaction_users, Some((Id(1), _, false, true))),
+			"View Reactions from the reaction menu must open the reaction details"
+		);
+		render(&mut view, &mut state, vec![]);
 		assert!(!egui::Popup::is_any_open(&ctx));
 	}
 	#[test]
@@ -8305,6 +8446,8 @@ mod tests {
 				selected: Some(Id(20)),
 				search_target: Some(Id(19)),
 				channels: vec![model::Channel {
+					topic: None,
+					rate_limit_per_user: 0,
 					id: Id(20),
 					guild: None,
 					parent_id: None,
@@ -8440,6 +8583,8 @@ mod tests {
 		let channels = [(10, 1), (11, 1), (20, 2)]
 			.into_iter()
 			.map(|(id, guild)| model::Channel {
+				topic: None,
+				rate_limit_per_user: 0,
 				id: Id(id),
 				guild: Some(Id(guild)),
 				parent_id: None,
@@ -8720,6 +8865,8 @@ mod tests {
 				older_exhausted,
 				selected: Some(Id(20)),
 				channels: vec![model::Channel {
+					topic: None,
+					rate_limit_per_user: 0,
 					id: Id(20),
 					guild: None,
 					parent_id: None,
@@ -8820,6 +8967,8 @@ mod tests {
 			older_exhausted: true,
 			selected: Some(Id(20)),
 			channels: vec![model::Channel {
+				topic: None,
+				rate_limit_per_user: 0,
 				id: Id(20),
 				guild: None,
 				parent_id: None,
@@ -8924,6 +9073,8 @@ mod tests {
 			older_exhausted: true,
 			selected: Some(Id(20)),
 			channels: vec![model::Channel {
+				topic: None,
+				rate_limit_per_user: 0,
 				id: Id(20),
 				guild: None,
 				parent_id: None,
@@ -9164,6 +9315,8 @@ mod tests {
 			freshness: model::Freshness::Fresh,
 			selected: Some(Id(20)),
 			channels: vec![model::Channel {
+				topic: None,
+				rate_limit_per_user: 0,
 				id: Id(20),
 				guild: None,
 				parent_id: None,
@@ -10472,6 +10625,7 @@ mod tests {
 
 	fn check_channel_rename_heights() {
 		let message = Message {
+			forward_origin: None,
 			reply_preview: None,
 			poll: None,
 			sticker_items: vec![],
@@ -10527,6 +10681,8 @@ mod tests {
 			..Default::default()
 		};
 		state.channels.push(model::Channel {
+			topic: None,
+			rate_limit_per_user: 0,
 			id: Id(4),
 			guild: Some(Id(5)),
 			name: "a".into(),
@@ -10619,6 +10775,8 @@ mod tests {
 		state.apply(client_core::Envelope {
 			generation: state.generation,
 			event: client_core::Event::ChannelChanged(model::ChannelPatch {
+				topic: model::Patch::Absent,
+				rate_limit_per_user: model::Patch::Absent,
 				id: Id(4),
 				name: model::Patch::Value("a-much-longer-channel-reference".into()),
 				last_message: model::Patch::Absent,
@@ -10652,6 +10810,7 @@ mod tests {
 	#[test]
 	fn same_id_revision_reset_does_not_reuse_reveal_or_height() {
 		let mut message = Message {
+			forward_origin: None,
 			reply_preview: None,
 			poll: None,
 			sticker_items: vec![],
@@ -10757,6 +10916,7 @@ mod tests {
 			}
 		}
 		let mut message = Message {
+			forward_origin: None,
 			reply_preview: None,
 			poll: None,
 			sticker_items: vec![],
@@ -10897,7 +11057,7 @@ mod tests {
 			};
 		render(&mut view, &mut state, &mut images);
 		let concealed = render(&mut view, &mut state, &mut images);
-		assert!(concealed.contains("Reveal spoiler"));
+		assert!(concealed.contains("SPOILER"));
 		assert!(!concealed.contains("Hidden title"));
 		assert!(!concealed.contains("Embed description"));
 		view.revealed
@@ -11197,6 +11357,8 @@ mod tests {
 			older_exhausted: true,
 			freshness: model::Freshness::Fresh,
 			channels: vec![model::Channel {
+				topic: None,
+				rate_limit_per_user: 0,
 				id: Id(channel),
 				guild: None,
 				parent_id: None,
@@ -11411,6 +11573,8 @@ mod tests {
 		ctx.enable_accesskit();
 		crate::icons::install(&ctx);
 		let thread = model::Channel {
+			topic: None,
+			rate_limit_per_user: 0,
 			icon: None,
 			last_message: None,
 			id: Id(77),
@@ -12112,5 +12276,255 @@ impl crate::MessagingUi {
 		);
 		println!("Immediate message labels and Shift menu checks passed.");
 		println!("Double-click uses the saved reaction independently of recommendations");
+	}
+}
+
+#[cfg(test)]
+mod wave_a_tests {
+	use super::*;
+
+	#[test]
+	fn per_attachment_and_per_embed_spoilers_reveal_independently_and_filter_lightbox() {
+		let ctx = egui::Context::default();
+		let mut state = test_support::demo_state();
+		let channel = state.selected.unwrap();
+		state.timeline.clear();
+		let mut message = test_support::message(901, channel);
+		message.content = "Two spoilered items".into();
+		let media = model::EmbedMedia {
+			url: Some("https://cdn.discordapp.com/attachments/1/2/pic.png".into()),
+			width: 160,
+			height: 120,
+			..Default::default()
+		};
+		message.attachments = vec![
+			model::Attachment {
+				id: Id(101),
+				filename: "SPOILER_first.png".into(),
+				description: None,
+				content_type: Some("image/png".into()),
+				size: 128,
+				media: media.clone(),
+				spoiler: true,
+				duration_ms: None,
+				waveform: Vec::new(),
+			},
+			model::Attachment {
+				id: Id(102),
+				filename: "SPOILER_second.png".into(),
+				description: None,
+				content_type: Some("image/png".into()),
+				size: 128,
+				media: media.clone(),
+				spoiler: true,
+				duration_ms: None,
+				waveform: Vec::new(),
+			},
+		];
+		message.embeds = vec![
+			model::Embed {
+				kind: "rich".into(),
+				title: Some("||Embed alpha||".into()),
+				..Default::default()
+			},
+			model::Embed {
+				kind: "rich".into(),
+				title: Some("||Embed beta||".into()),
+				..Default::default()
+			},
+		];
+		state
+			.timeline
+			.insert(message.clone(), false, false)
+			.unwrap();
+		let mut view = TimelineView::default();
+		let mut avatars = crate::avatars::Avatars::default();
+		let mut profile = crate::profiles::ProfileSession::default();
+		let mut render = |view: &mut TimelineView, state: &mut State, events: Vec<egui::Event>| {
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(800.0, 900.0),
+					)),
+					events,
+					..Default::default()
+				},
+				|ui| {
+					view.show(
+						ui,
+						state,
+						&mut None,
+						&mut None,
+						(&mut avatars, &mut profile),
+						None,
+					)
+				},
+			);
+			let mut labels = Vec::new();
+			for shape in &output.shapes {
+				crate::test_ui::visual_text(&shape.shape, &mut labels);
+			}
+			output.drop_without_applying_deltas();
+			labels
+		};
+		for _ in 0..3 {
+			render(&mut view, &mut state, vec![]);
+		}
+		let labels = render(&mut view, &mut state, vec![]);
+		let spoiler_pills: Vec<_> = labels
+			.iter()
+			.filter(|(t, _)| t == "SPOILER")
+			.map(|(_, rect)| rect.center())
+			.collect();
+		assert_eq!(
+			spoiler_pills.len(),
+			4,
+			"expected 4 independent SPOILER pills (2 embeds + 2 attachments): {labels:?}"
+		);
+		// Click ONLY the first embed's spoiler pill; the second embed & both attachments stay hidden.
+		let first_pill = spoiler_pills[0];
+		for pressed in [true, false] {
+			render(
+				&mut view,
+				&mut state,
+				vec![
+					egui::Event::PointerMoved(first_pill),
+					egui::Event::PointerButton {
+						pos: first_pill,
+						button: egui::PointerButton::Primary,
+						pressed,
+						modifiers: egui::Modifiers::NONE,
+					},
+				],
+			);
+		}
+		let labels = render(&mut view, &mut state, vec![]);
+		assert!(labels.iter().any(|(t, _)| t.contains("Embed alpha")));
+		assert!(!labels.iter().any(|(t, _)| t.contains("Embed beta")));
+		assert!(view.is_embed_revealed(&message, 0));
+		assert!(!view.is_embed_revealed(&message, 1));
+		assert!(!view.is_attachment_revealed(&message, Id(101)));
+		assert!(!view.is_attachment_revealed(&message, Id(102)));
+		// Attempting to open unrevealed attachment 102 in lightbox is blocked.
+		view.viewing = Some((message.id, Id(102)));
+		render(&mut view, &mut state, vec![]);
+		assert!(view.viewing.is_none());
+	}
+
+	#[test]
+	fn forwarded_origin_loading_flag_and_partial_spoiler_reply_preview_render_cleanly() {
+		let ctx = egui::Context::default();
+		let mut state = test_support::demo_state();
+		let channel = state.selected.unwrap();
+		state.timeline.clear();
+
+		// 1. Original message with inline spoiler text for reply preview masking.
+		let mut original = test_support::message(910, channel);
+		original.content = "Visible part ||hidden secret||".into();
+		state
+			.timeline
+			.insert(original.clone(), false, false)
+			.unwrap();
+
+		// 2. Reply referencing original.
+		let mut reply = test_support::message(911, channel);
+		reply.content = "Replying now".into();
+		reply.reply_to = Some(original.id);
+		state.timeline.insert(reply, false, false).unwrap();
+
+		// 3. Deferred slash-command message with LOADING = 1 << 7.
+		let mut thinking = test_support::message(912, channel);
+		thinking.author.name = "HelperBot".into();
+		thinking.content.clear();
+		thinking.flags = 1 << 7;
+		state.timeline.insert(thinking, false, false).unwrap();
+
+		// 4. Forwarded message with snapshot origin metadata.
+		let mut forwarded = test_support::message(913, channel);
+		forwarded.forwarded = true;
+		forwarded.content = "Forwarded snapshot content".into();
+		forwarded.forward_origin = Some(Box::new(model::ForwardOrigin {
+			guild_id: state.channel(channel).and_then(|c| c.guild),
+			channel_id: Some(channel),
+			message_id: Some(original.id),
+			timestamp: Some(1_700_000_000_000_000_000),
+			edited_at: None,
+		}));
+		state.timeline.insert(forwarded, false, false).unwrap();
+
+		let mut view = TimelineView::default();
+		let mut avatars = crate::avatars::Avatars::default();
+		let mut profile = crate::profiles::ProfileSession::default();
+		let mut render = |view: &mut TimelineView, state: &mut State, events: Vec<egui::Event>| {
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(820.0, 900.0),
+					)),
+					events,
+					..Default::default()
+				},
+				|ui| {
+					view.show(
+						ui,
+						state,
+						&mut None,
+						&mut None,
+						(&mut avatars, &mut profile),
+						None,
+					)
+				},
+			);
+			let mut labels = Vec::new();
+			for shape in &output.shapes {
+				crate::test_ui::visual_text(&shape.shape, &mut labels);
+			}
+			output.drop_without_applying_deltas();
+			labels
+		};
+		for _ in 0..3 {
+			render(&mut view, &mut state, vec![]);
+		}
+		let labels = render(&mut view, &mut state, vec![]);
+		let joined: String = labels.iter().map(|(t, _)| t.as_str()).collect();
+		assert!(
+			joined.contains("HelperBot") && joined.contains("thinking"),
+			"expected LOADING thinking indicator: {joined}"
+		);
+		let channel_name = state.channel(channel).unwrap().name.clone();
+		assert!(
+			labels.iter().any(|(t, _)| t == &format!("#{channel_name}")),
+			"expected forwarded origin channel name: {labels:?}"
+		);
+		// Reply preview shows visible part while masking spoilered segment.
+		assert!(
+			labels.iter().any(|(t, _)| t.contains("Visible part")),
+			"expected visible reply preview text: {labels:?}"
+		);
+		// Clicking Jump on same-channel forwarded origin targets original message.
+		let jump_pos = labels
+			.iter()
+			.find(|(t, _)| t == "Jump")
+			.expect("Jump link on forwarded message")
+			.1
+			.center();
+		for pressed in [true, false] {
+			render(
+				&mut view,
+				&mut state,
+				vec![
+					egui::Event::PointerMoved(jump_pos),
+					egui::Event::PointerButton {
+						pos: jump_pos,
+						button: egui::PointerButton::Primary,
+						pressed,
+						modifiers: egui::Modifiers::NONE,
+					},
+				],
+			);
+		}
+		assert_eq!(view.reply_target, Some(original.id));
 	}
 }

@@ -1668,6 +1668,8 @@ mod tests {
 				stickers: None,
 			}],
 			channels: vec![Channel {
+				topic: None,
+				rate_limit_per_user: 0,
 				id: Id(20),
 				guild: Some(Id(10)),
 				kind: 2,
@@ -2007,6 +2009,8 @@ mod tests {
 				channels: [20, 21]
 					.into_iter()
 					.map(|id| Channel {
+						topic: None,
+						rate_limit_per_user: 0,
 						id: Id(id),
 						guild: Some(Id(10)),
 						kind: 2,
@@ -2293,6 +2297,8 @@ mod tests {
 				channels: [20, 21]
 					.into_iter()
 					.map(|id| Channel {
+						topic: None,
+						rate_limit_per_user: 0,
 						id: Id(id),
 						guild: Some(Id(10)),
 						kind: 2,
@@ -2447,6 +2453,8 @@ mod tests {
 				discriminator: 0,
 			}),
 			channels: vec![Channel {
+				topic: None,
+				rate_limit_per_user: 0,
 				last_message: None,
 				id: Id(2),
 				name: "DM".into(),
@@ -2743,6 +2751,8 @@ mod tests {
 					discriminator: 0,
 				}),
 				channels: vec![Channel {
+					topic: None,
+					rate_limit_per_user: 0,
 					last_message: None,
 					id: Id(2),
 					name: "DM".into(),

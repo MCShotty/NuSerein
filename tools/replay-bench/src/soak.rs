@@ -25,6 +25,8 @@ fn ready(state: &mut State) {
 			permissions: Default::default(),
 			channels: (20..52)
 				.map(|id| Channel {
+					topic: None,
+					rate_limit_per_user: 0,
 					id: Id(id),
 					guild: None,
 					parent_id: None,

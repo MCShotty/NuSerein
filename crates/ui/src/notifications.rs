@@ -627,6 +627,8 @@ mod tests {
 		apply(
 			&mut state,
 			Event::ChannelCreated(model::Channel {
+				topic: None,
+				rate_limit_per_user: 0,
 				id: Id(44),
 				guild: None,
 				parent_id: None,
@@ -655,6 +657,8 @@ mod tests {
 		apply(
 			&mut state,
 			Event::ChannelCreated(model::Channel {
+				topic: None,
+				rate_limit_per_user: 0,
 				id: Id(45),
 				guild: None,
 				parent_id: None,

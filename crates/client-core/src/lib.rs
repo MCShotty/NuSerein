@@ -176,6 +176,8 @@ pub struct State {
 	pub server_incidents: BTreeMap<Id, model::server_access::Incident>,
 	pub group_actions: group_actions::Actions,
 	pub typing: typing::Typing,
+	/// Per-channel local slowmode expiry timestamps (strictly capped to 64 channels).
+	pub slowmode: BTreeMap<Id, std::time::Instant>,
 	pub permissions: permissions::Permissions,
 	pub archives: Option<archives::View>,
 	pub posting: forum::Posting,
@@ -463,6 +465,7 @@ impl Default for State {
 			server_incidents: BTreeMap::new(),
 			group_actions: group_actions::Actions::default(),
 			typing: typing::Typing::default(),
+			slowmode: BTreeMap::new(),
 			permissions: permissions::Permissions::default(),
 			archives: None,
 			posting: forum::Posting::default(),
@@ -725,6 +728,8 @@ mod tests {
 	fn rate_limited_sends_stay_pending_and_raise_the_slow_down_notice() {
 		let mut state = State {
 			channels: vec![Channel {
+				topic: None,
+				rate_limit_per_user: 0,
 				id: Id(1),
 				guild: None,
 				parent_id: None,
@@ -808,6 +813,8 @@ mod tests {
 	fn rejected_sends_do_not_invalidate_a_healthy_conversation() {
 		let mut state = State {
 			channels: vec![Channel {
+				topic: None,
+				rate_limit_per_user: 0,
 				id: Id(1),
 				guild: None,
 				parent_id: None,
@@ -862,6 +869,8 @@ mod tests {
 	fn attachment_sends_from_an_older_window_keep_caption_and_reply() {
 		let mut state = State {
 			channels: vec![Channel {
+				topic: None,
+				rate_limit_per_user: 0,
 				id: Id(1),
 				guild: None,
 				parent_id: None,
@@ -990,6 +999,8 @@ mod tests {
 	fn voice_message_send_preserves_draft_and_requires_fresh_attachment_admission() {
 		let mut state = State {
 			channels: vec![Channel {
+				topic: None,
+				rate_limit_per_user: 0,
 				id: Id(1),
 				guild: None,
 				parent_id: None,
@@ -1035,6 +1046,8 @@ mod tests {
 	fn attachment_only_sends_are_bounded_and_keep_existing_confirmation() {
 		let mut state = State {
 			channels: vec![Channel {
+				topic: None,
+				rate_limit_per_user: 0,
 				id: Id(1),
 				guild: None,
 				parent_id: None,
@@ -1170,6 +1183,8 @@ mod tests {
 				channels: [(10, 1, 0), (11, 1, 0), (12, 1, 2), (20, 2, 0), (30, 0, 1)]
 					.into_iter()
 					.map(|(id, guild, kind)| Channel {
+						topic: None,
+						rate_limit_per_user: 0,
 						id: Id(id),
 						guild: (guild != 0).then_some(Id(guild)),
 						kind,
@@ -1383,6 +1398,8 @@ mod tests {
 		}
 		{
 			let channel = Channel {
+				topic: None,
+				rate_limit_per_user: 0,
 				id: Id(1),
 				guild: Some(Id(10)),
 				parent_id: None,
@@ -1432,6 +1449,8 @@ mod tests {
 			apply(
 				&mut state,
 				Event::ChannelChanged(ChannelPatch {
+					topic: model::Patch::Absent,
+					rate_limit_per_user: model::Patch::Absent,
 					icon: model::Patch::Absent,
 					id: Id(1),
 					name: Patch::Value("Renamed".into()),
@@ -1535,6 +1554,8 @@ mod tests {
 			name: Some("👍".into()),
 		};
 		let values = vec![Reaction {
+			count_details: Default::default(),
+			burst_colors: Vec::new(),
 			emoji: emoji.clone(),
 			count: 3,
 			me: true,
@@ -1543,6 +1564,8 @@ mod tests {
 		let mut state = State {
 			selected: Some(channel),
 			channels: vec![Channel {
+				topic: None,
+				rate_limit_per_user: 0,
 				id: channel,
 				guild: None,
 				parent_id: None,
@@ -2018,6 +2041,8 @@ mod tests {
 				..State::default()
 			};
 			let channel = Channel {
+				topic: None,
+				rate_limit_per_user: 0,
 				last_message: None,
 				id: Id(2),
 				guild: Some(Id(1)),
@@ -2037,6 +2062,8 @@ mod tests {
 			apply(
 				&mut state,
 				Event::ChannelChanged(ChannelPatch {
+					topic: model::Patch::Absent,
+					rate_limit_per_user: model::Patch::Absent,
 					icon: model::Patch::Absent,
 					last_message: model::Patch::Absent,
 					id: Id(2),
@@ -2057,6 +2084,8 @@ mod tests {
 			apply(
 				&mut state,
 				Event::ChannelChanged(ChannelPatch {
+					topic: model::Patch::Absent,
+					rate_limit_per_user: model::Patch::Absent,
 					icon: model::Patch::Absent,
 					last_message: model::Patch::Absent,
 					id: Id(2),
@@ -2077,6 +2106,8 @@ mod tests {
 				apply(
 					&mut state,
 					Event::ChannelCreated(Channel {
+						topic: None,
+						rate_limit_per_user: 0,
 						last_message: None,
 						id: Id(id as u64),
 						guild: None,
@@ -2102,6 +2133,8 @@ mod tests {
 				auth: auth::AuthState::Authenticated,
 				selected: Some(Id(1)),
 				channels: vec![Channel {
+					topic: None,
+					rate_limit_per_user: 0,
 					id: Id(1),
 					guild: None,
 					parent_id: None,
@@ -2252,6 +2285,8 @@ mod tests {
 					gateway_connected: true,
 					selected: Some(Id(1)),
 					channels: vec![Channel {
+						topic: None,
+						rate_limit_per_user: 0,
 						id: Id(1),
 						guild: None,
 						parent_id: None,
@@ -2316,6 +2351,7 @@ mod tests {
 	}
 	pub(super) fn message(id: u64) -> Message {
 		Message {
+			forward_origin: None,
 			reply_preview: None,
 			poll: None,
 			sticker_items: Vec::new(),
@@ -2369,6 +2405,8 @@ mod tests {
 			gateway_connected: true,
 			auth: auth::AuthState::Authenticated,
 			channels: vec![Channel {
+				topic: None,
+				rate_limit_per_user: 0,
 				last_message: None,
 				id: Id(1),
 				guild: None,
@@ -2519,6 +2557,8 @@ mod tests {
 	#[test]
 	fn voice_navigation_survives_ready_but_revocation_ends_the_call_before_restoration() {
 		let channel = Channel {
+			topic: None,
+			rate_limit_per_user: 0,
 			id: Id(1),
 			guild: Some(Id(10)),
 			parent_id: None,
@@ -2613,6 +2653,8 @@ mod tests {
 	fn ready_replacement_and_removed_reload_cannot_restore_unavailable_history() {
 		{
 			let channel = |kind| Channel {
+				topic: None,
+				rate_limit_per_user: 0,
 				id: Id(1),
 				guild: None,
 				parent_id: None,
@@ -2773,6 +2815,8 @@ mod tests {
 					},
 					guilds: vec![],
 					channels: vec![Channel {
+						topic: None,
+						rate_limit_per_user: 0,
 						last_message: None,
 						id: Id(1),
 						guild: None,

@@ -12,6 +12,9 @@ use super::{
 impl Desktop {
 	/// Dispatches one queued command to the demo or live transport.
 	pub(super) fn command(&mut self, command: Command) {
+		if matches!(command, Command::SendTyping(_)) && (self.state.demo || self.fixture_only) {
+			return;
+		}
 		if let Command::MemberSearchLocal(request) = &command {
 			self.queue_member_cache_search(request);
 			return;

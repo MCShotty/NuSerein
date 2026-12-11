@@ -1,4 +1,5 @@
 //! Bounded native text formatting. No HTML renderer, image loader, or automatic URL access.
+use crate::design::LazyHover;
 use egui::{FontId, Stroke, TextFormat, text::LayoutJob};
 use model::Id;
 use pulldown_cmark::{CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEnd};
@@ -226,12 +227,28 @@ struct Style {
 	role_color: Option<u32>,
 	mass_mention: bool,
 	channel: Option<Id>,
+	/// Discord `</name:id>` slash-command mention index into `Formatted::slash_commands`.
+	slash_command: Option<u8>,
+	/// Discord `<id:customize|browse|guide|linked-roles|home>` guild navigation token.
+	guild_nav: Option<model::GuildNavKind>,
 	/// Discord `<t:seconds[:style]>` reference: rendered fresh each frame, never at parse time.
 	timestamp: Option<(i64, u8)>,
 	no_autolink: bool,
 	spoiler: Option<u8>,
 	/// Fenced code block index; the block widget replaces these spans when shown.
 	block: Option<u8>,
+}
+
+fn guild_nav_key() -> egui::Id {
+	egui::Id::unique("markdown-guild-nav-click")
+}
+
+/// Consumes a clicked `<id:browse|customize|guide|linked-roles|home>` pill for the current frame.
+pub(crate) fn take_guild_nav(ctx: &egui::Context) -> Option<(Id, model::GuildNavKind)> {
+	ctx.data_mut(|data| {
+		data.remove_temp::<Option<(Id, model::GuildNavKind)>>(guild_nav_key())
+			.flatten()
+	})
 }
 
 /// Split styled text into Unicode BiDi runs in visual order. The text inside each run stays in
@@ -330,6 +347,8 @@ fn only_emoji(spans: &[(String, Style)], blocks: &[CodeBlock], mentions: usize) 
 			|| style.link.is_some()
 			|| style.timestamp.is_some()
 			|| style.channel.is_some()
+			|| style.slash_command.is_some()
+			|| style.guild_nav.is_some()
 			|| style.mention.is_some()
 			|| style.game.is_some()
 			|| style.role.is_some()
@@ -368,14 +387,17 @@ pub struct CodeBlock {
 	language: Option<crate::highlight::Language>,
 	/// Exact text for copying.
 	code: String,
-	/// Tab-expanded text when it differs from `code`; egui has no tab stops.
+	/// Tab-expanded or ANSI-stripped text when it differs from `code`; egui has no tab stops.
 	display: Option<String>,
 	/// Highlighting of the displayed text, computed once at parse time.
 	segments: Vec<crate::highlight::Segment>,
+	/// Parsed ANSI SGR spans for ` ```ansi ` blocks.
+	ansi: Option<Vec<crate::highlight::AnsiSegment>>,
 }
 pub struct Formatted {
 	spans: Vec<(String, Style)>,
 	blocks: Vec<CodeBlock>,
+	slash_commands: Vec<(String, Id)>,
 	mention_count: usize,
 	/// Set when any span renders artwork, whose line is taller than the body font.
 	artwork: bool,
@@ -762,6 +784,7 @@ fn escape_bare_quotes(input: &str) -> std::borrow::Cow<'_, str> {
 struct Render<'a> {
 	/// Message chrome, excluded from body selection and link/emoji parsing.
 	edited: bool,
+	edited_at: Option<i128>,
 	opening: &'a mut Option<String>,
 	users: &'a [model::User],
 	source: Option<&'a crate::mentions::MentionSource<'a>>,
@@ -862,6 +885,12 @@ impl Formatted {
 				state
 					.channel(id)
 					.map_or_else(|| "channel".into(), |channel| format!("#{}", channel.name))
+			} else if let Some(index) = style.slash_command {
+				self.slash_commands
+					.get(usize::from(index))
+					.map_or_else(|| text.clone(), |(name, _)| format!("/{name}"))
+			} else if let Some(kind) = style.guild_nav {
+				kind.label().to_owned()
 			} else if let Some((seconds, kind)) = style.timestamp {
 				crate::local_time::discord_timestamp(seconds, kind).unwrap_or_default()
 			} else {
@@ -930,6 +959,7 @@ impl Formatted {
 		let mut output = Self {
 			spans: Vec::new(),
 			blocks: Vec::new(),
+			slash_commands: Vec::new(),
 			mention_count: 0,
 			links: Vec::new(),
 			limited: end < source.len(),
@@ -1287,6 +1317,7 @@ impl Formatted {
 				},
 			)],
 			blocks: Vec::new(),
+			slash_commands: Vec::new(),
 			mention_count: 0,
 			links: Vec::new(),
 			limited: true,
@@ -1452,6 +1483,60 @@ impl Formatted {
 						..style
 					},
 				);
+				consumed = start + len;
+				continue;
+			}
+			if let Some((name, id, len)) = model::slash_command_prefix(reference) {
+				if self.mention_count >= model::MAX_MENTIONS || self.slash_commands.len() >= 64 {
+					self.limited = true;
+					break;
+				}
+				let token = &text[start..start + len];
+				let Some(raw_start) = source[raw_cursor..].find(token).map(|i| i + raw_cursor)
+				else {
+					continue;
+				};
+				raw_cursor = raw_start + len;
+				if escaped(source, raw_start) {
+					continue;
+				}
+				self.push_autolinks(&text[consumed..start], style);
+				let index = self.slash_commands.len() as u8;
+				self.slash_commands.push((name.to_owned(), id));
+				self.push(
+					token,
+					Style {
+						slash_command: Some(index),
+						..style
+					},
+				);
+				self.mention_count += 1;
+				consumed = start + len;
+				continue;
+			}
+			if let Some((kind, len)) = model::guild_nav_prefix(reference) {
+				if self.mention_count >= model::MAX_MENTIONS {
+					self.limited = true;
+					break;
+				}
+				let token = &text[start..start + len];
+				let Some(raw_start) = source[raw_cursor..].find(token).map(|i| i + raw_cursor)
+				else {
+					continue;
+				};
+				raw_cursor = raw_start + len;
+				if escaped(source, raw_start) {
+					continue;
+				}
+				self.push_autolinks(&text[consumed..start], style);
+				self.push(
+					token,
+					Style {
+						guild_nav: Some(kind),
+						..style
+					},
+				);
+				self.mention_count += 1;
 				consumed = start + len;
 				continue;
 			}
@@ -1642,6 +1727,42 @@ impl Formatted {
 		card_surface: crate::design::MessageCardSurface,
 		edited: bool,
 	) {
+		self.show_message_with_edited_at(
+			ui,
+			opening,
+			users,
+			source,
+			profile,
+			references,
+			media,
+			surface,
+			query,
+			card_surface,
+			edited,
+			None,
+		);
+	}
+	#[allow(clippy::too_many_arguments)]
+	pub(crate) fn show_message_with_edited_at(
+		&self,
+		ui: &mut egui::Ui,
+		opening: &mut Option<String>,
+		users: &[model::User],
+		source: Option<&crate::mentions::MentionSource<'_>>,
+		profile: &mut crate::profiles::ProfileSession,
+		references: (
+			&[model::Channel],
+			&mut Option<Id>,
+			&[model::Guild],
+			&[model::permissions::Role],
+		),
+		media: (&mut crate::avatars::Avatars, bool, &mut u32),
+		surface: &mut crate::select::Surface,
+		query: &str,
+		card_surface: crate::design::MessageCardSurface,
+		edited: bool,
+		edited_at: Option<i128>,
+	) {
 		let (channels, channel, guilds, roles) = references;
 		let (images, demo, revealed) = media;
 		// Relative timestamps age without input; a coarse tick keeps them honest without a timer.
@@ -1661,6 +1782,7 @@ impl Formatted {
 		let line = self.artwork.then(|| crate::emoji::inline_size(ui));
 		let mut render = Render {
 			edited,
+			edited_at,
 			opening,
 			users,
 			source,
@@ -1728,6 +1850,7 @@ impl Formatted {
 		let line = self.artwork.then(|| crate::emoji::inline_size(ui));
 		let mut render = Render {
 			edited: false,
+			edited_at: None,
 			opening,
 			users,
 			source,
@@ -2029,6 +2152,99 @@ impl Formatted {
 						start += 1;
 						continue;
 					}
+					if let Some(index) = spans[start].1.slash_command
+						&& let Some((name, id)) = self.slash_commands.get(usize::from(index))
+					{
+						reserve(ui);
+						let colors = crate::design::palette(ui);
+						let label = format!("/{name}");
+						let response = crate::channel_pill::mention(
+							ui,
+							&label,
+							colors.mention_text,
+							colors.mention_bg,
+							egui::Sense::hover(),
+							render.line,
+							Some(&mut *render.surface),
+						)
+						.on_hover_text(format!("{label} (ID {id})"));
+						response.widget_info(|| {
+							egui::WidgetInfo::labeled(
+								egui::Role::Label,
+								ui.is_enabled(),
+								format!("{label}, slash command"),
+							)
+						});
+						start += 1;
+						continue;
+					}
+					if let Some(kind) = spans[start].1.guild_nav {
+						reserve(ui);
+						let colors = crate::design::palette(ui);
+						let label = kind.label();
+						let guild = render
+							.source
+							.and_then(|s| s.state.channel(s.channel))
+							.and_then(|c| c.guild);
+						let clickable = guild.is_some();
+						let response = crate::channel_pill::mention(
+							ui,
+							label,
+							colors.mention_text,
+							colors.mention_bg,
+							if clickable {
+								egui::Sense::click()
+							} else {
+								egui::Sense::hover()
+							},
+							render.line,
+							Some(&mut *render.surface),
+						)
+						.on_hover_text(label);
+						response.widget_info(|| {
+							egui::WidgetInfo::labeled(
+								if clickable {
+									egui::Role::Link
+								} else {
+									egui::Role::Label
+								},
+								ui.is_enabled(),
+								label,
+							)
+						});
+						if clickable
+							&& response.clicked() && let Some(guild) = guild
+						{
+							ui.ctx().data_mut(|data| {
+								data.insert_temp(guild_nav_key(), Some((guild, kind)));
+							});
+						}
+						start += 1;
+						continue;
+					}
+					if let Some((seconds, kind)) = spans[start].1.timestamp {
+						reserve(ui);
+						let style = spans[start].1;
+						let formatted_time = crate::local_time::discord_timestamp(seconds, kind)
+							.unwrap_or_else(|| spans[start].0.clone());
+						let mut job = LayoutJob::default();
+						let mut format = Self::format(ui, &style);
+						if let Some(height) = render.line {
+							format.line_height = Some(height);
+						}
+						job.append(&formatted_time, 0.0, format);
+						let (pos, galley, response) = egui::Label::new(job)
+							.selectable(true)
+							.sense(egui::Sense::hover())
+							.layout_in_ui(ui);
+						render.surface.embed(&response, pos, galley);
+						response.on_hover_text_with(move || {
+							crate::local_time::discord_timestamp(seconds, b'F')
+								.unwrap_or_else(|| formatted_time.clone())
+						});
+						start += 1;
+						continue;
+					}
 					if let Some(block) = spans[start].1.block {
 						let count = spans[start..]
 							.iter()
@@ -2063,6 +2279,9 @@ impl Formatted {
 								&& style.mention.is_none()
 								&& style.game.is_none() && style.role.is_none()
 								&& !style.mass_mention && style.channel.is_none()
+								&& style.slash_command.is_none()
+								&& style.guild_nav.is_none()
+								&& style.timestamp.is_none()
 								&& style.block.is_none() && (quoted || !style.quote)
 						})
 						.count();
@@ -2231,7 +2450,20 @@ impl Formatted {
 						format,
 					);
 					ui.add_space(4.0);
-					let status = ui.add(egui::Label::new(job).wrap().selectable(false));
+					let status = ui.add(
+						egui::Label::new(job)
+							.wrap()
+							.selectable(false)
+							.sense(egui::Sense::hover()),
+					);
+					let status = if let Some(edited_at) = render
+						.edited_at
+						.and_then(|ns| time::OffsetDateTime::from_unix_timestamp_nanos(ns).ok())
+					{
+						status.on_hover_text_with(move || crate::local_time::full(edited_at))
+					} else {
+						status
+					};
 					render.surface.exclude(status.rect);
 				}
 			},
@@ -2251,11 +2483,15 @@ impl Formatted {
 		let width = ui.max_rect().width();
 		let body = egui::TextStyle::Body.resolve(ui.style());
 		let mono = FontId::monospace((body.size * 0.9).round().max(11.0));
-		let label = block
-			.language
-			.map(crate::highlight::Language::name)
-			.filter(|_| !block.tag.is_empty())
-			.map_or_else(|| block.tag.clone(), str::to_owned);
+		let label = if block.ansi.is_some() {
+			"ANSI".to_owned()
+		} else {
+			block
+				.language
+				.map(crate::highlight::Language::name)
+				.filter(|_| !block.tag.is_empty())
+				.map_or_else(|| block.tag.clone(), str::to_owned)
+		};
 		let display = block.display.as_deref().unwrap_or(&block.code);
 		let plain = [(0, display.len() as u32, crate::highlight::Token::Plain)];
 		let segments: &[crate::highlight::Segment] = if block.segments.is_empty() {
@@ -2303,17 +2539,50 @@ impl Formatted {
 					}
 					let mut job = LayoutJob::default();
 					job.wrap.max_width = ui.available_width();
-					for (start, end, token) in segments {
-						job.append(
-							&display[*start as usize..*end as usize],
-							0.0,
-							TextFormat {
-								font_id: mono.clone(),
-								color: code_colors.color(*token, colors.text),
-								italics: *token == crate::highlight::Token::Comment,
-								..Default::default()
-							},
-						);
+					if let Some(ansi_segments) = &block.ansi {
+						let dark = ui.visuals().dark_mode;
+						for &(start, end, style) in ansi_segments {
+							let fg = style
+								.fg
+								.map(|idx| crate::highlight::ansi_fg(idx, dark))
+								.unwrap_or(if style.bold {
+									colors.text_strong
+								} else {
+									colors.text
+								});
+							let bg = style
+								.bg
+								.map(|idx| crate::highlight::ansi_bg(idx, dark))
+								.unwrap_or(egui::Color32::TRANSPARENT);
+							job.append(
+								&display[start as usize..end as usize],
+								0.0,
+								TextFormat {
+									font_id: mono.clone(),
+									color: fg,
+									background: bg,
+									underline: if style.underline {
+										Stroke::new(1.0, fg)
+									} else {
+										Stroke::NONE
+									},
+									..Default::default()
+								},
+							);
+						}
+					} else {
+						for (start, end, token) in segments {
+							job.append(
+								&display[*start as usize..*end as usize],
+								0.0,
+								TextFormat {
+									font_id: mono.clone(),
+									color: code_colors.color(*token, colors.text),
+									italics: *token == crate::highlight::Token::Comment,
+									..Default::default()
+								},
+							);
+						}
 					}
 					if display.is_empty() {
 						job.append(" ", 0.0, TextFormat::simple(mono.clone(), colors.muted));
@@ -2789,6 +3058,7 @@ impl Formatted {
 			code: String::new(),
 			display: None,
 			segments: Vec::new(),
+			ansi: None,
 		});
 		Some((self.blocks.len() - 1) as u8)
 	}
@@ -2796,15 +3066,24 @@ impl Formatted {
 		let block = &mut self.blocks[usize::from(index)];
 		let trimmed = block.code.trim_end_matches(['\n', '\r']).len();
 		block.code.truncate(trimmed);
-		block.display = block
+		let expanded = block
 			.code
 			.contains('\t')
 			.then(|| block.code.replace('\t', "    "));
-		let display = block.display.as_deref().unwrap_or(&block.code);
-		block.segments = block
-			.language
-			.map(|language| crate::highlight::tokenize(language, display))
-			.unwrap_or_default();
+		if block.tag.eq_ignore_ascii_case("ansi") {
+			let source = expanded.as_deref().unwrap_or(&block.code);
+			let (display, ansi_segments) = crate::highlight::parse_ansi(source);
+			block.display = Some(display);
+			block.ansi = Some(ansi_segments);
+			block.segments.clear();
+		} else {
+			block.display = expanded;
+			let display = block.display.as_deref().unwrap_or(&block.code);
+			block.segments = block
+				.language
+				.map(|language| crate::highlight::tokenize(language, display))
+				.unwrap_or_default();
+		}
 	}
 	fn line_start(&self) -> bool {
 		self.spans
@@ -2834,8 +3113,15 @@ impl Formatted {
 			background: colors.mention_bg,
 			..Default::default()
 		};
+		let spoiler_pill = TextFormat {
+			font_id: FontId::proportional(PREVIEW_TEXT_SIZE),
+			color: colors.muted,
+			background: colors.muted.gamma_multiply(0.18),
+			..Default::default()
+		};
 		let mut remaining: usize = 120;
 		let mut emojis = Vec::new();
+		let mut last_spoiler: Option<u8> = None;
 		for (text, style) in &self.spans {
 			if remaining == 0 {
 				break;
@@ -2843,6 +3129,17 @@ impl Formatted {
 			if text.is_empty() {
 				continue;
 			}
+			if let Some(region) = style.spoiler {
+				if last_spoiler == Some(region) {
+					continue;
+				}
+				last_spoiler = Some(region);
+				let take: String = "Spoiler".chars().take(remaining).collect();
+				remaining -= take.chars().count();
+				job.append(&take, 0.0, spoiler_pill.clone());
+				continue;
+			}
+			last_spoiler = None;
 			let destination = style
 				.channel
 				.and_then(|id| crate::channel_pill::Pill::channel(id, channels, source))
@@ -2891,6 +3188,15 @@ impl Formatted {
 				let mut format = Self::format(ui, &style);
 				format.font_id = pill.font_id.clone();
 				(format!("@{name}"), format)
+			} else if let Some(index) = style.slash_command {
+				(
+					self.slash_commands
+						.get(usize::from(index))
+						.map_or_else(|| text.clone(), |(name, _)| format!("/{name}")),
+					pill.clone(),
+				)
+			} else if let Some(kind) = style.guild_nav {
+				(kind.label().to_owned(), pill.clone())
 			} else if let Some(channel) = destination {
 				let prefix: String = channel.prefix().chars().take(remaining).collect();
 				remaining -= prefix.chars().count();
@@ -3055,7 +3361,16 @@ impl Formatted {
 						+ b.code.capacity()
 						+ b.display.as_ref().map_or(0, String::capacity)
 						+ b.segments.capacity() * size_of::<crate::highlight::Segment>()
+						+ b.ansi.as_ref().map_or(0, |a| {
+							a.capacity() * size_of::<crate::highlight::AnsiSegment>()
+						})
 				})
+				.sum::<usize>()
+			+ self.slash_commands.capacity() * size_of::<(String, Id)>()
+			+ self
+				.slash_commands
+				.iter()
+				.map(|(name, _)| name.capacity())
 				.sum::<usize>()
 			+ self.links.capacity() * size_of::<String>()
 			+ self.links.iter().map(String::capacity).sum::<usize>()
@@ -3401,6 +3716,8 @@ mod tests {
 
 		{
 			let mut channel = model::Channel {
+				topic: None,
+				rate_limit_per_user: 0,
 				id: Id(10),
 				guild: Some(Id(20)),
 				kind: 0,
@@ -4842,6 +5159,8 @@ mod tests {
 		]
 		.into_iter()
 		.map(|(id, kind, guild)| model::Channel {
+			topic: None,
+			rate_limit_per_user: 0,
 			id: Id(id),
 			kind,
 			guild,

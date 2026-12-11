@@ -692,6 +692,8 @@ mod tests {
 						default_forum_layout: None,
 						default_sort_order: None,
 						default_tag_setting: None,
+						topic: None,
+						rate_limit_per_user: 0,
 					})
 					.collect();
 				assert_eq!(

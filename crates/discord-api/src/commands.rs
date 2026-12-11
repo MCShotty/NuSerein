@@ -1,7 +1,8 @@
 //! Exhaustive command dispatch under the existing read and MFA scopes.
 use super::{
 	ADMIN_READ, Command, DiscordApi, Duration, Event, Failure, Id, Method, PROFILE_EXTRAS,
-	SPECULATIVE, allowed_mentions, mfa, reaction_path, reaction_users_path, stream_preview_url,
+	SPECULATIVE, allowed_mentions, mfa, reaction_emoji_path, reaction_path, reaction_user_path,
+	reaction_users_path, stream_preview_url,
 };
 use discord_protocol::{MessageDto, UserDto, decode, profile};
 
@@ -483,23 +484,21 @@ impl DiscordApi {
 				use client_core::polls::{Action, Event as E};
 				let channel = command.channel;
 				let message = command.message;
-				if let Action::Voters { answer } = command.action {
+				if let Action::Voters { answer, after } = command.action {
 					let result = async {
 						let id = message.filter(|id| *id != Id(0)).ok_or(Failure::Protocol)?;
 						if channel == Id(0) || answer == 0 {
 							return Err(Failure::Protocol);
 						}
-						// Documented Get Answer Voters route, bounded to 100 users.
-						let bytes = self
-							.request(
-								Method::GET,
-								&format!(
-									"/channels/{channel}/polls/{id}/answers/{answer}?limit={}",
-									client_core::polls::MAX_VOTERS
-								),
-								None,
-							)
-							.await?;
+						// Documented Get Answer Voters route, bounded to 100 users per page.
+						let mut path = format!(
+							"/channels/{channel}/polls/{id}/answers/{answer}?limit={}",
+							client_core::polls::MAX_VOTERS
+						);
+						if let Some(after) = after.filter(|id| id.0 != 0) {
+							path.push_str(&format!("&after={after}"));
+						}
+						let bytes = self.request(Method::GET, &path, None).await?;
 						#[derive(serde::Deserialize)]
 						struct VotersDto {
 							#[serde(default)]
@@ -657,9 +656,10 @@ impl DiscordApi {
 						message,
 						emoji,
 						add,
+						burst,
 						request,
 					} => {
-						let result = match reaction_path(channel, message, &emoji) {
+						let result = match reaction_path(channel, message, &emoji, burst) {
 							Some(path) => self
 								.request(
 									if add { Method::PUT } else { Method::DELETE },
@@ -677,16 +677,83 @@ impl DiscordApi {
 							result,
 						}
 					}
+					R::RemoveAll {
+						channel,
+						message,
+						request,
+					} => {
+						// Documented: DELETE /channels/{c}/messages/{m}/reactions (MANAGE_MESSAGES).
+						let result = if channel.0 == 0 || message.0 == 0 {
+							Err(Failure::Protocol)
+						} else {
+							self.request(
+								Method::DELETE,
+								&format!("/channels/{channel}/messages/{message}/reactions"),
+								None,
+							)
+							.await
+							.map(|_| ())
+						};
+						E::Written {
+							channel,
+							message,
+							request,
+							result,
+						}
+					}
+					R::RemoveEmoji {
+						channel,
+						message,
+						emoji,
+						request,
+					} => {
+						// Documented: DELETE /channels/{c}/messages/{m}/reactions/{emoji} (MANAGE_MESSAGES).
+						let result = match reaction_emoji_path(channel, message, &emoji) {
+							Some(path) => {
+								self.request(Method::DELETE, &path, None).await.map(|_| ())
+							}
+							None => Err(Failure::Protocol),
+						};
+						E::Written {
+							channel,
+							message,
+							request,
+							result,
+						}
+					}
+					R::RemoveUser {
+						channel,
+						message,
+						emoji,
+						user,
+						request,
+					} => {
+						// Documented: DELETE /channels/{c}/messages/{m}/reactions/{emoji}/{user} (MANAGE_MESSAGES).
+						let result = match reaction_user_path(channel, message, &emoji, user) {
+							Some(path) => {
+								self.request(Method::DELETE, &path, None).await.map(|_| ())
+							}
+							None => Err(Failure::Protocol),
+						};
+						E::Written {
+							channel,
+							message,
+							request,
+							result,
+						}
+					}
 					R::Users {
 						channel,
 						message,
 						emoji,
+						burst,
 						after,
 						request,
 					} => {
-						let result = match reaction_users_path(channel, message, &emoji, after) {
-							Some(path) => {
-								self.request(Method::GET, &path, None)
+						let result =
+							match reaction_users_path(channel, message, &emoji, burst, after) {
+								Some(path) => self
+									.request(Method::GET, &path, None)
 									.await
 									.and_then(|bytes| {
 										let users = decode::<Vec<UserDto>>(&bytes)
@@ -696,14 +763,14 @@ impl DiscordApi {
 											return Err(Failure::Protocol);
 										}
 										Ok(users.into_iter().map(UserDto::into_model).collect())
-									})
-							}
-							None => Err(Failure::Protocol),
-						};
+									}),
+								None => Err(Failure::Protocol),
+							};
 						E::Users {
 							channel,
 							message,
 							emoji,
+							burst,
 							request,
 							result,
 						}
@@ -1186,6 +1253,15 @@ impl DiscordApi {
 					}),
 					Err(failure) => Event::Failure(failure),
 				}
+			}
+			Command::SendTyping(channel) => {
+				let _ = self.send_typing(channel).await;
+				Event::Typing(client_core::typing::Signal {
+					channel: Id(0),
+					user: Id(0),
+					timestamp: 0,
+					member: None,
+				})
 			}
 		}
 	}

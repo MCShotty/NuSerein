@@ -86,6 +86,11 @@ pub struct GuildPatch {
 	pub icon: Patch<String>,
 }
 
+/// Maximum Unicode scalar values retained for a channel topic.
+pub const MAX_CHANNEL_TOPIC_CHARS: usize = 1024;
+/// Documented Discord maximum slowmode interval (6 hours).
+pub const MAX_SLOWMODE_SECONDS: u32 = 21_600;
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct Channel {
 	/// Group DM icon hash; absent for groups using the default icon.
@@ -96,6 +101,10 @@ pub struct Channel {
 	pub parent_id: Option<Id>,
 	pub position: i32,
 	pub name: String,
+	/// Channel topic for text, announcement, forum, or media channels; bounded to 1024 chars.
+	pub topic: Option<String>,
+	/// Documented per-user slowmode cooldown in seconds (0 = disabled, max 21,600).
+	pub rate_limit_per_user: u32,
 	pub kind: u8,
 	pub recipients: Vec<User>,
 	/// Unofficial service member-list identity; absent when permission metadata is missing.
@@ -110,6 +119,7 @@ impl Channel {
 	pub fn bytes(&self) -> usize {
 		size_of::<Self>()
 			+ self.name.capacity()
+			+ self.topic.as_ref().map_or(0, String::capacity)
 			+ self.tags.as_ref().map_or(0, |tags| tags.bytes())
 			+ self.icon.as_ref().map_or(0, String::capacity)
 			+ self.member_list_id.as_ref().map_or(0, String::capacity)
@@ -127,6 +137,8 @@ pub struct ChannelPatch {
 	pub last_message: Patch<Id>,
 	pub id: Id,
 	pub name: Patch<String>,
+	pub topic: Patch<String>,
+	pub rate_limit_per_user: Patch<u32>,
 	pub parent_id: Patch<Id>,
 	pub position: Patch<i32>,
 	pub kind: Patch<u8>,

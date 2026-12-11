@@ -11589,6 +11589,8 @@ mod tests {
 			auth: AuthState::Authenticated,
 			gateway_connected: true,
 			channels: vec![model::Channel {
+				topic: None,
+				rate_limit_per_user: 0,
 				last_message: None,
 				id: Id(1),
 				guild: None,

@@ -1845,6 +1845,8 @@ mod tests {
 	}
 	fn channel(id: u64, kind: u8, position: i32, parent_id: Option<Id>) -> Channel {
 		Channel {
+			topic: None,
+			rate_limit_per_user: 0,
 			last_message: None,
 			id: Id(id),
 			guild: Some(Id(100)),

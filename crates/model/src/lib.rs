@@ -5,9 +5,12 @@ pub const APP_NAME: &str = "NuSerein";
 mod users;
 pub use users::{AccountKind, GuildAvatar, SavedAccount, User, valid_avatar_hash};
 mod navigation;
-pub use navigation::{Channel, ChannelPatch, ExpressionCatalog, Guild, GuildPatch, InvitePreview};
+pub use navigation::{
+	Channel, ChannelPatch, ExpressionCatalog, Guild, GuildPatch, InvitePreview,
+	MAX_CHANNEL_TOPIC_CHARS, MAX_SLOWMODE_SECONDS,
+};
 mod messages;
-pub use messages::{Interaction, Message, MessagePatch, valid_mention_roles};
+pub use messages::{ForwardOrigin, Interaction, Message, MessagePatch, valid_mention_roles};
 mod presence;
 pub use presence::{
 	ActivityImage, ClientPlatforms, MemberPresence, OwnPresence, PresenceStatus, RichActivity,

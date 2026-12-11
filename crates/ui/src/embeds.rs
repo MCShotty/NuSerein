@@ -31,6 +31,105 @@ pub fn has_spoilers(message: &Message) -> bool {
 	has_media_spoilers(message) || text_has_real_spoilers(&message.content)
 }
 
+fn embed_text_has_spoilers(e: &Embed) -> bool {
+	[&e.title, &e.description]
+		.into_iter()
+		.flatten()
+		.any(|s| text_has_real_spoilers(s))
+		|| e.fields
+			.iter()
+			.any(|f| text_has_real_spoilers(&f.name) || text_has_real_spoilers(&f.value))
+		|| [&e.author, &e.provider]
+			.into_iter()
+			.flatten()
+			.any(|a| text_has_real_spoilers(&a.name))
+		|| e.footer
+			.as_ref()
+			.is_some_and(|f| text_has_real_spoilers(&f.text))
+}
+
+struct MessageSpoilerLinks {
+	all_spoilered: bool,
+	hidden_keys: Vec<String>,
+}
+
+impl MessageSpoilerLinks {
+	fn from_message(message: &Message) -> Self {
+		if !message.content.contains("||") {
+			return Self {
+				all_spoilered: false,
+				hidden_keys: Vec::new(),
+			};
+		}
+		let parsed = crate::markdown::Formatted::parse(&message.content);
+		let spoilered_links = parsed.spoilered_links();
+		if spoilered_links.is_empty() {
+			return Self {
+				all_spoilered: false,
+				hidden_keys: Vec::new(),
+			};
+		}
+		let all_spoilered = !parsed.links.is_empty() && spoilered_links.len() >= parsed.links.len();
+		let hidden_keys = spoilered_links
+			.iter()
+			.filter_map(|url| normalized_link_key(url))
+			.collect();
+		Self {
+			all_spoilered,
+			hidden_keys,
+		}
+	}
+
+	fn matches_embed(&self, embed: &Embed) -> bool {
+		if self.all_spoilered {
+			return true;
+		}
+		if self.hidden_keys.is_empty() {
+			return false;
+		}
+		[
+			embed.url.as_deref(),
+			embed.image.as_ref().and_then(|m| m.url.as_deref()),
+			embed.image.as_ref().and_then(|m| m.proxy_url.as_deref()),
+			embed.thumbnail.as_ref().and_then(|m| m.url.as_deref()),
+			embed
+				.thumbnail
+				.as_ref()
+				.and_then(|m| m.proxy_url.as_deref()),
+			embed.video.as_ref().and_then(|m| m.url.as_deref()),
+			embed.video.as_ref().and_then(|m| m.proxy_url.as_deref()),
+		]
+		.into_iter()
+		.flatten()
+		.filter_map(normalized_link_key)
+		.any(|key| self.hidden_keys.iter().any(|hidden| hidden == &key))
+	}
+}
+
+pub(crate) fn embed_group_index(embeds: &[Embed], target: usize) -> usize {
+	let mut index = 0;
+	while index < embeds.len() {
+		let count = gallery_len(&embeds[index..]).max(1);
+		if target < index + count {
+			return index;
+		}
+		index += count;
+	}
+	target
+}
+
+pub(crate) fn embed_is_spoiler_at(message: &Message, target: usize) -> bool {
+	if message.embeds_suppressed || target >= message.embeds.len() {
+		return false;
+	}
+	let start = embed_group_index(&message.embeds, target);
+	let count = gallery_len(&message.embeds[start..]).max(1);
+	let links = MessageSpoilerLinks::from_message(message);
+	message.embeds[start..start + count]
+		.iter()
+		.any(|embed| links.matches_embed(embed) || embed_text_has_spoilers(embed))
+}
+
 pub fn has_media_spoilers(message: &Message) -> bool {
 	let attachment_spoiler = message.attachments.iter().any(|a| {
 		a.spoiler
@@ -43,55 +142,11 @@ pub fn has_media_spoilers(message: &Message) -> bool {
 	if message.embeds_suppressed || message.embeds.is_empty() {
 		return false;
 	}
-	if message.content.contains("||") {
-		let parsed = crate::markdown::Formatted::parse(&message.content);
-		let spoilered_links = parsed.spoilered_links();
-		if !spoilered_links.is_empty() {
-			if !parsed.links.is_empty() && spoilered_links.len() >= parsed.links.len() {
-				return true;
-			}
-			let hidden_keys: Vec<String> = spoilered_links
-				.iter()
-				.filter_map(|url| normalized_link_key(url))
-				.collect();
-			if message.embeds.iter().any(|embed| {
-				[
-					embed.url.as_deref(),
-					embed.image.as_ref().and_then(|m| m.url.as_deref()),
-					embed.image.as_ref().and_then(|m| m.proxy_url.as_deref()),
-					embed.thumbnail.as_ref().and_then(|m| m.url.as_deref()),
-					embed
-						.thumbnail
-						.as_ref()
-						.and_then(|m| m.proxy_url.as_deref()),
-					embed.video.as_ref().and_then(|m| m.url.as_deref()),
-					embed.video.as_ref().and_then(|m| m.proxy_url.as_deref()),
-				]
-				.into_iter()
-				.flatten()
-				.filter_map(normalized_link_key)
-				.any(|key| hidden_keys.iter().any(|hidden| hidden == &key))
-			}) {
-				return true;
-			}
-		}
-	}
-	message.embeds.iter().any(|e| {
-		[&e.title, &e.description]
-			.into_iter()
-			.flatten()
-			.any(|s| text_has_real_spoilers(s))
-			|| e.fields
-				.iter()
-				.any(|f| text_has_real_spoilers(&f.name) || text_has_real_spoilers(&f.value))
-			|| [&e.author, &e.provider]
-				.into_iter()
-				.flatten()
-				.any(|a| text_has_real_spoilers(&a.name))
-			|| e.footer
-				.as_ref()
-				.is_some_and(|f| text_has_real_spoilers(&f.text))
-	})
+	let links = MessageSpoilerLinks::from_message(message);
+	message
+		.embeds
+		.iter()
+		.any(|e| links.matches_embed(e) || embed_text_has_spoilers(e))
 }
 
 fn link(
@@ -440,7 +495,7 @@ fn gallery_len(embeds: &[Embed]) -> usize {
 		.count()
 }
 
-fn gallery_rect(count: usize, index: usize, width: f32) -> egui::Rect {
+pub(crate) fn gallery_rect(count: usize, index: usize, width: f32) -> egui::Rect {
 	let gap = 4.0_f32.min(width / 4.0);
 	if count >= 5 && width >= 300.0 {
 		let side = (width - 2.0 * gap) / 3.0;
@@ -1298,6 +1353,8 @@ pub fn show(
 		channel: message.channel,
 	};
 	let demo = state.demo;
+	let fingerprint = crate::attachments::message_media_fingerprint(message);
+	let spoiler_links = MessageSpoilerLinks::from_message(message);
 	let mut index = 0;
 	while index < message.embeds.len() {
 		let count = gallery_len(&message.embeds[index..]);
@@ -1305,6 +1362,36 @@ pub fn show(
 		let embed = &group[0];
 		// Poll results render as a dedicated card next to their system row.
 		if embed.kind == "poll_result" {
+			index += count;
+			continue;
+		}
+		let group_spoiler = group
+			.iter()
+			.any(|e| spoiler_links.matches_embed(e) || embed_text_has_spoilers(e));
+		if group_spoiler
+			&& !download
+				.spoilers
+				.is_revealed(message.id, 1, index as u64, fingerprint)
+		{
+			ui.push_id(("embed", index), |ui| {
+				let tile_size = if inline_image(embed).is_some() || embed.image.is_some() {
+					egui::vec2(ui.available_width().min(320.0), 160.0)
+				} else {
+					egui::vec2(ui.available_width().min(360.0), 72.0)
+				};
+				let reveal = crate::attachments::spoiler_media_tile(
+					ui,
+					tile_size,
+					ui.scope_id().with("spoiler-embed"),
+				);
+				if reveal.clicked() {
+					download
+						.spoilers
+						.reveal(message.id, 1, index as u64, fingerprint);
+					ui.ctx().request_repaint();
+				}
+				ui.add_space(6.0);
+			});
 			index += count;
 			continue;
 		}

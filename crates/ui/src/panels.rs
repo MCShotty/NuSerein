@@ -1757,11 +1757,25 @@ impl MessagingUi {
 						|| language.text("direct-messages"),
 						|c| state.conversation_name(c).to_owned(),
 					);
+					let channel_topic = (!selected_voice && !dm)
+						.then(|| {
+							channel.as_ref().and_then(|c| {
+								let topic = c.topic.as_deref()?.trim();
+								(!topic.is_empty()).then(|| {
+									let preview =
+										topic.split_whitespace().collect::<Vec<_>>().join(" ");
+									(c.id, preview)
+								})
+							})
+						})
+						.flatten();
 					let subtitle = if selected_voice {
 						channel
 							.as_ref()
 							.and_then(|c| state.voice_channel_status(c.id))
 							.map(ToOwned::to_owned)
+					} else if let Some((_, preview)) = &channel_topic {
+						Some(preview.clone())
 					} else {
 						channel
 							.as_ref()
@@ -1853,12 +1867,40 @@ impl MessagingUi {
 									ui.spacing_mut().item_spacing.x = 4.0;
 									profiles::voice_badge(ui, in_voice, subtitle.is_some());
 									if let Some(text) = subtitle {
-										design::truncated_label(
-											ui,
-											RichText::new(&text)
-												.size(design::METADATA_SIZE)
-												.color(colors.muted),
-										);
+										if let Some((topic_channel, _)) = &channel_topic {
+											let tip = i18n::translate("channel-topic-view-full");
+											let response = ui
+												.add(
+													egui::Label::new(
+														RichText::new(&text)
+															.size(design::METADATA_SIZE)
+															.color(colors.muted),
+													)
+													.truncate()
+													.selectable(false)
+													.sense(egui::Sense::click()),
+												)
+												.on_hover_cursor(egui::CursorIcon::PointingHand)
+												.on_hover_text(&tip);
+											response.widget_info(|| {
+												egui::WidgetInfo::labeled(
+													egui::Role::Button,
+													ui.is_enabled(),
+													&tip,
+												)
+											});
+											if response.clicked() {
+												self.topic_modal =
+													Some((state.generation, *topic_channel));
+											}
+										} else {
+											design::truncated_label(
+												ui,
+												RichText::new(&text)
+													.size(design::METADATA_SIZE)
+													.color(colors.muted),
+											);
+										}
 									}
 								});
 							}
@@ -1886,6 +1928,72 @@ impl MessagingUi {
 				});
 			});
 		});
+	}
+
+	/// Full channel topic modal opened from the truncated header preview.
+	pub(super) fn show_topic_modal(&mut self, ctx: &egui::Context, state: &State) {
+		let Some((generation, channel_id)) = self.topic_modal else {
+			return;
+		};
+		if generation != state.generation || state.selected != Some(channel_id) {
+			self.topic_modal = None;
+			return;
+		}
+		let Some(channel) = state.channel(channel_id).filter(|c| state.can_view(c.id)) else {
+			self.topic_modal = None;
+			return;
+		};
+		let Some(topic) = channel
+			.topic
+			.as_deref()
+			.map(str::trim)
+			.filter(|t| !t.is_empty())
+		else {
+			self.topic_modal = None;
+			return;
+		};
+		let title = format!("#{}", channel.name);
+		let response = crate::dialog::Dialog::new(("channel-topic", generation, channel_id), title)
+			.subtitle(i18n::translate("channel-topic-title"))
+			.width(480.0)
+			.show(ctx, |dialog| {
+				let max_height = (dialog.available_height() - 180.0).clamp(120.0, 460.0);
+				dialog.content(|ui| {
+					egui::ScrollArea::vertical()
+						.max_height(max_height)
+						.show(ui, |ui| {
+							let mut surface =
+								crate::select::Surface::new(ui, ("channel-topic-body", channel_id));
+							let source = mentions::MentionSource {
+								state,
+								channel: channel_id,
+							};
+							let formatted = self.topic_formatted.get(channel_id, topic);
+							let mut revealed = u32::MAX;
+							formatted.show_references(
+								ui,
+								&mut self.timeline.opening,
+								&[],
+								Some(&source),
+								&mut self.profile,
+								(
+									&state.channels,
+									&mut self.timeline.channel_reference,
+									&state.guilds,
+									mentions::known_roles(state, channel_id),
+								),
+								(&mut self.avatars, state.demo, &mut revealed),
+								&mut surface,
+								design::MessageCardSurface::Conversation,
+							);
+							surface.cover(ui.min_rect());
+							surface.finish(ui);
+						});
+				});
+			});
+		if response.close {
+			self.topic_modal = None;
+		}
 	}
 
 	/// Keybind entry point: the Inbox on its last non-Bookmarks tab.

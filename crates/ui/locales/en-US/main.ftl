@@ -7448,3 +7448,70 @@ settings-storage-clear-cache-confirm-action = Clear local cache
 proxy-auth-remove-confirm-title = Remove saved proxy login?
 proxy-auth-remove-confirm-message = Saved proxy credentials will be removed from your credential store immediately.
 proxy-auth-remove-confirm-action = Remove saved proxy login
+
+channel-topic-view-full = Click to view full topic
+channel-topic-title = Channel topic
+
+composer-slowmode-enabled = Slowmode is enabled ({ $duration })
+composer-slowmode-bypassed = Slowmode is enabled ({ $duration } · bypassed)
+composer-slowmode-cooldown = Slowmode active — wait { $remaining } before sending
+
+attachments-edit-button = Edit attachment (rename & alt text)
+attachments-edit-title = Modify attachment
+attachments-edit-filename = Filename
+attachments-edit-description = Description (Alt text)
+attachments-edit-description-placeholder = Describe this attachment for screen readers…
+attachments-edit-spoiler = Mark as spoiler
+attachments-edit-save = Save
+attachments-edit-cancel = Cancel
+attachments-edit-invalid-filename = Enter a valid filename without path separators.
+attachments-alt-badge = ALT
+attachments-alt-title = Image description
+attachments-spoiler-reveal = SPOILER
+attachments-spoiler-reveal-tooltip = Click to reveal spoiler
+attachments-preview-expand = Expand
+attachments-preview-collapse = Collapse
+attachments-preview-show = Preview
+attachments-preview-loading = Loading preview…
+attachments-preview-copy = Copy
+attachments-preview-copied = Copied
+attachments-preview-rendered = Rendered
+attachments-preview-source = Source
+attachments-preview-truncated = Preview truncated to 64 KiB
+attachments-preview-unavailable = Preview unavailable
+
+timeline-forwarded-jump = Jump
+timeline-interaction-thinking = { $author } is thinking…
+
+reactions-add-inline = Add Reaction
+reactions-tab-normal = Normal ({ $count })
+reactions-tab-super = Super ({ $count })
+reactions-super-toggle = Toggle Super Reaction
+reactions-remove-emoji = Remove Emoji Reactions
+reactions-remove-all = Remove All Reactions
+reactions-remove-user = Remove user reaction
+reactions-super-summary = { $burst } Super · { $normal } Normal
+
+pending-show-resend = Resend
+
+timeline-inline-edit-escape-prefix = escape to
+timeline-inline-edit-cancel = cancel
+timeline-inline-edit-enter-mid = • enter to
+timeline-inline-edit-save = save
+timeline-inline-edit-saving = Saving…
+
+polls-duration-2-weeks = 2 Weeks
+polls-voters-load-more = Load more
+polls-winner-badge = Winner
+
+text-menu-format = Format
+format-bold = Bold
+format-italic = Italic
+format-underline = Underline
+format-strikethrough = Strikethrough
+format-quote = Quote
+format-code = Inline Code
+format-spoiler = Spoiler
+format-link = Masked Link
+
+guild-nav-linked-roles-unavailable = Linked Roles are not yet supported in this client.

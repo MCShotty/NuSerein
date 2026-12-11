@@ -1508,6 +1508,8 @@ mod tests {
 		client_core::Envelope {
 			generation: 1,
 			event: client_core::Event::ChannelCreated(model::Channel {
+				topic: None,
+				rate_limit_per_user: 0,
 				id: model::Id(id),
 				guild: Some(model::Id(1)),
 				parent_id: None,

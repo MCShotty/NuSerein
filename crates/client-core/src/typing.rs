@@ -10,11 +10,15 @@ pub struct Signal {
 	pub member: Option<Box<model::MemberIdentity>>,
 }
 
+/// Documented minimum spacing between outgoing `POST /channels/{id}/typing` indicators.
+pub const OUTGOING_TYPING_INTERVAL: Duration = Duration::from_secs(8);
+
 /// Selected-conversation state only; fixed storage with no per-signal allocation.
 #[derive(Default)]
 pub struct Typing {
 	channel: Option<Id>,
 	users: [Option<(Id, Instant)>; 8],
+	outgoing: Option<(Id, Instant)>,
 }
 impl Typing {
 	pub(crate) fn clear(&mut self) {
@@ -29,6 +33,40 @@ impl Typing {
 	}
 }
 impl State {
+	/// Emits a throttled `[documented]` `POST /channels/{id}/typing` command (<= 1 per 8s)
+	/// while the user actively types non-empty, non-slash text in a writable live channel.
+	pub fn maybe_send_typing(
+		&mut self,
+		channel: Id,
+		text: &str,
+		now: Instant,
+	) -> Option<crate::Command> {
+		if self.demo
+			|| channel.0 == 0
+			|| self.auth != AuthState::Authenticated
+			|| !self.gateway_connected
+			|| self.freshness != Freshness::Fresh
+			|| self.selected != Some(channel)
+			|| !self.can_send(channel)
+		{
+			return None;
+		}
+		if text.trim().is_empty() || text.starts_with('/') {
+			self.typing.outgoing = None;
+			return None;
+		}
+		if self.typing.outgoing.is_some_and(|(last_channel, at)| {
+			last_channel == channel && now.saturating_duration_since(at) < OUTGOING_TYPING_INTERVAL
+		}) {
+			return None;
+		}
+		self.typing.outgoing = Some((channel, now));
+		Some(crate::Command::SendTyping(channel))
+	}
+	/// Resets the outgoing typing throttle (called on send, clear, or channel switch).
+	pub fn reset_outgoing_typing(&mut self) {
+		self.typing.outgoing = None;
+	}
 	pub fn typing_scope(&self) -> Option<Id> {
 		let channel = self.selected?;
 		(self.auth == AuthState::Authenticated
@@ -160,6 +198,8 @@ mod tests {
 			channels: [10, 11]
 				.into_iter()
 				.map(|id| Channel {
+					topic: None,
+					rate_limit_per_user: 0,
 					id: Id(id),
 					guild: None,
 					parent_id: None,
@@ -187,6 +227,7 @@ mod tests {
 	}
 	fn message(user: u64, channel: u64) -> Message {
 		Message {
+			forward_origin: None,
 			reply_preview: None,
 			poll: None,
 			sticker_items: Vec::new(),

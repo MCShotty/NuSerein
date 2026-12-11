@@ -1989,6 +1989,7 @@ impl SearchUi {
 			.entry(hit.id)
 			.or_insert_with(|| model::Message {
 				reply_preview: None,
+				forward_origin: None,
 				poll: None,
 				sticker_items: Vec::new(),
 				flags: 0,
@@ -3091,6 +3092,8 @@ mod tests {
 				gateway_connected: true,
 				selected: Some(Id(1)),
 				channels: vec![model::Channel {
+					topic: None,
+					rate_limit_per_user: 0,
 					id: Id(1),
 					guild: None,
 					parent_id: None,
@@ -3474,6 +3477,8 @@ mod tests {
 				..State::default()
 			};
 			state.channels.push(model::Channel {
+				topic: None,
+				rate_limit_per_user: 0,
 				id: Id(1),
 				guild: None,
 				parent_id: None,
@@ -3545,6 +3550,8 @@ mod tests {
 	#[test]
 	fn search_results_resolve_payload_mentions_and_queue_unknown_channels() {
 		let channel = model::Channel {
+			topic: None,
+			rate_limit_per_user: 0,
 			id: Id(1),
 			guild: Some(Id(10)),
 			parent_id: None,

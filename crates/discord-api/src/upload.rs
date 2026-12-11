@@ -18,12 +18,16 @@ const MAX_RESPONSE: usize = 64 * 1024;
 const CANCELLED: &str = "Upload cancelled; no message was sent";
 const CHANGED: &str = "Selected file changed or disappeared; select it again";
 
+/// Maximum character length of attachment alt-text (`description`) accepted by Discord.
+pub const MAX_DESCRIPTION_CHARS: usize = 1024;
+
 // Deliberately neither Debug nor Serialize: local paths must not enter logs or session caches.
 #[derive(Clone)]
 pub struct Source {
 	path: PathBuf,
 	bytes: Option<std::sync::Arc<[u8]>>,
 	filename: String,
+	description: Option<String>,
 	spoiler: Option<bool>,
 	size: u64,
 	modified: SystemTime,
@@ -58,6 +62,7 @@ impl Source {
 		Ok(Self {
 			bytes: None,
 			filename: filename.into(),
+			description: None,
 			spoiler: None,
 			path,
 			size: metadata.len(),
@@ -74,6 +79,7 @@ impl Source {
 		Ok(Self {
 			path: PathBuf::new(),
 			filename: "pasted-image.png".into(),
+			description: None,
 			spoiler: None,
 			size: bytes.len() as u64,
 			modified: SystemTime::UNIX_EPOCH,
@@ -88,6 +94,7 @@ impl Source {
 		Ok(Self {
 			path: PathBuf::new(),
 			filename: "message.txt".into(),
+			description: None,
 			spoiler: None,
 			size: text.len() as u64,
 			modified: SystemTime::UNIX_EPOCH,
@@ -111,6 +118,7 @@ impl Source {
 		Ok(Self {
 			path: PathBuf::new(),
 			filename,
+			description: None,
 			spoiler: None,
 			size: bytes.len() as u64,
 			modified: SystemTime::UNIX_EPOCH,
@@ -119,6 +127,41 @@ impl Source {
 	}
 	pub fn filename(&self) -> &str {
 		&self.filename
+	}
+	pub fn set_filename(&mut self, name: &str) -> Result<(), &'static str> {
+		let trimmed = name.trim();
+		if trimmed.is_empty()
+			|| matches!(trimmed, "." | "..")
+			|| trimmed.len() > 256
+			|| trimmed
+				.chars()
+				.any(|c| c.is_control() || matches!(c, '/' | '\\' | ':'))
+		{
+			return Err("Unsupported filename");
+		}
+		self.filename = trimmed.to_owned();
+		Ok(())
+	}
+	pub fn description(&self) -> Option<&str> {
+		self.description.as_deref()
+	}
+	pub fn set_description(&mut self, description: Option<String>) {
+		self.description = description.and_then(|text| {
+			let trimmed = text.trim();
+			if trimmed.is_empty() {
+				return None;
+			}
+			let mut bounded: String = trimmed
+				.chars()
+				.filter(|c| !c.is_control() || *c == '\n')
+				.take(MAX_DESCRIPTION_CHARS)
+				.collect();
+			if bounded.trim().is_empty() {
+				return None;
+			}
+			bounded.shrink_to_fit();
+			Some(bounded)
+		});
 	}
 	pub fn spoiler(&self) -> bool {
 		self.spoiler
@@ -542,7 +585,7 @@ impl DiscordApi {
 			.put(url)
 			.header(
 				reqwest::header::CONTENT_TYPE,
-				content_type(source.filename()),
+				content_type(source.outgoing_filename()),
 			)
 			.header(reqwest::header::CONTENT_LENGTH, total)
 			.body(reqwest::Body::wrap_stream(stream))
@@ -592,6 +635,9 @@ impl DiscordApi {
 		let mut attachment = serde_json::json!({"id": id.to_string(), "filename": source.outgoing_filename(), "uploaded_filename": target.upload_filename});
 		if source.spoiler == Some(true) {
 			attachment["is_spoiler"] = true.into();
+		}
+		if let Some(description) = source.description() {
+			attachment["description"] = description.into();
 		}
 		Ok(attachment)
 	}

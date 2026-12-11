@@ -179,6 +179,8 @@ mod tests {
 	fn live() -> crate::State {
 		crate::State {
 			channels: vec![model::Channel {
+				topic: None,
+				rate_limit_per_user: 0,
 				id: model::Id(1),
 				guild: None,
 				parent_id: None,

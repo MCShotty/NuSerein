@@ -768,6 +768,33 @@ impl MessagingUi {
 			self.open_voice_status_editor(state, channel);
 		}
 		self.show_voice_status_dialog(&ctx, state, &mut commands);
+		self.show_topic_modal(&ctx, state);
+		self.show_attachment_edit_dialog(&ctx, state);
+		if let Some((guild, kind)) = markdown::take_guild_nav(&ctx) {
+			match kind {
+				model::GuildNavKind::Customize => {
+					self.browse_channels.open_tab(
+						state,
+						guild,
+						crate::browse_channels::Tab::Customize,
+					);
+				}
+				model::GuildNavKind::Browse => {
+					self.browse_channels.open(state, guild);
+				}
+				model::GuildNavKind::Guide | model::GuildNavKind::Home => {
+					if let Some(command) = state.open_server_guide(guild) {
+						commands.push(command);
+					}
+				}
+				model::GuildNavKind::LinkedRoles => {
+					self.toasts.push(
+						design::Level::Info,
+						language.text("guild-nav-linked-roles-unavailable"),
+					);
+				}
+			}
+		}
 		self.server_menu
 			.show(&ctx, state, self.guild, &mut commands, &mut self.avatars);
 		if let Some(guild) = self.server_menu.guide_requested.take()
@@ -1300,6 +1327,23 @@ impl MessagingUi {
 						if state.message_request(channel) {
 							self.message_request_bar(ui, state, channel);
 						}
+						self.inline_edit_active =
+							self.editing.as_ref().is_some_and(|(ch, msg, _)| {
+								*ch == channel && state.timeline.get(*msg).is_some()
+							});
+						if self.inline_edit_active
+							&& let Some(widget) = self.edit_widget_id
+							&& (self.menu_paste.is_some_and(|(_, _, w)| w == widget)
+								|| ctx.memory(|m| m.has_focus(widget)))
+						{
+							self.clipboard_paste(
+								&ctx,
+								state,
+								channel,
+								widget,
+								!egui::Popup::is_any_open(&ctx) && !self.ime_active,
+							);
+						}
 						self.composer(ui, state, channel, &ctx, &mut commands);
 					});
 				if let Some((shape, top)) = message_fill {
@@ -1364,6 +1408,10 @@ impl MessagingUi {
 						self.timeline.extension_actions = self.extensions.message_actions();
 						self.timeline.quick_reactions =
 							Some(self.reaction_picker.quick_reactions());
+						self.timeline.inline_edit_enabled = true;
+						self.timeline.inline_edit_sent = self.edit_sent.is_some();
+						self.timeline.inline_edit_keybinds = self.keybinds.clone();
+						self.timeline.inline_edit_widget = None;
 						self.timeline.show_with_scroll(
 							ui,
 							state,
@@ -1373,6 +1421,35 @@ impl MessagingUi {
 							self.pending_upload.as_ref(),
 							&mut self.scroll,
 						);
+						if let Some(widget) = self.timeline.inline_edit_widget.take() {
+							self.edit_widget_id = Some(widget);
+						}
+						if let Some(widget) = self.timeline.inline_edit_menu_paste.take() {
+							self.menu_paste = Some((state.generation, channel, widget));
+						}
+						if std::mem::take(&mut self.timeline.inline_edit_changed) {
+							if let Some((_, _, modified)) = &mut self.edit_modified {
+								*modified = true;
+							}
+							self.edit_sent = None;
+						}
+						if std::mem::take(&mut self.timeline.inline_edit_cancel) {
+							self.editing = None;
+							self.edit_sent = None;
+							self.inline_edit_active = false;
+							self.focus_switched_composer = true;
+							ctx.request_repaint();
+						}
+						if let Some((edit_channel, message)) =
+							self.timeline.inline_edit_submit.take()
+							&& let Some((ch, msg, content)) = self
+								.editing
+								.clone()
+								.filter(|(ch, msg, _)| *ch == edit_channel && *msg == message)
+						{
+							self.submit_message_edit(state, ch, msg, &content, &mut commands);
+						}
+						self.reconcile_confirmed_edit(state);
 						if let Some((id, action)) = self.timeline.poll_action.take()
 							&& let Some(command) = state.prepare_poll(Some(id), action)
 						{
@@ -1436,9 +1513,10 @@ impl MessagingUi {
 							&mut self.avatars,
 							&mut commands,
 						);
-						if let Some((message, emoji, open)) = self.timeline.reaction_users.take()
+						if let Some((message, emoji, burst, open)) =
+							self.timeline.reaction_users.take()
 							&& let Some(command) =
-								state.request_reaction_users(message, emoji, open)
+								state.request_reaction_users_typed(message, emoji, burst, open)
 						{
 							commands.push(command);
 						}
@@ -1460,6 +1538,12 @@ impl MessagingUi {
 						}
 						if let Some(id) = self.timeline.remove_preserved.take() {
 							state.discard_preserved_deleted(id);
+						}
+						if let Some(nonce) = self.timeline.resend_pending.take()
+							&& let Some(command) = state.resend_pending(&nonce)
+						{
+							self.timeline.follow_latest(state);
+							commands.push(command);
 						}
 						if let Some(nonce) = self.timeline.restore_pending.take() {
 							if state
@@ -1513,6 +1597,8 @@ impl MessagingUi {
 							self.edit_undo_cleared = false;
 							self.composer_edit = None;
 							self.edit_sent = None;
+							self.timeline.inline_edit_focus = true;
+							ctx.request_repaint();
 						}
 						if std::mem::take(&mut self.timeline.reply_started) {
 							self.focus_switched_composer = true;
@@ -1826,6 +1912,7 @@ impl MessagingUi {
 			.file_request
 			.take()
 			.or_else(|| self.slash_commands.file_request.take());
+		self.interaction_file_remove = self.interaction_components.file_remove_request.take();
 		if let Some(id) = self.timeline.dismiss_ephemeral.take() {
 			state.dismiss_ephemeral(id);
 			self.timeline.components.forget_message(id);
@@ -1854,6 +1941,21 @@ impl MessagingUi {
 			} else {
 				state.refresh_reactions(message);
 			}
+		}
+		if let Some((message, emoji)) = self.timeline.reaction_burst.take()
+			&& let Some(command) = state.prepare_burst_reaction(message, emoji)
+		{
+			commands.push(command);
+		}
+		if let Some((message, emoji)) = self.timeline.reaction_remove_emoji.take()
+			&& let Some(command) = state.prepare_remove_emoji_reactions(message, emoji)
+		{
+			commands.push(command);
+		}
+		if let Some(message) = self.timeline.reaction_remove_all.take()
+			&& let Some(command) = state.prepare_remove_all_reactions(message)
+		{
+			commands.push(command);
 		}
 		for command in &commands {
 			if let Command::Reactions(client_core::reactions::Command::Set {

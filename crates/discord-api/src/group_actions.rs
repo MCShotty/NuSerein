@@ -234,6 +234,8 @@ impl DiscordApi {
 			kind: Patch::Absent,
 			message_count: Patch::Absent,
 			tags: Patch::Absent,
+			topic: Patch::Absent,
+			rate_limit_per_user: Patch::Absent,
 		}))
 	}
 }

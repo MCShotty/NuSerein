@@ -610,6 +610,8 @@ mod tests {
 
 	fn channel(id: u64, parent: Option<Id>, kind: u8) -> Channel {
 		Channel {
+			topic: None,
+			rate_limit_per_user: 0,
 			id: Id(id),
 			guild: Some(Id(1)),
 			parent_id: parent,
@@ -715,6 +717,8 @@ mod tests {
 						..model::EmbedMedia::default()
 					}),
 					reactions: vec![model::Reaction {
+						count_details: Default::default(),
+						burst_colors: Vec::new(),
 						emoji: model::ReactionEmoji {
 							id: None,
 							name: Some("x".into()),
@@ -940,6 +944,7 @@ mod tests {
 			let posts: Vec<_> = state.forum_posts(Id(20)).iter().map(|c| c.id).collect();
 			assert_eq!(posts, vec![Id(22), Id(21)]);
 			let message = model::Message {
+				forward_origin: None,
 				reply_preview: None,
 				poll: None,
 				sticker_items: Vec::new(),

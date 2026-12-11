@@ -386,6 +386,7 @@ impl Connection {
                 let mut soundboard:[Option<AbortTask>;6]=[None,None,None,None,None,None];
                 let mut poll_voters:Option<AbortTask>=None;
                 let mut reaction_read:Option<AbortTask>=None;
+                let mut typing_send:Option<AbortTask>=None;
                 let mut ringing:Option<AbortTask>=None;
                 let mut recipient_ringing:Option<(client_core::voice::Command,AbortTask)>=None;
                 let mut upload:Option<AbortTask>=None;
@@ -473,14 +474,14 @@ impl Connection {
                         }
                         changed=voice_availability.changed()=> {
 								if changed.is_err() {break;}
-								if !*voice_availability.borrow_and_update() {drop(pending_preferences.take());drop(ringing.take());drop(recipient_ringing.take());drop(profile.take());drop(stream_preview.take());drop(search.take());inbox.cancel_read();if let Some(cancel)=&upload_cancel {let _=cancel.send(true);}}
+								if !*voice_availability.borrow_and_update() {drop(pending_preferences.take());drop(ringing.take());drop(recipient_ringing.take());drop(profile.take());drop(stream_preview.take());drop(search.take());drop(typing_send.take());inbox.cancel_read();if let Some(cancel)=&upload_cancel {let _=cancel.send(true);}}
                         }
                         changed=lifecycle_changed.changed()=> {
                             if changed.is_err() {break;}
                             let latest=*lifecycle_changed.borrow_and_update();
                             let channels=dm_channels.lock().map_err(|_|Failure::Protocol)?;
                             let calls=recipient_call.lock().map_err(|_|Failure::Protocol)?;
-                            if apply_voice_lifecycle(&mut current_lifecycle,latest,&mut voice_request,&calls,&channels) {drop(ringing.take());drop(recipient_ringing.take());drop(profile.take());drop(stream_preview.take());drop(search.take());inbox.cancel_read();if let Some(cancel)=&upload_cancel {let _=cancel.send(true);}}
+                            if apply_voice_lifecycle(&mut current_lifecycle,latest,&mut voice_request,&calls,&channels) {drop(ringing.take());drop(recipient_ringing.take());drop(profile.take());drop(stream_preview.take());drop(search.take());drop(typing_send.take());inbox.cancel_read();if let Some(cancel)=&upload_cancel {let _=cancel.send(true);}}
                         }
                         request=upload_receive.recv()=>{
                             let Some(request)=request else {break;};
@@ -788,6 +789,14 @@ impl Connection {
                                     let error=emit(event).err().or(failure);
                                     if let Some(error)=error {api.stop();let _=finished.send(Some(error));}
                                     wake.request_repaint();
+                                })));
+                                continue;
+                            }
+                            if let Command::SendTyping(channel)=command {
+                                drop(typing_send.take());
+                                let api=api.clone();
+                                typing_send=Some(AbortTask(tokio::spawn(async move {
+                                    let _=api.send_typing(channel).await;
                                 })));
                                 continue;
                             }

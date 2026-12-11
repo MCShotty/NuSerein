@@ -28,6 +28,7 @@ pub use video::{
 	social_video_page,
 };
 mod attachments;
+pub use attachments::MAX_TEXT_PREVIEW_BYTES;
 pub mod external_upload;
 pub mod voice_messages;
 pub use attachments::DownloadUi;
@@ -294,6 +295,7 @@ pub struct MessagingUi {
 	preload: preload::Preload,
 	pub image_share_requested: Option<(u64, Id, Vec<model::ImageShare>, String)>,
 	pub interaction_file_request: Option<String>,
+	pub interaction_file_remove: Option<(String, usize)>,
 	interaction_components: components::Components,
 	pub verification: VerificationUi,
 	mfa: mfa::MfaUi,
@@ -467,6 +469,11 @@ pub struct MessagingUi {
 	pub remove_attachment_index: Option<usize>,
 	/// Downscaled pixels per selected file (`None` for non-images), produced off the render thread.
 	pub attachment_previews: Vec<Option<std::sync::Arc<egui::ColorImage>>>,
+	/// Per-attachment alt-text descriptions mirrored from desktop upload staging.
+	pub attachment_descriptions: Vec<Option<String>>,
+	/// Pre-upload edit request (`generation, channel, key, filename, description, spoiler`).
+	pub attachment_edit_request: Option<(u64, Id, u64, String, Option<String>, bool)>,
+	editing_attachment: Option<composer::AttachmentEditDraft>,
 	/// GPU copies of `attachment_previews`, keyed by the pixel buffer they were uploaded from.
 	attachment_textures: Vec<Option<(usize, egui::TextureHandle)>>,
 	staged_image: Option<composer::StagedImage>,
@@ -622,7 +629,12 @@ pub struct MessagingUi {
 	pub updates_save_failed: bool,
 	/// Header pin button rect while the pins popout is open.
 	pins_anchor: Option<egui::Rect>,
+	/// Open channel topic modal: `(account generation, channel id)`.
+	topic_modal: Option<(u64, Id)>,
+	topic_formatted: markdown::FormatCache,
 	editing: Option<(Id, Id, String)>,
+	/// True when the active edit is rendered inline inside its timeline row rather than in the composer.
+	inline_edit_active: bool,
 	composer_edit: Option<(Id, Id)>,
 	edit_sent: Option<SubmittedEdit>,
 	deleting: Option<(Id, Id)>,
@@ -1019,6 +1031,9 @@ impl MessagingUi {
 			filename.starts_with("SPOILER_"),
 		));
 		self.attachment_files.push((filename.to_owned(), bytes));
+		self.attachment_descriptions
+			.resize(self.attachment_files.len() - 1, None);
+		self.attachment_descriptions.push(None);
 		self.attachment_previews
 			.resize(self.attachment_files.len() - 1, None);
 		self.attachment_previews
@@ -1097,6 +1112,8 @@ impl MessagingUi {
 			self.attachment = None;
 			self.attachment_files.clear();
 			self.attachment_spoilers.clear();
+			self.attachment_descriptions.clear();
+			self.editing_attachment = None;
 			self.attachment_previews.clear();
 			self.attachment_textures.clear();
 			self.upload_busy = true;
@@ -2749,6 +2766,8 @@ mod composer_tests {
 		let mut state = State {
 			selected: Some(Id(10)),
 			channels: vec![model::Channel {
+				topic: None,
+				rate_limit_per_user: 0,
 				id: Id(10),
 				guild: None,
 				parent_id: None,
@@ -2773,6 +2792,7 @@ mod composer_tests {
 			.timeline
 			.insert(
 				model::Message {
+					forward_origin: None,
 					reply_preview: None,
 					poll: None,
 					sticker_items: vec![],
@@ -5257,9 +5277,14 @@ mod composer_tests {
 			}
 			if reopen {
 				let labels = frame(&mut view, &mut state, vec![]);
+				let expected_row = if modified {
+					"Only my unsent text"
+				} else {
+					"Original"
+				};
 				let message = labels
 					.iter()
-					.find(|(text, _)| text.trim_end() == "Original")
+					.find(|(text, _)| text.trim_end() == expected_row)
 					.expect("Loaded message remains visible")
 					.1
 					.center();
@@ -5354,6 +5379,8 @@ mod composer_tests {
 				.unwrap();
 			state.selected = Some(Id(11));
 			state.channels.push(model::Channel {
+				topic: None,
+				rate_limit_per_user: 0,
 				id: Id(11),
 				guild: None,
 				kind: 1,
@@ -5427,6 +5454,8 @@ mod composer_tests {
 			demo: true,
 			selected: Some(Id(1)),
 			channels: vec![model::Channel {
+				topic: None,
+				rate_limit_per_user: 0,
 				last_message: None,
 				id: Id(1),
 				guild: Some(Id(2)),
@@ -6233,6 +6262,8 @@ mod composer_tests {
 				demo: true,
 				selected: Some(Id(1)),
 				channels: vec![model::Channel {
+					topic: None,
+					rate_limit_per_user: 0,
 					last_message: None,
 					id: Id(1),
 					guild,
@@ -6458,6 +6489,8 @@ mod composer_tests {
 		let mut state = State {
 			selected: Some(Id(1)),
 			channels: vec![model::Channel {
+				topic: None,
+				rate_limit_per_user: 0,
 				last_message: None,
 				id: Id(1),
 				guild: None,
@@ -6520,6 +6553,287 @@ mod composer_tests {
 			"clearing at the slot limit must free capacity"
 		);
 		assert_eq!(messaging.draft_changes, [Id(1), Id(1)]);
+	}
+
+	#[test]
+	fn channel_topic_header_opens_markdown_modal_and_resets_on_channel_switch() {
+		let ctx = egui::Context::default();
+		let mut state = test_support::demo_state();
+		let channel_id = state.selected.unwrap();
+		state
+			.channels
+			.iter_mut()
+			.find(|c| c.id == channel_id)
+			.unwrap()
+			.topic = Some("Welcome **friends**\nSecond topic line".into());
+		let mut view = MessagingUi::default();
+		let render = |view: &mut MessagingUi, state: &mut State, events: Vec<egui::Event>| {
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(1000.0, 700.0),
+					)),
+					events,
+					..Default::default()
+				},
+				|ui| {
+					let _ = view.show(ui, state);
+				},
+			);
+			let mut labels = Vec::new();
+			for shape in &output.shapes {
+				crate::test_ui::visual_text(&shape.shape, &mut labels);
+			}
+			output.drop_without_applying_deltas();
+			labels
+		};
+		for _ in 0..2 {
+			render(&mut view, &mut state, vec![]);
+		}
+		let labels = render(&mut view, &mut state, vec![]);
+		let topic_pos = labels
+			.iter()
+			.find(|(t, _)| t.contains("Welcome **friends**"))
+			.expect("truncated header topic preview")
+			.1
+			.center();
+		for pressed in [true, false] {
+			render(
+				&mut view,
+				&mut state,
+				vec![
+					egui::Event::PointerMoved(topic_pos),
+					egui::Event::PointerButton {
+						pos: topic_pos,
+						button: egui::PointerButton::Primary,
+						pressed,
+						modifiers: egui::Modifiers::NONE,
+					},
+				],
+			);
+		}
+		assert_eq!(view.topic_modal, Some((state.generation, channel_id)));
+		let modal_labels = render(&mut view, &mut state, vec![]);
+		assert!(
+			modal_labels
+				.iter()
+				.any(|(t, _)| t.contains("Second topic line")),
+			"expanded topic modal must render full multiline topic: {modal_labels:?}"
+		);
+		// Switching channels closes the topic modal.
+		state.selected = Some(Id(999_999));
+		render(&mut view, &mut state, vec![]);
+		assert!(view.topic_modal.is_none());
+	}
+
+	#[test]
+	fn slowmode_banner_guards_send_during_cooldown_and_respects_bypass() {
+		use model::permissions as p;
+		let ctx = egui::Context::default();
+		let mut state = edit_state();
+		let guild = Id(50);
+		let channel = Id(10);
+		state.guilds.push(model::Guild {
+			id: guild,
+			name: "Guild".into(),
+			icon: None,
+			emojis: None,
+			stickers: None,
+			default_message_notifications: None,
+		});
+		let ch = state.channels.iter_mut().find(|c| c.id == channel).unwrap();
+		ch.guild = Some(guild);
+		ch.rate_limit_per_user = 15;
+		let set_perms = |state: &mut State, bits: u128| {
+			state
+				.permissions
+				.replace(p::Snapshot {
+					guilds: vec![p::Guild {
+						id: guild,
+						owner: Some(Id(999)),
+						roles: Some(vec![p::Role {
+							icon: None,
+							unicode_emoji: None,
+							id: guild,
+							name: String::new(),
+							color: 0,
+							secondary_color: None,
+							tertiary_color: None,
+							position: 0,
+							hoist: false,
+							bits,
+						}]),
+						member: Some(p::Member {
+							roles: vec![],
+							timeout_until: None,
+						}),
+					}],
+					channels: vec![p::Channel {
+						id: channel,
+						guild,
+						overwrites: Some(vec![]),
+					}],
+				})
+				.unwrap();
+		};
+		set_perms(
+			&mut state,
+			p::VIEW_CHANNEL | p::READ_MESSAGE_HISTORY | p::SEND_MESSAGES,
+		);
+		state.drafts.insert(channel, "Slowmode message".into());
+		let mut view = MessagingUi::default();
+		let run_composer = |view: &mut MessagingUi, state: &mut State, events: Vec<egui::Event>| {
+			let mut commands = Vec::new();
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(800.0, 400.0),
+					)),
+					events,
+					..Default::default()
+				},
+				|ui| {
+					view.composer(ui, state, channel, &ctx, &mut commands);
+				},
+			);
+			let mut texts = Vec::new();
+			for shape in &output.shapes {
+				crate::test_ui::visual_text(&shape.shape, &mut texts);
+			}
+			output.drop_without_applying_deltas();
+			(commands, texts)
+		};
+
+		// Before cooldown: shows slowmode enabled banner (not bypassed).
+		let (_, texts) = run_composer(&mut view, &mut state, vec![]);
+		assert!(
+			texts
+				.iter()
+				.any(|(t, _)| t.contains("Slowmode is enabled") && !t.contains("bypassed")),
+			"expected non-bypassed slowmode banner: {texts:?}"
+		);
+
+		// Start cooldown: shows countdown and blocks sending.
+		state.record_slowmode_send_at(channel, std::time::Instant::now());
+		let (_, texts) = run_composer(&mut view, &mut state, vec![]);
+		assert!(
+			texts.iter().any(|(t, _)| t.contains("Slowmode active")),
+			"expected slowmode cooldown countdown banner: {texts:?}"
+		);
+		let composer_id = ctx
+			.memory(|m| m.focused())
+			.unwrap_or_else(|| egui::Id::unique("message-input"));
+		ctx.memory_mut(|m| m.request_focus(composer_id));
+		let (commands, _) = run_composer(&mut view, &mut state, vec![edit_key(egui::Key::Enter)]);
+		assert!(
+			!commands.iter().any(|c| matches!(c, Command::Send { .. })),
+			"slowmode cooldown must guard against sending"
+		);
+
+		// Granting BYPASS_SLOWMODE immediately lifts the cooldown banner.
+		set_perms(
+			&mut state,
+			p::VIEW_CHANNEL | p::READ_MESSAGE_HISTORY | p::SEND_MESSAGES | p::BYPASS_SLOWMODE,
+		);
+		let (_, texts) = run_composer(&mut view, &mut state, vec![]);
+		assert!(
+			texts.iter().any(|(t, _)| t.contains("bypassed")),
+			"expected bypassed slowmode banner with BYPASS_SLOWMODE: {texts:?}"
+		);
+	}
+
+	#[test]
+	fn attachment_edit_dialog_updates_filename_alt_text_and_spoiler() {
+		let ctx = egui::Context::default();
+		let mut state = edit_state();
+		let channel = Id(10);
+		let mut view = MessagingUi::default();
+		view.preview_attachment("photo.png", 1024, None);
+		let render = |view: &mut MessagingUi, state: &mut State, events: Vec<egui::Event>| {
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(900.0, 700.0),
+					)),
+					events,
+					..Default::default()
+				},
+				|ui| {
+					let mut commands = Vec::new();
+					view.composer(ui, state, channel, &ctx, &mut commands);
+					view.show_attachment_edit_dialog(&ctx, state);
+				},
+			);
+			let mut labels = Vec::new();
+			for shape in &output.shapes {
+				crate::test_ui::visual_text(&shape.shape, &mut labels);
+			}
+			output.drop_without_applying_deltas();
+			labels
+		};
+		for _ in 0..2 {
+			render(&mut view, &mut state, vec![]);
+		}
+		// Open edit modal programmatically as PendingAction::Edit does, then click Save.
+		view.editing_attachment = Some(composer::AttachmentEditDraft {
+			generation: state.generation,
+			channel,
+			key: view.attachment_spoilers[0].0,
+			filename: "renamed.png".into(),
+			description: "Sunset over harbor".into(),
+			spoiler: true,
+			error: None,
+		});
+		let labels = render(&mut view, &mut state, vec![]);
+		assert!(
+			labels.iter().any(|(t, _)| t == "Modify attachment"),
+			"expected attachment edit modal: {labels:?}"
+		);
+		assert!(
+			labels.iter().any(|(t, _)| t == "Cancel"),
+			"expected localized Cancel button: {labels:?}"
+		);
+		let save_pos = labels
+			.iter()
+			.find(|(t, _)| t == "Save")
+			.expect("Save button in attachment edit modal")
+			.1
+			.center();
+		for pressed in [true, false] {
+			render(
+				&mut view,
+				&mut state,
+				vec![
+					egui::Event::PointerMoved(save_pos),
+					egui::Event::PointerButton {
+						pos: save_pos,
+						button: egui::PointerButton::Primary,
+						pressed,
+						modifiers: egui::Modifiers::NONE,
+					},
+				],
+			);
+		}
+		assert_eq!(view.attachment_files[0].0, "renamed.png");
+		assert_eq!(
+			view.attachment_descriptions[0].as_deref(),
+			Some("Sunset over harbor")
+		);
+		assert!(view.attachment_spoilers[0].1);
+		assert_eq!(
+			view.attachment_edit_request,
+			Some((
+				state.generation,
+				channel,
+				0,
+				"renamed.png".into(),
+				Some("Sunset over harbor".into()),
+				true
+			))
+		);
 	}
 }
 

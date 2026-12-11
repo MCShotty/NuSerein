@@ -409,6 +409,8 @@ mod tests {
 
 	fn channel(id: u64, kind: u8, parent_id: Option<Id>) -> Channel {
 		Channel {
+			topic: None,
+			rate_limit_per_user: 0,
 			id: Id(id),
 			guild: Some(Id(100)),
 			parent_id,

@@ -1140,6 +1140,13 @@ impl Uploads {
 			.map(|file| (file.key, file.source.spoiler()))
 			.collect()
 	}
+	/// Current optional alt-text descriptions, projected in the same order as `files()`.
+	pub fn attachment_descriptions(&self) -> Vec<Option<String>> {
+		self.selected
+			.iter()
+			.map(|file| file.source.description().map(str::to_owned))
+			.collect()
+	}
 	pub fn set_spoiler(&mut self, generation: u64, channel: Id, key: u64, spoiler: bool) {
 		if self.scope == Some((generation, channel))
 			&& self.accepting()
@@ -1147,6 +1154,27 @@ impl Uploads {
 		{
 			file.source.set_spoiler(spoiler);
 		}
+	}
+	/// Updates staged attachment filename, alt-text description (<= 1024 chars), and spoiler flag.
+	pub fn edit_attachment(
+		&mut self,
+		generation: u64,
+		channel: Id,
+		key: u64,
+		filename: &str,
+		description: Option<String>,
+		spoiler: bool,
+	) -> Result<(), &'static str> {
+		if self.scope != Some((generation, channel)) || !self.accepting() {
+			return Err("Attachment editing is unavailable right now");
+		}
+		let Some(file) = self.selected.iter_mut().find(|file| file.key == key) else {
+			return Err("Selected attachment is no longer staged");
+		};
+		file.source.set_filename(filename)?;
+		file.source.set_description(description);
+		file.source.set_spoiler(spoiler);
+		Ok(())
 	}
 	pub fn files(&self) -> Vec<(String, u64)> {
 		self.selected

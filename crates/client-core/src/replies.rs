@@ -795,6 +795,7 @@ mod tests {
 
 	fn message(id: u64) -> Message {
 		Message {
+			forward_origin: None,
 			reply_preview: None,
 			poll: None,
 			sticker_items: Vec::new(),
@@ -849,6 +850,8 @@ mod tests {
 			freshness: Freshness::Fresh,
 			channels: (1..=3)
 				.map(|id| Channel {
+					topic: None,
+					rate_limit_per_user: 0,
 					id: Id(id),
 					guild: None,
 					parent_id: None,
@@ -2177,6 +2180,8 @@ mod tests {
 				message,
 				request,
 				result: Ok(vec![model::Reaction {
+					count_details: Default::default(),
+					burst_colors: Vec::new(),
 					emoji,
 					count: 1,
 					me: true,

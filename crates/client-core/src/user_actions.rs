@@ -3109,6 +3109,8 @@ mod tests {
 			gateway_connected: true,
 			selected: Some(Id(10)),
 			channels: vec![model::Channel {
+				topic: None,
+				rate_limit_per_user: 0,
 				id: Id(10),
 				guild: None,
 				kind: 1,
@@ -3365,6 +3367,7 @@ mod tests {
 		});
 		assert!(state.first_direct_message_loading(Id(88_001)));
 		let oldest = model::Message {
+			forward_origin: None,
 			id: Id(555),
 			channel: Id(88_001),
 			author: sender,

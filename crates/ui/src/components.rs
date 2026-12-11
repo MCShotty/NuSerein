@@ -31,6 +31,7 @@ pub(crate) struct Components {
 	modal: Option<ModalDraft>,
 	formatted: markdown::FormatCache,
 	pub(crate) file_request: Option<String>,
+	pub(crate) file_remove_request: Option<(String, usize)>,
 	files: Vec<(String, Vec<(usize, String)>)>,
 	// True while rendering a section accessory, so media draws as a compact thumbnail.
 	accessory: bool,
@@ -92,6 +93,7 @@ impl Components {
 			self.formatted = Default::default();
 			self.files.clear();
 			self.file_request = None;
+			self.file_remove_request = None;
 		}
 		let mut action = None;
 		let identity = egui::Id::unique((
@@ -173,27 +175,32 @@ impl Components {
 			}
 			match c.kind {
 				1 | 9 | 17 => {
+					let container_accent =
+						(c.kind == 17)
+							.then_some(c.accent_color)
+							.flatten()
+							.map(|rgb| {
+								egui::Color32::from_rgb(
+									(rgb >> 16) as u8,
+									(rgb >> 8) as u8,
+									rgb as u8,
+								)
+							});
 					let frame = if c.kind == 17 {
 						egui::Frame::new()
 							.fill(design::opaque_card_fill(ui, colors.raised))
-							.stroke(egui::Stroke::new(
-								1.0,
-								c.accent_color
-									.map(|rgb| {
-										egui::Color32::from_rgb(
-											(rgb >> 16) as u8,
-											(rgb >> 8) as u8,
-											rgb as u8,
-										)
-									})
-									.unwrap_or(colors.border),
-							))
+							.stroke(egui::Stroke::new(1.0, colors.border))
 							.corner_radius(8)
-							.inner_margin(12)
+							.inner_margin(egui::Margin {
+								left: if container_accent.is_some() { 16 } else { 12 },
+								right: 12,
+								top: 12,
+								bottom: 12,
+							})
 					} else {
 						egui::Frame::new()
 					};
-					frame.show(ui, |ui| {
+					let frame_response = frame.show(ui, |ui| {
 						if c.kind != 1 {
 							// Discord separates stacked container/section children by 8px.
 							ui.spacing_mut().item_spacing.y = 8.0;
@@ -315,6 +322,23 @@ impl Components {
 							);
 						}
 					});
+					if let Some(accent) = container_accent {
+						let r = frame_response.response.rect;
+						let rail = egui::Rect::from_min_max(
+							r.min,
+							egui::pos2((r.left() + 4.0).min(r.right()), r.bottom()),
+						);
+						ui.painter().rect_filled(
+							rail,
+							egui::CornerRadius {
+								nw: 8,
+								sw: 8,
+								ne: 0,
+								se: 0,
+							},
+							accent,
+						);
+					}
 				}
 				2 => {
 					if c.style == Some(6) {
@@ -486,8 +510,19 @@ impl Components {
 					}
 				}
 				12 => {
-					for (index, item) in c.items.iter().enumerate() {
-						let key = id.with(("gallery", index));
+					if c.items.len() >= 2 {
+						show_media_gallery(
+							ui,
+							id,
+							&c.items,
+							avatars,
+							state.demo,
+							message,
+							media_ui,
+							&mut self.revealed,
+						);
+					} else if let Some(item) = c.items.first() {
+						let key = id.with(("gallery", 0_usize));
 						let revealed = self.revealed.contains(&key.value());
 						if item.spoiler && !revealed {
 							if ui
@@ -520,19 +555,32 @@ impl Components {
 				}
 				13 => {
 					if let Some(file) = &c.file {
-						show_media(
-							ui,
-							file,
-							c.description.as_deref(),
-							avatars,
-							state.demo,
-							opening,
-							message,
-							media_ui,
-							&mut self.revealed,
-							false,
-							card_surface,
-						);
+						if matching_attachment(file, message).is_some() {
+							show_media(
+								ui,
+								file,
+								c.description.as_deref(),
+								avatars,
+								state.demo,
+								opening,
+								message,
+								media_ui,
+								&mut self.revealed,
+								false,
+								card_surface,
+							);
+						} else {
+							show_standalone_file(
+								ui,
+								file,
+								c.name.as_deref(),
+								c.size,
+								c.description.as_deref(),
+								message,
+								opening,
+								card_surface,
+							);
+						}
 					}
 				}
 				14 => {
@@ -595,6 +643,7 @@ impl Components {
 			}
 			self.files.clear();
 			self.file_request = None;
+			self.file_remove_request = None;
 			return;
 		};
 		if self
@@ -605,6 +654,7 @@ impl Components {
 			let mut components = modal.components.clone();
 			initialize(&mut components);
 			self.files.clear();
+			self.file_remove_request = None;
 			self.text_revealed.clear();
 			self.search = Default::default();
 			self.remote_search = false;
@@ -643,6 +693,7 @@ impl Components {
 										component,
 										state,
 										&mut self.file_request,
+										&mut self.file_remove_request,
 										&self.files,
 										&mut self.search.text,
 										&mut self.remote_search,
@@ -1008,6 +1059,7 @@ fn field(
 	c: &mut Component,
 	state: &State,
 	file_request: &mut Option<String>,
+	file_remove_request: &mut Option<(String, usize)>,
 	files: &[(String, Vec<(usize, String)>)],
 	query: &mut String,
 	remote_search: &mut bool,
@@ -1021,7 +1073,10 @@ fn field(
 ) -> bool {
 	let mut valid = true;
 	ui.push_id((c.id, c.custom_id.clone()), |ui| {
-		if let Some(label) = &c.label {
+		// Checkbox (kind 23) renders its own label directly beside the check box.
+		if c.kind != 23
+			&& let Some(label) = &c.label
+		{
 			ui.strong(label);
 		}
 		if let Some(description) = &c.description {
@@ -1036,6 +1091,7 @@ fn field(
 							child,
 							state,
 							file_request,
+							file_remove_request,
 							files,
 							query,
 							remote_search,
@@ -1055,6 +1111,7 @@ fn field(
 						child,
 						state,
 						file_request,
+						file_remove_request,
 						files,
 						query,
 						remote_search,
@@ -1206,8 +1263,23 @@ fn field(
 						.iter()
 						.map(|(index, _)| index.to_string())
 						.collect();
-					for (_, name) in selected {
-						ui.label(name);
+					for (local_index, (_, name)) in selected.iter().enumerate() {
+						ui.push_id(local_index, |ui| {
+							ui.horizontal(|ui| {
+								ui.label(name);
+								if let Some(custom_id) = &c.custom_id
+									&& crate::icons::button(
+										ui,
+										crate::icons::Icon::Close,
+										20.0,
+										"Remove file",
+									)
+									.clicked()
+								{
+									*file_remove_request = Some((custom_id.clone(), local_index));
+								}
+							});
+						});
 					}
 				}
 				valid = (!c.required && c.values.is_empty())
@@ -1232,6 +1304,223 @@ const THUMBNAIL_SIZE: f32 = 80.0;
 /// Discord lays component trees out in the message content column, not across the viewport.
 const COMPONENTS_MAX_WIDTH: f32 = 520.0;
 
+fn matching_attachment<'a>(
+	media: &model::ComponentMedia,
+	message: &'a Message,
+) -> Option<&'a model::Attachment> {
+	let url = resolve_media(&media.url, message);
+	message.attachments.iter().find(|attachment| {
+		media.url.strip_prefix("attachment://") == Some(attachment.filename.as_str())
+			|| url.is_some_and(|url| {
+				attachment.media.url.as_deref() == Some(url)
+					|| attachment.media.proxy_url.as_deref() == Some(url)
+			})
+	})
+}
+
+fn component_embed_media(media: &model::ComponentMedia, message: &Message) -> model::EmbedMedia {
+	if let Some(attachment) = matching_attachment(media, message) {
+		return attachment.media.clone();
+	}
+	model::EmbedMedia {
+		url: resolve_media(&media.url, message).map(str::to_owned),
+		proxy_url: media.proxy_url.clone(),
+		width: media.width.unwrap_or(320),
+		height: media.height.unwrap_or(180),
+		..Default::default()
+	}
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_media_gallery(
+	ui: &mut egui::Ui,
+	id: egui::Id,
+	items: &[model::ComponentMediaItem],
+	avatars: &mut Avatars,
+	demo: bool,
+	message: &Message,
+	media_ui: &mut MediaUi<'_>,
+	revealed: &mut std::collections::BTreeSet<u64>,
+) {
+	let colors = design::palette(ui);
+	let width = ui
+		.available_width()
+		.clamp(1.0, crate::avatars::media::MEDIA_MAX_WIDTH);
+	let height = crate::embeds::gallery_rect(items.len(), items.len() - 1, width).bottom();
+	let (area, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+	for (index, item) in items.iter().enumerate() {
+		let rect =
+			crate::embeds::gallery_rect(items.len(), index, width).translate(area.min.to_vec2());
+		let key = id.with(("gallery", index));
+		let is_spoiler =
+			item.spoiler || matching_attachment(&item.media, message).is_some_and(|a| a.spoiler);
+		let is_revealed = !is_spoiler || revealed.contains(&key.value());
+		ui.scope_builder(
+			egui::UiBuilder::new()
+				.id_salt(("component-gallery-tile", index))
+				.max_rect(rect),
+			|ui| {
+				if !is_revealed {
+					let response = ui
+						.interact(rect, key.with("spoiler"), egui::Sense::click())
+						.on_hover_cursor(egui::CursorIcon::PointingHand);
+					ui.painter()
+						.rect_filled(rect, 6, egui::Color32::from_black_alpha(190));
+					let pill = egui::Rect::from_center_size(rect.center(), egui::vec2(76.0, 26.0));
+					ui.painter().rect_filled(
+						pill,
+						13,
+						if response.hovered() {
+							egui::Color32::from_black_alpha(235)
+						} else {
+							egui::Color32::from_black_alpha(180)
+						},
+					);
+					ui.painter().text(
+						pill.center(),
+						egui::Align2::CENTER_CENTER,
+						"SPOILER",
+						egui::FontId::new(11.0, design::semibold_family(ui.ctx())),
+						egui::Color32::WHITE,
+					);
+					if response.clicked() {
+						if revealed.len() >= 256 {
+							revealed.clear();
+						}
+						revealed.insert(key.value());
+					}
+					return;
+				}
+				let embed_media = component_embed_media(&item.media, message);
+				let shown = avatars
+					.show_media(ui, &embed_media, rect.size(), demo, Surface::Banner)
+					.response;
+				let mut click = ui
+					.interact(shown.rect, shown.id.with("media"), egui::Sense::click())
+					.on_hover_cursor(egui::CursorIcon::PointingHand);
+				if let Some(description) = item.description.as_deref().filter(|d| !d.is_empty()) {
+					let badge = egui::Rect::from_min_size(
+						egui::pos2(rect.left() + 6.0, rect.bottom() - 24.0),
+						egui::vec2(34.0, 18.0),
+					);
+					ui.painter()
+						.rect_filled(badge, 4, egui::Color32::from_black_alpha(200));
+					ui.painter().text(
+						badge.center(),
+						egui::Align2::CENTER_CENTER,
+						"ALT",
+						egui::FontId::new(10.0, design::semibold_family(ui.ctx())),
+						egui::Color32::WHITE,
+					);
+					click = click.on_hover_text(description);
+				}
+				if click.clicked() {
+					if let Some(attachment) = matching_attachment(&item.media, message) {
+						*media_ui.viewing = Some((message.id, attachment.id));
+						*media_ui.component_viewing = Some((
+							message.id,
+							egui::Id::unique((&message.components, &message.attachments)).value(),
+						));
+					} else {
+						let mut gallery_items = Vec::new();
+						let mut selected_index = 0;
+						for (entry_idx, entry) in items.iter().enumerate() {
+							let entry_key = id.with(("gallery", entry_idx));
+							let entry_spoiler = entry.spoiler
+								|| matching_attachment(&entry.media, message)
+									.is_some_and(|a| a.spoiler);
+							if !entry_spoiler || revealed.contains(&entry_key.value()) {
+								if entry_idx == index {
+									selected_index = gallery_items.len();
+								}
+								gallery_items.push(component_embed_media(&entry.media, message));
+							}
+						}
+						if !gallery_items.is_empty() {
+							media_ui.download.view_embed_gallery(
+								message.id,
+								gallery_items,
+								selected_index,
+							);
+						}
+					}
+				}
+				if click.has_focus() {
+					ui.painter().rect_stroke(
+						rect,
+						6,
+						egui::Stroke::new(1.5, colors.accent),
+						egui::StrokeKind::Inside,
+					);
+				}
+			},
+		);
+	}
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_standalone_file(
+	ui: &mut egui::Ui,
+	file: &model::ComponentMedia,
+	name: Option<&str>,
+	size: Option<u64>,
+	description: Option<&str>,
+	message: &Message,
+	opening: &mut Option<String>,
+	card_surface: design::MessageCardSurface,
+) {
+	let colors = design::palette(ui);
+	let display_name = name
+		.filter(|n| !n.is_empty())
+		.or_else(|| {
+			file.url
+				.split('?')
+				.next()
+				.and_then(|path| path.rsplit('/').next())
+				.filter(|segment| !segment.is_empty())
+		})
+		.unwrap_or("File");
+	let target = resolve_media(&file.url, message).and_then(markdown::external_url);
+	egui::Frame::new()
+		.fill(card_surface.fill(ui, colors.sidebar))
+		.stroke(egui::Stroke::new(1.0, colors.border))
+		.corner_radius(8)
+		.inner_margin(egui::Margin::symmetric(12, 10))
+		.show(ui, |ui| {
+			ui.horizontal(|ui| {
+				crate::icons::inline(ui, crate::icons::Icon::File, 24.0, colors.muted);
+				ui.vertical(|ui| {
+					ui.spacing_mut().item_spacing.y = 2.0;
+					ui.label(design::semibold(ui, display_name, 14.0).color(colors.text_strong));
+					if let Some(bytes) = size {
+						ui.label(
+							egui::RichText::new(crate::attachments::format_size(bytes))
+								.size(12.0)
+								.color(colors.muted),
+						);
+					}
+					if let Some(desc) = description.filter(|d| !d.is_empty()) {
+						ui.small(desc);
+					}
+				});
+				if let Some(url) = target {
+					ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+						if crate::icons::button(
+							ui,
+							crate::icons::Icon::External,
+							28.0,
+							&crate::i18n::translate("components-show-media-open-media"),
+						)
+						.clicked()
+						{
+							*opening = Some(url);
+						}
+					});
+				}
+			});
+		});
+}
+
 #[allow(clippy::too_many_arguments)]
 fn show_media(
 	ui: &mut egui::Ui,
@@ -1246,14 +1535,7 @@ fn show_media(
 	thumbnail: bool,
 	card_surface: design::MessageCardSurface,
 ) {
-	let url = resolve_media(&media.url, message);
-	if let Some(attachment) = message.attachments.iter().find(|attachment| {
-		media.url.strip_prefix("attachment://") == Some(attachment.filename.as_str())
-			|| url.is_some_and(|url| {
-				attachment.media.url.as_deref() == Some(url)
-					|| attachment.media.proxy_url.as_deref() == Some(url)
-			})
-	}) {
+	if let Some(attachment) = matching_attachment(media, message) {
 		let reveal_id = egui::Id::unique((
 			"component-file-spoiler",
 			message.id,
@@ -1332,17 +1614,28 @@ fn show_media(
 		}
 		return;
 	}
-	avatars.show_media(
-		ui,
-		&image,
-		egui::vec2(
-			ui.available_width()
-				.min(crate::avatars::media::MEDIA_MAX_WIDTH),
-			crate::avatars::media::MEDIA_MAX_HEIGHT,
-		),
-		demo,
-		Surface::Inline,
-	);
+	let shown = avatars
+		.show_media(
+			ui,
+			&image,
+			egui::vec2(
+				ui.available_width()
+					.min(crate::avatars::media::MEDIA_MAX_WIDTH),
+				crate::avatars::media::MEDIA_MAX_HEIGHT,
+			),
+			demo,
+			Surface::Inline,
+		)
+		.response;
+	if ui
+		.interact(shown.rect, shown.id.with("lightbox"), egui::Sense::click())
+		.on_hover_cursor(egui::CursorIcon::PointingHand)
+		.clicked()
+	{
+		media_ui
+			.download
+			.view_embed_gallery(message.id, vec![image], 0);
+	}
 	if let Some(description) = description {
 		ui.small(description);
 	}

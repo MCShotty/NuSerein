@@ -257,10 +257,13 @@ pub fn message(id: u64, channel: Id) -> Message {
 		content = format!("Hey <@2> — see <#21>. {content}");
 	}
 	Message {
+		forward_origin: None,
 		reply_preview: None,
 		poll: None,
 		reactions: Some(if id == 500 {
 			vec![Reaction {
+				count_details: Default::default(),
+				burst_colors: Vec::new(),
 				emoji: ReactionEmoji {
 					id: None,
 					name: Some("👍".into()),
@@ -523,6 +526,8 @@ pub fn demo_state() -> State {
 			}],
 			channels: vec![
 				Channel {
+					topic: None,
+					rate_limit_per_user: 0,
 					last_message: None,
 					id: Id(20),
 					guild: Some(Id(10)),
@@ -537,6 +542,8 @@ pub fn demo_state() -> State {
 					message_count: None,
 				},
 				Channel {
+					topic: None,
+					rate_limit_per_user: 0,
 					last_message: None,
 					id: Id(21),
 					guild: Some(Id(10)),
@@ -551,6 +558,8 @@ pub fn demo_state() -> State {
 					message_count: None,
 				},
 				Channel {
+					topic: None,
+					rate_limit_per_user: 0,
 					last_message: None,
 					id: Id(22),
 					guild: None,
@@ -565,6 +574,8 @@ pub fn demo_state() -> State {
 					message_count: None,
 				},
 				Channel {
+					topic: None,
+					rate_limit_per_user: 0,
 					last_message: None,
 					id: Id(23),
 					guild: Some(Id(10)),
@@ -579,6 +590,8 @@ pub fn demo_state() -> State {
 					message_count: None,
 				},
 				Channel {
+					topic: None,
+					rate_limit_per_user: 0,
 					id: Id(40),
 					guild: None,
 					parent_id: None,
@@ -604,6 +617,8 @@ pub fn demo_state() -> State {
 					message_count: None,
 				},
 				Channel {
+					topic: None,
+					rate_limit_per_user: 0,
 					id: Id(43),
 					guild: None,
 					parent_id: None,
@@ -629,6 +644,8 @@ pub fn demo_state() -> State {
 					message_count: None,
 				},
 				Channel {
+					topic: None,
+					rate_limit_per_user: 0,
 					id: Id(29),
 					guild: None,
 					parent_id: None,
@@ -657,6 +674,8 @@ pub fn demo_state() -> State {
 					message_count: None,
 				},
 				Channel {
+					topic: None,
+					rate_limit_per_user: 0,
 					last_message: None,
 					id: Id(24),
 					guild: Some(Id(10)),
@@ -671,6 +690,8 @@ pub fn demo_state() -> State {
 					message_count: None,
 				},
 				Channel {
+					topic: None,
+					rate_limit_per_user: 0,
 					last_message: None,
 					id: Id(25),
 					guild: Some(Id(10)),
@@ -685,6 +706,8 @@ pub fn demo_state() -> State {
 					message_count: None,
 				},
 				Channel {
+					topic: None,
+					rate_limit_per_user: 0,
 					id: Id(26),
 					guild: Some(Id(10)),
 					parent_id: Some(Id(24)),
@@ -699,6 +722,8 @@ pub fn demo_state() -> State {
 					message_count: None,
 				},
 				Channel {
+					topic: None,
+					rate_limit_per_user: 0,
 					id: Id(27),
 					guild: Some(Id(10)),
 					parent_id: Some(Id(26)),
@@ -716,6 +741,8 @@ pub fn demo_state() -> State {
 					message_count: Some(10),
 				},
 				Channel {
+					topic: None,
+					rate_limit_per_user: 0,
 					id: Id(41),
 					guild: Some(Id(10)),
 					parent_id: Some(Id(26)),
@@ -733,6 +760,8 @@ pub fn demo_state() -> State {
 					message_count: Some(0),
 				},
 				Channel {
+					topic: None,
+					rate_limit_per_user: 0,
 					id: Id(42),
 					guild: Some(Id(10)),
 					parent_id: Some(Id(26)),
@@ -750,6 +779,8 @@ pub fn demo_state() -> State {
 					message_count: Some(6),
 				},
 				Channel {
+					topic: None,
+					rate_limit_per_user: 0,
 					id: Id(28),
 					guild: Some(Id(10)),
 					parent_id: Some(Id(20)),
@@ -784,6 +815,8 @@ pub fn demo_state() -> State {
 					..Default::default()
 				}),
 				reactions: vec![model::Reaction {
+					count_details: Default::default(),
+					burst_colors: Vec::new(),
 					emoji: model::ReactionEmoji {
 						id: None,
 						name: Some(if post == 42 { "🔥" } else { "❤️" }.into()),
@@ -944,6 +977,8 @@ pub fn voice_demo_state() -> State {
 		.unwrap()
 		.name = "Room 3,5".into();
 	state.channels.push(Channel {
+		topic: None,
+		rate_limit_per_user: 0,
 		id: Id(26),
 		guild: Some(Id(10)),
 		parent_id: Some(Id(24)),
@@ -1358,6 +1393,8 @@ pub fn seed_access_marks(state: &mut State) {
 	const STAFF: Id = Id(11);
 	const ACCESS: Id = Id(60);
 	let channel = |id, kind, parent, position, name: &str| Channel {
+		topic: None,
+		rate_limit_per_user: 0,
 		last_message: None,
 		id: Id(id),
 		guild: Some(GUILD),

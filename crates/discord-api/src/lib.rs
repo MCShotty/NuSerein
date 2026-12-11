@@ -614,7 +614,23 @@ impl AuthProvider for DiscordApi {
 		self.current_user().await
 	}
 }
-fn reaction_path(
+impl DiscordApi {
+	/// Documented: `POST /channels/{channel}/typing` (fire-and-forget typing indicator).
+	pub async fn send_typing(&self, channel: Id) -> Result<(), Failure> {
+		if channel.0 == 0 {
+			return Err(Failure::Protocol);
+		}
+		self.request_limited(
+			Method::POST,
+			&format!("/channels/{channel}/typing"),
+			None,
+			4096,
+		)
+		.await
+		.map(|_| ())
+	}
+}
+fn reaction_emoji_path(
 	channel: model::Id,
 	message: model::Id,
 	emoji: &model::ReactionEmoji,
@@ -629,18 +645,45 @@ fn reaction_path(
 	// Encode the complete emoji as one path component, including custom-name separators.
 	let encoded: String = value.bytes().map(|byte| format!("%{byte:02X}")).collect();
 	Some(format!(
-		"/channels/{channel}/messages/{message}/reactions/{encoded}/@me"
+		"/channels/{channel}/messages/{message}/reactions/{encoded}"
 	))
+}
+fn reaction_path(
+	channel: model::Id,
+	message: model::Id,
+	emoji: &model::ReactionEmoji,
+	burst: bool,
+) -> Option<String> {
+	let mut path = reaction_emoji_path(channel, message, emoji)?;
+	path.push_str(if burst { "/@me?type=1" } else { "/@me" });
+	Some(path)
+}
+fn reaction_user_path(
+	channel: model::Id,
+	message: model::Id,
+	emoji: &model::ReactionEmoji,
+	user: model::Id,
+) -> Option<String> {
+	if user.0 == 0 {
+		return None;
+	}
+	let mut path = reaction_emoji_path(channel, message, emoji)?;
+	path.push_str(&format!("/{user}"));
+	Some(path)
 }
 fn reaction_users_path(
 	channel: model::Id,
 	message: model::Id,
 	emoji: &model::ReactionEmoji,
+	burst: bool,
 	after: Option<model::Id>,
 ) -> Option<String> {
-	let mut path = reaction_path(channel, message, emoji)?;
-	path.truncate(path.len() - "/@me".len());
-	path.push_str("?limit=100");
+	let mut path = reaction_emoji_path(channel, message, emoji)?;
+	path.push_str(if burst {
+		"?limit=100&type=1"
+	} else {
+		"?limit=100&type=0"
+	});
 	if let Some(after) = after {
 		path.push_str(&format!("&after={after}"));
 	}
@@ -1995,6 +2038,7 @@ mod tests {
 			] {
 				assert!(matches!(
 					api.execute(Command::Reactions(R::Set {
+						burst: false,
 						channel: Id(1),
 						message: Id(2),
 						emoji,
@@ -2033,7 +2077,8 @@ mod tests {
 					&ReactionEmoji {
 						id: None,
 						name: None
-					}
+					},
+					false,
 				)
 				.is_none()
 			);
@@ -2047,10 +2092,25 @@ mod tests {
 						id: Some(model::Id(3)),
 						name: Some("a/b".into()),
 					},
+					false,
 					Some(model::Id(4)),
 				)
 				.as_deref(),
-				Some("/channels/1/messages/2/reactions/%61%2F%62%3A%33?limit=100&after=4")
+				Some("/channels/1/messages/2/reactions/%61%2F%62%3A%33?limit=100&type=0&after=4")
+			);
+			assert_eq!(
+				reaction_users_path(
+					model::Id(1),
+					model::Id(2),
+					&model::ReactionEmoji {
+						id: Some(model::Id(3)),
+						name: Some("a/b".into()),
+					},
+					true,
+					None,
+				)
+				.as_deref(),
+				Some("/channels/1/messages/2/reactions/%61%2F%62%3A%33?limit=100&type=1")
 			);
 		}
 	}

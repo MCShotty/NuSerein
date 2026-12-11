@@ -604,6 +604,8 @@ mod tests {
 					default_message_notifications: None,
 				}],
 				channels: vec![model::Channel {
+					topic: None,
+					rate_limit_per_user: 0,
 					id: Id(101),
 					guild: Some(Id(10)),
 					parent_id: None,

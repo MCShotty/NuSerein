@@ -174,6 +174,7 @@ pub enum PendingAction {
 	None,
 	Remove,
 	ToggleSpoiler,
+	Edit,
 	OpenPreview(egui::Id),
 }
 
@@ -203,6 +204,344 @@ pub(crate) fn spoiler_cover(ui: &egui::Ui, rect: Rect) {
 	);
 }
 
+/// Session-only bounded cache of independently revealed media spoilers (attachments and embeds).
+pub const MAX_MEDIA_SPOILERS: usize = 512;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct MediaSpoilerKey {
+	message: Id,
+	/// `0` = attachment (keyed by attachment ID), `1` = embed (keyed by embed index).
+	kind: u8,
+	item: u64,
+}
+
+#[derive(Default)]
+pub struct MediaSpoilers {
+	entries: std::collections::VecDeque<(MediaSpoilerKey, u64)>,
+	active_all: Option<(Id, u64)>,
+	pub(crate) revealed_this_frame: bool,
+}
+
+impl MediaSpoilers {
+	pub(crate) fn is_revealed(&self, message: Id, kind: u8, item: u64, fingerprint: u64) -> bool {
+		if self.active_all == Some((message, fingerprint)) {
+			return true;
+		}
+		let key = MediaSpoilerKey {
+			message,
+			kind,
+			item,
+		};
+		self.entries
+			.iter()
+			.any(|&(entry, fp)| entry == key && fp == fingerprint)
+	}
+
+	pub(crate) fn set_active_all(&mut self, scope: Option<(Id, u64)>) {
+		self.active_all = scope;
+	}
+
+	pub(crate) fn reveal(&mut self, message: Id, kind: u8, item: u64, fingerprint: u64) {
+		let key = MediaSpoilerKey {
+			message,
+			kind,
+			item,
+		};
+		if let Some(pos) = self.entries.iter().position(|&(entry, _)| entry == key) {
+			self.entries.remove(pos);
+		} else if self.entries.len() >= MAX_MEDIA_SPOILERS {
+			self.entries.pop_front();
+		}
+		self.entries.push_back((key, fingerprint));
+		self.revealed_this_frame = true;
+	}
+
+	pub(crate) fn retain_fingerprints(&mut self, mut keep: impl FnMut(Id, u64) -> bool) {
+		self.entries.retain(|&(entry, fp)| keep(entry.message, fp));
+	}
+
+	pub(crate) fn clear(&mut self) {
+		self.entries.clear();
+		self.active_all = None;
+		self.revealed_this_frame = false;
+	}
+
+	pub(crate) fn take_revealed(&mut self) -> bool {
+		std::mem::take(&mut self.revealed_this_frame)
+	}
+}
+
+pub(crate) fn message_media_fingerprint(message: &Message) -> u64 {
+	use std::hash::{DefaultHasher, Hash, Hasher};
+	let mut hasher = DefaultHasher::new();
+	message.content.hash(&mut hasher);
+	message.embeds.hash(&mut hasher);
+	message.attachments.hash(&mut hasher);
+	hasher.finish()
+}
+
+pub(crate) fn attachment_is_spoiler(attachment: &Attachment) -> bool {
+	attachment.spoiler
+		|| attachment.filename.starts_with("SPOILER_")
+		|| attachment
+			.description
+			.as_deref()
+			.is_some_and(|d| d.contains("||") && crate::markdown::Formatted::parse(d).spoilers)
+}
+
+/// Interactive darkened spoiler veil with a centered `SPOILER` pill button.
+pub(crate) fn spoiler_media_tile(
+	ui: &mut egui::Ui,
+	size: egui::Vec2,
+	id: egui::Id,
+) -> egui::Response {
+	let colors = design::palette(ui);
+	let size = egui::vec2(size.x.max(96.0), size.y.max(44.0));
+	let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+	let response = ui
+		.interact(rect, id, Sense::click())
+		.on_hover_cursor(egui::CursorIcon::PointingHand);
+	let tooltip = crate::i18n::translate("attachments-spoiler-reveal-tooltip");
+	response
+		.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &tooltip));
+	ui.painter()
+		.rect_filled(rect, 8, Color32::from_black_alpha(196));
+	ui.painter()
+		.rect_stroke(rect, 8, Stroke::new(1.0, colors.border), StrokeKind::Inside);
+	let label = crate::i18n::translate("attachments-spoiler-reveal");
+	let font = egui::FontId::new(11.5, design::semibold_family(ui.ctx()));
+	let galley = ui.painter().layout_no_wrap(label, font, Color32::WHITE);
+	let pill_size = egui::vec2((galley.size().x + 22.0).max(74.0), 26.0);
+	let pill = Rect::from_center_size(rect.center(), pill_size);
+	ui.painter().rect_filled(
+		pill,
+		13,
+		if response.hovered() || response.has_focus() {
+			Color32::from_black_alpha(240)
+		} else {
+			Color32::from_black_alpha(185)
+		},
+	);
+	ui.painter()
+		.galley(pill.center() - galley.size() * 0.5, galley, Color32::WHITE);
+	if response.has_focus() {
+		ui.painter()
+			.rect_stroke(rect, 8, Stroke::new(1.5, colors.accent), StrokeKind::Inside);
+	}
+	response.on_hover_text(tooltip)
+}
+
+/// Bounded inline preview limits for text, code and `.md` file attachments.
+pub const MAX_TEXT_PREVIEW_BYTES: usize = 64 * 1024;
+pub const MAX_TEXT_PREVIEW_ENTRIES: usize = 16;
+pub const MAX_TEXT_PREVIEW_CACHE_BYTES: usize = 1024 * 1024;
+
+pub(crate) enum TextPreviewState {
+	Loading,
+	Ready {
+		text: String,
+		truncated: bool,
+		language: Option<crate::highlight::Language>,
+		tokens: Vec<crate::highlight::Segment>,
+		markdown: Option<Box<crate::markdown::Formatted>>,
+	},
+	Failed(&'static str),
+}
+
+pub(crate) struct TextPreviewEntry {
+	pub id: Id,
+	pub state: TextPreviewState,
+	pub expanded: bool,
+	pub render_markdown: bool,
+	bytes: usize,
+}
+
+#[derive(Default)]
+pub struct TextPreviewCache {
+	entries: std::collections::VecDeque<TextPreviewEntry>,
+	total_bytes: usize,
+}
+
+impl TextPreviewCache {
+	fn entry_bytes(
+		text: &str,
+		tokens: &[crate::highlight::Segment],
+		markdown: Option<&crate::markdown::Formatted>,
+	) -> usize {
+		std::mem::size_of::<TextPreviewEntry>()
+			+ text.len()
+			+ std::mem::size_of_val(tokens)
+			+ markdown.map_or(0, |md| {
+				std::mem::size_of::<crate::markdown::Formatted>() + md.bytes()
+			})
+	}
+
+	fn remove_existing(&mut self, id: Id) -> Option<TextPreviewEntry> {
+		let pos = self.entries.iter().position(|e| e.id == id)?;
+		let entry = self.entries.remove(pos)?;
+		self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
+		Some(entry)
+	}
+
+	fn evict_for(&mut self, incoming: usize) {
+		while self.entries.len() >= MAX_TEXT_PREVIEW_ENTRIES
+			|| (self.total_bytes.saturating_add(incoming) > MAX_TEXT_PREVIEW_CACHE_BYTES
+				&& !self.entries.is_empty())
+		{
+			if let Some(evicted) = self.entries.pop_front() {
+				self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes);
+			}
+		}
+	}
+
+	pub fn begin_loading(&mut self, id: Id, filename: String) {
+		let prev = self.remove_existing(id);
+		let render_markdown = prev
+			.as_ref()
+			.map_or_else(|| is_markdown_filename(&filename), |p| p.render_markdown);
+		let bytes = std::mem::size_of::<TextPreviewEntry>();
+		self.evict_for(bytes);
+		self.total_bytes = self.total_bytes.saturating_add(bytes);
+		self.entries.push_back(TextPreviewEntry {
+			id,
+			state: TextPreviewState::Loading,
+			expanded: true,
+			render_markdown,
+			bytes,
+		});
+	}
+
+	pub fn set_ready(&mut self, id: Id, filename: String, mut text: String, truncated: bool) {
+		let prev = self.remove_existing(id);
+		let expanded = prev.as_ref().is_none_or(|p| p.expanded);
+		let render_markdown = prev
+			.as_ref()
+			.map_or_else(|| is_markdown_filename(&filename), |p| p.render_markdown);
+		if text.len() > MAX_TEXT_PREVIEW_BYTES {
+			let mut end = MAX_TEXT_PREVIEW_BYTES;
+			while end > 0 && !text.is_char_boundary(end) {
+				end -= 1;
+			}
+			text.truncate(end);
+		}
+		text.shrink_to_fit();
+		let language = crate::highlight::Language::from_filename(&filename);
+		let tokens = language
+			.map(|lang| crate::highlight::tokenize(lang, &text))
+			.unwrap_or_default();
+		let markdown = is_markdown_filename(&filename)
+			.then(|| Box::new(crate::markdown::Formatted::parse(&text)));
+		let bytes = Self::entry_bytes(&text, &tokens, markdown.as_deref());
+		self.evict_for(bytes);
+		self.total_bytes = self.total_bytes.saturating_add(bytes);
+		self.entries.push_back(TextPreviewEntry {
+			id,
+			state: TextPreviewState::Ready {
+				text,
+				truncated,
+				language,
+				tokens,
+				markdown,
+			},
+			expanded,
+			render_markdown,
+			bytes,
+		});
+	}
+
+	pub fn set_failed(&mut self, id: Id, _filename: String, error: &'static str) {
+		let _ = self.remove_existing(id);
+		let bytes = std::mem::size_of::<TextPreviewEntry>();
+		self.evict_for(bytes);
+		self.total_bytes = self.total_bytes.saturating_add(bytes);
+		self.entries.push_back(TextPreviewEntry {
+			id,
+			state: TextPreviewState::Failed(error),
+			expanded: true,
+			render_markdown: false,
+			bytes,
+		});
+	}
+
+	pub(crate) fn get(&self, id: Id) -> Option<&TextPreviewEntry> {
+		self.entries.iter().find(|entry| entry.id == id)
+	}
+
+	pub(crate) fn get_mut(&mut self, id: Id) -> Option<&mut TextPreviewEntry> {
+		self.entries.iter_mut().find(|entry| entry.id == id)
+	}
+
+	pub fn clear(&mut self) {
+		self.entries.clear();
+		self.total_bytes = 0;
+	}
+
+	#[cfg(test)]
+	pub(crate) fn len(&self) -> usize {
+		self.entries.len()
+	}
+
+	#[cfg(test)]
+	pub(crate) fn total_bytes(&self) -> usize {
+		self.total_bytes
+	}
+}
+
+pub fn is_markdown_filename(filename: &str) -> bool {
+	filename.rsplit_once('.').is_some_and(|(_, ext)| {
+		ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown")
+	})
+}
+
+pub fn is_previewable_text(attachment: &Attachment) -> bool {
+	if attachment.is_image() || attachment.is_video() || attachment.is_audio() {
+		return false;
+	}
+	let ext = attachment
+		.filename
+		.rsplit_once('.')
+		.map(|(_, ext)| ext.to_ascii_lowercase())
+		.unwrap_or_default();
+	if matches!(ext.as_str(), "doc" | "docx" | "odt" | "rtf" | "pdf") {
+		return false;
+	}
+	if crate::highlight::Language::from_filename(&attachment.filename).is_some()
+		|| matches!(
+			ext.as_str(),
+			"txt"
+				| "log" | "csv"
+				| "tsv" | "ini"
+				| "cfg" | "conf"
+				| "env" | "gitignore"
+				| "gitattributes"
+				| "editorconfig"
+				| "diff" | "patch"
+				| "md" | "markdown"
+		) {
+		return true;
+	}
+	attachment.content_type.as_deref().is_some_and(|mime| {
+		let base = mime.split(';').next().unwrap_or(mime).trim();
+		base.to_ascii_lowercase().starts_with("text/")
+			|| matches!(
+				base.to_ascii_lowercase().as_str(),
+				"application/json" | "application/xml" | "application/toml" | "application/x-yaml"
+			)
+	})
+}
+
+fn synthetic_text_preview(filename: &str) -> String {
+	if is_markdown_filename(filename) {
+		format!(
+			"# {filename}\n\nSynthetic offline Markdown preview.\n\n- Supports **bold**, *italic*, and `inline code`\n- Bounded to 64 KiB per attachment\n"
+		)
+	} else {
+		format!(
+			"// Synthetic offline preview for {filename}\nfn main() {{\n    println!(\"hello from {filename}\");\n}}\n"
+		)
+	}
+}
+
 /// A local image affordance; callers only draw it for an available, unspoiled thumbnail.
 pub(crate) fn staged_preview_button(
 	ui: &egui::Ui,
@@ -228,6 +567,7 @@ pub(crate) fn staged_preview_button(
 }
 
 /// Card for a file that will be uploaded with the next message.
+#[cfg(test)]
 pub fn pending_card(
 	ui: &mut egui::Ui,
 	filename: &str,
@@ -236,6 +576,24 @@ pub fn pending_card(
 	removable: bool,
 	spoiler: Option<bool>,
 	can_open: bool,
+) -> PendingAction {
+	pending_card_with_meta(
+		ui, filename, bytes, preview, removable, spoiler, can_open, None, false,
+	)
+}
+
+/// Card for a staged upload file with optional alt-text badge and edit affordance.
+#[allow(clippy::too_many_arguments)]
+pub fn pending_card_with_meta(
+	ui: &mut egui::Ui,
+	filename: &str,
+	bytes: u64,
+	preview: Option<&egui::TextureHandle>,
+	removable: bool,
+	spoiler: Option<bool>,
+	can_open: bool,
+	description: Option<&str>,
+	can_edit: bool,
 ) -> PendingAction {
 	let mut open = PendingAction::None;
 	let colors = design::palette(ui);
@@ -272,6 +630,23 @@ pub fn pending_card(
 			);
 		}
 	}
+	if let Some(alt) = description.filter(|d| !d.trim().is_empty()) {
+		let badge = Rect::from_min_size(
+			egui::pos2(preview_rect.left() + 6.0, preview_rect.bottom() - 22.0),
+			egui::vec2(32.0, 16.0),
+		);
+		ui.painter()
+			.rect_filled(badge, 4, Color32::from_black_alpha(205));
+		ui.painter().text(
+			badge.center(),
+			egui::Align2::CENTER_CENTER,
+			crate::i18n::translate("attachments-alt-badge"),
+			egui::FontId::new(10.0, design::semibold_family(ui.ctx())),
+			Color32::WHITE,
+		);
+		ui.interact(badge, ui.scope_id().with("pending-alt"), Sense::hover())
+			.on_hover_text(alt);
+	}
 	let name = Rect::from_min_size(
 		preview_rect.left_bottom() + egui::vec2(0.0, 6.0),
 		egui::vec2(preview_rect.width(), 18.0),
@@ -294,7 +669,8 @@ pub fn pending_card(
 		.truncate()
 		.selectable(false),
 	);
-	let width = if spoiler.is_some() { 68.0 } else { 36.0 };
+	let buttons = 1 + usize::from(spoiler.is_some()) + usize::from(can_edit);
+	let width = buttons as f32 * 32.0 + 4.0;
 	let pill = Rect::from_min_size(
 		egui::pos2(card.right() + 8.0 - width, card.top() - PENDING_OVERHANG),
 		egui::vec2(width, 36.0),
@@ -315,6 +691,8 @@ pub fn pending_card(
 			ui.add_enabled_ui(removable, |ui| {
 				let toggled =
 					spoiler.is_some_and(|spoiler| spoiler_toggle(ui, 32.0, spoiler).clicked());
+				let edited = can_edit
+					&& icons::button(ui, Icon::Pencil, 32.0, "attachments-edit-button").clicked();
 				if icons::button(
 					ui,
 					Icon::Trash,
@@ -324,6 +702,8 @@ pub fn pending_card(
 				.clicked()
 				{
 					PendingAction::Remove
+				} else if edited {
+					PendingAction::Edit
 				} else if toggled {
 					PendingAction::ToggleSpoiler
 				} else {
@@ -336,11 +716,12 @@ pub fn pending_card(
 	.inner
 }
 
-/// Discord-style row for a received file without an inline preview.
+/// Discord-style row for a received file, with bounded inline preview for text/code/`.md`.
 fn file_card(
 	ui: &mut egui::Ui,
 	attachment: &Attachment,
 	download: &mut DownloadUi,
+	opening: &mut Option<String>,
 	demo: bool,
 	surface: &mut crate::select::Surface,
 	card_surface: design::MessageCardSurface,
@@ -348,26 +729,56 @@ fn file_card(
 	let has_source = attachment.media.url.is_some() || attachment.media.proxy_url.is_some();
 	let colors = design::palette(ui);
 	let kind = file_kind(&attachment.filename, attachment.content_type.as_deref());
+	let previewable = is_previewable_text(attachment) && (has_source || demo);
+	let card_width = if previewable
+		&& download
+			.text_previews
+			.get(attachment.id)
+			.is_some_and(|entry| entry.expanded)
+	{
+		ui.available_width().min(560.0)
+	} else {
+		ui.available_width().min(432.0)
+	};
 	egui::Frame::new()
 		.fill(card_surface.fill(ui, colors.raised))
 		.stroke(Stroke::new(1.0, colors.border))
 		.corner_radius(8)
 		.inner_margin(egui::Margin::symmetric(12, 10))
 		.show(ui, |ui| {
-			ui.set_width(ui.available_width().min(432.0));
+			ui.set_width(card_width);
 			// A missing source changes the contents, not the chat/search card surface.
 			// Keep the display name but do not invent a size or offer a transfer.
-			if !has_source {
+			if !has_source && !demo {
 				design::truncated_label(ui, attachment.filename.as_str());
 				ui.label(crate::i18n::translate("attachments-media-unavailable"));
 				return;
 			}
+			let mut toggle_preview = false;
 			ui.horizontal(|ui| {
 				ui.spacing_mut().item_spacing.x = 10.0;
 				icons::inline(ui, kind.icon(), 32.0, kind.tint(&colors));
 				ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
 					ui.spacing_mut().item_spacing.x = 6.0;
-					let download = download_button(ui, attachment, download, demo);
+					let dl = download_button(ui, attachment, download, demo);
+					if previewable {
+						let expanded = download
+							.text_previews
+							.get(attachment.id)
+							.is_some_and(|entry| entry.expanded);
+						let label = crate::i18n::translate(if expanded {
+							"attachments-preview-collapse"
+						} else if download.text_previews.get(attachment.id).is_some() {
+							"attachments-preview-expand"
+						} else {
+							"attachments-preview-show"
+						});
+						let btn = ui.small_button(label);
+						if btn.clicked() {
+							toggle_preview = true;
+						}
+						surface.keep(&btn);
+					}
 					ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
 						ui.vertical(|ui| {
 							ui.spacing_mut().item_spacing.y = 0.0;
@@ -389,9 +800,199 @@ fn file_card(
 							);
 						});
 					});
-					surface.keep(&download);
+					surface.keep(&dl);
 				});
 			});
+			if toggle_preview {
+				if let Some(entry) = download.text_previews.get_mut(attachment.id) {
+					entry.expanded = !entry.expanded;
+				} else if demo {
+					let sample = synthetic_text_preview(&attachment.filename);
+					download.text_previews.set_ready(
+						attachment.id,
+						attachment.filename.clone(),
+						sample,
+						false,
+					);
+				} else {
+					download
+						.text_previews
+						.begin_loading(attachment.id, attachment.filename.clone());
+					download.text_preview_request = Some(attachment.clone());
+				}
+				ui.ctx().request_repaint();
+			}
+			if previewable
+				&& let Some(entry) = download.text_previews.get_mut(attachment.id)
+				&& entry.expanded
+			{
+				ui.add_space(8.0);
+				ui.separator();
+				ui.add_space(4.0);
+				match &entry.state {
+					TextPreviewState::Loading => {
+						ui.horizontal(|ui| {
+							ui.add(design::Busy::new().size(14.0));
+							ui.label(
+								RichText::new(crate::i18n::translate(
+									"attachments-preview-loading",
+								))
+								.size(12.0)
+								.color(colors.muted),
+							);
+						});
+					}
+					TextPreviewState::Failed(err) => {
+						ui.label(RichText::new(*err).size(12.0).color(colors.danger));
+					}
+					TextPreviewState::Ready {
+						text,
+						truncated,
+						language,
+						tokens,
+						markdown,
+					} => {
+						let copy_id = ui.scope_id().with(("text-preview-copied", attachment.id));
+						let now = ui.input(|i| i.time);
+						let copied_recently = ui
+							.data(|d| d.get_temp::<f64>(copy_id))
+							.is_some_and(|at| now - at < 1.5);
+						ui.horizontal(|ui| {
+							if let Some(lang) = language {
+								ui.label(RichText::new(lang.name()).size(11.0).color(colors.muted));
+							}
+							ui.with_layout(
+								egui::Layout::right_to_left(egui::Align::Center),
+								|ui| {
+									let copy_btn = ui.small_button(crate::i18n::translate(
+										if copied_recently {
+											"attachments-preview-copied"
+										} else {
+											"attachments-preview-copy"
+										},
+									));
+									if copy_btn.clicked() {
+										ui.ctx().copy_text(text.clone());
+										ui.data_mut(|d| d.insert_temp(copy_id, now));
+									}
+									surface.keep(&copy_btn);
+									if markdown.is_some() {
+										let mode_btn = ui.small_button(crate::i18n::translate(
+											if entry.render_markdown {
+												"attachments-preview-source"
+											} else {
+												"attachments-preview-rendered"
+											},
+										));
+										if mode_btn.clicked() {
+											entry.render_markdown = !entry.render_markdown;
+										}
+										surface.keep(&mode_btn);
+									}
+								},
+							);
+						});
+						ui.add_space(4.0);
+						egui::Frame::new()
+							.fill(colors.base)
+							.stroke(Stroke::new(1.0, colors.border))
+							.corner_radius(6)
+							.inner_margin(egui::Margin::same(8))
+							.show(ui, |ui| {
+								egui::ScrollArea::both()
+									.id_salt(("attachment-text-preview", attachment.id))
+									.max_height(280.0)
+									.auto_shrink([false, true])
+									.show(ui, |ui| {
+										if entry.render_markdown
+											&& let Some(formatted) = markdown.as_deref()
+										{
+											let mut profile =
+												crate::profiles::ProfileSession::default();
+											let mut empty_avatars = Avatars::default();
+											formatted.show_with_images(
+												ui,
+												opening,
+												&[],
+												None,
+												&mut profile,
+												(&mut empty_avatars, true, &[]),
+												design::MessageCardSurface::Opaque,
+											);
+										} else {
+											let code_colors = design::code_colors(ui);
+											let mono = egui::FontId::monospace(12.5);
+											let mut job = egui::text::LayoutJob::default();
+											if tokens.is_empty() {
+												job.append(
+													text,
+													0.0,
+													egui::TextFormat::simple(mono, colors.text),
+												);
+											} else {
+												let mut cursor = 0usize;
+												for &(start, end, token) in tokens {
+													let start = (start as usize).min(text.len());
+													let end = (end as usize).min(text.len());
+													if start > cursor
+														&& text.is_char_boundary(cursor) && text
+														.is_char_boundary(start)
+													{
+														job.append(
+															&text[cursor..start],
+															0.0,
+															egui::TextFormat::simple(
+																mono.clone(),
+																colors.text,
+															),
+														);
+													}
+													if end > start
+														&& text.is_char_boundary(start) && text
+														.is_char_boundary(end)
+													{
+														job.append(
+															&text[start..end],
+															0.0,
+															egui::TextFormat {
+																font_id: mono.clone(),
+																color: code_colors
+																	.color(token, colors.text),
+																italics: token
+																	== crate::highlight::Token::Comment,
+																..Default::default()
+															},
+														);
+													}
+													cursor = cursor.max(end);
+												}
+												if cursor < text.len()
+													&& text.is_char_boundary(cursor)
+												{
+													job.append(
+														&text[cursor..],
+														0.0,
+														egui::TextFormat::simple(mono, colors.text),
+													);
+												}
+											}
+											ui.add(egui::Label::new(job).selectable(true));
+										}
+									});
+							});
+						if *truncated {
+							ui.add_space(2.0);
+							ui.label(
+								RichText::new(crate::i18n::translate(
+									"attachments-preview-truncated",
+								))
+								.size(11.0)
+								.color(colors.muted),
+							);
+						}
+					}
+				}
+			}
 		});
 }
 
@@ -448,6 +1049,7 @@ pub(crate) fn show_subset(
 	surface: &mut crate::select::Surface,
 	card_surface: design::MessageCardSurface,
 ) {
+	let fingerprint = message_media_fingerprint(message);
 	for group in attachments.chunk_by(|a, b| a.is_image() == b.is_image()) {
 		if group[0].is_image() {
 			let (columns, size) = image_layout(group.len(), ui.available_width());
@@ -457,6 +1059,34 @@ pub(crate) fn show_subset(
 					ui.horizontal_top(|ui| {
 						for attachment in row {
 							ui.push_id(("attachment", attachment.id), |ui| {
+								let hidden_spoiler = attachment_is_spoiler(attachment)
+									&& !download.spoilers.is_revealed(
+										message.id,
+										0,
+										attachment.id.0,
+										fingerprint,
+									);
+								if hidden_spoiler {
+									let tile_size = artwork_size(attachment, size);
+									let tile_size =
+										egui::vec2(tile_size.x.min(320.0), tile_size.y.min(200.0));
+									let reveal = spoiler_media_tile(
+										ui,
+										tile_size,
+										ui.scope_id().with("spoiler-image"),
+									);
+									surface.keep(&reveal);
+									if reveal.clicked() {
+										download.spoilers.reveal(
+											message.id,
+											0,
+											attachment.id.0,
+											fingerprint,
+										);
+										ui.ctx().request_repaint();
+									}
+									return;
+								}
 								let image = images
 									.show_media(
 										ui,
@@ -508,10 +1138,65 @@ pub(crate) fn show_subset(
 									}
 									star
 								});
+								let mut alt_hit = false;
+								if let Some(description) = attachment
+									.description
+									.as_deref()
+									.filter(|d| !d.trim().is_empty())
+								{
+									let badge = Rect::from_min_size(
+										egui::pos2(
+											image.rect.left() + 6.0,
+											image.rect.bottom() - 24.0,
+										),
+										egui::vec2(34.0, 18.0),
+									);
+									let alt_resp = ui
+										.interact(badge, image.id.with("alt-badge"), Sense::click())
+										.on_hover_cursor(egui::CursorIcon::PointingHand);
+									ui.painter().rect_filled(
+										badge,
+										4,
+										if alt_resp.hovered() || alt_resp.has_focus() {
+											Color32::from_black_alpha(235)
+										} else {
+											Color32::from_black_alpha(195)
+										},
+									);
+									ui.painter().text(
+										badge.center(),
+										egui::Align2::CENTER_CENTER,
+										crate::i18n::translate("attachments-alt-badge"),
+										egui::FontId::new(10.0, design::semibold_family(ui.ctx())),
+										Color32::WHITE,
+									);
+									alt_hit = alt_resp.hovered() || alt_resp.clicked();
+									surface.keep(&alt_resp);
+									let alt_resp = alt_resp.on_hover_text(description);
+									egui::Popup::from_toggle_button_response(&alt_resp)
+										.close_behavior(
+											egui::PopupCloseBehavior::CloseOnClickOutside,
+										)
+										.show(|ui| {
+											ui.set_max_width(300.0);
+											let colors = design::palette(ui);
+											ui.label(
+												design::semibold(
+													ui,
+													crate::i18n::translate("attachments-alt-title"),
+													12.0,
+												)
+												.color(colors.muted),
+											);
+											ui.add_space(4.0);
+											ui.add(egui::Label::new(description).wrap());
+										});
+								}
 								surface.keep(&response);
-								if !star
-									.as_ref()
-									.is_some_and(|star| star.hovered() || star.clicked())
+								if !alt_hit
+									&& !star
+										.as_ref()
+										.is_some_and(|star| star.hovered() || star.clicked())
 									&& response
 										.on_hover_text(
 											attachment.description.clone().unwrap_or_else(|| {
@@ -532,6 +1217,29 @@ pub(crate) fn show_subset(
 		} else {
 			for attachment in group {
 				ui.push_id(("attachment", attachment.id), |ui| {
+					let hidden_spoiler = attachment_is_spoiler(attachment)
+						&& !download.spoilers.is_revealed(
+							message.id,
+							0,
+							attachment.id.0,
+							fingerprint,
+						);
+					if hidden_spoiler {
+						let reveal = spoiler_media_tile(
+							ui,
+							egui::vec2(ui.available_width().min(320.0), 56.0),
+							ui.scope_id().with("spoiler-file"),
+						);
+						surface.keep(&reveal);
+						if reveal.clicked() {
+							download
+								.spoilers
+								.reveal(message.id, 0, attachment.id.0, fingerprint);
+							ui.ctx().request_repaint();
+						}
+						ui.add_space(6.0);
+						return;
+					}
 					if attachment.is_video() {
 						let response = video.show(ui, message, attachment, download, opening, demo);
 						surface.keep(&response);
@@ -555,7 +1263,15 @@ pub(crate) fn show_subset(
 							});
 						}
 					} else {
-						file_card(ui, attachment, download, demo, surface, card_surface);
+						file_card(
+							ui,
+							attachment,
+							download,
+							opening,
+							demo,
+							surface,
+							card_surface,
+						);
 					}
 					ui.add_space(6.0);
 				});
@@ -635,6 +1351,9 @@ pub struct DownloadUi {
 	pub copy_request: Option<Attachment>,
 	pub embed_request: Option<(model::EmbedMedia, bool)>,
 	pub(crate) embed_view_request: Option<(Id, Vec<model::EmbedMedia>, usize)>,
+	pub text_preview_request: Option<Attachment>,
+	pub text_previews: TextPreviewCache,
+	pub(crate) spoilers: MediaSpoilers,
 	pub cancel_requested: bool,
 	pub dismiss_requested: bool,
 	pub active: bool,
@@ -1193,7 +1912,13 @@ fn viewer_with_mode(
 				)
 			});
 			const TOP: f32 = 56.0;
-			let bottom = if count > 1 { 116.0 } else { 60.0 };
+			let alt_text = attachment
+				.description
+				.as_deref()
+				.map(str::trim)
+				.filter(|d| !d.is_empty());
+			let alt_extra = if alt_text.is_some() { 26.0 } else { 0.0 };
+			let bottom = (if count > 1 { 116.0 } else { 60.0 }) + alt_extra;
 			let side = if count > 1 { 84.0 } else { 24.0 };
 			let stage = Rect::from_min_max(
 				full.min + egui::vec2(side, TOP),
@@ -1487,6 +2212,48 @@ fn viewer_with_mode(
 					}
 				}
 			});
+			if let Some(alt_text) = alt_text
+				&& show_caption
+			{
+				let alt_rect = Rect::from_min_size(
+					egui::pos2(caption.left(), caption.bottom() - 8.0),
+					egui::vec2(caption_width, 24.0),
+				);
+				ui.scope_builder(
+					egui::UiBuilder::new()
+						.max_rect(alt_rect)
+						.layout(egui::Layout::left_to_right(egui::Align::Center)),
+					|ui| {
+						ui.spacing_mut().item_spacing.x = 6.0;
+						egui::Frame::new()
+							.fill(Color32::from_white_alpha(28))
+							.corner_radius(4)
+							.inner_margin(egui::Margin::symmetric(5, 1))
+							.show(ui, |ui| {
+								ui.label(
+									design::semibold(
+										ui,
+										crate::i18n::translate("attachments-alt-badge"),
+										10.0,
+									)
+									.color(Color32::WHITE),
+								);
+							});
+						let compact: String =
+							alt_text.split_whitespace().collect::<Vec<_>>().join(" ");
+						ui.add(
+							egui::Label::new(
+								RichText::new(&compact)
+									.size(13.0)
+									.color(Color32::from_gray(225)),
+							)
+							.truncate()
+							.selectable(false),
+						)
+						.on_hover_text(alt_text);
+					},
+				);
+			}
 			// Thumbnail strip: the whole gallery at a glance, current one highlighted.
 			if count > 1 {
 				const THUMB: f32 = 48.0;
@@ -2268,6 +3035,7 @@ mod tests {
 			},
 		};
 		let message = Message {
+			forward_origin: None,
 			reply_preview: None,
 			poll: None,
 			sticker_items: vec![],

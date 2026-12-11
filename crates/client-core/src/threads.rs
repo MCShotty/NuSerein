@@ -130,6 +130,8 @@ mod tests {
 	#[test]
 	fn thread_snapshots_preserve_other_scopes_and_cancel_removed_history() {
 		let channel = |id, guild, parent_id: Option<u64>, kind| Channel {
+			topic: None,
+			rate_limit_per_user: 0,
 			id: Id(id),
 			guild: Some(Id(guild)),
 			parent_id: parent_id.map(Id),
@@ -267,6 +269,7 @@ mod tests {
 			assert_eq!(state.freshness, Freshness::Fresh);
 		}
 		let mut message = Message {
+			forward_origin: None,
 			reply_preview: None,
 			poll: None,
 			sticker_items: Vec::new(),
@@ -399,6 +402,8 @@ mod tests {
 	#[test]
 	fn invalid_thread_snapshots_leave_navigation_and_drafts_unchanged() {
 		let channel = |id, guild, parent_id: Option<u64>, kind| Channel {
+			topic: None,
+			rate_limit_per_user: 0,
 			id: Id(id),
 			guild: Some(Id(guild)),
 			parent_id: parent_id.map(Id),
