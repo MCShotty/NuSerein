@@ -1320,6 +1320,17 @@ fn browser_video_preview(
 	}
 }
 
+const SHOW_LINKED_IMAGES_KEY: &str = "embeds-show-linked-images";
+
+pub(crate) fn set_show_linked_images(ctx: &egui::Context, show: bool) {
+	ctx.data_mut(|data| data.insert_temp(egui::Id::unique(SHOW_LINKED_IMAGES_KEY), show));
+}
+
+fn showing_linked_images(ctx: &egui::Context) -> bool {
+	ctx.data(|data| data.get_temp::<bool>(egui::Id::unique(SHOW_LINKED_IMAGES_KEY)))
+		.unwrap_or(true)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn show(
 	ui: &mut egui::Ui,
@@ -1347,6 +1358,7 @@ pub fn show(
 	if message.embeds_suppressed {
 		return actions;
 	}
+	let show_linked_images = showing_linked_images(ui.ctx());
 	let can_dismiss = state.can_suppress_embeds(message.channel, message.id);
 	let source = crate::mentions::MentionSource {
 		state,
@@ -1362,6 +1374,10 @@ pub fn show(
 		let embed = &group[0];
 		// Poll results render as a dedicated card next to their system row.
 		if embed.kind == "poll_result" {
+			index += count;
+			continue;
+		}
+		if !show_linked_images && inline_image(embed).is_some() {
 			index += count;
 			continue;
 		}
@@ -1840,7 +1856,7 @@ pub fn show(
 								(None, None) => String::new(),
 							};
 							let mut text = RichText::new(line).size(12.0).color(colors.muted);
-							if source_url.is_some() {
+							if source_url.is_some() && crate::design::always_underline_links() {
 								text = text.underline();
 							}
 							let response = ui.add(

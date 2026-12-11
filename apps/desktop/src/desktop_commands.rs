@@ -195,6 +195,42 @@ impl Desktop {
 			self.state.command_rejected(command);
 			return;
 		}
+		if let Command::AuthorizedApps {
+			user,
+			request,
+			revoke,
+		} = &command
+			&& !self
+				.state
+				.authorized_apps_command_allowed(*user, *request, *revoke)
+		{
+			self.state.command_rejected(command);
+			return;
+		}
+		if let Command::AuthSessions {
+			user,
+			request,
+			logout,
+		} = &command
+			&& !self
+				.state
+				.auth_sessions_command_allowed(*user, *request, logout)
+		{
+			self.state.command_rejected(command);
+			return;
+		}
+		if let Command::SetPrimaryGuild {
+			user,
+			request,
+			guild,
+		} = &command
+			&& !self
+				.state
+				.primary_guild_command_allowed(*user, *request, *guild)
+		{
+			self.state.command_rejected(command);
+			return;
+		}
 		if let Command::OwnedCosmetics {
 			user,
 			guild,
@@ -453,7 +489,11 @@ impl Desktop {
 				// Demo preference changes are applied synchronously by client-core.
 				Command::Mfa(_) => return,
 				Command::MessagingPermissions { .. } => return,
-				Command::AccountOverview { .. } | Command::AccountConnections { .. } => return,
+				Command::AccountOverview { .. }
+				| Command::AccountConnections { .. }
+				| Command::AuthorizedApps { .. }
+				| Command::AuthSessions { .. }
+				| Command::SetPrimaryGuild { .. } => return,
 				Command::ServerProfile {
 					user,
 					guild,

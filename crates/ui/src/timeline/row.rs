@@ -143,23 +143,33 @@ impl TimelineView {
 		let mut reaction_menu = false;
 		// A double-click away from text, links and media uses the selected reaction preset.
 		let mut double_click = None;
+		let density_delta = crate::design::density_row_delta();
+		let group_top = if self.compact_messages {
+			(3.0 + density_delta).clamp(0.0, 12.0) as i8
+		} else if compact {
+			(1.0 + density_delta.max(0.0) * 0.5).clamp(0.0, 6.0) as i8
+		} else if self.appearance.message_group_spacing == model::DEFAULT_MESSAGE_GROUP_SPACING
+			&& self.appearance.ui_density == model::UiDensity::Default
+		{
+			group_gap(false)
+		} else {
+			(f32::from(self.appearance.message_group_spacing) + density_delta).clamp(0.0, 28.0)
+				as i8
+		};
 		let row = egui::Frame::NONE
 			.inner_margin(egui::Margin {
 				left: 16,
 				right: 16,
-				top: if self.compact_messages {
-					3
-				} else if compact {
-					1
-				} else {
-					group_gap(self.compact_messages)
-				},
-				bottom: 1,
+				top: group_top,
+				bottom: (1.0 + density_delta.max(0.0) * 0.5).clamp(0.0, 6.0) as i8,
 			})
 			.show(ui, |ui| {
 				let mut surface = crate::select::Surface::new(ui, "row");
-				ui.spacing_mut().item_spacing =
-					egui::vec2(16.0, if self.compact_messages { 2.0 } else { 4.0 });
+				ui.spacing_mut().item_spacing = egui::vec2(
+					16.0,
+					(if self.compact_messages { 2.0 } else { 4.0 } + density_delta * 0.5)
+						.clamp(1.0, 10.0),
+				);
 				if let Some(interaction) = message
 					.interaction
 					.as_deref()
@@ -619,6 +629,16 @@ impl TimelineView {
 									);
 									profile.person_click(ui, &author, None, &message.author);
 									surface.keep(&author);
+									if let Some(tag) = message.author.primary_guild.as_deref() {
+										let tag_resp = crate::profiles::server_tag_with_state(
+											ui,
+											tag,
+											Some(state),
+											avatars,
+											state.demo,
+										);
+										surface.keep(&tag_resp);
+									}
 									let time = timestamp(id);
 									let time = ui
 										.label(
@@ -794,14 +814,30 @@ impl TimelineView {
 									.filter(|reveal| reveal.matches(message));
 								let before =
 									reveal.map_or((0, false), |reveal| (reveal.text, reveal.media));
-								let mut text = if formatted.spoilers { before.0 } else { 0 };
+								let auto_reveal_spoilers = match self.appearance.spoiler_policy {
+									model::SpoilerPolicy::OnClick => false,
+									model::SpoilerPolicy::ModeratedServers => {
+										state.permission(
+											message.channel,
+											model::permissions::MANAGE_MESSAGES,
+										) == Some(true)
+									}
+									model::SpoilerPolicy::Always => true,
+								};
+								let mut text = if !formatted.spoilers {
+									0
+								} else if auto_reveal_spoilers {
+									u32::MAX
+								} else {
+									before.0
+								};
 								queue_missing_channel_reference(
 									&mut self.channel_reference_load,
 									formatted,
 									state,
 									text,
 								);
-								let media = before.1;
+								let media = before.1 || auto_reveal_spoilers;
 								let mut inline_edited = false;
 								let content_shown =
 									system.as_ref().is_some_and(|s| s.content_shown);
@@ -1207,8 +1243,18 @@ impl TimelineView {
 										&& crate::embeds::standalone_media_links(message))
 								{
 									let jumbo = formatted.jumbo();
+									let row_hot = name_hover == Some(message.id);
 									text_line = ui
 										.scope(|ui| {
+											if self.appearance.chat_font_size
+												!= model::DEFAULT_CHAT_FONT_SIZE && let Some(font) =
+												ui.style_mut()
+													.text_styles
+													.get_mut(&egui::TextStyle::Body)
+											{
+												font.size =
+													f32::from(self.appearance.chat_font_size);
+											}
 											if jumbo {
 												crate::design::jumbo_emoji(ui);
 											}
@@ -1220,7 +1266,7 @@ impl TimelineView {
 													RichText::new(crate::i18n::translate(
 														"timeline-show-with-scroll-deleted-message-had-no-text",
 													))
-													.size(16.0)
+													.size(f32::from(self.appearance.chat_font_size))
 													.color(body_color.unwrap_or(colors.text)),
 												);
 											} else {
@@ -1228,28 +1274,30 @@ impl TimelineView {
 													state,
 													channel: message.channel,
 												};
-												formatted.show_message_with_edited_at(
-													ui,
-													&mut self.opening,
-													&message.mentions,
-													Some(&source),
-													profile,
-													(
-														&state.channels,
-														&mut self.channel_reference,
-														&state.guilds,
-														crate::mentions::known_roles(
-															state,
-															message.channel,
+												avatars.with_emoji_hover(row_hot, |avatars| {
+													formatted.show_message_with_edited_at(
+														ui,
+														&mut self.opening,
+														&message.mentions,
+														Some(&source),
+														profile,
+														(
+															&state.channels,
+															&mut self.channel_reference,
+															&state.guilds,
+															crate::mentions::known_roles(
+																state,
+																message.channel,
+															),
 														),
-													),
-													(avatars, state.demo, &mut text),
-													&mut surface,
-													"",
-													crate::design::MessageCardSurface::Conversation,
-													message.edited,
-													message.edited_at,
-												);
+														(avatars, state.demo, &mut text),
+														&mut surface,
+														"",
+														crate::design::MessageCardSurface::Conversation,
+														message.edited,
+														message.edited_at,
+													);
+												});
 												inline_edited = message.edited;
 											}
 										})
@@ -1293,29 +1341,32 @@ impl TimelineView {
 								{
 									self.request_reply_target(poll);
 								}
-								let embed_actions = crate::embeds::show(
-									ui,
-									message,
-									&mut self.formatted,
-									avatars,
-									&mut self.opening,
-									&mut self.channel_reference,
-									&mut self.download,
-									profile,
-									&mut self.video,
-									state,
-									crate::design::MessageCardSurface::Conversation,
-									self.hide_media_links,
-								);
-								if let Some(gif) = embed_actions.gif_favorite {
-									self.gif_favorite = Some(gif);
-								}
-								if embed_actions.suppress_embeds {
-									self.menu.suppress_embeds = Some(crate::message_menu::Owner {
-										generation: state.generation,
-										channel: message.channel,
-										message: message.id,
-									});
+								if self.appearance.show_embeds {
+									let embed_actions = crate::embeds::show(
+										ui,
+										message,
+										&mut self.formatted,
+										avatars,
+										&mut self.opening,
+										&mut self.channel_reference,
+										&mut self.download,
+										profile,
+										&mut self.video,
+										state,
+										crate::design::MessageCardSurface::Conversation,
+										self.hide_media_links,
+									);
+									if let Some(gif) = embed_actions.gif_favorite {
+										self.gif_favorite = Some(gif);
+									}
+									if embed_actions.suppress_embeds {
+										self.menu.suppress_embeds =
+											Some(crate::message_menu::Owner {
+												generation: state.generation,
+												channel: message.channel,
+												message: message.id,
+											});
+									}
 								}
 								surface.exclude(egui::Rect::from_min_max(
 									egui::pos2(ui.max_rect().left(), embed_top),
@@ -1447,21 +1498,24 @@ impl TimelineView {
 									});
 								}
 
-								for sticker in &message.sticker_items {
-									let response = ui
-										.push_id(sticker.id, |ui| {
-											crate::stickers::message(
-												ui,
-												sticker,
-												state,
-												avatars,
-												&mut self.sticker_request,
-												&mut self.browse_sticker,
-											)
-										})
-										.inner;
-									surface.keep(&response);
-								}
+								let sticker_hot = name_hover == Some(message.id);
+								avatars.with_sticker_hover(sticker_hot, |avatars| {
+									for sticker in &message.sticker_items {
+										let response = ui
+											.push_id(sticker.id, |ui| {
+												crate::stickers::message(
+													ui,
+													sticker,
+													state,
+													avatars,
+													&mut self.sticker_request,
+													&mut self.browse_sticker,
+												)
+											})
+											.inner;
+										surface.keep(&response);
+									}
+								});
 								if message.poll.is_some() {
 									let shown =
 										ui.scope(|ui| self.polls.show(ui, state, message, avatars));
@@ -1635,50 +1689,52 @@ impl TimelineView {
 							}
 						}
 						let reactions_top = ui.cursor().top();
-						if deleted {
-							crate::reactions::show_frozen(
+						if self.appearance.show_reactions {
+							if deleted {
+								crate::reactions::show_frozen(
+									ui,
+									state.reactions.display(message),
+									(avatars, state.demo),
+								);
+							} else if let Some(action) = crate::reactions::show_with_controls(
 								ui,
 								state.reactions.display(message),
+								state.gateway_connected
+									&& state.freshness == model::Freshness::Fresh
+									&& state.can_read_history(message.channel),
+								state.reactions.busy(),
+								(state.history_pending && state.history_before.is_none())
+									|| state.reactions.invalidated(message.id),
 								(avatars, state.demo),
-							);
-						} else if let Some(action) = crate::reactions::show_with_controls(
-							ui,
-							state.reactions.display(message),
-							state.gateway_connected
-								&& state.freshness == model::Freshness::Fresh
-								&& state.can_read_history(message.channel),
-							state.reactions.busy(),
-							(state.history_pending && state.history_before.is_none())
-								|| state.reactions.invalidated(message.id),
-							(avatars, state.demo),
-							message.id,
-							state.reactions.users.as_ref(),
-							state.can_open_reaction_picker(id),
-							state.can_manage_reactions(message.channel, id),
-							|emoji, add| state.can_react(id, Some(emoji), add),
-						) {
-							match action {
-								crate::reactions::Action::Reload => {
-									self.reaction = Some((id, None));
-								}
-								crate::reactions::Action::Toggle(emoji) => {
-									self.reaction = Some((id, Some(emoji)));
-								}
-								crate::reactions::Action::ToggleBurst(emoji) => {
-									self.reaction_burst = Some((id, emoji));
-								}
-								crate::reactions::Action::Inspect(emoji, burst, open) => {
-									reaction_menu |= open;
-									self.reaction_users = Some((id, emoji, burst, open));
-								}
-								crate::reactions::Action::AddReaction(rect, trigger) => {
-									self.reaction_picker = Some((id, rect, trigger));
-								}
-								crate::reactions::Action::RemoveEmoji(emoji) => {
-									self.reaction_remove_emoji = Some((id, emoji));
-								}
-								crate::reactions::Action::RemoveAll => {
-									self.reaction_remove_all = Some(id);
+								message.id,
+								state.reactions.users.as_ref(),
+								state.can_open_reaction_picker(id),
+								state.can_manage_reactions(message.channel, id),
+								|emoji, add| state.can_react(id, Some(emoji), add),
+							) {
+								match action {
+									crate::reactions::Action::Reload => {
+										self.reaction = Some((id, None));
+									}
+									crate::reactions::Action::Toggle(emoji) => {
+										self.reaction = Some((id, Some(emoji)));
+									}
+									crate::reactions::Action::ToggleBurst(emoji) => {
+										self.reaction_burst = Some((id, emoji));
+									}
+									crate::reactions::Action::Inspect(emoji, burst, open) => {
+										reaction_menu |= open;
+										self.reaction_users = Some((id, emoji, burst, open));
+									}
+									crate::reactions::Action::AddReaction(rect, trigger) => {
+										self.reaction_picker = Some((id, rect, trigger));
+									}
+									crate::reactions::Action::RemoveEmoji(emoji) => {
+										self.reaction_remove_emoji = Some((id, emoji));
+									}
+									crate::reactions::Action::RemoveAll => {
+										self.reaction_remove_all = Some(id);
+									}
 								}
 							}
 						}

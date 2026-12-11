@@ -471,6 +471,7 @@ fn loading_person(id: u64) -> model::Member {
 		roles: vec![],
 		status: None,
 		custom_status: None,
+		custom_status_emoji: None,
 		activities: vec![],
 		clients: Default::default(),
 	}

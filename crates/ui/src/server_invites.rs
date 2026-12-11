@@ -378,35 +378,45 @@ impl InvitesUi {
 											});
 										});
 										cell(ui, column(rect, &columns, 1), |ui| {
-											let copied = self.copied.as_ref().is_some_and(
-												|(code, until)| {
-													code == &invite.code
-														&& ui.input(|input| input.time) < *until
-												},
-											);
-											if ui
+											let hide_invites =
+												crate::streamer_mode::hiding_invites(ui.ctx());
+											let copied = !hide_invites
+												&& self.copied.as_ref().is_some_and(
+													|(code, until)| {
+														code == &invite.code
+															&& ui.input(|input| input.time) < *until
+													},
+												);
+											let label_text = if hide_invites {
+												model::streamer_mode::REDACTED_INVITE_CODE
+													.to_owned()
+											} else if copied {
+												crate::i18n::translate("server-invites-show-copied")
+											} else {
+												invite.code.clone()
+											};
+											let response = ui
 												.add(
 													egui::Label::new(
-														RichText::new(
-															crate::i18n::translate_if_key(
-																if copied {
-																	"server-invites-show-copied"
-																} else {
-																	&invite.code
-																},
-															),
-														)
-														.monospace()
-														.size(13.0),
+														RichText::new(label_text)
+															.monospace()
+															.size(13.0),
 													)
 													.truncate()
-													.sense(egui::Sense::click()),
+													.sense(if hide_invites {
+														egui::Sense::hover()
+													} else {
+														egui::Sense::click()
+													}),
 												)
 												.on_hover_text(crate::i18n::translate(
-													"server-invites-show-copy-invite-link",
-												))
-												.clicked()
-											{
+													if hide_invites {
+														"streamer-mode-hidden-invite"
+													} else {
+														"server-invites-show-copy-invite-link"
+													},
+												));
+											if !hide_invites && response.clicked() {
 												ui.ctx().copy_text(format!(
 													"https://discord.gg/{}",
 													invite.code

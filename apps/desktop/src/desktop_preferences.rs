@@ -179,6 +179,11 @@ impl Desktop {
 		ui::local_time::set_timezone(&self.messaging.time_zone);
 		let focused = ctx.input(|input| input.focused && input.viewport().minimized != Some(true));
 		if focused {
+			if !self.timezone_focused {
+				let wake = ctx.clone();
+				self.reduced_motion
+					.refresh(&self.runtime, move || wake.request_repaint());
+			}
 			if !self.timezone_focused || self.timezone_checked.elapsed() >= Duration::from_secs(60)
 			{
 				ui::local_time::refresh_system_timezone();
@@ -195,11 +200,28 @@ impl Desktop {
 			});
 		}
 	}
+	pub(super) fn sync_reduced_motion(&mut self, ctx: &egui::Context) {
+		self.messaging.os_reduced_motion = self.reduced_motion.prefers_reduced_motion();
+		ui::design::set_reduced_motion(ctx, self.messaging.effective_reduced_motion());
+	}
+	pub(super) fn sync_streamer_mode(&mut self) {
+		let want =
+			!self.fixture_only && !self.state.demo && self.messaging.streamer_mode.auto_detect;
+		self.streamer_mode_watch.set_enabled(want);
+		let detected = if want {
+			self.streamer_mode_watch.detected()
+		} else {
+			None
+		};
+		self.messaging.set_streamer_mode_detected(detected);
+	}
 	pub(super) fn sync_customization(&mut self, ctx: &egui::Context) {
+		self.sync_reduced_motion(ctx);
+		self.sync_streamer_mode();
+		let mut reapply = false;
 		if self.messaging.primary_color != ui::design::primary_color() {
 			ui::design::set_primary_color(self.messaging.primary_color);
-			ui::design::apply(ctx);
-			ctx.request_repaint();
+			reapply = true;
 		}
 		let effects = (
 			self.transparency_available,
@@ -208,6 +230,18 @@ impl Desktop {
 		);
 		if effects != ui::design::default_window_effects() {
 			ui::design::set_window_effects(effects.0, effects.1, effects.2);
+			reapply = true;
+		}
+		if self.messaging.appearance.color_saturation != ui::design::color_saturation()
+			|| self.messaging.appearance.role_color_mode != ui::design::role_color_mode()
+			|| self.messaging.appearance.always_underline_links
+				!= ui::design::always_underline_links()
+			|| self.messaging.appearance.ui_density != ui::design::ui_density()
+		{
+			ui::design::apply_appearance(&self.messaging.appearance);
+			reapply = true;
+		}
+		if reapply {
 			ui::design::apply(ctx);
 			ctx.request_repaint();
 		}

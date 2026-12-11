@@ -643,6 +643,7 @@ impl State {
 			}
 			Event::GuildRemoved(guild) => {
 				self.server_incidents.remove(&guild);
+				self.guild_clans.remove(&guild);
 				self.remove_server(guild);
 				Ok(())
 			}
@@ -680,6 +681,35 @@ impl State {
 				result,
 			} => {
 				self.apply_account_connections(user, request, result);
+				Ok(())
+			}
+			Event::AuthorizedApps {
+				user,
+				request,
+				result,
+			} => {
+				self.apply_authorized_apps(user, request, result);
+				Ok(())
+			}
+			Event::AuthSessions {
+				user,
+				request,
+				result,
+			} => {
+				self.apply_auth_sessions(user, request, result);
+				Ok(())
+			}
+			Event::AuthSessionHash(hash) => {
+				self.set_auth_session_hash(hash);
+				Ok(())
+			}
+			Event::PrimaryGuildUpdated {
+				user,
+				request,
+				guild,
+				result,
+			} => {
+				self.apply_primary_guild(user, request, guild, result);
 				Ok(())
 			}
 			Event::Profile {
@@ -1480,8 +1510,15 @@ impl State {
 				self.retain_owned_cosmetic_session(user.id);
 				self.retain_account_settings_session(user.id);
 				self.retain_reaction_preferences(user.id);
+				let own_clan = user.primary_guild.as_deref().cloned();
 				self.user = Some(user);
 				self.guilds = guilds;
+				self.guild_clans
+					.retain(|id, _| self.guilds.iter().any(|g| g.id == *id));
+				if let Some(clan) = own_clan {
+					self.observe_clan_tag(&clan);
+				}
+				self.friend_online_alerts.clear();
 				self.channels = channels;
 				self.permissions = permission_state;
 				self.archived_thread = None;

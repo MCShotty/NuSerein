@@ -1111,69 +1111,85 @@ impl MessagingUi {
 							.flatten();
 						let in_voice =
 							direct_user.is_some_and(|user| voice_users.contains(&user.id));
-						let mut show_name = |ui: &mut egui::Ui| {
-							ui.allocate_ui_with_layout(
-								egui::vec2(ui.available_width(), 18.0),
-								egui::Layout::left_to_right(egui::Align::Center),
-								|ui| {
-									ui.spacing_mut().item_spacing.x = 5.0;
-									if let Some(user) = direct_user {
-										let server_tag = user.primary_guild.as_deref();
-										let trailing =
-											crate::profiles::server_tag_width(ui, server_tag)
-												+ if server_tag.is_some() { 5.0 } else { 0.0 };
-										crate::name_styles::in_row(hovered, || {
-											crate::account_badge::name(
-												ui,
-												user,
-												&label,
-												15.0,
-												(name_color, None, colors.sidebar),
-												egui::Sense::hover(),
-												trailing,
-											)
-										});
-										if let Some(tag) = server_tag {
-											crate::profiles::server_tag(
-												ui,
-												tag,
-												&mut self.avatars,
-												state.demo,
+						let show_name =
+							|ui: &mut egui::Ui, avatars: &mut crate::avatars::Avatars| {
+								ui.allocate_ui_with_layout(
+									egui::vec2(ui.available_width(), 18.0),
+									egui::Layout::left_to_right(egui::Align::Center),
+									|ui| {
+										ui.spacing_mut().item_spacing.x = 5.0;
+										if let Some(user) = direct_user {
+											let server_tag = user.primary_guild.as_deref();
+											let trailing =
+												crate::profiles::server_tag_width(ui, server_tag)
+													+ if server_tag.is_some() { 5.0 } else { 0.0 };
+											crate::name_styles::in_row(hovered, || {
+												crate::account_badge::name(
+													ui,
+													user,
+													&label,
+													15.0,
+													(name_color, None, colors.sidebar),
+													egui::Sense::hover(),
+													trailing,
+												)
+											});
+											if let Some(tag) = server_tag {
+												crate::profiles::server_tag_with_state(
+													ui,
+													tag,
+													Some(state),
+													avatars,
+													state.demo,
+												);
+											}
+										} else {
+											ui.add(
+												egui::Label::new(
+													if unread || active {
+														design::medium(ui, &label, 15.0)
+													} else {
+														RichText::new(&label).size(15.0)
+													}
+													.color(name_color),
+												)
+												.truncate()
+												.selectable(false),
 											);
 										}
-									} else {
-										ui.add(
-											egui::Label::new(
-												if unread || active {
-													design::medium(ui, &label, 15.0)
-												} else {
-													RichText::new(&label).size(15.0)
-												}
-												.color(name_color),
-											)
-											.truncate()
-											.selectable(false),
-										);
-									}
-								},
-							);
-						};
-						if subtitle.is_some() || in_voice {
+									},
+								);
+							};
+						let dm_status_emoji = direct_user.and_then(|user| {
+							crate::profiles::custom_status_emoji(state, user.id, None)
+						});
+						if subtitle.is_some() || dm_status_emoji.is_some() || in_voice {
 							inner.allocate_ui_with_layout(
 								egui::vec2(inner.available_width(), 32.0),
 								egui::Layout::top_down(egui::Align::Min),
 								|ui| {
 									ui.spacing_mut().item_spacing.y = 0.0;
 									ui.spacing_mut().interact_size.y = 14.0;
-									show_name(ui);
+									show_name(ui, &mut self.avatars);
 									ui.horizontal(|ui| {
 										ui.spacing_mut().item_spacing.x = 4.0;
 										crate::profiles::voice_badge(
 											ui,
 											in_voice,
-											subtitle.is_some(),
+											subtitle.is_some() || dm_status_emoji.is_some(),
 										);
-										if let Some(subtitle) = subtitle {
+										if let Some(emoji) = dm_status_emoji {
+											crate::profiles::custom_status_row(
+												ui,
+												&mut self.avatars,
+												state.demo,
+												Some(emoji),
+												subtitle.as_deref(),
+												12.0,
+												colors.muted,
+												false,
+											);
+										} else if let Some(subtitle) = subtitle {
 											ui.add(
 												egui::Label::new(
 													RichText::new(subtitle)
@@ -1188,7 +1204,7 @@ impl MessagingUi {
 								},
 							);
 						} else {
-							show_name(&mut inner);
+							show_name(&mut inner, &mut self.avatars);
 						}
 						let lane = channel_marks::trailing(access);
 						if let Some(url) = &external {

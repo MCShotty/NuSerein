@@ -9,8 +9,10 @@ mod announcements;
 mod appearance_transparency_tests;
 mod archives;
 mod audio;
+mod authorized_apps;
 mod badges;
 mod composer;
+mod devices;
 pub mod force_sync;
 mod forwarding;
 mod owned_cosmetics;
@@ -18,6 +20,7 @@ mod panels;
 mod privacy_settings;
 mod role_names;
 mod server_profile;
+mod streamer_mode;
 #[cfg(test)]
 mod test_ui;
 mod view;
@@ -401,6 +404,18 @@ pub struct MessagingUi {
 	profile_link: Option<String>,
 	profile_formatted: markdown::FormatCache,
 	pub reading_preferences: model::ReadingPreferences,
+	pub appearance: model::AppearancePreferences,
+	pub streamer_mode: model::StreamerModePreferences,
+	/// Broadcaster name detected locally by the desktop process watcher, if any.
+	pub streamer_mode_detected: Option<&'static str>,
+	/// Set when the user clicks Disable on the banner while a broadcaster is still running.
+	pub streamer_mode_auto_dismissed: bool,
+	/// Minutes of local inactivity before ephemeral Online -> Idle transition (`0` = Off).
+	pub auto_idle_minutes: u16,
+	/// Friends opted into individual online alerts (bounded to 256 IDs).
+	pub friend_online_overrides: std::collections::BTreeSet<Id>,
+	/// Latest OS reduced-motion setting sampled off the UI thread by the desktop host.
+	pub os_reduced_motion: Option<bool>,
 	pub show_hidden_channels: bool,
 	/// Custom emoji that need Nitro stay out of `:` suggestions and are locked in pickers.
 	pub hide_nitro_emojis: bool,
@@ -715,6 +730,38 @@ pub struct MessagingUi {
 	pub transparency_blur: bool,
 	pub transparency: u8,
 	pub blur: u8,
+}
+
+impl MessagingUi {
+	pub fn effective_reduced_motion(&self) -> bool {
+		if self.appearance.sync_os_reduced_motion {
+			self.os_reduced_motion
+				.unwrap_or(self.reduce_interface_motion)
+		} else {
+			self.reduce_interface_motion
+		}
+	}
+
+	pub fn sync_appearance_globals(&self, ctx: &egui::Context) {
+		design::apply_appearance(&self.appearance);
+		design::set_reduced_motion(ctx, self.effective_reduced_motion());
+		streamer_mode::sync_ctx(
+			ctx,
+			self.streamer_mode_hides_personal_info(),
+			self.streamer_mode_hides_invites(),
+		);
+	}
+
+	pub fn friend_online_notified(&self, user: Id) -> bool {
+		self.notification_options.friend_online_notifications
+			|| self.friend_online_overrides.contains(&user)
+	}
+
+	pub fn toggle_friend_online_override(&mut self, user: Id) {
+		if !self.friend_online_overrides.remove(&user) && self.friend_online_overrides.len() < 256 {
+			self.friend_online_overrides.insert(user);
+		}
+	}
 }
 
 /// Context strip (reply/edit) drawn as the rounded top of the composer block.
@@ -3111,6 +3158,7 @@ mod composer_tests {
 					author_roles: vec![],
 					mention_roles: vec![],
 					mention_everyone: false,
+					tts: false,
 					suppress_notifications: false,
 					mentions: vec![],
 					reactions: None,
@@ -5808,6 +5856,7 @@ mod composer_tests {
 							}
 							.map(str::to_owned),
 							custom_status: None,
+							custom_status_emoji: None,
 							activities: vec![],
 							clients: model::ClientPlatforms::default(),
 						}))
@@ -6067,6 +6116,7 @@ mod composer_tests {
 				roles: vec![],
 				status: Some("online".into()),
 				custom_status: Some("Initial synthetic status".into()),
+				custom_status_emoji: None,
 				activities: vec![],
 				clients: model::ClientPlatforms::default(),
 			}))],
@@ -6155,6 +6205,7 @@ mod composer_tests {
 						user: user.id,
 						status: Some("online".into()),
 						custom_status: custom_status.map(str::to_owned),
+						custom_status_emoji: None,
 						activities: vec![],
 						clients: model::ClientPlatforms::default(),
 					}],
@@ -6227,6 +6278,7 @@ mod composer_tests {
 					nick: None,
 					status: Some("online".into()),
 					custom_status: None,
+					custom_status_emoji: None,
 					activities: vec![],
 					clients: model::ClientPlatforms::default(),
 				}))],
@@ -6257,6 +6309,10 @@ mod composer_tests {
 							asset: Id(9002),
 						}),
 						small_image: None,
+						large_text: None,
+						small_text: None,
+						party_size: None,
+						sync_id: None,
 						ends_at: None,
 						started_at: None,
 					}]
@@ -6270,6 +6326,7 @@ mod composer_tests {
 							user: user.id,
 							status: Some("online".into()),
 							custom_status: None,
+							custom_status_emoji: None,
 							activities,
 							clients: model::ClientPlatforms::default(),
 						}],
@@ -6280,6 +6337,7 @@ mod composer_tests {
 						status: model::Patch::Value("online".into()),
 						activities: model::Patch::Value(activities),
 						custom_status: model::Patch::Absent,
+						custom_status_emoji: model::Patch::Absent,
 						clients: model::Patch::Absent,
 					}])
 				};
@@ -7245,6 +7303,7 @@ pub fn debug_member_voice_status_check(mut state: State, mut private: State) {
 			nick: None,
 			status: Some("online".into()),
 			custom_status: Some("Synthetic status".into()),
+			custom_status_emoji: None,
 			activities: vec![],
 			clients: Default::default(),
 		}))],
@@ -7273,6 +7332,7 @@ pub fn debug_member_voice_status_check(mut state: State, mut private: State) {
 		user: user.id,
 		status: Some("online".into()),
 		custom_status: Some("Synthetic status".into()),
+		custom_status_emoji: None,
 		activities: vec![],
 		clients: Default::default(),
 	});

@@ -539,6 +539,7 @@ mod tests {
 			mention_roles: vec![],
 			mention_everyone: false,
 			suppress_notifications: false,
+			tts: false,
 			mentions: vec![],
 			reactions: Some(vec![]),
 			reply_preview: None,

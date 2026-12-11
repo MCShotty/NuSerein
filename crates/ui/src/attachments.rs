@@ -1034,6 +1034,17 @@ pub fn show(
 	);
 }
 
+const SHOW_UPLOADED_MEDIA_KEY: &str = "attachments-show-uploaded-media";
+
+pub(crate) fn set_show_uploaded_media(ctx: &egui::Context, show: bool) {
+	ctx.data_mut(|data| data.insert_temp(egui::Id::unique(SHOW_UPLOADED_MEDIA_KEY), show));
+}
+
+fn showing_uploaded_media(ctx: &egui::Context) -> bool {
+	ctx.data(|data| data.get_temp::<bool>(egui::Id::unique(SHOW_UPLOADED_MEDIA_KEY)))
+		.unwrap_or(true)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn show_subset(
 	ui: &mut egui::Ui,
@@ -1049,9 +1060,12 @@ pub(crate) fn show_subset(
 	surface: &mut crate::select::Surface,
 	card_surface: design::MessageCardSurface,
 ) {
+	let show_media = showing_uploaded_media(ui.ctx());
 	let fingerprint = message_media_fingerprint(message);
-	for group in attachments.chunk_by(|a, b| a.is_image() == b.is_image()) {
-		if group[0].is_image() {
+	for group in
+		attachments.chunk_by(|a, b| (show_media && a.is_image()) == (show_media && b.is_image()))
+	{
+		if show_media && group[0].is_image() {
 			let (columns, size) = image_layout(group.len(), ui.available_width());
 			ui.scope(|ui| {
 				ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
@@ -1240,7 +1254,7 @@ pub(crate) fn show_subset(
 						ui.add_space(6.0);
 						return;
 					}
-					if attachment.is_video() {
+					if show_media && attachment.is_video() {
 						let response = video.show(ui, message, attachment, download, opening, demo);
 						surface.keep(&response);
 						media_context_menu(&response, attachment, download, opening, demo);
@@ -3059,6 +3073,7 @@ mod tests {
 			author_roles: vec![],
 			mention_roles: vec![],
 			mention_everyone: false,
+			tts: false,
 			suppress_notifications: false,
 			mentions: vec![],
 			edited: false,

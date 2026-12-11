@@ -1,16 +1,25 @@
 use crate::{Freshness, Id, State};
-use model::{ClientPlatforms, MemberPresence, Patch, RichActivity};
+use model::{ClientPlatforms, CustomStatusEmoji, MemberPresence, Patch, RichActivity};
 
 pub const MAX_DIRECT_PRESENCES: usize = 256;
 pub const MAX_DIRECT_PRESENCE_BYTES: usize = 512 * 1024;
 
 pub const MAX_LOCAL_GAME_ACTIVITY_BYTES: usize = 4 * 1024;
+pub const MAX_FRIEND_ONLINE_ALERTS: usize = 16;
+
+/// One bounded offline->online notification cue for a friend.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FriendOnlineAlert {
+	pub user: Id,
+	pub name: String,
+}
 
 #[derive(Clone)]
 pub struct Update {
 	pub user: Id,
 	pub status: Patch<String>,
 	pub custom_status: Patch<String>,
+	pub custom_status_emoji: Patch<CustomStatusEmoji>,
 	pub activities: Patch<Vec<RichActivity>>,
 	pub clients: Patch<ClientPlatforms>,
 }
@@ -22,10 +31,13 @@ impl Update {
 		};
 		text(&self.status)
 			+ text(&self.custom_status)
-			+ match &self.activities {
-				Patch::Value(activities) => activity_bytes(activities),
+			+ match &self.custom_status_emoji {
+				Patch::Value(emoji) => emoji.heap_bytes(),
 				_ => 0,
-			}
+			} + match &self.activities {
+			Patch::Value(activities) => activity_bytes(activities),
+			_ => 0,
+		}
 	}
 	pub fn merge(&mut self, mut newer: Self) {
 		if matches!(&newer.status, Patch::Null)
@@ -33,6 +45,7 @@ impl Update {
 		{
 			newer.activities = Patch::Null;
 			newer.custom_status = Patch::Null;
+			newer.custom_status_emoji = Patch::Null;
 			newer.clients = Patch::Null;
 		}
 		if !matches!(newer.status, Patch::Absent) {
@@ -40,6 +53,9 @@ impl Update {
 		}
 		if !matches!(newer.custom_status, Patch::Absent) {
 			self.custom_status = newer.custom_status;
+		}
+		if !matches!(newer.custom_status_emoji, Patch::Absent) {
+			self.custom_status_emoji = newer.custom_status_emoji;
 		}
 		if !matches!(newer.activities, Patch::Absent) {
 			self.activities = newer.activities;
@@ -65,6 +81,15 @@ impl Update {
 					&self.custom_status,
 					previous.and_then(|p| p.custom_status.as_ref()),
 				)
+			},
+			custom_status_emoji: if offline {
+				None
+			} else {
+				match &self.custom_status_emoji {
+					Patch::Absent => previous.and_then(|p| p.custom_status_emoji.clone()),
+					Patch::Null => None,
+					Patch::Value(emoji) => Some(emoji.clone()),
+				}
 			},
 			activities: if offline {
 				vec![]
@@ -104,6 +129,7 @@ fn online(presence: &MemberPresence) -> bool {
 pub fn projected_row_bytes(row: &model::Member, update: &MemberPresence) -> usize {
 	if row.status == update.status
 		&& row.custom_status == update.custom_status
+		&& row.custom_status_emoji == update.custom_status_emoji
 		&& row.activities == update.activities
 		&& row.clients == update.clients
 	{
@@ -112,9 +138,17 @@ pub fn projected_row_bytes(row: &model::Member, update: &MemberPresence) -> usiz
 	row.bytes()
 		- row.status.as_ref().map_or(0, String::capacity)
 		- row.custom_status.as_ref().map_or(0, String::capacity)
+		- row
+			.custom_status_emoji
+			.as_ref()
+			.map_or(0, CustomStatusEmoji::heap_bytes)
 		- activity_bytes(&row.activities)
 		+ update.status.as_ref().map_or(0, String::len)
 		+ update.custom_status.as_ref().map_or(0, String::len)
+		+ update
+			.custom_status_emoji
+			.as_ref()
+			.map_or(0, |emoji| emoji.name.len())
 		+ update.activities.len() * size_of::<RichActivity>()
 		+ update
 			.activities
@@ -123,6 +157,9 @@ pub fn projected_row_bytes(row: &model::Member, update: &MemberPresence) -> usiz
 				a.name.len()
 					+ a.details.as_ref().map_or(0, String::len)
 					+ a.state.as_ref().map_or(0, String::len)
+					+ a.large_text.as_ref().map_or(0, String::len)
+					+ a.small_text.as_ref().map_or(0, String::len)
+					+ a.sync_id.as_ref().map_or(0, String::len)
 					+ [&a.image, &a.small_image]
 						.into_iter()
 						.flatten()
@@ -245,8 +282,28 @@ impl State {
 			if index.is_some_and(|i| self.direct_presences[i] == resolved) {
 				continue;
 			}
-			membership_changed |=
-				index.is_some_and(|i| online(&self.direct_presences[i])) != online(&resolved);
+			let was_online = index.is_some_and(|i| online(&self.direct_presences[i]));
+			let now_online = online(&resolved);
+			membership_changed |= was_online != now_online;
+			// Emit a bounded friend-online alert on live offline -> online transitions.
+			if !was_online
+				&& now_online
+				&& !self.demo
+				&& updates.len() == 1
+				&& let Some(friend) = self.friend(update.user)
+			{
+				let name = self
+					.friend_nickname(update.user)
+					.map(str::to_owned)
+					.unwrap_or_else(|| friend.name.clone());
+				if self.friend_online_alerts.len() >= MAX_FRIEND_ONLINE_ALERTS {
+					self.friend_online_alerts.pop_front();
+				}
+				self.friend_online_alerts.push_back(FriendOnlineAlert {
+					user: update.user,
+					name,
+				});
+			}
 			if let Some(index) = index {
 				retained_bytes -= self.direct_presences.remove(index).heap_bytes();
 			}
@@ -296,6 +353,7 @@ impl State {
 				if let Some(presence) = presence {
 					if row.status == presence.status
 						&& row.custom_status == presence.custom_status
+						&& row.custom_status_emoji == presence.custom_status_emoji
 						&& row.activities == presence.activities
 						&& row.clients == presence.clients
 					{
@@ -309,14 +367,22 @@ impl State {
 				} else {
 					bytes -= row.status.as_ref().map_or(0, String::capacity)
 						+ row.custom_status.as_ref().map_or(0, String::capacity)
+						+ row
+							.custom_status_emoji
+							.as_ref()
+							.map_or(0, CustomStatusEmoji::heap_bytes)
 						+ activity_bytes(&row.activities);
 				}
 				row.status = presence.and_then(|p| p.status.clone());
 				row.custom_status = presence.and_then(|p| p.custom_status.clone());
+				row.custom_status_emoji = presence.and_then(|p| p.custom_status_emoji.clone());
 				row.activities = presence.map_or_else(Vec::new, |p| p.activities.clone());
 				row.clients = presence.map_or_default(|p| p.clients);
 			}
 		}
+	}
+	pub fn take_friend_online_alert(&mut self) -> Option<FriendOnlineAlert> {
+		self.friend_online_alerts.pop_front()
 	}
 	pub(crate) fn prune_direct_presence(&mut self) {
 		self.direct_presence_bytes = None;
@@ -341,6 +407,7 @@ impl State {
 		self.direct_presences.clear();
 		self.direct_presences.shrink_to_fit();
 		self.direct_presence_bytes = None;
+		self.friend_online_alerts.clear();
 	}
 	pub(crate) fn apply_member_presence(
 		&mut self,
@@ -403,11 +470,13 @@ impl State {
 			if let Some(update) = updates.iter().find(|update| update.user == row.user.id)
 				&& (row.status != update.status
 					|| row.custom_status != update.custom_status
+					|| row.custom_status_emoji != update.custom_status_emoji
 					|| row.activities != update.activities
 					|| row.clients != update.clients)
 			{
 				row.status = update.status.clone();
 				row.custom_status = update.custom_status.clone();
+				row.custom_status_emoji = update.custom_status_emoji.clone();
 				row.activities = update.activities.clone();
 				row.clients = update.clients;
 				changed = true;
@@ -487,6 +556,7 @@ mod tests {
 						nick: None,
 						status: Some("online".into()),
 						custom_status: None,
+						custom_status_emoji: None,
 						activities: vec![],
 						clients: ClientPlatforms::default(),
 					})),
@@ -525,6 +595,7 @@ mod tests {
 			user: Id(user),
 			status: status.map(str::to_owned),
 			custom_status: custom.map(str::to_owned),
+			custom_status_emoji: None,
 			activities: vec![],
 			clients: ClientPlatforms::default(),
 		}
@@ -596,6 +667,10 @@ mod tests {
 			state: None,
 			image: None,
 			small_image: None,
+			large_text: None,
+			small_text: None,
+			party_size: None,
+			sync_id: None,
 			ends_at: None,
 			started_at: None,
 		};
@@ -870,6 +945,7 @@ mod tests {
 					user: Id(2),
 					status: Some(status),
 					custom_status: None,
+					custom_status_emoji: None,
 					activities: vec![],
 					clients: ClientPlatforms::default(),
 				}]
@@ -881,6 +957,7 @@ mod tests {
 					user: Id(2),
 					status: None,
 					custom_status: Some(custom),
+					custom_status_emoji: None,
 					activities: vec![],
 					clients: ClientPlatforms::default(),
 				}]
@@ -1013,6 +1090,7 @@ mod tests {
 				user: row.user.id,
 				status: row.status.clone(),
 				custom_status: row.custom_status.clone(),
+				custom_status_emoji: None,
 				activities: vec![activity],
 				clients: row.clients,
 			};
@@ -1154,6 +1232,7 @@ mod tests {
 			status,
 			activities,
 			custom_status: Patch::Absent,
+			custom_status_emoji: Patch::Absent,
 			clients: Patch::Absent,
 		}
 	}
@@ -1170,6 +1249,7 @@ mod tests {
 				user: Id(2),
 				status: Patch::Value("online".into()),
 				custom_status: Patch::Absent,
+				custom_status_emoji: Patch::Absent,
 				activities: Patch::Absent,
 				clients: Patch::Value(clients),
 			}]),
@@ -1202,6 +1282,10 @@ mod tests {
 			state: None,
 			image: None,
 			small_image: None,
+			large_text: None,
+			small_text: None,
+			party_size: None,
+			sync_id: None,
 			ends_at: None,
 			started_at: None,
 		}

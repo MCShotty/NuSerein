@@ -175,6 +175,7 @@ impl Calls {
 			nick: member.nick.map(|n| n.chars().take(128).collect()),
 			status: None,
 			custom_status: None,
+			custom_status_emoji: None,
 			activities: vec![],
 			clients: model::ClientPlatforms::default(),
 		})

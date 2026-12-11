@@ -243,11 +243,13 @@ impl MessagingUi {
 	}
 	pub(super) fn accessibility_settings(&mut self, ui: &mut egui::Ui) {
 		let mut preferences = self.reading_preferences;
+		let before_appearance = self.appearance;
 		design::group(
 			ui,
 			&crate::i18n::translate("accessibility-text-and-display"),
 			|ui| {
 				self.zoom_row(ui, &mut preferences);
+				design::card_divider(ui);
 				design::switch(
 					ui,
 					&crate::i18n::translate(
@@ -255,6 +257,42 @@ impl MessagingUi {
 					),
 					Some(&crate::i18n::translate("accessibility-compact-description")),
 					&mut preferences.compact_messages,
+				);
+				design::card_divider(ui);
+				design::slider_row(
+					ui,
+					"appearance-color-saturation",
+					Some("appearance-color-saturation-desc"),
+					&mut self.appearance.color_saturation,
+					0..=100,
+					"%",
+				);
+				design::card_divider(ui);
+				design::row(
+					ui,
+					"appearance-role-color-mode",
+					Some("appearance-role-color-mode-desc"),
+					|ui| {
+						egui::ComboBox::from_id_salt("a11y-role-color-mode")
+							.width(ui.available_width().min(220.0))
+							.selected_text(role_color_mode_label(self.appearance.role_color_mode))
+							.show_ui(ui, |ui| {
+								for mode in model::RoleColorMode::ALL {
+									ui.selectable_value(
+										&mut self.appearance.role_color_mode,
+										mode,
+										role_color_mode_label(mode),
+									);
+								}
+							});
+					},
+				);
+				design::card_divider(ui);
+				design::switch(
+					ui,
+					"appearance-always-underline-links",
+					Some("appearance-always-underline-links-desc"),
+					&mut self.appearance.always_underline_links,
 				);
 			},
 		);
@@ -264,14 +302,28 @@ impl MessagingUi {
 			|ui| {
 				if design::switch(
 					ui,
-					"accessibility-reduce-interface-motion",
-					Some("accessibility-reduce-interface-motion-description"),
-					&mut self.reduce_interface_motion,
+					"accessibility-sync-os-reduced-motion",
+					Some("accessibility-sync-os-reduced-motion-desc"),
+					&mut self.appearance.sync_os_reduced_motion,
 				)
 				.changed()
 				{
-					design::set_reduced_motion(ui.ctx(), self.reduce_interface_motion);
+					design::set_reduced_motion(ui.ctx(), self.effective_reduced_motion());
 				}
+				design::card_divider(ui);
+				ui.add_enabled_ui(!self.appearance.sync_os_reduced_motion, |ui| {
+					if design::switch(
+						ui,
+						"accessibility-reduce-interface-motion",
+						Some("accessibility-reduce-interface-motion-description"),
+						&mut self.reduce_interface_motion,
+					)
+					.changed()
+					{
+						design::set_reduced_motion(ui.ctx(), self.effective_reduced_motion());
+					}
+				});
+				design::card_divider(ui);
 				design::switch(
 					ui,
 					&crate::i18n::translate("accessibility-animate-artwork"),
@@ -280,6 +332,49 @@ impl MessagingUi {
 					)),
 					&mut preferences.animate_gifs,
 				);
+				design::card_divider(ui);
+				design::row(
+					ui,
+					"accessibility-emoji-animation",
+					Some("accessibility-emoji-animation-desc"),
+					|ui| {
+						egui::ComboBox::from_id_salt("a11y-emoji-animation")
+							.width(ui.available_width().min(200.0))
+							.selected_text(animation_policy_label(self.appearance.emoji_animation))
+							.show_ui(ui, |ui| {
+								for policy in model::AnimationPolicy::ALL {
+									ui.selectable_value(
+										&mut self.appearance.emoji_animation,
+										policy,
+										animation_policy_label(policy),
+									);
+								}
+							});
+					},
+				);
+				design::card_divider(ui);
+				design::row(
+					ui,
+					"accessibility-sticker-animation",
+					Some("accessibility-sticker-animation-desc"),
+					|ui| {
+						egui::ComboBox::from_id_salt("a11y-sticker-animation")
+							.width(ui.available_width().min(200.0))
+							.selected_text(animation_policy_label(
+								self.appearance.sticker_animation,
+							))
+							.show_ui(ui, |ui| {
+								for policy in model::AnimationPolicy::ALL {
+									ui.selectable_value(
+										&mut self.appearance.sticker_animation,
+										policy,
+										animation_policy_label(policy),
+									);
+								}
+							});
+					},
+				);
+				design::card_divider(ui);
 				design::switch(
 					ui,
 					&crate::i18n::translate("reading-chat-reading-settings-smooth-scrolling"),
@@ -296,10 +391,30 @@ impl MessagingUi {
 				);
 			},
 		);
+		if self.appearance != before_appearance {
+			design::apply_appearance(&self.appearance);
+			design::apply(ui.ctx());
+		}
 		if preferences != self.reading_preferences {
 			self.apply_reading_preferences(ui.ctx(), preferences);
 		}
 	}
+}
+
+pub(super) fn role_color_mode_label(mode: model::RoleColorMode) -> String {
+	tr(match mode {
+		model::RoleColorMode::InNames => "appearance-role-color-in-names",
+		model::RoleColorMode::NextToNames => "appearance-role-color-next-to-names",
+		model::RoleColorMode::Hidden => "appearance-role-color-hidden",
+	})
+}
+
+pub(super) fn animation_policy_label(policy: model::AnimationPolicy) -> String {
+	tr(match policy {
+		model::AnimationPolicy::Always => "accessibility-animation-always",
+		model::AnimationPolicy::OnHover => "accessibility-animation-hover",
+		model::AnimationPolicy::Never => "accessibility-animation-never",
+	})
 }
 
 fn optional_toggle(ui: &mut egui::Ui, key: &'static str, current: Option<bool>) -> Option<bool> {

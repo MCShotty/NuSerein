@@ -979,6 +979,7 @@ mod tests {
 				mention_roles: vec![],
 				mention_everyone: false,
 				suppress_notifications: false,
+				tts: false,
 				mentions: Vec::new(),
 				embeds_suppressed: false,
 			};

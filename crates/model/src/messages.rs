@@ -92,6 +92,8 @@ pub struct Message {
 	pub mention_roles: Vec<Id>,
 	pub mention_everyone: bool,
 	pub suppress_notifications: bool,
+	/// Documented Discord message `tts` flag for text-to-speech playback scope.
+	pub tts: bool,
 	pub edited: bool,
 	pub edited_at: Option<i128>,
 	pub revision: u64,

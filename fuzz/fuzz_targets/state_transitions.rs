@@ -126,6 +126,7 @@ fn message(id: Id, channel: Id, content: String) -> Message {
 		mention_roles: vec![],
 		mention_everyone: false,
 		suppress_notifications: false,
+		tts: false,
 		mentions: vec![],
 		embeds_suppressed: false,
 	}
@@ -657,6 +658,7 @@ fuzz_target!(|data: &[u8]| {
 						nick: Some("Refreshed nickname".into()),
 						status: None,
 						custom_status: None,
+						custom_status_emoji: None,
 						activities: vec![],
 						clients: Default::default(),
 					}],

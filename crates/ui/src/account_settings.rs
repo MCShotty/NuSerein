@@ -79,20 +79,30 @@ impl MessagingUi {
 						&crate::i18n::translate("account-settings-username"),
 						&overview.username,
 					);
+					let hide_personal = self.streamer_mode_hides_personal_info();
+					if hide_personal {
+						self.settings.account.conceal();
+					}
 					design::row(
 						ui,
 						&crate::i18n::translate("account-settings-user-id"),
 						None,
 						|ui| {
 							ui.horizontal_wrapped(|ui| {
-								ui.label(overview.user.id.to_string());
-								if design::text_action(
-									ui,
-									&crate::i18n::translate("account-settings-copy"),
-								)
-								.clicked()
-								{
-									ui.ctx().copy_text(overview.user.id.to_string());
+								if hide_personal {
+									ui.label(crate::i18n::translate(
+										"streamer-mode-hidden-personal",
+									));
+								} else {
+									ui.label(overview.user.id.to_string());
+									if design::text_action(
+										ui,
+										&crate::i18n::translate("account-settings-copy"),
+									)
+									.clicked()
+									{
+										ui.ctx().copy_text(overview.user.id.to_string());
+									}
 								}
 							});
 						},
@@ -102,12 +112,14 @@ impl MessagingUi {
 						&crate::i18n::translate("account-settings-email"),
 						overview.email.as_deref(),
 						&mut self.settings.account.email_revealed,
+						hide_personal,
 					);
 					private_row(
 						ui,
 						&crate::i18n::translate("account-settings-phone"),
 						overview.phone.as_deref(),
 						&mut self.settings.account.phone_revealed,
+						hide_personal,
 					);
 					detail_row(
 						ui,
@@ -443,16 +455,24 @@ fn detail_row(ui: &mut egui::Ui, label: &str, value: &str) {
 		ui.add(egui::Label::new(value).wrap());
 	});
 }
-fn private_row(ui: &mut egui::Ui, label: &str, value: Option<&str>, revealed: &mut bool) {
+fn private_row(
+	ui: &mut egui::Ui,
+	label: &str,
+	value: Option<&str>,
+	revealed: &mut bool,
+	hide_personal: bool,
+) {
 	design::row(ui, label, None, |ui| {
 		ui.horizontal_wrapped(|ui| {
 			let text = match value {
+				Some(_) if hide_personal => crate::i18n::translate("streamer-mode-hidden-personal"),
 				Some(value) if *revealed => value.to_owned(),
 				Some(_) => crate::i18n::translate("account-settings-hidden"),
 				None => crate::i18n::translate("account-settings-not-added"),
 			};
 			ui.add(egui::Label::new(text).wrap());
 			if value.is_some()
+				&& !hide_personal
 				&& design::text_action(
 					ui,
 					&crate::i18n::translate(if *revealed {

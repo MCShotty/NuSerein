@@ -1994,6 +1994,7 @@ mod tests {
 			author_roles: vec![],
 			mention_roles: vec![],
 			mention_everyone: false,
+			tts: false,
 			suppress_notifications: false,
 			mentions: Vec::new(),
 			embeds_suppressed: false,

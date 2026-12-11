@@ -628,66 +628,76 @@ impl MessagingUi {
 								let icon_role = guild
 									.and_then(|guild| state.guild_roles(guild))
 									.and_then(|roles| mentions::member_icon_role(roles, role_ids));
-								let mut show_name = |ui: &mut egui::Ui| {
-									ui.allocate_ui_with_layout(
-										egui::vec2(ui.available_width(), 18.0),
-										egui::Layout::left_to_right(egui::Align::Center),
-										|ui| {
-											ui.spacing_mut().item_spacing.x = 5.0;
-											let server_tag = member.user.primary_guild.as_deref();
-											let trailing =
-												profiles::server_tag_width(ui, server_tag)
-													+ if server_tag.is_some() { 5.0 } else { 0.0 }
-													+ if icon_role.is_some() { 21.0 } else { 0.0 };
-											crate::name_styles::in_row(
-												response.contains_pointer() || response.has_focus(),
-												|| {
-													account_badge::name(
+								let show_name =
+									|ui: &mut egui::Ui, avatars: &mut crate::avatars::Avatars| {
+										ui.allocate_ui_with_layout(
+											egui::vec2(ui.available_width(), 18.0),
+											egui::Layout::left_to_right(egui::Align::Center),
+											|ui| {
+												ui.spacing_mut().item_spacing.x = 5.0;
+												let server_tag =
+													member.user.primary_guild.as_deref();
+												let trailing =
+													profiles::server_tag_width(ui, server_tag)
+														+ if server_tag.is_some() {
+															5.0
+														} else {
+															0.0
+														} + if icon_role.is_some() {
+														21.0
+													} else {
+														0.0
+													};
+												crate::name_styles::in_row(
+													response.contains_pointer()
+														|| response.has_focus(),
+													|| {
+														account_badge::name(
+															ui,
+															&member.user,
+															name,
+															15.0,
+															(
+																text_color,
+																role_colors,
+																if response.hovered()
+																	|| response.has_focus()
+																{
+																	colors.hover
+																} else {
+																	colors.sidebar
+																},
+															),
+															egui::Sense::hover(),
+															trailing,
+														)
+													},
+												);
+												if let Some(role) = icon_role {
+													mentions::show_role_icon(
+														ui, avatars, role, 16.0, state.demo,
+													);
+												}
+												if let Some(tag) = server_tag {
+													profiles::server_tag_with_state(
 														ui,
-														&member.user,
-														name,
-														15.0,
-														(
-															text_color,
-															role_colors,
-															if response.hovered()
-																|| response.has_focus()
-															{
-																colors.hover
-															} else {
-																colors.sidebar
-															},
-														),
-														egui::Sense::hover(),
-														trailing,
-													)
-												},
-											);
-											if let Some(role) = icon_role {
-												mentions::show_role_icon(
-													ui,
-													&mut self.avatars,
-													role,
-													16.0,
-													state.demo,
-												);
-											}
-											if let Some(tag) = server_tag {
-												profiles::server_tag(
-													ui,
-													tag,
-													&mut self.avatars,
-													state.demo,
-												);
-											}
-										},
-									);
-								};
-								if subtitle.is_some() || in_voice {
+														tag,
+														Some(state),
+														avatars,
+														state.demo,
+													);
+												}
+											},
+										);
+									};
+								let status_emoji =
+									profiles::custom_status_emoji(state, member.user.id, guild)
+										.or(member.custom_status_emoji.as_ref());
+								if subtitle.is_some() || status_emoji.is_some() || in_voice {
 									ui.vertical(|ui| {
 										ui.spacing_mut().item_spacing.y = 1.0;
 										ui.spacing_mut().interact_size.y = 0.0;
-										show_name(ui);
+										show_name(ui, &mut self.avatars);
 										ui.allocate_ui_with_layout(
 											egui::vec2(ui.available_width(), 14.0),
 											egui::Layout::left_to_right(egui::Align::Center),
@@ -698,9 +708,22 @@ impl MessagingUi {
 												profiles::voice_badge(
 													ui,
 													in_voice,
-													subtitle.is_some(),
+													subtitle.is_some() || status_emoji.is_some(),
 												);
-												if let Some(subtitle) = subtitle {
+												if let Some(emoji) = status_emoji
+													&& (custom.is_some() || subtitle.is_none())
+												{
+													profiles::custom_status_row(
+														ui,
+														&mut self.avatars,
+														state.demo,
+														Some(emoji),
+														custom.or(subtitle.as_deref()),
+														12.0,
+														colors.muted,
+														false,
+													);
+												} else if let Some(subtitle) = subtitle {
 													if activities
 														.first()
 														.is_some_and(profiles::is_spotify)
@@ -723,7 +746,7 @@ impl MessagingUi {
 										);
 									});
 								} else {
-									show_name(ui);
+									show_name(ui, &mut self.avatars);
 								}
 								user_menu::show(
 									&response,
@@ -1278,26 +1301,55 @@ impl MessagingUi {
 												|| language.text("your-account"),
 												|u| u.name.clone(),
 											);
-											let status_text =
-												if !self.own_presence.custom_status.is_empty() {
-													self.own_presence.custom_status.clone()
-												} else if let Some(game) = self
-													.own_game
-													.as_deref()
-													.filter(|_| self.share_game_activity)
-												{
-													game.to_owned()
-												} else if state.demo {
-													language.text("offline-preview")
-												} else if state.gateway_connected {
-													language.text(
-														account_menu::presence_status_key(
-															self.own_presence.status,
+											let status_text = if self
+												.own_presence
+												.has_custom_status()
+											{
+												match (
+													self.own_presence.emoji.as_ref(),
+													(!self.own_presence.custom_status.is_empty())
+														.then_some(
+															self.own_presence
+																.custom_status
+																.as_str(),
 														),
-													)
-												} else {
-													language.text("reconnecting")
-												};
+												) {
+													(Some(emoji), Some(text))
+														if emoji.id.is_none()
+															&& !text.starts_with(&emoji.name) =>
+													{
+														format!("{} {text}", emoji.name)
+													}
+													(Some(emoji), Some(text))
+														if emoji.id.is_some() =>
+													{
+														format!(":{}: {text}", emoji.name)
+													}
+													(Some(emoji), None) => {
+														if emoji.id.is_some() {
+															format!(":{}:", emoji.name)
+														} else {
+															emoji.name.clone()
+														}
+													}
+													(_, Some(text)) => text.to_owned(),
+													(None, None) => String::new(),
+												}
+											} else if let Some(game) = self
+												.own_game
+												.as_deref()
+												.filter(|_| self.share_game_activity)
+											{
+												game.to_owned()
+											} else if state.demo {
+												language.text("offline-preview")
+											} else if state.gateway_connected {
+												language.text(account_menu::presence_status_key(
+													self.own_presence.status,
+												))
+											} else {
+												language.text("reconnecting")
+											};
 											let identity = ui
 												.vertical(|ui| {
 													ui.spacing_mut().item_spacing.y = 0.0;

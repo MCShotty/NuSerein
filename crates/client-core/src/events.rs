@@ -206,6 +206,23 @@ pub enum Event {
 		request: u64,
 		result: Result<Box<model::account_settings::Connections>, auth::Failure>,
 	},
+	AuthorizedApps {
+		user: Id,
+		request: u64,
+		result: Result<Box<model::account_settings::AuthorizedApps>, auth::Failure>,
+	},
+	AuthSessions {
+		user: Id,
+		request: u64,
+		result: Result<Box<model::account_settings::AuthSessions>, auth::Failure>,
+	},
+	AuthSessionHash(Option<String>),
+	PrimaryGuildUpdated {
+		user: Id,
+		request: u64,
+		guild: Option<Id>,
+		result: Result<Option<model::ClanTag>, auth::Failure>,
+	},
 	Voice(voice::Event),
 	ChannelCreated(Channel),
 	ChannelRestored(Channel),
@@ -514,9 +531,9 @@ impl Event {
 					.as_ref()
 					.map_or(0, |(u, n)| u.heap_bytes() + n.capacity()),
 				Self::UserAction(user_actions::Event::Written {
-					action: user_actions::Action::AddFriend { username },
+					action: user_actions::Action::AddFriend { username, note },
 					..
-				}) => username.capacity(),
+				}) => username.capacity() + note.as_ref().map_or(0, String::capacity),
 				Self::UserAction(user_actions::Event::Written {
 					action:
 						user_actions::Action::Note { text, .. }
@@ -663,6 +680,18 @@ impl Event {
 				Self::AccountConnections { result, .. } => {
 					result.as_ref().map_or(0, |connections| connections.bytes())
 				}
+				Self::AuthorizedApps { result, .. } => {
+					result.as_ref().map_or(0, |apps| apps.bytes())
+				}
+				Self::AuthSessions { result, .. } => {
+					result.as_ref().map_or(0, |sessions| sessions.bytes())
+				}
+				Self::AuthSessionHash(hash) => hash.as_ref().map_or(0, String::capacity),
+				Self::PrimaryGuildUpdated { result, .. } => result.as_ref().map_or(0, |clan| {
+					clan.as_ref().map_or(0, |c| {
+						c.tag.capacity() + c.badge.as_ref().map_or(0, String::capacity)
+					})
+				}),
 				Self::StreamPreview { result, .. } => result.as_ref().map_or(0, String::capacity),
 				Self::BadgeSettings { result, .. } => result
 					.as_ref()

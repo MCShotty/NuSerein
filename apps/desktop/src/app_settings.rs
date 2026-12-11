@@ -95,6 +95,15 @@ impl Settings {
 			soundboard_volume: ui.voice_soundboard_volume(),
 			stream_volumes: ui.voice_stream_volume_overrides(),
 			stream_muted: ui.voice_stream_mutes().to_vec(),
+			streamer_mode: ui.streamer_mode,
+			appearance: ui.appearance,
+			auto_idle_minutes: ui.auto_idle_minutes,
+			friend_online_overrides: ui
+				.friend_online_overrides
+				.iter()
+				.take(256)
+				.map(|id| id.0)
+				.collect(),
 		};
 		if value != self.current {
 			self.state.touched = true;
@@ -160,6 +169,18 @@ impl Settings {
 		ui.set_voice_soundboard_volume(value.soundboard_volume);
 		ui.set_voice_stream_volume_overrides(&value.stream_volumes);
 		ui.set_voice_stream_mutes(&value.stream_muted);
+		ui.streamer_mode = value.streamer_mode;
+		ui.appearance = value.appearance;
+		ui.auto_idle_minutes = value.auto_idle_minutes;
+		ui.friend_online_overrides = value
+			.friend_online_overrides
+			.iter()
+			.take(256)
+			.copied()
+			.filter(|id| *id != 0)
+			.map(model::Id)
+			.collect();
+		ui::design::apply_appearance(&ui.appearance);
 		ui::local_time::set_format(ui.time_format, ui.language);
 		ui::local_time::set_timezone(&ui.time_zone);
 	}
@@ -505,5 +526,49 @@ mod tests {
 			ui.voice_processing.effective().suppression,
 			model::voice_settings::NoiseSuppression::Off
 		);
+	}
+
+	#[test]
+	fn wave_d_preferences_are_observed_and_restored() {
+		let mut settings = Settings::default();
+		let mut ui = ui::MessagingUi::default();
+		ui.streamer_mode.enabled = true;
+		ui.streamer_mode.auto_detect = false;
+		ui.streamer_mode.hide_invite_links = false;
+		ui.appearance.chat_font_size = 18;
+		ui.appearance.message_group_spacing = 16;
+		ui.appearance.ui_density = model::UiDensity::Spacious;
+		ui.appearance.color_saturation = 65;
+		ui.appearance.role_color_mode = model::RoleColorMode::NextToNames;
+		ui.appearance.always_underline_links = false;
+		ui.appearance.sync_os_reduced_motion = true;
+		ui.appearance.emoji_animation = model::AnimationPolicy::OnHover;
+		ui.appearance.sticker_animation = model::AnimationPolicy::Never;
+		ui.appearance.show_embeds = false;
+		ui.appearance.spoiler_policy = model::SpoilerPolicy::ModeratedServers;
+		ui.auto_idle_minutes = 15;
+		ui.notification_options.hide_message_preview = true;
+		ui.notification_options.taskbar_flash = false;
+		ui.notification_options.friend_online_notifications = true;
+		ui.notification_options.tts_rate_percent = 150;
+		ui.notification_options.tts_scope = model::notification_preferences::TtsScope::AllChannels;
+		ui.friend_online_overrides.insert(model::Id(42));
+		settings.observe(&ui);
+		assert!(settings.state.dirty);
+		assert!(!settings.state.failed);
+		assert_eq!(settings.current.streamer_mode, ui.streamer_mode);
+		assert_eq!(settings.current.appearance, ui.appearance);
+		assert_eq!(settings.current.auto_idle_minutes, 15);
+		assert_eq!(settings.current.friend_online_overrides, vec![42]);
+
+		let mut restored = ui::MessagingUi::default();
+		settings.apply(&mut restored);
+		assert_eq!(restored.streamer_mode, ui.streamer_mode);
+		assert_eq!(restored.appearance, ui.appearance);
+		assert_eq!(restored.auto_idle_minutes, 15);
+		assert_eq!(restored.notification_options, ui.notification_options);
+		assert!(restored.friend_online_overrides.contains(&model::Id(42)));
+		// Restore global appearance defaults so parallel tests see defaults.
+		ui::design::apply_appearance(&model::AppearancePreferences::default());
 	}
 }

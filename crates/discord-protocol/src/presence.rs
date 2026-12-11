@@ -1,6 +1,8 @@
 //! Only identity, scope and bounded status/activity metadata survive presence decoding.
 use crate::DecodeError;
-use model::{ActivityImage, ClientPlatforms, Id, MAX_RICH_ACTIVITIES, Patch, RichActivity};
+use model::{
+	ActivityImage, ClientPlatforms, CustomStatusEmoji, Id, MAX_RICH_ACTIVITIES, Patch, RichActivity,
+};
 use serde::{
 	Deserialize, Deserializer,
 	de::{MapAccess, SeqAccess, Visitor},
@@ -12,6 +14,7 @@ pub struct PresenceUpdate {
 	pub user: Id,
 	pub status: Patch<String>,
 	pub custom_status: Patch<String>,
+	pub custom_status_emoji: Patch<CustomStatusEmoji>,
 	pub activities: Patch<Vec<RichActivity>>,
 	pub clients: Patch<ClientPlatforms>,
 }
@@ -37,7 +40,11 @@ pub struct ApplicationIcon {
 
 /// Activity payloads are consumed one at a time; only bounded display metadata survives.
 #[derive(Default)]
-pub struct Activities(pub(crate) Option<String>, pub Vec<RichActivity>);
+pub struct Activities(
+	pub(crate) Option<String>,
+	pub(crate) Option<CustomStatusEmoji>,
+	pub Vec<RichActivity>,
+);
 
 // Derived structs also accept positional arrays; wire activities and emoji must be objects.
 struct Object<T>(T);
@@ -94,6 +101,10 @@ struct Activity {
 	#[serde(default)]
 	assets: Option<Object<Assets>>,
 	#[serde(default)]
+	party: Option<Object<Party>>,
+	#[serde(default)]
+	sync_id: Option<Text<128>>,
+	#[serde(default)]
 	timestamps: Option<Object<Timestamps>>,
 }
 #[derive(Deserialize)]
@@ -109,6 +120,15 @@ struct Assets {
 	large_image: Option<Text<4096>>,
 	#[serde(default)]
 	small_image: Option<Text<4096>>,
+	#[serde(default)]
+	large_text: Option<Text<4096>>,
+	#[serde(default)]
+	small_text: Option<Text<4096>>,
+}
+#[derive(Deserialize)]
+struct Party {
+	#[serde(default)]
+	size: Option<[u32; 2]>,
 }
 #[derive(Deserialize)]
 struct Emoji {
@@ -116,6 +136,8 @@ struct Emoji {
 	name: Option<Text<128>>,
 	#[serde(default)]
 	id: Option<Id>,
+	#[serde(default)]
+	animated: bool,
 }
 impl Activity {
 	fn images(&self) -> (Option<ActivityImage>, Option<ActivityImage>) {
@@ -169,6 +191,25 @@ impl Activity {
 			(!text.is_empty()).then(|| text.to_owned())
 		};
 		let (image, small_image) = self.images();
+		let assets = self.assets.as_ref().map(|assets| &assets.0);
+		let large_text = assets
+			.and_then(|assets| assets.large_text.as_ref())
+			.and_then(normalize);
+		let small_text = assets
+			.and_then(|assets| assets.small_text.as_ref())
+			.and_then(normalize);
+		let party_size = self
+			.party
+			.as_ref()
+			.and_then(|party| party.0.size)
+			.filter(|[current, max]| *current > 0 && *max > 0 && current <= max)
+			.map(|[current, max]| (current, max));
+		let sync_id = self
+			.sync_id
+			.as_ref()
+			.map(|value| value.0.trim())
+			.filter(|value| model::valid_sync_id(value))
+			.map(str::to_owned);
 		Some(RichActivity {
 			kind: self.kind,
 			name: self.name.as_ref().and_then(normalize)?,
@@ -176,6 +217,10 @@ impl Activity {
 			state: self.state.as_ref().and_then(normalize),
 			image,
 			small_image,
+			large_text,
+			small_text,
+			party_size,
+			sync_id,
 			ends_at: self.timestamps.as_ref().and_then(|timestamps| {
 				timestamps.0.end.filter(|end| {
 					*end <= model::MAX_ACTIVITY_TIMESTAMP
@@ -189,26 +234,38 @@ impl Activity {
 				.filter(|at| *at <= model::MAX_ACTIVITY_TIMESTAMP),
 		})
 	}
-	fn custom_status(&self) -> Option<String> {
-		let emoji = self
-			.emoji
-			.as_ref()
-			.map(|emoji| &emoji.0)
+	fn custom_status(&self) -> (Option<String>, Option<CustomStatusEmoji>) {
+		let raw_emoji = self.emoji.as_ref().map(|emoji| &emoji.0);
+		let structured_emoji = raw_emoji.and_then(|emoji| {
+			let name = emoji.name.as_ref()?.0.trim();
+			let candidate = match emoji.id {
+				Some(id) => CustomStatusEmoji::custom(id, name, emoji.animated),
+				None => {
+					if name.chars().count() > 8 {
+						return None;
+					}
+					CustomStatusEmoji::unicode(name)
+				}
+			};
+			candidate.valid().then_some(candidate)
+		});
+		let unicode_emoji = raw_emoji
 			.filter(|e| e.id.is_none())
 			.and_then(|e| e.name.as_ref())
 			.map(|name| name.0.as_str())
 			.filter(|name| name.chars().count() <= 8);
 		let state = self.state.as_ref().map(|s| s.0.trim()).unwrap_or_default();
-		let text: String = emoji
+		let text: String = unicode_emoji
 			.into_iter()
 			.flat_map(str::chars)
-			.chain((emoji.is_some() && !state.is_empty()).then_some(' '))
+			.chain((unicode_emoji.is_some() && !state.is_empty()).then_some(' '))
 			.chain(state.chars())
 			.filter(|c| !c.is_control())
 			.take(128)
 			.collect();
 		let text = text.trim();
-		(!text.is_empty()).then(|| text.to_owned())
+		let custom_text = (!text.is_empty()).then(|| text.to_owned());
+		(custom_text, structured_emoji)
 	}
 }
 impl<'de> Deserialize<'de> for Activities {
@@ -221,6 +278,7 @@ impl<'de> Deserialize<'de> for Activities {
 			}
 			fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Activities, A::Error> {
 				let mut custom = None;
+				let mut custom_emoji = None;
 				let mut rich: Vec<RichActivity> = Vec::new();
 				let richness = |activity: &RichActivity| {
 					(
@@ -254,7 +312,9 @@ impl<'de> Deserialize<'de> for Activities {
 					}
 					count += 1;
 					if activity.kind == 4 && !found {
-						custom = activity.custom_status();
+						let (text, emoji) = activity.custom_status();
+						custom = text;
+						custom_emoji = emoji;
 						found = true;
 					} else if let Some(activity) = activity.rich_activity() {
 						// ponytail: match display names; retain application identity if same-name games need separating.
@@ -272,7 +332,7 @@ impl<'de> Deserialize<'de> for Activities {
 						}
 					}
 				}
-				Ok(Activities(custom, rich))
+				Ok(Activities(custom, custom_emoji, rich))
 			}
 		}
 		d.deserialize_seq(Bounded)
@@ -356,12 +416,14 @@ pub fn decode(bytes: &[u8]) -> Result<PresenceUpdate, DecodeError> {
 		Patch::Absent => Patch::Absent,
 		_ => Patch::Null,
 	};
-	let (custom_status, activities) = match presence.activities {
-		Patch::Absent => (Patch::Absent, Patch::Absent),
-		Patch::Null => (Patch::Null, Patch::Null),
-		Patch::Value(Activities(custom, rich)) => {
-			(custom.map_or(Patch::Null, Patch::Value), Patch::Value(rich))
-		}
+	let (custom_status, custom_status_emoji, activities) = match presence.activities {
+		Patch::Absent => (Patch::Absent, Patch::Absent, Patch::Absent),
+		Patch::Null => (Patch::Null, Patch::Null, Patch::Null),
+		Patch::Value(Activities(custom, emoji, rich)) => (
+			custom.map_or(Patch::Null, Patch::Value),
+			emoji.map_or(Patch::Null, Patch::Value),
+			Patch::Value(rich),
+		),
 	};
 	let clients = match presence.client_status {
 		Patch::Absent => Patch::Absent,
@@ -373,6 +435,7 @@ pub fn decode(bytes: &[u8]) -> Result<PresenceUpdate, DecodeError> {
 		user,
 		status,
 		custom_status,
+		custom_status_emoji,
 		activities,
 		clients,
 	})
@@ -441,7 +504,7 @@ mod tests {
 					format!(r#"{{"status":"online","activities":{wire}}}"#).as_bytes(),
 				)
 				.unwrap();
-				assert_eq!(snapshot.activities.1, activities);
+				assert_eq!(snapshot.activities.2, activities);
 			}
 		}
 		{
@@ -600,6 +663,10 @@ mod tests {
 					state: None,
 					image: None,
 					small_image: None,
+					large_text: None,
+					small_text: None,
+					party_size: None,
+					sync_id: None,
 					ends_at: None,
 					started_at: None,
 				}]
@@ -848,12 +915,33 @@ mod tests {
 						user: Id(2),
 						status: None,
 						custom_status: snapshot.custom_status(),
-						activities: snapshot.activities.1,
+						custom_status_emoji: snapshot.custom_status_emoji(),
+						activities: snapshot.activities.2,
 						clients,
 					}
 					.valid()
 				);
 			}
+		}
+		{
+			let wire = r#"[{"type":4,"state":"Coding","emoji":{"id":"9001","name":"serein_wave","animated":true}},{"type":0,"name":"Co-op","state":"In lobby","party":{"size":[2,4]},"assets":{"large_text":"Castle Map","small_text":"Ranked"}},{"type":2,"name":"Spotify","details":"Song","state":"Artist","sync_id":"4cOdK2wGLETKBW3PvgPWqT","assets":{"large_text":"Album Name"}}]"#;
+			let decoded = update(wire).unwrap();
+			assert_eq!(decoded.custom_status, Patch::Value("Coding".into()));
+			assert_eq!(
+				decoded.custom_status_emoji,
+				Patch::Value(CustomStatusEmoji::custom(Id(9001), "serein_wave", true))
+			);
+			let Patch::Value(activities) = decoded.activities else {
+				panic!()
+			};
+			assert_eq!(activities.len(), 2);
+			assert_eq!(activities[0].party_size, Some((2, 4)));
+			assert_eq!(activities[0].large_text.as_deref(), Some("Castle Map"));
+			assert_eq!(activities[0].small_text.as_deref(), Some("Ranked"));
+			assert_eq!(
+				activities[1].spotify_track_url().as_deref(),
+				Some("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT")
+			);
 		}
 	}
 

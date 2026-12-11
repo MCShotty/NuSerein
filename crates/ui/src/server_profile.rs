@@ -489,7 +489,7 @@ fn form(
 		"own-server-profile-bio",
 		&mut draft.values.bio,
 		&snapshot.profile.bio,
-		190,
+		model::MAX_PROFILE_BIO_CHARS,
 		true,
 		(nitro, true),
 	);

@@ -637,6 +637,7 @@ mod tests {
 			roles: vec![],
 			status: None,
 			custom_status: None,
+			custom_status_emoji: None,
 			activities: vec![],
 			clients: Default::default(),
 		};
@@ -716,6 +717,7 @@ mod tests {
 			roles: vec![],
 			status: Some("online".into()),
 			custom_status: None,
+			custom_status_emoji: None,
 			activities: vec![],
 			clients: Default::default(),
 		};
@@ -1065,6 +1067,7 @@ mod tests {
 			roles: vec![Id(11)],
 			status: None,
 			custom_status: None,
+			custom_status_emoji: None,
 			activities: vec![],
 			clients: Default::default(),
 		}

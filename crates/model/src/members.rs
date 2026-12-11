@@ -186,8 +186,10 @@ pub struct Member {
 	pub user: User,
 	pub nick: Option<String>,
 	pub status: Option<String>,
-	/// Custom status text with any unicode emoji; bounded, never a rich activity.
+	/// Custom status text; bounded, never a rich activity.
 	pub custom_status: Option<String>,
+	/// Optional Unicode or custom guild emoji attached to the member's custom status.
+	pub custom_status_emoji: Option<crate::CustomStatusEmoji>,
 	pub activities: Vec<RichActivity>,
 	pub clients: ClientPlatforms,
 }
@@ -203,6 +205,10 @@ impl Member {
 				.custom_status
 				.as_deref()
 				.is_none_or(valid_presence_text)
+			&& self
+				.custom_status_emoji
+				.as_ref()
+				.is_none_or(crate::CustomStatusEmoji::valid)
 			&& self.activities.len() <= MAX_RICH_ACTIVITIES
 			&& self.activities.iter().all(RichActivity::valid)
 	}
@@ -222,6 +228,13 @@ impl Member {
 		{
 			self.custom_status = None;
 		}
+		if self
+			.custom_status_emoji
+			.as_ref()
+			.is_some_and(|emoji| !emoji.valid())
+		{
+			self.custom_status_emoji = None;
+		}
 		self.activities.retain(RichActivity::valid);
 		self.activities.truncate(MAX_RICH_ACTIVITIES);
 	}
@@ -232,6 +245,10 @@ impl Member {
 			+ self.nick.as_ref().map_or(0, String::capacity)
 			+ self.status.as_ref().map_or(0, String::capacity)
 			+ self.custom_status.as_ref().map_or(0, String::capacity)
+			+ self
+				.custom_status_emoji
+				.as_ref()
+				.map_or(0, crate::CustomStatusEmoji::heap_bytes)
 			+ self.activities.capacity() * size_of::<RichActivity>()
 			+ self
 				.activities

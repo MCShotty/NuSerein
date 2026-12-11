@@ -81,7 +81,7 @@ mod tests {
 					"missing {label}"
 				);
 			}
-			for label in ["Email", "Advanced", "Friends come online"] {
+			for label in ["Email", "Advanced"] {
 				assert!(!labels.iter().any(|(s, _)| s == label), "stale {label}");
 			}
 			for (label, sound) in [
@@ -196,10 +196,66 @@ impl MessagingUi {
 				),
 				&mut self.notifications_enabled,
 			);
+			design::card_divider(ui);
+			design::switch(
+				ui,
+				"notification-hide-preview",
+				Some("notification-hide-preview-desc"),
+				&mut self.notification_options.hide_message_preview,
+			);
+			design::card_divider(ui);
+			design::switch(
+				ui,
+				"notification-taskbar-flash",
+				Some("notification-taskbar-flash-desc"),
+				&mut self.notification_options.taskbar_flash,
+			);
+			design::card_divider(ui);
+			design::switch(
+				ui,
+				"notification-friend-online",
+				Some("notification-friend-online-desc"),
+				&mut self.notification_options.friend_online_notifications,
+			);
 			if !demo && !self.notification_status.is_empty() {
 				design::hint(ui, self.notification_status);
 			}
 		});
+		design::group(
+			ui,
+			&crate::i18n::translate("notification-tts-heading"),
+			|ui| {
+				design::slider_row(
+					ui,
+					"notification-tts-rate",
+					Some("notification-tts-rate-desc"),
+					&mut self.notification_options.tts_rate_percent,
+					model::notification_preferences::MIN_TTS_RATE_PERCENT
+						..=model::notification_preferences::MAX_TTS_RATE_PERCENT,
+					"%",
+				);
+				design::card_divider(ui);
+				design::row(
+					ui,
+					"notification-tts-scope",
+					Some("notification-tts-scope-desc"),
+					|ui| {
+						egui::ComboBox::from_id_salt("notification-tts-scope")
+							.width(ui.available_width().min(220.0))
+							.selected_text(tts_scope_label(self.notification_options.tts_scope))
+							.show_ui(ui, |ui| {
+								for scope in model::notification_preferences::TtsScope::ALL {
+									ui.selectable_value(
+										&mut self.notification_options.tts_scope,
+										scope,
+										tts_scope_label(scope),
+									);
+								}
+							});
+					},
+				);
+			},
+		);
 		self.settings.notifications.heading(ui, Tab::Sounds);
 		design::card(ui, |ui| {
 			design::slider_row(
@@ -388,4 +444,12 @@ impl MessagingUi {
 			});
 		});
 	}
+}
+
+fn tts_scope_label(scope: model::notification_preferences::TtsScope) -> String {
+	crate::i18n::translate(match scope {
+		model::notification_preferences::TtsScope::AllChannels => "notification-tts-all",
+		model::notification_preferences::TtsScope::CurrentChannel => "notification-tts-current",
+		model::notification_preferences::TtsScope::Never => "notification-tts-never",
+	})
 }

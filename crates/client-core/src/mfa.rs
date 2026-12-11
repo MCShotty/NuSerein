@@ -126,6 +126,11 @@ pub enum Target {
 		form: Box<model::onboarding::Form>,
 		submission: Box<model::onboarding::Submission>,
 	},
+	AccountSessions {
+		user: Id,
+		request: u64,
+		logout: Box<model::account_settings::SessionLogout>,
+	},
 }
 impl Target {
 	pub fn from_command(command: &Command) -> Option<Self> {
@@ -189,6 +194,15 @@ impl Target {
 				form: form.clone(),
 				submission: submission.clone(),
 			}),
+			Command::AuthSessions {
+				user,
+				request,
+				logout: Some(logout),
+			} if logout.valid() => Some(Self::AccountSessions {
+				user: *user,
+				request: *request,
+				logout: Box::new(logout.clone()),
+			}),
 			_ => None,
 		}
 	}
@@ -241,16 +255,22 @@ impl Target {
 					result: Err(failure),
 				})
 			}
+			Self::AccountSessions { user, request, .. } => crate::Event::AuthSessions {
+				user,
+				request,
+				result: Err(failure),
+			},
 		}
 	}
-	pub fn guild(&self) -> Id {
+	pub fn guild(&self) -> Option<Id> {
 		match self {
 			Self::Admin { guild, .. }
 			| Self::Settings { guild, .. }
 			| Self::Delete { guild, .. }
 			| Self::Channel { guild, .. }
 			| Self::Community { guild, .. }
-			| Self::Onboarding { guild, .. } => *guild,
+			| Self::Onboarding { guild, .. } => Some(*guild),
+			Self::AccountSessions { .. } => None,
 		}
 	}
 	pub fn bytes(&self) -> usize {
@@ -263,6 +283,7 @@ impl Target {
 				form, submission, ..
 			} => onboarding_bytes(form, submission),
 			Self::Delete { .. } => 0,
+			Self::AccountSessions { logout, .. } => logout.bytes(),
 		}
 	}
 	fn allowed(&self, state: &State) -> bool {
@@ -301,6 +322,11 @@ impl Target {
 				form,
 				submission,
 			} => state.onboarding_mfa_allowed(*guild, *request, form, submission),
+			Self::AccountSessions {
+				user,
+				request,
+				logout,
+			} => state.auth_sessions_command_allowed(*user, *request, &Some((**logout).clone())),
 		}
 	}
 }
