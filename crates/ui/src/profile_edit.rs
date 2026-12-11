@@ -93,6 +93,38 @@ enum AvatarAction {
 	UndoBanner,
 }
 
+struct CropSession {
+	banner: bool,
+	source: egui::ColorImage,
+	texture: egui::TextureHandle,
+	zoom: f32,
+	/// Normalized pan offset in `[-1.0, 1.0]` across the zoomed excess.
+	pan: egui::Vec2,
+	error: Option<&'static str>,
+}
+
+impl CropSession {
+	fn new(ctx: &egui::Context, banner: bool, source: egui::ColorImage) -> Self {
+		let texture = ctx.load_texture(
+			if banner {
+				"profile-banner-crop-source"
+			} else {
+				"profile-avatar-crop-source"
+			},
+			source.clone(),
+			egui::TextureOptions::LINEAR,
+		);
+		Self {
+			banner,
+			source,
+			texture,
+			zoom: 1.0,
+			pan: egui::Vec2::ZERO,
+			error: None,
+		}
+	}
+}
+
 #[derive(Default)]
 pub(super) struct Editor {
 	generation: Option<u64>,
@@ -106,6 +138,7 @@ pub(super) struct Editor {
 	pub banner_picker: bool,
 	revision: u64,
 	choosing: bool,
+	crop: Option<CropSession>,
 	pending_picture: Option<egui::TextureHandle>,
 	pending_banner: Option<egui::TextureHandle>,
 	/// Local copy of the last saved picture, keyed by the avatar hash the service returned.
@@ -113,7 +146,8 @@ pub(super) struct Editor {
 	saved_banner: Option<(Option<String>, egui::TextureHandle)>,
 }
 impl Editor {
-	/// Result of the native picker. Errors are returned so the caller can toast them.
+	/// Result of the native picker. Animated GIFs preserve raw bytes intact; static images open
+	/// the interactive crop/zoom dialog. Errors are returned so the caller can toast them.
 	pub fn accept_avatar(
 		&mut self,
 		ctx: &egui::Context,
@@ -133,36 +167,197 @@ impl Editor {
 		match result {
 			Ok(Some((uri, image))) => {
 				if !model::valid_avatar_uri(&uri)
-					|| image.size[0] > 512
-					|| image.size[1] > 512
+					|| image.size[0] > 1024
+					|| image.size[1] > 1024
 					|| image.size.contains(&0)
 				{
 					return Err("That picture is too large; choose a simpler image");
 				}
-				let Some(draft) = self.draft.as_mut() else {
+				if self.draft.is_none() {
 					return Ok(());
-				};
-				let texture = ctx.load_texture(
-					if self.banner_picker {
-						"profile-banner-preview"
+				}
+				if uri.starts_with("data:image/gif;base64,") {
+					// Preserve animated GIF bytes untouched instead of flattening through static crop.
+					let texture = ctx.load_texture(
+						if self.banner_picker {
+							"profile-banner-preview"
+						} else {
+							"profile-avatar-preview"
+						},
+						image,
+						egui::TextureOptions::LINEAR,
+					);
+					if let Some(draft) = self.draft.as_mut() {
+						if self.banner_picker {
+							draft.banner = Some(Some(uri));
+							self.pending_banner = Some(texture);
+						} else {
+							draft.avatar = Some(Some(uri));
+							self.pending_picture = Some(texture);
+						}
+					}
+					self.crop = None;
+					self.saved = false;
+				} else {
+					self.crop = Some(CropSession::new(ctx, self.banner_picker, image));
+				}
+				Ok(())
+			}
+			Ok(None) => Ok(()),
+			Err(error) => Err(error),
+		}
+	}
+
+	fn show_crop_dialog(&mut self, ctx: &egui::Context) {
+		let Some(mut crop) = self.crop.take() else {
+			return;
+		};
+		let subtitle = if crop.banner {
+			"profile-crop-banner-subtitle"
+		} else {
+			"profile-crop-avatar-subtitle"
+		};
+		let mut keep = true;
+		let mut applied: Option<(String, egui::ColorImage)> = None;
+		let response = crate::dialog::Dialog::new("profile-image-crop", "profile-crop-title")
+			.subtitle(subtitle)
+			.width(440.0)
+			.show(ctx, |dialog| {
+				dialog.content(|ui| {
+					let colors = design::palette(ui);
+					let viewport_size = if crop.banner {
+						egui::vec2(350.0_f32.min(ui.available_width()), 140.0)
 					} else {
-						"profile-avatar-preview"
-					},
-					image,
-					egui::TextureOptions::LINEAR,
-				);
-				if self.banner_picker {
+						let edge = 240.0_f32.min(ui.available_width());
+						egui::vec2(edge, edge)
+					};
+					ui.vertical_centered(|ui| {
+						let (rect, response) =
+							ui.allocate_exact_size(viewport_size, egui::Sense::click_and_drag());
+						let src_w = crop.source.size[0].max(1) as f32;
+						let src_h = crop.source.size[1].max(1) as f32;
+						let cover_scale =
+							(rect.width() / src_w).max(rect.height() / src_h) * crop.zoom;
+						let disp_w = src_w * cover_scale;
+						let disp_h = src_h * cover_scale;
+						let max_dx = ((disp_w - rect.width()) * 0.5).max(0.0);
+						let max_dy = ((disp_h - rect.height()) * 0.5).max(0.0);
+						if response.dragged() {
+							let delta = response.drag_delta();
+							if max_dx > 0.5 {
+								crop.pan.x = (crop.pan.x + delta.x / max_dx).clamp(-1.0, 1.0);
+							}
+							if max_dy > 0.5 {
+								crop.pan.y = (crop.pan.y + delta.y / max_dy).clamp(-1.0, 1.0);
+							}
+						}
+						let offset = egui::vec2(crop.pan.x * max_dx, crop.pan.y * max_dy);
+						let img_rect = egui::Rect::from_center_size(
+							rect.center() + offset,
+							egui::vec2(disp_w, disp_h),
+						);
+						let painter = ui.painter().with_clip_rect(rect);
+						painter.rect_filled(rect, 8, colors.base);
+						painter.image(
+							crop.texture.id(),
+							img_rect,
+							egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+							egui::Color32::WHITE,
+						);
+						if crop.banner {
+							painter.rect_stroke(
+								rect,
+								8,
+								egui::Stroke::new(2.0, egui::Color32::WHITE),
+								egui::StrokeKind::Inside,
+							);
+						} else {
+							let radius = rect.width().min(rect.height()) * 0.5 - 2.0;
+							painter.circle_stroke(
+								rect.center(),
+								radius,
+								egui::Stroke::new(2.0, egui::Color32::WHITE),
+							);
+						}
+					});
+					ui.add_space(12.0);
+					let mut zoom_percent = (crop.zoom * 100.0).round().clamp(100.0, 300.0) as u16;
+					design::slider_row(
+						ui,
+						"profile-crop-zoom",
+						None,
+						&mut zoom_percent,
+						100..=300,
+						"%",
+					);
+					crop.zoom = f32::from(zoom_percent) / 100.0;
+					if let Some(error) = crop.error {
+						design::notice(ui, design::Level::Error, error);
+					}
+				});
+				dialog.footer(|ui| {
+					if crate::dialog::action(
+						ui,
+						"profile-crop-apply",
+						crate::dialog::Action::Primary,
+					)
+					.clicked()
+					{
+						match render_crop_png(&crop.source, crop.banner, crop.zoom, crop.pan) {
+							Ok(result) => {
+								applied = Some(result);
+								keep = false;
+							}
+							Err(err) => crop.error = Some(err),
+						}
+					}
+					if crate::dialog::action(
+						ui,
+						"profile-crop-reset",
+						crate::dialog::Action::Outline,
+					)
+					.clicked()
+					{
+						crop.zoom = 1.0;
+						crop.pan = egui::Vec2::ZERO;
+						crop.error = None;
+					}
+					if crate::dialog::action(
+						ui,
+						"profile-crop-cancel",
+						crate::dialog::Action::Neutral,
+					)
+					.clicked()
+					{
+						keep = false;
+					}
+				});
+			});
+		if response.close {
+			keep = false;
+		}
+		if let Some((uri, preview)) = applied {
+			let texture = ctx.load_texture(
+				if crop.banner {
+					"profile-banner-preview"
+				} else {
+					"profile-avatar-preview"
+				},
+				preview,
+				egui::TextureOptions::LINEAR,
+			);
+			if let Some(draft) = self.draft.as_mut() {
+				if crop.banner {
 					draft.banner = Some(Some(uri));
 					self.pending_banner = Some(texture);
 				} else {
 					draft.avatar = Some(Some(uri));
 					self.pending_picture = Some(texture);
 				}
-				self.saved = false;
-				Ok(())
 			}
-			Ok(None) => Ok(()),
-			Err(error) => Err(error),
+			self.saved = false;
+		} else if keep {
+			self.crop = Some(crop);
 		}
 	}
 
@@ -467,6 +662,8 @@ impl Editor {
 				false,
 			);
 		}
+		self.server_tag_selector(ui, state, avatars, commands);
+		self.show_crop_dialog(ui.ctx());
 		crate::markdown::confirm_external_link(ui.ctx(), &mut self.preview_link, true);
 		if !state.demo && !state.gateway_connected {
 			design::hint(
@@ -475,6 +672,196 @@ impl Editor {
 			);
 		}
 	}
+
+	fn server_tag_selector(
+		&mut self,
+		ui: &mut egui::Ui,
+		state: &mut State,
+		avatars: &mut Avatars,
+		commands: &mut Vec<Command>,
+	) {
+		let current = state
+			.own_profile
+			.data
+			.as_ref()
+			.and_then(|profile| profile.user.primary_guild.as_deref())
+			.or_else(|| {
+				state
+					.user
+					.as_ref()
+					.and_then(|user| user.primary_guild.as_deref())
+			})
+			.cloned();
+		let eligible: Vec<_> = state
+			.eligible_server_tags()
+			.into_iter()
+			.map(|(id, name, tag)| (id, name.to_owned(), tag.clone()))
+			.collect();
+		let saving = state.own_profile.primary_guild_saving;
+		let error = state.own_profile.primary_guild_error;
+		ui.add_space(12.0);
+		design::group(
+			ui,
+			&crate::i18n::translate("profile-server-tag-heading"),
+			|ui| {
+				design::hint(ui, &crate::i18n::translate("profile-server-tag-desc"));
+				if saving {
+					ui.horizontal(|ui| {
+						ui.add(design::Busy::new().size(14.0));
+						ui.label(crate::i18n::translate("profile-server-tag-saving"));
+					});
+				}
+				if let Some(error) = error {
+					design::notice(ui, design::Level::Error, error);
+				}
+				let mut selected = current.as_ref().map(|tag| tag.guild);
+				let selected_label = current.as_ref().map_or_else(
+					|| crate::i18n::translate("profile-server-tag-none"),
+					|tag| {
+						let name = state
+							.guild(tag.guild)
+							.map(|g| g.name.as_str())
+							.unwrap_or("Server");
+						format!("{} · {name}", tag.tag)
+					},
+				);
+				ui.add_enabled_ui(!saving, |ui| {
+					ui.horizontal_wrapped(|ui| {
+						if let Some(tag) = &current {
+							crate::profiles::server_tag_with_state(
+								ui,
+								tag,
+								Some(state),
+								avatars,
+								state.demo,
+							);
+						}
+						egui::ComboBox::from_id_salt("profile-primary-guild")
+							.width(ui.available_width().min(280.0))
+							.selected_text(selected_label)
+							.show_ui(ui, |ui| {
+								ui.selectable_value(
+									&mut selected,
+									None,
+									crate::i18n::translate("profile-server-tag-none"),
+								);
+								for (guild_id, guild_name, tag) in &eligible {
+									ui.selectable_value(
+										&mut selected,
+										Some(*guild_id),
+										format!("{} · {guild_name}", tag.tag),
+									);
+								}
+							});
+					});
+				});
+				if eligible.is_empty() && current.is_none() {
+					design::hint(ui, &crate::i18n::translate("profile-server-tag-empty"));
+				}
+				if selected != current.as_ref().map(|tag| tag.guild)
+					&& let Some(command) = state.set_primary_guild(selected)
+				{
+					commands.push(command);
+				}
+			},
+		);
+	}
+}
+
+pub(crate) fn render_crop_png(
+	source: &egui::ColorImage,
+	banner: bool,
+	zoom: f32,
+	pan: egui::Vec2,
+) -> Result<(String, egui::ColorImage), &'static str> {
+	let [w, h] = source.size;
+	if w == 0 || h == 0 || w > 1024 || h > 1024 {
+		return Err("Invalid source image dimensions");
+	}
+	let mut raw = Vec::with_capacity(w * h * 4);
+	for pixel in &source.pixels {
+		raw.extend_from_slice(&pixel.to_srgba_unmultiplied());
+	}
+	let rgba = image::RgbaImage::from_raw(w as u32, h as u32, raw)
+		.ok_or("Could not read source pixels")?;
+	let src_w = w as f32;
+	let src_h = h as f32;
+	let zoom = zoom.clamp(1.0, 3.0);
+	let aspect = if banner { 2.5 } else { 1.0 };
+	let (base_w, base_h) = if src_w / src_h >= aspect {
+		(src_h * aspect, src_h)
+	} else {
+		(src_w, src_w / aspect)
+	};
+	let crop_w = (base_w / zoom).clamp(1.0, src_w);
+	let crop_h = (base_h / zoom).clamp(1.0, src_h);
+	let max_shift_x = (src_w - crop_w).max(0.0) * 0.5;
+	let max_shift_y = (src_h - crop_h).max(0.0) * 0.5;
+	let center_x = src_w * 0.5 - pan.x.clamp(-1.0, 1.0) * max_shift_x;
+	let center_y = src_h * 0.5 - pan.y.clamp(-1.0, 1.0) * max_shift_y;
+	let x0 = (center_x - crop_w * 0.5)
+		.round()
+		.clamp(0.0, (src_w - crop_w).max(0.0)) as u32;
+	let y0 = (center_y - crop_h * 0.5)
+		.round()
+		.clamp(0.0, (src_h - crop_h).max(0.0)) as u32;
+	let cw = (crop_w.round() as u32).clamp(1, (w as u32).saturating_sub(x0).max(1));
+	let ch = (crop_h.round() as u32).clamp(1, (h as u32).saturating_sub(y0).max(1));
+	let cropped = image::imageops::crop_imm(&rgba, x0, y0, cw, ch).to_image();
+	let targets: &[(u32, u32)] = if banner {
+		&[(600, 240), (512, 205), (384, 154)]
+	} else {
+		&[(256, 256), (192, 192), (128, 128)]
+	};
+	for &(tw, th) in targets {
+		let resized =
+			image::imageops::resize(&cropped, tw, th, image::imageops::FilterType::Triangle);
+		let mut png = std::io::Cursor::new(Vec::new());
+		image::DynamicImage::ImageRgba8(resized.clone())
+			.write_to(&mut png, image::ImageFormat::Png)
+			.map_err(|_| "Could not encode cropped PNG")?;
+		let bytes = png.into_inner();
+		let uri = format!("data:image/png;base64,{}", encode_base64(&bytes));
+		if model::valid_avatar_uri(&uri) {
+			let preview = egui::ColorImage::from_rgba_unmultiplied(
+				[resized.width() as usize, resized.height() as usize],
+				resized.as_raw(),
+			);
+			return Ok((uri, preview));
+		}
+	}
+	Err("Cropped image exceeds 256 KB; choose a simpler image")
+}
+
+fn encode_base64(input: &[u8]) -> String {
+	const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+	let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+	let (chunks, remainder) = input.as_chunks::<3>();
+	for chunk in chunks {
+		let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
+		out.push(TABLE[((n >> 18) & 63) as usize] as char);
+		out.push(TABLE[((n >> 12) & 63) as usize] as char);
+		out.push(TABLE[((n >> 6) & 63) as usize] as char);
+		out.push(TABLE[(n & 63) as usize] as char);
+	}
+	match remainder {
+		[a] => {
+			let n = u32::from(*a) << 16;
+			out.push(TABLE[((n >> 18) & 63) as usize] as char);
+			out.push(TABLE[((n >> 12) & 63) as usize] as char);
+			out.push('=');
+			out.push('=');
+		}
+		[a, b] => {
+			let n = (u32::from(*a) << 16) | (u32::from(*b) << 8);
+			out.push(TABLE[((n >> 18) & 63) as usize] as char);
+			out.push(TABLE[((n >> 12) & 63) as usize] as char);
+			out.push(TABLE[((n >> 6) & 63) as usize] as char);
+			out.push('=');
+		}
+		_ => {}
+	}
+	out
 }
 
 fn form(
@@ -609,7 +996,7 @@ fn form(
 	design::row(
 		ui,
 		"Profile banner",
-		Some("PNG, JPEG, GIF or WebP up to 8 MB. Animated images are saved as a still."),
+		Some(&crate::i18n::translate("profile-banner-hint")),
 		|ui| {
 			ui.horizontal_wrapped(|ui| {
 				if ui
@@ -1140,5 +1527,94 @@ mod tests {
 				);
 			}
 		}
+	}
+
+	#[test]
+	fn static_crop_produces_bounded_png_for_avatar_and_banner_while_gif_preserves_bytes() {
+		let source = egui::ColorImage::new(
+			[400, 200],
+			vec![egui::Color32::from_rgb(40, 120, 200); 80_000],
+		);
+		let (avatar_uri, avatar_preview) =
+			render_crop_png(&source, false, 1.5, egui::vec2(0.25, -0.25))
+				.expect("static avatar crop");
+		assert!(avatar_uri.starts_with("data:image/png;base64,"));
+		assert_eq!(avatar_preview.size, [256, 256]);
+
+		let (banner_uri, banner_preview) =
+			render_crop_png(&source, true, 1.25, egui::vec2(-0.1, 0.1))
+				.expect("static banner crop");
+		assert!(banner_uri.starts_with("data:image/png;base64,"));
+		assert_eq!(banner_preview.size, [600, 240]);
+
+		// Animated GIF bytes must bypass static crop and survive verbatim for both avatar and banner.
+		let state = test_support::demo_state();
+		let profile = crate::profiles::synthetic(state.user.as_ref().unwrap(), None);
+		let ctx = egui::Context::default();
+		let mut editor = Editor {
+			generation: Some(1),
+			revision: 7,
+			choosing: true,
+			draft: Some(Draft::from_profile(&profile)),
+			..Default::default()
+		};
+		let gif_uri =
+			"data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+				.to_owned();
+		let scope = (1, profile.user.id, 7);
+		editor
+			.accept_avatar(
+				&ctx,
+				scope,
+				Ok(Some((
+					gif_uri.clone(),
+					egui::ColorImage::new([1, 1], vec![egui::Color32::WHITE]),
+				))),
+			)
+			.expect("animated GIF avatar accepted");
+		assert!(
+			editor.crop.is_none(),
+			"animated GIF avatar must bypass static crop dialog"
+		);
+		assert_eq!(
+			editor
+				.draft
+				.as_ref()
+				.and_then(|d| d.avatar.as_ref())
+				.and_then(|a| a.as_deref()),
+			Some(gif_uri.as_str())
+		);
+
+		editor.choosing = true;
+		editor.banner_picker = true;
+		editor
+			.accept_avatar(
+				&ctx,
+				scope,
+				Ok(Some((
+					gif_uri.clone(),
+					egui::ColorImage::new([1, 1], vec![egui::Color32::WHITE]),
+				))),
+			)
+			.expect("animated GIF banner accepted");
+		assert!(
+			editor.crop.is_none(),
+			"animated GIF banner must bypass static crop dialog"
+		);
+		assert_eq!(
+			editor
+				.draft
+				.as_ref()
+				.and_then(|d| d.banner.as_ref())
+				.and_then(|b| b.as_deref()),
+			Some(gif_uri.as_str())
+		);
+
+		// 300-character bio must be accepted (bumped from 190 -> 300).
+		let mut draft = Draft::from_profile(&profile);
+		draft.bio = "a".repeat(model::MAX_PROFILE_BIO_CHARS);
+		assert_eq!(model::MAX_PROFILE_BIO_CHARS, 300);
+		let changes = draft.changes(&profile);
+		assert!(changes.valid());
 	}
 }

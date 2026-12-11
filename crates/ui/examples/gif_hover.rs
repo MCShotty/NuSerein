@@ -151,6 +151,7 @@ fn member_row() {
 		roles: vec![],
 		status: Some("online".into()),
 		custom_status: None,
+		custom_status_emoji: None,
 		activities: vec![],
 		clients: Default::default(),
 	}))];

@@ -59,6 +59,7 @@ fn main() {
 				roles: if id == 2 { vec![] } else { vec![Id(999)] },
 				status: Some(if id == 3 { "offline" } else { "online" }.into()),
 				custom_status: None,
+				custom_status_emoji: None,
 				clients: model::ClientPlatforms::default(),
 				activities: if id == 2 {
 					vec![model::RichActivity {
@@ -68,6 +69,10 @@ fn main() {
 						state: Some("Synthetic artist".into()),
 						image: None,
 						small_image: None,
+						large_text: None,
+						small_text: None,
+						party_size: None,
+						sync_id: None,
 						started_at: None,
 						ends_at: None,
 					}]

@@ -132,6 +132,34 @@ impl DiscordApi {
 		}
 		Ok(Box::new(saved))
 	}
+	/// Selects or clears the account's active Server Tag (`PUT /users/@me/clan`, `[unofficial]`).
+	pub(super) async fn set_primary_guild(
+		&self,
+		user: Id,
+		guild: Option<Id>,
+	) -> Result<Option<model::ClanTag>, Failure> {
+		if user.0 == 0 || guild.is_some_and(|id| id.0 == 0) {
+			return Err(Failure::Protocol);
+		}
+		let body = profile::primary_guild_body(guild);
+		let bytes = zeroize::Zeroizing::new(
+			self.request_limited(
+				Method::PUT,
+				"/users/@me/clan",
+				Some(body),
+				discord_protocol::account_settings::MAX_OVERVIEW_WIRE,
+			)
+			.await?,
+		);
+		if let Ok(updated) = discord_protocol::decode::<discord_protocol::UserDto>(&bytes)
+			&& updated.id == user
+		{
+			return Ok(updated.into_model().primary_guild.map(|boxed| *boxed));
+		}
+		// Fallback readback via own profile when the endpoint returns 204 or minimal body.
+		let saved = self.edit_profile(user, None).await?;
+		Ok(saved.clan)
+	}
 }
 
 // The client serializes array query parameters as repeated keys, not CSV.
@@ -394,7 +422,7 @@ mod tests {
 			}
 
 			let too_long = ProfileEdit {
-				bio: Some("x".repeat(191)),
+				bio: Some("x".repeat(model::MAX_PROFILE_BIO_CHARS + 1)),
 				..Default::default()
 			};
 			assert_eq!(

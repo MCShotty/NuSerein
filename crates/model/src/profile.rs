@@ -3,7 +3,7 @@ use crate::{Id, User, valid_avatar_hash};
 
 pub const MAX_PROFILE_BYTES: usize = 64 * 1024;
 pub const MAX_PROFILE_NAME_CHARS: usize = 32;
-pub const MAX_PROFILE_BIO_CHARS: usize = 190;
+pub const MAX_PROFILE_BIO_CHARS: usize = 300;
 pub const MAX_PROFILE_PRONOUNS_CHARS: usize = 40;
 pub const MAX_PROFILE_EDIT_BYTES: usize = 4096;
 /// Largest PNG data URI accepted for a new profile picture (256 KiB of PNG, base64 encoded).
@@ -381,6 +381,8 @@ impl ClanTag {
 			.map(|hash| format!("clan-{}-{hash}", self.guild))
 	}
 }
+pub const MAX_CONNECTION_METADATA: usize = 8;
+
 #[derive(Clone)]
 pub struct ProfileConnection {
 	pub kind: String,
@@ -388,6 +390,8 @@ pub struct ProfileConnection {
 	pub id: String,
 	pub name: String,
 	pub verified: bool,
+	/// Bounded display-ready connection metadata `(label, value)` pairs.
+	pub metadata: Vec<(String, String)>,
 }
 #[derive(Clone)]
 pub struct ProfileGuild {
@@ -453,7 +457,15 @@ impl UserProfile {
 			+ self
 				.connections
 				.iter()
-				.map(|c| c.kind.capacity() + c.id.capacity() + c.name.capacity())
+				.map(|c| {
+					c.kind.capacity()
+						+ c.id.capacity() + c.name.capacity()
+						+ c.metadata.capacity() * size_of::<(String, String)>()
+						+ c.metadata
+							.iter()
+							.map(|(k, v)| k.capacity() + v.capacity())
+							.sum::<usize>()
+				})
 				.sum::<usize>()
 			+ self.mutual_guilds.capacity() * size_of::<ProfileGuild>()
 			+ self
@@ -533,14 +545,21 @@ impl UserProfile {
 					&& b.description.len() <= 1024
 					&& b.icon.as_deref().is_none_or(valid_badge_icon)
 					&& b.art.as_deref().is_none_or(crate::badges::valid_badge_url)
-			}) && self
-			.connections
+			}) && self.connections.iter().all(|c| {
+			c.kind.len() <= 64
+				&& c.id.len() <= 512
+				&& c.name.len() <= 512
+				&& c.metadata.len() <= MAX_CONNECTION_METADATA
+				&& c.metadata.iter().all(|(k, v)| {
+					!k.is_empty()
+						&& k.len() <= 64 && !v.is_empty()
+						&& v.len() <= 128 && !k.chars().any(char::is_control)
+						&& !v.chars().any(char::is_control)
+				})
+		}) && self
+			.mutual_guilds
 			.iter()
-			.all(|c| c.kind.len() <= 64 && c.id.len() <= 512 && c.name.len() <= 512)
-			&& self
-				.mutual_guilds
-				.iter()
-				.all(|g| g.id.0 != 0 && g.nick.as_ref().is_none_or(|n| n.len() <= 512))
+			.all(|g| g.id.0 != 0 && g.nick.as_ref().is_none_or(|n| n.len() <= 512))
 			&& self.mutual_friends.iter().all(|friend| {
 				friend.id.0 != 0
 					&& friend.name.len() <= 512

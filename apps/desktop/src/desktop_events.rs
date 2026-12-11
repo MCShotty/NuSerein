@@ -1138,6 +1138,46 @@ impl Desktop {
 			if matches!(event.event, Event::GuildJoined(_)) {
 				self.server_cache_load = Default::default();
 			}
+			if !self.fixture_only
+				&& !self.state.demo
+				&& self.state.auth == AuthState::Authenticated
+				&& event.generation == self.state.generation
+				&& let Event::Message(message) = &event.event
+				&& message.tts
+				&& self.messaging.own_presence.status != model::PresenceStatus::DoNotDisturb
+				&& !self.messaging.streamer_mode_disables_sounds()
+				&& self
+					.state
+					.user
+					.as_ref()
+					.is_none_or(|own| own.id != message.author.id)
+				&& self.state.user_blocked(message.author.id) != Some(true)
+			{
+				let scope_allows = match self.messaging.notification_options.tts_scope {
+					model::notification_preferences::TtsScope::Never => false,
+					model::notification_preferences::TtsScope::CurrentChannel => {
+						self.state.selected == Some(message.channel)
+					}
+					model::notification_preferences::TtsScope::AllChannels => {
+						self.state.notification_allowed(message.channel)
+					}
+				};
+				if scope_allows {
+					let content = message.content.trim();
+					if !content.is_empty() {
+						let author = self.state.message_author_name(message);
+						let mut spoken = format!("{author} says: {content}");
+						if spoken.len() > 512 {
+							let mut end = 512;
+							while !spoken.is_char_boundary(end) {
+								end -= 1;
+							}
+							spoken.truncate(end);
+						}
+						self.pending_auto_tts = Some((event.generation, spoken));
+					}
+				}
+			}
 			self.state.apply(event);
 			self.member_cache_cleared.observe(
 				&self.state,

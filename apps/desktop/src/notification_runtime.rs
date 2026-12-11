@@ -15,6 +15,12 @@ pub enum Alert {
 		avatar_key: String,
 		image_path: Option<String>,
 	},
+	FriendOnline {
+		title: String,
+		body: String,
+		avatar_key: String,
+		image_path: Option<String>,
+	},
 }
 #[derive(Default)]
 pub struct Runtime {
@@ -66,7 +72,12 @@ impl Runtime {
 		fixture: bool,
 	) -> Option<Alert> {
 		let live = !fixture && !state.demo && state.auth == AuthState::Authenticated;
-		let audible = live && ui.own_presence.status != PresenceStatus::DoNotDisturb;
+		let streamer_silence_sounds = ui.streamer_mode_disables_sounds();
+		let streamer_silence_notifications = ui.streamer_mode_disables_notifications();
+		let hide_preview =
+			ui.notification_options.hide_message_preview || ui.streamer_mode_hides_personal_info();
+		let audible_alerts = live && ui.own_presence.status != PresenceStatus::DoNotDisturb;
+		let audible = audible_alerts && !streamer_silence_sounds;
 		let options = ui.notification_options;
 		let badges = platform::badge::supported() && options.unread_badge;
 		if options != self.options || (self.was_audible && !audible) {
@@ -81,6 +92,7 @@ impl Runtime {
 		});
 		let mut alert = None;
 		let mut sound = None;
+		let mut request_attention = false;
 		while let Some(notification) = state.take_notification() {
 			let current = focused && ui.viewing_latest(notification.channel);
 			let cue = if current {
@@ -88,24 +100,68 @@ impl Runtime {
 			} else {
 				Sound::Message
 			};
-			if audible {
-				if ui.notifications_enabled && !current {
+			if audible_alerts {
+				if ui.notifications_enabled && !current && !streamer_silence_notifications {
 					let image_path = state.user.as_ref().and_then(|user| {
 						crate::avatars::notification_image_path(user.id, &notification.avatar_key)
 					});
+					let body = if hide_preview {
+						ui::i18n::translate("notification-preview-hidden")
+					} else {
+						notification.preview
+					};
 					alert = Some(Alert::Message {
 						channel: notification.channel,
 						message: notification.message,
 						title: notification.sender,
-						body: notification.preview,
+						body,
 						avatar_key: notification.avatar_key,
 						image_path,
 					});
 				}
-				if options.allows(cue) {
-					sound = Some(cue);
+				if !focused && options.taskbar_flash && !streamer_silence_notifications {
+					request_attention = true;
 				}
 			}
+			if audible && options.allows(cue) {
+				sound = Some(cue);
+			}
+		}
+		while let Some(friend) = state.take_friend_online_alert() {
+			if audible_alerts
+				&& ui.notifications_enabled
+				&& !streamer_silence_notifications
+				&& ui.friend_online_notified(friend.user)
+			{
+				if alert.is_none() {
+					let avatar_key = state
+						.friends()
+						.find(|u| u.id == friend.user)
+						.map(model::User::avatar_key)
+						.unwrap_or_default();
+					let image_path = (!avatar_key.is_empty())
+						.then(|| {
+							state.user.as_ref().and_then(|user| {
+								crate::avatars::notification_image_path(user.id, &avatar_key)
+							})
+						})
+						.flatten();
+					alert = Some(Alert::FriendOnline {
+						title: friend.name,
+						body: ui::i18n::translate("notification-friend-online-body"),
+						avatar_key,
+						image_path,
+					});
+				}
+				if !focused && options.taskbar_flash {
+					request_attention = true;
+				}
+			}
+		}
+		if request_attention {
+			ctx.send_viewport_cmd(eframe::egui::ViewportCommand::RequestUserAttention(
+				eframe::egui::UserAttentionType::Informational,
+			));
 		}
 		let incoming = state.voice.incoming.filter(|id| {
 			audible && state.notification_allowed(*id) && options.allows(Sound::IncomingRing)
@@ -113,7 +169,7 @@ impl Runtime {
 		// Dialing is explicit local feedback, like mute/camera cues; DND only silences alerts.
 		let outgoing = state
 			.outgoing_ring()
-			.filter(|_| live && options.allows(Sound::OutgoingRing));
+			.filter(|_| live && !streamer_silence_sounds && options.allows(Sound::OutgoingRing));
 		let ringing = incoming
 			.map(|id| (id, Sound::IncomingRing))
 			.or_else(|| outgoing.map(|id| (id, Sound::OutgoingRing)));

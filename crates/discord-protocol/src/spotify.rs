@@ -70,6 +70,10 @@ impl Activity {
 			state: Some(self.state.clone()),
 			image: self.assets.large_image.as_deref().and_then(image),
 			small_image: None,
+			large_text: self.assets.large_text.clone(),
+			small_text: None,
+			party_size: None,
+			sync_id: Some(self.sync_id.clone()),
 			started_at: self.timestamps.start,
 			ends_at: self.timestamps.end,
 		}

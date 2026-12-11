@@ -495,6 +495,8 @@ pub struct Ready {
 	pub sessions: Option<notifications::Sessions>,
 	pub user: UserDto,
 	pub session_id: String,
+	#[serde(default)]
+	pub auth_session_id_hash: Option<String>,
 	pub resume_gateway_url: String,
 	#[serde(
 		default,
@@ -710,6 +712,8 @@ pub struct WireMessage<const HISTORY: bool> {
 	#[serde(default)]
 	pub mention_everyone: bool,
 	#[serde(default)]
+	pub tts: bool,
+	#[serde(default)]
 	pub edited_timestamp: Option<Timestamp>,
 	#[serde(default)]
 	pub nonce: Option<Nonce>,
@@ -906,6 +910,7 @@ impl ReplyPreviewDto {
 			mention_roles: Vec::new(),
 			mention_everyone: false,
 			suppress_notifications: true,
+			tts: false,
 			edited: false,
 			edited_at: None,
 			call: None,
@@ -1147,6 +1152,7 @@ impl<const HISTORY: bool> WireMessage<HISTORY> {
 			mention_roles: self.mention_roles,
 			mention_everyone: self.mention_everyone,
 			suppress_notifications: self.flags & (1 << 12) != 0,
+			tts: self.tts,
 			mentions: self
 				.mentions
 				.0
@@ -1928,6 +1934,9 @@ impl PresenceDto {
 	pub fn custom_status(&self) -> Option<String> {
 		self.activities.0.clone()
 	}
+	pub fn custom_status_emoji(&self) -> Option<model::CustomStatusEmoji> {
+		self.activities.1.clone()
+	}
 	pub fn clients(&self) -> model::ClientPlatforms {
 		self.client_status.platforms()
 	}
@@ -2086,6 +2095,7 @@ impl MemberItem {
 				status: status.clone(),
 				activities: presence::Activities(
 					previous.custom_status.clone(),
+					previous.custom_status_emoji.clone(),
 					previous.activities.clone(),
 				),
 				client_status: presence::ClientStatus::from(previous.clients),
@@ -2136,10 +2146,14 @@ impl MemberItem {
 						.as_ref()
 						.filter(|p| p.status != "offline")
 						.and_then(PresenceDto::custom_status),
+					custom_status_emoji: presence
+						.as_ref()
+						.filter(|p| p.status != "offline")
+						.and_then(PresenceDto::custom_status_emoji),
 					activities: presence
 						.as_mut()
 						.filter(|p| p.status != "offline")
-						.map_or_else(Vec::new, |p| std::mem::take(&mut p.activities.1)),
+						.map_or_else(Vec::new, |p| std::mem::take(&mut p.activities.2)),
 					clients: presence
 						.as_ref()
 						.filter(|p| p.status != "offline")

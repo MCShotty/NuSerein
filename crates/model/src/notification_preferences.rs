@@ -1,4 +1,23 @@
 //! Device-local notification choices. Account notification preferences live separately.
+
+pub const MIN_TTS_RATE_PERCENT: u16 = 50;
+pub const MAX_TTS_RATE_PERCENT: u16 = 200;
+pub const DEFAULT_TTS_RATE_PERCENT: u16 = 100;
+
+/// Which channels automatically speak incoming `/tts` messages aloud.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TtsScope {
+	AllChannels,
+	CurrentChannel,
+	#[default]
+	Never,
+}
+
+impl TtsScope {
+	pub const ALL: [Self; 3] = [Self::AllChannels, Self::CurrentChannel, Self::Never];
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Device {
@@ -26,6 +45,16 @@ pub struct Device {
 	pub moved: bool,
 	pub stage_invite: bool,
 	pub volume: u8,
+	/// Replace desktop notification body with a generic message preview.
+	pub hide_message_preview: bool,
+	/// Flash taskbar or bounce dock icon on unread mentions/DMs while unfocused.
+	pub taskbar_flash: bool,
+	/// Notify when any friend transitions from offline to online.
+	pub friend_online_notifications: bool,
+	/// Text-to-speech playback rate percentage (`50..=200`, representing `0.5x..=2.0x`).
+	pub tts_rate_percent: u16,
+	/// Scope of automatic `/tts` playback for incoming messages.
+	pub tts_scope: TtsScope,
 }
 impl Default for Device {
 	fn default() -> Self {
@@ -54,6 +83,11 @@ impl Default for Device {
 			moved: true,
 			stage_invite: true,
 			volume: 75,
+			hide_message_preview: false,
+			taskbar_flash: true,
+			friend_online_notifications: false,
+			tts_rate_percent: DEFAULT_TTS_RATE_PERCENT,
+			tts_scope: TtsScope::Never,
 		}
 	}
 }

@@ -2229,6 +2229,7 @@ impl SearchUi {
 				mentions: hit.mentions.clone(),
 				mention_roles: vec![],
 				mention_everyone: false,
+				tts: false,
 				suppress_notifications: false,
 				edited: false,
 				edited_at: None,

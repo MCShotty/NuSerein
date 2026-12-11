@@ -212,6 +212,7 @@ impl Labels {
 				nick: member.nick.clone(),
 				status: None,
 				custom_status: None,
+				custom_status_emoji: None,
 				activities: vec![],
 				clients: Default::default(),
 			};
@@ -1923,6 +1924,7 @@ mod cache_search_tests {
 				nick: Some("NewNick".into()),
 				status: None,
 				custom_status: None,
+				custom_status_emoji: None,
 				activities: vec![],
 				clients: Default::default(),
 			}]),
@@ -2130,6 +2132,7 @@ mod cache_search_tests {
 						nick: None,
 						status: None,
 						custom_status: None,
+						custom_status_emoji: None,
 						activities: vec![],
 						clients: Default::default(),
 					}],

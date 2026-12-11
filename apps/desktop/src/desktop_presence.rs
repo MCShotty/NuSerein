@@ -61,6 +61,29 @@ impl Desktop {
 			self.presence_authoritative = true;
 		}
 		let published = self.presence_snapshot();
+		let in_app_idle = self.last_input_activity.elapsed();
+		let effective_idle = if self.messaging.auto_idle_minutes > 0
+			&& published.status == model::PresenceStatus::Online
+		{
+			platform::idle::system_idle_duration()
+				.map_or(in_app_idle, |os_idle| in_app_idle.min(os_idle))
+		} else {
+			in_app_idle
+		};
+		let idle_secs = effective_idle.as_secs();
+		let effective_status = if self.state.demo || self.fixture_only {
+			self.auto_idle.active = false;
+			published.status
+		} else {
+			self.auto_idle.evaluate(
+				published.status,
+				self.messaging.auto_idle_minutes,
+				idle_secs,
+			)
+		};
+		let mut effective = published.clone();
+		effective.status = effective_status;
+		let gateway_changed = changed || self.published_presence.as_ref() != Some(&effective);
 		let previous_status = self.messaging.own_presence_status;
 		self.messaging.own_presence_status = if !published.valid() {
 			"Status must be at most 128 characters without line breaks or surrounding spaces."
@@ -69,7 +92,10 @@ impl Desktop {
 		} else if let Some(connection) = &self.connection {
 			let save_error = *connection.presence_error.borrow();
 			let rejected = connection.own_presence.is_closed()
-				|| (changed && connection.own_presence.send(published.clone()).is_err());
+				|| (gateway_changed && connection.own_presence.send(effective.clone()).is_err());
+			if gateway_changed && !rejected {
+				self.published_presence = Some(effective);
+			}
 			if changed && !rejected {
 				connection.presence_edits.send_replace(Some(published));
 			}
@@ -81,10 +107,25 @@ impl Desktop {
 				save_error.unwrap_or("")
 			}
 		} else {
+			self.published_presence = None;
 			"Not connected; status is not shared."
 		};
 		self.persist_account_presence();
-		if changed || previous_status != self.messaging.own_presence_status {
+		if !self.state.demo
+			&& !self.fixture_only
+			&& self.messaging.auto_idle_minutes > 0
+			&& self.messaging.own_presence.status == model::PresenceStatus::Online
+			&& self.connection.is_some()
+		{
+			let threshold = u64::from(self.messaging.auto_idle_minutes) * 60;
+			let delay_secs = if self.auto_idle.active {
+				5
+			} else {
+				threshold.saturating_sub(idle_secs).clamp(1, 30)
+			};
+			ctx.request_repaint_after(std::time::Duration::from_secs(delay_secs));
+		}
+		if gateway_changed || previous_status != self.messaging.own_presence_status {
 			ctx.request_repaint();
 		}
 	}
@@ -93,7 +134,7 @@ impl Desktop {
 		let Some(expires) = self.messaging.own_presence_expires else {
 			return;
 		};
-		if self.messaging.own_presence.custom_status.is_empty() {
+		if !self.messaging.own_presence.has_custom_status() {
 			self.messaging.own_presence_expires = None;
 			return;
 		}
@@ -112,6 +153,7 @@ impl Desktop {
 		self.messaging.own_presence_expires = None;
 		self.messaging.own_presence.expires_at_ms = None;
 		self.messaging.own_presence.custom_status.clear();
+		self.messaging.own_presence.emoji = None;
 		self.messaging.own_presence_changed = true;
 		self.messaging
 			.toasts

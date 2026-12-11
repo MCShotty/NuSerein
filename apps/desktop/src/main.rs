@@ -83,6 +83,7 @@ mod soundboard;
 mod spotify;
 mod startup;
 mod sticker_upload;
+mod streamer_mode_watch;
 mod toggle_setting;
 mod tray_window;
 mod updater;
@@ -619,6 +620,12 @@ struct Desktop {
 	prev_ptt_active: bool,
 	/// Linux desktop light/dark preference; winit reports it everywhere else.
 	system_theme: platform::system_theme::SystemTheme,
+	reduced_motion: platform::reduced_motion::ReducedMotion,
+	streamer_mode_watch: streamer_mode_watch::Watcher,
+	last_input_activity: std::time::Instant,
+	auto_idle: model::AutoIdleState,
+	published_presence: Option<model::OwnPresence>,
+	pending_auto_tts: Option<(u64, String)>,
 	tray_error: Option<&'static str>,
 	tray_window: tray_window::State,
 	/// Native menu bar, retitled whenever the interface language changes.
@@ -956,6 +963,21 @@ impl eframe::App for Desktop {
 		}
 		// Before the pass begins, so the whole frame resolves System to the same theme.
 		self.sync_system_theme(ctx);
+		self.sync_reduced_motion(ctx);
+		self.sync_streamer_mode();
+		if raw_input.events.iter().any(|event| {
+			matches!(
+				event,
+				egui::Event::Key { .. }
+					| egui::Event::Text(_)
+					| egui::Event::PointerMoved(_)
+					| egui::Event::PointerButton { .. }
+					| egui::Event::MouseWheel { .. }
+					| egui::Event::Touch { .. }
+			)
+		}) {
+			self.last_input_activity = std::time::Instant::now();
+		}
 		if self.maximize_after_show && self.window.is_visible() == Some(true) {
 			self.maximize_after_show = false;
 			self.window.set_maximized(true);

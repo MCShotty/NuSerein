@@ -256,6 +256,7 @@ mod tests {
 			mention_roles: vec![],
 			mention_everyone: false,
 			suppress_notifications: false,
+			tts: false,
 			mentions: vec![],
 			edited: false,
 			edited_at: None,

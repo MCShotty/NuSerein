@@ -122,6 +122,9 @@ pub struct OwnProfile {
 	pub error: Option<&'static str>,
 	pub reload_required: bool,
 	pub request: u64,
+	pub primary_guild_saving: bool,
+	pub primary_guild_error: Option<&'static str>,
+	primary_guild_request: u64,
 	user: Option<Id>,
 	generation: u64,
 }
@@ -344,8 +347,124 @@ impl State {
 		}
 		self.own_profile = OwnProfile {
 			request: self.own_profile.request.wrapping_add(1),
+			primary_guild_request: self.own_profile.primary_guild_request,
+			primary_guild_saving: self.own_profile.primary_guild_saving,
+			primary_guild_error: self.own_profile.primary_guild_error,
 			..Default::default()
 		};
+	}
+	/// Records a valid server tag badge observed for a joined guild (bounded to 256 guilds).
+	pub fn observe_clan_tag(&mut self, clan: &model::ClanTag) {
+		if clan.guild.0 == 0
+			|| clan.tag.is_empty()
+			|| clan.tag.len() > 32
+			|| !self.guilds.iter().any(|g| g.id == clan.guild)
+		{
+			return;
+		}
+		if self.guild_clans.len() >= 256 && !self.guild_clans.contains_key(&clan.guild) {
+			return;
+		}
+		self.guild_clans.insert(clan.guild, clan.clone());
+	}
+	/// Returns joined servers known to offer a selectable server tag, sorted by guild name.
+	pub fn eligible_server_tags(&self) -> Vec<(Id, &str, &model::ClanTag)> {
+		let mut out: Vec<_> = self
+			.guilds
+			.iter()
+			.filter_map(|guild| {
+				self.guild_clans
+					.get(&guild.id)
+					.map(|clan| (guild.id, guild.name.as_str(), clan))
+			})
+			.collect();
+		out.sort_by_key(|a| a.1.to_lowercase());
+		out
+	}
+	/// Selects or clears the account's active Server Tag (`PUT /users/@me/clan`, `[unofficial]`).
+	pub fn set_primary_guild(&mut self, guild: Option<Id>) -> Option<Command> {
+		if self.own_profile.primary_guild_saving {
+			return None;
+		}
+		let user = self.user.as_ref()?.id;
+		if let Some(id) = guild
+			&& (id.0 == 0 || !self.guilds.iter().any(|g| g.id == id))
+		{
+			self.own_profile.primary_guild_error = Some("Choose a server you belong to");
+			return None;
+		}
+		if !self.demo && (self.auth != AuthState::Authenticated || !self.gateway_connected) {
+			self.own_profile.primary_guild_error = Some("Reconnect to change your server tag");
+			return None;
+		}
+		self.own_profile.primary_guild_error = None;
+		if self.demo {
+			let clan = guild.and_then(|id| self.guild_clans.get(&id).cloned());
+			if let Some(own) = self.user.as_mut() {
+				own.primary_guild = clan.clone().map(Box::new);
+			}
+			if let Some(data) = self.own_profile.data.as_mut() {
+				data.clan = clan.clone();
+				data.user.primary_guild = clan.map(Box::new);
+			}
+			self.profile_cache.forget(user);
+			return None;
+		}
+		self.own_profile.primary_guild_request =
+			self.own_profile.primary_guild_request.wrapping_add(1);
+		self.own_profile.primary_guild_saving = true;
+		Some(Command::SetPrimaryGuild {
+			user,
+			request: self.own_profile.primary_guild_request,
+			guild,
+		})
+	}
+	pub fn primary_guild_command_allowed(&self, user: Id, request: u64, guild: Option<Id>) -> bool {
+		self.own_profile.primary_guild_saving
+			&& self.own_profile.primary_guild_request == request
+			&& self.user.as_ref().is_some_and(|own| own.id == user)
+			&& (self.demo || (self.auth == AuthState::Authenticated && self.gateway_connected))
+			&& guild.is_none_or(|id| id.0 != 0 && self.guilds.iter().any(|g| g.id == id))
+	}
+	pub(crate) fn apply_primary_guild(
+		&mut self,
+		user: Id,
+		request: u64,
+		guild: Option<Id>,
+		result: Result<Option<model::ClanTag>, Failure>,
+	) {
+		if !self.own_profile.primary_guild_saving
+			|| self.own_profile.primary_guild_request != request
+			|| self.user.as_ref().is_none_or(|own| own.id != user)
+		{
+			return;
+		}
+		self.own_profile.primary_guild_saving = false;
+		match result {
+			Ok(returned_clan) => {
+				let resolved = returned_clan
+					.or_else(|| guild.and_then(|id| self.guild_clans.get(&id).cloned()));
+				if let Some(clan) = &resolved {
+					self.observe_clan_tag(clan);
+				}
+				if let Some(own) = self.user.as_mut() {
+					own.primary_guild = resolved.clone().map(Box::new);
+				}
+				if let Some(data) = self.own_profile.data.as_mut() {
+					data.clan = resolved.clone();
+					data.user.primary_guild = resolved.map(Box::new);
+				}
+				self.own_profile.primary_guild_error = None;
+				self.profile_cache.forget(user);
+				self.preload.profiles.touch(None);
+			}
+			Err(failure) => {
+				self.own_profile.primary_guild_error = Some(failure.label());
+				if failure.ends_session() && failure != Failure::Capacity {
+					self.fail(failure);
+				}
+			}
+		}
 	}
 	/// A lost session drops the pending badge write; it may still have applied.
 	pub(crate) fn interrupt_badge_settings(&mut self) {
@@ -357,6 +476,13 @@ impl State {
 		}
 	}
 	pub(crate) fn interrupt_own_profile(&mut self) {
+		if self.own_profile.primary_guild_saving {
+			self.own_profile.primary_guild_saving = false;
+			self.own_profile.primary_guild_request =
+				self.own_profile.primary_guild_request.wrapping_add(1);
+			self.own_profile.primary_guild_error =
+				Some("Server tag update interrupted; reload to check");
+		}
 		if self.own_profile.loading || self.own_profile.saving || self.own_profile.data.is_some() {
 			self.own_profile.error = Some(if self.own_profile.saving {
 				"Save interrupted; changes may have applied. Reload your profile before saving again"
@@ -1172,7 +1298,7 @@ mod tests {
 			assert!(
 				state
 					.save_own_profile(model::ProfileEdit {
-						bio: Some("x".repeat(191)),
+						bio: Some("x".repeat(model::MAX_PROFILE_BIO_CHARS + 1)),
 						..Default::default()
 					})
 					.is_none()

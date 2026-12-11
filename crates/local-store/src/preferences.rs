@@ -96,6 +96,18 @@ pub struct AppPreferences {
 	/// Per-streamer Go Live local mute list, bounded to 128 entries.
 	#[serde(default)]
 	pub stream_muted: Vec<u64>,
+	/// Local Streamer Mode settings (manual toggle, auto-detection, redaction & suppression).
+	#[serde(default)]
+	pub streamer_mode: model::StreamerModePreferences,
+	/// Appearance, accessibility, chat font/spacing/density, saturation, and media display settings.
+	#[serde(default)]
+	pub appearance: model::AppearancePreferences,
+	/// Auto-idle inactivity threshold in minutes (`0` = Off, `5`, `10`, `15`, or `30`).
+	#[serde(default)]
+	pub auto_idle_minutes: u16,
+	/// Per-friend overrides to notify when specific friends come online (bounded to 256 IDs).
+	#[serde(default)]
+	pub friend_online_overrides: Vec<u64>,
 }
 
 /// Maximum number of recent search queries persisted in device-local preferences.
@@ -110,6 +122,8 @@ pub const MAX_PTT_RELEASE_DELAY_MS: u16 = 2000;
 pub const MAX_STREAM_VOLUMES: usize = 128;
 /// Maximum number of persisted per-streamer mute entries.
 pub const MAX_STREAM_MUTED: usize = 128;
+/// Maximum number of persisted per-friend online notification overrides.
+pub const MAX_FRIEND_ONLINE_OVERRIDES: usize = 256;
 /// Maximum serialized byte size of the `app_preferences` JSON record.
 const MAX_APP_PREFERENCES_BYTES: usize = 32_768;
 
@@ -165,6 +179,10 @@ impl Default for AppPreferences {
 			soundboard_volume: 100,
 			stream_volumes: Vec::new(),
 			stream_muted: Vec::new(),
+			streamer_mode: Default::default(),
+			appearance: Default::default(),
+			auto_idle_minutes: 0,
+			friend_online_overrides: Vec::new(),
 		}
 	}
 }
@@ -217,6 +235,13 @@ impl AppPreferences {
 				.all(|(user, volume)| *user != 0 && *volume <= 200)
 			&& self.stream_muted.len() <= MAX_STREAM_MUTED
 			&& self.stream_muted.iter().all(|user| *user != 0)
+			&& self.appearance.is_valid()
+			&& model::appearance_preferences::valid_auto_idle_minutes(self.auto_idle_minutes)
+			&& (model::notification_preferences::MIN_TTS_RATE_PERCENT
+				..=model::notification_preferences::MAX_TTS_RATE_PERCENT)
+				.contains(&self.notification_options.tts_rate_percent)
+			&& self.friend_online_overrides.len() <= MAX_FRIEND_ONLINE_OVERRIDES
+			&& self.friend_online_overrides.iter().all(|user| *user != 0)
 	}
 }
 

@@ -122,10 +122,29 @@ pub fn show(
 	action: &mut Option<Action>,
 ) {
 	let demo = state.demo;
+	let hide_invites = crate::streamer_mode::hiding_invites(ui.ctx());
 	for code in codes(message) {
 		ui.push_id(("invite", &code), |ui| {
 			let colors = crate::design::palette(ui);
 			let width = ui.available_width().clamp(1.0, 432.0);
+			if hide_invites {
+				egui::Frame::new()
+					.fill(colors.raised)
+					.corner_radius(8)
+					.stroke(egui::Stroke::new(1.0, colors.border))
+					.inner_margin(12)
+					.show(ui, |ui| {
+						ui.set_width((width - 24.0).max(1.0));
+						ui.label(
+							egui::RichText::new(crate::i18n::translate(
+								"streamer-mode-hidden-invite",
+							))
+							.size(13.0)
+							.color(colors.muted),
+						);
+					});
+				return;
+			}
 			let entry = state
 				.invites
 				.get(&code)

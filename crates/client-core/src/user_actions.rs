@@ -52,6 +52,8 @@ fn replace_id_set(
 	Ok(())
 }
 
+pub const MAX_FRIEND_REQUEST_NOTE_CHARS: usize = 120;
+
 #[derive(Clone, PartialEq, Eq)]
 pub enum Action {
 	LoadNote(Id),
@@ -65,6 +67,8 @@ pub enum Action {
 	},
 	AddFriend {
 		username: String,
+		/// Optional bounded request note sent on `POST /users/@me/relationships` (`[unofficial]`).
+		note: Option<String>,
 	},
 	ResolveFriend {
 		user: Id,
@@ -150,7 +154,7 @@ pub fn challenge_target(action: &Action) -> Option<crate::captcha::Target> {
 	match action {
 		// Opening a conversation with someone new is commonly gated by the service.
 		Action::OpenDm(user) => Some(crate::captcha::Target::Direct { user: *user }),
-		Action::AddFriend { username } => Some(crate::captcha::Target::Username {
+		Action::AddFriend { username, .. } => Some(crate::captcha::Target::Username {
 			username: username.clone(),
 		}),
 		Action::ResolveFriend { user, accept: true }
@@ -770,6 +774,9 @@ impl State {
 		self.user_actions.requests_known
 	}
 	pub fn add_friend(&mut self, username: &str) -> Option<Command> {
+		self.add_friend_with_note(username, None)
+	}
+	pub fn add_friend_with_note(&mut self, username: &str, note: Option<&str>) -> Option<Command> {
 		if username.len() > 132 {
 			self.user_actions.status = Some("Enter a Discord username of at most 32 characters.");
 			return None;
@@ -780,6 +787,21 @@ impl State {
 				Some("Enter a Discord username: 2–32 letters, numbers, underscores or periods.");
 			return None;
 		}
+		let cleaned_note = match note.map(str::trim).filter(|text| !text.is_empty()) {
+			Some(text) => {
+				if text.len() > MAX_FRIEND_REQUEST_NOTE_CHARS * 4
+					|| text.chars().count() > MAX_FRIEND_REQUEST_NOTE_CHARS
+					|| text.chars().any(char::is_control)
+				{
+					self.user_actions.status = Some(
+						"Friend request note must be at most 120 characters with no control characters.",
+					);
+					return None;
+				}
+				Some(text.to_owned())
+			}
+			None => None,
+		};
 		if self.user_actions.last_requested.as_deref() == Some(&username)
 			|| self
 				.user_actions
@@ -796,7 +818,10 @@ impl State {
 				Some("Already friends or a request is pending. Check the Pending tab.");
 			return None;
 		}
-		self.request_user_action(Action::AddFriend { username })
+		self.request_user_action(Action::AddFriend {
+			username,
+			note: cleaned_note,
+		})
 	}
 	pub fn add_profile_friend(&mut self, user: Id) -> Option<Command> {
 		if !self.profile_friend_action_allowed(user)
@@ -1938,7 +1963,7 @@ impl State {
 								text: text.clone(),
 							})?;
 						}
-						Action::AddFriend { ref username } => {
+						Action::AddFriend { ref username, .. } => {
 							self.user_actions.last_requested = Some(username.clone())
 						}
 						Action::ResolveFriend { user, accept } => {
@@ -3381,6 +3406,7 @@ mod tests {
 			mention_roles: vec![],
 			mention_everyone: false,
 			suppress_notifications: false,
+			tts: false,
 			mentions: vec![],
 			reactions: Some(vec![]),
 			reply_preview: None,

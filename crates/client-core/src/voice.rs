@@ -2367,6 +2367,7 @@ mod tests {
 				nick: None,
 				status: None,
 				custom_status: None,
+				custom_status_emoji: None,
 				activities: vec![],
 				clients: model::ClientPlatforms::default(),
 			});

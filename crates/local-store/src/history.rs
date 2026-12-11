@@ -667,6 +667,7 @@ fn decode_message_row(channel: Id, row: &rusqlite::Row<'_>) -> Result<Message> {
 		mention_roles: vec![],
 		mention_everyone: false,
 		suppress_notifications: false,
+		tts: false,
 		mentions,
 		embeds_suppressed: row.get(10)?,
 		attachments,

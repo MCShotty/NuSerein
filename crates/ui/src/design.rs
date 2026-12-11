@@ -7,7 +7,7 @@ mod busy;
 pub use busy::Busy;
 
 use egui::{Color32, FontFamily, FontId, RichText, Stroke, epaint::FontColorTransferFunction};
-use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 /// Tooltip text that is only formatted while the tooltip is actually shown.
 ///
@@ -161,6 +161,81 @@ impl Variant {
 }
 static VARIANT: AtomicU8 = AtomicU8::new(0);
 static PRIMARY_COLOR: AtomicU32 = AtomicU32::new(0);
+static COLOR_SATURATION: AtomicU8 = AtomicU8::new(100);
+static ROLE_COLOR_MODE: AtomicU8 = AtomicU8::new(0);
+static ALWAYS_UNDERLINE_LINKS: AtomicBool = AtomicBool::new(false);
+static UI_DENSITY: AtomicU8 = AtomicU8::new(1);
+
+pub fn color_saturation() -> u8 {
+	COLOR_SATURATION.load(Ordering::Relaxed).min(100)
+}
+pub fn set_color_saturation(percent: u8) {
+	COLOR_SATURATION.store(percent.min(100), Ordering::Relaxed);
+}
+pub fn desaturate(color: Color32, percent: u8) -> Color32 {
+	if percent >= 100 {
+		return color;
+	}
+	let [r, g, b, a] = color.to_srgba_unmultiplied();
+	let factor = f32::from(percent) / 100.0;
+	let luma = 0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b);
+	let mix = |channel: u8| {
+		(luma + (f32::from(channel) - luma) * factor)
+			.round()
+			.clamp(0.0, 255.0) as u8
+	};
+	Color32::from_rgba_unmultiplied(mix(r), mix(g), mix(b), a)
+}
+pub fn role_color_mode() -> model::RoleColorMode {
+	match ROLE_COLOR_MODE.load(Ordering::Relaxed) {
+		1 => model::RoleColorMode::NextToNames,
+		2 => model::RoleColorMode::Hidden,
+		_ => model::RoleColorMode::InNames,
+	}
+}
+pub fn set_role_color_mode(mode: model::RoleColorMode) {
+	let value = match mode {
+		model::RoleColorMode::InNames => 0,
+		model::RoleColorMode::NextToNames => 1,
+		model::RoleColorMode::Hidden => 2,
+	};
+	ROLE_COLOR_MODE.store(value, Ordering::Relaxed);
+}
+pub fn always_underline_links() -> bool {
+	ALWAYS_UNDERLINE_LINKS.load(Ordering::Relaxed)
+}
+pub fn set_always_underline_links(always: bool) {
+	ALWAYS_UNDERLINE_LINKS.store(always, Ordering::Relaxed);
+}
+pub fn ui_density() -> model::UiDensity {
+	match UI_DENSITY.load(Ordering::Relaxed) {
+		0 => model::UiDensity::Compact,
+		2 => model::UiDensity::Spacious,
+		_ => model::UiDensity::Default,
+	}
+}
+pub fn set_ui_density(density: model::UiDensity) {
+	let value = match density {
+		model::UiDensity::Compact => 0,
+		model::UiDensity::Default => 1,
+		model::UiDensity::Spacious => 2,
+	};
+	UI_DENSITY.store(value, Ordering::Relaxed);
+}
+/// Extra vertical padding per list/message row based on UI Density preference.
+pub fn density_row_delta() -> f32 {
+	match ui_density() {
+		model::UiDensity::Compact => -2.0,
+		model::UiDensity::Default => 0.0,
+		model::UiDensity::Spacious => 3.0,
+	}
+}
+pub fn apply_appearance(appearance: &model::AppearancePreferences) {
+	set_color_saturation(appearance.color_saturation);
+	set_role_color_mode(appearance.role_color_mode);
+	set_always_underline_links(appearance.always_underline_links);
+	set_ui_density(appearance.ui_density);
+}
 
 pub fn primary_color() -> Option<[u8; 3]> {
 	let value = PRIMARY_COLOR.load(Ordering::Relaxed);
@@ -872,10 +947,40 @@ fn resolved_colors(dark: bool, variant: Variant) -> Palette {
 		themed_accent = theme.colors[ACCENT_FIELD].is_some();
 		palette = recolor(palette, theme);
 	}
-	if themed_accent {
+	let palette = if themed_accent {
 		palette
 	} else {
 		customize(palette, primary_color())
+	};
+	let saturation = color_saturation();
+	if saturation >= 100 {
+		palette
+	} else {
+		Palette {
+			base: desaturate(palette.base, saturation),
+			sidebar: desaturate(palette.sidebar, saturation),
+			chat: desaturate(palette.chat, saturation),
+			raised: desaturate(palette.raised, saturation),
+			hover: desaturate(palette.hover, saturation),
+			selected: desaturate(palette.selected, saturation),
+			border: desaturate(palette.border, saturation),
+			text_strong: desaturate(palette.text_strong, saturation),
+			text: desaturate(palette.text, saturation),
+			muted: desaturate(palette.muted, saturation),
+			link: desaturate(palette.link, saturation),
+			accent: desaturate(palette.accent, saturation),
+			accent_text: desaturate(palette.accent_text, saturation),
+			positive: desaturate(palette.positive, saturation),
+			warning: desaturate(palette.warning, saturation),
+			danger: desaturate(palette.danger, saturation),
+			mention_bg: desaturate(palette.mention_bg, saturation),
+			mention_text: desaturate(palette.mention_text, saturation),
+			backdrop: palette
+				.backdrop
+				.map(|stops| stops.map(|c| desaturate(c, saturation))),
+			canvas: desaturate(palette.canvas, saturation),
+			surface: desaturate(palette.surface, saturation),
+		}
 	}
 }
 pub fn colors(dark: bool, variant: Variant) -> Palette {
@@ -2249,7 +2354,10 @@ pub fn presence_dot(ui: &egui::Ui, rect: egui::Rect, status: &str, ring: Color32
 
 /// Preserve role hue where readable, otherwise move toward the theme's text color.
 pub fn role_name_color(rgb: u32, background: Color32, fallback: Color32) -> Color32 {
-	let role = Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8);
+	let role = desaturate(
+		Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8),
+		color_saturation(),
+	);
 	for step in 0..=16 {
 		let mix = |a: u8, b: u8| ((u32::from(a) * (16 - step) + u32::from(b) * step) / 16) as u8;
 		let color = Color32::from_rgb(
@@ -4475,5 +4583,37 @@ mod sign_in_widget_tests {
 
 		set_background_image_keyed(&ctx, None);
 		assert!(!has_any_background_texture());
+	}
+
+	#[test]
+	fn color_desaturation_preserves_alpha_and_reduces_chroma_to_grayscale_at_zero() {
+		let vivid = Color32::from_rgba_unmultiplied(240, 60, 120, 200);
+		assert_eq!(desaturate(vivid, 100), vivid);
+		let gray = desaturate(vivid, 0);
+		assert_eq!(gray.a(), 200);
+		assert_eq!(gray.r(), gray.g());
+		assert_eq!(gray.g(), gray.b());
+		let mid = desaturate(vivid, 50);
+		assert_eq!(mid.a(), 200);
+		assert!(mid.r() < vivid.r() && mid.r() > gray.r());
+		assert!(mid.g() > vivid.g() && mid.g() < gray.g());
+	}
+
+	#[test]
+	fn os_reduced_motion_sync_overrides_manual_toggle_only_when_enabled() {
+		let mut view = crate::MessagingUi {
+			reduce_interface_motion: false,
+			os_reduced_motion: Some(true),
+			..Default::default()
+		};
+		view.appearance.sync_os_reduced_motion = false;
+		assert!(!view.effective_reduced_motion());
+		view.appearance.sync_os_reduced_motion = true;
+		assert!(view.effective_reduced_motion());
+		view.os_reduced_motion = Some(false);
+		view.reduce_interface_motion = true;
+		assert!(!view.effective_reduced_motion());
+		view.os_reduced_motion = None;
+		assert!(view.effective_reduced_motion());
 	}
 }

@@ -76,6 +76,10 @@ struct AvatarKey {
 #[derive(Default)]
 pub(crate) struct Avatars {
 	pub animate_gifs: bool,
+	pub emoji_animation: model::AnimationPolicy,
+	pub sticker_animation: model::AnimationPolicy,
+	emoji_hover_active: bool,
+	sticker_hover_active: bool,
 	/// Hidden cosmetics are neither painted nor requested.
 	pub cosmetics: model::CosmeticPreferences,
 	avatar_animation: bool,
@@ -852,6 +856,50 @@ impl Avatars {
 			None
 		}
 	}
+	pub(crate) fn set_animation_policies(
+		&mut self,
+		emoji: model::AnimationPolicy,
+		sticker: model::AnimationPolicy,
+	) {
+		self.emoji_animation = emoji;
+		self.sticker_animation = sticker;
+	}
+	pub(crate) fn with_emoji_hover<R>(
+		&mut self,
+		hovered: bool,
+		f: impl FnOnce(&mut Self) -> R,
+	) -> R {
+		let previous = self.emoji_hover_active;
+		self.emoji_hover_active = hovered;
+		let result = f(self);
+		self.emoji_hover_active = previous;
+		result
+	}
+	pub(crate) fn with_sticker_hover<R>(
+		&mut self,
+		hovered: bool,
+		f: impl FnOnce(&mut Self) -> R,
+	) -> R {
+		let previous = self.sticker_hover_active;
+		self.sticker_hover_active = hovered;
+		let result = f(self);
+		self.sticker_hover_active = previous;
+		result
+	}
+	fn emoji_animates(&self) -> bool {
+		match self.emoji_animation {
+			model::AnimationPolicy::Always => self.animate_gifs,
+			model::AnimationPolicy::OnHover => self.emoji_hover_active,
+			model::AnimationPolicy::Never => false,
+		}
+	}
+	fn sticker_animates(&self) -> bool {
+		match self.sticker_animation {
+			model::AnimationPolicy::Always => self.animate_gifs,
+			model::AnimationPolicy::OnHover => self.sticker_hover_active,
+			model::AnimationPolicy::Never => false,
+		}
+	}
 	/// Custom emoji artwork. Animated emoji (`<a:name:id>`) play their GIF while GIF animation
 	/// is on, using the shared bounded animation pool; otherwise, and after the animated
 	/// artwork fails, they show the still PNG.
@@ -863,7 +911,7 @@ impl Avatars {
 		size: f32,
 		demo: bool,
 	) -> Option<egui::Image<'static>> {
-		if let Some(key) = animated_emoji_key(id, animated && self.animate_gifs && !demo)
+		if let Some(key) = animated_emoji_key(id, animated && self.emoji_animates() && !demo)
 			&& !self.no_animations.contains(&key)
 		{
 			let frame = self.advance_animation(ctx, &key, false);
@@ -904,7 +952,7 @@ impl Avatars {
 		format_type: u8,
 		_demo: bool,
 	) -> String {
-		let prefix = if self.animate_gifs && matches!(format_type, 2 | 4) {
+		let prefix = if self.sticker_animates() && matches!(format_type, 2 | 4) {
 			"anim"
 		} else {
 			"embed"

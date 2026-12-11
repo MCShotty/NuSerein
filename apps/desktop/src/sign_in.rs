@@ -181,7 +181,10 @@ impl Desktop {
 		ui::fonts::reset_session_memory(ctx);
 		ui::emoji::enable_lazy(ctx);
 		ui::design::apply(ctx);
-		ui::design::set_reduced_motion(ctx, self.messaging.reduce_interface_motion);
+		self.messaging.sync_appearance_globals(ctx);
+		self.published_presence = None;
+		self.auto_idle = Default::default();
+		self.pending_auto_tts = None;
 		ctx.set_theme(self.appearance);
 		self.sync_system_theme(ctx);
 		self.messaging

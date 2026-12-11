@@ -24,6 +24,7 @@ pub fn demo_members(
 			},
 			status: Some("idle".into()),
 			custom_status: None,
+			custom_status_emoji: None,
 			clients: model::ClientPlatforms::default(),
 			activities: vec![],
 		},
@@ -37,6 +38,7 @@ pub fn demo_members(
 			},
 			status: Some("online".into()),
 			custom_status: Some("🌙 semifluent in synthetic data".into()),
+			custom_status_emoji: None,
 			clients: model::ClientPlatforms::default(),
 			activities: vec![model::RichActivity {
 				kind: 0,
@@ -48,6 +50,10 @@ pub fn demo_members(
 					asset: model::Id(9002),
 				}),
 				small_image: None,
+				large_text: None,
+				small_text: None,
+				party_size: None,
+				sync_id: None,
 				ends_at: None,
 				started_at: None,
 			}],
@@ -76,6 +82,7 @@ pub fn demo_members(
 						roles: vec![],
 						status: None,
 						custom_status: None,
+						custom_status_emoji: None,
 						clients: model::ClientPlatforms::default(),
 						activities: vec![],
 					});
@@ -384,6 +391,7 @@ pub fn message(id: u64, channel: Id) -> Message {
 		mention_roles: vec![],
 		mention_everyone: false,
 		suppress_notifications: false,
+		tts: false,
 		mentions: if id == 500 {
 			vec![User {
 				member_avatar: None,
@@ -978,6 +986,68 @@ pub fn demo_state() -> State {
 			.collect(),
 		))),
 	});
+	state.observe_clan_tag(&model::ClanTag {
+		guild: Id(10),
+		tag: "SYNT".into(),
+		badge: None,
+	});
+	state.apply(Envelope {
+		generation: state.generation,
+		event: Event::DirectPresence(vec![
+			client_core::presence::Update {
+				user: Id(1001),
+				status: model::Patch::Value("online".into()),
+				custom_status: model::Patch::Value("Reviewing Wave D".into()),
+				custom_status_emoji: model::Patch::Value(model::CustomStatusEmoji::unicode("✨")),
+				activities: model::Patch::Value(vec![model::RichActivity {
+					kind: 0,
+					name: "Stardew Valley".into(),
+					details: Some("Co-op Farm".into()),
+					state: Some("In a party".into()),
+					image: None,
+					small_image: None,
+					large_text: Some("Pelican Town".into()),
+					small_text: Some("Spring".into()),
+					party_size: Some((2, 4)),
+					sync_id: None,
+					started_at: None,
+					ends_at: None,
+				}]),
+				clients: model::Patch::Value(model::ClientPlatforms {
+					desktop: true,
+					mobile: false,
+					web: false,
+					vr: false,
+				}),
+			},
+			client_core::presence::Update {
+				user: Id(1002),
+				status: model::Patch::Value("online".into()),
+				custom_status: model::Patch::Absent,
+				custom_status_emoji: model::Patch::Absent,
+				activities: model::Patch::Value(vec![model::RichActivity {
+					kind: 2,
+					name: "Spotify".into(),
+					details: Some("Synthetic Beats".into()),
+					state: Some("NuSerein Ensemble".into()),
+					image: None,
+					small_image: None,
+					large_text: Some("Clean Room Sessions".into()),
+					small_text: None,
+					party_size: None,
+					sync_id: Some("4cOdK2wGLETKBW3PvgPWqT".into()),
+					started_at: None,
+					ends_at: None,
+				}]),
+				clients: model::Patch::Value(model::ClientPlatforms {
+					desktop: true,
+					mobile: false,
+					web: false,
+					vr: false,
+				}),
+			},
+		]),
+	});
 	seed_onboarding(&mut state);
 	state.status = "Offline fixture · no network access";
 	state
@@ -1074,6 +1144,7 @@ pub fn voice_demo_state() -> State {
 			nick: None,
 			status: None,
 			custom_status: None,
+			custom_status_emoji: None,
 			activities: vec![],
 			clients: model::ClientPlatforms::default(),
 		}),
@@ -1994,6 +2065,7 @@ pub fn friends_demo_state() -> State {
 					} else {
 						model::Patch::Null
 					},
+					custom_status_emoji: model::Patch::Absent,
 					activities: model::Patch::Value(Vec::new()),
 					clients: model::Patch::Absent,
 				})

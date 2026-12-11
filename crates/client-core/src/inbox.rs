@@ -212,6 +212,7 @@ impl State {
 					mention_roles: vec![],
 					mention_everyone: false,
 					suppress_notifications: false,
+					tts: false,
 					edited: false,
 					edited_at: None,
 					revision: 0,

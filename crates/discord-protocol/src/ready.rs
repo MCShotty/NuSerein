@@ -18,6 +18,8 @@ pub struct Envelope<'a> {
 	relationships: Option<crate::relationships::Snapshot>,
 	pub user: UserDto,
 	pub session_id: String,
+	#[serde(default)]
+	pub auth_session_id_hash: Option<String>,
 	pub resume_gateway_url: String,
 	#[serde(default)]
 	users: Lossy<UserDto, MAX_ENTRIES, true>,
@@ -108,11 +110,15 @@ impl Envelope<'_> {
 		let presences = checked_presences(self.presences, &mut warnings.presence);
 		let merged_presences =
 			checked_merged_presences(self.merged_presences, &mut warnings.presence);
+		let auth_session_id_hash = self
+			.auth_session_id_hash
+			.filter(|hash| model::account_settings::valid_session_hash(hash));
 		Ok((
 			Ready {
 				relationships: self.relationships,
 				user: self.user,
 				session_id: self.session_id,
+				auth_session_id_hash,
 				resume_gateway_url: self.resume_gateway_url,
 				users: self.users.items,
 				read_state,

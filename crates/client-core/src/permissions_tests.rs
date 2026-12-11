@@ -208,6 +208,7 @@ fn member_list_update_survives_a_delayed_history_response() {
 		roles: vec![Id(12)],
 		status: None,
 		custom_status: None,
+		custom_status_emoji: None,
 		activities: vec![],
 		clients: Default::default(),
 	}))];
@@ -509,6 +510,7 @@ fn initial_member_snapshot_keeps_a_known_omitted_global_name() {
 		roles: vec![Id(11)],
 		status: None,
 		custom_status: None,
+		custom_status_emoji: None,
 		activities: vec![],
 		clients: Default::default(),
 	}))];
@@ -715,6 +717,7 @@ fn live_member_identity_reconciles_sidebar_search_and_old_messages() {
 		roles: chat.author_roles.clone(),
 		status: Some("online".into()),
 		custom_status: None,
+		custom_status_emoji: None,
 		activities: vec![],
 		clients: Default::default(),
 	};
@@ -829,6 +832,7 @@ fn live_identity_growth_reports_a_scoped_member_search_limit() {
 			roles: (1000..1080).map(Id).collect(),
 			status: None,
 			custom_status: None,
+			custom_status_emoji: None,
 			activities: vec![],
 			clients: Default::default(),
 		});
@@ -1318,6 +1322,7 @@ fn message(id: u64, channel: Id) -> Message {
 		mention_roles: vec![],
 		mention_everyone: false,
 		suppress_notifications: false,
+		tts: false,
 		mentions: vec![],
 		embeds_suppressed: false,
 	}
@@ -2605,6 +2610,7 @@ fn member_requests_survive_guild_hydration_and_follow_current_permissions() {
 				nick: None,
 				status: None,
 				custom_status: None,
+				custom_status_emoji: None,
 			}))],
 			lazy: false,
 			groups: vec![],
@@ -2700,6 +2706,7 @@ fn member_requests_survive_guild_hydration_and_follow_current_permissions() {
 			nick: None,
 			status: Some("online".into()),
 			custom_status: None,
+			custom_status_emoji: None,
 		};
 		let role = |id, position, color, hoist| p::Role {
 			icon: None,
@@ -3075,6 +3082,7 @@ fn cached_person(id: u64, nick: &str) -> model::Member {
 		roles: vec![Id(11)],
 		status: Some("online".into()),
 		custom_status: None,
+		custom_status_emoji: None,
 		activities: vec![],
 		clients: Default::default(),
 	}

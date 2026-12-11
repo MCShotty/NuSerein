@@ -442,6 +442,15 @@ fn display_activity(activity: &Activity) -> model::RichActivity {
 		state: text(&activity.state),
 		image: primary,
 		small_image,
+		large_text: assets.and_then(|a| text(&a.large_text)),
+		small_text: assets.and_then(|a| text(&a.small_text)),
+		party_size: activity
+			.extra
+			.party
+			.as_ref()
+			.filter(|p| p.size[0] > 0 && p.size[1] >= p.size[0])
+			.map(|p| (p.size[0], p.size[1])),
+		sync_id: None,
 		ends_at: activity.timestamps.as_ref().and_then(|timestamps| {
 			timestamps.end.filter(|end| {
 				*end <= model::MAX_ACTIVITY_TIMESTAMP
@@ -464,6 +473,10 @@ pub fn demo_activity() -> model::RichActivity {
 		state: Some("Solo".into()),
 		image: None,
 		small_image: None,
+		large_text: None,
+		small_text: None,
+		party_size: None,
+		sync_id: None,
 		ends_at: None,
 		started_at: None,
 	}

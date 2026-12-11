@@ -2057,6 +2057,7 @@ mod tests {
 			nick: None,
 			status: Some("online".into()),
 			custom_status: None,
+			custom_status_emoji: None,
 			clients: model::ClientPlatforms::default(),
 			activities: Vec::new(),
 		};
@@ -2259,6 +2260,7 @@ mod tests {
 			nick: Some("Staff".into()),
 			status: None,
 			custom_status: None,
+			custom_status_emoji: None,
 			clients: model::ClientPlatforms::default(),
 			activities: Vec::new(),
 		}];

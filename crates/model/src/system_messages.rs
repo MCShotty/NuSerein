@@ -412,6 +412,7 @@ mod tests {
 			components: vec![],
 			application_id: None,
 			ephemeral: false,
+			tts: false,
 			kind,
 			author: User {
 				member_avatar: None,

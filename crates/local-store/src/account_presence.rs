@@ -37,6 +37,7 @@ impl LocalStore {
 			let presence = OwnPresence {
 				status,
 				custom_status,
+				emoji: None,
 				expires_at_ms,
 			};
 			if !presence.custom_status.is_empty() && !presence.valid() {

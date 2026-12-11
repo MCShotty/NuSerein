@@ -347,6 +347,8 @@ struct Connection {
 	name: String,
 	#[serde(default)]
 	verified: bool,
+	#[serde(default)]
+	metadata: Option<std::collections::BTreeMap<String, serde_json::Value>>,
 }
 #[derive(Deserialize)]
 struct MutualGuild {
@@ -415,6 +417,50 @@ fn hash(value: Option<String>) -> Option<String> {
 }
 fn timestamp(value: Option<String>) -> Option<String> {
 	value.filter(|s| s.len() <= 64 && crate::Timestamp::try_from(s.clone()).is_ok())
+}
+fn format_connection_meta_key(key: &str) -> String {
+	match key {
+		"created_at" => "Member since".into(),
+		"verified" => "Verified".into(),
+		"followers_count" => "Followers".into(),
+		"repositories_count" => "Repositories".into(),
+		"total_games" | "game_count" => "Games".into(),
+		"subscribers" => "Subscribers".into(),
+		"total_karma" => "Karma".into(),
+		"gold" => "Premium".into(),
+		"mod" => "Moderator".into(),
+		other => {
+			let mut out = String::with_capacity(other.len());
+			let mut capitalize = true;
+			for ch in other.chars() {
+				if ch == '_' || ch == '-' {
+					out.push(' ');
+					capitalize = true;
+				} else if capitalize {
+					for upper in ch.to_uppercase() {
+						out.push(upper);
+					}
+					capitalize = false;
+				} else {
+					out.push(ch);
+				}
+			}
+			out
+		}
+	}
+}
+/// Builds the unofficial `PUT /users/@me/clan` body to select or clear a server tag (`primary_guild`).
+pub fn primary_guild_body(guild: Option<Id>) -> serde_json::Value {
+	match guild {
+		Some(id) => serde_json::json!({
+			"identity_guild_id": id.to_string(),
+			"identity_enabled": true,
+		}),
+		None => serde_json::json!({
+			"identity_guild_id": serde_json::Value::Null,
+			"identity_enabled": false,
+		}),
+	}
 }
 pub fn decode_profile(
 	bytes: &[u8],
@@ -612,11 +658,56 @@ pub(crate) fn decode_profile_appearance(
 			.connected_accounts
 			.items
 			.into_iter()
-			.map(|c| ProfileConnection {
-				kind: text(c.kind, 16, &mut limited),
-				id: text(c.id, 128, &mut limited),
-				name: text(c.name, 128, &mut limited),
-				verified: c.verified,
+			.map(|c| {
+				let metadata = c
+					.metadata
+					.map(|entries| {
+						entries
+							.into_iter()
+							.filter_map(|(key, value)| {
+								let key_clean: String = key
+									.trim()
+									.chars()
+									.filter(|ch| !ch.is_control())
+									.take(32)
+									.collect();
+								if key_clean.is_empty() {
+									return None;
+								}
+								let value_str = match value {
+									serde_json::Value::String(s) => s,
+									serde_json::Value::Number(n) => n.to_string(),
+									serde_json::Value::Bool(b) => {
+										if b {
+											"Yes".into()
+										} else {
+											"No".into()
+										}
+									}
+									_ => return None,
+								};
+								let val_clean: String = value_str
+									.trim()
+									.chars()
+									.filter(|ch| !ch.is_control())
+									.take(64)
+									.collect();
+								if val_clean.is_empty() {
+									return None;
+								}
+								Some((format_connection_meta_key(&key_clean), val_clean))
+							})
+							.take(model::MAX_CONNECTION_METADATA)
+							.collect()
+					})
+					.unwrap_or_default();
+				ProfileConnection {
+					kind: text(c.kind, 16, &mut limited),
+					id: text(c.id, 128, &mut limited),
+					name: text(c.name, 128, &mut limited),
+					verified: c.verified,
+					metadata,
+				}
 			})
 			.collect(),
 		mutual_guilds: dto

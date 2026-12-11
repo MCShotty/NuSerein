@@ -477,6 +477,7 @@ impl MessagingUi {
 		});
 		let ctx = ui.ctx().clone();
 		user_menu::set_voice_available(&ctx, self.voice_available);
+		user_menu::set_friend_online_overrides(&ctx, &self.friend_online_overrides);
 		self.extensions.reset_theme_shortcut(&ctx);
 		if self.extensions.has_result() {
 			self.settings.open = false;
@@ -509,6 +510,8 @@ impl MessagingUi {
 		) {
 			self.open_keybinds_settings();
 		}
+		self.sync_appearance_globals(&ctx);
+		self.streamer_mode_banner(ui);
 		self.theme_preview_navigation(ui);
 		let settings_open = self.settings.open
 			|| self.shortcuts_modal_open
@@ -1505,6 +1508,19 @@ impl MessagingUi {
 						design::paint_chat_background(ui, ui.available_rect_before_wrap());
 						self.timeline.hide_media_links = self.reading_preferences.hide_media_links;
 						self.timeline.compact_messages = self.reading_preferences.compact_messages;
+						self.timeline.appearance = self.appearance;
+						self.avatars.set_animation_policies(
+							self.appearance.emoji_animation,
+							self.appearance.sticker_animation,
+						);
+						attachments::set_show_uploaded_media(
+							ui.ctx(),
+							self.appearance.show_uploaded_media,
+						);
+						crate::embeds::set_show_linked_images(
+							ui.ctx(),
+							self.appearance.show_linked_images,
+						);
 						self.timeline.double_click_reaction = self
 							.reading_preferences
 							.double_click_reaction_enabled
@@ -2152,6 +2168,10 @@ impl MessagingUi {
 					self.friend_removal = Some((state.generation, user));
 					None
 				}
+				user_menu::Action::ToggleFriendOnlineNotify(user) => {
+					self.toggle_friend_online_override(user);
+					None
+				}
 				action => user_menu::prepare(action, state),
 			};
 			if let Some(command) = command {
@@ -2186,6 +2206,9 @@ impl MessagingUi {
 			self.profile
 				.own_status
 				.clone_from(&self.own_presence.custom_status);
+			self.profile
+				.own_status_emoji
+				.clone_from(&self.own_presence.emoji);
 			let anchor = self.profile.anchor_or_place(&ctx, user.id);
 			self.profile.ingest_opener_rect(&ctx);
 			match profiles::show_with_session(
@@ -2285,6 +2308,11 @@ impl MessagingUi {
 						}
 					}
 				}
+				Some(profiles::Action::SaveNote { user, note }) => {
+					if let Some(command) = state.set_user_note(user, note) {
+						commands.push(command);
+					}
+				}
 				Some(profiles::Action::EditStatus) => self.open_custom_status_editor(),
 				Some(profiles::Action::ClearStatus) => self.clear_custom_status(),
 				Some(profiles::Action::Close) => {
@@ -2316,7 +2344,26 @@ impl MessagingUi {
 				self.sync_profile(state, &mut commands, &user, profile_guild);
 			}
 		} else {
-			self.profile_link = None;
+			if let Some(url) = profiles::take_external_link(&ctx) {
+				self.profile_link = Some(url);
+			}
+			markdown::confirm_external_link(
+				&ctx,
+				&mut self.profile_link,
+				self.reading_preferences.confirm_external_links,
+			);
+		}
+		if let Some(url) = profiles::take_external_link(&ctx) {
+			self.profile_link = Some(url);
+		}
+		if let Some(guild) = profiles::take_server_jump(&ctx)
+			&& state.guild(guild).is_some()
+			&& self.navigate_away_from_server_settings(state)
+		{
+			self.guild = Some(guild);
+			if let Some(command) = state.select_guild(guild) {
+				commands.push(command);
+			}
 		}
 
 		if let Some((generation, image)) = &self.profile_image

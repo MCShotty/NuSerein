@@ -255,6 +255,24 @@ pub enum Command {
 		request: u64,
 		change: Option<model::account_settings::ConnectionChange>,
 	},
+	/// Unofficial `GET /oauth2/tokens` and `DELETE /oauth2/tokens/{id}` with readback.
+	AuthorizedApps {
+		user: Id,
+		request: u64,
+		revoke: Option<Id>,
+	},
+	/// Unofficial `GET /auth/sessions` and `POST /auth/sessions/logout` with readback and MFA support.
+	AuthSessions {
+		user: Id,
+		request: u64,
+		logout: Option<model::account_settings::SessionLogout>,
+	},
+	/// Unofficial `PUT /users/@me/clan` server tag (`primary_guild`) selector.
+	SetPrimaryGuild {
+		user: Id,
+		request: u64,
+		guild: Option<Id>,
+	},
 	OwnedCosmetics {
 		user: Id,
 		guild: Option<Id>,
@@ -575,6 +593,42 @@ impl State {
 				request,
 				Err(auth::Failure::ProtocolAt(
 					"Account connections request was not queued; reload to continue",
+				)),
+			);
+			return;
+		}
+		if let Command::AuthorizedApps { user, request, .. } = command {
+			self.apply_authorized_apps(
+				user,
+				request,
+				Err(auth::Failure::ProtocolAt(
+					"Authorized apps request was not queued; reload to continue",
+				)),
+			);
+			return;
+		}
+		if let Command::AuthSessions { user, request, .. } = command {
+			self.apply_auth_sessions(
+				user,
+				request,
+				Err(auth::Failure::ProtocolAt(
+					"Active devices request was not queued; reload to continue",
+				)),
+			);
+			return;
+		}
+		if let Command::SetPrimaryGuild {
+			user,
+			request,
+			guild,
+		} = command
+		{
+			self.apply_primary_guild(
+				user,
+				request,
+				guild,
+				Err(auth::Failure::ProtocolAt(
+					"Server tag request was not queued; try again",
 				)),
 			);
 			return;

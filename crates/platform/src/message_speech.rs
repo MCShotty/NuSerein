@@ -15,6 +15,7 @@ trait Engine: Send {
 struct Pending {
 	generation: u64,
 	text: Option<String>,
+	rate_percent: u16,
 }
 #[derive(Default)]
 struct Shared {
@@ -35,7 +36,7 @@ impl Speaker {
 	}
 	fn with_engine(
 		wake: impl Fn() + Send + Sync + 'static,
-		start: impl Fn(String) -> Result<Box<dyn Engine>> + Send + 'static,
+		start: impl Fn(String, u16) -> Result<Box<dyn Engine>> + Send + 'static,
 	) -> Result<Self> {
 		let shared: Signal = Arc::default();
 		let signal = shared.clone();
@@ -64,7 +65,7 @@ impl Speaker {
 					if let Some(pending) = pending {
 						active = None; // Drop cancels and retires the previous engine first.
 						if let Some(text) = pending.text {
-							match start(text) {
+							match start(text, pending.rate_percent) {
 								Ok(engine) => active = Some((pending.generation, engine)),
 								Err(error) => {
 									publish(&signal, pending.generation, Err(error), &wake)
@@ -112,11 +113,15 @@ impl Speaker {
 		})
 	}
 	pub fn replace(&self, text: Option<String>) -> Result<()> {
+		self.replace_with_rate(text, 100)
+	}
+	pub fn replace_with_rate(&self, text: Option<String>, rate_percent: u16) -> Result<()> {
 		if text.as_ref().is_some_and(|text| {
 			text.len() > 64 * 1024 || text.trim().is_empty() || text.contains('\0')
 		}) {
 			return Err(FAILED);
 		}
+		let rate_percent = rate_percent.clamp(50, 200);
 		let mut state = self
 			.shared
 			.0
@@ -127,6 +132,7 @@ impl Speaker {
 		state.pending = Some(Pending {
 			generation: state.generation,
 			text,
+			rate_percent,
 		});
 		self.shared.1.notify_one();
 		Ok(())
@@ -201,8 +207,36 @@ impl Drop for Process {
 		}
 	}
 }
+/// Maps `50..=200` percent (`0.5x..=2.0x`) into Windows SAPI `$voice.Rate` (`-5..=5`).
+#[cfg(any(target_os = "windows", test))]
+fn sapi_rate(rate_percent: u16) -> i32 {
+	let clamped = i32::from(rate_percent.clamp(50, 200));
+	if clamped >= 100 {
+		(clamped - 100) / 20
+	} else {
+		-((100 - clamped) / 10)
+	}
+}
+
+/// Maps `50..=200` percent (`0.5x..=2.0x`) into macOS `/usr/bin/say -r <wpm>` (`90..=360`).
+#[cfg(any(target_os = "macos", test))]
+fn macos_wpm(rate_percent: u16) -> u16 {
+	((u32::from(rate_percent.clamp(50, 200)) * 180) / 100) as u16
+}
+
+/// Maps `50..=200` percent (`0.5x..=2.0x`) into Speech Dispatcher SSIP rate (`-50..=50`).
+#[cfg(any(target_os = "linux", test))]
+fn ssip_rate(rate_percent: u16) -> i32 {
+	let clamped = i32::from(rate_percent.clamp(50, 200));
+	if clamped >= 100 {
+		(clamped - 100) / 2
+	} else {
+		clamped - 100
+	}
+}
+
 #[cfg(any(target_os = "windows", target_os = "macos"))]
-fn start(text: String) -> Result<Box<dyn Engine>> {
+fn start(text: String, rate_percent: u16) -> Result<Box<dyn Engine>> {
 	use std::{
 		io::Write,
 		process::{Command, Stdio},
@@ -219,12 +253,30 @@ fn start(text: String) -> Result<Box<dyn Engine>> {
 			"PSModulePath",
 			system32.join(r"WindowsPowerShell\v1.0\Modules"),
 		);
+		let rate = sapi_rate(rate_percent);
+		let script = format!(
+			"[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false); $text = [Console]::In.ReadToEnd(); $voice = New-Object -ComObject SAPI.SpVoice; $voice.Rate = {rate}; [void]$voice.Speak($text, 16)"
+		);
 		// Fixed script: the message is stdin data and can never become PowerShell code.
-		command.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false); $text = [Console]::In.ReadToEnd(); $voice = New-Object -ComObject SAPI.SpVoice; [void]$voice.Speak($text, 16)"]).creation_flags(0x08000000);
+		command
+			.args([
+				"-NoLogo",
+				"-NoProfile",
+				"-NonInteractive",
+				"-Command",
+				&script,
+			])
+			.creation_flags(0x08000000);
 		command
 	};
 	#[cfg(target_os = "macos")]
-	let mut command = Command::new("/usr/bin/say");
+	let mut command = {
+		let mut command = Command::new("/usr/bin/say");
+		if rate_percent != 100 {
+			command.args(["-r", &macos_wpm(rate_percent).to_string()]);
+		}
+		command
+	};
 	let mut child = command
 		.stdin(Stdio::piped())
 		.stdout(Stdio::null())
@@ -287,7 +339,15 @@ mod linux {
 		Ok(stream)
 	}
 	impl Speech {
+		#[cfg(test)]
 		pub fn connect(path: &std::path::Path, text: &str) -> Result<Self> {
+			Self::connect_with_rate(path, text, 100)
+		}
+		pub fn connect_with_rate(
+			path: &std::path::Path,
+			text: &str,
+			rate_percent: u16,
+		) -> Result<Self> {
 			let deadline = Instant::now() + Duration::from_secs(2);
 			let stream = connect_socket(path, deadline)?;
 			stream
@@ -307,7 +367,6 @@ mod linux {
 				"SET SELF SSML_MODE off\r\n",
 				"SET SELF NOTIFICATION END on\r\n",
 				"SET SELF NOTIFICATION CANCEL on\r\n",
-				"SPEAK\r\n",
 			] {
 				speech
 					.stream
@@ -315,6 +374,17 @@ mod linux {
 					.map_err(|_| FAILED)?;
 				speech.reply(deadline)?;
 			}
+			let rate = ssip_rate(rate_percent);
+			if rate != 0 {
+				let rate_cmd = format!("SET SELF RATE {rate}\r\n");
+				speech
+					.stream
+					.write_all(rate_cmd.as_bytes())
+					.map_err(|_| FAILED)?;
+				speech.reply(deadline)?;
+			}
+			speech.stream.write_all(b"SPEAK\r\n").map_err(|_| FAILED)?;
+			speech.reply(deadline)?;
 			let mut payload = String::with_capacity(text.len() + 1024);
 			for line in text.replace('\r', "").split('\n') {
 				let line = line.trim_end_matches('\r');
@@ -404,7 +474,7 @@ mod linux {
 			let _ = self.stream.write_all(b"CANCEL SELF\r\nQUIT\r\n");
 		}
 	}
-	pub(super) fn start(text: String) -> Result<Box<dyn Engine>> {
+	pub(super) fn start(text: String, rate_percent: u16) -> Result<Box<dyn Engine>> {
 		let path = if let Some(address) = std::env::var_os("SPEECHD_ADDRESS") {
 			let address = address.to_str().ok_or(UNAVAILABLE)?;
 			PathBuf::from(address.strip_prefix("unix_socket:").ok_or(UNAVAILABLE)?)
@@ -413,14 +483,18 @@ mod linux {
 		} else {
 			return Err(UNAVAILABLE);
 		};
-		Ok(Box::new(Speech::connect(&path, &text)?))
+		Ok(Box::new(Speech::connect_with_rate(
+			&path,
+			&text,
+			rate_percent,
+		)?))
 	}
 }
 #[cfg(target_os = "linux")]
 use linux::start;
 
 #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-fn start(_: String) -> Result<Box<dyn Engine>> {
+fn start(_: String, _: u16) -> Result<Box<dyn Engine>> {
 	Err(UNAVAILABLE)
 }
 
@@ -440,13 +514,25 @@ mod tests {
 		}
 	}
 	#[test]
+	fn tts_rate_mappings_cover_full_range() {
+		assert_eq!(sapi_rate(50), -5);
+		assert_eq!(sapi_rate(100), 0);
+		assert_eq!(sapi_rate(200), 5);
+		assert_eq!(macos_wpm(50), 90);
+		assert_eq!(macos_wpm(100), 180);
+		assert_eq!(macos_wpm(200), 360);
+		assert_eq!(ssip_rate(50), -50);
+		assert_eq!(ssip_rate(100), 0);
+		assert_eq!(ssip_rate(200), 50);
+	}
+	#[test]
 	fn replacement_stop_and_drop_retire_the_single_active_reader() {
 		let alive = Arc::new(AtomicUsize::new(0));
 		let observed = alive.clone();
 		let (started, reads) = std::sync::mpsc::sync_channel(8);
 		let speaker = Speaker::with_engine(
 			|| {},
-			move |text| {
+			move |text, _rate| {
 				assert_eq!(
 					observed.fetch_add(1, Ordering::SeqCst),
 					0,

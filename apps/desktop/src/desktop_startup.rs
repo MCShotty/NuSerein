@@ -178,6 +178,7 @@ impl Desktop {
 						user: member.user.id,
 						status: member.status,
 						custom_status: member.custom_status,
+						custom_status_emoji: member.custom_status_emoji,
 						clients: member.clients,
 						activities: member.activities,
 					})
@@ -312,7 +313,7 @@ impl Desktop {
 		}
 		messaging.minimize_to_tray = tray_setting.enabled;
 		app_settings.apply(&mut messaging);
-		ui::design::set_reduced_motion(&cc.egui_ctx, messaging.reduce_interface_motion);
+		messaging.sync_appearance_globals(&cc.egui_ctx);
 		#[cfg(feature = "demo")]
 		if demo {
 			messaging.transparency_blur = transparency_available;
@@ -849,6 +850,18 @@ impl Desktop {
 			let ctx = cc.egui_ctx.clone();
 			move || ctx.request_repaint()
 		});
+		let reduced_motion = platform::reduced_motion::ReducedMotion::watch(&runtime, {
+			let ctx = cc.egui_ctx.clone();
+			move || ctx.request_repaint()
+		});
+		let streamer_mode_watch = super::streamer_mode_watch::Watcher::start(
+			&runtime,
+			!demo && messaging.streamer_mode.auto_detect,
+			{
+				let ctx = cc.egui_ctx.clone();
+				move || ctx.request_repaint()
+			},
+		);
 		let window = cc
 			.winit_window()
 			.ok_or("Native window unavailable")?
@@ -1001,6 +1014,12 @@ impl Desktop {
 			ptt_priority_release_until: None,
 			prev_ptt_active: false,
 			system_theme,
+			reduced_motion,
+			streamer_mode_watch,
+			last_input_activity: std::time::Instant::now(),
+			auto_idle: Default::default(),
+			published_presence: None,
+			pending_auto_tts: None,
 			tray_error: None,
 			#[cfg(feature = "demo")]
 			demo_typing,

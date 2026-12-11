@@ -2214,6 +2214,7 @@ mod tests {
 				nick: Some("Shared nickname".into()),
 				status: None,
 				custom_status: None,
+				custom_status_emoji: None,
 				activities: vec![],
 				clients: Default::default(),
 			})
@@ -2364,6 +2365,7 @@ mod tests {
 			roles: vec![],
 			status: None,
 			custom_status: None,
+			custom_status_emoji: None,
 			activities: vec![],
 			clients: Default::default(),
 		};
@@ -2621,6 +2623,7 @@ mod tests {
 			roles: vec![],
 			status: None,
 			custom_status: None,
+			custom_status_emoji: None,
 			activities: vec![],
 			clients: Default::default(),
 		}))];
@@ -2739,6 +2742,7 @@ mod tests {
 					nick: Some("Server nickname".into()),
 					status: None,
 					custom_status: None,
+					custom_status_emoji: None,
 					activities: vec![],
 					clients: Default::default(),
 				}]),
@@ -2795,6 +2799,7 @@ mod tests {
 						roles: vec![],
 						status: None,
 						custom_status: None,
+						custom_status_emoji: None,
 						activities: vec![],
 						clients: Default::default(),
 					}]),
@@ -3175,6 +3180,7 @@ mod tests {
 			nick: None,
 			status: None,
 			custom_status: None,
+			custom_status_emoji: None,
 			activities: vec![],
 			clients: Default::default(),
 		};
@@ -4024,6 +4030,7 @@ mod tests {
 			nick: nick.map(str::to_owned),
 			status: None,
 			custom_status: None,
+			custom_status_emoji: None,
 			activities: vec![],
 			clients: Default::default(),
 		};
@@ -4385,6 +4392,7 @@ pub fn debug_role_mentions_check(state: &mut State) {
 			author_roles: vec![],
 			mention_roles: vec![],
 			mention_everyone: false,
+			tts: false,
 			suppress_notifications: false,
 			mentions: vec![user.clone()],
 			reactions: Some(vec![]),

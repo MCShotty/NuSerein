@@ -1300,8 +1300,14 @@ impl ActiveMembers {
 			model::Patch::Null => None,
 			model::Patch::Value(text) => Some(text.as_str().to_owned()),
 		};
+		let mut custom_status_emoji = match update.custom_status_emoji {
+			model::Patch::Absent => previous.custom_status_emoji.clone(),
+			model::Patch::Null => None,
+			model::Patch::Value(emoji) => Some(emoji),
+		};
 		if explicit_unknown || status.as_deref() == Some("offline") {
 			custom_status = None;
+			custom_status_emoji = None;
 		}
 		let resolved = model::MemberPresence {
 			user: update.user,
@@ -1317,6 +1323,7 @@ impl ActiveMembers {
 			},
 			status,
 			custom_status,
+			custom_status_emoji,
 		};
 		if !resolved.valid() {
 			return Ok(());
@@ -1330,6 +1337,7 @@ impl ActiveMembers {
 				model::MemberSlot::Person(row) if row.user.id == update.user => {
 					changed |= row.status != resolved.status
 						|| row.custom_status != resolved.custom_status
+						|| row.custom_status_emoji != resolved.custom_status_emoji
 						|| row.activities != resolved.activities
 						|| row.clients != resolved.clients;
 					client_core::presence::projected_row_bytes(row, &resolved)
@@ -1368,11 +1376,13 @@ impl ActiveMembers {
 		for row in self.people_mut().filter(|row| row.user.id == update.user) {
 			if row.status != resolved.status
 				|| row.custom_status != resolved.custom_status
+				|| row.custom_status_emoji != resolved.custom_status_emoji
 				|| row.activities != resolved.activities
 				|| row.clients != resolved.clients
 			{
 				row.status = resolved.status.clone();
 				row.custom_status = resolved.custom_status.clone();
+				row.custom_status_emoji = resolved.custom_status_emoji.clone();
 				row.activities = resolved.activities.clone();
 				row.clients = resolved.clients;
 			}
@@ -2786,6 +2796,9 @@ async fn run_observed_inner(
 											read_state: client_core::read_state::Event::Snapshot {entries:read_entries,version:read_version,partial},
 											notifications, session_dnd: ready.sessions.as_ref().and_then(|s| s.dnd()), warnings,
 										}.prepare()?)))?;
+										if let Some(hash) = ready.auth_session_id_hash.take() {
+											emit(Event::AuthSessionHash(Some(hash)))?;
+										}
 										emit(Event::GuildDisplayMetadata(display_metadata))?;
 										for(guild,incident)in incident_updates{emit(Event::ServerIncident{guild,incident:Some(incident)})?;}
 										// A new session does not replay settings changed while disconnected.
@@ -3930,7 +3943,7 @@ mod tests {
 	            let game = |name: &str| discord_protocol::rpc::ActivityFields::default().into_activity(Id(42), name.into()).unwrap();
 	            let (activity, receiver) = watch::channel(Some(game("osu!")));
 				let (own_presence, presence_receiver) = watch::channel(model::OwnPresence {
-					status: model::PresenceStatus::DoNotDisturb, custom_status: "Synthetic focus".into(), expires_at_ms: None,
+					status: model::PresenceStatus::DoNotDisturb, custom_status: "Synthetic focus".into(), emoji: None, expires_at_ms: None,
 				});
 	            let (observations, mut observed) = watch::channel(ActivityObservation::Unconfirmed);
 	            let (finished, done) = tokio::sync::oneshot::channel();
@@ -3995,7 +4008,7 @@ mod tests {
 	                                    observed.wait_for(|value| *value == expected).await.unwrap();
 	                                }
 	                                activity.send(Some(game("Skipped intermediate"))).unwrap();
-									own_presence.send_replace(model::OwnPresence {status:model::PresenceStatus::DoNotDisturb,custom_status:"On a break".into(),expires_at_ms:None});
+									own_presence.send_replace(model::OwnPresence {status:model::PresenceStatus::DoNotDisturb,custom_status:"On a break".into(),emoji:None,expires_at_ms:None});
 	                                activity.send(Some(game("Minecraft"))).unwrap();
 	                                observed.wait_for(|value| *value == ActivityObservation::Unconfirmed).await.unwrap();
 	                            }
@@ -5140,6 +5153,7 @@ mod member_tests {
 			user: Id(user),
 			status: status.map(str::to_owned),
 			custom_status: custom.map(str::to_owned),
+			custom_status_emoji: None,
 			activities: vec![],
 			clients: model::ClientPlatforms::default(),
 		}
@@ -5577,6 +5591,7 @@ mod member_tests {
 				user,
 				status,
 				custom_status: model::Patch::Absent,
+				custom_status_emoji: model::Patch::Absent,
 				activities: model::Patch::Absent,
 				clients: model::Patch::Absent,
 			};
@@ -5691,6 +5706,7 @@ mod member_tests {
 						user: Id(id),
 						status: model::Patch::Value("online".into()),
 						custom_status: model::Patch::Value("\u{1f680}".repeat(128)),
+						custom_status_emoji: model::Patch::Absent,
 						activities: model::Patch::Absent,
 						clients: model::Patch::Absent,
 					},
@@ -5735,6 +5751,7 @@ mod member_tests {
 				user: Id(3),
 				status: model::Patch::Value(status.into()),
 				custom_status: model::Patch::Absent,
+				custom_status_emoji: model::Patch::Absent,
 				activities: model::Patch::Absent,
 				clients: model::Patch::Absent,
 			};
@@ -5759,6 +5776,7 @@ mod member_tests {
 					user: Id(3),
 					status: model::Patch::Null,
 					custom_status: model::Patch::Absent,
+					custom_status_emoji: model::Patch::Absent,
 					activities: model::Patch::Absent,
 					clients: model::Patch::Absent,
 				},

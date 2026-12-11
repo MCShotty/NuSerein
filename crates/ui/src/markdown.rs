@@ -3426,7 +3426,9 @@ impl Formatted {
 			} else {
 				Stroke::NONE
 			},
-			underline: if style.link.is_some() || style.underline {
+			underline: if style.underline
+				|| (style.link.is_some() && crate::design::always_underline_links())
+			{
 				Stroke::new(1.0, color)
 			} else {
 				Stroke::NONE

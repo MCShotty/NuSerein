@@ -56,6 +56,8 @@ pub struct TimelineView {
 	applied_hide_media_links: bool,
 	pub(super) compact_messages: bool,
 	applied_compact_messages: bool,
+	pub(super) appearance: model::AppearancePreferences,
+	applied_appearance: model::AppearancePreferences,
 	pub(super) gif_favorite: Option<model::Gif>,
 	pub(super) invite_requests: Vec<String>,
 	pub(super) invite_action: Option<crate::invites::Action>,
@@ -3010,10 +3012,12 @@ impl TimelineView {
 			|| self.language.is_some_and(|previous| previous != language)
 			|| self.scale != scale
 			|| self.hide_media_links != self.applied_hide_media_links
-			|| self.compact_messages != self.applied_compact_messages;
+			|| self.compact_messages != self.applied_compact_messages
+			|| self.appearance != self.applied_appearance;
 		let dimensions_changed = width_changed || content_dimensions_changed;
 		self.applied_hide_media_links = self.hide_media_links;
 		self.applied_compact_messages = self.compact_messages;
+		self.applied_appearance = self.appearance;
 		self.language = Some(language);
 		// A thread's starter joins the rows only once the whole thread history is loaded.
 		let starter = state.thread_starter().filter(|_| history_complete(state));
@@ -6143,6 +6147,7 @@ mod tests {
 			author_roles: vec![],
 			mention_roles: vec![],
 			mention_everyone: false,
+			tts: false,
 			suppress_notifications: false,
 			mentions: vec![],
 			reactions: Some(vec![]),
@@ -10699,6 +10704,7 @@ mod tests {
 			author_roles: vec![],
 			mention_roles: vec![],
 			mention_everyone: false,
+			tts: false,
 			suppress_notifications: false,
 			mentions: vec![],
 			reactions: Some(vec![]),
@@ -10909,6 +10915,7 @@ mod tests {
 			author_roles: vec![],
 			mention_roles: vec![],
 			mention_everyone: false,
+			tts: false,
 			suppress_notifications: false,
 			mentions: Vec::new(),
 			embeds_suppressed: false,
@@ -11015,6 +11022,7 @@ mod tests {
 			author_roles: vec![],
 			mention_roles: vec![],
 			mention_everyone: false,
+			tts: false,
 			suppress_notifications: false,
 			mentions: Vec::new(),
 			embeds_suppressed: false,

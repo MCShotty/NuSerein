@@ -242,6 +242,11 @@ pub struct State {
 	pub member_search_nonce: u64,
 	pub direct_presences: Vec<MemberPresence>,
 	pub local_game_activity: Option<model::RichActivity>,
+	/// Bounded queue of live friend offline->online transitions (max 16 entries).
+	#[doc(hidden)]
+	pub friend_online_alerts: std::collections::VecDeque<presence::FriendOnlineAlert>,
+	/// Bounded map of observed server tag badges for joined guilds (max 256 entries).
+	pub guild_clans: BTreeMap<Id, model::ClanTag>,
 	#[doc(hidden)]
 	pub direct_presence_bytes: Option<(usize, usize)>,
 	#[doc(hidden)]
@@ -523,6 +528,8 @@ impl Default for State {
 			game_mentions: Default::default(),
 			direct_presences: vec![],
 			local_game_activity: Default::default(),
+			friend_online_alerts: Default::default(),
+			guild_clans: BTreeMap::new(),
 			direct_presence_bytes: None,
 			direct_presence_epoch: 0,
 			direct_presence_lossy: false,
@@ -2443,6 +2450,7 @@ mod tests {
 			mention_roles: vec![],
 			mention_everyone: false,
 			suppress_notifications: false,
+			tts: false,
 			mentions: Vec::new(),
 			embeds_suppressed: false,
 		}
@@ -2536,6 +2544,7 @@ mod tests {
 				nick: Some("Kept".into()),
 				status: None,
 				custom_status: None,
+				custom_status_emoji: None,
 				activities: vec![],
 				clients: model::ClientPlatforms::default(),
 			}))],
@@ -2569,6 +2578,7 @@ mod tests {
 			nick: Some("Later".into()),
 			status: None,
 			custom_status: None,
+			custom_status_emoji: None,
 			activities: vec![],
 			clients: model::ClientPlatforms::default(),
 		}));

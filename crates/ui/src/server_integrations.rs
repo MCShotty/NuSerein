@@ -784,19 +784,29 @@ impl IntegrationsUi {
 			webhook: webhook.id,
 			channel,
 		};
+		let hide_personal = crate::streamer_mode::hiding_personal(ui.ctx());
 		if webhook.kind == 1
 			&& allowed(state, guild, &action)
 			&& ui
-				.add_enabled_ui(writable(state), |ui| {
-					design::button(
+				.add_enabled_ui(writable(state) && !hide_personal, |ui| {
+					let button = design::button(
 						ui,
-						&crate::i18n::translate(if self.copied == Some(webhook.id) {
+						&crate::i18n::translate(if hide_personal {
+							"streamer-mode-hidden-personal"
+						} else if self.copied == Some(webhook.id) {
 							"server-integrations-copy-button-copied"
 						} else {
 							"server-integrations-copy-button-copy-webhook-url"
 						}),
 						design::ButtonKind::Outline,
-					)
+					);
+					if hide_personal {
+						button.on_disabled_hover_text(crate::i18n::translate(
+							"streamer-mode-hidden-personal",
+						))
+					} else {
+						button
+					}
 				})
 				.inner
 				.clicked()

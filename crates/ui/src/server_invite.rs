@@ -427,16 +427,21 @@ impl InviteDialog {
 			})
 			.show(ui, |ui| {
 				ui.set_width(ui.available_width());
+				let hide_invites = crate::streamer_mode::hiding_invites(ui.ctx());
 				let link = state.created_invite(guild).map(str::to_owned);
 				let pending = state.server_action_pending();
-				let text = link.clone().unwrap_or_else(|| {
-					if pending {
-						"Creating invite link…"
-					} else {
-						"Create a link to share"
-					}
-					.to_owned()
-				});
+				let text = if hide_invites && link.is_some() {
+					model::streamer_mode::REDACTED_INVITE_URL.to_owned()
+				} else {
+					link.clone().unwrap_or_else(|| {
+						if pending {
+							"Creating invite link…"
+						} else {
+							"Create a link to share"
+						}
+						.to_owned()
+					})
+				};
 				// Right to left: the action sits at the edge and the link fills the rest.
 				// A fixed row height keeps the centred cross axis from claiming the dialog.
 				ui.allocate_ui_with_layout(
@@ -444,22 +449,31 @@ impl InviteDialog {
 					egui::Layout::right_to_left(egui::Align::Center),
 					|ui| {
 						let label = if link.is_some() {
-							if self.copied { "Copied" } else { "Copy" }
+							if hide_invites {
+								"Hidden"
+							} else if self.copied {
+								"Copied"
+							} else {
+								"Copy"
+							}
 						} else if pending {
 							"Creating…"
 						} else {
 							"Create link"
 						};
 						if ui
-							.add_enabled_ui(!pending && channel.is_some(), |ui| {
-								design::button(ui, label, design::ButtonKind::Primary)
-							})
+							.add_enabled_ui(
+								!pending && channel.is_some() && !(hide_invites && link.is_some()),
+								|ui| design::button(ui, label, design::ButtonKind::Primary),
+							)
 							.inner
 							.clicked()
 						{
 							if let Some(link) = &link {
-								ui.ctx().copy_text(link.clone());
-								self.copied = true;
+								if !hide_invites {
+									ui.ctx().copy_text(link.clone());
+									self.copied = true;
+								}
 							} else if let Some(channel) = channel
 								&& let Some(command) = state.create_server_invite_with_options(
 									guild,

@@ -938,6 +938,46 @@ impl DiscordApi {
 					self.account_connections(change).await
 				},
 			},
+			Command::AuthorizedApps {
+				user,
+				request,
+				revoke,
+			} => Event::AuthorizedApps {
+				user,
+				request,
+				result: if user.0 == 0 {
+					Err(Failure::Protocol)
+				} else {
+					self.authorized_apps(revoke).await
+				},
+			},
+			Command::AuthSessions {
+				user,
+				request,
+				logout,
+			} => Event::AuthSessions {
+				user,
+				request,
+				result: if user.0 == 0 {
+					Err(Failure::Protocol)
+				} else {
+					self.auth_sessions(logout).await
+				},
+			},
+			Command::SetPrimaryGuild {
+				user,
+				request,
+				guild,
+			} => Event::PrimaryGuildUpdated {
+				user,
+				request,
+				guild,
+				result: if user.0 == 0 {
+					Err(Failure::Protocol)
+				} else {
+					self.set_primary_guild(user, guild).await
+				},
+			},
 			Command::ServerProfile {
 				user,
 				guild,

@@ -627,6 +627,8 @@ pub(super) struct Settings {
 	pub(super) editor: crate::profile_edit::Editor,
 	pub(super) server_editor: crate::server_profile::Editor,
 	pub(super) account: crate::account_settings::AccountUi,
+	pub(super) authorized_apps: crate::authorized_apps::AuthorizedAppsUi,
+	pub(super) devices: crate::devices::DevicesUi,
 	pub(super) owned_cosmetics: crate::owned_cosmetics::Navigation,
 	server_profile: bool,
 	ime_active: bool,
@@ -640,6 +642,8 @@ pub(super) struct Settings {
 enum Page {
 	Account,
 	Profile,
+	AuthorizedApps,
+	Devices,
 	General,
 	#[default]
 	Appearance,
@@ -650,6 +654,7 @@ enum Page {
 	Connections,
 	Accessibility,
 	Notifications,
+	StreamerMode,
 	/// Discord's Registered Games: activity sharing, the current game and Added Games.
 	Activity,
 	Voice,
@@ -679,6 +684,8 @@ impl Page {
 				Self::Privacy,
 				Self::ContentFilters,
 				Self::Connections,
+				Self::AuthorizedApps,
+				Self::Devices,
 				Self::Storage,
 			],
 		),
@@ -691,6 +698,7 @@ impl Page {
 				Self::Voice,
 				Self::Keybinds,
 				Self::Accessibility,
+				Self::StreamerMode,
 				Self::Activity,
 				Self::LanguageTime,
 				Self::General,
@@ -703,6 +711,8 @@ impl Page {
 		match self {
 			Self::Account => "page-account",
 			Self::Profile => "page-profile",
+			Self::AuthorizedApps => "page-authorized-apps",
+			Self::Devices => "page-devices",
 			Self::General => "page-general",
 			Self::LanguageTime => "page-language-time",
 			Self::Appearance => "page-appearance",
@@ -713,6 +723,7 @@ impl Page {
 			Self::Connections => "page-connections",
 			Self::Accessibility => "page-accessibility",
 			Self::Notifications => "page-notifications",
+			Self::StreamerMode => "page-streamer-mode",
 			Self::Activity => "page-registered-games",
 			Self::Voice => "page-voice",
 			Self::Keybinds => "page-keybinds",
@@ -729,6 +740,8 @@ impl Page {
 		match self {
 			Self::Account => "description-account",
 			Self::Profile => "description-profile",
+			Self::AuthorizedApps => "description-authorized-apps",
+			Self::Devices => "description-devices",
 			Self::General => "description-general",
 			Self::LanguageTime => "description-language-time",
 			Self::Appearance => "description-appearance",
@@ -739,6 +752,7 @@ impl Page {
 			Self::Connections => "description-connections",
 			Self::Accessibility => "description-accessibility",
 			Self::Notifications => "description-notifications",
+			Self::StreamerMode => "description-streamer-mode",
 			Self::Activity => "description-registered-games",
 			Self::Voice => "description-voice",
 			Self::Keybinds => "description-keybinds",
@@ -759,6 +773,15 @@ impl Page {
 			Self::Account => {
 				"my account username email phone mfa security subscription billing profile logout"
 			}
+			Self::AuthorizedApps => {
+				"authorized apps oauth2 third party tokens scopes permissions deauthorize revoke"
+			}
+			Self::Devices => {
+				"devices active sessions login logout remote current device security location"
+			}
+			Self::StreamerMode => {
+				"streamer mode obs streamlabs xsplit broadcast hide personal info invite links sounds notifications"
+			}
 			Self::Privacy => {
 				"profile privacy audience friends local time data safety warnings training"
 			}
@@ -769,25 +792,25 @@ impl Page {
 				"connections connected accounts spotify github twitch oauth display profile sync activity disconnect"
 			}
 			Self::Accessibility => {
-				"accessibility keyboard reading zoom compact motion animations smooth scrolling"
+				"accessibility keyboard reading zoom compact motion animations smooth scrolling saturation role colors underline links sticker emoji reduced motion"
 			}
 			Self::Profile => {
-				"profile edit server nickname avatar banner theme display name about me bio pronouns color colour cosmetics owned equip decoration effect nameplate frame"
+				"profile edit server nickname avatar banner theme display name about me bio pronouns color colour cosmetics owned equip decoration effect nameplate frame server tag clan crop"
 			}
 			Self::General => {
-				"general windows macos linux login menu bar startup autostart automatically open minimized minimize close tray background title bar caption window buttons decorations borderless tiling graphics gpu adapter render discrete integrated hardware acceleration performance battery"
+				"general windows macos linux login menu bar startup autostart automatically open minimized minimize close tray background title bar caption window buttons decorations borderless tiling graphics gpu adapter render discrete integrated hardware acceleration performance battery auto idle inactivity"
 			}
 			Self::Appearance => {
-				"appearance customization font typography import ttf otf primary accent hex window effects transparency blur theme dark light system mode zoom scale layout sidebar width people members member list reset colour color preset"
+				"appearance customization font typography import ttf otf primary accent hex window effects transparency blur theme dark light system mode zoom scale layout sidebar width people members member list reset colour color preset density chat font size group spacing saturation role colors underline links"
 			}
 			Self::Chat => {
-				"chat messages media reading animate animated gifs autoplay hide image links confirm confirmation external browser smooth scrolling scroll speed motion trackpad wheel hidden channels channel list reset emoji emojis nitro fake suggestions autocomplete locked emoticons chat box automatically convert"
+				"chat messages media reading animate animated gifs autoplay hide image links confirm confirmation external browser smooth scrolling scroll speed motion trackpad wheel hidden channels channel list reset emoji emojis nitro fake suggestions autocomplete locked emoticons chat box automatically convert embeds reactions spoilers"
 			}
 			Self::MessagingPermissions => {
 				"messaging permissions spam filters direct messages dm friend requests personalized connected games"
 			}
 			Self::Notifications => {
-				"notifications desktop system alerts overview sounds badges message ring"
+				"notifications desktop system alerts overview sounds badges message ring hide preview taskbar flash dock bounce friend online tts text to speech rate"
 			}
 			Self::Activity => {
 				"game activity playing osu status presence sharing registered games added current game detection detected process program executable rename wrong add hide last played"
@@ -992,6 +1015,32 @@ const SEARCH_TARGETS: &[SearchTarget] = &[
 	target(Page::Voice, "voice-voice-settings-content-camera"),
 	target(Page::Voice, "voice-soundboard-global-entrance"),
 	target(Page::Voice, "voice-video-settings-title"),
+	target(Page::StreamerMode, "streamer-mode-enable"),
+	target(Page::StreamerMode, "streamer-mode-auto-detect"),
+	target(Page::StreamerMode, "streamer-mode-hide-personal"),
+	target(Page::StreamerMode, "streamer-mode-hide-invites"),
+	target(Page::StreamerMode, "streamer-mode-disable-sounds"),
+	target(Page::StreamerMode, "streamer-mode-disable-notifications"),
+	target(Page::General, "auto-idle-label"),
+	target(Page::Appearance, "appearance-chat-font-size"),
+	target(Page::Appearance, "appearance-group-spacing"),
+	target(Page::Appearance, "appearance-ui-density"),
+	target(Page::Appearance, "appearance-color-saturation"),
+	target(Page::Appearance, "appearance-role-color-mode"),
+	target(Page::Appearance, "appearance-always-underline-links"),
+	target(Page::Accessibility, "accessibility-sync-os-reduced-motion"),
+	target(Page::Accessibility, "accessibility-emoji-animation"),
+	target(Page::Accessibility, "accessibility-sticker-animation"),
+	target(Page::Chat, "chat-show-uploaded-media"),
+	target(Page::Chat, "chat-show-linked-images"),
+	target(Page::Chat, "chat-show-embeds"),
+	target(Page::Chat, "chat-show-reactions"),
+	target(Page::Chat, "chat-spoiler-policy"),
+	target(Page::Notifications, "notification-hide-preview"),
+	target(Page::Notifications, "notification-taskbar-flash"),
+	target(Page::Notifications, "notification-friend-online"),
+	target(Page::Notifications, "notification-tts-rate"),
+	target(Page::Notifications, "notification-tts-scope"),
 ];
 
 fn search_targets(query: &str, language: Language) -> impl Iterator<Item = SearchTarget> + '_ {
@@ -1110,6 +1159,32 @@ fn gpu_description(language: Language, preference: model::GpuPreference) -> Stri
 	})
 }
 
+fn auto_idle_label(language: Language, minutes: u16) -> String {
+	language.text(match minutes {
+		5 => "auto-idle-5",
+		10 => "auto-idle-10",
+		15 => "auto-idle-15",
+		30 => "auto-idle-30",
+		_ => "auto-idle-off",
+	})
+}
+
+fn density_label(density: model::UiDensity) -> String {
+	crate::i18n::translate(match density {
+		model::UiDensity::Compact => "appearance-density-compact",
+		model::UiDensity::Default => "appearance-density-default",
+		model::UiDensity::Spacious => "appearance-density-spacious",
+	})
+}
+
+fn spoiler_policy_label(policy: model::SpoilerPolicy) -> String {
+	crate::i18n::translate(match policy {
+		model::SpoilerPolicy::OnClick => "chat-spoiler-on-click",
+		model::SpoilerPolicy::ModeratedServers => "chat-spoiler-moderated",
+		model::SpoilerPolicy::Always => "chat-spoiler-always",
+	})
+}
+
 impl MessagingUi {
 	pub(super) fn open_extension_settings(&mut self, view: extensions::AppView) {
 		self.settings.page = match view {
@@ -1164,6 +1239,12 @@ impl MessagingUi {
 	pub fn open_keybinds_settings(&mut self) {
 		self.settings.open = true;
 		self.settings.page = Page::Keybinds;
+		self.settings.query.clear();
+	}
+
+	pub fn open_streamer_mode_settings(&mut self) {
+		self.settings.open = true;
+		self.settings.page = Page::StreamerMode;
 		self.settings.query.clear();
 	}
 
@@ -1424,6 +1505,11 @@ impl MessagingUi {
 									Page::Connections => {
 										self.connection_settings(ui, state, commands)
 									}
+									Page::AuthorizedApps => {
+										self.authorized_apps_settings(ui, state, commands)
+									}
+									Page::Devices => self.devices_settings(ui, state, commands),
+									Page::StreamerMode => self.streamer_mode_settings(ui),
 									Page::Accessibility => self.accessibility_settings(ui),
 									Page::Profile => self.profile_settings(ui, state, commands),
 									Page::Appearance => self.appearance_settings(ui, state.demo),
@@ -2230,6 +2316,22 @@ impl MessagingUi {
 					});
 			});
 		});
+		design::group(ui, &language.text("page-general"), |ui| {
+			design::row(ui, "auto-idle-label", Some("auto-idle-desc"), |ui| {
+				egui::ComboBox::from_id_salt("auto-idle-minutes")
+					.selected_text(auto_idle_label(language, self.auto_idle_minutes))
+					.width(ui.available_width().min(180.0))
+					.show_ui(ui, |ui| {
+						for minutes in model::ALLOWED_AUTO_IDLE_MINUTES {
+							ui.selectable_value(
+								&mut self.auto_idle_minutes,
+								minutes,
+								auto_idle_label(language, minutes),
+							);
+						}
+					});
+			});
+		});
 	}
 
 	/// Compact appearance popup for the signed-out header: mode, colour preset and zoom.
@@ -2362,7 +2464,108 @@ impl MessagingUi {
 			},
 		);
 		self.cosmetic_settings(ui);
+		self.appearance_display_settings(ui);
 		self.layout_settings(ui, demo);
+	}
+
+	fn appearance_display_settings(&mut self, ui: &mut egui::Ui) {
+		let before = self.appearance;
+		design::group(
+			ui,
+			&crate::i18n::translate("settings-appearance-menu-display"),
+			|ui| {
+				design::slider_row(
+					ui,
+					"appearance-chat-font-size",
+					Some("appearance-chat-font-size-desc"),
+					&mut self.appearance.chat_font_size,
+					model::MIN_CHAT_FONT_SIZE..=model::MAX_CHAT_FONT_SIZE,
+					" px",
+				);
+				design::card_divider(ui);
+				design::row(
+					ui,
+					"appearance-group-spacing",
+					Some("appearance-group-spacing-desc"),
+					|ui| {
+						egui::ComboBox::from_id_salt("appearance-group-spacing")
+							.width(ui.available_width().min(160.0))
+							.selected_text(format!("{} px", self.appearance.message_group_spacing))
+							.show_ui(ui, |ui| {
+								for px in model::ALLOWED_MESSAGE_GROUP_SPACING {
+									ui.selectable_value(
+										&mut self.appearance.message_group_spacing,
+										px,
+										format!("{px} px"),
+									);
+								}
+							});
+					},
+				);
+				design::card_divider(ui);
+				design::row(
+					ui,
+					"appearance-ui-density",
+					Some("appearance-ui-density-desc"),
+					|ui| {
+						egui::ComboBox::from_id_salt("appearance-ui-density")
+							.width(ui.available_width().min(180.0))
+							.selected_text(density_label(self.appearance.ui_density))
+							.show_ui(ui, |ui| {
+								for density in model::UiDensity::ALL {
+									ui.selectable_value(
+										&mut self.appearance.ui_density,
+										density,
+										density_label(density),
+									);
+								}
+							});
+					},
+				);
+				design::card_divider(ui);
+				design::slider_row(
+					ui,
+					"appearance-color-saturation",
+					Some("appearance-color-saturation-desc"),
+					&mut self.appearance.color_saturation,
+					0..=100,
+					"%",
+				);
+				design::card_divider(ui);
+				design::row(
+					ui,
+					"appearance-role-color-mode",
+					Some("appearance-role-color-mode-desc"),
+					|ui| {
+						egui::ComboBox::from_id_salt("appearance-role-color-mode")
+							.width(ui.available_width().min(220.0))
+							.selected_text(crate::privacy_settings::role_color_mode_label(
+								self.appearance.role_color_mode,
+							))
+							.show_ui(ui, |ui| {
+								for mode in model::RoleColorMode::ALL {
+									ui.selectable_value(
+										&mut self.appearance.role_color_mode,
+										mode,
+										crate::privacy_settings::role_color_mode_label(mode),
+									);
+								}
+							});
+					},
+				);
+				design::card_divider(ui);
+				design::switch(
+					ui,
+					"appearance-always-underline-links",
+					Some("appearance-always-underline-links-desc"),
+					&mut self.appearance.always_underline_links,
+				);
+			},
+		);
+		if self.appearance != before {
+			design::apply_appearance(&self.appearance);
+			design::apply(ui.ctx());
+		}
 	}
 
 	/// Device-local switches for profile cosmetics. Hidden ones are neither drawn nor loaded.
@@ -2441,6 +2644,55 @@ impl MessagingUi {
 				);
 			},
 		);
+		design::group(ui, &crate::i18n::translate("chat-display-heading"), |ui| {
+			design::switch(
+				ui,
+				"chat-show-uploaded-media",
+				Some("chat-show-uploaded-media-desc"),
+				&mut self.appearance.show_uploaded_media,
+			);
+			design::card_divider(ui);
+			design::switch(
+				ui,
+				"chat-show-linked-images",
+				Some("chat-show-linked-images-desc"),
+				&mut self.appearance.show_linked_images,
+			);
+			design::card_divider(ui);
+			design::switch(
+				ui,
+				"chat-show-embeds",
+				Some("chat-show-embeds-desc"),
+				&mut self.appearance.show_embeds,
+			);
+			design::card_divider(ui);
+			design::switch(
+				ui,
+				"chat-show-reactions",
+				Some("chat-show-reactions-desc"),
+				&mut self.appearance.show_reactions,
+			);
+			design::card_divider(ui);
+			design::row(
+				ui,
+				"chat-spoiler-policy",
+				Some("chat-spoiler-policy-desc"),
+				|ui| {
+					egui::ComboBox::from_id_salt("chat-spoiler-policy")
+						.width(ui.available_width().min(200.0))
+						.selected_text(spoiler_policy_label(self.appearance.spoiler_policy))
+						.show_ui(ui, |ui| {
+							for policy in model::SpoilerPolicy::ALL {
+								ui.selectable_value(
+									&mut self.appearance.spoiler_policy,
+									policy,
+									spoiler_policy_label(policy),
+								);
+							}
+						});
+				},
+			);
+		});
 		design::group(
 			ui,
 			&crate::i18n::translate("settings-chat-settings-emoji"),

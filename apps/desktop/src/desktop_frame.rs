@@ -326,6 +326,19 @@ impl Desktop {
 						worker.request(avatar_key);
 					}
 				}
+				notification_runtime::Alert::FriendOnline {
+					title,
+					body,
+					avatar_key,
+					image_path,
+				} => {
+					if self.notifications.notify_message(title, body, image_path)
+						&& !avatar_key.is_empty()
+						&& let Some(worker) = &self.avatars
+					{
+						worker.request(avatar_key);
+					}
+				}
 			}
 		}
 		let ptt_context = self.state.voice.active.is_some()
@@ -1317,13 +1330,12 @@ impl Desktop {
 							"Choose profile banner",
 						)
 					} else {
-						self.profile_avatar.start_animated(
+						self.profile_avatar.start_animated_uncropped(
 							scope,
 							self.runtime.handle(),
 							&ctx,
 							self.window.clone(),
 							"Choose profile picture",
-							256,
 						)
 					}
 				};

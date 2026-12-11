@@ -27,9 +27,26 @@ pub(super) fn name(
 			colors.accent_text,
 		)
 	});
-	let reserve = badge.as_ref().map_or(0.0, |text| {
-		text.size().x + 8.0 + if verified { 10.0 } else { 0.0 } + ui.spacing().item_spacing.x
-	});
+	let mode = design::role_color_mode();
+	let (name_role_colors, dot_color) = match mode {
+		model::RoleColorMode::InNames => (color.1, None),
+		model::RoleColorMode::NextToNames => {
+			let dot = color
+				.1
+				.map(|role| design::role_name_color(role.primary, color.2, color.0));
+			(None, dot)
+		}
+		model::RoleColorMode::Hidden => (None, None),
+	};
+	let dot_reserve = if dot_color.is_some() {
+		10.0 + ui.spacing().item_spacing.x
+	} else {
+		0.0
+	};
+	let reserve = dot_reserve
+		+ badge.as_ref().map_or(0.0, |text| {
+			text.size().x + 8.0 + if verified { 10.0 } else { 0.0 } + ui.spacing().item_spacing.x
+		});
 	let width = (ui.available_width() - reserve - trailing).max(0.0);
 	// A Nitro name style, when switched on, replaces the role colour like Discord's.
 	let response = ui
@@ -40,7 +57,7 @@ pub(super) fn name(
 				crate::name_styles::style(user),
 				name,
 				egui::FontId::new(size, design::medium_family(ui.ctx())),
-				color.1,
+				name_role_colors,
 				color.2,
 				color.0,
 				sense,
@@ -48,6 +65,10 @@ pub(super) fn name(
 			)
 		})
 		.inner;
+	if let Some(dot) = dot_color {
+		let (rect, _) = ui.allocate_exact_size(vec2(10.0, size.max(12.0)), Sense::hover());
+		ui.painter().circle_filled(rect.center(), 4.0, dot);
+	}
 	if let Some(text) = badge {
 		let verified_width = if verified { 10.0 } else { 0.0 };
 		let (rect, badge) = ui.allocate_exact_size(
