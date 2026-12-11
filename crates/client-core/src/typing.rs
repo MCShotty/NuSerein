@@ -198,6 +198,8 @@ mod tests {
 			channels: [10, 11]
 				.into_iter()
 				.map(|id| Channel {
+					nsfw: false,
+					last_pin_timestamp: None,
 					topic: None,
 					rate_limit_per_user: 0,
 					id: Id(id),

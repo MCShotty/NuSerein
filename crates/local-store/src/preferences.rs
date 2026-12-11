@@ -63,7 +63,22 @@ pub struct AppPreferences {
 	pub time_zone: model::TimeZonePreference,
 	/// Owner opt-in: keep saved logins in private plain files when no OS keyring works.
 	pub plaintext_login: bool,
+	/// Bounded recent conversation search queries (newest first, at most 20 entries).
+	#[serde(default)]
+	pub recent_searches: Vec<String>,
+	/// Per-channel timestamp (Unix milliseconds) when the owner last viewed Pinned Messages.
+	#[serde(default)]
+	pub pins_viewed_at: Vec<(u64, i64)>,
 }
+
+/// Maximum number of recent search queries persisted in device-local preferences.
+pub const MAX_RECENT_SEARCHES: usize = 20;
+/// Maximum total byte size across all persisted recent search queries.
+pub const MAX_RECENT_SEARCH_BYTES: usize = 4096;
+/// Maximum number of per-channel viewed-pins timestamps persisted locally.
+pub const MAX_PINS_VIEWED: usize = 128;
+/// Maximum serialized byte size of the `app_preferences` JSON record.
+const MAX_APP_PREFERENCES_BYTES: usize = 32_768;
 
 impl Default for AppPreferences {
 	fn default() -> Self {
@@ -106,6 +121,8 @@ impl Default for AppPreferences {
 			time_format: Default::default(),
 			time_zone: Default::default(),
 			plaintext_login: false,
+			recent_searches: Vec::new(),
+			pins_viewed_at: Vec::new(),
 		}
 	}
 }
@@ -136,6 +153,18 @@ impl AppPreferences {
 			&& [&self.voice_input, &self.voice_output, &self.media_output]
 				.into_iter()
 				.all(|value| value.as_ref().is_none_or(|value| value.len() <= 1024))
+			&& self.recent_searches.len() <= MAX_RECENT_SEARCHES
+			&& self
+				.recent_searches
+				.iter()
+				.all(|query| query.len() <= 256 && model::valid_search_query(query))
+			&& self.recent_searches.iter().map(String::len).sum::<usize>()
+				<= MAX_RECENT_SEARCH_BYTES
+			&& self.pins_viewed_at.len() <= MAX_PINS_VIEWED
+			&& self
+				.pins_viewed_at
+				.iter()
+				.all(|(channel, ts)| *channel != 0 && *ts >= 0)
 	}
 }
 
@@ -175,7 +204,7 @@ pub enum Appearance {
 impl LocalStore {
 	pub fn app_preferences(&self) -> Result<AppPreferences> {
 		let value: Option<String> = self.0.query_row(
-            "SELECT CASE WHEN length(CAST(value AS BLOB))<=16384 THEN value ELSE NULL END FROM app_preferences WHERE singleton=1",
+            "SELECT CASE WHEN length(CAST(value AS BLOB))<=32768 THEN value ELSE NULL END FROM app_preferences WHERE singleton=1",
             [], |row| row.get(0)).optional()?;
 		let value: AppPreferences = match value {
 			Some(value) => serde_json::from_str(&value).map_err(|_| StoreError::Incompatible)?,
@@ -220,6 +249,9 @@ impl LocalStore {
 			return Err(StoreError::Incompatible);
 		}
 		let value = serde_json::to_string(value).map_err(|_| StoreError::Incompatible)?;
+		if value.len() > MAX_APP_PREFERENCES_BYTES {
+			return Err(StoreError::Capacity);
+		}
 		self.0.execute(
 			"INSERT INTO app_preferences VALUES(1,?1)
             ON CONFLICT(singleton) DO UPDATE SET value=excluded.value",

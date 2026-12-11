@@ -293,6 +293,93 @@ impl State {
 		}
 		None
 	}
+	/// Steps through readable non-voice channels with unread mentions (`mention_count > 0`)
+	/// in sidebar/folder order.
+	pub fn next_unread_mention_channel(&self, previous: bool) -> Option<Id> {
+		if !self.gateway_connected && !self.demo {
+			return None;
+		}
+		let mut channels: Vec<_> = self
+			.channels
+			.iter()
+			.filter(|channel| {
+				self.can_read_history(channel.id)
+					&& channel.kind != 4
+					&& !self.message_request_pending(channel.id)
+					&& !self.spam_direct(channel.id)
+			})
+			.collect();
+		let guilds: std::collections::BTreeMap<_, _> = self
+			.guild_folders
+			.as_ref()
+			.map(|settings| {
+				settings
+					.folders
+					.iter()
+					.flat_map(|folder| &folder.guild_ids)
+					.enumerate()
+					.map(|(rank, id)| (*id, rank))
+					.collect()
+			})
+			.unwrap_or_else(|| {
+				self.guilds
+					.iter()
+					.enumerate()
+					.map(|(rank, guild)| (guild.id, rank))
+					.collect()
+			});
+		channels.sort_by_cached_key(|channel| {
+			if channel.guild.is_none() {
+				(
+					0,
+					0,
+					i32::MIN,
+					std::cmp::Reverse(self.channel_activity(channel)),
+					0,
+					channel.id,
+				)
+			} else {
+				let category = self
+					.notification_path(channel.id)
+					.into_iter()
+					.flatten()
+					.flatten()
+					.filter_map(|id| self.channel(id))
+					.find(|parent| parent.kind == 4);
+				(
+					1,
+					channel
+						.guild
+						.and_then(|id| guilds.get(&id).copied())
+						.unwrap_or(usize::MAX),
+					category.map_or(i32::MIN, |category| category.position),
+					std::cmp::Reverse(Id(0)),
+					channel.position,
+					channel.id,
+				)
+			}
+		});
+		let current = self
+			.selected
+			.and_then(|selected| channels.iter().position(|channel| channel.id == selected));
+		let len = channels.len();
+		for offset in 1..=len {
+			let index = match current {
+				Some(current) if previous => (current + len - offset) % len,
+				Some(current) => (current + offset) % len,
+				None if previous => len - offset,
+				None => offset - 1,
+			};
+			let channel = channels[index];
+			if Some(channel.id) == self.selected {
+				continue;
+			}
+			if self.unread_count(channel.id) > 0 {
+				return Some(channel.id);
+			}
+		}
+		None
+	}
 	/// Steps through readable non-voice channels in the current server (or Home DM list) without opening calls.
 	pub fn next_channel_in_scope(&self, guild: Option<Id>, previous: bool) -> Option<Id> {
 		let mut channels: Vec<_> = self
@@ -1325,6 +1412,8 @@ mod navigation_tests {
 			freshness: Freshness::Fresh,
 			selected: Some(Id(1)),
 			channels: vec![Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
 				id: Id(1),

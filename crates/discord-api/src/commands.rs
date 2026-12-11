@@ -23,11 +23,19 @@ impl DiscordApi {
 				content,
 				nonce,
 				reply,
-			} => Some((*sticker, *channel, content.clone(), nonce.clone(), *reply)),
+				tts,
+			} => Some((
+				*sticker,
+				*channel,
+				content.clone(),
+				nonce.clone(),
+				*reply,
+				*tts,
+			)),
 			_ => None,
 		};
 		let mut event = self.execute(command).await;
-		let Some((sticker, channel, content, nonce, reply)) = resend else {
+		let Some((sticker, channel, content, nonce, reply, tts)) = resend else {
 			return event;
 		};
 		for _ in 0..MAX_SEND_RETRIES {
@@ -49,6 +57,7 @@ impl DiscordApi {
 					content: content.clone(),
 					nonce: nonce.clone(),
 					reply,
+					tts,
 				})
 				.await;
 		}
@@ -106,10 +115,17 @@ impl DiscordApi {
 				request,
 				result: self.inbox_action(&action).await,
 			},
-			Command::Mentions { before, request } => Event::Mentions {
+			Command::Mentions {
+				before,
+				filter,
 				request,
-				result: self.mentions(before).await,
+			} => Event::Mentions {
+				request,
+				result: self.mentions(before, filter).await,
 			},
+			Command::UnreadPreview { channel, request } => {
+				self.unread_preview(channel, request).await
+			}
 			Command::ApplicationCommands {
 				channel,
 				guild,
@@ -193,6 +209,18 @@ impl DiscordApi {
 						channel,
 						request,
 						result: self.group_members(channel).await,
+					});
+				}
+				if let client_core::group_actions::Action::CreateInvite {
+					channel,
+					max_age,
+					max_uses,
+				} = action
+				{
+					return Event::GroupAction(client_core::group_actions::Event::InviteCreated {
+						channel,
+						request,
+						result: self.create_group_invite(channel, max_age, max_uses).await,
 					});
 				}
 				Event::GroupAction(client_core::group_actions::Event::Written {
@@ -392,11 +420,12 @@ impl DiscordApi {
 				query,
 				before,
 				offset,
-				oldest,
+				sort,
+				include_nsfw,
 				request,
 			} => {
 				let result = self
-					.search(channel, guild, &query, before, offset, oldest)
+					.search(channel, guild, &query, before, offset, sort, include_nsfw)
 					.await;
 				Event::Search {
 					channel,
@@ -1111,8 +1140,9 @@ impl DiscordApi {
 				content,
 				nonce,
 				reply,
+				tts,
 			} => {
-				self.send_text(channel, &content, nonce, reply, sticker, None)
+				self.send_text(channel, &content, nonce, reply, sticker, tts, None)
 					.await
 			}
 			Command::VerifiedSend {
@@ -1121,6 +1151,7 @@ impl DiscordApi {
 				content,
 				nonce,
 				reply,
+				tts,
 				captcha,
 			} => {
 				let target = client_core::captcha::Target::Message {
@@ -1128,8 +1159,16 @@ impl DiscordApi {
 					nonce: nonce.clone(),
 				};
 				if captcha.matches_target(&target) {
-					self.send_text(channel, &content, nonce, reply, sticker, Some(&captcha))
-						.await
+					self.send_text(
+						channel,
+						&content,
+						nonce,
+						reply,
+						sticker,
+						tts,
+						Some(&captcha),
+					)
+					.await
 				} else {
 					Event::SendResult {
 						nonce,

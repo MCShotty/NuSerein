@@ -880,10 +880,51 @@ impl MessagingUi {
 						return;
 					}
 					ui.style_mut().interaction.selectable_labels = false;
-					design::truncated_label(
-						ui,
-						design::semibold(ui, title, 15.0).color(colors.text_strong),
-					);
+					ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+						ui.spacing_mut().item_spacing.x = 4.0;
+						let connected = state.demo
+							|| (state.auth == client_core::auth::AuthState::Authenticated
+								&& state.gateway_connected);
+						if ui
+							.add_enabled_ui(connected, |ui| {
+								icons::button(
+									ui,
+									icons::Icon::Plus,
+									26.0,
+									&language.text("dm-header-create-dm"),
+								)
+							})
+							.inner
+							.clicked()
+						{
+							self.group_create.open(state);
+						}
+						let has_groups = state
+							.channels
+							.iter()
+							.any(|c| c.guild.is_none() && c.kind == 3);
+						if has_groups
+							&& ui
+								.add_enabled_ui(connected, |ui| {
+									icons::button(
+										ui,
+										icons::Icon::Trash,
+										24.0,
+										&language.text("group-bulk-leave-title"),
+									)
+								})
+								.inner
+								.clicked()
+						{
+							self.bulk_leave_groups.open(state);
+						}
+						ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+							design::truncated_label(
+								ui,
+								design::semibold(ui, title, 15.0).color(colors.text_strong),
+							);
+						});
+					});
 				};
 				if has_banner {
 					ui.allocate_ui_with_layout(
@@ -1676,6 +1717,8 @@ impl MessagingUi {
 						}
 					}
 					let pins_open = self.search.open && self.search.pins();
+					let unread_pins =
+						!pins_open && channel.as_ref().is_some_and(|c| self.has_unread_pins(c));
 					let pins = ui
 						.add_enabled_ui(state.can_search() || pins_open, |ui| {
 							icons::toggle(
@@ -1687,11 +1730,17 @@ impl MessagingUi {
 							)
 						})
 						.inner;
-					if pins.clicked()
-						&& self.search.toggle(true)
-						&& let Some(command) = state.request_pins()
-					{
-						commands.push(command);
+					if unread_pins {
+						let dot_center = egui::pos2(pins.rect.right() - 6.0, pins.rect.top() + 7.0);
+						ui.painter().circle_filled(dot_center, 4.0, colors.danger);
+					}
+					if pins.clicked() && self.search.toggle(true) {
+						if let Some(c) = channel.as_ref() {
+							self.mark_pins_viewed(c.id, state);
+						}
+						if let Some(command) = state.request_pins() {
+							commands.push(command);
+						}
 					}
 					self.pins_anchor =
 						(self.search.open && self.search.pins()).then_some(pins.rect);

@@ -96,6 +96,37 @@ impl DiscordApi {
 		}
 		Ok(members)
 	}
+	/// Documented Create Channel Invite route for Group DMs (`POST /channels/{id}/invites`).
+	pub(super) async fn create_group_invite(
+		&self,
+		channel: model::Id,
+		max_age: u32,
+		max_uses: u16,
+	) -> Result<String, Failure> {
+		let action = Action::CreateInvite {
+			channel,
+			max_age,
+			max_uses,
+		};
+		if !action.valid() {
+			return Err(Failure::Protocol);
+		}
+		let bytes = self
+			.request_limited(
+				Method::POST,
+				&format!("/channels/{channel}/invites"),
+				Some(serde_json::json!({
+					"max_age": max_age,
+					"max_uses": max_uses,
+					"unique": true,
+				})),
+				32 * 1024,
+			)
+			.await
+			.map_err(write_failure)?;
+		discord_protocol::invites::created_group_code(&bytes, channel, max_age, max_uses)
+			.map_err(|_| Failure::Ambiguous)
+	}
 	pub(super) async fn group_members(
 		&self,
 		channel: model::Id,
@@ -157,7 +188,8 @@ impl DiscordApi {
 			| Action::TransferOwner { .. }
 			| Action::LoadMembers(_)
 			| Action::AddMember { .. }
-			| Action::RemoveMember { .. } => {
+			| Action::RemoveMember { .. }
+			| Action::CreateInvite { .. } => {
 				return Err(Failure::Protocol);
 			}
 			Action::Edit { name, icon, .. } => {
@@ -236,6 +268,8 @@ impl DiscordApi {
 			tags: Patch::Absent,
 			topic: Patch::Absent,
 			rate_limit_per_user: Patch::Absent,
+			nsfw: Patch::Absent,
+			last_pin_timestamp: Patch::Absent,
 		}))
 	}
 }

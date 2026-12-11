@@ -162,10 +162,10 @@ impl Desktop {
 				);
 			}
 		}
-		let mut tray_events = Vec::with_capacity(4);
+		let mut tray_events = Vec::with_capacity(16);
 		if let Some(tray) = &mut self.tray {
 			// The Linux worker can refill event bits while this frame consumes them.
-			for _ in 0..4 {
+			for _ in 0..16 {
 				let Some(event) = tray.take_event() else {
 					break;
 				};
@@ -185,6 +185,57 @@ impl Desktop {
 					if !quitting {
 						self.tray_window.minimize(ctx);
 					}
+				}
+				platform::tray::Event::ToggleMute => {
+					if !self.fixture_only {
+						let (muted, deafened) = self.messaging.toggle_voice(false);
+						if self.state.auth == AuthState::Authenticated
+							&& let Some(command) = self.state.set_call_mute(muted, deafened)
+							&& !self.state.demo
+						{
+							self.command(command);
+						}
+					}
+				}
+				platform::tray::Event::ToggleDeafen => {
+					if !self.fixture_only {
+						let (muted, deafened) = self.messaging.toggle_voice(true);
+						if self.state.auth == AuthState::Authenticated
+							&& let Some(command) = self.state.set_call_mute(muted, deafened)
+							&& !self.state.demo
+						{
+							self.command(command);
+						}
+					}
+				}
+				platform::tray::Event::SetStatusOnline
+				| platform::tray::Event::SetStatusIdle
+				| platform::tray::Event::SetStatusDnd
+				| platform::tray::Event::SetStatusInvisible => {
+					if !self.fixture_only
+						&& (self.state.demo || self.state.auth == AuthState::Authenticated)
+					{
+						let status = match event {
+							platform::tray::Event::SetStatusOnline => model::PresenceStatus::Online,
+							platform::tray::Event::SetStatusIdle => model::PresenceStatus::Idle,
+							platform::tray::Event::SetStatusDnd => {
+								model::PresenceStatus::DoNotDisturb
+							}
+							_ => model::PresenceStatus::Invisible,
+						};
+						if self.messaging.own_presence.status != status {
+							self.messaging.own_presence.status = status;
+							self.messaging.own_presence_changed = true;
+						}
+					}
+				}
+				platform::tray::Event::CheckForUpdates => {
+					self.tray_window.show(ctx);
+					if self.state.user.is_some() {
+						self.messaging.open_update_settings();
+					}
+					self.messaging.updates.check_requested = true;
+					ctx.request_repaint();
 				}
 				platform::tray::Event::Unavailable => {
 					self.tray = None;

@@ -118,6 +118,8 @@ pub struct Pending {
 	pub confirmed: Option<Id>,
 	/// The reply this send carried, so a failed row can restore it with the caption.
 	pub reply: Option<Reply>,
+	/// Documented text-to-speech flag (`/tts`).
+	pub tts: bool,
 }
 impl Pending {
 	/// Restoring this row would drop its reply target in favour of a different active one.
@@ -282,8 +284,9 @@ pub struct State {
 	/// The notice was dismissed for this burst; it returns only after the queue drains.
 	#[doc(hidden)]
 	pub send_throttle_seen: bool,
-	/// Search results run oldest first, sorted by Discord rather than per page.
-	pub search_oldest: bool,
+	/// Search sort mode (newest, oldest, or unofficial relevance) and NSFW inclusion flag.
+	pub search_sort: model::SearchSort,
+	pub search_include_nsfw: bool,
 	pub send_verification: verification::SendVerification,
 	pub mfa: mfa::View,
 	pub reply: Option<Reply>,
@@ -544,7 +547,8 @@ impl Default for State {
 			pending: vec![],
 			send_throttled: false,
 			send_throttle_seen: false,
-			search_oldest: false,
+			search_sort: model::SearchSort::Newest,
+			search_include_nsfw: false,
 			send_verification: Default::default(),
 			mfa: Default::default(),
 			reply: None,
@@ -728,6 +732,8 @@ mod tests {
 	fn rate_limited_sends_stay_pending_and_raise_the_slow_down_notice() {
 		let mut state = State {
 			channels: vec![Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
 				id: Id(1),
@@ -813,6 +819,8 @@ mod tests {
 	fn rejected_sends_do_not_invalidate_a_healthy_conversation() {
 		let mut state = State {
 			channels: vec![Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
 				id: Id(1),
@@ -869,6 +877,8 @@ mod tests {
 	fn attachment_sends_from_an_older_window_keep_caption_and_reply() {
 		let mut state = State {
 			channels: vec![Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
 				id: Id(1),
@@ -999,6 +1009,8 @@ mod tests {
 	fn voice_message_send_preserves_draft_and_requires_fresh_attachment_admission() {
 		let mut state = State {
 			channels: vec![Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
 				id: Id(1),
@@ -1046,6 +1058,8 @@ mod tests {
 	fn attachment_only_sends_are_bounded_and_keep_existing_confirmation() {
 		let mut state = State {
 			channels: vec![Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
 				id: Id(1),
@@ -1183,6 +1197,8 @@ mod tests {
 				channels: [(10, 1, 0), (11, 1, 0), (12, 1, 2), (20, 2, 0), (30, 0, 1)]
 					.into_iter()
 					.map(|(id, guild, kind)| Channel {
+						nsfw: false,
+						last_pin_timestamp: None,
 						topic: None,
 						rate_limit_per_user: 0,
 						id: Id(id),
@@ -1398,6 +1414,8 @@ mod tests {
 		}
 		{
 			let channel = Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
 				id: Id(1),
@@ -1449,6 +1467,8 @@ mod tests {
 			apply(
 				&mut state,
 				Event::ChannelChanged(ChannelPatch {
+					nsfw: model::Patch::Absent,
+					last_pin_timestamp: model::Patch::Absent,
 					topic: model::Patch::Absent,
 					rate_limit_per_user: model::Patch::Absent,
 					icon: model::Patch::Absent,
@@ -1564,6 +1584,8 @@ mod tests {
 		let mut state = State {
 			selected: Some(channel),
 			channels: vec![Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
 				id: channel,
@@ -2041,6 +2063,8 @@ mod tests {
 				..State::default()
 			};
 			let channel = Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
 				last_message: None,
@@ -2062,6 +2086,8 @@ mod tests {
 			apply(
 				&mut state,
 				Event::ChannelChanged(ChannelPatch {
+					nsfw: model::Patch::Absent,
+					last_pin_timestamp: model::Patch::Absent,
 					topic: model::Patch::Absent,
 					rate_limit_per_user: model::Patch::Absent,
 					icon: model::Patch::Absent,
@@ -2084,6 +2110,8 @@ mod tests {
 			apply(
 				&mut state,
 				Event::ChannelChanged(ChannelPatch {
+					nsfw: model::Patch::Absent,
+					last_pin_timestamp: model::Patch::Absent,
 					topic: model::Patch::Absent,
 					rate_limit_per_user: model::Patch::Absent,
 					icon: model::Patch::Absent,
@@ -2106,6 +2134,8 @@ mod tests {
 				apply(
 					&mut state,
 					Event::ChannelCreated(Channel {
+						nsfw: false,
+						last_pin_timestamp: None,
 						topic: None,
 						rate_limit_per_user: 0,
 						last_message: None,
@@ -2133,6 +2163,8 @@ mod tests {
 				auth: auth::AuthState::Authenticated,
 				selected: Some(Id(1)),
 				channels: vec![Channel {
+					nsfw: false,
+					last_pin_timestamp: None,
 					topic: None,
 					rate_limit_per_user: 0,
 					id: Id(1),
@@ -2285,6 +2317,8 @@ mod tests {
 					gateway_connected: true,
 					selected: Some(Id(1)),
 					channels: vec![Channel {
+						nsfw: false,
+						last_pin_timestamp: None,
 						topic: None,
 						rate_limit_per_user: 0,
 						id: Id(1),
@@ -2405,6 +2439,8 @@ mod tests {
 			gateway_connected: true,
 			auth: auth::AuthState::Authenticated,
 			channels: vec![Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
 				last_message: None,
@@ -2557,6 +2593,8 @@ mod tests {
 	#[test]
 	fn voice_navigation_survives_ready_but_revocation_ends_the_call_before_restoration() {
 		let channel = Channel {
+			nsfw: false,
+			last_pin_timestamp: None,
 			topic: None,
 			rate_limit_per_user: 0,
 			id: Id(1),
@@ -2653,6 +2691,8 @@ mod tests {
 	fn ready_replacement_and_removed_reload_cannot_restore_unavailable_history() {
 		{
 			let channel = |kind| Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
 				id: Id(1),
@@ -2815,6 +2855,8 @@ mod tests {
 					},
 					guilds: vec![],
 					channels: vec![Channel {
+						nsfw: false,
+						last_pin_timestamp: None,
 						topic: None,
 						rate_limit_per_user: 0,
 						last_message: None,

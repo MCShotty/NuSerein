@@ -106,6 +106,19 @@ mod linux {
 		] {
 			tray.set_voice_state(state);
 		}
+		for status in [
+			tray::Presence::Online,
+			tray::Presence::Idle,
+			tray::Presence::DoNotDisturb,
+			tray::Presence::Invisible,
+		] {
+			tray.set_menu_state(tray::MenuState {
+				muted: status == tray::Presence::Idle,
+				deafened: status == tray::Presence::DoNotDisturb,
+				status,
+				authenticated: status != tray::Presence::Invisible,
+			});
+		}
 		registration.changed().await?;
 		while !tray.is_available() {
 			wake.notified().await;

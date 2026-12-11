@@ -3089,6 +3089,11 @@ async fn run_observed_inner(
 										}
 										if let Some(permissions)=permissions {emit(permissions)?;}
 									}
+									"CHANNEL_PINS_UPDATE" => {
+										if let Ok(patch) = discord_protocol::pins_update(packet.d.get().as_bytes()) {
+											emit(Event::ChannelChanged(patch))?;
+										}
+									}
 									"THREAD_CREATE" | "THREAD_UPDATE" | "THREAD_DELETE" | "THREAD_LIST_SYNC" | "THREAD_MEMBERS_UPDATE" => {
 										if let Some(event) = thread_events::decode_event(packet.t.as_deref().unwrap_or(""), packet.d.get().as_bytes(), owner_id)? { emit(event)?; }
 									}

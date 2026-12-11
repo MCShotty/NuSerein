@@ -67,6 +67,7 @@ impl DiscordApi {
 			nonce,
 			reply,
 			sticker,
+			..
 		} = command
 		else {
 			progress.send_replace(Status::Failed(INVALID));

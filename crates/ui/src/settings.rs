@@ -1161,27 +1161,35 @@ impl MessagingUi {
 		self.settings.query.clear();
 	}
 
+	pub fn open_keybinds_settings(&mut self) {
+		self.settings.open = true;
+		self.settings.page = Page::Keybinds;
+		self.settings.query.clear();
+	}
+
 	pub(super) fn keybinds_shortcut(&mut self, ctx: &egui::Context) {
 		if !self.server_settings.is_open()
 			&& !self.switcher.is_open()
 			&& !self.ime_active
+			&& self.keybind_capture.is_none()
 			&& !egui::Popup::is_any_open(ctx)
-			&& ctx.memory(|memory| memory.top_modal_layer().is_none() || self.settings.open)
-			&& ctx.input(|input| {
-				input.focused
-					&& !input
-						.events
-						.iter()
-						.any(|event| matches!(event, egui::Event::Ime(_)))
-			}) && ctx.input_mut(|input| {
+			&& ctx.memory(|memory| {
+				memory.top_modal_layer().is_none()
+					|| self.settings.open
+					|| self.shortcuts_modal_open
+			}) && ctx.input(|input| {
+			input.focused
+				&& !input
+					.events
+					.iter()
+					.any(|event| matches!(event, egui::Event::Ime(_)))
+		}) && ctx.input_mut(|input| {
 			crate::keybinds::pressed(
 				input,
 				self.keybinds.chord(model::KeybindAction::ShowShortcuts),
 			)
 		}) {
-			self.settings.open = true;
-			self.settings.page = Page::Keybinds;
-			self.settings.query.clear();
+			self.shortcuts_modal_open = !self.shortcuts_modal_open;
 		}
 	}
 
@@ -3295,12 +3303,11 @@ mod keybind_tests {
 	}
 
 	#[test]
-	fn keybinds_shortcut_opens_page_and_respects_ime() {
+	fn keybinds_shortcut_opens_modal_and_respects_ime() {
 		let ctx = egui::Context::default();
 		let mut view = MessagingUi::default();
 		for ime in [true, false] {
 			view.ime_active = ime;
-			view.settings.query = "theme".into();
 			let mut output = ctx.run_ui(
 				egui::RawInput {
 					events: vec![egui::Event::Key {
@@ -3315,11 +3322,8 @@ mod keybind_tests {
 				|ui| view.keybinds_shortcut(ui.ctx()),
 			);
 			output.textures_delta.clear();
-			assert_eq!(view.settings.open, !ime);
-			if !ime {
-				assert!(view.settings.page == Page::Keybinds);
-				assert!(view.settings.query.is_empty());
-			}
+			assert_eq!(view.shortcuts_modal_open, !ime);
+			assert!(!view.settings.open);
 		}
 	}
 

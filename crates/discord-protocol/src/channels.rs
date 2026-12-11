@@ -22,6 +22,10 @@ pub struct ChannelDto {
 	pub topic: Option<String>,
 	#[serde(default, deserialize_with = "lossy::null_default")]
 	pub rate_limit_per_user: u32,
+	#[serde(default, deserialize_with = "lossy::null_default")]
+	pub nsfw: bool,
+	#[serde(default, deserialize_with = "lossy_timestamp")]
+	pub last_pin_timestamp: Option<i128>,
 	#[serde(rename = "type")]
 	pub kind: u8,
 	/// An unreadable recipient is dropped without losing the conversation.
@@ -50,6 +54,57 @@ pub struct ChannelDto {
 	pub default_sort_order: Option<u8>,
 	#[serde(default)]
 	pub default_tag_setting: Option<String>,
+}
+
+fn lossy_timestamp<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<i128>, D::Error> {
+	let raw = Option::<String>::deserialize(d)?;
+	Ok(raw.and_then(|value| {
+		time::OffsetDateTime::parse(&value, &time::format_description::well_known::Rfc3339)
+			.ok()
+			.map(time::OffsetDateTime::unix_timestamp_nanos)
+	}))
+}
+
+fn patch_lossy_timestamp<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Patch<i128>, D::Error> {
+	let raw = Option::<String>::deserialize(d)?;
+	Ok(match raw {
+		None => Patch::Null,
+		Some(value) => {
+			match time::OffsetDateTime::parse(
+				&value,
+				&time::format_description::well_known::Rfc3339,
+			) {
+				Ok(ts) => Patch::Value(ts.unix_timestamp_nanos()),
+				Err(_) => Patch::Absent,
+			}
+		}
+	})
+}
+
+/// Decodes a `CHANNEL_PINS_UPDATE` Gateway dispatch payload into a bounded `ChannelPatch`.
+pub fn pins_update(bytes: &[u8]) -> Result<model::ChannelPatch, crate::DecodeError> {
+	#[derive(Deserialize)]
+	struct PinsUpdateDto {
+		channel_id: Id,
+		#[serde(default, deserialize_with = "patch_lossy_timestamp")]
+		last_pin_timestamp: Patch<i128>,
+	}
+	let dto: PinsUpdateDto = crate::decode(bytes)?;
+	Ok(model::ChannelPatch {
+		id: dto.channel_id,
+		name: Patch::Absent,
+		topic: Patch::Absent,
+		rate_limit_per_user: Patch::Absent,
+		nsfw: Patch::Absent,
+		last_pin_timestamp: dto.last_pin_timestamp,
+		parent_id: Patch::Absent,
+		position: Patch::Absent,
+		kind: Patch::Absent,
+		icon: Patch::Absent,
+		last_message: Patch::Absent,
+		tags: Patch::Absent,
+		message_count: Patch::Absent,
+	})
 }
 
 pub(crate) fn bounded_topic(topic: String) -> Option<String> {
@@ -108,6 +163,8 @@ impl ChannelDto {
 			}),
 			topic: self.topic.and_then(bounded_topic),
 			rate_limit_per_user: self.rate_limit_per_user.min(model::MAX_SLOWMODE_SECONDS),
+			nsfw: self.nsfw,
+			last_pin_timestamp: self.last_pin_timestamp,
 			tags: forum::tags(
 				self.kind,
 				self.available_tags,
@@ -141,6 +198,10 @@ pub struct ChannelPatchDto {
 	pub topic: Patch<String>,
 	#[serde(default)]
 	pub rate_limit_per_user: Patch<u32>,
+	#[serde(default)]
+	pub nsfw: Patch<bool>,
+	#[serde(default, deserialize_with = "patch_lossy_timestamp")]
+	pub last_pin_timestamp: Patch<i128>,
 	#[serde(default)]
 	pub parent_id: Patch<Id>,
 	#[serde(default)]
@@ -253,6 +314,8 @@ impl ChannelPatchDto {
 				Patch::Null => Patch::Null,
 				Patch::Absent => Patch::Absent,
 			},
+			nsfw: self.nsfw,
+			last_pin_timestamp: self.last_pin_timestamp,
 			parent_id: self.parent_id,
 			position: self.position,
 			tags: forum::patched_tags(

@@ -17,10 +17,19 @@ struct Dialog {
 	error: Option<&'static str>,
 	submitted: Option<u64>,
 }
+struct InviteDialog {
+	channel: Id,
+	max_age: u32,
+	max_uses: u16,
+	submitted: Option<u64>,
+	error: Option<&'static str>,
+	copied: bool,
+}
 #[derive(Default)]
 pub(super) struct GroupMenu {
 	members: crate::group_members::Dialog,
 	dialog: Option<Dialog>,
+	invite: Option<InviteDialog>,
 	generation: u64,
 	revision: u64,
 	mute: Option<(u64, Id, client_core::channel_actions::Mute)>,
@@ -32,6 +41,7 @@ impl GroupMenu {
 		self.generation = state.generation;
 		self.revision = self.revision.wrapping_add(1);
 		self.icon_request = None;
+		self.invite = None;
 		self.dialog = Some(Dialog {
 			channel: channel.id,
 			edit,
@@ -43,6 +53,19 @@ impl GroupMenu {
 			focus_name: edit,
 			error: None,
 			submitted: None,
+		});
+	}
+	pub(super) fn open_invite(&mut self, state: &State, channel: Id) {
+		self.generation = state.generation;
+		self.dialog = None;
+		self.icon_request = None;
+		self.invite = Some(InviteDialog {
+			channel,
+			max_age: 86_400,
+			max_uses: 0,
+			submitted: None,
+			error: None,
+			copied: false,
 		});
 	}
 	fn menu(
@@ -86,6 +109,10 @@ impl GroupMenu {
 		ui.add_enabled_ui(enabled, |ui| {
 			if row(ui, "group-members-title", colors.text).clicked() {
 				self.members.open(state, channel.id);
+				ui.close();
+			}
+			if row(ui, "group-menu-menu-invite-link", colors.text).clicked() {
+				self.open_invite(state, channel.id);
 				ui.close();
 			}
 			if row(ui, "group-menu-menu-edit-group", colors.text).clicked() {
@@ -189,6 +216,7 @@ impl GroupMenu {
 		commands: &mut Vec<Command>,
 	) {
 		self.members.show(ctx, state, commands);
+		self.show_invite(ctx, state, commands);
 		if let Some((generation, channel, mute)) = self.mute.take()
 			&& generation == state.generation
 			&& let Some(command) = state.set_dm_mute(channel, mute)
@@ -406,6 +434,159 @@ impl GroupMenu {
 		if close || response.close {
 			self.dialog = None;
 			self.icon_request = None;
+		}
+	}
+
+	fn show_invite(&mut self, ctx: &egui::Context, state: &mut State, commands: &mut Vec<Command>) {
+		let Some(invite) = &mut self.invite else {
+			return;
+		};
+		if self.generation != state.generation || !state.is_group_dm(invite.channel) {
+			self.invite = None;
+			state.clear_group_invite();
+			return;
+		}
+		if let Some(request) = invite.submitted
+			&& let Some(success) = state.group_action_completed(invite.channel, request)
+		{
+			invite.submitted = None;
+			if !success {
+				invite.error = state.group_action_status(invite.channel);
+			}
+		}
+		let channel = invite.channel;
+		let busy = invite.submitted.is_some() || state.group_action_pending();
+		let connected = state.demo
+			|| (state.auth == client_core::auth::AuthState::Authenticated
+				&& state.gateway_connected);
+		let existing_code = state.group_invite(channel).map(str::to_owned);
+		let mut close = false;
+		let response = crate::dialog::Dialog::new(
+			"group-invite-link",
+			crate::i18n::translate("group-invite-title"),
+		)
+		.subtitle(crate::i18n::translate("group-invite-subtitle"))
+		.width(440.0)
+		.show(ctx, |d| {
+			d.content(|ui| {
+				ui.spacing_mut().item_spacing.y = 10.0;
+				const AGES: [(u32, &str); 7] = [
+					(1800, "group-invite-age-30m"),
+					(3600, "group-invite-age-1h"),
+					(21600, "group-invite-age-6h"),
+					(43200, "group-invite-age-12h"),
+					(86400, "group-invite-age-24h"),
+					(604800, "group-invite-age-7d"),
+					(0, "group-invite-age-never"),
+				];
+				const USES: [(u16, &str); 7] = [
+					(0, "group-invite-uses-unlimited"),
+					(1, "1"),
+					(5, "5"),
+					(10, "10"),
+					(25, "25"),
+					(50, "50"),
+					(100, "100"),
+				];
+				ui.add_enabled_ui(!busy, |ui| {
+					crate::dialog::label(ui, "group-invite-expiry");
+					let age_text = AGES
+						.iter()
+						.find(|(sec, _)| *sec == invite.max_age)
+						.map(|(_, k)| crate::i18n::translate(k))
+						.unwrap_or_else(|| format!("{}s", invite.max_age));
+					egui::ComboBox::from_id_salt("group-invite-age")
+						.width(ui.available_width())
+						.selected_text(age_text)
+						.show_ui(ui, |ui| {
+							for (sec, key) in AGES {
+								ui.selectable_value(
+									&mut invite.max_age,
+									sec,
+									crate::i18n::translate(key),
+								);
+							}
+						});
+					crate::dialog::label(ui, "group-invite-max-uses");
+					let uses_text = USES
+						.iter()
+						.find(|(u, _)| *u == invite.max_uses)
+						.map(|(_, k)| crate::i18n::translate_if_key(k))
+						.unwrap_or_else(|| invite.max_uses.to_string());
+					egui::ComboBox::from_id_salt("group-invite-uses")
+						.width(ui.available_width())
+						.selected_text(uses_text)
+						.show_ui(ui, |ui| {
+							for (u, key) in USES {
+								ui.selectable_value(
+									&mut invite.max_uses,
+									u,
+									crate::i18n::translate_if_key(key),
+								);
+							}
+						});
+				});
+				if let Some(code) = &existing_code {
+					let url = format!("https://discord.gg/{code}");
+					ui.separator();
+					crate::dialog::label(ui, "group-invite-url-label");
+					ui.horizontal(|ui| {
+						let mut readonly = url.clone();
+						ui.add(
+							egui::TextEdit::singleline(&mut readonly)
+								.desired_width((ui.available_width() - 84.0).max(120.0)),
+						);
+						if ui
+							.button(crate::i18n::translate(if invite.copied {
+								"group-invite-copied"
+							} else {
+								"group-invite-copy"
+							}))
+							.clicked()
+						{
+							ui.ctx().copy_text(url);
+							invite.copied = true;
+						}
+					});
+				}
+				if busy {
+					ui.add(crate::design::Busy::new());
+				}
+				if let Some(error) = invite.error {
+					crate::dialog::notice(ui, crate::dialog::Level::Error, error);
+				}
+			});
+			d.footer(|ui| {
+				ui.add_enabled_ui(!busy && connected, |ui| {
+					if crate::dialog::action(
+						ui,
+						"group-invite-generate",
+						crate::dialog::Action::Primary,
+					)
+					.clicked()
+					{
+						invite.copied = false;
+						invite.error = None;
+						if let Some(command) =
+							state.create_group_invite(channel, invite.max_age, invite.max_uses)
+						{
+							if let Command::GroupAction { request, .. } = &command {
+								invite.submitted = Some(*request);
+							}
+							commands.push(command);
+						} else if state.group_invite(channel).is_none() {
+							invite.error = state.group_action_status(channel);
+						}
+					}
+				});
+				close =
+					crate::dialog::action(ui, "group-members-done", crate::dialog::Action::Neutral)
+						.clicked();
+			});
+		});
+		if close || response.close {
+			self.invite = None;
+			state.clear_group_invite();
 		}
 	}
 }

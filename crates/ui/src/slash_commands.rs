@@ -40,6 +40,7 @@ const RAIL: f32 = 56.0;
 const HEADING: f32 = 30.0;
 const FOOTER: f32 = 26.0;
 const HELP: f32 = 44.0;
+const DROPDOWN_ROW: f32 = 34.0;
 const CHIP: f32 = 32.0;
 const NO_PERMISSION: &str = "You don't have permission to use this command in this channel.";
 
@@ -52,6 +53,7 @@ pub(super) struct Pick {
 	application: String,
 	application_id: Option<Id>,
 	icon: Option<String>,
+	nsfw: bool,
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +68,7 @@ pub(super) struct Active {
 	pub id: Id,
 	pub path: Vec<String>,
 	pub values: Vec<(String, String)>,
+	pub active_optional: Vec<String>,
 	name: String,
 }
 
@@ -97,7 +100,15 @@ pub(super) struct Menu {
 	rect: Option<egui::Rect>,
 	argument_rect: Option<egui::Rect>,
 	focus_argument: bool,
+	pending_focus_option: Option<String>,
+	pending_focus_command: bool,
 	focused_option: usize,
+	option_dropdown_index: usize,
+	option_dropdown_follow: bool,
+	option_dropdown_dismissed: bool,
+	option_dropdown_open: bool,
+	entity_queries: std::collections::BTreeMap<String, String>,
+	active_member_query: String,
 	pub active: Option<Active>,
 	pub error: Option<&'static str>,
 	pub run: bool,
@@ -111,6 +122,9 @@ pub(super) struct Menu {
 }
 
 impl Menu {
+	pub fn member_query(&self) -> &str {
+		&self.active_member_query
+	}
 	pub fn suspend(&mut self, state: &State, channel: Id) {
 		if self.channel != Some(channel) || self.generation != state.generation {
 			*self = Self::default();
@@ -121,6 +135,8 @@ impl Menu {
 		self.last_completion = None;
 		self.rect = None;
 		self.argument_rect = None;
+		self.option_dropdown_open = false;
+		self.active_member_query.clear();
 		self.run = false;
 		self.retry = false;
 	}
@@ -163,6 +179,10 @@ impl Menu {
 		{
 			self.active = None;
 			self.error = None;
+			self.entity_queries.clear();
+			self.active_member_query.clear();
+			self.option_dropdown_open = false;
+			self.option_dropdown_dismissed = false;
 		}
 		let query = draft
 			.strip_prefix('/')
@@ -222,6 +242,7 @@ impl Menu {
 						application: crate::i18n::translate("slash-builtin-name"),
 						application_id: None,
 						icon: None,
+						nsfw: false,
 					});
 				}
 			}
@@ -276,6 +297,7 @@ impl Menu {
 							application: command.application_name.clone(),
 							application_id: Some(command.application_id),
 							icon: command.application_icon.clone(),
+							nsfw: command.nsfw,
 						});
 						if self.items.len() >= RESULTS {
 							break;
@@ -326,7 +348,12 @@ impl Menu {
 				)
 			});
 			if input.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
-				self.dismissed = true;
+				if self.active.is_some() && self.option_dropdown_open {
+					self.option_dropdown_dismissed = true;
+					self.option_dropdown_open = false;
+				} else {
+					self.dismissed = true;
+				}
 				return None;
 			}
 			if self.active.is_some() {
@@ -363,12 +390,21 @@ impl Menu {
 			id,
 			path: pick.path,
 			values: Vec::new(),
+			active_optional: Vec::new(),
 			name: pick.name,
 		});
 		self.error = None;
 		self.dismissed = false;
 		self.focus_argument = self.active.is_some();
+		self.pending_focus_option = None;
+		self.pending_focus_command = false;
 		self.focused_option = 0;
+		self.option_dropdown_index = 0;
+		self.option_dropdown_follow = false;
+		self.option_dropdown_dismissed = false;
+		self.option_dropdown_open = false;
+		self.entity_queries.clear();
+		self.active_member_query.clear();
 		Some(draft.chars().count())
 	}
 	pub fn show(
@@ -399,8 +435,17 @@ impl Menu {
 			.map(|item| item.application_id)
 			.collect::<std::collections::BTreeSet<_>>()
 			.len();
+		let active_dropdown = self.active_option_dropdown(ui.ctx(), state, channel);
+		self.option_dropdown_open = active_dropdown.is_some();
+		let dropdown_height = active_dropdown
+			.as_ref()
+			.map_or(0.0, OptionDropdown::desired_height);
 		let height = if self.active.is_some() {
-			HELP
+			if dropdown_height > 0.0 {
+				(dropdown_height + HELP + 1.0).min(360.0)
+			} else {
+				HELP
+			}
 		} else if flat {
 			(HEADING + (self.items.len().clamp(1, 6) as f32) * ROW + 10.0 + footer_height)
 				.min(420.0)
@@ -441,12 +486,35 @@ impl Menu {
 					egui::StrokeKind::Inside,
 				);
 				if self.active.is_some() {
+					let help_rect = if let Some(dropdown) = active_dropdown {
+						let list_bottom = (rect.bottom() - HELP - 1.0).max(rect.top());
+						let list_rect = egui::Rect::from_min_max(
+							rect.min + egui::vec2(6.0, 6.0),
+							egui::pos2(rect.right() - 6.0, list_bottom - 4.0),
+						);
+						if list_rect.height() > 16.0 {
+							self.show_option_dropdown(
+								ui, list_rect, state, channel, avatars, &dropdown,
+							);
+							ui.painter().hline(
+								(rect.left() + 1.0)..=(rect.right() - 1.0),
+								list_bottom,
+								egui::Stroke::new(1.0, colors.border),
+							);
+						}
+						egui::Rect::from_min_max(
+							egui::pos2(rect.left(), list_bottom + 1.0),
+							rect.max,
+						)
+					} else {
+						rect
+					};
 					let mut body = ui.new_child(
 						egui::UiBuilder::new()
-							.max_rect(rect.shrink2(egui::vec2(14.0, 0.0)))
+							.max_rect(help_rect.shrink2(egui::vec2(14.0, 0.0)))
 							.layout(egui::Layout::left_to_right(egui::Align::Center)),
 					);
-					body.set_clip_rect(rect.shrink(1.0));
+					body.set_clip_rect(help_rect.shrink(1.0));
 					body.spacing_mut().item_spacing.x = 8.0;
 					self.help(&mut body, state, channel);
 					return;
@@ -763,32 +831,303 @@ impl Menu {
 		state: &State,
 		channel: Id,
 		send_chord: &model::KeyChord,
+		avatars: &mut Avatars,
 	) -> bool {
 		self.argument_rect = None;
+		self.active_member_query.clear();
 		let submit_failed = self.error.is_some();
-		let Some(active) = self.active.as_mut() else {
+		if self.active.is_none() {
 			return false;
-		};
+		}
+		let active_id = self.active.as_ref().unwrap().id;
 		let command = state
 			.application_commands
 			.commands
 			.iter()
-			.find(|command| command.id == active.id);
+			.find(|command| command.id == active_id);
 		let allowed = self.submitted.is_none()
 			&& !state.interactions.busy()
 			&& command.is_some_and(|command| state.can_use_application_command(channel, command));
-		let options = command.and_then(|command| command.options_at(&active.path).ok());
+		let options = command
+			.and_then(|command| command.options_at(&self.active.as_ref().unwrap().path).ok());
 		if allowed && let Some(options) = options {
+			let active = self.active.as_mut().unwrap();
 			active
 				.values
 				.retain(|(name, _)| options.iter().any(|option| option.name == *name));
+			active.active_optional.retain(|name| {
+				options
+					.iter()
+					.any(|option| !option.required && option.name == *name)
+			});
+			self.entity_queries
+				.retain(|name, _| options.iter().any(|option| option.name == *name));
 		}
+
+		let all_options = options.unwrap_or_default();
+		let visible_indices: Vec<usize> = {
+			let active = self.active.as_ref().unwrap();
+			all_options
+				.iter()
+				.enumerate()
+				.filter_map(|(index, option)| {
+					is_option_visible(active, option, &self.files).then_some(index)
+				})
+				.collect()
+		};
+
+		// Keep focused_option pointing at a visible option when possible.
+		if !visible_indices.is_empty() && !visible_indices.contains(&self.focused_option) {
+			self.focused_option = visible_indices[0];
+		}
+
+		// Handle keyboard navigation (ArrowUp/ArrowDown/Enter on open dropdown, Tab/Shift+Tab/Backspace between chips)
+		// before widgets run so Enter picks a suggestion instead of submitting the command.
+		let mut dismiss_option: Option<String> = None;
+		let mut focus_visible_pos: Option<usize> = None;
+		let mut dropdown_selected_now = false;
+		let name_id = egui::Id::unique(("slash-command", channel, active_id));
+		let no_popup = !egui::Popup::is_any_open(ui.ctx());
+		let ime_active = ui.input(|input| {
+			input
+				.events
+				.iter()
+				.any(|event| matches!(event, egui::Event::Ime(_)))
+		});
+
+		if allowed && no_popup {
+			let focused_visible_pos = visible_indices.iter().position(|&idx| {
+				let id = option_chip_id(channel, active_id, &all_options[idx].name);
+				ui.memory(|m| m.has_focus(id))
+			});
+			if let Some(pos) = focused_visible_pos {
+				let opt_idx = visible_indices[pos];
+				self.focused_option = opt_idx;
+				let option = &all_options[opt_idx];
+				let chip_id = option_chip_id(channel, active_id, &option.name);
+				ui.memory_mut(|m| {
+					m.set_focus_lock_filter(
+						chip_id,
+						egui::EventFilter {
+							tab: true,
+							horizontal_arrows: false,
+							vertical_arrows: true,
+							escape: false,
+						},
+					);
+				});
+
+				// Dropdown navigation for autocomplete or entity options.
+				if let Some(dropdown) = self.active_option_dropdown(ui.ctx(), state, channel) {
+					let count = dropdown.item_count();
+					if count > 0 {
+						self.option_dropdown_index =
+							self.option_dropdown_index.min(count.saturating_sub(1));
+						let down = ui.input_mut(|i| {
+							i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)
+						});
+						let up = ui.input_mut(|i| {
+							i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)
+						});
+						if down {
+							self.option_dropdown_index = (self.option_dropdown_index + 1) % count;
+							self.option_dropdown_follow = true;
+						}
+						if up {
+							self.option_dropdown_index =
+								(self.option_dropdown_index + count - 1) % count;
+							self.option_dropdown_follow = true;
+						}
+						let pick_enter = !ime_active
+							&& ui.input_mut(|i| {
+								i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+							});
+						if pick_enter
+							&& let Some(chosen) = dropdown.value_at(self.option_dropdown_index)
+						{
+							self.apply_dropdown_pick(
+								&option.name,
+								chosen,
+								option.autocomplete,
+								&visible_indices,
+								all_options,
+								pos,
+							);
+							dropdown_selected_now = true;
+						}
+					} else if matches!(option.kind, 6..=9) && !ime_active {
+						let raw = self
+							.entity_queries
+							.get(&option.name)
+							.map(|s| s.trim())
+							.unwrap_or_default();
+						if raw.parse::<Id>().is_ok()
+							&& ui.input_mut(|i| {
+								i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+							}) {
+							let chosen = raw.to_owned();
+							self.apply_dropdown_pick(
+								&option.name,
+								chosen,
+								false,
+								&visible_indices,
+								all_options,
+								pos,
+							);
+							dropdown_selected_now = true;
+						}
+					}
+				}
+
+				if !dropdown_selected_now {
+					let shift_tab =
+						ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab));
+					let plain_tab = !shift_tab
+						&& ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab));
+					if shift_tab {
+						if visible_indices.len() > 1 {
+							focus_visible_pos =
+								Some((pos + visible_indices.len() - 1) % visible_indices.len());
+						} else {
+							self.pending_focus_command = true;
+						}
+					} else if plain_tab {
+						if let Some(dropdown) =
+							self.active_option_dropdown(ui.ctx(), state, channel)
+							&& let Some(chosen) = dropdown.value_at(self.option_dropdown_index)
+						{
+							self.apply_dropdown_pick(
+								&option.name,
+								chosen,
+								option.autocomplete,
+								&visible_indices,
+								all_options,
+								pos,
+							);
+							dropdown_selected_now = true;
+						} else if visible_indices.len() > 1 {
+							focus_visible_pos = Some((pos + 1) % visible_indices.len());
+						}
+					} else if !ime_active {
+						let active = self.active.as_ref().unwrap();
+						let current_val = active
+							.values
+							.iter()
+							.find(|(n, _)| n == &option.name)
+							.map(|(_, v)| v.as_str())
+							.unwrap_or("");
+						let entity_query_empty = self
+							.entity_queries
+							.get(&option.name)
+							.is_none_or(String::is_empty);
+						let entity_has_pill =
+							matches!(option.kind, 6..=9) && current_val.parse::<Id>().is_ok();
+						if entity_has_pill {
+							if ui.input_mut(|i| {
+								i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace)
+							}) {
+								if let Some((_, val)) = self
+									.active
+									.as_mut()
+									.unwrap()
+									.values
+									.iter_mut()
+									.find(|(n, _)| n == &option.name)
+								{
+									val.clear();
+								}
+								self.entity_queries.remove(&option.name);
+								self.option_dropdown_dismissed = false;
+								self.option_dropdown_index = 0;
+								self.pending_focus_option = Some(option.name.clone());
+							}
+						} else {
+							let input_empty = if matches!(option.kind, 6..=9) {
+								current_val.is_empty() && entity_query_empty
+							} else if option.kind == 11 {
+								!self.files.iter().any(|(n, _, _)| n == &option.name)
+							} else {
+								current_val.is_empty()
+							};
+							if input_empty
+								&& (!option.required || pos > 0)
+								&& ui.input_mut(|i| {
+									i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace)
+								}) {
+								if !option.required {
+									dismiss_option = Some(option.name.clone());
+								}
+								if pos > 0 {
+									focus_visible_pos = Some(pos - 1);
+								} else {
+									self.pending_focus_command = true;
+								}
+							}
+						}
+					}
+				}
+			} else if ui.memory(|m| m.has_focus(name_id)) && !visible_indices.is_empty() {
+				ui.memory_mut(|m| {
+					m.set_focus_lock_filter(
+						name_id,
+						egui::EventFilter {
+							tab: true,
+							horizontal_arrows: false,
+							vertical_arrows: false,
+							escape: false,
+						},
+					);
+				});
+				if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)) {
+					focus_visible_pos = Some(0);
+				}
+			}
+		}
+
+		if let Some(target_pos) = focus_visible_pos
+			&& let Some(&opt_idx) = visible_indices.get(target_pos)
+		{
+			self.pending_focus_option = Some(all_options[opt_idx].name.clone());
+			self.focused_option = opt_idx;
+			self.option_dropdown_dismissed = false;
+			self.option_dropdown_index = 0;
+		}
+		if let Some(name) = dismiss_option {
+			self.remove_optional_option(&name);
+		}
+
+		// Recompute visible/hidden after any keyboard-driven optional dismissal.
+		let (visible_indices, hidden_indices): (Vec<usize>, Vec<usize>) = {
+			let active = self.active.as_ref().unwrap();
+			let mut visible = Vec::new();
+			let mut hidden = Vec::new();
+			for (index, option) in all_options.iter().enumerate() {
+				if is_option_visible(active, option, &self.files) {
+					visible.push(index);
+				} else {
+					hidden.push(index);
+				}
+			}
+			(visible, hidden)
+		};
+
 		let colors = design::palette(ui);
 		let width = ui.available_width();
 		let focus_first = allowed && std::mem::take(&mut self.focus_argument);
+		let focus_command = allowed && std::mem::take(&mut self.pending_focus_command);
+		let mut focus_option_name = if allowed {
+			self.pending_focus_option.take()
+		} else {
+			self.pending_focus_option = None;
+			None
+		};
+		let active = self.active.as_mut().unwrap();
 		let mut completion_current =
 			state.autocomplete_matches_form(channel, active.id, &active.path, &active.values);
 		let mut back = false;
+		let mut clicked_dismiss: Option<(String, usize)> = None;
+		let mut clicked_add_optional: Option<String> = None;
+
 		let response = egui::ScrollArea::vertical()
 			.id_salt(("inline-arguments", channel, active.id))
 			.max_height(112.0)
@@ -799,9 +1138,8 @@ impl Menu {
 				ui.horizontal_wrapped(|ui| {
 					// Discord separates the command token and its argument chips by 12px.
 					ui.spacing_mut().item_spacing = egui::vec2(12.0, 6.0);
-					let name_id = egui::Id::unique(("slash-command", channel, active.id));
-					let no_options = options.is_some_and(<[_]>::is_empty);
-					let name_submit = no_options
+					let no_visible_options = visible_indices.is_empty();
+					let name_submit = no_visible_options
 						&& allowed && ui.memory(|memory| memory.has_focus(name_id))
 						&& inline_submit(ui, send_chord);
 					let mut name_job = egui::text::LayoutJob::simple_singleline(
@@ -825,11 +1163,13 @@ impl Menu {
 						galley,
 						colors.text_strong,
 					);
-					if no_options && allowed {
-						if focus_first {
+					if allowed {
+						if focus_command || (no_visible_options && focus_first) {
 							name.request_focus();
 						}
-						self.run |= name_submit;
+						if no_visible_options {
+							self.run |= name_submit;
+						}
 					}
 					back = name.clicked() && !name_submit && self.submitted.is_none();
 					name.widget_info(|| {
@@ -870,7 +1210,8 @@ impl Menu {
 						);
 						return;
 					}
-					for (index, option) in options.unwrap_or_default().iter().enumerate() {
+					for (vis_pos, &index) in visible_indices.iter().enumerate() {
+						let option = &all_options[index];
 						if !active.values.iter().any(|(name, _)| *name == option.name) {
 							active.values.push((option.name.clone(), String::new()));
 						}
@@ -880,8 +1221,6 @@ impl Menu {
 							.find(|(name, _)| *name == option.name)
 							.unwrap()
 							.1;
-						// Two-tone chip: the option name on a lighter segment, its value on a
-						// darker one; the focused chip gets a hairline ring.
 						let label = option.name.as_str();
 						let label_font = egui::FontId::new(14.0, design::medium_family(ui.ctx()));
 						let label_width = ui
@@ -895,8 +1234,9 @@ impl Menu {
 							.size()
 							.x
 							.min(140.0);
-						// Size the value segment for what the control shows: the chosen label
-						// and arrow for choice/boolean/mention controls, the text otherwise.
+						let resolved_pill = matches!(option.kind, 6..=9)
+							.then(|| resolved_entity(state, channel, option, value))
+							.flatten();
 						let shown = if !option.choices.is_empty() || option.kind == 5 {
 							option
 								.choices
@@ -913,7 +1253,15 @@ impl Menu {
 									|choice| choice.name.chars().count(),
 								) + 3
 						} else if matches!(option.kind, 6..=9) {
-							value.chars().count().max("ID or choose…".chars().count()) + 3
+							if let Some(pill) = &resolved_pill {
+								pill.display.chars().count() + 6
+							} else {
+								let typed = self
+									.entity_queries
+									.get(&option.name)
+									.map_or(0, |q| q.chars().count());
+								typed.max(entity_hint(option.kind).chars().count()) + 2
+							}
 						} else if option.kind == 11 {
 							self.files
 								.iter()
@@ -929,14 +1277,12 @@ impl Menu {
 						} else {
 							value.chars().count()
 						};
+						let dismiss_extra = if option.required { 0.0 } else { 22.0 };
 						let value_width = (shown as f32 * 7.5 + 30.0).clamp(60.0, 220.0);
 						let label_span = label_width + 20.0;
-						let chip_width = (label_span + value_width).min(width);
-						let id =
-							egui::Id::unique(("slash-argument", channel, active.id, &option.name));
+						let chip_width = (label_span + value_width + dismiss_extra).min(width);
+						let id = option_chip_id(channel, active.id, &option.name);
 						let had_focus = ui.memory(|memory| memory.has_focus(id));
-						// Discord rings the offending chip in red: a value outside its limits,
-						// or a required value still missing after a submission attempt.
 						let invalid = option.problem(value).is_some()
 							|| (value.is_empty() && option.required && submit_failed);
 						ui.allocate_ui_with_layout(
@@ -948,7 +1294,6 @@ impl Menu {
 									egui::vec2(chip_width, CHIP),
 								);
 								let painter = ui.painter();
-								// The value sinks below the composer surface; the label sits above it.
 								let value_fill = if ui.visuals().dark_mode {
 									colors.base
 								} else {
@@ -978,9 +1323,8 @@ impl Menu {
 										egui::StrokeKind::Inside,
 									);
 								}
-								ui.set_max_width(chip_width - 8.0);
+								ui.set_max_width(chip_width - 4.0);
 								ui.spacing_mut().item_spacing.x = 0.0;
-								// Choice and mention controls sit flat on the value segment.
 								let widgets = &mut ui.visuals_mut().widgets;
 								widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
 								widgets.inactive.bg_stroke = egui::Stroke::NONE;
@@ -1002,114 +1346,281 @@ impl Menu {
 									.truncate(),
 								)
 								.on_hover_text(&option.description);
-								ui.add_space(18.0);
+								ui.add_space(14.0);
+								let control_width =
+									(ui.available_width() - dismiss_extra - 4.0).max(24.0);
 								if had_focus
-									&& option.choices.is_empty()
+									&& !dropdown_selected_now && option.choices.is_empty()
 									&& !matches!(option.kind, 5 | 11)
 									&& inline_submit(ui, send_chord)
 								{
 									self.run = true;
 								}
-								let response = if option.kind == 11 {
-									ui.horizontal(|ui| {
-										let selected = self
-											.files
-											.iter()
-											.find(|(name, _, _)| name == &option.name);
-										let button_width = (ui.available_width()
-											- if selected.is_some() { 24.0 } else { 0.0 })
-										.max(24.0);
-										let response = ui
-											.add_enabled_ui(!self.files_busy, |ui| {
-												ui.add_sized(
-													egui::vec2(button_width, CHIP),
-													egui::Button::new(selected.map_or_else(
-														|| {
-															crate::i18n::translate(
-																"slash-commands-choose-file",
+								let response = ui
+									.allocate_ui_with_layout(
+										egui::vec2(control_width, CHIP),
+										egui::Layout::left_to_right(egui::Align::Center),
+										|ui| {
+											if option.kind == 11 {
+												let selected = self
+													.files
+													.iter()
+													.find(|(name, _, _)| name == &option.name);
+												let button_width = (ui.available_width()
+													- if selected.is_some() { 24.0 } else { 0.0 })
+												.max(24.0);
+												let response = ui
+													.add_enabled_ui(!self.files_busy, |ui| {
+														ui.add_sized(
+															egui::vec2(button_width, CHIP),
+															egui::Button::new(
+																selected.map_or_else(
+																	|| {
+																		crate::i18n::translate(
+																			"slash-commands-choose-file",
+																		)
+																	},
+																	|(_, _, name)| name.clone(),
+																),
 															)
-														},
-														|(_, _, name)| name.clone(),
-													))
-													.truncate(),
-												)
-											})
-											.inner;
-										response.widget_info(|| {
-											egui::WidgetInfo::labeled(
-												egui::Role::Button,
-												!self.files_busy,
-												format!(
-													"{}: {}",
-													crate::i18n::translate(
-														"slash-commands-choose-file"
-													),
-													option.name
-												),
-											)
-										});
-										if response.clicked() {
-											self.file_request = Some(option.name.clone());
-										}
-										if selected.is_some() {
-											let remove = ui
-												.add_enabled(
-													!self.files_busy,
-													egui::Button::new("×"),
-												)
-												.on_hover_text(crate::i18n::translate(
-													"slash-commands-remove-file",
-												));
-											remove.widget_info(|| {
-												egui::WidgetInfo::labeled(
-													egui::Role::Button,
-													!self.files_busy,
-													format!(
-														"{}: {}",
-														crate::i18n::translate(
-															"slash-commands-remove-file"
+															.truncate(),
+														)
+													})
+													.inner;
+												response.widget_info(|| {
+													egui::WidgetInfo::labeled(
+														egui::Role::Button,
+														!self.files_busy,
+														format!(
+															"{}: {}",
+															crate::i18n::translate(
+																"slash-commands-choose-file"
+															),
+															option.name
 														),
-														option.name
-													),
+													)
+												});
+												if response.clicked() {
+													self.file_request = Some(option.name.clone());
+												}
+												if selected.is_some() {
+													let remove = ui
+														.add_enabled(
+															!self.files_busy,
+															egui::Button::new("×"),
+														)
+														.on_hover_text(crate::i18n::translate(
+															"slash-commands-remove-file",
+														));
+													remove.widget_info(|| {
+														egui::WidgetInfo::labeled(
+															egui::Role::Button,
+															!self.files_busy,
+															format!(
+																"{}: {}",
+																crate::i18n::translate(
+																	"slash-commands-remove-file"
+																),
+																option.name
+															),
+														)
+													});
+													if remove.clicked() {
+														self.file_remove =
+															Some(option.name.clone());
+													}
+												}
+												response
+											} else if matches!(option.kind, 6..=9) {
+												entity_argument(
+													ui,
+													option,
+													value,
+													&mut self.entity_queries,
+													resolved_pill.as_ref(),
+													state.demo,
+													avatars,
+													id,
+													&mut self.option_dropdown_dismissed,
+													&mut self.option_dropdown_index,
 												)
-											});
-											if remove.clicked() {
-												self.file_remove = Some(option.name.clone());
+											} else {
+												argument(
+													ui,
+													option,
+													value,
+													state,
+													(
+														channel,
+														active.id,
+														&active.path,
+														completion_current,
+													),
+													id,
+												)
 											}
-										}
-										response
-									})
-									.inner
-								} else {
-									argument(
-										ui,
-										option,
-										value,
-										state,
-										(channel, active.id, &active.path, completion_current),
-										id,
+										},
 									)
-								};
-								if focus_first && index == 0 {
-									response.request_focus();
+									.inner;
+
+								if !option.required {
+									let dismiss = ui
+										.add_sized(
+											egui::vec2(20.0, 22.0),
+											egui::Button::new(
+												egui::RichText::new("×")
+													.size(13.0)
+													.color(colors.muted),
+											)
+											.frame(false),
+										)
+										.on_hover_text(crate::i18n::translate(
+											"slash-commands-remove-optional-option",
+										));
+									dismiss.widget_info(|| {
+										egui::WidgetInfo::labeled(
+											egui::Role::Button,
+											true,
+											format!(
+												"{}: {}",
+												crate::i18n::translate(
+													"slash-commands-remove-optional-option"
+												),
+												option.name
+											),
+										)
+									});
+									if dismiss.clicked() {
+										clicked_dismiss = Some((option.name.clone(), vis_pos));
+									}
 								}
-								if response.gained_focus() || (focus_first && index == 0) {
+
+								let wants_focus = (focus_first && vis_pos == 0)
+									|| focus_option_name.as_deref() == Some(option.name.as_str());
+								if wants_focus {
+									response.request_focus();
+									focus_option_name = None;
+								}
+								if response.gained_focus() || wants_focus {
 									response.scroll_to_me(None);
+									self.option_dropdown_dismissed = false;
+									self.option_dropdown_index = 0;
 								}
 								if response.changed() {
 									completion_current = false;
 									self.last_completion = None;
 									self.completion_wait = None;
+									self.option_dropdown_dismissed = false;
+									self.option_dropdown_index = 0;
 								}
 								if response.has_focus() || response.hovered() {
+									if self.focused_option != index && response.has_focus() {
+										self.option_dropdown_dismissed = false;
+										self.option_dropdown_index = 0;
+									}
 									self.focused_option = index;
 								}
+								if response.has_focus()
+									&& matches!(option.kind, 6 | 9)
+									&& value.is_empty()
+								{
+									let q = self
+										.entity_queries
+										.get(&option.name)
+										.map(|s| s.trim().trim_start_matches('@'))
+										.unwrap_or_default();
+									self.active_member_query = q.to_owned();
+								}
+							},
+						);
+					}
+					if !hidden_indices.is_empty() {
+						let add_label = format!("+{}", hidden_indices.len());
+						let menu_id =
+							egui::Id::unique(("slash-optional-picker", channel, active.id));
+						ui.allocate_ui_with_layout(
+							egui::vec2(46.0, CHIP),
+							egui::Layout::left_to_right(egui::Align::Center),
+							|ui| {
+								let btn = ui.menu_button(
+									egui::RichText::new(&add_label)
+										.size(13.0)
+										.color(colors.text_strong),
+									|ui| {
+										ui.set_min_width(220.0);
+										ui.label(
+											design::semibold(
+												ui,
+												crate::i18n::translate(
+													"slash-commands-optional-options",
+												),
+												12.0,
+											)
+											.color(colors.muted),
+										);
+										ui.separator();
+										egui::ScrollArea::vertical()
+											.id_salt(menu_id)
+											.max_height(220.0)
+											.show(ui, |ui| {
+												for &idx in &hidden_indices {
+													let opt = &all_options[idx];
+													let row = ui
+														.add(
+															egui::Button::new(format!(
+																"{}  —  {}",
+																opt.name, opt.description
+															))
+															.truncate(),
+														)
+														.on_hover_text(&opt.description);
+													if row.clicked() {
+														clicked_add_optional =
+															Some(opt.name.clone());
+														ui.close();
+													}
+												}
+											});
+									},
+								);
+								btn.response.on_hover_text(crate::i18n::translate(
+									"slash-commands-add-optional-option",
+								));
 							},
 						);
 					}
 				})
 			});
 		self.argument_rect = Some(response.inner_rect);
+
+		if let Some((name, vis_pos)) = clicked_dismiss {
+			self.remove_optional_option(&name);
+			if vis_pos > 0
+				&& let Some(&prev_idx) = visible_indices.get(vis_pos - 1)
+			{
+				self.pending_focus_option = Some(all_options[prev_idx].name.clone());
+				self.focused_option = prev_idx;
+			} else {
+				self.pending_focus_command = true;
+			}
+		}
+		if let Some(name) = clicked_add_optional
+			&& let Some(active) = self.active.as_mut()
+		{
+			if !active.active_optional.contains(&name) {
+				active.active_optional.push(name.clone());
+			}
+			if !active.values.iter().any(|(n, _)| n == &name) {
+				active.values.push((name.clone(), String::new()));
+			}
+			if let Some(idx) = all_options.iter().position(|o| o.name == name) {
+				self.focused_option = idx;
+			}
+			self.pending_focus_option = Some(name);
+			self.option_dropdown_dismissed = false;
+			self.option_dropdown_index = 0;
+		}
+
 		let completion = self
 			.active
 			.as_ref()
@@ -1157,8 +1668,454 @@ impl Menu {
 			self.error = None;
 			self.dismissed = false;
 			self.focus_argument = false;
+			self.entity_queries.clear();
+			self.active_member_query.clear();
+			self.option_dropdown_open = false;
+			self.option_dropdown_dismissed = false;
 		}
 		true
+	}
+	fn remove_optional_option(&mut self, name: &str) {
+		if let Some(active) = self.active.as_mut() {
+			active.active_optional.retain(|entry| entry != name);
+			for (opt_name, value) in &mut active.values {
+				if opt_name == name {
+					value.clear();
+				}
+			}
+		}
+		self.entity_queries.remove(name);
+		if self.files.iter().any(|(field, _, _)| field == name) {
+			self.file_remove = Some(name.to_owned());
+		}
+	}
+	fn apply_dropdown_pick(
+		&mut self,
+		option_name: &str,
+		chosen: String,
+		is_autocomplete: bool,
+		visible_indices: &[usize],
+		all_options: &[CommandOption],
+		current_vis_pos: usize,
+	) {
+		if let Some(active) = self.active.as_mut() {
+			if let Some((_, val)) = active.values.iter_mut().find(|(n, _)| n == option_name) {
+				*val = chosen;
+			} else {
+				active.values.push((option_name.to_owned(), chosen));
+			}
+		}
+		self.entity_queries.remove(option_name);
+		self.option_dropdown_index = 0;
+		self.option_dropdown_dismissed = is_autocomplete;
+		if is_autocomplete {
+			self.last_completion = None;
+			self.completion_wait = None;
+		}
+		// Advance focus to the next unfilled visible option if one exists.
+		if let Some(active) = self.active.as_ref() {
+			for step in 1..visible_indices.len() {
+				let next_pos = (current_vis_pos + step) % visible_indices.len();
+				let next_opt = &all_options[visible_indices[next_pos]];
+				let empty = active
+					.values
+					.iter()
+					.find(|(n, _)| n == &next_opt.name)
+					.is_none_or(|(_, v)| v.is_empty());
+				if empty {
+					self.pending_focus_option = Some(next_opt.name.clone());
+					self.focused_option = visible_indices[next_pos];
+					self.option_dropdown_dismissed = false;
+					break;
+				}
+			}
+		}
+	}
+	fn active_option_dropdown(
+		&self,
+		ctx: &egui::Context,
+		state: &State,
+		channel: Id,
+	) -> Option<OptionDropdown> {
+		if self.option_dropdown_dismissed {
+			return None;
+		}
+		let active = self.active.as_ref()?;
+		let command = state.application_commands.commands.iter().find(|command| {
+			command.id == active.id && state.can_use_application_command(channel, command)
+		})?;
+		let options = command.options_at(&active.path).ok()?;
+		let option = options.get(self.focused_option)?;
+		if !is_option_visible(active, option, &self.files) {
+			return None;
+		}
+		let current_value = active
+			.values
+			.iter()
+			.find(|(name, _)| *name == option.name)
+			.map(|(_, value)| value.as_str())
+			.unwrap_or("");
+		if option.autocomplete {
+			let completion_current =
+				state.autocomplete_matches_form(channel, active.id, &active.path, &active.values);
+			let view = completion_current
+				.then(|| {
+					state.autocomplete_view(
+						channel,
+						active.id,
+						&active.path,
+						&option.name,
+						current_value,
+					)
+				})
+				.flatten();
+			let waiting = self
+				.completion_wait
+				.as_ref()
+				.is_some_and(|(_, input)| input.focused == option.name);
+			if let Some(view) = view {
+				if view.loading || view.error.is_some() || !view.choices.is_empty() {
+					return Some(OptionDropdown::Autocomplete {
+						option_name: option.name.clone(),
+						loading: view.loading,
+						error: view.error,
+						choices: view
+							.choices
+							.iter()
+							.take(25)
+							.map(|c| (c.name.clone(), value_text(&c.value)))
+							.collect(),
+					});
+				}
+			} else if waiting {
+				return Some(OptionDropdown::Autocomplete {
+					option_name: option.name.clone(),
+					loading: true,
+					error: None,
+					choices: Vec::new(),
+				});
+			}
+			return None;
+		}
+		if matches!(option.kind, 6..=9) && current_value.parse::<Id>().is_err() {
+			let chip_id = option_chip_id(channel, active.id, &option.name);
+			let focused = ctx.memory(|m| m.has_focus(chip_id))
+				|| self.focus_argument
+				|| self.pending_focus_option.as_deref() == Some(option.name.as_str())
+				|| self.pointer_interacting(ctx, channel);
+			if !focused {
+				return None;
+			}
+			let query = self
+				.entity_queries
+				.get(&option.name)
+				.map(String::as_str)
+				.unwrap_or("");
+			let items = entity_candidates(state, channel, option, query);
+			return Some(OptionDropdown::Entity {
+				option_name: option.name.clone(),
+				kind: option.kind,
+				items,
+			});
+		}
+		None
+	}
+	fn show_option_dropdown(
+		&mut self,
+		ui: &mut egui::Ui,
+		rect: egui::Rect,
+		state: &State,
+		channel: Id,
+		avatars: &mut Avatars,
+		dropdown: &OptionDropdown,
+	) {
+		let colors = design::palette(ui);
+		let mut body = ui.new_child(
+			egui::UiBuilder::new()
+				.id_salt(("slash-option-dropdown", channel))
+				.max_rect(rect),
+		);
+		body.set_clip_rect(rect);
+		body.spacing_mut().item_spacing.y = 2.0;
+		let follow = std::mem::take(&mut self.option_dropdown_follow);
+		let mut picked: Option<(String, String, bool)> = None;
+		let mut retry = false;
+
+		match dropdown {
+			OptionDropdown::Autocomplete {
+				option_name,
+				loading,
+				error,
+				choices,
+			} => {
+				let selected = self
+					.option_dropdown_index
+					.min(choices.len().saturating_sub(1));
+				egui::ScrollArea::vertical()
+					.id_salt(("slash-autocomplete-list", option_name))
+					.max_height(rect.height())
+					.auto_shrink([false, false])
+					.show(&mut body, |ui| {
+						if *loading {
+							ui.horizontal(|ui| {
+								ui.add_space(8.0);
+								ui.add(crate::design::Busy::new());
+								ui.label(
+									egui::RichText::new(crate::i18n::translate(
+										"action-app-loading",
+									))
+									.size(13.0)
+									.color(colors.muted),
+								);
+							});
+						}
+						if let Some(err) = error {
+							ui.horizontal(|ui| {
+								ui.add_space(8.0);
+								ui.label(
+									egui::RichText::new(crate::slash_builtin::status_text(err))
+										.size(13.0)
+										.color(colors.danger),
+								);
+								if ui
+									.button(crate::i18n::translate(
+										"application-menu-retry-suggestions",
+									))
+									.clicked()
+								{
+									retry = true;
+								}
+							});
+						}
+						for (index, (label, val)) in choices.iter().enumerate() {
+							let is_sel = index == selected;
+							let (row_rect, resp) = ui.allocate_exact_size(
+								egui::vec2(ui.available_width(), DROPDOWN_ROW),
+								egui::Sense::click(),
+							);
+							if is_sel || resp.hovered() {
+								ui.painter().rect_filled(
+									row_rect,
+									6,
+									if is_sel {
+										colors.selected
+									} else {
+										colors.hover
+									},
+								);
+							}
+							let mut row_ui = ui.new_child(
+								egui::UiBuilder::new()
+									.max_rect(row_rect.shrink2(egui::vec2(10.0, 0.0)))
+									.layout(egui::Layout::left_to_right(egui::Align::Center)),
+							);
+							row_ui.add(
+								egui::Label::new(
+									egui::RichText::new(label)
+										.size(14.0)
+										.color(colors.text_strong),
+								)
+								.truncate()
+								.selectable(false),
+							);
+							if follow && is_sel {
+								resp.scroll_to_me(None);
+							}
+							if resp.clicked() {
+								picked = Some((option_name.clone(), val.clone(), true));
+							}
+						}
+					});
+			}
+			OptionDropdown::Entity {
+				option_name,
+				kind,
+				items,
+			} => {
+				let selected = self
+					.option_dropdown_index
+					.min(items.len().saturating_sub(1));
+				egui::ScrollArea::vertical()
+					.id_salt(("slash-entity-list", option_name))
+					.max_height(rect.height())
+					.auto_shrink([false, false])
+					.show(&mut body, |ui| {
+						for (index, candidate) in items.iter().enumerate() {
+							let is_sel = index == selected;
+							let (row_rect, resp) = ui.allocate_exact_size(
+								egui::vec2(ui.available_width(), DROPDOWN_ROW),
+								egui::Sense::click(),
+							);
+							if is_sel || resp.hovered() {
+								ui.painter().rect_filled(
+									row_rect,
+									6,
+									if is_sel {
+										colors.selected
+									} else {
+										colors.hover
+									},
+								);
+							}
+							let mut row_ui = ui.new_child(
+								egui::UiBuilder::new()
+									.max_rect(row_rect.shrink2(egui::vec2(10.0, 0.0)))
+									.layout(egui::Layout::left_to_right(egui::Align::Center)),
+							);
+							row_ui.spacing_mut().item_spacing.x = 8.0;
+							match candidate {
+								EntityCandidate::User {
+									user,
+									display,
+									color,
+								} => {
+									avatars.show(&mut row_ui, user, 22.0, state.demo);
+									let text_color =
+										color.map(rgb_color).unwrap_or(colors.text_strong);
+									row_ui.add(
+										egui::Label::new(
+											design::semibold(ui, display, 14.0).color(text_color),
+										)
+										.truncate()
+										.selectable(false),
+									);
+									if let Some(username) = user
+										.username
+										.as_deref()
+										.filter(|u| !u.eq_ignore_ascii_case(display))
+									{
+										row_ui.label(
+											egui::RichText::new(format!("@{username}"))
+												.size(12.0)
+												.color(colors.muted),
+										);
+									}
+								}
+								EntityCandidate::Role { name, color, .. } => {
+									let dot_color = if *color != 0 {
+										rgb_color(*color)
+									} else {
+										colors.muted
+									};
+									let (dot_rect, _) = row_ui.allocate_exact_size(
+										egui::Vec2::splat(12.0),
+										egui::Sense::hover(),
+									);
+									row_ui.painter().circle_filled(
+										dot_rect.center(),
+										5.0,
+										dot_color,
+									);
+									row_ui.add(
+										egui::Label::new(
+											design::semibold(ui, format!("@{name}"), 14.0).color(
+												if *color != 0 {
+													dot_color
+												} else {
+													colors.text_strong
+												},
+											),
+										)
+										.truncate()
+										.selectable(false),
+									);
+								}
+								EntityCandidate::Channel {
+									name,
+									kind: ch_kind,
+									parent,
+									..
+								} => {
+									icons::inline(
+										&mut row_ui,
+										icons::channel(*ch_kind),
+										16.0,
+										colors.muted,
+									);
+									row_ui.add(
+										egui::Label::new(
+											design::medium(ui, name, 14.0)
+												.color(colors.text_strong),
+										)
+										.truncate()
+										.selectable(false),
+									);
+									if let Some(cat) = parent {
+										row_ui.with_layout(
+											egui::Layout::right_to_left(egui::Align::Center),
+											|ui| {
+												ui.add(
+													egui::Label::new(
+														egui::RichText::new(cat)
+															.size(12.0)
+															.color(colors.muted),
+													)
+													.truncate()
+													.selectable(false),
+												);
+											},
+										);
+									}
+								}
+							}
+							if follow && is_sel {
+								resp.scroll_to_me(None);
+							}
+							if resp.clicked() {
+								picked =
+									Some((option_name.clone(), candidate.id().to_string(), false));
+							}
+						}
+						if items.is_empty() {
+							ui.horizontal(|ui| {
+								ui.add_space(10.0);
+								ui.label(
+									egui::RichText::new(crate::i18n::translate(match *kind {
+										7 => "search-overlays-no-matching-channels",
+										8 => "slash-commands-no-matching-roles",
+										_ => "slash-commands-no-matching-entities",
+									}))
+									.size(13.0)
+									.color(colors.muted),
+								);
+							});
+						}
+					});
+			}
+		}
+
+		if retry {
+			self.last_completion = None;
+			self.completion_wait = None;
+		}
+		if let Some((option_name, chosen, is_autocomplete)) = picked
+			&& let Some(active) = self.active.as_ref()
+			&& let Some(command) = state
+				.application_commands
+				.commands
+				.iter()
+				.find(|c| c.id == active.id)
+			&& let Ok(all_options) = command.options_at(&active.path)
+		{
+			let visible_indices: Vec<usize> = all_options
+				.iter()
+				.enumerate()
+				.filter(|(_, o)| is_option_visible(active, o, &self.files))
+				.map(|(i, _)| i)
+				.collect();
+			let current_vis_pos = visible_indices
+				.iter()
+				.position(|&i| all_options[i].name == option_name)
+				.unwrap_or(0);
+			self.apply_dropdown_pick(
+				&option_name,
+				chosen,
+				is_autocomplete,
+				&visible_indices,
+				all_options,
+				current_vis_pos,
+			);
+		}
 	}
 	fn help(&mut self, ui: &mut egui::Ui, state: &State, channel: Id) {
 		let Some(active) = self.active.as_ref() else {
@@ -1423,6 +2380,7 @@ fn command_row(
 			))
 			.layout(egui::Layout::right_to_left(egui::Align::Center)),
 	);
+	source.spacing_mut().item_spacing.x = 6.0;
 	source.add(
 		egui::Label::new(
 			egui::RichText::new(&item.application)
@@ -1431,6 +2389,23 @@ fn command_row(
 		)
 		.truncate(),
 	);
+	if item.nsfw {
+		egui::Frame::new()
+			.fill(colors.danger.gamma_multiply(0.18))
+			.stroke(egui::Stroke::new(1.0, colors.danger.gamma_multiply(0.5)))
+			.corner_radius(4)
+			.inner_margin(egui::Margin::symmetric(5, 1))
+			.show(&mut source, |ui| {
+				ui.label(
+					design::semibold(
+						ui,
+						crate::i18n::translate("slash-commands-nsfw-badge"),
+						10.0,
+					)
+					.color(colors.danger),
+				);
+			});
+	}
 	response.widget_info(|| {
 		egui::WidgetInfo::labeled(
 			egui::Role::Button,
@@ -1458,6 +2433,405 @@ fn value_text(value: &Value) -> String {
 		Value::Number(value) => value.to_string(),
 		Value::Boolean(value) => value.to_string(),
 	}
+}
+
+fn option_chip_id(channel: Id, command: Id, option_name: &str) -> egui::Id {
+	egui::Id::unique(("slash-argument", channel, command, option_name))
+}
+
+fn is_option_visible(
+	active: &Active,
+	option: &CommandOption,
+	files: &[(String, usize, String)],
+) -> bool {
+	option.required
+		|| active.active_optional.iter().any(|n| n == &option.name)
+		|| active
+			.values
+			.iter()
+			.any(|(n, v)| n == &option.name && !v.is_empty())
+		|| files.iter().any(|(n, _, _)| n == &option.name)
+}
+
+fn rgb_color(color: u32) -> egui::Color32 {
+	egui::Color32::from_rgb((color >> 16) as u8, (color >> 8) as u8, color as u8)
+}
+
+fn entity_hint(kind: u8) -> String {
+	crate::i18n::translate(match kind {
+		6 => "slash-commands-search-user",
+		7 => "slash-commands-search-channel",
+		8 => "slash-commands-search-role",
+		_ => "slash-commands-search-mentionable",
+	})
+}
+
+#[derive(Clone)]
+enum EntityCandidate {
+	User {
+		user: model::User,
+		display: String,
+		color: Option<u32>,
+	},
+	Role {
+		id: Id,
+		name: String,
+		color: u32,
+	},
+	Channel {
+		id: Id,
+		name: String,
+		kind: u8,
+		parent: Option<String>,
+	},
+}
+
+impl EntityCandidate {
+	fn id(&self) -> Id {
+		match self {
+			Self::User { user, .. } => user.id,
+			Self::Role { id, .. } | Self::Channel { id, .. } => *id,
+		}
+	}
+}
+
+enum OptionDropdown {
+	Autocomplete {
+		option_name: String,
+		loading: bool,
+		error: Option<&'static str>,
+		choices: Vec<(String, String)>,
+	},
+	Entity {
+		option_name: String,
+		kind: u8,
+		items: Vec<EntityCandidate>,
+	},
+}
+
+impl OptionDropdown {
+	fn item_count(&self) -> usize {
+		match self {
+			Self::Autocomplete { choices, .. } => choices.len(),
+			Self::Entity { items, .. } => items.len(),
+		}
+	}
+	fn value_at(&self, index: usize) -> Option<String> {
+		match self {
+			Self::Autocomplete { choices, .. } => choices.get(index).map(|(_, v)| v.clone()),
+			Self::Entity { items, .. } => items.get(index).map(|c| c.id().to_string()),
+		}
+	}
+	fn desired_height(&self) -> f32 {
+		match self {
+			Self::Autocomplete {
+				loading,
+				error,
+				choices,
+				..
+			} => {
+				let extra = if *loading || error.is_some() {
+					28.0
+				} else {
+					0.0
+				};
+				let rows = choices.len().min(6) as f32 * (DROPDOWN_ROW + 2.0);
+				(rows + extra + 14.0).clamp(42.0, 260.0)
+			}
+			Self::Entity { items, .. } => {
+				let rows = items.len().clamp(1, 6) as f32 * (DROPDOWN_ROW + 2.0);
+				(rows + 14.0).clamp(44.0, 260.0)
+			}
+		}
+	}
+}
+
+enum ResolvedKind {
+	User(Option<model::User>),
+	Role,
+	Channel(u8),
+}
+
+struct ResolvedEntity {
+	kind: ResolvedKind,
+	display: String,
+	color: Option<u32>,
+}
+
+fn user_role_color(state: &State, channel: Id, user_id: Id) -> Option<u32> {
+	let guild = state.channel(channel)?.guild?;
+	if let Some(member) = state
+		.observed_display_members(channel)
+		.find(|member| member.user.id == user_id)
+	{
+		let ids = state.display_member_role_ids(channel, member);
+		return state
+			.roles_for_display(guild, ids)
+			.1
+			.map(|role| role.color)
+			.filter(|c| *c != 0);
+	}
+	if let Some(member) = state.member_search[0]
+		.rows
+		.iter()
+		.find(|m| m.user.id == user_id)
+	{
+		let ids = state.display_member_role_ids(channel, member);
+		return state
+			.roles_for_display(guild, ids)
+			.1
+			.map(|role| role.color)
+			.filter(|c| *c != 0);
+	}
+	if let Some(identity) = state.member_identity(channel, user_id)
+		&& let model::Patch::Value(roles) = &identity.roles
+	{
+		return state
+			.roles_for_display(guild, roles)
+			.1
+			.map(|role| role.color)
+			.filter(|c| *c != 0);
+	}
+	None
+}
+
+fn entity_candidates(
+	state: &State,
+	channel: Id,
+	option: &CommandOption,
+	raw_query: &str,
+) -> Vec<EntityCandidate> {
+	let trimmed = raw_query.trim().trim_start_matches(['@', '#']);
+	let needle = trimmed.to_lowercase();
+	let mut out = Vec::new();
+	if matches!(option.kind, 6 | 9) {
+		for user in mentions::matching_users(
+			state,
+			channel,
+			(!needle.is_empty()).then_some(needle.as_str()),
+		)
+		.into_iter()
+		.take(32)
+		{
+			let display = mentions::mention_label(
+				user.id,
+				std::slice::from_ref(&user),
+				Some(&mentions::MentionSource { state, channel }),
+			)
+			.trim_start_matches('@')
+			.to_owned();
+			let color = user_role_color(state, channel, user.id);
+			out.push(EntityCandidate::User {
+				user,
+				display,
+				color,
+			});
+		}
+	}
+	if matches!(option.kind, 8 | 9) {
+		for role in mentions::known_roles(state, channel)
+			.iter()
+			.filter(|role| {
+				needle.is_empty()
+					|| role.name.to_lowercase().contains(&needle)
+					|| role.id.to_string() == needle
+			})
+			.take(32)
+		{
+			out.push(EntityCandidate::Role {
+				id: role.id,
+				name: role.name.clone(),
+				color: role.color,
+			});
+		}
+	}
+	if option.kind == 7 {
+		let guild = state.channel(channel).and_then(|channel| channel.guild);
+		for target in state
+			.channels
+			.iter()
+			.filter(|target| {
+				target.guild == guild
+					&& state.can_view(target.id)
+					&& (option.channel_types.is_empty()
+						|| option.channel_types.contains(&target.kind))
+					&& (needle.is_empty()
+						|| target.name.to_lowercase().contains(&needle)
+						|| target.id.to_string() == needle)
+			})
+			.take(32)
+		{
+			let parent = target
+				.parent_id
+				.and_then(|id| state.channel(id))
+				.map(|parent| parent.name.clone());
+			out.push(EntityCandidate::Channel {
+				id: target.id,
+				name: target.name.clone(),
+				kind: target.kind,
+				parent,
+			});
+		}
+	}
+	out
+}
+
+fn resolved_entity(
+	state: &State,
+	channel: Id,
+	option: &CommandOption,
+	raw_value: &str,
+) -> Option<ResolvedEntity> {
+	let id = raw_value.parse::<Id>().ok()?;
+	if matches!(option.kind, 6 | 9)
+		&& let Some(user) =
+			mentions::find_user(id, &[], Some(&mentions::MentionSource { state, channel }))
+	{
+		let display = mentions::mention_label(
+			user.id,
+			std::slice::from_ref(user),
+			Some(&mentions::MentionSource { state, channel }),
+		);
+		return Some(ResolvedEntity {
+			kind: ResolvedKind::User(Some(user.clone())),
+			display,
+			color: user_role_color(state, channel, user.id),
+		});
+	}
+	if matches!(option.kind, 8 | 9)
+		&& let Some(role) = mentions::known_roles(state, channel)
+			.iter()
+			.find(|role| role.id == id)
+	{
+		return Some(ResolvedEntity {
+			kind: ResolvedKind::Role,
+			display: format!("@{}", role.name),
+			color: (role.color != 0).then_some(role.color),
+		});
+	}
+	if option.kind == 7 {
+		if let Some(target) = state.channel(id) {
+			return Some(ResolvedEntity {
+				kind: ResolvedKind::Channel(target.kind),
+				display: format!("#{}", target.name),
+				color: None,
+			});
+		}
+		return Some(ResolvedEntity {
+			kind: ResolvedKind::Channel(0),
+			display: format!("#{id}"),
+			color: None,
+		});
+	}
+	Some(ResolvedEntity {
+		kind: if option.kind == 8 {
+			ResolvedKind::Role
+		} else {
+			ResolvedKind::User(None)
+		},
+		display: format!("@{id}"),
+		color: None,
+	})
+}
+
+#[allow(clippy::too_many_arguments)]
+fn entity_argument(
+	ui: &mut egui::Ui,
+	option: &CommandOption,
+	value: &mut String,
+	queries: &mut std::collections::BTreeMap<String, String>,
+	resolved: Option<&ResolvedEntity>,
+	demo: bool,
+	avatars: &mut Avatars,
+	id: egui::Id,
+	dropdown_dismissed: &mut bool,
+	dropdown_index: &mut usize,
+) -> egui::Response {
+	let colors = design::palette(ui);
+	if let Some(pill) = resolved {
+		let tint = pill.color.map(rgb_color).unwrap_or(colors.accent);
+		let mut clear = false;
+		let pill_width = ui.available_width().max(28.0);
+		let (pill_rect, _) =
+			ui.allocate_exact_size(egui::vec2(pill_width, CHIP - 6.0), egui::Sense::hover());
+		let resp = ui.interact(pill_rect, id, egui::Sense::click());
+		ui.painter()
+			.rect_filled(pill_rect, 4, tint.gamma_multiply(0.18));
+		let mut inner = ui.new_child(
+			egui::UiBuilder::new()
+				.max_rect(pill_rect.shrink2(egui::vec2(4.0, 0.0)))
+				.layout(egui::Layout::left_to_right(egui::Align::Center)),
+		);
+		inner.spacing_mut().item_spacing.x = 4.0;
+		match &pill.kind {
+			ResolvedKind::User(Some(user)) => {
+				avatars.show(&mut inner, user, 16.0, demo);
+			}
+			ResolvedKind::Role => {
+				let (dot, _) =
+					inner.allocate_exact_size(egui::Vec2::splat(8.0), egui::Sense::hover());
+				inner.painter().circle_filled(dot.center(), 4.0, tint);
+			}
+			ResolvedKind::Channel(kind) => {
+				icons::inline(&mut inner, icons::channel(*kind), 13.0, tint);
+			}
+			ResolvedKind::User(None) => {}
+		}
+		let label_w = (inner.available_width() - 18.0).max(16.0);
+		inner.add_sized(
+			egui::vec2(label_w, CHIP - 6.0),
+			egui::Label::new(
+				design::semibold(ui, &pill.display, 13.0)
+					.color(pill.color.map(rgb_color).unwrap_or(colors.text_strong)),
+			)
+			.truncate()
+			.selectable(false),
+		);
+		let clear_btn = inner
+			.add_sized(
+				egui::vec2(16.0, 16.0),
+				egui::Button::new(egui::RichText::new("×").size(12.0).color(colors.muted))
+					.frame(false),
+			)
+			.on_hover_text(crate::i18n::translate("slash-commands-clear-entity"));
+		if clear_btn.clicked() {
+			clear = true;
+		}
+		if clear {
+			value.clear();
+			queries.remove(&option.name);
+			*dropdown_dismissed = false;
+			*dropdown_index = 0;
+			resp.request_focus();
+		}
+		resp.widget_info(|| {
+			egui::WidgetInfo::labeled(
+				egui::Role::Button,
+				true,
+				format!("{}: {}", option.name, pill.display),
+			)
+		});
+		return resp;
+	}
+	let query = queries.entry(option.name.clone()).or_default();
+	let resp = ui.add(
+		egui::TextEdit::singleline(query)
+			.align(egui::Align2::LEFT_CENTER)
+			.id(id)
+			.frame(egui::Frame::NONE)
+			.font(egui::FontId::proportional(14.0))
+			.text_color(colors.text_strong)
+			.hint_text(entity_hint(option.kind))
+			.char_limit(64)
+			.desired_width(ui.available_width().max(24.0)),
+	);
+	if resp.clicked() || resp.gained_focus() || resp.changed() {
+		*dropdown_dismissed = false;
+		if resp.changed() {
+			*dropdown_index = 0;
+		}
+	}
+	resp
 }
 
 fn argument(
@@ -1894,6 +3268,7 @@ mod tests {
 				integration_types: None,
 				application_name: "Bot".into(),
 				application_icon: None,
+				nsfw: false,
 				default_member_permissions: None,
 				permissions: Default::default(),
 				application_permissions: Default::default(),
@@ -1903,6 +3278,7 @@ mod tests {
 			path: vec![],
 			name: "sample".into(),
 			values: vec![("text".into(), "x".into())],
+			active_optional: vec![],
 		});
 		let ctx = egui::Context::default();
 		let labels = crate::composer::tests::frame(&ctx, |ui| menu.help(ui, &state, channel));
@@ -1932,6 +3308,7 @@ mod tests {
 					path: vec![],
 					name: "example".into(),
 					values: vec![("text".into(), "Keep this text".into())],
+					active_optional: vec![],
 				}),
 				..Default::default()
 			},
@@ -1987,6 +3364,7 @@ mod tests {
 			integration_types: None,
 			application_name: "Synthetic app".into(),
 			application_icon: None,
+			nsfw: false,
 			default_member_permissions: None,
 			permissions: Default::default(),
 			application_permissions: Default::default(),
@@ -2007,6 +3385,7 @@ mod tests {
 					path: vec![],
 					name: "files".into(),
 					values: vec![("text".into(), "Keep this text".into())],
+					active_optional: vec![],
 				}),
 				focus_argument: true,
 				..Default::default()
@@ -2075,6 +3454,7 @@ mod tests {
 						&state,
 						channel,
 						&model::Keybinds::default().send_message,
+						&mut view.avatars,
 					);
 				},
 			)
@@ -2228,6 +3608,7 @@ mod tests {
 				integration_types: None,
 				application_name: "Synthetic app".into(),
 				application_icon: None,
+				nsfw: false,
 				default_member_permissions: None,
 				permissions: Default::default(),
 				application_permissions: Default::default(),
@@ -2427,6 +3808,7 @@ mod tests {
 				id: Id(999),
 				path: Vec::new(),
 				values: vec![("text".into(), "keep me".into())],
+				active_optional: vec![],
 				name: "missing".into(),
 			});
 			assert!(view.send_application_command(&mut state, channel, &mut commands));
@@ -2441,6 +3823,7 @@ mod tests {
 					kind: 3,
 					name: format!("option_{index}"),
 					description: "Synthetic argument".into(),
+					required: true,
 					..Default::default()
 				})
 				.collect();
@@ -2450,6 +3833,7 @@ mod tests {
 				name: "ask".into(),
 				path: vec![],
 				values: vec![],
+				active_optional: vec![],
 			});
 			for _ in 0..3 {
 				frame(&mut view, &mut state, None);
@@ -2473,5 +3857,126 @@ mod tests {
 			view.slash_commands.suspend(&state, Id(9999));
 			assert!(view.slash_commands.active.is_none());
 		}
+	}
+
+	#[test]
+	fn optional_options_collapse_support_tab_backspace_and_nsfw_channel_gating() {
+		let mut state = test_support::demo_state();
+		let channel = state.selected.unwrap();
+		let mut permissions = test_support::permission_snapshot(&state);
+		for guild in &mut permissions.guilds {
+			for role in guild.roles.iter_mut().flatten() {
+				role.bits |= model::permissions::USE_APPLICATION_COMMANDS
+					| model::permissions::SEND_MESSAGES;
+			}
+		}
+		state.permissions.replace(permissions).unwrap();
+		let cmd = model::application_commands::Command {
+			id: Id(700),
+			version: Id(1),
+			application_id: Id(701),
+			guild_id: None,
+			kind: 1,
+			name: "moderate".into(),
+			description: "Moderate a member".into(),
+			options: vec![
+				CommandOption {
+					kind: 6,
+					name: "target".into(),
+					description: "User to moderate".into(),
+					required: true,
+					..Default::default()
+				},
+				CommandOption {
+					kind: 3,
+					name: "reason".into(),
+					description: "Optional reason".into(),
+					required: false,
+					..Default::default()
+				},
+				CommandOption {
+					kind: 7,
+					name: "log_channel".into(),
+					description: "Optional log channel".into(),
+					required: false,
+					..Default::default()
+				},
+			],
+			contexts: None,
+			integration_types: None,
+			application_name: "ModBot".into(),
+			application_icon: None,
+			nsfw: true,
+			default_member_permissions: None,
+			permissions: Default::default(),
+			application_permissions: Default::default(),
+		};
+		let Some(Command::ApplicationCommands { request, .. }) =
+			state.request_application_commands(channel, true)
+		else {
+			panic!("catalog request");
+		};
+		state.apply_application_commands(channel, request, Ok(vec![cmd]));
+
+		// Non-NSFW channel hides the NSFW slash command.
+		let mut menu = Menu::default();
+		menu.refresh(&state, channel, "/mod", true);
+		assert!(menu.items.iter().all(|item| item.id != Some(Id(700))));
+
+		// Marking channel NSFW unlocks the NSFW command with nsfw flag preserved.
+		state
+			.channels
+			.iter_mut()
+			.find(|c| c.id == channel)
+			.unwrap()
+			.nsfw = true;
+		state.application_commands.request += 1;
+		menu.refresh(&state, channel, "/mod", true);
+		let picked = menu
+			.items
+			.iter()
+			.find(|item| item.id == Some(Id(700)))
+			.cloned()
+			.expect("nsfw command available in nsfw channel");
+		assert!(picked.nsfw);
+
+		let mut draft = "/mod".to_owned();
+		menu.accept(picked, &mut draft, 256);
+		let active = menu.active.as_ref().unwrap();
+		let opts = state.application_commands.commands[0]
+			.options_at(&active.path)
+			.unwrap();
+		// Only required option is initially visible; 2 optional options collapse into +2.
+		assert!(is_option_visible(active, &opts[0], &menu.files));
+		assert!(!is_option_visible(active, &opts[1], &menu.files));
+		assert!(!is_option_visible(active, &opts[2], &menu.files));
+
+		// Expanding an optional option makes it visible, and dismissing clears it.
+		menu.active
+			.as_mut()
+			.unwrap()
+			.active_optional
+			.push("reason".into());
+		assert!(is_option_visible(
+			menu.active.as_ref().unwrap(),
+			&opts[1],
+			&menu.files
+		));
+		menu.remove_optional_option("reason");
+		assert!(!is_option_visible(
+			menu.active.as_ref().unwrap(),
+			&opts[1],
+			&menu.files
+		));
+
+		// Entity candidates resolve users and channels cleanly.
+		let user_items = entity_candidates(&state, channel, &opts[0], "");
+		assert!(!user_items.is_empty());
+		let chan_items = entity_candidates(&state, channel, &opts[2], "");
+		assert!(!chan_items.is_empty());
+		let first_chan_id = chan_items[0].id().to_string();
+		let pill = resolved_entity(&state, channel, &opts[2], &first_chan_id)
+			.expect("resolved channel pill");
+		assert!(pill.display.starts_with('#'));
 	}
 }

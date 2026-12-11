@@ -27,6 +27,8 @@ fn ready(state: &mut State) {
 				.map(|id| Channel {
 					topic: None,
 					rate_limit_per_user: 0,
+					nsfw: false,
+					last_pin_timestamp: None,
 					id: Id(id),
 					guild: None,
 					parent_id: None,

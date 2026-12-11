@@ -220,6 +220,8 @@ impl MessagingUi {
 			self.navigate_history(state, &mut commands, back);
 		}
 		if !self.settings.open
+			&& !self.shortcuts_modal_open
+			&& !self.soundboard_modal_open
 			&& !self.server_settings.is_open()
 			&& !self.ime_active
 			&& self.keybind_capture.is_none()
@@ -236,22 +238,34 @@ impl MessagingUi {
 			}) {
 			let text_focused = ui.ctx().egui_wants_keyboard_input();
 			let action = [
+				model::KeybindAction::NavigateBack,
+				model::KeybindAction::NavigateForward,
 				model::KeybindAction::NextChannel,
 				model::KeybindAction::PreviousChannel,
 				model::KeybindAction::NextServer,
 				model::KeybindAction::PreviousServer,
 				model::KeybindAction::NextUnreadConversation,
 				model::KeybindAction::PreviousUnreadConversation,
+				model::KeybindAction::NextUnreadMention,
+				model::KeybindAction::PreviousUnreadMention,
 				model::KeybindAction::JumpToUnread,
 				model::KeybindAction::MarkServerRead,
+				model::KeybindAction::ReturnToVoice,
 				model::KeybindAction::TogglePins,
 				model::KeybindAction::ToggleMembers,
 				model::KeybindAction::ToggleInbox,
 				model::KeybindAction::OpenSettings,
+				model::KeybindAction::ToggleCamera,
+				model::KeybindAction::ToggleScreenShare,
+				model::KeybindAction::DisconnectVoice,
+				model::KeybindAction::ToggleSoundboard,
 			]
 			.into_iter()
 			.find(|action| {
 				let chord = self.keybinds.chord(*action);
+				if chord.is_empty() {
+					return false;
+				}
 				// Plain or shift-only shortcuts (like Shift+Escape) skip active text input.
 				let needs_free_focus = chord.modifiers
 					& (model::keybinds::PRIMARY | model::keybinds::ALT | model::keybinds::CTRL)
@@ -260,6 +274,17 @@ impl MessagingUi {
 					&& ui.input_mut(|input| crate::keybinds::pressed_exact(input, chord))
 			});
 			match action {
+				Some(
+					action @ (model::KeybindAction::NavigateBack
+					| model::KeybindAction::NavigateForward),
+				) => {
+					self.navigate_history(
+						state,
+						&mut commands,
+						action == model::KeybindAction::NavigateBack,
+					);
+					ui.ctx().request_repaint();
+				}
 				Some(model::KeybindAction::JumpToUnread) => {
 					if let Some(command) = state.open_unread() {
 						commands.push(command);
@@ -277,6 +302,20 @@ impl MessagingUi {
 						if let Some(command) = state.select(channel) {
 							commands.push(command);
 						}
+					}
+				}
+				Some(
+					action @ (model::KeybindAction::NextUnreadMention
+					| model::KeybindAction::PreviousUnreadMention),
+				) => {
+					if let Some(channel) = state.next_unread_mention_channel(
+						action == model::KeybindAction::PreviousUnreadMention,
+					) {
+						self.guild = state.channel(channel).and_then(|channel| channel.guild);
+						if let Some(command) = state.select(channel) {
+							commands.push(command);
+						}
+						ui.ctx().request_repaint();
 					}
 				}
 				Some(
@@ -333,13 +372,25 @@ impl MessagingUi {
 						ui.ctx().request_repaint();
 					}
 				}
+				Some(model::KeybindAction::ReturnToVoice) => {
+					if let Some(channel) = state.voice.active.as_ref().map(|call| call.channel) {
+						self.guild = state.channel(channel).and_then(|c| c.guild);
+						self.search.open = false;
+						if let Some(command) = state.select(channel) {
+							commands.push(command);
+						}
+						ui.ctx().request_repaint();
+					}
+				}
 				Some(model::KeybindAction::TogglePins) => {
-					if state.selected.is_some()
+					if let Some(channel) = state.selected
 						&& (state.can_search() || (self.search.open && self.search.pins()))
 						&& self.search.toggle(true)
-						&& let Some(command) = state.request_pins()
 					{
-						commands.push(command);
+						self.mark_pins_viewed(channel, state);
+						if let Some(command) = state.request_pins() {
+							commands.push(command);
+						}
 					}
 					ui.ctx().request_repaint();
 				}
@@ -361,6 +412,40 @@ impl MessagingUi {
 				}
 				Some(model::KeybindAction::OpenSettings) => {
 					self.settings.open = true;
+					ui.ctx().request_repaint();
+				}
+				Some(model::KeybindAction::ToggleCamera) => {
+					if let Some(call) = &state.voice.active {
+						let next = !call.camera;
+						let allowed = !next
+							|| (!state.demo
+								&& self.voice_camera_available
+								&& state.can_camera(call.channel));
+						if allowed && let Some(command) = state.set_call_camera(next) {
+							self.voice_camera_status = "";
+							commands.push(command);
+						}
+					}
+					ui.ctx().request_repaint();
+				}
+				Some(model::KeybindAction::ToggleScreenShare) => {
+					if self.can_share_screen(state) {
+						self.screen.launch(state);
+					}
+					ui.ctx().request_repaint();
+				}
+				Some(model::KeybindAction::DisconnectVoice) => {
+					if !state.demo
+						&& let Some(command) = state.leave_call()
+					{
+						commands.push(command);
+					}
+					ui.ctx().request_repaint();
+				}
+				Some(model::KeybindAction::ToggleSoundboard) => {
+					if state.soundboard_channel().is_some() {
+						self.soundboard_modal_open = !self.soundboard_modal_open;
+					}
 					ui.ctx().request_repaint();
 				}
 				Some(_) | None => {}
@@ -417,14 +502,23 @@ impl MessagingUi {
 			);
 		}
 		self.keybinds_shortcut(&ctx);
+		if crate::keybinds::show_shortcuts_modal(
+			&ctx,
+			&self.keybinds,
+			&mut self.shortcuts_modal_open,
+		) {
+			self.open_keybinds_settings();
+		}
 		self.theme_preview_navigation(ui);
 		let settings_open = self.settings.open
+			|| self.shortcuts_modal_open
+			|| self.soundboard_modal_open
 			|| self.server_settings.is_open()
 			|| self.channel_menu.is_open()
 			|| self.community_ui.is_open()
 			|| self.inbox_open;
 		self.extensions.begin_theme_editor_frame();
-		if self.inbox_open {
+		if self.inbox_open || self.shortcuts_modal_open || self.soundboard_modal_open {
 			ui.disable();
 		}
 		if self.settings.open {
@@ -565,12 +659,24 @@ impl MessagingUi {
 						commands.push(command);
 					}
 				}
+				switcher::Target::Guild(guild) => {
+					if state.guild(guild).is_some() {
+						self.guild = Some(guild);
+						self.search.open = false;
+						if let Some(command) = state.select_guild(guild) {
+							commands.push(command);
+						}
+					}
+				}
 			}
 		}
 		if self.navigation_channel != state.selected {
 			self.compact_navigation_open = false;
 			self.focus_switched_composer = state.selected.is_some();
 			self.navigation_channel = state.selected;
+			if let Some(channel) = state.selected {
+				self.switcher.record_visit(state.generation, channel);
+			}
 			self.guild = state
 				.selected
 				.and_then(|id| state.channel(id))
@@ -1676,9 +1782,11 @@ impl MessagingUi {
 			&& self.search.open
 			&& self.search.pins()
 			&& state.selected == Some(channel)
-			&& let Some(command) = state.request_pins()
 		{
-			commands.push(command);
+			self.mark_pins_viewed(channel, state);
+			if let Some(command) = state.request_pins() {
+				commands.push(command);
+			}
 		}
 		self.voice_messages.show(&ctx, state);
 		self.external_upload
@@ -1971,6 +2079,7 @@ impl MessagingUi {
 		self.group_menu
 			.show(&ctx, state, &mut self.avatars, &mut commands);
 		self.group_create.show(&ctx, state, &mut commands);
+		self.bulk_leave_groups.show(&ctx, state, &mut commands);
 		if let Some(intent) = self.channel_menu.device_shortcut_requested.take() {
 			self.apply_device_shortcut(state, intent);
 		}
@@ -2023,6 +2132,11 @@ impl MessagingUi {
 						self.pending_mention = Some(user.id);
 						ctx.request_repaint();
 					}
+					None
+				}
+				user_menu::Action::RemoveFriend(user) => {
+					self.profile.hide();
+					self.friend_removal = Some((state.generation, user));
 					None
 				}
 				action => user_menu::prepare(action, state),
@@ -2533,6 +2647,49 @@ impl MessagingUi {
 		}
 		self.onboarding.show(&ctx, state, &mut commands);
 		member_guide::show(&ctx, state, &mut self.avatars, &mut commands);
+		self.show_soundboard_modal(&ctx, state, &mut commands);
+		if !settings_open
+			&& !self.shortcuts_modal_open
+			&& !self.soundboard_modal_open
+			&& !self.bulk_leave_groups.is_open()
+			&& !image_open
+			&& !self.switcher_frame
+			&& !self.switcher.is_open()
+			&& !self.search.open
+			&& !self.search.has_focus(&ctx)
+			&& self.editing.is_none()
+			&& self.deleting.is_none()
+			&& self.profile.open_user().is_none()
+			&& !self.slash_commands.visible()
+			&& !self.ime_active
+			&& self.keybind_capture.is_none()
+			&& !self.timeline.video.is_fullscreen()
+			&& !self.is_voice_fullscreen()
+			&& ctx.memory(|memory| memory.top_modal_layer().is_none())
+			&& !egui::Popup::is_any_open(&ctx)
+			&& ctx.input(|input| {
+				input.focused
+					&& !input
+						.events
+						.iter()
+						.any(|event| matches!(event, egui::Event::Ime(_)))
+			}) && let Some(channel) = state.selected
+		{
+			let chord = self.keybinds.chord(model::KeybindAction::MarkChannelRead);
+			if !chord.is_empty() {
+				let allow = chord.key == "Escape"
+					|| chord.modifiers
+						& (model::keybinds::PRIMARY | model::keybinds::ALT | model::keybinds::CTRL)
+						!= 0 || !ctx.egui_wants_keyboard_input();
+				if allow
+					&& ctx.input_mut(|input| crate::keybinds::pressed_exact(input, chord))
+					&& let Some(command) = state.prepare_mark_channel_read(channel)
+				{
+					commands.push(command);
+					ctx.request_repaint();
+				}
+			}
+		}
 		self.scroll.clear_if_unbound(&ctx);
 		self.scroll.paint(&ctx);
 		if let Some(gif) = self.timeline.download.gif_favorite_request.take() {

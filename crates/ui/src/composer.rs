@@ -1836,6 +1836,7 @@ impl MessagingUi {
 														self.keybinds.chord(
 															model::KeybindAction::SendMessage,
 														),
+														&mut self.avatars,
 													);
 												});
 												if self.slash_commands.active.is_none() {
@@ -1850,6 +1851,10 @@ impl MessagingUi {
 													channel,
 													&mut self.avatars,
 												);
+												self.mention_lookup.text =
+													self.slash_commands.member_query().to_owned();
+												self.mention_lookup
+													.sync(ctx, state, channel, 0, commands);
 											})
 											.response;
 									}

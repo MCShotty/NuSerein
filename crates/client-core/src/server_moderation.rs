@@ -864,6 +864,8 @@ mod tests {
 	fn member_review_is_scoped_and_never_installs_history_or_marks_it_read() {
 		let mut state = state(p::KICK_MEMBERS | p::VIEW_CHANNEL | p::READ_MESSAGE_HISTORY);
 		state.channels = vec![model::Channel {
+			nsfw: false,
+			last_pin_timestamp: None,
 			topic: None,
 			rate_limit_per_user: 0,
 			icon: None,

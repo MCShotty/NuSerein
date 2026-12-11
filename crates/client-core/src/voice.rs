@@ -1668,6 +1668,8 @@ mod tests {
 				stickers: None,
 			}],
 			channels: vec![Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
 				id: Id(20),
@@ -2009,6 +2011,8 @@ mod tests {
 				channels: [20, 21]
 					.into_iter()
 					.map(|id| Channel {
+						nsfw: false,
+						last_pin_timestamp: None,
 						topic: None,
 						rate_limit_per_user: 0,
 						id: Id(id),
@@ -2297,6 +2301,8 @@ mod tests {
 				channels: [20, 21]
 					.into_iter()
 					.map(|id| Channel {
+						nsfw: false,
+						last_pin_timestamp: None,
 						topic: None,
 						rate_limit_per_user: 0,
 						id: Id(id),
@@ -2453,6 +2459,8 @@ mod tests {
 				discriminator: 0,
 			}),
 			channels: vec![Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
 				last_message: None,
@@ -2751,6 +2759,8 @@ mod tests {
 					discriminator: 0,
 				}),
 				channels: vec![Channel {
+					nsfw: false,
+					last_pin_timestamp: None,
 					topic: None,
 					rate_limit_per_user: 0,
 					last_message: None,

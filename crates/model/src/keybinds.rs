@@ -33,6 +33,17 @@ impl KeyChord {
 		}
 	}
 
+	pub fn empty() -> Self {
+		Self {
+			key: String::new(),
+			modifiers: 0,
+		}
+	}
+
+	pub fn is_empty(&self) -> bool {
+		self.key.is_empty()
+	}
+
 	pub fn is_valid(&self) -> bool {
 		!self.key.is_empty()
 			&& self.key.len() <= MAX_KEY_NAME_BYTES
@@ -55,9 +66,14 @@ pub enum KeybindAction {
 	PreviousChannel,
 	NextServer,
 	PreviousServer,
+	NavigateBack,
+	NavigateForward,
 	NextUnreadConversation,
 	PreviousUnreadConversation,
+	NextUnreadMention,
+	PreviousUnreadMention,
 	JumpToUnread,
+	MarkChannelRead,
 	MarkServerRead,
 	TogglePins,
 	ToggleMembers,
@@ -78,11 +94,16 @@ pub enum KeybindAction {
 	PushToMute,
 	ToggleMute,
 	ToggleDeafen,
+	ReturnToVoice,
+	ToggleCamera,
+	ToggleScreenShare,
+	DisconnectVoice,
+	ToggleSoundboard,
 	CopyIssueDiagnostics,
 }
 
 impl KeybindAction {
-	pub const ALL: [Self; 31] = [
+	pub const ALL: [Self; 41] = [
 		Self::ShowShortcuts,
 		Self::SwitchConversation,
 		Self::SearchConversation,
@@ -90,9 +111,14 @@ impl KeybindAction {
 		Self::PreviousChannel,
 		Self::NextServer,
 		Self::PreviousServer,
+		Self::NavigateBack,
+		Self::NavigateForward,
 		Self::NextUnreadConversation,
 		Self::PreviousUnreadConversation,
+		Self::NextUnreadMention,
+		Self::PreviousUnreadMention,
 		Self::JumpToUnread,
+		Self::MarkChannelRead,
 		Self::MarkServerRead,
 		Self::TogglePins,
 		Self::ToggleMembers,
@@ -113,6 +139,11 @@ impl KeybindAction {
 		Self::PushToMute,
 		Self::ToggleMute,
 		Self::ToggleDeafen,
+		Self::ReturnToVoice,
+		Self::ToggleCamera,
+		Self::ToggleScreenShare,
+		Self::DisconnectVoice,
+		Self::ToggleSoundboard,
 		Self::CopyIssueDiagnostics,
 	];
 
@@ -125,9 +156,14 @@ impl KeybindAction {
 			Self::PreviousChannel => "Previous Channel",
 			Self::NextServer => "Next Server",
 			Self::PreviousServer => "Previous Server",
+			Self::NavigateBack => "Navigate Back",
+			Self::NavigateForward => "Navigate Forward",
 			Self::NextUnreadConversation => "Next Unread Conversation",
 			Self::PreviousUnreadConversation => "Previous Unread Conversation",
+			Self::NextUnreadMention => "Next Unread Mention",
+			Self::PreviousUnreadMention => "Previous Unread Mention",
 			Self::JumpToUnread => "Jump to First Unread",
+			Self::MarkChannelRead => "Mark Channel as Read",
 			Self::MarkServerRead => "Mark Server as Read",
 			Self::TogglePins => "Toggle Pinned Messages",
 			Self::ToggleMembers => "Toggle Member List",
@@ -148,13 +184,30 @@ impl KeybindAction {
 			Self::PushToMute => "Push to Mute",
 			Self::ToggleMute => "Toggle Mute",
 			Self::ToggleDeafen => "Toggle Deafen",
+			Self::ReturnToVoice => "Return to Active Voice Channel",
+			Self::ToggleCamera => "Toggle Camera",
+			Self::ToggleScreenShare => "Toggle Screen Share",
+			Self::DisconnectVoice => "Disconnect from Voice",
+			Self::ToggleSoundboard => "Toggle Soundboard",
 			Self::CopyIssueDiagnostics => "Copy Issue Diagnostics",
 		}
 	}
 
-	/// Actions that may stay unassigned, stored as an empty key.
+	/// Actions that may stay unassigned (cleared to an empty key).
+	/// Sending messages and closing overlays remain required to avoid UI lockout.
 	pub const fn is_optional(self) -> bool {
-		matches!(self, Self::PushToMute | Self::CopyIssueDiagnostics)
+		!matches!(self, Self::SendMessage | Self::CloseOverlay)
+	}
+
+	/// `CloseOverlay` and `MarkChannelRead` intentionally share `Escape`: `CloseOverlay` consumes
+	/// `Escape` whenever any modal, popover, inline edit, or search overlay is open, while
+	/// `MarkChannelRead` acts only as the fallback when nothing else consumes `Escape`.
+	pub const fn allows_shared_chord(self, other: Self) -> bool {
+		matches!(
+			(self, other),
+			(Self::CloseOverlay, Self::MarkChannelRead)
+				| (Self::MarkChannelRead, Self::CloseOverlay)
+		)
 	}
 
 	pub const fn is_global(self) -> bool {
@@ -176,9 +229,14 @@ pub struct Keybinds {
 	pub previous_channel: KeyChord,
 	pub next_server: KeyChord,
 	pub previous_server: KeyChord,
+	pub navigate_back: KeyChord,
+	pub navigate_forward: KeyChord,
 	pub next_unread_conversation: KeyChord,
 	pub previous_unread_conversation: KeyChord,
+	pub next_unread_mention: KeyChord,
+	pub previous_unread_mention: KeyChord,
 	pub jump_to_unread: KeyChord,
+	pub mark_channel_read: KeyChord,
 	pub mark_server_read: KeyChord,
 	pub toggle_pins: KeyChord,
 	pub toggle_members: KeyChord,
@@ -200,6 +258,12 @@ pub struct Keybinds {
 	pub push_to_mute: KeyChord,
 	pub toggle_mute: KeyChord,
 	pub toggle_deafen: KeyChord,
+	/// Unassigned by default; remappable in Settings -> Keybinds.
+	pub return_to_voice: KeyChord,
+	pub toggle_camera: KeyChord,
+	pub toggle_screen_share: KeyChord,
+	pub disconnect_voice: KeyChord,
+	pub toggle_soundboard: KeyChord,
 	/// Unassigned by default; the empty key is valid only for optional actions.
 	pub copy_issue_diagnostics: KeyChord,
 }
@@ -215,9 +279,14 @@ impl Default for Keybinds {
 			previous_channel: KeyChord::new("ArrowUp", ALT),
 			next_server: KeyChord::new("ArrowDown", PRIMARY | ALT),
 			previous_server: KeyChord::new("ArrowUp", PRIMARY | ALT),
+			navigate_back: KeyChord::new("ArrowLeft", ALT),
+			navigate_forward: KeyChord::new("ArrowRight", ALT),
 			next_unread_conversation: KeyChord::new("ArrowDown", ALT | SHIFT),
 			previous_unread_conversation: KeyChord::new("ArrowUp", ALT | SHIFT),
+			next_unread_mention: KeyChord::new("ArrowDown", PRIMARY | SHIFT | ALT),
+			previous_unread_mention: KeyChord::new("ArrowUp", PRIMARY | SHIFT | ALT),
 			jump_to_unread: KeyChord::new("U", PRIMARY | SHIFT),
+			mark_channel_read: KeyChord::new("Escape", 0),
 			mark_server_read: KeyChord::new("Escape", SHIFT),
 			toggle_pins: KeyChord::new("P", PRIMARY),
 			toggle_members: KeyChord::new("L", PRIMARY | SHIFT),
@@ -238,6 +307,11 @@ impl Default for Keybinds {
 			push_to_mute: KeyChord::new("", 0),
 			toggle_mute: KeyChord::new("M", PRIMARY | SHIFT),
 			toggle_deafen: KeyChord::new("D", PRIMARY | SHIFT),
+			return_to_voice: KeyChord::new("", 0),
+			toggle_camera: KeyChord::new("", 0),
+			toggle_screen_share: KeyChord::new("", 0),
+			disconnect_voice: KeyChord::new("", 0),
+			toggle_soundboard: KeyChord::new("", 0),
 			copy_issue_diagnostics: KeyChord::new("", 0),
 		}
 	}
@@ -253,9 +327,14 @@ impl Keybinds {
 			KeybindAction::PreviousChannel => &self.previous_channel,
 			KeybindAction::NextServer => &self.next_server,
 			KeybindAction::PreviousServer => &self.previous_server,
+			KeybindAction::NavigateBack => &self.navigate_back,
+			KeybindAction::NavigateForward => &self.navigate_forward,
 			KeybindAction::NextUnreadConversation => &self.next_unread_conversation,
 			KeybindAction::PreviousUnreadConversation => &self.previous_unread_conversation,
+			KeybindAction::NextUnreadMention => &self.next_unread_mention,
+			KeybindAction::PreviousUnreadMention => &self.previous_unread_mention,
 			KeybindAction::JumpToUnread => &self.jump_to_unread,
+			KeybindAction::MarkChannelRead => &self.mark_channel_read,
 			KeybindAction::MarkServerRead => &self.mark_server_read,
 			KeybindAction::TogglePins => &self.toggle_pins,
 			KeybindAction::ToggleMembers => &self.toggle_members,
@@ -276,6 +355,11 @@ impl Keybinds {
 			KeybindAction::PushToMute => &self.push_to_mute,
 			KeybindAction::ToggleMute => &self.toggle_mute,
 			KeybindAction::ToggleDeafen => &self.toggle_deafen,
+			KeybindAction::ReturnToVoice => &self.return_to_voice,
+			KeybindAction::ToggleCamera => &self.toggle_camera,
+			KeybindAction::ToggleScreenShare => &self.toggle_screen_share,
+			KeybindAction::DisconnectVoice => &self.disconnect_voice,
+			KeybindAction::ToggleSoundboard => &self.toggle_soundboard,
 			KeybindAction::CopyIssueDiagnostics => &self.copy_issue_diagnostics,
 		}
 	}
@@ -289,9 +373,14 @@ impl Keybinds {
 			KeybindAction::PreviousChannel => &mut self.previous_channel,
 			KeybindAction::NextServer => &mut self.next_server,
 			KeybindAction::PreviousServer => &mut self.previous_server,
+			KeybindAction::NavigateBack => &mut self.navigate_back,
+			KeybindAction::NavigateForward => &mut self.navigate_forward,
 			KeybindAction::NextUnreadConversation => &mut self.next_unread_conversation,
 			KeybindAction::PreviousUnreadConversation => &mut self.previous_unread_conversation,
+			KeybindAction::NextUnreadMention => &mut self.next_unread_mention,
+			KeybindAction::PreviousUnreadMention => &mut self.previous_unread_mention,
 			KeybindAction::JumpToUnread => &mut self.jump_to_unread,
+			KeybindAction::MarkChannelRead => &mut self.mark_channel_read,
 			KeybindAction::MarkServerRead => &mut self.mark_server_read,
 			KeybindAction::TogglePins => &mut self.toggle_pins,
 			KeybindAction::ToggleMembers => &mut self.toggle_members,
@@ -312,6 +401,11 @@ impl Keybinds {
 			KeybindAction::PushToMute => &mut self.push_to_mute,
 			KeybindAction::ToggleMute => &mut self.toggle_mute,
 			KeybindAction::ToggleDeafen => &mut self.toggle_deafen,
+			KeybindAction::ReturnToVoice => &mut self.return_to_voice,
+			KeybindAction::ToggleCamera => &mut self.toggle_camera,
+			KeybindAction::ToggleScreenShare => &mut self.toggle_screen_share,
+			KeybindAction::DisconnectVoice => &mut self.disconnect_voice,
+			KeybindAction::ToggleSoundboard => &mut self.toggle_soundboard,
 			KeybindAction::CopyIssueDiagnostics => &mut self.copy_issue_diagnostics,
 		}
 	}
@@ -341,6 +435,9 @@ mod tests {
 		assert!(!bindings.is_valid());
 		bindings.copy_issue_diagnostics = KeyChord::new("D", CTRL | SHIFT);
 		assert!(bindings.is_valid());
+		// Optional bindings can be cleared cleanly; required actions cannot.
+		bindings.toggle_pins = KeyChord::new("", 0);
+		assert!(bindings.is_valid());
 		bindings.send_message = KeyChord::new("", 0);
 		assert!(!bindings.is_valid());
 	}
@@ -355,6 +452,9 @@ mod tests {
 			.collect();
 		for (i, left) in assigned.iter().enumerate() {
 			for right in &assigned[i + 1..] {
+				if left.allows_shared_chord(*right) {
+					continue;
+				}
 				assert_ne!(
 					bindings.chord(*left),
 					bindings.chord(*right),

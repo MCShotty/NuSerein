@@ -4952,6 +4952,8 @@ mod tests {
 			older_exhausted: false,
 			selected: Some(Id(20)),
 			channels: vec![model::Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
 				id: Id(20),
@@ -5418,6 +5420,7 @@ mod tests {
 				second.content = "Second body".into();
 				state.timeline.insert(second, false, false).unwrap();
 				state.pending.push(client_core::Pending {
+					tts: false,
 					channel: Id(20),
 					nonce: "compact-baseline".into(),
 					content: "Pending body".into(),
@@ -5691,6 +5694,8 @@ mod tests {
 			state.history_after = None;
 			state.older_exhausted = true;
 			state.channels = vec![model::Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
 				id: Id(20),
@@ -5986,6 +5991,7 @@ mod tests {
 		};
 		state.pending = (0..64)
 			.map(|i| client_core::Pending {
+				tts: false,
 				sticker: None,
 				channel: Id(20),
 				nonce: i.to_string(),
@@ -8446,6 +8452,8 @@ mod tests {
 				selected: Some(Id(20)),
 				search_target: Some(Id(19)),
 				channels: vec![model::Channel {
+					nsfw: false,
+					last_pin_timestamp: None,
 					topic: None,
 					rate_limit_per_user: 0,
 					id: Id(20),
@@ -8583,6 +8591,8 @@ mod tests {
 		let channels = [(10, 1), (11, 1), (20, 2)]
 			.into_iter()
 			.map(|(id, guild)| model::Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
 				id: Id(id),
@@ -8865,6 +8875,8 @@ mod tests {
 				older_exhausted,
 				selected: Some(Id(20)),
 				channels: vec![model::Channel {
+					nsfw: false,
+					last_pin_timestamp: None,
 					topic: None,
 					rate_limit_per_user: 0,
 					id: Id(20),
@@ -8967,6 +8979,8 @@ mod tests {
 			older_exhausted: true,
 			selected: Some(Id(20)),
 			channels: vec![model::Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
 				id: Id(20),
@@ -9073,6 +9087,8 @@ mod tests {
 			older_exhausted: true,
 			selected: Some(Id(20)),
 			channels: vec![model::Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
 				id: Id(20),
@@ -9315,6 +9331,8 @@ mod tests {
 			freshness: model::Freshness::Fresh,
 			selected: Some(Id(20)),
 			channels: vec![model::Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
 				id: Id(20),
@@ -10681,6 +10699,8 @@ mod tests {
 			..Default::default()
 		};
 		state.channels.push(model::Channel {
+			nsfw: false,
+			last_pin_timestamp: None,
 			topic: None,
 			rate_limit_per_user: 0,
 			id: Id(4),
@@ -10775,6 +10795,8 @@ mod tests {
 		state.apply(client_core::Envelope {
 			generation: state.generation,
 			event: client_core::Event::ChannelChanged(model::ChannelPatch {
+				nsfw: model::Patch::Absent,
+				last_pin_timestamp: model::Patch::Absent,
 				topic: model::Patch::Absent,
 				rate_limit_per_user: model::Patch::Absent,
 				id: Id(4),
@@ -11357,6 +11379,8 @@ mod tests {
 			older_exhausted: true,
 			freshness: model::Freshness::Fresh,
 			channels: vec![model::Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
 				id: Id(channel),
@@ -11573,6 +11597,8 @@ mod tests {
 		ctx.enable_accesskit();
 		crate::icons::install(&ctx);
 		let thread = model::Channel {
+			nsfw: false,
+			last_pin_timestamp: None,
 			topic: None,
 			rate_limit_per_user: 0,
 			icon: None,

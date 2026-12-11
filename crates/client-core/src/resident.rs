@@ -535,6 +535,8 @@ mod tests {
 			gateway_connected: true,
 			channels: (1..=MAX_WINDOWS as u64 + 2)
 				.map(|id| Channel {
+					nsfw: false,
+					last_pin_timestamp: None,
 					topic: None,
 					rate_limit_per_user: 0,
 					id: Id(id),
@@ -948,6 +950,8 @@ mod tests {
 		{
 			for event in [
 				Event::ChannelChanged(model::ChannelPatch {
+					nsfw: model::Patch::Absent,
+					last_pin_timestamp: model::Patch::Absent,
 					topic: model::Patch::Absent,
 					rate_limit_per_user: model::Patch::Absent,
 					icon: model::Patch::Absent,

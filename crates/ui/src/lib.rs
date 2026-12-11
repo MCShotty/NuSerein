@@ -322,6 +322,7 @@ pub struct MessagingUi {
 	pub own_presence_status: &'static str,
 	group_menu: group_menu::GroupMenu,
 	group_create: group_members::NewGroup,
+	bulk_leave_groups: group_members::BulkLeaveGroups,
 	server_menu: server_menu::ServerMenu,
 	browse_channels: browse_channels::Browser,
 	navigation_browser: Option<Id>,
@@ -352,6 +353,11 @@ pub struct MessagingUi {
 	server_sticker_sequence: u64,
 	server_role_icon_sequence: u64,
 	switcher: switcher::Switcher,
+	pub shortcuts_modal_open: bool,
+	soundboard_modal_open: bool,
+	/// Per-channel timestamp (Unix milliseconds) when Pinned Messages were last viewed.
+	pub pins_viewed_at: std::collections::BTreeMap<Id, i64>,
+	pins_viewed_dirty: bool,
 	focus_switched_composer: bool,
 	#[cfg(feature = "demo")]
 	preview_slash_commands: bool,
@@ -1428,6 +1434,80 @@ impl MessagingUi {
 		} {
 			commands.push(command);
 		}
+	}
+
+	/// Records that the owner opened Pinned Messages for `channel`, bounded to 128 channels.
+	pub(crate) fn mark_pins_viewed(&mut self, channel: Id, state: &State) {
+		if channel.0 == 0 {
+			return;
+		}
+		let now_ms = std::time::SystemTime::now()
+			.duration_since(std::time::UNIX_EPOCH)
+			.unwrap_or_default()
+			.as_millis()
+			.min(i64::MAX as u128) as i64;
+		let pin_ms = state
+			.channel(channel)
+			.and_then(|c| c.last_pin_timestamp)
+			.map(|nanos| (nanos / 1_000_000).clamp(0, i64::MAX as i128) as i64)
+			.unwrap_or(0);
+		let stamp = now_ms.max(pin_ms);
+		if !self.pins_viewed_at.contains_key(&channel)
+			&& self.pins_viewed_at.len() >= 128
+			&& let Some((&oldest, _)) = self.pins_viewed_at.iter().min_by_key(|(_, ts)| *ts)
+		{
+			self.pins_viewed_at.remove(&oldest);
+		}
+		self.pins_viewed_at.insert(channel, stamp);
+		self.pins_viewed_dirty = true;
+	}
+
+	pub fn recent_searches(&self) -> &[String] {
+		self.search.history()
+	}
+
+	pub fn set_recent_searches(&mut self, entries: Vec<String>) {
+		self.search.set_history(entries);
+	}
+
+	pub fn take_recent_searches_dirty(&mut self) -> bool {
+		self.search.take_history_dirty()
+	}
+
+	pub fn set_pins_viewed_at(&mut self, entries: Vec<(u64, i64)>) {
+		self.pins_viewed_at.clear();
+		for (ch, ts) in entries.into_iter().take(128) {
+			if ch != 0 && ts >= 0 {
+				self.pins_viewed_at.insert(Id(ch), ts);
+			}
+		}
+		self.pins_viewed_dirty = false;
+	}
+
+	pub fn pins_viewed_entries(&self) -> Vec<(u64, i64)> {
+		self.pins_viewed_at
+			.iter()
+			.take(128)
+			.map(|(ch, ts)| (ch.0, *ts))
+			.collect()
+	}
+
+	pub fn take_pins_viewed_dirty(&mut self) -> bool {
+		std::mem::take(&mut self.pins_viewed_dirty)
+	}
+
+	/// True when `channel.last_pin_timestamp` is newer than the owner's last viewed pins timestamp.
+	pub(crate) fn has_unread_pins(&self, channel: &model::Channel) -> bool {
+		let Some(pin_nanos) = channel.last_pin_timestamp else {
+			return false;
+		};
+		let pin_ms = (pin_nanos / 1_000_000).clamp(0, i64::MAX as i128) as i64;
+		if pin_ms <= 0 {
+			return false;
+		}
+		self.pins_viewed_at
+			.get(&channel.id)
+			.is_none_or(|viewed| pin_ms > *viewed)
 	}
 
 	fn shows_title_bar(&self) -> bool {
@@ -2766,6 +2846,8 @@ mod composer_tests {
 		let mut state = State {
 			selected: Some(Id(10)),
 			channels: vec![model::Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
 				id: Id(10),
@@ -5379,6 +5461,8 @@ mod composer_tests {
 				.unwrap();
 			state.selected = Some(Id(11));
 			state.channels.push(model::Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
 				id: Id(11),
@@ -5454,6 +5538,8 @@ mod composer_tests {
 			demo: true,
 			selected: Some(Id(1)),
 			channels: vec![model::Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
 				last_message: None,
@@ -6262,6 +6348,8 @@ mod composer_tests {
 				demo: true,
 				selected: Some(Id(1)),
 				channels: vec![model::Channel {
+					nsfw: false,
+					last_pin_timestamp: None,
 					topic: None,
 					rate_limit_per_user: 0,
 					last_message: None,
@@ -6489,6 +6577,8 @@ mod composer_tests {
 		let mut state = State {
 			selected: Some(Id(1)),
 			channels: vec![model::Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
 				last_message: None,

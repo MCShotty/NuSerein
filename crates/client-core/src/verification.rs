@@ -139,6 +139,7 @@ impl State {
 			channel,
 			content: message.content.clone(),
 			reply: pending.reply,
+			tts: message.tts,
 			captcha: Box::new(captcha::Retry {
 				target: captcha::Target::Message {
 					channel,
@@ -179,6 +180,8 @@ mod tests {
 	fn live() -> crate::State {
 		crate::State {
 			channels: vec![model::Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
 				id: model::Id(1),

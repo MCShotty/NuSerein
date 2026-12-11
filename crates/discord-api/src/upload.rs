@@ -361,6 +361,7 @@ impl DiscordApi {
 				nonce,
 				reply,
 				sticker: None,
+				..
 			} => (channel, content, Destination::Send { nonce, reply }),
 			// A forum post is one request: its files are staged before the thread exists.
 			Command::CreatePost {
@@ -830,6 +831,7 @@ mod tests {
 			content: String::new(),
 			nonce: "synthetic-upload".into(),
 			reply: Some(Reply::to(model::Id(2))),
+			tts: false,
 		}
 	}
 	async fn request(socket: &mut TcpStream) -> (String, Vec<u8>) {
@@ -1032,6 +1034,7 @@ mod tests {
 				reply,
 				content: content.into(),
 				sticker,
+				tts: false,
 			};
 			let voice = VoiceMessage::new(Arc::from([1u8]), 0.1, vec![0]).unwrap();
 			let (progress, _) = watch::channel(Status::Preparing);

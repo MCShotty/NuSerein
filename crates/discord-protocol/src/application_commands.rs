@@ -141,9 +141,8 @@ pub fn decode_context(
 	let mut command_bytes = 0;
 	for raw in index.application_commands.0 {
 		let header: Header = serde_json::from_str(raw.get()).map_err(|_| DecodeError)?;
-		// Account/channel age eligibility is not represented by this client yet.
+		// NSFW commands are retained here and gated per channel in client-core.
 		if !(1..=3).contains(&header.kind)
-			|| header.nsfw
 			|| header.guild_id.is_some_and(|id| Some(id) != guild)
 			|| header
 				.contexts
@@ -154,6 +153,7 @@ pub fn decode_context(
 			continue;
 		}
 		let mut command: Command = serde_json::from_str(raw.get()).map_err(|_| DecodeError)?;
+		command.nsfw = header.nsfw;
 		command.default_member_permissions = header.default_member_permissions.map(|bits| bits.0);
 		command.permissions = header.permissions.unwrap_or_default().checked()?;
 		if let Some((name, icon, permissions)) = applications.get(&command.application_id) {

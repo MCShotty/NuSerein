@@ -4,7 +4,7 @@ mod boost_goal;
 mod users;
 pub use users::{PrimaryGuildDto, UserDto};
 mod channels;
-pub use channels::{ChannelDto, ChannelPatchDto};
+pub use channels::{ChannelDto, ChannelPatchDto, pins_update};
 pub mod account_settings;
 pub mod activity_sessions;
 pub mod activity_sharing;
@@ -834,7 +834,7 @@ fn reply_preview_field<'de, D: serde::Deserializer<'de>>(
 	})
 }
 impl ReplyPreviewDto {
-	fn into_model(self, channel: Id, target: Id) -> Option<Box<model::ReplyPreview>> {
+	pub(crate) fn into_model(self, channel: Id, target: Id) -> Option<Box<model::ReplyPreview>> {
 		if self.id != Some(target) || self.channel_id.is_some_and(|id| id != channel) {
 			return None;
 		}
