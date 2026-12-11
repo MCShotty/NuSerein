@@ -77,6 +77,12 @@ impl crate::MessagingUi {
 		{
 			commands.push(command);
 		}
+		if let Some(owner) = self.timeline.menu.remove_all_reactions.take()
+			&& valid_owner(state, owner)
+			&& let Some(command) = state.prepare_remove_all_reactions(owner.message)
+		{
+			commands.push(command);
+		}
 		if let Some(owner) = self.timeline.menu.report.take()
 			&& valid_owner(state, owner)
 			&& let Some(command) = state.open_report(model::reporting::Target::message(
@@ -354,6 +360,7 @@ pub(crate) struct Controls {
 	pub speaking: Option<Owner>,
 	pub report: Option<Owner>,
 	pub suppress_embeds: Option<Owner>,
+	pub remove_all_reactions: Option<Owner>,
 	pub reminder_text: String,
 	pub reminder_choice: Option<usize>,
 	reminder_revision: u64,

@@ -27,6 +27,7 @@ impl Upload {
 /// Attachment tile width and overall card width follow the confirmed-message layout.
 const MAX_WIDTH: f32 = 432.0;
 
+#[cfg(test)]
 pub fn show(
 	ui: &mut egui::Ui,
 	pending: &Pending,
@@ -42,6 +43,39 @@ pub fn show(
 	),
 	upload: Option<&Upload>,
 	(restore, dismiss, cancel): (&mut Option<String>, &mut Option<String>, &mut bool),
+) {
+	let mut resend = None;
+	show_with_resend(
+		ui,
+		pending,
+		(compact, gap, irc),
+		state,
+		media,
+		upload,
+		(&mut resend, restore, dismiss, cancel),
+	);
+}
+
+pub fn show_with_resend(
+	ui: &mut egui::Ui,
+	pending: &Pending,
+	// Whether the row continues a group, and the gap above a new group.
+	(compact, gap, irc): (bool, i8, bool),
+	state: &State,
+	media: (
+		&mut crate::avatars::Avatars,
+		&mut Option<String>,
+		&mut crate::profiles::ProfileSession,
+		&mut Option<model::Id>,
+		&mut crate::markdown::FormatCache,
+	),
+	upload: Option<&Upload>,
+	(resend, restore, dismiss, cancel): (
+		&mut Option<String>,
+		&mut Option<String>,
+		&mut Option<String>,
+		&mut bool,
+	),
 ) {
 	let colors = design::palette(ui);
 	let (avatars, opening, profile, channel, formats) = media;
@@ -243,6 +277,28 @@ pub fn show(
 							);
 						}
 						ui.horizontal(|ui| {
+							if pending.delivery == Delivery::Rejected
+								&& pending.attachments.is_empty()
+							{
+								let can_resend = state.can_send(pending.channel)
+									&& state
+										.slowmode_remaining(
+											pending.channel,
+											std::time::Instant::now(),
+										)
+										.is_none();
+								if ui
+									.add_enabled(
+										can_resend,
+										egui::Button::new(crate::i18n::translate(
+											"pending-show-resend",
+										)),
+									)
+									.clicked()
+								{
+									*resend = Some(pending.nonce.clone());
+								}
+							}
 							if pending.sticker.is_none()
 								&& ui
 									.button(crate::i18n::translate(

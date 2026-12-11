@@ -323,6 +323,7 @@ mod tests {
 	}
 	fn test_message() -> Message {
 		Message {
+			forward_origin: None,
 			reply_preview: None,
 			poll: None,
 			sticker_items: Vec::new(),
@@ -375,6 +376,8 @@ mod tests {
 			gateway_connected: true,
 			channels: (1..=20)
 				.map(|id| Channel {
+					topic: None,
+					rate_limit_per_user: 0,
 					id: Id(id),
 					guild: None,
 					parent_id: None,

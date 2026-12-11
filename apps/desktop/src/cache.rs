@@ -6170,6 +6170,8 @@ mod tests {
 			selected: Some(channel),
 			freshness: model::Freshness::Fresh,
 			channels: vec![model::Channel {
+				topic: None,
+				rate_limit_per_user: 0,
 				id: channel,
 				guild: None,
 				parent_id: None,

@@ -21,6 +21,16 @@ impl Interaction {
 	}
 }
 
+/// Origin metadata carried by a forwarded message snapshot (`message_reference` + snapshot).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ForwardOrigin {
+	pub guild_id: Option<Id>,
+	pub channel_id: Option<Id>,
+	pub message_id: Option<Id>,
+	pub timestamp: Option<i128>,
+	pub edited_at: Option<i128>,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct Message {
 	pub poll: Option<Box<polls::Poll>>,
@@ -59,6 +69,8 @@ pub struct Message {
 	pub reply_deleted: bool,
 	/// Body is the immutable snapshot attached to a forwarded message.
 	pub forwarded: bool,
+	/// Session-only forwarded snapshot origin metadata; absent for non-forwarded or cached rows.
+	pub forward_origin: Option<Box<ForwardOrigin>>,
 	/// The application command invocation this message answers.
 	pub interaction: Option<Box<Interaction>>,
 	pub unsupported: bool,
@@ -101,6 +113,10 @@ impl Message {
 				.reply_preview
 				.as_ref()
 				.map_or(0, |preview| preview.bytes())
+			+ self
+				.forward_origin
+				.as_ref()
+				.map_or(0, |_| size_of::<ForwardOrigin>())
 			+ self.reactions.as_ref().map_or(0, |r| {
 				reaction_bytes(r) + r.capacity().saturating_sub(r.len()) * size_of::<Reaction>()
 			}) + self.content.capacity()

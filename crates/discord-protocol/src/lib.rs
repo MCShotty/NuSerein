@@ -877,6 +877,7 @@ impl ReplyPreviewDto {
 			reply_preview: None,
 			reply_deleted: false,
 			forwarded: false,
+			forward_origin: None,
 			interaction: None,
 			unsupported: false,
 			extra_content: Default::default(),
@@ -917,6 +918,8 @@ impl InteractionDto {
 }
 #[derive(Deserialize)]
 pub struct Reference {
+	#[serde(default)]
+	pub guild_id: Option<Id>,
 	pub message_id: Option<Id>,
 	pub channel_id: Option<Id>,
 	#[serde(rename = "type", default)]
@@ -969,6 +972,10 @@ pub(crate) struct SnapshotBody<const HISTORY: bool> {
 	#[serde(default)]
 	pub(crate) flags: u64,
 	#[serde(default)]
+	pub(crate) timestamp: Option<Timestamp>,
+	#[serde(default)]
+	pub(crate) edited_timestamp: Option<Timestamp>,
+	#[serde(default)]
 	poll: Option<polls::PollDto>,
 	#[serde(default)]
 	sticker_items: Patch<stickers::MessageStickers>,
@@ -987,7 +994,16 @@ impl<const HISTORY: bool> WireMessage<HISTORY> {
 		});
 		let forwarded = snapshot.is_some();
 		let mut snapshot_flags = None;
+		let mut forward_origin = None;
 		if let Some(Snapshot { message }) = snapshot {
+			let reference = self.message_reference.as_ref();
+			forward_origin = Some(Box::new(model::ForwardOrigin {
+				guild_id: reference.and_then(|r| r.guild_id).filter(|id| id.0 != 0),
+				channel_id: reference.and_then(|r| r.channel_id).filter(|id| id.0 != 0),
+				message_id: reference.and_then(|r| r.message_id).filter(|id| id.0 != 0),
+				timestamp: message.timestamp.map(|t| t.0),
+				edited_at: message.edited_timestamp.map(|t| t.0),
+			}));
 			self.content = message.content;
 			self.mentions = message.mentions;
 			self.attachments = message.attachments;
@@ -1110,6 +1126,7 @@ impl<const HISTORY: bool> WireMessage<HISTORY> {
 			reply_to,
 			reply_deleted,
 			forwarded,
+			forward_origin,
 			interaction,
 			unsupported: !matches!(self.kind, 0 | 19 | 20 | 23) || unsupported_reference,
 			attachments: self.attachments.0,

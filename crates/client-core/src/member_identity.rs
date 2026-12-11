@@ -1653,6 +1653,8 @@ mod cache_search_tests {
 				icon: None,
 			}],
 			channels: vec![model::Channel {
+				topic: None,
+				rate_limit_per_user: 0,
 				icon: None,
 				last_message: None,
 				id: Id(1),

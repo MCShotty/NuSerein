@@ -436,6 +436,7 @@ impl Desktop {
 			self.messaging.attachment_previews = self.uploads.previews();
 			self.messaging.attachment_files = self.uploads.files();
 			self.messaging.attachment_spoilers = self.uploads.attachment_spoilers();
+			self.messaging.attachment_descriptions = self.uploads.attachment_descriptions();
 			self.messaging.stage_pending_upload(&ctx, &command);
 			if let Command::Send { channel, .. } = &command {
 				self.messaging.draft_changes.push(*channel);
@@ -487,6 +488,7 @@ impl Desktop {
 			self.messaging.attachment_previews = self.uploads.previews();
 			self.messaging.attachment_files = self.uploads.files();
 			self.messaging.attachment_spoilers = self.uploads.attachment_spoilers();
+			self.messaging.attachment_descriptions = self.uploads.attachment_descriptions();
 		}
 		self.messaging
 			.external_upload
@@ -510,6 +512,34 @@ impl Desktop {
 		}
 		if self.state.user.is_none() {
 			self.downloads.cancel();
+			self.downloads.cancel_text_preview();
+			self.messaging.downloads().text_previews.clear();
+		}
+		if let Some(preview) = self.downloads.poll_text_preview() {
+			match preview {
+				downloads::TextPreviewResult::Ready {
+					id,
+					filename,
+					text,
+					truncated,
+				} => {
+					self.messaging
+						.downloads()
+						.text_previews
+						.set_ready(id, filename, text, truncated);
+				}
+				downloads::TextPreviewResult::Failed {
+					id,
+					filename,
+					error,
+				} => {
+					self.messaging
+						.downloads()
+						.text_previews
+						.set_failed(id, filename, error);
+				}
+			}
+			ctx.request_repaint();
 		}
 
 		let download_status = match self.downloads.poll() {
@@ -535,6 +565,7 @@ impl Desktop {
 		}
 		if close_requested {
 			self.downloads.cancel();
+			self.downloads.cancel_text_preview();
 		}
 		if close_requested && self.downloads.is_active() {
 			self.download_close_pending = true;
@@ -910,6 +941,24 @@ impl Desktop {
 				self.uploads.set_spoiler(generation, channel, key, spoiler);
 				ctx.request_repaint();
 			}
+			if let Some((generation, channel, key, filename, description, spoiler)) =
+				self.messaging.attachment_edit_request.take()
+				&& self.state.generation == generation
+				&& self.state.selected == Some(channel)
+				&& (self.state.can_attach(channel) || self.state.can_attach_post(channel))
+			{
+				if let Err(error) = self.uploads.edit_attachment(
+					generation,
+					channel,
+					key,
+					&filename,
+					description,
+					spoiler,
+				) {
+					self.messaging.toasts.push(ui::design::Level::Error, error);
+				}
+				ctx.request_repaint();
+			}
 			if let Some(index) = self.messaging.host_attachment_requested.take()
 				&& let Some(channel) = self.state.selected
 				&& self.state.can_send(channel)
@@ -967,6 +1016,7 @@ impl Desktop {
 					self.messaging.attachment = None;
 					self.messaging.attachment_files.clear();
 					self.messaging.attachment_spoilers.clear();
+					self.messaging.attachment_descriptions.clear();
 					self.messaging.attachment_previews.clear();
 				}
 			}
@@ -975,6 +1025,7 @@ impl Desktop {
 				self.messaging.attachment = None;
 				self.messaging.attachment_files.clear();
 				self.messaging.attachment_spoilers.clear();
+				self.messaging.attachment_descriptions.clear();
 				self.messaging.attachment_previews.clear();
 			}
 			let staged = self.messaging.staged_image_target(&self.state);
@@ -1074,6 +1125,22 @@ impl Desktop {
 					self.window.clone(),
 				) {
 				self.state.status = error;
+			}
+			if let Some(attachment) = self.messaging.downloads().text_preview_request.take()
+				&& !self.state.demo
+				&& !self.fixture_only
+			{
+				let id = attachment.id;
+				let filename = attachment.filename.clone();
+				if let Err(error) =
+					self.downloads
+						.start_text_preview(attachment, self.runtime.handle(), &ctx)
+				{
+					self.messaging
+						.downloads()
+						.text_previews
+						.set_failed(id, filename, error);
+				}
 			}
 
 			if let Some(scope) = self.messaging.take_profile_picture_request() {

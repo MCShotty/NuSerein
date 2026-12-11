@@ -304,12 +304,15 @@ fn answer_rows_accept_keyboard_activation_and_results_are_read_only() {
 			None,
 			AnswerRowState {
 				checked: false,
+				winner: false,
 				results: false,
 				known: true,
 				clickable_voters: false,
+				direct_vote: false,
 				total: 0,
 			},
 		)
+		.0
 		.request_focus();
 	})
 	.drop_without_applying_deltas();
@@ -330,12 +333,15 @@ fn answer_rows_accept_keyboard_activation_and_results_are_read_only() {
 				None,
 				AnswerRowState {
 					checked: false,
+					winner: false,
 					results: false,
 					known: true,
 					clickable_voters: false,
+					direct_vote: false,
 					total: 0,
 				},
 			)
+			.0
 			.clicked()
 		);
 	})
@@ -348,12 +354,15 @@ fn answer_rows_accept_keyboard_activation_and_results_are_read_only() {
 				None,
 				AnswerRowState {
 					checked: false,
+					winner: false,
 					results: true,
 					known: true,
 					clickable_voters: false,
+					direct_vote: false,
 					total: 0,
 				},
 			)
+			.0
 			.clicked()
 		);
 	})
@@ -388,12 +397,15 @@ fn bundled_emoji_artwork_fits_wrapped_answer_rows() {
 			image,
 			AnswerRowState {
 				checked: true,
+				winner: false,
 				results: true,
 				known: true,
 				clickable_voters: false,
+				direct_vote: false,
 				total: 0,
 			},
 		)
+		.0
 		.rect;
 	});
 	let mut artwork = Vec::new();
@@ -413,6 +425,38 @@ fn bundled_emoji_artwork_fits_wrapped_answer_rows() {
 		);
 		assert_eq!(rect.size(), Vec2::splat(24.0));
 	}
+}
+
+#[test]
+fn voted_poll_allows_direct_vote_switch_and_ended_poll_highlights_winner() {
+	let (state, mut message) = fixture();
+	let poll = message.poll.as_mut().unwrap();
+	poll.answers[0].me = true;
+	poll.answers[0].votes = 2;
+	poll.answers[1].votes = 5;
+	let ctx = context(false);
+	let mut cards = Cards::default();
+	let (_, _, text) = card_frame(&ctx, &mut cards, &state, &message, 500.0, vec![]);
+	let (action, _, _) = card_frame(
+		&ctx,
+		&mut cards,
+		&state,
+		&message,
+		500.0,
+		click(position(&text, "Stardew Valley")),
+	);
+	assert!(matches!(action, Some(Action::Vote(ids)) if ids == vec![2]));
+
+	// Ended poll highlights highest-voted answer with Winner badge even if viewer voted elsewhere.
+	message.poll.as_mut().unwrap().finalized = true;
+	let (_, _, text) = card_frame(&ctx, &mut cards, &state, &message, 500.0, vec![]);
+	assert!(text.iter().any(|(label, _)| label == "Winner"));
+
+	// Human-friendly remaining formatting & 2 Weeks preset.
+	assert_eq!(format_remaining(30_000), "< 1 minute left");
+	assert_eq!(format_remaining(7 * 24 * 60 * 60 * 1000), "7 days left");
+	assert!(DURATIONS.contains(&336));
+	assert_eq!(duration_label(336), "2 Weeks");
 }
 
 #[test]

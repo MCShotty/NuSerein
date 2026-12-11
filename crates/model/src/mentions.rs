@@ -144,6 +144,62 @@ pub fn timestamp_prefix(text: &str) -> Option<(i64, u8, usize)> {
 	}
 	Some((digits.parse().ok()?, style, end + 4))
 }
+
+/// Documented slash command mention `</name:id>` (supports up to 3 space-separated command words).
+pub fn slash_command_prefix(text: &str) -> Option<(&str, Id, usize)> {
+	let rest = text.strip_prefix("</")?;
+	let end = rest.find('>')?;
+	let body = &rest[..end];
+	let (name, id) = body.rsplit_once(':')?;
+	if name.is_empty()
+		|| name.len() > 100
+		|| name.trim() != name
+		|| name.contains("  ")
+		|| name.split(' ').count() > 3
+		|| !name
+			.chars()
+			.all(|c| !c.is_control() && !matches!(c, '<' | '>' | ':'))
+	{
+		return None;
+	}
+	let id: Id = id.parse().ok()?;
+	Some((name, id, end + 3))
+}
+
+/// Documented guild navigation reference `<id:customize|browse|guide|linked-roles|home>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GuildNavKind {
+	Customize,
+	Browse,
+	Guide,
+	LinkedRoles,
+	Home,
+}
+
+impl GuildNavKind {
+	pub fn label(self) -> &'static str {
+		match self {
+			Self::Customize => "Channels & Roles",
+			Self::Browse => "Browse Channels",
+			Self::Guide => "Server Guide",
+			Self::LinkedRoles => "Linked Roles",
+			Self::Home => "Server Home",
+		}
+	}
+}
+
+/// Return one exact guild navigation reference prefix and its byte length.
+pub fn guild_nav_prefix(text: &str) -> Option<(GuildNavKind, usize)> {
+	[
+		("<id:customize>", GuildNavKind::Customize),
+		("<id:browse>", GuildNavKind::Browse),
+		("<id:guide>", GuildNavKind::Guide),
+		("<id:linked-roles>", GuildNavKind::LinkedRoles),
+		("<id:home>", GuildNavKind::Home),
+	]
+	.into_iter()
+	.find_map(|(token, kind)| text.starts_with(token).then_some((kind, token.len())))
+}
 pub fn mentioned_user_ids(content: &str) -> Vec<Id> {
 	let mut ids = Vec::new();
 	for (start, _) in content.match_indices("<@") {
@@ -248,5 +304,47 @@ mod tests {
 			mentioned_user_ids(&(1..=200).map(|id| format!("<@{id}>")).collect::<String>()).len(),
 			100
 		);
+	}
+	#[test]
+	fn slash_command_and_guild_nav_mentions_parse_bounded_tokens() {
+		assert_eq!(
+			slash_command_prefix("</poll create:1234567890> tail"),
+			Some(("poll create", Id(1234567890), 25))
+		);
+		assert_eq!(
+			slash_command_prefix("</ping:42>"),
+			Some(("ping", Id(42), 10))
+		);
+		for bad in [
+			"</:42>",
+			"</ping:0>",
+			"</ping:abc>",
+			"</ lead:42>",
+			"</trail :42>",
+			"</a b c d:42>",
+			"</a  b:42>",
+			"</ping\n:42>",
+			"</ping:42",
+		] {
+			assert_eq!(slash_command_prefix(bad), None, "{bad}");
+		}
+		assert_eq!(
+			guild_nav_prefix("<id:customize> rest"),
+			Some((GuildNavKind::Customize, 14))
+		);
+		assert_eq!(
+			guild_nav_prefix("<id:browse>"),
+			Some((GuildNavKind::Browse, 11))
+		);
+		assert_eq!(
+			guild_nav_prefix("<id:guide>"),
+			Some((GuildNavKind::Guide, 10))
+		);
+		assert_eq!(
+			guild_nav_prefix("<id:linked-roles>"),
+			Some((GuildNavKind::LinkedRoles, 17))
+		);
+		assert_eq!(guild_nav_prefix("<id:home>"), Some((GuildNavKind::Home, 9)));
+		assert_eq!(guild_nav_prefix("<id:unknown>"), None);
 	}
 }

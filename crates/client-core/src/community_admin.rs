@@ -389,6 +389,8 @@ pub(crate) mod tests {
 		);
 		for id in 10..18 {
 			state.channels.push(model::Channel {
+				topic: None,
+				rate_limit_per_user: 0,
 				id: Id(id),
 				guild: Some(Id(2)),
 				name: format!("channel-{id}"),

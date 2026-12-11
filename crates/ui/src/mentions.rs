@@ -46,6 +46,7 @@ pub struct Pick {
 enum Kind {
 	User,
 	Game,
+	Time,
 	Channel,
 	Emoji,
 }
@@ -53,6 +54,12 @@ enum Kind {
 enum Candidate {
 	GameSearch,
 	Game(model::GameMention),
+	TimeSearch,
+	Time {
+		label: String,
+		preview: String,
+		token: String,
+	},
 	Role {
 		id: Id,
 		name: String,
@@ -116,7 +123,8 @@ impl Candidate {
 			(Self::Game(a), Self::Game(b)) => a.id == b.id,
 			(Self::Mass { name: a }, Self::Mass { name: b }) => a == b,
 			(Self::Unicode { code: a, .. }, Self::Unicode { code: b, .. }) => a == b,
-			(Self::GameSearch, Self::GameSearch) => true,
+			(Self::GameSearch, Self::GameSearch) | (Self::TimeSearch, Self::TimeSearch) => true,
+			(Self::Time { token: a, .. }, Self::Time { token: b, .. }) => a == b,
 			_ => false,
 		}
 	}
@@ -124,7 +132,7 @@ impl Candidate {
 	fn id(&self) -> Id {
 		match self {
 			Candidate::Game(game) => game.id,
-			Candidate::GameSearch => Id(0),
+			Candidate::GameSearch | Candidate::TimeSearch | Candidate::Time { .. } => Id(0),
 			Candidate::User { user, .. } => user.id,
 			Candidate::Role { id, .. }
 			| Candidate::Channel { id, .. }
@@ -136,6 +144,8 @@ impl Candidate {
 		match self {
 			Candidate::GameSearch => "@game ".into(),
 			Candidate::Game(game) => format!("<@${}> ", game.id),
+			Candidate::TimeSearch => "@time ".into(),
+			Candidate::Time { token, .. } => format!("{token} "),
 			Candidate::Role { id, .. } => format!("<@&{id}> "),
 			Candidate::User { user, .. } => user_mention_token(user.id),
 			Candidate::Mass { name } => format!("@{name} "),
@@ -696,6 +706,11 @@ fn query(draft: &str, cursor: usize) -> Option<(Range<usize>, &str, Kind)> {
 	{
 		kind = Kind::Game;
 		query = game;
+	} else if kind == Kind::User
+		&& let Some(time_query) = query.strip_prefix("time ")
+	{
+		kind = Kind::Time;
+		query = time_query;
 	}
 	if query.chars().count() > 64 {
 		return None;
@@ -711,7 +726,7 @@ fn query(draft: &str, cursor: usize) -> Option<(Range<usize>, &str, Kind)> {
 				return None;
 			}
 		}
-		Kind::User | Kind::Channel | Kind::Game => {
+		Kind::User | Kind::Channel | Kind::Game | Kind::Time => {
 			if query.chars().any(|c| {
 				(c.is_whitespace() && c != ' ')
 					|| matches!(c, '<' | '>' | '@' | '`')
@@ -918,6 +933,10 @@ impl Menu {
 				Kind::Game => {
 					state.game_mentions.revision.hash(&mut hasher);
 				}
+				Kind::Time => {
+					(crate::local_time::now().unix_timestamp() / 15).hash(&mut hasher);
+					crate::local_time::format_revision().hash(&mut hasher);
+				}
 				Kind::Channel => {
 					state.channel_list_revision().hash(&mut hasher);
 					state.permissions.revision().hash(&mut hasher);
@@ -995,6 +1014,7 @@ impl Menu {
 				}
 				out
 			}
+			Kind::Time => time_candidates(&query),
 			Kind::User => {
 				let recency = recent_user_ranks(state, channel, users);
 				let exact = query.parse::<Id>().ok();
@@ -1055,6 +1075,12 @@ impl Menu {
 					ranked.push((
 						(0, if query == "game" { 0 } else { 2 }, 0),
 						Candidate::GameSearch,
+					));
+				}
+				if !query.is_empty() && "time".starts_with(&query) {
+					ranked.push((
+						(0, if query == "time" { 0 } else { 2 }, 1),
+						Candidate::TimeSearch,
 					));
 				}
 				ranked
@@ -1285,6 +1311,7 @@ impl Menu {
 			Some(Kind::Game) => {
 				crate::i18n::translate_args("game-mentions-header", &[("query", &self.query)])
 			}
+			Some(Kind::Time) => "TIMESTAMPS".to_owned(),
 			Some(Kind::Channel) => "TEXT CHANNELS".to_owned(),
 			Some(Kind::Emoji) => format!("EMOJI MATCHING :{}", self.query),
 			_ => "MENTIONS".to_owned(),
@@ -1479,6 +1506,8 @@ fn row(
 	};
 	let username = match candidate {
 		Candidate::User { user, name } => username_label(user, name),
+		Candidate::TimeSearch => Some("Insert timestamp".to_owned()),
+		Candidate::Time { preview, .. } => Some(preview.clone()),
 		_ => None,
 	};
 	let primary = match candidate {
@@ -1495,6 +1524,24 @@ fn row(
 			let mut child = ui.new_child(egui::UiBuilder::new().max_rect(icon));
 			avatars.show_icon(&mut child, Some(game.icon_key()), 24.0, demo, &game.name);
 			game.name.clone()
+		}
+		Candidate::TimeSearch => {
+			crate::icons::paint(
+				ui.painter(),
+				crate::icons::Icon::Calendar,
+				icon.shrink(2.0),
+				colors.muted,
+			);
+			"@time".into()
+		}
+		Candidate::Time { label, .. } => {
+			crate::icons::paint(
+				ui.painter(),
+				crate::icons::Icon::Calendar,
+				icon.shrink(2.0),
+				colors.accent,
+			);
+			label.clone()
 		}
 		Candidate::User { user, name } => {
 			let mut child = ui.new_child(egui::UiBuilder::new().max_rect(icon));
@@ -1666,6 +1713,8 @@ fn row(
 			match candidate {
 				Candidate::GameSearch => "@game, search games".into(),
 				Candidate::Game(game) => format!("{}, game", game.name),
+				Candidate::TimeSearch => "@time, insert timestamp".into(),
+				Candidate::Time { label, preview, .. } => format!("{label}, {preview}"),
 				Candidate::User { user, name } => username_label(user, name)
 					.map_or_else(|| name.clone(), |username| format!("{name}, {username}")),
 				Candidate::Mass { name } => format!("@{name}"),
@@ -1677,6 +1726,156 @@ fn row(
 		)
 	});
 	response
+}
+
+fn time_candidate(rank_order: u64, label: impl Into<String>, unix: i64, style: u8) -> Ranked {
+	let style_char = char::from(style);
+	let token = format!("<t:{unix}:{style_char}>");
+	let preview =
+		crate::local_time::discord_timestamp(unix, style).unwrap_or_else(|| token.clone());
+	(
+		(0, 0, rank_order),
+		Candidate::Time {
+			label: label.into(),
+			preview,
+			token,
+		},
+	)
+}
+
+fn time_candidates(query: &str) -> Vec<Ranked> {
+	let now = crate::local_time::now();
+	let now_unix = now.unix_timestamp();
+	let trimmed = query.trim();
+	let mut out = Vec::with_capacity(SHORT_LIMIT);
+	let mut order = 0_u64;
+	if !trimmed.is_empty()
+		&& let Some((unix, desc)) = parse_time_query(trimmed, now)
+	{
+		for (suffix, style) in [
+			("Date & time", b'f'),
+			("Relative", b'R'),
+			("Full date & time", b'F'),
+			("Time", b't'),
+		] {
+			out.push(time_candidate(
+				order,
+				format!("{desc} · {suffix}"),
+				unix,
+				style,
+			));
+			order += 1;
+		}
+	}
+	let presets: [(&str, i64, u8); 6] = [
+		("Now (Relative)", now_unix, b'R'),
+		("Now (Date & time)", now_unix, b'f'),
+		("+15m (Relative)", now_unix.saturating_add(15 * 60), b'R'),
+		("+1h (Relative)", now_unix.saturating_add(60 * 60), b'R'),
+		(
+			"Tomorrow (Relative)",
+			now_unix.saturating_add(24 * 60 * 60),
+			b'R',
+		),
+		(
+			"Tomorrow (Date & time)",
+			now_unix.saturating_add(24 * 60 * 60),
+			b'f',
+		),
+	];
+	for (label, unix, style) in presets {
+		if out.len() >= SHORT_LIMIT {
+			break;
+		}
+		if trimmed.is_empty() || label.to_lowercase().contains(trimmed) {
+			out.push(time_candidate(order, label, unix, style));
+			order += 1;
+		}
+	}
+	out
+}
+
+/// Parses a custom `@time <query>` specification into `(unix_seconds, label)`.
+/// Accepts Unix epoch seconds, relative offsets (`+15m`, `+2h`, `+3d`, `-10m`),
+/// local `YYYY-MM-DD[ HH:MM[:SS]]` / `YYYY-MM-DDTHH:MM`, and local `HH:MM`.
+fn parse_time_query(input: &str, now: time::OffsetDateTime) -> Option<(i64, String)> {
+	const MIN_UNIX: i64 = -2_208_988_800; // 1900-01-01
+	const MAX_UNIX: i64 = 253_402_300_799; // 9999-12-31
+	let trimmed = input.trim();
+	if trimmed.is_empty() || trimmed.len() > 48 {
+		return None;
+	}
+	if let Ok(unix) = trimmed.parse::<i64>()
+		&& (MIN_UNIX..=MAX_UNIX).contains(&unix)
+	{
+		return Some((unix, format!("Unix {unix}")));
+	}
+	if let Some(first) = trimmed.as_bytes().first().copied()
+		&& matches!(first, b'+' | b'-')
+		&& trimmed.len() >= 3
+	{
+		let unit = trimmed.as_bytes().last().copied()?;
+		let multiplier: i64 = match unit.to_ascii_lowercase() {
+			b's' => 1,
+			b'm' => 60,
+			b'h' => 3600,
+			b'd' => 86_400,
+			b'w' => 7 * 86_400,
+			_ => return None,
+		};
+		let magnitude = trimmed[1..trimmed.len() - 1].parse::<i64>().ok()?;
+		if !(1..=100_000).contains(&magnitude) {
+			return None;
+		}
+		let delta = magnitude.checked_mul(multiplier)?;
+		let signed = if first == b'-' { -delta } else { delta };
+		let unix = now.unix_timestamp().checked_add(signed)?;
+		if (MIN_UNIX..=MAX_UNIX).contains(&unix) {
+			return Some((unix, trimmed.to_owned()));
+		}
+	}
+	let offset = now.offset();
+	if let Some((hour, minute, second)) = parse_hms(trimmed) {
+		let local_time = time::Time::from_hms(hour, minute, second).ok()?;
+		let dt = now.date().with_time(local_time).assume_offset(offset);
+		return Some((dt.unix_timestamp(), format!("{hour:02}:{minute:02}")));
+	}
+	let (date_part, time_part) = trimmed
+		.split_once([' ', 'T', 't'])
+		.map_or((trimmed, None), |(d, t)| (d, Some(t.trim())));
+	let mut date_parts = date_part.split('-');
+	let year = date_parts.next()?.parse::<i32>().ok()?;
+	let month_num = date_parts.next()?.parse::<u8>().ok()?;
+	let day = date_parts.next()?.parse::<u8>().ok()?;
+	if date_parts.next().is_some() || !(1900..=9999).contains(&year) {
+		return None;
+	}
+	let month = time::Month::try_from(month_num).ok()?;
+	let date = time::Date::from_calendar_date(year, month, day).ok()?;
+	let (hour, minute, second) = match time_part {
+		Some(t) if !t.is_empty() => parse_hms(t)?,
+		_ => (0, 0, 0),
+	};
+	let clock = time::Time::from_hms(hour, minute, second).ok()?;
+	let dt = date.with_time(clock).assume_offset(offset);
+	let unix = dt.unix_timestamp();
+	(MIN_UNIX..=MAX_UNIX)
+		.contains(&unix)
+		.then(|| (unix, trimmed.to_owned()))
+}
+
+fn parse_hms(input: &str) -> Option<(u8, u8, u8)> {
+	let mut parts = input.split(':');
+	let hour = parts.next()?.parse::<u8>().ok()?;
+	let minute = parts.next()?.parse::<u8>().ok()?;
+	let second = match parts.next() {
+		Some(s) => s.parse::<u8>().ok()?,
+		None => 0,
+	};
+	if parts.next().is_some() || hour >= 24 || minute >= 60 || second >= 60 {
+		return None;
+	}
+	Some((hour, minute, second))
 }
 
 #[cfg(test)]
@@ -2711,6 +2910,58 @@ mod tests {
 	}
 
 	#[test]
+	fn time_autocomplete_offers_presets_and_custom_timestamps() {
+		let _tz = crate::local_time::pin_timezone("UTC");
+		let fixed = time::OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+		let _now = crate::local_time::pin_now(fixed);
+		let state = test_support::demo_state();
+		let mut menu = Menu::default();
+		let channel = Id(20);
+		let mut draft = "Meet @time".to_owned();
+		menu.refresh(&state, channel, &draft, Some(draft.chars().count()), &[]);
+		assert!(matches!(menu.candidates[0], Candidate::TimeSearch));
+		let cursor = insert(&mut draft, menu.pick(0).unwrap(), false).unwrap();
+		assert_eq!(draft, "Meet @time ");
+		menu.refresh(&state, channel, &draft, Some(cursor), &[]);
+		assert_eq!(menu.kind, Some(Kind::Time));
+		assert!(menu.candidates.len() >= 4);
+		let cursor = insert(&mut draft, menu.pick(0).unwrap(), false).unwrap();
+		assert_eq!(draft, "Meet <t:1700000000:R> ");
+		assert_eq!(cursor, draft.chars().count());
+
+		// Custom relative offset (+15m)
+		let mut custom = "Soon @time +15m".to_owned();
+		menu.refresh(&state, channel, &custom, Some(custom.chars().count()), &[]);
+		assert_eq!(menu.kind, Some(Kind::Time));
+		insert(&mut custom, menu.pick(0).unwrap(), false).unwrap();
+		assert_eq!(custom, "Soon <t:1700000900:f> ");
+
+		// Custom Unix timestamp & YYYY-MM-DD HH:MM
+		let mut unix_draft = "@time 1700003600".to_owned();
+		menu.refresh(
+			&state,
+			channel,
+			&unix_draft,
+			Some(unix_draft.chars().count()),
+			&[],
+		);
+		insert(&mut unix_draft, menu.pick(0).unwrap(), false).unwrap();
+		assert_eq!(unix_draft, "<t:1700003600:f> ");
+
+		let mut iso_draft = "@time 2023-11-14 22:13".to_owned();
+		menu.refresh(
+			&state,
+			channel,
+			&iso_draft,
+			Some(iso_draft.chars().count()),
+			&[],
+		);
+		assert_eq!(menu.kind, Some(Kind::Time));
+		insert(&mut iso_draft, menu.pick(0).unwrap(), false).unwrap();
+		assert_eq!(iso_draft, "<t:1699999980:f> ");
+	}
+
+	#[test]
 	fn game_search_inserts_a_wire_token_and_keeps_other_draft_text() {
 		let mut state = test_support::demo_state();
 		state.game_mentions.finish(Ok(vec![
@@ -3124,6 +3375,8 @@ mod tests {
 				..State::default()
 			};
 			state.channels.push(model::Channel {
+				topic: None,
+				rate_limit_per_user: 0,
 				last_message: None,
 				id: Id(1),
 				guild,
@@ -3218,7 +3471,9 @@ mod tests {
 			output.textures_delta.clear();
 			assert!(commands.iter().all(|command| matches!(
 				command,
-				client_core::Command::MemberSearchLocal(_) | client_core::Command::MemberSearch(_)
+				client_core::Command::MemberSearchLocal(_)
+					| client_core::Command::MemberSearch(_)
+					| client_core::Command::SendTyping(_)
 			)));
 			assert_eq!(state.drafts[&Id(1)], expected);
 			assert!(view.draft_changes.contains(&Id(1)));
@@ -3317,6 +3572,8 @@ mod tests {
 
 	fn channel(id: u64, guild: Option<Id>, kind: u8, name: &str) -> Channel {
 		Channel {
+			topic: None,
+			rate_limit_per_user: 0,
 			id: Id(id),
 			guild,
 			kind,
@@ -4093,6 +4350,7 @@ pub fn debug_role_mentions_check(state: &mut State) {
 		author.name = "Other".into();
 		let message = model::Message {
 			reply_preview: None,
+			forward_origin: None,
 			poll: None,
 			sticker_items: vec![],
 			id: Id(2),

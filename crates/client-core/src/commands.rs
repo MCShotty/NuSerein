@@ -326,11 +326,17 @@ pub enum Command {
 		message: Id,
 		flags: u64,
 	},
+	/// Documented: `POST /channels/{id}/typing`, throttled by client-core to <= 1 / 8s per channel.
+	SendTyping(Id),
 }
 
 impl State {
 	/// Reports a command the transport could not accept as a bounded outcome error.
 	pub fn command_rejected(&mut self, command: Command) {
+		if matches!(command, Command::SendTyping(_)) {
+			// Typing indicators are best-effort hints; dropping one never surfaces an error.
+			return;
+		}
 		if let Command::Report(request) = command {
 			self.apply_report(reporting::Event {
 				target: request.target,
@@ -359,7 +365,7 @@ impl State {
 		}
 		if let Command::Polls(request) = command {
 			let event = match request.action {
-				polls::Action::Voters { answer } => polls::Event::Voters {
+				polls::Action::Voters { answer, .. } => polls::Event::Voters {
 					channel: request.channel,
 					message: request.message.unwrap_or(Id(0)),
 					answer,
@@ -831,6 +837,23 @@ impl State {
 					message,
 					request,
 					..
+				}
+				| reactions::Command::RemoveAll {
+					channel,
+					message,
+					request,
+				}
+				| reactions::Command::RemoveEmoji {
+					channel,
+					message,
+					request,
+					..
+				}
+				| reactions::Command::RemoveUser {
+					channel,
+					message,
+					request,
+					..
 				} => reactions::Event::Written {
 					channel,
 					message,
@@ -841,12 +864,14 @@ impl State {
 					channel,
 					message,
 					emoji,
+					burst,
 					request,
 					..
 				} => reactions::Event::Users {
 					channel,
 					message,
 					emoji,
+					burst,
 					request,
 					result: Err(auth::Failure::RateLimited),
 				},

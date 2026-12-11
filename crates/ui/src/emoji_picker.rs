@@ -209,6 +209,182 @@ pub(crate) fn synced_reaction(state: &State, key: &str) -> Option<model::Reactio
 	})
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+enum UnicodeCategory {
+	Smileys,
+	People,
+	Nature,
+	Food,
+	Travel,
+	Activities,
+	Objects,
+	Symbols,
+	Flags,
+}
+
+impl UnicodeCategory {
+	const ALL: [Self; 9] = [
+		Self::Smileys,
+		Self::People,
+		Self::Nature,
+		Self::Food,
+		Self::Travel,
+		Self::Activities,
+		Self::Objects,
+		Self::Symbols,
+		Self::Flags,
+	];
+
+	fn label(self) -> &'static str {
+		match self {
+			Self::Smileys => "Smileys",
+			Self::People => "People",
+			Self::Nature => "Nature",
+			Self::Food => "Food",
+			Self::Travel => "Travel",
+			Self::Activities => "Activities",
+			Self::Objects => "Objects",
+			Self::Symbols => "Symbols",
+			Self::Flags => "Flags",
+		}
+	}
+
+	fn icon(self) -> &'static str {
+		match self {
+			Self::Smileys => "😀",
+			Self::People => "👋",
+			Self::Nature => "🐵",
+			Self::Food => "🍇",
+			Self::Travel => "🌍",
+			Self::Activities => "🎃",
+			Self::Objects => "👓",
+			Self::Symbols => "🏧",
+			Self::Flags => "🏁",
+		}
+	}
+
+	fn range(self) -> std::ops::Range<usize> {
+		let total = standard().len();
+		match self {
+			Self::Smileys => 0..171.min(total),
+			Self::People => 171.min(total)..2598.min(total),
+			Self::Nature => 2598.min(total)..2758.min(total),
+			Self::Food => 2758.min(total)..2889.min(total),
+			Self::Travel => 2889.min(total)..3108.min(total),
+			Self::Activities => 3108.min(total)..3193.min(total),
+			Self::Objects => 3193.min(total)..3459.min(total),
+			Self::Symbols => 3459.min(total)..3683.min(total),
+			Self::Flags => 3683.min(total)..total,
+		}
+	}
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Hash)]
+enum SkinTone {
+	#[default]
+	Default,
+	Light,
+	MediumLight,
+	Medium,
+	MediumDark,
+	Dark,
+}
+
+impl SkinTone {
+	const ALL: [Self; 6] = [
+		Self::Default,
+		Self::Light,
+		Self::MediumLight,
+		Self::Medium,
+		Self::MediumDark,
+		Self::Dark,
+	];
+
+	fn slot(self) -> Option<usize> {
+		match self {
+			Self::Default => None,
+			Self::Light => Some(0),
+			Self::MediumLight => Some(1),
+			Self::Medium => Some(2),
+			Self::MediumDark => Some(3),
+			Self::Dark => Some(4),
+		}
+	}
+
+	fn sample(self) -> &'static str {
+		match self {
+			Self::Default => "👋",
+			Self::Light => "👋🏻",
+			Self::MediumLight => "👋🏼",
+			Self::Medium => "👋🏽",
+			Self::MediumDark => "👋🏾",
+			Self::Dark => "👋🏿",
+		}
+	}
+
+	fn label(self) -> &'static str {
+		match self {
+			Self::Default => "Default skin tone",
+			Self::Light => "Light skin tone",
+			Self::MediumLight => "Medium-light skin tone",
+			Self::Medium => "Medium skin tone",
+			Self::MediumDark => "Medium-dark skin tone",
+			Self::Dark => "Dark skin tone",
+		}
+	}
+}
+
+struct SkinToneTable {
+	variants: Box<[[Option<usize>; 5]]>,
+	is_variant: Box<[bool]>,
+}
+
+fn skin_tone_table() -> &'static SkinToneTable {
+	static TABLE: OnceLock<SkinToneTable> = OnceLock::new();
+	TABLE.get_or_init(|| {
+		const SUFFIXES: [&str; 5] = [
+			": light skin tone",
+			": medium-light skin tone",
+			": medium skin tone",
+			": medium-dark skin tone",
+			": dark skin tone",
+		];
+		let entries = standard();
+		let mut by_name = std::collections::HashMap::with_capacity(entries.len());
+		for (index, &(_, name)) in entries.iter().enumerate() {
+			by_name.entry(name).or_insert(index);
+		}
+		let mut variants = vec![[None; 5]; entries.len()];
+		let mut is_variant = vec![false; entries.len()];
+		for (index, &(_, name)) in entries.iter().enumerate() {
+			for (slot, suffix) in SUFFIXES.iter().enumerate() {
+				if let Some(base_name) = name.strip_suffix(suffix)
+					&& let Some(&base_index) = by_name.get(base_name)
+				{
+					variants[base_index][slot] = Some(index);
+					is_variant[index] = true;
+					break;
+				}
+			}
+		}
+		SkinToneTable {
+			variants: variants.into_boxed_slice(),
+			is_variant: is_variant.into_boxed_slice(),
+		}
+	})
+}
+
+fn apply_skin_tone(index: usize, tone: SkinTone) -> usize {
+	let Some(slot) = tone.slot() else {
+		return index;
+	};
+	skin_tone_table()
+		.variants
+		.get(index)
+		.and_then(|row| row[slot])
+		.unwrap_or(index)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Tab {
 	Stickers,
@@ -232,6 +408,8 @@ pub(crate) enum Pick {
 	/// Send this GIF address as its own message right away, like Discord.
 	Send(String),
 	React(Id, model::ReactionEmoji),
+	/// Add or remove a Super Reaction (burst) on a message.
+	ReactBurst(Id, model::ReactionEmoji),
 	/// A form field's new emoji, such as a poll answer's; `None` clears it.
 	Choose(Option<model::ReactionEmoji>),
 }
@@ -251,6 +429,8 @@ enum GifAction {
 	Retry(Option<String>),
 	Toggle(model::Gif),
 	Send(String),
+	/// Shift-click inserts the GIF URL into the composer without sending immediately.
+	Insert(String),
 }
 
 enum GifMode {
@@ -480,6 +660,11 @@ pub(crate) struct Picker {
 	matches: Vec<usize>,
 	custom: CustomMatches,
 	tab: Tab,
+	unicode_category: Option<UnicodeCategory>,
+	skin_tone: SkinTone,
+	grid_cursor: Option<usize>,
+	grid_follow: bool,
+	burst_mode: bool,
 	gif_section: GifSection,
 	gif_query: String,
 	/// Time the GIF query last changed; the search fires once typing pauses.
@@ -489,7 +674,7 @@ pub(crate) struct Picker {
 impl Default for Picker {
 	fn default() -> Self {
 		// Initialize the static catalog during application creation, outside rendering.
-		Self {
+		let mut picker = Self {
 			hide_nitro_emojis: false,
 			preload: false,
 			stickers: crate::stickers::Browser::default(),
@@ -507,13 +692,20 @@ impl Default for Picker {
 			#[cfg(test)]
 			gif_trigger: None,
 			query: String::new(),
-			matches: (0..standard().len()).collect(),
+			matches: Vec::new(),
 			custom: CustomMatches::default(),
 			tab: Tab::Emoji,
+			unicode_category: None,
+			skin_tone: SkinTone::Default,
+			grid_cursor: None,
+			grid_follow: false,
+			burst_mode: false,
 			gif_section: GifSection::Home,
 			gif_query: String::new(),
 			gif_changed_at: None,
-		}
+		};
+		picker.filter();
+		picker
 	}
 }
 
@@ -608,7 +800,7 @@ impl Picker {
 									let (text, _) = standard()[index];
 									let name = shortcodes()[index].as_str();
 									let image = crate::emoji::image(ui.ctx(), text, 32.0);
-									if cell(ui, image, name, true, &colors)
+									if cell(ui, image, name, true, false, &colors)
 										.on_hover_text(name)
 										.clicked()
 									{
@@ -679,20 +871,46 @@ impl Picker {
 
 	fn filter(&mut self) {
 		let query = self.query.trim().to_lowercase();
+		let table = skin_tone_table();
+		let explicit_tone = !query.is_empty()
+			&& (query.contains("skin tone")
+				|| query.contains("tone")
+				|| query.contains("light")
+				|| query.contains("dark")
+				|| query.contains("medium"));
 		self.matches.clear();
+		self.grid_cursor = None;
+		if query.is_empty() {
+			let range = self
+				.unicode_category
+				.map_or(0..standard().len(), UnicodeCategory::range);
+			self.matches.extend(
+				range
+					.filter(|&index| !table.is_variant[index])
+					.map(|index| apply_skin_tone(index, self.skin_tone)),
+			);
+			return;
+		}
 		self.matches.extend(
 			standard()
 				.iter()
 				.enumerate()
 				.filter(|(index, (text, name))| {
-					name.contains(&query)
-						|| text.contains(&query)
-						|| discord_names()[*index]
-							.2
-							.split(',')
-							.any(|alias| alias.contains(&query))
+					(explicit_tone || !table.is_variant[*index])
+						&& (name.contains(&query)
+							|| text.contains(&query)
+							|| discord_names()[*index]
+								.2
+								.split(',')
+								.any(|alias| alias.contains(&query)))
 				})
-				.map(|(index, _)| index),
+				.map(|(index, _)| {
+					if explicit_tone {
+						index
+					} else {
+						apply_skin_tone(index, self.skin_tone)
+					}
+				}),
 		);
 	}
 	fn close_gifs(&mut self, state: &mut State, commands: &mut Vec<Command>) {
@@ -718,6 +936,8 @@ impl Picker {
 			self.generation = state.generation;
 			self.open = false;
 			self.server = default_server(state, channel);
+			self.grid_cursor = None;
+			self.burst_mode = false;
 			self.query.clear();
 			self.filter();
 			if !self.pending_open {
@@ -745,6 +965,8 @@ impl Picker {
 		self.open = true;
 		self.focus = true;
 		self.tab = Tab::Emoji;
+		self.burst_mode = false;
+		self.grid_cursor = None;
 		self.server = default_server(state, Some(channel));
 		self.query.clear();
 		self.filter();
@@ -792,11 +1014,18 @@ impl Picker {
 				crate::i18n::translate("emoji-picker-show-reaction-add-reaction"),
 			)
 		});
-		if let Some(Pick::React(message, emoji)) =
-			self.popup(ui, state, channel, avatars, commands, &trigger, None)
-			&& let Some(command) = state.prepare_reaction(message, emoji)
-		{
-			commands.push(command);
+		match self.popup(ui, state, channel, avatars, commands, &trigger, None) {
+			Some(Pick::React(message, emoji)) => {
+				if let Some(command) = state.prepare_reaction(message, emoji) {
+					commands.push(command);
+				}
+			}
+			Some(Pick::ReactBurst(message, emoji)) => {
+				if let Some(command) = state.prepare_burst_reaction(message, emoji) {
+					commands.push(command);
+				}
+			}
+			_ => {}
 		}
 	}
 
@@ -814,6 +1043,8 @@ impl Picker {
 		self.open = true;
 		self.focus = true;
 		self.tab = Tab::Emoji;
+		self.burst_mode = false;
+		self.grid_cursor = None;
 		self.server = default_server(state, Some(channel));
 		self.query.clear();
 		self.filter();
@@ -932,7 +1163,13 @@ impl Picker {
 			);
 		}
 		match self.reaction {
-			Some((Target::React(message), _, _)) => Pick::React(message, emoji),
+			Some((Target::React(message), _, _)) => {
+				if self.burst_mode {
+					Pick::ReactBurst(message, emoji)
+				} else {
+					Pick::React(message, emoji)
+				}
+			}
 			Some((Target::Choose { .. }, _, _)) => Pick::Choose(Some(emoji)),
 			None => Pick::Insert(text),
 		}
@@ -1272,6 +1509,46 @@ impl Picker {
 										self.focus = true;
 									}
 								}
+								if matches!(self.reaction, Some((Target::React(_), _, _))) {
+									ui.with_layout(
+										egui::Layout::right_to_left(egui::Align::Center),
+										|ui| {
+											let burst = self.burst_mode;
+											let response = ui
+												.add(
+													egui::Button::new(
+														egui::RichText::new("✦ Super")
+															.size(12.0)
+															.color(if burst {
+																colors.accent_text
+															} else {
+																colors.text
+															}),
+													)
+													.fill(if burst {
+														colors.accent
+													} else {
+														colors.raised
+													})
+													.stroke(egui::Stroke::new(
+														1.0,
+														if burst {
+															colors.accent
+														} else {
+															colors.border
+														},
+													))
+													.corner_radius(12),
+												)
+												.on_hover_text(
+													"Toggle Super Reaction (burst; requires Nitro or bursts)",
+												);
+											if response.clicked() {
+												self.burst_mode = !self.burst_mode;
+											}
+										},
+									);
+								}
 							},
 						);
 						ui.painter().hline(
@@ -1548,7 +1825,7 @@ impl Picker {
 									.layout(egui::Layout::top_down(egui::Align::Min)),
 								|ui| {
 									ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
-									if self.reaction.is_some() && self.query.is_empty() {
+									if self.query.is_empty() && !self.choosing() {
 										ui.label(
 											crate::design::semibold(
 												ui,
@@ -1560,7 +1837,9 @@ impl Picker {
 											.color(colors.muted),
 										);
 										ui.horizontal_wrapped(|ui| {
-											for index in self.favorites() {
+											for raw_index in self.favorites() {
+												let index =
+													apply_skin_tone(raw_index, self.skin_tone);
 												let (text, name) = standard()[index];
 												let emoji = model::ReactionEmoji {
 													id: None,
@@ -1571,6 +1850,7 @@ impl Picker {
 													crate::emoji::image(ui.ctx(), text, 32.0),
 													name,
 													self.can_pick(state, &emoji, None),
+													false,
 													&colors,
 												);
 												if response.hovered() {
@@ -1587,19 +1867,93 @@ impl Picker {
 												}
 											}
 										});
-										ui.add_space(12.0);
+										ui.add_space(8.0);
 									}
 									let searching = !self.query.trim().is_empty();
+									if !searching && self.server.is_none() {
+										let mut next_category = self.unicode_category;
+										ui.horizontal(|ui| {
+											ui.spacing_mut().item_spacing.x = 2.0;
+											let all_active = self.unicode_category.is_none();
+											let all_resp = ui
+												.add(
+													egui::Button::new(
+														egui::RichText::new("All")
+															.size(11.0)
+															.color(if all_active {
+																colors.text_strong
+															} else {
+																colors.muted
+															}),
+													)
+													.fill(if all_active {
+														colors.selected
+													} else {
+														egui::Color32::TRANSPARENT
+													})
+													.corner_radius(4)
+													.min_size(egui::vec2(26.0, 24.0)),
+												)
+												.on_hover_text("All categories");
+											if all_resp.clicked() {
+												next_category = None;
+											}
+											for category in UnicodeCategory::ALL {
+												let active =
+													self.unicode_category == Some(category);
+												let (tab_rect, resp) = ui.allocate_exact_size(
+													egui::vec2(26.0, 24.0),
+													egui::Sense::click(),
+												);
+												if active || resp.hovered() || resp.has_focus() {
+													ui.painter().rect_filled(
+														tab_rect,
+														4,
+														if active {
+															colors.selected
+														} else {
+															colors.hover
+														},
+													);
+												}
+												let icon_rect = egui::Rect::from_center_size(
+													tab_rect.center(),
+													egui::Vec2::splat(16.0),
+												);
+												let img = crate::emoji::image(
+													ui.ctx(),
+													category.icon(),
+													16.0,
+												);
+												paint_emoji(
+													ui,
+													icon_rect,
+													img.as_ref(),
+													category.icon(),
+												);
+												let resp = resp.on_hover_text(category.label());
+												if resp.clicked() {
+													next_category = Some(category);
+												}
+											}
+										});
+										if next_category != self.unicode_category {
+											self.unicode_category = next_category;
+											self.filter();
+										}
+										ui.add_space(6.0);
+									}
 									let guild = self
 										.server
 										.and_then(|id| state.guilds.iter().find(|g| g.id == id));
 									let heading = if searching {
 										crate::i18n::translate("emoji-picker-popup-search-results")
+									} else if let Some(guild) = guild {
+										guild.name.clone()
+									} else if let Some(category) = self.unicode_category {
+										category.label().to_owned()
 									} else {
-										guild.map_or_else(
-											|| crate::i18n::translate("emoji-picker-popup-emoji"),
-											|g| g.name.clone(),
-										)
+										crate::i18n::translate("emoji-picker-popup-emoji")
 									};
 									ui.add(
 										egui::Label::new(
@@ -1625,6 +1979,95 @@ impl Picker {
 									};
 									let count = custom.len() + unicode.len();
 									if count == 0 {
+										self.grid_cursor = None;
+									} else if let Some(cursor) = self.grid_cursor
+										&& cursor >= count
+									{
+										self.grid_cursor = Some(count - 1);
+									}
+									let mut keyboard_activate = None;
+									if count > 0 && ui.is_enabled() {
+										ui.input_mut(|input| {
+											if input.consume_key(
+												egui::Modifiers::NONE,
+												egui::Key::ArrowDown,
+											) {
+												self.grid_cursor = Some(match self.grid_cursor {
+													None => 0,
+													Some(cur) => {
+														cur.saturating_add(columns).min(count - 1)
+													}
+												});
+												self.grid_follow = true;
+											} else if input.consume_key(
+												egui::Modifiers::NONE,
+												egui::Key::ArrowUp,
+											) {
+												if let Some(cur) = self.grid_cursor {
+													self.grid_cursor = if cur < columns {
+														None
+													} else {
+														Some(cur - columns)
+													};
+													self.grid_follow = true;
+												}
+											} else if let Some(cur) = self.grid_cursor {
+												if input.consume_key(
+													egui::Modifiers::NONE,
+													egui::Key::ArrowRight,
+												) {
+													self.grid_cursor =
+														Some((cur + 1).min(count - 1));
+													self.grid_follow = true;
+												} else if input.consume_key(
+													egui::Modifiers::NONE,
+													egui::Key::ArrowLeft,
+												) {
+													self.grid_cursor = Some(cur.saturating_sub(1));
+													self.grid_follow = true;
+												} else if input.consume_key(
+													egui::Modifiers::NONE,
+													egui::Key::Enter,
+												) {
+													keyboard_activate = Some(cur);
+												}
+											}
+										});
+									}
+									let active_cursor = self.grid_cursor;
+									let follow_cursor = std::mem::take(&mut self.grid_follow);
+									if let Some(index) = keyboard_activate {
+										let custom_emoji = custom.get(state, index);
+										let (emoji, text, unicode_text) =
+											if let Some((_, emoji)) = custom_emoji {
+												(
+													model::ReactionEmoji {
+														id: Some(emoji.id),
+														name: Some(emoji.name.clone()),
+													},
+													emoji.markup(),
+													None,
+												)
+											} else {
+												let standard_index = unicode[index - custom.len()];
+												let (text, _) = standard()[standard_index];
+												(
+													model::ReactionEmoji {
+														id: None,
+														name: Some(text.into()),
+													},
+													text.to_owned(),
+													Some(text),
+												)
+											};
+										if self.can_pick(state, &emoji, custom_emoji) {
+											if let Some(text) = unicode_text {
+												used = Some(text);
+											}
+											selected = Some(self.pick(state, emoji, text));
+										}
+									}
+									if count == 0 {
 										let text = crate::i18n::translate_if_key(if searching {
 											"emoji-picker-popup-no-matching-emoji"
 										} else if guild.is_some_and(|g| {
@@ -1646,7 +2089,13 @@ impl Picker {
 										);
 									}
 									egui::ScrollArea::vertical()
-										.id_salt(("emoji-grid", channel, self.server, &self.query))
+										.id_salt((
+											"emoji-grid",
+											channel,
+											self.server,
+											self.unicode_category,
+											&self.query,
+										))
 										.max_height(ui.available_height())
 										.auto_shrink([false, false])
 										.show_rows(
@@ -1742,6 +2191,8 @@ impl Picker {
 																&emoji,
 																custom_emoji,
 															);
+															let is_cursor =
+																active_cursor == Some(index);
 															let response = ui
 																.push_id(
 																	(
@@ -1755,11 +2206,15 @@ impl Picker {
 																			image.clone(),
 																			&code,
 																			enabled,
+																			is_cursor,
 																			&colors,
 																		)
 																	},
 																)
 																.inner;
+															if is_cursor && follow_cursor {
+																response.scroll_to_me(None);
+															}
 															let response = if !enabled {
 																response.on_hover_text(
 																	unavailable.unwrap_or_else(
@@ -1774,7 +2229,7 @@ impl Picker {
 																response
 															};
 															if response.hovered()
-																|| response.has_focus()
+																|| response.has_focus() || is_cursor
 															{
 																hovered = Some((image, name, code));
 																hovered_source =
@@ -1801,7 +2256,7 @@ impl Picker {
 							);
 						}
 
-						// Footer: hovered preview or a hint.
+						// Footer: hovered preview or a hint, plus Fitzpatrick skin-tone selector on Emoji tab.
 						ui.painter().rect_filled(
 							footer_rect,
 							egui::CornerRadius {
@@ -1867,19 +2322,35 @@ impl Picker {
 									);
 									match &hovered_gif {
 										Some(title) => {
-											ui.add(
-												egui::Label::new(
-													crate::design::semibold(ui, title, 15.0)
-														.color(colors.text_strong),
-												)
-												.truncate(),
-											);
+											ui.vertical(|ui| {
+												ui.spacing_mut().item_spacing.y = 0.0;
+												ui.add(
+													egui::Label::new(
+														crate::design::semibold(ui, title, 14.0)
+															.color(colors.text_strong),
+													)
+													.truncate(),
+												);
+												ui.add(
+													egui::Label::new(
+														egui::RichText::new(
+															"Shift+click to insert URL",
+														)
+														.size(11.0)
+														.color(colors.muted),
+													)
+													.truncate(),
+												);
+											});
 										}
 										None => {
 											ui.add(
 												egui::Label::new(
-													egui::RichText::new(crate::i18n::translate(
-														"emoji-picker-popup-click-a-gif-to-send-it-right-away",
+													egui::RichText::new(format!(
+														"{} · Shift+click to insert URL",
+														crate::i18n::translate(
+															"emoji-picker-popup-click-a-gif-to-send-it-right-away",
+														)
 													))
 													.color(colors.muted),
 												)
@@ -1889,52 +2360,136 @@ impl Picker {
 									}
 									return;
 								}
-								match &hovered {
-									Some((image, fallback, code)) => {
-										let (rect, _) = ui.allocate_exact_size(
-											egui::Vec2::splat(32.0),
-											egui::Sense::hover(),
-										);
-										paint_emoji(ui, rect, image.as_ref(), fallback);
-										ui.vertical(|ui| {
-											ui.spacing_mut().item_spacing.y = 0.0;
-											ui.add(
-												egui::Label::new(
-													crate::design::semibold(ui, code, 15.0)
-														.color(colors.text_strong),
-												)
-												.truncate(),
-											);
-											if let Some(source) = hovered_source {
+								let preview_width = (ui.available_width() - 42.0).max(40.0);
+								ui.allocate_ui_with_layout(
+									egui::vec2(preview_width, 32.0),
+									egui::Layout::left_to_right(egui::Align::Center),
+									|ui| {
+										ui.spacing_mut().item_spacing.x = 10.0;
+										match &hovered {
+											Some((image, fallback, code)) => {
+												let (rect, _) = ui.allocate_exact_size(
+													egui::Vec2::splat(32.0),
+													egui::Sense::hover(),
+												);
+												paint_emoji(ui, rect, image.as_ref(), fallback);
+												ui.vertical(|ui| {
+													ui.spacing_mut().item_spacing.y = 0.0;
+													ui.add(
+														egui::Label::new(
+															crate::design::semibold(ui, code, 15.0)
+																.color(colors.text_strong),
+														)
+														.truncate(),
+													);
+													if let Some(source) = hovered_source {
+														ui.add(
+															egui::Label::new(
+																egui::RichText::new(source)
+																	.small()
+																	.color(colors.muted),
+															)
+															.truncate(),
+														);
+													}
+												});
+											}
+											None => {
+												crate::icons::inline(
+													ui,
+													crate::icons::Icon::Smile,
+													28.0,
+													colors.muted,
+												);
 												ui.add(
 													egui::Label::new(
-														egui::RichText::new(source)
-															.small()
-															.color(colors.muted),
+														egui::RichText::new(
+															crate::i18n::translate(
+																"emoji-picker-popup-hover-an-emoji-to-preview-it",
+															),
+														)
+														.color(colors.muted),
 													)
 													.truncate(),
 												);
 											}
-										});
-									}
-									None => {
-										crate::icons::inline(
+										}
+									},
+								);
+								ui.with_layout(
+									egui::Layout::right_to_left(egui::Align::Center),
+									|ui| {
+										let sample = self.skin_tone.sample();
+										let (tone_rect, tone_resp) = ui.allocate_exact_size(
+											egui::Vec2::splat(28.0),
+											egui::Sense::click(),
+										);
+										if tone_resp.hovered() || tone_resp.has_focus() {
+											ui.painter().rect_filled(tone_rect, 6, colors.hover);
+										}
+										let img = crate::emoji::image(ui.ctx(), sample, 22.0);
+										paint_emoji(
 											ui,
-											crate::icons::Icon::Smile,
-											28.0,
-											colors.muted,
+											tone_rect.shrink(3.0),
+											img.as_ref(),
+											sample,
 										);
-										ui.add(
-											egui::Label::new(
-												egui::RichText::new(crate::i18n::translate(
-													"emoji-picker-popup-hover-an-emoji-to-preview-it",
-												))
-												.color(colors.muted),
+										let tone_resp = tone_resp.on_hover_text(format!(
+											"{} (click to change)",
+											self.skin_tone.label()
+										));
+										let mut chosen_tone = self.skin_tone;
+										egui::Popup::menu(&tone_resp)
+											.close_behavior(
+												egui::PopupCloseBehavior::CloseOnClickOutside,
 											)
-											.truncate(),
-										);
-									}
-								}
+											.show(|ui| {
+												ui.horizontal(|ui| {
+													ui.spacing_mut().item_spacing.x = 4.0;
+													for tone in SkinTone::ALL {
+														let (r, resp) = ui.allocate_exact_size(
+															egui::Vec2::splat(28.0),
+															egui::Sense::click(),
+														);
+														if tone == self.skin_tone || resp.hovered()
+														{
+															ui.painter().rect_filled(
+																r,
+																6,
+																if tone == self.skin_tone {
+																	colors.selected
+																} else {
+																	colors.hover
+																},
+															);
+														}
+														let swatch = crate::emoji::image(
+															ui.ctx(),
+															tone.sample(),
+															22.0,
+														);
+														paint_emoji(
+															ui,
+															r.shrink(3.0),
+															swatch.as_ref(),
+															tone.sample(),
+														);
+														if resp
+															.on_hover_text(tone.label())
+															.clicked()
+														{
+															chosen_tone = tone;
+															ui.close();
+														}
+													}
+												});
+											});
+										if chosen_tone != self.skin_tone {
+											self.skin_tone = chosen_tone;
+											self.filter();
+										}
+									},
+								);
 							},
 						);
 					});
@@ -1943,9 +2498,7 @@ impl Picker {
 			// Keep a form field's popout above the dialog that opened it.
 			ui.ctx().set_sublayer(ui.layer_id(), area.response.layer_id);
 		}
-		if self.reaction.is_some()
-			&& let Some(text) = used
-		{
+		if let Some(text) = used {
 			self.record(text);
 		}
 		match gif_action {
@@ -1963,8 +2516,13 @@ impl Picker {
 				state.toggle_gif_favorite(&gif);
 			}
 			Some(GifAction::Send(url)) => selected = Some(Pick::Send(url)),
+			Some(GifAction::Insert(url)) => selected = Some(Pick::Insert(url)),
 			None => {}
 		}
+		let shift_multi_insert = self.reaction.is_none()
+			&& self.tab == Tab::Emoji
+			&& ui.input(|i| i.modifiers.shift)
+			&& matches!(selected, Some(Pick::Insert(_)));
 		// Click anywhere outside the popout (except the triggers) dismisses it.
 		let clicked_outside = ui.input(|i| {
 			i.pointer.any_pressed()
@@ -1974,11 +2532,11 @@ impl Picker {
 						&& gif_trigger.is_none_or(|trigger| !trigger.rect.contains(pos))
 				})
 		});
-		self.open = !clicked_outside && selected.is_none();
+		self.open = !clicked_outside && (selected.is_none() || shift_multi_insert);
 		if !self.open {
 			self.close_gifs(state, commands);
 		}
-		if selected.is_some() {
+		if selected.is_some() && !shift_multi_insert {
 			trigger.request_focus();
 		}
 		selected
@@ -2572,7 +3130,12 @@ fn gif_grid(
 				response
 					.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
 				if response.hovered() || response.has_focus() {
-					let caption = crate::i18n::translate("emoji-picker-gif-grid-send-gif");
+					let shift = ui.input(|i| i.modifiers.shift);
+					let caption = if shift {
+						"Insert GIF URL".to_owned()
+					} else {
+						crate::i18n::translate("emoji-picker-gif-grid-send-gif")
+					};
 					let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
 					let mut job = egui::text::LayoutJob::simple_singleline(
 						caption,
@@ -2593,7 +3156,11 @@ fn gif_grid(
 				if star.as_ref().is_some_and(|star| star.clicked()) {
 					action = Some(GifAction::Toggle(gif.clone()));
 				} else if response.clicked() && !star.as_ref().is_some_and(|s| s.hovered()) {
-					action = Some(GifAction::Send(gif.url.clone()));
+					if ui.input(|i| i.modifiers.shift) {
+						action = Some(GifAction::Insert(gif.url.clone()));
+					} else {
+						action = Some(GifAction::Send(gif.url.clone()));
+					}
 				}
 			}
 		});
@@ -2630,12 +3197,13 @@ fn paint_emoji(
 	}
 }
 
-/// One grid cell: hover highlight plus the emoji image (or its name when no image exists).
+/// One grid cell: hover/keyboard highlight plus the emoji image (or its name when no image exists).
 fn cell(
 	ui: &mut egui::Ui,
 	image: Option<egui::Image<'static>>,
 	name: &str,
 	enabled: bool,
+	selected: bool,
 	colors: &crate::design::Palette,
 ) -> egui::Response {
 	let (rect, response) = ui.allocate_exact_size(
@@ -2647,7 +3215,15 @@ fn cell(
 		},
 	);
 	if ui.is_rect_visible(rect) {
-		if response.hovered() || response.has_focus() {
+		if selected {
+			ui.painter().rect_filled(rect, 6, colors.selected);
+			ui.painter().rect_stroke(
+				rect,
+				6,
+				egui::Stroke::new(1.5, colors.accent),
+				egui::StrokeKind::Inside,
+			);
+		} else if response.hovered() || response.has_focus() {
 			ui.painter().rect_filled(rect, 6, colors.hover);
 		}
 		let inner = rect.shrink(4.0);
@@ -2795,6 +3371,8 @@ mod tests {
 			.set_reactions(
 				Id(500),
 				Some(vec![model::Reaction {
+					count_details: Default::default(),
+					burst_colors: Vec::new(),
 					emoji: emoji.clone(),
 					count: 1,
 					me: false,
@@ -4128,6 +4706,8 @@ mod tests {
 				),
 			}],
 			channels: vec![model::Channel {
+				topic: None,
+				rate_limit_per_user: 0,
 				id: Id(2),
 				guild: None,
 				parent_id: None,

@@ -465,6 +465,8 @@ mod tests {
 		let channels = [(1, Some(10)), (2, Some(10)), (3, Some(20)), (4, None)]
 			.into_iter()
 			.map(|(id, guild)| Channel {
+				topic: None,
+				rate_limit_per_user: 0,
 				id: Id(id),
 				guild: guild.map(Id),
 				parent_id: None,

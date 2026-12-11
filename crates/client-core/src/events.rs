@@ -617,12 +617,18 @@ impl Event {
 				Self::ReadState(read_state::Event::Latest(entries)) => {
 					entries.capacity() * size_of::<(Id, Patch<Id>)>()
 				}
-				Self::Reactions(
-					reactions::Event::Delta { emoji, .. }
-					| reactions::Event::Cleared {
-						emoji: Some(emoji), ..
-					},
-				) => emoji.name.as_ref().map_or(0, String::capacity),
+				Self::Reactions(reactions::Event::Delta {
+					emoji,
+					burst_colors,
+					..
+				}) => {
+					emoji.name.as_ref().map_or(0, String::capacity)
+						+ burst_colors.capacity() * size_of::<String>()
+						+ burst_colors.iter().map(String::capacity).sum::<usize>()
+				}
+				Self::Reactions(reactions::Event::Cleared {
+					emoji: Some(emoji), ..
+				}) => emoji.name.as_ref().map_or(0, String::capacity),
 				Self::Reactions(reactions::Event::Read { result, .. }) => {
 					result.as_ref().map_or(0, |r| model::reaction_bytes(r))
 				}
@@ -689,7 +695,7 @@ impl Event {
 						+ threads.iter().map(Channel::bytes).sum::<usize>()
 				}
 				Self::ChannelChanged(patch) | Self::ThreadChanged { patch, .. } => {
-					[&patch.name, &patch.icon]
+					[&patch.name, &patch.icon, &patch.topic]
 						.into_iter()
 						.map(|p| match p {
 							Patch::Value(s) => s.capacity(),

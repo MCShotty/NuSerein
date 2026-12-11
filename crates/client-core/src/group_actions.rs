@@ -657,6 +657,8 @@ mod tests {
 			demo: true,
 			selected: Some(Id(10)),
 			channels: vec![model::Channel {
+				topic: None,
+				rate_limit_per_user: 0,
 				id: Id(10),
 				guild: None,
 				kind: 3,
@@ -675,6 +677,8 @@ mod tests {
 	}
 	fn patch(name: &str) -> ChannelPatch {
 		ChannelPatch {
+			topic: model::Patch::Absent,
+			rate_limit_per_user: model::Patch::Absent,
 			id: Id(10),
 			name: Patch::Value(name.into()),
 			icon: Patch::Null,

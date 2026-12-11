@@ -119,6 +119,8 @@ fn custom_reaction_loading_text(state: &mut State) -> String {
 		.set_reactions(
 			Id(600),
 			Some(vec![model::Reaction {
+				count_details: Default::default(),
+				burst_colors: Vec::new(),
 				emoji: ReactionEmoji {
 					id: Some(Id(7777)),
 					name: Some("party_parrot".into()),
@@ -184,6 +186,8 @@ fn main() {
 			Id(600),
 			Some(vec![
 				model::Reaction {
+					count_details: Default::default(),
+					burst_colors: Vec::new(),
 					emoji: model::ReactionEmoji {
 						id: None,
 						name: Some("👍".into()),
@@ -193,6 +197,8 @@ fn main() {
 					me_burst: false,
 				},
 				model::Reaction {
+					count_details: Default::default(),
+					burst_colors: Vec::new(),
 					emoji: ReactionEmoji {
 						id: None,
 						name: Some("🎉".into()),
@@ -209,6 +215,7 @@ fn main() {
 		name: Some("👍".into()),
 	};
 	let delta = |emoji: ReactionEmoji, add, burst| reactions::Event::Delta {
+		burst_colors: Vec::new(),
 		channel,
 		message: Id(600),
 		user: Id(9007),

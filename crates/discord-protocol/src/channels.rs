@@ -18,6 +18,10 @@ pub struct ChannelDto {
 	pub position: i32,
 	#[serde(default)]
 	pub name: Option<String>,
+	#[serde(default)]
+	pub topic: Option<String>,
+	#[serde(default, deserialize_with = "lossy::null_default")]
+	pub rate_limit_per_user: u32,
 	#[serde(rename = "type")]
 	pub kind: u8,
 	/// An unreadable recipient is dropped without losing the conversation.
@@ -46,6 +50,22 @@ pub struct ChannelDto {
 	pub default_sort_order: Option<u8>,
 	#[serde(default)]
 	pub default_tag_setting: Option<String>,
+}
+
+pub(crate) fn bounded_topic(topic: String) -> Option<String> {
+	if topic.trim().is_empty() {
+		return None;
+	}
+	let mut bounded: String = topic
+		.chars()
+		.filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+		.take(model::MAX_CHANNEL_TOPIC_CHARS)
+		.collect();
+	if bounded.trim().is_empty() {
+		return None;
+	}
+	bounded.shrink_to_fit();
+	Some(bounded)
 }
 
 impl ChannelDto {
@@ -86,6 +106,8 @@ impl ChannelDto {
 					.collect::<Vec<_>>()
 					.join(", ")
 			}),
+			topic: self.topic.and_then(bounded_topic),
+			rate_limit_per_user: self.rate_limit_per_user.min(model::MAX_SLOWMODE_SECONDS),
 			tags: forum::tags(
 				self.kind,
 				self.available_tags,
@@ -115,6 +137,10 @@ pub struct ChannelPatchDto {
 	pub id: Id,
 	#[serde(default)]
 	pub name: Patch<String>,
+	#[serde(default)]
+	pub topic: Patch<String>,
+	#[serde(default)]
+	pub rate_limit_per_user: Patch<u32>,
 	#[serde(default)]
 	pub parent_id: Patch<Id>,
 	#[serde(default)]
@@ -217,6 +243,16 @@ impl ChannelPatchDto {
 			last_message: self.last_message_id,
 			id: self.id,
 			name: self.name,
+			topic: match self.topic {
+				Patch::Value(topic) => bounded_topic(topic).map_or(Patch::Null, Patch::Value),
+				Patch::Null => Patch::Null,
+				Patch::Absent => Patch::Absent,
+			},
+			rate_limit_per_user: match self.rate_limit_per_user {
+				Patch::Value(seconds) => Patch::Value(seconds.min(model::MAX_SLOWMODE_SECONDS)),
+				Patch::Null => Patch::Null,
+				Patch::Absent => Patch::Absent,
+			},
 			parent_id: self.parent_id,
 			position: self.position,
 			tags: forum::patched_tags(

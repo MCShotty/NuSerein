@@ -1062,6 +1062,8 @@ mod tests {
 				emojis: None,
 			}],
 			channels: vec![model::Channel {
+				topic: None,
+				rate_limit_per_user: 0,
 				id: Id(2),
 				guild: Some(Id(9)),
 				parent_id: None,

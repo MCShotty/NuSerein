@@ -1515,6 +1515,8 @@ mod tests {
 			channels: [20, 21]
 				.into_iter()
 				.map(|id| Channel {
+					topic: None,
+					rate_limit_per_user: 0,
 					id: Id(id),
 					guild: Some(Id(1)),
 					kind: 0,
@@ -2491,6 +2493,7 @@ mod tests {
 			discriminator: 0,
 		};
 		Message {
+			forward_origin: None,
 			reply_preview: None,
 			poll: None,
 			sticker_items: Vec::new(),

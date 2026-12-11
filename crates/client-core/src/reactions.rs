@@ -159,13 +159,36 @@ pub enum Command {
 		message: Id,
 		emoji: ReactionEmoji,
 		add: bool,
+		burst: bool,
 		request: u64,
 	},
 	Users {
 		channel: Id,
 		message: Id,
 		emoji: ReactionEmoji,
+		burst: bool,
 		after: Option<Id>,
+		request: u64,
+	},
+	/// Documented: `DELETE /channels/{c}/messages/{m}/reactions` (requires `MANAGE_MESSAGES`).
+	RemoveAll {
+		channel: Id,
+		message: Id,
+		request: u64,
+	},
+	/// Documented: `DELETE /channels/{c}/messages/{m}/reactions/{emoji}` (requires `MANAGE_MESSAGES`).
+	RemoveEmoji {
+		channel: Id,
+		message: Id,
+		emoji: ReactionEmoji,
+		request: u64,
+	},
+	/// Documented: `DELETE /channels/{c}/messages/{m}/reactions/{emoji}/{user}` (requires `MANAGE_MESSAGES`).
+	RemoveUser {
+		channel: Id,
+		message: Id,
+		emoji: ReactionEmoji,
+		user: Id,
 		request: u64,
 	},
 }
@@ -177,6 +200,7 @@ pub enum Event {
 		emoji: ReactionEmoji,
 		add: bool,
 		burst: bool,
+		burst_colors: Vec<String>,
 	},
 	Cleared {
 		channel: Id,
@@ -203,6 +227,7 @@ pub enum Event {
 		channel: Id,
 		message: Id,
 		emoji: ReactionEmoji,
+		burst: bool,
 		request: u64,
 		result: Result<Vec<User>, Failure>,
 	},
@@ -215,6 +240,7 @@ pub struct ReactionUsers {
 	pub channel: Id,
 	pub message: Id,
 	pub emoji: ReactionEmoji,
+	pub burst: bool,
 	pub users: Vec<User>,
 	pub loading: bool,
 	pub exhausted: bool,
@@ -262,10 +288,32 @@ impl Reactions {
 	}
 }
 impl State {
+	/// Documented reaction moderation requires `MANAGE_MESSAGES` in a guild channel.
+	pub fn can_manage_reactions(&self, channel: Id, message: Id) -> bool {
+		self.auth == AuthState::Authenticated
+			&& self.gateway_connected
+			&& self.freshness == Freshness::Fresh
+			&& self.selected == Some(channel)
+			&& self.channel(channel).is_some_and(|c| c.guild.is_some())
+			&& !self.timeline.is_deleted(message)
+			&& self.timeline.get(message).is_some_and(|m| {
+				m.channel == channel
+					&& !m.ephemeral && m.reactions.as_ref().is_some_and(|r| !r.is_empty())
+			}) && self.permission(channel, model::permissions::MANAGE_MESSAGES) == Some(true)
+	}
 	pub fn request_reaction_users(
 		&mut self,
 		message: Id,
 		emoji: ReactionEmoji,
+		open: bool,
+	) -> Option<crate::Command> {
+		self.request_reaction_users_typed(message, emoji, false, open)
+	}
+	pub fn request_reaction_users_typed(
+		&mut self,
+		message: Id,
+		emoji: ReactionEmoji,
+		burst: bool,
 		open: bool,
 	) -> Option<crate::Command> {
 		if self.auth != AuthState::Authenticated
@@ -291,6 +339,7 @@ impl State {
 		if let Some(details) = &mut self.reactions.users
 			&& details.message == message
 			&& details.emoji.same(&emoji)
+			&& details.burst == burst
 		{
 			details.open |= open;
 			return None;
@@ -301,6 +350,7 @@ impl State {
 			channel,
 			message,
 			emoji: emoji.clone(),
+			burst,
 			users: Vec::new(),
 			loading: true,
 			exhausted: false,
@@ -313,6 +363,7 @@ impl State {
 			channel,
 			message,
 			emoji,
+			burst,
 			after: None,
 			request,
 		}))
@@ -330,6 +381,7 @@ impl State {
 			channel: details.channel,
 			message: details.message,
 			emoji: details.emoji.clone(),
+			burst: details.burst,
 			after: details.users.last().map(|user| user.id),
 			request: details.request,
 		}))
@@ -485,6 +537,22 @@ impl State {
 		message: Id,
 		emoji: ReactionEmoji,
 	) -> Option<crate::Command> {
+		self.prepare_reaction_typed(message, emoji, false)
+	}
+	/// Toggle a Super Reaction (`?type=1`, entitlement-gated `[restricted]` on Discord).
+	pub fn prepare_burst_reaction(
+		&mut self,
+		message: Id,
+		emoji: ReactionEmoji,
+	) -> Option<crate::Command> {
+		self.prepare_reaction_typed(message, emoji, true)
+	}
+	fn prepare_reaction_typed(
+		&mut self,
+		message: Id,
+		emoji: ReactionEmoji,
+		burst: bool,
+	) -> Option<crate::Command> {
 		if self.auth != AuthState::Authenticated
 			|| !self.gateway_connected
 			|| self.freshness != Freshness::Fresh
@@ -505,25 +573,53 @@ impl State {
 			self.status = "Reaction limit reached";
 			return None;
 		}
-		let add = existing.is_none_or(|r| !r.me);
+		let add = existing.is_none_or(|r| if burst { !r.me_burst } else { !r.me });
 		if !self.can_react(message, Some(&emoji), add) {
 			return None;
 		}
 		let before = reactions.clone();
 		let mut after = before.clone();
 		if let Some(reaction) = after.iter_mut().find(|r| r.emoji.same(&emoji)) {
+			let had_details = reaction.count_details.normal > 0 || reaction.count_details.burst > 0;
+			let normal = reaction.normal_count();
+			let burst_count = reaction.burst_count();
 			reaction.count = if add {
 				reaction.count.checked_add(1)?
 			} else {
 				reaction.count.saturating_sub(1)
 			};
-			reaction.me = add;
+			if burst {
+				reaction.me_burst = add;
+				if had_details || add {
+					reaction.count_details.normal = normal;
+					reaction.count_details.burst = if add {
+						burst_count.saturating_add(1)
+					} else {
+						burst_count.saturating_sub(1)
+					};
+				}
+			} else {
+				reaction.me = add;
+				if had_details {
+					reaction.count_details.normal = if add {
+						normal.saturating_add(1)
+					} else {
+						normal.saturating_sub(1)
+					};
+					reaction.count_details.burst = burst_count;
+				}
+			}
 		} else {
 			after.push(Reaction {
 				emoji: emoji.clone(),
 				count: 1,
-				me: true,
-				me_burst: false,
+				me: !burst,
+				me_burst: burst,
+				count_details: model::ReactionCountDetails {
+					normal: u32::from(!burst),
+					burst: u32::from(burst),
+				},
+				burst_colors: Vec::new(),
 			});
 		}
 		after.retain(|r| r.count > 0);
@@ -538,6 +634,102 @@ impl State {
 			message,
 			emoji,
 			add,
+			burst,
+			request,
+		}))
+	}
+	pub fn prepare_remove_all_reactions(&mut self, message: Id) -> Option<crate::Command> {
+		let channel = self.selected?;
+		if self.reactions.writing.is_some()
+			|| self.reactions.preview.is_some()
+			|| !self.can_manage_reactions(channel, message)
+		{
+			return None;
+		}
+		let before = self.timeline.get(message)?.reactions.clone()?;
+		if before.is_empty() {
+			return None;
+		}
+		self.reactions.cancel_read();
+		self.reactions.preview = Some((message, before, Vec::new()));
+		self.revision += 1;
+		self.reactions.sequence = self.reactions.sequence.wrapping_add(1);
+		let request = self.reactions.sequence;
+		self.reactions.writing = Some((message, request));
+		Some(crate::Command::Reactions(Command::RemoveAll {
+			channel,
+			message,
+			request,
+		}))
+	}
+	pub fn prepare_remove_emoji_reactions(
+		&mut self,
+		message: Id,
+		emoji: ReactionEmoji,
+	) -> Option<crate::Command> {
+		let channel = self.selected?;
+		if self.reactions.writing.is_some()
+			|| self.reactions.preview.is_some()
+			|| !emoji.valid()
+			|| emoji.name.is_none()
+			|| !self.can_manage_reactions(channel, message)
+		{
+			return None;
+		}
+		let before = self.timeline.get(message)?.reactions.clone()?;
+		if !before.iter().any(|r| r.emoji.same(&emoji)) {
+			return None;
+		}
+		let mut after = before.clone();
+		after.retain(|r| !r.emoji.same(&emoji));
+		self.reactions.cancel_read();
+		self.reactions.preview = Some((message, before, after));
+		self.revision += 1;
+		self.reactions.sequence = self.reactions.sequence.wrapping_add(1);
+		let request = self.reactions.sequence;
+		self.reactions.writing = Some((message, request));
+		Some(crate::Command::Reactions(Command::RemoveEmoji {
+			channel,
+			message,
+			emoji,
+			request,
+		}))
+	}
+	pub fn prepare_remove_user_reaction(
+		&mut self,
+		message: Id,
+		emoji: ReactionEmoji,
+		user: Id,
+	) -> Option<crate::Command> {
+		let channel = self.selected?;
+		if user.0 == 0
+			|| self.reactions.writing.is_some()
+			|| self.reactions.preview.is_some()
+			|| !emoji.valid()
+			|| emoji.name.is_none()
+			|| !self.can_manage_reactions(channel, message)
+		{
+			return None;
+		}
+		let before = self.timeline.get(message)?.reactions.clone()?;
+		if !before.iter().any(|r| r.emoji.same(&emoji)) {
+			return None;
+		}
+		if let Some(details) = self.reactions.users.as_mut()
+			&& details.message == message
+			&& details.emoji.same(&emoji)
+		{
+			details.users.retain(|u| u.id != user);
+		}
+		self.reactions.cancel_read();
+		self.reactions.sequence = self.reactions.sequence.wrapping_add(1);
+		let request = self.reactions.sequence;
+		self.reactions.writing = Some((message, request));
+		Some(crate::Command::Reactions(Command::RemoveUser {
+			channel,
+			message,
+			emoji,
+			user,
 			request,
 		}))
 	}
@@ -550,13 +742,14 @@ impl State {
 				emoji,
 				add,
 				burst,
+				burst_colors,
 			} => {
 				if !emoji.valid() || user.0 == 0 {
 					return Err("Invalid reaction delta");
 				}
 				let own = self.user.as_ref().is_some_and(|me| me.id == user);
 				self.update_reactions(channel, message, |values| {
-					apply_delta(values, &emoji, own, add, burst)
+					apply_delta(values, &emoji, own, add, burst, &burst_colors)
 				})?;
 			}
 			Event::Cleared {
@@ -685,6 +878,7 @@ impl State {
 				channel,
 				message,
 				emoji,
+				burst,
 				request,
 				result,
 			} => {
@@ -694,6 +888,7 @@ impl State {
 				if details.channel != channel
 					|| details.message != message
 					|| !details.emoji.same(&emoji)
+					|| details.burst != burst
 					|| details.request != request
 				{
 					return Ok(());
@@ -743,17 +938,21 @@ fn apply_delta(
 	own: bool,
 	add: bool,
 	burst: bool,
+	burst_colors: &[String],
 ) -> Result<(), &'static str> {
 	if let Some(reaction) = values.iter_mut().find(|r| r.emoji.same(emoji)) {
-		let me = if burst {
-			&mut reaction.me_burst
+		let already_me = if burst {
+			reaction.me_burst
 		} else {
-			&mut reaction.me
+			reaction.me
 		};
 		// Own Gateway echoes must not double-apply the optimistic toggle or a snapshot.
-		if own && *me == add {
+		if own && already_me == add {
 			return Ok(());
 		}
+		let had_details = reaction.count_details.normal > 0 || reaction.count_details.burst > 0;
+		let normal = reaction.normal_count();
+		let burst_count = reaction.burst_count();
 		reaction.count = if add {
 			reaction
 				.count
@@ -762,8 +961,37 @@ fn apply_delta(
 		} else {
 			reaction.count.saturating_sub(1)
 		};
+		if burst {
+			if had_details || add {
+				reaction.count_details.normal = normal;
+				reaction.count_details.burst = if add {
+					burst_count.saturating_add(1)
+				} else {
+					burst_count.saturating_sub(1)
+				};
+			}
+			if add && reaction.burst_colors.is_empty() && !burst_colors.is_empty() {
+				reaction.burst_colors = burst_colors
+					.iter()
+					.filter(|c| model::valid_burst_color(c))
+					.take(model::MAX_BURST_COLORS)
+					.cloned()
+					.collect();
+			}
+		} else if had_details {
+			reaction.count_details.normal = if add {
+				normal.saturating_add(1)
+			} else {
+				normal.saturating_sub(1)
+			};
+			reaction.count_details.burst = burst_count;
+		}
 		if own {
-			*me = add;
+			if burst {
+				reaction.me_burst = add;
+			} else {
+				reaction.me = add;
+			}
 		}
 	} else if add {
 		if values.len() >= model::MAX_REACTIONS {
@@ -774,6 +1002,20 @@ fn apply_delta(
 			count: 1,
 			me: own && !burst,
 			me_burst: own && burst,
+			count_details: model::ReactionCountDetails {
+				normal: u32::from(!burst),
+				burst: u32::from(burst),
+			},
+			burst_colors: if burst {
+				burst_colors
+					.iter()
+					.filter(|c| model::valid_burst_color(c))
+					.take(model::MAX_BURST_COLORS)
+					.cloned()
+					.collect()
+			} else {
+				Vec::new()
+			},
 		});
 	}
 	values.retain(|r| r.count > 0);
@@ -843,6 +1085,8 @@ mod tests {
 			name: Some("👍".into()),
 		};
 		message.reactions = Some(vec![Reaction {
+			count_details: Default::default(),
+			burst_colors: Vec::new(),
 			emoji: emoji.clone(),
 			count: 101,
 			me: false,
@@ -852,6 +1096,8 @@ mod tests {
 			selected: Some(channel),
 			user: Some(message.author.clone()),
 			channels: vec![Channel {
+				topic: None,
+				rate_limit_per_user: 0,
 				id: channel,
 				guild: None,
 				parent_id: None,
@@ -890,6 +1136,7 @@ mod tests {
 		};
 		state
 			.apply_reactions(Event::Users {
+				burst: false,
 				channel,
 				message: id,
 				emoji: emoji.clone(),
@@ -908,6 +1155,7 @@ mod tests {
 		assert_eq!(after, Id(REACTION_USER_PAGE as u64));
 		state
 			.apply_reactions(Event::Users {
+				burst: false,
 				channel,
 				message: id,
 				emoji,
@@ -941,6 +1189,8 @@ mod tests {
 				selected: Some(channel),
 				user: Some(message.author.clone()),
 				channels: vec![Channel {
+					topic: None,
+					rate_limit_per_user: 0,
 					id: channel,
 					guild: None,
 					parent_id: None,
@@ -964,6 +1214,7 @@ mod tests {
 				.insert(message.clone(), false, false)
 				.unwrap();
 			let delta = |user, emoji: &ReactionEmoji, add, burst| Event::Delta {
+				burst_colors: Vec::new(),
 				channel,
 				message: id,
 				user,
@@ -1195,6 +1446,8 @@ mod tests {
 			};
 			let snapshot = |count| {
 				vec![Reaction {
+					count_details: Default::default(),
+					burst_colors: Vec::new(),
 					emoji: emoji.clone(),
 					count,
 					me: false,
@@ -1206,6 +1459,8 @@ mod tests {
 				selected: Some(channel),
 				user: Some(message.author.clone()),
 				channels: vec![Channel {
+					topic: None,
+					rate_limit_per_user: 0,
 					id: channel,
 					guild: None,
 					parent_id: None,
@@ -1226,6 +1481,7 @@ mod tests {
 			};
 			state.timeline.insert(message, false, false).unwrap();
 			let delta = || Event::Delta {
+				burst_colors: Vec::new(),
 				channel,
 				message: id,
 				user: Id(500),
@@ -1414,6 +1670,8 @@ mod tests {
 		{
 			let mut values: Vec<_> = (1..=model::MAX_REACTIONS)
 				.map(|id| Reaction {
+					count_details: Default::default(),
+					burst_colors: Vec::new(),
 					emoji: ReactionEmoji {
 						id: Some(Id(id as u64)),
 						name: Some("x".repeat(128)),
@@ -1428,18 +1686,18 @@ mod tests {
 				name: None,
 			};
 			let before = values.clone();
-			assert!(apply_delta(&mut values, &extra, false, true, false).is_err());
+			assert!(apply_delta(&mut values, &extra, false, true, false, &[]).is_err());
 			assert_eq!(
 				values, before,
 				"a rejected new emoji cannot mutate a full list"
 			);
-			apply_delta(&mut values, &extra, false, false, false).unwrap();
+			apply_delta(&mut values, &extra, false, false, false, &[]).unwrap();
 			assert_eq!(
 				values, before,
 				"removing an unknown emoji must not create a row"
 			);
 			let existing = values[0].emoji.clone();
-			apply_delta(&mut values, &existing, false, true, false).unwrap();
+			apply_delta(&mut values, &existing, false, true, false, &[]).unwrap();
 			assert_eq!(
 				values[0].count, 2,
 				"a full list still accepts existing emoji updates"
@@ -1447,22 +1705,22 @@ mod tests {
 			assert_eq!(values.len(), model::MAX_REACTIONS);
 			values[0].count = u32::MAX;
 			let before = values.clone();
-			assert!(apply_delta(&mut values, &existing, false, true, true).is_err());
+			assert!(apply_delta(&mut values, &existing, false, true, true, &[]).is_err());
 			assert_eq!(
 				values, before,
 				"overflow must not change count or membership"
 			);
 			values[0].me = true;
-			apply_delta(&mut values, &existing, true, true, false).unwrap();
+			apply_delta(&mut values, &existing, true, true, false, &[]).unwrap();
 			assert_eq!(
 				values[0].count,
 				u32::MAX,
 				"an own echo remains idempotent at capacity"
 			);
 			values[0].count = 1;
-			apply_delta(&mut values, &existing, true, false, false).unwrap();
+			apply_delta(&mut values, &existing, true, false, false, &[]).unwrap();
 			assert!(!values.iter().any(|r| r.emoji.same(&existing)));
-			apply_delta(&mut values, &existing, true, false, false).unwrap();
+			apply_delta(&mut values, &existing, true, false, false, &[]).unwrap();
 			assert!(model::valid_reactions(&values));
 			assert_eq!(values.len(), model::MAX_REACTIONS - 1);
 		}
@@ -1497,6 +1755,8 @@ mod tests {
 				emojis: None,
 			}],
 			channels: vec![Channel {
+				topic: None,
+				rate_limit_per_user: 0,
 				id: Id(10),
 				guild: Some(Id(1)),
 				kind: 0,
@@ -1550,6 +1810,7 @@ mod tests {
 			.timeline
 			.insert(
 				Message {
+					forward_origin: None,
 					reply_preview: None,
 					poll: None,
 					sticker_items: Vec::new(),
@@ -1593,6 +1854,8 @@ mod tests {
 			.set_reactions(
 				Id(50),
 				Some(vec![Reaction {
+					count_details: Default::default(),
+					burst_colors: Vec::new(),
 					emoji: emoji.clone(),
 					count: 1,
 					me: false,
@@ -1631,6 +1894,8 @@ mod tests {
 			.set_reactions(
 				Id(50),
 				Some(vec![Reaction {
+					count_details: Default::default(),
+					burst_colors: Vec::new(),
 					emoji: emoji.clone(),
 					count: 1,
 					me: true,
@@ -1688,6 +1953,8 @@ mod tests {
 				message: Id(50),
 				request,
 				result: Ok(vec![Reaction {
+					count_details: Default::default(),
+					burst_colors: Vec::new(),
 					emoji,
 					count: 1,
 					me: true,

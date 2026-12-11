@@ -1942,6 +1942,7 @@ mod tests {
 	fn message(id: u64) -> Message {
 		Message {
 			reply_preview: None,
+			forward_origin: None,
 			poll: None,
 			flags: 0,
 			sticker_items: vec![],

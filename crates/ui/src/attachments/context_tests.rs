@@ -506,10 +506,12 @@ fn unavailable_file_card_names_the_file_without_offering_a_download() {
 	};
 	let output = ctx.run_ui(Default::default(), |ui| {
 		let mut select = crate::select::Surface::new(ui, "unavailable-file-test");
+		let mut opening = None;
 		file_card(
 			ui,
 			&file,
 			&mut DownloadUi::default(),
+			&mut opening,
 			false,
 			&mut select,
 			design::MessageCardSurface::Opaque,
@@ -611,4 +613,169 @@ fn search_preview_cards_keep_their_surface_while_chat_cards_use_tint() {
 		}
 	}
 	design::set_window_effects(original.0, original.1, original.2);
+}
+
+#[test]
+fn text_preview_cache_enforces_entry_and_byte_limits_and_parses_markdown_and_code() {
+	let mut cache = TextPreviewCache::default();
+	// Truncates single entry to MAX_TEXT_PREVIEW_BYTES (64 KiB) cleanly on UTF-8 boundaries.
+	let oversized = "a".repeat(MAX_TEXT_PREVIEW_BYTES + 1024);
+	cache.set_ready(Id(1), "main.rs".into(), oversized, true);
+	assert_eq!(cache.len(), 1);
+	let entry = cache.get(Id(1)).expect("cached entry");
+	match &entry.state {
+		TextPreviewState::Ready {
+			text,
+			truncated,
+			language,
+			tokens,
+			markdown,
+		} => {
+			assert_eq!(text.len(), MAX_TEXT_PREVIEW_BYTES);
+			assert!(*truncated);
+			assert_eq!(*language, Some(crate::highlight::Language::Rust));
+			assert!(!tokens.is_empty());
+			assert!(markdown.is_none());
+		}
+		_ => panic!("expected Ready state"),
+	}
+	// Markdown files parse rendered Formatted content and default to rendered mode.
+	cache.set_ready(
+		Id(2),
+		"README.md".into(),
+		"# Heading\n\n- **Bold** item\n".into(),
+		false,
+	);
+	let md = cache.get(Id(2)).expect("markdown entry");
+	assert!(md.render_markdown);
+	assert!(matches!(
+		&md.state,
+		TextPreviewState::Ready {
+			markdown: Some(_),
+			..
+		}
+	));
+	// LRU eviction keeps entry count <= MAX_TEXT_PREVIEW_ENTRIES (16) and total bytes <= 1 MiB.
+	for i in 10..40_u64 {
+		cache.set_ready(Id(i), format!("file_{i}.txt"), "x".repeat(48 * 1024), false);
+		assert!(cache.len() <= MAX_TEXT_PREVIEW_ENTRIES);
+		assert!(cache.total_bytes() <= MAX_TEXT_PREVIEW_CACHE_BYTES);
+	}
+	// Oldest entry evicted; newest retained.
+	assert!(cache.get(Id(1)).is_none());
+	assert!(cache.get(Id(39)).is_some());
+
+	// Binary/non-text attachments are excluded from inline text previews.
+	let pdf = Attachment {
+		filename: "report.pdf".into(),
+		content_type: Some("application/pdf".into()),
+		..attachment(false)
+	};
+	assert!(!is_previewable_text(&pdf));
+	let rs = Attachment {
+		filename: "lib.rs".into(),
+		content_type: Some("text/x-rust".into()),
+		..attachment(false)
+	};
+	assert!(is_previewable_text(&rs));
+}
+
+#[test]
+fn media_spoilers_stay_independent_and_bounded_at_512_entries() {
+	let mut spoilers = MediaSpoilers::default();
+	spoilers.reveal(Id(10), 0, 100, 42);
+	assert!(spoilers.is_revealed(Id(10), 0, 100, 42));
+	assert!(!spoilers.is_revealed(Id(10), 0, 101, 42));
+	assert!(!spoilers.is_revealed(Id(10), 1, 0, 42));
+	assert!(!spoilers.is_revealed(Id(10), 0, 100, 99));
+	for i in 0..(MAX_MEDIA_SPOILERS as u64 + 64) {
+		spoilers.reveal(Id(20), 0, i, 7);
+	}
+	assert!(!spoilers.is_revealed(Id(20), 0, 0, 7));
+	assert!(spoilers.is_revealed(Id(20), 0, MAX_MEDIA_SPOILERS as u64 + 63, 7));
+}
+
+#[test]
+fn received_image_renders_alt_badge_and_lightbox_shows_alt_caption() {
+	let ctx = egui::Context::default();
+	let mut file = attachment(false);
+	file.description = Some("Synthetic lighthouse at dusk".into());
+	let mut message = test_support::message(55, Id(1));
+	message.attachments = vec![file.clone()];
+	let mut avatars = Avatars::default();
+	let mut viewing = None;
+	let mut opening = None;
+	let mut download = DownloadUi::default();
+	let mut audio = crate::audio::AudioUi::default();
+	let mut video = crate::video::VideoUi::default();
+	let output = ctx.run_ui(
+		egui::RawInput {
+			screen_rect: Some(egui::Rect::from_min_size(
+				egui::Pos2::ZERO,
+				egui::vec2(600.0, 500.0),
+			)),
+			..Default::default()
+		},
+		|ui| {
+			let mut select = crate::select::Surface::new(ui, "alt-badge-test");
+			show(
+				ui,
+				&message,
+				&mut avatars,
+				&mut viewing,
+				&mut opening,
+				&mut download,
+				&mut audio,
+				&mut video,
+				true,
+				&mut select,
+				design::MessageCardSurface::Conversation,
+			);
+		},
+	);
+	let mut texts = Vec::new();
+	for shape in &output.shapes {
+		crate::test_ui::visual_text(&shape.shape, &mut texts);
+	}
+	output.drop_without_applying_deltas();
+	assert!(
+		texts.iter().any(|(t, _)| t == "ALT"),
+		"expected ALT pill on image with description: {texts:?}"
+	);
+
+	// Lightbox displays alt-text caption (run 2 passes so egui::Modal finishes sizing).
+	let mut lb_texts = Vec::new();
+	for _ in 0..2 {
+		lb_texts.clear();
+		let lightbox_out = ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					egui::vec2(900.0, 700.0),
+				)),
+				..Default::default()
+			},
+			|ui| {
+				let _ = viewer(
+					ui,
+					std::slice::from_ref(&file),
+					file.id,
+					&mut avatars,
+					&mut download,
+					&mut opening,
+					true,
+				);
+			},
+		);
+		for shape in &lightbox_out.shapes {
+			crate::test_ui::visual_text(&shape.shape, &mut lb_texts);
+		}
+		lightbox_out.drop_without_applying_deltas();
+	}
+	assert!(
+		lb_texts
+			.iter()
+			.any(|(t, _)| t.contains("Synthetic lighthouse at dusk")),
+		"expected alt-text caption in lightbox: {lb_texts:?}"
+	);
 }

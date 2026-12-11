@@ -139,6 +139,32 @@ fn frecency_varint(bytes: &mut &[u8]) -> Result<u64, crate::DecodeError> {
 	Err(crate::DecodeError)
 }
 
+fn sanitize_burst_colors(colors: Vec<String>) -> Vec<String> {
+	let mut cleaned: Vec<String> = colors
+		.into_iter()
+		.filter(|color| model::valid_burst_color(color))
+		.take(model::MAX_BURST_COLORS)
+		.collect();
+	for color in &mut cleaned {
+		color.shrink_to_fit();
+	}
+	cleaned.shrink_to_fit();
+	cleaned
+}
+
+#[derive(Deserialize)]
+struct ReactionWire {
+	emoji: ReactionEmoji,
+	count: u32,
+	me: bool,
+	#[serde(default)]
+	me_burst: bool,
+	#[serde(default)]
+	count_details: model::ReactionCountDetails,
+	#[serde(default)]
+	burst_colors: Vec<String>,
+}
+
 #[derive(Default)]
 pub struct ReactionList(pub Vec<Reaction>);
 impl<'de> Deserialize<'de> for ReactionList {
@@ -151,7 +177,17 @@ impl<'de> Deserialize<'de> for ReactionList {
 			}
 			fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
 				let mut items = Vec::new();
-				while let Some(item) = seq.next_element::<Reaction>()? {
+				while let Some(wire) = seq.next_element::<ReactionWire>()? {
+					let mut emoji = wire.emoji;
+					emoji.name = emoji.name.map(|name| name.as_str().to_owned());
+					let item = Reaction {
+						emoji,
+						count: wire.count,
+						me: wire.me,
+						me_burst: wire.me_burst,
+						count_details: wire.count_details,
+						burst_colors: sanitize_burst_colors(wire.burst_colors),
+					};
 					if items.len() >= model::MAX_REACTIONS || !item.emoji.valid() || item.count == 0
 					{
 						return Err(serde::de::Error::custom("Invalid reaction list"));
@@ -200,6 +236,7 @@ pub struct ReactionDelta {
 	pub user_id: Id,
 	pub emoji: ReactionEmoji,
 	pub burst: bool,
+	pub burst_colors: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -213,6 +250,8 @@ struct ReactionDeltaWire {
 	kind: Patch<u8>,
 	#[serde(default)]
 	burst: Patch<bool>,
+	#[serde(default)]
+	burst_colors: Vec<String>,
 }
 impl TryFrom<ReactionDeltaWire> for ReactionDelta {
 	type Error = &'static str;
@@ -231,6 +270,11 @@ impl TryFrom<ReactionDeltaWire> for ReactionDelta {
 			user_id: wire.user_id,
 			emoji: wire.emoji,
 			burst,
+			burst_colors: if burst {
+				sanitize_burst_colors(wire.burst_colors)
+			} else {
+				Vec::new()
+			},
 		})
 	}
 }

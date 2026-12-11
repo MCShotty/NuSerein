@@ -814,6 +814,8 @@ mod tests {
 		};
 		for (id, kind) in [(20, 2), (21, 13)] {
 			state.channels.push(model::Channel {
+				topic: None,
+				rate_limit_per_user: 0,
 				id: Id(id),
 				guild: Some(Id(10)),
 				parent_id: None,

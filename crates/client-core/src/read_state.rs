@@ -1271,6 +1271,7 @@ mod navigation_tests {
 	use model::{Channel, Message, User};
 	fn message(id: u64) -> Message {
 		Message {
+			forward_origin: None,
 			reply_preview: None,
 			poll: None,
 			sticker_items: Vec::new(),
@@ -1324,6 +1325,8 @@ mod navigation_tests {
 			freshness: Freshness::Fresh,
 			selected: Some(Id(1)),
 			channels: vec![Channel {
+				topic: None,
+				rate_limit_per_user: 0,
 				id: Id(1),
 				guild: None,
 				parent_id: None,

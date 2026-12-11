@@ -6,13 +6,15 @@ use crate::{
 use model::{Freshness, Id, Message, Patch, polls::Create};
 
 pub const MAX_VOTERS: usize = 100;
+pub const MAX_TOTAL_VOTERS: usize = 500;
+pub const MAX_VOTER_BYTES: usize = 256 * 1024;
 
 pub enum Action {
 	Create(Box<Create>),
 	Vote(Vec<u32>),
 	End,
 	Read,
-	Voters { answer: u32 },
+	Voters { answer: u32, after: Option<Id> },
 }
 pub struct Request {
 	pub channel: Id,
@@ -50,8 +52,10 @@ pub struct Voters {
 	pub answer: u32,
 	pub request: u64,
 	pub loading: bool,
+	pub exhausted: bool,
 	pub users: Vec<model::User>,
 	pub error: Option<&'static str>,
+	bytes: usize,
 }
 #[derive(Default)]
 pub struct Polls {
@@ -98,7 +102,7 @@ impl State {
 	}
 	pub fn prepare_poll(&mut self, message: Option<Id>, action: Action) -> Option<crate::Command> {
 		let channel = self.selected?;
-		if let Action::Voters { answer } = action {
+		if let Action::Voters { answer, after } = action {
 			let id = message?;
 			let source = self.timeline.get(id)?;
 			let poll = source.poll.as_ref()?;
@@ -116,21 +120,40 @@ impl State {
 			}
 			self.polls.sequence = self.polls.sequence.wrapping_add(1);
 			let request = self.polls.sequence;
-			self.polls.voters = Some(Voters {
-				channel,
-				message: id,
-				answer,
-				request,
-				loading: true,
-				users: Vec::new(),
-				error: None,
-			});
+			if after.is_some()
+				&& let Some(existing) = self.polls.voters.as_mut()
+				&& existing.channel == channel
+				&& existing.message == id
+				&& existing.answer == answer
+			{
+				if existing.loading
+					|| existing.exhausted
+					|| existing.users.len() >= MAX_TOTAL_VOTERS
+				{
+					return None;
+				}
+				existing.loading = true;
+				existing.error = None;
+				existing.request = request;
+			} else {
+				self.polls.voters = Some(Voters {
+					channel,
+					message: id,
+					answer,
+					request,
+					loading: true,
+					exhausted: false,
+					users: Vec::new(),
+					error: None,
+					bytes: 0,
+				});
+			}
 			return Some(crate::Command::Polls(Request {
 				channel,
 				message: Some(id),
 				request,
 				nonce: String::new(),
-				action: Action::Voters { answer },
+				action: Action::Voters { answer, after },
 			}));
 		}
 		if self.polls.pending.is_some() {
@@ -280,11 +303,30 @@ impl State {
 				}
 				match result {
 					Ok(mut users) => {
+						let full_page = users.len() >= MAX_VOTERS;
 						users.truncate(MAX_VOTERS);
 						if let Some(roster) = self.polls.voters.as_mut() {
 							roster.loading = false;
-							roster.users = users;
 							roster.error = None;
+							let mut appended = false;
+							for user in users {
+								if roster.users.len() >= MAX_TOTAL_VOTERS {
+									break;
+								}
+								if !roster.users.iter().any(|known| known.id == user.id) {
+									let bytes =
+										std::mem::size_of::<model::User>() + user.heap_bytes();
+									if roster.bytes.saturating_add(bytes) > MAX_VOTER_BYTES {
+										roster.exhausted = true;
+										break;
+									}
+									roster.bytes += bytes;
+									roster.users.push(user);
+									appended = true;
+								}
+							}
+							roster.exhausted |=
+								!full_page || !appended || roster.users.len() >= MAX_TOTAL_VOTERS;
 						}
 					}
 					Err(failure) if failure.ends_session() && failure != Failure::Capacity => {
@@ -294,7 +336,6 @@ impl State {
 					Err(_) => {
 						if let Some(roster) = self.polls.voters.as_mut() {
 							roster.loading = false;
-							roster.users.clear();
 							roster.error = Some("Could not load poll voters.");
 						}
 					}
@@ -370,6 +411,8 @@ mod tests {
 				cosmetics: None,
 			}),
 			channels: vec![model::Channel {
+				topic: None,
+				rate_limit_per_user: 0,
 				id: Id(10),
 				guild: None,
 				kind: 1,
@@ -445,6 +488,8 @@ mod tests {
 				cosmetics: None,
 			}),
 			channels: vec![model::Channel {
+				topic: None,
+				rate_limit_per_user: 0,
 				id: Id(10),
 				guild: None,
 				kind: 1,
@@ -476,6 +521,7 @@ mod tests {
 			],
 		};
 		let msg = model::Message {
+			forward_origin: None,
 			id: Id(50),
 			channel: Id(10),
 			author: state.user.clone().unwrap(),
@@ -513,12 +559,22 @@ mod tests {
 		// Unknown answer ID is rejected.
 		assert!(
 			state
-				.prepare_poll(Some(Id(50)), Action::Voters { answer: 99 })
+				.prepare_poll(
+					Some(Id(50)),
+					Action::Voters {
+						after: None,
+						answer: 99
+					}
+				)
 				.is_none()
 		);
-		let Some(crate::Command::Polls(req)) =
-			state.prepare_poll(Some(Id(50)), Action::Voters { answer: 1 })
-		else {
+		let Some(crate::Command::Polls(req)) = state.prepare_poll(
+			Some(Id(50)),
+			Action::Voters {
+				after: None,
+				answer: 1,
+			},
+		) else {
 			panic!("voters request")
 		};
 		assert!(state.polls.voters.as_ref().is_some_and(|v| v.loading));

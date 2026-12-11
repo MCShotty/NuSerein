@@ -8,6 +8,7 @@ pub const MANAGE_EVENTS: u128 = 1 << 33;
 pub const CREATE_EVENTS: u128 = 1 << 44;
 pub const SEND_POLLS: u128 = 1 << 49;
 pub const SET_VOICE_CHANNEL_STATUS: u128 = 1 << 48;
+pub const BYPASS_SLOWMODE: u128 = 1 << 47;
 pub const SEND_VOICE_MESSAGES: u128 = 1 << 46;
 pub const ADMINISTRATOR: u128 = 1 << 3;
 pub const KICK_MEMBERS: u128 = 1 << 1;

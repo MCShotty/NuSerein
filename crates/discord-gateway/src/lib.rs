@@ -189,6 +189,7 @@ fn reaction_event(
 						emoji: delta.emoji,
 						add: name == "MESSAGE_REACTION_ADD",
 						burst: delta.burst,
+						burst_colors: delta.burst_colors,
 					});
 				}
 			}
@@ -3852,7 +3853,7 @@ mod tests {
 		] {
 			let event = reaction_event(name, &serde_json::to_vec(&wire).unwrap(), true).unwrap();
 			assert!(matches!(event, ReactionEvent::Delta {
-				channel: Id(2), message: Id(3), user: Id(4), emoji, add, burst: true,
+				channel: Id(2), message: Id(3), user: Id(4), emoji, add, burst: true, ..
 			} if add == adding && emoji.id == Some(Id(5)) && emoji.name.is_none()));
 		}
 		for fields in [
@@ -4402,7 +4403,7 @@ mod tests {
                     if let Event::Reactions(reaction)=&event {
                         let change=reaction_changes.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
                         match reaction {
-                            client_core::reactions::Event::Delta{channel,message,user,emoji,add,burst} => {
+                            client_core::reactions::Event::Delta{channel,message,user,emoji,add,burst,..} => {
                                 assert!(change < 2);
                                 assert_eq!((*channel,*message,*user),(Id(4),Id(9),Id(1)));
                                 assert_eq!(*add,change==0);

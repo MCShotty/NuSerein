@@ -1477,6 +1477,8 @@ mod tests {
 		message.reactions = Some(
 			(0..20)
 				.map(|id| model::Reaction {
+					count_details: Default::default(),
+					burst_colors: Vec::new(),
 					emoji: model::ReactionEmoji {
 						id: Some(Id(100 + id)),
 						name: Some("test".into()),
