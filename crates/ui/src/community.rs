@@ -49,6 +49,7 @@ pub(super) struct CommunityUi {
 	requested_stage: Option<Id>,
 	audience_page: usize,
 	end_stage_confirm: bool,
+	stage_notify_everyone: bool,
 	inputs: Option<TextInputStates>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -442,6 +443,7 @@ impl CommunityUi {
 			self.inputs = None;
 			self.stage_topic = topic;
 			self.stage_event = event;
+			self.stage_notify_everyone = false;
 			self.stage_draft_channel = Some(channel);
 		}
 		self.end_stage_confirm = false;
@@ -1899,6 +1901,7 @@ impl CommunityUi {
 		ui: &mut egui::Ui,
 		state: &mut State,
 		channel: Id,
+		avatars: &mut crate::avatars::Avatars,
 		commands: &mut Vec<Command>,
 	) {
 		if !state.is_stage(channel) || !state.can_view(channel) {
@@ -2129,6 +2132,147 @@ impl CommunityUi {
 			let moderator =
 				state.permission(channel, model::permissions::MUTE_MEMBERS) == Some(true);
 			let own = state.user.as_ref().map(|u| u.id);
+			let requests: Vec<_> = state
+				.voice
+				.roster
+				.iter()
+				.filter(|r| {
+					r.channel == channel
+						&& Some(r.participant.user) != own
+						&& matches!(
+							r.participant.stage,
+							StageParticipation::Audience { requested: true }
+						)
+				})
+				.take(64)
+				.map(|r| {
+					let name = r
+						.member
+						.as_ref()
+						.map(|m| m.nick.as_deref().unwrap_or(&m.user.name).to_owned())
+						.unwrap_or_else(|| r.participant.user.to_string());
+					let user = r.member.as_ref().map(|m| m.user.clone());
+					let is_mod = state.user_is_stage_moderator(channel, r.participant.user);
+					(r.participant, user, name, is_mod)
+				})
+				.collect();
+			if moderator {
+				let req_label = crate::i18n::translate_args(
+					"stage-requests-heading",
+					&[("count", &requests.len().to_string())],
+				);
+				let req_id = egui::Id::unique(("stage-requests-open", self.generation, channel));
+				if section_disclosure(ui, req_id, &req_label) {
+					if requests.is_empty() {
+						ui.small(crate::i18n::translate("stage-requests-empty"));
+					} else {
+						for (p, user, name, is_mod) in &requests {
+							stage_action_row(ui, |ui| {
+								if let Some(user) = user {
+									avatars.show(ui, user, 22.0, state.demo);
+								} else {
+									crate::design::avatar(ui, name, 22.0);
+								}
+								crate::design::truncated_label(ui, name);
+								if *is_mod {
+									stage_mod_badge(ui);
+								}
+								if stage_button(ui, ready, "stage-invite-to-speak", true) {
+									submit(
+										state,
+										guild,
+										Action::StageVoice {
+											channel,
+											call_request,
+											change: StageVoiceChange::Invite(p.user),
+										},
+										commands,
+									);
+								}
+								if stage_button(ui, ready, "stage-dismiss-request", false) {
+									submit(
+										state,
+										guild,
+										Action::StageVoice {
+											channel,
+											call_request,
+											change: StageVoiceChange::DismissRequest(p.user),
+										},
+										commands,
+									);
+								}
+							});
+						}
+					}
+				}
+			}
+			let audience_total = state
+				.voice
+				.roster
+				.iter()
+				.filter(|r| {
+					r.channel == channel
+						&& matches!(r.participant.stage, StageParticipation::Audience { .. })
+				})
+				.count();
+			if audience_total > 0 {
+				let aud_label = crate::i18n::translate_args(
+					"stage-audience-heading",
+					&[("count", &audience_total.to_string())],
+				);
+				let aud_id =
+					egui::Id::unique(("stage-audience-grid-open", self.generation, channel));
+				if section_disclosure(ui, aud_id, &aud_label) {
+					let listeners: Vec<_> = state
+						.voice
+						.roster
+						.iter()
+						.filter(|r| {
+							r.channel == channel
+								&& matches!(
+									r.participant.stage,
+									StageParticipation::Audience { .. }
+								)
+						})
+						.take(48)
+						.map(|r| {
+							let name = r
+								.member
+								.as_ref()
+								.map(|m| m.nick.as_deref().unwrap_or(&m.user.name).to_owned())
+								.unwrap_or_else(|| r.participant.user.to_string());
+							let user = r.member.as_ref().map(|m| m.user.clone());
+							let is_mod = state.user_is_stage_moderator(channel, r.participant.user);
+							(user, name, is_mod)
+						})
+						.collect();
+					ui.horizontal_wrapped(|ui| {
+						ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+						for (user, name, is_mod) in &listeners {
+							ui.allocate_ui_with_layout(
+								egui::vec2(72.0, 56.0),
+								egui::Layout::top_down(egui::Align::Center),
+								|ui| {
+									if let Some(user) = user {
+										avatars.show(ui, user, 28.0, state.demo);
+									} else {
+										crate::design::avatar(ui, name, 28.0);
+									}
+									ui.add(
+										egui::Label::new(
+											egui::RichText::new(name).size(11.0).color(colors.text),
+										)
+										.truncate(),
+									);
+									if *is_mod {
+										stage_mod_badge(ui);
+									}
+								},
+							);
+						}
+					});
+				}
+			}
 			let total = state
 				.voice
 				.roster
@@ -2151,6 +2295,7 @@ impl CommunityUi {
 							.as_ref()
 							.map(|m| m.nick.as_deref().unwrap_or(&m.user.name).to_owned())
 							.unwrap_or_else(|| r.participant.user.to_string()),
+						state.user_is_stage_moderator(channel, r.participant.user),
 					)
 				})
 				.collect::<Vec<_>>();
@@ -2186,9 +2331,12 @@ impl CommunityUi {
 				egui::ScrollArea::vertical()
 					.max_height(140.0)
 					.show(ui, |ui| {
-						for (p, name) in participants {
+						for (p, name, is_mod) in participants {
 							stage_action_row(ui, |ui| {
 								crate::design::truncated_label(ui, name);
+								if is_mod {
+									stage_mod_badge(ui);
+								}
 								ui.small(crate::i18n::translate(match p.stage {
 									StageParticipation::Speaker => "stage-speaker",
 									StageParticipation::Invited => "stage-invitation-pending",
@@ -2223,6 +2371,23 @@ impl CommunityUi {
 											} else {
 												StageVoiceChange::Invite(p.user)
 											},
+										},
+										commands,
+									);
+								}
+								if moderator
+									&& matches!(
+										p.stage,
+										StageParticipation::Audience { requested: true }
+									) && stage_button(ui, ready, "stage-dismiss-request", false)
+								{
+									submit(
+										state,
+										guild,
+										Action::StageVoice {
+											channel,
+											call_request,
+											change: StageVoiceChange::DismissRequest(p.user),
 										},
 										commands,
 									);
@@ -2351,6 +2516,15 @@ impl CommunityUi {
 			{
 				self.stage_dirty = true;
 			}
+			if !exists {
+				ui.add_space(4.0);
+				crate::design::switch(
+					ui,
+					"stage-notify-everyone",
+					Some("stage-notify-everyone-desc"),
+					&mut self.stage_notify_everyone,
+				);
+			}
 			if let Some(error) = state.community.error {
 				ui.colored_label(crate::design::palette(ui).danger, error);
 			}
@@ -2398,6 +2572,7 @@ impl CommunityUi {
 					channel,
 					topic: self.stage_topic.trim().to_owned(),
 					event: self.stage_event,
+					send_start_notification: self.stage_notify_everyone,
 				}
 			};
 			let allowed = state.community_action_allowed(guild, &action);
@@ -2436,6 +2611,7 @@ impl CommunityUi {
 					.map(|s| s.topic.clone())
 					.unwrap_or_default();
 				self.stage_event = None;
+				self.stage_notify_everyone = false;
 				self.stage_dirty = false;
 				self.inputs = None;
 			}
@@ -2445,6 +2621,21 @@ impl CommunityUi {
 			self.stage_channel = None;
 		}
 	}
+}
+
+fn stage_mod_badge(ui: &mut egui::Ui) {
+	let colors = crate::design::palette(ui);
+	egui::Frame::new()
+		.fill(colors.accent.gamma_multiply(0.22))
+		.corner_radius(4)
+		.inner_margin(egui::Margin::symmetric(5, 1))
+		.show(ui, |ui| {
+			ui.label(
+				egui::RichText::new(crate::i18n::translate("stage-moderator-badge"))
+					.size(10.0)
+					.color(colors.accent),
+			);
+		});
 }
 
 // An enabled scope gets only the remainder of a wrapping row. On a narrow
@@ -3067,7 +3258,15 @@ mod tests {
 					events,
 					..Default::default()
 				},
-				|ui| view.stage_controls(ui, state, Id(90), &mut commands),
+				|ui| {
+					view.stage_controls(
+						ui,
+						state,
+						Id(90),
+						&mut crate::avatars::Avatars::default(),
+						&mut commands,
+					)
+				},
 			);
 			output.textures_delta.clear();
 			let mut text = vec![];

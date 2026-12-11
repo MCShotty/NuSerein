@@ -118,6 +118,7 @@ impl<'de> Deserialize<'de> for ThreadUpdate {
 				name: wire.name,
 				topic: wire.topic,
 				rate_limit_per_user: wire.rate_limit_per_user,
+				user_limit: model::Patch::Absent,
 				nsfw: wire.nsfw,
 				last_pin_timestamp: model::Patch::Absent,
 				parent_id: wire.parent_id,

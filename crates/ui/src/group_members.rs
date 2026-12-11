@@ -710,6 +710,7 @@ mod tests {
 				recipients: vec![],
 				last_message: Some(Id(5000 - i)),
 				rate_limit_per_user: 0,
+				user_limit: 0,
 				nsfw: false,
 				last_pin_timestamp: None,
 				member_list_id: None,

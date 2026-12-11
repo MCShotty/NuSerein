@@ -482,6 +482,7 @@ mod tests {
 				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
+				user_limit: 0,
 				id: Id(id),
 				guild: guild.map(Id),
 				parent_id: None,
@@ -1075,6 +1076,7 @@ mod tests {
 			content: model::Patch::Absent,
 			mentions: model::Patch::Absent,
 			edited: model::Patch::Null,
+			call: model::Patch::Absent,
 			embeds: model::Patch::Value(vec![model::Embed {
 				kind: "rich".into(),
 				title: Some("Example".into()),

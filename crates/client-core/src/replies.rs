@@ -796,6 +796,7 @@ mod tests {
 	fn message(id: u64) -> Message {
 		Message {
 			forward_origin: None,
+			call: None,
 			reply_preview: None,
 			poll: None,
 			sticker_items: Vec::new(),
@@ -854,6 +855,7 @@ mod tests {
 					last_pin_timestamp: None,
 					topic: None,
 					rate_limit_per_user: 0,
+					user_limit: 0,
 					id: Id(id),
 					guild: None,
 					parent_id: None,
@@ -1271,6 +1273,7 @@ mod tests {
 				reactions: model::Patch::Absent,
 				mentions: model::Patch::Absent,
 				edited: model::Patch::Absent,
+				call: model::Patch::Absent,
 				embeds: model::Patch::Absent,
 				embeds_suppressed: model::Patch::Absent,
 				attachments: model::Patch::Absent,
@@ -1520,6 +1523,7 @@ mod tests {
 				reactions: model::Patch::Absent,
 				mentions: model::Patch::Absent,
 				edited: model::Patch::Absent,
+				call: model::Patch::Absent,
 				embeds: model::Patch::Absent,
 				embeds_suppressed: model::Patch::Absent,
 				attachments: model::Patch::Absent,

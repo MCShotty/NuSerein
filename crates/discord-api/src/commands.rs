@@ -1288,6 +1288,7 @@ impl DiscordApi {
 						content: model::Patch::Absent,
 						mentions: model::Patch::Absent,
 						edited: model::Patch::Absent,
+						call: model::Patch::Absent,
 						attachments: model::Patch::Absent,
 					}),
 					Err(failure) => Event::Failure(failure),
@@ -1295,6 +1296,15 @@ impl DiscordApi {
 			}
 			Command::SendTyping(channel) => {
 				let _ = self.send_typing(channel).await;
+				Event::Typing(client_core::typing::Signal {
+					channel: Id(0),
+					user: Id(0),
+					timestamp: 0,
+					member: None,
+				})
+			}
+			Command::SetCallRegion { channel, region } => {
+				let _ = self.set_call_region(channel, region.as_deref()).await;
 				Event::Typing(client_core::typing::Signal {
 					channel: Id(0),
 					user: Id(0),

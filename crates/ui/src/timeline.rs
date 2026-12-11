@@ -44,6 +44,7 @@ pub struct TimelineView {
 	pub(super) extension_actions: std::sync::Arc<Vec<crate::extensions_ui::MenuAction>>,
 	pub(super) extension_request: Option<(crate::extensions_ui::MenuAction, String)>,
 	pub(super) user_action: Option<crate::user_menu::Action>,
+	pub(super) call_history_join: Option<Id>,
 	pub(super) resend_pending: Option<String>,
 	pub(super) restore_pending: Option<String>,
 	/// A failed own row the reader dismissed this frame.
@@ -497,6 +498,28 @@ fn system_icon(kind: u8, colors: &crate::design::Palette) -> (crate::icons::Icon
 		44 => (Icon::ShoppingCart, colors.accent),
 		46 => (Icon::ChartBar, colors.muted),
 		_ => (Icon::Help, colors.muted),
+	}
+}
+
+fn format_call_duration(seconds: u64) -> String {
+	if seconds < 60 {
+		format!("{seconds}s")
+	} else if seconds < 3600 {
+		let mins = seconds / 60;
+		let rem = seconds % 60;
+		if rem == 0 {
+			format!("{mins}m")
+		} else {
+			format!("{mins}m {rem}s")
+		}
+	} else {
+		let hours = seconds / 3600;
+		let mins = (seconds % 3600) / 60;
+		if mins == 0 {
+			format!("{hours}h")
+		} else {
+			format!("{hours}h {mins}m")
+		}
 	}
 }
 /// "N messages · last activity" summary for a thread row, built from synced metadata only.
@@ -4956,6 +4979,7 @@ mod tests {
 				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
+				user_limit: 0,
 				id: Id(20),
 				guild: None,
 				parent_id: None,
@@ -5698,6 +5722,7 @@ mod tests {
 				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
+				user_limit: 0,
 				id: Id(20),
 				guild: None,
 				parent_id: None,
@@ -6078,6 +6103,7 @@ mod tests {
 	fn text_message(id: u64) -> Message {
 		Message {
 			forward_origin: None,
+			call: None,
 			reply_preview: None,
 			poll: None,
 			sticker_items: vec![],
@@ -8456,6 +8482,7 @@ mod tests {
 					last_pin_timestamp: None,
 					topic: None,
 					rate_limit_per_user: 0,
+					user_limit: 0,
 					id: Id(20),
 					guild: None,
 					parent_id: None,
@@ -8595,6 +8622,7 @@ mod tests {
 				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
+				user_limit: 0,
 				id: Id(id),
 				guild: Some(Id(guild)),
 				parent_id: None,
@@ -8879,6 +8907,7 @@ mod tests {
 					last_pin_timestamp: None,
 					topic: None,
 					rate_limit_per_user: 0,
+					user_limit: 0,
 					id: Id(20),
 					guild: None,
 					parent_id: None,
@@ -8983,6 +9012,7 @@ mod tests {
 				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
+				user_limit: 0,
 				id: Id(20),
 				guild: None,
 				parent_id: None,
@@ -9091,6 +9121,7 @@ mod tests {
 				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
+				user_limit: 0,
 				id: Id(20),
 				guild: None,
 				parent_id: None,
@@ -9335,6 +9366,7 @@ mod tests {
 				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
+				user_limit: 0,
 				id: Id(20),
 				guild: None,
 				parent_id: None,
@@ -10644,6 +10676,7 @@ mod tests {
 	fn check_channel_rename_heights() {
 		let message = Message {
 			forward_origin: None,
+			call: None,
 			reply_preview: None,
 			poll: None,
 			sticker_items: vec![],
@@ -10703,6 +10736,7 @@ mod tests {
 			last_pin_timestamp: None,
 			topic: None,
 			rate_limit_per_user: 0,
+			user_limit: 0,
 			id: Id(4),
 			guild: Some(Id(5)),
 			name: "a".into(),
@@ -10799,6 +10833,7 @@ mod tests {
 				last_pin_timestamp: model::Patch::Absent,
 				topic: model::Patch::Absent,
 				rate_limit_per_user: model::Patch::Absent,
+				user_limit: model::Patch::Absent,
 				id: Id(4),
 				name: model::Patch::Value("a-much-longer-channel-reference".into()),
 				last_message: model::Patch::Absent,
@@ -10833,6 +10868,7 @@ mod tests {
 	fn same_id_revision_reset_does_not_reuse_reveal_or_height() {
 		let mut message = Message {
 			forward_origin: None,
+			call: None,
 			reply_preview: None,
 			poll: None,
 			sticker_items: vec![],
@@ -10939,6 +10975,7 @@ mod tests {
 		}
 		let mut message = Message {
 			forward_origin: None,
+			call: None,
 			reply_preview: None,
 			poll: None,
 			sticker_items: vec![],
@@ -11383,6 +11420,7 @@ mod tests {
 				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
+				user_limit: 0,
 				id: Id(channel),
 				guild: None,
 				parent_id: None,
@@ -11601,6 +11639,7 @@ mod tests {
 			last_pin_timestamp: None,
 			topic: None,
 			rate_limit_per_user: 0,
+			user_limit: 0,
 			icon: None,
 			last_message: None,
 			id: Id(77),

@@ -697,9 +697,11 @@ fn publish_capture(
 		(crate::activity::level_db(&frame.pcm) + 100.0) as u16,
 		Ordering::Relaxed,
 	);
-	let audible = streams
-		.input_gate
-		.apply(&mut frame.pcm, processing.sensitivity_db);
+	let audible = streams.input_gate.apply_mode(
+		&mut frame.pcm,
+		processing.sensitivity_db,
+		processing.auto_sensitivity,
+	);
 	if preview {
 		u64::from(streams.output.push(frame.pcm).is_err())
 	} else if audible {

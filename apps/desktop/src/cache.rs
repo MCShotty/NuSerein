@@ -998,6 +998,8 @@ impl Cache {
 					+ value.voice_output.as_ref().map_or(0, String::capacity)
 					+ value.media_output.as_ref().map_or(0, String::capacity)
 					+ value.expanded_folders.capacity() * size_of::<u64>()
+					+ value.stream_volumes.capacity() * size_of::<(u64, u16)>()
+					+ value.stream_muted.capacity() * size_of::<u64>()
 					+ model::KeybindAction::ALL
 						.into_iter()
 						.map(|action| value.keybinds.chord(action).key.capacity())
@@ -6172,6 +6174,7 @@ mod tests {
 			channels: vec![model::Channel {
 				topic: None,
 				rate_limit_per_user: 0,
+				user_limit: 0,
 				id: channel,
 				guild: None,
 				parent_id: None,

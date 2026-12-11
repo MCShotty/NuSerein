@@ -4710,6 +4710,7 @@ mod tests {
 				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
+				user_limit: 0,
 				id: Id(2),
 				guild: None,
 				parent_id: None,

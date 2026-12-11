@@ -405,6 +405,7 @@ mod tests {
 		Message {
 			reply_preview: None,
 			forward_origin: None,
+			call: None,
 			poll: None,
 			flags: 0,
 			sticker_items: vec![],

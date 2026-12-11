@@ -394,6 +394,7 @@ mod tests {
 				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
+				user_limit: 0,
 				id: Id(3),
 				guild: Some(Id(2)),
 				parent_id: None,

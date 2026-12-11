@@ -1269,6 +1269,7 @@ fn channel(id: u64, kind: u8, parent: Option<Id>) -> Channel {
 		last_pin_timestamp: None,
 		topic: None,
 		rate_limit_per_user: 0,
+		user_limit: 0,
 		id: Id(id),
 		guild: Some(Id(10)),
 		parent_id: parent,
@@ -1286,6 +1287,7 @@ fn channel(id: u64, kind: u8, parent: Option<Id>) -> Channel {
 fn message(id: u64, channel: Id) -> Message {
 	Message {
 		forward_origin: None,
+		call: None,
 		reply_preview: None,
 		poll: None,
 		sticker_items: Vec::new(),
@@ -2262,6 +2264,7 @@ fn revoked_view_cannot_return_through_stale_gateway_content_or_old_history() {
 					reactions: Patch::Absent,
 					mentions: Patch::Absent,
 					edited: Patch::Absent,
+					call: model::Patch::Absent,
 					embeds: Patch::Absent,
 					embeds_suppressed: Patch::Absent,
 					attachments: Patch::Absent,
@@ -2457,6 +2460,7 @@ fn deleting_an_unassigned_role_prunes_its_overwrites_and_invalidates_cached_deci
 							last_pin_timestamp: model::Patch::Absent,
 							topic: model::Patch::Absent,
 							rate_limit_per_user: model::Patch::Absent,
+							user_limit: model::Patch::Absent,
 							icon: model::Patch::Absent,
 							id: Id(30),
 							parent_id: Patch::Value(parent),

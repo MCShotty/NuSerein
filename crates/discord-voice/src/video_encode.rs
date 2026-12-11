@@ -70,6 +70,8 @@ pub(crate) struct Config {
 	pub max_bytes: usize,
 	pub profile: Profile,
 	pub codec: VideoCodec,
+	/// Prefer FFmpeg's libopenh264 software encoder when H.264 is selected.
+	pub openh264: bool,
 	pub adapter: Option<model::VideoAdapter>,
 	/// Set only after receiver 10-bit compatibility is established. Codec availability is insufficient.
 	pub hdr: Option<HdrEncoding>,
@@ -375,6 +377,9 @@ impl Encoder {
 		control: Arc<AtomicBool>,
 	) -> Result<Self, &'static str> {
 		config.picture_bytes()?;
+		if config.openh264 && config.codec == VideoCodec::H264 {
+			return Self::open_controlled(config, Backend::Software, control);
+		}
 		try_backends(config.codec, None, |backend| {
 			Self::open_controlled(config, backend, control.clone())
 		})
@@ -387,6 +392,9 @@ impl Encoder {
 		control: Arc<AtomicBool>,
 	) -> Result<Self, &'static str> {
 		config.picture_bytes()?;
+		if config.openh264 && config.codec == VideoCodec::H264 {
+			return Err("OpenH264 software encoding uses the CPU path");
+		}
 		if config.hdr.is_some() {
 			return Err("HDR capture retains the existing CPU conversion path");
 		}
@@ -1013,6 +1021,7 @@ mod tests {
 		max_bytes: 128 * 1024,
 		profile: Profile::Baseline,
 		codec: VideoCodec::H264,
+		openh264: false,
 		adapter: None,
 		hdr: None,
 	};

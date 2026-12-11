@@ -896,6 +896,13 @@ impl State {
 						Patch::Null => channel.rate_limit_per_user = 0,
 						Patch::Absent => {}
 					}
+					match patch.user_limit {
+						Patch::Value(limit) => {
+							channel.user_limit = limit.min(model::MAX_USER_LIMIT);
+						}
+						Patch::Null => channel.user_limit = 0,
+						Patch::Absent => {}
+					}
 					match patch.nsfw {
 						Patch::Value(nsfw) => channel.nsfw = nsfw,
 						Patch::Null => channel.nsfw = false,

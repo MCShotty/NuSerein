@@ -937,6 +937,9 @@ mod tests {
 					participants: vec![],
 					camera: false,
 					watching: None,
+					stream_viewers: Vec::new(),
+					watched_stream_viewers: Vec::new(),
+					watched_stream_paused: false,
 					error: None,
 					reconnecting: None,
 				});

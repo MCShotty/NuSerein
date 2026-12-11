@@ -130,6 +130,11 @@ pub struct StreamPreview {
 }
 /// Automatic rejoins after joined media drops before the call fails.
 pub const MAX_REJOIN_ATTEMPTS: u8 = 3;
+/// Bounded simultaneous incoming DM / Group DM calls tracked independently.
+pub const MAX_INCOMING_CALLS: usize = 8;
+/// Bounded Go Live viewers retained per stream.
+pub const MAX_STREAM_VIEWERS: usize = 128;
+
 pub struct Call {
 	pub channel: Id,
 	pub guild: Option<Id>,
@@ -153,6 +158,12 @@ pub struct Call {
 	pub camera: bool,
 	/// Participant whose screen share this device explicitly chose to watch.
 	pub watching: Option<Id>,
+	/// Viewers currently watching this user's outgoing Go Live stream (`STREAM_UPDATE`).
+	pub stream_viewers: Vec<Id>,
+	/// Viewers currently watching the watched Go Live stream (`STREAM_UPDATE`).
+	pub watched_stream_viewers: Vec<Id>,
+	/// Service-reported pause state of the watched Go Live stream (`STREAM_UPDATE`).
+	pub watched_stream_paused: bool,
 	pub error: Option<&'static str>,
 	/// Automatic rejoin after joined media dropped: the attempt (1-based) and why it dropped.
 	/// Cleared once the replacement session connects.
@@ -188,7 +199,12 @@ pub struct State {
 	pub active: Option<Call>,
 	/// Last released local request: service departure or local-only abandonment.
 	pub departed: Option<(Id, u64)>,
+	/// Primary incoming call (always mirrors `incoming_calls.first().copied()`).
 	pub incoming: Option<Id>,
+	/// All simultaneous active incoming DM / Group DM calls (bounded to `MAX_INCOMING_CALLS`).
+	pub incoming_calls: Vec<Id>,
+	/// Incoming calls locally ignored without sending `stop-ringing` (bounded to `MAX_INCOMING_CALLS`).
+	ignored_incoming: Vec<Id>,
 	/// One explicit outgoing attempt, confirmed only by service ringing recipients.
 	outgoing: Option<(Id, u64, bool)>,
 	/// Known service calls, independent of ringing and this device's media session.
@@ -197,6 +213,8 @@ pub struct State {
 	pub(crate) dm_participants: Vec<(Id, Vec<Participant>)>,
 	/// Service-confirmed ringing, at most 64 calls with 64 recipient IDs each.
 	pub(crate) dm_ringing: Vec<(Id, Vec<Id>)>,
+	/// Last reported or overridden DM / Group DM call voice regions, bounded to `MAX_DM_CALLS`.
+	pub(crate) dm_call_regions: Vec<(Id, String)>,
 	pub ring_error: Option<(Id, u64, &'static str)>,
 	pub roster: Vec<RosterEntry>,
 	/// Ephemeral server-provided channel text; independent of this device's joined call.
@@ -209,6 +227,15 @@ pub struct State {
 	sequence: u64,
 }
 impl State {
+	pub(crate) fn sync_incoming(&mut self) {
+		self.incoming = self.incoming_calls.first().copied();
+	}
+	pub fn dm_call_region(&self, channel: Id) -> Option<&str> {
+		self.dm_call_regions
+			.iter()
+			.find(|(id, _)| *id == channel)
+			.map(|(_, region)| region.as_str())
+	}
 	/// Bounded, retained private-call membership across conversations.
 	pub fn dm_call_participants(&self) -> impl Iterator<Item = (Id, &[Participant])> {
 		self.dm_participants
@@ -334,6 +361,7 @@ pub enum Event {
 	TakenOver {
 		channel: Id,
 		request: u64,
+		moved: bool,
 	},
 	Departed {
 		channel: Id,
@@ -348,6 +376,7 @@ pub enum Event {
 		channel: Id,
 		ringing: Option<Vec<Id>>,
 		participants: Option<Vec<Participant>>,
+		region: Option<String>,
 		unavailable: bool,
 	},
 	Deleted {
@@ -443,6 +472,7 @@ impl Event {
 			Self::Call {
 				ringing,
 				participants,
+				region,
 				..
 			} => {
 				ringing
@@ -451,6 +481,7 @@ impl Event {
 					+ participants
 						.as_ref()
 						.map_or(0, |v| v.capacity() * size_of::<Participant>())
+					+ region.as_ref().map_or(0, String::capacity)
 			}
 			Self::State {
 				session, member, ..
@@ -848,13 +879,16 @@ impl ClientState {
 			deafened,
 			camera: false,
 			watching: None,
+			stream_viewers: Vec::new(),
+			watched_stream_viewers: Vec::new(),
+			watched_stream_paused: false,
 			participants,
 			error: None,
 			reconnecting: None,
 		});
-		if self.voice.incoming == Some(channel) {
-			self.voice.incoming = None;
-		}
+		self.voice.incoming_calls.retain(|id| *id != channel);
+		self.voice.ignored_incoming.retain(|id| *id != channel);
+		self.voice.sync_incoming();
 		Some(crate::Command::Voice(Command::Join {
 			channel,
 			request,
@@ -887,6 +921,9 @@ impl ClientState {
 			call.phase = Phase::Connecting;
 			call.camera = false;
 			call.watching = None;
+			call.stream_viewers.clear();
+			call.watched_stream_viewers.clear();
+			call.watched_stream_paused = false;
 			call.reconnecting = Some((attempt, reason));
 			if is_stage {
 				call.stage = StageParticipation::Unknown;
@@ -986,9 +1023,78 @@ impl ClientState {
 		}))
 	}
 	pub fn decline_call(&mut self) -> Option<crate::Command> {
-		Some(crate::Command::Voice(Command::Decline {
-			channel: self.voice.incoming.take()?,
-		}))
+		let channel = self.voice.incoming?;
+		self.decline_incoming_call(channel)
+	}
+	/// Decline a specific incoming DM / Group DM call, sending `stop-ringing`.
+	pub fn decline_incoming_call(&mut self, channel: Id) -> Option<crate::Command> {
+		if !self.voice.incoming_calls.contains(&channel) && self.voice.incoming != Some(channel) {
+			return None;
+		}
+		self.voice.incoming_calls.retain(|id| *id != channel);
+		self.voice.ignored_incoming.retain(|id| *id != channel);
+		self.voice.sync_incoming();
+		Some(crate::Command::Voice(Command::Decline { channel }))
+	}
+	/// Silence an incoming DM / Group DM ring locally without sending `stop-ringing`.
+	pub fn ignore_incoming_call(&mut self, channel: Id) -> bool {
+		if !self.voice.incoming_calls.contains(&channel) && self.voice.incoming != Some(channel) {
+			return false;
+		}
+		self.voice.incoming_calls.retain(|id| *id != channel);
+		if !self.voice.ignored_incoming.contains(&channel) {
+			if self.voice.ignored_incoming.len() >= MAX_INCOMING_CALLS {
+				self.voice.ignored_incoming.remove(0);
+			}
+			self.voice.ignored_incoming.push(channel);
+		}
+		self.voice.sync_incoming();
+		true
+	}
+	/// Override the voice region for an active DM / Group DM call (`PATCH /channels/{id}/call`).
+	pub fn set_dm_call_region(
+		&mut self,
+		channel: Id,
+		region: Option<String>,
+	) -> Option<crate::Command> {
+		let valid_dm = self
+			.channel(channel)
+			.is_some_and(|c| c.guild.is_none() && matches!(c.kind, 1 | 3));
+		let in_call = self
+			.voice
+			.active
+			.as_ref()
+			.is_some_and(|call| call.channel == channel && call.guild.is_none());
+		if !valid_dm || !in_call {
+			return None;
+		}
+		if let Some(ref region) = region
+			&& (region.is_empty()
+				|| region.len() > 64
+				|| !region
+					.bytes()
+					.all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+		{
+			return None;
+		}
+		self.remember_dm_call_region(channel, region.clone());
+		if self.demo {
+			return None;
+		}
+		if self.auth != AuthState::Authenticated || !self.gateway_connected {
+			return None;
+		}
+		Some(crate::Command::SetCallRegion { channel, region })
+	}
+	fn remember_dm_call_region(&mut self, channel: Id, region: Option<String>) {
+		self.voice.dm_call_regions.retain(|(id, _)| *id != channel);
+		if let Some(mut region) = region {
+			region.shrink_to_fit();
+			while self.voice.dm_call_regions.len() >= MAX_DM_CALLS {
+				self.voice.dm_call_regions.remove(0);
+			}
+			self.voice.dm_call_regions.push((channel, region));
+		}
 	}
 	pub fn set_call_camera(&mut self, enabled: bool) -> Option<crate::Command> {
 		let call = self.voice.active.as_ref()?;
@@ -1023,11 +1129,15 @@ impl ClientState {
 			return None;
 		}
 		call.watching = Some(streamer);
+		call.watched_stream_viewers.clear();
+		call.watched_stream_paused = false;
 		Some(())
 	}
 	pub fn stop_watching(&mut self) {
 		if let Some(call) = &mut self.voice.active {
 			call.watching = None;
+			call.watched_stream_viewers.clear();
+			call.watched_stream_paused = false;
 		}
 	}
 	pub fn apply_voice(&mut self, event: Event) {
@@ -1047,7 +1157,9 @@ impl ClientState {
 					self.voice.ring_error = Some((channel, request, message));
 				}
 			}
-			Event::TakenOver { channel, request } => {
+			Event::TakenOver {
+				channel, request, ..
+			} => {
 				if self
 					.voice
 					.active
@@ -1098,6 +1210,7 @@ impl ClientState {
 				channel,
 				ringing,
 				participants,
+				region,
 				unavailable,
 			} => {
 				if self.auth != AuthState::Authenticated
@@ -1134,8 +1247,12 @@ impl ClientState {
 						let evicted = self.voice.dm_calls.remove(0);
 						self.voice.dm_participants.retain(|(id, _)| *id != evicted);
 						self.voice.dm_ringing.retain(|(id, _)| *id != evicted);
+						self.voice.dm_call_regions.retain(|(id, _)| *id != evicted);
 					}
 					self.voice.dm_calls.push(channel);
+				}
+				if let Some(region) = region {
+					self.remember_dm_call_region(channel, Some(region));
 				}
 				if let Some(ringing) = ringing {
 					// Service call updates have no request ID; only a current explicit
@@ -1166,12 +1283,17 @@ impl ClientState {
 							.as_ref()
 							.is_none_or(|c| c.channel != channel)
 					{
-						if self.voice.incoming.is_none() {
-							self.voice.incoming = Some(channel);
+						if !self.voice.ignored_incoming.contains(&channel)
+							&& !self.voice.incoming_calls.contains(&channel)
+							&& self.voice.incoming_calls.len() < MAX_INCOMING_CALLS
+						{
+							self.voice.incoming_calls.push(channel);
 						}
-					} else if self.voice.incoming == Some(channel) {
-						self.voice.incoming = None;
+					} else {
+						self.voice.incoming_calls.retain(|id| *id != channel);
+						self.voice.ignored_incoming.retain(|id| *id != channel);
 					}
+					self.voice.sync_incoming();
 					self.voice.dm_ringing.retain(|(id, _)| *id != channel);
 					let mut retained = Vec::with_capacity(MAX_PARTICIPANTS);
 					retained.extend(ringing);
@@ -1194,6 +1316,8 @@ impl ClientState {
 							!participants.iter().any(|p| p.user == user && p.streaming)
 						}) {
 							call.watching = None;
+							call.watched_stream_viewers.clear();
+							call.watched_stream_paused = false;
 						}
 					}
 					self.remember_dm_participants(channel, participants);
@@ -1470,16 +1594,72 @@ impl ClientState {
 					call.phase = Phase::Failed;
 					call.camera = false;
 					call.watching = None;
+					call.stream_viewers.clear();
+					call.watched_stream_viewers.clear();
+					call.watched_stream_paused = false;
 					call.reconnecting = None;
 					call.error.get_or_insert(message);
 					call.participants.clear();
 				}
 			}
+			Event::Stream {
+				channel,
+				request,
+				event,
+				..
+			} => {
+				if let Some(call) = &mut self.voice.active
+					&& call.channel == channel
+					&& call.request == request
+				{
+					match event {
+						screen::Event::Updated { mut viewers, .. } => {
+							viewers.truncate(MAX_STREAM_VIEWERS);
+							viewers.shrink_to_fit();
+							call.stream_viewers = viewers;
+						}
+						screen::Event::Deleted { .. } | screen::Event::Failed(_) => {
+							call.stream_viewers.clear();
+						}
+						_ => {}
+					}
+				}
+			}
+			Event::Watch {
+				channel,
+				request,
+				streamer,
+				event,
+				..
+			} => {
+				if let Some(call) = &mut self.voice.active
+					&& call.channel == channel
+					&& call.request == request
+					&& call.watching == Some(streamer)
+				{
+					match event {
+						screen::Event::Updated {
+							paused,
+							mut viewers,
+						} => {
+							viewers.truncate(MAX_STREAM_VIEWERS);
+							viewers.shrink_to_fit();
+							call.watched_stream_viewers = viewers;
+							if let Some(paused) = paused {
+								call.watched_stream_paused = paused;
+							}
+						}
+						screen::Event::Deleted { .. } | screen::Event::Failed(_) => {
+							call.watched_stream_viewers.clear();
+							call.watched_stream_paused = false;
+						}
+						_ => {}
+					}
+				}
+			}
 			Event::SessionConfirmed { .. }
 			| Event::SessionConfirmationFailed { .. }
-			| Event::Server { .. }
-			| Event::Stream { .. }
-			| Event::Watch { .. } => {} // The desktop consumes negotiation material; core never retains it.
+			| Event::Server { .. } => {} // The desktop consumes negotiation material; core never retains it.
 		}
 	}
 	fn update_roster(&mut self, entry: RosterEntry) -> bool {
@@ -1556,6 +1736,8 @@ impl ClientState {
 				.is_some_and(|w| !call.participants.iter().any(|p| p.user == w && p.streaming))
 			{
 				call.watching = None;
+				call.watched_stream_viewers.clear();
+				call.watched_stream_paused = false;
 			}
 			if call.participants.len() > call.media_mode.participant_limit() {
 				self.disconnect_voice("Voice channel exceeds the bounded participant limit");
@@ -1589,6 +1771,7 @@ impl ClientState {
 		}
 		self.voice.dm_participants.retain(|(id, _)| *id != channel);
 		self.voice.dm_ringing.retain(|(id, _)| *id != channel);
+		self.voice.dm_call_regions.retain(|(id, _)| *id != channel);
 		self.voice.roster.retain(|r| r.channel != channel);
 		if self
 			.voice
@@ -1598,9 +1781,9 @@ impl ClientState {
 		{
 			self.voice.preview = None;
 		}
-		if self.voice.incoming == Some(channel) {
-			self.voice.incoming = None;
-		}
+		self.voice.incoming_calls.retain(|id| *id != channel);
+		self.voice.ignored_incoming.retain(|id| *id != channel);
+		self.voice.sync_incoming();
 		if self
 			.voice
 			.active
@@ -1620,14 +1803,20 @@ impl ClientState {
 		self.voice.dm_calls.clear();
 		self.voice.dm_participants.clear();
 		self.voice.dm_ringing.clear();
+		self.voice.dm_call_regions.clear();
 		self.voice.ring_error = None;
 		self.voice.roster.clear();
 		self.voice.preview = None;
-		self.voice.incoming = None;
+		self.voice.incoming_calls.clear();
+		self.voice.ignored_incoming.clear();
+		self.voice.sync_incoming();
 		if let Some(call) = &mut self.voice.active {
 			call.phase = Phase::Failed;
 			call.camera = false;
 			call.watching = None;
+			call.stream_viewers.clear();
+			call.watched_stream_viewers.clear();
+			call.watched_stream_paused = false;
 			call.reconnecting = None;
 			call.error.get_or_insert(reason);
 			call.participants.clear();
@@ -1672,6 +1861,7 @@ mod tests {
 				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
+				user_limit: 0,
 				id: Id(20),
 				guild: Some(Id(10)),
 				kind: 2,
@@ -1868,16 +2058,19 @@ mod tests {
 		state.apply_voice(Event::TakenOver {
 			channel: Id(20),
 			request: request + 1,
+			moved: false,
 		});
 		assert!(state.voice.active.is_some());
 		state.apply_voice(Event::TakenOver {
 			channel: Id(21),
 			request,
+			moved: false,
 		});
 		assert!(state.voice.active.is_some());
 		state.apply_voice(Event::TakenOver {
 			channel: Id(20),
 			request,
+			moved: false,
 		});
 		assert!(state.voice.active.is_none());
 		assert!(state.voice.outgoing.is_none());
@@ -1889,6 +2082,7 @@ mod tests {
 		state.apply_voice(Event::TakenOver {
 			channel: Id(20),
 			request,
+			moved: false,
 		});
 		assert_eq!(state.voice.active.as_ref().unwrap().request, next);
 	}
@@ -2015,6 +2209,7 @@ mod tests {
 						last_pin_timestamp: None,
 						topic: None,
 						rate_limit_per_user: 0,
+						user_limit: 0,
 						id: Id(id),
 						guild: Some(Id(10)),
 						kind: 2,
@@ -2305,6 +2500,7 @@ mod tests {
 						last_pin_timestamp: None,
 						topic: None,
 						rate_limit_per_user: 0,
+						user_limit: 0,
 						id: Id(id),
 						guild: Some(Id(10)),
 						kind: 2,
@@ -2463,6 +2659,7 @@ mod tests {
 				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
+				user_limit: 0,
 				last_message: None,
 				id: Id(2),
 				name: "DM".into(),
@@ -2502,6 +2699,7 @@ mod tests {
 				channel: Id(id),
 				ringing: Some(vec![Id(3)]),
 				participants: None,
+				region: None,
 				unavailable: false,
 			});
 		}
@@ -2602,6 +2800,7 @@ mod tests {
 				channel: Id(2),
 				ringing: Some(vec![Id(1)]),
 				participants: None,
+				region: None,
 				unavailable: false,
 			});
 			assert_eq!(state.voice.incoming, Some(Id(2)));
@@ -2763,6 +2962,7 @@ mod tests {
 					last_pin_timestamp: None,
 					topic: None,
 					rate_limit_per_user: 0,
+					user_limit: 0,
 					last_message: None,
 					id: Id(2),
 					name: "DM".into(),
@@ -2804,6 +3004,7 @@ mod tests {
 				channel: Id(2),
 				ringing: Some(vec![Id(1)]),
 				participants: Some(vec![peer]),
+				region: None,
 				unavailable: false,
 			});
 			assert!(state.voice.active.is_none());
@@ -2863,6 +3064,7 @@ mod tests {
 			channel: Id(2),
 			ringing: Some(ringing.to_vec()),
 			participants: None,
+			region: None,
 			unavailable: false,
 		});
 	}
@@ -2984,6 +3186,7 @@ mod tests {
 							video: false,
 							streaming: false,
 						}]),
+						region: None,
 						unavailable: false,
 					}),
 					"stale-request" => state.voice.active.as_mut().unwrap().request += 1,
@@ -3083,5 +3286,167 @@ mod tests {
 		assert!(cleared.is_empty());
 		state.apply_voice_status_set(voice_channel, cleared, clear_req, Ok(()));
 		assert!(state.voice_channel_status(voice_channel).is_none());
+	}
+
+	#[test]
+	fn multi_incoming_calls_ignore_ring_and_dm_call_region() {
+		let mut state = stream_preview_state();
+		let mut dms = Vec::new();
+		for i in 100u64..110 {
+			state.channels.push(Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
+				topic: None,
+				rate_limit_per_user: 0,
+				user_limit: 0,
+				id: Id(i),
+				guild: None,
+				kind: 1,
+				name: format!("DM {i}"),
+				last_message: None,
+				parent_id: None,
+				position: i as i32,
+				recipients: vec![User {
+					member_avatar: None,
+					username: None,
+					id: Id(i + 1000),
+					name: format!("peer{i}"),
+					avatar: None,
+					webhook: false,
+					kind: Default::default(),
+					discriminator: 0,
+					primary_guild: None,
+					cosmetics: None,
+				}],
+				icon: None,
+				member_list_id: None,
+				tags: None,
+				message_count: None,
+			});
+			dms.push(Id(i));
+		}
+		// Up to MAX_INCOMING_CALLS simultaneous incoming calls are tracked.
+		for &ch in &dms {
+			state.apply_voice(Event::Call {
+				channel: ch,
+				ringing: Some(vec![Id(1)]),
+				participants: Some(vec![]),
+				unavailable: false,
+				region: Some("us-east".into()),
+			});
+		}
+		assert_eq!(state.voice.incoming_calls.len(), MAX_INCOMING_CALLS);
+		assert_eq!(state.voice.incoming, Some(Id(100)));
+		assert_eq!(state.voice.dm_call_region(Id(100)), Some("us-east"));
+
+		// Ignoring a ring removes it locally WITHOUT sending stop-ringing, and re-ringing stays ignored.
+		assert!(state.ignore_incoming_call(Id(100)));
+		assert!(!state.voice.incoming_calls.contains(&Id(100)));
+		assert_eq!(state.voice.incoming, Some(Id(101)));
+		state.apply_voice(Event::Call {
+			channel: Id(100),
+			ringing: Some(vec![Id(1)]),
+			participants: Some(vec![]),
+			unavailable: false,
+			region: None,
+		});
+		assert!(!state.voice.incoming_calls.contains(&Id(100)));
+
+		// Declining another call emits Command::Decline.
+		assert!(matches!(
+			state.decline_incoming_call(Id(101)),
+			Some(crate::Command::Voice(Command::Decline { channel: Id(101) }))
+		));
+
+		// DM call region override requires an active call on that channel.
+		assert!(
+			state
+				.set_dm_call_region(Id(102), Some("rotterdam".into()))
+				.is_none()
+		);
+		assert!(state.start_call(Id(102), false).is_some());
+		let cmd = state.set_dm_call_region(Id(102), Some("rotterdam".into()));
+		assert!(matches!(
+			cmd,
+			Some(crate::Command::SetCallRegion {
+				channel: Id(102),
+				region: Some(ref r),
+			}) if r == "rotterdam"
+		));
+		assert_eq!(state.voice.dm_call_region(Id(102)), Some("rotterdam"));
+	}
+
+	#[test]
+	fn stream_update_viewers_dm_soundboard_and_priority_speaker() {
+		let mut state = stream_preview_state();
+		let dm = Id(22);
+		state.channels.push(Channel {
+			nsfw: false,
+			last_pin_timestamp: None,
+			topic: None,
+			rate_limit_per_user: 0,
+			user_limit: 0,
+			id: dm,
+			guild: None,
+			kind: 1,
+			name: "DM".into(),
+			last_message: None,
+			parent_id: None,
+			position: 0,
+			recipients: vec![User {
+				member_avatar: None,
+				username: None,
+				id: Id(2),
+				name: "Peer".into(),
+				avatar: None,
+				webhook: false,
+				kind: Default::default(),
+				discriminator: 0,
+				primary_guild: None,
+				cosmetics: None,
+			}],
+			icon: None,
+			member_list_id: None,
+			tags: None,
+			message_count: None,
+		});
+		assert!(state.start_call(dm, false).is_some());
+		let request = state.voice.active.as_ref().unwrap().request;
+		state.voice.active.as_mut().unwrap().phase = Phase::Connected;
+		// Soundboard works in DM / Group DM calls (guild == None).
+		assert_eq!(state.soundboard_call_channel(), Some((dm, None)));
+		// DM calls allow Priority Speaker by default (no guild permission restriction).
+		assert!(state.can_priority_speaker(dm));
+
+		// STREAM_UPDATE updates local stream viewer_ids.
+		state.apply_voice(Event::Stream {
+			channel: dm,
+			request,
+			stream_request: 1,
+			event: crate::screen::Event::Updated {
+				paused: Some(false),
+				viewers: vec![Id(2), Id(3)],
+			},
+		});
+		assert_eq!(
+			state.voice.active.as_ref().unwrap().stream_viewers,
+			vec![Id(2), Id(3)]
+		);
+
+		// STREAM_UPDATE on watched stream updates watched_stream_viewers and paused state.
+		state.voice.active.as_mut().unwrap().watching = Some(Id(2));
+		state.apply_voice(Event::Watch {
+			channel: dm,
+			request,
+			stream_request: 2,
+			streamer: Id(2),
+			event: crate::screen::Event::Updated {
+				paused: Some(true),
+				viewers: vec![Id(1), Id(4)],
+			},
+		});
+		let call = state.voice.active.as_ref().unwrap();
+		assert!(call.watched_stream_paused);
+		assert_eq!(call.watched_stream_viewers, vec![Id(1), Id(4)]);
 	}
 }

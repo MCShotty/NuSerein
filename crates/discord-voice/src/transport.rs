@@ -7,7 +7,7 @@ use crate::{
 	diagnostics::{Signal, Video},
 	video_receive::{
 		Admission, DecoderQueue, Encoded, MAX_SOURCES, Receivers, SourceLifetime, VideoSink, admit,
-		pli, remove as remove_decoder, retain_sources, spawn_decoder_on_adapter,
+		pli, remove as remove_decoder, retain_sources, spawn_decoder_with_hardware,
 	},
 };
 use client_core::voice::VoiceConnection;
@@ -444,7 +444,13 @@ async fn run_inner(
 	let video_settings = controls.borrow().video;
 	let outgoing_codec = video_settings.codec;
 	let (decoder, lost) = match remote_video
-		.map(|sink| spawn_decoder_on_adapter(sink, controls.borrow().video_adapter))
+		.map(|sink| {
+			spawn_decoder_with_hardware(
+				sink,
+				controls.borrow().video_adapter,
+				video_settings.hardware_decode,
+			)
+		})
 		.transpose()?
 	{
 		Some((decoder, lost)) => (Some(decoder), Some(lost)),
@@ -505,6 +511,8 @@ async fn run_inner(
 	let mut resume_attempts = 0u8;
 	let mut heard = false;
 	let mut speaking = false;
+	let mut speaking_flags = 0u8;
+	let mut disabled_video = [0u64; 64];
 	let mut silence = 0u8;
 	// Capture is mono; a mono stream halves Opus work and decodes identically on stereo receivers.
 	let mut encoder = Encoder::new(48_000, Channels::Mono, Application::Voip)
@@ -692,14 +700,15 @@ async fn run_inner(
 					crate::activity::hold_at(latest.as_ref().map_or(0.0, |frame| frame.iter().filter(|s| s.is_finite()).map(|s| s*s).sum()),local_activity,control.activity_threshold_db)
 				} else {0};
 				let mut active=enabled && !control.muted && !control.deafened && (!stage || control.stage_speaker) && latest.is_some();
-				if active && !speaking {json_send(&mut ws,json!({"op":5,"d":{"speaking":1,"delay":0,"ssrc":ssrc}})).await?;speaking=true;}
+				let desired_flags = if control.priority_speaking { 5u8 } else { 1u8 };
+				if active && (!speaking || speaking_flags != desired_flags) {json_send(&mut ws,json!({"op":5,"d":{"speaking":desired_flags,"delay":0,"ssrc":ssrc}})).await?;speaking=true;speaking_flags=desired_flags;}
 				// Speaking notification can await the websocket: recheck privacy before encoding.
 				let current=*controls.borrow();
 				if current.capture_generation!=control.capture_generation || current.muted || current.deafened || (stage && !current.stage_speaker) {
 					active=false;latest=None;local_activity=0;
 					let _=capture_pacer.next(&capture,false,false,current.capture_generation);
 				}
-				if stage && !current.stage_speaker && speaking {json_send(&mut ws,json!({"op":5,"d":{"speaking":0,"delay":0,"ssrc":ssrc}})).await?;speaking=false;silence=0;}
+				if stage && !current.stage_speaker && speaking {json_send(&mut ws,json!({"op":5,"d":{"speaking":0,"delay":0,"ssrc":ssrc}})).await?;speaking=false;speaking_flags=0;silence=0;}
 				if !active && speaking && silence==0 {silence=5;}
 				if enabled && (active || silence>0) && (!stage || current.stage_speaker) {
 					let start = metrics.start();
@@ -714,23 +723,62 @@ async fn run_inner(
 					metrics.finish(crate::diagnostics::Stage::Encode, start);
 					if let Some(socket)=&udp {udp_failures.send(socket,&wire,"Voice UDP send failed")?;}
 					sequence=sequence.wrapping_add(1);
-					if !active && silence==0 {json_send(&mut ws,json!({"op":5,"d":{"speaking":0,"delay":0,"ssrc":ssrc}})).await?;speaking=false;}
+					if !active && silence==0 {json_send(&mut ws,json!({"op":5,"d":{"speaking":0,"delay":0,"ssrc":ssrc}})).await?;speaking=false;speaking_flags=0;}
 					if active {silence=0;}
+				}
+				if control.disabled_video_users != disabled_video {
+					if let Some(decoder) = &decoder {
+						for user in control.disabled_video_users {
+							if user != 0 && !disabled_video.contains(&user) {
+								remove_decoder(decoder, user);
+								receivers.require_keyframe(user);
+							}
+						}
+					}
+					for user in disabled_video {
+						if user != 0 && !control.disabled_video_users.contains(&user) {
+							receivers.require_keyframe(user);
+						}
+					}
+					disabled_video = control.disabled_video_users;
 				}
 				timestamp=timestamp.wrapping_add(960);
 				let mut drops = 0;
 				if enabled && !control.deafened {
 					if stalled {mixer.clear();}
 					let start = metrics.start();
-					let (mut frame,remote_audio)=mixer.pop_with_volumes(&control.user_volumes);
+					let local_speaking = local_activity > 0;
+					let local_priority = local_speaking && control.priority_speaking;
+					let (mut frame,remote_audio,aux_duck)=mixer.pop_with_attenuation(&control.user_volumes,local_speaking,local_priority,control.attenuation);
 					// Keep the auxiliary stream close to live even if this clock misses a tick.
 					if let Some(aux)=&stream_audio && let Some(extra)=stream_playout.next(aux,control.stream_volume,true,stalled) {
 						match &mut frame {
-							Some(mixed)=>for (out,sample) in mixed.iter_mut().zip(extra.iter()) {*out=(*out+sample).clamp(-1.0,1.0);},
-							None=>frame=Some(extra),
+							Some(mixed)=>for (out,sample) in mixed.iter_mut().zip(extra.iter()) {*out=(*out+sample*aux_duck).clamp(-1.0,1.0);},
+							None=>{
+								let mut scaled=extra;
+								if aux_duck < 1.0 {for sample in &mut scaled {*sample*=aux_duck;}}
+								frame=Some(scaled);
+							}
 						}
 					}
-					if let Some(effects)=&effects {effects.mix(&mut frame);}
+					if let Some(effects)=&effects {
+						if aux_duck < 1.0 {
+							let mut fx = None;
+							effects.mix(&mut fx);
+							if let Some(fx) = fx {
+								match &mut frame {
+									Some(mixed) => for (out, sample) in mixed.iter_mut().zip(fx.iter()) { *out = (*out + sample * aux_duck).clamp(-1.0, 1.0); },
+									None => {
+										let mut scaled = fx;
+										for sample in &mut scaled { *sample *= aux_duck; }
+										frame = Some(scaled);
+									}
+								}
+							}
+						} else {
+							effects.mix(&mut frame);
+						}
+					}
 					metrics.finish(crate::diagnostics::Stage::Mix, start);
 					if let Some(frame)=frame {drops = u64::from(playback.try_send(frame).is_err());}
 					if !heard && remote_audio {heard=true;emit(Status::RemoteAudio).map_err(|_|"Call interface closed")?;}
@@ -788,6 +836,7 @@ async fn run_inner(
 					let codec=receive_codec(rtp.payload_type).expect("video payload");
 					connection.received_video_codec=Some(codec);
 					let Some((user,frame))=receivers.push_codec(rtp.ssrc,rtp.sequence,rtp.timestamp,rtp.marker,&rtp.payload,codec) else{continue;};
+					if disabled_video.contains(&user) {receivers.require_keyframe(user);continue;}
 					if !stage && !dave.contains(user) {metrics.video(Video::NotReady,1);continue;}
 					let Ok(data)=(if stage {Ok(frame)}else{dave.session.decrypt(user,davey::MediaType::VIDEO,&frame)}) else{receivers.require_keyframe(user);metrics.video(Video::DecryptFailed,1);continue;};
 					let Ok(data)=crate::video::prepare_received(data,codec) else{if let Some(error)=malformed_video(&mut receivers,decoder,user){emit(Status::RemoteVideoFailed{user,error}).map_err(|_|"Call interface closed")?;}metrics.video(Video::Rejected,1);continue;};
@@ -875,12 +924,15 @@ async fn run_inner(
 							5=>{
 								let user=id(data,"user_id")?;
 								if user!=credentials.user.0 && (stage || dave.contains(user)) {
+									let speaking_bits = data["speaking"].as_u64().unwrap_or(0);
 									if stage {
 										let speaking=number(data,"speaking")?;if speaking>7{return Err("Invalid Stage speaking flags");}
 										if speaking==0 {mixer.remove(user);stage_sources.retain(|id|*id!=user);continue;}
 										admit_stage_source(&mut stage_sources,user)?;
 									}
-									let value=u32::try_from(number(data,"ssrc")?).map_err(|_|"Invalid voice SSRC")?;mixer.announce(user,value)?;
+									let value=u32::try_from(number(data,"ssrc")?).map_err(|_|"Invalid voice SSRC")?;
+									mixer.announce(user,value)?;
+									mixer.set_priority(user, (speaking_bits & 4) != 0);
 								}
 							},
 							11=>{
@@ -1486,6 +1538,7 @@ pub async fn run_stream(
 			None,
 			None,
 			None,
+			true,
 			emit,
 			url,
 			false,
@@ -1513,6 +1566,18 @@ pub async fn watch_stream_on_adapter(
 	adapter: Option<model::VideoAdapter>,
 	emit: impl Fn(Status) -> Result<(), ()> + Send + 'static,
 ) -> Result<(), &'static str> {
+	watch_stream_with_hardware(credentials, identity, sink, audio, adapter, true, emit).await
+}
+
+pub async fn watch_stream_with_hardware(
+	credentials: VoiceConnection,
+	identity: Arc<Identity>,
+	sink: VideoSink,
+	audio: Option<SyncSender<Frame>>,
+	adapter: Option<model::VideoAdapter>,
+	prefer_hardware: bool,
+	emit: impl Fn(Status) -> Result<(), ()> + Send + 'static,
+) -> Result<(), &'static str> {
 	let url = endpoint(&credentials.endpoint)?;
 	crate::timer::isolated("serein-watch", move || {
 		run_stream_inner(
@@ -1522,6 +1587,7 @@ pub async fn watch_stream_on_adapter(
 			Some(sink),
 			audio,
 			adapter,
+			prefer_hardware,
 			emit,
 			url,
 			false,
@@ -1537,6 +1603,7 @@ async fn run_stream_inner(
 	sink: Option<VideoSink>,
 	audio: Option<SyncSender<Frame>>,
 	adapter: Option<model::VideoAdapter>,
+	prefer_hardware: bool,
 	emit: impl Fn(Status) -> Result<(), ()>,
 	url: String,
 	local_test: bool,
@@ -1570,7 +1637,7 @@ async fn run_stream_inner(
 	});
 
 	let (decoder, lost) = match sink
-		.map(|sink| spawn_decoder_on_adapter(sink, adapter))
+		.map(|sink| spawn_decoder_with_hardware(sink, adapter, prefer_hardware))
 		.transpose()?
 	{
 		Some((decoder, lost)) => (Some(decoder), Some(lost)),

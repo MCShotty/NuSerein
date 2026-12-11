@@ -415,6 +415,7 @@ mod tests {
 				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
+				user_limit: 0,
 				id: Id(10),
 				guild: None,
 				kind: 1,
@@ -494,6 +495,7 @@ mod tests {
 				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
+				user_limit: 0,
 				id: Id(10),
 				guild: None,
 				kind: 1,
@@ -526,6 +528,7 @@ mod tests {
 		};
 		let msg = model::Message {
 			forward_origin: None,
+			call: None,
 			id: Id(50),
 			channel: Id(10),
 			author: state.user.clone().unwrap(),

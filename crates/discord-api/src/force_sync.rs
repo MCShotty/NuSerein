@@ -1050,6 +1050,7 @@ mod tests {
 					channels: vec![model::Channel {
 						topic: None,
 						rate_limit_per_user: 0,
+						user_limit: 0,
 						id: Id(4),
 						guild: Some(Id(2)),
 						parent_id: None,

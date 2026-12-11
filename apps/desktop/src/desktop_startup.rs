@@ -997,6 +997,9 @@ impl Desktop {
 			app_menu,
 			instance: Default::default(),
 			hotkeys,
+			ptt_release_until: None,
+			ptt_priority_release_until: None,
+			prev_ptt_active: false,
 			system_theme,
 			tray_error: None,
 			#[cfg(feature = "demo")]

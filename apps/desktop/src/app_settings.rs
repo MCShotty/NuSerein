@@ -86,6 +86,15 @@ impl Settings {
 			plaintext_login: ui.plaintext_login,
 			recent_searches: ui.recent_searches().to_vec(),
 			pins_viewed_at: ui.pins_viewed_entries(),
+			ptt_release_delay_ms: ui.voice_ptt_release_delay_ms,
+			attenuation_percent: ui.voice_attenuation.percent,
+			attenuation_when_i_speak: ui.voice_attenuation.when_i_speak,
+			attenuation_when_others_speak: ui.voice_attenuation.when_others_speak,
+			attenuation_priority_speaker: ui.voice_attenuation.priority_speaker,
+			mirror_camera: ui.voice_mirror_camera(),
+			soundboard_volume: ui.voice_soundboard_volume(),
+			stream_volumes: ui.voice_stream_volume_overrides(),
+			stream_muted: ui.voice_stream_mutes().to_vec(),
 		};
 		if value != self.current {
 			self.state.touched = true;
@@ -140,6 +149,17 @@ impl Settings {
 		ui.plaintext_login = value.plaintext_login;
 		ui.set_recent_searches(value.recent_searches.clone());
 		ui.set_pins_viewed_at(value.pins_viewed_at.clone());
+		ui.voice_ptt_release_delay_ms = value.ptt_release_delay_ms.min(2000);
+		ui.voice_attenuation = ui::VoiceAttenuation {
+			percent: value.attenuation_percent.min(100),
+			when_i_speak: value.attenuation_when_i_speak,
+			when_others_speak: value.attenuation_when_others_speak,
+			priority_speaker: value.attenuation_priority_speaker,
+		};
+		ui.set_voice_mirror_camera(value.mirror_camera);
+		ui.set_voice_soundboard_volume(value.soundboard_volume);
+		ui.set_voice_stream_volume_overrides(&value.stream_volumes);
+		ui.set_voice_stream_mutes(&value.stream_muted);
 		ui::local_time::set_format(ui.time_format, ui.language);
 		ui::local_time::set_timezone(&ui.time_zone);
 	}

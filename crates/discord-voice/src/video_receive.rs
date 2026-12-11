@@ -905,9 +905,17 @@ impl Receivers {
 pub(crate) fn spawn_decoder(sink: VideoSink) -> Result<(DecoderQueue, Lost), &'static str> {
 	spawn_decoder_on_adapter(sink, None)
 }
+#[cfg(test)]
 pub(crate) fn spawn_decoder_on_adapter(
 	sink: VideoSink,
 	adapter: Option<model::VideoAdapter>,
+) -> Result<(DecoderQueue, Lost), &'static str> {
+	spawn_decoder_with_hardware(sink, adapter, true)
+}
+pub(crate) fn spawn_decoder_with_hardware(
+	sink: VideoSink,
+	adapter: Option<model::VideoAdapter>,
+	prefer_hardware: bool,
 ) -> Result<(DecoderQueue, Lost), &'static str> {
 	// Keep short bursts, but recover from a fresh keyframe instead of replaying stale video.
 	let (send, receive) = sync_channel(16);
@@ -920,7 +928,14 @@ pub(crate) fn spawn_decoder_on_adapter(
 	let worker = std::thread::Builder::new()
 		.name("remote-video".into())
 		.spawn(move || {
-			decode_loop_on_adapter(receive, sink, report, thread_counters, true, adapter);
+			decode_loop_on_adapter(
+				receive,
+				sink,
+				report,
+				thread_counters,
+				prefer_hardware,
+				adapter.filter(|_| prefer_hardware),
+			);
 			// Signal only after every decoder and native runtime has been released.
 			#[cfg(test)]
 			let _ = completed.send(());

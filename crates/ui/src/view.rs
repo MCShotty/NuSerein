@@ -443,7 +443,7 @@ impl MessagingUi {
 					ui.ctx().request_repaint();
 				}
 				Some(model::KeybindAction::ToggleSoundboard) => {
-					if state.soundboard_channel().is_some() {
+					if state.soundboard_call_channel().is_some() {
 						self.soundboard_modal_open = !self.soundboard_modal_open;
 					}
 					ui.ctx().request_repaint();
@@ -2092,6 +2092,19 @@ impl MessagingUi {
 		{
 			commands.extend(self.apply_shortcut(state, intent));
 		}
+		if let Some(channel) = self.timeline.call_history_join.take() {
+			self.request_call(state, channel, false, &mut commands);
+		}
+		if let Some(channel) = self.voice_channel_open_chat_request.take() {
+			self.guild = state.channel(channel).and_then(|c| c.guild);
+			self.search.open = false;
+			self.voice_chat_open = true;
+			self.focus_switched_composer = true;
+			if let Some(command) = state.select(channel) {
+				commands.push(command);
+			}
+			ctx.request_repaint();
+		}
 		if let Some(action) = self.user_action.take().or(self.timeline.user_action.take()) {
 			let command = match action {
 				user_menu::Action::ModView { guild, user } => {
@@ -2648,6 +2661,7 @@ impl MessagingUi {
 		self.onboarding.show(&ctx, state, &mut commands);
 		member_guide::show(&ctx, state, &mut self.avatars, &mut commands);
 		self.show_soundboard_modal(&ctx, state, &mut commands);
+		self.show_voice_pip(&ctx, state, &mut commands);
 		if !settings_open
 			&& !self.shortcuts_modal_open
 			&& !self.soundboard_modal_open

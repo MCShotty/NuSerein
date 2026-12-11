@@ -4797,7 +4797,7 @@ mod tests {
 				|event| {
 					match event {
 						Event::Startup(_) => controls.try_send(V::Sync { channel: Id(2) }).unwrap(),
-						Event::Voice(E::Call { channel, ringing, participants, unavailable }) => {
+						Event::Voice(E::Call { channel, ringing, participants, unavailable, region: _ }) => {
 							assert_eq!(channel, Id(2));
 							assert_eq!(ringing, Some(vec![]));
 							assert!(!unavailable);

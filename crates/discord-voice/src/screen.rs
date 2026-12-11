@@ -540,6 +540,8 @@ pub fn sources() -> Result<Vec<Source>, &'static str> {
 
 pub struct Worker {
 	stop: Arc<AtomicBool>,
+	active_stop: Arc<Mutex<Arc<AtomicBool>>>,
+	pending_reconfigure: Arc<Mutex<Option<RequestSettings>>>,
 	progress: Arc<Progress>,
 	ready: Arc<AtomicBool>,
 	output: Arc<Mutex<Option<Output>>>,
@@ -567,11 +569,15 @@ impl Worker {
 		adapter: Option<model::VideoAdapter>,
 		wake: impl Fn() + Send + 'static,
 	) -> Result<(Self, Video), &'static str> {
-		let settings = settings.into();
+		let mut settings = settings.into();
 		if !settings.valid() || !supported() {
 			return Err("Screen sharing is unavailable for these settings or this platform");
 		}
 		let stop = Arc::new(AtomicBool::new(false));
+		let active_stop = Arc::new(Mutex::new(Arc::new(AtomicBool::new(false))));
+		let worker_active_stop = active_stop.clone();
+		let pending_reconfigure: Arc<Mutex<Option<RequestSettings>>> = Arc::new(Mutex::new(None));
+		let worker_reconfigure = pending_reconfigure.clone();
 		let progress = Arc::new(Progress::default());
 		let worker_progress = progress.clone();
 		let ready = Arc::new(AtomicBool::new(false));
@@ -599,7 +605,9 @@ impl Worker {
 		// A few frames of slack absorbs send jitter without forcing keyframes on every hiccup.
 		let (send, frames) = tokio::sync::mpsc::channel(3);
 		let (complete, done) = mpsc::sync_channel(1);
-		let (audio_send, audio) = if settings.audio && audio_supported() {
+		// Allocate the bounded 4-slot audio channel whenever platform capture supports audio so
+		// mid-stream source switches can toggle application/system audio without stream teardown.
+		let (audio_send, audio) = if audio_supported() {
 			let (send, receive) = tokio::sync::mpsc::channel(4);
 			(Some(send), Some(receive))
 		} else {
@@ -614,45 +622,85 @@ impl Worker {
 				let _resolution = crate::timer::Resolution::acquire();
 				let finished_ready = worker_ready.clone();
 				let finished_audio_status = worker_audio_status.clone();
-				#[cfg(target_os = "linux")]
-				let result = linux::run(
-					settings,
-					worker_output,
-					video_settings,
-					adapter,
-					worker_stop,
-					worker_ready,
-					worker_keyframe,
-					worker_bitrate,
-					send,
-					audio_send,
-					worker_audio_epoch,
-					worker_audio_status,
-					worker_preview,
-					worker_status,
-					worker_preview_visible,
-					worker_progress.clone(),
-					&wake,
-				);
-				#[cfg(not(target_os = "linux"))]
-				let result = encode_loop(
-					settings,
-					worker_output,
-					video_settings,
-					adapter,
-					worker_stop,
-					worker_ready,
-					worker_keyframe,
-					worker_bitrate,
-					send,
-					audio_send,
-					worker_audio_epoch,
-					worker_audio_status,
-					worker_preview,
-					worker_preview_visible,
-					worker_progress.clone(),
-					&wake,
-				);
+				let result = loop {
+					let iter_stop = Arc::new(AtomicBool::new(false));
+					if let Ok(mut guard) = worker_active_stop.lock() {
+						*guard = iter_stop.clone();
+					}
+					if worker_stop.load(Ordering::Acquire) {
+						iter_stop.store(true, Ordering::Release);
+						break Ok(());
+					}
+					if let Ok(mut status) = worker_audio_status.lock() {
+						*status = if settings.audio {
+							AudioStatus::Pending
+						} else {
+							AudioStatus::Disabled
+						};
+					}
+					let iter_audio = if settings.audio {
+						audio_send.clone()
+					} else {
+						None
+					};
+					#[cfg(target_os = "linux")]
+					let iter_result = linux::run(
+						settings,
+						worker_output.clone(),
+						video_settings,
+						adapter,
+						iter_stop,
+						worker_ready.clone(),
+						worker_keyframe.clone(),
+						worker_bitrate.clone(),
+						send.clone(),
+						iter_audio,
+						worker_audio_epoch.clone(),
+						worker_audio_status.clone(),
+						worker_preview.clone(),
+						worker_status.clone(),
+						worker_preview_visible.clone(),
+						worker_progress.clone(),
+						&wake,
+					);
+					#[cfg(not(target_os = "linux"))]
+					let iter_result = encode_loop(
+						settings,
+						worker_output.clone(),
+						video_settings,
+						adapter,
+						iter_stop,
+						worker_ready.clone(),
+						worker_keyframe.clone(),
+						worker_bitrate.clone(),
+						send.clone(),
+						iter_audio,
+						worker_audio_epoch.clone(),
+						worker_audio_status.clone(),
+						worker_preview.clone(),
+						worker_preview_visible.clone(),
+						worker_progress.clone(),
+						&wake,
+					);
+					if worker_stop.load(Ordering::Acquire) {
+						break iter_result;
+					}
+					let next = worker_reconfigure
+						.lock()
+						.ok()
+						.and_then(|mut pending| pending.take());
+					if let Some(next_settings) = next {
+						settings = next_settings;
+						worker_audio_epoch.fetch_add(1, Ordering::AcqRel);
+						worker_keyframe.store(true, Ordering::Release);
+						if let Ok(mut preview) = worker_preview.lock() {
+							*preview = None;
+						}
+						wake();
+						continue;
+					}
+					break iter_result;
+				};
 				finished_ready.store(false, Ordering::Release);
 				if let Ok(mut status) = finished_audio_status.lock()
 					&& !matches!(*status, AudioStatus::Unavailable(_))
@@ -677,6 +725,8 @@ impl Worker {
 		Ok((
 			Self {
 				stop,
+				active_stop,
+				pending_reconfigure,
 				progress: progress.clone(),
 				ready: ready.clone(),
 				output: output.clone(),
@@ -701,6 +751,25 @@ impl Worker {
 				audio_status,
 			},
 		))
+	}
+
+	/// Switch capture source, resolution, FPS, cursor or audio mid-stream without tearing down
+	/// the active Go Live voice/DAVE transport.
+	pub fn reconfigure(&self, next: impl Into<RequestSettings>) -> Result<(), &'static str> {
+		let next = next.into();
+		if !next.valid() || !supported() {
+			return Err("Screen sharing is unavailable for these settings or this platform");
+		}
+		if self.stop.load(Ordering::Acquire) {
+			return Err("Screen sharing is stopping");
+		}
+		if let Ok(mut pending) = self.pending_reconfigure.lock() {
+			*pending = Some(next);
+		}
+		if let Ok(active) = self.active_stop.lock() {
+			active.store(true, Ordering::Release);
+		}
+		Ok(())
 	}
 
 	pub fn set_preview_visible(&self, visible: bool) {
@@ -763,6 +832,9 @@ impl Drop for Worker {
 	fn drop(&mut self) {
 		self.ready.store(false, Ordering::Release);
 		self.stop.store(true, Ordering::Release);
+		if let Ok(active) = self.active_stop.lock() {
+			active.store(true, Ordering::Release);
+		}
 	}
 }
 
@@ -1503,6 +1575,7 @@ impl ScreenEncoder {
 			max_bytes: MAX_ENCODED_BYTES,
 			profile: crate::video_encode::Profile::Main,
 			codec: video.codec,
+			openh264: video.openh264,
 			adapter: None,
 			hdr: None,
 		}
@@ -2234,6 +2307,8 @@ mod tests {
 		let (send, done) = mpsc::sync_channel(1);
 		let worker = Worker {
 			stop: stop.clone(),
+			active_stop: Arc::new(Mutex::new(stop.clone())),
+			pending_reconfigure: Arc::new(Mutex::new(None)),
 			ready: ready.clone(),
 			progress: Arc::new(Progress::default()),
 			output: Arc::new(Mutex::new(None)),
@@ -2256,8 +2331,11 @@ mod tests {
 	#[test]
 	fn hiding_preview_discards_pending_images_without_changing_stream_readiness() {
 		let ready = Arc::new(AtomicBool::new(true));
+		let stop = Arc::new(AtomicBool::new(false));
 		let worker = Worker {
-			stop: Arc::new(AtomicBool::new(false)),
+			stop: stop.clone(),
+			active_stop: Arc::new(Mutex::new(stop)),
+			pending_reconfigure: Arc::new(Mutex::new(None)),
 			progress: Arc::new(Progress::default()),
 			ready: ready.clone(),
 			output: Arc::new(Mutex::new(None)),
@@ -2649,8 +2727,11 @@ mod tests {
 		})
 		.unwrap();
 		assert_eq!(preview.as_raw(), &[3, 2, 1, 255, 6, 5, 4, 255]);
+		let stop = Arc::new(AtomicBool::new(false));
 		let worker = Worker {
-			stop: Arc::new(AtomicBool::new(false)),
+			stop: stop.clone(),
+			active_stop: Arc::new(Mutex::new(stop)),
+			pending_reconfigure: Arc::new(Mutex::new(None)),
 			progress: Arc::new(Progress::default()),
 			ready: Arc::new(AtomicBool::new(false)),
 			output: Arc::new(Mutex::new(None)),

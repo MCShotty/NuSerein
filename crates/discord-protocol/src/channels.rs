@@ -23,6 +23,8 @@ pub struct ChannelDto {
 	#[serde(default, deserialize_with = "lossy::null_default")]
 	pub rate_limit_per_user: u32,
 	#[serde(default, deserialize_with = "lossy::null_default")]
+	pub user_limit: u32,
+	#[serde(default, deserialize_with = "lossy::null_default")]
 	pub nsfw: bool,
 	#[serde(default, deserialize_with = "lossy_timestamp")]
 	pub last_pin_timestamp: Option<i128>,
@@ -95,6 +97,7 @@ pub fn pins_update(bytes: &[u8]) -> Result<model::ChannelPatch, crate::DecodeErr
 		name: Patch::Absent,
 		topic: Patch::Absent,
 		rate_limit_per_user: Patch::Absent,
+		user_limit: Patch::Absent,
 		nsfw: Patch::Absent,
 		last_pin_timestamp: dto.last_pin_timestamp,
 		parent_id: Patch::Absent,
@@ -163,6 +166,7 @@ impl ChannelDto {
 			}),
 			topic: self.topic.and_then(bounded_topic),
 			rate_limit_per_user: self.rate_limit_per_user.min(model::MAX_SLOWMODE_SECONDS),
+			user_limit: self.user_limit.min(model::MAX_USER_LIMIT),
 			nsfw: self.nsfw,
 			last_pin_timestamp: self.last_pin_timestamp,
 			tags: forum::tags(
@@ -198,6 +202,8 @@ pub struct ChannelPatchDto {
 	pub topic: Patch<String>,
 	#[serde(default)]
 	pub rate_limit_per_user: Patch<u32>,
+	#[serde(default)]
+	pub user_limit: Patch<u32>,
 	#[serde(default)]
 	pub nsfw: Patch<bool>,
 	#[serde(default, deserialize_with = "patch_lossy_timestamp")]
@@ -311,6 +317,11 @@ impl ChannelPatchDto {
 			},
 			rate_limit_per_user: match self.rate_limit_per_user {
 				Patch::Value(seconds) => Patch::Value(seconds.min(model::MAX_SLOWMODE_SECONDS)),
+				Patch::Null => Patch::Null,
+				Patch::Absent => Patch::Absent,
+			},
+			user_limit: match self.user_limit {
+				Patch::Value(limit) => Patch::Value(limit.min(model::MAX_USER_LIMIT)),
 				Patch::Null => Patch::Null,
 				Patch::Absent => Patch::Absent,
 			},

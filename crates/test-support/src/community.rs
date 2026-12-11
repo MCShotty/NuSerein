@@ -86,6 +86,9 @@ pub fn community_state(stage: bool) -> State {
 			participants: state.voice.roster.iter().map(|r| r.participant).collect(),
 			camera: false,
 			watching: None,
+			stream_viewers: Vec::new(),
+			watched_stream_viewers: Vec::new(),
+			watched_stream_paused: false,
 			error: None,
 			reconnecting: None,
 		});

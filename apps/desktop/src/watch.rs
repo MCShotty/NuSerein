@@ -49,6 +49,7 @@ struct Context {
 }
 struct Pending {
 	video_adapter: Option<model::VideoAdapter>,
+	hardware_decode: bool,
 	context: Context,
 	user: Id,
 	peer: Option<Id>,
@@ -165,6 +166,7 @@ impl Watch {
 					}
 				}
 			}
+			screen::Event::Updated { .. } => {}
 			screen::Event::Deleted { reason } => {
 				self.ended = Some(reason.unwrap_or("The stream ended"));
 			}
@@ -199,6 +201,7 @@ impl Watch {
 		// Status is tied to the selected stream, even if no frame has been decoded yet.
 		if wanted.is_some() && wanted != ui.voice_stream_status_scope {
 			self.notice = "";
+			ui.voice_stream_paused_local = false;
 		}
 		ui.voice_stream_status_scope = wanted;
 		ui.voice_stream_audio_issue_scope = None;
@@ -219,8 +222,15 @@ impl Watch {
 				.active
 				.as_ref()
 				.is_some_and(|call| call.deafened || call.server_deafened);
+		let effective_volume = if ui.voice_stream_paused_local {
+			0
+		} else if let Some((_, _, _, streamer)) = wanted {
+			ui.voice_stream_volume_for(streamer)
+		} else {
+			ui.voice_stream_volume()
+		};
 		if let Some(output) = &self.output {
-			output.configure(&ui.media_output, ui.voice_stream_volume(), deafened);
+			output.configure(&ui.media_output, effective_volume, deafened);
 			// Report device failure independently of the video/transport status below.
 		}
 		let current = self.context();
@@ -248,6 +258,7 @@ impl Watch {
 			self.notice = "";
 		}
 		if let Some(message) = self.ended.take() {
+			let was_live = self.live.is_some();
 			let context = self.context();
 			self.stop();
 			self.status = message;
@@ -257,6 +268,13 @@ impl Watch {
 			ui.voice_stream_hdr = None;
 			self.texture = Default::default();
 			ui.voice_stream_status = self.status;
+			if was_live && !state.demo {
+				let cue = model::notification_preferences::Sound::StreamEnded;
+				if ui.notification_options.allows(cue) {
+					ui.notification_preview = Some(cue);
+					ctx.request_repaint();
+				}
+			}
 			return command.or_else(|| {
 				let context = context.filter(|context| context.generation == state.generation)?;
 				Some(Command::Voice(voice::Command::StopWatching {
@@ -298,7 +316,7 @@ impl Watch {
 			let audio = match audio {
 				Some(fallback) => match crate::media_output::StreamRoute::new(fallback) {
 					Ok(route) => {
-						route.configure(&ui.media_output, ui.voice_stream_volume(), deafened);
+						route.configure(&ui.media_output, effective_volume, deafened);
 						let sender = route.sender.clone();
 						self.output = Some(route);
 						Some(sender)
@@ -312,6 +330,7 @@ impl Watch {
 			};
 			self.pending = Some(Pending {
 				video_adapter: call.video_adapter,
+				hardware_decode: ui.video_settings.hardware_decode,
 				context,
 				user: call.user,
 				peer: call.peer,
@@ -377,8 +396,9 @@ impl Watch {
 			if live.task.is_finished() && self.ended.is_none() {
 				self.ended = Some("The stream connection ended");
 			}
+			let paused_local = ui.voice_stream_paused_local;
 			let hdr = live.hdr.try_lock().ok().and_then(|mut slot| slot.take());
-			if let Some(frame) = hdr {
+			if !paused_local && let Some(frame) = hdr {
 				ui.voice_stream_hdr = Some(crate::video::media_view(
 					frame,
 					ui.voice_stream_hdr.as_ref(),
@@ -392,6 +412,7 @@ impl Watch {
 			if let Ok(mut slot) = live.frames.try_lock()
 				&& let Some((picture, fresh)) = slot.as_mut()
 				&& std::mem::take(fresh)
+				&& !paused_local
 				&& let Some(texture) = self.texture.upload(ctx, "remote-stream", picture.borrow())
 			{
 				ui.voice_stream_hdr = None;
@@ -475,14 +496,16 @@ impl Watch {
 		let wake = ctx.clone();
 		let identity = pending.identity;
 		let audio = pending.audio;
+		let hardware_decode = pending.hardware_decode;
 		let task = runtime.spawn(async move {
 			let (status_send, status_wake) = (send.clone(), wake.clone());
-			let result = discord_voice::watch_stream_on_adapter(
+			let result = discord_voice::watch_stream_with_hardware(
 				credentials,
 				identity,
 				sink,
 				audio,
 				pending.video_adapter,
+				hardware_decode,
 				move |event| {
 					let status = match event {
 						Status::Diagnostics(snapshot) => {
