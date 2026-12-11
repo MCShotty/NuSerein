@@ -610,6 +610,8 @@ mod tests {
 
 	fn channel(id: u64, parent: Option<Id>, kind: u8) -> Channel {
 		Channel {
+			nsfw: false,
+			last_pin_timestamp: None,
 			topic: None,
 			rate_limit_per_user: 0,
 			id: Id(id),

@@ -219,6 +219,8 @@ mod tests {
 
 	fn state() -> State {
 		let parent = Channel {
+			nsfw: false,
+			last_pin_timestamp: None,
 			topic: None,
 			rate_limit_per_user: 0,
 			id: Id(1),

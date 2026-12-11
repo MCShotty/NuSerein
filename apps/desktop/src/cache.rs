@@ -6184,6 +6184,8 @@ mod tests {
 				member_list_id: None,
 				tags: None,
 				message_count: None,
+				nsfw: false,
+				last_pin_timestamp: None,
 			}],
 			..Default::default()
 		};

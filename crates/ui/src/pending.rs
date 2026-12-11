@@ -525,6 +525,7 @@ mod tests {
 			..Default::default()
 		};
 		let mut pending = Pending {
+			tts: false,
 			sticker: None,
 			channel: model::Id(1),
 			content: format!("{} FULL END", "Full message text ".repeat(10)),
@@ -653,6 +654,7 @@ mod tests {
 			crate::design::apply(&ctx);
 			let state = State::default();
 			let pending = Pending {
+				tts: false,
 				channel: model::Id(1),
 				content: String::new(),
 				sticker: Some(model::Sticker {

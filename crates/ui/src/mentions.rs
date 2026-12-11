@@ -3375,6 +3375,8 @@ mod tests {
 				..State::default()
 			};
 			state.channels.push(model::Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
 				last_message: None,
@@ -3572,6 +3574,8 @@ mod tests {
 
 	fn channel(id: u64, guild: Option<Id>, kind: u8, name: &str) -> Channel {
 		Channel {
+			nsfw: false,
+			last_pin_timestamp: None,
 			topic: None,
 			rate_limit_per_user: 0,
 			id: Id(id),

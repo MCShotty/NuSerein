@@ -22,6 +22,11 @@ pub enum Command {
 	},
 	Mentions {
 		before: Option<Id>,
+		filter: inbox::MentionsFilter,
+		request: u64,
+	},
+	UnreadPreview {
+		channel: Id,
 		request: u64,
 	},
 	CancelMentions,
@@ -163,8 +168,8 @@ pub enum Command {
 		query: String,
 		before: Option<Id>,
 		offset: u32,
-		/// Oldest messages first; page one then starts at the earliest match.
-		oldest: bool,
+		sort: model::SearchSort,
+		include_nsfw: bool,
 		request: u64,
 	},
 	CancelSearch,
@@ -294,6 +299,7 @@ pub enum Command {
 		content: String,
 		nonce: String,
 		reply: Option<Reply>,
+		tts: bool,
 	},
 	/// One explicit resend of a challenged message with the user's solution; never automatic.
 	VerifiedSend {
@@ -302,6 +308,7 @@ pub enum Command {
 		content: String,
 		nonce: String,
 		reply: Option<Reply>,
+		tts: bool,
 		captcha: Box<captcha::Retry>,
 	},
 	Edit {
@@ -601,6 +608,14 @@ impl State {
 						"Group member list was not queued; try again",
 					)),
 				}
+			} else if matches!(action, group_actions::Action::CreateInvite { .. }) {
+				group_actions::Event::InviteCreated {
+					channel: action.channel(),
+					request,
+					result: Err(auth::Failure::ProtocolAt(
+						"Group invite was not queued; try again",
+					)),
+				}
 			} else {
 				group_actions::Event::Written {
 					channel: action.channel(),
@@ -735,6 +750,10 @@ impl State {
 		}
 		if let Command::Mentions { request, .. } = command {
 			self.apply_mentions(request, Err(auth::Failure::Capacity));
+			return;
+		}
+		if let Command::UnreadPreview { channel, request } = command {
+			self.apply_unread_preview(channel, request, Err(auth::Failure::Capacity));
 			return;
 		}
 		if matches!(

@@ -102,6 +102,34 @@ impl State {
 			edit: None,
 		})
 	}
+	/// Direct nickname change (used by `/nick`) via the existing `PATCH /guilds/{id}/members/@me` route.
+	pub fn change_own_nickname(&mut self, guild: Id, nick: Option<String>) -> Option<Command> {
+		let edit = Edit {
+			nick: nick.map_or(Patch::Null, Patch::Value),
+			..Edit::default()
+		};
+		if self.own_server_profile.pending
+			|| self.owned_cosmetics.saving
+			|| !self.server_profile_edit_allowed(guild, &edit)
+		{
+			return None;
+		}
+		let user = self.user.as_ref()?.id;
+		let editor = &mut self.own_server_profile;
+		editor.guild = Some(guild);
+		editor.user = Some(user);
+		editor.generation = self.generation;
+		editor.request = editor.request.wrapping_add(1);
+		editor.pending = true;
+		editor.saving = true;
+		editor.error = None;
+		Some(Command::ServerProfile {
+			user,
+			guild,
+			request: editor.request,
+			edit: Some(Box::new(edit)),
+		})
+	}
 	pub fn save_server_profile(&mut self, edit: Edit) -> Option<Command> {
 		let guild = self.own_server_profile.guild?;
 		if !self.can_save_server_profile(&edit) {

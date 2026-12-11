@@ -24,6 +24,8 @@ fn state() -> State {
 			tags: None,
 			message_count: None,
 			last_message: None,
+			nsfw: false,
+			last_pin_timestamp: None,
 		}],
 		..State::default()
 	}
@@ -141,6 +143,11 @@ fn page(state: &mut State, total: u64) {
 				embeds: vec![],
 				embeds_suppressed: false,
 				forwarded: false,
+				reactions: vec![],
+				sticker_items: vec![],
+				reply_to: None,
+				reply_deleted: false,
+				reply_preview: None,
 			}],
 			total,
 			partial: false,

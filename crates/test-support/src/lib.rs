@@ -528,6 +528,8 @@ pub fn demo_state() -> State {
 				Channel {
 					topic: None,
 					rate_limit_per_user: 0,
+					nsfw: false,
+					last_pin_timestamp: None,
 					last_message: None,
 					id: Id(20),
 					guild: Some(Id(10)),
@@ -544,6 +546,8 @@ pub fn demo_state() -> State {
 				Channel {
 					topic: None,
 					rate_limit_per_user: 0,
+					nsfw: false,
+					last_pin_timestamp: None,
 					last_message: None,
 					id: Id(21),
 					guild: Some(Id(10)),
@@ -560,6 +564,8 @@ pub fn demo_state() -> State {
 				Channel {
 					topic: None,
 					rate_limit_per_user: 0,
+					nsfw: false,
+					last_pin_timestamp: None,
 					last_message: None,
 					id: Id(22),
 					guild: None,
@@ -576,6 +582,8 @@ pub fn demo_state() -> State {
 				Channel {
 					topic: None,
 					rate_limit_per_user: 0,
+					nsfw: false,
+					last_pin_timestamp: None,
 					last_message: None,
 					id: Id(23),
 					guild: Some(Id(10)),
@@ -592,6 +600,8 @@ pub fn demo_state() -> State {
 				Channel {
 					topic: None,
 					rate_limit_per_user: 0,
+					nsfw: false,
+					last_pin_timestamp: None,
 					id: Id(40),
 					guild: None,
 					parent_id: None,
@@ -619,6 +629,8 @@ pub fn demo_state() -> State {
 				Channel {
 					topic: None,
 					rate_limit_per_user: 0,
+					nsfw: false,
+					last_pin_timestamp: None,
 					id: Id(43),
 					guild: None,
 					parent_id: None,
@@ -646,6 +658,8 @@ pub fn demo_state() -> State {
 				Channel {
 					topic: None,
 					rate_limit_per_user: 0,
+					nsfw: false,
+					last_pin_timestamp: None,
 					id: Id(29),
 					guild: None,
 					parent_id: None,
@@ -676,6 +690,8 @@ pub fn demo_state() -> State {
 				Channel {
 					topic: None,
 					rate_limit_per_user: 0,
+					nsfw: false,
+					last_pin_timestamp: None,
 					last_message: None,
 					id: Id(24),
 					guild: Some(Id(10)),
@@ -692,6 +708,8 @@ pub fn demo_state() -> State {
 				Channel {
 					topic: None,
 					rate_limit_per_user: 0,
+					nsfw: false,
+					last_pin_timestamp: None,
 					last_message: None,
 					id: Id(25),
 					guild: Some(Id(10)),
@@ -708,6 +726,8 @@ pub fn demo_state() -> State {
 				Channel {
 					topic: None,
 					rate_limit_per_user: 0,
+					nsfw: false,
+					last_pin_timestamp: None,
 					id: Id(26),
 					guild: Some(Id(10)),
 					parent_id: Some(Id(24)),
@@ -724,6 +744,8 @@ pub fn demo_state() -> State {
 				Channel {
 					topic: None,
 					rate_limit_per_user: 0,
+					nsfw: false,
+					last_pin_timestamp: None,
 					id: Id(27),
 					guild: Some(Id(10)),
 					parent_id: Some(Id(26)),
@@ -743,6 +765,8 @@ pub fn demo_state() -> State {
 				Channel {
 					topic: None,
 					rate_limit_per_user: 0,
+					nsfw: false,
+					last_pin_timestamp: None,
 					id: Id(41),
 					guild: Some(Id(10)),
 					parent_id: Some(Id(26)),
@@ -762,6 +786,8 @@ pub fn demo_state() -> State {
 				Channel {
 					topic: None,
 					rate_limit_per_user: 0,
+					nsfw: false,
+					last_pin_timestamp: None,
 					id: Id(42),
 					guild: Some(Id(10)),
 					parent_id: Some(Id(26)),
@@ -781,6 +807,8 @@ pub fn demo_state() -> State {
 				Channel {
 					topic: None,
 					rate_limit_per_user: 0,
+					nsfw: false,
+					last_pin_timestamp: None,
 					id: Id(28),
 					guild: Some(Id(10)),
 					parent_id: Some(Id(20)),
@@ -979,6 +1007,8 @@ pub fn voice_demo_state() -> State {
 	state.channels.push(Channel {
 		topic: None,
 		rate_limit_per_user: 0,
+		nsfw: false,
+		last_pin_timestamp: None,
 		id: Id(26),
 		guild: Some(Id(10)),
 		parent_id: Some(Id(24)),
@@ -1395,6 +1425,8 @@ pub fn seed_access_marks(state: &mut State) {
 	let channel = |id, kind, parent, position, name: &str| Channel {
 		topic: None,
 		rate_limit_per_user: 0,
+		nsfw: false,
+		last_pin_timestamp: None,
 		last_message: None,
 		id: Id(id),
 		guild: Some(GUILD),
@@ -2761,6 +2793,11 @@ mod tests {
 					embeds: vec![],
 					embeds_suppressed: false,
 					forwarded: false,
+					reactions: vec![],
+					sticker_items: vec![],
+					reply_to: None,
+					reply_deleted: false,
+					reply_preview: None,
 				})
 				.collect(),
 			total: 0,
@@ -2901,6 +2938,11 @@ mod tests {
 					embeds: vec![],
 					embeds_suppressed: false,
 					forwarded: false,
+					reactions: vec![],
+					sticker_items: vec![],
+					reply_to: None,
+					reply_deleted: false,
+					reply_preview: None,
 				}],
 				total,
 				partial: false,
@@ -2932,7 +2974,8 @@ mod tests {
 			query: retained_query,
 			before,
 			offset,
-			oldest: false,
+			sort: model::SearchSort::Newest,
+			include_nsfw: false,
 		} = state.request_search_page(2).unwrap()
 		else {
 			panic!()
@@ -3018,6 +3061,11 @@ mod tests {
 					embeds: vec![],
 					embeds_suppressed: false,
 					forwarded: false,
+					reactions: vec![],
+					sticker_items: vec![],
+					reply_to: None,
+					reply_deleted: false,
+					reply_preview: None,
 				}],
 				total: 50,
 				partial: false,

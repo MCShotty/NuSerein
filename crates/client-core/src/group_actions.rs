@@ -28,6 +28,12 @@ pub enum Action {
 		name: Option<String>,
 		icon: Patch<String>,
 	},
+	/// Documented `POST /channels/{id}/invites` for Group DMs.
+	CreateInvite {
+		channel: Id,
+		max_age: u32,
+		max_uses: u16,
+	},
 }
 
 impl Action {
@@ -39,7 +45,8 @@ impl Action {
 			| Self::Edit { channel, .. }
 			| Self::AddMember { channel, .. }
 			| Self::RemoveMember { channel, .. }
-			| Self::TransferOwner { channel, .. } => *channel,
+			| Self::TransferOwner { channel, .. }
+			| Self::CreateInvite { channel, .. } => *channel,
 		}
 	}
 	pub fn valid(&self) -> bool {
@@ -54,6 +61,9 @@ impl Action {
 							.all(|(index, user)| user.0 != 0 && !users[..index].contains(user))
 				}
 				Self::Leave(_) | Self::LoadMembers(_) => true,
+				Self::CreateInvite {
+					max_age, max_uses, ..
+				} => *max_age <= 604_800 && *max_uses <= 100,
 				Self::AddMember { user, .. }
 				| Self::RemoveMember { user, .. }
 				| Self::TransferOwner { user, .. } => user.0 != 0,
@@ -97,6 +107,11 @@ pub enum Event {
 		request: u64,
 		result: Result<Option<ChannelPatch>, Failure>,
 	},
+	InviteCreated {
+		channel: Id,
+		request: u64,
+		result: Result<String, Failure>,
+	},
 }
 /// One on-demand group snapshot; ordinary-user recipient acquisition is unofficial.
 pub struct Members {
@@ -138,6 +153,7 @@ enum MemberOperation {
 	Add(Id),
 	Remove(Id),
 	Transfer(Id),
+	CreateInvite,
 }
 #[derive(Default)]
 pub struct Actions {
@@ -150,6 +166,7 @@ pub struct Actions {
 	member_operation: Option<MemberOperation>,
 	creating: Vec<Id>,
 	created: Option<(u64, Id)>,
+	invite: Option<(Id, String)>,
 }
 impl Actions {
 	pub(crate) fn reset(&mut self) {
@@ -290,6 +307,33 @@ impl State {
 			icon,
 		})
 	}
+	pub fn create_group_invite(
+		&mut self,
+		channel: Id,
+		max_age: u32,
+		max_uses: u16,
+	) -> Option<Command> {
+		if self.demo && self.is_group_dm(channel) {
+			self.group_actions.invite = Some((channel, format!("demo-grp-{}", channel.0)));
+			self.group_actions.status = None;
+			return None;
+		}
+		self.request_group_action(Action::CreateInvite {
+			channel,
+			max_age,
+			max_uses,
+		})
+	}
+	pub fn group_invite(&self, channel: Id) -> Option<&str> {
+		self.group_actions
+			.invite
+			.as_ref()
+			.filter(|(id, _)| *id == channel && self.is_group_dm(channel))
+			.map(|(_, code)| code.as_str())
+	}
+	pub fn clear_group_invite(&mut self) {
+		self.group_actions.invite = None;
+	}
 	fn request_group_action(&mut self, action: Action) -> Option<Command> {
 		let channel = action.channel();
 		if self.group_action_pending()
@@ -327,6 +371,7 @@ impl State {
 			Action::AddMember { user, .. } => Some(MemberOperation::Add(user)),
 			Action::RemoveMember { user, .. } => Some(MemberOperation::Remove(user)),
 			Action::TransferOwner { user, .. } => Some(MemberOperation::Transfer(user)),
+			Action::CreateInvite { .. } => Some(MemberOperation::CreateInvite),
 			_ => None,
 		};
 		self.group_actions.status = None;
@@ -366,6 +411,49 @@ impl State {
 		}
 	}
 	pub(crate) fn apply_group_action(&mut self, event: Event) -> Result<(), &'static str> {
+		if let Event::InviteCreated {
+			channel,
+			request,
+			result,
+		} = event
+		{
+			if !self
+				.group_actions
+				.pending
+				.is_some_and(|(target, sequence, ..)| target == channel && sequence == request)
+				|| self.group_actions.member_operation != Some(MemberOperation::CreateInvite)
+			{
+				return Ok(());
+			}
+			self.group_actions.pending = None;
+			self.group_actions.member_operation = None;
+			match result {
+				Ok(code)
+					if !code.is_empty()
+						&& code.len() <= 100
+						&& code
+							.bytes()
+							.all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+						&& self.is_group_dm(channel) =>
+				{
+					self.group_actions.invite = Some((channel, code));
+					self.group_actions.status = None;
+					self.group_actions.completed = Some((channel, request, true));
+				}
+				Ok(_) => {
+					self.group_actions.status = Some((channel, Failure::Ambiguous.label()));
+					self.group_actions.completed = Some((channel, request, false));
+				}
+				Err(failure) => {
+					if failure.ends_session() {
+						self.fail(failure);
+					}
+					self.group_actions.status = Some((channel, failure.label()));
+					self.group_actions.completed = Some((channel, request, false));
+				}
+			}
+			return Ok(());
+		}
 		if let Event::Created { request, result } = event {
 			if !self
 				.group_actions
@@ -657,6 +745,8 @@ mod tests {
 			demo: true,
 			selected: Some(Id(10)),
 			channels: vec![model::Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
 				id: Id(10),
@@ -677,6 +767,8 @@ mod tests {
 	}
 	fn patch(name: &str) -> ChannelPatch {
 		ChannelPatch {
+			nsfw: model::Patch::Absent,
+			last_pin_timestamp: model::Patch::Absent,
 			topic: model::Patch::Absent,
 			rate_limit_per_user: model::Patch::Absent,
 			id: Id(10),
@@ -997,6 +1089,7 @@ mod tests {
 	fn group_leave_guards_rejoined_channel_pending_messages_and_session_reset() {
 		let mut state = state();
 		state.pending.push(crate::Pending {
+			tts: false,
 			sticker: None,
 			channel: Id(10),
 			nonce: "pending".into(),

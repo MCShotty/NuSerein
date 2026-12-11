@@ -18,7 +18,8 @@ pub(super) enum Tab {
 impl Tab {
 	const ALL: [Tab; 3] = [Tab::Unread, Tab::Mentions, Tab::Saved];
 }
-#[derive(Default)]
+const MAX_INBOX_REVEALED_SPOILERS: usize = 128;
+
 pub(super) struct Controls {
 	restricted: crate::restricted::Visibility,
 	pub tab: Tab,
@@ -27,14 +28,46 @@ pub(super) struct Controls {
 	filter: String,
 	include_muted: bool,
 	guild_only: bool,
+	mentions_everyone: bool,
+	mentions_roles: bool,
+	expanded_unread: Vec<Id>,
+	formats: crate::markdown::FormatCache,
+	revealed_spoilers: std::collections::BTreeSet<Id>,
 	generation: Option<u64>,
 	reminder: Option<ReminderDraft>,
+}
+
+impl Default for Controls {
+	fn default() -> Self {
+		Self {
+			restricted: Default::default(),
+			tab: Tab::default(),
+			last_inbox_tab: Tab::default(),
+			filter: String::new(),
+			include_muted: false,
+			guild_only: false,
+			mentions_everyone: true,
+			mentions_roles: true,
+			expanded_unread: Vec::new(),
+			formats: Default::default(),
+			revealed_spoilers: Default::default(),
+			generation: None,
+			reminder: None,
+		}
+	}
 }
 struct ReminderDraft {
 	popup: egui::Id,
 	custom: String,
 }
 impl Controls {
+	fn mentions_filter(&self, current_guild: Option<Id>) -> client_core::inbox::MentionsFilter {
+		client_core::inbox::MentionsFilter {
+			roles: self.mentions_roles,
+			everyone: self.mentions_everyone,
+			guild: self.guild_only.then_some(current_guild).flatten(),
+		}
+	}
 	fn reminder_picker(
 		&mut self,
 		ui: &mut egui::Ui,
@@ -216,26 +249,222 @@ fn custom_reminder(value: &str, now: i128) -> Option<i128> {
 	(at > now && at - now <= 366 * 86400 * 1_000_000_000_i128).then_some(at)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn preview(
 	ui: &mut egui::Ui,
 	state: &State,
-	visibility: &mut crate::restricted::Visibility,
+	controls: &mut Controls,
+	avatars: &mut crate::avatars::Avatars,
+	profile: &mut crate::profiles::ProfileSession,
+	opening: &mut Option<String>,
+	channel_ref: &mut Option<Id>,
 	message: &model::Message,
 ) {
-	if !visibility.show(ui, state, crate::restricted::Key::message(message)) {
+	if !controls
+		.restricted
+		.show(ui, state, crate::restricted::Key::message(message))
+	{
 		return;
 	}
-	ui.weak(&message.author.name);
-	if crate::embeds::has_spoilers(message) {
-		ui.label(i18n::translate("inbox-spoiler"));
+	let colors = design::palette(ui);
+	let mentions_me = message.mention_everyone
+		|| state
+			.user
+			.as_ref()
+			.is_some_and(|me| message.mentions.iter().any(|u| u.id == me.id));
+	let author_name = if message.author.webhook {
+		&message.author.name
 	} else {
-		let mut text: String = message.content.chars().take(240).collect();
-		if text.len() < message.content.len() {
-			text.push('…');
-		}
-		ui.label(text);
-	}
+		state
+			.member_nickname(message.channel, message.author.id)
+			.flatten()
+			.unwrap_or_else(|| state.user_display_name(&message.author))
+	};
+	let frame = egui::Frame::new()
+		.fill(if mentions_me {
+			colors.accent.gamma_multiply(0.08)
+		} else {
+			colors.base
+		})
+		.stroke(egui::Stroke::new(
+			1.0,
+			if mentions_me {
+				colors.accent.gamma_multiply(0.45)
+			} else {
+				colors.border
+			},
+		))
+		.corner_radius(8)
+		.inner_margin(egui::Margin::symmetric(10, 8));
+	frame.show(ui, |ui| {
+		ui.set_width(ui.available_width());
+		ui.horizontal_top(|ui| {
+			ui.spacing_mut().item_spacing.x = 8.0;
+			avatars.show_plain(ui, &message.author, 28.0, state.demo);
+			ui.vertical(|ui| {
+				ui.set_width(ui.available_width());
+				ui.spacing_mut().item_spacing.y = 3.0;
+				ui.horizontal_wrapped(|ui| {
+					ui.spacing_mut().item_spacing.x = 6.0;
+					crate::account_badge::name(
+						ui,
+						&message.author,
+						author_name,
+						13.5,
+						(
+							colors.text_strong,
+							state.forum_author_colors(
+								message.channel,
+								message.author.id,
+								message.author.webhook,
+								&message.author_roles,
+							),
+							colors.base,
+						),
+						egui::Sense::hover(),
+						0.0,
+					);
+					if message.id.0 >= (1 << 22) {
+						let seconds = ((message.id.0 >> 22) + 1_420_070_400_000) / 1000;
+						if let Ok(utc) = time::OffsetDateTime::from_unix_timestamp(seconds as i64) {
+							ui.label(
+								egui::RichText::new(crate::local_time::calendar(utc))
+									.size(11.0)
+									.color(colors.muted),
+							);
+						}
+					}
+				});
+
+				let has_media_spoilers = crate::embeds::has_media_spoilers(message);
+				let media_revealed = controls.revealed_spoilers.contains(&message.id);
+				let spoiler_id = ui.scope_id().with(("inbox-spoilers", message.id));
+				let mut revealed_mask =
+					ui.data(|data| data.get_temp::<u32>(spoiler_id).unwrap_or(0));
+
+				if !message.content.is_empty() {
+					let mut surface = crate::select::Surface::new(ui, "inbox-card");
+					let source = crate::mentions::MentionSource {
+						state,
+						channel: message.channel,
+					};
+					let formatted = controls.formats.get(message.id, &message.content);
+					formatted.show_search(
+						ui,
+						opening,
+						&message.mentions,
+						Some(&source),
+						profile,
+						(
+							&state.channels,
+							channel_ref,
+							&state.guilds,
+							crate::mentions::known_roles(state, message.channel),
+						),
+						(avatars, state.demo, &mut revealed_mask),
+						&mut surface,
+						"",
+						crate::design::MessageCardSurface::Opaque,
+					);
+					surface.finish(ui);
+				}
+				if revealed_mask != 0 {
+					ui.data_mut(|data| data.insert_temp(spoiler_id, revealed_mask));
+				}
+
+				if !message.attachments.is_empty()
+					|| !message.embeds.is_empty()
+					|| !message.sticker_items.is_empty()
+				{
+					ui.horizontal_wrapped(|ui| {
+						ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+						if has_media_spoilers && !media_revealed {
+							if ui
+								.small_button(i18n::translate("inbox-reveal-spoiler"))
+								.clicked()
+							{
+								if controls.revealed_spoilers.len() >= MAX_INBOX_REVEALED_SPOILERS {
+									controls.revealed_spoilers.pop_first();
+								}
+								controls.revealed_spoilers.insert(message.id);
+							}
+						} else {
+							if has_media_spoilers
+								&& ui
+									.small_button(i18n::translate("inbox-hide-spoiler"))
+									.clicked()
+							{
+								controls.revealed_spoilers.remove(&message.id);
+							}
+							for attachment in message.attachments.iter().take(4) {
+								let icon = if attachment
+									.content_type
+									.as_deref()
+									.is_some_and(|t| t.starts_with("image/"))
+								{
+									icons::Icon::Image
+								} else if attachment
+									.content_type
+									.as_deref()
+									.is_some_and(|t| t.starts_with("video/"))
+								{
+									icons::Icon::Video
+								} else {
+									icons::Icon::Attach
+								};
+								summary_chip(ui, icon, &attachment.filename);
+							}
+							if message.attachments.len() > 4 {
+								summary_chip(
+									ui,
+									icons::Icon::Attach,
+									&format!("+{}", message.attachments.len() - 4),
+								);
+							}
+							for embed in message.embeds.iter().take(2) {
+								let label = embed
+									.title
+									.as_deref()
+									.or(embed
+										.provider
+										.as_ref()
+										.map(|provider| provider.name.as_str()))
+									.unwrap_or("Embed");
+								summary_chip(ui, icons::Icon::FileText, label);
+							}
+							for sticker in message.sticker_items.iter().take(2) {
+								summary_chip(ui, icons::Icon::Smile, &sticker.name);
+							}
+						}
+					});
+				}
+			});
+		});
+	});
 }
+
+fn summary_chip(ui: &mut egui::Ui, icon: icons::Icon, label: &str) {
+	let colors = design::palette(ui);
+	egui::Frame::new()
+		.fill(colors.raised)
+		.stroke(egui::Stroke::new(1.0, colors.border))
+		.corner_radius(6)
+		.inner_margin(egui::Margin::symmetric(6, 2))
+		.show(ui, |ui| {
+			ui.horizontal(|ui| {
+				ui.spacing_mut().item_spacing.x = 4.0;
+				icons::inline(ui, icon, 12.0, colors.muted);
+				let short: String = label.chars().take(36).collect();
+				let display = if short.len() < label.len() {
+					format!("{short}…")
+				} else {
+					short
+				};
+				ui.label(egui::RichText::new(display).size(11.5).color(colors.text));
+			});
+		});
+}
+
 impl MessagingUi {
 	/// Whether the popover is open on the surface an icon represents: Bookmarks is the
 	/// Saved tab, Inbox is every other tab.
@@ -264,7 +493,10 @@ impl MessagingUi {
 		commands.push(state.clear_mentions());
 		let command = match tab {
 			Tab::Unread => None,
-			Tab::Mentions => state.request_mentions(None),
+			Tab::Mentions => {
+				let filter = self.inbox_controls.mentions_filter(self.guild);
+				state.request_mentions_filtered(None, filter)
+			}
 			Tab::Saved => state.request_inbox_action(Action::Saved),
 		};
 		commands.extend(command);
@@ -274,6 +506,9 @@ impl MessagingUi {
 		if self.inbox_open {
 			self.inbox_open = false;
 			self.inbox_opened_at = None;
+			self.inbox_controls.expanded_unread.clear();
+			self.inbox_controls.revealed_spoilers.clear();
+			self.inbox_controls.formats.retain(|_| false);
 			commands.push(state.clear_mentions());
 		}
 	}
@@ -332,6 +567,9 @@ impl MessagingUi {
 		if !self.inbox_open {
 			self.inbox_controls.close_reminder(ctx);
 			self.inbox_controls.restricted = Default::default();
+			self.inbox_controls.expanded_unread.clear();
+			self.inbox_controls.revealed_spoilers.clear();
+			self.inbox_controls.formats.retain(|_| false);
 			self.inbox_opened_at = None;
 			return;
 		}
@@ -349,7 +587,28 @@ impl MessagingUi {
 						.filter_map(|saved| saved.body.as_ref())
 						.find(|message| message.id == id)
 				})
+				.or_else(|| {
+					state
+						.inbox
+						.unread_previews
+						.values()
+						.flat_map(|preview| preview.messages.iter())
+						.find(|message| message.id == id)
+				})
 				.map(crate::restricted::Key::message)
+		});
+		self.inbox_controls.formats.retain(|id| {
+			state.inbox.messages.iter().any(|m| m.id == id)
+				|| state
+					.inbox
+					.saved
+					.iter()
+					.any(|s| s.body.as_ref().is_some_and(|m| m.id == id))
+				|| state
+					.inbox
+					.unread_previews
+					.values()
+					.any(|p| p.messages.iter().any(|m| m.id == id))
 		});
 		if self.inbox_controls.generation != Some(state.generation) {
 			self.inbox_controls.close_reminder(ctx);
@@ -364,7 +623,10 @@ impl MessagingUi {
 		// that write settles; failed reads wait for an explicit retry.
 		if !state.inbox.loading && state.inbox.error.is_none() {
 			let command = match self.inbox_controls.tab {
-				Tab::Mentions if !state.inbox.loaded => state.request_mentions(None),
+				Tab::Mentions if !state.inbox.loaded => {
+					let filter = self.inbox_controls.mentions_filter(self.guild);
+					state.request_mentions_filtered(None, filter)
+				}
 				Tab::Saved if !state.inbox.saved_loaded => {
 					state.request_inbox_action(Action::Saved)
 				}
@@ -372,13 +634,16 @@ impl MessagingUi {
 			};
 			commands.extend(command);
 		}
-		let mut load = None;
+		let mut load: Option<(Option<Id>, client_core::inbox::MentionsFilter)> = None;
+		let mut preview_request: Option<Id> = None;
 		let mut action = None;
 		let mut open = None;
 		let mut mark_read = None;
 		let mut mark_page = None;
 		let mut changed_tab = false;
 		let mut reminder_open = false;
+		let mut opening_link: Option<String> = None;
+		let mut channel_ref: Option<Id> = None;
 		// An open reminder picker owns Escape and outside clicks until it closes.
 		let reminder_was_open = self.inbox_controls.reminder.is_some();
 		let escape = !reminder_was_open
@@ -514,6 +779,7 @@ impl MessagingUi {
 								.char_limit(128)
 								.hint_text(i18n::translate("inbox-filter")),
 						);
+						let prev_mentions_filter = self.inbox_controls.mentions_filter(self.guild);
 						ui.horizontal_wrapped(|ui| {
 							ui.checkbox(
 								&mut self.inbox_controls.include_muted,
@@ -523,7 +789,23 @@ impl MessagingUi {
 								&mut self.inbox_controls.guild_only,
 								i18n::translate("inbox-current-place"),
 							);
+							if self.inbox_controls.tab == Tab::Mentions {
+								ui.checkbox(
+									&mut self.inbox_controls.mentions_everyone,
+									i18n::translate("inbox-include-everyone"),
+								);
+								ui.checkbox(
+									&mut self.inbox_controls.mentions_roles,
+									i18n::translate("inbox-include-roles"),
+								);
+							}
 						});
+						let next_mentions_filter = self.inbox_controls.mentions_filter(self.guild);
+						if self.inbox_controls.tab == Tab::Mentions
+							&& next_mentions_filter != prev_mentions_filter
+						{
+							load = Some((None, next_mentions_filter));
+						}
 						ui.separator();
 						let footer = self.inbox_controls.tab != Tab::Unread || state.inbox.stale;
 						// Leave room for the refresh/paging footer below the scrolling list.
@@ -591,10 +873,129 @@ impl MessagingUi {
 										}
 										for &channel in shown_rows {
 											shown += 1;
-											place(ui, state, channel);
+											let expanded = self
+												.inbox_controls
+												.expanded_unread
+												.contains(&channel.id);
+											ui.horizontal(|ui| {
+												if icons::button(
+													ui,
+													if expanded {
+														icons::Icon::ChevronDown
+													} else {
+														icons::Icon::ChevronRight
+													},
+													22.0,
+													&i18n::translate("inbox-toggle-preview"),
+												)
+												.clicked()
+												{
+													if expanded {
+														self.inbox_controls
+															.expanded_unread
+															.retain(|id| *id != channel.id);
+													} else {
+														if self.inbox_controls.expanded_unread.len()
+															>= client_core::inbox::MAX_PREVIEW_CHANNELS
+														{
+															self.inbox_controls
+																.expanded_unread
+																.remove(0);
+														}
+														self.inbox_controls
+															.expanded_unread
+															.push(channel.id);
+														if !state
+															.inbox
+															.unread_previews
+															.contains_key(&channel.id) && state
+															.inbox
+															.preview_loading
+															.is_none_or(|(c, _)| c != channel.id)
+														{
+															preview_request = Some(channel.id);
+														}
+													}
+												}
+												place(ui, state, channel);
+											});
 											if let Some(error) = state.read_state.status(channel.id)
 											{
 												dialog::notice(ui, dialog::Level::Warning, error);
+											}
+											if expanded {
+												ui.indent(("unread-preview", channel.id), |ui| {
+													if state
+														.inbox
+														.preview_loading
+														.is_some_and(|(c, _)| c == channel.id)
+													{
+														ui.horizontal(|ui| {
+															ui.add(crate::design::Busy::new());
+															ui.weak(i18n::translate(
+																"inbox-loading",
+															));
+														});
+													} else if let Some(entry) =
+														state.inbox.unread_previews.get(&channel.id)
+													{
+														if let Some(err) = entry.error {
+															ui.horizontal(|ui| {
+																ui.colored_label(
+																	colors.danger,
+																	err,
+																);
+																if design::button(
+																	ui,
+																	&i18n::translate(
+																		"inbox-refresh",
+																	),
+																	design::ButtonKind::Outline,
+																)
+																.clicked()
+																{
+																	preview_request =
+																		Some(channel.id);
+																}
+															});
+														} else if entry.messages.is_empty() {
+															ui.weak(i18n::translate(
+																"inbox-preview-empty",
+															));
+														} else {
+															for message in entry
+																.messages
+																.iter()
+																.take(client_core::inbox::MAX_PREVIEW_MESSAGES)
+															{
+																ui.push_id(
+																	("unread-msg", message.id),
+																	|ui| {
+																		preview(
+																			ui,
+																			state,
+																			&mut self.inbox_controls,
+																			&mut self.avatars,
+																			&mut self.profile,
+																			&mut opening_link,
+																			&mut channel_ref,
+																			message,
+																		);
+																	},
+																);
+																ui.add_space(4.0);
+															}
+														}
+													} else if ui
+														.small_button(i18n::translate(
+															"inbox-load-preview",
+														))
+														.clicked()
+													{
+														preview_request = Some(channel.id);
+													}
+												});
+												ui.add_space(4.0);
 											}
 											ui.horizontal_wrapped(|ui| {
 												ui.style_mut().wrap_mode =
@@ -643,12 +1044,19 @@ impl MessagingUi {
 											};
 											shown += 1;
 											place(ui, state, channel);
-											preview(
-												ui,
-												state,
-												&mut self.inbox_controls.restricted,
-												message,
-											);
+											ui.push_id(("mention-msg", message.id), |ui| {
+												preview(
+													ui,
+													state,
+													&mut self.inbox_controls,
+													&mut self.avatars,
+													&mut self.profile,
+													&mut opening_link,
+													&mut channel_ref,
+													message,
+												);
+											});
+											ui.add_space(4.0);
 											ui.horizontal_wrapped(|ui| {
 												ui.style_mut().wrap_mode =
 													Some(egui::TextWrapMode::Extend);
@@ -713,12 +1121,19 @@ impl MessagingUi {
 												shown += 1;
 												place(ui, state, channel);
 												if let Some(message) = &saved.body {
-													preview(
-														ui,
-														state,
-														&mut self.inbox_controls.restricted,
-														message,
-													);
+													ui.push_id(("saved-msg", message.id), |ui| {
+														preview(
+															ui,
+															state,
+															&mut self.inbox_controls,
+															&mut self.avatars,
+															&mut self.profile,
+															&mut opening_link,
+															&mut channel_ref,
+															message,
+														);
+													});
+													ui.add_space(4.0);
 												} else {
 													ui.weak(i18n::translate(
 														"inbox-message-unavailable",
@@ -842,7 +1257,10 @@ impl MessagingUi {
 									if self.inbox_controls.tab == Tab::Saved {
 										action = Some(Action::Saved);
 									} else {
-										load = Some(None);
+										load = Some((
+											None,
+											self.inbox_controls.mentions_filter(self.guild),
+										));
 									}
 								}
 								if self.inbox_controls.tab == Tab::Mentions
@@ -860,7 +1278,10 @@ impl MessagingUi {
 										.inner
 										.clicked()
 								{
-									load = Some(state.inbox.next);
+									load = Some((
+										state.inbox.next,
+										self.inbox_controls.mentions_filter(self.guild),
+									));
 								}
 								if self.inbox_controls.tab == Tab::Saved {
 									ui.weak(i18n::translate("inbox-service-availability"));
@@ -869,6 +1290,12 @@ impl MessagingUi {
 						}
 					});
 			});
+		if let Some(link) = opening_link {
+			self.timeline.opening = Some(link);
+		}
+		if let Some(channel) = channel_ref {
+			self.search.channel_reference = Some(channel);
+		}
 		// The open frame's own click (on an icon) and clicks inside the reminder picker's
 		// separate layer are not outside clicks.
 		let outside = !just_opened
@@ -884,7 +1311,9 @@ impl MessagingUi {
 			commands.push(state.clear_mentions());
 			match self.inbox_controls.tab {
 				Tab::Unread => {}
-				Tab::Mentions => load = Some(None),
+				Tab::Mentions => {
+					load = Some((None, self.inbox_controls.mentions_filter(self.guild)))
+				}
 				Tab::Saved => action = Some(Action::Saved),
 			}
 		}
@@ -915,17 +1344,25 @@ impl MessagingUi {
 		{
 			commands.push(command);
 		}
+		if let Some(channel) = preview_request
+			&& let Some(command) = state.request_unread_preview(channel)
+		{
+			commands.push(command);
+		}
 		if close || !self.inbox_open {
 			self.inbox_controls.close_reminder(ctx);
 			self.inbox_open = false;
 			self.inbox_opened_at = None;
+			self.inbox_controls.expanded_unread.clear();
+			self.inbox_controls.revealed_spoilers.clear();
+			self.inbox_controls.formats.retain(|_| false);
 			commands.push(state.clear_mentions());
 		} else if let Some(action) = action
 			&& let Some(command) = state.request_inbox_action(action)
 		{
 			commands.push(command);
-		} else if let Some(before) = load
-			&& let Some(command) = state.request_mentions(before)
+		} else if let Some((before, filter)) = load
+			&& let Some(command) = state.request_mentions_filtered(before, filter)
 		{
 			commands.push(command);
 		}
@@ -962,9 +1399,22 @@ mod tests {
 				profile: Some((message.author.clone(), "synthetic".into())),
 			}),
 		});
-		let mut visibility = crate::restricted::Visibility::default();
+		let mut controls = Controls::default();
+		let mut avatars = crate::avatars::Avatars::default();
+		let mut profile = crate::profiles::ProfileSession::default();
+		let mut opening = None;
+		let mut channel_ref = None;
 		let output = ctx.run_ui(egui::RawInput::default(), |ui| {
-			preview(ui, &state, &mut visibility, &message)
+			preview(
+				ui,
+				&state,
+				&mut controls,
+				&mut avatars,
+				&mut profile,
+				&mut opening,
+				&mut channel_ref,
+				&message,
+			)
 		});
 		fn hidden(shape: &egui::Shape) -> bool {
 			match shape {
@@ -1379,11 +1829,60 @@ mod tests {
 	}
 
 	#[test]
+	fn mentions_filter_and_bounded_unread_previews_work() {
+		let mut state = test_support::demo_state();
+		let channel = state.selected.unwrap();
+		let guild = state.channel(channel).unwrap().guild;
+		let controls = Controls {
+			guild_only: true,
+			mentions_everyone: false,
+			mentions_roles: true,
+			..Default::default()
+		};
+		let filter = controls.mentions_filter(guild);
+		assert!(!filter.everyone);
+		assert!(filter.roles);
+		assert_eq!(filter.guild, guild);
+		let Command::Mentions { filter: sent, .. } =
+			state.request_mentions_filtered(None, filter).unwrap()
+		else {
+			panic!("mentions command");
+		};
+		assert_eq!(sent, filter);
+
+		// Demo mode populates bounded synthetic previews locally without networking.
+		assert!(state.request_unread_preview(channel).is_none());
+		assert!(state.inbox.unread_previews.contains_key(&channel));
+
+		// Live authenticated mode emits Command::UnreadPreview and bounds stored messages.
+		state.demo = false;
+		state.inbox.unread_previews.clear();
+		let Command::UnreadPreview {
+			channel: preview_ch,
+			request,
+		} = state.request_unread_preview(channel).unwrap()
+		else {
+			panic!("unread preview command");
+		};
+		assert_eq!(preview_ch, channel);
+		let msgs: Vec<_> = (1..=10)
+			.map(|i| test_support::message(i, channel))
+			.collect();
+		state.apply_unread_preview(channel, request, Ok(msgs));
+		let entry = state.inbox.unread_previews.get(&channel).unwrap();
+		assert_eq!(
+			entry.messages.len(),
+			client_core::inbox::MAX_PREVIEW_MESSAGES
+		);
+	}
+
+	#[test]
 	fn mentions_pages_bound_cursors_reject_stale_results_and_clear_on_close() {
 		let mut state = test_support::demo_state();
 		let Command::Mentions {
 			request,
 			before: None,
+			..
 		} = state.request_mentions(None).unwrap()
 		else {
 			panic!()
@@ -1403,6 +1902,7 @@ mod tests {
 		let Command::Mentions {
 			request,
 			before: Some(Id(76)),
+			..
 		} = state.request_mentions(Some(Id(76))).unwrap()
 		else {
 			panic!()

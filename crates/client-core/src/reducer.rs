@@ -896,6 +896,16 @@ impl State {
 						Patch::Null => channel.rate_limit_per_user = 0,
 						Patch::Absent => {}
 					}
+					match patch.nsfw {
+						Patch::Value(nsfw) => channel.nsfw = nsfw,
+						Patch::Null => channel.nsfw = false,
+						Patch::Absent => {}
+					}
+					match patch.last_pin_timestamp {
+						Patch::Value(ts) => channel.last_pin_timestamp = Some(ts),
+						Patch::Null => channel.last_pin_timestamp = None,
+						Patch::Absent => {}
+					}
 					match patch.icon {
 						Patch::Value(hash) => {
 							channel.icon = model::valid_avatar_hash(&hash).then_some(hash)
@@ -1057,6 +1067,14 @@ impl State {
 			}
 			Event::Mentions { request, result } => {
 				self.apply_mentions(request, result);
+				Ok(())
+			}
+			Event::UnreadPreview {
+				channel,
+				request,
+				result,
+			} => {
+				self.apply_unread_preview(channel, request, result);
 				Ok(())
 			}
 			Event::MemberSearch { request, result } => {

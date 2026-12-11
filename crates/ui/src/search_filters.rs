@@ -8,7 +8,7 @@ use std::borrow::Cow;
 pub enum Action {
 	None,
 	Cancel,
-	Apply(String),
+	Apply { query: String, include_nsfw: bool },
 }
 
 /// One full-width hit target with a left-aligned icon and two text styles.
@@ -76,7 +76,7 @@ pub fn suggestion_row(ui: &mut egui::Ui, key: &str, title: &str, detail: &str) -
 		_ => icons::paint(
 			ui.painter(),
 			match key {
-				"from" => icons::Icon::Profile,
+				"from" | "author_type" => icons::Icon::Profile,
 				"has" => icons::Icon::Attach,
 				"has-image" => icons::Icon::Image,
 				"has-video" => icons::Icon::Video,
@@ -87,6 +87,8 @@ pub fn suggestion_row(ui: &mut egui::Ui, key: &str, title: &str, detail: &str) -
 				"has-poll" => icons::Icon::ChartBar,
 				"has-sticker" => icons::Icon::Smile,
 				"has-forward" => icons::Icon::Forward,
+				"before" | "after" | "during" => icons::Icon::Calendar,
+				"pinned" => icons::Icon::Pin,
 				"history" => icons::Icon::Search,
 				"in" => icons::channel(0),
 				_ => icons::Icon::Search,
@@ -108,6 +110,7 @@ pub fn suggestion_row(ui: &mut egui::Ui, key: &str, title: &str, detail: &str) -
 pub struct Draft {
 	query: String,
 	dates: Dates,
+	include_nsfw: bool,
 	from_search: String,
 	mentions_search: String,
 	in_search: String,
@@ -219,7 +222,17 @@ pub fn channels(state: &State) -> Vec<&Channel> {
 
 /// The filter being typed at the end of the query: its start, key and partial value.
 pub fn active_token(query: &str) -> Option<(usize, &'static str, &str)> {
-	for key in ["from", "mentions", "in", "has"] {
+	for key in [
+		"from",
+		"mentions",
+		"in",
+		"has",
+		"before",
+		"after",
+		"during",
+		"pinned",
+		"author_type",
+	] {
 		let prefix = format!("{key}:");
 		if let Some(start) = query.rfind(&prefix) {
 			if start > 0 && !query[..start].ends_with(char::is_whitespace) {
@@ -227,7 +240,16 @@ pub fn active_token(query: &str) -> Option<(usize, &'static str, &str)> {
 			}
 			// A trailing space commits the token, like picking a suggestion does.
 			let typed = &query[start + prefix.len()..];
-			if !typed.contains(char::is_whitespace) && typed.parse::<u64>().is_err() {
+			if typed.contains(char::is_whitespace) {
+				continue;
+			}
+			if matches!(key, "before" | "after" | "during") {
+				if date_picker::parse_date(typed).is_none() {
+					return Some((start, key, typed));
+				}
+				continue;
+			}
+			if typed.parse::<u64>().is_err() {
 				return Some((start, key, typed));
 			}
 		}
@@ -235,11 +257,13 @@ pub fn active_token(query: &str) -> Option<(usize, &'static str, &str)> {
 	None
 }
 
-/// `query` without a filter still being typed at its end. A finished `has:` value stays: it
-/// needs no suggestion to pick.
+/// `query` without a filter still being typed at its end. Finished values stay: they need
+/// no suggestion to pick.
 pub fn without_partial(query: &str) -> &str {
 	match active_token(query) {
 		Some((_, "has", typed)) if HAS.contains(&typed) => query.trim(),
+		Some((_, "pinned", typed)) if PINNED.contains(&typed) => query.trim(),
+		Some((_, "author_type", typed)) if AUTHOR_TYPES.contains(&typed) => query.trim(),
 		Some((start, _, _)) => query[..start].trim(),
 		None => query,
 	}
@@ -249,6 +273,48 @@ pub fn without_partial(query: &str) -> &str {
 pub const HAS: [&str; 9] = [
 	"image", "video", "link", "file", "embed", "sound", "poll", "sticker", "forward",
 ];
+
+pub const PINNED: [&str; 2] = ["true", "false"];
+pub const AUTHOR_TYPES: [&str; 3] = ["user", "bot", "webhook"];
+
+/// Bounded inline date presets for `before:`, `after:`, and `during:` autocomplete.
+pub fn date_suggestions(typed: &str) -> Vec<(String, String)> {
+	let today = time::OffsetDateTime::now_utc().date();
+	let needle = typed.trim().to_lowercase();
+	let fmt = |date: time::Date| {
+		format!(
+			"{:04}-{:02}-{:02}",
+			date.year(),
+			u8::from(date.month()),
+			date.day()
+		)
+	};
+	let presets = [
+		(today, crate::i18n::translate("search-date-preset-today")),
+		(
+			today - time::Duration::days(1),
+			crate::i18n::translate("search-date-preset-yesterday"),
+		),
+		(
+			today - time::Duration::days(7),
+			crate::i18n::translate("search-date-preset-week"),
+		),
+		(
+			today - time::Duration::days(30),
+			crate::i18n::translate("search-date-preset-month"),
+		),
+	];
+	presets
+		.into_iter()
+		.filter_map(|(date, label)| {
+			let iso = fmt(date);
+			(needle.is_empty()
+				|| iso.starts_with(&needle)
+				|| label.to_lowercase().contains(&needle))
+			.then_some((iso, label))
+		})
+		.collect()
+}
 
 /// One-word form of a name, so a filter label stays a single query token.
 pub fn label(name: &str) -> String {
@@ -800,11 +866,12 @@ fn choices(
 }
 
 impl Draft {
-	pub fn new(query: &str) -> Self {
+	pub fn new(query: &str, include_nsfw: bool) -> Self {
 		let query = without_partial(query);
 		Self {
 			query: query.to_owned(),
 			dates: Dates::from_query(query),
+			include_nsfw,
 			from_search: String::new(),
 			mentions_search: String::new(),
 			in_search: String::new(),
@@ -869,6 +936,9 @@ impl Draft {
 							("image", "search-filters-show-image-2"),
 							("video", "search-filters-show-video-2"),
 							("sound", "search-filters-show-sound-2"),
+							("poll", "search-filters-show-poll-2"),
+							("sticker", "search-filters-show-sticker-2"),
+							("forward", "search-filters-show-forward-2"),
 						],
 						true,
 					);
@@ -927,6 +997,11 @@ impl Draft {
 						],
 						false,
 					);
+					ui.add_space(16.0);
+					ui.checkbox(
+						&mut self.include_nsfw,
+						crate::i18n::translate("search-pane-include-nsfw"),
+					);
 					if let Some(error) = self.error {
 						dialog::notice(ui, dialog::Level::Error, error);
 					}
@@ -942,7 +1017,12 @@ impl Draft {
 					.clicked()
 					{
 						match self.applied() {
-							Ok(query) => action = Action::Apply(query),
+							Ok(query) => {
+								action = Action::Apply {
+									query,
+									include_nsfw: self.include_nsfw,
+								}
+							}
 							Err(error) => self.error = Some(error),
 						}
 					}
@@ -963,6 +1043,7 @@ impl Draft {
 							.map(|(content, _)| content)
 							.unwrap_or_default();
 						self.dates = Dates::default();
+						self.include_nsfw = true;
 						self.error = None;
 					}
 				});
@@ -1191,7 +1272,38 @@ mod tests {
 		assert_eq!(super::without_partial("cats has:image"), "cats has:image");
 		assert_eq!(super::without_partial("cats has:ima"), "cats");
 		assert_eq!(super::without_partial("cats from:Rob"), "cats");
-		assert_eq!(super::Draft::new("has:image").query, "has:image");
+		assert_eq!(super::Draft::new("has:image", true).query, "has:image");
+	}
+
+	#[test]
+	fn inline_filter_autocomplete_supports_dates_pinned_author_type_and_new_has_values() {
+		assert_eq!(super::active_token("before:"), Some((0, "before", "")));
+		assert_eq!(
+			super::active_token("hello after:2025"),
+			Some((6, "after", "2025"))
+		);
+		assert_eq!(super::active_token("during:2024-02-29"), None);
+		assert_eq!(super::active_token("pinned:tr"), Some((0, "pinned", "tr")));
+		assert_eq!(
+			super::active_token("author_type:bo"),
+			Some((0, "author_type", "bo"))
+		);
+		assert_eq!(super::without_partial("pinned:true"), "pinned:true");
+		assert_eq!(super::without_partial("pinned:tr"), "");
+		assert_eq!(
+			super::without_partial("author_type:webhook"),
+			"author_type:webhook"
+		);
+		assert_eq!(super::without_partial("author_type:we"), "");
+		assert_eq!(super::date_suggestions("").len(), 4);
+		for kind in ["poll", "sticker", "forward"] {
+			assert!(super::HAS.contains(&kind));
+			assert_eq!(
+				super::without_partial(&format!("has:{kind}")),
+				format!("has:{kind}")
+			);
+			assert!(model::search_terms(&format!("has:{kind}")).is_ok());
+		}
 	}
 
 	#[test]
@@ -1210,7 +1322,7 @@ mod tests {
 		assert!(terms.contains(&("min_id", (midnight - 1).to_string())));
 		assert!(terms.contains(&("max_id", next.to_string())));
 		assert_eq!(super::display(&wire, &state, &mut labels), query);
-		let applied = super::Draft::new(&wire).applied().unwrap();
+		let applied = super::Draft::new(&wire, true).applied().unwrap();
 		let (_, applied_terms) = model::search_terms(&applied).unwrap();
 		for term in terms {
 			assert!(applied_terms.contains(&term));
@@ -1226,7 +1338,10 @@ mod tests {
 		let displayed = super::display(&mixed_wire, &state, &mut labels);
 		assert_eq!(displayed, query);
 		assert_eq!(super::wire(&displayed, &state, &labels).unwrap(), wire);
-		assert_eq!(super::Draft::new(&mixed_wire).applied().unwrap(), applied);
+		assert_eq!(
+			super::Draft::new(&mixed_wire, true).applied().unwrap(),
+			applied
+		);
 	}
 
 	#[test]
@@ -1240,7 +1355,7 @@ mod tests {
 		let displayed = super::display(&query, &state, &mut labels);
 		assert_eq!(super::wire(&displayed, &state, &labels).unwrap(), query,);
 		assert_eq!(
-			super::Draft::new(&query).applied().unwrap(),
+			super::Draft::new(&query, true).applied().unwrap(),
 			format!("after_id:{later} before_id:{end}"),
 		);
 	}
@@ -1255,7 +1370,7 @@ mod tests {
 		] {
 			let wire = super::wire(query, &state, &labels).unwrap();
 			assert_eq!(super::display(&wire, &state, &mut labels), query);
-			assert_eq!(super::Draft::new(&wire).applied().is_ok(), valid);
+			assert_eq!(super::Draft::new(&wire, true).applied().is_ok(), valid);
 		}
 	}
 }

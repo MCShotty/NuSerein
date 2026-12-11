@@ -264,6 +264,8 @@ mod tests {
 
 	fn channel(id: u64, parent: Option<Id>, kind: u8) -> Channel {
 		Channel {
+			nsfw: false,
+			last_pin_timestamp: None,
 			topic: None,
 			rate_limit_per_user: 0,
 			id: Id(id),
@@ -560,6 +562,8 @@ mod tests {
 						Event::ThreadChanged {
 							guild: Id(guild),
 							patch: model::ChannelPatch {
+								nsfw: model::Patch::Absent,
+								last_pin_timestamp: model::Patch::Absent,
 								topic: model::Patch::Absent,
 								rate_limit_per_user: model::Patch::Absent,
 								icon: model::Patch::Absent,

@@ -694,6 +694,8 @@ mod tests {
 						default_tag_setting: None,
 						topic: None,
 						rate_limit_per_user: 0,
+						nsfw: false,
+						last_pin_timestamp: None,
 					})
 					.collect();
 				assert_eq!(

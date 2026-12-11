@@ -15,8 +15,10 @@ pub struct SearchView {
 	pub guild: Option<Id>,
 	pub query: String,
 	pub before: Option<Id>,
-	/// Discord sorts the whole result set oldest first; later pages keep this order.
-	pub oldest: bool,
+	/// Requested result order; later pages keep this order.
+	pub sort: model::SearchSort,
+	/// Whether NSFW channels are included in server search results.
+	pub include_nsfw: bool,
 	pub offset: u32,
 	/// Retained during navigation and failures without retaining previous result pages.
 	pub total: Option<u64>,
@@ -209,6 +211,11 @@ impl State {
 		}
 		let channel = self.channel(self.selected?)?;
 		let (channel, guild) = (channel.id, channel.guild);
+		let before = if self.search_sort == model::SearchSort::Relevant {
+			None
+		} else {
+			before
+		};
 		if before.is_some()
 			&& !self.search.as_ref().is_some_and(|s| {
 				!s.pins
@@ -220,13 +227,16 @@ impl State {
 		}
 		self.search_request = self.search_request.wrapping_add(1);
 		self.archives = None;
+		let sort = self.search_sort;
+		let include_nsfw = self.search_include_nsfw;
 		self.search = Some(SearchView {
 			pins: false,
 			channel,
 			guild,
 			query: query.clone(),
 			before,
-			oldest: self.search_oldest,
+			sort,
+			include_nsfw,
 			offset: 0,
 			total: None,
 			pin_before: None,
@@ -243,7 +253,8 @@ impl State {
 			query,
 			before,
 			offset: 0,
-			oldest: self.search_oldest,
+			sort,
+			include_nsfw,
 			request: self.search_request,
 		})
 	}
@@ -283,7 +294,8 @@ impl State {
 			query: view.query.clone(),
 			before: view.before,
 			offset,
-			oldest: view.oldest,
+			sort: view.sort,
+			include_nsfw: view.include_nsfw,
 			request: view.request,
 		})
 	}
@@ -315,7 +327,8 @@ impl State {
 			guild: None,
 			query: String::new(),
 			before: None,
-			oldest: false,
+			sort: model::SearchSort::Newest,
+			include_nsfw: false,
 			offset: 0,
 			total: None,
 			pin_before: before,
@@ -379,7 +392,7 @@ impl State {
 		let scope = view.guild.is_none().then_some(channel);
 		match result {
 			Ok(Outcome::Page(mut page))
-				if !view.pins && page_accessible && page.valid(scope, view.before, view.oldest) =>
+				if !view.pins && page_accessible && page.valid(scope, view.before, view.sort) =>
 			{
 				let before = page.hits.len();
 				page.hits
@@ -465,6 +478,8 @@ mod tests {
 		let channels = [(1, Some(10)), (2, Some(10)), (3, Some(20)), (4, None)]
 			.into_iter()
 			.map(|(id, guild)| Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
 				id: Id(id),
@@ -507,6 +522,11 @@ mod tests {
 	fn page(channel: Id) -> SearchPage {
 		SearchPage {
 			hits: vec![SearchHit {
+				reactions: vec![],
+				sticker_items: vec![],
+				reply_to: None,
+				reply_deleted: false,
+				reply_preview: None,
 				id: Id(100),
 				channel,
 				author: crate::tests::message(100).author,

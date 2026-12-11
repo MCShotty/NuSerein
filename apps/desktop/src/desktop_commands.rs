@@ -733,9 +733,9 @@ impl Desktop {
 					request,
 					result: Ok(()),
 				},
-				command @ (Command::InboxAction { .. } | Command::Mentions { .. }) => {
-					self.inbox_demo.execute(&self.state, command)
-				}
+				command @ (Command::InboxAction { .. }
+				| Command::Mentions { .. }
+				| Command::UnreadPreview { .. }) => self.inbox_demo.execute(&self.state, command),
 				Command::ThreadStarter {
 					thread,
 					parent,
@@ -781,6 +781,8 @@ impl Desktop {
 								})
 							}),
 							message_count: Some(0),
+							nsfw: false,
+							last_pin_timestamp: None,
 						}),
 					}
 				}
@@ -832,6 +834,8 @@ impl Desktop {
 							member_list_id: None,
 							tags: None,
 							message_count: None,
+							nsfw: false,
+							last_pin_timestamp: None,
 						})
 						.collect();
 					Event::Archives {
@@ -874,6 +878,11 @@ impl Desktop {
 							embeds: message.embeds,
 							embeds_suppressed: message.embeds_suppressed,
 							forwarded: message.forwarded,
+							reactions: message.reactions.map(|r| *r).unwrap_or_default(),
+							sticker_items: message.sticker_items,
+							reply_to: message.reply_to,
+							reply_deleted: message.reply_deleted,
+							reply_preview: message.reply_preview,
 						}
 					})
 					.collect();
@@ -893,10 +902,11 @@ impl Desktop {
 					query,
 					before,
 					offset,
-					oldest,
+					sort,
 					request,
 					..
 				} => {
+					let oldest = sort == model::SearchSort::Oldest;
 					let mut hits = Vec::new();
 					let mut total = 0;
 					let (content, filters) = match model::search_terms(&query) {
@@ -962,6 +972,9 @@ impl Desktop {
 											"sound" => {
 												message.attachments.iter().any(|a| a.is_audio())
 											}
+											"poll" => message.poll.is_some(),
+											"sticker" => !message.sticker_items.is_empty(),
+											"snapshot" | "forward" => message.forwarded,
 											_ => false,
 										},
 										_ => false,
@@ -981,6 +994,11 @@ impl Desktop {
 									embeds: message.embeds,
 									embeds_suppressed: message.embeds_suppressed,
 									forwarded: message.forwarded,
+									reactions: message.reactions.map(|r| *r).unwrap_or_default(),
+									sticker_items: message.sticker_items,
+									reply_to: message.reply_to,
+									reply_deleted: message.reply_deleted,
+									reply_preview: message.reply_preview,
 								});
 							}
 						}
@@ -988,6 +1006,12 @@ impl Desktop {
 					hits.sort_unstable_by_key(|hit| std::cmp::Reverse(hit.id));
 					if oldest {
 						hits.reverse();
+					} else if sort == model::SearchSort::Relevant && !content.is_empty() {
+						let needle = content.to_lowercase();
+						hits.sort_by_key(|hit| {
+							let count = hit.excerpt.to_lowercase().matches(&needle).count();
+							(std::cmp::Reverse(count), std::cmp::Reverse(hit.id))
+						});
 					}
 					let hits = hits
 						.into_iter()
@@ -1148,6 +1172,7 @@ impl Desktop {
 					content,
 					nonce,
 					reply,
+					tts: _,
 				} => {
 					self.synthetic_id += 1;
 					let mut message = test_support::message(self.synthetic_id, channel);

@@ -1229,6 +1229,44 @@ impl State {
 			pinned,
 		})
 	}
+	/// Unpinning directly from the Pinned Messages popout works even when the message is not
+	/// loaded in the current timeline window. Permission-gated by `MANAGE_MESSAGES` / `PIN_MESSAGES`
+	/// in servers, or any participant in DMs/Group DMs.
+	pub fn can_unpin_hit(&self, channel: Id, message: Id) -> bool {
+		if self.auth != AuthState::Authenticated
+			|| !self.gateway_connected
+			|| !self.can_read_history(channel)
+			|| message.0 == 0
+			|| self.user.as_ref().is_none_or(|user| user.id.0 == 0)
+		{
+			return false;
+		}
+		if !self.is_pinned(channel, message) {
+			return false;
+		}
+		let Some(target) = self
+			.channel(channel)
+			.filter(|target| target.supports_text())
+		else {
+			return false;
+		};
+		target.guild.is_none()
+			|| self.permission(channel, p::MANAGE_MESSAGES) == Some(true)
+			|| self.permission(channel, p::PIN_MESSAGES) == Some(true)
+	}
+	pub fn prepare_unpin_hit(&mut self, channel: Id, message: Id) -> Option<Command> {
+		if !self.can_unpin_hit(channel, message) {
+			self.status = "This message cannot be unpinned with the current access";
+			return None;
+		}
+		let request = self.optimistic_pin(channel, message, false)?;
+		Some(Command::Pin {
+			request,
+			channel,
+			message,
+			pinned: false,
+		})
+	}
 	pub fn prepare_edit(&mut self, channel: Id, message: Id, content: String) -> Option<Command> {
 		if !self.can_edit(channel, message)
 			|| content.trim().is_empty()

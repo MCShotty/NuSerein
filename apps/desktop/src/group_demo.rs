@@ -57,6 +57,8 @@ impl Groups {
 				member_list_id: None,
 				tags: None,
 				message_count: None,
+				nsfw: false,
+				last_pin_timestamp: None,
 			};
 			return Event::Created {
 				request,
@@ -71,6 +73,13 @@ impl Groups {
 			};
 		}
 		let channel = action.channel();
+		if let Action::CreateInvite { .. } = action {
+			return Event::InviteCreated {
+				channel,
+				request,
+				result: Ok(format!("demo-grp-{}", channel.0)),
+			};
+		}
 		if matches!(
 			action,
 			Action::LoadMembers(_) | Action::TransferOwner { .. }
@@ -117,6 +126,8 @@ impl Groups {
 				kind: Patch::Absent,
 				message_count: Patch::Absent,
 				tags: Patch::Absent,
+				nsfw: Patch::Absent,
+				last_pin_timestamp: Patch::Absent,
 			}),
 			_ => None,
 		};

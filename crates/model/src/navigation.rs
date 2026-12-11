@@ -105,6 +105,10 @@ pub struct Channel {
 	pub topic: Option<String>,
 	/// Documented per-user slowmode cooldown in seconds (0 = disabled, max 21,600).
 	pub rate_limit_per_user: u32,
+	/// Documented age-restricted (NSFW) channel flag.
+	pub nsfw: bool,
+	/// Documented timestamp of the most recently pinned message in nanoseconds since Unix epoch.
+	pub last_pin_timestamp: Option<i128>,
 	pub kind: u8,
 	pub recipients: Vec<User>,
 	/// Unofficial service member-list identity; absent when permission metadata is missing.
@@ -139,6 +143,8 @@ pub struct ChannelPatch {
 	pub name: Patch<String>,
 	pub topic: Patch<String>,
 	pub rate_limit_per_user: Patch<u32>,
+	pub nsfw: Patch<bool>,
+	pub last_pin_timestamp: Patch<i128>,
 	pub parent_id: Patch<Id>,
 	pub position: Patch<i32>,
 	pub kind: Patch<u8>,

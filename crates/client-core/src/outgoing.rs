@@ -95,7 +95,24 @@ impl State {
 	}
 	/// Queue explicit text without consuming the composer draft or reply target.
 	pub fn prepare_text_send(&mut self, content: &str) -> Option<Command> {
-		self.prepare_message_content(&[], None, true, Some(content), None)
+		self.prepare_message_content(&[], None, true, Some(content), None, false)
+	}
+	/// Whether the account may send a text-to-speech (`/tts`) message in `channel`.
+	pub fn can_send_tts(&self, channel: Id) -> bool {
+		self.can_send(channel)
+			&& self.channel(channel).is_some_and(|c| {
+				c.guild.is_none()
+					|| self.permission(channel, model::permissions::SEND_TTS_MESSAGES) == Some(true)
+			})
+	}
+	/// Queue an explicit `/tts` message with `tts: true`.
+	pub fn prepare_tts_send(&mut self, content: &str) -> Option<Command> {
+		let channel = self.selected?;
+		if !self.can_send_tts(channel) {
+			self.status = "You don't have permission to send text-to-speech messages here";
+			return None;
+		}
+		self.prepare_message_content(&[], None, true, Some(content), None, true)
 	}
 	/// Queue an explicit reply without consuming the composer draft or its reply target.
 	pub fn prepare_reply_send(
@@ -110,7 +127,7 @@ impl State {
 		}
 		let mut reply = Reply::to(target);
 		reply.mention = mention;
-		self.prepare_message_content(&[], None, true, Some(content), Some(reply))
+		self.prepare_message_content(&[], None, true, Some(content), Some(reply), false)
 	}
 	pub fn prepare_send_with_attachment(&mut self, filename: Option<&str>) -> Option<Command> {
 		self.prepare_send_with_attachments(filename.as_slice())
@@ -137,7 +154,7 @@ impl State {
 		sticker: Option<&Sticker>,
 		preserve_draft: bool,
 	) -> Option<Command> {
-		self.prepare_message_content(filenames, sticker, preserve_draft, None, None)
+		self.prepare_message_content(filenames, sticker, preserve_draft, None, None, false)
 	}
 	pub(super) fn prepare_message_content(
 		&mut self,
@@ -146,6 +163,7 @@ impl State {
 		preserve_draft: bool,
 		explicit_content: Option<&str>,
 		explicit_reply: Option<Reply>,
+		tts: bool,
 	) -> Option<Command> {
 		let channel = self.selected?;
 		if !self.can_send(channel) || (!filenames.is_empty() && !self.can_attach(channel)) {
@@ -228,6 +246,7 @@ impl State {
 			delivery: Delivery::Sending,
 			confirmed: None,
 			reply,
+			tts,
 		});
 		if sticker.is_none() && !preserve_draft {
 			self.drafts.remove(&channel);
@@ -241,6 +260,7 @@ impl State {
 			content,
 			nonce,
 			reply,
+			tts,
 		})
 	}
 	/// One-click resend of a rejected text or sticker message without overwriting the active draft.
@@ -266,6 +286,7 @@ impl State {
 				Some(&pending.content)
 			},
 			reply,
+			pending.tts,
 		);
 		if command.is_none() {
 			self.pending.insert(index.min(self.pending.len()), pending);

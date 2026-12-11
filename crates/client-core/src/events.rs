@@ -133,6 +133,11 @@ pub enum Event {
 		request: u64,
 		result: Result<Vec<Message>, auth::Failure>,
 	},
+	UnreadPreview {
+		channel: Id,
+		request: u64,
+		result: Result<Vec<Message>, auth::Failure>,
+	},
 	InboxAction {
 		request: u64,
 		result: Result<inbox::Outcome, auth::Failure>,
@@ -446,6 +451,9 @@ impl Event {
 				Self::GroupAction(group_actions::Event::Created { result, .. }) => result
 					.as_ref()
 					.map_or(0, |(channel, members)| channel.bytes() + members.bytes()),
+				Self::GroupAction(group_actions::Event::InviteCreated { result, .. }) => {
+					result.as_ref().map_or(0, String::capacity)
+				}
 				Self::ChannelAction(channel_actions::Event::Finished { result, .. }) => {
 					result.as_ref().map_or(0, channel_actions::Outcome::bytes)
 				}
@@ -578,6 +586,10 @@ impl Event {
 					..
 				} => outcome.bytes(),
 				Self::Mentions {
+					result: Ok(messages),
+					..
+				}
+				| Self::UnreadPreview {
 					result: Ok(messages),
 					..
 				} => {

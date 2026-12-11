@@ -21,6 +21,7 @@ pub enum Action {
 	Message(User),
 	StartCall(User),
 	AddFriend(User),
+	RemoveFriend(User),
 	AcceptFriend(model::Id),
 	CloseDm(model::Id),
 	Block {
@@ -72,7 +73,8 @@ pub(super) fn prepare(action: Action, state: &mut State) -> Option<Command> {
 		| Action::Shortcut(_)
 		| Action::Mention(_)
 		| Action::Message(_)
-		| Action::StartCall(_) => None,
+		| Action::StartCall(_)
+		| Action::RemoveFriend(_) => None,
 		Action::AddFriend(user) => state.add_profile_friend(user.id),
 		Action::AcceptFriend(user) => state.resolve_friend_request(user, true),
 		Action::CloseDm(channel) => state.close_dm(channel),
@@ -375,6 +377,20 @@ pub(super) fn contents_scoped(
 			*action = friend_action;
 			ui.close();
 		}
+	} else if user.kind == model::AccountKind::Human
+		&& state.friend(user.id).is_some()
+		&& ui
+			.add_enabled(
+				enabled && state.friends_known(),
+				egui::Button::new(
+					egui::RichText::new(crate::i18n::translate("friends-remove"))
+						.color(colors.danger),
+				),
+			)
+			.clicked()
+	{
+		*action = Some(Action::RemoveFriend(user.clone()));
+		ui.close();
 	}
 	ui.separator();
 	if ui
@@ -1057,5 +1073,24 @@ mod tests {
 			);
 			assert!(render(&mut view, &mut state, vec![]).0.is_empty());
 		}
+	}
+
+	#[test]
+	fn remove_friend_appears_only_for_friends() {
+		let state = test_support::demo_state();
+		let friend = state.friends().next().unwrap().clone();
+		let friend_labels = menu_labels(&state, &friend);
+		assert!(
+			friend_labels.iter().any(|label| label == "Remove Friend"),
+			"friend context menu must show Remove Friend: {friend_labels:?}"
+		);
+		let mut stranger = friend.clone();
+		stranger.id = model::Id(987_654_321);
+		stranger.name = "Not a friend".into();
+		let stranger_labels = menu_labels(&state, &stranger);
+		assert!(
+			!stranger_labels.iter().any(|label| label == "Remove Friend"),
+			"non-friend context menu must not show Remove Friend: {stranger_labels:?}"
+		);
 	}
 }

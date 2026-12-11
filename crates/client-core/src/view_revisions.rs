@@ -159,6 +159,8 @@ mod tests {
 			freshness: model::Freshness::Fresh,
 			selected: Some(Id(1)),
 			channels: vec![Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
 				id: Id(1),
@@ -210,6 +212,8 @@ mod tests {
 	fn message_churn_preserves_catalogs_and_guild_rows_but_updates_dm_order_and_badges() {
 		let mut state = State {
 			channels: vec![Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
 				id: Id(1),
@@ -258,6 +262,8 @@ mod tests {
 		let mut state = State {
 			user: Some(owner),
 			channels: vec![Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
 				id: message.channel,
@@ -329,6 +335,8 @@ mod tests {
 			selected: Some(Id(1)),
 			channels: vec![
 				Channel {
+					nsfw: false,
+					last_pin_timestamp: None,
 					topic: None,
 					rate_limit_per_user: 0,
 					id: Id(1),
@@ -345,6 +353,8 @@ mod tests {
 					message_count: None,
 				},
 				Channel {
+					nsfw: false,
+					last_pin_timestamp: None,
 					topic: None,
 					rate_limit_per_user: 0,
 					id: Id(2),

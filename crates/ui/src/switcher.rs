@@ -1,11 +1,13 @@
 use crate::{avatars::Avatars, design, icons};
 use client_core::State;
-use model::{Channel, Id};
-use std::collections::HashSet;
+use model::{Channel, Guild, Id};
+use std::collections::{BTreeMap, HashSet};
 
 const QUERY_CHARS: usize = 128;
 const QUERY_BYTES: usize = QUERY_CHARS * 4;
 const RESULTS: usize = 20;
+/// Bounded visited-channel frecency history retained per session.
+pub(super) const MAX_VISITED_HISTORY: usize = 64;
 
 #[derive(Default)]
 pub(super) struct Switcher {
@@ -18,6 +20,9 @@ pub(super) struct Switcher {
 	/// Results for `searched`, rebuilt when the query changes and at most once a second otherwise.
 	choices: Vec<Candidate>,
 	searched: Option<(String, f64, FinderRevision)>,
+	/// Bounded `(channel_id, visit_count)` ordered oldest to most recently visited.
+	visited_generation: u64,
+	visited: Vec<(Id, u32)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -27,17 +32,45 @@ struct FinderRevision {
 	channels: u64,
 	catalog: u64,
 	relationships: u64,
+	visited_len: usize,
+	visited_last: Option<Id>,
 }
 
 impl FinderRevision {
-	fn capture(state: &State) -> Self {
+	fn capture(state: &State, visited: &[(Id, u32)]) -> Self {
 		Self {
 			generation: state.generation,
 			selected: state.selected,
 			channels: state.channel_list_revision(),
 			catalog: state.catalog_revision(),
 			relationships: state.relationship_view(),
+			visited_len: visited.len(),
+			visited_last: visited.last().map(|(id, _)| *id),
 		}
+	}
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Prefix {
+	Any,
+	Users,
+	TextChannels,
+	VoiceChannels,
+	Servers,
+}
+
+fn parse_prefix(query: &str) -> (Prefix, &str) {
+	let trimmed = query.trim_start();
+	if let Some(rest) = trimmed.strip_prefix('@') {
+		(Prefix::Users, rest.trim_start())
+	} else if let Some(rest) = trimmed.strip_prefix('#') {
+		(Prefix::TextChannels, rest.trim_start())
+	} else if let Some(rest) = trimmed.strip_prefix('!') {
+		(Prefix::VoiceChannels, rest.trim_start())
+	} else if let Some(rest) = trimmed.strip_prefix('*') {
+		(Prefix::Servers, rest.trim_start())
+	} else {
+		(Prefix::Any, trimmed)
 	}
 }
 
@@ -48,12 +81,14 @@ enum Kind {
 	Forum,
 	Direct,
 	Group,
+	Server,
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub(super) enum Target {
 	Channel(Id),
 	Friend(Id),
+	Guild(Id),
 }
 
 struct Candidate {
@@ -63,7 +98,11 @@ struct Candidate {
 	scope: String,
 	current: bool,
 	user: Option<model::User>,
-	relevance: u8,
+	guild: Option<Guild>,
+	unread: bool,
+	mentions: u32,
+	frecency: u16,
+	relevance: u16,
 	activity: Id,
 }
 
@@ -74,6 +113,7 @@ impl Candidate {
 			Kind::Text => "#",
 			Kind::Voice => "switcher-kind-voice-roster",
 			Kind::Forum => "switcher-kind-forum",
+			Kind::Server => "*",
 			Kind::Direct | Kind::Group => "",
 		};
 		format!(
@@ -104,29 +144,112 @@ fn lowercase_bounded_into(buffer: &mut String, value: &str) {
 	}
 }
 
-fn labels_match<'a>(
+fn is_word_boundary(text: &str, byte_index: usize) -> bool {
+	if byte_index == 0 {
+		return true;
+	}
+	text[..byte_index]
+		.chars()
+		.next_back()
+		.is_some_and(|ch| !ch.is_alphanumeric())
+}
+
+/// Bounded match quality score for a lowercase query against a lowercase target label.
+/// Exact (1000) > Prefix (850) > Word-boundary substring (700) > Substring (550) > Subsequence (100..=480) > None (0).
+pub(super) fn fuzzy_score(query: &str, target: &str) -> u16 {
+	if query.is_empty() || target.is_empty() {
+		return 0;
+	}
+	if target == query {
+		return 1000;
+	}
+	if target.starts_with(query) {
+		return 850;
+	}
+	if let Some(pos) = target.find(query) {
+		return if is_word_boundary(target, pos) {
+			700
+		} else {
+			550
+		};
+	}
+	// Ordered subsequence match across characters (bounded to QUERY_CHARS).
+	let mut q_chars = query.chars().peekable();
+	let mut consecutive: u16 = 0;
+	let mut max_consecutive: u16 = 0;
+	let mut boundary_hits: u16 = 0;
+	let mut first_pos: Option<usize> = None;
+	let mut last_pos: usize = 0;
+	let mut prev_matched = false;
+	let mut prev_boundary = true;
+	let mut matched_count: u16 = 0;
+	for (idx, ch) in target.chars().take(QUERY_CHARS).enumerate() {
+		if q_chars.peek().copied() == Some(ch) {
+			q_chars.next();
+			matched_count = matched_count.saturating_add(1);
+			if first_pos.is_none() {
+				first_pos = Some(idx);
+			}
+			last_pos = idx;
+			if prev_matched {
+				consecutive = consecutive.saturating_add(1);
+				max_consecutive = max_consecutive.max(consecutive);
+			} else {
+				consecutive = 1;
+				max_consecutive = max_consecutive.max(1);
+			}
+			if prev_boundary {
+				boundary_hits = boundary_hits.saturating_add(1);
+			}
+			prev_matched = true;
+		} else {
+			prev_matched = false;
+		}
+		prev_boundary = !ch.is_alphanumeric();
+		if q_chars.peek().is_none() {
+			break;
+		}
+	}
+	if q_chars.peek().is_some() {
+		return 0;
+	}
+	let span = first_pos.map_or(0, |first| last_pos.saturating_sub(first) + 1) as u16;
+	let gaps = span.saturating_sub(matched_count);
+	let bonus = max_consecutive
+		.saturating_mul(22)
+		.saturating_add(boundary_hits.saturating_mul(28))
+		.saturating_add(if first_pos == Some(0) { 40 } else { 0 });
+	let penalty = gaps.saturating_mul(8);
+	120u16
+		.saturating_add(bonus)
+		.saturating_sub(penalty)
+		.clamp(100, 480)
+}
+
+fn labels_match_score<'a>(
 	labels: impl Iterator<Item = &'a str>,
 	words: &[&str],
 	label: &mut String,
-	matched: &mut [bool],
-) -> bool {
+	best_words: &mut [u16],
+) -> u16 {
 	if words.is_empty() {
-		return true;
+		return 0;
 	}
-	matched.fill(false);
+	best_words.fill(0);
 	for value in labels {
 		lowercase_bounded_into(label, value);
-		for (word, hit) in words.iter().zip(matched.iter_mut()) {
-			*hit = *hit || label.contains(word);
-		}
-		if matched.iter().all(|hit| *hit) {
-			return true;
+		for (word, best) in words.iter().zip(best_words.iter_mut()) {
+			*best = (*best).max(fuzzy_score(word, label));
 		}
 	}
-	false
+	if best_words.contains(&0) {
+		return 0;
+	}
+	let sum: u32 = best_words.iter().map(|score| u32::from(*score)).sum();
+	(sum / (best_words.len() as u32).max(1)) as u16
 }
 
-/// Whether every lowercase query word appears in the conversation, server or recipient names.
+/// Whether every lowercase query word matches the conversation, server or recipient names.
 pub(super) fn channel_matches(
 	state: &State,
 	channel: &Channel,
@@ -134,6 +257,27 @@ pub(super) fn channel_matches(
 	label: &mut String,
 	matched: &mut [bool],
 ) -> bool {
+	if words.is_empty() {
+		return true;
+	}
+	let mut scores = vec![0u16; words.len()];
+	let score = channel_match_score(state, channel, words, label, &mut scores);
+	for (slot, word_score) in matched.iter_mut().zip(scores) {
+		*slot = word_score > 0;
+	}
+	score > 0
+}
+
+fn channel_match_score(
+	state: &State,
+	channel: &Channel,
+	words: &[&str],
+	label: &mut String,
+	best_words: &mut [u16],
+) -> u16 {
+	if words.is_empty() {
+		return 1;
+	}
 	let guild = channel
 		.guild
 		.and_then(|id| state.guild(id))
@@ -154,74 +298,145 @@ pub(super) fn channel_matches(
 	let labels = std::iter::once(channel.name.as_str())
 		.chain(guild)
 		.chain(recipients.into_iter().flatten());
-	labels_match(labels, words, label, matched)
+	labels_match_score(labels, words, label, best_words)
 }
 
-/// Exact and prefix matches should outrank unrelated recent conversations.
-fn relevance<'a>(query: &str, labels: impl Iterator<Item = &'a str>, scratch: &mut String) -> u8 {
+/// Exact, prefix, substring, or subsequence match against primary names.
+fn primary_relevance<'a>(
+	query: &str,
+	labels: impl Iterator<Item = &'a str>,
+	scratch: &mut String,
+	fallback: u16,
+) -> u16 {
 	if query.is_empty() {
 		return 0;
 	}
 	let mut best = 0;
 	for value in labels {
 		lowercase_bounded_into(scratch, value);
-		best = best.max(if scratch == query {
-			3
-		} else if scratch.starts_with(query) {
-			2
-		} else if scratch.contains(query) {
-			1
-		} else {
-			0
-		});
+		best = best.max(fuzzy_score(query, scratch));
 	}
-	best.max(1) // All query words can match across several labels.
+	best.max(fallback)
 }
 
+fn frecency_map(visited: &[(Id, u32)]) -> BTreeMap<Id, u16> {
+	let mut map = BTreeMap::new();
+	for (index, (id, count)) in visited.iter().enumerate() {
+		let recency = ((index + 1) as u16).saturating_mul(8);
+		let frequency = (*count).min(32) as u16;
+		map.insert(*id, recency.saturating_add(frequency));
+	}
+	map
+}
+
+fn channel_matches_prefix(channel: &Channel, prefix: Prefix) -> bool {
+	match prefix {
+		Prefix::Any => true,
+		Prefix::Users => channel.guild.is_none(),
+		Prefix::TextChannels => {
+			channel.guild.is_some()
+				&& !matches!(channel.kind, 2 | 13)
+				&& (channel.supports_text() || matches!(channel.kind, 15 | 16))
+		}
+		Prefix::VoiceChannels => matches!(channel.kind, 2 | 13),
+		Prefix::Servers => false,
+	}
+}
+
+#[cfg(test)]
 fn candidates(state: &State, query: &str) -> Vec<Candidate> {
-	let query = bounded(query).to_lowercase();
-	let words: Vec<_> = query.split_whitespace().collect();
+	candidates_with_history(state, query, &[])
+}
+
+fn candidates_with_history(state: &State, query: &str, visited: &[(Id, u32)]) -> Vec<Candidate> {
+	let bounded_query = bounded(query);
+	let (prefix, raw_rest) = parse_prefix(&bounded_query);
+	let rest_lower = raw_rest.to_lowercase();
+	let words: Vec<_> = rest_lower.split_whitespace().collect();
+	let trimmed_query = rest_lower.trim();
+	let mention_counts = state.channel_mention_counts();
+	let frecency = frecency_map(visited);
 	// One reused buffer instead of a lowercase copy of every label per keystroke.
 	let mut label = String::new();
-	let mut matched = vec![false; words.len()];
-	let mut found: Vec<_> = state
-		.channels
-		.iter()
-		.filter_map(|channel| {
-			if !(channel.supports_text()
-				|| channel.kind == 13
-				|| (channel.guild.is_some() && matches!(channel.kind, 15 | 16)))
-				|| !state.can_view(channel.id)
-				|| !channel_matches(state, channel, &words, &mut label, &mut matched)
-			{
-				return None;
-			}
-			let names = std::iter::once(channel.name.as_str()).chain(
-				channel.recipients.iter().take(64).flat_map(|user| {
-					[
-						Some(user.name.as_str()),
-						user.username.as_deref(),
-						state.friend_nickname(user.id),
-						state.friend_username(user.id),
-					]
-					.into_iter()
-					.flatten()
-				}),
-			);
-			Some((channel, relevance(query.trim(), names, &mut label)))
-		})
-		.collect();
-	// Relevance leads an explicit query; recency breaks ties and orders the empty view.
-	recent_first(&mut found, RESULTS, |(channel, relevance)| {
-		(
-			*relevance,
-			Some(channel.id) == state.selected,
-			activity(channel),
-		)
-	});
-	let mut choices: Vec<_> = found
-		.into_iter()
-		.map(|(channel, relevance)| {
+	let mut word_scores = vec![0u16; words.len()];
+
+	let mut choices = Vec::new();
+
+	if prefix != Prefix::Servers {
+		let mut found: Vec<_> = state
+			.channels
+			.iter()
+			.filter_map(|channel| {
+				if !(channel.supports_text()
+					|| channel.kind == 13
+					|| (channel.guild.is_some() && matches!(channel.kind, 15 | 16)))
+					|| !state.can_view(channel.id)
+					|| !channel_matches_prefix(channel, prefix)
+				{
+					return None;
+				}
+				let word_score =
+					channel_match_score(state, channel, &words, &mut label, &mut word_scores);
+				if !words.is_empty() && word_score == 0 {
+					return None;
+				}
+				let names = std::iter::once(channel.name.as_str()).chain(
+					channel.recipients.iter().take(64).flat_map(|user| {
+						[
+							Some(user.name.as_str()),
+							user.username.as_deref(),
+							state.friend_nickname(user.id),
+							state.friend_username(user.id),
+						]
+						.into_iter()
+						.flatten()
+					}),
+				);
+				let relevance = if words.is_empty() {
+					0
+				} else {
+					primary_relevance(trimmed_query, names, &mut label, word_score)
+				};
+				let muted = if channel.guild.is_some() {
+					state.muted_for_guild_rail(channel)
+				} else {
+					state.dm_muted(channel.id) == Some(true)
+				};
+				let mentions = mention_counts.get(&channel.id).copied().unwrap_or(0);
+				let unread =
+					(!muted && state.channel_unread(channel) == Some(true)) || mentions > 0;
+				let frec = frecency.get(&channel.id).copied().unwrap_or(0);
+				Some((channel, relevance, unread, mentions, frec))
+			})
+			.collect();
+		recent_first(
+			&mut found,
+			RESULTS,
+			|(channel, relevance, unread, mentions, frec)| {
+				if words.is_empty() {
+					(
+						0u16,
+						*mentions > 0,
+						*mentions,
+						*unread,
+						Some(channel.id) == state.selected,
+						*frec,
+						activity(channel),
+					)
+				} else {
+					(
+						*relevance,
+						*mentions > 0,
+						*mentions,
+						*unread,
+						Some(channel.id) == state.selected,
+						*frec,
+						activity(channel),
+					)
+				}
+			},
+		);
+		for (channel, relevance, unread, mentions, frec) in found {
 			let name = state.conversation_name(channel);
 			let name = if name.is_empty() && channel.guild.is_none() {
 				channel.recipients.first().map_or_else(
@@ -254,7 +469,7 @@ fn candidates(state: &State, query: &str) -> Vec<Candidate> {
 			} else {
 				Kind::Direct
 			};
-			Candidate {
+			choices.push(Candidate {
 				target: Target::Channel(channel.id),
 				kind,
 				name: bounded(&name),
@@ -265,64 +480,179 @@ fn candidates(state: &State, query: &str) -> Vec<Candidate> {
 				} else {
 					None
 				},
+				guild: None,
+				unread,
+				mentions,
+				frecency: frec,
 				relevance,
 				activity: activity(channel),
+			});
+		}
+	}
+
+	// Servers/Guilds: always included for `*` prefix, and matched on explicit queries for Prefix::Any.
+	if prefix == Prefix::Servers || (prefix == Prefix::Any && !words.is_empty()) {
+		let current_guild = state
+			.selected
+			.and_then(|id| state.channel(id))
+			.and_then(|channel| channel.guild);
+		let mut guild_unread: BTreeMap<Id, (bool, u32)> = BTreeMap::new();
+		for channel in &state.channels {
+			let Some(guild_id) = channel.guild else {
+				continue;
+			};
+			if !state.can_view(channel.id) {
+				continue;
 			}
-		})
-		.collect();
-	if words.is_empty() && choices.len() == RESULTS {
-		return choices;
-	}
-	// Only one-to-one DMs suppress friend rows; at most the retained 4,000 friend IDs.
-	let direct_friends: HashSet<_> = state
-		.channels
-		.iter()
-		.filter(|channel| {
-			channel.guild.is_none() && channel.kind == 1 && state.can_view(channel.id)
-		})
-		.flat_map(|channel| channel.recipients.iter().take(64))
-		.filter(|user| state.friend(user.id).is_some())
-		.map(|user| user.id)
-		.collect();
-	let mut friends = Vec::new();
-	for user in state.friends() {
-		if direct_friends.contains(&user.id) {
-			continue;
+			let mentions = mention_counts.get(&channel.id).copied().unwrap_or(0);
+			let unread =
+				!state.muted_for_guild_rail(channel) && state.channel_unread(channel) == Some(true);
+			if unread || mentions > 0 {
+				let entry = guild_unread.entry(guild_id).or_default();
+				entry.0 |= unread || mentions > 0;
+				entry.1 = entry.1.saturating_add(mentions);
+			}
 		}
-		let labels = [
-			Some(user.name.as_str()),
-			user.username.as_deref(),
-			state.friend_nickname(user.id),
-			state.friend_username(user.id),
-		]
-		.into_iter()
-		.flatten();
-		if labels_match(labels.clone(), &words, &mut label, &mut matched) {
-			friends.push((user, relevance(query.trim(), labels, &mut label)));
+		let mut matched_guilds = Vec::new();
+		for guild in &state.guilds {
+			let score = if words.is_empty() {
+				1
+			} else {
+				let word_score = labels_match_score(
+					std::iter::once(guild.name.as_str()),
+					&words,
+					&mut label,
+					&mut word_scores,
+				);
+				if word_score == 0 {
+					continue;
+				}
+				primary_relevance(
+					trimmed_query,
+					std::iter::once(guild.name.as_str()),
+					&mut label,
+					word_score,
+				)
+			};
+			let (unread, mentions) = guild_unread.get(&guild.id).copied().unwrap_or((false, 0));
+			matched_guilds.push((guild, score, unread, mentions));
+		}
+		recent_first(
+			&mut matched_guilds,
+			RESULTS,
+			|(guild, relevance, unread, mentions)| {
+				(
+					if words.is_empty() { 0 } else { *relevance },
+					*mentions > 0,
+					*mentions,
+					*unread,
+					Some(guild.id) == current_guild,
+					guild.id,
+				)
+			},
+		);
+		for (guild, relevance, unread, mentions) in matched_guilds {
+			choices.push(Candidate {
+				target: Target::Guild(guild.id),
+				kind: Kind::Server,
+				name: bounded(&guild.name),
+				scope: crate::i18n::translate("switcher-kind-server"),
+				current: Some(guild.id) == current_guild,
+				user: None,
+				guild: Some(guild.clone()),
+				unread,
+				mentions,
+				frecency: 0,
+				relevance: if words.is_empty() { 0 } else { relevance },
+				activity: Id(0),
+			});
 		}
 	}
-	recent_first(&mut friends, RESULTS, |(user, relevance)| {
-		(*relevance, user.id)
-	});
-	for (user, relevance) in friends {
-		choices.push(Candidate {
-			target: Target::Friend(user.id),
-			kind: Kind::Direct,
-			name: bounded(state.user_display_name(user)),
-			scope: bounded(state.friend_username(user.id).unwrap_or("Friend")),
-			current: false,
-			user: Some(user.clone()),
-			relevance,
-			activity: Id(0),
+
+	let include_friends = matches!(prefix, Prefix::Any | Prefix::Users)
+		&& !(prefix == Prefix::Any && words.is_empty() && choices.len() == RESULTS);
+	if include_friends {
+		// Only one-to-one DMs suppress friend rows; at most the retained 4,000 friend IDs.
+		let direct_friends: HashSet<_> = state
+			.channels
+			.iter()
+			.filter(|channel| {
+				channel.guild.is_none() && channel.kind == 1 && state.can_view(channel.id)
+			})
+			.flat_map(|channel| channel.recipients.iter().take(64))
+			.filter(|user| state.friend(user.id).is_some())
+			.map(|user| user.id)
+			.collect();
+		let mut friends = Vec::new();
+		for user in state.friends() {
+			if direct_friends.contains(&user.id) {
+				continue;
+			}
+			let labels = [
+				Some(user.name.as_str()),
+				user.username.as_deref(),
+				state.friend_nickname(user.id),
+				state.friend_username(user.id),
+			]
+			.into_iter()
+			.flatten();
+			let score = if words.is_empty() {
+				0
+			} else {
+				let word_score =
+					labels_match_score(labels.clone(), &words, &mut label, &mut word_scores);
+				if word_score == 0 {
+					continue;
+				}
+				primary_relevance(trimmed_query, labels, &mut label, word_score)
+			};
+			friends.push((user, score));
+		}
+		recent_first(&mut friends, RESULTS, |(user, relevance)| {
+			(*relevance, user.id)
 		});
+		for (user, relevance) in friends {
+			choices.push(Candidate {
+				target: Target::Friend(user.id),
+				kind: Kind::Direct,
+				name: bounded(state.user_display_name(user)),
+				scope: bounded(state.friend_username(user.id).unwrap_or("Friend")),
+				current: false,
+				user: Some(user.clone()),
+				guild: None,
+				unread: false,
+				mentions: 0,
+				frecency: 0,
+				relevance,
+				activity: Id(0),
+			});
+		}
 	}
+
 	recent_first(&mut choices, RESULTS, |choice| {
-		(
-			choice.relevance,
-			!words.is_empty() && matches!(choice.target, Target::Friend(_)),
-			choice.current,
-			choice.activity,
-		)
+		if words.is_empty() {
+			(
+				0u16,
+				false,
+				choice.mentions > 0,
+				choice.mentions,
+				choice.unread,
+				choice.current,
+				choice.frecency,
+				choice.activity,
+			)
+		} else {
+			(
+				choice.relevance,
+				matches!(choice.target, Target::Friend(_)),
+				choice.mentions > 0,
+				choice.mentions,
+				choice.unread,
+				choice.current,
+				choice.frecency,
+				choice.activity,
+			)
+		}
 	});
 	choices
 }
@@ -358,7 +688,7 @@ fn key_hint(ui: &mut egui::Ui, keys: &str, colors: design::Palette) {
 		});
 }
 
-/// One result: kind glyph or initials avatar, name, scope line and a "Current" tag.
+/// One result: kind glyph or avatar, name, scope line, unread/mention badges, and "Current" tag.
 fn result_row(
 	ui: &mut egui::Ui,
 	choice: &Candidate,
@@ -400,6 +730,13 @@ fn result_row(
 				egui::StrokeKind::Inside,
 			);
 		}
+		if choice.unread && !choice.current {
+			painter.circle_filled(
+				egui::pos2(rect.left() + 4.5, rect.center().y),
+				3.0,
+				colors.text_strong,
+			);
+		}
 	}
 	let text = if enabled {
 		colors.text_strong
@@ -413,7 +750,7 @@ fn result_row(
 	};
 	let icon_size = 32.0;
 	let icon_rect = egui::Rect::from_center_size(
-		egui::pos2(rect.left() + 10.0 + icon_size / 2.0, rect.center().y),
+		egui::pos2(rect.left() + 12.0 + icon_size / 2.0, rect.center().y),
 		egui::Vec2::splat(icon_size),
 	);
 	match choice.kind {
@@ -434,6 +771,13 @@ fn result_row(
 				colors.accent_text,
 			);
 		}
+		Kind::Server => {
+			if let Some(guild) = &choice.guild {
+				avatars.paint_guild(ui, guild, icon_rect, demo, 8);
+			} else {
+				design::paint_avatar(ui, &choice.name, icon_size, icon_rect);
+			}
+		}
 		Kind::Text | Kind::Voice | Kind::Forum => {
 			let painter = ui.painter();
 			painter.rect_filled(icon_rect, 8, colors.raised);
@@ -446,7 +790,7 @@ fn result_row(
 				painter,
 				icon,
 				icon_rect.shrink(7.0),
-				if selected { text } else { dim },
+				if selected || choice.unread { text } else { dim },
 			);
 		}
 	}
@@ -463,6 +807,32 @@ fn result_row(
 		painter.rect_filled(tag, 4, colors.accent);
 		painter.galley(tag.min + egui::vec2(6.0, 3.0), galley, colors.accent_text);
 		right = tag.left() - 8.0;
+	}
+	if choice.mentions > 0 {
+		let badge_text = if choice.mentions > 99 {
+			"99+".to_owned()
+		} else {
+			choice.mentions.to_string()
+		};
+		let font = egui::FontId::new(11.0, design::semibold_family(ui.ctx()));
+		let galley = painter.layout_no_wrap(badge_text, font, egui::Color32::WHITE);
+		let badge_width = (galley.size().x + 12.0).max(20.0);
+		let badge_height = 18.0;
+		let badge = egui::Rect::from_center_size(
+			egui::pos2(right - badge_width / 2.0, rect.center().y),
+			egui::vec2(badge_width, badge_height),
+		);
+		painter.rect_filled(badge, 9, colors.danger);
+		painter.galley(
+			badge.center() - galley.size() * 0.5,
+			galley,
+			egui::Color32::WHITE,
+		);
+		right = badge.left() - 8.0;
+	} else if choice.unread && !choice.current {
+		let dot_center = egui::pos2(right - 5.0, rect.center().y);
+		painter.circle_filled(dot_center, 4.0, colors.accent);
+		right = dot_center.x - 10.0;
 	}
 	let text_left = icon_rect.right() + 10.0;
 	let text_width = (right - text_left).max(1.0);
@@ -500,6 +870,27 @@ impl Switcher {
 		self.open
 	}
 
+	/// Records a visited channel into the bounded session-scoped frecency list.
+	pub(super) fn record_visit(&mut self, generation: u64, channel: Id) {
+		if channel.0 == 0 {
+			return;
+		}
+		if self.visited_generation != generation {
+			self.visited_generation = generation;
+			self.visited.clear();
+		}
+		let count = if let Some(index) = self.visited.iter().position(|(id, _)| *id == channel) {
+			let (_, prev) = self.visited.remove(index);
+			prev.saturating_add(1)
+		} else {
+			1
+		};
+		if self.visited.len() >= MAX_VISITED_HISTORY {
+			self.visited.remove(0);
+		}
+		self.visited.push((channel, count));
+	}
+
 	pub(super) fn open(&mut self, ctx: &egui::Context) {
 		if self.open {
 			return;
@@ -531,6 +922,10 @@ impl Switcher {
 		state: &State,
 		avatars: &mut Avatars,
 	) -> Option<Target> {
+		if self.visited_generation != state.generation {
+			self.visited_generation = state.generation;
+			self.visited.clear();
+		}
 		if !self.open {
 			let modal = ctx.memory(|memory| memory.top_modal_layer());
 			if modal.is_none() {
@@ -642,6 +1037,25 @@ impl Switcher {
 						changed = input.changed();
 					});
 				});
+			if !narrow {
+				ui.horizontal_wrapped(|ui| {
+					ui.spacing_mut().item_spacing.x = 4.0;
+					for (glyph, label_key) in [
+						("@", "switcher-prefix-users"),
+						("#", "switcher-prefix-text"),
+						("!", "switcher-prefix-voice"),
+						("*", "switcher-prefix-servers"),
+					] {
+						key_hint(ui, glyph, colors);
+						ui.label(
+							egui::RichText::new(crate::i18n::translate(label_key))
+								.size(11.0)
+								.color(colors.muted),
+						);
+						ui.add_space(6.0);
+					}
+				});
+			}
 			if self.query.chars().count() > QUERY_CHARS {
 				self.query = bounded(&self.query);
 			}
@@ -663,14 +1077,14 @@ impl Switcher {
 				);
 			}
 			let now = ui.input(|input| input.time);
-			let revision = FinderRevision::capture(state);
+			let revision = FinderRevision::capture(state, &self.visited);
 			if self.searched.as_ref().is_none_or(|(query, at, previous)| {
 				*query != self.query || *previous != revision || !(0.0..1.0).contains(&(now - at))
 			}) {
 				let selected = (!changed)
 					.then(|| self.choices.get(self.selected).map(|choice| choice.target))
 					.flatten();
-				self.choices = candidates(state, &self.query);
+				self.choices = candidates_with_history(state, &self.query, &self.visited);
 				self.selected = selected
 					.and_then(|target| {
 						self.choices
@@ -694,13 +1108,20 @@ impl Switcher {
 				}
 			}
 			ui.add_space(2.0);
+			let (active_prefix, _) = parse_prefix(&self.query);
+			let section_heading = match active_prefix {
+				Prefix::Users => "switcher-prefix-users",
+				Prefix::TextChannels => "switcher-prefix-text",
+				Prefix::VoiceChannels => "switcher-prefix-voice",
+				Prefix::Servers => "switcher-prefix-servers",
+				Prefix::Any if self.query.trim().is_empty() => {
+					"switcher-show-conversations-and-friends"
+				}
+				Prefix::Any => "switcher-show-results",
+			};
 			ui.label(design::eyebrow(
 				ui,
-				crate::i18n::translate_if_key(if self.query.trim().is_empty() {
-					"switcher-show-conversations-and-friends"
-				} else {
-					"switcher-show-results"
-				}),
+				crate::i18n::translate_if_key(section_heading),
 				colors.muted,
 			));
 			ui.spacing_mut().item_spacing.y = 2.0;
@@ -732,7 +1153,7 @@ impl Switcher {
 					});
 			}
 			egui::ScrollArea::vertical()
-				.max_height((ctx.content_rect().height() - 240.0).clamp(88.0, 400.0))
+				.max_height((ctx.content_rect().height() - 260.0).clamp(88.0, 400.0))
 				.show(ui, |ui| {
 					ui.set_width(ui.available_width());
 					for (index, choice) in choices.iter().enumerate() {
@@ -809,6 +1230,8 @@ mod tests {
 		let mut state = test_support::demo_state();
 		state.channels = (1..=30)
 			.map(|id| Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
 				id: Id(id),
@@ -1188,5 +1611,76 @@ mod tests {
 		);
 		output.drop_without_applying_deltas();
 		assert_eq!(avatars.take_requests(), vec![expected]);
+	}
+
+	#[test]
+	fn prefix_filters_guild_targets_fuzzy_matching_and_bounded_frecency_rank_results() {
+		let mut state = test_support::demo_state();
+		// Prefix `@` returns only users/DMs; `#` text channels; `!` voice/stage; `*` servers.
+		let users = candidates(&state, "@");
+		assert!(!users.is_empty());
+		assert!(users.iter().all(|c| {
+			matches!(c.target, Target::Friend(_) | Target::Channel(_))
+				&& !matches!(c.target, Target::Guild(_))
+		}));
+		let text = candidates(&state, "#");
+		assert!(!text.is_empty());
+		assert!(text.iter().all(|c| {
+			matches!(c.target, Target::Channel(id) if state.channel(id).is_some_and(|ch| matches!(ch.kind, 0 | 5 | 10..=12 | 15 | 16)))
+		}));
+		let voice = candidates(&state, "!");
+		assert!(!voice.is_empty());
+		assert!(voice.iter().all(|c| {
+			matches!(c.target, Target::Channel(id) if state.channel(id).is_some_and(|ch| matches!(ch.kind, 2 | 13)))
+		}));
+		let servers = candidates(&state, "*");
+		assert!(!servers.is_empty());
+		assert!(servers.iter().all(|c| matches!(c.target, Target::Guild(_))));
+
+		// Subsequence fuzzy scoring matches non-contiguous letters and ranks closer matches higher.
+		let exact = fuzzy_score("general", "general");
+		let prefix = fuzzy_score("gen", "general");
+		let subseq = fuzzy_score("gnrl", "general");
+		assert!(exact > prefix && prefix > subseq && subseq > 0);
+		assert_eq!(fuzzy_score("xyz", "general"), 0);
+
+		// Visited-channel frecency history is strictly bounded by MAX_VISITED_HISTORY.
+		let mut switcher = Switcher::default();
+		for i in 1..=(MAX_VISITED_HISTORY as u64 + 20) {
+			switcher.record_visit(state.generation, Id(i));
+		}
+		assert!(switcher.visited.len() <= MAX_VISITED_HISTORY);
+		// Re-visiting an existing channel bumps its count and moves it to most recent.
+		let target_ch = text.last().unwrap().target;
+		if let Target::Channel(ch_id) = target_ch {
+			switcher.record_visit(state.generation, ch_id);
+			switcher.record_visit(state.generation, ch_id);
+			let ranked = candidates_with_history(&state, "#", &switcher.visited);
+			assert!(ranked.iter().any(|c| c.target == target_ch));
+		}
+		// Unread mention channel carries unread + mention count metadata.
+		if let Some(ch) = state
+			.channels
+			.iter_mut()
+			.find(|c| c.kind == 0 && Some(c.id) != state.selected)
+		{
+			ch.last_message = Some(Id(999_999));
+			let ch_id = ch.id;
+			state.apply(client_core::Envelope {
+				generation: state.generation,
+				event: client_core::Event::ReadState(client_core::read_state::Event::Snapshot {
+					partial: false,
+					entries: Some(vec![(ch_id, Some(Id(1)), 3)]),
+					version: Some(9),
+				}),
+			});
+			let ranked = candidates(&state, "");
+			let mention_row = ranked
+				.iter()
+				.find(|c| c.target == Target::Channel(ch_id))
+				.unwrap();
+			assert!(mention_row.unread);
+			assert_eq!(mention_row.mentions, 3);
+		}
 	}
 }

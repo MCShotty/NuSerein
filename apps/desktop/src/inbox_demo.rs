@@ -19,15 +19,24 @@ impl Store {
 			};
 		}
 		match command {
-			Command::Mentions { before, request } => {
+			Command::Mentions {
+				before,
+				request,
+				filter,
+			} => {
 				let mut messages: Vec<_> = [
-					"A direct mention for you",
-					"Your role was mentioned",
-					"An @everyone announcement",
+					(0u8, "A direct mention for you"),
+					(1u8, "Your role was mentioned"),
+					(2u8, "An @everyone announcement"),
 				]
 				.into_iter()
 				.enumerate()
-				.map(|(index, content)| {
+				.filter(|(_, (kind, _))| match *kind {
+					1 => filter.roles,
+					2 => filter.everyone,
+					_ => true,
+				})
+				.map(|(index, (_, content))| {
 					let mut message = test_support::message(90000 - index as u64, Id(20));
 					message.content = content.into();
 					message.attachments.clear();
@@ -37,10 +46,33 @@ impl Store {
 				.filter(|message| {
 					before.is_none_or(|before| message.id < before)
 						&& !self.dismissed.contains(&message.id)
+						&& filter.guild.is_none_or(|guild| {
+							state
+								.channel(message.channel)
+								.and_then(|channel| channel.guild)
+								== Some(guild)
+						})
 				})
 				.collect();
 				messages.shrink_to_fit();
 				Event::Mentions {
+					request,
+					result: Ok(messages),
+				}
+			}
+			Command::UnreadPreview { channel, request } => {
+				let mut messages: Vec<_> = (0u64..3)
+					.map(|index| {
+						let mut message = test_support::message(88000 - index, channel);
+						message.content = format!("Synthetic unread preview message {}", index + 1);
+						message.attachments.clear();
+						message.embeds.clear();
+						message
+					})
+					.collect();
+				messages.shrink_to_fit();
+				Event::UnreadPreview {
+					channel,
 					request,
 					result: Ok(messages),
 				}

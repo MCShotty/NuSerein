@@ -101,6 +101,9 @@ impl State {
 		{
 			return false;
 		}
+		if command.nsfw && !channel.nsfw {
+			return false;
+		}
 		if command.guild_id.is_some() && command.guild_id != channel.guild
 			|| command
 				.contexts
@@ -430,6 +433,8 @@ mod tests {
 			freshness: Freshness::Fresh,
 			selected: Some(Id(2)),
 			channels: vec![Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
 				id: Id(2),
@@ -450,6 +455,7 @@ mod tests {
 	}
 	fn command() -> schema::Command {
 		schema::Command {
+			nsfw: false,
 			id: Id(4),
 			version: Id(5),
 			application_id: Id(3),

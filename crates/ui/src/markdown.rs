@@ -3716,6 +3716,8 @@ mod tests {
 
 		{
 			let mut channel = model::Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
 				id: Id(10),
@@ -5159,6 +5161,8 @@ mod tests {
 		]
 		.into_iter()
 		.map(|(id, kind, guild)| model::Channel {
+			nsfw: false,
+			last_pin_timestamp: None,
 			topic: None,
 			rate_limit_per_user: 0,
 			id: Id(id),

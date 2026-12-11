@@ -5529,6 +5529,38 @@ impl MessagingUi {
 		}
 		commands
 	}
+	/// Floating soundboard dialog opened via the Toggle Soundboard keyboard shortcut.
+	pub(super) fn show_soundboard_modal(
+		&mut self,
+		ctx: &egui::Context,
+		state: &mut State,
+		commands: &mut Vec<Command>,
+	) {
+		if !self.soundboard_modal_open {
+			return;
+		}
+		if state.soundboard_channel().is_none() {
+			self.soundboard_modal_open = false;
+			return;
+		}
+		if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+			self.soundboard_modal_open = false;
+			return;
+		}
+		let response = crate::dialog::Dialog::new(
+			"soundboard-shortcut-modal",
+			crate::i18n::translate("voice-soundboard-title"),
+		)
+		.width(520.0)
+		.show(ctx, |dialog| {
+			dialog.content(|ui| {
+				self.soundboard_panel(ui, state, commands);
+			});
+		});
+		if response.close {
+			self.soundboard_modal_open = false;
+		}
+	}
 	/// Sounds of the connected server voice channel plus Discord's defaults. Loading starts
 	/// only once this panel is shown; playing sends one explicit request per click.
 	fn soundboard_panel(
@@ -5994,7 +6026,7 @@ impl MessagingUi {
 		}
 	}
 
-	fn can_share_screen(&self, state: &State) -> bool {
+	pub(crate) fn can_share_screen(&self, state: &State) -> bool {
 		use crate::screen::SharePhase::*;
 		match self.screen.phase {
 			Stopping => false,
@@ -11589,6 +11621,8 @@ mod tests {
 			auth: AuthState::Authenticated,
 			gateway_connected: true,
 			channels: vec![model::Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
 				last_message: None,

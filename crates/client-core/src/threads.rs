@@ -130,6 +130,8 @@ mod tests {
 	#[test]
 	fn thread_snapshots_preserve_other_scopes_and_cancel_removed_history() {
 		let channel = |id, guild, parent_id: Option<u64>, kind| Channel {
+			nsfw: false,
+			last_pin_timestamp: None,
 			topic: None,
 			rate_limit_per_user: 0,
 			id: Id(id),
@@ -402,6 +404,8 @@ mod tests {
 	#[test]
 	fn invalid_thread_snapshots_leave_navigation_and_drafts_unchanged() {
 		let channel = |id, guild, parent_id: Option<u64>, kind| Channel {
+			nsfw: false,
+			last_pin_timestamp: None,
 			topic: None,
 			rate_limit_per_user: 0,
 			id: Id(id),

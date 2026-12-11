@@ -149,6 +149,39 @@ impl DiscordApi {
 			result,
 		}
 	}
+	/// Bounded read of the latest few messages in a channel for the Unread inbox preview.
+	pub(super) async fn unread_preview(&self, channel: Id, request: u64) -> Event {
+		let limit = client_core::inbox::MAX_PREVIEW_MESSAGES;
+		let result = if channel.0 == 0 {
+			Err(Failure::Protocol)
+		} else {
+			let path = format!("/channels/{channel}/messages?limit={limit}");
+			self.request_limited(Method::GET, &path, None, client_core::inbox::MAX_WIRE)
+				.await
+				.and_then(|bytes| history_page(&bytes))
+				.and_then(|mut messages| {
+					if messages.len() > limit {
+						return Err(Failure::Capacity);
+					}
+					if messages.iter().any(|message| message.channel != channel) {
+						return Err(Failure::Protocol);
+					}
+					messages.sort_unstable_by_key(|message| message.id);
+					messages.shrink_to_fit();
+					if messages.iter().map(model::Message::bytes).sum::<usize>()
+						> client_core::inbox::MAX_PREVIEW_BYTES
+					{
+						return Err(Failure::Capacity);
+					}
+					Ok(messages)
+				})
+		};
+		Event::UnreadPreview {
+			channel,
+			request,
+			result,
+		}
+	}
 	pub(super) async fn pins(
 		&self,
 		channel: model::Id,
@@ -172,6 +205,7 @@ impl DiscordApi {
 			.map(client_core::search::Outcome::Pins)
 			.map_err(|_| Failure::Protocol)
 	}
+	#[allow(clippy::too_many_arguments)]
 	pub(super) async fn search(
 		&self,
 		channel: model::Id,
@@ -179,7 +213,8 @@ impl DiscordApi {
 		query: &str,
 		before: Option<model::Id>,
 		offset: u32,
-		oldest: bool,
+		sort: model::SearchSort,
+		include_nsfw: bool,
 	) -> Result<client_core::search::Outcome, Failure> {
 		if !model::valid_search_query(query) || offset > model::MAX_SEARCH_OFFSET {
 			return Err(Failure::Protocol);
@@ -192,17 +227,23 @@ impl DiscordApi {
 			Some(guild) => format!("/guilds/{guild}/messages/search?"),
 			None => format!("/channels/{channel}/messages/search?"),
 		};
-		// Discord sorts the whole result set; ascending puts the earliest match on page one.
+		// Unofficial normal-user search sort parameters: `timestamp` (`desc`/`asc`) or `relevance` (`desc`).
+		let (sort_by, sort_order) = match sort {
+			model::SearchSort::Newest => ("timestamp", "desc"),
+			model::SearchSort::Oldest => ("timestamp", "asc"),
+			model::SearchSort::Relevant => ("relevance", "desc"),
+		};
 		path.push_str(&format!(
-			"content={encoded}&limit=25&sort_by=timestamp&sort_order={}",
-			if oldest { "asc" } else { "desc" }
+			"content={encoded}&limit=25&sort_by={sort_by}&sort_order={sort_order}"
 		));
-		// The cursor continues past the previous page's last hit: older for newest-first,
-		// newer for oldest-first.
-		let (mut maximum, mut minimum) = if oldest {
-			(None, before.map(|id| id.0))
-		} else {
-			(before.map(|id| id.0), None)
+		if include_nsfw {
+			path.push_str("&include_nsfw=true");
+		}
+		// Timestamp-ordered pages can narrow using a snowflake cursor; relevance pages paginate by offset.
+		let (mut maximum, mut minimum) = match sort {
+			model::SearchSort::Oldest => (None, before.map(|id| id.0)),
+			model::SearchSort::Newest => (before.map(|id| id.0), None),
+			model::SearchSort::Relevant => (None, None),
 		};
 		for (key, value) in filters {
 			if key == "channel_id" && guild.is_none() {
@@ -244,12 +285,13 @@ impl DiscordApi {
 			)?;
 			return Ok(client_core::search::Outcome::Indexing);
 		}
+		let boundary = match sort {
+			model::SearchSort::Oldest => minimum.map(model::Id),
+			model::SearchSort::Newest => maximum.map(model::Id),
+			model::SearchSort::Relevant => None,
+		};
 		reply
-			.into_page(
-				guild.is_none().then_some(channel),
-				if oldest { minimum } else { maximum }.map(model::Id),
-				oldest,
-			)
+			.into_page(guild.is_none().then_some(channel), boundary, sort)
 			.map(client_core::search::Outcome::Page)
 			.map_err(|_| Failure::Protocol)
 	}
@@ -294,7 +336,7 @@ mod media_tests {
 			let mut state = State::default();
 			state.apply(Envelope { generation: state.generation, event: Event::Ready {
 				permissions: Default::default(), guilds: vec![], user: decode::<discord_protocol::UserDto>(br#"{"id":"3","username":"fixture"}"#).unwrap().into_model(),
-				channels: vec![model::Channel { topic: None, rate_limit_per_user: 0,id:Id(7),kind:1,name:"fixture".into(),guild:None,parent_id:None,position:0,recipients:vec![],icon:None,member_list_id:None,tags:None,message_count:None,last_message:None}],
+				channels: vec![model::Channel { topic: None, rate_limit_per_user: 0, nsfw: false, last_pin_timestamp: None, id:Id(7),kind:1,name:"fixture".into(),guild:None,parent_id:None,position:0,recipients:vec![],icon:None,member_list_id:None,tags:None,message_count:None,last_message:None}],
 			}});
 			state.select(Id(7));
 			let event = api.execute(state.history(None)).await;

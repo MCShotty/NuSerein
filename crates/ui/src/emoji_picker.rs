@@ -4706,6 +4706,8 @@ mod tests {
 				),
 			}],
 			channels: vec![model::Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
 				id: Id(2),

@@ -84,6 +84,8 @@ impl Settings {
 			time_format: ui.time_format,
 			time_zone: ui.time_zone.clone(),
 			plaintext_login: ui.plaintext_login,
+			recent_searches: ui.recent_searches().to_vec(),
+			pins_viewed_at: ui.pins_viewed_entries(),
 		};
 		if value != self.current {
 			self.state.touched = true;
@@ -136,6 +138,8 @@ impl Settings {
 		ui.time_format = value.time_format;
 		ui.time_zone.clone_from(&value.time_zone);
 		ui.plaintext_login = value.plaintext_login;
+		ui.set_recent_searches(value.recent_searches.clone());
+		ui.set_pins_viewed_at(value.pins_viewed_at.clone());
 		ui::local_time::set_format(ui.time_format, ui.language);
 		ui::local_time::set_timezone(&ui.time_zone);
 	}

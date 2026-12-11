@@ -1062,6 +1062,8 @@ mod tests {
 						tags: None,
 						icon: None,
 						last_message: None,
+						nsfw: false,
+						last_pin_timestamp: None,
 					}],
 					permissions: model::permissions::Snapshot {
 						guilds: vec![model::permissions::Guild {

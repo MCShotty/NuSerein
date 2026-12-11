@@ -353,17 +353,40 @@ impl NewGroup {
 				}
 			});
 			dialog.footer(|ui| {
+				let count = self.users.len();
+				let one_dm = count == 1;
+				let can_submit = if one_dm {
+					!busy
+						&& connected && !state.user_action_pending()
+						&& state.friends().any(|friend| friend.id == self.users[0])
+				} else {
+					!busy && connected && state.can_create_group(&self.users)
+				};
+				let button_label = if one_dm {
+					"group-create-dm-action"
+				} else {
+					"group-create-title"
+				};
 				if ui
 					.add_enabled(
-						!busy && connected && state.can_create_group(&self.users),
-						egui::Button::new(crate::i18n::translate("group-create-title")),
+						can_submit,
+						egui::Button::new(crate::i18n::translate(button_label)),
 					)
-					.clicked() && let Some(command) = state.create_group(self.users.clone())
+					.clicked()
 				{
-					if let Command::GroupAction { request, .. } = &command {
-						self.submitted = Some(*request);
+					if one_dm {
+						let user = self.users[0];
+						if let Some(command) = state.open_friend_dm(user) {
+							commands.push(command);
+						}
+						*self = Self::default();
+						return;
+					} else if let Some(command) = state.create_group(self.users.clone()) {
+						if let Command::GroupAction { request, .. } = &command {
+							self.submitted = Some(*request);
+						}
+						commands.push(command);
 					}
-					commands.push(command);
 				}
 				close = ui
 					.button(crate::i18n::translate("group-members-cancel"))
@@ -373,5 +396,335 @@ impl NewGroup {
 		if close || response.close {
 			*self = Self::default();
 		}
+	}
+}
+
+const MAX_BULK_LEAVE_GROUPS: usize = 100;
+
+/// Bounded modal for reviewing inactive Group DMs and leaving selected groups sequentially.
+#[derive(Default)]
+pub(super) struct BulkLeaveGroups {
+	open: bool,
+	generation: u64,
+	filter: String,
+	selected: std::collections::BTreeSet<Id>,
+	confirming: bool,
+	queue: std::collections::VecDeque<Id>,
+	in_flight: Option<(Id, u64)>,
+	left_count: usize,
+	total_queued: usize,
+	error: Option<&'static str>,
+}
+
+impl BulkLeaveGroups {
+	pub fn open(&mut self, state: &State) {
+		*self = Self {
+			open: true,
+			generation: state.generation,
+			..Self::default()
+		};
+	}
+
+	pub fn is_open(&self) -> bool {
+		self.open
+	}
+
+	/// Returns Group DM channels sorted oldest-activity first (bounded to `MAX_BULK_LEAVE_GROUPS`).
+	pub(super) fn inactive_groups<'a>(state: &'a State, filter: &str) -> Vec<&'a model::Channel> {
+		let needle = filter.trim().to_lowercase();
+		let mut groups: Vec<_> = state
+			.channels
+			.iter()
+			.filter(|c| {
+				c.guild.is_none()
+					&& c.kind == 3 && (needle.is_empty()
+					|| state.conversation_name(c).to_lowercase().contains(&needle))
+			})
+			.collect();
+		groups.sort_unstable_by_key(|c| (c.last_message.unwrap_or(c.id).0, c.id.0));
+		groups.truncate(MAX_BULK_LEAVE_GROUPS);
+		groups
+	}
+
+	pub fn show(&mut self, ctx: &egui::Context, state: &mut State, commands: &mut Vec<Command>) {
+		if !self.open {
+			return;
+		}
+		if self.generation != state.generation {
+			*self = Self::default();
+			return;
+		}
+		// Advance sequential leave queue.
+		if let Some((channel, request)) = self.in_flight
+			&& let Some(success) = state.group_action_completed(channel, request)
+		{
+			self.in_flight = None;
+			if success {
+				self.left_count += 1;
+				self.selected.remove(&channel);
+			} else {
+				self.error = state
+					.group_action_status(channel)
+					.or(Some("Could not leave group conversation"));
+				self.queue.clear();
+				self.confirming = false;
+			}
+		}
+		if self.in_flight.is_none() && !state.group_action_pending() {
+			while let Some(next) = self.queue.pop_front() {
+				if !state.is_group_dm(next) {
+					self.left_count += 1;
+					self.selected.remove(&next);
+					continue;
+				}
+				if let Some(command) = state.leave_group(next) {
+					if let Command::GroupAction { request, .. } = &command {
+						self.in_flight = Some((next, *request));
+					}
+					commands.push(command);
+					break;
+				} else {
+					self.error = state
+						.group_action_status(next)
+						.or(Some("Could not leave group conversation"));
+					self.queue.clear();
+					self.confirming = false;
+					break;
+				}
+			}
+			if self.in_flight.is_none() && self.queue.is_empty() && self.total_queued > 0 {
+				self.total_queued = 0;
+				self.confirming = false;
+			}
+		}
+
+		// Prune selected IDs that are no longer valid Group DMs.
+		self.selected.retain(|id| state.is_group_dm(*id));
+
+		let running = self.in_flight.is_some() || !self.queue.is_empty();
+		let connected = state.demo
+			|| (state.auth == client_core::auth::AuthState::Authenticated
+				&& state.gateway_connected);
+		let groups: Vec<(Id, String, usize, Id)> = Self::inactive_groups(state, &self.filter)
+			.into_iter()
+			.map(|c| {
+				(
+					c.id,
+					state.conversation_name(c).to_owned(),
+					c.recipients.len() + 1,
+					c.last_message.unwrap_or(c.id),
+				)
+			})
+			.collect();
+		let mut close = false;
+		let response = crate::dialog::Dialog::new(
+			"bulk-leave-groups",
+			crate::i18n::translate("group-bulk-leave-title"),
+		)
+		.subtitle(crate::i18n::translate("group-bulk-leave-subtitle"))
+		.width(480.0)
+		.show(ctx, |dialog| {
+			dialog.scroll(240.0, |ui| {
+				if running {
+					ui.horizontal(|ui| {
+						ui.add(crate::design::Busy::new());
+						ui.label(crate::i18n::translate_args(
+							"group-bulk-leave-progress",
+							&[
+								("done", &self.left_count.to_string()),
+								("total", &self.total_queued.to_string()),
+							],
+						));
+					});
+					return;
+				}
+				if self.confirming {
+					crate::dialog::notice(
+						ui,
+						crate::dialog::Level::Warning,
+						&crate::i18n::translate_args(
+							"group-bulk-leave-confirm-text",
+							&[("count", &self.selected.len().to_string())],
+						),
+					);
+					return;
+				}
+				ui.add(
+					egui::TextEdit::singleline(&mut self.filter)
+						.char_limit(64)
+						.desired_width(f32::INFINITY)
+						.hint_text(crate::i18n::translate("group-bulk-leave-filter")),
+				);
+				ui.horizontal(|ui| {
+					if ui
+						.small_button(crate::i18n::translate("group-bulk-leave-select-all"))
+						.clicked()
+					{
+						for (id, _, _, _) in &groups {
+							if state.leave_group_reason(*id).is_none() {
+								self.selected.insert(*id);
+							}
+						}
+					}
+					if ui
+						.small_button(crate::i18n::translate("group-bulk-leave-clear"))
+						.clicked()
+					{
+						self.selected.clear();
+					}
+					ui.weak(crate::i18n::translate_args(
+						"group-bulk-leave-selected-count",
+						&[("count", &self.selected.len().to_string())],
+					));
+				});
+				ui.separator();
+				if groups.is_empty() {
+					ui.weak(crate::i18n::translate("group-bulk-leave-empty"));
+				}
+				let colors = crate::design::palette(ui);
+				for (id, name, members, activity_id) in &groups {
+					let blocked = state.leave_group_reason(*id);
+					let mut checked = self.selected.contains(id);
+					let stamp = if activity_id.0 >= (1 << 22) {
+						let seconds = ((activity_id.0 >> 22) + 1_420_070_400_000) / 1000;
+						time::OffsetDateTime::from_unix_timestamp(seconds as i64)
+							.ok()
+							.map(crate::local_time::calendar)
+					} else {
+						None
+					};
+					ui.push_id(("bulk-leave-row", *id), |ui| {
+						ui.horizontal(|ui| {
+							let resp = ui.add_enabled(
+								blocked.is_none(),
+								egui::Checkbox::new(&mut checked, name),
+							);
+							if resp.changed() {
+								if checked {
+									self.selected.insert(*id);
+								} else {
+									self.selected.remove(id);
+								}
+							}
+							ui.with_layout(
+								egui::Layout::right_to_left(egui::Align::Center),
+								|ui| {
+									let detail = match stamp {
+										Some(ts) => format!("{members} · {ts}"),
+										None => format!("{members}"),
+									};
+									ui.label(
+										egui::RichText::new(detail).size(11.5).color(colors.muted),
+									);
+								},
+							);
+						});
+					});
+				}
+				if let Some(error) = self.error {
+					crate::dialog::notice(ui, crate::dialog::Level::Error, error);
+				}
+			});
+			dialog.footer(|ui| {
+				if running {
+					if crate::dialog::action(
+						ui,
+						"group-members-cancel",
+						crate::dialog::Action::Neutral,
+					)
+					.clicked()
+					{
+						self.queue.clear();
+					}
+				} else if self.confirming {
+					ui.add_enabled_ui(connected && !self.selected.is_empty(), |ui| {
+						if crate::dialog::action(
+							ui,
+							"group-bulk-leave-confirm-action",
+							crate::dialog::Action::Danger,
+						)
+						.clicked()
+						{
+							self.error = None;
+							self.left_count = 0;
+							self.queue = self.selected.iter().copied().collect();
+							self.total_queued = self.queue.len();
+							self.confirming = false;
+						}
+					});
+					if crate::dialog::action(
+						ui,
+						"group-members-cancel",
+						crate::dialog::Action::Neutral,
+					)
+					.clicked()
+					{
+						self.confirming = false;
+					}
+				} else {
+					ui.add_enabled_ui(connected && !self.selected.is_empty(), |ui| {
+						if crate::dialog::action(
+							ui,
+							"group-bulk-leave-action",
+							crate::dialog::Action::Danger,
+						)
+						.clicked()
+						{
+							self.confirming = true;
+							self.error = None;
+						}
+					});
+					close = crate::dialog::action(
+						ui,
+						"group-members-done",
+						crate::dialog::Action::Neutral,
+					)
+					.clicked();
+				}
+			});
+		});
+		if (close || response.close) && !running {
+			*self = Self::default();
+		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn bulk_leave_sorts_inactive_group_dms_oldest_first_and_bounds_list() {
+		let mut state = test_support::demo_state();
+		state.channels.clear();
+		for i in 0..120u64 {
+			state.channels.push(model::Channel {
+				id: Id(1000 + i),
+				guild: None,
+				parent_id: None,
+				kind: 3,
+				position: 0,
+				name: format!("Group {i}"),
+				topic: None,
+				icon: None,
+				recipients: vec![],
+				last_message: Some(Id(5000 - i)),
+				rate_limit_per_user: 0,
+				nsfw: false,
+				last_pin_timestamp: None,
+				member_list_id: None,
+				message_count: None,
+				tags: None,
+			});
+		}
+		let ordered = BulkLeaveGroups::inactive_groups(&state, "");
+		assert_eq!(ordered.len(), MAX_BULK_LEAVE_GROUPS);
+		// Oldest last_message (5000 - 119 = 4881) comes first.
+		assert_eq!(ordered[0].id, Id(1119));
+		assert!(
+			ordered
+				.windows(2)
+				.all(|w| w[0].last_message.unwrap().0 <= w[1].last_message.unwrap().0)
+		);
 	}
 }

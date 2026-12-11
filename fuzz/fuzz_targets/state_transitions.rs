@@ -40,6 +40,8 @@ fn ready() -> Event {
 				name: "Synthetic".into(),
 				topic: None,
 				rate_limit_per_user: 0,
+				nsfw: false,
+				last_pin_timestamp: None,
 				icon: None,
 				position: 0,
 				recipients: vec![],

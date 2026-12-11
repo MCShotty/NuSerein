@@ -1515,6 +1515,8 @@ mod tests {
 			channels: [20, 21]
 				.into_iter()
 				.map(|id| Channel {
+					nsfw: false,
+					last_pin_timestamp: None,
 					topic: None,
 					rate_limit_per_user: 0,
 					id: Id(id),

@@ -850,6 +850,8 @@ mod tests {
 			freshness: Freshness::Fresh,
 			channels: (1..=3)
 				.map(|id| Channel {
+					nsfw: false,
+					last_pin_timestamp: None,
 					topic: None,
 					rate_limit_per_user: 0,
 					id: Id(id),
@@ -2790,6 +2792,7 @@ mod tests {
 				state.timeline.insert(message(50), false, false).unwrap();
 				if invalid != 0 {
 					state.pending.push(Pending {
+						tts: false,
 						sticker: None,
 						channel: Id(if invalid == 1 { 2 } else { 1 }),
 						content: "Pending".into(),
@@ -2817,6 +2820,7 @@ mod tests {
 			let mut state = state();
 			state.timeline.insert(message(50), false, false).unwrap();
 			state.pending.push(Pending {
+				tts: false,
 				sticker: None,
 				channel: Id(1),
 				content: "Pending".into(),
@@ -2846,6 +2850,7 @@ mod tests {
 			assert_eq!(source.content, "Newer Gateway body");
 			assert!(source.reply_deleted);
 			state.pending.push(Pending {
+				tts: false,
 				sticker: None,
 				channel: Id(2),
 				content: "Pending".into(),
@@ -2898,6 +2903,7 @@ mod tests {
 			state.reply = Some(Reply::to(Id(100)));
 			state.drafts.insert(Id(1), "Unsent draft".into());
 			state.pending.push(Pending {
+				tts: false,
 				sticker: None,
 				channel: Id(1),
 				content: "Pending".into(),
@@ -3293,7 +3299,8 @@ mod tests {
 				guild: None,
 				query: "Synthetic".into(),
 				before: None,
-				oldest: false,
+				sort: model::SearchSort::Newest,
+				include_nsfw: false,
 				offset: 0,
 				total: None,
 				pin_before: None,
@@ -3304,6 +3311,11 @@ mod tests {
 				mutations: Vec::new(),
 				page: Some(model::SearchPage {
 					hits: vec![model::SearchHit {
+						reactions: vec![],
+						sticker_items: vec![],
+						reply_to: None,
+						reply_deleted: false,
+						reply_preview: None,
 						id: Id(50),
 						channel: Id(1),
 						author: model::User {

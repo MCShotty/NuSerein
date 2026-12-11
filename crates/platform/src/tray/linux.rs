@@ -1,14 +1,17 @@
-use super::Event;
-use ksni::{TrayMethods, menu::StandardItem};
+use super::{Event, MenuState};
+use ksni::{
+	MenuItem, TrayMethods,
+	menu::{CheckmarkItem, RadioGroup, RadioItem, StandardItem, SubMenu},
+};
 use std::sync::{
 	Arc,
-	atomic::{AtomicU8, Ordering},
+	atomic::{AtomicU8, AtomicU16, Ordering},
 };
 use std::time::Duration;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 struct Events {
-	bits: AtomicU8,
+	bits: AtomicU16,
 	// Pending -> ready, or permanently unavailable until this registration is replaced.
 	availability: AtomicU8,
 	wake: Box<dyn Fn() + Send + Sync>,
@@ -20,11 +23,11 @@ impl Events {
 		if event == Event::Unavailable {
 			self.availability.store(2, Ordering::Release);
 		}
-		// A hidden window may receive no frames, so the UI would never see this event.
-		if event != Event::Minimize {
+		// A hidden window may receive no frames, so events that must show the window restore first.
+		if event.needs_window() {
 			(self.restore)();
 		}
-		if self.bits.fetch_or(event as u8, Ordering::Relaxed) & event as u8 == 0 {
+		if self.bits.fetch_or(event as u16, Ordering::Relaxed) & event as u16 == 0 {
 			(self.wake)();
 		}
 	}
@@ -33,6 +36,7 @@ impl Events {
 /// One cancellable registration on the application's runtime, never a UI-thread D-Bus call.
 pub struct Tray {
 	events: Arc<Events>,
+	menu_state: watch::Sender<MenuState>,
 	_stop: oneshot::Sender<()>,
 }
 
@@ -45,11 +49,12 @@ impl Tray {
 		let runtime = tokio::runtime::Handle::try_current()
 			.map_err(|_| "The tray requires the application runtime.")?;
 		let events = Arc::new(Events {
-			bits: AtomicU8::new(0),
+			bits: AtomicU16::new(0),
 			availability: AtomicU8::new(0),
 			wake: Box::new(wake),
 			restore: Box::new(restore),
 		});
+		let (menu_state, mut menu_state_rx) = watch::channel(MenuState::default());
 		let (stop, mut stopped) = oneshot::channel();
 		let worker_events = events.clone();
 		runtime.spawn(async move {
@@ -67,6 +72,7 @@ impl Tray {
 			let item = Item {
 				events: worker_events.clone(),
 				pixels,
+				state: *menu_state_rx.borrow_and_update(),
 			};
 			let registration = item.disable_dbus_name(true).spawn();
 			let result = tokio::select! {
@@ -99,11 +105,27 @@ impl Tray {
 			{
 				(worker_events.wake)();
 			}
-			let _ = stopped.await;
+			loop {
+				tokio::select! {
+					_ = &mut stopped => break,
+					changed = menu_state_rx.changed() => {
+						if changed.is_err() {
+							break;
+						}
+						let next = *menu_state_rx.borrow_and_update();
+						let _ = tokio::time::timeout(
+							Duration::from_secs(2),
+							handle.update(|item| item.state = next),
+						)
+						.await;
+					}
+				}
+			}
 			let _ = tokio::time::timeout(Duration::from_secs(2), handle.shutdown()).await;
 		});
 		Ok(Self {
 			events,
+			menu_state,
 			_stop: stop,
 		})
 	}
@@ -113,27 +135,55 @@ impl Tray {
 
 	pub fn set_voice_state(&self, _state: super::VoiceState) {}
 
+	pub fn set_menu_state(&self, state: MenuState) {
+		self.menu_state.send_if_modified(|current| {
+			if *current == state {
+				false
+			} else {
+				*current = state;
+				true
+			}
+		});
+	}
+
 	pub fn take_event(&self) -> Option<Event> {
 		[
 			Event::Quit,
 			Event::Minimize,
 			Event::Unavailable,
 			Event::Show,
+			Event::CheckForUpdates,
+			Event::ToggleMute,
+			Event::ToggleDeafen,
+			Event::SetStatusOnline,
+			Event::SetStatusIdle,
+			Event::SetStatusDnd,
+			Event::SetStatusInvisible,
 		]
 		.into_iter()
 		.find(|event| {
 			self.events
 				.bits
-				.fetch_and(!(*event as u8), Ordering::Relaxed)
-				& *event as u8
+				.fetch_and(!(*event as u16), Ordering::Relaxed)
+				& *event as u16
 				!= 0
 		})
+	}
+}
+
+fn status_index(status: super::Presence) -> usize {
+	match status {
+		super::Presence::Online => 0,
+		super::Presence::Idle => 1,
+		super::Presence::DoNotDisturb => 2,
+		super::Presence::Invisible => 3,
 	}
 }
 
 struct Item {
 	events: Arc<Events>,
 	pixels: Vec<u8>,
+	state: MenuState,
 }
 
 impl ksni::Tray for Item {
@@ -153,7 +203,8 @@ impl ksni::Tray for Item {
 	fn activate(&mut self, _x: i32, _y: i32) {
 		self.events.push(Event::Show);
 	}
-	fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
+	fn menu(&self) -> Vec<MenuItem<Self>> {
+		let authenticated = self.state.authenticated;
 		vec![
 			StandardItem {
 				label: "Show NuSerein".into(),
@@ -167,6 +218,73 @@ impl ksni::Tray for Item {
 				..Default::default()
 			}
 			.into(),
+			MenuItem::Separator,
+			CheckmarkItem {
+				label: "Mute".into(),
+				checked: self.state.muted,
+				activate: Box::new(|item: &mut Self| item.events.push(Event::ToggleMute)),
+				..Default::default()
+			}
+			.into(),
+			CheckmarkItem {
+				label: "Deafen".into(),
+				checked: self.state.deafened,
+				activate: Box::new(|item: &mut Self| item.events.push(Event::ToggleDeafen)),
+				..Default::default()
+			}
+			.into(),
+			SubMenu {
+				label: "Status".into(),
+				enabled: authenticated,
+				submenu: vec![
+					RadioGroup {
+						selected: status_index(self.state.status),
+						select: Box::new(|item: &mut Self, index: usize| {
+							let event = match index {
+								0 => Event::SetStatusOnline,
+								1 => Event::SetStatusIdle,
+								2 => Event::SetStatusDnd,
+								3 => Event::SetStatusInvisible,
+								_ => return,
+							};
+							item.events.push(event);
+						}),
+						options: vec![
+							RadioItem {
+								label: "Online".into(),
+								enabled: authenticated,
+								..Default::default()
+							},
+							RadioItem {
+								label: "Idle".into(),
+								enabled: authenticated,
+								..Default::default()
+							},
+							RadioItem {
+								label: "Do Not Disturb".into(),
+								enabled: authenticated,
+								..Default::default()
+							},
+							RadioItem {
+								label: "Invisible".into(),
+								enabled: authenticated,
+								..Default::default()
+							},
+						],
+					}
+					.into(),
+				],
+				..Default::default()
+			}
+			.into(),
+			MenuItem::Separator,
+			StandardItem {
+				label: "Check for Updates".into(),
+				activate: Box::new(|item: &mut Self| item.events.push(Event::CheckForUpdates)),
+				..Default::default()
+			}
+			.into(),
+			MenuItem::Separator,
 			StandardItem {
 				label: "Quit".into(),
 				activate: Box::new(|item: &mut Self| item.events.push(Event::Quit)),

@@ -4,6 +4,7 @@ use discord_protocol::{MAX_WIRE, MessageDto, decode};
 
 impl DiscordApi {
 	/// One text send that reports a service captcha instead of a terminal rejection.
+	#[allow(clippy::too_many_arguments)]
 	pub(super) async fn send_text(
 		&self,
 		channel: model::Id,
@@ -11,6 +12,7 @@ impl DiscordApi {
 		nonce: String,
 		reply: Option<Reply>,
 		sticker: Option<model::Id>,
+		tts: bool,
 		retry: Option<&client_core::captcha::Retry>,
 	) -> Event {
 		let mut challenge = None;
@@ -20,6 +22,7 @@ impl DiscordApi {
 				content,
 				&nonce,
 				(reply, None, sticker),
+				tts,
 				retry,
 				Some(&mut challenge),
 			)
@@ -47,11 +50,13 @@ impl DiscordApi {
 			content,
 			nonce,
 			(reply, attachment, sticker),
+			false,
 			None,
 			None,
 		)
 		.await
 	}
+	#[allow(clippy::too_many_arguments)]
 	pub(super) async fn send_message_with_captcha(
 		&self,
 		channel: model::Id,
@@ -62,6 +67,7 @@ impl DiscordApi {
 			Option<Vec<serde_json::Value>>,
 			Option<model::Id>,
 		),
+		tts: bool,
 		retry: Option<&client_core::captcha::Retry>,
 		challenge: Option<&mut Option<client_core::captcha::Challenge>>,
 	) -> Result<model::Message, Failure> {
@@ -77,6 +83,10 @@ impl DiscordApi {
 			return Err(Failure::Protocol);
 		}
 		let mut body = serde_json::json!({"content":content,"nonce":nonce,"allowed_mentions":allowed_mentions(content, reply)});
+		if tts {
+			// Documented Create Message field (`tts: true`).
+			body["tts"] = serde_json::json!(true);
+		}
 		if silent {
 			body["flags"] = serde_json::json!(message_options::SUPPRESS_NOTIFICATIONS);
 		}

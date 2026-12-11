@@ -1265,6 +1265,8 @@ fn user() -> User {
 }
 fn channel(id: u64, kind: u8, parent: Option<Id>) -> Channel {
 	Channel {
+		nsfw: false,
+		last_pin_timestamp: None,
 		topic: None,
 		rate_limit_per_user: 0,
 		id: Id(id),
@@ -2451,6 +2453,8 @@ fn deleting_an_unassigned_role_prunes_its_overwrites_and_invalidates_cached_deci
 					0 => Event::ThreadChanged {
 						guild: Id(10),
 						patch: ChannelPatch {
+							nsfw: model::Patch::Absent,
+							last_pin_timestamp: model::Patch::Absent,
 							topic: model::Patch::Absent,
 							rate_limit_per_user: model::Patch::Absent,
 							icon: model::Patch::Absent,

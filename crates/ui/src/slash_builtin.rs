@@ -72,6 +72,8 @@ pub(super) fn status_text(status: &str) -> String {
 		"Choose from the list or enter an ID" => "action-app-choose-id",
 		"Value does not match this option's limits" => "action-app-option-limits",
 		"Choose one of the listed options" => "action-app-choose-option",
+		"Nickname must be 32 characters or fewer." => "action-nick-too-long",
+		"Thread name must be 100 characters or fewer." => "action-thread-name-too-long",
 		_ => return crate::i18n::translate_if_key(status),
 	};
 	crate::i18n::translate(key)
@@ -80,12 +82,17 @@ pub(super) fn status_text(status: &str) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Builtin {
 	Gif,
+	Giphy,
 	Me,
 	Msg,
+	Nick,
 	Shrug,
 	Spoiler,
 	Sticker,
 	Tableflip,
+	Tenor,
+	Thread,
+	Tts,
 	Unflip,
 }
 
@@ -93,17 +100,31 @@ impl Builtin {
 	pub fn description(self) -> String {
 		crate::i18n::translate(match self {
 			Self::Gif => "slash-builtin-gif",
+			Self::Giphy => "slash-builtin-giphy",
 			Self::Me => "slash-builtin-me",
 			Self::Msg => "slash-builtin-msg",
+			Self::Nick => "slash-builtin-nick",
 			Self::Shrug => "slash-builtin-shrug",
 			Self::Spoiler => "slash-builtin-spoiler",
 			Self::Sticker => "slash-builtin-sticker",
 			Self::Tableflip => "slash-builtin-tableflip",
+			Self::Tenor => "slash-builtin-tenor",
+			Self::Thread => "slash-builtin-thread",
+			Self::Tts => "slash-builtin-tts",
 			Self::Unflip => "slash-builtin-unflip",
 		})
 	}
 	pub fn available(self, state: &State, channel: Id) -> bool {
-		state.can_compose(channel)
+		match self {
+			Self::Nick => {
+				state.can_compose(channel) && state.channel(channel).and_then(|c| c.guild).is_some()
+			}
+			Self::Thread => {
+				state.can_create_thread(channel) || state.can_create_private_thread(channel)
+			}
+			Self::Tts => state.can_send_tts(channel),
+			_ => state.can_compose(channel),
+		}
 	}
 }
 
@@ -120,6 +141,11 @@ pub(super) const ALL: &[Descriptor] = &[
 		usage: "/gif [search]",
 	},
 	Descriptor {
+		command: Builtin::Giphy,
+		name: "giphy",
+		usage: "/giphy [search]",
+	},
+	Descriptor {
 		command: Builtin::Me,
 		name: "me",
 		usage: "/me text",
@@ -128,6 +154,11 @@ pub(super) const ALL: &[Descriptor] = &[
 		command: Builtin::Msg,
 		name: "msg",
 		usage: "/msg @user [message]",
+	},
+	Descriptor {
+		command: Builtin::Nick,
+		name: "nick",
+		usage: "/nick [nickname]",
 	},
 	Descriptor {
 		command: Builtin::Shrug,
@@ -150,6 +181,21 @@ pub(super) const ALL: &[Descriptor] = &[
 		usage: "/tableflip [text]",
 	},
 	Descriptor {
+		command: Builtin::Tenor,
+		name: "tenor",
+		usage: "/tenor [search]",
+	},
+	Descriptor {
+		command: Builtin::Thread,
+		name: "thread",
+		usage: "/thread [name]",
+	},
+	Descriptor {
+		command: Builtin::Tts,
+		name: "tts",
+		usage: "/tts text",
+	},
+	Descriptor {
 		command: Builtin::Unflip,
 		name: "unflip",
 		usage: "/unflip [text]",
@@ -165,8 +211,11 @@ pub(super) struct Invocation<'a> {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Action<'a> {
 	Text(String),
+	Tts(String),
 	Gifs(&'a str),
 	Stickers(&'a str),
+	Nick(&'a str),
+	Thread(&'a str),
 	Message { recipient: &'a str, text: &'a str },
 }
 
@@ -198,11 +247,33 @@ impl<'a> Invocation<'a> {
 		}
 		let text = self.arguments;
 		let content = match self.command {
-			Builtin::Gif | Builtin::Sticker if text.chars().count() > 64 => {
+			Builtin::Gif | Builtin::Giphy | Builtin::Tenor | Builtin::Sticker
+				if text.chars().count() > 64 =>
+			{
 				return Err("Use up to 64 characters in a GIF or sticker search.");
 			}
-			Builtin::Gif => return Ok(Action::Gifs(text)),
+			Builtin::Gif | Builtin::Giphy | Builtin::Tenor => return Ok(Action::Gifs(text)),
 			Builtin::Sticker => return Ok(Action::Stickers(text)),
+			Builtin::Nick => {
+				let nick = text.trim();
+				if nick.chars().count() > 32 {
+					return Err("Nickname must be 32 characters or fewer.");
+				}
+				return Ok(Action::Nick(nick));
+			}
+			Builtin::Thread => {
+				let name = text.trim();
+				if name.chars().count() > 100 {
+					return Err("Thread name must be 100 characters or fewer.");
+				}
+				return Ok(Action::Thread(name));
+			}
+			Builtin::Tts => {
+				if text.trim().is_empty() {
+					return Err("Add some text after the slash command.");
+				}
+				return Ok(Action::Tts(text.to_owned()));
+			}
 			Builtin::Msg => {
 				let (recipient, text) = split_word(text);
 				if recipient.is_empty() {
@@ -372,12 +443,45 @@ impl crate::MessagingUi {
 					self.composer_send_failure(state);
 				}
 			}
+			Action::Tts(content) => {
+				if let Some(command) = state.prepare_tts_send(&content) {
+					self.clear_draft(state, channel);
+					self.timeline.follow_latest(state);
+					commands.push(command);
+				} else {
+					self.composer_send_failure(state);
+				}
+			}
 			Action::Gifs(query) => {
 				self.emoji_picker.open_gifs(query);
 				self.clear_draft(state, channel);
 			}
 			Action::Stickers(query) => {
 				self.emoji_picker.search_stickers(query);
+				self.clear_draft(state, channel);
+			}
+			Action::Nick(nick) => {
+				if let Some(guild) = state.channel(channel).and_then(|c| c.guild) {
+					let nick = (!nick.is_empty()).then(|| nick.to_owned());
+					if let Some(command) = state.change_own_nickname(guild, nick) {
+						commands.push(command);
+						self.clear_draft(state, channel);
+					} else {
+						let status = state.status;
+						self.action_notice(state, status, crate::design::Level::Warning);
+					}
+				} else {
+					self.action_notice(
+						state,
+						"You don't have permission to use this command in this channel.",
+						crate::design::Level::Warning,
+					);
+				}
+			}
+			Action::Thread(name) => {
+				state.clear_channel_action_result(channel);
+				self.thread_create
+					.open(state, channel, None, name.to_owned());
 				self.clear_draft(state, channel);
 			}
 			Action::Message {
@@ -706,5 +810,80 @@ mod tests {
 		assert_eq!(state.drafts[&Id(991)], "new conversation");
 		assert!(!state.drafts.contains_key(&origin));
 		assert!(ui.slash_direct.is_none());
+	}
+
+	#[test]
+	fn wave_b_builtin_slash_commands_parse_and_execute() {
+		// Parsing checks for /nick, /thread, /tts, /tenor, /giphy.
+		assert_eq!(
+			parse("/tts hello world").unwrap().action().unwrap(),
+			Action::Tts("hello world".into())
+		);
+		assert!(parse("/tts   ").unwrap().action().is_err());
+		assert_eq!(
+			parse("/nick NewNick").unwrap().action().unwrap(),
+			Action::Nick("NewNick")
+		);
+		assert_eq!(parse("/nick").unwrap().action().unwrap(), Action::Nick(""));
+		assert_eq!(
+			parse("/thread Planning notes").unwrap().action().unwrap(),
+			Action::Thread("Planning notes")
+		);
+		assert_eq!(
+			parse("/thread ").unwrap().action().unwrap(),
+			Action::Thread("")
+		);
+		let long_thread = format!("/thread {}", "a".repeat(101));
+		assert!(parse(&long_thread).unwrap().action().is_err());
+		let long_nick = format!("/nick {}", "n".repeat(33));
+		assert!(parse(&long_nick).unwrap().action().is_err());
+		assert_eq!(
+			parse("/tenor cats").unwrap().action().unwrap(),
+			Action::Gifs("cats")
+		);
+		assert_eq!(
+			parse("/giphy dogs").unwrap().action().unwrap(),
+			Action::Gifs("dogs")
+		);
+
+		// Execution checks against demo state: guild channel without SEND_TTS_MESSAGES blocks /tts.
+		let mut state = test_support::demo_state();
+		let mut ui = crate::MessagingUi::default();
+		let ctx = egui::Context::default();
+		let mut commands = Vec::new();
+		let guild_channel = state.selected.unwrap();
+
+		state
+			.drafts
+			.insert(guild_channel, "/tts announcement".into());
+		assert!(ui.handle_builtin_slash(&mut state, guild_channel, &ctx, &mut commands));
+		assert!(commands.is_empty());
+
+		// In a DM channel, /tts is allowed and queues Command::Send with tts: true.
+		let dm_channel = state
+			.channels
+			.iter()
+			.find(|c| c.guild.is_none() && c.kind == 1)
+			.unwrap()
+			.id;
+		state.select(dm_channel);
+		state.drafts.insert(dm_channel, "/tts announcement".into());
+		assert!(ui.handle_builtin_slash(&mut state, dm_channel, &ctx, &mut commands));
+		assert!(matches!(
+			&commands[0],
+			Command::Send { content, tts: true, .. } if content == "announcement"
+		));
+		commands.clear();
+
+		state.select(guild_channel);
+		state.drafts.insert(guild_channel, "/tenor wave".into());
+		assert!(ui.handle_builtin_slash(&mut state, guild_channel, &ctx, &mut commands));
+		assert!(!state.drafts.contains_key(&guild_channel));
+		assert!(commands.is_empty());
+
+		state.drafts.insert(guild_channel, "/giphy dance".into());
+		assert!(ui.handle_builtin_slash(&mut state, guild_channel, &ctx, &mut commands));
+		assert!(!state.drafts.contains_key(&guild_channel));
+		assert!(commands.is_empty());
 	}
 }
