@@ -614,6 +614,7 @@ mod tests {
 			last_pin_timestamp: None,
 			topic: None,
 			rate_limit_per_user: 0,
+			user_limit: 0,
 			id: Id(id),
 			guild: Some(Id(1)),
 			parent_id: parent,
@@ -947,6 +948,7 @@ mod tests {
 			assert_eq!(posts, vec![Id(22), Id(21)]);
 			let message = model::Message {
 				forward_origin: None,
+				call: None,
 				reply_preview: None,
 				poll: None,
 				sticker_items: Vec::new(),

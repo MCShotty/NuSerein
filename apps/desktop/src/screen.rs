@@ -253,6 +253,7 @@ impl Screen {
 				};
 				pending.server = Some((token, endpoint));
 			}
+			screen::Event::Updated { .. } => {}
 			screen::Event::Deleted { reason } => {
 				self.pending = None;
 				self.retire_live();
@@ -450,7 +451,27 @@ impl Screen {
 						self.status = "Screen sharing requires the current connected call";
 					}
 				}
-				ui::screen::Request::Stop => self.request_stop("Stopping screen sharing…"),
+				ui::screen::Request::Reconfigure(settings) => {
+					if let Some(live) = &self.live {
+						match live.worker.reconfigure(settings) {
+							Ok(()) => self.status = "Updating screen-share source…",
+							Err(error) => self.status = error,
+						}
+					} else {
+						self.status = "No active screen share to update";
+					}
+				}
+				ui::screen::Request::Stop => {
+					let was_live = self.live.is_some();
+					self.request_stop("Stopping screen sharing…");
+					if was_live {
+						let cue = model::notification_preferences::Sound::StreamEnded;
+						if ui.notification_options.allows(cue) {
+							ui.notification_preview = Some(cue);
+							ctx.request_repaint();
+						}
+					}
+				}
 			}
 		}
 
@@ -507,7 +528,15 @@ impl Screen {
 			}
 		}
 		if let Some(error) = failure {
+			let was_live = self.live.is_some();
 			self.fail(error);
+			if was_live {
+				let cue = model::notification_preferences::Sound::StreamEnded;
+				if ui.notification_options.allows(cue) {
+					ui.notification_preview = Some(cue);
+					ctx.request_repaint();
+				}
+			}
 		}
 		if let Some(live) = &self.live {
 			let preview_visible = ui.screen.preview_requested(ctx);
@@ -526,8 +555,20 @@ impl Screen {
 				} else {
 					ui.screen.preview =
 						Some(ctx.load_texture("local-screen", image, egui::TextureOptions::LINEAR));
-					let cue = model::notification_preferences::Sound::ScreenShareOn;
-					if ui.notification_options.allows(cue) {
+					let cue = if ui
+						.notification_options
+						.allows(model::notification_preferences::Sound::StreamStarted)
+					{
+						Some(model::notification_preferences::Sound::StreamStarted)
+					} else if ui
+						.notification_options
+						.allows(model::notification_preferences::Sound::ScreenShareOn)
+					{
+						Some(model::notification_preferences::Sound::ScreenShareOn)
+					} else {
+						None
+					};
+					if let Some(cue) = cue {
 						ui.notification_preview = Some(cue);
 						ctx.request_repaint();
 					}
@@ -1046,6 +1087,9 @@ mod tests {
 			reconnecting: None,
 			camera: false,
 			watching: None,
+			stream_viewers: Vec::new(),
+			watched_stream_viewers: Vec::new(),
+			watched_stream_paused: false,
 		});
 		let mut screen = Screen {
 			pending: Some(Pending {

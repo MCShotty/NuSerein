@@ -397,6 +397,29 @@ impl DiscordApi {
 		.await
 		.map(|_| ())
 	}
+	/// Unofficial normal-user DM/Group DM call region override (`PATCH /channels/{id}/call`).
+	pub async fn set_call_region(
+		&self,
+		channel: model::Id,
+		region: Option<&str>,
+	) -> Result<(), Failure> {
+		if let Some(region) = region
+			&& (region.is_empty()
+				|| region.len() > 64
+				|| !region
+					.bytes()
+					.all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+		{
+			return Err(Failure::Protocol);
+		}
+		self.request(
+			Method::PATCH,
+			&format!("/channels/{channel}/call"),
+			Some(serde_json::json!({ "region": region })),
+		)
+		.await
+		.map(|_| ())
+	}
 	// https://docs.discord.com/developers/resources/invite#get-invite
 	async fn invite(&self, code: &str) -> Result<model::InvitePreview, Failure> {
 		if !client_core::invites::valid_code(code) {

@@ -91,6 +91,7 @@ pub enum KeybindAction {
 	CodeBlock,
 	Spoiler,
 	PushToTalk,
+	PushToTalkPriority,
 	PushToMute,
 	ToggleMute,
 	ToggleDeafen,
@@ -103,7 +104,7 @@ pub enum KeybindAction {
 }
 
 impl KeybindAction {
-	pub const ALL: [Self; 41] = [
+	pub const ALL: [Self; 42] = [
 		Self::ShowShortcuts,
 		Self::SwitchConversation,
 		Self::SearchConversation,
@@ -136,6 +137,7 @@ impl KeybindAction {
 		Self::CodeBlock,
 		Self::Spoiler,
 		Self::PushToTalk,
+		Self::PushToTalkPriority,
 		Self::PushToMute,
 		Self::ToggleMute,
 		Self::ToggleDeafen,
@@ -181,6 +183,7 @@ impl KeybindAction {
 			Self::CodeBlock => "Code Block",
 			Self::Spoiler => "Spoiler",
 			Self::PushToTalk => "Push to Talk",
+			Self::PushToTalkPriority => "Push to Talk (Priority)",
 			Self::PushToMute => "Push to Mute",
 			Self::ToggleMute => "Toggle Mute",
 			Self::ToggleDeafen => "Toggle Deafen",
@@ -213,7 +216,11 @@ impl KeybindAction {
 	pub const fn is_global(self) -> bool {
 		matches!(
 			self,
-			Self::PushToTalk | Self::PushToMute | Self::ToggleMute | Self::ToggleDeafen
+			Self::PushToTalk
+				| Self::PushToTalkPriority
+				| Self::PushToMute
+				| Self::ToggleMute
+				| Self::ToggleDeafen
 		)
 	}
 }
@@ -254,6 +261,8 @@ pub struct Keybinds {
 	pub code_block: KeyChord,
 	pub spoiler: KeyChord,
 	pub push_to_talk: KeyChord,
+	/// Unassigned by default; transmits with Priority Speaker flag when permitted.
+	pub push_to_talk_priority: KeyChord,
 	/// Unassigned by default, like [`Self::copy_issue_diagnostics`].
 	pub push_to_mute: KeyChord,
 	pub toggle_mute: KeyChord,
@@ -304,6 +313,7 @@ impl Default for Keybinds {
 			code_block: KeyChord::new("C", PRIMARY | SHIFT),
 			spoiler: KeyChord::new("P", PRIMARY | SHIFT),
 			push_to_talk: KeyChord::new("V", 0),
+			push_to_talk_priority: KeyChord::new("", 0),
 			push_to_mute: KeyChord::new("", 0),
 			toggle_mute: KeyChord::new("M", PRIMARY | SHIFT),
 			toggle_deafen: KeyChord::new("D", PRIMARY | SHIFT),
@@ -352,6 +362,7 @@ impl Keybinds {
 			KeybindAction::CodeBlock => &self.code_block,
 			KeybindAction::Spoiler => &self.spoiler,
 			KeybindAction::PushToTalk => &self.push_to_talk,
+			KeybindAction::PushToTalkPriority => &self.push_to_talk_priority,
 			KeybindAction::PushToMute => &self.push_to_mute,
 			KeybindAction::ToggleMute => &self.toggle_mute,
 			KeybindAction::ToggleDeafen => &self.toggle_deafen,
@@ -398,6 +409,7 @@ impl Keybinds {
 			KeybindAction::CodeBlock => &mut self.code_block,
 			KeybindAction::Spoiler => &mut self.spoiler,
 			KeybindAction::PushToTalk => &mut self.push_to_talk,
+			KeybindAction::PushToTalkPriority => &mut self.push_to_talk_priority,
 			KeybindAction::PushToMute => &mut self.push_to_mute,
 			KeybindAction::ToggleMute => &mut self.toggle_mute,
 			KeybindAction::ToggleDeafen => &mut self.toggle_deafen,

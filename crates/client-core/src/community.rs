@@ -139,6 +139,62 @@ impl State {
 					| p::MOVE_MEMBERS,
 			) == Some(true)
 	}
+	/// Returns true when `user` is known to hold Stage Moderator permissions in `channel`.
+	pub fn user_is_stage_moderator(&self, channel: Id, user: Id) -> bool {
+		if !self.is_stage(channel) {
+			return false;
+		}
+		if self.user.as_ref().is_some_and(|u| u.id == user) {
+			return self.stage_moderator(channel);
+		}
+		let Some(ch) = self.channel(channel) else {
+			return false;
+		};
+		let Some(guild_id) = ch.guild else {
+			return false;
+		};
+		let Some(guild) = self.permissions.guilds.get(&guild_id) else {
+			return false;
+		};
+		if guild.owner == Some(user) {
+			return true;
+		}
+		let roles: Vec<Id> = self
+			.member_labels
+			.get(guild_id, user)
+			.and_then(|identity| match &identity.roles {
+				model::Patch::Value(roles) => Some(roles.clone()),
+				_ => None,
+			})
+			.or_else(|| {
+				self.members
+					.as_ref()
+					.filter(|list| list.guild == Some(guild_id))
+					.and_then(|list| {
+						list.slots.iter().flatten().find_map(|slot| match slot {
+							model::MemberSlot::Person(m) if m.user.id == user => {
+								Some(m.roles.clone())
+							}
+							_ => None,
+						})
+					})
+			})
+			.unwrap_or_default();
+		let member = model::permissions::Member {
+			roles,
+			timeout_until: None,
+		};
+		let overwrites = self
+			.permissions
+			.channels
+			.get(&channel)
+			.filter(|c| c.guild == guild.id)
+			.and_then(|c| c.overwrites.as_deref());
+		let required =
+			p::VIEW_CHANNEL | p::CONNECT | p::MANAGE_CHANNELS | p::MUTE_MEMBERS | p::MOVE_MEMBERS;
+		model::permissions::effective_for_member(guild, user, &member, overwrites, 0)
+			.is_some_and(|bits| bits & required == required)
+	}
 	pub fn event_visible(&self, event: &ScheduledEvent) -> bool {
 		self.can_browse_events(event.guild)
 			&& event.draft.channel.is_none_or(|c| {
@@ -339,7 +395,9 @@ impl State {
 						self.permission(*channel, p::MUTE_MEMBERS) == Some(true)
 					}
 					StageVoiceChange::Audience => true,
-					StageVoiceChange::Invite(user) | StageVoiceChange::MoveToAudience(user) => {
+					StageVoiceChange::Invite(user)
+					| StageVoiceChange::DismissRequest(user)
+					| StageVoiceChange::MoveToAudience(user) => {
 						self.permission(*channel, p::MUTE_MEMBERS) == Some(true)
 							&& self.user.as_ref().is_some_and(|u| u.id != *user)
 							&& call.participants.iter().any(|p| p.user == *user)
@@ -738,6 +796,7 @@ impl State {
 					channel,
 					topic,
 					event,
+					..
 				},
 				Outcome::Stage {
 					channel: c,
@@ -818,6 +877,7 @@ mod tests {
 				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
+				user_limit: 0,
 				id: Id(id),
 				guild: Some(Id(10)),
 				parent_id: None,
@@ -1544,5 +1604,78 @@ mod tests {
 		});
 		assert_eq!(state.community.fence, 0);
 		assert!(state.community.events.is_none());
+	}
+
+	#[test]
+	fn stage_dismiss_request_notify_everyone_and_moderator_check() {
+		let mut state = fixture(
+			model::permissions::VIEW_CHANNEL
+				| model::permissions::CONNECT
+				| model::permissions::MANAGE_CHANNELS
+				| model::permissions::MUTE_MEMBERS
+				| model::permissions::MOVE_MEMBERS,
+		);
+		// Stage channel Id(21) is seeded by fixture(); owner has stage moderator perms.
+		assert!(state.stage_moderator(Id(21)));
+		assert!(state.user_is_stage_moderator(Id(21), Id(1)));
+		// Creating a stage instance carries the send_start_notification toggle.
+		let create = state.request_community(
+			Id(10),
+			Action::CreateStage {
+				channel: Id(21),
+				topic: "Town hall".into(),
+				event: None,
+				send_start_notification: true,
+			},
+		);
+		assert!(matches!(
+			create,
+			Some(crate::Command::Community { ref action, .. })
+				if matches!(
+					action.as_ref(),
+					Action::CreateStage {
+						send_start_notification: true,
+						..
+					}
+				)
+		));
+		// Complete the pending request and join the Stage channel so StageVoice is authorized.
+		state.community.pending = None;
+		assert!(state.start_call(Id(21), false).is_some());
+		let call_request = state.voice.active.as_ref().unwrap().request;
+		{
+			let call = state.voice.active.as_mut().unwrap();
+			call.phase = voice::Phase::Connected;
+			call.participants.push(voice::Participant {
+				user: Id(2),
+				muted: false,
+				deafened: false,
+				server_muted: false,
+				server_deafened: false,
+				stage: StageParticipation::Audience { requested: true },
+				video: false,
+				streaming: false,
+			});
+		}
+		// Dismissing a listener's speak request is authorized for a Stage Moderator.
+		let dismiss = state.request_community(
+			Id(10),
+			Action::StageVoice {
+				channel: Id(21),
+				call_request,
+				change: model::community::StageVoiceChange::DismissRequest(Id(2)),
+			},
+		);
+		assert!(matches!(
+			dismiss,
+			Some(crate::Command::Community { ref action, .. })
+				if matches!(
+					action.as_ref(),
+					Action::StageVoice {
+						change: model::community::StageVoiceChange::DismissRequest(Id(2)),
+						..
+					}
+				)
+		));
 	}
 }

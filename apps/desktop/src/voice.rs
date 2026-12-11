@@ -234,6 +234,9 @@ struct Live {
 struct CallCues {
 	joined: bool,
 	peers: Option<[u64; voice::MAX_PARTICIPANTS]>,
+	stage_invited: bool,
+	stream_viewers_count: Option<usize>,
+	remote_streamers: Option<[u64; voice::MAX_PARTICIPANTS]>,
 }
 impl CallCues {
 	fn poll(
@@ -276,6 +279,59 @@ impl CallCues {
 			}
 		});
 		cue.or(membership_cue)
+	}
+
+	/// Poll secondary Wave C cues (Stage invite, local stream viewer join/leave, remote stream started).
+	fn poll_extra(
+		&mut self,
+		gateway_connected: bool,
+		owner: Id,
+		stage_invited: bool,
+		local_streaming: bool,
+		stream_viewers: usize,
+		participants: &[voice::Participant],
+	) -> Option<Sound> {
+		if !self.joined {
+			self.stage_invited = stage_invited;
+			self.stream_viewers_count = local_streaming.then_some(stream_viewers);
+			return None;
+		}
+		let invited_now = stage_invited && !self.stage_invited;
+		self.stage_invited = stage_invited;
+		if invited_now {
+			return Some(Sound::StageInvite);
+		}
+		if local_streaming {
+			if let Some(prev) = self.stream_viewers_count.replace(stream_viewers) {
+				if stream_viewers > prev {
+					return Some(Sound::ViewerJoin);
+				} else if stream_viewers < prev {
+					return Some(Sound::ViewerLeave);
+				}
+			}
+		} else {
+			self.stream_viewers_count = None;
+		}
+		if !gateway_connected {
+			self.remote_streamers = None;
+			return None;
+		}
+		let mut streamers = [0u64; voice::MAX_PARTICIPANTS];
+		for (slot, participant) in streamers.iter_mut().zip(
+			participants
+				.iter()
+				.filter(|p| p.user != owner && p.streaming),
+		) {
+			*slot = participant.user.0;
+		}
+		self.remote_streamers
+			.replace(streamers)
+			.and_then(|previous| {
+				streamers
+					.iter()
+					.any(|user| *user != 0 && !previous.contains(user))
+					.then_some(Sound::StreamStarted)
+			})
 	}
 }
 /// Remote cameras kept as textures at once; matches the transport's source limit.
@@ -423,8 +479,10 @@ pub struct Voice {
 	camera_scan: Option<mpsc::Receiver<Result<discord_voice::camera::DeviceList, &'static str>>>,
 	/// Remote camera textures behind `ui.voice_remote_video`, by user.
 	remote_textures: Vec<(Id, crate::gpu_video::VideoTexture)>,
-	/// A joined call failed; the next poll plays the leave cue a hangup would.
+	/// A joined call failed; the next poll plays the disconnect cue a hangup would.
 	leave_cue: bool,
+	/// The user was moved to another voice channel by a moderator.
+	moved_cue: bool,
 	rejoin: Option<Rejoin>,
 	/// Media dropped and a rejoin is scheduled: the main gateway may have died with it, so the
 	/// app should confirm that socket before the rejoin depends on it.
@@ -444,6 +502,20 @@ impl Voice {
 		let mut voice = Self::default();
 		voice.video_adapter = Some(adapter);
 		voice
+	}
+
+	pub fn preview_soundboard(
+		&mut self,
+		runtime: &tokio::runtime::Runtime,
+		ctx: &egui::Context,
+		sound: Id,
+		volume: u8,
+	) -> Option<(std::sync::Arc<[f32]>, u8)> {
+		self.soundboard.preview_local(runtime, ctx, sound, volume)
+	}
+
+	pub fn take_ready_soundboard_preview(&mut self) -> Option<(std::sync::Arc<[f32]>, u8)> {
+		self.soundboard.take_ready_preview()
 	}
 
 	pub fn stop(&mut self) {
@@ -652,7 +724,12 @@ impl Voice {
 		let Event::Voice(event) = event else {
 			return None;
 		};
-		if let voice::Event::TakenOver { channel, request } = event {
+		if let voice::Event::TakenOver {
+			channel,
+			request,
+			moved,
+		} = event
+		{
 			let current = self
 				.live
 				.as_ref()
@@ -663,6 +740,9 @@ impl Voice {
 						.map(|call| (call.generation, call.channel, call.request))
 				});
 			if current == Some((state.generation, *channel, *request)) {
+				if *moved {
+					self.moved_cue = true;
+				}
 				// The established local transport was invalidated; stop only local media.
 				self.stop();
 			}
@@ -758,7 +838,11 @@ impl Voice {
 					if session.expose() != live.session.as_str() {
 						let (channel, request) = (live.channel, live.request);
 						self.stop();
-						*event = voice::Event::TakenOver { channel, request };
+						*event = voice::Event::TakenOver {
+							channel,
+							request,
+							moved: false,
+						};
 						return None;
 					}
 				}
@@ -1000,8 +1084,13 @@ impl Voice {
 		}
 		self.reap();
 		self.poll_mic_preview(state, ui, ctx);
-		if std::mem::take(&mut self.leave_cue) && ui.notification_options.allows(Sound::UserLeave) {
-			ui.notification_preview = Some(Sound::UserLeave);
+		if std::mem::take(&mut self.moved_cue) && ui.notification_options.allows(Sound::Moved) {
+			ui.notification_preview = Some(Sound::Moved);
+			ctx.request_repaint();
+		} else if std::mem::take(&mut self.leave_cue)
+			&& ui.notification_options.allows(Sound::Disconnect)
+		{
+			ui.notification_preview = Some(Sound::Disconnect);
 			ctx.request_repaint();
 		}
 		self.poll_camera_test(state, ui, ctx);
@@ -1083,6 +1172,7 @@ impl Voice {
 			ui.voice_camera_available = false;
 			ui.voice_camera_preview = None;
 			ui.voice_camera_status = "";
+			ui.voice_start_with_camera = false;
 			ui.voice_privacy_code = None;
 			ui.voice_diagnostics.clear();
 		}
@@ -1103,14 +1193,14 @@ impl Voice {
 					.map(|c| (c.generation, c.channel, c.request))
 			});
 		if current.is_some() && current != expected {
-			// Leaving a call this account had joined mirrors its local join cue.
+			// Leaving a call this account had joined plays the distinct Disconnect cue.
 			if self
 				.live
 				.as_ref()
 				.is_some_and(|live| live.cues.joined && live.generation == state.generation)
-				&& ui.notification_options.allows(Sound::UserLeave)
+				&& ui.notification_options.allows(Sound::Disconnect)
 			{
-				ui.notification_preview = Some(Sound::UserLeave);
+				ui.notification_preview = Some(Sound::Disconnect);
 				ctx.request_repaint();
 			}
 			let command = current.map(|(_, channel, request)| self.end_control(channel, request));
@@ -1191,11 +1281,22 @@ impl Voice {
 			live.audio
 				.set_gain(ui.voice_gain.input_percent, ui.voice_gain.output_percent);
 			let user_volumes = ui.voice_user_volumes();
-			let stream_volume = if ui.media_output.is_some() {
+			let stream_volume = if ui.media_output.is_some() || ui.voice_stream_paused_local {
 				0
+			} else if let Some(streamer) = call.watching {
+				ui.voice_stream_volume_for(streamer)
 			} else {
 				ui.voice_stream_volume()
 			};
+			let priority_speaking =
+				!muted && ui.voice_ptt_priority_active && state.can_priority_speaker(call.channel);
+			let attenuation = discord_voice::Attenuation {
+				percent: ui.voice_attenuation.percent.min(100),
+				when_i_speak: ui.voice_attenuation.when_i_speak,
+				when_others_speak: ui.voice_attenuation.when_others_speak,
+				priority_speaker: ui.voice_attenuation.priority_speaker,
+			};
+			let disabled_video_users = ui.voice_disabled_video_array();
 			let activity_threshold_db = ui
 				.voice_processing
 				.effective()
@@ -1253,6 +1354,10 @@ impl Voice {
 					&& control.user_volumes == user_volumes
 					&& control.stream_volume == stream_volume
 					&& control.activity_threshold_db == activity_threshold_db
+					&& control.priority_speaking == priority_speaking
+					&& control.attenuation == attenuation
+					&& control.disabled_video_users == disabled_video_users
+					&& control.video == ui.video_settings
 				{
 					false
 				} else {
@@ -1264,6 +1369,10 @@ impl Voice {
 					control.user_volumes = user_volumes;
 					control.stream_volume = stream_volume;
 					control.activity_threshold_db = activity_threshold_db;
+					control.priority_speaking = priority_speaking;
+					control.attenuation = attenuation;
+					control.disabled_video_users = disabled_video_users;
+					control.video = ui.video_settings;
 					true
 				}
 			});
@@ -1427,16 +1536,28 @@ impl Voice {
 				// Waiting alone still joins voice, but its audio devices may not be open yet.
 				let ready =
 					devices_ready && matches!(call.phase, Phase::Connected | Phase::Waiting);
-				if let Some(cue) = live.cues.poll(
-					ready,
-					state.gateway_connected,
-					live.user,
-					if call.media_mode == voice::MediaMode::Stage {
-						&[]
-					} else {
-						&call.participants
-					},
-				) && ui.notification_options.allows(cue)
+				if let Some(cue) = live
+					.cues
+					.poll(
+						ready,
+						state.gateway_connected,
+						live.user,
+						if call.media_mode == voice::MediaMode::Stage {
+							&[]
+						} else {
+							&call.participants
+						},
+					)
+					.or_else(|| {
+						live.cues.poll_extra(
+							state.gateway_connected,
+							live.user,
+							matches!(call.stage, voice::StageParticipation::Invited),
+							ui.screen.phase == ui::screen::SharePhase::Live,
+							call.stream_viewers.len(),
+							&call.participants,
+						)
+					}) && ui.notification_options.allows(cue)
 				{
 					ui.notification_preview = Some(cue);
 					ctx.request_repaint();
@@ -1498,7 +1619,7 @@ impl Voice {
 					}
 				}
 			}
-			// Cameras announced off, or participants who left, release their textures.
+			// Cameras announced off, locally disabled video, or participants who left release their textures.
 			let visible: Vec<Id> = state
 				.voice
 				.active
@@ -1506,7 +1627,9 @@ impl Voice {
 				.map(|call| {
 					call.participants
 						.iter()
-						.filter(|participant| participant.video)
+						.filter(|participant| {
+							participant.video && !ui.voice_video_disabled(participant.user)
+						})
 						.map(|participant| participant.user)
 						.collect()
 				})
@@ -1564,7 +1687,23 @@ impl Voice {
 		let command = if let Some(error) = failure {
 			self.fail_or_rejoin(state, error)
 		} else {
-			command.or_else(|| self.poll_camera(state, ui, ctx))
+			command
+				.or_else(|| self.poll_camera(state, ui, ctx))
+				.or_else(|| {
+					if ui.voice_start_with_camera
+						&& let Some(call) = state.voice.active.as_ref()
+						&& matches!(call.phase, Phase::Connected | Phase::Waiting)
+					{
+						let channel = call.channel;
+						let already_camera = call.camera;
+						ui.voice_start_with_camera = false;
+						if !already_camera && ui.voice_camera_available && state.can_camera(channel)
+						{
+							return state.set_call_camera(true);
+						}
+					}
+					None
+				})
 		};
 		if command.is_some() {
 			return command;
@@ -2014,11 +2153,19 @@ impl Voice {
 			video_adapter: self.video_adapter,
 			deafened: false,
 			user_volumes: ui.voice_user_volumes(),
-			stream_volume: if ui.media_output.is_some() {
+			stream_volume: if ui.media_output.is_some() || ui.voice_stream_paused_local {
 				0
 			} else {
 				ui.voice_stream_volume()
 			},
+			priority_speaking: false,
+			attenuation: discord_voice::Attenuation {
+				percent: ui.voice_attenuation.percent.min(100),
+				when_i_speak: ui.voice_attenuation.when_i_speak,
+				when_others_speak: ui.voice_attenuation.when_others_speak,
+				priority_speaker: ui.voice_attenuation.priority_speaker,
+			},
+			disabled_video_users: ui.voice_disabled_video_array(),
 		});
 		let remote_video: Arc<std::sync::Mutex<RemotePictures>> =
 			Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -2343,7 +2490,10 @@ pub fn debug_call_cues_check() {
 
 /// A service takeover is informational and only belongs to the current local call.
 pub fn takeover_notice(state: &State, event: &Event) -> Option<&'static str> {
-	let Event::Voice(voice::Event::TakenOver { channel, request }) = event else {
+	let Event::Voice(voice::Event::TakenOver {
+		channel, request, ..
+	}) = event
+	else {
 		return None;
 	};
 	state
@@ -3041,7 +3191,13 @@ mod tests {
 		state.demo = false;
 		state.start_call(Id(22), false).unwrap();
 		let request = state.voice.active.as_ref().unwrap().request;
-		let event = |channel, request| Event::Voice(voice::Event::TakenOver { channel, request });
+		let event = |channel, request| {
+			Event::Voice(voice::Event::TakenOver {
+				channel,
+				request,
+				moved: false,
+			})
+		};
 		assert!(takeover_notice(&state, &event(Id(23), request)).is_none());
 		assert!(takeover_notice(&state, &event(Id(22), request + 1)).is_none());
 		assert_eq!(
@@ -3051,6 +3207,7 @@ mod tests {
 		state.apply_voice(voice::Event::TakenOver {
 			channel: Id(22),
 			request,
+			moved: false,
 		});
 		assert!(takeover_notice(&state, &event(Id(22), request)).is_none());
 	}
@@ -3066,12 +3223,14 @@ mod tests {
 		let mut stale = Event::Voice(voice::Event::TakenOver {
 			channel: Id(22),
 			request: request + 1,
+			moved: false,
 		});
 		assert!(manager.observe(&state, &mut stale).is_none());
 		assert!(manager.pending.is_some());
 		let mut event = Event::Voice(voice::Event::TakenOver {
 			channel: Id(22),
 			request,
+			moved: false,
 		});
 		assert!(manager.observe(&state, &mut event).is_none());
 		assert!(manager.pending.is_none());
@@ -3567,5 +3726,46 @@ mod tests {
 		assert!(manager.live.is_none());
 		manager.stop();
 		assert!(manager.pending.is_none());
+	}
+
+	#[test]
+	fn call_cues_poll_extra_emits_stage_invite_viewer_and_stream_cues() {
+		let mut cues = CallCues::default();
+		let owner = Id(1);
+		let mut peer = voice::Participant {
+			user: Id(2),
+			muted: false,
+			deafened: false,
+			server_muted: false,
+			server_deafened: false,
+			stage: Default::default(),
+			video: false,
+			streaming: false,
+		};
+		// Join first.
+		assert_eq!(cues.poll(true, true, owner, &[peer]), Some(Sound::UserJoin));
+		// Baseline poll_extra registers initial state with no spurious cue.
+		assert_eq!(cues.poll_extra(true, owner, false, true, 0, &[peer]), None);
+		// Viewer joins local stream.
+		assert_eq!(
+			cues.poll_extra(true, owner, false, true, 1, &[peer]),
+			Some(Sound::ViewerJoin)
+		);
+		// Viewer leaves local stream.
+		assert_eq!(
+			cues.poll_extra(true, owner, false, true, 0, &[peer]),
+			Some(Sound::ViewerLeave)
+		);
+		// Stage invite transitions false -> true.
+		assert_eq!(
+			cues.poll_extra(true, owner, true, true, 0, &[peer]),
+			Some(Sound::StageInvite)
+		);
+		// Remote peer starts Go Live stream.
+		peer.streaming = true;
+		assert_eq!(
+			cues.poll_extra(true, owner, true, true, 0, &[peer]),
+			Some(Sound::StreamStarted)
+		);
 	}
 }

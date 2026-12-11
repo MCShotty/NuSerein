@@ -761,6 +761,24 @@ impl Calls {
 					emit,
 				)?;
 			}
+			"STREAM_UPDATE" => {
+				let Ok(updated) = decode::<stream::Updated>(data) else {
+					return Ok(());
+				};
+				let viewers = updated
+					.viewer_ids
+					.unwrap_or_default()
+					.into_iter()
+					.filter(|id| id.0 != 0)
+					.collect();
+				self.emit_watch(
+					screen::Event::Updated {
+						paused: updated.paused,
+						viewers,
+					},
+					emit,
+				)?;
+			}
 			"STREAM_DELETE" => {
 				let reason = decode::<stream::Deleted>(data)
 					.ok()
@@ -880,6 +898,24 @@ impl Calls {
 					emit,
 				)?;
 			}
+			"STREAM_UPDATE" => {
+				let Ok(updated) = decode::<stream::Updated>(data) else {
+					return Ok(());
+				};
+				let viewers = updated
+					.viewer_ids
+					.unwrap_or_default()
+					.into_iter()
+					.filter(|id| id.0 != 0)
+					.collect();
+				self.emit_stream(
+					screen::Event::Updated {
+						paused: updated.paused,
+						viewers,
+					},
+					emit,
+				)?;
+			}
 			"STREAM_DELETE" => {
 				let Ok(deleted) = decode::<stream::Deleted>(data) else {
 					return self.emit_stream(
@@ -976,7 +1012,11 @@ impl Calls {
 			self.stream = None;
 			self.watch = None;
 			self.camera = false;
-			emit(Event::Voice(voice::Event::TakenOver { channel, request }))?;
+			emit(Event::Voice(voice::Event::TakenOver {
+				channel,
+				request,
+				moved,
+			}))?;
 		} else if let Some(session) = &secret
 			&& self
 				.active_session
@@ -1031,7 +1071,7 @@ impl Calls {
 		emit: &impl Fn(Event) -> Result<(), Failure>,
 	) -> Result<(), Failure> {
 		match kind {
-			"STREAM_CREATE" | "STREAM_SERVER_UPDATE" | "STREAM_DELETE" => {
+			"STREAM_CREATE" | "STREAM_SERVER_UPDATE" | "STREAM_UPDATE" | "STREAM_DELETE" => {
 				self.stream_dispatch(kind, data, emit)?;
 			}
 			"CALL_CREATE" | "CALL_UPDATE" | "CALL_DELETE" => {
@@ -1086,10 +1126,17 @@ impl Calls {
 							})
 							.collect()
 					});
+					let region = call.region.filter(|value| {
+						!value.is_empty()
+							&& value.len() <= 64 && value
+							.bytes()
+							.all(|b| b.is_ascii_alphanumeric() || b == b'-')
+					});
 					emit(Event::Voice(voice::Event::Call {
 						channel: call.channel_id,
 						ringing: call.ringing,
 						participants,
+						region,
 						unavailable: call.unavailable,
 					}))?;
 				}
@@ -1945,7 +1992,8 @@ mod tests {
 					events.lock().unwrap()[0],
 					Event::Voice(voice::Event::TakenOver {
 						channel: Id(20),
-						request: 5
+						request: 5,
+						moved: false
 					})
 				));
 				assert!(calls.confirm_session(Id(20), 5, revision).is_none());
@@ -2138,7 +2186,8 @@ mod tests {
 				events.lock().unwrap()[0],
 				Event::Voice(voice::Event::TakenOver {
 					channel: Id(20),
-					request: 5
+					request: 5,
+					moved: false
 				})
 			));
 			assert!(matches!(
@@ -2326,7 +2375,8 @@ mod tests {
 				events.lock().unwrap()[0],
 				Event::Voice(voice::Event::TakenOver {
 					channel: Id(20),
-					request: 5
+					request: 5,
+					moved: true
 				})
 			));
 			assert!(matches!(

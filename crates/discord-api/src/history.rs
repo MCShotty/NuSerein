@@ -336,7 +336,7 @@ mod media_tests {
 			let mut state = State::default();
 			state.apply(Envelope { generation: state.generation, event: Event::Ready {
 				permissions: Default::default(), guilds: vec![], user: decode::<discord_protocol::UserDto>(br#"{"id":"3","username":"fixture"}"#).unwrap().into_model(),
-				channels: vec![model::Channel { topic: None, rate_limit_per_user: 0, nsfw: false, last_pin_timestamp: None, id:Id(7),kind:1,name:"fixture".into(),guild:None,parent_id:None,position:0,recipients:vec![],icon:None,member_list_id:None,tags:None,message_count:None,last_message:None}],
+				channels: vec![model::Channel { topic: None, rate_limit_per_user: 0, user_limit: 0, nsfw: false, last_pin_timestamp: None, id:Id(7),kind:1,name:"fixture".into(),guild:None,parent_id:None,position:0,recipients:vec![],icon:None,member_list_id:None,tags:None,message_count:None,last_message:None}],
 			}});
 			state.select(Id(7));
 			let event = api.execute(state.history(None)).await;

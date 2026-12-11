@@ -627,6 +627,7 @@ fn decode_message_row(channel: Id, row: &rusqlite::Row<'_>) -> Result<Message> {
 	let message = Message {
 		reply_preview: None,
 		forward_origin: None,
+		call: None,
 		poll: None,
 		sticker_items,
 		flags,

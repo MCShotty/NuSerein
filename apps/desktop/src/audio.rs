@@ -4,7 +4,7 @@ mod source;
 #[path = "audio/streaming.rs"]
 mod streaming;
 #[path = "audio/stretch.rs"]
-mod stretch;
+pub(crate) mod stretch;
 use model::Attachment;
 #[cfg(any(test, all(debug_assertions, feature = "demo")))]
 use std::io::Cursor;

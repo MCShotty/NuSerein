@@ -337,7 +337,7 @@ impl Connection {
                         if matches!(&event,Event::Disconnected|Event::Resync) {let _=voice_online.send(false);}
                         if let Event::Voice(client_core::voice::Event::Stream{channel,request,stream_request,event:client_core::screen::Event::Deleted{..}})=&event {let _=stream_ended.send_replace(Some((*channel,*request,*stream_request)));}
                         voice_lifecycle.send_if_modified(|lifecycle|lifecycle.observe(&event));
-                        if let Event::Voice(client_core::voice::Event::TakenOver{channel,request})=&event {let _=gateway_takeover.send_replace(Some((*channel,*request)));}
+                        if let Event::Voice(client_core::voice::Event::TakenOver { channel, request, .. })=&event {let _=gateway_takeover.send_replace(Some((*channel,*request)));}
                         gateway_emit(event,Some(epoch))?;
                         if gateway_delivery.delivery_blocked(){let _=voice_online.send(false);gateway_api.interaction_session(None)?;Err(Failure::Busy)}else{Ok(())}
                     }).await.err().unwrap_or(Failure::Network).protocol_at("Gateway connection: unsupported handshake or event");
@@ -798,6 +798,13 @@ impl Connection {
                                 typing_send=Some(AbortTask(tokio::spawn(async move {
                                     let _=api.send_typing(channel).await;
                                 })));
+                                continue;
+                            }
+                            if let Command::SetCallRegion { channel, region } = command {
+                                let api = api.clone();
+                                tokio::spawn(async move {
+                                    let _ = api.set_call_region(channel, region.as_deref()).await;
+                                });
                                 continue;
                             }
                             if matches!(command,Command::Reactions(client_core::reactions::Command::Read{..})) {

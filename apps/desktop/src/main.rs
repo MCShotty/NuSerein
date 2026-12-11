@@ -614,6 +614,9 @@ struct Desktop {
 	startup: startup::Startup,
 	tray: Option<platform::tray::Tray>,
 	hotkeys: platform::hotkeys::Hotkeys,
+	ptt_release_until: Option<std::time::Instant>,
+	ptt_priority_release_until: Option<std::time::Instant>,
+	prev_ptt_active: bool,
 	/// Linux desktop light/dark preference; winit reports it everywhere else.
 	system_theme: platform::system_theme::SystemTheme,
 	tray_error: Option<&'static str>,

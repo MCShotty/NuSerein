@@ -1798,6 +1798,7 @@ impl MessagingUi {
 						.is_some_and(|c| c.guild.is_none() && matches!(c.kind, 1 | 3))
 				}) {
 					self.voice_settings(ui, state.demo, state.voice.active.is_some());
+					self.video_call_button(ui, state, channel, commands);
 					self.call_button(ui, state, channel, commands);
 				}
 				ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {

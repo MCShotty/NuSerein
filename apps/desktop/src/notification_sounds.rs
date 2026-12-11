@@ -124,6 +124,50 @@ impl Drop for Sounds {
 	}
 }
 
+/// Synthesizes a short, bounded (<= 220 ms) dual-tone or tri-tone stereo cue off the UI thread.
+fn synthesize_cue(sound: Sound, rate: u32) -> Result<Vec<[f32; 2]>, ()> {
+	if !(8000..=192000).contains(&rate) {
+		return Err(());
+	}
+	// Each segment is (frequency_hz, duration_ms, peak_gain).
+	let notes: &[(f32, u32, f32)] = match sound {
+		Sound::PttActivate => &[(660.0, 45, 0.22), (880.0, 55, 0.24)],
+		Sound::PttDeactivate => &[(620.0, 45, 0.20), (440.0, 55, 0.18)],
+		Sound::Disconnect => &[(494.0, 65, 0.26), (370.0, 75, 0.24), (277.0, 80, 0.20)],
+		Sound::StreamStarted => &[(523.25, 55, 0.22), (659.25, 55, 0.24), (783.99, 85, 0.26)],
+		Sound::StreamEnded => &[(783.99, 55, 0.22), (587.33, 60, 0.20), (440.0, 80, 0.18)],
+		Sound::ViewerJoin => &[(587.33, 50, 0.20), (880.0, 70, 0.22)],
+		Sound::ViewerLeave => &[(783.99, 50, 0.18), (523.25, 70, 0.18)],
+		Sound::Moved => &[(440.0, 55, 0.22), (659.25, 65, 0.24), (587.33, 65, 0.22)],
+		Sound::StageInvite => &[(587.33, 60, 0.24), (739.99, 60, 0.25), (880.0, 90, 0.26)],
+		_ => return Err(()),
+	};
+	let total_ms: u32 = notes.iter().map(|(_, ms, _)| *ms).sum();
+	let total_frames = ((u64::from(rate) * u64::from(total_ms)) / 1000) as usize;
+	let mut out = Vec::with_capacity(total_frames.min(rate as usize));
+	for &(freq, ms, gain) in notes {
+		let frames = ((u64::from(rate) * u64::from(ms)) / 1000).max(1) as usize;
+		let attack = (frames / 8).max(1);
+		let release = (frames / 3).max(1);
+		for i in 0..frames {
+			let env = if i < attack {
+				i as f32 / attack as f32
+			} else if i + release >= frames {
+				(frames - i) as f32 / release as f32
+			} else {
+				1.0
+			};
+			let t = i as f32 / rate as f32;
+			let phase = 2.0 * std::f32::consts::PI * freq * t;
+			// Soft fundamental + gentle second harmonic for a warm notification tone.
+			let sample =
+				((phase.sin() * 0.82 + (phase * 2.0).sin() * 0.18) * gain * env).clamp(-1.0, 1.0);
+			out.push([sample, sample]);
+		}
+	}
+	if out.is_empty() { Err(()) } else { Ok(out) }
+}
+
 fn samples(sound: Sound, rate: u32, current: &impl Fn() -> bool) -> Result<Vec<[f32; 2]>, ()> {
 	let bytes: &[u8] = match sound {
 		Sound::Message => include_bytes!("../../../assets/sounds/discord/message.mp3"),
@@ -142,6 +186,15 @@ fn samples(sound: Sound, rate: u32, current: &impl Fn() -> bool) -> Result<Vec<[
 		}
 		Sound::UserJoin => include_bytes!("../../../assets/sounds/discord/user-join.mp3"),
 		Sound::UserLeave => include_bytes!("../../../assets/sounds/discord/user-leave.mp3"),
+		Sound::PttActivate
+		| Sound::PttDeactivate
+		| Sound::Disconnect
+		| Sound::StreamStarted
+		| Sound::StreamEnded
+		| Sound::ViewerJoin
+		| Sound::ViewerLeave
+		| Sound::Moved
+		| Sound::StageInvite => return synthesize_cue(sound, rate),
 	};
 	if bytes.len() > 128 * 1024 || !(8000..=192000).contains(&rate) {
 		return Err(());
@@ -480,5 +533,41 @@ mod tests {
 		}
 		assert!(samples(Sound::Message, 48000, &|| false).is_err());
 		assert!(samples(Sound::Message, 0, &|| true).is_err());
+	}
+
+	#[test]
+	fn synthesized_wave_c_cues_are_distinct_bounded_and_finite() {
+		let wave_c = [
+			Sound::PttActivate,
+			Sound::PttDeactivate,
+			Sound::Disconnect,
+			Sound::StreamStarted,
+			Sound::StreamEnded,
+			Sound::ViewerJoin,
+			Sound::ViewerLeave,
+			Sound::Moved,
+			Sound::StageInvite,
+		];
+		for rate in [8000, 44100, 48000, 192000] {
+			let rendered: Vec<Vec<[f32; 2]>> = wave_c
+				.iter()
+				.map(|&cue| samples(cue, rate, &|| true).unwrap())
+				.collect();
+			for pcm in &rendered {
+				let seconds = pcm.len() as f64 / f64::from(rate);
+				assert!((0.05..=0.30).contains(&seconds), "cue duration {seconds}s");
+				assert!(
+					pcm.iter()
+						.flatten()
+						.all(|s| s.is_finite() && s.abs() <= 1.0)
+				);
+				assert!(pcm.iter().flatten().any(|s| s.abs() > 0.01));
+			}
+			// Activate/Deactivate, StreamStarted/Ended, and ViewerJoin/Leave must sound distinct.
+			assert_ne!(rendered[0], rendered[1]);
+			assert_ne!(rendered[3], rendered[4]);
+			assert_ne!(rendered[5], rendered[6]);
+		}
+		assert!(samples(Sound::PttActivate, 0, &|| true).is_err());
 	}
 }

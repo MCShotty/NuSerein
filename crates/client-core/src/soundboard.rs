@@ -260,24 +260,41 @@ impl State {
 		self.soundboard.recent_local_send = None;
 		self.soundboard.active_effects.clear();
 	}
-	/// The connected server voice channel and its guild; private calls have no soundboard.
-	pub fn soundboard_channel(&self) -> Option<(Id, Id)> {
+	/// The connected voice call channel and optional guild (supports both guild and DM / Group DM calls).
+	pub fn soundboard_call_channel(&self) -> Option<(Id, Option<Id>)> {
 		let call = self.voice.active.as_ref()?;
-		matches!(call.phase, Phase::Connected | Phase::Waiting)
-			.then_some(call.guild)
-			.flatten()
-			.map(|guild| (call.channel, guild))
+		if !matches!(call.phase, Phase::Connected | Phase::Waiting) {
+			return None;
+		}
+		if call.guild.is_some() {
+			Some((call.channel, call.guild))
+		} else if self
+			.channel(call.channel)
+			.is_some_and(|c| c.guild.is_none() && matches!(c.kind, 1 | 3))
+		{
+			Some((call.channel, None))
+		} else {
+			None
+		}
+	}
+	/// The connected server voice channel and its guild, when in a guild voice channel.
+	pub fn soundboard_channel(&self) -> Option<(Id, Id)> {
+		let (channel, guild) = self.soundboard_call_channel()?;
+		Some((channel, guild?))
 	}
 	/// Why playing is unavailable, as a fixed label; `None` when a sound may be sent.
 	pub fn soundboard_unavailable(&self) -> Option<&'static str> {
-		let (Some((channel, _)), Some(call)) = (self.soundboard_channel(), &self.voice.active)
+		let (Some((channel, guild)), Some(call)) =
+			(self.soundboard_call_channel(), &self.voice.active)
 		else {
-			return Some("Join a server voice channel to use the soundboard");
+			return Some("Join a voice call to use the soundboard");
 		};
 		// The offline preview has no session; its play requests are answered locally.
 		if !self.demo && (self.auth != AuthState::Authenticated || !self.gateway_connected) {
 			Some("Soundboard is unavailable while offline")
-		} else if self.permission(channel, p::SPEAK | p::USE_SOUNDBOARD) != Some(true) {
+		} else if guild.is_some()
+			&& self.permission(channel, p::SPEAK | p::USE_SOUNDBOARD) != Some(true)
+		{
 			Some("You do not have permission to use the soundboard in this channel")
 		} else if call.server_muted || call.server_deafened {
 			Some("Soundboard is unavailable while server muted or deafened")
@@ -289,11 +306,11 @@ impl State {
 			None
 		}
 	}
-	/// The service-reported full Nitro tier and the destination permission are both needed.
+	/// The service-reported full Nitro tier and (for guilds) destination permission are needed.
 	pub fn external_soundboard_unavailable(&self) -> Option<&'static str> {
 		self.soundboard_unavailable().or_else(|| {
-			let (channel, _) = self.soundboard_channel()?;
-			if self.permission(channel, p::USE_EXTERNAL_SOUNDS) != Some(true) {
+			let (channel, guild) = self.soundboard_call_channel()?;
+			if guild.is_some() && self.permission(channel, p::USE_EXTERNAL_SOUNDS) != Some(true) {
 				Some("voice-soundboard-external-permission")
 			} else if self.premium_type != 2 {
 				Some("voice-soundboard-external-tier")
@@ -303,8 +320,8 @@ impl State {
 		})
 	}
 	fn external_soundboard_scope(&self, source: Id) -> Option<(Id, u64)> {
-		let (channel, destination) = self.soundboard_channel()?;
-		(source != destination
+		let (channel, destination) = self.soundboard_call_channel()?;
+		(destination != Some(source)
 			&& self.external_soundboard_unavailable().is_none()
 			&& self.guild(source).is_some())
 		.then_some((channel, self.voice.active.as_ref()?.request))
@@ -372,7 +389,7 @@ impl State {
 	}
 
 	pub fn can_add_device_soundboard_favorite(&self, sound: &Sound) -> bool {
-		let Some((_, destination)) = self.soundboard_channel() else {
+		let Some((_, destination)) = self.soundboard_call_channel() else {
 			return false;
 		};
 		if !sound.available || self.soundboard.favorites_full() {
@@ -382,14 +399,13 @@ impl State {
 			None => {
 				self.soundboard.default.loaded && self.soundboard.default.sounds.contains(sound)
 			}
-			Some(source) if source == destination => {
-				self.soundboard
-					.guild
-					.as_ref()
-					.is_some_and(|(guild, catalog)| {
-						*guild == source && catalog.loaded && catalog.sounds.contains(sound)
-					})
-			}
+			Some(source) if destination == Some(source) => self
+				.soundboard
+				.guild
+				.as_ref()
+				.is_some_and(|(guild, catalog)| {
+					*guild == source && catalog.loaded && catalog.sounds.contains(sound)
+				}),
 			Some(source) => self.external_sound(source, sound.id) == Some(sound),
 		}
 	}
@@ -410,14 +426,11 @@ impl State {
 	/// Load the catalogs for the connected channel once; at most two bounded reads.
 	pub fn request_soundboard(&mut self) -> [Option<Command>; 2] {
 		self.retire_external_soundboard();
-		let Some((_, guild)) = self.soundboard_channel() else {
+		let Some((_, guild)) = self.soundboard_call_channel() else {
 			return [None, None];
 		};
 		if self.demo || self.auth != AuthState::Authenticated || !self.gateway_connected {
 			return [None, None];
-		}
-		if self.soundboard.guild.as_ref().map(|(id, _)| *id) != Some(guild) {
-			self.soundboard.guild = Some((guild, Catalog::default()));
 		}
 		let default = if self.soundboard.default.begin() {
 			let request = self.soundboard.next_request();
@@ -426,19 +439,26 @@ impl State {
 		} else {
 			None
 		};
-		let guild = if self
-			.soundboard
-			.guild
-			.as_mut()
-			.is_some_and(|(_, catalog)| catalog.begin())
-		{
-			let request = self.soundboard.next_request();
-			self.soundboard.guild.as_mut().unwrap().1.request = request;
-			Some(Command::Soundboard(Request::Guild { guild, request }))
+		let guild_cmd = if let Some(guild) = guild {
+			if self.soundboard.guild.as_ref().map(|(id, _)| *id) != Some(guild) {
+				self.soundboard.guild = Some((guild, Catalog::default()));
+			}
+			if self
+				.soundboard
+				.guild
+				.as_mut()
+				.is_some_and(|(_, catalog)| catalog.begin())
+			{
+				let request = self.soundboard.next_request();
+				self.soundboard.guild.as_mut().unwrap().1.request = request;
+				Some(Command::Soundboard(Request::Guild { guild, request }))
+			} else {
+				None
+			}
 		} else {
 			None
 		};
-		[default, guild]
+		[default, guild_cmd]
 	}
 	/// Forget a failed load so the next `request_soundboard` tries again.
 	pub fn retry_soundboard(&mut self) {
@@ -456,7 +476,7 @@ impl State {
 		})
 	}
 	pub fn can_play_sound(&self, sound: &Sound) -> bool {
-		let Some((_, guild)) = self.soundboard_channel() else {
+		let Some((_, guild)) = self.soundboard_call_channel() else {
 			return false;
 		};
 		sound.valid()
@@ -467,7 +487,7 @@ impl State {
 				})
 			}) && self.soundboard_unavailable().is_none()
 			&& (sound.guild.is_none()
-				|| sound.guild == Some(guild)
+				|| (guild.is_some() && sound.guild == guild)
 				|| sound
 					.guild
 					.and_then(|source| self.external_sound(source, sound.id))
@@ -477,10 +497,10 @@ impl State {
 		if !self.can_play_sound(sound) {
 			return None;
 		}
-		let (channel, guild) = self.soundboard_channel()?;
+		let (channel, guild) = self.soundboard_call_channel()?;
 		let call = self.voice.active.as_ref()?.request;
 		let request = self.soundboard.next_request();
-		let source_guild = sound.guild.filter(|owner| *owner != guild);
+		let source_guild = sound.guild.filter(|owner| guild != Some(*owner));
 		self.soundboard.sending = Some(Pending {
 			channel,
 			sound: sound.id,
@@ -576,7 +596,7 @@ impl State {
 		}))
 	}
 	pub fn can_send_voice_emoji_effect(&self) -> bool {
-		let Some((channel, _)) = self.soundboard_channel() else {
+		let Some((channel, _)) = self.soundboard_call_channel() else {
 			return false;
 		};
 		let Some(call) = self.voice.active.as_ref() else {
@@ -586,7 +606,9 @@ impl State {
 			&& !call.deafened
 			&& !call.server_deafened
 			&& call.reconnecting.is_none()
-			&& self.channel(channel).is_some_and(|c| c.kind == 2)
+			&& self
+				.channel(channel)
+				.is_some_and(|c| c.kind == 2 || (c.guild.is_none() && matches!(c.kind, 1 | 3)))
 			&& self.soundboard.emoji_sending.is_none()
 	}
 	pub fn send_voice_emoji_effect(
@@ -602,7 +624,7 @@ impl State {
 		{
 			return None;
 		}
-		let (channel, _) = self.soundboard_channel()?;
+		let (channel, _) = self.soundboard_call_channel()?;
 		let call = self.voice.active.as_ref()?.request;
 		let request = self.soundboard.next_request();
 		self.soundboard.emoji_sending = Some((request, call, channel));
@@ -1066,6 +1088,7 @@ mod tests {
 				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
+				user_limit: 0,
 				id: Id(2),
 				guild: Some(Id(9)),
 				parent_id: None,
@@ -1105,6 +1128,9 @@ mod tests {
 			participants: vec![],
 			camera: false,
 			watching: None,
+			stream_viewers: Vec::new(),
+			watched_stream_viewers: Vec::new(),
+			watched_stream_paused: false,
 			error: None,
 		});
 		state
@@ -1431,7 +1457,29 @@ mod tests {
 		assert!(state.request_soundboard().iter().all(Option::is_none));
 
 		state.voice.active.as_mut().unwrap().guild = None;
+		state.channels.push(model::Channel {
+			id: Id(20),
+			guild: None,
+			kind: 1,
+			name: "DM".into(),
+			topic: None,
+			rate_limit_per_user: 0,
+			user_limit: 0,
+			nsfw: false,
+			last_pin_timestamp: None,
+			parent_id: None,
+			position: 0,
+			recipients: vec![],
+			icon: None,
+			last_message: None,
+			member_list_id: None,
+			message_count: None,
+			tags: None,
+		});
+		state.voice.active.as_mut().unwrap().channel = Id(20);
 		assert!(state.request_soundboard().iter().all(Option::is_none));
+		assert!(state.soundboard_unavailable().is_none());
+		state.voice.active = None;
 		assert!(state.soundboard_unavailable().is_some());
 	}
 	#[test]

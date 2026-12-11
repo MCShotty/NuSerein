@@ -225,6 +225,7 @@ impl State {
 					ephemeral: false,
 					forwarded: false,
 					forward_origin: None,
+					call: None,
 					unsupported: false,
 					extra_content: Default::default(),
 					attachments: vec![],

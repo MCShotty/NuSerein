@@ -31,6 +31,43 @@ pub struct ForwardOrigin {
 	pub edited_at: Option<i128>,
 }
 
+/// Maximum participants retained on a call history (`kind: 3`) message.
+pub const MAX_CALL_PARTICIPANTS: usize = 64;
+
+/// Call metadata carried by a Discord `CALL` (`kind: 3`) system message.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CallInfo {
+	pub participants: Vec<Id>,
+	/// Timestamp when the call ended, in nanoseconds since the Unix epoch; `None` while active.
+	pub ended_at: Option<i128>,
+}
+
+impl CallInfo {
+	pub fn bytes(&self) -> usize {
+		size_of::<Self>() + self.participants.capacity() * size_of::<Id>()
+	}
+
+	/// Elapsed seconds between the call-start message snowflake and `ended_at`.
+	pub fn duration_seconds(&self, started_message_id: Id) -> Option<u64> {
+		let ended = self.ended_at?;
+		let started_ms = (started_message_id.0 >> 22).saturating_add(1_420_070_400_000);
+		let started_ns = i128::from(started_ms) * 1_000_000;
+		let delta_ns = ended.saturating_sub(started_ns).max(0);
+		Some((delta_ns / 1_000_000_000) as u64)
+	}
+
+	/// True when the call ended without the local user joining (and the local user did not start it).
+	pub fn is_missed(&self, author: Id, me: Option<Id>) -> bool {
+		if self.ended_at.is_none() {
+			return false;
+		}
+		match me {
+			Some(me) if me != author => !self.participants.contains(&me),
+			_ => self.participants.len() <= 1,
+		}
+	}
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct Message {
 	pub poll: Option<Box<polls::Poll>>,
@@ -71,6 +108,8 @@ pub struct Message {
 	pub forwarded: bool,
 	/// Session-only forwarded snapshot origin metadata; absent for non-forwarded or cached rows.
 	pub forward_origin: Option<Box<ForwardOrigin>>,
+	/// Session-only call history metadata for `kind: 3` (`CALL`) messages.
+	pub call: Option<Box<CallInfo>>,
 	/// The application command invocation this message answers.
 	pub interaction: Option<Box<Interaction>>,
 	pub unsupported: bool,
@@ -117,6 +156,7 @@ impl Message {
 				.forward_origin
 				.as_ref()
 				.map_or(0, |_| size_of::<ForwardOrigin>())
+			+ self.call.as_ref().map_or(0, |call| call.bytes())
 			+ self.reactions.as_ref().map_or(0, |r| {
 				reaction_bytes(r) + r.capacity().saturating_sub(r.len()) * size_of::<Reaction>()
 			}) + self.content.capacity()
@@ -163,6 +203,7 @@ pub struct MessagePatch {
 	pub content: Patch<String>,
 	pub mentions: Patch<Vec<User>>,
 	pub edited: Patch<i128>,
+	pub call: Patch<Box<CallInfo>>,
 	pub embeds: Patch<Vec<Embed>>,
 	pub embeds_suppressed: Patch<bool>,
 	pub attachments: Patch<Vec<Attachment>>,
@@ -181,6 +222,7 @@ impl MessagePatch {
 			&& matches!(self.components, Patch::Absent)
 			&& matches!(self.application_id, Patch::Absent)
 			&& matches!(self.reactions, Patch::Absent)
+			&& matches!(self.call, Patch::Absent)
 			&& !matches!(self.edited, Patch::Value(_))
 			&& (!matches!(self.embeds, Patch::Absent)
 				|| !matches!(self.embeds_suppressed, Patch::Absent)

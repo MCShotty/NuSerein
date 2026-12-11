@@ -27,6 +27,7 @@ fn ready(state: &mut State) {
 				.map(|id| Channel {
 					topic: None,
 					rate_limit_per_user: 0,
+					user_limit: 0,
 					nsfw: false,
 					last_pin_timestamp: None,
 					id: Id(id),
@@ -127,6 +128,7 @@ pub fn run(duration: Duration) {
 					reactions: Patch::Absent,
 					mentions: Patch::Absent,
 					edited: Patch::Absent,
+					call: model::Patch::Absent,
 					embeds: Patch::Absent,
 					embeds_suppressed: Patch::Absent,
 					attachments: Patch::Absent,

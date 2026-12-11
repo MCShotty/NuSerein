@@ -329,6 +329,7 @@ impl CameraEncoder {
 			max_bytes: encoded_limit(video.camera_resolution),
 			profile: crate::video_encode::Profile::Main,
 			codec: video.codec,
+			openh264: video.openh264,
 			adapter: None,
 			hdr: None,
 		}

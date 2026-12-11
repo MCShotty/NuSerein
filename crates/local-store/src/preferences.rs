@@ -69,6 +69,33 @@ pub struct AppPreferences {
 	/// Per-channel timestamp (Unix milliseconds) when the owner last viewed Pinned Messages.
 	#[serde(default)]
 	pub pins_viewed_at: Vec<(u64, i64)>,
+	/// Hold-open time (0..=2000 ms) after releasing Push-to-Talk before muting the microphone.
+	#[serde(default)]
+	pub ptt_release_delay_ms: u16,
+	/// Attenuation (ducking) percentage (0..=100) applied to other audio while speaking.
+	#[serde(default)]
+	pub attenuation_percent: u8,
+	/// Duck other audio when the local user speaks.
+	#[serde(default)]
+	pub attenuation_when_i_speak: bool,
+	/// Duck streams/effects when other voice participants speak.
+	#[serde(default)]
+	pub attenuation_when_others_speak: bool,
+	/// Duck non-priority speakers and streams when a Priority Speaker speaks.
+	#[serde(default)]
+	pub attenuation_priority_speaker: bool,
+	/// Horizontally mirror the local camera self-preview without altering outgoing video.
+	#[serde(default)]
+	pub mirror_camera: bool,
+	/// Persisted soundboard playback volume (0..=200%).
+	#[serde(default)]
+	pub soundboard_volume: u16,
+	/// Per-streamer Go Live playback volume overrides (0..=200%), bounded to 128 entries.
+	#[serde(default)]
+	pub stream_volumes: Vec<(u64, u16)>,
+	/// Per-streamer Go Live local mute list, bounded to 128 entries.
+	#[serde(default)]
+	pub stream_muted: Vec<u64>,
 }
 
 /// Maximum number of recent search queries persisted in device-local preferences.
@@ -77,6 +104,12 @@ pub const MAX_RECENT_SEARCHES: usize = 20;
 pub const MAX_RECENT_SEARCH_BYTES: usize = 4096;
 /// Maximum number of per-channel viewed-pins timestamps persisted locally.
 pub const MAX_PINS_VIEWED: usize = 128;
+/// Maximum Push-to-Talk release delay in milliseconds.
+pub const MAX_PTT_RELEASE_DELAY_MS: u16 = 2000;
+/// Maximum number of persisted per-streamer volume overrides.
+pub const MAX_STREAM_VOLUMES: usize = 128;
+/// Maximum number of persisted per-streamer mute entries.
+pub const MAX_STREAM_MUTED: usize = 128;
 /// Maximum serialized byte size of the `app_preferences` JSON record.
 const MAX_APP_PREFERENCES_BYTES: usize = 32_768;
 
@@ -123,6 +156,15 @@ impl Default for AppPreferences {
 			plaintext_login: false,
 			recent_searches: Vec::new(),
 			pins_viewed_at: Vec::new(),
+			ptt_release_delay_ms: 0,
+			attenuation_percent: 0,
+			attenuation_when_i_speak: false,
+			attenuation_when_others_speak: true,
+			attenuation_priority_speaker: true,
+			mirror_camera: true,
+			soundboard_volume: 100,
+			stream_volumes: Vec::new(),
+			stream_muted: Vec::new(),
 		}
 	}
 }
@@ -165,6 +207,16 @@ impl AppPreferences {
 				.pins_viewed_at
 				.iter()
 				.all(|(channel, ts)| *channel != 0 && *ts >= 0)
+			&& self.ptt_release_delay_ms <= MAX_PTT_RELEASE_DELAY_MS
+			&& self.attenuation_percent <= 100
+			&& self.soundboard_volume <= 100
+			&& self.stream_volumes.len() <= MAX_STREAM_VOLUMES
+			&& self
+				.stream_volumes
+				.iter()
+				.all(|(user, volume)| *user != 0 && *volume <= 200)
+			&& self.stream_muted.len() <= MAX_STREAM_MUTED
+			&& self.stream_muted.iter().all(|user| *user != 0)
 	}
 }
 

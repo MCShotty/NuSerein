@@ -981,6 +981,9 @@ impl State {
 						&& c.stage_consent
 				}))) && self.permission(channel, p::VIEW_CHANNEL | p::CONNECT | p::SPEAK) == Some(true)
 	}
+	pub fn can_priority_speaker(&self, channel: Id) -> bool {
+		self.can_speak(channel) && self.permission(channel, p::PRIORITY_SPEAKER) == Some(true)
+	}
 	pub fn can_stream(&self, channel: Id) -> bool {
 		(!self.is_stage(channel) || self.can_speak(channel))
 			&& self.can_call(channel)

@@ -16,6 +16,15 @@ pub struct Device {
 	pub screen_share_on: bool,
 	pub user_join: bool,
 	pub user_leave: bool,
+	pub ptt_activate: bool,
+	pub ptt_deactivate: bool,
+	pub disconnect: bool,
+	pub stream_started: bool,
+	pub stream_ended: bool,
+	pub viewer_join: bool,
+	pub viewer_leave: bool,
+	pub moved: bool,
+	pub stage_invite: bool,
 	pub volume: u8,
 }
 impl Default for Device {
@@ -35,6 +44,15 @@ impl Default for Device {
 			screen_share_on: true,
 			user_join: true,
 			user_leave: true,
+			ptt_activate: true,
+			ptt_deactivate: true,
+			disconnect: true,
+			stream_started: true,
+			stream_ended: true,
+			viewer_join: true,
+			viewer_leave: true,
+			moved: true,
+			stage_invite: true,
 			volume: 75,
 		}
 	}
@@ -53,6 +71,15 @@ pub enum Sound {
 	ScreenShareOn,
 	UserJoin,
 	UserLeave,
+	PttActivate,
+	PttDeactivate,
+	Disconnect,
+	StreamStarted,
+	StreamEnded,
+	ViewerJoin,
+	ViewerLeave,
+	Moved,
+	StageInvite,
 }
 impl Device {
 	pub fn allows(self, sound: Sound) -> bool {
@@ -71,6 +98,15 @@ impl Device {
 				Sound::ScreenShareOn => self.screen_share_on,
 				Sound::UserJoin => self.user_join,
 				Sound::UserLeave => self.user_leave,
+				Sound::PttActivate => self.ptt_activate,
+				Sound::PttDeactivate => self.ptt_deactivate,
+				Sound::Disconnect => self.disconnect,
+				Sound::StreamStarted => self.stream_started,
+				Sound::StreamEnded => self.stream_ended,
+				Sound::ViewerJoin => self.viewer_join,
+				Sound::ViewerLeave => self.viewer_leave,
+				Sound::Moved => self.moved,
+				Sound::StageInvite => self.stage_invite,
 			}
 	}
 }

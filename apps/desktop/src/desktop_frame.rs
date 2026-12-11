@@ -328,15 +328,118 @@ impl Desktop {
 				}
 			}
 		}
-		self.messaging.voice_ptt_active = self.messaging.voice_push_to_talk
-			&& (self.state.voice.active.is_some()
-				|| self.messaging.voice_messages.scope.is_some()
-				|| self.voice_messages.capture_busy())
-			&& (self.messaging.push_to_talk_down(ctx) || self.hotkeys.push_to_talk_down());
-		self.messaging.voice_ptm_active = (self.state.voice.active.is_some()
+		let ptt_context = self.state.voice.active.is_some()
 			|| self.messaging.voice_messages.scope.is_some()
-			|| self.voice_messages.capture_busy())
+			|| self.voice_messages.capture_busy();
+		let now = std::time::Instant::now();
+		let delay = std::time::Duration::from_millis(u64::from(
+			self.messaging.voice_ptt_release_delay_ms.min(2000),
+		));
+		let update_hold = |down: bool,
+		                   context_active: bool,
+		                   until: &mut Option<std::time::Instant>,
+		                   ctx: &egui::Context|
+		 -> bool {
+			if !context_active {
+				*until = None;
+				return false;
+			}
+			if down {
+				*until = (!delay.is_zero()).then_some(now + delay);
+				true
+			} else if let Some(deadline) = *until {
+				if now < deadline {
+					ctx.request_repaint_after(deadline.saturating_duration_since(now));
+					true
+				} else {
+					*until = None;
+					false
+				}
+			} else {
+				false
+			}
+		};
+		let raw_ptt = self.messaging.voice_push_to_talk
+			&& ptt_context
+			&& (self.messaging.push_to_talk_down(ctx) || self.hotkeys.push_to_talk_down());
+		let raw_ptt_priority = self.state.voice.active.is_some()
+			&& (self.messaging.push_to_talk_priority_down(ctx)
+				|| self.hotkeys.push_to_talk_priority_down());
+		let priority_active = update_hold(
+			raw_ptt_priority,
+			self.state.voice.active.is_some(),
+			&mut self.ptt_priority_release_until,
+			ctx,
+		);
+		let ptt_active = update_hold(
+			raw_ptt || (self.messaging.voice_push_to_talk && raw_ptt_priority),
+			ptt_context,
+			&mut self.ptt_release_until,
+			ctx,
+		);
+		self.messaging.voice_ptt_priority_active = priority_active;
+		self.messaging.voice_ptt_active =
+			ptt_active || (self.messaging.voice_push_to_talk && priority_active);
+		let effective_ptt =
+			self.messaging.voice_ptt_active || self.messaging.voice_ptt_priority_active;
+		if self.state.voice.active.is_some() && !self.state.demo {
+			if effective_ptt && !self.prev_ptt_active {
+				let cue = model::notification_preferences::Sound::PttActivate;
+				if self.messaging.notification_options.allows(cue) {
+					self.notification_runtime.sounds.play(
+						cue,
+						self.messaging.notification_options.volume,
+						ctx,
+					);
+				}
+			} else if !effective_ptt && self.prev_ptt_active {
+				let cue = model::notification_preferences::Sound::PttDeactivate;
+				if self.messaging.notification_options.allows(cue) {
+					self.notification_runtime.sounds.play(
+						cue,
+						self.messaging.notification_options.volume,
+						ctx,
+					);
+				}
+			}
+			self.prev_ptt_active = effective_ptt;
+		} else {
+			self.prev_ptt_active = false;
+		}
+		self.messaging.voice_ptm_active = ptt_context
 			&& (self.messaging.push_to_mute_down(ctx) || self.hotkeys.push_to_mute_down());
+		if let Some(sound) = self
+			.messaging
+			.take_soundboard_preview_request()
+			.or_else(|| self.messaging.take_server_sound_catalog_preview())
+			&& !self.state.demo
+			&& !self.fixture_only
+		{
+			let level = (sound.volume.clamp(0.0, 1.0)
+				* f32::from(self.messaging.voice_soundboard_volume()))
+			.round()
+			.clamp(0.0, 100.0) as u8;
+			if level > 0
+				&& let Some((clip, volume)) =
+					self.voice
+						.preview_soundboard(&self.runtime, ctx, sound.id, level)
+			{
+				let len = clip.len();
+				self.notification_runtime.sounds.play_source(
+					crate::notification_sounds::Source::Clip(clip, 0..len),
+					volume,
+					ctx,
+				);
+			}
+		}
+		if let Some((clip, volume)) = self.voice.take_ready_soundboard_preview() {
+			let len = clip.len();
+			self.notification_runtime.sounds.play_source(
+				crate::notification_sounds::Source::Clip(clip, 0..len),
+				volume,
+				ctx,
+			);
+		}
 		self.poll_voice_messages(ctx);
 		if self.state.auth == AuthState::Authenticated || self.state.demo {
 			self.poll_voice(ctx);
@@ -877,6 +980,7 @@ impl Desktop {
 				}
 			}
 			self.video.output.clone_from(&self.messaging.media_output);
+			self.video.hardware_decode = self.messaging.video_settings.hardware_decode;
 			let player = self.messaging.video();
 			if self.state.demo
 				&& let Some(pause) = self.demo_video_autoplay

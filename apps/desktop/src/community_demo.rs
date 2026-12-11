@@ -118,6 +118,7 @@ pub fn execute(state: &mut State, guild: Id, request: u64, action: Action) -> Ev
 			channel,
 			topic,
 			event,
+			..
 		} => Outcome::Stage {
 			channel,
 			instance: Some(StageInstance {
@@ -149,16 +150,43 @@ pub fn execute(state: &mut State, guild: Id, request: u64, action: Action) -> Ev
 			channel, change, ..
 		} => {
 			if let Some(call) = &mut state.voice.active {
-				call.stage = match change {
+				match change {
 					StageVoiceChange::RequestToSpeak(requested) => {
-						StageParticipation::Audience { requested }
+						call.stage = StageParticipation::Audience { requested };
 					}
 					StageVoiceChange::AcceptInvitation | StageVoiceChange::BecomeSpeaker => {
-						StageParticipation::Speaker
+						call.stage = StageParticipation::Speaker;
 					}
-					StageVoiceChange::Audience => StageParticipation::Audience { requested: false },
-					_ => call.stage,
-				};
+					StageVoiceChange::Audience => {
+						call.stage = StageParticipation::Audience { requested: false };
+					}
+					StageVoiceChange::Invite(user) => {
+						for p in &mut call.participants {
+							if p.user == user {
+								p.stage = StageParticipation::Invited;
+							}
+						}
+						for r in &mut state.voice.roster {
+							if r.channel == channel && r.participant.user == user {
+								r.participant.stage = StageParticipation::Invited;
+							}
+						}
+					}
+					StageVoiceChange::DismissRequest(user)
+					| StageVoiceChange::MoveToAudience(user) => {
+						for p in &mut call.participants {
+							if p.user == user {
+								p.stage = StageParticipation::Audience { requested: false };
+							}
+						}
+						for r in &mut state.voice.roster {
+							if r.channel == channel && r.participant.user == user {
+								r.participant.stage =
+									StageParticipation::Audience { requested: false };
+							}
+						}
+					}
+				}
 				call.stage_revision = call.stage_revision.wrapping_add(1);
 			}
 			Outcome::StageVoice { channel }

@@ -268,6 +268,7 @@ impl DiscordApi {
 			tags: Patch::Absent,
 			topic: Patch::Absent,
 			rate_limit_per_user: Patch::Absent,
+			user_limit: Patch::Absent,
 			nsfw: Patch::Absent,
 			last_pin_timestamp: Patch::Absent,
 		}))

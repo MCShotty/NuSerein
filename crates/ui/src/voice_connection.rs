@@ -435,6 +435,46 @@ mod tests {
 		view.sync_voice_connection(&state);
 		assert!(!view.voice_connection_view.debug_open && view.voice_diagnostics.context.is_none());
 	}
+
+	#[test]
+	fn signal_quality_classifies_three_bars_from_rtt_and_loss() {
+		let now = Instant::now();
+		let mut snap = sample(now, ConnectionKind::Call);
+		snap.udp_ping = Some(Latency {
+			at: now,
+			milliseconds: 45,
+		});
+		snap.reported_loss = Some((0, now));
+		assert_eq!(signal_quality(Some(&snap), now), Some((3, 45)));
+
+		snap.udp_ping = Some(Latency {
+			at: now,
+			milliseconds: 140,
+		});
+		assert_eq!(signal_quality(Some(&snap), now), Some((2, 140)));
+
+		snap.udp_ping = Some(Latency {
+			at: now,
+			milliseconds: 280,
+		});
+		assert_eq!(signal_quality(Some(&snap), now), Some((1, 280)));
+
+		// Moderate and high RTCP packet loss (fraction_lost / 256) degrade even low-ping links.
+		snap.udp_ping = Some(Latency {
+			at: now,
+			milliseconds: 25,
+		});
+		snap.reported_loss = Some((10, now)); // ~3.9%
+		assert_eq!(signal_quality(Some(&snap), now), Some((2, 25)));
+		snap.reported_loss = Some((26, now)); // ~10.2%
+		assert_eq!(signal_quality(Some(&snap), now), Some((1, 25)));
+
+		// Stale snapshots produce no signal indicator.
+		assert_eq!(
+			signal_quality(Some(&snap), now + Duration::from_secs(60)),
+			None
+		);
+	}
 }
 fn text(key: &str) -> String {
 	i18n::translate(key)
@@ -588,10 +628,64 @@ fn overview(ui: &mut egui::Ui, snapshot: Option<&ConnectionSnapshot>, now: Insta
 			);
 		});
 }
-fn graph(ui: &mut egui::Ui, history: &History) {
+/// Returns `(bars 1..=3, rtt_ms)` when a fresh call connection snapshot has a ping measurement.
+pub(super) fn signal_quality(
+	snapshot: Option<&ConnectionSnapshot>,
+	now: Instant,
+) -> Option<(u8, u32)> {
+	let snapshot = snapshot.filter(|s| s.fresh(now))?;
+	let rtt = snapshot
+		.udp_ping
+		.and_then(|p| p.fresh(now))
+		.or_else(|| snapshot.websocket_ping.and_then(|p| p.fresh(now)))?;
+	let loss = snapshot.loss_percent(now).unwrap_or(0.0);
+	let bars = if rtt < 100 && loss < 2.0 {
+		3
+	} else if rtt < 250 && loss < 5.0 {
+		2
+	} else {
+		1
+	};
+	Some((bars, rtt))
+}
+
+/// Paints a compact 3-bar voice signal strength meter.
+pub(super) fn paint_signal_bars(
+	ui: &egui::Ui,
+	rect: egui::Rect,
+	bars: u8,
+	colors: &design::Palette,
+) {
+	let active = match bars {
+		3 => colors.positive,
+		2 => colors.warning,
+		_ => colors.danger,
+	};
+	let inactive = colors.muted.gamma_multiply(0.35);
+	let bar_w = ((rect.width() - 4.0) / 3.0).max(2.0);
+	let gap = 2.0;
+	for index in 0..3_u8 {
+		let frac = (f32::from(index) + 1.0) / 3.0;
+		let h = (rect.height() * frac).max(3.0);
+		let x = rect.left() + f32::from(index) * (bar_w + gap);
+		let bar = egui::Rect::from_min_max(
+			egui::pos2(x, rect.bottom() - h),
+			egui::pos2(x + bar_w, rect.bottom()),
+		);
+		let fill = if index < bars { active } else { inactive };
+		ui.painter().rect_filled(bar, 1.0, fill);
+	}
+}
+
+fn graph(
+	ui: &mut egui::Ui,
+	history: &History,
+	snapshot: Option<&ConnectionSnapshot>,
+	now: Instant,
+) {
 	let colors = design::palette(ui);
-	let (rect, _) =
-		ui.allocate_exact_size(egui::vec2(ui.available_width(), 72.0), egui::Sense::hover());
+	let (rect, response) =
+		ui.allocate_exact_size(egui::vec2(ui.available_width(), 80.0), egui::Sense::hover());
 	ui.painter().rect_filled(rect, 6, colors.base);
 	let samples: Vec<_> = history.samples().collect();
 	if samples.is_empty() {
@@ -604,13 +698,35 @@ fn graph(ui: &mut egui::Ui, history: &History) {
 		);
 		return;
 	}
-	let inner = rect.shrink(8.0);
-	let maximum = samples
+	let axis_width = 42.0;
+	let inner = egui::Rect::from_min_max(
+		egui::pos2(rect.left() + axis_width, rect.top() + 8.0),
+		egui::pos2(rect.right() - 8.0, rect.bottom() - 8.0),
+	);
+	let max_u32 = samples
 		.iter()
 		.map(|s| s.milliseconds)
 		.max()
 		.unwrap_or(1)
-		.max(50) as f32;
+		.max(50);
+	let maximum = max_u32 as f32;
+	let mid_u32 = max_u32 / 2;
+	let scale_font = egui::FontId::proportional(10.0);
+	let grid_stroke = egui::Stroke::new(1.0, colors.border.gamma_multiply(0.45));
+	for (frac, value) in [(1.0_f32, max_u32), (0.5, mid_u32), (0.0, 0)] {
+		let y = inner.bottom() - inner.height() * frac;
+		ui.painter().line_segment(
+			[egui::pos2(inner.left(), y), egui::pos2(inner.right(), y)],
+			grid_stroke,
+		);
+		ui.painter().text(
+			egui::pos2(inner.left() - 4.0, y),
+			egui::Align2::RIGHT_CENTER,
+			format!("{value} ms"),
+			scale_font.clone(),
+			colors.muted,
+		);
+	}
 	let point = |index: usize, sample: &Latency| {
 		egui::pos2(
 			inner.left()
@@ -630,6 +746,49 @@ fn graph(ui: &mut egui::Ui, history: &History) {
 	if samples.len() == 1 {
 		ui.painter()
 			.circle_filled(point(0, &samples[0]), 2.5, colors.positive);
+	}
+	if response.hovered()
+		&& let Some(pos) = response.hover_pos()
+		&& inner.width() > 0.0
+	{
+		let t = ((pos.x - inner.left()) / inner.width()).clamp(0.0, 1.0);
+		let idx =
+			((t * samples.len().saturating_sub(1) as f32).round() as usize).min(samples.len() - 1);
+		let sample = &samples[idx];
+		let pt = point(idx, sample);
+		ui.painter().line_segment(
+			[
+				egui::pos2(pt.x, inner.top()),
+				egui::pos2(pt.x, inner.bottom()),
+			],
+			egui::Stroke::new(1.0, colors.muted.gamma_multiply(0.6)),
+		);
+		ui.painter().circle_filled(pt, 3.5, colors.accent);
+		// Compute sample-to-sample jitter or fall back to audio receive jitter when fresh.
+		let jitter_ms = if idx > 0 {
+			Some(sample.milliseconds.abs_diff(samples[idx - 1].milliseconds) as f32)
+		} else {
+			snapshot.filter(|s| s.fresh(now)).and_then(|s| {
+				s.participants
+					.iter()
+					.filter_map(|p| p.audio.and_then(|a| a.jitter_ms))
+					.reduce(f32::max)
+			})
+		};
+		let tip = match jitter_ms {
+			Some(jitter) => i18n::translate_args(
+				"voice-connection-ping-jitter-tooltip",
+				&[
+					("rtt", &sample.milliseconds.to_string()),
+					("jitter", &format!("{jitter:.1}")),
+				],
+			),
+			None => i18n::translate_args(
+				"voice-connection-ping-tooltip",
+				&[("rtt", &sample.milliseconds.to_string())],
+			),
+		};
+		response.on_hover_text(tip);
 	}
 }
 
@@ -1072,7 +1231,7 @@ impl MessagingUi {
 					ui.small(text("voice-connection-synthetic"));
 				}
 				overview(ui, snapshot, now);
-				graph(ui, &self.voice_connection_view.histories[0]);
+				graph(ui, &self.voice_connection_view.histories[0], snapshot, now);
 				debug = ui.button(text("voice-connection-debug")).clicked();
 			});
 		self.voice_connection_view.popup_open = open && !debug;
@@ -1219,7 +1378,12 @@ impl MessagingUi {
 							return;
 						}
 						overview(ui, snapshot, now);
-						graph(ui, &self.voice_connection_view.histories[slot(kind)]);
+						graph(
+							ui,
+							&self.voice_connection_view.histories[slot(kind)],
+							snapshot,
+							now,
+						);
 						ui.small(text("voice-connection-history"));
 						if snapshot.is_none_or(|s| !s.fresh(now)) {
 							ui.colored_label(

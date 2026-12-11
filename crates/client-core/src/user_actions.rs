@@ -3113,6 +3113,7 @@ mod tests {
 				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
+				user_limit: 0,
 				id: Id(10),
 				guild: None,
 				kind: 1,
@@ -3370,6 +3371,7 @@ mod tests {
 		assert!(state.first_direct_message_loading(Id(88_001)));
 		let oldest = model::Message {
 			forward_origin: None,
+			call: None,
 			id: Id(555),
 			channel: Id(88_001),
 			author: sender,

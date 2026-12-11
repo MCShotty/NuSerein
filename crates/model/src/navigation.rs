@@ -90,6 +90,8 @@ pub struct GuildPatch {
 pub const MAX_CHANNEL_TOPIC_CHARS: usize = 1024;
 /// Documented Discord maximum slowmode interval (6 hours).
 pub const MAX_SLOWMODE_SECONDS: u32 = 21_600;
+/// Documented Discord maximum voice/stage user limit (99 voice, 10,000 stage).
+pub const MAX_USER_LIMIT: u32 = 10_000;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Channel {
@@ -105,6 +107,8 @@ pub struct Channel {
 	pub topic: Option<String>,
 	/// Documented per-user slowmode cooldown in seconds (0 = disabled, max 21,600).
 	pub rate_limit_per_user: u32,
+	/// Documented voice/stage channel user limit (0 = unlimited, max 10,000).
+	pub user_limit: u32,
 	/// Documented age-restricted (NSFW) channel flag.
 	pub nsfw: bool,
 	/// Documented timestamp of the most recently pinned message in nanoseconds since Unix epoch.
@@ -143,6 +147,7 @@ pub struct ChannelPatch {
 	pub name: Patch<String>,
 	pub topic: Patch<String>,
 	pub rate_limit_per_user: Patch<u32>,
+	pub user_limit: Patch<u32>,
 	pub nsfw: Patch<bool>,
 	pub last_pin_timestamp: Patch<i128>,
 	pub parent_id: Patch<Id>,

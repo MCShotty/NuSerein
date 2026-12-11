@@ -260,6 +260,7 @@ pub enum StageVoiceChange {
 	Audience,
 	BecomeSpeaker,
 	Invite(Id),
+	DismissRequest(Id),
 	MoveToAudience(Id),
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -310,6 +311,7 @@ pub enum Action {
 		channel: Id,
 		topic: String,
 		event: Option<Id>,
+		send_start_notification: bool,
 	},
 	EditStage {
 		channel: Id,
@@ -377,6 +379,7 @@ impl Action {
 				channel,
 				topic,
 				event,
+				..
 			} => channel.0 != 0 && text(topic, 1, 120) && event.is_none_or(|e| e.0 != 0),
 			Self::EditStage { channel, topic } => channel.0 != 0 && text(topic, 1, 120),
 			Self::StageVoice {
@@ -387,9 +390,9 @@ impl Action {
 				channel.0 != 0
 					&& *call_request != 0
 					&& match change {
-						StageVoiceChange::Invite(id) | StageVoiceChange::MoveToAudience(id) => {
-							id.0 != 0
-						}
+						StageVoiceChange::Invite(id)
+						| StageVoiceChange::DismissRequest(id)
+						| StageVoiceChange::MoveToAudience(id) => id.0 != 0,
 						_ => true,
 					}
 			}

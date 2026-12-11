@@ -283,6 +283,51 @@ impl MessagingUi {
 					&mut self.notification_options.user_leave,
 					Sound::UserLeave,
 				),
+				(
+					"notification-sound-ptt-activate",
+					&mut self.notification_options.ptt_activate,
+					Sound::PttActivate,
+				),
+				(
+					"notification-sound-ptt-deactivate",
+					&mut self.notification_options.ptt_deactivate,
+					Sound::PttDeactivate,
+				),
+				(
+					"notification-sound-disconnect",
+					&mut self.notification_options.disconnect,
+					Sound::Disconnect,
+				),
+				(
+					"notification-sound-stream-started",
+					&mut self.notification_options.stream_started,
+					Sound::StreamStarted,
+				),
+				(
+					"notification-sound-stream-ended",
+					&mut self.notification_options.stream_ended,
+					Sound::StreamEnded,
+				),
+				(
+					"notification-sound-viewer-join",
+					&mut self.notification_options.viewer_join,
+					Sound::ViewerJoin,
+				),
+				(
+					"notification-sound-viewer-leave",
+					&mut self.notification_options.viewer_leave,
+					Sound::ViewerLeave,
+				),
+				(
+					"notification-sound-moved",
+					&mut self.notification_options.moved,
+					Sound::Moved,
+				),
+				(
+					"notification-sound-stage-invite",
+					&mut self.notification_options.stage_invite,
+					Sound::StageInvite,
+				),
 			];
 			for (index, (label, value, sound)) in sounds.into_iter().enumerate() {
 				if index > 0 {

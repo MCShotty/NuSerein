@@ -22,6 +22,7 @@ pub const MANAGE_CHANNELS: u128 = 1 << 4;
 pub const MANAGE_GUILD: u128 = 1 << 5;
 pub const ADD_REACTIONS: u128 = 1 << 6;
 pub const VIEW_AUDIT_LOG: u128 = 1 << 7;
+pub const PRIORITY_SPEAKER: u128 = 1 << 8;
 pub const STREAM: u128 = 1 << 9;
 pub const VIEW_CHANNEL: u128 = 1 << 10;
 pub const SEND_MESSAGES: u128 = 1 << 11;
@@ -290,6 +291,17 @@ pub fn effective(
 		now,
 		None,
 	)
+}
+
+/// Evaluates effective permissions for a specific known guild member (e.g. Stage Moderator badge).
+pub fn effective_for_member(
+	guild: &Guild,
+	user: Id,
+	member: &Member,
+	overwrites: Option<&[Overwrite]>,
+	now: i64,
+) -> Option<u128> {
+	evaluate(guild, Some(user), Some(member), overwrites, now, None)
 }
 
 /// The same evaluator as `effective`, with a bounded explanation for an explicit request.

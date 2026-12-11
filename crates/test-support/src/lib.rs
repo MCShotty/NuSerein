@@ -258,6 +258,7 @@ pub fn message(id: u64, channel: Id) -> Message {
 	}
 	Message {
 		forward_origin: None,
+		call: None,
 		reply_preview: None,
 		poll: None,
 		reactions: Some(if id == 500 {
@@ -528,6 +529,7 @@ pub fn demo_state() -> State {
 				Channel {
 					topic: None,
 					rate_limit_per_user: 0,
+					user_limit: 0,
 					nsfw: false,
 					last_pin_timestamp: None,
 					last_message: None,
@@ -546,6 +548,7 @@ pub fn demo_state() -> State {
 				Channel {
 					topic: None,
 					rate_limit_per_user: 0,
+					user_limit: 0,
 					nsfw: false,
 					last_pin_timestamp: None,
 					last_message: None,
@@ -564,6 +567,7 @@ pub fn demo_state() -> State {
 				Channel {
 					topic: None,
 					rate_limit_per_user: 0,
+					user_limit: 0,
 					nsfw: false,
 					last_pin_timestamp: None,
 					last_message: None,
@@ -582,6 +586,7 @@ pub fn demo_state() -> State {
 				Channel {
 					topic: None,
 					rate_limit_per_user: 0,
+					user_limit: 0,
 					nsfw: false,
 					last_pin_timestamp: None,
 					last_message: None,
@@ -600,6 +605,7 @@ pub fn demo_state() -> State {
 				Channel {
 					topic: None,
 					rate_limit_per_user: 0,
+					user_limit: 0,
 					nsfw: false,
 					last_pin_timestamp: None,
 					id: Id(40),
@@ -629,6 +635,7 @@ pub fn demo_state() -> State {
 				Channel {
 					topic: None,
 					rate_limit_per_user: 0,
+					user_limit: 0,
 					nsfw: false,
 					last_pin_timestamp: None,
 					id: Id(43),
@@ -658,6 +665,7 @@ pub fn demo_state() -> State {
 				Channel {
 					topic: None,
 					rate_limit_per_user: 0,
+					user_limit: 0,
 					nsfw: false,
 					last_pin_timestamp: None,
 					id: Id(29),
@@ -690,6 +698,7 @@ pub fn demo_state() -> State {
 				Channel {
 					topic: None,
 					rate_limit_per_user: 0,
+					user_limit: 0,
 					nsfw: false,
 					last_pin_timestamp: None,
 					last_message: None,
@@ -708,6 +717,7 @@ pub fn demo_state() -> State {
 				Channel {
 					topic: None,
 					rate_limit_per_user: 0,
+					user_limit: 0,
 					nsfw: false,
 					last_pin_timestamp: None,
 					last_message: None,
@@ -726,6 +736,7 @@ pub fn demo_state() -> State {
 				Channel {
 					topic: None,
 					rate_limit_per_user: 0,
+					user_limit: 0,
 					nsfw: false,
 					last_pin_timestamp: None,
 					id: Id(26),
@@ -744,6 +755,7 @@ pub fn demo_state() -> State {
 				Channel {
 					topic: None,
 					rate_limit_per_user: 0,
+					user_limit: 0,
 					nsfw: false,
 					last_pin_timestamp: None,
 					id: Id(27),
@@ -765,6 +777,7 @@ pub fn demo_state() -> State {
 				Channel {
 					topic: None,
 					rate_limit_per_user: 0,
+					user_limit: 0,
 					nsfw: false,
 					last_pin_timestamp: None,
 					id: Id(41),
@@ -786,6 +799,7 @@ pub fn demo_state() -> State {
 				Channel {
 					topic: None,
 					rate_limit_per_user: 0,
+					user_limit: 0,
 					nsfw: false,
 					last_pin_timestamp: None,
 					id: Id(42),
@@ -807,6 +821,7 @@ pub fn demo_state() -> State {
 				Channel {
 					topic: None,
 					rate_limit_per_user: 0,
+					user_limit: 0,
 					nsfw: false,
 					last_pin_timestamp: None,
 					id: Id(28),
@@ -1007,6 +1022,7 @@ pub fn voice_demo_state() -> State {
 	state.channels.push(Channel {
 		topic: None,
 		rate_limit_per_user: 0,
+		user_limit: 0,
 		nsfw: false,
 		last_pin_timestamp: None,
 		id: Id(26),
@@ -1068,6 +1084,9 @@ pub fn voice_demo_state() -> State {
 	state.voice.active = Some(Call {
 		camera: false,
 		watching: None,
+		stream_viewers: Vec::new(),
+		watched_stream_viewers: Vec::new(),
+		watched_stream_paused: false,
 		channel: Id(25),
 		guild: Some(Id(10)),
 		initial_request: 0,
@@ -1166,6 +1185,9 @@ pub fn call_demo_state() -> State {
 	state.voice.active = Some(Call {
 		camera: false,
 		watching: None,
+		stream_viewers: Vec::new(),
+		watched_stream_viewers: Vec::new(),
+		watched_stream_paused: false,
 		channel: Id(22),
 		guild: None,
 		initial_request: 0,
@@ -1198,6 +1220,7 @@ pub fn existing_call_demo_state() -> State {
 		channel: Id(22),
 		ringing: Some(vec![]),
 		participants: None,
+		region: None,
 		unavailable: false,
 	});
 	state.demo = true;
@@ -1425,6 +1448,7 @@ pub fn seed_access_marks(state: &mut State) {
 	let channel = |id, kind, parent, position, name: &str| Channel {
 		topic: None,
 		rate_limit_per_user: 0,
+		user_limit: 0,
 		nsfw: false,
 		last_pin_timestamp: None,
 		last_message: None,
@@ -2297,6 +2321,7 @@ mod tests {
 			ringing,
 			participants: None,
 			unavailable,
+			region: None,
 		};
 		assert!(state.voice.has_dm_call(Id(22)));
 		assert!(state.voice.active.is_none());

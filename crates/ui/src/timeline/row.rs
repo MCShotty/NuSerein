@@ -470,7 +470,20 @@ impl TimelineView {
 							egui::vec2(40.0, MESSAGE_LINE),
 							egui::Sense::hover(),
 						);
-						let (icon, tint) = system_icon(message.kind, &colors);
+						let (icon, tint) = if message.kind == 3
+							&& let Some(call) = &message.call
+						{
+							let me = state.user.as_ref().map(|u| u.id);
+							if call.ended_at.is_none() {
+								(crate::icons::Icon::Phone, colors.positive)
+							} else if call.is_missed(message.author.id, me) {
+								(crate::icons::Icon::Phone, colors.danger)
+							} else {
+								(crate::icons::Icon::Phone, colors.muted)
+							}
+						} else {
+							system_icon(message.kind, &colors)
+						};
 						crate::icons::paint(
 							ui.painter(),
 							icon,
@@ -633,6 +646,111 @@ impl TimelineView {
 								thread,
 								(&mut self.channel_reference, &mut self.threads_request),
 							);
+							if message.kind == 3 {
+								let me = state.user.as_ref().map(|u| u.id);
+								let in_this_call = state
+									.voice
+									.active
+									.as_ref()
+									.is_some_and(|c| c.channel == message.channel);
+								ui.add_space(3.0);
+								ui.horizontal_wrapped(|ui| {
+									ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+									if let Some(call) = &message.call {
+										if call.ended_at.is_none() {
+											egui::Frame::new()
+												.fill(colors.positive.gamma_multiply(0.18))
+												.corner_radius(4)
+												.inner_margin(egui::Margin::symmetric(6, 2))
+												.show(ui, |ui| {
+													ui.label(
+														RichText::new(crate::i18n::translate(
+															"call-history-active",
+														))
+														.size(12.0)
+														.color(colors.positive),
+													);
+												});
+											let label = crate::i18n::translate(if in_this_call {
+												"call-history-in-call"
+											} else {
+												"call-history-join"
+											});
+											let btn = ui
+												.add_enabled_ui(!in_this_call, |ui| {
+													crate::design::button(
+														ui,
+														&label,
+														crate::design::ButtonKind::Primary,
+													)
+												})
+												.inner;
+											surface.keep(&btn);
+											if btn.clicked() {
+												self.call_history_join = Some(message.channel);
+											}
+										} else if call.is_missed(message.author.id, me) {
+											egui::Frame::new()
+												.fill(colors.danger.gamma_multiply(0.18))
+												.corner_radius(4)
+												.inner_margin(egui::Margin::symmetric(6, 2))
+												.show(ui, |ui| {
+													ui.label(
+														RichText::new(crate::i18n::translate(
+															"call-history-missed",
+														))
+														.size(12.0)
+														.color(colors.danger),
+													);
+												});
+											let btn = crate::design::button(
+												ui,
+												&crate::i18n::translate("call-history-call-back"),
+												crate::design::ButtonKind::Outline,
+											);
+											surface.keep(&btn);
+											if btn.clicked() {
+												self.call_history_join = Some(message.channel);
+											}
+										} else {
+											if let Some(secs) = call.duration_seconds(message.id) {
+												let dur = super::format_call_duration(secs);
+												ui.label(
+													RichText::new(crate::i18n::translate_args(
+														"call-history-duration",
+														&[("duration", &dur)],
+													))
+													.size(12.0)
+													.color(colors.muted),
+												);
+											}
+											let btn = crate::design::button(
+												ui,
+												&crate::i18n::translate("call-history-call-back"),
+												crate::design::ButtonKind::Outline,
+											);
+											surface.keep(&btn);
+											if btn.clicked() {
+												self.call_history_join = Some(message.channel);
+											}
+										}
+									} else {
+										let btn = crate::design::button(
+											ui,
+											&crate::i18n::translate(if in_this_call {
+												"call-history-in-call"
+											} else {
+												"call-history-call-back"
+											}),
+											crate::design::ButtonKind::Outline,
+										);
+										surface.keep(&btn);
+										if !in_this_call && btn.clicked() {
+											self.call_history_join = Some(message.channel);
+										}
+									}
+								});
+							}
 							if self
 								.restricted
 								.allows(state, crate::restricted::Key::message(message))

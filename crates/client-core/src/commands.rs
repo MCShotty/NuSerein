@@ -44,6 +44,11 @@ pub enum Command {
 		status: String,
 		request: u64,
 	},
+	/// Unofficial DM/Group DM call region override (`PATCH /channels/{id}/call`).
+	SetCallRegion {
+		channel: Id,
+		region: Option<String>,
+	},
 	Polls(polls::Request),
 	Soundboard(soundboard::Request),
 	StickerPacks,

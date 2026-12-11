@@ -18,7 +18,7 @@ pub enum Alert {
 }
 #[derive(Default)]
 pub struct Runtime {
-	sounds: crate::notification_sounds::Sounds,
+	pub sounds: crate::notification_sounds::Sounds,
 	options: Device,
 	was_audible: bool,
 	ring: Option<((Id, Sound), Instant)>,

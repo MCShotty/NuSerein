@@ -2212,6 +2212,7 @@ impl SearchUi {
 			.or_insert_with(|| model::Message {
 				reply_preview: hit.reply_preview.clone(),
 				forward_origin: None,
+				call: None,
 				poll: None,
 				sticker_items: hit.sticker_items.clone(),
 				flags: 0,
@@ -3455,6 +3456,7 @@ mod tests {
 				channels: vec![model::Channel {
 					topic: None,
 					rate_limit_per_user: 0,
+					user_limit: 0,
 					id: Id(1),
 					guild: None,
 					parent_id: None,
@@ -3872,6 +3874,7 @@ mod tests {
 			state.channels.push(model::Channel {
 				topic: None,
 				rate_limit_per_user: 0,
+				user_limit: 0,
 				id: Id(1),
 				guild: None,
 				parent_id: None,
@@ -3947,6 +3950,7 @@ mod tests {
 		let channel = model::Channel {
 			topic: None,
 			rate_limit_per_user: 0,
+			user_limit: 0,
 			id: Id(1),
 			guild: Some(Id(10)),
 			parent_id: None,

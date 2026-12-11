@@ -3036,6 +3036,7 @@ mod tests {
 		};
 		let message = Message {
 			forward_origin: None,
+			call: None,
 			reply_preview: None,
 			poll: None,
 			sticker_items: vec![],

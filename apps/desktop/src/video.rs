@@ -22,6 +22,8 @@ struct Session {
 	cancelled: Arc<AtomicBool>,
 	paused: Arc<AtomicBool>,
 	volume: Arc<AtomicU32>,
+	speed: Arc<AtomicU32>,
+	looping: Arc<AtomicBool>,
 	seek: Arc<AtomicU64>,
 	wake: (Mutex<()>, Condvar),
 	update: Mutex<Update>,
@@ -35,6 +37,8 @@ impl Session {
 			cancelled: Arc::new(AtomicBool::new(false)),
 			paused: Arc::new(AtomicBool::new(false)),
 			volume: Arc::new(AtomicU32::new(volume.to_bits())),
+			speed: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
+			looping: Arc::new(AtomicBool::new(false)),
 			seek: Arc::new(AtomicU64::new(u64::MAX)),
 			wake: (Mutex::new(()), Condvar::new()),
 			startup: source::Startup::new(
@@ -189,9 +193,9 @@ struct ProviderSession {
 	target: model::YouTubeVideo,
 	view: platform::embed_player::ProviderPlayer,
 }
-#[derive(Default)]
 pub struct Video {
 	adapter: Option<model::VideoAdapter>,
+	pub hardware_decode: bool,
 	pub output: Option<String>,
 	session: Option<Arc<Session>>,
 	provider: Option<ProviderSession>,
@@ -206,13 +210,11 @@ pub struct Video {
 	/// GPU texture of the playing attachment.
 	texture: crate::gpu_video::VideoTexture,
 }
-
-/// In-flight poster ceiling; excess requests retry while still visible.
-const POSTER_JOBS_MAX: usize = 32;
-impl Video {
-	pub fn for_adapter(adapter: model::VideoAdapter) -> Self {
+impl Default for Video {
+	fn default() -> Self {
 		Self {
-			adapter: Some(adapter),
+			adapter: None,
+			hardware_decode: true,
 			output: None,
 			session: None,
 			provider: None,
@@ -223,6 +225,17 @@ impl Video {
 			poster_cancelled: Default::default(),
 			texture: Default::default(),
 		}
+	}
+}
+
+/// In-flight poster ceiling; excess requests retry while still visible.
+const POSTER_JOBS_MAX: usize = 32;
+impl Video {
+	#[allow(clippy::field_reassign_with_default)] // Video implements Drop.
+	pub fn for_adapter(adapter: model::VideoAdapter) -> Self {
+		let mut video = Self::default();
+		video.adapter = Some(adapter);
+		video
 	}
 	pub fn stop(&mut self) {
 		self.provider = None;
@@ -418,8 +431,16 @@ impl Video {
 			VideoCommand::Stop => self.stop(),
 			VideoCommand::Play(attachment, post) => {
 				self.stop();
-				if let Err(error) = self.start(*attachment, post, player.volume, runtime, ctx, demo)
-				{
+				if let Err(error) = self.start(
+					*attachment,
+					post,
+					player.volume,
+					player.speed,
+					player.looping,
+					runtime,
+					ctx,
+					demo,
+				) {
 					player.state = VideoState::Failed(error);
 				}
 			}
@@ -437,6 +458,21 @@ impl Video {
 						.store(volume.clamp(0., 1.).to_bits(), Ordering::Release);
 				}
 			}
+			VideoCommand::Speed(speed) => {
+				if speed.is_finite()
+					&& let Some(s) = &self.session
+				{
+					s.speed
+						.store(speed.clamp(0.5, 2.0).to_bits(), Ordering::Release);
+					s.notify();
+				}
+			}
+			VideoCommand::Loop(looping) => {
+				if let Some(s) = &self.session {
+					s.looping.store(looping, Ordering::Release);
+					s.notify();
+				}
+			}
 			VideoCommand::Seek(seconds) => {
 				if seconds.is_finite()
 					&& let Some(s) = &self.session
@@ -448,11 +484,14 @@ impl Video {
 			}
 		}
 	}
+	#[allow(clippy::too_many_arguments)]
 	fn start(
 		&mut self,
 		attachment: model::Attachment,
 		post: Option<url::Url>,
 		volume: f32,
+		speed: f32,
+		looping: bool,
 		runtime: &tokio::runtime::Handle,
 		ctx: &eframe::egui::Context,
 		demo: bool,
@@ -506,13 +545,19 @@ impl Video {
 			return Err("Video worker stopped; restart NuSerein");
 		}
 		let session = Arc::new(Session::new(volume));
+		if speed.is_finite() {
+			session
+				.speed
+				.store(speed.clamp(0.5, 2.0).to_bits(), Ordering::Release);
+		}
+		session.looping.store(looping, Ordering::Release);
 		requests.send_replace(Some(Request {
 			output: self.output.clone(),
 			session: session.clone(),
 			url,
 			fallbacks,
 			size: attachment.size as usize,
-			adapter: self.adapter,
+			adapter: self.hardware_decode.then_some(self.adapter).flatten(),
 		}));
 		self.session = Some(session);
 		Ok(())
@@ -1008,10 +1053,16 @@ fn play_decoded_with_audio(
 			None
 		};
 
+		let active_speed =
+			f64::from(f32::from_bits(session.speed.load(Ordering::Acquire)).clamp(0.5, 2.0));
+		let mut stretcher = (output.is_some() && (active_speed - 1.0).abs() > 0.01)
+			.then(|| crate::audio::stretch::Stretch::new(active_speed, active_sample_rate, 0));
+		let mut stretch_out: Vec<crate::audio::stretch::Frame> = Vec::new();
 		let mut frames = VecDeque::new();
 		let mut seek_preview = None;
 		let mut pending_audio: Option<(Vec<[f32; 2]>, usize)> = None;
 		let mut queued_audio = 0u64;
+		let mut source_audio_frames = 0u64;
 		let mut video_ended = false;
 		let mut audio_ended = output.is_none();
 		let mut preview_needed = true;
@@ -1048,15 +1099,31 @@ fn play_decoded_with_audio(
 			if failed.load(Ordering::Acquire) {
 				return Err("video-error-audio-stopped");
 			}
+			let requested_speed =
+				f64::from(f32::from_bits(session.speed.load(Ordering::Acquire)).clamp(0.5, 2.0));
+			if (requested_speed - active_speed).abs() > 0.01 {
+				let resume_at = if output.is_some() && !audio_ended {
+					target
+						+ position.load(Ordering::Acquire) as f64 * active_speed
+							/ f64::from(active_sample_rate.max(1))
+				} else {
+					wall
+				};
+				drop(output);
+				target = resume_at.min((info.duration - 0.001).max(0.));
+				seeking = true;
+				continue 'seek;
+			}
 			let now = Instant::now();
 			let elapsed = now.duration_since(last_tick).as_secs_f64();
 			last_tick = now;
 			let paused = session.paused.load(Ordering::Acquire);
 			if !paused && !preview_needed {
-				wall += elapsed;
+				wall += elapsed * active_speed;
 			}
 			let audio_position = target
-				+ position.load(Ordering::Acquire) as f64 / f64::from(active_sample_rate.max(1));
+				+ position.load(Ordering::Acquire) as f64 * active_speed
+					/ f64::from(active_sample_rate.max(1));
 			let audio_drained = audio_ended
 				&& pending_audio.is_none()
 				&& position.load(Ordering::Acquire) >= queued_audio;
@@ -1087,6 +1154,12 @@ fn play_decoded_with_audio(
 			let finished = video_ended && audio_drained && frames.is_empty();
 			if finished && preview_needed {
 				return Err("video-error-no-pictures");
+			}
+			if finished && session.looping.load(Ordering::Acquire) && info.duration > 0.05 {
+				drop(output);
+				target = 0.0;
+				seeking = true;
+				continue 'seek;
 			}
 			let mut changed = false;
 			if let Ok(mut update) = session.update.lock() {
@@ -1183,8 +1256,9 @@ fn play_decoded_with_audio(
 					})) => {
 						let packet_start =
 							((pts - target) * f64::from(active_sample_rate)).round() as i64;
-						let skip = (queued_audio as i64 - packet_start).max(0) as usize;
-						if packet_start > queued_audio as i64 + active_sample_rate as i64 * 2 {
+						let skip = (source_audio_frames as i64 - packet_start).max(0) as usize;
+						if packet_start > source_audio_frames as i64 + active_sample_rate as i64 * 2
+						{
 							if companion_audio.is_some() {
 								companion_audio = None;
 								audio_ended = true;
@@ -1193,17 +1267,44 @@ fn play_decoded_with_audio(
 								return Err("Unsupported video audio timing");
 							}
 						} else {
-							let gap = (packet_start - queued_audio as i64).max(0) as usize;
-							if gap > 0 {
+							let gap = (packet_start - source_audio_frames as i64).max(0) as usize;
+							let aligned = if gap > 0 {
 								let mut padded = vec![[0.; 2]; gap];
 								padded.extend_from_slice(&samples);
-								pending_audio = Some((padded, 0));
+								Some((padded, 0))
 							} else if skip < samples.len() {
-								pending_audio = Some((samples, skip));
+								Some((samples, skip))
+							} else {
+								None
+							};
+							if let Some((chunk, offset)) = aligned {
+								source_audio_frames += (chunk.len() - offset) as u64;
+								if let Some(stretch) = &mut stretcher {
+									stretch_out.clear();
+									for &frame in &chunk[offset..] {
+										stretch.push(frame, &mut stretch_out);
+									}
+									if !stretch_out.is_empty() {
+										let stretched: Vec<[f32; 2]> =
+											stretch_out.iter().map(|(f, _)| *f).collect();
+										pending_audio = Some((stretched, 0));
+									}
+								} else {
+									pending_audio = Some((chunk, offset));
+								}
 							}
 						}
 					}
 					Ready(None) => {
+						if let Some(mut stretch) = stretcher.take() {
+							stretch_out.clear();
+							stretch.finish(&mut stretch_out);
+							if !stretch_out.is_empty() {
+								let tail: Vec<[f32; 2]> =
+									stretch_out.iter().map(|(f, _)| *f).collect();
+								pending_audio = Some((tail, 0));
+							}
+						}
 						audio_ended = true;
 						eof.store(true, Ordering::Release);
 					}

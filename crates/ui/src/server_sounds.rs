@@ -124,9 +124,13 @@ pub(super) struct SoundsUi {
 	dialog_submitted: bool,
 	error: Option<&'static str>,
 	closed: bool,
+	catalog_preview: Option<model::soundboard::Sound>,
 }
 
 impl SoundsUi {
+	pub fn take_catalog_preview(&mut self) -> Option<model::soundboard::Sound> {
+		self.catalog_preview.take()
+	}
 	pub fn has_changes(&self) -> bool {
 		self.choosing || self.upload.is_some() || self.dialog.is_some() || self.dialog_submitted
 	}
@@ -567,6 +571,15 @@ impl SoundsUi {
 									}
 								},
 							);
+							let preview_btn = icons::button(
+								ui,
+								icons::Icon::Speaker,
+								22.0,
+								&crate::i18n::translate("soundboard-preview-local"),
+							);
+							if preview_btn.clicked() {
+								self.catalog_preview = Some(row.sound.clone());
+							}
 							if state.can_edit_guild_sound(guild, row.sound.id) {
 								let button = icons::button(
 									ui,

@@ -33,6 +33,7 @@ fn action_label(action: KeybindAction) -> String {
 		KeybindAction::NextUnreadConversation => "qol-next-unread",
 		KeybindAction::PreviousUnreadConversation => "qol-previous-unread",
 		KeybindAction::JumpToUnread => "qol-jump-unread",
+		KeybindAction::PushToTalkPriority => "keybinds-action-ptt-priority",
 		_ => action.label(),
 	})
 }
@@ -54,6 +55,7 @@ const VOICE: &[KeybindAction] = &[
 	KeybindAction::ToggleMute,
 	KeybindAction::ToggleDeafen,
 	KeybindAction::PushToTalk,
+	KeybindAction::PushToTalkPriority,
 	KeybindAction::PushToMute,
 	KeybindAction::ToggleCamera,
 	KeybindAction::ToggleScreenShare,

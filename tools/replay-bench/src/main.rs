@@ -201,6 +201,7 @@ fn navigation() {
 		.map(|id| model::Channel {
 			topic: None,
 			rate_limit_per_user: 0,
+			user_limit: 0,
 			nsfw: false,
 			last_pin_timestamp: None,
 			id,
@@ -305,6 +306,7 @@ fn hover_navigation() {
 		.map(|id| model::Channel {
 			topic: None,
 			rate_limit_per_user: 0,
+			user_limit: 0,
 			nsfw: false,
 			last_pin_timestamp: None,
 			id: Id(id),

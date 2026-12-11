@@ -313,14 +313,19 @@ impl DiscordApi {
 				})
 			}
 			Action::CreateStage { channel, topic, .. } | Action::EditStage { channel, topic } => {
-				let event = if let Action::CreateStage { event, .. } = action {
-					*event
+				let (event, notify) = if let Action::CreateStage {
+					event,
+					send_start_notification,
+					..
+				} = action
+				{
+					(*event, *send_start_notification)
 				} else {
-					None
+					(None, false)
 				};
 				let create = matches!(action, Action::CreateStage { .. });
 				let body = if create {
-					json!({"channel_id":channel.to_string(),"topic":topic,"privacy_level":2,"send_start_notification":false,"guild_scheduled_event_id":event.map(|id|id.to_string())})
+					json!({"channel_id":channel.to_string(),"topic":topic,"privacy_level":2,"send_start_notification":notify,"guild_scheduled_event_id":event.map(|id|id.to_string())})
 				} else {
 					json!({"topic":topic})
 				};
@@ -400,6 +405,11 @@ impl DiscordApi {
 					StageVoiceChange::Invite(user) => {
 						target = user.to_string();
 						body["suppress"] = json!(false);
+					}
+					StageVoiceChange::DismissRequest(user) => {
+						target = user.to_string();
+						body["suppress"] = json!(true);
+						body["request_to_speak_timestamp"] = serde_json::Value::Null;
 					}
 					StageVoiceChange::MoveToAudience(user) => {
 						target = user.to_string();

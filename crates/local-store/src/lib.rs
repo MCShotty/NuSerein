@@ -14,7 +14,10 @@ mod server_displays;
 pub use server_displays::ServerDisplay;
 mod preferences;
 mod schema;
-pub use preferences::{AppPreferences, Appearance, WindowGeometry};
+pub use preferences::{
+	AppPreferences, Appearance, MAX_PTT_RELEASE_DELAY_MS, MAX_STREAM_MUTED, MAX_STREAM_VOLUMES,
+	WindowGeometry,
+};
 mod account_presence;
 mod channel_preferences;
 use model::{Id, Message, ReadingPreferences, User};
@@ -2438,6 +2441,7 @@ mod tests {
 			let mut message = Message {
 				reply_preview: None,
 				forward_origin: None,
+				call: None,
 				poll: None,
 				flags: 0,
 				sticker_items: vec![],
@@ -2555,6 +2559,56 @@ mod tests {
 		assert_eq!(store.appearance().unwrap(), Appearance::System);
 		drop(store);
 		std::fs::remove_dir_all(root).unwrap();
+	}
+
+	#[test]
+	fn wave_c_app_preferences_round_trip_and_bounds() {
+		let store = LocalStore::initialize(Connection::open_in_memory().unwrap()).unwrap();
+		let mut processing = model::voice_settings::VoiceProcessing::default();
+		processing.edit().auto_sensitivity = true;
+		let mut prefs = AppPreferences {
+			ptt_release_delay_ms: 350,
+			attenuation_percent: 65,
+			attenuation_when_i_speak: true,
+			attenuation_when_others_speak: true,
+			attenuation_priority_speaker: true,
+			mirror_camera: false,
+			soundboard_volume: 72,
+			stream_volumes: vec![(42, 150), (99, 60)],
+			stream_muted: vec![77],
+			voice_processing: Some(processing),
+			..AppPreferences::default()
+		};
+		prefs.video_settings.hardware_decode = false;
+		prefs.video_settings.openh264 = true;
+		assert!(prefs.is_valid());
+		store.save_app_preferences(&prefs).unwrap();
+		assert_eq!(store.app_preferences().unwrap(), prefs);
+
+		// Reject out-of-range PTT delay, attenuation, soundboard volume, and >128 stream maps.
+		let mut bad_ptt = prefs.clone();
+		bad_ptt.ptt_release_delay_ms = 2001;
+		assert!(!bad_ptt.is_valid());
+		assert_eq!(
+			store.save_app_preferences(&bad_ptt),
+			Err(StoreError::Incompatible)
+		);
+
+		let mut bad_atten = prefs.clone();
+		bad_atten.attenuation_percent = 101;
+		assert!(!bad_atten.is_valid());
+
+		let mut bad_sb = prefs.clone();
+		bad_sb.soundboard_volume = 101;
+		assert!(!bad_sb.is_valid());
+
+		let mut bad_streams = prefs.clone();
+		bad_streams.stream_volumes = (1..=129).map(|i| (i, 120)).collect();
+		assert!(!bad_streams.is_valid());
+
+		let mut bad_mutes = prefs.clone();
+		bad_mutes.stream_muted = (1..=129).collect();
+		assert!(!bad_mutes.is_valid());
 	}
 }
 

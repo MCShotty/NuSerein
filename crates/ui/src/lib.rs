@@ -192,6 +192,24 @@ impl Default for VoiceGain {
 	}
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VoiceAttenuation {
+	pub percent: u8,
+	pub when_i_speak: bool,
+	pub when_others_speak: bool,
+	pub priority_speaker: bool,
+}
+impl Default for VoiceAttenuation {
+	fn default() -> Self {
+		Self {
+			percent: 0,
+			when_i_speak: false,
+			when_others_speak: true,
+			priority_speaker: true,
+		}
+	}
+}
+
 #[derive(Clone)]
 pub struct PasteTarget {
 	pub generation: u64,
@@ -615,7 +633,41 @@ pub struct MessagingUi {
 	/// Server folders the owner left open; restored from device preferences at startup.
 	pub expanded_folders: Vec<u64>,
 	pub voice_ptt_active: bool,
+	pub voice_ptt_priority_active: bool,
 	pub voice_ptm_active: bool,
+	/// Persisted PTT release delay in milliseconds (0..=2000).
+	pub voice_ptt_release_delay_ms: u16,
+	/// Persisted attenuation (ducking) percentage (0..=100) and trigger toggles.
+	pub voice_attenuation: VoiceAttenuation,
+	/// Inverted so `Default` keeps self camera preview mirrored; use `voice_mirror_camera()`.
+	voice_camera_unmirrored: bool,
+	/// Persisted per-streamer volume overrides (max 128) and local mutes (max 128).
+	voice_stream_volumes: Vec<(u64, u16)>,
+	voice_stream_muted_users: Vec<u64>,
+	/// Local Go Live watch pause, zoom (`1.0..=4.0`), pan offset, and viewer list popover.
+	pub voice_stream_paused_local: bool,
+	voice_stream_zoom: f32,
+	voice_stream_pan: egui::Vec2,
+	voice_stream_zoom_scope: Option<(u64, Id, u64, Id)>,
+	/// Participants whose remote video decoding/rendering is locally disabled (max 64).
+	voice_disabled_video_users: Vec<u64>,
+	/// Hide audio-only tiles in call stage while at least one video/stream tile is active.
+	pub voice_hide_non_video: bool,
+	/// Multi-pin spotlight tiles (max 8), supporting both video and audio-only participants.
+	voice_pinned_tiles: Vec<voice::StageFocus>,
+	/// Current 0-based grid page when a call has more than 24 visible tiles.
+	voice_grid_page: usize,
+	/// In-app Picture-in-Picture mini-player dismissal scope & dragged position.
+	voice_pip_dismissed: Option<(u64, Id, u64)>,
+	voice_pip_pos: Option<egui::Pos2>,
+	/// Join/start DM or Group DM call with camera enabled once connected.
+	pub voice_start_with_camera: bool,
+	/// Soundboard search filter, local audition preview request, and quick reaction picker.
+	voice_soundboard_search: String,
+	voice_soundboard_preview_request: Option<model::soundboard::Sound>,
+	voice_reaction_picker_open: bool,
+	/// Sidebar voice channel quick-open chat request.
+	voice_channel_open_chat_request: Option<Id>,
 	pub voice_privacy_code: Option<String>,
 	pub voice_diagnostics: VoiceDiagnostics,
 	voice_connection_view: voice_connection::ConnectionView,
@@ -852,9 +904,163 @@ impl MessagingUi {
 		self.voice_hold_down(ctx, model::KeybindAction::PushToTalk)
 	}
 
+	/// Returns whether the configured push-to-talk priority chord is held in the focused window.
+	pub fn push_to_talk_priority_down(&self, ctx: &egui::Context) -> bool {
+		self.voice_hold_down(ctx, model::KeybindAction::PushToTalkPriority)
+	}
+
 	/// Returns whether the configured push-to-mute chord is held in the focused window.
 	pub fn push_to_mute_down(&self, ctx: &egui::Context) -> bool {
 		self.voice_hold_down(ctx, model::KeybindAction::PushToMute)
+	}
+
+	pub fn voice_mirror_camera(&self) -> bool {
+		!self.voice_camera_unmirrored
+	}
+
+	pub fn set_voice_mirror_camera(&mut self, mirror: bool) {
+		self.voice_camera_unmirrored = !mirror;
+	}
+
+	pub fn set_voice_soundboard_volume(&mut self, volume: u16) {
+		self.voice_soundboard_volume = Some(volume.min(100));
+	}
+
+	pub fn take_soundboard_preview_request(&mut self) -> Option<model::soundboard::Sound> {
+		self.voice_soundboard_preview_request.take()
+	}
+
+	pub fn voice_stream_volume_overrides(&self) -> Vec<(u64, u16)> {
+		self.voice_stream_volumes.clone()
+	}
+
+	pub fn set_voice_stream_volume_overrides(&mut self, values: &[(u64, u16)]) {
+		self.voice_stream_volumes.clear();
+		for &(user, volume) in values {
+			if user == 0 || volume == 100 || self.voice_stream_volumes.len() >= 128 {
+				continue;
+			}
+			let clamped = volume.min(200);
+			if let Some(slot) = self
+				.voice_stream_volumes
+				.iter_mut()
+				.find(|(id, _)| *id == user)
+			{
+				slot.1 = clamped;
+			} else {
+				self.voice_stream_volumes.push((user, clamped));
+			}
+		}
+	}
+
+	pub fn voice_stream_mutes(&self) -> &[u64] {
+		&self.voice_stream_muted_users
+	}
+
+	pub fn set_voice_stream_mutes(&mut self, values: &[u64]) {
+		self.voice_stream_muted_users.clear();
+		for &user in values {
+			if user != 0
+				&& self.voice_stream_muted_users.len() < 128
+				&& !self.voice_stream_muted_users.contains(&user)
+			{
+				self.voice_stream_muted_users.push(user);
+			}
+		}
+	}
+
+	pub fn voice_stream_volume_for(&self, streamer: Id) -> u16 {
+		if self.voice_stream_muted_for(streamer) {
+			return 0;
+		}
+		self.voice_stream_volumes
+			.iter()
+			.find(|(id, _)| *id == streamer.0)
+			.map_or(self.voice_stream_volume.unwrap_or(100), |(_, v)| *v)
+			.min(200)
+	}
+
+	pub fn voice_stream_level_for(&self, streamer: Id) -> u16 {
+		self.voice_stream_volumes
+			.iter()
+			.find(|(id, _)| *id == streamer.0)
+			.map_or(self.voice_stream_volume.unwrap_or(100), |(_, v)| *v)
+			.min(200)
+	}
+
+	pub fn set_voice_stream_volume_for(&mut self, streamer: Id, volume: u16) {
+		let clamped = volume.min(200);
+		self.voice_stream_volume = Some(clamped);
+		if streamer.0 == 0 {
+			return;
+		}
+		if clamped == 100 {
+			self.voice_stream_volumes
+				.retain(|(id, _)| *id != streamer.0);
+		} else if let Some(slot) = self
+			.voice_stream_volumes
+			.iter_mut()
+			.find(|(id, _)| *id == streamer.0)
+		{
+			slot.1 = clamped;
+		} else {
+			if self.voice_stream_volumes.len() >= 128 {
+				self.voice_stream_volumes.remove(0);
+			}
+			self.voice_stream_volumes.push((streamer.0, clamped));
+		}
+	}
+
+	pub fn voice_stream_muted_for(&self, streamer: Id) -> bool {
+		if streamer.0 != 0 && self.voice_stream_muted_users.contains(&streamer.0) {
+			return true;
+		}
+		self.voice_stream_muted
+	}
+
+	pub fn set_voice_stream_muted_for(&mut self, streamer: Id, muted: bool) {
+		self.voice_stream_muted = muted;
+		if streamer.0 == 0 {
+			return;
+		}
+		if muted {
+			if !self.voice_stream_muted_users.contains(&streamer.0) {
+				if self.voice_stream_muted_users.len() >= 128 {
+					self.voice_stream_muted_users.remove(0);
+				}
+				self.voice_stream_muted_users.push(streamer.0);
+			}
+		} else {
+			self.voice_stream_muted_users.retain(|id| *id != streamer.0);
+		}
+	}
+
+	pub fn voice_video_disabled(&self, user: Id) -> bool {
+		user.0 != 0 && self.voice_disabled_video_users.contains(&user.0)
+	}
+
+	pub fn set_voice_video_disabled(&mut self, user: Id, disabled: bool) {
+		if user.0 == 0 {
+			return;
+		}
+		if disabled {
+			if !self.voice_disabled_video_users.contains(&user.0) {
+				if self.voice_disabled_video_users.len() >= 64 {
+					self.voice_disabled_video_users.remove(0);
+				}
+				self.voice_disabled_video_users.push(user.0);
+			}
+		} else {
+			self.voice_disabled_video_users.retain(|id| *id != user.0);
+		}
+	}
+
+	pub fn voice_disabled_video_array(&self) -> [u64; 64] {
+		let mut out = [0u64; 64];
+		for (slot, &id) in out.iter_mut().zip(self.voice_disabled_video_users.iter()) {
+			*slot = id;
+		}
+		out
 	}
 
 	/// Text entry suppresses held keys, but a held mouse button is never typing.
@@ -2850,6 +3056,7 @@ mod composer_tests {
 				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
+				user_limit: 0,
 				id: Id(10),
 				guild: None,
 				parent_id: None,
@@ -2875,6 +3082,7 @@ mod composer_tests {
 			.insert(
 				model::Message {
 					forward_origin: None,
+					call: None,
 					reply_preview: None,
 					poll: None,
 					sticker_items: vec![],
@@ -5465,6 +5673,7 @@ mod composer_tests {
 				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
+				user_limit: 0,
 				id: Id(11),
 				guild: None,
 				kind: 1,
@@ -5542,6 +5751,7 @@ mod composer_tests {
 				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
+				user_limit: 0,
 				last_message: None,
 				id: Id(1),
 				guild: Some(Id(2)),
@@ -6352,6 +6562,7 @@ mod composer_tests {
 					last_pin_timestamp: None,
 					topic: None,
 					rate_limit_per_user: 0,
+					user_limit: 0,
 					last_message: None,
 					id: Id(1),
 					guild,
@@ -6581,6 +6792,7 @@ mod composer_tests {
 				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
+				user_limit: 0,
 				last_message: None,
 				id: Id(1),
 				guild: None,
@@ -7168,6 +7380,7 @@ pub fn debug_member_voice_status_check(mut state: State, mut private: State) {
 	private.apply_voice(client_core::voice::Event::Call {
 		channel,
 		ringing: Some(vec![]),
+		region: None,
 		unavailable: false,
 		participants: Some(vec![client_core::voice::Participant {
 			user: user.id,
@@ -7198,6 +7411,7 @@ pub fn debug_member_voice_status_check(mut state: State, mut private: State) {
 		channel,
 		ringing: None,
 		participants: Some(vec![]),
+		region: None,
 		unavailable: false,
 	});
 	private.demo = true;

@@ -7,10 +7,13 @@ pub use users::{AccountKind, GuildAvatar, SavedAccount, User, valid_avatar_hash}
 mod navigation;
 pub use navigation::{
 	Channel, ChannelPatch, ExpressionCatalog, Guild, GuildPatch, InvitePreview,
-	MAX_CHANNEL_TOPIC_CHARS, MAX_SLOWMODE_SECONDS,
+	MAX_CHANNEL_TOPIC_CHARS, MAX_SLOWMODE_SECONDS, MAX_USER_LIMIT,
 };
 mod messages;
-pub use messages::{ForwardOrigin, Interaction, Message, MessagePatch, valid_mention_roles};
+pub use messages::{
+	CallInfo, ForwardOrigin, Interaction, MAX_CALL_PARTICIPANTS, Message, MessagePatch,
+	valid_mention_roles,
+};
 mod presence;
 pub use presence::{
 	ActivityImage, ClientPlatforms, MemberPresence, OwnPresence, PresenceStatus, RichActivity,

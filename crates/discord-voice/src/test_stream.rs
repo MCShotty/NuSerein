@@ -230,6 +230,7 @@ async fn reject_h264_selection(codec: VideoCodec) {
 		None,
 		None,
 		None,
+		true,
 		|_| Ok(()),
 		url,
 		true,
@@ -364,6 +365,7 @@ async fn exchange(rekey_timeout: bool, picture_case: TestPicture) {
 			None,
 			None,
 			None,
+			true,
 			move |status| {
 				if matches!(status, Status::Ready { .. }) {
 					sender_sharing.store(true, Ordering::Release);
@@ -406,6 +408,7 @@ async fn exchange(rekey_timeout: bool, picture_case: TestPicture) {
 			Some(sink),
 			Some(playback_tx),
 			None,
+			true,
 			|_| Ok(()),
 			url,
 			true,

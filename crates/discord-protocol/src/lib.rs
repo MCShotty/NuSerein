@@ -732,6 +732,43 @@ pub struct WireMessage<const HISTORY: bool> {
 	pub flags: u64,
 	#[serde(rename = "type", default)]
 	pub kind: u8,
+	#[serde(default)]
+	pub call: Option<CallMessageDto>,
+}
+#[derive(Deserialize)]
+pub struct CallMessageDto {
+	#[serde(
+		default,
+		deserialize_with = "lossy::opt_truncating_vec::<_, _, { model::MAX_CALL_PARTICIPANTS }>"
+	)]
+	pub participants: Option<Vec<Id>>,
+	#[serde(default, deserialize_with = "lossy_call_timestamp")]
+	pub ended_timestamp: Option<i128>,
+}
+fn lossy_call_timestamp<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<i128>, D::Error> {
+	let raw = Option::<String>::deserialize(d)?;
+	Ok(raw.and_then(|value| {
+		time::OffsetDateTime::parse(&value, &time::format_description::well_known::Rfc3339)
+			.ok()
+			.map(time::OffsetDateTime::unix_timestamp_nanos)
+	}))
+}
+impl CallMessageDto {
+	fn into_model(self) -> Box<model::CallInfo> {
+		let mut participants = Vec::new();
+		if let Some(raw) = self.participants {
+			for id in raw {
+				if id.0 != 0 && !participants.contains(&id) {
+					participants.push(id);
+				}
+			}
+		}
+		participants.shrink_to_fit();
+		Box::new(model::CallInfo {
+			participants,
+			ended_at: self.ended_timestamp,
+		})
+	}
 }
 #[derive(Deserialize)]
 pub struct MessageMemberDto {
@@ -871,6 +908,7 @@ impl ReplyPreviewDto {
 			suppress_notifications: true,
 			edited: false,
 			edited_at: None,
+			call: None,
 			revision: 0,
 			nonce: None,
 			reply_to: None,
@@ -1127,6 +1165,7 @@ impl<const HISTORY: bool> WireMessage<HISTORY> {
 			reply_deleted,
 			forwarded,
 			forward_origin,
+			call: self.call.map(CallMessageDto::into_model),
 			interaction,
 			unsupported: !matches!(self.kind, 0 | 19 | 20 | 23) || unsupported_reference,
 			attachments: self.attachments.0,
@@ -1157,6 +1196,8 @@ pub struct PatchDto {
 	pub mentions: Patch<MentionList>,
 	#[serde(default)]
 	pub edited_timestamp: Patch<Timestamp>,
+	#[serde(default)]
+	pub call: Patch<CallMessageDto>,
 	#[serde(default)]
 	pub embeds: Patch<EmbedList<true>>,
 	#[serde(default)]
@@ -1241,6 +1282,11 @@ impl PatchDto {
 				Patch::Absent => Patch::Absent,
 				Patch::Null => Patch::Null,
 				Patch::Value(t) => Patch::Value(t.0),
+			},
+			call: match self.call {
+				Patch::Absent => Patch::Absent,
+				Patch::Null => Patch::Null,
+				Patch::Value(call) => Patch::Value(call.into_model()),
 			},
 		}
 	}
@@ -2533,6 +2579,8 @@ pub struct CallDto {
 	#[serde(default, deserialize_with = "lossy::opt_bounded_vec::<_, _, 256>")]
 	pub voice_states: Option<Vec<VoiceStateDto>>,
 	#[serde(default)]
+	pub region: Option<String>,
+	#[serde(default)]
 	pub unavailable: bool,
 }
 #[derive(Deserialize)]
@@ -2662,4 +2710,55 @@ pub struct PassiveVoiceUpdate {
 		deserialize_with = "lossy::strict_voice_members::<_, { model::account::MAX_ENTRIES + 1 }>"
 	)]
 	pub updated_members: Vec<VoiceMemberDto>,
+}
+
+#[cfg(test)]
+mod wave_c_tests {
+	use super::*;
+
+	#[test]
+	fn decodes_call_history_message_channel_user_limit_and_call_region() {
+		let active_json = r#"{
+			"id": "1300000000000000000",
+			"channel_id": "22",
+			"type": 3,
+			"author": {"id": "1", "username": "alice"},
+			"content": "",
+			"call": {"participants": ["1", "2"], "ended_timestamp": null}
+		}"#;
+		let active_msg: Message = serde_json::from_str::<MessageDto>(active_json)
+			.unwrap()
+			.into_model();
+		let call = active_msg.call.as_ref().expect("call info decoded");
+		assert_eq!(call.participants, vec![Id(1), Id(2)]);
+		assert!(call.ended_at.is_none());
+		assert!(!call.is_missed(active_msg.author.id, Some(Id(2))));
+		assert!(call.duration_seconds(active_msg.id).is_none());
+
+		let missed_json = r#"{
+			"id": "1300000000000000000",
+			"channel_id": "22",
+			"type": 3,
+			"author": {"id": "1", "username": "alice"},
+			"content": "",
+			"call": {"participants": ["1"], "ended_timestamp": "2024-10-27T05:00:00.000000+00:00"}
+		}"#;
+		let missed_msg: Message = serde_json::from_str::<MessageDto>(missed_json)
+			.unwrap()
+			.into_model();
+		let missed = missed_msg.call.as_ref().expect("missed call decoded");
+		assert!(missed.ended_at.is_some());
+		assert!(missed.is_missed(missed_msg.author.id, Some(Id(2))));
+
+		let ch_json = r#"{"id": "25", "type": 2, "name": "Lounge", "user_limit": 10}"#;
+		let ch: Channel = serde_json::from_str::<ChannelDto>(ch_json)
+			.unwrap()
+			.into_model();
+		assert_eq!(ch.user_limit, 10);
+
+		let call_dto: CallDto =
+			serde_json::from_str(r#"{"channel_id":"22","region":"rotterdam","ringing":["1"]}"#)
+				.unwrap();
+		assert_eq!(call_dto.region.as_deref(), Some("rotterdam"));
+	}
 }

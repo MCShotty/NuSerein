@@ -3379,6 +3379,7 @@ mod tests {
 				last_pin_timestamp: None,
 				topic: None,
 				rate_limit_per_user: 0,
+				user_limit: 0,
 				last_message: None,
 				id: Id(1),
 				guild,
@@ -3578,6 +3579,7 @@ mod tests {
 			last_pin_timestamp: None,
 			topic: None,
 			rate_limit_per_user: 0,
+			user_limit: 0,
 			id: Id(id),
 			guild,
 			kind,
@@ -4355,6 +4357,7 @@ pub fn debug_role_mentions_check(state: &mut State) {
 		let message = model::Message {
 			reply_preview: None,
 			forward_origin: None,
+			call: None,
 			poll: None,
 			sticker_items: vec![],
 			id: Id(2),

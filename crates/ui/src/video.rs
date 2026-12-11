@@ -38,6 +38,8 @@ pub enum VideoCommand {
 	Pause(bool),
 	Seek(f64),
 	Volume(f32),
+	Speed(f32),
+	Loop(bool),
 	Stop,
 }
 /// One explicitly selected provider player; discarded with its message/session.
@@ -75,6 +77,10 @@ pub struct VideoUi {
 	pub seen: bool,
 	visibility_paused: bool,
 	pub volume: f32,
+	pub muted: bool,
+	unmuted_volume: f32,
+	pub speed: f32,
+	pub looping: bool,
 	/// Latest frame; usually the desktop's GPU-converted texture, else [`Self::managed`].
 	texture: Option<egui::load::SizedTexture>,
 	/// CPU fallback texture behind [`VideoUi::accept_frame`].
@@ -123,6 +129,10 @@ impl Default for VideoUi {
 			seen: false,
 			visibility_paused: false,
 			volume: 1.0,
+			muted: false,
+			unmuted_volume: 1.0,
+			speed: 1.0,
+			looping: false,
 			texture: None,
 			media: None,
 			managed: None,
@@ -140,7 +150,37 @@ impl Default for VideoUi {
 		}
 	}
 }
+const VIDEO_SPEEDS: &[f32] = &[0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+
+fn format_video_speed(rate: f32) -> String {
+	if (rate - 0.5).abs() < 0.01 {
+		"0.5x".into()
+	} else if (rate - 0.75).abs() < 0.01 {
+		"0.75x".into()
+	} else if (rate - 1.25).abs() < 0.01 {
+		"1.25x".into()
+	} else if (rate - 1.5).abs() < 0.01 {
+		"1.5x".into()
+	} else if (rate - 2.0).abs() < 0.01 {
+		"2x".into()
+	} else {
+		"1x".into()
+	}
+}
+
 impl VideoUi {
+	pub fn toggle_mute(&mut self) {
+		if self.muted || self.volume <= 0.0 {
+			self.muted = false;
+			self.volume = self.unmuted_volume.clamp(0.05, 1.0);
+		} else {
+			self.unmuted_volume = self.volume.clamp(0.05, 1.0);
+			self.muted = true;
+			self.volume = 0.0;
+		}
+		self.command = Some(VideoCommand::Volume(self.volume));
+	}
+
 	pub fn stop(&mut self) {
 		self.exit_fullscreen();
 		self.active = None;
@@ -981,10 +1021,19 @@ impl VideoUi {
 		}
 		response = action | response;
 		let mut controls_focused = false;
+		let mut slider_focused = false;
 		let context_click = ui.input(|i| {
 			i.pointer.button_down(egui::PointerButton::Secondary)
 				|| i.pointer.button_released(egui::PointerButton::Secondary)
 		});
+		let duration = if self.duration.is_finite() && self.duration > 0.0 {
+			self.duration
+		} else {
+			1.0
+		};
+		let can_seek = self.duration.is_finite()
+			&& self.duration > 0.0
+			&& matches!(state, VideoState::Playing | VideoState::Paused);
 		if show_controls {
 			let bar = egui::Rect::from_min_max(
 				egui::pos2(stage.left(), stage.bottom() - BAR_HEIGHT),
@@ -999,14 +1048,6 @@ impl VideoUi {
 					se: CORNER,
 				})
 				.paint_at(ui, bar);
-			let duration = if self.duration.is_finite() && self.duration > 0.0 {
-				self.duration
-			} else {
-				1.0
-			};
-			let can_seek = self.duration.is_finite()
-				&& self.duration > 0.0
-				&& matches!(state, VideoState::Playing | VideoState::Paused);
 			let inner = bar.shrink2(egui::vec2(10.0, 6.0));
 			ui.scope_builder(
 				egui::UiBuilder::new()
@@ -1043,6 +1084,7 @@ impl VideoUi {
 						)
 					});
 					controls_focused |= seek.has_focus();
+					slider_focused |= seek.has_focus();
 					response |= seek.clone();
 					if seek
 						.on_hover_text(crate::i18n::translate("video-show-player-seek-video"))
@@ -1176,7 +1218,11 @@ impl VideoUi {
 							let has_audio = self.has_audio != Some(false);
 							ui.spacing_mut().slider_width =
 								(ui.available_width() - 24.0).clamp(24.0, 56.0);
-							let mut volume_value = if has_audio { self.volume } else { 0.0 };
+							let mut volume_value = if has_audio && !self.muted {
+								self.volume
+							} else {
+								0.0
+							};
 							let volume = ui.add_enabled(
 								has_audio,
 								egui::Slider::new(&mut volume_value, 0.0..=1.0)
@@ -1196,27 +1242,45 @@ impl VideoUi {
 								)
 							});
 							controls_focused |= volume.has_focus();
+							slider_focused |= volume.has_focus();
 							response |= volume.clone();
 							let volume = volume
 								.on_hover_text(&volume_label)
 								.on_disabled_hover_text(&volume_label);
 							if has_audio && volume.changed() && !context_click {
 								self.volume = volume_value;
+								if volume_value > 0.0 {
+									self.muted = false;
+									self.unmuted_volume = volume_value;
+								} else {
+									self.muted = true;
+								}
 								self.command = Some(VideoCommand::Volume(self.volume));
 							}
-							let (speaker_rect, speaker_resp) = ui
-								.allocate_exact_size(egui::Vec2::splat(16.0), egui::Sense::hover());
+							let (speaker_rect, speaker_resp) = ui.allocate_exact_size(
+								egui::Vec2::splat(16.0),
+								if has_audio {
+									egui::Sense::click()
+								} else {
+									egui::Sense::hover()
+								},
+							);
+							let is_silenced = !has_audio || self.muted || self.volume <= 0.0;
 							crate::icons::paint(
 								ui.painter(),
 								crate::icons::Icon::Speaker,
 								speaker_rect,
 								if has_audio {
-									egui::Color32::from_white_alpha(220)
+									if speaker_resp.hovered() {
+										white
+									} else {
+										egui::Color32::from_white_alpha(220)
+									}
 								} else {
 									egui::Color32::from_white_alpha(120)
 								},
 							);
-							if !has_audio {
+							if is_silenced {
 								ui.painter().line_segment(
 									[
 										speaker_rect.left_top() + egui::vec2(2.0, 2.0),
@@ -1224,12 +1288,123 @@ impl VideoUi {
 									],
 									egui::Stroke::new(1.8, egui::Color32::from_white_alpha(220)),
 								);
+							}
+							if has_audio {
+								let mute_tip = crate::i18n::translate(if is_silenced {
+									"video-unmute"
+								} else {
+									"video-mute"
+								});
+								controls_focused |= speaker_resp.has_focus();
+								response |= speaker_resp.clone();
+								if speaker_resp
+									.on_hover_text(&mute_tip)
+									.on_hover_cursor(egui::CursorIcon::PointingHand)
+									.clicked() && !context_click
+								{
+									self.toggle_mute();
+								}
+							} else {
 								speaker_resp.on_hover_text(&volume_label);
+							}
+							if ui.available_width() >= 22.0 {
+								let (loop_rect, loop_btn) = ui.allocate_exact_size(
+									egui::Vec2::splat(20.0),
+									egui::Sense::click(),
+								);
+								let loop_tip = crate::i18n::translate(if self.looping {
+									"video-loop-on"
+								} else {
+									"video-loop-off"
+								});
+								let loop_tint = if self.looping {
+									colors.accent
+								} else if loop_btn.hovered() {
+									white
+								} else {
+									egui::Color32::from_white_alpha(190)
+								};
+								crate::icons::paint(
+									ui.painter(),
+									crate::icons::Icon::Reload,
+									loop_rect.shrink(2.0),
+									loop_tint,
+								);
+								controls_focused |= loop_btn.has_focus();
+								response |= loop_btn.clone();
+								if loop_btn
+									.on_hover_text(&loop_tip)
+									.on_hover_cursor(egui::CursorIcon::PointingHand)
+									.clicked() && !context_click
+								{
+									self.looping = !self.looping;
+									self.command = Some(VideoCommand::Loop(self.looping));
+								}
+							}
+							if ui.available_width() >= 34.0 {
+								let speed_text = format_video_speed(self.speed);
+								let speed_btn = ui
+									.add(
+										egui::Button::new(
+											egui::RichText::new(&speed_text).size(11.0).color(
+												if (self.speed - 1.0).abs() > 0.01 {
+													colors.accent
+												} else {
+													white
+												},
+											),
+										)
+										.frame(false)
+										.min_size(egui::vec2(28.0, 20.0)),
+									)
+									.on_hover_text(crate::i18n::translate("video-speed"))
+									.on_hover_cursor(egui::CursorIcon::PointingHand);
+								controls_focused |= speed_btn.has_focus();
+								response |= speed_btn.clone();
+								egui::Popup::menu(&speed_btn).show(|ui| {
+									for &rate in VIDEO_SPEEDS {
+										let label = format_video_speed(rate);
+										let selected = (self.speed - rate).abs() < 0.01;
+										if ui.selectable_label(selected, label).clicked() {
+											self.speed = rate;
+											self.command = Some(VideoCommand::Speed(rate));
+											ui.close();
+										}
+									}
+								});
 							}
 						});
 					});
 				},
 			);
+		}
+		if active
+			&& (hovered || response.has_focus() || controls_focused)
+			&& !ui.ctx().egui_wants_keyboard_input()
+		{
+			if self.has_audio != Some(false)
+				&& ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::M))
+			{
+				self.toggle_mute();
+			}
+			if !controls_focused
+				&& ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space))
+			{
+				self.toggle(message, attachment, state, original);
+			}
+			if can_seek && !slider_focused {
+				if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)) {
+					let target = (self.position - 5.0).clamp(0.0, duration);
+					self.position = target;
+					self.command = Some(VideoCommand::Seek(target));
+				} else if ui
+					.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight))
+				{
+					let target = (self.position + 5.0).clamp(0.0, duration);
+					self.position = target;
+					self.command = Some(VideoCommand::Seek(target));
+				}
+			}
 		}
 		self.controls_focused = controls_focused;
 		// Download/open controls stay visible regardless of load state, unlike the bottom bar.
@@ -2511,6 +2686,100 @@ mod tests {
 			matches!(&shape.shape, egui::Shape::Text(text) if text.galley.job.text == expand_label)
 		}));
 		output.drop_without_applying_deltas();
+	}
+
+	#[test]
+	fn wave_c_mute_toggle_speed_loop_and_keyboard_shortcuts() {
+		let message = test_support::message(1, Id(20));
+		let attachment = Attachment {
+			id: Id(1),
+			filename: "clip.mp4".into(),
+			description: None,
+			content_type: Some("video/mp4".into()),
+			size: 1024,
+			spoiler: false,
+			duration_ms: None,
+			waveform: Vec::new(),
+			media: model::EmbedMedia {
+				url: Some("https://cdn.discordapp.com/attachments/20/1/clip.mp4".into()),
+				width: 640,
+				height: 360,
+				..Default::default()
+			},
+		};
+		let mut video = VideoUi::default();
+		video.active = Some((Id(20), Id(1), attachment.clone()));
+		video.state = VideoState::Playing;
+		video.duration = 30.0;
+		video.position = 10.0;
+		video.volume = 0.65;
+		video.has_audio = Some(true);
+		let ctx = egui::Context::default();
+		crate::design::apply(&ctx);
+		let key_event = |key| egui::Event::Key {
+			key,
+			physical_key: Some(key),
+			pressed: true,
+			repeat: false,
+			modifiers: egui::Modifiers::NONE,
+		};
+		let run = |video: &mut VideoUi, mut events: Vec<egui::Event>| {
+			events.insert(0, egui::Event::PointerMoved(egui::pos2(80.0, 80.0)));
+			ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(640.0, 480.0),
+					)),
+					events,
+					..Default::default()
+				},
+				|ui| {
+					video.show(
+						ui,
+						&message,
+						&attachment,
+						&mut crate::DownloadUi::default(),
+						&mut None,
+						true,
+					);
+				},
+			)
+			.drop_without_applying_deltas();
+		};
+		// Prime hover state over the rendered video rect.
+		run(&mut video, vec![]);
+		// M mutes and remembers 0.65; pressing M again restores 0.65.
+		run(&mut video, vec![key_event(egui::Key::M)]);
+		assert_eq!(video.volume, 0.0);
+		assert!(matches!(video.command.take(), Some(VideoCommand::Volume(v)) if v == 0.0));
+		run(&mut video, vec![key_event(egui::Key::M)]);
+		assert!((video.volume - 0.65).abs() < 1e-4);
+		assert!(
+			matches!(video.command.take(), Some(VideoCommand::Volume(v)) if (v - 0.65).abs() < 1e-4)
+		);
+
+		// Space toggles pause.
+		run(&mut video, vec![key_event(egui::Key::Space)]);
+		assert!(matches!(
+			video.command.take(),
+			Some(VideoCommand::Pause(true))
+		));
+
+		// ArrowRight seeks +5s, ArrowLeft seeks -5s.
+		run(&mut video, vec![key_event(egui::Key::ArrowRight)]);
+		assert!(
+			matches!(video.command.take(), Some(VideoCommand::Seek(t)) if (t - 15.0).abs() < 1e-4)
+		);
+		video.position = 10.0;
+		run(&mut video, vec![key_event(egui::Key::ArrowLeft)]);
+		assert!(
+			matches!(video.command.take(), Some(VideoCommand::Seek(t)) if (t - 5.0).abs() < 1e-4)
+		);
+
+		// Defaults for speed and loop.
+		assert!((video.speed - 1.0).abs() < 1e-6);
+		assert!(!video.looping);
 	}
 }
 

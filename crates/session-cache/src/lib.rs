@@ -963,6 +963,11 @@ pub fn apply_patch(message: &mut Message, patch: &MessagePatch) {
 		}
 		Patch::Absent => {}
 	}
+	match &patch.call {
+		Patch::Value(call) => message.call = Some(call.clone()),
+		Patch::Null => message.call = None,
+		Patch::Absent => {}
+	}
 	match &patch.embeds {
 		Patch::Value(embeds) => clone_compact_vec(&mut message.embeds, embeds),
 		Patch::Null => message.embeds = Vec::new(),
@@ -999,6 +1004,7 @@ mod tests {
 			content: Patch::Absent,
 			mentions: Patch::Absent,
 			edited: Patch::Absent,
+			call: Patch::Absent,
 			embeds: Patch::Absent,
 			embeds_suppressed: Patch::Absent,
 			attachments: Patch::Absent,
@@ -1176,6 +1182,7 @@ mod tests {
 				mentions: Patch::Absent,
 				reactions: Patch::Value(vec![]),
 				edited: Patch::Absent,
+				call: Patch::Absent,
 				embeds: Patch::Null,
 				attachments: Patch::Null,
 				embeds_suppressed: Patch::Null,
@@ -1508,6 +1515,7 @@ mod tests {
 				reactions: Patch::Absent,
 				mentions: Patch::Absent,
 				edited: Patch::Absent,
+				call: Patch::Absent,
 				embeds: Patch::Absent,
 				attachments: Patch::Absent,
 				embeds_suppressed: Patch::Absent,
@@ -1581,6 +1589,7 @@ mod tests {
 					reactions: Patch::Absent,
 					mentions: Patch::Absent,
 					edited: Patch::Absent,
+					call: Patch::Absent,
 					embeds: Patch::Absent,
 					attachments: Patch::Absent,
 					embeds_suppressed: Patch::Absent,
@@ -1729,6 +1738,7 @@ mod tests {
 				content: Patch::Absent,
 				mentions: Patch::Absent,
 				edited: Patch::Absent,
+				call: Patch::Absent,
 				embeds: Patch::Absent,
 				embeds_suppressed: Patch::Absent,
 				attachments: Patch::Absent,
@@ -1926,6 +1936,7 @@ mod tests {
 			content: Patch::Absent,
 			mentions: Patch::Value(vec![]),
 			edited: Patch::Absent,
+			call: Patch::Absent,
 			embeds: Patch::Absent,
 			embeds_suppressed: Patch::Absent,
 			attachments: Patch::Absent,
@@ -1943,6 +1954,7 @@ mod tests {
 		Message {
 			reply_preview: None,
 			forward_origin: None,
+			call: None,
 			poll: None,
 			flags: 0,
 			sticker_items: vec![],
@@ -2051,6 +2063,7 @@ mod tests {
 						channel: Id(1),
 						content: Patch::Value(content.into()),
 						edited: Patch::Value(at),
+						call: Patch::Absent,
 						embeds: Patch::Absent,
 						mentions: Patch::Absent,
 						embeds_suppressed: Patch::Absent,
@@ -2094,6 +2107,7 @@ mod tests {
 				channel: Id(1),
 				content: Patch::Absent,
 				edited: Patch::Absent,
+				call: Patch::Absent,
 				embeds,
 				mentions: Patch::Absent,
 				embeds_suppressed: Patch::Absent,
@@ -2186,6 +2200,7 @@ mod tests {
 				channel: Id(1),
 				content: Patch::Absent,
 				edited: Patch::Absent,
+				call: Patch::Absent,
 				embeds: Patch::Absent,
 				mentions: Patch::Absent,
 				embeds_suppressed: Patch::Absent,
@@ -2309,6 +2324,7 @@ mod tests {
 			channel: Id(1),
 			content: Patch::Value("after".into()),
 			edited: Patch::Value(1),
+			call: Patch::Absent,
 			embeds: Patch::Absent,
 			mentions: Patch::Absent,
 			embeds_suppressed: Patch::Absent,
@@ -2330,6 +2346,7 @@ mod tests {
 			channel: Id(1),
 			content: Patch::Value("late edit".into()),
 			edited: Patch::Absent,
+			call: Patch::Absent,
 			embeds: Patch::Absent,
 			mentions: Patch::Absent,
 			embeds_suppressed: Patch::Absent,

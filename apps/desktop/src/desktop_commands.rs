@@ -12,7 +12,11 @@ use super::{
 impl Desktop {
 	/// Dispatches one queued command to the demo or live transport.
 	pub(super) fn command(&mut self, command: Command) {
-		if matches!(command, Command::SendTyping(_)) && (self.state.demo || self.fixture_only) {
+		if matches!(
+			command,
+			Command::SendTyping(_) | Command::SetCallRegion { .. }
+		) && (self.state.demo || self.fixture_only)
+		{
 			return;
 		}
 		if let Command::MemberSearchLocal(request) = &command {
@@ -1255,6 +1259,7 @@ impl Desktop {
 					content: model::Patch::Absent,
 					mentions: model::Patch::Absent,
 					edited: model::Patch::Absent,
+					call: model::Patch::Absent,
 					attachments: model::Patch::Absent,
 				}),
 			};
