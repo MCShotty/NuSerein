@@ -26,7 +26,7 @@ impl PermissionsUi {
 		let Some(guild) = channel.guild else { return };
 		let category = channel.kind == 4;
 		self.query_open = false;
-		self.category_sync(ui, state, channel, rows);
+		self.category_sync(ui, state, channel, rows, commands);
 		let colors = design::palette(ui);
 		let mut private = rows
 			.iter()
@@ -144,9 +144,10 @@ impl PermissionsUi {
 	fn category_sync(
 		&mut self,
 		ui: &mut egui::Ui,
-		state: &State,
+		state: &mut State,
 		channel: &Channel,
 		rows: &mut Vec<p::Overwrite>,
+		commands: &mut Vec<Command>,
 	) {
 		let Some(parent) = channel.parent_id else {
 			return;
@@ -155,17 +156,44 @@ impl PermissionsUi {
 			.permissions
 			.channels
 			.get(&parent)
-			.and_then(|row| row.overwrites.as_deref());
+			.and_then(|row| row.overwrites.as_deref())
+			.map(<[p::Overwrite]>::to_vec);
+		let synced = source
+			.as_deref()
+			.is_some_and(|parent_rows| overwrites_match(parent_rows, rows));
+		let can_sync = source.is_some()
+			&& state.can_sync_category_permissions(channel.id)
+			&& !state.channel_action_pending();
 		ui.horizontal_wrapped(|ui| {
-			ui.label(if source == Some(rows.as_slice()) {
-				"Permissions synced with category"
+			ui.label(crate::i18n::translate(if synced {
+				"channel-permissions-synced-with-category"
 			} else {
-				"Channel has custom permissions"
-			});
+				"channel-permissions-custom-permissions"
+			}));
+			if !synced
+				&& ui
+					.add_enabled_ui(can_sync, |ui| {
+						design::button(
+							ui,
+							&crate::i18n::translate("channel-permissions-sync-now"),
+							design::ButtonKind::Primary,
+						)
+					})
+					.inner
+					.clicked() && let Some(command) = state.request_channel_action(
+				channel.id,
+				client_core::channel_actions::Action::SyncCategoryPermissions,
+			) {
+				commands.push(command);
+				if let Some(parent_rows) = &source {
+					*rows = parent_rows.clone();
+				}
+				self.sync_review = false;
+			}
 			if ui
 				.add_enabled(
 					source.is_some() && state.can_manage_channel_permissions(channel.id),
-					egui::Button::new("Review category sync"),
+					egui::Button::new(crate::i18n::translate("channel-permissions-review-sync")),
 				)
 				.clicked()
 			{
@@ -173,7 +201,7 @@ impl PermissionsUi {
 			}
 		});
 		if self.sync_review
-			&& let Some(source) = source
+			&& let Some(source) = &source
 		{
 			ui.label(format!(
 				"Replace {} channel override entries with {} category entries. Changes apply only after Save.",
@@ -192,8 +220,13 @@ impl PermissionsUi {
 					target_name(state, channel.guild.unwrap(), (after.kind, after.id))
 				));
 			}
-			if ui.button("Use category permissions in draft").clicked() {
-				*rows = source.to_vec();
+			if ui
+				.button(crate::i18n::translate(
+					"channel-permissions-use-category-in-draft",
+				))
+				.clicked()
+			{
+				*rows = source.clone();
 				self.sync_review = false;
 			}
 		}
@@ -471,30 +504,35 @@ impl PermissionsUi {
 						p::VIEW_CHANNEL,
 						"channel-permissions-add-view-channels",
 						"channel-permissions-add-allows-members-to-view-these-channels",
+						0xffu8,
 					),
 					(
 						p::MANAGE_CHANNELS,
 						"channel-permissions-add-manage-channels",
 						"channel-permissions-add-allows-members-to-edit-channel-settings-and-delete-channels",
+						0xffu8,
 					),
 					(
 						p::MANAGE_ROLES,
 						"channel-permissions-add-manage-permissions",
 						"channel-permissions-add-allows-members-to-change-channel-permissions",
+						0xffu8,
 					),
 					(
 						p::MANAGE_WEBHOOKS,
 						"channel-permissions-add-manage-webhooks",
 						"channel-permissions-add-allows-members-to-create-edit-and-delete-webhooks",
+						0xffu8,
 					),
 				][..],
 			),
 			(
 				"channel-permissions-add-membership-permissions",
 				&[(
-					1,
+					p::CREATE_INSTANT_INVITE,
 					"channel-permissions-add-create-invite",
 					"channel-permissions-add-allows-members-to-invite-people-to-this-server",
+					0xffu8,
 				)][..],
 			),
 			(
@@ -504,76 +542,132 @@ impl PermissionsUi {
 						p::SEND_MESSAGES,
 						"channel-permissions-add-send-messages",
 						"channel-permissions-add-allows-members-to-send-messages-in-these-channels",
+						0xff,
 					),
 					(
 						p::SEND_MESSAGES_IN_THREADS,
 						"channel-permissions-add-send-messages-in-threads",
 						"channel-permissions-add-allows-members-to-reply-in-threads",
+						0xff,
 					),
 					(
 						p::CREATE_PUBLIC_THREADS,
 						"channel-permissions-add-create-public-threads",
 						"channel-permissions-add-allows-members-to-start-public-threads",
+						KIND_TEXT_OR_CAT,
 					),
 					(
 						p::CREATE_PRIVATE_THREADS,
 						"channel-permissions-add-create-private-threads",
 						"channel-permissions-add-allows-members-to-start-private-threads",
+						KIND_TEXT_OR_CAT,
 					),
 					(
 						p::EMBED_LINKS,
 						"channel-permissions-add-embed-links",
 						"channel-permissions-add-shows-previews-for-links-members-send",
+						0xff,
 					),
 					(
 						p::ATTACH_FILES,
 						"channel-permissions-add-attach-files",
 						"channel-permissions-add-allows-members-to-upload-files-and-media",
+						0xff,
 					),
 					(
 						p::ADD_REACTIONS,
 						"channel-permissions-add-add-reactions",
 						"channel-permissions-add-allows-members-to-add-new-emoji-reactions",
+						0xff,
 					),
 					(
 						p::USE_EXTERNAL_EMOJIS,
 						"channel-permissions-add-use-external-emoji",
 						"channel-permissions-add-allows-emoji-from-other-servers",
+						0xff,
 					),
 					(
 						p::USE_EXTERNAL_STICKERS,
 						"channel-permissions-add-use-external-stickers",
 						"channel-permissions-add-allows-stickers-from-other-servers",
+						0xff,
 					),
 					(
 						p::MENTION_EVERYONE,
 						"channel-permissions-add-mention-everyone-here-and-all-roles",
 						"channel-permissions-add-allows-mentions-that-notify-everyone-or-entire-roles",
+						0xff,
 					),
 					(
 						p::MANAGE_MESSAGES,
 						"channel-permissions-add-manage-messages",
 						"channel-permissions-add-allows-members-to-delete-others-messages",
+						0xff,
 					),
 					(
 						p::PIN_MESSAGES,
 						"channel-permissions-add-pin-messages",
 						"channel-permissions-add-allows-members-to-pin-and-unpin-messages",
+						0xff,
+					),
+					(
+						p::BYPASS_SLOWMODE,
+						"channel-permissions-add-bypass-slowmode",
+						"channel-permissions-add-bypass-slowmode-help",
+						0xff,
 					),
 					(
 						p::MANAGE_THREADS,
 						"channel-permissions-add-manage-threads",
 						"channel-permissions-add-allows-members-to-manage-and-delete-threads",
+						KIND_TEXT_OR_CAT,
 					),
 					(
 						p::READ_MESSAGE_HISTORY,
 						"channel-permissions-add-read-message-history",
 						"channel-permissions-add-allows-members-to-read-previous-messages",
+						0xff,
 					),
 					(
 						p::SEND_TTS_MESSAGES,
 						"channel-permissions-add-send-text-to-speech-messages",
 						"channel-permissions-add-allows-messages-read-aloud-with-text-to-speech",
+						0xff,
+					),
+					(
+						p::SEND_VOICE_MESSAGES,
+						"channel-permissions-add-send-voice-messages",
+						"channel-permissions-add-send-voice-messages-help",
+						0xff,
+					),
+					(
+						p::SEND_POLLS,
+						"channel-permissions-add-create-polls",
+						"channel-permissions-add-create-polls-help",
+						0xff,
+					),
+				][..],
+			),
+			(
+				"server-roles-permissions-apps",
+				&[
+					(
+						p::USE_APPLICATION_COMMANDS,
+						"channel-permissions-add-use-application-commands",
+						"channel-permissions-add-use-application-commands-help",
+						0xff,
+					),
+					(
+						p::USE_EMBEDDED_ACTIVITIES,
+						"channel-permissions-add-use-activities",
+						"channel-permissions-add-use-activities-help",
+						KIND_VOICE_OR_CAT | KIND_TEXT_OR_CAT,
+					),
+					(
+						p::USE_EXTERNAL_APPS,
+						"channel-permissions-add-use-external-apps",
+						"channel-permissions-add-use-external-apps-help",
+						0xff,
 					),
 				][..],
 			),
@@ -584,49 +678,110 @@ impl PermissionsUi {
 						p::CONNECT,
 						"channel-permissions-add-connect",
 						"channel-permissions-add-allows-members-to-join-voice-channels",
+						KIND_VOICE_OR_STAGE_OR_CAT,
 					),
 					(
 						p::SPEAK,
 						"channel-permissions-add-speak",
 						"channel-permissions-add-allows-members-to-speak-in-voice-channels",
+						KIND_VOICE_OR_CAT,
 					),
 					(
 						p::STREAM,
 						"channel-permissions-add-video",
 						"channel-permissions-add-allows-members-to-share-video-and-their-screen",
+						KIND_VOICE_OR_STAGE_OR_CAT,
+					),
+					(
+						p::USE_SOUNDBOARD,
+						"channel-permissions-add-use-soundboard",
+						"channel-permissions-add-use-soundboard-help",
+						KIND_VOICE_OR_CAT,
+					),
+					(
+						p::USE_EXTERNAL_SOUNDS,
+						"channel-permissions-add-use-external-sounds",
+						"channel-permissions-add-use-external-sounds-help",
+						KIND_VOICE_OR_CAT,
 					),
 					(
 						p::USE_VAD,
 						"channel-permissions-add-use-voice-activity",
 						"channel-permissions-add-allows-speaking-without-push-to-talk",
+						KIND_VOICE_OR_CAT,
+					),
+					(
+						p::PRIORITY_SPEAKER,
+						"channel-permissions-add-priority-speaker",
+						"channel-permissions-add-priority-speaker-help",
+						KIND_VOICE_OR_CAT,
 					),
 					(
 						p::MUTE_MEMBERS,
 						"channel-permissions-add-mute-members",
 						"channel-permissions-add-allows-members-to-mute-others-in-voice-channels",
+						KIND_VOICE_OR_STAGE_OR_CAT,
 					),
 					(
 						p::DEAFEN_MEMBERS,
 						"channel-permissions-add-deafen-members",
 						"channel-permissions-add-allows-members-to-deafen-others-in-voice-channels",
+						KIND_VOICE_OR_CAT,
 					),
 					(
 						p::MOVE_MEMBERS,
 						"channel-permissions-add-move-members",
 						"channel-permissions-add-allows-members-to-move-others-between-voice-channels",
+						KIND_VOICE_OR_STAGE_OR_CAT,
+					),
+					(
+						p::SET_VOICE_CHANNEL_STATUS,
+						"channel-permissions-add-set-voice-channel-status",
+						"channel-permissions-add-set-voice-channel-status-help",
+						KIND_VOICE_OR_CAT,
+					),
+				][..],
+			),
+			(
+				"server-roles-permissions-stage",
+				&[(
+					p::REQUEST_TO_SPEAK,
+					"channel-permissions-add-request-to-speak",
+					"channel-permissions-add-request-to-speak-help",
+					KIND_STAGE_OR_CAT,
+				)][..],
+			),
+			(
+				"server-roles-permissions-events",
+				&[
+					(
+						p::CREATE_EVENTS,
+						"channel-permissions-add-create-events",
+						"channel-permissions-add-create-events-help",
+						KIND_VOICE_OR_STAGE_OR_CAT,
+					),
+					(
+						p::MANAGE_EVENTS,
+						"channel-permissions-add-manage-events",
+						"channel-permissions-add-manage-events-help",
+						KIND_VOICE_OR_STAGE_OR_CAT,
 					),
 				][..],
 			),
 		] {
-			if group == "channel-permissions-add-voice-channel-permissions"
-				&& !matches!(channel.kind, 2 | 4 | 13)
-			{
+			let kind_flag = channel_kind_flag(channel.kind);
+			let visible: Vec<_> = values
+				.iter()
+				.copied()
+				.filter(|&(_, _, _, mask)| mask & kind_flag != 0)
+				.collect();
+			if visible.is_empty() {
 				continue;
 			}
 			ui.add_space(20.0);
 			design::section(ui, group, None);
 			ui.add_space(6.0);
-			for &(bit, label, help) in values {
+			for (bit, label, help, _) in visible {
 				ui.push_id(bit, |ui| {
 					let label = crate::i18n::translate_if_key(label);
 					let overwrite = rows.iter().find(|o| (o.kind, o.id) == key);
@@ -709,6 +864,29 @@ impl PermissionsUi {
 			}
 		}
 	}
+}
+
+const KIND_TEXT: u8 = 1 << 0;
+const KIND_VOICE: u8 = 1 << 1;
+const KIND_STAGE: u8 = 1 << 2;
+const KIND_CATEGORY: u8 = 1 << 3;
+const KIND_TEXT_OR_CAT: u8 = KIND_TEXT | KIND_CATEGORY;
+const KIND_VOICE_OR_CAT: u8 = KIND_VOICE | KIND_CATEGORY;
+const KIND_STAGE_OR_CAT: u8 = KIND_STAGE | KIND_CATEGORY;
+const KIND_VOICE_OR_STAGE_OR_CAT: u8 = KIND_VOICE | KIND_STAGE | KIND_CATEGORY;
+
+fn channel_kind_flag(kind: u8) -> u8 {
+	match kind {
+		2 => KIND_VOICE,
+		4 => KIND_CATEGORY,
+		13 => KIND_STAGE,
+		_ => KIND_TEXT,
+	}
+}
+
+/// Order-insensitive comparison of permission overwrite sets for category sync status.
+pub(crate) fn overwrites_match(a: &[p::Overwrite], b: &[p::Overwrite]) -> bool {
+	a.len() == b.len() && a.iter().all(|row| b.contains(row))
 }
 
 /// One cell of the deny / inherit / allow control.
@@ -974,4 +1152,35 @@ fn set_permission(rows: &mut Vec<p::Overwrite>, key: (u8, Id), bit: u128, value:
 	let row = rows.iter_mut().find(|o| (o.kind, o.id) == key).unwrap();
 	row.allow = (row.allow & !bit) | if value == 1 { bit } else { 0 };
 	row.deny = (row.deny & !bit) | if value == -1 { bit } else { 0 };
+}
+
+#[test]
+fn wave_e_channel_permission_bits_filter_by_channel_kind() {
+	assert_eq!(channel_kind_flag(0), KIND_TEXT);
+	assert_eq!(channel_kind_flag(2), KIND_VOICE);
+	assert_eq!(channel_kind_flag(4), KIND_CATEGORY);
+	assert_eq!(channel_kind_flag(13), KIND_STAGE);
+	assert!(KIND_VOICE_OR_STAGE_OR_CAT & channel_kind_flag(2) != 0);
+	assert!(KIND_VOICE_OR_STAGE_OR_CAT & channel_kind_flag(13) != 0);
+	assert!(KIND_VOICE_OR_STAGE_OR_CAT & channel_kind_flag(0) == 0);
+	assert!(KIND_STAGE_OR_CAT & channel_kind_flag(13) != 0);
+	assert!(KIND_STAGE_OR_CAT & channel_kind_flag(2) == 0);
+
+	let a = vec![
+		p::Overwrite {
+			id: Id(1),
+			kind: 0,
+			allow: p::SEND_POLLS | p::BYPASS_SLOWMODE,
+			deny: 0,
+		},
+		p::Overwrite {
+			id: Id(2),
+			kind: 1,
+			allow: p::REQUEST_TO_SPEAK,
+			deny: p::USE_SOUNDBOARD,
+		},
+	];
+	let b = vec![a[1], a[0]];
+	assert!(overwrites_match(&a, &b));
+	assert!(!overwrites_match(&a, &a[..1]));
 }

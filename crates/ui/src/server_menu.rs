@@ -27,11 +27,17 @@ pub(super) struct ServerMenu {
 	pub settings_requested: Option<(u64, Id)>,
 	pub events_requested: Option<Id>,
 	pub create_event_requested: Option<(u64, Id)>,
+	pub create_channel_requested: Option<Id>,
+	pub create_category_requested: Option<Id>,
+	pub profile_requested: Option<Id>,
+	pub privacy_requested: Option<Id>,
+	pub boost_requested: Option<Id>,
 	pub mark_read_requested: Option<Id>,
 	pub mark_all_read_requested: bool,
 	pub mark_read_folder_requested: Option<Vec<Id>>,
 
 	mute_requested: Option<(u64, Id, client_core::channel_actions::Mute)>,
+	folder_mute_requested: Option<(u64, Vec<Id>, client_core::channel_actions::Mute)>,
 	preference_refresh_requested: Option<(u64, Id)>,
 	dialog: Option<Dialog>,
 	generation: u64,
@@ -40,6 +46,217 @@ pub(super) struct ServerMenu {
 }
 
 impl ServerMenu {
+	pub fn boost_item(&mut self, ui: &mut egui::Ui, state: &State, guild: Id) -> bool {
+		if state.guild(guild).is_some()
+			&& menu_row(
+				ui,
+				icons::Icon::Sparkle,
+				"sidebar-server-boosts",
+				design::palette(ui).accent,
+			)
+			.clicked()
+		{
+			self.boost_requested = Some(guild);
+			ui.close();
+			return true;
+		}
+		false
+	}
+	pub fn create_channel_item(&mut self, ui: &mut egui::Ui, state: &State, guild: Id) -> bool {
+		let can_manage = state.can_manage_guild_channels(guild)
+			|| state
+				.channels
+				.iter()
+				.any(|c| c.guild == Some(guild) && state.can_manage_channel(c.id));
+		if !can_manage {
+			return false;
+		}
+		let enabled = (state.demo || state.gateway_connected) && !state.channel_action_pending();
+		if ui
+			.add_enabled_ui(enabled, |ui| {
+				menu_row(
+					ui,
+					icons::Icon::Plus,
+					"channel-menu-context-create-channel",
+					design::palette(ui).text,
+				)
+			})
+			.inner
+			.clicked()
+		{
+			self.create_channel_requested = Some(guild);
+			ui.close();
+			return true;
+		}
+		false
+	}
+	pub fn create_category_item(&mut self, ui: &mut egui::Ui, state: &State, guild: Id) -> bool {
+		let can_manage = state.can_manage_guild_channels(guild)
+			|| state
+				.channels
+				.iter()
+				.any(|c| c.guild == Some(guild) && state.can_manage_channel(c.id));
+		if !can_manage {
+			return false;
+		}
+		let enabled = (state.demo || state.gateway_connected) && !state.channel_action_pending();
+		if ui
+			.add_enabled_ui(enabled, |ui| {
+				menu_row(
+					ui,
+					icons::Icon::Plus,
+					"channel-menu-context-create-category",
+					design::palette(ui).text,
+				)
+			})
+			.inner
+			.clicked()
+		{
+			self.create_category_requested = Some(guild);
+			ui.close();
+			return true;
+		}
+		false
+	}
+	pub fn create_event_item(&mut self, ui: &mut egui::Ui, state: &State, guild: Id) -> bool {
+		if crate::community::CommunityUi::can_offer_create(state, guild)
+			&& ui
+				.add_enabled_ui(!state.community.pending(), |ui| {
+					menu_row(
+						ui,
+						icons::Icon::Calendar,
+						"server-events-create",
+						design::palette(ui).text,
+					)
+					.clicked()
+				})
+				.inner
+		{
+			self.create_event_requested = Some((state.generation, guild));
+			ui.close();
+			return true;
+		}
+		false
+	}
+	pub fn profile_item(&mut self, ui: &mut egui::Ui, state: &State, guild: Id) -> bool {
+		if state.guild(guild).is_some()
+			&& menu_row(
+				ui,
+				icons::Icon::Pencil,
+				"server-menu-edit-server-profile",
+				design::palette(ui).text,
+			)
+			.clicked()
+		{
+			self.profile_requested = Some(guild);
+			ui.close();
+			return true;
+		}
+		false
+	}
+	pub fn privacy_item(&mut self, ui: &mut egui::Ui, state: &State, guild: Id) -> bool {
+		if state.guild(guild).is_some()
+			&& menu_row(
+				ui,
+				icons::Icon::Lock,
+				"server-menu-privacy-settings",
+				design::palette(ui).text,
+			)
+			.clicked()
+		{
+			self.privacy_requested = Some(guild);
+			ui.close();
+			return true;
+		}
+		false
+	}
+	pub fn hide_muted_item(&mut self, ui: &mut egui::Ui, state: &State, guild: Id) {
+		let mut hide = state.hides_muted_channels(guild) == Some(true);
+		let available =
+			state.hides_muted_channels(guild).is_some() && (state.demo || state.gateway_connected);
+		if ui
+			.add_enabled(
+				available,
+				egui::Checkbox::new(
+					&mut hide,
+					crate::i18n::translate("channel-menu-sidebar-context-hide-muted-channels"),
+				),
+			)
+			.changed()
+		{
+			self.channel_preferences_requested =
+				Some((guild, client_core::channel_actions::Action::HideMuted(hide)));
+			ui.close();
+		}
+	}
+	pub fn show_all_item(&mut self, ui: &mut egui::Ui, state: &State, guild: Id) {
+		let mut show_all = state.personally_shows_all_channels(guild);
+		if ui
+			.add_enabled(
+				state.personal_channel_controls_available(guild),
+				egui::Checkbox::new(
+					&mut show_all,
+					crate::i18n::translate("browse-channels-show-all"),
+				),
+			)
+			.changed()
+			&& let Some(action) = state.personal_show_all_change(guild, show_all)
+		{
+			self.channel_preferences_requested = Some((guild, action));
+			ui.close();
+		}
+	}
+	pub fn copy_id_item(&self, ui: &mut egui::Ui, guild: Id) {
+		if menu_row(
+			ui,
+			icons::Icon::Copy,
+			"server-menu-copy-server-id",
+			design::palette(ui).text,
+		)
+		.clicked()
+		{
+			ui.ctx().copy_text(guild.to_string());
+			ui.close();
+		}
+	}
+	pub fn folder_mute_item(&mut self, ui: &mut egui::Ui, state: &State, guilds: &[Id]) {
+		let eligible: Vec<Id> = guilds
+			.iter()
+			.copied()
+			.filter(|guild| {
+				state.can_update_server_notifications(*guild)
+					&& state.server_notification_settings(*guild).muted.is_some()
+			})
+			.collect();
+		let all_muted = !eligible.is_empty()
+			&& eligible
+				.iter()
+				.all(|guild| state.server_notification_settings(*guild).muted == Some(true));
+		ui.add_enabled_ui(!eligible.is_empty(), |ui| {
+			if all_muted {
+				if menu_row(
+					ui,
+					icons::Icon::Bell,
+					"guild-folders-unmute-folder",
+					design::palette(ui).text,
+				)
+				.clicked()
+				{
+					self.folder_mute_requested = Some((
+						state.generation,
+						eligible,
+						client_core::channel_actions::Mute::Unmute,
+					));
+					ui.close();
+				}
+			} else if let Some(mute) =
+				crate::server_notifications::mute_menu(ui, "guild-folders-mute-folder")
+			{
+				self.folder_mute_requested = Some((state.generation, eligible, mute));
+				ui.close();
+			}
+		});
+	}
 	pub fn force_sync_item(&mut self, ui: &mut egui::Ui, state: &State, guild: Id) {
 		ui.add_enabled_ui(
 			state.guild(guild).is_some() && (state.demo || state.gateway_connected),
@@ -403,35 +620,26 @@ impl ServerMenu {
 				.frame(
 					egui::Frame::popup(ui.style())
 						.fill(colors.chat)
-						.inner_margin(8)
+						.inner_margin(6)
 						.corner_radius(8),
 				)
 				.show(|ui| {
 					ui.set_width(232.0);
+					ui.spacing_mut().item_spacing.y = 1.0;
+					ui.spacing_mut().interact_size.y = 22.0;
 					let available = !state.server_action_pending()
 						&& !state.server_invite_pending()
 						&& (state.demo || state.gateway_connected);
 					self.read_item(ui, state, guild);
 					ui.separator();
-					self.guide_item(ui, state, guild);
-
-					if crate::community::CommunityUi::can_offer_create(state, guild)
-						&& ui
-							.add_enabled_ui(!state.community.pending(), |ui| {
-								menu_row(
-									ui,
-									icons::Icon::Calendar,
-									"server-events-create",
-									colors.text,
-								)
-								.clicked()
-							})
-							.inner
-					{
-						self.create_event_requested = Some((state.generation, guild));
-						ui.close();
-					}
+					self.boost_item(ui, state, guild);
+					self.invite_item(ui, state, guild);
 					self.settings_item(ui, state, guild);
+					self.create_channel_item(ui, state, guild);
+					self.create_category_item(ui, state, guild);
+					self.create_event_item(ui, state, guild);
+					ui.separator();
+					self.guide_item(ui, state, guild);
 					self.force_sync_item(ui, state, guild);
 					if menu_row(
 						ui,
@@ -444,25 +652,15 @@ impl ServerMenu {
 						self.browse_requested = Some(guild);
 						ui.close();
 					}
-					let mut show_all = state.personally_shows_all_channels(guild);
-					if ui
-						.add_enabled(
-							state.personal_channel_controls_available(guild),
-							egui::Checkbox::new(
-								&mut show_all,
-								crate::i18n::translate("browse-channels-show-all"),
-							),
-						)
-						.changed() && let Some(action) =
-						state.personal_show_all_change(guild, show_all)
-					{
-						self.channel_preferences_requested = Some((guild, action));
-						ui.close();
-					}
+					self.show_all_item(ui, state, guild);
+					self.hide_muted_item(ui, state, guild);
+					ui.separator();
 					self.notifications_item(ui, state, guild);
 					self.mute_item(ui, state, guild);
-					self.invite_item(ui, state, guild);
+					self.privacy_item(ui, state, guild);
+					self.profile_item(ui, state, guild);
 					ui.separator();
+					self.copy_id_item(ui, guild);
 					self.leave_item(ui, state, guild);
 					if !available {
 						ui.small(crate::i18n::translate_if_key(
@@ -492,6 +690,15 @@ impl ServerMenu {
 			&& state.server_notification_settings(guild).muted.is_some()
 		{
 			commands.extend(state.set_server_mute(guild, mute));
+		}
+		if let Some((generation, guilds, mute)) = self.folder_mute_requested.take()
+			&& generation == state.generation
+		{
+			for guild in guilds {
+				if state.server_notification_settings(guild).muted.is_some() {
+					commands.extend(state.set_server_mute(guild, mute));
+				}
+			}
 		}
 		if let Some((generation, guild)) = self.preference_refresh_requested.take()
 			&& generation == state.generation
@@ -620,11 +827,12 @@ fn menu_row(
 ) -> egui::Response {
 	let label = crate::i18n::translate_if_key(label);
 	ui.scope(|ui| {
-		ui.spacing_mut().button_padding = egui::vec2(36.0, 8.0);
+		ui.spacing_mut().button_padding = egui::vec2(28.0, 1.0);
+		ui.spacing_mut().interact_size.y = 22.0;
 		let response = ui.add_sized(
-			[ui.available_width(), 36.0],
+			[ui.available_width(), 22.0],
 			egui::Button::new(())
-				.left_text(design::medium(ui, &label, 14.0).color(color))
+				.left_text(design::medium(ui, &label, 13.0).color(color))
 				.frame_when_inactive(false)
 				.corner_radius(4),
 		);
@@ -632,8 +840,8 @@ fn menu_row(
 			ui.painter(),
 			icon,
 			egui::Rect::from_center_size(
-				egui::pos2(response.rect.left() + 18.0, response.rect.center().y),
-				egui::Vec2::splat(20.0),
+				egui::pos2(response.rect.left() + 14.0, response.rect.center().y),
+				egui::Vec2::splat(15.0),
 			),
 			if ui.is_enabled() {
 				color
@@ -887,9 +1095,10 @@ mod tests {
 				frame(&ctx, width, &mut menu, &mut state, vec![], &mut commands);
 				assert_eq!(commands.len(), 1);
 				if action == "Create invite" {
-					let Command::ServerAction { action, request } = commands[0] else {
+					let Command::ServerAction { action, request } = &commands[0] else {
 						unreachable!()
 					};
+					let (action, request) = (action.clone(), *request);
 					state.apply(client_core::Envelope {
 						generation: state.generation,
 						event: client_core::Event::ServerAction(

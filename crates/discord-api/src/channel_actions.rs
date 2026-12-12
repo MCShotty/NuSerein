@@ -386,16 +386,34 @@ fn voice_from_value(value: &Value) -> Result<client_core::channel_actions::Voice
 	Ok(voice)
 }
 fn edit_from_value(value: &Value) -> Result<Edit, Failure> {
+	let channel_kind = value["type"].as_u64();
 	let edit = Edit {
-		voice: if matches!(value["type"].as_u64(), Some(2 | 13)) {
+		voice: if matches!(channel_kind, Some(2 | 13)) {
 			Some(Box::new(voice_from_value(value)?))
 		} else {
 			None
 		},
-		forum: if matches!(value["type"].as_u64(), Some(15 | 16)) {
+		forum: if matches!(channel_kind, Some(15 | 16)) {
 			Some(Box::new(forum_from_value(value)?))
 		} else {
 			None
+		},
+		auto_archive_duration: if matches!(channel_kind, Some(0 | 5)) {
+			Some(
+				value
+					.get("default_auto_archive_duration")
+					.and_then(Value::as_u64)
+					.map(|n| n as u32)
+					.filter(|n| client_core::channel_actions::HIDE_AFTER.contains(n))
+					.unwrap_or(4320),
+			)
+		} else {
+			None
+		},
+		kind: match channel_kind {
+			Some(0) => Some(0),
+			Some(5) => Some(5),
+			_ => None,
 		},
 		overwrites: overwrites_from_value(value)?.ok_or(Failure::Protocol)?,
 		name: value["name"].as_str().ok_or(Failure::Protocol)?.to_owned(),
@@ -622,7 +640,13 @@ impl DiscordApi {
 		let source = channel_value(&bytes, guild, Some(channel))?;
 		// Validate full overwrite metadata before copying it to a creation request.
 		channel_result(&bytes, guild, Some(channel))?;
-		if let Action::CreateThread { name, message } = action {
+		if let Action::CreateThread {
+			name,
+			message,
+			auto_archive_duration,
+			starter_message,
+		} = action
+		{
 			if !matches!(source["type"].as_u64(), Some(0 | 5)) {
 				return Err(Failure::Protocol);
 			}
@@ -631,7 +655,7 @@ impl DiscordApi {
 				Some(message) => format!("/channels/{channel}/messages/{message}/threads"),
 				None => format!("/channels/{channel}/threads"),
 			};
-			let mut body = json!({"name": name, "auto_archive_duration": 4320});
+			let mut body = json!({"name": name, "auto_archive_duration": auto_archive_duration});
 			if message.is_none() {
 				body["type"] = json!(if source["type"].as_u64() == Some(5) {
 					10
@@ -643,9 +667,33 @@ impl DiscordApi {
 				.request_limited(Method::POST, &path, Some(body), MAX_CHANNEL_BYTES)
 				.await
 				.map_err(write_failure)?;
-			return created_thread_result(&bytes, guild, channel).map_err(write_failure);
+			let outcome = created_thread_result(&bytes, guild, channel).map_err(write_failure)?;
+			if let (
+				None,
+				Some(starter),
+				Outcome::Channel {
+					channel: created, ..
+				},
+			) = (message, starter_message.as_deref(), &outcome)
+			{
+				let _ = self
+					.request_limited(
+						Method::POST,
+						&format!("/channels/{}/messages", created.id),
+						Some(json!({"content": starter})),
+						MAX_CHANNEL_BYTES,
+					)
+					.await;
+			}
+			return Ok(outcome);
 		}
-		if let Action::CreatePrivateThread { name, invitable } = action {
+		if let Action::CreatePrivateThread {
+			name,
+			invitable,
+			auto_archive_duration,
+			starter_message,
+		} = action
+		{
 			if source["type"].as_u64() != Some(0) {
 				return Err(Failure::Protocol);
 			}
@@ -654,18 +702,33 @@ impl DiscordApi {
 					Method::POST,
 					&format!("/channels/{channel}/threads"),
 					Some(
-						json!({"name":name,"type":12,"invitable":invitable,"auto_archive_duration":4320}),
+						json!({"name":name,"type":12,"invitable":invitable,"auto_archive_duration":auto_archive_duration}),
 					),
 					MAX_CHANNEL_BYTES,
 				)
 				.await
 				.map_err(write_failure)?;
 			let outcome = created_thread_result(&bytes, guild, channel).map_err(write_failure)?;
-			return if matches!(&outcome, Outcome::Channel { channel, .. } if channel.kind == 12) {
-				Ok(outcome)
-			} else {
-				Err(Failure::Ambiguous)
+			let Outcome::Channel {
+				channel: created, ..
+			} = &outcome
+			else {
+				return Err(Failure::Ambiguous);
 			};
+			if created.kind != 12 {
+				return Err(Failure::Ambiguous);
+			}
+			if let Some(starter) = starter_message.as_deref() {
+				let _ = self
+					.request_limited(
+						Method::POST,
+						&format!("/channels/{}/messages", created.id),
+						Some(json!({"content": starter})),
+						MAX_CHANNEL_BYTES,
+					)
+					.await;
+			}
+			return Ok(outcome);
 		}
 		let (method, path, body) = match action {
 			Action::Reference => unreachable!("handled before channel settings validation"),
@@ -712,6 +775,28 @@ impl DiscordApi {
 				}
 				return Ok(Outcome::Details(edit));
 			}
+			Action::SyncCategoryPermissions => {
+				let parent_id: Id = serde_json::from_value(source["parent_id"].clone())
+					.map_err(|_| Failure::Protocol)?;
+				let parent_bytes = self
+					.request_limited(
+						Method::GET,
+						&format!("/channels/{parent_id}"),
+						None,
+						MAX_CHANNEL_BYTES,
+					)
+					.await?;
+				channel_result(&parent_bytes, guild, Some(parent_id))?;
+				let category = channel_value(&parent_bytes, guild, Some(parent_id))?;
+				if category["type"] != 4 || !category["permission_overwrites"].is_array() {
+					return Err(Failure::Protocol);
+				}
+				(
+					Method::PATCH,
+					path,
+					Some(json!({ "permission_overwrites": category["permission_overwrites"] })),
+				)
+			}
 			Action::Edit { before, after } => {
 				let current = edit_from_value(&source)?;
 				let mut body = json!({});
@@ -728,6 +813,16 @@ impl DiscordApi {
 				}
 				if (before.slowmode != after.slowmode || before.nsfw != after.nsfw)
 					&& !matches!(kind, Some(0 | 2 | 5 | 13 | 15 | 16))
+				{
+					return Err(Failure::Protocol);
+				}
+				if before.auto_archive_duration != after.auto_archive_duration
+					&& (!matches!(kind, Some(0 | 5)) || after.auto_archive_duration.is_none())
+				{
+					return Err(Failure::Protocol);
+				}
+				if before.kind != after.kind
+					&& (!matches!(kind, Some(0 | 5)) || !matches!(after.kind, Some(0 | 5)))
 				{
 					return Err(Failure::Protocol);
 				}
@@ -757,6 +852,9 @@ impl DiscordApi {
 					|| (before.topic != after.topic && current.topic != before.topic)
 					|| (before.slowmode != after.slowmode && current.slowmode != before.slowmode)
 					|| (before.nsfw != after.nsfw && current.nsfw != before.nsfw)
+					|| (before.auto_archive_duration != after.auto_archive_duration
+						&& current.auto_archive_duration != before.auto_archive_duration)
+					|| (before.kind != after.kind && current.kind != before.kind)
 					|| (forum_changed && current.forum != before.forum)
 					|| (voice_changed
 						&& current
@@ -804,6 +902,16 @@ impl DiscordApi {
 				if before.nsfw != after.nsfw {
 					body["nsfw"] = after.nsfw.into();
 				}
+				if before.auto_archive_duration != after.auto_archive_duration
+					&& let Some(minutes) = after.auto_archive_duration
+				{
+					body["default_auto_archive_duration"] = minutes.into();
+				}
+				if before.kind != after.kind
+					&& let Some(new_kind) = after.kind
+				{
+					body["type"] = new_kind.into();
+				}
 				if let (Some(before), Some(after)) = (&before.forum, &after.forum)
 					&& forum_changed
 				{
@@ -820,14 +928,29 @@ impl DiscordApi {
 				format!("/guilds/{guild}/channels"),
 				Some(duplicate_body(&source, name)?),
 			),
-			Action::Create { name, kind } => {
-				let parent = if source["type"] == 4 {
-					json!(channel.to_string())
-				} else {
-					source["parent_id"].clone()
+			Action::Create {
+				name,
+				kind,
+				parent,
+				overwrites,
+			} => {
+				let parent = match parent {
+					model::Patch::Value(id) => json!(id.to_string()),
+					model::Patch::Null => Value::Null,
+					model::Patch::Absent => {
+						if source["type"] == 4 {
+							json!(channel.to_string())
+						} else {
+							source["parent_id"].clone()
+						}
+					}
 				};
 				let mut body = json!({"name":name,"type":kind.wire_kind(),"parent_id":parent});
-				if !parent.is_null() {
+				if !overwrites.is_empty() {
+					body["permission_overwrites"] = Value::Array(overwrites.iter().map(|row| {
+						json!({"id":row.id.to_string(),"type":row.kind,"allow":row.allow.to_string(),"deny":row.deny.to_string()})
+					}).collect());
+				} else if !parent.is_null() {
 					let parent_id: Id =
 						serde_json::from_value(parent).map_err(|_| Failure::Protocol)?;
 					let category = if parent_id == channel {
@@ -880,7 +1003,11 @@ impl DiscordApi {
 				return Err(Failure::Ambiguous);
 			}
 		}
-		let expected = matches!(action, Action::Edit { .. }).then_some(channel);
+		let expected = matches!(
+			action,
+			Action::Edit { .. } | Action::SyncCategoryPermissions
+		)
+		.then_some(channel);
 		let outcome = channel_result(&bytes, guild, expected).map_err(write_failure)?;
 		if let Action::Edit { before, after } = action
 			&& before.overwrites != after.overwrites
@@ -1433,6 +1560,8 @@ pub(crate) mod tests {
 		let action = Action::CreatePrivateThread {
 			name: "Private".into(),
 			invitable: true,
+			auto_archive_duration: 4320,
+			starter_message: None,
 		};
 		let (result, body) = tokio::join!(api.channel_action(Id(2), Id(3), &action), server);
 		assert!(matches!(result, Ok(Outcome::Channel { channel, .. }) if channel.kind == 12));
@@ -1536,7 +1665,13 @@ pub(crate) mod tests {
 		};
 		let (result, ()) = tokio::join!(api.channel_action(Id(2), Id(3), &duplicate), server);
 		assert!(matches!(result, Ok(Outcome::Channel { .. })));
-		for kind in [CreateKind::Text, CreateKind::Voice, CreateKind::Forum] {
+		for kind in [
+			CreateKind::Text,
+			CreateKind::Voice,
+			CreateKind::Stage,
+			CreateKind::Forum,
+			CreateKind::Media,
+		] {
 			for direct_category in [false, true] {
 				for response_kind in [kind.wire_kind(), 4] {
 					let server = async {
@@ -1562,6 +1697,8 @@ pub(crate) mod tests {
 					let create = Action::Create {
 						name: "new".into(),
 						kind,
+						parent: model::Patch::Absent,
+						overwrites: vec![],
 					};
 					let anchor = if direct_category { Id(4) } else { Id(3) };
 					let (result, ()) =
@@ -1601,6 +1738,8 @@ pub(crate) mod tests {
 				topic: "stale topic".into(),
 				slowmode: 30,
 				nsfw: true,
+				auto_archive_duration: None,
+				kind: None,
 				overwrites: edit_from_value(&source()).unwrap().overwrites,
 				forum: None,
 				voice: None,
@@ -1610,6 +1749,8 @@ pub(crate) mod tests {
 				topic: "stale topic".into(),
 				slowmode: 30,
 				nsfw: true,
+				auto_archive_duration: None,
+				kind: None,
 				overwrites: edit_from_value(&source()).unwrap().overwrites,
 				forum: None,
 				voice: None,

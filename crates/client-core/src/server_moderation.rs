@@ -29,6 +29,27 @@ impl State {
 	pub fn can_ban_guild_member(&self, guild: Id, user: Id) -> bool {
 		self.guild_permission(guild, p::BAN_MEMBERS) && self.above_admin_member(guild, user)
 	}
+	/// Ban a member or non-member by snowflake ID (`PUT /guilds/{id}/bans/{user_id}`).
+	/// Enforces normal role hierarchy whenever the target is known in the guild member list.
+	pub fn can_hackban_user(&self, guild: Id, user: Id) -> bool {
+		if user.0 == 0 || !self.guild_permission(guild, p::BAN_MEMBERS) {
+			return false;
+		}
+		let Some(actor) = self.user.as_ref().map(|u| u.id) else {
+			return false;
+		};
+		let Some(owner) = self.permissions.guilds.get(&guild).and_then(|g| g.owner) else {
+			return false;
+		};
+		if user == actor || user == owner {
+			return false;
+		}
+		if self.admin_member(guild, user).is_some() {
+			self.above_admin_member(guild, user)
+		} else {
+			true
+		}
+	}
 	pub fn can_timeout_guild_member(&self, guild: Id, user: Id) -> bool {
 		self.guild_permission(guild, p::MODERATE_MEMBERS)
 			&& self.above_admin_member(guild, user)
@@ -120,7 +141,7 @@ impl State {
 			}
 			m::Action::Change { user, change, .. } => match change {
 				m::Change::Kick => self.can_kick_guild_member(guild, *user),
-				m::Change::Ban { .. } => self.can_ban_guild_member(guild, *user),
+				m::Change::Ban { .. } => self.can_hackban_user(guild, *user),
 				m::Change::Timeout { until } => {
 					self.can_timeout_guild_member(guild, *user)
 						&& until.is_none_or(|until| {

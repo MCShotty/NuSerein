@@ -876,6 +876,24 @@ impl MessagingUi {
 		if let Some(channel) = self.channel_menu.voice_status_requested.take() {
 			self.open_voice_status_editor(state, channel);
 		}
+		if self.revealed_spoiler_generation != state.generation {
+			self.revealed_spoiler_channels.clear();
+			self.revealed_spoiler_generation = state.generation;
+		}
+		if let Some((channel, on)) = self.channel_menu.spoiler_toggle_requested.take() {
+			match self.channel_preferences.set_spoiler_channel(channel, on) {
+				model::PreferenceEdit::Changed => {
+					self.channel_preferences_changed = true;
+					if on {
+						self.revealed_spoiler_channels.remove(&channel);
+					}
+				}
+				model::PreferenceEdit::CapacityReached => {
+					self.channel_menu.report_capacity(state.generation);
+				}
+				model::PreferenceEdit::Unchanged => {}
+			}
+		}
 		self.show_voice_status_dialog(&ctx, state, &mut commands);
 		self.show_topic_modal(&ctx, state);
 		self.show_attachment_edit_dialog(&ctx, state);
@@ -922,12 +940,32 @@ impl MessagingUi {
 			self.community_ui
 				.open_create_event(state, guild, &mut commands);
 		}
-		self.community_ui.show(&ctx, state, &mut commands);
+		self.community_ui
+			.show(&ctx, state, &mut commands, &mut self.avatars);
 		if let Some(guild) = self.server_menu.browse_requested.take() {
 			self.browse_channels.open(state, guild);
 		}
 		if let Some((guild, action)) = self.server_menu.channel_preferences_requested.take() {
 			commands.extend(state.request_personal_channel_action(guild, action));
+		}
+		if let Some(guild) = self.server_menu.profile_requested.take() {
+			self.settings
+				.open_server_profile(state, guild, &mut commands);
+		}
+		if let Some(guild) = self.server_menu.privacy_requested.take() {
+			self.settings.open_server_privacy(guild);
+		}
+		if let Some(guild) = self.server_menu.create_channel_requested.take() {
+			self.guild = Some(guild);
+			self.channel_menu.open_create_channel(state, guild);
+		}
+		if let Some(guild) = self.server_menu.create_category_requested.take() {
+			self.guild = Some(guild);
+			self.channel_menu.open_create_category(state, guild);
+		}
+		if let Some(guild) = self.server_menu.boost_requested.take() {
+			self.guild = Some(guild);
+			self.boost_overview = Some((state.generation, guild));
 		}
 		self.browse_channels.sync(state, self.guild);
 		if self.navigation_browser != state.browse_channels {
@@ -1203,8 +1241,13 @@ impl MessagingUi {
 						(browse_shortcuts, self.show_hidden_channels),
 						&mut self.channel_menu,
 						&mut self.onboarding,
+						&mut self.avatars,
 						&mut commands,
 					);
+					return;
+				}
+				if state.member_guide.open && state.member_guide.guild == self.guild {
+					member_guide::show_inline(ui, state, &mut self.avatars, &mut commands);
 					return;
 				}
 				let (_, workspace_alpha) = design::destination_transition(
@@ -1315,6 +1358,91 @@ impl MessagingUi {
 					});
 					return;
 				};
+				if self.channel_preferences.is_spoiler_channel(channel)
+					&& !self.revealed_spoiler_channels.contains(&channel)
+				{
+					let channel_name = state
+						.channel(channel)
+						.map_or_else(String::new, |c| c.name.clone());
+					ui.add_space((ui.available_height() * 0.24).max(24.0));
+					ui.vertical_centered(|ui| {
+						egui::Frame::new()
+							.fill(colors.raised)
+							.stroke(egui::Stroke::new(1.0, colors.border))
+							.corner_radius(12)
+							.inner_margin(24)
+							.show(ui, |ui| {
+								ui.set_max_width(440.0);
+								ui.vertical_centered(|ui| {
+									crate::icons::inline(
+										ui,
+										crate::icons::Icon::EyeSlash,
+										32.0,
+										colors.muted,
+									);
+									ui.add_space(8.0);
+									ui.label(
+										design::semibold(
+											ui,
+											crate::i18n::translate_args(
+												"spoiler-channel-gate-title",
+												&[("channel", &channel_name)],
+											),
+											18.0,
+										)
+										.color(colors.text_strong),
+									);
+									ui.add_space(6.0);
+									ui.add(
+										egui::Label::new(
+											RichText::new(crate::i18n::translate(
+												"spoiler-channel-gate-description",
+											))
+											.color(colors.muted),
+										)
+										.wrap(),
+									);
+									ui.add_space(14.0);
+									ui.horizontal(|ui| {
+										if design::button(
+											ui,
+											&crate::i18n::translate("spoiler-channel-gate-reveal"),
+											design::ButtonKind::Primary,
+										)
+										.clicked()
+										{
+											if self.revealed_spoiler_channels.len()
+												>= model::ChannelPreferences::MAX_ENTRIES
+												&& let Some(first) = self
+													.revealed_spoiler_channels
+													.iter()
+													.next()
+													.copied()
+											{
+												self.revealed_spoiler_channels.remove(&first);
+											}
+											self.revealed_spoiler_channels.insert(channel);
+										}
+										if design::button(
+											ui,
+											&crate::i18n::translate(
+												"channel-menu-context-unmark-spoiler",
+											),
+											design::ButtonKind::Outline,
+										)
+										.clicked() && self
+											.channel_preferences
+											.set_spoiler_channel(channel, false)
+											== model::PreferenceEdit::Changed
+										{
+											self.channel_preferences_changed = true;
+										}
+									});
+								});
+							});
+					});
+					return;
+				}
 				if selected_voice {
 					if !self.voice_chat_open {
 						self.voice_channel(ui, state, channel, &mut commands);
@@ -2705,8 +2833,14 @@ impl MessagingUi {
 				state.dismiss_send_throttle();
 			}
 		}
-		self.onboarding.show(&ctx, state, &mut commands);
-		member_guide::show(&ctx, state, &mut self.avatars, &mut commands);
+		self.onboarding
+			.show(&ctx, state, &mut self.avatars, &mut commands);
+		if !(state.member_guide.open
+			&& state.member_guide.guild == self.guild
+			&& !browsing_channels)
+		{
+			member_guide::show(&ctx, state, &mut self.avatars, &mut commands);
+		}
 		self.show_soundboard_modal(&ctx, state, &mut commands);
 		self.show_voice_pip(&ctx, state, &mut commands);
 		if !settings_open
@@ -2817,6 +2951,7 @@ fn guild_banner_renders_taller_with_bottom_fade_and_unified_boost_card() {
 			boost_progress_visible: model::Patch::Absent,
 			boost_tier_override: model::Patch::Absent,
 			boost_game_servers: model::Patch::Absent,
+			features_mask: model::Patch::Absent,
 			default_message_notifications: model::Patch::Absent,
 			name: model::Patch::Absent,
 			icon: model::Patch::Absent,

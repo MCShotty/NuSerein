@@ -143,6 +143,7 @@ mod server_access;
 mod server_admin;
 mod server_audit_log;
 mod server_automod;
+mod server_extras;
 mod server_integrations;
 mod server_invite;
 mod server_invites;
@@ -356,6 +357,9 @@ pub struct MessagingUi {
 	pub channel_preferences_reload: bool,
 	pub channel_preferences_save_pending: bool,
 	pub channel_preferences_status: &'static str,
+	/// Session-only spoiler-channel reveals (`[local/UI]`), bounded to 256 IDs and cleared on session change.
+	revealed_spoiler_channels: std::collections::BTreeSet<Id>,
+	revealed_spoiler_generation: u64,
 	/// Saved per-server channels still need to reach this session's navigation memory.
 	last_channels_seed: bool,
 	last_channel_recorded: Option<Id>,
@@ -1200,6 +1204,20 @@ impl MessagingUi {
 		result: Result<Option<(String, egui::ColorImage)>, &'static str>,
 	) {
 		self.join_server.accept_icon(ctx, request, result);
+	}
+	pub fn take_event_cover_request(&mut self) -> Option<(u64, Id, u64)> {
+		self.community_ui.take_event_cover_request()
+	}
+	pub fn event_cover_active(&self, scope: (u64, Id, u64)) -> bool {
+		self.community_ui.event_cover_active(scope)
+	}
+	pub fn accept_event_cover(
+		&mut self,
+		ctx: &egui::Context,
+		scope: (u64, Id, u64),
+		result: Result<Option<(String, egui::ColorImage)>, &'static str>,
+	) {
+		self.community_ui.accept_event_cover(ctx, scope, result);
 	}
 	pub fn timeline_reflows(&self) -> (u64, u64) {
 		(

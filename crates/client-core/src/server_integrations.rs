@@ -22,6 +22,21 @@ impl State {
 					})
 				})
 	}
+	/// Allows choosing a webhook avatar when editing an existing webhook (`Some`) or drafting a new one (`None`).
+	pub fn can_choose_webhook_avatar(&self, guild: Id, webhook: Option<Id>) -> bool {
+		match webhook {
+			Some(id) => self.can_set_webhook_avatar(guild, id),
+			None => {
+				self.can_manage_guild_webhooks(guild)
+					|| self
+						.server_admin
+						.integrations
+						.as_ref()
+						.and_then(|page| page.channel)
+						.is_some_and(|channel| self.can_manage_webhook_channel(guild, channel))
+			}
+		}
+	}
 
 	pub fn can_manage_command_permissions(&self, guild: Id) -> bool {
 		self.guild_permission(guild, p::MANAGE_GUILD | p::MANAGE_ROLES)
@@ -260,12 +275,18 @@ pub(crate) fn expected(action: &Action, page: &Snapshot) -> bool {
 				})
 			}) && page.integrations.is_none()
 		}
-		Action::CreateWebhook { channel, name, .. } => {
+		Action::CreateWebhook {
+			channel,
+			name,
+			avatar,
+			..
+		} => {
 			page.webhooks.as_ref().is_some_and(|items| {
 				items.iter().any(|item| {
 					item.kind == 1
 						&& item.channel == Some(*channel)
 						&& item.name.as_ref() == Some(name)
+						&& (avatar.is_none() || item.avatar.is_some())
 				})
 			}) && page.integrations.is_none()
 		}
@@ -694,7 +715,8 @@ mod tests {
 			&Action::CreateWebhook {
 				scope: None,
 				channel: Id(999),
-				name: "News".into()
+				name: "News".into(),
+				avatar: None,
 			}
 		));
 		let Command::ServerAdmin { request, .. } = state

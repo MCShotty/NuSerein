@@ -30,25 +30,46 @@ impl DiscordApi {
 
 	/// Active posts of one forum. The gateway only syncs joined threads, so the list is fetched.
 	///
-	/// The per-forum search route is unofficial normal-account client behavior.
+	/// The per-forum search route and `name=`/`tag=` query params are unofficial normal-account client behavior.
 	pub(super) async fn forum_posts(
 		&self,
 		parent: Id,
 		guild: Id,
 		offset: usize,
+		name: Option<&str>,
+		tag: Option<Id>,
 	) -> Result<Page, Failure> {
-		if parent.0 == 0 || guild.0 == 0 || offset > model::forum::MAX_POSTS {
+		if parent.0 == 0
+			|| guild.0 == 0
+			|| offset > model::forum::MAX_POSTS
+			|| name.is_some_and(|n| n.chars().count() > 100 || n.chars().any(char::is_control))
+			|| tag.is_some_and(|t| t.0 == 0)
+		{
 			return Err(Failure::Protocol);
 		}
 
-		self.searched_posts(parent, guild, offset).await
+		self.searched_posts(parent, guild, offset, name, tag).await
 	}
 
-	async fn searched_posts(&self, parent: Id, guild: Id, offset: usize) -> Result<Page, Failure> {
-		let path = format!(
+	async fn searched_posts(
+		&self,
+		parent: Id,
+		guild: Id,
+		offset: usize,
+		name: Option<&str>,
+		tag: Option<Id>,
+	) -> Result<Page, Failure> {
+		let mut path = format!(
 			"/channels/{parent}/threads/search?archived=false&sort_by=last_message_time&sort_order=desc&limit={}&offset={offset}",
 			model::forum::PAGE_SIZE
 		);
+		if let Some(name) = name.map(str::trim).filter(|s| !s.is_empty()) {
+			path.push_str("&name=");
+			percent_encode_query(&mut path, name);
+		}
+		if let Some(tag) = tag {
+			path.push_str(&format!("&tag={tag}"));
+		}
 
 		let bytes = self
 			.request_limited(Method::GET, &path, None, discord_protocol::forum::MAX_WIRE)
@@ -78,6 +99,17 @@ impl DiscordApi {
 		reply
 			.into_page(parent, guild)
 			.map_err(|_| Failure::Protocol)
+	}
+}
+
+fn percent_encode_query(out: &mut String, input: &str) {
+	for &byte in input.as_bytes() {
+		if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+			out.push(byte as char);
+		} else {
+			use std::fmt::Write;
+			let _ = write!(out, "%{byte:02X}");
+		}
 	}
 }
 
@@ -183,6 +215,8 @@ mod tests {
 				parent: Id(2),
 				guild: Id(1),
 				offset: 0,
+				name: None,
+				tag: None,
 				request: 4,
 			})
 			.await
@@ -193,7 +227,7 @@ mod tests {
 			assert_eq!(page.threads[0].id, Id(9));
 			assert!(page.more);
 
-			let exhausted = api.forum_posts(Id(2), Id(1), 25).await.unwrap();
+			let exhausted = api.forum_posts(Id(2), Id(1), 25, None, None).await.unwrap();
 
 			assert!(exhausted.threads.is_empty());
 			assert!(!exhausted.more);
@@ -221,7 +255,7 @@ mod tests {
 			});
 
 			assert!(matches!(
-				api.forum_posts(Id(2), Id(1), 0).await,
+				api.forum_posts(Id(2), Id(1), 0, None, None).await,
 				Err(Failure::RateLimited)
 			));
 			let route = crate::rate_limits::Route::new(&Method::GET, &search_route(0));
@@ -249,7 +283,7 @@ mod tests {
 				.await;
 			});
 			assert!(matches!(
-				api.forum_posts(Id(2), Id(1), 0).await,
+				api.forum_posts(Id(2), Id(1), 0, None, None).await,
 				Err(Failure::Protocol)
 			));
 			server.await.unwrap();
@@ -274,7 +308,7 @@ mod tests {
 			});
 
 			assert!(matches!(
-				api.forum_posts(Id(2), Id(1), 25).await,
+				api.forum_posts(Id(2), Id(1), 25, None, None).await,
 				Err(Failure::Protocol)
 			));
 
@@ -301,7 +335,7 @@ mod tests {
 			});
 
 			assert!(matches!(
-				api.forum_posts(Id(2), Id(1), 0).await,
+				api.forum_posts(Id(2), Id(1), 0, None, None).await,
 				Err(Failure::Forbidden)
 			));
 
@@ -317,17 +351,17 @@ mod tests {
 		let api = create_api(&listener).await;
 
 		assert!(matches!(
-			api.forum_posts(Id(0), Id(1), 0).await,
+			api.forum_posts(Id(0), Id(1), 0, None, None).await,
 			Err(Failure::Protocol)
 		));
 
 		assert!(matches!(
-			api.forum_posts(Id(2), Id(0), 0).await,
+			api.forum_posts(Id(2), Id(0), 0, None, None).await,
 			Err(Failure::Protocol)
 		));
 
 		assert!(matches!(
-			api.forum_posts(Id(2), Id(1), model::forum::MAX_POSTS + 1)
+			api.forum_posts(Id(2), Id(1), model::forum::MAX_POSTS + 1, None, None)
 				.await,
 			Err(Failure::Protocol)
 		));

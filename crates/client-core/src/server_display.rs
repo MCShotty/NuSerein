@@ -24,6 +24,7 @@ struct BoostDisplay {
 	progress_visible: Option<bool>,
 	tier_override: Option<bool>,
 	game_servers: Option<bool>,
+	features: Option<u32>,
 }
 
 /// Boost Goal display rule from archived Discord Canary 681713. Not a public API contract.
@@ -105,6 +106,45 @@ impl State {
 			.and_then(|value| value.tier)
 	}
 
+	pub fn guild_has_feature(&self, guild: Id, feature: u32) -> bool {
+		if self.guild(guild).is_none() {
+			return false;
+		}
+		if self
+			.server_display
+			.boosts
+			.get(&guild)
+			.and_then(|value| value.features)
+			.is_some_and(|mask| mask & feature != 0)
+		{
+			return true;
+		}
+		self.server_settings
+			.snapshot
+			.as_ref()
+			.filter(|settings| settings.guild == guild)
+			.is_some_and(|settings| {
+				model::guild_features_mask(settings.features.iter().map(String::as_str)) & feature
+					!= 0
+			})
+	}
+
+	/// Documented Discord maximum voice bitrate (bps) for a guild based on boost tier and VIP_REGIONS.
+	pub fn max_voice_bitrate(&self, guild: Id, stage: bool) -> u32 {
+		if stage {
+			return 64_000;
+		}
+		if self.guild_has_feature(guild, model::GUILD_FEATURE_VIP_REGIONS) {
+			return 384_000;
+		}
+		match self.server_boost_tier(guild) {
+			Some(3) => 384_000,
+			Some(2) => 256_000,
+			Some(1) => 128_000,
+			_ => 96_000,
+		}
+	}
+
 	pub fn sidebar_boost_count(&self, guild: Id) -> Option<u32> {
 		self.guild(guild)?;
 		let display = self.server_display.boosts.get(&guild)?;
@@ -157,11 +197,17 @@ impl State {
 		};
 		let tier_override = merge(patch.boost_tier_override.clone(), before.tier_override);
 		let game_servers = merge(patch.boost_game_servers.clone(), before.game_servers);
+		let features = match patch.features_mask {
+			Patch::Value(mask) => Some(mask),
+			Patch::Null => None,
+			Patch::Absent => before.features,
+		};
 		if count.is_none()
 			&& tier.is_none()
 			&& progress_visible.is_none()
 			&& tier_override.is_none()
 			&& game_servers.is_none()
+			&& features.is_none()
 		{
 			if self.server_display.boosts.remove(&patch.id).is_some() {
 				self.navigation_index.bytes.set(None);
@@ -182,6 +228,7 @@ impl State {
 					progress_visible,
 					tier_override,
 					game_servers,
+					features,
 				},
 			);
 			if existing.is_none() {
@@ -306,6 +353,7 @@ impl State {
 					boost_progress_visible: model::Patch::Absent,
 					boost_tier_override: model::Patch::Absent,
 					boost_game_servers: model::Patch::Absent,
+					features_mask: model::Patch::Absent,
 					id,
 					name: if name {
 						Patch::Value(guild.name.clone())
@@ -403,6 +451,7 @@ mod tests {
 			boost_progress_visible: model::Patch::Absent,
 			boost_tier_override: model::Patch::Absent,
 			boost_game_servers: model::Patch::Absent,
+			features_mask: model::Patch::Absent,
 			id: Id(id),
 			name,
 			icon,

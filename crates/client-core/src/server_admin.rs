@@ -133,6 +133,9 @@ pub struct View {
 	pub audit_limit_reached: bool,
 	pub integrations: Option<model::server_integrations::Snapshot>,
 	pub invites: Option<model::server_invites::Snapshot>,
+	pub vanity: Option<model::server_extras::VanityUrl>,
+	pub widget: Option<model::server_extras::WidgetSettings>,
+	pub templates: Option<model::server_extras::TemplatesSnapshot>,
 	pub roles: Option<model::server_roles::Catalog>,
 	pub selected_role: Option<Id>,
 	pub member_role_filter: Option<Id>,
@@ -160,6 +163,7 @@ pub struct View {
 	/// One boxed transport command, including payloads omitted from the reconciliation copy.
 	transport_action_bytes: usize,
 	prune_days: Option<u8>,
+	prune_roles: Vec<Id>,
 }
 impl View {
 	pub fn ban_read_pending(&self, guild: Id) -> bool {
@@ -377,13 +381,38 @@ impl State {
 	pub fn can_open_invite_settings(&self, guild: Id) -> bool {
 		self.can_manage_guild(guild)
 	}
-	pub fn can_revoke_guild_invite(&self, guild: Id, code: &str) -> bool {
-		self.can_open_invite_settings(guild)
+	pub fn can_open_channel_invites(&self, guild: Id, channel: Id) -> bool {
+		self.channel(channel).is_some_and(|row| {
+			row.guild == Some(guild) && matches!(row.kind, 0 | 2 | 5 | 13 | 15 | 16)
+		}) && self.can_manage_channel(channel)
+	}
+	pub(crate) fn can_retain_channel_invites(&self, guild: Id) -> bool {
+		let scope = match &self.server_admin.action {
+			Some(Action::Invites(action)) => action.scope(),
+			_ => self
+				.server_admin
+				.invites
+				.as_ref()
+				.and_then(|page| page.channel),
+		};
+		scope.is_some_and(|channel| self.can_open_channel_invites(guild, channel))
+	}
+	pub fn can_revoke_invite(&self, guild: Id, channel: Option<Id>, code: &str) -> bool {
+		let allowed = match channel {
+			Some(channel) => self.can_open_channel_invites(guild, channel),
+			None => self.can_open_invite_settings(guild),
+		};
+		allowed
 			&& self.server_admin.guild == Some(guild)
 			&& model::server_invites::valid_code(code)
 			&& self.server_admin.invites.as_ref().is_some_and(|page| {
-				page.guild == guild && page.items.iter().any(|invite| invite.code == code)
+				page.guild == guild
+					&& page.channel == channel
+					&& page.items.iter().any(|invite| invite.code == code)
 			})
+	}
+	pub fn can_revoke_guild_invite(&self, guild: Id, code: &str) -> bool {
+		self.can_revoke_invite(guild, None, code)
 	}
 	pub fn can_pause_guild_invites(&self, guild: Id) -> bool {
 		self.can_open_invite_settings(guild)
@@ -392,13 +421,41 @@ impl State {
 				.server_admin
 				.invites
 				.as_ref()
-				.is_some_and(|page| page.guild == guild)
+				.is_some_and(|page| page.guild == guild && page.channel.is_none())
+	}
+	pub fn can_edit_vanity_url(&self, guild: Id) -> bool {
+		self.can_manage_guild(guild)
+			&& self.guild_has_feature(guild, model::GUILD_FEATURE_VANITY_URL)
+	}
+	fn extras_action_allowed(&self, guild: Id, action: &model::server_extras::Action) -> bool {
+		use model::server_extras::Action as ExtrasAction;
+		match action {
+			ExtrasAction::LoadVanity => self.can_manage_guild(guild),
+			ExtrasAction::SaveVanity { .. } => self.can_edit_vanity_url(guild),
+			ExtrasAction::LoadWidget => self.can_manage_guild(guild),
+			ExtrasAction::SaveWidget { channel_id, .. } => {
+				self.can_manage_guild(guild)
+					&& channel_id.is_none_or(|id| {
+						self.channel(id)
+							.is_some_and(|ch| ch.guild == Some(guild) && ch.kind != 4)
+					})
+			}
+			ExtrasAction::LoadTemplates
+			| ExtrasAction::CreateTemplate { .. }
+			| ExtrasAction::SyncTemplate { .. }
+			| ExtrasAction::DeleteTemplate { .. } => self.can_manage_guild(guild),
+		}
 	}
 	fn invite_action_allowed(&self, guild: Id, action: &model::server_invites::Action) -> bool {
 		match action {
-			model::server_invites::Action::Load => self.can_open_invite_settings(guild),
-			model::server_invites::Action::Revoke { code } => {
-				self.can_revoke_guild_invite(guild, code)
+			model::server_invites::Action::Load { channel: None } => {
+				self.can_open_invite_settings(guild)
+			}
+			model::server_invites::Action::Load {
+				channel: Some(channel),
+			} => self.can_open_channel_invites(guild, *channel),
+			model::server_invites::Action::Revoke { channel, code } => {
+				self.can_revoke_invite(guild, *channel, code)
 			}
 			model::server_invites::Action::SetPaused { .. } => self.can_pause_guild_invites(guild),
 		}
@@ -685,15 +742,20 @@ impl State {
 			Action::AuditLog(query) => self.audit_log_action_allowed(guild, query),
 			Action::Roles(action) => self.role_action_allowed(guild, action),
 			Action::Invites(action) => self.invite_action_allowed(guild, action),
+			Action::Extras(action) => self.extras_action_allowed(guild, action),
 			Action::Integrations(action) => self.integration_action_allowed(guild, action),
 			Action::CommandPermissions(action) => {
 				self.command_permissions_action_allowed(guild, action)
 			}
 			Action::LoadEmojis => self.can_open_emoji_settings(guild),
 			Action::CreateEmoji { .. } => self.can_create_guild_emoji(guild),
-			Action::RenameEmoji { id, .. } | Action::DeleteEmoji { id } => {
+			Action::RenameEmoji { id, roles, .. } => {
 				self.can_edit_guild_emoji(guild, *id)
+					&& roles
+						.as_ref()
+						.is_none_or(|roles| roles.iter().all(|role| *role != guild))
 			}
+			Action::DeleteEmoji { id } => self.can_edit_guild_emoji(guild, *id),
 			Action::LoadStickers => self.can_open_sticker_settings(guild),
 			Action::CreateSticker { .. } => self.can_create_guild_sticker(guild),
 			Action::EditSticker { id, .. } | Action::DeleteSticker { id } => {
@@ -707,10 +769,15 @@ impl State {
 			Action::SetRole { user, role, .. } => self.can_edit_member_role(guild, *user, *role),
 			Action::SetNickname { user, .. } => self.can_edit_guild_nickname(guild, *user),
 			Action::Kick { user } => self.can_kick_guild_member(guild, *user),
-			Action::Prune { days, execute } => {
+			Action::Prune {
+				days,
+				include_roles,
+				execute,
+			} => {
 				self.can_prune_guild(guild)
 					&& (!execute
 						|| (self.server_admin.prune_days == Some(*days)
+							&& self.server_admin.prune_roles == *include_roles
 							&& self.server_admin.pruned.is_some()))
 			}
 			Action::ShowMembers { .. } => self.can_show_members_in_channel_list(guild),
@@ -720,14 +787,31 @@ impl State {
 		match &mut action {
 			Action::Roles(action) => action.normalize(),
 			Action::Invites(action) => action.normalize(),
+			Action::Extras(action) => action.normalize(),
 			Action::Integrations(action) => action.normalize(),
+			Action::Prune { include_roles, .. } => {
+				include_roles.retain(|id| id.0 != 0);
+				include_roles.sort_unstable();
+				include_roles.dedup();
+				include_roles.truncate(model::server_admin::MAX_PRUNE_ROLES);
+				include_roles.shrink_to_fit();
+			}
 			Action::LoadMembers(query) => query.search.shrink_to_fit(),
 			Action::SetNickname { nick, .. } => nick.shrink_to_fit(),
 			Action::CreateEmoji { name, image } => {
 				name.shrink_to_fit();
 				image.shrink_to_fit();
 			}
-			Action::RenameEmoji { name, .. } => name.shrink_to_fit(),
+			Action::RenameEmoji { name, roles, .. } => {
+				name.shrink_to_fit();
+				if let Some(roles) = roles {
+					roles.retain(|id| id.0 != 0 && *id != guild);
+					roles.sort_unstable();
+					roles.dedup();
+					roles.truncate(model::server_admin::MAX_EMOJI_ROLES);
+					roles.shrink_to_fit();
+				}
+			}
 			Action::CreateSticker {
 				name,
 				description,
@@ -1167,8 +1251,13 @@ impl State {
 				!self.command_permissions_action_allowed(event.guild, action)
 			} else if let Action::Integrations(action) = action {
 				!self.integration_action_allowed(event.guild, action)
-			} else if matches!(action, Action::Invites(_)) {
-				!self.can_open_invite_settings(event.guild)
+			} else if let Action::Invites(action) = action {
+				!match action.scope() {
+					Some(channel) => self.can_open_channel_invites(event.guild, channel),
+					None => self.can_open_invite_settings(event.guild),
+				}
+			} else if matches!(action, Action::Extras(_)) {
+				!self.can_manage_guild(event.guild)
 			} else if matches!(action, Action::Roles(_)) {
 				!self.can_open_role_settings(event.guild)
 					|| matches!(
@@ -1416,15 +1505,45 @@ impl State {
 			}
 			(Some(Action::Invites(action)), Outcome::Invites(snapshot)) => {
 				snapshot.guild == event.guild
+					&& snapshot.channel == action.scope()
 					&& match action {
-						model::server_invites::Action::Load => true,
-						model::server_invites::Action::Revoke { code } => {
+						model::server_invites::Action::Load { .. } => true,
+						model::server_invites::Action::Revoke { code, .. } => {
 							snapshot.items.iter().all(|invite| invite.code != *code)
 						}
 						model::server_invites::Action::SetPaused { paused } => {
 							snapshot.paused() == *paused
 						}
 					}
+			}
+			(Some(Action::Extras(action)), Outcome::Extras(result)) => {
+				use model::server_extras::{Action as E, Result as R};
+				match (action, result) {
+					(E::LoadVanity, R::Vanity(v)) => v.guild == event.guild && v.valid(),
+					(E::SaveVanity { code }, R::Vanity(v)) => {
+						v.guild == event.guild && v.valid() && v.code == *code
+					}
+					(E::LoadWidget, R::Widget(w)) => w.guild == event.guild && w.valid(),
+					(
+						E::SaveWidget {
+							enabled,
+							channel_id,
+						},
+						R::Widget(w),
+					) => {
+						w.guild == event.guild
+							&& w.valid() && w.enabled == *enabled
+							&& w.channel_id == *channel_id
+					}
+					(
+						E::LoadTemplates
+						| E::CreateTemplate { .. }
+						| E::SyncTemplate { .. }
+						| E::DeleteTemplate { .. },
+						R::Templates(t),
+					) => t.guild == event.guild && t.valid(),
+					_ => false,
+				}
 			}
 			(Some(Action::Roles(action)), Outcome::Roles(result)) => match (action, result) {
 				(
@@ -1439,6 +1558,17 @@ impl State {
 							role == event.guild
 								|| page.items.iter().all(|member| member.roles.contains(&role))
 						})
+				}
+				(
+					model::server_roles::Action::AddMembers { role, users },
+					model::server_roles::Result::MembersAdded {
+						role: returned,
+						users: added,
+					},
+				) => {
+					role == returned
+						&& added.len() <= users.len()
+						&& added.iter().all(|user| users.contains(user))
 				}
 				(
 					model::server_roles::Action::Load
@@ -1664,6 +1794,11 @@ impl State {
 				}
 			}
 			Outcome::Invites(snapshot) => self.server_admin.invites = Some(snapshot),
+			Outcome::Extras(result) => match result {
+				model::server_extras::Result::Vanity(v) => self.server_admin.vanity = Some(v),
+				model::server_extras::Result::Widget(w) => self.server_admin.widget = Some(w),
+				model::server_extras::Result::Templates(t) => self.server_admin.templates = Some(t),
+			},
 			Outcome::Roles(result) => match result {
 				model::server_roles::Result::Catalog { catalog, selected } => {
 					self.apply_roles_catalog(catalog, selected)
@@ -1672,6 +1807,23 @@ impl State {
 					self.server_admin.member_role_filter = role;
 					self.server_admin.member_page_current = false;
 					self.server_admin.members = Some(page);
+				}
+				model::server_roles::Result::MembersAdded { role, users } => {
+					let mut newly_added = 0u64;
+					if let Some(page) = &mut self.server_admin.members {
+						for member in &mut page.items {
+							if users.contains(&member.user.id) && !member.roles.contains(&role) {
+								member.roles.push(role);
+								newly_added = newly_added.saturating_add(1);
+							}
+						}
+					}
+					if let Some(catalog) = &mut self.server_admin.roles
+						&& let Some(entry) = catalog.items.iter_mut().find(|item| item.id == role)
+						&& let Some(count) = &mut entry.member_count
+					{
+						*count = count.saturating_add(newly_added);
+					}
 				}
 			},
 			Outcome::Emojis(page) => {
@@ -1831,13 +1983,20 @@ impl State {
 			}
 			Outcome::Pruned(count) => {
 				self.server_admin.pruned = count;
-				self.server_admin.prune_days = match &action {
+				match &action {
 					Some(Action::Prune {
 						days,
+						include_roles,
 						execute: false,
-					}) => Some(*days),
-					_ => None,
-				};
+					}) => {
+						self.server_admin.prune_days = Some(*days);
+						self.server_admin.prune_roles.clone_from(include_roles);
+					}
+					_ => {
+						self.server_admin.prune_days = None;
+						self.server_admin.prune_roles.clear();
+					}
+				}
 			}
 			Outcome::ChannelList(enabled) => {
 				if let Some(page) = &mut self.server_admin.members {
@@ -1862,8 +2021,12 @@ impl State {
 					) | Action::Community(model::community_admin::Action::Load(_))
 					| Action::LoadStickers
 					| Action::LoadSounds
-					| Action::Invites(model::server_invites::Action::Load)
-					| Action::Integrations(model::server_integrations::Action::Load { .. })
+					| Action::Invites(model::server_invites::Action::Load { .. })
+					| Action::Extras(
+						model::server_extras::Action::LoadVanity
+							| model::server_extras::Action::LoadWidget
+							| model::server_extras::Action::LoadTemplates
+					) | Action::Integrations(model::server_integrations::Action::Load { .. })
 					| Action::CommandPermissions(model::command_permissions::Action::Load { .. })
 					| Action::LoadMembers(_)
 					| Action::Roles(model::server_roles::Action::Load)
@@ -1884,6 +2047,7 @@ mod invite_tests {
 	fn page() -> Snapshot {
 		Snapshot {
 			guild: Id(2),
+			channel: None,
 			items: vec![Invite {
 				code: "synthetic_code".into(),
 				inviter: None,
@@ -1969,7 +2133,7 @@ mod invite_tests {
 		let settings = state.load_server_settings(Id(2)).unwrap();
 		let settings_key = ReadKey::of(&settings, state.generation).unwrap();
 		let old = state
-			.request_server_admin(Id(2), Action::Invites(InviteAction::Load))
+			.request_server_admin(Id(2), Action::Invites(InviteAction::Load { channel: None }))
 			.unwrap();
 		let old_key = ReadKey::of(&old, state.generation).unwrap();
 		assert!(state.admin_read_scopes().contains(old_key));
@@ -2003,6 +2167,7 @@ mod invite_tests {
 			.request_server_admin(
 				Id(2),
 				Action::Invites(InviteAction::Revoke {
+					channel: None,
 					code: "synthetic_code".into(),
 				}),
 			)
@@ -2100,7 +2265,7 @@ mod invite_tests {
 			let mut state = state();
 			assert!(!state.can_revoke_guild_invite(Id(2), "unknown"));
 			let Command::ServerAdmin { guild, request, .. } = state
-				.request_server_admin(Id(2), Action::Invites(InviteAction::Load))
+				.request_server_admin(Id(2), Action::Invites(InviteAction::Load { channel: None }))
 				.unwrap()
 			else {
 				panic!()
@@ -2111,7 +2276,7 @@ mod invite_tests {
 			deliver(&mut state, guild, request, Ok(Outcome::Invites(page())));
 			assert!(state.server_admin.invites.is_none());
 			let Command::ServerAdmin { guild, request, .. } = state
-				.request_server_admin(Id(2), Action::Invites(InviteAction::Load))
+				.request_server_admin(Id(2), Action::Invites(InviteAction::Load { channel: None }))
 				.unwrap()
 			else {
 				panic!()
@@ -2137,6 +2302,7 @@ mod invite_tests {
 		{
 			let mut state = state();
 			let revoke = Action::Invites(InviteAction::Revoke {
+				channel: None,
 				code: "synthetic_code".into(),
 			});
 			let Command::ServerAdmin { guild, request, .. } =
@@ -2148,7 +2314,7 @@ mod invite_tests {
 			assert!(state.server_admin.needs_refresh);
 			assert!(state.request_server_admin(guild, revoke.clone()).is_none());
 			let Command::ServerAdmin { request, .. } = state
-				.request_server_admin(guild, Action::Invites(InviteAction::Load))
+				.request_server_admin(guild, Action::Invites(InviteAction::Load { channel: None }))
 				.unwrap()
 			else {
 				panic!()
@@ -2424,6 +2590,7 @@ mod sound_tests {
 		Action::CreateSound {
 			name: "Air horn".into(),
 			emoji: String::new(),
+			emoji_id: None,
 			volume: 80,
 			content_type: "audio/ogg".into(),
 			file: b"OggS".to_vec(),
@@ -2470,6 +2637,7 @@ mod sound_tests {
 			Action::CreateSound {
 				name: "x".into(),
 				emoji: String::new(),
+				emoji_id: None,
 				volume: 80,
 				content_type: "audio/ogg".into(),
 				file: b"OggS".to_vec(),
@@ -2477,6 +2645,7 @@ mod sound_tests {
 			Action::CreateSound {
 				name: "Air horn".into(),
 				emoji: String::new(),
+				emoji_id: None,
 				volume: 101,
 				content_type: "audio/ogg".into(),
 				file: b"OggS".to_vec(),
@@ -2484,6 +2653,7 @@ mod sound_tests {
 			Action::CreateSound {
 				name: "Air horn".into(),
 				emoji: String::new(),
+				emoji_id: None,
 				volume: 80,
 				content_type: "audio/wav".into(),
 				file: b"RIFF".to_vec(),
@@ -2491,6 +2661,7 @@ mod sound_tests {
 			Action::CreateSound {
 				name: "Air horn".into(),
 				emoji: String::new(),
+				emoji_id: None,
 				volume: 80,
 				content_type: "audio/ogg".into(),
 				file: Vec::new(),
@@ -2499,6 +2670,7 @@ mod sound_tests {
 				id: Id(4),
 				name: "Mine".into(),
 				emoji: model::Patch::Value("two words".into()),
+				emoji_id: model::Patch::Absent,
 				volume: 80,
 			},
 		] {
@@ -2651,6 +2823,7 @@ mod sound_tests {
 			id: Id(6),
 			name: "Louder horn".into(),
 			emoji: model::Patch::Null,
+			emoji_id: model::Patch::Absent,
 			volume: 100,
 		};
 		let Command::ServerAdmin { request, .. } = state.request_server_admin(Id(2), edit).unwrap()
@@ -2688,5 +2861,69 @@ mod sound_tests {
 			.unwrap();
 		assert!(state.server_admin.error.is_none());
 		assert_eq!(state.server_admin.sounds.as_ref().unwrap().items.len(), 1);
+	}
+
+	#[test]
+	fn wave_e_hackban_prune_roles_and_active_events_respect_bounds() {
+		let mut state = state(p::BAN_MEMBERS | p::KICK_MEMBERS | p::MANAGE_GUILD);
+		state.server_admin.members = Some(Members::default());
+		// Hackban permits non-member snowflake IDs while rejecting zero, self, and owner.
+		assert!(state.can_hackban_user(Id(2), Id(999_999)));
+		assert!(!state.can_hackban_user(Id(2), Id(0)));
+		assert!(!state.can_hackban_user(Id(2), Id(1))); // own user id
+		assert!(!state.can_hackban_user(Id(2), Id(99))); // guild owner id
+
+		// Prune estimate normalizes and deduplicates include_roles within MAX_PRUNE_ROLES.
+		let cmd = state
+			.request_server_admin(
+				Id(2),
+				Action::Prune {
+					days: 7,
+					include_roles: vec![Id(30), Id(10), Id(30), Id(0)],
+					execute: false,
+				},
+			)
+			.expect("prune estimate allowed");
+		match cmd {
+			Command::ServerAdmin { action, .. } => match *action {
+				Action::Prune {
+					days: 7,
+					include_roles,
+					execute: false,
+				} => assert_eq!(include_roles, vec![Id(10), Id(30)]),
+				_ => panic!("unexpected action"),
+			},
+			_ => panic!("unexpected command"),
+		}
+
+		// Active scheduled events badge count updates from gateway events and stays bounded.
+		let generation = state.generation;
+		assert_eq!(state.active_event_count(Id(2)), 0);
+		state.apply(crate::Envelope {
+			generation,
+			event: crate::Event::ActiveEvents {
+				guild: Id(2),
+				events: vec![Id(500), Id(501)],
+			},
+		});
+		assert_eq!(state.active_event_count(Id(2)), 2);
+		state.apply(crate::Envelope {
+			generation,
+			event: crate::Event::ActiveEventChanged {
+				guild: Id(2),
+				event: Id(500),
+				active: false,
+			},
+		});
+		assert_eq!(state.active_event_count(Id(2)), 1);
+		state.apply(crate::Envelope {
+			generation,
+			event: crate::Event::ActiveEventChanged {
+				guild: Id(2),
+				event: Id(502),
+				active: true,
+			},
+		});
+		assert_eq!(state.active_event_count(Id(2)), 2);
 	}
 }

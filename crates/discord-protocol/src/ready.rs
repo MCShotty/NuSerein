@@ -313,9 +313,9 @@ struct Guild<'a> {
 	#[serde(
 		default,
 		rename = "features",
-		deserialize_with = "crate::boost_goal::tier_override"
+		deserialize_with = "crate::boost_goal::features_mask"
 	)]
-	boost_tier_override: model::Patch<bool>,
+	features_mask: model::Patch<u32>,
 	#[serde(default)]
 	default_message_notifications: model::Patch<u8>,
 	#[serde(default, borrow)]
@@ -339,6 +339,9 @@ struct Guild<'a> {
 	voice_states: Lossy<crate::VoiceStateDto, MAX_ENTRIES, true>,
 	#[serde(default)]
 	members: crate::lossy::VoiceMembers<MAX_ENTRIES, true>,
+	#[serde(default)]
+	guild_scheduled_events:
+		Lossy<crate::GuildScheduledEventSummaryDto, { model::community::MAX_EVENTS }>,
 }
 #[derive(Default)]
 struct Guilds {
@@ -432,7 +435,7 @@ impl<'de> Deserialize<'de> for Guilds {
 						premium_subscription_count: guild.premium_subscription_count,
 						premium_tier: guild.premium_tier,
 						premium_progress_bar_enabled: guild.premium_progress_bar_enabled,
-						boost_tier_override: guild.boost_tier_override,
+						features_mask: guild.features_mask,
 						boost_game_servers: model::Patch::Absent,
 						default_message_notifications: guild.default_message_notifications,
 						id: guild.id,
@@ -458,6 +461,7 @@ impl<'de> Deserialize<'de> for Guilds {
 						roles: guild.roles.items,
 						voice_states: guild.voice_states.items,
 						members: guild.members.items,
+						guild_scheduled_events: guild.guild_scheduled_events.items,
 					});
 				}
 				out.emojis = unavailable;

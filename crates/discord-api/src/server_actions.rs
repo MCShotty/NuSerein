@@ -41,10 +41,15 @@ impl DiscordApi {
 				if let Some(level) = options.level {
 					body.insert("message_notifications".into(), level.into());
 				}
+				if let Some(highlights) = options.notify_highlights {
+					body.insert("notify_highlights".into(), highlights.into());
+				}
 				for (name, value) in [
 					("muted", options.muted),
 					("suppress_everyone", options.suppress_everyone),
 					("suppress_roles", options.suppress_roles),
+					("mute_scheduled_events", options.mute_scheduled_events),
+					("mobile_push", options.mobile_push),
 				] {
 					if let Some(value) = value {
 						body.insert(name.into(), value.into());
@@ -87,6 +92,9 @@ impl DiscordApi {
 						.level
 						.is_some_and(|value| setting.message_notifications != Some(value))
 					|| options
+						.notify_highlights
+						.is_some_and(|value| setting.notify_highlights != Some(value))
+					|| options
 						.muted
 						.is_some_and(|value| setting.muted != Some(value))
 					|| options
@@ -95,6 +103,12 @@ impl DiscordApi {
 					|| options
 						.suppress_roles
 						.is_some_and(|value| setting.suppress_roles != Some(value))
+					|| options
+						.mute_scheduled_events
+						.is_some_and(|value| setting.mute_scheduled_events != Some(value))
+					|| options
+						.mobile_push
+						.is_some_and(|value| setting.mobile_push != Some(value))
 					|| (options.muted.is_some()
 						&& setting
 							.mute_config
@@ -142,13 +156,26 @@ impl DiscordApi {
 				if channel.0 == 0 || !options.valid() {
 					return Err(Failure::Protocol);
 				}
+				let mut payload = serde_json::json!({
+					"max_age": options.max_age,
+					"max_uses": options.max_uses,
+					"temporary": options.temporary,
+					"unique": options.unique,
+				});
+				if !options.role_ids.is_empty() {
+					payload["role_ids"] = serde_json::json!(
+						options
+							.role_ids
+							.iter()
+							.map(ToString::to_string)
+							.collect::<Vec<_>>()
+					);
+				}
 				let bytes = self
 					.request_limited(
 						Method::POST,
 						&format!("/channels/{channel}/invites"),
-						Some(
-							serde_json::json!({"max_age":options.max_age,"max_uses":options.max_uses,"temporary":options.temporary,"unique":true}),
-						),
+						Some(payload),
 						64 * 1024,
 					)
 					.await
@@ -296,6 +323,8 @@ mod tests {
 				max_age: 3600,
 				max_uses: 10,
 				temporary: true,
+				unique: true,
+				role_ids: vec![],
 			},
 		};
 		let notifications = Action::Notifications {
@@ -324,13 +353,13 @@ mod tests {
 		};
 		for (action, status, body, expected) in [
 			(
-				timed,
+				timed.clone(),
 				200,
 				r#"{"guild_id":"2","muted":true,"mute_config":{"end_time":"2033-05-18T03:33:20Z"}}"#,
 				Ok(None),
 			),
 			(
-				timed,
+				timed.clone(),
 				200,
 				r#"{"guild_id":"2","muted":true}"#,
 				Err(Failure::Ambiguous),
@@ -342,19 +371,19 @@ mod tests {
 				Err(Failure::Ambiguous),
 			),
 			(
-				defaults,
+				defaults.clone(),
 				200,
 				r#"{"guild_id":"2"}"#,
 				Err(Failure::Ambiguous),
 			),
 			(
-				defaults,
+				defaults.clone(),
 				200,
 				r#"{"guild_id":"2","message_notifications":3}"#,
 				Err(Failure::Ambiguous),
 			),
 			(
-				defaults,
+				defaults.clone(),
 				200,
 				r#"{"guild_id":"2","message_notifications":3,"muted":false}"#,
 				Ok(None),
@@ -366,30 +395,30 @@ mod tests {
 				Err(Failure::Ambiguous),
 			),
 			(
-				notifications,
+				notifications.clone(),
 				200,
 				r#"{"guild_id":"2","message_notifications":1,"suppress_roles":true}"#,
 				Ok(None),
 			),
 			(
-				notifications,
+				notifications.clone(),
 				200,
 				r#"{"guild_id":"8","message_notifications":1,"suppress_roles":true}"#,
 				Err(Failure::Ambiguous),
 			),
 			(
-				notifications,
+				notifications.clone(),
 				200,
 				r#"{"guild_id":"2","message_notifications":0,"suppress_roles":true}"#,
 				Err(Failure::Ambiguous),
 			),
 			(
-				notifications,
+				notifications.clone(),
 				200,
 				r#"{"guild_id":"2","message_notifications":1}"#,
 				Err(Failure::Ambiguous),
 			),
-			(notifications, 500, "{}", Err(Failure::Ambiguous)),
+			(notifications.clone(), 500, "{}", Err(Failure::Ambiguous)),
 			(
 				notifications,
 				429,
@@ -397,24 +426,24 @@ mod tests {
 				Err(Failure::RateLimited),
 			),
 			(
-				invite,
+				invite.clone(),
 				200,
 				r#"{"code":"safe_1","guild":{"id":"2"},"channel":{"id":"3"},"max_age":3600,"max_uses":10,"temporary":true}"#,
 				Ok(Some("safe_1".to_owned())),
 			),
 			(
-				invite,
+				invite.clone(),
 				200,
 				r#"{"code":"safe_1","guild":{"id":"8"},"channel":{"id":"3"},"max_age":3600,"max_uses":10,"temporary":true}"#,
 				Err(Failure::Ambiguous),
 			),
 			(
-				invite,
+				invite.clone(),
 				200,
 				r#"{"code":"../bad","guild":{"id":"2"},"channel":{"id":"3"},"max_age":3600,"max_uses":10,"temporary":true}"#,
 				Err(Failure::Ambiguous),
 			),
-			(invite, 403, "{}", Err(Failure::Forbidden)),
+			(invite.clone(), 403, "{}", Err(Failure::Forbidden)),
 			(invite, 500, "{}", Err(Failure::Ambiguous)),
 			(Action::Leave(Id(2)), 204, "", Ok(None)),
 			(Action::Delete(Id(2)), 204, "", Ok(None)),
@@ -519,7 +548,10 @@ mod tests {
 					.unwrap();
 			};
 			let (event, ()) = tokio::join!(
-				api.execute(Command::ServerAction { action, request: 1 }),
+				api.execute(Command::ServerAction {
+					action: action.clone(),
+					request: 1
+				}),
 				server
 			);
 			let Event::ServerAction(client_core::server_actions::Event::Written { result, .. }) =

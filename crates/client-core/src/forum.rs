@@ -24,6 +24,9 @@ pub struct Posts {
 	pub loaded: usize,
 	pub more: bool,
 	pub error: Option<&'static str>,
+	/// Active server-side search filters (`name=` and `tag=`, unofficial).
+	pub search_name: Option<String>,
+	pub search_tag: Option<Id>,
 }
 
 impl Posts {
@@ -42,6 +45,21 @@ impl Posts {
 			&& (self.previews.contains_key(&post) || self.previews.len() < model::forum::MAX_POSTS)
 		{
 			self.previews.insert(post, starter);
+		}
+	}
+
+	pub(crate) fn preview_reactions(&self, post: Id) -> Option<&[model::Reaction]> {
+		self.previews
+			.get(&post)
+			.map(|starter| starter.reactions.as_slice())
+	}
+
+	pub(crate) fn set_preview_reactions(&mut self, post: Id, reactions: Vec<model::Reaction>) {
+		if post.0 == 0 || reactions.len() > 20 {
+			return;
+		}
+		if self.previews.contains_key(&post) || self.previews.len() < model::forum::MAX_POSTS {
+			self.previews.entry(post).or_default().reactions = reactions;
 		}
 	}
 }
@@ -88,6 +106,26 @@ impl State {
 					.or_else(|| reactions.first())
 			})
 			.flatten()
+	}
+
+	/// Existing post reaction, or a 0-count default reaction chip when the forum configures one.
+	pub fn post_reaction_or_default(&self, post: &Channel) -> Option<model::Reaction> {
+		if let Some(existing) = self.post_reaction(post) {
+			return Some(existing.clone());
+		}
+		let default = post
+			.parent_id
+			.and_then(|forum| self.channel(forum))
+			.and_then(|forum| forum.tags.as_deref())
+			.and_then(|tags| tags.reaction.as_ref())?;
+		self.can_read_history(post.id).then(|| model::Reaction {
+			emoji: default.clone(),
+			count: 0,
+			me: false,
+			me_burst: false,
+			count_details: model::ReactionCountDetails::default(),
+			burst_colors: Vec::new(),
+		})
 	}
 
 	/// The forum's post defaults, for the list's initial sort, layout and tag matching.
@@ -232,14 +270,19 @@ impl State {
 			.any(|c| c.id == channel && c.guild.is_some() && matches!(c.kind, 15 | 16))
 	}
 
-	/// Loaded posts of a forum: active threads the gateway delivered, newest activity first.
+	/// Loaded posts of a forum: active threads the gateway delivered, pinned first then newest activity.
 	pub fn forum_posts(&self, parent: Id) -> Vec<&Channel> {
 		let mut posts: Vec<_> = self
 			.channels
 			.iter()
 			.filter(|c| c.parent_id == Some(parent) && matches!(c.kind, 11 | 12))
 			.collect();
-		posts.sort_by_key(|c| std::cmp::Reverse(c.last_message.unwrap_or(c.id)));
+		posts.sort_by_key(|c| {
+			(
+				!c.is_pinned(),
+				std::cmp::Reverse(c.last_message.unwrap_or(c.id)),
+			)
+		});
 		posts
 	}
 
@@ -338,6 +381,45 @@ impl State {
 		Some(command)
 	}
 
+	/// Server-side forum post search using unofficial `name=` and `tag=` parameters.
+	pub fn search_forum_posts(
+		&mut self,
+		parent: Id,
+		name: Option<String>,
+		tag: Option<Id>,
+	) -> Option<Command> {
+		if !self.can_load_posts(parent) {
+			return None;
+		}
+		let guild = self.channel(parent)?.guild?;
+		let name = name
+			.map(|s| {
+				s.trim()
+					.chars()
+					.filter(|c| !c.is_control())
+					.take(MAX_TITLE)
+					.collect::<String>()
+			})
+			.filter(|s| !s.is_empty());
+		let tag = tag.filter(|id| id.0 != 0);
+		self.posts.request = self.posts.request.wrapping_add(1);
+		self.posts.parent = Some(parent);
+		self.posts.loading = true;
+		self.posts.error = None;
+		self.posts.loaded = 0;
+		self.posts.more = false;
+		self.posts.search_name.clone_from(&name);
+		self.posts.search_tag = tag;
+		Some(Command::ForumPosts {
+			parent,
+			guild,
+			offset: 0,
+			name,
+			tag,
+			request: self.posts.request,
+		})
+	}
+
 	/// Loads the first page of a forum, or the next one when `more` is set.
 	pub fn request_forum_posts(&mut self, parent: Id, more: bool) -> Option<Command> {
 		if !self.can_load_posts(parent) {
@@ -363,11 +445,15 @@ impl State {
 		if !more {
 			self.posts.loaded = 0;
 			self.posts.more = false;
+			self.posts.search_name = None;
+			self.posts.search_tag = None;
 		}
 		Some(Command::ForumPosts {
 			parent,
 			guild,
 			offset,
+			name: self.posts.search_name.clone(),
+			tag: self.posts.search_tag,
 			request: self.posts.request,
 		})
 	}
@@ -872,6 +958,7 @@ mod tests {
 				guild: Id(1),
 				offset: 0,
 				request,
+				..
 			}) = state.request_forum_posts(Id(20), false)
 			else {
 				panic!("the first page should be requested");

@@ -52,6 +52,7 @@ pub mod search;
 pub mod server_access;
 pub mod server_admin;
 pub mod server_audit_log;
+pub mod server_extras;
 pub mod server_integrations;
 pub mod server_invites;
 pub mod server_profile;
@@ -258,9 +259,9 @@ pub struct GuildDto {
 	#[serde(
 		default,
 		rename = "features",
-		deserialize_with = "boost_goal::tier_override"
+		deserialize_with = "boost_goal::features_mask"
 	)]
-	pub boost_tier_override: Patch<bool>,
+	pub features_mask: Patch<u32>,
 	#[serde(default)]
 	pub default_message_notifications: Patch<u8>,
 	#[serde(default)]
@@ -296,6 +297,17 @@ pub struct GuildDto {
 		deserialize_with = "lossy::strict_voice_members::<_, { model::account::MAX_ENTRIES + 1 }>"
 	)]
 	pub members: Vec<VoiceMemberDto>,
+	#[serde(
+		default,
+		deserialize_with = "lossy::bounded_vec::<_, _, { model::community::MAX_EVENTS }>"
+	)]
+	pub guild_scheduled_events: Vec<GuildScheduledEventSummaryDto>,
+}
+#[derive(Clone, Copy, Debug, Deserialize)]
+pub struct GuildScheduledEventSummaryDto {
+	pub id: Id,
+	#[serde(default)]
+	pub status: u8,
 }
 impl GuildDto {
 	/// Display fields from nested normal-user properties override flat fields only when present.
@@ -324,6 +336,18 @@ impl GuildDto {
 			Some(Some(value)) if model::valid_avatar_hash(value) => Patch::Value(value.clone()),
 			Some(_) => Patch::Null,
 			None => Patch::Absent,
+		};
+		let features_mask = match self.properties.as_ref().map(|p| &p.features_mask) {
+			Some(Patch::Value(mask)) => Patch::Value(*mask),
+			Some(Patch::Null) => Patch::Null,
+			_ => self.features_mask.clone(),
+		};
+		let boost_tier_override = match &features_mask {
+			Patch::Value(mask) => {
+				Patch::Value(*mask & model::GUILD_FEATURE_PREMIUM_TIER_3_OVERRIDE != 0)
+			}
+			Patch::Null => Patch::Null,
+			Patch::Absent => Patch::Absent,
 		};
 		model::GuildPatch {
 			banner: match choose(self.properties.as_ref().map(|p| &p.banner), &self.banner) {
@@ -354,12 +378,9 @@ impl GuildDto {
 				Some(Patch::Null) => Patch::Null,
 				_ => self.premium_progress_bar_enabled.clone(),
 			},
-			boost_tier_override: match self.properties.as_ref().map(|p| &p.boost_tier_override) {
-				Some(Patch::Value(value)) => Patch::Value(*value),
-				Some(Patch::Null) => Patch::Null,
-				_ => self.boost_tier_override.clone(),
-			},
+			boost_tier_override,
 			boost_game_servers: self.boost_game_servers.clone(),
+			features_mask,
 			id: self.id,
 			name,
 			icon,
@@ -410,9 +431,9 @@ pub struct GuildProperties {
 	#[serde(
 		default,
 		rename = "features",
-		deserialize_with = "boost_goal::tier_override"
+		deserialize_with = "boost_goal::features_mask"
 	)]
-	pub boost_tier_override: Patch<bool>,
+	pub features_mask: Patch<u32>,
 	#[serde(default)]
 	pub default_message_notifications: Patch<u8>,
 	#[serde(default)]
@@ -436,9 +457,9 @@ pub struct GuildPatchDto {
 	#[serde(
 		default,
 		rename = "features",
-		deserialize_with = "boost_goal::tier_override"
+		deserialize_with = "boost_goal::features_mask"
 	)]
-	boost_tier_override: Patch<bool>,
+	features_mask: Patch<u32>,
 	#[serde(default)]
 	default_message_notifications: Patch<u8>,
 	#[serde(default)]
@@ -448,6 +469,13 @@ pub struct GuildPatchDto {
 }
 impl GuildPatchDto {
 	pub fn into_model(self) -> model::GuildPatch {
+		let boost_tier_override = match &self.features_mask {
+			Patch::Value(mask) => {
+				Patch::Value(*mask & model::GUILD_FEATURE_PREMIUM_TIER_3_OVERRIDE != 0)
+			}
+			Patch::Null => Patch::Null,
+			Patch::Absent => Patch::Absent,
+		};
 		model::GuildPatch {
 			banner: match self.banner {
 				Patch::Value(hash) if !model::valid_avatar_hash(&hash) => Patch::Null,
@@ -456,8 +484,9 @@ impl GuildPatchDto {
 			boost_count: self.premium_subscription_count,
 			boost_tier: self.premium_tier,
 			boost_progress_visible: self.premium_progress_bar_enabled,
-			boost_tier_override: self.boost_tier_override,
+			boost_tier_override,
 			boost_game_servers: Patch::Absent,
+			features_mask: self.features_mask,
 			default_message_notifications: match self.default_message_notifications {
 				Patch::Value(level) if level > 1 => Patch::Null,
 				value => value,

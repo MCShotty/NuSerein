@@ -45,6 +45,7 @@ enum Trim {
 struct Upload {
 	name: String,
 	emoji: String,
+	emoji_id: Option<Id>,
 	volume: u8,
 	duration: f32,
 	peaks: Vec<u8>,
@@ -104,7 +105,8 @@ enum Dialog {
 		emoji: String,
 		/// The Unicode emoji the sound had when the dialog opened; empty for none or custom.
 		original: String,
-		custom: bool,
+		emoji_id: Option<Id>,
+		original_emoji_id: Option<Id>,
 		volume: u8,
 	},
 	Delete {
@@ -184,6 +186,7 @@ impl SoundsUi {
 				self.upload = Some(Upload {
 					name,
 					emoji: String::new(),
+					emoji_id: None,
 					volume: 100,
 					duration,
 					peaks,
@@ -266,6 +269,7 @@ impl SoundsUi {
 		ctx: &egui::Context,
 		state: &mut State,
 		guild: Id,
+		avatars: &mut Avatars,
 		commands: &mut Vec<Command>,
 	) {
 		let Some(upload) = &mut self.upload else {
@@ -280,7 +284,12 @@ impl SoundsUi {
 				guild,
 				Action::CreateSound {
 					name: upload.name.trim().to_owned(),
-					emoji: upload.emoji.trim().to_owned(),
+					emoji: if upload.emoji_id.is_some() {
+						String::new()
+					} else {
+						upload.emoji.trim().to_owned()
+					},
+					emoji_id: upload.emoji_id,
 					volume: upload.volume.min(100),
 					content_type: "audio/ogg".into(),
 					file,
@@ -295,7 +304,14 @@ impl SoundsUi {
 		}
 		let encoding = !matches!(upload.trim, Trim::Idle);
 		let busy = state.server_admin.pending || encoding;
-		let valid = valid_fields(&upload.name, &upload.emoji);
+		let valid = valid_fields(
+			&upload.name,
+			if upload.emoji_id.is_some() {
+				""
+			} else {
+				&upload.emoji
+			},
+		);
 		let error = state.server_admin.error.or(self.error);
 		let mut submit = false;
 		let mut cancel = false;
@@ -317,7 +333,16 @@ impl SoundsUi {
 					}),
 				);
 				ui.add_space(12.0);
-				fields(ui, &mut upload.name, &mut upload.emoji, &mut upload.volume);
+				fields(
+					ui,
+					state,
+					guild,
+					avatars,
+					&mut upload.name,
+					&mut upload.emoji,
+					&mut upload.emoji_id,
+					&mut upload.volume,
+				);
 				if !valid {
 					design::notice(ui, design::Level::Error, "server-sounds-invalid");
 				}
@@ -363,7 +388,12 @@ impl SoundsUi {
 						guild,
 						Action::CreateSound {
 							name: upload.name.trim().to_owned(),
-							emoji: upload.emoji.trim().to_owned(),
+							emoji: if upload.emoji_id.is_some() {
+								String::new()
+							} else {
+								upload.emoji.trim().to_owned()
+							},
+							emoji_id: upload.emoji_id,
 							volume: upload.volume.min(100),
 							content_type: content_type.clone(),
 							file: file.clone(),
@@ -474,7 +504,7 @@ impl SoundsUi {
 		if self.choosing {
 			ui.weak(crate::i18n::translate("server-sounds-preparing"));
 		}
-		self.upload_dialog(ui.ctx(), state, guild, commands);
+		self.upload_dialog(ui.ctx(), state, guild, avatars, commands);
 
 		ui.add_space(24.0);
 		let Some(catalog) = state.server_admin.sounds.as_ref() else {
@@ -592,19 +622,20 @@ impl SoundsUi {
 										.button(crate::i18n::translate("server-sounds-edit"))
 										.clicked()
 									{
-										let custom = row.sound.emoji_id.is_some();
+										let custom = row.sound.emoji_id;
 										let emoji = row
 											.sound
 											.emoji_name
 											.clone()
-											.filter(|_| !custom)
+											.filter(|_| custom.is_none())
 											.unwrap_or_default();
 										self.dialog = Some(Dialog::Edit {
 											id: row.sound.id,
 											name: row.sound.name.clone(),
 											original: emoji.clone(),
 											emoji,
-											custom,
+											emoji_id: custom,
+											original_emoji_id: custom,
 											volume: (row.sound.volume * 100.0).round() as u8,
 										});
 										ui.close();
@@ -631,7 +662,7 @@ impl SoundsUi {
 				}
 			});
 		}
-		self.dialog(ui.ctx(), state, guild, commands);
+		self.dialog(ui.ctx(), state, guild, avatars, commands);
 	}
 
 	fn dialog(
@@ -639,6 +670,7 @@ impl SoundsUi {
 		ctx: &egui::Context,
 		state: &mut State,
 		guild: Id,
+		avatars: &mut Avatars,
 		commands: &mut Vec<Command>,
 	) {
 		let Some(dialog) = &mut self.dialog else {
@@ -669,17 +701,11 @@ impl SoundsUi {
 				Dialog::Edit {
 					name,
 					emoji,
-					custom,
+					emoji_id,
 					volume,
 					..
 				} => {
-					fields(ui, name, emoji, volume);
-					if *custom {
-						crate::dialog::hint(
-							ui,
-							&crate::i18n::translate("server-sounds-custom-emoji-kept"),
-						);
-					}
+					fields(ui, state, guild, avatars, name, emoji, emoji_id, volume);
 				}
 				Dialog::Delete { .. } => {}
 			});
@@ -690,14 +716,15 @@ impl SoundsUi {
 						name,
 						emoji,
 						original,
-						custom,
+						emoji_id,
+						original_emoji_id,
 						volume,
 					} => {
 						if ui
 							.add_enabled_ui(
 								!state.server_admin.pending
 									&& state.can_edit_guild_sound(guild, *id)
-									&& valid_edit_fields(name, emoji, original),
+									&& valid_edit_fields(name, emoji, original, *emoji_id),
 								|ui| {
 									crate::dialog::action(
 										ui,
@@ -709,10 +736,17 @@ impl SoundsUi {
 							.inner
 							.clicked()
 						{
+							let (emoji_patch_val, emoji_id_patch) = sound_emoji_patches(
+								emoji.trim(),
+								original,
+								*emoji_id,
+								*original_emoji_id,
+							);
 							action = Some(Action::EditSound {
 								id: *id,
 								name: name.trim().to_owned(),
-								emoji: emoji_patch(emoji.trim(), original, *custom),
+								emoji: emoji_patch_val,
+								emoji_id: emoji_id_patch,
 								volume: (*volume).min(100),
 							});
 						}
@@ -1008,14 +1042,84 @@ fn waveform(ui: &mut egui::Ui, upload: &mut Upload, enabled: bool) {
 		}
 	}
 }
-/// Name, related emoji and volume, shared by the upload review and the edit dialog.
-fn fields(ui: &mut egui::Ui, name: &mut String, emoji: &mut String, volume: &mut u8) {
+/// Name, related emoji (Unicode or custom server emoji) and volume, shared by upload and edit.
+#[allow(clippy::too_many_arguments)]
+fn fields(
+	ui: &mut egui::Ui,
+	state: &State,
+	guild: Id,
+	avatars: &mut Avatars,
+	name: &mut String,
+	emoji: &mut String,
+	emoji_id: &mut Option<Id>,
+	volume: &mut u8,
+) {
 	let label = crate::dialog::label(ui, "server-sounds-name");
 	crate::dialog::input(ui, egui::TextEdit::singleline(name).char_limit(32)).labelled_by(label.id);
 	ui.add_space(12.0);
 	let label = crate::dialog::label(ui, "server-sounds-emoji");
-	crate::dialog::input(ui, egui::TextEdit::singleline(emoji).char_limit(32))
+	let unicode = crate::dialog::input(ui, egui::TextEdit::singleline(emoji).char_limit(32))
 		.labelled_by(label.id);
+	if unicode.changed() && !emoji.trim().is_empty() {
+		*emoji_id = None;
+	}
+	let custom_emojis: Vec<(Id, String)> = state
+		.guild(guild)
+		.and_then(|g| g.emojis.as_ref())
+		.map(|items| {
+			items
+				.iter()
+				.filter(|e| e.available && e.valid())
+				.map(|e| (e.id, e.name.clone()))
+				.collect()
+		})
+		.unwrap_or_else(|| {
+			state
+				.server_admin
+				.emojis
+				.as_ref()
+				.filter(|_| state.server_admin.guild == Some(guild))
+				.map(|page| {
+					page.items
+						.iter()
+						.filter(|r| r.emoji.available && r.emoji.valid())
+						.map(|r| (r.emoji.id, r.emoji.name.clone()))
+						.collect()
+				})
+				.unwrap_or_default()
+		});
+	if !custom_emojis.is_empty() || emoji_id.is_some() {
+		ui.add_space(8.0);
+		crate::dialog::label(ui, "server-sounds-custom-emoji");
+		let none_label = crate::i18n::translate("server-sounds-custom-emoji-none");
+		let selected_text = emoji_id.map_or_else(
+			|| none_label.clone(),
+			|selected| {
+				custom_emojis
+					.iter()
+					.find(|(id, _)| *id == selected)
+					.map_or_else(|| format!("Emoji {selected}"), |(_, n)| format!(":{n}:"))
+			},
+		);
+		let before_custom = *emoji_id;
+		egui::ComboBox::from_id_salt(("soundboard-custom-emoji", guild))
+			.selected_text(selected_text)
+			.width(ui.available_width())
+			.show_ui(ui, |ui| {
+				ui.selectable_value(emoji_id, None, none_label);
+				for (id, emoji_name) in &custom_emojis {
+					ui.horizontal(|ui| {
+						if let Some(image) = avatars.custom_image(ui.ctx(), *id, 18.0, state.demo) {
+							ui.add(image);
+						}
+						ui.selectable_value(emoji_id, Some(*id), format!(":{emoji_name}:"));
+					});
+				}
+			});
+		if *emoji_id != before_custom && emoji_id.is_some() {
+			emoji.clear();
+		}
+	}
 	ui.add_space(12.0);
 	let label = crate::dialog::label(ui, "server-sounds-volume");
 	design::slider(ui, volume, 0..=100, "%").labelled_by(label.id);
@@ -1036,23 +1140,37 @@ fn heading(ui: &mut egui::Ui, key: &str, width: f32) {
 	);
 }
 
-/// Unchanged text keeps the current emoji (including a custom one); clearing removes it.
-fn emoji_patch(emoji: &str, original: &str, custom: bool) -> Patch<String> {
-	if emoji == original {
-		Patch::Absent
-	} else if emoji.is_empty() {
-		if custom { Patch::Absent } else { Patch::Null }
+/// Unchanged values keep the current emoji; setting either Unicode or custom clears the other.
+fn sound_emoji_patches(
+	emoji: &str,
+	original: &str,
+	emoji_id: Option<Id>,
+	original_emoji_id: Option<Id>,
+) -> (Patch<String>, Patch<Id>) {
+	if emoji == original && emoji_id == original_emoji_id {
+		(Patch::Absent, Patch::Absent)
+	} else if let Some(custom) = emoji_id {
+		(Patch::Null, Patch::Value(custom))
+	} else if !emoji.is_empty() {
+		(Patch::Value(emoji.to_owned()), Patch::Null)
 	} else {
-		Patch::Value(emoji.to_owned())
+		(Patch::Null, Patch::Null)
 	}
 }
 
 fn valid_fields(name: &str, emoji: &str) -> bool {
 	model::server_admin::valid_sound_fields(name.trim(), emoji.trim())
 }
-fn valid_edit_fields(name: &str, emoji: &str, original: &str) -> bool {
-	// An unchanged service value is omitted from PATCH, including future/custom emoji.
-	valid_fields(name, if emoji.trim() == original { "" } else { emoji })
+fn valid_edit_fields(name: &str, emoji: &str, original: &str, emoji_id: Option<Id>) -> bool {
+	// Custom guild emoji or an unchanged service value skips Unicode emoji validation.
+	valid_fields(
+		name,
+		if emoji_id.is_some() || emoji.trim() == original {
+			""
+		} else {
+			emoji
+		},
+	)
 }
 
 #[cfg(test)]
@@ -1062,6 +1180,7 @@ mod tests {
 		Upload {
 			name: "Air horn".into(),
 			emoji: String::new(),
+			emoji_id: None,
 			volume: 100,
 			duration,
 			peaks: vec![128; (duration / 10.0) as usize],
@@ -1252,22 +1371,47 @@ mod tests {
 		assert!(valid_edit_fields(
 			"Renamed sound",
 			"future-value",
-			"future-value"
+			"future-value",
+			None
 		));
-		assert!(!valid_edit_fields("Renamed sound", "x", "🦆"));
-		assert!(!valid_edit_fields("Renamed sound", "🦆🔥", "🦆"));
-		assert!(valid_edit_fields("Renamed sound", "🔥", "🦆"));
-		assert!(!valid_edit_fields("x", "future-value", "future-value"));
+		assert!(!valid_edit_fields("Renamed sound", "x", "🦆", None));
+		assert!(!valid_edit_fields("Renamed sound", "🦆🔥", "🦆", None));
+		assert!(valid_edit_fields("Renamed sound", "🔥", "🦆", None));
+		assert!(valid_edit_fields("Renamed sound", "", "🦆", Some(Id(99))));
+		assert!(!valid_edit_fields(
+			"x",
+			"future-value",
+			"future-value",
+			None
+		));
 		assert!(!valid_fields("x", ""));
 		assert!(!valid_fields(&"x".repeat(33), ""));
 		assert!(!valid_fields("Air horn", "two words"));
 		assert!(!valid_fields("Air\nhorn", ""));
 
-		assert_eq!(emoji_patch("a", "a", false), Patch::Absent);
-		assert_eq!(emoji_patch("", "a", false), Patch::Null);
-		assert_eq!(emoji_patch("b", "a", false), Patch::Value("b".into()));
-		// A custom emoji is not editable here; an empty field leaves it in place.
-		assert_eq!(emoji_patch("", "", true), Patch::Absent);
-		assert_eq!(emoji_patch("b", "", true), Patch::Value("b".into()));
+		assert_eq!(
+			sound_emoji_patches("a", "a", None, None),
+			(Patch::Absent, Patch::Absent)
+		);
+		assert_eq!(
+			sound_emoji_patches("", "a", None, None),
+			(Patch::Null, Patch::Null)
+		);
+		assert_eq!(
+			sound_emoji_patches("b", "a", None, None),
+			(Patch::Value("b".into()), Patch::Null)
+		);
+		assert_eq!(
+			sound_emoji_patches("", "", Some(Id(42)), Some(Id(42))),
+			(Patch::Absent, Patch::Absent)
+		);
+		assert_eq!(
+			sound_emoji_patches("", "", Some(Id(77)), None),
+			(Patch::Null, Patch::Value(Id(77)))
+		);
+		assert_eq!(
+			sound_emoji_patches("b", "", None, Some(Id(42))),
+			(Patch::Value("b".into()), Patch::Null)
+		);
 	}
 }

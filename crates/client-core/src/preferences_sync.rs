@@ -34,6 +34,9 @@ enum Field {
 	Everyone,
 	Roles,
 	HideMuted,
+	Highlights,
+	MuteEvents,
+	MobilePush,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Key {
@@ -129,6 +132,9 @@ fn assign(fields: &mut Fields, field: Field, value: Value) {
 		(Field::Everyone, Value::Bool(v)) => fields.suppress_everyone = Patch::Value(v),
 		(Field::Roles, Value::Bool(v)) => fields.suppress_roles = Patch::Value(v),
 		(Field::HideMuted, Value::Bool(v)) => fields.hide_muted = Patch::Value(v),
+		(Field::Highlights, Value::Level(v)) => fields.notify_highlights = Patch::Value(v),
+		(Field::MuteEvents, Value::Bool(v)) => fields.mute_scheduled_events = Patch::Value(v),
+		(Field::MobilePush, Value::Bool(v)) => fields.mobile_push = Patch::Value(v),
 		_ => unreachable!("typed preference field"),
 	}
 }
@@ -170,6 +176,18 @@ impl State {
 			(None, Field::HideMuted) => setting
 				.and_then(|s| s.hide_muted_channels)
 				.or(demo_default.then_some(false))
+				.map(Value::Bool),
+			(None, Field::Highlights) => setting
+				.and_then(|s| s.notify_highlights)
+				.or(demo_default.then_some(0))
+				.map(Value::Level),
+			(None, Field::MuteEvents) => setting
+				.and_then(|s| s.mute_scheduled_events)
+				.or(demo_default.then_some(false))
+				.map(Value::Bool),
+			(None, Field::MobilePush) => setting
+				.and_then(|s| s.mobile_push)
+				.or(demo_default.then_some(true))
 				.map(Value::Bool),
 			(Some(id), Field::Flags | Field::Collapsed) => {
 				let row = setting
@@ -237,6 +255,8 @@ impl State {
 			"hide_muted" => Field::HideMuted,
 			"everyone" => Field::Everyone,
 			"roles" => Field::Roles,
+			"mute_events" => Field::MuteEvents,
+			"mobile_push" => Field::MobilePush,
 			_ => return None,
 		};
 		match self.preference_value(guild, channel, field)? {
@@ -246,6 +266,12 @@ impl State {
 	}
 	pub(crate) fn preference_level(&self, guild: Id, channel: Option<Id>) -> Option<u8> {
 		match self.preference_value(guild, channel, Field::Level)? {
+			Value::Level(v) => Some(v),
+			_ => None,
+		}
+	}
+	pub(crate) fn preference_highlights(&self, guild: Id) -> Option<u8> {
+		match self.preference_value(guild, None, Field::Highlights)? {
 			Value::Level(v) => Some(v),
 			_ => None,
 		}
@@ -275,7 +301,7 @@ impl State {
 				}..=Key {
 					guild,
 					channel,
-					field: Field::HideMuted,
+					field: Field::MobilePush,
 				},
 			)
 			.map(|(_, edit)| edit.status)
@@ -516,6 +542,8 @@ impl State {
 			(Field::Muted, options.muted),
 			(Field::Everyone, options.suppress_everyone),
 			(Field::Roles, options.suppress_roles),
+			(Field::MuteEvents, options.mute_scheduled_events),
+			(Field::MobilePush, options.mobile_push),
 		] {
 			if let Some(value) = value {
 				fields.push((None, field, Value::Bool(value), 0));
@@ -523,6 +551,9 @@ impl State {
 		}
 		if let Some(value) = options.level {
 			fields.push((None, Field::Level, Value::Level(value), 0));
+		}
+		if let Some(value) = options.notify_highlights {
+			fields.push((None, Field::Highlights, Value::Level(value), 0));
 		}
 		if options.muted.is_some() {
 			fields.push((None, Field::Until, Value::Until(options.mute_until), 0));
@@ -1252,6 +1283,9 @@ fn update_has_field(update: &Update, key: Key) -> bool {
 		Field::Everyone => fields.suppress_everyone != Patch::Absent,
 		Field::Roles => fields.suppress_roles != Patch::Absent,
 		Field::HideMuted => fields.hide_muted != Patch::Absent,
+		Field::Highlights => fields.notify_highlights != Patch::Absent,
+		Field::MuteEvents => fields.mute_scheduled_events != Patch::Absent,
+		Field::MobilePush => fields.mobile_push != Patch::Absent,
 	}
 }
 fn field_mask(fields: &Fields) -> u16 {
@@ -1264,6 +1298,9 @@ fn field_mask(fields: &Fields) -> u16 {
 		fields.suppress_everyone != Patch::Absent,
 		fields.suppress_roles != Patch::Absent,
 		fields.hide_muted != Patch::Absent,
+		fields.notify_highlights != Patch::Absent,
+		fields.mute_scheduled_events != Patch::Absent,
+		fields.mobile_push != Patch::Absent,
 	];
 	present
 		.into_iter()
@@ -1296,6 +1333,15 @@ fn strip_fields(fields: &mut Fields, mask: u16) {
 	}
 	if mask & 128 != 0 {
 		fields.hide_muted = Patch::Absent;
+	}
+	if mask & 256 != 0 {
+		fields.notify_highlights = Patch::Absent;
+	}
+	if mask & 512 != 0 {
+		fields.mute_scheduled_events = Patch::Absent;
+	}
+	if mask & 1024 != 0 {
+		fields.mobile_push = Patch::Absent;
 	}
 }
 fn flight_observed(flight: &Flight, key: Key) -> bool {
@@ -1371,6 +1417,12 @@ fn merge_fields(setting: &mut crate::notifications::Setting, channel: Option<Id>
 		set(&mut setting.suppress_everyone, &fields.suppress_everyone);
 		set(&mut setting.suppress_roles, &fields.suppress_roles);
 		set(&mut setting.hide_muted_channels, &fields.hide_muted);
+		set(&mut setting.notify_highlights, &fields.notify_highlights);
+		set(
+			&mut setting.mute_scheduled_events,
+			&fields.mute_scheduled_events,
+		);
+		set(&mut setting.mobile_push, &fields.mobile_push);
 		return;
 	};
 	if fields.flags != Patch::Absent || fields.collapsed != Patch::Absent {

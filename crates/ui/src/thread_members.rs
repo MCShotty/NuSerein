@@ -8,6 +8,7 @@ pub(super) struct Dialog {
 	requested: bool,
 	submitted: Option<u64>,
 	filter: String,
+	member_search: crate::member_search::Search,
 	user_id: String,
 	remove: Option<Id>,
 }
@@ -52,6 +53,7 @@ impl Dialog {
 				commands.push(command);
 			}
 		}
+		self.member_search.sync(ctx, state, thread, 1, commands);
 		let busy = state.channel_action_pending() || self.submitted.is_some();
 		let mut reload = false;
 		let mut add = None;
@@ -145,6 +147,89 @@ impl Dialog {
 				}
 				ui.separator();
 				ui.weak(crate::i18n::translate("thread-members-invite-help"));
+				ui.add(
+					egui::TextEdit::singleline(&mut self.member_search.text)
+						.char_limit(64)
+						.hint_text(crate::i18n::translate("thread-members-guild-search-hint")),
+				);
+				let guild_query = self.member_search.text.trim().to_lowercase();
+				if !guild_query.is_empty() {
+					let mut seen = Vec::new();
+					let search_rows = state.member_search[1]
+						.rows
+						.iter()
+						.chain(&state.member_search[1].retained);
+					for member in search_rows {
+						let uid = member.user.id;
+						if seen.contains(&uid) || !state.can_add_thread_member(thread, uid) {
+							continue;
+						}
+						let display = member
+							.nick
+							.as_deref()
+							.unwrap_or(&member.user.name)
+							.to_owned();
+						if !display.to_lowercase().contains(&guild_query)
+							&& !member.user.name.to_lowercase().contains(&guild_query)
+						{
+							continue;
+						}
+						seen.push(uid);
+						ui.push_id(("thread-guild-search", uid), |ui| {
+							ui.horizontal_wrapped(|ui| {
+								ui.label(&display);
+								if ui
+									.add_enabled(
+										!busy && connected,
+										egui::Button::new(crate::i18n::translate(
+											"thread-members-invite",
+										)),
+									)
+									.clicked()
+								{
+									add = Some(uid);
+								}
+							});
+						});
+						if seen.len() >= 15 {
+							break;
+						}
+					}
+					for user in crate::mentions::known_users(state, thread) {
+						if seen.len() >= 15 {
+							break;
+						}
+						if seen.contains(&user.id) || !state.can_add_thread_member(thread, user.id)
+						{
+							continue;
+						}
+						let display = state.user_display_name(&user);
+						if !display.to_lowercase().contains(&guild_query) {
+							continue;
+						}
+						seen.push(user.id);
+						ui.push_id(("thread-guild-known", user.id), |ui| {
+							ui.horizontal_wrapped(|ui| {
+								ui.label(display);
+								if ui
+									.add_enabled(
+										!busy && connected,
+										egui::Button::new(crate::i18n::translate(
+											"thread-members-invite",
+										)),
+									)
+									.clicked()
+								{
+									add = Some(user.id);
+								}
+							});
+						});
+					}
+					if seen.is_empty() && state.member_search[1].finished {
+						ui.weak(crate::i18n::translate("thread-members-guild-search-empty"));
+					}
+				}
+				ui.add_space(4.0);
 				ui.add(
 					egui::TextEdit::singleline(&mut self.user_id)
 						.char_limit(20)

@@ -171,6 +171,10 @@ impl DiscordApi {
 				.server_invite_action(guild, action)
 				.await
 				.map(Outcome::Invites),
+			Action::Extras(action) => self
+				.server_extras_action(guild, action)
+				.await
+				.map(Outcome::Extras),
 			Action::Roles(action) => self
 				.server_role_action(guild, action)
 				.await
@@ -195,12 +199,17 @@ impl DiscordApi {
 				}
 				self.admin_emojis(guild).await.map_err(reconcile_failure)
 			}
-			Action::RenameEmoji { id, name } => {
+			Action::RenameEmoji { id, name, roles } => {
+				let mut body = json!({"name":name});
+				if let Some(roles) = roles {
+					body["roles"] =
+						json!(roles.iter().map(ToString::to_string).collect::<Vec<_>>());
+				}
 				let bytes = self
 					.request_limited(
 						Method::PATCH,
 						&format!("/guilds/{guild}/emojis/{id}"),
-						Some(json!({"name":name})),
+						Some(body),
 						64 * 1024,
 					)
 					.await
@@ -302,6 +311,7 @@ impl DiscordApi {
 			Action::CreateSound {
 				name,
 				emoji,
+				emoji_id,
 				volume,
 				content_type,
 				file,
@@ -314,7 +324,9 @@ impl DiscordApi {
 					"sound": discord_protocol::soundboard::sound_data_uri(content_type, file),
 					"volume": f64::from(*volume) / 100.0,
 				});
-				if !emoji.is_empty() {
+				if let Some(emoji_id) = emoji_id {
+					body["emoji_id"] = json!(emoji_id.to_string());
+				} else if !emoji.is_empty() {
 					body["emoji_name"] = json!(emoji);
 				}
 				let bytes = self
@@ -337,19 +349,24 @@ impl DiscordApi {
 				id,
 				name,
 				emoji,
+				emoji_id,
 				volume,
 			} => {
 				let mut body = json!({"name": name, "volume": f64::from(*volume) / 100.0});
-				match emoji {
-					model::Patch::Absent => {}
-					model::Patch::Null => {
-						body["emoji_id"] = serde_json::Value::Null;
-						body["emoji_name"] = serde_json::Value::Null;
-					}
-					model::Patch::Value(emoji) => {
+				match (emoji, emoji_id) {
+					(model::Patch::Value(emoji), _) => {
 						body["emoji_id"] = serde_json::Value::Null;
 						body["emoji_name"] = json!(emoji);
 					}
+					(_, model::Patch::Value(custom)) => {
+						body["emoji_id"] = json!(custom.to_string());
+						body["emoji_name"] = serde_json::Value::Null;
+					}
+					(model::Patch::Null, _) | (_, model::Patch::Null) => {
+						body["emoji_id"] = serde_json::Value::Null;
+						body["emoji_name"] = serde_json::Value::Null;
+					}
+					(model::Patch::Absent, model::Patch::Absent) => {}
 				}
 				let bytes = self
 					.request_limited(
@@ -466,19 +483,38 @@ impl DiscordApi {
 				}
 				Ok(Outcome::Kicked(*user))
 			}
-			Action::Prune { days, execute } => {
+			Action::Prune {
+				days,
+				include_roles,
+				execute,
+			} => {
 				let (method, path, body) = if *execute {
+					let mut payload = json!({"days":days,"compute_prune_count":false});
+					if !include_roles.is_empty() {
+						payload["include_roles"] = json!(
+							include_roles
+								.iter()
+								.map(ToString::to_string)
+								.collect::<Vec<_>>()
+						);
+					}
 					(
 						Method::POST,
 						format!("/guilds/{guild}/prune"),
-						Some(json!({"days":days,"compute_prune_count":false})),
+						Some(payload),
 					)
 				} else {
-					(
-						Method::GET,
-						format!("/guilds/{guild}/prune?days={days}"),
-						None,
-					)
+					let mut path = format!("/guilds/{guild}/prune?days={days}");
+					if !include_roles.is_empty() {
+						let joined = include_roles
+							.iter()
+							.map(ToString::to_string)
+							.collect::<Vec<_>>()
+							.join(",");
+						path.push_str("&include_roles=");
+						path.push_str(&joined);
+					}
+					(Method::GET, path, None)
 				};
 				let bytes = self
 					.request_limited(method, &path, body, 4096)
@@ -854,6 +890,7 @@ mod sound_tests {
 					&Action::CreateSound {
 						name: "Air horn".into(),
 						emoji: "🦆".into(),
+						emoji_id: None,
 						volume: 80,
 						content_type: "audio/ogg".into(),
 						file: b"OggS".to_vec(),
@@ -874,6 +911,7 @@ mod sound_tests {
 						id: Id(30),
 						name: "Air horn".into(),
 						emoji: model::Patch::Null,
+						emoji_id: model::Patch::Absent,
 						volume: 50,
 					},
 				)
@@ -895,6 +933,7 @@ mod sound_tests {
 					&Action::CreateSound {
 						name: "Air horn".into(),
 						emoji: String::new(),
+						emoji_id: None,
 						volume: 80,
 						content_type: "audio/mpeg".into(),
 						file: b"OggS".to_vec(),

@@ -3,15 +3,19 @@ use crate::{
 	Command, State,
 	auth::{AuthState, Failure},
 };
-use model::{Id, permissions::VIEW_CHANNEL};
+use model::{
+	Id,
+	permissions::{CREATE_INSTANT_INVITE, VIEW_CHANNEL},
+};
 use std::time::{Duration, Instant};
-
-const CREATE_INSTANT_INVITE: u128 = 1;
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub const MAX_INVITE_ROLES: usize = 25;
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InviteOptions {
 	pub max_age: u32,
 	pub max_uses: u16,
 	pub temporary: bool,
+	pub unique: bool,
+	pub role_ids: Vec<Id>,
 }
 impl Default for InviteOptions {
 	fn default() -> Self {
@@ -19,13 +23,26 @@ impl Default for InviteOptions {
 			max_age: 30 * 86400,
 			max_uses: 0,
 			temporary: false,
+			unique: true,
+			role_ids: Vec::new(),
 		}
 	}
 }
 impl InviteOptions {
-	pub fn valid(self) -> bool {
+	pub fn valid(&self) -> bool {
 		// Normal-user 30-day invites exceed the public developer API's documented 7 days.
-		self.max_age <= 30 * 86400 && self.max_uses <= 100
+		self.max_age <= 30 * 86400
+			&& self.max_uses <= 100
+			&& self.role_ids.len() <= MAX_INVITE_ROLES
+			&& self.role_ids.capacity() <= MAX_INVITE_ROLES
+			&& self.role_ids.iter().all(|id| id.0 != 0)
+	}
+	pub fn normalize(&mut self) {
+		self.role_ids.retain(|id| id.0 != 0);
+		self.role_ids.sort_unstable();
+		self.role_ids.dedup();
+		self.role_ids.truncate(MAX_INVITE_ROLES);
+		self.role_ids.shrink_to_fit();
 	}
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,17 +59,24 @@ pub struct NotificationOptions {
 	pub mute_until: Option<i64>,
 	pub suppress_everyone: Option<bool>,
 	pub suppress_roles: Option<bool>,
+	pub notify_highlights: Option<u8>,
+	pub mute_scheduled_events: Option<bool>,
+	pub mobile_push: Option<bool>,
 }
 impl NotificationOptions {
 	pub fn valid(self) -> bool {
 		self.level.is_none_or(|level| level <= 3)
+			&& self.notify_highlights.is_none_or(|h| h <= 2)
 			&& self
 				.mute_until
 				.is_none_or(|until| self.muted == Some(true) && until > 0)
 			&& (self.level.is_some()
 				|| self.muted.is_some()
 				|| self.suppress_everyone.is_some()
-				|| self.suppress_roles.is_some())
+				|| self.suppress_roles.is_some()
+				|| self.notify_highlights.is_some()
+				|| self.mute_scheduled_events.is_some()
+				|| self.mobile_push.is_some())
 	}
 	pub fn with_mute(mut self, mute: crate::channel_actions::Mute) -> Option<Self> {
 		if !mute.valid() {
@@ -63,7 +87,7 @@ impl NotificationOptions {
 		Some(self)
 	}
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
 	Notifications {
 		guild: Id,
@@ -78,8 +102,8 @@ pub enum Action {
 	Delete(Id),
 }
 impl Action {
-	pub fn guild(self) -> Id {
-		match self {
+	pub fn guild(&self) -> Id {
+		match *self {
 			Self::CreateInvite { guild, .. }
 			| Self::Notifications { guild, .. }
 			| Self::Leave(guild)
@@ -163,6 +187,15 @@ impl State {
 						&& options
 							.suppress_roles
 							.is_none_or(|value| setting.suppress_roles == Some(value))
+						&& options
+							.notify_highlights
+							.is_none_or(|value| setting.notify_highlights == Some(value))
+						&& options
+							.mute_scheduled_events
+							.is_none_or(|value| setting.mute_scheduled_events == Some(value))
+						&& options
+							.mobile_push
+							.is_none_or(|value| setting.mobile_push == Some(value))
 				});
 		}
 	}
@@ -288,8 +321,9 @@ impl State {
 			&& self
 				.server_actions
 				.pending
+				.as_ref()
 				.is_some_and(|(action, sequence, _)| {
-					action == Action::Delete(guild) && sequence == request
+					*action == Action::Delete(guild) && *sequence == request
 				})
 	}
 	pub fn server_action_pending(&self) -> bool {
@@ -315,7 +349,7 @@ impl State {
 	}
 	pub fn created_invite_options(&self, guild: Id) -> Option<InviteOptions> {
 		self.created_invite(guild)?;
-		self.server_actions.invite.as_ref().map(|i| i.4)
+		self.server_actions.invite.as_ref().map(|i| i.4.clone())
 	}
 	pub fn clear_server_action_result(&mut self, guild: Id) {
 		if self
@@ -391,8 +425,9 @@ impl State {
 		&mut self,
 		guild: Id,
 		channel: Id,
-		options: InviteOptions,
+		mut options: InviteOptions,
 	) -> Option<Command> {
+		options.normalize();
 		if !options.valid() || self.server_invite_pending() {
 			return None;
 		}
@@ -456,17 +491,16 @@ impl State {
 		if self.server_action_pending() || self.server_invite_pending() {
 			return None;
 		}
+		let guild = action.guild();
 		if !self.demo && (self.auth != AuthState::Authenticated || !self.gateway_connected) {
-			self.server_actions.status = Some((
-				action.guild(),
-				"Server actions unavailable while disconnected",
-			));
+			self.server_actions.status =
+				Some((guild, "Server actions unavailable while disconnected"));
 			return None;
 		}
 		self.server_actions.sequence = self.server_actions.sequence.wrapping_add(1);
 		let request = self.server_actions.sequence;
-		self.server_actions.pending = Some((action, request, false));
-		self.clear_server_action_result(action.guild());
+		self.server_actions.pending = Some((action.clone(), request, false));
+		self.clear_server_action_result(guild);
 		Some(Command::ServerAction { action, request })
 	}
 	pub(crate) fn cancel_server_action(&mut self) {
@@ -508,12 +542,13 @@ impl State {
 		else {
 			unreachable!()
 		};
-		let Some((pending, sequence, observed)) = self.server_actions.pending else {
+		let Some((pending, sequence, observed)) = self.server_actions.pending.as_ref() else {
 			return Ok(());
 		};
-		if pending != action || sequence != request {
+		if *pending != action || *sequence != request {
 			return Ok(());
 		}
+		let observed = *observed;
 		self.server_actions.pending = None;
 		let result = result.and_then(|code| match action {
 			Action::CreateInvite { .. }
@@ -530,6 +565,7 @@ impl State {
 			}
 			_ => Err(Failure::Ambiguous),
 		});
+		let action_guild = action.guild();
 		let status = match result {
 			Err(failure) => {
 				if failure.ends_session() {
@@ -579,7 +615,7 @@ impl State {
 				}
 			},
 		};
-		self.server_actions.status = Some((action.guild(), status));
+		self.server_actions.status = Some((action_guild, status));
 		self.status = status;
 		Ok(())
 	}
@@ -788,7 +824,8 @@ mod tests {
 				mute_until: None,
 				level: Some(3),
 				suppress_roles: Some(true),
-				suppress_everyone: Some(false)
+				suppress_everyone: Some(false),
+				..Default::default()
 			}
 		);
 		state.set_server_mute(Id(2), Mute::For(900));
@@ -945,9 +982,11 @@ mod tests {
 			max_age: 0,
 			max_uses: 10,
 			temporary: true,
+			unique: false,
+			role_ids: vec![Id(5)],
 		};
 		let command = state
-			.create_server_invite_with_options(Id(2), Id(3), options)
+			.create_server_invite_with_options(Id(2), Id(3), options.clone())
 			.unwrap();
 		finish(&mut state, command, Ok(Some("invite_test".into())));
 		assert_eq!(state.created_invite_options(Id(2)), Some(options));

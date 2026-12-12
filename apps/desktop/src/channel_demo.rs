@@ -69,6 +69,8 @@ pub fn execute(
 								],
 							})
 						}),
+						auto_archive_duration: matches!(source.kind, 0 | 5).then_some(4320),
+						kind: matches!(source.kind, 0 | 5).then_some(source.kind),
 						name: source.name.clone(),
 						overwrites: state
 							.permissions
@@ -130,7 +132,7 @@ pub fn execute(
 				}
 			}
 			Action::Delete => Outcome::Deleted,
-			Action::CreateThread { name, message } => {
+			Action::CreateThread { name, message, .. } => {
 				*next_id += 1;
 				let mut thread = source.clone();
 				thread.id = message.unwrap_or(Id(*next_id));
@@ -180,26 +182,41 @@ pub fn execute(
 				mute_until: None,
 			},
 			Action::HideMuted(hide) => Outcome::HideMuted(hide),
+			Action::SyncCategoryPermissions => {
+				let parent_overwrites = source
+					.parent_id
+					.and_then(|id| state.permissions.channels.get(&id))
+					.and_then(|p| p.overwrites.clone())
+					.unwrap_or_default();
+				Outcome::Channel {
+					permissions: Some(model::permissions::Channel {
+						id: source.id,
+						guild,
+						overwrites: Some(parent_overwrites),
+					}),
+					channel: Box::new(source.clone()),
+				}
+			}
 			action => {
 				let mut updated = source.clone();
-				let permission_source = if matches!(action, Action::Create { .. }) {
-					if source.kind == 4 {
-						Some(source.id)
-					} else {
-						source.parent_id
-					}
-				} else if matches!(action, Action::CreateCategory { .. }) {
-					None
-				} else {
-					Some(source.id)
+				let resolved_parent = match &action {
+					Action::Create { parent, .. } => match parent {
+						model::Patch::Value(id) => Some(*id),
+						model::Patch::Null => None,
+						model::Patch::Absent => {
+							if source.kind == 4 {
+								Some(source.id)
+							} else {
+								source.parent_id
+							}
+						}
+					},
+					Action::CreateCategory { .. } => None,
+					_ => Some(source.id),
 				};
 				if let Action::Create { kind, .. } = &action {
 					updated.kind = kind.wire_kind();
-					updated.parent_id = if source.kind == 4 {
-						Some(source.id)
-					} else {
-						source.parent_id
-					};
+					updated.parent_id = resolved_parent;
 				} else if matches!(action, Action::CreateCategory { .. }) {
 					updated.kind = 4;
 					updated.parent_id = None;
@@ -208,6 +225,12 @@ pub fn execute(
 				match action {
 					Action::Edit { after, .. } => {
 						updated.name = after.name;
+						updated.topic = (!after.topic.trim().is_empty()).then_some(after.topic);
+						updated.rate_limit_per_user = after.slowmode;
+						updated.nsfw = after.nsfw;
+						if let Some(kind) = after.kind {
+							updated.kind = kind;
+						}
 						edited_overwrites = Some(after.overwrites);
 						if let Some(forum) = after.forum {
 							let mut tags = updated.tags.take().unwrap_or_default();
@@ -226,9 +249,20 @@ pub fn execute(
 							updated.tags = (!tags.is_empty()).then_some(tags);
 						}
 					}
-					Action::Duplicate { name }
-					| Action::Create { name, .. }
-					| Action::CreateCategory { name } => {
+					Action::Create {
+						name, overwrites, ..
+					} => {
+						*next_id += 1;
+						updated.id = Id(*next_id);
+						updated.name = name;
+						updated.last_message = None;
+						updated.message_count = None;
+						updated.icon = None;
+						if !overwrites.is_empty() {
+							edited_overwrites = Some(overwrites);
+						}
+					}
+					Action::Duplicate { name } | Action::CreateCategory { name } => {
 						*next_id += 1;
 						updated.id = Id(*next_id);
 						updated.name = name;
@@ -243,7 +277,7 @@ pub fn execute(
 						id: updated.id,
 						guild,
 						overwrites: edited_overwrites.or_else(|| {
-							permission_source
+							resolved_parent
 								.and_then(|id| state.permissions.channels.get(&id))
 								.and_then(|p| p.overwrites.clone())
 								.or(Some(vec![]))
@@ -319,13 +353,21 @@ mod tests {
 		assert_eq!(state.channel(category).unwrap().kind, 4);
 		assert_eq!(state.channel(category).unwrap().parent_id, None);
 		use client_core::channel_actions::CreateKind;
-		for kind in [CreateKind::Text, CreateKind::Voice, CreateKind::Forum] {
+		for kind in [
+			CreateKind::Text,
+			CreateKind::Voice,
+			CreateKind::Stage,
+			CreateKind::Forum,
+			CreateKind::Media,
+		] {
 			run(
 				&mut state,
 				category,
 				Action::Create {
 					name: "new-channel".into(),
 					kind,
+					parent: model::Patch::Absent,
+					overwrites: vec![],
 				},
 				&mut next_id,
 			);
@@ -368,6 +410,8 @@ mod tests {
 				Action::CreateThread {
 					name: "Synthetic thread".into(),
 					message: Some(starter),
+					auto_archive_duration: 4320,
+					starter_message: None,
 				},
 			)
 			.expect("a thread may be started here")

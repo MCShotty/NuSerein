@@ -9,7 +9,7 @@ use model::{Channel, Id, Shortcut};
 
 enum Intent {
 	Read,
-	Write(Action),
+	Write(Box<Action>),
 	Edit,
 	Tags,
 	Members,
@@ -140,7 +140,7 @@ impl PostMenu {
 				)
 				.clicked()
 				{
-					intent = Some(Intent::Write(Action::PostFollow(!followed)));
+					intent = Some(Intent::Write(Box::new(Action::PostFollow(!followed))));
 				}
 				let archived = details.is_some_and(|d| d.archived);
 				let locked = details.is_some_and(|d| d.locked);
@@ -165,7 +165,7 @@ impl PostMenu {
 					)
 					.clicked()
 				{
-					intent = Some(Intent::Write(Action::PostArchive(!archived)));
+					intent = Some(Intent::Write(Box::new(Action::PostArchive(!archived))));
 				}
 				if state.can_manage_post(post.id)
 					&& row(
@@ -188,7 +188,7 @@ impl PostMenu {
 					)
 					.clicked()
 				{
-					intent = Some(Intent::Write(Action::PostLock(!locked)));
+					intent = Some(Intent::Write(Box::new(Action::PostLock(!locked))));
 				}
 				if state.can_edit_post(post.id)
 					&& row(
@@ -229,7 +229,7 @@ impl PostMenu {
 						"post-menu-context-unmute-thread",
 					);
 					if details.is_some_and(|d| d.muted) && row(ui, &unmute, true, false).clicked() {
-						intent = Some(Intent::Write(Action::PostMute(Mute::Unmute)));
+						intent = Some(Intent::Write(Box::new(Action::PostMute(Mute::Unmute))));
 					}
 					let mute = noun_action(
 						noun,
@@ -255,7 +255,7 @@ impl PostMenu {
 							),
 						] {
 							if row(ui, label, true, false).clicked() {
-								intent = Some(Intent::Write(Action::PostMute(mute)));
+								intent = Some(Intent::Write(Box::new(Action::PostMute(mute))));
 							}
 						}
 					});
@@ -275,7 +275,9 @@ impl PostMenu {
 									)
 									.clicked()
 								{
-									intent = Some(Intent::Write(Action::PostNotifications(level)));
+									intent = Some(Intent::Write(Box::new(
+										Action::PostNotifications(level),
+									)));
 								}
 							}
 						},
@@ -310,7 +312,7 @@ impl PostMenu {
 					)
 					.clicked()
 					{
-						intent = Some(Intent::Write(Action::PostPin(!pinned)));
+						intent = Some(Intent::Write(Box::new(Action::PostPin(!pinned))));
 					}
 					if row(
 						ui,
@@ -421,6 +423,7 @@ impl PostMenu {
 					}
 				}
 				Intent::Write(action) => {
+					let action = *action;
 					let on_fail =
 						matches!(action, Action::PostMute(_) | Action::PostNotifications(_));
 					if let Some(command) = state.request_channel_action(id, action) {

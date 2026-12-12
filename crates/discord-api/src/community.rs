@@ -199,6 +199,18 @@ impl DiscordApi {
 				}
 				Ok(Outcome::Event(event))
 			}
+			Action::ListUsers(id) => {
+				let bytes = self
+					.request_limited(
+						Method::GET,
+						&format!("{base}/{id}/users?with_member=true&limit={MAX_EVENT_USERS}"),
+						None,
+						256 * 1024,
+					)
+					.await?;
+				let users = wire::event_users(&bytes, *id).map_err(|_| Failure::Protocol)?;
+				Ok(Outcome::EventUsers { event: *id, users })
+			}
 			Action::Create(draft) | Action::Edit { after: draft, .. } => {
 				let before = if let Action::Edit { before, .. } = action {
 					Some(&before.draft)
@@ -223,7 +235,7 @@ impl DiscordApi {
 					.await
 					.map_err(write_failure)?;
 				let event = wire::event(&bytes, guild).map_err(|_| Failure::Ambiguous)?;
-				if event.draft != *draft
+				if !event.matches_draft(draft)
 					|| matches!(action,Action::Edit{before,..} if event.id!=before.id)
 				{
 					return Err(Failure::Ambiguous);

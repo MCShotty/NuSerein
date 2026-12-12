@@ -775,6 +775,13 @@ impl Desktop {
 		if let Some((scope, result)) = self.server_icon.poll_server(&self.state) {
 			self.messaging.accept_server_icon(&ctx, scope, result);
 		}
+		if let Some((scope, result)) = self
+			.event_cover
+			.poll_scoped(self.state.generation, |guild| {
+				self.state.can_browse_events(guild)
+			}) {
+			self.messaging.accept_event_cover(&ctx, scope, result);
+		}
 		if let Some((_, result)) =
 			self.community_artwork
 				.poll_scoped(self.state.generation, |guild| {
@@ -791,7 +798,7 @@ impl Desktop {
 			.poll_scoped(self.state.generation, |guild| {
 				self.webhook_avatar_scope.is_some_and(|scope| {
 					scope.1 == guild
-						&& self.state.can_set_webhook_avatar(guild, scope.2)
+						&& self.state.can_choose_webhook_avatar(guild, scope.2)
 						&& self.messaging.webhook_avatar_active(scope)
 				})
 			}) && let Some(scope) = self.webhook_avatar_scope.take()
@@ -1435,7 +1442,7 @@ impl Desktop {
 			}
 			if let Some(scope) = self.messaging.take_webhook_avatar_request() {
 				let result = if scope.0 != self.state.generation
-					|| !self.state.can_set_webhook_avatar(scope.1, scope.2)
+					|| !self.state.can_choose_webhook_avatar(scope.1, scope.2)
 				{
 					Err("You can no longer edit this webhook")
 				} else {
@@ -1478,21 +1485,59 @@ impl Desktop {
 				}
 			}
 			if let Some(scope) = self.messaging.take_server_icon_request() {
+				let kind = self.messaging.server_icon_kind();
 				let result =
 					if scope.0 != self.state.generation || !self.state.can_manage_guild(scope.1) {
 						Err("You can no longer manage this server")
 					} else {
-						self.server_icon.start_animated(
+						match kind {
+							1 => self.server_icon.start_animated_banner(
+								scope,
+								self.runtime.handle(),
+								&ctx,
+								self.window.clone(),
+								"Choose server banner",
+							),
+							2 => self.server_icon.start_image(
+								scope,
+								self.runtime.handle(),
+								&ctx,
+								self.window.clone(),
+								"Choose invite splash",
+								512,
+								false,
+							),
+							_ => self.server_icon.start_animated(
+								scope,
+								self.runtime.handle(),
+								&ctx,
+								self.window.clone(),
+								"Choose server icon",
+								512,
+							),
+						}
+					};
+				if let Err(error) = result {
+					self.messaging.accept_server_icon(&ctx, scope, Err(error));
+				}
+			}
+			if let Some(scope) = self.messaging.take_event_cover_request() {
+				let result =
+					if scope.0 != self.state.generation || !self.state.can_browse_events(scope.1) {
+						Err("Event server is no longer available")
+					} else {
+						self.event_cover.start_image(
 							scope,
 							self.runtime.handle(),
 							&ctx,
 							self.window.clone(),
-							"Choose server icon",
+							"Choose event cover image",
 							512,
+							false,
 						)
 					};
 				if let Err(error) = result {
-					self.messaging.accept_server_icon(&ctx, scope, Err(error));
+					self.messaging.accept_event_cover(&ctx, scope, Err(error));
 				}
 			}
 			if let Some((generation, guild, request, paths)) =

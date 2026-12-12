@@ -117,6 +117,8 @@ fn decode_edge(key: &str) -> u32 {
 		|| key.starts_with("member-banner-")
 		|| key.starts_with("guide-header-")
 		|| key.starts_with("guild-banner-")
+		|| key.starts_with("guild-splash-")
+		|| key.starts_with("event-cover-")
 	{
 		ui::EMBED_EDGE
 	} else if key.starts_with("badge-art:") {
@@ -689,6 +691,18 @@ fn cdn_url(key: &str) -> Option<String> {
 		let ext = if hash.starts_with("a_") { "gif" } else { "png" };
 		return (id.0 != 0 && model::valid_avatar_hash(hash))
 			.then(|| format!("https://cdn.discordapp.com/banners/{id}/{hash}.{ext}?size=512"));
+	}
+	if let Some(value) = key.strip_prefix("guild-splash-") {
+		let (id, hash) = value.split_once('-')?;
+		let id: Id = id.parse().ok()?;
+		return (id.0 != 0 && model::valid_avatar_hash(hash))
+			.then(|| format!("https://cdn.discordapp.com/splashes/{id}/{hash}.png?size=512"));
+	}
+	if let Some(value) = key.strip_prefix("event-cover-") {
+		let (id, hash) = value.split_once('-')?;
+		let id: Id = id.parse().ok()?;
+		return (id.0 != 0 && model::valid_avatar_hash(hash))
+			.then(|| format!("https://cdn.discordapp.com/guild-events/{id}/{hash}.png?size=512"));
 	}
 	for (prefix, route, edge) in [
 		("guide-header-", "home-headers", 512),

@@ -9,6 +9,7 @@ use model::{
 
 #[derive(Default)]
 pub(super) struct InvitesUi {
+	scope: Option<Id>,
 	create: Option<InviteDialog>,
 	channel: Option<Id>,
 	creation_pending: bool,
@@ -22,6 +23,12 @@ pub(super) struct InvitesUi {
 }
 
 impl InvitesUi {
+	pub fn for_channel(channel: Id) -> Self {
+		Self {
+			scope: Some(channel),
+			..Self::default()
+		}
+	}
 	pub fn busy(&self) -> bool {
 		self.creation_pending
 	}
@@ -44,13 +51,21 @@ impl InvitesUi {
 		if state.server_admin.pending {
 			return None;
 		}
-		let missing =
-			state.server_admin.guild != Some(guild) || state.server_admin.invites.is_none();
+		let missing = state.server_admin.guild != Some(guild)
+			|| state
+				.server_admin
+				.invites
+				.as_ref()
+				.is_none_or(|snapshot| snapshot.channel != self.scope);
 		if !self.refresh && (!missing || state.server_admin.error.is_some()) {
 			return None;
 		}
-		let command =
-			state.request_server_admin(guild, server_admin::Action::Invites(Action::Load));
+		let command = state.request_server_admin(
+			guild,
+			server_admin::Action::Invites(Action::Load {
+				channel: self.scope,
+			}),
+		);
 		if command.is_some() {
 			self.refresh = false;
 		}
@@ -66,18 +81,27 @@ impl InvitesUi {
 	) {
 		let colors = design::palette(ui);
 		let mut action = None;
-		let paused = state
-			.server_admin
-			.invites
-			.as_ref()
-			.is_some_and(|snapshot| snapshot.paused());
+		let paused = self.scope.is_none()
+			&& state
+				.server_admin
+				.invites
+				.as_ref()
+				.is_some_and(|snapshot| snapshot.paused());
 		let writable = !state.server_admin.pending
 			&& !state.server_settings.saving
 			&& !state.server_admin.needs_refresh
 			&& !state.server_action_pending();
 		let width = ui.available_width();
+		let create_channel = self
+			.scope
+			.filter(|id| state.can_create_server_invite(guild, *id))
+			.or_else(|| {
+				(self.scope.is_none())
+					.then(|| state.invite_channel(guild))
+					.flatten()
+			});
 		let header_actions = |ui: &mut egui::Ui| {
-			if state.invite_channel(guild).is_some()
+			if create_channel.is_some()
 				&& ui
 					.add_enabled_ui(writable && !paused, |ui| {
 						design::button(
@@ -90,12 +114,13 @@ impl InvitesUi {
 					.clicked()
 			{
 				state.clear_server_action_result(guild);
-				self.channel = state.invite_channel(guild);
+				self.channel = create_channel;
 				let mut dialog = InviteDialog::default();
 				dialog.open();
 				self.create = Some(dialog);
 			}
-			if state.can_pause_guild_invites(guild)
+			if self.scope.is_none()
+				&& state.can_pause_guild_invites(guild)
 				&& ui
 					.add_enabled_ui(writable, |ui| {
 						design::button(
@@ -131,7 +156,9 @@ impl InvitesUi {
 				.on_hover_text(crate::i18n::translate("server-invites-show-reload-invites"))
 				.clicked()
 			{
-				action = Some(Action::Load);
+				action = Some(Action::Load {
+					channel: self.scope,
+				});
 			}
 		};
 		// Three header actions only fit beside the title on wide pages; narrower pages give
@@ -140,14 +167,22 @@ impl InvitesUi {
 			design::page_header(
 				ui,
 				"server-invites-show-invites",
-				Some("server-invites-header-subtitle"),
+				Some(if self.scope.is_some() {
+					"channel-invites-header-subtitle"
+				} else {
+					"server-invites-header-subtitle"
+				}),
 				header_actions,
 			);
 		} else {
 			design::page_header(
 				ui,
 				"server-invites-show-invites",
-				Some("server-invites-header-subtitle"),
+				Some(if self.scope.is_some() {
+					"channel-invites-header-subtitle"
+				} else {
+					"server-invites-header-subtitle"
+				}),
 				|_| {},
 			);
 			ui.add_space(-8.0);
@@ -178,7 +213,9 @@ impl InvitesUi {
 				)
 				.clicked()
 			{
-				action = Some(Action::Load);
+				action = Some(Action::Load {
+					channel: self.scope,
+				});
 			}
 		}
 		if state.server_admin.pending {
@@ -480,7 +517,8 @@ impl InvitesUi {
 												.on_hover_text(names);
 											});
 										}
-										if state.can_revoke_guild_invite(guild, &invite.code) {
+										if state.can_revoke_invite(guild, self.scope, &invite.code)
+										{
 											cell(ui, column(rect, &columns, 5), |ui| {
 												let (rect, response) = ui.allocate_exact_size(
 													Vec2::splat(24.0),
@@ -534,7 +572,9 @@ impl InvitesUi {
 				.button(crate::i18n::translate("server-invites-show-load-invites"))
 				.clicked()
 		{
-			action = Some(Action::Load);
+			action = Some(Action::Load {
+				channel: self.scope,
+			});
 		}
 		if let Some(action) = action
 			&& let Some(command) =
@@ -571,7 +611,7 @@ impl InvitesUi {
 			}
 		}
 		if let Some(code) = &self.revoke {
-			if !state.can_revoke_guild_invite(guild, code) {
+			if !state.can_revoke_invite(guild, self.scope, code) {
 				self.revoke = None;
 				return;
 			}
@@ -590,7 +630,10 @@ impl InvitesUi {
 			if choice == Some(dialog::Choice::Confirmed)
 				&& let Some(command) = state.request_server_admin(
 					guild,
-					server_admin::Action::Invites(Action::Revoke { code: code.clone() }),
+					server_admin::Action::Invites(Action::Revoke {
+						channel: self.scope,
+						code: code.clone(),
+					}),
 				) {
 				commands.push(command);
 				self.revoking = true;
@@ -871,6 +914,7 @@ mod tests {
 		state.server_admin.guild = Some(guild);
 		state.server_admin.invites = Some(model::server_invites::Snapshot {
 			guild,
+			channel: None,
 			items: vec![invite()],
 			features: vec![],
 		});
@@ -919,7 +963,7 @@ mod tests {
 			panic!("expected administration command");
 		};
 		assert!(
-			matches!(*action, server_admin::Action::Invites(Action::Revoke { code }) if code == "synthetic")
+			matches!(*action, server_admin::Action::Invites(Action::Revoke { channel: None, code }) if code == "synthetic")
 		);
 		state.server_admin.pending = false;
 		state.permissions.guilds.get_mut(&guild).unwrap().owner = None;

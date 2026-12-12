@@ -201,6 +201,50 @@ fn drop_move(
 	})
 }
 
+/// Computes a channel move into `target_parent` (or top-level when `None`) for `"Move to..."`.
+pub(crate) fn move_to_category(
+	state: &State,
+	source: &Channel,
+	target_parent: Option<Id>,
+) -> Option<client_core::channel_actions::Action> {
+	if matches!(source.kind, 4 | 10..=12) || source.parent_id == target_parent {
+		return None;
+	}
+	if let Some(parent) = target_parent
+		&& !state
+			.channel(parent)
+			.is_some_and(|c| c.guild == source.guild && c.kind == 4)
+	{
+		return None;
+	}
+	let mut siblings: Vec<_> = state
+		.channels
+		.iter()
+		.filter(|c| {
+			c.guild == source.guild
+				&& c.parent_id == target_parent
+				&& voice_lane(c.kind) == voice_lane(source.kind)
+				&& !matches!(c.kind, 4 | 10..=12)
+				&& c.id != source.id
+		})
+		.collect();
+	siblings.sort_unstable_by_key(|c| sidebar_rank(c));
+	let position = siblings.len() as i32;
+	let mut shifts = Vec::new();
+	for (idx, c) in siblings.iter().enumerate() {
+		let pos = idx as i32;
+		if c.position != pos {
+			shifts.push((c.id, pos));
+		}
+	}
+	Some(client_core::channel_actions::Action::Move {
+		parent: target_parent,
+		position,
+		lock_permissions: target_parent.is_some(),
+		shifts,
+	})
+}
+
 #[derive(Default)]
 pub(super) struct Cache {
 	key: Option<CacheKey>,
@@ -364,7 +408,8 @@ fn rows<'a>(
 	}
 	for category in categories {
 		let children = groups.remove(&Some(category.id)).unwrap_or_default();
-		if !show_hidden && children.is_empty() {
+		let manager = state.can_manage_channel(category.id);
+		if !show_hidden && !manager && children.is_empty() {
 			continue;
 		}
 		tree.push(Row::Category(category, count(&children)));
@@ -747,6 +792,53 @@ impl MessagingUi {
 							row_height,
 							draggable,
 						);
+						let mut add_clicked = false;
+						if category.guild.is_some()
+							&& state.can_manage_channel(category.id)
+							&& response.rect.width() >= 96.0
+						{
+							let add_rect = egui::Rect::from_center_size(
+								egui::pos2(
+									response.rect.right() - 12.0,
+									response.rect.bottom() - 13.0,
+								),
+								egui::Vec2::splat(22.0),
+							);
+							let mut control = ui.new_child(
+								egui::UiBuilder::new()
+									.scope_id(response.id.with("category-create-channel"))
+									.max_rect(add_rect)
+									.layout(egui::Layout::left_to_right(egui::Align::Center)),
+							);
+							let control_id = control.next_auto_id();
+							if !ui.rect_contains_pointer(response.rect)
+								&& !ui.memory(|memory| {
+									memory.has_focus(response.id) || memory.has_focus(control_id)
+								}) {
+								control.set_opacity(0.0);
+							}
+							let available = (state.demo || state.gateway_connected)
+								&& !state.channel_action_pending();
+							if !available {
+								control.disable();
+							}
+							let label = crate::i18n::translate_args(
+								"categories-create-channel-in-category",
+								&[("category", &category.name)],
+							);
+							if crate::icons::button(
+								&mut control,
+								crate::icons::Icon::Plus,
+								22.0,
+								&label,
+							)
+							.clicked()
+							{
+								add_clicked = true;
+								self.channel_menu
+									.open_create_in_category(state, category.id);
+							}
+						}
 						if draggable && response.drag_started_by(egui::PointerButton::Primary) {
 							response.dnd_set_drag_payload(ChannelDrag(category.id));
 						}
@@ -759,7 +851,7 @@ impl MessagingUi {
 							});
 						}
 						if response.clicked()
-							&& let Some(guild) = category.guild
+							&& !add_clicked && let Some(guild) = category.guild
 							&& let Some(action) =
 								state.personal_collapse_change(guild, &[category.id], !collapsed)
 						{
@@ -2111,6 +2203,13 @@ mod tests {
 		state.channels = vec![channel(4, 4, 0, None), channel(7, 0, 0, Some(Id(4)))];
 		state.invalidate_navigation();
 		let mut permissions = test_support::permission_snapshot(&state);
+		for guild in &mut permissions.guilds {
+			if let Some(roles) = &mut guild.roles {
+				for role in roles {
+					role.bits &= !model::permissions::MANAGE_CHANNELS;
+				}
+			}
+		}
 		permissions.channels.retain(|c| c.id != Id(7));
 		state.permissions.replace(permissions).unwrap();
 		assert!(state.can_view(Id(4)));
@@ -2163,6 +2262,23 @@ mod tests {
 			.len(),
 			1
 		);
+		// Managers (MANAGE_CHANNELS) see empty categories even when hidden channels are off.
+		state
+			.permissions
+			.replace(test_support::permission_snapshot(&state))
+			.unwrap();
+		assert!(matches!(
+			rows(
+				&state,
+				Scope::Guild(Id(100)),
+				&Roster::default(),
+				&BTreeSet::new(),
+				false,
+				false,
+			)
+			.as_slice(),
+			[Row::Category(cat, 0)] if cat.id == Id(4)
+		));
 		state.channels.push(channel(7, 0, 0, Some(Id(4))));
 		state
 			.permissions

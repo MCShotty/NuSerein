@@ -550,6 +550,18 @@ impl State {
 				}
 				Ok(())
 			}
+			Event::ActiveEvents { guild, events } => {
+				self.community.set_active_events(guild, events);
+				Ok(())
+			}
+			Event::ActiveEventChanged {
+				guild,
+				event,
+				active,
+			} => {
+				self.community.update_active_event(guild, event, active);
+				Ok(())
+			}
 			Event::ServerAdmin(event) => {
 				let result = self.apply_server_admin(event);
 				self.enforce_admin_budget();
@@ -644,6 +656,7 @@ impl State {
 			Event::GuildRemoved(guild) => {
 				self.server_incidents.remove(&guild);
 				self.guild_clans.remove(&guild);
+				self.community.remove_guild_active_events(guild);
 				self.remove_server(guild);
 				Ok(())
 			}

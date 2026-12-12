@@ -8,6 +8,10 @@ use model::{Id, community::*, permissions as p};
 #[derive(Default)]
 pub struct Community {
 	pub events: Option<EventPage>,
+	/// Bounded interested users list for the currently inspected event `(guild, event, users)`.
+	pub event_users: Option<(Id, Id, Vec<EventUser>)>,
+	/// Bounded per-guild active (`status == 2`) scheduled event IDs for sidebar live pill.
+	active_events: std::collections::HashMap<Id, Vec<Id>>,
 	pub stage: Option<StageInstance>,
 	pub stage_channel: Option<Id>,
 	pub stale: bool,
@@ -22,6 +26,47 @@ pub struct Community {
 	pending: Option<(Id, u64, Action)>,
 }
 impl Community {
+	pub(crate) fn set_active_events(&mut self, guild: Id, mut events: Vec<Id>) {
+		events.retain(|id| id.0 != 0);
+		events.sort_unstable_by_key(|id| id.0);
+		events.dedup();
+		events.truncate(MAX_ACTIVE_EVENTS_PER_GUILD);
+		events.shrink_to_fit();
+		if events.is_empty() {
+			self.active_events.remove(&guild);
+		} else if self.active_events.contains_key(&guild)
+			|| self.active_events.len() < MAX_ACTIVE_EVENT_GUILDS
+		{
+			self.active_events.insert(guild, events);
+		}
+	}
+	pub(crate) fn update_active_event(&mut self, guild: Id, event: Id, active: bool) {
+		if guild.0 == 0 || event.0 == 0 {
+			return;
+		}
+		if active {
+			if !self.active_events.contains_key(&guild)
+				&& self.active_events.len() >= MAX_ACTIVE_EVENT_GUILDS
+			{
+				return;
+			}
+			let entry = self.active_events.entry(guild).or_default();
+			if !entry.contains(&event) && entry.len() < MAX_ACTIVE_EVENTS_PER_GUILD {
+				entry.push(event);
+			}
+		} else if let Some(entry) = self.active_events.get_mut(&guild) {
+			entry.retain(|id| *id != event);
+			if entry.is_empty() {
+				self.active_events.remove(&guild);
+			}
+		}
+	}
+	pub(crate) fn remove_guild_active_events(&mut self, guild: Id) {
+		self.active_events.remove(&guild);
+	}
+	pub fn active_event_count(&self, guild: Id) -> usize {
+		self.active_events.get(&guild).map_or(0, Vec::len)
+	}
 	pub(crate) fn read_request(&self) -> Option<(Id, u64)> {
 		self.pending
 			.as_ref()
@@ -34,6 +79,7 @@ impl Community {
 	pub fn invalidate(&mut self) {
 		self.stale = true;
 		self.stage_stale = true;
+		self.event_users = None;
 		if self.pending.as_ref().is_some_and(|(_, _, a)| a.write()) {
 			self.needs_refresh = true;
 			self.refresh_channel = self
@@ -48,6 +94,13 @@ impl Community {
 	pub fn invalidate_metadata(&mut self, guild: Id, channel: Option<Id>) {
 		if self.events.as_ref().is_some_and(|p| p.guild == guild) {
 			self.stale = true;
+		}
+		if self
+			.event_users
+			.as_ref()
+			.is_some_and(|(g, _, _)| *g == guild)
+		{
+			self.event_users = None;
 		}
 		if channel.is_some() && self.stage_channel == channel {
 			self.stage_stale = true;
@@ -67,6 +120,12 @@ pub struct Event {
 	pub result: Result<Outcome, Failure>,
 }
 impl State {
+	pub fn active_event_count(&self, guild: Id) -> usize {
+		if !self.can_browse_events(guild) {
+			return 0;
+		}
+		self.community.active_event_count(guild)
+	}
 	pub(crate) fn retire_community_call(&mut self, channel: Id, request: u64) {
 		if self.community.pending.as_ref().is_some_and(|(_,_,action)|matches!(action,
 			Action::StageVoice {channel:c,call_request:r,..} | Action::GetStage {channel:c,call_request:Some(r)} if *c==channel && *r==request)) {
@@ -108,6 +167,14 @@ impl State {
 		{
 			page.events.retain(|e| self.event_visible(e));
 			self.community.events = Some(page);
+		}
+		if self
+			.community
+			.event_users
+			.as_ref()
+			.is_some_and(|(guild, event, _)| self.known_event(*guild, *event).is_none())
+		{
+			self.community.event_users = None;
 		}
 		if self.community.stage.as_ref().is_some_and(|s| {
 			!self.can_view(s.channel)
@@ -280,6 +347,7 @@ impl State {
 		}
 		match action {
 			Action::ListEvents | Action::GetEvent(_) => true,
+			Action::ListUsers(id) => self.known_event(guild, *id).is_some(),
 			Action::EditOccurrence { before, .. } | Action::RestoreOccurrence { before, .. } => {
 				before.guild == guild
 					&& self.known_event(guild, before.id) == Some(before)
@@ -462,6 +530,7 @@ impl State {
 	}
 	pub fn close_events(&mut self) {
 		self.community.opened = None;
+		self.community.event_users = None;
 		if self
 			.community
 			.pending
@@ -550,6 +619,13 @@ impl State {
 		match outcome {
 			Outcome::Events(mut page) => {
 				page.events.retain(|e| self.event_visible(e));
+				let active: Vec<Id> = page
+					.events
+					.iter()
+					.filter(|e| e.status == 2)
+					.map(|e| e.id)
+					.collect();
+				self.community.set_active_events(event.guild, active);
 				if self.community.opened == Some(event.guild) {
 					self.community.events = Some(page);
 				}
@@ -558,7 +634,17 @@ impl State {
 					self.community.needs_refresh = false;
 				}
 			}
+			Outcome::EventUsers {
+				event: event_id,
+				users,
+			} => {
+				if self.community.opened == Some(event.guild) {
+					self.community.event_users = Some((event.guild, event_id, users));
+				}
+			}
 			Outcome::Event(event) => {
+				self.community
+					.update_active_event(event.guild, event.id, event.status == 2);
 				if self.event_visible(&event) && self.community.opened == Some(event.guild) {
 					let page = self.community.events.get_or_insert_with(|| EventPage {
 						guild: event.guild,
@@ -576,8 +662,17 @@ impl State {
 				// A detail read cannot reconcile a possibly accepted create or changes to other events.
 			}
 			Outcome::Deleted(id) => {
+				self.community.update_active_event(event.guild, id, false);
 				if let Some(page) = &mut self.community.events {
 					page.events.retain(|e| e.id != id);
+				}
+				if self
+					.community
+					.event_users
+					.as_ref()
+					.is_some_and(|(g, e, _)| *g == event.guild && *e == id)
+				{
+					self.community.event_users = None;
 				}
 			}
 			Outcome::Rsvp {
@@ -706,11 +801,14 @@ impl State {
 			(Action::GetEvent(id), Outcome::Event(e)) => {
 				e.id == *id && e.guild == guild && e.valid()
 			}
+			(Action::ListUsers(id), Outcome::EventUsers { event, users }) => {
+				id == event && users.len() <= MAX_EVENT_USERS && users.iter().all(EventUser::valid)
+			}
 			(Action::Create(d), Outcome::Event(e)) => {
-				e.guild == guild && e.valid() && e.draft == *d
+				e.guild == guild && e.valid() && e.matches_draft(d)
 			}
 			(Action::Edit { before, after }, Outcome::Event(e)) => {
-				e.id == before.id && e.guild == guild && e.valid() && e.draft == *after
+				e.id == before.id && e.guild == guild && e.valid() && e.matches_draft(after)
 			}
 			(Action::Status { event, status }, Outcome::Event(e)) => {
 				e.id == *event && e.guild == guild && e.valid() && e.status == *status
@@ -936,6 +1034,7 @@ mod tests {
 			start: 1_900_000_000,
 			end: Some(1_900_003_600),
 			recurrence: None,
+			image: model::Patch::Absent,
 		}
 	}
 	fn event() -> ScheduledEvent {
@@ -945,6 +1044,7 @@ mod tests {
 			creator: Some(Id(1)),
 			status: 1,
 			draft: draft(),
+			image: None,
 			exceptions: vec![],
 			user_count: Some(0),
 		}

@@ -125,6 +125,7 @@ impl Browser {
 		(view, show_locked): (ShortcutView<'_>, bool),
 		menu: &mut ChannelMenu,
 		onboarding: &mut OnboardingUi,
+		avatars: &mut crate::avatars::Avatars,
 		commands: &mut Vec<Command>,
 	) {
 		self.sync(state, active);
@@ -272,7 +273,7 @@ impl Browser {
 			ui.multiply_opacity(alpha);
 			ui.add_space(8.0 + slide_y);
 			if self.tab == Tab::Customize && has_onboarding {
-				if onboarding.show_customize(ui, state, guild, commands) {
+				if onboarding.show_customize(ui, state, guild, avatars, commands) {
 					self.tab = Tab::Browse;
 					self.focus_search = true;
 				}
@@ -1321,6 +1322,7 @@ mod tests {
 				},
 				|ui| {
 					accent = design::palette(ui).accent;
+					let mut avatars = crate::avatars::Avatars::default();
 					self.browser.show(
 						ui,
 						&mut self.state,
@@ -1328,13 +1330,14 @@ mod tests {
 						(ShortcutView::new(&self.local, true), self.show_locked),
 						&mut self.menu,
 						&mut self.onboarding,
+						&mut avatars,
 						&mut self.commands,
 					);
 					self.menu.show(
 						ui.ctx(),
 						&mut self.state,
 						Some(Id(10)),
-						&mut crate::avatars::Avatars::default(),
+						&mut avatars,
 						&mut self.commands,
 					);
 				},

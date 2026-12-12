@@ -85,6 +85,9 @@ pub(super) struct Editor {
 	opening: Option<String>,
 }
 impl Editor {
+	pub(crate) fn open_guild(&mut self, state: &mut State, guild: Id, commands: &mut Vec<Command>) {
+		self.switch(state, guild, commands);
+	}
 	fn switch(&mut self, state: &mut State, guild: Id, commands: &mut Vec<Command>) {
 		if state.own_server_profile.saving {
 			return;

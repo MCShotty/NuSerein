@@ -239,10 +239,32 @@ impl AutoModUi {
 								});
 						}
 						3 => {
-							ui.horizontal(|ui| {
+							ui.horizontal_wrapped(|ui| {
 								ui.label(i18n::translate("automod-timeout-seconds"));
+								let preset_label = |seconds: u32| match seconds {
+									60 => i18n::translate("automod-timeout-60s"),
+									300 => i18n::translate("automod-timeout-5m"),
+									600 => i18n::translate("automod-timeout-10m"),
+									3600 => i18n::translate("automod-timeout-1h"),
+									86400 => i18n::translate("automod-timeout-1d"),
+									604800 => i18n::translate("automod-timeout-1w"),
+									other => format!("{other}s"),
+								};
+								egui::ComboBox::from_id_salt("automod-timeout-preset")
+									.selected_text(preset_label(effect.duration))
+									.show_ui(ui, |ui| {
+										for seconds in [60, 300, 600, 3600, 86400, 604800] {
+											ui.selectable_value(
+												&mut effect.duration,
+												seconds,
+												preset_label(seconds),
+											);
+										}
+									});
 								ui.add(
-									egui::DragValue::new(&mut effect.duration).range(1..=2_419_200),
+									egui::DragValue::new(&mut effect.duration)
+										.range(1..=2_419_200)
+										.suffix("s"),
 								);
 							});
 						}
@@ -435,13 +457,42 @@ impl AutoModUi {
 				for rule in &page.rules {
 					ui.push_id(rule.id.0, |ui| {
 						ui.separator();
-						ui.strong(&rule.settings.name);
-						ui.weak(trigger_name(rule.settings.trigger));
-						ui.label(i18n::translate(if rule.settings.enabled {
-							"automod-enabled-state"
-						} else {
-							"automod-disabled-state"
-						}));
+						ui.horizontal_wrapped(|ui| {
+							ui.strong(&rule.settings.name);
+							ui.weak(trigger_name(rule.settings.trigger));
+							let mut enabled = rule.settings.enabled;
+							let mut toggled = rule.settings.clone();
+							toggled.enabled = !enabled;
+							let toggle_action = Action::Edit {
+								id: rule.id,
+								before: Box::new(rule.settings.clone()),
+								after: Box::new(toggled),
+								reason: String::new(),
+							};
+							let can_toggle = available
+								&& !state.server_admin.needs_refresh
+								&& state.server_admin_action_allowed(
+									guild,
+									&server_admin::Action::AutoMod(toggle_action.clone()),
+								);
+							ui.add_enabled_ui(can_toggle, |ui| {
+								if design::switch(
+									ui,
+									if rule.settings.enabled {
+										"automod-enabled-state"
+									} else {
+										"automod-disabled-state"
+									},
+									None,
+									&mut enabled,
+								)
+								.changed()
+								{
+									action = Some(toggle_action);
+									self.submitted = true;
+								}
+							});
+						});
 						ui.horizontal(|ui| {
 							if ui
 								.add_enabled(

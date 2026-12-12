@@ -1907,6 +1907,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 						} else {
 							model::Patch::Absent
 						},
+						features_mask: model::Patch::Absent,
 						default_message_notifications: model::Patch::Absent,
 						name: model::Patch::Absent,
 						icon: model::Patch::Absent,

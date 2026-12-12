@@ -3959,6 +3959,7 @@ mod tests {
 				boost_progress_visible: model::Patch::Absent,
 				boost_tier_override: model::Patch::Absent,
 				boost_game_servers: model::Patch::Absent,
+				features_mask: model::Patch::Absent,
 				default_message_notifications: model::Patch::Absent,
 				id: guild,
 				name: model::Patch::Value("Needle server".into()),

@@ -14,11 +14,43 @@ struct Upload {
 	texture: egui::TextureHandle,
 }
 enum Dialog {
-	Rename { id: Id, name: String },
-	Delete { id: Id, name: String },
-	Nickname { user: Id, name: String },
-	Kick { user: Id, name: String },
-	Prune { days: u8, counted: Option<u8> },
+	Rename {
+		id: Id,
+		name: String,
+		roles: Vec<Id>,
+		original_roles: Vec<Id>,
+	},
+	Delete {
+		id: Id,
+		name: String,
+	},
+	Nickname {
+		user: Id,
+		name: String,
+	},
+	Kick {
+		user: Id,
+		name: String,
+		reason: String,
+	},
+	Ban {
+		user: Id,
+		name: String,
+		delete_seconds: u32,
+		reason: String,
+	},
+	Timeout {
+		user: Id,
+		name: String,
+		seconds: u32,
+		remove: bool,
+		reason: String,
+	},
+	Prune {
+		days: u8,
+		include_roles: Vec<Id>,
+		counted: Option<(u8, Vec<Id>)>,
+	},
 }
 #[derive(Default)]
 pub(super) struct Admin {
@@ -32,6 +64,7 @@ pub(super) struct Admin {
 	error: Option<&'static str>,
 	dialog: Option<Dialog>,
 	dialog_submitted: bool,
+	emoji_query: String,
 	query: Query,
 	query_initialized: bool,
 	query_changed: Option<f64>,
@@ -227,6 +260,7 @@ impl Admin {
 					{
 						self.dialog = Some(Dialog::Prune {
 							days: 7,
+							include_roles: Vec::new(),
 							counted: None,
 						});
 					}
@@ -410,16 +444,56 @@ impl Admin {
 				});
 			});
 		}
-		ui.add_space(24.0);
+		ui.add_space(16.0);
 		let Some(catalog) = state.server_admin.emojis.as_ref() else {
 			return;
 		};
+		let search_width = (ui.available_width() - 44.0).clamp(120.0, 280.0);
+		ui.horizontal(|ui| {
+			egui::Frame::new()
+				.stroke(egui::Stroke::new(1.0, colors.border))
+				.corner_radius(7)
+				.inner_margin(egui::Margin::symmetric(8, 5))
+				.show(ui, |ui| {
+					ui.horizontal(|ui| {
+						icons::inline(ui, icons::Icon::Search, 14.0, colors.muted);
+						ui.add(
+							egui::TextEdit::singleline(&mut self.emoji_query)
+								.align(egui::Align2::LEFT_CENTER)
+								.frame(egui::Frame::NONE)
+								.font(egui::FontId::proportional(13.0))
+								.hint_text(crate::i18n::translate(
+									"server-admin-emojis-search-placeholder",
+								))
+								.desired_width(search_width)
+								.char_limit(64),
+						);
+					});
+				});
+			if !self.emoji_query.is_empty()
+				&& design::text_action(ui, "server-admin-emojis-clear-search").clicked()
+			{
+				self.emoji_query.clear();
+			}
+		});
+		ui.add_space(12.0);
+		let query = self.emoji_query.trim().to_ascii_lowercase();
 		for animated in [false, true] {
 			let count = catalog
 				.items
 				.iter()
 				.filter(|row| row.emoji.animated == animated)
 				.count();
+			let filtered: Vec<_> = catalog
+				.items
+				.iter()
+				.filter(|row| {
+					row.emoji.animated == animated
+						&& (query.is_empty()
+							|| row.emoji.name.to_ascii_lowercase().contains(&query)
+							|| row.emoji.id.to_string().contains(&query))
+				})
+				.collect();
 			let limit = if animated {
 				catalog.animated_limit
 			} else {
@@ -466,6 +540,10 @@ impl Admin {
 						},
 					);
 				});
+			} else if filtered.is_empty() {
+				design::card(ui, |ui| {
+					ui.weak(crate::i18n::translate("server-admin-emojis-no-matches"));
+				});
 			} else {
 				design::card(ui, |ui| {
 					let width = ui.available_width();
@@ -477,11 +555,7 @@ impl Admin {
 						cell_text(ui, "server-admin-emojis-uploaded-by", by_width, true);
 					});
 					ui.separator();
-					for row in catalog
-						.items
-						.iter()
-						.filter(|row| row.emoji.animated == animated)
-					{
+					for row in filtered {
 						ui.push_id(row.emoji.id, |ui| {
 							ui.horizontal(|ui| {
 								ui.allocate_ui_with_layout(
@@ -498,7 +572,13 @@ impl Admin {
 										}
 									},
 								);
-								cell_text(ui, &format!(":{}:", row.emoji.name), name_width, false);
+								let restricted = row.emoji.roles.as_ref().map_or(0, Vec::len);
+								let display_name = if restricted > 0 {
+									format!(":{}: ({restricted})", row.emoji.name)
+								} else {
+									format!(":{}:", row.emoji.name)
+								};
+								cell_text(ui, &display_name, name_width, false);
 								ui.allocate_ui_with_layout(
 									egui::vec2(by_width, 44.0),
 									egui::Layout::left_to_right(egui::Align::Center),
@@ -531,9 +611,16 @@ impl Admin {
 											))
 											.clicked()
 										{
+											let mut roles =
+												row.emoji.roles.clone().unwrap_or_default();
+											roles.retain(|id| *id != guild);
+											roles.sort_unstable();
+											roles.dedup();
 											self.dialog = Some(Dialog::Rename {
 												id: row.emoji.id,
 												name: row.emoji.name.clone(),
+												original_roles: roles.clone(),
+												roles,
 											});
 											ui.close();
 										}
@@ -1321,6 +1408,33 @@ impl Admin {
 				},
 			);
 		}
+		if state.can_timeout_guild_member(guild, member.user.id) {
+			let timed_out = member.timeout_until.is_some();
+			if ui
+				.button(
+					RichText::new(format!(
+						"{} {}",
+						crate::i18n::translate(if timed_out {
+							"moderation-remove-timeout"
+						} else {
+							"moderation-timeout"
+						}),
+						member.user.name
+					))
+					.color(colors.danger),
+				)
+				.clicked()
+			{
+				self.dialog = Some(Dialog::Timeout {
+					user: member.user.id,
+					name: member.user.name.clone(),
+					seconds: 600,
+					remove: timed_out,
+					reason: String::new(),
+				});
+				ui.close();
+			}
+		}
 		if state.can_kick_guild_member(guild, member.user.id)
 			&& ui
 				.button(
@@ -1336,6 +1450,27 @@ impl Admin {
 			self.dialog = Some(Dialog::Kick {
 				user: member.user.id,
 				name: member.user.name.clone(),
+				reason: String::new(),
+			});
+			ui.close();
+		}
+		if state.can_ban_guild_member(guild, member.user.id)
+			&& ui
+				.button(
+					RichText::new(format!(
+						"{} {}",
+						crate::i18n::translate("moderation-ban"),
+						member.user.name
+					))
+					.color(colors.danger),
+				)
+				.clicked()
+		{
+			self.dialog = Some(Dialog::Ban {
+				user: member.user.id,
+				name: member.user.name.clone(),
+				delete_seconds: 0,
+				reason: String::new(),
 			});
 			ui.close();
 		}
@@ -1386,6 +1521,24 @@ impl Admin {
 				),
 				crate::i18n::translate("server-admin-dialog-kick-subtitle"),
 			),
+			Dialog::Ban { name, .. } => (
+				crate::i18n::translate_args(
+					"server-admin-dialog-ban-title",
+					&[("name", name.as_str())],
+				),
+				crate::i18n::translate("server-admin-dialog-ban-subtitle"),
+			),
+			Dialog::Timeout { name, remove, .. } => (
+				crate::i18n::translate_args(
+					if *remove {
+						"server-admin-dialog-remove-timeout-title"
+					} else {
+						"server-admin-dialog-timeout-title"
+					},
+					&[("name", name.as_str())],
+				),
+				crate::i18n::translate("server-admin-dialog-timeout-subtitle"),
+			),
 			Dialog::Prune { .. } => (
 				crate::i18n::translate("server-admin-dialog-prune-title"),
 				crate::i18n::translate("server-admin-dialog-prune-subtitle"),
@@ -1393,7 +1546,11 @@ impl Admin {
 		};
 		let destructive = matches!(
 			&*dialog,
-			Dialog::Delete { .. } | Dialog::Kick { .. } | Dialog::Prune { .. }
+			Dialog::Delete { .. }
+				| Dialog::Kick { .. }
+				| Dialog::Ban { .. }
+				| Dialog::Timeout { .. }
+				| Dialog::Prune { .. }
 		);
 		let mut builder = crate::dialog::Dialog::new("server-admin-confirmation", title)
 			.subtitle(subtitle)
@@ -1405,7 +1562,7 @@ impl Admin {
 			d.content(|ui| {
 				ui.spacing_mut().item_spacing.y = 10.0;
 				match dialog {
-					Dialog::Rename { name, .. } => {
+					Dialog::Rename { name, roles, .. } => {
 						let label = crate::dialog::label(ui, "server-admin-dialog-emoji-name");
 						crate::dialog::input(
 							ui,
@@ -1414,8 +1571,107 @@ impl Admin {
 								.char_limit(32),
 						)
 						.labelled_by(label.id);
+						let mut guild_roles: Vec<_> = state
+							.permissions
+							.guilds
+							.get(&guild)
+							.and_then(|g| g.roles.as_ref())
+							.into_iter()
+							.flatten()
+							.filter(|role| role.id != guild)
+							.collect();
+						guild_roles.sort_by_key(|a| std::cmp::Reverse(a.position));
+						if !guild_roles.is_empty() {
+							ui.add_space(4.0);
+							crate::dialog::label(ui, "server-admin-dialog-emoji-roles");
+							crate::dialog::hint(ui, "server-admin-dialog-emoji-roles-hint");
+							egui::ScrollArea::vertical()
+								.id_salt("emoji-role-restrictions")
+								.max_height(140.0)
+								.show(ui, |ui| {
+									for role in guild_roles {
+										let mut selected = roles.contains(&role.id);
+										let can_select = selected
+											|| roles.len() < model::server_admin::MAX_EMOJI_ROLES;
+										if ui
+											.add_enabled(
+												can_select,
+												egui::Checkbox::new(&mut selected, &role.name),
+											)
+											.changed()
+										{
+											if selected {
+												if !roles.contains(&role.id)
+													&& roles.len()
+														< model::server_admin::MAX_EMOJI_ROLES
+												{
+													roles.push(role.id);
+													roles.sort_unstable();
+												}
+											} else {
+												roles.retain(|id| *id != role.id);
+											}
+										}
+									}
+								});
+						}
 					}
-					Dialog::Delete { .. } | Dialog::Kick { .. } => {}
+					Dialog::Delete { .. } => {}
+					Dialog::Kick { reason, .. } => {
+						crate::server_automod::reason(ui, reason);
+					}
+					Dialog::Ban {
+						delete_seconds,
+						reason,
+						..
+					} => {
+						crate::dialog::label(ui, "server-admin-dialog-ban-delete-history");
+						let label = |seconds: u32| match seconds {
+							0 => crate::i18n::translate("moderation-keep-messages"),
+							3600 => crate::i18n::translate("moderation-bulk-previous-hour"),
+							21600 => crate::i18n::translate("moderation-bulk-previous-6-hours"),
+							43200 => crate::i18n::translate("moderation-bulk-previous-12-hours"),
+							86400 => crate::i18n::translate("moderation-bulk-previous-day"),
+							259200 => crate::i18n::translate("moderation-bulk-previous-3-days"),
+							_ => crate::i18n::translate("moderation-bulk-previous-week"),
+						};
+						egui::ComboBox::from_id_salt("member-ban-delete")
+							.selected_text(label(*delete_seconds))
+							.width(ui.available_width())
+							.show_ui(ui, |ui| {
+								for seconds in crate::server_moderation::BAN_DELETE_PRESETS {
+									ui.selectable_value(delete_seconds, seconds, label(seconds));
+								}
+							});
+						crate::server_automod::reason(ui, reason);
+					}
+					Dialog::Timeout {
+						seconds,
+						remove,
+						reason,
+						..
+					} => {
+						if !*remove {
+							crate::dialog::label(ui, "server-admin-dialog-timeout-duration");
+							let label = |secs: u32| match secs {
+								60 => crate::i18n::translate("automod-timeout-60s"),
+								300 => crate::i18n::translate("automod-timeout-5m"),
+								600 => crate::i18n::translate("automod-timeout-10m"),
+								3600 => crate::i18n::translate("automod-timeout-1h"),
+								86400 => crate::i18n::translate("automod-timeout-1d"),
+								_ => crate::i18n::translate("automod-timeout-1w"),
+							};
+							egui::ComboBox::from_id_salt("member-timeout-duration")
+								.selected_text(label(*seconds))
+								.width(ui.available_width())
+								.show_ui(ui, |ui| {
+									for value in [60, 300, 600, 3600, 86400, 604800] {
+										ui.selectable_value(seconds, value, label(value));
+									}
+								});
+						}
+						crate::server_automod::reason(ui, reason);
+					}
 					Dialog::Nickname { name, .. } => {
 						let label = crate::dialog::label(ui, "server-admin-dialog-nickname");
 						crate::dialog::input(
@@ -1433,9 +1689,14 @@ impl Admin {
 							"server-admin-dialog-leave-blank-to-use-their-username",
 						);
 					}
-					Dialog::Prune { days, counted } => {
+					Dialog::Prune {
+						days,
+						include_roles,
+						counted,
+					} => {
 						crate::dialog::label(ui, "server-admin-dialog-inactive-for");
-						let before = *days;
+						let before_days = *days;
+						let before_roles = include_roles.clone();
 						let label = |value| match value {
 							7 => crate::i18n::translate("server-admin-dialog-7-days"),
 							30 => crate::i18n::translate("server-admin-dialog-30-days"),
@@ -1449,10 +1710,53 @@ impl Admin {
 									ui.selectable_value(days, value, label(value));
 								}
 							});
-						if before != *days {
+						if let Some(roles) = state
+							.server_admin
+							.members
+							.as_ref()
+							.map(|page| &page.roles)
+							.filter(|roles| !roles.is_empty())
+						{
+							ui.collapsing(
+								crate::i18n::translate("server-admin-dialog-prune-include-roles"),
+								|ui| {
+									egui::ScrollArea::vertical()
+										.id_salt("prune-include-roles")
+										.max_height(140.0)
+										.show(ui, |ui| {
+											for role in
+												roles.iter().filter(|role| role.role.id != guild)
+											{
+												let mut selected =
+													include_roles.contains(&role.role.id);
+												let allowed = selected
+													|| include_roles.len()
+														< model::server_admin::MAX_PRUNE_ROLES;
+												if ui
+													.add_enabled(
+														allowed,
+														egui::Checkbox::new(
+															&mut selected,
+															&role.role.name,
+														),
+													)
+													.changed()
+												{
+													include_roles.retain(|id| *id != role.role.id);
+													if selected {
+														include_roles.push(role.role.id);
+													}
+													include_roles.sort_unstable();
+												}
+											}
+										});
+								},
+							);
+						}
+						if before_days != *days || before_roles != *include_roles {
 							*counted = None;
 						}
-						if *counted == Some(*days)
+						if counted.as_ref() == Some(&(*days, include_roles.clone()))
 							&& !state.server_admin.pending
 							&& state.server_admin.error.is_none()
 							&& let Some(count) = state.server_admin.pruned
@@ -1480,7 +1784,12 @@ impl Admin {
 					crate::dialog::Action::Primary
 				};
 				match dialog {
-					Dialog::Rename { id, name } => {
+					Dialog::Rename {
+						id,
+						name,
+						roles,
+						original_roles,
+					} => {
 						ui.add_enabled_ui(
 							ready
 								&& state.can_edit_guild_emoji(guild, *id)
@@ -1492,6 +1801,7 @@ impl Admin {
 									action = Some(Action::RenameEmoji {
 										id: *id,
 										name: name.clone(),
+										roles: (roles != original_roles).then(|| roles.clone()),
 									});
 								}
 							},
@@ -1523,7 +1833,7 @@ impl Admin {
 							},
 						);
 					}
-					Dialog::Kick { user, .. } => {
+					Dialog::Kick { user, reason, .. } => {
 						ui.add_enabled_ui(
 							ready && state.can_kick_guild_member(guild, *user),
 							|ui| {
@@ -1534,13 +1844,85 @@ impl Admin {
 								)
 								.clicked()
 								{
-									action = Some(Action::Kick { user: *user });
+									action = Some(if reason.trim().is_empty() {
+										Action::Kick { user: *user }
+									} else {
+										Action::Moderation(model::moderation::Action::Change {
+											user: *user,
+											change: model::moderation::Change::Kick,
+											reason: reason.clone(),
+										})
+									});
 								}
 							},
 						);
 					}
-					Dialog::Prune { days, counted } => {
-						let previewed = *counted == Some(*days)
+					Dialog::Ban {
+						user,
+						delete_seconds,
+						reason,
+						..
+					} => {
+						ui.add_enabled_ui(
+							ready && state.can_ban_guild_member(guild, *user),
+							|ui| {
+								if crate::dialog::action(ui, "moderation-ban", kind).clicked() {
+									action = Some(Action::Moderation(
+										model::moderation::Action::Change {
+											user: *user,
+											change: model::moderation::Change::Ban {
+												delete_seconds: *delete_seconds,
+											},
+											reason: reason.clone(),
+										},
+									));
+								}
+							},
+						);
+					}
+					Dialog::Timeout {
+						user,
+						seconds,
+						remove,
+						reason,
+						..
+					} => {
+						ui.add_enabled_ui(
+							ready && state.can_timeout_guild_member(guild, *user),
+							|ui| {
+								if crate::dialog::action(
+									ui,
+									if *remove {
+										"moderation-remove-timeout"
+									} else {
+										"moderation-timeout"
+									},
+									kind,
+								)
+								.clicked()
+								{
+									let until = (!*remove).then(|| {
+										let end = time::OffsetDateTime::now_utc().unix_timestamp()
+											as i128 + i128::from(*seconds);
+										end * 1_000_000_000
+									});
+									action = Some(Action::Moderation(
+										model::moderation::Action::Change {
+											user: *user,
+											change: model::moderation::Change::Timeout { until },
+											reason: reason.clone(),
+										},
+									));
+								}
+							},
+						);
+					}
+					Dialog::Prune {
+						days,
+						include_roles,
+						counted,
+					} => {
+						let previewed = counted.as_ref() == Some(&(*days, include_roles.clone()))
 							&& !state.server_admin.pending
 							&& state.server_admin.error.is_none();
 						let count = state.server_admin.pruned.unwrap_or(0);
@@ -1556,6 +1938,7 @@ impl Admin {
 								{
 									action = Some(Action::Prune {
 										days: *days,
+										include_roles: include_roles.clone(),
 										execute: true,
 									});
 									*counted = None;
@@ -1570,9 +1953,10 @@ impl Admin {
 							)
 							.clicked()
 							{
-								*counted = Some(*days);
+								*counted = Some((*days, include_roles.clone()));
 								action = Some(Action::Prune {
 									days: *days,
+									include_roles: include_roles.clone(),
 									execute: false,
 								});
 							}

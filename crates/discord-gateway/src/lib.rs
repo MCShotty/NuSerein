@@ -2778,6 +2778,21 @@ async fn run_observed_inner(
 										}
 										let incident_now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() as i128;
 										let incident_updates:Vec<_>=ready.guilds.iter().filter_map(|guild|match guild.incident_patch(){model::Patch::Value(incident) if incident.active(incident_now)=>Some((guild.id,incident)),_=>None}).take(256).collect();
+										let active_event_updates: Vec<(Id, Vec<Id>)> = ready
+											.guilds
+											.iter()
+											.filter_map(|guild| {
+												let active: Vec<Id> = guild
+													.guild_scheduled_events
+													.iter()
+													.filter(|e| e.status == 2 && e.id.0 != 0)
+													.map(|e| e.id)
+													.take(model::community::MAX_ACTIVE_EVENTS_PER_GUILD)
+													.collect();
+												(!active.is_empty()).then_some((guild.id, active))
+											})
+											.take(model::community::MAX_ACTIVE_EVENT_GUILDS)
+											.collect();
 										let (guilds, channels) = ready.navigation().map_err(|_| Failure::ProtocolAt("Gateway login: invalid or oversized channel/thread navigation"))?;
 										warnings.entries |= ready.skipped;
 										let (read_entries,read_version,partial)=ready.read_state.take().map_or((None,None,false),|snapshot|(Some(snapshot.entries.into_iter().filter(|e|e.kind==0).map(|e|(e.id,e.last_message_id,e.mention_count)).collect()),snapshot.version,snapshot.partial));
@@ -2801,6 +2816,9 @@ async fn run_observed_inner(
 										}
 										emit(Event::GuildDisplayMetadata(display_metadata))?;
 										for(guild,incident)in incident_updates{emit(Event::ServerIncident{guild,incident:Some(incident)})?;}
+										for (guild, events) in active_event_updates {
+											emit(Event::ActiveEvents { guild, events })?;
+										}
 										// A new session does not replay settings changed while disconnected.
 										if was_ready { emit(Event::AccountSettings { status: true, folders: true })?; }
 										was_ready = true;
@@ -2874,8 +2892,24 @@ async fn run_observed_inner(
 										for event in replayed_presence.drain(..) { emit(event)?; }
 										ready_at = Some(Instant::now()); },
 									"GUILD_SCHEDULED_EVENT_EXCEPTION_CREATE" | "GUILD_SCHEDULED_EVENT_EXCEPTION_DELETE" | "GUILD_SCHEDULED_EVENT_EXCEPTION_UPDATE" | "GUILD_SCHEDULED_EVENT_CREATE" | "GUILD_SCHEDULED_EVENT_UPDATE" | "GUILD_SCHEDULED_EVENT_DELETE" | "GUILD_SCHEDULED_EVENT_USER_ADD" | "GUILD_SCHEDULED_EVENT_USER_REMOVE" | "STAGE_INSTANCE_CREATE" | "STAGE_INSTANCE_UPDATE" | "STAGE_INSTANCE_DELETE" => {
-										#[derive(serde::Deserialize)] struct Notice { guild_id: Id, #[serde(default)] channel_id: Option<Id> }
-										if let Ok(notice)=decode::<Notice>(packet.d.get().as_bytes()) { emit(Event::CommunityChanged {guild:notice.guild_id, channel:notice.channel_id, stage_ended:packet.t.as_deref()==Some("STAGE_INSTANCE_DELETE")})?; }
+										#[derive(serde::Deserialize)] struct Notice { guild_id: Id, #[serde(default)] channel_id: Option<Id>, #[serde(default)] id: Option<Id>, #[serde(default)] status: Option<u8> }
+										if let Ok(notice)=decode::<Notice>(packet.d.get().as_bytes()) {
+											let kind = packet.t.as_deref();
+											emit(Event::CommunityChanged {guild:notice.guild_id, channel:notice.channel_id, stage_ended:kind==Some("STAGE_INSTANCE_DELETE")})?;
+											if let Some(event) = notice.id.filter(|id| id.0 != 0) {
+												match kind {
+													Some("GUILD_SCHEDULED_EVENT_CREATE" | "GUILD_SCHEDULED_EVENT_UPDATE") => {
+														if let Some(status) = notice.status {
+															emit(Event::ActiveEventChanged { guild: notice.guild_id, event, active: status == 2 })?;
+														}
+													}
+													Some("GUILD_SCHEDULED_EVENT_DELETE") => {
+														emit(Event::ActiveEventChanged { guild: notice.guild_id, event, active: false })?;
+													}
+													_ => {}
+												}
+											}
+										}
 									}
 									"CALL_CREATE" | "CALL_UPDATE" | "CALL_DELETE" | "CHANNEL_INFO" | "VOICE_CHANNEL_START_TIME_UPDATE" | "VOICE_CHANNEL_STATUS_UPDATE" | "VOICE_STATE_UPDATE" | "VOICE_SERVER_UPDATE" | "STREAM_CREATE" | "STREAM_SERVER_UPDATE" | "STREAM_DELETE" => calls.dispatch(packet.t.as_deref().unwrap_or(""),packet.d.get().as_bytes(),owner_id,&emit)?,
 									"THREAD_MEMBER_LIST_UPDATE" => {
@@ -3145,6 +3179,17 @@ async fn run_observed_inner(
 										}
 										emit(Event::GuildChanged(display))?;
 										if let model::Patch::Value(incident)=guild.incident_patch(){emit(Event::ServerIncident{guild:guild.id,incident:Some(incident)})?;}
+										let active_events: Vec<Id> = guild
+											.guild_scheduled_events
+											.iter()
+											.filter(|e| e.status == 2 && e.id.0 != 0)
+											.map(|e| e.id)
+											.take(model::community::MAX_ACTIVE_EVENTS_PER_GUILD)
+											.collect();
+										emit(Event::ActiveEvents {
+											guild: guild.id,
+											events: active_events,
+										})?;
 
 										if let Some(permissions)=permissions {emit(Event::Permissions(client_core::permissions::Event::Snapshot(permissions)))?;}
 										if let Some(gate)=owner_id.and_then(|owner|onboarding::guild(packet.d.get().as_bytes(),owner)) {emit(Event::Onboarding(client_core::onboarding::Event::Gates { snapshot: false, gates: vec![gate] }))?;}

@@ -162,6 +162,8 @@ pub struct Settings {
 	pub content_filter: u8,
 	/// Missing incident metadata remains unknown, never implicitly cleared.
 	pub incident: Option<Incident>,
+	pub raid_detected_at: Option<i128>,
+	pub dm_spam_detected_at: Option<i128>,
 }
 impl Settings {
 	pub fn bytes(&self) -> usize {
@@ -190,6 +192,8 @@ impl Settings {
 					&& v.bytes()
 						.all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
 			}) && self.incident.is_none_or(|v| v.valid())
+			&& self.raid_detected_at.is_none_or(timestamp)
+			&& self.dm_spam_detected_at.is_none_or(timestamp)
 	}
 }
 #[derive(Clone)]

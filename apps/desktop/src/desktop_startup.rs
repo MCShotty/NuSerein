@@ -935,6 +935,7 @@ impl Desktop {
 			profile_avatar: group_icon::GroupIcon::default(),
 			server_profile_image: group_icon::GroupIcon::default(),
 			server_icon: group_icon::GroupIcon::default(),
+			event_cover: group_icon::GroupIcon::default(),
 			community_artwork: group_icon::GroupIcon::default(),
 			community_artwork_scope: None,
 			webhook_avatar: group_icon::GroupIcon::default(),

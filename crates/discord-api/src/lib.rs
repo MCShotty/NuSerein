@@ -46,6 +46,7 @@ mod server_access;
 mod server_actions;
 mod server_admin;
 mod server_audit_log;
+mod server_extras;
 mod server_integrations;
 mod server_invites;
 mod server_moderation;
@@ -500,6 +501,19 @@ impl DiscordApi {
 		if !request.valid() {
 			return Err(Failure::Protocol);
 		}
+		let channels: Vec<_> = request
+			.template()
+			.channels()
+			.iter()
+			.enumerate()
+			.map(|(idx, (name, kind))| {
+				serde_json::json!({
+					"id": (idx + 1).to_string(),
+					"name": name,
+					"type": kind,
+				})
+			})
+			.collect();
 		let bytes = self
 			.request_limited(
 				Method::POST,
@@ -508,8 +522,8 @@ impl DiscordApi {
 					"name": request.name(),
 					"icon": request.icon(),
 					"system_channel_id": null,
-					"channels": [],
-					"guild_template_code": "2TffvPucqHkN",
+					"channels": channels,
+					"guild_template_code": request.template().template_code(),
 				})),
 				64 * 1024,
 			)

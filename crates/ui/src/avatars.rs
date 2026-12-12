@@ -710,6 +710,8 @@ impl Avatars {
 			|| key.starts_with("member-banner-")
 			|| key.starts_with("guide-header-")
 			|| key.starts_with("guild-banner-")
+			|| key.starts_with("guild-splash-")
+			|| key.starts_with("event-cover-")
 		{
 			EMBED_EDGE as usize
 		} else if key.starts_with("emoji-unicode-") {
@@ -1387,6 +1389,47 @@ impl Avatars {
 		entry.2 = pass;
 		let texture = animated_texture.as_ref().unwrap_or(&entry.1);
 		paint_faded_banner_texture(ui, texture, rect, nw_radius);
+	}
+
+	/// Paint a guild splash or event cover image cropped to `rect`, requesting it when missing.
+	pub fn paint_cover_art(
+		&mut self,
+		ui: &mut egui::Ui,
+		key: String,
+		rect: egui::Rect,
+		radius: u8,
+		demo: bool,
+	) {
+		if !ui.is_rect_visible(rect) {
+			return;
+		}
+		#[cfg(any(test, feature = "demo"))]
+		if demo && !self.textures.contains_key(&key) {
+			let seed = key
+				.bytes()
+				.fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
+			let base = egui::Color32::from_rgb(
+				(48 + (seed & 0x5f)) as u8,
+				(64 + ((seed >> 8) & 0x5f)) as u8,
+				(96 + ((seed >> 16) & 0x5f)) as u8,
+			);
+			let mut image = ColorImage::filled([192, 96], base);
+			for y in 0..96 {
+				for x in 0..192 {
+					image.pixels[y * 192 + x] = base
+						.lerp_to_gamma(egui::Color32::WHITE, ((x + y * 2) % 128) as f32 / 256.0);
+				}
+			}
+			self.attempts.insert(key.clone(), (Instant::now(), false));
+			self.accept(ui.ctx(), key.clone(), Some(image));
+		}
+		if !self.paint_fitted(ui, &key, rect, radius, true) {
+			ui.painter()
+				.rect_filled(rect, radius, crate::design::palette(ui).raised);
+			if !demo {
+				self.request(key);
+			}
+		}
 	}
 
 	/// Server Guide welcome artwork uses the same bounded, credential-free image worker.

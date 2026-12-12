@@ -152,6 +152,10 @@ pub fn applications(
 struct Incident {
 	invites_disabled_until: Option<Timestamp>,
 	dms_disabled_until: Option<Timestamp>,
+	#[serde(default)]
+	dm_spam_detected_at: Option<Timestamp>,
+	#[serde(default)]
+	raid_detected_at: Option<Timestamp>,
 }
 /// Optional cosmetic/session metadata must not make otherwise valid READY fail.
 pub fn incident_patch<'de, D: serde::Deserializer<'de>>(
@@ -261,6 +265,18 @@ pub fn settings(bytes: &[u8], guild: Id) -> Result<m::Settings, DecodeError> {
 		updates: dto.public_updates_channel_id,
 		alerts: dto.safety_alerts_channel_id,
 	};
+	let (incident, raid_detected_at, dm_spam_detected_at) = match dto.incidents_data {
+		model::Patch::Absent => (None, None, None),
+		model::Patch::Null => (Some(m::Incident::default()), None, None),
+		model::Patch::Value(v) => (
+			Some(m::Incident {
+				invites_until: v.invites_disabled_until.map(|v| v.0),
+				dms_until: v.dms_disabled_until.map(|v| v.0),
+			}),
+			v.raid_detected_at.map(|v| v.0),
+			v.dm_spam_detected_at.map(|v| v.0),
+		),
+	};
 	let result = m::Settings {
 		guild,
 		owner: dto.owner_id,
@@ -269,14 +285,9 @@ pub fn settings(bytes: &[u8], guild: Id) -> Result<m::Settings, DecodeError> {
 		mfa_level: dto.mfa_level,
 		verification_level: dto.verification_level,
 		content_filter: dto.explicit_content_filter,
-		incident: match dto.incidents_data {
-			model::Patch::Absent => None,
-			model::Patch::Null => Some(m::Incident::default()),
-			model::Patch::Value(v) => Some(m::Incident {
-				invites_until: v.invites_disabled_until.map(|v| v.0),
-				dms_until: v.dms_disabled_until.map(|v| v.0),
-			}),
-		},
+		incident,
+		raid_detected_at,
+		dm_spam_detected_at,
 	};
 	result.valid().then_some(result).ok_or(DecodeError)
 }
