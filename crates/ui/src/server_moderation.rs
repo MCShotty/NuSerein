@@ -97,72 +97,88 @@ impl ModerationUi {
 		let available = !state.server_admin.pending && (state.demo || state.gateway_connected);
 		let mut action = None;
 		if !self.actions_only {
-			ui.heading(i18n::translate(if self.bans_only {
-				"moderation-bans"
-			} else {
-				"moderation-title"
-			}));
+			design::section(
+				ui,
+				&i18n::translate(if self.bans_only {
+					"moderation-bans"
+				} else {
+					"moderation-title"
+				}),
+				None,
+			);
 		}
 		if let Some(error) = state.server_admin.error {
-			ui.colored_label(design::palette(ui).danger, error);
+			design::notice(ui, design::Level::Error, error);
+			ui.add_space(6.0);
 		}
 		if state.server_admin.pending {
-			ui.add(crate::design::Busy::new());
+			ui.horizontal(|ui| {
+				ui.add(crate::design::Busy::new().size(14.0));
+			});
 		}
 		if !self.bans_only {
 			if !self.actions_only {
-				ui.horizontal_wrapped(|ui| {
-					let label = ui.label(i18n::translate("moderation-user-id"));
-					ui.add(
-						egui::TextEdit::singleline(&mut self.target)
-							.char_limit(20)
-							.desired_width(200.0),
-					)
-					.labelled_by(label.id);
-					let target = self.target.parse::<Id>().ok().filter(|user| user.0 != 0);
-					if ui
-						.add_enabled(
+				design::card(ui, |ui| {
+					ui.spacing_mut().item_spacing.y = 8.0;
+					ui.horizontal_wrapped(|ui| {
+						ui.spacing_mut().item_spacing.x = 8.0;
+						let label = ui.label(i18n::translate("moderation-user-id"));
+						design::input(
+							ui,
+							egui::TextEdit::singleline(&mut self.target)
+								.char_limit(20)
+								.desired_width(200.0),
+						)
+						.labelled_by(label.id);
+						let target = self.target.parse::<Id>().ok().filter(|user| user.0 != 0);
+						if design::compact_button_enabled(
+							ui,
 							available && target.is_some(),
-							egui::Button::new(i18n::translate("moderation-lookup")),
+							&i18n::translate("moderation-lookup"),
+							design::ButtonKind::Outline,
 						)
 						.clicked()
-					{
-						action = target.map(Action::Member);
-					}
-				});
-				if let Some(channel) = state.selected.filter(|id| {
-					state
-						.channel(*id)
-						.is_some_and(|row| row.guild == Some(guild))
-				}) {
-					ui.menu_button(
-						i18n::translate("moderation-choose-conversation-member"),
-						|ui| {
-							egui::ScrollArea::vertical()
-								.max_height(220.0)
-								.show(ui, |ui| {
-									for user in crate::mentions::known_users(state, channel)
-										.into_iter()
-										.filter(|user| {
-											state
-												.user
-												.as_ref()
-												.is_none_or(|actor| actor.id != user.id)
-										}) {
-										if ui
-											.add_enabled(available, egui::Button::new(&user.name))
-											.clicked()
-										{
-											self.target = user.id.to_string();
-											action = Some(Action::Member(user.id));
-											ui.close();
+						{
+							action = target.map(Action::Member);
+						}
+					});
+					if let Some(channel) = state.selected.filter(|id| {
+						state
+							.channel(*id)
+							.is_some_and(|row| row.guild == Some(guild))
+					}) {
+						ui.menu_button(
+							i18n::translate("moderation-choose-conversation-member"),
+							|ui| {
+								egui::ScrollArea::vertical()
+									.max_height(220.0)
+									.show(ui, |ui| {
+										for user in crate::mentions::known_users(state, channel)
+											.into_iter()
+											.filter(|user| {
+												state
+													.user
+													.as_ref()
+													.is_none_or(|actor| actor.id != user.id)
+											}) {
+											if ui
+												.add_enabled(
+													available,
+													egui::Button::new(&user.name),
+												)
+												.clicked()
+											{
+												self.target = user.id.to_string();
+												action = Some(Action::Member(user.id));
+												ui.close();
+											}
 										}
-									}
-								});
-						},
-					);
-				}
-				ui.weak(i18n::translate("moderation-lookup-help"));
+									});
+							},
+						);
+					}
+					design::hint(ui, "moderation-lookup-help");
+				});
 			}
 			if let Some(member) = state
 				.server_admin
@@ -170,169 +186,192 @@ impl ModerationUi {
 				.as_ref()
 				.filter(|member| self.target.parse::<Id>() == Ok(member.user.id))
 			{
-				ui.separator();
-				ui.strong(&member.user.name);
-				if let Some(until) = member
-					.timeout_until
-					.and_then(|at| crate::local_time::discord_timestamp((at / 1000) as i64, b'f'))
-				{
-					ui.label(format!(
-						"{} {until}",
-						i18n::translate("moderation-timeout-until")
-					));
-				}
-				ui.add_enabled_ui(available && !state.server_admin.needs_refresh, |ui| {
-					ui.horizontal_wrapped(|ui| {
-						egui::ComboBox::from_id_salt("moderation-timeout")
-							.selected_text(if self.timeout_seconds == 0 {
-								"Custom duration".into()
-							} else {
-								duration(self.timeout_seconds)
-							})
-							.show_ui(ui, |ui| {
-								ui.selectable_value(
-									&mut self.timeout_seconds,
-									0,
-									"Custom duration",
-								);
-								for seconds in [60, 300, 600, 3600, 86400, 604800, 2_419_200] {
+				ui.add_space(8.0);
+				design::card(ui, |ui| {
+					let colors = design::palette(ui);
+					ui.spacing_mut().item_spacing.y = 8.0;
+					ui.label(
+						design::semibold(ui, &member.user.name, 14.5).color(colors.text_strong),
+					);
+					if let Some(until) = member.timeout_until.and_then(|at| {
+						crate::local_time::discord_timestamp((at / 1000) as i64, b'f')
+					}) {
+						ui.label(
+							egui::RichText::new(format!(
+								"{} {until}",
+								i18n::translate("moderation-timeout-until")
+							))
+							.size(12.5)
+							.color(colors.warning),
+						);
+					}
+					ui.add_enabled_ui(available && !state.server_admin.needs_refresh, |ui| {
+						ui.horizontal_wrapped(|ui| {
+							ui.spacing_mut().item_spacing.x = 8.0;
+							egui::ComboBox::from_id_salt("moderation-timeout")
+								.selected_text(if self.timeout_seconds == 0 {
+									"Custom duration".into()
+								} else {
+									duration(self.timeout_seconds)
+								})
+								.show_ui(ui, |ui| {
 									ui.selectable_value(
 										&mut self.timeout_seconds,
-										seconds,
-										duration(seconds),
+										0,
+										"Custom duration",
 									);
-								}
-							});
-						if self.timeout_seconds == 0 {
-							ui.add(
-								egui::TextEdit::singleline(&mut self.custom_minutes)
-									.char_limit(6)
-									.desired_width(80.0)
-									.hint_text("Minutes"),
-							);
-						}
-						let timeout = if self.timeout_seconds == 0 {
-							self.custom_minutes
-								.parse::<u32>()
-								.ok()
-								.filter(|minutes| (1..=40320).contains(minutes))
-								.map(|minutes| minutes * 60)
-						} else {
-							Some(self.timeout_seconds)
-						};
-						if ui
-							.add_enabled(
+									for seconds in [60, 300, 600, 3600, 86400, 604800, 2_419_200] {
+										ui.selectable_value(
+											&mut self.timeout_seconds,
+											seconds,
+											duration(seconds),
+										);
+									}
+								});
+							if self.timeout_seconds == 0 {
+								design::input(
+									ui,
+									egui::TextEdit::singleline(&mut self.custom_minutes)
+										.char_limit(6)
+										.desired_width(80.0)
+										.hint_text("Minutes"),
+								);
+							}
+							let timeout = if self.timeout_seconds == 0 {
+								self.custom_minutes
+									.parse::<u32>()
+									.ok()
+									.filter(|minutes| (1..=40320).contains(minutes))
+									.map(|minutes| minutes * 60)
+							} else {
+								Some(self.timeout_seconds)
+							};
+							if design::compact_button_enabled(
+								ui,
 								state.can_timeout_guild_member(guild, member.user.id)
 									&& timeout.is_some(),
-								egui::Button::new(i18n::translate("moderation-timeout")),
+								&i18n::translate("moderation-timeout"),
+								design::ButtonKind::Danger,
 							)
 							.clicked()
-						{
-							let seconds = time::OffsetDateTime::now_utc().unix_timestamp() as i128
-								+ i128::from(timeout.unwrap_or(600));
-							self.confirmation = Some(Confirmation::Change(
-								member.user.id,
-								Change::Timeout {
-									until: Some(seconds * 1_000_000_000),
-								},
-							));
-						}
-						if member.timeout_until.is_some()
-							&& ui
-								.add_enabled(
+							{
+								let seconds = time::OffsetDateTime::now_utc().unix_timestamp()
+									as i128 + i128::from(timeout.unwrap_or(600));
+								self.confirmation = Some(Confirmation::Change(
+									member.user.id,
+									Change::Timeout {
+										until: Some(seconds * 1_000_000_000),
+									},
+								));
+							}
+							if member.timeout_until.is_some()
+								&& design::compact_button_enabled(
+									ui,
 									state.can_timeout_guild_member(guild, member.user.id),
-									egui::Button::new(i18n::translate("moderation-remove-timeout")),
+									&i18n::translate("moderation-remove-timeout"),
+									design::ButtonKind::Outline,
 								)
 								.clicked()
-						{
-							self.confirmation = Some(Confirmation::Change(
-								member.user.id,
-								Change::Timeout { until: None },
-							));
-						}
-					});
-					ui.horizontal_wrapped(|ui| {
-						egui::ComboBox::from_id_salt("moderation-ban-delete")
-							.selected_text(if self.ban_seconds == 0 {
-								i18n::translate("moderation-keep-messages")
-							} else {
-								duration(self.ban_seconds)
-							})
-							.show_ui(ui, |ui| {
-								ui.selectable_value(
-									&mut self.ban_seconds,
-									0,
-									i18n::translate("moderation-keep-messages"),
-								);
-								for seconds in [3600, 86400, 604800] {
+							{
+								self.confirmation = Some(Confirmation::Change(
+									member.user.id,
+									Change::Timeout { until: None },
+								));
+							}
+						});
+						ui.horizontal_wrapped(|ui| {
+							ui.spacing_mut().item_spacing.x = 8.0;
+							egui::ComboBox::from_id_salt("moderation-ban-delete")
+								.selected_text(if self.ban_seconds == 0 {
+									i18n::translate("moderation-keep-messages")
+								} else {
+									duration(self.ban_seconds)
+								})
+								.show_ui(ui, |ui| {
 									ui.selectable_value(
 										&mut self.ban_seconds,
-										seconds,
-										duration(seconds),
+										0,
+										i18n::translate("moderation-keep-messages"),
 									);
-								}
-							});
-						if ui
-							.add_enabled(
+									for seconds in [3600, 86400, 604800] {
+										ui.selectable_value(
+											&mut self.ban_seconds,
+											seconds,
+											duration(seconds),
+										);
+									}
+								});
+							if design::compact_button_enabled(
+								ui,
 								state.can_ban_guild_member(guild, member.user.id),
-								egui::Button::new(i18n::translate("moderation-ban")),
+								&i18n::translate("moderation-ban"),
+								design::ButtonKind::Danger,
 							)
 							.clicked()
-						{
-							self.confirmation = Some(Confirmation::Change(
-								member.user.id,
-								Change::Ban {
-									delete_seconds: self.ban_seconds,
-								},
-							));
-						}
-						if ui
-							.add_enabled(
+							{
+								self.confirmation = Some(Confirmation::Change(
+									member.user.id,
+									Change::Ban {
+										delete_seconds: self.ban_seconds,
+									},
+								));
+							}
+							if design::compact_button_enabled(
+								ui,
 								state.can_kick_guild_member(guild, member.user.id),
-								egui::Button::new(i18n::translate("moderation-kick")),
+								&i18n::translate("moderation-kick"),
+								design::ButtonKind::Danger,
 							)
 							.clicked()
-						{
-							self.confirmation =
-								Some(Confirmation::Change(member.user.id, Change::Kick));
-						}
+							{
+								self.confirmation =
+									Some(Confirmation::Change(member.user.id, Change::Kick));
+							}
+						});
 					});
 				});
 			}
 		}
 		if !self.actions_only && state.can_view_guild_bans(guild) {
-			ui.separator();
 			if !self.bans_only {
-				ui.heading(i18n::translate("moderation-bans"));
+				ui.add_space(12.0);
+				design::section(ui, &i18n::translate("moderation-bans"), None);
 			}
 			ui.horizontal_wrapped(|ui| {
-				ui.add(
-					egui::TextEdit::singleline(&mut self.ban_search)
-						.char_limit(32)
-						.hint_text("Search banned members"),
-				);
-				if ui
-					.add_enabled(
-						available && !self.ban_search.trim().is_empty(),
-						egui::Button::new("Search"),
-					)
-					.clicked()
+				ui.spacing_mut().item_spacing.x = 8.0;
+				let field_width = (ui.available_width() - 180.0).clamp(160.0, 280.0);
+				ui.allocate_ui(egui::vec2(field_width, 32.0), |ui| {
+					design::search_input(
+						ui,
+						("moderation-ban-search", guild),
+						&mut self.ban_search,
+						"Search banned members",
+					);
+				});
+				if design::compact_button_enabled(
+					ui,
+					available && !self.ban_search.trim().is_empty(),
+					"Search",
+					design::ButtonKind::Outline,
+				)
+				.clicked()
 				{
 					action = Some(Action::BanSearch {
 						query: self.ban_search.clone(),
 					});
 				}
-			});
-
-			if ui
-				.add_enabled(
+				if design::compact_button_enabled(
+					ui,
 					available,
-					egui::Button::new(i18n::translate("moderation-refresh-bans")),
+					&i18n::translate("moderation-refresh-bans"),
+					design::ButtonKind::Outline,
 				)
 				.clicked()
-			{
-				action = Some(Action::Bans { after: None });
-			}
+				{
+					action = Some(Action::Bans { after: None });
+				}
+			});
+			ui.add_space(6.0);
 			let page = state
 				.server_admin
 				.bans
@@ -373,35 +412,66 @@ impl ModerationUi {
 						},
 					);
 				}
-				for ban in &page.items {
-					ui.push_id(ban.user.id.0, |ui| {
-						ui.separator();
-						ui.strong(&ban.user.name);
-						if let Some(reason) = &ban.reason {
-							ui.label(reason);
-						}
-						if ui
-							.add_enabled(
-								available
-									&& !state.server_admin.needs_refresh
-									&& state
-										.guild_permission(guild, model::permissions::BAN_MEMBERS),
-								egui::Button::new(i18n::translate("moderation-unban")),
-							)
-							.clicked()
-						{
-							self.confirmation = Some(Confirmation::Unban(ban.user.id));
+				if !page.items.is_empty() {
+					design::card(ui, |ui| {
+						let colors = design::palette(ui);
+						for (index, ban) in page.items.iter().enumerate() {
+							if index > 0 {
+								design::card_divider(ui);
+							}
+							ui.push_id(ban.user.id.0, |ui| {
+								ui.horizontal(|ui| {
+									ui.with_layout(
+										egui::Layout::right_to_left(egui::Align::Center),
+										|ui| {
+											if design::compact_button_enabled(
+												ui,
+												available
+													&& !state.server_admin.needs_refresh && state
+													.guild_permission(
+														guild,
+														model::permissions::BAN_MEMBERS,
+													),
+												&i18n::translate("moderation-unban"),
+												design::ButtonKind::Outline,
+											)
+											.clicked()
+											{
+												self.confirmation =
+													Some(Confirmation::Unban(ban.user.id));
+											}
+											ui.with_layout(
+												egui::Layout::top_down(egui::Align::Min),
+												|ui| {
+													ui.label(
+														design::semibold(ui, &ban.user.name, 14.0)
+															.color(colors.text_strong),
+													);
+													if let Some(reason) = &ban.reason {
+														ui.label(
+															egui::RichText::new(reason)
+																.size(12.5)
+																.color(colors.muted),
+														);
+													}
+												},
+											);
+										},
+									);
+								});
+							});
 						}
 					});
 				}
 				if let Some(after) = page.next
 					&& query.is_none()
-					&& ui
-						.add_enabled(
-							available,
-							egui::Button::new(i18n::translate("moderation-next-bans")),
-						)
-						.clicked()
+					&& design::compact_button_enabled(
+						ui,
+						available,
+						&i18n::translate("moderation-next-bans"),
+						design::ButtonKind::Outline,
+					)
+					.clicked()
 				{
 					action = Some(Action::Bans { after: Some(after) });
 				}

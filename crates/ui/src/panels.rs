@@ -514,11 +514,11 @@ impl MessagingUi {
 							let galley = crate::role_names::galley(
 								&header,
 								&text,
-								egui::FontId::new(12.0, design::medium_family(ui.ctx())),
+								egui::FontId::new(12.0, design::semibold_family(ui.ctx())),
 								// Group headers stay neutral; role colours belong to names.
 								None,
 								colors.sidebar,
-								colors.text,
+								colors.muted,
 								header.available_width(),
 							);
 							let elided = galley.elided;
@@ -570,15 +570,16 @@ impl MessagingUi {
 							if focused {
 								ui.painter().rect_filled(
 									row,
-									6,
+									design::RADIUS_CONTROL,
 									design::row_highlight(ui, colors.hover, 1.0),
 								);
 							}
+							design::focus_outline(ui, &response, design::RADIUS_CONTROL);
 							self.avatars.paint_nameplate(
 								ui,
 								&member.user,
 								row,
-								6,
+								design::RADIUS_CONTROL,
 								focused,
 								!online,
 								state.demo,
@@ -590,6 +591,11 @@ impl MessagingUi {
 							);
 							inner.spacing_mut().item_spacing.x = 12.0;
 							let animate_avatar = ui.rect_contains_pointer(rect);
+							let ring_bg = if focused {
+								colors.hover
+							} else {
+								colors.sidebar
+							};
 							inner.push_id(member.user.id.0, |ui| {
 								let avatar = self
 									.avatars
@@ -609,7 +615,7 @@ impl MessagingUi {
 										avatar.rect,
 										status,
 										clients,
-										colors.sidebar,
+										ring_bg,
 									);
 								}
 								let role_ids = state.display_member_role_ids(channel, member);
@@ -822,7 +828,7 @@ impl MessagingUi {
 				let header_bar = |ui: &mut egui::Ui| {
 					if let Some(guild) = self.guild {
 						if !has_banner && let Some(server) = state.guild(guild) {
-							let (_, icon) = ui.allocate_space(egui::Vec2::splat(25.0));
+							let (_, icon) = ui.allocate_space(egui::Vec2::splat(24.0));
 							self.avatars.paint_guild(ui, server, icon, state.demo, 6);
 						}
 						ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1189,14 +1195,7 @@ impl MessagingUi {
 										language.text("profile-and-status"),
 									)
 								});
-								if avatar.has_focus() {
-									ui.painter().rect_stroke(
-										avatar.rect.expand(2.0),
-										4,
-										egui::Stroke::new(1.0, colors.accent),
-										egui::StrokeKind::Inside,
-									);
-								}
+								design::focus_outline(ui, &avatar, design::RADIUS_CONTROL);
 								user_menu::show(
 									&avatar,
 									state,
@@ -1360,14 +1359,11 @@ impl MessagingUi {
 												)
 											});
 											if let Some(avatar) = anchor.take() {
-												if identity.has_focus() {
-													ui.painter().rect_stroke(
-														identity.rect.expand(2.0),
-														4,
-														egui::Stroke::new(1.0, colors.accent),
-														egui::StrokeKind::Inside,
-													);
-												}
+												design::focus_outline(
+													ui,
+													&identity,
+													design::RADIUS_CONTROL,
+												);
 												anchor = Some(avatar.union(identity));
 											}
 										},
@@ -1532,13 +1528,7 @@ impl MessagingUi {
 						let (status, _, _, clients) = profiles::presence(state, user.id, None);
 						let status = profiles::shown_status(state, user.id, status);
 						if dm && let Some(status) = status {
-							profiles::presence_badge(
-								ui,
-								avatar.rect,
-								status,
-								clients,
-								colors.sidebar,
-							);
+							profiles::presence_badge(ui, avatar.rect, status, clients, colors.chat);
 						}
 					} else {
 						icons::inline(ui, icons::Icon::People, 22.0, colors.muted);
@@ -1935,12 +1925,19 @@ impl MessagingUi {
 				.any(|channel| state.mention_count(channel.id) > 0)
 			{
 				let colors = design::palette(ui);
+				let ring_bg = if response.hovered() || response.has_focus() {
+					colors.hover
+				} else if self.shows_title_bar() {
+					colors.base
+				} else {
+					colors.chat
+				};
 				let center = response.rect.right_top() + egui::vec2(-size * 0.24, size * 0.24);
 				ui.painter().circle(
 					center,
 					4.0,
 					colors.danger_fill(),
-					egui::Stroke::new(1.5, colors.base),
+					egui::Stroke::new(1.5, ring_bg),
 				);
 			}
 			self.inbox_icons[slot] = Some((response.rect, response.enabled()));
@@ -2084,8 +2081,13 @@ fn sidebar_search_button(
 	} else {
 		egui::Stroke::new(1.0, colors.border.gamma_multiply(0.5))
 	};
-	ui.painter()
-		.rect(rect, 6, fill, stroke, egui::StrokeKind::Inside);
+	ui.painter().rect(
+		rect,
+		design::RADIUS_CONTROL,
+		fill,
+		stroke,
+		egui::StrokeKind::Inside,
+	);
 	let text_color = if !enabled {
 		colors.muted.gamma_multiply(0.5)
 	} else if hot {
@@ -2112,7 +2114,7 @@ fn sidebar_search_button(
 		galley,
 		text_color,
 	);
-	design::focus_outline(ui, &response, 6);
+	design::focus_outline(ui, &response, design::RADIUS_CONTROL);
 	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
 	response.on_hover_text(tooltip)
 }
@@ -2146,7 +2148,7 @@ pub(super) fn boost_goal_label(goal: client_core::server_display::BoostGoal) -> 
 }
 
 pub(super) fn boost_accent(ui: &egui::Ui) -> (egui::Color32, egui::Color32, egui::Color32) {
-	if ui.visuals().dark_mode {
+	if design::palette(ui).is_dark() {
 		(
 			egui::Color32::from_rgb(0xb4, 0x73, 0xf5),
 			egui::Color32::from_rgb(0xff, 0x73, 0xfa),
@@ -2401,16 +2403,18 @@ fn sidebar_boost_widget(
 			} else {
 				colors.border.gamma_multiply(0.70)
 			};
-			ui.painter().rect(
-				rect,
-				8,
-				fill,
-				egui::Stroke::new(1.0, border),
-				egui::StrokeKind::Inside,
-			);
 			if selected {
 				design::selection_surface(ui, rect);
+			} else {
+				ui.painter().rect(
+					rect,
+					design::RADIUS_CONTROL,
+					fill,
+					egui::Stroke::new(1.0, border),
+					egui::StrokeKind::Inside,
+				);
 			}
+			design::focus_outline(ui, &response, design::RADIUS_CONTROL);
 
 			let pad_x = 10.0;
 			let row1_y = if has_second_row {

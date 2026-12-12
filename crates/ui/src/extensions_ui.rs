@@ -1158,29 +1158,45 @@ impl ExtensionUi {
 			92.0 + 8.0 + 150.0
 		};
 		let working = self.busy || self.catalog_refreshing;
+		let search_id = ui.make_persistent_id(("extensions-toolbar-search", self.themes));
+		let search_focused = ui.memory(|m| m.has_focus(search_id));
 		ui.horizontal_wrapped(|ui| {
 			ui.spacing_mut().item_spacing.x = 8.0;
 			ui.spacing_mut().interact_size.y = height;
-			let field = (ui.available_width() - actions - 8.0).max(160.0);
+			let field = (ui.available_width() - actions - 14.0).max(160.0);
 			egui::Frame::new()
 				.fill(colors.base)
-				.corner_radius(9)
-				.stroke(egui::Stroke::new(1.0, colors.border))
+				.corner_radius(design::RADIUS_CONTROL)
+				.stroke(if search_focused {
+					egui::Stroke::new(2.0, colors.accent)
+				} else {
+					egui::Stroke::new(1.0, colors.border)
+				})
 				.inner_margin(egui::Margin::symmetric(10, 0))
 				.show(ui, |ui| {
-					ui.set_width(field - 20.0);
+					ui.set_width((field - 22.0).max(110.0));
 					ui.set_height(height);
 					ui.horizontal_centered(|ui| {
 						ui.spacing_mut().item_spacing.x = 8.0;
 						let (icon, _) =
 							ui.allocate_exact_size(egui::Vec2::splat(15.0), egui::Sense::hover());
-						icons::paint(ui.painter(), icons::Icon::Search, icon, colors.muted);
+						icons::paint(
+							ui.painter(),
+							icons::Icon::Search,
+							icon,
+							if search_focused {
+								colors.text
+							} else {
+								colors.muted
+							},
+						);
 						// Progress and clear affordances live inside the field so the
 						// buttons beside it never shift.
 						let trailing =
 							24.0 * f32::from(u8::from(working) + u8::from(!self.query.is_empty()));
 						ui.add(
 							egui::TextEdit::singleline(&mut self.query)
+								.id(search_id)
 								.align(egui::Align2::LEFT_CENTER)
 								.hint_text(crate::i18n::translate_if_key(
 									&(if self.themes {
@@ -1328,11 +1344,11 @@ impl ExtensionUi {
 			let mut dismiss = false;
 			egui::Frame::new()
 				.fill(colors.raised)
-				.corner_radius(9)
+				.corner_radius(design::RADIUS_CONTROL)
 				.stroke(egui::Stroke::new(1.0, colors.border))
 				.inner_margin(egui::Margin::symmetric(12, 9))
 				.show(ui, |ui| {
-					ui.set_width((ui.available_width() - 24.0).max(1.0));
+					ui.set_width(ui.available_width());
 					ui.horizontal_top(|ui| {
 						ui.spacing_mut().item_spacing.x = 8.0;
 						let text = (ui.available_width() - 24.0).max(1.0);
@@ -1675,8 +1691,8 @@ impl ExtensionUi {
 								quiet_action(
 									ui,
 									"extensions-ui-card-body-update",
-									colors.accent,
-									colors.accent.linear_multiply(1.15),
+									colors.link,
+									colors.text_strong,
 								)
 							})
 							.inner
@@ -1770,7 +1786,7 @@ impl ExtensionUi {
 							badge(
 								ui,
 								&crate::i18n::translate("extensions-ui-card-body-update"),
-								colors.accent,
+								colors.link,
 								design::mix(colors.raised, colors.accent, 0.2),
 							);
 						}
@@ -2081,11 +2097,11 @@ impl ExtensionUi {
 				ui.spacing_mut().item_spacing.y = 10.0;
 				egui::Frame::new()
 					.fill(colors.raised)
-					.corner_radius(10)
+					.corner_radius(design::RADIUS_CONTROL)
 					.stroke(egui::Stroke::new(1.0, colors.border))
 					.inner_margin(12)
 					.show(ui, |ui| {
-						ui.set_width((ui.available_width() - 26.0).max(1.0));
+						ui.set_width(ui.available_width());
 						ui.horizontal_top(|ui| {
 							ui.spacing_mut().item_spacing.x = 12.0;
 							let (rect, _) = ui
@@ -2197,10 +2213,11 @@ impl ExtensionUi {
 				if !consent.entry.reviewed {
 					egui::Frame::new()
 						.fill(design::mix(colors.chat, colors.warning, 0.14))
-						.corner_radius(10)
+						.stroke(egui::Stroke::new(1.0, colors.warning.gamma_multiply(0.4)))
+						.corner_radius(design::RADIUS_CONTROL)
 						.inner_margin(12)
 						.show(ui, |ui| {
-							ui.set_width((ui.available_width() - 26.0).max(1.0));
+							ui.set_width(ui.available_width());
 							ui.horizontal_top(|ui| {
 								ui.spacing_mut().item_spacing.x = 10.0;
 								let (rect, _) = ui.allocate_exact_size(
@@ -2226,11 +2243,11 @@ impl ExtensionUi {
 				if consent.entry.manifest.capabilities.is_empty() {
 					egui::Frame::new()
 						.fill(colors.raised)
-						.corner_radius(10)
+						.corner_radius(design::RADIUS_CONTROL)
 						.stroke(egui::Stroke::new(1.0, colors.border))
 						.inner_margin(12)
 						.show(ui, |ui| {
-							ui.set_width((ui.available_width() - 26.0).max(1.0));
+							ui.set_width(ui.available_width());
 							ui.horizontal_top(|ui| {
 								ui.spacing_mut().item_spacing.x = 10.0;
 								let (rect, _) = ui.allocate_exact_size(
@@ -2831,6 +2848,7 @@ fn paint_button(
 	enabled: bool,
 ) -> egui::Response {
 	let label = crate::i18n::translate_if_key(label);
+	let colors = design::palette(ui);
 	let (rect, response) = ui.allocate_exact_size(
 		size,
 		if enabled {
@@ -2840,12 +2858,23 @@ fn paint_button(
 		},
 	);
 	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, &label));
+	let neutral_surface = fill == colors.raised || fill == colors.sidebar;
 	let fill = if !enabled {
 		fill.gamma_multiply(0.5)
 	} else if response.is_pointer_button_down_on() {
-		fill.gamma_multiply(0.85)
+		if neutral_surface {
+			colors.selected
+		} else {
+			fill.gamma_multiply(0.85)
+		}
 	} else if response.hovered() {
-		fill.linear_multiply(1.12)
+		if neutral_surface {
+			colors.hover
+		} else if colors.is_dark() {
+			fill.linear_multiply(1.12)
+		} else {
+			fill.gamma_multiply(0.92)
+		}
 	} else {
 		fill
 	};
@@ -2855,15 +2884,23 @@ fn paint_button(
 		text.gamma_multiply(0.6)
 	};
 	let painter = ui.painter();
-	painter.rect(rect, 8, fill, stroke, egui::StrokeKind::Inside);
-	let galley = painter.layout_no_wrap(
+	painter.rect(
+		rect,
+		design::RADIUS_CONTROL,
+		fill,
+		stroke,
+		egui::StrokeKind::Inside,
+	);
+	let mut job = egui::text::LayoutJob::simple_singleline(
 		label,
 		egui::FontId::new(13.5, design::medium_family(ui.ctx())),
 		text,
 	);
+	job.wrap = egui::text::TextWrapping::truncate_at_width((rect.width() - 12.0).max(1.0));
+	let galley = painter.layout_job(job);
 	painter.galley(rect.center() - galley.size() / 2.0, galley, text);
 	if enabled {
-		design::focus_outline(ui, &response, 8);
+		design::focus_outline(ui, &response, design::RADIUS_CONTROL);
 	}
 	if enabled && response.hovered() {
 		ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);

@@ -517,20 +517,25 @@ fn button_with_tooltip(
 ) -> Response {
 	let label = crate::i18n::translate_if_key(label);
 	let colors = design::palette(ui);
+	let enabled = ui.is_enabled();
 	let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
-	if response.hovered() || response.has_focus() {
-		ui.painter().rect_filled(rect, 6, colors.hover);
+	if enabled && response.is_pointer_button_down_on() {
+		ui.painter()
+			.rect_filled(rect, design::RADIUS_CONTROL, colors.selected);
+	} else if enabled && (response.hovered() || response.has_focus()) {
+		ui.painter()
+			.rect_filled(rect, design::RADIUS_CONTROL, colors.hover);
 	}
-	let color = if !ui.is_enabled() {
+	let color = if !enabled {
 		colors.muted.gamma_multiply(0.5)
-	} else if response.hovered() || response.has_focus() {
+	} else if response.hovered() || response.has_focus() || response.is_pointer_button_down_on() {
 		colors.text_strong
 	} else {
 		colors.muted
 	};
-	design::focus_outline(ui, &response, 6);
+	design::focus_outline(ui, &response, design::RADIUS_CONTROL);
 	paint(ui.painter(), icon, rect.shrink(size * 0.2), color);
-	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &label));
+	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, &label));
 	if immediate {
 		immediate_tooltip(response, &label)
 	} else {
@@ -550,58 +555,70 @@ pub(crate) fn wrapped_tooltip(ui: &mut egui::Ui, label: &str) {
 pub fn toggle(ui: &mut egui::Ui, icon: Icon, size: f32, active: bool, label: &str) -> Response {
 	let label = crate::i18n::translate_if_key(label);
 	let colors = design::palette(ui);
+	let enabled = ui.is_enabled();
 	let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
-	if response.hovered() || response.has_focus() {
-		ui.painter().rect_filled(rect, 6, colors.hover);
-	}
 	if active {
 		design::selection_surface(ui, rect);
+	} else if enabled && response.is_pointer_button_down_on() {
+		ui.painter()
+			.rect_filled(rect, design::RADIUS_CONTROL, colors.selected);
+	} else if enabled && (response.hovered() || response.has_focus()) {
+		ui.painter()
+			.rect_filled(rect, design::RADIUS_CONTROL, colors.hover);
 	}
-	let color = if active || response.hovered() || response.has_focus() {
+	let color = if !enabled {
+		colors.muted.gamma_multiply(0.5)
+	} else if active || response.hovered() || response.has_focus() {
 		colors.text_strong
 	} else {
 		colors.muted
 	};
-	design::focus_outline(ui, &response, 6);
+	design::focus_outline(ui, &response, design::RADIUS_CONTROL);
 	paint(ui.painter(), icon, rect.shrink(size * 0.2), color);
-	response.widget_info(|| {
-		egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), active, &label)
-	});
+	response
+		.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, active, &label));
 	response.on_hover_ui(|ui| wrapped_tooltip(ui, &label))
 }
 
-/// Composer tray: a 22-point glyph in a 32-point target, with legible idle contrast.
+/// Composer tray: a 20-point glyph in a 32-point target, with legible idle contrast.
 pub(crate) fn composer(ui: &mut egui::Ui, icon: Icon, active: bool, label: &str) -> Response {
 	let label = crate::i18n::translate_if_key(label);
 	let colors = design::palette(ui);
+	let enabled = ui.is_enabled();
 	let (rect, response) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
-	if response.hovered() || response.has_focus() {
-		ui.painter().rect_filled(rect, 6, colors.hover);
+	if active {
+		design::selection_surface(ui, rect);
+	} else if enabled && response.is_pointer_button_down_on() {
+		ui.painter()
+			.rect_filled(rect, design::RADIUS_CONTROL, colors.selected);
+	} else if enabled && (response.hovered() || response.has_focus()) {
+		ui.painter()
+			.rect_filled(rect, design::RADIUS_CONTROL, colors.hover);
 	}
-	let color = if !ui.is_enabled() {
-		colors.muted
+	let color = if !enabled {
+		colors.muted.gamma_multiply(0.55)
 	} else if active || response.hovered() || response.has_focus() {
 		colors.text_strong
 	} else {
 		colors.text
 	};
-	let glyph = Rect::from_center_size(rect.center(), Vec2::splat(22.0))
+	let glyph = Rect::from_center_size(rect.center(), Vec2::splat(20.0))
 		.round_to_pixels(ui.ctx().pixels_per_point());
 	if icon == Icon::Gif {
-		ui.painter().rect_filled(glyph, 3, color);
+		ui.painter().rect_filled(glyph, 4, color);
 		ui.painter().text(
 			glyph.center(),
 			egui::Align2::CENTER_CENTER,
 			"GIF",
-			egui::FontId::new(10.0, design::semibold_family(ui.ctx())),
+			egui::FontId::new(9.5, design::semibold_family(ui.ctx())),
 			colors.base,
 		);
 	} else {
 		paint(ui.painter(), icon, glyph, color);
 	}
-	response.widget_info(|| {
-		egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), active, &label)
-	});
+	design::focus_outline(ui, &response, design::RADIUS_CONTROL);
+	response
+		.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, active, &label));
 	immediate_tooltip(response, &label)
 }
 

@@ -98,23 +98,24 @@ pub(super) fn show_voice(
 	capturing: &mut Option<KeybindAction>,
 	global_status: &str,
 ) {
-	let colors = design::palette(ui);
 	voice_section(ui, bindings, capturing);
-	ui.add_space(10.0);
-	ui.label(design::eyebrow(
+	design::group(
 		ui,
-		crate::i18n::translate("keybinds-show-voice-global-availability"),
-		colors.muted,
-	));
-	design::switch(
-		ui,
-		"keybinds-show-voice-enable-global-keybinds",
-		Some("keybinds-show-voice-use-voice-shortcuts-while-another-app-is-focused-when-off"),
-		&mut bindings.global_enabled,
+		&crate::i18n::translate("keybinds-show-voice-global-availability"),
+		|ui| {
+			design::switch(
+				ui,
+				"keybinds-show-voice-enable-global-keybinds",
+				Some(
+					"keybinds-show-voice-use-voice-shortcuts-while-another-app-is-focused-when-off",
+				),
+				&mut bindings.global_enabled,
+			);
+			if bindings.global_enabled {
+				design::hint(ui, global_status);
+			}
+		},
 	);
-	if bindings.global_enabled {
-		design::hint(ui, global_status);
-	}
 	capture(ui, bindings, capturing);
 }
 
@@ -289,8 +290,9 @@ fn row(
 		const TOTAL_DURATION: f32 = 2.5;
 		const FADE_START: f32 = 1.0;
 		if elapsed < TOTAL_DURATION {
+			let blink_window = design::motion_duration(ui, 0.6);
 			ui.ctx().request_repaint();
-			if elapsed < 0.6 {
+			if blink_window > 0.0 && elapsed < blink_window {
 				let pulse = (elapsed * std::f32::consts::PI * 5.0).sin().abs();
 				blink_factor = pulse * pulse;
 			}
@@ -308,48 +310,67 @@ fn row(
 	}
 
 	let label = action_label(action);
-	ui.horizontal(|ui| {
-		ui.set_min_height(46.0);
-		ui.allocate_ui_with_layout(
-			egui::vec2((ui.available_width() - 210.0).max(0.0), 46.0),
-			egui::Layout::left_to_right(egui::Align::Center),
-			|ui| {
-				ui.label(&label);
-				if action.is_global() && bindings.global_enabled {
-					ui.label(
-						RichText::new(crate::i18n::translate("keybinds-row-global"))
-							.size(10.0)
-							.color(colors.accent),
-					);
-				}
-				if let Some(ref msg) = conflict_text.filter(|_| fade_alpha > 0.0) {
-					let text_color = colors.danger.gamma_multiply(fade_alpha);
-					ui.add_space(6.0);
-					ui.label(RichText::new(msg).size(11.0).color(text_color));
-				}
-			},
-		);
-		ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-			if design::text_action(ui, &crate::i18n::translate("keybinds-row-reset")).clicked() {
-				apply_binding(
-					ui,
-					bindings,
-					action,
-					Keybinds::default().chord(action).clone(),
-				);
-				if *capturing == Some(action) {
-					*capturing = None;
-				}
+	let narrow = ui.available_width() < 380.0;
+	let show_global = action.is_global() && bindings.global_enabled;
+	let show_meta = |ui: &mut egui::Ui| {
+		ui.label(&label);
+		if show_global {
+			ui.label(
+				RichText::new(crate::i18n::translate("keybinds-row-global"))
+					.size(11.0)
+					.color(colors.link),
+			);
+		}
+		if let Some(ref msg) = conflict_text.filter(|_| fade_alpha > 0.0) {
+			let text_color = colors.danger.gamma_multiply(fade_alpha);
+			ui.add_space(6.0);
+			ui.label(RichText::new(msg).size(11.0).color(text_color));
+		}
+	};
+	let show_controls = |ui: &mut egui::Ui| {
+		if design::text_action(ui, &crate::i18n::translate("keybinds-row-reset")).clicked() {
+			apply_binding(
+				ui,
+				bindings,
+				action,
+				Keybinds::default().chord(action).clone(),
+			);
+			if *capturing == Some(action) {
+				*capturing = None;
 			}
-			if shortcut_button(ui, &label, bindings.chord(action), active, blink_factor).clicked() {
-				*capturing = Some(action);
-				ui.data_mut(|data| {
-					data.remove_temp::<ConflictNotice>(egui::Id::unique("keybind_conflict"));
-					data.insert_temp(capture_started_id(), CaptureStarted);
-				});
-			}
+		}
+		if shortcut_button(ui, &label, bindings.chord(action), active, blink_factor).clicked() {
+			*capturing = Some(action);
+			ui.data_mut(|data| {
+				data.remove_temp::<ConflictNotice>(egui::Id::unique("keybind_conflict"));
+				data.insert_temp(capture_started_id(), CaptureStarted);
+			});
+		}
+	};
+
+	if narrow {
+		ui.vertical(|ui| {
+			ui.spacing_mut().item_spacing.y = 6.0;
+			ui.horizontal_wrapped(show_meta);
+			ui.with_layout(
+				egui::Layout::right_to_left(egui::Align::Center),
+				show_controls,
+			);
 		});
-	});
+	} else {
+		ui.horizontal(|ui| {
+			ui.set_min_height(46.0);
+			ui.allocate_ui_with_layout(
+				egui::vec2((ui.available_width() - 210.0).max(0.0), 46.0),
+				egui::Layout::left_to_right(egui::Align::Center),
+				show_meta,
+			);
+			ui.with_layout(
+				egui::Layout::right_to_left(egui::Align::Center),
+				show_controls,
+			);
+		});
+	}
 }
 
 fn modifier_bits(modifiers: Modifiers) -> u8 {
@@ -509,11 +530,12 @@ fn shortcut_button(
 	let stroke_width = if active || blink > 0.0 { 1.5 } else { 1.0 };
 	ui.painter().rect(
 		rect,
-		6,
+		design::RADIUS_CONTROL,
 		fill,
 		egui::Stroke::new(stroke_width, border_color),
 		egui::StrokeKind::Inside,
 	);
+	design::focus_outline(ui, &response, design::RADIUS_CONTROL);
 	let clipped = ui
 		.painter()
 		.with_clip_rect(ui.clip_rect().intersect(rect.shrink(2.0)));

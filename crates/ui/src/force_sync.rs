@@ -204,7 +204,45 @@ impl MessagingUi {
 				design::hint(ui, "force-sync-reconnect");
 			}
 			if let Some(cache) = &self.force_sync_cache {
-				design::hint(ui, &cache_label(cache.total_bytes));
+				let colors = design::palette(ui);
+				ui.add_space(6.0);
+				design::card_divider(ui);
+				ui.add_space(6.0);
+				const LIMIT_BYTES: f64 = 3_000_000_000.0;
+				let ratio = (cache.total_bytes as f64 / LIMIT_BYTES).clamp(0.0, 1.0) as f32;
+				let pct = (ratio * 100.0).round() as u32;
+				let bar_color = if ratio >= 0.95 {
+					colors.danger
+				} else if ratio >= 0.8 {
+					colors.warning
+				} else {
+					colors.accent
+				};
+				ui.horizontal(|ui| {
+					ui.label(
+						design::semibold(ui, cache_label(cache.total_bytes), 13.5)
+							.color(colors.text_strong),
+					);
+					ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+						ui.label(
+							egui::RichText::new(format!("{pct}%"))
+								.size(12.5)
+								.color(colors.muted),
+						);
+					});
+				});
+				ui.add_space(4.0);
+				let (track, _) = ui.allocate_exact_size(
+					egui::vec2(ui.available_width(), 6.0),
+					egui::Sense::hover(),
+				);
+				ui.painter().rect_filled(track, 3, colors.base);
+				if ratio > 0.0 {
+					let fill_w = (track.width() * ratio).max(6.0).min(track.width());
+					ui.painter()
+						.rect_filled(track.with_max_x(track.left() + fill_w), 3, bar_color);
+				}
+				ui.add_space(8.0);
 				for (key, bytes) in [
 					("force-sync-cache-history", cache.history_bytes),
 					("force-sync-cache-metadata", cache.metadata_bytes),
@@ -213,10 +251,30 @@ impl MessagingUi {
 				] {
 					if let Some(bytes) = bytes {
 						let used = format!("{:.1}", bytes as f64 / 1_000_000.0);
-						design::hint(ui, &i18n::translate_args(key, &[("used", &used)]));
+						let line = i18n::translate_args(key, &[("used", &used)]);
+						let (name, value) = line.split_once(':').unwrap_or((line.as_str(), ""));
+						ui.horizontal(|ui| {
+							ui.label(
+								egui::RichText::new(name.trim())
+									.size(13.0)
+									.color(colors.muted),
+							);
+							if !value.is_empty() {
+								ui.with_layout(
+									egui::Layout::right_to_left(egui::Align::Center),
+									|ui| {
+										ui.label(
+											design::medium(ui, value.trim(), 13.0)
+												.color(colors.text),
+										);
+									},
+								);
+							}
+						});
 					}
 				}
 				if let Some(cleanup) = cache.last_cleanup {
+					ui.add_space(4.0);
 					design::hint(ui, &i18n::translate_if_key(cleanup));
 				}
 			} else {

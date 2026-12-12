@@ -172,19 +172,18 @@ impl Navigation {
 impl MessagingUi {
 	pub(super) fn notification_settings(&mut self, ui: &mut egui::Ui, demo: bool) {
 		if ui.available_width() < 500.0 {
-			ui.horizontal_wrapped(|ui| {
-				for tab in Tab::ALL {
-					if ui
-						.selectable_label(
-							self.settings.notifications.active == tab,
-							crate::i18n::translate_if_key(tab.label()),
-						)
-						.clicked()
-					{
-						self.settings.notifications.jump = Some(tab);
-					}
-				}
-			});
+			let labels: Vec<&str> = Tab::ALL.iter().map(|tab| tab.label()).collect();
+			let selected = Tab::ALL
+				.iter()
+				.position(|tab| *tab == self.settings.notifications.active)
+				.unwrap_or(0);
+			if let Some(index) =
+				design::tab_bar(ui, "notification-narrow-tabs", &labels, &[], selected)
+				&& let Some(&tab) = Tab::ALL.get(index)
+			{
+				self.settings.notifications.jump = Some(tab);
+			}
+			ui.add_space(6.0);
 		}
 		self.settings.notifications.heading(ui, Tab::Overview);
 		design::card(ui, |ui| {

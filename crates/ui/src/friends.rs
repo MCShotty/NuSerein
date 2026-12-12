@@ -196,6 +196,7 @@ impl MessagingUi {
 				if self.friends.direct_requests.is_none() {
 					return;
 				}
+				ui.add_space(6.0);
 				if let Some(index) = design::segmented(
 					ui,
 					&["dm-requests-pending", "dm-requests-spam"],
@@ -205,9 +206,12 @@ impl MessagingUi {
 					self.friends.direct_requests = Some((generation, spam));
 					crate::scroll::reset_wheel(ui.ctx());
 				}
-				ui.separator();
+				ui.add_space(6.0);
+				design::card_divider(ui);
+				ui.add_space(6.0);
 				if spam {
-					ui.weak(crate::i18n::translate("dm-requests-spam-read-only"));
+					design::notice(ui, design::Level::Info, "dm-requests-spam-read-only");
+					ui.add_space(6.0);
 				}
 				let mut rows: Vec<_> = state.direct_request_channels(spam).collect();
 				rows.sort_unstable_by_key(|channel| {
@@ -934,13 +938,12 @@ impl MessagingUi {
 				.inner
 				.clicked()
 			};
-			// The button sits beside the field when it fits and drops below it otherwise.
-			let button = 170.0;
+			// The button claims its natural width at the right edge when wide and drops below otherwise.
 			if ui.available_width() >= 360.0 {
-				ui.horizontal(|ui| {
+				ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
 					ui.spacing_mut().item_spacing.x = 8.0;
-					send |= field(ui, ui.available_width() - button - 8.0);
 					send |= action(ui);
+					send |= field(ui, ui.available_width().max(120.0));
 				});
 			} else {
 				send |= field(ui, ui.available_width());
@@ -1265,29 +1268,51 @@ impl MessagingUi {
 			&& self.friends.presence_warning_dismissed != Some(state.generation)
 		{
 			egui::Frame::new()
-				.inner_margin(egui::Margin::symmetric(24, 8))
+				.inner_margin(egui::Margin::symmetric(24, 6))
 				.show(ui, |ui| {
-					ui.horizontal_top(|ui| {
-						icons::inline(ui, Icon::ShieldWarning, 18.0, colors.warning);
-						ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-							if icons::button(
-								ui,
-								Icon::Close,
-								22.0,
-								&language.text("friends-dismiss-warning"),
-							)
-							.clicked()
-							{
-								self.friends.presence_warning_dismissed = Some(state.generation);
-							}
-							ui.with_layout(egui::Layout::left_to_right(egui::Align::TOP), |ui| {
-								ui.add(
-									egui::Label::new(language.text("friends-status-warning"))
-										.wrap(),
+					egui::Frame::new()
+						.fill(colors.warning.gamma_multiply(0.11))
+						.stroke(egui::Stroke::new(1.0, colors.warning.gamma_multiply(0.38)))
+						.corner_radius(design::RADIUS_CONTROL)
+						.inner_margin(egui::Margin::symmetric(12, 8))
+						.show(ui, |ui| {
+							ui.set_width(ui.available_width());
+							ui.horizontal_top(|ui| {
+								ui.spacing_mut().item_spacing.x = 8.0;
+								icons::inline(ui, Icon::ShieldWarning, 18.0, colors.warning);
+								ui.with_layout(
+									egui::Layout::right_to_left(egui::Align::TOP),
+									|ui| {
+										if icons::button(
+											ui,
+											Icon::Close,
+											22.0,
+											&language.text("friends-dismiss-warning"),
+										)
+										.clicked()
+										{
+											self.friends.presence_warning_dismissed =
+												Some(state.generation);
+										}
+										ui.with_layout(
+											egui::Layout::left_to_right(egui::Align::TOP),
+											|ui| {
+												ui.add(
+													egui::Label::new(
+														RichText::new(
+															language.text("friends-status-warning"),
+														)
+														.size(13.0)
+														.color(colors.text),
+													)
+													.wrap(),
+												);
+											},
+										);
+									},
 								);
 							});
 						});
-					});
 				});
 		}
 		if self.friends.tab == Tab::Add {
@@ -1622,10 +1647,10 @@ impl RowLayout {
 				egui::Vec2::splat(AVATAR),
 			),
 			text: egui::Rect::from_min_max(
-				egui::pos2(text_left, rect.center().y - 17.0),
+				egui::pos2(text_left, rect.center().y - 20.0),
 				egui::pos2(
 					(actions.left() - 12.0).max(text_left + 1.0),
-					rect.center().y + 19.0,
+					rect.center().y + 20.0,
 				),
 			),
 			actions,
@@ -1644,8 +1669,11 @@ fn person_row(
 	let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), sense);
 	let hot = response.contains_pointer() || response.has_focus();
 	if hot {
-		ui.painter()
-			.rect_filled(rect, 8, design::row_highlight(ui, colors.hover, 1.0));
+		ui.painter().rect_filled(
+			rect,
+			design::RADIUS_CONTROL,
+			design::row_highlight(ui, colors.hover, 1.0),
+		);
 	} else if !after_hot {
 		ui.painter().hline(
 			egui::Rangef::new(rect.left() + 10.0, rect.right() - 10.0),
@@ -1653,6 +1681,7 @@ fn person_row(
 			egui::Stroke::new(1.0, colors.border),
 		);
 	}
+	design::focus_outline(ui, &response, design::RADIUS_CONTROL);
 	(rect, response, hot)
 }
 
@@ -1669,27 +1698,47 @@ fn round_action(
 	let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(ACTION), egui::Sense::click());
 	let enabled = ui.is_enabled();
 	let hot = enabled && (response.hovered() || response.has_focus());
+	let semantic = tint != colors.text_strong;
 	// A 100 ms hand-off between rest and row hover; snaps under Reduce interface motion.
 	let lift = ui.ctx().animate_bool_with_time(
 		response.id.with("row-hot"),
 		row_hot || hot,
 		design::motion_duration(ui, 0.1),
 	);
-	let rest = design::mix(colors.chat, colors.base, 0.55);
-	let fill = if enabled && response.is_pointer_button_down_on() {
-		design::mix(colors.base, colors.text, 0.04)
-	} else if hot {
-		design::mix(colors.base, colors.text, 0.1)
+	let rest = colors.raised;
+	let hover_fill = if semantic {
+		design::mix(colors.hover, tint, 0.16)
 	} else {
-		rest.lerp_to_gamma(colors.base, lift)
+		colors.hover
+	};
+	let fill = if enabled && response.is_pointer_button_down_on() {
+		if semantic {
+			design::mix(colors.selected, tint, 0.22)
+		} else {
+			colors.selected
+		}
+	} else if hot {
+		hover_fill
+	} else {
+		rest.lerp_to_gamma(colors.hover, lift * 0.5)
+	};
+	let border = if hot && semantic {
+		tint.gamma_multiply(0.45)
+	} else {
+		colors.border
 	};
 	let painter = ui.painter();
-	painter.circle_filled(rect.center(), ACTION / 2.0, fill);
+	painter.circle(
+		rect.center(),
+		ACTION / 2.0,
+		fill,
+		egui::Stroke::new(1.0, border),
+	);
 	if response.has_focus() {
 		painter.circle_stroke(
 			rect.center(),
-			ACTION / 2.0 + 1.0,
-			egui::Stroke::new(2.0, colors.accent),
+			ACTION / 2.0 - 1.0,
+			egui::Stroke::new(2.0, colors.link),
 		);
 	}
 	icons::paint(
@@ -1956,18 +2005,21 @@ fn paint_spam_preview_text(ui: &mut egui::Ui, content: &str) {
 /// Height of the Friends and requests search fields.
 const SEARCH: f32 = 34.0;
 
-/// Rounded 34px search field with a trailing search glyph that becomes a clear button.
+/// Rounded 34px search field with a leading search glyph and a trailing clear button.
 fn search(ui: &mut egui::Ui, query: &mut String, id: egui::Id, hint: &str) -> egui::Response {
 	let colors = design::palette(ui);
 	let (rect, _) =
 		ui.allocate_exact_size(vec2(ui.available_width(), SEARCH), egui::Sense::hover());
-	ui.painter().rect_filled(rect, 8, colors.base);
+	ui.painter()
+		.rect_filled(rect, design::RADIUS_CONTROL, colors.base);
 	let mut field = ui.new_child(
 		egui::UiBuilder::new()
 			.max_rect(rect.shrink2(vec2(10.0, 0.0)))
 			.layout(egui::Layout::left_to_right(egui::Align::Center)),
 	);
 	field.spacing_mut().item_spacing.x = 6.0;
+	icons::inline(&mut field, Icon::Search, 16.0, colors.muted);
+	let clear_reserve = if query.is_empty() { 4.0 } else { 28.0 };
 	let mut edit = field.add(
 		egui::TextEdit::singleline(query)
 			.align(egui::Align2::LEFT_CENTER)
@@ -1975,27 +2027,27 @@ fn search(ui: &mut egui::Ui, query: &mut String, id: egui::Id, hint: &str) -> eg
 			.hint_text(hint)
 			.char_limit(128)
 			.frame(egui::Frame::NONE)
-			.desired_width((field.available_width() - 28.0).max(40.0)),
+			.desired_width((field.available_width() - clear_reserve).max(40.0)),
 	);
-	field.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-		if query.is_empty() {
-			icons::inline(ui, Icon::Search, 18.0, colors.muted);
-		} else if icons::button(
-			ui,
-			Icon::Close,
-			22.0,
-			&crate::i18n::translate("friends-search-clear-search"),
-		)
-		.clicked()
-		{
-			query.clear();
-			edit.mark_changed();
-			edit.request_focus();
-		}
-	});
+	if !query.is_empty() {
+		field.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+			if icons::button(
+				ui,
+				Icon::Close,
+				22.0,
+				&crate::i18n::translate("friends-search-clear-search"),
+			)
+			.clicked()
+			{
+				query.clear();
+				edit.mark_changed();
+				edit.request_focus();
+			}
+		});
+	}
 	ui.painter().rect_stroke(
 		rect,
-		8,
+		design::RADIUS_CONTROL,
 		if edit.has_focus() {
 			egui::Stroke::new(2.0, colors.accent)
 		} else {

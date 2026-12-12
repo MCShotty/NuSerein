@@ -7,8 +7,8 @@ use model::Id;
 pub(super) const RAIL_WIDTH: f32 = 64.0;
 /// Home, server and folder tiles on the rail.
 pub(super) const RAIL_TILE: f32 = 40.0;
-/// Direct-message avatars, a touch larger than server tiles like Discord's.
-pub(super) const RAIL_AVATAR: f32 = 42.0;
+/// Direct-message avatars match rail tile width so they stay centered in the column.
+pub(super) const RAIL_AVATAR: f32 = 40.0;
 /// Inset from the rail edge; centres a tile in the column.
 const RAIL_MARGIN: i8 = ((RAIL_WIDTH - RAIL_TILE) / 2.0) as i8;
 
@@ -17,25 +17,25 @@ fn server_rail_action(ui: &mut egui::Ui, icon: crate::icons::Icon, key: &str) ->
 	let (rect, response) =
 		ui.allocate_exact_size(egui::Vec2::splat(RAIL_TILE), egui::Sense::click());
 	let highlighted = response.hovered() || response.has_focus();
+	let lit = ui.ctx().animate_bool_with_time_and_easing(
+		response.id.with("rail-morph"),
+		highlighted,
+		rail_motion(ui),
+		egui::emath::easing::cubic_out,
+	);
+	let radius = egui::lerp(16.0..=11.0, lit).round() as u8;
 	ui.painter().rect_filled(
 		rect,
-		14,
-		if highlighted {
-			colors.accent
-		} else {
-			colors.raised
-		},
+		radius,
+		colors.raised.lerp_to_gamma(colors.accent, lit),
 	);
 	crate::icons::paint(
 		ui.painter(),
 		icon,
 		rect.shrink(10.0),
-		if highlighted {
-			colors.accent_text
-		} else {
-			colors.text
-		},
+		colors.text.lerp_to_gamma(colors.accent_text, lit),
 	);
+	design::focus_outline(ui, &response, radius);
 	let label = crate::i18n::translate(key);
 	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
 	design::rail_name(&response, label);
@@ -172,8 +172,6 @@ pub(super) fn badge_size(count: u32) -> egui::Vec2 {
 		20.0,
 	)
 }
-pub(super) const MENTION_BADGE_COLOR: Color32 = Color32::from_rgb(190, 35, 55);
-
 pub(super) fn badge(ui: &egui::Ui, center: egui::Pos2, count: u32, ring: Color32) {
 	badge_scaled(ui, center, count, ring, 1.0);
 }
@@ -186,8 +184,11 @@ fn badge_scaled(ui: &egui::Ui, center: egui::Pos2, count: u32, ring: Color32, sc
 	let rect = egui::Rect::from_center_size(center, badge_size(count) * scale);
 	ui.painter()
 		.rect_filled(rect.expand(2.0 * scale), (11.0 * scale) as u8, ring);
-	ui.painter()
-		.rect_filled(rect, (10.0 * scale) as u8, MENTION_BADGE_COLOR);
+	ui.painter().rect_filled(
+		rect,
+		(10.0 * scale) as u8,
+		design::palette(ui).danger_fill(),
+	);
 	// A fixed text size keeps the pop-in from laying out glyphs at every intermediate size.
 	if scale < 0.8 {
 		return;
@@ -276,7 +277,12 @@ pub(super) fn rail_badge(ui: &egui::Ui, id: egui::Id, rect: egui::Rect, count: u
 }
 /// Green speaker badge on the rail avatar of the conversation you are calling in.
 fn call_badge(ui: &egui::Ui, rect: egui::Rect) {
-	speaker_badge(ui, rect, design::palette(ui).positive, Color32::WHITE);
+	speaker_badge(
+		ui,
+		rect,
+		design::palette(ui).positive_fill(),
+		Color32::WHITE,
+	);
 }
 /// Speaker badge on a server icon: green for your own call, neutral when others are in voice.
 pub(super) fn voice_badge(ui: &egui::Ui, rect: egui::Rect, own_call: bool) {
@@ -294,7 +300,7 @@ fn speaker_badge(ui: &egui::Ui, rect: egui::Rect, fill: Color32, glyph: Color32)
 	// Mirrors the mention badge's geometry at the top corner so the two line up.
 	let center = rect.right_top() + egui::vec2(-8.0, 8.0);
 	ui.painter()
-		.circle_filled(center, 11.0, design::window_palette(ui).base);
+		.circle_filled(center, 11.0, design::palette(ui).base);
 	ui.painter().circle_filled(center, 9.0, fill);
 	crate::icons::paint(
 		ui.painter(),
@@ -365,16 +371,11 @@ impl MessagingUi {
 					rect.shrink(9.0),
 					colors.text.lerp_to_gamma(colors.accent_text, lit),
 				);
+				design::focus_outline(ui, &response, radius);
 				rail_indicator(ui, response.id, rect, home, hovered, false);
 				let (friends, messages) = state.home_request_parts();
 				let requests = friends.saturating_add(messages);
-				rail_badge(
-					ui,
-					response.id,
-					rect,
-					requests,
-					design::window_palette(ui).base,
-				);
+				rail_badge(ui, response.id, rect, requests, colors.base);
 				let label = home_request_label(friends, messages);
 				response.widget_info(|| {
 					egui::WidgetInfo::selected(egui::Role::Button, true, home, label.clone())

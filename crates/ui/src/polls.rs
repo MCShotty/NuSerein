@@ -49,9 +49,9 @@ impl Cards {
 		let mut action = None;
 		let width = (ui.available_width() - 32.0).clamp(48.0, 440.0);
 		egui::Frame::new()
-			.fill(design::message_card_fill(ui, colors.sidebar))
+			.fill(design::message_card_fill(ui, colors.raised))
 			.stroke(design::message_card_stroke(ui))
-			.corner_radius(8)
+			.corner_radius(design::RADIUS_CONTROL)
 			.inner_margin(16)
 			.show(ui, |ui| {
 				ui.set_width(width);
@@ -241,25 +241,33 @@ impl Cards {
 							.as_ref()
 							.is_some_and(|u| u.id == message.author.id)
 					{
-						ui.menu_button(icons::atom(Icon::More, 16.0, colors.muted), |ui| {
-							ui.label(translate("polls-card-end-confirm"));
-							if ui
-								.add_enabled(
+						let more = icons::button(ui, Icon::More, 30.0, "polls-card-end-poll");
+						egui::Popup::menu(&more)
+							.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+							.show(|ui| {
+								ui.set_min_width(180.0);
+								ui.spacing_mut().item_spacing.y = 8.0;
+								ui.label(
+									RichText::new(translate("polls-card-end-confirm"))
+										.size(13.0)
+										.color(colors.muted),
+								);
+								if design::compact_button_enabled(
+									ui,
 									enabled,
-									egui::Button::new(translate("polls-card-end-now")),
+									&translate("polls-card-end-now"),
+									design::ButtonKind::Danger,
 								)
 								.clicked()
-							{
-								action = Some(Action::End);
-								ui.close();
-							}
-						})
-						.response
-						.on_hover_text(translate("polls-card-end-poll"));
+								{
+									action = Some(Action::End);
+									ui.close();
+								}
+							});
 					}
 				});
 				if let Some(error) = state.polls.error {
-					ui.label(RichText::new(error).small().color(colors.danger));
+					design::notice(ui, design::Level::Error, error);
 				}
 			});
 		if changed {
@@ -300,81 +308,93 @@ impl Cards {
 		.show(ctx, |d| {
 			d.content(|ui| {
 				let colors = design::palette(ui);
-				ui.horizontal_top(|ui| {
-					ui.spacing_mut().item_spacing.x = 12.0;
-					// Discord's answer rail: one left-aligned row per answer with its count, the
-					// open answer on the selection surface.
-					ui.allocate_ui_with_layout(
-						egui::vec2(ANSWER_RAIL, 0.0),
-						egui::Layout::top_down(egui::Align::Min),
-						|ui| {
-							ui.set_width(ANSWER_RAIL);
-							ui.spacing_mut().item_spacing.y = 2.0;
-							for answer in &poll.answers {
-								let selected = answer.id == active_answer;
-								if voter_answer_row(ui, &answer.media.text, answer.votes, selected)
-									.clicked() && !selected
-								{
-									switch_answer = Some(answer.id);
-								}
-							}
-						},
-					);
-					ui.vertical(|ui| {
-						let roster = state.polls.voters.as_ref().filter(|v| {
-							v.channel == channel
-								&& v.message == message_id
-								&& v.answer == active_answer
-						});
-						match roster {
-							Some(roster) if roster.loading => {
-								ui.horizontal(|ui| {
-									ui.add(design::Busy::new());
-									ui.label(translate("polls-voters-loading"));
-								});
-							}
-							Some(roster) if roster.error.is_some() => {
-								dialog::notice(ui, dialog::Level::Error, roster.error.unwrap());
-							}
-							Some(roster) if roster.users.is_empty() => {
-								ui.weak(translate("polls-voters-empty"));
-							}
-							Some(roster) => {
-								egui::ScrollArea::vertical()
-									.max_height(280.0)
-									.show(ui, |ui| {
-										ui.spacing_mut().item_spacing.y = 6.0;
-										for user in &roster.users {
-											ui.horizontal(|ui| {
-												let _ =
-													avatars.show_plain(ui, user, 28.0, state.demo);
-												ui.vertical(|ui| {
-													ui.label(
-														design::semibold(ui, &user.name, 14.0)
-															.color(colors.text_strong),
-													);
-													if let Some(username) = user
-														.username
-														.as_deref()
-														.filter(|u| *u != user.name)
-													{
-														ui.label(
-															RichText::new(format!("@{username}"))
-																.size(12.0)
-																.color(colors.muted),
-														);
-													}
-												});
-											});
-										}
-									});
-							}
-							None => {
-								ui.weak(translate("polls-voters-empty"));
-							}
+				let stacked = ui.available_width() < 360.0;
+				let mut show_answers = |ui: &mut egui::Ui| {
+					ui.spacing_mut().item_spacing.y = 2.0;
+					for answer in &poll.answers {
+						let selected = answer.id == active_answer;
+						if voter_answer_row(ui, &answer.media.text, answer.votes, selected)
+							.clicked() && !selected
+						{
+							switch_answer = Some(answer.id);
 						}
+					}
+				};
+				let show_roster = |ui: &mut egui::Ui, avatars: &mut Avatars| {
+					let roster = state.polls.voters.as_ref().filter(|v| {
+						v.channel == channel && v.message == message_id && v.answer == active_answer
 					});
-				});
+					match roster {
+						Some(roster) if roster.loading => {
+							ui.horizontal(|ui| {
+								ui.add(design::Busy::new());
+								ui.label(translate("polls-voters-loading"));
+							});
+						}
+						Some(roster) if roster.error.is_some() => {
+							dialog::notice(ui, dialog::Level::Error, roster.error.unwrap());
+						}
+						Some(roster) if roster.users.is_empty() => {
+							ui.weak(translate("polls-voters-empty"));
+						}
+						Some(roster) => {
+							egui::ScrollArea::vertical()
+								.max_height(280.0)
+								.show(ui, |ui| {
+									ui.spacing_mut().item_spacing.y = 6.0;
+									for user in &roster.users {
+										ui.horizontal(|ui| {
+											let _ = avatars.show_plain(ui, user, 28.0, state.demo);
+											ui.vertical(|ui| {
+												ui.label(
+													design::semibold(ui, &user.name, 14.0)
+														.color(colors.text_strong),
+												);
+												if let Some(username) = user
+													.username
+													.as_deref()
+													.filter(|u| *u != user.name)
+												{
+													ui.label(
+														RichText::new(format!("@{username}"))
+															.size(12.0)
+															.color(colors.muted),
+													);
+												}
+											});
+										});
+									}
+								});
+						}
+						None => {
+							ui.weak(translate("polls-voters-empty"));
+						}
+					}
+				};
+				if stacked {
+					show_answers(ui);
+					ui.add_space(6.0);
+					design::card_divider(ui);
+					ui.add_space(6.0);
+					show_roster(ui, avatars);
+				} else {
+					ui.horizontal_top(|ui| {
+						ui.spacing_mut().item_spacing.x = 12.0;
+						// Discord's answer rail: one left-aligned row per answer with its count, the
+						// open answer on the selection surface.
+						ui.allocate_ui_with_layout(
+							egui::vec2(ANSWER_RAIL, 0.0),
+							egui::Layout::top_down(egui::Align::Min),
+							|ui| {
+								ui.set_width(ANSWER_RAIL);
+								show_answers(ui);
+							},
+						);
+						ui.vertical(|ui| {
+							show_roster(ui, avatars);
+						});
+					});
+				}
 			});
 			d.footer(|ui| {
 				if dialog::action(ui, "dialog-module-close", dialog::Action::Neutral).clicked() {
@@ -581,42 +601,54 @@ fn answer_row(
 			},
 		)
 	});
-	let hot = ui.is_enabled() && (response.hovered() || response.has_focus());
+	let interactive = !results || clickable_voters;
+	let hot = ui.is_enabled() && interactive && (response.hovered() || response.has_focus());
 	let painter = ui.painter();
+	let base_fill = if hot { p.hover } else { p.sidebar };
 	painter.rect_filled(
 		rect,
-		8,
-		design::message_card_fill(ui, if hot && !results { p.hover } else { p.raised }),
+		design::RADIUS_CONTROL,
+		design::message_card_fill(ui, base_fill),
 	);
 	if show_tally && fraction > 0.0 {
-		let bar = rect.with_max_x(rect.left() + width * fraction);
-		painter.rect_filled(
+		let bar_width = (width * fraction).max(10.0).min(width);
+		let bar = rect.with_max_x(rect.left() + bar_width);
+		let bar_painter = painter.with_clip_rect(rect);
+		bar_painter.rect_filled(
 			bar,
-			8,
+			design::RADIUS_CONTROL,
 			design::message_card_fill(
 				ui,
 				design::mix(
-					p.raised,
+					base_fill,
 					if checked { p.accent } else { p.text },
-					if checked { 0.3 } else { 0.08 },
+					if checked { 0.28 } else { 0.09 },
 				),
 			),
 		);
 	} else if checked {
 		painter.rect_filled(
 			rect,
-			8,
-			design::message_card_fill(ui, design::mix(p.raised, p.accent, 0.18)),
+			design::RADIUS_CONTROL,
+			design::message_card_fill(ui, design::mix(base_fill, p.accent, 0.18)),
 		);
 	}
-	if checked || response.has_focus() {
+	if checked {
 		painter.rect_stroke(
 			rect,
-			8,
+			design::RADIUS_CONTROL,
 			Stroke::new(1.5, p.accent),
 			egui::StrokeKind::Inside,
 		);
+	} else {
+		painter.rect_stroke(
+			rect,
+			design::RADIUS_CONTROL,
+			Stroke::new(1.0, p.border),
+			egui::StrokeKind::Inside,
+		);
 	}
+	design::focus_outline(ui, &response, design::RADIUS_CONTROL);
 	let color = if ui.is_enabled() {
 		p.text_strong
 	} else {

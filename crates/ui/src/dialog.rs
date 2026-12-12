@@ -50,8 +50,11 @@ pub fn frame(ctx: &egui::Context) -> egui::Frame {
 
 /// Backdrop that dims the app behind a dialog.
 pub fn backdrop(ctx: &egui::Context) -> Color32 {
-	let _ = ctx;
-	Color32::from_black_alpha(150)
+	if design::palette_for(ctx).is_dark() {
+		Color32::from_black_alpha(150)
+	} else {
+		Color32::from_black_alpha(92)
+	}
 }
 
 /// A modal dialog with the shared header, body and footer chrome.
@@ -231,9 +234,8 @@ impl Body<'_> {
 		self.footer_drawn = true;
 		let colors = design::palette(self.ui);
 		self.ui.add_space(PAD - 8.0);
-		egui::Frame::new()
+		let resp = egui::Frame::new()
 			.fill(colors.sidebar.to_opaque())
-			.stroke(Stroke::new(1.0, colors.border))
 			.corner_radius(egui::CornerRadius {
 				nw: 0,
 				ne: 0,
@@ -260,8 +262,13 @@ impl Body<'_> {
 					add,
 				)
 				.inner
-			})
-			.inner
+			});
+		self.ui.painter().hline(
+			resp.response.rect.x_range(),
+			resp.response.rect.top() + 0.5,
+			Stroke::new(1.0, colors.border),
+		);
+		resp.inner
 	}
 }
 
@@ -321,8 +328,8 @@ impl SettingsShell {
 				ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
 				ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
 				if wide {
-					egui::Panel::left(id.with("navigation"))
-						.exact_size(220.0)
+					let nav_resp = egui::Panel::left(id.with("navigation"))
+						.exact_size(232.0)
 						.resizable(false)
 						.show_separator_line(false)
 						.frame(
@@ -334,7 +341,7 @@ impl SettingsShell {
 									ne: 0,
 									se: 0,
 								})
-								.inner_margin(egui::Margin::symmetric(12, 28)),
+								.inner_margin(egui::Margin::symmetric(12, 24)),
 						)
 						.show(ui, |ui| {
 							// Long page lists (and short windows) scroll instead of clipping
@@ -344,12 +351,17 @@ impl SettingsShell {
 								.auto_shrink([false, false])
 								.show(ui, |ui| add(ui, ShellRegion::Navigation { compact: false }));
 						});
+					ui.painter().vline(
+						nav_resp.response.rect.right() - 0.5,
+						nav_resp.response.rect.y_range(),
+						Stroke::new(1.0, colors.border),
+					);
 				}
 				egui::CentralPanel::default()
 					.frame(egui::Frame::new().inner_margin(egui::Margin {
 						left: if wide { 32 } else { 16 },
 						right: if wide { 64 } else { 16 },
-						top: if wide { 40 } else { 16 },
+						top: if wide { 36 } else { 16 },
 						bottom: 24,
 					}))
 					.show(ui, |ui| {
@@ -399,7 +411,7 @@ pub fn save_bar_frame(ctx: &egui::Context) -> egui::Frame {
 	egui::Frame::new()
 		.fill(colors.base.to_opaque())
 		.stroke(Stroke::new(1.0, colors.border))
-		.corner_radius(10)
+		.corner_radius(design::RADIUS_OVERLAY)
 		.shadow(ctx.style_of(ctx.theme()).visuals.window_shadow)
 		.inner_margin(egui::Margin::symmetric(14, 12))
 		.outer_margin(egui::Margin {
@@ -441,26 +453,41 @@ pub fn settings_signal(ui: &mut egui::Ui, lane: egui::Id, page: egui::Id) {
 
 /// Destructive entry at the bottom of a settings sidebar, such as "Delete Server".
 pub fn danger_nav_item(ui: &mut egui::Ui, label: &str) -> egui::Response {
+	danger_nav_item_with_icon(ui, label, Some(icons::Icon::Trash))
+}
+
+/// Destructive sidebar row with an optional trailing glyph (for example "Delete Server" or "Log Out").
+pub fn danger_nav_item_with_icon(
+	ui: &mut egui::Ui,
+	label: &str,
+	icon: Option<icons::Icon>,
+) -> egui::Response {
 	let label = crate::i18n::translate_if_key(label);
 	let colors = design::palette(ui);
+	let enabled = ui.is_enabled();
 	let (rect, response) =
 		ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::click());
-	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &label));
-	let tint = if ui.is_enabled() {
+	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, &label));
+	let tint = if enabled {
 		colors.danger
 	} else {
 		colors.danger.gamma_multiply(0.45)
 	};
-	if ui.is_enabled() && (response.hovered() || response.has_focus()) {
-		ui.painter()
-			.rect_filled(rect, 8, colors.danger.gamma_multiply(0.16));
+	if enabled && (response.hovered() || response.has_focus()) {
+		ui.painter().rect_filled(
+			rect,
+			design::RADIUS_CONTROL,
+			colors.danger.gamma_multiply(0.16),
+		);
 	}
+	design::focus_outline(ui, &response, design::RADIUS_CONTROL);
+	let trailing = if icon.is_some() { 46.0 } else { 24.0 };
 	let mut job = egui::text::LayoutJob::simple_singleline(
 		label.clone(),
 		egui::FontId::new(15.0, design::medium_family(ui.ctx())),
 		tint,
 	);
-	job.wrap = egui::text::TextWrapping::truncate_at_width((rect.width() - 46.0).max(0.0));
+	job.wrap = egui::text::TextWrapping::truncate_at_width((rect.width() - trailing).max(0.0));
 	let galley = ui.painter().layout_job(job);
 	let elided = galley.elided;
 	ui.painter().galley(
@@ -468,15 +495,17 @@ pub fn danger_nav_item(ui: &mut egui::Ui, label: &str) -> egui::Response {
 		galley,
 		tint,
 	);
-	icons::paint(
-		ui.painter(),
-		icons::Icon::Trash,
-		egui::Rect::from_center_size(
-			egui::pos2(rect.right() - 17.0, rect.center().y),
-			egui::Vec2::splat(18.0),
-		),
-		tint,
-	);
+	if let Some(icon) = icon {
+		icons::paint(
+			ui.painter(),
+			icon,
+			egui::Rect::from_center_size(
+				egui::pos2(rect.right() - 17.0, rect.center().y),
+				egui::Vec2::splat(18.0),
+			),
+			tint,
+		);
+	}
 	if elided {
 		response.on_hover_text(label)
 	} else {

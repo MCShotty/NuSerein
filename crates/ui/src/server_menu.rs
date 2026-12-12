@@ -338,14 +338,18 @@ impl ServerMenu {
 			);
 			if button.hovered() || button.has_focus() {
 				ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-				if over_banner {
-					ui.painter().rect_filled(
-						button.rect.expand2(egui::vec2(4.0, -4.0)),
-						6,
-						egui::Color32::from_black_alpha(68),
-					);
-				}
+				let fill = if over_banner {
+					egui::Color32::from_black_alpha(68)
+				} else {
+					design::row_highlight(ui, colors.hover, 1.0)
+				};
+				ui.painter().rect_filled(
+					button.rect.expand2(egui::vec2(4.0, -4.0)),
+					design::RADIUS_CONTROL,
+					fill,
+				);
 			}
+			design::focus_outline(ui, &button, design::RADIUS_CONTROL);
 			let text_color = if over_banner {
 				egui::Color32::WHITE
 			} else {

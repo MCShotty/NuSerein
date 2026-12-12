@@ -453,8 +453,8 @@ fn timestamp(id: Id) -> time::OffsetDateTime {
 			.expect("snowflake timestamp is in range"),
 	)
 }
-/// Discord's Nitro boost pink; not part of any theme palette.
-const BOOST: egui::Color32 = egui::Color32::from_rgb(0xff, 0x73, 0xfa);
+/// Discord's Nitro boost pink, adjusted for legibility on the active chat surface.
+const BOOST_RGB: u32 = 0xff73fa;
 /// Gutter glyph and tint for a system message type, mirroring Discord's system rows.
 fn system_icon(kind: u8, colors: &crate::design::Palette) -> (crate::icons::Icon, egui::Color32) {
 	use crate::icons::Icon;
@@ -465,7 +465,10 @@ fn system_icon(kind: u8, colors: &crate::design::Palette) -> (crate::icons::Icon
 		4 => (Icon::Pencil, colors.muted),
 		5 => (Icon::Image, colors.muted),
 		6 => (Icon::Pin, colors.muted),
-		8..=11 => (Icon::Sparkle, BOOST),
+		8..=11 => (
+			Icon::Sparkle,
+			crate::design::role_name_color(BOOST_RGB, colors.chat, colors.accent),
+		),
 		12 | 27..=31 => (Icon::Megaphone, colors.muted),
 		14 | 15 => (Icon::Compass, colors.positive),
 		16 | 17 => (Icon::Compass, colors.warning),
@@ -528,12 +531,16 @@ fn thread_card(
 		let painter = ui.painter();
 		painter.rect(
 			rect,
-			8.0,
-			if hovered { colors.hover } else { colors.raised },
-			egui::Stroke::new(1.0, colors.border),
+			crate::design::RADIUS_CONTROL,
+			if hovered {
+				crate::design::row_highlight(ui, colors.hover, 1.0)
+			} else {
+				crate::design::message_card_fill(ui, colors.raised)
+			},
+			crate::design::message_card_stroke(ui),
 			egui::StrokeKind::Inside,
 		);
-		crate::design::focus_outline(ui, &response, 8);
+		crate::design::focus_outline(ui, &response, crate::design::RADIUS_CONTROL);
 		let icon = egui::Rect::from_center_size(
 			egui::pos2(rect.left() + 26.0, rect.center().y),
 			egui::Vec2::splat(20.0),
@@ -844,27 +851,29 @@ impl TimelineView {
 				ui.add_space(10.0);
 				let rule_top = ui.cursor().top();
 				// A labelled rule separates the starter from the replies that followed it.
+				let starter_text =
+					crate::i18n::translate("timeline-starter-row-thread-started-from-this-message");
+				let font = egui::FontId::proportional(12.0);
+				let label_width = ui
+					.painter()
+					.layout_no_wrap(starter_text.clone(), font, colors.muted)
+					.size()
+					.x;
+				let side_width =
+					((ui.available_width() - label_width - 14.0 - 24.0) * 0.5).max(16.0);
 				ui.horizontal(|ui| {
-					ui.spacing_mut().item_spacing.x = 8.0;
-					let (line, _) = ui.allocate_exact_size(
-						egui::vec2((ui.available_width() - 220.0).max(24.0), 1.0),
-						egui::Sense::hover(),
-					);
+					ui.spacing_mut().item_spacing.x = 6.0;
+					let (line, _) =
+						ui.allocate_exact_size(egui::vec2(side_width, 1.0), egui::Sense::hover());
 					ui.painter().hline(
 						line.x_range(),
 						line.center().y,
 						egui::Stroke::new(1.0, colors.border),
 					);
 					crate::icons::inline(ui, crate::icons::Icon::Thread, 14.0, colors.muted);
-					ui.label(
-						RichText::new(crate::i18n::translate(
-							"timeline-starter-row-thread-started-from-this-message",
-						))
-						.size(12.0)
-						.color(colors.muted),
-					);
+					ui.label(RichText::new(starter_text).size(12.0).color(colors.muted));
 					let (line, _) = ui.allocate_exact_size(
-						egui::vec2(ui.available_width(), 1.0),
+						egui::vec2(ui.available_width().max(16.0), 1.0),
 						egui::Sense::hover(),
 					);
 					ui.painter().hline(
@@ -2027,20 +2036,14 @@ fn overlay_bar(
 	radius: egui::CornerRadius,
 	add: impl FnOnce(&mut egui::Ui),
 ) {
-	if radius.sw == 0 {
-		// Bottom bars cast a soft shadow upward onto the messages behind them.
-		ui.painter().rect_filled(
-			rect.expand2(egui::vec2(1.0, 0.0))
-				.translate(egui::vec2(0.0, -1.0)),
-			egui::CornerRadius {
-				nw: 9,
-				ne: 9,
-				sw: 0,
-				se: 0,
-			},
-			egui::Color32::from_black_alpha(48),
-		);
-	}
+	let colors = crate::design::palette(ui);
+	let shadow = egui::Shadow {
+		offset: if radius.sw == 0 { [0, -2] } else { [0, 3] },
+		blur: 10,
+		spread: 0,
+		color: egui::Color32::from_black_alpha(if colors.is_dark() { 72 } else { 28 }),
+	};
+	ui.painter().add(shadow.as_shape(rect, radius));
 	ui.painter().rect_filled(rect, radius, fill);
 	let mut bar = ui.new_child(
 		egui::UiBuilder::new()
@@ -2087,21 +2090,24 @@ fn present_control(
 	);
 	let painter = ui.painter();
 	let radius = egui::CornerRadius::same((size / 2.0) as u8);
-	painter.rect_filled(
-		rect.translate(egui::vec2(0.0, 1.5)),
-		radius,
-		egui::Color32::from_black_alpha(52),
-	);
+	let shadow = egui::Shadow {
+		offset: [0, 3],
+		blur: 10,
+		spread: 0,
+		color: egui::Color32::from_black_alpha(if colors.is_dark() { 84 } else { 36 }),
+	};
+	painter.add(shadow.as_shape(rect, radius));
 	let accent = unread || galley.is_some();
 	let fill = if accent {
-		colors.accent
+		if response.hovered() {
+			colors.accent.gamma_multiply(1.1)
+		} else {
+			colors.accent
+		}
+	} else if response.hovered() {
+		colors.hover.to_opaque()
 	} else {
 		colors.raised.to_opaque()
-	};
-	let fill = if response.hovered() {
-		fill.gamma_multiply(1.12)
-	} else {
-		fill
 	};
 	painter.rect_filled(rect, radius, fill);
 	if !accent {
@@ -2130,14 +2136,7 @@ fn present_control(
 		egui::Rect::from_center_size(arrow_center, egui::Vec2::splat(18.0)),
 		color,
 	);
-	if response.has_focus() {
-		painter.rect_stroke(
-			rect.expand(2.0),
-			egui::CornerRadius::same((size / 2.0 + 2.0) as u8),
-			egui::Stroke::new(1.0, colors.accent),
-			egui::StrokeKind::Outside,
-		);
-	}
+	crate::design::focus_outline(ui, &response, (size / 2.0) as u8);
 	let name = crate::i18n::translate("timeline-present-control-jump-to-present");
 	let name = new_below.map_or(name.clone(), |label| format!("{label} · {name}"));
 	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
@@ -2157,25 +2156,36 @@ fn bar_button(
 	icon: crate::icons::Icon,
 	color: egui::Color32,
 ) -> egui::Response {
-	// Right-to-left layouts place the first item at the right edge, so the glyph goes first.
-	let rtl = ui.layout().horizontal_placement() == egui::Align::Max;
-	let glyph = |ui: &mut egui::Ui| {
-		crate::icons::inline(ui, icon, 14.0, color);
-	};
-	if rtl {
-		glyph(ui);
+	let galley = egui::WidgetText::from(crate::design::medium(ui, label, 13.0).color(color))
+		.into_galley(
+			ui,
+			Some(egui::TextWrapMode::Extend),
+			ui.available_width().max(24.0),
+			egui::TextStyle::Body,
+		);
+	let size = egui::vec2(galley.size().x + 4.0 + 14.0 + 12.0, 22.0);
+	let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+	if response.hovered() || response.has_focus() {
+		ui.painter().rect_filled(
+			rect,
+			crate::design::RADIUS_MICRO,
+			color.gamma_multiply(if response.is_pointer_button_down_on() {
+				0.22
+			} else {
+				0.14
+			}),
+		);
 	}
-	ui.spacing_mut().item_spacing.x = 4.0;
-	let response = ui.add(
-		egui::Button::new(crate::design::medium(ui, label, 13.0).color(color))
-			.frame(false)
-			.small(),
+	crate::design::focus_outline(ui, &response, crate::design::RADIUS_MICRO);
+	let text_pos = egui::pos2(rect.left() + 6.0, rect.center().y - galley.size().y * 0.5);
+	ui.painter().galley(text_pos, galley, color);
+	let icon_rect = egui::Rect::from_center_size(
+		egui::pos2(rect.right() - 6.0 - 7.0, rect.center().y),
+		egui::Vec2::splat(14.0),
 	);
-	if !rtl {
-		glyph(ui);
-	}
-	ui.spacing_mut().item_spacing.x = 12.0;
-	response
+	crate::icons::paint(ui.painter(), icon, icon_rect, color);
+	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+	response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn banner_rect(area: egui::Rect) -> egui::Rect {
@@ -3078,9 +3088,17 @@ impl TimelineView {
 				.and_then(|id| state.channel(id))
 				.is_some_and(|channel| channel.guild.is_some() && channel.supports_text());
 		if !history_available {
-			ui.weak(crate::i18n::translate(
-				"timeline-show-with-scroll-message-history-is-unavailable-with-current-permission-information",
-			));
+			egui::Frame::new()
+				.inner_margin(egui::Margin::symmetric(16, 12))
+				.show(ui, |ui| {
+					crate::design::notice(
+						ui,
+						crate::design::Level::Info,
+						&crate::i18n::translate(
+							"timeline-show-with-scroll-message-history-is-unavailable-with-current-permission-information",
+						),
+					);
+				});
 		}
 		if history_available && state.freshness == model::Freshness::Loading && empty {
 			let area = ui.available_rect_before_wrap().intersect(ui.clip_rect());
@@ -3141,33 +3159,69 @@ impl TimelineView {
 				|| history_error.is_some()
 				|| !state.gateway_connected)
 		{
-			ui.horizontal_wrapped(|ui| {
-				ui.strong(crate::i18n::translate("history-showing-saved"));
-				if let Some(key) = history_error {
-					ui.weak(crate::i18n::translate(key));
-				}
-				if !state.history_pending
-					&& ui
-						.small_button(crate::i18n::translate(if state.gateway_connected {
-							"reload-history"
-						} else {
-							"history-reconnect-action"
-						}))
-						.clicked()
-				{
-					self.reload_requested = true;
-				}
-			});
+			let colors = crate::design::palette(ui);
+			egui::Frame::new()
+				.inner_margin(egui::Margin::symmetric(16, 8))
+				.show(ui, |ui| {
+					egui::Frame::new()
+						.fill(crate::design::mix(colors.raised, colors.warning, 0.12))
+						.stroke(egui::Stroke::new(1.0, colors.warning.gamma_multiply(0.45)))
+						.corner_radius(crate::design::RADIUS_CONTROL)
+						.inner_margin(egui::Margin::symmetric(12, 8))
+						.show(ui, |ui| {
+							ui.set_width(ui.available_width());
+							ui.horizontal_wrapped(|ui| {
+								ui.spacing_mut().item_spacing.x = 8.0;
+								ui.label(
+									crate::design::semibold(
+										ui,
+										crate::i18n::translate("history-showing-saved"),
+										13.0,
+									)
+									.color(colors.text_strong),
+								);
+								if let Some(key) = history_error {
+									ui.label(
+										RichText::new(crate::i18n::translate(key))
+											.size(13.0)
+											.color(colors.muted),
+									);
+								}
+								if !state.history_pending
+									&& crate::design::compact_button(
+										ui,
+										&crate::i18n::translate(if state.gateway_connected {
+											"reload-history"
+										} else {
+											"history-reconnect-action"
+										}),
+										crate::design::ButtonKind::Outline,
+									)
+									.clicked()
+								{
+									self.reload_requested = true;
+								}
+							});
+						});
+				});
 		}
 		if empty
 			&& history_available
 			&& state.freshness == model::Freshness::Stale
 			&& let Some(key) = history_error
 		{
-			ui.label(crate::i18n::translate(key));
+			egui::Frame::new()
+				.inner_margin(egui::Margin::symmetric(16, 12))
+				.show(ui, |ui| {
+					crate::design::notice(
+						ui,
+						crate::design::Level::Warning,
+						&crate::i18n::translate(key),
+					);
+				});
 		} else if empty && history_available && !welcome && !matches!(intro, Some(Intro::Direct(_)))
 		{
-			ui.label(crate::i18n::translate_if_key(match state.freshness {
+			let message = crate::i18n::translate_if_key(match state.freshness {
 				model::Freshness::Loading => "timeline-show-with-scroll-loading-messages",
 				model::Freshness::Unavailable => {
 					"timeline-show-with-scroll-you-cannot-view-this-conversation"
@@ -3178,21 +3232,35 @@ impl TimelineView {
 				model::Freshness::Fresh => {
 					"timeline-show-with-scroll-no-messages-yet-start-the-conversation-below"
 				}
-			}));
+			});
+			egui::Frame::new()
+				.inner_margin(egui::Margin::symmetric(16, 16))
+				.show(ui, |ui| {
+					crate::design::empty_state(ui, crate::icons::Icon::Forum, &message, "");
+				});
 		}
 		if empty
 			&& history_available
 			&& state.freshness == model::Freshness::Stale
 			&& !state.history_pending
-			&& ui
-				.button(crate::i18n::translate(if state.gateway_connected {
-					"reload-history"
-				} else {
-					"history-reconnect-action"
-				}))
-				.clicked()
 		{
-			self.reload_requested = true;
+			egui::Frame::new()
+				.inner_margin(egui::Margin::symmetric(16, 4))
+				.show(ui, |ui| {
+					if crate::design::button(
+						ui,
+						if state.gateway_connected {
+							"reload-history"
+						} else {
+							"history-reconnect-action"
+						},
+						crate::design::ButtonKind::Outline,
+					)
+					.clicked()
+					{
+						self.reload_requested = true;
+					}
+				});
 		}
 		let area = ui.available_rect_before_wrap().intersect(ui.clip_rect());
 		let autoscroll_delta =
@@ -10299,7 +10367,7 @@ mod tests {
 				&mut avatars,
 				360.0,
 				vec![egui::Event::PointerButton {
-					pos: egui::pos2(10.0, 10.0),
+					pos: egui::pos2(80.0, 38.0),
 					button: egui::PointerButton::Primary,
 					pressed,
 					modifiers: egui::Modifiers::NONE,

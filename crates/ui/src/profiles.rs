@@ -98,7 +98,11 @@ fn status_bubble(
 		pos2(left + 8.0, banner.bottom() + 8.0),
 		vec2(size.x.max(48.0), size.y),
 	);
-	let fill = theme.card.lerp_to_gamma(Color32::BLACK, 0.3);
+	let fill = if luma(theme.card) > 0.5 {
+		theme.card.lerp_to_gamma(Color32::WHITE, 0.45)
+	} else {
+		theme.card.lerp_to_gamma(Color32::BLACK, 0.28)
+	};
 	let stroke = Stroke::new(1.0, theme.border);
 	let painter = ui.painter();
 	painter.circle(pos2(left + 1.0, bubble.top() - 1.0), 4.0, fill, stroke);
@@ -1458,13 +1462,14 @@ impl Theme {
 	}
 	pub(crate) fn background(&self, rect: Rect) -> egui::Shape {
 		let radius = f32::from(RADIUS);
+		let shadow_alpha = if luma(self.card) > 0.5 { 44 } else { 130 };
 		let mut shapes = vec![
 			egui::Shape::Rect(
 				egui::epaint::Shadow {
 					offset: [0, 8],
 					blur: 24,
 					spread: 0,
-					color: Color32::from_black_alpha(140),
+					color: Color32::from_black_alpha(shadow_alpha),
 				}
 				.as_shape(rect, RADIUS),
 			),
@@ -1510,6 +1515,13 @@ impl Theme {
 		));
 		egui::Shape::Vec(shapes)
 	}
+	/// Sample the card surface color behind a given y-fraction for gradient-matched cutouts.
+	fn surface_at(&self, t: f32) -> Color32 {
+		match self.gradient {
+			Some((top, bottom)) => top.lerp_to_gamma(bottom, t.clamp(0.0, 1.0)),
+			None => self.card,
+		}
+	}
 }
 /// Section title; adds breathing room before every section after the first.
 fn section(ui: &mut egui::Ui, theme: &Theme, count: &mut usize, text: &str, full: bool) {
@@ -1519,15 +1531,10 @@ fn section(ui: &mut egui::Ui, theme: &Theme, count: &mut usize, text: &str, full
 	}
 	*count += 1;
 	if full {
-		ui.label(
-			RichText::new(sentence(&text))
-				.size(13.0)
-				.strong()
-				.color(theme.muted),
-		);
+		ui.label(design::semibold(ui, sentence(&text), 13.0).color(theme.muted));
 		ui.add_space(4.0);
 	} else {
-		ui.label(RichText::new(text).size(12.0).strong().color(theme.muted));
+		ui.label(design::semibold(ui, &text, 12.0).color(theme.muted));
 		ui.add_space(2.0);
 	}
 }
@@ -1574,7 +1581,7 @@ fn mutual_link(ui: &mut egui::Ui, theme: &Theme, icon: Icon, text: String) -> eg
 		vec2(22.0 + galley.size().x, galley.size().y.max(20.0)),
 		egui::Sense::click(),
 	);
-	let color = if response.hovered() {
+	let color = if response.hovered() || response.has_focus() {
 		theme.text
 	} else {
 		theme.muted
@@ -1597,6 +1604,7 @@ fn mutual_link(ui: &mut egui::Ui, theme: &Theme, icon: Icon, text: String) -> eg
 			Stroke::new(1.0, color),
 		);
 	}
+	design::focus_outline(ui, &response, 4);
 	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
 	response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -1610,9 +1618,11 @@ fn mutual_row(
 ) -> egui::Response {
 	let (rect, response) =
 		ui.allocate_exact_size(vec2(ui.available_width(), 44.0), egui::Sense::click());
-	if response.hovered() {
-		ui.painter().rect_filled(rect, 8, theme.chip_hover);
+	if response.hovered() || response.has_focus() {
+		ui.painter()
+			.rect_filled(rect, design::RADIUS_CONTROL, theme.chip_hover);
 	}
+	design::focus_outline(ui, &response, design::RADIUS_CONTROL);
 	let avatar = Rect::from_min_size(
 		pos2(rect.left() + 8.0, rect.center().y - 16.0),
 		Vec2::splat(32.0),
@@ -1719,6 +1729,7 @@ fn mutuals_panel(
 			ui.set_max_height(bounds.height());
 			ui.style_mut().interaction.selectable_labels = false;
 			ui.visuals_mut().override_text_color = Some(theme.text);
+			let shadow_alpha = if luma(theme.card) > 0.5 { 44 } else { 130 };
 			egui::Frame::new()
 				.fill(theme.card)
 				.stroke(Stroke::new(1.0, theme.border))
@@ -1727,7 +1738,7 @@ fn mutuals_panel(
 					offset: [0, 8],
 					blur: 24,
 					spread: 0,
-					color: Color32::from_black_alpha(140),
+					color: Color32::from_black_alpha(shadow_alpha),
 				})
 				.show(ui, |ui| {
 					ui.set_width(mutuals_width);
@@ -1741,18 +1752,12 @@ fn mutuals_panel(
 						})
 						.show(ui, |ui| {
 							ui.horizontal(|ui| {
-								ui.label(
-									RichText::new(crate::i18n::translate(title))
-										.size(15.0)
-										.strong(),
-								);
+								ui.label(design::semibold(ui, crate::i18n::translate(title), 15.0));
 								ui.with_layout(
 									egui::Layout::right_to_left(egui::Align::Center),
 									|ui| {
 										ui.label(
-											RichText::new(count.to_string())
-												.size(14.0)
-												.strong()
+											design::semibold(ui, count.to_string(), 14.0)
 												.color(theme.muted),
 										);
 									},
@@ -1907,13 +1912,15 @@ fn connection_icons(
 			let width = (40.0 + name.size().x + arrow).min(row_width);
 			let (rect, response) = ui.allocate_exact_size(vec2(width, 32.0), sense);
 			let tile = Rect::from_min_size(rect.min, Vec2::splat(32.0));
-			ui.painter().rect_filled(tile, 8, Color32::WHITE);
-			icons::paint(
-				ui.painter(),
-				icon,
-				tile.shrink(6.0),
-				design::builtin_colors(false, design::Variant::Standard).text_strong,
+			ui.painter().rect(
+				tile,
+				design::RADIUS_CONTROL,
+				theme.chip,
+				Stroke::new(1.0, theme.border),
+				egui::StrokeKind::Inside,
 			);
+			icons::paint(ui.painter(), icon, tile.shrink(6.0), theme.text);
+			design::focus_outline(ui, &response, design::RADIUS_CONTROL);
 			let text = pos2(tile.right() + 8.0, rect.center().y - name.size().y * 0.5);
 			let name_right = (text.x + name.size().x).min(rect.right() - arrow);
 			if response.hovered() && url.is_some() {
@@ -2824,7 +2831,7 @@ fn message_input(
 							rect.center(),
 							button / 2.0,
 							if response.hovered() {
-								colors.accent.gamma_multiply(0.85)
+								colors.accent.gamma_multiply(1.12)
 							} else {
 								colors.accent
 							},
@@ -2846,6 +2853,7 @@ fn message_input(
 						.clone()
 						.on_hover_cursor(egui::CursorIcon::PointingHand);
 				}
+				design::focus_outline(ui, &response, (button / 2.0) as u8);
 				response.widget_info(|| {
 					egui::WidgetInfo::labeled(egui::Role::Button, can_send, &label)
 				});
@@ -2862,7 +2870,7 @@ fn message_input(
 	} else if !state.can_open_user_dm(user) && !state.user_action_pending() {
 		Some((
 			crate::i18n::translate("profiles-message-offline"),
-			theme.text,
+			theme.muted,
 		))
 	} else if length + 200 > client_core::MAX_CONTENT {
 		Some((
@@ -2877,7 +2885,9 @@ fn message_input(
 		None
 	};
 	if let Some((text, color)) = hint {
-		design::truncated_label(ui, RichText::new(text).size(11.0).color(color));
+		ui.add_space(4.0);
+		design::truncated_label(ui, RichText::new(text).size(11.5).color(color));
+		ui.add_space(4.0);
 	}
 	session.message_height = ui.cursor().top() - top;
 	// TextEdit caps Unicode characters, which also bounds UTF-8 bytes to four per character.
@@ -3232,10 +3242,11 @@ pub fn show_with_session(
 				}));
 			}
 		}
+		let cutout = theme.surface_at(0.18);
 		ui.painter().circle_filled(
 			avatar_rect.center(),
 			avatar_size * 0.5 + AVATAR_RING,
-			theme.card,
+			cutout,
 		);
 		let pointer_on_presence = pointer_on_presence(
 			status,
@@ -3293,7 +3304,7 @@ pub fn show_with_session(
 			}
 		});
 		if let Some(status) = status {
-			presence_badge(ui, avatar_rect, status, clients, theme.card);
+			presence_badge(ui, avatar_rect, status, clients, cutout);
 		}
 		// Discord shows the custom status as a thought bubble beside the avatar.
 		let own = state.user.as_ref().is_some_and(|own| own.id == user.id);
@@ -4026,7 +4037,9 @@ pub fn show_with_session(
 			.frame(
 				egui::Frame::new()
 					.fill(colors.sidebar)
-					.corner_radius(12)
+					.stroke(Stroke::new(1.0, colors.border))
+					.shadow(ui.visuals().window_shadow)
+					.corner_radius(design::RADIUS_MODAL)
 					.inner_margin(24),
 			)
 			.show(ui.ctx(), |ui| {

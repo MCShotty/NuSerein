@@ -215,12 +215,7 @@ pub(crate) fn staged_preview_button(
 	let response = ui.interact(rect, id, Sense::click());
 	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &label));
 	if response.has_focus() {
-		ui.painter().rect_stroke(
-			rect,
-			4,
-			Stroke::new(1.0, design::palette(ui).accent),
-			StrokeKind::Inside,
-		);
+		design::focus_outline(ui, &response, 6);
 	}
 	response
 		.on_hover_cursor(egui::CursorIcon::ZoomIn)
@@ -256,7 +251,7 @@ pub fn pending_card(
 				fitted,
 				egui::Image::from_texture(texture)
 					.fit_to_exact_size(fitted.size())
-					.corner_radius(4),
+					.corner_radius(6),
 			);
 			let id = ui.scope_id().with("staged-image");
 			if can_open && staged_preview_button(ui, preview_rect, id, filename).clicked() {
@@ -299,9 +294,14 @@ pub fn pending_card(
 		egui::pos2(card.right() + 8.0 - width, card.top() - PENDING_OVERHANG),
 		egui::vec2(width, 36.0),
 	);
+	ui.painter().add(
+		ui.visuals()
+			.popup_shadow
+			.as_shape(pill, egui::CornerRadius::same(design::RADIUS_CONTROL)),
+	);
 	ui.painter().rect(
 		pill,
-		6,
+		design::RADIUS_CONTROL,
 		colors.raised,
 		Stroke::new(1.0, colors.border),
 		StrokeKind::Inside,
@@ -315,14 +315,37 @@ pub fn pending_card(
 			ui.add_enabled_ui(removable, |ui| {
 				let toggled =
 					spoiler.is_some_and(|spoiler| spoiler_toggle(ui, 32.0, spoiler).clicked());
-				if icons::button(
-					ui,
+				let (trash_rect, trash_response) =
+					ui.allocate_exact_size(egui::Vec2::splat(32.0), Sense::click());
+				let hot =
+					ui.is_enabled() && (trash_response.hovered() || trash_response.has_focus());
+				if hot {
+					ui.painter().rect_filled(
+						trash_rect,
+						design::RADIUS_CONTROL,
+						design::mix(colors.raised, colors.danger, 0.16),
+					);
+				}
+				design::focus_outline(ui, &trash_response, design::RADIUS_CONTROL);
+				let trash_color = if !ui.is_enabled() {
+					colors.muted.gamma_multiply(0.5)
+				} else if hot {
+					colors.danger
+				} else {
+					colors.muted
+				};
+				icons::paint(
+					ui.painter(),
 					Icon::Trash,
-					32.0,
-					"attachments-pending-card-remove-attachment",
-				)
-				.clicked()
-				{
+					Rect::from_center_size(trash_rect.center(), egui::Vec2::splat(18.0)),
+					trash_color,
+				);
+				let trash_label =
+					crate::i18n::translate("attachments-pending-card-remove-attachment");
+				trash_response.widget_info(|| {
+					egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &trash_label)
+				});
+				if trash_response.on_hover_text(trash_label).clicked() {
 					PendingAction::Remove
 				} else if toggled {
 					PendingAction::ToggleSpoiler
@@ -350,8 +373,8 @@ fn file_card(
 	let kind = file_kind(&attachment.filename, attachment.content_type.as_deref());
 	egui::Frame::new()
 		.fill(card_surface.fill(ui, colors.raised))
-		.stroke(Stroke::new(1.0, colors.border))
-		.corner_radius(8)
+		.stroke(design::message_card_stroke(ui))
+		.corner_radius(design::RADIUS_CONTROL)
 		.inner_margin(egui::Margin::symmetric(12, 10))
 		.show(ui, |ui| {
 			ui.set_width(ui.available_width().min(432.0));
@@ -1438,16 +1461,14 @@ fn viewer_with_mode(
 						.selectable(false),
 					);
 				}
+				let viewer_link = design::control_colors(true, design::variant()).link;
 				if let Some(target) = attachment.media.url.as_deref().and_then(external_url) {
 					let label = crate::i18n::translate("attachments-viewer-open-in-browser");
 					let response = ui
 						.add(
-							egui::Label::new(
-								design::medium(ui, &label, 13.0)
-									.color(Color32::from_rgb(0, 168, 252)),
-							)
-							.sense(Sense::click())
-							.selectable(false),
+							egui::Label::new(design::medium(ui, &label, 13.0).color(viewer_link))
+								.sense(Sense::click())
+								.selectable(false),
 						)
 						.on_hover_cursor(egui::CursorIcon::PointingHand);
 					response.widget_info(|| {
@@ -1470,8 +1491,7 @@ fn viewer_with_mode(
 						let response = ui
 							.add(
 								egui::Label::new(
-									design::medium(ui, &label, 13.0)
-										.color(Color32::from_rgb(0, 168, 252)),
+									design::medium(ui, &label, 13.0).color(viewer_link),
 								)
 								.sense(Sense::click())
 								.selectable(false),

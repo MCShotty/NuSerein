@@ -59,16 +59,7 @@ impl MessagingUi {
 		if let Some(error) = state.account_settings.overview_error {
 			design::notice(ui, design::Level::Error, error);
 		}
-		if !state.account_settings.overview_pending
-			&& design::text_action(
-				ui,
-				&crate::i18n::translate("account-settings-reload-overview"),
-			)
-			.clicked()
-			&& let Some(command) = state.request_account_overview()
-		{
-			commands.push(command);
-		}
+		let mut reload_overview = false;
 		if let Some(overview) = &state.account_settings.overview {
 			design::group(
 				ui,
@@ -79,36 +70,44 @@ impl MessagingUi {
 						&crate::i18n::translate("account-settings-username"),
 						&overview.username,
 					);
+					design::card_divider(ui);
 					design::row(
 						ui,
 						&crate::i18n::translate("account-settings-user-id"),
 						None,
 						|ui| {
-							ui.horizontal_wrapped(|ui| {
-								ui.label(overview.user.id.to_string());
-								if design::text_action(
-									ui,
-									&crate::i18n::translate("account-settings-copy"),
-								)
-								.clicked()
-								{
-									ui.ctx().copy_text(overview.user.id.to_string());
-								}
-							});
+							// design::row lays out right-to-left, so place the trailing action first
+							// for crisp left-to-right reading: "<value>  Copy".
+							ui.spacing_mut().item_spacing.x = 10.0;
+							if design::text_action(
+								ui,
+								&crate::i18n::translate("account-settings-copy"),
+							)
+							.clicked()
+							{
+								ui.ctx().copy_text(overview.user.id.to_string());
+							}
+							ui.label(
+								egui::RichText::new(overview.user.id.to_string())
+									.color(design::palette(ui).text_strong),
+							);
 						},
 					);
+					design::card_divider(ui);
 					private_row(
 						ui,
 						&crate::i18n::translate("account-settings-email"),
 						overview.email.as_deref(),
 						&mut self.settings.account.email_revealed,
 					);
+					design::card_divider(ui);
 					private_row(
 						ui,
 						&crate::i18n::translate("account-settings-phone"),
 						overview.phone.as_deref(),
 						&mut self.settings.account.phone_revealed,
 					);
+					design::card_divider(ui);
 					detail_row(
 						ui,
 						&crate::i18n::translate("account-settings-email-verification"),
@@ -118,6 +117,7 @@ impl MessagingUi {
 							None => "account-settings-unavailable",
 						}),
 					);
+					design::card_divider(ui);
 					detail_row(
 						ui,
 						&crate::i18n::translate("account-settings-mfa"),
@@ -127,8 +127,35 @@ impl MessagingUi {
 							None => "account-settings-unavailable",
 						}),
 					);
+					if !state.account_settings.overview_pending {
+						design::card_divider(ui);
+						ui.horizontal(|ui| {
+							if design::compact_button(
+								ui,
+								&crate::i18n::translate("account-settings-reload-overview"),
+								design::ButtonKind::Outline,
+							)
+							.clicked()
+							{
+								reload_overview = true;
+							}
+						});
+					}
 				},
 			);
+			if reload_overview && let Some(command) = state.request_account_overview() {
+				commands.push(command);
+			}
+		} else if !state.account_settings.overview_pending
+			&& design::compact_button(
+				ui,
+				&crate::i18n::translate("account-settings-reload-overview"),
+				design::ButtonKind::Outline,
+			)
+			.clicked()
+			&& let Some(command) = state.request_account_overview()
+		{
+			commands.push(command);
 		}
 		if let Some(tier) = state
 			.account_settings
@@ -440,32 +467,43 @@ impl MessagingUi {
 }
 fn detail_row(ui: &mut egui::Ui, label: &str, value: &str) {
 	design::row(ui, label, None, |ui| {
-		ui.add(egui::Label::new(value).wrap());
+		ui.add(
+			egui::Label::new(egui::RichText::new(value).color(design::palette(ui).text_strong))
+				.wrap(),
+		);
 	});
 }
 fn private_row(ui: &mut egui::Ui, label: &str, value: Option<&str>, revealed: &mut bool) {
 	design::row(ui, label, None, |ui| {
-		ui.horizontal_wrapped(|ui| {
-			let text = match value {
-				Some(value) if *revealed => value.to_owned(),
-				Some(_) => crate::i18n::translate("account-settings-hidden"),
-				None => crate::i18n::translate("account-settings-not-added"),
-			};
-			ui.add(egui::Label::new(text).wrap());
-			if value.is_some()
-				&& design::text_action(
-					ui,
-					&crate::i18n::translate(if *revealed {
-						"account-settings-hide"
-					} else {
-						"account-settings-reveal"
-					}),
-				)
-				.clicked()
-			{
-				*revealed = !*revealed;
-			}
-		});
+		// design::row lays out right-to-left, so place the trailing action first
+		// for crisp left-to-right reading: "Hidden  Reveal".
+		ui.spacing_mut().item_spacing.x = 10.0;
+		if value.is_some()
+			&& design::text_action(
+				ui,
+				&crate::i18n::translate(if *revealed {
+					"account-settings-hide"
+				} else {
+					"account-settings-reveal"
+				}),
+			)
+			.clicked()
+		{
+			*revealed = !*revealed;
+		}
+		let colors = design::palette(ui);
+		let (text, color) = match value {
+			Some(value) if *revealed => (value.to_owned(), colors.text_strong),
+			Some(_) => (
+				crate::i18n::translate("account-settings-hidden"),
+				colors.muted,
+			),
+			None => (
+				crate::i18n::translate("account-settings-not-added"),
+				colors.muted,
+			),
+		};
+		ui.add(egui::Label::new(egui::RichText::new(text).color(color)).wrap());
 	});
 }
 fn provider_name(kind: &str) -> &str {

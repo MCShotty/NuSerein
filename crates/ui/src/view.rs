@@ -598,20 +598,69 @@ impl MessagingUi {
 				.resizable(false)
 				.frame(
 					egui::Frame::new()
-						.fill(background.base)
+						.fill(design::section_surface(
+							ui,
+							background.base,
+							design::ImageSection::TopBar,
+						))
 						.inner_margin(egui::Margin::symmetric(8, 0)),
 				)
 				.show(ui, |ui| {
 					ui.horizontal_centered(|ui| {
+						ui.spacing_mut().item_spacing.x = 8.0;
 						let key = if self.compact_navigation_open {
 							"menu-back"
 						} else {
 							"workspace-navigation"
 						};
-						if design::text_action(ui, key).clicked() {
+						let label = language.text(key);
+						let nav_icon = if self.compact_navigation_open {
+							crate::icons::Icon::ArrowLeft
+						} else {
+							crate::icons::Icon::Servers
+						};
+						let galley = ui.painter().layout_no_wrap(
+							label.clone(),
+							egui::FontId::new(13.0, design::medium_family(ui.ctx())),
+							colors.text_strong,
+						);
+						let (rect, response) = ui.allocate_exact_size(
+							egui::vec2(galley.size().x + 32.0, 24.0),
+							egui::Sense::click(),
+						);
+						let hot = response.hovered() || response.has_focus();
+						ui.painter().rect(
+							rect,
+							design::RADIUS_CONTROL,
+							if hot { colors.hover } else { colors.raised },
+							egui::Stroke::new(1.0, colors.border),
+							egui::StrokeKind::Inside,
+						);
+						crate::icons::paint(
+							ui.painter(),
+							nav_icon,
+							egui::Rect::from_center_size(
+								egui::pos2(rect.left() + 13.0, rect.center().y),
+								egui::Vec2::splat(13.0),
+							),
+							if hot { colors.text_strong } else { colors.text },
+						);
+						ui.painter().galley(
+							egui::pos2(rect.left() + 24.0, rect.center().y - galley.size().y * 0.5),
+							galley,
+							if hot { colors.text_strong } else { colors.text },
+						);
+						design::focus_outline(ui, &response, design::RADIUS_CONTROL);
+						response.widget_info(|| {
+							egui::WidgetInfo::labeled(egui::Role::Button, true, &label)
+						});
+						if response.clicked() {
 							self.compact_navigation_open = !self.compact_navigation_open;
 						}
-						design::truncated_label(ui, design::medium(ui, &title, 13.0));
+						design::truncated_label(
+							ui,
+							design::semibold(ui, &title, 13.0).color(colors.text_strong),
+						);
 					})
 				});
 		} else {
@@ -643,7 +692,7 @@ impl MessagingUi {
 		let layered = design::layered_sections(ui);
 		if let Some(panel) = panel {
 			let navigation = panel
-				.show_separator_line(!design::has_window_background(ui))
+				.show_separator_line(!navigation_page && !design::has_window_background(ui))
 				.frame(
 					egui::Frame::new()
 						.fill(if layered {
@@ -990,16 +1039,34 @@ impl MessagingUi {
 					.show(ui, |ui| {
 						if let Some(channel) = member_destination {
 							ui.horizontal_wrapped(|ui| {
-								ui.strong(language.text(if complete_roster.is_some() {
-									"sidebar-server-roster"
-								} else {
-									"sidebar-channel-members"
-								}));
+								ui.label(
+									design::semibold(
+										ui,
+										language.text(if complete_roster.is_some() {
+											"sidebar-server-roster"
+										} else {
+											"sidebar-channel-members"
+										}),
+										14.0,
+									)
+									.color(colors.text_strong),
+								);
 								if design::text_action(ui, "sidebar-members-close").clicked() {
 									self.guild_members_view = None;
 								}
 							});
-							ui.small(Self::member_view_summary(state, channel, complete_roster));
+							ui.add(
+								egui::Label::new(
+									RichText::new(Self::member_view_summary(
+										state,
+										channel,
+										complete_roster,
+									))
+									.size(12.0)
+									.color(colors.muted),
+								)
+								.wrap(),
+							);
 							Self::load_full_roster_action(ui, state, channel, &mut commands);
 							ui.separator();
 						}
@@ -1166,17 +1233,13 @@ impl MessagingUi {
 				);
 				self.timeline.download.show_status(ui);
 				let Some(channel) = state.selected else {
-					ui.add_space((ui.available_height() * 0.32).max(24.0));
-					ui.vertical_centered(|ui| {
-						ui.label(
-							design::semibold(ui, language.text("no-conversation-selected"), 20.0)
-								.color(colors.text_strong),
-						);
-						ui.add_space(8.0);
-						ui.label(
-							RichText::new(language.text("select-conversation")).color(colors.muted),
-						);
-					});
+					ui.add_space((ui.available_height() * 0.25).max(24.0));
+					design::empty_state(
+						ui,
+						crate::icons::Icon::Hash,
+						&language.text("no-conversation-selected"),
+						&language.text("select-conversation"),
+					);
 					return;
 				};
 				if selected_voice {
@@ -2436,9 +2499,10 @@ impl MessagingUi {
 		if let Some(gif) = self.timeline.download.gif_favorite_request.take() {
 			self.toggle_gif_favorite(&ctx, state, &gif);
 		}
-		// Clear the title bar and channel header so a notice never sits on the chrome.
-		self.toasts
-			.show(&ctx, if self.shows_title_bar() { 96.0 } else { 60.0 });
+		// Clear the title bar, compact workspace bar and channel header so a notice never sits on chrome.
+		let toast_top =
+			if self.shows_title_bar() { 96.0 } else { 60.0 } + if compact { 34.0 } else { 0.0 };
+		self.toasts.show(&ctx, toast_top);
 		self.preload.person(self.profile.take_hovered());
 		let profile_guild = self.profile_guild(state);
 		self.preload.finish(

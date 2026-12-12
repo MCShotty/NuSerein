@@ -173,27 +173,32 @@ impl Components {
 			}
 			match c.kind {
 				1 | 9 | 17 => {
+					let accent_color =
+						(c.kind == 17)
+							.then_some(c.accent_color)
+							.flatten()
+							.map(|rgb| {
+								egui::Color32::from_rgb(
+									(rgb >> 16) as u8,
+									(rgb >> 8) as u8,
+									rgb as u8,
+								)
+							});
 					let frame = if c.kind == 17 {
 						egui::Frame::new()
 							.fill(design::opaque_card_fill(ui, colors.raised))
-							.stroke(egui::Stroke::new(
-								1.0,
-								c.accent_color
-									.map(|rgb| {
-										egui::Color32::from_rgb(
-											(rgb >> 16) as u8,
-											(rgb >> 8) as u8,
-											rgb as u8,
-										)
-									})
-									.unwrap_or(colors.border),
-							))
-							.corner_radius(8)
-							.inner_margin(12)
+							.stroke(design::message_card_stroke(ui))
+							.corner_radius(design::RADIUS_CONTROL)
+							.inner_margin(egui::Margin {
+								left: if accent_color.is_some() { 15 } else { 12 },
+								right: 12,
+								top: 12,
+								bottom: 12,
+							})
 					} else {
 						egui::Frame::new()
 					};
-					frame.show(ui, |ui| {
+					let response = frame.show(ui, |ui| {
 						if c.kind != 1 {
 							// Discord separates stacked container/section children by 8px.
 							ui.spacing_mut().item_spacing.y = 8.0;
@@ -315,6 +320,25 @@ impl Components {
 							);
 						}
 					});
+					if let Some(accent_color) = accent_color {
+						let bar = egui::Rect::from_min_max(
+							response.response.rect.left_top(),
+							egui::pos2(
+								response.response.rect.left() + 3.0,
+								response.response.rect.bottom(),
+							),
+						);
+						ui.painter().rect_filled(
+							bar,
+							egui::CornerRadius {
+								nw: design::RADIUS_CONTROL,
+								sw: design::RADIUS_CONTROL,
+								ne: 0,
+								se: 0,
+							},
+							accent_color,
+						);
+					}
 				}
 				2 => {
 					if c.style == Some(6) {
@@ -331,10 +355,11 @@ impl Components {
 					});
 					let label = component_label(c, image.is_some());
 					let text = match c.style {
-						Some(1) => egui::RichText::new(&label).color(colors.accent_text),
-						Some(3 | 4) => egui::RichText::new(&label).color(egui::Color32::WHITE),
-						_ => egui::RichText::new(&label),
+						Some(1) => design::medium(ui, &label, 14.0).color(colors.accent_text),
+						Some(3 | 4) => design::medium(ui, &label, 14.0).color(egui::Color32::WHITE),
+						_ => design::medium(ui, &label, 14.0).color(colors.text_strong),
 					};
+					let filled = matches!(c.style, Some(1 | 3 | 4));
 					let mut button = match (image, label.is_empty()) {
 						(Some(image), true) => {
 							egui::Button::image(image).image_tint_follows_text_color(false)
@@ -349,8 +374,12 @@ impl Components {
 						egui::TextWrapMode::Extend
 					})
 					.min_size(egui::vec2(if label.is_empty() { 32.0 } else { 0.0 }, 32.0))
-					.corner_radius(6)
-					.stroke(egui::Stroke::new(1.0, colors.border));
+					.corner_radius(design::RADIUS_CONTROL)
+					.stroke(if filled {
+						egui::Stroke::NONE
+					} else {
+						egui::Stroke::new(1.0, colors.border)
+					});
 					if linked {
 						button = button.right_text("   ");
 					}
@@ -358,9 +387,10 @@ impl Components {
 						Some(1) => button.fill(colors.accent),
 						Some(3) => button.fill(colors.positive_fill()),
 						Some(4) => button.fill(colors.danger_fill()),
-						_ => button,
+						_ => button.fill(colors.raised),
 					};
 					let response = ui.add_enabled(enabled_button, button);
+					design::focus_outline(ui, &response, design::RADIUS_CONTROL);
 					if c.label.as_ref().is_none_or(|l| l.is_empty()) {
 						let accessible = component_accessible_label(c);
 						response.widget_info(|| {
@@ -1021,11 +1051,16 @@ fn field(
 ) -> bool {
 	let mut valid = true;
 	ui.push_id((c.id, c.custom_id.clone()), |ui| {
+		let colors = design::palette(ui);
 		if let Some(label) = &c.label {
-			ui.strong(label);
+			ui.label(design::semibold(ui, label, 14.0).color(colors.text_strong));
 		}
 		if let Some(description) = &c.description {
-			ui.small(description);
+			ui.label(
+				egui::RichText::new(description)
+					.size(12.5)
+					.color(colors.muted),
+			);
 		}
 		match c.kind {
 			1 | 18 => {
@@ -1070,19 +1105,40 @@ fn field(
 			}
 			4 => {
 				let value = c.value.get_or_insert_with(String::new);
-				let edit = if c.style == Some(2) {
-					egui::TextEdit::multiline(value).desired_rows(5)
+				let field_id = inputs.id(("field", ui.scope_id().value()));
+				let limit = usize::from(c.max_length.unwrap_or(4000)).min(4000);
+				let placeholder = c.placeholder.as_deref().unwrap_or_default();
+				let response = if c.style == Some(2) {
+					ui.scope(|ui| {
+						ui.visuals_mut().extreme_bg_color = colors.base;
+						ui.visuals_mut().widgets.inactive.bg_stroke =
+							egui::Stroke::new(1.0, colors.border);
+						ui.visuals_mut().widgets.hovered.bg_stroke =
+							egui::Stroke::new(1.0, colors.muted);
+						ui.visuals_mut().widgets.active.bg_stroke =
+							egui::Stroke::new(1.5, colors.accent);
+						ui.add(
+							egui::TextEdit::multiline(value)
+								.desired_rows(5)
+								.id(field_id)
+								.char_limit(limit)
+								.font(egui::FontId::proportional(15.0))
+								.margin(egui::vec2(12.0, 10.0))
+								.hint_text(placeholder)
+								.desired_width(f32::INFINITY),
+						)
+					})
+					.inner
 				} else {
-					egui::TextEdit::singleline(value).align(egui::Align2::LEFT_CENTER)
+					design::input(
+						ui,
+						egui::TextEdit::singleline(value)
+							.align(egui::Align2::LEFT_CENTER)
+							.id(field_id)
+							.char_limit(limit)
+							.hint_text(placeholder),
+					)
 				};
-				let response = ui.add(
-					edit.id(inputs.id(("field", ui.scope_id().value())))
-						.char_limit(usize::from(c.max_length.unwrap_or(4000)).min(4000))
-						.font(egui::FontId::proportional(15.0))
-						.margin(egui::vec2(12.0, 10.0))
-						.hint_text(c.placeholder.as_deref().unwrap_or_default())
-						.desired_width(f32::INFINITY),
-				);
 				inputs.track(&response);
 				let length = value.chars().count();
 				valid = (!c.required && length == 0)
