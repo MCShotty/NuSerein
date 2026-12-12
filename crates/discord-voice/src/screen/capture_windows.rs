@@ -484,7 +484,6 @@ impl Capture {
 		let audio_target = audio.as_ref().map(|_| match settings.source {
 			SourceId::Display(_) => Ok(audio::Target::System),
 			SourceId::Window(_) => resolved_window
-				.clone()
 				.ok_or("The selected application closed; sharing video only")
 				.and_then(audio::Target::application),
 			_ => Err("Application audio isolation is unavailable; sharing video only"),
