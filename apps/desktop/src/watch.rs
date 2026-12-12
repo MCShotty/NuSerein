@@ -88,8 +88,12 @@ pub(super) struct Watch {
 	notice: &'static str,
 	/// GPU texture behind `ui.voice_stream_view`.
 	texture: crate::gpu_video::VideoTexture,
+	window_visible: crate::voice::WindowVisible,
 }
 impl Watch {
+	pub fn set_window_visible(&self, visible: bool) {
+		self.window_visible.set(visible);
+	}
 	pub fn stop(&mut self) {
 		if let Some(output) = self.output.take() {
 			output.cancel();
@@ -377,26 +381,30 @@ impl Watch {
 			if live.task.is_finished() && self.ended.is_none() {
 				self.ended = Some("The stream connection ended");
 			}
-			let hdr = live.hdr.try_lock().ok().and_then(|mut slot| slot.take());
-			if let Some(frame) = hdr {
-				ui.voice_stream_hdr = Some(crate::video::media_view(
-					frame,
-					ui.voice_stream_hdr.as_ref(),
-				));
-				ui.voice_stream_view = None;
-				self.texture = Default::default();
-				self.status = "Watching the stream";
-			}
-			// Uploading copies the planes into GPU staging, so it runs under the slot lock
-			// and the decoder keeps refilling the same allocation.
-			if let Ok(mut slot) = live.frames.try_lock()
-				&& let Some((picture, fresh)) = slot.as_mut()
-				&& std::mem::take(fresh)
-				&& let Some(texture) = self.texture.upload(ctx, "remote-stream", picture.borrow())
-			{
-				ui.voice_stream_hdr = None;
-				ui.voice_stream_view = Some(texture);
-				self.status = "Watching the stream";
+			let window_visible = self.window_visible.is_visible();
+			if window_visible {
+				let hdr = live.hdr.try_lock().ok().and_then(|mut slot| slot.take());
+				if let Some(frame) = hdr {
+					ui.voice_stream_hdr = Some(crate::video::media_view(
+						frame,
+						ui.voice_stream_hdr.as_ref(),
+					));
+					ui.voice_stream_view = None;
+					self.texture = Default::default();
+					self.status = "Watching the stream";
+				}
+				// Uploading copies the planes into GPU staging, so it runs under the slot lock
+				// and the decoder keeps refilling the same allocation.
+				if let Ok(mut slot) = live.frames.try_lock()
+					&& let Some((picture, fresh)) = slot.as_mut()
+					&& std::mem::take(fresh)
+					&& let Some(texture) =
+						self.texture.upload(ctx, "remote-stream", picture.borrow())
+				{
+					ui.voice_stream_hdr = None;
+					ui.voice_stream_view = Some(texture);
+					self.status = "Watching the stream";
+				}
 			}
 		} else {
 			ui.voice_stream_view = None;
@@ -443,6 +451,7 @@ impl Watch {
 		let hdr_slot = hdr.clone();
 		let slot = frames.clone();
 		let wake = ctx.clone();
+		let sink_visible = self.window_visible.clone();
 		let streamer = pending.context.streamer.0;
 		let sink: discord_voice::VideoSink = Arc::new(move |frame: discord_voice::RemoteFrame| {
 			if frame.user != streamer {
@@ -456,7 +465,9 @@ impl Watch {
 					if let Ok(mut slot) = hdr_slot.lock() {
 						*slot = Some(Arc::new(owned));
 					}
-					wake.request_repaint();
+					if sink_visible.is_visible() {
+						wake.request_repaint();
+					}
 				}
 				return;
 			}
@@ -466,6 +477,7 @@ impl Watch {
 			if slot
 				.lock()
 				.is_ok_and(|mut slot| store_frame(&mut slot, frame))
+				&& sink_visible.is_visible()
 			{
 				wake.request_repaint();
 			}
@@ -473,6 +485,7 @@ impl Watch {
 		let (send, events) = watch::channel(None);
 		let (diagnostics_send, diagnostics) = watch::channel(None);
 		let wake = ctx.clone();
+		let status_visible = self.window_visible.clone();
 		let identity = pending.identity;
 		let audio = pending.audio;
 		let task = runtime.spawn(async move {
@@ -487,7 +500,9 @@ impl Watch {
 					let status = match event {
 						Status::Diagnostics(snapshot) => {
 							diagnostics_send.send_replace(Some(snapshot));
-							status_wake.request_repaint();
+							if status_visible.is_visible() {
+								status_wake.request_repaint();
+							}
 							return Ok(());
 						}
 						Status::Connecting => "Connecting to the stream…",
@@ -630,6 +645,7 @@ mod tests {
 				output: None,
 				output_start_failed: false,
 				retiring_output: None,
+				window_visible: Default::default(),
 			};
 			for phase in [
 				voice::Phase::Connected,

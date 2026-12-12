@@ -642,9 +642,25 @@ impl Pending {
 			self.samples.clear();
 			return;
 		}
-		for out in output {
-			*out += self.samples.pop_front().unwrap_or(0.0);
+		let take = self.samples.len().min(FRAME_SAMPLES);
+		if take == 0 {
+			return;
 		}
+		let (first, second) = self.samples.as_slices();
+		let first_take = take.min(first.len());
+		for (dst, &src) in output[..first_take].iter_mut().zip(&first[..first_take]) {
+			*dst += src;
+		}
+		let remaining = take - first_take;
+		if remaining > 0 {
+			for (dst, &src) in output[first_take..take]
+				.iter_mut()
+				.zip(&second[..remaining])
+			{
+				*dst += src;
+			}
+		}
+		self.samples.drain(..take);
 	}
 }
 
@@ -676,6 +692,8 @@ fn run(
 			TICK.saturating_sub(last_tick.elapsed())
 				.as_micros()
 				.div_ceil(1000) as i32
+		} else if initialized && listing.is_none() {
+			50
 		} else {
 			10
 		};

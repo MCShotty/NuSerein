@@ -1698,6 +1698,7 @@ async fn run_stream_inner(
 	let mut signal_window = Instant::now();
 	let mut signal_count = 0u16;
 	let mut packet = [0u8; MAX_PACKET + 1];
+	let mut wire = Vec::with_capacity(MAX_PACKET);
 	let mut tick = tokio::time::interval(Duration::from_millis(20));
 	tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 	let mut sync_secure = false;
@@ -1759,11 +1760,13 @@ async fn run_stream_inner(
 				if history.has_pending() && outgoing.allow_repair(now,rate.target)
 					&& let Some(packet)=history.repair(rtx_ssrc,&mut rtx_sequence,now) {
 					// The original DAVE ciphertext is reused; the transport nonce is always fresh.
-					udp_failures.send(socket,&crypto.seal(&packet.header,&packet.payload)?,"Stream retransmission failed")?;
+					crypto.seal_into(&packet.header,&packet.payload,&mut wire)?;
+					udp_failures.send(socket,&wire,"Stream retransmission failed")?;
 				}
 				let had_picture=!outgoing.is_empty();
 				let sent=send_stream_batch(&mut outgoing,&mut history,now,rate.target,rtx_ssrc!=0,|packet| {
-					udp_failures.send(socket,&crypto.seal(&packet.header,&packet.payload)?,"Stream UDP send failed")
+					crypto.seal_into(&packet.header,&packet.payload,&mut wire)?;
+					udp_failures.send(socket,&wire,"Stream UDP send failed")
 				})?;
 				metrics.finish(crate::diagnostics::Stage::VideoSend,start);
 				if sent==Datagram::Dropped {
@@ -1909,7 +1912,8 @@ async fn run_stream_inner(
 					let mut header=[0;12];header[0]=0x80;header[1]=120;header[2..4].copy_from_slice(&audio_sequence.to_be_bytes());header[4..8].copy_from_slice(&audio_timestamp.to_be_bytes());header[8..12].copy_from_slice(&audio_ssrc.to_be_bytes());
 					let crypto=encryption.as_mut().ok_or("Missing stream transport key")?;
 					let socket=udp.as_ref().ok_or("Missing stream UDP socket")?;
-					udp_failures.send(socket,&crypto.seal_soundshare(&header,&data)?,"Stream audio UDP send failed")?;
+					crypto.seal_soundshare_into(&header,&data,&mut wire)?;
+					udp_failures.send(socket,&wire,"Stream audio UDP send failed")?;
 					metrics.finish(crate::diagnostics::Stage::Encode,start);
 					audio_sequence=audio_sequence.wrapping_add(1);
 				}

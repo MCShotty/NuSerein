@@ -213,7 +213,7 @@ impl GraphicsCaptureApiHandler for Handler {
 						}
 						_ => None,
 					};
-					flags.next_color = now + Duration::from_secs(1);
+					flags.next_color = now + Duration::from_secs(5);
 				}
 				let light = flags
 					.luminance
@@ -438,6 +438,7 @@ impl Capture {
 		}
 		let mut capture = Self::start_video(
 			self.settings,
+			None,
 			self.frames.clone(),
 			self.stop.clone(),
 			self.cancel.clone(),
@@ -469,14 +470,21 @@ impl Capture {
 		if !settings.valid() {
 			return Err("Invalid screen capture settings");
 		}
+		// Resolve a window source once so audio target setup and WGC startup
+		// reuse the same HWND without enumerating all windows twice.
+		let resolved_window = if let SourceId::Window(id) = settings.source {
+			Window::enumerate()
+				.ok()
+				.and_then(|windows| windows.into_iter().find(|window| window_id(window) == id))
+		} else {
+			None
+		};
 		// Resolve before opening capture. The retained process object and repeated
 		// HWND ownership checks prevent a recycled native ID from retargeting audio.
 		let audio_target = audio.as_ref().map(|_| match settings.source {
 			SourceId::Display(_) => Ok(audio::Target::System),
-			SourceId::Window(id) => Window::enumerate()
-				.map_err(|_| "Application audio is unavailable; sharing video only")?
-				.into_iter()
-				.find(|window| window_id(window) == id)
+			SourceId::Window(_) => resolved_window
+				.clone()
 				.ok_or("The selected application closed; sharing video only")
 				.and_then(audio::Target::application),
 			_ => Err("Application audio isolation is unavailable; sharing video only"),
@@ -484,6 +492,7 @@ impl Capture {
 
 		let mut capture = Self::start_video(
 			settings,
+			resolved_window,
 			frames,
 			stop.clone(),
 			cancel.clone(),
@@ -524,6 +533,7 @@ impl Capture {
 	#[allow(clippy::too_many_arguments)] // Shared state for normal, refresh and probe entry points.
 	fn start_video(
 		settings: CaptureSettings,
+		resolved_window: Option<Window>,
 		frames: SyncSender<CapturedFrame>,
 		stop: Arc<AtomicBool>,
 		cancel: Arc<AtomicBool>,
@@ -557,11 +567,14 @@ impl Capture {
 				)
 			}
 			SourceId::Window(id) => {
-				let window = Window::enumerate()
-					.map_err(|_| "Windows could not be enumerated")?
-					.into_iter()
-					.find(|window| window_id(window) == id)
-					.ok_or("Selected window is no longer available")?;
+				let window = match resolved_window {
+					Some(window) => window,
+					None => Window::enumerate()
+						.map_err(|_| "Windows could not be enumerated")?
+						.into_iter()
+						.find(|window| window_id(window) == id)
+						.ok_or("Selected window is no longer available")?,
+				};
 				start_item(
 					settings,
 					window,
@@ -590,6 +603,7 @@ impl Capture {
 	) -> Result<Self, &'static str> {
 		Self::start_video(
 			settings,
+			None,
 			frames,
 			stop.clone(),
 			stop,
@@ -676,7 +690,7 @@ where
 		interval: Duration::from_secs_f64(1.0 / f64::from(settings.fps)),
 		luminance,
 		source: settings.source,
-		next_color: Instant::now() + Duration::from_secs(1),
+		next_color: Instant::now() + Duration::from_secs(5),
 		settings,
 		adapter,
 		gpu,

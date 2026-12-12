@@ -346,11 +346,26 @@ impl Frame {
 		max_width: u32,
 		max_height: u32,
 	) -> Result<Option<image::RgbaImage>, &'static str> {
+		let mut scratch = Vec::new();
+		self.preview_into(max_width, max_height, &mut scratch)
+	}
+	pub fn preview_into(
+		&self,
+		max_width: u32,
+		max_height: u32,
+		pixels: &mut Vec<u8>,
+	) -> Result<Option<image::RgbaImage>, &'static str> {
 		if max_width == 0 || max_height == 0 || max_width > 640 || max_height > 360 {
 			return Err(FAILED);
 		}
-		// The temporary is thumbnail-sized even for half-float HDR input.
-		let mut pixels = vec![0; max_width as usize * max_height as usize * 8];
+		let bytes_per_pixel = if self.description.format == 1 { 8 } else { 4 };
+		let required = max_width as usize * max_height as usize * bytes_per_pixel;
+		if pixels.len() < required {
+			pixels
+				.try_reserve_exact(required - pixels.len())
+				.map_err(|_| FAILED)?;
+			pixels.resize(required, 0);
+		}
 		let mut description = NativeDescription::default();
 		// SAFETY: Native code never writes beyond this bounded output allocation.
 		match unsafe {
@@ -359,7 +374,7 @@ impl Frame {
 				max_width,
 				max_height,
 				pixels.as_mut_ptr(),
-				pixels.len(),
+				required,
 				&mut description,
 			)
 		} {

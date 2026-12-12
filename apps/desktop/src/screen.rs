@@ -95,8 +95,15 @@ pub(super) struct Screen {
 	sequence: u64,
 	status: &'static str,
 	failure: Option<&'static str>,
+	window_visible: crate::voice::WindowVisible,
 }
 impl Screen {
+	pub fn set_window_visible(&self, visible: bool) {
+		self.window_visible.set(visible);
+		if !visible && let Some(live) = &self.live {
+			live.worker.set_preview_visible(false);
+		}
+	}
 	pub fn stop(&mut self) {
 		self.cleanup = self.context().or(self.cleanup);
 		self.pending = None;
@@ -476,8 +483,13 @@ impl Screen {
 		let mut failure = None;
 		if let Some(live) = &mut self.live {
 			// Supervision must still run when no preview, audio or native output
-			// can wake the UI. The timer exists only for this live share.
-			ctx.request_repaint_after(Duration::from_millis(250));
+			// can wake the UI. The timer exists only for this live share, and backs
+			// off while hidden/minimized to avoid unnecessary UI wakeups during gameplay.
+			ctx.request_repaint_after(if self.window_visible.is_visible() {
+				Duration::from_millis(250)
+			} else {
+				Duration::from_secs(1)
+			});
 			if let Some(snapshot) = live.diagnostics.borrow_and_update().as_ref() {
 				ui.voice_diagnostics.update(
 					(
@@ -510,14 +522,17 @@ impl Screen {
 			self.fail(error);
 		}
 		if let Some(live) = &self.live {
-			let preview_visible = ui.screen.preview_requested(ctx);
+			let preview_visible =
+				self.window_visible.is_visible() && ui.screen.preview_requested(ctx);
 			live.worker.set_preview_visible(preview_visible);
 			// A picture queued before hiding is retired without a conversion or
 			// texture upload. Capture/encoding are independent of local preview demand.
 			if let Some(frame) = live.worker.take_preview()
 				&& preview_visible
 			{
-				let image = egui::ColorImage::from_rgba_unmultiplied(
+				// Screen preview pixels are always opaque (alpha == 255), so premultiplied
+				// construction avoids a per-pixel sRGB premultiplication pass over 640x360.
+				let image = egui::ColorImage::from_rgba_premultiplied(
 					[frame.width() as usize, frame.height() as usize],
 					frame.as_raw(),
 				);
@@ -619,6 +634,7 @@ impl Screen {
 		let (send, events) = watch::channel(None);
 		let (diagnostics_send, diagnostics) = watch::channel(None);
 		let wake = ctx.clone();
+		let status_visible = self.window_visible.clone();
 		let identity = pending.identity;
 		let task = runtime.spawn(async move {
 			let (status_send, status_wake) = (send.clone(), wake.clone());
@@ -626,7 +642,9 @@ impl Screen {
 				let status = match event {
 					Status::Diagnostics(snapshot) => {
 						diagnostics_send.send_replace(Some(snapshot));
-						status_wake.request_repaint();
+						if status_visible.is_visible() {
+							status_wake.request_repaint();
+						}
 						return Ok(());
 					}
 					Status::Connecting => "Connecting screen-share transport…",

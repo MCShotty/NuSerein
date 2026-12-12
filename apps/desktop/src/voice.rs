@@ -400,6 +400,24 @@ struct Rejoin {
 	camera: bool,
 }
 
+/// Shared visibility flag updated from the desktop window/tray state; defaults to
+/// visible so headless unit tests exercise normal UI update paths.
+#[derive(Clone)]
+pub(crate) struct WindowVisible(Arc<std::sync::atomic::AtomicBool>);
+impl Default for WindowVisible {
+	fn default() -> Self {
+		Self(Arc::new(std::sync::atomic::AtomicBool::new(true)))
+	}
+}
+impl WindowVisible {
+	pub(crate) fn is_visible(&self) -> bool {
+		self.0.load(std::sync::atomic::Ordering::Acquire)
+	}
+	pub(crate) fn set(&self, visible: bool) {
+		self.0.store(visible, std::sync::atomic::Ordering::Release);
+	}
+}
+
 #[derive(Default)]
 pub struct Voice {
 	/// Captured from the running renderer; saved GPU changes apply after restart.
@@ -421,8 +439,10 @@ pub struct Voice {
 	early_effects: Vec<EarlyEffect>,
 	device_scan: Option<mpsc::Receiver<Result<discord_voice::audio::DeviceList, &'static str>>>,
 	camera_scan: Option<mpsc::Receiver<Result<discord_voice::camera::DeviceList, &'static str>>>,
-	/// Remote camera textures behind `ui.voice_remote_video`, by user.
-	remote_textures: Vec<(Id, crate::gpu_video::VideoTexture)>,
+	/// Remote camera textures behind `ui.voice_remote_video`, by user (with cached texture label).
+	remote_textures: Vec<(Id, String, crate::gpu_video::VideoTexture)>,
+	/// Shared desktop window visibility; false when minimized or hidden to tray.
+	window_visible: WindowVisible,
 	/// A joined call failed; the next poll plays the leave cue a hangup would.
 	leave_cue: bool,
 	rejoin: Option<Rejoin>,
@@ -439,6 +459,12 @@ struct EarlyEffect {
 	received: Instant,
 }
 impl Voice {
+	pub fn set_window_visible(&self, visible: bool) {
+		self.window_visible.set(visible);
+		self.screen.set_window_visible(visible);
+		self.watch.set_window_visible(visible);
+	}
+
 	#[allow(clippy::field_reassign_with_default)] // Voice owns Drop-managed workers.
 	pub fn for_adapter(adapter: model::VideoAdapter) -> Self {
 		let mut voice = Self::default();
@@ -1442,83 +1468,97 @@ impl Voice {
 					ctx.request_repaint();
 				}
 			}
-			let hdr = live
-				.remote_hdr
-				.try_lock()
-				.map(|mut slot| std::mem::take(&mut *slot))
-				.unwrap_or_default();
-			for (user, frame) in hdr {
-				self.remote_textures.retain(|(owner, _)| owner.0 != user);
-				let view = crate::video::media_view(
-					frame,
-					ui.voice_remote_hdr
-						.iter()
+			let window_visible = self.window_visible.is_visible();
+			if window_visible {
+				let hdr = live
+					.remote_hdr
+					.try_lock()
+					.map(|mut slot| std::mem::take(&mut *slot))
+					.unwrap_or_default();
+				for (user, frame) in hdr {
+					self.remote_textures.retain(|(owner, _, _)| owner.0 != user);
+					let view = crate::video::media_view(
+						frame,
+						ui.voice_remote_hdr
+							.iter()
+							.find(|(owner, _)| owner.0 == user)
+							.map(|(_, view)| view),
+					);
+					ui.voice_remote_video.retain(|(owner, _)| owner.0 != user);
+					if let Some((_, picture)) = ui
+						.voice_remote_hdr
+						.iter_mut()
 						.find(|(owner, _)| owner.0 == user)
-						.map(|(_, view)| view),
-				);
-				ui.voice_remote_video.retain(|(owner, _)| owner.0 != user);
-				if let Some((_, picture)) = ui
-					.voice_remote_hdr
-					.iter_mut()
-					.find(|(owner, _)| owner.0 == user)
-				{
-					*picture = view;
-				} else if ui.voice_remote_hdr.len() < MAX_REMOTE_VIDEO {
-					ui.voice_remote_hdr.push((Id(user), view));
-				}
-			}
-			// Uploading is a plane copy into GPU staging, so it runs under the slot lock
-			// instead of cloning each picture out first.
-			if let Ok(mut slot) = live.remote_video.try_lock() {
-				for (user, picture, dirty) in slot.iter_mut() {
-					if !std::mem::take(dirty) {
-						continue;
+					{
+						*picture = view;
+					} else if ui.voice_remote_hdr.len() < MAX_REMOTE_VIDEO {
+						ui.voice_remote_hdr.push((Id(user), view));
 					}
-					let user = Id(*user);
-					ui.voice_remote_hdr.retain(|(owner, _)| *owner != user);
-					let index = match self.remote_textures.iter().position(|(id, _)| *id == user) {
-						Some(index) => index,
-						None if self.remote_textures.len() < MAX_REMOTE_VIDEO => {
-							self.remote_textures.push((user, Default::default()));
-							self.remote_textures.len() - 1
+				}
+				// Uploading is a plane copy into GPU staging, so it runs under the slot lock
+				// instead of cloning each picture out first.
+				if let Ok(mut slot) = live.remote_video.try_lock() {
+					for (user, picture, dirty) in slot.iter_mut() {
+						if !std::mem::take(dirty) {
+							continue;
 						}
-						None => continue,
-					};
-					let name = format!("remote-camera-{}", user.0);
-					let Some(texture) =
-						self.remote_textures[index]
-							.1
-							.upload(ctx, &name, picture.borrow())
-					else {
-						continue;
-					};
-					match ui.voice_remote_video.iter_mut().find(|(id, _)| *id == user) {
-						Some((_, shown)) => *shown = texture,
-						None => ui.voice_remote_video.push((user, texture)),
+						let user = Id(*user);
+						ui.voice_remote_hdr.retain(|(owner, _)| *owner != user);
+						let index = match self
+							.remote_textures
+							.iter()
+							.position(|(id, _, _)| *id == user)
+						{
+							Some(index) => index,
+							None if self.remote_textures.len() < MAX_REMOTE_VIDEO => {
+								self.remote_textures.push((
+									user,
+									format!("remote-camera-{}", user.0),
+									Default::default(),
+								));
+								self.remote_textures.len() - 1
+							}
+							None => continue,
+						};
+						let (_, name, video_texture) = &mut self.remote_textures[index];
+						let Some(texture) = video_texture.upload(ctx, name, picture.borrow())
+						else {
+							continue;
+						};
+						match ui.voice_remote_video.iter_mut().find(|(id, _)| *id == user) {
+							Some((_, shown)) => *shown = texture,
+							None => ui.voice_remote_video.push((user, texture)),
+						}
 					}
 				}
 			}
 			// Cameras announced off, or participants who left, release their textures.
-			let visible: Vec<Id> = state
-				.voice
-				.active
-				.as_ref()
-				.map(|call| {
-					call.participants
-						.iter()
-						.filter(|participant| participant.video)
-						.map(|participant| participant.user)
-						.collect()
-				})
-				.unwrap_or_default();
-			ui.voice_remote_video.retain(|(id, _)| visible.contains(id));
-			ui.voice_remote_hdr.retain(|(id, _)| visible.contains(id));
-			if let Ok(mut frames) = live.remote_hdr.lock() {
-				frames.retain(|(id, _)| visible.contains(&Id(*id)));
-			}
-			self.remote_textures.retain(|(id, _)| visible.contains(id));
-			if let Ok(mut pictures) = live.remote_video.try_lock() {
-				pictures.retain(|(id, _, _)| visible.contains(&Id(*id)));
+			let has_remote_state = !ui.voice_remote_video.is_empty()
+				|| !ui.voice_remote_hdr.is_empty()
+				|| !self.remote_textures.is_empty();
+			if has_remote_state {
+				let visible: Vec<Id> = state
+					.voice
+					.active
+					.as_ref()
+					.map(|call| {
+						call.participants
+							.iter()
+							.filter(|participant| participant.video)
+							.map(|participant| participant.user)
+							.collect()
+					})
+					.unwrap_or_default();
+				ui.voice_remote_video.retain(|(id, _)| visible.contains(id));
+				ui.voice_remote_hdr.retain(|(id, _)| visible.contains(id));
+				if let Ok(mut frames) = live.remote_hdr.try_lock() {
+					frames.retain(|(id, _)| visible.contains(&Id(*id)));
+				}
+				self.remote_textures
+					.retain(|(id, _, _)| visible.contains(id));
+				if let Ok(mut pictures) = live.remote_video.try_lock() {
+					pictures.retain(|(id, _, _)| visible.contains(&Id(*id)));
+				}
 			}
 		}
 		if failure.is_none()
@@ -1889,6 +1929,7 @@ impl Voice {
 			let receive = std::sync::Arc::new(std::sync::Mutex::new(None));
 			let preview = receive.clone();
 			let wake = ctx.clone();
+			let preview_visible = self.window_visible.clone();
 			let on_frame = std::sync::Arc::new(move |frame: discord_voice::camera::Frame| {
 				queue_camera_frame(
 					&send,
@@ -1904,7 +1945,8 @@ impl Voice {
 						data: frame.data,
 					},
 				);
-				if let Ok(mut slot) = preview.try_lock()
+				if preview_visible.is_visible()
+					&& let Ok(mut slot) = preview.try_lock()
 					&& store_camera_frame(
 						&mut slot,
 						&frame.rgb,
@@ -1937,24 +1979,26 @@ impl Voice {
 				}
 			}
 		}
-		let image = self.camera_preview.as_ref().and_then(|preview| {
-			let mut preview = preview.try_lock().ok()?;
-			let (image, dirty) = preview.as_mut()?;
-			std::mem::take(dirty).then(|| image.clone())
-		});
-		if let Some(image) = image {
-			if let Some(texture) = &mut ui.voice_camera_preview {
-				texture.set(image, egui::TextureOptions::LINEAR);
-			} else {
-				ui.voice_camera_preview =
-					Some(ctx.load_texture("local-camera", image, egui::TextureOptions::LINEAR));
-				let cue = model::notification_preferences::Sound::CameraOn;
-				if ui.notification_options.allows(cue) {
-					ui.notification_preview = Some(cue);
-					ctx.request_repaint();
+		if self.window_visible.is_visible() {
+			let image = self.camera_preview.as_ref().and_then(|preview| {
+				let mut preview = preview.try_lock().ok()?;
+				let (image, dirty) = preview.as_mut()?;
+				std::mem::take(dirty).then(|| image.clone())
+			});
+			if let Some(image) = image {
+				if let Some(texture) = &mut ui.voice_camera_preview {
+					texture.set(image, egui::TextureOptions::LINEAR);
+				} else {
+					ui.voice_camera_preview =
+						Some(ctx.load_texture("local-camera", image, egui::TextureOptions::LINEAR));
+					let cue = model::notification_preferences::Sound::CameraOn;
+					if ui.notification_options.allows(cue) {
+						ui.notification_preview = Some(cue);
+						ctx.request_repaint();
+					}
 				}
+				ui.voice_camera_status = "Camera on · local preview";
 			}
-			ui.voice_camera_status = "Camera on · local preview";
 		}
 		None
 	}
@@ -2026,6 +2070,7 @@ impl Voice {
 		let hdr = remote_hdr.clone();
 		let pictures = remote_video.clone();
 		let picture_wake = ctx.clone();
+		let picture_visible = self.window_visible.clone();
 		let sink: discord_voice::VideoSink = Arc::new(move |frame: discord_voice::RemoteFrame| {
 			if let Some((picture, data)) = frame.picture.hdr() {
 				if let Ok(owned) = platform::video::ffmpeg::Frame::copy(picture, data)
@@ -2040,7 +2085,9 @@ impl Voice {
 					if let Ok(mut pictures) = pictures.lock() {
 						pictures.retain(|(user, _, _)| *user != frame.user);
 					}
-					picture_wake.request_repaint();
+					if picture_visible.is_visible() {
+						picture_wake.request_repaint();
+					}
 				}
 				return;
 			}
@@ -2050,6 +2097,7 @@ impl Voice {
 			if pictures
 				.lock()
 				.is_ok_and(|mut pictures| store_remote_frame(&mut pictures, frame))
+				&& picture_visible.is_visible()
 			{
 				picture_wake.request_repaint();
 			}
@@ -2089,6 +2137,7 @@ impl Voice {
 		let transport_effects = effects.clone();
 		let transport_failure = failure.clone();
 		let wake = ctx.clone();
+		let status_visible = self.window_visible.clone();
 		let task = runtime.spawn(async move {
 			let status = send.clone();
 			let status_wake = wake.clone();
@@ -2109,7 +2158,9 @@ impl Voice {
 					let notice = match event {
 						Status::Diagnostics(snapshot) => {
 							diagnostics_send.send_replace(Some(snapshot));
-							status_wake.request_repaint();
+							if status_visible.is_visible() {
+								status_wake.request_repaint();
+							}
 							return Ok(());
 						}
 						Status::TransportReady => Notice::TransportReady(negotiation_revision),
@@ -2130,7 +2181,9 @@ impl Voice {
 						}
 						Status::Speaking(users) => {
 							speaking.send_replace(*users);
-							status_wake.request_repaint();
+							if status_visible.is_visible() {
+								status_wake.request_repaint();
+							}
 							return Ok(());
 						}
 					};
@@ -2477,7 +2530,9 @@ mod tests {
 			failure: Arc::new(OnceLock::new()),
 			started: Instant::now(),
 		});
-		manager.remote_textures.push((Id(7), Default::default()));
+		manager
+			.remote_textures
+			.push((Id(7), String::from("remote-camera-7"), Default::default()));
 		manager.stop();
 		assert!(manager.mic_preview.is_none() && manager.retiring.is_some());
 		assert!(manager.remote_textures.is_empty());
