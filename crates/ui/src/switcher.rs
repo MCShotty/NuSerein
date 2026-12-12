@@ -6,6 +6,11 @@ use std::collections::HashSet;
 const QUERY_CHARS: usize = 128;
 const QUERY_BYTES: usize = QUERY_CHARS * 4;
 const RESULTS: usize = 20;
+const SWITCHER_MODAL_ID: &str = "conversation-switcher";
+
+pub(crate) fn modal_layer() -> egui::LayerId {
+	egui::LayerId::new(egui::Order::Foreground, egui::Id::unique(SWITCHER_MODAL_ID))
+}
 
 #[derive(Default)]
 pub(super) struct Switcher {
@@ -589,7 +594,7 @@ impl Switcher {
 		let colors = design::palette_for(ctx);
 		let narrow = ctx.content_rect().width() < 420.0;
 		let margin: i8 = if narrow { 12 } else { 16 };
-		let modal = egui::Modal::new(egui::Id::unique("conversation-switcher")).frame(
+		let modal = egui::Modal::new(egui::Id::unique(SWITCHER_MODAL_ID)).frame(
 			egui::Frame::new()
 				.fill(colors.chat)
 				.stroke(egui::Stroke::new(1.0, colors.border))

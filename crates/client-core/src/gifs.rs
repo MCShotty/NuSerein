@@ -354,8 +354,16 @@ impl State {
 				);
 				if !self.gifs.favorites_restored {
 					for url in &previous_remote {
-						if !self.gifs.sync_remote.contains(url)
-							&& !self.gifs.sync_removed_before_restore.contains(url)
+						if !self
+							.gifs
+							.sync_remote
+							.iter()
+							.any(|remote| same_gif_url(remote, url))
+							&& !self
+								.gifs
+								.sync_removed_before_restore
+								.iter()
+								.any(|removed| same_gif_url(removed, url))
 						{
 							if self.gifs.sync_removed_before_restore.len() == MAX_GIF_FAVORITES {
 								self.gifs.sync_restore_ambiguous = true;
@@ -456,8 +464,10 @@ impl State {
 			let mut restored = Vec::<Gif>::new();
 			for gif in favorites {
 				if restored.len() < MAX_GIF_FAVORITES
-					&& gif.valid() && !removed.contains(&gif.url)
-					&& !restored.iter().any(|known| known.url == gif.url)
+					&& gif.valid() && !removed.iter().any(|url| same_gif_url(url, &gif.url))
+					&& !restored
+						.iter()
+						.any(|known| same_gif_url(&known.url, &gif.url))
 				{
 					restored.push(gif);
 				}
@@ -480,8 +490,10 @@ impl State {
 		let mut restored: Vec<Gif> = Vec::with_capacity(favorites.len().min(MAX_GIF_FAVORITES));
 		for gif in favorites {
 			if gif.valid()
-				&& !removed.contains(&gif.url)
-				&& !restored.iter().any(|known| known.url == gif.url)
+				&& !removed.iter().any(|url| same_gif_url(url, &gif.url))
+				&& !restored
+					.iter()
+					.any(|known| same_gif_url(&known.url, &gif.url))
 				&& restored.len() < MAX_GIF_FAVORITES
 			{
 				restored.push(gif);
@@ -503,7 +515,10 @@ fn merge_early_edits(mut current: Vec<Gif>, restored: Vec<Gif>) -> Vec<Gif> {
 		if current.len() == MAX_GIF_FAVORITES {
 			break;
 		}
-		if !current.iter().any(|known| known.url == gif.url) {
+		if !current
+			.iter()
+			.any(|known| same_gif_url(&known.url, &gif.url))
+		{
 			current.push(gif);
 		}
 	}
@@ -514,13 +529,18 @@ fn merge_early_edits(mut current: Vec<Gif>, restored: Vec<Gif>) -> Vec<Gif> {
 /// Better local still previews replace metadata at the same position, never the saved ordering.
 fn merge_favorites(local: Vec<Gif>, remote: Vec<Gif>, previous_remote: &[String]) -> Vec<Gif> {
 	let local_only = |gif: &&Gif| {
-		!previous_remote.contains(&gif.url) && !remote.iter().any(|other| other.url == gif.url)
+		!previous_remote
+			.iter()
+			.any(|url| same_gif_url(url, &gif.url))
+			&& !remote
+				.iter()
+				.any(|other| same_gif_url(&other.url, &gif.url))
 	};
 	let reserved = local.iter().filter(local_only).count();
 	let mut merged = Vec::with_capacity(MAX_GIF_FAVORITES);
 	for gif in remote.iter().take(MAX_GIF_FAVORITES - reserved) {
 		let still = local.iter().find(|known| {
-			known.url == gif.url
+			same_gif_url(&known.url, &gif.url)
 				&& model::valid_gif_preview(&known.preview)
 				&& !model::valid_gif_preview(&gif.preview)
 		});

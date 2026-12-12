@@ -346,6 +346,30 @@ impl MemberChunks {
 		self.bytes
 	}
 
+	pub(crate) fn remove_chunk(&mut self, start: usize) -> bool {
+		if let Some(removed) = self.chunks.remove(&start) {
+			let removed_bytes: usize = removed.iter().flatten().map(MemberSlot::bytes).sum();
+			self.bytes = self.bytes.saturating_sub(removed_bytes);
+			true
+		} else {
+			false
+		}
+	}
+
+	pub(crate) fn patch_slots(&mut self, mut f: impl FnMut(&mut Option<MemberSlot>)) {
+		for slots in self.chunks.values_mut() {
+			for slot in slots {
+				let old_bytes = slot.as_ref().map_or(0, MemberSlot::bytes);
+				f(slot);
+				let new_bytes = slot.as_ref().map_or(0, MemberSlot::bytes);
+				self.bytes = self
+					.bytes
+					.saturating_sub(old_bytes)
+					.saturating_add(new_bytes);
+			}
+		}
+	}
+
 	fn merge(&mut self, list: &MemberList) {
 		if !list.lazy {
 			return;
@@ -371,13 +395,14 @@ impl MemberChunks {
 					.or_insert_with(|| vec![None; MEMBER_CHUNK]);
 				let relative = absolute - start;
 				if relative < chunk.len() {
+					let cloned = slot.clone();
 					let old_bytes = chunk[relative].as_ref().map_or(0, MemberSlot::bytes);
-					let new_bytes = slot.as_ref().map_or(0, MemberSlot::bytes);
+					let new_bytes = cloned.as_ref().map_or(0, MemberSlot::bytes);
 					self.bytes = self
 						.bytes
 						.saturating_sub(old_bytes)
 						.saturating_add(new_bytes);
-					chunk[relative] = slot.clone();
+					chunk[relative] = cloned;
 				}
 			}
 		}
@@ -407,10 +432,7 @@ impl MemberChunks {
 			else {
 				break;
 			};
-			if let Some(removed) = self.chunks.remove(&victim) {
-				let removed_bytes: usize = removed.iter().flatten().map(MemberSlot::bytes).sum();
-				self.bytes = self.bytes.saturating_sub(removed_bytes);
-			}
+			self.remove_chunk(victim);
 		}
 	}
 }

@@ -255,8 +255,10 @@ pub(crate) struct Assembler {
 	started: bool,
 	// Preserve loss across frame resets until Receivers schedules recovery.
 	lost: bool,
-	// Only packets of the current picture; the next timestamp expires missing fragments.
+	// Only packets of one picture (in-progress or waiting for frame start); a newer
+	// timestamp expires missing fragments.
 	pending: Vec<(u16, bool, Vec<u8>)>,
+	pending_timestamp: Option<u32>,
 	pending_bytes: usize,
 	incoming: super::diagnostics::Incoming,
 	complete: u64,
@@ -264,6 +266,11 @@ pub(crate) struct Assembler {
 	queue_drops: u64,
 }
 impl Assembler {
+	fn clear_pending(&mut self) {
+		self.pending.clear();
+		self.pending_timestamp = None;
+		self.pending_bytes = 0;
+	}
 	/// Feed one packet; returns a complete access unit when the marker closes an intact frame.
 	pub fn push(
 		&mut self,
@@ -273,11 +280,38 @@ impl Assembler {
 		payload: &[u8],
 	) -> Option<Vec<u8>> {
 		if let Some(expected) = self.next_sequence {
-			let distance = sequence.wrapping_sub(expected);
+			let mut distance = sequence.wrapping_sub(expected);
 			if distance >= 32768 {
 				return None;
 			} // Duplicate or late retransmission.
-			if distance != 0 && self.started && timestamp == self.timestamp {
+			if distance != 0
+				&& !self.started
+				&& self
+					.pending_timestamp
+					.is_some_and(|pending_timestamp| pending_timestamp != timestamp)
+			{
+				// Buffered packets belonged to an earlier picture whose start never arrived.
+				self.lost = true;
+				if let Some(after_pending) = self
+					.pending
+					.iter()
+					.map(|(seq, _, _)| *seq)
+					.max_by_key(|seq| seq.wrapping_sub(expected))
+					.map(|seq| seq.wrapping_add(1))
+					&& sequence.wrapping_sub(after_pending) < 32768
+				{
+					self.next_sequence = Some(after_pending);
+					distance = sequence.wrapping_sub(after_pending);
+				}
+				self.clear_pending();
+			}
+			let same_picture = if self.started {
+				timestamp == self.timestamp
+			} else {
+				self.pending_timestamp
+					.is_none_or(|pending_timestamp| pending_timestamp == timestamp)
+			};
+			if distance != 0 && same_picture {
 				if self.pending.iter().any(|(seq, _, _)| *seq == sequence) {
 					return None;
 				}
@@ -287,19 +321,21 @@ impl Assembler {
 					&& self.pending_bytes + payload.len() <= 256 * 1024
 				{
 					self.pending_bytes += payload.len();
+					self.pending_timestamp = Some(timestamp);
 					self.pending.push((sequence, marker, payload.to_vec()));
 					return None;
 				}
-				self.pending.clear();
-				self.pending_bytes = 0;
+				self.clear_pending();
 			}
 		}
-		if timestamp != self.timestamp {
-			self.pending.clear();
-			self.pending_bytes = 0;
+		if self
+			.pending_timestamp
+			.is_some_and(|pending_timestamp| pending_timestamp != timestamp)
+		{
+			self.clear_pending();
 		}
 		let mut complete = self.push_ordered(sequence, timestamp, marker, payload);
-		while complete.is_none() {
+		while complete.is_none() && self.started {
 			let Some(index) = self
 				.pending
 				.iter()
@@ -309,7 +345,13 @@ impl Assembler {
 			};
 			let (seq, marker, payload) = self.pending.swap_remove(index);
 			self.pending_bytes -= payload.len();
+			if self.pending.is_empty() {
+				self.pending_timestamp = None;
+			}
 			complete = self.push_ordered(seq, timestamp, marker, &payload);
+		}
+		if complete.is_some() || !self.started {
+			self.clear_pending();
 		}
 		complete
 	}
@@ -1237,8 +1279,10 @@ impl Backend {
 							}
 						}
 						Err(error) => {
-							admission_error = Some(error);
-							Err("Unsafe video profile")
+							if error != platform::video::INVALID {
+								admission_error = Some(error);
+							}
+							Err(error)
 						}
 					}
 				};
@@ -2491,6 +2535,64 @@ mod tests {
 		assert!(huge.push(sequence, 1, true, &chunk).is_none());
 	}
 	#[test]
+	fn out_of_order_frame_start_reassembles_and_completion_clears_stale_pending() {
+		let mut assembler = Assembler::default();
+		// Complete frame N first so next_sequence is N + 1 and started == false.
+		assert_eq!(
+			assembler.push(10, 900, true, &[0x65, 1]).unwrap(),
+			vec![0, 0, 0, 1, 0x65, 1]
+		);
+		assert!(!assembler.lost);
+
+		// Frame T2 arrives out of order at frame start: [N+2, N+1(first), N+3(marker)].
+		let start = [0x7c, 0x85, 1, 2];
+		let middle = [0x7c, 0x05, 3, 4];
+		let end = [0x7c, 0x45, 5];
+		assert!(assembler.push(12, 1800, false, &middle).is_none());
+		assert!(assembler.push(11, 1800, false, &start).is_none());
+		let frame = assembler.push(13, 1800, true, &end).unwrap();
+		assert_eq!(frame, vec![0, 0, 0, 1, 0x65, 1, 2, 3, 4, 5]);
+		assert!(!assembler.lost);
+		assert!(assembler.pending.is_empty());
+		assert_eq!(assembler.pending_bytes, 0);
+		assert_eq!(assembler.pending_timestamp, None);
+
+		// Reversed two-packet frame [N+2(marker), N+1(first)] with a stale extra packet
+		// at N+3 for the same timestamp: completion must clear pending state.
+		assert!(assembler.push(16, 2700, false, &[0x41, 9]).is_none());
+		assert!(assembler.push(15, 2700, true, &[0x7c, 0x45, 8]).is_none());
+		let frame = assembler.push(14, 2700, false, &[0x7c, 0x85, 7]).unwrap();
+		assert_eq!(frame, vec![0, 0, 0, 1, 0x65, 7, 8]);
+		assert!(!assembler.lost);
+		assert!(assembler.pending.is_empty());
+		assert_eq!(assembler.pending_bytes, 0);
+		assert_eq!(assembler.pending_timestamp, None);
+
+		// Sequence wrap-around across u16::MAX at frame start.
+		let mut wrapped = Assembler::default();
+		assert!(wrapped.push(u16::MAX - 1, 900, true, &[0x65, 1]).is_some());
+		assert!(wrapped.push(0, 1800, false, &[0x7c, 0x05, 2]).is_none());
+		assert!(wrapped.push(1, 1800, true, &[0x7c, 0x45, 3]).is_none());
+		let frame = wrapped
+			.push(u16::MAX, 1800, false, &[0x7c, 0x85, 1])
+			.unwrap();
+		assert_eq!(frame, vec![0, 0, 0, 1, 0x65, 1, 2, 3]);
+		assert!(!wrapped.lost);
+	}
+	#[test]
+	fn malformed_hevc_or_av1_inspect_failure_is_recoverable() {
+		use model::voice_settings::VideoCodec;
+		let mut scratch = Vec::new();
+		for codec in [VideoCodec::H265, VideoCodec::Av1] {
+			let mut decoder = Backend::ffmpeg(codec, false, None).expect("software decoder");
+			assert_eq!(
+				decoder.decode(&[], 0, &mut scratch),
+				Err(DecodeError::Failed),
+				"corrupt {codec:?} packet should not permanently terminate playback"
+			);
+		}
+	}
+	#[test]
 	fn packet_loss_requests_a_keyframe_before_accepting_predictions() {
 		for missing_marker in [false, true] {
 			let mut receivers = Receivers::default();
@@ -2498,18 +2600,26 @@ mod tests {
 			assert!(receivers.push(700, 1, 900, true, &[0x65, 1]).is_some());
 			assert!(receivers.accept(7, true));
 			assert!(receivers.keyframe_requests().next().is_none());
-			if missing_marker {
+			let next = if missing_marker {
 				assert!(receivers.push(700, 2, 1800, false, &[0x41, 1]).is_none());
 				// A new timestamp exposes an unfinished prior picture even without a sequence gap.
 				assert!(receivers.push(700, 3, 2700, true, &[0x41, 2]).is_some());
+				4
 			} else {
+				// Sequence 3 waits in case sequence 2 was reordered; a newer timestamp confirms loss.
 				assert!(receivers.push(700, 3, 1800, true, &[0x41, 1]).is_none());
-			}
+				assert!(receivers.push(700, 4, 2700, true, &[0x41, 2]).is_some());
+				5
+			};
 			assert_eq!(receivers.keyframe_requests().collect::<Vec<_>>(), vec![700]);
 			assert!(!receivers.accept(7, false));
-			assert!(receivers.push(700, 4, 3600, true, &[0x41, 3]).is_some());
+			assert!(receivers.push(700, next, 3600, true, &[0x41, 3]).is_some());
 			assert!(!receivers.accept(7, false));
-			assert!(receivers.push(700, 5, 4500, true, &[0x65, 4]).is_some());
+			assert!(
+				receivers
+					.push(700, next + 1, 4500, true, &[0x65, 4])
+					.is_some()
+			);
 			assert!(receivers.accept(7, true));
 			assert!(receivers.keyframe_requests().next().is_none());
 			assert!(receivers.accept(7, false));
@@ -2521,10 +2631,11 @@ mod tests {
 			assert!(receivers.push(999, 1, 900, true, &[0x65, 1]).is_none());
 			assert!(receivers.push(700, 1, 900, true, &[0x65, 1]).is_some());
 			assert!(receivers.push(700, 3, 1800, true, &[0x41, 1]).is_none());
+			assert!(receivers.push(700, 4, 2700, true, &[0x41, 2]).is_some());
 			let stats = receivers.take_stats();
 			assert_eq!(
 				(stats.unknown_ssrc, stats.incomplete, stats.complete),
-				(1, 1, 1)
+				(1, 1, 2)
 			);
 			assert!(receivers.awaiting());
 			let stats = receivers.take_stats();

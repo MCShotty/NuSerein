@@ -1,7 +1,8 @@
 //! Exhaustive command dispatch under the existing read and MFA scopes.
 use super::{
-	ADMIN_READ, Command, DiscordApi, Duration, Event, Failure, Id, Method, PROFILE_EXTRAS,
-	SPECULATIVE, allowed_mentions, mfa, reaction_path, reaction_users_path, stream_preview_url,
+	ADMIN_READ, Command, DiscordApi, Duration, Event, Failure, Id, Instant, MAX_RATE_LIMIT_WAIT,
+	Method, PROFILE_EXTRAS, SPECULATIVE, allowed_mentions, mfa, rate_limits, reaction_path,
+	reaction_users_path, stream_preview_url,
 };
 use discord_protocol::{MessageDto, UserDto, decode, profile};
 
@@ -29,6 +30,8 @@ impl DiscordApi {
 		let Some((sticker, channel, content, nonce, reply)) = resend else {
 			return event;
 		};
+		let route =
+			rate_limits::Route::new(&Method::POST, &format!("/channels/{channel}/messages"));
 		for _ in 0..MAX_SEND_RETRIES {
 			if !matches!(
 				event,
@@ -38,6 +41,15 @@ impl DiscordApi {
 				}
 			) || self.stopped()
 			{
+				break;
+			}
+			let waitable = self
+				.cooldown
+				.lock()
+				.await
+				.deadline(&route)
+				.is_ok_and(|next| next <= Instant::now() + MAX_RATE_LIMIT_WAIT);
+			if !waitable {
 				break;
 			}
 			throttled(&nonce);
@@ -347,25 +359,23 @@ impl DiscordApi {
 				parent,
 				request,
 			} => {
-				// Documented single-message read; a thread shares its id with its starter.
+				// Normal-user sessions read a message through history, not the bot-only
+				// single-message endpoint; a thread shares its id with its starter.
+				// Never accept a neighbouring message when the starter was deleted.
 				let result = self
 					.request(
 						Method::GET,
-						&format!("/channels/{parent}/messages/{thread}"),
+						&format!("/channels/{parent}/messages?limit=1&around={thread}"),
 						None,
 					)
 					.await
 					.and_then(|bytes| {
-						decode::<MessageDto>(&bytes)
-							.map(MessageDto::into_model)
-							.map_err(|_| Failure::Protocol)
-					})
-					.and_then(|message| {
-						if message.id == thread && message.channel == parent {
-							Ok(message)
-						} else {
-							Err(Failure::Protocol)
+						let [dto] =
+							decode::<[MessageDto; 1]>(&bytes).map_err(|_| Failure::Protocol)?;
+						if dto.id != thread || dto.channel_id != parent {
+							return Err(Failure::Protocol);
 						}
+						Ok(dto.into_model())
 					});
 				Event::ThreadStarter {
 					thread,

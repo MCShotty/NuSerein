@@ -1035,7 +1035,7 @@ impl DiscordApi {
 						let flags = source["member"]["flags"]
 							.as_u64()
 							.ok_or(Failure::Protocol)?;
-						json!({"flags": (flags & !15) | match level {0 => 2, 1 => 4, 2 => 8, _ => 0}})
+						json!({"flags": (flags & !14) | match level {0 => 2, 1 => 4, 2 => 8, _ => 0}})
 					}
 					Action::PostMute(mute) => {
 						let seconds = if let Mute::For(seconds) = mute {
@@ -1354,6 +1354,44 @@ pub(crate) mod tests {
 			})
 		));
 		assert!(post_result(&serde_json::to_vec(&value).unwrap(), Id(9), Id(4)).is_err());
+	}
+	#[tokio::test]
+	async fn post_notifications_preserve_has_interacted_and_other_member_flags() {
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let mut api = DiscordApi::new(Arc::new(
+			SessionSecret::from_owner_input("SYNTHETIC_POST_NOTIFICATIONS_TOKEN".into()).unwrap(),
+		))
+		.unwrap();
+		api.base = format!("http://{}", listener.local_addr().unwrap());
+		let initial = json!({"id":"4","guild_id":"2","parent_id":"3","type":11,"name":"Post","owner_id":"7","flags":0,"thread_metadata":{"archived":false,"locked":false},"member":{"id":"4","flags":1 | 4 | 32,"muted":false}});
+		for (level, expected_flags) in [(2u8, 1u64 | 8 | 32), (3u8, 1u64 | 32)] {
+			let mut updated = initial.clone();
+			updated["member"]["flags"] = expected_flags.into();
+			let initial_clone = initial.clone();
+			let server = async {
+				reply(&listener, "GET /channels/4 HTTP/1.1", 200, initial_clone).await;
+				reply(&listener, "GET /channels/3 HTTP/1.1", 200, source()).await;
+				let body = reply(
+					&listener,
+					"PATCH /channels/4/thread-members/@me/settings HTTP/1.1",
+					200,
+					json!({"flags": expected_flags}),
+				)
+				.await;
+				reply(&listener, "GET /channels/4 HTTP/1.1", 200, updated).await;
+				body
+			};
+			let action = Action::PostNotifications(level);
+			let (result, body) = tokio::join!(api.channel_action(Id(2), Id(4), &action), server);
+			assert_eq!(body, json!({"flags": expected_flags}));
+			assert!(matches!(
+				result,
+				Ok(Outcome::Post {
+					details: PostDetails { level: actual, .. },
+					..
+				}) if actual == level
+			));
+		}
 	}
 	#[tokio::test]
 	async fn announcement_routes_validate_confirmation_and_never_retry_uncertain_publications() {

@@ -1850,25 +1850,34 @@ impl State {
 				}
 			}
 		}
-		if matches!(
-			action,
-			Some(
-				Action::LoadEmojis
-					| Action::Access(
+		if self.server_admin.error.is_none()
+			&& matches!(
+				action,
+				Some(
+					Action::LoadEmojis
+						| Action::AutoMod(model::automod::Action::Load)
+						| Action::Moderation(
+							model::moderation::Action::Bans { .. }
+								| model::moderation::Action::BanSearch { .. }
+								| model::moderation::Action::Member(_)
+								| model::moderation::Action::Review { .. }
+								| model::moderation::Action::BulkRefresh { .. }
+						) | Action::Access(
 						model::server_access::Action::Settings
 							| model::server_access::Action::Applications { .. }
 							| model::server_access::Action::Application(_)
 							| model::server_access::Action::Recipient(_)
 					) | Action::Community(model::community_admin::Action::Load(_))
-					| Action::LoadStickers
-					| Action::LoadSounds
-					| Action::Invites(model::server_invites::Action::Load)
-					| Action::Integrations(model::server_integrations::Action::Load { .. })
-					| Action::CommandPermissions(model::command_permissions::Action::Load { .. })
-					| Action::LoadMembers(_)
-					| Action::Roles(model::server_roles::Action::Load)
-			)
-		) {
+						| Action::LoadStickers
+						| Action::LoadSounds
+						| Action::Invites(model::server_invites::Action::Load)
+						| Action::Integrations(model::server_integrations::Action::Load { .. })
+						| Action::CommandPermissions(
+							model::command_permissions::Action::Load { .. }
+						) | Action::LoadMembers(_)
+						| Action::Roles(model::server_roles::Action::Load)
+				)
+			) {
 			self.server_admin.needs_refresh = false;
 		}
 		self.server_admin.revision = self.server_admin.revision.wrapping_add(1);
@@ -2688,5 +2697,97 @@ mod sound_tests {
 			.unwrap();
 		assert!(state.server_admin.error.is_none());
 		assert_eq!(state.server_admin.sounds.as_ref().unwrap().items.len(), 1);
+	}
+
+	#[test]
+	fn automod_and_moderation_reads_clear_needs_refresh_while_stale_applications_preserves_it() {
+		let mut state = state(p::ADMINISTRATOR);
+
+		state.server_admin.needs_refresh = true;
+		let Command::ServerAdmin { request, .. } = state
+			.request_server_admin(Id(2), Action::AutoMod(model::automod::Action::Load))
+			.unwrap()
+		else {
+			panic!("automod load");
+		};
+		state
+			.apply_server_admin(Event {
+				guild: Id(2),
+				request,
+				result: Ok(Outcome::AutoMod(model::automod::Snapshot {
+					guild: Id(2),
+					rules: vec![],
+				})),
+			})
+			.unwrap();
+		assert!(state.server_admin.error.is_none());
+		assert!(!state.server_admin.needs_refresh);
+
+		state.server_admin.needs_refresh = true;
+		let Command::ServerAdmin { request, .. } = state
+			.request_server_admin(
+				Id(2),
+				Action::Moderation(model::moderation::Action::Bans { after: None }),
+			)
+			.unwrap()
+		else {
+			panic!("bans load");
+		};
+		state
+			.apply_server_admin(Event {
+				guild: Id(2),
+				request,
+				result: Ok(Outcome::Moderation(model::moderation::Outcome::Bans(
+					model::moderation::Bans {
+						guild: Id(2),
+						items: vec![],
+						next: None,
+					},
+				))),
+			})
+			.unwrap();
+		assert!(state.server_admin.error.is_none());
+		assert!(!state.server_admin.needs_refresh);
+
+		state.server_admin.needs_refresh = true;
+		let Command::ServerAdmin { request, .. } = state
+			.request_server_admin(
+				Id(2),
+				Action::Access(model::server_access::Action::Applications {
+					status: model::server_access::Status::Pending,
+					before: None,
+				}),
+			)
+			.unwrap()
+		else {
+			panic!("applications load");
+		};
+		state.apply(crate::Envelope {
+			generation: state.generation,
+			event: crate::Event::GuildApplicationChanged {
+				guild: Id(2),
+				request: Id(99),
+				deleted: false,
+			},
+		});
+		state
+			.apply_server_admin(Event {
+				guild: Id(2),
+				request,
+				result: Ok(Outcome::Access(
+					model::server_access::Outcome::Applications(
+						model::server_access::Applications {
+							guild: Id(2),
+							status: model::server_access::Status::Pending,
+							items: vec![],
+							total: Some(0),
+							next: None,
+						},
+					),
+				)),
+			})
+			.unwrap();
+		assert!(state.server_admin.error.is_some());
+		assert!(state.server_admin.needs_refresh);
 	}
 }

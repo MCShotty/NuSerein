@@ -178,7 +178,10 @@ impl Updater {
 			|| install::appimage_session();
 		view.supported = supported;
 		view.flatpak = install::flatpak_session();
-		view.linux_update_cmd = install::linux_package_manager_update_command().map(str::to_owned);
+		let linux_update_cmd = install::linux_package_manager_update_command();
+		if view.linux_update_cmd.as_deref() != linux_update_cmd {
+			view.linux_update_cmd = linux_update_cmd.map(str::to_owned);
+		}
 		if !enabled {
 			if let Some(job) = &self.job {
 				job.cancel.store(true, Ordering::Relaxed);
@@ -221,7 +224,7 @@ impl Updater {
 								self.cleanup_pending = Some(stage);
 							}
 							Ok(Outcome::Prepared(helper)) => {
-								self.helper = Some(helper);
+								std::thread::spawn(move || helper.stop());
 							}
 							_ => {}
 						}
@@ -417,6 +420,9 @@ impl Updater {
 		if let Some(job) = &self.job {
 			job.cancel.store(true, Ordering::Relaxed);
 		}
+		if let Some(helper) = self.helper.take() {
+			std::thread::spawn(move || helper.stop());
+		}
 	}
 
 	/// Called only during the application's approved shutdown, after draft/close gates.
@@ -443,20 +449,30 @@ impl Updater {
 }
 impl Drop for Updater {
 	fn drop(&mut self) {
-		if let Some(job) = &self.job {
+		if let Some(job) = self.job.take() {
 			job.cancel.store(true, Ordering::Relaxed);
+			if let Ok(pending) = job.receiver.try_recv() {
+				match pending.into_result() {
+					Ok(Outcome::Downloaded(stage)) => {
+						if self.cleanup_pending.is_none() {
+							self.cleanup_pending = Some(stage);
+						} else {
+							install::cleanup(&stage.directory);
+						}
+					}
+					Ok(Outcome::Prepared(helper)) => helper.stop(),
+					_ => {}
+				}
+			}
 		}
-		let helper = self.helper.take();
-		let stage = self.staged.take().or_else(|| self.cleanup_pending.take());
-		if helper.is_some() || stage.is_some() {
-			std::thread::spawn(move || {
-				if let Some(helper) = helper {
-					helper.stop();
-				}
-				if let Some(stage) = stage {
-					install::cleanup(&stage.directory);
-				}
-			});
+		if let Some(helper) = self.helper.take() {
+			helper.stop();
+		}
+		for stage in [self.staged.take(), self.cleanup_pending.take()]
+			.into_iter()
+			.flatten()
+		{
+			install::cleanup(&stage.directory);
 		}
 	}
 }

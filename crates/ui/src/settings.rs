@@ -1162,18 +1162,22 @@ impl MessagingUi {
 	}
 
 	pub(super) fn keybinds_shortcut(&mut self, ctx: &egui::Context) {
+		let settings_layer = user_settings_modal_layer();
 		if !self.server_settings.is_open()
 			&& !self.switcher.is_open()
+			&& self.keybind_capture.is_none()
 			&& !self.ime_active
 			&& !egui::Popup::is_any_open(ctx)
-			&& ctx.memory(|memory| memory.top_modal_layer().is_none() || self.settings.open)
-			&& ctx.input(|input| {
-				input.focused
-					&& !input
-						.events
-						.iter()
-						.any(|event| matches!(event, egui::Event::Ime(_)))
-			}) && ctx.input_mut(|input| {
+			&& ctx.memory(|memory| {
+				memory.top_modal_layer().is_none()
+					|| memory.top_modal_layer() == Some(settings_layer)
+			}) && ctx.input(|input| {
+			input.focused
+				&& !input
+					.events
+					.iter()
+					.any(|event| matches!(event, egui::Event::Ime(_)))
+		}) && ctx.input_mut(|input| {
 			crate::keybinds::pressed(
 				input,
 				self.keybinds.chord(model::KeybindAction::ShowShortcuts),
@@ -1263,6 +1267,7 @@ impl MessagingUi {
 			changed
 		});
 		let composing = self.settings.ime_active || ime_this_frame;
+		let was_capturing = self.keybind_capture.is_some();
 		let colors = design::palette_for(ctx);
 		let size = ctx.content_rect().size() - egui::vec2(32.0, 40.0);
 		let width = size.x.clamp(0.0, 1100.0);
@@ -1479,11 +1484,15 @@ impl MessagingUi {
 			});
 		if modal.backdrop_response.clicked()
 			|| modal.response.should_close()
-			|| (!composing && modal.should_close())
+			|| (!composing
+				&& !was_capturing
+				&& self.keybind_capture.is_none()
+				&& modal.should_close())
 		{
 			self.settings.open = false;
 		}
-		if self.keybind_capture.is_none()
+		if !was_capturing
+			&& self.keybind_capture.is_none()
 			&& !composing
 			&& modal.is_top_modal
 			&& !modal.any_popup_open
@@ -3154,9 +3163,142 @@ fn theme_preference_cards(ui: &mut egui::Ui) {
 	}
 }
 
+fn user_settings_modal_layer() -> egui::LayerId {
+	egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("user-settings"))
+}
+
 #[cfg(test)]
 mod keybind_tests {
 	use super::*;
+
+	#[test]
+	fn keybind_capture_escape_and_close_overlay_keep_settings_open() {
+		let ctx = egui::Context::default();
+		crate::design::apply(&ctx);
+		let mut view = MessagingUi::default();
+		let mut state = test_support::demo_state();
+		view.settings.open = true;
+		view.settings.page = Page::Keybinds;
+		let step = |view: &mut MessagingUi, state: &mut State, events| {
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(900.0, 700.0),
+					)),
+					focused: true,
+					events,
+					..Default::default()
+				},
+				|ui| view.show_settings(ui.ctx(), state, &mut Vec::new()),
+			);
+			output.drop_without_applying_deltas();
+		};
+		let key = |key| egui::Event::Key {
+			key,
+			physical_key: None,
+			pressed: true,
+			repeat: false,
+			modifiers: egui::Modifiers::NONE,
+		};
+		// Settle the Settings modal so it is the active top modal layer.
+		step(&mut view, &mut state, vec![]);
+		view.keybind_capture = Some(model::KeybindAction::ToggleMute);
+		step(&mut view, &mut state, vec![key(egui::Key::Escape)]);
+		assert_eq!(view.keybind_capture, None);
+		assert!(
+			view.settings.open,
+			"cancelling keybind capture with Escape must keep Settings open"
+		);
+
+		// Recording a key matching CloseOverlay must also keep Settings open.
+		view.keybinds.close_overlay = model::KeyChord::new("F9", 0);
+		view.keybind_capture = Some(model::KeybindAction::PushToTalk);
+		step(&mut view, &mut state, vec![key(egui::Key::F9)]);
+		assert_eq!(view.keybind_capture, None);
+		assert!(
+			view.settings.open,
+			"finishing keybind capture on CloseOverlay key must keep Settings open"
+		);
+
+		// A subsequent Escape with capture inactive closes Settings normally.
+		step(&mut view, &mut state, vec![key(egui::Key::Escape)]);
+		assert!(!view.settings.open);
+	}
+
+	#[test]
+	fn show_shortcuts_respects_keybind_capture_and_settings_child_modals() {
+		let ctx = egui::Context::default();
+		crate::design::apply(&ctx);
+		let mut view = MessagingUi::default();
+		let mut state = test_support::demo_state();
+		let slash = egui::Event::Key {
+			key: egui::Key::Slash,
+			physical_key: None,
+			pressed: true,
+			repeat: false,
+			modifiers: egui::Modifiers::COMMAND,
+		};
+		let run_frame = |view: &mut MessagingUi,
+		                 state: &mut State,
+		                 events: Vec<egui::Event>,
+		                 child_modal: bool| {
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(900.0, 700.0),
+					)),
+					focused: true,
+					events,
+					..Default::default()
+				},
+				|ui| {
+					view.keybinds_shortcut(ui.ctx());
+					if view.settings.open {
+						view.show_settings(ui.ctx(), state, &mut Vec::new());
+					}
+					if child_modal {
+						egui::Modal::new(egui::Id::unique("settings-child-modal")).show(
+							ui.ctx(),
+							|ui| {
+								ui.label("Confirm action");
+							},
+						);
+					}
+				},
+			);
+			output.drop_without_applying_deltas();
+		};
+		// Active keybind capture blocks ShowShortcuts even when Settings is top modal.
+		view.settings.open = true;
+		view.settings.page = Page::Voice;
+		view.keybind_capture = Some(model::KeybindAction::PushToTalk);
+		run_frame(&mut view, &mut state, vec![], false);
+		run_frame(&mut view, &mut state, vec![slash.clone()], false);
+		assert!(
+			view.settings.page == Page::Voice,
+			"ShowShortcuts must not fire during keybind capture"
+		);
+		view.keybind_capture = None;
+
+		// A child modal above Settings blocks ShowShortcuts (two frames settle egui's
+		// Area ordering and top_modal_layer promotion above an already-open modal).
+		view.settings.page = Page::Storage;
+		for _ in 0..2 {
+			run_frame(&mut view, &mut state, vec![], true);
+		}
+		run_frame(&mut view, &mut state, vec![slash.clone()], true);
+		assert!(
+			view.settings.page == Page::Storage,
+			"ShowShortcuts must not bypass a Settings child modal"
+		);
+
+		// When Settings itself is the topmost modal with no capture active, ShowShortcuts works.
+		run_frame(&mut view, &mut state, vec![], false);
+		run_frame(&mut view, &mut state, vec![slash], false);
+		assert!(view.settings.open && view.settings.page == Page::Keybinds);
+	}
 	#[test]
 	fn profile_settings_escape_keeps_ime_composition_and_new_pages_work_narrow() {
 		let ctx = egui::Context::default();

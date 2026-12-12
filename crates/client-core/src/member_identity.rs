@@ -268,6 +268,14 @@ impl Labels {
 			.find(|(_, row)| row.guild == guild && row.user == user)
 			.map(|(_, row)| row)
 	}
+	fn get_live(&self, guild: Id, user: Id) -> Option<&MemberIdentity> {
+		self.entries
+			.iter()
+			.rev()
+			.find(|(_, row)| row.guild == guild && row.user == user)
+			.filter(|(revision, _)| *revision > 0)
+			.map(|(_, row)| row)
+	}
 	pub(crate) fn global_name_after(
 		&self,
 		guild: Id,
@@ -1465,10 +1473,12 @@ impl State {
 		if !resolved_fields
 			&& self
 				.member_labels
-				.get(update.guild, update.user)
+				.get_live(update.guild, update.user)
 				.is_some_and(|old| {
 					old.departed == update.departed
 						&& (update.profile.is_none() || update.profile == old.profile)
+						&& (update.global_name == model::GlobalNameUpdate::Unchanged
+							|| update.global_name == old.global_name)
 						&& (matches!(update.nick, Patch::Absent) || update.nick == old.nick)
 						&& (matches!(update.roles, Patch::Absent) || update.roles == old.roles)
 						&& (matches!(update.avatar, Patch::Absent) || update.avatar == old.avatar)
@@ -1487,17 +1497,20 @@ impl State {
 					.is_none_or(|old| old.name != profile.name || old.username != profile.username)
 			}) || (!matches!(update.nick, Patch::Absent)
 			&& previous.is_none_or(|old| old.nick != update.nick));
+		fn patch_slot(slot: &mut Option<MemberSlot>, update: &MemberIdentity) {
+			if let Some(MemberSlot::Person(member)) = slot
+				&& member.user.id == update.user
+			{
+				if update.departed {
+					*slot = None;
+				} else {
+					update.apply(member);
+				}
+			}
+		}
 		fn patch_slots(slots: &mut [Option<MemberSlot>], update: &MemberIdentity) {
 			for slot in slots {
-				if let Some(MemberSlot::Person(member)) = slot
-					&& member.user.id == update.user
-				{
-					if update.departed {
-						*slot = None;
-					} else {
-						update.apply(member);
-					}
-				}
+				patch_slot(slot, update);
 			}
 		}
 		if let Some(list) = &mut self.members
@@ -1513,9 +1526,8 @@ impl State {
 					bytes -= old.bytes();
 				}
 			}
-			for slots in self.member_chunks.chunks.values_mut() {
-				patch_slots(slots, &update);
-			}
+			self.member_chunks
+				.patch_slots(|slot| patch_slot(slot, &update));
 			self.member_chunks.evict(&list.ranges);
 			// Identity growth must respect the cap even if every remaining chunk is visible.
 			while self.member_chunks.bytes() > crate::MEMBER_CACHE_BYTES {
@@ -1528,16 +1540,14 @@ impl State {
 				else {
 					break;
 				};
-				self.member_chunks.chunks.remove(&key);
+				self.member_chunks.remove_chunk(key);
 			}
 		}
 		if let Some(parked) = &mut self.parked_members
 			&& parked.list.guild == Some(update.guild)
 		{
 			patch_slots(&mut parked.list.slots, &update);
-			for slots in parked.chunks.chunks.values_mut() {
-				patch_slots(slots, &update);
-			}
+			parked.chunks.patch_slots(|slot| patch_slot(slot, &update));
 			let mut bytes = parked.list.slot_bytes();
 			for slot in parked.list.slots.iter_mut().rev() {
 				if bytes <= 256 * 1024 {
@@ -1552,7 +1562,7 @@ impl State {
 				let Some(key) = parked.chunks.chunks.keys().next_back().copied() else {
 					break;
 				};
-				parked.chunks.chunks.remove(&key);
+				parked.chunks.remove_chunk(key);
 			}
 		}
 		for view in &mut self.member_search {
@@ -2294,5 +2304,118 @@ mod cache_search_tests {
 			"unused VecDeque capacity should shrink after eviction (got {})",
 			labels.entries.capacity()
 		);
+	}
+
+	#[test]
+	fn member_chunks_track_cloned_slot_bytes_and_stop_fallback_eviction_at_cap() {
+		let mut state = state();
+		let make_slot = |id: u64, name: String, nick: Option<String>| {
+			Some(MemberSlot::Person(Member {
+				user: User {
+					id: Id(id),
+					name,
+					username: None,
+					avatar: None,
+					member_avatar: None,
+					primary_guild: None,
+					cosmetics: None,
+					discriminator: 0,
+					webhook: false,
+					kind: Default::default(),
+				},
+				nick,
+				roles: vec![],
+				status: None,
+				custom_status: None,
+				activities: vec![],
+				clients: Default::default(),
+			}))
+		};
+		let mut spare = String::with_capacity(4096);
+		spare.push('a');
+		let sparse_list = model::MemberList {
+			server_member_count: None,
+			guild: Some(Id(2)),
+			channel: Id(1),
+			request: 1,
+			start: 0,
+			slots: vec![make_slot(50, "Synthetic".into(), Some(spare))],
+			missing_identity: vec![],
+			total: 1,
+			lazy: true,
+			freshness: model::Freshness::Fresh,
+			groups: vec![],
+			ranges: vec![[0, 99]],
+		};
+		state.member_chunks.merge(&sparse_list);
+		let actual: usize = state
+			.member_chunks
+			.chunks
+			.values()
+			.flat_map(|chunk| chunk.iter().flatten())
+			.map(MemberSlot::bytes)
+			.sum();
+		assert_eq!(state.member_chunks.bytes(), actual);
+		assert!(actual < 4096);
+		assert!(state.member_chunks.remove_chunk(0));
+		assert_eq!(state.member_chunks.bytes(), 0);
+
+		let base_bytes = make_slot(1, String::new(), None).unwrap().bytes();
+		let target_slot_bytes = (crate::MEMBER_CACHE_BYTES - 2000) / 200;
+		let pad = target_slot_bytes.saturating_sub(base_bytes);
+		let chunk0 = model::MemberList {
+			server_member_count: None,
+			guild: Some(Id(2)),
+			channel: Id(1),
+			request: 2,
+			start: 0,
+			slots: (100..200_u64)
+				.map(|id| make_slot(id, "n".repeat(pad), None))
+				.collect(),
+			missing_identity: vec![],
+			total: 200,
+			lazy: true,
+			freshness: model::Freshness::Fresh,
+			groups: vec![],
+			ranges: vec![[0, 99], [100, 199]],
+		};
+		let chunk100 = model::MemberList {
+			start: 100,
+			slots: (200..300_u64)
+				.map(|id| make_slot(id, "n".repeat(pad), None))
+				.collect(),
+			..chunk0.clone()
+		};
+		state.member_chunks.merge(&chunk0);
+		state.member_chunks.merge(&chunk100);
+		state.member_chunks.viewport = 0;
+		state.members = Some(chunk0);
+		assert_eq!(state.member_chunks.chunks.len(), 2);
+		assert!(state.member_chunks.bytes() <= crate::MEMBER_CACHE_BYTES);
+
+		state.apply_member_identity(MemberIdentity {
+			guild: Id(2),
+			user: Id(100),
+			profile: None,
+			global_name: model::GlobalNameUpdate::Unchanged,
+			avatar: Patch::Absent,
+			nick: Patch::Absent,
+			roles: Patch::Value((1..=512_u64).map(Id).collect()),
+			departed: false,
+		});
+		assert!(
+			state.member_chunks.chunks.contains_key(&0),
+			"closer chunk must remain after fallback eviction drops total below cap"
+		);
+		assert!(!state.member_chunks.chunks.contains_key(&100));
+		assert!(state.member_chunks.bytes() <= crate::MEMBER_CACHE_BYTES);
+		let remaining_actual: usize = state
+			.member_chunks
+			.chunks
+			.values()
+			.flat_map(|chunk| chunk.iter().flatten())
+			.map(MemberSlot::bytes)
+			.sum();
+		assert_eq!(state.member_chunks.bytes(), remaining_actual);
 	}
 }

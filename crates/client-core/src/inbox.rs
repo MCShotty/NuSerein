@@ -168,13 +168,20 @@ impl State {
 		}
 	}
 	pub fn apply_inbox_action(&mut self, request: u64, result: Result<Outcome, Failure>) {
+		if !self.inbox.loading || self.inbox.request != request {
+			return;
+		}
 		let write = self.inbox.operation.as_ref().is_some_and(Action::write);
 		let may_settle =
 			self.can_load_mentions() || (write && self.auth == AuthState::Authenticated);
-		if !may_settle || !self.inbox.loading || self.inbox.request != request {
+		if !may_settle {
+			self.inbox.loading = false;
+			self.inbox.operation = None;
+			self.inbox.detached_write = false;
 			return;
 		}
 		let Some(action) = self.inbox.operation.take() else {
+			self.inbox.loading = false;
 			return;
 		};
 		self.inbox.loading = false;
@@ -259,6 +266,14 @@ impl State {
 			self.status = "Inbox updated";
 		}
 	}
+	pub(crate) fn interrupt_inbox(&mut self) {
+		let write = self.inbox.loading && self.inbox.operation.as_ref().is_some_and(Action::write);
+		self.inbox.operation = None;
+		self.clear_mentions();
+		if write {
+			self.inbox.error = Some("Inbox outcome unknown; refresh before retrying");
+		}
+	}
 	pub fn clear_mentions(&mut self) -> Command {
 		let operation = self.inbox.operation.take().filter(Action::write);
 		let pending = self.inbox.loading && operation.is_some();
@@ -272,7 +287,11 @@ impl State {
 		Command::CancelMentions
 	}
 	pub fn apply_mentions(&mut self, request: u64, result: Result<Vec<Message>, Failure>) {
-		if !self.can_load_mentions() || !self.inbox.loading || self.inbox.request != request {
+		if !self.inbox.loading || self.inbox.request != request {
+			return;
+		}
+		if !self.can_load_mentions() {
+			self.inbox.loading = false;
 			return;
 		}
 		self.inbox.loading = false;
@@ -301,5 +320,111 @@ impl State {
 				}
 			}
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::{Envelope, Event};
+	use model::{Channel, badges::BadgeSettings, guild_folders::Settings as FolderSettings};
+
+	fn online_state() -> State {
+		let user = crate::tests::message(1).author;
+		let mut state = State {
+			auth: AuthState::Authenticated,
+			gateway_connected: true,
+			user: Some(user),
+			channels: vec![Channel {
+				id: Id(1),
+				guild: None,
+				parent_id: None,
+				kind: 1,
+				name: "dm".into(),
+				position: 0,
+				recipients: vec![],
+				last_message: Some(Id(1)),
+				icon: None,
+				member_list_id: None,
+				tags: None,
+				message_count: None,
+			}],
+			selected: Some(Id(1)),
+			guild_folders: Some(FolderSettings::default()),
+			..State::default()
+		};
+		state
+			.timeline
+			.insert(crate::tests::message(1), false, false)
+			.unwrap();
+		state
+	}
+
+	#[test]
+	fn disconnect_resync_and_ready_interrupt_folders_badges_and_inbox() {
+		let badge = BadgeSettings {
+			order: vec![model::badges::id::ACCOUNT_AGE],
+			hidden: vec![],
+		};
+		for kind in [0_u8, 1, 2] {
+			let mut state = online_state();
+			assert!(state.load_guild_folders().is_some());
+			assert!(state.save_badge_settings(badge.clone()).is_some());
+			assert!(
+				state
+					.request_inbox_action(Action::Save {
+						channel: Id(1),
+						message: Id(1),
+						due_at: None,
+					})
+					.is_some()
+			);
+			assert!(state.folders_pending && state.badge_editor.saving && state.inbox.loading);
+			let event = match kind {
+				0 => Event::Disconnected,
+				1 => Event::Resync,
+				_ => Event::Ready {
+					permissions: Default::default(),
+					user: state.user.clone().unwrap(),
+					guilds: vec![],
+					channels: state.channels.clone(),
+				},
+			};
+			state.apply(Envelope {
+				generation: state.generation,
+				event,
+			});
+			assert!(!state.folders_pending);
+			assert!(state.folders_error.is_some());
+			assert!(!state.badge_editor.saving);
+			assert!(!state.inbox.loading);
+			assert!(state.inbox.operation.is_none());
+			assert_eq!(
+				state.inbox.error,
+				Some("Inbox outcome unknown; refresh before retrying")
+			);
+		}
+	}
+
+	#[test]
+	fn offline_mentions_and_saved_reads_clear_inbox_loading() {
+		let mut state = online_state();
+		let Command::Mentions { request, .. } = state.request_mentions(None).unwrap() else {
+			panic!("mentions command");
+		};
+		state.gateway_connected = false;
+		state.apply_mentions(request, Ok(vec![]));
+		assert!(!state.inbox.loading);
+
+		state.gateway_connected = true;
+		let Command::InboxAction { request, .. } =
+			state.request_inbox_action(Action::Saved).unwrap()
+		else {
+			panic!("saved command");
+		};
+		state.gateway_connected = false;
+		state.apply_inbox_action(request, Ok(Outcome::Saved(vec![])));
+		assert!(!state.inbox.loading);
+		assert!(state.inbox.operation.is_none());
 	}
 }

@@ -664,8 +664,8 @@ impl State {
 						// A timed-out write may have succeeded. Read back; never repeat the write.
 						if failure == Failure::Ambiguous {
 							self.refresh_reactions(message);
-						}
-						if let Some(before) = before
+						} else if let Some(before) = before
+							&& !self.reactions.dirty.contains(&message)
 							&& self
 								.timeline
 								.get(message)

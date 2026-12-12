@@ -470,18 +470,21 @@ impl State {
 			*recipient = user.clone();
 		}
 		self.invalidate_navigation();
+		fn update_user_preserving_member_avatar(target: &mut model::User, user: &model::User) {
+			let member_avatar = target.member_avatar.take();
+			*target = user.clone();
+			target.member_avatar = member_avatar;
+		}
 		if let Some(list) = &mut self.members {
-			for member in list
-				.slots
-				.iter_mut()
-				.flatten()
-				.filter_map(|slot| match slot {
-					model::MemberSlot::Person(m) => Some(m),
-					_ => None,
-				})
-				.filter(|member| member.user.id == user.id)
-			{
-				member.user = user.clone();
+			let update_slot = |slot: &mut Option<model::MemberSlot>| {
+				if let Some(model::MemberSlot::Person(member)) = slot
+					&& member.user.id == user.id
+				{
+					update_user_preserving_member_avatar(&mut member.user, user);
+				}
+			};
+			for slot in &mut list.slots {
+				update_slot(slot);
 			}
 			if list
 				.slots
@@ -496,8 +499,18 @@ impl State {
 				> 128 * 1024
 			{
 				self.members = None;
+				self.member_chunks.clear();
+			} else {
+				self.member_chunks.patch_slots(update_slot);
+				self.member_chunks.evict(&list.ranges);
+				if self.member_chunks.bytes() > crate::MEMBER_CACHE_BYTES {
+					self.member_chunks.clear();
+				}
 			}
+		} else {
+			self.member_chunks.clear();
 		}
+		self.parked_members = None;
 		// Dormant and search snapshots lack a mutable, byte-accounted user index; rehydrate them.
 		self.clear_cached_history();
 		self.clear_search();
@@ -515,14 +528,14 @@ impl State {
 				continue;
 			};
 			if message.author.id == user.id {
-				message.author = user.clone();
+				update_user_preserving_member_avatar(&mut message.author, user);
 			}
 			for mention in message
 				.mentions
 				.iter_mut()
 				.filter(|mention| mention.id == user.id)
 			{
-				*mention = user.clone();
+				update_user_preserving_member_avatar(mention, user);
 			}
 			if self.timeline.insert(message, true, false).is_err() {
 				self.cancel_history();

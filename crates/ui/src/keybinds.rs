@@ -202,9 +202,13 @@ fn capture(ui: &mut egui::Ui, bindings: &mut Keybinds, capturing: &mut Option<Ke
 		if cancelled || captured.is_some() {
 			// The press that ended capture must not also act on the rest of this frame.
 			ui.input_mut(|input| {
-				input
-					.events
-					.retain(|event| !matches!(event, Event::PointerButton { pressed: true, .. }));
+				input.events.retain(|event| {
+					!matches!(
+						event,
+						Event::PointerButton { pressed: true, .. }
+							| Event::Key { pressed: true, .. }
+					)
+				});
 			});
 		}
 		if cancelled {
@@ -1043,6 +1047,64 @@ mod tests {
 		capture_frame(&ctx, vec![enter], &mut bindings, &mut capturing);
 		assert_eq!(capturing, Some(KeybindAction::PushToTalk));
 		assert_eq!(bindings, Keybinds::default());
+	}
+
+	#[test]
+	fn escape_and_recorded_key_are_consumed_when_capture_ends() {
+		let ctx = egui::Context::default();
+		let mut bindings = Keybinds::default();
+		let mut capturing = Some(KeybindAction::ToggleMute);
+		let escape = Event::Key {
+			key: Key::Escape,
+			physical_key: None,
+			pressed: true,
+			repeat: false,
+			modifiers: Modifiers::NONE,
+		};
+		let mut escape_remaining = true;
+		let output = ctx.run_ui(
+			egui::RawInput {
+				events: vec![escape],
+				..Default::default()
+			},
+			|ui| {
+				capture(ui, &mut bindings, &mut capturing);
+				escape_remaining = ui.input(|input| input.key_pressed(Key::Escape));
+			},
+		);
+		output.drop_without_applying_deltas();
+		assert_eq!(capturing, None);
+		assert!(!escape_remaining, "cancelling capture must consume Escape");
+
+		let mut capturing = Some(KeybindAction::PushToTalk);
+		let recorded = Event::Key {
+			key: Key::F8,
+			physical_key: None,
+			pressed: true,
+			repeat: false,
+			modifiers: Modifiers::NONE,
+		};
+		let mut recorded_remaining = true;
+		let output = ctx.run_ui(
+			egui::RawInput {
+				events: vec![recorded],
+				..Default::default()
+			},
+			|ui| {
+				capture(ui, &mut bindings, &mut capturing);
+				recorded_remaining = ui.input(|input| input.key_pressed(Key::F8));
+			},
+		);
+		output.drop_without_applying_deltas();
+		assert_eq!(capturing, None);
+		assert_eq!(
+			bindings.chord(KeybindAction::PushToTalk),
+			&KeyChord::new("F8", 0)
+		);
+		assert!(
+			!recorded_remaining,
+			"recording a key must consume its press event"
+		);
 	}
 
 	#[test]

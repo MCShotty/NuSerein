@@ -891,6 +891,11 @@ mod tests {
 				))
 				.unwrap();
 				api.base = format!("http://{}", listener.local_addr().unwrap());
+				let payload_len = if status.starts_with("200") {
+					5
+				} else {
+					mfa::MAX_WIRE + 1
+				};
 				let server = tokio::spawn(async move {
 					let (mut stream, _) = listener.accept().await.unwrap();
 					let mut headers = Vec::new();
@@ -898,15 +903,21 @@ mod tests {
 						assert!(headers.len() < 4096);
 						headers.push(stream.read_u8().await.unwrap());
 					}
+					let payload = "x".repeat(payload_len);
 					let body = if chunked {
-						"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\n12345\r\n0\r\n\r\n"
+						format!(
+							"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{payload}\r\n0\r\n\r\n",
+							payload.len()
+						)
 					} else {
-						"Content-Length: 5\r\nConnection: close\r\n\r\n12345"
+						format!(
+							"Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+							payload.len()
+						)
 					};
-					stream
+					let _ = stream
 						.write_all(format!("HTTP/1.1 {status}\r\n{body}").as_bytes())
-						.await
-						.unwrap();
+						.await;
 					assert!(
 						tokio::time::timeout(Duration::from_millis(25), listener.accept())
 							.await
@@ -921,6 +932,61 @@ mod tests {
 				server.await.unwrap();
 			}
 		}
+	}
+
+	#[tokio::test]
+	async fn non_2xx_error_larger_than_caller_limit_is_classified_and_records_cooldown() {
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let mut api = DiscordApi::new(Arc::new(
+			SessionSecret::from_owner_input("SYNTHETIC_ERROR_LIMIT_TOKEN".into()).unwrap(),
+		))
+		.unwrap();
+		api.base = format!("http://{}", listener.local_addr().unwrap());
+		let rate_limited_body = r#"{"message":"You are being rate limited for synthetic testing purposes.","retry_after":30.0,"global":false}"#;
+		let forbidden_body =
+			r#"{"code":50013,"message":"Missing Permissions for this synthetic resource in test"}"#;
+		assert!(rate_limited_body.len() > 64);
+		assert!(forbidden_body.len() > 64);
+		let server = tokio::spawn(async move {
+			for (status, body) in [
+				("429 Too Many Requests", rate_limited_body),
+				("403 Forbidden", forbidden_body),
+			] {
+				let (mut stream, _) = listener.accept().await.unwrap();
+				let mut headers = Vec::new();
+				while !headers.ends_with(b"\r\n\r\n") {
+					assert!(headers.len() < 4096);
+					headers.push(stream.read_u8().await.unwrap());
+				}
+				stream
+					.write_all(
+						format!(
+							"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+							body.len()
+						)
+						.as_bytes(),
+					)
+					.await
+					.unwrap();
+			}
+		});
+		assert_eq!(
+			api.request_limited(Method::POST, "/synthetic/limited", None, 64)
+				.await,
+			Err(Failure::RateLimited)
+		);
+		let route = rate_limits::Route::new(&Method::POST, "/synthetic/limited");
+		assert!(
+			api.cooldown.lock().await.deadline(&route).unwrap()
+				> Instant::now() + MAX_RATE_LIMIT_WAIT,
+			"429 body larger than caller max_bytes must still record cooldown"
+		);
+		assert_eq!(
+			api.request_limited(Method::POST, "/synthetic/forbidden", None, 64)
+				.await,
+			Err(Failure::Forbidden)
+		);
+		server.await.unwrap();
 	}
 
 	#[tokio::test]
@@ -2613,6 +2679,153 @@ mod tests {
 		assert!(started.elapsed() < Duration::from_millis(900));
 		assert_eq!(throttled, ["spam"]);
 		assert_eq!(server.await.unwrap(), [true, true]);
+	}
+	#[tokio::test]
+	async fn long_rate_limit_send_does_not_tight_loop_throttled_retries() {
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let address = listener.local_addr().unwrap();
+		let server = tokio::spawn(async move {
+			let (mut socket, _) = listener.accept().await.unwrap();
+			let mut request = Vec::new();
+			while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+				let mut bytes = [0; 1024];
+				let n = socket.read(&mut bytes).await.unwrap();
+				assert!(n > 0 && request.len() < 8192);
+				request.extend_from_slice(&bytes[..n]);
+			}
+			assert!(request.starts_with(b"POST /channels/2/messages HTTP/1.1\r\n"));
+			let body =
+				r#"{"message":"You are being rate limited.","retry_after":60.0,"global":false}"#;
+			socket
+				.write_all(
+					format!(
+						"HTTP/1.1 429 Too Many Requests\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+						body.len()
+					)
+					.as_bytes(),
+				)
+				.await
+				.unwrap();
+			assert!(
+				tokio::time::timeout(Duration::from_millis(50), listener.accept())
+					.await
+					.is_err(),
+				"long cooldown must not replay the write immediately"
+			);
+		});
+		let mut api = DiscordApi::new(Arc::new(
+			SessionSecret::from_owner_input("SYNTHETIC_SECRET_MARKER".into()).unwrap(),
+		))
+		.unwrap();
+		api.base = format!("http://{address}");
+		let mut throttled = Vec::new();
+		let event = tokio::time::timeout(
+			Duration::from_secs(2),
+			api.execute_write(
+				Command::Send {
+					sticker: None,
+					channel: model::Id(2),
+					content: "slowmode".into(),
+					nonce: "long-wait".into(),
+					reply: None,
+				},
+				|nonce| throttled.push(nonce.to_owned()),
+			),
+		)
+		.await
+		.unwrap();
+		assert!(matches!(
+			event,
+			Event::SendResult {
+				result: Err(Failure::RateLimited),
+				..
+			}
+		));
+		assert!(
+			throttled.is_empty(),
+			"unwaitable cooldown must not spam throttled callbacks"
+		);
+		let route = rate_limits::Route::new(&Method::POST, "/channels/2/messages");
+		assert!(
+			api.cooldown.lock().await.deadline(&route).unwrap()
+				> Instant::now() + MAX_RATE_LIMIT_WAIT
+		);
+		server.await.unwrap();
+	}
+	#[tokio::test]
+	async fn thread_starter_reads_via_around_history_and_rejects_empty_or_neighbor() {
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let address = listener.local_addr().unwrap();
+		let responses = [
+			r#"[{"id":"10","channel_id":"5","author":{"id":"1","username":"Synthetic"},"content":"Starter"}]"#,
+			r#"[]"#,
+			r#"[{"id":"11","channel_id":"5","author":{"id":"1","username":"Synthetic"},"content":"Neighbor"}]"#,
+			r#"[{"id":"10","channel_id":"9","author":{"id":"1","username":"Synthetic"},"content":"Wrong channel"}]"#,
+		];
+		let server = tokio::spawn(async move {
+			for body in responses {
+				let (mut socket, _) = listener.accept().await.unwrap();
+				let mut request = Vec::new();
+				while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+					let mut bytes = [0; 1024];
+					let n = socket.read(&mut bytes).await.unwrap();
+					assert!(n > 0 && request.len() < 4096);
+					request.extend_from_slice(&bytes[..n]);
+				}
+				assert!(
+					request.starts_with(b"GET /channels/5/messages?limit=1&around=10 HTTP/1.1\r\n"),
+					"thread starter must use history around query"
+				);
+				socket
+					.write_all(
+						format!(
+							"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+							body.len()
+						)
+						.as_bytes(),
+					)
+					.await
+					.unwrap();
+			}
+		});
+		let mut api = DiscordApi::new(Arc::new(
+			SessionSecret::from_owner_input("SYNTHETIC_THREAD_STARTER_TOKEN".into()).unwrap(),
+		))
+		.unwrap();
+		api.base = format!("http://{address}");
+		let event = api
+			.execute(Command::ThreadStarter {
+				thread: Id(10),
+				parent: Id(5),
+				request: 1,
+			})
+			.await;
+		assert!(matches!(
+			event,
+			Event::ThreadStarter {
+				thread: Id(10),
+				request: 1,
+				result: Ok(message),
+			} if message.id == Id(10) && message.channel == Id(5) && message.content == "Starter"
+		));
+		for request in 2..=4 {
+			let event = api
+				.execute(Command::ThreadStarter {
+					thread: Id(10),
+					parent: Id(5),
+					request,
+				})
+				.await;
+			assert!(matches!(
+				event,
+				Event::ThreadStarter {
+					thread: Id(10),
+					request: actual,
+					result: Err(Failure::Protocol),
+				} if actual == request
+			));
+		}
+		server.await.unwrap();
 	}
 	#[tokio::test]
 	async fn local_http_checks_redirect_expiry_rate_limits_and_response_cap() {

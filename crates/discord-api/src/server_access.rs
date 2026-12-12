@@ -87,7 +87,7 @@ impl DiscordApi {
 				let bytes = self
 					.request_limited(
 						Method::PATCH,
-						&format!("/guilds/{guild}/requests/{request}"),
+						&format!("/guilds/{guild}/requests/id/{request}"),
 						Some(body),
 						64 * 1024,
 					)
@@ -375,19 +375,19 @@ mod tests {
 	async fn approved_applications_are_not_decided_again_and_interviews_reconcile_native_channels()
 	{
 		tokio::time::timeout(Duration::from_secs(5),async{
-			let pending=application();let mut approved=pending.clone();approved["application_status"]=json!("APPROVED");let mut interviewed=pending.clone();interviewed["interview_channel_id"]=json!("10");
+			let pending=application();let mut approved=pending.clone();approved["application_status"]=json!("APPROVED");let mut interviewed=pending.clone();interviewed["interview_channel_id"]=json!("99");
 			let(api,server)=fixture(vec![
 				("GET","/join-requests/10",None,pending.clone()),
-				("PATCH","/guilds/2/requests/10",Some(json!({"action":"APPROVED"})),approved.clone()),
+				("PATCH","/guilds/2/requests/id/10",Some(json!({"action":"APPROVED"})),approved.clone()),
 				("GET","/join-requests/10",None,approved),
 				("GET","/join-requests/10",None,pending),
-				("POST","/join-requests/10/interview",None,json!({"id":"10","type":3,"name":"Interview","recipients":[{"id":"3","username":"Applicant","discriminator":"0","avatar":null},{"id":"1","username":"Moderator","discriminator":"0","avatar":null}]})),
+				("POST","/join-requests/10/interview",None,json!({"id":"99","type":3,"name":"Interview","recipients":[{"id":"3","username":"Applicant","discriminator":"0","avatar":null},{"id":"1","username":"Moderator","discriminator":"0","avatar":null}]})),
 				("GET","/join-requests/10",None,interviewed),
 			]).await;
 			let action=Action::Decide{request:Id(10),status:Status::Approved,reason:String::new()};
 			assert!(matches!(api.server_access_action(Id(2),&action).await,Ok(Outcome::Application(v))if v.status==Status::Approved));
 			assert!(matches!(api.server_access_action(Id(2),&action).await,Err(Failure::ProtocolAt(_))));
-			let result=api.server_access_action(Id(2),&Action::Interview{request:Id(10)}).await.unwrap();assert!(result.valid());assert!(matches!(result,Outcome::Interview{channel,..}if channel.id==Id(10)&&channel.kind==3));server.await.unwrap();
+			let result=api.server_access_action(Id(2),&Action::Interview{request:Id(10)}).await.unwrap();assert!(result.valid());assert!(matches!(result,Outcome::Interview{application,channel}if application.id==Id(10)&&application.interview==Some(Id(99))&&channel.id==Id(99)&&channel.kind==3));server.await.unwrap();
 		}).await.unwrap();
 	}
 	#[tokio::test]
@@ -430,7 +430,7 @@ mod tests {
 			let mut api=DiscordApi::new(Arc::new(SessionSecret::from_owner_input("SYNTHETIC_APPLICATION_TOKEN".into()).unwrap())).unwrap();api.base=format!("http://{}",listener.local_addr().unwrap());
 			let server=tokio::spawn(async move{
 				let request=json!({"id":"10","join_request_id":"10","guild_id":"2","user_id":"3","application_status":"SUBMITTED","created_at":"2026-01-01T00:00:00Z"});
-				for (method,path,status,response) in [("GET","/join-requests/10",200,request),("PATCH","/guilds/2/requests/10",500,json!({}))]{
+				for (method,path,status,response) in [("GET","/join-requests/10",200,request),("PATCH","/guilds/2/requests/id/10",500,json!({}))]{
 					let(mut stream,_)=listener.accept().await.unwrap();let mut bytes=Vec::new();
 					let end=loop{let mut buf=[0;4096];let n=stream.read(&mut buf).await.unwrap();assert!(n>0);bytes.extend_from_slice(&buf[..n]);assert!(bytes.len()<8192);if let Some(i)=bytes.windows(4).position(|v|v==b"\r\n\r\n"){break i+4;}};
 					let headers=std::str::from_utf8(&bytes[..end]).unwrap();assert!(headers.starts_with(&format!("{method} {path} HTTP/1.1\r\n")));

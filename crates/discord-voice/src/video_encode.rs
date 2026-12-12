@@ -43,9 +43,33 @@ struct Interrupt {
 }
 struct Control(Arc<AtomicBool>);
 
+/// Owns the raw callback allocation without asserting `Box`'s `noalias` uniqueness
+/// while FFmpeg worker threads may concurrently read it through `Interrupt::opaque`.
+struct ControlGuard(NonNull<Control>);
+impl ControlGuard {
+	fn new(control: Arc<AtomicBool>) -> Self {
+		let pointer = Box::into_raw(Box::new(Control(control)));
+		Self(NonNull::new(pointer).expect("Box::into_raw returned null"))
+	}
+	fn as_opaque(&self) -> *mut c_void {
+		self.0.as_ptr().cast()
+	}
+	fn into_raw(self) -> NonNull<Control> {
+		let pointer = self.0;
+		std::mem::forget(self);
+		pointer
+	}
+}
+impl Drop for ControlGuard {
+	fn drop(&mut self) {
+		// SAFETY: Called only when no live FFmpeg context retains this raw pointer.
+		unsafe { drop(Box::from_raw(self.0.as_ptr())) };
+	}
+}
+
 unsafe extern "C" fn cancelled(opaque: *mut c_void) -> i32 {
-	// SAFETY: Native owns an immutable copy of Interrupt; Native retains this
-	// stable Box until libavcodec and all its worker callbacks have stopped.
+	// SAFETY: Native / ControlGuard retains this raw Control allocation until
+	// after libavcodec has closed and all its worker callbacks have stopped.
 	let control = unsafe { &*opaque.cast::<Control>() };
 	i32::from(control.0.load(Ordering::Acquire))
 }
@@ -331,12 +355,16 @@ unsafe extern "C" {
 struct Native {
 	pointer: NonNull<c_void>,
 	_thread: PhantomData<Rc<()>>,
-	_control: Box<Control>,
+	control: NonNull<Control>,
 }
 impl Drop for Native {
 	fn drop(&mut self) {
-		// SAFETY: This is the sole owner; the C shim frees all three allocations once.
-		unsafe { serein_avc_close(self.pointer.as_ptr()) };
+		// SAFETY: This is the sole owner; close libavcodec before reclaiming the
+		// raw interrupt control allocation so no encoder worker callback can read it.
+		unsafe {
+			serein_avc_close(self.pointer.as_ptr());
+			drop(Box::from_raw(self.control.as_ptr()));
+		}
 	}
 }
 
@@ -489,28 +517,10 @@ impl Encoder {
 				}
 				// Interop may disappear during a driver/session transition. Retire
 				// the old prediction state and keep the ordinary host retry policy.
-				Self::open_at_features(config, active, features, control.clone()).or_else(
-					|failure| {
-						if terminal_error(failure) {
-							return Err(failure);
-						}
-						try_backends(config.codec, Some(active), |backend| {
-							Self::open_controlled(config, backend, control.clone())
-						})
-					},
-				)
+				Self::open_host_fallback(config, active, features, control.clone())
 			})?
 		} else {
-			Self::open_at_features(config, active, features, control.clone()).or_else(
-				|failure| {
-					if terminal_error(failure) {
-						return Err(failure);
-					}
-					try_backends(config.codec, Some(active), |backend| {
-						Self::open_controlled(config, backend, control.clone())
-					})
-				},
-			)?
+			Self::open_host_fallback(config, active, features, control.clone())?
 		};
 		self.epoch = epoch;
 		Ok(())
@@ -552,6 +562,22 @@ impl Encoder {
 		control: Arc<AtomicBool>,
 	) -> Result<Self, &'static str> {
 		Self::open_after_features(config, backend, None, control)
+	}
+
+	fn open_host_fallback(
+		config: Config,
+		backend: Backend,
+		features: i32,
+		control: Arc<AtomicBool>,
+	) -> Result<Self, &'static str> {
+		Self::open_at_features(config, backend, features, control.clone()).or_else(|failure| {
+			if terminal_error(failure) {
+				return Err(failure);
+			}
+			try_backends(config.codec, Some(backend), |candidate| {
+				Self::open_controlled(config, candidate, control.clone())
+			})
+		})
 	}
 
 	fn open_at_features(
@@ -599,12 +625,12 @@ impl Encoder {
 		// SAFETY: All scalar bounds are checked above; the returned allocation is uniquely
 		// owned here and is never sent across workers. A failed open returns null.
 		let adapter = config.adapter.map(crate::video_gpu::Adapter::from);
-		let mut callback = Box::new(Control(control.clone()));
+		let callback = ControlGuard::new(control.clone());
 		let interrupt = Interrupt {
 			version: 1,
 			size: std::mem::size_of::<Interrupt>() as u32,
 			cancelled,
-			opaque: (&mut *callback as *mut Control).cast(),
+			opaque: callback.as_opaque(),
 		};
 		let mut pointer = std::ptr::null_mut();
 		let mut selected_features = 0;
@@ -676,7 +702,7 @@ impl Encoder {
 				drop(Native {
 					pointer,
 					_thread: PhantomData,
-					_control: callback,
+					control: callback.into_raw(),
 				});
 			}
 			return Err(ENCODE_CANCELLED);
@@ -686,15 +712,16 @@ impl Encoder {
 			VideoCodec::H265 => "FFmpeg H.265 hardware encoder is unavailable",
 			VideoCodec::Av1 => "FFmpeg AV1 hardware encoder is unavailable",
 		})?;
+		let native = Native {
+			pointer,
+			_thread: PhantomData,
+			control: callback.into_raw(),
+		};
 		// SAFETY: The successfully opened context is live and uniquely owned. The
 		// getter reads fixed metadata, not GPU state, and makes no driver calls.
-		let amf_split = unsafe { serein_avc_amf_split(pointer.as_ptr()) };
+		let amf_split = unsafe { serein_avc_amf_split(native.pointer.as_ptr()) };
 		Ok(Self {
-			native: Some(Native {
-				pointer,
-				_thread: PhantomData,
-				_control: callback,
-			}),
+			native: Some(native),
 			config,
 			backend,
 			output: vec![0; config.max_bytes],
@@ -765,8 +792,12 @@ impl Encoder {
 				.ok_or("FFmpeg encoder epoch exhausted")?;
 			let backend = self.backend;
 			let features = self.features;
+			let config = self.config;
+			let control = self.control.clone();
 			self.native = None;
-			*self = Self::open_at_features(self.config, backend, features, self.control.clone())?;
+			self.surface = None;
+			self.timeline.clear();
+			*self = Self::open_host_fallback(config, backend, features, control)?;
 			self.epoch = epoch;
 		}
 		// FFmpeg 7.1 AMF does not forward forced picture types. Restart only
@@ -1543,5 +1574,91 @@ mod tests {
 		})
 		.unwrap();
 		assert!(capped.encode(&picture, true).is_err());
+	}
+
+	#[test]
+	fn interrupt_control_guard_survives_moves_and_reclaims_on_failed_open() {
+		let control = Arc::new(AtomicBool::new(false));
+		let guard = ControlGuard::new(control.clone());
+		assert_eq!(Arc::strong_count(&control), 2);
+		let opaque = guard.as_opaque();
+		let moved = std::hint::black_box(guard);
+		// SAFETY: opaque points to moved's live raw Control allocation.
+		assert_eq!(unsafe { cancelled(opaque) }, 0);
+		control.store(true, Ordering::Release);
+		assert_eq!(unsafe { cancelled(opaque) }, 1);
+		drop(moved);
+		assert_eq!(Arc::strong_count(&control), 1);
+
+		control.store(false, Ordering::Release);
+		let unmatched = model::VideoAdapter {
+			#[cfg(any(target_os = "linux", target_os = "windows"))]
+			vendor_id: 0x10de,
+			#[cfg(target_os = "macos")]
+			vendor_id: 0x106b,
+			device_id: u32::MAX,
+			#[cfg(target_os = "linux")]
+			identity: model::VideoAdapterIdentity::Pci {
+				domain: u32::MAX,
+				bus: u8::MAX,
+				device: u8::MAX,
+				function: u8::MAX,
+			},
+			#[cfg(target_os = "windows")]
+			identity: model::VideoAdapterIdentity::WindowsLuid(u64::MAX),
+			#[cfg(target_os = "macos")]
+			identity: model::VideoAdapterIdentity::MetalRegistry(u64::MAX),
+		};
+		let result = Encoder::open_controlled(
+			Config {
+				#[cfg(target_os = "macos")]
+				codec: VideoCodec::Av1,
+				adapter: Some(unmatched),
+				..CAMERA
+			},
+			BACKENDS[0],
+			control.clone(),
+		);
+		assert!(result.is_err());
+		assert_eq!(
+			Arc::strong_count(&control),
+			1,
+			"Failed native open must reclaim its ControlGuard allocation"
+		);
+	}
+
+	#[test]
+	fn host_fallback_advances_across_backends_and_respects_cancellation() {
+		let control = Arc::new(AtomicBool::new(false));
+		let config = Config {
+			profile: Profile::Main,
+			adapter: Some(model::VideoAdapter::default()),
+			..CAMERA
+		};
+		let mut encoder =
+			Encoder::open_host_fallback(config, BACKENDS[0], 2, control.clone()).unwrap();
+		assert!(!encoder.hardware());
+		let picture = vec![128; config.picture_bytes().unwrap()];
+		let frame = encoder.encode_at(&picture, true, 3000).unwrap();
+		assert!(frame.keyframe && !frame.data.is_empty());
+		drop(encoder);
+
+		for codec in [VideoCodec::H265, VideoCodec::Av1] {
+			assert!(
+				Encoder::open_host_fallback(
+					Config { codec, ..config },
+					BACKENDS[0],
+					2,
+					control.clone(),
+				)
+				.is_err()
+			);
+		}
+		control.store(true, Ordering::Release);
+		assert_eq!(
+			Encoder::open_host_fallback(config, BACKENDS[0], 2, control.clone()).err(),
+			Some(ENCODE_CANCELLED)
+		);
+		assert_eq!(Arc::strong_count(&control), 1);
 	}
 }

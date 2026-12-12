@@ -987,6 +987,7 @@ impl MessagingUi {
 		let keyboard_enabled = !self.switcher_frame
 			&& !self.switcher.is_open()
 			&& ctx.memory(|memory| memory.top_modal_layer().is_none());
+		let popup_was_open = egui::Popup::is_any_open(ctx);
 		fn ime_updates_text(event: &egui::Event) -> bool {
 			match event {
 				egui::Event::Ime(
@@ -1675,6 +1676,8 @@ impl MessagingUi {
                         let composer_escape = keyboard_enabled
                             && !self.ime_active
                             && !ime_this_frame
+                            && !popup_was_open
+                            && !egui::Popup::is_any_open(ctx)
                             && ctx.memory(|m| {
                                 m.has_focus(composer_id) || m.had_focus_last_frame(composer_id)
                             });

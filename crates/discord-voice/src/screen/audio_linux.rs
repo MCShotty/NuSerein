@@ -213,7 +213,7 @@ struct Listing {
 struct Enumeration {
 	inputs: *mut pulse::pa_operation,
 	sinks: *mut pulse::pa_operation,
-	listing: Box<Listing>,
+	listing: *mut Listing,
 	started: Instant,
 }
 
@@ -231,7 +231,7 @@ fn resolve_monitors(inputs: &mut [Input], monitors: &[(u32, CString)]) -> Result
 
 impl Enumeration {
 	fn start(native: &Native, own: &OwnApplication) -> Result<Self, &'static str> {
-		let mut listing = Box::new(Listing {
+		let listing = Box::into_raw(Box::new(Listing {
 			own: own.clone(),
 			inputs: Vec::with_capacity(MAX_INPUTS),
 			monitors: Vec::with_capacity(MAX_INPUTS),
@@ -240,30 +240,30 @@ impl Enumeration {
 			inputs_done: false,
 			sinks_done: false,
 			failed: false,
-		});
-		// SAFETY: this stable Box lives until Drop cancels/unrefs both operations; callbacks
-		// run only during this worker's mainloop dispatch, never concurrently with Rust reads.
+		}));
+		// SAFETY: this raw heap allocation lives until Drop cancels/unrefs both operations
+		// and reclaims it; callbacks run only during this worker's mainloop dispatch.
 		let inputs = unsafe {
 			pulse::pa_context_get_sink_input_info_list(
 				native.context,
 				Some(listed_input),
-				(&mut *listing as *mut Listing).cast(),
+				listing.cast(),
 			)
 		};
 		if inputs.is_null() {
+			// SAFETY: no operation registered this pointer, so reclaiming it has no aliases.
+			unsafe { drop(Box::from_raw(listing)) };
 			return Err(UNAVAILABLE);
 		}
 		let sinks = unsafe {
-			pulse::pa_context_get_sink_info_list(
-				native.context,
-				Some(listed_sink),
-				(&mut *listing as *mut Listing).cast(),
-			)
+			pulse::pa_context_get_sink_info_list(native.context, Some(listed_sink), listing.cast())
 		};
 		if sinks.is_null() {
+			// SAFETY: cancel and unref inputs before reclaiming listing.
 			unsafe {
 				pulse::pa_operation_cancel(inputs);
 				pulse::pa_operation_unref(inputs);
+				drop(Box::from_raw(listing));
 			}
 			return Err(UNAVAILABLE);
 		}
@@ -275,25 +275,29 @@ impl Enumeration {
 		})
 	}
 	fn take(&mut self) -> Result<Option<Vec<Input>>, &'static str> {
-		let listing = &mut self.listing;
+		// SAFETY: callbacks only run inside native.poll(), never concurrently with take().
+		let listing = unsafe { &*self.listing };
 		if listing.failed || self.started.elapsed() > TIMEOUT {
 			return Err(UNAVAILABLE);
 		}
 		if !listing.inputs_done || !listing.sinks_done {
 			return Ok(None);
 		}
+		// SAFETY: both callbacks reported EOL, so no further PulseAudio callbacks access listing.
+		let listing = unsafe { &mut *self.listing };
 		resolve_monitors(&mut listing.inputs, &listing.monitors)?;
 		Ok(Some(std::mem::take(&mut listing.inputs)))
 	}
 }
 impl Drop for Enumeration {
 	fn drop(&mut self) {
-		// SAFETY: cancelling both operations prevents callbacks before userdata is freed.
+		// SAFETY: cancelling and unreffing both operations prevents callbacks before reclaiming listing.
 		unsafe {
 			pulse::pa_operation_cancel(self.inputs);
 			pulse::pa_operation_unref(self.inputs);
 			pulse::pa_operation_cancel(self.sinks);
 			pulse::pa_operation_unref(self.sinks);
+			drop(Box::from_raw(self.listing));
 		}
 	}
 }
@@ -372,7 +376,7 @@ struct Native {
 	mainloop: *mut pulse::pa_mainloop,
 	context: *mut pulse::pa_context,
 	subscription: *mut pulse::pa_operation,
-	events: Box<Events>,
+	events: *mut Events,
 }
 impl Native {
 	fn new() -> Result<Self, &'static str> {
@@ -383,7 +387,7 @@ impl Native {
 				mainloop: pulse::pa_mainloop_new(),
 				context: null_mut(),
 				subscription: null_mut(),
-				events: Box::default(),
+				events: Box::into_raw(Box::default()),
 			};
 			if native.mainloop.is_null() {
 				return Err(UNAVAILABLE);
@@ -405,10 +409,15 @@ impl Native {
 			pulse::pa_context_set_subscribe_callback(
 				native.context,
 				Some(changed),
-				(&mut *native.events as *mut Events).cast(),
+				native.events.cast(),
 			);
 			Ok(native)
 		}
+	}
+	fn events(&self) -> &Events {
+		// SAFETY: events lives until Drop reclaims it after detaching all Pulse callbacks;
+		// callbacks only borrow &Events during native.poll() on this same worker thread.
+		unsafe { &*self.events }
 	}
 	/// `timeout_ms` is milliseconds; `pa_mainloop_prepare` takes microseconds, so passing
 	/// milliseconds straight through polls a thousand times too often and spins the worker.
@@ -427,13 +436,13 @@ impl Native {
 	}
 	fn subscribe(&mut self) -> Result<(), &'static str> {
 		if self.subscription.is_null() {
-			// SAFETY: stable userdata is detached/cancelled in Drop before freeing events.
+			// SAFETY: raw userdata is detached/cancelled in Drop before reclaiming events.
 			self.subscription = unsafe {
 				pulse::pa_context_subscribe(
 					self.context,
 					pulse::PA_SUBSCRIPTION_MASK_SINK_INPUT,
 					Some(subscribed),
-					(&mut *self.events as *mut Events).cast(),
+					self.events.cast(),
 				)
 			};
 			if self.subscription.is_null() {
@@ -446,7 +455,7 @@ impl Native {
 impl Drop for Native {
 	fn drop(&mut self) {
 		// SAFETY: streams/enumerations have already been dropped by the worker. Cancel
-		// and detach callbacks before releasing userdata and free the mainloop last.
+		// and detach callbacks, free Pulse handles, and reclaim events strictly last.
 		unsafe {
 			if !self.subscription.is_null() {
 				pulse::pa_operation_cancel(self.subscription);
@@ -460,6 +469,7 @@ impl Drop for Native {
 			if !self.mainloop.is_null() {
 				pulse::pa_mainloop_free(self.mainloop);
 			}
+			drop(Box::from_raw(self.events));
 		}
 	}
 }
@@ -469,12 +479,12 @@ extern "C" fn changed(
 	_: u32,
 	data: *mut c_void,
 ) {
-	// SAFETY: Native owns this stable userdata and detaches the callback before Drop.
+	// SAFETY: Native owns this raw userdata and detaches the callback before reclaiming it.
 	let events = unsafe { &*data.cast::<Events>() };
 	events.revision.set(events.revision.get().wrapping_add(1));
 }
 extern "C" fn subscribed(_: *mut pulse::pa_context, ok: i32, data: *mut c_void) {
-	// SAFETY: Native owns this userdata and cancels the operation before Drop.
+	// SAFETY: Native owns this raw userdata and cancels the operation before reclaiming it.
 	unsafe { &*data.cast::<Events>() }
 		.subscribed
 		.set(Some(ok != 0));
@@ -664,7 +674,7 @@ fn run(
 	// Applications whose monitor was refused. Their audio is dropped, not the share.
 	let mut excluded: Vec<Input> = Vec::new();
 	let mut active_epoch = epoch.load(Ordering::Acquire);
-	let mut active_revision = native.events.revision.get();
+	let mut active_revision = native.events().revision.get();
 	let started = Instant::now();
 	let mut next_listing = started;
 	let mut last_tick = started;
@@ -686,7 +696,7 @@ fn run(
 			_ => continue,
 		}
 		native.subscribe()?;
-		match native.events.subscribed.get() {
+		match native.events().subscribed.get() {
 			Some(true) => {}
 			Some(false) => return Err(UNAVAILABLE),
 			None if started.elapsed() > TIMEOUT => return Err(UNAVAILABLE),
@@ -711,7 +721,7 @@ fn run(
 		// A reported roster change only brings the next listing forward. It never tears down
 		// a running attachment, because these reports arrive continuously on some servers and
 		// rebuilding for each one would never finish confirming anything.
-		let current_revision = native.events.revision.get();
+		let current_revision = native.events().revision.get();
 		if current_revision != active_revision {
 			active_revision = current_revision;
 			next_listing = Instant::now();
@@ -1004,5 +1014,52 @@ mod tests {
 	#[test]
 	fn application_isolation_and_bounded_stereo_mix() {
 		super::check_isolation();
+	}
+	#[test]
+	fn pulse_callback_userdata_survives_moves_and_raw_reclamation() {
+		use super::{
+			Events, Listing, Native, OwnApplication, changed, listed_input, listed_sink, subscribed,
+		};
+		use std::ptr::null_mut;
+
+		let raw_events = Box::into_raw(Box::<Events>::default());
+		let native = Native {
+			mainloop: null_mut(),
+			context: null_mut(),
+			subscription: null_mut(),
+			events: raw_events,
+		};
+		let callback_ptr = raw_events.cast();
+		// Moving Native must not assert noalias over the callback-aliased Events allocation.
+		let moved = std::hint::black_box(native);
+		changed(null_mut(), 0, 0, callback_ptr);
+		changed(null_mut(), 0, 0, callback_ptr);
+		subscribed(null_mut(), 1, callback_ptr);
+		assert_eq!(moved.events().revision.get(), 2);
+		assert_eq!(moved.events().subscribed.get(), Some(true));
+		drop(moved);
+
+		let raw_listing = Box::into_raw(Box::new(Listing {
+			own: OwnApplication {
+				pid: 42,
+				binary: "serein".into(),
+			},
+			inputs: Vec::new(),
+			monitors: Vec::new(),
+			seen_inputs: 0,
+			seen_sinks: 0,
+			inputs_done: false,
+			sinks_done: false,
+			failed: false,
+		}));
+		let listing_ptr = raw_listing.cast();
+		// SAFETY: raw_listing remains alive until Box::from_raw below; EOL callbacks never dereference null info.
+		unsafe {
+			listed_input(null_mut(), std::ptr::null(), 1, listing_ptr);
+			assert!((*raw_listing).inputs_done && !(*raw_listing).sinks_done);
+			listed_sink(null_mut(), std::ptr::null(), 1, listing_ptr);
+			assert!((*raw_listing).sinks_done && !(*raw_listing).failed);
+			drop(Box::from_raw(raw_listing));
+		}
 	}
 }

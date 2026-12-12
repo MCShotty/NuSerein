@@ -2061,8 +2061,11 @@ impl MessagingUi {
 				.iter()
 				.any(|tile| tile.focus() == *focus && self.tile_has_video(state, channel, tile))
 		});
-		let collapse = !egui::Popup::is_any_open(ui.ctx())
-			&& ui.input(|input| input.key_pressed(egui::Key::Escape));
+		let collapse = ui.is_enabled()
+			&& focus.is_some()
+			&& !egui::Popup::is_any_open(ui.ctx())
+			&& ui.ctx().memory(|m| m.top_modal_layer().is_none())
+			&& ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
 		let focus = focus.filter(|_| !collapse);
 		self.voice_focus = focus;
 		// A live share turns the avatar-only DM stage into boxed tiles, as in Discord.

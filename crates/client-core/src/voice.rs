@@ -830,6 +830,7 @@ impl ClientState {
 		let request = self.voice.sequence;
 		self.voice.outgoing = ring.then_some((channel, request, false));
 		self.voice.ring_error = None;
+		self.clear_voice_emoji_sending();
 		self.voice.active = Some(Call {
 			channel,
 			guild,
@@ -874,6 +875,7 @@ impl ClientState {
 			.map(|c| c.channel)
 		{
 			self.retire_community_call(channel, request);
+			self.clear_voice_emoji_sending();
 		}
 		let is_stage = self
 			.voice
@@ -911,6 +913,7 @@ impl ClientState {
 		let muted = call.muted || !self.can_speak(call.channel) || is_stage;
 		self.voice.sequence = self.voice.sequence.wrapping_add(1);
 		let request = self.voice.sequence;
+		self.clear_voice_emoji_sending();
 		let call = self.voice.active.as_mut()?;
 		call.request = request;
 		if is_stage {
@@ -931,6 +934,7 @@ impl ClientState {
 		self.voice.outgoing = None;
 		let call = self.voice.active.take()?;
 		self.retire_community_call(call.channel, call.request);
+		self.clear_voice_emoji_sending();
 		self.voice.ring_error = None;
 		self.voice.departed = None;
 		Some(crate::Command::Voice(Command::Leave {
@@ -1058,6 +1062,7 @@ impl ClientState {
 					self.voice.active = None;
 					self.voice.outgoing = None;
 					self.voice.departed = Some((channel, request));
+					self.clear_voice_emoji_sending();
 					self.status = "This device's call session was replaced";
 				}
 			}
@@ -1380,6 +1385,7 @@ impl ClientState {
 						if call.phase != Phase::Failed {
 							self.voice.active = None;
 						}
+						self.clear_voice_emoji_sending();
 						return;
 					}
 				}
@@ -1473,6 +1479,7 @@ impl ClientState {
 					call.reconnecting = None;
 					call.error.get_or_insert(message);
 					call.participants.clear();
+					self.clear_voice_emoji_sending();
 				}
 			}
 			Event::SessionConfirmed { .. }
@@ -1608,6 +1615,7 @@ impl ClientState {
 			.is_some_and(|c| c.channel == channel && c.phase != Phase::Failed)
 		{
 			self.voice.active = None;
+			self.clear_voice_emoji_sending();
 		}
 	}
 	pub fn disconnect_voice(&mut self, reason: &'static str) {
@@ -1632,6 +1640,7 @@ impl ClientState {
 			call.error.get_or_insert(reason);
 			call.participants.clear();
 		}
+		self.clear_voice_emoji_sending();
 		if changed {
 			self.invalidate_navigation();
 		}

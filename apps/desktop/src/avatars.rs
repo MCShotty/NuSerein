@@ -622,6 +622,28 @@ impl AvatarWorker {
 		}
 		Some(result)
 	}
+	/// Removes one inactive account's cached images off the UI thread without activating it.
+	pub fn clear_account(account: Id, ctx: egui::Context) -> Result<Cleanup, &'static str> {
+		let root = local_store::data_dir()
+			.ok()
+			.map(|root| root.join("avatars").join(account.to_string()));
+		Self::clear_directory_async(root, ctx)
+	}
+	fn clear_directory_async(
+		root: Option<PathBuf>,
+		ctx: egui::Context,
+	) -> Result<Cleanup, &'static str> {
+		let (done, cleanup) = mpsc::sync_channel(1);
+		std::thread::Builder::new()
+			.name("avatar-clear".into())
+			.spawn(move || {
+				let result = clear_directory(root.as_deref());
+				let _ = done.send(result);
+				ctx.request_repaint();
+			})
+			.map_err(|_| "Could not start image cache removal")?;
+		Ok(cleanup)
+	}
 	/// Completion follows the last decode/write. Recreate the account worker only afterwards.
 	pub fn shutdown_and_clear(self) -> Cleanup {
 		self.finish(true)
@@ -643,13 +665,26 @@ impl Drop for AvatarWorker {
 	}
 }
 
+fn shared_cache_budget(root: &Path) -> Option<Arc<local_store::cache_budget::CacheBudget>> {
+	root.parent()
+		.filter(|parent| parent.file_name().is_some_and(|name| name == "avatars"))
+		.and_then(Path::parent)
+		.map(local_store::cache_budget::CacheBudget::for_root)
+}
+
 fn clear_directory(root: Option<&Path>) -> Result<(), &'static str> {
 	let root = root.ok_or("Could not locate cached images for removal")?;
-	match fs::remove_dir_all(root) {
+	let result = match fs::remove_dir_all(root) {
 		Ok(()) => Ok(()),
 		Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
 		Err(_) => Err("Could not remove cached images; files may remain on disk"),
+	};
+	if result.is_ok()
+		&& let Some(shared) = shared_cache_budget(root)
+	{
+		let _ = shared.refresh();
 	}
+	result
 }
 
 fn has_ext(path: &str, expected: &str) -> bool {
@@ -1499,11 +1534,7 @@ fn open_disks(root: Option<&Path>, limits: model::CachePreferences) -> [Option<D
 		return [None, None];
 	};
 	let _ = adopt_artwork(root);
-	let shared = root
-		.parent()
-		.filter(|parent| parent.file_name().is_some_and(|name| name == "avatars"))
-		.and_then(Path::parent)
-		.map(local_store::cache_budget::CacheBudget::for_root);
+	let shared = shared_cache_budget(root);
 	if let Some(shared) = &shared {
 		shared.set_retention(limits.retention());
 		shared.set_active_account(
@@ -1603,7 +1634,7 @@ fn is_allowed_cdn_redirect(url: &reqwest::Url) -> bool {
 	) || model::is_discord_images_ext_host(host)
 }
 
-fn build_cdn_client(proxy: Option<&discord_api::proxy::ApiProxy>) -> Option<reqwest::Client> {
+fn build_cdn_client(proxy: &discord_api::proxy::ApiProxy) -> Option<reqwest::Client> {
 	let builder = reqwest::Client::builder()
 		.https_only(true)
 		.user_agent(CDN_USER_AGENT)
@@ -1618,33 +1649,49 @@ fn build_cdn_client(proxy: Option<&discord_api::proxy::ApiProxy>) -> Option<reqw
 		.connect_timeout(Duration::from_secs(5))
 		// Keep one warm connection per concurrent job so bursts skip new TLS handshakes.
 		.pool_max_idle_per_host(JOBS);
-	let builder = match proxy {
-		Some(route) => route.client_builder(builder).ok()?,
-		None => builder.no_proxy(),
-	};
-	builder.build().ok()
+	proxy.client_builder(builder).ok()?.build().ok()
 }
 
 struct CdnClient {
 	proxy: watch::Receiver<Option<discord_api::proxy::ApiProxy>>,
-	cached: Option<(Option<discord_api::proxy::ApiProxy>, reqwest::Client)>,
+	cached: Option<(discord_api::proxy::ApiProxy, reqwest::Client)>,
 }
 
 impl CdnClient {
 	fn new(proxy: watch::Receiver<Option<discord_api::proxy::ApiProxy>>) -> Self {
 		let route = proxy.borrow().clone();
-		let cached = build_cdn_client(route.as_ref()).map(|client| (route, client));
+		let cached = route.and_then(|route| build_cdn_client(&route).map(|client| (route, client)));
 		Self { proxy, cached }
 	}
 
+	fn proxy_pending(&self) -> bool {
+		self.proxy.borrow().is_none()
+	}
+
+	fn proxy_closed(&self) -> bool {
+		self.proxy.borrow().is_none() && self.proxy.has_changed().is_err()
+	}
+
+	fn is_ready(&mut self) -> bool {
+		self.proxy.borrow_and_update().is_some()
+	}
+
+	async fn changed(&mut self) -> Result<(), watch::error::RecvError> {
+		self.proxy.changed().await
+	}
+
 	fn client(&mut self) -> Option<reqwest::Client> {
-		let route = self.proxy.borrow_and_update().clone();
+		let Some(route) = self.proxy.borrow_and_update().clone() else {
+			self.cached = None;
+			return None;
+		};
 		if let Some((previous, client)) = &self.cached
 			&& previous == &route
 		{
 			return Some(client.clone());
 		}
-		let client = build_cdn_client(route.as_ref())?;
+		self.cached = None;
+		let client = build_cdn_client(&route)?;
 		self.cached = Some((route, client.clone()));
 		Some(client)
 	}
@@ -1700,6 +1747,22 @@ fn host_cooldown_mut<'a>(cooldowns: &'a mut Vec<(String, Instant)>, host: &str) 
 	&mut cooldowns.last_mut().expect("pushed cooldown").1
 }
 
+fn enqueue_key(
+	key: String,
+	viewer: &mut VecDeque<String>,
+	artwork: &mut VecDeque<String>,
+	inline: &mut VecDeque<String>,
+) {
+	if Rendition::parse(&key).is_some_and(|rendition| rendition.lane == Lane::Viewer) {
+		viewer.push_back(key);
+	} else if partition(&key) == model::CachePartition::Artwork && !is_animated_key(&key) {
+		// Animated decorations decode every frame; they must not delay server icons.
+		artwork.push_back(key);
+	} else {
+		inline.push_back(key);
+	}
+}
+
 async fn run(
 	root: Option<&Path>,
 	mut requests: async_mpsc::Receiver<String>,
@@ -1723,7 +1786,8 @@ async fn run(
 	// download started before a clear still reaches the UI but is not written back to disk.
 	let mut cleared = [0u64; 2];
 	// Opened pictures first, then small shared artwork, then everything else in order.
-	let (mut viewer, mut artwork, mut inline) = (
+	let (mut viewer, mut artwork, mut inline, mut deferred_keys) = (
+		VecDeque::<String>::new(),
 		VecDeque::<String>::new(),
 		VecDeque::<String>::new(),
 		VecDeque::<String>::new(),
@@ -1752,6 +1816,7 @@ async fn run(
 						frames: Vec::new(),
 						error: None,
 						failure: LoadFailure::Permanent,
+						deferred: false,
 						cdn_cooldowns: Vec::new(),
 						api_until: now,
 					};
@@ -1777,6 +1842,9 @@ async fn run(
 			}
 			let job_cooldowns = cdn_cooldowns.subset_for(&urls);
 			let client = cdn_client.as_mut().and_then(CdnClient::client);
+			let proxy_pending = cdn_client
+				.as_ref()
+				.is_some_and(|cdn| cdn.proxy_pending() && !cdn.proxy_closed());
 			let job = load(Job {
 				budget: budget(&key),
 				key,
@@ -1785,6 +1853,7 @@ async fn run(
 				cache,
 				error,
 				client,
+				proxy_pending,
 				api_client: api_client.clone(),
 				cdn_cooldowns: job_cooldowns,
 				api_cooldown,
@@ -1799,17 +1868,54 @@ async fn run(
 				let Some(Ok(loaded)) = completed else { break };
 				loaded
 			},
-			key = requests.recv(), if viewer.len() + artwork.len() + inline.len() < QUEUED => {
+			changed = async {
+				match cdn_client.as_mut() {
+					Some(cdn) => cdn.changed().await,
+					None => std::future::pending().await,
+				}
+			}, if !deferred_keys.is_empty() => {
+				match changed {
+					Ok(()) => {
+						if cdn_client.as_mut().is_some_and(CdnClient::is_ready) {
+							while let Some(key) = deferred_keys.pop_front() {
+								enqueue_key(key, &mut viewer, &mut artwork, &mut inline);
+							}
+						}
+					}
+					Err(_) => {
+						let mut aborted = false;
+						while let Some(key) = deferred_keys.pop_front() {
+							tokio::select! {
+								biased;
+								_ = cancelled.changed() => {
+									aborted = true;
+									break;
+								}
+								result = results.send(AvatarResult {
+									key,
+									image: None,
+									frames: Vec::new(),
+									error: None,
+									stage: DecodeStage::Settled,
+									failure: LoadFailure::Transient,
+									_reservation: None,
+								}) => if !result {
+									aborted = true;
+									break;
+								}
+							}
+						}
+						if aborted {
+							break;
+						}
+					}
+				}
+				continue;
+			},
+			key = requests.recv(), if viewer.len() + artwork.len() + inline.len() + deferred_keys.len() < QUEUED => {
 				let Some(key) = key else { break };
 				if *cancelled.borrow() { break; }
-				if Rendition::parse(&key).is_some_and(|rendition| rendition.lane == Lane::Viewer) {
-					viewer.push_back(key);
-				} else if partition(&key) == model::CachePartition::Artwork && !is_animated_key(&key) {
-					// Animated decorations decode every frame; they must not delay server icons.
-					artwork.push_back(key);
-				} else {
-					inline.push_back(key);
-				}
+				enqueue_key(key, &mut viewer, &mut artwork, &mut inline);
 				continue;
 			},
 			changed = control.limits.changed() => {
@@ -1848,6 +1954,7 @@ async fn run(
 				frames,
 				mut error,
 				failure,
+				deferred,
 				cdn_cooldowns: updated_cooldowns,
 				api_until,
 			},
@@ -1858,6 +1965,19 @@ async fn run(
 		api_cooldown = api_cooldown.max(api_until);
 		if *cancelled.borrow() {
 			break;
+		}
+		if deferred {
+			if cdn_client.as_mut().is_some_and(CdnClient::is_ready) {
+				enqueue_key(key, &mut viewer, &mut artwork, &mut inline);
+				continue;
+			}
+			if cdn_client
+				.as_ref()
+				.is_some_and(|cdn| cdn.proxy_pending() && !cdn.proxy_closed())
+			{
+				deferred_keys.push_back(key);
+				continue;
+			}
 		}
 		if generation == cleared[partition(&key) as usize]
 			&& disk_key(&key).is_some()
@@ -1952,6 +2072,7 @@ struct Job {
 	cache: Option<DiskReader>,
 	error: Option<&'static str>,
 	client: Option<reqwest::Client>,
+	proxy_pending: bool,
 	api_client: Option<Arc<tokio::sync::Mutex<ApiClient>>>,
 	cdn_cooldowns: Vec<(String, Instant)>,
 	api_cooldown: Instant,
@@ -1966,6 +2087,7 @@ struct Loaded {
 	frames: ui::GifFrames,
 	error: Option<&'static str>,
 	failure: LoadFailure,
+	deferred: bool,
 	cdn_cooldowns: Vec<(String, Instant)>,
 	api_until: Instant,
 }
@@ -1979,6 +2101,7 @@ async fn load(job: Job) -> Loaded {
 		cache,
 		mut error,
 		client,
+		proxy_pending,
 		api_client,
 		mut cdn_cooldowns,
 		api_cooldown,
@@ -2016,6 +2139,7 @@ async fn load(job: Job) -> Loaded {
 				frames,
 				error,
 				failure: LoadFailure::Transient,
+				deferred: false,
 				cdn_cooldowns,
 				api_until,
 			};
@@ -2024,6 +2148,19 @@ async fn load(job: Job) -> Loaded {
 			early = None;
 		}
 		stale = image;
+	}
+	if client.is_none() && proxy_pending {
+		return Loaded {
+			key,
+			fetched: None,
+			image: None,
+			frames: Vec::new(),
+			error: None,
+			failure: LoadFailure::Transient,
+			deferred: true,
+			cdn_cooldowns,
+			api_until,
+		};
 	}
 	let (mut image, mut frames, mut fetched) = (None, Vec::new(), None);
 	let mut stale_fetched = None;
@@ -2073,6 +2210,7 @@ async fn load(job: Job) -> Loaded {
 		frames,
 		error,
 		failure,
+		deferred: false,
 		cdn_cooldowns,
 		api_until,
 	}
@@ -2839,9 +2977,18 @@ impl Disk {
 	/// Removes this partition's images but not nested partitions.
 	fn clear(&mut self) -> io::Result<()> {
 		for entry in fs::read_dir(&self.root)? {
-			let entry = entry?;
-			if entry.file_type()?.is_file() {
-				fs::remove_file(entry.path())?;
+			let entry = match entry {
+				Ok(entry) => entry,
+				Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+				Err(error) => return Err(error),
+			};
+			let file_type = match entry.file_type() {
+				Ok(file_type) => file_type,
+				Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+				Err(error) => return Err(error),
+			};
+			if file_type.is_file() {
+				remove_file_if_present(entry.path())?;
 			}
 		}
 		self.bytes = 0;
@@ -2900,9 +3047,7 @@ impl Disk {
 			file.write_all(bytes)?;
 			drop(file);
 			#[cfg(windows)]
-			if path.exists() {
-				fs::remove_file(&path)?;
-			}
+			remove_file_if_present(&path)?;
 			fs::rename(&temp, &path)
 		})();
 		if result.is_err() {
@@ -2926,12 +3071,24 @@ impl Disk {
 			self.bytes = 0;
 			self.files = 0;
 			for entry in fs::read_dir(&self.root)? {
-				let entry = entry?;
-				let metadata = entry.metadata()?;
+				let entry = match entry {
+					Ok(entry) => entry,
+					Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+					Err(error) => return Err(error),
+				};
+				let metadata = match entry.metadata() {
+					Ok(metadata) => metadata,
+					Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+					Err(error) => return Err(error),
+				};
 				if !metadata.is_file() {
 					continue;
 				}
-				let modified = metadata.modified()?;
+				let modified = match metadata.modified() {
+					Ok(modified) => modified,
+					Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+					Err(error) => return Err(error),
+				};
 				if self
 					.shared
 					.as_ref()
@@ -2950,7 +3107,7 @@ impl Disk {
 						.unwrap_or_default()
 						>= self.retention
 				{
-					fs::remove_file(entry.path())?;
+					remove_file_if_present(entry.path())?;
 					continue;
 				}
 				self.bytes = self.bytes.saturating_add(metadata.len());
@@ -2969,9 +3126,9 @@ impl Disk {
 				return Err(io::ErrorKind::StorageFull.into());
 			}
 			for (_, path, bytes) in oldest.into_sorted_vec() {
-				fs::remove_file(path)?;
+				remove_file_if_present(path)?;
 				self.bytes = self.bytes.saturating_sub(bytes);
-				self.files -= 1;
+				self.files = self.files.saturating_sub(1);
 				if self.bytes + reserve_bytes <= self.limit.bytes
 					&& self.files + reserve_files <= self.limit.files
 				{
@@ -2984,6 +3141,14 @@ impl Disk {
 			shared.refresh()?;
 		}
 		Ok(())
+	}
+}
+
+fn remove_file_if_present(path: impl AsRef<Path>) -> io::Result<()> {
+	match fs::remove_file(path) {
+		Ok(()) => Ok(()),
+		Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+		Err(error) => Err(error),
 	}
 }
 
@@ -4885,6 +5050,7 @@ mod tests {
 			cache: None,
 			error: None,
 			client: Some(client),
+			proxy_pending: false,
 			api_client: None,
 			cdn_cooldowns: Vec::new(),
 			api_cooldown: Instant::now(),
@@ -4990,6 +5156,141 @@ mod tests {
 		assert!(is_webm(b"\x1a\x45\xdf\xa3\x9f\x42\x86\x81\x01"));
 		assert!(is_motion_container(b"\x1a\x45\xdf\xa3\x9f\x42\x86\x81\x01"));
 		assert!(is_motion_container(b"\0\0\0\x18ftypmp42\0\0\0\0"));
+	}
+
+	#[tokio::test]
+	async fn cdn_client_waits_for_proxy_and_serves_local_disk_cache_while_none() {
+		let (proxy_tx, proxy_rx) = watch::channel::<Option<discord_api::proxy::ApiProxy>>(None);
+		let mut cdn = CdnClient::new(proxy_rx);
+		assert!(cdn.proxy_pending());
+		assert!(!cdn.proxy_closed());
+		assert!(cdn.client().is_none());
+
+		let root = std::env::temp_dir().join(format!(
+			"serein-avatar-proxy-test-{}-{}",
+			std::process::id(),
+			SystemTime::now()
+				.duration_since(SystemTime::UNIX_EPOCH)
+				.unwrap()
+				.as_nanos()
+		));
+		let mut disk = Disk::open(root.clone()).unwrap();
+		disk.write("default-0", &png(16, 16)).unwrap();
+
+		let (early, _rx) = result_channel(egui::Context::default());
+		let cached_hit = load(Job {
+			budget: budget("default-0"),
+			key: "default-0".into(),
+			url: cdn_url("default-0").unwrap(),
+			fallback: None,
+			cache: Some(disk.reader()),
+			error: None,
+			client: cdn.client(),
+			proxy_pending: cdn.proxy_pending(),
+			api_client: None,
+			cdn_cooldowns: Vec::new(),
+			api_cooldown: Instant::now(),
+			early: early.clone(),
+		})
+		.await;
+		assert!(cached_hit.image.is_some());
+		assert!(!cached_hit.deferred);
+
+		let uncached = load(Job {
+			budget: budget("default-1"),
+			key: "default-1".into(),
+			url: cdn_url("default-1").unwrap(),
+			fallback: None,
+			cache: Some(disk.reader()),
+			error: None,
+			client: cdn.client(),
+			proxy_pending: cdn.proxy_pending(),
+			api_client: None,
+			cdn_cooldowns: Vec::new(),
+			api_cooldown: Instant::now(),
+			early,
+		})
+		.await;
+		assert!(uncached.image.is_none());
+		assert!(uncached.deferred);
+
+		proxy_tx.send_replace(Some(discord_api::proxy::ApiProxy::Direct));
+		assert!(!cdn.proxy_pending());
+		assert!(cdn.client().is_some());
+		proxy_tx.send_replace(None);
+		assert!(cdn.client().is_none());
+		drop(proxy_tx);
+		assert!(cdn.proxy_closed());
+		let _ = fs::remove_dir_all(&root);
+	}
+
+	#[test]
+	fn disk_prune_and_clear_tolerate_concurrent_not_found() {
+		let root = std::env::temp_dir().join(format!(
+			"serein-avatar-notfound-test-{}-{}",
+			std::process::id(),
+			SystemTime::now()
+				.duration_since(SystemTime::UNIX_EPOCH)
+				.unwrap()
+				.as_nanos()
+		));
+		let mut disk = Disk::open(root.clone()).unwrap();
+		assert!(remove_file_if_present(root.join("missing.png")).is_ok());
+
+		let mut paths = Vec::new();
+		for index in 0..32 {
+			let path = root.join(format!("temp-{index}.part"));
+			fs::write(&path, b"evictable").unwrap();
+			paths.push(path);
+		}
+		let remover = std::thread::spawn(move || {
+			for path in paths {
+				let _ = fs::remove_file(path);
+			}
+		});
+		disk.prune(0, 0).unwrap();
+		remover.join().unwrap();
+
+		let mut clear_paths = Vec::new();
+		for index in 0..32 {
+			let path = root.join(format!("clear-{index}.png"));
+			fs::write(&path, b"evictable").unwrap();
+			clear_paths.push(path);
+		}
+		let clear_remover = std::thread::spawn(move || {
+			for path in clear_paths {
+				let _ = fs::remove_file(path);
+			}
+		});
+		disk.clear().unwrap();
+		clear_remover.join().unwrap();
+		let _ = fs::remove_dir_all(&root);
+	}
+
+	#[test]
+	fn clear_directory_async_removes_inactive_account_cache() {
+		let root = std::env::temp_dir().join(format!(
+			"serein-avatar-clear-test-{}-{}",
+			std::process::id(),
+			SystemTime::now()
+				.duration_since(SystemTime::UNIX_EPOCH)
+				.unwrap()
+				.as_nanos()
+		));
+		let account_dir = root.join("avatars").join("42");
+		fs::create_dir_all(&account_dir).unwrap();
+		fs::write(account_dir.join("default-0.png"), b"cached").unwrap();
+		let cleanup = AvatarWorker::clear_directory_async(
+			Some(account_dir.clone()),
+			egui::Context::default(),
+		)
+		.unwrap();
+		assert_eq!(
+			cleanup.recv_timeout(Duration::from_secs(5)).unwrap(),
+			Ok(())
+		);
+		assert!(!account_dir.exists());
+		let _ = fs::remove_dir_all(&root);
 	}
 }
 

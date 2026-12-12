@@ -201,6 +201,7 @@ pub struct Bridge {
 	connection_interrupted: bool,
 	ticks: BTreeMap<String, TickSchedule>,
 	transitions: BTreeMap<String, Transition>,
+	pending_forgets: VecDeque<String>,
 }
 impl Bridge {
 	fn tick_pending(&self, generation: u64, id: &str) -> bool {
@@ -502,11 +503,14 @@ impl Bridge {
 		}
 	}
 	pub fn cleanup_pending(&self) -> bool {
-		self.pending.values().any(|pending| pending.cleanup)
+		self.pending.values().any(|pending| pending.cleanup) || !self.pending_forgets.is_empty()
 	}
-	pub fn logout(&mut self, ctx: &egui::Context) -> Result<(), String> {
+	/// Stops in-memory extension runtime state for an account switch/add without deleting
+	/// the outgoing account's on-disk plugin directory.
+	pub fn stop_session(&mut self) {
 		self.message_events.clear();
 		self.app_key = None;
+		self.extended_key = None;
 		self.app_context_changed = false;
 		self.data_changes = Default::default();
 		self.data_key = None;
@@ -526,27 +530,40 @@ impl Bridge {
 		self.pending.retain(|_, pending| pending.cleanup);
 		if let Some(host) = &mut self.host {
 			host.cancel();
-			if let Some((generation, Some(account))) = &self.scope {
-				let token = host.submit(
-					Job::Logout {
-						account: account.clone(),
-					},
-					ctx,
-				)?;
-				self.pending.insert(
-					token,
-					Pending {
-						catalog: false,
-						theme_save: false,
-						generation: *generation,
-						cleanup: true,
-						reconcile: false,
-						preview: None,
-						invocation: None,
-						tick: None,
-					},
-				);
-			}
+		}
+	}
+	pub fn forget_account(&mut self, account: model::Id) {
+		let key = account.0.to_string();
+		if !self.pending_forgets.iter().any(|existing| existing == &key)
+			&& self.pending_forgets.len() < model::MAX_SAVED_ACCOUNTS
+		{
+			self.pending_forgets.push_back(key);
+		}
+	}
+	pub fn logout(&mut self, ctx: &egui::Context) -> Result<(), String> {
+		self.stop_session();
+		if let Some(host) = &mut self.host
+			&& let Some((generation, Some(account))) = &self.scope
+		{
+			let token = host.submit(
+				Job::Logout {
+					account: account.clone(),
+				},
+				ctx,
+			)?;
+			self.pending.insert(
+				token,
+				Pending {
+					catalog: false,
+					theme_save: false,
+					generation: *generation,
+					cleanup: true,
+					reconcile: false,
+					preview: None,
+					invocation: None,
+					tick: None,
+				},
+			);
 		}
 		Ok(())
 	}
@@ -573,6 +590,7 @@ impl Bridge {
 					.map(|root| root.join("extensions"))
 			};
 			let Some(root) = root else {
+				self.pending_forgets.clear();
 				messaging.extensions.status = "Application data directory is unavailable.".into();
 				return;
 			};
@@ -972,6 +990,7 @@ impl Bridge {
 				Ok(Event::LoggedOut | Event::Preview { .. }) => {}
 			}
 		}
+		self.drain_pending_forgets(account.as_deref(), state.generation, ctx, demo);
 		if let Some(receiver) = &self.picker {
 			match receiver.try_recv() {
 				Ok(path) => {
@@ -1578,6 +1597,46 @@ impl Bridge {
 			messaging.extensions.retry_preview(id);
 		}
 	}
+	fn drain_pending_forgets(
+		&mut self,
+		active_account: Option<&str>,
+		generation: u64,
+		ctx: &egui::Context,
+		demo: bool,
+	) {
+		if demo {
+			self.pending_forgets.clear();
+			return;
+		}
+		let Some(host) = &mut self.host else {
+			return;
+		};
+		while let Some(forgotten) = self.pending_forgets.front().cloned() {
+			if active_account == Some(forgotten.as_str()) {
+				self.pending_forgets.pop_front();
+				continue;
+			}
+			match host.submit(Job::ForgetAccount { account: forgotten }, ctx) {
+				Ok(token) => {
+					self.pending_forgets.pop_front();
+					self.pending.insert(
+						token,
+						Pending {
+							catalog: false,
+							theme_save: false,
+							generation,
+							cleanup: true,
+							reconcile: false,
+							preview: None,
+							invocation: None,
+							tick: None,
+						},
+					);
+				}
+				Err(_) => break,
+			}
+		}
+	}
 	fn submit(
 		&mut self,
 		job: Job,
@@ -1593,7 +1652,10 @@ impl Bridge {
 			Job::Preview { id, preview, .. } => Some((id.clone(), preview.sha256.clone())),
 			_ => None,
 		};
-		let cleanup = matches!(job, Job::Disable { .. } | Job::Logout { .. });
+		let cleanup = matches!(
+			job,
+			Job::Disable { .. } | Job::Logout { .. } | Job::ForgetAccount { .. }
+		);
 		let theme_save = matches!(job, Job::SaveTheme { .. });
 		let catalog = matches!(job, Job::RefreshCatalog);
 		let reconcile =
@@ -2289,5 +2351,50 @@ mod tests {
 		assert!(bridge.source_for(&id, &"a".repeat(64), true).is_none());
 		assert!(bridge.source_for(&id, &"b".repeat(64), false).is_none());
 		assert!(bridge.source_for(&id, &"d".repeat(64), true).is_none());
+	}
+
+	#[test]
+	fn stop_session_preserves_disk_while_forget_account_cleans_inactive_account() {
+		let root = std::env::temp_dir().join(format!(
+			"serein-bridge-forget-test-{}-{}",
+			std::process::id(),
+			std::time::SystemTime::now()
+				.duration_since(std::time::UNIX_EPOCH)
+				.unwrap()
+				.as_nanos()
+		));
+		let mut bridge = Bridge {
+			host: Some(ExtensionHost::new(root.clone())),
+			scope: Some((1, Some("1".into()))),
+			..Default::default()
+		};
+		bridge.connection_observed = true;
+		bridge.stop_session();
+		assert!(!bridge.connection_observed);
+		assert!(!bridge.cleanup_pending());
+		assert!(bridge.pending.is_empty());
+
+		let ctx = egui::Context::default();
+		bridge.forget_account(model::Id(1));
+		bridge.forget_account(model::Id(2));
+		bridge.forget_account(model::Id(2));
+		assert_eq!(bridge.pending_forgets.len(), 2);
+		assert!(bridge.cleanup_pending());
+		// Active account "1" is skipped; inactive account "2" is submitted for cleanup.
+		bridge.drain_pending_forgets(Some("1"), 1, &ctx, false);
+		assert!(bridge.pending_forgets.is_empty());
+		assert_eq!(bridge.pending.len(), 1);
+		assert!(bridge.cleanup_pending());
+		let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+		while std::time::Instant::now() < deadline {
+			if let Some((token, outcome)) = bridge.host.as_mut().unwrap().poll() {
+				assert!(outcome.is_ok());
+				bridge.pending.remove(&token);
+				break;
+			}
+			std::thread::sleep(std::time::Duration::from_millis(10));
+		}
+		assert!(!bridge.cleanup_pending());
+		let _ = std::fs::remove_dir_all(&root);
 	}
 }

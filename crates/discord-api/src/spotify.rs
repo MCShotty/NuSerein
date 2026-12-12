@@ -89,15 +89,10 @@ impl Playback {
 			self.token = None;
 		}
 		if self.token.is_none() {
-			let connection = &self.account.as_ref().ok_or(Failure::Protocol)?.1;
+			let path = access_token_path(&self.account.as_ref().ok_or(Failure::Protocol)?.1)?;
 			let bytes = Zeroizing::new(
-				api.request_limited(
-					Method::GET,
-					&format!("/users/@me/connections/spotify/{connection}/access-token"),
-					None,
-					MAX_TOKEN_BYTES,
-				)
-				.await?,
+				api.request_limited(Method::GET, &path, None, MAX_TOKEN_BYTES)
+					.await?,
 			);
 			#[derive(Deserialize)]
 			struct Token<'a> {
@@ -182,6 +177,32 @@ impl Playback {
 	}
 }
 
+fn valid_connection_id(id: &str) -> bool {
+	model::account_settings::ConnectionKey {
+		kind: "spotify".into(),
+		id: id.to_owned(),
+	}
+	.valid()
+}
+
+fn access_token_path(id: &str) -> Result<String, Failure> {
+	if !valid_connection_id(id) {
+		return Err(Failure::Protocol);
+	}
+	let mut path = String::from("/users/@me/connections/spotify/");
+	for byte in id.bytes() {
+		if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'~') {
+			path.push(char::from(byte));
+		} else {
+			path.push('%');
+			path.push(char::from(b"0123456789ABCDEF"[(byte >> 4) as usize]));
+			path.push(char::from(b"0123456789ABCDEF"[(byte & 15) as usize]));
+		}
+	}
+	path.push_str("/access-token");
+	Ok(path)
+}
+
 fn sharing_connection(bytes: &[u8]) -> Result<Option<String>, Failure> {
 	#[derive(Deserialize)]
 	struct Connection {
@@ -202,13 +223,7 @@ fn sharing_connection(bytes: &[u8]) -> Result<Option<String>, Failure> {
 	else {
 		return Ok(None);
 	};
-	if connection.id.is_empty()
-		|| connection.id.len() > 128
-		|| !connection
-			.id
-			.bytes()
-			.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-	{
+	if !valid_connection_id(&connection.id) {
 		return Err(Failure::Protocol);
 	}
 	Ok(Some(connection.id))
@@ -217,10 +232,25 @@ fn sharing_connection(bytes: &[u8]) -> Result<Option<String>, Failure> {
 /// Offline assertions for the desktop debug command; never performs an HTTP request.
 #[cfg(debug_assertions)]
 pub fn debug_check() {
+	for id in ["synthetic_123", "jane.doe", "user..name"] {
+		let bytes =
+			serde_json::json!([{"id":id,"type":"spotify","show_activity":true}]).to_string();
+		assert_eq!(
+			sharing_connection(bytes.as_bytes()).unwrap(),
+			Some(id.into())
+		);
+	}
 	assert_eq!(
-		sharing_connection(br#"[{"id":"synthetic_123","type":"spotify","show_activity":true}]"#)
-			.unwrap(),
-		Some("synthetic_123".into())
+		access_token_path("jane.doe").unwrap(),
+		"/users/@me/connections/spotify/jane%2Edoe/access-token"
+	);
+	assert_eq!(
+		access_token_path("a..b").unwrap(),
+		"/users/@me/connections/spotify/a%2E%2Eb/access-token"
+	);
+	assert_eq!(
+		access_token_path("../other?x=1#y").unwrap(),
+		"/users/@me/connections/spotify/%2E%2E%2Fother%3Fx%3D1%23y/access-token"
 	);
 	for bytes in [
 		br#"[{"id":"synthetic","type":"spotify","show_activity":true,"revoked":true}]"#.as_slice(),
@@ -230,17 +260,104 @@ pub fn debug_check() {
 	] {
 		assert_eq!(sharing_connection(bytes).unwrap(), None);
 	}
-	for id in [
-		"",
-		"../other",
-		"a/b",
-		"a?query",
-		"a#fragment",
-		"a%2fb",
-		"a b",
-	] {
+	let too_long = "x".repeat(129);
+	for id in ["", ".", "..", "a\nb", "a\0b", too_long.as_str()] {
 		let bytes =
 			serde_json::json!([{"id":id,"type":"spotify","show_activity":true}]).to_string();
 		assert!(sharing_connection(bytes.as_bytes()).is_err());
+		assert!(access_token_path(id).is_err());
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use client_core::auth::SessionSecret;
+	use std::sync::Arc;
+	use tokio::{
+		io::{AsyncReadExt, AsyncWriteExt},
+		net::TcpListener,
+	};
+
+	#[test]
+	fn dotted_and_legacy_spotify_connection_ids_are_validated_and_percent_encoded() {
+		for (id, expected_segment) in [
+			("synthetic_123", "synthetic_123"),
+			("jane.doe", "jane%2Edoe"),
+			("legacy..user.", "legacy%2E%2Euser%2E"),
+			("a/b?c#d%20e", "a%2Fb%3Fc%23d%2520e"),
+		] {
+			let bytes =
+				serde_json::json!([{"id":id,"type":"spotify","show_activity":true}]).to_string();
+			assert_eq!(
+				sharing_connection(bytes.as_bytes()).unwrap(),
+				Some(id.into())
+			);
+			let path = access_token_path(id).unwrap();
+			assert_eq!(
+				path,
+				format!("/users/@me/connections/spotify/{expected_segment}/access-token")
+			);
+			assert!(!path.contains(".."));
+		}
+		let too_long = "x".repeat(129);
+		for invalid in ["", ".", "..", "a\nb", "a\rb", "a\0b", too_long.as_str()] {
+			let bytes = serde_json::json!([{"id":invalid,"type":"spotify","show_activity":true}])
+				.to_string();
+			assert!(sharing_connection(bytes.as_bytes()).is_err());
+			assert!(access_token_path(invalid).is_err());
+		}
+	}
+
+	#[tokio::test]
+	async fn dotted_spotify_connection_paths_pass_rest_path_guard() {
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let mut api = DiscordApi::new(Arc::new(
+			SessionSecret::from_owner_input("SYNTHETIC_SPOTIFY_TOKEN".into()).unwrap(),
+		))
+		.unwrap();
+		api.base = format!("http://{}", listener.local_addr().unwrap());
+		let cases = [
+			(
+				"jane.doe",
+				"GET /users/@me/connections/spotify/jane%2Edoe/access-token HTTP/1.1\r\n",
+			),
+			(
+				"user..name",
+				"GET /users/@me/connections/spotify/user%2E%2Ename/access-token HTTP/1.1\r\n",
+			),
+		];
+		let server = tokio::spawn(async move {
+			for (_, expected_line) in cases {
+				let (mut socket, _) = listener.accept().await.unwrap();
+				let mut buffer = [0; 4096];
+				let n = socket.read(&mut buffer).await.unwrap();
+				assert!(
+					std::str::from_utf8(&buffer[..n])
+						.unwrap()
+						.starts_with(expected_line)
+				);
+				let body = r#"{"access_token":"synthetic_spotify_access"}"#;
+				socket
+					.write_all(
+						format!(
+							"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+							body.len()
+						)
+						.as_bytes(),
+					)
+					.await
+					.unwrap();
+			}
+		});
+		for (id, _) in cases {
+			let path = access_token_path(id).unwrap();
+			let response = api
+				.request_limited(Method::GET, &path, None, MAX_TOKEN_BYTES)
+				.await
+				.unwrap();
+			assert!(response.ends_with(b"}"));
+		}
+		server.await.unwrap();
 	}
 }

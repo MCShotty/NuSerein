@@ -128,7 +128,7 @@ pub async fn run(
 	),
 	activity: watch::Sender<Option<Activity>>,
 	report: watch::Sender<Detection>,
-	invites: watch::Sender<Option<(u64, String)>>,
+	invites: mpsc::Sender<String>,
 	ctx: egui::Context,
 	user: User,
 	api: Arc<discord_api::DiscordApi>,
@@ -256,7 +256,7 @@ impl Drop for Abort {
 async fn listen<A: Applications>(
 	activity: &watch::Sender<Option<Activity>>,
 	report: &watch::Sender<Detection>,
-	invites: &watch::Sender<Option<(u64, String)>>,
+	invites: &mpsc::Sender<String>,
 	ctx: &egui::Context,
 	user: &User,
 	service: &A,
@@ -276,7 +276,6 @@ async fn listen<A: Applications>(
 	let mut scanned = None;
 	let mut next_accept_ipc = Instant::now();
 	let mut next_accept_web = Instant::now();
-	let mut invite_count = 0;
 	let _scanner = Abort(tokio::spawn(scan(
 		service.clone(),
 		scan_send,
@@ -327,8 +326,7 @@ async fn listen<A: Applications>(
 				publish(&values, &scanned, activity, report, ctx);
 			},
 			Some(code) = invite_receive.recv() => {
-				invite_count += 1;
-				let _ = invites.send_replace(Some((invite_count, code)));
+				let _ = invites.try_send(code);
 				ctx.request_repaint();
 			},
 			Some(result) = workers.join_next(), if !workers.is_empty() => {
@@ -1703,5 +1701,42 @@ mod tests {
 		assert_eq!(display.started_at, None);
 		assert_eq!(display.ends_at, Some(1_700_000_000_000));
 		assert!(display.valid());
+	}
+
+	#[tokio::test]
+	async fn rpc_invites_survive_activity_sharing_toggle() {
+		let (enabled, enabled_rx) = watch::channel(false);
+		let (activity, _activity_rx) = watch::channel(None);
+		let (report, _report_rx) = watch::channel(Ok(None));
+		let (invite_tx, mut invite_rx) = mpsc::channel::<String>(4);
+		let round = Arc::new(AtomicUsize::new(0));
+		let round_clone = round.clone();
+		let worker = tokio::spawn(async move {
+			let ctx = egui::Context::default();
+			run_enabled(enabled_rx, &activity, &report, &ctx, || {
+				let invite_tx = invite_tx.clone();
+				let id = round_clone.fetch_add(1, Ordering::SeqCst) + 1;
+				async move {
+					let _ = invite_tx.try_send(format!("invite-{id}"));
+					std::future::pending::<Result<(), &'static str>>().await
+				}
+			})
+			.await;
+		});
+		for expected in ["invite-1", "invite-2"] {
+			enabled.send(true).unwrap();
+			let code = timeout(Duration::from_secs(2), invite_rx.recv())
+				.await
+				.unwrap()
+				.unwrap();
+			assert_eq!(code, expected);
+			enabled.send(false).unwrap();
+			tokio::task::yield_now().await;
+		}
+		drop(enabled);
+		timeout(Duration::from_secs(2), worker)
+			.await
+			.unwrap()
+			.unwrap();
 	}
 }

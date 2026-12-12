@@ -487,6 +487,14 @@ impl StickersUi {
 							.char_limit(200),
 					)
 					.labelled_by(label.id);
+					if !valid_fields(name, description, tags) {
+						ui.add_space(12.0);
+						crate::dialog::notice(
+							ui,
+							crate::dialog::Level::Error,
+							"server-stickers-show-use-a-230-character-name-an-optional-description-up-to",
+						);
+					}
 				}
 				Dialog::Delete { .. } => {}
 			});
@@ -561,9 +569,7 @@ impl StickersUi {
 }
 
 fn valid_fields(name: &str, description: &str, tags: &str) -> bool {
-	(2..=30).contains(&name.trim().chars().count())
-		&& description.trim().chars().count() <= 100
-		&& (1..=200).contains(&tags.trim().chars().count())
+	model::server_admin::valid_sticker_fields(name.trim(), description.trim(), tags.trim())
 		&& !name
 			.chars()
 			.chain(description.chars())
@@ -576,8 +582,53 @@ mod tests {
 	#[test]
 	fn sticker_fields_are_bounded_and_require_related_emoji() {
 		assert!(super::valid_fields("ratta", "A small rat", "🐀"));
+		assert!(super::valid_fields("ratta", "", "🐀"));
+		assert!(super::valid_fields("ratta", "ok", "🐀"));
+		assert!(!super::valid_fields("ratta", "a", "🐀"));
+		assert!(!super::valid_fields("ratta", " a ", "🐀"));
 		assert!(!super::valid_fields("x", "", "🐀"));
 		assert!(!super::valid_fields("ratta", "", ""));
 		assert!(!super::valid_fields("ratta", "", "x\n"));
+	}
+
+	#[test]
+	fn edit_dialog_shows_notice_for_single_character_description() {
+		let ctx = egui::Context::default();
+		crate::design::apply(&ctx);
+		let mut state = test_support::demo_state();
+		let guild = state.guilds[0].id;
+		let mut stickers = super::StickersUi {
+			dialog: Some(super::Dialog::Edit {
+				id: model::Id(1),
+				name: "ratta".into(),
+				description: "a".into(),
+				tags: "🐀".into(),
+			}),
+			..Default::default()
+		};
+		let mut commands = Vec::new();
+		let mut labels = Vec::new();
+		let output = ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					egui::vec2(800.0, 600.0),
+				)),
+				..Default::default()
+			},
+			|ui| stickers.dialog(ui.ctx(), &mut state, guild, &mut commands),
+		);
+		for shape in &output.shapes {
+			crate::test_ui::visual_text(&shape.shape, &mut labels);
+		}
+		output.drop_without_applying_deltas();
+		let notice = crate::i18n::translate(
+			"server-stickers-show-use-a-230-character-name-an-optional-description-up-to",
+		);
+		assert!(
+			labels.iter().any(|(text, _)| text == &notice),
+			"expected validation notice in Edit dialog: {labels:?}"
+		);
+		assert!(commands.is_empty());
 	}
 }

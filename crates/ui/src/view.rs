@@ -436,12 +436,6 @@ impl MessagingUi {
 		}
 		if self.server_settings.is_open() {
 			self.extensions.stop_theme_preview(&ctx);
-			if self.profile.open_user().is_some()
-				&& ctx
-					.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-			{
-				self.profile.close();
-			}
 			self.server_settings.show(
 				&ctx,
 				state,
@@ -525,6 +519,12 @@ impl MessagingUi {
 			&& !image_open
 			&& !self.switcher.is_open()
 			&& !self.ime_active
+			&& ctx.memory(|m| {
+				m.top_modal_layer()
+					.is_none_or(|layer| layer == crate::switcher::modal_layer())
+			}) && !egui::Popup::is_any_open(&ctx)
+			&& !self.timeline.video.is_fullscreen()
+			&& !self.is_voice_fullscreen()
 			&& ctx.input(|input| {
 				input.focused
 					&& !input
@@ -839,11 +839,9 @@ impl MessagingUi {
 			commands.push(command);
 		}
 		let wide_members = ui.available_width() >= 720.0;
-		if !settings_open
-			&& !browsing_channels
+		let search_shortcut_ready = !settings_open
 			&& !self.switcher_frame
 			&& !self.ime_active
-			&& state.can_search()
 			&& ctx.memory(|memory| memory.top_modal_layer().is_none())
 			&& !egui::Popup::is_any_open(&ctx)
 			&& ctx.input(|input| {
@@ -855,19 +853,23 @@ impl MessagingUi {
 						egui::Event::Ime(egui::ImeEvent::DeleteSurrounding { .. }) => true,
 						_ => false,
 					})
-			}) && ctx.input_mut(|input| {
-			crate::keybinds::pressed_exact(
-				input,
-				self.keybinds
-					.chord(model::KeybindAction::SearchConversation),
-			)
-		}) && let Some(channel) = state.selected
+			});
+		if search_shortcut_ready
+			&& !browsing_channels
+			&& state.can_search()
+			&& ctx.input_mut(|input| {
+				crate::keybinds::pressed_exact(
+					input,
+					self.keybinds
+						.chord(model::KeybindAction::SearchConversation),
+				)
+			}) && let Some(channel) = state.selected
 		{
 			self.search.focus_conversation(channel, state);
 		}
 		self.reconcile_submitted_command(state);
-		if browsing_channels
-			&& !self.ime_active
+		if search_shortcut_ready
+			&& browsing_channels
 			&& ctx.input_mut(|input| {
 				crate::keybinds::pressed_exact(
 					input,
@@ -877,7 +879,17 @@ impl MessagingUi {
 			}) {
 			self.browse_channels.focus_search();
 		}
-		self.search.sync(&ctx, state, &mut commands);
+		let search_escape = !settings_open
+			&& !image_open
+			&& !self.switcher_frame
+			&& self.profile.open_user().is_none()
+			&& self.profile_image.is_none()
+			&& !self.emoji_picker.is_open()
+			&& !self.reaction_picker.is_open()
+			&& !self.timeline.video.is_fullscreen()
+			&& !self.is_voice_fullscreen();
+		self.search
+			.sync_with_escape(&ctx, state, &mut commands, search_escape);
 		let member_destination = self.guild_member_view_channel(state);
 		let complete_roster =
 			member_destination.and_then(|channel| state.complete_server_roster(channel));

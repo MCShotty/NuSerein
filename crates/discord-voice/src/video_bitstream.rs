@@ -36,13 +36,16 @@ pub(super) fn nalus(frame: &[u8], codec: VideoCodec) -> Result<Vec<&[u8]>, &'sta
 		let unit = &frame[start + size..end];
 		let valid = match codec {
 			VideoCodec::H264 => {
-				unit.len() >= 2 && unit[0] & 0x80 == 0 && (1..=23).contains(&(unit[0] & 31))
+				let kind = unit[0] & 0x1f;
+				unit[0] & 0x80 == 0
+					&& (1..=23).contains(&kind)
+					&& (unit.len() >= 2 || matches!(kind, 10 | 11))
 			}
 			VideoCodec::H265 => {
-				unit.len() >= 3
-					&& unit[0] & 0x80 == 0
-					&& (unit[0] >> 1) & 63 < 48
-					&& unit[1] & 7 != 0
+				unit.len() >= 2 && unit[0] & 0x80 == 0 && unit[1] & 7 != 0 && {
+					let kind = (unit[0] >> 1) & 0x3f;
+					kind < 48 && (unit.len() >= 3 || matches!(kind, 36 | 37))
+				}
 			}
 			VideoCodec::Av1 => false,
 		};

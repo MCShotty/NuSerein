@@ -167,7 +167,7 @@ impl State {
 			_ => {}
 		}
 	}
-	fn matches_thread_starter(&self, channel: Id, id: Id) -> bool {
+	pub(super) fn matches_thread_starter(&self, channel: Id, id: Id) -> bool {
 		self.selected == Some(id) && self.thread_starter_target() == Some((channel, id))
 	}
 	fn forget_deleted_thread_starter(&mut self, channel: Id, id: Id) {

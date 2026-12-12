@@ -1242,13 +1242,15 @@ impl Editor {
 			|| (matches!(self.page, Page::Moderation | Page::Bans)
 				&& self.moderation.overlay_open())
 			|| (self.page == Page::Soundboard && self.sounds.overlay_open())
-			|| (self.page == Page::Stickers && self.stickers.overlay_open());
+			|| (self.page == Page::Stickers && self.stickers.overlay_open())
+			|| profile.open_user().is_some();
 		let settings_bar = manages_guild
 			&& (self.dirty() || self.refresh_conflict || state.server_settings.saving);
 		let roles_bar = self.page == Page::Roles && self.roles.has_changes();
 		let mut compact_navigation = false;
 		let close = dialog::SettingsShell::new("server-settings")
 			.save_bar(settings_bar || roles_bar)
+			.allow_escape(!child_overlay)
 			.show(ctx, |ui, region| match region {
 				dialog::ShellRegion::Navigation { compact } => {
 					compact_navigation = compact;

@@ -52,6 +52,12 @@ pub struct SearchUi {
 	/// the rest of search.
 	history: Vec<String>,
 	formats: crate::markdown::FormatCache,
+	/// Active `(generation, channel, search_request)` scope for current-page card caches.
+	results_scope: Option<(u64, Option<Id>, u64)>,
+	/// Previous-frame result card geometry, bounded to the current page's hits.
+	card_rects: std::collections::HashMap<(u64, Id, Id), (u64, egui::Rect)>,
+	/// Revealed spoiler masks for the current page, keyed by hit and excerpt hash.
+	revealed_spoilers: std::collections::HashMap<(u64, Id, Id), (u64, u32)>,
 
 	/// Bounded message shells for the current page so the chat media renderers can draw hits.
 	previews: std::collections::HashMap<Id, model::Message>,
@@ -184,11 +190,25 @@ impl SearchUi {
 	}
 
 	/// Per-frame bookkeeping: Escape closes, navigation resets and closed views cancel requests.
+	#[cfg(test)]
 	pub fn sync(&mut self, ctx: &egui::Context, state: &mut State, commands: &mut Vec<Command>) {
-		if self.open
+		self.sync_with_escape(ctx, state, commands, true);
+	}
+
+	pub(crate) fn sync_with_escape(
+		&mut self,
+		ctx: &egui::Context,
+		state: &mut State,
+		commands: &mut Vec<Command>,
+		allow_escape: bool,
+	) {
+		if allow_escape
+			&& self.open
 			&& self.filter_draft.is_none()
 			&& self.viewing.is_none()
 			&& self.embed_viewing.is_none()
+			&& ctx.memory(|m| m.top_modal_layer().is_none())
+			&& !egui::Popup::is_any_open(ctx)
 			&& ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
 		{
 			if self.pins {
@@ -246,6 +266,9 @@ impl SearchUi {
 			self.restricted = Default::default();
 			self.formats.retain(|_| false);
 			self.previews.clear();
+			self.results_scope = None;
+			self.card_rects.clear();
+			self.revealed_spoilers.clear();
 			self.viewing = None;
 			self.embed_viewing = None;
 			self.filters_open = false;
@@ -293,6 +316,31 @@ impl SearchUi {
 						.allows(state, crate::restricted::Key::hit(hit))
 				})
 		});
+		let scope = state
+			.search
+			.as_ref()
+			.map(|view| (state.generation, self.channel, view.request));
+		if self.results_scope != scope {
+			self.results_scope = scope;
+			self.card_rects.clear();
+			self.revealed_spoilers.clear();
+		}
+		let hit_on_page = |generation: u64, channel: Id, id: Id| {
+			generation == state.generation
+				&& state
+					.search
+					.as_ref()
+					.and_then(|view| view.page.as_ref())
+					.is_some_and(|page| {
+						page.hits
+							.iter()
+							.any(|hit| hit.channel == channel && hit.id == id)
+					})
+		};
+		self.card_rects
+			.retain(|&(generation, channel, id), _| hit_on_page(generation, channel, id));
+		self.revealed_spoilers
+			.retain(|&(generation, channel, id), _| hit_on_page(generation, channel, id));
 		if self.viewing.is_some_and(|(message, _)| !on_page(message)) {
 			self.viewing = None;
 		}
@@ -2053,6 +2101,7 @@ impl SearchUi {
 				.flatten()
 				.unwrap_or_else(|| state.user_display_name(&hit.author))
 		};
+		let card_key = (state.generation, hit.channel, hit.id);
 		if state.user_content_restriction(hit.author.id).is_some() {
 			let key = crate::restricted::Key::hit(hit);
 			let visible = egui::Frame::new()
@@ -2063,6 +2112,8 @@ impl SearchUi {
 				.inner;
 			if !visible {
 				self.previews.remove(&hit.id);
+				self.card_rects.remove(&card_key);
+				self.revealed_spoilers.remove(&card_key);
 				if self.viewing.is_some_and(|(id, _)| id == hit.id) {
 					self.viewing = None;
 				}
@@ -2110,7 +2161,7 @@ impl SearchUi {
 			.scope_id()
 			.with(("card", state.generation, hit.channel, hit.id));
 		let frame_nr = ui.ctx().cumulative_frame_nr();
-		let previous = ui.data(|data| data.get_temp::<(u64, egui::Rect)>(card_id));
+		let previous = self.card_rects.get(&card_key).copied();
 		let background = previous
 			.filter(|(seen, rect)| frame_nr.saturating_sub(*seen) <= 1 && ui.is_rect_visible(*rect))
 			.map(|(_, rect)| ui.interact(rect, card_id, egui::Sense::click()));
@@ -2233,8 +2284,12 @@ impl SearchUi {
 								);
 							});
 						}
-						let id = ui.scope_id().with(("search-spoilers", &hit.excerpt));
-						let mut revealed = ui.data(|data| data.get_temp::<u32>(id).unwrap_or(0));
+						let excerpt_hash = excerpt_hash(&hit.excerpt);
+						let mut revealed = self
+							.revealed_spoilers
+							.get(&card_key)
+							.filter(|(hash, _)| *hash == excerpt_hash)
+							.map_or(0, |(_, mask)| *mask);
 						let mut surface = crate::select::Surface::new(ui, "search-result");
 						let source = crate::mentions::MentionSource {
 							state,
@@ -2263,7 +2318,15 @@ impl SearchUi {
 							crate::design::MessageCardSurface::Opaque,
 						);
 						if revealed != 0 {
-							ui.data_mut(|data| data.insert_temp(id, revealed));
+							if !self.revealed_spoilers.contains_key(&card_key)
+								&& self.revealed_spoilers.len() >= model::SEARCH_PAGE_SIZE
+							{
+								self.revealed_spoilers.clear();
+							}
+							self.revealed_spoilers
+								.insert(card_key, (excerpt_hash, revealed));
+						} else {
+							self.revealed_spoilers.remove(&card_key);
 						}
 						if !hit.attachments.is_empty() || !hit.embeds.is_empty() {
 							ui.add_space(4.0);
@@ -2345,7 +2408,17 @@ impl SearchUi {
 			}) {
 			*target = Some(hit.id);
 		}
-		ui.data_mut(|data| data.insert_temp(card_id, (frame_nr, frame.response.rect)));
+		if !self.card_rects.contains_key(&card_key)
+			&& self.card_rects.len() >= model::SEARCH_PAGE_SIZE
+		{
+			self.card_rects
+				.retain(|_, (seen, _)| frame_nr.saturating_sub(*seen) <= 1);
+			if self.card_rects.len() >= model::SEARCH_PAGE_SIZE {
+				self.card_rects.clear();
+			}
+		}
+		self.card_rects
+			.insert(card_key, (frame_nr, frame.response.rect));
 	}
 }
 
@@ -2356,6 +2429,13 @@ const PAGER_HEIGHT: f32 = 50.0;
 /// Discord-style send time: "Today at 14:18", "Yesterday at 23:17", or the full date.
 fn sent_at(utc: time::OffsetDateTime) -> String {
 	crate::local_time::calendar(utc)
+}
+
+fn excerpt_hash(excerpt: &str) -> u64 {
+	use std::hash::{Hash, Hasher};
+	let mut hasher = std::collections::hash_map::DefaultHasher::new();
+	excerpt.hash(&mut hasher);
+	hasher.finish()
 }
 
 /// Shared download, audio and video controllers borrowed from the timeline for one frame.
@@ -3760,5 +3840,91 @@ mod tests {
 			"SearchUi must open embed lightbox locally for hits outside state.timeline"
 		);
 		assert!(download.embed_view_request.is_none());
+	}
+
+	#[test]
+	fn card_rects_and_spoilers_stay_bounded_and_clear_on_page_and_close() {
+		let ctx = egui::Context::default();
+		let mut state = test_support::demo_state();
+		let channel = state.selected.unwrap();
+		state.request_search("secret".into(), None).unwrap();
+		let request = state.search.as_ref().unwrap().request;
+		let make_hit = || model::SearchHit {
+			id: Id(901),
+			channel,
+			author: test_support::message(901, channel).author,
+			mentions: vec![],
+			excerpt: "||hidden secret||".into(),
+			attachments: vec![],
+			embeds: vec![],
+			embeds_suppressed: false,
+			forwarded: false,
+		};
+		let hit = make_hit();
+		state.apply_search(
+			channel,
+			request,
+			Ok(client_core::search::Outcome::Page(model::SearchPage {
+				hits: vec![make_hit()],
+				total: 50,
+				partial: false,
+				pin_cursor: None,
+			})),
+		);
+		let mut view = SearchUi {
+			open: true,
+			channel: Some(channel),
+			..SearchUi::default()
+		};
+		let mut commands = Vec::new();
+		let mut avatars = crate::avatars::Avatars::default();
+		let mut download = crate::attachments::DownloadUi::default();
+		let mut audio = crate::audio::AudioUi::default();
+		let mut video = crate::video::VideoUi::default();
+		let mut profile = crate::profiles::ProfileSession::default();
+		let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420.0, 640.0));
+		let output = ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(screen),
+				..Default::default()
+			},
+			|ui| {
+				view.sync(ui.ctx(), &mut state, &mut commands);
+				view.result_card(
+					ui,
+					&state,
+					&hit,
+					"secret",
+					&mut avatars,
+					&mut MediaUi {
+						download: &mut download,
+						audio: &mut audio,
+						video: &mut video,
+					},
+					&mut profile,
+					&mut None,
+				);
+			},
+		);
+		output.drop_without_applying_deltas();
+		let key = (state.generation, channel, hit.id);
+		assert!(view.card_rects.contains_key(&key));
+		view.revealed_spoilers
+			.insert(key, (excerpt_hash(&hit.excerpt), 1));
+		// Changing search page clears previous-page card rects and spoiler masks.
+		state.request_search_page(1).unwrap();
+		view.sync(&ctx, &mut state, &mut commands);
+		assert!(view.card_rects.is_empty());
+		assert!(view.revealed_spoilers.is_empty());
+
+		// Closing search also clears any retained card rects and spoiler masks.
+		view.card_rects.insert(key, (1, screen));
+		view.revealed_spoilers
+			.insert(key, (excerpt_hash(&hit.excerpt), 1));
+		view.open = false;
+		view.sync(&ctx, &mut state, &mut commands);
+		assert!(view.card_rects.is_empty());
+		assert!(view.revealed_spoilers.is_empty());
+		assert!(view.results_scope.is_none());
 	}
 }

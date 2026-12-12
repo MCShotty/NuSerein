@@ -507,14 +507,17 @@ pub(super) fn run(
 			.get(buffer.index as usize)
 			.ok_or("Camera returned an invalid buffer")?;
 		let used = buffer.used as usize;
-		if used == 0 || used > mapping.length || used > capture.pixels.size as usize {
-			return Err("Camera frame exceeds its native buffer bounds");
-		}
-		let rgb = if buffer.flags & 0x40 == 0 && cadence.accept(Instant::now()) {
+		let rgb = if should_decode_buffer(
+			buffer.flags,
+			used,
+			mapping.length,
+			capture.pixels.size as usize,
+		)? && cadence.accept(Instant::now())
+		{
 			// SAFETY: DQBUF gives exclusive userspace access until QBUF. Length
 			// was checked against the retained mapping; decoding finishes first.
 			let bytes = unsafe { std::slice::from_raw_parts(mapping.address.cast::<u8>(), used) };
-			Some(decode_for_output(bytes, capture.pixels, output)?)
+			decode_for_output(bytes, capture.pixels, output).ok()
 		} else {
 			None
 		};
@@ -528,6 +531,18 @@ pub(super) fn run(
 		}
 	}
 	Ok(())
+}
+
+fn should_decode_buffer(
+	flags: u32,
+	used: usize,
+	mapping_length: usize,
+	pixel_size: usize,
+) -> Result<bool, &'static str> {
+	if used > mapping_length || used > pixel_size {
+		return Err("Camera frame exceeds its native buffer bounds");
+	}
+	Ok(flags & 0x40 == 0 && used > 0)
 }
 
 #[cfg(test)]
@@ -848,5 +863,15 @@ mod tests {
 			assert_eq!(std::mem::size_of::<Buffer>(), 88);
 			assert_eq!(std::mem::offset_of!(Buffer, location), 64);
 		}
+	}
+
+	#[test]
+	fn errored_and_zero_byte_buffers_skip_decode_while_bounds_violations_fail() {
+		assert_eq!(should_decode_buffer(0, 128, 1024, 1024), Ok(true));
+		assert_eq!(should_decode_buffer(0, 0, 1024, 1024), Ok(false));
+		assert_eq!(should_decode_buffer(0x40, 0, 1024, 1024), Ok(false));
+		assert_eq!(should_decode_buffer(0x40, 128, 1024, 1024), Ok(false));
+		assert!(should_decode_buffer(0, 1025, 1024, 2048).is_err());
+		assert!(should_decode_buffer(0x40, 1025, 2048, 1024).is_err());
 	}
 }

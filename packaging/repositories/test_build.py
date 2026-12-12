@@ -123,6 +123,9 @@ class RepositoryInputs(unittest.TestCase):
                 "serein-v1.0.0-Linux-ubuntu-26.04-serein_1.0.0_amd64.deb",
                 "serein-v1.0.0-Linux-ubuntu-24.04-serein_1.0.0_arm64.deb",
                 "serein-v1.0.0-Linux-fedora-44-serein-1.0.0.x86_64.rpm",
+                "serein-v1.0.0-Linux-fedora-44-serein-1.0.0.aarch64.rpm",
+                "serein-v1.0.0-Linux-arch-serein-1.0.0-1-x86_64.pkg.tar.zst",
+                "serein-v1.0.0-Linux-arch-serein-1.0.0-1-aarch64.pkg.tar.zst",
                 "serein-v1.0.0-Linux-x86_64.flatpak",
                 "SHA256SUMS.txt",
             ]
@@ -131,9 +134,19 @@ class RepositoryInputs(unittest.TestCase):
             for arch, index in [("arm64", 0), ("amd64", 1)]:
                 selected = input_packages(root, "deb", "ubuntu-26.04", arch)
                 self.assertEqual(selected, [root / names[index]])
-            self.assertEqual(input_packages(root, "rpm", "fedora-44", "x86_64"), [root / names[3]])
-            with self.assertRaisesRegex(ValueError, "1–100 packages"):
-                input_packages(root, "deb", "ubuntu-26.04", "armhf")
+            for arch, index in [("x86_64", 3), ("aarch64", 4)]:
+                selected = input_packages(root, "rpm", "fedora-44", arch)
+                self.assertEqual(selected, [root / names[index]])
+            for arch, index in [("x86_64", 5), ("aarch64", 6)]:
+                selected = input_packages(root, "arch", "arch", arch)
+                self.assertEqual(selected, [root / names[index]])
+            for fmt, distro, arch in [
+                ("deb", "ubuntu-26.04", "armhf"),
+                ("rpm", "fedora-44", "ppc64le"),
+                ("arch", "arch", "armv7h"),
+            ]:
+                with self.assertRaisesRegex(ValueError, "1–100 packages"):
+                    input_packages(root, fmt, distro, arch)
             self.assertEqual(len(input_packages(root, "deb")), 3)
 
     def test_rejects_unsafe_paths_keys_and_urls(self):

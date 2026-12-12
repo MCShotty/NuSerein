@@ -67,54 +67,57 @@ pub(super) fn nix_session() -> bool {
 }
 
 pub(super) fn linux_package_manager_update_command() -> Option<&'static str> {
-	if !cfg!(target_os = "linux") || flatpak_session() || appimage_session() || nix_session() {
-		return None;
-	}
-	if let Ok(content) = fs::read_to_string("/etc/os-release") {
-		let mut id = String::new();
-		let mut id_like = String::new();
-		for line in content.lines() {
-			if let Some(val) = line.strip_prefix("ID=") {
-				id = val.trim_matches('"').to_ascii_lowercase();
-			} else if let Some(val) = line.strip_prefix("ID_LIKE=") {
-				id_like = val.trim_matches('"').to_ascii_lowercase();
+	static COMMAND: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+	*COMMAND.get_or_init(|| {
+		if !cfg!(target_os = "linux") || flatpak_session() || appimage_session() || nix_session() {
+			return None;
+		}
+		if let Ok(content) = fs::read_to_string("/etc/os-release") {
+			let mut id = String::new();
+			let mut id_like = String::new();
+			for line in content.lines() {
+				if let Some(val) = line.strip_prefix("ID=") {
+					id = val.trim_matches('"').to_ascii_lowercase();
+				} else if let Some(val) = line.strip_prefix("ID_LIKE=") {
+					id_like = val.trim_matches('"').to_ascii_lowercase();
+				}
+			}
+			if id == "fedora"
+				|| id == "rhel"
+				|| id == "centos"
+				|| id_like.contains("fedora")
+				|| id_like.contains("rhel")
+			{
+				return Some("sudo dnf upgrade serein");
+			}
+			if id == "ubuntu"
+				|| id == "debian"
+				|| id == "pop"
+				|| id == "linuxmint"
+				|| id_like.contains("debian")
+				|| id_like.contains("ubuntu")
+			{
+				return Some("sudo apt update && sudo apt install --only-upgrade serein");
+			}
+			if id == "arch" || id == "manjaro" || id == "endeavouros" || id_like.contains("arch") {
+				return Some("sudo pacman -Syu serein");
+			}
+			if id.contains("suse") || id_like.contains("suse") {
+				return Some("sudo zypper update serein");
 			}
 		}
-		if id == "fedora"
-			|| id == "rhel"
-			|| id == "centos"
-			|| id_like.contains("fedora")
-			|| id_like.contains("rhel")
-		{
-			return Some("sudo dnf upgrade serein");
+		if Path::new("/usr/bin/dnf").is_file() {
+			Some("sudo dnf upgrade serein")
+		} else if Path::new("/usr/bin/apt").is_file() {
+			Some("sudo apt update && sudo apt install --only-upgrade serein")
+		} else if Path::new("/usr/bin/pacman").is_file() {
+			Some("sudo pacman -Syu serein")
+		} else if Path::new("/usr/bin/zypper").is_file() {
+			Some("sudo zypper update serein")
+		} else {
+			None
 		}
-		if id == "ubuntu"
-			|| id == "debian"
-			|| id == "pop"
-			|| id == "linuxmint"
-			|| id_like.contains("debian")
-			|| id_like.contains("ubuntu")
-		{
-			return Some("sudo apt update && sudo apt install --only-upgrade serein");
-		}
-		if id == "arch" || id == "manjaro" || id == "endeavouros" || id_like.contains("arch") {
-			return Some("sudo pacman -Syu serein");
-		}
-		if id.contains("suse") || id_like.contains("suse") {
-			return Some("sudo zypper update serein");
-		}
-	}
-	if Path::new("/usr/bin/dnf").is_file() {
-		Some("sudo dnf upgrade serein")
-	} else if Path::new("/usr/bin/apt").is_file() {
-		Some("sudo apt update && sudo apt install --only-upgrade serein")
-	} else if Path::new("/usr/bin/pacman").is_file() {
-		Some("sudo pacman -Syu serein")
-	} else if Path::new("/usr/bin/zypper").is_file() {
-		Some("sudo zypper update serein")
-	} else {
-		None
-	}
+	})
 }
 
 fn appimage_header(header: &[u8]) -> bool {
@@ -1091,6 +1094,97 @@ mod helper_lifecycle_tests {
 		}
 		reader.join().unwrap();
 		assert_eq!(result.unwrap(), 0, "Unconsumed helper did not exit");
+	}
+
+	fn spawn_synthetic_helper() -> (
+		Prepared,
+		u32,
+		mpsc::Receiver<usize>,
+		std::thread::JoinHandle<()>,
+	) {
+		let mut child = Command::new("sh")
+			.args(["-c", "exec sleep 30"])
+			.stdout(Stdio::piped())
+			.spawn()
+			.unwrap();
+		let id = child.id();
+		let mut output = child.stdout.take().unwrap();
+		let (finished, finish) = mpsc::sync_channel(1);
+		let reader = std::thread::spawn(move || {
+			let mut byte = [0];
+			let _ = finished.send(output.read(&mut byte).unwrap());
+		});
+		(
+			Prepared {
+				marker: PathBuf::from("synthetic-uncommitted-marker"),
+				child,
+			},
+			id,
+			finish,
+			reader,
+		)
+	}
+
+	fn assert_helper_stopped(
+		id: u32,
+		finish: mpsc::Receiver<usize>,
+		reader: std::thread::JoinHandle<()>,
+		label: &str,
+	) {
+		let result = finish.recv_timeout(Duration::from_secs(3));
+		if result.is_err() {
+			let _ = Command::new("kill")
+				.args(["-KILL", &id.to_string()])
+				.status();
+		}
+		reader.join().unwrap();
+		assert_eq!(result.unwrap(), 0, "{label}");
+	}
+
+	#[test]
+	fn cancel_restart_and_cancelled_prepared_outcome_stop_running_helpers() {
+		let (helper, id, finish, reader) = spawn_synthetic_helper();
+		let mut updater = Updater::new(false);
+		updater.helper = Some(helper);
+		updater.armed = true;
+		updater.close_requested = true;
+		updater.cancel_restart();
+		assert!(updater.helper.is_none());
+		assert!(!updater.armed && !updater.close_requested);
+		assert_helper_stopped(id, finish, reader, "cancel_restart leaked helper process");
+
+		let (helper, id, finish, reader) = spawn_synthetic_helper();
+		let (sender, receiver) = mpsc::sync_channel(1);
+		let mut updater = Updater::new(false);
+		let mut view = ui::updates::Updates::default();
+		updater.channel = Some(view.nightly);
+		updater.next_check = std::time::Instant::now() + Duration::from_secs(3600);
+		updater.job = Some(Job {
+			receiver,
+			cancel: Arc::new(AtomicBool::new(true)),
+			progress: Arc::new(AtomicU64::new(0)),
+			total: 0,
+		});
+		sender.send(Ok(Outcome::Prepared(helper)).into()).unwrap();
+		let runtime = tokio::runtime::Runtime::new().unwrap();
+		assert!(!updater.sync(&eframe::egui::Context::default(), &runtime, &mut view, true));
+		assert!(updater.job.is_none());
+		assert!(updater.helper.is_none());
+		assert_helper_stopped(
+			id,
+			finish,
+			reader,
+			"cancelled Outcome::Prepared leaked helper process",
+		);
+	}
+
+	#[test]
+	fn dropping_updater_stops_armed_helper_synchronously() {
+		let (helper, id, finish, reader) = spawn_synthetic_helper();
+		let mut updater = Updater::new(false);
+		updater.helper = Some(helper);
+		drop(updater);
+		assert_helper_stopped(id, finish, reader, "Updater::drop did not stop helper");
 	}
 }
 

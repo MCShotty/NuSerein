@@ -2818,8 +2818,8 @@ async fn run_observed_inner(
 										struct Meta { guild_id: Option<Id>, nonce: Option<String> }
 										#[derive(serde::Deserialize)]
 										struct Limited { opcode: u8, retry_after: f64, #[serde(default)] meta: Meta }
-										if packet.d.get().len()<=4096 && let Ok(limited)=decode::<Limited>(packet.d.get().as_bytes()) && limited.retry_after.is_finite() && (0.0..=86400.0).contains(&limited.retry_after) {
-											let delay=Duration::from_secs_f64(limited.retry_after);
+										if packet.d.get().len()<=4096 && let Ok(limited)=decode::<Limited>(packet.d.get().as_bytes()) && limited.opcode != 1 && limited.retry_after.is_finite() && (0.0..=86400.0).contains(&limited.retry_after) {
+											let delay=Duration::from_secs_f64(limited.retry_after.min(300.0));
 											writer.cooldown(limited.opcode,limited.meta.guild_id,delay);
 											if limited.opcode==8 {queries.limited(limited.meta.guild_id,limited.meta.nonce.as_deref(),delay,&emit)?;roster_worker.limited(limited.meta.guild_id,limited.meta.nonce.as_deref());}
 											record(ConnectionReason::RateLimited,None,attempt,writer.occupancy());
@@ -3081,7 +3081,7 @@ async fn run_observed_inner(
 										let update=channel_events::update(packet.d.get().as_bytes(),&mut inbox)?;
 										if let Some(channel)=update.restored {channel_events::admit_call(&channel,&known_guilds,&mut calls);emit(Event::ChannelRestored(channel))?;}
 										if let Event::Unavailable(id)=&update.event {calls.invalidate(*id);}
-										if let Event::ChannelChanged(patch)=&update.event && let model::Patch::Value(kind)=patch.kind && !matches!(kind,1..=3) {calls.invalidate(patch.id);}
+										if let Event::ChannelChanged(patch)=&update.event && let model::Patch::Value(kind)=patch.kind && !matches!(kind,1..=3 | 13) {calls.invalidate(patch.id);}
 										emit(update.event)?;
 										if let Some((channel, pending, spam)) = update.inbox {
 											emit(Event::UserAction(client_core::user_actions::Event::DirectInbox { channel, pending, spam }))?;
@@ -4852,6 +4852,134 @@ mod tests {
             let client = async { let result = client.await; let _ = client_finished.send(()); result };
             let ((),result)=tokio::join!(server,client);assert_eq!(result,Err(Failure::Expired));
         }).await.unwrap();
+	}
+	#[tokio::test]
+	async fn stage_channel_update_preserves_call_eligibility_over_local_gateway() {
+		use client_core::voice::{Command as V, Event as E};
+		use std::sync::atomic::{AtomicU8, Ordering};
+		timeout(Duration::from_secs(45), async {
+			let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+			let endpoint = format!("ws://{}/", listener.local_addr().unwrap());
+			let (controls, receive) = mpsc::channel(8);
+			let (client_finished, terminal_observed) = tokio::sync::oneshot::channel();
+			let updates = AtomicU8::new(0);
+			let server = async {
+				let (stream, _) = listener.accept().await.unwrap();
+				let mut socket = accept_async(stream).await.unwrap();
+				send(&mut socket, json!({"op":10,"d":{"heartbeat_interval":1000}})).await;
+				assert_eq!(packet(&mut socket).await["op"], 2);
+				let mut ready = ready(1, "synthetic-stage-session");
+				ready["d"]["guilds"] = json!([{"id":"2","name":"Synthetic guild","properties":{"owner_id":"9"},"channels":[{"id":"13","type":13,"name":"Stage"}]}]);
+				send(&mut socket, ready).await;
+				send(
+					&mut socket,
+					json!({"op":0,"t":"CHANNEL_UPDATE","s":2,"d":{"id":"13","guild_id":"2","type":13,"name":"Stage Updated"}}),
+				)
+				.await;
+				let mut joined = false;
+				loop {
+					let p = packet(&mut socket).await;
+					if p["op"] == 1 {
+						send(&mut socket, json!({"op":11,"d":null})).await;
+						continue;
+					}
+					if p["op"] == 43 {
+						continue;
+					}
+					assert_eq!(p["op"], 4);
+					assert_eq!(p["d"]["guild_id"], "2");
+					if !joined {
+						assert_eq!(p["d"]["channel_id"], "13");
+						joined = true;
+						send(
+							&mut socket,
+							json!({"op":0,"t":"VOICE_STATE_UPDATE","s":3,"d":{"guild_id":"2","user_id":"1","channel_id":"13","session_id":"synthetic-stage-call","self_mute":false,"self_deaf":false}}),
+						)
+						.await;
+						send(
+							&mut socket,
+							json!({"op":0,"t":"VOICE_SERVER_UPDATE","s":4,"d":{"guild_id":"2","channel_id":"13","token":"synthetic-stage-token","endpoint":"voice.discord.media:443"}}),
+						)
+						.await;
+						send(
+							&mut socket,
+							json!({"op":0,"t":"CHANNEL_UPDATE","s":5,"d":{"id":"13","guild_id":"2","type":13,"name":"Stage Live"}}),
+						)
+						.await;
+					} else {
+						assert!(p["d"]["channel_id"].is_null());
+						break;
+					}
+				}
+				socket
+					.send(Frame::Close(Some(CloseFrame {
+						code: CloseCode::Library(4004),
+						reason: "synthetic stop".into(),
+					})))
+					.await
+					.unwrap();
+				terminal_observed.await.unwrap();
+			};
+			let client = run_inner(
+				Arc::new(
+					SessionSecret::from_owner_input("synthetic-owner-session".into()).unwrap(),
+				),
+				"wss://gateway.discord.gg/".into(),
+				watch::channel(None).1,
+				receive,
+				None,
+				|event| {
+					match event {
+						Event::ChannelChanged(patch) if patch.id == Id(13) => {
+							match updates.fetch_add(1, Ordering::AcqRel) {
+								0 => controls
+									.try_send(V::Join {
+										channel: Id(13),
+										request: 7,
+										ring: false,
+										mute: false,
+										deaf: false,
+									})
+									.unwrap(),
+								1 => controls
+									.try_send(V::Leave {
+										channel: Id(13),
+										request: 7,
+									})
+									.unwrap(),
+								_ => {}
+							}
+						}
+						Event::Voice(E::Failed { .. }) => {
+							panic!("Stage channel update must not invalidate call eligibility")
+						}
+						Event::Voice(E::State {
+							request, session, ..
+						}) => {
+							assert_eq!(request, Some(7));
+							assert_eq!(session.unwrap().expose(), "synthetic-stage-call");
+						}
+						Event::Voice(E::Server { request, token, .. }) => {
+							assert_eq!(request, 7);
+							assert_eq!(token.unwrap().expose(), "synthetic-stage-token");
+						}
+						_ => {}
+					}
+					Ok(())
+				},
+				Some(&endpoint),
+			);
+			let client = async {
+				let result = client.await;
+				let _ = client_finished.send(());
+				result
+			};
+			let ((), result) = tokio::join!(server, client);
+			assert_eq!(result, Err(Failure::Expired));
+			assert_eq!(updates.load(Ordering::Acquire), 2);
+		})
+		.await
+		.unwrap();
 	}
 }
 

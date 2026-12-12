@@ -596,6 +596,13 @@ impl State {
 			self.arrived_home();
 		}
 		self.guilds.retain(|g| g.id != guild);
+		self.remove_server_display(guild);
+		self.server_incidents.remove(&guild);
+		self.remove_onboarding_guild(guild);
+		if self.voice.status_requested == Some(guild) {
+			self.voice.status_requested = None;
+			self.voice.status_retry = None;
+		}
 		self.permissions.remove_guild(&guild);
 		self.permissions.clear_cache();
 		self.invalidate_navigation();
