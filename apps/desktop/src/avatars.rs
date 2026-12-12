@@ -2982,10 +2982,8 @@ impl Disk {
 				Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
 				Err(error) => return Err(error),
 			};
-			let file_type = match entry.file_type() {
-				Ok(file_type) => file_type,
-				Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-				Err(error) => return Err(error),
+			let Some(file_type) = retry_if_vanishing(|| entry.file_type())? else {
+				continue;
 			};
 			if file_type.is_file() {
 				remove_file_if_present(entry.path())?;
@@ -3076,10 +3074,8 @@ impl Disk {
 					Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
 					Err(error) => return Err(error),
 				};
-				let metadata = match entry.metadata() {
-					Ok(metadata) => metadata,
-					Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-					Err(error) => return Err(error),
+				let Some(metadata) = retry_if_vanishing(|| entry.metadata())? else {
+					continue;
 				};
 				if !metadata.is_file() {
 					continue;
@@ -3144,12 +3140,39 @@ impl Disk {
 	}
 }
 
-fn remove_file_if_present(path: impl AsRef<Path>) -> io::Result<()> {
-	match fs::remove_file(path) {
-		Ok(()) => Ok(()),
-		Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+fn retry_if_vanishing<T>(op: impl Fn() -> io::Result<T>) -> io::Result<Option<T>> {
+	match op() {
+		Ok(value) => Ok(Some(value)),
+		Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+		#[cfg(windows)]
+		Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+			// On Windows NTFS, a concurrently unlinked file stays in STATUS_DELETE_PENDING
+			// briefly and surfaces as ERROR_ACCESS_DENIED until its last handle closes.
+			// Retry briefly so vanishing files resolve cleanly while genuine ACL denials
+			// still return an error.
+			let mut last = error;
+			for attempt in 0..16 {
+				if attempt < 4 {
+					std::thread::yield_now();
+				} else {
+					std::thread::sleep(Duration::from_millis(5));
+				}
+				match op() {
+					Ok(value) => return Ok(Some(value)),
+					Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+					Err(error) if error.kind() == io::ErrorKind::PermissionDenied => last = error,
+					Err(error) => return Err(error),
+				}
+			}
+			Err(last)
+		}
 		Err(error) => Err(error),
 	}
+}
+
+fn remove_file_if_present(path: impl AsRef<Path>) -> io::Result<()> {
+	let path = path.as_ref();
+	retry_if_vanishing(|| fs::remove_file(path)).map(|_| ())
 }
 
 #[cfg(all(debug_assertions, feature = "demo"))]
