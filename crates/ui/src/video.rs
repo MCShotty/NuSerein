@@ -1311,10 +1311,11 @@ pub fn embedded_video_url(media: &model::EmbedMedia) -> Option<url::Url> {
 }
 /// At most one validated proxy and original, in playback order. Keep signatures opaque.
 pub fn embedded_video_candidates(media: &model::EmbedMedia) -> Vec<url::Url> {
+	let content_type = media.content_type.as_deref();
 	[media.proxy_url.as_deref(), media.url.as_deref()]
 		.into_iter()
 		.flatten()
-		.filter_map(embedded_video_candidate)
+		.filter_map(|raw| embedded_video_candidate_for_media(raw, content_type))
 		.fold(Vec::with_capacity(2), |mut urls, url| {
 			if !urls.contains(&url) {
 				urls.push(url);
@@ -1365,32 +1366,24 @@ pub fn social_video_page(raw: &str) -> Option<url::Url> {
 			| "sh.reddit.com"
 			| "new.reddit.com"
 	);
+	let instagram_host = is_instagram_page_host(host);
 	let valid = match (host, path.as_slice()) {
-		(
-			"instagram.com"
-			| "www.instagram.com"
-			| "m.instagram.com"
-			| "oginstagram.com"
-			| "www.oginstagram.com",
-			["reel" | "reels" | "tv" | "p", code],
-		) => id(code),
-		(
-			"instagram.com"
-			| "www.instagram.com"
-			| "m.instagram.com"
-			| "oginstagram.com"
-			| "www.oginstagram.com",
-			[account, "reel" | "reels" | "tv" | "p", code],
-		) => user(account) && id(code),
+		(_, ["reel" | "reels" | "tv" | "p", code]) if instagram_host => id(code),
+		(_, [account, "reel" | "reels" | "tv" | "p", code]) if instagram_host => {
+			user(account) && id(code)
+		}
 		("v.redd.it", [code]) => id(code),
 		("redd.it", [code]) => id(code) && code.bytes().all(|b| b.is_ascii_alphanumeric()),
 		(_, ["comments", code] | ["comments", code, _]) if reddit_host => {
 			id(code) && code.bytes().all(|b| b.is_ascii_alphanumeric())
 		}
 		(_, ["mediaembed" | "video", code]) if reddit_host => id(code),
-		(_, ["r", sub, "comments", code] | ["r", sub, "comments", code, _]) if reddit_host => {
-			id(sub) && id(code)
-		}
+		(
+			_,
+			["r", sub, "comments", code]
+			| ["r", sub, "comments", code, _]
+			| ["r", sub, "comments", code, _, _],
+		) if reddit_host => id(sub) && id(code),
 		(_, ["r", sub, "s", code]) if reddit_host => id(sub) && id(code),
 		_ => false,
 	};
@@ -1400,12 +1393,61 @@ pub fn social_video_page(raw: &str) -> Option<url::Url> {
 	url.set_query(None);
 	Some(url)
 }
+pub(crate) fn is_instagram_page_host(host: &str) -> bool {
+	matches!(
+		host,
+		"instagram.com"
+			| "www.instagram.com"
+			| "m.instagram.com"
+			| "oginstagram.com"
+			| "www.oginstagram.com"
+			| "kkinstagram.com"
+			| "www.kkinstagram.com"
+			| "ddinstagram.com"
+			| "www.ddinstagram.com"
+			| "eeinstagram.com"
+			| "www.eeinstagram.com"
+			| "uuinstagram.com"
+			| "www.uuinstagram.com"
+			| "vxinstagram.com"
+			| "www.vxinstagram.com"
+			| "vxinsta.com"
+			| "www.vxinsta.com"
+			| "instagramez.com"
+			| "www.instagramez.com"
+	)
+}
+pub(crate) fn media_is_playable_video_mime(content_type: Option<&str>) -> bool {
+	let Some(raw) = content_type else {
+		return false;
+	};
+	let mime = raw.split(';').next().unwrap_or(raw).trim();
+	mime.eq_ignore_ascii_case("video/mp4")
+		|| mime.eq_ignore_ascii_case("video/webm")
+		|| mime.eq_ignore_ascii_case("video/quicktime")
+		|| mime.eq_ignore_ascii_case("video/x-m4v")
+		|| mime.eq_ignore_ascii_case("video/x-matroska")
+		|| mime.eq_ignore_ascii_case("video/ogg")
+}
 pub(crate) fn embedded_video_candidate(raw: &str) -> Option<url::Url> {
+	embedded_video_candidate_for_media(raw, None)
+}
+pub(crate) fn embedded_video_candidate_for_media(
+	raw: &str,
+	content_type: Option<&str>,
+) -> Option<url::Url> {
 	if raw.len() > 2048 || raw.contains('\\') || raw.chars().any(char::is_control) {
 		return None;
 	}
+	let raw_path = raw.split(['?', '#']).next().unwrap_or(raw);
+	if has_traversal_or_bad_escapes(raw_path) {
+		return None;
+	}
 	let mut url = url::Url::parse(raw).ok()?;
-	if url.host_str() == Some("media.discordapp.net") && url.path().starts_with("/attachments/") {
+	if url.host_str() == Some("media.discordapp.net")
+		&& (url.path().starts_with("/attachments/")
+			|| url.path().starts_with("/ephemeral-attachments/"))
+	{
 		url.set_host(Some("cdn.discordapp.com")).ok()?;
 	}
 	(url.scheme() == "https"
@@ -1413,59 +1455,367 @@ pub(crate) fn embedded_video_candidate(raw: &str) -> Option<url::Url> {
 		&& url.username().is_empty()
 		&& url.password().is_none()
 		&& url.fragment().is_none()
-		&& embedded_video_origin(&url))
+		&& embedded_video_origin(&url, media_is_playable_video_mime(content_type)))
 	.then_some(url)
 }
-fn is_images_ext_host(host: &str) -> bool {
-	let Some(rest) = host.strip_prefix("images-ext-") else {
+/// Public HTTPS redirect targets permitted when following an already-admitted embed video URL.
+/// Keeps private IPs, userinfo, arbitrary origins, HTML players and playlists blocked while
+/// letting fixer/proxy endpoints redirect to their backing media CDNs.
+pub fn embedded_video_redirect_url(url: &url::Url) -> bool {
+	let raw = url.as_str();
+	if raw.len() > 2048 || raw.contains('\\') || raw.chars().any(char::is_control) {
+		return false;
+	}
+	if url.scheme() != "https"
+		|| url.port_or_known_default() != Some(443)
+		|| !url.username().is_empty()
+		|| url.password().is_some()
+		|| url.fragment().is_some()
+	{
+		return false;
+	}
+	let Some(url::Host::Domain(host)) = url.host() else {
 		return false;
 	};
-	let Some(digits) = rest.strip_suffix(".discordapp.net") else {
+	let path = url.path();
+	if path.is_empty() || path == "/" || has_traversal_or_bad_escapes(path) {
 		return false;
-	};
-	(1..=2).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
+	}
+	let path_lower = path.to_ascii_lowercase();
+	if is_blocked_video_path(&path_lower) {
+		return false;
+	}
+	if embedded_video_origin(url, true) {
+		return true;
+	}
+	let host = host.to_ascii_lowercase();
+	if is_known_html_player_host(&host) {
+		return false;
+	}
+	// Backing media CDNs reached via 302 from admitted fixer/proxy video endpoints.
+	host.ends_with(".twimg.com")
+		|| host.ends_with(".cloudfront.net")
+		|| host.ends_with(".akamaized.net")
+		|| host.ends_with(".fastly.net")
+		|| host.ends_with(".r2.dev")
+		|| host.ends_with(".cloudflarestorage.com")
+		|| host.ends_with(".b-cdn.net")
+		|| host.ends_with(".amazonaws.com")
+		|| host.ends_with(".bsky.network")
+		|| host.ends_with(".bsky.app")
 }
-fn proxied_external_video(path: &str) -> bool {
+fn is_images_ext_host(host: &str) -> bool {
+	model::is_discord_images_ext_host(host)
+}
+fn has_traversal_or_bad_escapes(text: &str) -> bool {
+	if text.contains('\\') {
+		return true;
+	}
+	let lower = text.to_ascii_lowercase();
+	lower.contains("%5c")
+		|| lower.contains("%00")
+		|| text.split('/').any(|seg| {
+			seg == ".."
+				|| seg.eq_ignore_ascii_case("%2e%2e")
+				|| seg.eq_ignore_ascii_case("%2e.")
+				|| seg.eq_ignore_ascii_case(".%2e")
+		})
+}
+fn is_blocked_video_path(path_lower: &str) -> bool {
+	[
+		".html", ".htm", ".xhtml", ".m3u8", ".mpd", ".js", ".css", ".json", ".xml", ".txt", ".svg",
+	]
+	.iter()
+	.any(|ext| path_lower.ends_with(ext))
+}
+fn is_known_html_player_host(host: &str) -> bool {
+	matches!(
+		host,
+		"youtube.com"
+			| "www.youtube.com"
+			| "m.youtube.com"
+			| "music.youtube.com"
+			| "youtu.be"
+			| "youtube-nocookie.com"
+			| "www.youtube-nocookie.com"
+			| "vimeo.com"
+			| "www.vimeo.com"
+			| "player.vimeo.com"
+			| "dailymotion.com"
+			| "www.dailymotion.com"
+			| "twitch.tv"
+			| "www.twitch.tv"
+			| "player.twitch.tv"
+			| "clips.twitch.tv"
+			| "spotify.com"
+			| "open.spotify.com"
+			| "soundcloud.com"
+			| "w.soundcloud.com"
+			| "tiktok.com"
+			| "www.tiktok.com"
+			| "m.tiktok.com"
+	)
+}
+fn has_video_endpoint_prefix(path_lower: &str) -> bool {
+	[
+		"/offload/",
+		"/2/go",
+		"/dl/",
+		"/video/",
+		"/videos/",
+		"/media/",
+	]
+	.iter()
+	.any(|prefix| path_lower.starts_with(prefix))
+}
+fn is_tiktok_webapp_video_host(host: &str) -> bool {
+	let Some(rest) = host.strip_suffix(".tiktok.com") else {
+		return false;
+	};
+	let Some(after_v) = rest.strip_prefix('v') else {
+		return false;
+	};
+	let Some((prefix, _)) = after_v.split_once('-') else {
+		return false;
+	};
+	!prefix.is_empty() && prefix.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+fn direct_video_host(host: &str, path: &str, video_mime: bool) -> bool {
+	if path.is_empty() || path == "/" || has_traversal_or_bad_escapes(path) {
+		return false;
+	}
+	let path_lower = path.to_ascii_lowercase();
+	if is_blocked_video_path(&path_lower) {
+		return false;
+	}
+	match host {
+		"video.twimg.com" => video_filename_segment(path),
+		"pbs.twimg.com" => path.starts_with("/tweet_video/") && video_filename(path),
+		"d.fxtwitter.com"
+		| "dl.fxtwitter.com"
+		| "d.fixupx.com"
+		| "dl.fixupx.com"
+		| "d.vxtwitter.com"
+		| "dl.vxtwitter.com"
+		| "c.vxtwitter.com"
+		| "d.fixvx.com"
+		| "dl.fixvx.com"
+		| "d.tnktok.com"
+		| "dl.tnktok.com"
+		| "offload.tnktok.com"
+		| "d.vxtiktok.com"
+		| "dl.vxtiktok.com"
+		| "offload.vxtiktok.com"
+		| "d.tiktxk.com"
+		| "dl.tiktxk.com"
+		| "d.tfxktok.com"
+		| "d.fxktok.com"
+		| "d.kkinstagram.com"
+		| "dl.kkinstagram.com"
+		| "d.ddinstagram.com"
+		| "dl.ddinstagram.com"
+		| "d.eeinstagram.com"
+		| "d.uuinstagram.com"
+		| "d.vxinstagram.com"
+		| "d.vxinsta.com"
+		| "d.instagramez.com"
+		| "d.zzinstagram.com"
+		| "d.rxddit.com"
+		| "dl.rxddit.com"
+		| "d.vxreddit.com"
+		| "dl.vxreddit.com"
+		| "d.redditez.com"
+		| "dl.redditez.com"
+		| "d.fxbsky.app"
+		| "dl.fxbsky.app"
+		| "v.bskx.app"
+		| "d.bskx.app"
+		| "r.bskx.app"
+		| "d.vxbsky.app"
+		| "cdn.embedez.com"
+		| "d.embedez.com"
+		| "media.embedez.com" => true,
+		"oginstagram.com" | "www.oginstagram.com" => path.starts_with("/offload/"),
+		"fxtwitter.com"
+		| "www.fxtwitter.com"
+		| "fixupx.com"
+		| "www.fixupx.com"
+		| "vxtwitter.com"
+		| "www.vxtwitter.com"
+		| "fixvx.com"
+		| "www.fixvx.com"
+		| "api.fxtwitter.com"
+		| "api.vxtwitter.com"
+		| "tnktok.com"
+		| "www.tnktok.com"
+		| "vxtiktok.com"
+		| "www.vxtiktok.com"
+		| "tiktxk.com"
+		| "www.tiktxk.com"
+		| "tfxktok.com"
+		| "www.tfxktok.com"
+		| "kkinstagram.com"
+		| "www.kkinstagram.com"
+		| "ddinstagram.com"
+		| "www.ddinstagram.com"
+		| "eeinstagram.com"
+		| "www.eeinstagram.com"
+		| "uuinstagram.com"
+		| "www.uuinstagram.com"
+		| "vxinstagram.com"
+		| "www.vxinstagram.com"
+		| "vxinsta.com"
+		| "www.vxinsta.com"
+		| "instagramez.com"
+		| "www.instagramez.com"
+		| "rxddit.com"
+		| "www.rxddit.com"
+		| "vxreddit.com"
+		| "www.vxreddit.com"
+		| "redditez.com"
+		| "www.redditez.com"
+		| "fxbsky.app"
+		| "www.fxbsky.app"
+		| "bskx.app"
+		| "www.bskx.app"
+		| "vxbsky.app"
+		| "www.vxbsky.app"
+		| "embedez.com"
+		| "www.embedez.com" => video_filename_segment(path) || has_video_endpoint_prefix(&path_lower),
+		"v.redd.it" | "packaged-media.redd.it" => video_filename(path),
+		"video.bsky.app"
+		| "video.cdn.bsky.app"
+		| "cdn.bsky.app"
+		| "i.imgur.com"
+		| "files.catbox.moe"
+		| "litter.catbox.moe"
+		| "cdn.medal.tv"
+		| "clips-media-assets2.twitch.tv"
+		| "media.tenor.com"
+		| "media1.tenor.com"
+		| "c.tenor.com"
+		| "media.giphy.com"
+		| "media0.giphy.com"
+		| "media1.giphy.com"
+		| "media2.giphy.com"
+		| "media3.giphy.com"
+		| "media4.giphy.com"
+		| "i.giphy.com"
+		| "static.klipy.com"
+		| "static1.klipy.com"
+		| "static2.klipy.com" => video_filename_segment(path),
+		_ if host == "cdninstagram.com"
+			|| host.ends_with(".cdninstagram.com")
+			|| host == "fbcdn.net"
+			|| host.ends_with(".fbcdn.net") =>
+		{
+			video_filename_segment(path)
+				|| path_lower.starts_with("/o1/v/")
+				|| (video_mime && path_lower.starts_with("/v/"))
+		}
+		_ if host.ends_with(".tiktokcdn.com")
+			|| host.ends_with(".tiktokcdn-us.com")
+			|| host.ends_with(".tiktokcdn-eu.com")
+			|| host.ends_with(".tiktokcdn-in.com")
+			|| host.ends_with(".tiktokv.com")
+			|| host.ends_with(".tiktokv.us")
+			|| host.ends_with(".tiktokv.eu") =>
+		{
+			true
+		}
+		_ if is_tiktok_webapp_video_host(host) => {
+			video_filename_segment(path) || path_lower.contains("/video/")
+		}
+		_ if host == "streamable.com"
+			|| host.ends_with(".streamable.com")
+			|| host.ends_with(".medal.tv")
+			|| host.ends_with(".twitchcdn.net") =>
+		{
+			video_filename_segment(path)
+		}
+		_ => false,
+	}
+}
+fn parse_proxied_external(rest: &str) -> Option<(&str, &str)> {
+	let (hash, after_hash) = rest.split_once('/')?;
+	if hash.is_empty() {
+		return None;
+	}
+	// Discord encodes the origin's query string as a `%3F...` segment before `/https/<host>/...`.
+	// That segment legitimately contains `%2F` (e.g. signed query values or nested URLs).
+	let after_query = if after_hash.len() >= 3 && after_hash[..3].eq_ignore_ascii_case("%3f") {
+		after_hash.split_once('/')?.1
+	} else {
+		after_hash
+	};
+	let after_scheme = after_query
+		.strip_prefix("https/")
+		.or_else(|| after_query.strip_prefix("HTTPS/"))
+		.or_else(|| after_query.strip_prefix("http/"))
+		.or_else(|| after_query.strip_prefix("HTTP/"))?;
+	let (origin_host, origin_path) = match after_scheme.split_once('/') {
+		Some((host, path)) => (host, path),
+		None => (after_scheme, ""),
+	};
+	(!origin_host.is_empty()).then_some((origin_host, origin_path))
+}
+fn proxied_external_video(path: &str, video_mime: bool) -> bool {
 	let Some(rest) = path.strip_prefix("/external/") else {
 		return false;
 	};
-	if rest.is_empty() || rest.contains('\\') {
+	if rest.is_empty() || has_traversal_or_bad_escapes(rest) {
 		return false;
 	}
-	if video_filename(rest) {
+	let Some((origin_host, origin_path)) = parse_proxied_external(rest) else {
+		let tail = rest.split_once('/').map_or(rest, |(_, tail)| tail);
+		return video_filename(tail);
+	};
+	let origin_host = origin_host.to_ascii_lowercase();
+	let origin_path_with_slash = format!("/{origin_path}");
+	let origin_path_lower = origin_path_with_slash.to_ascii_lowercase();
+	if is_blocked_video_path(&origin_path_lower) {
+		return false;
+	}
+	if video_filename_segment(origin_path) {
 		return true;
 	}
-	let lower = rest.to_ascii_lowercase();
-	if lower.contains("/offload/") {
+	if is_known_html_player_host(&origin_host) {
+		return false;
+	}
+	if video_mime || origin_path_lower.contains("/offload/") {
 		return true;
 	}
-	[
-		"/https/video.twimg.com/",
-		"/https/pbs.twimg.com/tweet_video/",
-		"/https/v.redd.it/",
-		"/https/packaged-media.redd.it/",
-		"/https/oginstagram.com/offload/",
-		"/https/www.oginstagram.com/offload/",
-	]
-	.iter()
-	.any(|prefix| lower.contains(prefix))
+	if matches!(
+		origin_host.as_str(),
+		"video.twimg.com" | "v.redd.it" | "packaged-media.redd.it"
+	) {
+		return true;
+	}
+	direct_video_host(&origin_host, &origin_path_with_slash, true)
 }
-fn embedded_video_origin(url: &url::Url) -> bool {
+fn embedded_video_origin(url: &url::Url, video_mime: bool) -> bool {
 	let Some(host) = url.host_str() else {
 		return false;
 	};
 	match host {
 		"cdn.discordapp.com" | "media.discordapp.net"
-			if url.path().starts_with("/attachments/") =>
+			if url.path().starts_with("/attachments/")
+				|| url.path().starts_with("/ephemeral-attachments/") =>
 		{
 			let parts: Vec<_> = url.path().split('/').skip(1).collect();
 			let valid_path = match parts.as_slice() {
-				["attachments", channel, id, file] => {
+				["attachments" | "ephemeral-attachments", channel, id, file] => {
 					channel.parse::<Id>().is_ok()
 						&& id.parse::<Id>().is_ok()
 						&& video_filename(file)
 				}
-				["attachments", channel, message, id, file] => {
+				[
+					"attachments" | "ephemeral-attachments",
+					channel,
+					message,
+					id,
+					file,
+				] => {
 					[channel, message, id]
 						.iter()
 						.all(|value| value.parse::<Id>().is_ok())
@@ -1483,26 +1833,14 @@ fn embedded_video_origin(url: &url::Url) -> bool {
 					_ => false,
 				})
 		}
-		"media.discordapp.net" => proxied_external_video(url.path()),
-		host if is_images_ext_host(host) => proxied_external_video(url.path()),
-		"video.twimg.com" => {
-			["/ext_tw_video/", "/amplify_video/", "/tweet_video/"]
-				.into_iter()
-				.any(|prefix| url.path().starts_with(prefix))
-				&& url.path().to_ascii_lowercase().ends_with(".mp4")
-		}
-		"pbs.twimg.com" => url.path().starts_with("/tweet_video/") && video_filename(url.path()),
-		"oginstagram.com" | "www.oginstagram.com" => url.path().starts_with("/offload/"),
-		"v.redd.it" | "packaged-media.redd.it" => video_filename(url.path()),
-		_ => {
-			// The offload endpoint can redirect to Instagram's public video CDN.
-			(host == "cdninstagram.com"
-				|| host.ends_with(".cdninstagram.com")
-				|| host == "fbcdn.net"
-				|| host.ends_with(".fbcdn.net"))
-				&& url.path().to_ascii_lowercase().ends_with(".mp4")
-		}
+		"media.discordapp.net" => proxied_external_video(url.path(), video_mime),
+		host if is_images_ext_host(host) => proxied_external_video(url.path(), video_mime),
+		host => direct_video_host(&host.to_ascii_lowercase(), url.path(), video_mime),
 	}
+}
+fn video_filename_segment(path: &str) -> bool {
+	let last = path.rsplit('/').next().unwrap_or(path);
+	video_filename(last)
 }
 fn video_filename(name: &str) -> bool {
 	let name = name.to_ascii_lowercase();
@@ -1840,6 +2178,118 @@ mod tests {
 				"{raw}"
 			);
 		}
+	}
+
+	#[test]
+	fn proxied_encoded_queries_video_mime_and_fixer_cdns_are_admitted_safely() {
+		// Discord encodes origin queries as `%3F...` with `%2F` before `/https/<host>/...`.
+		for raw in [
+			"https://images-ext-1.discordapp.net/external/hash/%3Fsig%3Da%2Fb%26url%3Dhttps%253A%252F%252Fvideo.twimg.com/https/cdn.example.org/clip.mp4",
+			"https://images-ext-2.discordapp.net/external/hash/%3Ftoken%3Dx%2Fy/https/d.fxtwitter.com/2/status/12345",
+			"https://media.discordapp.net/external/hash/https/d.vxtwitter.com/user/status/123",
+			"https://images-ext-1.discordapp.net/external/hash/https/d.tnktok.com/video/123",
+			"https://images-ext-1.discordapp.net/external/hash/https/d.kkinstagram.com/videos/abc/1",
+			"https://images-ext-1.discordapp.net/external/hash/https/ddinstagram.com/videos/abc/1",
+			"https://images-ext-1.discordapp.net/external/hash/https/d.rxddit.com/r/rust/comments/abc",
+			"https://images-ext-1.discordapp.net/external/hash/https/v.bskx.app/profile/did/post/1",
+			"https://images-ext-1.discordapp.net/external/hash/https/cdn.embedez.com/video/abc",
+			"https://images-ext-1.discordapp.net/external/hash/https/v16-webapp-prime.tiktok.com/video/tos/abc",
+			"https://images-ext-1.discordapp.net/external/hash/https/v16m-webapp.tiktokcdn-us.com/abc/video/tos/1",
+			"https://images-ext-1.discordapp.net/external/hash/https/scontent.cdninstagram.com/o1/v/t16/f2/m86/stream",
+			"https://d.fxtwitter.com/2/status/12345",
+			"https://d.tnktok.com/video/123",
+			"https://ddinstagram.com/videos/abc/1",
+			"https://v.bskx.app/profile/did/post/1",
+			"https://cdn-cf-east.streamable.com/video/mp4/abc.mp4",
+			"https://i.imgur.com/abc123.mp4",
+			"https://files.catbox.moe/abc123.mp4",
+			"https://cdn.medal.tv/clip/123.mp4",
+			"https://cdn.discordapp.com/ephemeral-attachments/1/2/clip.mp4?ex=1&is=2&hm=3",
+		] {
+			assert_eq!(
+				embedded_video_url(&model::EmbedMedia {
+					url: Some(raw.into()),
+					..Default::default()
+				})
+				.unwrap_or_else(|| panic!("expected video candidate for {raw}"))
+				.as_str(),
+				raw
+			);
+		}
+		// Extensionless Discord-proxied media is admitted when Discord reports video/* MIME,
+		// but never for known HTML iframe hosts.
+		let extless_proxy =
+			"https://images-ext-1.discordapp.net/external/hash/https/example.org/stream";
+		assert!(
+			embedded_video_url(&model::EmbedMedia {
+				proxy_url: Some(extless_proxy.into()),
+				content_type: Some("video/mp4; codecs=avc1".into()),
+				..Default::default()
+			})
+			.is_some()
+		);
+		assert!(
+			embedded_video_url(&model::EmbedMedia {
+				proxy_url: Some(
+					"https://images-ext-1.discordapp.net/external/hash/https/www.youtube.com/embed/synthet1c01"
+						.into()
+				),
+				content_type: Some("video/mp4".into()),
+				..Default::default()
+			})
+			.is_none()
+		);
+		// Social page HTML endpoints on fixers must not be misclassified as raw video files.
+		for html_page in [
+			"https://fxtwitter.com/user/status/12345",
+			"https://ddinstagram.com/reel/abc123",
+			"https://kkinstagram.com/reel/abc123",
+			"https://images-ext-1.discordapp.net/external/hash/https/example.org/../../secret.mp4",
+			"https://images-ext-1.discordapp.net/external/hash/https/video.bsky.app/watch/playlist.m3u8",
+		] {
+			assert!(
+				embedded_video_url(&model::EmbedMedia {
+					url: Some(html_page.into()),
+					..Default::default()
+				})
+				.is_none(),
+				"{html_page}"
+			);
+		}
+		// Redirect allowlist admits backing video CDNs while rejecting arbitrary/private/HTML targets.
+		for ok in [
+			"https://d123.cloudfront.net/media/abc?Signature=1",
+			"https://pub-123.r2.dev/clip/abc",
+			"https://v16-webapp-prime.tiktok.com/video/tos/123",
+			"https://video.twimg.com/ext_tw_video/1/vid/720x1280/clip.mp4",
+		] {
+			assert!(
+				embedded_video_redirect_url(&url::Url::parse(ok).unwrap()),
+				"{ok}"
+			);
+		}
+		for blocked in [
+			"https://example.org/clip.mp4",
+			"https://127.0.0.1/clip.mp4",
+			"https://[::1]/clip.mp4",
+			"https://d123.cloudfront.net/player.html",
+			"https://d123.cloudfront.net/master.m3u8",
+			"https://www.youtube.com/embed/synthet1c01",
+			"https://user@d123.cloudfront.net/clip.mp4",
+			"http://d123.cloudfront.net/clip.mp4",
+		] {
+			assert!(
+				!embedded_video_redirect_url(&url::Url::parse(blocked).unwrap()),
+				"{blocked}"
+			);
+		}
+		// Six-segment Reddit comment links and Instagram fixer pages are accepted for metadata lookup.
+		assert!(
+			social_video_page("https://www.reddit.com/r/rust/comments/abc123/my_post/comment456/")
+				.is_some()
+		);
+		assert!(social_video_page("https://kkinstagram.com/reel/abc123/").is_some());
+		assert!(social_video_page("https://ddinstagram.com/user/reel/abc123/").is_some());
 	}
 
 	#[test]

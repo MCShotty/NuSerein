@@ -1082,7 +1082,7 @@ pub fn is_motion_video(url: &str) -> bool {
 	})
 }
 
-fn is_admitted_motion_video_host(url: &str) -> bool {
+pub(super) fn is_admitted_motion_video_host(url: &str) -> bool {
 	model::valid_gif_url(url)
 		|| model::valid_gif_video_source(url)
 		|| model::valid_discord_media_url(url)
@@ -1099,17 +1099,15 @@ fn pick(media: &model::EmbedMedia, animate: bool) -> Option<(&str, bool)> {
 	}
 	if animate
 		&& let Some(video) = media
-			.url
+			.proxy_url
 			.as_deref()
 			.filter(|url| is_motion_video(url) && is_admitted_motion_video_host(url))
 			.or_else(|| {
 				media
-					.proxy_url
+					.url
 					.as_deref()
-					.filter(|url| is_motion_video(url))
-			})
-			.or_else(|| media.url.as_deref().filter(|url| is_motion_video(url)))
-	{
+					.filter(|url| is_motion_video(url) && is_admitted_motion_video_host(url))
+			}) {
 		return Some((video, true));
 	}
 	let original_gif = media.url.as_deref().filter(|url| {

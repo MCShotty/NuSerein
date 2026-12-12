@@ -378,7 +378,7 @@ mod tests {
    window.onYouTubeIframeAPIReady();
   </script>"#;
 		let fixture = player_html(&target)
-			.replace(" https://www.youtube.com", "")
+			.replace(" https://www.youtube.com https://s.ytimg.com", "")
 			.replace(
 				"frame-src https://www.youtube-nocookie.com",
 				"frame-src 'none'",

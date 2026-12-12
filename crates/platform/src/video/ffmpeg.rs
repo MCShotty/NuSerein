@@ -670,6 +670,55 @@ mod tests {
 		}
 		assert!(File::open(Box::new(Cursor::new(b"not a movie")), None).is_err());
 	}
+
+	#[test]
+	fn unsupported_audio_track_falls_back_to_video_only_and_spool_file_roundtrips() {
+		use std::{
+			io::{Cursor, Read, Seek, SeekFrom, Write},
+			task::Poll,
+		};
+		let mut bytes = Vec::new();
+		flate2::read::ZlibDecoder::new(FILE_HEVC_PQ)
+			.take(100 * 1024)
+			.read_to_end(&mut bytes)
+			.unwrap();
+		// Replace the AAC FourCC (`mp4a`) with AC-3 (`ac-3`) and neutralize its `esds` box so
+		// FFmpeg sees an audio track whose decoder is not compiled into Serein's bundled FFmpeg.
+		let pos = bytes
+			.windows(4)
+			.position(|window| window == b"mp4a")
+			.expect("fixture contains mp4a audio entry");
+		bytes[pos..pos + 4].copy_from_slice(b"ac-3");
+		if let Some(esds) = bytes[pos..].windows(4).position(|window| window == b"esds") {
+			bytes[pos + esds..pos + esds + 4].copy_from_slice(b"free");
+		}
+
+		let mut file = File::open(Box::new(Cursor::new(bytes)), None)
+			.unwrap_or_else(|(_, error)| panic!("video-only fallback failed: {error}"));
+		assert_eq!(file.info().sample_rate, 0);
+		assert_eq!(file.info().channels, 0);
+		assert_eq!((file.info().width, file.info().height), (32, 16));
+		let mut frames = 0;
+		for _ in 0..128 {
+			match file.poll_video().unwrap() {
+				Poll::Ready(Some(Sample::Picture { .. })) => frames += 1,
+				Poll::Ready(None) => break,
+				Poll::Pending => {}
+				_ => panic!("unexpected video sample"),
+			}
+		}
+		assert_eq!(frames, 3);
+		assert!(matches!(file.poll_audio().unwrap(), Poll::Ready(None)));
+
+		// Anonymous spool file writes, seeks, and reads cleanly.
+		let mut spool = crate::video::spool_file().unwrap();
+		spool.write_all(b"serein-spool").unwrap();
+		assert_eq!(spool.seek(SeekFrom::End(0)).unwrap(), 12);
+		spool.seek(SeekFrom::Start(0)).unwrap();
+		let mut out = Vec::new();
+		spool.read_to_end(&mut out).unwrap();
+		assert_eq!(out, b"serein-spool");
+	}
 }
 
 /// An owned, byte-accounted display frame. Cloning an Arc does not copy its planes.
