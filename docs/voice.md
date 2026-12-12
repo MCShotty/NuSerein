@@ -108,6 +108,8 @@ Reset levels, mute/deafen/PTT precedence and changing devices while custom level
 
 Start calls the selected existing DM; incoming calls require Answer or Decline. One active call is retained while navigating text conversations. Start rings once after Discord voice transport allocation is confirmed; Answer never rings. Required DAVE group readiness and native device readiness precede the connected-audio state. An allocation with no endpoint waits within the deadline; incompatible states fail visibly. Hangup closes local audio immediately and sends departure; another call waits for the service's departure acknowledgment. No uncertain ring write or failed main Gateway session automatically starts another call.
 
+Gateway-provided voice and stream endpoints are bounded to 256 bytes after trimming. The transport accepts bare authorities, `wss://` URLs and scheme-relative `//` authorities, preserving any WebSocket routing path before adding protocol version 8 (`?v=8`). The parsed host must remain a non-empty subdomain of `discord.media`; insecure schemes, user information, single leading slashes, supplied queries/fragments, backslashes and embedded ASCII whitespace/control characters are rejected. This is parser compatibility, not evidence that a particular allocation or live call succeeded.
+
 Before the local voice transport authenticates, own-user voice state frames are
 replaceable negotiation candidates: an existing client's state can arrive before the
 acknowledgment of this device's Join. Session, token and endpoint changes revise one
