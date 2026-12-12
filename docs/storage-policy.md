@@ -2,6 +2,16 @@
 
 NuSerein retains Serein’s existing data directories, account storage and operating-system identifiers so existing installations continue to find their data. Historical entries below retain their original revision and product names.
 
+## Non-Range embedded video spooling
+
+Explicit Play of an embedded or attachment video whose server ignores `Range` requests and replies
+`200 OK` keeps payloads up to 2 MiB in the existing bounded RAM range cache and spills larger
+payloads up to **50 MiB** into an anonymous OS-auto-deleted temporary file (`tempfile::tempfile`)
+so FFmpeg can seek cleanly without unbounded heap growth. HTML responses, non-`identity`
+`Content-Encoding`, and payloads exceeding 50 MiB are rejected before or during transfer; the
+anonymous file is unlinked by the OS when playback stops, is cancelled, or exits. Opportunistic
+poster probes remain in RAM only and capped at 256 KiB.
+
 ## Interface motion preference
 
 Reduce interface motion stores one device-local boolean in the existing app preferences. It

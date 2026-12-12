@@ -296,8 +296,11 @@ fn playback_target(embed: &Embed, index: usize) -> PlaybackTarget {
 	let direct_native = embed
 		.video
 		.as_ref()
-		.and_then(|video| video.url.as_deref())
-		.and_then(crate::video::embedded_video_candidate)
+		.and_then(|video| {
+			video.url.as_deref().and_then(|raw| {
+				crate::video::embedded_video_candidate_for_media(raw, video.content_type.as_deref())
+			})
+		})
 		.is_some();
 	if !direct_native && let Some(target) = youtube_video(embed) {
 		PlaybackTarget::YouTube(target)
@@ -321,12 +324,13 @@ fn native_media(embed: &Embed, index: usize) -> Option<model::Attachment> {
 		return None;
 	}
 	let video = embed.video.as_ref();
+	let content_type = video.and_then(|video| video.content_type.as_deref());
 	let original = video.and_then(|video| video.url.as_deref());
 	if original.and_then(youtube_target).is_some() {
 		return None;
 	}
 	let url = original
-		.and_then(crate::video::embedded_video_candidate)
+		.and_then(|raw| crate::video::embedded_video_candidate_for_media(raw, content_type))
 		.or_else(|| {
 			embed
 				.url
@@ -347,7 +351,7 @@ fn native_media(embed: &Embed, index: usize) -> Option<model::Attachment> {
 		.map(String::from);
 	let proxy_url = video
 		.and_then(|video| video.proxy_url.as_deref())
-		.and_then(crate::video::embedded_video_candidate)
+		.and_then(|raw| crate::video::embedded_video_candidate_for_media(raw, content_type))
 		.map(String::from);
 	if url.is_none() && proxy_url.is_none() {
 		return None;
@@ -363,7 +367,12 @@ fn native_media(embed: &Embed, index: usize) -> Option<model::Attachment> {
 			.filter(|name| !name.is_empty())
 			.unwrap_or_else(|| "Video".into()),
 		description: None,
-		content_type: Some("video/mp4".into()),
+		content_type: Some(
+			content_type
+				.filter(|ct| crate::video::media_is_playable_video_mime(Some(ct)))
+				.unwrap_or("video/mp4")
+				.into(),
+		),
 		// Unknown size marks an embed; the desktop probes it with a range request.
 		size: 0,
 		media: model::EmbedMedia {
@@ -372,6 +381,7 @@ fn native_media(embed: &Embed, index: usize) -> Option<model::Attachment> {
 			width,
 			height,
 			placeholder: Vec::new(),
+			content_type: video.and_then(|video| video.content_type.clone()),
 			..Default::default()
 		},
 		spoiler: false,
@@ -667,24 +677,26 @@ fn social_post(embed: &Embed) -> bool {
 		.as_deref()
 		.and_then(|raw| url::Url::parse(raw).ok())
 		.is_some_and(|url| {
-			matches!(
-				url.host_str(),
-				Some(
-					"x.com"
-						| "www.x.com" | "twitter.com"
-						| "www.twitter.com"
-						| "fxtwitter.com" | "fixupx.com"
-						| "vxtwitter.com" | "fixvx.com"
-						| "bsky.app" | "reddit.com"
-						| "www.reddit.com" | "old.reddit.com"
-						| "m.reddit.com" | "sh.reddit.com"
-						| "new.reddit.com" | "redd.it"
-						| "instagram.com" | "www.instagram.com"
-						| "m.instagram.com"
-						| "oginstagram.com"
-						| "www.oginstagram.com"
-				)
-			)
+			url.host_str().is_some_and(|host| {
+				crate::video::is_instagram_page_host(host)
+					|| matches!(
+						host,
+						"x.com"
+							| "www.x.com" | "twitter.com"
+							| "www.twitter.com" | "fxtwitter.com"
+							| "fixupx.com" | "vxtwitter.com"
+							| "fixvx.com" | "bsky.app"
+							| "fxbsky.app" | "bskx.app"
+							| "vxbsky.app" | "reddit.com"
+							| "www.reddit.com" | "old.reddit.com"
+							| "m.reddit.com" | "sh.reddit.com"
+							| "new.reddit.com" | "redd.it"
+							| "rxddit.com" | "vxreddit.com"
+							| "redditez.com" | "tnktok.com"
+							| "vxtiktok.com" | "tiktxk.com"
+							| "tfxktok.com"
+					)
+			})
 		})
 }
 
@@ -733,7 +745,7 @@ fn youtube_target(raw: &str) -> Option<model::YouTubeVideo> {
 			if url.path().trim_end_matches('/') == "/watch" {
 				query_id.as_deref()?
 			} else {
-				["/embed/", "/shorts/", "/live/"]
+				["/embed/", "/shorts/", "/live/", "/v/"]
 					.into_iter()
 					.find_map(|prefix| url.path().strip_prefix(prefix))?
 					.trim_end_matches('/')
@@ -793,26 +805,16 @@ fn web_video(embed: &Embed) -> bool {
 		.map(|rest| rest.split('/').collect())
 		.unwrap_or_default();
 	match (url.host_str(), parts.as_slice()) {
-		(
-			Some(
-				"instagram.com"
-				| "www.instagram.com"
-				| "m.instagram.com"
-				| "oginstagram.com"
-				| "www.oginstagram.com",
-			),
-			["reel" | "reels" | "tv", code],
-		) => id(code),
-		(
-			Some(
-				"instagram.com"
-				| "www.instagram.com"
-				| "m.instagram.com"
-				| "oginstagram.com"
-				| "www.oginstagram.com",
-			),
-			[account, "reel" | "reels" | "tv", code],
-		) => user(account) && id(code),
+		(Some(host), ["reel" | "reels" | "tv", code])
+			if crate::video::is_instagram_page_host(host) =>
+		{
+			id(code)
+		}
+		(Some(host), [account, "reel" | "reels" | "tv", code])
+			if crate::video::is_instagram_page_host(host) =>
+		{
+			user(account) && id(code)
+		}
 		(
 			Some(
 				"reddit.com" | "www.reddit.com" | "old.reddit.com" | "m.reddit.com"
@@ -1259,6 +1261,7 @@ fn browser_video_preview(
 		if let Some(provider) = provider {
 			video.open_provider(message, provider, target, state.generation);
 			video.set_provider_dimensions(view_dimensions(embed.video.as_ref(), Some(poster)));
+			ui.ctx().request_repaint();
 		} else {
 			*opening = Some(target);
 		}
@@ -1706,6 +1709,7 @@ pub fn show(
 					{
 						video.open_provider(message, target.clone(), source, state.generation);
 						video.set_provider_dimensions(view_dimensions(embed.video.as_ref(), None));
+						ui.ctx().request_repaint();
 					}
 					if !playable
 						&& provider.is_none()
@@ -2091,6 +2095,7 @@ mod tests {
 			("https://www.youtube.com/watch?v=fT6TIXnmv-s&start=12", 12),
 			("https://www.youtube.com/shorts/fT6TIXnmv-s", 0),
 			("https://www.youtube.com/live/fT6TIXnmv-s", 0),
+			("https://www.youtube.com/v/fT6TIXnmv-s", 0),
 			("https://www.youtube-nocookie.com/embed/fT6TIXnmv-s", 0),
 		] {
 			let embed = Embed {
@@ -2102,6 +2107,39 @@ mod tests {
 				model::YouTubeVideo::new("fT6TIXnmv-s", start)
 			);
 		}
+		// Extensionless proxied embed video with video/* content_type preserves content_type on
+		// the synthetic Attachment so the desktop worker's candidate re-validation agrees.
+		let proxy = "https://images-ext-1.discordapp.net/external/hash/https/example.org/stream";
+		let extless = native_video(&Embed {
+			kind: "video".into(),
+			video: Some(model::EmbedMedia {
+				proxy_url: Some(proxy.into()),
+				content_type: Some("video/mp4".into()),
+				width: 1280,
+				height: 720,
+				..Default::default()
+			}),
+			..Default::default()
+		})
+		.expect("video/* content_type admits extensionless Discord proxy");
+		assert_eq!(extless.media.content_type.as_deref(), Some("video/mp4"));
+		assert_eq!(
+			crate::video::embedded_video_url(&extless.media)
+				.unwrap()
+				.as_str(),
+			proxy
+		);
+		// Instagram fixer Reel links qualify for explicit social video page resolution.
+		let fixer_reel = native_video(&Embed {
+			kind: "link".into(),
+			url: Some("https://kkinstagram.com/reel/synthetic123/".into()),
+			..Default::default()
+		})
+		.expect("Instagram fixer reel resolves via social video page");
+		assert_eq!(
+			fixer_reel.media.url.as_deref(),
+			Some("https://kkinstagram.com/reel/synthetic123/")
+		);
 		for raw in [
 			"https://youtu.be/short",
 			"https://youtu.be/fT6TIXnmv-s/extra",

@@ -1599,6 +1599,14 @@ fn is_allowed_cdn_redirect(url: &reqwest::Url) -> bool {
 			| "static.klipy.com"
 			| "static1.klipy.com"
 			| "static2.klipy.com"
+			| "media.giphy.com"
+			| "media0.giphy.com"
+			| "media1.giphy.com"
+			| "media2.giphy.com"
+			| "media3.giphy.com"
+			| "media4.giphy.com"
+			| "i.giphy.com"
+			| "i.imgur.com"
 			| "i.scdn.co"
 	) || model::is_discord_images_ext_host(host)
 }
@@ -1763,6 +1771,21 @@ async fn run(
 				continue;
 			}
 			let Some(MediaUrls { primary, fallback }) = job_urls(&key) else {
+				// Settle rejected keys immediately so gifv embeds fall back to their poster instead
+				// of waiting forever in a pending placeholder state.
+				tokio::select! {
+					biased;
+					_ = cancelled.changed() => break,
+					sent = results.send(AvatarResult {
+						key,
+						image: None,
+						frames: Vec::new(),
+						error: None,
+						stage: DecodeStage::Settled,
+						failure: LoadFailure::Permanent,
+						_reservation: None,
+					}) => if !sent { break },
+				}
 				continue;
 			};
 			let persistent = disk_key(&key).is_some();
@@ -2466,6 +2489,34 @@ fn preview_image(
 	}
 }
 
+fn prefit_motion_edge(
+	fit: u32,
+	shrinks: u32,
+	width: u32,
+	height: u32,
+	duration: f64,
+	budget: &FrameBudget,
+) -> (u32, u32) {
+	if shrinks == 0 || width == 0 || height == 0 || !duration.is_finite() || duration <= 0.0 {
+		return (fit, shrinks);
+	}
+	// Estimate decoded frame count conservatively (~25 fps, capped at budget.count) so HD/HiDPI
+	// gifv clips choose an edge that fits in one pass instead of restarting from frame 0.
+	let estimated_frames = ((duration * 25.0).ceil() as usize).clamp(2, budget.count);
+	let mut current_fit = fit;
+	let mut remaining_shrinks = shrinks;
+	while remaining_shrinks > 0 {
+		let (w, h) = ui::fit_edge(width, height, current_fit);
+		let frame_bytes = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+		if frame_bytes.saturating_mul(estimated_frames + 1) <= budget.bytes {
+			break;
+		}
+		remaining_shrinks -= 1;
+		current_fit = ((current_fit as f32 * 0.707) as u32).max(1);
+	}
+	(current_fit, remaining_shrinks)
+}
+
 fn decode_motion_video(
 	bytes: &[u8],
 	budget: &FrameBudget,
@@ -2475,19 +2526,26 @@ fn decode_motion_video(
 	let started = Instant::now();
 	let mut fit = budget.fit;
 	let mut shrinks = budget.shrinks;
+	let mut prefit_done = false;
 	let mut posted = false;
 	// One owned copy for the decoder's 'static stream, shared by every shrink pass.
 	let bytes: Arc<[u8]> = bytes.into();
 	'decode: loop {
 		let mut decoder = open_preview_decoder(bytes.clone(), started)?;
-		let duration = decoder.info().duration;
+		let info = decoder.info();
+		let duration = info.duration;
+		if !prefit_done {
+			prefit_done = true;
+			(fit, shrinks) =
+				prefit_motion_edge(fit, shrinks, info.width, info.height, duration, budget);
+		}
 		let mut frames: Vec<(f64, Arc<egui::ColorImage>)> = Vec::new();
 		let mut total = 0usize;
 		let mut stride = 1usize;
 		let mut index = 0usize;
 		loop {
 			// A partial clip would loop with a visible jump; the embed falls back to its GIF instead.
-			if index >= 600 || started.elapsed() > Duration::from_secs(3) {
+			if index >= 900 || started.elapsed() > Duration::from_secs(6) {
 				return None;
 			}
 			match decoder.poll_video() {
@@ -5002,11 +5060,72 @@ fn provider_clip_stills_fetch_the_clip_and_unknown_hosts_stay_unfetched() {
 	for source in [
 		"https://static.klipy.com/ii/synthetic/a1.mp4",
 		"https://media.tenor.com/synthetic/clip.mp4",
+		"https://media.giphy.com/media/1/giphy.mp4",
+		"https://i.imgur.com/abc123.mp4",
 		"https://static.klipy.com/ii/synthetic/a1.webp",
 	] {
 		assert_eq!(still(source), Some((source.to_owned(), None)));
 	}
 	assert!(still("https://example.com/clip.mp4").is_none());
+	assert!(is_allowed_cdn_redirect(
+		&url::Url::parse("https://media2.giphy.com/media/1/giphy.mp4").unwrap()
+	));
+	assert!(is_allowed_cdn_redirect(
+		&url::Url::parse("https://i.imgur.com/abc123.mp4").unwrap()
+	));
+	let budget = FrameBudget {
+		fit: 1024,
+		bytes: 40 * 1024 * 1024,
+		count: 240,
+		shrinks: 3,
+	};
+	let (prefit, remaining) = prefit_motion_edge(1024, 3, 1280, 720, 4.0, &budget);
+	assert!(
+		prefit < 1024,
+		"HD HiDPI gifv should pre-scale before frame 0"
+	);
+	assert!(remaining < 3);
+	let (unscaled, untouched) = prefit_motion_edge(512, 3, 320, 180, 2.0, &budget);
+	assert_eq!((unscaled, untouched), (512, 3));
 	assert!(is_isobmff(b"\0\0\0\x18ftypmp42"));
-	assert!(decode(b"\0\0\0\x18ftypmp42 not a clip", &budget("gif:x")).is_none());
+	assert!(decode(b"\0\0\0\x18ftypmp42 not a clip", &self::budget("gif:x")).is_none());
+}
+
+#[test]
+fn rejected_media_keys_settle_permanently_instead_of_hanging_ui() {
+	let runtime = tokio::runtime::Builder::new_current_thread()
+		.enable_all()
+		.build()
+		.unwrap();
+	runtime.block_on(async {
+		let (req_tx, req_rx) = async_mpsc::channel(8);
+		let (res_tx, mut res_rx) = result_channel(egui::Context::default());
+		let (cancel_tx, cancel_rx) = watch::channel(false);
+		let (_proxy_tx, proxy_rx) = watch::channel(None);
+		let (_limits_tx, limits_rx) = watch::channel(model::CachePreferences::default());
+		let (_clear_tx, clear_rx) = async_mpsc::channel(4);
+		let (usage_tx, _usage_rx) = watch::channel(None);
+		let control = Control {
+			limits: limits_rx,
+			clears: clear_rx,
+			usage: usage_tx,
+			wake: egui::Context::default(),
+		};
+		let worker = tokio::spawn(async move {
+			run(None, req_rx, res_tx, cancel_rx, false, proxy_rx, control).await;
+		});
+		let bad_key = "media:ia:320x180:https://example.org/unadmitted.mp4".to_owned();
+		req_tx.send(bad_key.clone()).await.unwrap();
+		let settled = tokio::time::timeout(Duration::from_secs(2), res_rx.recv())
+			.await
+			.expect("worker must settle rejected key without hanging")
+			.expect("channel open");
+		assert_eq!(settled.key, bad_key);
+		assert!(settled.image.is_none());
+		assert!(settled.frames.is_empty());
+		assert!(settled.stage == DecodeStage::Settled);
+		assert_eq!(settled.failure, LoadFailure::Permanent);
+		let _ = cancel_tx.send(true);
+		worker.await.unwrap();
+	});
 }

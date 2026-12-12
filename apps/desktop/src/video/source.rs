@@ -101,12 +101,31 @@ fn status_error(status: reqwest::StatusCode, embed: bool) -> &'static str {
 		UNSUPPORTED
 	}
 }
+fn parse_content_range(
+	value: &str,
+	expected_start: usize,
+	expected_total: Option<usize>,
+) -> Option<(usize, usize)> {
+	let trimmed = value.trim();
+	if trimmed.len() < 6 || !trimmed[..5].eq_ignore_ascii_case("bytes") {
+		return None;
+	}
+	let rest = trimmed[5..].strip_prefix(char::is_whitespace)?.trim_start();
+	let (span, total) = rest.split_once('/')?;
+	let (start, end) = span.trim().split_once('-')?;
+	let start = start.trim().parse::<usize>().ok()?;
+	let end = end.trim().parse::<usize>().ok()?;
+	let total = total.trim().parse::<usize>().ok()?;
+	(start == expected_start
+		&& total > 0
+		&& end >= start
+		&& end < total
+		&& expected_total.is_none_or(|expected| expected == total))
+	.then_some((end, total))
+}
+#[cfg(test)]
 fn parse_probe_content_range(value: &str) -> Option<usize> {
-	let rest = value.trim().strip_prefix("bytes 0-")?;
-	let (end, total) = rest.split_once('/')?;
-	let end = end.parse::<usize>().ok()?;
-	let total = total.parse::<usize>().ok()?;
-	(total > 0 && end < total).then_some(total)
+	parse_content_range(value, 0, None).map(|(_, total)| total)
 }
 /// Bounded Reddit DASH companion audio URLs for `v.redd.it/<id>/DASH_*.mp4` video tracks
 /// (including Discord `/external/.../https/v.redd.it/<id>/DASH_*.mp4` proxied video URLs).
@@ -127,13 +146,7 @@ pub(super) fn reddit_audio_candidates(video_url: &url::Url) -> Vec<url::Url> {
 			}
 			return None;
 		}
-		if host == "media.discordapp.net"
-			|| host
-				.strip_prefix("images-ext-")
-				.and_then(|rest| rest.strip_suffix(".discordapp.net"))
-				.is_some_and(|d| {
-					(1..=2).contains(&d.len()) && d.bytes().all(|b| b.is_ascii_digit())
-				}) {
+		if host == "media.discordapp.net" || model::is_discord_images_ext_host(host) {
 			let rest = video_url.path().strip_prefix("/external/")?;
 			let marker = "/https/v.redd.it/";
 			let pos = rest.to_ascii_lowercase().find(marker)?;
@@ -225,12 +238,7 @@ async fn interruption(cancelled: &AtomicBool, startup: Option<&Startup>) -> &'st
 }
 
 fn embed_redirect_allowed(url: &url::Url, previous: usize) -> bool {
-	previous <= 3
-		&& ui::embedded_video_url(&model::EmbedMedia {
-			url: Some(url.as_str().into()),
-			..Default::default()
-		})
-		.is_some()
+	previous <= 3 && ui::embedded_video_redirect_url(url)
 }
 
 pub(super) fn source(
@@ -287,27 +295,49 @@ pub(super) fn source_resolved(
 			url
 		};
 		let resolved_url = Some(url.clone());
-		let len = if embed {
-			let (len, whole) = probe(&client, &url, &cancelled, &runtime, startup.as_ref())?;
-			if let Some(bytes) = whole {
-				cache.push_back((0, bytes));
+		let (input, len) = if embed {
+			match probe(&client, &url, &cancelled, &runtime, startup.as_ref())? {
+				ProbeResult::Whole(WholeBody::Memory(bytes)) => {
+					let len = bytes.len();
+					cache.push_back((0, bytes));
+					(
+						Input::Http {
+							client,
+							url,
+							runtime,
+						},
+						len,
+					)
+				}
+				ProbeResult::Whole(WholeBody::Spool(file, len)) => (Input::Spool(file), len),
+				ProbeResult::Ranged { len, first_chunk } => {
+					if let Some(bytes) = first_chunk {
+						cache.push_back((0, bytes));
+					}
+					(
+						Input::Http {
+							client,
+							url,
+							runtime,
+						},
+						len,
+					)
+				}
 			}
-			len
 		} else {
-			expected
+			(
+				Input::Http {
+					client,
+					url,
+					runtime,
+				},
+				expected,
+			)
 		};
 		if len == 0 || len > MAX_BYTES {
 			return Err(LIMIT);
 		}
-		(
-			Input::Http {
-				client,
-				url,
-				runtime,
-			},
-			len,
-			resolved_url,
-		)
+		(input, len, resolved_url)
 	} else {
 		#[cfg(not(feature = "demo"))]
 		return Err(INVALID);
@@ -334,22 +364,41 @@ pub(super) fn source_resolved(
 	))
 }
 
-// Only an explicit player (with a startup deadline) can spend its entire range-cache budget
-// on a single 200 response. Keep opportunistic posters at their previous single-chunk limit.
-fn whole_limit(startup: Option<&Startup>) -> usize {
+const WHOLE_MEMORY_LIMIT: usize = CHUNK * CACHE_CHUNKS;
+const MAX_WHOLE_SPOOL_BYTES: usize = 50 * 1024 * 1024;
+
+// Opportunistic posters stay within one in-memory chunk and never touch disk. Explicit Play
+// keeps small 200 responses in the 2 MiB range cache and spills larger non-Range responses
+// up to 50 MiB into an anonymous OS-auto-deleted spool file so FFmpeg can seek cleanly.
+fn whole_limits(startup: Option<&Startup>) -> (usize, usize) {
 	if startup.is_some() {
-		CHUNK * CACHE_CHUNKS
+		(WHOLE_MEMORY_LIMIT, MAX_WHOLE_SPOOL_BYTES)
 	} else {
-		CHUNK
+		(CHUNK, CHUNK)
 	}
 }
 
-async fn read_whole(
+enum WholeBody {
+	Memory(Vec<u8>),
+	Spool(std::fs::File, usize),
+}
+
+enum ProbeResult {
+	Whole(WholeBody),
+	Ranged {
+		len: usize,
+		first_chunk: Option<Vec<u8>>,
+	},
+}
+
+async fn read_whole_or_spool(
 	mut response: reqwest::Response,
 	known: Option<usize>,
-	limit: usize,
+	mem_limit: usize,
+	max_limit: usize,
 	embed: bool,
-) -> Result<Vec<u8>, &'static str> {
+) -> Result<WholeBody, &'static str> {
+	use std::io::Write as _;
 	let unsupported = if embed {
 		EMBED_UNSUPPORTED
 	} else {
@@ -362,60 +411,116 @@ async fn read_whole(
 		return Err(INVALID);
 	}
 	let declared = response.content_length();
-	if declared.is_some_and(|n| n > limit as u64) || known.is_some_and(|n| n > limit) {
+	if declared.is_some_and(|n| n > max_limit as u64) || known.is_some_and(|n| n > max_limit) {
 		return Err(unsupported);
 	}
 	if known.zip(declared).is_some_and(|(a, b)| a as u64 != b) {
 		return Err(INVALID);
 	}
 	let expected = known.or(declared.map(|n| n as usize));
-	let cap = expected.unwrap_or(limit);
-	let mut bytes = Vec::with_capacity(cap);
+	let hard_cap = expected.unwrap_or(max_limit).min(max_limit);
+	let initial_cap = if expected.is_some_and(|n| n > mem_limit) {
+		0
+	} else {
+		expected.unwrap_or(CHUNK).min(mem_limit)
+	};
+	let mut bytes = Vec::with_capacity(initial_cap);
+	let mut spool: Option<std::fs::File> = None;
+	let mut head = Vec::with_capacity(64);
+	let mut checked_head = false;
+	let mut total = 0usize;
 	while let Some(chunk) = tokio::time::timeout(IDLE_TIMEOUT, response.chunk())
 		.await
 		.map_err(|_| INVALID)?
 		.map_err(|_| INVALID)?
 	{
-		if chunk.len() > cap - bytes.len() {
+		if chunk.is_empty() {
+			continue;
+		}
+		if chunk.len() > hard_cap - total {
 			return Err(if expected.is_some() {
 				INVALID
 			} else {
 				unsupported
 			});
 		}
-		bytes.extend_from_slice(&chunk);
+		if head.len() < 64 {
+			let take = (64 - head.len()).min(chunk.len());
+			head.extend_from_slice(&chunk[..take]);
+		}
+		if !checked_head && head.len() >= 4 {
+			let trimmed = head.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&head);
+			if trimmed.iter().any(|b| !b.is_ascii_whitespace()) {
+				if html_bytes(&head) {
+					return Err(WEB_PAGE);
+				}
+				checked_head = true;
+			}
+		}
+		if let Some(file) = spool.as_mut() {
+			file.write_all(&chunk).map_err(|_| unsupported)?;
+		} else if bytes.len() + chunk.len() > mem_limit {
+			let mut file = platform::video::spool_file().map_err(|_| unsupported)?;
+			file.write_all(&bytes).map_err(|_| unsupported)?;
+			file.write_all(&chunk).map_err(|_| unsupported)?;
+			bytes = Vec::new();
+			spool = Some(file);
+		} else {
+			bytes.extend_from_slice(&chunk);
+		}
+		total += chunk.len();
 	}
-	if html_bytes(&bytes) {
+	if html_bytes(&head) {
 		return Err(WEB_PAGE);
 	}
-	if bytes.is_empty() || expected.is_some_and(|n| n != bytes.len()) {
+	if total == 0 || expected.is_some_and(|n| n != total) {
 		return Err(INVALID);
 	}
-	Ok(bytes)
+	if let Some(mut file) = spool {
+		file.seek(SeekFrom::Start(0)).map_err(|_| INVALID)?;
+		Ok(WholeBody::Spool(file, total))
+	} else {
+		Ok(WholeBody::Memory(bytes))
+	}
 }
 
-/// Probe an unknown length, retaining a small complete response if Range was ignored.
+/// Probe an unknown length, caching the first range chunk or retaining/spooling a bounded 200 response.
 fn probe(
 	client: &reqwest::Client,
 	url: &url::Url,
 	cancelled: &AtomicBool,
 	runtime: &Handle,
 	startup: Option<&Startup>,
-) -> Result<(usize, Option<Vec<u8>>), &'static str> {
+) -> Result<ProbeResult, &'static str> {
 	runtime.block_on(async {
 		let cancelled = interruption(cancelled, startup);
 		let transfer = async {
-			let response = tokio::time::timeout(
+			let mut response = tokio::time::timeout(
 				IDLE_TIMEOUT,
 				client
 					.get(url.clone())
 					.header(reqwest::header::ACCEPT_ENCODING, "identity")
-					.header(reqwest::header::RANGE, "bytes=0-0")
+					.header(reqwest::header::RANGE, format!("bytes=0-{}", CHUNK - 1))
 					.send(),
 			)
 			.await
 			.map_err(|_| INVALID)?
 			.map_err(|_| INVALID)?;
+			if matches!(
+				response.status(),
+				reqwest::StatusCode::RANGE_NOT_SATISFIABLE | reqwest::StatusCode::NOT_IMPLEMENTED
+			) {
+				response = tokio::time::timeout(
+					IDLE_TIMEOUT,
+					client
+						.get(url.clone())
+						.header(reqwest::header::ACCEPT_ENCODING, "identity")
+						.send(),
+				)
+				.await
+				.map_err(|_| INVALID)?
+				.map_err(|_| INVALID)?;
+			}
 			if web_page(response.headers()) {
 				return Err(WEB_PAGE);
 			}
@@ -423,19 +528,55 @@ fn probe(
 				return Err(INVALID);
 			}
 			if response.status() == reqwest::StatusCode::OK {
-				let bytes = read_whole(response, None, whole_limit(startup), true).await?;
-				return Ok((bytes.len(), Some(bytes)));
+				let (mem_limit, max_limit) = whole_limits(startup);
+				let body = read_whole_or_spool(response, None, mem_limit, max_limit, true).await?;
+				return Ok(ProbeResult::Whole(body));
 			}
 			if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
 				return Err(status_error(response.status(), true));
 			}
-			response
+			let Some((range_end, total)) = response
 				.headers()
 				.get(reqwest::header::CONTENT_RANGE)
 				.and_then(|value| value.to_str().ok())
-				.and_then(parse_probe_content_range)
-				.map(|len| (len, None))
-				.ok_or(INVALID)
+				.and_then(|header| parse_content_range(header, 0, None))
+			else {
+				return Err(INVALID);
+			};
+			let returned = range_end + 1;
+			if response
+				.content_length()
+				.is_some_and(|len| len != returned as u64)
+			{
+				return Err(INVALID);
+			}
+			if returned > CHUNK {
+				return Ok(ProbeResult::Ranged {
+					len: total,
+					first_chunk: None,
+				});
+			}
+			let mut first_chunk = Vec::with_capacity(returned);
+			while let Some(chunk) = tokio::time::timeout(IDLE_TIMEOUT, response.chunk())
+				.await
+				.map_err(|_| INVALID)?
+				.map_err(|_| INVALID)?
+			{
+				if chunk.len() > returned - first_chunk.len() {
+					return Err(INVALID);
+				}
+				first_chunk.extend_from_slice(&chunk);
+			}
+			if first_chunk.len() != returned {
+				return Err(INVALID);
+			}
+			if html_bytes(&first_chunk) {
+				return Err(WEB_PAGE);
+			}
+			Ok(ProbeResult::Ranged {
+				len: total,
+				first_chunk: Some(first_chunk),
+			})
 		};
 		tokio::select! { biased;
 			error = cancelled => Err(error),
@@ -450,6 +591,7 @@ enum Input {
 		url: url::Url,
 		runtime: Handle,
 	},
+	Spool(std::fs::File),
 	#[cfg(feature = "demo")]
 	Demo(&'static [u8]),
 }
@@ -497,14 +639,26 @@ impl Source {
 				url,
 				runtime,
 			} => (client, url, runtime),
+			Input::Spool(_) => return Err(invalid()),
 			#[cfg(feature = "demo")]
 			Input::Demo(_) => return Err(invalid()),
 		};
-		let start = self.position / CHUNK * CHUNK;
+		let aligned = self.position / CHUNK * CHUNK;
+		// Avoid livelock when a server returns RFC 9110 partial ranges shorter than CHUNK.
+		let aligned_cached = self.cache.iter().any(|(cached_start, bytes)| {
+			aligned >= *cached_start && aligned < cached_start + bytes.len()
+		});
+		let start = if aligned_cached {
+			self.position
+		} else {
+			aligned
+		};
 		let count = CHUNK.min(self.len - start);
 		let end = start + count - 1;
 		let embed = self.embed;
-		let (start, bytes) = runtime.block_on(async {
+		let known_len = self.len;
+		let (mem_limit, max_limit) = whole_limits(self.startup.as_ref());
+		let fetched = runtime.block_on(async {
 			let cancelled = interruption(&self.cancelled, self.startup.as_ref());
 			let transfer = async {
 				let mut response = tokio::time::timeout(
@@ -525,21 +679,17 @@ impl Source {
 					return Err(invalid());
 				}
 				if response.status() == reqwest::StatusCode::OK && self.cache.is_empty() {
-					let bytes = read_whole(
-						response,
-						Some(self.len),
-						whole_limit(self.startup.as_ref()),
-						embed,
-					)
-					.await
-					.map_err(|error| {
-						if error == INVALID {
-							invalid()
-						} else {
-							io::Error::new(io::ErrorKind::Unsupported, error)
-						}
-					})?;
-					return Ok((0, bytes));
+					let body =
+						read_whole_or_spool(response, Some(known_len), mem_limit, max_limit, embed)
+							.await
+							.map_err(|error| {
+								if error == INVALID {
+									invalid()
+								} else {
+									io::Error::new(io::ErrorKind::Unsupported, error)
+								}
+							})?;
+					return Ok(Err(body));
 				}
 				if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
 					let error = status_error(response.status(), embed);
@@ -549,33 +699,38 @@ impl Source {
 						io::Error::new(io::ErrorKind::Unsupported, error)
 					});
 				}
-				let range = format!("bytes {start}-{end}/{}", self.len);
-				if response
+				let Some((range_end, _)) = response
 					.headers()
 					.get(reqwest::header::CONTENT_RANGE)
 					.and_then(|value| value.to_str().ok())
-					!= Some(range.as_str())
+					.and_then(|header| parse_content_range(header, start, Some(known_len)))
+				else {
+					return Err(invalid());
+				};
+				let actual = range_end - start + 1;
+				if actual == 0
+					|| actual > count
 					|| response
 						.content_length()
-						.is_some_and(|len| len != count as u64)
+						.is_some_and(|len| len != actual as u64)
 				{
 					return Err(invalid());
 				}
-				let mut bytes = Vec::with_capacity(count);
+				let mut bytes = Vec::with_capacity(actual);
 				while let Some(chunk) = tokio::time::timeout(IDLE_TIMEOUT, response.chunk())
 					.await
 					.map_err(|_| invalid())?
 					.map_err(|_| invalid())?
 				{
-					if chunk.len() > count - bytes.len() {
+					if chunk.len() > actual - bytes.len() {
 						return Err(invalid());
 					}
 					bytes.extend_from_slice(&chunk);
 				}
-				if bytes.len() != count {
+				if bytes.len() != actual {
 					return Err(invalid());
 				}
-				Ok((start, bytes))
+				Ok(Ok((start, bytes)))
 			};
 			tokio::select! { biased;
 				error = cancelled => Err(io::Error::new(io::ErrorKind::ConnectionAborted, error)),
@@ -583,10 +738,20 @@ impl Source {
 			}
 		})?;
 		self.check_cancelled()?;
-		if start == 0 && html_bytes(&bytes) {
-			return Err(io::Error::new(io::ErrorKind::Unsupported, WEB_PAGE));
+		match fetched {
+			Ok((start, bytes)) => {
+				if start == 0 && html_bytes(&bytes) {
+					return Err(io::Error::new(io::ErrorKind::Unsupported, WEB_PAGE));
+				}
+				self.cache.push_back((start, bytes));
+			}
+			Err(WholeBody::Memory(bytes)) => {
+				self.cache.push_back((0, bytes));
+			}
+			Err(WholeBody::Spool(file, _)) => {
+				self.input = Input::Spool(file);
+			}
 		}
-		self.cache.push_back((start, bytes));
 		Ok(())
 	}
 }
@@ -603,6 +768,12 @@ impl Read for Source {
 			self.position += count;
 			return Ok(count);
 		}
+		if let Input::Spool(file) = &mut self.input {
+			file.seek(SeekFrom::Start(self.position as u64))?;
+			let read = file.read(&mut output[..count])?;
+			self.position += read;
+			return Ok(read);
+		}
 		if let Some(index) = self.cache.iter().position(|(start, bytes)| {
 			self.position >= *start && self.position < start + bytes.len()
 		}) {
@@ -610,6 +781,12 @@ impl Read for Source {
 			self.cache.push_back(range);
 		} else {
 			self.fill()?;
+			if let Input::Spool(file) = &mut self.input {
+				file.seek(SeekFrom::Start(self.position as u64))?;
+				let read = file.read(&mut output[..count])?;
+				self.position += read;
+				return Ok(read);
+			}
 		}
 		let (start, bytes) = self.cache.back().ok_or_else(invalid)?;
 		let offset = self.position - start;
@@ -791,7 +968,7 @@ mod tests {
 					header.push(byte[0]);
 				}
 				let header = String::from_utf8(header).unwrap().to_ascii_lowercase();
-				assert!(header.contains("range: bytes=0-0\r\n"));
+				assert!(header.contains(&format!("range: bytes=0-{}\r\n", CHUNK - 1)));
 				assert!(!header.contains("authorization:") && !header.contains("cookie:"));
 				write!(socket, "HTTP/1.1 {status}\r\nContent-Range: {range}\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx").unwrap();
 			});
@@ -845,69 +1022,63 @@ mod tests {
 			.unwrap();
 			let server = std::thread::spawn(move || {
 				let deadline = std::time::Instant::now() + Duration::from_secs(10);
-				for request in 0..if ranges { 2 } else { 1 } {
-					let mut socket = loop {
-						match listener.accept() {
-							Ok((socket, _)) => break socket,
-							Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-								assert!(
-									std::time::Instant::now() < deadline,
-									"missing video request"
-								);
-								std::thread::sleep(Duration::from_millis(5));
-							}
-							Err(error) => panic!("{error}"),
+				let mut socket = loop {
+					match listener.accept() {
+						Ok((socket, _)) => break socket,
+						Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+							assert!(
+								std::time::Instant::now() < deadline,
+								"missing video request"
+							);
+							std::thread::sleep(Duration::from_millis(5));
 						}
-					};
-					socket.set_nonblocking(false).unwrap();
-					socket
-						.set_read_timeout(Some(Duration::from_secs(5)))
-						.unwrap();
-					let mut header = Vec::new();
-					while !header.ends_with(b"\r\n\r\n") {
-						assert!(header.len() < 8192);
-						let mut byte = [0];
-						socket.read_exact(&mut byte).unwrap();
-						header.push(byte[0]);
+						Err(error) => panic!("{error}"),
 					}
-					let header = String::from_utf8(header).unwrap().to_ascii_lowercase();
-					assert!(header.starts_with("get /offload/synthetic/1?sig=synthetic "));
-					assert!(!header.contains("authorization:") && !header.contains("cookie:"));
-					let end = if ranges && request == 0 {
-						0
-					} else {
-						movie.len() - 1
-					};
-					if ranges {
-						assert!(header.contains(&format!("range: bytes=0-{end}\r\n")));
-						write!(
-							socket,
-							"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{end}/{}\r\n",
-							movie.len()
-						)
-						.unwrap();
-					} else {
-						if known {
-							assert!(header.contains(&format!(
-								"range: bytes={}-{}\r\n",
-								size - CHUNK,
-								size - 1
-							)));
-						} else {
-							assert!(header.contains("range: bytes=0-0\r\n"));
-						}
-						write!(socket, "HTTP/1.1 200 OK\r\n").unwrap();
-					}
-					if length_header {
-						write!(socket, "Content-Length: {}\r\n", end + 1).unwrap();
-					}
+				};
+				socket.set_nonblocking(false).unwrap();
+				socket
+					.set_read_timeout(Some(Duration::from_secs(5)))
+					.unwrap();
+				let mut header = Vec::new();
+				while !header.ends_with(b"\r\n\r\n") {
+					assert!(header.len() < 8192);
+					let mut byte = [0];
+					socket.read_exact(&mut byte).unwrap();
+					header.push(byte[0]);
+				}
+				let header = String::from_utf8(header).unwrap().to_ascii_lowercase();
+				assert!(header.starts_with("get /offload/synthetic/1?sig=synthetic "));
+				assert!(!header.contains("authorization:") && !header.contains("cookie:"));
+				let end = movie.len() - 1;
+				if ranges {
+					assert!(header.contains(&format!("range: bytes=0-{}\r\n", CHUNK - 1)));
 					write!(
 						socket,
-						"Content-Type: video/mp4\r\nConnection: close\r\n\r\n"
+						"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{end}/{}\r\n",
+						movie.len()
 					)
 					.unwrap();
-					socket.write_all(&movie[..=end]).unwrap();
+				} else {
+					if known {
+						assert!(header.contains(&format!(
+							"range: bytes={}-{}\r\n",
+							size - CHUNK,
+							size - 1
+						)));
+					} else {
+						assert!(header.contains(&format!("range: bytes=0-{}\r\n", CHUNK - 1)));
+					}
+					write!(socket, "HTTP/1.1 200 OK\r\n").unwrap();
 				}
+				if length_header {
+					write!(socket, "Content-Length: {}\r\n", end + 1).unwrap();
+				}
+				write!(
+					socket,
+					"Content-Type: video/mp4\r\nConnection: close\r\n\r\n"
+				)
+				.unwrap();
+				socket.write_all(&movie[..=end]).unwrap();
 			});
 			let mut input = source_until(
 				Some(url),
@@ -946,13 +1117,228 @@ mod tests {
 	}
 
 	#[test]
+	fn non_range_video_larger_than_memory_cache_spools_anonymously_and_decodes() {
+		let runtime = tokio::runtime::Builder::new_multi_thread()
+			.worker_threads(1)
+			.enable_all()
+			.build()
+			.unwrap();
+		// Pad synthetic video.mov past WHOLE_MEMORY_LIMIT (2 MiB) into the anonymous spool path.
+		let mut movie = include_bytes!("../../tests/fixtures/video.mov").to_vec();
+		let padded = WHOLE_MEMORY_LIMIT + CHUNK;
+		let free = u32::try_from(padded - movie.len()).unwrap();
+		movie.extend_from_slice(&free.to_be_bytes());
+		movie.extend_from_slice(b"free");
+		movie.resize(padded, 0);
+		for length_header in [true, false] {
+			let body = movie.clone();
+			let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+			let url = url::Url::parse(&format!(
+				"http://{}/spool-clip.mp4",
+				listener.local_addr().unwrap()
+			))
+			.unwrap();
+			let server = std::thread::spawn(move || {
+				let (mut socket, _) = listener.accept().unwrap();
+				socket
+					.set_read_timeout(Some(Duration::from_secs(5)))
+					.unwrap();
+				let mut header = Vec::new();
+				while !header.ends_with(b"\r\n\r\n") {
+					assert!(header.len() < 8192);
+					let mut byte = [0];
+					socket.read_exact(&mut byte).unwrap();
+					header.push(byte[0]);
+				}
+				write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\n").unwrap();
+				if length_header {
+					write!(socket, "Content-Length: {}\r\n", body.len()).unwrap();
+				}
+				write!(socket, "Connection: close\r\n\r\n").unwrap();
+				socket.write_all(&body).unwrap();
+			});
+			let mut input = source_until(
+				Some(url),
+				0,
+				Arc::new(AtomicBool::new(false)),
+				runtime.handle().clone(),
+				Some(Startup::new(
+					std::time::Instant::now() + Duration::from_secs(15),
+				)),
+			)
+			.unwrap();
+			assert_eq!(input.seek(SeekFrom::End(0)).unwrap(), padded as u64);
+			input.seek(SeekFrom::End(-1)).unwrap();
+			let mut tail = [1];
+			input.read_exact(&mut tail).unwrap();
+			assert_eq!(tail, [0]);
+			input.seek(SeekFrom::Start(0)).unwrap();
+			let mut decoder =
+				platform::video::ffmpeg::AttachmentDecoder::open(input, None).unwrap();
+			let deadline = std::time::Instant::now() + Duration::from_secs(10);
+			loop {
+				if matches!(
+					decoder.poll_video().unwrap(),
+					std::task::Poll::Ready(Some(_))
+				) {
+					break;
+				}
+				let _ = decoder.poll_audio().unwrap();
+				assert!(std::time::Instant::now() < deadline, "no decoded picture");
+				std::thread::sleep(Duration::from_millis(2));
+			}
+			server.join().unwrap();
+		}
+	}
+
+	#[test]
+	fn short_partial_ranges_advance_without_livelock_and_416_probe_falls_back_to_200() {
+		let runtime = tokio::runtime::Builder::new_multi_thread()
+			.worker_threads(1)
+			.enable_all()
+			.build()
+			.unwrap();
+		// Part 1: Server caps 206 partial chunks at 64 KiB (shorter than CHUNK = 256 KiB).
+		let total = 320 * 1024;
+		let step = 64 * 1024;
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let url = url::Url::parse(&format!(
+			"http://{}/short-ranges.mp4",
+			listener.local_addr().unwrap()
+		))
+		.unwrap();
+		let requests = Arc::new(AtomicUsize::new(0));
+		let observed = requests.clone();
+		let server = std::thread::spawn(move || {
+			for _ in 0..5 {
+				let (mut socket, _) = listener.accept().unwrap();
+				socket
+					.set_read_timeout(Some(Duration::from_secs(5)))
+					.unwrap();
+				let mut header = Vec::new();
+				while !header.ends_with(b"\r\n\r\n") {
+					assert!(header.len() < 8192);
+					let mut byte = [0];
+					socket.read_exact(&mut byte).unwrap();
+					header.push(byte[0]);
+				}
+				let header = String::from_utf8(header).unwrap().to_ascii_lowercase();
+				let range = header
+					.lines()
+					.find_map(|line| line.strip_prefix("range: bytes="))
+					.unwrap();
+				let (start, _) = range.split_once('-').unwrap();
+				let start = start.parse::<usize>().unwrap();
+				let count = step.min(total - start);
+				let end = start + count - 1;
+				observed.fetch_add(1, Ordering::Release);
+				write!(
+					socket,
+					"HTTP/1.1 206 Partial Content\r\nContent-Range: BYTES {start}-{end}/{total}\r\nContent-Length: {count}\r\nConnection: close\r\n\r\n"
+				)
+				.unwrap();
+				socket
+					.write_all(&vec![(start / step) as u8; count])
+					.unwrap();
+			}
+		});
+		let mut input = source_until(
+			Some(url),
+			0,
+			Arc::new(AtomicBool::new(false)),
+			runtime.handle().clone(),
+			Some(Startup::new(
+				std::time::Instant::now() + Duration::from_secs(15),
+			)),
+		)
+		.unwrap();
+		let mut all = Vec::new();
+		input.read_to_end(&mut all).unwrap();
+		assert_eq!(all.len(), total);
+		for block in 0..5 {
+			assert!(
+				all[block * step..(block + 1) * step]
+					.iter()
+					.all(|byte| *byte == block as u8)
+			);
+		}
+		assert_eq!(requests.load(Ordering::Acquire), 5);
+		server.join().unwrap();
+
+		// Part 2: Server rejects Range probe with 416 and serves 200 OK on un-ranged retry.
+		let movie = include_bytes!("../../tests/fixtures/video.mov").to_vec();
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let url = url::Url::parse(&format!(
+			"http://{}/range-416.mov",
+			listener.local_addr().unwrap()
+		))
+		.unwrap();
+		let server = std::thread::spawn(move || {
+			for attempt in 0..2 {
+				let (mut socket, _) = listener.accept().unwrap();
+				socket
+					.set_read_timeout(Some(Duration::from_secs(5)))
+					.unwrap();
+				let mut header = Vec::new();
+				while !header.ends_with(b"\r\n\r\n") {
+					assert!(header.len() < 8192);
+					let mut byte = [0];
+					socket.read_exact(&mut byte).unwrap();
+					header.push(byte[0]);
+				}
+				let header = String::from_utf8(header).unwrap().to_ascii_lowercase();
+				if attempt == 0 {
+					assert!(header.contains("range: bytes=0-"));
+					write!(
+						socket,
+						"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+					)
+					.unwrap();
+				} else {
+					assert!(!header.contains("range:"));
+					write!(
+						socket,
+						"HTTP/1.1 200 OK\r\nContent-Type: video/quicktime\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+						movie.len()
+					)
+					.unwrap();
+					socket.write_all(&movie).unwrap();
+				}
+			}
+		});
+		let input = source_until(
+			Some(url),
+			0,
+			Arc::new(AtomicBool::new(false)),
+			runtime.handle().clone(),
+			Some(Startup::new(
+				std::time::Instant::now() + Duration::from_secs(15),
+			)),
+		)
+		.unwrap();
+		let mut decoder = platform::video::ffmpeg::AttachmentDecoder::open(input, None).unwrap();
+		let deadline = std::time::Instant::now() + Duration::from_secs(10);
+		loop {
+			if matches!(
+				decoder.poll_video().unwrap(),
+				std::task::Poll::Ready(Some(_))
+			) {
+				break;
+			}
+			let _ = decoder.poll_audio().unwrap();
+			assert!(std::time::Instant::now() < deadline, "no decoded picture");
+			std::thread::sleep(Duration::from_millis(2));
+		}
+		server.join().unwrap();
+	}
+
+	#[test]
 	fn whole_embed_probe_rejects_excess_bytes_and_content_encoding() {
 		let runtime = tokio::runtime::Builder::new_multi_thread()
 			.worker_threads(1)
 			.enable_all()
 			.build()
 			.unwrap();
-		let limit = CHUNK * CACHE_CHUNKS;
 		for (play, known, headers, body) in [
 			(
 				false,
@@ -963,10 +1349,9 @@ mod tests {
 			(
 				true,
 				0,
-				format!("Content-Length: {}\r\n", limit + 1),
+				format!("Content-Length: {}\r\n", MAX_WHOLE_SPOOL_BYTES + 1),
 				Vec::new(),
 			),
-			(true, 0, String::new(), vec![0; limit + 1]),
 			(true, CHUNK + 10, "Content-Length: 1\r\n".into(), vec![0]),
 			(true, CHUNK + 10, String::new(), vec![0]),
 			(
@@ -1299,12 +1684,21 @@ mod tests {
 		assert!(embed_redirect_allowed(&approved, 1));
 		assert!(embed_redirect_allowed(&approved, 3));
 		assert!(!embed_redirect_allowed(&approved, 4));
+		for ok in [
+			"https://d123.cloudfront.net/media/clip?Signature=1",
+			"https://v16-webapp-prime.tiktok.com/video/tos/123",
+			"https://pub-1.r2.dev/clip/video",
+		] {
+			assert!(embed_redirect_allowed(&url::Url::parse(ok).unwrap(), 1));
+		}
 		for raw in [
 			"https://example.org/clip.mp4",
 			"https://127.0.0.1/clip.mp4",
 			"https://video.xx.fbcdn.net.evil.test/clip.mp4",
 			"https://user@video.xx.fbcdn.net/video/clip.mp4",
 			"http://video.xx.fbcdn.net/video/clip.mp4",
+			"https://d123.cloudfront.net/index.html",
+			"https://d123.cloudfront.net/master.m3u8",
 		] {
 			assert!(!embed_redirect_allowed(&url::Url::parse(raw).unwrap(), 1));
 		}

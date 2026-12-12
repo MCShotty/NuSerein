@@ -1830,30 +1830,22 @@ impl Avatars {
 			.flatten()
 			.and_then(|video| {
 				let candidate = |this: &mut Self, url: &str| {
-					media::is_motion_video(url) && this.media.playable(url)
+					media::is_motion_video(url)
+						&& media::is_admitted_motion_video_host(url)
+						&& this.media.playable(url)
 				};
 				let url = video
-					.url
+					.proxy_url
 					.as_deref()
-					.filter(|url| {
-						(model::valid_gif_url(url)
-							|| model::valid_gif_video_source(url)
-							|| model::valid_discord_media_url(url))
-							&& candidate(self, url)
-					})
-					.or_else(|| {
-						video
-							.proxy_url
-							.as_deref()
-							.filter(|url| candidate(self, url))
-					})
+					.filter(|url| candidate(self, url))
 					.or_else(|| video.url.as_deref().filter(|url| candidate(self, url)))?;
 				Some(model::EmbedMedia {
 					url: Some(url.to_owned()),
-					proxy_url: video
-						.proxy_url
-						.clone()
-						.filter(|proxy| proxy != url && media::is_motion_video(proxy)),
+					proxy_url: video.proxy_url.clone().filter(|proxy| {
+						proxy != url
+							&& media::is_motion_video(proxy)
+							&& media::is_admitted_motion_video_host(proxy)
+					}),
 					width: if video.width > 1 || video.height > 1 {
 						video.width
 					} else {
@@ -3949,5 +3941,36 @@ mod tests {
 		avatars.accept_with_failure(&ctx, key.clone(), None, LoadFailure::Transient);
 		avatars.accept_animation(key.clone(), Vec::new());
 		assert!(!avatars.no_animations.contains(&key));
+	}
+
+	#[test]
+	fn unadmitted_gifv_video_url_falls_back_immediately_to_poster() {
+		let ctx = egui::Context::default();
+		let mut images = Avatars::default();
+		images.set_animation(true);
+		let poster = "https://images-ext-1.discordapp.net/external/abcdef0123456789/https/example.org/poster.png";
+		let embed = model::Embed {
+			kind: "gifv".into(),
+			video: Some(model::EmbedMedia {
+				url: Some("https://example.org/unadmitted.mp4".into()),
+				width: 320,
+				height: 180,
+				..Default::default()
+			}),
+			thumbnail: Some(model::EmbedMedia {
+				url: Some("https://example.org/poster.png".into()),
+				proxy_url: Some(poster.into()),
+				width: 320,
+				height: 180,
+				..Default::default()
+			}),
+			..Default::default()
+		};
+		ctx.run_ui(Default::default(), |ui| {
+			images.show_gif_embed(ui, &embed, None, egui::vec2(550.0, 350.0), false);
+		})
+		.drop_without_applying_deltas();
+		let requests = images.take_requests();
+		assert_eq!(requests, vec![format!("media:is:320x180:{poster}")]);
 	}
 }

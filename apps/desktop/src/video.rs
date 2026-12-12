@@ -313,6 +313,15 @@ impl Video {
 					return;
 				}
 			}
+		} else if request.start_requested
+			&& player.seen
+			&& request.bounds.is_none()
+			&& !overlay
+			&& self.provider.is_none()
+		{
+			// Clicking Play on a poster sets `player.provider` before the provider card has
+			// laid out its stage bounds; wake one frame so it opens without pointer motion.
+			ctx.request_repaint();
 		}
 		let Some(session) = &self.provider else {
 			return;
@@ -1011,6 +1020,7 @@ fn play_decoded_with_audio(
 		let mut frames = VecDeque::new();
 		let mut seek_preview = None;
 		let mut pending_audio: Option<(Vec<[f32; 2]>, usize)> = None;
+		let mut silence_audio = 0usize;
 		let mut queued_audio = 0u64;
 		let mut video_ended = false;
 		let mut audio_ended = output.is_none();
@@ -1058,6 +1068,7 @@ fn play_decoded_with_audio(
 			let audio_position = target
 				+ position.load(Ordering::Acquire) as f64 / f64::from(active_sample_rate.max(1));
 			let audio_drained = audio_ended
+				&& silence_audio == 0
 				&& pending_audio.is_none()
 				&& position.load(Ordering::Acquire) >= queued_audio;
 			let current = if output.is_some() && !audio_drained {
@@ -1101,11 +1112,16 @@ fn play_decoded_with_audio(
 				} else {
 					VideoState::Playing
 				};
+				let display_position = if info.duration > 0.0 {
+					current.min(info.duration)
+				} else {
+					current.max(0.0)
+				};
 				changed = update.state != state
-					|| (update.position * 10.) as u64 != (current.min(info.duration) * 10.) as u64
+					|| (update.position * 10.) as u64 != (display_position * 10.) as u64
 					|| frame.is_some();
 				update.state = state;
-				update.position = current.min(info.duration);
+				update.position = display_position;
 				update.duration = info.duration;
 				update.has_audio = Some(active_sample_rate > 0);
 				if frame.is_some() {
@@ -1151,7 +1167,16 @@ fn play_decoded_with_audio(
 			{
 				return Err(source::STALL_TIMEOUT);
 			}
-			if let Some((samples, offset)) = &mut pending_audio {
+			if silence_audio > 0 {
+				let output = output.as_mut().ok_or("Unexpected video audio track")?;
+				while silence_audio > 0 && output.producer.push([0.; 2]).is_ok() {
+					silence_audio -= 1;
+					queued_audio += 1;
+				}
+			}
+			if silence_audio == 0
+				&& let Some((samples, offset)) = &mut pending_audio
+			{
 				let output = output.as_mut().ok_or("Unexpected video audio track")?;
 				while *offset < samples.len() && output.producer.push(samples[*offset]).is_ok() {
 					*offset += 1;
@@ -1163,7 +1188,7 @@ fn play_decoded_with_audio(
 			}
 			let mut decoded = false;
 			// Request each track independently so short/missing audio cannot hold video EOF hostage.
-			if !audio_ended && !paused && pending_audio.is_none() {
+			if !audio_ended && !paused && silence_audio == 0 && pending_audio.is_none() {
 				let sample = if let Some(audio) = &mut companion_audio {
 					match audio.poll_audio() {
 						Ok(sample) => sample,
@@ -1184,7 +1209,7 @@ fn play_decoded_with_audio(
 						let packet_start =
 							((pts - target) * f64::from(active_sample_rate)).round() as i64;
 						let skip = (queued_audio as i64 - packet_start).max(0) as usize;
-						if packet_start > queued_audio as i64 + active_sample_rate as i64 * 2 {
+						if packet_start > queued_audio as i64 + active_sample_rate as i64 * 30 {
 							if companion_audio.is_some() {
 								companion_audio = None;
 								audio_ended = true;
@@ -1195,9 +1220,11 @@ fn play_decoded_with_audio(
 						} else {
 							let gap = (packet_start - queued_audio as i64).max(0) as usize;
 							if gap > 0 {
-								let mut padded = vec![[0.; 2]; gap];
-								padded.extend_from_slice(&samples);
-								pending_audio = Some((padded, 0));
+								// Stream silence directly into the ring without allocating a gap buffer.
+								silence_audio = gap;
+								if !samples.is_empty() {
+									pending_audio = Some((samples, 0));
+								}
 							} else if skip < samples.len() {
 								pending_audio = Some((samples, skip));
 							}
@@ -1413,9 +1440,9 @@ mod tests {
 					.find_map(|l| l.strip_prefix("range: bytes="))
 					.unwrap();
 				let (start, end) = range.split_once('-').unwrap();
-				let start: usize = start.parse().unwrap();
-				let end: usize = end.parse().unwrap();
 				let movie = include_bytes!("../tests/fixtures/video.mov");
+				let start: usize = start.parse().unwrap();
+				let end: usize = end.parse::<usize>().unwrap().min(movie.len() - 1);
 				write!(socket,"HTTP/1.1 206 Partial Content\r\nContent-Type: video/quicktime\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",movie.len(),end-start+1).unwrap();
 				socket.write_all(&movie[start..=end]).unwrap();
 			}
@@ -1446,8 +1473,8 @@ mod tests {
 		stop.store(true, Ordering::Release);
 		assert_eq!(
 			server.join().unwrap(),
-			4,
-			"one failed proxy, one expired original and two final candidate ranges"
+			3,
+			"one failed proxy, one expired original and one cached probe range"
 		);
 		assert_eq!(result, Ok(()));
 		assert_eq!(session.update.lock().unwrap().state, VideoState::Ended);
