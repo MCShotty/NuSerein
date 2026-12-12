@@ -327,15 +327,16 @@ pub(super) fn run(
 				);
 				// A rate change updates only the encoder, preserving the approved
 				// source, preview and audio. Do not restart while waiting for its first IDR.
-				let reconfigure = progress.operation(NativeOperation::OpeningEncoder);
 				if !waiting_keyframe
 					&& let Some(encoder) = encoding.as_mut()
-					&& progress.result(encoder.set_bitrate(target))?
+					&& encoder.needs_bitrate_change(target)
 				{
-					waiting_keyframe = true;
-					keyframe.store(true, Ordering::Release);
+					let _reconfigure = progress.operation(NativeOperation::OpeningEncoder);
+					if progress.result(encoder.set_bitrate(target))? {
+						waiting_keyframe = true;
+						keyframe.store(true, Ordering::Release);
+					}
 				}
-				drop(reconfigure);
 				// Counted per pass: whether a picture was taken, and whether one was left
 				// in the pipeline because the transport had not drained the last.
 				let mut pulled = false;

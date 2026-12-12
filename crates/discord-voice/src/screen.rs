@@ -75,11 +75,34 @@ pub struct RawFrame {
 	pub data: Vec<u8>,
 }
 
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+pub(super) struct RecycledFrame {
+	pub(super) frame: RawFrame,
+	pub(super) source_dimensions: (u32, u32),
+	pub(super) recycler: Option<Arc<Mutex<Option<Vec<u8>>>>>,
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+impl Drop for RecycledFrame {
+	fn drop(&mut self) {
+		if let Some(recycler) = &self.recycler {
+			let mut data = std::mem::take(&mut self.frame.data);
+			if data.capacity() > 0
+				&& data.capacity() <= MAX_RAW_BYTES
+				&& let Ok(mut slot) = recycler.try_lock()
+			{
+				data.clear();
+				*slot = Some(data);
+			}
+		}
+	}
+}
+
 /// Physical capture geometry is independent of a GPU-scaled encoder picture.
 #[cfg(not(target_os = "linux"))]
 pub(super) enum CapturedFrame {
 	#[cfg(not(target_os = "windows"))]
-	Cpu(RawFrame),
+	Cpu(RecycledFrame),
 	#[cfg(target_os = "windows")]
 	Gpu(platform::video::capture::Frame),
 }
@@ -87,8 +110,16 @@ pub(super) enum CapturedFrame {
 #[cfg(not(target_os = "linux"))]
 impl CapturedFrame {
 	#[cfg(not(target_os = "windows"))]
-	fn cpu(frame: RawFrame) -> Self {
-		Self::Cpu(frame)
+	pub(super) fn cpu_scaled(
+		frame: RawFrame,
+		source_dimensions: (u32, u32),
+		recycler: Option<Arc<Mutex<Option<Vec<u8>>>>>,
+	) -> Self {
+		Self::Cpu(RecycledFrame {
+			frame,
+			source_dimensions,
+			recycler,
+		})
 	}
 	#[cfg(target_os = "windows")]
 	fn gpu(frame: platform::video::capture::Frame) -> Self {
@@ -97,7 +128,7 @@ impl CapturedFrame {
 	fn source_dimensions(&self) -> (u32, u32) {
 		match self {
 			#[cfg(not(target_os = "windows"))]
-			Self::Cpu(frame) => (frame.width, frame.height),
+			Self::Cpu(frame) => frame.source_dimensions,
 			#[cfg(target_os = "windows")]
 			Self::Gpu(frame) => frame.source_dimensions(),
 		}
@@ -109,7 +140,7 @@ impl CapturedFrame {
 		}
 		match self {
 			#[cfg(not(target_os = "windows"))]
-			Self::Cpu(frame) => validate_frame(frame).map(|_| ()),
+			Self::Cpu(frame) => validate_frame(&frame.frame).map(|_| ()),
 			#[cfg(target_os = "windows")]
 			Self::Gpu(frame) => {
 				let (width, height) = frame.dimensions();
@@ -121,12 +152,16 @@ impl CapturedFrame {
 			}
 		}
 	}
-	fn preview(&self) -> Result<Option<image::RgbaImage>, &'static str> {
+	fn preview_into(
+		&self,
+		#[cfg(target_os = "windows")] scratch: &mut Vec<u8>,
+		#[cfg(not(target_os = "windows"))] _scratch: &mut Vec<u8>,
+	) -> Result<Option<image::RgbaImage>, &'static str> {
 		match self {
 			#[cfg(not(target_os = "windows"))]
-			Self::Cpu(frame) => preview_frame(frame).map(Some),
+			Self::Cpu(frame) => preview_frame(&frame.frame).map(Some),
 			#[cfg(target_os = "windows")]
-			Self::Gpu(frame) => frame.preview(640, 360),
+			Self::Gpu(frame) => frame.preview_into(640, 360, scratch),
 		}
 	}
 	#[cfg(target_os = "windows")]
@@ -876,7 +911,6 @@ fn encode_loop(
 	let mut reset_generation = audio_epoch.load(Ordering::Acquire);
 	let (raw_send, raw) = mpsc::sync_channel(1);
 	let capture_stop = Arc::new(AtomicBool::new(false));
-	#[cfg(target_os = "windows")]
 	let raw_pending = Arc::new(AtomicBool::new(false));
 	let opening_capture = progress.operation(NativeOperation::OpeningCapture);
 	#[cfg(target_os = "windows")]
@@ -904,6 +938,7 @@ fn encode_loop(
 		audio_epoch.clone(),
 		audio_status.clone(),
 		stop.clone(),
+		raw_pending.clone(),
 		&progress,
 	)?;
 	drop(opening_capture);
@@ -913,6 +948,8 @@ fn encode_loop(
 	let mut next_frame = Instant::now();
 	let mut next_preview = Instant::now();
 	let mut preview_supported = true;
+	let mut preview_dirty = false;
+	let mut preview_scratch = Vec::new();
 	let mut was_preview_visible = true;
 	let mut latest_frame = None;
 	let mut next_epoch = 0;
@@ -949,14 +986,16 @@ fn encode_loop(
 			progress.result(_native.refresh_dimensions())?;
 		}
 		let interval = Duration::from_secs_f64(1.0 / f64::from(settings.fps));
-		let wait = if delivery.needs_picture() || keyframe.load(Ordering::Acquire) {
+		let wait = if delivery.needs_picture()
+			|| keyframe.load(Ordering::Acquire)
+			|| encoding.as_ref().is_some_and(ScreenEncoder::pending)
+		{
 			interval.min(Duration::from_millis(100))
 		} else {
 			Duration::from_millis(100)
 		};
 		let frame = match raw.recv_timeout(wait) {
 			Ok(frame) => {
-				#[cfg(target_os = "windows")]
 				raw_pending.store(false, Ordering::Release);
 				Some(frame)
 			}
@@ -990,6 +1029,7 @@ fn encode_loop(
 			}
 			progress.retire(&mut encoding);
 			latest_frame = None;
+			preview_dirty = false;
 			delivery.retire();
 			first_output_deadline = None;
 			keyframe.store(true, Ordering::Release);
@@ -1040,6 +1080,7 @@ fn encode_loop(
 				first_output_deadline = None;
 				current_output = Some(current);
 				preview_supported = true;
+				preview_dirty = true;
 				next_frame = now;
 			}
 			first_frame_deadline = None;
@@ -1049,29 +1090,37 @@ fn encode_loop(
 		if let Some(frame) = frame {
 			delivery.fresh()?;
 			latest_frame = Some(frame);
+			preview_dirty = true;
 		}
 		let visible = preview_visible.load(Ordering::Acquire);
 		if visible && !was_preview_visible {
 			preview_supported = true;
+			preview_dirty = true;
 		}
 		was_preview_visible = visible;
 		if visible && preview_supported {
-			if now >= next_preview
+			if preview_dirty
+				&& now >= next_preview
 				&& let Some(frame) = &latest_frame
 			{
-				match frame.preview() {
+				match frame.preview_into(&mut preview_scratch) {
 					Ok(Some(image)) => {
 						if let Ok(mut slot) = preview.try_lock() {
 							*slot = Some(image);
 						}
+						preview_dirty = false;
+						next_preview = now + Duration::from_millis(100);
 						wake();
 					}
-					Ok(None) => {}
+					// Async GPU preview Phase 1 submitted; retry quickly for Phase 2 readback.
+					Ok(None) => next_preview = now + Duration::from_millis(16),
 					// Optional local presentation must not end an otherwise valid
 					// outgoing stream or retry a failed processor on every frame.
-					Err(_) => preview_supported = false,
+					Err(_) => {
+						preview_supported = false;
+						preview_dirty = false;
+					}
 				}
-				next_preview = now + Duration::from_millis(100);
 			}
 		} else {
 			// Showing a static source again must not wait for new capture damage.
@@ -1133,16 +1182,20 @@ fn encode_loop(
 				stop.clone(),
 			))?);
 		}
-		let reconfigure = progress.operation(NativeOperation::OpeningEncoder);
-		if progress.result(
-			encoding
-				.as_mut()
-				.expect("secure screen encoder")
-				.set_bitrate(target),
-		)? {
-			keyframe.store(true, Ordering::Release);
+		if encoding
+			.as_ref()
+			.is_some_and(|encoder| encoder.needs_bitrate_change(target))
+		{
+			let _reconfigure = progress.operation(NativeOperation::OpeningEncoder);
+			if progress.result(
+				encoding
+					.as_mut()
+					.expect("secure screen encoder")
+					.set_bitrate(target),
+			)? {
+				keyframe.store(true, Ordering::Release);
+			}
 		}
-		drop(reconfigure);
 		// Retain one source snapshot for keyframe requests on an unchanged desktop.
 		let force_keyframe = keyframe.swap(false, Ordering::AcqRel);
 		if audio_epoch.load(Ordering::Acquire) != reset_generation {
@@ -1408,7 +1461,7 @@ impl ScreenEncoder {
 		let captured = frame;
 		match frame {
 			#[cfg(not(target_os = "windows"))]
-			CapturedFrame::Cpu(frame) => self.encode_at(frame, force, timestamp),
+			CapturedFrame::Cpu(frame) => self.encode_at(&frame.frame, force, timestamp),
 			#[cfg(target_os = "windows")]
 			CapturedFrame::Gpu(frame) => {
 				if self.surface_input
@@ -1460,11 +1513,12 @@ impl ScreenEncoder {
 					self.awaiting_keyframe = true;
 				}
 				if self.surface_input {
-					if force {
-						self.restart()?;
+					let request_idr = force && !self.awaiting_keyframe;
+					if request_idr {
+						self.awaiting_keyframe = true;
 					}
 					let encoder = self.encoder.as_mut().ok_or("Screen encoder stopped")?;
-					match encoder.encode_surface_at(frame, false, timestamp) {
+					match encoder.encode_surface_at(frame, request_idr, timestamp) {
 						Ok(result) => return self.finish_packet(result),
 						Err(error) if crate::video_encode::terminal_error(error) => {
 							return Err(error);
@@ -1513,6 +1567,17 @@ impl ScreenEncoder {
 		self.encoder
 			.as_ref()
 			.map_or("FFmpeg encoder stopped", |encoder| encoder.label())
+	}
+
+	pub(super) fn needs_bitrate_change(&self, bitrate: u32) -> bool {
+		let bitrate = bitrate.clamp(
+			model::voice_settings::VideoBitrate::MINIMUM,
+			self.video_settings
+				.bandwidth
+				.rates(self.settings.width, self.settings.height, self.settings.fps)
+				.maximum,
+		);
+		!self.awaiting_keyframe && software_rate_change(self.bitrate, bitrate)
 	}
 
 	pub(super) fn set_bitrate(&mut self, bitrate: u32) -> Result<bool, &'static str> {
@@ -1618,8 +1683,9 @@ impl ScreenEncoder {
 		if self.stop.load(Ordering::Acquire) {
 			return Err(crate::video_encode::ENCODE_CANCELLED);
 		}
-		if force {
-			self.restart()?;
+		let request_idr = force && !self.awaiting_keyframe;
+		if request_idr {
+			self.awaiting_keyframe = true;
 		}
 		let (width, height) = (self.settings.width as usize, self.settings.height as usize);
 		self.i420.resize(width * height * 3 / 2, 0);
@@ -1629,7 +1695,7 @@ impl ScreenEncoder {
 			.encoder
 			.as_mut()
 			.ok_or("FFmpeg screen encoder stopped")?;
-		let result = encoder.encode_at(&self.i420, false, timestamp)?;
+		let result = encoder.encode_at(&self.i420, request_idr, timestamp)?;
 		self.finish_packet(result)
 	}
 

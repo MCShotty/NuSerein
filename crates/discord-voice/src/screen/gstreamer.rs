@@ -8,7 +8,7 @@ use gstreamer_video::{self as video, VideoFrameExt};
 use model::voice_settings::VideoResolution;
 use std::sync::{
 	Arc, Mutex,
-	atomic::{AtomicBool, Ordering},
+	atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering},
 };
 
 const INVALID: &str = "Screen capture returned an unsupported frame";
@@ -23,6 +23,7 @@ pub(super) struct Capture {
 	failed: Arc<AtomicBool>,
 	changed: Arc<tokio::sync::Notify>,
 	preview_gate: gst::Element,
+	preview_visible: Arc<AtomicBool>,
 }
 impl Drop for Capture {
 	fn drop(&mut self) {
@@ -44,6 +45,9 @@ impl Capture {
 			return Err(INVALID);
 		}
 		let resolved = Arc::new(Mutex::new(None));
+		let has_capacity: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(has_capacity);
+		// preview-gate defaults to drop=false until the UI explicitly hides preview.
+		let preview_visible = Arc::new(AtomicBool::new(true));
 		// FFmpeg owns encoding after capture. Queues discard stale raw pictures, and the
 		// frame sink blocks upstream when the worker waits for transport capacity.
 		let (max_width, max_height) = (VideoResolution::MAX_WIDTH, VideoResolution::MAX_HEIGHT);
@@ -80,6 +84,8 @@ impl Capture {
 			),
 		];
 		let was_hdr = AtomicBool::new(false);
+		let input_size = Arc::new(AtomicU64::new(0));
+		let probe_size = input_size.clone();
 		bin.by_name("crop-input")
 			.and_then(|element| element.static_pad("sink"))
 			.ok_or(UNAVAILABLE)?
@@ -87,6 +93,16 @@ impl Capture {
 				if let Some(gst::PadProbeData::Event(event)) = &info.data
 					&& let gst::EventView::Caps(caps) = event.view()
 				{
+					let packed = caps
+						.caps()
+						.structure(0)
+						.and_then(|s| {
+							let w = u32::try_from(s.get::<i32>("width").ok()?).ok()?;
+							let h = u32::try_from(s.get::<i32>("height").ok()?).ok()?;
+							Some((u64::from(w) << 32) | u64::from(h))
+						})
+						.unwrap_or(0);
+					probe_size.store(packed, Ordering::Release);
 					let hdr = video::VideoInfo::from_caps(caps.caps()).is_ok_and(|info| {
 						info.format_info().depth()[0] >= 10
 							&& matches!(
@@ -141,6 +157,12 @@ impl Capture {
 			settings,
 			resolved.clone(),
 			&bin.by_name("frame-color").ok_or(UNAVAILABLE)?,
+			input_size,
+			stop.clone(),
+			ready.clone(),
+			keyframe.clone(),
+			preview_visible.clone(),
+			has_capacity.clone(),
 		)?;
 		bound(
 			&cropper.static_pad("sink").ok_or(UNAVAILABLE)?,
@@ -197,6 +219,7 @@ impl Capture {
 			failed,
 			changed,
 			preview_gate,
+			preview_visible,
 		};
 		capture
 			.pipeline
@@ -205,6 +228,7 @@ impl Capture {
 		Ok(capture)
 	}
 	pub(super) fn set_preview_visible(&self, visible: bool) {
+		self.preview_visible.store(visible, Ordering::Release);
 		self.preview_gate.set_property("drop", !visible);
 	}
 	pub(super) fn request_frame(&self) -> Result<(), &'static str> {
@@ -236,6 +260,7 @@ fn sink(bin: &gst::Bin, name: &str) -> Result<app::AppSink, &'static str> {
 /// Portal windows can arrive as a larger stream with a crop rectangle. Apply it before
 /// scaling on every supported GStreamer version, rather than exposing pixels outside the
 /// selected window when an older CPU scaler ignores VideoCropMeta.
+#[allow(clippy::too_many_arguments)]
 fn apply_crop(
 	input: &gst::Element,
 	cropper: &gst::Element,
@@ -243,23 +268,40 @@ fn apply_crop(
 	settings: RequestSettings,
 	resolved: Arc<Mutex<Option<Output>>>,
 	output_filter: &gst::Element,
+	input_size: Arc<AtomicU64>,
+	stop: Arc<AtomicBool>,
+	ready: Arc<AtomicBool>,
+	keyframe: Arc<AtomicBool>,
+	preview_visible: Arc<AtomicBool>,
+	has_capacity: Arc<dyn Fn() -> bool + Send + Sync>,
 ) -> Result<(), &'static str> {
 	let weak = cropper.downgrade();
 	let output_filter = output_filter.downgrade();
+	let last_crop = [
+		AtomicI32::new(0),
+		AtomicI32::new(0),
+		AtomicI32::new(0),
+		AtomicI32::new(0),
+	];
 	// Strip crop metadata before conversion too: newer converters may consume it,
 	// while older ones retain it. Both must reach the same explicit pixel crop.
 	input.static_pad("sink").ok_or(UNAVAILABLE)?.add_probe(
 		gst::PadProbeType::BUFFER,
 		move |pad, info| {
 			let result = (|| {
-				let caps = pad.current_caps().ok_or(INVALID)?;
-				let structure = caps.structure(0).ok_or(INVALID)?;
-				let size = (
-					u32::try_from(structure.get::<i32>("width").map_err(|_| INVALID)?)
-						.map_err(|_| INVALID)?,
-					u32::try_from(structure.get::<i32>("height").map_err(|_| INVALID)?)
-						.map_err(|_| INVALID)?,
-				);
+				let packed = input_size.load(Ordering::Acquire);
+				let size = if packed != 0 {
+					((packed >> 32) as u32, packed as u32)
+				} else {
+					let caps = pad.current_caps().ok_or(INVALID)?;
+					let structure = caps.structure(0).ok_or(INVALID)?;
+					(
+						u32::try_from(structure.get::<i32>("width").map_err(|_| INVALID)?)
+							.map_err(|_| INVALID)?,
+						u32::try_from(structure.get::<i32>("height").map_err(|_| INVALID)?)
+							.map_err(|_| INVALID)?,
+					)
+				};
 				let Some(gst::PadProbeData::Buffer(buffer)) = &mut info.data else {
 					return Err(INVALID);
 				};
@@ -283,7 +325,8 @@ fn apply_crop(
 					generation: 0,
 				};
 				let mut current = resolved.lock().map_err(|_| UNAVAILABLE)?;
-				if *current != Some(output) {
+				let already_resolved = *current == Some(output);
+				if !already_resolved {
 					let filter = output_filter.upgrade().ok_or(UNAVAILABLE)?;
 					let mut caps = filter.property::<gst::Caps>("caps");
 					let caps_mut = caps.make_mut();
@@ -292,6 +335,19 @@ fn apply_crop(
 					structure.set("height", output.settings.height as i32);
 					filter.set_property("caps", caps);
 					*current = Some(output);
+				}
+				drop(current);
+				// Drop frames before CPU videoconvert/crop/scale when geometry is already
+				// resolved, local preview is hidden, and either sending is paused or the
+				// transport queue is full.
+				if already_resolved && !preview_visible.load(Ordering::Acquire) {
+					if stop.load(Ordering::Acquire) || !ready.load(Ordering::Acquire) {
+						keyframe.store(true, Ordering::Release);
+						return Ok(false);
+					}
+					if !has_capacity() {
+						return Ok(false);
+					}
 				}
 				if rect.is_some() {
 					buffer
@@ -303,24 +359,30 @@ fn apply_crop(
 				}
 				let cropper = weak.upgrade().ok_or(UNAVAILABLE)?;
 				// Conversion and cropping share this stream thread. Update only on geometry
-				// changes so unchanged rectangles do not trigger caps renegotiation per frame.
-				for (name, value) in [
+				// changes so unchanged rectangles do not trigger caps renegotiation or
+				// GObject reflection lookups per frame.
+				for (index, (name, value)) in [
 					("left", left),
 					("right", right),
 					("top", top),
 					("bottom", bottom),
-				] {
-					if cropper.property::<i32>(name) != value {
+				]
+				.into_iter()
+				.enumerate()
+				{
+					if last_crop[index].swap(value, Ordering::AcqRel) != value {
 						cropper.set_property(name, value);
 					}
 				}
-				Ok(())
+				Ok(true)
 			})();
-			if result.is_err() {
-				failed.store(true, Ordering::Release);
-				gst::PadProbeReturn::Drop
-			} else {
-				gst::PadProbeReturn::Ok
+			match result {
+				Ok(true) => gst::PadProbeReturn::Ok,
+				Ok(false) => gst::PadProbeReturn::Drop,
+				Err(_) => {
+					failed.store(true, Ordering::Release);
+					gst::PadProbeReturn::Drop
+				}
 			}
 		},
 	);
@@ -401,8 +463,12 @@ pub(super) fn raw(sample: &gst::Sample) -> Result<RawFrame, &'static str> {
 			if stride < row || bytes.len() < stride * (height - 1) + row {
 				return Err(INVALID);
 			}
-			for line in bytes.chunks(stride).take(height) {
-				data.extend_from_slice(&line[..row]);
+			if stride == row {
+				data.extend_from_slice(&bytes[..row * height]);
+			} else {
+				for line in bytes.chunks(stride).take(height) {
+					data.extend_from_slice(&line[..row]);
+				}
 			}
 		}
 		return Ok(RawFrame {
@@ -433,10 +499,15 @@ pub(super) fn raw(sample: &gst::Sample) -> Result<RawFrame, &'static str> {
 	if required > MAX_RAW_BYTES || bytes > MAX_RAW_BYTES {
 		return Err(INVALID);
 	}
-	let mut pixels = vec![0; bytes];
-	for (source, target) in data.chunks(stride).zip(pixels.chunks_exact_mut(row)) {
-		target.copy_from_slice(&source[..row]);
-	}
+	let pixels = if stride == row {
+		data[..bytes].to_vec()
+	} else {
+		let mut pixels = Vec::with_capacity(bytes);
+		for source in data.chunks(stride).take(info.height() as usize) {
+			pixels.extend_from_slice(&source[..row]);
+		}
+		pixels
+	};
 	Ok(RawFrame {
 		format: crate::screen::RawFormat::Bgra8,
 		width: info.width(),

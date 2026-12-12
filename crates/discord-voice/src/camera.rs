@@ -529,14 +529,16 @@ impl CameraEncoder {
 			}
 		}
 		if let Some(encoding) = &mut self.encoding {
-			// Coalesce feedback while lookahead is still producing the first IDR.
-			if self.keyframe_request.swap(false, Ordering::AcqRel) && !self.awaiting_keyframe {
-				encoding.encoder.restart()?;
+			// Coalesce feedback while waiting for the first IDR; prefer in-place
+			// forced IDR over tearing down and reopening the encoder.
+			let force_idr =
+				self.keyframe_request.swap(false, Ordering::AcqRel) && !self.awaiting_keyframe;
+			if force_idr {
 				self.awaiting_keyframe = true;
 			}
 			let packet = encoding
 				.encoder
-				.encode_at(&self.i420, false, timestamp as u32)?;
+				.encode_at(&self.i420, force_idr, timestamp as u32)?;
 			encoding.diagnostics.set(Some((
 				encoding.encoder.hardware(),
 				encoding.encoder.amf_split(),

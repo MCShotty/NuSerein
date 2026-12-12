@@ -1909,6 +1909,7 @@ struct MediaGpu {
 	pipeline: eframe::wgpu::RenderPipeline,
 	group: eframe::wgpu::BindGroup,
 	uniform: eframe::wgpu::Buffer,
+	last_color: Option<[u32; 12]>,
 	luma: eframe::wgpu::Texture,
 	chroma: eframe::wgpu::Texture,
 	uploaded: std::sync::Weak<platform::video::ffmpeg::Frame>,
@@ -2135,6 +2136,7 @@ impl MediaGpu {
 			pipeline,
 			group,
 			uniform,
+			last_color: None,
 			luma,
 			chroma,
 			shape: (p.width, p.height, p.format),
@@ -2143,7 +2145,7 @@ impl MediaGpu {
 		})
 	}
 	fn color(
-		&self,
+		&mut self,
 		queue: &eframe::wgpu::Queue,
 		p: platform::video::ffmpeg::Picture,
 		output: eframe::egui_wgpu::MediaOutput,
@@ -2173,8 +2175,15 @@ impl MediaGpu {
 			p.rotation,
 			p.format,
 		];
-		let bytes: Vec<u8> = words.iter().flat_map(|value| value.to_le_bytes()).collect();
+		if self.last_color == Some(words) {
+			return;
+		}
+		let mut bytes = [0u8; 48];
+		for (slot, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+			*slot = word.to_le_bytes();
+		}
 		queue.write_buffer(&self.uniform, 0, &bytes);
+		self.last_color = Some(words);
 	}
 	fn upload(&mut self, queue: &eframe::wgpu::Queue, frame: &Arc<platform::video::ffmpeg::Frame>) {
 		if std::sync::Weak::ptr_eq(&self.uploaded, &Arc::downgrade(frame)) {

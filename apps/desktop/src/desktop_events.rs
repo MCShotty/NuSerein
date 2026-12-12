@@ -168,8 +168,11 @@ impl Desktop {
 		);
 	}
 	pub(super) fn poll_voice(&mut self, ctx: &egui::Context) {
-		self.messaging.screen.preview_window_visible =
-			!self.tray_window.hidden && self.window.is_visible() != Some(false);
+		let visible = !self.tray_window.hidden
+			&& self.window.is_visible() != Some(false)
+			&& ctx.input(|input| input.viewport().minimized != Some(true));
+		self.messaging.screen.preview_window_visible = visible;
+		self.voice.set_window_visible(visible);
 		if let Some(command) =
 			self.voice
 				.poll(&self.runtime, &mut self.state, &mut self.messaging, ctx)

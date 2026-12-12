@@ -31,6 +31,7 @@ typedef struct SereinAvc {
     AVCodecContext *codec;
     AVFrame *frame;
     AVPacket *packet;
+    AVBufferRef *source_frames_ctx;
     size_t input_bytes;
     size_t max_bytes;
     int64_t next_pts;
@@ -125,6 +126,7 @@ static int configure_backend(SereinAvc *encoder, int backend)
     const char *preset = serein_video_preset_name(backend, encoder->preset);
     const int h264 = encoder->kind == 0;
     const int av1 = encoder->kind == 2;
+    const int low_latency = !(encoder->features & 2);
     /* A one-picture DPB cannot retain both references for reordered output.
      * Let the selected preset/driver choose its reference structure when B
      * frames are requested; keep the existing single-reference non-B modes. */
@@ -136,20 +138,24 @@ static int configure_backend(SereinAvc *encoder, int backend)
                set_option(codec, "rc_mode", "bitrate") && set_option(codec, "allow_skip_frames", "0");
     }
     if (backend == 1) {
-        /* AV1 NVENC has no private profile option; the context requests Main. */
+        /* Low-latency mode keeps NVENC on dedicated video silicon without
+         * CUDA/3D lookahead shaders competing against active 3D games. */
         return (av1 || set_option(codec, "profile", h264 && encoder->baseline ? "baseline" : (!h264 && !av1 && (encoder->features & 12)) ? "main10" : "main")) &&
                (h264 || set_option(codec, "split_encode_mode", encoder->split_requested ? "2" : "disabled")) &&
-               set_option(codec, "preset", preset ? preset : "p5") && set_option(codec, "tune", "hq") &&
+               set_option(codec, "preset", preset ? preset : (low_latency ? "p4" : "p5")) &&
+               set_option(codec, "tune", low_latency ? "ll" : "hq") &&
                set_option(codec, "rc", "vbr") &&
                set_option(codec, "rc-lookahead", encoder->features & 2 ? "16" : "0") &&
                set_option(codec, "forced-idr", "1") &&
-               set_option(codec, "surfaces", encoder->features & 2 ? "24" : encoder->features & 1 ? "12" : "4");
+               set_option(codec, "surfaces", encoder->features & 2 ? "24" : encoder->features & 1 ? "12" : "6");
     }
     if (backend == 3) {
         const int hevc = encoder->kind == 1;
+        /* Low-latency usage disables AMF PreAnalysis compute shaders that
+         * compete with 3D games for GPU compute units. */
         if (!set_option(codec, "profile", h264 && encoder->baseline ? "constrained_baseline" : (!h264 && !av1 && (encoder->features & 12)) ? "main10" : "main") ||
-            !set_option(codec, "usage", hevc ? "high_quality" : "transcoding") ||
-            !set_option(codec, "quality", preset ? preset : hevc ? "quality" : "balanced") ||
+            !set_option(codec, "usage", low_latency ? "lowlatency" : (hevc ? "high_quality" : "transcoding")) ||
+            !set_option(codec, "quality", preset ? preset : (low_latency ? "balanced" : (hevc ? "quality" : "balanced"))) ||
             !set_option(codec, "rc", "vbr_peak") ||
             !set_option(codec, "preanalysis", encoder->features & 2 ? "1" : "0") ||
             !set_option(codec, "preencode", "0") ||
@@ -174,7 +180,7 @@ static int configure_backend(SereinAvc *encoder, int backend)
     }
     if (backend == 4) {
         if (!set_option(codec, "profile", h264 && encoder->baseline ? "baseline" : (!h264 && !av1 && (encoder->features & 12)) ? "main10" : "main") ||
-            !set_option(codec, "preset", preset ? preset : "medium") ||
+            !set_option(codec, "preset", preset ? preset : (low_latency ? "fast" : "medium")) ||
             !set_option(codec, "look_ahead_depth", encoder->features & 2 ? "16" : "0") ||
             !set_option(codec, "extbrc", encoder->features & 2 ? "1" : "0") ||
             !set_option(codec, "forced_idr", "1") ||
@@ -200,7 +206,8 @@ static int configure_backend(SereinAvc *encoder, int backend)
                           set_option(codec, "cavlc", encoder->baseline ? "1" : "0"));
     }
     return !av1 && set_option(codec, "profile", h264 && encoder->baseline ? "baseline" : (!h264 && !av1 && (encoder->features & 12)) ? "main10" : "main") &&
-           set_option(codec, "realtime", "0") && set_option(codec, "constant_bit_rate", "0") && set_option(codec, "allow_sw", "0") &&
+           set_option(codec, "realtime", encoder->features & 1 ? "0" : "1") &&
+           set_option(codec, "constant_bit_rate", "0") && set_option(codec, "allow_sw", "0") &&
            set_option(codec, "max_ref_frames", encoder->features & 1 ? "0" : "1");
 }
 
@@ -249,6 +256,7 @@ void serein_avc_close(void *opaque)
      * state or retained frame storage is released. There is no flush on close:
      * stopping a share/camera must discard pending pictures. */
     avcodec_free_context(&encoder->codec);
+    av_buffer_unref(&encoder->source_frames_ctx);
     av_frame_free(&encoder->frame);
     av_packet_free(&encoder->packet);
     av_free(encoder);
@@ -293,19 +301,21 @@ void serein_avc_surface_context_free(void *opaque)
     av_buffer_unref(&context);
 }
 
-static int bind_surface(AVCodecContext *codec, AVBufferRef *context,
-                        const SereinVideoAdapter *adapter, int features)
+static int bind_surface(SereinAvc *encoder, AVCodecContext *codec, AVBufferRef *context,
+                        int backend, const SereinVideoAdapter *adapter, int features)
 {
 #if defined(_WIN32)
     static const GUID dxgi_device_iid = {0x54ec77fa, 0x1377, 0x44e6,
                                          {0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c}};
+    const uint32_t expected_vendor = backend == 1 ? 0x10de : backend == 3 ? 0x1002 : backend == 4 ? 0x8086 : 0;
     AVHWFramesContext *frames = context ? (AVHWFramesContext *)context->data : NULL;
-    if (!frames || frames->format != AV_PIX_FMT_D3D11 || frames->sw_format != AV_PIX_FMT_NV12 ||
+    if (!expected_vendor || !frames || frames->format != AV_PIX_FMT_D3D11 ||
+        frames->sw_format != AV_PIX_FMT_NV12 ||
         frames->width != codec->width || frames->height != codec->height ||
         frames->initial_pool_size < ((features & 2) ? 24 : (features & 1) ? 12 : 4) ||
         !frames->device_ctx || frames->device_ctx->type != AV_HWDEVICE_TYPE_D3D11VA ||
         !adapter || adapter->identity != SEREIN_GPU_WINDOWS_LUID ||
-        adapter->vendor_id != 0x1002 || !serein_video_adapter_valid(adapter))
+        adapter->vendor_id != expected_vendor || !serein_video_adapter_valid(adapter))
         return 0;
     AVD3D11VADeviceContext *device = frames->device_ctx->hwctx;
     IDXGIDevice *dxgi = NULL;
@@ -323,15 +333,33 @@ static int bind_surface(AVCodecContext *codec, AVBufferRef *context,
     matches = luid == adapter->value && description.VendorId == adapter->vendor_id &&
               description.DeviceId == adapter->device_id;
     if (matches) {
-        codec->hw_frames_ctx = av_buffer_ref(context);
-        matches = codec->hw_frames_ctx != NULL;
+        if (backend == 4) {
+            AVBufferRef *qsv_device = NULL, *qsv_frames = NULL;
+            matches = frames->device_ref != NULL &&
+                      av_hwdevice_ctx_create_derived(&qsv_device, AV_HWDEVICE_TYPE_QSV,
+                                                     frames->device_ref, 0) >= 0 &&
+                      av_hwframe_ctx_create_derived(&qsv_frames, AV_PIX_FMT_QSV,
+                                                    qsv_device, context, 0) >= 0;
+            av_buffer_unref(&qsv_device);
+            if (matches) {
+                codec->hw_frames_ctx = qsv_frames;
+                encoder->source_frames_ctx = av_buffer_ref(context);
+                matches = encoder->source_frames_ctx != NULL;
+            } else {
+                av_buffer_unref(&qsv_frames);
+            }
+        } else {
+            codec->hw_frames_ctx = av_buffer_ref(context);
+            encoder->source_frames_ctx = av_buffer_ref(context);
+            matches = codec->hw_frames_ctx != NULL && encoder->source_frames_ctx != NULL;
+        }
     }
  done:
     if (physical) IDXGIAdapter_Release(physical);
     if (dxgi) IDXGIDevice_Release(dxgi);
     return matches;
 #else
-    (void)codec; (void)context; (void)adapter; (void)features;
+    (void)encoder; (void)codec; (void)context; (void)backend; (void)adapter; (void)features;
     return 0;
 #endif
 }
@@ -365,7 +393,7 @@ static void *open_with_split(int width, int height, int fps, int bitrate, int mi
         max_bytes == 0 || max_bytes > SEREIN_MAX_PACKET_BYTES)
         return NULL;
 
-    if (surface && (backend != 3 || (features & 12)))
+    if (surface && ((backend != 1 && backend != 3 && backend != 4) || (features & 12)))
         return NULL;
     if (!names[kind][backend])
         return NULL;
@@ -410,7 +438,11 @@ static void *open_with_split(int width, int height, int fps, int bitrate, int mi
     codec->get_encode_buffer = bounded_encode_buffer;
     codec->width = width;
     codec->height = height;
-    codec->pix_fmt = surface ? AV_PIX_FMT_D3D11 : (features & 12) ? AV_PIX_FMT_P010LE : backend == 4 ? AV_PIX_FMT_NV12 : AV_PIX_FMT_YUV420P;
+    codec->pix_fmt = surface ? (backend == 4 ? AV_PIX_FMT_QSV : AV_PIX_FMT_D3D11)
+                             : (features & 12) ? AV_PIX_FMT_P010LE
+                             : backend == 4 ? AV_PIX_FMT_NV12 : AV_PIX_FMT_YUV420P;
+    if (surface)
+        codec->sw_pix_fmt = AV_PIX_FMT_NV12;
     /* Both RGB/BGRA converters pack limited-range BT.601 samples, including
      * at HD resolutions. Signal that matrix instead of allowing a decoder or
      * hardware encoder to infer BT.709 from picture size. Matrix conversion
@@ -446,7 +478,7 @@ static void *open_with_split(int width, int height, int fps, int bitrate, int mi
         (backend == 3 && interrupt && av_opt_set_bin(codec->priv_data, "serein_interrupt",
              (const uint8_t *)interrupt, sizeof(*interrupt), 0) < 0) ||
         interrupted(encoder) ||
-        (surface ? !bind_surface(codec, surface, adapter, features) :
+        (surface ? !bind_surface(encoder, codec, surface, backend, adapter, features) :
          adapter && backend != 0 ? !serein_video_bind_adapter(codec, backend, adapter) : !initialize_device(codec, backend)) ||
         interrupted(encoder) ||
         avcodec_open2(codec, implementation, NULL) < 0)
@@ -526,7 +558,7 @@ void *serein_avc_open_on_surface_controlled(int width, int height, int fps, int 
         (!interrupt || !interrupt->cancelled(interrupt->opaque)) && wants_split(width, height, backend, kind)) {
         encoder = open_with_split(width, height, fps, bitrate, minimum, maximum, preset, baseline, backend, kind,
                                   max_bytes, adapter, features, 0, frames_context, interrupt);
-        if (encoder) encoder->amf_split = 1;
+        if (encoder && backend == 3) encoder->amf_split = 1;
     }
     return encoder;
 }
@@ -685,9 +717,15 @@ static void copy_picture(AVFrame *frame, const uint8_t *input)
         for (int plane = 0; plane < 2; plane++) {
             const size_t row_bytes = (size_t)frame->width * 2;
             const int rows = frame->height >> (plane != 0);
-            for (int row = 0; row < rows; row++) {
-                memcpy(frame->data[plane] + (size_t)row * (size_t)frame->linesize[plane], input + offset, row_bytes);
-                offset += row_bytes;
+            if ((size_t)frame->linesize[plane] == row_bytes) {
+                const size_t bytes = row_bytes * (size_t)rows;
+                memcpy(frame->data[plane], input + offset, bytes);
+                offset += bytes;
+            } else {
+                for (int row = 0; row < rows; row++) {
+                    memcpy(frame->data[plane] + (size_t)row * (size_t)frame->linesize[plane], input + offset, row_bytes);
+                    offset += row_bytes;
+                }
             }
         }
         return;
@@ -695,23 +733,44 @@ static void copy_picture(AVFrame *frame, const uint8_t *input)
 
     size_t offset = 0;
     for (int plane = 0; plane < (frame->format == AV_PIX_FMT_NV12 ? 1 : 3); plane++) {
-        int width = frame->width >> (plane != 0);
-        int height = frame->height >> (plane != 0);
-        for (int row = 0; row < height; row++) {
-            memcpy(frame->data[plane] + (size_t)row * (size_t)frame->linesize[plane],
-                   input + offset, (size_t)width);
-            offset += (size_t)width;
+        const size_t width = (size_t)(frame->width >> (plane != 0));
+        const size_t height = (size_t)(frame->height >> (plane != 0));
+        if ((size_t)frame->linesize[plane] == width) {
+            const size_t bytes = width * height;
+            memcpy(frame->data[plane], input + offset, bytes);
+            offset += bytes;
+        } else {
+            for (size_t row = 0; row < height; row++) {
+                memcpy(frame->data[plane] + row * (size_t)frame->linesize[plane],
+                       input + offset, width);
+                offset += width;
+            }
         }
     }
     if (frame->format == AV_PIX_FMT_NV12) {
-        size_t luma = (size_t)frame->width * (size_t)frame->height;
-        size_t chroma_width = (size_t)frame->width / 2;
-        for (size_t row = 0; row < (size_t)frame->height / 2; row++) {
+        const size_t luma = (size_t)frame->width * (size_t)frame->height;
+        const size_t chroma_width = (size_t)frame->width / 2;
+        const size_t chroma_height = (size_t)frame->height / 2;
+        const uint8_t *u_plane = input + luma;
+        const uint8_t *v_plane = u_plane + luma / 4;
+        for (size_t row = 0; row < chroma_height; row++) {
             uint8_t *destination = frame->data[1] + row * (size_t)frame->linesize[1];
-            for (size_t column = 0; column < chroma_width; column++) {
-                size_t source = row * chroma_width + column;
-                destination[column * 2] = input[luma + source];
-                destination[column * 2 + 1] = input[luma + luma / 4 + source];
+            const uint8_t *u_row = u_plane + row * chroma_width;
+            const uint8_t *v_row = v_plane + row * chroma_width;
+            size_t column = 0;
+            for (; column + 4 <= chroma_width; column += 4) {
+                destination[column * 2] = u_row[column];
+                destination[column * 2 + 1] = v_row[column];
+                destination[column * 2 + 2] = u_row[column + 1];
+                destination[column * 2 + 3] = v_row[column + 1];
+                destination[column * 2 + 4] = u_row[column + 2];
+                destination[column * 2 + 5] = v_row[column + 2];
+                destination[column * 2 + 6] = u_row[column + 3];
+                destination[column * 2 + 7] = v_row[column + 3];
+            }
+            for (; column < chroma_width; column++) {
+                destination[column * 2] = u_row[column];
+                destination[column * 2 + 1] = v_row[column];
             }
         }
     }
@@ -836,10 +895,13 @@ int serein_avc_accepts_surface(void *opaque, const void *picture)
 {
     const SereinAvc *encoder = opaque;
     const AVFrame *frame = picture;
+    const AVBufferRef *expected = encoder && encoder->source_frames_ctx
+                                  ? encoder->source_frames_ctx
+                                  : (encoder && encoder->codec ? encoder->codec->hw_frames_ctx : NULL);
     return encoder && !encoder->failed && encoder->surface_mode && encoder->codec &&
            frame && frame->format == AV_PIX_FMT_D3D11 && frame->buf[0] && frame->data[0] &&
-           frame->hw_frames_ctx && encoder->codec->hw_frames_ctx &&
-           frame->hw_frames_ctx->data == encoder->codec->hw_frames_ctx->data &&
+           frame->hw_frames_ctx && expected &&
+           frame->hw_frames_ctx->data == expected->data &&
            frame->width == encoder->codec->width && frame->height == encoder->codec->height;
 }
 
@@ -859,8 +921,15 @@ int serein_avc_encode_surface_timed(void *opaque, const void *picture,
     if (encoder->in_flight >= SEREIN_MAX_IN_FLIGHT || encoder->next_pts == INT64_MAX)
         goto failed;
     av_frame_unref(encoder->frame);
-    if (av_frame_ref(encoder->frame, frame) < 0)
+    if (encoder->codec->pix_fmt == AV_PIX_FMT_QSV) {
+        encoder->frame->format = AV_PIX_FMT_QSV;
+        encoder->frame->hw_frames_ctx = av_buffer_ref(encoder->codec->hw_frames_ctx);
+        if (!encoder->frame->hw_frames_ctx ||
+            av_hwframe_map(encoder->frame, frame, AV_HWFRAME_MAP_READ) < 0)
+            goto failed;
+    } else if (av_frame_ref(encoder->frame, frame) < 0) {
         goto failed;
+    }
     /* Capture's NV12 processor uses the same matrix/range as host I420. Do
      * not let default AVFrame properties override that existing contract. */
     encoder->frame->color_range = encoder->codec->color_range;

@@ -18,9 +18,23 @@ use screencapturekit::{
 };
 use std::sync::{
 	Arc, Mutex,
-	atomic::{AtomicBool, Ordering},
+	atomic::{AtomicBool, AtomicU64, Ordering},
 	mpsc::{self, SyncSender},
 };
+
+fn pack_dimensions((width, height): (u32, u32)) -> u64 {
+	(u64::from(width) << 32) | u64::from(height)
+}
+
+fn unpack_dimensions(packed: u64) -> (u32, u32) {
+	((packed >> 32) as u32, packed as u32)
+}
+
+fn target_dimensions(settings: RequestSettings, native: (u32, u32)) -> (u32, u32) {
+	settings
+		.resolve(native)
+		.map_or(native, |resolved| (resolved.width, resolved.height))
+}
 
 fn initialize() {
 	static ONCE: std::sync::Once = std::sync::Once::new();
@@ -43,6 +57,7 @@ pub(crate) fn sources() -> Result<Vec<Source>, &'static str> {
 		|_| "Screen sources are unavailable. Allow screen recording in System Settings, then refresh.",
 	)?;
 	let snapshot = content.snapshot().ok_or("Screen sources are unavailable")?;
+	let native_displays = content.displays();
 	let mut sources = Vec::with_capacity(MAX_SOURCES);
 
 	for display in snapshot.displays {
@@ -59,14 +74,13 @@ pub(crate) fn sources() -> Result<Vec<Source>, &'static str> {
 		sources.push(Source {
 			id: SourceId::Display(u64::from(display.display_id)),
 			name: format!("Display {}", display.display_id),
-			dimensions: content
-				.displays()
-				.into_iter()
+			dimensions: native_displays
+				.iter()
 				.find(|native| native.display_id() == display.display_id)
 				.and_then(|native| {
 					physical_dimensions(
 						&SCContentFilter::create()
-							.with_display(&native)
+							.with_display(native)
 							.with_excluding_windows(&[])
 							.build(),
 					)
@@ -194,6 +208,9 @@ struct Handler {
 	format: crate::screen::RawFormat,
 	stop: Arc<AtomicBool>,
 	cancel: Arc<AtomicBool>,
+	pending: Arc<AtomicBool>,
+	source_dimensions: Arc<AtomicU64>,
+	recycler: Arc<Mutex<Option<Vec<u8>>>>,
 }
 
 impl Handler {
@@ -271,25 +288,34 @@ impl SCStreamOutputTrait for AudioHandler {
 				let (Some(left), Some(right)) = (list.buffer(0), list.buffer(1)) else {
 					return;
 				};
-				samples(left.data())
-					.zip(samples(right.data()))
-					.take(crate::screen::MAX_AUDIO_SAMPLES / 2)
-					.flat_map(|(l, r)| [l, r])
-					.collect()
+				let frames = (left.data().len() / 4)
+					.min(right.data().len() / 4)
+					.min(crate::screen::MAX_AUDIO_SAMPLES / 2);
+				let mut out = Vec::with_capacity(frames * 2);
+				for (l, r) in samples(left.data()).zip(samples(right.data())).take(frames) {
+					out.push(l);
+					out.push(r);
+				}
+				out
 			}
 			1 => {
 				let Some(buffer) = list.buffer(0) else {
 					return;
 				};
 				if buffer.number_channels() == 2 {
-					samples(buffer.data())
-						.take(crate::screen::MAX_AUDIO_SAMPLES)
-						.collect()
+					let count = (buffer.data().len() / 4).min(crate::screen::MAX_AUDIO_SAMPLES);
+					let mut out = Vec::with_capacity(count);
+					out.extend(samples(buffer.data()).take(count));
+					out
 				} else {
-					samples(buffer.data())
-						.take(crate::screen::MAX_AUDIO_SAMPLES / 2)
-						.flat_map(|s| [s, s])
-						.collect()
+					let frames =
+						(buffer.data().len() / 4).min(crate::screen::MAX_AUDIO_SAMPLES / 2);
+					let mut out = Vec::with_capacity(frames * 2);
+					for s in samples(buffer.data()).take(frames) {
+						out.push(s);
+						out.push(s);
+					}
+					out
 				}
 			}
 			_ => return,
@@ -313,11 +339,18 @@ impl SCStreamOutputTrait for Handler {
 		{
 			return;
 		}
+		// Gate before locking CVPixelBuffer or copying memory when the encoder worker
+		// still owns an unconsumed picture.
+		if self.pending.swap(true, Ordering::AcqRel) {
+			return;
+		}
 		let Some(pixel_buffer) = sample.pixel_buffer() else {
+			self.pending.store(false, Ordering::Release);
 			self.stop.store(true, Ordering::Release);
 			return;
 		};
 		let Ok(guard) = pixel_buffer.lock(CVPixelBufferLockFlags::READ_ONLY) else {
+			self.pending.store(false, Ordering::Release);
 			self.stop.store(true, Ordering::Release);
 			return;
 		};
@@ -328,6 +361,7 @@ impl SCStreamOutputTrait for Handler {
 			PixelFormat::BGRA
 		};
 		if PixelFormat::from(guard.pixel_format()) != expected {
+			self.pending.store(false, Ordering::Release);
 			self.stop.store(true, Ordering::Release);
 			return;
 		}
@@ -336,15 +370,18 @@ impl SCStreamOutputTrait for Handler {
 		let (left, top, width, height) =
 			content_pixels(sample.content_rect(), buffer_width, buffer_height);
 		let Some(row_bytes) = width.checked_mul(self.format.bytes()) else {
+			self.pending.store(false, Ordering::Release);
 			self.stop.store(true, Ordering::Release);
 			return;
 		};
 		let stride = guard.bytes_per_row();
 		let Some(source_len) = stride.checked_mul(buffer_height) else {
+			self.pending.store(false, Ordering::Release);
 			self.stop.store(true, Ordering::Release);
 			return;
 		};
 		let Some(data_len) = row_bytes.checked_mul(height) else {
+			self.pending.store(false, Ordering::Release);
 			self.stop.store(true, Ordering::Release);
 			return;
 		};
@@ -356,6 +393,7 @@ impl SCStreamOutputTrait for Handler {
 			|| source_len > MAX_RAW_BYTES
 			|| data_len > MAX_RAW_BYTES
 		{
+			self.pending.store(false, Ordering::Release);
 			self.stop.store(true, Ordering::Release);
 			return;
 		}
@@ -363,34 +401,67 @@ impl SCStreamOutputTrait for Handler {
 		// SAFETY: the read-only lock guard owns the pixel-buffer lock for this scope;
 		// the crate returns a slice spanning its declared row stride and height.
 		let Some(source) = (unsafe { guard.as_slice() }) else {
+			self.pending.store(false, Ordering::Release);
 			self.stop.store(true, Ordering::Release);
 			return;
 		};
 		if source.len() < source_len {
+			self.pending.store(false, Ordering::Release);
 			self.stop.store(true, Ordering::Release);
 			return;
 		}
-		let mut data = Vec::with_capacity(data_len);
-		for row in source[..source_len]
-			.chunks_exact(stride)
-			.skip(top)
-			.take(height)
-		{
-			data.extend_from_slice(&row[left * self.format.bytes()..][..row_bytes]);
+		let mut data = self
+			.recycler
+			.try_lock()
+			.ok()
+			.and_then(|mut slot| slot.take())
+			.unwrap_or_default();
+		data.clear();
+		data.reserve(data_len);
+		if left == 0 && top == 0 && stride == row_bytes {
+			data.extend_from_slice(&source[..data_len]);
+		} else {
+			let left_bytes = left * self.format.bytes();
+			for row in source[..source_len]
+				.chunks_exact(stride)
+				.skip(top)
+				.take(height)
+			{
+				data.extend_from_slice(&row[left_bytes..][..row_bytes]);
+			}
 		}
 		let (Ok(width), Ok(height)) = (u32::try_from(width), u32::try_from(height)) else {
+			self.pending.store(false, Ordering::Release);
 			self.stop.store(true, Ordering::Release);
 			return;
 		};
-		let _ = self
+		let source_dimensions = unpack_dimensions(self.source_dimensions.load(Ordering::Acquire));
+		let source_dimensions =
+			if crate::screen::valid_dimensions(source_dimensions.0, source_dimensions.1)
+				&& source_dimensions.0 >= width
+				&& source_dimensions.1 >= height
+			{
+				source_dimensions
+			} else {
+				(width, height)
+			};
+		if self
 			.frames
-			.try_send(super::super::CapturedFrame::cpu(RawFrame {
-				format: self.format,
-				width,
-				height,
-				stride: row_bytes,
-				data,
-			}));
+			.try_send(super::super::CapturedFrame::cpu_scaled(
+				RawFrame {
+					format: self.format,
+					width,
+					height,
+					stride: row_bytes,
+					data,
+				},
+				source_dimensions,
+				Some(self.recycler.clone()),
+			))
+			.is_err()
+		{
+			self.pending.store(false, Ordering::Release);
+		}
 	}
 }
 
@@ -533,6 +604,7 @@ fn physical_dimensions(filter: &SCContentFilter) -> Result<(u32, u32), &'static 
 
 pub(crate) struct Capture {
 	next_geometry: std::time::Instant,
+	settings: RequestSettings,
 	stream: SCStream,
 	filter: SCContentFilter,
 	config: SCStreamConfiguration,
@@ -564,9 +636,13 @@ impl Capture {
 		// sources or requiring a separate screen-recording permission grant.
 		// Selected content can be temporarily unavailable; retain the approved
 		// configuration and retry at the next interval rather than ending the share.
-		let Ok((width, height)) = physical_dimensions(&self.filter) else {
+		let Ok(native) = physical_dimensions(&self.filter) else {
 			return Ok(());
 		};
+		self.handler
+			.source_dimensions
+			.store(pack_dimensions(native), Ordering::Release);
+		let (width, height) = target_dimensions(self.settings, native);
 		if self.config.width() != width || self.config.height() != height {
 			self.config.set_width(width).set_height(height);
 			self.stream
@@ -584,6 +660,7 @@ impl Capture {
 			.stop_capture()
 			.map_err(|_| "Screen capture could not be refreshed")?;
 		while frames.try_recv().is_ok() {}
+		self.handler.pending.store(false, Ordering::Release);
 		// Recreate the stream without reopening the picker or changing its approved source.
 		self.stream = Self::start_stream(
 			&self.filter,
@@ -619,6 +696,7 @@ impl Capture {
 		audio_epoch: Arc<std::sync::atomic::AtomicU64>,
 		audio_status: Arc<Mutex<AudioStatus>>,
 		teardown: Arc<AtomicBool>,
+		pending: Arc<AtomicBool>,
 		progress: &crate::screen::Progress,
 	) -> Result<Self, &'static str> {
 		initialize();
@@ -687,7 +765,8 @@ impl Capture {
 		// Choosing is owner-paced and keeps the existing two-minute allowance.
 		// Native initialization gets a fresh deadline after permission/selection.
 		let _opening = progress.operation(crate::screen::NativeOperation::OpeningCapture);
-		let (native_width, native_height) = physical_dimensions(&filter)?;
+		let native = physical_dimensions(&filter)?;
+		let (target_width, target_height) = target_dimensions(settings, native);
 		let luminance = filter
 			.included_displays()
 			.first()
@@ -706,9 +785,11 @@ impl Capture {
 		} else {
 			SCStreamConfiguration::new()
 		};
+		// Let ScreenCaptureKit scale on the GPU to the resolved output size instead of
+		// copying full Retina 4K/5K buffers to CPU memory and software-downscaling.
 		let mut config = base
-			.with_width(native_width)
-			.with_height(native_height)
+			.with_width(target_width)
+			.with_height(target_height)
 			.with_pixel_format(if hdr {
 				PixelFormat::RGhA
 			} else {
@@ -747,6 +828,9 @@ impl Capture {
 			frames,
 			stop: stop.clone(),
 			cancel: teardown.clone(),
+			pending,
+			source_dimensions: Arc::new(AtomicU64::new(pack_dimensions(native))),
+			recycler: Arc::new(Mutex::new(None)),
 		};
 		let mut audio_handler = audio.map(|audio| AudioHandler {
 			audio,
@@ -817,6 +901,7 @@ impl Capture {
 		}
 		Ok(Self {
 			next_geometry: std::time::Instant::now(),
+			settings,
 			stream,
 			filter,
 			config,
