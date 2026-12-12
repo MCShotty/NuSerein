@@ -1596,7 +1596,7 @@ impl MessagingUi {
 						if page == Page::MessagingPermissions && self.settings.page == page {
 							ui.indent("messaging-permission-sections", |ui| {
 								for tab in crate::messaging_permissions::Tab::ALL {
-									if nav_item(
+									if sub_nav_item(
 										ui,
 										tab.label(),
 										self.settings.messaging_permissions.active == tab,
@@ -1612,7 +1612,7 @@ impl MessagingUi {
 						if page == Page::Notifications && self.settings.page == page {
 							ui.indent("notification-sections", |ui| {
 								for tab in crate::notification_settings::Tab::ALL {
-									if nav_item(
+									if sub_nav_item(
 										ui,
 										tab.label(),
 										self.settings.notifications.active == tab,
@@ -1697,30 +1697,20 @@ impl MessagingUi {
 	}
 
 	fn settings_search(&mut self, ui: &mut egui::Ui) {
-		let colors = design::palette(ui);
 		let language = self.language;
-		egui::Frame::new()
-			.fill(colors.raised)
-			.corner_radius(6)
-			.inner_margin(egui::Margin::symmetric(8, 4))
-			.show(ui, |ui| {
-				ui.horizontal(|ui| {
-					ui.spacing_mut().item_spacing.x = 6.0;
-					let response = ui.add(
-						egui::TextEdit::singleline(&mut self.settings.query)
-							.align(egui::Align2::LEFT_CENTER)
-							.hint_text(language.text("search"))
-							.char_limit(64)
-							.frame(egui::Frame::NONE)
-							.desired_width((ui.available_width() - 24.0).max(1.0)),
-					);
-					icons::inline(ui, icons::Icon::Search, 16.0, colors.muted);
-					if response.changed() {
-						self.settings.search_jump = None;
-						self.settings.messaging_permissions.jump = None;
-					}
-				});
-			});
+		let response = design::search_input(
+			ui,
+			"settings-sidebar-search",
+			&mut self.settings.query,
+			&language.text("search"),
+		);
+		if self.settings.query.chars().count() > 64 {
+			self.settings.query = self.settings.query.chars().take(64).collect();
+		}
+		if response.changed() {
+			self.settings.search_jump = None;
+			self.settings.messaging_permissions.jump = None;
+		}
 		self.settings.refresh_search(language);
 		if !self.settings.query.trim().is_empty() {
 			if !self.settings.search_results.is_empty() {
@@ -1749,34 +1739,12 @@ impl MessagingUi {
 	}
 
 	fn settings_logout(&mut self, ui: &mut egui::Ui, demo: bool) {
-		let colors = design::palette(ui);
 		let label = self
 			.language
 			.text(if demo { "exit-preview" } else { "log-out" });
-		let (rect, response) =
-			ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
-		response
-			.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &label));
-		if response.hovered() || response.has_focus() {
-			ui.painter().rect_filled(rect, 4, colors.hover);
-		}
-		ui.painter().text(
-			egui::pos2(rect.left() + 10.0, rect.center().y),
-			egui::Align2::LEFT_CENTER,
-			&label,
-			egui::FontId::new(15.0, design::medium_family(ui.ctx())),
-			colors.danger,
-		);
-		icons::paint(
-			ui.painter(),
-			icons::Icon::External,
-			egui::Rect::from_center_size(
-				egui::pos2(rect.right() - 18.0, rect.center().y),
-				egui::Vec2::splat(16.0),
-			),
-			colors.danger,
-		);
-		if response.clicked() {
+		if crate::dialog::danger_nav_item_with_icon(ui, &label, Some(icons::Icon::External))
+			.clicked()
+		{
 			self.logout_requested = true;
 			self.settings.open = false;
 		}
@@ -1796,7 +1764,7 @@ impl MessagingUi {
 		egui::Frame::new()
 			.fill(colors.raised)
 			.stroke(egui::Stroke::new(1.0, colors.border))
-			.corner_radius(8)
+			.corner_radius(design::RADIUS_CONTROL)
 			.show(ui, |ui| {
 				ui.set_width(ui.available_width());
 				ui.spacing_mut().item_spacing.y = 0.0;
@@ -1807,8 +1775,8 @@ impl MessagingUi {
 				ui.painter().rect_filled(
 					banner,
 					egui::CornerRadius {
-						nw: 8,
-						ne: 8,
+						nw: design::RADIUS_CONTROL,
+						ne: design::RADIUS_CONTROL,
 						sw: 0,
 						se: 0,
 					},
@@ -1846,7 +1814,8 @@ impl MessagingUi {
 						ui.add_space(16.0);
 						egui::Frame::new()
 							.fill(colors.chat)
-							.corner_radius(8)
+							.stroke(egui::Stroke::new(1.0, colors.border))
+							.corner_radius(design::RADIUS_CONTROL)
 							.inner_margin(egui::Margin::symmetric(16, 12))
 							.show(ui, |ui| {
 								ui.set_width(ui.available_width());
@@ -2791,16 +2760,14 @@ fn cache_size_label(mib: u32) -> String {
 fn account_row(ui: &mut egui::Ui, label: &str, value: &str) {
 	let label = crate::i18n::translate_if_key(label);
 	let colors = design::palette(ui);
-	ui.horizontal(|ui| {
-		ui.vertical(|ui| {
-			ui.set_width((ui.available_width() - 160.0).max(100.0));
-			ui.spacing_mut().item_spacing.y = 2.0;
-			ui.label(design::eyebrow(ui, label, colors.muted));
-			design::truncated_label(
-				ui,
-				RichText::new(value).size(15.0).color(colors.text_strong),
-			);
-		});
+	ui.vertical(|ui| {
+		ui.set_width(ui.available_width());
+		ui.spacing_mut().item_spacing.y = 2.0;
+		ui.label(design::eyebrow(ui, label, colors.muted));
+		design::truncated_label(
+			ui,
+			RichText::new(value).size(15.0).color(colors.text_strong),
+		);
 	});
 }
 
@@ -2842,6 +2809,71 @@ fn page_header(
 
 /// Sidebar entry in the settings modal; the selected page uses the strong surface and text.
 pub(super) fn nav_item(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
+	nav_item_in_lane(
+		ui,
+		label,
+		selected,
+		egui::Id::unique("settings-nav-selection"),
+	)
+}
+
+/// Indented sub-section entry using its own selection indicator so it never collides with
+/// the parent page's gliding selection lane.
+fn sub_nav_item(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
+	let label = crate::i18n::translate_if_key(label);
+	let colors = design::palette(ui);
+	let (rect, response) =
+		ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), egui::Sense::click());
+	response.widget_info(|| {
+		egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, &label)
+	});
+	let hot = response.hovered() || response.has_focus();
+	if selected {
+		ui.painter()
+			.rect_filled(rect, design::RADIUS_CONTROL, colors.selected);
+		let rail = egui::Rect::from_min_size(
+			egui::pos2(rect.left() + 3.0, rect.top() + 7.0),
+			egui::vec2(2.5, rect.height() - 14.0),
+		);
+		ui.painter().rect_filled(rail, 2, colors.accent);
+	} else if hot {
+		ui.painter()
+			.rect_filled(rect, design::RADIUS_CONTROL, colors.hover);
+	}
+	design::focus_outline(ui, &response, design::RADIUS_CONTROL);
+	let color = if selected {
+		colors.text_strong
+	} else if hot {
+		colors.text
+	} else {
+		colors.muted
+	};
+	let mut job = egui::text::LayoutJob::simple_singleline(
+		label.clone(),
+		egui::FontId::new(13.5, design::medium_family(ui.ctx())),
+		color,
+	);
+	job.wrap = egui::text::TextWrapping::truncate_at_width((rect.width() - 22.0).max(1.0));
+	let galley = ui.painter().layout_job(job);
+	let elided = galley.elided;
+	ui.painter().galley(
+		egui::pos2(rect.left() + 12.0, rect.center().y - galley.size().y / 2.0),
+		galley,
+		color,
+	);
+	if elided {
+		response.on_hover_text(label)
+	} else {
+		response
+	}
+}
+
+fn nav_item_in_lane(
+	ui: &mut egui::Ui,
+	label: &str,
+	selected: bool,
+	lane: egui::Id,
+) -> egui::Response {
 	let label = crate::i18n::translate_if_key(label);
 	let colors = design::palette(ui);
 	let (rect, response) =
@@ -2851,16 +2883,12 @@ pub(super) fn nav_item(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::
 	});
 	let hot = response.hovered() || response.has_focus();
 	if selected {
-		design::gliding_selection(
-			ui,
-			egui::Id::unique("settings-nav-selection"),
-			egui::Id::unique(&label),
-			rect,
-		);
+		design::gliding_selection(ui, lane, egui::Id::unique(&label), rect);
 	} else if hot {
-		ui.painter().rect_filled(rect, 8, colors.hover);
+		ui.painter()
+			.rect_filled(rect, design::RADIUS_CONTROL, colors.hover);
 	}
-	design::focus_outline(ui, &response, 8);
+	design::focus_outline(ui, &response, design::RADIUS_CONTROL);
 	let color = if selected {
 		colors.text_strong
 	} else if hot {
@@ -2874,7 +2902,7 @@ pub(super) fn nav_item(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::
 		egui::FontId::new(15.0, design::medium_family(ui.ctx())),
 		color,
 	);
-	job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width() - 24.0);
+	job.wrap = egui::text::TextWrapping::truncate_at_width((rect.width() - 24.0).max(1.0));
 	let galley = ui.painter().layout_job(job);
 	let elided = galley.elided;
 	ui.painter().galley(
@@ -2919,6 +2947,10 @@ fn close_control_mode(ui: &mut egui::Ui, compact: bool) -> egui::Response {
 		},
 		egui::Stroke::new(2.0, if hot { colors.text } else { colors.muted }),
 	);
+	if response.has_focus() {
+		ui.painter()
+			.circle_stroke(center, 20.0, egui::Stroke::new(2.0, colors.link));
+	}
 	icons::paint(
 		ui.painter(),
 		icons::Icon::Close,
@@ -2959,8 +2991,9 @@ fn preset_swatch(
 	});
 	let painter = &ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
 	if response.hovered() || response.has_focus() {
-		painter.rect_filled(rect, 6, colors.hover);
+		painter.rect_filled(rect, design::RADIUS_CONTROL, colors.hover);
 	}
+	design::focus_outline(ui, &response, design::RADIUS_CONTROL);
 	let center = egui::pos2(rect.center().x, rect.top() + 24.0);
 	let [top, bottom] = swatch.backdrop.unwrap_or_else(|| {
 		// Opaque presets run from their lightest surface to their darkest one.
@@ -3399,5 +3432,43 @@ mod keybind_tests {
 		let labels = step(&mut view, &mut state, vec![]);
 		click(&mut view, &mut state, &labels, "Clear local cache");
 		assert!(view.clear_cache_requested);
+	}
+
+	#[test]
+	fn settings_sub_nav_selection_settles_without_infinite_repaints() {
+		let ctx = egui::Context::default();
+		crate::design::apply(&ctx);
+		let mut view = MessagingUi::default();
+		view.settings.open = true;
+		view.settings.page = Page::MessagingPermissions;
+		let mut state = test_support::demo_state();
+		let mut time = 0.0_f64;
+		let mut last_delay = std::time::Duration::ZERO;
+		for _ in 0..40 {
+			time += 0.05;
+			let output = ctx.run_ui(
+				egui::RawInput {
+					time: Some(time),
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(1080.0, 800.0),
+					)),
+					focused: true,
+					..Default::default()
+				},
+				|ui| view.show_settings(ui.ctx(), &mut state, &mut Vec::new()),
+			);
+			last_delay = output
+				.viewport_output
+				.values()
+				.map(|viewport| viewport.repaint_delay)
+				.min()
+				.unwrap_or(std::time::Duration::MAX);
+			output.drop_without_applying_deltas();
+		}
+		assert!(
+			last_delay >= std::time::Duration::from_secs(1),
+			"idle sub-nav page must settle without continuous repaint requests; got {last_delay:?}"
+		);
 	}
 }

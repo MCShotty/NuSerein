@@ -592,7 +592,13 @@ fn graph(ui: &mut egui::Ui, history: &History) {
 	let colors = design::palette(ui);
 	let (rect, _) =
 		ui.allocate_exact_size(egui::vec2(ui.available_width(), 72.0), egui::Sense::hover());
-	ui.painter().rect_filled(rect, 6, colors.base);
+	ui.painter().rect(
+		rect,
+		design::RADIUS_CONTROL,
+		colors.base,
+		egui::Stroke::new(1.0, colors.border),
+		egui::StrokeKind::Inside,
+	);
 	let samples: Vec<_> = history.samples().collect();
 	if samples.is_empty() {
 		ui.painter().text(
@@ -1041,14 +1047,7 @@ impl MessagingUi {
 		response.widget_info(|| {
 			egui::WidgetInfo::labeled(egui::Role::Button, true, text("voice-connection-title"))
 		});
-		if response.has_focus() {
-			ui.painter().rect_stroke(
-				rect.expand(2.0),
-				6,
-				ui.visuals().selection.stroke,
-				egui::StrokeKind::Inside,
-			);
-		}
+		design::focus_outline(ui, &response, design::RADIUS_CONTROL);
 		let snapshot = self.voice_diagnostics.get(context, ConnectionKind::Call);
 		let now = Instant::now();
 		let response = response
@@ -1062,18 +1061,37 @@ impl MessagingUi {
 		}
 		let mut open = self.voice_connection_view.popup_open;
 		let mut debug = false;
+		let colors = design::palette(ui);
 		egui::Popup::menu(&response)
 			.open_bool(&mut open)
-			.width(320.0)
+			.width(design::clamped_popup_width(ui.ctx(), 320.0))
+			.frame(
+				egui::Frame::popup(ui.style())
+					.corner_radius(design::RADIUS_OVERLAY)
+					.inner_margin(egui::Margin::same(14))
+					.stroke(egui::Stroke::new(1.0, colors.border))
+					.shadow(ui.visuals().popup_shadow),
+			)
 			.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
 			.show(|ui| {
-				ui.label(design::semibold(ui, text("voice-connection-title"), 17.0));
+				ui.spacing_mut().item_spacing.y = 8.0;
+				ui.label(design::semibold(ui, text("voice-connection-title"), 16.0));
 				if state.demo {
-					ui.small(text("voice-connection-synthetic"));
+					ui.label(
+						egui::RichText::new(text("voice-connection-synthetic"))
+							.size(12.0)
+							.color(colors.muted),
+					);
 				}
 				overview(ui, snapshot, now);
 				graph(ui, &self.voice_connection_view.histories[0]);
-				debug = ui.button(text("voice-connection-debug")).clicked();
+				ui.add_space(2.0);
+				debug = design::compact_button(
+					ui,
+					&text("voice-connection-debug"),
+					design::ButtonKind::Outline,
+				)
+				.clicked();
 			});
 		self.voice_connection_view.popup_open = open && !debug;
 		if debug {
@@ -1146,7 +1164,7 @@ impl MessagingUi {
 						call.phase.label()
 					));
 					if let Some(error) = call.error {
-						ui.colored_label(design::palette(ui).warning, error);
+						design::notice(ui, design::Level::Warning, error);
 					}
 				}
 				ui.horizontal_wrapped(|ui| {
@@ -1222,9 +1240,10 @@ impl MessagingUi {
 						graph(ui, &self.voice_connection_view.histories[slot(kind)]);
 						ui.small(text("voice-connection-history"));
 						if snapshot.is_none_or(|s| !s.fresh(now)) {
-							ui.colored_label(
-								design::palette(ui).warning,
-								text("voice-connection-no-current-data"),
+							design::notice(
+								ui,
+								design::Level::Warning,
+								&text("voice-connection-no-current-data"),
 							);
 						}
 						if snapshot

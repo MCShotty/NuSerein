@@ -600,7 +600,7 @@ fn search_preview_cards_keep_their_surface_while_chat_cards_use_tint() {
 					assert!(
 						output.shapes.iter().any(|shape| matches!(
 							&shape.shape,
-							egui::Shape::Rect(rect) if rect.corner_radius == egui::CornerRadius::same(if embed { 5 } else { 8 })
+							egui::Shape::Rect(rect) if rect.corner_radius == egui::CornerRadius::same(design::RADIUS_CONTROL)
 								&& rect.fill == expected
 						)),
 						"missing preview card surface at transparency {transparency}"

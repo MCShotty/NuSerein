@@ -111,7 +111,7 @@ impl Toasts {
 					egui::Frame::new()
 						.fill(colors.raised.to_opaque())
 						.stroke(Stroke::new(1.0, tint.gamma_multiply(0.55)))
-						.corner_radius(10)
+						.corner_radius(design::RADIUS_OVERLAY)
 						.shadow(shadow)
 						.inner_margin(egui::Margin::symmetric(12, 8))
 						.show(ui, |ui| {

@@ -1391,12 +1391,11 @@ impl Editor {
 			self.navigation_search.clear();
 			self.navigation_cursor = 0;
 		}
-		let search = ui.add(
-			egui::TextEdit::singleline(&mut self.navigation_search)
-				.id(search_id)
-				.hint_text(crate::i18n::translate("server-settings-search"))
-				.char_limit(100)
-				.desired_width(ui.available_width()),
+		let search = design::search_input_with_id(
+			ui,
+			search_id,
+			&mut self.navigation_search,
+			"server-settings-search",
 		);
 		if search.changed() {
 			self.navigation_cursor = 0;
@@ -2572,20 +2571,25 @@ fn banner_swatch(
 		response.hovered() || response.has_focus(),
 		ui.style().animation_time,
 	);
-	gradient(ui, rect.shrink(2.0 * (1.0 - lift)), color, 8);
+	gradient(
+		ui,
+		rect.shrink(2.0 * (1.0 - lift)),
+		color,
+		design::RADIUS_CONTROL,
+	);
 	if selected || response.has_focus() {
 		ui.painter().rect_stroke(
-			rect.expand(3.0),
-			10,
+			rect.expand(1.0),
+			design::RADIUS_CONTROL + 1,
 			egui::Stroke::new(
 				2.0,
 				if selected {
 					colors.text_strong
 				} else {
-					colors.accent
+					colors.link
 				},
 			),
-			egui::StrokeKind::Outside,
+			egui::StrokeKind::Inside,
 		);
 	}
 	if selected {

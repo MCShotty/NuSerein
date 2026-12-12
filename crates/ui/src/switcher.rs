@@ -390,16 +390,9 @@ fn result_row(
 		if selected {
 			design::selection_surface(ui, rect);
 		} else if hovered {
-			painter.rect_filled(rect, 8, colors.hover);
+			painter.rect_filled(rect, design::RADIUS_CONTROL, colors.hover);
 		}
-		if response.has_focus() {
-			painter.rect_stroke(
-				rect.shrink(1.0),
-				8,
-				egui::Stroke::new(1.5, colors.accent),
-				egui::StrokeKind::Inside,
-			);
-		}
+		design::focus_outline(ui, &response, design::RADIUS_CONTROL);
 	}
 	let text = if enabled {
 		colors.text_strong
@@ -436,7 +429,7 @@ fn result_row(
 		}
 		Kind::Text | Kind::Voice | Kind::Forum => {
 			let painter = ui.painter();
-			painter.rect_filled(icon_rect, 8, colors.raised);
+			painter.rect_filled(icon_rect, design::RADIUS_CONTROL, colors.raised);
 			let icon = match choice.kind {
 				Kind::Voice => icons::Icon::Speaker,
 				Kind::Forum => icons::Icon::Forum,
@@ -460,39 +453,45 @@ fn result_row(
 			egui::pos2(right - size.x / 2.0 - 6.0, rect.center().y),
 			size + egui::vec2(12.0, 6.0),
 		);
-		painter.rect_filled(tag, 4, colors.accent);
+		painter.rect_filled(tag, design::RADIUS_MICRO, colors.accent);
 		painter.galley(tag.min + egui::vec2(6.0, 3.0), galley, colors.accent_text);
 		right = tag.left() - 8.0;
 	}
 	let text_left = icon_rect.right() + 10.0;
 	let text_width = (right - text_left).max(1.0);
-	let name = painter.layout(
+	let mut name_job = egui::text::LayoutJob::simple_singleline(
 		choice.name.clone(),
 		egui::FontId::new(15.0, design::semibold_family(ui.ctx())),
 		text,
-		f32::INFINITY,
 	);
+	name_job.wrap = egui::text::TextWrapping::truncate_at_width(text_width);
+	let name = painter.layout_job(name_job);
 	let scope_text = match choice.kind {
 		Kind::Voice => format!("{} · Voice", choice.scope),
 		_ => choice.scope.clone(),
 	};
-	let scope = painter.layout(
-		scope_text,
+	let mut scope_job = egui::text::LayoutJob::simple_singleline(
+		scope_text.clone(),
 		egui::FontId::proportional(12.0),
 		dim,
-		f32::INFINITY,
 	);
+	scope_job.wrap = egui::text::TextWrapping::truncate_at_width(text_width);
+	let scope = painter.layout_job(scope_job);
+	let elided = name.elided || scope.elided;
 	let name_height = name.size().y;
 	let total = name_height + scope.size().y + 1.0;
 	let top = rect.center().y - total / 2.0;
-	let clip = egui::Rect::from_min_size(
-		egui::pos2(text_left, rect.top()),
-		egui::vec2(text_width, height),
-	);
-	let clipped = painter.with_clip_rect(clip);
-	clipped.galley(egui::pos2(text_left, top), name, text);
-	clipped.galley(egui::pos2(text_left, top + name_height + 1.0), scope, dim);
-	response
+	painter.galley(egui::pos2(text_left, top), name, text);
+	painter.galley(egui::pos2(text_left, top + name_height + 1.0), scope, dim);
+	if elided {
+		let title = choice.name.clone();
+		response.on_hover_ui(move |ui| {
+			icons::wrapped_tooltip(ui, &title);
+			icons::wrapped_tooltip(ui, &scope_text);
+		})
+	} else {
+		response
+	}
 }
 
 impl Switcher {
@@ -589,13 +588,9 @@ impl Switcher {
 		let colors = design::palette_for(ctx);
 		let narrow = ctx.content_rect().width() < 420.0;
 		let margin: i8 = if narrow { 12 } else { 16 };
-		let modal = egui::Modal::new(egui::Id::unique("conversation-switcher")).frame(
-			egui::Frame::new()
-				.fill(colors.chat)
-				.stroke(egui::Stroke::new(1.0, colors.border))
-				.corner_radius(14)
-				.inner_margin(margin),
-		);
+		let modal = egui::Modal::new(egui::Id::unique("conversation-switcher"))
+			.backdrop_color(crate::dialog::backdrop(ctx))
+			.frame(crate::dialog::frame(ctx).inner_margin(margin));
 		let response = modal.show(ctx, |ui| {
 			ui.set_width(
 				(ctx.content_rect().width() - f32::from(margin) * 2.0 - 32.0).clamp(1.0, 560.0),
@@ -605,18 +600,31 @@ impl Switcher {
 				design::semibold(ui, crate::i18n::translate("find-conversation"), 16.0)
 					.color(colors.text_strong),
 			);
-			// Search field: raised pill with a leading glyph, like the header search box.
+			// Search field: inset pill with a leading glyph and an accent focus ring.
 			let mut changed = false;
 			egui::Frame::new()
-				.fill(colors.raised)
-				.stroke(egui::Stroke::new(1.0, colors.border))
-				.corner_radius(8)
+				.fill(colors.base)
+				.stroke(if query_focused {
+					egui::Stroke::new(2.0, colors.accent)
+				} else {
+					egui::Stroke::new(1.0, colors.border)
+				})
+				.corner_radius(design::RADIUS_CONTROL)
 				.inner_margin(egui::Margin::symmetric(10, 0))
 				.show(ui, |ui| {
 					ui.set_height(44.0);
 					ui.horizontal_centered(|ui| {
 						ui.spacing_mut().item_spacing.x = 8.0;
-						icons::inline(ui, icons::Icon::Search, 18.0, colors.muted);
+						icons::inline(
+							ui,
+							icons::Icon::Search,
+							18.0,
+							if query_focused {
+								colors.text
+							} else {
+								colors.muted
+							},
+						);
 						let input = ui.add(
 							egui::TextEdit::singleline(&mut self.query)
 								.align(egui::Align2::LEFT_CENTER)
@@ -705,31 +713,12 @@ impl Switcher {
 			));
 			ui.spacing_mut().item_spacing.y = 2.0;
 			if choices.is_empty() {
-				egui::Frame::new()
-					.inner_margin(egui::Margin::symmetric(0, 18))
-					.show(ui, |ui| {
-						ui.vertical_centered(|ui| {
-							icons::inline(ui, icons::Icon::Search, 28.0, colors.muted);
-							ui.add_space(6.0);
-							ui.label(
-								design::semibold(
-									ui,
-									crate::i18n::translate(
-										"switcher-show-no-conversations-or-friends-match",
-									),
-									14.0,
-								)
-								.color(colors.text),
-							);
-							ui.label(
-								egui::RichText::new(crate::i18n::translate(
-									"switcher-show-try-a-channel-server-or-person-name",
-								))
-								.size(12.0)
-								.color(colors.muted),
-							);
-						});
-					});
+				design::empty_state(
+					ui,
+					icons::Icon::Search,
+					"switcher-show-no-conversations-or-friends-match",
+					"switcher-show-try-a-channel-server-or-person-name",
+				);
 			}
 			egui::ScrollArea::vertical()
 				.max_height((ctx.content_rect().height() - 240.0).clamp(88.0, 400.0))

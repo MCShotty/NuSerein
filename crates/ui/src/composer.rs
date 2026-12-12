@@ -1158,7 +1158,7 @@ impl MessagingUi {
 				cancel_edit = icons::button(
 					ui,
 					icons::Icon::Close,
-					22.0,
+					26.0,
 					&crate::i18n::translate("lib-ime-updates-text-cancel-edit"),
 				)
 				.clicked();
@@ -1198,7 +1198,7 @@ impl MessagingUi {
 				if icons::button(
 					ui,
 					icons::Icon::Close,
-					22.0,
+					26.0,
 					&crate::i18n::translate("lib-ime-updates-text-cancel-reply"),
 				)
 				.clicked()
@@ -1510,12 +1510,28 @@ impl MessagingUi {
 			// The cap and the input form one block: undo the automatic vertical item gap.
 			ui.add_space(-ui.spacing().item_spacing.y);
 		}
-		design::glass_frame(ui, colors.raised, egui::Margin::symmetric(10, 6))
-            .corner_radius(if cap_top.is_some() {
-                egui::CornerRadius { nw: 0, ne: 0, sw: 8, se: 8 }
-            } else {
-                egui::CornerRadius::same(8)
-            })
+		let composer_focused = ui.memory(|m| m.has_focus(composer_id));
+		let mut composer_frame =
+			design::glass_frame(ui, colors.raised, egui::Margin::symmetric(10, 6)).corner_radius(
+				if cap_top.is_some() {
+					egui::CornerRadius {
+						nw: 0,
+						ne: 0,
+						sw: design::RADIUS_CONTROL,
+						se: design::RADIUS_CONTROL,
+					}
+				} else {
+					egui::CornerRadius::same(design::RADIUS_CONTROL)
+				},
+			);
+		if design::chat_alpha(ui) == 255 {
+			composer_frame = composer_frame.stroke(if composer_focused {
+				egui::Stroke::new(1.5, colors.accent)
+			} else {
+				egui::Stroke::new(1.0, colors.border)
+			});
+		}
+		composer_frame
             .show(ui, |ui| {
                 // Outer frame bounds for the autocomplete popout: undo the inner margin and
                 // include the reply/edit cap so the popout never covers it.
@@ -1533,7 +1549,7 @@ impl MessagingUi {
                 let column = |ui: &mut egui::Ui, add: &mut dyn FnMut(&mut egui::Ui)| {
                     if stacked {
                         ui.allocate_ui_with_layout(
-                            egui::vec2(28.0, draft_height),
+                            egui::vec2(32.0, draft_height),
                             egui::Layout::bottom_up(egui::Align::Center),
                             |ui| {
                                 ui.spacing_mut().item_spacing.y = 4.0;
@@ -1553,7 +1569,7 @@ impl MessagingUi {
                     } else {
                         Some(ui
                             .add_enabled_ui(can_attach || can_create_poll || self.voice_messages.available, |ui| {
-                                icons::button(ui, icons::Icon::Attach, 28.0, &crate::i18n::translate("lib-ime-updates-text-attach-files"))
+                                icons::button(ui, icons::Icon::Attach, 32.0, &crate::i18n::translate("lib-ime-updates-text-attach-files"))
                             })
                             .inner
                             .on_hover_text(crate::i18n::translate("lib-ime-updates-text-choose-drop-or-paste-files-ctrl-cmd-option-v-up")))
@@ -1565,26 +1581,29 @@ impl MessagingUi {
                         egui::Popup::menu(&attach)
                             .id(attach.id.with(("composer-add", state.generation, channel)))
                             .show(|ui| {
-                                ui.set_min_width(200.0);
-                                ui.spacing_mut().button_padding = egui::vec2(8.0, 6.0);
-                                // Discord-style rows: the glyph follows the row's text colour, so it dims when disabled.
-                                let item = |icon: icons::Icon, key: &str| {
+                                ui.set_min_width(208.0);
+                                ui.spacing_mut().button_padding = egui::vec2(10.0, 6.0);
+                                // Discord-style frameless rows: the glyph follows the row's text colour, so it dims when disabled.
+                                let item = |icon: icons::Icon, key: &str, width: f32| {
                                     egui::Button::new((
                                         egui::Atom::paint(egui::Vec2::splat(18.0), move |ui, args| {
                                             icons::paint(ui.painter(), icon, args.rect, args.fallback_text_color);
                                         }),
                                         crate::i18n::translate(key),
                                     ))
+                                    .frame_when_inactive(false)
+                                    .min_size(egui::vec2(width, 32.0))
                                 };
-                                if ui.add_enabled(can_attach, item(icons::Icon::File, "lib-ime-updates-text-attach-files")).clicked() {
+                                let w = ui.available_width();
+                                if ui.add_enabled(can_attach, item(icons::Icon::File, "lib-ime-updates-text-attach-files", w)).clicked() {
                                     self.attach_requested = true;
                                     ui.close();
                                 }
-                                if self.voice_messages.config.is_some() && ui.add_enabled(self.voice_messages.available && !editing_here && self.attachment.is_none() && !self.upload_busy, item(icons::Icon::Microphone, "voice-message-menu")).clicked() {
+                                if self.voice_messages.config.is_some() && ui.add_enabled(self.voice_messages.available && !editing_here && self.attachment.is_none() && !self.upload_busy, item(icons::Icon::Microphone, "voice-message-menu", w)).clicked() {
                                     self.voice_messages.open(state, channel);
                                     ui.close();
                                 }
-                                if ui.add_enabled(can_create_poll, item(icons::Icon::ChartBar, "lib-ime-updates-text-create-a-poll")).clicked() {
+                                if ui.add_enabled(can_create_poll, item(icons::Icon::ChartBar, "lib-ime-updates-text-create-a-poll", w)).clicked() {
                                     self.poll_creator.open(state, channel);
                                     ui.close();
                                 }
@@ -1595,14 +1614,60 @@ impl MessagingUi {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         let mut actions = None;
                         column(ui, &mut |ui| {
+                        let send_label = crate::i18n::translate_if_key(if editing_here {
+                            "lib-ime-updates-text-save-edit"
+                        } else if application_command {
+                            "lib-ime-updates-text-send-command"
+                        } else {
+                            "lib-ime-updates-text-send-message"
+                        });
                         let send_button = ui
                             .add_enabled_ui(can_send, |ui| {
-                                icons::composer(
-                                    ui,
-                                    icons::Icon::Send,
-                                    false,
-                                    &crate::i18n::translate_if_key(if editing_here { "lib-ime-updates-text-save-edit" } else if application_command { "lib-ime-updates-text-send-command" } else { "lib-ime-updates-text-send-message" }),
-                                )
+                                let (rect, response) = ui.allocate_exact_size(
+                                    egui::Vec2::splat(32.0),
+                                    egui::Sense::click(),
+                                );
+                                let enabled = ui.is_enabled();
+                                let hot = enabled && (response.hovered() || response.has_focus());
+                                if enabled {
+                                    let fill = if response.is_pointer_button_down_on() {
+                                        colors.accent.gamma_multiply(0.84)
+                                    } else if hot {
+                                        colors.accent.linear_multiply(1.1)
+                                    } else {
+                                        colors.accent
+                                    };
+                                    ui.painter().rect_filled(rect, design::RADIUS_CONTROL, fill);
+                                    icons::paint(
+                                        ui.painter(),
+                                        icons::Icon::Send,
+                                        rect.shrink(7.0),
+                                        colors.accent_text,
+                                    );
+                                    if response.has_focus() {
+                                        ui.painter().rect_stroke(
+                                            rect.shrink(1.0),
+                                            design::RADIUS_CONTROL.saturating_sub(1),
+                                            egui::Stroke::new(2.0, colors.accent_text),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                    }
+                                } else {
+                                    icons::paint(
+                                        ui.painter(),
+                                        icons::Icon::Send,
+                                        rect.shrink(6.0),
+                                        colors.muted.gamma_multiply(0.55),
+                                    );
+                                }
+                                response.widget_info(|| {
+                                    egui::WidgetInfo::labeled(
+                                        egui::Role::Button,
+                                        enabled,
+                                        &send_label,
+                                    )
+                                });
+                                icons::immediate_tooltip(response, &send_label)
                             })
                             .inner;
                         let send = enter || send_button.clicked();

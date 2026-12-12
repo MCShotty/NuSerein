@@ -657,15 +657,15 @@ fn composer_cap(
 		ui,
 		design::mix(colors.raised, colors.accent, 0.16),
 		egui::Margin {
-			left: 16,
-			right: 8,
+			left: 12,
+			right: 10,
 			top: 5,
 			bottom: 5,
 		},
 	)
 	.corner_radius(egui::CornerRadius {
-		nw: 8,
-		ne: 8,
+		nw: design::RADIUS_CONTROL,
+		ne: design::RADIUS_CONTROL,
 		sw: 0,
 		se: 0,
 	})
@@ -694,18 +694,23 @@ fn header_search_button(ui: &mut egui::Ui, enabled: bool, label: &str) -> egui::
 		response
 			.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
 		let hot = ui.is_enabled() && (response.hovered() || response.has_focus());
-		ui.painter()
-			.rect_filled(pill, 6, if hot { colors.hover } else { colors.raised });
-		if response.has_focus() {
-			ui.painter().rect_stroke(
-				pill,
-				6,
-				egui::Stroke::new(1.0, colors.accent),
-				egui::StrokeKind::Inside,
-			);
-		}
+		ui.painter().rect(
+			pill,
+			design::RADIUS_CONTROL,
+			if hot { colors.hover } else { colors.raised },
+			egui::Stroke::new(
+				1.0,
+				if hot {
+					colors.border
+				} else {
+					colors.border.gamma_multiply(0.75)
+				},
+			),
+			egui::StrokeKind::Inside,
+		);
+		design::focus_outline(ui, &response, design::RADIUS_CONTROL);
 		let color = if ui.is_enabled() {
-			colors.muted
+			if hot { colors.text } else { colors.muted }
 		} else {
 			colors.muted.gamma_multiply(0.5)
 		};

@@ -362,10 +362,21 @@ impl egui::Plugin for Pointer {
 		.open_memory(Some(egui::SetOpenCommand::Bool(true)))
 		.kind(egui::PopupKind::Menu)
 		.show(|ui| {
-			if ui
-				.button(crate::i18n::translate("select-on-end-pass-copy"))
-				.clicked()
-			{
+			let colors = crate::design::palette(ui);
+			let response = ui.add(
+				egui::Button::new(
+					crate::design::medium(
+						ui,
+						crate::i18n::translate("select-on-end-pass-copy"),
+						14.0,
+					)
+					.color(colors.text_strong),
+				)
+				.frame_when_inactive(false)
+				.min_size(egui::vec2(120.0, 32.0)),
+			);
+			crate::design::focus_outline(ui, &response, crate::design::RADIUS_CONTROL);
+			if response.clicked() {
 				request_copy(ui.ctx());
 				ui.close();
 			}

@@ -2492,11 +2492,11 @@ impl MessagingUi {
 			stop.left_top() - egui::vec2(8.0 + height, 0.0),
 			egui::Vec2::splat(height),
 		);
-		let colors = design::palette(ui);
+		let colors = stage_palette();
 		let response = ui.allocate_rect(audio, egui::Sense::click());
 		ui.painter().rect_filled(
 			audio,
-			8,
+			design::RADIUS_CONTROL,
 			egui::Color32::from_black_alpha(if response.hovered() { 220 } else { 170 }),
 		);
 		crate::icons::paint(
@@ -2509,6 +2509,7 @@ impl MessagingUi {
 				egui::Color32::WHITE
 			},
 		);
+		design::focus_outline(ui, &response, design::RADIUS_CONTROL);
 		response.widget_info(|| {
 			egui::WidgetInfo::labeled(
 				egui::Role::Button,
@@ -2523,7 +2524,7 @@ impl MessagingUi {
 		let response = ui.allocate_rect(stop, egui::Sense::click());
 		ui.painter().rect_filled(
 			stop,
-			8,
+			design::RADIUS_CONTROL,
 			if response.hovered() {
 				colors.danger_fill()
 			} else {
@@ -2536,7 +2537,7 @@ impl MessagingUi {
 			stop.shrink(10.0),
 			egui::Color32::WHITE,
 		);
-		design::focus_outline(ui, &response, 8);
+		design::focus_outline(ui, &response, design::RADIUS_CONTROL);
 		response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &stop_label));
 		if response.on_hover_text(stop_label).clicked() {
 			self.stop_watch_scope = watched_stream_scope(state);
@@ -2555,9 +2556,15 @@ impl MessagingUi {
 		compact: bool,
 		preview: Option<&str>,
 	) {
-		let colors = design::palette(ui);
+		let colors = stage_palette();
 		let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-		painter.rect_filled(rect, 8, TILE_FILL);
+		painter.rect(
+			rect,
+			design::RADIUS_CONTROL,
+			TILE_FILL,
+			egui::Stroke::new(1.0, egui::Color32::from_white_alpha(16)),
+			egui::StrokeKind::Inside,
+		);
 		let card = fit_rect(rect, egui::vec2(16.0, 9.0));
 		let has_preview =
 			preview.is_some_and(|url| self.avatars.paint_retained_stream_preview(ui, url, card));
@@ -2691,7 +2698,7 @@ impl MessagingUi {
 	) {
 		let size = rect.size();
 		let (user, name) = resolve_member(state, entry);
-		let colors = design::palette(ui);
+		let colors = stage_palette();
 		let own = state
 			.user
 			.as_ref()
@@ -2723,7 +2730,13 @@ impl MessagingUi {
 			.map(|(_, media)| media);
 		let has_video = video.is_some() || hdr.is_some();
 		if !frameless {
-			ui.painter().rect_filled(rect, 8, TILE_FILL);
+			ui.painter().rect(
+				rect,
+				design::RADIUS_CONTROL,
+				TILE_FILL,
+				egui::Stroke::new(1.0, egui::Color32::from_white_alpha(16)),
+				egui::StrokeKind::Inside,
+			);
 		}
 		if let Some(media) = hdr {
 			if rect.is_positive() && media.size.x > 0.0 && media.size.y > 0.0 {
@@ -3385,14 +3398,16 @@ impl MessagingUi {
 		// Guild channels keep Discord's green Join Voice button; DM headers use an icon.
 		let response = if guild {
 			let colors = design::palette(ui);
-			ui.add_enabled(
+			let resp = ui.add_enabled(
 				unavailable.is_none(),
 				egui::Button::new(design::medium(ui, &label, 15.0).color(egui::Color32::WHITE))
 					.fill(colors.positive_fill())
 					.stroke(egui::Stroke::NONE)
-					.corner_radius(8)
+					.corner_radius(design::RADIUS_CONTROL)
 					.min_size(egui::vec2(160.0, 40.0)),
-			)
+			);
+			design::focus_outline(ui, &resp, design::RADIUS_CONTROL);
+			resp
 		} else {
 			ui.add_enabled_ui(unavailable.is_none(), |ui| {
 				crate::icons::button(ui, crate::icons::Icon::Phone, 32.0, &label)
@@ -4917,7 +4932,7 @@ impl MessagingUi {
 		channel: Id,
 		commands: &mut Vec<Command>,
 	) {
-		let colors = design::palette(ui);
+		let colors = stage_palette();
 		let Some(call) = state
 			.voice
 			.active
@@ -5118,7 +5133,12 @@ impl MessagingUi {
 					.frame(
 						egui::Frame::popup(&board.ctx.style_of(board.ctx.theme()))
 							.inner_margin(16)
-							.corner_radius(12),
+							.corner_radius(design::RADIUS_OVERLAY)
+							.stroke(egui::Stroke::new(
+								1.0,
+								design::palette_for(&board.ctx).border,
+							))
+							.shadow(ui.visuals().popup_shadow),
 					)
 					.show(|ui| self.soundboard_panel(ui, state, commands));
 				show_more(ui, 48.0)
@@ -5281,7 +5301,9 @@ impl MessagingUi {
 			} else {
 				danger
 			};
-			row.painter().rect_filled(rect, 12, fill);
+			row.painter()
+				.rect_filled(rect, design::RADIUS_OVERLAY, fill);
+			design::focus_outline(&row, &response, design::RADIUS_OVERLAY);
 			crate::icons::paint(
 				row.painter(),
 				crate::icons::Icon::HangUp,
@@ -5520,7 +5542,11 @@ impl MessagingUi {
 	) -> Vec<Command> {
 		let mut commands = Vec::new();
 		if state.demo {
+			let colors = design::palette(ui);
 			egui::Frame::popup(ui.style())
+				.corner_radius(design::RADIUS_OVERLAY)
+				.stroke(egui::Stroke::new(1.0, colors.border))
+				.shadow(ui.visuals().popup_shadow)
 				.outer_margin(16)
 				.inner_margin(16)
 				.show(ui, |ui| {
@@ -5628,41 +5654,32 @@ impl MessagingUi {
 					.is_none_or(|(_, synced)| synced)
 			});
 		if !state.demo {
-			ui.horizontal_wrapped(|ui| {
-				if ui
-					.selectable_label(
-						synced,
-						crate::i18n::translate("voice-soundboard-discord-favorites"),
-					)
-					.clicked()
-				{
-					synced = true;
-				}
-				if ui
-					.selectable_label(
-						!synced,
-						crate::i18n::translate("voice-soundboard-device-favorites"),
-					)
-					.clicked()
-				{
-					synced = false;
-				}
-			});
+			if let Some(index) = design::segmented(
+				ui,
+				&[
+					"voice-soundboard-discord-favorites",
+					"voice-soundboard-device-favorites",
+				],
+				usize::from(!synced),
+			) {
+				synced = index == 0;
+			}
 			ui.ctx()
 				.data_mut(|data| data.insert_temp(mode, (state.generation, synced)));
 		}
 		let remote = settings.favorites();
 		if synced {
-			if ui
-				.add_enabled(
-					settings_ready,
-					egui::Button::new(crate::i18n::translate(if remote.is_some() {
-						"voice-soundboard-refresh-favorites"
-					} else {
-						"voice-soundboard-load-favorites"
-					})),
-				)
-				.clicked()
+			if design::compact_button_enabled(
+				ui,
+				settings_ready,
+				&crate::i18n::translate(if remote.is_some() {
+					"voice-soundboard-refresh-favorites"
+				} else {
+					"voice-soundboard-load-favorites"
+				}),
+				design::ButtonKind::Outline,
+			)
+			.clicked()
 			{
 				settings_action = Some(SettingsAction::LoadFavorites);
 			}
@@ -5727,9 +5744,9 @@ impl MessagingUi {
 					if visible_sounds.is_empty() {
 						continue;
 					}
+					ui.add_space(4.0);
 					ui.label(
-						RichText::new(crate::i18n::translate(title))
-							.size(12.0)
+						design::semibold(ui, crate::i18n::translate(title), 12.0)
 							.color(colors.muted),
 					);
 					for row_sounds in visible_sounds.chunks(cols) {
@@ -5773,9 +5790,20 @@ impl MessagingUi {
 										);
 										let button = ui.add_enabled(
 											available,
-											egui::Button::new(if starred { "★" } else { "☆" })
-												.min_size(egui::vec2(STAR_WIDTH, 36.0)),
+											egui::Button::new(
+												RichText::new(if starred { "★" } else { "☆" })
+													.color(if starred {
+														colors.warning
+													} else {
+														colors.muted
+													}),
+											)
+											.fill(colors.raised)
+											.stroke(egui::Stroke::new(1.0, colors.border))
+											.corner_radius(design::RADIUS_CONTROL)
+											.min_size(egui::vec2(STAR_WIDTH, 36.0)),
 										);
+										design::focus_outline(ui, &button, design::RADIUS_CONTROL);
 										button.widget_info(|| {
 											egui::WidgetInfo::labeled(
 												egui::Role::Button,
@@ -5894,11 +5922,7 @@ impl MessagingUi {
 			);
 		}
 		if let Some(error) = catalog_error {
-			ui.label(
-				RichText::new(crate::i18n::translate_if_key(error))
-					.size(13.0)
-					.color(colors.danger),
-			);
+			design::notice(ui, design::Level::Error, error);
 		} else if stale {
 			design::hint(
 				ui,
@@ -6275,18 +6299,11 @@ impl MessagingUi {
 									"voice-answer-call",
 								)
 							} else {
-								ui.add_enabled(
+								design::compact_button_enabled(
+									ui,
 									unavailable.is_none(),
-									egui::Button::new(
-										design::medium(
-											ui,
-											crate::i18n::translate("voice-call-bar-join-call"),
-											13.0,
-										)
-										.color(egui::Color32::WHITE),
-									)
-									.fill(colors.positive_fill())
-									.min_size(egui::vec2(84.0, 36.0)),
+									&crate::i18n::translate("voice-call-bar-join-call"),
+									design::ButtonKind::Positive,
 								)
 							}
 							.on_disabled_hover_text(
@@ -6391,14 +6408,14 @@ impl MessagingUi {
 				ui.set_width(ui.available_width());
 				ui.spacing_mut().item_spacing.y = 8.0;
 				if self.voice_microphone_unavailable {
-					ui.label(
-						RichText::new(crate::i18n::translate(
-							"voice-voice-card-section-microphone-unavailable-a-still-connected-choose-another-input-in-audio",
-						))
-						.size(12.0)
-						.color(colors.warning),
+					design::notice(
+						ui,
+						design::Level::Warning,
+						"voice-voice-card-section-microphone-unavailable-a-still-connected-choose-another-input-in-audio",
 					);
-					if self.voice_available && design::text_action(ui, "voice-popout-choose-input").clicked() {
+					if self.voice_available
+						&& design::text_action(ui, "voice-popout-choose-input").clicked()
+					{
 						self.open_voice_settings();
 					}
 				}
@@ -6408,7 +6425,13 @@ impl MessagingUi {
 					let (tile, _) =
 						ui.allocate_exact_size(egui::Vec2::splat(40.0), egui::Sense::hover());
 					connection_rect = tile;
-					ui.painter().rect_filled(tile, 8, colors.base);
+					ui.painter().rect(
+						tile,
+						design::RADIUS_CONTROL,
+						colors.base,
+						egui::Stroke::new(1.0, colors.border),
+						egui::StrokeKind::Inside,
+					);
 					crate::icons::paint(
 						ui.painter(),
 						crate::icons::Icon::InCall,
@@ -6447,10 +6470,11 @@ impl MessagingUi {
 									.selectable(false),
 								);
 								connection_rect = connection_rect.union(title_response.rect);
-								design::truncated_label(
+								let detail_response = design::truncated_label(
 									ui,
 									RichText::new(detail).size(12.0).color(colors.muted),
 								);
+								connection_rect = connection_rect.union(detail_response.rect);
 							});
 						});
 					});
@@ -6477,46 +6501,76 @@ impl MessagingUi {
 				let mut camera_clicked = false;
 				let mut share_clicked = false;
 				ui.horizontal(|ui| {
-					ui.spacing_mut().item_spacing.x = 8.0;
-					let width = ((ui.available_width() - 3.0 * 8.0 - 24.0) / 3.0).max(24.0);
-					camera_clicked = card_action(
-						ui,
-						width,
-						if camera {
-							crate::icons::Icon::Video
-						} else {
-							crate::icons::Icon::VideoSlash
-						},
-						controls && (camera || can_camera),
-						camera,
-						if camera {
-							"voice-camera-off"
-						} else {
-							"voice-camera-on"
-						},
-						if camera {
-							"voice-camera-stop-hint"
-						} else if state.demo {
-							"voice-camera-preview-hint"
-						} else if !self.voice_camera_available {
-							"voice-camera-codec-hint"
-						} else if !state.can_camera(channel_id) {
-							"voice-camera-permission-hint"
-						} else {
-							"voice-camera-share-hint"
-						},
-					)
-					.clicked();
-					let camera_settings = crate::icons::button(
-						ui,
-						crate::icons::Icon::ChevronDown,
-						24.0,
-						&crate::i18n::translate("voice-voice-card-section-camera-settings"),
-					);
+					ui.spacing_mut().item_spacing.x = 6.0;
+					let chevron_width = 22.0;
+					let slot = ((ui.available_width() - 2.0 * 6.0 - chevron_width) / 3.0).max(24.0);
+					let camera_settings = ui
+						.horizontal(|ui| {
+							ui.spacing_mut().item_spacing.x = 0.0;
+							let camera_left = card_action_shaped(
+								ui,
+								slot,
+								egui::CornerRadius {
+									nw: design::RADIUS_CONTROL,
+									sw: design::RADIUS_CONTROL,
+									ne: 0,
+									se: 0,
+								},
+								if camera {
+									crate::icons::Icon::Video
+								} else {
+									crate::icons::Icon::VideoSlash
+								},
+								controls && (camera || can_camera),
+								camera,
+								if camera {
+									"voice-camera-off"
+								} else {
+									"voice-camera-on"
+								},
+								if camera {
+									"voice-camera-stop-hint"
+								} else if state.demo {
+									"voice-camera-preview-hint"
+								} else if !self.voice_camera_available {
+									"voice-camera-codec-hint"
+								} else if !state.can_camera(channel_id) {
+									"voice-camera-permission-hint"
+								} else {
+									"voice-camera-share-hint"
+								},
+							);
+							camera_clicked = camera_left.clicked();
+							let chevron = card_action_shaped(
+								ui,
+								chevron_width,
+								egui::CornerRadius {
+									nw: 0,
+									sw: 0,
+									ne: design::RADIUS_CONTROL,
+									se: design::RADIUS_CONTROL,
+								},
+								crate::icons::Icon::ChevronDown,
+								true,
+								false,
+								"voice-voice-card-section-camera-settings",
+								"voice-voice-card-section-camera-settings",
+							);
+							ui.painter().vline(
+								chevron.rect.left(),
+								egui::Rangef::new(
+									chevron.rect.top() + 7.0,
+									chevron.rect.bottom() - 7.0,
+								),
+								egui::Stroke::new(1.0, colors.border),
+							);
+							chevron
+						})
+						.inner;
 					self.camera_settings_popup(&camera_settings, state.demo);
 					share_clicked = card_action(
 						ui,
-						width,
+						slot,
 						crate::icons::Icon::ScreenShare,
 						can_share,
 						self.screen.busy(),
@@ -6536,7 +6590,7 @@ impl MessagingUi {
 					.clicked();
 					if card_action(
 						ui,
-						width,
+						slot,
 						crate::icons::Icon::Soundboard,
 						processing,
 						self.voice_processing.effective().suppression != NoiseSuppression::Off,
@@ -6599,10 +6653,33 @@ impl MessagingUi {
 	}
 }
 
-/// Quick action in the in-call account card: filled cell, accent glyph while the feature is on.
+/// Quick action in the in-call account card: bordered raised cell, tinted accent while active.
 fn card_action(
 	ui: &mut egui::Ui,
 	width: f32,
+	icon: crate::icons::Icon,
+	enabled: bool,
+	active: bool,
+	label: &str,
+	hint: &str,
+) -> egui::Response {
+	card_action_shaped(
+		ui,
+		width,
+		egui::CornerRadius::same(design::RADIUS_CONTROL),
+		icon,
+		enabled,
+		active,
+		label,
+		hint,
+	)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn card_action_shaped(
+	ui: &mut egui::Ui,
+	width: f32,
+	radius: egui::CornerRadius,
 	icon: crate::icons::Icon,
 	enabled: bool,
 	active: bool,
@@ -6620,28 +6697,55 @@ fn card_action(
 			egui::Sense::hover()
 		},
 	);
-	let fill = if enabled && (response.hovered() || response.has_focus()) {
+	let hot = enabled && (response.hovered() || response.has_focus());
+	let fill = if active && enabled {
+		if hot {
+			design::mix(colors.hover, colors.accent, 0.24)
+		} else {
+			design::mix(colors.raised, colors.accent, 0.16)
+		}
+	} else if enabled && response.is_pointer_button_down_on() {
 		colors.selected
-	} else {
+	} else if hot {
 		colors.hover
+	} else {
+		colors.raised
 	};
-	ui.painter().rect_filled(rect, 8, fill);
+	let border = if active && enabled {
+		colors.accent.gamma_multiply(0.55)
+	} else {
+		colors.border
+	};
+	ui.painter().rect(
+		rect,
+		radius,
+		fill,
+		egui::Stroke::new(1.0, border),
+		egui::StrokeKind::Inside,
+	);
+	let icon_size = if width <= 26.0 { 14.0 } else { 20.0 };
 	let color = if !enabled {
 		colors.muted.gamma_multiply(0.5)
 	} else if active {
-		colors.accent
+		colors.link
 	} else {
 		colors.text_strong
 	};
 	crate::icons::paint(
 		ui.painter(),
 		icon,
-		egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(20.0)),
+		egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(icon_size)),
 		color,
 	);
+	design::focus_outline(ui, &response, design::RADIUS_CONTROL);
 	response
 		.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, active, &label));
 	response.on_hover_text(hint)
+}
+
+/// Dark semantic palette for elements painted onto the always-dark call stage even in Light mode.
+fn stage_palette() -> design::Palette {
+	design::control_colors(true, design::variant())
 }
 
 /// Discord's call stage is black in every appearance; pills and tiles sit on it in fixed greys.
@@ -6824,7 +6928,7 @@ fn name_badge(
 				egui::pos2(badge.right() - 14.0, badge.center().y),
 				egui::Vec2::splat(14.0),
 			),
-			design::palette(ui).danger,
+			stage_palette().danger,
 		);
 	}
 }
@@ -6885,7 +6989,7 @@ fn ringing_pulse(ui: &egui::Ui, avatar: egui::Rect) {
 }
 
 fn speaking_avatar(ui: &egui::Ui, avatar: &egui::Response, name: &str) {
-	let colors = design::palette(ui);
+	let colors = stage_palette();
 	// Inset the centered stroke so the ring stays inside the avatar.
 	ui.painter().circle_stroke(
 		avatar.rect.center(),
@@ -6959,10 +7063,11 @@ fn stage_notices(ui: &mut egui::Ui, notices: &[(String, bool)]) {
 /// tall and `width` wide so the groups and the hang-up button share one baseline.
 fn pill<R>(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
 	let (rect, _) = ui.allocate_exact_size(egui::vec2(width, CONTROL_HEIGHT), egui::Sense::hover());
-	ui.painter().rect_filled(rect, 12, PILL_FILL);
+	ui.painter()
+		.rect_filled(rect, design::RADIUS_OVERLAY, PILL_FILL);
 	ui.painter().rect_stroke(
 		rect,
-		12,
+		design::RADIUS_OVERLAY,
 		egui::Stroke::new(1.0, egui::Color32::from_white_alpha(18)),
 		egui::StrokeKind::Inside,
 	);
@@ -6993,13 +7098,26 @@ fn sound_button(
 		},
 	);
 	let fill = if sending {
-		colors.accent.gamma_multiply(0.45)
+		design::mix(colors.raised, colors.accent, 0.24)
+	} else if enabled && response.is_pointer_button_down_on() {
+		colors.selected
 	} else if enabled && (response.hovered() || response.has_focus()) {
-		colors.muted.gamma_multiply(0.4)
+		colors.hover
 	} else {
-		colors.muted.gamma_multiply(0.18)
+		colors.raised
 	};
-	ui.painter().rect_filled(rect, 8, fill);
+	let border = if sending {
+		colors.accent
+	} else {
+		colors.border
+	};
+	ui.painter().rect(
+		rect,
+		design::RADIUS_CONTROL,
+		fill,
+		egui::Stroke::new(1.0, border),
+		egui::StrokeKind::Inside,
+	);
 	let glyph = egui::Rect::from_center_size(
 		egui::pos2(rect.left() + 19.0, rect.center().y),
 		egui::Vec2::splat(18.0),
@@ -7033,7 +7151,7 @@ fn sound_button(
 		galley,
 		text,
 	);
-	design::focus_outline(ui, &response, 8);
+	design::focus_outline(ui, &response, design::RADIUS_CONTROL);
 	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, &sound.name));
 	if sound.available {
 		response.on_hover_text(&sound.name)
@@ -7067,8 +7185,11 @@ fn control(
 		},
 	);
 	if enabled && (response.hovered() || response.has_focus()) {
-		ui.painter()
-			.rect_filled(rect.shrink(4.0), 8, egui::Color32::from_white_alpha(28));
+		ui.painter().rect_filled(
+			rect.shrink(4.0),
+			design::RADIUS_CONTROL,
+			egui::Color32::from_white_alpha(28),
+		);
 	}
 	let size = if width < 40.0 { 14.0 } else { 22.0 };
 	crate::icons::paint(
@@ -7081,6 +7202,7 @@ fn control(
 			STAGE_MUTED.gamma_multiply(0.45)
 		},
 	);
+	design::focus_outline(ui, &response, design::RADIUS_CONTROL);
 	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, &label));
 	response.on_hover_text(hint)
 }
@@ -7097,8 +7219,11 @@ fn fullscreen_control(ui: &mut egui::Ui, color: egui::Color32) -> egui::Response
 	let (rect, response) =
 		ui.allocate_exact_size(egui::vec2(48.0, CONTROL_HEIGHT), egui::Sense::click());
 	if response.hovered() || response.has_focus() {
-		ui.painter()
-			.rect_filled(rect.shrink(4.0), 8, egui::Color32::from_white_alpha(28));
+		ui.painter().rect_filled(
+			rect.shrink(4.0),
+			design::RADIUS_CONTROL,
+			egui::Color32::from_white_alpha(28),
+		);
 	}
 	crate::icons::paint(
 		ui.painter(),
@@ -7106,6 +7231,7 @@ fn fullscreen_control(ui: &mut egui::Ui, color: egui::Color32) -> egui::Response
 		egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(22.0)),
 		color,
 	);
+	design::focus_outline(ui, &response, design::RADIUS_CONTROL);
 	response.widget_info(|| {
 		egui::WidgetInfo::labeled(
 			egui::Role::Button,

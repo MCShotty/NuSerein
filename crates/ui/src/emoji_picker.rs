@@ -572,26 +572,26 @@ impl Picker {
 			.show(|ui| {
 				ui.set_width(crate::design::clamped_popup_width(ui.ctx(), 280.0));
 				let colors = crate::design::palette(ui);
-				if ui
-					.add(
-						egui::TextEdit::singleline(&mut self.query)
-							.align(egui::Align2::LEFT_CENTER)
-							.hint_text(crate::i18n::translate(
-								"emoji-picker-unicode-button-with-search-emoji",
-							))
-							.char_limit(64)
-							.desired_width(f32::INFINITY),
-					)
-					.changed()
+				if crate::design::search_input(
+					ui,
+					"unicode-emoji-search",
+					&mut self.query,
+					"emoji-picker-unicode-button-with-search-emoji",
+				)
+				.changed()
 				{
+					if self.query.chars().count() > 64 {
+						self.query = self.query.chars().take(64).collect();
+					}
 					self.filter();
 				}
 				if removable
-					&& ui
-						.button(crate::i18n::translate(
-							"emoji-picker-unicode-button-with-remove-emoji",
-						))
-						.clicked()
+					&& crate::design::compact_button(
+						ui,
+						&crate::i18n::translate("emoji-picker-unicode-button-with-remove-emoji"),
+						crate::design::ButtonKind::Outline,
+					)
+					.clicked()
 				{
 					*selected = None;
 					ui.close();
@@ -1162,16 +1162,11 @@ impl Picker {
 			.constrain_to(bounds)
 			.interactable(true)
 			.show(ui.ctx(), |ui| {
-				egui::Frame::new()
+				egui::Frame::popup(ui.style())
 					.fill(colors.sidebar)
 					.stroke(egui::Stroke::new(1.0, colors.border))
-					.corner_radius(8)
-					.shadow(egui::epaint::Shadow {
-						offset: [0, 8],
-						blur: 24,
-						spread: 0,
-						color: egui::Color32::from_black_alpha(96),
-					})
+					.corner_radius(crate::design::RADIUS_OVERLAY)
+					.inner_margin(0)
 					.show(ui, |ui| {
 						let (rect, _) =
 							ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
@@ -1259,6 +1254,7 @@ impl Picker {
 											colors.accent,
 										);
 									}
+									crate::design::focus_outline(ui, &response, 4);
 									response.widget_info(|| {
 										egui::WidgetInfo::selected(
 											egui::Role::Button,
@@ -1307,10 +1303,16 @@ impl Picker {
 									self.focus = true;
 								}
 								let remove = clearable == Some(true);
+								let search_id = ui.scope_id().with("picker-search");
+								let search_focused = ui.memory(|m| m.has_focus(search_id));
 								egui::Frame::new()
-									.fill(colors.raised)
-									.corner_radius(6)
-									.stroke(egui::Stroke::new(1.0, colors.border))
+									.fill(colors.base)
+									.corner_radius(crate::design::RADIUS_CONTROL)
+									.stroke(if search_focused {
+										egui::Stroke::new(2.0, colors.accent)
+									} else {
+										egui::Stroke::new(1.0, colors.border)
+									})
 									.inner_margin(egui::Margin::symmetric(10, 0))
 									.show(ui, |ui| {
 										ui.set_width(
@@ -1325,7 +1327,11 @@ impl Picker {
 												ui,
 												crate::icons::Icon::Search,
 												16.0,
-												colors.muted,
+												if search_focused {
+													colors.text
+												} else {
+													colors.muted
+												},
 											);
 											let (text, hint, label) = if gifs_tab {
 												(
@@ -1346,7 +1352,6 @@ impl Picker {
 													"emoji-picker-search-emoji-label",
 												)
 											};
-											let search_id = ui.scope_id().with("picker-search");
 											// New Areas have an invisible sizing pass before they can take focus.
 											// Request before TextEdit runs so the first typed character is retained.
 											if self.focus
@@ -1402,12 +1407,20 @@ impl Picker {
 									.layout(egui::Layout::top_down(egui::Align::Min)),
 								|ui| {
 									if let Some(error) = state.stickers.error {
-										ui.label(error);
-										if ui
-											.button(crate::i18n::translate(
+										crate::design::notice(
+											ui,
+											crate::design::Level::Error,
+											error,
+										);
+										ui.add_space(6.0);
+										if crate::design::compact_button(
+											ui,
+											&crate::i18n::translate(
 												"emoji-picker-popup-retry-sticker-packs",
-											))
-											.clicked() && let Some(command) =
+											),
+											crate::design::ButtonKind::Outline,
+										)
+										.clicked() && let Some(command) =
 											state.request_sticker_packs()
 										{
 											commands.push(command);
@@ -2248,31 +2261,36 @@ fn tile(
 	if ui.is_rect_visible(rect) {
 		match texture {
 			Some(texture) => {
-				paint_cover(ui, rect, texture, 8);
+				paint_cover(ui, rect, texture, crate::design::RADIUS_CONTROL);
 				ui.painter().rect_filled(
 					rect,
-					8,
-					egui::Color32::from_black_alpha(if lifted { 80 } else { 128 }),
+					crate::design::RADIUS_CONTROL,
+					egui::Color32::from_black_alpha(if lifted { 96 } else { 142 }),
 				);
 			}
 			None => {
-				// Flat, muted tones stand in for the provider's category artwork.
+				// Deep, muted tones stand in for the provider's category artwork with >= 4.5:1 white text contrast.
 				let hue = ((tone * 5) % 8) as f32 / 8.0 + 0.55;
-				let mut base = egui::ecolor::Hsva::new(hue % 1.0, 0.38, 0.46, 1.0);
+				let mut base = egui::ecolor::Hsva::new(hue % 1.0, 0.42, 0.34, 1.0);
 				if lifted {
-					base.v += 0.08;
+					base.v += 0.06;
 				}
-				ui.painter().rect_filled(rect, 8, egui::Color32::from(base));
+				ui.painter().rect_filled(
+					rect,
+					crate::design::RADIUS_CONTROL,
+					egui::Color32::from(base),
+				);
 			}
 		}
 		if lifted {
 			ui.painter().rect_stroke(
 				rect,
-				8,
+				crate::design::RADIUS_CONTROL,
 				egui::Stroke::new(2.0, colors.text_strong),
 				egui::StrokeKind::Inside,
 			);
 		}
+		crate::design::focus_outline(ui, &response, crate::design::RADIUS_CONTROL);
 		let family = crate::design::semibold_family(ui.ctx());
 		let icon_size = if icon.is_some() { 22.0 } else { 0.0 };
 		// Long localized labels elide to one line inside the tile.

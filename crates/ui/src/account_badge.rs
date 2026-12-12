@@ -23,7 +23,7 @@ pub(super) fn name(
 		};
 		ui.painter().layout_no_wrap(
 			crate::i18n::translate_if_key(key),
-			egui::FontId::proportional(10.0),
+			egui::FontId::new(10.0, design::semibold_family(ui.ctx())),
 			colors.accent_text,
 		)
 	});
@@ -54,7 +54,8 @@ pub(super) fn name(
 			vec2(text.size().x + 8.0 + verified_width, 16.0),
 			Sense::hover(),
 		);
-		ui.painter().rect_filled(rect, 3, colors.accent);
+		ui.painter()
+			.rect_filled(rect, design::RADIUS_MICRO, colors.accent);
 		if verified {
 			icons::paint(
 				ui.painter(),

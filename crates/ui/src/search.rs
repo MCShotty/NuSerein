@@ -544,10 +544,10 @@ impl SearchUi {
 				))
 				.constrain_to(bounds)
 				.show(ctx, |ui| {
-					egui::Frame::new()
-						.fill(colors.base)
+					egui::Frame::popup(ui.style())
+						.fill(colors.raised)
 						.stroke(egui::Stroke::new(1.0, colors.border))
-						.corner_radius(8)
+						.corner_radius(design::RADIUS_OVERLAY)
 						.inner_margin(10)
 						.show(ui, |ui| {
 							ui.set_width((width - 20.0).max(1.0));
@@ -630,8 +630,8 @@ impl SearchUi {
 													background,
 													egui::Shape::rect_filled(
 														row.rect,
-														6,
-														colors.raised,
+														design::RADIUS_CONTROL,
+														colors.hover,
 													),
 												);
 											}
@@ -972,16 +972,11 @@ impl SearchUi {
 			.constrain_to(bounds)
 			.interactable(true)
 			.show(&ctx, |ui| {
-				egui::Frame::new()
+				egui::Frame::popup(ui.style())
 					.fill(colors.sidebar)
 					.stroke(egui::Stroke::new(1.0, colors.border))
-					.corner_radius(8)
-					.shadow(egui::epaint::Shadow {
-						offset: [0, 8],
-						blur: 24,
-						spread: 0,
-						color: egui::Color32::from_black_alpha(96),
-					})
+					.corner_radius(design::RADIUS_OVERLAY)
+					.inner_margin(0)
 					.show(ui, |ui| {
 						ui.set_width(width);
 						ui.set_max_height(max_height);
@@ -990,8 +985,8 @@ impl SearchUi {
 						egui::Frame::new()
 							.fill(colors.base)
 							.corner_radius(egui::CornerRadius {
-								nw: 8,
-								ne: 8,
+								nw: design::RADIUS_OVERLAY,
+								ne: design::RADIUS_OVERLAY,
 								..Default::default()
 							})
 							.inner_margin(egui::Margin::symmetric(16, 0))
@@ -1150,12 +1145,12 @@ impl SearchUi {
 		let mut target = None;
 		ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
 		if !allowed {
-			ui.label(
-				RichText::new(crate::i18n::translate(
+			design::notice(
+				ui,
+				design::Level::Info,
+				&crate::i18n::translate(
 					"search-pins-content-pinned-messages-are-unavailable-while-disconnected-or-without-channel-ac",
-				))
-				.small()
-				.color(colors.muted),
+				),
 			);
 		}
 		if let Some(view) = state
@@ -1164,20 +1159,24 @@ impl SearchUi {
 			.filter(|view| view.pins && Some(view.channel) == state.selected)
 		{
 			if view.loading {
-				ui.label(
-					RichText::new(crate::i18n::translate_if_key(
-						if view.pin_before.is_some() {
-							"search-pins-content-loading-older-pins"
-						} else {
-							"search-pins-content-loading-pinned-messages"
-						},
-					))
-					.small()
-					.color(colors.muted),
-				);
+				ui.horizontal(|ui| {
+					ui.spacing_mut().item_spacing.x = 8.0;
+					ui.add(design::Busy::new());
+					ui.label(
+						RichText::new(crate::i18n::translate_if_key(
+							if view.pin_before.is_some() {
+								"search-pins-content-loading-older-pins"
+							} else {
+								"search-pins-content-loading-pinned-messages"
+							},
+						))
+						.size(13.0)
+						.color(colors.muted),
+					);
+				});
 			}
 			if let Some(error) = view.error {
-				ui.label(RichText::new(error).color(colors.danger));
+				design::notice(ui, design::Level::Error, error);
 			}
 			if view.changed && view.error.is_none() {
 				design::notice(
@@ -1187,12 +1186,13 @@ impl SearchUi {
 				);
 			}
 			if (view.changed || (view.error.is_some() && view.pin_before.is_none()))
-				&& ui
-					.add_enabled(
-						allowed && !view.loading,
-						egui::Button::new(crate::i18n::translate("search-pane-reload-pins")),
-					)
-					.clicked()
+				&& design::compact_button_enabled(
+					ui,
+					allowed && !view.loading,
+					&crate::i18n::translate("search-pane-reload-pins"),
+					design::ButtonKind::Outline,
+				)
+				.clicked()
 			{
 				reload_pins = true;
 			}
@@ -1205,15 +1205,15 @@ impl SearchUi {
 			{
 				older_pins = ui
 					.push_id("older-pins", |ui| {
-						ui.add_enabled(
+						design::compact_button_enabled(
+							ui,
 							allowed && !view.loading,
-							egui::Button::new(crate::i18n::translate_if_key(
-								&(if retry {
-									crate::i18n::translate("search-pins-content-retry-older-pins")
-								} else {
-									crate::i18n::translate("search-pins-content-older-pins")
-								}),
-							)),
+							&crate::i18n::translate(if retry {
+								"search-pins-content-retry-older-pins"
+							} else {
+								"search-pins-content-older-pins"
+							}),
+							design::ButtonKind::Outline,
 						)
 					})
 					.inner
@@ -2132,7 +2132,7 @@ impl SearchUi {
 			});
 		}
 		let frame = egui::Frame::new()
-			.fill(if hot { colors.raised } else { colors.base })
+			.fill(if hot { colors.hover } else { colors.raised })
 			.stroke(egui::Stroke::new(
 				1.0,
 				if background.as_ref().is_some_and(egui::Response::has_focus) {
@@ -2141,29 +2141,41 @@ impl SearchUi {
 					colors.border
 				},
 			))
-			.corner_radius(8)
-			.inner_margin(egui::Margin::symmetric(10, 8))
+			.corner_radius(design::RADIUS_CONTROL)
+			.inner_margin(egui::Margin::symmetric(12, 10))
 			.show(ui, |ui| {
 				ui.set_width(ui.available_width());
 				ui.horizontal_top(|ui| {
-					ui.spacing_mut().item_spacing.x = 8.0;
+					ui.spacing_mut().item_spacing.x = 10.0;
 					avatars.show_plain(ui, &hit.author, 32.0, state.demo);
 					ui.vertical(|ui| {
 						ui.set_width(ui.available_width());
-						ui.spacing_mut().item_spacing.y = 2.0;
+						ui.spacing_mut().item_spacing.y = 3.0;
 						let width = ui.available_width().max(0.0);
 						let compact = width < 250.0;
+						let stamp = if hit.id.0 >= (1 << 22) {
+							let seconds = ((hit.id.0 >> 22) + 1_420_070_400_000) / 1000;
+							time::OffsetDateTime::from_unix_timestamp(seconds as i64)
+								.ok()
+								.map(sent_at)
+						} else {
+							None
+						};
 						// The header reserves one row, not the remaining height of the result.
 						ui.allocate_ui_with_layout(
-							egui::vec2(width, 24.0),
+							egui::vec2(width, 28.0),
 							egui::Layout::right_to_left(egui::Align::Center),
 							|ui| {
 								if jumpable {
 									let label = crate::i18n::translate("search-result-jump");
 									let jump = if compact {
-										icons::button(ui, icons::Icon::ArrowRight, 24.0, &label)
+										icons::button(ui, icons::Icon::ArrowRight, 26.0, &label)
 									} else {
-										ui.small_button(label)
+										design::compact_button(
+											ui,
+											&label,
+											design::ButtonKind::Outline,
+										)
 									};
 									if jump.clicked() {
 										*target = Some(hit.id);
@@ -2172,6 +2184,7 @@ impl SearchUi {
 								ui.with_layout(
 									egui::Layout::left_to_right(egui::Align::Center),
 									|ui| {
+										ui.spacing_mut().item_spacing.x = 6.0;
 										crate::name_styles::in_row(
 											background
 												.as_ref()
@@ -2190,33 +2203,36 @@ impl SearchUi {
 															hit.author.webhook,
 															&[],
 														),
-														colors.base,
+														colors.raised,
 													),
 													egui::Sense::hover(),
 													0.0,
 												)
 											},
 										);
+										if !compact && let Some(stamp) = &stamp {
+											ui.add(
+												egui::Label::new(
+													RichText::new(stamp)
+														.size(12.0)
+														.color(colors.muted),
+												)
+												.truncate(),
+											)
+											.on_hover_text(stamp);
+										}
 									},
 								);
 							},
 						);
-						if hit.id.0 >= (1 << 22) {
-							let seconds = ((hit.id.0 >> 22) + 1_420_070_400_000) / 1000;
-							if let Ok(utc) =
-								time::OffsetDateTime::from_unix_timestamp(seconds as i64)
-							{
-								let stamp = sent_at(utc);
-								let label = egui::Label::new(
-									RichText::new(&stamp).size(11.0).color(colors.muted),
-								);
-								ui.add(if compact {
-									label.truncate()
-								} else {
-									label.wrap()
-								})
-								.on_hover_text(stamp);
-							}
+						if compact && let Some(stamp) = &stamp {
+							ui.add(
+								egui::Label::new(
+									RichText::new(stamp).size(12.0).color(colors.muted),
+								)
+								.truncate(),
+							)
+							.on_hover_text(stamp);
 						}
 
 						if hit.forwarded {
@@ -2443,19 +2459,12 @@ fn chip(ui: &mut egui::Ui, chip: Chip<'_>) -> egui::Response {
 	let painter = ui.painter();
 	painter.rect(
 		rect,
-		8,
+		design::RADIUS_CONTROL,
 		fill,
 		egui::Stroke::new(1.0, colors.border),
 		egui::StrokeKind::Inside,
 	);
-	if response.has_focus() {
-		painter.rect_stroke(
-			rect.expand(2.0),
-			10,
-			egui::Stroke::new(2.0, colors.accent),
-			egui::StrokeKind::Outside,
-		);
-	}
+	design::focus_outline(ui, &response, design::RADIUS_CONTROL);
 	let mut x = rect.left() + padding;
 	let icon_rect = |x: f32| {
 		egui::Rect::from_center_size(
@@ -2523,13 +2532,14 @@ fn page_button(ui: &mut egui::Ui, page: u32, current: bool) -> egui::Response {
 		ui.painter()
 			.circle_filled(rect.center(), 15.0, colors.hover);
 	}
+	design::focus_outline(ui, &response, 15);
 	ui.painter().text(
 		rect.center(),
 		egui::Align2::CENTER_CENTER,
 		label,
 		egui::FontId::new(14.0, design::semibold_family(ui.ctx())),
 		if current {
-			egui::Color32::WHITE
+			colors.accent_text
 		} else if hot {
 			colors.text_strong
 		} else {
@@ -2555,6 +2565,7 @@ fn page_gap(ui: &mut egui::Ui) -> egui::Response {
 		ui.painter()
 			.circle_filled(rect.center(), 15.0, colors.hover);
 	}
+	design::focus_outline(ui, &response, 15);
 	ui.painter().text(
 		rect.center(),
 		egui::Align2::CENTER_CENTER,

@@ -69,12 +69,13 @@ impl MessagingUi {
 			);
 			let draft = draft.clone();
 			ui.horizontal_wrapped(|ui| {
-				if ui
-					.add_enabled(
-						!state.messaging_permissions.reload_required,
-						egui::Button::new(tr("privacy-prefs-apply")),
-					)
-					.clicked() && let Some(command) = state.update_messaging_permissions(draft)
+				if design::compact_button_enabled(
+					ui,
+					!state.messaging_permissions.reload_required,
+					&tr("privacy-prefs-apply"),
+					design::ButtonKind::Primary,
+				)
+				.clicked() && let Some(command) = state.update_messaging_permissions(draft)
 				{
 					commands.push(command);
 				}

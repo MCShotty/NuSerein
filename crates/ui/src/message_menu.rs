@@ -759,7 +759,7 @@ pub(crate) fn frame(ctx: &egui::Context) -> egui::Frame {
 	egui::Frame::popup(&ctx.style_of(ctx.theme()))
 		.fill(colors.raised)
 		.stroke(egui::Stroke::new(1.0, colors.border))
-		.corner_radius(8)
+		.corner_radius(design::RADIUS_OVERLAY)
 		.inner_margin(8)
 }
 
@@ -797,14 +797,16 @@ pub(crate) fn row(
 	))
 	.min_size(egui::vec2(ui.available_width(), 36.0))
 	.frame_when_inactive(false)
-	.corner_radius(4);
+	.corner_radius(design::RADIUS_CONTROL);
 	if matches!(key, "menu-open-link" | "menu-open-media-link") {
 		button = button.right_text(icons::atom(Icon::External, 14.0, color));
 	}
 	if key == "menu-add-reaction" {
 		button = button.right_text(icons::atom(Icon::ChevronRight, 16.0, color));
 	}
-	ui.add_enabled(enabled, button)
+	let response = ui.add_enabled(enabled, button);
+	design::focus_outline(ui, &response, design::RADIUS_CONTROL);
+	response
 }
 
 pub(crate) fn submenu<R>(
@@ -815,6 +817,10 @@ pub(crate) fn submenu<R>(
 ) -> egui::InnerResponse<Option<R>> {
 	let colors = design::palette(ui);
 	ui.spacing_mut().interact_size.y = 36.0;
+	ui.visuals_mut().widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
+	ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::NONE;
+	ui.visuals_mut().widgets.hovered.corner_radius =
+		egui::CornerRadius::same(design::RADIUS_CONTROL);
 	ui.menu_button(
 		(
 			glyph(key, icon, colors.text),
@@ -824,10 +830,12 @@ pub(crate) fn submenu<R>(
 	)
 }
 
-// Small original line drawings for the three menu symbols absent from the shared atlas.
+// Use the shared icon atlas where available, with minimal vector glyphs for the remaining two items.
 fn glyph(key: &str, fallback: Icon, color: egui::Color32) -> egui::Atom<'static> {
 	let symbol = match key {
-		"menu-bookmark" | "menu-remove-bookmark" => 0,
+		"menu-bookmark" | "menu-remove-bookmark" => {
+			return icons::atom(Icon::Bookmark, 18.0, color);
+		}
 		"menu-create-reminder" => 1,
 		"menu-report-message" => 2,
 		_ => return icons::atom(fallback, 18.0, color),
@@ -837,18 +845,6 @@ fn glyph(key: &str, fallback: Icon, color: egui::Color32) -> egui::Atom<'static>
 		let point = |x, y| rect.min + egui::vec2(x * rect.width(), y * rect.height());
 		let stroke = egui::Stroke::new(1.7, color);
 		match symbol {
-			0 => {
-				ui.painter().add(egui::Shape::closed_line(
-					vec![
-						point(0.25, 0.12),
-						point(0.75, 0.12),
-						point(0.75, 0.9),
-						point(0.5, 0.7),
-						point(0.25, 0.9),
-					],
-					stroke,
-				));
-			}
 			1 => {
 				ui.painter().circle_stroke(rect.center(), 7.5, stroke);
 				ui.painter().add(egui::Shape::line(

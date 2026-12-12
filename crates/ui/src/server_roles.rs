@@ -509,15 +509,14 @@ impl RolesUi {
 		if default_permissions_card(ui, width).clicked() {
 			self.switch(Some(guild), guild);
 		}
-		ui.add_space(24.0);
-		ui.add(
-			egui::TextEdit::singleline(&mut self.search)
-				.align(egui::Align2::LEFT_CENTER)
-				.hint_text(crate::i18n::translate("server-roles-list-search-roles"))
-				.char_limit(100)
-				.desired_width(width)
-				.margin(egui::vec2(12.0, 10.0)),
+		ui.add_space(20.0);
+		design::search_input(
+			ui,
+			("server-roles-search", guild),
+			&mut self.search,
+			"server-roles-list-search-roles",
 		);
+		ui.add_space(4.0);
 		design::hint(
 			ui,
 			"server-roles-list-members-use-the-color-of-the-highest-role-they-have",
@@ -790,82 +789,102 @@ impl RolesUi {
 		};
 		let role = draft.id;
 		let colors = design::palette(ui);
-		let width = ui.available_width();
 		ui.horizontal(|ui| {
-			fixed_label(
-				ui,
-				&format!(
-					"{} — {}",
-					crate::i18n::translate("server-roles-editor-edit-role"),
-					draft.name
-				),
-				(width - 40.0).max(80.0),
-				true,
-			);
-			if state.can_delete_guild_role(guild, role) {
-				let button = icons::button(
-					ui,
-					icons::Icon::More,
-					28.0,
-					&crate::i18n::translate("server-roles-editor-role-actions"),
-				);
-				egui::Popup::menu(&button).show(|ui| {
-					if ui
-						.button(
-							RichText::new(crate::i18n::translate(
-								"server-roles-editor-delete-role",
-							))
-							.color(colors.danger),
+			ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+				if state.can_delete_guild_role(guild, role) {
+					let button = icons::button(
+						ui,
+						icons::Icon::More,
+						28.0,
+						&crate::i18n::translate("server-roles-editor-role-actions"),
+					);
+					egui::Popup::menu(&button).show(|ui| {
+						if ui
+							.button(
+								RichText::new(crate::i18n::translate(
+									"server-roles-editor-delete-role",
+								))
+								.color(colors.danger),
+							)
+							.clicked()
+						{
+							self.delete = Some(role);
+							ui.close();
+						}
+					});
+				}
+				ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+					ui.add(
+						egui::Label::new(
+							design::semibold(
+								ui,
+								format!(
+									"{} — {}",
+									crate::i18n::translate("server-roles-editor-edit-role"),
+									draft.name
+								),
+								19.0,
+							)
+							.color(colors.text_strong),
 						)
-						.clicked()
-					{
-						self.delete = Some(role);
-						ui.close();
-					}
+						.truncate(),
+					);
 				});
-			}
+			});
 		});
-		ui.add_space(22.0);
-		ui.horizontal_wrapped(|ui| {
-			if role != guild {
-				tab_button(
-					ui,
-					&mut self.tab,
-					Tab::Display,
-					"server-roles-editor-display",
-				);
-			}
-			tab_button(
-				ui,
-				&mut self.tab,
-				Tab::Permissions,
-				"server-roles-editor-permissions",
-			);
-			if role != guild
-				&& (state.can_open_member_settings(guild) || state.can_edit_guild_role(guild, role))
-			{
-				let count = draft
-					.member_count
-					.map_or_else(|| "?".into(), |count| count.to_string());
-				tab_button(
-					ui,
-					&mut self.tab,
-					Tab::Members,
-					&crate::i18n::translate_args(
-						"server-roles-editor-manage-members",
-						&[("count", &count)],
-					),
-				);
-			}
-		});
-		ui.separator();
-		ui.add_space(20.0);
+		ui.add_space(14.0);
+		let mut tabs: Vec<(Tab, String)> = Vec::with_capacity(3);
+		if role != guild {
+			tabs.push((
+				Tab::Display,
+				crate::i18n::translate("server-roles-editor-display"),
+			));
+		}
+		tabs.push((
+			Tab::Permissions,
+			crate::i18n::translate("server-roles-editor-permissions"),
+		));
+		if role != guild
+			&& (state.can_open_member_settings(guild) || state.can_edit_guild_role(guild, role))
+		{
+			let count = draft
+				.member_count
+				.map_or_else(|| "?".into(), |count| count.to_string());
+			tabs.push((
+				Tab::Members,
+				crate::i18n::translate_args(
+					"server-roles-editor-manage-members",
+					&[("count", &count)],
+				),
+			));
+		}
+		let tab_labels: Vec<&str> = tabs.iter().map(|(_, label)| label.as_str()).collect();
+		let selected_tab = tabs
+			.iter()
+			.position(|(value, _)| *value == self.tab)
+			.unwrap_or(0);
+		if let Some(index) = design::tab_bar(
+			ui,
+			("server-role-editor-tabs", guild, role),
+			&tab_labels,
+			&[],
+			selected_tab,
+		) && let Some((chosen, _)) = tabs.get(index)
+		{
+			self.tab = *chosen;
+		}
+		ui.add_space(16.0);
 		if !state.can_edit_guild_role(guild, role) {
-			ui.weak(crate::i18n::translate_if_key(if draft.managed {
-				"server-roles-editor-this-role-is-managed-by-an-integration"
-			} else {
-				"server-roles-editor-this-role-is-above-your-highest-role-and-is-read"
-			}));
+			design::notice(
+				ui,
+				design::Level::Info,
+				if draft.managed {
+					"server-roles-editor-this-role-is-managed-by-an-integration"
+				} else {
+					"server-roles-editor-this-role-is-above-your-highest-role-and-is-read"
+				},
+			);
+			ui.add_space(10.0);
 		}
 		if self.tab == Tab::Members {
 			if state.can_open_member_settings(guild) || state.can_edit_guild_role(guild, role) {
@@ -1065,15 +1084,22 @@ impl RolesUi {
 				ui.horizontal_top(|ui| {
 					let (rect, response) =
 						ui.allocate_exact_size(egui::vec2(48.0, 48.0), egui::Sense::click());
-					ui.painter().rect_filled(rect, 8.0, colors.muted);
+					ui.painter().rect(
+						rect,
+						design::RADIUS_CONTROL,
+						colors.muted,
+						egui::Stroke::new(1.0, colors.border),
+						egui::StrokeKind::Inside,
+					);
 					if draft.colors.primary == 0 {
 						icons::paint(
 							ui.painter(),
 							icons::Icon::Check,
 							rect.shrink(15.0),
-							colors.text,
+							swatch_check_color(colors.muted),
 						);
 					}
+					design::focus_outline(ui, &response, design::RADIUS_CONTROL);
 					if response
 						.on_hover_text(crate::i18n::translate(
 							"server-roles-display-default-role-color",
@@ -1105,15 +1131,17 @@ impl RolesUi {
 										egui::vec2(24.0, 24.0),
 										egui::Sense::click(),
 									);
-									ui.painter().circle_filled(rect.center(), 12.0, rgb(color));
+									let swatch = rgb(color);
+									ui.painter().circle_filled(rect.center(), 12.0, swatch);
 									if draft.colors.primary == color {
 										icons::paint(
 											ui.painter(),
 											icons::Icon::Check,
 											rect.shrink(5.0),
-											Color32::WHITE,
+											swatch_check_color(swatch),
 										);
 									}
+									design::focus_outline(ui, &response, 12);
 									if response.on_hover_text(format!("#{color:06X}")).clicked() {
 										draft.colors.primary = color;
 									}
@@ -1204,9 +1232,11 @@ impl RolesUi {
 		for background in [colors.raised, colors.sidebar, colors.chat] {
 			egui::Frame::new()
 				.fill(background)
-				.inner_margin(16)
+				.stroke(egui::Stroke::new(1.0, colors.border))
+				.corner_radius(design::RADIUS_CONTROL)
+				.inner_margin(14)
 				.show(ui, |ui| {
-					ui.set_width((ui.available_width() - 32.0).max(100.0));
+					ui.set_width(ui.available_width());
 					ui.horizontal_top(|ui| {
 						if let Some(user) = &state.user {
 							avatars.show(ui, user, 40.0, state.demo);
@@ -1217,7 +1247,7 @@ impl RolesUi {
 									|| crate::i18n::translate("server-roles-display-preview"),
 									|user| user.name.clone(),
 								);
-								colored_name(ui, &preview_name, draft.colors, 14.0);
+								colored_name(ui, &preview_name, draft.colors, background, 14.0);
 								if let Some(texture) = &self.icon_texture {
 									ui.add(
 										egui::Image::from_texture(texture)
@@ -1335,18 +1365,18 @@ impl RolesUi {
 			&& state.server_admin.error.is_none()
 			&& self.error.is_none();
 		ui.horizontal_wrapped(|ui| {
-			if ui
-				.add(
-					egui::TextEdit::singleline(&mut self.member_query.search)
-						.align(egui::Align2::LEFT_CENTER)
-						.hint_text(crate::i18n::translate(
-							"server-roles-members-search-members",
-						))
-						.char_limit(100)
-						.desired_width(220.0),
-				)
-				.changed()
-			{
+			let changed = ui
+				.allocate_ui(egui::vec2(220.0, 32.0), |ui| {
+					design::search_input(
+						ui,
+						("server-roles-member-search", guild, role),
+						&mut self.member_query.search,
+						"server-roles-members-search-members",
+					)
+					.changed()
+				})
+				.inner;
+			if changed {
 				self.member_query.after = None;
 				self.member_search_changed = Some(ui.input(|input| input.time));
 			}
@@ -1517,15 +1547,13 @@ impl RolesUi {
 			));
 			return;
 		};
-		if ui
-			.add(
-				egui::TextEdit::singleline(&mut self.member_query.search)
-					.hint_text(crate::i18n::translate(
-						"server-roles-gateway-members-search-hint",
-					))
-					.char_limit(64),
-			)
-			.changed()
+		if design::search_input(
+			ui,
+			("server-roles-gateway-member-search", guild, role),
+			&mut self.member_query.search,
+			"server-roles-gateway-members-search-hint",
+		)
+		.changed()
 		{
 			self.member_search_changed = Some(ui.input(|input| input.time));
 		}
@@ -1729,56 +1757,39 @@ fn rgb(color: u32) -> Color32 {
 		Color32::from_rgb((color >> 16) as u8, (color >> 8) as u8, color as u8)
 	}
 }
-fn tab_button(ui: &mut egui::Ui, tab: &mut Tab, value: Tab, label: &str) {
-	let label = crate::i18n::translate_if_key(label);
-	let colors = design::palette(ui);
-	let response = ui.add(
-		egui::Button::new(design::medium(ui, &label, 15.0).color(if *tab == value {
-			colors.text
-		} else {
-			colors.muted
-		}))
-		.frame(false)
-		.min_size(egui::vec2(80.0, 32.0)),
-	);
-	if response.clicked() {
-		*tab = value;
+fn swatch_check_color(color: Color32) -> Color32 {
+	let luma =
+		(u32::from(color.r()) * 299 + u32::from(color.g()) * 587 + u32::from(color.b()) * 114)
+			/ 1000;
+	if luma > 155 {
+		Color32::from_rgb(0x11, 0x13, 0x17)
+	} else {
+		Color32::WHITE
 	}
-	if *tab == value {
-		ui.painter().hline(
-			response.rect.x_range(),
-			response.rect.bottom(),
-			egui::Stroke::new(2.0, colors.accent),
-		);
-	}
-	response.widget_info(|| {
-		egui::WidgetInfo::selected(
-			egui::Role::RadioButton,
-			ui.is_enabled(),
-			*tab == value,
-			&label,
-		)
-	});
 }
 fn boxed_icon(ui: &mut egui::Ui, icon: icons::Icon, label: &str) -> egui::Response {
 	let label = crate::i18n::translate_if_key(label);
 	let colors = design::palette(ui);
 	let response = ui.add_sized(
 		[36.0, 36.0],
-		egui::Button::new(()).fill(colors.raised).corner_radius(8),
+		egui::Button::new(())
+			.fill(colors.raised)
+			.stroke(egui::Stroke::new(1.0, colors.border))
+			.corner_radius(design::RADIUS_CONTROL),
 	);
 	icons::paint(ui.painter(), icon, response.rect.shrink(9.0), colors.text);
+	design::focus_outline(ui, &response, design::RADIUS_CONTROL);
 	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &label));
 	response.on_hover_text(label)
 }
-fn colored_name(ui: &mut egui::Ui, text: &str, colors: Colors, size: f32) {
+fn colored_name(ui: &mut egui::Ui, text: &str, colors: Colors, background: Color32, size: f32) {
 	let palette = design::palette(ui);
 	let galley = crate::role_names::galley(
 		ui,
 		text,
 		egui::FontId::new(size, design::semibold_family(ui.ctx())),
 		Some(colors),
-		ui.visuals().extreme_bg_color,
+		background,
 		palette.text,
 		ui.available_width(),
 	);
@@ -1837,15 +1848,13 @@ fn permissions(
 	search: &mut String,
 	editable: bool,
 ) {
-	ui.add(
-		egui::TextEdit::singleline(search)
-			.align(egui::Align2::LEFT_CENTER)
-			.char_limit(64)
-			.hint_text(crate::i18n::translate(
-				"server-roles-permissions-search-permissions",
-			))
-			.desired_width(f32::INFINITY),
+	design::search_input(
+		ui,
+		("server-roles-permissions-search", guild, role.id),
+		search,
+		"server-roles-permissions-search-permissions",
 	);
+	ui.add_space(6.0);
 	let query = search.to_lowercase();
 	for (group, values) in [
 		(
@@ -2034,6 +2043,7 @@ fn default_permissions_card(ui: &mut egui::Ui, width: f32) -> egui::Response {
 		egui::Vec2::splat(16.0),
 	);
 	icons::paint(painter, icons::Icon::ChevronRight, chevron, p.muted);
+	design::focus_outline(ui, &response, design::RADIUS_CONTROL);
 	response
 }
 

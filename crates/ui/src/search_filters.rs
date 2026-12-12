@@ -44,8 +44,10 @@ pub fn suggestion_row(ui: &mut egui::Ui, key: &str, title: &str, detail: &str) -
 		)
 	});
 	if response.hovered() || response.has_focus() {
-		ui.painter().rect_filled(rect, 6, colors.raised);
+		ui.painter()
+			.rect_filled(rect, design::RADIUS_CONTROL, colors.hover);
 	}
+	design::focus_outline(ui, &response, design::RADIUS_CONTROL);
 	let icon_rect = egui::Rect::from_center_size(
 		rect.left_center() + egui::vec2(22.0, 0.0),
 		egui::Vec2::splat(22.0),
@@ -512,9 +514,13 @@ pub fn channel_row(
 	let colors = design::palette(ui);
 	let (rect, response) =
 		ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
-	if selected || response.hovered() || response.has_focus() {
-		ui.painter().rect_filled(rect, 8, colors.raised);
+	if selected {
+		design::selection_surface(ui, rect);
+	} else if response.hovered() || response.has_focus() {
+		ui.painter()
+			.rect_filled(rect, design::RADIUS_CONTROL, colors.hover);
 	}
+	design::focus_outline(ui, &response, design::RADIUS_CONTROL);
 	ui.scope_builder(
 		egui::UiBuilder::new()
 			.max_rect(rect.shrink2(egui::vec2(8.0, 4.0)))
@@ -556,9 +562,13 @@ pub fn user_row(
 	let display = user_name(state, user);
 	let (rect, response) =
 		ui.allocate_exact_size(egui::vec2(ui.available_width(), 36.0), egui::Sense::click());
-	if selected || response.hovered() || response.has_focus() {
-		ui.painter().rect_filled(rect, 8, colors.raised);
+	if selected {
+		design::selection_surface(ui, rect);
+	} else if response.hovered() || response.has_focus() {
+		ui.painter()
+			.rect_filled(rect, design::RADIUS_CONTROL, colors.hover);
 	}
+	design::focus_outline(ui, &response, design::RADIUS_CONTROL);
 	let avatar = ui
 		.scope_builder(
 			egui::UiBuilder::new()

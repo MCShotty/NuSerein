@@ -153,21 +153,22 @@ impl MessagingUi {
 			}
 		}
 		let colors = design::palette_for(&anchor.ctx);
+		let popout_width = design::clamped_popup_width(&anchor.ctx, 340.0);
 		let mut open = self.account_menu.open;
 		egui::Popup::from_response(anchor)
 			.id(anchor.id.with("account-menu"))
 			.open_bool(&mut open)
 			.align(egui::RectAlign::TOP_START)
 			.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-			.width(340.0)
+			.width(popout_width)
 			.frame(
 				egui::Frame::popup(&anchor.ctx.style_of(anchor.ctx.theme()))
 					.fill(colors.raised)
 					.inner_margin(0)
-					.corner_radius(10),
+					.corner_radius(design::RADIUS_OVERLAY),
 			)
 			.show(|ui| {
-				ui.set_width(340.0);
+				ui.set_width(popout_width);
 				let height = (ui.ctx().content_rect().height() - 90.0).clamp(180.0, 620.0);
 				egui::ScrollArea::vertical()
 					.min_scrolled_height(height)
@@ -205,8 +206,8 @@ impl MessagingUi {
 		let (banner, _) =
 			ui.allocate_exact_size(vec2(ui.available_width(), 64.0), egui::Sense::hover());
 		let corner = egui::CornerRadius {
-			nw: 10,
-			ne: 10,
+			nw: design::RADIUS_OVERLAY,
+			ne: design::RADIUS_OVERLAY,
 			sw: 0,
 			se: 0,
 		};
@@ -530,15 +531,14 @@ impl MessagingUi {
 				}
 				if let Some(error) = state.own_profile.error {
 					ui.add_space(6.0);
-					ui.add(
-						egui::Label::new(RichText::new(error).size(12.0).color(colors.danger))
-							.wrap(),
-					);
-					if ui
-						.button(crate::i18n::translate(
-							"account-menu-account-identity-card-reload-profile",
-						))
-						.clicked() && let Some(command) = state.load_own_profile()
+					design::notice(ui, design::Level::Error, error);
+					ui.add_space(6.0);
+					if design::compact_button(
+						ui,
+						"account-menu-account-identity-card-reload-profile",
+						design::ButtonKind::Outline,
+					)
+					.clicked() && let Some(command) = state.load_own_profile()
 					{
 						commands.push(command);
 					}
@@ -564,7 +564,7 @@ impl MessagingUi {
 					egui::Button::new(())
 						.left_text(label)
 						.frame_when_inactive(false)
-						.corner_radius(6)
+						.corner_radius(design::RADIUS_CONTROL)
 						.min_size(vec2(width, 40.0)),
 				)
 				.ui(ui, |ui| self.presence_menu(ui))
@@ -572,11 +572,14 @@ impl MessagingUi {
 			})
 			.inner;
 		let rect = response.rect;
-		let background = if response.hovered() || response.has_focus() {
+		let background = if response.is_pointer_button_down_on() {
+			colors.selected
+		} else if response.hovered() || response.has_focus() {
 			ui.visuals().widgets.hovered.weak_bg_fill
 		} else {
 			colors.raised
 		};
+		design::focus_outline(ui, &response, design::RADIUS_CONTROL);
 		presence_dot(
 			ui.painter(),
 			egui::pos2(rect.left() + 17.0, rect.center().y),
@@ -597,7 +600,10 @@ impl MessagingUi {
 
 	fn presence_menu(&mut self, ui: &mut egui::Ui) {
 		let colors = design::palette(ui);
-		ui.set_width(260.0_f32.min(ui.ctx().content_rect().width() - 48.0));
+		let width = 260.0_f32
+			.min(ui.ctx().content_rect().width() - 48.0)
+			.max(160.0);
+		ui.set_width(width);
 		for status in PresenceStatus::ALL {
 			let label = crate::i18n::translate_if_key(presence_status_key(status));
 			let description = crate::i18n::translate_if_key(match status {
@@ -607,24 +613,42 @@ impl MessagingUi {
 				PresenceStatus::Invisible => "account-menu-presence-menu-you-will-appear-offline",
 				_ => "",
 			});
-			let height = if description.is_empty() { 40.0 } else { 62.0 };
+			let desc_galley = (!description.is_empty()).then(|| {
+				ui.painter().layout(
+					description,
+					egui::FontId::proportional(12.0),
+					colors.muted,
+					(width - 46.0).max(80.0),
+				)
+			});
+			let height = desc_galley
+				.as_ref()
+				.map_or(40.0, |galley| (galley.size().y + 38.0).max(58.0));
 			let response = ui.add_sized(
 				[ui.available_width(), height],
 				egui::Button::new("")
 					.frame_when_inactive(false)
-					.corner_radius(6),
+					.corner_radius(design::RADIUS_CONTROL),
 			);
 			response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
+			design::focus_outline(ui, &response, design::RADIUS_CONTROL);
 			let x = response.rect.left() + 34.0;
-			let y = response.rect.top() + if description.is_empty() { 11.0 } else { 10.0 };
-			let background = if response.hovered() || response.has_focus() {
+			let y = response.rect.top() + if desc_galley.is_none() { 11.0 } else { 10.0 };
+			let background = if response.is_pointer_button_down_on() {
+				colors.selected
+			} else if response.hovered() || response.has_focus() {
 				ui.visuals().widgets.hovered.weak_bg_fill
 			} else {
 				ui.visuals().window_fill
 			};
+			let dot_y = if desc_galley.is_none() {
+				response.rect.center().y
+			} else {
+				y + 9.0
+			};
 			presence_dot(
 				ui.painter(),
-				egui::pos2(response.rect.left() + 17.0, response.rect.center().y),
+				egui::pos2(response.rect.left() + 17.0, dot_y),
 				5.0,
 				status,
 				background,
@@ -636,15 +660,9 @@ impl MessagingUi {
 				egui::FontId::new(14.0, design::medium_family(ui.ctx())),
 				colors.text_strong,
 			);
-			if !description.is_empty() {
-				let galley = ui.painter().layout(
-					description,
-					egui::FontId::proportional(12.0),
-					colors.muted,
-					(response.rect.width() - 46.0).max(80.0),
-				);
+			if let Some(galley) = desc_galley {
 				ui.painter()
-					.galley(egui::pos2(x, y + 22.0), galley, colors.muted);
+					.galley(egui::pos2(x, y + 21.0), galley, colors.muted);
 			}
 			if response.clicked() {
 				if self.own_presence.status != status {

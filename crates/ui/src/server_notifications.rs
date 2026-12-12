@@ -71,8 +71,11 @@ impl Editor {
 				egui::ScrollArea::vertical()
 					.max_height(max_height)
 					.show(ui, |ui| {
-						ui.heading(translate("server-notifications-personal-defaults"));
-						dialog::hint(ui, "server-notifications-save-immediately");
+						design::section(
+							ui,
+							&translate("server-notifications-personal-defaults"),
+							Some("server-notifications-save-immediately"),
+						);
 						ui.add_enabled_ui(available, |ui| {
 							let level = self.edits.level.or(current.level);
 							let default = match state
@@ -163,7 +166,14 @@ impl Editor {
 								dialog::Level::Warning,
 								"server-notifications-unknown",
 							);
-							if ui.button("Refresh account preferences").clicked() {
+							ui.add_space(4.0);
+							if design::compact_button(
+								ui,
+								"Refresh account preferences",
+								design::ButtonKind::Outline,
+							)
+							.clicked()
+							{
 								commands.extend(state.refresh_channel_preferences(guild));
 							}
 						}
@@ -213,8 +223,11 @@ impl Editor {
 		commands: &mut Vec<Command>,
 	) {
 		design::card_divider(ui);
-		ui.heading(translate("qol-notification-overrides"));
-		dialog::hint(ui, "server-notifications-overrides-scope");
+		design::section(
+			ui,
+			&translate("qol-notification-overrides"),
+			Some("server-notifications-overrides-scope"),
+		);
 		dialog::hint(ui, "qol-choose-channel-category");
 		if self.channel.is_some_and(|id| {
 			state.channel(id).is_none_or(|c| c.guild != Some(guild)) || !state.can_view(id)
@@ -264,6 +277,7 @@ impl Editor {
 			&& state.guild_channel_muted(channel).is_some();
 		let mut action = None;
 		ui.add_enabled_ui(available, |ui| {
+			ui.add_space(6.0);
 			let level = state.channel_notification_level(channel).unwrap_or(3);
 			for (value, label) in [
 				(3, "qol-use-inherited"),
@@ -271,18 +285,26 @@ impl Editor {
 				(1, "server-notifications-mentions"),
 				(2, "server-notifications-nothing"),
 			] {
-				if ui.radio(level == value, translate(label)).clicked() {
+				if design::radio_row(ui, level == value, label, None).clicked() {
 					action = Some(Action::Notifications(value));
 				}
 			}
-			if state.guild_channel_muted(channel) == Some(true)
-				&& ui.button(translate("qol-unmute-selection")).clicked()
-			{
-				action = Some(Action::Mute(Mute::Unmute));
-			}
-			if let Some(mute) = mute_menu(ui, "qol-mute-selection") {
-				action = Some(Action::Mute(mute));
-			}
+			ui.add_space(6.0);
+			ui.horizontal_wrapped(|ui| {
+				if state.guild_channel_muted(channel) == Some(true)
+					&& design::compact_button(
+						ui,
+						&translate("qol-unmute-selection"),
+						design::ButtonKind::Outline,
+					)
+					.clicked()
+				{
+					action = Some(Action::Mute(Mute::Unmute));
+				}
+				if let Some(mute) = mute_menu(ui, "qol-mute-selection") {
+					action = Some(Action::Mute(mute));
+				}
+			});
 		});
 		if let Some(action) = action
 			&& let Some(command) = state.request_channel_action(channel, action)

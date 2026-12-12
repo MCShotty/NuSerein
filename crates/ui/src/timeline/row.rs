@@ -61,12 +61,19 @@ fn hover_toolbar_ui(
 	toolbar.spacing_mut().item_spacing = egui::vec2(2.0, 0.0);
 	toolbar.spacing_mut().button_padding = egui::vec2(4.0, 2.0);
 	toolbar.spacing_mut().interact_size.y = 28.0;
+	let shadow = egui::epaint::Shadow {
+		offset: [0, 3],
+		blur: 10,
+		spread: 0,
+		color: egui::Color32::from_black_alpha(if colors.is_dark() { 96 } else { 28 }),
+	};
 	toolbar
 		.painter()
-		.rect_filled(toolbar_rect, 6.0, colors.raised);
-	toolbar.painter().rect_stroke(
+		.add(shadow.as_shape(toolbar_rect, crate::design::RADIUS_CONTROL));
+	toolbar.painter().rect(
 		toolbar_rect,
-		6.0,
+		crate::design::RADIUS_CONTROL,
+		colors.raised,
 		egui::Stroke::new(1.0, colors.border),
 		egui::StrokeKind::Inside,
 	);
@@ -1275,7 +1282,8 @@ impl TimelineView {
 				let link = state
 					.channel(message.channel)
 					.and_then(|channel| discord_url(channel, Some(id)));
-				let buttons = if react && !shift { 4 } else { 1 }
+				let has_quick = react && !shift;
+				let buttons = if has_quick { 4 } else { 1 }
 					+ 3 + usize::from(own)
 					+ if shift {
 						2 + usize::from(link.is_some())
@@ -1300,7 +1308,7 @@ impl TimelineView {
 				// while staying above adjacent rows and scroll-area drag surfaces.
 				let mut toolbar =
 					hover_toolbar_ui(ui, message.channel, toolbar_rect, clip, &colors);
-				if react && !shift {
+				if has_quick {
 					let quick = self.menu.quick(
 						state,
 						message,
@@ -1571,8 +1579,13 @@ impl TimelineView {
 				egui::Shape::rect_filled(
 					rect,
 					0.0,
-					crate::design::row_highlight(ui, colors.accent, 0.25),
+					crate::design::row_highlight(ui, colors.accent, 0.22),
 				),
+			);
+			ui.painter().rect_filled(
+				egui::Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height())),
+				0.0,
+				colors.accent,
 			);
 		}
 	}

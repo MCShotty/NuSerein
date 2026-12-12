@@ -287,13 +287,11 @@ impl Browser {
 				.wrap(),
 			);
 			ui.add_space(16.0);
-			let response = ui.add_sized(
-				[ui.available_width(), 36.0],
-				egui::TextEdit::singleline(&mut self.search)
-					.id_salt(("browse-channel-search", guild))
-					.hint_text(i18n::translate("browse-channels-search"))
-					.char_limit(100)
-					.margin(egui::vec2(12.0, 8.0)),
+			let response = design::search_input(
+				ui,
+				("browse-channel-search", guild),
+				&mut self.search,
+				"browse-channels-search",
 			);
 			if self.focus_search {
 				response.request_focus();
@@ -369,9 +367,11 @@ impl Browser {
 			ui.add_space(12.0);
 			egui::Frame::new()
 				.fill(colors.raised)
-				.corner_radius(8)
-				.inner_margin(egui::Margin::symmetric(12, 8))
+				.stroke(egui::Stroke::new(1.0, colors.border))
+				.corner_radius(design::RADIUS_CONTROL)
+				.inner_margin(egui::Margin::symmetric(12, 10))
 				.show(ui, |ui| {
+					ui.set_width(ui.available_width());
 					// The page's two independent switches need a visible unchecked state.
 					ui.visuals_mut().widgets.inactive.bg_stroke =
 						egui::Stroke::new(1.0, colors.muted);
@@ -418,8 +418,9 @@ impl Browser {
 				});
 			preference_feedback(ui, state, guild, None, commands);
 			if let Some(error) = self.edit_error {
+				ui.add_space(6.0);
+				design::notice(ui, design::Level::Error, error);
 				ui.horizontal_wrapped(|ui| {
-					ui.colored_label(colors.danger, i18n::translate(error));
 					if design::text_action(ui, "screen-body-refresh").clicked() {
 						commands.extend(state.refresh_channel_preferences(guild));
 						self.edit_error = None;
@@ -431,32 +432,31 @@ impl Browser {
 			}
 			if !state.channel_preferences_known(guild) {
 				ui.add_space(8.0);
-				ui.colored_label(
-					colors.warning,
-					i18n::translate("browse-channels-preferences-unavailable"),
+				design::notice(
+					ui,
+					design::Level::Warning,
+					"browse-channels-preferences-unavailable",
 				);
 			}
 			if self.import {
+				ui.add_space(8.0);
 				egui::Frame::new()
 					.fill(colors.raised)
-					.corner_radius(8)
+					.stroke(egui::Stroke::new(1.0, colors.border))
+					.corner_radius(design::RADIUS_CONTROL)
 					.inner_margin(egui::Margin::same(12))
 					.show(ui, |ui| {
+						ui.set_width(ui.available_width());
 						ui.label(i18n::translate("browse-channels-import-confirm"));
+						ui.add_space(6.0);
 						ui.horizontal(|ui| {
-							if ui
-								.add_enabled_ui(
-									state.personal_channel_controls_available(guild),
-									|ui| {
-										design::button(
-											ui,
-											"browse-channels-import-favorites",
-											design::ButtonKind::Primary,
-										)
-									},
-								)
-								.inner
-								.clicked()
+							if design::compact_button_enabled(
+								ui,
+								state.personal_channel_controls_available(guild),
+								"browse-channels-import-favorites",
+								design::ButtonKind::Primary,
+							)
+							.clicked()
 							{
 								action = state.personal_import_favorites(
 									guild,
@@ -464,7 +464,7 @@ impl Browser {
 								);
 								self.import = false;
 							}
-							if design::button(
+							if design::compact_button(
 								ui,
 								"channel-menu-show-cancel",
 								design::ButtonKind::Neutral,

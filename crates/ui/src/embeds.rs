@@ -102,10 +102,11 @@ fn link(
 	strong: bool,
 ) {
 	let target = url.and_then(external_url);
-	let mut text = RichText::new(label);
-	if strong {
-		text = text.strong();
-	}
+	let mut text = if strong {
+		crate::design::semibold(ui, label, 14.0)
+	} else {
+		RichText::new(label)
+	};
 	if target.is_some() {
 		text = text.color(ui.visuals().hyperlink_color);
 	}
@@ -1438,7 +1439,7 @@ pub fn show(
 			let frame = egui::Frame::new()
 				.fill(card_surface.fill(ui, colors.raised))
 				.stroke(crate::design::message_card_stroke(ui))
-				.corner_radius(5)
+				.corner_radius(crate::design::RADIUS_CONTROL)
 				.inner_margin(egui::Margin {
 					left: 15,
 					right: 12,
@@ -1829,8 +1830,8 @@ pub fn show(
 			ui.painter().rect_filled(
 				accent,
 				egui::CornerRadius {
-					nw: 5,
-					sw: 5,
+					nw: crate::design::RADIUS_CONTROL,
+					sw: crate::design::RADIUS_CONTROL,
 					ne: 0,
 					se: 0,
 				},
@@ -3659,7 +3660,7 @@ fn author_name(
 ) {
 	let url = url.and_then(external_url);
 	let response = ui.add(
-		egui::Label::new(RichText::new(name).size(14.0).strong().color(color))
+		egui::Label::new(crate::design::semibold(ui, name, 14.0).color(color))
 			.wrap()
 			.sense(if url.is_some() {
 				egui::Sense::click()
