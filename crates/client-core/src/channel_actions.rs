@@ -19,6 +19,10 @@ pub struct Edit {
 	pub topic: String,
 	pub slowmode: u32,
 	pub nsfw: bool,
+	/// Minutes of inactivity before new threads hide for Text/Announcement channels (`default_auto_archive_duration`).
+	pub auto_archive_duration: Option<u32>,
+	/// Editable channel kind for Text (`0`) <-> Announcement (`5`) conversion.
+	pub kind: Option<u8>,
 	pub overwrites: Vec<model::permissions::Overwrite>,
 	/// Forum and media channel settings; None for every other channel type.
 	pub forum: Option<Box<ForumEdit>>,
@@ -151,6 +155,10 @@ impl Edit {
 	pub fn valid(&self) -> bool {
 		self.forum.as_deref().is_none_or(ForumEdit::valid)
 			&& self.voice.as_deref().is_none_or(VoiceEdit::valid)
+			&& self
+				.auto_archive_duration
+				.is_none_or(|minutes| HIDE_AFTER.contains(&minutes))
+			&& self.kind.is_none_or(|kind| matches!(kind, 0 | 5))
 			&& valid_name(&self.name)
 			&& self.name.capacity() <= 400
 			&& self.topic.chars().count() <= 4096
@@ -179,6 +187,10 @@ pub fn valid_name(name: &str) -> bool {
 		&& name.chars().count() <= 100
 		&& name.len() <= 400
 		&& !name.chars().any(char::is_control)
+}
+pub fn valid_starter_message(message: &str) -> bool {
+	let trimmed = message.trim();
+	!trimmed.is_empty() && message.chars().count() <= 2000 && !message.contains('\0')
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mute {
@@ -219,7 +231,9 @@ pub enum CreateKind {
 	Text,
 	Voice,
 	Announcement,
+	Stage,
 	Forum,
+	Media,
 }
 impl CreateKind {
 	pub fn wire_kind(self) -> u8 {
@@ -227,7 +241,9 @@ impl CreateKind {
 			Self::Text => 0,
 			Self::Voice => 2,
 			Self::Announcement => 5,
+			Self::Stage => 13,
 			Self::Forum => 15,
+			Self::Media => 16,
 		}
 	}
 }
@@ -253,21 +269,31 @@ pub enum Action {
 		before: Edit,
 		after: Edit,
 	},
+	/// Sync a child channel's permission overwrites immediately to its parent category via PATCH /channels/{id}.
+	SyncCategoryPermissions,
 	Duplicate {
 		name: String,
 	},
 	Create {
 		name: String,
 		kind: CreateKind,
+		/// Absent inherits from anchor channel/category; Null forces top-level; Value picks a category.
+		parent: Patch<Id>,
+		/// Optional initial overwrites (for Private Channel creation with role/member access).
+		overwrites: Vec<model::permissions::Overwrite>,
 	},
 	/// Start a thread in this channel, optionally from one of its messages.
 	CreateThread {
 		name: String,
 		message: Option<Id>,
+		auto_archive_duration: u32,
+		starter_message: Option<String>,
 	},
 	CreatePrivateThread {
 		name: String,
 		invitable: bool,
+		auto_archive_duration: u32,
+		starter_message: Option<String>,
 	},
 	CreateCategory {
 		name: String,
@@ -306,6 +332,7 @@ impl Action {
 						.all(|(index, tag)| tag.0 != 0 && !tags[..index].contains(tag))
 			}
 			Self::Edit { before, after } => before.valid() && after.valid(),
+			Self::SyncCategoryPermissions => true,
 			Self::Move {
 				parent,
 				position,
@@ -318,13 +345,53 @@ impl Action {
 					&& shifts.capacity() <= 128
 					&& shifts.iter().all(|(id, pos)| id.0 != 0 && *pos >= 0)
 			}
-			Self::PostRename(name)
-			| Self::CreatePrivateThread { name, .. }
-			| Self::Duplicate { name }
-			| Self::Create { name, .. }
-			| Self::CreateCategory { name } => valid_name(name) && name.capacity() <= 400,
-			Self::CreateThread { name, message } => {
-				valid_name(name) && name.capacity() <= 400 && message.is_none_or(|id| id.0 != 0)
+			Self::Create {
+				name,
+				parent,
+				overwrites,
+				..
+			} => {
+				valid_name(name)
+					&& name.capacity() <= 400
+					&& !matches!(parent, Patch::Value(id) if id.0 == 0)
+					&& overwrites.len() <= model::permissions::MAX_OVERWRITES
+					&& overwrites.capacity() <= model::permissions::MAX_OVERWRITES
+					&& overwrites.iter().enumerate().all(|(index, row)| {
+						row.id.0 != 0
+							&& row.kind <= 1 && !overwrites[..index]
+							.iter()
+							.any(|other| other.id == row.id && other.kind == row.kind)
+					})
+			}
+			Self::PostRename(name) | Self::Duplicate { name } | Self::CreateCategory { name } => {
+				valid_name(name) && name.capacity() <= 400
+			}
+			Self::CreatePrivateThread {
+				name,
+				auto_archive_duration,
+				starter_message,
+				..
+			} => {
+				valid_name(name)
+					&& name.capacity() <= 400
+					&& HIDE_AFTER.contains(auto_archive_duration)
+					&& starter_message
+						.as_ref()
+						.is_none_or(|msg| valid_starter_message(msg) && msg.capacity() <= 8192)
+			}
+			Self::CreateThread {
+				name,
+				message,
+				auto_archive_duration,
+				starter_message,
+			} => {
+				valid_name(name)
+					&& name.capacity() <= 400
+					&& message.is_none_or(|id| id.0 != 0)
+					&& HIDE_AFTER.contains(auto_archive_duration)
+					&& starter_message.as_ref().is_none_or(|msg| {
+						message.is_none() && valid_starter_message(msg) && msg.capacity() <= 8192
+					})
 			}
 			Self::Mute(Mute::For(seconds)) | Self::PostMute(Mute::For(seconds)) => {
 				Mute::For(*seconds).valid()
@@ -724,8 +791,36 @@ impl State {
 		}
 		available & bits == bits
 	}
+	pub fn can_manage_guild_channels(&self, guild: Id) -> bool {
+		self.guild_permission(guild, MANAGE_CHANNELS)
+	}
+	/// Text (`0`) <-> Announcement (`5`) conversion requires `MANAGE_CHANNELS` and guild `NEWS` feature.
+	pub fn can_convert_announcement(&self, channel: Id) -> bool {
+		self.channel(channel).is_some_and(|c| {
+			matches!(c.kind, 0 | 5)
+				&& c.guild
+					.is_some_and(|guild| self.guild_has_feature(guild, model::GUILD_FEATURE_NEWS))
+		}) && self.can_manage_channel(channel)
+	}
+	/// Syncing a child channel to its parent category requires `MANAGE_CHANNELS` + `MANAGE_ROLES`.
+	pub fn can_sync_category_permissions(&self, channel: Id) -> bool {
+		let Some(source) = self.channel(channel) else {
+			return false;
+		};
+		let Some(guild) = source.guild else {
+			return false;
+		};
+		let Some(parent) = source.parent_id else {
+			return false;
+		};
+		self.channel(parent)
+			.is_some_and(|cat| cat.guild == Some(guild) && cat.kind == 4)
+			&& self.can_manage_channel_permissions(channel)
+	}
 	fn channel_edit_allowed(&self, channel: Id, before: &Edit, after: &Edit) -> bool {
-		let kind = self.channel(channel).map(|c| c.kind);
+		let source = self.channel(channel);
+		let kind = source.map(|c| c.kind);
+		let guild = source.and_then(|c| c.guild);
 		if before
 			.voice
 			.as_ref()
@@ -735,17 +830,35 @@ impl State {
 			let Some(voice) = &after.voice else {
 				return false;
 			};
+			let max_bitrate = guild.map_or(if kind == Some(13) { 64_000 } else { 384_000 }, |g| {
+				self.max_voice_bitrate(g, kind == Some(13))
+			});
 			if !matches!(kind, Some(2 | 13))
 				|| (kind == Some(13) && voice.bitrate > 64000)
-				|| (kind == Some(2) && voice.user_limit > 99)
+				|| (kind == Some(2)
+					&& (voice.user_limit > 99
+						|| (self.server_boost_tier(guild.unwrap_or(Id(0))).is_some()
+							&& voice.bitrate > max_bitrate)))
 			{
 				return false;
 			}
 		}
+		if before.auto_archive_duration != after.auto_archive_duration
+			&& (!matches!(kind, Some(0 | 5)) || after.auto_archive_duration.is_none())
+		{
+			return false;
+		}
+		if before.kind != after.kind
+			&& (!self.can_convert_announcement(channel) || !matches!(after.kind, Some(0 | 5)))
+		{
+			return false;
+		}
 		let overview = before.name != after.name
 			|| before.topic != after.topic
 			|| before.slowmode != after.slowmode
-			|| before.nsfw != after.nsfw;
+			|| before.nsfw != after.nsfw
+			|| before.auto_archive_duration != after.auto_archive_duration
+			|| before.kind != after.kind;
 		if before.topic != after.topic
 			&& after.topic.chars().count()
 				> if matches!(kind, Some(15 | 16)) {
@@ -877,6 +990,24 @@ impl State {
 					}
 					Action::Edit { before, after } => {
 						self.channel_edit_allowed(channel, before, after)
+					}
+					Action::SyncCategoryPermissions => self.can_sync_category_permissions(channel),
+					Action::Create {
+						parent, overwrites, ..
+					} => {
+						let parent_ok = match parent {
+							Patch::Absent | Patch::Null => true,
+							Patch::Value(id) => self.channel(*id).is_some_and(|cat| {
+								cat.guild == Some(guild)
+									&& cat.kind == 4 && self.can_manage_channel(*id)
+							}),
+						};
+						let overwrites_ok = overwrites.is_empty()
+							|| (self.can_manage_channel_permissions(channel)
+								&& overwrites.iter().all(|row| {
+									self.can_edit_channel_permission(channel, row.allow | row.deny)
+								}));
+						self.can_manage_channel(channel) && parent_ok && overwrites_ok
 					}
 					Action::Move {
 						parent,
@@ -1292,9 +1423,10 @@ impl State {
 						webhook,
 					},
 				) => target == destination && webhook.0 != 0,
-				(Action::Edit { .. }, Outcome::Channel { channel: c, .. }) => {
-					c.id == channel && c.guild == Some(guild)
-				}
+				(
+					Action::Edit { .. } | Action::SyncCategoryPermissions,
+					Outcome::Channel { channel: c, .. },
+				) => c.id == channel && c.guild == Some(guild),
 				(
 					Action::Duplicate { .. }
 					| Action::Create { .. }
@@ -1308,7 +1440,7 @@ impl State {
 						&& match &action {
 							Action::Create { kind, .. } => c.kind == kind.wire_kind(),
 							Action::CreateCategory { .. } => c.kind == 4,
-							Action::CreateThread { name, message } => {
+							Action::CreateThread { name, message, .. } => {
 								c.kind
 									== if self
 										.channel(channel)
@@ -1595,6 +1727,7 @@ impl State {
 						self.archived_thread = Some(target);
 					}
 					if let Some(p) = permissions.filter(|p| p.id == target && p.guild == guild) {
+						let synced = p.overwrites.clone();
 						self.apply(crate::Envelope {
 							generation: self.generation,
 							event: crate::Event::Permissions(crate::permissions::Event::Channel {
@@ -1603,6 +1736,13 @@ impl State {
 								overwrites: p.overwrites.map_or(Patch::Absent, Patch::Value),
 							}),
 						});
+						if matches!(action, Action::SyncCategoryPermissions)
+							&& let Some(rows) = synced
+							&& let Some((id, details)) = &mut self.channel_actions.details
+							&& *id == target
+						{
+							details.overwrites = rows;
+						}
 					}
 				}
 				if self.demo
@@ -1615,6 +1755,8 @@ impl State {
 					"Thread loaded"
 				} else if creating {
 					"Channel created"
+				} else if matches!(action, Action::SyncCategoryPermissions) {
+					"Permissions synced with category"
 				} else {
 					"Channel updated"
 				}
@@ -2098,6 +2240,8 @@ mod tests {
 				Action::CreatePrivateThread {
 					name: "Private".into(),
 					invitable: false,
+					auto_archive_duration: 4320,
+					starter_message: None,
 				},
 			)
 			.unwrap();
@@ -2224,6 +2368,8 @@ mod tests {
 					Action::CreateThread {
 						name: "Discussion".into(),
 						message: Some(Id(50)),
+						auto_archive_duration: 4320,
+						starter_message: None,
 					},
 				)
 				.unwrap();
@@ -2249,6 +2395,8 @@ mod tests {
 		let action = Action::CreatePrivateThread {
 			name: "Private".into(),
 			invitable: true,
+			auto_archive_duration: 4320,
+			starter_message: None,
 		};
 		let command = state.request_channel_action(Id(3), action.clone()).unwrap();
 		let Command::ChannelAction { request, .. } = &command else {
@@ -2351,7 +2499,13 @@ mod tests {
 	#[test]
 	fn creation_checks_kind_name_and_permissions() {
 		{
-			for kind in [CreateKind::Text, CreateKind::Voice, CreateKind::Forum] {
+			for kind in [
+				CreateKind::Text,
+				CreateKind::Voice,
+				CreateKind::Stage,
+				CreateKind::Forum,
+				CreateKind::Media,
+			] {
 				for response_kind in [kind.wire_kind(), 4] {
 					let mut state = state();
 					assert!(
@@ -2361,6 +2515,8 @@ mod tests {
 								Action::Create {
 									name: " ".into(),
 									kind,
+									parent: Patch::Absent,
+									overwrites: vec![],
 								}
 							)
 							.is_none()
@@ -2368,6 +2524,8 @@ mod tests {
 					let action = Action::Create {
 						name: "new".into(),
 						kind,
+						parent: Patch::Absent,
+						overwrites: vec![],
 					};
 					let command = state.request_channel_action(Id(3), action.clone()).unwrap();
 					let mut created = state.channels[0].clone();
@@ -3111,5 +3269,82 @@ mod voice_edit_tests {
 		assert!(state.channel_edit_allowed(Id(10), &before, &after));
 		after.topic.push('a');
 		assert!(!state.channel_edit_allowed(Id(10), &before, &after));
+	}
+
+	#[test]
+	fn wave_e_channel_creation_settings_and_thread_bounds() {
+		// Stage (13) and Media (16) creation with bounded private overwrites.
+		let overwrite = model::permissions::Overwrite {
+			id: Id(2),
+			kind: 0,
+			allow: 0,
+			deny: model::permissions::VIEW_CHANNEL,
+		};
+		assert_eq!(CreateKind::Stage.wire_kind(), 13);
+		assert_eq!(CreateKind::Media.wire_kind(), 16);
+		assert!(
+			Action::Create {
+				name: "town-hall".into(),
+				kind: CreateKind::Stage,
+				parent: model::Patch::Value(Id(5)),
+				overwrites: vec![overwrite],
+			}
+			.valid()
+		);
+		assert!(
+			Action::Create {
+				name: "showcase".into(),
+				kind: CreateKind::Media,
+				parent: model::Patch::Null,
+				overwrites: vec![],
+			}
+			.valid()
+		);
+		// Thread auto-archive durations and starter message bounds.
+		for mins in [60u32, 1440, 4320, 10080] {
+			assert!(
+				Action::CreatePrivateThread {
+					name: "Private".into(),
+					invitable: true,
+					auto_archive_duration: mins,
+					starter_message: Some("Hello team".into()),
+				}
+				.valid()
+			);
+		}
+		assert!(
+			!Action::CreatePrivateThread {
+				name: "Private".into(),
+				invitable: true,
+				auto_archive_duration: 999,
+				starter_message: None,
+			}
+			.valid()
+		);
+		// Boost-clamped voice max bitrate tiers.
+		let mut state = crate::community_admin::tests::state(MANAGE_CHANNELS);
+		let guild_id = state.guilds[0].id;
+		for (tier, expected) in [(0u8, 96_000), (1, 128_000), (2, 256_000), (3, 384_000)] {
+			state.apply(crate::Envelope {
+				generation: state.generation,
+				event: crate::Event::GuildChanged(model::GuildPatch {
+					id: guild_id,
+					banner: model::Patch::Absent,
+					boost_count: model::Patch::Absent,
+					boost_tier: model::Patch::Value(tier),
+					boost_progress_visible: model::Patch::Absent,
+					boost_tier_override: model::Patch::Absent,
+					boost_game_servers: model::Patch::Absent,
+					features_mask: model::Patch::Absent,
+					default_message_notifications: model::Patch::Absent,
+					name: model::Patch::Absent,
+					icon: model::Patch::Absent,
+				}),
+			});
+			assert_eq!(state.max_voice_bitrate(guild_id, false), expected);
+		}
+		assert_eq!(state.max_voice_bitrate(guild_id, true), 64_000);
+		// Category sync action is valid.
+		assert!(Action::SyncCategoryPermissions.valid());
 	}
 }

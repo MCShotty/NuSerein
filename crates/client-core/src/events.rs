@@ -20,6 +20,15 @@ pub enum Event {
 		channel: Option<Id>,
 		stage_ended: bool,
 	},
+	ActiveEvents {
+		guild: Id,
+		events: Vec<Id>,
+	},
+	ActiveEventChanged {
+		guild: Id,
+		event: Id,
+		active: bool,
+	},
 	CommunityFence(u64),
 	Polls(polls::Event),
 	Soundboard(soundboard::Event),
@@ -662,6 +671,7 @@ impl Event {
 					result.as_ref().map_or(0, |r| model::reaction_bytes(r))
 				}
 				Self::GuildJoined(guild) => guild.bytes(),
+				Self::ActiveEvents { events, .. } => events.capacity() * size_of::<Id>(),
 				Self::Invite { code, result } => {
 					code.capacity() + result.as_ref().map_or(0, |embed| embed.bytes())
 				}

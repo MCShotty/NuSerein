@@ -632,10 +632,13 @@ mod tests {
 			title: "Synthetic option".into(),
 			description: None,
 			emoji: None,
+			emoji_id: None,
+			emoji_animated: false,
 		};
 		let prompt = |id, in_onboarding, options| Prompt {
 			id: Id(id),
 			title: "Synthetic question".into(),
+			kind: 0,
 			single_select: true,
 			required: true,
 			in_onboarding,

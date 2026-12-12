@@ -25,8 +25,8 @@ pub fn community_state(stage: bool) -> State {
 	state.permissions.replace(permissions).unwrap();
 	let start = 1_800_000_000;
 	let events=vec![
-		ScheduledEvent {id:Id(91),guild,creator:Some(Id(1)),status:1,draft:EventDraft{name:"Community meetup".into(),description:"Bring your ideas for the next community project. This is synthetic offline content.".into(),entity_type:3,channel:None,location:"The community garden".into(),start,end:Some(start+3600),recurrence:None},exceptions:vec![],user_count:Some(18)},
-		ScheduledEvent {id:Id(92),guild,creator:Some(Id(1)),status:1,draft:EventDraft{name:"Weekly community conversations".into(),description:"A recurring conversation with speakers and an audience. Join to listen, or request to speak.".into(),entity_type:1,channel:Some(Id(90)),location:String::new(),start:start+86400,end:Some(start+90000),recurrence:Some(Recurrence {start:start+86400,end:None,frequency:2,interval:1,by_weekday:vec![5],by_n_weekday:vec![],by_month:vec![],by_month_day:vec![],by_year_day:vec![],count:None})},exceptions:vec![],user_count:Some(42)},
+		ScheduledEvent {id:Id(91),guild,creator:Some(Id(1)),status:1,draft:EventDraft{name:"Community meetup".into(),description:"Bring your ideas for the next community project. This is synthetic offline content.".into(),entity_type:3,channel:None,location:"The community garden".into(),start,end:Some(start+3600),recurrence:None,image:model::Patch::Absent},image:None,exceptions:vec![],user_count:Some(18)},
+		ScheduledEvent {id:Id(92),guild,creator:Some(Id(1)),status:1,draft:EventDraft{name:"Weekly community conversations".into(),description:"A recurring conversation with speakers and an audience. Join to listen, or request to speak.".into(),entity_type:1,channel:Some(Id(90)),location:String::new(),start:start+86400,end:Some(start+90000),recurrence:Some(Recurrence {start:start+86400,end:None,frequency:2,interval:1,by_weekday:vec![5],by_n_weekday:vec![],by_month:vec![],by_month_day:vec![],by_year_day:vec![],count:None}),image:model::Patch::Absent},image:None,exceptions:vec![],user_count:Some(42)},
 	];
 	state.community.events = Some(EventPage {
 		guild,

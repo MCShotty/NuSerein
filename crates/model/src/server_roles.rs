@@ -261,6 +261,7 @@ impl Edit {
 		}
 	}
 }
+pub const MAX_BULK_ROLE_MEMBERS: usize = 25;
 #[derive(Clone)]
 pub enum Action {
 	Load,
@@ -279,6 +280,10 @@ pub enum Action {
 		role: Option<Id>,
 		query: Query,
 	},
+	AddMembers {
+		role: Id,
+		users: Vec<Id>,
+	},
 }
 impl Action {
 	pub fn write(&self) -> bool {
@@ -294,12 +299,23 @@ impl Action {
 			Self::Delete(id) => id.0 != 0,
 			Self::Move { id, position } => id.0 != 0 && (1..=4096).contains(position),
 			Self::Members { role, query } => role.is_none_or(|role| role.0 != 0) && query.valid(),
+			Self::AddMembers { role, users } => {
+				role.0 != 0
+					&& !users.is_empty()
+					&& users.len() <= MAX_BULK_ROLE_MEMBERS
+					&& users.capacity() <= MAX_BULK_ROLE_MEMBERS
+					&& users
+						.iter()
+						.enumerate()
+						.all(|(index, user)| user.0 != 0 && !users[..index].contains(user))
+			}
 		}
 	}
 	pub fn normalize(&mut self) {
 		match self {
 			Self::Create(edit) | Self::Edit { edit, .. } => edit.normalize(),
 			Self::Members { query, .. } => query.search.shrink_to_fit(),
+			Self::AddMembers { users, .. } => users.shrink_to_fit(),
 			_ => {}
 		}
 	}
@@ -313,6 +329,10 @@ pub enum Result {
 		role: Option<Id>,
 		page: Members,
 	},
+	MembersAdded {
+		role: Id,
+		users: Vec<Id>,
+	},
 }
 impl Result {
 	pub fn bytes(&self) -> usize {
@@ -320,6 +340,7 @@ impl Result {
 			+ match self {
 				Self::Catalog { catalog, .. } => catalog.bytes(),
 				Self::Members { page, .. } => page.bytes(),
+				Self::MembersAdded { users, .. } => users.capacity() * size_of::<Id>(),
 			}
 	}
 	pub fn valid(&self) -> bool {
@@ -329,6 +350,14 @@ impl Result {
 					&& selected.is_none_or(|id| catalog.items.iter().any(|role| role.id == id))
 			}
 			Self::Members { role, page } => role.is_none_or(|role| role.0 != 0) && page.valid(),
+			Self::MembersAdded { role, users } => {
+				role.0 != 0
+					&& users.len() <= MAX_BULK_ROLE_MEMBERS
+					&& users
+						.iter()
+						.enumerate()
+						.all(|(index, user)| user.0 != 0 && !users[..index].contains(user))
+			}
 		}
 	}
 }

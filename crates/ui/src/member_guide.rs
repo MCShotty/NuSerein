@@ -78,6 +78,178 @@ fn welcome_authors(
 	});
 }
 
+fn render_guide_content(
+	ui: &mut egui::Ui,
+	state: &State,
+	guild: Id,
+	snapshot: Option<&model::member_guide::Snapshot>,
+	avatars: &mut Avatars,
+	visit: &mut Option<Id>,
+) {
+	if let Some(error) = state.member_guide.error {
+		dialog::notice(ui, dialog::Level::Error, error);
+	}
+	if state.member_guide.pending {
+		ui.add(crate::design::Busy::new());
+	}
+	if let Some(snapshot) = snapshot {
+		if !snapshot.guide.enabled {
+			ui.label(i18n::translate("member-guide-unavailable"));
+			return;
+		}
+		let welcome = snapshot.guide.message.replace(
+			"[@username]",
+			state.user.as_ref().map_or("member", |u| &u.name),
+		);
+		if let Some(hash) = &snapshot.guide.header {
+			avatars.show_guide_header(ui, guild, hash, state.demo);
+		}
+		welcome_authors(ui, state, guild, &snapshot.guide.authors, avatars);
+		ui.heading(welcome);
+		design::section(ui, "community-new-member-actions", None);
+		for action in &snapshot.guide.actions {
+			ui.push_id(action.channel, |ui| {
+				design::card(ui, |ui| {
+					crate::community_admin::guide_icon(ui, avatars, action, false, state.demo);
+					let done = snapshot.completed.contains(&action.channel);
+					ui.strong(format!("{} {}", if done { "✓" } else { "○" }, action.title));
+					ui.label(&action.description);
+					if ui
+						.add_enabled(
+							state.can_view(action.channel),
+							egui::Button::new(i18n::translate(if action.action == 1 {
+								"member-guide-chat"
+							} else {
+								"member-guide-view"
+							})),
+						)
+						.clicked()
+					{
+						*visit = Some(action.channel);
+					}
+				});
+			});
+		}
+		design::section(ui, "community-resource-channels", None);
+		for resource in &snapshot.guide.resources {
+			ui.push_id(resource.channel, |ui| {
+				design::card(ui, |ui| {
+					crate::community_admin::guide_icon(ui, avatars, resource, true, state.demo);
+					ui.strong(&resource.title);
+					ui.label(&resource.description);
+					if ui
+						.add_enabled(
+							state.can_view(resource.channel),
+							egui::Button::new(i18n::translate("member-guide-view")),
+						)
+						.clicked()
+					{
+						*visit = Some(resource.channel);
+					}
+				});
+			});
+		}
+	} else if !state.member_guide.pending {
+		ui.label(i18n::translate("member-guide-unavailable"));
+	}
+}
+
+/// Render the Server Guide inline inside the main content pane when opened for the active server.
+pub(super) fn show_inline(
+	ui: &mut egui::Ui,
+	state: &mut State,
+	avatars: &mut Avatars,
+	commands: &mut Vec<Command>,
+) {
+	if let Some(command) = state.continue_member_guide() {
+		commands.push(command);
+	}
+	if !state.member_guide.open {
+		return;
+	}
+	let Some(guild) = state.member_guide.guild else {
+		return;
+	};
+	let name = state
+		.guild(guild)
+		.map_or_else(String::new, |g| g.name.clone());
+	let snapshot = state.member_guide.snapshot.clone();
+	let mut visit = None;
+	let mut close = false;
+	let mut reload = false;
+	let colors = design::palette(ui);
+	let available = ui.available_rect_before_wrap();
+	ui.set_min_size(available.size());
+	let margin = if available.width() < 500.0 {
+		16.0
+	} else {
+		28.0
+	};
+	let width = (available.width() - margin * 2.0).clamp(120.0, 960.0);
+	let rect = egui::Rect::from_min_max(
+		egui::pos2(available.center().x - width * 0.5, available.top() + 20.0),
+		egui::pos2(
+			available.center().x + width * 0.5,
+			available.bottom() - 12.0,
+		),
+	);
+	ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+		ui.horizontal(|ui| {
+			if crate::icons::button(
+				ui,
+				crate::icons::Icon::ArrowLeft,
+				32.0,
+				&i18n::translate("browse-channels-back"),
+			)
+			.clicked()
+			{
+				close = true;
+			}
+			ui.vertical(|ui| {
+				ui.label(
+					design::semibold(ui, i18n::translate("community-guide"), 22.0)
+						.color(colors.text_strong),
+				);
+				if !name.is_empty() {
+					ui.label(egui::RichText::new(&name).size(13.0).color(colors.muted));
+				}
+			});
+			ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+				if ui
+					.add_enabled(
+						!state.member_guide.pending,
+						egui::Button::new(i18n::translate("community-reload")),
+					)
+					.clicked()
+				{
+					reload = true;
+				}
+			});
+		});
+		ui.add_space(8.0);
+		ui.separator();
+		ui.add_space(8.0);
+		egui::ScrollArea::vertical()
+			.id_salt(("member-server-guide-inline", guild.0))
+			.auto_shrink([false, false])
+			.show(ui, |ui| {
+				ui.spacing_mut().item_spacing.y = 8.0;
+				render_guide_content(ui, state, guild, snapshot.as_ref(), avatars, &mut visit);
+			});
+	});
+	if reload && let Some(command) = state.request_member_guide(Action::Load) {
+		commands.push(command);
+	}
+	if let Some(channel) = visit
+		&& let Some(command) = state.visit_server_guide_channel(channel)
+	{
+		commands.push(command);
+	}
+	if close {
+		state.close_server_guide();
+	}
+}
+
 pub(super) fn show(
 	ctx: &egui::Context,
 	state: &mut State,
@@ -105,80 +277,7 @@ pub(super) fn show(
 		.width(680.0)
 		.show(ctx, |d| {
 			d.scroll(190.0, |ui| {
-				if let Some(error) = state.member_guide.error {
-					dialog::notice(ui, dialog::Level::Error, error);
-				}
-				if state.member_guide.pending {
-					ui.add(crate::design::Busy::new());
-				}
-				if let Some(snapshot) = &snapshot {
-					if !snapshot.guide.enabled {
-						ui.label(i18n::translate("member-guide-unavailable"));
-						return;
-					}
-					let welcome = snapshot.guide.message.replace(
-						"[@username]",
-						state.user.as_ref().map_or("member", |u| &u.name),
-					);
-					if let Some(hash) = &snapshot.guide.header {
-						avatars.show_guide_header(ui, guild, hash, state.demo);
-					}
-					welcome_authors(ui, state, guild, &snapshot.guide.authors, avatars);
-					ui.heading(welcome);
-					design::section(ui, "community-new-member-actions", None);
-					for action in &snapshot.guide.actions {
-						ui.push_id(action.channel, |ui| {
-							design::card(ui, |ui| {
-								crate::community_admin::guide_icon(
-									ui, avatars, action, false, state.demo,
-								);
-								let done = snapshot.completed.contains(&action.channel);
-								ui.strong(format!(
-									"{} {}",
-									if done { "✓" } else { "○" },
-									action.title
-								));
-								ui.label(&action.description);
-								if ui
-									.add_enabled(
-										state.can_view(action.channel),
-										egui::Button::new(i18n::translate(if action.action == 1 {
-											"member-guide-chat"
-										} else {
-											"member-guide-view"
-										})),
-									)
-									.clicked()
-								{
-									visit = Some(action.channel);
-								}
-							});
-						});
-					}
-					design::section(ui, "community-resource-channels", None);
-					for resource in &snapshot.guide.resources {
-						ui.push_id(resource.channel, |ui| {
-							design::card(ui, |ui| {
-								crate::community_admin::guide_icon(
-									ui, avatars, resource, true, state.demo,
-								);
-								ui.strong(&resource.title);
-								ui.label(&resource.description);
-								if ui
-									.add_enabled(
-										state.can_view(resource.channel),
-										egui::Button::new(i18n::translate("member-guide-view")),
-									)
-									.clicked()
-								{
-									visit = Some(resource.channel);
-								}
-							});
-						});
-					}
-				} else if !state.member_guide.pending {
-					ui.label(i18n::translate("member-guide-unavailable"));
-				}
+				render_guide_content(ui, state, guild, snapshot.as_ref(), avatars, &mut visit);
 			});
 			d.footer(|ui| {
 				close =

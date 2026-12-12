@@ -18,6 +18,8 @@ fn option(id: u64, emoji: &str, title: &str, description: Option<&str>) -> Promp
 		title: title.into(),
 		description: description.map(Into::into),
 		emoji: Some(emoji.into()),
+		emoji_id: None,
+		emoji_animated: false,
 	}
 }
 
@@ -28,6 +30,7 @@ pub fn onboarding() -> Onboarding {
 			Prompt {
 				id: Id(9001),
 				title: "What brings you here?".into(),
+				kind: 0,
 				single_select: true,
 				required: true,
 				in_onboarding: true,
@@ -40,6 +43,7 @@ pub fn onboarding() -> Onboarding {
 			Prompt {
 				id: Id(9002),
 				title: "Pick your topics".into(),
+				kind: 0,
 				single_select: false,
 				required: false,
 				in_onboarding: true,
@@ -53,6 +57,7 @@ pub fn onboarding() -> Onboarding {
 			Prompt {
 				id: Id(9003),
 				title: "Notification style".into(),
+				kind: 1,
 				single_select: true,
 				required: false,
 				in_onboarding: false,

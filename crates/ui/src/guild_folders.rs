@@ -95,6 +95,12 @@ impl FolderUi {
 		}
 		self.key = None;
 	}
+	fn close_all(&mut self) {
+		for id in std::mem::take(&mut self.expanded) {
+			self.closing.insert(id);
+		}
+		self.key = None;
+	}
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Placement {
@@ -105,6 +111,7 @@ enum Placement {
 enum Edit {
 	Drop(Item, Item, Placement),
 	Outside(Id),
+	NewFolder(Id),
 	Dissolve(u64),
 	Customize(u64, String, u32),
 }
@@ -144,6 +151,20 @@ fn edit(settings: &mut Settings, edit: Edit) {
 				f.guild_ids.retain(|g| *g != id);
 			}
 			settings.folders.push(standalone(id));
+		}
+		Edit::NewFolder(id) => {
+			for f in &mut settings.folders {
+				f.guild_ids.retain(|g| *g != id);
+			}
+			let next_id = (1..=u32::MAX as u64)
+				.find(|fid| !settings.folders.iter().any(|f| f.id == Some(*fid)))
+				.unwrap();
+			settings.folders.push(Folder {
+				id: Some(next_id),
+				guild_ids: vec![id],
+				name: None,
+				color: Some(design::DEFAULT_PRIMARY_RGB),
+			});
 		}
 		Edit::Drop(source, target, placement) => {
 			if source == target {
@@ -621,17 +642,31 @@ impl MessagingUi {
 							// The invite dialog belongs to the active server, so choosing it
 							// from the rail also opens that server, like settings do.
 							let invite = self.server_menu.invite_item(ui, state, id);
-							if invite {
-								self.guild = Some(id);
-							}
 							self.server_menu.read_item(ui, state, id);
 							ui.separator();
+							let boost = self.server_menu.boost_item(ui, state, id);
 							let settings = self.server_menu.settings_item(ui, state, id);
+							let create_channel =
+								self.server_menu.create_channel_item(ui, state, id);
+							let create_category =
+								self.server_menu.create_category_item(ui, state, id);
+							let create_event = self.server_menu.create_event_item(ui, state, id);
 							self.server_menu.force_sync_item(ui, state, id);
+							ui.separator();
+							self.server_menu.show_all_item(ui, state, id);
+							self.server_menu.hide_muted_item(ui, state, id);
 							let notifications = self.server_menu.notifications_item(ui, state, id);
 							self.server_menu.mute_item(ui, state, id);
+							self.server_menu.privacy_item(ui, state, id);
+							self.server_menu.profile_item(ui, state, id);
+							ui.separator();
+							self.server_menu.copy_id_item(ui, id);
 							let leave = self.server_menu.leave_item(ui, state, id);
-							if settings || notifications || leave {
+							if invite
+								|| boost || settings || create_channel
+								|| create_category || create_event
+								|| notifications || leave
+							{
 								self.guild = Some(id);
 							}
 							ui.separator();
@@ -646,6 +681,20 @@ impl MessagingUi {
 								})
 								.map_or(&[][..], |folder| folder.guild_ids.as_slice());
 							self.server_menu.folder_read_item(ui, state, guilds);
+							self.server_menu.folder_mute_item(ui, state, guilds);
+							if ui
+								.add_enabled(
+									!self.folder_ui.expanded.is_empty(),
+									egui::Button::new(crate::i18n::translate(
+										"guild-folders-close-all",
+									)),
+								)
+								.clicked()
+							{
+								self.folder_ui.close_all();
+								self.expanded_folders.clear();
+								ui.close();
+							}
 							ui.separator();
 						}
 						if ui
@@ -693,15 +742,78 @@ impl MessagingUi {
 								}
 							}
 							Item::Server(id) => {
-								if ui
-									.button(crate::i18n::translate(
-										"guild-folders-server-folders-move-outside-folders",
-									))
-									.clicked()
-								{
-									change = Some(Edit::Outside(id));
-									ui.close();
-								}
+								ui.menu_button(
+									crate::i18n::translate("guild-folders-move-to"),
+									|ui| {
+										let in_folder = state
+											.guild_folders
+											.as_ref()
+											.and_then(|s| {
+												s.folders.iter().find(|f| f.guild_ids.contains(&id))
+											})
+											.and_then(|f| f.id);
+										if ui
+											.selectable_label(
+												in_folder.is_none(),
+												crate::i18n::translate(
+													"guild-folders-server-folders-move-outside-folders",
+												),
+											)
+											.clicked()
+										{
+											change = Some(Edit::Outside(id));
+											ui.close();
+										}
+										if ui
+											.button(crate::i18n::translate(
+												"guild-folders-move-new-folder",
+											))
+											.clicked()
+										{
+											change = Some(Edit::NewFolder(id));
+											ui.close();
+										}
+										if let Some(settings) = &state.guild_folders {
+											let default_name = crate::i18n::translate(
+												"guild-folders-server-folder",
+											);
+											let existing: Vec<_> = settings
+												.folders
+												.iter()
+												.filter_map(|f| {
+													f.id.map(|fid| {
+														(
+															fid,
+															f.name
+																.as_deref()
+																.unwrap_or(&default_name)
+																.to_owned(),
+														)
+													})
+												})
+												.collect();
+											if !existing.is_empty() {
+												ui.separator();
+											}
+											for (fid, fname) in existing {
+												if ui
+													.selectable_label(
+														in_folder == Some(fid),
+														&fname,
+													)
+													.clicked()
+												{
+													change = Some(Edit::Drop(
+														item,
+														Item::Folder(fid),
+														Placement::Inside,
+													));
+													ui.close();
+												}
+											}
+										}
+									},
+								);
 								ui.menu_button(
 									crate::i18n::translate(
 										"guild-folders-server-folders-group-with-server",
@@ -1532,5 +1644,27 @@ mod tests {
 		state.guild_folders = None;
 		render(&mut view, &mut state, vec![]);
 		assert!(view.folder_ui.editor.is_none());
+	}
+
+	#[test]
+	fn close_all_collapses_folders_and_move_to_folder_updates_settings() {
+		let mut ui = FolderUi::default();
+		ui.expanded.insert(7);
+		ui.expanded.insert(9);
+		assert_eq!(ui.expanded.len(), 2);
+		ui.close_all();
+		assert!(ui.expanded.is_empty());
+
+		let mut settings = Settings {
+			folders: vec![standalone(Id(1)), standalone(Id(2))],
+			..Default::default()
+		};
+		edit(
+			&mut settings,
+			Edit::Drop(Item::Server(Id(1)), Item::Server(Id(2)), Placement::Inside),
+		);
+		assert_eq!(settings.folders.len(), 1);
+		assert_eq!(settings.folders[0].guild_ids, vec![Id(2), Id(1)]);
+		assert!(settings.valid());
 	}
 }

@@ -21,6 +21,7 @@ impl Desktop {
 		self.create_server_icon.cancel();
 		self.profile_avatar.cancel();
 		self.server_icon.cancel();
+		self.event_cover.cancel();
 		self.emoji_upload.cancel();
 		self.sticker_upload.cancel();
 		self.sound_upload.cancel();
@@ -117,6 +118,7 @@ impl Desktop {
 		self.create_server_icon.cancel();
 		self.profile_avatar.cancel();
 		self.server_icon.cancel();
+		self.event_cover.cancel();
 		self.emoji_upload.cancel();
 		self.sticker_upload.cancel();
 		self.sound_upload.cancel();

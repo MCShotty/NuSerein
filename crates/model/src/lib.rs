@@ -6,8 +6,11 @@ mod users;
 pub use users::{AccountKind, GuildAvatar, SavedAccount, User, valid_avatar_hash};
 mod navigation;
 pub use navigation::{
-	Channel, ChannelPatch, ExpressionCatalog, Guild, GuildPatch, InvitePreview,
-	MAX_CHANNEL_TOPIC_CHARS, MAX_SLOWMODE_SECONDS, MAX_USER_LIMIT,
+	CHANNEL_FLAG_PINNED, Channel, ChannelPatch, ExpressionCatalog, GUILD_FEATURE_ANIMATED_BANNER,
+	GUILD_FEATURE_BANNER, GUILD_FEATURE_COMMUNITY, GUILD_FEATURE_INVITE_SPLASH, GUILD_FEATURE_NEWS,
+	GUILD_FEATURE_PREMIUM_TIER_3_OVERRIDE, GUILD_FEATURE_SERVER_GUIDE, GUILD_FEATURE_VANITY_URL,
+	GUILD_FEATURE_VIP_REGIONS, Guild, GuildPatch, InvitePreview, MAX_CHANNEL_TOPIC_CHARS,
+	MAX_SLOWMODE_SECONDS, MAX_USER_LIMIT, guild_features_mask,
 };
 mod messages;
 pub use messages::{
@@ -78,6 +81,7 @@ mod reading_preferences;
 pub mod server_access;
 pub mod server_admin;
 pub mod server_audit_log;
+pub mod server_extras;
 pub mod server_integrations;
 pub mod server_invites;
 pub mod server_profile;

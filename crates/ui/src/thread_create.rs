@@ -9,6 +9,8 @@ struct Request {
 	/// The message the thread hangs off, when it was started from one.
 	message: Option<Id>,
 	name: String,
+	auto_archive_duration: u16,
+	starter_message: String,
 	submitted: Option<u64>,
 	private: bool,
 	invitable: bool,
@@ -55,6 +57,8 @@ impl ThreadCreateUi {
 			view: state.selected,
 			message,
 			name: name.chars().take(100).collect(),
+			auto_archive_duration: 1440,
+			starter_message: String::new(),
 			submitted: None,
 			private: message.is_none()
 				&& !state.can_create_thread(channel)
@@ -149,6 +153,42 @@ impl ThreadCreateUi {
 				)
 				.labelled_by(label.id);
 				request.name.shrink_to_fit();
+				ui.add_space(6.0);
+				dialog::label(ui, "thread-create-auto-archive");
+				let archive_label = |minutes: u16| match minutes {
+					60 => crate::i18n::translate("channel-auto-archive-1h"),
+					1440 => crate::i18n::translate("channel-auto-archive-24h"),
+					4320 => crate::i18n::translate("channel-auto-archive-3d"),
+					_ => crate::i18n::translate("channel-auto-archive-1w"),
+				};
+				egui::ComboBox::from_id_salt(("thread-create-archive", channel))
+					.selected_text(archive_label(request.auto_archive_duration))
+					.width(ui.available_width())
+					.show_ui(ui, |ui| {
+						for minutes in [60u16, 1440, 4320, 10080] {
+							ui.selectable_value(
+								&mut request.auto_archive_duration,
+								minutes,
+								archive_label(minutes),
+							);
+						}
+					});
+				if request.message.is_none() {
+					ui.add_space(6.0);
+					let starter_label = dialog::label(ui, "thread-create-starter-message");
+					dialog::input(
+						ui,
+						egui::TextEdit::multiline(&mut request.starter_message)
+							.desired_rows(3)
+							.desired_width(f32::INFINITY)
+							.char_limit(2000)
+							.hint_text(crate::i18n::translate(
+								"thread-create-starter-message-hint",
+							)),
+					)
+					.labelled_by(starter_label.id);
+					request.starter_message.shrink_to_fit();
+				}
 				if let Some(error) = state
 					.channel_action_status(channel)
 					.filter(|_| !state.channel_action_succeeded(channel))
@@ -170,15 +210,22 @@ impl ThreadCreateUi {
 						if dialog::action(ui, "thread-create-show-create", dialog::Action::Primary)
 							.clicked()
 						{
+							let starter = (request.message.is_none()
+								&& !request.starter_message.trim().is_empty())
+							.then(|| request.starter_message.trim().to_owned());
 							let action = if request.private {
 								Action::CreatePrivateThread {
 									name: request.name.trim().to_owned(),
 									invitable: request.invitable,
+									auto_archive_duration: u32::from(request.auto_archive_duration),
+									starter_message: starter,
 								}
 							} else {
 								Action::CreateThread {
 									name: request.name.trim().to_owned(),
 									message: request.message,
+									auto_archive_duration: u32::from(request.auto_archive_duration),
+									starter_message: starter,
 								}
 							};
 							if let Some(command) = state.request_channel_action(channel, action) {
@@ -298,7 +345,7 @@ mod tests {
 				commands.as_slice(),
 				[Command::ChannelAction {
 					channel: Id(20),
-					action: Action::CreatePrivateThread { name, invitable: true },
+					action: Action::CreatePrivateThread { name, invitable: true, .. },
 					..
 				}] if name == "Private planning"
 			));

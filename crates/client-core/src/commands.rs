@@ -153,6 +153,8 @@ pub enum Command {
 		parent: Id,
 		guild: Id,
 		offset: usize,
+		name: Option<String>,
+		tag: Option<Id>,
 		request: u64,
 	},
 	Archives {

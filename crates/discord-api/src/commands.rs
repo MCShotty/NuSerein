@@ -254,10 +254,11 @@ impl DiscordApi {
 				result: self.channel_action(guild, channel, &action).await,
 			}),
 			Command::ServerAction { action, request } => {
+				let result = self.server_action(action.clone()).await;
 				Event::ServerAction(client_core::server_actions::Event::Written {
 					action,
 					request,
-					result: self.server_action(action).await,
+					result,
 				})
 			}
 			Command::UserAction {
@@ -348,9 +349,13 @@ impl DiscordApi {
 				parent,
 				guild,
 				offset,
+				name,
+				tag,
 				request,
 			} => {
-				let result = self.forum_posts(parent, guild, offset).await;
+				let result = self
+					.forum_posts(parent, guild, offset, name.as_deref(), tag)
+					.await;
 				Event::ForumPosts {
 					parent,
 					request,

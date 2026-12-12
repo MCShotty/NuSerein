@@ -91,6 +91,8 @@ struct EventDto {
 	#[serde(default)]
 	user_count: Option<u32>,
 	#[serde(default)]
+	image: Option<String>,
+	#[serde(default)]
 	recurrence_rule: Option<RecurrenceDto>,
 }
 impl EventDto {
@@ -103,6 +105,7 @@ impl EventDto {
 			guild,
 			creator: self.creator_id,
 			status: self.status,
+			image: self.image.filter(|h| model::valid_avatar_hash(h)),
 			exceptions: self
 				.guild_scheduled_event_exceptions
 				.into_iter()
@@ -125,6 +128,7 @@ impl EventDto {
 					.map(timestamp)
 					.transpose()?,
 				recurrence: self.recurrence_rule.map(RecurrenceDto::model).transpose()?,
+				image: model::Patch::Absent,
 			},
 		};
 		event
@@ -161,6 +165,52 @@ pub fn events(bytes: &[u8], guild: Id) -> Result<EventPage, &'static str> {
 	page.valid()
 		.then_some(page)
 		.ok_or("events exceed retained budget")
+}
+#[derive(Deserialize)]
+struct EventUserMemberDto {
+	#[serde(default)]
+	nick: Option<String>,
+}
+#[derive(Deserialize)]
+struct EventUserDto {
+	#[serde(default)]
+	guild_scheduled_event_id: Option<Id>,
+	user: crate::UserDto,
+	#[serde(default)]
+	member: Option<EventUserMemberDto>,
+}
+/// Decode `GET /guilds/{guild}/scheduled-events/{event}/users?with_member=true&limit=100` (`[documented]`).
+pub fn event_users(bytes: &[u8], event: Id) -> Result<Vec<EventUser>, &'static str> {
+	if bytes.len() > 256 * 1024 {
+		return Err("event users response exceeds limit");
+	}
+	let rows = crate::decode::<crate::permissions::List<EventUserDto, MAX_EVENT_USERS>>(bytes)
+		.map_err(|_| "invalid event users response")?
+		.0;
+	let mut out = Vec::with_capacity(rows.len());
+	for row in rows {
+		if row.guild_scheduled_event_id.is_some_and(|id| id != event) {
+			return Err("event users scope mismatch");
+		}
+		let user = row.user.into_model();
+		if out
+			.iter()
+			.any(|existing: &EventUser| existing.user.id == user.id)
+		{
+			continue;
+		}
+		let nick = row
+			.member
+			.and_then(|m| m.nick)
+			.map(|n| n.trim().chars().take(64).collect::<String>())
+			.filter(|n| !n.is_empty());
+		let entry = EventUser { user, nick };
+		if !entry.valid() {
+			return Err("invalid event user entry");
+		}
+		out.push(entry);
+	}
+	Ok(out)
 }
 #[derive(Deserialize)]
 struct ExceptionDto {
@@ -360,6 +410,18 @@ pub fn event_body(after: &EventDraft, before: Option<&EventDraft>) -> Result<Val
 				.unwrap_or(Value::Null),
 		);
 	}
+	match &after.image {
+		model::Patch::Value(uri) => {
+			if !crate::group_actions::valid_image_data_uri(uri, 512) {
+				return Err("invalid event cover image");
+			}
+			body.insert("image".into(), Value::String(uri.clone()));
+		}
+		model::Patch::Null => {
+			body.insert("image".into(), Value::Null);
+		}
+		model::Patch::Absent => {}
+	}
 	Ok(Value::Object(body))
 }
 /// This read never retains session IDs and never grants microphone consent.
@@ -484,5 +546,39 @@ mod tests {
 			);
 			assert!(stage_voice(bytes.as_bytes(), Id(10), Id(21), Id(2)).is_err());
 		}
+	}
+
+	#[test]
+	fn event_cover_image_and_interested_users_decode() {
+		let hash = "a".repeat(32);
+		let raw = json!({
+			"id": "44",
+			"guild_id": "10",
+			"name": "Community Night",
+			"scheduled_start_time": "2030-01-01T10:00:00Z",
+			"scheduled_end_time": "2030-01-01T11:00:00Z",
+			"privacy_level": 2,
+			"status": 2,
+			"entity_type": 3,
+			"entity_metadata": {"location": "Hall A"},
+			"image": hash,
+		})
+		.to_string();
+		let ev = event(raw.as_bytes(), Id(10)).unwrap();
+		assert_eq!(ev.image.as_deref(), Some(hash.as_str()));
+		assert_eq!(ev.status, 2);
+
+		let users_raw = json!([
+			{
+				"guild_scheduled_event_id": "44",
+				"user": {"id": "7", "username": "alex", "global_name": "Alex"},
+				"member": {"nick": "Captain Alex"}
+			}
+		])
+		.to_string();
+		let users = event_users(users_raw.as_bytes(), Id(44)).unwrap();
+		assert_eq!(users.len(), 1);
+		assert_eq!(users[0].user.id, Id(7));
+		assert_eq!(users[0].nick.as_deref(), Some("Captain Alex"));
 	}
 }

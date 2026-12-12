@@ -183,6 +183,7 @@ pub enum Action {
 		scope: Option<Id>,
 		channel: Id,
 		name: String,
+		avatar: Option<String>,
 	},
 	EditWebhook {
 		scope: Option<Id>,
@@ -233,11 +234,16 @@ impl Action {
 				channel,
 				name,
 				scope,
+				avatar,
 			} => {
 				scope.is_none_or(|scope| scope == *channel)
 					&& channel.0 != 0
 					&& name.capacity() <= 320
 					&& valid_webhook_name(name)
+					&& avatar.as_ref().is_none_or(|data| {
+						data.capacity() <= crate::server_admin::MAX_IMAGE_URI
+							&& data.starts_with("data:image/png;base64,")
+					})
 			}
 			Self::EditWebhook {
 				webhook,
@@ -280,7 +286,12 @@ impl Action {
 		{
 			data.shrink_to_fit();
 		}
-		if let Self::CreateWebhook { name, .. } | Self::EditWebhook { name, .. } = self {
+		if let Self::CreateWebhook { name, avatar, .. } = self {
+			name.shrink_to_fit();
+			if let Some(data) = avatar {
+				data.shrink_to_fit();
+			}
+		} else if let Self::EditWebhook { name, .. } = self {
 			name.shrink_to_fit();
 		}
 	}

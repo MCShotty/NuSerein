@@ -994,18 +994,60 @@ impl MessagingUi {
 						{
 							self.boost_overview = Some((state.generation, guild));
 						}
-						if state.can_browse_events(guild)
+						if (state.guild_has_feature(guild, model::GUILD_FEATURE_SERVER_GUIDE)
+							|| state
+								.member_guide
+								.snapshot
+								.as_ref()
+								.is_some_and(|s| s.guild == guild && s.guide.enabled))
 							&& sidebar_shortcut_row(
 								ui,
-								(guild, "server-events-title"),
-								icons::Icon::Calendar,
-								&language.text("server-events-title"),
-								false,
+								(guild, "community-guide"),
+								icons::Icon::Compass,
+								&language.text("community-guide"),
+								state.member_guide.open && state.member_guide.guild == Some(guild),
 								None,
 							)
 							.clicked()
 						{
-							self.community_ui.open_events(state, guild, commands);
+							state.browse_channels = None;
+							if let Some(command) = state.open_server_guide(guild) {
+								commands.push(command);
+							}
+						}
+						if state.can_browse_events(guild) {
+							let live_events = state.active_event_count(guild);
+							let events_label = if live_events == 1 {
+								format!(
+									"{} · {}",
+									language.text("server-events-title"),
+									language.text("sidebar-events-live")
+								)
+							} else if live_events > 1 {
+								format!(
+									"{} · {}",
+									language.text("server-events-title"),
+									crate::i18n::translate_args(
+										"sidebar-events-live-count",
+										&[("count", &live_events.to_string())],
+									)
+								)
+							} else {
+								language.text("server-events-title")
+							};
+							if sidebar_shortcut_row(
+								ui,
+								(guild, "server-events-title"),
+								icons::Icon::Calendar,
+								&events_label,
+								false,
+								(live_events > 0)
+									.then_some(live_events.min(u32::MAX as usize) as u32),
+							)
+							.clicked()
+							{
+								self.community_ui.open_events(state, guild, commands);
+							}
 						}
 						if state.has_member_onboarding(guild) {
 							if sidebar_shortcut_row(

@@ -73,18 +73,32 @@ pub fn features(bytes: &[u8], guild: Id) -> Result<Vec<String>, DecodeError> {
 	}
 	Ok(metadata.features.0)
 }
-pub fn snapshot(bytes: &[u8], guild: Id, features: Vec<String>) -> Result<Snapshot, DecodeError> {
-	if bytes.len() > MAX_WIRE {
+pub fn snapshot(
+	bytes: &[u8],
+	guild: Id,
+	channel: Option<Id>,
+	features: Vec<String>,
+) -> Result<Snapshot, DecodeError> {
+	if bytes.len() > MAX_WIRE || channel.is_some_and(|id| id.0 == 0) {
 		return Err(DecodeError);
 	}
 	let invites: List<WireInvite, 1000> = crate::decode(bytes)?;
+	let items = invites
+		.0
+		.into_iter()
+		.map(|invite| invite.checked(guild))
+		.collect::<Result<Vec<_>, _>>()?;
+	if let Some(target) = channel
+		&& items
+			.iter()
+			.any(|invite| invite.channel.is_some_and(|id| id != target))
+	{
+		return Err(DecodeError);
+	}
 	let value = Snapshot {
 		guild,
-		items: invites
-			.0
-			.into_iter()
-			.map(|invite| invite.checked(guild))
-			.collect::<Result<_, _>>()?,
+		channel,
+		items,
 		features,
 	};
 	if !value.valid() {
@@ -128,6 +142,7 @@ mod tests {
 			let page = snapshot(
 				&serde_json::to_vec(&vec![invite.clone()]).unwrap(),
 				Id(2),
+				None,
 				vec![],
 			)
 			.unwrap();
@@ -138,6 +153,7 @@ mod tests {
 				snapshot(
 					&serde_json::to_vec(&vec![invite; 1001]).unwrap(),
 					Id(2),
+					None,
 					vec![]
 				)
 				.is_err()
@@ -152,7 +168,7 @@ mod tests {
 				)
 				.is_err()
 			);
-			assert!(snapshot(&vec![b' '; MAX_WIRE + 1], Id(2), vec![]).is_err());
+			assert!(snapshot(&vec![b' '; MAX_WIRE + 1], Id(2), None, vec![]).is_err());
 			let mut page = page;
 			page.features.reserve(m::MAX_BYTES);
 			assert!(!page.valid());
@@ -160,14 +176,17 @@ mod tests {
 		{
 			let body =
 				br#"[{"code":"abc_1","guild":{"id":"2"},"channel":{"id":"3","name":"chat"}}]"#;
-			let page = snapshot(body, Id(2), vec![]).unwrap();
+			let page = snapshot(body, Id(2), None, vec![]).unwrap();
 			assert!(page.items[0].uses.is_none() && page.items[0].inviter.is_none());
-			assert!(snapshot(body, Id(4), vec![]).is_err());
+			assert!(snapshot(body, Id(4), None, vec![]).is_err());
+			assert!(snapshot(body, Id(2), Some(Id(3)), vec![]).is_ok());
+			assert!(snapshot(body, Id(2), Some(Id(9)), vec![]).is_err());
 			assert!(revoked(br#"{"code":"other","guild":{"id":"2"}}"#, Id(2), "abc_1").is_err());
 			assert!(
 				snapshot(
 					br#"[{"code":"x","guild":{"id":"2"}},{"code":"x","guild":{"id":"2"}}]"#,
 					Id(2),
+					None,
 					vec![]
 				)
 				.is_err()

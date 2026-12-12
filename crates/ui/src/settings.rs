@@ -638,6 +638,26 @@ pub(super) struct Settings {
 	confirm_clear_cache: bool,
 }
 
+impl Settings {
+	pub(crate) fn open_server_profile(
+		&mut self,
+		state: &mut State,
+		guild: model::Id,
+		commands: &mut Vec<client_core::Command>,
+	) {
+		self.open = true;
+		self.page = Page::Profile;
+		self.server_profile = true;
+		self.server_editor.open_guild(state, guild, commands);
+	}
+	pub(crate) fn open_server_privacy(&mut self, guild: model::Id) {
+		self.open = true;
+		self.page = Page::MessagingPermissions;
+		self.messaging_permissions.guild = Some(guild);
+		self.messaging_permissions.jump = Some(crate::messaging_permissions::Tab::DirectMessages);
+	}
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Page {
 	Account,

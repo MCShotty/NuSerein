@@ -894,6 +894,7 @@ pub fn demo_state() -> State {
 				hide_muted_channels: None,
 				channels: vec![(Id(21), Some(true), Some(3))],
 				channel_mute_until: vec![],
+				..Default::default()
 			}],
 			replace: true,
 		})
@@ -1606,6 +1607,7 @@ pub fn seed_access_marks(state: &mut State) {
 				hide_muted_channels: None,
 				channels: vec![(Id(21), Some(true), Some(3)), (Id(25), Some(true), Some(3))],
 				channel_mute_until: vec![],
+				..Default::default()
 			}],
 			replace: true,
 		})
@@ -2585,6 +2587,7 @@ mod tests {
 					hide_muted_channels: None,
 					level: Some(0),
 					channels: vec![],
+					..Default::default()
 				}],
 				replace: true,
 			})
@@ -2704,6 +2707,7 @@ mod tests {
 			hide_muted_channels: None,
 			level: Some(1),
 			channels: vec![],
+			..Default::default()
 		};
 		state
 			.apply_notification_preferences(n::Event::Settings {
@@ -2790,6 +2794,7 @@ mod tests {
 					hide_muted_channels: None,
 					level: Some(0),
 					channels: vec![],
+					..Default::default()
 				}],
 				replace: true,
 			})
@@ -2820,6 +2825,7 @@ mod tests {
 					hide_muted_channels: None,
 					level: Some(0),
 					channels: vec![(channel, Some(true), Some(0))],
+					..Default::default()
 				}],
 				replace: true,
 			})
@@ -2844,6 +2850,7 @@ mod tests {
 					hide_muted_channels: None,
 					level: Some(0),
 					channels: vec![],
+					..Default::default()
 				}],
 				replace: true,
 			})

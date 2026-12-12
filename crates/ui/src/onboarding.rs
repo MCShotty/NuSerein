@@ -84,6 +84,7 @@ impl OnboardingUi {
 		&mut self,
 		ctx: &egui::Context,
 		state: &mut State,
+		avatars: &mut crate::avatars::Avatars,
 		commands: &mut Vec<Command>,
 	) {
 		let Some((guild, customize)) = state
@@ -116,6 +117,7 @@ impl OnboardingUi {
 		{
 			self.seed(form);
 		}
+		let demo = state.demo;
 		let name = server_name(state, guild);
 		let finished = flow.outcome.is_some() || flow.form.as_ref().is_some_and(Form::is_empty);
 		let footer = if flow.error.is_some() {
@@ -139,7 +141,7 @@ impl OnboardingUi {
 		.icon(crate::icons::Icon::Sparkle)
 		.width(540.0)
 		.show(ctx, |d| {
-			d.scroll(190.0, |ui| self.body(ui, flow));
+			d.scroll(190.0, |ui| self.body(ui, flow, Some(avatars), demo));
 			d.footer(|ui| {
 				let (label, enabled) = match footer {
 					Footer::Retry => ("onboarding-show-try-again", !busy),
@@ -182,7 +184,13 @@ impl OnboardingUi {
 		}
 	}
 
-	fn body(&mut self, ui: &mut egui::Ui, flow: &client_core::onboarding::Flow) {
+	fn body(
+		&mut self,
+		ui: &mut egui::Ui,
+		flow: &client_core::onboarding::Flow,
+		mut avatars: Option<&mut crate::avatars::Avatars>,
+		demo: bool,
+	) {
 		ui.spacing_mut().item_spacing.y = 8.0;
 		if let Some(error) = flow.error {
 			design::notice(ui, design::Level::Error, error);
@@ -213,7 +221,7 @@ impl OnboardingUi {
 		ui.add_enabled_ui(!flow.submitting, |ui| {
 			if let Some(onboarding) = &form.onboarding {
 				for prompt in onboarding.shown(false) {
-					self.prompt(ui, prompt, 1);
+					self.prompt(ui, prompt, 1, avatars.as_deref_mut(), demo);
 					ui.add_space(8.0);
 				}
 			}
@@ -231,6 +239,7 @@ impl OnboardingUi {
 		ui: &mut egui::Ui,
 		state: &mut State,
 		guild: Id,
+		avatars: &mut crate::avatars::Avatars,
 		commands: &mut Vec<Command>,
 	) -> bool {
 		if !state
@@ -252,6 +261,7 @@ impl OnboardingUi {
 			commands.push(command);
 		}
 		let online = state.onboarding_online();
+		let demo = state.demo;
 		let colors = design::palette(ui);
 		ui.add(
 			egui::Label::new(
@@ -354,7 +364,7 @@ impl OnboardingUi {
 					if let Some(onboarding) = &form.onboarding {
 						for prompt in onboarding.shown(true) {
 							ui.push_id(("channels-roles-prompt", prompt.id.0), |ui| {
-								self.prompt(ui, prompt, columns);
+								self.prompt(ui, prompt, columns, Some(avatars), demo);
 							});
 							ui.add_space(20.0);
 						}
@@ -396,7 +406,14 @@ impl OnboardingUi {
 		apply_intent(intent, state, commands)
 	}
 
-	fn prompt(&mut self, ui: &mut egui::Ui, prompt: &Prompt, columns: usize) {
+	fn prompt(
+		&mut self,
+		ui: &mut egui::Ui,
+		prompt: &Prompt,
+		columns: usize,
+		mut avatars: Option<&mut crate::avatars::Avatars>,
+		demo: bool,
+	) {
 		let colors = design::palette(ui);
 		ui.horizontal_wrapped(|ui| {
 			ui.label(design::semibold(ui, &prompt.title, 16.0).color(colors.text_strong));
@@ -414,23 +431,127 @@ impl OnboardingUi {
 			.color(colors.muted),
 		);
 		ui.add_space(2.0);
+		if prompt.kind == model::onboarding::PROMPT_TYPE_DROPDOWN {
+			self.dropdown_prompt(ui, prompt, avatars, demo);
+			return;
+		}
 		if columns <= 1 {
 			for option in &prompt.options {
-				self.option(ui, prompt, option);
+				self.option(ui, prompt, option, avatars.as_deref_mut(), demo);
 			}
 			return;
 		}
 		for row in prompt.options.chunks(columns) {
 			ui.columns(columns, |cells| {
 				for (cell, option) in cells.iter_mut().zip(row) {
-					self.option(cell, prompt, option);
+					self.option(cell, prompt, option, avatars.as_deref_mut(), demo);
 				}
 			});
 		}
 	}
 
+	/// Dropdown (`type: 1`) prompt widget supporting single-select and multi-select with custom emojis.
+	fn dropdown_prompt(
+		&mut self,
+		ui: &mut egui::Ui,
+		prompt: &Prompt,
+		mut avatars: Option<&mut crate::avatars::Avatars>,
+		demo: bool,
+	) {
+		let selected_options: Vec<&PromptOption> = prompt
+			.options
+			.iter()
+			.filter(|o| self.chosen.contains(&o.id))
+			.collect();
+		let summary = if selected_options.is_empty() {
+			translate("onboarding-dropdown-placeholder")
+		} else if selected_options.len() == 1 {
+			selected_options[0].title.clone()
+		} else {
+			selected_options
+				.iter()
+				.map(|o| o.title.as_str())
+				.collect::<Vec<_>>()
+				.join(", ")
+		};
+		let mut toggled = None;
+		egui::ComboBox::from_id_salt(("onboarding-dropdown", prompt.id.0))
+			.width(ui.available_width().min(380.0))
+			.selected_text(summary)
+			.show_ui(ui, |ui| {
+				for option in &prompt.options {
+					let selected = self.chosen.contains(&option.id);
+					let clicked = ui
+						.horizontal(|ui| {
+							paint_option_emoji(ui, option, avatars.as_deref_mut(), demo, 18.0);
+							let label = if let Some(desc) = &option.description {
+								format!("{} — {desc}", option.title)
+							} else {
+								option.title.clone()
+							};
+							ui.selectable_label(selected, label).clicked()
+						})
+						.inner;
+					if clicked {
+						toggled = Some(option.id);
+					}
+				}
+			});
+		if let Some(option_id) = toggled {
+			self.toggle_option(prompt, option_id);
+		}
+		if !prompt.single_select && !selected_options.is_empty() {
+			ui.add_space(4.0);
+			let mut remove = None;
+			ui.horizontal_wrapped(|ui| {
+				for option in selected_options {
+					let colors = design::palette(ui);
+					egui::Frame::new()
+						.fill(colors.accent.gamma_multiply(0.14))
+						.stroke(egui::Stroke::new(1.0, colors.accent))
+						.corner_radius(6)
+						.inner_margin(egui::Margin::symmetric(8, 3))
+						.show(ui, |ui| {
+							ui.horizontal(|ui| {
+								paint_option_emoji(ui, option, avatars.as_deref_mut(), demo, 16.0);
+								ui.label(
+									design::medium(ui, &option.title, 12.5)
+										.color(colors.text_strong),
+								);
+								if ui.small_button("×").clicked() {
+									remove = Some(option.id);
+								}
+							});
+						});
+				}
+			});
+			if let Some(option_id) = remove {
+				self.chosen.retain(|id| *id != option_id);
+			}
+		}
+	}
+
+	fn toggle_option(&mut self, prompt: &Prompt, option_id: Id) {
+		if self.chosen.contains(&option_id) {
+			self.chosen.retain(|id| *id != option_id);
+		} else {
+			if prompt.single_select {
+				self.chosen
+					.retain(|id| !prompt.options.iter().any(|o| o.id == *id));
+			}
+			self.chosen.push(option_id);
+		}
+	}
+
 	/// One answer card; single-select prompts keep at most one of their options chosen.
-	fn option(&mut self, ui: &mut egui::Ui, prompt: &Prompt, option: &PromptOption) {
+	fn option(
+		&mut self,
+		ui: &mut egui::Ui,
+		prompt: &Prompt,
+		option: &PromptOption,
+		avatars: Option<&mut crate::avatars::Avatars>,
+		demo: bool,
+	) {
 		let selected = self.chosen.contains(&option.id);
 		let clicked = ui
 			.push_id(("onboarding-option", option.id.0), |ui| {
@@ -439,6 +560,10 @@ impl OnboardingUi {
 					selected,
 					prompt.single_select,
 					option.emoji.as_deref(),
+					option.emoji_id,
+					option.emoji_animated,
+					avatars,
+					demo,
 					&option.title,
 					option.description.as_deref(),
 				)
@@ -448,15 +573,7 @@ impl OnboardingUi {
 		if !clicked {
 			return;
 		}
-		if selected {
-			self.chosen.retain(|id| *id != option.id);
-		} else {
-			if prompt.single_select {
-				self.chosen
-					.retain(|id| !prompt.options.iter().any(|o| o.id == *id));
-			}
-			self.chosen.push(option.id);
-		}
+		self.toggle_option(prompt, option.id);
 	}
 
 	fn verification(&mut self, ui: &mut egui::Ui, form: &Verification) {
@@ -480,6 +597,29 @@ impl OnboardingUi {
 				field_ui(ui, field, answer)
 			});
 		}
+	}
+}
+
+fn paint_option_emoji(
+	ui: &mut egui::Ui,
+	option: &PromptOption,
+	avatars: Option<&mut crate::avatars::Avatars>,
+	demo: bool,
+	size: f32,
+) {
+	if let Some(id) = option.emoji_id
+		&& let Some(image) =
+			avatars.and_then(|a| a.custom_emoji(ui.ctx(), id, option.emoji_animated, size, demo))
+	{
+		ui.add(image);
+		return;
+	}
+	if let Some(image) = option
+		.emoji
+		.as_deref()
+		.and_then(|e| crate::emoji::image(ui.ctx(), e, size))
+	{
+		ui.add(image);
 	}
 }
 
@@ -550,11 +690,16 @@ fn field_ui(ui: &mut egui::Ui, field: &Field, answer: &mut Answer) {
 
 /// One selectable onboarding answer: emoji, title and optional detail in an outlined card. Used
 /// by the join dialog and the inline Channels & Roles → Customize page.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn option_card(
 	ui: &mut egui::Ui,
 	selected: bool,
 	single_select: bool,
 	emoji: Option<&str>,
+	emoji_id: Option<Id>,
+	emoji_animated: bool,
+	avatars: Option<&mut crate::avatars::Avatars>,
+	demo: bool,
 	title: &str,
 	detail: Option<&str>,
 ) -> egui::Response {
@@ -579,7 +724,14 @@ pub(super) fn option_card(
 		.show(ui, |ui| {
 			ui.set_width(ui.available_width());
 			ui.horizontal(|ui| {
-				if let Some(image) = emoji.and_then(|e| crate::emoji::image(ui.ctx(), e, 22.0)) {
+				if let Some(id) = emoji_id
+					&& let Some(image) = avatars
+						.and_then(|a| a.custom_emoji(ui.ctx(), id, emoji_animated, 22.0, demo))
+				{
+					ui.add(image);
+				} else if let Some(image) =
+					emoji.and_then(|e| crate::emoji::image(ui.ctx(), e, 22.0))
+				{
 					ui.add(image);
 				}
 				ui.vertical(|ui| {
@@ -711,8 +863,18 @@ mod tests {
 			let selected = Cell::new(false);
 			let render = |events| {
 				ctx.run_ui(input(events), |ui| {
-					let response =
-						option_card(ui, selected.get(), single, None, "Synthetic answer", None);
+					let response = option_card(
+						ui,
+						selected.get(),
+						single,
+						None,
+						None,
+						false,
+						None,
+						false,
+						"Synthetic answer",
+						None,
+					);
 					id.set(response.id);
 					rect.set(response.rect);
 					if response.clicked() {
@@ -771,6 +933,7 @@ mod tests {
 			let prompt = Prompt {
 				id: Id(1),
 				title: "Question".into(),
+				kind: 0,
 				single_select: single,
 				required: false,
 				in_onboarding: true,
@@ -782,11 +945,13 @@ mod tests {
 						title: title.into(),
 						description: None,
 						emoji: None,
+						emoji_id: None,
+						emoji_animated: false,
 					})
 					.collect(),
 			};
 			let frame = |view: &mut OnboardingUi, events| {
-				ctx.run_ui(input(events), |ui| view.prompt(ui, &prompt, 1))
+				ctx.run_ui(input(events), |ui| view.prompt(ui, &prompt, 1, None, false))
 			};
 			let output = frame(&mut view, vec![]);
 			let nodes = &output
@@ -869,9 +1034,10 @@ mod tests {
 		test_support::seed_onboarding(&mut state);
 		state.open_channels_roles(test_support::ONBOARDING_GUILD);
 		let mut view = OnboardingUi::default();
+		let mut avatars = crate::avatars::Avatars::default();
 		let mut commands = Vec::new();
 		let output = ctx.run_ui(input(vec![]), |ui| {
-			view.show(ui.ctx(), &mut state, &mut commands);
+			view.show(ui.ctx(), &mut state, &mut avatars, &mut commands);
 		});
 		output.drop_without_applying_deltas();
 		assert!(commands.is_empty(), "the inline page owns the form load");
@@ -887,9 +1053,10 @@ mod tests {
 			let mut state = test_support::demo_state();
 			test_support::seed_onboarding(&mut state);
 			let mut view = OnboardingUi::default();
+			let mut avatars = crate::avatars::Avatars::default();
 			let mut commands = Vec::new();
 			let output = ctx.run_ui(page(width), |ui| {
-				assert!(!view.show_customize(ui, &mut state, guild, &mut commands));
+				assert!(!view.show_customize(ui, &mut state, guild, &mut avatars, &mut commands));
 			});
 			output.drop_without_applying_deltas();
 			let [
@@ -914,7 +1081,7 @@ mod tests {
 			});
 			commands.clear();
 			let output = ctx.run_ui(page(width), |ui| {
-				view.show_customize(ui, &mut state, guild, &mut commands);
+				view.show_customize(ui, &mut state, guild, &mut avatars, &mut commands);
 			});
 			let shown = texts(&output);
 			output.drop_without_applying_deltas();
@@ -934,7 +1101,7 @@ mod tests {
 			);
 			view.chosen.push(Id(9203));
 			let output = ctx.run_ui(page(width), |ui| {
-				view.show_customize(ui, &mut state, guild, &mut commands);
+				view.show_customize(ui, &mut state, guild, &mut avatars, &mut commands);
 			});
 			let shown = texts(&output);
 			output.drop_without_applying_deltas();

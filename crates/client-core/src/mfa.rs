@@ -336,12 +336,24 @@ fn channel_action_bytes(action: &crate::channel_actions::Action) -> usize {
 	size_of_val(action)
 		+ match action {
 			C::Edit { before, after } => before.bytes() + after.bytes(),
-			C::PostRename(name)
-			| C::Duplicate { name }
-			| C::Create { name, .. }
-			| C::CreateThread { name, .. }
-			| C::CreatePrivateThread { name, .. }
-			| C::CreateCategory { name } => name.capacity(),
+			C::Create {
+				name, overwrites, ..
+			} => {
+				name.capacity() + overwrites.capacity() * size_of::<model::permissions::Overwrite>()
+			}
+			C::CreateThread {
+				name,
+				starter_message,
+				..
+			}
+			| C::CreatePrivateThread {
+				name,
+				starter_message,
+				..
+			} => name.capacity() + starter_message.as_ref().map_or(0, String::capacity),
+			C::PostRename(name) | C::Duplicate { name } | C::CreateCategory { name } => {
+				name.capacity()
+			}
 			C::PostTags(tags) => tags.capacity() * size_of::<Id>(),
 			C::Move { shifts, .. } => shifts.capacity() * size_of::<(Id, i32)>(),
 			C::Personal(change) => {
@@ -362,6 +374,7 @@ fn channel_action_bytes(action: &crate::channel_actions::Action) -> usize {
 			| C::PostPin(_)
 			| C::PostMute(_)
 			| C::PostNotifications(_)
+			| C::SyncCategoryPermissions
 			| C::Delete
 			| C::Mute(_)
 			| C::Notifications(_)

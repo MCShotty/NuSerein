@@ -69,22 +69,22 @@ pub(super) struct IntegrationsUi {
 	copied: Option<Id>,
 }
 impl IntegrationsUi {
-	pub fn take_avatar_request(&mut self) -> Option<(Id, u64)> {
+	pub fn take_avatar_request(&mut self) -> Option<(Option<Id>, u64)> {
 		if !std::mem::take(&mut self.avatar_requested) {
 			return None;
 		}
-		Some((self.draft.as_ref()?.id?, self.avatar_request))
+		Some((self.draft.as_ref()?.id, self.avatar_request))
 	}
-	pub fn avatar_active(&self, webhook: Id, request: u64) -> bool {
+	pub fn avatar_active(&self, webhook: Option<Id>, request: u64) -> bool {
 		self.page == Page::Editor
 			&& self.avatar_pending
 			&& self.avatar_request == request
-			&& self.draft.as_ref().and_then(|draft| draft.id) == Some(webhook)
+			&& self.draft.as_ref().is_some_and(|draft| draft.id == webhook)
 	}
 	pub fn accept_avatar(
 		&mut self,
 		ctx: &egui::Context,
-		webhook: Id,
+		webhook: Option<Id>,
 		request: u64,
 		result: Result<Option<(String, egui::ColorImage)>, &'static str>,
 	) {
@@ -199,6 +199,9 @@ impl IntegrationsUi {
 			if state.server_admin.error.is_none() {
 				self.draft = None;
 				self.baseline = None;
+				self.avatar = model::Patch::Absent;
+				self.avatar_texture = None;
+				self.avatar_pending = false;
 				self.page = Page::Webhooks;
 			}
 		}
@@ -938,7 +941,8 @@ impl IntegrationsUi {
 			self.copy_button(ui, state, guild, webhook);
 			design::divider(ui);
 		}
-		if let Some(webhook) = self.draft.as_ref().and_then(|draft| draft.id) {
+		let editing_webhook = self.draft.as_ref().and_then(|draft| draft.id);
+		if self.draft.is_some() {
 			ui.horizontal_wrapped(|ui| {
 				if let Some(texture) = &self.avatar_texture {
 					ui.image((texture.id(), egui::vec2(48.0, 48.0)));
@@ -960,25 +964,32 @@ impl IntegrationsUi {
 					self.avatar_requested = true;
 					self.avatar_pending = true;
 				}
-				if ui
-					.add_enabled_ui(!self.avatar_pending && writable(state), |ui| {
-						design::button(
-							ui,
-							&crate::i18n::translate("server-integrations-editor-remove-avatar"),
-							design::ButtonKind::Neutral,
-						)
-					})
-					.inner
-					.clicked()
+				if (editing_webhook.is_some() || matches!(self.avatar, model::Patch::Value(_)))
+					&& ui
+						.add_enabled_ui(!self.avatar_pending && writable(state), |ui| {
+							design::button(
+								ui,
+								&crate::i18n::translate("server-integrations-editor-remove-avatar"),
+								design::ButtonKind::Neutral,
+							)
+						})
+						.inner
+						.clicked()
 				{
-					self.avatar = model::Patch::Null;
+					self.avatar = if editing_webhook.is_some() {
+						model::Patch::Null
+					} else {
+						model::Patch::Absent
+					};
 					self.avatar_texture = None;
 				}
 				if self.avatar_pending {
 					ui.add(crate::design::Busy::new());
 				}
 			});
-			if !matches!(self.avatar, model::Patch::Absent) {
+			if let Some(webhook) = editing_webhook
+				&& !matches!(self.avatar, model::Patch::Absent)
+			{
 				ui.horizontal(|ui| {
 					if ui
 						.add_enabled_ui(writable(state) && !self.avatar_pending, |ui| {
@@ -1077,6 +1088,11 @@ impl IntegrationsUi {
 				}
 			});
 		ui.add_space(24.0);
+		let creating = draft.id.is_none();
+		let create_avatar = match &self.avatar {
+			model::Patch::Value(data) if creating => Some(data.clone()),
+			_ => None,
+		};
 		let save = draft.channel.map(|channel| match draft.id {
 			Some(webhook) => Action::EditWebhook {
 				scope: self.channel,
@@ -1088,9 +1104,11 @@ impl IntegrationsUi {
 				scope: self.channel,
 				channel,
 				name: draft.name.clone(),
+				avatar: create_avatar,
 			},
 		});
 		let valid = save.as_ref().is_some_and(|a| allowed(state, guild, a));
+		let avatar_blocks_save = !creating && !matches!(self.avatar, model::Patch::Absent);
 		ui.horizontal(|ui| {
 			if primary(
 				ui,
@@ -1101,7 +1119,7 @@ impl IntegrationsUi {
 				},
 				valid
 					&& writable(state)
-					&& matches!(self.avatar, model::Patch::Absent)
+					&& !avatar_blocks_save
 					&& !self.avatar_pending
 					&& self.draft != self.baseline,
 			)
@@ -1126,6 +1144,9 @@ impl IntegrationsUi {
 			{
 				self.draft.clone_from(&self.baseline);
 				if self.draft.is_none() {
+					self.avatar = model::Patch::Absent;
+					self.avatar_texture = None;
+					self.avatar_pending = false;
 					self.page = Page::Webhooks;
 				}
 			}

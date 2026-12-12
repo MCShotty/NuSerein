@@ -1,10 +1,12 @@
-use crate::{design, dialog, i18n};
+use crate::{avatars::Avatars, design, dialog, i18n};
 use client_core::{Command, State};
 use model::{
 	Id,
 	moderation::{Action, Change},
 	server_admin,
 };
+
+pub(super) const BAN_DELETE_PRESETS: [u32; 7] = [0, 3600, 21600, 43200, 86400, 259200, 604800];
 
 #[derive(Clone, Copy)]
 enum Confirmation {
@@ -16,6 +18,7 @@ pub(super) struct ModerationUi {
 	bans_only: bool,
 	actions_only: bool,
 	ban_search: String,
+	hackban_id: String,
 	custom_minutes: String,
 	scope: Option<(u64, Id)>,
 	target: String,
@@ -31,6 +34,19 @@ impl ModerationUi {
 	}
 	pub fn overlay_open(&self) -> bool {
 		self.confirmation.is_some()
+	}
+	pub fn load_bans(&mut self, state: &mut State, guild: Id) -> Option<Command> {
+		if !state.can_view_guild_bans(guild)
+			|| state.server_admin.pending
+			|| state.server_admin.error.is_some()
+			|| (state.server_admin.guild == Some(guild) && state.server_admin.bans.is_some())
+		{
+			return None;
+		}
+		state.request_server_admin(
+			guild,
+			server_admin::Action::Moderation(Action::Bans { after: None }),
+		)
 	}
 	pub fn select(&mut self, generation: u64, guild: Id, user: Id) {
 		*self = Self {
@@ -52,7 +68,7 @@ impl ModerationUi {
 			self.select(state.generation, guild, user);
 		}
 		self.actions_only = true;
-		self.show(ui, state, guild, commands);
+		self.show_inner(ui, state, guild, None, commands);
 		self.actions_only = false;
 	}
 	pub fn show_bans(
@@ -60,10 +76,11 @@ impl ModerationUi {
 		ui: &mut egui::Ui,
 		state: &mut State,
 		guild: Id,
+		avatars: &mut Avatars,
 		commands: &mut Vec<Command>,
 	) {
 		self.bans_only = true;
-		self.show(ui, state, guild, commands);
+		self.show_inner(ui, state, guild, Some(avatars), commands);
 		self.bans_only = false;
 	}
 	pub fn show(
@@ -71,6 +88,17 @@ impl ModerationUi {
 		ui: &mut egui::Ui,
 		state: &mut State,
 		guild: Id,
+		avatars: &mut Avatars,
+		commands: &mut Vec<Command>,
+	) {
+		self.show_inner(ui, state, guild, Some(avatars), commands);
+	}
+	fn show_inner(
+		&mut self,
+		ui: &mut egui::Ui,
+		state: &mut State,
+		guild: Id,
+		mut avatars: Option<&mut Avatars>,
 		commands: &mut Vec<Command>,
 	) {
 		let bans_only = self.bans_only;
@@ -92,6 +120,7 @@ impl ModerationUi {
 			if state.server_admin.error.is_none() {
 				self.confirmation = None;
 				self.reason.clear();
+				self.hackban_id.clear();
 			}
 		}
 		let available = !state.server_admin.pending && (state.demo || state.gateway_connected);
@@ -259,17 +288,13 @@ impl ModerationUi {
 								duration(self.ban_seconds)
 							})
 							.show_ui(ui, |ui| {
-								ui.selectable_value(
-									&mut self.ban_seconds,
-									0,
-									i18n::translate("moderation-keep-messages"),
-								);
-								for seconds in [3600, 86400, 604800] {
-									ui.selectable_value(
-										&mut self.ban_seconds,
-										seconds,
-										duration(seconds),
-									);
+								for seconds in BAN_DELETE_PRESETS {
+									let label = if seconds == 0 {
+										i18n::translate("moderation-keep-messages")
+									} else {
+										duration(seconds)
+									};
+									ui.selectable_value(&mut self.ban_seconds, seconds, label);
 								}
 							});
 						if ui
@@ -304,6 +329,55 @@ impl ModerationUi {
 			ui.separator();
 			if !self.bans_only {
 				ui.heading(i18n::translate("moderation-bans"));
+			}
+			if state.guild_permission(guild, model::permissions::BAN_MEMBERS) {
+				ui.horizontal_wrapped(|ui| {
+					let label = ui.label(i18n::translate("moderation-hackban-label"));
+					ui.add(
+						egui::TextEdit::singleline(&mut self.hackban_id)
+							.char_limit(20)
+							.desired_width(190.0)
+							.hint_text(i18n::translate("moderation-hackban-hint")),
+					)
+					.labelled_by(label.id);
+					egui::ComboBox::from_id_salt("moderation-hackban-delete")
+						.selected_text(if self.ban_seconds == 0 {
+							i18n::translate("moderation-keep-messages")
+						} else {
+							duration(self.ban_seconds)
+						})
+						.show_ui(ui, |ui| {
+							for seconds in BAN_DELETE_PRESETS {
+								let label = if seconds == 0 {
+									i18n::translate("moderation-keep-messages")
+								} else {
+									duration(seconds)
+								};
+								ui.selectable_value(&mut self.ban_seconds, seconds, label);
+							}
+						});
+					let parsed = self
+						.hackban_id
+						.trim()
+						.parse::<Id>()
+						.ok()
+						.filter(|id| state.can_hackban_user(guild, *id));
+					if ui
+						.add_enabled(
+							available && !state.server_admin.needs_refresh && parsed.is_some(),
+							egui::Button::new(i18n::translate("moderation-hackban-submit")),
+						)
+						.clicked() && let Some(user_id) = parsed
+					{
+						self.confirmation = Some(Confirmation::Change(
+							user_id,
+							Change::Ban {
+								delete_seconds: self.ban_seconds,
+							},
+						));
+					}
+				});
+				ui.add_space(4.0);
 			}
 			ui.horizontal_wrapped(|ui| {
 				ui.add(
@@ -376,22 +450,34 @@ impl ModerationUi {
 				for ban in &page.items {
 					ui.push_id(ban.user.id.0, |ui| {
 						ui.separator();
-						ui.strong(&ban.user.name);
-						if let Some(reason) = &ban.reason {
-							ui.label(reason);
-						}
-						if ui
-							.add_enabled(
-								available
-									&& !state.server_admin.needs_refresh
-									&& state
-										.guild_permission(guild, model::permissions::BAN_MEMBERS),
-								egui::Button::new(i18n::translate("moderation-unban")),
-							)
-							.clicked()
-						{
-							self.confirmation = Some(Confirmation::Unban(ban.user.id));
-						}
+						ui.horizontal_wrapped(|ui| {
+							if let Some(avatars) = avatars.as_deref_mut() {
+								avatars.show(ui, &ban.user, 28.0, state.demo);
+							}
+							ui.vertical(|ui| {
+								ui.horizontal_wrapped(|ui| {
+									ui.strong(&ban.user.name);
+									ui.weak(ban.user.id.to_string());
+								});
+								if let Some(reason) = &ban.reason {
+									ui.label(reason);
+								}
+							});
+							if ui
+								.add_enabled(
+									available
+										&& !state.server_admin.needs_refresh
+										&& state.guild_permission(
+											guild,
+											model::permissions::BAN_MEMBERS,
+										),
+									egui::Button::new(i18n::translate("moderation-unban")),
+								)
+								.clicked()
+							{
+								self.confirmation = Some(Confirmation::Unban(ban.user.id));
+							}
+						});
 					});
 				}
 				if let Some(after) = page.next
@@ -562,7 +648,7 @@ mod tests {
 		let render = |state: &mut State, editor: &mut ModerationUi| {
 			let output = ctx.run_ui(egui::RawInput::default(), |ui| {
 				let mut commands = vec![];
-				editor.show_bans(ui, state, guild, &mut commands);
+				editor.show_bans(ui, state, guild, &mut Avatars::default(), &mut commands);
 				assert!(commands.is_empty());
 			});
 			let mut text = Vec::new();
@@ -636,6 +722,7 @@ mod tests {
 		let ctx = egui::Context::default();
 		design::apply(&ctx);
 		let mut editor = ModerationUi::default();
+		let mut avatars = Avatars::default();
 		let label = i18n::translate("moderation-lookup");
 		for (input, expected) in [("Robin", None), ("0", None), ("77", Some(Id(77)))] {
 			editor.scope = Some((state.generation, guild));
@@ -648,7 +735,7 @@ mod tests {
 						focused: true,
 						..Default::default()
 					},
-					|ui| editor.show(ui, &mut state, guild, &mut commands),
+					|ui| editor.show(ui, &mut state, guild, &mut avatars, &mut commands),
 				)
 			};
 			let output = frame(vec![]);
@@ -710,6 +797,7 @@ mod tests {
 			confirmation: Some(Confirmation::Change(Id(77), Change::Kick)),
 			..Default::default()
 		};
+		let mut avatars = Avatars::default();
 		let ctx = egui::Context::default();
 		design::apply(&ctx);
 		let mut commands = Vec::new();
@@ -734,7 +822,7 @@ mod tests {
 					},
 					..Default::default()
 				},
-				|ui| editor.show(ui, &mut state, guild, &mut commands),
+				|ui| editor.show(ui, &mut state, guild, &mut avatars, &mut commands),
 			)
 			.drop_without_applying_deltas();
 		}

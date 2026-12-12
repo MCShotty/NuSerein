@@ -15,11 +15,11 @@ fn read<'a, T: Deserialize<'a>>(raw: &'a RawValue) -> Option<T> {
 	serde_json::from_str(raw.get()).ok()
 }
 
-/// Project the full feature list into a three-state patch. A malformed value cannot preserve
+/// Project the full feature list into compact bitflags. A malformed value cannot preserve
 /// a previously exact result, whereas an omitted field on a partial patch can.
-pub(crate) fn tier_override<'de, D: serde::Deserializer<'de>>(
+pub(crate) fn features_mask<'de, D: serde::Deserializer<'de>>(
 	d: D,
-) -> Result<Patch<bool>, D::Error> {
+) -> Result<Patch<u32>, D::Error> {
 	let raw = Box::<RawValue>::deserialize(d)?;
 	Ok(
 		if raw.get().len() <= 16 * 1024
@@ -27,7 +27,7 @@ pub(crate) fn tier_override<'de, D: serde::Deserializer<'de>>(
 			&& features.len() <= 256
 			&& features.iter().all(|s| !s.is_empty() && s.len() <= 128)
 		{
-			Patch::Value(features.contains(&"PREMIUM_TIER_3_OVERRIDE"))
+			Patch::Value(model::guild_features_mask(features))
 		} else {
 			Patch::Null
 		},

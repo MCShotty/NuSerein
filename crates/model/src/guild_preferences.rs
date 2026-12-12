@@ -14,6 +14,9 @@ pub struct Fields {
 	pub suppress_everyone: Patch<bool>,
 	pub suppress_roles: Patch<bool>,
 	pub hide_muted: Patch<bool>,
+	pub notify_highlights: Patch<u8>,
+	pub mute_scheduled_events: Patch<bool>,
+	pub mobile_push: Patch<bool>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row {
@@ -46,6 +49,7 @@ impl Update {
 			&& self.bytes() <= 32 * 1024 * 1024
 			&& rows.len() <= crate::account::MAX_ENTRIES
 			&& self.fields.collapsed == Patch::Absent
+			&& !matches!(self.fields.notify_highlights, Patch::Value(h) if h > 2)
 			&& rows
 				.iter()
 				.map(|row| row.channel)
@@ -56,6 +60,9 @@ impl Update {
 					&& row.fields.suppress_everyone == Patch::Absent
 					&& row.fields.suppress_roles == Patch::Absent
 					&& row.fields.hide_muted == Patch::Absent
+					&& row.fields.notify_highlights == Patch::Absent
+					&& row.fields.mute_scheduled_events == Patch::Absent
+					&& row.fields.mobile_push == Patch::Absent
 			}) && std::iter::once(&self.fields)
 			.chain(rows.iter().map(|row| &row.fields))
 			.all(|fields| {
@@ -77,6 +84,7 @@ impl Write {
 		self.channels.len() <= MAX_EDITS
 			&& self.bytes() <= MAX_PENDING_BYTES
 			&& self.fields.collapsed == Patch::Absent
+			&& !matches!(self.fields.notify_highlights, Patch::Value(h) if h > 2)
 			&& self.channels.iter().enumerate().all(|(index, row)| {
 				row.channel.0 != 0
 					&& !self.channels[..index]
@@ -85,6 +93,9 @@ impl Write {
 					&& row.fields.suppress_everyone == Patch::Absent
 					&& row.fields.suppress_roles == Patch::Absent
 					&& row.fields.hide_muted == Patch::Absent
+					&& row.fields.notify_highlights == Patch::Absent
+					&& row.fields.mute_scheduled_events == Patch::Absent
+					&& row.fields.mobile_push == Patch::Absent
 			}) && std::iter::once(&self.fields)
 			.chain(self.channels.iter().map(|row| &row.fields))
 			.all(|fields| {

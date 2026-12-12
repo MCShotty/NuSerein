@@ -1918,6 +1918,8 @@ mod tests {
 					topic: "\u{e9}".repeat(1200),
 					slowmode: 5,
 					nsfw: false,
+					auto_archive_duration: None,
+					kind: None,
 					overwrites: vec![],
 					forum: None,
 					voice: None,

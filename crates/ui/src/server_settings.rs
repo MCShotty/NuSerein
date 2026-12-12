@@ -29,6 +29,9 @@ enum Page {
 	Guide,
 	Applications,
 	Access,
+	VanityUrl,
+	Widget,
+	Templates,
 	Bans,
 	Events,
 }
@@ -52,7 +55,12 @@ impl Page {
 			}
 			Self::AutoMod => state.can_manage_guild(guild),
 			Self::Moderation => state.can_open_moderation(guild),
-			Self::Profile | Self::Engagement | Self::Safety => state.can_manage_guild(guild),
+			Self::Profile
+			| Self::Engagement
+			| Self::Safety
+			| Self::VanityUrl
+			| Self::Widget
+			| Self::Templates => state.can_manage_guild(guild),
 			Self::Emoji => state.can_open_emoji_settings(guild),
 			Self::Stickers => state.can_open_sticker_settings(guild),
 			Self::Soundboard => state.can_open_sound_settings(guild),
@@ -67,6 +75,9 @@ impl Page {
 		match self {
 			Self::Applications => "server-settings-page-applications",
 			Self::Access => "server-settings-page-access",
+			Self::VanityUrl => "server-settings-page-vanity",
+			Self::Widget => "server-settings-page-widget",
+			Self::Templates => "server-settings-page-templates",
 			Self::Bans => "server-settings-page-bans",
 			Self::Events => "server-settings-page-events",
 			Self::Onboarding => "community-onboarding",
@@ -133,10 +144,13 @@ impl Section {
 		}
 	}
 }
-const PAGES: [Page; 21] = [
+const PAGES: [Page; 24] = [
 	Page::Profile,
 	Page::Engagement,
 	Page::Access,
+	Page::VanityUrl,
+	Page::Widget,
+	Page::Templates,
 	Page::Members,
 	Page::Applications,
 	Page::Roles,
@@ -168,7 +182,12 @@ impl Page {
 	}
 	fn section(self) -> Section {
 		match self {
-			Self::Profile | Self::Engagement | Self::Access => Section::Server,
+			Self::Profile
+			| Self::Engagement
+			| Self::Access
+			| Self::VanityUrl
+			| Self::Widget
+			| Self::Templates => Section::Server,
 			Self::Members | Self::Applications | Self::Roles | Self::Invites => Section::People,
 			Self::Safety | Self::AutoMod | Self::Moderation | Self::Bans | Self::AuditLog => {
 				Section::Moderation
@@ -186,13 +205,16 @@ impl Page {
 		match self {
 			Self::Applications => "members join requests pending approve reject interview answers",
 			Self::Access => "community owner ownership transfer rules updates channels access",
+			Self::VanityUrl => "vanity custom invite url link slug",
+			Self::Widget => "widget embed iframe json channel online",
+			Self::Templates => "template clone layout channels sync copy",
 			Self::Bans => "ban unban search reason history",
 			Self::Events => "schedule recurring events stage interested RSVP",
-			Self::Profile => "name icon banner traits description appearance",
+			Self::Profile => "name icon banner splash traits description appearance",
 			Self::Engagement => {
-				"defaults notification system welcome boost inactivity afk timeout activity"
+				"defaults notification system welcome boost progress bar locale inactivity afk timeout activity"
 			}
-			Self::Safety => "verification filter explicit content phone email security",
+			Self::Safety => "verification filter explicit content phone email security raid alerts",
 			Self::Members => "people nickname username joined account age roles prune",
 			Self::Roles => "permissions hierarchy access reorder icon member",
 			Self::Invites => "links inviter uses expiry revoke pause access",
@@ -385,6 +407,11 @@ pub(super) struct Editor {
 	discard: bool,
 	icon: Patch<String>,
 	icon_preview: Option<egui::TextureHandle>,
+	banner: Patch<String>,
+	banner_preview: Option<egui::TextureHandle>,
+	splash: Patch<String>,
+	splash_preview: Option<egui::TextureHandle>,
+	icon_kind: u8,
 	icon_request: u64,
 	icon_requested: bool,
 	icon_pending: bool,
@@ -398,6 +425,7 @@ pub(super) struct Editor {
 	sounds: crate::server_sounds::SoundsUi,
 	roles: crate::server_roles::RolesUi,
 	invites: crate::server_invites::InvitesUi,
+	extras: crate::server_extras::ExtrasUi,
 	integrations: crate::server_integrations::IntegrationsUi,
 	audit_log: crate::server_audit_log::AuditLogUi,
 }
@@ -525,7 +553,7 @@ impl MessagingUi {
 		self.preview_server_admin(state, guild, "applications")
 	}
 
-	pub fn take_webhook_avatar_request(&mut self) -> Option<(u64, Id, Id, u64)> {
+	pub fn take_webhook_avatar_request(&mut self) -> Option<(u64, Id, Option<Id>, u64)> {
 		if let Some(scope) = self.channel_menu.take_webhook_avatar_request() {
 			return Some(scope);
 		}
@@ -533,7 +561,7 @@ impl MessagingUi {
 		let (webhook, request) = self.server_settings.integrations.take_avatar_request()?;
 		Some((generation, guild, webhook, request))
 	}
-	pub fn webhook_avatar_active(&self, scope: (u64, Id, Id, u64)) -> bool {
+	pub fn webhook_avatar_active(&self, scope: (u64, Id, Option<Id>, u64)) -> bool {
 		self.channel_menu.webhook_avatar_active(scope)
 			|| (self.server_settings.scope == Some((scope.0, scope.1))
 				&& self
@@ -544,7 +572,7 @@ impl MessagingUi {
 	pub fn accept_webhook_avatar(
 		&mut self,
 		ctx: &egui::Context,
-		scope: (u64, Id, Id, u64),
+		scope: (u64, Id, Option<Id>, u64),
 		result: Result<Option<(String, egui::ColorImage)>, &'static str>,
 	) {
 		if self.channel_menu.webhook_avatar_active(scope) {
@@ -976,6 +1004,10 @@ impl MessagingUi {
 		}
 	}
 
+	pub fn server_icon_kind(&self) -> u8 {
+		self.server_settings.icon_kind
+	}
+
 	pub fn take_server_icon_request(&mut self) -> Option<(u64, Id, u64)> {
 		let editor = &mut self.server_settings;
 		if !std::mem::take(&mut editor.icon_requested) {
@@ -1009,12 +1041,32 @@ impl MessagingUi {
 					&& image.size[0] <= 512
 					&& image.size[1] <= 512 =>
 			{
-				editor.icon = Patch::Value(data);
-				editor.icon_preview = Some(ctx.load_texture(
-					"server-icon-draft",
-					image,
-					egui::TextureOptions::LINEAR,
-				));
+				match editor.icon_kind {
+					1 => {
+						editor.banner = Patch::Value(data);
+						editor.banner_preview = Some(ctx.load_texture(
+							"server-banner-draft",
+							image,
+							egui::TextureOptions::LINEAR,
+						));
+					}
+					2 => {
+						editor.splash = Patch::Value(data);
+						editor.splash_preview = Some(ctx.load_texture(
+							"server-splash-draft",
+							image,
+							egui::TextureOptions::LINEAR,
+						));
+					}
+					_ => {
+						editor.icon = Patch::Value(data);
+						editor.icon_preview = Some(ctx.load_texture(
+							"server-icon-draft",
+							image,
+							egui::TextureOptions::LINEAR,
+						));
+					}
+				}
 				editor.icon_error = None;
 			}
 			Ok(Some(_)) => editor.icon_error = Some("server-settings-icon-too-large"),
@@ -1070,12 +1122,19 @@ impl Editor {
 		self.scope.is_some()
 	}
 	fn dirty(&self) -> bool {
-		self.draft != self.baseline || !matches!(self.icon, Patch::Absent)
+		self.draft != self.baseline
+			|| !matches!(self.icon, Patch::Absent)
+			|| !matches!(self.banner, Patch::Absent)
+			|| !matches!(self.splash, Patch::Absent)
 	}
 	fn reset(&mut self) {
 		self.draft.clone_from(&self.baseline);
 		self.icon = Patch::Absent;
 		self.icon_preview = None;
+		self.banner = Patch::Absent;
+		self.banner_preview = None;
+		self.splash = Patch::Absent;
+		self.splash_preview = None;
 		self.icon_error = None;
 		self.form_error = None;
 		self.icon_requested = false;
@@ -1106,13 +1165,29 @@ impl Editor {
 		} else {
 			Patch::Absent
 		};
+		let banner = if reapply {
+			self.banner.clone()
+		} else {
+			Patch::Absent
+		};
+		let splash = if reapply {
+			self.splash.clone()
+		} else {
+			Patch::Absent
+		};
 		let preview = reapply.then(|| self.icon_preview.take()).flatten();
+		let banner_preview = reapply.then(|| self.banner_preview.take()).flatten();
+		let splash_preview = reapply.then(|| self.splash_preview.take()).flatten();
 		self.reset();
 		self.icon_preview = preview;
+		self.banner_preview = banner_preview;
+		self.splash_preview = splash_preview;
 		if let Some(changes) = changes {
 			changes.apply(self.draft.as_mut().unwrap());
 		}
 		self.icon = icon;
+		self.banner = banner;
+		self.splash = splash;
 	}
 	pub fn show(
 		&mut self,
@@ -1179,6 +1254,26 @@ impl Editor {
 		{
 			commands.push(command);
 		}
+		if self.page == Page::VanityUrl
+			&& let Some(command) = self.extras.load_vanity(state, guild)
+		{
+			commands.push(command);
+		}
+		if self.page == Page::Widget
+			&& let Some(command) = self.extras.load_widget(state, guild)
+		{
+			commands.push(command);
+		}
+		if self.page == Page::Templates
+			&& let Some(command) = self.extras.load_templates(state, guild)
+		{
+			commands.push(command);
+		}
+		if self.page == Page::Bans
+			&& let Some(command) = self.moderation.load_bans(state, guild)
+		{
+			commands.push(command);
+		}
 		if self.page == Page::Roles
 			&& let Some(command) = self.roles.load(state, guild)
 		{
@@ -1216,7 +1311,16 @@ impl Editor {
 					.zip(self.draft.as_ref())
 					.map(|(before, draft)| Edit::between(before, draft));
 				let conflict = self.baseline.as_ref().zip(self.draft.as_ref()).is_some_and(
-					|(before, draft)| settings_conflict(before, draft, snapshot, &self.icon),
+					|(before, draft)| {
+						settings_conflict(
+							before,
+							draft,
+							snapshot,
+							&self.icon,
+							&self.banner,
+							&self.splash,
+						)
+					},
 				);
 				if conflict || self.refresh_conflict {
 					self.refresh_conflict = true;
@@ -1880,7 +1984,8 @@ impl Editor {
 				return;
 			}
 			Page::Bans => {
-				self.moderation.show_bans(ui, state, guild, commands);
+				self.moderation
+					.show_bans(ui, state, guild, avatars, commands);
 				return;
 			}
 			Page::Events => {
@@ -1940,7 +2045,7 @@ impl Editor {
 					commands.extend(self.admin.load(state, guild, true));
 					return;
 				}
-				self.moderation.show(ui, state, guild, commands);
+				self.moderation.show(ui, state, guild, avatars, commands);
 				return;
 			}
 			Page::AuditLog => {
@@ -2024,6 +2129,18 @@ impl Editor {
 				);
 				return;
 			}
+			Page::VanityUrl => {
+				self.extras.show_vanity(ui, state, guild, commands);
+				return;
+			}
+			Page::Widget => {
+				self.extras.show_widget(ui, state, guild, commands);
+				return;
+			}
+			Page::Templates => {
+				self.extras.show_templates(ui, state, guild, commands);
+				return;
+			}
 			Page::Profile | Page::Engagement | Page::Safety => {}
 		}
 		if let Some(error) = state.server_settings.error {
@@ -2098,7 +2215,7 @@ impl Editor {
 				self.profile(ui, state, avatars);
 			} else if let Some(draft) = &mut self.draft {
 				if self.page == Page::Safety {
-					safety(ui, draft, &mut self.field_anchor);
+					safety(ui, state, draft, &mut self.field_anchor);
 				} else {
 					engagement(ui, state, draft, &mut self.field_anchor);
 				}
@@ -2138,6 +2255,8 @@ impl Editor {
 				traits.retain(|entry| !entry.label.is_empty());
 			}
 			edit.icon = self.icon.clone();
+			edit.banner = self.banner.clone();
+			edit.splash = self.splash.clone();
 			if !edit.valid() {
 				self.form_error = Some("server-settings-form-error-invalid");
 				return;
@@ -2217,7 +2336,7 @@ impl Editor {
 					egui::Layout::top_down(egui::Align::Min),
 					|ui| {
 						ui.set_width(form_width);
-						self.profile_form(ui);
+						self.profile_form(ui, state, avatars);
 					},
 				);
 				ui.vertical(|ui| {
@@ -2227,15 +2346,16 @@ impl Editor {
 				});
 			});
 		} else {
-			self.profile_form(ui);
+			self.profile_form(ui, state, avatars);
 			ui.add_space(28.0);
 			self.preview(ui, state, avatars);
 		}
 	}
-	fn profile_form(&mut self, ui: &mut egui::Ui) {
+	fn profile_form(&mut self, ui: &mut egui::Ui, state: &State, avatars: &mut Avatars) {
 		let Some(draft) = &mut self.draft else {
 			return;
 		};
+		let guild = draft.guild;
 		let colors = design::palette(ui);
 		// Column spacing must not leak into the swatch, trait and button rows.
 		ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
@@ -2253,7 +2373,8 @@ impl Editor {
 		ui.add_space(16.0);
 		search_anchor(ui, &mut self.field_anchor, "icon");
 		let icon_pending = self.icon_pending;
-		let removable = draft.icon.is_some() || matches!(self.icon, Patch::Value(_));
+		let removable = (draft.icon.is_some() && !matches!(self.icon, Patch::Null))
+			|| matches!(self.icon, Patch::Value(_));
 		let (change, remove) = design::group(ui, "server-settings-profile-form-icon", |ui| {
 			design::hint(
 				ui,
@@ -2264,6 +2385,7 @@ impl Editor {
 				.inner
 		});
 		if change {
+			self.icon_kind = 0;
 			self.icon_requested = true;
 			self.icon_pending = true;
 			self.icon_error = None;
@@ -2271,8 +2393,10 @@ impl Editor {
 		if remove {
 			self.icon = Patch::Null;
 			self.icon_preview = None;
-			self.icon_pending = false;
-			self.icon_requested = false;
+			if self.icon_kind == 0 {
+				self.icon_pending = false;
+				self.icon_requested = false;
+			}
 		}
 		if let Some(error) = self.icon_error {
 			ui.add_space(8.0);
@@ -2280,6 +2404,151 @@ impl Editor {
 		}
 		ui.add_space(16.0);
 		search_anchor(ui, &mut self.field_anchor, "banner");
+		let has_banner = state.guild_has_feature(guild, model::GUILD_FEATURE_BANNER)
+			|| state.guild_has_feature(guild, model::GUILD_FEATURE_ANIMATED_BANNER)
+			|| state.server_boost_tier(guild).is_some_and(|tier| tier >= 2)
+			|| draft.banner.is_some();
+		let has_animated_banner = state
+			.guild_has_feature(guild, model::GUILD_FEATURE_ANIMATED_BANNER)
+			|| state.server_boost_tier(guild).is_some_and(|tier| tier >= 3);
+		let banner_removable = (draft.banner.is_some() && !matches!(self.banner, Patch::Null))
+			|| matches!(self.banner, Patch::Value(_));
+		let mut banner_change = false;
+		let mut banner_remove = false;
+		design::group(ui, "server-settings-profile-form-banner-image", |ui| {
+			design::hint(
+				ui,
+				if has_animated_banner {
+					"server-settings-banner-image-animated-hint"
+				} else if has_banner {
+					"server-settings-banner-image-hint"
+				} else {
+					"server-settings-banner-image-tier-hint"
+				},
+			);
+			ui.add_space(4.0);
+			ui.horizontal_wrapped(|ui| {
+				banner_change = ui
+					.add_enabled_ui(!icon_pending && has_banner, |ui| {
+						design::button(
+							ui,
+							if icon_pending && self.icon_kind == 1 {
+								"server-settings-profile-form-preparing-image"
+							} else {
+								"server-settings-banner-image-upload"
+							},
+							design::ButtonKind::Primary,
+						)
+					})
+					.inner
+					.clicked();
+				banner_remove = ui
+					.add_enabled_ui(banner_removable, |ui| {
+						design::button(
+							ui,
+							"server-settings-banner-image-remove",
+							design::ButtonKind::Outline,
+						)
+					})
+					.inner
+					.clicked();
+			});
+		});
+		if banner_change {
+			self.icon_kind = 1;
+			self.icon_requested = true;
+			self.icon_pending = true;
+			self.icon_error = None;
+		}
+		if banner_remove {
+			self.banner = Patch::Null;
+			self.banner_preview = None;
+			if self.icon_kind == 1 {
+				self.icon_pending = false;
+				self.icon_requested = false;
+			}
+		}
+		ui.add_space(16.0);
+		let has_splash = state.guild_has_feature(guild, model::GUILD_FEATURE_INVITE_SPLASH)
+			|| state.server_boost_tier(guild).is_some_and(|tier| tier >= 1)
+			|| draft.splash.is_some();
+		let splash_removable = (draft.splash.is_some() && !matches!(self.splash, Patch::Null))
+			|| matches!(self.splash, Patch::Value(_));
+		let mut splash_change = false;
+		let mut splash_remove = false;
+		design::group(ui, "server-settings-profile-form-splash", |ui| {
+			design::hint(
+				ui,
+				if has_splash {
+					"server-settings-splash-hint"
+				} else {
+					"server-settings-splash-tier-hint"
+				},
+			);
+			if let Some(texture) = &self.splash_preview {
+				ui.add_space(4.0);
+				let (rect, _) =
+					ui.allocate_exact_size(egui::vec2(224.0, 126.0), egui::Sense::hover());
+				egui::Image::from_texture(texture)
+					.corner_radius(8)
+					.paint_at(ui, rect);
+			} else if !matches!(self.splash, Patch::Null)
+				&& let Some(hash) = draft.splash.as_deref()
+			{
+				ui.add_space(4.0);
+				let (rect, _) =
+					ui.allocate_exact_size(egui::vec2(224.0, 126.0), egui::Sense::hover());
+				avatars.paint_cover_art(
+					ui,
+					format!("guild-splash-{guild}-{hash}"),
+					rect,
+					8,
+					state.demo,
+				);
+			}
+			ui.add_space(4.0);
+			ui.horizontal_wrapped(|ui| {
+				splash_change = ui
+					.add_enabled_ui(!icon_pending && has_splash, |ui| {
+						design::button(
+							ui,
+							if icon_pending && self.icon_kind == 2 {
+								"server-settings-profile-form-preparing-image"
+							} else {
+								"server-settings-splash-upload"
+							},
+							design::ButtonKind::Primary,
+						)
+					})
+					.inner
+					.clicked();
+				splash_remove = ui
+					.add_enabled_ui(splash_removable, |ui| {
+						design::button(
+							ui,
+							"server-settings-splash-remove",
+							design::ButtonKind::Outline,
+						)
+					})
+					.inner
+					.clicked();
+			});
+		});
+		if splash_change {
+			self.icon_kind = 2;
+			self.icon_requested = true;
+			self.icon_pending = true;
+			self.icon_error = None;
+		}
+		if splash_remove {
+			self.splash = Patch::Null;
+			self.splash_preview = None;
+			if self.icon_kind == 2 {
+				self.icon_pending = false;
+				self.icon_requested = false;
+			}
+		}
+		ui.add_space(16.0);
 		design::group(ui, "server-settings-profile-form-banner", |ui| {
 			ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
 			let swatch_width = ((ui.available_width() - 32.0) / 5.0).max(20.0);
@@ -2380,7 +2649,6 @@ impl Editor {
 			});
 		});
 		ui.add_space(16.0);
-		let guild = draft.guild;
 		design::group(ui, "server-settings-profile-server-id", |ui| {
 			design::row(
 				ui,
@@ -2417,6 +2685,20 @@ impl Editor {
 				let (banner, _) =
 					ui.allocate_exact_size(egui::vec2(width, 125.0), egui::Sense::hover());
 				gradient(ui, banner, draft.banner_color.unwrap_or(0x2153dc), 16);
+				if let Some(texture) = &self.banner_preview {
+					egui::Image::from_texture(texture)
+						.corner_radius(egui::CornerRadius {
+							nw: 16,
+							ne: 16,
+							sw: 0,
+							se: 0,
+						})
+						.paint_at(ui, banner);
+				} else if !matches!(self.banner, Patch::Null)
+					&& let Some(hash) = draft.banner.as_deref()
+				{
+					avatars.paint_guild_banner(ui, draft.guild, hash, banner, 16, state.demo);
+				}
 				egui::Frame::new().inner_margin(16).show(ui, |ui| {
 					ui.set_width(width - 32.0);
 					let icon_rect = egui::Rect::from_min_size(
@@ -2503,6 +2785,8 @@ fn settings_conflict(
 	draft: &Settings,
 	actual: &Settings,
 	icon: &Patch<String>,
+	banner: &Patch<String>,
+	splash: &Patch<String>,
 ) -> bool {
 	macro_rules! field {
 		($field:ident) => {
@@ -2523,9 +2807,19 @@ fn settings_conflict(
 		|| field!(afk_timeout)
 		|| field!(verification_level)
 		|| field!(explicit_content_filter)
+		|| field!(premium_progress_bar_enabled)
+		|| field!(preferred_locale)
+		|| field!(safety_alerts_channel_id)
+		|| field!(raid_alerts_disabled)
 		|| (!matches!(icon, Patch::Absent)
 			&& before.icon != actual.icon
 			&& !(matches!(icon, Patch::Null) && actual.icon.is_none()))
+		|| (!matches!(banner, Patch::Absent)
+			&& before.banner != actual.banner
+			&& !(matches!(banner, Patch::Null) && actual.banner.is_none()))
+		|| (!matches!(splash, Patch::Absent)
+			&& before.splash != actual.splash
+			&& !(matches!(splash, Patch::Null) && actual.splash.is_none()))
 }
 
 const BANNER_SWATCHES: [u32; 10] = [
@@ -2803,6 +3097,33 @@ fn engagement(
 		}
 	});
 	ui.add_space(24.0);
+	search_anchor(ui, anchor, "boost");
+	design::section(
+		ui,
+		"server-settings-engagement-boost-bar-section",
+		Some("server-settings-engagement-boost-bar-desc"),
+	);
+	design::card(ui, |ui| {
+		design::switch(
+			ui,
+			"server-settings-engagement-boost-bar",
+			Some("server-settings-engagement-boost-bar-help"),
+			&mut draft.premium_progress_bar_enabled,
+		);
+	});
+	ui.add_space(24.0);
+	search_anchor(ui, anchor, "locale");
+	design::section(
+		ui,
+		"server-settings-engagement-locale-section",
+		Some("server-settings-engagement-locale-desc"),
+	);
+	design::card(ui, |ui| {
+		design::row(ui, "server-settings-engagement-locale-label", None, |ui| {
+			locale_picker(ui, &mut draft.preferred_locale)
+		});
+	});
+	ui.add_space(24.0);
 	search_anchor(ui, anchor, "inactive");
 	design::section(
 		ui,
@@ -2816,7 +3137,17 @@ fn engagement(
 			ui,
 			"server-settings-engagement-inactive-channel",
 			None,
-			|ui| channel_picker(ui, state, draft.guild, &mut draft.afk_channel_id, true),
+			|ui| {
+				channel_picker_for(
+					ui,
+					state,
+					draft.guild,
+					&mut draft.afk_channel_id,
+					true,
+					"server-afk-channel",
+					"server-settings-channel-picker-no-inactive-channel",
+				)
+			},
 		);
 		design::card_divider(ui);
 		search_anchor(ui, anchor, "timeout");
@@ -2862,7 +3193,12 @@ const CONTENT_FILTERS: [&str; 3] = [
 	"server-settings-safety-filter-all",
 ];
 
-fn safety(ui: &mut egui::Ui, draft: &mut Settings, anchor: &mut Option<&'static str>) {
+fn safety(
+	ui: &mut egui::Ui,
+	state: &State,
+	draft: &mut Settings,
+	anchor: &mut Option<&'static str>,
+) {
 	ui.set_max_width(ui.available_width().min(850.0));
 	design::page_header(
 		ui,
@@ -2920,6 +3256,96 @@ fn safety(ui: &mut egui::Ui, draft: &mut Settings, anchor: &mut Option<&'static 
 			}
 		}
 	});
+	ui.add_space(24.0);
+	search_anchor(ui, anchor, "raid-alerts");
+	design::section(
+		ui,
+		"server-settings-safety-raid-alerts-section",
+		Some("server-settings-safety-raid-alerts-desc"),
+	);
+	design::card(ui, |ui| {
+		let mut enabled = !draft.raid_alerts_disabled;
+		if design::switch(
+			ui,
+			"server-settings-safety-raid-alerts",
+			Some("server-settings-safety-raid-alerts-help"),
+			&mut enabled,
+		)
+		.changed()
+		{
+			draft.raid_alerts_disabled = !enabled;
+		}
+		design::card_divider(ui);
+		design::row(
+			ui,
+			"server-settings-safety-alerts-channel",
+			Some("server-settings-safety-alerts-channel-help"),
+			|ui| {
+				channel_picker_for(
+					ui,
+					state,
+					draft.guild,
+					&mut draft.safety_alerts_channel_id,
+					false,
+					"server-safety-alerts-channel",
+					"server-settings-channel-picker-no-safety-channel",
+				)
+			},
+		);
+	});
+}
+
+const PREFERRED_LOCALES: [(&str, &str); 32] = [
+	("en-US", "English (US)"),
+	("en-GB", "English (UK)"),
+	("bg", "Български (bg)"),
+	("zh-CN", "中文 (zh-CN)"),
+	("zh-TW", "繁體中文 (zh-TW)"),
+	("hr", "Hrvatski (hr)"),
+	("cs", "Čeština (cs)"),
+	("da", "Dansk (da)"),
+	("nl", "Nederlands (nl)"),
+	("fi", "Suomi (fi)"),
+	("fr", "Français (fr)"),
+	("de", "Deutsch (de)"),
+	("el", "Ελληνικά (el)"),
+	("hi", "हिन्दी (hi)"),
+	("hu", "Magyar (hu)"),
+	("id", "Bahasa Indonesia (id)"),
+	("it", "Italiano (it)"),
+	("ja", "日本語 (ja)"),
+	("ko", "한국어 (ko)"),
+	("lt", "Lietuviškai (lt)"),
+	("no", "Norsk (no)"),
+	("pl", "Polski (pl)"),
+	("pt-BR", "Português do Brasil (pt-BR)"),
+	("ro", "Română (ro)"),
+	("ru", "Русский (ru)"),
+	("es-ES", "Español (es-ES)"),
+	("es-419", "Español LATAM (es-419)"),
+	("sv-SE", "Svenska (sv-SE)"),
+	("th", "ไทย (th)"),
+	("tr", "Türkçe (tr)"),
+	("uk", "Українська (uk)"),
+	("vi", "Tiếng Việt (vi)"),
+];
+
+fn locale_picker(ui: &mut egui::Ui, locale: &mut String) {
+	let current = PREFERRED_LOCALES
+		.iter()
+		.find(|(code, _)| *code == locale.as_str())
+		.map_or(locale.as_str(), |(_, label)| *label);
+	egui::ComboBox::from_id_salt("server-preferred-locale")
+		.selected_text(current)
+		.width(PICKER_WIDTH.min(ui.available_width()))
+		.show_ui(ui, |ui| {
+			for (code, label) in PREFERRED_LOCALES {
+				if ui.selectable_label(locale == code, label).clicked() {
+					locale.clear();
+					locale.push_str(code);
+				}
+			}
+		});
 }
 
 fn channel_picker(
@@ -2928,6 +3354,34 @@ fn channel_picker(
 	guild: Id,
 	selected: &mut Option<Id>,
 	voice: bool,
+) {
+	channel_picker_for(
+		ui,
+		state,
+		guild,
+		selected,
+		voice,
+		if voice {
+			"server-afk-channel"
+		} else {
+			"server-system-channel"
+		},
+		if voice {
+			"server-settings-channel-picker-no-inactive-channel"
+		} else {
+			"server-settings-channel-picker-no-system-messages-channel"
+		},
+	);
+}
+
+fn channel_picker_for(
+	ui: &mut egui::Ui,
+	state: &State,
+	guild: Id,
+	selected: &mut Option<Id>,
+	voice: bool,
+	salt: &'static str,
+	none_key: &'static str,
 ) {
 	let choices: Vec<_> = state
 		.channels
@@ -2948,10 +3402,8 @@ fn channel_picker(
 		|| {
 			crate::i18n::translate_if_key(if selected.is_some() {
 				"server-settings-channel-picker-unavailable-channel"
-			} else if voice {
-				"server-settings-channel-picker-no-inactive-channel"
 			} else {
-				"server-settings-channel-picker-no-system-messages-channel"
+				none_key
 			})
 		},
 		|channel| channel.name.clone(),
@@ -2965,7 +3417,7 @@ fn channel_picker(
 		));
 	}
 	let empty = choices.is_empty();
-	let response = egui::ComboBox::from_id_salt(("server-channel", voice))
+	let response = egui::ComboBox::from_id_salt(salt)
 		.selected_text(label)
 		.width(PICKER_WIDTH.min(ui.available_width()))
 		.show_ui(ui, |ui| {
@@ -3307,6 +3759,8 @@ mod navigation_tests {
 			verification_level: 1,
 			content_filter: 2,
 			incident: Some(Default::default()),
+			dm_spam_detected_at: None,
+			raid_detected_at: None,
 		});
 		(state, guild, editor)
 	}
@@ -4085,14 +4539,18 @@ mod navigation_tests {
 			&before,
 			editor.draft.as_ref().unwrap(),
 			&latest,
-			&Patch::Absent
+			&Patch::Absent,
+			&Patch::Absent,
+			&Patch::Absent,
 		));
 		latest.name = "Another server name".into();
 		assert!(settings_conflict(
 			&before,
 			editor.draft.as_ref().unwrap(),
 			&latest,
-			&Patch::Absent
+			&Patch::Absent,
+			&Patch::Absent,
+			&Patch::Absent,
 		));
 		state.server_settings.guild = Some(guild);
 		state.server_settings.snapshot = Some(latest.clone());

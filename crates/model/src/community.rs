@@ -4,6 +4,10 @@ use crate::Id;
 use serde::{Deserialize, Serialize};
 
 pub const MAX_EVENTS: usize = 100;
+pub const MAX_EVENT_USERS: usize = 100;
+pub const MAX_ACTIVE_EVENTS_PER_GUILD: usize = 32;
+pub const MAX_ACTIVE_EVENT_GUILDS: usize = 200;
+pub const MAX_EVENT_IMAGE_DATA_URI: usize = 22 + 4 * (256 * 1024usize).div_ceil(3);
 pub const MAX_BYTES: usize = 768 * 1024;
 pub const MAX_WIRE: usize = 1024 * 1024;
 
@@ -116,6 +120,8 @@ pub struct EventDraft {
 	pub start: i64,
 	pub end: Option<i64>,
 	pub recurrence: Option<Recurrence>,
+	/// Bounded cover image upload (`Value(data_uri)`), clear (`Null`), or unchanged (`Absent`).
+	pub image: crate::Patch<String>,
 }
 impl EventDraft {
 	pub fn valid(&self) -> bool {
@@ -133,6 +139,13 @@ impl EventDraft {
 			.recurrence
 			.as_ref()
 			.is_none_or(|r| r.valid() && r.start > 0)
+			&& match &self.image {
+				crate::Patch::Absent | crate::Patch::Null => true,
+				crate::Patch::Value(uri) => {
+					uri.len() <= MAX_EVENT_IMAGE_DATA_URI
+						&& uri.starts_with("data:image/png;base64,")
+				}
+			}
 	}
 	pub fn bytes(&self) -> usize {
 		size_of::<Self>()
@@ -140,6 +153,10 @@ impl EventDraft {
 			+ self.description.capacity()
 			+ self.location.capacity()
 			+ self.recurrence.as_ref().map_or(0, Recurrence::bytes)
+			+ match &self.image {
+				crate::Patch::Value(uri) => uri.capacity(),
+				crate::Patch::Absent | crate::Patch::Null => 0,
+			}
 	}
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -149,6 +166,7 @@ pub struct ScheduledEvent {
 	pub creator: Option<Id>,
 	pub status: u8,
 	pub draft: EventDraft,
+	pub image: Option<String>,
 	pub user_count: Option<u32>,
 	pub exceptions: Vec<EventException>,
 }
@@ -158,6 +176,7 @@ impl ScheduledEvent {
 			&& self.guild.0 != 0
 			&& (1..=4).contains(&self.status)
 			&& self.draft.valid()
+			&& self.image.as_deref().is_none_or(crate::valid_avatar_hash)
 			&& self.exceptions.len() <= MAX_EXCEPTIONS
 			&& self.exceptions.iter().enumerate().all(|(i, e)| {
 				e.valid() && e.event == self.id && self.exceptions[..i].iter().all(|p| p.id != e.id)
@@ -166,10 +185,49 @@ impl ScheduledEvent {
 	pub fn bytes(&self) -> usize {
 		size_of::<Self>()
 			+ self.draft.bytes()
+			+ self.image.as_ref().map_or(0, String::capacity)
 			+ self.exceptions.capacity() * size_of::<EventException>()
 	}
 	pub fn link(&self) -> String {
 		format!("https://discord.com/events/{}/{}", self.guild, self.id)
+	}
+	/// Compares server-returned event fields against a submitted draft, accounting for cover image hash readback.
+	pub fn matches_draft(&self, draft: &EventDraft) -> bool {
+		self.draft.name == draft.name
+			&& self.draft.description == draft.description
+			&& self.draft.channel == draft.channel
+			&& self.draft.entity_type == draft.entity_type
+			&& self.draft.location == draft.location
+			&& self.draft.start == draft.start
+			&& self.draft.end == draft.end
+			&& self.draft.recurrence == draft.recurrence
+			&& match &draft.image {
+				crate::Patch::Absent => true,
+				crate::Patch::Null => self.image.is_none(),
+				crate::Patch::Value(_) => self.image.is_some(),
+			}
+	}
+}
+#[derive(Clone, PartialEq, Eq)]
+pub struct EventUser {
+	pub user: crate::User,
+	pub nick: Option<String>,
+}
+impl std::fmt::Debug for EventUser {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("EventUser")
+			.field("user_id", &self.user.id)
+			.field("name", &self.user.name)
+			.field("nick", &self.nick)
+			.finish()
+	}
+}
+impl EventUser {
+	pub fn valid(&self) -> bool {
+		self.user.id.0 != 0 && self.nick.as_deref().is_none_or(|nick| text(nick, 0, 64))
+	}
+	pub fn bytes(&self) -> usize {
+		size_of::<Self>() + self.user.heap_bytes() + self.nick.as_ref().map_or(0, String::capacity)
 	}
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -289,6 +347,7 @@ pub enum Action {
 		occurrence: Id,
 	},
 	GetEvent(Id),
+	ListUsers(Id),
 	Create(EventDraft),
 	Edit {
 		before: ScheduledEvent,
@@ -328,11 +387,15 @@ impl Action {
 	pub fn write(&self) -> bool {
 		!matches!(
 			self,
-			Self::ListEvents | Self::GetEvent(_) | Self::GetStage { .. }
+			Self::ListEvents | Self::GetEvent(_) | Self::ListUsers(_) | Self::GetStage { .. }
 		)
 	}
 	pub fn valid(&self) -> bool {
-		if self.bytes() > 64 * 1024 {
+		let max_bytes = match self {
+			Self::Create(_) | Self::Edit { .. } => 64 * 1024 + MAX_EVENT_IMAGE_DATA_URI,
+			_ => 64 * 1024,
+		};
+		if self.bytes() > max_bytes {
 			return false;
 		}
 		match self {
@@ -361,7 +424,9 @@ impl Action {
 			| Self::RsvpOccurrence {
 				event, occurrence, ..
 			} => event.0 != 0 && occurrence.0 != 0,
-			Self::GetEvent(id) | Self::Delete(id) | Self::EndStage(id) => id.0 != 0,
+			Self::GetEvent(id) | Self::ListUsers(id) | Self::Delete(id) | Self::EndStage(id) => {
+				id.0 != 0
+			}
 			Self::GetStage {
 				channel,
 				call_request,
@@ -432,6 +497,10 @@ pub struct StageVoiceSnapshot {
 #[allow(clippy::large_enum_variant)]
 pub enum Outcome {
 	Events(EventPage),
+	EventUsers {
+		event: Id,
+		users: Vec<EventUser>,
+	},
 	Exception {
 		event: Id,
 		exception: EventException,
@@ -465,6 +534,10 @@ impl Outcome {
 		size_of::<Self>()
 			+ match self {
 				Self::Events(p) => p.bytes(),
+				Self::EventUsers { users, .. } => {
+					users.capacity() * size_of::<EventUser>()
+						+ users.iter().map(EventUser::bytes).sum::<usize>()
+				}
 				Self::Event(e) => e.bytes(),
 				Self::Stage { instance, .. } => instance.as_ref().map_or(0, StageInstance::bytes),
 				_ => 0,

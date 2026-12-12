@@ -58,16 +58,61 @@ pub fn execute(state: &mut State, guild: Id, request: u64, action: Action) -> Ev
 			Some(e) => Outcome::Event(e),
 			None => return failure(guild, request),
 		},
-		Action::Create(draft) => Outcome::Event(ScheduledEvent {
-			id: Id(1_000_000 + request),
-			guild,
-			creator: state.user.as_ref().map(|u| u.id),
-			status: 1,
-			draft,
-			exceptions: vec![],
-			user_count: Some(1),
-		}),
-		Action::Edit { mut before, after } => {
+		Action::ListUsers(event) => {
+			let mut users = Vec::new();
+			if let Some(user) = state.user.clone() {
+				users.push(EventUser { user, nick: None });
+			}
+			if let Some(members) = state
+				.members
+				.as_ref()
+				.filter(|list| list.guild == Some(guild))
+			{
+				for slot in members.slots.iter().flatten() {
+					if users.len() >= MAX_EVENT_USERS {
+						break;
+					}
+					if let model::MemberSlot::Person(member) = slot
+						&& !users.iter().any(|u| u.user.id == member.user.id)
+					{
+						users.push(EventUser {
+							user: member.user.clone(),
+							nick: member.nick.clone(),
+						});
+					}
+				}
+			}
+			Outcome::EventUsers { event, users }
+		}
+		Action::Create(mut draft) => {
+			let image = match std::mem::replace(&mut draft.image, model::Patch::Absent) {
+				model::Patch::Value(_) => Some(format!("demo_cover_{request:08x}")),
+				model::Patch::Absent | model::Patch::Null => None,
+			};
+			Outcome::Event(ScheduledEvent {
+				id: Id(1_000_000 + request),
+				guild,
+				creator: state.user.as_ref().map(|u| u.id),
+				status: 1,
+				draft,
+				image,
+				exceptions: vec![],
+				user_count: Some(1),
+			})
+		}
+		Action::Edit {
+			mut before,
+			mut after,
+		} => {
+			match std::mem::replace(&mut after.image, model::Patch::Absent) {
+				model::Patch::Value(_) => {
+					before.image = Some(format!("demo_cover_{request:08x}"));
+				}
+				model::Patch::Null => {
+					before.image = None;
+				}
+				model::Patch::Absent => {}
+			}
 			before.draft = after;
 			Outcome::Event(before)
 		}

@@ -638,6 +638,85 @@ impl State {
 			request,
 		}))
 	}
+	/// Toggle a reaction directly on a forum post's starter message (`message_id == post_id`).
+	pub fn prepare_forum_post_reaction(
+		&mut self,
+		post: Id,
+		emoji: ReactionEmoji,
+	) -> Option<crate::Command> {
+		if post.0 == 0 || !emoji.valid() || emoji.name.is_none() || !self.can_read_history(post) {
+			return None;
+		}
+		let parent = self.channel(post)?.parent_id?;
+		if self.selected != Some(parent) || !self.is_forum(parent) {
+			return None;
+		}
+		if !self.demo
+			&& (self.auth != AuthState::Authenticated
+				|| !self.gateway_connected
+				|| self.reactions.writing.is_some())
+		{
+			return None;
+		}
+		let before = self
+			.posts
+			.preview_reactions(post)
+			.unwrap_or_default()
+			.to_vec();
+		let existing = before.iter().find(|r| r.emoji.same(&emoji));
+		if existing.is_none() && before.len() >= model::MAX_REACTIONS {
+			self.status = "Reaction limit reached";
+			return None;
+		}
+		let add = existing.is_none_or(|r| !r.me);
+		if add && self.permission(post, model::permissions::ADD_REACTIONS) != Some(true) {
+			return None;
+		}
+		let mut after = before.clone();
+		if let Some(reaction) = after.iter_mut().find(|r| r.emoji.same(&emoji)) {
+			reaction.count = if add {
+				reaction.count.checked_add(1)?
+			} else {
+				reaction.count.saturating_sub(1)
+			};
+			reaction.me = add;
+			reaction.count_details.normal = if add {
+				reaction.count_details.normal.saturating_add(1)
+			} else {
+				reaction.count_details.normal.saturating_sub(1)
+			};
+		} else {
+			after.push(Reaction {
+				emoji: emoji.clone(),
+				count: 1,
+				me: true,
+				me_burst: false,
+				count_details: model::ReactionCountDetails {
+					normal: 1,
+					burst: 0,
+				},
+				burst_colors: Vec::new(),
+			});
+		}
+		after.retain(|r| r.count > 0);
+		self.posts.set_preview_reactions(post, after.clone());
+		self.revision += 1;
+		if self.demo {
+			return None;
+		}
+		self.reactions.preview = Some((post, before, after));
+		self.reactions.sequence = self.reactions.sequence.wrapping_add(1);
+		let request = self.reactions.sequence;
+		self.reactions.writing = Some((post, request));
+		Some(crate::Command::Reactions(Command::Set {
+			channel: post,
+			message: post,
+			emoji,
+			add,
+			burst: false,
+			request,
+		}))
+	}
 	pub fn prepare_remove_all_reactions(&mut self, message: Id) -> Option<crate::Command> {
 		let channel = self.selected?;
 		if self.reactions.writing.is_some()
@@ -842,7 +921,14 @@ impl State {
 				request,
 				result,
 			} => {
-				if self.selected != Some(channel)
+				let forum_post = channel == message
+					&& self
+						.channel(channel)
+						.and_then(|c| c.parent_id)
+						.is_some_and(|parent| {
+							self.selected == Some(parent) && self.is_forum(parent)
+						});
+				if (self.selected != Some(channel) && !forum_post)
 					|| self.reactions.writing != Some((message, request))
 				{
 					return Ok(());
@@ -850,21 +936,31 @@ impl State {
 				self.reactions.writing = None;
 				match result {
 					Ok(()) => {
-						self.refresh_reactions(message);
+						if forum_post {
+							self.reactions.preview = None;
+						} else {
+							self.refresh_reactions(message);
+						}
 					}
 					Err(failure) => {
 						let before = self.reactions.preview.take().map(|(_, before, _)| before);
-						// A timed-out write may have succeeded. Read back; never repeat the write.
-						if failure == Failure::Ambiguous {
-							self.refresh_reactions(message);
-						}
-						if let Some(before) = before
-							&& self
-								.timeline
-								.get(message)
-								.is_some_and(|m| m.reactions.is_none())
-						{
-							self.timeline.set_reactions(message, Some(before))?;
+						if forum_post {
+							if let Some(before) = before {
+								self.posts.set_preview_reactions(channel, before);
+							}
+						} else {
+							// A timed-out write may have succeeded. Read back; never repeat the write.
+							if failure == Failure::Ambiguous {
+								self.refresh_reactions(message);
+							}
+							if let Some(before) = before
+								&& self
+									.timeline
+									.get(message)
+									.is_some_and(|m| m.reactions.is_none())
+							{
+								self.timeline.set_reactions(message, Some(before))?;
+							}
 						}
 						self.revision += 1;
 						self.status = failure.label();

@@ -53,6 +53,7 @@ fn settings_edit(value: ServerSettingsPatch) -> Result<server_settings::Edit, St
 		afk_timeout: value.afk_timeout,
 		verification_level: None,
 		explicit_content_filter: None,
+		..Default::default()
 	})
 }
 
@@ -187,7 +188,11 @@ impl MessagingUi {
 				execute,
 			} => state.request_server_admin(
 				id(&guild_id)?,
-				server_admin::Action::Prune { days, execute },
+				server_admin::Action::Prune {
+					days,
+					include_roles: Vec::new(),
+					execute,
+				},
 			),
 			AppAction::SetMemberListVisible { guild_id, enabled } => state.request_server_admin(
 				id(&guild_id)?,
@@ -202,6 +207,7 @@ impl MessagingUi {
 				server_admin::Action::RenameEmoji {
 					id: id(&emoji_id)?,
 					name,
+					roles: None,
 				},
 			),
 			AppAction::DeleteServerEmoji { guild_id, emoji_id } => state.request_server_admin(

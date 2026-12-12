@@ -30,7 +30,9 @@ pub(super) struct CommunityUi {
 	guild: Option<Id>,
 	generation: u64,
 	selected: Option<Id>,
+	interested_open: Option<Id>,
 	draft: Option<Editor>,
+	cover_sequence: u64,
 	browsing_draft: bool,
 	browsing_occurrence: bool,
 	occurrence_draft: Option<OccurrenceEditor>,
@@ -72,6 +74,12 @@ struct Editor {
 	start: String,
 	end: String,
 	repeat: u8,
+	image_patch: model::Patch<String>,
+	cover_preview: Option<egui::TextureHandle>,
+	cover_error: Option<&'static str>,
+	cover_request: u64,
+	cover_pick: bool,
+	cover_pending: bool,
 }
 
 struct OccurrenceEditor {
@@ -149,6 +157,7 @@ impl Editor {
 				start: (OffsetDateTime::now_utc() + time::Duration::hours(1)).unix_timestamp(),
 				end: Some((OffsetDateTime::now_utc() + time::Duration::hours(2)).unix_timestamp()),
 				recurrence: None,
+				image: model::Patch::Absent,
 			});
 		Self {
 			step: CreateStep::Location,
@@ -169,6 +178,12 @@ impl Editor {
 			start: format_time(d.start),
 			end: d.end.map(format_time).unwrap_or_default(),
 			repeat: if d.recurrence.is_some() { 1 } else { 0 },
+			image_patch: model::Patch::Absent,
+			cover_preview: None,
+			cover_error: None,
+			cover_request: 0,
+			cover_pick: false,
+			cover_pending: false,
 			before: event,
 		}
 	}
@@ -199,6 +214,10 @@ impl Editor {
 		}
 		if self.repeat != old.repeat {
 			latest.repeat = self.repeat;
+		}
+		if self.image_patch != model::Patch::Absent {
+			latest.image_patch = self.image_patch.clone();
+			latest.cover_preview = self.cover_preview.clone();
 		}
 		*self = latest;
 	}
@@ -283,6 +302,7 @@ impl Editor {
 			start,
 			end,
 			recurrence,
+			image: self.image_patch.clone(),
 		};
 		if !draft.valid() {
 			return Err("event-draft-incomplete");
@@ -573,7 +593,65 @@ impl CommunityUi {
 		}
 	}
 
-	pub fn show(&mut self, ctx: &egui::Context, state: &mut State, commands: &mut Vec<Command>) {
+	pub fn take_event_cover_request(&mut self) -> Option<(u64, Id, u64)> {
+		let editor = self.draft.as_mut()?;
+		if !std::mem::take(&mut editor.cover_pick) {
+			return None;
+		}
+		self.cover_sequence = self.cover_sequence.wrapping_add(1).max(1);
+		editor.cover_request = self.cover_sequence;
+		editor.cover_pending = true;
+		editor.cover_error = None;
+		Some((self.generation, editor.guild, editor.cover_request))
+	}
+
+	pub fn event_cover_active(&self, scope: (u64, Id, u64)) -> bool {
+		self.generation == scope.0
+			&& self
+				.draft
+				.as_ref()
+				.is_some_and(|editor| editor.guild == scope.1 && editor.cover_request == scope.2)
+	}
+
+	pub fn accept_event_cover(
+		&mut self,
+		ctx: &egui::Context,
+		scope: (u64, Id, u64),
+		result: Result<Option<(String, egui::ColorImage)>, &'static str>,
+	) {
+		if !self.event_cover_active(scope) {
+			return;
+		}
+		let Some(editor) = self.draft.as_mut() else {
+			return;
+		};
+		editor.cover_pending = false;
+		match result {
+			Ok(Some((uri, preview))) => {
+				editor.image_patch = model::Patch::Value(uri);
+				editor.cover_preview = Some(ctx.load_texture(
+					format!("event-cover-draft-{}-{}-{}", scope.0, scope.1, scope.2),
+					preview,
+					egui::TextureOptions::LINEAR,
+				));
+				editor.cover_error = None;
+			}
+			Ok(None) => {
+				editor.cover_error = None;
+			}
+			Err(error) => {
+				editor.cover_error = Some(error);
+			}
+		}
+	}
+
+	pub fn show(
+		&mut self,
+		ctx: &egui::Context,
+		state: &mut State,
+		commands: &mut Vec<Command>,
+		avatars: &mut crate::avatars::Avatars,
+	) {
 		if self.generation != state.generation {
 			*self = Self::default();
 			return;
@@ -610,7 +688,7 @@ impl CommunityUi {
 				.as_ref()
 				.is_some_and(|draft| draft.guild == guild)
 		{
-			self.editor(ctx, state, guild, commands);
+			self.editor(ctx, state, guild, commands, avatars);
 			return;
 		}
 		let server = state
@@ -801,7 +879,7 @@ impl CommunityUi {
 							})
 							.cloned();
 						if let Some(event) = event {
-							self.detail(ui, state, event, commands);
+							self.detail(ui, state, event, commands, avatars);
 						} else if !state.community.pending() {
 							ui.label(crate::i18n::translate("event-unavailable"));
 						}
@@ -832,6 +910,21 @@ impl CommunityUi {
 								.inner_margin(10)
 								.show(ui, |ui| {
 									ui.set_width(ui.available_width());
+									if let Some(hash) = &event.image {
+										let width = ui.available_width().max(120.0);
+										let (rect, _) = ui.allocate_exact_size(
+											egui::vec2(width, 112.0),
+											egui::Sense::hover(),
+										);
+										avatars.paint_cover_art(
+											ui,
+											format!("event-cover-{}-{hash}", event.id),
+											rect,
+											6,
+											state.demo,
+										);
+										ui.add_space(6.0);
+									}
 									ui.allocate_ui_with_layout(
 										egui::vec2(ui.available_width(), 28.0),
 										egui::Layout::right_to_left(egui::Align::Center),
@@ -952,8 +1045,21 @@ impl CommunityUi {
 		state: &mut State,
 		event: ScheduledEvent,
 		commands: &mut Vec<Command>,
+		avatars: &mut crate::avatars::Avatars,
 	) {
 		let guild = event.guild;
+		if let Some(hash) = &event.image {
+			let width = ui.available_width().max(120.0);
+			let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 160.0), egui::Sense::hover());
+			avatars.paint_cover_art(
+				ui,
+				format!("event-cover-{}-{hash}", event.id),
+				rect,
+				8,
+				state.demo,
+			);
+			ui.add_space(6.0);
+		}
 		ui.heading(&event.draft.name);
 		ui.label(event_status(event.status));
 		ui.label(time_label(event.draft.start));
@@ -993,11 +1099,84 @@ impl CommunityUi {
 		if !event.draft.description.is_empty() {
 			ui.label(&event.draft.description);
 		}
-		if let Some(count) = event.user_count {
-			ui.small(crate::i18n::translate_args(
-				"event-interested-count",
-				&[("count", &count.to_string())],
-			));
+		ui.horizontal_wrapped(|ui| {
+			if let Some(count) = event.user_count {
+				ui.small(crate::i18n::translate_args(
+					"event-interested-count",
+					&[("count", &count.to_string())],
+				));
+			}
+			let users_open = self.interested_open == Some(event.id);
+			let label = if users_open {
+				"event-hide-interested"
+			} else {
+				"event-view-interested"
+			};
+			if stage_button(ui, !state.community.pending(), label, users_open) {
+				if users_open {
+					self.interested_open = None;
+				} else {
+					self.interested_open = Some(event.id);
+					let loaded = state
+						.community
+						.event_users
+						.as_ref()
+						.is_some_and(|(g, e, _)| *g == guild && *e == event.id);
+					if !loaded {
+						submit(state, guild, Action::ListUsers(event.id), commands);
+					}
+				}
+			}
+		});
+		if self.interested_open == Some(event.id) {
+			egui::Frame::new()
+				.fill(crate::design::palette(ui).base)
+				.corner_radius(8)
+				.inner_margin(8)
+				.show(ui, |ui| {
+					ui.set_width(ui.available_width());
+					match state
+						.community
+						.event_users
+						.as_ref()
+						.filter(|(g, e, _)| *g == guild && *e == event.id)
+					{
+						Some((_, _, users)) if users.is_empty() => {
+							ui.small(crate::i18n::translate("event-interested-empty"));
+						}
+						Some((_, _, users)) => {
+							egui::ScrollArea::vertical()
+								.id_salt(("event-interested-users", event.id))
+								.max_height(180.0)
+								.show(ui, |ui| {
+									for entry in users {
+										ui.horizontal(|ui| {
+											avatars.show(ui, &entry.user, 24.0, state.demo);
+											let display = entry
+												.nick
+												.as_deref()
+												.unwrap_or(entry.user.name.as_str());
+											ui.label(display);
+											if let Some(username) = entry.user.username.as_deref()
+												&& display != username
+											{
+												ui.small(
+													egui::RichText::new(format!("@{username}"))
+														.color(crate::design::palette(ui).muted),
+												);
+											}
+										});
+									}
+								});
+						}
+						None => {
+							ui.horizontal(|ui| {
+								ui.add(crate::design::Busy::new());
+								ui.small(crate::i18n::translate("event-loading"));
+							});
+						}
+					}
+				});
 		}
 		let subscribed = state.community.events.as_ref().and_then(|p| {
 			p.subscriptions
@@ -1452,6 +1631,7 @@ impl CommunityUi {
 		state: &mut State,
 		guild: Id,
 		commands: &mut Vec<Command>,
+		avatars: &mut crate::avatars::Avatars,
 	) {
 		let Some(editor) = self.draft.as_mut() else {
 			return;
@@ -1477,7 +1657,7 @@ impl CommunityUi {
 			body.scroll(280.0, |ui| {
 				if !creating {
 					Self::event_location_fields(editor, ui, state, guild);
-					Self::event_details_fields(editor, ui);
+					Self::event_details_fields(editor, ui, state.demo, avatars);
 					return;
 				}
 				ui.heading(crate::i18n::translate(match step {
@@ -1487,7 +1667,9 @@ impl CommunityUi {
 				}));
 				match step {
 					CreateStep::Location => Self::event_location_fields(editor, ui, state, guild),
-					CreateStep::Details => Self::event_details_fields(editor, ui),
+					CreateStep::Details => {
+						Self::event_details_fields(editor, ui, state.demo, avatars)
+					}
 					CreateStep::Review => Self::event_review(editor, ui, state),
 				}
 			});
@@ -1698,7 +1880,12 @@ impl CommunityUi {
 				});
 		}
 	}
-	fn event_details_fields(editor: &mut Editor, ui: &mut egui::Ui) {
+	fn event_details_fields(
+		editor: &mut Editor,
+		ui: &mut egui::Ui,
+		demo: bool,
+		avatars: &mut crate::avatars::Avatars,
+	) {
 		ui.label(crate::i18n::translate("event-name-label"));
 		let id = editor.inputs.id("name");
 		owned_input(
@@ -1722,6 +1909,60 @@ impl CommunityUi {
 					.desired_width(f32::INFINITY),
 			),
 		);
+		ui.label(crate::i18n::translate("event-cover-label"));
+		let existing_cover = editor
+			.before
+			.as_ref()
+			.and_then(|event| event.image.as_ref().map(|hash| (event.id, hash.as_str())));
+		let has_cover = match &editor.image_patch {
+			model::Patch::Value(_) => true,
+			model::Patch::Null => false,
+			model::Patch::Absent => existing_cover.is_some(),
+		};
+		if let Some(texture) = &editor.cover_preview {
+			let width = ui.available_width().clamp(160.0, 360.0);
+			let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 120.0), egui::Sense::hover());
+			crate::emoji_picker::paint_cover(ui, rect, (texture.id(), texture.size()), 8);
+		} else if editor.image_patch == model::Patch::Absent
+			&& let Some((event_id, hash)) = existing_cover
+		{
+			let width = ui.available_width().clamp(160.0, 360.0);
+			let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 120.0), egui::Sense::hover());
+			avatars.paint_cover_art(ui, format!("event-cover-{event_id}-{hash}"), rect, 8, demo);
+		}
+		ui.horizontal_wrapped(|ui| {
+			if ui
+				.add_enabled(
+					!editor.cover_pending,
+					egui::Button::new(crate::i18n::translate("event-cover-upload")),
+				)
+				.clicked()
+			{
+				editor.cover_pick = true;
+			}
+			if has_cover
+				&& ui
+					.add_enabled(
+						!editor.cover_pending,
+						egui::Button::new(crate::i18n::translate("event-cover-remove")),
+					)
+					.clicked()
+			{
+				editor.cover_preview = None;
+				editor.cover_error = None;
+				editor.image_patch = if existing_cover.is_some() {
+					model::Patch::Null
+				} else {
+					model::Patch::Absent
+				};
+			}
+			if editor.cover_pending {
+				ui.add(crate::design::Busy::new());
+			}
+		});
+		if let Some(error) = editor.cover_error {
+			ui.colored_label(crate::design::palette(ui).danger, error);
+		}
 		Self::clock_fields(
 			ui,
 			&mut editor.inputs,
@@ -2825,13 +3066,14 @@ mod tests {
 		events: Vec<egui::Event>,
 	) -> (Vec<Command>, Vec<(String, egui::Rect)>) {
 		let mut commands = vec![];
+		let mut avatars = crate::avatars::Avatars::default();
 		let mut output = ctx.run_ui(
 			egui::RawInput {
 				screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
 				events,
 				..Default::default()
 			},
-			|ui| view.show(ui.ctx(), state, &mut commands),
+			|ui| view.show(ui.ctx(), state, &mut commands, &mut avatars),
 		);
 		output.textures_delta.clear();
 		let mut text = vec![];

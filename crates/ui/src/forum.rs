@@ -71,8 +71,10 @@ pub struct ForumUi {
 	/// `match_all`.
 	tags: Vec<Id>,
 	match_all: bool,
+	guidelines_expanded: bool,
 	draft: Option<Draft>,
 	emoji: crate::emoji_picker::Picker,
+	mention_menu: crate::mentions::Menu,
 	/// A field whose context menu asked to paste from the system clipboard.
 	pub(crate) paste: Option<(u64, Id, egui::Id)>,
 }
@@ -149,6 +151,8 @@ impl ForumUi {
 			self.forum = Some(forum);
 			self.query.clear();
 			self.tags.clear();
+			self.guidelines_expanded = false;
+			self.mention_menu = crate::mentions::Menu::default();
 			// Each forum opens the way its moderators set it up; members may change it.
 			let defaults = state.forum_defaults(forum).cloned().unwrap_or_default();
 			self.sort = defaults.sort;
@@ -193,6 +197,8 @@ impl ForumUi {
 		let mut open = None;
 		let mut archive_request = None;
 		let mut posts_request = false;
+		let mut server_search = false;
+		let mut reaction_click = None;
 		let mut summary_requests = Vec::new();
 		let mut author_lookup = Vec::new();
 		session
@@ -207,7 +213,64 @@ impl ForumUi {
 					.show(ui, |ui| {
 						ui.set_width(ui.available_width());
 						ui.spacing_mut().item_spacing.y = 12.0;
-						self.toolbar(ui, state, forum);
+						if let Some(topic) = state
+							.channel(forum)
+							.and_then(|channel| channel.topic.as_deref())
+							.map(str::trim)
+							.filter(|topic| !topic.is_empty())
+						{
+							egui::Frame::new()
+								.fill(colors.raised)
+								.stroke(egui::Stroke::new(1.0, colors.border))
+								.corner_radius(8)
+								.inner_margin(egui::Margin::symmetric(12, 8))
+								.show(ui, |ui| {
+									ui.set_width(ui.available_width());
+									ui.horizontal(|ui| {
+										ui.label(
+											design::semibold(
+												ui,
+												crate::i18n::translate("forum-guidelines-title"),
+												13.0,
+											)
+											.color(colors.text_strong),
+										);
+										ui.with_layout(
+											egui::Layout::right_to_left(egui::Align::Center),
+											|ui| {
+												if design::text_action(
+													ui,
+													if self.guidelines_expanded {
+														"forum-guidelines-collapse"
+													} else {
+														"forum-guidelines-expand"
+													},
+												)
+												.clicked()
+												{
+													self.guidelines_expanded =
+														!self.guidelines_expanded;
+												}
+											},
+										);
+									});
+									let preview: String = if self.guidelines_expanded {
+										topic.to_owned()
+									} else {
+										let line = topic.lines().next().unwrap_or(topic);
+										if line.chars().count() > 140 || topic.contains('\n') {
+											format!(
+												"{}…",
+												line.chars().take(140).collect::<String>()
+											)
+										} else {
+											line.to_owned()
+										}
+									};
+									ui.label(RichText::new(preview).size(13.0).color(colors.muted));
+								});
+						}
+						server_search |= self.toolbar(ui, state, forum);
 						if self.draft.is_some() {
 							self.composer(ui, state, forum, commands, staged, images);
 						}
@@ -229,7 +292,9 @@ impl ForumUi {
 						let filtered = !query.is_empty() || !tags.is_empty();
 						let mut posts: Vec<&Channel> = state.forum_posts(forum);
 						if self.sort == Sort::Created {
-							posts.sort_by_key(|post| std::cmp::Reverse(post.id));
+							posts.sort_by_key(|post| {
+								(!post.is_pinned(), std::cmp::Reverse(post.id))
+							});
 						}
 						let active: Vec<_> =
 							posts.into_iter().filter(|post| matches(post)).collect();
@@ -283,8 +348,15 @@ impl ForumUi {
 							.into_iter()
 							.filter(|post| !archived.iter().any(|row| row.id == post.id))
 							.collect();
-						let responses =
-							posts_view(ui, state, images, (&active, false), self.layout, now);
+						let responses = posts_view(
+							ui,
+							state,
+							images,
+							(&active, false),
+							self.layout,
+							now,
+							&mut reaction_click,
+						);
 						for (post, response) in active.iter().zip(responses) {
 							if summary_requests.len() < client_core::forum::SUMMARY_BATCH
 								&& ui.is_rect_visible(response.rect)
@@ -302,13 +374,20 @@ impl ForumUi {
 								author_lookup.push(latest.author_id);
 							}
 							menu.context(&response, state, post, view);
-							if response.clicked() {
+							if reaction_click.is_none() && response.clicked() {
 								open = Some(Open::Active(post.id));
 							}
 						}
 						posts_request = posts_footer(ui, state, forum);
-						let responses =
-							posts_view(ui, state, images, (&archived, true), self.layout, now);
+						let responses = posts_view(
+							ui,
+							state,
+							images,
+							(&archived, true),
+							self.layout,
+							now,
+							&mut reaction_click,
+						);
 						for (post, response) in archived.iter().zip(responses) {
 							if summary_requests.len() < client_core::forum::SUMMARY_BATCH
 								&& ui.is_rect_visible(response.rect)
@@ -317,7 +396,7 @@ impl ForumUi {
 								summary_requests.push(post.id);
 							}
 							menu.context(&response, state, post, view);
-							if response.clicked() {
+							if reaction_click.is_none() && response.clicked() {
 								open = Some(Open::Archived(post.id));
 							}
 						}
@@ -325,6 +404,18 @@ impl ForumUi {
 						archive_request = archive_footer(ui, state, forum, archive);
 					});
 			});
+		if let Some((post_id, emoji)) = reaction_click
+			&& let Some(command) = state.prepare_forum_post_reaction(post_id, emoji)
+		{
+			commands.push(command);
+		}
+		if server_search {
+			let name = (!self.query.trim().is_empty()).then(|| self.query.trim().to_owned());
+			let tag = self.tags.first().copied();
+			if let Some(command) = state.search_forum_posts(forum, name, tag) {
+				commands.push(command);
+			}
+		}
 		if open.is_none()
 			&& let Some(command) = state.request_post_summaries(summary_requests)
 		{
@@ -358,8 +449,9 @@ impl ForumUi {
 		}
 	}
 
-	fn toolbar(&mut self, ui: &mut egui::Ui, state: &State, forum: Id) {
+	fn toolbar(&mut self, ui: &mut egui::Ui, state: &State, forum: Id) -> bool {
 		let colors = design::palette(ui);
+		let mut server_search = false;
 		egui::Frame::new()
 			.fill(colors.raised)
 			.stroke(egui::Stroke::new(1.0, colors.border))
@@ -394,22 +486,45 @@ impl ForumUi {
 								"forum-toolbar-posting-requires-a-connected-session-with-permission-to-send-here",
 							));
 						}
+						if state.can_load_posts(forum)
+							&& (!self.query.trim().is_empty() || !self.tags.is_empty())
+							&& design::button(
+								ui,
+								"forum-search-server",
+								design::ButtonKind::Outline,
+							)
+							.clicked()
+						{
+							server_search = true;
+						}
 						ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
 							icons::inline(ui, icons::Icon::Search, 20.0, colors.muted);
-							ui.add(
-								egui::TextEdit::singleline(&mut self.query)
-									.align(egui::Align2::LEFT_CENTER)
-									.char_limit(MAX_TITLE)
-									.frame(egui::Frame::NONE)
-									.hint_text(crate::i18n::translate("forum-toolbar-search-posts"))
-									.font(egui::TextStyle::Body)
-									.desired_width(ui.available_width().max(60.0)),
-							)
-							.accessible_name(crate::i18n::translate("forum-toolbar-search-posts"));
+							let response = ui
+								.add(
+									egui::TextEdit::singleline(&mut self.query)
+										.align(egui::Align2::LEFT_CENTER)
+										.char_limit(MAX_TITLE)
+										.frame(egui::Frame::NONE)
+										.hint_text(crate::i18n::translate(
+											"forum-toolbar-search-posts",
+										))
+										.font(egui::TextStyle::Body)
+										.desired_width(ui.available_width().max(60.0)),
+								)
+								.accessible_name(crate::i18n::translate(
+									"forum-toolbar-search-posts",
+								));
+							if response.lost_focus()
+								&& ui.input(|i| i.key_pressed(egui::Key::Enter))
+								&& state.can_load_posts(forum)
+							{
+								server_search = true;
+							}
 						});
 					});
 				});
 			});
+		server_search
 	}
 
 	#[cfg(feature = "demo")]
@@ -645,12 +760,14 @@ impl ForumUi {
 		let posting = state.posting.pending.is_some() || staged.busy;
 		let error = state.posting.error;
 		let emoji = &mut self.emoji;
+		let mention_menu = &mut self.mention_menu;
 		let paste = &mut self.paste;
 		let Some(draft) = self.draft.as_mut() else {
 			return;
 		};
 		let mut submit = false;
 		let mut cancel = false;
+		let mut body_rect = None;
 		egui::Frame::new()
 			.fill(colors.raised)
 			.stroke(egui::Stroke::new(1.0, colors.border))
@@ -729,6 +846,52 @@ impl ForumUi {
 									title.request_focus();
 									draft.focus = false;
 								}
+								let body_focused = ui.ctx().memory(|m| m.has_focus(body_id()));
+								let cursor_before =
+									egui::text_edit::TextEditState::load(ui.ctx(), body_id())
+										.and_then(|s| s.cursor.char_range())
+										.filter(|r| r.is_empty())
+										.map(|r| r.primary.index.0);
+								let active_cursor = cursor_before.filter(|_| body_focused);
+								let mention_query =
+									crate::mentions::user_query(&draft.body, active_cursor)
+										.map(str::to_owned);
+								let mention_users =
+									if draft.body.contains("<@") || mention_query.is_some() {
+										crate::mentions::matching_users(
+											state,
+											forum,
+											mention_query.as_deref(),
+										)
+									} else {
+										Vec::new()
+									};
+								mention_menu.refresh(
+									state,
+									forum,
+									&draft.body,
+									active_cursor,
+									&mention_users,
+								);
+								if body_focused
+									&& let Some(pick) = mention_menu.keys(ui.ctx())
+									&& let Some(next_cursor) = crate::mentions::insert_checked(
+										state,
+										forum,
+										&mut draft.body,
+										pick,
+										true,
+									) {
+									let mut edit_state =
+										egui::text_edit::TextEditState::load(ui.ctx(), body_id())
+											.unwrap_or_default();
+									edit_state.cursor.set_char_range(Some(
+										egui::text::CCursorRange::one(egui::text::CCursor::new(
+											next_cursor,
+										)),
+									));
+									edit_state.store(ui.ctx(), body_id());
+								}
 								let body_selection =
 									crate::text_menu::selection_for_menu(ui.ctx(), body_id());
 								let body_pasted = crate::text_menu::begin_paste_undo(
@@ -753,6 +916,7 @@ impl ForumUi {
 										.desired_rows(3)
 										.desired_width(f32::INFINITY),
 								);
+								body_rect = Some(body.rect);
 								if body_pasted {
 									crate::text_menu::undo_checkpoint(
 										ui.ctx(),
@@ -798,19 +962,49 @@ impl ForumUi {
 					.inner_margin(egui::Margin::symmetric(12, 10))
 					.show(ui, |ui| {
 						ui.set_width(ui.available_width());
-						ui.horizontal(|ui| {
-							ui.spacing_mut().item_spacing.x = 8.0;
-							let mut inserted = None;
-							emoji.unicode_button_with(ui, &mut inserted, false);
-							if let Some(text) = inserted {
-								// This composer tracks no caret, so a pick lands at the end.
+						ui.horizontal_wrapped(|ui| {
+							ui.spacing_mut().item_spacing.x = 6.0;
+							let emoji_trigger = icons::button(
+								ui,
+								icons::Icon::Smile,
+								24.0,
+								&crate::i18n::translate("forum-composer-emoji"),
+							);
+							if emoji_trigger.clicked() {
+								emoji.open_choice(state, forum, &emoji_trigger, false);
+							}
+							if let Some(Some(picked)) =
+								emoji.show_choice(ui, state, forum, images, &emoji_trigger)
+							{
+								let token =
+									format_reaction_emoji_for_composer(state, forum, &picked);
 								crate::emoji_picker::insert(
 									&mut draft.body,
-									&text,
+									&token,
 									None,
 									MAX_CONTENT,
 									false,
 								);
+							}
+							for (label, style) in [
+								("B", crate::formatting::Style::Bold),
+								("I", crate::formatting::Style::Italic),
+								("`", crate::formatting::Style::Code),
+								("||", crate::formatting::Style::Spoiler),
+								(">", crate::formatting::Style::Quote),
+							] {
+								if ui
+									.add(
+										egui::Button::new(
+											RichText::new(label).size(12.0).color(colors.muted),
+										)
+										.min_size(egui::vec2(24.0, 24.0))
+										.corner_radius(6),
+									)
+									.clicked()
+								{
+									apply_forum_format(ui.ctx(), &mut draft.body, style);
+								}
 							}
 							ui.with_layout(
 								egui::Layout::right_to_left(egui::Align::Center),
@@ -868,6 +1062,20 @@ impl ForumUi {
 						});
 					});
 			});
+		if let Some(rect) = body_rect
+			&& let Some(pick) = mention_menu.show(ui, rect, images, state.demo)
+			&& let Some(next_cursor) =
+				crate::mentions::insert_checked(state, forum, &mut draft.body, pick, true)
+		{
+			let mut edit_state =
+				egui::text_edit::TextEditState::load(ui.ctx(), body_id()).unwrap_or_default();
+			edit_state
+				.cursor
+				.set_char_range(Some(egui::text::CCursorRange::one(
+					egui::text::CCursor::new(next_cursor),
+				)));
+			edit_state.store(ui.ctx(), body_id());
+		}
 		if cancel {
 			self.discard_draft(staged);
 			state.posting.error = None;
@@ -884,6 +1092,32 @@ impl ForumUi {
 				commands.push(command);
 			}
 		}
+	}
+}
+
+fn format_reaction_emoji_for_composer(
+	state: &State,
+	_forum: Id,
+	emoji: &model::ReactionEmoji,
+) -> String {
+	match emoji.id {
+		Some(id) => {
+			let animated = state
+				.custom_emoji(id)
+				.is_some_and(|(_, custom)| custom.animated);
+			let name = emoji.name.as_deref().unwrap_or("emoji");
+			format!("<{}:{name}:{}>", if animated { "a" } else { "" }, id.0)
+		}
+		None => emoji.name.clone().unwrap_or_default(),
+	}
+}
+
+fn apply_forum_format(ctx: &egui::Context, body: &mut String, style: crate::formatting::Style) {
+	let mut edit_state = egui::text_edit::TextEditState::load(ctx, body_id()).unwrap_or_default();
+	let range = edit_state.cursor.char_range();
+	if let Some(next_range) = crate::formatting::apply(body, style, range, MAX_CONTENT, true) {
+		edit_state.cursor.set_char_range(Some(next_range));
+		edit_state.store(ctx, body_id());
 	}
 }
 
@@ -1576,8 +1810,12 @@ fn card_tags(ui: &mut egui::Ui, (images, demo): (&mut Avatars, bool), tags: &[&T
 	});
 }
 
-/// The starter's reaction count, highlighted when it is one of yours.
-fn reaction_chip(ui: &mut egui::Ui, images: (&mut Avatars, bool), reaction: &model::Reaction) {
+/// The starter's reaction count, highlighted when it is one of yours and clickable to toggle.
+fn reaction_chip(
+	ui: &mut egui::Ui,
+	images: (&mut Avatars, bool),
+	reaction: &model::Reaction,
+) -> egui::Response {
 	let colors = design::palette(ui);
 	let height = 26.0;
 	let galley = ui.painter().layout_no_wrap(
@@ -1592,34 +1830,39 @@ fn reaction_chip(ui: &mut egui::Ui, images: (&mut Avatars, bool), reaction: &mod
 	let emoji = 18.0;
 	let (rect, response) = ui.allocate_exact_size(
 		egui::vec2(10.0 + emoji + 8.0 + galley.size().x + 12.0, height),
-		egui::Sense::hover(),
+		egui::Sense::click(),
 	);
 	response.widget_info(|| {
-		egui::WidgetInfo::labeled(
-			egui::Role::Label,
-			true,
+		egui::WidgetInfo::selected(
+			egui::Role::Button,
+			ui.is_enabled(),
+			reaction.me,
 			format!("{} {}", reaction.emoji.label(), reaction.count),
 		)
 	});
 	if !ui.is_rect_visible(rect) {
-		return;
+		return response;
 	}
+	let hovered = ui.is_enabled() && (response.hovered() || response.has_focus());
+	let fill = if reaction.me {
+		colors
+			.accent
+			.gamma_multiply(if hovered { 0.28 } else { 0.18 })
+	} else if hovered {
+		colors.hover
+	} else {
+		colors.sidebar
+	};
+	let stroke = if reaction.me || hovered {
+		colors.accent
+	} else {
+		colors.border
+	};
 	ui.painter().rect(
 		rect,
 		8,
-		if reaction.me {
-			colors.accent.gamma_multiply(0.18)
-		} else {
-			colors.sidebar
-		},
-		egui::Stroke::new(
-			1.0,
-			if reaction.me {
-				colors.accent
-			} else {
-				colors.border
-			},
-		),
+		fill,
+		egui::Stroke::new(1.0, stroke),
 		egui::StrokeKind::Inside,
 	);
 	paint_emoji(
@@ -1631,7 +1874,7 @@ fn reaction_chip(ui: &mut egui::Ui, images: (&mut Avatars, bool), reaction: &mod
 			egui::Vec2::splat(emoji),
 		),
 	);
-	let color = if reaction.me {
+	let color = if reaction.me || hovered {
 		colors.text_strong
 	} else {
 		colors.text
@@ -1644,6 +1887,7 @@ fn reaction_chip(ui: &mut egui::Ui, images: (&mut Avatars, bool), reaction: &mod
 		galley,
 		color,
 	);
+	response
 }
 
 /// A post's title; read posts stay quiet and unread ones bright, like Discord.
@@ -1655,6 +1899,17 @@ fn title_row(ui: &mut egui::Ui, post: &Channel, unread: bool, mentions: u32, siz
 			let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
 			ui.painter()
 				.circle_filled(rect.center(), 4.0, colors.text_strong);
+		}
+		if post.is_pinned() {
+			let label = crate::i18n::translate("forum-post-pinned");
+			egui::Frame::new()
+				.fill(colors.accent.gamma_multiply(0.18))
+				.stroke(egui::Stroke::new(1.0, colors.accent.gamma_multiply(0.5)))
+				.corner_radius(6)
+				.inner_margin(egui::Margin::symmetric(6, 1))
+				.show(ui, |ui| {
+					ui.label(design::semibold(ui, label, 11.0).color(colors.accent));
+				});
 		}
 		let badge = crate::notifications::badge_size(mentions);
 		let title_width =
@@ -1733,12 +1988,15 @@ fn stats_row(
 	post: &Channel,
 	(archived, unread): (bool, bool),
 	now: time::OffsetDateTime,
+	reaction_click: &mut Option<(Id, model::ReactionEmoji)>,
 ) {
 	let colors = design::palette(ui);
 	ui.horizontal(|ui| {
 		ui.spacing_mut().item_spacing.x = 6.0;
-		if let Some(reaction) = state.post_reaction(post) {
-			reaction_chip(ui, (images, state.demo), reaction);
+		if let Some(reaction) = state.post_reaction_or_default(post) {
+			if reaction_chip(ui, (images, state.demo), &reaction).clicked() {
+				*reaction_click = Some((post.id, reaction.emoji));
+			}
 			ui.add_space(4.0);
 		}
 		if let Some(count) = post.message_count {
@@ -1818,6 +2076,7 @@ fn card(
 	post: &Channel,
 	flags: (bool, bool),
 	now: time::OffsetDateTime,
+	reaction_click: &mut Option<(Id, model::ReactionEmoji)>,
 ) -> egui::Response {
 	let response = ui
 		.scope_builder(
@@ -1844,7 +2103,7 @@ fn card(
 								}
 								title_row(ui, post, flags.1, state.mention_count(post.id), 16.0);
 								latest_row(ui, state, post);
-								stats_row(ui, state, images, post, flags, now);
+								stats_row(ui, state, images, post, flags, now, reaction_click);
 							});
 							// Discord shows the starter's first image at the card's right edge.
 							if let Some(media) = preview {
@@ -1873,6 +2132,7 @@ fn tile(
 	post: &Channel,
 	flags: (bool, bool),
 	(width, now): (f32, time::OffsetDateTime),
+	reaction_click: &mut Option<(Id, model::ReactionEmoji)>,
 ) -> egui::Response {
 	let colors = design::palette(ui);
 	let response = ui
@@ -1932,7 +2192,7 @@ fn tile(
 								}
 								title_row(ui, post, flags.1, state.mention_count(post.id), 15.0);
 								latest_row(ui, state, post);
-								stats_row(ui, state, images, post, flags, now);
+								stats_row(ui, state, images, post, flags, now, reaction_click);
 							});
 					});
 			},
@@ -1950,12 +2210,13 @@ fn posts_view(
 	(posts, archived): (&[&Channel], bool),
 	layout: Layout,
 	now: time::OffsetDateTime,
+	reaction_click: &mut Option<(Id, model::ReactionEmoji)>,
 ) -> Vec<egui::Response> {
 	let flags = |post: &Channel| (archived, state.post_unread(post));
 	match layout {
 		Layout::List => posts
 			.iter()
-			.map(|post| card(ui, state, images, post, flags(post), now))
+			.map(|post| card(ui, state, images, post, flags(post), now, reaction_click))
 			.collect(),
 		Layout::Gallery => {
 			const GAP: f32 = 12.0;
@@ -1974,6 +2235,7 @@ fn posts_view(
 							post,
 							flags(post),
 							(tile_width, now),
+							reaction_click,
 						));
 					}
 				});
@@ -2563,6 +2825,7 @@ mod tests {
 			post.name =
 				"A long synthetic post title that must leave room for its mentions".repeat(3);
 			let mut images = Avatars::default();
+			let mut reaction_click = None;
 			let output = ctx.run_ui(
 				egui::RawInput {
 					screen_rect: Some(egui::Rect::from_min_size(
@@ -2580,6 +2843,7 @@ mod tests {
 							&post,
 							(false, true),
 							(280.0, crate::local_time::now()),
+							&mut reaction_click,
 						);
 					} else {
 						card(
@@ -2589,6 +2853,7 @@ mod tests {
 							&post,
 							(false, true),
 							crate::local_time::now(),
+							&mut reaction_click,
 						);
 					}
 				},

@@ -178,6 +178,9 @@ impl<'a> ShortcutView<'a> {
 	pub fn contains(self, kind: Shortcut, channel: Id) -> bool {
 		self.prefs.contains(kind, channel)
 	}
+	pub fn is_spoiler(self, channel: Id) -> bool {
+		self.prefs.is_spoiler_channel(channel)
+	}
 	pub fn ids(self, kind: Shortcut) -> &'a [Id] {
 		self.prefs.ids(kind)
 	}

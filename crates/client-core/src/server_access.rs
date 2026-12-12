@@ -621,6 +621,8 @@ mod tests {
 			verification_level: 0,
 			content_filter: 0,
 			incident: Some(Default::default()),
+			raid_detected_at: None,
+			dm_spam_detected_at: None,
 		};
 		let request = dispatch(&mut state, Action::Settings);
 		apply(&mut state, request, Outcome::Settings(settings.clone()));

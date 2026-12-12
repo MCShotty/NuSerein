@@ -152,6 +152,13 @@ impl State {
 				self.can_open_member_settings(guild)
 					&& role.is_none_or(|role| self.settings_role(guild, role).is_some())
 			}
+			Action::AddMembers { role, users } => {
+				*role != guild
+					&& self.settings_role(guild, *role).is_some()
+					&& users
+						.iter()
+						.all(|user| self.can_edit_member_role(guild, *user, *role))
+			}
 		}
 	}
 	pub(crate) fn roles_catalog_matches_permissions(
