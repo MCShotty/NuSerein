@@ -9,6 +9,7 @@ use std::sync::{
 use std::time::Duration;
 
 pub fn choose(host: &cpal::Host, selected: Option<&str>) -> Result<cpal::Device, &'static str> {
+	discord_voice::audio::ensure_host_com();
 	select(
 		selected,
 		|selected| {
@@ -299,5 +300,36 @@ mod tests {
 			std::thread::sleep(Duration::from_millis(20));
 		}
 		panic!("cancelled worker retained its input channel");
+	}
+	#[cfg(target_os = "windows")]
+	#[test]
+	fn explicit_media_output_lookup_initializes_com_on_worker_thread() {
+		discord_voice::audio::ensure_host_com();
+		let Ok(list) = std::thread::spawn(discord_voice::audio::devices)
+			.join()
+			.expect("device scan thread should not panic")
+		else {
+			return;
+		};
+		let selected = list.outputs.first().map(|(id, _)| id.clone());
+		let lookup = std::thread::spawn(move || {
+			let host = cpal::default_host();
+			if let Some(id) = selected {
+				assert!(
+					choose(&host, Some(&id)).is_ok(),
+					"selected active media output should resolve on a fresh playback worker thread"
+				);
+			} else {
+				// Even with zero endpoints on a headless runner, choose() must initialize COM
+				// so WASAPI enumeration succeeds instead of failing with CO_E_NOTINITIALIZED.
+				let _ = choose(&host, Some("wasapi:missing-synthetic-endpoint"));
+				assert!(
+					host.devices().is_ok(),
+					"choose() should leave COM initialized for WASAPI enumeration on this thread"
+				);
+			}
+		})
+		.join();
+		assert!(lookup.is_ok(), "media lookup thread panicked: {lookup:?}");
 	}
 }

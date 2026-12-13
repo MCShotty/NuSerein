@@ -47,7 +47,44 @@ pub struct DeviceList {
 	pub inputs: Vec<(String, String)>,
 	pub outputs: Vec<(String, String)>,
 }
+/// Initializes COM on the calling thread on Windows before CPAL WASAPI device enumeration.
+///
+/// CPAL 0.18.2's `wasapi::Devices::new()` invokes `IMMDeviceEnumerator::EnumAudioEndpoints`
+/// without initializing COM on the calling thread once its global enumerator has already been
+/// created on another thread, causing `host.devices()` and `host.device_by_id()` to fail with
+/// `CO_E_NOTINITIALIZED` on worker threads.
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+pub fn ensure_host_com() {
+	use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+
+	struct ComGuard(bool);
+	impl Drop for ComGuard {
+		fn drop(&mut self) {
+			if self.0 {
+				// SAFETY: Paired with a successful `CoInitializeEx` call on this thread.
+				unsafe { CoUninitialize() };
+			}
+		}
+	}
+	thread_local! {
+		static AUDIO_COM: ComGuard = {
+			// SAFETY: Matches CPAL's WASAPI STA initialization. If COM is already
+			// initialized as MTA (`RPC_E_CHANGED_MODE`), `is_ok()` is false so `Drop`
+			// leaves the existing apartment untouched.
+			let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+			ComGuard(initialized)
+		};
+	}
+	AUDIO_COM.with(|_| {});
+}
+
+/// No-op outside Windows where CPAL device enumeration does not depend on thread-local COM.
+#[cfg(not(target_os = "windows"))]
+pub fn ensure_host_com() {}
+
 pub fn devices() -> Result<DeviceList, &'static str> {
+	ensure_host_com();
 	let host = cpal::default_host();
 	let mut list = DeviceList {
 		inputs: vec![],
@@ -957,6 +994,7 @@ fn open_input_stream(
 	Ok((stream, input_read, input_id))
 }
 fn choose(host: &cpal::Host, id: Option<&str>, input: bool) -> Result<cpal::Device, &'static str> {
+	ensure_host_com();
 	if let Some(id) = id {
 		let id = id.parse().map_err(|_| "Invalid audio device selection")?;
 		if let Some(device) = host.device_by_id(&id) {
@@ -1962,5 +2000,42 @@ mod tests {
 		gate.clear_input_failure(revision);
 		assert_eq!(gate.input_failed_revision.load(Ordering::Acquire), newer);
 		assert!(audio.microphone_unavailable());
+	}
+
+	#[cfg(target_os = "windows")]
+	#[test]
+	fn device_enumeration_and_lookup_work_across_worker_threads() {
+		// Mirror the desktop UI thread holding COM while short-lived discovery
+		// threads initialize CPAL's global enumerator and exit.
+		ensure_host_com();
+		let first = std::thread::spawn(devices)
+			.join()
+			.expect("first device scan thread should not panic");
+		if first.is_err() {
+			return;
+		}
+		let selected = std::thread::spawn(|| {
+			let list = devices().expect("second worker thread should enumerate audio devices");
+			list.outputs.first().map(|(id, _)| id.clone())
+		})
+		.join()
+		.expect("second device scan thread should not panic");
+		let third = std::thread::spawn(move || {
+			let host = cpal::default_host();
+			ensure_host_com();
+			assert!(
+				host.devices().is_ok(),
+				"fresh worker thread should enumerate WASAPI devices after ensure_host_com"
+			);
+			if let Some(id) = selected {
+				let parsed: cpal::DeviceId = id.parse().expect("listed output id should parse");
+				assert!(
+					host.device_by_id(&parsed).is_some(),
+					"listed output device should resolve on a fresh worker thread"
+				);
+			}
+		})
+		.join();
+		assert!(third.is_ok(), "third worker thread panicked: {third:?}");
 	}
 }
