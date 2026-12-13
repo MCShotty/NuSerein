@@ -201,3 +201,27 @@ fn one_page_shares_activity_and_lists_detected_games_that_can_be_hidden() {
 	assert!(!view.registered_games[1].hidden);
 	assert_eq!(view.registered_games.len(), 2);
 }
+
+#[test]
+fn session_clear_preserves_device_registered_games_and_gpu_adapter() {
+	let mut view = MessagingUi::default();
+	view.gpu_adapter = "Synthetic Vulkan GPU".into();
+	view.registered_games = vec![model::registered_games::RegisteredGame {
+		executable: "opt/manual/game".into(),
+		name: "Manual game".into(),
+		application: None,
+		hidden: false,
+		last_played: None,
+	}];
+	view.running_game = Some(RunningGame {
+		executable: "opt/manual/game".into(),
+		name: "Manual game".into(),
+		application: None,
+		renamed: false,
+	});
+	view.clear();
+	assert_eq!(view.gpu_adapter, "Synthetic Vulkan GPU");
+	assert_eq!(view.registered_games.len(), 1);
+	assert_eq!(view.registered_games[0].executable, "opt/manual/game");
+	assert!(view.running_game.is_none());
+}

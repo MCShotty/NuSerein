@@ -1,6 +1,6 @@
 use chacha20poly1305::{
 	KeyInit, XChaCha20Poly1305, XNonce,
-	aead::{Aead, Payload},
+	aead::{Aead, AeadInPlace, Payload},
 };
 use davey::{DaveSession, ProposalsOperationType, SigningKeyPair};
 use openmls::prelude::{
@@ -69,54 +69,98 @@ impl Encryption {
 		}
 	}
 	pub fn seal(&mut self, header: &[u8; 12], frame: &[u8]) -> Result<Vec<u8>, &'static str> {
-		self.seal_packet(header, frame)
+		let mut packet = Vec::new();
+		self.seal_packet_into(header, frame, &mut packet)?;
+		Ok(packet)
+	}
+	/// Encrypt one RTP packet into a caller-owned buffer with zero heap allocations
+	/// once the buffer has been warmed to MTU capacity.
+	pub fn seal_into(
+		&mut self,
+		header: &[u8; 12],
+		frame: &[u8],
+		out: &mut Vec<u8>,
+	) -> Result<(), &'static str> {
+		self.seal_packet_into(header, frame, out)
 	}
 	/// Discord's unofficial RFC 8285 extension 9 marks context audio as soundshare.
 	/// The extension preamble is authenticated; its four-byte body is encrypted.
+	#[cfg_attr(not(test), allow(dead_code))]
 	pub fn seal_soundshare(
 		&mut self,
 		header: &[u8; 12],
 		frame: &[u8],
 	) -> Result<Vec<u8>, &'static str> {
+		let mut packet = Vec::new();
+		self.seal_soundshare_into(header, frame, &mut packet)?;
+		Ok(packet)
+	}
+	pub fn seal_soundshare_into(
+		&mut self,
+		header: &[u8; 12],
+		frame: &[u8],
+		out: &mut Vec<u8>,
+	) -> Result<(), &'static str> {
 		if frame.len() > MAX_PACKET - 40 {
 			return Err("Stream audio packet exceeds transport limit");
 		}
+		self.counter = self
+			.counter
+			.checked_add(1)
+			.ok_or("Voice transport nonce exhausted; rejoin the call")?;
 		let mut extended = [0; 16];
 		extended[..12].copy_from_slice(header);
 		extended[0] |= 0x10;
 		extended[12..].copy_from_slice(&[0xbe, 0xde, 0, 1]);
-		let mut payload = Vec::with_capacity(4 + frame.len());
-		payload.extend([0x90, 0x04, 0, 0]);
-		payload.extend_from_slice(frame);
-		self.seal_packet(&extended, &payload)
+		let mut nonce = [0; 24];
+		nonce[..4].copy_from_slice(&self.counter.to_be_bytes());
+		out.clear();
+		out.reserve(extended.len() + 4 + frame.len() + 20);
+		out.extend_from_slice(&extended);
+		out.extend_from_slice(&[0x90, 0x04, 0, 0]);
+		out.extend_from_slice(frame);
+		let tag = self
+			.cipher
+			.encrypt_in_place_detached(
+				XNonce::from_slice(&nonce),
+				&extended,
+				&mut out[extended.len()..],
+			)
+			.map_err(|_| "Voice transport encryption failed")?;
+		out.extend_from_slice(&tag);
+		out.extend_from_slice(&nonce[..4]);
+		Ok(())
 	}
-	fn seal_packet(&mut self, header: &[u8], frame: &[u8]) -> Result<Vec<u8>, &'static str> {
+	fn seal_packet_into(
+		&mut self,
+		header: &[u8],
+		frame: &[u8],
+		out: &mut Vec<u8>,
+	) -> Result<(), &'static str> {
 		self.counter = self
 			.counter
 			.checked_add(1)
 			.ok_or("Voice transport nonce exhausted; rejoin the call")?;
 		let mut nonce = [0; 24];
 		nonce[..4].copy_from_slice(&self.counter.to_be_bytes());
-		let data = self
+		out.clear();
+		out.reserve(header.len() + frame.len() + 20);
+		out.extend_from_slice(header);
+		out.extend_from_slice(frame);
+		let tag = self
 			.cipher
-			.encrypt(
-				XNonce::from_slice(&nonce),
-				Payload {
-					msg: frame,
-					aad: header,
-				},
-			)
+			.encrypt_in_place_detached(XNonce::from_slice(&nonce), header, &mut out[header.len()..])
 			.map_err(|_| "Voice transport encryption failed")?;
-		let mut packet = Vec::with_capacity(header.len() + data.len() + 4);
-		packet.extend_from_slice(header);
-		packet.extend_from_slice(&data);
-		packet.extend_from_slice(&nonce[..4]);
-		Ok(packet)
+		out.extend_from_slice(&tag);
+		out.extend_from_slice(&nonce[..4]);
+		Ok(())
 	}
 	/// Encrypt one RTCP packet: the eight-byte header stays clear as associated data, the
 	/// rest is sealed and the four-byte nonce trails, as in the `rtpsize` RTP framing.
 	pub fn seal_rtcp(&mut self, header: &[u8; 8], body: &[u8]) -> Result<Vec<u8>, &'static str> {
-		self.seal_packet(header, body)
+		let mut packet = Vec::new();
+		self.seal_packet_into(header, body, &mut packet)?;
+		Ok(packet)
 	}
 	/// Authenticate RTCP feedback before honoring a PLI for our video SSRC.
 	/// As with `seal_rtcp`, only the first eight bytes remain clear on the wire.
@@ -452,18 +496,30 @@ impl Dave {
 		self.waiting = true;
 		Ok(())
 	}
-	/// Safely transition a sole member into waiting mode, reinitializing the group
-	/// if it still contains departed peers or has advanced beyond epoch zero.
-	pub fn enter_sole_member_waiting(&mut self) -> Result<(), &'static str> {
+	/// Safely transition a sole member into waiting mode without wiping an active
+	/// MLS group or KeyPackage storage; returns `Ok(false)` before Op 25 creates a group.
+	pub fn enter_sole_member_waiting(&mut self) -> Result<bool, &'static str> {
 		if !self.alone() {
 			return Err("Cannot enter sole member waiting with peers announced");
 		}
-		if self.session.epoch().is_none_or(|epoch| epoch.as_u64() != 0)
-			|| self.validate_group().is_err()
-		{
-			self.reinitialize()?;
+		if self.session.group().is_none() {
+			return Ok(false);
 		}
-		self.wait_for_peer()
+		self.validate_group()?;
+		if self
+			.session
+			.epoch()
+			.is_some_and(|epoch| epoch.as_u64() == 0)
+		{
+			self.wait_for_peer()?;
+		} else {
+			if self.pending_protocol == Some(0) {
+				self.pending_protocol = None;
+			}
+			self.ready = false;
+			self.waiting = true;
+		}
+		Ok(true)
 	}
 	pub fn reset(&mut self) -> Result<(), &'static str> {
 		self.resets += 1;
@@ -692,7 +748,16 @@ impl Dave {
 		}
 		self.validate_group()?;
 		self.pending = None;
-		self.ready = !self.has_departed_group_member();
+		let sole_group_member = self
+			.session
+			.get_user_ids()
+			.is_some_and(|ids| ids.len() == 1 && ids[0] == self.own);
+		if self.alone() && (self.waiting || sole_group_member) {
+			self.ready = false;
+			self.waiting = true;
+		} else {
+			self.ready = !self.has_departed_group_member();
+		}
 		Ok(())
 	}
 }
@@ -1027,9 +1092,107 @@ mod tests {
 		assert!(alice.alone());
 		assert!(alice.should_wait_for_peer());
 
-		// enter_sole_member_waiting reinitializes the epoch > 0 group and enters waiting cleanly.
-		alice.enter_sole_member_waiting().unwrap();
+		// enter_sole_member_waiting keeps the active epoch > 0 group intact while pausing media.
+		assert_eq!(alice.enter_sole_member_waiting(), Ok(true));
 		assert!(alice.waiting);
 		assert!(!alice.ready);
+		assert_eq!(alice.session.epoch().map(|epoch| epoch.as_u64()), Some(1));
+		assert!(alice.is_group_member(2));
+
+		// Subsequent Op 27 Remove + Op 29 Commit + Op 22 Execute stay in sync and remain waiting.
+		let remove = server.remove_proposal(&alice, 2);
+		let committed = alice.proposals(&remove).unwrap().unwrap();
+		let (commit, welcome) = crate::test_mls::Delivery::split(&committed);
+		assert!(welcome.is_empty());
+		alice
+			.group_changed(29, &[&[0, 5], commit.as_slice()].concat())
+			.unwrap();
+		alice.execute(5).unwrap();
+		assert!(alice.waiting && !alice.ready);
+		assert_eq!(alice.session.epoch().map(|epoch| epoch.as_u64()), Some(2));
+		assert!(!alice.is_group_member(2));
+
+		// A peer rejoining advances the preserved group cleanly without a forced Op 31 reset.
+		let mut bob_rejoin = Dave::new(2, Some(1), 3).unwrap();
+		bob_rejoin
+			.session
+			.set_external_sender(&server.external)
+			.unwrap();
+		bob_rejoin.connect(&[1]).unwrap();
+		alice.connect(&[2]).unwrap();
+		let (commit, welcome) = server.add(&mut alice, &bob_rejoin.key_package().unwrap());
+		alice
+			.group_changed(29, &[&[0, 6], commit.as_slice()].concat())
+			.unwrap();
+		bob_rejoin
+			.group_changed(30, &[&[0, 6], welcome.as_slice()].concat())
+			.unwrap();
+		alice.execute(6).unwrap();
+		bob_rejoin.execute(6).unwrap();
+		assert!(alice.ready && !alice.waiting && bob_rejoin.ready);
+		assert_eq!(
+			alice.session.voice_privacy_code(),
+			bob_rejoin.session.voice_privacy_code()
+		);
+	}
+	#[test]
+	fn enter_sole_member_waiting_before_external_sender_preserves_key_package() {
+		let server = crate::test_mls::Delivery::new();
+		let mut alice = Dave::new(1, None, 3).unwrap();
+		let package = alice.key_package().unwrap();
+		assert!(alice.session.group().is_none());
+		assert_eq!(alice.enter_sole_member_waiting(), Ok(false));
+		assert!(!alice.waiting && !alice.ready);
+
+		alice.connect(&[2]).unwrap();
+		assert!(alice.disconnect(2).unwrap());
+		assert!(alice.alone());
+		assert_eq!(alice.enter_sole_member_waiting(), Ok(false));
+		assert!(!alice.waiting && !alice.ready);
+
+		// Once Op 25 arrives, the earlier Op 26 KeyPackage still joins a Welcome cleanly.
+		alice.session.set_external_sender(&server.external).unwrap();
+		alice.connect(&[2]).unwrap();
+		let mut bob = Dave::new(2, None, 3).unwrap();
+		bob.session.set_external_sender(&server.external).unwrap();
+		bob.connect(&[1]).unwrap();
+		let (commit, welcome) = server.add(&mut bob, &package);
+		bob.group_changed(29, &[&[0, 0], commit.as_slice()].concat())
+			.unwrap();
+		alice
+			.group_changed(30, &[&[0, 0], welcome.as_slice()].concat())
+			.unwrap();
+		assert!(alice.ready && bob.ready);
+		assert_eq!(
+			alice.session.voice_privacy_code(),
+			bob.session.voice_privacy_code()
+		);
+	}
+
+	#[test]
+	fn seal_into_matches_seal_byte_for_byte() {
+		let key = [42u8; 32];
+		let mut alloc_crypto = Encryption::new(&key);
+		let mut reuse_crypto = Encryption::new(&key);
+		let mut wire = Vec::with_capacity(MAX_PACKET);
+		let header = [0x80, 101 | 0x80, 0, 7, 0, 0, 0x0b, 0xb8, 0, 0, 0, 99];
+		for len in [1usize, 16, 480, 1166] {
+			let payload: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8).collect();
+			let expected = alloc_crypto.seal(&header, &payload).unwrap();
+			reuse_crypto
+				.seal_into(&header, &payload, &mut wire)
+				.unwrap();
+			assert_eq!(wire, expected);
+			let opened = reuse_crypto.open(&wire).unwrap();
+			assert_eq!(opened.payload, payload);
+
+			let expected_audio = alloc_crypto.seal_soundshare(&header, &payload).unwrap();
+			reuse_crypto
+				.seal_soundshare_into(&header, &payload, &mut wire)
+				.unwrap();
+			assert_eq!(wire, expected_audio);
+			let opened_audio = reuse_crypto.open(&wire).unwrap();
+			assert_eq!(opened_audio.payload, payload);
+		}
 	}
 }

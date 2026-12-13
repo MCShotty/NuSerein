@@ -228,7 +228,11 @@ fn capture(
 				for sample in &mut frame {
 					*sample = amplify(*sample, gain);
 				}
-				sensitivity.apply(&mut frame, config.processing.sensitivity_db);
+				sensitivity.apply_mode(
+					&mut frame,
+					config.processing.sensitivity_db,
+					config.processing.auto_sensitivity,
+				);
 			} else {
 				frame.fill(0.0);
 			}

@@ -245,6 +245,8 @@ struct WireEmoji {
 	id: Option<Id>,
 	#[serde(default)]
 	name: Option<String>,
+	#[serde(default)]
+	animated: bool,
 }
 #[derive(Deserialize)]
 struct WireOption {
@@ -261,6 +263,8 @@ struct WirePrompt {
 	id: Id,
 	#[serde(default, deserialize_with = "null_default")]
 	title: String,
+	#[serde(default, rename = "type")]
+	kind: u8,
 	#[serde(default)]
 	single_select: bool,
 	#[serde(default)]
@@ -300,6 +304,7 @@ pub fn onboarding(bytes: &[u8]) -> Result<Option<m::Onboarding>, DecodeError> {
 		.map(|p| Prompt {
 			id: p.id,
 			title: text(Some(p.title), 100).unwrap_or_default(),
+			kind: p.kind,
 			single_select: p.single_select,
 			required: p.required,
 			in_onboarding: p.in_onboarding,
@@ -308,14 +313,22 @@ pub fn onboarding(bytes: &[u8]) -> Result<Option<m::Onboarding>, DecodeError> {
 				.0
 				.into_iter()
 				.filter(|o| o.id.0 != 0)
-				.map(|o| PromptOption {
-					id: o.id,
-					title: text(Some(o.title), 50).unwrap_or_default(),
-					description: text(o.description, 100),
-					emoji: o
-						.emoji
-						.filter(|e| e.id.is_none())
-						.and_then(|e| text(e.name, 32)),
+				.map(|o| {
+					let (emoji, emoji_id, emoji_animated) = match o.emoji {
+						Some(e) => {
+							let id = e.id.filter(|id| id.0 != 0);
+							(text(e.name, 32), id, id.is_some() && e.animated)
+						}
+						None => (None, None, false),
+					};
+					PromptOption {
+						id: o.id,
+						title: text(Some(o.title), 50).unwrap_or_default(),
+						description: text(o.description, 100),
+						emoji,
+						emoji_id,
+						emoji_animated,
+					}
 				})
 				.collect(),
 		})
@@ -470,5 +483,22 @@ mod tests {
 			join_request(br#"{"application_status":"SUBMITTED"}"#).unwrap(),
 			Outcome::Submitted
 		);
+	}
+
+	#[test]
+	fn dropdown_prompt_and_custom_guild_emoji_decode() {
+		let form = onboarding(br#"{"guild_id":"1","enabled":true,"mode":0,"default_channel_ids":["5"],"prompts":[
+			{"id":"20","type":1,"title":"Region","single_select":true,"required":false,"in_onboarding":true,"options":[
+				{"id":"21","title":"EU","description":"Europe","emoji":{"id":"9001","name":"eu_flag","animated":true},"role_ids":["40"],"channel_ids":[]}
+			]}
+		],"responses":[]}"#).unwrap().unwrap();
+		assert_eq!(
+			form.prompts[0].kind,
+			model::onboarding::PROMPT_TYPE_DROPDOWN
+		);
+		let opt = &form.prompts[0].options[0];
+		assert_eq!(opt.emoji_id, Some(Id(9001)));
+		assert!(opt.emoji_animated);
+		assert_eq!(opt.emoji.as_deref(), Some("eu_flag"));
 	}
 }

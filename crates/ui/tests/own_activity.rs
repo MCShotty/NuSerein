@@ -24,6 +24,10 @@ fn own_profile_and_server_member_render_local_updates_and_clear_without_changing
 				state: None,
 				image: None,
 				small_image: None,
+				large_text: None,
+				small_text: None,
+				party_size: None,
+				sync_id: None,
 				ends_at: None,
 				started_at: None,
 			};
@@ -48,6 +52,7 @@ fn own_profile_and_server_member_render_local_updates_and_clear_without_changing
 							nick: None,
 							status: Some("idle".into()),
 							custom_status: Some("Custom status".into()),
+							custom_status_emoji: None,
 							activities: vec![game(name)],
 							clients: Default::default(),
 						}))

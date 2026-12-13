@@ -90,6 +90,9 @@ impl MessagingUi {
 		if std::mem::take(&mut self.clear_selection_cache) {
 			crate::select::clear(ui.ctx());
 		}
+		if !self.voice_microphone_unavailable {
+			self.voice_microphone_notice_dismissed = false;
+		}
 		self.retire_watch_mute(state);
 		self.retire_menu_paste(state);
 		self.sync_spam_review(state);
@@ -220,6 +223,8 @@ impl MessagingUi {
 			self.navigate_history(state, &mut commands, back);
 		}
 		if !self.settings.open
+			&& !self.shortcuts_modal_open
+			&& !self.soundboard_modal_open
 			&& !self.server_settings.is_open()
 			&& !self.ime_active
 			&& self.keybind_capture.is_none()
@@ -236,22 +241,34 @@ impl MessagingUi {
 			}) {
 			let text_focused = ui.ctx().egui_wants_keyboard_input();
 			let action = [
+				model::KeybindAction::NavigateBack,
+				model::KeybindAction::NavigateForward,
 				model::KeybindAction::NextChannel,
 				model::KeybindAction::PreviousChannel,
 				model::KeybindAction::NextServer,
 				model::KeybindAction::PreviousServer,
 				model::KeybindAction::NextUnreadConversation,
 				model::KeybindAction::PreviousUnreadConversation,
+				model::KeybindAction::NextUnreadMention,
+				model::KeybindAction::PreviousUnreadMention,
 				model::KeybindAction::JumpToUnread,
 				model::KeybindAction::MarkServerRead,
+				model::KeybindAction::ReturnToVoice,
 				model::KeybindAction::TogglePins,
 				model::KeybindAction::ToggleMembers,
 				model::KeybindAction::ToggleInbox,
 				model::KeybindAction::OpenSettings,
+				model::KeybindAction::ToggleCamera,
+				model::KeybindAction::ToggleScreenShare,
+				model::KeybindAction::DisconnectVoice,
+				model::KeybindAction::ToggleSoundboard,
 			]
 			.into_iter()
 			.find(|action| {
 				let chord = self.keybinds.chord(*action);
+				if chord.is_empty() {
+					return false;
+				}
 				// Plain or shift-only shortcuts (like Shift+Escape) skip active text input.
 				let needs_free_focus = chord.modifiers
 					& (model::keybinds::PRIMARY | model::keybinds::ALT | model::keybinds::CTRL)
@@ -260,6 +277,17 @@ impl MessagingUi {
 					&& ui.input_mut(|input| crate::keybinds::pressed_exact(input, chord))
 			});
 			match action {
+				Some(
+					action @ (model::KeybindAction::NavigateBack
+					| model::KeybindAction::NavigateForward),
+				) => {
+					self.navigate_history(
+						state,
+						&mut commands,
+						action == model::KeybindAction::NavigateBack,
+					);
+					ui.ctx().request_repaint();
+				}
 				Some(model::KeybindAction::JumpToUnread) => {
 					if let Some(command) = state.open_unread() {
 						commands.push(command);
@@ -277,6 +305,20 @@ impl MessagingUi {
 						if let Some(command) = state.select(channel) {
 							commands.push(command);
 						}
+					}
+				}
+				Some(
+					action @ (model::KeybindAction::NextUnreadMention
+					| model::KeybindAction::PreviousUnreadMention),
+				) => {
+					if let Some(channel) = state.next_unread_mention_channel(
+						action == model::KeybindAction::PreviousUnreadMention,
+					) {
+						self.guild = state.channel(channel).and_then(|channel| channel.guild);
+						if let Some(command) = state.select(channel) {
+							commands.push(command);
+						}
+						ui.ctx().request_repaint();
 					}
 				}
 				Some(
@@ -333,13 +375,25 @@ impl MessagingUi {
 						ui.ctx().request_repaint();
 					}
 				}
+				Some(model::KeybindAction::ReturnToVoice) => {
+					if let Some(channel) = state.voice.active.as_ref().map(|call| call.channel) {
+						self.guild = state.channel(channel).and_then(|c| c.guild);
+						self.search.open = false;
+						if let Some(command) = state.select(channel) {
+							commands.push(command);
+						}
+						ui.ctx().request_repaint();
+					}
+				}
 				Some(model::KeybindAction::TogglePins) => {
-					if state.selected.is_some()
+					if let Some(channel) = state.selected
 						&& (state.can_search() || (self.search.open && self.search.pins()))
 						&& self.search.toggle(true)
-						&& let Some(command) = state.request_pins()
 					{
-						commands.push(command);
+						self.mark_pins_viewed(channel, state);
+						if let Some(command) = state.request_pins() {
+							commands.push(command);
+						}
 					}
 					ui.ctx().request_repaint();
 				}
@@ -361,6 +415,40 @@ impl MessagingUi {
 				}
 				Some(model::KeybindAction::OpenSettings) => {
 					self.settings.open = true;
+					ui.ctx().request_repaint();
+				}
+				Some(model::KeybindAction::ToggleCamera) => {
+					if let Some(call) = &state.voice.active {
+						let next = !call.camera;
+						let allowed = !next
+							|| (!state.demo
+								&& self.voice_camera_available
+								&& state.can_camera(call.channel));
+						if allowed && let Some(command) = state.set_call_camera(next) {
+							self.voice_camera_status = "";
+							commands.push(command);
+						}
+					}
+					ui.ctx().request_repaint();
+				}
+				Some(model::KeybindAction::ToggleScreenShare) => {
+					if self.can_share_screen(state) {
+						self.screen.launch(state);
+					}
+					ui.ctx().request_repaint();
+				}
+				Some(model::KeybindAction::DisconnectVoice) => {
+					if !state.demo
+						&& let Some(command) = state.leave_call()
+					{
+						commands.push(command);
+					}
+					ui.ctx().request_repaint();
+				}
+				Some(model::KeybindAction::ToggleSoundboard) => {
+					if state.soundboard_call_channel().is_some() {
+						self.soundboard_modal_open = !self.soundboard_modal_open;
+					}
 					ui.ctx().request_repaint();
 				}
 				Some(_) | None => {}
@@ -392,6 +480,7 @@ impl MessagingUi {
 		});
 		let ctx = ui.ctx().clone();
 		user_menu::set_voice_available(&ctx, self.voice_available);
+		user_menu::set_friend_online_overrides(&ctx, &self.friend_online_overrides);
 		self.extensions.reset_theme_shortcut(&ctx);
 		if self.extensions.has_result() {
 			self.settings.open = false;
@@ -417,14 +506,25 @@ impl MessagingUi {
 			);
 		}
 		self.keybinds_shortcut(&ctx);
+		if crate::keybinds::show_shortcuts_modal(
+			&ctx,
+			&self.keybinds,
+			&mut self.shortcuts_modal_open,
+		) {
+			self.open_keybinds_settings();
+		}
+		self.sync_appearance_globals(&ctx);
+		self.streamer_mode_banner(ui);
 		self.theme_preview_navigation(ui);
 		let settings_open = self.settings.open
+			|| self.shortcuts_modal_open
+			|| self.soundboard_modal_open
 			|| self.server_settings.is_open()
 			|| self.channel_menu.is_open()
 			|| self.community_ui.is_open()
 			|| self.inbox_open;
 		self.extensions.begin_theme_editor_frame();
-		if self.inbox_open {
+		if self.inbox_open || self.shortcuts_modal_open || self.soundboard_modal_open {
 			ui.disable();
 		}
 		if self.settings.open {
@@ -436,12 +536,6 @@ impl MessagingUi {
 		}
 		if self.server_settings.is_open() {
 			self.extensions.stop_theme_preview(&ctx);
-			if self.profile.open_user().is_some()
-				&& ctx
-					.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-			{
-				self.profile.close();
-			}
 			self.server_settings.show(
 				&ctx,
 				state,
@@ -525,6 +619,12 @@ impl MessagingUi {
 			&& !image_open
 			&& !self.switcher.is_open()
 			&& !self.ime_active
+			&& ctx.memory(|m| {
+				m.top_modal_layer()
+					.is_none_or(|layer| layer == crate::switcher::modal_layer())
+			}) && !egui::Popup::is_any_open(&ctx)
+			&& !self.timeline.video.is_fullscreen()
+			&& !self.is_voice_fullscreen()
 			&& ctx.input(|input| {
 				input.focused
 					&& !input
@@ -565,12 +665,24 @@ impl MessagingUi {
 						commands.push(command);
 					}
 				}
+				switcher::Target::Guild(guild) => {
+					if state.guild(guild).is_some() {
+						self.guild = Some(guild);
+						self.search.open = false;
+						if let Some(command) = state.select_guild(guild) {
+							commands.push(command);
+						}
+					}
+				}
 			}
 		}
 		if self.navigation_channel != state.selected {
 			self.compact_navigation_open = false;
 			self.focus_switched_composer = state.selected.is_some();
 			self.navigation_channel = state.selected;
+			if let Some(channel) = state.selected {
+				self.switcher.record_visit(state.generation, channel);
+			}
 			self.guild = state
 				.selected
 				.and_then(|id| state.channel(id))
@@ -598,20 +710,69 @@ impl MessagingUi {
 				.resizable(false)
 				.frame(
 					egui::Frame::new()
-						.fill(background.base)
+						.fill(design::section_surface(
+							ui,
+							background.base,
+							design::ImageSection::TopBar,
+						))
 						.inner_margin(egui::Margin::symmetric(8, 0)),
 				)
 				.show(ui, |ui| {
 					ui.horizontal_centered(|ui| {
+						ui.spacing_mut().item_spacing.x = 8.0;
 						let key = if self.compact_navigation_open {
 							"menu-back"
 						} else {
 							"workspace-navigation"
 						};
-						if design::text_action(ui, key).clicked() {
+						let label = language.text(key);
+						let nav_icon = if self.compact_navigation_open {
+							crate::icons::Icon::ArrowLeft
+						} else {
+							crate::icons::Icon::Servers
+						};
+						let galley = ui.painter().layout_no_wrap(
+							label.clone(),
+							egui::FontId::new(13.0, design::medium_family(ui.ctx())),
+							colors.text_strong,
+						);
+						let (rect, response) = ui.allocate_exact_size(
+							egui::vec2(galley.size().x + 32.0, 24.0),
+							egui::Sense::click(),
+						);
+						let hot = response.hovered() || response.has_focus();
+						ui.painter().rect(
+							rect,
+							design::RADIUS_CONTROL,
+							if hot { colors.hover } else { colors.raised },
+							egui::Stroke::new(1.0, colors.border),
+							egui::StrokeKind::Inside,
+						);
+						crate::icons::paint(
+							ui.painter(),
+							nav_icon,
+							egui::Rect::from_center_size(
+								egui::pos2(rect.left() + 13.0, rect.center().y),
+								egui::Vec2::splat(13.0),
+							),
+							if hot { colors.text_strong } else { colors.text },
+						);
+						ui.painter().galley(
+							egui::pos2(rect.left() + 24.0, rect.center().y - galley.size().y * 0.5),
+							galley,
+							if hot { colors.text_strong } else { colors.text },
+						);
+						design::focus_outline(ui, &response, design::RADIUS_CONTROL);
+						response.widget_info(|| {
+							egui::WidgetInfo::labeled(egui::Role::Button, true, &label)
+						});
+						if response.clicked() {
 							self.compact_navigation_open = !self.compact_navigation_open;
 						}
-						design::truncated_label(ui, design::medium(ui, &title, 13.0));
+						design::truncated_label(
+							ui,
+							design::semibold(ui, &title, 13.0).color(colors.text_strong),
+						);
 					})
 				});
 		} else {
@@ -643,7 +804,7 @@ impl MessagingUi {
 		let layered = design::layered_sections(ui);
 		if let Some(panel) = panel {
 			let navigation = panel
-				.show_separator_line(!design::has_window_background(ui))
+				.show_separator_line(!navigation_page && !design::has_window_background(ui))
 				.frame(
 					egui::Frame::new()
 						.fill(if layered {
@@ -767,7 +928,52 @@ impl MessagingUi {
 		if let Some(channel) = self.channel_menu.voice_status_requested.take() {
 			self.open_voice_status_editor(state, channel);
 		}
+		if self.revealed_spoiler_generation != state.generation {
+			self.revealed_spoiler_channels.clear();
+			self.revealed_spoiler_generation = state.generation;
+		}
+		if let Some((channel, on)) = self.channel_menu.spoiler_toggle_requested.take() {
+			match self.channel_preferences.set_spoiler_channel(channel, on) {
+				model::PreferenceEdit::Changed => {
+					self.channel_preferences_changed = true;
+					if on {
+						self.revealed_spoiler_channels.remove(&channel);
+					}
+				}
+				model::PreferenceEdit::CapacityReached => {
+					self.channel_menu.report_capacity(state.generation);
+				}
+				model::PreferenceEdit::Unchanged => {}
+			}
+		}
 		self.show_voice_status_dialog(&ctx, state, &mut commands);
+		self.show_topic_modal(&ctx, state);
+		self.show_attachment_edit_dialog(&ctx, state);
+		if let Some((guild, kind)) = markdown::take_guild_nav(&ctx) {
+			match kind {
+				model::GuildNavKind::Customize => {
+					self.browse_channels.open_tab(
+						state,
+						guild,
+						crate::browse_channels::Tab::Customize,
+					);
+				}
+				model::GuildNavKind::Browse => {
+					self.browse_channels.open(state, guild);
+				}
+				model::GuildNavKind::Guide | model::GuildNavKind::Home => {
+					if let Some(command) = state.open_server_guide(guild) {
+						commands.push(command);
+					}
+				}
+				model::GuildNavKind::LinkedRoles => {
+					self.toasts.push(
+						design::Level::Info,
+						language.text("guild-nav-linked-roles-unavailable"),
+					);
+				}
+			}
+		}
 		self.server_menu
 			.show(&ctx, state, self.guild, &mut commands, &mut self.avatars);
 		if let Some(guild) = self.server_menu.guide_requested.take()
@@ -786,12 +992,32 @@ impl MessagingUi {
 			self.community_ui
 				.open_create_event(state, guild, &mut commands);
 		}
-		self.community_ui.show(&ctx, state, &mut commands);
+		self.community_ui
+			.show(&ctx, state, &mut commands, &mut self.avatars);
 		if let Some(guild) = self.server_menu.browse_requested.take() {
 			self.browse_channels.open(state, guild);
 		}
 		if let Some((guild, action)) = self.server_menu.channel_preferences_requested.take() {
 			commands.extend(state.request_personal_channel_action(guild, action));
+		}
+		if let Some(guild) = self.server_menu.profile_requested.take() {
+			self.settings
+				.open_server_profile(state, guild, &mut commands);
+		}
+		if let Some(guild) = self.server_menu.privacy_requested.take() {
+			self.settings.open_server_privacy(guild);
+		}
+		if let Some(guild) = self.server_menu.create_channel_requested.take() {
+			self.guild = Some(guild);
+			self.channel_menu.open_create_channel(state, guild);
+		}
+		if let Some(guild) = self.server_menu.create_category_requested.take() {
+			self.guild = Some(guild);
+			self.channel_menu.open_create_category(state, guild);
+		}
+		if let Some(guild) = self.server_menu.boost_requested.take() {
+			self.guild = Some(guild);
+			self.boost_overview = Some((state.generation, guild));
 		}
 		self.browse_channels.sync(state, self.guild);
 		if self.navigation_browser != state.browse_channels {
@@ -839,11 +1065,9 @@ impl MessagingUi {
 			commands.push(command);
 		}
 		let wide_members = ui.available_width() >= 720.0;
-		if !settings_open
-			&& !browsing_channels
+		let search_shortcut_ready = !settings_open
 			&& !self.switcher_frame
 			&& !self.ime_active
-			&& state.can_search()
 			&& ctx.memory(|memory| memory.top_modal_layer().is_none())
 			&& !egui::Popup::is_any_open(&ctx)
 			&& ctx.input(|input| {
@@ -855,19 +1079,23 @@ impl MessagingUi {
 						egui::Event::Ime(egui::ImeEvent::DeleteSurrounding { .. }) => true,
 						_ => false,
 					})
-			}) && ctx.input_mut(|input| {
-			crate::keybinds::pressed_exact(
-				input,
-				self.keybinds
-					.chord(model::KeybindAction::SearchConversation),
-			)
-		}) && let Some(channel) = state.selected
+			});
+		if search_shortcut_ready
+			&& !browsing_channels
+			&& state.can_search()
+			&& ctx.input_mut(|input| {
+				crate::keybinds::pressed_exact(
+					input,
+					self.keybinds
+						.chord(model::KeybindAction::SearchConversation),
+				)
+			}) && let Some(channel) = state.selected
 		{
 			self.search.focus_conversation(channel, state);
 		}
 		self.reconcile_submitted_command(state);
-		if browsing_channels
-			&& !self.ime_active
+		if search_shortcut_ready
+			&& browsing_channels
 			&& ctx.input_mut(|input| {
 				crate::keybinds::pressed_exact(
 					input,
@@ -877,7 +1105,17 @@ impl MessagingUi {
 			}) {
 			self.browse_channels.focus_search();
 		}
-		self.search.sync(&ctx, state, &mut commands);
+		let search_escape = !settings_open
+			&& !image_open
+			&& !self.switcher_frame
+			&& self.profile.open_user().is_none()
+			&& self.profile_image.is_none()
+			&& !self.emoji_picker.is_open()
+			&& !self.reaction_picker.is_open()
+			&& !self.timeline.video.is_fullscreen()
+			&& !self.is_voice_fullscreen();
+		self.search
+			.sync_with_escape(&ctx, state, &mut commands, search_escape);
 		let member_destination = self.guild_member_view_channel(state);
 		let complete_roster =
 			member_destination.and_then(|channel| state.complete_server_roster(channel));
@@ -990,16 +1228,34 @@ impl MessagingUi {
 					.show(ui, |ui| {
 						if let Some(channel) = member_destination {
 							ui.horizontal_wrapped(|ui| {
-								ui.strong(language.text(if complete_roster.is_some() {
-									"sidebar-server-roster"
-								} else {
-									"sidebar-channel-members"
-								}));
+								ui.label(
+									design::semibold(
+										ui,
+										language.text(if complete_roster.is_some() {
+											"sidebar-server-roster"
+										} else {
+											"sidebar-channel-members"
+										}),
+										14.0,
+									)
+									.color(colors.text_strong),
+								);
 								if design::text_action(ui, "sidebar-members-close").clicked() {
 									self.guild_members_view = None;
 								}
 							});
-							ui.small(Self::member_view_summary(state, channel, complete_roster));
+							ui.add(
+								egui::Label::new(
+									RichText::new(Self::member_view_summary(
+										state,
+										channel,
+										complete_roster,
+									))
+									.size(12.0)
+									.color(colors.muted),
+								)
+								.wrap(),
+							);
 							Self::load_full_roster_action(ui, state, channel, &mut commands);
 							ui.separator();
 						}
@@ -1067,8 +1323,13 @@ impl MessagingUi {
 						(browse_shortcuts, self.show_hidden_channels),
 						&mut self.channel_menu,
 						&mut self.onboarding,
+						&mut self.avatars,
 						&mut commands,
 					);
+					return;
+				}
+				if state.member_guide.open && state.member_guide.guild == self.guild {
+					member_guide::show_inline(ui, state, &mut self.avatars, &mut commands);
 					return;
 				}
 				let (_, workspace_alpha) = design::destination_transition(
@@ -1166,19 +1427,100 @@ impl MessagingUi {
 				);
 				self.timeline.download.show_status(ui);
 				let Some(channel) = state.selected else {
-					ui.add_space((ui.available_height() * 0.32).max(24.0));
-					ui.vertical_centered(|ui| {
-						ui.label(
-							design::semibold(ui, language.text("no-conversation-selected"), 20.0)
-								.color(colors.text_strong),
-						);
-						ui.add_space(8.0);
-						ui.label(
-							RichText::new(language.text("select-conversation")).color(colors.muted),
-						);
-					});
+					ui.add_space((ui.available_height() * 0.25).max(24.0));
+					design::empty_state(
+						ui,
+						crate::icons::Icon::Hash,
+						&language.text("no-conversation-selected"),
+						&language.text("select-conversation"),
+					);
 					return;
 				};
+				if self.channel_preferences.is_spoiler_channel(channel)
+					&& !self.revealed_spoiler_channels.contains(&channel)
+				{
+					let channel_name = state
+						.channel(channel)
+						.map_or_else(String::new, |c| c.name.clone());
+					ui.add_space((ui.available_height() * 0.24).max(24.0));
+					ui.vertical_centered(|ui| {
+						egui::Frame::new()
+							.fill(colors.raised)
+							.stroke(egui::Stroke::new(1.0, colors.border))
+							.corner_radius(12)
+							.inner_margin(24)
+							.show(ui, |ui| {
+								ui.set_max_width(440.0);
+								ui.vertical_centered(|ui| {
+									crate::icons::inline(
+										ui,
+										crate::icons::Icon::EyeSlash,
+										32.0,
+										colors.muted,
+									);
+									ui.add_space(8.0);
+									ui.label(
+										design::semibold(
+											ui,
+											crate::i18n::translate_args(
+												"spoiler-channel-gate-title",
+												&[("channel", &channel_name)],
+											),
+											18.0,
+										)
+										.color(colors.text_strong),
+									);
+									ui.add_space(6.0);
+									ui.add(
+										egui::Label::new(
+											RichText::new(crate::i18n::translate(
+												"spoiler-channel-gate-description",
+											))
+											.color(colors.muted),
+										)
+										.wrap(),
+									);
+									ui.add_space(14.0);
+									ui.horizontal(|ui| {
+										if design::button(
+											ui,
+											&crate::i18n::translate("spoiler-channel-gate-reveal"),
+											design::ButtonKind::Primary,
+										)
+										.clicked()
+										{
+											if self.revealed_spoiler_channels.len()
+												>= model::ChannelPreferences::MAX_ENTRIES
+												&& let Some(first) = self
+													.revealed_spoiler_channels
+													.iter()
+													.next()
+													.copied()
+											{
+												self.revealed_spoiler_channels.remove(&first);
+											}
+											self.revealed_spoiler_channels.insert(channel);
+										}
+										if design::button(
+											ui,
+											&crate::i18n::translate(
+												"channel-menu-context-unmark-spoiler",
+											),
+											design::ButtonKind::Outline,
+										)
+										.clicked() && self
+											.channel_preferences
+											.set_spoiler_channel(channel, false)
+											== model::PreferenceEdit::Changed
+										{
+											self.channel_preferences_changed = true;
+										}
+									});
+								});
+							});
+					});
+					return;
+				}
 				if selected_voice {
 					if !self.voice_chat_open {
 						self.voice_channel(ui, state, channel, &mut commands);
@@ -1300,6 +1642,23 @@ impl MessagingUi {
 						if state.message_request(channel) {
 							self.message_request_bar(ui, state, channel);
 						}
+						self.inline_edit_active =
+							self.editing.as_ref().is_some_and(|(ch, msg, _)| {
+								*ch == channel && state.timeline.get(*msg).is_some()
+							});
+						if self.inline_edit_active
+							&& let Some(widget) = self.edit_widget_id
+							&& (self.menu_paste.is_some_and(|(_, _, w)| w == widget)
+								|| ctx.memory(|m| m.has_focus(widget)))
+						{
+							self.clipboard_paste(
+								&ctx,
+								state,
+								channel,
+								widget,
+								!egui::Popup::is_any_open(&ctx) && !self.ime_active,
+							);
+						}
 						self.composer(ui, state, channel, &ctx, &mut commands);
 					});
 				if let Some((shape, top)) = message_fill {
@@ -1355,6 +1714,19 @@ impl MessagingUi {
 						design::paint_chat_background(ui, ui.available_rect_before_wrap());
 						self.timeline.hide_media_links = self.reading_preferences.hide_media_links;
 						self.timeline.compact_messages = self.reading_preferences.compact_messages;
+						self.timeline.appearance = self.appearance;
+						self.avatars.set_animation_policies(
+							self.appearance.emoji_animation,
+							self.appearance.sticker_animation,
+						);
+						attachments::set_show_uploaded_media(
+							ui.ctx(),
+							self.appearance.show_uploaded_media,
+						);
+						crate::embeds::set_show_linked_images(
+							ui.ctx(),
+							self.appearance.show_linked_images,
+						);
 						self.timeline.double_click_reaction = self
 							.reading_preferences
 							.double_click_reaction_enabled
@@ -1364,6 +1736,10 @@ impl MessagingUi {
 						self.timeline.extension_actions = self.extensions.message_actions();
 						self.timeline.quick_reactions =
 							Some(self.reaction_picker.quick_reactions());
+						self.timeline.inline_edit_enabled = true;
+						self.timeline.inline_edit_sent = self.edit_sent.is_some();
+						self.timeline.inline_edit_keybinds = self.keybinds.clone();
+						self.timeline.inline_edit_widget = None;
 						self.timeline.show_with_scroll(
 							ui,
 							state,
@@ -1373,6 +1749,35 @@ impl MessagingUi {
 							self.pending_upload.as_ref(),
 							&mut self.scroll,
 						);
+						if let Some(widget) = self.timeline.inline_edit_widget.take() {
+							self.edit_widget_id = Some(widget);
+						}
+						if let Some(widget) = self.timeline.inline_edit_menu_paste.take() {
+							self.menu_paste = Some((state.generation, channel, widget));
+						}
+						if std::mem::take(&mut self.timeline.inline_edit_changed) {
+							if let Some((_, _, modified)) = &mut self.edit_modified {
+								*modified = true;
+							}
+							self.edit_sent = None;
+						}
+						if std::mem::take(&mut self.timeline.inline_edit_cancel) {
+							self.editing = None;
+							self.edit_sent = None;
+							self.inline_edit_active = false;
+							self.focus_switched_composer = true;
+							ctx.request_repaint();
+						}
+						if let Some((edit_channel, message)) =
+							self.timeline.inline_edit_submit.take()
+							&& let Some((ch, msg, content)) = self
+								.editing
+								.clone()
+								.filter(|(ch, msg, _)| *ch == edit_channel && *msg == message)
+						{
+							self.submit_message_edit(state, ch, msg, &content, &mut commands);
+						}
+						self.reconcile_confirmed_edit(state);
 						if let Some((id, action)) = self.timeline.poll_action.take()
 							&& let Some(command) = state.prepare_poll(Some(id), action)
 						{
@@ -1436,9 +1841,10 @@ impl MessagingUi {
 							&mut self.avatars,
 							&mut commands,
 						);
-						if let Some((message, emoji, open)) = self.timeline.reaction_users.take()
+						if let Some((message, emoji, burst, open)) =
+							self.timeline.reaction_users.take()
 							&& let Some(command) =
-								state.request_reaction_users(message, emoji, open)
+								state.request_reaction_users_typed(message, emoji, burst, open)
 						{
 							commands.push(command);
 						}
@@ -1460,6 +1866,12 @@ impl MessagingUi {
 						}
 						if let Some(id) = self.timeline.remove_preserved.take() {
 							state.discard_preserved_deleted(id);
+						}
+						if let Some(nonce) = self.timeline.resend_pending.take()
+							&& let Some(command) = state.resend_pending(&nonce)
+						{
+							self.timeline.follow_latest(state);
+							commands.push(command);
 						}
 						if let Some(nonce) = self.timeline.restore_pending.take() {
 							if state
@@ -1513,6 +1925,8 @@ impl MessagingUi {
 							self.edit_undo_cleared = false;
 							self.composer_edit = None;
 							self.edit_sent = None;
+							self.timeline.inline_edit_focus = true;
+							ctx.request_repaint();
 						}
 						if std::mem::take(&mut self.timeline.reply_started) {
 							self.focus_switched_composer = true;
@@ -1590,9 +2004,11 @@ impl MessagingUi {
 			&& self.search.open
 			&& self.search.pins()
 			&& state.selected == Some(channel)
-			&& let Some(command) = state.request_pins()
 		{
-			commands.push(command);
+			self.mark_pins_viewed(channel, state);
+			if let Some(command) = state.request_pins() {
+				commands.push(command);
+			}
 		}
 		self.voice_messages.show(&ctx, state);
 		self.external_upload
@@ -1826,6 +2242,7 @@ impl MessagingUi {
 			.file_request
 			.take()
 			.or_else(|| self.slash_commands.file_request.take());
+		self.interaction_file_remove = self.interaction_components.file_remove_request.take();
 		if let Some(id) = self.timeline.dismiss_ephemeral.take() {
 			state.dismiss_ephemeral(id);
 			self.timeline.components.forget_message(id);
@@ -1855,6 +2272,21 @@ impl MessagingUi {
 				state.refresh_reactions(message);
 			}
 		}
+		if let Some((message, emoji)) = self.timeline.reaction_burst.take()
+			&& let Some(command) = state.prepare_burst_reaction(message, emoji)
+		{
+			commands.push(command);
+		}
+		if let Some((message, emoji)) = self.timeline.reaction_remove_emoji.take()
+			&& let Some(command) = state.prepare_remove_emoji_reactions(message, emoji)
+		{
+			commands.push(command);
+		}
+		if let Some(message) = self.timeline.reaction_remove_all.take()
+			&& let Some(command) = state.prepare_remove_all_reactions(message)
+		{
+			commands.push(command);
+		}
 		for command in &commands {
 			if let Command::Reactions(client_core::reactions::Command::Set {
 				emoji,
@@ -1869,6 +2301,7 @@ impl MessagingUi {
 		self.group_menu
 			.show(&ctx, state, &mut self.avatars, &mut commands);
 		self.group_create.show(&ctx, state, &mut commands);
+		self.bulk_leave_groups.show(&ctx, state, &mut commands);
 		if let Some(intent) = self.channel_menu.device_shortcut_requested.take() {
 			self.apply_device_shortcut(state, intent);
 		}
@@ -1880,6 +2313,19 @@ impl MessagingUi {
 			.chain(self.group_menu.pin_requested.take())
 		{
 			commands.extend(self.apply_shortcut(state, intent));
+		}
+		if let Some(channel) = self.timeline.call_history_join.take() {
+			self.request_call(state, channel, false, &mut commands);
+		}
+		if let Some(channel) = self.voice_channel_open_chat_request.take() {
+			self.guild = state.channel(channel).and_then(|c| c.guild);
+			self.search.open = false;
+			self.voice_chat_open = true;
+			self.focus_switched_composer = true;
+			if let Some(command) = state.select(channel) {
+				commands.push(command);
+			}
+			ctx.request_repaint();
 		}
 		if let Some(action) = self.user_action.take().or(self.timeline.user_action.take()) {
 			let command = match action {
@@ -1923,6 +2369,15 @@ impl MessagingUi {
 					}
 					None
 				}
+				user_menu::Action::RemoveFriend(user) => {
+					self.profile.hide();
+					self.friend_removal = Some((state.generation, user));
+					None
+				}
+				user_menu::Action::ToggleFriendOnlineNotify(user) => {
+					self.toggle_friend_online_override(user);
+					None
+				}
 				action => user_menu::prepare(action, state),
 			};
 			if let Some(command) = command {
@@ -1957,6 +2412,9 @@ impl MessagingUi {
 			self.profile
 				.own_status
 				.clone_from(&self.own_presence.custom_status);
+			self.profile
+				.own_status_emoji
+				.clone_from(&self.own_presence.emoji);
 			let anchor = self.profile.anchor_or_place(&ctx, user.id);
 			self.profile.ingest_opener_rect(&ctx);
 			match profiles::show_with_session(
@@ -2056,6 +2514,11 @@ impl MessagingUi {
 						}
 					}
 				}
+				Some(profiles::Action::SaveNote { user, note }) => {
+					if let Some(command) = state.set_user_note(user, note) {
+						commands.push(command);
+					}
+				}
 				Some(profiles::Action::EditStatus) => self.open_custom_status_editor(),
 				Some(profiles::Action::ClearStatus) => self.clear_custom_status(),
 				Some(profiles::Action::Close) => {
@@ -2087,7 +2550,26 @@ impl MessagingUi {
 				self.sync_profile(state, &mut commands, &user, profile_guild);
 			}
 		} else {
-			self.profile_link = None;
+			if let Some(url) = profiles::take_external_link(&ctx) {
+				self.profile_link = Some(url);
+			}
+			markdown::confirm_external_link(
+				&ctx,
+				&mut self.profile_link,
+				self.reading_preferences.confirm_external_links,
+			);
+		}
+		if let Some(url) = profiles::take_external_link(&ctx) {
+			self.profile_link = Some(url);
+		}
+		if let Some(guild) = profiles::take_server_jump(&ctx)
+			&& state.guild(guild).is_some()
+			&& self.navigate_away_from_server_settings(state)
+		{
+			self.guild = Some(guild);
+			if let Some(command) = state.select_guild(guild) {
+				commands.push(command);
+			}
 		}
 
 		if let Some((generation, image)) = &self.profile_image
@@ -2429,16 +2911,67 @@ impl MessagingUi {
 				state.dismiss_send_throttle();
 			}
 		}
-		self.onboarding.show(&ctx, state, &mut commands);
-		member_guide::show(&ctx, state, &mut self.avatars, &mut commands);
+		self.onboarding
+			.show(&ctx, state, &mut self.avatars, &mut commands);
+		if !(state.member_guide.open
+			&& state.member_guide.guild == self.guild
+			&& !browsing_channels)
+		{
+			member_guide::show(&ctx, state, &mut self.avatars, &mut commands);
+		}
+		self.show_soundboard_modal(&ctx, state, &mut commands);
+		self.show_voice_pip(&ctx, state, &mut commands);
+		if !settings_open
+			&& !self.shortcuts_modal_open
+			&& !self.soundboard_modal_open
+			&& !self.bulk_leave_groups.is_open()
+			&& !image_open
+			&& !self.switcher_frame
+			&& !self.switcher.is_open()
+			&& !self.search.open
+			&& !self.search.has_focus(&ctx)
+			&& self.editing.is_none()
+			&& self.deleting.is_none()
+			&& self.profile.open_user().is_none()
+			&& !self.slash_commands.visible()
+			&& !self.ime_active
+			&& self.keybind_capture.is_none()
+			&& !self.timeline.video.is_fullscreen()
+			&& !self.is_voice_fullscreen()
+			&& ctx.memory(|memory| memory.top_modal_layer().is_none())
+			&& !egui::Popup::is_any_open(&ctx)
+			&& ctx.input(|input| {
+				input.focused
+					&& !input
+						.events
+						.iter()
+						.any(|event| matches!(event, egui::Event::Ime(_)))
+			}) && let Some(channel) = state.selected
+		{
+			let chord = self.keybinds.chord(model::KeybindAction::MarkChannelRead);
+			if !chord.is_empty() {
+				let allow = chord.key == "Escape"
+					|| chord.modifiers
+						& (model::keybinds::PRIMARY | model::keybinds::ALT | model::keybinds::CTRL)
+						!= 0 || !ctx.egui_wants_keyboard_input();
+				if allow
+					&& ctx.input_mut(|input| crate::keybinds::pressed_exact(input, chord))
+					&& let Some(command) = state.prepare_mark_channel_read(channel)
+				{
+					commands.push(command);
+					ctx.request_repaint();
+				}
+			}
+		}
 		self.scroll.clear_if_unbound(&ctx);
 		self.scroll.paint(&ctx);
 		if let Some(gif) = self.timeline.download.gif_favorite_request.take() {
 			self.toggle_gif_favorite(&ctx, state, &gif);
 		}
-		// Clear the title bar and channel header so a notice never sits on the chrome.
-		self.toasts
-			.show(&ctx, if self.shows_title_bar() { 96.0 } else { 60.0 });
+		// Clear the title bar, compact workspace bar and channel header so a notice never sits on chrome.
+		let toast_top =
+			if self.shows_title_bar() { 96.0 } else { 60.0 } + if compact { 34.0 } else { 0.0 };
+		self.toasts.show(&ctx, toast_top);
 		self.preload.person(self.profile.take_hovered());
 		let profile_guild = self.profile_guild(state);
 		self.preload.finish(
@@ -2497,6 +3030,7 @@ fn guild_banner_renders_taller_with_bottom_fade_and_unified_boost_card() {
 			boost_progress_visible: model::Patch::Absent,
 			boost_tier_override: model::Patch::Absent,
 			boost_game_servers: model::Patch::Absent,
+			features_mask: model::Patch::Absent,
 			default_message_notifications: model::Patch::Absent,
 			name: model::Patch::Absent,
 			icon: model::Patch::Absent,

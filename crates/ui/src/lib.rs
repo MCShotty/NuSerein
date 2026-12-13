@@ -9,8 +9,10 @@ mod announcements;
 mod appearance_transparency_tests;
 mod archives;
 mod audio;
+mod authorized_apps;
 mod badges;
 mod composer;
+mod devices;
 pub mod force_sync;
 mod forwarding;
 mod owned_cosmetics;
@@ -18,16 +20,18 @@ mod panels;
 mod privacy_settings;
 mod role_names;
 mod server_profile;
+mod streamer_mode;
 #[cfg(test)]
 mod test_ui;
 mod view;
 pub use audio::{AudioCommand, AudioState, AudioUi};
 mod video;
 pub use video::{
-	MediaView, VideoCommand, VideoState, VideoUi, embedded_video_candidates, embedded_video_url,
-	social_video_page,
+	MediaView, VideoCommand, VideoState, VideoUi, embedded_video_candidates,
+	embedded_video_redirect_url, embedded_video_url, social_video_page,
 };
 mod attachments;
+pub use attachments::MAX_TEXT_PREVIEW_BYTES;
 pub mod external_upload;
 pub mod voice_messages;
 pub use attachments::DownloadUi;
@@ -139,6 +143,7 @@ mod server_access;
 mod server_admin;
 mod server_audit_log;
 mod server_automod;
+mod server_extras;
 mod server_integrations;
 mod server_invite;
 mod server_invites;
@@ -187,6 +192,24 @@ impl Default for VoiceGain {
 		Self {
 			input_percent: 100,
 			output_percent: 100,
+		}
+	}
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VoiceAttenuation {
+	pub percent: u8,
+	pub when_i_speak: bool,
+	pub when_others_speak: bool,
+	pub priority_speaker: bool,
+}
+impl Default for VoiceAttenuation {
+	fn default() -> Self {
+		Self {
+			percent: 0,
+			when_i_speak: false,
+			when_others_speak: true,
+			priority_speaker: true,
 		}
 	}
 }
@@ -294,6 +317,7 @@ pub struct MessagingUi {
 	preload: preload::Preload,
 	pub image_share_requested: Option<(u64, Id, Vec<model::ImageShare>, String)>,
 	pub interaction_file_request: Option<String>,
+	pub interaction_file_remove: Option<(String, usize)>,
 	interaction_components: components::Components,
 	pub verification: VerificationUi,
 	mfa: mfa::MfaUi,
@@ -320,6 +344,7 @@ pub struct MessagingUi {
 	pub own_presence_status: &'static str,
 	group_menu: group_menu::GroupMenu,
 	group_create: group_members::NewGroup,
+	bulk_leave_groups: group_members::BulkLeaveGroups,
 	server_menu: server_menu::ServerMenu,
 	browse_channels: browse_channels::Browser,
 	navigation_browser: Option<Id>,
@@ -332,6 +357,9 @@ pub struct MessagingUi {
 	pub channel_preferences_reload: bool,
 	pub channel_preferences_save_pending: bool,
 	pub channel_preferences_status: &'static str,
+	/// Session-only spoiler-channel reveals (`[local/UI]`), bounded to 256 IDs and cleared on session change.
+	revealed_spoiler_channels: std::collections::BTreeSet<Id>,
+	revealed_spoiler_generation: u64,
 	/// Saved per-server channels still need to reach this session's navigation memory.
 	last_channels_seed: bool,
 	last_channel_recorded: Option<Id>,
@@ -350,6 +378,11 @@ pub struct MessagingUi {
 	server_sticker_sequence: u64,
 	server_role_icon_sequence: u64,
 	switcher: switcher::Switcher,
+	pub shortcuts_modal_open: bool,
+	soundboard_modal_open: bool,
+	/// Per-channel timestamp (Unix milliseconds) when Pinned Messages were last viewed.
+	pub pins_viewed_at: std::collections::BTreeMap<Id, i64>,
+	pins_viewed_dirty: bool,
 	focus_switched_composer: bool,
 	#[cfg(feature = "demo")]
 	preview_slash_commands: bool,
@@ -375,6 +408,18 @@ pub struct MessagingUi {
 	profile_link: Option<String>,
 	profile_formatted: markdown::FormatCache,
 	pub reading_preferences: model::ReadingPreferences,
+	pub appearance: model::AppearancePreferences,
+	pub streamer_mode: model::StreamerModePreferences,
+	/// Broadcaster name detected locally by the desktop process watcher, if any.
+	pub streamer_mode_detected: Option<&'static str>,
+	/// Set when the user clicks Disable on the banner while a broadcaster is still running.
+	pub streamer_mode_auto_dismissed: bool,
+	/// Minutes of local inactivity before ephemeral Online -> Idle transition (`0` = Off).
+	pub auto_idle_minutes: u16,
+	/// Friends opted into individual online alerts (bounded to 256 IDs).
+	pub friend_online_overrides: std::collections::BTreeSet<Id>,
+	/// Latest OS reduced-motion setting sampled off the UI thread by the desktop host.
+	pub os_reduced_motion: Option<bool>,
 	pub show_hidden_channels: bool,
 	/// Custom emoji that need Nitro stay out of `:` suggestions and are locked in pickers.
 	pub hide_nitro_emojis: bool,
@@ -467,6 +512,11 @@ pub struct MessagingUi {
 	pub remove_attachment_index: Option<usize>,
 	/// Downscaled pixels per selected file (`None` for non-images), produced off the render thread.
 	pub attachment_previews: Vec<Option<std::sync::Arc<egui::ColorImage>>>,
+	/// Per-attachment alt-text descriptions mirrored from desktop upload staging.
+	pub attachment_descriptions: Vec<Option<String>>,
+	/// Pre-upload edit request (`generation, channel, key, filename, description, spoiler`).
+	pub attachment_edit_request: Option<(u64, Id, u64, String, Option<String>, bool)>,
+	editing_attachment: Option<composer::AttachmentEditDraft>,
 	/// GPU copies of `attachment_previews`, keyed by the pixel buffer they were uploaded from.
 	attachment_textures: Vec<Option<(usize, egui::TextureHandle)>>,
 	staged_image: Option<composer::StagedImage>,
@@ -563,7 +613,6 @@ pub struct MessagingUi {
 	pub voice_outputs: Vec<(String, String)>,
 	pub voice_input: Option<String>,
 	pub voice_output: Option<String>,
-	pub media_output: Option<String>,
 	pub voice_gain: VoiceGain,
 	voice_user_volumes: Option<Box<[(u64, u16); 64]>>,
 	/// Speakers silenced on this device only; never sent to Discord.
@@ -571,6 +620,7 @@ pub struct MessagingUi {
 	pub voice_refresh_devices: bool,
 	pub voice_device_status: &'static str,
 	pub voice_microphone_unavailable: bool,
+	voice_microphone_notice_dismissed: bool,
 	pub voice_push_to_talk: bool,
 	/// Device-local voice intent, retained between calls and restarts.
 	pub voice_muted: bool,
@@ -602,7 +652,41 @@ pub struct MessagingUi {
 	/// Server folders the owner left open; restored from device preferences at startup.
 	pub expanded_folders: Vec<u64>,
 	pub voice_ptt_active: bool,
+	pub voice_ptt_priority_active: bool,
 	pub voice_ptm_active: bool,
+	/// Persisted PTT release delay in milliseconds (0..=2000).
+	pub voice_ptt_release_delay_ms: u16,
+	/// Persisted attenuation (ducking) percentage (0..=100) and trigger toggles.
+	pub voice_attenuation: VoiceAttenuation,
+	/// Inverted so `Default` keeps self camera preview mirrored; use `voice_mirror_camera()`.
+	voice_camera_unmirrored: bool,
+	/// Persisted per-streamer volume overrides (max 128) and local mutes (max 128).
+	voice_stream_volumes: Vec<(u64, u16)>,
+	voice_stream_muted_users: Vec<u64>,
+	/// Local Go Live watch pause, zoom (`1.0..=4.0`), pan offset, and viewer list popover.
+	pub voice_stream_paused_local: bool,
+	voice_stream_zoom: f32,
+	voice_stream_pan: egui::Vec2,
+	voice_stream_zoom_scope: Option<(u64, Id, u64, Id)>,
+	/// Participants whose remote video decoding/rendering is locally disabled (max 64).
+	voice_disabled_video_users: Vec<u64>,
+	/// Hide audio-only tiles in call stage while at least one video/stream tile is active.
+	pub voice_hide_non_video: bool,
+	/// Multi-pin spotlight tiles (max 8), supporting both video and audio-only participants.
+	voice_pinned_tiles: Vec<voice::StageFocus>,
+	/// Current 0-based grid page when a call has more than 24 visible tiles.
+	voice_grid_page: usize,
+	/// In-app Picture-in-Picture mini-player dismissal scope & dragged position.
+	voice_pip_dismissed: Option<(u64, Id, u64)>,
+	voice_pip_pos: Option<egui::Pos2>,
+	/// Join/start DM or Group DM call with camera enabled once connected.
+	pub voice_start_with_camera: bool,
+	/// Soundboard search filter, local audition preview request, and quick reaction picker.
+	voice_soundboard_search: String,
+	voice_soundboard_preview_request: Option<model::soundboard::Sound>,
+	voice_reaction_picker_open: bool,
+	/// Sidebar voice channel quick-open chat request.
+	voice_channel_open_chat_request: Option<Id>,
 	pub voice_privacy_code: Option<String>,
 	pub voice_diagnostics: VoiceDiagnostics,
 	voice_connection_view: voice_connection::ConnectionView,
@@ -622,7 +706,12 @@ pub struct MessagingUi {
 	pub updates_save_failed: bool,
 	/// Header pin button rect while the pins popout is open.
 	pins_anchor: Option<egui::Rect>,
+	/// Open channel topic modal: `(account generation, channel id)`.
+	topic_modal: Option<(u64, Id)>,
+	topic_formatted: markdown::FormatCache,
 	editing: Option<(Id, Id, String)>,
+	/// True when the active edit is rendered inline inside its timeline row rather than in the composer.
+	inline_edit_active: bool,
 	composer_edit: Option<(Id, Id)>,
 	edit_sent: Option<SubmittedEdit>,
 	deleting: Option<(Id, Id)>,
@@ -647,6 +736,38 @@ pub struct MessagingUi {
 	pub blur: u8,
 }
 
+impl MessagingUi {
+	pub fn effective_reduced_motion(&self) -> bool {
+		if self.appearance.sync_os_reduced_motion {
+			self.os_reduced_motion
+				.unwrap_or(self.reduce_interface_motion)
+		} else {
+			self.reduce_interface_motion
+		}
+	}
+
+	pub fn sync_appearance_globals(&self, ctx: &egui::Context) {
+		design::apply_appearance(&self.appearance);
+		design::set_reduced_motion(ctx, self.effective_reduced_motion());
+		streamer_mode::sync_ctx(
+			ctx,
+			self.streamer_mode_hides_personal_info(),
+			self.streamer_mode_hides_invites(),
+		);
+	}
+
+	pub fn friend_online_notified(&self, user: Id) -> bool {
+		self.notification_options.friend_online_notifications
+			|| self.friend_online_overrides.contains(&user)
+	}
+
+	pub fn toggle_friend_online_override(&mut self, user: Id) {
+		if !self.friend_online_overrides.remove(&user) && self.friend_online_overrides.len() < 256 {
+			self.friend_online_overrides.insert(user);
+		}
+	}
+}
+
 /// Context strip (reply/edit) drawn as the rounded top of the composer block.
 fn composer_cap(
 	ui: &mut egui::Ui,
@@ -657,15 +778,15 @@ fn composer_cap(
 		ui,
 		design::mix(colors.raised, colors.accent, 0.16),
 		egui::Margin {
-			left: 16,
-			right: 8,
+			left: 12,
+			right: 10,
 			top: 5,
 			bottom: 5,
 		},
 	)
 	.corner_radius(egui::CornerRadius {
-		nw: 8,
-		ne: 8,
+		nw: design::RADIUS_CONTROL,
+		ne: design::RADIUS_CONTROL,
 		sw: 0,
 		se: 0,
 	})
@@ -694,18 +815,23 @@ fn header_search_button(ui: &mut egui::Ui, enabled: bool, label: &str) -> egui::
 		response
 			.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
 		let hot = ui.is_enabled() && (response.hovered() || response.has_focus());
-		ui.painter()
-			.rect_filled(pill, 6, if hot { colors.hover } else { colors.raised });
-		if response.has_focus() {
-			ui.painter().rect_stroke(
-				pill,
-				6,
-				egui::Stroke::new(1.0, colors.accent),
-				egui::StrokeKind::Inside,
-			);
-		}
+		ui.painter().rect(
+			pill,
+			design::RADIUS_CONTROL,
+			if hot { colors.hover } else { colors.raised },
+			egui::Stroke::new(
+				1.0,
+				if hot {
+					colors.border
+				} else {
+					colors.border.gamma_multiply(0.75)
+				},
+			),
+			egui::StrokeKind::Inside,
+		);
+		design::focus_outline(ui, &response, design::RADIUS_CONTROL);
 		let color = if ui.is_enabled() {
-			colors.muted
+			if hot { colors.text } else { colors.muted }
 		} else {
 			colors.muted.gamma_multiply(0.5)
 		};
@@ -834,9 +960,163 @@ impl MessagingUi {
 		self.voice_hold_down(ctx, model::KeybindAction::PushToTalk)
 	}
 
+	/// Returns whether the configured push-to-talk priority chord is held in the focused window.
+	pub fn push_to_talk_priority_down(&self, ctx: &egui::Context) -> bool {
+		self.voice_hold_down(ctx, model::KeybindAction::PushToTalkPriority)
+	}
+
 	/// Returns whether the configured push-to-mute chord is held in the focused window.
 	pub fn push_to_mute_down(&self, ctx: &egui::Context) -> bool {
 		self.voice_hold_down(ctx, model::KeybindAction::PushToMute)
+	}
+
+	pub fn voice_mirror_camera(&self) -> bool {
+		!self.voice_camera_unmirrored
+	}
+
+	pub fn set_voice_mirror_camera(&mut self, mirror: bool) {
+		self.voice_camera_unmirrored = !mirror;
+	}
+
+	pub fn set_voice_soundboard_volume(&mut self, volume: u16) {
+		self.voice_soundboard_volume = Some(volume.min(100));
+	}
+
+	pub fn take_soundboard_preview_request(&mut self) -> Option<model::soundboard::Sound> {
+		self.voice_soundboard_preview_request.take()
+	}
+
+	pub fn voice_stream_volume_overrides(&self) -> Vec<(u64, u16)> {
+		self.voice_stream_volumes.clone()
+	}
+
+	pub fn set_voice_stream_volume_overrides(&mut self, values: &[(u64, u16)]) {
+		self.voice_stream_volumes.clear();
+		for &(user, volume) in values {
+			if user == 0 || volume == 100 || self.voice_stream_volumes.len() >= 128 {
+				continue;
+			}
+			let clamped = volume.min(200);
+			if let Some(slot) = self
+				.voice_stream_volumes
+				.iter_mut()
+				.find(|(id, _)| *id == user)
+			{
+				slot.1 = clamped;
+			} else {
+				self.voice_stream_volumes.push((user, clamped));
+			}
+		}
+	}
+
+	pub fn voice_stream_mutes(&self) -> &[u64] {
+		&self.voice_stream_muted_users
+	}
+
+	pub fn set_voice_stream_mutes(&mut self, values: &[u64]) {
+		self.voice_stream_muted_users.clear();
+		for &user in values {
+			if user != 0
+				&& self.voice_stream_muted_users.len() < 128
+				&& !self.voice_stream_muted_users.contains(&user)
+			{
+				self.voice_stream_muted_users.push(user);
+			}
+		}
+	}
+
+	pub fn voice_stream_volume_for(&self, streamer: Id) -> u16 {
+		if self.voice_stream_muted_for(streamer) {
+			return 0;
+		}
+		self.voice_stream_volumes
+			.iter()
+			.find(|(id, _)| *id == streamer.0)
+			.map_or(self.voice_stream_volume.unwrap_or(100), |(_, v)| *v)
+			.min(200)
+	}
+
+	pub fn voice_stream_level_for(&self, streamer: Id) -> u16 {
+		self.voice_stream_volumes
+			.iter()
+			.find(|(id, _)| *id == streamer.0)
+			.map_or(self.voice_stream_volume.unwrap_or(100), |(_, v)| *v)
+			.min(200)
+	}
+
+	pub fn set_voice_stream_volume_for(&mut self, streamer: Id, volume: u16) {
+		let clamped = volume.min(200);
+		self.voice_stream_volume = Some(clamped);
+		if streamer.0 == 0 {
+			return;
+		}
+		if clamped == 100 {
+			self.voice_stream_volumes
+				.retain(|(id, _)| *id != streamer.0);
+		} else if let Some(slot) = self
+			.voice_stream_volumes
+			.iter_mut()
+			.find(|(id, _)| *id == streamer.0)
+		{
+			slot.1 = clamped;
+		} else {
+			if self.voice_stream_volumes.len() >= 128 {
+				self.voice_stream_volumes.remove(0);
+			}
+			self.voice_stream_volumes.push((streamer.0, clamped));
+		}
+	}
+
+	pub fn voice_stream_muted_for(&self, streamer: Id) -> bool {
+		if streamer.0 != 0 && self.voice_stream_muted_users.contains(&streamer.0) {
+			return true;
+		}
+		self.voice_stream_muted
+	}
+
+	pub fn set_voice_stream_muted_for(&mut self, streamer: Id, muted: bool) {
+		self.voice_stream_muted = muted;
+		if streamer.0 == 0 {
+			return;
+		}
+		if muted {
+			if !self.voice_stream_muted_users.contains(&streamer.0) {
+				if self.voice_stream_muted_users.len() >= 128 {
+					self.voice_stream_muted_users.remove(0);
+				}
+				self.voice_stream_muted_users.push(streamer.0);
+			}
+		} else {
+			self.voice_stream_muted_users.retain(|id| *id != streamer.0);
+		}
+	}
+
+	pub fn voice_video_disabled(&self, user: Id) -> bool {
+		user.0 != 0 && self.voice_disabled_video_users.contains(&user.0)
+	}
+
+	pub fn set_voice_video_disabled(&mut self, user: Id, disabled: bool) {
+		if user.0 == 0 {
+			return;
+		}
+		if disabled {
+			if !self.voice_disabled_video_users.contains(&user.0) {
+				if self.voice_disabled_video_users.len() >= 64 {
+					self.voice_disabled_video_users.remove(0);
+				}
+				self.voice_disabled_video_users.push(user.0);
+			}
+		} else {
+			self.voice_disabled_video_users.retain(|id| *id != user.0);
+		}
+	}
+
+	pub fn voice_disabled_video_array(&self) -> [u64; 64] {
+		let mut out = [0u64; 64];
+		for (slot, &id) in out.iter_mut().zip(self.voice_disabled_video_users.iter()) {
+			*slot = id;
+		}
+		out
 	}
 
 	/// Text entry suppresses held keys, but a held mouse button is never typing.
@@ -930,6 +1210,20 @@ impl MessagingUi {
 	) {
 		self.join_server.accept_icon(ctx, request, result);
 	}
+	pub fn take_event_cover_request(&mut self) -> Option<(u64, Id, u64)> {
+		self.community_ui.take_event_cover_request()
+	}
+	pub fn event_cover_active(&self, scope: (u64, Id, u64)) -> bool {
+		self.community_ui.event_cover_active(scope)
+	}
+	pub fn accept_event_cover(
+		&mut self,
+		ctx: &egui::Context,
+		scope: (u64, Id, u64),
+		result: Result<Option<(String, egui::ColorImage)>, &'static str>,
+	) {
+		self.community_ui.accept_event_cover(ctx, scope, result);
+	}
 	pub fn timeline_reflows(&self) -> (u64, u64) {
 		(
 			self.timeline.reflow_frames,
@@ -1019,6 +1313,9 @@ impl MessagingUi {
 			filename.starts_with("SPOILER_"),
 		));
 		self.attachment_files.push((filename.to_owned(), bytes));
+		self.attachment_descriptions
+			.resize(self.attachment_files.len() - 1, None);
+		self.attachment_descriptions.push(None);
 		self.attachment_previews
 			.resize(self.attachment_files.len() - 1, None);
 		self.attachment_previews
@@ -1097,6 +1394,8 @@ impl MessagingUi {
 			self.attachment = None;
 			self.attachment_files.clear();
 			self.attachment_spoilers.clear();
+			self.attachment_descriptions.clear();
+			self.editing_attachment = None;
 			self.attachment_previews.clear();
 			self.attachment_textures.clear();
 			self.upload_busy = true;
@@ -1299,6 +1598,8 @@ impl MessagingUi {
 			accounts: std::mem::take(&mut self.accounts),
 			updates: std::mem::take(&mut self.updates),
 			custom_font: std::mem::take(&mut self.custom_font),
+			gpu_adapter: std::mem::take(&mut self.gpu_adapter),
+			registered_games: std::mem::take(&mut self.registered_games),
 			minimize_to_tray: self.minimize_to_tray,
 			tray_available: self.tray_available,
 			tray_status: self.tray_status,
@@ -1411,6 +1712,80 @@ impl MessagingUi {
 		} {
 			commands.push(command);
 		}
+	}
+
+	/// Records that the owner opened Pinned Messages for `channel`, bounded to 128 channels.
+	pub(crate) fn mark_pins_viewed(&mut self, channel: Id, state: &State) {
+		if channel.0 == 0 {
+			return;
+		}
+		let now_ms = std::time::SystemTime::now()
+			.duration_since(std::time::UNIX_EPOCH)
+			.unwrap_or_default()
+			.as_millis()
+			.min(i64::MAX as u128) as i64;
+		let pin_ms = state
+			.channel(channel)
+			.and_then(|c| c.last_pin_timestamp)
+			.map(|nanos| (nanos / 1_000_000).clamp(0, i64::MAX as i128) as i64)
+			.unwrap_or(0);
+		let stamp = now_ms.max(pin_ms);
+		if !self.pins_viewed_at.contains_key(&channel)
+			&& self.pins_viewed_at.len() >= 128
+			&& let Some((&oldest, _)) = self.pins_viewed_at.iter().min_by_key(|(_, ts)| *ts)
+		{
+			self.pins_viewed_at.remove(&oldest);
+		}
+		self.pins_viewed_at.insert(channel, stamp);
+		self.pins_viewed_dirty = true;
+	}
+
+	pub fn recent_searches(&self) -> &[String] {
+		self.search.history()
+	}
+
+	pub fn set_recent_searches(&mut self, entries: Vec<String>) {
+		self.search.set_history(entries);
+	}
+
+	pub fn take_recent_searches_dirty(&mut self) -> bool {
+		self.search.take_history_dirty()
+	}
+
+	pub fn set_pins_viewed_at(&mut self, entries: Vec<(u64, i64)>) {
+		self.pins_viewed_at.clear();
+		for (ch, ts) in entries.into_iter().take(128) {
+			if ch != 0 && ts >= 0 {
+				self.pins_viewed_at.insert(Id(ch), ts);
+			}
+		}
+		self.pins_viewed_dirty = false;
+	}
+
+	pub fn pins_viewed_entries(&self) -> Vec<(u64, i64)> {
+		self.pins_viewed_at
+			.iter()
+			.take(128)
+			.map(|(ch, ts)| (ch.0, *ts))
+			.collect()
+	}
+
+	pub fn take_pins_viewed_dirty(&mut self) -> bool {
+		std::mem::take(&mut self.pins_viewed_dirty)
+	}
+
+	/// True when `channel.last_pin_timestamp` is newer than the owner's last viewed pins timestamp.
+	pub(crate) fn has_unread_pins(&self, channel: &model::Channel) -> bool {
+		let Some(pin_nanos) = channel.last_pin_timestamp else {
+			return false;
+		};
+		let pin_ms = (pin_nanos / 1_000_000).clamp(0, i64::MAX as i128) as i64;
+		if pin_ms <= 0 {
+			return false;
+		}
+		self.pins_viewed_at
+			.get(&channel.id)
+			.is_none_or(|viewed| pin_ms > *viewed)
 	}
 
 	fn shows_title_bar(&self) -> bool {
@@ -2749,6 +3124,11 @@ mod composer_tests {
 		let mut state = State {
 			selected: Some(Id(10)),
 			channels: vec![model::Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
+				topic: None,
+				rate_limit_per_user: 0,
+				user_limit: 0,
 				id: Id(10),
 				guild: None,
 				parent_id: None,
@@ -2773,6 +3153,8 @@ mod composer_tests {
 			.timeline
 			.insert(
 				model::Message {
+					forward_origin: None,
+					call: None,
 					reply_preview: None,
 					poll: None,
 					sticker_items: vec![],
@@ -2801,6 +3183,7 @@ mod composer_tests {
 					author_roles: vec![],
 					mention_roles: vec![],
 					mention_everyone: false,
+					tts: false,
 					suppress_notifications: false,
 					mentions: vec![],
 					reactions: None,
@@ -4336,6 +4719,56 @@ mod composer_tests {
 	}
 
 	#[test]
+	fn switcher_shortcut_respects_modals_and_popups() {
+		let shortcut = || egui::Event::Key {
+			key: egui::Key::K,
+			physical_key: None,
+			pressed: true,
+			repeat: false,
+			modifiers: egui::Modifiers::COMMAND,
+		};
+		for guard in 0..2 {
+			let ctx = egui::Context::default();
+			let mut state = edit_state();
+			let mut view = MessagingUi::default();
+			let run =
+				|view: &mut MessagingUi, state: &mut State, events: Vec<egui::Event>, modal| {
+					let output = ctx.run_ui(
+						egui::RawInput {
+							screen_rect: Some(egui::Rect::from_min_size(
+								egui::Pos2::ZERO,
+								egui::vec2(1200.0, 800.0),
+							)),
+							focused: true,
+							events,
+							..Default::default()
+						},
+						|ui| {
+							if modal {
+								egui::Modal::new(egui::Id::unique("synthetic-switcher-guard"))
+									.show(ui.ctx(), |ui| {
+										ui.label("Blocking modal");
+									});
+							}
+							let _ = view.show(ui, state);
+						},
+					);
+					output.drop_without_applying_deltas();
+				};
+			run(&mut view, &mut state, vec![], guard == 0);
+			let popup_id = egui::Id::unique(("synthetic-switcher-popup", guard));
+			if guard == 1 {
+				egui::Popup::open_id(&ctx, popup_id);
+			}
+			run(&mut view, &mut state, vec![shortcut()], guard == 0);
+			assert!(
+				!view.switcher.is_open(),
+				"guard {guard} must prevent SwitchConversation from opening Quick Switcher"
+			);
+		}
+	}
+
+	#[test]
 	fn switcher_pointer_close_during_ime_cannot_commit_into_the_composer() {
 		let ctx = egui::Context::default();
 		let mut state = edit_state();
@@ -5257,9 +5690,14 @@ mod composer_tests {
 			}
 			if reopen {
 				let labels = frame(&mut view, &mut state, vec![]);
+				let expected_row = if modified {
+					"Only my unsent text"
+				} else {
+					"Original"
+				};
 				let message = labels
 					.iter()
-					.find(|(text, _)| text.trim_end() == "Original")
+					.find(|(text, _)| text.trim_end() == expected_row)
 					.expect("Loaded message remains visible")
 					.1
 					.center();
@@ -5354,6 +5792,11 @@ mod composer_tests {
 				.unwrap();
 			state.selected = Some(Id(11));
 			state.channels.push(model::Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
+				topic: None,
+				rate_limit_per_user: 0,
+				user_limit: 0,
 				id: Id(11),
 				guild: None,
 				kind: 1,
@@ -5427,6 +5870,11 @@ mod composer_tests {
 			demo: true,
 			selected: Some(Id(1)),
 			channels: vec![model::Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
+				topic: None,
+				rate_limit_per_user: 0,
+				user_limit: 0,
 				last_message: None,
 				id: Id(1),
 				guild: Some(Id(2)),
@@ -5483,6 +5931,7 @@ mod composer_tests {
 							}
 							.map(str::to_owned),
 							custom_status: None,
+							custom_status_emoji: None,
 							activities: vec![],
 							clients: model::ClientPlatforms::default(),
 						}))
@@ -5742,6 +6191,7 @@ mod composer_tests {
 				roles: vec![],
 				status: Some("online".into()),
 				custom_status: Some("Initial synthetic status".into()),
+				custom_status_emoji: None,
 				activities: vec![],
 				clients: model::ClientPlatforms::default(),
 			}))],
@@ -5830,6 +6280,7 @@ mod composer_tests {
 						user: user.id,
 						status: Some("online".into()),
 						custom_status: custom_status.map(str::to_owned),
+						custom_status_emoji: None,
 						activities: vec![],
 						clients: model::ClientPlatforms::default(),
 					}],
@@ -5902,6 +6353,7 @@ mod composer_tests {
 					nick: None,
 					status: Some("online".into()),
 					custom_status: None,
+					custom_status_emoji: None,
 					activities: vec![],
 					clients: model::ClientPlatforms::default(),
 				}))],
@@ -5932,6 +6384,10 @@ mod composer_tests {
 							asset: Id(9002),
 						}),
 						small_image: None,
+						large_text: None,
+						small_text: None,
+						party_size: None,
+						sync_id: None,
 						ends_at: None,
 						started_at: None,
 					}]
@@ -5945,6 +6401,7 @@ mod composer_tests {
 							user: user.id,
 							status: Some("online".into()),
 							custom_status: None,
+							custom_status_emoji: None,
 							activities,
 							clients: model::ClientPlatforms::default(),
 						}],
@@ -5955,6 +6412,7 @@ mod composer_tests {
 						status: model::Patch::Value("online".into()),
 						activities: model::Patch::Value(activities),
 						custom_status: model::Patch::Absent,
+						custom_status_emoji: model::Patch::Absent,
 						clients: model::Patch::Absent,
 					}])
 				};
@@ -6233,6 +6691,11 @@ mod composer_tests {
 				demo: true,
 				selected: Some(Id(1)),
 				channels: vec![model::Channel {
+					nsfw: false,
+					last_pin_timestamp: None,
+					topic: None,
+					rate_limit_per_user: 0,
+					user_limit: 0,
 					last_message: None,
 					id: Id(1),
 					guild,
@@ -6458,6 +6921,11 @@ mod composer_tests {
 		let mut state = State {
 			selected: Some(Id(1)),
 			channels: vec![model::Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
+				topic: None,
+				rate_limit_per_user: 0,
+				user_limit: 0,
 				last_message: None,
 				id: Id(1),
 				guild: None,
@@ -6520,6 +6988,287 @@ mod composer_tests {
 			"clearing at the slot limit must free capacity"
 		);
 		assert_eq!(messaging.draft_changes, [Id(1), Id(1)]);
+	}
+
+	#[test]
+	fn channel_topic_header_opens_markdown_modal_and_resets_on_channel_switch() {
+		let ctx = egui::Context::default();
+		let mut state = test_support::demo_state();
+		let channel_id = state.selected.unwrap();
+		state
+			.channels
+			.iter_mut()
+			.find(|c| c.id == channel_id)
+			.unwrap()
+			.topic = Some("Welcome **friends**\nSecond topic line".into());
+		let mut view = MessagingUi::default();
+		let render = |view: &mut MessagingUi, state: &mut State, events: Vec<egui::Event>| {
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(1000.0, 700.0),
+					)),
+					events,
+					..Default::default()
+				},
+				|ui| {
+					let _ = view.show(ui, state);
+				},
+			);
+			let mut labels = Vec::new();
+			for shape in &output.shapes {
+				crate::test_ui::visual_text(&shape.shape, &mut labels);
+			}
+			output.drop_without_applying_deltas();
+			labels
+		};
+		for _ in 0..2 {
+			render(&mut view, &mut state, vec![]);
+		}
+		let labels = render(&mut view, &mut state, vec![]);
+		let topic_pos = labels
+			.iter()
+			.find(|(t, _)| t.contains("Welcome **friends**"))
+			.expect("truncated header topic preview")
+			.1
+			.center();
+		for pressed in [true, false] {
+			render(
+				&mut view,
+				&mut state,
+				vec![
+					egui::Event::PointerMoved(topic_pos),
+					egui::Event::PointerButton {
+						pos: topic_pos,
+						button: egui::PointerButton::Primary,
+						pressed,
+						modifiers: egui::Modifiers::NONE,
+					},
+				],
+			);
+		}
+		assert_eq!(view.topic_modal, Some((state.generation, channel_id)));
+		let modal_labels = render(&mut view, &mut state, vec![]);
+		assert!(
+			modal_labels
+				.iter()
+				.any(|(t, _)| t.contains("Second topic line")),
+			"expanded topic modal must render full multiline topic: {modal_labels:?}"
+		);
+		// Switching channels closes the topic modal.
+		state.selected = Some(Id(999_999));
+		render(&mut view, &mut state, vec![]);
+		assert!(view.topic_modal.is_none());
+	}
+
+	#[test]
+	fn slowmode_banner_guards_send_during_cooldown_and_respects_bypass() {
+		use model::permissions as p;
+		let ctx = egui::Context::default();
+		let mut state = edit_state();
+		let guild = Id(50);
+		let channel = Id(10);
+		state.guilds.push(model::Guild {
+			id: guild,
+			name: "Guild".into(),
+			icon: None,
+			emojis: None,
+			stickers: None,
+			default_message_notifications: None,
+		});
+		let ch = state.channels.iter_mut().find(|c| c.id == channel).unwrap();
+		ch.guild = Some(guild);
+		ch.rate_limit_per_user = 15;
+		let set_perms = |state: &mut State, bits: u128| {
+			state
+				.permissions
+				.replace(p::Snapshot {
+					guilds: vec![p::Guild {
+						id: guild,
+						owner: Some(Id(999)),
+						roles: Some(vec![p::Role {
+							icon: None,
+							unicode_emoji: None,
+							id: guild,
+							name: String::new(),
+							color: 0,
+							secondary_color: None,
+							tertiary_color: None,
+							position: 0,
+							hoist: false,
+							bits,
+						}]),
+						member: Some(p::Member {
+							roles: vec![],
+							timeout_until: None,
+						}),
+					}],
+					channels: vec![p::Channel {
+						id: channel,
+						guild,
+						overwrites: Some(vec![]),
+					}],
+				})
+				.unwrap();
+		};
+		set_perms(
+			&mut state,
+			p::VIEW_CHANNEL | p::READ_MESSAGE_HISTORY | p::SEND_MESSAGES,
+		);
+		state.drafts.insert(channel, "Slowmode message".into());
+		let mut view = MessagingUi::default();
+		let run_composer = |view: &mut MessagingUi, state: &mut State, events: Vec<egui::Event>| {
+			let mut commands = Vec::new();
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(800.0, 400.0),
+					)),
+					events,
+					..Default::default()
+				},
+				|ui| {
+					view.composer(ui, state, channel, &ctx, &mut commands);
+				},
+			);
+			let mut texts = Vec::new();
+			for shape in &output.shapes {
+				crate::test_ui::visual_text(&shape.shape, &mut texts);
+			}
+			output.drop_without_applying_deltas();
+			(commands, texts)
+		};
+
+		// Before cooldown: shows slowmode enabled banner (not bypassed).
+		let (_, texts) = run_composer(&mut view, &mut state, vec![]);
+		assert!(
+			texts
+				.iter()
+				.any(|(t, _)| t.contains("Slowmode is enabled") && !t.contains("bypassed")),
+			"expected non-bypassed slowmode banner: {texts:?}"
+		);
+
+		// Start cooldown: shows countdown and blocks sending.
+		state.record_slowmode_send_at(channel, std::time::Instant::now());
+		let (_, texts) = run_composer(&mut view, &mut state, vec![]);
+		assert!(
+			texts.iter().any(|(t, _)| t.contains("Slowmode active")),
+			"expected slowmode cooldown countdown banner: {texts:?}"
+		);
+		let composer_id = ctx
+			.memory(|m| m.focused())
+			.unwrap_or_else(|| egui::Id::unique("message-input"));
+		ctx.memory_mut(|m| m.request_focus(composer_id));
+		let (commands, _) = run_composer(&mut view, &mut state, vec![edit_key(egui::Key::Enter)]);
+		assert!(
+			!commands.iter().any(|c| matches!(c, Command::Send { .. })),
+			"slowmode cooldown must guard against sending"
+		);
+
+		// Granting BYPASS_SLOWMODE immediately lifts the cooldown banner.
+		set_perms(
+			&mut state,
+			p::VIEW_CHANNEL | p::READ_MESSAGE_HISTORY | p::SEND_MESSAGES | p::BYPASS_SLOWMODE,
+		);
+		let (_, texts) = run_composer(&mut view, &mut state, vec![]);
+		assert!(
+			texts.iter().any(|(t, _)| t.contains("bypassed")),
+			"expected bypassed slowmode banner with BYPASS_SLOWMODE: {texts:?}"
+		);
+	}
+
+	#[test]
+	fn attachment_edit_dialog_updates_filename_alt_text_and_spoiler() {
+		let ctx = egui::Context::default();
+		let mut state = edit_state();
+		let channel = Id(10);
+		let mut view = MessagingUi::default();
+		view.preview_attachment("photo.png", 1024, None);
+		let render = |view: &mut MessagingUi, state: &mut State, events: Vec<egui::Event>| {
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(900.0, 700.0),
+					)),
+					events,
+					..Default::default()
+				},
+				|ui| {
+					let mut commands = Vec::new();
+					view.composer(ui, state, channel, &ctx, &mut commands);
+					view.show_attachment_edit_dialog(&ctx, state);
+				},
+			);
+			let mut labels = Vec::new();
+			for shape in &output.shapes {
+				crate::test_ui::visual_text(&shape.shape, &mut labels);
+			}
+			output.drop_without_applying_deltas();
+			labels
+		};
+		for _ in 0..2 {
+			render(&mut view, &mut state, vec![]);
+		}
+		// Open edit modal programmatically as PendingAction::Edit does, then click Save.
+		view.editing_attachment = Some(composer::AttachmentEditDraft {
+			generation: state.generation,
+			channel,
+			key: view.attachment_spoilers[0].0,
+			filename: "renamed.png".into(),
+			description: "Sunset over harbor".into(),
+			spoiler: true,
+			error: None,
+		});
+		let labels = render(&mut view, &mut state, vec![]);
+		assert!(
+			labels.iter().any(|(t, _)| t == "Modify attachment"),
+			"expected attachment edit modal: {labels:?}"
+		);
+		assert!(
+			labels.iter().any(|(t, _)| t == "Cancel"),
+			"expected localized Cancel button: {labels:?}"
+		);
+		let save_pos = labels
+			.iter()
+			.find(|(t, _)| t == "Save")
+			.expect("Save button in attachment edit modal")
+			.1
+			.center();
+		for pressed in [true, false] {
+			render(
+				&mut view,
+				&mut state,
+				vec![
+					egui::Event::PointerMoved(save_pos),
+					egui::Event::PointerButton {
+						pos: save_pos,
+						button: egui::PointerButton::Primary,
+						pressed,
+						modifiers: egui::Modifiers::NONE,
+					},
+				],
+			);
+		}
+		assert_eq!(view.attachment_files[0].0, "renamed.png");
+		assert_eq!(
+			view.attachment_descriptions[0].as_deref(),
+			Some("Sunset over harbor")
+		);
+		assert!(view.attachment_spoilers[0].1);
+		assert_eq!(
+			view.attachment_edit_request,
+			Some((
+				state.generation,
+				channel,
+				0,
+				"renamed.png".into(),
+				Some("Sunset over harbor".into()),
+				true
+			))
+		);
 	}
 }
 
@@ -6629,6 +7378,7 @@ pub fn debug_member_voice_status_check(mut state: State, mut private: State) {
 			nick: None,
 			status: Some("online".into()),
 			custom_status: Some("Synthetic status".into()),
+			custom_status_emoji: None,
 			activities: vec![],
 			clients: Default::default(),
 		}))],
@@ -6657,6 +7407,7 @@ pub fn debug_member_voice_status_check(mut state: State, mut private: State) {
 		user: user.id,
 		status: Some("online".into()),
 		custom_status: Some("Synthetic status".into()),
+		custom_status_emoji: None,
 		activities: vec![],
 		clients: Default::default(),
 	});
@@ -6764,6 +7515,7 @@ pub fn debug_member_voice_status_check(mut state: State, mut private: State) {
 	private.apply_voice(client_core::voice::Event::Call {
 		channel,
 		ringing: Some(vec![]),
+		region: None,
 		unavailable: false,
 		participants: Some(vec![client_core::voice::Participant {
 			user: user.id,
@@ -6794,6 +7546,7 @@ pub fn debug_member_voice_status_check(mut state: State, mut private: State) {
 		channel,
 		ringing: None,
 		participants: Some(vec![]),
+		region: None,
 		unavailable: false,
 	});
 	private.demo = true;

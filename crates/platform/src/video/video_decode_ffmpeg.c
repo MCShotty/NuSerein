@@ -156,10 +156,13 @@ static int bounded_buffer(AVCodecContext *codec, AVFrame *frame, int flags)
     if (decoder && decoder->surface_width &&
         (frame->width > decoder->surface_width || frame->height > decoder->surface_height))
         return AVERROR(ENOSYS);
+    const int high_chroma = description->nb_components == 3 &&
+        (description->log2_chroma_w == 0 || description->log2_chroma_h == 0);
     if (!(description->flags & AV_PIX_FMT_FLAG_HWACCEL) &&
         (description->comp[0].depth > 10 || (description->flags & AV_PIX_FMT_FLAG_RGB) ||
+         (high_chroma && description->comp[0].depth > 8) ||
          (description->nb_components != 1 &&
-          (description->nb_components != 3 || description->log2_chroma_w != 1 || description->log2_chroma_h != 1))))
+          (description->nb_components != 3 || description->log2_chroma_w > 1 || description->log2_chroma_h > 1))))
         return AVERROR(ENOSYS);
     return avcodec_default_get_buffer2(codec, frame, flags);
 }
@@ -403,47 +406,63 @@ static void write_p010(uint8_t *at, unsigned sample)
     at[1] = (uint8_t)(value >> 8);
 }
 
+static void decoder_clear_pending(SereinDecoder *decoder)
+{
+    decoder->pending = 0;
+    av_frame_unref(decoder->frame);
+    av_frame_unref(decoder->downloaded);
+}
+
 int serein_decode_receive(void *pointer, SereinPicture *picture, uint8_t *output, size_t capacity)
 {
     SereinDecoder *decoder = pointer;
     if (!decoder || !picture)
         return -1;
     memset(picture, 0, sizeof(*picture));
+    int status = -1;
     if (!decoder->pending) {
-        av_frame_unref(decoder->frame);
-        av_frame_unref(decoder->downloaded);
+        decoder_clear_pending(decoder);
         const int result = avcodec_receive_frame(decoder->codec, decoder->frame);
         if (result == AVERROR(EAGAIN) || result == AVERROR_EOF)
             return 0;
         if (result < 0)
             return result == AVERROR(ENOSYS) ? -2 : result == AVERROR(ENOMEM) ? -3 : -1;
-        decoder->pending = 1;
     }
     const AVFrame *frame = decoder->frame;
     const AVPixFmtDescriptor *description = av_pix_fmt_desc_get((enum AVPixelFormat)frame->format);
-    if (!description || !valid_geometry(frame->width, frame->height, 0))
-        return -3;
+    if (!description || !valid_geometry(frame->width, frame->height, 0)) {
+        status = -3;
+        goto failed;
+    }
     if (description->flags & AV_PIX_FMT_FLAG_HWACCEL) {
         if (!decoder->downloaded->data[0]) {
             if (av_hwframe_transfer_data(decoder->downloaded, frame, 0) < 0 ||
-                av_frame_copy_props(decoder->downloaded, frame) < 0)
-                return -2;
+                av_frame_copy_props(decoder->downloaded, frame) < 0) {
+                status = -2;
+                goto failed;
+            }
         }
         frame = decoder->downloaded;
         description = av_pix_fmt_desc_get((enum AVPixelFormat)frame->format);
     }
-    if (!description || description->comp[0].depth > 10)
-        return -2;
+    if (!description || description->comp[0].depth > 10) {
+        status = -2;
+        goto failed;
+    }
     const int hdr = frame->color_trc == AVCOL_TRC_SMPTE2084 || frame->color_trc == AVCOL_TRC_ARIB_STD_B67;
     if (hdr && ((description->flags & (AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_BITSTREAM)) ||
         description->comp[0].depth < 8 ||
         (description->nb_components != 1 &&
-         (description->nb_components != 3 || description->log2_chroma_w != 1 || description->log2_chroma_h != 1))))
-        return -2;
+         (description->nb_components != 3 || description->log2_chroma_w != 1 || description->log2_chroma_h != 1)))) {
+        status = -2;
+        goto failed;
+    }
     const enum AVPixelFormat format = hdr ? AV_PIX_FMT_P010LE : AV_PIX_FMT_RGBA;
     const int bytes = av_image_get_buffer_size(format, frame->width, frame->height, 1);
-    if (bytes <= 0 || (size_t)bytes > SEREIN_MAX_PICTURE)
-        return -3;
+    if (bytes <= 0 || (size_t)bytes > SEREIN_MAX_PICTURE) {
+        status = -3;
+        goto failed;
+    }
     picture->width = (uint32_t)frame->width;
     picture->height = (uint32_t)frame->height;
     picture->format = (uint32_t)hdr;
@@ -456,14 +475,24 @@ int serein_decode_receive(void *pointer, SereinPicture *picture, uint8_t *output
     picture->peak_nits = peak_nits(frame);
     picture->pts = frame->best_effort_timestamp;
     picture->bytes = (size_t)bytes;
-    if (!output)
-        return capacity == 0 ? 1 : -1;
-    if (capacity != picture->bytes)
-        return -3;
+    if (!output) {
+        if (capacity == 0) {
+            decoder->pending = 1;
+            return 1;
+        }
+        status = -1;
+        goto failed;
+    }
+    if (capacity != picture->bytes) {
+        status = -3;
+        goto failed;
+    }
     uint8_t *planes[4] = {NULL};
     int strides[4] = {0};
-    if (av_image_fill_arrays(planes, strides, output, format, frame->width, frame->height, 1) != bytes)
-        return -1;
+    if (av_image_fill_arrays(planes, strides, output, format, frame->width, frame->height, 1) != bytes) {
+        status = -1;
+        goto failed;
+    }
     if (hdr) {
         /* Preserve code values and metadata. swscale's P010 packer leaves the
          * last chroma pair unwritten for odd visible crops; explicit ceil-sized
@@ -478,22 +507,29 @@ int serein_decode_receive(void *pointer, SereinPicture *picture, uint8_t *output
                 write_p010(at, description->nb_components == 1 ? 512 : hdr_component(frame, description, 1, x, y));
                 write_p010(at + 2, description->nb_components == 1 ? 512 : hdr_component(frame, description, 2, x, y));
             }
-        decoder->pending = 0;
+        decoder_clear_pending(decoder);
         return 1;
     }
     decoder->scale = sws_getCachedContext(decoder->scale, frame->width, frame->height,
         (enum AVPixelFormat)frame->format, frame->width, frame->height, format,
         SWS_BILINEAR | SWS_ACCURATE_RND, NULL, NULL, NULL);
-    if (!decoder->scale)
-        return -3;
+    if (!decoder->scale) {
+        status = -3;
+        goto failed;
+    }
     const int *coefficients = sws_getCoefficients(matrix_coefficients((enum AVColorSpace)picture->matrix));
     if (sws_setColorspaceDetails(decoder->scale, coefficients, picture->full_range,
         coefficients, hdr ? picture->full_range : 1, 0, 1 << 16, 1 << 16) < 0 ||
         sws_scale(decoder->scale, (const uint8_t *const *)frame->data, frame->linesize,
-                  0, frame->height, planes, strides) != frame->height)
-        return -1;
-    decoder->pending = 0;
+                  0, frame->height, planes, strides) != frame->height) {
+        status = -1;
+        goto failed;
+    }
+    decoder_clear_pending(decoder);
     return 1;
+failed:
+    decoder_clear_pending(decoder);
+    return status;
 }
 
 /* Demux may encounter a run of one track while the presentation clock needs the
@@ -518,7 +554,7 @@ typedef struct SereinMedia {
     int resample_rate;
     int video_stream, audio_stream, eof, video_drained, audio_drained, audio_pending;
     uint32_t rotation;
-    double duration, audio_next_pts;
+    double duration, audio_next_pts, video_next_pts;
     int video_started, resample_drained;
     SereinPackets queues[2];
     size_t queued_bytes;
@@ -582,6 +618,7 @@ static void media_reset_resampler(SereinMedia *media)
     av_channel_layout_uninit(&media->resample_layout);
     media->resample_format = AV_SAMPLE_FMT_NONE;
     media->resample_rate = 0;
+    media->resample_drained = 0;
 }
 
 void serein_media_close(void *pointer)
@@ -646,13 +683,16 @@ void *serein_media_open(void *reader, SereinMediaRead read, SereinMediaSeek seek
     if (codec < 0 || !valid_geometry(parameters->width, parameters->height, 0) ||
         parameters->extradata_size < 0 || parameters->extradata_size > 65536) goto failed;
     const AVPixFmtDescriptor *pixel = av_pix_fmt_desc_get(parameters->format);
+    const int high_chroma = pixel && pixel->nb_components == 3 &&
+        (pixel->log2_chroma_w == 0 || pixel->log2_chroma_h == 0);
     if (parameters->bits_per_raw_sample > 10 ||
         (pixel && (pixel->comp[0].depth > 10 || (pixel->flags & AV_PIX_FMT_FLAG_RGB) ||
+         (high_chroma && (parameters->bits_per_raw_sample > 8 || pixel->comp[0].depth > 8)) ||
          (pixel->nb_components != 1 && (pixel->nb_components != 3 ||
-          pixel->log2_chroma_w != 1 || pixel->log2_chroma_h != 1))))) goto failed;
+          pixel->log2_chroma_w > 1 || pixel->log2_chroma_h > 1))))) goto failed;
     media->duration = media->format->duration > 0 ? media->format->duration / (double)AV_TIME_BASE :
         video->duration > 0 ? video->duration * av_q2d(video->time_base) : 0;
-    if (!isfinite(media->duration) || media->duration <= 0 || media->duration > 7200) goto failed;
+    if (!isfinite(media->duration) || media->duration < 0 || media->duration > 7200) goto failed;
     size_t matrix_bytes = 0;
     const uint8_t *matrix = av_packet_side_data_get(parameters->coded_side_data,
         parameters->nb_coded_side_data, AV_PKT_DATA_DISPLAYMATRIX) ?
@@ -668,7 +708,7 @@ void *serein_media_open(void *reader, SereinMediaRead read, SereinMediaSeek seek
         if (fabs(degrees - quarter * 90.0) > 1.0) goto failed;
         media->rotation = (uint32_t)((quarter % 4 + 4) % 4) * 90;
     }
-    media->video = adapter ? decoder_open(codec, adapter, 1, parameters, video->time_base) : NULL;
+    media->video = (adapter && !high_chroma) ? decoder_open(codec, adapter, 1, parameters, video->time_base) : NULL;
     if (!media->video) media->video = decoder_open(codec, NULL, 0, parameters, video->time_base);
     if (!media->video) goto failed;
     /* Containers cannot silently replace a reserved surface with a larger one. */
@@ -676,25 +716,36 @@ void *serein_media_open(void *reader, SereinMediaRead read, SereinMediaSeek seek
                                                ((parameters->height + 127) & ~127);
     info->width = (uint32_t)parameters->width;
     info->height = (uint32_t)parameters->height;
-    info->depth = codec != 0 || parameters->bits_per_raw_sample > 8 || parameters->profile == FF_PROFILE_H264_HIGH_10 ? 10 : 8;
+    info->depth = codec != 0 || high_chroma || parameters->bits_per_raw_sample > 8 || parameters->profile == FF_PROFILE_H264_HIGH_10 ? 10 : 8;
     info->references = codec == 2 ? 8 : 16;
     info->rotation = media->rotation;
     info->duration = media->duration;
     media->audio_stream = av_find_best_stream(media->format, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0);
     if (media->audio_stream >= 0) {
         AVCodecParameters *audio = media->format->streams[media->audio_stream]->codecpar;
-        if (audio->ch_layout.nb_channels < 1 || audio->ch_layout.nb_channels > 8 ||
-            audio->sample_rate < 8000 || audio->sample_rate > 192000 || audio->extradata_size > 65536) goto failed;
-        const AVCodec *implementation = avcodec_find_decoder(audio->codec_id);
-        if (!implementation) goto failed;
-        media->audio = avcodec_alloc_context3(implementation);
-        media->audio_frame = av_frame_alloc();
-        if (!media->audio || !media->audio_frame || avcodec_parameters_to_context(media->audio, audio) < 0) goto failed;
-        media->audio->thread_count = 1;
-        media->audio->max_samples = 65536;
-        media->audio->pkt_timebase = media->format->streams[media->audio_stream]->time_base;
-        if (avcodec_open2(media->audio, implementation, NULL) < 0) goto failed;
-        info->sample_rate = 48000;
+        const AVCodec *implementation =
+            (audio->ch_layout.nb_channels >= 1 && audio->ch_layout.nb_channels <= 8 &&
+             audio->sample_rate >= 8000 && audio->sample_rate <= 192000 &&
+             audio->extradata_size >= 0 && audio->extradata_size <= 65536)
+                ? avcodec_find_decoder(audio->codec_id)
+                : NULL;
+        if (implementation) {
+            media->audio = avcodec_alloc_context3(implementation);
+            media->audio_frame = av_frame_alloc();
+            if (media->audio && media->audio_frame &&
+                avcodec_parameters_to_context(media->audio, audio) >= 0) {
+                media->audio->thread_count = 1;
+                media->audio->max_samples = 65536;
+                media->audio->pkt_timebase = media->format->streams[media->audio_stream]->time_base;
+                if (avcodec_open2(media->audio, implementation, NULL) >= 0)
+                    info->sample_rate = 48000;
+            }
+        }
+        if (info->sample_rate == 0) {
+            avcodec_free_context(&media->audio);
+            av_frame_free(&media->audio_frame);
+            media->audio_stream = -1;
+        }
     }
     media->packet = av_packet_alloc();
     if (!media->packet) goto failed;
@@ -779,6 +830,7 @@ static int media_software_fallback(SereinMedia *media)
     if (media->audio_frame) av_frame_unref(media->audio_frame);
     media->eof = media->video_drained = media->audio_drained = media->audio_pending = 0;
     media->audio_next_pts = 0;
+    media->video_next_pts = 0;
     media->resample_drained = 0;
     return 3;
 }
@@ -852,11 +904,20 @@ int serein_media_video(void *pointer, SereinPicture *picture, uint8_t *output, s
     if (!media || !media->video || !pts) return -1;
     const int result = serein_decode_receive(media->video, picture, output, capacity);
     if (result == 1) {
-        if (picture->pts == AV_NOPTS_VALUE) return -1;
-        *pts = picture->pts * av_q2d(media->format->streams[media->video_stream]->time_base);
+        if (picture->pts != AV_NOPTS_VALUE) {
+            *pts = picture->pts * av_q2d(media->format->streams[media->video_stream]->time_base);
+        } else {
+            *pts = media->video_next_pts;
+        }
         picture->rotation = media->rotation;
-        if (output) media->video_started = 1;
-        if (!isfinite(*pts) || *pts < -1 || *pts > 7201) return -1;
+        if (!isfinite(*pts) || *pts < -1 || *pts > 7201) {
+            decoder_clear_pending(media->video);
+            return -1;
+        }
+        if (output) {
+            if (picture->pts != AV_NOPTS_VALUE) media->video_next_pts = *pts;
+            media->video_started = 1;
+        }
     }
     return result;
 }
@@ -867,20 +928,72 @@ int serein_media_audio(void *pointer, float *output, size_t capacity, size_t *wr
     if (!media || !output || capacity < 65536 || !written || !pts || !media->audio_pending) return -1;
     uint8_t *planes[] = {(uint8_t *)output};
     if (media->audio_pending == 2) {
+        if (!media->resample) {
+            media->resample_drained = 1;
+            media->audio_pending = 0;
+            return -1;
+        }
         int samples = swr_convert(media->resample, planes, 65536, NULL, 0);
-        if (samples < 0) return -1;
-        *pts = media->audio_next_pts; *written = (size_t)samples;
-        media->audio_next_pts += samples/48000.0;
-        media->resample_drained = 1;
-        media->audio_pending = 0;
+        if (samples < 0) {
+            media->audio_pending = 0;
+            return -1;
+        }
+        *pts = media->audio_next_pts;
+        *written = (size_t)samples;
+        media->audio_next_pts += samples / 48000.0;
+        if (!isfinite(*pts) || *pts < -1 || *pts > 7201) {
+            media->resample_drained = 1;
+            media->audio_pending = 0;
+            return -1;
+        }
+        if (samples < 65536 || swr_get_delay(media->resample, 48000) <= 0) {
+            media->resample_drained = 1;
+            media->audio_pending = 0;
+        }
+        return 1;
+    }
+    if (media->audio_pending == 3) {
+        if (!media->resample) {
+            media->audio_pending = 0;
+            return -1;
+        }
+        /* Non-NULL empty input drains buffered resampler output without triggering EOF flush. */
+        static const uint8_t silence[64] = {0};
+        const uint8_t *const empty[8] = {
+            silence, silence, silence, silence,
+            silence, silence, silence, silence,
+        };
+        int samples = swr_convert(media->resample, planes, 65536, empty, 0);
+        if (samples < 0) {
+            media->audio_pending = 0;
+            return -1;
+        }
+        *pts = media->audio_next_pts;
+        *written = (size_t)samples;
+        media->audio_next_pts += samples / 48000.0;
+        if (!isfinite(*pts) || *pts < -1 || *pts > 7201) {
+            media->audio_pending = 0;
+            return -1;
+        }
+        if (samples < 65536 || swr_get_delay(media->resample, 48000) <= 0)
+            media->audio_pending = 0;
         return 1;
     }
     AVFrame *frame = media->audio_frame;
+    /* HE-AAC/SBR may double sample_rate relative to the container header; keep
+     * strict sample-rate bounds and reinitialize SwrContext below on change. */
     if (frame->nb_samples < 0 || frame->nb_samples > 65536 || frame->ch_layout.nb_channels < 1 ||
-        frame->ch_layout.nb_channels > 8 || frame->sample_rate < 8000 || frame->sample_rate > 192000 ||
-        frame->sample_rate != media->audio->sample_rate) return -3;
+        frame->ch_layout.nb_channels > 8 || frame->sample_rate < 8000 || frame->sample_rate > 192000) {
+        av_frame_unref(frame);
+        media->audio_pending = 0;
+        return -3;
+    }
     if (!av_channel_layout_check(&frame->ch_layout) ||
-        av_get_bytes_per_sample((enum AVSampleFormat)frame->format) <= 0) return -2;
+        av_get_bytes_per_sample((enum AVSampleFormat)frame->format) <= 0) {
+        av_frame_unref(frame);
+        media->audio_pending = 0;
+        return -2;
+    }
     /* A decoder may change channel layout or sample representation mid-stream.
      * Never pass its new plane array to a resampler configured for older input. */
     if (media->resample &&
@@ -891,6 +1004,8 @@ int serein_media_audio(void *pointer, float *output, size_t capacity, size_t *wr
         AVChannelLayout stereo = AV_CHANNEL_LAYOUT_STEREO;
         if (av_channel_layout_copy(&media->resample_layout, &frame->ch_layout) < 0) {
             media_reset_resampler(media);
+            av_frame_unref(frame);
+            media->audio_pending = 0;
             return -1;
         }
         media->resample_format = (enum AVSampleFormat)frame->format;
@@ -899,19 +1014,32 @@ int serein_media_audio(void *pointer, float *output, size_t capacity, size_t *wr
                                &frame->ch_layout, frame->format, frame->sample_rate, 0, NULL) < 0 ||
             swr_init(media->resample) < 0) {
             media_reset_resampler(media);
+            av_frame_unref(frame);
+            media->audio_pending = 0;
             return -1;
         }
     }
     int64_t delay = swr_get_delay(media->resample, 48000);
+    double start_pts = frame->best_effort_timestamp != AV_NOPTS_VALUE
+        ? frame->best_effort_timestamp * av_q2d(media->format->streams[media->audio_stream]->time_base) - delay / 48000.0
+        : media->audio_next_pts;
+    if (!isfinite(start_pts) || start_pts < -1 || start_pts > 7201) {
+        av_frame_unref(frame);
+        media->audio_pending = 0;
+        return -1;
+    }
     int samples = swr_convert(media->resample, planes, 65536, (const uint8_t **)frame->extended_data, frame->nb_samples);
-    if (samples < 0) return -1;
-    if (frame->best_effort_timestamp == AV_NOPTS_VALUE) return -1;
-    *pts = frame->best_effort_timestamp * av_q2d(media->format->streams[media->audio_stream]->time_base) - delay / 48000.0;
-    media->audio_next_pts = *pts + samples / 48000.0;
+    if (samples < 0) {
+        av_frame_unref(frame);
+        media->audio_pending = 0;
+        return -1;
+    }
+    *pts = start_pts;
+    media->audio_next_pts = start_pts + samples / 48000.0;
     *written = (size_t)samples;
-    media->audio_pending = 0;
+    media->audio_pending = (samples == 65536 && swr_get_delay(media->resample, 48000) > 0) ? 3 : 0;
     av_frame_unref(frame);
-    return isfinite(*pts) && *pts >= -1 && *pts <= 7201 ? 1 : -1;
+    return 1;
 }
 
 int serein_media_seek(void *pointer, double seconds)
@@ -923,15 +1051,14 @@ int serein_media_seek(void *pointer, double seconds)
     media_clear_packets(media);
     if (media->video) {
         avcodec_flush_buffers(media->video->codec);
-        media->video->pending = 0;
-        av_frame_unref(media->video->frame);
-        av_frame_unref(media->video->downloaded);
+        decoder_clear_pending(media->video);
     }
     if (media->audio) avcodec_flush_buffers(media->audio);
     media_reset_resampler(media);
     if (media->audio_frame) av_frame_unref(media->audio_frame);
     media->eof = media->video_drained = media->audio_drained = media->audio_pending = 0;
     media->audio_next_pts = seconds;
+    media->video_next_pts = seconds;
     media->resample_drained = 0;
     return 1;
 }

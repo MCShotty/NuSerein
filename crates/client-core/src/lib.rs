@@ -118,6 +118,8 @@ pub struct Pending {
 	pub confirmed: Option<Id>,
 	/// The reply this send carried, so a failed row can restore it with the caption.
 	pub reply: Option<Reply>,
+	/// Documented text-to-speech flag (`/tts`).
+	pub tts: bool,
 }
 impl Pending {
 	/// Restoring this row would drop its reply target in favour of a different active one.
@@ -176,6 +178,8 @@ pub struct State {
 	pub server_incidents: BTreeMap<Id, model::server_access::Incident>,
 	pub group_actions: group_actions::Actions,
 	pub typing: typing::Typing,
+	/// Per-channel local slowmode expiry timestamps (strictly capped to 64 channels).
+	pub slowmode: BTreeMap<Id, std::time::Instant>,
 	pub permissions: permissions::Permissions,
 	pub archives: Option<archives::View>,
 	pub posting: forum::Posting,
@@ -238,6 +242,11 @@ pub struct State {
 	pub member_search_nonce: u64,
 	pub direct_presences: Vec<MemberPresence>,
 	pub local_game_activity: Option<model::RichActivity>,
+	/// Bounded queue of live friend offline->online transitions (max 16 entries).
+	#[doc(hidden)]
+	pub friend_online_alerts: std::collections::VecDeque<presence::FriendOnlineAlert>,
+	/// Bounded map of observed server tag badges for joined guilds (max 256 entries).
+	pub guild_clans: BTreeMap<Id, model::ClanTag>,
 	#[doc(hidden)]
 	pub direct_presence_bytes: Option<(usize, usize)>,
 	#[doc(hidden)]
@@ -280,8 +289,9 @@ pub struct State {
 	/// The notice was dismissed for this burst; it returns only after the queue drains.
 	#[doc(hidden)]
 	pub send_throttle_seen: bool,
-	/// Search results run oldest first, sorted by Discord rather than per page.
-	pub search_oldest: bool,
+	/// Search sort mode (newest, oldest, or unofficial relevance) and NSFW inclusion flag.
+	pub search_sort: model::SearchSort,
+	pub search_include_nsfw: bool,
 	pub send_verification: verification::SendVerification,
 	pub mfa: mfa::View,
 	pub reply: Option<Reply>,
@@ -346,6 +356,30 @@ impl MemberChunks {
 		self.bytes
 	}
 
+	pub(crate) fn remove_chunk(&mut self, start: usize) -> bool {
+		if let Some(removed) = self.chunks.remove(&start) {
+			let removed_bytes: usize = removed.iter().flatten().map(MemberSlot::bytes).sum();
+			self.bytes = self.bytes.saturating_sub(removed_bytes);
+			true
+		} else {
+			false
+		}
+	}
+
+	pub(crate) fn patch_slots(&mut self, mut f: impl FnMut(&mut Option<MemberSlot>)) {
+		for slots in self.chunks.values_mut() {
+			for slot in slots {
+				let old_bytes = slot.as_ref().map_or(0, MemberSlot::bytes);
+				f(slot);
+				let new_bytes = slot.as_ref().map_or(0, MemberSlot::bytes);
+				self.bytes = self
+					.bytes
+					.saturating_sub(old_bytes)
+					.saturating_add(new_bytes);
+			}
+		}
+	}
+
 	fn merge(&mut self, list: &MemberList) {
 		if !list.lazy {
 			return;
@@ -371,13 +405,14 @@ impl MemberChunks {
 					.or_insert_with(|| vec![None; MEMBER_CHUNK]);
 				let relative = absolute - start;
 				if relative < chunk.len() {
+					let cloned = slot.clone();
 					let old_bytes = chunk[relative].as_ref().map_or(0, MemberSlot::bytes);
-					let new_bytes = slot.as_ref().map_or(0, MemberSlot::bytes);
+					let new_bytes = cloned.as_ref().map_or(0, MemberSlot::bytes);
 					self.bytes = self
 						.bytes
 						.saturating_sub(old_bytes)
 						.saturating_add(new_bytes);
-					chunk[relative] = slot.clone();
+					chunk[relative] = cloned;
 				}
 			}
 		}
@@ -407,10 +442,7 @@ impl MemberChunks {
 			else {
 				break;
 			};
-			if let Some(removed) = self.chunks.remove(&victim) {
-				let removed_bytes: usize = removed.iter().flatten().map(MemberSlot::bytes).sum();
-				self.bytes = self.bytes.saturating_sub(removed_bytes);
-			}
+			self.remove_chunk(victim);
 		}
 	}
 }
@@ -463,6 +495,7 @@ impl Default for State {
 			server_incidents: BTreeMap::new(),
 			group_actions: group_actions::Actions::default(),
 			typing: typing::Typing::default(),
+			slowmode: BTreeMap::new(),
 			permissions: permissions::Permissions::default(),
 			archives: None,
 			posting: forum::Posting::default(),
@@ -517,6 +550,8 @@ impl Default for State {
 			game_mentions: Default::default(),
 			direct_presences: vec![],
 			local_game_activity: Default::default(),
+			friend_online_alerts: Default::default(),
+			guild_clans: BTreeMap::new(),
 			direct_presence_bytes: None,
 			direct_presence_epoch: 0,
 			direct_presence_lossy: false,
@@ -541,7 +576,8 @@ impl Default for State {
 			pending: vec![],
 			send_throttled: false,
 			send_throttle_seen: false,
-			search_oldest: false,
+			search_sort: model::SearchSort::Newest,
+			search_include_nsfw: false,
 			send_verification: Default::default(),
 			mfa: Default::default(),
 			reply: None,
@@ -725,6 +761,11 @@ mod tests {
 	fn rate_limited_sends_stay_pending_and_raise_the_slow_down_notice() {
 		let mut state = State {
 			channels: vec![Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
+				topic: None,
+				rate_limit_per_user: 0,
+				user_limit: 0,
 				id: Id(1),
 				guild: None,
 				parent_id: None,
@@ -808,6 +849,11 @@ mod tests {
 	fn rejected_sends_do_not_invalidate_a_healthy_conversation() {
 		let mut state = State {
 			channels: vec![Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
+				topic: None,
+				rate_limit_per_user: 0,
+				user_limit: 0,
 				id: Id(1),
 				guild: None,
 				parent_id: None,
@@ -862,6 +908,11 @@ mod tests {
 	fn attachment_sends_from_an_older_window_keep_caption_and_reply() {
 		let mut state = State {
 			channels: vec![Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
+				topic: None,
+				rate_limit_per_user: 0,
+				user_limit: 0,
 				id: Id(1),
 				guild: None,
 				parent_id: None,
@@ -990,6 +1041,11 @@ mod tests {
 	fn voice_message_send_preserves_draft_and_requires_fresh_attachment_admission() {
 		let mut state = State {
 			channels: vec![Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
+				topic: None,
+				rate_limit_per_user: 0,
+				user_limit: 0,
 				id: Id(1),
 				guild: None,
 				parent_id: None,
@@ -1035,6 +1091,11 @@ mod tests {
 	fn attachment_only_sends_are_bounded_and_keep_existing_confirmation() {
 		let mut state = State {
 			channels: vec![Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
+				topic: None,
+				rate_limit_per_user: 0,
+				user_limit: 0,
 				id: Id(1),
 				guild: None,
 				parent_id: None,
@@ -1170,6 +1231,11 @@ mod tests {
 				channels: [(10, 1, 0), (11, 1, 0), (12, 1, 2), (20, 2, 0), (30, 0, 1)]
 					.into_iter()
 					.map(|(id, guild, kind)| Channel {
+						nsfw: false,
+						last_pin_timestamp: None,
+						topic: None,
+						rate_limit_per_user: 0,
+						user_limit: 0,
 						id: Id(id),
 						guild: (guild != 0).then_some(Id(guild)),
 						kind,
@@ -1383,6 +1449,11 @@ mod tests {
 		}
 		{
 			let channel = Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
+				topic: None,
+				rate_limit_per_user: 0,
+				user_limit: 0,
 				id: Id(1),
 				guild: Some(Id(10)),
 				parent_id: None,
@@ -1432,6 +1503,11 @@ mod tests {
 			apply(
 				&mut state,
 				Event::ChannelChanged(ChannelPatch {
+					nsfw: model::Patch::Absent,
+					last_pin_timestamp: model::Patch::Absent,
+					topic: model::Patch::Absent,
+					rate_limit_per_user: model::Patch::Absent,
+					user_limit: model::Patch::Absent,
 					icon: model::Patch::Absent,
 					id: Id(1),
 					name: Patch::Value("Renamed".into()),
@@ -1535,6 +1611,8 @@ mod tests {
 			name: Some("👍".into()),
 		};
 		let values = vec![Reaction {
+			count_details: Default::default(),
+			burst_colors: Vec::new(),
 			emoji: emoji.clone(),
 			count: 3,
 			me: true,
@@ -1543,6 +1621,11 @@ mod tests {
 		let mut state = State {
 			selected: Some(channel),
 			channels: vec![Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
+				topic: None,
+				rate_limit_per_user: 0,
+				user_limit: 0,
 				id: channel,
 				guild: None,
 				parent_id: None,
@@ -1910,6 +1993,7 @@ mod tests {
 				boost_progress_visible: model::Patch::Absent,
 				boost_tier_override: model::Patch::Absent,
 				boost_game_servers: model::Patch::Absent,
+				features_mask: model::Patch::Absent,
 				default_message_notifications: model::Patch::Absent,
 				id: Id(2),
 				name: Patch::Value("Renamed".into()),
@@ -1927,6 +2011,7 @@ mod tests {
 				boost_progress_visible: model::Patch::Absent,
 				boost_tier_override: model::Patch::Absent,
 				boost_game_servers: model::Patch::Absent,
+				features_mask: model::Patch::Absent,
 				default_message_notifications: model::Patch::Absent,
 				id: Id(2),
 				name: Patch::Absent,
@@ -1944,6 +2029,7 @@ mod tests {
 				boost_progress_visible: model::Patch::Absent,
 				boost_tier_override: model::Patch::Absent,
 				boost_game_servers: model::Patch::Absent,
+				features_mask: model::Patch::Absent,
 				default_message_notifications: model::Patch::Absent,
 				id: Id(2),
 				name: Patch::Absent,
@@ -1960,6 +2046,7 @@ mod tests {
 				boost_progress_visible: model::Patch::Absent,
 				boost_tier_override: model::Patch::Absent,
 				boost_game_servers: model::Patch::Absent,
+				features_mask: model::Patch::Absent,
 				default_message_notifications: model::Patch::Absent,
 				id: Id(2),
 				name: Patch::Value("x".repeat(1024)),
@@ -1977,6 +2064,7 @@ mod tests {
 				boost_progress_visible: model::Patch::Absent,
 				boost_tier_override: model::Patch::Absent,
 				boost_game_servers: model::Patch::Absent,
+				features_mask: model::Patch::Absent,
 				default_message_notifications: model::Patch::Absent,
 				id: Id(3),
 				name: Patch::Value("Unknown".into()),
@@ -1993,6 +2081,7 @@ mod tests {
 				boost_progress_visible: model::Patch::Absent,
 				boost_tier_override: model::Patch::Absent,
 				boost_game_servers: model::Patch::Absent,
+				features_mask: model::Patch::Absent,
 				default_message_notifications: model::Patch::Absent,
 				id: Id(2),
 				name: Patch::Value("Late event".into()),
@@ -2018,6 +2107,11 @@ mod tests {
 				..State::default()
 			};
 			let channel = Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
+				topic: None,
+				rate_limit_per_user: 0,
+				user_limit: 0,
 				last_message: None,
 				id: Id(2),
 				guild: Some(Id(1)),
@@ -2037,6 +2131,11 @@ mod tests {
 			apply(
 				&mut state,
 				Event::ChannelChanged(ChannelPatch {
+					nsfw: model::Patch::Absent,
+					last_pin_timestamp: model::Patch::Absent,
+					topic: model::Patch::Absent,
+					rate_limit_per_user: model::Patch::Absent,
+					user_limit: model::Patch::Absent,
 					icon: model::Patch::Absent,
 					last_message: model::Patch::Absent,
 					id: Id(2),
@@ -2057,6 +2156,11 @@ mod tests {
 			apply(
 				&mut state,
 				Event::ChannelChanged(ChannelPatch {
+					nsfw: model::Patch::Absent,
+					last_pin_timestamp: model::Patch::Absent,
+					topic: model::Patch::Absent,
+					rate_limit_per_user: model::Patch::Absent,
+					user_limit: model::Patch::Absent,
 					icon: model::Patch::Absent,
 					last_message: model::Patch::Absent,
 					id: Id(2),
@@ -2077,6 +2181,11 @@ mod tests {
 				apply(
 					&mut state,
 					Event::ChannelCreated(Channel {
+						nsfw: false,
+						last_pin_timestamp: None,
+						topic: None,
+						rate_limit_per_user: 0,
+						user_limit: 0,
 						last_message: None,
 						id: Id(id as u64),
 						guild: None,
@@ -2102,6 +2211,11 @@ mod tests {
 				auth: auth::AuthState::Authenticated,
 				selected: Some(Id(1)),
 				channels: vec![Channel {
+					nsfw: false,
+					last_pin_timestamp: None,
+					topic: None,
+					rate_limit_per_user: 0,
+					user_limit: 0,
 					id: Id(1),
 					guild: None,
 					parent_id: None,
@@ -2252,6 +2366,11 @@ mod tests {
 					gateway_connected: true,
 					selected: Some(Id(1)),
 					channels: vec![Channel {
+						nsfw: false,
+						last_pin_timestamp: None,
+						topic: None,
+						rate_limit_per_user: 0,
+						user_limit: 0,
 						id: Id(1),
 						guild: None,
 						parent_id: None,
@@ -2316,6 +2435,8 @@ mod tests {
 	}
 	pub(super) fn message(id: u64) -> Message {
 		Message {
+			forward_origin: None,
+			call: None,
 			reply_preview: None,
 			poll: None,
 			sticker_items: Vec::new(),
@@ -2357,6 +2478,7 @@ mod tests {
 			mention_roles: vec![],
 			mention_everyone: false,
 			suppress_notifications: false,
+			tts: false,
 			mentions: Vec::new(),
 			embeds_suppressed: false,
 		}
@@ -2369,6 +2491,11 @@ mod tests {
 			gateway_connected: true,
 			auth: auth::AuthState::Authenticated,
 			channels: vec![Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
+				topic: None,
+				rate_limit_per_user: 0,
+				user_limit: 0,
 				last_message: None,
 				id: Id(1),
 				guild: None,
@@ -2445,6 +2572,7 @@ mod tests {
 				nick: Some("Kept".into()),
 				status: None,
 				custom_status: None,
+				custom_status_emoji: None,
 				activities: vec![],
 				clients: model::ClientPlatforms::default(),
 			}))],
@@ -2478,6 +2606,7 @@ mod tests {
 			nick: Some("Later".into()),
 			status: None,
 			custom_status: None,
+			custom_status_emoji: None,
 			activities: vec![],
 			clients: model::ClientPlatforms::default(),
 		}));
@@ -2519,6 +2648,11 @@ mod tests {
 	#[test]
 	fn voice_navigation_survives_ready_but_revocation_ends_the_call_before_restoration() {
 		let channel = Channel {
+			nsfw: false,
+			last_pin_timestamp: None,
+			topic: None,
+			rate_limit_per_user: 0,
+			user_limit: 0,
 			id: Id(1),
 			guild: Some(Id(10)),
 			parent_id: None,
@@ -2613,6 +2747,11 @@ mod tests {
 	fn ready_replacement_and_removed_reload_cannot_restore_unavailable_history() {
 		{
 			let channel = |kind| Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
+				topic: None,
+				rate_limit_per_user: 0,
+				user_limit: 0,
 				id: Id(1),
 				guild: None,
 				parent_id: None,
@@ -2773,6 +2912,11 @@ mod tests {
 					},
 					guilds: vec![],
 					channels: vec![Channel {
+						nsfw: false,
+						last_pin_timestamp: None,
+						topic: None,
+						rate_limit_per_user: 0,
+						user_limit: 0,
 						last_message: None,
 						id: Id(1),
 						guild: None,

@@ -1,4 +1,23 @@
 //! Device-local notification choices. Account notification preferences live separately.
+
+pub const MIN_TTS_RATE_PERCENT: u16 = 50;
+pub const MAX_TTS_RATE_PERCENT: u16 = 200;
+pub const DEFAULT_TTS_RATE_PERCENT: u16 = 100;
+
+/// Which channels automatically speak incoming `/tts` messages aloud.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TtsScope {
+	AllChannels,
+	CurrentChannel,
+	#[default]
+	Never,
+}
+
+impl TtsScope {
+	pub const ALL: [Self; 3] = [Self::AllChannels, Self::CurrentChannel, Self::Never];
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Device {
@@ -16,7 +35,26 @@ pub struct Device {
 	pub screen_share_on: bool,
 	pub user_join: bool,
 	pub user_leave: bool,
+	pub ptt_activate: bool,
+	pub ptt_deactivate: bool,
+	pub disconnect: bool,
+	pub stream_started: bool,
+	pub stream_ended: bool,
+	pub viewer_join: bool,
+	pub viewer_leave: bool,
+	pub moved: bool,
+	pub stage_invite: bool,
 	pub volume: u8,
+	/// Replace desktop notification body with a generic message preview.
+	pub hide_message_preview: bool,
+	/// Flash taskbar or bounce dock icon on unread mentions/DMs while unfocused.
+	pub taskbar_flash: bool,
+	/// Notify when any friend transitions from offline to online.
+	pub friend_online_notifications: bool,
+	/// Text-to-speech playback rate percentage (`50..=200`, representing `0.5x..=2.0x`).
+	pub tts_rate_percent: u16,
+	/// Scope of automatic `/tts` playback for incoming messages.
+	pub tts_scope: TtsScope,
 }
 impl Default for Device {
 	fn default() -> Self {
@@ -35,7 +73,21 @@ impl Default for Device {
 			screen_share_on: true,
 			user_join: true,
 			user_leave: true,
+			ptt_activate: true,
+			ptt_deactivate: true,
+			disconnect: true,
+			stream_started: true,
+			stream_ended: true,
+			viewer_join: true,
+			viewer_leave: true,
+			moved: true,
+			stage_invite: true,
 			volume: 75,
+			hide_message_preview: false,
+			taskbar_flash: true,
+			friend_online_notifications: false,
+			tts_rate_percent: DEFAULT_TTS_RATE_PERCENT,
+			tts_scope: TtsScope::Never,
 		}
 	}
 }
@@ -53,6 +105,15 @@ pub enum Sound {
 	ScreenShareOn,
 	UserJoin,
 	UserLeave,
+	PttActivate,
+	PttDeactivate,
+	Disconnect,
+	StreamStarted,
+	StreamEnded,
+	ViewerJoin,
+	ViewerLeave,
+	Moved,
+	StageInvite,
 }
 impl Device {
 	pub fn allows(self, sound: Sound) -> bool {
@@ -71,6 +132,15 @@ impl Device {
 				Sound::ScreenShareOn => self.screen_share_on,
 				Sound::UserJoin => self.user_join,
 				Sound::UserLeave => self.user_leave,
+				Sound::PttActivate => self.ptt_activate,
+				Sound::PttDeactivate => self.ptt_deactivate,
+				Sound::Disconnect => self.disconnect,
+				Sound::StreamStarted => self.stream_started,
+				Sound::StreamEnded => self.stream_ended,
+				Sound::ViewerJoin => self.viewer_join,
+				Sound::ViewerLeave => self.viewer_leave,
+				Sound::Moved => self.moved,
+				Sound::StageInvite => self.stage_invite,
 			}
 	}
 }

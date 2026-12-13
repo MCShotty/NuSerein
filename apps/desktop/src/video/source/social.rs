@@ -55,7 +55,34 @@ fn media(page: &Url, raw: &str) -> Option<Url> {
 	} else {
 		matches!(
 			host,
-			"oginstagram.com" | "www.oginstagram.com" | "cdninstagram.com" | "fbcdn.net"
+			"oginstagram.com"
+				| "www.oginstagram.com"
+				| "kkinstagram.com"
+				| "www.kkinstagram.com"
+				| "d.kkinstagram.com"
+				| "dl.kkinstagram.com"
+				| "ddinstagram.com"
+				| "www.ddinstagram.com"
+				| "d.ddinstagram.com"
+				| "dl.ddinstagram.com"
+				| "eeinstagram.com"
+				| "www.eeinstagram.com"
+				| "d.eeinstagram.com"
+				| "uuinstagram.com"
+				| "www.uuinstagram.com"
+				| "d.uuinstagram.com"
+				| "vxinstagram.com"
+				| "www.vxinstagram.com"
+				| "d.vxinstagram.com"
+				| "vxinsta.com"
+				| "www.vxinsta.com"
+				| "d.vxinsta.com"
+				| "instagramez.com"
+				| "www.instagramez.com"
+				| "d.instagramez.com"
+				| "d.zzinstagram.com"
+				| "cdninstagram.com"
+				| "fbcdn.net"
 		) || host.ends_with(".cdninstagram.com")
 			|| host.ends_with(".fbcdn.net")
 	};
@@ -283,6 +310,16 @@ mod tests {
 		);
 		assert!(media(&page, "https://u:p@scontent.cdninstagram.com/a.mp4").is_none());
 		assert!(ui::social_video_page("https://oginstagram.com.example/reel/fixture").is_none());
+		let fixer = ui::social_video_page("https://kkinstagram.com/reel/fixture/").unwrap();
+		assert_eq!(
+			metadata(
+				&fixer,
+				br#"<meta property="og:video" content="https://d.kkinstagram.com/videos/fixture/1">"#
+			)
+			.unwrap()
+			.as_str(),
+			"https://d.kkinstagram.com/videos/fixture/1"
+		);
 	}
 	#[test]
 	fn reddit_listing_must_match_the_selected_post_and_video_origin() {
@@ -292,6 +329,7 @@ mod tests {
 			page.as_str(),
 			"https://redd.it/abc?tracking=unused",
 			"https://www.reddit.com/comments/abc/title/",
+			"https://www.reddit.com/r/example/comments/abc/my_clip/comment99/",
 		] {
 			assert_eq!(
 				reddit_post(&ui::social_video_page(raw).unwrap()),

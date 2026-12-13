@@ -54,6 +54,7 @@ impl State {
 					delivery: Delivery::Sending,
 					confirmed: None,
 					reply: None,
+					tts: false,
 				});
 				commands.push(if let Some(content) = content {
 					Command::Send {
@@ -62,6 +63,7 @@ impl State {
 						content: content.into(),
 						nonce,
 						reply: None,
+						tts: false,
 					}
 				} else {
 					Command::Forward {

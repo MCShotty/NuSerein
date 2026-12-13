@@ -72,7 +72,8 @@ impl Settings {
 			voice_deafened: ui.voice_deafened,
 			voice_input: ui.voice_input.clone(),
 			voice_output: ui.voice_output.clone(),
-			media_output: ui.media_output.clone(),
+			// Legacy preference kept in local-store for compatibility; media now uses voice_output.
+			media_output: None,
 			input_percent: ui.voice_gain.input_percent,
 			output_percent: ui.voice_gain.output_percent,
 			keybinds: ui.keybinds.clone(),
@@ -84,6 +85,26 @@ impl Settings {
 			time_format: ui.time_format,
 			time_zone: ui.time_zone.clone(),
 			plaintext_login: ui.plaintext_login,
+			recent_searches: ui.recent_searches().to_vec(),
+			pins_viewed_at: ui.pins_viewed_entries(),
+			ptt_release_delay_ms: ui.voice_ptt_release_delay_ms,
+			attenuation_percent: ui.voice_attenuation.percent,
+			attenuation_when_i_speak: ui.voice_attenuation.when_i_speak,
+			attenuation_when_others_speak: ui.voice_attenuation.when_others_speak,
+			attenuation_priority_speaker: ui.voice_attenuation.priority_speaker,
+			mirror_camera: ui.voice_mirror_camera(),
+			soundboard_volume: ui.voice_soundboard_volume(),
+			stream_volumes: ui.voice_stream_volume_overrides(),
+			stream_muted: ui.voice_stream_mutes().to_vec(),
+			streamer_mode: ui.streamer_mode,
+			appearance: ui.appearance,
+			auto_idle_minutes: ui.auto_idle_minutes,
+			friend_online_overrides: ui
+				.friend_online_overrides
+				.iter()
+				.take(256)
+				.map(|id| id.0)
+				.collect(),
 		};
 		if value != self.current {
 			self.state.touched = true;
@@ -124,7 +145,6 @@ impl Settings {
 		ui.voice_deafened = value.voice_deafened;
 		ui.voice_input.clone_from(&value.voice_input);
 		ui.voice_output.clone_from(&value.voice_output);
-		ui.media_output.clone_from(&value.media_output);
 		ui.voice_gain.input_percent = value.input_percent;
 		ui.voice_gain.output_percent = value.output_percent;
 		ui.keybinds = value.keybinds.clone();
@@ -136,6 +156,31 @@ impl Settings {
 		ui.time_format = value.time_format;
 		ui.time_zone.clone_from(&value.time_zone);
 		ui.plaintext_login = value.plaintext_login;
+		ui.set_recent_searches(value.recent_searches.clone());
+		ui.set_pins_viewed_at(value.pins_viewed_at.clone());
+		ui.voice_ptt_release_delay_ms = value.ptt_release_delay_ms.min(2000);
+		ui.voice_attenuation = ui::VoiceAttenuation {
+			percent: value.attenuation_percent.min(100),
+			when_i_speak: value.attenuation_when_i_speak,
+			when_others_speak: value.attenuation_when_others_speak,
+			priority_speaker: value.attenuation_priority_speaker,
+		};
+		ui.set_voice_mirror_camera(value.mirror_camera);
+		ui.set_voice_soundboard_volume(value.soundboard_volume);
+		ui.set_voice_stream_volume_overrides(&value.stream_volumes);
+		ui.set_voice_stream_mutes(&value.stream_muted);
+		ui.streamer_mode = value.streamer_mode;
+		ui.appearance = value.appearance;
+		ui.auto_idle_minutes = value.auto_idle_minutes;
+		ui.friend_online_overrides = value
+			.friend_online_overrides
+			.iter()
+			.take(256)
+			.copied()
+			.filter(|id| *id != 0)
+			.map(model::Id)
+			.collect();
+		ui::design::apply_appearance(&ui.appearance);
 		ui::local_time::set_format(ui.time_format, ui.language);
 		ui::local_time::set_timezone(&ui.time_zone);
 	}
@@ -481,5 +526,72 @@ mod tests {
 			ui.voice_processing.effective().suppression,
 			model::voice_settings::NoiseSuppression::Off
 		);
+	}
+
+	#[test]
+	fn wave_d_preferences_are_observed_and_restored() {
+		let mut settings = Settings::default();
+		let mut ui = ui::MessagingUi::default();
+		ui.streamer_mode.enabled = true;
+		ui.streamer_mode.auto_detect = false;
+		ui.streamer_mode.hide_invite_links = false;
+		ui.appearance.chat_font_size = 18;
+		ui.appearance.message_group_spacing = 16;
+		ui.appearance.ui_density = model::UiDensity::Spacious;
+		ui.appearance.color_saturation = 65;
+		ui.appearance.role_color_mode = model::RoleColorMode::NextToNames;
+		ui.appearance.always_underline_links = false;
+		ui.appearance.sync_os_reduced_motion = true;
+		ui.appearance.emoji_animation = model::AnimationPolicy::OnHover;
+		ui.appearance.sticker_animation = model::AnimationPolicy::Never;
+		ui.appearance.show_embeds = false;
+		ui.appearance.spoiler_policy = model::SpoilerPolicy::ModeratedServers;
+		ui.auto_idle_minutes = 15;
+		ui.notification_options.hide_message_preview = true;
+		ui.notification_options.taskbar_flash = false;
+		ui.notification_options.friend_online_notifications = true;
+		ui.notification_options.tts_rate_percent = 150;
+		ui.notification_options.tts_scope = model::notification_preferences::TtsScope::AllChannels;
+		ui.friend_online_overrides.insert(model::Id(42));
+		settings.observe(&ui);
+		assert!(settings.state.dirty);
+		assert!(!settings.state.failed);
+		assert_eq!(settings.current.streamer_mode, ui.streamer_mode);
+		assert_eq!(settings.current.appearance, ui.appearance);
+		assert_eq!(settings.current.auto_idle_minutes, 15);
+		assert_eq!(settings.current.friend_online_overrides, vec![42]);
+
+		let mut restored = ui::MessagingUi::default();
+		settings.apply(&mut restored);
+		assert_eq!(restored.streamer_mode, ui.streamer_mode);
+		assert_eq!(restored.appearance, ui.appearance);
+		assert_eq!(restored.auto_idle_minutes, 15);
+		assert_eq!(restored.notification_options, ui.notification_options);
+		assert!(restored.friend_online_overrides.contains(&model::Id(42)));
+		// Restore global appearance defaults so parallel tests see defaults.
+		ui::design::apply_appearance(&model::AppearancePreferences::default());
+	}
+
+	#[test]
+	fn legacy_media_output_preference_is_ignored_and_cleared_on_observe() {
+		let current: AppPreferences = serde_json::from_str(
+			r#"{"voice_output":"speakers-1","media_output":"stale-dead-media-device"}"#,
+		)
+		.unwrap();
+		assert_eq!(
+			current.media_output.as_deref(),
+			Some("stale-dead-media-device")
+		);
+		let mut settings = Settings {
+			current,
+			loaded: true,
+			..Default::default()
+		};
+		let mut ui = ui::MessagingUi::default();
+		settings.apply(&mut ui);
+		assert_eq!(ui.voice_output.as_deref(), Some("speakers-1"));
+		settings.observe(&ui);
+		assert!(settings.current.media_output.is_none());
+		assert!(settings.state.dirty);
 	}
 }

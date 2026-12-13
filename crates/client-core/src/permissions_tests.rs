@@ -208,6 +208,7 @@ fn member_list_update_survives_a_delayed_history_response() {
 		roles: vec![Id(12)],
 		status: None,
 		custom_status: None,
+		custom_status_emoji: None,
 		activities: vec![],
 		clients: Default::default(),
 	}))];
@@ -509,6 +510,7 @@ fn initial_member_snapshot_keeps_a_known_omitted_global_name() {
 		roles: vec![Id(11)],
 		status: None,
 		custom_status: None,
+		custom_status_emoji: None,
 		activities: vec![],
 		clients: Default::default(),
 	}))];
@@ -715,6 +717,7 @@ fn live_member_identity_reconciles_sidebar_search_and_old_messages() {
 		roles: chat.author_roles.clone(),
 		status: Some("online".into()),
 		custom_status: None,
+		custom_status_emoji: None,
 		activities: vec![],
 		clients: Default::default(),
 	};
@@ -829,6 +832,7 @@ fn live_identity_growth_reports_a_scoped_member_search_limit() {
 			roles: (1000..1080).map(Id).collect(),
 			status: None,
 			custom_status: None,
+			custom_status_emoji: None,
 			activities: vec![],
 			clients: Default::default(),
 		});
@@ -1265,6 +1269,11 @@ fn user() -> User {
 }
 fn channel(id: u64, kind: u8, parent: Option<Id>) -> Channel {
 	Channel {
+		nsfw: false,
+		last_pin_timestamp: None,
+		topic: None,
+		rate_limit_per_user: 0,
+		user_limit: 0,
 		id: Id(id),
 		guild: Some(Id(10)),
 		parent_id: parent,
@@ -1281,6 +1290,8 @@ fn channel(id: u64, kind: u8, parent: Option<Id>) -> Channel {
 }
 fn message(id: u64, channel: Id) -> Message {
 	Message {
+		forward_origin: None,
+		call: None,
 		reply_preview: None,
 		poll: None,
 		sticker_items: Vec::new(),
@@ -1311,6 +1322,7 @@ fn message(id: u64, channel: Id) -> Message {
 		mention_roles: vec![],
 		mention_everyone: false,
 		suppress_notifications: false,
+		tts: false,
 		mentions: vec![],
 		embeds_suppressed: false,
 	}
@@ -1889,6 +1901,8 @@ fn new_custom_reactions_require_eligibility_but_existing_and_removal_stay_separa
 		.set_reactions(
 			Id(100),
 			Some(vec![model::Reaction {
+				count_details: Default::default(),
+				burst_colors: Vec::new(),
 				emoji: emoji.clone(),
 				count: 1,
 				me: false,
@@ -2212,6 +2226,44 @@ fn message_deletion_uses_manage_messages_without_granting_edit_or_requiring_send
 }
 
 #[test]
+fn moderator_can_delete_other_members_messages_in_voice_text_chat() {
+	let mut state = state();
+	state.channels.push(channel(41, 2, None));
+	state.permissions.channels.insert(
+		Id(41),
+		p::Channel {
+			id: Id(41),
+			guild: Id(10),
+			overwrites: Some(vec![]),
+		},
+	);
+	state.permissions.clear_cache();
+	let Some(Command::History { request, .. }) = state.select(Id(41)) else {
+		panic!("voice text history");
+	};
+	history(&mut state, Id(41), request, 100);
+	let mut other = message(101, Id(41));
+	other.author.id = Id(3);
+	apply(&mut state, Event::Message(other));
+	assert!(state.can_delete(Id(41), Id(100)));
+	assert!(!state.can_delete(Id(41), Id(101)));
+	permission(
+		&mut state,
+		PermissionEvent::Channel {
+			channel: Id(41),
+			guild: Some(Id(10)),
+			overwrites: Patch::Value(vec![p::Overwrite {
+				id: Id(2),
+				kind: 1,
+				allow: p::MANAGE_MESSAGES,
+				deny: 0,
+			}]),
+		},
+	);
+	assert!(state.can_delete(Id(41), Id(101)));
+}
+
+#[test]
 fn revoked_view_cannot_return_through_stale_gateway_content_or_old_history() {
 	{
 		for resync in [false, true] {
@@ -2255,6 +2307,7 @@ fn revoked_view_cannot_return_through_stale_gateway_content_or_old_history() {
 					reactions: Patch::Absent,
 					mentions: Patch::Absent,
 					edited: Patch::Absent,
+					call: model::Patch::Absent,
 					embeds: Patch::Absent,
 					embeds_suppressed: Patch::Absent,
 					attachments: Patch::Absent,
@@ -2446,6 +2499,11 @@ fn deleting_an_unassigned_role_prunes_its_overwrites_and_invalidates_cached_deci
 					0 => Event::ThreadChanged {
 						guild: Id(10),
 						patch: ChannelPatch {
+							nsfw: model::Patch::Absent,
+							last_pin_timestamp: model::Patch::Absent,
+							topic: model::Patch::Absent,
+							rate_limit_per_user: model::Patch::Absent,
+							user_limit: model::Patch::Absent,
 							icon: model::Patch::Absent,
 							id: Id(30),
 							parent_id: Patch::Value(parent),
@@ -2590,6 +2648,7 @@ fn member_requests_survive_guild_hydration_and_follow_current_permissions() {
 				nick: None,
 				status: None,
 				custom_status: None,
+				custom_status_emoji: None,
 			}))],
 			lazy: false,
 			groups: vec![],
@@ -2685,6 +2744,7 @@ fn member_requests_survive_guild_hydration_and_follow_current_permissions() {
 			nick: None,
 			status: Some("online".into()),
 			custom_status: None,
+			custom_status_emoji: None,
 		};
 		let role = |id, position, color, hoist| p::Role {
 			icon: None,
@@ -3030,6 +3090,8 @@ fn new_animated_reactions_need_entitlement_but_existing_reactions_do_not() {
 		.set_reactions(
 			Id(100),
 			Some(vec![model::Reaction {
+				count_details: Default::default(),
+				burst_colors: Vec::new(),
 				emoji: emoji.clone(),
 				count: 2,
 				me: false,
@@ -3058,6 +3120,7 @@ fn cached_person(id: u64, nick: &str) -> model::Member {
 		roles: vec![Id(11)],
 		status: Some("online".into()),
 		custom_status: None,
+		custom_status_emoji: None,
 		activities: vec![],
 		clients: Default::default(),
 	}

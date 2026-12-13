@@ -39,6 +39,7 @@ impl VoiceMessage {
 			source: Source {
 				path: PathBuf::new(),
 				filename: "voice-message.ogg".into(),
+				description: None,
 				spoiler: None,
 				size: bytes.len() as u64,
 				modified: SystemTime::UNIX_EPOCH,
@@ -66,6 +67,7 @@ impl DiscordApi {
 			nonce,
 			reply,
 			sticker,
+			..
 		} = command
 		else {
 			progress.send_replace(Status::Failed(INVALID));

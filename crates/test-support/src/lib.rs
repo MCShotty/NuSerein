@@ -24,6 +24,7 @@ pub fn demo_members(
 			},
 			status: Some("idle".into()),
 			custom_status: None,
+			custom_status_emoji: None,
 			clients: model::ClientPlatforms::default(),
 			activities: vec![],
 		},
@@ -37,6 +38,7 @@ pub fn demo_members(
 			},
 			status: Some("online".into()),
 			custom_status: Some("🌙 semifluent in synthetic data".into()),
+			custom_status_emoji: None,
 			clients: model::ClientPlatforms::default(),
 			activities: vec![model::RichActivity {
 				kind: 0,
@@ -48,6 +50,10 @@ pub fn demo_members(
 					asset: model::Id(9002),
 				}),
 				small_image: None,
+				large_text: None,
+				small_text: None,
+				party_size: None,
+				sync_id: None,
 				ends_at: None,
 				started_at: None,
 			}],
@@ -76,6 +82,7 @@ pub fn demo_members(
 						roles: vec![],
 						status: None,
 						custom_status: None,
+						custom_status_emoji: None,
 						clients: model::ClientPlatforms::default(),
 						activities: vec![],
 					});
@@ -257,10 +264,14 @@ pub fn message(id: u64, channel: Id) -> Message {
 		content = format!("Hey <@2> — see <#21>. {content}");
 	}
 	Message {
+		forward_origin: None,
+		call: None,
 		reply_preview: None,
 		poll: None,
 		reactions: Some(if id == 500 {
 			vec![Reaction {
+				count_details: Default::default(),
+				burst_colors: Vec::new(),
 				emoji: ReactionEmoji {
 					id: None,
 					name: Some("👍".into()),
@@ -380,6 +391,7 @@ pub fn message(id: u64, channel: Id) -> Message {
 		mention_roles: vec![],
 		mention_everyone: false,
 		suppress_notifications: false,
+		tts: false,
 		mentions: if id == 500 {
 			vec![User {
 				member_avatar: None,
@@ -523,6 +535,11 @@ pub fn demo_state() -> State {
 			}],
 			channels: vec![
 				Channel {
+					topic: None,
+					rate_limit_per_user: 0,
+					user_limit: 0,
+					nsfw: false,
+					last_pin_timestamp: None,
 					last_message: None,
 					id: Id(20),
 					guild: Some(Id(10)),
@@ -537,6 +554,11 @@ pub fn demo_state() -> State {
 					message_count: None,
 				},
 				Channel {
+					topic: None,
+					rate_limit_per_user: 0,
+					user_limit: 0,
+					nsfw: false,
+					last_pin_timestamp: None,
 					last_message: None,
 					id: Id(21),
 					guild: Some(Id(10)),
@@ -551,6 +573,11 @@ pub fn demo_state() -> State {
 					message_count: None,
 				},
 				Channel {
+					topic: None,
+					rate_limit_per_user: 0,
+					user_limit: 0,
+					nsfw: false,
+					last_pin_timestamp: None,
 					last_message: None,
 					id: Id(22),
 					guild: None,
@@ -565,6 +592,11 @@ pub fn demo_state() -> State {
 					message_count: None,
 				},
 				Channel {
+					topic: None,
+					rate_limit_per_user: 0,
+					user_limit: 0,
+					nsfw: false,
+					last_pin_timestamp: None,
 					last_message: None,
 					id: Id(23),
 					guild: Some(Id(10)),
@@ -579,6 +611,11 @@ pub fn demo_state() -> State {
 					message_count: None,
 				},
 				Channel {
+					topic: None,
+					rate_limit_per_user: 0,
+					user_limit: 0,
+					nsfw: false,
+					last_pin_timestamp: None,
 					id: Id(40),
 					guild: None,
 					parent_id: None,
@@ -604,6 +641,11 @@ pub fn demo_state() -> State {
 					message_count: None,
 				},
 				Channel {
+					topic: None,
+					rate_limit_per_user: 0,
+					user_limit: 0,
+					nsfw: false,
+					last_pin_timestamp: None,
 					id: Id(43),
 					guild: None,
 					parent_id: None,
@@ -629,6 +671,11 @@ pub fn demo_state() -> State {
 					message_count: None,
 				},
 				Channel {
+					topic: None,
+					rate_limit_per_user: 0,
+					user_limit: 0,
+					nsfw: false,
+					last_pin_timestamp: None,
 					id: Id(29),
 					guild: None,
 					parent_id: None,
@@ -657,6 +704,11 @@ pub fn demo_state() -> State {
 					message_count: None,
 				},
 				Channel {
+					topic: None,
+					rate_limit_per_user: 0,
+					user_limit: 0,
+					nsfw: false,
+					last_pin_timestamp: None,
 					last_message: None,
 					id: Id(24),
 					guild: Some(Id(10)),
@@ -671,6 +723,11 @@ pub fn demo_state() -> State {
 					message_count: None,
 				},
 				Channel {
+					topic: None,
+					rate_limit_per_user: 0,
+					user_limit: 0,
+					nsfw: false,
+					last_pin_timestamp: None,
 					last_message: None,
 					id: Id(25),
 					guild: Some(Id(10)),
@@ -685,6 +742,11 @@ pub fn demo_state() -> State {
 					message_count: None,
 				},
 				Channel {
+					topic: None,
+					rate_limit_per_user: 0,
+					user_limit: 0,
+					nsfw: false,
+					last_pin_timestamp: None,
 					id: Id(26),
 					guild: Some(Id(10)),
 					parent_id: Some(Id(24)),
@@ -699,6 +761,11 @@ pub fn demo_state() -> State {
 					message_count: None,
 				},
 				Channel {
+					topic: None,
+					rate_limit_per_user: 0,
+					user_limit: 0,
+					nsfw: false,
+					last_pin_timestamp: None,
 					id: Id(27),
 					guild: Some(Id(10)),
 					parent_id: Some(Id(26)),
@@ -716,6 +783,11 @@ pub fn demo_state() -> State {
 					message_count: Some(10),
 				},
 				Channel {
+					topic: None,
+					rate_limit_per_user: 0,
+					user_limit: 0,
+					nsfw: false,
+					last_pin_timestamp: None,
 					id: Id(41),
 					guild: Some(Id(10)),
 					parent_id: Some(Id(26)),
@@ -733,6 +805,11 @@ pub fn demo_state() -> State {
 					message_count: Some(0),
 				},
 				Channel {
+					topic: None,
+					rate_limit_per_user: 0,
+					user_limit: 0,
+					nsfw: false,
+					last_pin_timestamp: None,
 					id: Id(42),
 					guild: Some(Id(10)),
 					parent_id: Some(Id(26)),
@@ -750,6 +827,11 @@ pub fn demo_state() -> State {
 					message_count: Some(6),
 				},
 				Channel {
+					topic: None,
+					rate_limit_per_user: 0,
+					user_limit: 0,
+					nsfw: false,
+					last_pin_timestamp: None,
 					id: Id(28),
 					guild: Some(Id(10)),
 					parent_id: Some(Id(20)),
@@ -784,6 +866,8 @@ pub fn demo_state() -> State {
 					..Default::default()
 				}),
 				reactions: vec![model::Reaction {
+					count_details: Default::default(),
+					burst_colors: Vec::new(),
 					emoji: model::ReactionEmoji {
 						id: None,
 						name: Some(if post == 42 { "🔥" } else { "❤️" }.into()),
@@ -810,6 +894,7 @@ pub fn demo_state() -> State {
 				hide_muted_channels: None,
 				channels: vec![(Id(21), Some(true), Some(3))],
 				channel_mute_until: vec![],
+				..Default::default()
 			}],
 			replace: true,
 		})
@@ -902,6 +987,68 @@ pub fn demo_state() -> State {
 			.collect(),
 		))),
 	});
+	state.observe_clan_tag(&model::ClanTag {
+		guild: Id(10),
+		tag: "SYNT".into(),
+		badge: None,
+	});
+	state.apply(Envelope {
+		generation: state.generation,
+		event: Event::DirectPresence(vec![
+			client_core::presence::Update {
+				user: Id(1001),
+				status: model::Patch::Value("online".into()),
+				custom_status: model::Patch::Value("Reviewing Wave D".into()),
+				custom_status_emoji: model::Patch::Value(model::CustomStatusEmoji::unicode("✨")),
+				activities: model::Patch::Value(vec![model::RichActivity {
+					kind: 0,
+					name: "Stardew Valley".into(),
+					details: Some("Co-op Farm".into()),
+					state: Some("In a party".into()),
+					image: None,
+					small_image: None,
+					large_text: Some("Pelican Town".into()),
+					small_text: Some("Spring".into()),
+					party_size: Some((2, 4)),
+					sync_id: None,
+					started_at: None,
+					ends_at: None,
+				}]),
+				clients: model::Patch::Value(model::ClientPlatforms {
+					desktop: true,
+					mobile: false,
+					web: false,
+					vr: false,
+				}),
+			},
+			client_core::presence::Update {
+				user: Id(1002),
+				status: model::Patch::Value("online".into()),
+				custom_status: model::Patch::Absent,
+				custom_status_emoji: model::Patch::Absent,
+				activities: model::Patch::Value(vec![model::RichActivity {
+					kind: 2,
+					name: "Spotify".into(),
+					details: Some("Synthetic Beats".into()),
+					state: Some("NuSerein Ensemble".into()),
+					image: None,
+					small_image: None,
+					large_text: Some("Clean Room Sessions".into()),
+					small_text: None,
+					party_size: None,
+					sync_id: Some("4cOdK2wGLETKBW3PvgPWqT".into()),
+					started_at: None,
+					ends_at: None,
+				}]),
+				clients: model::Patch::Value(model::ClientPlatforms {
+					desktop: true,
+					mobile: false,
+					web: false,
+					vr: false,
+				}),
+			},
+		]),
+	});
 	seed_onboarding(&mut state);
 	state.status = "Offline fixture · no network access";
 	state
@@ -944,6 +1091,11 @@ pub fn voice_demo_state() -> State {
 		.unwrap()
 		.name = "Room 3,5".into();
 	state.channels.push(Channel {
+		topic: None,
+		rate_limit_per_user: 0,
+		user_limit: 0,
+		nsfw: false,
+		last_pin_timestamp: None,
 		id: Id(26),
 		guild: Some(Id(10)),
 		parent_id: Some(Id(24)),
@@ -993,6 +1145,7 @@ pub fn voice_demo_state() -> State {
 			nick: None,
 			status: None,
 			custom_status: None,
+			custom_status_emoji: None,
 			activities: vec![],
 			clients: model::ClientPlatforms::default(),
 		}),
@@ -1003,6 +1156,9 @@ pub fn voice_demo_state() -> State {
 	state.voice.active = Some(Call {
 		camera: false,
 		watching: None,
+		stream_viewers: Vec::new(),
+		watched_stream_viewers: Vec::new(),
+		watched_stream_paused: false,
 		channel: Id(25),
 		guild: Some(Id(10)),
 		initial_request: 0,
@@ -1101,6 +1257,9 @@ pub fn call_demo_state() -> State {
 	state.voice.active = Some(Call {
 		camera: false,
 		watching: None,
+		stream_viewers: Vec::new(),
+		watched_stream_viewers: Vec::new(),
+		watched_stream_paused: false,
 		channel: Id(22),
 		guild: None,
 		initial_request: 0,
@@ -1133,6 +1292,7 @@ pub fn existing_call_demo_state() -> State {
 		channel: Id(22),
 		ringing: Some(vec![]),
 		participants: None,
+		region: None,
 		unavailable: false,
 	});
 	state.demo = true;
@@ -1358,6 +1518,11 @@ pub fn seed_access_marks(state: &mut State) {
 	const STAFF: Id = Id(11);
 	const ACCESS: Id = Id(60);
 	let channel = |id, kind, parent, position, name: &str| Channel {
+		topic: None,
+		rate_limit_per_user: 0,
+		user_limit: 0,
+		nsfw: false,
+		last_pin_timestamp: None,
 		last_message: None,
 		id: Id(id),
 		guild: Some(GUILD),
@@ -1442,6 +1607,7 @@ pub fn seed_access_marks(state: &mut State) {
 				hide_muted_channels: None,
 				channels: vec![(Id(21), Some(true), Some(3)), (Id(25), Some(true), Some(3))],
 				channel_mute_until: vec![],
+				..Default::default()
 			}],
 			replace: true,
 		})
@@ -1901,6 +2067,7 @@ pub fn friends_demo_state() -> State {
 					} else {
 						model::Patch::Null
 					},
+					custom_status_emoji: model::Patch::Absent,
 					activities: model::Patch::Value(Vec::new()),
 					clients: model::Patch::Absent,
 				})
@@ -2228,6 +2395,7 @@ mod tests {
 			ringing,
 			participants: None,
 			unavailable,
+			region: None,
 		};
 		assert!(state.voice.has_dm_call(Id(22)));
 		assert!(state.voice.active.is_none());
@@ -2419,6 +2587,7 @@ mod tests {
 					hide_muted_channels: None,
 					level: Some(0),
 					channels: vec![],
+					..Default::default()
 				}],
 				replace: true,
 			})
@@ -2538,6 +2707,7 @@ mod tests {
 			hide_muted_channels: None,
 			level: Some(1),
 			channels: vec![],
+			..Default::default()
 		};
 		state
 			.apply_notification_preferences(n::Event::Settings {
@@ -2624,6 +2794,7 @@ mod tests {
 					hide_muted_channels: None,
 					level: Some(0),
 					channels: vec![],
+					..Default::default()
 				}],
 				replace: true,
 			})
@@ -2654,6 +2825,7 @@ mod tests {
 					hide_muted_channels: None,
 					level: Some(0),
 					channels: vec![(channel, Some(true), Some(0))],
+					..Default::default()
 				}],
 				replace: true,
 			})
@@ -2678,6 +2850,7 @@ mod tests {
 					hide_muted_channels: None,
 					level: Some(0),
 					channels: vec![],
+					..Default::default()
 				}],
 				replace: true,
 			})
@@ -2724,6 +2897,11 @@ mod tests {
 					embeds: vec![],
 					embeds_suppressed: false,
 					forwarded: false,
+					reactions: vec![],
+					sticker_items: vec![],
+					reply_to: None,
+					reply_deleted: false,
+					reply_preview: None,
 				})
 				.collect(),
 			total: 0,
@@ -2864,6 +3042,11 @@ mod tests {
 					embeds: vec![],
 					embeds_suppressed: false,
 					forwarded: false,
+					reactions: vec![],
+					sticker_items: vec![],
+					reply_to: None,
+					reply_deleted: false,
+					reply_preview: None,
 				}],
 				total,
 				partial: false,
@@ -2895,7 +3078,8 @@ mod tests {
 			query: retained_query,
 			before,
 			offset,
-			oldest: false,
+			sort: model::SearchSort::Newest,
+			include_nsfw: false,
 		} = state.request_search_page(2).unwrap()
 		else {
 			panic!()
@@ -2981,6 +3165,11 @@ mod tests {
 					embeds: vec![],
 					embeds_suppressed: false,
 					forwarded: false,
+					reactions: vec![],
+					sticker_items: vec![],
+					reply_to: None,
+					reply_deleted: false,
+					reply_preview: None,
 				}],
 				total: 50,
 				partial: false,

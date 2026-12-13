@@ -153,6 +153,7 @@ pub enum Action {
 	AuditLog(crate::server_audit_log::Query),
 	Integrations(crate::server_integrations::Action),
 	Invites(crate::server_invites::Action),
+	Extras(crate::server_extras::Action),
 	Roles(crate::server_roles::Action),
 	LoadEmojis,
 	CreateEmoji {
@@ -162,6 +163,8 @@ pub enum Action {
 	RenameEmoji {
 		id: Id,
 		name: String,
+		/// When `Some`, updates role restrictions (`roles` array on `PATCH /guilds/{id}/emojis/{emoji}`).
+		roles: Option<Vec<Id>>,
 	},
 	DeleteEmoji {
 		id: Id,
@@ -189,6 +192,8 @@ pub enum Action {
 		name: String,
 		/// One Unicode emoji shown beside the sound; empty for none.
 		emoji: String,
+		/// Optional custom guild emoji shown beside the sound; mutually exclusive with `emoji`.
+		emoji_id: Option<Id>,
 		/// Playback level, 0 to 100 percent.
 		volume: u8,
 		content_type: String,
@@ -199,6 +204,8 @@ pub enum Action {
 		name: String,
 		/// Absent keeps the current emoji, including a custom one; null removes it.
 		emoji: crate::Patch<String>,
+		/// Optional custom guild emoji patch; mutually exclusive with `emoji: Patch::Value`.
+		emoji_id: crate::Patch<Id>,
 		volume: u8,
 	},
 	DeleteSound {
@@ -219,12 +226,17 @@ pub enum Action {
 	},
 	Prune {
 		days: u8,
+		include_roles: Vec<Id>,
 		execute: bool,
 	},
 	ShowMembers {
 		enabled: bool,
 	},
 }
+/// Maximum roles passed in `include_roles` for guild prune estimates and execution.
+pub const MAX_PRUNE_ROLES: usize = 25;
+/// Maximum role restrictions assigned to a custom guild emoji.
+pub const MAX_EMOJI_ROLES: usize = 100;
 impl Action {
 	/// Owned allocations below the inline enum. Includes boxed before/after drafts.
 	pub fn heap_bytes(&self) -> usize {
@@ -260,6 +272,9 @@ impl Action {
 					before.bytes() + role_edit_bytes(edit)
 				}
 				server_roles::Action::Members { query, .. } => query.search.capacity(),
+				server_roles::Action::AddMembers { users, .. } => {
+					users.capacity() * size_of::<Id>()
+				}
 				server_roles::Action::Load
 				| server_roles::Action::Delete(_)
 				| server_roles::Action::Move { .. } => 0,
@@ -278,11 +293,14 @@ impl Action {
 				| moderation::Action::Member(_)
 				| moderation::Action::Review { .. } => 0,
 			},
-			Self::Invites(server_invites::Action::Revoke { code }) => code.capacity(),
+			Self::Invites(server_invites::Action::Revoke { code, .. }) => code.capacity(),
 			Self::Invites(_) => 0,
+			Self::Extras(action) => action.heap_bytes(),
 			Self::Integrations(action) => match action {
-				server_integrations::Action::CreateWebhook { name, .. }
-				| server_integrations::Action::EditWebhook { name, .. } => name.capacity(),
+				server_integrations::Action::CreateWebhook { name, avatar, .. } => {
+					name.capacity() + avatar.as_ref().map_or(0, String::capacity)
+				}
+				server_integrations::Action::EditWebhook { name, .. } => name.capacity(),
 				server_integrations::Action::SetWebhookAvatar { avatar, .. } => {
 					text_patch_bytes(avatar)
 				}
@@ -292,7 +310,9 @@ impl Action {
 				| server_integrations::Action::DeleteIntegration { .. } => 0,
 			},
 			Self::CreateEmoji { name, image } => name.capacity() + image.capacity(),
-			Self::RenameEmoji { name, .. } => name.capacity(),
+			Self::RenameEmoji { name, roles, .. } => {
+				name.capacity() + roles.as_ref().map_or(0, |r| r.capacity() * size_of::<Id>())
+			}
 			Self::CreateSticker {
 				name,
 				description,
@@ -324,6 +344,7 @@ impl Action {
 			Self::EditSound { name, emoji, .. } => name.capacity() + text_patch_bytes(emoji),
 			Self::LoadMembers(query) => query.search.capacity(),
 			Self::SetNickname { nick, .. } => nick.capacity(),
+			Self::Prune { include_roles, .. } => include_roles.capacity() * size_of::<Id>(),
 			Self::Voice { .. }
 			| Self::AuditLog(_)
 			| Self::LoadEmojis
@@ -334,7 +355,6 @@ impl Action {
 			| Self::DeleteSound { .. }
 			| Self::SetRole { .. }
 			| Self::Kick { .. }
-			| Self::Prune { .. }
 			| Self::ShowMembers { .. } => 0,
 		}
 	}
@@ -358,6 +378,9 @@ impl Action {
 			return action.write();
 		}
 		if let Self::Invites(action) = self {
+			return action.write();
+		}
+		if let Self::Extras(action) = self {
 			return action.write();
 		}
 		if let Self::Roles(action) = self {
@@ -417,6 +440,7 @@ impl Action {
 			}
 			Self::Roles(action) => action.valid(),
 			Self::Invites(action) => action.valid(),
+			Self::Extras(action) => action.valid(),
 			Self::Integrations(action) => action.valid(),
 			Self::CommandPermissions(action) => action.valid(),
 			Self::AuditLog(query) => query.valid(),
@@ -427,8 +451,15 @@ impl Action {
 					&& (image.starts_with("data:image/png;base64,")
 						|| image.starts_with("data:image/gif;base64,"))
 			}
-			Self::RenameEmoji { id, name } => {
-				id.0 != 0 && name.capacity() <= 128 && valid_emoji_name(name)
+			Self::RenameEmoji { id, name, roles } => {
+				id.0 != 0
+					&& name.capacity() <= 128
+					&& valid_emoji_name(name)
+					&& roles.as_ref().is_none_or(|roles| {
+						roles.len() <= MAX_EMOJI_ROLES
+							&& roles.capacity() <= MAX_EMOJI_ROLES
+							&& roles.iter().all(|role| role.0 != 0)
+					})
 			}
 			Self::DeleteEmoji { id } => id.0 != 0,
 			Self::CreateSticker {
@@ -473,6 +504,7 @@ impl Action {
 			Self::CreateSound {
 				name,
 				emoji,
+				emoji_id,
 				volume,
 				content_type,
 				file,
@@ -480,6 +512,7 @@ impl Action {
 				name.capacity() <= 128
 					&& valid_sound_fields(name, emoji)
 					&& emoji.capacity() <= 64
+					&& emoji_id.is_none_or(|id| id.0 != 0 && emoji.is_empty())
 					&& *volume <= 100
 					&& content_type.capacity() <= 32
 					&& matches!(content_type.as_str(), "audio/mpeg" | "audio/ogg")
@@ -491,19 +524,25 @@ impl Action {
 				id,
 				name,
 				emoji,
+				emoji_id,
 				volume,
 			} => {
 				id.0 != 0
 					&& name.capacity() <= 128
 					&& *volume <= 100
-					&& match emoji {
-						crate::Patch::Value(emoji) => {
-							!emoji.is_empty()
-								&& emoji.capacity() <= 64
-								&& valid_sound_fields(name, emoji)
+					&& match emoji_id {
+						crate::Patch::Value(custom) => {
+							custom.0 != 0 && !matches!(emoji, crate::Patch::Value(_))
 						}
-						_ => valid_sound_fields(name, ""),
+						_ => true,
+					} && match emoji {
+					crate::Patch::Value(emoji) => {
+						!emoji.is_empty()
+							&& emoji.capacity() <= 64
+							&& valid_sound_fields(name, emoji)
 					}
+					_ => valid_sound_fields(name, ""),
+				}
 			}
 			Self::DeleteSound { id } => id.0 != 0,
 			Self::LoadMembers(query) => query.valid(),
@@ -515,7 +554,16 @@ impl Action {
 					&& !nick.chars().any(char::is_control)
 			}
 			Self::Kick { user } => user.0 != 0,
-			Self::Prune { days, .. } => (1..=30).contains(days),
+			Self::Prune {
+				days,
+				include_roles,
+				..
+			} => {
+				(1..=30).contains(days)
+					&& include_roles.len() <= MAX_PRUNE_ROLES
+					&& include_roles.capacity() <= MAX_PRUNE_ROLES
+					&& include_roles.iter().all(|id| id.0 != 0)
+			}
 			_ => true,
 		}
 	}
@@ -543,6 +591,7 @@ pub enum Result {
 	AuditLog(crate::server_audit_log::Page),
 	Integrations(crate::server_integrations::Snapshot),
 	Invites(crate::server_invites::Snapshot),
+	Extras(crate::server_extras::Result),
 	Roles(crate::server_roles::Result),
 	Emojis(Emojis),
 	Stickers(Stickers),
@@ -630,6 +679,7 @@ impl Result {
 				Self::WebhookUrl(url) => url.bytes(),
 				Self::Integrations(snapshot) => snapshot.bytes(),
 				Self::CommandPermissions(snapshot) => snapshot.bytes(),
+				Self::Extras(result) => result.bytes(),
 				Self::Roles(result) => result.bytes(),
 				Self::Invites(snapshot) => snapshot.bytes(),
 				Self::Emojis(page) => {
@@ -867,6 +917,7 @@ mod sound_tests {
 				!Action::CreateSound {
 					name: "Air horn".into(),
 					emoji: emoji.into(),
+					emoji_id: None,
 					volume: 80,
 					content_type: "audio/ogg".into(),
 					file: b"OggS".to_vec()
@@ -878,10 +929,50 @@ mod sound_tests {
 					id: Id(30),
 					name: "Air horn".into(),
 					emoji: crate::Patch::Value(emoji.into()),
+					emoji_id: crate::Patch::Absent,
 					volume: 80
 				}
 				.valid()
 			);
 		}
+		// Custom guild emoji is accepted when Unicode emoji is empty/not set, and rejected if both are set.
+		assert!(
+			Action::CreateSound {
+				name: "Air horn".into(),
+				emoji: String::new(),
+				emoji_id: Some(Id(42)),
+				volume: 80,
+				content_type: "audio/ogg".into(),
+				file: b"OggS".to_vec(),
+			}
+			.valid()
+		);
+		assert!(
+			!Action::CreateSound {
+				name: "Air horn".into(),
+				emoji: "🦆".into(),
+				emoji_id: Some(Id(42)),
+				volume: 80,
+				content_type: "audio/ogg".into(),
+				file: b"OggS".to_vec(),
+			}
+			.valid()
+		);
+		assert!(
+			Action::RenameEmoji {
+				id: Id(10),
+				name: "wave".into(),
+				roles: Some(vec![Id(20), Id(21)]),
+			}
+			.valid()
+		);
+		assert!(
+			!Action::RenameEmoji {
+				id: Id(10),
+				name: "wave".into(),
+				roles: Some(vec![Id(0)]),
+			}
+			.valid()
+		);
 	}
 }

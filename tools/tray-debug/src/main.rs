@@ -106,6 +106,19 @@ mod linux {
 		] {
 			tray.set_voice_state(state);
 		}
+		for status in [
+			tray::Presence::Online,
+			tray::Presence::Idle,
+			tray::Presence::DoNotDisturb,
+			tray::Presence::Invisible,
+		] {
+			tray.set_menu_state(tray::MenuState {
+				muted: status == tray::Presence::Idle,
+				deafened: status == tray::Presence::DoNotDisturb,
+				status,
+				authenticated: status != tray::Presence::Invisible,
+			});
+		}
 		registration.changed().await?;
 		while !tray.is_available() {
 			wake.notified().await;
@@ -119,7 +132,7 @@ mod linux {
 			"org.kde.StatusNotifierItem",
 		)
 		.await?;
-		assert_eq!(item.get_property::<String>("Title").await?, "Serein");
+		assert_eq!(item.get_property::<String>("Title").await?, "NuSerein");
 		let icon: Vec<(i32, i32, Vec<u8>)> = item.get_property("IconPixmap").await?;
 		assert_eq!(icon.len(), 1);
 		assert_eq!((icon[0].0, icon[0].1, icon[0].2.len()), (32, 32, 4096));

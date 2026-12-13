@@ -20,11 +20,6 @@ impl ArchivesUi {
 		let Some(view) = &state.archives else {
 			return;
 		};
-		if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-			self.filter.clear();
-			commands.push(state.clear_archives());
-			return;
-		}
 		let parent = view.parent;
 		let allowed = state.can_archive(parent, view.kind);
 		let supports_private = state.channel(parent).is_some_and(|c| c.kind == 0);
@@ -409,6 +404,11 @@ mod tests {
 
 	fn channel(id: u64, kind: u8, parent_id: Option<Id>) -> Channel {
 		Channel {
+			nsfw: false,
+			last_pin_timestamp: None,
+			topic: None,
+			rate_limit_per_user: 0,
+			user_limit: 0,
 			id: Id(id),
 			guild: Some(Id(100)),
 			parent_id,
@@ -777,5 +777,80 @@ mod tests {
 			assert!(state.archives.is_none());
 			assert!(matches!(commands.last(), Some(Command::CancelSearch)));
 		}
+	}
+
+	#[test]
+	fn archives_escape_respects_popups_and_foreground_modals() {
+		let ctx = egui::Context::default();
+		let mut state = State {
+			user: Some(test_support::message(2, Id(7)).author),
+			auth: client_core::auth::AuthState::Authenticated,
+			gateway_connected: true,
+			guilds: vec![model::Guild {
+				default_message_notifications: None,
+				stickers: None,
+				id: Id(100),
+				name: "Synthetic".into(),
+				icon: None,
+				emojis: None,
+			}],
+			channels: vec![channel(7, 0, None)],
+			..State::default()
+		};
+		state
+			.permissions
+			.replace(test_support::permission_snapshot(&state))
+			.unwrap();
+		state.request_archives(Id(7), Kind::Public, None).unwrap();
+		let mut ui = crate::MessagingUi {
+			guild: Some(Id(100)),
+			..Default::default()
+		};
+		let mut commands = Vec::new();
+		// Settle the modal layout first so top_modal_layer is active.
+		frame(&ctx, None, |_| {
+			ui.archives
+				.show(&ctx, &mut state, &mut commands, &mut ui.avatars);
+		});
+		// Open an unrelated popup; Escape must not close ArchivesUi while the popup is open.
+		let popup_id = egui::Id::unique("synthetic-archives-popup");
+		egui::Popup::open_id(&ctx, popup_id);
+		assert!(egui::Popup::is_any_open(&ctx));
+		frame(&ctx, Some(egui::Key::Escape), |_| {
+			ui.archives
+				.show(&ctx, &mut state, &mut commands, &mut ui.avatars);
+		});
+		assert!(
+			state.archives.is_some(),
+			"ArchivesUi must not steal Escape while a popup is open"
+		);
+		egui::Popup::close_id(&ctx, popup_id);
+
+		// A foreground modal above ArchivesUi owns Escape first (two frames settle egui's
+		// Area ordering and top_modal_layer promotion above an already-open modal).
+		let mut foreground_closed = false;
+		for _ in 0..2 {
+			frame(&ctx, None, |_| {
+				ui.archives
+					.show(&ctx, &mut state, &mut commands, &mut ui.avatars);
+				egui::Modal::new(egui::Id::unique("synthetic-foreground-modal")).show(&ctx, |ui| {
+					ui.label("Foreground modal");
+				});
+			});
+		}
+		frame(&ctx, Some(egui::Key::Escape), |_| {
+			ui.archives
+				.show(&ctx, &mut state, &mut commands, &mut ui.avatars);
+			let modal =
+				egui::Modal::new(egui::Id::unique("synthetic-foreground-modal")).show(&ctx, |ui| {
+					ui.label("Foreground modal");
+				});
+			foreground_closed |= modal.should_close();
+		});
+		assert!(foreground_closed);
+		assert!(
+			state.archives.is_some(),
+			"ArchivesUi must stay open when a foreground modal handles Escape"
+		);
 	}
 }

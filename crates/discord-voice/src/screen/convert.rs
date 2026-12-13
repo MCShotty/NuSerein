@@ -117,15 +117,27 @@ impl Converter {
 			return Err("Invalid screen encoder picture size");
 		}
 		if matches!(frame.format, super::RawFormat::Nv12) {
-			return nv12_to_i420(frame, width, height, output);
+			return self.nv12_to_i420(frame, width, height, output);
 		}
 		let hdr = !matches!(frame.format, super::RawFormat::Bgra8);
+		let bands = self.band_limit.min(height / 64).max(1);
+		if bands > 1 && self.pool.is_none() {
+			self.pool = Some(
+				rayon::ThreadPoolBuilder::new()
+					.num_threads(self.band_limit - 1)
+					.thread_name(|index| format!("screen-convert-{index}"))
+					.build()
+					.map_err(|_| "Could not start screen conversion workers")?,
+			);
+		}
+		if !hdr && frame.width as usize == width && frame.height as usize == height {
+			return self.bgra_to_i420_identity(frame, width, height, bands, output);
+		}
 		let geometry = Geometry {
 			source: (frame.width, frame.height, frame.stride),
 			output: (width, height),
 			hdr,
 		};
-		let bands = self.band_limit.min(height / 64).max(1);
 		if self.geometry != Some(geometry) {
 			let scale =
 				(width as f64 / frame.width as f64).min(height as f64 / frame.height as f64);
@@ -152,15 +164,6 @@ impl Converter {
 		self.scratch.resize_with(bands, Scratch::default);
 		for scratch in &mut self.scratch {
 			scratch.resize(width);
-		}
-		if bands > 1 && self.pool.is_none() {
-			self.pool = Some(
-				rayon::ThreadPoolBuilder::new()
-					.num_threads(self.band_limit - 1)
-					.thread_name(|index| format!("screen-convert-{index}"))
-					.build()
-					.map_err(|_| "Could not start screen conversion workers")?,
-			);
 		}
 		let conversion = if hdr {
 			Some(frame.conversion().ok_or("Missing capture color metadata")?)
@@ -210,6 +213,203 @@ impl Converter {
 			}
 		}
 		Ok(())
+	}
+
+	/// Direct 1:1 BGRA8 -> I420 path with no bilinear tap lookups or intermediate
+	/// RGB row buffers. Produces bit-for-bit identical BT.601 limited-range output.
+	fn bgra_to_i420_identity(
+		&self,
+		frame: &RawFrame,
+		width: usize,
+		height: usize,
+		bands: usize,
+		output: &mut [u8],
+	) -> Result<(), &'static str> {
+		let stride = frame.stride;
+		let source = &frame.data;
+		let band_rows = height.div_ceil(bands).next_multiple_of(2);
+		let (luma, uv) = output.split_at_mut(width * height);
+		let (u, v) = uv.split_at_mut(width * height / 4);
+		let jobs = luma
+			.chunks_mut(band_rows * width)
+			.zip(u.chunks_mut(band_rows * width / 4))
+			.zip(v.chunks_mut(band_rows * width / 4))
+			.enumerate()
+			.map(|(index, ((luma, u), v))| IdentityBand {
+				source,
+				stride,
+				width,
+				first: index * band_rows,
+				luma,
+				u,
+				v,
+			});
+		if let Some(pool) = &self.pool {
+			pool.in_place_scope(|scope| {
+				let mut jobs = jobs.peekable();
+				while let Some(job) = jobs.next() {
+					if jobs.peek().is_some() {
+						scope.spawn(move |_| job.run());
+					} else {
+						job.run();
+					}
+				}
+			});
+		} else {
+			for job in jobs {
+				job.run();
+			}
+		}
+		Ok(())
+	}
+
+	/// GPU capture already scales NV12 to the resolved output. Preserve its limited-range
+	/// samples exactly while unpacking the chroma planes for a software/native fallback.
+	fn nv12_to_i420(
+		&mut self,
+		frame: &RawFrame,
+		width: usize,
+		height: usize,
+		output: &mut [u8],
+	) -> Result<(), &'static str> {
+		if (frame.width as usize, frame.height as usize) != (width, height) {
+			return Err("NV12 capture dimensions do not match the resolved screen size");
+		}
+		let required = frame
+			.stride
+			.checked_mul(height + height / 2)
+			.ok_or("Invalid NV12 capture size")?;
+		if frame.stride < width || required > frame.data.len() {
+			return Err("Invalid NV12 capture planes");
+		}
+		let (luma, uv) = output.split_at_mut(width * height);
+		let (u, v) = uv.split_at_mut(width * height / 4);
+		if frame.stride == width {
+			luma.copy_from_slice(&frame.data[..width * height]);
+		} else {
+			for (source, destination) in frame.data[..frame.stride * height]
+				.chunks_exact(frame.stride)
+				.zip(luma.chunks_exact_mut(width))
+			{
+				destination.copy_from_slice(&source[..width]);
+			}
+		}
+		let chroma_source = &frame.data[frame.stride * height..required];
+		let chroma_rows = height / 2;
+		let bands = self.band_limit.min(chroma_rows / 64).max(1);
+		if bands > 1 && self.pool.is_none() {
+			self.pool = Some(
+				rayon::ThreadPoolBuilder::new()
+					.num_threads(self.band_limit - 1)
+					.thread_name(|index| format!("screen-convert-{index}"))
+					.build()
+					.map_err(|_| "Could not start screen conversion workers")?,
+			);
+		}
+		let deinterleave = |src: &[u8], dst_u: &mut [u8], dst_v: &mut [u8], stride: usize| {
+			for ((row_src, row_u), row_v) in src
+				.chunks_exact(stride)
+				.zip(dst_u.chunks_exact_mut(width / 2))
+				.zip(dst_v.chunks_exact_mut(width / 2))
+			{
+				let pairs = row_src[..width].as_chunks::<2>().0;
+				let mut index = 0;
+				while index + 4 <= pairs.len() {
+					row_u[index] = pairs[index][0];
+					row_v[index] = pairs[index][1];
+					row_u[index + 1] = pairs[index + 1][0];
+					row_v[index + 1] = pairs[index + 1][1];
+					row_u[index + 2] = pairs[index + 2][0];
+					row_v[index + 2] = pairs[index + 2][1];
+					row_u[index + 3] = pairs[index + 3][0];
+					row_v[index + 3] = pairs[index + 3][1];
+					index += 4;
+				}
+				while index < pairs.len() {
+					row_u[index] = pairs[index][0];
+					row_v[index] = pairs[index][1];
+					index += 1;
+				}
+			}
+		};
+		if bands > 1
+			&& let Some(pool) = &self.pool
+		{
+			let band_rows = chroma_rows.div_ceil(bands);
+			let stride = frame.stride;
+			let jobs = chroma_source
+				.chunks(band_rows * stride)
+				.zip(u.chunks_mut(band_rows * (width / 2)))
+				.zip(v.chunks_mut(band_rows * (width / 2)));
+			pool.in_place_scope(|scope| {
+				let mut jobs = jobs.peekable();
+				while let Some(((src, dst_u), dst_v)) = jobs.next() {
+					if jobs.peek().is_some() {
+						scope.spawn(move |_| deinterleave(src, dst_u, dst_v, stride));
+					} else {
+						deinterleave(src, dst_u, dst_v, stride);
+					}
+				}
+			});
+		} else {
+			deinterleave(chroma_source, u, v, frame.stride);
+		}
+		Ok(())
+	}
+}
+
+struct IdentityBand<'a> {
+	source: &'a [u8],
+	stride: usize,
+	width: usize,
+	first: usize,
+	luma: &'a mut [u8],
+	u: &'a mut [u8],
+	v: &'a mut [u8],
+}
+
+impl IdentityBand<'_> {
+	fn run(self) {
+		let width = self.width;
+		let stride = self.stride;
+		let row_bytes = width * 4;
+		let chroma_width = width / 2;
+		for (pair, ((luma_pair, u_row), v_row)) in self
+			.luma
+			.chunks_exact_mut(width * 2)
+			.zip(self.u.chunks_exact_mut(chroma_width))
+			.zip(self.v.chunks_exact_mut(chroma_width))
+			.enumerate()
+		{
+			let row = self.first + pair * 2;
+			let src0 = &self.source[row * stride..row * stride + row_bytes];
+			let src1 = &self.source[(row + 1) * stride..(row + 1) * stride + row_bytes];
+			let (luma_top, luma_bot) = luma_pair.split_at_mut(width);
+			for ((((p0, p1), y0), y1), (dst_u, dst_v)) in src0
+				.as_chunks::<8>()
+				.0
+				.iter()
+				.zip(src1.as_chunks::<8>().0.iter())
+				.zip(luma_top.as_chunks_mut::<2>().0.iter_mut())
+				.zip(luma_bot.as_chunks_mut::<2>().0.iter_mut())
+				.zip(u_row.iter_mut().zip(v_row.iter_mut()))
+			{
+				let (b00, g00, r00) = (u32::from(p0[0]), u32::from(p0[1]), u32::from(p0[2]));
+				let (b01, g01, r01) = (u32::from(p0[4]), u32::from(p0[5]), u32::from(p0[6]));
+				let (b10, g10, r10) = (u32::from(p1[0]), u32::from(p1[1]), u32::from(p1[2]));
+				let (b11, g11, r11) = (u32::from(p1[4]), u32::from(p1[5]), u32::from(p1[6]));
+				y0[0] = luma([r00, g00, b00]);
+				y0[1] = luma([r01, g01, b01]);
+				y1[0] = luma([r10, g10, b10]);
+				y1[1] = luma([r11, g11, b11]);
+				let r = (r00 + r01 + r10 + r11 + 2) >> 2;
+				let g = (g00 + g01 + g10 + g11 + 2) >> 2;
+				let b = (b00 + b01 + b10 + b11 + 2) >> 2;
+				let (cu, cv) = chroma([r, g, b]);
+				*dst_u = cu;
+				*dst_v = cv;
+			}
+		}
 	}
 }
 
@@ -267,45 +467,6 @@ pub(crate) fn bgra_to_i420(
 	Converter::default().convert(frame, width, height, output)
 }
 
-/// GPU capture already scales NV12 to the resolved output. Preserve its limited-range
-/// samples exactly while unpacking the chroma planes for a software/native fallback.
-fn nv12_to_i420(
-	frame: &RawFrame,
-	width: usize,
-	height: usize,
-	output: &mut [u8],
-) -> Result<(), &'static str> {
-	if (frame.width as usize, frame.height as usize) != (width, height) {
-		return Err("NV12 capture dimensions do not match the resolved screen size");
-	}
-	let required = frame
-		.stride
-		.checked_mul(height + height / 2)
-		.ok_or("Invalid NV12 capture size")?;
-	if frame.stride < width || required > frame.data.len() {
-		return Err("Invalid NV12 capture planes");
-	}
-	let (luma, uv) = output.split_at_mut(width * height);
-	let (u, v) = uv.split_at_mut(width * height / 4);
-	for (source, destination) in frame.data[..frame.stride * height]
-		.chunks_exact(frame.stride)
-		.zip(luma.chunks_exact_mut(width))
-	{
-		destination.copy_from_slice(&source[..width]);
-	}
-	for ((source, u), v) in frame.data[frame.stride * height..required]
-		.chunks_exact(frame.stride)
-		.zip(u.chunks_exact_mut(width / 2))
-		.zip(v.chunks_exact_mut(width / 2))
-	{
-		for ((pixel, u), v) in source[..width].as_chunks::<2>().0.iter().zip(u).zip(v) {
-			*u = pixel[0];
-			*v = pixel[1];
-		}
-	}
-	Ok(())
-}
-
 struct Band<'a> {
 	source: &'a [u8],
 	columns: &'a Axis,
@@ -319,70 +480,110 @@ struct Band<'a> {
 
 impl Band<'_> {
 	fn run(self, top: &mut [[u32; 3]], bottom: &mut [[u32; 3]]) {
-		let width = self.width;
-		for pair in 0..self.luma.len() / width / 2 {
-			let row = self.first + pair * 2;
-			self.sample(row, top);
-			self.sample(row + 1, bottom);
-			let offset = pair * 2 * width;
-			for (x, rgb) in top.iter().enumerate() {
-				self.luma[offset + x] = luma(*rgb);
+		let Self {
+			source,
+			columns,
+			rows,
+			width,
+			first,
+			luma: luma_out,
+			u,
+			v,
+		} = self;
+		let chroma_width = width / 2;
+		for (pair, ((luma_pair, u_row), v_row)) in luma_out
+			.chunks_exact_mut(width * 2)
+			.zip(u.chunks_exact_mut(chroma_width))
+			.zip(v.chunks_exact_mut(chroma_width))
+			.enumerate()
+		{
+			let row = first + pair * 2;
+			sample_row(source, columns, rows, row, top);
+			sample_row(source, columns, rows, row + 1, bottom);
+			let (luma_top, luma_bot) = luma_pair.split_at_mut(width);
+			for (dst, &rgb) in luma_top.iter_mut().zip(top.iter()) {
+				*dst = luma(rgb);
 			}
-			for (x, rgb) in bottom.iter().enumerate() {
-				self.luma[offset + width + x] = luma(*rgb);
+			for (dst, &rgb) in luma_bot.iter_mut().zip(bottom.iter()) {
+				*dst = luma(rgb);
 			}
-			let chroma_row = pair * width / 2;
-			for x in 0..width / 2 {
-				let mut sum = [0u32; 3];
-				for rgb in [top[2 * x], top[2 * x + 1], bottom[2 * x], bottom[2 * x + 1]] {
-					for (total, channel) in sum.iter_mut().zip(rgb) {
-						*total += channel;
-					}
-				}
-				let (u, v) = chroma(sum.map(|total| (total + 2) / 4));
-				self.u[chroma_row + x] = u;
-				self.v[chroma_row + x] = v;
-			}
-		}
-	}
-
-	/// One destination row as RGB, black outside the letterboxed picture.
-	fn sample(&self, row: usize, out: &mut [[u32; 3]]) {
-		let Some(y) = self.rows.tap(row) else {
-			out.fill([0; 3]);
-			return;
-		};
-		let (near, far) = (&self.source[y.near..], &self.source[y.far..]);
-		for (column, rgb) in out.iter_mut().enumerate() {
-			let Some(x) = self.columns.tap(column) else {
-				*rgb = [0; 3];
-				continue;
-			};
-			for (channel, value) in rgb.iter_mut().enumerate() {
-				// BGRA: red is byte 2, green 1, blue 0.
-				let byte = 2 - channel;
-				let lerp = |line: &[u8]| {
-					let a = u32::from(line[x.near + byte]);
-					if x.weight == 0 {
-						return a << 8;
-					}
-					a * (256 - x.weight) + u32::from(line[x.far + byte]) * x.weight
-				};
-				let upper = lerp(near);
-				*value = if y.weight == 0 {
-					(upper + 128) >> 8
-				} else {
-					(upper * (256 - y.weight) + lerp(far) * y.weight + 32_768) >> 16
-				};
+			for (((t, b), dst_u), dst_v) in top
+				.as_chunks::<2>()
+				.0
+				.iter()
+				.zip(bottom.as_chunks::<2>().0.iter())
+				.zip(u_row.iter_mut())
+				.zip(v_row.iter_mut())
+			{
+				let r = (t[0][0] + t[1][0] + b[0][0] + b[1][0] + 2) >> 2;
+				let g = (t[0][1] + t[1][1] + b[0][1] + b[1][1] + 2) >> 2;
+				let b_sum = (t[0][2] + t[1][2] + b[0][2] + b[1][2] + 2) >> 2;
+				let (cu, cv) = chroma([r, g, b_sum]);
+				*dst_u = cu;
+				*dst_v = cv;
 			}
 		}
 	}
 }
 
+/// One destination row as RGB, black outside the letterboxed picture.
+fn sample_row(source: &[u8], columns: &Axis, rows: &Axis, row: usize, out: &mut [[u32; 3]]) {
+	let Some(y) = rows.tap(row) else {
+		out.fill([0; 3]);
+		return;
+	};
+	let start = columns.start;
+	let end = columns.end;
+	if start > 0 {
+		out[..start].fill([0; 3]);
+	}
+	if end < out.len() {
+		out[end..].fill([0; 3]);
+	}
+	let active = &mut out[start..end];
+	let taps = &columns.taps;
+	let near = &source[y.near..];
+	if y.weight == 0 {
+		for (rgb, tap) in active.iter_mut().zip(taps.iter()) {
+			let x_w = tap.weight;
+			let x_inv = 256 - x_w;
+			let n = tap.near;
+			let f = tap.far;
+			let b = (u32::from(near[n]) * x_inv + u32::from(near[f]) * x_w + 128) >> 8;
+			let g = (u32::from(near[n + 1]) * x_inv + u32::from(near[f + 1]) * x_w + 128) >> 8;
+			let r = (u32::from(near[n + 2]) * x_inv + u32::from(near[f + 2]) * x_w + 128) >> 8;
+			*rgb = [r, g, b];
+		}
+	} else {
+		let far = &source[y.far..];
+		let y_w = y.weight;
+		let y_inv = 256 - y_w;
+		for (rgb, tap) in active.iter_mut().zip(taps.iter()) {
+			let x_w = tap.weight;
+			let x_inv = 256 - x_w;
+			let n = tap.near;
+			let f = tap.far;
+			let ub = u32::from(near[n]) * x_inv + u32::from(near[f]) * x_w;
+			let ug = u32::from(near[n + 1]) * x_inv + u32::from(near[f + 1]) * x_w;
+			let ur = u32::from(near[n + 2]) * x_inv + u32::from(near[f + 2]) * x_w;
+			let lb = u32::from(far[n]) * x_inv + u32::from(far[f]) * x_w;
+			let lg = u32::from(far[n + 1]) * x_inv + u32::from(far[f + 1]) * x_w;
+			let lr = u32::from(far[n + 2]) * x_inv + u32::from(far[f + 2]) * x_w;
+			*rgb = [
+				(ur * y_inv + lr * y_w + 32_768) >> 16,
+				(ug * y_inv + lg * y_w + 32_768) >> 16,
+				(ub * y_inv + lb * y_w + 32_768) >> 16,
+			];
+		}
+	}
+}
+
+#[inline(always)]
 fn luma([r, g, b]: [u32; 3]) -> u8 {
 	(((66 * r + 129 * g + 25 * b + 128) >> 8) + 16) as u8
 }
 
+#[inline(always)]
 fn chroma([r, g, b]: [u32; 3]) -> (u8, u8) {
 	let (r, g, b) = (r as i32, g as i32, b as i32);
 	let u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
@@ -678,5 +879,35 @@ mod tests {
 			.run(&mut scratch.top, &mut scratch.bottom);
 			assert!(banded == single);
 		}
+	}
+
+	#[test]
+	fn identity_fast_path_matches_general_band_bit_for_bit() {
+		let (width, height) = (320, 180);
+		let mut frame = solid(width as u32, height as u32, width * 4 + 16, [0; 4]);
+		for (index, byte) in frame.data.iter_mut().enumerate() {
+			*byte = ((index * 37 + 13) % 256) as u8;
+		}
+		let mut fast = vec![0; width * height * 3 / 2];
+		bgra_to_i420(&frame, width, height, &mut fast).unwrap();
+		let columns = Axis::new(width, width, width, 4);
+		let rows = Axis::new(height, height, height, frame.stride);
+		let mut reference = vec![0; fast.len()];
+		let (luma, uv) = reference.split_at_mut(width * height);
+		let (u, v) = uv.split_at_mut(width * height / 4);
+		let mut scratch = Scratch::default();
+		scratch.resize(width);
+		Band {
+			source: &frame.data,
+			columns: &columns,
+			rows: &rows,
+			width,
+			first: 0,
+			luma,
+			u,
+			v,
+		}
+		.run(&mut scratch.top, &mut scratch.bottom);
+		assert_eq!(fast, reference);
 	}
 }

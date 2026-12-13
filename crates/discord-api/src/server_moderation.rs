@@ -430,7 +430,8 @@ impl DiscordApi {
 									&format!("from:{user}"),
 									None,
 									0,
-									false,
+									model::SearchSort::Newest,
+									true,
 								)
 								.await,
 							),

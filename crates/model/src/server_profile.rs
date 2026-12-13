@@ -47,7 +47,7 @@ impl Values {
 			&& self
 				.bio
 				.as_deref()
-				.is_none_or(|text| valid_text(text, 190, true))
+				.is_none_or(|text| valid_text(text, crate::MAX_PROFILE_BIO_CHARS, true))
 			&& self
 				.pronouns
 				.as_deref()
@@ -128,7 +128,7 @@ impl Edit {
 			&& !matches!(&self.name_style,Patch::Value(style) if !style.valid())
 			&& text(&self.nick, 32, false)
 			&& !matches!(&self.nick, Patch::Value(nick) if nick.trim().is_empty())
-			&& text(&self.bio, 190, true)
+			&& text(&self.bio, crate::MAX_PROFILE_BIO_CHARS, true)
 			&& text(&self.pronouns, 40, false)
 			&& [&self.avatar, &self.banner]
 				.into_iter()
@@ -198,9 +198,9 @@ mod tests {
 			..Edit::default()
 		};
 		assert!(edit.valid() && !edit.needs_nitro());
-		edit.bio = Patch::Value("🦀".repeat(190));
+		edit.bio = Patch::Value("🦀".repeat(crate::MAX_PROFILE_BIO_CHARS));
 		assert!(edit.valid() && edit.needs_nitro());
-		edit.bio = Patch::Value("x".repeat(191));
+		edit.bio = Patch::Value("x".repeat(crate::MAX_PROFILE_BIO_CHARS + 1));
 		assert!(!edit.valid());
 		edit.bio = Patch::Null;
 		edit.avatar = Patch::Null;

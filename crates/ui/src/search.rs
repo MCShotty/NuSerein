@@ -46,15 +46,24 @@ pub struct SearchUi {
 	/// Replace IDs in an externally supplied query with names on the next frame.
 	relabel: bool,
 	search_anchor: Option<egui::Rect>,
+	input_id: Option<egui::Id>,
 	pins_trigger: Option<(u64, Id, egui::Id)>,
 	suggestion_index: usize,
-	/// The last searches as sent, with IDs rather than names, newest first; session only, like
-	/// the rest of search.
+	/// Recent searches as sent (wire IDs, newest first), bounded and persisted via preferences.
 	history: Vec<String>,
+	history_dirty: bool,
 	formats: crate::markdown::FormatCache,
+	/// Active `(generation, channel, search_request)` scope for current-page card caches.
+	results_scope: Option<(u64, Option<Id>, u64)>,
+	/// Previous-frame result card geometry, bounded to the current page's hits.
+	card_rects: std::collections::HashMap<(u64, Id, Id), (u64, egui::Rect)>,
+	/// Revealed spoiler masks for the current page, keyed by hit and excerpt hash.
+	revealed_spoilers: std::collections::HashMap<(u64, Id, Id), (u64, u32)>,
 
 	/// Bounded message shells for the current page so the chat media renderers can draw hits.
 	previews: std::collections::HashMap<Id, model::Message>,
+	/// Per-card media spoiler reveal set (bounded to 128 IDs).
+	revealed_media_spoilers: std::collections::BTreeSet<Id>,
 	/// Attachment viewer open on a result: (message, attachment).
 	viewing: Option<(Id, Id)>,
 	/// Embed image/gallery viewer open on a result: (message, attachments, active id).
@@ -65,7 +74,47 @@ pub struct SearchUi {
 	pub channel_reference_load: Option<Id>,
 }
 
+const MAX_SEARCH_HISTORY: usize = 20;
+const MAX_SEARCH_HISTORY_ENTRY_BYTES: usize = 256;
+const MAX_SEARCH_HISTORY_TOTAL_BYTES: usize = 4096;
+const MAX_REVEALED_SPOILERS: usize = 128;
+
 impl SearchUi {
+	pub(super) fn has_focus(&self, ctx: &egui::Context) -> bool {
+		self.open
+			&& (self.filters_open
+				|| self.filter_draft.is_some()
+				|| self
+					.input_id
+					.is_some_and(|id| ctx.memory(|m| m.has_focus(id))))
+	}
+	pub fn history(&self) -> &[String] {
+		&self.history
+	}
+	pub fn set_history(&mut self, entries: Vec<String>) {
+		self.history.clear();
+		let mut total = 0usize;
+		for entry in entries {
+			let trimmed = entry.trim();
+			if trimmed.is_empty()
+				|| trimmed.len() > MAX_SEARCH_HISTORY_ENTRY_BYTES
+				|| self.history.iter().any(|known| known == trimmed)
+			{
+				continue;
+			}
+			if self.history.len() >= MAX_SEARCH_HISTORY
+				|| total + trimmed.len() > MAX_SEARCH_HISTORY_TOTAL_BYTES
+			{
+				break;
+			}
+			total += trimmed.len();
+			self.history.push(trimmed.to_owned());
+		}
+		self.history_dirty = false;
+	}
+	pub fn take_history_dirty(&mut self) -> bool {
+		std::mem::take(&mut self.history_dirty)
+	}
 	/// Refocus the current query without dropping its page or scroll position.
 	pub fn focus_conversation(&mut self, channel: Id, state: &State) {
 		let retained = self.can_return_to_results(state) && state.selected == Some(channel);
@@ -184,11 +233,25 @@ impl SearchUi {
 	}
 
 	/// Per-frame bookkeeping: Escape closes, navigation resets and closed views cancel requests.
+	#[cfg(test)]
 	pub fn sync(&mut self, ctx: &egui::Context, state: &mut State, commands: &mut Vec<Command>) {
-		if self.open
+		self.sync_with_escape(ctx, state, commands, true);
+	}
+
+	pub(crate) fn sync_with_escape(
+		&mut self,
+		ctx: &egui::Context,
+		state: &mut State,
+		commands: &mut Vec<Command>,
+		allow_escape: bool,
+	) {
+		if allow_escape
+			&& self.open
 			&& self.filter_draft.is_none()
 			&& self.viewing.is_none()
 			&& self.embed_viewing.is_none()
+			&& ctx.memory(|m| m.top_modal_layer().is_none())
+			&& !egui::Popup::is_any_open(ctx)
 			&& ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
 		{
 			if self.pins {
@@ -246,6 +309,10 @@ impl SearchUi {
 			self.restricted = Default::default();
 			self.formats.retain(|_| false);
 			self.previews.clear();
+			self.revealed_media_spoilers.clear();
+			self.results_scope = None;
+			self.card_rects.clear();
+			self.revealed_spoilers.clear();
 			self.viewing = None;
 			self.embed_viewing = None;
 			self.filters_open = false;
@@ -274,6 +341,7 @@ impl SearchUi {
 			self.query = filters::display(&self.query, state, &mut self.labels);
 		}
 		self.formats.retain(on_page);
+		self.revealed_media_spoilers.retain(|id| on_page(*id));
 		self.restricted.sync(state, |id| {
 			state
 				.search
@@ -293,6 +361,31 @@ impl SearchUi {
 						.allows(state, crate::restricted::Key::hit(hit))
 				})
 		});
+		let scope = state
+			.search
+			.as_ref()
+			.map(|view| (state.generation, self.channel, view.request));
+		if self.results_scope != scope {
+			self.results_scope = scope;
+			self.card_rects.clear();
+			self.revealed_spoilers.clear();
+		}
+		let hit_on_page = |generation: u64, channel: Id, id: Id| {
+			generation == state.generation
+				&& state
+					.search
+					.as_ref()
+					.and_then(|view| view.page.as_ref())
+					.is_some_and(|page| {
+						page.hits
+							.iter()
+							.any(|hit| hit.channel == channel && hit.id == id)
+					})
+		};
+		self.card_rects
+			.retain(|&(generation, channel, id), _| hit_on_page(generation, channel, id));
+		self.revealed_spoilers
+			.retain(|&(generation, channel, id), _| hit_on_page(generation, channel, id));
 		if self.viewing.is_some_and(|(message, _)| !on_page(message)) {
 			self.viewing = None;
 		}
@@ -369,6 +462,7 @@ impl SearchUi {
 						.accessible_name(crate::i18n::translate(
 							"search-pane-search-this-conversation",
 						));
+					self.input_id = Some(input.id);
 					if self.focus {
 						input.request_focus();
 						self.focus = false;
@@ -450,21 +544,25 @@ impl SearchUi {
 			self.filters_open = false;
 		}
 	}
-	/// Keeps the four most recent distinct searches, as Discord's History lists them.
+	/// Keeps up to 20 recent distinct searches (bounded in bytes), persisted locally.
 	fn remember(&mut self, query: String) {
-		const HISTORY: usize = 4;
-		if query.is_empty() {
+		if query.is_empty() || query.len() > MAX_SEARCH_HISTORY_ENTRY_BYTES {
 			return;
 		}
 		self.history.retain(|known| *known != query);
 		self.history.insert(0, query);
-		self.history.truncate(HISTORY);
+		self.history.truncate(MAX_SEARCH_HISTORY);
+		while self.history.iter().map(String::len).sum::<usize>() > MAX_SEARCH_HISTORY_TOTAL_BYTES {
+			self.history.pop();
+		}
+		self.history_dirty = true;
 	}
 
 	/// Recent searches stay above the filter list so they remain visible in short windows.
 	fn history_suggestions(&mut self, ui: &mut egui::Ui, state: &State) -> Option<String> {
 		let colors = design::palette(ui);
 		let mut clear = false;
+		let mut remove_index: Option<usize> = None;
 		ui.horizontal(|ui| {
 			ui.add_space(10.0);
 			ui.label(
@@ -482,14 +580,47 @@ impl SearchUi {
 			});
 		});
 		let mut repeat = None;
-		for query in self.history.clone() {
-			let label = filters::display(&query, state, &mut self.labels);
-			if filters::suggestion_row(ui, "history", &label, "").clicked() {
-				repeat = Some(query);
-			}
-		}
+		let history_snapshot = self.history.clone();
+		egui::ScrollArea::vertical()
+			.id_salt("search-history-scroll")
+			.max_height(180.0)
+			.auto_shrink([false, true])
+			.show(ui, |ui| {
+				for (index, query) in history_snapshot.into_iter().enumerate() {
+					let label = filters::display(&query, state, &mut self.labels);
+					ui.push_id(("search-history-row", index), |ui| {
+						ui.horizontal(|ui| {
+							let row_w = (ui.available_width() - 26.0).max(40.0);
+							let clicked = ui
+								.allocate_ui(egui::vec2(row_w, 36.0), |ui| {
+									filters::suggestion_row(ui, "history", &label, "").clicked()
+								})
+								.inner;
+							if clicked {
+								repeat = Some(query);
+							}
+							if icons::button(
+								ui,
+								icons::Icon::Close,
+								20.0,
+								&crate::i18n::translate("search-overlays-remove-history-entry"),
+							)
+							.clicked()
+							{
+								remove_index = Some(index);
+							}
+						});
+					});
+				}
+			});
 		if clear {
 			self.history.clear();
+			self.history_dirty = true;
+		} else if let Some(index) = remove_index {
+			if index < self.history.len() {
+				self.history.remove(index);
+				self.history_dirty = true;
+			}
 		} else if repeat.is_some() {
 			self.focus = true;
 		}
@@ -501,7 +632,7 @@ impl SearchUi {
 	fn open_filters(&mut self, state: &State) {
 		let query = filters::without_partial(&self.query);
 		let query = filters::wire(query, state, &self.labels).unwrap_or_else(|_| query.to_owned());
-		self.filter_draft = Some(filters::Draft::new(&query));
+		self.filter_draft = Some(filters::Draft::new(&query, state.search_include_nsfw));
 		self.filters_open = false;
 	}
 	pub fn overlays(
@@ -518,7 +649,11 @@ impl SearchUi {
 		let mut repeat = None;
 		if let Some(draft) = &mut self.filter_draft {
 			match draft.show(ctx, state, avatars) {
-				filters::Action::Apply(query) => {
+				filters::Action::Apply {
+					query,
+					include_nsfw,
+				} => {
+					state.search_include_nsfw = include_nsfw;
 					self.query = filters::display(&query, state, &mut self.labels);
 					self.filter_draft = None;
 					submit = true;
@@ -544,10 +679,10 @@ impl SearchUi {
 				))
 				.constrain_to(bounds)
 				.show(ctx, |ui| {
-					egui::Frame::new()
-						.fill(colors.base)
+					egui::Frame::popup(ui.style())
+						.fill(colors.raised)
 						.stroke(egui::Stroke::new(1.0, colors.border))
-						.corner_radius(8)
+						.corner_radius(design::RADIUS_OVERLAY)
 						.inner_margin(10)
 						.show(ui, |ui| {
 							ui.set_width((width - 20.0).max(1.0));
@@ -630,8 +765,8 @@ impl SearchUi {
 													background,
 													egui::Shape::rect_filled(
 														row.rect,
-														6,
-														colors.raised,
+														design::RADIUS_CONTROL,
+														colors.hover,
 													),
 												);
 											}
@@ -650,6 +785,112 @@ impl SearchUi {
 										if let Some(value) = chosen {
 											let query =
 												format!("{}has:{value} ", &self.query[..start]);
+											if model::valid_search_query(&query) {
+												self.query = query;
+												self.filters_open = false;
+												self.focus = true;
+												submit = state.can_search();
+											}
+										}
+									} else if let Some((start, key, typed)) =
+										filters::active_token(&self.query)
+										&& matches!(
+											key,
+											"pinned"
+												| "author_type" | "before" | "after" | "during"
+										) {
+										let typed_lower = typed.to_lowercase();
+										let items: Vec<(String, String)> = match key {
+											"pinned" => filters::PINNED
+												.iter()
+												.copied()
+												.filter(|v| v.starts_with(typed_lower.as_str()))
+												.map(|v| (v.to_owned(), String::new()))
+												.collect(),
+											"author_type" => filters::AUTHOR_TYPES
+												.iter()
+												.copied()
+												.filter(|v| v.starts_with(typed_lower.as_str()))
+												.map(|v| (v.to_owned(), String::new()))
+												.collect(),
+											_ => filters::date_suggestions(typed),
+										};
+										ui.label(
+											design::semibold(
+												ui,
+												crate::i18n::translate_if_key(match key {
+													"pinned" => "search-filters-pinned-heading",
+													"author_type" => {
+														"search-filters-author-type-heading"
+													}
+													_ => "search-date-heading",
+												}),
+												12.0,
+											)
+											.color(colors.muted),
+										);
+										let down = ctx.input_mut(|i| {
+											i.consume_key(
+												egui::Modifiers::NONE,
+												egui::Key::ArrowDown,
+											)
+										});
+										let up = ctx.input_mut(|i| {
+											i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)
+										});
+										if down {
+											self.suggestion_index =
+												self.suggestion_index.saturating_add(1);
+										}
+										if up {
+											self.suggestion_index =
+												self.suggestion_index.saturating_sub(1);
+										}
+										self.suggestion_index = self
+											.suggestion_index
+											.min(items.len().saturating_sub(1));
+										let enter = !self.ime_frame
+											&& ctx.input_mut(|i| {
+												i.consume_key(
+													egui::Modifiers::NONE,
+													egui::Key::Enter,
+												)
+											});
+										let mut chosen = None;
+										for (index, (value, detail)) in items.iter().enumerate() {
+											let selected = index == self.suggestion_index;
+											let background = ui.painter().add(egui::Shape::Noop);
+											let row =
+												filters::suggestion_row(ui, key, value, detail);
+											if selected && !row.hovered() {
+												ui.painter().set(
+													background,
+													egui::Shape::rect_filled(
+														row.rect,
+														6,
+														colors.raised,
+													),
+												);
+											}
+											if row.clicked() || (enter && selected) {
+												chosen = Some(value.clone());
+											}
+										}
+										if items.is_empty() {
+											ui.label(crate::i18n::translate_if_key(
+												if matches!(key, "before" | "after" | "during") {
+													"search-date-hint-format"
+												} else {
+													"search-overlays-no-matching-content-types"
+												},
+											));
+											if enter {
+												submit = true;
+											}
+										}
+										if let Some(value) = chosen {
+											let query =
+												format!("{}{key}:{value} ", &self.query[..start]);
 											if model::valid_search_query(&query) {
 												self.query = query;
 												self.filters_open = false;
@@ -972,16 +1213,11 @@ impl SearchUi {
 			.constrain_to(bounds)
 			.interactable(true)
 			.show(&ctx, |ui| {
-				egui::Frame::new()
+				egui::Frame::popup(ui.style())
 					.fill(colors.sidebar)
 					.stroke(egui::Stroke::new(1.0, colors.border))
-					.corner_radius(8)
-					.shadow(egui::epaint::Shadow {
-						offset: [0, 8],
-						blur: 24,
-						spread: 0,
-						color: egui::Color32::from_black_alpha(96),
-					})
+					.corner_radius(design::RADIUS_OVERLAY)
+					.inner_margin(0)
 					.show(ui, |ui| {
 						ui.set_width(width);
 						ui.set_max_height(max_height);
@@ -990,8 +1226,8 @@ impl SearchUi {
 						egui::Frame::new()
 							.fill(colors.base)
 							.corner_radius(egui::CornerRadius {
-								nw: 8,
-								ne: 8,
+								nw: design::RADIUS_OVERLAY,
+								ne: design::RADIUS_OVERLAY,
 								..Default::default()
 							})
 							.inner_margin(egui::Margin::symmetric(16, 0))
@@ -1148,14 +1384,15 @@ impl SearchUi {
 		let mut older_pins = false;
 		let mut reload_pins = false;
 		let mut target = None;
+		let mut unpin = None;
 		ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
 		if !allowed {
-			ui.label(
-				RichText::new(crate::i18n::translate(
+			design::notice(
+				ui,
+				design::Level::Info,
+				&crate::i18n::translate(
 					"search-pins-content-pinned-messages-are-unavailable-while-disconnected-or-without-channel-ac",
-				))
-				.small()
-				.color(colors.muted),
+				),
 			);
 		}
 		if let Some(view) = state
@@ -1164,20 +1401,24 @@ impl SearchUi {
 			.filter(|view| view.pins && Some(view.channel) == state.selected)
 		{
 			if view.loading {
-				ui.label(
-					RichText::new(crate::i18n::translate_if_key(
-						if view.pin_before.is_some() {
-							"search-pins-content-loading-older-pins"
-						} else {
-							"search-pins-content-loading-pinned-messages"
-						},
-					))
-					.small()
-					.color(colors.muted),
-				);
+				ui.horizontal(|ui| {
+					ui.spacing_mut().item_spacing.x = 8.0;
+					ui.add(design::Busy::new());
+					ui.label(
+						RichText::new(crate::i18n::translate_if_key(
+							if view.pin_before.is_some() {
+								"search-pins-content-loading-older-pins"
+							} else {
+								"search-pins-content-loading-pinned-messages"
+							},
+						))
+						.size(13.0)
+						.color(colors.muted),
+					);
+				});
 			}
 			if let Some(error) = view.error {
-				ui.label(RichText::new(error).color(colors.danger));
+				design::notice(ui, design::Level::Error, error);
 			}
 			if view.changed && view.error.is_none() {
 				design::notice(
@@ -1187,12 +1428,13 @@ impl SearchUi {
 				);
 			}
 			if (view.changed || (view.error.is_some() && view.pin_before.is_none()))
-				&& ui
-					.add_enabled(
-						allowed && !view.loading,
-						egui::Button::new(crate::i18n::translate("search-pane-reload-pins")),
-					)
-					.clicked()
+				&& design::compact_button_enabled(
+					ui,
+					allowed && !view.loading,
+					&crate::i18n::translate("search-pane-reload-pins"),
+					design::ButtonKind::Outline,
+				)
+				.clicked()
 			{
 				reload_pins = true;
 			}
@@ -1205,15 +1447,15 @@ impl SearchUi {
 			{
 				older_pins = ui
 					.push_id("older-pins", |ui| {
-						ui.add_enabled(
+						design::compact_button_enabled(
+							ui,
 							allowed && !view.loading,
-							egui::Button::new(crate::i18n::translate_if_key(
-								&(if retry {
-									crate::i18n::translate("search-pins-content-retry-older-pins")
-								} else {
-									crate::i18n::translate("search-pins-content-older-pins")
-								}),
-							)),
+							&crate::i18n::translate(if retry {
+								"search-pins-content-retry-older-pins"
+							} else {
+								"search-pins-content-older-pins"
+							}),
+							design::ButtonKind::Outline,
 						)
 					})
 					.inner
@@ -1239,6 +1481,7 @@ impl SearchUi {
 									media,
 									profile,
 									&mut target,
+									Some(&mut unpin),
 								);
 							});
 						}
@@ -1260,6 +1503,11 @@ impl SearchUi {
 			commands.push(command);
 		}
 		if reload_pins && let Some(command) = state.request_pins() {
+			commands.push(command);
+		}
+		if let Some((channel, message)) = unpin
+			&& let Some(command) = state.prepare_unpin_hit(channel, message)
+		{
 			commands.push(command);
 		}
 		if let Some(target) = target
@@ -1379,6 +1627,23 @@ impl SearchUi {
 							&mut self.hide_highlight,
 							crate::i18n::translate("search-pane-hide-matching-text-highlight"),
 						);
+						let mut include_nsfw = state.search_include_nsfw;
+						ui.checkbox(
+							&mut include_nsfw,
+							crate::i18n::translate("search-pane-include-nsfw"),
+						);
+						if include_nsfw != state.search_include_nsfw {
+							state.search_include_nsfw = include_nsfw;
+							if let Some(query) = state
+								.search
+								.as_ref()
+								.filter(|view| !view.pins)
+								.map(|view| view.query.clone())
+								&& let Some(command) = state.request_search(query, None)
+							{
+								commands.push(command);
+							}
+						}
 					});
 					let sort_label = crate::i18n::translate("search-pane-sort");
 					let sort = chip(
@@ -1390,21 +1655,24 @@ impl SearchUi {
 						},
 					);
 					egui::Popup::menu(&sort).show(|ui| {
-						// Discord sorts every match, so Oldest starts at the very first message and
-						// its last page holds the most recent one.
-						let mut oldest = state.search_oldest;
+						let mut current_sort = state.search_sort;
 						ui.radio_value(
-							&mut oldest,
-							false,
+							&mut current_sort,
+							model::SearchSort::Newest,
 							crate::i18n::translate("search-pane-newest-first"),
 						);
 						ui.radio_value(
-							&mut oldest,
-							true,
+							&mut current_sort,
+							model::SearchSort::Oldest,
 							crate::i18n::translate("search-pane-oldest-first"),
 						);
-						if oldest != state.search_oldest {
-							state.search_oldest = oldest;
+						ui.radio_value(
+							&mut current_sort,
+							model::SearchSort::Relevant,
+							crate::i18n::translate("search-pane-most-relevant"),
+						);
+						if current_sort != state.search_sort {
+							state.search_sort = current_sort;
 							if let Some(query) = state
 								.search
 								.as_ref()
@@ -1549,6 +1817,7 @@ impl SearchUi {
 									&mut media,
 									profile,
 									&mut target,
+									None,
 								);
 							});
 						}
@@ -1961,7 +2230,8 @@ impl SearchUi {
 			|| preview.content != hit.excerpt
 			|| preview.attachments != hit.attachments
 			|| preview.embeds != hit.embeds
-			|| crate::embeds::has_media_spoilers(preview)
+			|| (crate::embeds::has_media_spoilers(preview)
+				&& !self.revealed_media_spoilers.contains(&id))
 		{
 			return None;
 		}
@@ -1988,14 +2258,16 @@ impl SearchUi {
 			.previews
 			.entry(hit.id)
 			.or_insert_with(|| model::Message {
-				reply_preview: None,
+				reply_preview: hit.reply_preview.clone(),
+				forward_origin: None,
+				call: None,
 				poll: None,
-				sticker_items: Vec::new(),
+				sticker_items: hit.sticker_items.clone(),
 				flags: 0,
 				ephemeral: false,
 				components: vec![],
 				application_id: None,
-				reactions: None,
+				reactions: (!hit.reactions.is_empty()).then(|| hit.reactions.clone()),
 				id: hit.id,
 				channel: hit.channel,
 				author: hit.author.clone(),
@@ -2005,14 +2277,15 @@ impl SearchUi {
 				mentions: hit.mentions.clone(),
 				mention_roles: vec![],
 				mention_everyone: false,
+				tts: false,
 				suppress_notifications: false,
 				edited: false,
 				edited_at: None,
 				revision: 0,
 				nonce: None,
-				reply_to: None,
+				reply_to: hit.reply_to,
 				kind: 0,
-				reply_deleted: false,
+				reply_deleted: hit.reply_deleted,
 				interaction: None,
 				forwarded: hit.forwarded,
 				unsupported: false,
@@ -2031,6 +2304,11 @@ impl SearchUi {
 		preview.embeds.clone_from(&hit.embeds);
 		preview.embeds_suppressed = hit.embeds_suppressed;
 		preview.forwarded = hit.forwarded;
+		preview.sticker_items.clone_from(&hit.sticker_items);
+		preview.reactions = (!hit.reactions.is_empty()).then(|| hit.reactions.clone());
+		preview.reply_to = hit.reply_to;
+		preview.reply_deleted = hit.reply_deleted;
+		preview.reply_preview.clone_from(&hit.reply_preview);
 	}
 	#[allow(clippy::too_many_arguments)]
 	fn result_card(
@@ -2043,6 +2321,7 @@ impl SearchUi {
 		media: &mut MediaUi<'_>,
 		profile: &mut crate::profiles::ProfileSession,
 		target: &mut Option<Id>,
+		unpin: Option<&mut Option<(Id, Id)>>,
 	) {
 		let colors = design::palette(ui);
 		let author_name = if hit.author.webhook {
@@ -2053,6 +2332,7 @@ impl SearchUi {
 				.flatten()
 				.unwrap_or_else(|| state.user_display_name(&hit.author))
 		};
+		let card_key = (state.generation, hit.channel, hit.id);
 		if state.user_content_restriction(hit.author.id).is_some() {
 			let key = crate::restricted::Key::hit(hit);
 			let visible = egui::Frame::new()
@@ -2063,6 +2343,8 @@ impl SearchUi {
 				.inner;
 			if !visible {
 				self.previews.remove(&hit.id);
+				self.card_rects.remove(&card_key);
+				self.revealed_spoilers.remove(&card_key);
 				if self.viewing.is_some_and(|(id, _)| id == hit.id) {
 					self.viewing = None;
 				}
@@ -2110,7 +2392,7 @@ impl SearchUi {
 			.scope_id()
 			.with(("card", state.generation, hit.channel, hit.id));
 		let frame_nr = ui.ctx().cumulative_frame_nr();
-		let previous = ui.data(|data| data.get_temp::<(u64, egui::Rect)>(card_id));
+		let previous = self.card_rects.get(&card_key).copied();
 		let background = previous
 			.filter(|(seen, rect)| frame_nr.saturating_sub(*seen) <= 1 && ui.is_rect_visible(*rect))
 			.map(|(_, rect)| ui.interact(rect, card_id, egui::Sense::click()));
@@ -2132,7 +2414,7 @@ impl SearchUi {
 			});
 		}
 		let frame = egui::Frame::new()
-			.fill(if hot { colors.raised } else { colors.base })
+			.fill(if hot { colors.hover } else { colors.raised })
 			.stroke(egui::Stroke::new(
 				1.0,
 				if background.as_ref().is_some_and(egui::Response::has_focus) {
@@ -2141,29 +2423,81 @@ impl SearchUi {
 					colors.border
 				},
 			))
-			.corner_radius(8)
-			.inner_margin(egui::Margin::symmetric(10, 8))
+			.corner_radius(design::RADIUS_CONTROL)
+			.inner_margin(egui::Margin::symmetric(12, 10))
 			.show(ui, |ui| {
 				ui.set_width(ui.available_width());
+				if hit.reply_preview.is_some() || hit.reply_deleted || hit.reply_to.is_some() {
+					ui.horizontal(|ui| {
+						ui.spacing_mut().item_spacing.x = 4.0;
+						icons::inline(ui, icons::Icon::Reply, 12.0, colors.muted);
+						let summary = if let Some(preview) = hit.reply_preview.as_ref() {
+							let replied = preview.message();
+							let replied_name = state
+								.member_nickname(hit.channel, replied.author.id)
+								.flatten()
+								.unwrap_or_else(|| state.user_display_name(&replied.author));
+							let snippet = replied.content.trim();
+							if snippet.is_empty() {
+								format!(
+									"@{replied_name}: {}",
+									crate::i18n::translate("search-result-reply-attachment")
+								)
+							} else {
+								format!("@{replied_name}: {snippet}")
+							}
+						} else if hit.reply_deleted {
+							crate::i18n::translate("search-result-reply-deleted")
+						} else {
+							crate::i18n::translate("search-result-reply-reference")
+						};
+						ui.add(
+							egui::Label::new(RichText::new(summary).size(11.5).color(colors.muted))
+								.truncate(),
+						);
+					});
+					ui.add_space(2.0);
+				}
 				ui.horizontal_top(|ui| {
-					ui.spacing_mut().item_spacing.x = 8.0;
+					ui.spacing_mut().item_spacing.x = 10.0;
 					avatars.show_plain(ui, &hit.author, 32.0, state.demo);
 					ui.vertical(|ui| {
 						ui.set_width(ui.available_width());
-						ui.spacing_mut().item_spacing.y = 2.0;
+						ui.spacing_mut().item_spacing.y = 3.0;
 						let width = ui.available_width().max(0.0);
 						let compact = width < 250.0;
+						let stamp = if hit.id.0 >= (1 << 22) {
+							let seconds = ((hit.id.0 >> 22) + 1_420_070_400_000) / 1000;
+							time::OffsetDateTime::from_unix_timestamp(seconds as i64)
+								.ok()
+								.map(sent_at)
+						} else {
+							None
+						};
 						// The header reserves one row, not the remaining height of the result.
 						ui.allocate_ui_with_layout(
-							egui::vec2(width, 24.0),
+							egui::vec2(width, 28.0),
 							egui::Layout::right_to_left(egui::Align::Center),
 							|ui| {
+								if let Some(unpin_out) = unpin
+									&& state.can_unpin_hit(hit.channel, hit.id)
+								{
+									let label = crate::i18n::translate("search-pins-unpin");
+									if icons::button(ui, icons::Icon::Close, 22.0, &label).clicked()
+									{
+										*unpin_out = Some((hit.channel, hit.id));
+									}
+								}
 								if jumpable {
 									let label = crate::i18n::translate("search-result-jump");
 									let jump = if compact {
-										icons::button(ui, icons::Icon::ArrowRight, 24.0, &label)
+										icons::button(ui, icons::Icon::ArrowRight, 26.0, &label)
 									} else {
-										ui.small_button(label)
+										design::compact_button(
+											ui,
+											&label,
+											design::ButtonKind::Outline,
+										)
 									};
 									if jump.clicked() {
 										*target = Some(hit.id);
@@ -2172,6 +2506,7 @@ impl SearchUi {
 								ui.with_layout(
 									egui::Layout::left_to_right(egui::Align::Center),
 									|ui| {
+										ui.spacing_mut().item_spacing.x = 6.0;
 										crate::name_styles::in_row(
 											background
 												.as_ref()
@@ -2190,33 +2525,36 @@ impl SearchUi {
 															hit.author.webhook,
 															&[],
 														),
-														colors.base,
+														colors.raised,
 													),
 													egui::Sense::hover(),
 													0.0,
 												)
 											},
 										);
+										if !compact && let Some(stamp) = &stamp {
+											ui.add(
+												egui::Label::new(
+													RichText::new(stamp)
+														.size(12.0)
+														.color(colors.muted),
+												)
+												.truncate(),
+											)
+											.on_hover_text(stamp);
+										}
 									},
 								);
 							},
 						);
-						if hit.id.0 >= (1 << 22) {
-							let seconds = ((hit.id.0 >> 22) + 1_420_070_400_000) / 1000;
-							if let Ok(utc) =
-								time::OffsetDateTime::from_unix_timestamp(seconds as i64)
-							{
-								let stamp = sent_at(utc);
-								let label = egui::Label::new(
-									RichText::new(&stamp).size(11.0).color(colors.muted),
-								);
-								ui.add(if compact {
-									label.truncate()
-								} else {
-									label.wrap()
-								})
-								.on_hover_text(stamp);
-							}
+						if compact && let Some(stamp) = &stamp {
+							ui.add(
+								egui::Label::new(
+									RichText::new(stamp).size(12.0).color(colors.muted),
+								)
+								.truncate(),
+							)
+							.on_hover_text(stamp);
 						}
 
 						if hit.forwarded {
@@ -2233,8 +2571,12 @@ impl SearchUi {
 								);
 							});
 						}
-						let id = ui.scope_id().with(("search-spoilers", &hit.excerpt));
-						let mut revealed = ui.data(|data| data.get_temp::<u32>(id).unwrap_or(0));
+						let excerpt_hash = excerpt_hash(&hit.excerpt);
+						let mut revealed = self
+							.revealed_spoilers
+							.get(&card_key)
+							.filter(|(hash, _)| *hash == excerpt_hash)
+							.map_or(0, |(_, mask)| *mask);
 						let mut surface = crate::select::Surface::new(ui, "search-result");
 						let source = crate::mentions::MentionSource {
 							state,
@@ -2263,22 +2605,74 @@ impl SearchUi {
 							crate::design::MessageCardSurface::Opaque,
 						);
 						if revealed != 0 {
-							ui.data_mut(|data| data.insert_temp(id, revealed));
+							if !self.revealed_spoilers.contains_key(&card_key)
+								&& self.revealed_spoilers.len() >= model::SEARCH_PAGE_SIZE
+							{
+								self.revealed_spoilers.clear();
+							}
+							self.revealed_spoilers
+								.insert(card_key, (excerpt_hash, revealed));
+						} else {
+							self.revealed_spoilers.remove(&card_key);
+						}
+						if !hit.sticker_items.is_empty() {
+							ui.add_space(4.0);
+							ui.horizontal_wrapped(|ui| {
+								ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+								for sticker in hit.sticker_items.iter().take(4) {
+									egui::Frame::new()
+										.fill(colors.raised)
+										.stroke(egui::Stroke::new(1.0, colors.border))
+										.corner_radius(6)
+										.inner_margin(egui::Margin::symmetric(8, 3))
+										.show(ui, |ui| {
+											ui.horizontal(|ui| {
+												ui.spacing_mut().item_spacing.x = 4.0;
+												icons::inline(
+													ui,
+													icons::Icon::Smile,
+													13.0,
+													colors.muted,
+												);
+												ui.label(
+													RichText::new(&sticker.name)
+														.size(12.0)
+														.color(colors.text),
+												);
+											});
+										});
+								}
+							});
 						}
 						if !hit.attachments.is_empty() || !hit.embeds.is_empty() {
 							ui.add_space(4.0);
 							self.shell(hit);
-							let preview = &self.previews[&hit.id];
-							if crate::embeds::has_media_spoilers(preview) {
-								ui.label(
-									RichText::new(crate::i18n::translate(
-										"search-result-card-spoiler-media-open-the-message-to-reveal-it",
+							let has_spoilers =
+								crate::embeds::has_media_spoilers(&self.previews[&hit.id]);
+							let spoiler_revealed = self.revealed_media_spoilers.contains(&hit.id);
+							if has_spoilers && !spoiler_revealed {
+								if ui
+									.small_button(crate::i18n::translate(
+										"search-result-card-reveal-spoiler",
 									))
-									.small()
-									.italics()
-									.color(colors.muted),
-								);
+									.clicked()
+								{
+									if self.revealed_media_spoilers.len() >= MAX_REVEALED_SPOILERS {
+										self.revealed_media_spoilers.pop_first();
+									}
+									self.revealed_media_spoilers.insert(hit.id);
+								}
 							} else {
+								if has_spoilers
+									&& ui
+										.small_button(crate::i18n::translate(
+											"search-result-card-hide-spoiler",
+										))
+										.clicked()
+								{
+									self.revealed_media_spoilers.remove(&hit.id);
+								}
+								let preview = &self.previews[&hit.id];
 								let previous_origin = media.video.rendering;
 								media.video.rendering = crate::video::Origin::Search;
 								if !preview.embeds.is_empty() {
@@ -2328,6 +2722,44 @@ impl SearchUi {
 								media.video.rendering = previous_origin;
 							}
 						}
+						if !hit.reactions.is_empty() {
+							ui.add_space(4.0);
+							ui.horizontal_wrapped(|ui| {
+								ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+								for reaction in hit.reactions.iter().take(12) {
+									let fill = if reaction.me {
+										colors.accent.gamma_multiply(0.2)
+									} else {
+										colors.raised
+									};
+									let stroke = if reaction.me {
+										colors.accent
+									} else {
+										colors.border
+									};
+									egui::Frame::new()
+										.fill(fill)
+										.stroke(egui::Stroke::new(1.0, stroke))
+										.corner_radius(6)
+										.inner_margin(egui::Margin::symmetric(6, 2))
+										.show(ui, |ui| {
+											ui.label(
+												RichText::new(format!(
+													"{} {}",
+													reaction.emoji.label(),
+													reaction.count
+												))
+												.size(12.0)
+												.color(if reaction.me {
+													colors.text_strong
+												} else {
+													colors.text
+												}),
+											);
+										});
+								}
+							});
+						}
 						surface.finish(ui);
 					});
 				});
@@ -2345,7 +2777,17 @@ impl SearchUi {
 			}) {
 			*target = Some(hit.id);
 		}
-		ui.data_mut(|data| data.insert_temp(card_id, (frame_nr, frame.response.rect)));
+		if !self.card_rects.contains_key(&card_key)
+			&& self.card_rects.len() >= model::SEARCH_PAGE_SIZE
+		{
+			self.card_rects
+				.retain(|_, (seen, _)| frame_nr.saturating_sub(*seen) <= 1);
+			if self.card_rects.len() >= model::SEARCH_PAGE_SIZE {
+				self.card_rects.clear();
+			}
+		}
+		self.card_rects
+			.insert(card_key, (frame_nr, frame.response.rect));
 	}
 }
 
@@ -2356,6 +2798,13 @@ const PAGER_HEIGHT: f32 = 50.0;
 /// Discord-style send time: "Today at 14:18", "Yesterday at 23:17", or the full date.
 fn sent_at(utc: time::OffsetDateTime) -> String {
 	crate::local_time::calendar(utc)
+}
+
+fn excerpt_hash(excerpt: &str) -> u64 {
+	use std::hash::{Hash, Hasher};
+	let mut hasher = std::collections::hash_map::DefaultHasher::new();
+	excerpt.hash(&mut hasher);
+	hasher.finish()
 }
 
 /// Shared download, audio and video controllers borrowed from the timeline for one frame.
@@ -2443,19 +2892,12 @@ fn chip(ui: &mut egui::Ui, chip: Chip<'_>) -> egui::Response {
 	let painter = ui.painter();
 	painter.rect(
 		rect,
-		8,
+		design::RADIUS_CONTROL,
 		fill,
 		egui::Stroke::new(1.0, colors.border),
 		egui::StrokeKind::Inside,
 	);
-	if response.has_focus() {
-		painter.rect_stroke(
-			rect.expand(2.0),
-			10,
-			egui::Stroke::new(2.0, colors.accent),
-			egui::StrokeKind::Outside,
-		);
-	}
+	design::focus_outline(ui, &response, design::RADIUS_CONTROL);
 	let mut x = rect.left() + padding;
 	let icon_rect = |x: f32| {
 		egui::Rect::from_center_size(
@@ -2523,13 +2965,14 @@ fn page_button(ui: &mut egui::Ui, page: u32, current: bool) -> egui::Response {
 		ui.painter()
 			.circle_filled(rect.center(), 15.0, colors.hover);
 	}
+	design::focus_outline(ui, &response, 15);
 	ui.painter().text(
 		rect.center(),
 		egui::Align2::CENTER_CENTER,
 		label,
 		egui::FontId::new(14.0, design::semibold_family(ui.ctx())),
 		if current {
-			egui::Color32::WHITE
+			colors.accent_text
 		} else if hot {
 			colors.text_strong
 		} else {
@@ -2555,6 +2998,7 @@ fn page_gap(ui: &mut egui::Ui) -> egui::Response {
 		ui.painter()
 			.circle_filled(rect.center(), 15.0, colors.hover);
 	}
+	design::focus_outline(ui, &response, 15);
 	ui.painter().text(
 		rect.center(),
 		egui::Align2::CENTER_CENTER,
@@ -2716,6 +3160,11 @@ mod tests {
 			embeds: vec![],
 			embeds_suppressed: false,
 			forwarded: false,
+			reactions: vec![],
+			sticker_items: vec![],
+			reply_to: None,
+			reply_deleted: false,
+			reply_preview: None,
 		};
 		state.request_search("has:video".into(), None).unwrap();
 		let mut search = SearchUi {
@@ -2788,6 +3237,11 @@ mod tests {
 				embeds: vec![],
 				embeds_suppressed: false,
 				forwarded: false,
+				reactions: vec![],
+				sticker_items: vec![],
+				reply_to: None,
+				reply_deleted: false,
+				reply_preview: None,
 			};
 			let mut view = SearchUi {
 				pins,
@@ -2834,6 +3288,7 @@ mod tests {
 						},
 						&mut crate::profiles::ProfileSession::default(),
 						&mut None,
+						None,
 					);
 					view.viewer(ui, &state, &mut avatars, &mut download);
 				},
@@ -3091,6 +3546,9 @@ mod tests {
 				gateway_connected: true,
 				selected: Some(Id(1)),
 				channels: vec![model::Channel {
+					topic: None,
+					rate_limit_per_user: 0,
+					user_limit: 0,
 					id: Id(1),
 					guild: None,
 					parent_id: None,
@@ -3103,6 +3561,8 @@ mod tests {
 					message_count: None,
 					icon: None,
 					last_message: None,
+					nsfw: false,
+					last_pin_timestamp: None,
 				}],
 				..State::default()
 			};
@@ -3239,6 +3699,11 @@ mod tests {
 						embeds: vec![],
 						embeds_suppressed: false,
 						forwarded: false,
+						reactions: vec![],
+						sticker_items: vec![],
+						reply_to: None,
+						reply_deleted: false,
+						reply_preview: None,
 					}],
 					total: 1,
 					partial: continuation.is_some(),
@@ -3363,7 +3828,7 @@ mod tests {
 		};
 		let searched = |commands: &[Command]| {
 			commands.iter().find_map(|command| match command {
-				Command::Search { query, oldest, .. } => Some((query.clone(), *oldest)),
+				Command::Search { query, sort, .. } => Some((query.clone(), *sort)),
 				_ => None,
 			})
 		};
@@ -3372,8 +3837,11 @@ mod tests {
 		view.filters_open = true;
 		frame(&mut view, &mut state, false);
 		let (commands, _) = frame(&mut view, &mut state, true);
-		let (query, oldest) = searched(&commands).expect("picking a user searches");
-		assert!(query.starts_with("from:") && !oldest, "{query}");
+		let (query, sort) = searched(&commands).expect("picking a user searches");
+		assert!(
+			query.starts_with("from:") && sort == model::SearchSort::Newest,
+			"{query}"
+		);
 		// History keeps the ID that was searched, not the name it shows.
 		assert_eq!(view.history[0], query.trim());
 		// has: — the type list, then an immediate search.
@@ -3395,11 +3863,17 @@ mod tests {
 		let (commands, _) = frame(&mut view, &mut state, true);
 		assert!(searched(&commands).is_none());
 		assert!(view.query_error.is_some() && view.filters_open);
-		// History: the newest four distinct searches, shown under the filter list.
+		// History: bounded to MAX_SEARCH_HISTORY (20), deduplicated, newest first.
+		view.history.clear();
 		for query in ["one", "two", "three", "two", "four", "five"] {
 			view.remember(query.into());
 		}
-		assert_eq!(view.history, ["five", "four", "two", "three"]);
+		assert_eq!(view.history, ["five", "four", "two", "three", "one"]);
+		for idx in 0..25 {
+			view.remember(format!("entry-{idx}"));
+		}
+		assert_eq!(view.history.len(), MAX_SEARCH_HISTORY);
+		assert_eq!(view.history[0], "entry-24");
 		view.query.clear();
 		view.query_error = None;
 		view.filters_open = true;
@@ -3408,15 +3882,21 @@ mod tests {
 			painted.iter().any(|text| text == "History"),
 			"visible labels: {painted:?}"
 		);
-		assert!(painted.iter().any(|text| text == "five"));
+		assert!(painted.iter().any(|text| text == "entry-24"));
 		assert!(
 			painted.iter().any(|text| text == "More filters"),
 			"visible labels: {painted:?}"
 		);
-		// Oldest is sent to Discord with the search, not applied to one page.
-		state.search_oldest = true;
+		// Sort mode is sent to Discord with the search, not applied to one page.
+		state.search_sort = model::SearchSort::Oldest;
 		let command = state.request_search("synthetic".into(), None).unwrap();
-		assert!(matches!(command, Command::Search { oldest: true, .. }));
+		assert!(matches!(
+			command,
+			Command::Search {
+				sort: model::SearchSort::Oldest,
+				..
+			}
+		));
 		let Command::Search { request, .. } = command else {
 			unreachable!()
 		};
@@ -3433,8 +3913,18 @@ mod tests {
 		assert!(matches!(
 			state.request_search_page(2),
 			Some(Command::Search {
-				oldest: true,
+				sort: model::SearchSort::Oldest,
 				offset: 50,
+				..
+			})
+		));
+		state.search_sort = model::SearchSort::Relevant;
+		state.search_include_nsfw = true;
+		assert!(matches!(
+			state.request_search("synthetic".into(), None),
+			Some(Command::Search {
+				sort: model::SearchSort::Relevant,
+				include_nsfw: true,
 				..
 			})
 		));
@@ -3474,6 +3964,9 @@ mod tests {
 				..State::default()
 			};
 			state.channels.push(model::Channel {
+				topic: None,
+				rate_limit_per_user: 0,
+				user_limit: 0,
 				id: Id(1),
 				guild: None,
 				parent_id: None,
@@ -3486,6 +3979,8 @@ mod tests {
 				message_count: None,
 				icon: None,
 				last_message: None,
+				nsfw: false,
+				last_pin_timestamp: None,
 			});
 			let ctx = egui::Context::default();
 			let mut view = SearchUi {
@@ -3545,6 +4040,9 @@ mod tests {
 	#[test]
 	fn search_results_resolve_payload_mentions_and_queue_unknown_channels() {
 		let channel = model::Channel {
+			topic: None,
+			rate_limit_per_user: 0,
+			user_limit: 0,
 			id: Id(1),
 			guild: Some(Id(10)),
 			parent_id: None,
@@ -3557,6 +4055,8 @@ mod tests {
 			message_count: None,
 			icon: None,
 			last_message: None,
+			nsfw: false,
+			last_pin_timestamp: None,
 		};
 		let user = model::User {
 			member_avatar: None,
@@ -3588,6 +4088,11 @@ mod tests {
 			}],
 			embeds_suppressed: false,
 			forwarded: false,
+			reactions: vec![],
+			sticker_items: vec![],
+			reply_to: None,
+			reply_deleted: false,
+			reply_preview: None,
 		};
 		let ctx = egui::Context::default();
 		let mut view = SearchUi {
@@ -3615,6 +4120,7 @@ mod tests {
 						},
 						&mut crate::profiles::ProfileSession::default(),
 						&mut None,
+						None,
 					);
 				},
 			);
@@ -3675,6 +4181,11 @@ mod tests {
 			}],
 			embeds_suppressed: false,
 			forwarded: true,
+			reactions: vec![],
+			sticker_items: vec![],
+			reply_to: None,
+			reply_deleted: false,
+			reply_preview: None,
 		};
 		let hit = make_hit();
 		state.search = Some(client_core::search::SearchView {
@@ -3683,7 +4194,8 @@ mod tests {
 			guild: None,
 			query: String::new(),
 			before: None,
-			oldest: false,
+			sort: model::SearchSort::Newest,
+			include_nsfw: false,
 			offset: 0,
 			total: Some(1),
 			pin_before: None,
@@ -3740,6 +4252,7 @@ mod tests {
 					},
 					&mut profile,
 					&mut None,
+					None,
 				);
 				download.view_embed(hit.id, &media);
 				view.viewer(ui, &state, &mut avatars, &mut download);
@@ -3760,5 +4273,142 @@ mod tests {
 			"SearchUi must open embed lightbox locally for hits outside state.timeline"
 		);
 		assert!(download.embed_view_request.is_none());
+	}
+
+	#[test]
+	fn unread_pins_indicator_tracks_last_pin_timestamp_and_bounds_entries() {
+		let mut state = test_support::demo_state();
+		let channel_id = state.selected.unwrap();
+		let mut ui = crate::MessagingUi::default();
+
+		// No last_pin_timestamp means no unread pins indicator.
+		state
+			.channels
+			.iter_mut()
+			.find(|c| c.id == channel_id)
+			.unwrap()
+			.last_pin_timestamp = None;
+		assert!(!ui.has_unread_pins(state.channel(channel_id).unwrap()));
+
+		// A channel with a pin timestamp newer than viewed shows unread pins.
+		let pin_ts_ns = 1_750_000_000_000_000_000i128;
+		state
+			.channels
+			.iter_mut()
+			.find(|c| c.id == channel_id)
+			.unwrap()
+			.last_pin_timestamp = Some(pin_ts_ns);
+		assert!(ui.has_unread_pins(state.channel(channel_id).unwrap()));
+
+		// Marking pins viewed clears the indicator and marks persistence dirty.
+		ui.mark_pins_viewed(channel_id, &state);
+		assert!(ui.take_pins_viewed_dirty());
+		assert!(!ui.has_unread_pins(state.channel(channel_id).unwrap()));
+
+		// A newer pin later re-triggers the indicator.
+		let newer_ns = (ui.pins_viewed_entries()[0].1 as i128 + 10_000) * 1_000_000;
+		state
+			.channels
+			.iter_mut()
+			.find(|c| c.id == channel_id)
+			.unwrap()
+			.last_pin_timestamp = Some(newer_ns);
+		assert!(ui.has_unread_pins(state.channel(channel_id).unwrap()));
+
+		// Persisted entries stay strictly bounded to 128 channels.
+		ui.set_pins_viewed_at((1..=200u64).map(|i| (i, i as i64 * 1000)).collect());
+		assert_eq!(ui.pins_viewed_entries().len(), 128);
+	}
+
+	#[test]
+	fn card_rects_and_spoilers_stay_bounded_and_clear_on_page_and_close() {
+		let ctx = egui::Context::default();
+		let mut state = test_support::demo_state();
+		let channel = state.selected.unwrap();
+		state.request_search("secret".into(), None).unwrap();
+		let request = state.search.as_ref().unwrap().request;
+		let make_hit = || model::SearchHit {
+			id: Id(901),
+			channel,
+			author: test_support::message(901, channel).author,
+			mentions: vec![],
+			excerpt: "||hidden secret||".into(),
+			attachments: vec![],
+			embeds: vec![],
+			embeds_suppressed: false,
+			forwarded: false,
+			reactions: vec![],
+			sticker_items: vec![],
+			reply_to: None,
+			reply_deleted: false,
+			reply_preview: None,
+		};
+		let hit = make_hit();
+		state.apply_search(
+			channel,
+			request,
+			Ok(client_core::search::Outcome::Page(model::SearchPage {
+				hits: vec![make_hit()],
+				total: 50,
+				partial: false,
+				pin_cursor: None,
+			})),
+		);
+		let mut view = SearchUi {
+			open: true,
+			channel: Some(channel),
+			..SearchUi::default()
+		};
+		let mut commands = Vec::new();
+		let mut avatars = crate::avatars::Avatars::default();
+		let mut download = crate::attachments::DownloadUi::default();
+		let mut audio = crate::audio::AudioUi::default();
+		let mut video = crate::video::VideoUi::default();
+		let mut profile = crate::profiles::ProfileSession::default();
+		let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420.0, 640.0));
+		let output = ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(screen),
+				..Default::default()
+			},
+			|ui| {
+				view.sync(ui.ctx(), &mut state, &mut commands);
+				view.result_card(
+					ui,
+					&state,
+					&hit,
+					"secret",
+					&mut avatars,
+					&mut MediaUi {
+						download: &mut download,
+						audio: &mut audio,
+						video: &mut video,
+					},
+					&mut profile,
+					&mut None,
+					None,
+				);
+			},
+		);
+		output.drop_without_applying_deltas();
+		let key = (state.generation, channel, hit.id);
+		assert!(view.card_rects.contains_key(&key));
+		view.revealed_spoilers
+			.insert(key, (excerpt_hash(&hit.excerpt), 1));
+		// Changing search page clears previous-page card rects and spoiler masks.
+		state.request_search_page(1).unwrap();
+		view.sync(&ctx, &mut state, &mut commands);
+		assert!(view.card_rects.is_empty());
+		assert!(view.revealed_spoilers.is_empty());
+
+		// Closing search also clears any retained card rects and spoiler masks.
+		view.card_rects.insert(key, (1, screen));
+		view.revealed_spoilers
+			.insert(key, (excerpt_hash(&hit.excerpt), 1));
+		view.open = false;
+		view.sync(&ctx, &mut state, &mut commands);
+		assert!(view.card_rects.is_empty());
+		assert!(view.revealed_spoilers.is_empty());
+		assert!(view.results_scope.is_none());
 	}
 }

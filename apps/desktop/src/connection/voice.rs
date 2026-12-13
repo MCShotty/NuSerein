@@ -169,7 +169,10 @@ impl RecipientCalls {
 					| Event::RecipientRemoved { channel, .. }
 					| Event::Voice(V::Call { channel, .. } | V::Deleted { channel }) => *channel == call.channel,
 					Event::Voice(
-						V::TakenOver { channel, request } | V::Departed { channel, request },
+						V::TakenOver {
+							channel, request, ..
+						}
+						| V::Departed { channel, request },
 					) => (*channel, Some(*request)) == (call.channel, call.request),
 					Event::Voice(V::State {
 						guild,
@@ -349,9 +352,12 @@ impl RecipientCall {
 			}) if (*channel, Some(*request)) == (call.channel, call.request) => {
 				call.confirmed = true;
 			}
-			Event::Voice(V::TakenOver { channel, request } | V::Departed { channel, request })
-				if (*channel, Some(*request)) == (call.channel, call.request) =>
-			{
+			Event::Voice(
+				V::TakenOver {
+					channel, request, ..
+				}
+				| V::Departed { channel, request },
+			) if (*channel, Some(*request)) == (call.channel, call.request) => {
 				*active = None;
 			}
 			Event::Voice(V::Deleted { channel }) | Event::Unavailable(channel)
@@ -364,6 +370,7 @@ impl RecipientCall {
 				ringing,
 				participants,
 				unavailable,
+				..
 			}) if *channel == call.channel => {
 				if *unavailable {
 					*active = None;

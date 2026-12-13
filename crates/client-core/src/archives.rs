@@ -264,6 +264,11 @@ mod tests {
 
 	fn channel(id: u64, parent: Option<Id>, kind: u8) -> Channel {
 		Channel {
+			nsfw: false,
+			last_pin_timestamp: None,
+			topic: None,
+			rate_limit_per_user: 0,
+			user_limit: 0,
 			id: Id(id),
 			guild: Some(Id(1)),
 			parent_id: parent,
@@ -280,6 +285,8 @@ mod tests {
 	}
 	fn message(id: u64, channel: Id) -> model::Message {
 		model::Message {
+			forward_origin: None,
+			call: None,
 			reply_preview: None,
 			poll: None,
 			sticker_items: Vec::new(),
@@ -309,6 +316,7 @@ mod tests {
 			mention_roles: vec![],
 			mention_everyone: false,
 			suppress_notifications: false,
+			tts: false,
 			edited: false,
 			edited_at: None,
 			revision: 0,
@@ -557,6 +565,11 @@ mod tests {
 						Event::ThreadChanged {
 							guild: Id(guild),
 							patch: model::ChannelPatch {
+								nsfw: model::Patch::Absent,
+								last_pin_timestamp: model::Patch::Absent,
+								topic: model::Patch::Absent,
+								rate_limit_per_user: model::Patch::Absent,
+								user_limit: model::Patch::Absent,
 								icon: model::Patch::Absent,
 								id: Id(id),
 								name: model::Patch::Value("Updated archive metadata".into()),

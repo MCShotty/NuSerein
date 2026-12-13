@@ -31,6 +31,105 @@ pub fn has_spoilers(message: &Message) -> bool {
 	has_media_spoilers(message) || text_has_real_spoilers(&message.content)
 }
 
+fn embed_text_has_spoilers(e: &Embed) -> bool {
+	[&e.title, &e.description]
+		.into_iter()
+		.flatten()
+		.any(|s| text_has_real_spoilers(s))
+		|| e.fields
+			.iter()
+			.any(|f| text_has_real_spoilers(&f.name) || text_has_real_spoilers(&f.value))
+		|| [&e.author, &e.provider]
+			.into_iter()
+			.flatten()
+			.any(|a| text_has_real_spoilers(&a.name))
+		|| e.footer
+			.as_ref()
+			.is_some_and(|f| text_has_real_spoilers(&f.text))
+}
+
+struct MessageSpoilerLinks {
+	all_spoilered: bool,
+	hidden_keys: Vec<String>,
+}
+
+impl MessageSpoilerLinks {
+	fn from_message(message: &Message) -> Self {
+		if !message.content.contains("||") {
+			return Self {
+				all_spoilered: false,
+				hidden_keys: Vec::new(),
+			};
+		}
+		let parsed = crate::markdown::Formatted::parse(&message.content);
+		let spoilered_links = parsed.spoilered_links();
+		if spoilered_links.is_empty() {
+			return Self {
+				all_spoilered: false,
+				hidden_keys: Vec::new(),
+			};
+		}
+		let all_spoilered = !parsed.links.is_empty() && spoilered_links.len() >= parsed.links.len();
+		let hidden_keys = spoilered_links
+			.iter()
+			.filter_map(|url| normalized_link_key(url))
+			.collect();
+		Self {
+			all_spoilered,
+			hidden_keys,
+		}
+	}
+
+	fn matches_embed(&self, embed: &Embed) -> bool {
+		if self.all_spoilered {
+			return true;
+		}
+		if self.hidden_keys.is_empty() {
+			return false;
+		}
+		[
+			embed.url.as_deref(),
+			embed.image.as_ref().and_then(|m| m.url.as_deref()),
+			embed.image.as_ref().and_then(|m| m.proxy_url.as_deref()),
+			embed.thumbnail.as_ref().and_then(|m| m.url.as_deref()),
+			embed
+				.thumbnail
+				.as_ref()
+				.and_then(|m| m.proxy_url.as_deref()),
+			embed.video.as_ref().and_then(|m| m.url.as_deref()),
+			embed.video.as_ref().and_then(|m| m.proxy_url.as_deref()),
+		]
+		.into_iter()
+		.flatten()
+		.filter_map(normalized_link_key)
+		.any(|key| self.hidden_keys.iter().any(|hidden| hidden == &key))
+	}
+}
+
+pub(crate) fn embed_group_index(embeds: &[Embed], target: usize) -> usize {
+	let mut index = 0;
+	while index < embeds.len() {
+		let count = gallery_len(&embeds[index..]).max(1);
+		if target < index + count {
+			return index;
+		}
+		index += count;
+	}
+	target
+}
+
+pub(crate) fn embed_is_spoiler_at(message: &Message, target: usize) -> bool {
+	if message.embeds_suppressed || target >= message.embeds.len() {
+		return false;
+	}
+	let start = embed_group_index(&message.embeds, target);
+	let count = gallery_len(&message.embeds[start..]).max(1);
+	let links = MessageSpoilerLinks::from_message(message);
+	message.embeds[start..start + count]
+		.iter()
+		.any(|embed| links.matches_embed(embed) || embed_text_has_spoilers(embed))
+}
+
 pub fn has_media_spoilers(message: &Message) -> bool {
 	let attachment_spoiler = message.attachments.iter().any(|a| {
 		a.spoiler
@@ -43,55 +142,11 @@ pub fn has_media_spoilers(message: &Message) -> bool {
 	if message.embeds_suppressed || message.embeds.is_empty() {
 		return false;
 	}
-	if message.content.contains("||") {
-		let parsed = crate::markdown::Formatted::parse(&message.content);
-		let spoilered_links = parsed.spoilered_links();
-		if !spoilered_links.is_empty() {
-			if !parsed.links.is_empty() && spoilered_links.len() >= parsed.links.len() {
-				return true;
-			}
-			let hidden_keys: Vec<String> = spoilered_links
-				.iter()
-				.filter_map(|url| normalized_link_key(url))
-				.collect();
-			if message.embeds.iter().any(|embed| {
-				[
-					embed.url.as_deref(),
-					embed.image.as_ref().and_then(|m| m.url.as_deref()),
-					embed.image.as_ref().and_then(|m| m.proxy_url.as_deref()),
-					embed.thumbnail.as_ref().and_then(|m| m.url.as_deref()),
-					embed
-						.thumbnail
-						.as_ref()
-						.and_then(|m| m.proxy_url.as_deref()),
-					embed.video.as_ref().and_then(|m| m.url.as_deref()),
-					embed.video.as_ref().and_then(|m| m.proxy_url.as_deref()),
-				]
-				.into_iter()
-				.flatten()
-				.filter_map(normalized_link_key)
-				.any(|key| hidden_keys.iter().any(|hidden| hidden == &key))
-			}) {
-				return true;
-			}
-		}
-	}
-	message.embeds.iter().any(|e| {
-		[&e.title, &e.description]
-			.into_iter()
-			.flatten()
-			.any(|s| text_has_real_spoilers(s))
-			|| e.fields
-				.iter()
-				.any(|f| text_has_real_spoilers(&f.name) || text_has_real_spoilers(&f.value))
-			|| [&e.author, &e.provider]
-				.into_iter()
-				.flatten()
-				.any(|a| text_has_real_spoilers(&a.name))
-			|| e.footer
-				.as_ref()
-				.is_some_and(|f| text_has_real_spoilers(&f.text))
-	})
+	let links = MessageSpoilerLinks::from_message(message);
+	message
+		.embeds
+		.iter()
+		.any(|e| links.matches_embed(e) || embed_text_has_spoilers(e))
 }
 
 fn link(
@@ -102,10 +157,11 @@ fn link(
 	strong: bool,
 ) {
 	let target = url.and_then(external_url);
-	let mut text = RichText::new(label);
-	if strong {
-		text = text.strong();
-	}
+	let mut text = if strong {
+		crate::design::semibold(ui, label, 14.0)
+	} else {
+		RichText::new(label)
+	};
 	if target.is_some() {
 		text = text.color(ui.visuals().hyperlink_color);
 	}
@@ -296,8 +352,11 @@ fn playback_target(embed: &Embed, index: usize) -> PlaybackTarget {
 	let direct_native = embed
 		.video
 		.as_ref()
-		.and_then(|video| video.url.as_deref())
-		.and_then(crate::video::embedded_video_candidate)
+		.and_then(|video| {
+			video.url.as_deref().and_then(|raw| {
+				crate::video::embedded_video_candidate_for_media(raw, video.content_type.as_deref())
+			})
+		})
 		.is_some();
 	if !direct_native && let Some(target) = youtube_video(embed) {
 		PlaybackTarget::YouTube(target)
@@ -321,12 +380,13 @@ fn native_media(embed: &Embed, index: usize) -> Option<model::Attachment> {
 		return None;
 	}
 	let video = embed.video.as_ref();
+	let content_type = video.and_then(|video| video.content_type.as_deref());
 	let original = video.and_then(|video| video.url.as_deref());
 	if original.and_then(youtube_target).is_some() {
 		return None;
 	}
 	let url = original
-		.and_then(crate::video::embedded_video_candidate)
+		.and_then(|raw| crate::video::embedded_video_candidate_for_media(raw, content_type))
 		.or_else(|| {
 			embed
 				.url
@@ -347,7 +407,7 @@ fn native_media(embed: &Embed, index: usize) -> Option<model::Attachment> {
 		.map(String::from);
 	let proxy_url = video
 		.and_then(|video| video.proxy_url.as_deref())
-		.and_then(crate::video::embedded_video_candidate)
+		.and_then(|raw| crate::video::embedded_video_candidate_for_media(raw, content_type))
 		.map(String::from);
 	if url.is_none() && proxy_url.is_none() {
 		return None;
@@ -363,7 +423,12 @@ fn native_media(embed: &Embed, index: usize) -> Option<model::Attachment> {
 			.filter(|name| !name.is_empty())
 			.unwrap_or_else(|| "Video".into()),
 		description: None,
-		content_type: Some("video/mp4".into()),
+		content_type: Some(
+			content_type
+				.filter(|ct| crate::video::media_is_playable_video_mime(Some(ct)))
+				.unwrap_or("video/mp4")
+				.into(),
+		),
 		// Unknown size marks an embed; the desktop probes it with a range request.
 		size: 0,
 		media: model::EmbedMedia {
@@ -372,6 +437,7 @@ fn native_media(embed: &Embed, index: usize) -> Option<model::Attachment> {
 			width,
 			height,
 			placeholder: Vec::new(),
+			content_type: video.and_then(|video| video.content_type.clone()),
 			..Default::default()
 		},
 		spoiler: false,
@@ -440,7 +506,7 @@ fn gallery_len(embeds: &[Embed]) -> usize {
 		.count()
 }
 
-fn gallery_rect(count: usize, index: usize, width: f32) -> egui::Rect {
+pub(crate) fn gallery_rect(count: usize, index: usize, width: f32) -> egui::Rect {
 	let gap = 4.0_f32.min(width / 4.0);
 	if count >= 5 && width >= 300.0 {
 		let side = (width - 2.0 * gap) / 3.0;
@@ -667,24 +733,26 @@ fn social_post(embed: &Embed) -> bool {
 		.as_deref()
 		.and_then(|raw| url::Url::parse(raw).ok())
 		.is_some_and(|url| {
-			matches!(
-				url.host_str(),
-				Some(
-					"x.com"
-						| "www.x.com" | "twitter.com"
-						| "www.twitter.com"
-						| "fxtwitter.com" | "fixupx.com"
-						| "vxtwitter.com" | "fixvx.com"
-						| "bsky.app" | "reddit.com"
-						| "www.reddit.com" | "old.reddit.com"
-						| "m.reddit.com" | "sh.reddit.com"
-						| "new.reddit.com" | "redd.it"
-						| "instagram.com" | "www.instagram.com"
-						| "m.instagram.com"
-						| "oginstagram.com"
-						| "www.oginstagram.com"
-				)
-			)
+			url.host_str().is_some_and(|host| {
+				crate::video::is_instagram_page_host(host)
+					|| matches!(
+						host,
+						"x.com"
+							| "www.x.com" | "twitter.com"
+							| "www.twitter.com" | "fxtwitter.com"
+							| "fixupx.com" | "vxtwitter.com"
+							| "fixvx.com" | "bsky.app"
+							| "fxbsky.app" | "bskx.app"
+							| "vxbsky.app" | "reddit.com"
+							| "www.reddit.com" | "old.reddit.com"
+							| "m.reddit.com" | "sh.reddit.com"
+							| "new.reddit.com" | "redd.it"
+							| "rxddit.com" | "vxreddit.com"
+							| "redditez.com" | "tnktok.com"
+							| "vxtiktok.com" | "tiktxk.com"
+							| "tfxktok.com"
+					)
+			})
 		})
 }
 
@@ -733,7 +801,7 @@ fn youtube_target(raw: &str) -> Option<model::YouTubeVideo> {
 			if url.path().trim_end_matches('/') == "/watch" {
 				query_id.as_deref()?
 			} else {
-				["/embed/", "/shorts/", "/live/"]
+				["/embed/", "/shorts/", "/live/", "/v/"]
 					.into_iter()
 					.find_map(|prefix| url.path().strip_prefix(prefix))?
 					.trim_end_matches('/')
@@ -793,26 +861,16 @@ fn web_video(embed: &Embed) -> bool {
 		.map(|rest| rest.split('/').collect())
 		.unwrap_or_default();
 	match (url.host_str(), parts.as_slice()) {
-		(
-			Some(
-				"instagram.com"
-				| "www.instagram.com"
-				| "m.instagram.com"
-				| "oginstagram.com"
-				| "www.oginstagram.com",
-			),
-			["reel" | "reels" | "tv", code],
-		) => id(code),
-		(
-			Some(
-				"instagram.com"
-				| "www.instagram.com"
-				| "m.instagram.com"
-				| "oginstagram.com"
-				| "www.oginstagram.com",
-			),
-			[account, "reel" | "reels" | "tv", code],
-		) => user(account) && id(code),
+		(Some(host), ["reel" | "reels" | "tv", code])
+			if crate::video::is_instagram_page_host(host) =>
+		{
+			id(code)
+		}
+		(Some(host), [account, "reel" | "reels" | "tv", code])
+			if crate::video::is_instagram_page_host(host) =>
+		{
+			user(account) && id(code)
+		}
 		(
 			Some(
 				"reddit.com" | "www.reddit.com" | "old.reddit.com" | "m.reddit.com"
@@ -1259,10 +1317,22 @@ fn browser_video_preview(
 		if let Some(provider) = provider {
 			video.open_provider(message, provider, target, state.generation);
 			video.set_provider_dimensions(view_dimensions(embed.video.as_ref(), Some(poster)));
+			ui.ctx().request_repaint();
 		} else {
 			*opening = Some(target);
 		}
 	}
+}
+
+const SHOW_LINKED_IMAGES_KEY: &str = "embeds-show-linked-images";
+
+pub(crate) fn set_show_linked_images(ctx: &egui::Context, show: bool) {
+	ctx.data_mut(|data| data.insert_temp(egui::Id::unique(SHOW_LINKED_IMAGES_KEY), show));
+}
+
+fn showing_linked_images(ctx: &egui::Context) -> bool {
+	ctx.data(|data| data.get_temp::<bool>(egui::Id::unique(SHOW_LINKED_IMAGES_KEY)))
+		.unwrap_or(true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1292,12 +1362,15 @@ pub fn show(
 	if message.embeds_suppressed {
 		return actions;
 	}
+	let show_linked_images = showing_linked_images(ui.ctx());
 	let can_dismiss = state.can_suppress_embeds(message.channel, message.id);
 	let source = crate::mentions::MentionSource {
 		state,
 		channel: message.channel,
 	};
 	let demo = state.demo;
+	let fingerprint = crate::attachments::message_media_fingerprint(message);
+	let spoiler_links = MessageSpoilerLinks::from_message(message);
 	let mut index = 0;
 	while index < message.embeds.len() {
 		let count = gallery_len(&message.embeds[index..]);
@@ -1305,6 +1378,40 @@ pub fn show(
 		let embed = &group[0];
 		// Poll results render as a dedicated card next to their system row.
 		if embed.kind == "poll_result" {
+			index += count;
+			continue;
+		}
+		if !show_linked_images && inline_image(embed).is_some() {
+			index += count;
+			continue;
+		}
+		let group_spoiler = group
+			.iter()
+			.any(|e| spoiler_links.matches_embed(e) || embed_text_has_spoilers(e));
+		if group_spoiler
+			&& !download
+				.spoilers
+				.is_revealed(message.id, 1, index as u64, fingerprint)
+		{
+			ui.push_id(("embed", index), |ui| {
+				let tile_size = if inline_image(embed).is_some() || embed.image.is_some() {
+					egui::vec2(ui.available_width().min(320.0), 160.0)
+				} else {
+					egui::vec2(ui.available_width().min(360.0), 72.0)
+				};
+				let reveal = crate::attachments::spoiler_media_tile(
+					ui,
+					tile_size,
+					ui.scope_id().with("spoiler-embed"),
+				);
+				if reveal.clicked() {
+					download
+						.spoilers
+						.reveal(message.id, 1, index as u64, fingerprint);
+					ui.ctx().request_repaint();
+				}
+				ui.add_space(6.0);
+			});
 			index += count;
 			continue;
 		}
@@ -1438,7 +1545,7 @@ pub fn show(
 			let frame = egui::Frame::new()
 				.fill(card_surface.fill(ui, colors.raised))
 				.stroke(crate::design::message_card_stroke(ui))
-				.corner_radius(5)
+				.corner_radius(crate::design::RADIUS_CONTROL)
 				.inner_margin(egui::Margin {
 					left: 15,
 					right: 12,
@@ -1706,6 +1813,7 @@ pub fn show(
 					{
 						video.open_provider(message, target.clone(), source, state.generation);
 						video.set_provider_dimensions(view_dimensions(embed.video.as_ref(), None));
+						ui.ctx().request_repaint();
 					}
 					if !playable
 						&& provider.is_none()
@@ -1753,7 +1861,7 @@ pub fn show(
 								(None, None) => String::new(),
 							};
 							let mut text = RichText::new(line).size(12.0).color(colors.muted);
-							if source_url.is_some() {
+							if source_url.is_some() && crate::design::always_underline_links() {
 								text = text.underline();
 							}
 							let response = ui.add(
@@ -1829,8 +1937,8 @@ pub fn show(
 			ui.painter().rect_filled(
 				accent,
 				egui::CornerRadius {
-					nw: 5,
-					sw: 5,
+					nw: crate::design::RADIUS_CONTROL,
+					sw: crate::design::RADIUS_CONTROL,
 					ne: 0,
 					se: 0,
 				},
@@ -2091,6 +2199,7 @@ mod tests {
 			("https://www.youtube.com/watch?v=fT6TIXnmv-s&start=12", 12),
 			("https://www.youtube.com/shorts/fT6TIXnmv-s", 0),
 			("https://www.youtube.com/live/fT6TIXnmv-s", 0),
+			("https://www.youtube.com/v/fT6TIXnmv-s", 0),
 			("https://www.youtube-nocookie.com/embed/fT6TIXnmv-s", 0),
 		] {
 			let embed = Embed {
@@ -2102,6 +2211,39 @@ mod tests {
 				model::YouTubeVideo::new("fT6TIXnmv-s", start)
 			);
 		}
+		// Extensionless proxied embed video with video/* content_type preserves content_type on
+		// the synthetic Attachment so the desktop worker's candidate re-validation agrees.
+		let proxy = "https://images-ext-1.discordapp.net/external/hash/https/example.org/stream";
+		let extless = native_video(&Embed {
+			kind: "video".into(),
+			video: Some(model::EmbedMedia {
+				proxy_url: Some(proxy.into()),
+				content_type: Some("video/mp4".into()),
+				width: 1280,
+				height: 720,
+				..Default::default()
+			}),
+			..Default::default()
+		})
+		.expect("video/* content_type admits extensionless Discord proxy");
+		assert_eq!(extless.media.content_type.as_deref(), Some("video/mp4"));
+		assert_eq!(
+			crate::video::embedded_video_url(&extless.media)
+				.unwrap()
+				.as_str(),
+			proxy
+		);
+		// Instagram fixer Reel links qualify for explicit social video page resolution.
+		let fixer_reel = native_video(&Embed {
+			kind: "link".into(),
+			url: Some("https://kkinstagram.com/reel/synthetic123/".into()),
+			..Default::default()
+		})
+		.expect("Instagram fixer reel resolves via social video page");
+		assert_eq!(
+			fixer_reel.media.url.as_deref(),
+			Some("https://kkinstagram.com/reel/synthetic123/")
+		);
 		for raw in [
 			"https://youtu.be/short",
 			"https://youtu.be/fT6TIXnmv-s/extra",
@@ -3659,7 +3801,7 @@ fn author_name(
 ) {
 	let url = url.and_then(external_url);
 	let response = ui.add(
-		egui::Label::new(RichText::new(name).size(14.0).strong().color(color))
+		egui::Label::new(crate::design::semibold(ui, name, 14.0).color(color))
 			.wrap()
 			.sense(if url.is_some() {
 				egui::Sense::click()

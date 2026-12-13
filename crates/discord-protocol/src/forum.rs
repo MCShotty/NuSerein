@@ -147,6 +147,7 @@ pub(crate) fn tags(
 				tags.applied.push(id);
 			}
 		}
+		tags.pinned = flags & model::CHANNEL_FLAG_PINNED != 0;
 	}
 	(!tags.is_empty()).then(|| Box::new(tags))
 }
@@ -509,5 +510,39 @@ mod tests {
 		)
 		.unwrap();
 		assert!(preview(visible).unwrap().1.image.is_some());
+	}
+
+	#[test]
+	fn forum_pinned_channel_flag_decodes_on_threads() {
+		let reply: Reply = crate::decode(
+			&serde_json::to_vec(&json!({
+				"threads": [
+					{
+						"id": "501",
+						"type": 11,
+						"guild_id": "10",
+						"parent_id": "20",
+						"name": "Pinned post",
+						"flags": 2,
+						"thread_metadata": {"archived": false}
+					},
+					{
+						"id": "502",
+						"type": 11,
+						"guild_id": "10",
+						"parent_id": "20",
+						"name": "Regular post",
+						"flags": 0,
+						"thread_metadata": {"archived": false}
+					}
+				],
+				"has_more": false
+			}))
+			.unwrap(),
+		)
+		.unwrap();
+		let page = reply.into_page(Id(20), Id(10)).unwrap();
+		assert!(page.threads[0].is_pinned());
+		assert!(!page.threads[1].is_pinned());
 	}
 }

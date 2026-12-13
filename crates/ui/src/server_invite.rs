@@ -39,7 +39,7 @@ impl InviteDialog {
 		if std::mem::take(&mut self.generate)
 			&& let Some(channel) = *channel
 			&& let Some(command) =
-				state.create_server_invite_with_options(guild, channel, self.options)
+				state.create_server_invite_with_options(guild, channel, self.options.clone())
 		{
 			commands.push(command);
 		}
@@ -360,7 +360,9 @@ impl InviteDialog {
 		self.link(ui, state, guild, *channel, commands);
 		ui.add_space(6.0);
 		ui.horizontal_wrapped(|ui| {
-			let options = state.created_invite_options(guild).unwrap_or(self.options);
+			let options = state
+				.created_invite_options(guild)
+				.unwrap_or_else(|| self.options.clone());
 			ui.label(
 				egui::RichText::new(if options.max_age == 0 {
 					crate::i18n::translate("server-invite-picker-your-invite-link-never-expires")
@@ -427,16 +429,21 @@ impl InviteDialog {
 			})
 			.show(ui, |ui| {
 				ui.set_width(ui.available_width());
+				let hide_invites = crate::streamer_mode::hiding_invites(ui.ctx());
 				let link = state.created_invite(guild).map(str::to_owned);
 				let pending = state.server_action_pending();
-				let text = link.clone().unwrap_or_else(|| {
-					if pending {
-						"Creating invite link…"
-					} else {
-						"Create a link to share"
-					}
-					.to_owned()
-				});
+				let text = if hide_invites && link.is_some() {
+					model::streamer_mode::REDACTED_INVITE_URL.to_owned()
+				} else {
+					link.clone().unwrap_or_else(|| {
+						if pending {
+							"Creating invite link…"
+						} else {
+							"Create a link to share"
+						}
+						.to_owned()
+					})
+				};
 				// Right to left: the action sits at the edge and the link fills the rest.
 				// A fixed row height keeps the centred cross axis from claiming the dialog.
 				ui.allocate_ui_with_layout(
@@ -444,27 +451,36 @@ impl InviteDialog {
 					egui::Layout::right_to_left(egui::Align::Center),
 					|ui| {
 						let label = if link.is_some() {
-							if self.copied { "Copied" } else { "Copy" }
+							if hide_invites {
+								"Hidden"
+							} else if self.copied {
+								"Copied"
+							} else {
+								"Copy"
+							}
 						} else if pending {
 							"Creating…"
 						} else {
 							"Create link"
 						};
 						if ui
-							.add_enabled_ui(!pending && channel.is_some(), |ui| {
-								design::button(ui, label, design::ButtonKind::Primary)
-							})
+							.add_enabled_ui(
+								!pending && channel.is_some() && !(hide_invites && link.is_some()),
+								|ui| design::button(ui, label, design::ButtonKind::Primary),
+							)
 							.inner
 							.clicked()
 						{
 							if let Some(link) = &link {
-								ui.ctx().copy_text(link.clone());
-								self.copied = true;
+								if !hide_invites {
+									ui.ctx().copy_text(link.clone());
+									self.copied = true;
+								}
 							} else if let Some(channel) = channel
 								&& let Some(command) = state.create_server_invite_with_options(
 									guild,
 									channel,
-									self.options,
+									self.options.clone(),
 								) {
 								commands.push(command);
 							}
@@ -510,22 +526,81 @@ impl InviteDialog {
 		commands: &mut Vec<Command>,
 	) {
 		let pending = state.server_action_pending();
-		let mut options = self.settings.unwrap();
+		let mut options = self.settings.clone().unwrap();
 		ui.add_space(12.0);
 		ui.add_enabled_ui(!pending, |ui| {
-			ui.label(design::medium(ui, crate::i18n::translate("server-invite-settings-expire-after"), 14.0));
+			ui.label(design::medium(
+				ui,
+				crate::i18n::translate("server-invite-settings-expire-after"),
+				14.0,
+			));
 			ui.add_space(8.0);
 			select(ui, "invite-expiry", &expiry_label(options.max_age), |ui| {
-				for seconds in [1800, 3600, 21600, 43200, 86400, 604800, 2592000, 0] { ui.selectable_value(&mut options.max_age, seconds, expiry_label(seconds)); }
+				for seconds in [1800, 3600, 21600, 43200, 86400, 604800, 2592000, 0] {
+					ui.selectable_value(&mut options.max_age, seconds, expiry_label(seconds));
+				}
 			});
 			ui.add_space(16.0);
-			ui.label(design::medium(ui, crate::i18n::translate("server-invite-settings-max-number-of-uses"), 14.0));
+			ui.label(design::medium(
+				ui,
+				crate::i18n::translate("server-invite-settings-max-number-of-uses"),
+				14.0,
+			));
 			ui.add_space(8.0);
 			select(ui, "invite-uses", &uses_label(options.max_uses), |ui| {
-				for uses in [0, 1, 5, 10, 25, 50, 100] { ui.selectable_value(&mut options.max_uses, uses, uses_label(uses)); }
+				for uses in [0, 1, 5, 10, 25, 50, 100] {
+					ui.selectable_value(&mut options.max_uses, uses, uses_label(uses));
+				}
 			});
 			ui.add_space(16.0);
-			design::switch(ui, "server-invite-settings-grant-temporary-membership", Some("server-invite-settings-temporary-members-are-automatically-kicked-when-they-disconnect-unless-a"), &mut options.temporary);
+			design::switch(
+				ui,
+				"server-invite-settings-grant-temporary-membership",
+				Some("server-invite-settings-temporary-members-are-automatically-kicked-when-they-disconnect-unless-a"),
+				&mut options.temporary,
+			);
+			ui.add_space(12.0);
+			design::switch(
+				ui,
+				"server-invite-settings-unique",
+				Some("server-invite-settings-unique-help"),
+				&mut options.unique,
+			);
+			if state.guild_permission(guild, model::permissions::MANAGE_ROLES)
+				&& let Some(roles) = state
+					.permissions
+					.guilds
+					.get(&guild)
+					.and_then(|meta| meta.roles.as_ref())
+			{
+				let assignable: Vec<_> = roles.iter().filter(|role| role.id != guild).collect();
+				if !assignable.is_empty() {
+					ui.add_space(12.0);
+					ui.collapsing(
+						crate::i18n::translate("server-invite-settings-roles"),
+						|ui| {
+							for role in assignable {
+								let mut selected = options.role_ids.contains(&role.id);
+								let allowed = selected
+									|| options.role_ids.len()
+										< client_core::server_actions::MAX_INVITE_ROLES;
+								if ui
+									.add_enabled(
+										allowed,
+										egui::Checkbox::new(&mut selected, &role.name),
+									)
+									.changed()
+								{
+									options.role_ids.retain(|id| *id != role.id);
+									if selected {
+										options.role_ids.push(role.id);
+									}
+								}
+							}
+						},
+					);
+				}
+			}
 		});
 		ui.add_space(24.0);
 		let mut back = false;
@@ -557,10 +632,10 @@ impl InviteDialog {
 				.inner
 				.clicked() && let Some(channel) = channel
 				&& let Some(command) =
-					state.create_server_invite_with_options(guild, channel, options)
+					state.create_server_invite_with_options(guild, channel, options.clone())
 			{
 				commands.push(command);
-				self.options = options;
+				self.options = options.clone();
 				self.copied = false;
 				back = true;
 			}
@@ -780,8 +855,10 @@ mod tests {
 				max_age: 3600,
 				max_uses: 5,
 				temporary: true,
+				unique: true,
+				role_ids: vec![],
 			};
-			dialog.settings = Some(options);
+			dialog.settings = Some(options.clone());
 			click(
 				&ctx,
 				&mut dialog,

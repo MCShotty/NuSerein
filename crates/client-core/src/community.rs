@@ -8,6 +8,10 @@ use model::{Id, community::*, permissions as p};
 #[derive(Default)]
 pub struct Community {
 	pub events: Option<EventPage>,
+	/// Bounded interested users list for the currently inspected event `(guild, event, users)`.
+	pub event_users: Option<(Id, Id, Vec<EventUser>)>,
+	/// Bounded per-guild active (`status == 2`) scheduled event IDs for sidebar live pill.
+	active_events: std::collections::HashMap<Id, Vec<Id>>,
 	pub stage: Option<StageInstance>,
 	pub stage_channel: Option<Id>,
 	pub stale: bool,
@@ -22,6 +26,47 @@ pub struct Community {
 	pending: Option<(Id, u64, Action)>,
 }
 impl Community {
+	pub(crate) fn set_active_events(&mut self, guild: Id, mut events: Vec<Id>) {
+		events.retain(|id| id.0 != 0);
+		events.sort_unstable_by_key(|id| id.0);
+		events.dedup();
+		events.truncate(MAX_ACTIVE_EVENTS_PER_GUILD);
+		events.shrink_to_fit();
+		if events.is_empty() {
+			self.active_events.remove(&guild);
+		} else if self.active_events.contains_key(&guild)
+			|| self.active_events.len() < MAX_ACTIVE_EVENT_GUILDS
+		{
+			self.active_events.insert(guild, events);
+		}
+	}
+	pub(crate) fn update_active_event(&mut self, guild: Id, event: Id, active: bool) {
+		if guild.0 == 0 || event.0 == 0 {
+			return;
+		}
+		if active {
+			if !self.active_events.contains_key(&guild)
+				&& self.active_events.len() >= MAX_ACTIVE_EVENT_GUILDS
+			{
+				return;
+			}
+			let entry = self.active_events.entry(guild).or_default();
+			if !entry.contains(&event) && entry.len() < MAX_ACTIVE_EVENTS_PER_GUILD {
+				entry.push(event);
+			}
+		} else if let Some(entry) = self.active_events.get_mut(&guild) {
+			entry.retain(|id| *id != event);
+			if entry.is_empty() {
+				self.active_events.remove(&guild);
+			}
+		}
+	}
+	pub(crate) fn remove_guild_active_events(&mut self, guild: Id) {
+		self.active_events.remove(&guild);
+	}
+	pub fn active_event_count(&self, guild: Id) -> usize {
+		self.active_events.get(&guild).map_or(0, Vec::len)
+	}
 	pub(crate) fn read_request(&self) -> Option<(Id, u64)> {
 		self.pending
 			.as_ref()
@@ -34,6 +79,7 @@ impl Community {
 	pub fn invalidate(&mut self) {
 		self.stale = true;
 		self.stage_stale = true;
+		self.event_users = None;
 		if self.pending.as_ref().is_some_and(|(_, _, a)| a.write()) {
 			self.needs_refresh = true;
 			self.refresh_channel = self
@@ -45,9 +91,23 @@ impl Community {
 		self.pending = None;
 		self.sequence = self.sequence.wrapping_add(1);
 	}
+	pub(crate) fn reset(&mut self) {
+		*self = Self {
+			fence: self.fence,
+			sequence: self.sequence.wrapping_add(1),
+			..Self::default()
+		};
+	}
 	pub fn invalidate_metadata(&mut self, guild: Id, channel: Option<Id>) {
 		if self.events.as_ref().is_some_and(|p| p.guild == guild) {
 			self.stale = true;
+		}
+		if self
+			.event_users
+			.as_ref()
+			.is_some_and(|(g, _, _)| *g == guild)
+		{
+			self.event_users = None;
 		}
 		if channel.is_some() && self.stage_channel == channel {
 			self.stage_stale = true;
@@ -67,6 +127,12 @@ pub struct Event {
 	pub result: Result<Outcome, Failure>,
 }
 impl State {
+	pub fn active_event_count(&self, guild: Id) -> usize {
+		if !self.can_browse_events(guild) {
+			return 0;
+		}
+		self.community.active_event_count(guild)
+	}
 	pub(crate) fn retire_community_call(&mut self, channel: Id, request: u64) {
 		if self.community.pending.as_ref().is_some_and(|(_,_,action)|matches!(action,
 			Action::StageVoice {channel:c,call_request:r,..} | Action::GetStage {channel:c,call_request:Some(r)} if *c==channel && *r==request)) {
@@ -109,6 +175,14 @@ impl State {
 			page.events.retain(|e| self.event_visible(e));
 			self.community.events = Some(page);
 		}
+		if self
+			.community
+			.event_users
+			.as_ref()
+			.is_some_and(|(guild, event, _)| self.known_event(*guild, *event).is_none())
+		{
+			self.community.event_users = None;
+		}
 		if self.community.stage.as_ref().is_some_and(|s| {
 			!self.can_view(s.channel)
 				|| self
@@ -117,6 +191,17 @@ impl State {
 		}) {
 			self.community.stage = None;
 			self.community.stage_channel = None;
+		}
+		if self.community.refresh_channel.is_some_and(|channel| {
+			!self.is_stage(channel)
+				|| !self.can_view(channel)
+				|| self
+					.channel(channel)
+					.and_then(|c| c.guild)
+					.is_none_or(|guild| !self.can_browse_events(guild))
+		}) {
+			self.community.needs_refresh = false;
+			self.community.refresh_channel = None;
 		}
 	}
 
@@ -138,6 +223,62 @@ impl State {
 					| p::MUTE_MEMBERS
 					| p::MOVE_MEMBERS,
 			) == Some(true)
+	}
+	/// Returns true when `user` is known to hold Stage Moderator permissions in `channel`.
+	pub fn user_is_stage_moderator(&self, channel: Id, user: Id) -> bool {
+		if !self.is_stage(channel) {
+			return false;
+		}
+		if self.user.as_ref().is_some_and(|u| u.id == user) {
+			return self.stage_moderator(channel);
+		}
+		let Some(ch) = self.channel(channel) else {
+			return false;
+		};
+		let Some(guild_id) = ch.guild else {
+			return false;
+		};
+		let Some(guild) = self.permissions.guilds.get(&guild_id) else {
+			return false;
+		};
+		if guild.owner == Some(user) {
+			return true;
+		}
+		let roles: Vec<Id> = self
+			.member_labels
+			.get(guild_id, user)
+			.and_then(|identity| match &identity.roles {
+				model::Patch::Value(roles) => Some(roles.clone()),
+				_ => None,
+			})
+			.or_else(|| {
+				self.members
+					.as_ref()
+					.filter(|list| list.guild == Some(guild_id))
+					.and_then(|list| {
+						list.slots.iter().flatten().find_map(|slot| match slot {
+							model::MemberSlot::Person(m) if m.user.id == user => {
+								Some(m.roles.clone())
+							}
+							_ => None,
+						})
+					})
+			})
+			.unwrap_or_default();
+		let member = model::permissions::Member {
+			roles,
+			timeout_until: None,
+		};
+		let overwrites = self
+			.permissions
+			.channels
+			.get(&channel)
+			.filter(|c| c.guild == guild.id)
+			.and_then(|c| c.overwrites.as_deref());
+		let required =
+			p::VIEW_CHANNEL | p::CONNECT | p::MANAGE_CHANNELS | p::MUTE_MEMBERS | p::MOVE_MEMBERS;
+		model::permissions::effective_for_member(guild, user, &member, overwrites, 0)
+			.is_some_and(|bits| bits & required == required)
 	}
 	pub fn event_visible(&self, event: &ScheduledEvent) -> bool {
 		self.can_browse_events(event.guild)
@@ -224,6 +365,7 @@ impl State {
 		}
 		match action {
 			Action::ListEvents | Action::GetEvent(_) => true,
+			Action::ListUsers(id) => self.known_event(guild, *id).is_some(),
 			Action::EditOccurrence { before, .. } | Action::RestoreOccurrence { before, .. } => {
 				before.guild == guild
 					&& self.known_event(guild, before.id) == Some(before)
@@ -339,7 +481,9 @@ impl State {
 						self.permission(*channel, p::MUTE_MEMBERS) == Some(true)
 					}
 					StageVoiceChange::Audience => true,
-					StageVoiceChange::Invite(user) | StageVoiceChange::MoveToAudience(user) => {
+					StageVoiceChange::Invite(user)
+					| StageVoiceChange::DismissRequest(user)
+					| StageVoiceChange::MoveToAudience(user) => {
 						self.permission(*channel, p::MUTE_MEMBERS) == Some(true)
 							&& self.user.as_ref().is_some_and(|u| u.id != *user)
 							&& call.participants.iter().any(|p| p.user == *user)
@@ -404,6 +548,7 @@ impl State {
 	}
 	pub fn close_events(&mut self) {
 		self.community.opened = None;
+		self.community.event_users = None;
 		if self
 			.community
 			.pending
@@ -429,6 +574,14 @@ impl State {
 			return Ok(());
 		}
 		let action = action.clone();
+		let consent_channel = match &action {
+			Action::StageVoice {
+				channel,
+				change: StageVoiceChange::AcceptInvitation | StageVoiceChange::BecomeSpeaker,
+				..
+			} => Some(*channel),
+			_ => None,
+		};
 		self.community.pending = None;
 		// A matching Gateway deletion may retire the instance before its DELETE response.
 		// The accepted request still requires the current guild and moderator permissions.
@@ -442,6 +595,9 @@ impl State {
 			self.community_action_allowed(event.guild, &action)
 		};
 		if !allowed {
+			if let Some(channel) = consent_channel {
+				self.stop_stage_participation(channel);
+			}
 			self.community.stale = true;
 			if action.write() {
 				self.community.needs_refresh = true;
@@ -452,13 +608,8 @@ impl State {
 		}
 		let result = event.result;
 		if let Err(failure) = result {
-			if let Action::StageVoice {
-				channel,
-				change: StageVoiceChange::AcceptInvitation | StageVoiceChange::BecomeSpeaker,
-				..
-			} = &action
-			{
-				self.stop_stage_participation(*channel);
+			if let Some(channel) = consent_channel {
+				self.stop_stage_participation(channel);
 			}
 			if failure.ends_session() && failure != Failure::Capacity {
 				self.fail(failure);
@@ -481,10 +632,15 @@ impl State {
 		if outcome.bytes() > MAX_BYTES
 			|| !self.community_outcome_expected(event.guild, &action, &outcome)
 		{
+			if let Some(channel) = consent_channel {
+				self.stop_stage_participation(channel);
+			}
 			self.community.error =
 				Some("Community response did not match the request; refresh to continue");
-			self.community.needs_refresh = action.write();
-			self.community.refresh_channel = action.stage_channel();
+			if action.write() {
+				self.community.needs_refresh = true;
+				self.community.refresh_channel = action.stage_channel();
+			}
 			self.community.stale = true;
 			self.community.stage_stale = true;
 			return Ok(());
@@ -492,6 +648,13 @@ impl State {
 		match outcome {
 			Outcome::Events(mut page) => {
 				page.events.retain(|e| self.event_visible(e));
+				let active: Vec<Id> = page
+					.events
+					.iter()
+					.filter(|e| e.status == 2)
+					.map(|e| e.id)
+					.collect();
+				self.community.set_active_events(event.guild, active);
 				if self.community.opened == Some(event.guild) {
 					self.community.events = Some(page);
 				}
@@ -500,7 +663,17 @@ impl State {
 					self.community.needs_refresh = false;
 				}
 			}
+			Outcome::EventUsers {
+				event: event_id,
+				users,
+			} => {
+				if self.community.opened == Some(event.guild) {
+					self.community.event_users = Some((event.guild, event_id, users));
+				}
+			}
 			Outcome::Event(event) => {
+				self.community
+					.update_active_event(event.guild, event.id, event.status == 2);
 				if self.event_visible(&event) && self.community.opened == Some(event.guild) {
 					let page = self.community.events.get_or_insert_with(|| EventPage {
 						guild: event.guild,
@@ -518,8 +691,17 @@ impl State {
 				// A detail read cannot reconcile a possibly accepted create or changes to other events.
 			}
 			Outcome::Deleted(id) => {
+				self.community.update_active_event(event.guild, id, false);
 				if let Some(page) = &mut self.community.events {
 					page.events.retain(|e| e.id != id);
+				}
+				if self
+					.community
+					.event_users
+					.as_ref()
+					.is_some_and(|(g, e, _)| *g == event.guild && *e == id)
+				{
+					self.community.event_users = None;
 				}
 			}
 			Outcome::Rsvp {
@@ -648,11 +830,14 @@ impl State {
 			(Action::GetEvent(id), Outcome::Event(e)) => {
 				e.id == *id && e.guild == guild && e.valid()
 			}
+			(Action::ListUsers(id), Outcome::EventUsers { event, users }) => {
+				id == event && users.len() <= MAX_EVENT_USERS && users.iter().all(EventUser::valid)
+			}
 			(Action::Create(d), Outcome::Event(e)) => {
-				e.guild == guild && e.valid() && e.draft == *d
+				e.guild == guild && e.valid() && e.matches_draft(d)
 			}
 			(Action::Edit { before, after }, Outcome::Event(e)) => {
-				e.id == before.id && e.guild == guild && e.valid() && e.draft == *after
+				e.id == before.id && e.guild == guild && e.valid() && e.matches_draft(after)
 			}
 			(Action::Status { event, status }, Outcome::Event(e)) => {
 				e.id == *event && e.guild == guild && e.valid() && e.status == *status
@@ -738,6 +923,7 @@ impl State {
 					channel,
 					topic,
 					event,
+					..
 				},
 				Outcome::Stage {
 					channel: c,
@@ -814,6 +1000,11 @@ mod tests {
 		};
 		for (id, kind) in [(20, 2), (21, 13)] {
 			state.channels.push(model::Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
+				topic: None,
+				rate_limit_per_user: 0,
+				user_limit: 0,
 				id: Id(id),
 				guild: Some(Id(10)),
 				parent_id: None,
@@ -872,6 +1063,7 @@ mod tests {
 			start: 1_900_000_000,
 			end: Some(1_900_003_600),
 			recurrence: None,
+			image: model::Patch::Absent,
 		}
 	}
 	fn event() -> ScheduledEvent {
@@ -881,6 +1073,7 @@ mod tests {
 			creator: Some(Id(1)),
 			status: 1,
 			draft: draft(),
+			image: None,
 			exceptions: vec![],
 			user_count: Some(0),
 		}
@@ -1540,5 +1733,187 @@ mod tests {
 		});
 		assert_eq!(state.community.fence, 0);
 		assert!(state.community.events.is_none());
+	}
+
+	#[test]
+	fn stage_dismiss_request_notify_everyone_and_moderator_check() {
+		let mut state = fixture(
+			model::permissions::VIEW_CHANNEL
+				| model::permissions::CONNECT
+				| model::permissions::MANAGE_CHANNELS
+				| model::permissions::MUTE_MEMBERS
+				| model::permissions::MOVE_MEMBERS,
+		);
+		// Stage channel Id(21) is seeded by fixture(); owner has stage moderator perms.
+		assert!(state.stage_moderator(Id(21)));
+		assert!(state.user_is_stage_moderator(Id(21), Id(1)));
+		// Creating a stage instance carries the send_start_notification toggle.
+		let create = state.request_community(
+			Id(10),
+			Action::CreateStage {
+				channel: Id(21),
+				topic: "Town hall".into(),
+				event: None,
+				send_start_notification: true,
+			},
+		);
+		assert!(matches!(
+			create,
+			Some(crate::Command::Community { ref action, .. })
+				if matches!(
+					action.as_ref(),
+					Action::CreateStage {
+						send_start_notification: true,
+						..
+					}
+				)
+		));
+		// Complete the pending request and join the Stage channel so StageVoice is authorized.
+		state.community.pending = None;
+		assert!(state.start_call(Id(21), false).is_some());
+		let call_request = state.voice.active.as_ref().unwrap().request;
+		{
+			let call = state.voice.active.as_mut().unwrap();
+			call.phase = voice::Phase::Connected;
+			call.participants.push(voice::Participant {
+				user: Id(2),
+				muted: false,
+				deafened: false,
+				server_muted: false,
+				server_deafened: false,
+				stage: StageParticipation::Audience { requested: true },
+				video: false,
+				streaming: false,
+			});
+		}
+		// Dismissing a listener's speak request is authorized for a Stage Moderator.
+		let dismiss = state.request_community(
+			Id(10),
+			Action::StageVoice {
+				channel: Id(21),
+				call_request,
+				change: model::community::StageVoiceChange::DismissRequest(Id(2)),
+			},
+		);
+		assert!(matches!(
+			dismiss,
+			Some(crate::Command::Community { ref action, .. })
+				if matches!(
+					action.as_ref(),
+					Action::StageVoice {
+						change: model::community::StageVoiceChange::DismissRequest(Id(2)),
+						..
+					}
+				)
+		));
+	}
+	#[test]
+	fn disappearing_stage_channel_and_session_reset_clear_community_needs_refresh() {
+		let mut state = fixture(p::ADMINISTRATOR);
+		let r = request(
+			&mut state,
+			Action::CreateStage {
+				channel: Id(21),
+				topic: "Synthetic stage".into(),
+				event: None,
+				send_start_notification: false,
+			},
+		);
+		apply(&mut state, r, Err(Failure::Ambiguous));
+		assert!(state.community.needs_refresh);
+		assert_eq!(state.community.refresh_channel, Some(Id(21)));
+		assert!(
+			state
+				.request_community(Id(10), Action::Create(draft()))
+				.is_none()
+		);
+		state.apply(Envelope {
+			generation: state.generation,
+			event: CoreEvent::Unavailable(Id(21)),
+		});
+		assert!(!state.community.needs_refresh);
+		assert!(state.community.refresh_channel.is_none());
+		listed(&mut state);
+		assert!(
+			state
+				.request_community(Id(10), Action::Create(draft()))
+				.is_some()
+		);
+
+		let mut reset_state = fixture(p::ADMINISTRATOR);
+		reset_state.apply(Envelope {
+			generation: reset_state.generation,
+			event: CoreEvent::CommunityFence(5),
+		});
+		listed(&mut reset_state);
+		let r = request(&mut reset_state, Action::Create(draft()));
+		apply(&mut reset_state, r, Err(Failure::Ambiguous));
+		assert!(reset_state.community.needs_refresh);
+		reset_state.apply(Envelope {
+			generation: reset_state.generation,
+			event: CoreEvent::Resync,
+		});
+		assert!(!reset_state.community.needs_refresh);
+		assert_eq!(reset_state.community.fence, 5);
+	}
+	#[test]
+	fn out_of_scope_and_invalid_stage_voice_responses_roll_back_speaker_consent() {
+		let mut state =
+			fixture(p::VIEW_CHANNEL | p::CONNECT | p::SPEAK | p::USE_VAD | p::MUTE_MEMBERS);
+		state.start_call(Id(21), false).unwrap();
+		let call_request = state.voice.active.as_ref().unwrap().request;
+		state.voice.active.as_mut().unwrap().phase = voice::Phase::Connected;
+		voice_state(&mut state, call_request, StageParticipation::Speaker);
+
+		let become_speaker = Action::StageVoice {
+			channel: Id(21),
+			call_request,
+			change: StageVoiceChange::BecomeSpeaker,
+		};
+		let req = request(&mut state, become_speaker);
+		assert!(state.voice.active.as_ref().unwrap().stage_consent);
+		assert!(state.can_speak(Id(21)));
+		// Revoke MUTE_MEMBERS directly so apply_community takes the !allowed path.
+		state
+			.permissions
+			.guilds
+			.get_mut(&Id(10))
+			.unwrap()
+			.roles
+			.as_mut()
+			.unwrap()[0]
+			.bits = p::VIEW_CHANNEL | p::CONNECT | p::SPEAK | p::USE_VAD;
+		state.permissions.clear_cache();
+		apply(&mut state, req, Ok(Outcome::StageVoice { channel: Id(21) }));
+		assert!(!state.voice.active.as_ref().unwrap().stage_consent);
+		assert!(!state.can_speak(Id(21)));
+		assert_eq!(
+			state.voice.active.as_ref().unwrap().stage,
+			StageParticipation::Unknown
+		);
+
+		state.community.needs_refresh = false;
+		state.community.stage_stale = false;
+		voice_state(&mut state, call_request, StageParticipation::Speaker);
+		let accept = Action::StageVoice {
+			channel: Id(21),
+			call_request,
+			change: StageVoiceChange::AcceptInvitation,
+		};
+		let req = request(&mut state, accept);
+		assert!(state.voice.active.as_ref().unwrap().stage_consent);
+		assert!(state.can_speak(Id(21)));
+		// Mismatched response triggers the invalid-outcome early return.
+		apply(
+			&mut state,
+			req,
+			Ok(Outcome::StageVoice { channel: Id(999) }),
+		);
+		assert!(!state.voice.active.as_ref().unwrap().stage_consent);
+		assert!(!state.can_speak(Id(21)));
+		assert_eq!(
+			state.voice.active.as_ref().unwrap().stage,
+			StageParticipation::Unknown
+		);
 	}
 }

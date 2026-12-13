@@ -43,9 +43,33 @@ struct Interrupt {
 }
 struct Control(Arc<AtomicBool>);
 
+/// Owns the raw callback allocation without asserting `Box`'s `noalias` uniqueness
+/// while FFmpeg worker threads may concurrently read it through `Interrupt::opaque`.
+struct ControlGuard(NonNull<Control>);
+impl ControlGuard {
+	fn new(control: Arc<AtomicBool>) -> Self {
+		let pointer = Box::into_raw(Box::new(Control(control)));
+		Self(NonNull::new(pointer).expect("Box::into_raw returned null"))
+	}
+	fn as_opaque(&self) -> *mut c_void {
+		self.0.as_ptr().cast()
+	}
+	fn into_raw(self) -> NonNull<Control> {
+		let pointer = self.0;
+		std::mem::forget(self);
+		pointer
+	}
+}
+impl Drop for ControlGuard {
+	fn drop(&mut self) {
+		// SAFETY: Called only when no live FFmpeg context retains this raw pointer.
+		unsafe { drop(Box::from_raw(self.0.as_ptr())) };
+	}
+}
+
 unsafe extern "C" fn cancelled(opaque: *mut c_void) -> i32 {
-	// SAFETY: Native owns an immutable copy of Interrupt; Native retains this
-	// stable Box until libavcodec and all its worker callbacks have stopped.
+	// SAFETY: Native / ControlGuard retains this raw Control allocation until
+	// after libavcodec has closed and all its worker callbacks have stopped.
 	let control = unsafe { &*opaque.cast::<Control>() };
 	i32::from(control.0.load(Ordering::Acquire))
 }
@@ -70,6 +94,8 @@ pub(crate) struct Config {
 	pub max_bytes: usize,
 	pub profile: Profile,
 	pub codec: VideoCodec,
+	/// Prefer FFmpeg's libopenh264 software encoder when H.264 is selected.
+	pub openh264: bool,
 	pub adapter: Option<model::VideoAdapter>,
 	/// Set only after receiver 10-bit compatibility is established. Codec availability is insufficient.
 	pub hdr: Option<HdrEncoding>,
@@ -222,26 +248,11 @@ fn matches_adapter(backend: Backend, adapter: Option<model::VideoAdapter>) -> bo
 }
 
 /// Feature bits: up to two B frames (1), sixteen-picture look-ahead (2).
-/// Keep H.264 without reordering for the receiver's SPS/DAVE contract.
-fn feature_attempts(backend: Backend, profile: Profile, codec: VideoCodec) -> &'static [i32] {
-	if profile == Profile::Baseline || backend == Backend::Software {
-		return &[0];
-	}
-	match backend {
-		#[cfg(any(target_os = "linux", target_os = "windows"))]
-		Backend::Nvenc | Backend::Qsv => {
-			if codec == VideoCodec::H264 {
-				&[2, 0]
-			} else {
-				&[3, 2, 1, 0]
-			}
-		}
-		#[cfg(any(target_os = "linux", target_os = "windows"))]
-		Backend::Amf => &[2, 0],
-		#[cfg(target_os = "macos")]
-		Backend::VideoToolbox if codec == VideoCodec::H265 => &[1, 0],
-		_ => &[0],
-	}
+/// Live game and desktop streaming uses zero-lookahead, zero-B-frame mode (0)
+/// to avoid GPU compute shader contention with 3D games and fit in the bounded
+/// zero-copy surface pool without extra latency.
+fn feature_attempts(_backend: Backend, _profile: Profile, _codec: VideoCodec) -> &'static [i32] {
+	&[0]
 }
 
 fn take_timestamp(timeline: &mut VecDeque<(i64, u32)>, index: i64) -> Result<u32, &'static str> {
@@ -331,12 +342,16 @@ unsafe extern "C" {
 struct Native {
 	pointer: NonNull<c_void>,
 	_thread: PhantomData<Rc<()>>,
-	_control: Box<Control>,
+	control: NonNull<Control>,
 }
 impl Drop for Native {
 	fn drop(&mut self) {
-		// SAFETY: This is the sole owner; the C shim frees all three allocations once.
-		unsafe { serein_avc_close(self.pointer.as_ptr()) };
+		// SAFETY: This is the sole owner; close libavcodec before reclaiming the
+		// raw interrupt control allocation so no encoder worker callback can read it.
+		unsafe {
+			serein_avc_close(self.pointer.as_ptr());
+			drop(Box::from_raw(self.control.as_ptr()));
+		}
 	}
 }
 
@@ -375,6 +390,9 @@ impl Encoder {
 		control: Arc<AtomicBool>,
 	) -> Result<Self, &'static str> {
 		config.picture_bytes()?;
+		if config.openh264 && config.codec == VideoCodec::H264 {
+			return Self::open_controlled(config, Backend::Software, control);
+		}
 		try_backends(config.codec, None, |backend| {
 			Self::open_controlled(config, backend, control.clone())
 		})
@@ -387,6 +405,9 @@ impl Encoder {
 		control: Arc<AtomicBool>,
 	) -> Result<Self, &'static str> {
 		config.picture_bytes()?;
+		if config.openh264 && config.codec == VideoCodec::H264 {
+			return Err("OpenH264 software encoding uses the CPU path");
+		}
 		if config.hdr.is_some() {
 			return Err("HDR capture retains the existing CPU conversion path");
 		}
@@ -396,7 +417,24 @@ impl Encoder {
 		let surface = Rc::new(SurfaceContext(
 			NonNull::new(pointer).ok_or("GPU capture frame is incompatible with FFmpeg")?,
 		));
-		Self::open_after_features_surface(config, Backend::Amf, None, Some(surface), control)
+		let mut error = "FFmpeg GPU surface encoder is unavailable";
+		for &backend in BACKENDS {
+			if backend == Backend::Software || !matches_adapter(backend, config.adapter) {
+				continue;
+			}
+			match Self::open_after_features_surface(
+				config,
+				backend,
+				None,
+				Some(surface.clone()),
+				control.clone(),
+			) {
+				Ok(encoder) => return Ok(encoder),
+				Err(failure) if terminal_error(failure) => return Err(failure),
+				Err(failure) => error = failure,
+			}
+		}
+		Err(error)
 	}
 
 	#[cfg(target_os = "windows")]
@@ -489,28 +527,10 @@ impl Encoder {
 				}
 				// Interop may disappear during a driver/session transition. Retire
 				// the old prediction state and keep the ordinary host retry policy.
-				Self::open_at_features(config, active, features, control.clone()).or_else(
-					|failure| {
-						if terminal_error(failure) {
-							return Err(failure);
-						}
-						try_backends(config.codec, Some(active), |backend| {
-							Self::open_controlled(config, backend, control.clone())
-						})
-					},
-				)
+				Self::open_host_fallback(config, active, features, control.clone())
 			})?
 		} else {
-			Self::open_at_features(config, active, features, control.clone()).or_else(
-				|failure| {
-					if terminal_error(failure) {
-						return Err(failure);
-					}
-					try_backends(config.codec, Some(active), |backend| {
-						Self::open_controlled(config, backend, control.clone())
-					})
-				},
-			)?
+			Self::open_host_fallback(config, active, features, control.clone())?
 		};
 		self.epoch = epoch;
 		Ok(())
@@ -552,6 +572,22 @@ impl Encoder {
 		control: Arc<AtomicBool>,
 	) -> Result<Self, &'static str> {
 		Self::open_after_features(config, backend, None, control)
+	}
+
+	fn open_host_fallback(
+		config: Config,
+		backend: Backend,
+		features: i32,
+		control: Arc<AtomicBool>,
+	) -> Result<Self, &'static str> {
+		Self::open_at_features(config, backend, features, control.clone()).or_else(|failure| {
+			if terminal_error(failure) {
+				return Err(failure);
+			}
+			try_backends(config.codec, Some(backend), |candidate| {
+				Self::open_controlled(config, candidate, control.clone())
+			})
+		})
 	}
 
 	fn open_at_features(
@@ -599,12 +635,12 @@ impl Encoder {
 		// SAFETY: All scalar bounds are checked above; the returned allocation is uniquely
 		// owned here and is never sent across workers. A failed open returns null.
 		let adapter = config.adapter.map(crate::video_gpu::Adapter::from);
-		let mut callback = Box::new(Control(control.clone()));
+		let callback = ControlGuard::new(control.clone());
 		let interrupt = Interrupt {
 			version: 1,
 			size: std::mem::size_of::<Interrupt>() as u32,
 			cancelled,
-			opaque: (&mut *callback as *mut Control).cast(),
+			opaque: callback.as_opaque(),
 		};
 		let mut pointer = std::ptr::null_mut();
 		let mut selected_features = 0;
@@ -676,7 +712,7 @@ impl Encoder {
 				drop(Native {
 					pointer,
 					_thread: PhantomData,
-					_control: callback,
+					control: callback.into_raw(),
 				});
 			}
 			return Err(ENCODE_CANCELLED);
@@ -686,15 +722,16 @@ impl Encoder {
 			VideoCodec::H265 => "FFmpeg H.265 hardware encoder is unavailable",
 			VideoCodec::Av1 => "FFmpeg AV1 hardware encoder is unavailable",
 		})?;
+		let native = Native {
+			pointer,
+			_thread: PhantomData,
+			control: callback.into_raw(),
+		};
 		// SAFETY: The successfully opened context is live and uniquely owned. The
 		// getter reads fixed metadata, not GPU state, and makes no driver calls.
-		let amf_split = unsafe { serein_avc_amf_split(pointer.as_ptr()) };
+		let amf_split = unsafe { serein_avc_amf_split(native.pointer.as_ptr()) };
 		Ok(Self {
-			native: Some(Native {
-				pointer,
-				_thread: PhantomData,
-				_control: callback,
-			}),
+			native: Some(native),
 			config,
 			backend,
 			output: vec![0; config.max_bytes],
@@ -765,24 +802,52 @@ impl Encoder {
 				.ok_or("FFmpeg encoder epoch exhausted")?;
 			let backend = self.backend;
 			let features = self.features;
+			let config = self.config;
+			let control = self.control.clone();
 			self.native = None;
-			*self = Self::open_at_features(self.config, backend, features, self.control.clone())?;
+			self.surface = None;
+			self.timeline.clear();
+			*self = Self::open_host_fallback(config, backend, features, control)?;
 			self.epoch = epoch;
 		}
-		// FFmpeg 7.1 AMF does not forward forced picture types. Restart only
-		// an established Main stream, rather than on every look-ahead input.
-		#[cfg(any(target_os = "linux", target_os = "windows"))]
-		if force
-			&& self.produced_output
-			&& self.backend == Backend::Amf
-			&& self.config.profile == Profile::Main
-		{
-			self.restart()?;
-		}
+		// FFmpeg 7.1 AMF does not forward forced picture types, and a non-empty
+		// deferred queue cannot satisfy an immediate IDR in place. Other backends
+		// emit forced IDRs in-place and advance the prediction epoch without
+		// tearing down the hardware context.
+		let mut in_place_idr = false;
 		let mut force = force;
+		if force && self.produced_output {
+			#[cfg(any(target_os = "linux", target_os = "windows"))]
+			let needs_restart = self.backend == Backend::Amf || !self.timeline.is_empty();
+			#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+			let needs_restart = !self.timeline.is_empty();
+			if needs_restart {
+				self.restart()?;
+				force = false;
+			} else {
+				in_place_idr = true;
+			}
+		}
 		loop {
-			match self.submit(picture, force, timestamp) {
-				Ok(frame) => return Ok(frame),
+			match self.submit_with_info(picture, force, timestamp) {
+				Ok((mut frame, has_parameters)) => {
+					if in_place_idr {
+						if !frame.data.is_empty() && frame.keyframe && has_parameters {
+							self.epoch = self
+								.epoch
+								.checked_add(1)
+								.ok_or("FFmpeg encoder epoch exhausted")?;
+							frame.epoch = self.epoch;
+							return Ok(frame);
+						}
+						// Driver ignored AV_PICTURE_TYPE_I or deferred output; fall back to clean restart.
+						self.restart()?;
+						in_place_idr = false;
+						force = false;
+						continue;
+					}
+					return Ok(frame);
+				}
 				Err(error) if terminal_error(error) => return Err(error),
 				Err(_) if self.hardware() => {
 					let failed = self.backend;
@@ -809,6 +874,7 @@ impl Encoder {
 					})?;
 					*self = replacement;
 					self.epoch = epoch;
+					in_place_idr = false;
 					force = true;
 				}
 				Err(error) => return Err(error),
@@ -830,9 +896,50 @@ impl Encoder {
 		if self.surface.is_none() {
 			return Err("FFmpeg encoder is using host input");
 		}
-		if force && self.produced_output && self.config.profile == Profile::Main {
-			self.restart()?;
+		let mut in_place_idr = false;
+		let mut force = force;
+		if force && self.produced_output {
+			if self.backend == Backend::Amf || !self.timeline.is_empty() {
+				self.restart()?;
+				if self.surface.is_none() {
+					return Err("FFmpeg encoder is using host input");
+				}
+				force = false;
+			} else {
+				in_place_idr = true;
+			}
 		}
+		loop {
+			let (mut packet, has_parameters) =
+				self.submit_surface_with_info(frame, force, timestamp)?;
+			if in_place_idr {
+				if !packet.data.is_empty() && packet.keyframe && has_parameters {
+					self.epoch = self
+						.epoch
+						.checked_add(1)
+						.ok_or("FFmpeg encoder epoch exhausted")?;
+					packet.epoch = self.epoch;
+					return Ok(packet);
+				}
+				self.restart()?;
+				if self.surface.is_none() {
+					return Err("FFmpeg encoder is using host input");
+				}
+				in_place_idr = false;
+				force = false;
+				continue;
+			}
+			return Ok(packet);
+		}
+	}
+
+	#[cfg(target_os = "windows")]
+	fn submit_surface_with_info(
+		&mut self,
+		frame: &platform::video::capture::Frame,
+		force: bool,
+		timestamp: u32,
+	) -> Result<(EncodedPacket, bool), &'static str> {
 		let native = self.native.as_ref().ok_or("FFmpeg video encoder stopped")?;
 		if self.timeline.len() >= MAX_PENDING_PICTURES || self.next_input == i64::MAX {
 			return Err("FFmpeg exceeded its pending picture limit");
@@ -857,7 +964,7 @@ impl Encoder {
 		native_result(result, "FFmpeg GPU surface encoding failed")?;
 		self.timeline.push_back((self.next_input, timestamp));
 		self.next_input += 1;
-		self.finish_packet(
+		self.finish_packet_with_info(
 			result,
 			length,
 			keyframe,
@@ -911,16 +1018,16 @@ impl Encoder {
 		picture: &[u8],
 		force: bool,
 	) -> Result<(Vec<u8>, bool), &'static str> {
-		let frame = self.submit(picture, force, 0)?;
+		let (frame, _) = self.submit_with_info(picture, force, 0)?;
 		Ok((frame.data, frame.keyframe))
 	}
 
-	fn submit(
+	fn submit_with_info(
 		&mut self,
 		picture: &[u8],
 		force: bool,
 		timestamp: u32,
-	) -> Result<EncodedPacket, &'static str> {
+	) -> Result<(EncodedPacket, bool), &'static str> {
 		self.check_cancelled()?;
 		let native = self.native.as_ref().ok_or("FFmpeg video encoder stopped")?;
 		if self.timeline.len() >= MAX_PENDING_PICTURES || self.next_input == i64::MAX {
@@ -950,7 +1057,7 @@ impl Encoder {
 		)?;
 		self.timeline.push_back((self.next_input, timestamp));
 		self.next_input += 1;
-		self.finish_packet(
+		self.finish_packet_with_info(
 			result,
 			length,
 			keyframe,
@@ -967,37 +1074,60 @@ impl Encoder {
 		presentation_index: i64,
 		input_timestamp: Option<u32>,
 	) -> Result<EncodedPacket, &'static str> {
+		self.finish_packet_with_info(
+			result,
+			length,
+			keyframe,
+			presentation_index,
+			input_timestamp,
+		)
+		.map(|(packet, _)| packet)
+	}
+
+	fn finish_packet_with_info(
+		&mut self,
+		result: i32,
+		length: usize,
+		keyframe: i32,
+		presentation_index: i64,
+		input_timestamp: Option<u32>,
+	) -> Result<(EncodedPacket, bool), &'static str> {
 		if result == 0 {
-			return Ok(EncodedPacket {
-				data: Vec::new(),
-				keyframe: false,
-				timestamp: input_timestamp.unwrap_or(0),
-				epoch: self.epoch,
-				input_accepted: input_timestamp.is_some(),
-			});
+			return Ok((
+				EncodedPacket {
+					data: Vec::new(),
+					keyframe: false,
+					timestamp: input_timestamp.unwrap_or(0),
+					epoch: self.epoch,
+					input_accepted: input_timestamp.is_some(),
+				},
+				false,
+			));
 		}
 		if result != 1 || length == 0 || length > self.config.max_bytes {
 			return Err("FFmpeg video encoding failed or exceeded its frame limit");
 		}
 		let timestamp = take_timestamp(&mut self.timeline, presentation_index)?;
 		let data = &self.output[..length];
-		crate::video::validate_source_for_codec(data, self.config.codec)
+		let inspection = crate::video::inspect_source_for_codec(data, self.config.codec)
 			.map_err(|_| "FFmpeg returned an invalid video bitstream")?;
-		let keyframe =
-			keyframe != 0 && crate::video::is_keyframe_for_codec(data, self.config.codec);
+		let keyframe = keyframe != 0 && inspection.keyframe;
 		if (self.config.profile == Profile::Baseline || !self.produced_output)
-			&& (!keyframe || !crate::video::has_parameter_sets_for_codec(data, self.config.codec))
+			&& (!keyframe || !inspection.has_parameters)
 		{
 			return Err("FFmpeg initial or camera frame was not independently decodable");
 		}
 		self.produced_output = true;
-		Ok(EncodedPacket {
-			data: data.to_vec(),
-			keyframe,
-			timestamp,
-			epoch: self.epoch,
-			input_accepted: input_timestamp.is_some(),
-		})
+		Ok((
+			EncodedPacket {
+				data: data.to_vec(),
+				keyframe,
+				timestamp,
+				epoch: self.epoch,
+				input_accepted: input_timestamp.is_some(),
+			},
+			inspection.has_parameters,
+		))
 	}
 }
 
@@ -1013,6 +1143,7 @@ mod tests {
 		max_bytes: 128 * 1024,
 		profile: Profile::Baseline,
 		codec: VideoCodec::H264,
+		openh264: false,
 		adapter: None,
 		hdr: None,
 	};
@@ -1543,5 +1674,127 @@ mod tests {
 		})
 		.unwrap();
 		assert!(capped.encode(&picture, true).is_err());
+	}
+
+	#[test]
+	fn in_place_forced_idr_advances_epoch_without_reopening_native_context() {
+		use openh264::formats::YUVSource;
+		let config = Config {
+			profile: Profile::Main,
+			..CAMERA
+		};
+		let mut encoder = Encoder::software(config).unwrap();
+		let pointer = encoder.native.as_ref().unwrap().pointer;
+		let mut picture = vec![128; config.picture_bytes().unwrap()];
+		let first = encoder.encode_at(&picture, false, 3000).unwrap();
+		assert!(first.keyframe && first.epoch == 0);
+		picture[..640 * 480].fill(96);
+		let delta = encoder.encode_at(&picture, false, 6000).unwrap();
+		assert!(!delta.keyframe && delta.epoch == 0);
+		picture[..640 * 480].fill(160);
+		let forced = encoder.encode_at(&picture, true, 9000).unwrap();
+		assert!(forced.keyframe);
+		assert_eq!(forced.epoch, 1);
+		assert_eq!(encoder.epoch(), 1);
+		assert_eq!(
+			encoder.native.as_ref().unwrap().pointer,
+			pointer,
+			"forced IDR on an idle low-latency session should not recreate the encoder"
+		);
+		assert!(crate::video::has_parameter_sets_for_codec(
+			&forced.data,
+			VideoCodec::H264
+		));
+		let mut fresh = openh264::decoder::Decoder::new().unwrap();
+		assert_eq!(
+			fresh.decode(&forced.data).unwrap().unwrap().dimensions(),
+			(640, 480)
+		);
+	}
+
+	#[test]
+	fn interrupt_control_guard_survives_moves_and_reclaims_on_failed_open() {
+		let control = Arc::new(AtomicBool::new(false));
+		let guard = ControlGuard::new(control.clone());
+		assert_eq!(Arc::strong_count(&control), 2);
+		let opaque = guard.as_opaque();
+		let moved = std::hint::black_box(guard);
+		// SAFETY: opaque points to moved's live raw Control allocation.
+		assert_eq!(unsafe { cancelled(opaque) }, 0);
+		control.store(true, Ordering::Release);
+		assert_eq!(unsafe { cancelled(opaque) }, 1);
+		drop(moved);
+		assert_eq!(Arc::strong_count(&control), 1);
+
+		control.store(false, Ordering::Release);
+		let unmatched = model::VideoAdapter {
+			#[cfg(any(target_os = "linux", target_os = "windows"))]
+			vendor_id: 0x10de,
+			#[cfg(target_os = "macos")]
+			vendor_id: 0x106b,
+			device_id: u32::MAX,
+			#[cfg(target_os = "linux")]
+			identity: model::VideoAdapterIdentity::Pci {
+				domain: u32::MAX,
+				bus: u8::MAX,
+				device: u8::MAX,
+				function: u8::MAX,
+			},
+			#[cfg(target_os = "windows")]
+			identity: model::VideoAdapterIdentity::WindowsLuid(u64::MAX),
+			#[cfg(target_os = "macos")]
+			identity: model::VideoAdapterIdentity::MetalRegistry(u64::MAX),
+		};
+		let result = Encoder::open_controlled(
+			Config {
+				#[cfg(target_os = "macos")]
+				codec: VideoCodec::Av1,
+				adapter: Some(unmatched),
+				..CAMERA
+			},
+			BACKENDS[0],
+			control.clone(),
+		);
+		assert!(result.is_err());
+		assert_eq!(
+			Arc::strong_count(&control),
+			1,
+			"Failed native open must reclaim its ControlGuard allocation"
+		);
+	}
+
+	#[test]
+	fn host_fallback_advances_across_backends_and_respects_cancellation() {
+		let control = Arc::new(AtomicBool::new(false));
+		let config = Config {
+			profile: Profile::Main,
+			adapter: Some(model::VideoAdapter::default()),
+			..CAMERA
+		};
+		let mut encoder =
+			Encoder::open_host_fallback(config, BACKENDS[0], 2, control.clone()).unwrap();
+		assert!(!encoder.hardware());
+		let picture = vec![128; config.picture_bytes().unwrap()];
+		let frame = encoder.encode_at(&picture, true, 3000).unwrap();
+		assert!(frame.keyframe && !frame.data.is_empty());
+		drop(encoder);
+
+		for codec in [VideoCodec::H265, VideoCodec::Av1] {
+			assert!(
+				Encoder::open_host_fallback(
+					Config { codec, ..config },
+					BACKENDS[0],
+					2,
+					control.clone(),
+				)
+				.is_err()
+			);
+		}
+		control.store(true, Ordering::Release);
+		assert_eq!(
+			Encoder::open_host_fallback(config, BACKENDS[0], 2, control.clone()).err(),
+			Some(ENCODE_CANCELLED)
+		);
+		assert_eq!(Arc::strong_count(&control), 1);
 	}
 }

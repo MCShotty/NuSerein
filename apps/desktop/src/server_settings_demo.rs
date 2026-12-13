@@ -296,6 +296,7 @@ pub fn execute_admin(
 		}
 		Action::AuditLog(query) => execute_audit_log(state, guild, query),
 		Action::Invites(action) => execute_invites(state, guild, action),
+		Action::Extras(action) => execute_extras(state, guild, action),
 		Action::Integrations(action) => execute_integrations(state, guild, action),
 		Action::Roles(action) => execute_roles(state, guild, action),
 		Action::LoadEmojis
@@ -337,9 +338,12 @@ pub fn execute_admin(
 						uploader: Some(owner.clone()),
 					});
 				}
-				Action::RenameEmoji { id, name } => {
+				Action::RenameEmoji { id, name, roles } => {
 					if let Some(row) = page.items.iter_mut().find(|row| row.emoji.id == id) {
 						row.emoji.name = name;
+						if let Some(roles) = roles {
+							row.emoji.roles = Some(roles);
+						}
 					}
 				}
 				Action::DeleteEmoji { id } => page.items.retain(|row| row.emoji.id != id),
@@ -426,23 +430,26 @@ pub fn execute_admin(
 		| Action::CreateSound { .. }
 		| Action::EditSound { .. }
 		| Action::DeleteSound { .. } => {
-			let sound = |id: u64, name: &str, emoji: Option<&str>, volume: f32| Sound {
-				sound: model::soundboard::Sound {
-					id: Id(id),
-					name: name.into(),
-					volume,
-					emoji_id: None,
-					emoji_name: emoji.map(str::to_owned),
-					guild: Some(guild),
-					available: true,
-				},
-				uploader: Some(owner.clone()),
-			};
+			let sound =
+				|id: u64, name: &str, emoji: Option<&str>, emoji_id: Option<Id>, volume: f32| {
+					Sound {
+						sound: model::soundboard::Sound {
+							id: Id(id),
+							name: name.into(),
+							volume,
+							emoji_id,
+							emoji_name: emoji.map(str::to_owned),
+							guild: Some(guild),
+							available: true,
+						},
+						uploader: Some(owner.clone()),
+					}
+				};
 			let mut page = state.server_admin.sounds.clone().unwrap_or_else(|| Sounds {
 				items: vec![
-					sound(9301, "Synthetic fanfare", Some("\u{1f3ba}"), 1.0),
-					sound(9302, "Drum roll", Some("\u{1f941}"), 0.8),
-					sound(9303, "A sound without an emoji", None, 0.5),
+					sound(9301, "Synthetic fanfare", Some("\u{1f3ba}"), None, 1.0),
+					sound(9302, "Drum roll", Some("\u{1f941}"), None, 0.8),
+					sound(9303, "A sound without an emoji", None, None, 0.5),
 				],
 				limit: Some(8),
 			});
@@ -450,6 +457,7 @@ pub fn execute_admin(
 				Action::CreateSound {
 					name,
 					emoji,
+					emoji_id,
 					volume,
 					..
 				} => {
@@ -463,6 +471,7 @@ pub fn execute_admin(
 						id,
 						&name,
 						(!emoji.is_empty()).then_some(emoji.as_str()),
+						emoji_id,
 						f32::from(volume) / 100.0,
 					));
 				}
@@ -470,15 +479,26 @@ pub fn execute_admin(
 					id,
 					name,
 					emoji,
+					emoji_id,
 					volume,
 				} => {
 					if let Some(row) = page.items.iter_mut().find(|row| row.sound.id == id) {
 						row.sound.name = name;
 						row.sound.volume = f32::from(volume) / 100.0;
-						match emoji {
-							model::Patch::Absent => {}
-							model::Patch::Null => row.sound.emoji_name = None,
-							model::Patch::Value(emoji) => row.sound.emoji_name = Some(emoji),
+						match (emoji, emoji_id) {
+							(model::Patch::Value(emoji), _) => {
+								row.sound.emoji_id = None;
+								row.sound.emoji_name = Some(emoji);
+							}
+							(_, model::Patch::Value(custom)) => {
+								row.sound.emoji_id = Some(custom);
+								row.sound.emoji_name = None;
+							}
+							(model::Patch::Null, _) | (_, model::Patch::Null) => {
+								row.sound.emoji_id = None;
+								row.sound.emoji_name = None;
+							}
+							(model::Patch::Absent, model::Patch::Absent) => {}
 						}
 					}
 				}
@@ -718,6 +738,8 @@ fn execute_access(
 						invites_until: Some(now + 3_600_000_000_000),
 						dms_until: None,
 					}),
+					raid_detected_at: None,
+					dm_spam_detected_at: None,
 				}
 			})
 	};
@@ -1036,6 +1058,9 @@ fn execute_roles(
 			page.total = page.items.len() as u64;
 			return model::server_admin::Result::Roles(Outcome::Members { role, page });
 		}
+		Action::AddMembers { role, users } => {
+			return model::server_admin::Result::Roles(Outcome::MembersAdded { role, users });
+		}
 	}
 	catalog
 		.items
@@ -1043,23 +1068,32 @@ fn execute_roles(
 	model::server_admin::Result::Roles(Outcome::Catalog { catalog, selected })
 }
 
-fn invite_snapshot(state: &State, guild: Id) -> model::server_invites::Snapshot {
+fn invite_snapshot(state: &State, guild: Id, scope: Option<Id>) -> model::server_invites::Snapshot {
 	use model::server_invites::{Invite, Snapshot};
-	if let Some(snapshot) = &state.server_admin.invites {
+	if let Some(snapshot) = &state.server_admin.invites
+		&& snapshot.channel == scope
+	{
 		return snapshot.clone();
 	}
 	let now = std::time::SystemTime::now()
 		.duration_since(std::time::UNIX_EPOCH)
 		.unwrap_or_default()
 		.as_nanos() as i128;
-	let channel = state.invite_channel(guild);
+	let channel = scope.or_else(|| state.invite_channel(guild));
+	let channel_name = scope.and_then(|id| state.channel(id).map(|c| c.name.clone()));
 	Snapshot {
 		guild,
-		features: vec!["COMMUNITY".into()],
+		channel: scope,
+		features: if scope.is_some() {
+			Vec::new()
+		} else {
+			vec!["COMMUNITY".into()]
+		},
 		items: [
 			"Avery", "Mika", "Rowan", "Sam", "Taylor", "Morgan", "Alex", "Jamie",
 		]
 		.into_iter()
+		.take(if scope.is_some() { 3 } else { 8 })
 		.enumerate()
 		.map(|(index, name)| {
 			let mut user = state.user.clone().expect("fixture owner");
@@ -1070,15 +1104,17 @@ fn invite_snapshot(state: &State, guild: Id) -> model::server_invites::Snapshot 
 				code: format!("demo-link-{}", index + 1),
 				inviter: Some(user),
 				channel,
-				channel_name: Some(
-					[
-						"general",
-						"game-night",
-						"announcements",
-						"a-long-channel-name-for-the-community",
-					][index % 4]
-						.into(),
-				),
+				channel_name: channel_name.clone().or_else(|| {
+					Some(
+						[
+							"general",
+							"game-night",
+							"announcements",
+							"a-long-channel-name-for-the-community",
+						][index % 4]
+							.into(),
+					)
+				}),
 				uses: Some(if index == 2 { 6 } else { 0 }),
 				max_uses: Some(0),
 				max_age: Some(if index == 5 { 0 } else { 30 * 86400 }),
@@ -1104,10 +1140,10 @@ fn execute_invites(
 	action: model::server_invites::Action,
 ) -> model::server_admin::Result {
 	use model::server_invites::Action;
-	let mut snapshot = invite_snapshot(state, guild);
+	let mut snapshot = invite_snapshot(state, guild, action.scope());
 	match action {
-		Action::Load => {}
-		Action::Revoke { code } => snapshot.items.retain(|invite| invite.code != code),
+		Action::Load { .. } => {}
+		Action::Revoke { code, .. } => snapshot.items.retain(|invite| invite.code != code),
 		Action::SetPaused { paused } => {
 			snapshot
 				.features
@@ -1118,6 +1154,136 @@ fn execute_invites(
 		}
 	}
 	model::server_admin::Result::Invites(snapshot)
+}
+
+fn execute_extras(
+	state: &State,
+	guild: Id,
+	action: model::server_extras::Action,
+) -> model::server_admin::Result {
+	use model::server_extras::{
+		Action, Result as ExtrasResult, ServerTemplate, TemplatesSnapshot, VanityUrl,
+		WidgetSettings,
+	};
+	let result = match action {
+		Action::LoadVanity => ExtrasResult::Vanity(
+			state
+				.server_admin
+				.vanity
+				.clone()
+				.filter(|v| v.guild == guild)
+				.unwrap_or(VanityUrl {
+					guild,
+					code: Some("synthetic-guild".into()),
+					uses: 12,
+				}),
+		),
+		Action::SaveVanity { code } => ExtrasResult::Vanity(VanityUrl {
+			guild,
+			code,
+			uses: state
+				.server_admin
+				.vanity
+				.as_ref()
+				.filter(|v| v.guild == guild)
+				.map_or(0, |v| v.uses),
+		}),
+		Action::LoadWidget => ExtrasResult::Widget(
+			state
+				.server_admin
+				.widget
+				.filter(|w| w.guild == guild)
+				.unwrap_or_else(|| WidgetSettings {
+					guild,
+					enabled: true,
+					channel_id: state
+						.channels
+						.iter()
+						.find(|c| c.guild == Some(guild) && c.kind == 0)
+						.map(|c| c.id),
+				}),
+		),
+		Action::SaveWidget {
+			enabled,
+			channel_id,
+		} => ExtrasResult::Widget(WidgetSettings {
+			guild,
+			enabled,
+			channel_id,
+		}),
+		Action::LoadTemplates => ExtrasResult::Templates(
+			state
+				.server_admin
+				.templates
+				.clone()
+				.filter(|t| t.guild == guild)
+				.unwrap_or(TemplatesSnapshot {
+					guild,
+					items: vec![ServerTemplate {
+						code: "2TffvPucqHkN".into(),
+						name: "Starter Layout".into(),
+						description: Some("Default channels and roles".into()),
+						usage_count: 3,
+						creator_id: state.user.as_ref().map(|u| u.id),
+						updated_at: Some("2026-01-01T00:00:00+00:00".into()),
+						is_dirty: Some(false),
+					}],
+				}),
+		),
+		Action::CreateTemplate { name, description } => {
+			let mut snapshot = state
+				.server_admin
+				.templates
+				.clone()
+				.filter(|t| t.guild == guild)
+				.unwrap_or(TemplatesSnapshot {
+					guild,
+					items: vec![],
+				});
+			let code = format!("tmpl{:04}", snapshot.items.len() + 1);
+			if snapshot.items.len() < model::server_extras::MAX_TEMPLATES {
+				snapshot.items.push(ServerTemplate {
+					code,
+					name,
+					description: (!description.is_empty()).then_some(description),
+					usage_count: 0,
+					creator_id: state.user.as_ref().map(|u| u.id),
+					updated_at: Some("2026-01-01T00:00:00+00:00".into()),
+					is_dirty: Some(false),
+				});
+			}
+			ExtrasResult::Templates(snapshot)
+		}
+		Action::SyncTemplate { code } => {
+			let mut snapshot = state
+				.server_admin
+				.templates
+				.clone()
+				.filter(|t| t.guild == guild)
+				.unwrap_or(TemplatesSnapshot {
+					guild,
+					items: vec![],
+				});
+			if let Some(item) = snapshot.items.iter_mut().find(|item| item.code == code) {
+				item.is_dirty = Some(false);
+			}
+			ExtrasResult::Templates(snapshot)
+		}
+		Action::DeleteTemplate { code } => {
+			let mut snapshot = state
+				.server_admin
+				.templates
+				.clone()
+				.filter(|t| t.guild == guild)
+				.unwrap_or(TemplatesSnapshot {
+					guild,
+					items: vec![],
+				});
+			snapshot.items.retain(|item| item.code != code);
+			ExtrasResult::Templates(snapshot)
+		}
+	};
+	model::server_admin::Result::Extras(result)
 }
 
 /// Same offline invite creation for the desktop demo and framebuffer harness.
@@ -1135,7 +1301,8 @@ pub fn execute_action(
 		} => {
 			let code = format!("synthetic-{request}");
 			if state.server_admin.guild == Some(guild) {
-				let mut snapshot = invite_snapshot(state, guild);
+				let scope = state.server_admin.invites.as_ref().and_then(|s| s.channel);
+				let mut snapshot = invite_snapshot(state, guild, scope);
 				let now = std::time::SystemTime::now()
 					.duration_since(std::time::UNIX_EPOCH)
 					.unwrap_or_default()
@@ -1430,6 +1597,7 @@ fn execute_integrations(
 			channel,
 			name,
 			scope,
+			avatar,
 		} => {
 			page.channel = scope;
 			let items = page.webhooks.as_mut().unwrap();
@@ -1440,7 +1608,7 @@ fn execute_integrations(
 				channel: Some(channel),
 				kind: 1,
 				name: Some(name),
-				avatar: None,
+				avatar: avatar.map(|_| "cccccccccccccccccccccccccccccccc".into()),
 				application_id: None,
 				user: state.user.clone(),
 				source_guild: None,

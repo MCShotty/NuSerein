@@ -46,6 +46,7 @@ mod server_access;
 mod server_actions;
 mod server_admin;
 mod server_audit_log;
+mod server_extras;
 mod server_integrations;
 mod server_invites;
 mod server_moderation;
@@ -397,6 +398,29 @@ impl DiscordApi {
 		.await
 		.map(|_| ())
 	}
+	/// Unofficial normal-user DM/Group DM call region override (`PATCH /channels/{id}/call`).
+	pub async fn set_call_region(
+		&self,
+		channel: model::Id,
+		region: Option<&str>,
+	) -> Result<(), Failure> {
+		if let Some(region) = region
+			&& (region.is_empty()
+				|| region.len() > 64
+				|| !region
+					.bytes()
+					.all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+		{
+			return Err(Failure::Protocol);
+		}
+		self.request(
+			Method::PATCH,
+			&format!("/channels/{channel}/call"),
+			Some(serde_json::json!({ "region": region })),
+		)
+		.await
+		.map(|_| ())
+	}
 	// https://docs.discord.com/developers/resources/invite#get-invite
 	async fn invite(&self, code: &str) -> Result<model::InvitePreview, Failure> {
 		if !client_core::invites::valid_code(code) {
@@ -477,6 +501,19 @@ impl DiscordApi {
 		if !request.valid() {
 			return Err(Failure::Protocol);
 		}
+		let channels: Vec<_> = request
+			.template()
+			.channels()
+			.iter()
+			.enumerate()
+			.map(|(idx, (name, kind))| {
+				serde_json::json!({
+					"id": (idx + 1).to_string(),
+					"name": name,
+					"type": kind,
+				})
+			})
+			.collect();
 		let bytes = self
 			.request_limited(
 				Method::POST,
@@ -485,8 +522,8 @@ impl DiscordApi {
 					"name": request.name(),
 					"icon": request.icon(),
 					"system_channel_id": null,
-					"channels": [],
-					"guild_template_code": "2TffvPucqHkN",
+					"channels": channels,
+					"guild_template_code": request.template().template_code(),
 				})),
 				64 * 1024,
 			)
@@ -614,7 +651,23 @@ impl AuthProvider for DiscordApi {
 		self.current_user().await
 	}
 }
-fn reaction_path(
+impl DiscordApi {
+	/// Documented: `POST /channels/{channel}/typing` (fire-and-forget typing indicator).
+	pub async fn send_typing(&self, channel: Id) -> Result<(), Failure> {
+		if channel.0 == 0 {
+			return Err(Failure::Protocol);
+		}
+		self.request_limited(
+			Method::POST,
+			&format!("/channels/{channel}/typing"),
+			None,
+			4096,
+		)
+		.await
+		.map(|_| ())
+	}
+}
+fn reaction_emoji_path(
 	channel: model::Id,
 	message: model::Id,
 	emoji: &model::ReactionEmoji,
@@ -629,18 +682,45 @@ fn reaction_path(
 	// Encode the complete emoji as one path component, including custom-name separators.
 	let encoded: String = value.bytes().map(|byte| format!("%{byte:02X}")).collect();
 	Some(format!(
-		"/channels/{channel}/messages/{message}/reactions/{encoded}/@me"
+		"/channels/{channel}/messages/{message}/reactions/{encoded}"
 	))
+}
+fn reaction_path(
+	channel: model::Id,
+	message: model::Id,
+	emoji: &model::ReactionEmoji,
+	burst: bool,
+) -> Option<String> {
+	let mut path = reaction_emoji_path(channel, message, emoji)?;
+	path.push_str(if burst { "/@me?type=1" } else { "/@me" });
+	Some(path)
+}
+fn reaction_user_path(
+	channel: model::Id,
+	message: model::Id,
+	emoji: &model::ReactionEmoji,
+	user: model::Id,
+) -> Option<String> {
+	if user.0 == 0 {
+		return None;
+	}
+	let mut path = reaction_emoji_path(channel, message, emoji)?;
+	path.push_str(&format!("/{user}"));
+	Some(path)
 }
 fn reaction_users_path(
 	channel: model::Id,
 	message: model::Id,
 	emoji: &model::ReactionEmoji,
+	burst: bool,
 	after: Option<model::Id>,
 ) -> Option<String> {
-	let mut path = reaction_path(channel, message, emoji)?;
-	path.truncate(path.len() - "/@me".len());
-	path.push_str("?limit=100");
+	let mut path = reaction_emoji_path(channel, message, emoji)?;
+	path.push_str(if burst {
+		"?limit=100&type=1"
+	} else {
+		"?limit=100&type=0"
+	});
 	if let Some(after) = after {
 		path.push_str(&format!("&after={after}"));
 	}
@@ -891,6 +971,11 @@ mod tests {
 				))
 				.unwrap();
 				api.base = format!("http://{}", listener.local_addr().unwrap());
+				let payload_len = if status.starts_with("200") {
+					5
+				} else {
+					mfa::MAX_WIRE + 1
+				};
 				let server = tokio::spawn(async move {
 					let (mut stream, _) = listener.accept().await.unwrap();
 					let mut headers = Vec::new();
@@ -898,15 +983,21 @@ mod tests {
 						assert!(headers.len() < 4096);
 						headers.push(stream.read_u8().await.unwrap());
 					}
+					let payload = "x".repeat(payload_len);
 					let body = if chunked {
-						"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\n12345\r\n0\r\n\r\n"
+						format!(
+							"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{payload}\r\n0\r\n\r\n",
+							payload.len()
+						)
 					} else {
-						"Content-Length: 5\r\nConnection: close\r\n\r\n12345"
+						format!(
+							"Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+							payload.len()
+						)
 					};
-					stream
+					let _ = stream
 						.write_all(format!("HTTP/1.1 {status}\r\n{body}").as_bytes())
-						.await
-						.unwrap();
+						.await;
 					assert!(
 						tokio::time::timeout(Duration::from_millis(25), listener.accept())
 							.await
@@ -921,6 +1012,61 @@ mod tests {
 				server.await.unwrap();
 			}
 		}
+	}
+
+	#[tokio::test]
+	async fn non_2xx_error_larger_than_caller_limit_is_classified_and_records_cooldown() {
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let mut api = DiscordApi::new(Arc::new(
+			SessionSecret::from_owner_input("SYNTHETIC_ERROR_LIMIT_TOKEN".into()).unwrap(),
+		))
+		.unwrap();
+		api.base = format!("http://{}", listener.local_addr().unwrap());
+		let rate_limited_body = r#"{"message":"You are being rate limited for synthetic testing purposes.","retry_after":30.0,"global":false}"#;
+		let forbidden_body =
+			r#"{"code":50013,"message":"Missing Permissions for this synthetic resource in test"}"#;
+		assert!(rate_limited_body.len() > 64);
+		assert!(forbidden_body.len() > 64);
+		let server = tokio::spawn(async move {
+			for (status, body) in [
+				("429 Too Many Requests", rate_limited_body),
+				("403 Forbidden", forbidden_body),
+			] {
+				let (mut stream, _) = listener.accept().await.unwrap();
+				let mut headers = Vec::new();
+				while !headers.ends_with(b"\r\n\r\n") {
+					assert!(headers.len() < 4096);
+					headers.push(stream.read_u8().await.unwrap());
+				}
+				stream
+					.write_all(
+						format!(
+							"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+							body.len()
+						)
+						.as_bytes(),
+					)
+					.await
+					.unwrap();
+			}
+		});
+		assert_eq!(
+			api.request_limited(Method::POST, "/synthetic/limited", None, 64)
+				.await,
+			Err(Failure::RateLimited)
+		);
+		let route = rate_limits::Route::new(&Method::POST, "/synthetic/limited");
+		assert!(
+			api.cooldown.lock().await.deadline(&route).unwrap()
+				> Instant::now() + MAX_RATE_LIMIT_WAIT,
+			"429 body larger than caller max_bytes must still record cooldown"
+		);
+		assert_eq!(
+			api.request_limited(Method::POST, "/synthetic/forbidden", None, 64)
+				.await,
+			Err(Failure::Forbidden)
+		);
+		server.await.unwrap();
 	}
 
 	#[tokio::test]
@@ -1563,6 +1709,7 @@ mod tests {
 							content: "Synthetic reply".into(),
 							nonce: "local".into(),
 							reply: Some(Reply::to(model::Id(50))),
+							tts: false,
 						})
 						.await
 					else {
@@ -1842,15 +1989,15 @@ mod tests {
                     socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
                 }
             });
-            let Event::Search {channel:Id(1),request:8,result:Ok(Outcome::Page(page))}=api.execute(Command::Search {channel:Id(1),guild:Some(Id(2)),query:"x&#?..".into(),before:None,offset:0,oldest:false,request:8}).await else {panic!()};
+            let Event::Search {channel:Id(1),request:8,result:Ok(Outcome::Page(page))}=api.execute(Command::Search {channel:Id(1),guild:Some(Id(2)),query:"x&#?..".into(),before:None,offset:0,sort:model::SearchSort::Newest,include_nsfw:false,request:8}).await else {panic!()};
             assert_eq!(page.hits[0].id,Id(9));
             // Oldest first, the cursor is a lower bound: the next page holds newer IDs.
-            assert!(matches!(api.search(Id(1),None,"x",Some(Id(9)),0,true).await,Ok(Outcome::Page(p)) if p.hits.len()==1 && p.hits[0].id==Id(10)));
-            assert!(matches!(api.search(Id(1),Some(Id(2)),"x before_id:8",Some(Id(9)),25,false).await,Ok(Outcome::Page(p)) if p.total == 50));
-            assert!(matches!(api.search(Id(1),None,"x",None,9975,false).await,Ok(Outcome::Page(p)) if p.total == 10000));
-            assert!(matches!(api.search(Id(1),None,"x before_id:9",None,25,false).await,Err(Failure::Protocol)));
-            assert!(matches!(api.search(Id(1),None,"x",None,9976,false).await,Err(Failure::Protocol)));
-            assert!(matches!(api.search(Id(1),None,"x",None,0,false).await,Err(Failure::Forbidden)));
+            assert!(matches!(api.search(Id(1),None,"x",Some(Id(9)),0,model::SearchSort::Oldest,false).await,Ok(Outcome::Page(p)) if p.hits.len()==1 && p.hits[0].id==Id(10)));
+            assert!(matches!(api.search(Id(1),Some(Id(2)),"x before_id:8",Some(Id(9)),25,model::SearchSort::Newest,false).await,Ok(Outcome::Page(p)) if p.total == 50));
+            assert!(matches!(api.search(Id(1),None,"x",None,9975,model::SearchSort::Newest,false).await,Ok(Outcome::Page(p)) if p.total == 10000));
+            assert!(matches!(api.search(Id(1),None,"x before_id:9",None,25,model::SearchSort::Newest,false).await,Err(Failure::Protocol)));
+            assert!(matches!(api.search(Id(1),None,"x",None,9976,model::SearchSort::Newest,false).await,Err(Failure::Protocol)));
+            assert!(matches!(api.search(Id(1),None,"x",None,0,model::SearchSort::Newest,false).await,Err(Failure::Forbidden)));
             let Event::Search { channel:Id(1),request:9,result:Ok(Outcome::Pins(page)) } = api.execute(Command::Pins { channel:Id(1),before:None,request:9 }).await else {panic!()};
             assert!(page.hits[0].id == Id(9) && page.partial);
             let cursor = page.pin_cursor.unwrap();
@@ -1858,7 +2005,7 @@ mod tests {
             assert!(matches!(api.pins(Id(1),Some(cursor)).await,Err(Failure::Protocol)));
             assert!(matches!(api.pins(Id(1),Some(i128::MAX)).await,Err(Failure::Protocol)));
             assert!(matches!(api.pins(Id(1),None).await,Err(Failure::Forbidden)));
-            assert!(matches!(api.search(Id(1),None,"x",None,0,false).await,Ok(Outcome::Indexing)));
+            assert!(matches!(api.search(Id(1),None,"x",None,0,model::SearchSort::Newest,false).await,Ok(Outcome::Indexing)));
             assert!(api.cooldown.lock().await.global<=Instant::now());
             server.await.unwrap();
         }).await.unwrap();
@@ -1995,6 +2142,7 @@ mod tests {
 			] {
 				assert!(matches!(
 					api.execute(Command::Reactions(R::Set {
+						burst: false,
 						channel: Id(1),
 						message: Id(2),
 						emoji,
@@ -2033,7 +2181,8 @@ mod tests {
 					&ReactionEmoji {
 						id: None,
 						name: None
-					}
+					},
+					false,
 				)
 				.is_none()
 			);
@@ -2047,10 +2196,25 @@ mod tests {
 						id: Some(model::Id(3)),
 						name: Some("a/b".into()),
 					},
+					false,
 					Some(model::Id(4)),
 				)
 				.as_deref(),
-				Some("/channels/1/messages/2/reactions/%61%2F%62%3A%33?limit=100&after=4")
+				Some("/channels/1/messages/2/reactions/%61%2F%62%3A%33?limit=100&type=0&after=4")
+			);
+			assert_eq!(
+				reaction_users_path(
+					model::Id(1),
+					model::Id(2),
+					&model::ReactionEmoji {
+						id: Some(model::Id(3)),
+						name: Some("a/b".into()),
+					},
+					true,
+					None,
+				)
+				.as_deref(),
+				Some("/channels/1/messages/2/reactions/%61%2F%62%3A%33?limit=100&type=1")
 			);
 		}
 	}
@@ -2079,7 +2243,7 @@ mod tests {
                 let body=r#"{"id":"100","channel_id":"2","author":{"id":"1","username":"Synthetic"},"content":"","nonce":"local","sticker_items":[{"id":"9","name":"Wave","format_type":1}]}"#;
                 socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
             });
-            let result=api.execute(Command::Send{channel:model::Id(2),content:String::new(),nonce:"local".into(),reply:Some(Reply::to(model::Id(50))),sticker:Some(model::Id(9))}).await;
+            let result=api.execute(Command::Send{channel:model::Id(2),content:String::new(),nonce:"local".into(),reply:Some(Reply::to(model::Id(50))),sticker:Some(model::Id(9)),tts:false}).await;
             assert!(matches!(result,Event::SendResult{result:Ok(message),..} if message.sticker_items.len()==1));
             server.await.unwrap();
         }).await.unwrap();
@@ -2432,6 +2596,7 @@ mod tests {
 				content: "Synthetic local test".into(),
 				nonce: "local".into(),
 				reply: None,
+				tts: false,
 			}),
 		)
 		.await
@@ -2603,6 +2768,7 @@ mod tests {
 					content: "e".into(),
 					nonce: "spam".into(),
 					reply: None,
+					tts: false,
 				},
 				|nonce| throttled.push(nonce.to_owned()),
 			),
@@ -2613,6 +2779,154 @@ mod tests {
 		assert!(started.elapsed() < Duration::from_millis(900));
 		assert_eq!(throttled, ["spam"]);
 		assert_eq!(server.await.unwrap(), [true, true]);
+	}
+	#[tokio::test]
+	async fn long_rate_limit_send_does_not_tight_loop_throttled_retries() {
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let address = listener.local_addr().unwrap();
+		let server = tokio::spawn(async move {
+			let (mut socket, _) = listener.accept().await.unwrap();
+			let mut request = Vec::new();
+			while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+				let mut bytes = [0; 1024];
+				let n = socket.read(&mut bytes).await.unwrap();
+				assert!(n > 0 && request.len() < 8192);
+				request.extend_from_slice(&bytes[..n]);
+			}
+			assert!(request.starts_with(b"POST /channels/2/messages HTTP/1.1\r\n"));
+			let body =
+				r#"{"message":"You are being rate limited.","retry_after":60.0,"global":false}"#;
+			socket
+				.write_all(
+					format!(
+						"HTTP/1.1 429 Too Many Requests\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+						body.len()
+					)
+					.as_bytes(),
+				)
+				.await
+				.unwrap();
+			assert!(
+				tokio::time::timeout(Duration::from_millis(50), listener.accept())
+					.await
+					.is_err(),
+				"long cooldown must not replay the write immediately"
+			);
+		});
+		let mut api = DiscordApi::new(Arc::new(
+			SessionSecret::from_owner_input("SYNTHETIC_SECRET_MARKER".into()).unwrap(),
+		))
+		.unwrap();
+		api.base = format!("http://{address}");
+		let mut throttled = Vec::new();
+		let event = tokio::time::timeout(
+			Duration::from_secs(2),
+			api.execute_write(
+				Command::Send {
+					sticker: None,
+					channel: model::Id(2),
+					content: "slowmode".into(),
+					nonce: "long-wait".into(),
+					reply: None,
+					tts: false,
+				},
+				|nonce| throttled.push(nonce.to_owned()),
+			),
+		)
+		.await
+		.unwrap();
+		assert!(matches!(
+			event,
+			Event::SendResult {
+				result: Err(Failure::RateLimited),
+				..
+			}
+		));
+		assert!(
+			throttled.is_empty(),
+			"unwaitable cooldown must not spam throttled callbacks"
+		);
+		let route = rate_limits::Route::new(&Method::POST, "/channels/2/messages");
+		assert!(
+			api.cooldown.lock().await.deadline(&route).unwrap()
+				> Instant::now() + MAX_RATE_LIMIT_WAIT
+		);
+		server.await.unwrap();
+	}
+	#[tokio::test]
+	async fn thread_starter_reads_via_around_history_and_rejects_empty_or_neighbor() {
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let address = listener.local_addr().unwrap();
+		let responses = [
+			r#"[{"id":"10","channel_id":"5","author":{"id":"1","username":"Synthetic"},"content":"Starter"}]"#,
+			r#"[]"#,
+			r#"[{"id":"11","channel_id":"5","author":{"id":"1","username":"Synthetic"},"content":"Neighbor"}]"#,
+			r#"[{"id":"10","channel_id":"9","author":{"id":"1","username":"Synthetic"},"content":"Wrong channel"}]"#,
+		];
+		let server = tokio::spawn(async move {
+			for body in responses {
+				let (mut socket, _) = listener.accept().await.unwrap();
+				let mut request = Vec::new();
+				while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+					let mut bytes = [0; 1024];
+					let n = socket.read(&mut bytes).await.unwrap();
+					assert!(n > 0 && request.len() < 4096);
+					request.extend_from_slice(&bytes[..n]);
+				}
+				assert!(
+					request.starts_with(b"GET /channels/5/messages?limit=1&around=10 HTTP/1.1\r\n"),
+					"thread starter must use history around query"
+				);
+				socket
+					.write_all(
+						format!(
+							"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+							body.len()
+						)
+						.as_bytes(),
+					)
+					.await
+					.unwrap();
+			}
+		});
+		let mut api = DiscordApi::new(Arc::new(
+			SessionSecret::from_owner_input("SYNTHETIC_THREAD_STARTER_TOKEN".into()).unwrap(),
+		))
+		.unwrap();
+		api.base = format!("http://{address}");
+		let event = api
+			.execute(Command::ThreadStarter {
+				thread: Id(10),
+				parent: Id(5),
+				request: 1,
+			})
+			.await;
+		assert!(matches!(
+			event,
+			Event::ThreadStarter {
+				thread: Id(10),
+				request: 1,
+				result: Ok(message),
+			} if message.id == Id(10) && message.channel == Id(5) && message.content == "Starter"
+		));
+		for request in 2..=4 {
+			let event = api
+				.execute(Command::ThreadStarter {
+					thread: Id(10),
+					parent: Id(5),
+					request,
+				})
+				.await;
+			assert!(matches!(
+				event,
+				Event::ThreadStarter {
+					thread: Id(10),
+					request: actual,
+					result: Err(Failure::Protocol),
+				} if actual == request
+			));
+		}
+		server.await.unwrap();
 	}
 	#[tokio::test]
 	async fn local_http_checks_redirect_expiry_rate_limits_and_response_cap() {

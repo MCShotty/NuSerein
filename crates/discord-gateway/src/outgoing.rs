@@ -19,6 +19,7 @@ pub(super) const BYTES: usize = 64 * 1024;
 const WINDOW: Duration = Duration::from_secs(60);
 const EVENTS: usize = 120;
 const COOL_DOWN_KEYS: usize = 32;
+const MAX_COOLDOWN: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Key {
@@ -62,6 +63,12 @@ impl Meta {
 			Some(3) => {
 				meta.key = Some(Key::Presence);
 				meta.critical = false;
+			}
+			Some(4) => {
+				meta.guild = value["d"]["guild_id"]
+					.as_str()
+					.and_then(|v| v.parse::<u64>().ok())
+					.map(Id);
 			}
 			Some(8) => {
 				meta.guild = value["d"]["guild_id"]
@@ -261,19 +268,15 @@ impl Outgoing {
 						{
 							at = at.max(until);
 						}
-						if let Some(opcode) = packet.meta.opcode {
+						if !packet.meta.heartbeat
+							&& let Some(opcode) = packet.meta.opcode
+						{
 							let until = limits
 								.deadlines
 								.get(&(opcode, packet.meta.guild))
 								.copied()
 								.into_iter()
 								.chain(limits.deadlines.get(&(opcode, None)).copied())
-								.chain(limits.deadlines.iter().filter_map(
-									|((limited, _), until)| {
-										(packet.meta.guild.is_none() && *limited == opcode)
-											.then_some(*until)
-									},
-								))
 								.max();
 							if let Some(until) = until {
 								at = at.max(until);
@@ -578,9 +581,12 @@ impl Outgoing {
 		Ok(())
 	}
 	pub fn cooldown(&self, opcode: u8, guild: Option<Id>, duration: Duration) {
+		if opcode == 1 {
+			return;
+		}
 		if let Ok(mut limits) = self.limits.lock() {
 			let now = Instant::now();
-			let until = now + duration;
+			let until = now + duration.min(MAX_COOLDOWN);
 			limits.deadlines.retain(|_, deadline| *deadline > now);
 			if limits.deadlines.len() < COOL_DOWN_KEYS
 				|| limits.deadlines.contains_key(&(opcode, guild))
@@ -1436,5 +1442,109 @@ mod tests {
 			19
 		);
 		assert_eq!(writer.occupancy().0, 1);
+	}
+	#[tokio::test(start_paused = true)]
+	async fn heartbeat_is_immune_to_rate_limit_cooldowns() {
+		let (sink, ready, _, frames) = fixture();
+		ready.store(true, Ordering::Release);
+		let mut writer = Outgoing::start(sink, Duration::from_secs(45));
+		let started = Instant::now();
+		writer.cooldown(1, None, Duration::from_secs(60));
+		assert!(
+			!writer
+				.limits
+				.lock()
+				.unwrap()
+				.deadlines
+				.contains_key(&(1, None)),
+			"opcode 1 must not be admitted to cooldown deadlines"
+		);
+		// Even a pre-existing opcode 1 entry in deadlines must never block heartbeats.
+		writer
+			.limits
+			.lock()
+			.unwrap()
+			.deadlines
+			.insert((1, None), started + Duration::from_secs(60));
+		writer
+			.send(frame(serde_json::json!({"op":1,"d":7})))
+			.await
+			.unwrap();
+		let ticket = writer.heartbeat_ticket();
+		timeout(Duration::from_millis(50), async {
+			loop {
+				if writer
+					.progress
+					.borrow_and_update()
+					.heartbeat
+					.is_some_and(|(sent, _)| sent == ticket)
+				{
+					break;
+				}
+				writer.progress.changed().await.unwrap();
+			}
+		})
+		.await
+		.expect("heartbeat must ignore opcode 1 cooldowns");
+		assert!(started.elapsed() < Duration::from_secs(1));
+		assert_eq!(frames.lock().unwrap().len(), 1);
+	}
+	#[tokio::test(start_paused = true)]
+	async fn guild_voice_cooldown_does_not_block_dm_voice_updates() {
+		let (sink, ready, _, frames) = fixture();
+		ready.store(true, Ordering::Release);
+		let writer = Outgoing::start(sink, Duration::from_secs(45));
+		let started = Instant::now();
+		writer.cooldown(4, Some(Id(2)), Duration::from_secs(86400));
+		assert!(
+			writer.limits.lock().unwrap().deadlines[&(4, Some(Id(2)))] <= started + MAX_COOLDOWN,
+			"gateway cooldowns must be bounded"
+		);
+		writer.limits.lock().unwrap().deadlines.clear();
+		writer.cooldown(4, Some(Id(2)), Duration::from_secs(60));
+		writer
+			.send(frame(
+				serde_json::json!({"op":4,"d":{"guild_id":"2","channel_id":"20"}}),
+			))
+			.await
+			.unwrap();
+		writer
+			.send(frame(
+				serde_json::json!({"op":4,"d":{"guild_id":null,"channel_id":"30"}}),
+			))
+			.await
+			.unwrap();
+		for _ in 0..20 {
+			if frames.lock().unwrap().len() == 1 {
+				break;
+			}
+			tokio::task::yield_now().await;
+		}
+		assert_eq!(Instant::now(), started);
+		{
+			let sent = frames.lock().unwrap();
+			assert_eq!(
+				sent.len(),
+				1,
+				"DM voice update must not be blocked by a guild-scoped op 4 cooldown"
+			);
+			let first: serde_json::Value =
+				serde_json::from_str(sent[0].to_text().unwrap()).unwrap();
+			assert!(first["d"]["guild_id"].is_null());
+			assert_eq!(first["d"]["channel_id"], "30");
+		}
+		assert_eq!(writer.occupancy().0, 1);
+		tokio::time::advance(Duration::from_secs(60)).await;
+		for _ in 0..20 {
+			if frames.lock().unwrap().len() == 2 {
+				break;
+			}
+			tokio::task::yield_now().await;
+		}
+		let sent = frames.lock().unwrap();
+		assert_eq!(sent.len(), 2);
+		let second: serde_json::Value = serde_json::from_str(sent[1].to_text().unwrap()).unwrap();
+		assert_eq!(second["d"]["guild_id"], "2");
+		assert_eq!(second["d"]["channel_id"], "20");
 	}
 }

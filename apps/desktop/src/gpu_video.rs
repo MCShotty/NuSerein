@@ -251,6 +251,8 @@ struct Planes {
 	luma: wgpu::Texture,
 	chroma: [wgpu::Texture; 2],
 	params: wgpu::Buffer,
+	last_params: [u8; 64],
+	params_uploaded: bool,
 	bind_group: wgpu::BindGroup,
 }
 
@@ -258,6 +260,7 @@ struct Gpu {
 	converter: Arc<Converter>,
 	id: egui::TextureId,
 	output: wgpu::Texture,
+	output_view: wgpu::TextureView,
 	planes: Option<Planes>,
 }
 
@@ -351,6 +354,7 @@ impl VideoTexture {
 						gpu.id,
 					);
 					gpu.output = output;
+					gpu.output_view = view;
 				}
 				None => {
 					let id = renderer.register_native_texture(
@@ -362,6 +366,7 @@ impl VideoTexture {
 						converter: converter.clone(),
 						id,
 						output,
+						output_view: view,
 						planes: None,
 					});
 				}
@@ -386,7 +391,7 @@ impl VideoTexture {
 		{
 			gpu.planes = Some(planes(converter, picture.layout, size));
 		}
-		let planes = gpu.planes.as_ref().expect("planes allocated");
+		let planes = gpu.planes.as_mut().expect("planes allocated");
 		let (chroma_width, chroma_height) = picture.chroma_size();
 		let (luma, chroma) = picture.data.split_at((size.0 * size.1) as usize);
 		converter.write(&planes.luma, luma, size.0);
@@ -408,10 +413,11 @@ impl VideoTexture {
 			*slot = value.to_le_bytes();
 		}
 		params[48..52].copy_from_slice(&u32::from(picture.rotation).to_le_bytes());
-		converter.queue.write_buffer(&planes.params, 0, &params);
-		let view = gpu
-			.output
-			.create_view(&wgpu::TextureViewDescriptor::default());
+		if !planes.params_uploaded || planes.last_params != params {
+			converter.queue.write_buffer(&planes.params, 0, &params);
+			planes.last_params = params;
+			planes.params_uploaded = true;
+		}
 		let mut encoder = converter
 			.device
 			.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(name) });
@@ -419,7 +425,7 @@ impl VideoTexture {
 			let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
 				label: Some(name),
 				color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-					view: &view,
+					view: &gpu.output_view,
 					depth_slice: None,
 					resolve_target: None,
 					ops: wgpu::Operations {
@@ -503,6 +509,8 @@ fn planes(converter: &Converter, layout: Layout, size: (u32, u32)) -> Planes {
 		luma,
 		chroma,
 		params,
+		last_params: [0; 64],
+		params_uploaded: false,
 		bind_group,
 	}
 }

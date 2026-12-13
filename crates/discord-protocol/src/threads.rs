@@ -70,6 +70,12 @@ impl<'de> Deserialize<'de> for ThreadUpdate {
 			#[serde(default)]
 			name: model::Patch<String>,
 			#[serde(default)]
+			topic: model::Patch<String>,
+			#[serde(default)]
+			rate_limit_per_user: model::Patch<u32>,
+			#[serde(default)]
+			nsfw: model::Patch<bool>,
+			#[serde(default)]
 			parent_id: model::Patch<Id>,
 			#[serde(default)]
 			position: model::Patch<i32>,
@@ -110,6 +116,11 @@ impl<'de> Deserialize<'de> for ThreadUpdate {
 				last_message_id: wire.last_message_id,
 				id: wire.id,
 				name: wire.name,
+				topic: wire.topic,
+				rate_limit_per_user: wire.rate_limit_per_user,
+				user_limit: model::Patch::Absent,
+				nsfw: wire.nsfw,
+				last_pin_timestamp: model::Patch::Absent,
 				parent_id: wire.parent_id,
 				position: wire.position,
 				kind: wire.kind,

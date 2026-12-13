@@ -160,9 +160,11 @@ impl MfaUi {
 								.button(crate::i18n::translate("admin-mfa-open-discord"))
 								.clicked()
 							{
-								ui.ctx().open_url(egui::OpenUrl::new_tab(format!(
-									"https://discord.com/channels/{guild}"
-								)));
+								let url = match guild {
+									Some(guild) => format!("https://discord.com/channels/{guild}"),
+									None => "https://discord.com/app".to_owned(),
+								};
+								ui.ctx().open_url(egui::OpenUrl::new_tab(url));
 							}
 						}
 					});

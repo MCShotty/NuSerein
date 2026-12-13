@@ -14,6 +14,7 @@ pub(super) struct Friends {
 	tab: Tab,
 	query: String,
 	username: String,
+	request_note: String,
 	requests: RequestView,
 	direct_requests: Option<(u64, bool)>,
 	spam_confirm: Option<(u64, model::Id)>,
@@ -196,6 +197,7 @@ impl MessagingUi {
 				if self.friends.direct_requests.is_none() {
 					return;
 				}
+				ui.add_space(6.0);
 				if let Some(index) = design::segmented(
 					ui,
 					&["dm-requests-pending", "dm-requests-spam"],
@@ -205,9 +207,12 @@ impl MessagingUi {
 					self.friends.direct_requests = Some((generation, spam));
 					crate::scroll::reset_wheel(ui.ctx());
 				}
-				ui.separator();
+				ui.add_space(6.0);
+				design::card_divider(ui);
+				ui.add_space(6.0);
 				if spam {
-					ui.weak(crate::i18n::translate("dm-requests-spam-read-only"));
+					design::notice(ui, design::Level::Info, "dm-requests-spam-read-only");
+					ui.add_space(6.0);
 				}
 				let mut rows: Vec<_> = state.direct_request_channels(spam).collect();
 				rows.sort_unstable_by_key(|channel| {
@@ -934,21 +939,34 @@ impl MessagingUi {
 				.inner
 				.clicked()
 			};
-			// The button sits beside the field when it fits and drops below it otherwise.
-			let button = 170.0;
+			// The button claims its natural width at the right edge when wide and drops below otherwise.
 			if ui.available_width() >= 360.0 {
-				ui.horizontal(|ui| {
+				ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
 					ui.spacing_mut().item_spacing.x = 8.0;
-					send |= field(ui, ui.available_width() - button - 8.0);
 					send |= action(ui);
+					send |= field(ui, ui.available_width().max(120.0));
 				});
 			} else {
 				send |= field(ui, ui.available_width());
 				ui.add_space(8.0);
 				send |= action(ui);
 			}
-			if send && let Some(command) = state.add_friend(&self.friends.username) {
-				commands.push(command);
+			ui.add_space(10.0);
+			design::label(ui, &language.text("friends-request-note-label"));
+			design::input(
+				ui,
+				egui::TextEdit::singleline(&mut self.friends.request_note)
+					.align(egui::Align2::LEFT_CENTER)
+					.hint_text(language.text("friends-request-note-placeholder"))
+					.char_limit(client_core::user_actions::MAX_FRIEND_REQUEST_NOTE_CHARS),
+			);
+			if send {
+				let note = self.friends.request_note.trim();
+				let note = (!note.is_empty()).then_some(note);
+				if let Some(command) = state.add_friend_with_note(&self.friends.username, note) {
+					self.friends.request_note.clear();
+					commands.push(command);
+				}
 			}
 			if state.demo {
 				design::hint(
@@ -960,7 +978,6 @@ impl MessagingUi {
 			} else if !state.gateway_connected {
 				design::hint(ui, &language.text("friends-reconnect"));
 			}
-			design::hint(ui, &language.text("friends-notes-unsupported"));
 			design::divider(ui);
 			ui.label(
 				design::semibold(ui, language.text("friends-other-places"), 16.0)
@@ -1265,29 +1282,72 @@ impl MessagingUi {
 			&& self.friends.presence_warning_dismissed != Some(state.generation)
 		{
 			egui::Frame::new()
-				.inner_margin(egui::Margin::symmetric(24, 8))
+				.inner_margin(egui::Margin::symmetric(24, 6))
 				.show(ui, |ui| {
-					ui.horizontal_top(|ui| {
-						icons::inline(ui, Icon::ShieldWarning, 18.0, colors.warning);
-						ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-							if icons::button(
-								ui,
-								Icon::Close,
-								22.0,
-								&language.text("friends-dismiss-warning"),
-							)
-							.clicked()
-							{
-								self.friends.presence_warning_dismissed = Some(state.generation);
-							}
-							ui.with_layout(egui::Layout::left_to_right(egui::Align::TOP), |ui| {
-								ui.add(
-									egui::Label::new(language.text("friends-status-warning"))
-										.wrap(),
+					egui::Frame::new()
+						.fill(colors.warning.gamma_multiply(0.11))
+						.stroke(egui::Stroke::new(1.0, colors.warning.gamma_multiply(0.38)))
+						.corner_radius(design::RADIUS_CONTROL)
+						.inner_margin(egui::Margin::symmetric(12, 8))
+						.show(ui, |ui| {
+							ui.set_width(ui.available_width());
+							ui.horizontal_top(|ui| {
+								ui.spacing_mut().item_spacing.x = 8.0;
+								icons::inline(ui, Icon::ShieldWarning, 18.0, colors.warning);
+								ui.with_layout(
+									egui::Layout::right_to_left(egui::Align::TOP),
+									|ui| {
+										if icons::button(
+											ui,
+											Icon::Close,
+											22.0,
+											&language.text("friends-dismiss-warning"),
+										)
+										.clicked()
+										{
+											self.friends.presence_warning_dismissed =
+												Some(state.generation);
+										}
+										ui.with_layout(
+											egui::Layout::left_to_right(egui::Align::TOP),
+											|ui| {
+												ui.add(
+													egui::Label::new(
+														RichText::new(
+															language.text("friends-status-warning"),
+														)
+														.size(13.0)
+														.color(colors.text),
+													)
+													.wrap(),
+												);
+											},
+										);
+									},
 								);
 							});
 						});
-					});
+				});
+		}
+		if ui.available_width() >= 760.0 {
+			let sidebar_width = (ui.available_width() * 0.32).clamp(260.0, 320.0);
+			egui::Panel::right("friends-active-now")
+				.exact_size(sidebar_width)
+				.resizable(false)
+				.frame(
+					egui::Frame::new()
+						.fill(colors.chat)
+						.stroke(egui::Stroke::NONE)
+						.inner_margin(egui::Margin::same(16)),
+				)
+				.show(ui, |ui| {
+					let rect = ui.max_rect();
+					ui.painter().vline(
+						rect.left() - 16.0,
+						rect.y_range(),
+						egui::Stroke::new(1.0, colors.border),
+					);
+					self.active_now_sidebar(ui, state, commands);
 				});
 		}
 		if self.friends.tab == Tab::Add {
@@ -1508,6 +1568,10 @@ impl MessagingUi {
 											|status| profiles::presence_label(status).to_owned(),
 										)
 									});
+								let status_emoji = restricted
+									.is_none()
+									.then(|| profiles::custom_status_emoji(state, user.id, None))
+									.flatten();
 								text.horizontal(|ui| {
 									ui.spacing_mut().item_spacing.x = 4.0;
 									profiles::voice_badge(
@@ -1515,22 +1579,37 @@ impl MessagingUi {
 										restricted.is_none() && voice_users.contains(&user.id),
 										true,
 									);
-									if let Some(activity) = activities.first() {
-										icons::inline(
+									if let Some(emoji) = status_emoji
+										&& (custom.is_some() || activities.is_empty())
+									{
+										profiles::custom_status_row(
 											ui,
-											if activity.kind == 2 {
-												Icon::Spotify
-											} else {
-												Icon::GameController
-											},
-											14.0,
-											colors.positive,
+											&mut self.avatars,
+											state.demo,
+											Some(emoji),
+											custom.or(Some(subtitle.as_str())),
+											13.0,
+											colors.muted,
+											false,
+										);
+									} else {
+										if let Some(activity) = activities.first() {
+											icons::inline(
+												ui,
+												if activity.kind == 2 {
+													Icon::Spotify
+												} else {
+													Icon::GameController
+												},
+												14.0,
+												colors.positive,
+											);
+										}
+										design::truncated_label(
+											ui,
+											RichText::new(&subtitle).size(13.0).color(colors.muted),
 										);
 									}
-									design::truncated_label(
-										ui,
-										RichText::new(&subtitle).size(13.0).color(colors.muted),
-									);
 								});
 								let mut actions = ui.new_child(
 									egui::UiBuilder::new()
@@ -1581,6 +1660,137 @@ impl MessagingUi {
 			commands.push(command);
 		}
 	}
+
+	/// Right-hand Active Now sidebar inside Friends showing friends with live rich presence or voice.
+	fn active_now_sidebar(
+		&mut self,
+		ui: &mut egui::Ui,
+		state: &mut State,
+		commands: &mut Vec<Command>,
+	) {
+		let colors = design::palette(ui);
+		let language = self.language;
+		ui.label(
+			design::semibold(ui, language.text("friends-active-now"), 18.0)
+				.color(colors.text_strong),
+		);
+		ui.add_space(12.0);
+		let voice_channels: std::collections::BTreeMap<model::Id, String> = state
+			.voice
+			.roster
+			.iter()
+			.map(|entry| {
+				let channel_name = state
+					.channel(entry.channel)
+					.map(|c| c.name.clone())
+					.unwrap_or_else(|| "Voice".into());
+				(entry.participant.user, channel_name)
+			})
+			.collect();
+		let mut active: Vec<(model::User, Vec<model::RichActivity>, Option<String>)> = state
+			.friends()
+			.filter_map(|user| {
+				let (_, _, activities, _) = profiles::presence(state, user.id, None);
+				let voice = voice_channels.get(&user.id).cloned();
+				if activities.is_empty() && voice.is_none() {
+					return None;
+				}
+				Some((user.clone(), activities.to_vec(), voice))
+			})
+			.take(32)
+			.collect();
+		active.sort_unstable_by(|a, b| a.0.name.cmp(&b.0.name).then(a.0.id.cmp(&b.0.id)));
+		if active.is_empty() {
+			design::card(ui, |ui| {
+				ui.label(
+					design::semibold(ui, language.text("friends-active-now-empty"), 14.0)
+						.color(colors.text_strong),
+				);
+				ui.add_space(4.0);
+				ui.add(
+					egui::Label::new(
+						RichText::new(language.text("friends-active-now-empty-desc"))
+							.size(12.5)
+							.color(colors.muted),
+					)
+					.wrap(),
+				);
+			});
+			return;
+		}
+		let mut open_dm = None;
+		let mut open_profile = None;
+		egui::ScrollArea::vertical()
+			.id_salt("friends-active-now-scroll")
+			.auto_shrink([false, false])
+			.show(ui, |ui| {
+				ui.spacing_mut().item_spacing.y = 10.0;
+				for (user, activities, voice_channel) in &active {
+					design::card(ui, |ui| {
+						ui.horizontal(|ui| {
+							ui.spacing_mut().item_spacing.x = 8.0;
+							let avatar = self.avatars.show(ui, user, 32.0, state.demo);
+							if avatar.clicked() {
+								open_profile = Some(user.clone());
+							}
+							ui.vertical(|ui| {
+								ui.spacing_mut().item_spacing.y = 1.0;
+								ui.label(
+									design::semibold(ui, state.user_display_name(user), 14.0)
+										.color(colors.text_strong),
+								);
+								if let Some(channel_name) = voice_channel {
+									ui.label(
+										RichText::new(crate::i18n::translate_args(
+											"friends-active-now-in-voice",
+											&[("channel", channel_name)],
+										))
+										.size(12.0)
+										.color(colors.positive),
+									);
+								}
+							});
+						});
+						if let Some(first) = activities.first() {
+							ui.add_space(6.0);
+							profiles::activity_card(
+								ui,
+								first,
+								&mut self.avatars,
+								state.demo,
+								(colors.base, colors.muted),
+							);
+						}
+						ui.add_space(6.0);
+						ui.horizontal_wrapped(|ui| {
+							ui.spacing_mut().item_spacing.x = 6.0;
+							if design::button(
+								ui,
+								&language.text("friends-active-now-message"),
+								design::ButtonKind::Outline,
+							)
+							.clicked()
+							{
+								open_dm = Some(user.id);
+							}
+							if design::text_action(ui, &language.text("friends-active-now-profile"))
+								.clicked()
+							{
+								open_profile = Some(user.clone());
+							}
+						});
+					});
+				}
+			});
+		if let Some(user_id) = open_dm
+			&& let Some(command) = state.open_friend_dm(user_id)
+		{
+			commands.push(command);
+		}
+		if let Some(user) = open_profile {
+			self.profile.command_open(user);
+		}
+	}
 }
 
 /// List heading aligned with the row content inset: 12px semibold caps with open tracking,
@@ -1622,10 +1832,10 @@ impl RowLayout {
 				egui::Vec2::splat(AVATAR),
 			),
 			text: egui::Rect::from_min_max(
-				egui::pos2(text_left, rect.center().y - 17.0),
+				egui::pos2(text_left, rect.center().y - 20.0),
 				egui::pos2(
 					(actions.left() - 12.0).max(text_left + 1.0),
-					rect.center().y + 19.0,
+					rect.center().y + 20.0,
 				),
 			),
 			actions,
@@ -1644,8 +1854,11 @@ fn person_row(
 	let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), sense);
 	let hot = response.contains_pointer() || response.has_focus();
 	if hot {
-		ui.painter()
-			.rect_filled(rect, 8, design::row_highlight(ui, colors.hover, 1.0));
+		ui.painter().rect_filled(
+			rect,
+			design::RADIUS_CONTROL,
+			design::row_highlight(ui, colors.hover, 1.0),
+		);
 	} else if !after_hot {
 		ui.painter().hline(
 			egui::Rangef::new(rect.left() + 10.0, rect.right() - 10.0),
@@ -1653,6 +1866,7 @@ fn person_row(
 			egui::Stroke::new(1.0, colors.border),
 		);
 	}
+	design::focus_outline(ui, &response, design::RADIUS_CONTROL);
 	(rect, response, hot)
 }
 
@@ -1669,27 +1883,47 @@ fn round_action(
 	let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(ACTION), egui::Sense::click());
 	let enabled = ui.is_enabled();
 	let hot = enabled && (response.hovered() || response.has_focus());
+	let semantic = tint != colors.text_strong;
 	// A 100 ms hand-off between rest and row hover; snaps under Reduce interface motion.
 	let lift = ui.ctx().animate_bool_with_time(
 		response.id.with("row-hot"),
 		row_hot || hot,
 		design::motion_duration(ui, 0.1),
 	);
-	let rest = design::mix(colors.chat, colors.base, 0.55);
-	let fill = if enabled && response.is_pointer_button_down_on() {
-		design::mix(colors.base, colors.text, 0.04)
-	} else if hot {
-		design::mix(colors.base, colors.text, 0.1)
+	let rest = colors.raised;
+	let hover_fill = if semantic {
+		design::mix(colors.hover, tint, 0.16)
 	} else {
-		rest.lerp_to_gamma(colors.base, lift)
+		colors.hover
+	};
+	let fill = if enabled && response.is_pointer_button_down_on() {
+		if semantic {
+			design::mix(colors.selected, tint, 0.22)
+		} else {
+			colors.selected
+		}
+	} else if hot {
+		hover_fill
+	} else {
+		rest.lerp_to_gamma(colors.hover, lift * 0.5)
+	};
+	let border = if hot && semantic {
+		tint.gamma_multiply(0.45)
+	} else {
+		colors.border
 	};
 	let painter = ui.painter();
-	painter.circle_filled(rect.center(), ACTION / 2.0, fill);
+	painter.circle(
+		rect.center(),
+		ACTION / 2.0,
+		fill,
+		egui::Stroke::new(1.0, border),
+	);
 	if response.has_focus() {
 		painter.circle_stroke(
 			rect.center(),
-			ACTION / 2.0 + 1.0,
-			egui::Stroke::new(2.0, colors.accent),
+			ACTION / 2.0 - 1.0,
+			egui::Stroke::new(2.0, colors.link),
 		);
 	}
 	icons::paint(
@@ -1956,18 +2190,21 @@ fn paint_spam_preview_text(ui: &mut egui::Ui, content: &str) {
 /// Height of the Friends and requests search fields.
 const SEARCH: f32 = 34.0;
 
-/// Rounded 34px search field with a trailing search glyph that becomes a clear button.
+/// Rounded 34px search field with a leading search glyph and a trailing clear button.
 fn search(ui: &mut egui::Ui, query: &mut String, id: egui::Id, hint: &str) -> egui::Response {
 	let colors = design::palette(ui);
 	let (rect, _) =
 		ui.allocate_exact_size(vec2(ui.available_width(), SEARCH), egui::Sense::hover());
-	ui.painter().rect_filled(rect, 8, colors.base);
+	ui.painter()
+		.rect_filled(rect, design::RADIUS_CONTROL, colors.base);
 	let mut field = ui.new_child(
 		egui::UiBuilder::new()
 			.max_rect(rect.shrink2(vec2(10.0, 0.0)))
 			.layout(egui::Layout::left_to_right(egui::Align::Center)),
 	);
 	field.spacing_mut().item_spacing.x = 6.0;
+	icons::inline(&mut field, Icon::Search, 16.0, colors.muted);
+	let clear_reserve = if query.is_empty() { 4.0 } else { 28.0 };
 	let mut edit = field.add(
 		egui::TextEdit::singleline(query)
 			.align(egui::Align2::LEFT_CENTER)
@@ -1975,27 +2212,27 @@ fn search(ui: &mut egui::Ui, query: &mut String, id: egui::Id, hint: &str) -> eg
 			.hint_text(hint)
 			.char_limit(128)
 			.frame(egui::Frame::NONE)
-			.desired_width((field.available_width() - 28.0).max(40.0)),
+			.desired_width((field.available_width() - clear_reserve).max(40.0)),
 	);
-	field.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-		if query.is_empty() {
-			icons::inline(ui, Icon::Search, 18.0, colors.muted);
-		} else if icons::button(
-			ui,
-			Icon::Close,
-			22.0,
-			&crate::i18n::translate("friends-search-clear-search"),
-		)
-		.clicked()
-		{
-			query.clear();
-			edit.mark_changed();
-			edit.request_focus();
-		}
-	});
+	if !query.is_empty() {
+		field.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+			if icons::button(
+				ui,
+				Icon::Close,
+				22.0,
+				&crate::i18n::translate("friends-search-clear-search"),
+			)
+			.clicked()
+			{
+				query.clear();
+				edit.mark_changed();
+				edit.request_focus();
+			}
+		});
+	}
 	ui.painter().rect_stroke(
 		rect,
-		8,
+		design::RADIUS_CONTROL,
 		if edit.has_focus() {
 			egui::Stroke::new(2.0, colors.accent)
 		} else {
@@ -2273,6 +2510,7 @@ mod tests {
 						user: Id(1001),
 						status,
 						custom_status: Patch::Null,
+						custom_status_emoji: Patch::Null,
 						activities: Patch::Value(vec![model::RichActivity {
 							kind: 0,
 							name: "Synthetic game".into(),
@@ -2280,6 +2518,10 @@ mod tests {
 							state: None,
 							image: None,
 							small_image: None,
+							large_text: None,
+							small_text: None,
+							party_size: None,
+							sync_id: None,
 							ends_at: None,
 							started_at: None,
 						}]),
@@ -2305,6 +2547,7 @@ mod tests {
 						user: Id(1001),
 						status,
 						custom_status: Patch::Absent,
+						custom_status_emoji: Patch::Absent,
 						activities: Patch::Absent,
 						clients: Patch::Absent,
 					}]),
@@ -2357,6 +2600,7 @@ mod tests {
 					user: user.id,
 					status: Patch::Value(if index < 7 { "online" } else { "offline" }.into()),
 					custom_status: Patch::Null,
+					custom_status_emoji: Patch::Null,
 					activities: Patch::Null,
 					clients: Patch::Absent,
 				})
@@ -2651,5 +2895,72 @@ mod tests {
 			!labels.iter().any(|(text, _)| text.contains('\u{2014}')),
 			"empty lists do not announce a count: {labels:?}"
 		);
+	}
+
+	#[test]
+	fn friends_active_now_sidebar_lists_playing_friends_and_friend_request_sends_note() {
+		let ctx = egui::Context::default();
+		design::apply(&ctx);
+		let mut state = test_support::friends_demo_state();
+		let mut view = MessagingUi::default();
+		view.friends.tab = Tab::Online;
+		let mut time = 0.0;
+		friends_frame(&ctx, &mut view, &mut state, &mut time, vec![]);
+		let (labels, _) = friends_frame(&ctx, &mut view, &mut state, &mut time, vec![]);
+		assert!(
+			labels.iter().any(|(t, _)| t == "Active Now"),
+			"wide Friends view should show Active Now sidebar: {labels:?}"
+		);
+		assert!(
+			labels.iter().any(|(t, _)| t.contains("quiet for now")),
+			"empty Active Now sidebar should show quiet state: {labels:?}"
+		);
+
+		let friend_id = state.friends().next().expect("demo friend").id;
+		state.direct_presences.retain(|p| p.user != friend_id);
+		state.direct_presences.push(model::MemberPresence {
+			user: friend_id,
+			status: Some("online".into()),
+			custom_status: None,
+			custom_status_emoji: None,
+			activities: vec![model::RichActivity {
+				kind: 0,
+				name: "Stardew Valley".into(),
+				details: Some("Spring Year 2".into()),
+				state: Some("Co-op".into()),
+				image: None,
+				small_image: None,
+				large_text: None,
+				small_text: None,
+				party_size: Some((2, 4)),
+				sync_id: None,
+				started_at: None,
+				ends_at: None,
+			}],
+			clients: model::ClientPlatforms::default(),
+		});
+		let (labels, _) = friends_frame(&ctx, &mut view, &mut state, &mut time, vec![]);
+		assert!(
+			labels.iter().any(|(t, _)| t.contains("Stardew Valley")),
+			"Active Now sidebar should show friend rich presence: {labels:?}"
+		);
+
+		// Friend request note is bounded and forwarded through client-core.
+		state.demo = false;
+		state.auth = client_core::auth::AuthState::Authenticated;
+		state.gateway_connected = true;
+		let command = state
+			.add_friend_with_note("wave.d.peer", Some("Met in game lobby!"))
+			.expect("friend request command");
+		assert!(matches!(
+			command,
+			client_core::Command::UserAction {
+				action: client_core::user_actions::Action::AddFriend {
+					username,
+					note: Some(note),
+				},
+				..
+			} if username == "wave.d.peer" && note == "Met in game lobby!"
+		));
 	}
 }

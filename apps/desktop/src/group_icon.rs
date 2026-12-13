@@ -75,6 +75,18 @@ impl GroupIcon {
 	) -> Result<(), &'static str> {
 		self.start_image_options(scope, runtime, context, parent, title, 512, false, true)
 	}
+	/// Loads full-aspect static images up to 512px for interactive crop/zoom while preserving
+	/// animated GIF bytes verbatim.
+	pub fn start_animated_uncropped(
+		&mut self,
+		scope: Scope,
+		runtime: &tokio::runtime::Handle,
+		context: &egui::Context,
+		parent: Arc<winit::window::Window>,
+		title: &'static str,
+	) -> Result<(), &'static str> {
+		self.start_image_options(scope, runtime, context, parent, title, 512, false, true)
+	}
 	#[allow(clippy::too_many_arguments)]
 	pub fn start_image(
 		&mut self,

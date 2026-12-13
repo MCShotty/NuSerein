@@ -267,6 +267,8 @@ impl ForumSettingsUi {
 	) {
 		let colors = design::palette(ui);
 		let mut remove = None;
+		let mut swap = None;
+		let count = forum.tags.len();
 		for (index, tag) in forum.tags.iter().enumerate() {
 			if self
 				.tag
@@ -320,9 +322,55 @@ impl ForumSettingsUi {
 								tag: tag.clone(),
 							});
 						}
+						if count > 1 {
+							if ui
+								.add_enabled_ui(index + 1 < count, |ui| {
+									icons::button(
+										ui,
+										icons::Icon::ArrowDown,
+										20.0,
+										&crate::i18n::translate("forum-settings-tags-move-down"),
+									)
+								})
+								.inner
+								.clicked()
+							{
+								swap = Some((index, index + 1));
+							}
+							if ui
+								.add_enabled_ui(index > 0, |ui| {
+									icons::button(
+										ui,
+										icons::Icon::ArrowUp,
+										20.0,
+										&crate::i18n::translate("forum-settings-tags-move-up"),
+									)
+								})
+								.inner
+								.clicked()
+							{
+								swap = Some((index - 1, index));
+							}
+						}
 					});
 				});
 			});
+		}
+		if let Some((a, b)) = swap
+			&& b < forum.tags.len()
+		{
+			forum.tags.swap(a, b);
+			if let Some(draft) = &mut self.tag
+				&& let Some(idx) = draft.index
+			{
+				draft.index = if idx == a {
+					Some(b)
+				} else if idx == b {
+					Some(a)
+				} else {
+					Some(idx)
+				};
+			}
 		}
 		if let Some(index) = remove {
 			forum.tags.remove(index);

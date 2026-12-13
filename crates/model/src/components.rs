@@ -86,6 +86,8 @@ pub struct Component {
 	pub component: Option<Box<Component>>,
 	pub media: Option<ComponentMedia>,
 	pub file: Option<ComponentMedia>,
+	pub name: Option<String>,
+	pub size: Option<u64>,
 	#[serde(deserialize_with = "bounded_list")]
 	pub items: Vec<ComponentMediaItem>,
 	pub sku_id: Option<Id>,
@@ -203,6 +205,7 @@ impl Component {
 				&self.placeholder,
 				&self.url,
 				&self.value,
+				&self.name,
 			]
 			.into_iter()
 			.map(text_bytes)
@@ -283,6 +286,7 @@ fn valid_component(c: &Component, depth: usize, count: &mut usize) -> bool {
 		&& bounded_text(&c.content, 16 * 1024)
 		&& bounded_text(&c.value, 16 * 1024)
 		&& bounded_text(&c.label, 1024)
+		&& bounded_text(&c.name, 1024)
 		&& bounded_text(&c.description, 4096)
 		&& bounded_text(&c.placeholder, 600)
 		&& bounded_text(&c.url, 4096)

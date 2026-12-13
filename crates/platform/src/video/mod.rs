@@ -24,7 +24,8 @@ pub use media_foundation::Decoder;
 
 #[cfg(target_os = "macos")]
 mod apple;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod mp4;
 #[cfg(target_os = "macos")]
 pub use apple::Decoder;
@@ -72,6 +73,11 @@ pub const MISSING_DECODER: &str = "No decoder for this video's codec is installe
 
 pub trait ReadSeek: Read + Seek + Send {}
 impl<T: Read + Seek + Send> ReadSeek for T {}
+
+/// Creates an anonymous, OS-auto-deleted temporary file for bounded non-Range video playback.
+pub fn spool_file() -> std::io::Result<std::fs::File> {
+	tempfile::tempfile()
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Info {

@@ -21,6 +21,7 @@ pub enum Action {
 	Message(User),
 	StartCall(User),
 	AddFriend(User),
+	RemoveFriend(User),
 	AcceptFriend(model::Id),
 	CloseDm(model::Id),
 	Block {
@@ -44,6 +45,7 @@ pub enum Action {
 		channel: model::Id,
 		accept: bool,
 	},
+	ToggleFriendOnlineNotify(model::Id),
 	Shortcut(Intent),
 }
 impl std::fmt::Debug for Action {
@@ -72,7 +74,9 @@ pub(super) fn prepare(action: Action, state: &mut State) -> Option<Command> {
 		| Action::Shortcut(_)
 		| Action::Mention(_)
 		| Action::Message(_)
-		| Action::StartCall(_) => None,
+		| Action::StartCall(_)
+		| Action::RemoveFriend(_)
+		| Action::ToggleFriendOnlineNotify(_) => None,
 		Action::AddFriend(user) => state.add_profile_friend(user.id),
 		Action::AcceptFriend(user) => state.resolve_friend_request(user, true),
 		Action::CloseDm(channel) => state.close_dm(channel),
@@ -218,10 +222,26 @@ pub(super) fn application_menu(
 }
 
 const VOICE_AVAILABLE: &str = "user-menu-voice-available";
+const FRIEND_ONLINE_OVERRIDES: &str = "user-menu-friend-online-overrides";
 
 /// Publishes this frame's voice availability so every menu caller reflects it without threading it.
 pub(super) fn set_voice_available(ctx: &egui::Context, available: bool) {
 	ctx.data_mut(|data| data.insert_temp(egui::Id::unique(VOICE_AVAILABLE), available));
+}
+
+pub(super) fn set_friend_online_overrides(
+	ctx: &egui::Context,
+	overrides: &std::collections::BTreeSet<Id>,
+) {
+	let list: std::sync::Arc<[Id]> = overrides.iter().copied().collect();
+	ctx.data_mut(|data| data.insert_temp(egui::Id::unique(FRIEND_ONLINE_OVERRIDES), list));
+}
+
+fn friend_online_override_active(ui: &egui::Ui, user: Id) -> bool {
+	ui.data(|data| {
+		data.get_temp::<std::sync::Arc<[Id]>>(egui::Id::unique(FRIEND_ONLINE_OVERRIDES))
+			.is_some_and(|list| list.binary_search(&user).is_ok())
+	})
 }
 
 fn voice_available(ui: &egui::Ui) -> bool {
@@ -373,6 +393,33 @@ pub(super) fn contents_scoped(
 			.clicked()
 		{
 			*action = friend_action;
+			ui.close();
+		}
+	} else if user.kind == model::AccountKind::Human && state.friend(user.id).is_some() {
+		let notify_on = friend_online_override_active(ui, user.id);
+		let notify_label = if notify_on {
+			format!(
+				"✓ {}",
+				crate::i18n::translate("notification-friend-online-user")
+			)
+		} else {
+			crate::i18n::translate("notification-friend-online-user")
+		};
+		if ui.button(notify_label).clicked() {
+			*action = Some(Action::ToggleFriendOnlineNotify(user.id));
+			ui.close();
+		}
+		if ui
+			.add_enabled(
+				enabled && state.friends_known(),
+				egui::Button::new(
+					egui::RichText::new(crate::i18n::translate("friends-remove"))
+						.color(colors.danger),
+				),
+			)
+			.clicked()
+		{
+			*action = Some(Action::RemoveFriend(user.clone()));
 			ui.close();
 		}
 	}
@@ -921,6 +968,9 @@ mod tests {
 					participants: vec![],
 					camera: false,
 					watching: None,
+					stream_viewers: Vec::new(),
+					watched_stream_viewers: Vec::new(),
+					watched_stream_paused: false,
 					error: None,
 					reconnecting: None,
 				});
@@ -1057,5 +1107,24 @@ mod tests {
 			);
 			assert!(render(&mut view, &mut state, vec![]).0.is_empty());
 		}
+	}
+
+	#[test]
+	fn remove_friend_appears_only_for_friends() {
+		let state = test_support::demo_state();
+		let friend = state.friends().next().unwrap().clone();
+		let friend_labels = menu_labels(&state, &friend);
+		assert!(
+			friend_labels.iter().any(|label| label == "Remove Friend"),
+			"friend context menu must show Remove Friend: {friend_labels:?}"
+		);
+		let mut stranger = friend.clone();
+		stranger.id = model::Id(987_654_321);
+		stranger.name = "Not a friend".into();
+		let stranger_labels = menu_labels(&state, &stranger);
+		assert!(
+			!stranger_labels.iter().any(|label| label == "Remove Friend"),
+			"non-friend context menu must not show Remove Friend: {stranger_labels:?}"
+		);
 	}
 }

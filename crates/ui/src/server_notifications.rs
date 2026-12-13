@@ -66,13 +66,17 @@ impl Editor {
 		.icon(icons::Icon::Bell)
 		.width(440.0)
 		.show(ctx, |d| {
-			let max_height = (d.available_height() - 220.0).max(100.0);
+			let max_height = (d.available_height() - 180.0).max(100.0);
 			d.content(|ui| {
 				egui::ScrollArea::vertical()
 					.max_height(max_height)
 					.show(ui, |ui| {
-						ui.heading(translate("server-notifications-personal-defaults"));
-						dialog::hint(ui, "server-notifications-save-immediately");
+						ui.spacing_mut().item_spacing.y = 4.0;
+						design::section(
+							ui,
+							&translate("server-notifications-personal-defaults"),
+							Some("server-notifications-save-immediately"),
+						);
 						ui.add_enabled_ui(available, |ui| {
 							let level = self.edits.level.or(current.level);
 							let default = match state
@@ -107,6 +111,37 @@ impl Editor {
 									current.muted,
 									&mut self.edits.muted,
 								),
+								(
+									"server-notifications-mute-events",
+									current.mute_scheduled_events,
+									&mut self.edits.mute_scheduled_events,
+								),
+								(
+									"server-notifications-mobile-push",
+									current.mobile_push,
+									&mut self.edits.mobile_push,
+								),
+							] {
+								let mut value = edit.or(original).unwrap_or(false);
+								if design::switch(ui, label, None, &mut value).changed() {
+									*edit = Some(value);
+								}
+							}
+							let mut suppress_highlights =
+								self.edits.notify_highlights.or(current.notify_highlights)
+									== Some(1);
+							if design::switch(
+								ui,
+								"server-notifications-suppress-highlights",
+								None,
+								&mut suppress_highlights,
+							)
+							.changed()
+							{
+								self.edits.notify_highlights =
+									Some(if suppress_highlights { 1 } else { 2 });
+							}
+							for (label, original, edit) in [
 								(
 									"server-notifications-everyone",
 									current.suppress_everyone,
@@ -163,7 +198,14 @@ impl Editor {
 								dialog::Level::Warning,
 								"server-notifications-unknown",
 							);
-							if ui.button("Refresh account preferences").clicked() {
+							ui.add_space(4.0);
+							if design::compact_button(
+								ui,
+								"Refresh account preferences",
+								design::ButtonKind::Outline,
+							)
+							.clicked()
+							{
 								commands.extend(state.refresh_channel_preferences(guild));
 							}
 						}
@@ -213,8 +255,102 @@ impl Editor {
 		commands: &mut Vec<Command>,
 	) {
 		design::card_divider(ui);
-		ui.heading(translate("qol-notification-overrides"));
-		dialog::hint(ui, "server-notifications-overrides-scope");
+		design::section(
+			ui,
+			&translate("qol-notification-overrides"),
+			Some("server-notifications-overrides-scope"),
+		);
+		let active_overrides: Vec<(Id, String, bool, u8)> = state
+			.channels
+			.iter()
+			.filter(|c| {
+				c.guild == Some(guild)
+					&& matches!(c.kind, 0 | 2 | 4 | 5 | 13 | 15 | 16)
+					&& state.can_view(c.id)
+			})
+			.filter_map(|c| {
+				let muted = state.guild_channel_muted(c.id).unwrap_or(false);
+				let level = state.channel_notification_level(c.id).unwrap_or(3);
+				(muted || level < 3).then(|| (c.id, c.name.clone(), muted, level))
+			})
+			.take(50)
+			.collect();
+		if !active_overrides.is_empty() {
+			let colors = design::palette(ui);
+			ui.label(
+				design::semibold(ui, translate("server-notifications-active-overrides"), 13.0)
+					.color(colors.text_strong),
+			);
+			let mut reset_target = None;
+			design::card(ui, |ui| {
+				for (index, (id, channel_name, muted, level)) in active_overrides.iter().enumerate()
+				{
+					if index > 0 {
+						design::card_divider(ui);
+					}
+					ui.push_id(id.0, |ui| {
+						ui.horizontal(|ui| {
+							let summary = if *muted {
+								translate("server-notifications-override-muted")
+							} else {
+								translate(match *level {
+									0 => "server-notifications-all",
+									1 => "server-notifications-mentions",
+									_ => "server-notifications-nothing",
+								})
+							};
+							ui.with_layout(
+								egui::Layout::right_to_left(egui::Align::Center),
+								|ui| {
+									if design::compact_button_enabled(
+										ui,
+										state.demo || state.gateway_connected,
+										&translate("server-notifications-override-reset"),
+										design::ButtonKind::Outline,
+									)
+									.clicked()
+									{
+										reset_target = Some((*id, *muted, *level));
+									}
+									ui.with_layout(
+										egui::Layout::left_to_right(egui::Align::Center),
+										|ui| {
+											if ui
+												.add(
+													egui::Button::selectable(
+														self.channel == Some(*id),
+														format!("#{channel_name} · {summary}"),
+													)
+													.truncate(),
+												)
+												.clicked()
+											{
+												self.channel = Some(*id);
+											}
+										},
+									);
+								},
+							);
+						});
+					});
+				}
+			});
+			if let Some((id, muted, level)) = reset_target {
+				if muted
+					&& let Some(command) =
+						state.request_channel_action(id, Action::Mute(Mute::Unmute))
+				{
+					commands.push(command);
+				}
+				if level != 3
+					&& let Some(command) =
+						state.request_channel_action(id, Action::Notifications(3))
+				{
+					commands.push(command);
+				}
+			}
+			ui.add_space(6.0);
+		}
 		dialog::hint(ui, "qol-choose-channel-category");
 		if self.channel.is_some_and(|id| {
 			state.channel(id).is_none_or(|c| c.guild != Some(guild)) || !state.can_view(id)
@@ -241,7 +377,7 @@ impl Editor {
 				let query = self.query.to_lowercase();
 				let mut matches = state.channels.iter().filter(|c| {
 					c.guild == Some(guild)
-						&& matches!(c.kind, 0 | 2 | 4 | 5 | 15 | 16)
+						&& matches!(c.kind, 0 | 2 | 4 | 5 | 13 | 15 | 16)
 						&& state.can_view(c.id)
 						&& c.name.to_lowercase().contains(&query)
 				});
@@ -264,6 +400,7 @@ impl Editor {
 			&& state.guild_channel_muted(channel).is_some();
 		let mut action = None;
 		ui.add_enabled_ui(available, |ui| {
+			ui.add_space(6.0);
 			let level = state.channel_notification_level(channel).unwrap_or(3);
 			for (value, label) in [
 				(3, "qol-use-inherited"),
@@ -271,18 +408,26 @@ impl Editor {
 				(1, "server-notifications-mentions"),
 				(2, "server-notifications-nothing"),
 			] {
-				if ui.radio(level == value, translate(label)).clicked() {
+				if design::radio_row(ui, level == value, label, None).clicked() {
 					action = Some(Action::Notifications(value));
 				}
 			}
-			if state.guild_channel_muted(channel) == Some(true)
-				&& ui.button(translate("qol-unmute-selection")).clicked()
-			{
-				action = Some(Action::Mute(Mute::Unmute));
-			}
-			if let Some(mute) = mute_menu(ui, "qol-mute-selection") {
-				action = Some(Action::Mute(mute));
-			}
+			ui.add_space(6.0);
+			ui.horizontal_wrapped(|ui| {
+				if state.guild_channel_muted(channel) == Some(true)
+					&& design::compact_button(
+						ui,
+						&translate("qol-unmute-selection"),
+						design::ButtonKind::Outline,
+					)
+					.clicked()
+				{
+					action = Some(Action::Mute(Mute::Unmute));
+				}
+				if let Some(mute) = mute_menu(ui, "qol-mute-selection") {
+					action = Some(Action::Mute(mute));
+				}
+			});
 		});
 		if let Some(action) = action
 			&& let Some(command) = state.request_channel_action(channel, action)

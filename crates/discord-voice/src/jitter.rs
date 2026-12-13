@@ -12,6 +12,9 @@ pub(crate) struct Jitter {
 	missing: u8,
 }
 impl Jitter {
+	pub fn is_empty(&self) -> bool {
+		self.packets.is_empty()
+	}
 	pub fn clear(&mut self) {
 		*self = Self::default();
 	}

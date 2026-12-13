@@ -92,6 +92,19 @@ pub(crate) fn show(
 	paste_enabled: bool,
 	selection: Option<CCursorRange>,
 ) -> bool {
+	show_with_formatting(response, id, text, paste_enabled, selection, None)
+}
+
+/// Shows the right-click menu for `id`, optionally including markdown formatting actions
+/// when `formatting` provides `(remaining_bytes, editing)` for the composer.
+pub(crate) fn show_with_formatting(
+	response: &mut egui::Response,
+	id: egui::Id,
+	text: &mut String,
+	paste_enabled: bool,
+	selection: Option<CCursorRange>,
+	formatting: Option<(usize, bool)>,
+) -> bool {
 	// TextEdit clears selections on secondary presses and when focus moves to the menu.
 	if (response.contains_pointer() || response.context_menu_opened())
 		&& let Some(selection) = selection
@@ -106,14 +119,47 @@ pub(crate) fn show(
 	response.context_menu(|ui| {
 		let ctx = ui.ctx().clone();
 		let mut state = egui::TextEdit::load_state(&ctx, id).unwrap_or_default();
-		let selected = state
-			.cursor
-			.char_range()
-			.map(|range| {
-				let [start, end] = range.sorted_cursors();
-				byte(text, start.index.0)..byte(text, end.index.0)
-			})
-			.filter(|range| !range.is_empty());
+		let char_selection = state.cursor.char_range().filter(|range| !range.is_empty());
+		let selected = char_selection.map(|range| {
+			let [start, end] = range.sorted_cursors();
+			byte(text, start.index.0)..byte(text, end.index.0)
+		});
+		if let Some((remaining, editing)) = formatting
+			&& let Some(range) = char_selection
+		{
+			ui.menu_button(crate::i18n::translate("text-menu-format"), |ui| {
+				const STYLES: [(&str, crate::formatting::Style); 8] = [
+					("format-bold", crate::formatting::Style::Bold),
+					("format-italic", crate::formatting::Style::Italic),
+					("format-underline", crate::formatting::Style::Underline),
+					(
+						"format-strikethrough",
+						crate::formatting::Style::Strikethrough,
+					),
+					("format-quote", crate::formatting::Style::Quote),
+					("format-code", crate::formatting::Style::Code),
+					("format-spoiler", crate::formatting::Style::Spoiler),
+					("format-link", crate::formatting::Style::Link),
+				];
+				for (key, style) in STYLES {
+					if ui.button(crate::i18n::translate(key)).clicked() {
+						undo_checkpoint(&ctx, id, text);
+						if let Some(next_range) =
+							crate::formatting::apply(text, style, Some(range), remaining, editing)
+						{
+							state = egui::TextEdit::load_state(&ctx, id).unwrap_or_default();
+							state.cursor.set_char_range(Some(next_range));
+							state.clone().store(&ctx, id);
+							undo_checkpoint(&ctx, id, text);
+							changed = true;
+						}
+						refocus = true;
+						ui.close();
+					}
+				}
+			});
+			ui.separator();
+		}
 		let item = |ui: &mut egui::Ui, key: &str, enabled: bool| {
 			ui.add_enabled(enabled, egui::Button::new(crate::i18n::translate(key)))
 				.clicked()

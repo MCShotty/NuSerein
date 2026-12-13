@@ -76,6 +76,10 @@ struct AvatarKey {
 #[derive(Default)]
 pub(crate) struct Avatars {
 	pub animate_gifs: bool,
+	pub emoji_animation: model::AnimationPolicy,
+	pub sticker_animation: model::AnimationPolicy,
+	emoji_hover_active: bool,
+	sticker_hover_active: bool,
 	/// Hidden cosmetics are neither painted nor requested.
 	pub cosmetics: model::CosmeticPreferences,
 	avatar_animation: bool,
@@ -706,6 +710,8 @@ impl Avatars {
 			|| key.starts_with("member-banner-")
 			|| key.starts_with("guide-header-")
 			|| key.starts_with("guild-banner-")
+			|| key.starts_with("guild-splash-")
+			|| key.starts_with("event-cover-")
 		{
 			EMBED_EDGE as usize
 		} else if key.starts_with("emoji-unicode-") {
@@ -852,6 +858,50 @@ impl Avatars {
 			None
 		}
 	}
+	pub(crate) fn set_animation_policies(
+		&mut self,
+		emoji: model::AnimationPolicy,
+		sticker: model::AnimationPolicy,
+	) {
+		self.emoji_animation = emoji;
+		self.sticker_animation = sticker;
+	}
+	pub(crate) fn with_emoji_hover<R>(
+		&mut self,
+		hovered: bool,
+		f: impl FnOnce(&mut Self) -> R,
+	) -> R {
+		let previous = self.emoji_hover_active;
+		self.emoji_hover_active = hovered;
+		let result = f(self);
+		self.emoji_hover_active = previous;
+		result
+	}
+	pub(crate) fn with_sticker_hover<R>(
+		&mut self,
+		hovered: bool,
+		f: impl FnOnce(&mut Self) -> R,
+	) -> R {
+		let previous = self.sticker_hover_active;
+		self.sticker_hover_active = hovered;
+		let result = f(self);
+		self.sticker_hover_active = previous;
+		result
+	}
+	fn emoji_animates(&self) -> bool {
+		match self.emoji_animation {
+			model::AnimationPolicy::Always => self.animate_gifs,
+			model::AnimationPolicy::OnHover => self.emoji_hover_active,
+			model::AnimationPolicy::Never => false,
+		}
+	}
+	fn sticker_animates(&self) -> bool {
+		match self.sticker_animation {
+			model::AnimationPolicy::Always => self.animate_gifs,
+			model::AnimationPolicy::OnHover => self.sticker_hover_active,
+			model::AnimationPolicy::Never => false,
+		}
+	}
 	/// Custom emoji artwork. Animated emoji (`<a:name:id>`) play their GIF while GIF animation
 	/// is on, using the shared bounded animation pool; otherwise, and after the animated
 	/// artwork fails, they show the still PNG.
@@ -863,7 +913,7 @@ impl Avatars {
 		size: f32,
 		demo: bool,
 	) -> Option<egui::Image<'static>> {
-		if let Some(key) = animated_emoji_key(id, animated && self.animate_gifs && !demo)
+		if let Some(key) = animated_emoji_key(id, animated && self.emoji_animates() && !demo)
 			&& !self.no_animations.contains(&key)
 		{
 			let frame = self.advance_animation(ctx, &key, false);
@@ -904,7 +954,7 @@ impl Avatars {
 		format_type: u8,
 		_demo: bool,
 	) -> String {
-		let prefix = if self.animate_gifs && matches!(format_type, 2 | 4) {
+		let prefix = if self.sticker_animates() && matches!(format_type, 2 | 4) {
 			"anim"
 		} else {
 			"embed"
@@ -1339,6 +1389,47 @@ impl Avatars {
 		entry.2 = pass;
 		let texture = animated_texture.as_ref().unwrap_or(&entry.1);
 		paint_faded_banner_texture(ui, texture, rect, nw_radius);
+	}
+
+	/// Paint a guild splash or event cover image cropped to `rect`, requesting it when missing.
+	pub fn paint_cover_art(
+		&mut self,
+		ui: &mut egui::Ui,
+		key: String,
+		rect: egui::Rect,
+		radius: u8,
+		demo: bool,
+	) {
+		if !ui.is_rect_visible(rect) {
+			return;
+		}
+		#[cfg(any(test, feature = "demo"))]
+		if demo && !self.textures.contains_key(&key) {
+			let seed = key
+				.bytes()
+				.fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
+			let base = egui::Color32::from_rgb(
+				(48 + (seed & 0x5f)) as u8,
+				(64 + ((seed >> 8) & 0x5f)) as u8,
+				(96 + ((seed >> 16) & 0x5f)) as u8,
+			);
+			let mut image = ColorImage::filled([192, 96], base);
+			for y in 0..96 {
+				for x in 0..192 {
+					image.pixels[y * 192 + x] = base
+						.lerp_to_gamma(egui::Color32::WHITE, ((x + y * 2) % 128) as f32 / 256.0);
+				}
+			}
+			self.attempts.insert(key.clone(), (Instant::now(), false));
+			self.accept(ui.ctx(), key.clone(), Some(image));
+		}
+		if !self.paint_fitted(ui, &key, rect, radius, true) {
+			ui.painter()
+				.rect_filled(rect, radius, crate::design::palette(ui).raised);
+			if !demo {
+				self.request(key);
+			}
+		}
 	}
 
 	/// Server Guide welcome artwork uses the same bounded, credential-free image worker.
@@ -1830,30 +1921,22 @@ impl Avatars {
 			.flatten()
 			.and_then(|video| {
 				let candidate = |this: &mut Self, url: &str| {
-					media::is_motion_video(url) && this.media.playable(url)
+					media::is_motion_video(url)
+						&& media::is_admitted_motion_video_host(url)
+						&& this.media.playable(url)
 				};
 				let url = video
-					.url
+					.proxy_url
 					.as_deref()
-					.filter(|url| {
-						(model::valid_gif_url(url)
-							|| model::valid_gif_video_source(url)
-							|| model::valid_discord_media_url(url))
-							&& candidate(self, url)
-					})
-					.or_else(|| {
-						video
-							.proxy_url
-							.as_deref()
-							.filter(|url| candidate(self, url))
-					})
+					.filter(|url| candidate(self, url))
 					.or_else(|| video.url.as_deref().filter(|url| candidate(self, url)))?;
 				Some(model::EmbedMedia {
 					url: Some(url.to_owned()),
-					proxy_url: video
-						.proxy_url
-						.clone()
-						.filter(|proxy| proxy != url && media::is_motion_video(proxy)),
+					proxy_url: video.proxy_url.clone().filter(|proxy| {
+						proxy != url
+							&& media::is_motion_video(proxy)
+							&& media::is_admitted_motion_video_host(proxy)
+					}),
 					width: if video.width > 1 || video.height > 1 {
 						video.width
 					} else {
@@ -3949,5 +4032,36 @@ mod tests {
 		avatars.accept_with_failure(&ctx, key.clone(), None, LoadFailure::Transient);
 		avatars.accept_animation(key.clone(), Vec::new());
 		assert!(!avatars.no_animations.contains(&key));
+	}
+
+	#[test]
+	fn unadmitted_gifv_video_url_falls_back_immediately_to_poster() {
+		let ctx = egui::Context::default();
+		let mut images = Avatars::default();
+		images.set_animation(true);
+		let poster = "https://images-ext-1.discordapp.net/external/abcdef0123456789/https/example.org/poster.png";
+		let embed = model::Embed {
+			kind: "gifv".into(),
+			video: Some(model::EmbedMedia {
+				url: Some("https://example.org/unadmitted.mp4".into()),
+				width: 320,
+				height: 180,
+				..Default::default()
+			}),
+			thumbnail: Some(model::EmbedMedia {
+				url: Some("https://example.org/poster.png".into()),
+				proxy_url: Some(poster.into()),
+				width: 320,
+				height: 180,
+				..Default::default()
+			}),
+			..Default::default()
+		};
+		ctx.run_ui(Default::default(), |ui| {
+			images.show_gif_embed(ui, &embed, None, egui::vec2(550.0, 350.0), false);
+		})
+		.drop_without_applying_deltas();
+		let requests = images.take_requests();
+		assert_eq!(requests, vec![format!("media:is:320x180:{poster}")]);
 	}
 }

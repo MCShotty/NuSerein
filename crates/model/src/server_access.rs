@@ -162,6 +162,8 @@ pub struct Settings {
 	pub content_filter: u8,
 	/// Missing incident metadata remains unknown, never implicitly cleared.
 	pub incident: Option<Incident>,
+	pub raid_detected_at: Option<i128>,
+	pub dm_spam_detected_at: Option<i128>,
 }
 impl Settings {
 	pub fn bytes(&self) -> usize {
@@ -190,6 +192,8 @@ impl Settings {
 					&& v.bytes()
 						.all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
 			}) && self.incident.is_none_or(|v| v.valid())
+			&& self.raid_detected_at.is_none_or(timestamp)
+			&& self.dm_spam_detected_at.is_none_or(timestamp)
 	}
 }
 #[derive(Clone)]
@@ -301,7 +305,7 @@ impl Outcome {
 				} => {
 					application.valid()
 						&& application.interview == Some(channel.id)
-						&& channel.id == application.id
+						&& channel.id.0 != 0
 						&& channel.guild.is_none()
 						&& channel.kind == 3
 						&& channel.bytes() <= 64 * 1024
@@ -384,6 +388,80 @@ mod tests {
 			!Action::Transfer {
 				before_owner: Id(1),
 				recipient: Id(1)
+			}
+			.valid()
+		);
+	}
+	#[test]
+	fn interview_outcome_allows_distinct_channel_and_application_ids() {
+		let applicant = User {
+			kind: crate::AccountKind::Human,
+			webhook: false,
+			id: Id(3),
+			name: "Applicant".into(),
+			username: None,
+			avatar: None,
+			member_avatar: None,
+			discriminator: 0,
+			primary_guild: None,
+			cosmetics: None,
+		};
+		let application = Application {
+			id: Id(10),
+			guild: Id(2),
+			user_id: Id(3),
+			user: None,
+			status: Status::Pending,
+			created_at: 1_000_000_000,
+			reviewed_at: None,
+			moderator: None,
+			reason: None,
+			answers: Vec::new(),
+			interview: Some(Id(99)),
+		};
+		let channel = Channel {
+			icon: None,
+			last_message: None,
+			id: Id(99),
+			guild: None,
+			parent_id: None,
+			position: 0,
+			name: "Interview".into(),
+			topic: None,
+			rate_limit_per_user: 0,
+			user_limit: 0,
+			nsfw: false,
+			last_pin_timestamp: None,
+			kind: 3,
+			recipients: vec![applicant],
+			member_list_id: None,
+			message_count: None,
+			tags: None,
+		};
+		assert!(
+			Outcome::Interview {
+				application: application.clone(),
+				channel: Box::new(channel.clone()),
+			}
+			.valid()
+		);
+		let mut mismatched = application.clone();
+		mismatched.interview = Some(Id(98));
+		assert!(
+			!Outcome::Interview {
+				application: mismatched,
+				channel: Box::new(channel.clone()),
+			}
+			.valid()
+		);
+		let mut zero_application = application;
+		zero_application.interview = Some(Id(0));
+		let mut zero_channel = channel;
+		zero_channel.id = Id(0);
+		assert!(
+			!Outcome::Interview {
+				application: zero_application,
+				channel: Box::new(zero_channel),
 			}
 			.valid()
 		);

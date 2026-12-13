@@ -4,6 +4,17 @@ use eframe::egui;
 
 impl Desktop {
 	pub(crate) fn sync_message_speech(&mut self, ctx: &egui::Context) {
+		if self.messaging.streamer_mode_disables_sounds() {
+			if let Some(speaker) = &self.message_speaker {
+				let _ = speaker.replace(None);
+			}
+			self.message_speech_target = None;
+			self.pending_auto_tts = None;
+			let _ = self.messaging.take_message_speech();
+			self.messaging.finish_message_speech(None);
+			return;
+		}
+		let rate = self.messaging.notification_options.tts_rate_percent;
 		if let Some((generation, channel, message)) = self.message_speech_target
 			&& !self
 				.messaging
@@ -46,10 +57,27 @@ impl Desktop {
 				.as_ref()
 				.map(|_| (request.generation, request.channel, request.message));
 			if let Some(speaker) = &self.message_speaker
-				&& let Err(error) = speaker.replace(request.text)
+				&& let Err(error) = speaker.replace_with_rate(request.text, rate)
 			{
 				self.message_speech_target = None;
 				self.messaging.finish_message_speech(Some(error));
+			}
+		} else if let Some((generation, text)) = self.pending_auto_tts.take()
+			&& !self.fixture_only
+			&& !self.state.demo
+			&& generation == self.state.generation
+			&& self.message_speech_target.is_none()
+		{
+			if self.message_speaker.is_none() {
+				let wake = ctx.clone();
+				if let Ok(speaker) =
+					platform::message_speech::Speaker::new(move || wake.request_repaint())
+				{
+					self.message_speaker = Some(speaker);
+				}
+			}
+			if let Some(speaker) = &self.message_speaker {
+				let _ = speaker.replace_with_rate(Some(text), rate);
 			}
 		}
 		if let Some(result) = self

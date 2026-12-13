@@ -120,10 +120,29 @@ impl Pending {
 			if let Some(spotify) = &self.spotify {
 				activities.push(serde_json::json!(spotify));
 			}
-			if !self.own_presence.custom_status.is_empty() {
-				activities.push(
-					serde_json::json!({"name":"Custom Status","type":4,"state":self.own_presence.custom_status}),
-				);
+			if self.own_presence.has_custom_status() {
+				let mut custom = serde_json::Map::new();
+				custom.insert("name".into(), serde_json::json!("Custom Status"));
+				custom.insert("type".into(), serde_json::json!(4));
+				if !self.own_presence.custom_status.is_empty() {
+					custom.insert(
+						"state".into(),
+						serde_json::json!(self.own_presence.custom_status),
+					);
+				}
+				if let Some(emoji) = &self.own_presence.emoji {
+					let emoji_json = if let Some(id) = emoji.id {
+						serde_json::json!({
+							"id": id,
+							"name": emoji.name,
+							"animated": emoji.animated
+						})
+					} else {
+						serde_json::json!({"name": emoji.name})
+					};
+					custom.insert("emoji".into(), emoji_json);
+				}
+				activities.push(serde_json::Value::Object(custom));
 			}
 			payload["activities"] = serde_json::json!(activities);
 			// Keep the requested game/custom presence and status inside Discord's 4-KiB event
@@ -313,6 +332,7 @@ mod tests {
 		let mut own = OwnPresence {
 			status: PresenceStatus::Idle,
 			custom_status: "Taking a break".into(),
+			emoji: None,
 			expires_at_ms: None,
 		};
 		pending.update_presence(&own).unwrap();
@@ -363,6 +383,30 @@ mod tests {
 		assert_eq!(
 			custom_only["d"]["activities"],
 			serde_json::json!([{"type":4,"name":"Custom Status","state":"Still here"}])
+		);
+		own.emoji = Some(model::CustomStatusEmoji::custom(Id(77), "wave", true));
+		pending.update_presence(&own).unwrap();
+		let with_custom_emoji = packet(pending.packet(now + Duration::from_secs(35)).unwrap());
+		assert_eq!(
+			with_custom_emoji["d"]["activities"],
+			serde_json::json!([{
+				"type": 4,
+				"name": "Custom Status",
+				"state": "Still here",
+				"emoji": {"id": "77", "name": "wave", "animated": true}
+			}])
+		);
+		own.custom_status.clear();
+		own.emoji = Some(model::CustomStatusEmoji::unicode("☕"));
+		pending.update_presence(&own).unwrap();
+		let emoji_only = packet(pending.packet(now + Duration::from_secs(40)).unwrap());
+		assert_eq!(
+			emoji_only["d"]["activities"],
+			serde_json::json!([{
+				"type": 4,
+				"name": "Custom Status",
+				"emoji": {"name": "☕"}
+			}])
 		);
 	}
 

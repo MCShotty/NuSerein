@@ -59,6 +59,7 @@ impl SharePhase {
 
 pub enum Request {
 	Start(RequestSettings),
+	Reconfigure(RequestSettings),
 	Stop,
 }
 
@@ -70,6 +71,12 @@ pub struct ScreenUi {
 	pub refresh_requested: bool,
 	pub request: Option<Request>,
 	pub phase: SharePhase,
+	/// True while the picker is opened mid-stream to switch source/quality without stopping.
+	reconfiguring: bool,
+	/// Hides the own outgoing stream preview tile locally while staying live.
+	pub hide_local_preview: bool,
+	/// Optional detected running game name used to pre-select a matching window.
+	prefill_game_name: Option<String>,
 	source_lost: bool,
 	source_group: SourceGroup,
 	pub status: &'static str,
@@ -95,6 +102,9 @@ impl Default for ScreenUi {
 			refresh_requested: false,
 			request: None,
 			phase: SharePhase::Idle,
+			reconfiguring: false,
+			hide_local_preview: false,
+			prefill_game_name: None,
 			source_lost: false,
 			source_group: SourceGroup::Applications,
 			status: "",
@@ -121,7 +131,8 @@ impl ScreenUi {
 	}
 	/// Local presentation demand is independent of whether the share has viewers.
 	pub fn preview_requested(&self, ctx: &egui::Context) -> bool {
-		self.preview_window_visible
+		!self.hide_local_preview
+			&& self.preview_window_visible
 			&& ctx.input(|input| {
 				input.viewport().visible() != Some(false) && !input.viewport().close_requested()
 			}) && self.preview_demand(ctx)
@@ -130,12 +141,18 @@ impl ScreenUi {
 	/// The tile was painted in this pass or the immediately preceding one. The
 	/// desktop polls before painting, so a single previous frame is intentional.
 	pub fn preview_demand(&self, ctx: &egui::Context) -> bool {
+		if self.hide_local_preview {
+			return false;
+		}
 		let current = ctx.cumulative_frame_nr();
 		self.preview_painted_at
 			.is_some_and(|painted| painted == current || painted.checked_add(1) == Some(current))
 	}
 
 	pub(crate) fn preview_painted(&mut self, ctx: &egui::Context) {
+		if self.hide_local_preview {
+			return;
+		}
 		let newly_visible = !self.preview_demand(ctx);
 		self.preview_painted_at = Some(ctx.cumulative_frame_nr());
 		if newly_visible {
@@ -156,11 +173,47 @@ impl ScreenUi {
 			self.request = Some(Request::Stop);
 			return;
 		}
-		self.context = Some((state.generation, call.channel, call.request));
+		self.reconfiguring = false;
+		self.prefill_game_name = None;
+		self.open_picker(state, call.channel, call.request);
+	}
+
+	/// Opens the picker mid-stream to switch capture source, resolution, or FPS without teardown.
+	pub(crate) fn open_change_source(&mut self, state: &State) {
+		let Some(call) = &state.voice.active else {
+			return;
+		};
+		if self.phase != SharePhase::Live {
+			return;
+		}
+		self.reconfiguring = true;
+		self.prefill_game_name = None;
+		self.open_picker(state, call.channel, call.request);
+	}
+
+	/// Opens the picker pre-targeted to a detected running game/application window.
+	pub(crate) fn launch_for_game(&mut self, state: &State, game_name: &str) {
+		let Some(call) = &state.voice.active else {
+			return;
+		};
+		if self.busy() {
+			return;
+		}
+		self.reconfiguring = false;
+		let trimmed = game_name.trim();
+		self.prefill_game_name = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+		self.open_picker(state, call.channel, call.request);
+		self.try_select_prefill_game();
+	}
+
+	fn open_picker(&mut self, state: &State, channel: Id, request: u64) {
+		self.context = Some((state.generation, channel, request));
 		self.open = true;
 		self.source_group = SourceGroup::Applications;
 		self.source_lost = false;
-		self.selected = None;
+		if !self.reconfiguring {
+			self.selected = None;
+		}
 		self.sources.clear();
 		if state.demo {
 			self.sources = if cfg!(target_os = "macos") {
@@ -188,6 +241,23 @@ impl ScreenUi {
 		} else {
 			self.refresh_requested = true;
 			self.status = "screen-source-status-loading";
+		}
+	}
+
+	fn try_select_prefill_game(&mut self) {
+		let Some(game) = self.prefill_game_name.as_deref() else {
+			return;
+		};
+		if self.selected.is_some() {
+			return;
+		}
+		let needle = game.to_ascii_lowercase();
+		if let Some(source) = self.sources.iter().find(|s| {
+			matches!(s.id, SourceId::Window(_)) && s.name.to_ascii_lowercase().contains(&needle)
+		}) {
+			self.selected = Some(source.id);
+			self.source_group = SourceGroup::Applications;
+			self.limit_resolution();
 		}
 	}
 	fn resolution_choice(
@@ -226,6 +296,7 @@ impl ScreenUi {
 			self.source_lost = true;
 			self.audio = false;
 		}
+		self.try_select_prefill_game();
 		self.limit_resolution();
 	}
 	fn settings(&self) -> Option<RequestSettings> {
@@ -258,6 +329,9 @@ impl ScreenUi {
 		if self.context.is_some() && current != self.context {
 			self.preview = None;
 			self.open = false;
+			self.reconfiguring = false;
+			self.hide_local_preview = false;
+			self.prefill_game_name = None;
 			self.sources.clear();
 			self.selected = None;
 			self.request = None;
@@ -266,54 +340,74 @@ impl ScreenUi {
 		if !self.open {
 			return;
 		}
+		if self.reconfiguring && self.phase != SharePhase::Live {
+			self.reconfiguring = false;
+			self.open = false;
+			return;
+		}
 		let mut cancel = false;
 		let mut share = false;
-		let response = crate::dialog::Dialog::new(
-			"screen-share-settings",
-			crate::i18n::translate("screen-show-share-your-screen"),
-		)
-		.subtitle(crate::i18n::translate(
-			"screen-show-choose-what-people-in-this-call-can-see",
-		))
-		.width(460.0)
-		.show(ctx, |d| {
-			// Keep the source and audio confirmation outside the scroller, above the actions.
-			d.scroll(294.0, |ui| self.body(ui, state));
-			d.content(|ui| self.confirmation(ui));
-			d.footer(|ui| {
-				let allowed = !state.demo
-					&& self.supported
-					&& !self.busy() && self.settings().is_some()
-					&& state.voice.active.as_ref().is_some_and(|call| {
-						matches!(call.phase, Phase::Connected | Phase::Waiting)
-							&& state.can_stream(call.channel)
-					});
-				ui.add_enabled_ui(allowed, |ui| {
-					share = crate::dialog::action(
-						ui,
-						if matches!(
-							self.selected,
-							Some(SourceId::SystemPicker | SourceId::Portal)
-						) {
-							"screen-show-share-screen"
-						} else {
-							"screen-go-live"
-						},
-						crate::dialog::Action::Primary,
-					)
-					.clicked();
-				});
-				cancel |=
-					crate::dialog::action(ui, "screen-show-cancel", crate::dialog::Action::Neutral)
+		let title_key = if self.reconfiguring {
+			"screen-change-windows"
+		} else {
+			"screen-show-share-your-screen"
+		};
+		let response =
+			crate::dialog::Dialog::new("screen-share-settings", crate::i18n::translate(title_key))
+				.subtitle(crate::i18n::translate(
+					"screen-show-choose-what-people-in-this-call-can-see",
+				))
+				.width(460.0)
+				.show(ctx, |d| {
+					// Keep the source and audio confirmation outside the scroller, above the actions.
+					d.scroll(294.0, |ui| self.body(ui, state));
+					d.content(|ui| self.confirmation(ui));
+					d.footer(|ui| {
+						let allowed = !state.demo
+							&& self.supported && (!self.busy()
+							|| (self.reconfiguring && self.phase == SharePhase::Live))
+							&& self.settings().is_some()
+							&& state.voice.active.as_ref().is_some_and(|call| {
+								matches!(call.phase, Phase::Connected | Phase::Waiting)
+									&& state.can_stream(call.channel)
+							});
+						ui.add_enabled_ui(allowed, |ui| {
+							share = crate::dialog::action(
+								ui,
+								if self.reconfiguring {
+									"screen-apply-changes"
+								} else if matches!(
+									self.selected,
+									Some(SourceId::SystemPicker | SourceId::Portal)
+								) {
+									"screen-show-share-screen"
+								} else {
+									"screen-go-live"
+								},
+								crate::dialog::Action::Primary,
+							)
+							.clicked();
+						});
+						cancel |= crate::dialog::action(
+							ui,
+							"screen-show-cancel",
+							crate::dialog::Action::Neutral,
+						)
 						.clicked();
-			});
-		});
+					});
+				});
 		cancel |= response.close;
 		if share && !cancel {
-			self.request = self.settings().map(Request::Start);
+			self.request = self.settings().map(if self.reconfiguring {
+				Request::Reconfigure
+			} else {
+				Request::Start
+			});
 		}
 		if cancel || share {
 			self.open = false;
+			self.reconfiguring = false;
+			self.prefill_game_name = None;
 		}
 	}
 

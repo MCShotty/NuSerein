@@ -5,12 +5,22 @@ pub const APP_NAME: &str = "NuSerein";
 mod users;
 pub use users::{AccountKind, GuildAvatar, SavedAccount, User, valid_avatar_hash};
 mod navigation;
-pub use navigation::{Channel, ChannelPatch, ExpressionCatalog, Guild, GuildPatch, InvitePreview};
+pub use navigation::{
+	CHANNEL_FLAG_PINNED, Channel, ChannelPatch, ExpressionCatalog, GUILD_FEATURE_ANIMATED_BANNER,
+	GUILD_FEATURE_BANNER, GUILD_FEATURE_COMMUNITY, GUILD_FEATURE_INVITE_SPLASH, GUILD_FEATURE_NEWS,
+	GUILD_FEATURE_PREMIUM_TIER_3_OVERRIDE, GUILD_FEATURE_SERVER_GUIDE, GUILD_FEATURE_VANITY_URL,
+	GUILD_FEATURE_VIP_REGIONS, Guild, GuildPatch, InvitePreview, MAX_CHANNEL_TOPIC_CHARS,
+	MAX_SLOWMODE_SECONDS, MAX_USER_LIMIT, guild_features_mask,
+};
 mod messages;
-pub use messages::{Interaction, Message, MessagePatch, valid_mention_roles};
+pub use messages::{
+	CallInfo, ForwardOrigin, Interaction, MAX_CALL_PARTICIPANTS, Message, MessagePatch,
+	valid_mention_roles,
+};
 mod presence;
 pub use presence::{
-	ActivityImage, ClientPlatforms, MemberPresence, OwnPresence, PresenceStatus, RichActivity,
+	ActivityImage, AutoIdleState, ClientPlatforms, CustomStatusEmoji, MemberPresence, OwnPresence,
+	PresenceStatus, RichActivity, valid_sync_id,
 };
 mod members;
 pub use members::{
@@ -20,12 +30,20 @@ pub use members::{
 use presence::valid_presence_text;
 pub mod account;
 pub mod account_settings;
+pub mod appearance_preferences;
 pub mod application_commands;
 pub mod automod;
 pub mod command_permissions;
 pub mod community_admin;
 mod image_sharing;
 pub mod moderation;
+pub mod streamer_mode;
+pub use appearance_preferences::{
+	ALLOWED_AUTO_IDLE_MINUTES, ALLOWED_MESSAGE_GROUP_SPACING, AnimationPolicy,
+	AppearancePreferences, DEFAULT_CHAT_FONT_SIZE, DEFAULT_MESSAGE_GROUP_SPACING,
+	MAX_CHAT_FONT_SIZE, MIN_CHAT_FONT_SIZE, RoleColorMode, SpoilerPolicy, UiDensity,
+};
+pub use streamer_mode::StreamerModePreferences;
 
 pub mod inbox;
 pub mod polls;
@@ -63,6 +81,7 @@ mod reading_preferences;
 pub mod server_access;
 pub mod server_admin;
 pub mod server_audit_log;
+pub mod server_extras;
 pub mod server_integrations;
 pub mod server_invites;
 pub mod server_profile;
@@ -216,6 +235,10 @@ mod presence_tests {
 			state: Some("In a party".into()),
 			image: None,
 			small_image: None,
+			large_text: Some("Castle Keep".into()),
+			small_text: Some("Ranked".into()),
+			party_size: Some((2, 4)),
+			sync_id: None,
 			ends_at: None,
 			started_at: None,
 		};
@@ -223,13 +246,15 @@ mod presence_tests {
 			user: Id(2),
 			status: None,
 			custom_status: None,
+			custom_status_emoji: Some(CustomStatusEmoji::custom(Id(77), "wave", true)),
 			activities: vec![activity.clone(); MAX_RICH_ACTIVITIES],
 			clients: ClientPlatforms::default(),
 		};
 		assert!(presence.valid());
 		assert_eq!(
 			presence.heap_bytes(),
-			presence.activities.capacity() * size_of::<RichActivity>()
+			presence.custom_status_emoji.as_ref().unwrap().heap_bytes()
+				+ presence.activities.capacity() * size_of::<RichActivity>()
 				+ presence
 					.activities
 					.iter()
@@ -238,6 +263,48 @@ mod presence_tests {
 		);
 		presence.activities.push(activity.clone());
 		assert!(!presence.valid());
+		let mut bad_party = activity.clone();
+		bad_party.party_size = Some((5, 4));
+		assert!(!bad_party.valid());
+		let spotify = RichActivity {
+			kind: 2,
+			name: "Spotify".into(),
+			sync_id: Some("4cOdK2wGLETKBW3PvgPWqT".into()),
+			..activity.clone()
+		};
+		assert!(spotify.valid());
+		assert_eq!(
+			spotify.spotify_track_url().as_deref(),
+			Some("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT")
+		);
+		let mut auto_idle = AutoIdleState::default();
+		assert_eq!(
+			auto_idle.evaluate(PresenceStatus::Online, 5, 299),
+			PresenceStatus::Online
+		);
+		assert!(!auto_idle.active);
+		assert_eq!(
+			auto_idle.evaluate(PresenceStatus::Online, 5, 300),
+			PresenceStatus::Idle
+		);
+		assert!(auto_idle.active);
+		assert_eq!(
+			auto_idle.evaluate(PresenceStatus::Online, 5, 10),
+			PresenceStatus::Online
+		);
+		assert!(!auto_idle.active);
+		assert_eq!(
+			auto_idle.evaluate(PresenceStatus::DoNotDisturb, 5, 999),
+			PresenceStatus::DoNotDisturb
+		);
+		assert_eq!(
+			auto_idle.evaluate(PresenceStatus::Invisible, 5, 999),
+			PresenceStatus::Invisible
+		);
+		assert_eq!(
+			auto_idle.evaluate(PresenceStatus::Online, 0, 999),
+			PresenceStatus::Online
+		);
 		for text in [
 			"",
 			" padded",
@@ -278,6 +345,8 @@ mod presence_tests {
 			allocated.name.capacity()
 				+ allocated.details.as_ref().unwrap().capacity()
 				+ allocated.state.as_ref().unwrap().capacity()
+				+ allocated.large_text.as_ref().unwrap().capacity()
+				+ allocated.small_text.as_ref().unwrap().capacity()
 				+ allocated.image.as_ref().unwrap().heap_bytes()
 				+ allocated.small_image.as_ref().unwrap().heap_bytes()
 		);

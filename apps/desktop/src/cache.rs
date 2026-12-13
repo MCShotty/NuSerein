@@ -998,6 +998,8 @@ impl Cache {
 					+ value.voice_output.as_ref().map_or(0, String::capacity)
 					+ value.media_output.as_ref().map_or(0, String::capacity)
 					+ value.expanded_folders.capacity() * size_of::<u64>()
+					+ value.stream_volumes.capacity() * size_of::<(u64, u16)>()
+					+ value.stream_muted.capacity() * size_of::<u64>()
 					+ model::KeybindAction::ALL
 						.into_iter()
 						.map(|action| value.keybinds.chord(action).key.capacity())
@@ -5833,6 +5835,7 @@ mod tests {
 			pinned: vec![Id(20)],
 			collapsed_categories: vec![Id(21)],
 			last_channels: vec![(Id(22), Id(23))],
+			spoiler_channels: vec![],
 		};
 		store
 			.as_ref()
@@ -6170,6 +6173,9 @@ mod tests {
 			selected: Some(channel),
 			freshness: model::Freshness::Fresh,
 			channels: vec![model::Channel {
+				topic: None,
+				rate_limit_per_user: 0,
+				user_limit: 0,
 				id: channel,
 				guild: None,
 				parent_id: None,
@@ -6182,6 +6188,8 @@ mod tests {
 				member_list_id: None,
 				tags: None,
 				message_count: None,
+				nsfw: false,
+				last_pin_timestamp: None,
 			}],
 			..Default::default()
 		};

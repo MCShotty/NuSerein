@@ -85,6 +85,81 @@ impl DiscordApi {
 		}
 		Ok(saved)
 	}
+	async fn read_authorized_apps(
+		&self,
+	) -> Result<Box<model::account_settings::AuthorizedApps>, Failure> {
+		// Unofficial user-account route: raw bytes wiped after decoding so any token fields never persist.
+		let bytes = zeroize::Zeroizing::new(
+			self.request_limited(
+				Method::GET,
+				"/oauth2/tokens",
+				None,
+				wire::MAX_AUTHORIZED_APPS_WIRE,
+			)
+			.await?,
+		);
+		wire::authorized_apps(&bytes)
+			.map(Box::new)
+			.map_err(|_| Failure::ProtocolAt("Authorized apps are unavailable or unsupported"))
+	}
+	pub(super) async fn authorized_apps(
+		&self,
+		revoke: Option<Id>,
+	) -> Result<Box<model::account_settings::AuthorizedApps>, Failure> {
+		if let Some(id) = revoke {
+			let path = wire::authorized_app_delete_path(id).map_err(|_| Failure::Protocol)?;
+			let _ = zeroize::Zeroizing::new(
+				self.request_limited(Method::DELETE, &path, None, wire::MAX_AUTHORIZED_APPS_WIRE)
+					.await?,
+			);
+			let saved = self.read_authorized_apps().await?;
+			if saved.find(id).is_some() {
+				return Err(Failure::ProtocolAt(
+					"Deauthorization was not confirmed; reload to check",
+				));
+			}
+			return Ok(saved);
+		}
+		self.read_authorized_apps().await
+	}
+	async fn read_auth_sessions(
+		&self,
+	) -> Result<Box<model::account_settings::AuthSessions>, Failure> {
+		// Unofficial user-account route: raw bytes wiped after decoding.
+		let bytes = zeroize::Zeroizing::new(
+			self.request_limited(
+				Method::GET,
+				"/auth/sessions",
+				None,
+				wire::MAX_AUTH_SESSIONS_WIRE,
+			)
+			.await?,
+		);
+		wire::auth_sessions(&bytes, None)
+			.map(Box::new)
+			.map_err(|_| Failure::ProtocolAt("Active devices are unavailable or unsupported"))
+	}
+	pub(super) async fn auth_sessions(
+		&self,
+		logout: Option<model::account_settings::SessionLogout>,
+	) -> Result<Box<model::account_settings::AuthSessions>, Failure> {
+		if let Some(logout) = logout {
+			let body = wire::session_logout_body(&logout).map_err(|_| Failure::Protocol)?;
+			// `mfa::OPERATION` scope is installed by `execute_scoped` so HTTP 401/60003 suspends
+			// cleanly into the existing MFA continuation dialog without storing passwords/secrets.
+			let _ = zeroize::Zeroizing::new(
+				self.request_limited(
+					Method::POST,
+					"/auth/sessions/logout",
+					Some(body),
+					wire::MAX_AUTH_SESSIONS_WIRE,
+				)
+				.await?,
+			);
+			return self.read_auth_sessions().await;
+		}
+		self.read_auth_sessions().await
+	}
 }
 
 #[cfg(test)]
@@ -92,7 +167,7 @@ mod tests {
 	use super::*;
 	use crate::server_profile::tests::reply;
 	use client_core::{Command, Event, auth::SessionSecret};
-	use model::account_settings::ConnectionKey;
+	use model::account_settings::{ConnectionKey, SessionLogout};
 	use serde_json::json;
 	use std::{sync::Arc, time::Duration};
 	use tokio::net::TcpListener;
@@ -140,6 +215,37 @@ mod tests {
 			};
 			let (result, ()) = tokio::join!(api.account_connections(Some(remove)), server);
 			assert!(result.unwrap().items.is_empty());
+
+			// Authorized Apps read + revoke readback.
+			let apps_json = json!([{"id":"77","scopes":["identify"],"application":{"id":"88","name":"SynthApp","description":"Desc"}}]).to_string();
+			let server = async {
+				reply(&listener, "GET /oauth2/tokens", None, 200, &apps_json).await;
+				reply(&listener, "DELETE /oauth2/tokens/77", None, 204, "").await;
+				reply(&listener, "GET /oauth2/tokens", None, 200, "[]").await;
+			};
+			let (loaded, revoked, ()) = tokio::join!(
+				api.authorized_apps(None),
+				api.authorized_apps(Some(Id(77))),
+				server,
+			);
+			assert_eq!(loaded.unwrap().items.len(), 1);
+			assert!(revoked.unwrap().items.is_empty());
+
+			// Active Sessions read + remote logout readback.
+			let sessions_json = json!({"user_sessions":[{"id_hash":"h1","client_info":{"os":"Linux","platform":"Serein","location":"Here"}},{"id_hash":"h2","client_info":{"os":"iOS","platform":"Mobile","location":"Away"}}]}).to_string();
+			let after_logout = json!({"user_sessions":[{"id_hash":"h1","client_info":{"os":"Linux","platform":"Serein","location":"Here"}}]}).to_string();
+			let server = async {
+				reply(&listener, "GET /auth/sessions", None, 200, &sessions_json).await;
+				reply(&listener, "POST /auth/sessions/logout", Some(json!({"session_id_hashes":["h2"]})), 204, "").await;
+				reply(&listener, "GET /auth/sessions", None, 200, &after_logout).await;
+			};
+			let (list, remaining, ()) = tokio::join!(
+				api.auth_sessions(None),
+				api.auth_sessions(Some(SessionLogout { id_hashes: vec!["h2".into()] })),
+				server,
+			);
+			assert_eq!(list.unwrap().items.len(), 2);
+			assert_eq!(remaining.unwrap().items.len(), 1);
 			assert!(tokio::time::timeout(Duration::from_millis(20), listener.accept()).await.is_err());
 		}).await.unwrap();
 	}

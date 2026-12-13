@@ -106,8 +106,8 @@ mod native {
 					},
 				},
 				Threading::{
-					CreateEventW, GetProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-					PROCESS_SYNCHRONIZE, WaitForSingleObject,
+					CreateEventW, GetExitCodeProcess, GetProcessId, OpenProcess,
+					PROCESS_QUERY_LIMITED_INFORMATION, WaitForSingleObject,
 				},
 				Variant::VT_BLOB,
 			},
@@ -115,12 +115,16 @@ mod native {
 		core::{HRESULT, Interface, Ref, Result, implement},
 	};
 
+	const STILL_ACTIVE: u32 = 259;
+
 	pub(crate) enum Target {
 		System,
 		Application {
 			pid: u32,
 			window: windows_capture::window::Window,
 			// Keep the exact process object alive across activation and every security reset.
+			// Request only PROCESS_QUERY_LIMITED_INFORMATION (never PROCESS_SYNCHRONIZE or
+			// VM/read rights) so kernel anti-cheat ObRegisterCallbacks stay compatible.
 			process: OwnedHandle,
 		},
 	}
@@ -134,20 +138,18 @@ mod native {
 			if pid == 0 || pid == std::process::id() {
 				return Err("This application's audio cannot be shared; sharing video only");
 			}
-			let process = unsafe {
-				OpenProcess(
-					PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
-					false,
-					pid,
-				)
+			let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+				.map_err(
+					|_| "The selected application's audio cannot be isolated; sharing video only",
+				)?;
+			let process = unsafe { OwnedHandle::from_raw_handle(process.0) };
+			if unsafe { GetProcessId(HANDLE(process.as_raw_handle())) } != pid {
+				return Err("The selected application changed or closed; sharing video only");
 			}
-			.map_err(
-				|_| "The selected application's audio cannot be isolated; sharing video only",
-			)?;
 			let target = Self::Application {
 				pid,
 				window,
-				process: unsafe { OwnedHandle::from_raw_handle(process.0) },
+				process,
 			};
 			if !target.valid() {
 				return Err("The selected application changed or closed; sharing video only");
@@ -163,11 +165,10 @@ mod native {
 					process,
 				} => {
 					let handle = HANDLE(process.as_raw_handle());
-					owner_matches(
-						*pid,
-						window.process_id().ok(),
-						unsafe { WaitForSingleObject(handle, 0) } == WAIT_TIMEOUT,
-					) && unsafe { GetProcessId(handle) } == *pid
+					let mut exit_code = 0u32;
+					let alive = unsafe { GetExitCodeProcess(handle, &mut exit_code) }.is_ok()
+						&& exit_code == STILL_ACTIVE;
+					owner_matches(*pid, window.process_id().ok(), alive)
 				}
 			}
 		}
@@ -372,9 +373,14 @@ mod native {
 		epoch: u64,
 		metrics: &mut Metrics,
 	) -> Result<()> {
+		let mut next_valid = Instant::now();
 		while !input.stopped() && !input.send.is_closed() {
-			if !target.valid() {
-				return Err(E_FAIL.into());
+			let now = Instant::now();
+			if now >= next_valid {
+				if !target.valid() {
+					return Err(E_FAIL.into());
+				}
+				next_valid = now + Duration::from_millis(100);
 			}
 			if input.epoch.load(Ordering::Acquire) != epoch {
 				// Stop/Reset/Start can leave process loopback permanently empty on Windows.
@@ -392,13 +398,16 @@ mod native {
 				WAIT_OBJECT_0 => {}
 				_ => return Err(E_FAIL.into()),
 			}
+			if Instant::now() >= next_valid {
+				if !target.valid() {
+					return Err(E_FAIL.into());
+				}
+				next_valid = Instant::now() + Duration::from_millis(100);
+			}
 			let mut dropped = 0;
 			// Bound work per wakeup as well as the bytes in each packet.
 			for _ in 0..32 {
-				if input.stopped()
-					|| !target.valid()
-					|| unsafe { capture.GetNextPacketSize()? } == 0
-				{
+				if input.stopped() || unsafe { capture.GetNextPacketSize()? } == 0 {
 					break;
 				}
 				let start = metrics.start();
@@ -406,13 +415,13 @@ mod native {
 				unsafe { capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None)? };
 				metrics.finish(Stage::CaptureRead, start);
 				let count = (frames as usize).saturating_mul(2);
+				let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
 				let valid = count <= MAX_AUDIO_SAMPLES
-					&& (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0
-						|| (!data.is_null() && data.align_offset(align_of::<f32>()) == 0));
-				if valid && count != 0 && target.valid() {
+					&& (silent || (!data.is_null() && data.align_offset(align_of::<f32>()) == 0));
+				if valid && count != 0 {
 					let start = metrics.start();
-					let queued = if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
-						input.push_at(&[0.0; MAX_AUDIO_SAMPLES][..count], epoch)
+					let queued = if silent {
+						input.push_silence_at(count, epoch)
 					} else {
 						// WASAPI guarantees frames of the initialized format until ReleaseBuffer.
 						input.push_at(
@@ -498,6 +507,35 @@ impl Samples {
 		self.push_at(data, epoch);
 	}
 
+	fn push_silence_at(&self, count: usize, epoch: u64) -> bool {
+		if self.stopped()
+			|| !self.ready.load(Ordering::Acquire)
+			|| epoch != self.epoch.load(Ordering::Acquire)
+		{
+			return false;
+		}
+		if count > MAX_AUDIO_SAMPLES || !count.is_multiple_of(2) {
+			self.failed.store(true, Ordering::Release);
+			self.stop.store(true, Ordering::Release);
+			return false;
+		}
+		if count == 0 {
+			return false;
+		}
+		// Reserve first so silent packets never allocate or zero memory when dropped.
+		if let Ok(permit) = self.send.try_reserve() {
+			let samples = vec![0.0; count];
+			if !self.stopped()
+				&& self.ready.load(Ordering::Acquire)
+				&& epoch == self.epoch.load(Ordering::Acquire)
+			{
+				permit.send(AudioChunk { samples, epoch });
+				return true;
+			}
+		}
+		false
+	}
+
 	fn push_at(&self, data: &[f32], epoch: u64) -> bool {
 		if self.stopped()
 			|| !self.ready.load(Ordering::Acquire)
@@ -565,6 +603,11 @@ mod tests {
 		assert!(receive.try_recv().is_err());
 		assert!(!samples.push_at(&[0.25, -0.25], 7)); // A native wakeup across rekey is stale.
 		assert!(receive.try_recv().is_err());
+		assert!(samples.push_silence_at(4, 8));
+		let silent = receive.try_recv().unwrap();
+		assert_eq!(silent.samples, vec![0.0; 4]);
+		assert_eq!(silent.epoch, 8);
+		assert!(!samples.push_silence_at(0, 8));
 		samples.push(&vec![0.0; MAX_AUDIO_SAMPLES]);
 		let chunk = receive.try_recv().unwrap();
 		assert_eq!(chunk.samples.len(), MAX_AUDIO_SAMPLES);

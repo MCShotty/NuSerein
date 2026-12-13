@@ -80,11 +80,21 @@ impl DiscordApi {
 			_ => Err(Failure::Ambiguous),
 		}
 	}
-	pub(super) async fn mentions(&self, before: Option<Id>) -> Result<Vec<Message>, Failure> {
-		if before.is_some_and(|id| id.0 == 0) {
+	pub(super) async fn mentions(
+		&self,
+		before: Option<Id>,
+		filter: client_core::inbox::MentionsFilter,
+	) -> Result<Vec<Message>, Failure> {
+		if before.is_some_and(|id| id.0 == 0) || filter.guild.is_some_and(|id| id.0 == 0) {
 			return Err(Failure::Protocol);
 		}
-		let mut path = format!("/users/@me/mentions?limit={PAGE_SIZE}&roles=true&everyone=true");
+		let mut path = format!(
+			"/users/@me/mentions?limit={PAGE_SIZE}&roles={}&everyone={}",
+			filter.roles, filter.everyone
+		);
+		if let Some(guild) = filter.guild {
+			path.push_str(&format!("&guild_id={guild}"));
+		}
 		if let Some(before) = before {
 			path.push_str(&format!("&before={before}"));
 		}
@@ -159,7 +169,7 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn mentions_http_includes_role_everyone_and_before_parameters() {
+	async fn mentions_http_includes_role_everyone_guild_and_before_parameters() {
 		let message = serde_json::json!({"id":"10", "channel_id":"20", "author":{"id":"2", "username":"Synthetic"}, "content":"Mention"});
 		assert!(
 			decode::<RecentMentions>(
@@ -179,7 +189,11 @@ mod tests {
 			.unwrap();
 			api.base = format!("http://{}", listener.local_addr().unwrap());
 			let server = tokio::spawn(async move {
-				for suffix in ["", "&before=80"] {
+				for expected in [
+					"GET /users/@me/mentions?limit=25&roles=true&everyone=true HTTP/1.1\r\n",
+					"GET /users/@me/mentions?limit=25&roles=true&everyone=true&before=80 HTTP/1.1\r\n",
+					"GET /users/@me/mentions?limit=25&roles=false&everyone=false&guild_id=55 HTTP/1.1\r\n",
+				] {
 					let (mut stream, _) = listener.accept().await.unwrap();
 					let mut bytes = vec![];
 					loop {
@@ -192,9 +206,7 @@ mod tests {
 							break;
 						}
 					}
-					assert!(std::str::from_utf8(&bytes).unwrap().starts_with(&format!(
-						"GET /users/@me/mentions?limit=25&roles=true&everyone=true{suffix} HTTP/1.1\r\n"
-					)));
+					assert!(std::str::from_utf8(&bytes).unwrap().starts_with(expected));
 					stream
 						.write_all(
 							b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]",
@@ -203,10 +215,29 @@ mod tests {
 						.unwrap();
 				}
 			});
-			assert!(api.mentions(None).await.unwrap().is_empty());
-			assert!(api.mentions(Some(Id(80))).await.unwrap().is_empty());
+			let default_filter = client_core::inbox::MentionsFilter::default();
+			assert!(api.mentions(None, default_filter).await.unwrap().is_empty());
+			assert!(
+				api.mentions(Some(Id(80)), default_filter)
+					.await
+					.unwrap()
+					.is_empty()
+			);
+			assert!(
+				api.mentions(
+					None,
+					client_core::inbox::MentionsFilter {
+						roles: false,
+						everyone: false,
+						guild: Some(Id(55)),
+					}
+				)
+				.await
+				.unwrap()
+				.is_empty()
+			);
 			assert!(matches!(
-				api.mentions(Some(Id(0))).await,
+				api.mentions(Some(Id(0)), default_filter).await,
 				Err(Failure::Protocol)
 			));
 			server.await.unwrap();

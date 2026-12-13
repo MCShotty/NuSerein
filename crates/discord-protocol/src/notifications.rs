@@ -106,10 +106,13 @@ pub struct Setting {
 	pub suppress_everyone: Option<bool>,
 	pub suppress_roles: Option<bool>,
 	pub hide_muted_channels: Option<bool>,
+	pub notify_highlights: Option<u8>,
+	pub mute_scheduled_events: Option<bool>,
+	pub mobile_push: Option<bool>,
 	pub message_notifications: Option<u8>,
 	pub channel_overrides: Option<Overrides>,
 	pub overrides_unknown: bool,
-	absent: u8,
+	absent: u16,
 }
 impl<'de> Deserialize<'de> for Setting {
 	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -132,11 +135,17 @@ impl<'de> Deserialize<'de> for Setting {
 			#[serde(default)]
 			hide_muted_channels: model::Patch<bool>,
 			#[serde(default)]
+			notify_highlights: model::Patch<u8>,
+			#[serde(default)]
+			mute_scheduled_events: model::Patch<bool>,
+			#[serde(default)]
+			mobile_push: model::Patch<bool>,
+			#[serde(default)]
 			message_notifications: model::Patch<u8>,
 			#[serde(default)]
 			channel_overrides: model::Patch<Overrides>,
 		}
-		fn value<T>(patch: model::Patch<T>, bit: u8, absent: &mut u8) -> Option<T> {
+		fn value<T>(patch: model::Patch<T>, bit: u16, absent: &mut u16) -> Option<T> {
 			match patch {
 				model::Patch::Absent => {
 					*absent |= bit;
@@ -147,7 +156,7 @@ impl<'de> Deserialize<'de> for Setting {
 			}
 		}
 		let wire = Wire::deserialize(deserializer)?;
-		let mut absent = 0;
+		let mut absent = 0u16;
 		let mute_config = value(wire.mute_config, 64, &mut absent);
 		let overrides_unknown = matches!(wire.channel_overrides, model::Patch::Null);
 		let channel_overrides = match wire.channel_overrides {
@@ -163,6 +172,9 @@ impl<'de> Deserialize<'de> for Setting {
 			suppress_everyone: value(wire.suppress_everyone, 2, &mut absent),
 			suppress_roles: value(wire.suppress_roles, 4, &mut absent),
 			hide_muted_channels: value(wire.hide_muted_channels, 8, &mut absent),
+			notify_highlights: value(wire.notify_highlights, 128, &mut absent).filter(|&v| v <= 2),
+			mute_scheduled_events: value(wire.mute_scheduled_events, 256, &mut absent),
+			mobile_push: value(wire.mobile_push, 512, &mut absent),
 			message_notifications: value(wire.message_notifications, 16, &mut absent),
 			channel_overrides,
 			overrides_unknown,
@@ -223,6 +235,17 @@ impl Setting {
 				suppress_everyone: patch(setting.suppress_everyone, setting.absent & 2 != 0, full),
 				suppress_roles: patch(setting.suppress_roles, setting.absent & 4 != 0, full),
 				hide_muted: patch(setting.hide_muted_channels, setting.absent & 8 != 0, full),
+				notify_highlights: patch(
+					setting.notify_highlights,
+					setting.absent & 128 != 0,
+					full,
+				),
+				mute_scheduled_events: patch(
+					setting.mute_scheduled_events,
+					setting.absent & 256 != 0,
+					full,
+				),
+				mobile_push: patch(setting.mobile_push, setting.absent & 512 != 0, full),
 				mute_until: patch(
 					setting.mute_config.as_ref().and_then(MuteConfig::until),
 					setting.absent & 64 != 0,
@@ -251,6 +274,15 @@ impl Setting {
 		}
 		if self.absent & 8 != 0 {
 			self.hide_muted_channels = Some(false);
+		}
+		if self.absent & 128 != 0 {
+			self.notify_highlights = Some(0);
+		}
+		if self.absent & 256 != 0 {
+			self.mute_scheduled_events = Some(false);
+		}
+		if self.absent & 512 != 0 {
+			self.mobile_push = Some(true);
 		}
 		if self.absent & 16 != 0 {
 			self.message_notifications = Some(3);
@@ -458,5 +490,27 @@ mod personal_tests {
 		assert_eq!(record.flags, None);
 		let row = &record.channel_overrides.unwrap().0[0];
 		assert_eq!((row.flags, row.collapsed), (None, None));
+	}
+
+	#[test]
+	fn highlights_events_and_mobile_push_decode_and_default_cleanly() {
+		let sparse: Setting = crate::decode(br#"{"guild_id":"2"}"#).unwrap();
+		let defaults = sparse.with_defaults();
+		assert_eq!(defaults.notify_highlights, Some(0));
+		assert_eq!(defaults.mute_scheduled_events, Some(false));
+		assert_eq!(defaults.mobile_push, Some(true));
+
+		let explicit: Setting = crate::decode(
+			br#"{"guild_id":"2","notify_highlights":1,"mute_scheduled_events":true,"mobile_push":false}"#,
+		)
+		.unwrap();
+		let update = explicit.into_update(false);
+		assert_eq!(update.fields.notify_highlights, model::Patch::Value(1));
+		assert_eq!(
+			update.fields.mute_scheduled_events,
+			model::Patch::Value(true)
+		);
+		assert_eq!(update.fields.mobile_push, model::Patch::Value(false));
+		assert!(update.valid());
 	}
 }

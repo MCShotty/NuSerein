@@ -250,7 +250,10 @@ impl BulkUi {
 							for (seconds, key) in [
 								(0, "moderation-bulk-keep-history"),
 								(3600, "moderation-bulk-previous-hour"),
+								(21600, "moderation-bulk-previous-6-hours"),
+								(43200, "moderation-bulk-previous-12-hours"),
 								(86400, "moderation-bulk-previous-day"),
+								(259200, "moderation-bulk-previous-3-days"),
 								(604800, "moderation-bulk-previous-week"),
 							] {
 								ui.selectable_value(

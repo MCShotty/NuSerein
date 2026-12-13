@@ -404,12 +404,15 @@ mod tests {
 	fn message(kind: u8) -> Message {
 		Message {
 			reply_preview: None,
+			forward_origin: None,
+			call: None,
 			poll: None,
 			flags: 0,
 			sticker_items: vec![],
 			components: vec![],
 			application_id: None,
 			ephemeral: false,
+			tts: false,
 			kind,
 			author: User {
 				member_avatar: None,

@@ -7,9 +7,11 @@ pub enum Style {
 	Italic,
 	Underline,
 	Strikethrough,
+	Quote,
 	Code,
 	CodeBlock,
 	Spoiler,
+	Link,
 }
 
 impl Style {
@@ -19,9 +21,11 @@ impl Style {
 			Self::Italic => ("*", "*"),
 			Self::Underline => ("__", "__"),
 			Self::Strikethrough => ("~~", "~~"),
+			Self::Quote => ("> ", ""),
 			Self::Code => ("`", "`"),
 			Self::CodeBlock => ("```\n", "\n```"),
 			Self::Spoiler => ("||", "||"),
+			Self::Link => ("[", "](url)"),
 		}
 	}
 
@@ -61,14 +65,53 @@ pub fn apply(
 	remaining: usize,
 	editing: bool,
 ) -> Option<CCursorRange> {
-	let (prefix, suffix) = style.markers();
 	let count = draft.chars().count();
 	let (start, end) = range.map_or((count, count), |range| {
 		let range = range.as_sorted_char_range();
 		(range.start.0.min(count), range.end.0.min(count))
 	});
-	let (prefix_len, suffix_len) = (prefix.chars().count(), suffix.chars().count());
 	let selected: String = draft.chars().skip(start).take(end - start).collect();
+
+	if style == Style::Quote {
+		let replaced =
+			if !selected.is_empty() && selected.lines().all(|line| line.starts_with("> ")) {
+				selected
+					.split('\n')
+					.map(|line| line.strip_prefix("> ").unwrap_or(line))
+					.collect::<Vec<_>>()
+					.join("\n")
+			} else if selected.is_empty() {
+				"> ".to_owned()
+			} else {
+				selected
+					.split('\n')
+					.map(|line| format!("> {line}"))
+					.collect::<Vec<_>>()
+					.join("\n")
+			};
+		let replaced_len = replaced.chars().count();
+		let range = Some(CCursorRange::two(CCursor::new(start), CCursor::new(end)));
+		crate::emoji_picker::insert(draft, &replaced, range, remaining, editing)?;
+		return Some(CCursorRange::two(
+			CCursor::new(start),
+			CCursor::new(start + replaced_len),
+		));
+	}
+
+	if style == Style::Link {
+		let wrapped = format!("[{selected}](url)");
+		let range = Some(CCursorRange::two(CCursor::new(start), CCursor::new(end)));
+		crate::emoji_picker::insert(draft, &wrapped, range, remaining, editing)?;
+		// Select `url` so the user can paste or type the link target directly.
+		let url_start = start + 1 + (end - start) + 2;
+		return Some(CCursorRange::two(
+			CCursor::new(url_start),
+			CCursor::new(url_start + 3),
+		));
+	}
+
+	let (prefix, suffix) = style.markers();
+	let (prefix_len, suffix_len) = (prefix.chars().count(), suffix.chars().count());
 
 	// Toggle off: `**text**` selected, or `text` selected with the markers just outside.
 	if let Some(inner) = selected
@@ -149,6 +192,20 @@ mod tests {
 		assert_eq!(draft, "```\nconsole.log(\"hi\")\n```");
 		assert_eq!(range.as_sorted_char_range().start.0, 4);
 		assert_eq!(range.as_sorted_char_range().end.0, 4 + end);
+	}
+
+	#[test]
+	fn quote_and_link_formatting_behave_predictably() {
+		let mut draft = "one\ntwo".to_owned();
+		let range = apply(&mut draft, Style::Quote, selection(0, 7), 100, true).unwrap();
+		assert_eq!(draft, "> one\n> two");
+		let _ = apply(&mut draft, Style::Quote, Some(range), 100, true).unwrap();
+		assert_eq!(draft, "one\ntwo");
+		let mut link = "click docs now".to_owned();
+		let range = apply(&mut link, Style::Link, selection(6, 10), 100, true).unwrap();
+		assert_eq!(link, "click [docs](url) now");
+		let sorted = range.as_sorted_char_range();
+		assert_eq!(&link[sorted.start.0..sorted.end.0], "url");
 	}
 
 	#[test]

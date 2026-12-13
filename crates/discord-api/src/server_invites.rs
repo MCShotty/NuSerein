@@ -18,17 +18,20 @@ impl DiscordApi {
 		wire::features(&bytes, guild)
 			.map_err(|_| Failure::ProtocolAt("Invite settings are unavailable or unsupported"))
 	}
-	async fn invite_snapshot(&self, guild: Id) -> Result<Snapshot, Failure> {
-		let features = self.invite_features(guild).await?;
+	async fn invite_snapshot(&self, guild: Id, channel: Option<Id>) -> Result<Snapshot, Failure> {
+		let features = if channel.is_some() {
+			Vec::new()
+		} else {
+			self.invite_features(guild).await?
+		};
+		let path = match channel {
+			Some(id) => format!("/channels/{id}/invites"),
+			None => format!("/guilds/{guild}/invites"),
+		};
 		let bytes = self
-			.request_limited(
-				Method::GET,
-				&format!("/guilds/{guild}/invites"),
-				None,
-				wire::MAX_WIRE,
-			)
+			.request_limited(Method::GET, &path, None, wire::MAX_WIRE)
 			.await?;
-		wire::snapshot(&bytes, guild, features).map_err(|_| {
+		wire::snapshot(&bytes, guild, channel, features).map_err(|_| {
 			Failure::ProtocolAt(
 				"Server invites exceeded safe bounds or used an unsupported response",
 			)
@@ -42,10 +45,11 @@ impl DiscordApi {
 		if guild.0 == 0 || !action.valid() {
 			return Err(Failure::Protocol);
 		}
+		let scope = action.scope();
 		match action {
-			Action::Load => return self.invite_snapshot(guild).await,
-			Action::Revoke { code } => {
-				let latest = self.invite_snapshot(guild).await?;
+			Action::Load { channel } => return self.invite_snapshot(guild, *channel).await,
+			Action::Revoke { channel, code } => {
+				let latest = self.invite_snapshot(guild, *channel).await?;
 				if !latest.items.iter().any(|invite| invite.code == *code) {
 					return Ok(latest);
 				}
@@ -84,14 +88,17 @@ impl DiscordApi {
 				}
 			}
 		}
-		let page = self.invite_snapshot(guild).await.map_err(|failure| {
-			if failure.ends_session() {
-				failure
-			} else {
-				Failure::Ambiguous
-			}
-		})?;
-		if matches!(action, Action::Revoke { code } if page.items.iter().any(|invite| invite.code == *code))
+		let page = self
+			.invite_snapshot(guild, scope)
+			.await
+			.map_err(|failure| {
+				if failure.ends_session() {
+					failure
+				} else {
+					Failure::Ambiguous
+				}
+			})?;
+		if matches!(action, Action::Revoke { code, .. } if page.items.iter().any(|invite| invite.code == *code))
 			|| matches!(action, Action::SetPaused { paused } if page.paused() != *paused)
 		{
 			return Err(Failure::Ambiguous);
@@ -138,8 +145,9 @@ mod tests {
 					("GET","/guilds/2",200,paused.clone()),
 					("GET","/guilds/2/invites",200,json!([])),
 					("GET","/guilds/2",200,paused),
-					("GET","/guilds/2/invites",200,json!([invite])),
+					("GET","/guilds/2/invites",200,json!([invite.clone()])),
 					("DELETE","/invites/synthetic",500,json!({})),
+					("GET","/channels/3/invites",200,json!([invite])),
 				] {
 					let (mut stream, _) = listener.accept().await.unwrap(); let mut bytes = Vec::new();
 					let end = loop { let mut chunk = [0;4096]; let n=stream.read(&mut chunk).await.unwrap(); assert!(n>0); bytes.extend_from_slice(&chunk[..n]); assert!(bytes.len()<=16384); if let Some(end)=bytes.windows(4).position(|part|part==b"\r\n\r\n") {break end+4;} };
@@ -152,8 +160,11 @@ mod tests {
 				assert!(tokio::time::timeout(Duration::from_millis(80),listener.accept()).await.is_err());
 			});
 			let paused = api.server_invite_action(Id(2), &Action::SetPaused { paused:true }).await.unwrap(); assert!(paused.paused()); assert_eq!(paused.items.len(),1);
-			let revoked = api.server_invite_action(Id(2), &Action::Revoke { code:"synthetic".into() }).await.unwrap(); assert!(revoked.items.is_empty());
-			assert!(matches!(api.server_invite_action(Id(2), &Action::Revoke { code:"synthetic".into() }).await,Err(Failure::Ambiguous)));
+			let revoked = api.server_invite_action(Id(2), &Action::Revoke { channel: None, code:"synthetic".into() }).await.unwrap(); assert!(revoked.items.is_empty());
+			assert!(matches!(api.server_invite_action(Id(2), &Action::Revoke { channel: None, code:"synthetic".into() }).await,Err(Failure::Ambiguous)));
+			let channel_invites = api.server_invite_action(Id(2), &Action::Load { channel: Some(Id(3)) }).await.unwrap();
+			assert_eq!(channel_invites.channel, Some(Id(3)));
+			assert_eq!(channel_invites.items.len(), 1);
 			server.await.unwrap();
 		}).await.unwrap();
 	}

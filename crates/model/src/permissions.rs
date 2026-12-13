@@ -3,11 +3,14 @@
 use crate::Id;
 use std::collections::{BTreeMap, BTreeSet};
 
+pub const CREATE_INSTANT_INVITE: u128 = 1 << 0;
 pub const REQUEST_TO_SPEAK: u128 = 1 << 32;
 pub const MANAGE_EVENTS: u128 = 1 << 33;
 pub const CREATE_EVENTS: u128 = 1 << 44;
 pub const SEND_POLLS: u128 = 1 << 49;
 pub const SET_VOICE_CHANNEL_STATUS: u128 = 1 << 48;
+pub const USE_EXTERNAL_APPS: u128 = 1 << 50;
+pub const BYPASS_SLOWMODE: u128 = 1 << 52;
 pub const SEND_VOICE_MESSAGES: u128 = 1 << 46;
 pub const ADMINISTRATOR: u128 = 1 << 3;
 pub const KICK_MEMBERS: u128 = 1 << 1;
@@ -21,6 +24,7 @@ pub const MANAGE_CHANNELS: u128 = 1 << 4;
 pub const MANAGE_GUILD: u128 = 1 << 5;
 pub const ADD_REACTIONS: u128 = 1 << 6;
 pub const VIEW_AUDIT_LOG: u128 = 1 << 7;
+pub const PRIORITY_SPEAKER: u128 = 1 << 8;
 pub const STREAM: u128 = 1 << 9;
 pub const VIEW_CHANNEL: u128 = 1 << 10;
 pub const SEND_MESSAGES: u128 = 1 << 11;
@@ -31,6 +35,7 @@ pub const ATTACH_FILES: u128 = 1 << 15;
 pub const READ_MESSAGE_HISTORY: u128 = 1 << 16;
 pub const MENTION_EVERYONE: u128 = 1 << 17;
 pub const USE_EXTERNAL_EMOJIS: u128 = 1 << 18;
+pub const VIEW_GUILD_INSIGHTS: u128 = 1 << 19;
 pub const CONNECT: u128 = 1 << 20;
 pub const SPEAK: u128 = 1 << 21;
 pub const MUTE_MEMBERS: u128 = 1 << 22;
@@ -44,7 +49,9 @@ pub const CREATE_PUBLIC_THREADS: u128 = 1 << 35;
 pub const CREATE_PRIVATE_THREADS: u128 = 1 << 36;
 pub const USE_EXTERNAL_STICKERS: u128 = 1 << 37;
 pub const SEND_MESSAGES_IN_THREADS: u128 = 1 << 38;
+pub const USE_EMBEDDED_ACTIVITIES: u128 = 1 << 39;
 pub const MODERATE_MEMBERS: u128 = 1 << 40;
+pub const VIEW_CREATOR_MONETIZATION_ANALYTICS: u128 = 1 << 41;
 pub const USE_SOUNDBOARD: u128 = 1 << 42;
 pub const USE_EXTERNAL_SOUNDS: u128 = 1 << 45;
 pub const PIN_MESSAGES: u128 = 1 << 51;
@@ -289,6 +296,17 @@ pub fn effective(
 		now,
 		None,
 	)
+}
+
+/// Evaluates effective permissions for a specific known guild member (e.g. Stage Moderator badge).
+pub fn effective_for_member(
+	guild: &Guild,
+	user: Id,
+	member: &Member,
+	overwrites: Option<&[Overwrite]>,
+	now: i64,
+) -> Option<u128> {
+	evaluate(guild, Some(user), Some(member), overwrites, now, None)
 }
 
 /// The same evaluator as `effective`, with a bounded explanation for an explicit request.

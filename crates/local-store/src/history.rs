@@ -626,6 +626,8 @@ fn decode_message_row(channel: Id, row: &rusqlite::Row<'_>) -> Result<Message> {
 	};
 	let message = Message {
 		reply_preview: None,
+		forward_origin: None,
+		call: None,
 		poll: None,
 		sticker_items,
 		flags,
@@ -665,6 +667,7 @@ fn decode_message_row(channel: Id, row: &rusqlite::Row<'_>) -> Result<Message> {
 		mention_roles: vec![],
 		mention_everyone: false,
 		suppress_notifications: false,
+		tts: false,
 		mentions,
 		embeds_suppressed: row.get(10)?,
 		attachments,
@@ -1151,6 +1154,8 @@ mod projection_tests {
 						count: 1,
 						me: false,
 						me_burst: false,
+						count_details: Default::default(),
+						burst_colors: Vec::new(),
 					}])
 				}
 				24 => m.mentions = vec![m.author.clone()],

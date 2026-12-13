@@ -11,6 +11,8 @@ pub(super) struct AccountMenu {
 	close: bool,
 	generation: u64,
 	draft: String,
+	emoji_draft: Option<model::CustomStatusEmoji>,
+	emoji_picker: crate::emoji_picker::Picker,
 	custom_open: bool,
 	/// Chosen while the editor is open; only Apply commits it to a deadline.
 	clear_after: ClearAfter,
@@ -114,17 +116,21 @@ impl AccountMenu {
 
 impl MessagingUi {
 	pub fn adopt_account_presence(&mut self, presence: model::OwnPresence) {
-		if !presence.custom_status.is_empty() && !presence.valid() {
+		if presence.has_custom_status() && !presence.valid() {
 			return;
 		}
-		if self.account_menu.draft == self.own_presence.custom_status {
+		if self.account_menu.draft == self.own_presence.custom_status
+			&& self.account_menu.emoji_draft == self.own_presence.emoji
+		{
 			self.account_menu.draft.clone_from(&presence.custom_status);
+			self.account_menu.emoji_draft.clone_from(&presence.emoji);
 			self.account_menu.clear_after = ClearAfter::nearest(presence.expires_at_ms);
 		}
 		self.own_presence_expires = presence.expires_at_ms;
 		self.own_presence.expires_at_ms = presence.expires_at_ms;
 		self.own_presence.status = presence.status;
 		self.own_presence.custom_status = presence.custom_status;
+		self.own_presence.emoji = presence.emoji;
 	}
 
 	pub(super) fn account_menu(
@@ -143,6 +149,7 @@ impl MessagingUi {
 			self.account_menu.open = !self.account_menu.open;
 			if self.account_menu.open {
 				self.account_menu.draft = self.own_presence.custom_status.clone();
+				self.account_menu.emoji_draft = self.own_presence.emoji.clone();
 				self.profile.hide();
 				if state.own_profile.data.is_none()
 					&& !state.own_profile.loading
@@ -153,21 +160,22 @@ impl MessagingUi {
 			}
 		}
 		let colors = design::palette_for(&anchor.ctx);
+		let popout_width = design::clamped_popup_width(&anchor.ctx, 340.0);
 		let mut open = self.account_menu.open;
 		egui::Popup::from_response(anchor)
 			.id(anchor.id.with("account-menu"))
 			.open_bool(&mut open)
 			.align(egui::RectAlign::TOP_START)
 			.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-			.width(340.0)
+			.width(popout_width)
 			.frame(
 				egui::Frame::popup(&anchor.ctx.style_of(anchor.ctx.theme()))
 					.fill(colors.raised)
 					.inner_margin(0)
-					.corner_radius(10),
+					.corner_radius(design::RADIUS_OVERLAY),
 			)
 			.show(|ui| {
-				ui.set_width(340.0);
+				ui.set_width(popout_width);
 				let height = (ui.ctx().content_rect().height() - 90.0).clamp(180.0, 620.0);
 				egui::ScrollArea::vertical()
 					.min_scrolled_height(height)
@@ -205,8 +213,8 @@ impl MessagingUi {
 		let (banner, _) =
 			ui.allocate_exact_size(vec2(ui.available_width(), 64.0), egui::Sense::hover());
 		let corner = egui::CornerRadius {
-			nw: 10,
-			ne: 10,
+			nw: design::RADIUS_OVERLAY,
+			ne: design::RADIUS_OVERLAY,
 			sw: 0,
 			se: 0,
 		};
@@ -503,19 +511,22 @@ impl MessagingUi {
 						);
 					}
 				}
-				if !self.own_presence.custom_status.is_empty() {
+				if self.own_presence.has_custom_status() {
 					ui.add_space(10.0);
 					let (line, _) = ui
 						.allocate_exact_size(vec2(ui.available_width(), 1.0), egui::Sense::hover());
 					ui.painter().rect_filled(line, 0, colors.border);
 					ui.add_space(10.0);
-					ui.add(
-						egui::Label::new(
-							RichText::new(&self.own_presence.custom_status)
-								.size(14.0)
-								.color(colors.text),
-						)
-						.wrap(),
+					profiles::custom_status_row(
+						ui,
+						&mut self.avatars,
+						state.demo,
+						self.own_presence.emoji.as_ref(),
+						(!self.own_presence.custom_status.is_empty())
+							.then_some(self.own_presence.custom_status.as_str()),
+						14.0,
+						colors.text,
+						true,
 					);
 				}
 				if state.own_profile.loading {
@@ -530,15 +541,14 @@ impl MessagingUi {
 				}
 				if let Some(error) = state.own_profile.error {
 					ui.add_space(6.0);
-					ui.add(
-						egui::Label::new(RichText::new(error).size(12.0).color(colors.danger))
-							.wrap(),
-					);
-					if ui
-						.button(crate::i18n::translate(
-							"account-menu-account-identity-card-reload-profile",
-						))
-						.clicked() && let Some(command) = state.load_own_profile()
+					design::notice(ui, design::Level::Error, error);
+					ui.add_space(6.0);
+					if design::compact_button(
+						ui,
+						"account-menu-account-identity-card-reload-profile",
+						design::ButtonKind::Outline,
+					)
+					.clicked() && let Some(command) = state.load_own_profile()
 					{
 						commands.push(command);
 					}
@@ -564,7 +574,7 @@ impl MessagingUi {
 					egui::Button::new(())
 						.left_text(label)
 						.frame_when_inactive(false)
-						.corner_radius(6)
+						.corner_radius(design::RADIUS_CONTROL)
 						.min_size(vec2(width, 40.0)),
 				)
 				.ui(ui, |ui| self.presence_menu(ui))
@@ -572,11 +582,14 @@ impl MessagingUi {
 			})
 			.inner;
 		let rect = response.rect;
-		let background = if response.hovered() || response.has_focus() {
+		let background = if response.is_pointer_button_down_on() {
+			colors.selected
+		} else if response.hovered() || response.has_focus() {
 			ui.visuals().widgets.hovered.weak_bg_fill
 		} else {
 			colors.raised
 		};
+		design::focus_outline(ui, &response, design::RADIUS_CONTROL);
 		presence_dot(
 			ui.painter(),
 			egui::pos2(rect.left() + 17.0, rect.center().y),
@@ -597,7 +610,10 @@ impl MessagingUi {
 
 	fn presence_menu(&mut self, ui: &mut egui::Ui) {
 		let colors = design::palette(ui);
-		ui.set_width(260.0_f32.min(ui.ctx().content_rect().width() - 48.0));
+		let width = 260.0_f32
+			.min(ui.ctx().content_rect().width() - 48.0)
+			.max(160.0);
+		ui.set_width(width);
 		for status in PresenceStatus::ALL {
 			let label = crate::i18n::translate_if_key(presence_status_key(status));
 			let description = crate::i18n::translate_if_key(match status {
@@ -607,24 +623,42 @@ impl MessagingUi {
 				PresenceStatus::Invisible => "account-menu-presence-menu-you-will-appear-offline",
 				_ => "",
 			});
-			let height = if description.is_empty() { 40.0 } else { 62.0 };
+			let desc_galley = (!description.is_empty()).then(|| {
+				ui.painter().layout(
+					description,
+					egui::FontId::proportional(12.0),
+					colors.muted,
+					(width - 46.0).max(80.0),
+				)
+			});
+			let height = desc_galley
+				.as_ref()
+				.map_or(40.0, |galley| (galley.size().y + 38.0).max(58.0));
 			let response = ui.add_sized(
 				[ui.available_width(), height],
 				egui::Button::new("")
 					.frame_when_inactive(false)
-					.corner_radius(6),
+					.corner_radius(design::RADIUS_CONTROL),
 			);
 			response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
+			design::focus_outline(ui, &response, design::RADIUS_CONTROL);
 			let x = response.rect.left() + 34.0;
-			let y = response.rect.top() + if description.is_empty() { 11.0 } else { 10.0 };
-			let background = if response.hovered() || response.has_focus() {
+			let y = response.rect.top() + if desc_galley.is_none() { 11.0 } else { 10.0 };
+			let background = if response.is_pointer_button_down_on() {
+				colors.selected
+			} else if response.hovered() || response.has_focus() {
 				ui.visuals().widgets.hovered.weak_bg_fill
 			} else {
 				ui.visuals().window_fill
 			};
+			let dot_y = if desc_galley.is_none() {
+				response.rect.center().y
+			} else {
+				y + 9.0
+			};
 			presence_dot(
 				ui.painter(),
-				egui::pos2(response.rect.left() + 17.0, response.rect.center().y),
+				egui::pos2(response.rect.left() + 17.0, dot_y),
 				5.0,
 				status,
 				background,
@@ -636,15 +670,9 @@ impl MessagingUi {
 				egui::FontId::new(14.0, design::medium_family(ui.ctx())),
 				colors.text_strong,
 			);
-			if !description.is_empty() {
-				let galley = ui.painter().layout(
-					description,
-					egui::FontId::proportional(12.0),
-					colors.muted,
-					(response.rect.width() - 46.0).max(80.0),
-				);
+			if let Some(galley) = desc_galley {
 				ui.painter()
-					.galley(egui::pos2(x, y + 22.0), galley, colors.muted);
+					.galley(egui::pos2(x, y + 21.0), galley, colors.muted);
 			}
 			if response.clicked() {
 				if self.own_presence.status != status {
@@ -662,7 +690,7 @@ impl MessagingUi {
 	/// Custom status row: smiley to write one, pencil once a status is set.
 	fn account_custom_status_row(&mut self, ui: &mut egui::Ui) {
 		let colors = design::palette(ui);
-		let set = !self.own_presence.custom_status.is_empty();
+		let set = self.own_presence.has_custom_status();
 		let label = if set {
 			"account-menu-custom-status-edit"
 		} else {
@@ -705,17 +733,22 @@ impl MessagingUi {
 		self.account_menu
 			.draft
 			.clone_from(&self.own_presence.custom_status);
+		self.account_menu
+			.emoji_draft
+			.clone_from(&self.own_presence.emoji);
 		self.account_menu.clear_after = ClearAfter::nearest(self.own_presence_expires);
 		self.account_menu.custom_open = true;
 	}
 	/// Clears the custom status and its deadline; the presence update follows.
 	pub(super) fn clear_custom_status(&mut self) {
 		self.account_menu.draft.clear();
+		self.account_menu.emoji_draft = None;
 		self.account_menu.clear_after = ClearAfter::Never;
 		self.own_presence_expires = None;
 		self.own_presence.expires_at_ms = None;
-		if !self.own_presence.custom_status.is_empty() {
+		if self.own_presence.has_custom_status() {
 			self.own_presence.custom_status.clear();
+			self.own_presence.emoji = None;
 			self.own_presence_changed = true;
 		}
 	}
@@ -778,9 +811,10 @@ impl MessagingUi {
 	}
 
 	/// Live preview, bounded field and footer actions, styled like Discord's dialog.
-	fn custom_status_editor(&mut self, ui: &mut egui::Ui, state: &State) {
+	fn custom_status_editor(&mut self, ui: &mut egui::Ui, state: &mut State) {
 		let colors = design::palette(ui);
 		let draft = self.account_menu.draft.trim().to_owned();
+		let emoji_draft = self.account_menu.emoji_draft.clone();
 		egui::Frame::new()
 			.fill(colors.base)
 			.corner_radius(8)
@@ -812,36 +846,140 @@ impl MessagingUi {
 							)
 							.truncate(),
 						);
-						let (status, color) = if draft.is_empty() {
-							(
-								crate::i18n::translate(
-									"account-menu-custom-status-editor-no-custom-status",
-								),
-								colors.muted,
-							)
-						} else {
-							(draft.clone(), colors.text)
-						};
-						ui.add(
-							egui::Label::new(RichText::new(status).size(13.0).color(color))
+						if draft.is_empty() && emoji_draft.is_none() {
+							ui.add(
+								egui::Label::new(
+									RichText::new(crate::i18n::translate(
+										"account-menu-custom-status-editor-no-custom-status",
+									))
+									.size(13.0)
+									.color(colors.muted),
+								)
 								.truncate(),
-						);
+							);
+						} else {
+							profiles::custom_status_row(
+								ui,
+								&mut self.avatars,
+								state.demo,
+								emoji_draft.as_ref(),
+								(!draft.is_empty()).then_some(draft.as_str()),
+								13.0,
+								colors.text,
+								false,
+							);
+						}
 					});
 				});
 			});
 		ui.add_space(16.0);
 		let label = dialog::label(ui, "account-menu-custom-status-editor-status-text");
-		dialog::input(
-			ui,
-			egui::TextEdit::singleline(&mut self.account_menu.draft)
-				.align(egui::Align2::LEFT_CENTER)
-				.id_salt(("account-custom-status", state.generation))
-				.hint_text(crate::i18n::translate(
-					"account-menu-custom-status-editor-what-s-on-your-mind",
-				))
-				.char_limit(128),
-		)
-		.labelled_by(label.id);
+		let emoji_channel = state.selected.unwrap_or(model::Id(0));
+		ui.horizontal(|ui| {
+			ui.spacing_mut().item_spacing.x = 6.0;
+			let (trigger_rect, trigger) =
+				ui.allocate_exact_size(vec2(38.0, 38.0), egui::Sense::click());
+			let hot = trigger.hovered() || trigger.has_focus();
+			ui.painter().rect(
+				trigger_rect,
+				8,
+				if hot { colors.hover } else { colors.base },
+				egui::Stroke::new(1.0, colors.border),
+				egui::StrokeKind::Inside,
+			);
+			if let Some(emoji) = &self.account_menu.emoji_draft {
+				if let Some(id) = emoji.id {
+					if let Some(image) =
+						self.avatars
+							.custom_emoji(ui.ctx(), id, emoji.animated, 20.0, state.demo)
+					{
+						image.paint_at(
+							ui,
+							egui::Rect::from_center_size(trigger_rect.center(), vec2(20.0, 20.0)),
+						);
+					} else {
+						ui.painter().text(
+							trigger_rect.center(),
+							egui::Align2::CENTER_CENTER,
+							":",
+							egui::FontId::proportional(14.0),
+							colors.text_strong,
+						);
+					}
+				} else {
+					ui.painter().text(
+						trigger_rect.center(),
+						egui::Align2::CENTER_CENTER,
+						&emoji.name,
+						egui::FontId::proportional(18.0),
+						colors.text_strong,
+					);
+				}
+			} else {
+				icons::paint(
+					ui.painter(),
+					icons::Icon::Smile,
+					egui::Rect::from_center_size(trigger_rect.center(), vec2(18.0, 18.0)),
+					colors.muted,
+				);
+			}
+			let trigger = trigger.on_hover_text(crate::i18n::translate("custom-status-pick-emoji"));
+			if trigger.clicked() {
+				self.account_menu.emoji_picker.open_choice(
+					state,
+					emoji_channel,
+					&trigger,
+					self.account_menu.emoji_draft.is_some(),
+				);
+			}
+			if let Some(choice) = self.account_menu.emoji_picker.show_choice(
+				ui,
+				state,
+				emoji_channel,
+				&mut self.avatars,
+				&trigger,
+			) {
+				self.account_menu.emoji_draft = choice.and_then(|picked| {
+					let name = picked.name?;
+					let animated = picked.id.is_some_and(|id| {
+						state.guilds.iter().any(|guild| {
+							guild
+								.emojis
+								.as_ref()
+								.is_some_and(|list| list.iter().any(|e| e.id == id && e.animated))
+						})
+					});
+					let emoji = model::CustomStatusEmoji {
+						id: picked.id,
+						name,
+						animated,
+					};
+					emoji.valid().then_some(emoji)
+				});
+			}
+			if self.account_menu.emoji_draft.is_some()
+				&& icons::button(
+					ui,
+					icons::Icon::Close,
+					24.0,
+					&crate::i18n::translate("custom-status-clear-emoji"),
+				)
+				.clicked()
+			{
+				self.account_menu.emoji_draft = None;
+			}
+			dialog::input(
+				ui,
+				egui::TextEdit::singleline(&mut self.account_menu.draft)
+					.align(egui::Align2::LEFT_CENTER)
+					.id_salt(("account-custom-status", state.generation))
+					.hint_text(crate::i18n::translate(
+						"account-menu-custom-status-editor-what-s-on-your-mind",
+					))
+					.char_limit(128),
+			)
+			.labelled_by(label.id);
+		});
 		let (_, valid, _) = self.custom_status_draft();
 		ui.add_space(4.0);
 		// A bounded row: a bare right-to-left layout here takes the dialog's whole remaining
@@ -891,14 +1029,17 @@ impl MessagingUi {
 	/// Trimmed draft, whether it is publishable, and whether it differs from what is live.
 	fn custom_status_draft(&self) -> (String, bool, bool) {
 		let draft = self.account_menu.draft.trim().to_owned();
+		let has_status = !draft.is_empty() || self.account_menu.emoji_draft.is_some();
 		let valid = model::OwnPresence {
 			status: self.own_presence.status,
 			custom_status: draft.clone(),
+			emoji: self.account_menu.emoji_draft.clone(),
 			expires_at_ms: None,
 		}
 		.valid();
 		let changed = draft != self.own_presence.custom_status
-			|| (!draft.is_empty()
+			|| self.account_menu.emoji_draft != self.own_presence.emoji
+			|| (has_status
 				&& ClearAfter::nearest(self.own_presence_expires) != self.account_menu.clear_after);
 		(draft, valid, changed)
 	}
@@ -906,6 +1047,7 @@ impl MessagingUi {
 	/// Footer actions: Apply publishes the draft, Clear removes the live status.
 	fn custom_status_actions(&mut self, ui: &mut egui::Ui) {
 		let (draft, valid, changed) = self.custom_status_draft();
+		let has_status = !draft.is_empty() || self.account_menu.emoji_draft.is_some();
 		if ui
 			.add_enabled_ui(valid && changed, |ui| {
 				dialog::action(
@@ -917,18 +1059,20 @@ impl MessagingUi {
 			.inner
 			.clicked()
 		{
-			self.own_presence.custom_status = draft.clone();
+			self.own_presence.custom_status = draft;
+			self.own_presence.emoji = self.account_menu.emoji_draft.clone();
 			self.account_menu
 				.draft
 				.clone_from(&self.own_presence.custom_status);
-			self.own_presence_expires = (!draft.is_empty())
+			self.own_presence_expires = has_status
 				.then(|| self.account_menu.clear_after.deadline())
 				.flatten();
 			self.own_presence.expires_at_ms = self.own_presence_expires;
 			self.own_presence_changed = true;
 		}
-		let clearable =
-			!self.own_presence.custom_status.is_empty() || !self.account_menu.draft.is_empty();
+		let clearable = self.own_presence.has_custom_status()
+			|| !self.account_menu.draft.is_empty()
+			|| self.account_menu.emoji_draft.is_some();
 		if ui
 			.add_enabled_ui(clearable, |ui| {
 				dialog::action(
@@ -1459,5 +1603,33 @@ mod tests {
 				"disabled row must mark {prefix} button disabled"
 			);
 		}
+	}
+
+	#[test]
+	fn custom_status_supports_emoji_only_apply_and_clears_emoji_with_status() {
+		let mut view = MessagingUi::default();
+		view.account_menu.draft.clear();
+		view.account_menu.emoji_draft = Some(model::CustomStatusEmoji::unicode("🔥"));
+		let (text, valid, changed) = view.custom_status_draft();
+		assert!(text.is_empty());
+		assert!(valid);
+		assert!(changed);
+		view.adopt_account_presence(model::OwnPresence {
+			status: model::PresenceStatus::Online,
+			custom_status: text,
+			emoji: Some(model::CustomStatusEmoji::unicode("🔥")),
+			expires_at_ms: None,
+		});
+		assert!(view.own_presence.has_custom_status());
+		assert_eq!(
+			view.own_presence.emoji,
+			Some(model::CustomStatusEmoji::unicode("🔥"))
+		);
+
+		view.clear_custom_status();
+		assert!(!view.own_presence.has_custom_status());
+		assert!(view.own_presence.emoji.is_none());
+		assert!(view.own_presence.custom_status.is_empty());
+		assert!(view.own_presence_changed);
 	}
 }

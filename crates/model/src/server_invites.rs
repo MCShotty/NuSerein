@@ -52,6 +52,8 @@ impl Invite {
 #[derive(Clone)]
 pub struct Snapshot {
 	pub guild: Id,
+	/// None for guild-wide invites; Some(channel) for per-channel invites (`GET /channels/{id}/invites`).
+	pub channel: Option<Id>,
 	pub items: Vec<Invite>,
 	pub features: Vec<String>,
 }
@@ -71,6 +73,7 @@ impl Snapshot {
 	pub fn valid(&self) -> bool {
 		let mut seen = std::collections::BTreeSet::new();
 		self.guild.0 != 0
+			&& self.channel.is_none_or(|id| id.0 != 0)
 			&& self.items.len() <= MAX_ITEMS
 			&& self.bytes() <= MAX_BYTES
 			&& self
@@ -82,22 +85,31 @@ impl Snapshot {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
-	Load,
-	Revoke { code: String },
+	Load { channel: Option<Id> },
+	Revoke { channel: Option<Id>, code: String },
 	SetPaused { paused: bool },
 }
 impl Action {
+	pub fn scope(&self) -> Option<Id> {
+		match self {
+			Self::Load { channel } | Self::Revoke { channel, .. } => *channel,
+			Self::SetPaused { .. } => None,
+		}
+	}
 	pub fn write(&self) -> bool {
-		!matches!(self, Self::Load)
+		!matches!(self, Self::Load { .. })
 	}
 	pub fn valid(&self) -> bool {
 		match self {
-			Self::Revoke { code } => code.capacity() <= 100 && valid_code(code),
-			_ => true,
+			Self::Load { channel } => channel.is_none_or(|id| id.0 != 0),
+			Self::Revoke { channel, code } => {
+				channel.is_none_or(|id| id.0 != 0) && code.capacity() <= 100 && valid_code(code)
+			}
+			Self::SetPaused { .. } => true,
 		}
 	}
 	pub fn normalize(&mut self) {
-		if let Self::Revoke { code } = self {
+		if let Self::Revoke { code, .. } = self {
 			code.shrink_to_fit();
 		}
 	}

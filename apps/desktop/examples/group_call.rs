@@ -87,6 +87,7 @@ fn main() {
 		channel,
 		ringing: Some(vec![own]),
 		participants: Some(participants),
+		region: None,
 		unavailable: false,
 	};
 	state.apply_voice(call(peers.clone()));

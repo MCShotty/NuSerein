@@ -7,14 +7,20 @@ const NAVIGATION: &[KeybindAction] = &[
 	KeybindAction::ShowShortcuts,
 	KeybindAction::SwitchConversation,
 	KeybindAction::SearchConversation,
+	KeybindAction::NavigateBack,
+	KeybindAction::NavigateForward,
 	KeybindAction::NextChannel,
 	KeybindAction::PreviousChannel,
 	KeybindAction::NextServer,
 	KeybindAction::PreviousServer,
 	KeybindAction::NextUnreadConversation,
 	KeybindAction::PreviousUnreadConversation,
+	KeybindAction::NextUnreadMention,
+	KeybindAction::PreviousUnreadMention,
 	KeybindAction::JumpToUnread,
+	KeybindAction::MarkChannelRead,
 	KeybindAction::MarkServerRead,
+	KeybindAction::ReturnToVoice,
 	KeybindAction::TogglePins,
 	KeybindAction::ToggleMembers,
 	KeybindAction::ToggleInbox,
@@ -27,6 +33,7 @@ fn action_label(action: KeybindAction) -> String {
 		KeybindAction::NextUnreadConversation => "qol-next-unread",
 		KeybindAction::PreviousUnreadConversation => "qol-previous-unread",
 		KeybindAction::JumpToUnread => "qol-jump-unread",
+		KeybindAction::PushToTalkPriority => "keybinds-action-ptt-priority",
 		_ => action.label(),
 	})
 }
@@ -48,8 +55,167 @@ const VOICE: &[KeybindAction] = &[
 	KeybindAction::ToggleMute,
 	KeybindAction::ToggleDeafen,
 	KeybindAction::PushToTalk,
+	KeybindAction::PushToTalkPriority,
 	KeybindAction::PushToMute,
+	KeybindAction::ToggleCamera,
+	KeybindAction::ToggleScreenShare,
+	KeybindAction::DisconnectVoice,
+	KeybindAction::ToggleSoundboard,
 ];
+
+const REFERENCE_NAVIGATION: &[KeybindAction] = &[
+	KeybindAction::SwitchConversation,
+	KeybindAction::SearchConversation,
+	KeybindAction::NavigateBack,
+	KeybindAction::NavigateForward,
+	KeybindAction::NextChannel,
+	KeybindAction::PreviousChannel,
+	KeybindAction::NextServer,
+	KeybindAction::PreviousServer,
+	KeybindAction::NextUnreadConversation,
+	KeybindAction::PreviousUnreadConversation,
+	KeybindAction::NextUnreadMention,
+	KeybindAction::PreviousUnreadMention,
+	KeybindAction::JumpToUnread,
+	KeybindAction::MarkChannelRead,
+	KeybindAction::MarkServerRead,
+	KeybindAction::ReturnToVoice,
+	KeybindAction::TogglePins,
+	KeybindAction::ToggleMembers,
+	KeybindAction::ToggleInbox,
+];
+const REFERENCE_CHAT: &[KeybindAction] = &[
+	KeybindAction::SendMessage,
+	KeybindAction::InsertNewLine,
+	KeybindAction::EditLastMessage,
+	KeybindAction::Bold,
+	KeybindAction::Italic,
+	KeybindAction::Underline,
+	KeybindAction::Strikethrough,
+	KeybindAction::InlineCode,
+	KeybindAction::CodeBlock,
+	KeybindAction::Spoiler,
+];
+const REFERENCE_GENERAL: &[KeybindAction] = &[
+	KeybindAction::ShowShortcuts,
+	KeybindAction::OpenSettings,
+	KeybindAction::CloseOverlay,
+	KeybindAction::CopyIssueDiagnostics,
+];
+
+/// Dedicated `Ctrl+/` Keyboard Shortcuts reference modal grouped by section.
+/// Returns `true` when the user clicks the button to open Settings -> Keybinds.
+pub(super) fn show_shortcuts_modal(
+	ctx: &egui::Context,
+	bindings: &Keybinds,
+	open: &mut bool,
+) -> bool {
+	if !*open {
+		return false;
+	}
+	if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+		*open = false;
+		return false;
+	}
+	let colors = design::palette_for(ctx);
+	let mut open_settings = false;
+	let mut close = false;
+	let response = crate::dialog::Dialog::new(
+		"keyboard-shortcuts-reference",
+		crate::i18n::translate("shortcuts-modal-title"),
+	)
+	.subtitle(crate::i18n::translate("shortcuts-modal-subtitle"))
+	.width(640.0)
+	.show(ctx, |dialog| {
+		dialog.scroll(440.0, |ui| {
+			let sections = [
+				("shortcuts-modal-navigation", REFERENCE_NAVIGATION),
+				("shortcuts-modal-chat", REFERENCE_CHAT),
+				("shortcuts-modal-voice", VOICE),
+				("shortcuts-modal-general", REFERENCE_GENERAL),
+			];
+			for (idx, (heading_key, actions)) in sections.into_iter().enumerate() {
+				if idx > 0 {
+					ui.add_space(10.0);
+				}
+				let heading = crate::i18n::translate(heading_key);
+				design::group(ui, &heading, |ui| {
+					for (row_idx, action) in actions.iter().copied().enumerate() {
+						if row_idx > 0 {
+							design::card_divider(ui);
+						}
+						let chord = bindings.chord(action);
+						ui.horizontal(|ui| {
+							ui.set_min_height(32.0);
+							ui.label(
+								RichText::new(action_label(action))
+									.size(13.0)
+									.color(colors.text),
+							);
+							ui.with_layout(
+								egui::Layout::right_to_left(egui::Align::Center),
+								|ui| {
+									if chord.is_empty() {
+										ui.label(
+											RichText::new(crate::i18n::translate(
+												"keybinds-key-unassigned",
+											))
+											.size(11.5)
+											.color(colors.muted),
+										);
+									} else {
+										for part in chord_parts(chord).into_iter().rev() {
+											egui::Frame::new()
+												.fill(colors.raised)
+												.stroke(egui::Stroke::new(1.0, colors.border))
+												.corner_radius(4)
+												.inner_margin(egui::Margin::symmetric(6, 2))
+												.show(ui, |ui| {
+													ui.label(
+														RichText::new(part)
+															.size(11.0)
+															.color(colors.text_strong)
+															.family(design::medium_family(
+																ui.ctx(),
+															)),
+													);
+												});
+										}
+									}
+								},
+							);
+						});
+					}
+				});
+			}
+		});
+		dialog.footer(|ui| {
+			if design::button(
+				ui,
+				&crate::i18n::translate("shortcuts-modal-customize"),
+				design::ButtonKind::Primary,
+			)
+			.clicked()
+			{
+				open_settings = true;
+				close = true;
+			}
+			if design::button(
+				ui,
+				&crate::i18n::translate("switcher-show-close"),
+				design::ButtonKind::Outline,
+			)
+			.clicked()
+			{
+				close = true;
+			}
+		});
+	});
+	if close || response.close {
+		*open = false;
+	}
+	open_settings
+}
 
 pub(super) fn show(
 	ui: &mut egui::Ui,
@@ -98,23 +264,24 @@ pub(super) fn show_voice(
 	capturing: &mut Option<KeybindAction>,
 	global_status: &str,
 ) {
-	let colors = design::palette(ui);
 	voice_section(ui, bindings, capturing);
-	ui.add_space(10.0);
-	ui.label(design::eyebrow(
+	design::group(
 		ui,
-		crate::i18n::translate("keybinds-show-voice-global-availability"),
-		colors.muted,
-	));
-	design::switch(
-		ui,
-		"keybinds-show-voice-enable-global-keybinds",
-		Some("keybinds-show-voice-use-voice-shortcuts-while-another-app-is-focused-when-off"),
-		&mut bindings.global_enabled,
+		&crate::i18n::translate("keybinds-show-voice-global-availability"),
+		|ui| {
+			design::switch(
+				ui,
+				"keybinds-show-voice-enable-global-keybinds",
+				Some(
+					"keybinds-show-voice-use-voice-shortcuts-while-another-app-is-focused-when-off",
+				),
+				&mut bindings.global_enabled,
+			);
+			if bindings.global_enabled {
+				design::hint(ui, global_status);
+			}
+		},
 	);
-	if bindings.global_enabled {
-		design::hint(ui, global_status);
-	}
 	capture(ui, bindings, capturing);
 }
 
@@ -202,9 +369,13 @@ fn capture(ui: &mut egui::Ui, bindings: &mut Keybinds, capturing: &mut Option<Ke
 		if cancelled || captured.is_some() {
 			// The press that ended capture must not also act on the rest of this frame.
 			ui.input_mut(|input| {
-				input
-					.events
-					.retain(|event| !matches!(event, Event::PointerButton { pressed: true, .. }));
+				input.events.retain(|event| {
+					!matches!(
+						event,
+						Event::PointerButton { pressed: true, .. }
+							| Event::Key { pressed: true, .. }
+					)
+				});
 			});
 		}
 		if cancelled {
@@ -221,9 +392,15 @@ fn binding_conflict(
 	action: KeybindAction,
 	chord: &KeyChord,
 ) -> Option<KeybindAction> {
-	KeybindAction::ALL
-		.into_iter()
-		.find(|other| *other != action && bindings.chord(*other) == chord)
+	if chord.is_empty() {
+		return None;
+	}
+	KeybindAction::ALL.into_iter().find(|other| {
+		*other != action
+			&& !action.allows_shared_chord(*other)
+			&& !bindings.chord(*other).is_empty()
+			&& bindings.chord(*other) == chord
+	})
 }
 
 fn apply_binding(ui: &egui::Ui, bindings: &mut Keybinds, action: KeybindAction, chord: KeyChord) {
@@ -289,8 +466,9 @@ fn row(
 		const TOTAL_DURATION: f32 = 2.5;
 		const FADE_START: f32 = 1.0;
 		if elapsed < TOTAL_DURATION {
+			let blink_window = design::motion_duration(ui, 0.6);
 			ui.ctx().request_repaint();
-			if elapsed < 0.6 {
+			if blink_window > 0.0 && elapsed < blink_window {
 				let pulse = (elapsed * std::f32::consts::PI * 5.0).sin().abs();
 				blink_factor = pulse * pulse;
 			}
@@ -308,48 +486,78 @@ fn row(
 	}
 
 	let label = action_label(action);
-	ui.horizontal(|ui| {
-		ui.set_min_height(46.0);
-		ui.allocate_ui_with_layout(
-			egui::vec2((ui.available_width() - 210.0).max(0.0), 46.0),
-			egui::Layout::left_to_right(egui::Align::Center),
-			|ui| {
-				ui.label(&label);
-				if action.is_global() && bindings.global_enabled {
-					ui.label(
-						RichText::new(crate::i18n::translate("keybinds-row-global"))
-							.size(10.0)
-							.color(colors.accent),
-					);
-				}
-				if let Some(ref msg) = conflict_text.filter(|_| fade_alpha > 0.0) {
-					let text_color = colors.danger.gamma_multiply(fade_alpha);
-					ui.add_space(6.0);
-					ui.label(RichText::new(msg).size(11.0).color(text_color));
-				}
-			},
-		);
-		ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-			if design::text_action(ui, &crate::i18n::translate("keybinds-row-reset")).clicked() {
-				apply_binding(
-					ui,
-					bindings,
-					action,
-					Keybinds::default().chord(action).clone(),
-				);
-				if *capturing == Some(action) {
-					*capturing = None;
-				}
+	let has_clear = action.is_optional() && !bindings.chord(action).is_empty();
+	let controls_width = if has_clear { 260.0 } else { 210.0 };
+	let narrow = ui.available_width() < controls_width + 170.0;
+	let show_global = action.is_global() && bindings.global_enabled;
+	let show_meta = |ui: &mut egui::Ui| {
+		ui.label(&label);
+		if show_global {
+			ui.label(
+				RichText::new(crate::i18n::translate("keybinds-row-global"))
+					.size(11.0)
+					.color(colors.link),
+			);
+		}
+		if let Some(ref msg) = conflict_text.filter(|_| fade_alpha > 0.0) {
+			let text_color = colors.danger.gamma_multiply(fade_alpha);
+			ui.add_space(6.0);
+			ui.label(RichText::new(msg).size(11.0).color(text_color));
+		}
+	};
+	let show_controls = |ui: &mut egui::Ui| {
+		if design::text_action(ui, &crate::i18n::translate("keybinds-row-reset")).clicked() {
+			apply_binding(
+				ui,
+				bindings,
+				action,
+				Keybinds::default().chord(action).clone(),
+			);
+			if *capturing == Some(action) {
+				*capturing = None;
 			}
-			if shortcut_button(ui, &label, bindings.chord(action), active, blink_factor).clicked() {
-				*capturing = Some(action);
-				ui.data_mut(|data| {
-					data.remove_temp::<ConflictNotice>(egui::Id::unique("keybind_conflict"));
-					data.insert_temp(capture_started_id(), CaptureStarted);
-				});
+		}
+		if action.is_optional()
+			&& !bindings.chord(action).is_empty()
+			&& design::text_action(ui, &crate::i18n::translate("keybinds-row-clear")).clicked()
+		{
+			apply_binding(ui, bindings, action, KeyChord::empty());
+			if *capturing == Some(action) {
+				*capturing = None;
 			}
+		}
+		if shortcut_button(ui, &label, bindings.chord(action), active, blink_factor).clicked() {
+			*capturing = Some(action);
+			ui.data_mut(|data| {
+				data.remove_temp::<ConflictNotice>(egui::Id::unique("keybind_conflict"));
+				data.insert_temp(capture_started_id(), CaptureStarted);
+			});
+		}
+	};
+
+	if narrow {
+		ui.vertical(|ui| {
+			ui.spacing_mut().item_spacing.y = 6.0;
+			ui.horizontal_wrapped(show_meta);
+			ui.with_layout(
+				egui::Layout::right_to_left(egui::Align::Center),
+				show_controls,
+			);
 		});
-	});
+	} else {
+		ui.horizontal(|ui| {
+			ui.set_min_height(46.0);
+			ui.allocate_ui_with_layout(
+				egui::vec2((ui.available_width() - controls_width).max(0.0), 46.0),
+				egui::Layout::left_to_right(egui::Align::Center),
+				show_meta,
+			);
+			ui.with_layout(
+				egui::Layout::right_to_left(egui::Align::Center),
+				show_controls,
+			);
+		});
+	}
 }
 
 fn modifier_bits(modifiers: Modifiers) -> u8 {
@@ -380,6 +588,9 @@ fn egui_modifiers(bits: u8) -> Modifiers {
 }
 
 pub(crate) fn pressed(input: &mut InputState, chord: &KeyChord) -> bool {
+	if chord.is_empty() {
+		return false;
+	}
 	if let Some(button) = button_from_name(&chord.key) {
 		let wanted = egui_modifiers(chord.modifiers);
 		consume_button(input, button, |modifiers| {
@@ -392,6 +603,9 @@ pub(crate) fn pressed(input: &mut InputState, chord: &KeyChord) -> bool {
 }
 
 pub(crate) fn pressed_exact(input: &mut InputState, chord: &KeyChord) -> bool {
+	if chord.is_empty() {
+		return false;
+	}
 	if let Some(button) = button_from_name(&chord.key) {
 		return consume_button(input, button, |modifiers| {
 			modifier_bits(modifiers) == chord.modifiers
@@ -427,6 +641,9 @@ fn consume_button(
 }
 
 pub(crate) fn down(input: &InputState, chord: &KeyChord) -> bool {
+	if chord.is_empty() {
+		return false;
+	}
 	let held = match button_from_name(&chord.key) {
 		Some(button) => input.pointer.button_down(button),
 		None => key_name_to_egui(&chord.key).is_some_and(|key| input.key_down(key)),
@@ -509,11 +726,12 @@ fn shortcut_button(
 	let stroke_width = if active || blink > 0.0 { 1.5 } else { 1.0 };
 	ui.painter().rect(
 		rect,
-		6,
+		design::RADIUS_CONTROL,
 		fill,
 		egui::Stroke::new(stroke_width, border_color),
 		egui::StrokeKind::Inside,
 	);
+	design::focus_outline(ui, &response, design::RADIUS_CONTROL);
 	let clipped = ui
 		.painter()
 		.with_clip_rect(ui.clip_rect().intersect(rect.shrink(2.0)));
@@ -1046,6 +1264,64 @@ mod tests {
 	}
 
 	#[test]
+	fn escape_and_recorded_key_are_consumed_when_capture_ends() {
+		let ctx = egui::Context::default();
+		let mut bindings = Keybinds::default();
+		let mut capturing = Some(KeybindAction::ToggleMute);
+		let escape = Event::Key {
+			key: Key::Escape,
+			physical_key: None,
+			pressed: true,
+			repeat: false,
+			modifiers: Modifiers::NONE,
+		};
+		let mut escape_remaining = true;
+		let output = ctx.run_ui(
+			egui::RawInput {
+				events: vec![escape],
+				..Default::default()
+			},
+			|ui| {
+				capture(ui, &mut bindings, &mut capturing);
+				escape_remaining = ui.input(|input| input.key_pressed(Key::Escape));
+			},
+		);
+		output.drop_without_applying_deltas();
+		assert_eq!(capturing, None);
+		assert!(!escape_remaining, "cancelling capture must consume Escape");
+
+		let mut capturing = Some(KeybindAction::PushToTalk);
+		let recorded = Event::Key {
+			key: Key::F8,
+			physical_key: None,
+			pressed: true,
+			repeat: false,
+			modifiers: Modifiers::NONE,
+		};
+		let mut recorded_remaining = true;
+		let output = ctx.run_ui(
+			egui::RawInput {
+				events: vec![recorded],
+				..Default::default()
+			},
+			|ui| {
+				capture(ui, &mut bindings, &mut capturing);
+				recorded_remaining = ui.input(|input| input.key_pressed(Key::F8));
+			},
+		);
+		output.drop_without_applying_deltas();
+		assert_eq!(capturing, None);
+		assert_eq!(
+			bindings.chord(KeybindAction::PushToTalk),
+			&KeyChord::new("F8", 0)
+		);
+		assert!(
+			!recorded_remaining,
+			"recording a key must consume its press event"
+		);
+	}
+
+	#[test]
 	fn shortcut_button_exposes_widget_info_focus_outline_and_clips_wide_chords() {
 		let ctx = egui::Context::default();
 		ctx.enable_accesskit();
@@ -1166,5 +1442,49 @@ mod tests {
 			}),
 			"capturing disabled button must report disabled state and capture prompt"
 		);
+	}
+
+	#[test]
+	fn shortcuts_modal_displays_grouped_sections_and_unbound_state() {
+		let ctx = egui::Context::default();
+		design::apply(&ctx);
+		let mut bindings = Keybinds::default();
+		// Clear optional bindings to verify Unassigned rendering and validation.
+		*bindings.chord_mut(KeybindAction::NavigateBack) = KeyChord::empty();
+		*bindings.chord_mut(KeybindAction::ToggleSoundboard) = KeyChord::empty();
+		assert!(bindings.is_valid());
+		assert!(!REFERENCE_NAVIGATION.is_empty());
+		assert!(!REFERENCE_CHAT.is_empty());
+		assert!(!VOICE.is_empty());
+		assert!(!REFERENCE_GENERAL.is_empty());
+		let mut open = true;
+		let output = ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					egui::vec2(900.0, 900.0),
+				)),
+				..Default::default()
+			},
+			|ui| {
+				let _ = show_shortcuts_modal(ui.ctx(), &bindings, &mut open);
+			},
+		);
+		let mut labels = Vec::new();
+		for shape in &output.shapes {
+			crate::test_ui::visual_text(&shape.shape, &mut labels);
+		}
+		output.drop_without_applying_deltas();
+		let joined: String = labels
+			.iter()
+			.map(|(t, _)| t.as_str())
+			.collect::<Vec<_>>()
+			.join(" | ");
+		assert!(joined.contains("Keyboard Shortcuts"), "{joined}");
+		assert!(joined.contains("NAVIGATION"), "{joined}");
+		assert!(joined.contains("Navigate Back"), "{joined}");
+		assert!(joined.contains("Unassigned"), "{joined}");
+		assert!(joined.contains("Customize Keybinds"), "{joined}");
+		assert!(open);
 	}
 }

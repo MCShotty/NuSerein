@@ -1,7 +1,8 @@
 //! Exhaustive command dispatch under the existing read and MFA scopes.
 use super::{
-	ADMIN_READ, Command, DiscordApi, Duration, Event, Failure, Id, Method, PROFILE_EXTRAS,
-	SPECULATIVE, allowed_mentions, mfa, reaction_path, reaction_users_path, stream_preview_url,
+	ADMIN_READ, Command, DiscordApi, Duration, Event, Failure, Id, Instant, MAX_RATE_LIMIT_WAIT,
+	Method, PROFILE_EXTRAS, SPECULATIVE, allowed_mentions, mfa, rate_limits, reaction_emoji_path,
+	reaction_path, reaction_user_path, reaction_users_path, stream_preview_url,
 };
 use discord_protocol::{MessageDto, UserDto, decode, profile};
 
@@ -22,13 +23,23 @@ impl DiscordApi {
 				content,
 				nonce,
 				reply,
-			} => Some((*sticker, *channel, content.clone(), nonce.clone(), *reply)),
+				tts,
+			} => Some((
+				*sticker,
+				*channel,
+				content.clone(),
+				nonce.clone(),
+				*reply,
+				*tts,
+			)),
 			_ => None,
 		};
 		let mut event = self.execute(command).await;
-		let Some((sticker, channel, content, nonce, reply)) = resend else {
+		let Some((sticker, channel, content, nonce, reply, tts)) = resend else {
 			return event;
 		};
+		let route =
+			rate_limits::Route::new(&Method::POST, &format!("/channels/{channel}/messages"));
 		for _ in 0..MAX_SEND_RETRIES {
 			if !matches!(
 				event,
@@ -40,6 +51,15 @@ impl DiscordApi {
 			{
 				break;
 			}
+			let waitable = self
+				.cooldown
+				.lock()
+				.await
+				.deadline(&route)
+				.is_ok_and(|next| next <= Instant::now() + MAX_RATE_LIMIT_WAIT);
+			if !waitable {
+				break;
+			}
 			throttled(&nonce);
 			event = self
 				.execute(Command::Send {
@@ -48,6 +68,7 @@ impl DiscordApi {
 					content: content.clone(),
 					nonce: nonce.clone(),
 					reply,
+					tts,
 				})
 				.await;
 		}
@@ -105,10 +126,17 @@ impl DiscordApi {
 				request,
 				result: self.inbox_action(&action).await,
 			},
-			Command::Mentions { before, request } => Event::Mentions {
+			Command::Mentions {
+				before,
+				filter,
 				request,
-				result: self.mentions(before).await,
+			} => Event::Mentions {
+				request,
+				result: self.mentions(before, filter).await,
 			},
+			Command::UnreadPreview { channel, request } => {
+				self.unread_preview(channel, request).await
+			}
 			Command::ApplicationCommands {
 				channel,
 				guild,
@@ -194,6 +222,18 @@ impl DiscordApi {
 						result: self.group_members(channel).await,
 					});
 				}
+				if let client_core::group_actions::Action::CreateInvite {
+					channel,
+					max_age,
+					max_uses,
+				} = action
+				{
+					return Event::GroupAction(client_core::group_actions::Event::InviteCreated {
+						channel,
+						request,
+						result: self.create_group_invite(channel, max_age, max_uses).await,
+					});
+				}
 				Event::GroupAction(client_core::group_actions::Event::Written {
 					channel: action.channel(),
 					request,
@@ -225,10 +265,11 @@ impl DiscordApi {
 				result: self.channel_action(guild, channel, &action).await,
 			}),
 			Command::ServerAction { action, request } => {
+				let result = self.server_action(action.clone()).await;
 				Event::ServerAction(client_core::server_actions::Event::Written {
 					action,
 					request,
-					result: self.server_action(action).await,
+					result,
 				})
 			}
 			Command::UserAction {
@@ -319,9 +360,13 @@ impl DiscordApi {
 				parent,
 				guild,
 				offset,
+				name,
+				tag,
 				request,
 			} => {
-				let result = self.forum_posts(parent, guild, offset).await;
+				let result = self
+					.forum_posts(parent, guild, offset, name.as_deref(), tag)
+					.await;
 				Event::ForumPosts {
 					parent,
 					request,
@@ -347,25 +392,23 @@ impl DiscordApi {
 				parent,
 				request,
 			} => {
-				// Documented single-message read; a thread shares its id with its starter.
+				// Normal-user sessions read a message through history, not the bot-only
+				// single-message endpoint; a thread shares its id with its starter.
+				// Never accept a neighbouring message when the starter was deleted.
 				let result = self
 					.request(
 						Method::GET,
-						&format!("/channels/{parent}/messages/{thread}"),
+						&format!("/channels/{parent}/messages?limit=1&around={thread}"),
 						None,
 					)
 					.await
 					.and_then(|bytes| {
-						decode::<MessageDto>(&bytes)
-							.map(MessageDto::into_model)
-							.map_err(|_| Failure::Protocol)
-					})
-					.and_then(|message| {
-						if message.id == thread && message.channel == parent {
-							Ok(message)
-						} else {
-							Err(Failure::Protocol)
+						let [dto] =
+							decode::<[MessageDto; 1]>(&bytes).map_err(|_| Failure::Protocol)?;
+						if dto.id != thread || dto.channel_id != parent {
+							return Err(Failure::Protocol);
 						}
+						Ok(dto.into_model())
 					});
 				Event::ThreadStarter {
 					thread,
@@ -391,11 +434,12 @@ impl DiscordApi {
 				query,
 				before,
 				offset,
-				oldest,
+				sort,
+				include_nsfw,
 				request,
 			} => {
 				let result = self
-					.search(channel, guild, &query, before, offset, oldest)
+					.search(channel, guild, &query, before, offset, sort, include_nsfw)
 					.await;
 				Event::Search {
 					channel,
@@ -483,23 +527,21 @@ impl DiscordApi {
 				use client_core::polls::{Action, Event as E};
 				let channel = command.channel;
 				let message = command.message;
-				if let Action::Voters { answer } = command.action {
+				if let Action::Voters { answer, after } = command.action {
 					let result = async {
 						let id = message.filter(|id| *id != Id(0)).ok_or(Failure::Protocol)?;
 						if channel == Id(0) || answer == 0 {
 							return Err(Failure::Protocol);
 						}
-						// Documented Get Answer Voters route, bounded to 100 users.
-						let bytes = self
-							.request(
-								Method::GET,
-								&format!(
-									"/channels/{channel}/polls/{id}/answers/{answer}?limit={}",
-									client_core::polls::MAX_VOTERS
-								),
-								None,
-							)
-							.await?;
+						// Documented Get Answer Voters route, bounded to 100 users per page.
+						let mut path = format!(
+							"/channels/{channel}/polls/{id}/answers/{answer}?limit={}",
+							client_core::polls::MAX_VOTERS
+						);
+						if let Some(after) = after.filter(|id| id.0 != 0) {
+							path.push_str(&format!("&after={after}"));
+						}
+						let bytes = self.request(Method::GET, &path, None).await?;
 						#[derive(serde::Deserialize)]
 						struct VotersDto {
 							#[serde(default)]
@@ -657,9 +699,10 @@ impl DiscordApi {
 						message,
 						emoji,
 						add,
+						burst,
 						request,
 					} => {
-						let result = match reaction_path(channel, message, &emoji) {
+						let result = match reaction_path(channel, message, &emoji, burst) {
 							Some(path) => self
 								.request(
 									if add { Method::PUT } else { Method::DELETE },
@@ -677,16 +720,83 @@ impl DiscordApi {
 							result,
 						}
 					}
+					R::RemoveAll {
+						channel,
+						message,
+						request,
+					} => {
+						// Documented: DELETE /channels/{c}/messages/{m}/reactions (MANAGE_MESSAGES).
+						let result = if channel.0 == 0 || message.0 == 0 {
+							Err(Failure::Protocol)
+						} else {
+							self.request(
+								Method::DELETE,
+								&format!("/channels/{channel}/messages/{message}/reactions"),
+								None,
+							)
+							.await
+							.map(|_| ())
+						};
+						E::Written {
+							channel,
+							message,
+							request,
+							result,
+						}
+					}
+					R::RemoveEmoji {
+						channel,
+						message,
+						emoji,
+						request,
+					} => {
+						// Documented: DELETE /channels/{c}/messages/{m}/reactions/{emoji} (MANAGE_MESSAGES).
+						let result = match reaction_emoji_path(channel, message, &emoji) {
+							Some(path) => {
+								self.request(Method::DELETE, &path, None).await.map(|_| ())
+							}
+							None => Err(Failure::Protocol),
+						};
+						E::Written {
+							channel,
+							message,
+							request,
+							result,
+						}
+					}
+					R::RemoveUser {
+						channel,
+						message,
+						emoji,
+						user,
+						request,
+					} => {
+						// Documented: DELETE /channels/{c}/messages/{m}/reactions/{emoji}/{user} (MANAGE_MESSAGES).
+						let result = match reaction_user_path(channel, message, &emoji, user) {
+							Some(path) => {
+								self.request(Method::DELETE, &path, None).await.map(|_| ())
+							}
+							None => Err(Failure::Protocol),
+						};
+						E::Written {
+							channel,
+							message,
+							request,
+							result,
+						}
+					}
 					R::Users {
 						channel,
 						message,
 						emoji,
+						burst,
 						after,
 						request,
 					} => {
-						let result = match reaction_users_path(channel, message, &emoji, after) {
-							Some(path) => {
-								self.request(Method::GET, &path, None)
+						let result =
+							match reaction_users_path(channel, message, &emoji, burst, after) {
+								Some(path) => self
+									.request(Method::GET, &path, None)
 									.await
 									.and_then(|bytes| {
 										let users = decode::<Vec<UserDto>>(&bytes)
@@ -696,14 +806,14 @@ impl DiscordApi {
 											return Err(Failure::Protocol);
 										}
 										Ok(users.into_iter().map(UserDto::into_model).collect())
-									})
-							}
-							None => Err(Failure::Protocol),
-						};
+									}),
+								None => Err(Failure::Protocol),
+							};
 						E::Users {
 							channel,
 							message,
 							emoji,
+							burst,
 							request,
 							result,
 						}
@@ -840,6 +950,46 @@ impl DiscordApi {
 					Err(Failure::Protocol)
 				} else {
 					self.account_connections(change).await
+				},
+			},
+			Command::AuthorizedApps {
+				user,
+				request,
+				revoke,
+			} => Event::AuthorizedApps {
+				user,
+				request,
+				result: if user.0 == 0 {
+					Err(Failure::Protocol)
+				} else {
+					self.authorized_apps(revoke).await
+				},
+			},
+			Command::AuthSessions {
+				user,
+				request,
+				logout,
+			} => Event::AuthSessions {
+				user,
+				request,
+				result: if user.0 == 0 {
+					Err(Failure::Protocol)
+				} else {
+					self.auth_sessions(logout).await
+				},
+			},
+			Command::SetPrimaryGuild {
+				user,
+				request,
+				guild,
+			} => Event::PrimaryGuildUpdated {
+				user,
+				request,
+				guild,
+				result: if user.0 == 0 {
+					Err(Failure::Protocol)
+				} else {
+					self.set_primary_guild(user, guild).await
 				},
 			},
 			Command::ServerProfile {
@@ -1044,8 +1194,9 @@ impl DiscordApi {
 				content,
 				nonce,
 				reply,
+				tts,
 			} => {
-				self.send_text(channel, &content, nonce, reply, sticker, None)
+				self.send_text(channel, &content, nonce, reply, sticker, tts, None)
 					.await
 			}
 			Command::VerifiedSend {
@@ -1054,6 +1205,7 @@ impl DiscordApi {
 				content,
 				nonce,
 				reply,
+				tts,
 				captcha,
 			} => {
 				let target = client_core::captcha::Target::Message {
@@ -1061,8 +1213,16 @@ impl DiscordApi {
 					nonce: nonce.clone(),
 				};
 				if captcha.matches_target(&target) {
-					self.send_text(channel, &content, nonce, reply, sticker, Some(&captcha))
-						.await
+					self.send_text(
+						channel,
+						&content,
+						nonce,
+						reply,
+						sticker,
+						tts,
+						Some(&captcha),
+					)
+					.await
 				} else {
 					Event::SendResult {
 						nonce,
@@ -1182,10 +1342,29 @@ impl DiscordApi {
 						content: model::Patch::Absent,
 						mentions: model::Patch::Absent,
 						edited: model::Patch::Absent,
+						call: model::Patch::Absent,
 						attachments: model::Patch::Absent,
 					}),
 					Err(failure) => Event::Failure(failure),
 				}
+			}
+			Command::SendTyping(channel) => {
+				let _ = self.send_typing(channel).await;
+				Event::Typing(client_core::typing::Signal {
+					channel: Id(0),
+					user: Id(0),
+					timestamp: 0,
+					member: None,
+				})
+			}
+			Command::SetCallRegion { channel, region } => {
+				let _ = self.set_call_region(channel, region.as_deref()).await;
+				Event::Typing(client_core::typing::Signal {
+					channel: Id(0),
+					user: Id(0),
+					timestamp: 0,
+					member: None,
+				})
 			}
 		}
 	}

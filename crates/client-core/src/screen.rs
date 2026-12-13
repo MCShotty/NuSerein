@@ -377,6 +377,10 @@ pub enum Event {
 		token: Option<voice::Secret>,
 		endpoint: Option<String>,
 	},
+	Updated {
+		paused: Option<bool>,
+		viewers: Vec<Id>,
+	},
 	/// The stream is gone. `reason` names Discord's cause when it sent one we recognise.
 	Deleted {
 		reason: Option<&'static str>,
@@ -390,6 +394,7 @@ impl Event {
 				token.as_ref().map_or(0, voice::Secret::bytes)
 					+ endpoint.as_ref().map_or(0, String::capacity)
 			}
+			Self::Updated { viewers, .. } => viewers.capacity() * size_of::<Id>(),
 			_ => 0,
 		}
 	}

@@ -105,33 +105,7 @@ impl LocalStore {
 	/// usable account. Filtering happens before the bound, so a row the switcher could never
 	/// offer — a damaged ID or avatar written outside this client — cannot hide a real one.
 	pub(super) fn ordered_accounts(&self) -> Result<(Vec<model::SavedAccount>, Vec<String>)> {
-		let mut query = self.0.prepare(
-			"SELECT account,name,display,avatar,discriminator,has_token FROM accounts ORDER BY touched DESC,account",
-		)?;
-		let mut rows = query.query([])?;
-		let mut accounts = Vec::new();
-		let mut damaged = Vec::new();
-		while let Some(row) = rows.next()? {
-			let stored: String = row.get(0)?;
-			let account = row.get::<_, String>(0)?.parse::<Id>().ok().map(|id| {
-				Ok::<_, rusqlite::Error>(model::SavedAccount {
-					id,
-					name: row.get(1)?,
-					display: row.get(2)?,
-					avatar: row.get(3)?,
-					discriminator: row.get::<_, i64>(4)?.clamp(0, 9999) as u16,
-					has_token: row.get::<_, i64>(5)? == 1,
-				})
-			});
-			match account {
-				Some(account) if account.as_ref().is_ok_and(model::SavedAccount::is_valid) => {
-					accounts.push(account?);
-				}
-				_ => damaged.push(stored),
-			}
-		}
-		accounts.truncate(model::MAX_SAVED_ACCOUNTS);
-		Ok((accounts, damaged))
+		ordered_accounts_from(&self.0)
 	}
 	/// Records whether the credential store holds this account's own entry. Separate from
 	/// `save_account` so an identity refresh can never claim a token that was never written.
@@ -161,12 +135,10 @@ impl LocalStore {
 				account.discriminator
 			],
 		)?;
-		transaction.commit()?;
 		// Keep the newest valid rows and drop everything else, damaged rows included, so a row
 		// that cannot be offered never costs a real account its place.
-		let (keep, damaged) = self.ordered_accounts()?;
+		let (keep, damaged) = ordered_accounts_from(&transaction)?;
 		let keep: std::collections::BTreeSet<Id> = keep.into_iter().map(|a| a.id).collect();
-		let transaction = self.0.transaction()?;
 		let mut pruned = Vec::new();
 		{
 			let mut query = transaction.prepare("SELECT account FROM accounts")?;
@@ -180,14 +152,157 @@ impl LocalStore {
 				}
 			}
 		}
-		for id in pruned.iter().map(Id::to_string).chain(damaged) {
+		for id in &pruned {
+			let account_id = id.to_string();
+			transaction.execute(
+				"INSERT INTO cache_cleanup(account,channel,forget) VALUES(?1,NULL,1) ON CONFLICT(account) DO UPDATE SET channel=NULL,forget=1",
+				[&account_id],
+			)?;
+			transaction.execute(
+				"DELETE FROM soundboard_favorites WHERE account=?1",
+				[&account_id],
+			)?;
+			transaction.execute("DELETE FROM accounts WHERE account=?1", [&account_id])?;
+		}
+		for id in damaged {
 			transaction.execute("DELETE FROM soundboard_favorites WHERE account=?1", [&id])?;
-			transaction.execute("DELETE FROM accounts WHERE account=?1", [id])?;
+			transaction.execute("DELETE FROM accounts WHERE account=?1", [&id])?;
 		}
 		transaction.commit()?;
 		Ok(pruned)
 	}
 	pub fn forget_account(&mut self, account: Id) -> Result<()> {
 		self.cleanup_cache_scope(account, None, true)
+	}
+}
+
+fn ordered_accounts_from(
+	connection: &rusqlite::Connection,
+) -> Result<(Vec<model::SavedAccount>, Vec<String>)> {
+	let mut query = connection.prepare(
+		"SELECT account,name,display,avatar,discriminator,has_token FROM accounts ORDER BY touched DESC,account",
+	)?;
+	let mut rows = query.query([])?;
+	let mut accounts = Vec::new();
+	let mut damaged = Vec::new();
+	while let Some(row) = rows.next()? {
+		let stored: String = row.get(0)?;
+		let account = stored.parse::<Id>().ok().map(|id| {
+			Ok::<_, rusqlite::Error>(model::SavedAccount {
+				id,
+				name: row.get(1)?,
+				display: row.get(2)?,
+				avatar: row.get(3)?,
+				discriminator: row.get::<_, i64>(4)?.clamp(0, 9999) as u16,
+				has_token: row.get::<_, i64>(5)? == 1,
+			})
+		});
+		match account {
+			Some(account) if account.as_ref().is_ok_and(model::SavedAccount::is_valid) => {
+				accounts.push(account?);
+			}
+			_ => damaged.push(stored),
+		}
+	}
+	accounts.truncate(model::MAX_SAVED_ACCOUNTS);
+	Ok((accounts, damaged))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use rusqlite::Connection;
+
+	fn entry(id: u64) -> model::SavedAccount {
+		model::SavedAccount {
+			id: Id(id),
+			name: format!("synthetic{id}"),
+			display: Some(format!("Synthetic {id}")),
+			avatar: None,
+			discriminator: 0,
+			has_token: false,
+		}
+	}
+
+	#[test]
+	fn pruning_ninth_account_records_atomic_cache_cleanup_intent_and_purges_on_finish() {
+		let mut store = LocalStore::initialize(Connection::open_in_memory().unwrap()).unwrap();
+		for id in 1..=(model::MAX_SAVED_ACCOUNTS as u64) {
+			assert!(store.save_account(&entry(id)).unwrap().is_empty());
+		}
+		for account in [1_u64, 2] {
+			store.0.execute(
+				"INSERT INTO messages(account,channel,id,author,name,content,edited,unsupported) VALUES(?1,'2','10','4','Synthetic','cached',0,0)",
+				[account.to_string()],
+			).unwrap();
+		}
+		store.save_draft(Id(1), Id(2), "pruned draft").unwrap();
+		store.save_draft(Id(2), Id(2), "retained draft").unwrap();
+		store
+			.save_soundboard_favorites(Id(1), &[(None, Id(11))])
+			.unwrap();
+		store
+			.save_soundboard_favorites(Id(2), &[(None, Id(12))])
+			.unwrap();
+
+		// A failure recording the durable cleanup intent must roll back the upsert and prune together.
+		store
+			.0
+			.execute_batch(
+				"CREATE TRIGGER reject_pruned_cleanup BEFORE INSERT ON cache_cleanup BEGIN SELECT RAISE(ABORT,'synthetic failure'); END;",
+			)
+			.unwrap();
+		let overflow_id = model::MAX_SAVED_ACCOUNTS as u64 + 1;
+		assert_eq!(
+			store.save_account(&entry(overflow_id)),
+			Err(StoreError::Unavailable)
+		);
+		let accounts = store.accounts().unwrap();
+		assert_eq!(accounts.len(), model::MAX_SAVED_ACCOUNTS);
+		assert!(accounts.iter().any(|account| account.id == Id(1)));
+		assert!(!accounts.iter().any(|account| account.id == Id(overflow_id)));
+		assert_eq!(
+			store.soundboard_favorites(Id(1)).unwrap(),
+			vec![(None, Id(11))]
+		);
+		store
+			.0
+			.execute_batch("DROP TRIGGER reject_pruned_cleanup;")
+			.unwrap();
+
+		// Saving the 9th account atomically prunes account 1 and records its durable cleanup row.
+		let pruned = store.save_account(&entry(overflow_id)).unwrap();
+		assert_eq!(pruned, vec![Id(1)]);
+		let accounts = store.accounts().unwrap();
+		assert_eq!(accounts.len(), model::MAX_SAVED_ACCOUNTS);
+		assert!(!accounts.iter().any(|account| account.id == Id(1)));
+		assert!(accounts.iter().any(|account| account.id == Id(overflow_id)));
+		assert!(store.soundboard_favorites(Id(1)).unwrap().is_empty());
+
+		let pending: i64 = store
+			.0
+			.query_row(
+				"SELECT count(*) FROM cache_cleanup WHERE account='1' AND channel IS NULL AND forget=1",
+				[],
+				|row| row.get(0),
+			)
+			.unwrap();
+		assert_eq!(pending, 1);
+
+		// Finishing durable cleanups purges the pruned account's cached data without touching others.
+		store.finish_cache_cleanups().unwrap();
+		assert!(store.load_channel(Id(1), Id(2)).unwrap().is_empty());
+		assert!(store.load_drafts(Id(1)).unwrap().is_empty());
+		let remaining: i64 = store
+			.0
+			.query_row("SELECT count(*) FROM cache_cleanup", [], |row| row.get(0))
+			.unwrap();
+		assert_eq!(remaining, 0);
+		assert_eq!(store.load_channel(Id(2), Id(2)).unwrap().len(), 1);
+		assert_eq!(store.load_drafts(Id(2)).unwrap()[&Id(2)], "retained draft");
+		assert_eq!(
+			store.soundboard_favorites(Id(2)).unwrap(),
+			vec![(None, Id(12))]
+		);
 	}
 }

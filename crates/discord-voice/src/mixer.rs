@@ -11,6 +11,8 @@ struct Speaker {
 	offset: usize,
 	length: usize,
 	activity: u8,
+	priority: bool,
+	duck_gain: f32,
 	/// Timestamp of the next sample in the current decoded packet.
 	timestamp: Option<u32>,
 	diagnostics: crate::connection_diagnostics::AudioMonitor,
@@ -49,10 +51,17 @@ impl Mixer {
 			offset: 0,
 			length: 0,
 			activity: 0,
+			priority: false,
+			duck_gain: 1.0,
 			timestamp: None,
 			diagnostics: Default::default(),
 		});
 		Ok(())
+	}
+	pub fn set_priority(&mut self, user: u64, priority: bool) {
+		if let Some(speaker) = self.speakers.iter_mut().find(|s| s.user == user) {
+			speaker.priority = priority;
+		}
 	}
 	pub fn remove(&mut self, user: u64) {
 		self.speakers.retain(|s| s.user != user);
@@ -108,6 +117,8 @@ impl Mixer {
 			speaker.offset = 0;
 			speaker.length = 0;
 			speaker.activity = 0;
+			speaker.priority = false;
+			speaker.duck_gain = 1.0;
 			speaker.timestamp = None;
 			speaker.diagnostics.reset_timing();
 		}
@@ -123,31 +134,71 @@ impl Mixer {
 	pub fn pop(&mut self) -> (Option<Frame>, bool) {
 		self.pop_with_volumes(&[])
 	}
+	#[cfg(test)]
 	pub fn pop_with_volumes(&mut self, volumes: &[(u64, u16)]) -> (Option<Frame>, bool) {
-		let (frame, heard, _) = self.pop_timed_with_volumes(volumes);
+		let (frame, heard, _, _) =
+			self.pop_timed_with_attenuation(volumes, false, false, crate::Attenuation::default());
 		(frame, heard)
+	}
+	/// Allocation-free mix with smooth attenuation (ducking) and Priority Speaker scaling.
+	/// Returns `(mixed_frame, heard_remote_audio, auxiliary_duck_scale)`.
+	pub fn pop_with_attenuation(
+		&mut self,
+		volumes: &[(u64, u16)],
+		local_speaking: bool,
+		local_priority: bool,
+		attenuation: crate::Attenuation,
+	) -> (Option<Frame>, bool, f32) {
+		let (frame, heard, _, aux_duck) =
+			self.pop_timed_with_attenuation(volumes, local_speaking, local_priority, attenuation);
+		(frame, heard, aux_duck)
 	}
 	/// Timing is meaningful only when exactly one timestamped source contributes.
 	pub fn pop_timed(&mut self) -> (Option<Frame>, bool, Option<(u64, u32)>) {
-		self.pop_timed_with_volumes(&[])
+		let (frame, heard, timing, _) =
+			self.pop_timed_with_attenuation(&[], false, false, crate::Attenuation::default());
+		(frame, heard, timing)
 	}
-	fn pop_timed_with_volumes(
+	fn pop_timed_with_attenuation(
 		&mut self,
 		volumes: &[(u64, u16)],
-	) -> (Option<Frame>, bool, Option<(u64, u32)>) {
+		local_speaking: bool,
+		local_priority: bool,
+		attenuation: crate::Attenuation,
+	) -> (Option<Frame>, bool, Option<(u64, u32)>, f32) {
 		let mut output = [0.0; 960];
 		let mut active = false;
 		let mut heard = false;
 		let mut timing = None;
 		let mut mixed_timing = false;
+		let duck_percent = attenuation.percent.min(100);
+		let duck_scale = 1.0 - f32::from(duck_percent) / 100.0;
+		let any_remote_priority = self
+			.speakers
+			.iter()
+			.any(|s| s.priority && (s.activity > 0 || s.length > s.offset || !s.jitter.is_empty()));
+		let priority_active =
+			attenuation.priority_speaker && (local_priority || any_remote_priority);
+		let priority_duck_scale = if duck_percent > 0 { duck_scale } else { 0.5 };
 		for speaker in &mut self.speakers {
-			let gain = f32::from(
+			let base_gain = f32::from(
 				volumes
 					.iter()
 					.take(64)
 					.find(|(user, _)| *user == speaker.user)
 					.map_or(100, |(_, percent)| (*percent).min(200)),
 			) / 100.0;
+			let target_duck = if priority_active && !speaker.priority {
+				priority_duck_scale
+			} else if duck_percent > 0
+				&& attenuation.when_i_speak
+				&& local_speaking
+				&& !speaker.priority
+			{
+				duck_scale
+			} else {
+				1.0
+			};
 			let mut energy = 0.0;
 			let mut filled = 0;
 			let mut decoded = 0;
@@ -207,8 +258,15 @@ impl Mixer {
 					.iter_mut()
 					.zip(&speaker.pcm[speaker.offset..speaker.offset + count])
 				{
+					// Smooth 5 ms (240 sample) ramp prevents clicks on ducking transitions.
+					let step = 1.0 / 240.0;
+					if speaker.duck_gain < target_duck {
+						speaker.duck_gain = (speaker.duck_gain + step).min(target_duck);
+					} else if speaker.duck_gain > target_duck {
+						speaker.duck_gain = (speaker.duck_gain - step).max(target_duck);
+					}
 					if sample.is_finite() {
-						*mixed += sample * gain;
+						*mixed += sample * base_gain * speaker.duck_gain;
 						energy += sample * sample;
 					}
 				}
@@ -218,6 +276,17 @@ impl Mixer {
 			}
 			speaker.activity = crate::activity::hold(energy, speaker.activity);
 		}
+		let any_remote_speaking = self.speakers.iter().any(|s| s.activity > 0);
+		let aux_duck = if priority_active {
+			priority_duck_scale
+		} else if duck_percent > 0
+			&& ((attenuation.when_i_speak && local_speaking)
+				|| (attenuation.when_others_speak && any_remote_speaking))
+		{
+			duck_scale
+		} else {
+			1.0
+		};
 		// ponytail: hard limiting bounds simultaneous speakers; add a soft limiter if clipping is audible.
 		output
 			.iter_mut()
@@ -226,6 +295,7 @@ impl Mixer {
 			active.then_some(output),
 			heard,
 			timing.filter(|_| !mixed_timing),
+			aux_duck,
 		)
 	}
 }
@@ -582,5 +652,129 @@ mod tests {
 				samples[2] as f64 / 1000.0
 			);
 		}
+	}
+
+	#[test]
+	fn attenuation_ducks_peers_stream_and_non_priority_speakers() {
+		let peak = |frame: &[f32; 960]| {
+			frame
+				.iter()
+				.fold(0.0_f32, |acc, sample| acc.max(sample.abs()))
+		};
+		let encode_stream = |frequency: f32, count: usize| -> Vec<Vec<u8>> {
+			let mut encoder = Encoder::new(48_000, Channels::Mono, Application::Voip).unwrap();
+			(0..count)
+				.map(|frame_idx| {
+					let base = frame_idx * 960;
+					let pcm: Frame =
+						std::array::from_fn(|i| ((base + i) as f32 * frequency).sin() * 0.2);
+					let mut encoded = [0; 1275];
+					let length = encoder.encode_float(&pcm, &mut encoded).unwrap();
+					encoded[..length].to_vec()
+				})
+				.collect()
+		};
+		let p1_stream = encode_stream(0.02, 16);
+		let p2_stream = encode_stream(0.06, 16);
+		let run = |attenuation: crate::Attenuation,
+		           local_speaking: bool,
+		           local_priority: bool,
+		           priority_user: Option<u64>|
+		 -> (f32, f32, f32) {
+			let mut mixer = Mixer::default();
+			mixer.announce(10, 100).unwrap();
+			mixer.announce(20, 200).unwrap();
+			if let Some(user) = priority_user {
+				mixer.set_priority(user, true);
+			}
+			let mut max_frame = 0.0_f32;
+			let mut last_aux = 1.0_f32;
+			// Feed 16 sequential frames so smooth ducking gain converges cleanly.
+			for seq in 0u16..16 {
+				mixer.push(100, seq, p1_stream[seq as usize].clone());
+				mixer.push(200, seq, p2_stream[seq as usize].clone());
+				let (frame, _, aux_duck) =
+					mixer.pop_with_attenuation(&[], local_speaking, local_priority, attenuation);
+				if seq >= 12
+					&& let Some(frame) = frame
+				{
+					max_frame = max_frame.max(peak(&frame));
+					last_aux = aux_duck;
+				}
+			}
+			let mut solo_non_priority = Mixer::default();
+			solo_non_priority.announce(10, 100).unwrap();
+			solo_non_priority.announce(20, 200).unwrap();
+			if let Some(user) = priority_user {
+				solo_non_priority.set_priority(user, true);
+			}
+			let mut non_prio_peak = 0.0_f32;
+			for seq in 0u16..16 {
+				if priority_user == Some(10) {
+					solo_non_priority.push(100, seq, p1_stream[seq as usize].clone());
+				}
+				solo_non_priority.push(200, seq, p2_stream[seq as usize].clone());
+				let (frame, _, _) = solo_non_priority.pop_with_attenuation(
+					&[],
+					local_speaking,
+					local_priority,
+					attenuation,
+				);
+				if seq >= 12
+					&& let Some(frame) = frame
+				{
+					non_prio_peak = non_prio_peak.max(peak(&frame));
+				}
+			}
+			(max_frame, last_aux, non_prio_peak)
+		};
+
+		let none = crate::Attenuation::default();
+		let (base_mix, base_aux, base_solo) = run(none, false, false, None);
+		assert!(base_mix > 0.05 && base_solo > 0.05);
+		assert!((base_aux - 1.0).abs() < 1e-6);
+
+		// When I speak: peers and auxiliary stream audio are both ducked by 60%.
+		let i_speak = crate::Attenuation {
+			percent: 60,
+			when_i_speak: true,
+			when_others_speak: false,
+			priority_speaker: false,
+		};
+		let (ducked_mix, ducked_aux, _) = run(i_speak, true, false, None);
+		assert!(
+			ducked_mix < base_mix * 0.55,
+			"expected ducked mix {ducked_mix} < {}",
+			base_mix * 0.55
+		);
+		assert!((ducked_aux - 0.4).abs() < 0.05);
+
+		// When others speak: remote peers stay full, auxiliary stream audio is ducked.
+		let others_speak = crate::Attenuation {
+			percent: 50,
+			when_i_speak: false,
+			when_others_speak: true,
+			priority_speaker: false,
+		};
+		let (others_mix, others_aux, _) = run(others_speak, false, false, None);
+		assert!((others_mix - base_mix).abs() < 0.05);
+		assert!((others_aux - 0.5).abs() < 0.05);
+
+		// Local priority speaker ducks remote non-priority peer 20 to 40%.
+		let prio = crate::Attenuation {
+			percent: 60,
+			when_i_speak: false,
+			when_others_speak: false,
+			priority_speaker: true,
+		};
+		let (_, _, non_prio_ducked) = run(prio, true, true, None);
+		assert!(
+			non_prio_ducked < base_solo * 0.55,
+			"expected non-priority peer ducked {non_prio_ducked} < {}",
+			base_solo * 0.55
+		);
+		// Remote priority speaker (user 20) stays at full volume when local is not priority.
+		let (_, _, prio_full) = run(prio, false, false, Some(20));
+		assert!((prio_full - base_solo).abs() < 0.05);
 	}
 }

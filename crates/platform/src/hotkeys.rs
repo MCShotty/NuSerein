@@ -20,13 +20,15 @@ const PUSH_TO_TALK: usize = 0;
 const TOGGLE_MUTE: usize = 1;
 const TOGGLE_DEAFEN: usize = 2;
 const PUSH_TO_MUTE: usize = 3;
+const PUSH_TO_TALK_PRIORITY: usize = 4;
 
 static NATIVE_INPUTS: Mutex<Vec<Weak<NativeInput>>> = Mutex::new(Vec::new());
 
 #[derive(Default)]
 struct NativeState {
-	registered: [Option<u32>; 4],
+	registered: [Option<u32>; 5],
 	ptt_down: bool,
+	ptt_priority_down: bool,
 	ptm_down: bool,
 	pending_toggles: u8,
 }
@@ -56,6 +58,10 @@ impl NativeInput {
 		let handled = match (index, pressed) {
 			(PUSH_TO_TALK, _) => {
 				state.ptt_down = pressed;
+				true
+			}
+			(PUSH_TO_TALK_PRIORITY, _) => {
+				state.ptt_priority_down = pressed;
 				true
 			}
 			(PUSH_TO_MUTE, _) => {
@@ -106,6 +112,13 @@ impl NativeInput {
 			.ptt_down
 	}
 
+	fn ptt_priority_down(&self) -> bool {
+		self.state
+			.lock()
+			.expect("native hotkey state poisoned")
+			.ptt_priority_down
+	}
+
 	fn ptm_down(&self) -> bool {
 		self.state
 			.lock()
@@ -128,8 +141,8 @@ fn dispatch_native_event(event: GlobalHotKeyEvent) {
 
 pub struct Hotkeys {
 	manager: Option<GlobalHotKeyManager>,
-	registered: [Option<HotKey>; 4],
-	bindings: Option<[KeyChord; 4]>,
+	registered: [Option<HotKey>; 5],
+	bindings: Option<[KeyChord; 5]>,
 	native: Arc<NativeInput>,
 	status: &'static str,
 	#[cfg(target_os = "windows")]
@@ -144,6 +157,8 @@ pub struct Hotkeys {
 	portal_registered: Arc<AtomicU8>,
 	#[cfg(target_os = "linux")]
 	portal_ptt_down: Arc<AtomicBool>,
+	#[cfg(target_os = "linux")]
+	portal_ptt_priority_down: Arc<AtomicBool>,
 	#[cfg(target_os = "linux")]
 	portal_ptm_down: Arc<AtomicBool>,
 	#[cfg(target_os = "linux")]
@@ -177,7 +192,7 @@ impl Hotkeys {
 		};
 		Self {
 			manager,
-			registered: [None; 4],
+			registered: [None; 5],
 			bindings: None,
 			native,
 			status,
@@ -194,6 +209,8 @@ impl Hotkeys {
 			#[cfg(target_os = "linux")]
 			portal_ptt_down: Arc::new(AtomicBool::new(false)),
 			#[cfg(target_os = "linux")]
+			portal_ptt_priority_down: Arc::new(AtomicBool::new(false)),
+			#[cfg(target_os = "linux")]
 			portal_ptm_down: Arc::new(AtomicBool::new(false)),
 			#[cfg(target_os = "linux")]
 			portal_status: Arc::new(AtomicU8::new(0)),
@@ -209,6 +226,7 @@ impl Hotkeys {
 				keybinds.chord(KeybindAction::ToggleMute).clone(),
 				keybinds.chord(KeybindAction::ToggleDeafen).clone(),
 				keybinds.chord(KeybindAction::PushToMute).clone(),
+				keybinds.chord(KeybindAction::PushToTalkPriority).clone(),
 			]
 		});
 		if self.bindings == next {
@@ -226,6 +244,7 @@ impl Hotkeys {
 			self.portal_pending = Arc::new(AtomicU8::new(0));
 			self.portal_registered = Arc::new(AtomicU8::new(0));
 			self.portal_ptt_down = Arc::new(AtomicBool::new(false));
+			self.portal_ptt_priority_down = Arc::new(AtomicBool::new(false));
 			self.portal_ptm_down = Arc::new(AtomicBool::new(false));
 			self.portal_status = Arc::new(AtomicU8::new(1));
 		}
@@ -238,6 +257,7 @@ impl Hotkeys {
 			let pending = self.portal_pending.clone();
 			let registered = self.portal_registered.clone();
 			let ptt_down = self.portal_ptt_down.clone();
+			let ptt_priority_down = self.portal_ptt_priority_down.clone();
 			let ptm_down = self.portal_ptm_down.clone();
 			let status = self.portal_status.clone();
 			let wake = self.wake.clone();
@@ -248,6 +268,7 @@ impl Hotkeys {
 						pending,
 						registered.clone(),
 						ptt_down.clone(),
+						ptt_priority_down.clone(),
 						ptm_down.clone(),
 						status.clone(),
 						wake.clone(),
@@ -257,6 +278,7 @@ impl Hotkeys {
 				);
 				registered.store(0, Ordering::Relaxed);
 				ptt_down.store(false, Ordering::Relaxed);
+				ptt_priority_down.store(false, Ordering::Relaxed);
 				ptm_down.store(false, Ordering::Relaxed);
 				if !no_shortcuts {
 					status.store(3, Ordering::Relaxed);
@@ -272,8 +294,8 @@ impl Hotkeys {
 		let mut failed = false;
 		let mut modifier_required = false;
 		for (index, chord) in next.iter().enumerate() {
-			// An unassigned push-to-mute binding is simply absent.
-			if chord.key.is_empty() && index == PUSH_TO_MUTE {
+			// An unassigned optional binding is simply absent.
+			if chord.key.is_empty() {
 				continue;
 			}
 			if !chord.is_valid() {
@@ -286,7 +308,8 @@ impl Hotkeys {
 				continue;
 			}
 			if chord.modifiers == 0 && !is_standalone_global_key(&chord.key) {
-				modifier_required |= !matches!(index, PUSH_TO_TALK | PUSH_TO_MUTE);
+				modifier_required |=
+					!matches!(index, PUSH_TO_TALK | PUSH_TO_TALK_PRIORITY | PUSH_TO_MUTE);
 				continue;
 			}
 			let Some(hotkey) = native_hotkey(chord) else {
@@ -344,7 +367,7 @@ impl Hotkeys {
 				}
 			}
 		} else {
-			self.registered = [None; 4];
+			self.registered = [None; 5];
 		}
 	}
 
@@ -375,6 +398,14 @@ impl Hotkeys {
 		let native = self.native.ptt_down();
 		#[cfg(target_os = "linux")]
 		return native || self.portal_ptt_down.load(Ordering::Relaxed);
+		#[cfg(not(target_os = "linux"))]
+		native
+	}
+
+	pub fn push_to_talk_priority_down(&self) -> bool {
+		let native = self.native.ptt_priority_down();
+		#[cfg(target_os = "linux")]
+		return native || self.portal_ptt_priority_down.load(Ordering::Relaxed);
 		#[cfg(not(target_os = "linux"))]
 		native
 	}
@@ -420,11 +451,13 @@ impl Drop for Hotkeys {
 }
 
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
 async fn portal(
-	bindings: [KeyChord; 4],
+	bindings: [KeyChord; 5],
 	pending: Arc<AtomicU8>,
 	registered: Arc<AtomicU8>,
 	ptt_down: Arc<AtomicBool>,
+	ptt_priority_down: Arc<AtomicBool>,
 	ptm_down: Arc<AtomicBool>,
 	status: Arc<AtomicU8>,
 	wake: Arc<dyn Fn() + Send + Sync>,
@@ -436,6 +469,10 @@ async fn portal(
 		("mute", "Toggle NuSerein microphone mute"),
 		("deafen", "Toggle NuSerein deafen"),
 		("push-to-mute", "NuSerein push to mute"),
+		(
+			"push-to-talk-priority",
+			"NuSerein push to talk (priority speaker)",
+		),
 	]
 	.into_iter()
 	.zip(bindings.iter())
@@ -474,6 +511,7 @@ async fn portal(
 			"mute" => 2,
 			"deafen" => 4,
 			"push-to-mute" => 8,
+			"push-to-talk-priority" => 16,
 			_ => 0,
 		}
 	});
@@ -496,6 +534,7 @@ async fn portal(
 				let Some(event) = event else { return Ok(false); };
 				match event.shortcut_id() {
 					"push-to-talk" => ptt_down.store(true, Ordering::Relaxed),
+					"push-to-talk-priority" => ptt_priority_down.store(true, Ordering::Relaxed),
 					"push-to-mute" => ptm_down.store(true, Ordering::Relaxed),
 					"mute" => { pending.fetch_xor(1, Ordering::Relaxed); }
 					"deafen" => { pending.fetch_xor(2, Ordering::Relaxed); }
@@ -507,6 +546,7 @@ async fn portal(
 				let Some(event) = event else { return Ok(false); };
 				match event.shortcut_id() {
 					"push-to-talk" => ptt_down.store(false, Ordering::Relaxed),
+					"push-to-talk-priority" => ptt_priority_down.store(false, Ordering::Relaxed),
 					"push-to-mute" => ptm_down.store(false, Ordering::Relaxed),
 					_ => continue,
 				}
@@ -727,7 +767,7 @@ mod mouse {
 
 	impl Poller {
 		pub(super) fn start(
-			bindings: &[KeyChord; 4],
+			bindings: &[KeyChord; 5],
 			native: Arc<NativeInput>,
 			active: bool,
 		) -> Option<Self> {

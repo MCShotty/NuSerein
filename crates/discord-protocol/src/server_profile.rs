@@ -251,7 +251,7 @@ mod tests {
 			("private", json!(true)),
 			(
 				"guild_member_profile",
-				json!({"guild_id":"2","bio":"x".repeat(191)}),
+				json!({"guild_id":"2","bio":"x".repeat(model::MAX_PROFILE_BIO_CHARS + 1)}),
 			),
 			(
 				"guild_member_profile",

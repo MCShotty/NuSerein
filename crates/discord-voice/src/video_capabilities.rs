@@ -152,6 +152,7 @@ fn probe_with<E: ProbeEncoder>(
 		max_bytes: 128 * 1024,
 		profile: Profile::Main,
 		codec,
+		openh264: false,
 		adapter: None,
 		hdr: None,
 	};
@@ -164,6 +165,7 @@ fn probe_with<E: ProbeEncoder>(
 		max_bytes: 2 * 1024 * 1024,
 		profile: Profile::Main,
 		codec,
+		openh264: false,
 		adapter: None,
 		hdr: None,
 	};

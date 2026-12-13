@@ -38,6 +38,8 @@ struct Shared {
 	clips: Vec<(Id, Clip)>,
 	loading: Vec<Id>,
 	waiting: Vec<Waiting>,
+	/// One pending local audition preview `(sound_id, volume_0_100, requested)`.
+	pending_preview: Option<(Id, u8, Instant)>,
 }
 impl Shared {
 	fn insert(&mut self, sound: Id, clip: Clip) {
@@ -83,6 +85,100 @@ impl Soundboard {
 		self.shared = Arc::default();
 		self.cancel = Arc::default();
 		self.client = None;
+	}
+	/// Queue a local-only audition preview of `sound` (plays locally via notification audio,
+	/// never broadcast to any voice channel). Returns immediately if already cached.
+	pub fn preview_local(
+		&mut self,
+		runtime: &tokio::runtime::Runtime,
+		context: &egui::Context,
+		sound: Id,
+		volume: u8,
+	) -> Option<(Clip, u8)> {
+		if sound.0 == 0 || volume == 0 {
+			return None;
+		}
+		self.tasks.retain(|task| !task.is_finished());
+		let Ok(mut shared) = self.shared.lock() else {
+			return None;
+		};
+		if let Some(index) = shared.clips.iter().position(|(id, _)| *id == sound) {
+			let entry = shared.clips.remove(index);
+			let clip = entry.1.clone();
+			shared.clips.push(entry);
+			shared.pending_preview = None;
+			return Some((clip, volume));
+		}
+		let loading = shared.loading.contains(&sound);
+		if !loading && (shared.loading.len() >= MAX_LOADS || self.tasks.len() >= MAX_LOADS) {
+			return None;
+		}
+		shared.pending_preview = Some((sound, volume, Instant::now()));
+		if loading {
+			return None;
+		}
+		if self.client.is_none() {
+			self.client = reqwest::Client::builder()
+				.https_only(true)
+				.no_proxy()
+				.redirect(reqwest::redirect::Policy::none())
+				.timeout(Duration::from_secs(10))
+				.connect_timeout(Duration::from_secs(5))
+				.pool_max_idle_per_host(1)
+				.build()
+				.ok();
+		}
+		let Some(client) = self.client.clone() else {
+			shared.pending_preview = None;
+			return None;
+		};
+		shared.loading.push(sound);
+		drop(shared);
+		let shared = self.shared.clone();
+		let context = context.clone();
+		let cancel = self.cancel.clone();
+		self.tasks.push(runtime.spawn(async move {
+			let clip = load(&client, sound, cancel.clone()).await;
+			if cancel.load(Ordering::Acquire) {
+				return;
+			}
+			if let Ok(mut shared) = shared.lock() {
+				shared.loading.retain(|id| *id != sound);
+				match clip {
+					Ok(clip) => shared.insert(sound, clip),
+					Err(_) => {
+						if shared
+							.pending_preview
+							.is_some_and(|(pending_id, _, _)| pending_id == sound)
+						{
+							shared.pending_preview = None;
+						}
+					}
+				}
+			}
+			context.request_repaint();
+		}));
+		None
+	}
+	/// Drain a finished local audition preview clip once downloaded and decoded.
+	pub fn take_ready_preview(&mut self) -> Option<(Clip, u8)> {
+		let Ok(mut shared) = self.shared.lock() else {
+			return None;
+		};
+		let (sound, volume, requested) = shared.pending_preview?;
+		if Instant::now().duration_since(requested) > Duration::from_secs(10) {
+			shared.pending_preview = None;
+			return None;
+		}
+		if let Some((_, clip)) = shared.clips.iter().find(|(id, _)| *id == sound) {
+			let clip = clip.clone();
+			shared.pending_preview = None;
+			return Some((clip, volume));
+		}
+		if !shared.loading.contains(&sound) {
+			shared.pending_preview = None;
+		}
+		None
 	}
 	/// Mix `sound` played by `source` into `effects` at `volume * gain`, downloading it first
 	/// when it is not cached. A downloaded sound is queued by the next `flush`, which

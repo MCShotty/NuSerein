@@ -627,6 +627,8 @@ pub(super) struct Settings {
 	pub(super) editor: crate::profile_edit::Editor,
 	pub(super) server_editor: crate::server_profile::Editor,
 	pub(super) account: crate::account_settings::AccountUi,
+	pub(super) authorized_apps: crate::authorized_apps::AuthorizedAppsUi,
+	pub(super) devices: crate::devices::DevicesUi,
 	pub(super) owned_cosmetics: crate::owned_cosmetics::Navigation,
 	server_profile: bool,
 	ime_active: bool,
@@ -636,10 +638,32 @@ pub(super) struct Settings {
 	confirm_clear_cache: bool,
 }
 
+impl Settings {
+	pub(crate) fn open_server_profile(
+		&mut self,
+		state: &mut State,
+		guild: model::Id,
+		commands: &mut Vec<client_core::Command>,
+	) {
+		self.open = true;
+		self.page = Page::Profile;
+		self.server_profile = true;
+		self.server_editor.open_guild(state, guild, commands);
+	}
+	pub(crate) fn open_server_privacy(&mut self, guild: model::Id) {
+		self.open = true;
+		self.page = Page::MessagingPermissions;
+		self.messaging_permissions.guild = Some(guild);
+		self.messaging_permissions.jump = Some(crate::messaging_permissions::Tab::DirectMessages);
+	}
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Page {
 	Account,
 	Profile,
+	AuthorizedApps,
+	Devices,
 	General,
 	#[default]
 	Appearance,
@@ -650,6 +674,7 @@ enum Page {
 	Connections,
 	Accessibility,
 	Notifications,
+	StreamerMode,
 	/// Discord's Registered Games: activity sharing, the current game and Added Games.
 	Activity,
 	Voice,
@@ -679,6 +704,8 @@ impl Page {
 				Self::Privacy,
 				Self::ContentFilters,
 				Self::Connections,
+				Self::AuthorizedApps,
+				Self::Devices,
 				Self::Storage,
 			],
 		),
@@ -691,6 +718,7 @@ impl Page {
 				Self::Voice,
 				Self::Keybinds,
 				Self::Accessibility,
+				Self::StreamerMode,
 				Self::Activity,
 				Self::LanguageTime,
 				Self::General,
@@ -703,6 +731,8 @@ impl Page {
 		match self {
 			Self::Account => "page-account",
 			Self::Profile => "page-profile",
+			Self::AuthorizedApps => "page-authorized-apps",
+			Self::Devices => "page-devices",
 			Self::General => "page-general",
 			Self::LanguageTime => "page-language-time",
 			Self::Appearance => "page-appearance",
@@ -713,6 +743,7 @@ impl Page {
 			Self::Connections => "page-connections",
 			Self::Accessibility => "page-accessibility",
 			Self::Notifications => "page-notifications",
+			Self::StreamerMode => "page-streamer-mode",
 			Self::Activity => "page-registered-games",
 			Self::Voice => "page-voice",
 			Self::Keybinds => "page-keybinds",
@@ -729,6 +760,8 @@ impl Page {
 		match self {
 			Self::Account => "description-account",
 			Self::Profile => "description-profile",
+			Self::AuthorizedApps => "description-authorized-apps",
+			Self::Devices => "description-devices",
 			Self::General => "description-general",
 			Self::LanguageTime => "description-language-time",
 			Self::Appearance => "description-appearance",
@@ -739,6 +772,7 @@ impl Page {
 			Self::Connections => "description-connections",
 			Self::Accessibility => "description-accessibility",
 			Self::Notifications => "description-notifications",
+			Self::StreamerMode => "description-streamer-mode",
 			Self::Activity => "description-registered-games",
 			Self::Voice => "description-voice",
 			Self::Keybinds => "description-keybinds",
@@ -759,6 +793,15 @@ impl Page {
 			Self::Account => {
 				"my account username email phone mfa security subscription billing profile logout"
 			}
+			Self::AuthorizedApps => {
+				"authorized apps oauth2 third party tokens scopes permissions deauthorize revoke"
+			}
+			Self::Devices => {
+				"devices active sessions login logout remote current device security location"
+			}
+			Self::StreamerMode => {
+				"streamer mode obs streamlabs xsplit broadcast hide personal info invite links sounds notifications"
+			}
 			Self::Privacy => {
 				"profile privacy audience friends local time data safety warnings training"
 			}
@@ -769,25 +812,25 @@ impl Page {
 				"connections connected accounts spotify github twitch oauth display profile sync activity disconnect"
 			}
 			Self::Accessibility => {
-				"accessibility keyboard reading zoom compact motion animations smooth scrolling"
+				"accessibility keyboard reading zoom compact motion animations smooth scrolling saturation role colors underline links sticker emoji reduced motion"
 			}
 			Self::Profile => {
-				"profile edit server nickname avatar banner theme display name about me bio pronouns color colour cosmetics owned equip decoration effect nameplate frame"
+				"profile edit server nickname avatar banner theme display name about me bio pronouns color colour cosmetics owned equip decoration effect nameplate frame server tag clan crop"
 			}
 			Self::General => {
-				"general windows macos linux login menu bar startup autostart automatically open minimized minimize close tray background title bar caption window buttons decorations borderless tiling graphics gpu adapter render discrete integrated hardware acceleration performance battery"
+				"general windows macos linux login menu bar startup autostart automatically open minimized minimize close tray background title bar caption window buttons decorations borderless tiling graphics gpu adapter render discrete integrated hardware acceleration performance battery auto idle inactivity"
 			}
 			Self::Appearance => {
-				"appearance customization font typography import ttf otf primary accent hex window effects transparency blur theme dark light system mode zoom scale layout sidebar width people members member list reset colour color preset"
+				"appearance customization font typography import ttf otf primary accent hex window effects transparency blur theme dark light system mode zoom scale layout sidebar width people members member list reset colour color preset density chat font size group spacing saturation role colors underline links"
 			}
 			Self::Chat => {
-				"chat messages media reading animate animated gifs autoplay hide image links confirm confirmation external browser smooth scrolling scroll speed motion trackpad wheel hidden channels channel list reset emoji emojis nitro fake suggestions autocomplete locked emoticons chat box automatically convert"
+				"chat messages media reading animate animated gifs autoplay hide image links confirm confirmation external browser smooth scrolling scroll speed motion trackpad wheel hidden channels channel list reset emoji emojis nitro fake suggestions autocomplete locked emoticons chat box automatically convert embeds reactions spoilers"
 			}
 			Self::MessagingPermissions => {
 				"messaging permissions spam filters direct messages dm friend requests personalized connected games"
 			}
 			Self::Notifications => {
-				"notifications desktop system alerts overview sounds badges message ring"
+				"notifications desktop system alerts overview sounds badges message ring hide preview taskbar flash dock bounce friend online tts text to speech rate"
 			}
 			Self::Activity => {
 				"game activity playing osu status presence sharing registered games added current game detection detected process program executable rename wrong add hide last played"
@@ -992,6 +1035,32 @@ const SEARCH_TARGETS: &[SearchTarget] = &[
 	target(Page::Voice, "voice-voice-settings-content-camera"),
 	target(Page::Voice, "voice-soundboard-global-entrance"),
 	target(Page::Voice, "voice-video-settings-title"),
+	target(Page::StreamerMode, "streamer-mode-enable"),
+	target(Page::StreamerMode, "streamer-mode-auto-detect"),
+	target(Page::StreamerMode, "streamer-mode-hide-personal"),
+	target(Page::StreamerMode, "streamer-mode-hide-invites"),
+	target(Page::StreamerMode, "streamer-mode-disable-sounds"),
+	target(Page::StreamerMode, "streamer-mode-disable-notifications"),
+	target(Page::General, "auto-idle-label"),
+	target(Page::Appearance, "appearance-chat-font-size"),
+	target(Page::Appearance, "appearance-group-spacing"),
+	target(Page::Appearance, "appearance-ui-density"),
+	target(Page::Appearance, "appearance-color-saturation"),
+	target(Page::Appearance, "appearance-role-color-mode"),
+	target(Page::Appearance, "appearance-always-underline-links"),
+	target(Page::Accessibility, "accessibility-sync-os-reduced-motion"),
+	target(Page::Accessibility, "accessibility-emoji-animation"),
+	target(Page::Accessibility, "accessibility-sticker-animation"),
+	target(Page::Chat, "chat-show-uploaded-media"),
+	target(Page::Chat, "chat-show-linked-images"),
+	target(Page::Chat, "chat-show-embeds"),
+	target(Page::Chat, "chat-show-reactions"),
+	target(Page::Chat, "chat-spoiler-policy"),
+	target(Page::Notifications, "notification-hide-preview"),
+	target(Page::Notifications, "notification-taskbar-flash"),
+	target(Page::Notifications, "notification-friend-online"),
+	target(Page::Notifications, "notification-tts-rate"),
+	target(Page::Notifications, "notification-tts-scope"),
 ];
 
 fn search_targets(query: &str, language: Language) -> impl Iterator<Item = SearchTarget> + '_ {
@@ -1110,6 +1179,32 @@ fn gpu_description(language: Language, preference: model::GpuPreference) -> Stri
 	})
 }
 
+fn auto_idle_label(language: Language, minutes: u16) -> String {
+	language.text(match minutes {
+		5 => "auto-idle-5",
+		10 => "auto-idle-10",
+		15 => "auto-idle-15",
+		30 => "auto-idle-30",
+		_ => "auto-idle-off",
+	})
+}
+
+fn density_label(density: model::UiDensity) -> String {
+	crate::i18n::translate(match density {
+		model::UiDensity::Compact => "appearance-density-compact",
+		model::UiDensity::Default => "appearance-density-default",
+		model::UiDensity::Spacious => "appearance-density-spacious",
+	})
+}
+
+fn spoiler_policy_label(policy: model::SpoilerPolicy) -> String {
+	crate::i18n::translate(match policy {
+		model::SpoilerPolicy::OnClick => "chat-spoiler-on-click",
+		model::SpoilerPolicy::ModeratedServers => "chat-spoiler-moderated",
+		model::SpoilerPolicy::Always => "chat-spoiler-always",
+	})
+}
+
 impl MessagingUi {
 	pub(super) fn open_extension_settings(&mut self, view: extensions::AppView) {
 		self.settings.page = match view {
@@ -1161,27 +1256,44 @@ impl MessagingUi {
 		self.settings.query.clear();
 	}
 
+	pub fn open_keybinds_settings(&mut self) {
+		self.settings.open = true;
+		self.settings.page = Page::Keybinds;
+		self.settings.query.clear();
+	}
+
+	pub fn open_streamer_mode_settings(&mut self) {
+		self.settings.open = true;
+		self.settings.page = Page::StreamerMode;
+		self.settings.query.clear();
+	}
+
 	pub(super) fn keybinds_shortcut(&mut self, ctx: &egui::Context) {
+		let settings_layer = user_settings_modal_layer();
+		let shortcuts_layer = shortcuts_modal_layer();
 		if !self.server_settings.is_open()
 			&& !self.switcher.is_open()
+			&& self.keybind_capture.is_none()
 			&& !self.ime_active
 			&& !egui::Popup::is_any_open(ctx)
-			&& ctx.memory(|memory| memory.top_modal_layer().is_none() || self.settings.open)
-			&& ctx.input(|input| {
-				input.focused
-					&& !input
-						.events
-						.iter()
-						.any(|event| matches!(event, egui::Event::Ime(_)))
-			}) && ctx.input_mut(|input| {
+			&& ctx.memory(|memory| {
+				memory.top_modal_layer().is_none()
+					|| memory.top_modal_layer() == Some(settings_layer)
+					|| (self.shortcuts_modal_open
+						&& memory.top_modal_layer() == Some(shortcuts_layer))
+			}) && ctx.input(|input| {
+			input.focused
+				&& !input
+					.events
+					.iter()
+					.any(|event| matches!(event, egui::Event::Ime(_)))
+		}) && ctx.input_mut(|input| {
 			crate::keybinds::pressed(
 				input,
 				self.keybinds.chord(model::KeybindAction::ShowShortcuts),
 			)
 		}) {
-			self.settings.open = true;
-			self.settings.page = Page::Keybinds;
-			self.settings.query.clear();
+			self.shortcuts_modal_open = !self.shortcuts_modal_open;
 		}
 	}
 
@@ -1263,6 +1375,7 @@ impl MessagingUi {
 			changed
 		});
 		let composing = self.settings.ime_active || ime_this_frame;
+		let was_capturing = self.keybind_capture.is_some();
 		let colors = design::palette_for(ctx);
 		let size = ctx.content_rect().size() - egui::vec2(32.0, 40.0);
 		let width = size.x.clamp(0.0, 1100.0);
@@ -1416,6 +1529,11 @@ impl MessagingUi {
 									Page::Connections => {
 										self.connection_settings(ui, state, commands)
 									}
+									Page::AuthorizedApps => {
+										self.authorized_apps_settings(ui, state, commands)
+									}
+									Page::Devices => self.devices_settings(ui, state, commands),
+									Page::StreamerMode => self.streamer_mode_settings(ui),
 									Page::Accessibility => self.accessibility_settings(ui),
 									Page::Profile => self.profile_settings(ui, state, commands),
 									Page::Appearance => self.appearance_settings(ui, state.demo),
@@ -1479,11 +1597,15 @@ impl MessagingUi {
 			});
 		if modal.backdrop_response.clicked()
 			|| modal.response.should_close()
-			|| (!composing && modal.should_close())
+			|| (!composing
+				&& !was_capturing
+				&& self.keybind_capture.is_none()
+				&& modal.should_close())
 		{
 			self.settings.open = false;
 		}
-		if self.keybind_capture.is_none()
+		if !was_capturing
+			&& self.keybind_capture.is_none()
 			&& !composing
 			&& modal.is_top_modal
 			&& !modal.any_popup_open
@@ -1596,7 +1718,7 @@ impl MessagingUi {
 						if page == Page::MessagingPermissions && self.settings.page == page {
 							ui.indent("messaging-permission-sections", |ui| {
 								for tab in crate::messaging_permissions::Tab::ALL {
-									if nav_item(
+									if sub_nav_item(
 										ui,
 										tab.label(),
 										self.settings.messaging_permissions.active == tab,
@@ -1612,7 +1734,7 @@ impl MessagingUi {
 						if page == Page::Notifications && self.settings.page == page {
 							ui.indent("notification-sections", |ui| {
 								for tab in crate::notification_settings::Tab::ALL {
-									if nav_item(
+									if sub_nav_item(
 										ui,
 										tab.label(),
 										self.settings.notifications.active == tab,
@@ -1697,30 +1819,20 @@ impl MessagingUi {
 	}
 
 	fn settings_search(&mut self, ui: &mut egui::Ui) {
-		let colors = design::palette(ui);
 		let language = self.language;
-		egui::Frame::new()
-			.fill(colors.raised)
-			.corner_radius(6)
-			.inner_margin(egui::Margin::symmetric(8, 4))
-			.show(ui, |ui| {
-				ui.horizontal(|ui| {
-					ui.spacing_mut().item_spacing.x = 6.0;
-					let response = ui.add(
-						egui::TextEdit::singleline(&mut self.settings.query)
-							.align(egui::Align2::LEFT_CENTER)
-							.hint_text(language.text("search"))
-							.char_limit(64)
-							.frame(egui::Frame::NONE)
-							.desired_width((ui.available_width() - 24.0).max(1.0)),
-					);
-					icons::inline(ui, icons::Icon::Search, 16.0, colors.muted);
-					if response.changed() {
-						self.settings.search_jump = None;
-						self.settings.messaging_permissions.jump = None;
-					}
-				});
-			});
+		let response = design::search_input(
+			ui,
+			"settings-sidebar-search",
+			&mut self.settings.query,
+			&language.text("search"),
+		);
+		if self.settings.query.chars().count() > 64 {
+			self.settings.query = self.settings.query.chars().take(64).collect();
+		}
+		if response.changed() {
+			self.settings.search_jump = None;
+			self.settings.messaging_permissions.jump = None;
+		}
 		self.settings.refresh_search(language);
 		if !self.settings.query.trim().is_empty() {
 			if !self.settings.search_results.is_empty() {
@@ -1749,34 +1861,12 @@ impl MessagingUi {
 	}
 
 	fn settings_logout(&mut self, ui: &mut egui::Ui, demo: bool) {
-		let colors = design::palette(ui);
 		let label = self
 			.language
 			.text(if demo { "exit-preview" } else { "log-out" });
-		let (rect, response) =
-			ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
-		response
-			.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &label));
-		if response.hovered() || response.has_focus() {
-			ui.painter().rect_filled(rect, 4, colors.hover);
-		}
-		ui.painter().text(
-			egui::pos2(rect.left() + 10.0, rect.center().y),
-			egui::Align2::LEFT_CENTER,
-			&label,
-			egui::FontId::new(15.0, design::medium_family(ui.ctx())),
-			colors.danger,
-		);
-		icons::paint(
-			ui.painter(),
-			icons::Icon::External,
-			egui::Rect::from_center_size(
-				egui::pos2(rect.right() - 18.0, rect.center().y),
-				egui::Vec2::splat(16.0),
-			),
-			colors.danger,
-		);
-		if response.clicked() {
+		if crate::dialog::danger_nav_item_with_icon(ui, &label, Some(icons::Icon::External))
+			.clicked()
+		{
 			self.logout_requested = true;
 			self.settings.open = false;
 		}
@@ -1796,7 +1886,7 @@ impl MessagingUi {
 		egui::Frame::new()
 			.fill(colors.raised)
 			.stroke(egui::Stroke::new(1.0, colors.border))
-			.corner_radius(8)
+			.corner_radius(design::RADIUS_CONTROL)
 			.show(ui, |ui| {
 				ui.set_width(ui.available_width());
 				ui.spacing_mut().item_spacing.y = 0.0;
@@ -1807,8 +1897,8 @@ impl MessagingUi {
 				ui.painter().rect_filled(
 					banner,
 					egui::CornerRadius {
-						nw: 8,
-						ne: 8,
+						nw: design::RADIUS_CONTROL,
+						ne: design::RADIUS_CONTROL,
 						sw: 0,
 						se: 0,
 					},
@@ -1846,7 +1936,8 @@ impl MessagingUi {
 						ui.add_space(16.0);
 						egui::Frame::new()
 							.fill(colors.chat)
-							.corner_radius(8)
+							.stroke(egui::Stroke::new(1.0, colors.border))
+							.corner_radius(design::RADIUS_CONTROL)
 							.inner_margin(egui::Margin::symmetric(16, 12))
 							.show(ui, |ui| {
 								ui.set_width(ui.available_width());
@@ -2222,6 +2313,22 @@ impl MessagingUi {
 					});
 			});
 		});
+		design::group(ui, &language.text("page-general"), |ui| {
+			design::row(ui, "auto-idle-label", Some("auto-idle-desc"), |ui| {
+				egui::ComboBox::from_id_salt("auto-idle-minutes")
+					.selected_text(auto_idle_label(language, self.auto_idle_minutes))
+					.width(ui.available_width().min(180.0))
+					.show_ui(ui, |ui| {
+						for minutes in model::ALLOWED_AUTO_IDLE_MINUTES {
+							ui.selectable_value(
+								&mut self.auto_idle_minutes,
+								minutes,
+								auto_idle_label(language, minutes),
+							);
+						}
+					});
+			});
+		});
 	}
 
 	/// Compact appearance popup for the signed-out header: mode, colour preset and zoom.
@@ -2354,7 +2461,108 @@ impl MessagingUi {
 			},
 		);
 		self.cosmetic_settings(ui);
+		self.appearance_display_settings(ui);
 		self.layout_settings(ui, demo);
+	}
+
+	fn appearance_display_settings(&mut self, ui: &mut egui::Ui) {
+		let before = self.appearance;
+		design::group(
+			ui,
+			&crate::i18n::translate("settings-appearance-menu-display"),
+			|ui| {
+				design::slider_row(
+					ui,
+					"appearance-chat-font-size",
+					Some("appearance-chat-font-size-desc"),
+					&mut self.appearance.chat_font_size,
+					model::MIN_CHAT_FONT_SIZE..=model::MAX_CHAT_FONT_SIZE,
+					" px",
+				);
+				design::card_divider(ui);
+				design::row(
+					ui,
+					"appearance-group-spacing",
+					Some("appearance-group-spacing-desc"),
+					|ui| {
+						egui::ComboBox::from_id_salt("appearance-group-spacing")
+							.width(ui.available_width().min(160.0))
+							.selected_text(format!("{} px", self.appearance.message_group_spacing))
+							.show_ui(ui, |ui| {
+								for px in model::ALLOWED_MESSAGE_GROUP_SPACING {
+									ui.selectable_value(
+										&mut self.appearance.message_group_spacing,
+										px,
+										format!("{px} px"),
+									);
+								}
+							});
+					},
+				);
+				design::card_divider(ui);
+				design::row(
+					ui,
+					"appearance-ui-density",
+					Some("appearance-ui-density-desc"),
+					|ui| {
+						egui::ComboBox::from_id_salt("appearance-ui-density")
+							.width(ui.available_width().min(180.0))
+							.selected_text(density_label(self.appearance.ui_density))
+							.show_ui(ui, |ui| {
+								for density in model::UiDensity::ALL {
+									ui.selectable_value(
+										&mut self.appearance.ui_density,
+										density,
+										density_label(density),
+									);
+								}
+							});
+					},
+				);
+				design::card_divider(ui);
+				design::slider_row(
+					ui,
+					"appearance-color-saturation",
+					Some("appearance-color-saturation-desc"),
+					&mut self.appearance.color_saturation,
+					0..=100,
+					"%",
+				);
+				design::card_divider(ui);
+				design::row(
+					ui,
+					"appearance-role-color-mode",
+					Some("appearance-role-color-mode-desc"),
+					|ui| {
+						egui::ComboBox::from_id_salt("appearance-role-color-mode")
+							.width(ui.available_width().min(220.0))
+							.selected_text(crate::privacy_settings::role_color_mode_label(
+								self.appearance.role_color_mode,
+							))
+							.show_ui(ui, |ui| {
+								for mode in model::RoleColorMode::ALL {
+									ui.selectable_value(
+										&mut self.appearance.role_color_mode,
+										mode,
+										crate::privacy_settings::role_color_mode_label(mode),
+									);
+								}
+							});
+					},
+				);
+				design::card_divider(ui);
+				design::switch(
+					ui,
+					"appearance-always-underline-links",
+					Some("appearance-always-underline-links-desc"),
+					&mut self.appearance.always_underline_links,
+				);
+			},
+		);
+		if self.appearance != before {
+			design::apply_appearance(&self.appearance);
+			design::apply(ui.ctx());
+		}
 	}
 
 	/// Device-local switches for profile cosmetics. Hidden ones are neither drawn nor loaded.
@@ -2433,6 +2641,55 @@ impl MessagingUi {
 				);
 			},
 		);
+		design::group(ui, &crate::i18n::translate("chat-display-heading"), |ui| {
+			design::switch(
+				ui,
+				"chat-show-uploaded-media",
+				Some("chat-show-uploaded-media-desc"),
+				&mut self.appearance.show_uploaded_media,
+			);
+			design::card_divider(ui);
+			design::switch(
+				ui,
+				"chat-show-linked-images",
+				Some("chat-show-linked-images-desc"),
+				&mut self.appearance.show_linked_images,
+			);
+			design::card_divider(ui);
+			design::switch(
+				ui,
+				"chat-show-embeds",
+				Some("chat-show-embeds-desc"),
+				&mut self.appearance.show_embeds,
+			);
+			design::card_divider(ui);
+			design::switch(
+				ui,
+				"chat-show-reactions",
+				Some("chat-show-reactions-desc"),
+				&mut self.appearance.show_reactions,
+			);
+			design::card_divider(ui);
+			design::row(
+				ui,
+				"chat-spoiler-policy",
+				Some("chat-spoiler-policy-desc"),
+				|ui| {
+					egui::ComboBox::from_id_salt("chat-spoiler-policy")
+						.width(ui.available_width().min(200.0))
+						.selected_text(spoiler_policy_label(self.appearance.spoiler_policy))
+						.show_ui(ui, |ui| {
+							for policy in model::SpoilerPolicy::ALL {
+								ui.selectable_value(
+									&mut self.appearance.spoiler_policy,
+									policy,
+									spoiler_policy_label(policy),
+								);
+							}
+						});
+				},
+			);
+		});
 		design::group(
 			ui,
 			&crate::i18n::translate("settings-chat-settings-emoji"),
@@ -2791,16 +3048,14 @@ fn cache_size_label(mib: u32) -> String {
 fn account_row(ui: &mut egui::Ui, label: &str, value: &str) {
 	let label = crate::i18n::translate_if_key(label);
 	let colors = design::palette(ui);
-	ui.horizontal(|ui| {
-		ui.vertical(|ui| {
-			ui.set_width((ui.available_width() - 160.0).max(100.0));
-			ui.spacing_mut().item_spacing.y = 2.0;
-			ui.label(design::eyebrow(ui, label, colors.muted));
-			design::truncated_label(
-				ui,
-				RichText::new(value).size(15.0).color(colors.text_strong),
-			);
-		});
+	ui.vertical(|ui| {
+		ui.set_width(ui.available_width());
+		ui.spacing_mut().item_spacing.y = 2.0;
+		ui.label(design::eyebrow(ui, label, colors.muted));
+		design::truncated_label(
+			ui,
+			RichText::new(value).size(15.0).color(colors.text_strong),
+		);
 	});
 }
 
@@ -2842,6 +3097,71 @@ fn page_header(
 
 /// Sidebar entry in the settings modal; the selected page uses the strong surface and text.
 pub(super) fn nav_item(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
+	nav_item_in_lane(
+		ui,
+		label,
+		selected,
+		egui::Id::unique("settings-nav-selection"),
+	)
+}
+
+/// Indented sub-section entry using its own selection indicator so it never collides with
+/// the parent page's gliding selection lane.
+fn sub_nav_item(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
+	let label = crate::i18n::translate_if_key(label);
+	let colors = design::palette(ui);
+	let (rect, response) =
+		ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), egui::Sense::click());
+	response.widget_info(|| {
+		egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, &label)
+	});
+	let hot = response.hovered() || response.has_focus();
+	if selected {
+		ui.painter()
+			.rect_filled(rect, design::RADIUS_CONTROL, colors.selected);
+		let rail = egui::Rect::from_min_size(
+			egui::pos2(rect.left() + 3.0, rect.top() + 7.0),
+			egui::vec2(2.5, rect.height() - 14.0),
+		);
+		ui.painter().rect_filled(rail, 2, colors.accent);
+	} else if hot {
+		ui.painter()
+			.rect_filled(rect, design::RADIUS_CONTROL, colors.hover);
+	}
+	design::focus_outline(ui, &response, design::RADIUS_CONTROL);
+	let color = if selected {
+		colors.text_strong
+	} else if hot {
+		colors.text
+	} else {
+		colors.muted
+	};
+	let mut job = egui::text::LayoutJob::simple_singleline(
+		label.clone(),
+		egui::FontId::new(13.5, design::medium_family(ui.ctx())),
+		color,
+	);
+	job.wrap = egui::text::TextWrapping::truncate_at_width((rect.width() - 22.0).max(1.0));
+	let galley = ui.painter().layout_job(job);
+	let elided = galley.elided;
+	ui.painter().galley(
+		egui::pos2(rect.left() + 12.0, rect.center().y - galley.size().y / 2.0),
+		galley,
+		color,
+	);
+	if elided {
+		response.on_hover_text(label)
+	} else {
+		response
+	}
+}
+
+fn nav_item_in_lane(
+	ui: &mut egui::Ui,
+	label: &str,
+	selected: bool,
+	lane: egui::Id,
+) -> egui::Response {
 	let label = crate::i18n::translate_if_key(label);
 	let colors = design::palette(ui);
 	let (rect, response) =
@@ -2851,16 +3171,12 @@ pub(super) fn nav_item(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::
 	});
 	let hot = response.hovered() || response.has_focus();
 	if selected {
-		design::gliding_selection(
-			ui,
-			egui::Id::unique("settings-nav-selection"),
-			egui::Id::unique(&label),
-			rect,
-		);
+		design::gliding_selection(ui, lane, egui::Id::unique(&label), rect);
 	} else if hot {
-		ui.painter().rect_filled(rect, 8, colors.hover);
+		ui.painter()
+			.rect_filled(rect, design::RADIUS_CONTROL, colors.hover);
 	}
-	design::focus_outline(ui, &response, 8);
+	design::focus_outline(ui, &response, design::RADIUS_CONTROL);
 	let color = if selected {
 		colors.text_strong
 	} else if hot {
@@ -2874,7 +3190,7 @@ pub(super) fn nav_item(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::
 		egui::FontId::new(15.0, design::medium_family(ui.ctx())),
 		color,
 	);
-	job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width() - 24.0);
+	job.wrap = egui::text::TextWrapping::truncate_at_width((rect.width() - 24.0).max(1.0));
 	let galley = ui.painter().layout_job(job);
 	let elided = galley.elided;
 	ui.painter().galley(
@@ -2919,6 +3235,10 @@ fn close_control_mode(ui: &mut egui::Ui, compact: bool) -> egui::Response {
 		},
 		egui::Stroke::new(2.0, if hot { colors.text } else { colors.muted }),
 	);
+	if response.has_focus() {
+		ui.painter()
+			.circle_stroke(center, 20.0, egui::Stroke::new(2.0, colors.link));
+	}
 	icons::paint(
 		ui.painter(),
 		icons::Icon::Close,
@@ -2959,8 +3279,9 @@ fn preset_swatch(
 	});
 	let painter = &ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
 	if response.hovered() || response.has_focus() {
-		painter.rect_filled(rect, 6, colors.hover);
+		painter.rect_filled(rect, design::RADIUS_CONTROL, colors.hover);
 	}
+	design::focus_outline(ui, &response, design::RADIUS_CONTROL);
 	let center = egui::pos2(rect.center().x, rect.top() + 24.0);
 	let [top, bottom] = swatch.backdrop.unwrap_or_else(|| {
 		// Opaque presets run from their lightest surface to their darkest one.
@@ -3154,9 +3475,180 @@ fn theme_preference_cards(ui: &mut egui::Ui) {
 	}
 }
 
+fn user_settings_modal_layer() -> egui::LayerId {
+	egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("user-settings"))
+}
+
+fn shortcuts_modal_layer() -> egui::LayerId {
+	egui::LayerId::new(
+		egui::Order::Foreground,
+		egui::Id::unique("keyboard-shortcuts-reference"),
+	)
+}
+
 #[cfg(test)]
 mod keybind_tests {
 	use super::*;
+
+	#[test]
+	fn keybind_capture_escape_and_close_overlay_keep_settings_open() {
+		let ctx = egui::Context::default();
+		crate::design::apply(&ctx);
+		let mut view = MessagingUi::default();
+		let mut state = test_support::demo_state();
+		view.settings.open = true;
+		view.settings.page = Page::Keybinds;
+		let step = |view: &mut MessagingUi, state: &mut State, events| {
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(900.0, 700.0),
+					)),
+					focused: true,
+					events,
+					..Default::default()
+				},
+				|ui| view.show_settings(ui.ctx(), state, &mut Vec::new()),
+			);
+			output.drop_without_applying_deltas();
+		};
+		let key = |key| egui::Event::Key {
+			key,
+			physical_key: None,
+			pressed: true,
+			repeat: false,
+			modifiers: egui::Modifiers::NONE,
+		};
+		// Settle the Settings modal so it is the active top modal layer.
+		step(&mut view, &mut state, vec![]);
+		view.keybind_capture = Some(model::KeybindAction::ToggleMute);
+		step(&mut view, &mut state, vec![key(egui::Key::Escape)]);
+		assert_eq!(view.keybind_capture, None);
+		assert!(
+			view.settings.open,
+			"cancelling keybind capture with Escape must keep Settings open"
+		);
+
+		// Recording a key matching CloseOverlay must also keep Settings open.
+		view.keybinds.close_overlay = model::KeyChord::new("F9", 0);
+		view.keybind_capture = Some(model::KeybindAction::PushToTalk);
+		step(&mut view, &mut state, vec![key(egui::Key::F9)]);
+		assert_eq!(view.keybind_capture, None);
+		assert!(
+			view.settings.open,
+			"finishing keybind capture on CloseOverlay key must keep Settings open"
+		);
+
+		// A subsequent Escape with capture inactive closes Settings normally.
+		step(&mut view, &mut state, vec![key(egui::Key::Escape)]);
+		assert!(!view.settings.open);
+	}
+
+	#[test]
+	fn show_shortcuts_respects_keybind_capture_and_settings_child_modals() {
+		let ctx = egui::Context::default();
+		crate::design::apply(&ctx);
+		let mut view = MessagingUi::default();
+		let mut state = test_support::demo_state();
+		let slash = egui::Event::Key {
+			key: egui::Key::Slash,
+			physical_key: None,
+			pressed: true,
+			repeat: false,
+			modifiers: egui::Modifiers::COMMAND,
+		};
+		let run_frame = |view: &mut MessagingUi,
+		                 state: &mut State,
+		                 events: Vec<egui::Event>,
+		                 child_modal: bool| {
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(900.0, 700.0),
+					)),
+					focused: true,
+					events,
+					..Default::default()
+				},
+				|ui| {
+					view.keybinds_shortcut(ui.ctx());
+					if view.settings.open {
+						view.show_settings(ui.ctx(), state, &mut Vec::new());
+					}
+					if child_modal {
+						egui::Modal::new(egui::Id::unique("settings-child-modal")).show(
+							ui.ctx(),
+							|ui| {
+								ui.label("Confirm action");
+							},
+						);
+					}
+				},
+			);
+			output.drop_without_applying_deltas();
+		};
+		// Active keybind capture blocks ShowShortcuts even when Settings is top modal.
+		view.settings.open = true;
+		view.settings.page = Page::Voice;
+		view.keybind_capture = Some(model::KeybindAction::PushToTalk);
+		run_frame(&mut view, &mut state, vec![], false);
+		run_frame(&mut view, &mut state, vec![slash.clone()], false);
+		assert!(
+			!view.shortcuts_modal_open && view.settings.page == Page::Voice,
+			"ShowShortcuts must not fire during keybind capture"
+		);
+		view.keybind_capture = None;
+
+		// A child modal above Settings blocks ShowShortcuts (two frames settle egui's
+		// Area ordering and top_modal_layer promotion above an already-open modal).
+		view.settings.page = Page::Storage;
+		for _ in 0..2 {
+			run_frame(&mut view, &mut state, vec![], true);
+		}
+		run_frame(&mut view, &mut state, vec![slash.clone()], true);
+		assert!(
+			!view.shortcuts_modal_open && view.settings.page == Page::Storage,
+			"ShowShortcuts must not bypass a Settings child modal"
+		);
+
+		// When Settings itself is the topmost modal with no capture active, ShowShortcuts works.
+		run_frame(&mut view, &mut state, vec![], false);
+		run_frame(&mut view, &mut state, vec![slash.clone()], false);
+		assert!(view.shortcuts_modal_open);
+
+		// When the shortcuts modal itself is topmost, ShowShortcuts toggles it closed.
+		view.settings.open = false;
+		let run_shortcuts = |view: &mut MessagingUi, events: Vec<egui::Event>| {
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(900.0, 700.0),
+					)),
+					focused: true,
+					events,
+					..Default::default()
+				},
+				|ui| {
+					view.keybinds_shortcut(ui.ctx());
+					let _ = crate::keybinds::show_shortcuts_modal(
+						ui.ctx(),
+						&view.keybinds,
+						&mut view.shortcuts_modal_open,
+					);
+				},
+			);
+			output.drop_without_applying_deltas();
+		};
+		run_shortcuts(&mut view, vec![]);
+		run_shortcuts(&mut view, vec![slash]);
+		assert!(
+			!view.shortcuts_modal_open,
+			"ShowShortcuts must toggle the shortcuts modal closed when it is topmost"
+		);
+	}
 	#[test]
 	fn profile_settings_escape_keeps_ime_composition_and_new_pages_work_narrow() {
 		let ctx = egui::Context::default();
@@ -3295,12 +3787,11 @@ mod keybind_tests {
 	}
 
 	#[test]
-	fn keybinds_shortcut_opens_page_and_respects_ime() {
+	fn keybinds_shortcut_opens_modal_and_respects_ime() {
 		let ctx = egui::Context::default();
 		let mut view = MessagingUi::default();
 		for ime in [true, false] {
 			view.ime_active = ime;
-			view.settings.query = "theme".into();
 			let mut output = ctx.run_ui(
 				egui::RawInput {
 					events: vec![egui::Event::Key {
@@ -3315,11 +3806,8 @@ mod keybind_tests {
 				|ui| view.keybinds_shortcut(ui.ctx()),
 			);
 			output.textures_delta.clear();
-			assert_eq!(view.settings.open, !ime);
-			if !ime {
-				assert!(view.settings.page == Page::Keybinds);
-				assert!(view.settings.query.is_empty());
-			}
+			assert_eq!(view.shortcuts_modal_open, !ime);
+			assert!(!view.settings.open);
 		}
 	}
 
@@ -3399,5 +3887,43 @@ mod keybind_tests {
 		let labels = step(&mut view, &mut state, vec![]);
 		click(&mut view, &mut state, &labels, "Clear local cache");
 		assert!(view.clear_cache_requested);
+	}
+
+	#[test]
+	fn settings_sub_nav_selection_settles_without_infinite_repaints() {
+		let ctx = egui::Context::default();
+		crate::design::apply(&ctx);
+		let mut view = MessagingUi::default();
+		view.settings.open = true;
+		view.settings.page = Page::MessagingPermissions;
+		let mut state = test_support::demo_state();
+		let mut time = 0.0_f64;
+		let mut last_delay = std::time::Duration::ZERO;
+		for _ in 0..40 {
+			time += 0.05;
+			let output = ctx.run_ui(
+				egui::RawInput {
+					time: Some(time),
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(1080.0, 800.0),
+					)),
+					focused: true,
+					..Default::default()
+				},
+				|ui| view.show_settings(ui.ctx(), &mut state, &mut Vec::new()),
+			);
+			last_delay = output
+				.viewport_output
+				.values()
+				.map(|viewport| viewport.repaint_delay)
+				.min()
+				.unwrap_or(std::time::Duration::MAX);
+			output.drop_without_applying_deltas();
+		}
+		assert!(
+			last_delay >= std::time::Duration::from_secs(1),
+			"idle sub-nav page must settle without continuous repaint requests; got {last_delay:?}"
+		);
 	}
 }

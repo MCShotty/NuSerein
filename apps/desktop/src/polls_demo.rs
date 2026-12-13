@@ -40,8 +40,12 @@ fn draft() -> Create {
 	}
 }
 pub fn respond(state: &State, request: Request, synthetic_id: &mut u64) -> Event {
-	if let Action::Voters { answer } = request.action {
-		let users = state.user.clone().into_iter().collect();
+	if let Action::Voters { answer, after } = request.action {
+		let users = if after.is_some() {
+			Vec::new()
+		} else {
+			state.user.clone().into_iter().collect()
+		};
 		return Event::Polls(client_core::polls::Event::Voters {
 			channel: request.channel,
 			message: request.message.unwrap_or(Id(0)),

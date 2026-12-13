@@ -68,6 +68,7 @@ impl Capture {
 		_audio_epoch: Arc<std::sync::atomic::AtomicU64>,
 		_audio_status: Arc<std::sync::Mutex<crate::screen::AudioStatus>>,
 		_teardown: Arc<AtomicBool>,
+		_pending: Arc<AtomicBool>,
 		_progress: &crate::screen::Progress,
 	) -> Result<Self, &'static str> {
 		Err("Screen sharing is supported only on macOS and Windows")

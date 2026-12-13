@@ -9,6 +9,7 @@ fn empty_update(user: Id) -> Update {
 		user,
 		status: model::Patch::Absent,
 		custom_status: model::Patch::Absent,
+		custom_status_emoji: model::Patch::Absent,
 		activities: model::Patch::Absent,
 		clients: model::Patch::Absent,
 	}
@@ -36,6 +37,7 @@ impl Pending {
 			user: update.user,
 			status: update.status,
 			custom_status: update.custom_status,
+			custom_status_emoji: update.custom_status_emoji,
 			activities: update.activities,
 			clients: update.clients,
 		};

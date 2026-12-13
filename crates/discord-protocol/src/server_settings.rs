@@ -3,7 +3,9 @@
 use crate::DecodeError;
 use model::{
 	Id, Patch,
-	server_settings::{ACTIVITY_DISABLED, ACTIVITY_ENABLED, Edit, Settings, Trait},
+	server_settings::{
+		ACTIVITY_DISABLED, ACTIVITY_ENABLED, Edit, RAID_ALERTS_DISABLED, Settings, Trait,
+	},
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -13,6 +15,10 @@ pub const MAX_SETTINGS_WIRE: usize = 1024 * 1024;
 #[derive(Deserialize)]
 struct Guild {
 	id: Id,
+	#[serde(default)]
+	banner: Option<String>,
+	#[serde(default)]
+	splash: Option<String>,
 	system_channel_id: Option<Id>,
 	system_channel_flags: u64,
 	#[serde(deserialize_with = "crate::lossy::bounded_vec::<_, _, 256>")]
@@ -24,6 +30,12 @@ struct Guild {
 	verification_level: u8,
 	#[serde(default)]
 	explicit_content_filter: u8,
+	#[serde(default)]
+	premium_progress_bar_enabled: bool,
+	#[serde(default)]
+	preferred_locale: Option<String>,
+	#[serde(default)]
+	safety_alerts_channel_id: Option<Id>,
 }
 #[derive(Deserialize)]
 struct Profile {
@@ -85,10 +97,16 @@ pub fn decode_settings(
 	if enabled && disabled {
 		return Err(DecodeError);
 	}
+	let raid_alerts_disabled = metadata
+		.features
+		.iter()
+		.any(|value| value == RAID_ALERTS_DISABLED);
 	let settings = Settings {
 		guild,
 		name: profile.name,
 		icon: profile.icon_hash,
+		banner: metadata.banner,
+		splash: metadata.splash,
 		banner_color,
 		traits: profile
 			.traits
@@ -115,6 +133,10 @@ pub fn decode_settings(
 		afk_timeout: metadata.afk_timeout,
 		verification_level: metadata.verification_level,
 		explicit_content_filter: metadata.explicit_content_filter,
+		premium_progress_bar_enabled: metadata.premium_progress_bar_enabled,
+		preferred_locale: metadata.preferred_locale.unwrap_or_else(|| "en-US".into()),
+		safety_alerts_channel_id: metadata.safety_alerts_channel_id,
+		raid_alerts_disabled,
 		features: metadata.features,
 	};
 	if !settings.valid() {
@@ -145,6 +167,30 @@ pub fn encode_edit(edit: &Edit, latest: &Settings) -> Result<(Value, Value), Dec
 		}
 		Patch::Absent => {}
 	}
+	match &edit.banner {
+		Patch::Null => {
+			guild.insert("banner".into(), Value::Null);
+		}
+		Patch::Value(uri) => {
+			if !crate::group_actions::valid_server_icon_data_uri(uri) {
+				return Err(DecodeError);
+			}
+			guild.insert("banner".into(), json!(uri));
+		}
+		Patch::Absent => {}
+	}
+	match &edit.splash {
+		Patch::Null => {
+			guild.insert("splash".into(), Value::Null);
+		}
+		Patch::Value(uri) => {
+			if !crate::group_actions::valid_server_icon_data_uri(uri) {
+				return Err(DecodeError);
+			}
+			guild.insert("splash".into(), json!(uri));
+		}
+		Patch::Absent => {}
+	}
 	if let Some(color) = edit.banner_color {
 		profile.insert("brand_color_primary".into(), json!(format!("#{color:06x}")));
 	}
@@ -156,6 +202,11 @@ pub fn encode_edit(edit: &Edit, latest: &Settings) -> Result<(Value, Value), Dec
 	}
 	insert_id(&mut guild, "system_channel_id", &edit.system_channel_id);
 	insert_id(&mut guild, "afk_channel_id", &edit.afk_channel_id);
+	insert_id(
+		&mut guild,
+		"safety_alerts_channel_id",
+		&edit.safety_alerts_channel_id,
+	);
 	if let Some(value) = edit.system_channel_flags {
 		let mask = model::server_settings::SYSTEM_MESSAGE_MASK;
 		guild.insert(
@@ -175,18 +226,28 @@ pub fn encode_edit(edit: &Edit, latest: &Settings) -> Result<(Value, Value), Dec
 	if let Some(value) = edit.explicit_content_filter {
 		guild.insert("explicit_content_filter".into(), json!(value));
 	}
-	if let Some(value) = edit.activity_feed {
-		let mut features: Vec<&str> = latest
-			.features
-			.iter()
-			.map(String::as_str)
-			.filter(|value| *value != ACTIVITY_ENABLED && *value != ACTIVITY_DISABLED)
-			.collect();
-		features.push(if value {
-			ACTIVITY_ENABLED
-		} else {
-			ACTIVITY_DISABLED
-		});
+	if let Some(value) = edit.premium_progress_bar_enabled {
+		guild.insert("premium_progress_bar_enabled".into(), json!(value));
+	}
+	if let Some(value) = &edit.preferred_locale {
+		guild.insert("preferred_locale".into(), json!(value));
+	}
+	if edit.activity_feed.is_some() || edit.raid_alerts_disabled.is_some() {
+		let mut features: Vec<&str> = latest.features.iter().map(String::as_str).collect();
+		if let Some(value) = edit.activity_feed {
+			features.retain(|f| *f != ACTIVITY_ENABLED && *f != ACTIVITY_DISABLED);
+			features.push(if value {
+				ACTIVITY_ENABLED
+			} else {
+				ACTIVITY_DISABLED
+			});
+		}
+		if let Some(disabled) = edit.raid_alerts_disabled {
+			features.retain(|f| *f != RAID_ALERTS_DISABLED);
+			if disabled {
+				features.push(RAID_ALERTS_DISABLED);
+			}
+		}
 		guild.insert("features".into(), json!(features));
 	}
 	Ok((Value::Object(profile), Value::Object(guild)))

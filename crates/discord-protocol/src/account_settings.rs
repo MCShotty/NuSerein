@@ -180,6 +180,206 @@ pub fn connection_body(
 	})
 }
 
+pub const MAX_AUTHORIZED_APPS_WIRE: usize = 256 * 1024;
+pub const MAX_AUTH_SESSIONS_WIRE: usize = 128 * 1024;
+
+/// Decodes `GET /oauth2/tokens` (`[unofficial]`) into a bounded list, discarding unknown/secret fields.
+pub fn authorized_apps(
+	bytes: &[u8],
+) -> Result<model::account_settings::AuthorizedApps, DecodeError> {
+	use model::account_settings::{
+		AuthorizedApp, AuthorizedApps, MAX_AUTHORIZED_APP_BYTES, MAX_AUTHORIZED_APPS,
+		MAX_OAUTH_SCOPES,
+	};
+	if bytes.len() > MAX_AUTHORIZED_APPS_WIRE {
+		return Err(DecodeError);
+	}
+	#[derive(Deserialize)]
+	struct AppInfo {
+		id: Id,
+		name: String,
+		#[serde(default)]
+		icon: Option<String>,
+		#[serde(default)]
+		description: String,
+	}
+	#[derive(Deserialize)]
+	struct TokenDto {
+		id: Id,
+		#[serde(default)]
+		scopes: Vec<String>,
+		application: AppInfo,
+	}
+	struct AppList(AuthorizedApps);
+	impl<'de> Deserialize<'de> for AppList {
+		fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+			struct Items;
+			impl<'de> Visitor<'de> for Items {
+				type Value = AppList;
+				fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+					f.write_str("bounded authorized OAuth2 applications")
+				}
+				fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<AppList, A::Error> {
+					let mut list = AuthorizedApps::default();
+					while let Some(dto) = seq.next_element::<TokenDto>()? {
+						if list.items.len() == MAX_AUTHORIZED_APPS {
+							while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+							break;
+						}
+						let name: String = dto
+							.application
+							.name
+							.trim()
+							.chars()
+							.filter(|c| !c.is_control())
+							.take(128)
+							.collect();
+						let description: String = dto
+							.application
+							.description
+							.trim()
+							.chars()
+							.filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+							.take(512)
+							.collect();
+						let icon = dto
+							.application
+							.icon
+							.filter(|hash| model::valid_avatar_hash(hash));
+						let scopes: Vec<String> = dto
+							.scopes
+							.into_iter()
+							.filter(|scope| {
+								!scope.is_empty()
+									&& scope.len() <= 64 && scope.bytes().all(|b| {
+									b.is_ascii_alphanumeric()
+										|| matches!(b, b'.' | b'_' | b'-' | b':')
+								})
+							})
+							.take(MAX_OAUTH_SCOPES)
+							.collect();
+						let item = AuthorizedApp {
+							id: dto.id,
+							application_id: dto.application.id,
+							name,
+							icon,
+							description,
+							scopes,
+						};
+						if !item.valid() || list.find(item.id).is_some() {
+							continue;
+						}
+						if list.bytes() + item.bytes() > MAX_AUTHORIZED_APP_BYTES {
+							break;
+						}
+						list.items.push(item);
+					}
+					list.items.shrink_to_fit();
+					if !list.valid() {
+						return Err(serde::de::Error::custom("invalid authorized apps list"));
+					}
+					Ok(AppList(list))
+				}
+			}
+			deserializer.deserialize_seq(Items)
+		}
+	}
+	let AppList(apps) = crate::decode(bytes)?;
+	Ok(apps)
+}
+
+pub fn authorized_app_delete_path(id: Id) -> Result<String, DecodeError> {
+	if id.0 == 0 {
+		return Err(DecodeError);
+	}
+	Ok(format!("/oauth2/tokens/{id}"))
+}
+
+/// Decodes `GET /auth/sessions` (`[unofficial]`) into a bounded list of active device sessions.
+pub fn auth_sessions(
+	bytes: &[u8],
+	current_session_hash: Option<&str>,
+) -> Result<model::account_settings::AuthSessions, DecodeError> {
+	use model::account_settings::{
+		AuthSession, AuthSessions, MAX_AUTH_SESSION_BYTES, MAX_AUTH_SESSIONS, valid_session_hash,
+	};
+	if bytes.len() > MAX_AUTH_SESSIONS_WIRE {
+		return Err(DecodeError);
+	}
+	#[derive(Deserialize, Default)]
+	struct ClientInfoDto {
+		#[serde(default)]
+		os: String,
+		#[serde(default)]
+		platform: String,
+		#[serde(default)]
+		location: String,
+	}
+	#[derive(Deserialize)]
+	struct SessionDto {
+		id_hash: String,
+		#[serde(default)]
+		approx_last_used_time: Option<String>,
+		#[serde(default)]
+		client_info: ClientInfoDto,
+		#[serde(default)]
+		is_current: bool,
+	}
+	#[derive(Deserialize)]
+	struct Envelope {
+		#[serde(default)]
+		user_sessions: Vec<SessionDto>,
+	}
+	let dto: Envelope = crate::decode(bytes)?;
+	let mut sessions = AuthSessions::default();
+	let clean = |value: &str, max_chars: usize| -> String {
+		value
+			.trim()
+			.chars()
+			.filter(|c| !c.is_control())
+			.take(max_chars)
+			.collect()
+	};
+	for raw in dto.user_sessions.into_iter().take(MAX_AUTH_SESSIONS) {
+		if !valid_session_hash(&raw.id_hash) || sessions.find(&raw.id_hash).is_some() {
+			continue;
+		}
+		let item = AuthSession {
+			is_current: raw.is_current
+				|| current_session_hash.is_some_and(|current| current == raw.id_hash),
+			id_hash: raw.id_hash,
+			approx_last_used_time: raw
+				.approx_last_used_time
+				.map(|ts| clean(&ts, 64))
+				.filter(|ts| !ts.is_empty()),
+			os: clean(&raw.client_info.os, 64),
+			platform: clean(&raw.client_info.platform, 64),
+			location: clean(&raw.client_info.location, 128),
+		};
+		if !item.valid() {
+			continue;
+		}
+		if sessions.bytes() + item.bytes() > MAX_AUTH_SESSION_BYTES {
+			break;
+		}
+		sessions.items.push(item);
+	}
+	sessions.items.shrink_to_fit();
+	if !sessions.valid() {
+		return Err(DecodeError);
+	}
+	Ok(sessions)
+}
+
+pub fn session_logout_body(
+	logout: &model::account_settings::SessionLogout,
+) -> Result<serde_json::Value, DecodeError> {
+	if !logout.valid() {
+		return Err(DecodeError);
+	}
+	Ok(serde_json::json!({ "session_id_hashes": logout.id_hashes }))
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -226,5 +426,57 @@ mod tests {
 			})
 			.is_err()
 		);
+	}
+	#[test]
+	fn authorized_apps_and_sessions_decode_bounded_projections() {
+		let apps_wire = json!([
+			{
+				"id": "9001",
+				"scopes": ["identify", "guilds", "invalid scope!"],
+				"access_token": "SYNTHETIC_IGNORED_SECRET",
+				"application": {
+					"id": "42",
+					"name": "Synthetic Companion",
+					"icon": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+					"description": "Displays build status"
+				}
+			}
+		]);
+		let apps = authorized_apps(&serde_json::to_vec(&apps_wire).unwrap()).unwrap();
+		assert_eq!(apps.items.len(), 1);
+		assert_eq!(apps.items[0].id, Id(9001));
+		assert_eq!(apps.items[0].scopes, vec!["identify", "guilds"]);
+		assert_eq!(
+			authorized_app_delete_path(Id(9001)).unwrap(),
+			"/oauth2/tokens/9001"
+		);
+
+		let sessions_wire = json!({
+			"user_sessions": [
+				{
+					"id_hash": "hash-current",
+					"approx_last_used_time": "2026-12-11T10:00:00+00:00",
+					"client_info": { "os": "Linux", "platform": "Serein", "location": "Synthetic City, US" }
+				},
+				{
+					"id_hash": "hash-other",
+					"approx_last_used_time": "2026-12-10T09:00:00+00:00",
+					"client_info": { "os": "Windows", "platform": "Chrome", "location": "Other City, US" }
+				}
+			]
+		});
+		let sessions = auth_sessions(
+			&serde_json::to_vec(&sessions_wire).unwrap(),
+			Some("hash-current"),
+		)
+		.unwrap();
+		assert_eq!(sessions.items.len(), 2);
+		assert!(sessions.items[0].is_current);
+		assert!(!sessions.items[1].is_current);
+		let body = session_logout_body(&model::account_settings::SessionLogout {
+			id_hashes: vec!["hash-other".into()],
+		})
+		.unwrap();
+		assert_eq!(body, json!({"session_id_hashes": ["hash-other"]}));
 	}
 }

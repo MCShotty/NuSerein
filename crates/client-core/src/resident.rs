@@ -482,6 +482,8 @@ mod tests {
 
 	fn message(channel: u64, id: u64) -> Message {
 		Message {
+			forward_origin: None,
+			call: None,
 			reply_preview: None,
 			poll: None,
 			sticker_items: Vec::new(),
@@ -507,6 +509,7 @@ mod tests {
 			mention_roles: vec![],
 			mention_everyone: false,
 			suppress_notifications: false,
+			tts: false,
 			mentions: vec![],
 			edited: false,
 			edited_at: None,
@@ -534,6 +537,11 @@ mod tests {
 			gateway_connected: true,
 			channels: (1..=MAX_WINDOWS as u64 + 2)
 				.map(|id| Channel {
+					nsfw: false,
+					last_pin_timestamp: None,
+					topic: None,
+					rate_limit_per_user: 0,
+					user_limit: 0,
 					id: Id(id),
 					guild: None,
 					parent_id: None,
@@ -596,6 +604,7 @@ mod tests {
 			reactions: Patch::Absent,
 			mentions: Patch::Absent,
 			edited: Patch::Absent,
+			call: Patch::Absent,
 			embeds: Patch::Absent,
 			attachments: Patch::Absent,
 			embeds_suppressed: Patch::Absent,
@@ -887,6 +896,7 @@ mod tests {
 					message: Id(1001),
 				}),
 				Event::Reactions(reactions::Event::Delta {
+					burst_colors: Vec::new(),
 					channel: Id(1),
 					message: Id(1001),
 					user: Id(2),
@@ -944,6 +954,11 @@ mod tests {
 		{
 			for event in [
 				Event::ChannelChanged(model::ChannelPatch {
+					nsfw: model::Patch::Absent,
+					last_pin_timestamp: model::Patch::Absent,
+					topic: model::Patch::Absent,
+					rate_limit_per_user: model::Patch::Absent,
+					user_limit: model::Patch::Absent,
 					icon: model::Patch::Absent,
 					id: Id(1),
 					parent_id: Patch::Value(Id(99)),

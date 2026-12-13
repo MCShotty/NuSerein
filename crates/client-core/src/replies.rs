@@ -235,8 +235,10 @@ impl State {
 			Some(message) if self.timeline.is_deleted(message) || message.0 <= 1 => {
 				self.timeline.clear_window_preserving_deletions();
 				let command = self.history_range(None, Some(Id(message.0.saturating_sub(1))));
-				self.history_targeted = true;
-				self.restore_scroll = true;
+				if self.history_pending {
+					self.history_targeted = true;
+					self.restore_scroll = true;
+				}
 				Some(command)
 			}
 			Some(message) => self.open_scrolled_window(message),
@@ -795,6 +797,8 @@ mod tests {
 
 	fn message(id: u64) -> Message {
 		Message {
+			forward_origin: None,
+			call: None,
 			reply_preview: None,
 			poll: None,
 			sticker_items: Vec::new(),
@@ -819,6 +823,7 @@ mod tests {
 			mention_roles: vec![],
 			mention_everyone: false,
 			suppress_notifications: false,
+			tts: false,
 			mentions: vec![],
 			edited: false,
 			edited_at: None,
@@ -849,6 +854,11 @@ mod tests {
 			freshness: Freshness::Fresh,
 			channels: (1..=3)
 				.map(|id| Channel {
+					nsfw: false,
+					last_pin_timestamp: None,
+					topic: None,
+					rate_limit_per_user: 0,
+					user_limit: 0,
 					id: Id(id),
 					guild: None,
 					parent_id: None,
@@ -1266,6 +1276,7 @@ mod tests {
 				reactions: model::Patch::Absent,
 				mentions: model::Patch::Absent,
 				edited: model::Patch::Absent,
+				call: model::Patch::Absent,
 				embeds: model::Patch::Absent,
 				embeds_suppressed: model::Patch::Absent,
 				attachments: model::Patch::Absent,
@@ -1515,6 +1526,7 @@ mod tests {
 				reactions: model::Patch::Absent,
 				mentions: model::Patch::Absent,
 				edited: model::Patch::Absent,
+				call: model::Patch::Absent,
 				embeds: model::Patch::Absent,
 				embeds_suppressed: model::Patch::Absent,
 				attachments: model::Patch::Absent,
@@ -2177,6 +2189,8 @@ mod tests {
 				message,
 				request,
 				result: Ok(vec![model::Reaction {
+					count_details: Default::default(),
+					burst_colors: Vec::new(),
 					emoji,
 					count: 1,
 					me: true,
@@ -2785,6 +2799,7 @@ mod tests {
 				state.timeline.insert(message(50), false, false).unwrap();
 				if invalid != 0 {
 					state.pending.push(Pending {
+						tts: false,
 						sticker: None,
 						channel: Id(if invalid == 1 { 2 } else { 1 }),
 						content: "Pending".into(),
@@ -2812,6 +2827,7 @@ mod tests {
 			let mut state = state();
 			state.timeline.insert(message(50), false, false).unwrap();
 			state.pending.push(Pending {
+				tts: false,
 				sticker: None,
 				channel: Id(1),
 				content: "Pending".into(),
@@ -2841,6 +2857,7 @@ mod tests {
 			assert_eq!(source.content, "Newer Gateway body");
 			assert!(source.reply_deleted);
 			state.pending.push(Pending {
+				tts: false,
 				sticker: None,
 				channel: Id(2),
 				content: "Pending".into(),
@@ -2893,6 +2910,7 @@ mod tests {
 			state.reply = Some(Reply::to(Id(100)));
 			state.drafts.insert(Id(1), "Unsent draft".into());
 			state.pending.push(Pending {
+				tts: false,
 				sticker: None,
 				channel: Id(1),
 				content: "Pending".into(),
@@ -3288,7 +3306,8 @@ mod tests {
 				guild: None,
 				query: "Synthetic".into(),
 				before: None,
-				oldest: false,
+				sort: model::SearchSort::Newest,
+				include_nsfw: false,
 				offset: 0,
 				total: None,
 				pin_before: None,
@@ -3299,6 +3318,11 @@ mod tests {
 				mutations: Vec::new(),
 				page: Some(model::SearchPage {
 					hits: vec![model::SearchHit {
+						reactions: vec![],
+						sticker_items: vec![],
+						reply_to: None,
+						reply_deleted: false,
+						reply_preview: None,
 						id: Id(50),
 						channel: Id(1),
 						author: model::User {

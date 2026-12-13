@@ -323,6 +323,8 @@ mod tests {
 	}
 	fn test_message() -> Message {
 		Message {
+			forward_origin: None,
+			call: None,
 			reply_preview: None,
 			poll: None,
 			sticker_items: Vec::new(),
@@ -348,6 +350,7 @@ mod tests {
 			mention_roles: vec![],
 			mention_everyone: false,
 			suppress_notifications: false,
+			tts: false,
 			mentions: vec![],
 			edited: false,
 			edited_at: None,
@@ -375,6 +378,11 @@ mod tests {
 			gateway_connected: true,
 			channels: (1..=20)
 				.map(|id| Channel {
+					nsfw: false,
+					last_pin_timestamp: None,
+					topic: None,
+					rate_limit_per_user: 0,
+					user_limit: 0,
 					id: Id(id),
 					guild: None,
 					parent_id: None,
@@ -623,6 +631,7 @@ mod tests {
 					reactions: model::Patch::Absent,
 					mentions: model::Patch::Absent,
 					edited: model::Patch::Absent,
+					call: model::Patch::Absent,
 					embeds: model::Patch::Absent,
 					attachments: model::Patch::Absent,
 					embeds_suppressed: model::Patch::Absent,

@@ -37,6 +37,7 @@ pub(super) struct StickersUi {
 	submitted_upload: bool,
 	dialog: Option<Dialog>,
 	dialog_submitted: bool,
+	emoji_picker: crate::emoji_picker::Picker,
 	error: Option<&'static str>,
 }
 
@@ -210,14 +211,26 @@ impl StickersUi {
 								.char_limit(30),
 						);
 						crate::dialog::label(ui, "server-stickers-show-related-emoji");
-						ui.add(
-							egui::TextEdit::singleline(&mut upload.tags)
-								.align(egui::Align2::LEFT_CENTER)
-								.hint_text(crate::i18n::translate(
-									"server-stickers-show-for-example",
-								))
-								.char_limit(200),
-						);
+						ui.horizontal(|ui| {
+							let mut picked = (!upload.tags.trim().is_empty())
+								.then(|| upload.tags.trim().to_owned());
+							let before = picked.clone();
+							self.emoji_picker
+								.unicode_button_with(ui, &mut picked, false);
+							if picked != before
+								&& let Some(emoji) = picked
+							{
+								upload.tags = emoji;
+							}
+							ui.add(
+								egui::TextEdit::singleline(&mut upload.tags)
+									.align(egui::Align2::LEFT_CENTER)
+									.hint_text(crate::i18n::translate(
+										"server-stickers-show-for-example",
+									))
+									.char_limit(200),
+							);
+						});
 					});
 				});
 				crate::dialog::label(ui, "server-stickers-show-description-optional");
@@ -253,7 +266,7 @@ impl StickersUi {
 							description: upload.description.trim().to_owned(),
 							tags: upload.tags.trim().to_owned(),
 							filename: upload.filename.clone(),
-							content_type: "image/png".into(),
+							content_type: sticker_content_type(&upload.filename).into(),
 							file: upload.file.clone(),
 						},
 					) {
@@ -480,13 +493,32 @@ impl StickersUi {
 					.labelled_by(label.id);
 					ui.add_space(12.0);
 					let label = crate::dialog::label(ui, "server-stickers-dialog-related-emoji");
-					crate::dialog::input(
-						ui,
-						egui::TextEdit::singleline(tags)
-							.align(egui::Align2::LEFT_CENTER)
-							.char_limit(200),
-					)
-					.labelled_by(label.id);
+					ui.horizontal(|ui| {
+						let mut picked = (!tags.trim().is_empty()).then(|| tags.trim().to_owned());
+						let before = picked.clone();
+						self.emoji_picker
+							.unicode_button_with(ui, &mut picked, false);
+						if picked != before
+							&& let Some(emoji) = picked
+						{
+							*tags = emoji;
+						}
+						crate::dialog::input(
+							ui,
+							egui::TextEdit::singleline(tags)
+								.align(egui::Align2::LEFT_CENTER)
+								.char_limit(200),
+						)
+						.labelled_by(label.id);
+					});
+					if !valid_fields(name, description, tags) {
+						ui.add_space(12.0);
+						crate::dialog::notice(
+							ui,
+							crate::dialog::Level::Error,
+							"server-stickers-show-use-a-230-character-name-an-optional-description-up-to",
+						);
+					}
 				}
 				Dialog::Delete { .. } => {}
 			});
@@ -560,10 +592,20 @@ impl StickersUi {
 	}
 }
 
+fn sticker_content_type(filename: &str) -> &'static str {
+	if filename
+		.rsplit('.')
+		.next()
+		.is_some_and(|ext| ext.eq_ignore_ascii_case("gif"))
+	{
+		"image/gif"
+	} else {
+		"image/png"
+	}
+}
+
 fn valid_fields(name: &str, description: &str, tags: &str) -> bool {
-	(2..=30).contains(&name.trim().chars().count())
-		&& description.trim().chars().count() <= 100
-		&& (1..=200).contains(&tags.trim().chars().count())
+	model::server_admin::valid_sticker_fields(name.trim(), description.trim(), tags.trim())
 		&& !name
 			.chars()
 			.chain(description.chars())
@@ -576,8 +618,55 @@ mod tests {
 	#[test]
 	fn sticker_fields_are_bounded_and_require_related_emoji() {
 		assert!(super::valid_fields("ratta", "A small rat", "🐀"));
+		assert!(super::valid_fields("ratta", "", "🐀"));
+		assert!(super::valid_fields("ratta", "ok", "🐀"));
+		assert!(!super::valid_fields("ratta", "a", "🐀"));
+		assert!(!super::valid_fields("ratta", " a ", "🐀"));
 		assert!(!super::valid_fields("x", "", "🐀"));
 		assert!(!super::valid_fields("ratta", "", ""));
 		assert!(!super::valid_fields("ratta", "", "x\n"));
+		assert_eq!(super::sticker_content_type("sticker.gif"), "image/gif");
+		assert_eq!(super::sticker_content_type("sticker.png"), "image/png");
+	}
+
+	#[test]
+	fn edit_dialog_shows_notice_for_single_character_description() {
+		let ctx = egui::Context::default();
+		crate::design::apply(&ctx);
+		let mut state = test_support::demo_state();
+		let guild = state.guilds[0].id;
+		let mut stickers = super::StickersUi {
+			dialog: Some(super::Dialog::Edit {
+				id: model::Id(1),
+				name: "ratta".into(),
+				description: "a".into(),
+				tags: "🐀".into(),
+			}),
+			..Default::default()
+		};
+		let mut commands = Vec::new();
+		let mut labels = Vec::new();
+		let output = ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					egui::vec2(800.0, 600.0),
+				)),
+				..Default::default()
+			},
+			|ui| stickers.dialog(ui.ctx(), &mut state, guild, &mut commands),
+		);
+		for shape in &output.shapes {
+			crate::test_ui::visual_text(&shape.shape, &mut labels);
+		}
+		output.drop_without_applying_deltas();
+		let notice = crate::i18n::translate(
+			"server-stickers-show-use-a-230-character-name-an-optional-description-up-to",
+		);
+		assert!(
+			labels.iter().any(|(text, _)| text == &notice),
+			"expected validation notice in Edit dialog: {labels:?}"
+		);
+		assert!(commands.is_empty());
 	}
 }

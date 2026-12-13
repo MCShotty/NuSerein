@@ -981,6 +981,9 @@ impl State {
 						&& c.stage_consent
 				}))) && self.permission(channel, p::VIEW_CHANNEL | p::CONNECT | p::SPEAK) == Some(true)
 	}
+	pub fn can_priority_speaker(&self, channel: Id) -> bool {
+		self.can_speak(channel) && self.permission(channel, p::PRIORITY_SPEAKER) == Some(true)
+	}
 	pub fn can_stream(&self, channel: Id) -> bool {
 		(!self.is_stage(channel) || self.can_speak(channel))
 			&& self.can_call(channel)
@@ -1176,7 +1179,7 @@ impl State {
 		}
 		(message.author.id == user.id && message.kind != 24)
 			|| (target.guild.is_some()
-				&& matches!(target.kind, 0 | 5 | 10..=12)
+				&& matches!(target.kind, 0 | 2 | 5 | 10..=12)
 				&& self.permission(channel, p::MANAGE_MESSAGES) == Some(true))
 	}
 	/// Pinning needs Pin Messages in servers; direct and group messages allow any member.
@@ -1227,6 +1230,44 @@ impl State {
 			channel,
 			message,
 			pinned,
+		})
+	}
+	/// Unpinning directly from the Pinned Messages popout works even when the message is not
+	/// loaded in the current timeline window. Permission-gated by `MANAGE_MESSAGES` / `PIN_MESSAGES`
+	/// in servers, or any participant in DMs/Group DMs.
+	pub fn can_unpin_hit(&self, channel: Id, message: Id) -> bool {
+		if self.auth != AuthState::Authenticated
+			|| !self.gateway_connected
+			|| !self.can_read_history(channel)
+			|| message.0 == 0
+			|| self.user.as_ref().is_none_or(|user| user.id.0 == 0)
+		{
+			return false;
+		}
+		if !self.is_pinned(channel, message) {
+			return false;
+		}
+		let Some(target) = self
+			.channel(channel)
+			.filter(|target| target.supports_text())
+		else {
+			return false;
+		};
+		target.guild.is_none()
+			|| self.permission(channel, p::MANAGE_MESSAGES) == Some(true)
+			|| self.permission(channel, p::PIN_MESSAGES) == Some(true)
+	}
+	pub fn prepare_unpin_hit(&mut self, channel: Id, message: Id) -> Option<Command> {
+		if !self.can_unpin_hit(channel, message) {
+			self.status = "This message cannot be unpinned with the current access";
+			return None;
+		}
+		let request = self.optimistic_pin(channel, message, false)?;
+		Some(Command::Pin {
+			request,
+			channel,
+			message,
+			pinned: false,
 		})
 	}
 	pub fn prepare_edit(&mut self, channel: Id, message: Id, content: String) -> Option<Command> {
@@ -1403,6 +1444,7 @@ impl crate::State {
 				&& !self.can_open_role_settings(guild)
 				&& !self.can_open_integration_settings(guild)
 				&& !self.can_retain_channel_integrations(guild)
+				&& !self.can_retain_channel_invites(guild)
 				&& !self.can_open_audit_log_settings(guild)
 				&& !self.can_review_guild_applications(guild)
 				&& !self.can_manage_guild(guild)
@@ -1415,7 +1457,9 @@ impl crate::State {
 				}
 				if !self.can_open_member_settings(guild) {
 					self.server_admin.members = None;
-					self.server_admin.revoke_invite_access();
+					if !self.can_retain_channel_invites(guild) {
+						self.server_admin.revoke_invite_access();
+					}
 				}
 				if !self.can_open_role_settings(guild) {
 					self.server_admin.roles = None;

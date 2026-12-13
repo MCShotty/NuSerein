@@ -139,6 +139,9 @@ pub struct Setting {
 	pub suppress_everyone: Option<bool>,
 	pub suppress_roles: Option<bool>,
 	pub hide_muted_channels: Option<bool>,
+	pub notify_highlights: Option<u8>,
+	pub mute_scheduled_events: Option<bool>,
+	pub mobile_push: Option<bool>,
 	pub channels: Vec<(Id, Option<bool>, Option<u8>)>,
 	pub channel_mute_until: Vec<(Id, i64)>,
 }
@@ -235,6 +238,9 @@ impl Preferences {
 			suppress_everyone: Some(false),
 			suppress_roles: Some(false),
 			hide_muted_channels: Some(false),
+			notify_highlights: Some(0),
+			mute_scheduled_events: Some(false),
+			mobile_push: Some(true),
 			channels: Vec::new(),
 			channel_mute_until: Vec::new(),
 		};
@@ -305,6 +311,9 @@ impl State {
 			mute_until: until.filter(|_| muted == Some(true)),
 			suppress_everyone: self.preference_bool(guild, None, "everyone"),
 			suppress_roles: self.preference_bool(guild, None, "roles"),
+			notify_highlights: self.preference_highlights(guild),
+			mute_scheduled_events: self.preference_bool(guild, None, "mute_events"),
+			mobile_push: self.preference_bool(guild, None, "mobile_push"),
 		}
 	}
 	fn guild_notifications_muted(&self, guild: Id) -> Option<bool> {
@@ -342,6 +351,15 @@ impl State {
 		}
 		if let Some(suppress) = options.suppress_roles {
 			setting.suppress_roles = Some(suppress);
+		}
+		if let Some(highlights) = options.notify_highlights {
+			setting.notify_highlights = Some(highlights);
+		}
+		if let Some(mute_events) = options.mute_scheduled_events {
+			setting.mute_scheduled_events = Some(mute_events);
+		}
+		if let Some(mobile_push) = options.mobile_push {
+			setting.mobile_push = Some(mobile_push);
 		}
 		self.read_state.activity.clear_notifications();
 		self.check_notification_capacity()
@@ -1515,6 +1533,11 @@ mod tests {
 			channels: [20, 21]
 				.into_iter()
 				.map(|id| Channel {
+					nsfw: false,
+					last_pin_timestamp: None,
+					topic: None,
+					rate_limit_per_user: 0,
+					user_limit: 0,
 					id: Id(id),
 					guild: Some(Id(1)),
 					kind: 0,
@@ -1612,6 +1635,7 @@ mod tests {
 					hide_muted_channels: None,
 					channel_mute_until: vec![],
 					channels: vec![],
+					..Default::default()
 				}],
 				replace: true,
 			})
@@ -2491,6 +2515,8 @@ mod tests {
 			discriminator: 0,
 		};
 		Message {
+			forward_origin: None,
+			call: None,
 			reply_preview: None,
 			poll: None,
 			sticker_items: Vec::new(),
@@ -2509,6 +2535,7 @@ mod tests {
 			mention_roles: vec![],
 			mention_everyone: false,
 			suppress_notifications: false,
+			tts: false,
 			reactions: Some(vec![]),
 			edited: false,
 			edited_at: None,

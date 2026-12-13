@@ -98,7 +98,11 @@ fn status_bubble(
 		pos2(left + 8.0, banner.bottom() + 8.0),
 		vec2(size.x.max(48.0), size.y),
 	);
-	let fill = theme.card.lerp_to_gamma(Color32::BLACK, 0.3);
+	let fill = if luma(theme.card) > 0.5 {
+		theme.card.lerp_to_gamma(Color32::WHITE, 0.45)
+	} else {
+		theme.card.lerp_to_gamma(Color32::BLACK, 0.28)
+	};
 	let stroke = Stroke::new(1.0, theme.border);
 	let painter = ui.painter();
 	painter.circle(pos2(left + 1.0, bubble.top() - 1.0), 4.0, fill, stroke);
@@ -186,6 +190,70 @@ pub(crate) fn voice_badge(ui: &mut egui::Ui, in_voice: bool, has_status: bool) {
 	}
 }
 
+const EXTERNAL_LINK_KEY: &str = "profiles-external-link-request";
+const SERVER_JUMP_KEY: &str = "profiles-server-jump-request";
+
+pub(crate) fn request_external_link(ctx: &egui::Context, url: String) {
+	ctx.data_mut(|data| data.insert_temp(egui::Id::unique(EXTERNAL_LINK_KEY), url));
+}
+
+pub(crate) fn take_external_link(ctx: &egui::Context) -> Option<String> {
+	ctx.data_mut(|data| data.remove_temp::<String>(egui::Id::unique(EXTERNAL_LINK_KEY)))
+}
+
+pub(crate) fn request_server_jump(ctx: &egui::Context, guild: Id) {
+	ctx.data_mut(|data| data.insert_temp(egui::Id::unique(SERVER_JUMP_KEY), guild.0));
+}
+
+pub(crate) fn take_server_jump(ctx: &egui::Context) -> Option<Id> {
+	ctx.data_mut(|data| data.remove_temp::<u64>(egui::Id::unique(SERVER_JUMP_KEY)))
+		.filter(|id| *id != 0)
+		.map(Id)
+}
+
+/// Renders a custom status with optional custom guild emoji or Unicode emoji without doubling.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn custom_status_row(
+	ui: &mut egui::Ui,
+	avatars: &mut Avatars,
+	demo: bool,
+	emoji: Option<&model::CustomStatusEmoji>,
+	text: Option<&str>,
+	size: f32,
+	color: Color32,
+	wrap: bool,
+) {
+	let text = text.map(str::trim).filter(|s| !s.is_empty());
+	ui.horizontal(|ui| {
+		ui.spacing_mut().item_spacing.x = 4.0;
+		if let Some(emoji) = emoji {
+			if let Some(id) = emoji.id {
+				let edge = (size + 3.0).clamp(14.0, 22.0);
+				if let Some(image) = avatars.custom_emoji(ui.ctx(), id, emoji.animated, edge, demo)
+				{
+					ui.add(image);
+				} else {
+					ui.label(
+						RichText::new(format!(":{}:", emoji.name))
+							.size(size)
+							.color(color),
+					);
+				}
+			} else if !text.is_some_and(|t| t.starts_with(&emoji.name)) {
+				ui.label(RichText::new(&emoji.name).size(size).color(color));
+			}
+		}
+		if let Some(text) = text {
+			let label = egui::Label::new(RichText::new(text).size(size).color(color));
+			if wrap {
+				ui.add(label.wrap());
+			} else {
+				ui.add(label.truncate());
+			}
+		}
+	});
+}
+
 pub(crate) fn server_tag_width(ui: &egui::Ui, tag: Option<&model::ClanTag>) -> f32 {
 	tag.map_or(0.0, |tag| {
 		let text = ui.painter().layout_no_wrap(
@@ -197,14 +265,84 @@ pub(crate) fn server_tag_width(ui: &egui::Ui, tag: Option<&model::ClanTag>) -> f
 	})
 }
 
-pub(crate) fn server_tag(
+fn server_tag_popover(
 	ui: &mut egui::Ui,
 	tag: &model::ClanTag,
+	server_name: Option<&str>,
+	joined: bool,
+	avatars: &mut Avatars,
+	demo: bool,
+) -> Option<Id> {
+	let colors = design::palette(ui);
+	let mut jump = None;
+	ui.set_min_width(200.0);
+	ui.set_max_width(260.0);
+	ui.horizontal(|ui| {
+		ui.spacing_mut().item_spacing.x = 8.0;
+		if tag.badge.is_some() {
+			avatars.show_icon(ui, tag.badge_key(), 24.0, demo, "Server tag badge");
+		}
+		ui.vertical(|ui| {
+			ui.spacing_mut().item_spacing.y = 2.0;
+			ui.label(design::semibold(ui, &tag.tag, 14.0).color(colors.text_strong));
+			let sub = server_name.map_or_else(
+				|| {
+					crate::i18n::translate_args(
+						"profile-server-tag-popover-id",
+						&[("id", &tag.guild.to_string())],
+					)
+				},
+				str::to_owned,
+			);
+			ui.label(RichText::new(sub).size(12.0).color(colors.muted));
+		});
+	});
+	if joined {
+		ui.add_space(8.0);
+		if design::button(
+			ui,
+			&crate::i18n::translate("profile-server-tag-popover-go"),
+			design::ButtonKind::Primary,
+		)
+		.clicked()
+		{
+			jump = Some(tag.guild);
+			ui.close();
+		}
+	}
+	jump
+}
+
+pub(crate) fn server_tag_with_state(
+	ui: &mut egui::Ui,
+	tag: &model::ClanTag,
+	state: Option<&State>,
 	avatars: &mut Avatars,
 	demo: bool,
 ) -> egui::Response {
 	let colors = design::palette(ui);
-	egui::Frame::new()
+	let guild = state.and_then(|state| state.guild(tag.guild));
+	let server_name = guild
+		.map(|g| g.name.as_str())
+		.filter(|name| !name.trim().is_empty());
+	let joined = guild.is_some();
+	let tip = server_name.map_or_else(
+		|| {
+			format!(
+				"{} · {} {}",
+				crate::i18n::translate("profiles-server-tag-server-tag"),
+				crate::i18n::translate("profiles-server-tag-server"),
+				tag.guild
+			)
+		},
+		|name| {
+			format!(
+				"{} · {name}",
+				crate::i18n::translate("profiles-server-tag-server-tag")
+			)
+		},
+	);
+	let response = egui::Frame::new()
 		.fill(colors.raised)
 		.corner_radius(4)
 		.inner_margin(egui::Margin::symmetric(4, 1))
@@ -216,12 +354,15 @@ pub(crate) fn server_tag(
 			ui.add(egui::Label::new(RichText::new(&tag.tag).size(10.0).strong()).selectable(false));
 		})
 		.response
-		.on_hover_text(format!(
-			"{} · {} {}",
-			crate::i18n::translate("profiles-server-tag-server-tag"),
-			crate::i18n::translate("profiles-server-tag-server"),
-			tag.guild
-		))
+		.interact(egui::Sense::click())
+		.on_hover_cursor(egui::CursorIcon::PointingHand)
+		.on_hover_text(tip);
+	egui::Popup::menu(&response).show(|ui| {
+		if let Some(target) = server_tag_popover(ui, tag, server_name, joined, avatars, demo) {
+			request_server_jump(ui.ctx(), target);
+		}
+	});
+	response
 }
 
 pub enum Action {
@@ -245,6 +386,11 @@ pub enum Action {
 	Menu(crate::user_menu::Action),
 	/// The account's badge order and hidden set, confirmed in the customize menu.
 	SaveBadges(model::badges::BadgeSettings),
+	/// Inline private note edited directly on the compact or full profile card.
+	SaveNote {
+		user: Id,
+		note: String,
+	},
 	/// The pencil on the account's own status bubble.
 	EditStatus,
 	/// The trash can on the account's own status bubble.
@@ -260,6 +406,7 @@ pub(crate) fn activity_card(
 	(fill, muted): (Color32, Color32),
 ) {
 	let spotify = is_spotify(activity);
+	let spotify_url = activity.spotify_track_url();
 	egui::Frame::new()
 		.fill(fill)
 		.corner_radius(RADIUS)
@@ -284,6 +431,14 @@ pub(crate) fn activity_card(
 						&crate::i18n::translate("profiles-activity-card-activity-options"),
 					);
 					egui::Popup::menu(&more).show(|ui| {
+						if let Some(url) = &spotify_url
+							&& ui
+								.button(crate::i18n::translate("profiles-activity-listen-spotify"))
+								.clicked()
+						{
+							request_external_link(ui.ctx(), url.clone());
+							ui.close();
+						}
 						if ui
 							.button(crate::i18n::translate(
 								"profiles-activity-card-copy-activity",
@@ -312,14 +467,27 @@ pub(crate) fn activity_card(
 						demo,
 						&format!("{} activity artwork", activity.name),
 					);
+					let artwork_rect = artwork.rect;
+					if let Some(tip) = activity.large_text.as_deref() {
+						artwork.on_hover_text(tip);
+					}
 					if let Some(badge) = &activity.small_image {
 						let rect = Rect::from_center_size(
-							artwork.rect.right_bottom() - Vec2::splat(6.0),
+							artwork_rect.right_bottom() - Vec2::splat(6.0),
 							Vec2::splat(24.0),
 						);
 						ui.painter().circle_filled(rect.center(), 14.0, fill);
 						ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
-							avatars.show_icon(ui, Some(badge.key()), 24.0, demo, "Activity badge");
+							let small = avatars.show_icon(
+								ui,
+								Some(badge.key()),
+								24.0,
+								demo,
+								"Activity badge",
+							);
+							if let Some(tip) = activity.small_text.as_deref() {
+								small.on_hover_text(tip);
+							}
 						});
 					}
 				} else if spotify {
@@ -335,18 +503,34 @@ pub(crate) fn activity_card(
 					};
 					ui.add(egui::Label::new(design::semibold(ui, title, 14.0)).truncate())
 						.on_hover_text(title);
-					for text in [
-						activity.details.as_deref().filter(|_| !spotify),
-						activity.state.as_deref(),
-					]
-					.into_iter()
-					.flatten()
-					{
+					let state_with_party = match (activity.state.as_deref(), activity.party_size) {
+						(Some(state), Some((current, max))) => Some(format!(
+							"{state} ({})",
+							crate::i18n::translate_args(
+								"profiles-activity-party",
+								&[("current", &current.to_string()), ("max", &max.to_string()),],
+							)
+						)),
+						(None, Some((current, max))) => Some(crate::i18n::translate_args(
+							"profiles-activity-party",
+							&[("current", &current.to_string()), ("max", &max.to_string())],
+						)),
+						(Some(state), None) => Some(state.to_owned()),
+						(None, None) => None,
+					};
+					if let Some(details) = activity.details.as_deref().filter(|_| !spotify) {
 						ui.add(
-							egui::Label::new(RichText::new(text).size(12.0).color(muted))
+							egui::Label::new(RichText::new(details).size(12.0).color(muted))
 								.truncate(),
 						)
-						.on_hover_text(text);
+						.on_hover_text(details);
+					}
+					if let Some(state_line) = state_with_party.as_deref() {
+						ui.add(
+							egui::Label::new(RichText::new(state_line).size(12.0).color(muted))
+								.truncate(),
+						)
+						.on_hover_text(state_line);
 					}
 					let now = std::time::SystemTime::now()
 						.duration_since(std::time::UNIX_EPOCH)
@@ -403,6 +587,23 @@ pub(crate) fn activity_card(
 							);
 							ui.label(RichText::new(elapsed).monospace().size(12.0).color(color));
 						});
+					}
+					if let Some(url) = &spotify_url {
+						ui.add_space(4.0);
+						if ui
+							.add(
+								egui::Button::new(
+									RichText::new(crate::i18n::translate(
+										"profiles-activity-listen-spotify",
+									))
+									.size(12.0),
+								)
+								.corner_radius(6),
+							)
+							.clicked()
+						{
+							request_external_link(ui.ctx(), url.clone());
+						}
 					}
 					if activity
 						.ends_at
@@ -592,15 +793,20 @@ fn square_action(ui: &mut egui::Ui, theme: &Theme, icon: Icon, label: &str) -> e
 	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, &label));
 	response.on_hover_text(label)
 }
-/// Server tag chip beside the profile name or username.
+/// Server tag chip beside the profile name or username, clickable to open a server tag popover.
 fn clan_chip(
 	ui: &mut egui::Ui,
 	theme: &Theme,
 	avatars: &mut Avatars,
 	clan: &model::ClanTag,
 	state: &State,
-) {
-	egui::Frame::new()
+) -> Option<Id> {
+	let guild = state.guild(clan.guild);
+	let server_name = guild
+		.map(|g| g.name.as_str())
+		.filter(|name| !name.trim().is_empty());
+	let joined = guild.is_some();
+	let response = egui::Frame::new()
 		.fill(theme.chip)
 		.corner_radius(6)
 		.inner_margin(egui::Margin::symmetric(6, 2))
@@ -610,7 +816,14 @@ fn clan_chip(
 			ui.add(egui::Label::new(RichText::new(&clan.tag).size(12.0).strong()).extend());
 		})
 		.response
+		.interact(egui::Sense::click())
+		.on_hover_cursor(egui::CursorIcon::PointingHand)
 		.on_hover_text(clan_tooltip(state, clan));
+	let mut jump = None;
+	egui::Popup::menu(&response).show(|ui| {
+		jump = server_tag_popover(ui, clan, server_name, joined, avatars, state.demo);
+	});
+	jump
 }
 
 fn clan_tooltip(state: &State, clan: &model::ClanTag) -> String {
@@ -1244,6 +1457,38 @@ pub(crate) fn presence(
 	with_local_activity(state, user, remote)
 }
 
+pub(crate) fn custom_status_emoji(
+	state: &State,
+	user: Id,
+	guild: Option<Id>,
+) -> Option<&model::CustomStatusEmoji> {
+	if let Some(member) = state
+		.members
+		.as_ref()
+		.filter(|list| {
+			guild.is_some()
+				&& list.guild == guild
+				&& list.freshness != model::Freshness::Unavailable
+				&& (state.demo || state.can_view(list.channel))
+		})
+		.and_then(|list| {
+			list.slots
+				.iter()
+				.flatten()
+				.filter_map(|slot| match slot {
+					model::MemberSlot::Person(m) => Some(m),
+					_ => None,
+				})
+				.find(|member| member.user.id == user)
+		}) {
+		member.custom_status_emoji.as_ref()
+	} else {
+		state
+			.presence_for(user)
+			.and_then(|presence| presence.custom_status_emoji.as_ref())
+	}
+}
+
 pub(crate) fn member_presence<'a>(
 	state: &'a State,
 	member: &'a model::Member,
@@ -1458,13 +1703,14 @@ impl Theme {
 	}
 	pub(crate) fn background(&self, rect: Rect) -> egui::Shape {
 		let radius = f32::from(RADIUS);
+		let shadow_alpha = if luma(self.card) > 0.5 { 44 } else { 130 };
 		let mut shapes = vec![
 			egui::Shape::Rect(
 				egui::epaint::Shadow {
 					offset: [0, 8],
 					blur: 24,
 					spread: 0,
-					color: Color32::from_black_alpha(140),
+					color: Color32::from_black_alpha(shadow_alpha),
 				}
 				.as_shape(rect, RADIUS),
 			),
@@ -1510,6 +1756,13 @@ impl Theme {
 		));
 		egui::Shape::Vec(shapes)
 	}
+	/// Sample the card surface color behind a given y-fraction for gradient-matched cutouts.
+	fn surface_at(&self, t: f32) -> Color32 {
+		match self.gradient {
+			Some((top, bottom)) => top.lerp_to_gamma(bottom, t.clamp(0.0, 1.0)),
+			None => self.card,
+		}
+	}
 }
 /// Section title; adds breathing room before every section after the first.
 fn section(ui: &mut egui::Ui, theme: &Theme, count: &mut usize, text: &str, full: bool) {
@@ -1519,15 +1772,10 @@ fn section(ui: &mut egui::Ui, theme: &Theme, count: &mut usize, text: &str, full
 	}
 	*count += 1;
 	if full {
-		ui.label(
-			RichText::new(sentence(&text))
-				.size(13.0)
-				.strong()
-				.color(theme.muted),
-		);
+		ui.label(design::semibold(ui, sentence(&text), 13.0).color(theme.muted));
 		ui.add_space(4.0);
 	} else {
-		ui.label(RichText::new(text).size(12.0).strong().color(theme.muted));
+		ui.label(design::semibold(ui, &text, 12.0).color(theme.muted));
 		ui.add_space(2.0);
 	}
 }
@@ -1574,7 +1822,7 @@ fn mutual_link(ui: &mut egui::Ui, theme: &Theme, icon: Icon, text: String) -> eg
 		vec2(22.0 + galley.size().x, galley.size().y.max(20.0)),
 		egui::Sense::click(),
 	);
-	let color = if response.hovered() {
+	let color = if response.hovered() || response.has_focus() {
 		theme.text
 	} else {
 		theme.muted
@@ -1597,6 +1845,7 @@ fn mutual_link(ui: &mut egui::Ui, theme: &Theme, icon: Icon, text: String) -> eg
 			Stroke::new(1.0, color),
 		);
 	}
+	design::focus_outline(ui, &response, 4);
 	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
 	response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -1610,9 +1859,11 @@ fn mutual_row(
 ) -> egui::Response {
 	let (rect, response) =
 		ui.allocate_exact_size(vec2(ui.available_width(), 44.0), egui::Sense::click());
-	if response.hovered() {
-		ui.painter().rect_filled(rect, 8, theme.chip_hover);
+	if response.hovered() || response.has_focus() {
+		ui.painter()
+			.rect_filled(rect, design::RADIUS_CONTROL, theme.chip_hover);
 	}
+	design::focus_outline(ui, &response, design::RADIUS_CONTROL);
 	let avatar = Rect::from_min_size(
 		pos2(rect.left() + 8.0, rect.center().y - 16.0),
 		Vec2::splat(32.0),
@@ -1719,6 +1970,7 @@ fn mutuals_panel(
 			ui.set_max_height(bounds.height());
 			ui.style_mut().interaction.selectable_labels = false;
 			ui.visuals_mut().override_text_color = Some(theme.text);
+			let shadow_alpha = if luma(theme.card) > 0.5 { 44 } else { 130 };
 			egui::Frame::new()
 				.fill(theme.card)
 				.stroke(Stroke::new(1.0, theme.border))
@@ -1727,7 +1979,7 @@ fn mutuals_panel(
 					offset: [0, 8],
 					blur: 24,
 					spread: 0,
-					color: Color32::from_black_alpha(140),
+					color: Color32::from_black_alpha(shadow_alpha),
 				})
 				.show(ui, |ui| {
 					ui.set_width(mutuals_width);
@@ -1741,18 +1993,12 @@ fn mutuals_panel(
 						})
 						.show(ui, |ui| {
 							ui.horizontal(|ui| {
-								ui.label(
-									RichText::new(crate::i18n::translate(title))
-										.size(15.0)
-										.strong(),
-								);
+								ui.label(design::semibold(ui, crate::i18n::translate(title), 15.0));
 								ui.with_layout(
 									egui::Layout::right_to_left(egui::Align::Center),
 									|ui| {
 										ui.label(
-											RichText::new(count.to_string())
-												.size(14.0)
-												.strong()
+											design::semibold(ui, count.to_string(), 14.0)
 												.color(theme.muted),
 										);
 									},
@@ -1896,26 +2142,35 @@ fn connection_icons(
 		if connection.verified {
 			tip.push_str(" ✓");
 		}
+		for (meta_key, meta_value) in &connection.metadata {
+			tip.push('\n');
+			tip.push_str(meta_key);
+			tip.push_str(": ");
+			tip.push_str(meta_value);
+		}
 		let response = if named {
-			// Full profile: a brand tile, the account name and an outbound arrow per row.
+			// Full profile: a brand tile, the account name, verified badge, and metadata pills.
 			let name = ui.painter().layout_no_wrap(
 				connection.name.clone(),
 				egui::FontId::proportional(15.0),
 				theme.text,
 			);
+			let verified_w = if connection.verified { 18.0 } else { 0.0 };
 			let arrow = if url.is_some() { 22.0 } else { 0.0 };
-			let width = (40.0 + name.size().x + arrow).min(row_width);
+			let width = (40.0 + name.size().x + verified_w + arrow).min(row_width);
 			let (rect, response) = ui.allocate_exact_size(vec2(width, 32.0), sense);
 			let tile = Rect::from_min_size(rect.min, Vec2::splat(32.0));
-			ui.painter().rect_filled(tile, 8, Color32::WHITE);
-			icons::paint(
-				ui.painter(),
-				icon,
-				tile.shrink(6.0),
-				design::builtin_colors(false, design::Variant::Standard).text_strong,
+			ui.painter().rect(
+				tile,
+				design::RADIUS_CONTROL,
+				theme.chip,
+				Stroke::new(1.0, theme.border),
+				egui::StrokeKind::Inside,
 			);
+			icons::paint(ui.painter(), icon, tile.shrink(6.0), theme.text);
+			design::focus_outline(ui, &response, design::RADIUS_CONTROL);
 			let text = pos2(tile.right() + 8.0, rect.center().y - name.size().y * 0.5);
-			let name_right = (text.x + name.size().x).min(rect.right() - arrow);
+			let name_right = (text.x + name.size().x).min(rect.right() - verified_w - arrow);
 			if response.hovered() && url.is_some() {
 				ui.painter().hline(
 					text.x..=name_right,
@@ -1929,12 +2184,25 @@ fn connection_icons(
 					rect.y_range(),
 				))
 				.galley(text, name, theme.text);
+			let mut cursor_x = name_right + 6.0;
+			if connection.verified {
+				icons::paint(
+					ui.painter(),
+					Icon::Check,
+					Rect::from_center_size(
+						pos2(cursor_x + 6.0, rect.center().y),
+						Vec2::splat(13.0),
+					),
+					design::palette(ui).positive,
+				);
+				cursor_x += verified_w;
+			}
 			if url.is_some() {
 				icons::paint(
 					ui.painter(),
 					Icon::External,
 					Rect::from_center_size(
-						pos2(name_right + 12.0, rect.center().y),
+						pos2(cursor_x + 6.0, rect.center().y),
 						Vec2::splat(14.0),
 					),
 					theme.muted,
@@ -1942,12 +2210,75 @@ fn connection_icons(
 			}
 			response
 		} else {
-			let (rect, response) = ui.allocate_exact_size(Vec2::splat(36.0), sense);
-			if response.hovered() {
-				ui.painter()
-					.circle_filled(rect.center(), 18.0, theme.chip_hover);
+			// Compact popout: bounded chip with brand icon, account name, verified badge, and first metadata summary.
+			let name = ui.painter().layout_no_wrap(
+				connection.name.clone(),
+				egui::FontId::proportional(12.5),
+				theme.text,
+			);
+			let meta_galley = connection.metadata.first().map(|(k, v)| {
+				ui.painter().layout_no_wrap(
+					format!("{k}: {v}"),
+					egui::FontId::proportional(11.0),
+					theme.muted,
+				)
+			});
+			let verified_w = if connection.verified { 15.0 } else { 0.0 };
+			let meta_w = meta_galley.as_ref().map_or(0.0, |g| g.size().x + 10.0);
+			let width = (28.0 + name.size().x + verified_w + meta_w + 8.0).min(row_width);
+			let (rect, response) = ui.allocate_exact_size(vec2(width, 28.0), sense);
+			let fill = if response.hovered() {
+				theme.chip_hover
+			} else {
+				theme.chip
+			};
+			ui.painter().rect_filled(rect, 6.0, fill);
+			icons::paint(
+				ui.painter(),
+				icon,
+				Rect::from_center_size(
+					pos2(rect.left() + 14.0, rect.center().y),
+					Vec2::splat(16.0),
+				),
+				theme.text,
+			);
+			let mut cursor_x = rect.left() + 26.0;
+			let name_right = (cursor_x + name.size().x).min(rect.right() - verified_w - 6.0);
+			ui.painter()
+				.with_clip_rect(Rect::from_x_y_ranges(
+					cursor_x..=name_right.max(cursor_x),
+					rect.y_range(),
+				))
+				.galley(
+					pos2(cursor_x, rect.center().y - name.size().y * 0.5),
+					name,
+					theme.text,
+				);
+			cursor_x = name_right + 4.0;
+			if connection.verified {
+				icons::paint(
+					ui.painter(),
+					Icon::Check,
+					Rect::from_center_size(
+						pos2(cursor_x + 5.0, rect.center().y),
+						Vec2::splat(11.0),
+					),
+					design::palette(ui).positive,
+				);
+				cursor_x += verified_w;
 			}
-			icons::paint(ui.painter(), icon, rect.shrink(7.0), theme.text);
+			if let Some(meta) = meta_galley
+				&& cursor_x + 12.0 < rect.right() - 6.0
+			{
+				let meta_right = (cursor_x + meta.size().x).min(rect.right() - 6.0);
+				ui.painter()
+					.with_clip_rect(Rect::from_x_y_ranges(cursor_x..=meta_right, rect.y_range()))
+					.galley(
+						pos2(cursor_x, rect.center().y - meta.size().y * 0.5),
+						meta,
+						theme.muted,
+					);
+			}
 			response
 		};
 		response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, &tip));
@@ -1958,6 +2289,25 @@ fn connection_icons(
 				.clicked()
 		{
 			*opening = Some(url);
+		}
+		if named && !connection.metadata.is_empty() {
+			ui.horizontal_wrapped(|ui| {
+				ui.add_space(40.0);
+				ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+				for (meta_key, meta_value) in &connection.metadata {
+					egui::Frame::new()
+						.fill(theme.chip)
+						.corner_radius(6)
+						.inner_margin(egui::Margin::symmetric(6, 2))
+						.show(ui, |ui| {
+							ui.label(
+								RichText::new(format!("{meta_key}: {meta_value}"))
+									.size(11.0)
+									.color(theme.muted),
+							);
+						});
+				}
+			});
 		}
 	};
 	if named {
@@ -2475,6 +2825,8 @@ pub(crate) fn profile_opener_id() -> egui::Id {
 pub struct ProfileSession {
 	/// This account's own custom status, which presence updates never carry for itself.
 	pub(crate) own_status: String,
+	/// This account's own custom status emoji, mirrored from MessagingUi::own_presence.
+	pub(crate) own_status_emoji: Option<model::CustomStatusEmoji>,
 	open: Option<User>,
 	anchor: Option<(Id, Pos2)>,
 	trigger: Option<Rect>,
@@ -2492,6 +2844,10 @@ pub struct ProfileSession {
 	full_tab: FullTab,
 	/// The one automatic note read made for the open card, so a failure is not retried.
 	note_requested: Option<(u64, Id)>,
+	/// Inline private note editor state scoped to `(generation, user)`.
+	note_target: Option<(u64, Id)>,
+	note_draft: String,
+	note_dirty: bool,
 	/// The person under the pointer this frame and whether they are pressed, for preloading.
 	hovered: Option<(Id, bool)>,
 	/// Badge customize menu and directory over the open card.
@@ -2510,6 +2866,9 @@ impl ProfileSession {
 		self.message_ime = false;
 		self.bio_identity = None;
 		self.bio_revealed = 0;
+		self.note_target = None;
+		self.note_draft = String::new();
+		self.note_dirty = false;
 	}
 
 	fn reconcile_card_input(&mut self, generation: u64, user: Id) {
@@ -2824,7 +3183,7 @@ fn message_input(
 							rect.center(),
 							button / 2.0,
 							if response.hovered() {
-								colors.accent.gamma_multiply(0.85)
+								colors.accent.gamma_multiply(1.12)
 							} else {
 								colors.accent
 							},
@@ -2846,6 +3205,7 @@ fn message_input(
 						.clone()
 						.on_hover_cursor(egui::CursorIcon::PointingHand);
 				}
+				design::focus_outline(ui, &response, (button / 2.0) as u8);
 				response.widget_info(|| {
 					egui::WidgetInfo::labeled(egui::Role::Button, can_send, &label)
 				});
@@ -2862,7 +3222,7 @@ fn message_input(
 	} else if !state.can_open_user_dm(user) && !state.user_action_pending() {
 		Some((
 			crate::i18n::translate("profiles-message-offline"),
-			theme.text,
+			theme.muted,
 		))
 	} else if length + 200 > client_core::MAX_CONTENT {
 		Some((
@@ -2877,7 +3237,9 @@ fn message_input(
 		None
 	};
 	if let Some((text, color)) = hint {
-		design::truncated_label(ui, RichText::new(text).size(11.0).color(color));
+		ui.add_space(4.0);
+		design::truncated_label(ui, RichText::new(text).size(11.5).color(color));
+		ui.add_space(4.0);
 	}
 	session.message_height = ui.cursor().top() - top;
 	// TextEdit caps Unicode characters, which also bounds UTF-8 bytes to four per character.
@@ -3051,6 +3413,7 @@ pub fn show_with_session(
 	let menu_id = egui::Id::unique(("user-profile-more", user.id));
 	// A menu that was already open owns Escape and clicks on its own items this frame.
 	let menu_open = egui::Popup::is_id_open(ui.ctx(), menu_id);
+	let popup_open = egui::Popup::is_any_open(ui.ctx());
 	// The mutuals side panel stays open across frames until toggled, dismissed or navigated.
 	let mutuals_id = egui::Id::unique(("profile-mutuals", user.id));
 	let mut mutuals = ui.ctx().data(|d| d.get_temp::<Mutuals>(mutuals_id));
@@ -3232,10 +3595,11 @@ pub fn show_with_session(
 				}));
 			}
 		}
+		let cutout = theme.surface_at(0.18);
 		ui.painter().circle_filled(
 			avatar_rect.center(),
 			avatar_size * 0.5 + AVATAR_RING,
-			theme.card,
+			cutout,
 		);
 		let pointer_on_presence = pointer_on_presence(
 			status,
@@ -3293,16 +3657,34 @@ pub fn show_with_session(
 			}
 		});
 		if let Some(status) = status {
-			presence_badge(ui, avatar_rect, status, clients, theme.card);
+			presence_badge(ui, avatar_rect, status, clients, cutout);
 		}
 		// Discord shows the custom status as a thought bubble beside the avatar.
 		let own = state.user.as_ref().is_some_and(|own| own.id == user.id);
-		let thought = if own {
-			(!session.own_status.trim().is_empty()).then(|| session.own_status.clone())
+		let status_emoji = if own {
+			session.own_status_emoji.as_ref()
 		} else {
-			custom
-				.filter(|text| !text.trim().is_empty())
-				.map(str::to_owned)
+			custom_status_emoji(state, user.id, guild)
+		};
+		let raw_thought = if own {
+			(!session.own_status.trim().is_empty()).then_some(session.own_status.as_str())
+		} else {
+			custom.filter(|text| !text.trim().is_empty())
+		};
+		let thought = match (status_emoji, raw_thought) {
+			(Some(emoji), Some(text)) if emoji.id.is_none() && !text.starts_with(&emoji.name) => {
+				Some(format!("{} {text}", emoji.name))
+			}
+			(Some(emoji), Some(text)) if emoji.id.is_some() => {
+				Some(format!(":{}: {text}", emoji.name))
+			}
+			(Some(emoji), None) => Some(if emoji.id.is_some() {
+				format!(":{}:", emoji.name)
+			} else {
+				emoji.name.clone()
+			}),
+			(_, Some(text)) => Some(text.to_owned()),
+			(None, None) => None,
 		};
 		let mut header_bottom = avatar_rect.bottom();
 		if let Some(text) = thought.as_deref()
@@ -3513,8 +3895,10 @@ pub fn show_with_session(
 									}
 								},
 							);
-							if let Some(clan) = clan.filter(|_| !full) {
-								clan_chip(ui, &theme, avatars, clan, state);
+							if let Some(clan) = clan.filter(|_| !full)
+								&& let Some(target) = clan_chip(ui, &theme, avatars, clan, state)
+							{
+								action = Some(Action::Server(target));
 							}
 						});
 						let mut identity = Vec::new();
@@ -3543,8 +3927,11 @@ pub fn show_with_session(
 							ui.horizontal_wrapped(|ui| {
 								ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
 								ui.label(RichText::new(identity.join(" • ")).size(15.0));
-								if let Some(clan) = clan {
-									clan_chip(ui, &theme, avatars, clan, state);
+								if let Some(clan) = clan
+									&& let Some(target) =
+										clan_chip(ui, &theme, avatars, clan, state)
+								{
+									action = Some(Action::Server(target));
 								}
 								for badge in &icon_badges {
 									let response = crate::badges::badge_icon(
@@ -3893,7 +4280,7 @@ pub fn show_with_session(
 											ui.label(RichText::new(since).size(body));
 										});
 									}
-									if full && !data.connections.is_empty() {
+									if !data.connections.is_empty() {
 										section(
 											ui,
 											&theme,
@@ -3909,7 +4296,7 @@ pub fn show_with_session(
 											full,
 										);
 									}
-									// Discord keeps the private note at the bottom of the profile.
+									// Discord keeps the private note editable inline at the bottom of the profile.
 									if !own && !user.webhook && !data.private {
 										section(
 											ui,
@@ -3918,38 +4305,80 @@ pub fn show_with_session(
 											"profiles-show-note",
 											full,
 										);
-										let note = state
-											.user_note(user.id)
-											.filter(|note| !note.trim().is_empty());
-										let text = note.map_or_else(
-											|| {
+										if crate::streamer_mode::hiding_personal(ui.ctx()) {
+											ui.label(
 												RichText::new(crate::i18n::translate(
-													"profiles-show-note-hint",
+													"streamer-mode-hidden-personal",
 												))
-												.color(theme.muted)
-											},
-											RichText::new,
-										);
-										let enabled = actions_enabled(state);
-										let response = ui
-											.add(egui::Label::new(text.size(body)).wrap().sense(
-												if enabled {
-													egui::Sense::click()
-												} else {
-													egui::Sense::hover()
-												},
-											))
-											.on_hover_text(crate::i18n::translate(
-												"profiles-show-note-only-you",
-											));
-										if enabled
-											&& response
-												.on_hover_cursor(egui::CursorIcon::PointingHand)
-												.clicked()
-										{
-											action = Some(Action::Menu(
-												crate::user_menu::Action::Note(user.clone()),
-											));
+												.size(body)
+												.color(theme.muted),
+											);
+										} else {
+											let key = (state.generation, user.id);
+											let remote_note =
+												state.user_note(user.id).unwrap_or("");
+											if session.note_target != Some(key) {
+												session.note_target = Some(key);
+												session.note_draft = remote_note.to_owned();
+												session.note_dirty = false;
+											} else if !session.note_dirty
+												&& session.note_draft != remote_note
+											{
+												session.note_draft = remote_note.to_owned();
+											}
+											let enabled = actions_enabled(state);
+											let enter_pressed = ui.input_mut(|input| {
+												!input.modifiers.shift
+													&& input.key_pressed(egui::Key::Enter)
+											});
+											let response = ui
+												.add_enabled(
+													enabled,
+													egui::TextEdit::multiline(
+														&mut session.note_draft,
+													)
+													.id_salt(("profile-inline-note", user.id, full))
+													.desired_width(f32::INFINITY)
+													.desired_rows(2)
+													.char_limit(256)
+													.font(egui::FontId::proportional(body))
+													.text_color(theme.text)
+													.hint_text(
+														crate::i18n::translate(
+															"profile-note-placeholder",
+														),
+													),
+												)
+												.on_hover_text(crate::i18n::translate(
+													"profiles-show-note-only-you",
+												));
+											if response.changed() {
+												session.note_dirty = true;
+											}
+											let submit_enter =
+												response.has_focus() && enter_pressed && enabled;
+											if submit_enter {
+												// Trim trailing newline inserted by Enter.
+												while session.note_draft.ends_with('\n')
+													|| session.note_draft.ends_with('\r')
+												{
+													session.note_draft.pop();
+												}
+												response.surrender_focus();
+											}
+											if enabled
+												&& session.note_dirty && (submit_enter
+												|| response.lost_focus())
+											{
+												session.note_dirty = false;
+												let trimmed = session.note_draft.trim().to_owned();
+												if trimmed != remote_note {
+													action = Some(Action::SaveNote {
+														user: user.id,
+														note: trimmed,
+													});
+												}
+											}
 										}
 									}
 								}
@@ -4019,14 +4448,16 @@ pub fn show_with_session(
 			paint_collectibles(ui, avatars, data, rect, frame_back, full, state.demo);
 		}
 	};
-	let rect = if full {
+	let (rect, modal_allows_escape) = if full {
 		let id = egui::Id::unique("user-profile-full");
 		let modal = egui::Modal::new(id)
 			.backdrop_color(crate::dialog::backdrop(ui.ctx()))
 			.frame(
 				egui::Frame::new()
 					.fill(colors.sidebar)
-					.corner_radius(12)
+					.stroke(Stroke::new(1.0, colors.border))
+					.shadow(ui.visuals().window_shadow)
+					.corner_radius(design::RADIUS_MODAL)
 					.inner_margin(24),
 			)
 			.show(ui.ctx(), |ui| {
@@ -4115,14 +4546,14 @@ pub fn show_with_session(
 				ui.ctx().request_discard("full profile layout settling");
 			}
 		}
-		modal.response.rect
+		(modal.response.rect, modal.is_top_modal)
 	} else {
 		let x = if anchor.x + 12.0 + width <= bounds.right() {
 			anchor.x + 12.0
 		} else {
 			(anchor.x - 12.0 - width).max(bounds.left())
 		};
-		egui::Area::new(egui::Id::unique("user-profile-popout"))
+		let rect = egui::Area::new(egui::Id::unique("user-profile-popout"))
 			.kind(egui::UiKind::Popup)
 			.order(egui::Order::Foreground)
 			.fixed_pos(pos2(x, (anchor.y - 40.0).max(bounds.top())))
@@ -4130,7 +4561,13 @@ pub fn show_with_session(
 			.interactable(true)
 			.show(ui.ctx(), |ui| card(ui, avatars))
 			.response
-			.rect
+			.rect;
+		let server_settings_layer =
+			egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("server-settings"));
+		let allowed = ui.ctx().memory(|m| {
+			m.top_modal_layer().is_none() || m.top_modal_layer() == Some(server_settings_layer)
+		});
+		(rect, allowed)
 	};
 	session.full_tab = full_tab;
 	action = action.or(panel_action);
@@ -4213,8 +4650,10 @@ pub fn show_with_session(
 	}) {
 		mutuals = None;
 	}
+	let can_escape = modal_allows_escape && !popup_open && !egui::Popup::is_any_open(ui.ctx());
 	// Escape closes the side panel before the card.
-	let panel_escape = mutuals.is_some()
+	let panel_escape = can_escape
+		&& mutuals.is_some()
 		&& ui
 			.ctx()
 			.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
@@ -4228,7 +4667,8 @@ pub fn show_with_session(
 		None => d.remove::<Mutuals>(mutuals_id),
 	});
 	// Escape closes an open badge menu before the card.
-	let badge_escape = badge_panels
+	let badge_escape = can_escape
+		&& badge_panels
 		&& !panel_escape
 		&& ui
 			.ctx()
@@ -4236,7 +4676,8 @@ pub fn show_with_session(
 	if badge_escape {
 		session.badges.close_top();
 	}
-	let escape = opening.is_none()
+	let escape = can_escape
+		&& opening.is_none()
 		&& !menu_open
 		&& !panel_escape
 		&& !badge_escape
@@ -4361,6 +4802,7 @@ pub fn synthetic(user: &User, guild: Option<Id>) -> model::UserProfile {
             id: "1".into(),
             name: "synthetic-profile".into(),
             verified: true,
+            metadata: Vec::new(),
         }],
 		mutual_guilds: guild
             .map(|id| vec![model::ProfileGuild { id, nick: None }])
@@ -5139,6 +5581,7 @@ mod tests {
 				id: i.to_string(),
 				name: format!("synthetic-profile-{i}"),
 				verified: true,
+				metadata: Vec::new(),
 			})
 			.collect();
 		data.mutual_guilds = (0..6)
@@ -5216,6 +5659,7 @@ mod tests {
 				nick: None,
 				status: Some("idle".into()),
 				custom_status: Some("Server status".into()),
+				custom_status_emoji: None,
 				activities: vec![],
 				clients: model::ClientPlatforms::default(),
 			}))],
@@ -5224,6 +5668,7 @@ mod tests {
 			user: user.id,
 			status: Some("online".into()),
 			custom_status: Some("Direct status".into()),
+			custom_status_emoji: None,
 			activities: vec![],
 			clients: model::ClientPlatforms::default(),
 		});
@@ -5623,6 +6068,7 @@ mod tests {
 						nick: None,
 						status: Some("online".into()),
 						custom_status: cached.map(str::to_owned),
+						custom_status_emoji: None,
 						activities: vec![],
 						clients: model::ClientPlatforms::default(),
 					}))],
@@ -5978,5 +6424,233 @@ mod tests {
 		let top = pos2(center.x, phone_body(center, radius).top() - ring * 0.5);
 		assert!(!presence_badge_rect(avatar, false).contains(top));
 		assert!(presence_badge_rect(avatar, true).contains(top));
+	}
+
+	#[test]
+	fn wave_d_compact_popout_renders_connections_metadata_party_size_spotify_and_redacts_notes() {
+		fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
+			match shape {
+				egui::Shape::Text(text) => out.push(text.galley.job.text.clone()),
+				egui::Shape::Vec(shapes) => {
+					for shape in shapes {
+						collect(shape, out);
+					}
+				}
+				_ => {}
+			}
+		}
+		let mut state = test_support::demo_state();
+		let user = test_support::message(1, Id(22)).author;
+		let mut data = synthetic(&user, Some(Id(10)));
+		data.connections = vec![model::ProfileConnection {
+			kind: "github".into(),
+			id: "42".into(),
+			name: "wave-d-dev".into(),
+			verified: true,
+			metadata: vec![("Repositories".into(), "17".into())],
+		}];
+		state.direct_presences.push(model::MemberPresence {
+			user: user.id,
+			status: Some("online".into()),
+			custom_status: Some("Building Wave D".into()),
+			custom_status_emoji: Some(model::CustomStatusEmoji::unicode("🚀")),
+			activities: vec![
+				model::RichActivity {
+					kind: 0,
+					name: "Synthetic Quest".into(),
+					details: Some("Boss Raid".into()),
+					state: Some("In a party".into()),
+					image: None,
+					small_image: None,
+					large_text: Some("Obsidian Citadel".into()),
+					small_text: Some("Heroic".into()),
+					party_size: Some((2, 4)),
+					sync_id: None,
+					started_at: None,
+					ends_at: None,
+				},
+				model::RichActivity {
+					kind: 2,
+					name: "Spotify".into(),
+					details: Some("Synthwave".into()),
+					state: Some("Artist".into()),
+					image: None,
+					small_image: None,
+					large_text: None,
+					small_text: None,
+					party_size: None,
+					sync_id: Some("4cOdK2wGLETKBW3PvgPWqT".into()),
+					started_at: None,
+					ends_at: None,
+				},
+			],
+			clients: model::ClientPlatforms::default(),
+		});
+		let view = ProfileView {
+			user: user.id,
+			guild: None,
+			request: 1,
+			loading: false,
+			error: None,
+			data: Some(data),
+		};
+		let ctx = egui::Context::default();
+		design::apply(&ctx);
+		let mut avatars = Avatars::default();
+		let mut cache = FormatCache::default();
+		let render_labels =
+			|state: &State, hide_personal: bool, avatars: &mut Avatars, cache: &mut FormatCache| {
+				let mut labels = Vec::new();
+				let mut opening = None;
+				for _ in 0..2 {
+					labels.clear();
+					let output = ctx.run_ui(input(vec2(520.0, 1080.0), vec![]), |ui| {
+						crate::streamer_mode::sync_ctx(ui.ctx(), hide_personal, false);
+						show(
+							ui,
+							&user,
+							Some(&view),
+							state,
+							avatars,
+							&mut opening,
+							cache,
+							true,
+							pos2(20.0, 20.0),
+						);
+					});
+					for shape in &output.shapes {
+						collect(&shape.shape, &mut labels);
+					}
+					output.drop_without_applying_deltas();
+				}
+				labels
+			};
+		let strip_bidi = |s: &str| s.replace(['\u{2068}', '\u{2069}'], "");
+
+		let labels = render_labels(&state, false, &mut avatars, &mut cache);
+		assert!(
+			labels.iter().any(|t| t == "CONNECTIONS"),
+			"compact popout should show CONNECTIONS header: {labels:?}"
+		);
+		assert!(
+			labels.iter().any(|t| t.contains("wave-d-dev")),
+			"{labels:?}"
+		);
+		assert!(labels.iter().any(|t| t.contains("17")), "{labels:?}");
+		assert!(
+			labels.iter().any(|t| strip_bidi(t).contains("2 of 4")),
+			"{labels:?}"
+		);
+
+		// When Spotify is the primary expanded activity, render the Listen on Spotify handoff button.
+		if let Some(presence) = state
+			.direct_presences
+			.iter_mut()
+			.find(|p| p.user == user.id)
+		{
+			presence.activities.reverse();
+		}
+		let spotify_labels = render_labels(&state, false, &mut avatars, &mut cache);
+		assert!(
+			spotify_labels
+				.iter()
+				.any(|t| t.contains("Listen on Spotify")),
+			"{spotify_labels:?}"
+		);
+
+		// With Streamer Mode personal-info redaction active, inline note box is replaced with hidden notice.
+		let redacted_labels = render_labels(&state, true, &mut avatars, &mut cache);
+		assert!(
+			redacted_labels
+				.iter()
+				.any(|t| t.contains("Hidden in Streamer Mode")),
+			"{redacted_labels:?}"
+		);
+	}
+
+	#[test]
+	fn profile_escape_respects_popups_and_foreground_modals() {
+		let ctx = egui::Context::default();
+		let state = test_support::demo_state();
+		let user = state.user.clone().unwrap();
+		let mut images = Avatars::default();
+		let mut opening = None;
+		let mut formatted = FormatCache::default();
+		let anchor = pos2(100.0, 100.0);
+		let escape = egui::Event::Key {
+			key: egui::Key::Escape,
+			physical_key: None,
+			pressed: true,
+			repeat: false,
+			modifiers: egui::Modifiers::NONE,
+		};
+
+		// An open popup owns Escape before the profile popout.
+		let popup_id = egui::Id::unique("synthetic-profile-popup");
+		egui::Popup::open_id(&ctx, popup_id);
+		let mut action = None;
+		let output = ctx.run_ui(input(vec2(1000.0, 900.0), vec![escape.clone()]), |ui| {
+			action = show(
+				ui,
+				&user,
+				None,
+				&state,
+				&mut images,
+				&mut opening,
+				&mut formatted,
+				true,
+				anchor,
+			);
+		});
+		output.drop_without_applying_deltas();
+		assert!(
+			action.is_none(),
+			"profile popout must not close on Escape while a popup is open"
+		);
+		egui::Popup::close_id(&ctx, popup_id);
+
+		// A foreground modal above the profile popout owns Escape first.
+		let modal_id = egui::Id::unique("synthetic-profile-foreground-modal");
+		let output = ctx.run_ui(input(vec2(1000.0, 900.0), vec![]), |ui| {
+			egui::Modal::new(modal_id).show(ui.ctx(), |ui| {
+				ui.label("Foreground modal");
+			});
+			let _ = show(
+				ui,
+				&user,
+				None,
+				&state,
+				&mut images,
+				&mut opening,
+				&mut formatted,
+				true,
+				anchor,
+			);
+		});
+		output.drop_without_applying_deltas();
+		let mut modal_closed = false;
+		let output = ctx.run_ui(input(vec2(1000.0, 900.0), vec![escape]), |ui| {
+			let modal = egui::Modal::new(modal_id).show(ui.ctx(), |ui| {
+				ui.label("Foreground modal");
+			});
+			action = show(
+				ui,
+				&user,
+				None,
+				&state,
+				&mut images,
+				&mut opening,
+				&mut formatted,
+				true,
+				anchor,
+			);
+			modal_closed = modal.should_close();
+		});
+		output.drop_without_applying_deltas();
+		assert!(modal_closed);
+		assert!(
+			action.is_none(),
+			"profile popout must not steal Escape from a foreground modal"
+		);
 	}
 }

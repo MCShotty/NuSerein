@@ -544,6 +544,11 @@ mod tests {
 	}
 	fn channel(id: u64, parent: Option<Id>, kind: u8) -> Channel {
 		Channel {
+			nsfw: false,
+			last_pin_timestamp: None,
+			topic: None,
+			rate_limit_per_user: 0,
+			user_limit: 0,
 			id: Id(id),
 			guild: Some(Id(10)),
 			parent_id: parent,
@@ -632,6 +637,7 @@ mod tests {
 			roles: vec![],
 			status: None,
 			custom_status: None,
+			custom_status_emoji: None,
 			activities: vec![],
 			clients: Default::default(),
 		};
@@ -711,6 +717,7 @@ mod tests {
 			roles: vec![],
 			status: Some("online".into()),
 			custom_status: None,
+			custom_status_emoji: None,
 			activities: vec![],
 			clients: Default::default(),
 		};
@@ -826,6 +833,7 @@ mod tests {
 					boost_progress_visible: model::Patch::Absent,
 					boost_tier_override: model::Patch::Absent,
 					boost_game_servers: model::Patch::Absent,
+					features_mask: model::Patch::Absent,
 					id: Id(10),
 					name: Patch::Value("Renamed".into()),
 					icon: Patch::Absent,
@@ -911,6 +919,7 @@ mod tests {
 				boost_progress_visible: model::Patch::Absent,
 				boost_tier_override: model::Patch::Absent,
 				boost_game_servers: model::Patch::Absent,
+				features_mask: model::Patch::Absent,
 				id: Id(10),
 				name: Patch::Value("Fresh server name".into()),
 				icon: Patch::Absent,
@@ -1060,6 +1069,7 @@ mod tests {
 			roles: vec![Id(11)],
 			status: None,
 			custom_status: None,
+			custom_status_emoji: None,
 			activities: vec![],
 			clients: Default::default(),
 		}

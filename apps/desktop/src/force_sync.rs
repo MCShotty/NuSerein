@@ -2598,6 +2598,7 @@ mod tests {
 				content: model::Patch::Value("Current content".into()),
 				mentions: model::Patch::Absent,
 				edited: model::Patch::Absent,
+				call: model::Patch::Absent,
 				embeds: model::Patch::Absent,
 				embeds_suppressed: model::Patch::Absent,
 				attachments: model::Patch::Absent,
@@ -2964,6 +2965,7 @@ mod tests {
 			roles: vec![],
 			status: None,
 			custom_status: None,
+			custom_status_emoji: None,
 			activities: vec![],
 			clients: Default::default(),
 		};
@@ -3201,6 +3203,7 @@ mod tests {
 			roles: vec![],
 			status: None,
 			custom_status: None,
+			custom_status_emoji: None,
 			activities: vec![],
 			clients: Default::default(),
 		};
@@ -3286,6 +3289,7 @@ mod tests {
 				roles: vec![],
 				status: None,
 				custom_status: None,
+				custom_status_emoji: None,
 				activities: vec![],
 				clients: Default::default(),
 			}],

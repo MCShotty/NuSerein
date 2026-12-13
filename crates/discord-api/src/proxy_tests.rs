@@ -338,6 +338,7 @@ async fn upload_honors_proxy_pause_and_rebuilds_on_route_change_without_credenti
 			content: String::new(),
 			nonce: "synthetic-upload".into(),
 			reply: None,
+			tts: false,
 		};
 		let event = timeout(
 			Duration::from_secs(5),

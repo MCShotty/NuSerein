@@ -110,13 +110,22 @@ impl DiscordApi {
 					.integration_snapshot(guild, *integrations, *webhooks, scope)
 					.await;
 			}
-			Action::CreateWebhook { channel, name, .. } => {
+			Action::CreateWebhook {
+				channel,
+				name,
+				avatar,
+				..
+			} => {
 				self.integration_channel(guild, *channel).await?;
+				let mut body = json!({"name":name});
+				if let Some(data) = avatar {
+					body["avatar"] = json!(data);
+				}
 				let bytes = self
 					.request_limited(
 						Method::POST,
 						&format!("/channels/{channel}/webhooks"),
-						Some(json!({"name":name})),
+						Some(body),
 						64 * 1024,
 					)
 					.await
@@ -125,6 +134,7 @@ impl DiscordApi {
 				if value.kind != 1
 					|| value.channel != Some(*channel)
 					|| value.name.as_ref() != Some(name)
+					|| (avatar.is_some() && value.avatar.is_none())
 				{
 					return Err(Failure::Ambiguous);
 				}
@@ -479,7 +489,7 @@ mod tests {
 			});
 			let page=api.server_integration_action(Id(2),&Action::Load { channel: None,integrations:true,webhooks:false}).await.unwrap(); assert!(page.webhooks.is_none());
 			let page=api.server_integration_action(Id(2),&Action::Load {channel:scope,integrations:false,webhooks:true}).await.unwrap(); assert_eq!(page.channel,scope);
-			let page=api.server_integration_action(Id(2),&Action::CreateWebhook { scope,channel:Id(4),name:"Builds".into()}).await.unwrap(); assert_eq!(page.webhooks.unwrap()[0].id,Id(3));
+			let page=api.server_integration_action(Id(2),&Action::CreateWebhook { scope,channel:Id(4),name:"Builds".into(),avatar:None}).await.unwrap(); assert_eq!(page.webhooks.unwrap()[0].id,Id(3));
 			let page=api.server_integration_action(Id(2),&Action::EditWebhook { scope,webhook:Id(3),channel:Id(4),name:"Releases".into()}).await.unwrap(); assert_eq!(page.webhooks.unwrap()[0].name.as_deref(),Some("Releases"));
 			assert!(api.server_integration_action(Id(2),&Action::DeleteWebhook { scope,webhook:Id(3)}).await.unwrap().webhooks.unwrap().is_empty());
 			assert!(api.server_integration_action(Id(2),&Action::DeleteIntegration {integration:Id(5)}).await.unwrap().integrations.unwrap().is_empty());

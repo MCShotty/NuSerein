@@ -62,10 +62,12 @@ impl State {
 		if matches!(envelope.event, Event::Ready { .. } | Event::Resync) {
 			self.startup_warnings = Default::default();
 			self.failure_detail = None;
+			self.slowmode.clear();
 		}
 		if matches!(envelope.event, Event::Resync) {
 			self.read_state.reset();
 			self.notification_preferences.suspend();
+			self.community.reset();
 		}
 		if matches!(
 			envelope.event,
@@ -91,6 +93,12 @@ impl State {
 			self.interrupt_server_profile();
 			self.interrupt_account_settings();
 			self.interrupt_owned_cosmetics();
+			self.interrupt_badge_settings();
+			if self.folders_pending {
+				self.folders_pending = false;
+				self.folders_error = Some("Server folder request interrupted; try again");
+			}
+			self.interrupt_inbox();
 		}
 		if let Event::Typing(signal) = envelope.event {
 			self.observe_typing_at(
@@ -253,12 +261,7 @@ impl State {
 		}
 		if matches!(
 			&envelope.event,
-			Event::Disconnected
-				| Event::Resync
-				| Event::PermissionsChanged
-				| Event::Ready { .. }
-				| Event::Permissions(_)
-				| Event::Unavailable(_)
+			Event::PermissionsChanged | Event::Permissions(_) | Event::Unavailable(_)
 		) || self
 			.inbox
 			.messages
@@ -549,6 +552,18 @@ impl State {
 				}
 				Ok(())
 			}
+			Event::ActiveEvents { guild, events } => {
+				self.community.set_active_events(guild, events);
+				Ok(())
+			}
+			Event::ActiveEventChanged {
+				guild,
+				event,
+				active,
+			} => {
+				self.community.update_active_event(guild, event, active);
+				Ok(())
+			}
 			Event::ServerAdmin(event) => {
 				let result = self.apply_server_admin(event);
 				self.enforce_admin_budget();
@@ -642,6 +657,8 @@ impl State {
 			}
 			Event::GuildRemoved(guild) => {
 				self.server_incidents.remove(&guild);
+				self.guild_clans.remove(&guild);
+				self.community.remove_guild_active_events(guild);
 				self.remove_server(guild);
 				Ok(())
 			}
@@ -679,6 +696,35 @@ impl State {
 				result,
 			} => {
 				self.apply_account_connections(user, request, result);
+				Ok(())
+			}
+			Event::AuthorizedApps {
+				user,
+				request,
+				result,
+			} => {
+				self.apply_authorized_apps(user, request, result);
+				Ok(())
+			}
+			Event::AuthSessions {
+				user,
+				request,
+				result,
+			} => {
+				self.apply_auth_sessions(user, request, result);
+				Ok(())
+			}
+			Event::AuthSessionHash(hash) => {
+				self.set_auth_session_hash(hash);
+				Ok(())
+			}
+			Event::PrimaryGuildUpdated {
+				user,
+				request,
+				guild,
+				result,
+			} => {
+				self.apply_primary_guild(user, request, guild, result);
 				Ok(())
 			}
 			Event::Profile {
@@ -878,6 +924,40 @@ impl State {
 						Patch::Null => channel.name.clear(),
 						Patch::Absent => {}
 					}
+					match patch.topic {
+						Patch::Value(topic) => {
+							let mut bounded: String =
+								topic.chars().take(model::MAX_CHANNEL_TOPIC_CHARS).collect();
+							bounded.shrink_to_fit();
+							channel.topic = (!bounded.trim().is_empty()).then_some(bounded);
+						}
+						Patch::Null => channel.topic = None,
+						Patch::Absent => {}
+					}
+					match patch.rate_limit_per_user {
+						Patch::Value(seconds) => {
+							channel.rate_limit_per_user = seconds.min(model::MAX_SLOWMODE_SECONDS);
+						}
+						Patch::Null => channel.rate_limit_per_user = 0,
+						Patch::Absent => {}
+					}
+					match patch.user_limit {
+						Patch::Value(limit) => {
+							channel.user_limit = limit.min(model::MAX_USER_LIMIT);
+						}
+						Patch::Null => channel.user_limit = 0,
+						Patch::Absent => {}
+					}
+					match patch.nsfw {
+						Patch::Value(nsfw) => channel.nsfw = nsfw,
+						Patch::Null => channel.nsfw = false,
+						Patch::Absent => {}
+					}
+					match patch.last_pin_timestamp {
+						Patch::Value(ts) => channel.last_pin_timestamp = Some(ts),
+						Patch::Null => channel.last_pin_timestamp = None,
+						Patch::Absent => {}
+					}
 					match patch.icon {
 						Patch::Value(hash) => {
 							channel.icon = model::valid_avatar_hash(&hash).then_some(hash)
@@ -959,21 +1039,12 @@ impl State {
 			}
 			Event::RecipientRemoved { channel, user } => {
 				if self.user.as_ref().is_some_and(|u| u.id == user) {
-					self.end_voice_channel(channel);
-					self.read_state.forget(channel);
-					self.forget_direct_inbox(channel);
-					self.channels.retain(|c| c.id != channel);
+					self.remove_channels(&BTreeSet::from([channel]));
 					self.prune_direct_presence();
 					if self.selected == Some(channel) {
-						self.invalidate_members();
-						self.timeline.clear();
-						self.freshness = Freshness::Unavailable;
-						self.cancel_history();
 						self.status = "Conversation unavailable; account removed";
 					}
-					return;
-				}
-				if let Some(index) = self
+				} else if let Some(index) = self
 					.channel_index(channel)
 					.filter(|&index| self.channels[index].guild.is_none())
 				{
@@ -1039,6 +1110,14 @@ impl State {
 			}
 			Event::Mentions { request, result } => {
 				self.apply_mentions(request, result);
+				Ok(())
+			}
+			Event::UnreadPreview {
+				channel,
+				request,
+				result,
+			} => {
+				self.apply_unread_preview(channel, request, result);
 				Ok(())
 			}
 			Event::MemberSearch { request, result } => {
@@ -1403,6 +1482,7 @@ impl State {
 				self.voice.dm_ringing.shrink_to_fit();
 				self.voice.ring_error = None;
 				self.members = None;
+				self.member_chunks.clear();
 				self.member_search = Default::default();
 				self.member_labels.clear();
 				self.parked_members = None;
@@ -1429,6 +1509,7 @@ impl State {
 				self.reset_onboarding();
 				self.member_guide.reset();
 				self.server_admin.reset();
+				self.community.reset();
 				self.server_members_shortcuts.clear();
 				self.server_incidents.clear();
 				self.group_actions.reset();
@@ -1437,8 +1518,15 @@ impl State {
 				self.retain_owned_cosmetic_session(user.id);
 				self.retain_account_settings_session(user.id);
 				self.retain_reaction_preferences(user.id);
+				let own_clan = user.primary_guild.as_deref().cloned();
 				self.user = Some(user);
 				self.guilds = guilds;
+				self.guild_clans
+					.retain(|id, _| self.guilds.iter().any(|g| g.id == *id));
+				if let Some(clan) = own_clan {
+					self.observe_clan_tag(&clan);
+				}
+				self.friend_online_alerts.clear();
 				self.channels = channels;
 				self.permissions = permission_state;
 				self.archived_thread = None;
@@ -1828,6 +1916,7 @@ impl State {
 				self.member_labels.clear();
 				self.parked_members = None;
 				self.members = None;
+				self.member_chunks.clear();
 				self.timeline.clear();
 				self.freshness = Freshness::Stale;
 				self.cancel_history();

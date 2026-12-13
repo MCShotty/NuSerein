@@ -59,8 +59,8 @@ pub struct Connection {
 	pub registered_games: watch::Sender<Vec<model::registered_games::RegisteredGame>>,
 	pub running_game: watch::Receiver<Option<model::registered_games::RunningGame>>,
 	pub spotify_activity: watch::Receiver<Option<discord_protocol::spotify::Activity>>,
-	/// A local Rich Presence client asked the client to show an invite: counter and code.
-	pub rpc_invite: watch::Receiver<Option<(u64, String)>>,
+	/// A local Rich Presence client asked the client to show an invite code.
+	pub rpc_invite: mpsc::Receiver<String>,
 	pub activity_observation: watch::Receiver<discord_gateway::ActivityObservation>,
 	pub activity_sharing: watch::Receiver<Result<Option<bool>, Failure>>,
 	pub activity_sharing_request: mpsc::Sender<bool>,
@@ -1508,6 +1508,9 @@ mod tests {
 		client_core::Envelope {
 			generation: 1,
 			event: client_core::Event::ChannelCreated(model::Channel {
+				topic: None,
+				rate_limit_per_user: 0,
+				user_limit: 0,
 				id: model::Id(id),
 				guild: Some(model::Id(1)),
 				parent_id: None,
@@ -1520,6 +1523,8 @@ mod tests {
 				tags: None,
 				message_count: None,
 				last_message: None,
+				nsfw: false,
+				last_pin_timestamp: None,
 			}),
 		}
 	}
@@ -1979,6 +1984,7 @@ mod tests {
 				ringing: Some(ringing),
 				participants: Some(vec![]),
 				unavailable: false,
+				region: None,
 			})
 		};
 		let calls = Arc::new(Mutex::new(RecipientCalls::default()));
@@ -2128,6 +2134,7 @@ mod tests {
 				ringing: Some(vec![]),
 				participants: Some(vec![]),
 				unavailable: false,
+				region: None,
 			}),
 			owner,
 			&channels,
@@ -2328,6 +2335,7 @@ mod tests {
 					ringing: Some(vec![Id(2)]),
 					participants: Some(vec![]),
 					unavailable: false,
+					region: None,
 				}),
 				Id(1),
 				&channels,
@@ -2376,6 +2384,7 @@ mod tests {
 				ringing: Some(vec![]),
 				participants: Some(vec![]),
 				unavailable: false,
+				region: None,
 			}),
 			owner,
 			&channels,
@@ -2505,6 +2514,7 @@ mod tests {
 				ringing,
 				participants: Some(vec![]),
 				unavailable: false,
+				region: None,
 			})
 		};
 		RecipientCall::observe(&mut active, &call(Some(vec![])), owner, &channels);
@@ -2573,6 +2583,7 @@ mod tests {
 			&Event::Voice(V::TakenOver {
 				channel,
 				request: 7,
+				moved: false,
 			}),
 			owner,
 			&channels,
@@ -2800,6 +2811,7 @@ mod tests {
 				channel: model::Id(2),
 				ringing: Some(if stop { vec![] } else { vec![model::Id(3)] }),
 				participants: None,
+				region: None,
 				unavailable: false,
 			});
 			{

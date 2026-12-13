@@ -2,13 +2,59 @@
 //! decides what closing does: hide when supported, otherwise ask the compositor to minimize.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
+#[repr(u16)]
 pub enum Event {
 	Show = 1,
 	Unavailable = 2,
 	Quit = 4,
 	#[cfg(target_os = "linux")]
 	Minimize = 8,
+	ToggleMute = 16,
+	ToggleDeafen = 32,
+	SetStatusOnline = 64,
+	SetStatusIdle = 128,
+	SetStatusDnd = 256,
+	SetStatusInvisible = 512,
+	CheckForUpdates = 1024,
+}
+
+impl Event {
+	/// Events that require a visible window so the user sees the app, quit prompt, or updater.
+	#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", test))]
+	pub(crate) const fn needs_window(self) -> bool {
+		matches!(
+			self,
+			Self::Show | Self::Quit | Self::Unavailable | Self::CheckForUpdates
+		)
+	}
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Presence {
+	#[default]
+	Online,
+	Idle,
+	DoNotDisturb,
+	Invisible,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MenuState {
+	pub muted: bool,
+	pub deafened: bool,
+	pub status: Presence,
+	pub authenticated: bool,
+}
+
+impl Default for MenuState {
+	fn default() -> Self {
+		Self {
+			muted: false,
+			deafened: false,
+			status: Presence::Online,
+			authenticated: false,
+		}
+	}
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -47,18 +93,29 @@ pub const fn supported() -> bool {
 
 #[cfg(any(target_os = "windows", target_os = "macos", test))]
 #[derive(Default)]
-struct Events(std::cell::Cell<u8>);
+struct Events(std::cell::Cell<u16>);
 
 #[cfg(any(target_os = "windows", target_os = "macos", test))]
 impl Events {
 	fn push(&self, event: Event) {
-		self.0.set(self.0.get() | event as u8);
+		self.0.set(self.0.get() | event as u16);
 	}
 	fn take(&self) -> Option<Event> {
-		let event = [Event::Quit, Event::Unavailable, Event::Show]
-			.into_iter()
-			.find(|event| self.0.get() & *event as u8 != 0)?;
-		self.0.set(self.0.get() & !(event as u8));
+		let event = [
+			Event::Quit,
+			Event::Unavailable,
+			Event::Show,
+			Event::CheckForUpdates,
+			Event::ToggleMute,
+			Event::ToggleDeafen,
+			Event::SetStatusOnline,
+			Event::SetStatusIdle,
+			Event::SetStatusDnd,
+			Event::SetStatusInvisible,
+		]
+		.into_iter()
+		.find(|event| self.0.get() & *event as u16 != 0)?;
+		self.0.set(self.0.get() & !(event as u16));
 		Some(event)
 	}
 }
@@ -94,12 +151,13 @@ impl Tray {
 		None
 	}
 	pub fn set_voice_state(&self, _state: VoiceState) {}
+	pub fn set_menu_state(&self, _state: MenuState) {}
 }
 
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 mod native {
-	use super::{Event, Events};
+	use super::{Event, Events, MenuState};
 	use std::{cell::Cell, rc::Rc, sync::Arc};
 	use windows::{
 		Win32::{
@@ -107,13 +165,20 @@ mod native {
 			System::Threading::GetCurrentThreadId,
 			UI::{Shell::*, WindowsAndMessaging::*},
 		},
-		core::w,
+		core::{PCWSTR, w},
 	};
 	use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 	const ID: usize = 0x5352;
 	const SHOW: usize = 1;
 	const QUIT: usize = 2;
+	const MUTE: usize = 3;
+	const DEAFEN: usize = 4;
+	const STATUS_ONLINE: usize = 5;
+	const STATUS_IDLE: usize = 6;
+	const STATUS_DND: usize = 7;
+	const STATUS_INVISIBLE: usize = 8;
+	const CHECK_UPDATES: usize = 9;
 	const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 	const UNAVAILABLE: &str = "The Windows tray is unavailable. The window will remain accessible.";
 	const ATLAS: &[u8] = include_bytes!("../../../assets/icons/atlas.png");
@@ -129,6 +194,8 @@ mod native {
 	struct State {
 		icon: NOTIFYICONDATAW,
 		menu: HMENU,
+		status_menu: HMENU,
+		status_attached: Cell<bool>,
 		labels: Box<dyn Fn() -> (String, String)>,
 		previous: WNDPROC,
 		restart: u32,
@@ -140,6 +207,7 @@ mod native {
 		voice_icons: [Option<HICON>; 4],
 		current_voice_state: Cell<super::VoiceState>,
 		applied_voice_state: Cell<Option<super::VoiceState>>,
+		menu_state: Cell<MenuState>,
 	}
 
 	impl Tray {
@@ -195,8 +263,15 @@ mod native {
 					handle
 				}
 			};
-			// SAFETY: creates a menu owned by State, released on every success/error path.
+			// SAFETY: creates menus owned by State, released on every success/error path.
 			let menu = unsafe { CreatePopupMenu() }.map_err(|_| UNAVAILABLE)?;
+			let status_menu = match unsafe { CreatePopupMenu() } {
+				Ok(submenu) => submenu,
+				Err(_) => {
+					let _ = unsafe { DestroyMenu(menu) };
+					return Err(UNAVAILABLE);
+				}
+			};
 			// Create owned icons only after fallible borrowed-icon/menu initialization.
 			let voice_icons = create_voice_icons();
 			let icon = voice_icons[super::VoiceState::Unmuted as usize].unwrap_or(fallback_icon);
@@ -219,6 +294,8 @@ mod native {
 				state: Rc::new(State {
 					icon: data,
 					menu,
+					status_menu,
+					status_attached: Cell::new(false),
 					labels: Box::new(labels),
 					previous,
 					restart,
@@ -230,12 +307,37 @@ mod native {
 					voice_icons,
 					current_voice_state: Cell::new(super::VoiceState::Unmuted),
 					applied_voice_state: Cell::new(None),
+					menu_state: Cell::new(MenuState::default()),
 				}),
 				_window: window,
 			};
-			// SAFETY: menu and hwnd are live UI-thread handles; Rc keeps callback state stable.
+			// SAFETY: menu, status_menu and hwnd are live UI-thread handles; Rc keeps callback state stable.
 			unsafe {
+				AppendMenuW(status_menu, MF_STRING, STATUS_ONLINE, w!("Online"))
+					.map_err(|_| UNAVAILABLE)?;
+				AppendMenuW(status_menu, MF_STRING, STATUS_IDLE, w!("Idle"))
+					.map_err(|_| UNAVAILABLE)?;
+				AppendMenuW(status_menu, MF_STRING, STATUS_DND, w!("Do Not Disturb"))
+					.map_err(|_| UNAVAILABLE)?;
+				AppendMenuW(status_menu, MF_STRING, STATUS_INVISIBLE, w!("Invisible"))
+					.map_err(|_| UNAVAILABLE)?;
+
 				AppendMenuW(menu, MF_STRING, SHOW, w!("Show NuSerein")).map_err(|_| UNAVAILABLE)?;
+				AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()).map_err(|_| UNAVAILABLE)?;
+				AppendMenuW(menu, MF_STRING, MUTE, w!("Mute")).map_err(|_| UNAVAILABLE)?;
+				AppendMenuW(menu, MF_STRING, DEAFEN, w!("Deafen")).map_err(|_| UNAVAILABLE)?;
+				AppendMenuW(
+					menu,
+					MF_STRING | MF_POPUP,
+					status_menu.0 as usize,
+					w!("Status"),
+				)
+				.map_err(|_| UNAVAILABLE)?;
+				tray.state.status_attached.set(true);
+				AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()).map_err(|_| UNAVAILABLE)?;
+				AppendMenuW(menu, MF_STRING, CHECK_UPDATES, w!("Check for Updates"))
+					.map_err(|_| UNAVAILABLE)?;
+				AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()).map_err(|_| UNAVAILABLE)?;
 				AppendMenuW(menu, MF_STRING, QUIT, w!("Quit")).map_err(|_| UNAVAILABLE)?;
 				SetMenuDefaultItem(menu, SHOW as u32, 0).map_err(|_| UNAVAILABLE)?;
 				let reference = Rc::into_raw(tray.state.clone());
@@ -264,6 +366,10 @@ mod native {
 
 		pub fn take_event(&self) -> Option<Event> {
 			self.state.events.take()
+		}
+
+		pub fn set_menu_state(&self, state: MenuState) {
+			self.state.menu_state.set(state);
 		}
 
 		pub fn set_voice_state(&self, state: super::VoiceState) {
@@ -392,6 +498,31 @@ mod native {
 					QUIT,
 					&quit,
 				);
+				let state = self.menu_state.get();
+				let check_flag = |checked: bool| {
+					(MF_BYCOMMAND | if checked { MF_CHECKED } else { MF_UNCHECKED }).0
+				};
+				let _ = CheckMenuItem(self.menu, MUTE as u32, check_flag(state.muted));
+				let _ = CheckMenuItem(self.menu, DEAFEN as u32, check_flag(state.deafened));
+				let status_enable = MF_BYCOMMAND
+					| if state.authenticated {
+						MF_ENABLED
+					} else {
+						MF_GRAYED
+					};
+				for (id, target) in [
+					(STATUS_ONLINE, super::Presence::Online),
+					(STATUS_IDLE, super::Presence::Idle),
+					(STATUS_DND, super::Presence::DoNotDisturb),
+					(STATUS_INVISIBLE, super::Presence::Invisible),
+				] {
+					let _ = EnableMenuItem(self.status_menu, id as u32, status_enable);
+					let _ = CheckMenuItem(
+						self.status_menu,
+						id as u32,
+						check_flag(state.authenticated && state.status == target),
+					);
+				}
 				let _ = SetForegroundWindow(self.icon.hWnd);
 				let command = TrackPopupMenu(
 					self.menu,
@@ -411,10 +542,19 @@ mod native {
 		fn activate(&self, command: usize) {
 			if let Some(event) = match command {
 				SHOW => Some(Event::Show),
+				MUTE => Some(Event::ToggleMute),
+				DEAFEN => Some(Event::ToggleDeafen),
+				STATUS_ONLINE => Some(Event::SetStatusOnline),
+				STATUS_IDLE => Some(Event::SetStatusIdle),
+				STATUS_DND => Some(Event::SetStatusDnd),
+				STATUS_INVISIBLE => Some(Event::SetStatusInvisible),
+				CHECK_UPDATES => Some(Event::CheckForUpdates),
 				QUIT => Some(Event::Quit),
 				_ => None,
 			} {
-				self.restore();
+				if event.needs_window() {
+					self.restore();
+				}
 				self.emit(event);
 			}
 		}
@@ -446,7 +586,11 @@ mod native {
 	}
 	impl Drop for State {
 		fn drop(&mut self) {
-			// SAFETY: this state owns the menu; callback Rc copies keep it alive during nested menus.
+			// SAFETY: this state owns the menu (and its attached submenu); destroy status_menu
+			// explicitly only if initialization failed before attaching it to menu.
+			if !self.status_attached.get() {
+				let _ = unsafe { DestroyMenu(self.status_menu) };
+			}
 			let _ = unsafe { DestroyMenu(self.menu) };
 			for hicon in self.voice_icons.into_iter().flatten() {
 				let _ = unsafe { DestroyIcon(hicon) };
@@ -749,7 +893,10 @@ mod native {
 				tray.state.remove_icon();
 				let _ = SendMessageW(hwnd, tray.state.restart, None, None);
 				assert!(tray.state.present.get());
-				assert_eq!(GetMenuItemID(tray.state.menu, 1), QUIT as u32);
+				assert_eq!(
+					GetMenuItemID(tray.state.menu, GetMenuItemCount(Some(tray.state.menu)) - 1),
+					QUIT as u32
+				);
 				tray.state.activate(QUIT);
 				assert_eq!(tray.take_event(), Some(Event::Quit));
 				assert!(IsWindow(Some(hwnd)).as_bool()); // Quit is an app event, never forced destruction.
@@ -822,5 +969,43 @@ mod tests {
 		assert_eq!(events.take(), Some(Event::Unavailable));
 		assert_eq!(events.take(), Some(Event::Show));
 		assert_eq!(events.take(), None);
+	}
+
+	#[test]
+	fn quick_control_events_drain_and_keep_background_actions_hidden() {
+		let events = Events::default();
+		for event in [
+			Event::ToggleMute,
+			Event::ToggleDeafen,
+			Event::SetStatusOnline,
+			Event::SetStatusIdle,
+			Event::SetStatusDnd,
+			Event::SetStatusInvisible,
+			Event::CheckForUpdates,
+		] {
+			events.push(event);
+		}
+		assert!(Event::Show.needs_window());
+		assert!(Event::Quit.needs_window());
+		assert!(Event::CheckForUpdates.needs_window());
+		assert!(!Event::ToggleMute.needs_window());
+		assert!(!Event::ToggleDeafen.needs_window());
+		assert!(!Event::SetStatusDnd.needs_window());
+		let mut drained = Vec::new();
+		while let Some(event) = events.take() {
+			drained.push(event);
+		}
+		assert_eq!(
+			drained,
+			vec![
+				Event::CheckForUpdates,
+				Event::ToggleMute,
+				Event::ToggleDeafen,
+				Event::SetStatusOnline,
+				Event::SetStatusIdle,
+				Event::SetStatusDnd,
+				Event::SetStatusInvisible,
+			]
+		);
 	}
 }

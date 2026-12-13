@@ -104,6 +104,7 @@ pub(super) struct JoinDialog {
 	icon_requested: bool,
 	icon_pending: bool,
 	icon_error: Option<&'static str>,
+	template: client_core::guild_creation::PresetTemplate,
 	submitted: bool,
 }
 
@@ -124,6 +125,7 @@ impl Default for JoinDialog {
 			icon_requested: false,
 			icon_pending: false,
 			icon_error: None,
+			template: client_core::guild_creation::PresetTemplate::Custom,
 			submitted: false,
 		}
 	}
@@ -317,10 +319,38 @@ impl JoinDialog {
 		}
 	}
 	fn choose(&mut self, d: &mut dialog::Body<'_>, state: &State) {
-		d.scroll(250.0, |ui| {
-			ui.spacing_mut().item_spacing.y = 10.0;
+		d.scroll(320.0, |ui| {
+			ui.spacing_mut().item_spacing.y = 8.0;
 			if option_row(ui, icons::Icon::Plus, "join-server-choose-create-my-own").clicked() {
+				self.template = client_core::guild_creation::PresetTemplate::Custom;
 				self.page = Page::Audience;
+			}
+			ui.add_space(6.0);
+			ui.label(design::eyebrow(
+				ui,
+				crate::i18n::translate("join-server-choose-start-from-template"),
+				design::palette(ui).muted,
+			));
+			for template in client_core::guild_creation::PresetTemplate::PRESETS {
+				let icon = match template {
+					client_core::guild_creation::PresetTemplate::Gaming => icons::Icon::Sparkle,
+					client_core::guild_creation::PresetTemplate::SchoolClub => icons::Icon::Globe,
+					client_core::guild_creation::PresetTemplate::StudyGroup => {
+						icons::Icon::Calendar
+					}
+					client_core::guild_creation::PresetTemplate::Friends => icons::Icon::People,
+					client_core::guild_creation::PresetTemplate::ArtistsCreators => {
+						icons::Icon::Pencil
+					}
+					client_core::guild_creation::PresetTemplate::LocalCommunity => {
+						icons::Icon::Compass
+					}
+					client_core::guild_creation::PresetTemplate::Custom => icons::Icon::Plus,
+				};
+				if option_row(ui, icon, template.label_key()).clicked() {
+					self.template = template;
+					self.page = Page::Audience;
+				}
 			}
 			ui.add_space(8.0);
 			ui.label(design::eyebrow(
@@ -475,6 +505,19 @@ impl JoinDialog {
 				ui.add_space(10.0);
 				design::notice(ui, design::Level::Error, error);
 			}
+			if self.template != client_core::guild_creation::PresetTemplate::Custom {
+				ui.add_space(6.0);
+				dialog::hint(
+					ui,
+					&crate::i18n::translate_args(
+						"join-server-customize-using-template",
+						&[(
+							"template",
+							&crate::i18n::translate(self.template.label_key()),
+						)],
+					),
+				);
+			}
 			let result = self
 				.submitted
 				.then_some(state.guild_creation.result.as_ref())
@@ -528,7 +571,11 @@ impl JoinDialog {
 				)
 				.clicked()
 				{
-					match state.create_guild(name.to_owned(), self.icon.clone()) {
+					match state.create_guild_with_template(
+						name.to_owned(),
+						self.icon.clone(),
+						self.template,
+					) {
 						Some(command) => {
 							commands.push(command);
 							self.submitted = true;

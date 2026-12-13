@@ -25,7 +25,7 @@ pub use crypto::Identity;
 pub use effects::{Effects, MAX_CLIP_SAMPLES};
 pub use transport::{
 	DISCONNECTED_BY_DISCORD, run, run_stream, run_with_identity, watch_stream,
-	watch_stream_on_adapter,
+	watch_stream_on_adapter, watch_stream_with_hardware,
 };
 pub use video_receive::{RemoteFrame, RemotePicture, VideoSink};
 pub mod camera_video;
@@ -37,6 +37,28 @@ pub struct CapturedFrame {
 	pub generation: u64,
 	pub pcm: Frame,
 }
+/// Allocation-free mixer attenuation (ducking) policy passed to the voice transport.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Attenuation {
+	/// Ducking percentage (`0..=100`). Zero disables attenuation.
+	pub percent: u8,
+	/// Duck remote voice and stream audio while the local user speaks.
+	pub when_i_speak: bool,
+	/// Duck stream audio and soundboard effects while other participants speak.
+	pub when_others_speak: bool,
+	/// Duck non-priority speakers and stream audio while a Priority Speaker speaks.
+	pub priority_speaker: bool,
+}
+impl Default for Attenuation {
+	fn default() -> Self {
+		Self {
+			percent: 0,
+			when_i_speak: false,
+			when_others_speak: true,
+			priority_speaker: true,
+		}
+	}
+}
 #[derive(Clone, Copy)]
 pub struct Controls {
 	pub muted: bool,
@@ -46,6 +68,10 @@ pub struct Controls {
 	pub capture_generation: u64,
 	/// Local indicator threshold; independent of received participants.
 	pub activity_threshold_db: i16,
+	/// True when transmitting with Priority Speaker speaking flag (`MICROPHONE | PRIORITY`).
+	pub priority_speaking: bool,
+	/// Allocation-free audio ducking policy applied in the call mixer.
+	pub attenuation: Attenuation,
 	/// Zero means off; a new value invalidates frames from the previous camera instance.
 	pub camera: u64,
 	/// Immutable outgoing camera settings negotiated when the call starts.
@@ -57,6 +83,8 @@ pub struct Controls {
 	pub user_volumes: [(u64, u16); 64],
 	/// Watched stream playback percentage, independently muted with zero.
 	pub stream_volume: u16,
+	/// Participants whose incoming video decoding is locally disabled; zero entries are unused.
+	pub disabled_video_users: [u64; 64],
 }
 impl Default for Controls {
 	fn default() -> Self {
@@ -65,12 +93,15 @@ impl Default for Controls {
 			stage_speaker: false,
 			capture_generation: 0,
 			activity_threshold_db: -45,
+			priority_speaking: false,
+			attenuation: Attenuation::default(),
 			camera: 0,
 			video: Default::default(),
 			video_adapter: None,
 			deafened: false,
 			user_volumes: [(0, 100); 64],
 			stream_volume: 100,
+			disabled_video_users: [0; 64],
 		}
 	}
 }

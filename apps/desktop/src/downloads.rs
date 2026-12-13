@@ -37,6 +37,31 @@ struct Job {
 	status: watch::Receiver<Status>,
 	done: Arc<AtomicBool>,
 }
+pub enum TextPreviewResult {
+	Ready {
+		id: model::Id,
+		filename: String,
+		text: String,
+		truncated: bool,
+	},
+	Failed {
+		id: model::Id,
+		filename: String,
+		error: &'static str,
+	},
+}
+
+struct TextPreviewJob {
+	cancelled: Arc<AtomicBool>,
+	result: std::sync::mpsc::Receiver<TextPreviewResult>,
+}
+
+impl Drop for TextPreviewJob {
+	fn drop(&mut self) {
+		self.cancelled.store(true, Ordering::Release);
+	}
+}
+
 #[derive(Default)]
 pub struct Downloads {
 	job: Option<Job>,
@@ -45,8 +70,68 @@ pub struct Downloads {
 	clipboard_thread: Option<std::thread::JoinHandle<()>>,
 	clipboard_done: Arc<AtomicBool>,
 	copy_cleanup_failed: Arc<AtomicBool>,
+	text_preview: Option<TextPreviewJob>,
 }
 impl Downloads {
+	/// Starts a bounded (<= 64 KiB) UTF-8 preview download for a text/code/Markdown attachment.
+	/// Reuses `original_url` host/path validation; cancels any superseded preview fetch.
+	pub fn start_text_preview(
+		&mut self,
+		attachment: Attachment,
+		runtime: &tokio::runtime::Handle,
+		context: &eframe::egui::Context,
+	) -> Result<(), &'static str> {
+		let url = original_url(&attachment).ok_or("Preview unavailable for this attachment")?;
+		let cancelled = Arc::new(AtomicBool::new(false));
+		let flag = cancelled.clone();
+		let (send, receive) = std::sync::mpsc::channel();
+		let ctx = context.clone();
+		let id = attachment.id;
+		let filename = attachment.filename.clone();
+		runtime.spawn(async move {
+			let outcome = fetch_text_preview(url, &flag).await;
+			let message = match outcome {
+				Ok((text, truncated)) => TextPreviewResult::Ready {
+					id,
+					filename,
+					text,
+					truncated,
+				},
+				Err(error) => TextPreviewResult::Failed {
+					id,
+					filename,
+					error,
+				},
+			};
+			let _ = send.send(message);
+			ctx.request_repaint();
+		});
+		self.text_preview = Some(TextPreviewJob {
+			cancelled,
+			result: receive,
+		});
+		Ok(())
+	}
+
+	pub fn poll_text_preview(&mut self) -> Option<TextPreviewResult> {
+		let job = self.text_preview.as_ref()?;
+		match job.result.try_recv() {
+			Ok(result) => {
+				self.text_preview = None;
+				Some(result)
+			}
+			Err(std::sync::mpsc::TryRecvError::Empty) => None,
+			Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+				self.text_preview = None;
+				None
+			}
+		}
+	}
+
+	pub fn cancel_text_preview(&mut self) {
+		self.text_preview = None;
+	}
+
 	pub fn start(
 		&mut self,
 		attachment: Attachment,
@@ -465,6 +550,70 @@ pub(crate) fn original_url(attachment: &Attachment) -> Option<url::Url> {
 	.then_some(url)
 }
 
+async fn fetch_text_preview(
+	url: url::Url,
+	cancelled: &AtomicBool,
+) -> Result<(String, bool), &'static str> {
+	let limit = ui::MAX_TEXT_PREVIEW_BYTES;
+	let client = reqwest::Client::builder()
+		.https_only(true)
+		.no_proxy()
+		.redirect(reqwest::redirect::Policy::none())
+		.timeout(Duration::from_secs(15))
+		.connect_timeout(Duration::from_secs(5))
+		.build()
+		.map_err(|_| "Could not prepare text preview")?;
+	if cancelled.load(Ordering::Acquire) {
+		return Err("Preview cancelled");
+	}
+	let mut response = client
+		.get(url)
+		.header(reqwest::header::RANGE, format!("bytes=0-{limit}"))
+		.send()
+		.await
+		.map_err(|_| "Could not load text preview")?;
+	if !response.status().is_success() {
+		return Err("Text preview unavailable");
+	}
+	let mut bytes = Vec::with_capacity(
+		response
+			.content_length()
+			.unwrap_or(4096)
+			.min((limit + 1) as u64) as usize,
+	);
+	let mut truncated = false;
+	while let Some(chunk) = response
+		.chunk()
+		.await
+		.map_err(|_| "Text preview interrupted")?
+	{
+		if cancelled.load(Ordering::Acquire) {
+			return Err("Preview cancelled");
+		}
+		if bytes.len() + chunk.len() > limit {
+			let take = limit.saturating_sub(bytes.len());
+			bytes.extend_from_slice(&chunk[..take]);
+			truncated = true;
+			break;
+		}
+		bytes.extend_from_slice(&chunk);
+	}
+	if bytes.contains(&0) {
+		return Err("Binary file cannot be previewed as text");
+	}
+	let text = match String::from_utf8(bytes) {
+		Ok(text) => text,
+		Err(err) if truncated => {
+			let valid = err.utf8_error().valid_up_to();
+			let mut raw = err.into_bytes();
+			raw.truncate(valid);
+			String::from_utf8(raw).map_err(|_| "File is not valid UTF-8 text")?
+		}
+		Err(_) => return Err("File is not valid UTF-8 text"),
+	};
+	Ok((text, truncated))
+}
+
 struct Partial<'a> {
 	cleanup_failed: &'a AtomicBool,
 	path: PathBuf,
@@ -738,6 +887,7 @@ mod tests {
 			clipboard_thread: None,
 			clipboard_done: Arc::new(AtomicBool::new(false)),
 			copy_cleanup_failed: Arc::new(AtomicBool::new(false)),
+			text_preview: None,
 		};
 		downloads.cancel();
 		status.send_replace(Status::Copied);

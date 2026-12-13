@@ -85,10 +85,22 @@ impl State {
 			| Event::MemberPresence { .. }
 			| Event::Voice(_)
 			| Event::ReadState(_) => true,
-			Event::Message(message) => selected != Some(message.channel),
-			Event::Patch(patch) => selected != Some(patch.channel),
-			Event::Delete { channel, .. } | Event::DeleteBulk { channel, .. } => {
+			Event::Message(message) => {
+				selected != Some(message.channel)
+					&& !self.matches_thread_starter(message.channel, message.id)
+			}
+			Event::Patch(patch) => {
+				selected != Some(patch.channel)
+					&& !self.matches_thread_starter(patch.channel, patch.id)
+			}
+			Event::Delete { channel, id } => {
+				selected != Some(*channel) && !self.matches_thread_starter(*channel, *id)
+			}
+			Event::DeleteBulk { channel, ids } => {
 				selected != Some(*channel)
+					&& !selected.is_some_and(|thread| {
+						ids.contains(&thread) && self.matches_thread_starter(*channel, thread)
+					})
 			}
 			Event::ReplyPreview(preview) => selected != Some(preview.channel),
 			Event::Reactions(
@@ -159,6 +171,11 @@ mod tests {
 			freshness: model::Freshness::Fresh,
 			selected: Some(Id(1)),
 			channels: vec![Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
+				topic: None,
+				rate_limit_per_user: 0,
+				user_limit: 0,
 				id: Id(1),
 				guild: None,
 				parent_id: None,
@@ -208,6 +225,11 @@ mod tests {
 	fn message_churn_preserves_catalogs_and_guild_rows_but_updates_dm_order_and_badges() {
 		let mut state = State {
 			channels: vec![Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
+				topic: None,
+				rate_limit_per_user: 0,
+				user_limit: 0,
 				id: Id(1),
 				guild: Some(Id(10)),
 				parent_id: None,
@@ -254,6 +276,11 @@ mod tests {
 		let mut state = State {
 			user: Some(owner),
 			channels: vec![Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
+				topic: None,
+				rate_limit_per_user: 0,
+				user_limit: 0,
 				id: message.channel,
 				guild: Some(Id(10)),
 				parent_id: None,
@@ -323,6 +350,11 @@ mod tests {
 			selected: Some(Id(1)),
 			channels: vec![
 				Channel {
+					nsfw: false,
+					last_pin_timestamp: None,
+					topic: None,
+					rate_limit_per_user: 0,
+					user_limit: 0,
 					id: Id(1),
 					guild: Some(Id(10)),
 					parent_id: None,
@@ -337,6 +369,11 @@ mod tests {
 					message_count: None,
 				},
 				Channel {
+					nsfw: false,
+					last_pin_timestamp: None,
+					topic: None,
+					rate_limit_per_user: 0,
+					user_limit: 0,
 					id: Id(2),
 					guild: Some(Id(10)),
 					parent_id: None,

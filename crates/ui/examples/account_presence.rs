@@ -33,6 +33,10 @@ fn main() {
 				asset: model::Id(2),
 			}),
 			small_image: Some(model::ActivityImage::Application(model::Id(1))),
+			large_text: None,
+			small_text: None,
+			party_size: None,
+			sync_id: None,
 			ends_at: None,
 			started_at: Some(started_at),
 		}));

@@ -10,6 +10,7 @@ pub const MAX_ICON_DATA_URI: usize = MAX_GIF_DATA_URI;
 pub const SYSTEM_MESSAGE_MASK: u64 = 0b1111;
 pub const ACTIVITY_ENABLED: &str = "ACTIVITY_FEED_ENABLED_BY_USER";
 pub const ACTIVITY_DISABLED: &str = "ACTIVITY_FEED_DISABLED_BY_USER";
+pub const RAID_ALERTS_DISABLED: &str = "RAID_ALERTS_DISABLED";
 /// Community servers must keep a verification level of at least low and scan every member.
 pub const COMMUNITY: &str = "COMMUNITY";
 /// Highest documented guild verification level ("very high": verified phone).
@@ -38,6 +39,8 @@ pub struct Settings {
 	pub guild: Id,
 	pub name: String,
 	pub icon: Option<String>,
+	pub banner: Option<String>,
+	pub splash: Option<String>,
 	pub banner_color: Option<u32>,
 	pub traits: Vec<Trait>,
 	pub description: String,
@@ -51,6 +54,10 @@ pub struct Settings {
 	pub afk_timeout: u32,
 	pub verification_level: u8,
 	pub explicit_content_filter: u8,
+	pub premium_progress_bar_enabled: bool,
+	pub preferred_locale: String,
+	pub safety_alerts_channel_id: Option<Id>,
+	pub raid_alerts_disabled: bool,
 	pub features: Vec<String>,
 }
 impl Default for Settings {
@@ -59,6 +66,8 @@ impl Default for Settings {
 			guild: Id(0),
 			name: String::new(),
 			icon: None,
+			banner: None,
+			splash: None,
 			banner_color: None,
 			traits: vec![],
 			description: String::new(),
@@ -72,6 +81,10 @@ impl Default for Settings {
 			afk_timeout: 300,
 			verification_level: 0,
 			explicit_content_filter: 0,
+			premium_progress_bar_enabled: false,
+			preferred_locale: "en-US".into(),
+			safety_alerts_channel_id: None,
+			raid_alerts_disabled: false,
 			features: vec![],
 		}
 	}
@@ -80,13 +93,19 @@ impl Settings {
 	pub fn heap_bytes(&self) -> usize {
 		self.name.capacity()
 			+ self.icon.as_ref().map_or(0, String::capacity)
+			+ self.banner.as_ref().map_or(0, String::capacity)
+			+ self.splash.as_ref().map_or(0, String::capacity)
 			+ self.description.capacity()
+			+ self.preferred_locale.capacity()
 			+ trait_bytes(&self.traits)
 			+ self.features.capacity() * size_of::<String>()
 			+ self.features.iter().map(String::capacity).sum::<usize>()
 	}
 	pub fn community(&self) -> bool {
 		self.features.iter().any(|feature| feature == COMMUNITY)
+	}
+	pub fn has_feature(&self, name: &str) -> bool {
+		self.features.iter().any(|feature| feature == name)
 	}
 	pub fn valid(&self) -> bool {
 		self.guild.0 != 0
@@ -97,6 +116,14 @@ impl Settings {
 				.icon
 				.as_ref()
 				.is_none_or(|hash| crate::valid_avatar_hash(hash))
+			&& self
+				.banner
+				.as_ref()
+				.is_none_or(|hash| crate::valid_avatar_hash(hash))
+			&& self
+				.splash
+				.as_ref()
+				.is_none_or(|hash| crate::valid_avatar_hash(hash))
 			&& self.banner_color.is_none_or(|color| color <= 0xff_ffff)
 			&& self.traits.len() <= 5
 			&& self.traits.iter().all(Trait::valid)
@@ -104,8 +131,10 @@ impl Settings {
 			&& valid_timeout(self.afk_timeout)
 			&& self.verification_level <= MAX_VERIFICATION_LEVEL
 			&& self.explicit_content_filter <= MAX_CONTENT_FILTER
+			&& valid_locale(&self.preferred_locale)
 			&& self.system_channel_id.is_none_or(|id| id.0 != 0)
 			&& self.afk_channel_id.is_none_or(|id| id.0 != 0)
+			&& self.safety_alerts_channel_id.is_none_or(|id| id.0 != 0)
 			&& self.features.len() <= 256
 			&& self.features.iter().all(|feature| {
 				!feature.is_empty()
@@ -121,6 +150,8 @@ impl Settings {
 pub struct Edit {
 	pub name: Option<String>,
 	pub icon: Patch<String>,
+	pub banner: Patch<String>,
+	pub splash: Patch<String>,
 	pub banner_color: Option<u32>,
 	pub traits: Option<Vec<Trait>>,
 	pub description: Option<String>,
@@ -132,21 +163,35 @@ pub struct Edit {
 	pub afk_timeout: Option<u32>,
 	pub verification_level: Option<u8>,
 	pub explicit_content_filter: Option<u8>,
+	pub premium_progress_bar_enabled: Option<bool>,
+	pub preferred_locale: Option<String>,
+	pub safety_alerts_channel_id: Patch<Id>,
+	pub raid_alerts_disabled: Option<bool>,
 }
 impl Edit {
 	pub fn heap_bytes(&self) -> usize {
 		self.name.as_ref().map_or(0, String::capacity)
 			+ self.description.as_ref().map_or(0, String::capacity)
+			+ self.preferred_locale.as_ref().map_or(0, String::capacity)
 			+ self.traits.as_ref().map_or(0, trait_bytes)
-			+ match &self.icon {
-				Patch::Value(value) => value.capacity(),
-				_ => 0,
-			}
+			+ patch_str_bytes(&self.icon)
+			+ patch_str_bytes(&self.banner)
+			+ patch_str_bytes(&self.splash)
 	}
 	pub fn between(before: &Settings, after: &Settings) -> Self {
 		Self {
 			name: (before.name != after.name).then(|| after.name.clone()),
 			icon: if before.icon.is_some() && after.icon.is_none() {
+				Patch::Null
+			} else {
+				Patch::Absent
+			},
+			banner: if before.banner.is_some() && after.banner.is_none() {
+				Patch::Null
+			} else {
+				Patch::Absent
+			},
+			splash: if before.splash.is_some() && after.splash.is_none() {
 				Patch::Null
 			} else {
 				Patch::Absent
@@ -173,6 +218,17 @@ impl Edit {
 			explicit_content_filter: (before.explicit_content_filter
 				!= after.explicit_content_filter)
 				.then_some(after.explicit_content_filter),
+			premium_progress_bar_enabled: (before.premium_progress_bar_enabled
+				!= after.premium_progress_bar_enabled)
+				.then_some(after.premium_progress_bar_enabled),
+			preferred_locale: (before.preferred_locale != after.preferred_locale)
+				.then(|| after.preferred_locale.clone()),
+			safety_alerts_channel_id: changed_id(
+				before.safety_alerts_channel_id,
+				after.safety_alerts_channel_id,
+			),
+			raid_alerts_disabled: (before.raid_alerts_disabled != after.raid_alerts_disabled)
+				.then_some(after.raid_alerts_disabled),
 		}
 	}
 	pub fn is_empty(&self) -> bool {
@@ -199,22 +255,30 @@ impl Edit {
 			&& self
 				.explicit_content_filter
 				.is_none_or(|value| value <= MAX_CONTENT_FILTER)
+			&& self
+				.preferred_locale
+				.as_deref()
+				.is_none_or(|locale| locale.len() <= 16 && valid_locale(locale))
 			&& !matches!(self.system_channel_id, Patch::Value(Id(0)))
 			&& !matches!(self.afk_channel_id, Patch::Value(Id(0)))
-			&& match &self.icon {
-				Patch::Value(uri) => {
-					uri.capacity() <= MAX_ICON_DATA_URI && crate::valid_avatar_uri(uri)
-				}
-				_ => true,
-			}
+			&& !matches!(self.safety_alerts_channel_id, Patch::Value(Id(0)))
+			&& valid_image_patch(&self.icon)
+			&& valid_image_patch(&self.banner)
+			&& valid_image_patch(&self.splash)
 	}
-	/// Apply metadata for synthetic previews only; icon upload data never becomes an icon hash.
+	/// Apply metadata for synthetic previews only; uploaded image data never becomes a CDN hash.
 	pub fn apply(&self, settings: &mut Settings) {
 		if let Some(value) = &self.name {
 			settings.name.clone_from(value);
 		}
 		if matches!(self.icon, Patch::Null) {
 			settings.icon = None;
+		}
+		if matches!(self.banner, Patch::Null) {
+			settings.banner = None;
+		}
+		if matches!(self.splash, Patch::Null) {
+			settings.splash = None;
 		}
 		if let Some(value) = self.banner_color {
 			settings.banner_color = Some(value);
@@ -257,6 +321,25 @@ impl Edit {
 		if let Some(value) = self.explicit_content_filter {
 			settings.explicit_content_filter = value;
 		}
+		if let Some(value) = self.premium_progress_bar_enabled {
+			settings.premium_progress_bar_enabled = value;
+		}
+		if let Some(value) = &self.preferred_locale {
+			settings.preferred_locale.clone_from(value);
+		}
+		apply_id(
+			&self.safety_alerts_channel_id,
+			&mut settings.safety_alerts_channel_id,
+		);
+		if let Some(disabled) = self.raid_alerts_disabled {
+			settings.raid_alerts_disabled = disabled;
+			settings
+				.features
+				.retain(|feature| feature != RAID_ALERTS_DISABLED);
+			if disabled {
+				settings.features.push(RAID_ALERTS_DISABLED.into());
+			}
+		}
 	}
 	/// Community servers reject a verification level of none and partial content scanning.
 	pub fn keeps_community_requirements(&self, latest: &Settings) -> bool {
@@ -266,6 +349,24 @@ impl Edit {
 					.explicit_content_filter
 					.is_none_or(|value| value == MAX_CONTENT_FILTER)
 	}
+}
+fn patch_str_bytes(patch: &Patch<String>) -> usize {
+	match patch {
+		Patch::Value(value) => value.capacity(),
+		_ => 0,
+	}
+}
+fn valid_image_patch(patch: &Patch<String>) -> bool {
+	match patch {
+		Patch::Value(uri) => uri.capacity() <= MAX_ICON_DATA_URI && crate::valid_avatar_uri(uri),
+		_ => true,
+	}
+}
+fn valid_locale(value: &str) -> bool {
+	(2..=16).contains(&value.len())
+		&& value
+			.bytes()
+			.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 fn changed_id(before: Option<Id>, after: Option<Id>) -> Patch<Id> {
 	if before == after {

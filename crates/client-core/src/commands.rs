@@ -22,6 +22,11 @@ pub enum Command {
 	},
 	Mentions {
 		before: Option<Id>,
+		filter: inbox::MentionsFilter,
+		request: u64,
+	},
+	UnreadPreview {
+		channel: Id,
 		request: u64,
 	},
 	CancelMentions,
@@ -38,6 +43,11 @@ pub enum Command {
 		channel: Id,
 		status: String,
 		request: u64,
+	},
+	/// Unofficial DM/Group DM call region override (`PATCH /channels/{id}/call`).
+	SetCallRegion {
+		channel: Id,
+		region: Option<String>,
 	},
 	Polls(polls::Request),
 	Soundboard(soundboard::Request),
@@ -143,6 +153,8 @@ pub enum Command {
 		parent: Id,
 		guild: Id,
 		offset: usize,
+		name: Option<String>,
+		tag: Option<Id>,
 		request: u64,
 	},
 	Archives {
@@ -163,8 +175,8 @@ pub enum Command {
 		query: String,
 		before: Option<Id>,
 		offset: u32,
-		/// Oldest messages first; page one then starts at the earliest match.
-		oldest: bool,
+		sort: model::SearchSort,
+		include_nsfw: bool,
 		request: u64,
 	},
 	CancelSearch,
@@ -245,6 +257,24 @@ pub enum Command {
 		request: u64,
 		change: Option<model::account_settings::ConnectionChange>,
 	},
+	/// Unofficial `GET /oauth2/tokens` and `DELETE /oauth2/tokens/{id}` with readback.
+	AuthorizedApps {
+		user: Id,
+		request: u64,
+		revoke: Option<Id>,
+	},
+	/// Unofficial `GET /auth/sessions` and `POST /auth/sessions/logout` with readback and MFA support.
+	AuthSessions {
+		user: Id,
+		request: u64,
+		logout: Option<model::account_settings::SessionLogout>,
+	},
+	/// Unofficial `PUT /users/@me/clan` server tag (`primary_guild`) selector.
+	SetPrimaryGuild {
+		user: Id,
+		request: u64,
+		guild: Option<Id>,
+	},
 	OwnedCosmetics {
 		user: Id,
 		guild: Option<Id>,
@@ -294,6 +324,7 @@ pub enum Command {
 		content: String,
 		nonce: String,
 		reply: Option<Reply>,
+		tts: bool,
 	},
 	/// One explicit resend of a challenged message with the user's solution; never automatic.
 	VerifiedSend {
@@ -302,6 +333,7 @@ pub enum Command {
 		content: String,
 		nonce: String,
 		reply: Option<Reply>,
+		tts: bool,
 		captcha: Box<captcha::Retry>,
 	},
 	Edit {
@@ -326,11 +358,17 @@ pub enum Command {
 		message: Id,
 		flags: u64,
 	},
+	/// Documented: `POST /channels/{id}/typing`, throttled by client-core to <= 1 / 8s per channel.
+	SendTyping(Id),
 }
 
 impl State {
 	/// Reports a command the transport could not accept as a bounded outcome error.
 	pub fn command_rejected(&mut self, command: Command) {
+		if matches!(command, Command::SendTyping(_)) {
+			// Typing indicators are best-effort hints; dropping one never surfaces an error.
+			return;
+		}
 		if let Command::Report(request) = command {
 			self.apply_report(reporting::Event {
 				target: request.target,
@@ -359,7 +397,7 @@ impl State {
 		}
 		if let Command::Polls(request) = command {
 			let event = match request.action {
-				polls::Action::Voters { answer } => polls::Event::Voters {
+				polls::Action::Voters { answer, .. } => polls::Event::Voters {
 					channel: request.channel,
 					message: request.message.unwrap_or(Id(0)),
 					answer,
@@ -409,11 +447,12 @@ impl State {
 			}
 			_ => {}
 		}
-		if let Command::Autocomplete(request) = &command {
+		if let Command::Autocomplete(request) = command {
 			self.apply_autocomplete(application_commands::CompletionEvent::Submitted {
-				nonce: request.nonce.clone(),
+				nonce: request.nonce,
 				result: Err(auth::Failure::Network),
 			});
+			return;
 		}
 		if let Command::Interaction(request) = command {
 			let _ = self.apply_interaction(interactions::Event::Submitted {
@@ -561,6 +600,42 @@ impl State {
 			);
 			return;
 		}
+		if let Command::AuthorizedApps { user, request, .. } = command {
+			self.apply_authorized_apps(
+				user,
+				request,
+				Err(auth::Failure::ProtocolAt(
+					"Authorized apps request was not queued; reload to continue",
+				)),
+			);
+			return;
+		}
+		if let Command::AuthSessions { user, request, .. } = command {
+			self.apply_auth_sessions(
+				user,
+				request,
+				Err(auth::Failure::ProtocolAt(
+					"Active devices request was not queued; reload to continue",
+				)),
+			);
+			return;
+		}
+		if let Command::SetPrimaryGuild {
+			user,
+			request,
+			guild,
+		} = command
+		{
+			self.apply_primary_guild(
+				user,
+				request,
+				guild,
+				Err(auth::Failure::ProtocolAt(
+					"Server tag request was not queued; try again",
+				)),
+			);
+			return;
+		}
 		if let Command::BadgeSettings { request, .. } = command {
 			self.apply_badge_settings(
 				request,
@@ -593,6 +668,14 @@ impl State {
 					request,
 					result: Err(auth::Failure::ProtocolAt(
 						"Group member list was not queued; try again",
+					)),
+				}
+			} else if matches!(action, group_actions::Action::CreateInvite { .. }) {
+				group_actions::Event::InviteCreated {
+					channel: action.channel(),
+					request,
+					result: Err(auth::Failure::ProtocolAt(
+						"Group invite was not queued; try again",
 					)),
 				}
 			} else {
@@ -731,9 +814,17 @@ impl State {
 			self.apply_mentions(request, Err(auth::Failure::Capacity));
 			return;
 		}
+		if let Command::UnreadPreview { channel, request } = command {
+			self.apply_unread_preview(channel, request, Err(auth::Failure::Capacity));
+			return;
+		}
 		if matches!(
 			command,
-			Command::CancelSearch | Command::CancelGifs | Command::CancelMentions
+			Command::CancelSearch
+				| Command::CancelGifs
+				| Command::CancelMentions
+				| Command::CancelAutocomplete
+				| Command::MemberSearchLocal(_)
 		) {
 			return;
 		}
@@ -831,6 +922,23 @@ impl State {
 					message,
 					request,
 					..
+				}
+				| reactions::Command::RemoveAll {
+					channel,
+					message,
+					request,
+				}
+				| reactions::Command::RemoveEmoji {
+					channel,
+					message,
+					request,
+					..
+				}
+				| reactions::Command::RemoveUser {
+					channel,
+					message,
+					request,
+					..
 				} => reactions::Event::Written {
 					channel,
 					message,
@@ -841,12 +949,14 @@ impl State {
 					channel,
 					message,
 					emoji,
+					burst,
 					request,
 					..
 				} => reactions::Event::Users {
 					channel,
 					message,
 					emoji,
+					burst,
 					request,
 					result: Err(auth::Failure::RateLimited),
 				},
@@ -1037,5 +1147,73 @@ impl State {
 		}
 		self.status = "Work queue full; action was not sent";
 		self.freshness = Freshness::Stale;
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn autocomplete_and_local_member_search_rejections_preserve_freshness() {
+		let mut state = State {
+			auth: auth::AuthState::Authenticated,
+			gateway_connected: true,
+			freshness: Freshness::Fresh,
+			status: "",
+			..State::default()
+		};
+		let autocomplete = interactions::Request {
+			request: 1,
+			nonce: "12345".into(),
+			application_id: Id(10),
+			channel_id: Id(20),
+			guild_id: Some(Id(30)),
+			message_id: None,
+			message_flags: 0,
+			data: interactions::Data::Autocomplete {
+				query: Box::new(model::application_commands::Completion {
+					command: model::application_commands::Command {
+						id: Id(1),
+						version: Id(2),
+						application_id: Id(10),
+						guild_id: Some(Id(30)),
+						kind: 1,
+						name: "lookup".into(),
+						description: "Synthetic command".into(),
+						options: vec![],
+						contexts: None,
+						integration_types: None,
+						application_name: "Synthetic".into(),
+						application_icon: None,
+						default_member_permissions: None,
+						permissions: Default::default(),
+						application_permissions: Default::default(),
+						nsfw: false,
+					},
+					path: vec![],
+					values: vec![("term".into(), "a".into())],
+					focused: "term".into(),
+				}),
+			},
+		};
+		state.command_rejected(Command::Autocomplete(autocomplete));
+		assert_eq!(state.freshness, Freshness::Fresh);
+		assert_eq!(state.status, "");
+
+		state.command_rejected(Command::CancelAutocomplete);
+		assert_eq!(state.freshness, Freshness::Fresh);
+		assert_eq!(state.status, "");
+
+		state.command_rejected(Command::MemberSearchLocal(member_search::Request {
+			guild: Id(30),
+			channel: Id(20),
+			query: "syn".into(),
+			users: vec![],
+			nonce: 1,
+			slot: 0,
+		}));
+		assert_eq!(state.freshness, Freshness::Fresh);
+		assert_eq!(state.status, "");
 	}
 }

@@ -85,6 +85,9 @@ pub(super) struct Editor {
 	opening: Option<String>,
 }
 impl Editor {
+	pub(crate) fn open_guild(&mut self, state: &mut State, guild: Id, commands: &mut Vec<Command>) {
+		self.switch(state, guild, commands);
+	}
 	fn switch(&mut self, state: &mut State, guild: Id, commands: &mut Vec<Command>) {
 		if state.own_server_profile.saving {
 			return;
@@ -489,7 +492,7 @@ fn form(
 		"own-server-profile-bio",
 		&mut draft.values.bio,
 		&snapshot.profile.bio,
-		190,
+		model::MAX_PROFILE_BIO_CHARS,
 		true,
 		(nitro, true),
 	);

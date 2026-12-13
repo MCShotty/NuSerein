@@ -2,26 +2,24 @@
 
 The standard build implements native audio calls in existing one-to-one and group Discord DMs and guild voice and Stage channels. It uses the owner's existing account, Discord signaling/voice servers, Opus, DAVE version 1 for ordinary voice, and authenticated transport encryption for Stage audio. There is no bot, project relay, separate account, recording service or webview call UI. **Live Discord interoperability and physical microphone/speaker behavior have not been tested; milestone 4 has not passed.**
 
-### Independent media output
+### Unified media and voice audio devices
 
-Settings → Voice & Video offers a saved **Media output** device independently of
-the voice speaker device. New attachment audio/video playback uses that selection;
-already playing attachments keep their current output until restarted. Watched
-screen-share audio switches on its worker when the selection changes, without
-rejoining the call. Stream volume/mute and deafen still apply; voice speaker gain
-does not affect a separately routed stream. The existing received-stream mono
-decode remains unchanged; attachment stereo is preserved.
+All audio playback — voice calls, watched screen-share streams, audio/video
+attachments, inline video embeds, and voice-message reviews — uses the **Speakers**
+device selected in Settings → Voice & Video (and the audio popout). New attachment
+and embed playback uses the current Speakers selection; watched screen-share audio
+mixes directly into the active call's Speakers output, with stream volume/mute and
+deafen still applied. The existing received-stream mono decode remains unchanged;
+attachment stereo is preserved.
 
-**Default** keeps the existing routing: attachments use the system output and
-watched streams mix into the voice speaker output. A missing or unusable selected
-device stops media audio with a visible error and retains the preference; choose
-another device to retry. An explicit selection never falls back to another output.
-Discovery does not open
-devices or capture a microphone. Separate stream playout starts only after the
-owner explicitly watches a stream, retains eight 20 ms mono frames (30,720 bytes)
-plus at most 60 ms stereo output PCM (23,040 bytes), and discards queued audio on
-mute, deafen, device change and stop. Hardware routing and live stream compatibility
-remain unverified by the offline tests.
+When **System default** is chosen, playback and capture follow the operating
+system's default audio devices. If a saved **Speakers** or **Microphone** device
+is missing, invalid, or fails to open, playback and voice setup automatically fall
+back to the OS default and then to any other available device of that direction.
+Device discovery in Settings or the audio popout also remaps unavailable Speakers
+and Microphone selections to an available device (preferring the OS default when
+present). Discovery does not open devices or capture a microphone. Hardware routing
+and live stream compatibility remain unverified by the offline tests.
 
 ```sh
 cargo run --locked
@@ -108,6 +106,8 @@ Reset levels, mute/deafen/PTT precedence and changing devices while custom level
 
 Start calls the selected existing DM; incoming calls require Answer or Decline. One active call is retained while navigating text conversations. Start rings once after Discord voice transport allocation is confirmed; Answer never rings. Required DAVE group readiness and native device readiness precede the connected-audio state. An allocation with no endpoint waits within the deadline; incompatible states fail visibly. Hangup closes local audio immediately and sends departure; another call waits for the service's departure acknowledgment. No uncertain ring write or failed main Gateway session automatically starts another call.
 
+Gateway-provided voice and stream endpoints are bounded to 256 bytes after trimming. The transport accepts bare authorities, `wss://` URLs and scheme-relative `//` authorities, preserving any WebSocket routing path before adding protocol version 8 (`?v=8`). The parsed host must remain a non-empty subdomain of `discord.media`; insecure schemes, user information, single leading slashes, supplied queries/fragments, backslashes and embedded ASCII whitespace/control characters are rejected. This is parser compatibility, not evidence that a particular allocation or live call succeeded.
+
 Before the local voice transport authenticates, own-user voice state frames are
 replaceable negotiation candidates: an existing client's state can arrive before the
 acknowledgment of this device's Join. Session, token and endpoint changes revise one
@@ -173,7 +173,7 @@ For the owner-controlled live gate, leave the peer connected in a private DM cal
 DM in Serein, wait for the banner, then explicitly Join. Verify no new ring, actual two-way
 audio, leaving/rejoining while the peer stays, and disappearance after the peer ends the call.
 
-Mute/deafen, saved input/output selection and focused V push-to-talk are implemented. Remappable mute and deafen bindings use global native registration when supported and when a modifier is present; they fall back to focused input on Wayland or when registration is unavailable. Settings → Keybinds offers **Enable global keybinds**, saved on this device and enabled by default. Turning it off unregisters global voice shortcuts; mute, deafen and push-to-talk still work while Serein is focused, with the existing text-entry guards. Push-to-talk releases when focus is lost and is disabled while text entry has focus. It remains focused-only by default. Push to Mute is unassigned by default; once bound, holding it mutes the microphone during a call and releasing it restores the previous state, and it registers globally like push-to-talk. Voice and other remappable actions can also use mouse 3, 4 or 5, optionally with modifiers; left and right click cancel keybind recording instead. A bound mouse button no longer starts middle-click autoscroll or back/forward navigation. Mouse bindings work while Serein is focused on every platform and, with global keybinds enabled, are polled globally on Windows only; macOS, X11 and the Wayland portal have no global mouse-button registration. Devices are initialized only following an explicit call with authenticated empty-room waiting or encrypted readiness, an explicit local microphone test, or an explicitly started voice-message recording; no microphone test or recording runs at startup. Acoustic echo cancellation follows the selected input profile; see below for its limits. During a call, a microphone that fails to open or start, reports a fatal callback error, or delivers no audio callbacks for five seconds is disabled with a visible warning. The call and speaker playback remain connected, and the client periodically retries microphone setup in the background while selecting another input immediately retries. Transient buffer discontinuities and non-fatal stream glitches do not disable the microphone. Ordinary silence does not trigger the warning. Selected speaker failures can fall back to the default output; an unusable output can still fail the call.
+Mute/deafen, saved input/output selection and focused V push-to-talk are implemented. Remappable mute and deafen bindings use global native registration when supported and when a modifier is present; they fall back to focused input on Wayland or when registration is unavailable. Settings → Keybinds offers **Enable global keybinds**, saved on this device and enabled by default. Turning it off unregisters global voice shortcuts; mute, deafen and push-to-talk still work while Serein is focused, with the existing text-entry guards. Push-to-talk releases when focus is lost and is disabled while text entry has focus. It remains focused-only by default. Push to Mute is unassigned by default; once bound, holding it mutes the microphone during a call and releasing it restores the previous state, and it registers globally like push-to-talk. Voice and other remappable actions can also use mouse 3, 4 or 5, optionally with modifiers; left and right click cancel keybind recording instead. A bound mouse button no longer starts middle-click autoscroll or back/forward navigation. Mouse bindings work while Serein is focused on every platform and, with global keybinds enabled, are polled globally on Windows only; macOS, X11 and the Wayland portal have no global mouse-button registration. Devices are initialized only following an explicit call with authenticated empty-room waiting or encrypted readiness, an explicit local microphone test, or an explicitly started voice-message recording; no microphone test or recording runs at startup. Acoustic echo cancellation follows the selected input profile; see below for its limits. During a call, a microphone that fails to open or start, reports a fatal callback error, or delivers no audio callbacks for five seconds is disabled with a visible warning. The call and speaker playback remain connected, and the client periodically retries microphone setup in the background while selecting another input immediately retries. Transient buffer discontinuities and non-fatal stream glitches do not disable the microphone. Ordinary silence does not trigger the warning. Unavailable or failing speaker and microphone selections automatically fall back to the system default or another available device; if no usable output device can open, the call still fails visibly.
 
 One-to-one DM calls accept only their expected peer. Group DM and ordinary server voice calls support up to 64 total participants, with independent bounded decoder/jitter state and mixed mono playback. Ordinary voice accepts only DAVE version 1; encryption downgrades and group identities outside the authenticated participant roster fail closed. Stage mode and its separate audience/source bounds are described below. Call recording is unsupported. Explicit microphone clips use the separate voice-message recorder below. Outgoing screen sharing and macOS camera support is described below. Voice WebSocket resumption has a finite retry budget; failed voice resumption or a fresh main Gateway session requires an explicit new call. A transient main Gateway disconnect suspends controls and cancels pending call HTTP; successful Resume preserves confirmed DM call ownership. Voice credentials, ephemeral DAVE identities and audio stay in bounded session memory. The displayed privacy code applies to the current group epoch; identities are not remembered across calls. Comparing codes does not establish long-term identity verification or text-message encryption.
 

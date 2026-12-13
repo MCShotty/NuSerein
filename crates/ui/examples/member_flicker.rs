@@ -85,6 +85,7 @@ fn main() {
 					roles: vec![],
 					status: Some("online".into()),
 					custom_status: None,
+					custom_status_emoji: None,
 					clients: model::ClientPlatforms::default(),
 					activities: vec![],
 				}))
@@ -125,6 +126,7 @@ fn main() {
 				user: Id(1),
 				status: status.map(str::to_owned),
 				custom_status: online.then(|| "Synthetic status".into()),
+				custom_status_emoji: None,
 				clients: model::ClientPlatforms::default(),
 				activities: if online {
 					vec![model::RichActivity {
@@ -134,6 +136,10 @@ fn main() {
 						state: None,
 						image: None,
 						small_image: None,
+						large_text: None,
+						small_text: None,
+						party_size: None,
+						sync_id: None,
 						ends_at: None,
 						started_at: None,
 					}]

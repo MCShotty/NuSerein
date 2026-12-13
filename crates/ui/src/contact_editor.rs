@@ -92,6 +92,12 @@ impl ContactEditor {
 							commands.push(command);
 						}
 					}
+				} else if !self.nickname && crate::streamer_mode::hiding_personal(ctx) {
+					crate::dialog::notice(
+						ui,
+						crate::dialog::Level::Info,
+						"streamer-mode-hidden-personal",
+					);
 				} else {
 					let label = crate::dialog::label(
 						ui,

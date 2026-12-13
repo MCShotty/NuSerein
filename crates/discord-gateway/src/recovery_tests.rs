@@ -974,3 +974,26 @@ async fn resume_preserves_an_active_subscription_cooldown() {
 		gateway.stop(socket).await;
 	}).await;
 }
+
+#[tokio::test]
+async fn rate_limited_opcode_one_never_blocks_heartbeats() {
+	let gateway = Gateway::new().await;
+	gateway
+		.run(async {
+			let mut socket = gateway.socket(false, Some(2)).await;
+			let mut ready = ready(41, "synthetic-recovery-session");
+			ready["d"]["resume_gateway_url"] = json!("wss://gateway-resume.discord.gg/");
+			send(&mut socket, ready).await;
+			acknowledge(&mut socket, 41).await;
+			send(
+				&mut socket,
+				json!({"op":0,"t":"RATE_LIMITED","s":42,"d":{"opcode":1,"retry_after":86400}}),
+			)
+			.await;
+			timeout(Duration::from_secs(1), acknowledge(&mut socket, 42))
+				.await
+				.expect("RATE_LIMITED on opcode 1 must not delay heartbeats");
+			gateway.stop(socket).await;
+		})
+		.await;
+}

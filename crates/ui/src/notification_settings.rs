@@ -81,7 +81,7 @@ mod tests {
 					"missing {label}"
 				);
 			}
-			for label in ["Email", "Advanced", "Friends come online"] {
+			for label in ["Email", "Advanced"] {
 				assert!(!labels.iter().any(|(s, _)| s == label), "stale {label}");
 			}
 			for (label, sound) in [
@@ -172,19 +172,18 @@ impl Navigation {
 impl MessagingUi {
 	pub(super) fn notification_settings(&mut self, ui: &mut egui::Ui, demo: bool) {
 		if ui.available_width() < 500.0 {
-			ui.horizontal_wrapped(|ui| {
-				for tab in Tab::ALL {
-					if ui
-						.selectable_label(
-							self.settings.notifications.active == tab,
-							crate::i18n::translate_if_key(tab.label()),
-						)
-						.clicked()
-					{
-						self.settings.notifications.jump = Some(tab);
-					}
-				}
-			});
+			let labels: Vec<&str> = Tab::ALL.iter().map(|tab| tab.label()).collect();
+			let selected = Tab::ALL
+				.iter()
+				.position(|tab| *tab == self.settings.notifications.active)
+				.unwrap_or(0);
+			if let Some(index) =
+				design::tab_bar(ui, "notification-narrow-tabs", &labels, &[], selected)
+				&& let Some(&tab) = Tab::ALL.get(index)
+			{
+				self.settings.notifications.jump = Some(tab);
+			}
+			ui.add_space(6.0);
 		}
 		self.settings.notifications.heading(ui, Tab::Overview);
 		design::card(ui, |ui| {
@@ -196,10 +195,66 @@ impl MessagingUi {
 				),
 				&mut self.notifications_enabled,
 			);
+			design::card_divider(ui);
+			design::switch(
+				ui,
+				"notification-hide-preview",
+				Some("notification-hide-preview-desc"),
+				&mut self.notification_options.hide_message_preview,
+			);
+			design::card_divider(ui);
+			design::switch(
+				ui,
+				"notification-taskbar-flash",
+				Some("notification-taskbar-flash-desc"),
+				&mut self.notification_options.taskbar_flash,
+			);
+			design::card_divider(ui);
+			design::switch(
+				ui,
+				"notification-friend-online",
+				Some("notification-friend-online-desc"),
+				&mut self.notification_options.friend_online_notifications,
+			);
 			if !demo && !self.notification_status.is_empty() {
 				design::hint(ui, self.notification_status);
 			}
 		});
+		design::group(
+			ui,
+			&crate::i18n::translate("notification-tts-heading"),
+			|ui| {
+				design::slider_row(
+					ui,
+					"notification-tts-rate",
+					Some("notification-tts-rate-desc"),
+					&mut self.notification_options.tts_rate_percent,
+					model::notification_preferences::MIN_TTS_RATE_PERCENT
+						..=model::notification_preferences::MAX_TTS_RATE_PERCENT,
+					"%",
+				);
+				design::card_divider(ui);
+				design::row(
+					ui,
+					"notification-tts-scope",
+					Some("notification-tts-scope-desc"),
+					|ui| {
+						egui::ComboBox::from_id_salt("notification-tts-scope")
+							.width(ui.available_width().min(220.0))
+							.selected_text(tts_scope_label(self.notification_options.tts_scope))
+							.show_ui(ui, |ui| {
+								for scope in model::notification_preferences::TtsScope::ALL {
+									ui.selectable_value(
+										&mut self.notification_options.tts_scope,
+										scope,
+										tts_scope_label(scope),
+									);
+								}
+							});
+					},
+				);
+			},
+		);
 		self.settings.notifications.heading(ui, Tab::Sounds);
 		design::card(ui, |ui| {
 			design::slider_row(
@@ -283,6 +338,51 @@ impl MessagingUi {
 					&mut self.notification_options.user_leave,
 					Sound::UserLeave,
 				),
+				(
+					"notification-sound-ptt-activate",
+					&mut self.notification_options.ptt_activate,
+					Sound::PttActivate,
+				),
+				(
+					"notification-sound-ptt-deactivate",
+					&mut self.notification_options.ptt_deactivate,
+					Sound::PttDeactivate,
+				),
+				(
+					"notification-sound-disconnect",
+					&mut self.notification_options.disconnect,
+					Sound::Disconnect,
+				),
+				(
+					"notification-sound-stream-started",
+					&mut self.notification_options.stream_started,
+					Sound::StreamStarted,
+				),
+				(
+					"notification-sound-stream-ended",
+					&mut self.notification_options.stream_ended,
+					Sound::StreamEnded,
+				),
+				(
+					"notification-sound-viewer-join",
+					&mut self.notification_options.viewer_join,
+					Sound::ViewerJoin,
+				),
+				(
+					"notification-sound-viewer-leave",
+					&mut self.notification_options.viewer_leave,
+					Sound::ViewerLeave,
+				),
+				(
+					"notification-sound-moved",
+					&mut self.notification_options.moved,
+					Sound::Moved,
+				),
+				(
+					"notification-sound-stage-invite",
+					&mut self.notification_options.stage_invite,
+					Sound::StageInvite,
+				),
 			];
 			for (index, (label, value, sound)) in sounds.into_iter().enumerate() {
 				if index > 0 {
@@ -343,4 +443,12 @@ impl MessagingUi {
 			});
 		});
 	}
+}
+
+fn tts_scope_label(scope: model::notification_preferences::TtsScope) -> String {
+	crate::i18n::translate(match scope {
+		model::notification_preferences::TtsScope::AllChannels => "notification-tts-all",
+		model::notification_preferences::TtsScope::CurrentChannel => "notification-tts-current",
+		model::notification_preferences::TtsScope::Never => "notification-tts-never",
+	})
 }

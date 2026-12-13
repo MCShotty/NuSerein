@@ -248,6 +248,10 @@ fn preview_card(
 			image: image(&presence.large_image)
 				.or_else(|| application.map(model::ActivityImage::Application)),
 			small_image: image(&presence.small_image),
+			large_text: None,
+			small_text: None,
+			party_size: None,
+			sync_id: None,
 			started_at,
 			ends_at,
 		};

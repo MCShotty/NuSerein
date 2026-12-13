@@ -515,7 +515,7 @@ pub enum CameraDenoisingStatus {
 	TooSlow,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct VideoSettings {
 	pub codec: VideoCodec,
 	pub bandwidth: VideoBandwidth,
@@ -523,6 +523,24 @@ pub struct VideoSettings {
 	pub camera_resolution: VideoResolution,
 	pub camera_frame_rate: VideoFrameRate,
 	pub camera_denoising: CameraDenoising,
+	/// Prefer hardware-accelerated video decoding when a compatible GPU adapter is available.
+	pub hardware_decode: bool,
+	/// Prefer the OpenH264 software H.264 encoder for outgoing video when H.264 is selected.
+	pub openh264: bool,
+}
+impl Default for VideoSettings {
+	fn default() -> Self {
+		Self {
+			codec: Default::default(),
+			bandwidth: Default::default(),
+			quality: Default::default(),
+			camera_resolution: Default::default(),
+			camera_frame_rate: Default::default(),
+			camera_denoising: Default::default(),
+			hardware_decode: true,
+			openh264: false,
+		}
+	}
 }
 impl<'de> Deserialize<'de> for VideoSettings {
 	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -551,6 +569,8 @@ impl<'de> Deserialize<'de> for VideoSettings {
 			camera_frame_rate: Option<VideoFrameRate>,
 			#[serde(deserialize_with = "known")]
 			camera_denoising: Option<CameraDenoising>,
+			hardware_decode: Option<bool>,
+			openh264: Option<bool>,
 		}
 		let saved = Saved::deserialize(deserializer)?;
 		Ok(Self {
@@ -560,6 +580,8 @@ impl<'de> Deserialize<'de> for VideoSettings {
 			camera_resolution: saved.camera_resolution.unwrap_or_default(),
 			camera_frame_rate: saved.camera_frame_rate.unwrap_or_default(),
 			camera_denoising: saved.camera_denoising.unwrap_or_default(),
+			hardware_decode: saved.hardware_decode.unwrap_or(true),
+			openh264: saved.openh264.unwrap_or(false),
 		})
 	}
 }
@@ -589,6 +611,8 @@ pub struct Processing {
 	pub suppression_level: u8,
 	pub echo_cancellation: bool,
 	pub automatic_gain: bool,
+	/// Adaptive speech-aware voice activity detection (Auto-VAD); overrides manual sensitivity_db when enabled.
+	pub auto_sensitivity: bool,
 	/// None is an open microphone; otherwise a dBFS threshold with a short release hold.
 	pub sensitivity_db: Option<i16>,
 }
@@ -599,6 +623,7 @@ impl Default for Processing {
 			suppression_level: 2,
 			echo_cancellation: true,
 			automatic_gain: true,
+			auto_sensitivity: false,
 			sensitivity_db: Some(-55),
 		}
 	}
@@ -613,6 +638,7 @@ impl Processing {
 			suppression_level: 0,
 			echo_cancellation: false,
 			automatic_gain: false,
+			auto_sensitivity: false,
 			sensitivity_db: None,
 		}
 	}

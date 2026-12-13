@@ -496,6 +496,26 @@ impl AccessUi {
 			ui.weak(crate::i18n::translate("server-access-incident-unavailable"));
 			return;
 		};
+		if let Some(at) = settings.raid_detected_at {
+			dialog::notice(
+				ui,
+				dialog::Level::Warning,
+				&crate::i18n::translate_args(
+					"server-access-raid-detected",
+					&[("date", &date(Some(at)))],
+				),
+			);
+		}
+		if let Some(at) = settings.dm_spam_detected_at {
+			dialog::notice(
+				ui,
+				dialog::Level::Warning,
+				&crate::i18n::translate_args(
+					"server-access-dm-spam-detected",
+					&[("date", &date(Some(at)))],
+				),
+			);
+		}
 		for (label_key, until) in [
 			("server-access-invitations", before.invites_until),
 			("server-access-non-friend-dms-full", before.dms_until),

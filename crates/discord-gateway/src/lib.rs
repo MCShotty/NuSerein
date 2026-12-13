@@ -189,6 +189,7 @@ fn reaction_event(
 						emoji: delta.emoji,
 						add: name == "MESSAGE_REACTION_ADD",
 						burst: delta.burst,
+						burst_colors: delta.burst_colors,
 					});
 				}
 			}
@@ -1299,8 +1300,14 @@ impl ActiveMembers {
 			model::Patch::Null => None,
 			model::Patch::Value(text) => Some(text.as_str().to_owned()),
 		};
+		let mut custom_status_emoji = match update.custom_status_emoji {
+			model::Patch::Absent => previous.custom_status_emoji.clone(),
+			model::Patch::Null => None,
+			model::Patch::Value(emoji) => Some(emoji),
+		};
 		if explicit_unknown || status.as_deref() == Some("offline") {
 			custom_status = None;
+			custom_status_emoji = None;
 		}
 		let resolved = model::MemberPresence {
 			user: update.user,
@@ -1316,6 +1323,7 @@ impl ActiveMembers {
 			},
 			status,
 			custom_status,
+			custom_status_emoji,
 		};
 		if !resolved.valid() {
 			return Ok(());
@@ -1329,6 +1337,7 @@ impl ActiveMembers {
 				model::MemberSlot::Person(row) if row.user.id == update.user => {
 					changed |= row.status != resolved.status
 						|| row.custom_status != resolved.custom_status
+						|| row.custom_status_emoji != resolved.custom_status_emoji
 						|| row.activities != resolved.activities
 						|| row.clients != resolved.clients;
 					client_core::presence::projected_row_bytes(row, &resolved)
@@ -1367,11 +1376,13 @@ impl ActiveMembers {
 		for row in self.people_mut().filter(|row| row.user.id == update.user) {
 			if row.status != resolved.status
 				|| row.custom_status != resolved.custom_status
+				|| row.custom_status_emoji != resolved.custom_status_emoji
 				|| row.activities != resolved.activities
 				|| row.clients != resolved.clients
 			{
 				row.status = resolved.status.clone();
 				row.custom_status = resolved.custom_status.clone();
+				row.custom_status_emoji = resolved.custom_status_emoji.clone();
 				row.activities = resolved.activities.clone();
 				row.clients = resolved.clients;
 			}
@@ -2767,6 +2778,21 @@ async fn run_observed_inner(
 										}
 										let incident_now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() as i128;
 										let incident_updates:Vec<_>=ready.guilds.iter().filter_map(|guild|match guild.incident_patch(){model::Patch::Value(incident) if incident.active(incident_now)=>Some((guild.id,incident)),_=>None}).take(256).collect();
+										let active_event_updates: Vec<(Id, Vec<Id>)> = ready
+											.guilds
+											.iter()
+											.filter_map(|guild| {
+												let active: Vec<Id> = guild
+													.guild_scheduled_events
+													.iter()
+													.filter(|e| e.status == 2 && e.id.0 != 0)
+													.map(|e| e.id)
+													.take(model::community::MAX_ACTIVE_EVENTS_PER_GUILD)
+													.collect();
+												(!active.is_empty()).then_some((guild.id, active))
+											})
+											.take(model::community::MAX_ACTIVE_EVENT_GUILDS)
+											.collect();
 										let (guilds, channels) = ready.navigation().map_err(|_| Failure::ProtocolAt("Gateway login: invalid or oversized channel/thread navigation"))?;
 										warnings.entries |= ready.skipped;
 										let (read_entries,read_version,partial)=ready.read_state.take().map_or((None,None,false),|snapshot|(Some(snapshot.entries.into_iter().filter(|e|e.kind==0).map(|e|(e.id,e.last_message_id,e.mention_count)).collect()),snapshot.version,snapshot.partial));
@@ -2785,8 +2811,14 @@ async fn run_observed_inner(
 											read_state: client_core::read_state::Event::Snapshot {entries:read_entries,version:read_version,partial},
 											notifications, session_dnd: ready.sessions.as_ref().and_then(|s| s.dnd()), warnings,
 										}.prepare()?)))?;
+										if let Some(hash) = ready.auth_session_id_hash.take() {
+											emit(Event::AuthSessionHash(Some(hash)))?;
+										}
 										emit(Event::GuildDisplayMetadata(display_metadata))?;
 										for(guild,incident)in incident_updates{emit(Event::ServerIncident{guild,incident:Some(incident)})?;}
+										for (guild, events) in active_event_updates {
+											emit(Event::ActiveEvents { guild, events })?;
+										}
 										// A new session does not replay settings changed while disconnected.
 										if was_ready { emit(Event::AccountSettings { status: true, folders: true })?; }
 										was_ready = true;
@@ -2818,8 +2850,8 @@ async fn run_observed_inner(
 										struct Meta { guild_id: Option<Id>, nonce: Option<String> }
 										#[derive(serde::Deserialize)]
 										struct Limited { opcode: u8, retry_after: f64, #[serde(default)] meta: Meta }
-										if packet.d.get().len()<=4096 && let Ok(limited)=decode::<Limited>(packet.d.get().as_bytes()) && limited.retry_after.is_finite() && (0.0..=86400.0).contains(&limited.retry_after) {
-											let delay=Duration::from_secs_f64(limited.retry_after);
+										if packet.d.get().len()<=4096 && let Ok(limited)=decode::<Limited>(packet.d.get().as_bytes()) && limited.opcode != 1 && limited.retry_after.is_finite() && (0.0..=86400.0).contains(&limited.retry_after) {
+											let delay=Duration::from_secs_f64(limited.retry_after.min(300.0));
 											writer.cooldown(limited.opcode,limited.meta.guild_id,delay);
 											if limited.opcode==8 {queries.limited(limited.meta.guild_id,limited.meta.nonce.as_deref(),delay,&emit)?;roster_worker.limited(limited.meta.guild_id,limited.meta.nonce.as_deref());}
 											record(ConnectionReason::RateLimited,None,attempt,writer.occupancy());
@@ -2860,8 +2892,24 @@ async fn run_observed_inner(
 										for event in replayed_presence.drain(..) { emit(event)?; }
 										ready_at = Some(Instant::now()); },
 									"GUILD_SCHEDULED_EVENT_EXCEPTION_CREATE" | "GUILD_SCHEDULED_EVENT_EXCEPTION_DELETE" | "GUILD_SCHEDULED_EVENT_EXCEPTION_UPDATE" | "GUILD_SCHEDULED_EVENT_CREATE" | "GUILD_SCHEDULED_EVENT_UPDATE" | "GUILD_SCHEDULED_EVENT_DELETE" | "GUILD_SCHEDULED_EVENT_USER_ADD" | "GUILD_SCHEDULED_EVENT_USER_REMOVE" | "STAGE_INSTANCE_CREATE" | "STAGE_INSTANCE_UPDATE" | "STAGE_INSTANCE_DELETE" => {
-										#[derive(serde::Deserialize)] struct Notice { guild_id: Id, #[serde(default)] channel_id: Option<Id> }
-										if let Ok(notice)=decode::<Notice>(packet.d.get().as_bytes()) { emit(Event::CommunityChanged {guild:notice.guild_id, channel:notice.channel_id, stage_ended:packet.t.as_deref()==Some("STAGE_INSTANCE_DELETE")})?; }
+										#[derive(serde::Deserialize)] struct Notice { guild_id: Id, #[serde(default)] channel_id: Option<Id>, #[serde(default)] id: Option<Id>, #[serde(default)] status: Option<u8> }
+										if let Ok(notice)=decode::<Notice>(packet.d.get().as_bytes()) {
+											let kind = packet.t.as_deref();
+											emit(Event::CommunityChanged {guild:notice.guild_id, channel:notice.channel_id, stage_ended:kind==Some("STAGE_INSTANCE_DELETE")})?;
+											if let Some(event) = notice.id.filter(|id| id.0 != 0) {
+												match kind {
+													Some("GUILD_SCHEDULED_EVENT_CREATE" | "GUILD_SCHEDULED_EVENT_UPDATE") => {
+														if let Some(status) = notice.status {
+															emit(Event::ActiveEventChanged { guild: notice.guild_id, event, active: status == 2 })?;
+														}
+													}
+													Some("GUILD_SCHEDULED_EVENT_DELETE") => {
+														emit(Event::ActiveEventChanged { guild: notice.guild_id, event, active: false })?;
+													}
+													_ => {}
+												}
+											}
+										}
 									}
 									"CALL_CREATE" | "CALL_UPDATE" | "CALL_DELETE" | "CHANNEL_INFO" | "VOICE_CHANNEL_START_TIME_UPDATE" | "VOICE_CHANNEL_STATUS_UPDATE" | "VOICE_STATE_UPDATE" | "VOICE_SERVER_UPDATE" | "STREAM_CREATE" | "STREAM_SERVER_UPDATE" | "STREAM_DELETE" => calls.dispatch(packet.t.as_deref().unwrap_or(""),packet.d.get().as_bytes(),owner_id,&emit)?,
 									"THREAD_MEMBER_LIST_UPDATE" => {
@@ -3081,12 +3129,17 @@ async fn run_observed_inner(
 										let update=channel_events::update(packet.d.get().as_bytes(),&mut inbox)?;
 										if let Some(channel)=update.restored {channel_events::admit_call(&channel,&known_guilds,&mut calls);emit(Event::ChannelRestored(channel))?;}
 										if let Event::Unavailable(id)=&update.event {calls.invalidate(*id);}
-										if let Event::ChannelChanged(patch)=&update.event && let model::Patch::Value(kind)=patch.kind && !matches!(kind,1..=3) {calls.invalidate(patch.id);}
+										if let Event::ChannelChanged(patch)=&update.event && let model::Patch::Value(kind)=patch.kind && !matches!(kind,1..=3 | 13) {calls.invalidate(patch.id);}
 										emit(update.event)?;
 										if let Some((channel, pending, spam)) = update.inbox {
 											emit(Event::UserAction(client_core::user_actions::Event::DirectInbox { channel, pending, spam }))?;
 										}
 										if let Some(permissions)=permissions {emit(permissions)?;}
+									}
+									"CHANNEL_PINS_UPDATE" => {
+										if let Ok(patch) = discord_protocol::pins_update(packet.d.get().as_bytes()) {
+											emit(Event::ChannelChanged(patch))?;
+										}
 									}
 									"THREAD_CREATE" | "THREAD_UPDATE" | "THREAD_DELETE" | "THREAD_LIST_SYNC" | "THREAD_MEMBERS_UPDATE" => {
 										if let Some(event) = thread_events::decode_event(packet.t.as_deref().unwrap_or(""), packet.d.get().as_bytes(), owner_id)? { emit(event)?; }
@@ -3126,6 +3179,17 @@ async fn run_observed_inner(
 										}
 										emit(Event::GuildChanged(display))?;
 										if let model::Patch::Value(incident)=guild.incident_patch(){emit(Event::ServerIncident{guild:guild.id,incident:Some(incident)})?;}
+										let active_events: Vec<Id> = guild
+											.guild_scheduled_events
+											.iter()
+											.filter(|e| e.status == 2 && e.id.0 != 0)
+											.map(|e| e.id)
+											.take(model::community::MAX_ACTIVE_EVENTS_PER_GUILD)
+											.collect();
+										emit(Event::ActiveEvents {
+											guild: guild.id,
+											events: active_events,
+										})?;
 
 										if let Some(permissions)=permissions {emit(Event::Permissions(client_core::permissions::Event::Snapshot(permissions)))?;}
 										if let Some(gate)=owner_id.and_then(|owner|onboarding::guild(packet.d.get().as_bytes(),owner)) {emit(Event::Onboarding(client_core::onboarding::Event::Gates { snapshot: false, gates: vec![gate] }))?;}
@@ -3852,7 +3916,7 @@ mod tests {
 		] {
 			let event = reaction_event(name, &serde_json::to_vec(&wire).unwrap(), true).unwrap();
 			assert!(matches!(event, ReactionEvent::Delta {
-				channel: Id(2), message: Id(3), user: Id(4), emoji, add, burst: true,
+				channel: Id(2), message: Id(3), user: Id(4), emoji, add, burst: true, ..
 			} if add == adding && emoji.id == Some(Id(5)) && emoji.name.is_none()));
 		}
 		for fields in [
@@ -3924,7 +3988,7 @@ mod tests {
 	            let game = |name: &str| discord_protocol::rpc::ActivityFields::default().into_activity(Id(42), name.into()).unwrap();
 	            let (activity, receiver) = watch::channel(Some(game("osu!")));
 				let (own_presence, presence_receiver) = watch::channel(model::OwnPresence {
-					status: model::PresenceStatus::DoNotDisturb, custom_status: "Synthetic focus".into(), expires_at_ms: None,
+					status: model::PresenceStatus::DoNotDisturb, custom_status: "Synthetic focus".into(), emoji: None, expires_at_ms: None,
 				});
 	            let (observations, mut observed) = watch::channel(ActivityObservation::Unconfirmed);
 	            let (finished, done) = tokio::sync::oneshot::channel();
@@ -3989,7 +4053,7 @@ mod tests {
 	                                    observed.wait_for(|value| *value == expected).await.unwrap();
 	                                }
 	                                activity.send(Some(game("Skipped intermediate"))).unwrap();
-									own_presence.send_replace(model::OwnPresence {status:model::PresenceStatus::DoNotDisturb,custom_status:"On a break".into(),expires_at_ms:None});
+									own_presence.send_replace(model::OwnPresence {status:model::PresenceStatus::DoNotDisturb,custom_status:"On a break".into(),emoji:None,expires_at_ms:None});
 	                                activity.send(Some(game("Minecraft"))).unwrap();
 	                                observed.wait_for(|value| *value == ActivityObservation::Unconfirmed).await.unwrap();
 	                            }
@@ -4402,7 +4466,7 @@ mod tests {
                     if let Event::Reactions(reaction)=&event {
                         let change=reaction_changes.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
                         match reaction {
-                            client_core::reactions::Event::Delta{channel,message,user,emoji,add,burst} => {
+                            client_core::reactions::Event::Delta{channel,message,user,emoji,add,burst,..} => {
                                 assert!(change < 2);
                                 assert_eq!((*channel,*message,*user),(Id(4),Id(9),Id(1)));
                                 assert_eq!(*add,change==0);
@@ -4791,7 +4855,7 @@ mod tests {
 				|event| {
 					match event {
 						Event::Startup(_) => controls.try_send(V::Sync { channel: Id(2) }).unwrap(),
-						Event::Voice(E::Call { channel, ringing, participants, unavailable }) => {
+						Event::Voice(E::Call { channel, ringing, participants, unavailable, region: _ }) => {
 							assert_eq!(channel, Id(2));
 							assert_eq!(ringing, Some(vec![]));
 							assert!(!unavailable);
@@ -4852,6 +4916,134 @@ mod tests {
             let client = async { let result = client.await; let _ = client_finished.send(()); result };
             let ((),result)=tokio::join!(server,client);assert_eq!(result,Err(Failure::Expired));
         }).await.unwrap();
+	}
+	#[tokio::test]
+	async fn stage_channel_update_preserves_call_eligibility_over_local_gateway() {
+		use client_core::voice::{Command as V, Event as E};
+		use std::sync::atomic::{AtomicU8, Ordering};
+		timeout(Duration::from_secs(45), async {
+			let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+			let endpoint = format!("ws://{}/", listener.local_addr().unwrap());
+			let (controls, receive) = mpsc::channel(8);
+			let (client_finished, terminal_observed) = tokio::sync::oneshot::channel();
+			let updates = AtomicU8::new(0);
+			let server = async {
+				let (stream, _) = listener.accept().await.unwrap();
+				let mut socket = accept_async(stream).await.unwrap();
+				send(&mut socket, json!({"op":10,"d":{"heartbeat_interval":1000}})).await;
+				assert_eq!(packet(&mut socket).await["op"], 2);
+				let mut ready = ready(1, "synthetic-stage-session");
+				ready["d"]["guilds"] = json!([{"id":"2","name":"Synthetic guild","properties":{"owner_id":"9"},"channels":[{"id":"13","type":13,"name":"Stage"}]}]);
+				send(&mut socket, ready).await;
+				send(
+					&mut socket,
+					json!({"op":0,"t":"CHANNEL_UPDATE","s":2,"d":{"id":"13","guild_id":"2","type":13,"name":"Stage Updated"}}),
+				)
+				.await;
+				let mut joined = false;
+				loop {
+					let p = packet(&mut socket).await;
+					if p["op"] == 1 {
+						send(&mut socket, json!({"op":11,"d":null})).await;
+						continue;
+					}
+					if p["op"] == 43 {
+						continue;
+					}
+					assert_eq!(p["op"], 4);
+					assert_eq!(p["d"]["guild_id"], "2");
+					if !joined {
+						assert_eq!(p["d"]["channel_id"], "13");
+						joined = true;
+						send(
+							&mut socket,
+							json!({"op":0,"t":"VOICE_STATE_UPDATE","s":3,"d":{"guild_id":"2","user_id":"1","channel_id":"13","session_id":"synthetic-stage-call","self_mute":false,"self_deaf":false}}),
+						)
+						.await;
+						send(
+							&mut socket,
+							json!({"op":0,"t":"VOICE_SERVER_UPDATE","s":4,"d":{"guild_id":"2","channel_id":"13","token":"synthetic-stage-token","endpoint":"voice.discord.media:443"}}),
+						)
+						.await;
+						send(
+							&mut socket,
+							json!({"op":0,"t":"CHANNEL_UPDATE","s":5,"d":{"id":"13","guild_id":"2","type":13,"name":"Stage Live"}}),
+						)
+						.await;
+					} else {
+						assert!(p["d"]["channel_id"].is_null());
+						break;
+					}
+				}
+				socket
+					.send(Frame::Close(Some(CloseFrame {
+						code: CloseCode::Library(4004),
+						reason: "synthetic stop".into(),
+					})))
+					.await
+					.unwrap();
+				terminal_observed.await.unwrap();
+			};
+			let client = run_inner(
+				Arc::new(
+					SessionSecret::from_owner_input("synthetic-owner-session".into()).unwrap(),
+				),
+				"wss://gateway.discord.gg/".into(),
+				watch::channel(None).1,
+				receive,
+				None,
+				|event| {
+					match event {
+						Event::ChannelChanged(patch) if patch.id == Id(13) => {
+							match updates.fetch_add(1, Ordering::AcqRel) {
+								0 => controls
+									.try_send(V::Join {
+										channel: Id(13),
+										request: 7,
+										ring: false,
+										mute: false,
+										deaf: false,
+									})
+									.unwrap(),
+								1 => controls
+									.try_send(V::Leave {
+										channel: Id(13),
+										request: 7,
+									})
+									.unwrap(),
+								_ => {}
+							}
+						}
+						Event::Voice(E::Failed { .. }) => {
+							panic!("Stage channel update must not invalidate call eligibility")
+						}
+						Event::Voice(E::State {
+							request, session, ..
+						}) => {
+							assert_eq!(request, Some(7));
+							assert_eq!(session.unwrap().expose(), "synthetic-stage-call");
+						}
+						Event::Voice(E::Server { request, token, .. }) => {
+							assert_eq!(request, 7);
+							assert_eq!(token.unwrap().expose(), "synthetic-stage-token");
+						}
+						_ => {}
+					}
+					Ok(())
+				},
+				Some(&endpoint),
+			);
+			let client = async {
+				let result = client.await;
+				let _ = client_finished.send(());
+				result
+			};
+			let ((), result) = tokio::join!(server, client);
+			assert_eq!(result, Err(Failure::Expired));
+			assert_eq!(updates.load(Ordering::Acquire), 2);
+		})
+		.await
+		.unwrap();
 	}
 }
 
@@ -5134,6 +5326,7 @@ mod member_tests {
 			user: Id(user),
 			status: status.map(str::to_owned),
 			custom_status: custom.map(str::to_owned),
+			custom_status_emoji: None,
 			activities: vec![],
 			clients: model::ClientPlatforms::default(),
 		}
@@ -5571,6 +5764,7 @@ mod member_tests {
 				user,
 				status,
 				custom_status: model::Patch::Absent,
+				custom_status_emoji: model::Patch::Absent,
 				activities: model::Patch::Absent,
 				clients: model::Patch::Absent,
 			};
@@ -5685,6 +5879,7 @@ mod member_tests {
 						user: Id(id),
 						status: model::Patch::Value("online".into()),
 						custom_status: model::Patch::Value("\u{1f680}".repeat(128)),
+						custom_status_emoji: model::Patch::Absent,
 						activities: model::Patch::Absent,
 						clients: model::Patch::Absent,
 					},
@@ -5729,6 +5924,7 @@ mod member_tests {
 				user: Id(3),
 				status: model::Patch::Value(status.into()),
 				custom_status: model::Patch::Absent,
+				custom_status_emoji: model::Patch::Absent,
 				activities: model::Patch::Absent,
 				clients: model::Patch::Absent,
 			};
@@ -5753,6 +5949,7 @@ mod member_tests {
 					user: Id(3),
 					status: model::Patch::Null,
 					custom_status: model::Patch::Absent,
+					custom_status_emoji: model::Patch::Absent,
 					activities: model::Patch::Absent,
 					clients: model::Patch::Absent,
 				},

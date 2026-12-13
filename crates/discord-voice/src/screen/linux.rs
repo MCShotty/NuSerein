@@ -327,15 +327,16 @@ pub(super) fn run(
 				);
 				// A rate change updates only the encoder, preserving the approved
 				// source, preview and audio. Do not restart while waiting for its first IDR.
-				let reconfigure = progress.operation(NativeOperation::OpeningEncoder);
 				if !waiting_keyframe
 					&& let Some(encoder) = encoding.as_mut()
-					&& progress.result(encoder.set_bitrate(target))?
+					&& encoder.needs_bitrate_change(target)
 				{
-					waiting_keyframe = true;
-					keyframe.store(true, Ordering::Release);
+					let _reconfigure = progress.operation(NativeOperation::OpeningEncoder);
+					if progress.result(encoder.set_bitrate(target))? {
+						waiting_keyframe = true;
+						keyframe.store(true, Ordering::Release);
+					}
 				}
-				drop(reconfigure);
 				// Counted per pass: whether a picture was taken, and whether one was left
 				// in the pipeline because the transport had not drained the last.
 				let mut pulled = false;
@@ -504,6 +505,12 @@ pub(super) fn run(
 								metrics.finish(crate::diagnostics::Stage::Encode, start);
 								if !packet.data.is_empty() && (!waiting_keyframe || packet.keyframe)
 								{
+									if !ready.load(Ordering::Acquire)
+										|| stop.load(Ordering::Acquire)
+										|| audio_epoch.load(Ordering::Acquire) != reset_generation
+									{
+										continue;
+									}
 									let frame = EncodedFrame {
 										geometry_generation: current_output
 											.ok_or("Screen dimensions are unresolved")?
@@ -515,11 +522,7 @@ pub(super) fn run(
 										epoch: packet.epoch,
 										reset_generation: encoder.reset_generation(),
 									};
-									if ready.load(Ordering::Acquire)
-										&& audio_epoch.load(Ordering::Acquire)
-											== encoder.reset_generation() && !stop
-										.load(Ordering::Acquire) && send.try_send(frame).is_ok()
-									{
+									if send.try_send(frame).is_ok() {
 										waiting_keyframe = false;
 										*started = Instant::now();
 										let active = if audio_stopped {

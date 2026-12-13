@@ -91,6 +91,16 @@ pub fn search_terms(query: &str) -> Result<SearchTerms, &'static str> {
 	};
 	Ok((content, filters))
 }
+/// Sort order for conversation and server searches.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SearchSort {
+	#[default]
+	Newest,
+	Oldest,
+	/// Unofficial normal-client relevance sort (`sort_by=relevance&sort_order=desc`).
+	Relevant,
+}
+
 pub struct SearchHit {
 	pub id: Id,
 	pub channel: Id,
@@ -102,6 +112,11 @@ pub struct SearchHit {
 	pub embeds: Vec<crate::Embed>,
 	pub embeds_suppressed: bool,
 	pub forwarded: bool,
+	pub reactions: Vec<crate::Reaction>,
+	pub sticker_items: Vec<crate::Sticker>,
+	pub reply_to: Option<Id>,
+	pub reply_deleted: bool,
+	pub reply_preview: Option<Box<crate::ReplyPreview>>,
 }
 pub struct SearchPage {
 	pub hits: Vec<SearchHit>,
@@ -131,27 +146,31 @@ impl SearchPage {
 						+ h.embeds.capacity().saturating_sub(h.embeds.len())
 							* size_of::<crate::Embed>()
 						+ h.embeds.iter().map(crate::Embed::bytes).sum::<usize>()
+						+ h.reactions.capacity().saturating_sub(h.reactions.len())
+							* size_of::<crate::Reaction>()
+						+ crate::reaction_bytes(&h.reactions)
+						+ crate::sticker_bytes(&h.sticker_items)
+						+ h.reply_preview.as_ref().map_or(0, |p| p.bytes())
 				})
 				.sum::<usize>()
 	}
 	/// `channel` is `None` for a server-wide search, whose hits may come from any channel.
-	/// Hits follow the requested order: newest first, or oldest first.
-	/// A `cursor` page continues past that message: older ones newest first, newer ones oldest
-	/// first.
-	pub fn valid(&self, channel: Option<Id>, cursor: Option<Id>, oldest: bool) -> bool {
+	/// Hits follow the requested order: newest first, oldest first, or relevance order.
+	/// A `cursor` page continues past that message for timestamp-sorted searches.
+	pub fn valid(&self, channel: Option<Id>, cursor: Option<Id>, sort: SearchSort) -> bool {
 		self.valid_hits(channel)
 			&& self.pin_cursor.is_none()
-			&& self
-				.hits
-				.iter()
-				.all(|h| cursor.is_none_or(|c| if oldest { h.id > c } else { h.id < c }))
-			&& self.hits.windows(2).all(|w| {
-				if oldest {
-					w[0].id < w[1].id
-				} else {
-					w[0].id > w[1].id
+			&& match sort {
+				SearchSort::Relevant => cursor.is_none(),
+				SearchSort::Oldest => {
+					self.hits.iter().all(|h| cursor.is_none_or(|c| h.id > c))
+						&& self.hits.windows(2).all(|w| w[0].id < w[1].id)
 				}
-			})
+				SearchSort::Newest => {
+					self.hits.iter().all(|h| cursor.is_none_or(|c| h.id < c))
+						&& self.hits.windows(2).all(|w| w[0].id > w[1].id)
+				}
+			}
 	}
 	/// Pin order follows pin time, not message creation time.
 	pub fn valid_pins(&self, channel: Id) -> bool {
@@ -168,6 +187,8 @@ impl SearchPage {
 					&& crate::valid_mentions(&h.mentions)
 					&& crate::valid_attachments(&h.attachments)
 					&& crate::valid_embeds(&h.embeds)
+					&& crate::valid_reactions(&h.reactions)
+					&& crate::valid_stickers(&h.sticker_items, crate::MAX_MESSAGE_STICKERS)
 					&& h.excerpt.len() <= 8192
 			}) && self
 			.hits

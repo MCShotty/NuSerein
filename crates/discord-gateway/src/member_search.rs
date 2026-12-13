@@ -604,6 +604,11 @@ mod tests {
 					default_message_notifications: None,
 				}],
 				channels: vec![model::Channel {
+					topic: None,
+					rate_limit_per_user: 0,
+					user_limit: 0,
+					nsfw: false,
+					last_pin_timestamp: None,
 					id: Id(101),
 					guild: Some(Id(10)),
 					parent_id: None,

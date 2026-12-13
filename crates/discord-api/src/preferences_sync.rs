@@ -24,6 +24,13 @@ fn fields_body(fields: &Fields) -> Result<Value, Failure> {
 	insert(&mut body, "suppress_everyone", &fields.suppress_everyone);
 	insert(&mut body, "suppress_roles", &fields.suppress_roles);
 	insert(&mut body, "hide_muted_channels", &fields.hide_muted);
+	insert(&mut body, "notify_highlights", &fields.notify_highlights);
+	insert(
+		&mut body,
+		"mute_scheduled_events",
+		&fields.mute_scheduled_events,
+	);
+	insert(&mut body, "mobile_push", &fields.mobile_push);
 	match fields.mute_until {
 		Patch::Absent => {}
 		Patch::Null => body["mute_config"] = json!({"end_time":null,"selected_time_window":-1}),

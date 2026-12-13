@@ -36,6 +36,9 @@ pub struct Command {
 	pub contexts: Option<Vec<u8>>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub integration_types: Option<Vec<u8>>,
+	/// Documented age-restricted (NSFW) command flag; only usable inside NSFW channels.
+	#[serde(default, skip_serializing_if = "is_false")]
+	pub nsfw: bool,
 	#[serde(skip)]
 	pub application_name: String,
 	#[serde(skip)]
@@ -853,6 +856,7 @@ mod attachment_tests {
 			default_member_permissions: None,
 			permissions: Default::default(),
 			application_permissions: Default::default(),
+			nsfw: false,
 			options: vec![CommandOption {
 				kind: 2,
 				name: "group".into(),

@@ -30,6 +30,22 @@ impl ReactionEmoji {
 	}
 }
 
+pub const MAX_BURST_COLORS: usize = 4;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ReactionCountDetails {
+	#[serde(default)]
+	pub burst: u32,
+	#[serde(default)]
+	pub normal: u32,
+}
+
+pub fn valid_burst_color(color: &str) -> bool {
+	matches!(color.len(), 4 | 7 | 9)
+		&& color.starts_with('#')
+		&& color[1..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Reaction {
 	pub emoji: ReactionEmoji,
@@ -37,12 +53,43 @@ pub struct Reaction {
 	pub me: bool,
 	#[serde(default)]
 	pub me_burst: bool,
+	#[serde(default)]
+	pub count_details: ReactionCountDetails,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub burst_colors: Vec<String>,
+}
+impl Reaction {
+	pub fn burst_count(&self) -> u32 {
+		if self.count_details.burst > 0 || self.count_details.normal > 0 {
+			self.count_details.burst
+		} else if self.me_burst {
+			1
+		} else {
+			0
+		}
+	}
+	pub fn normal_count(&self) -> u32 {
+		if self.count_details.burst > 0 || self.count_details.normal > 0 {
+			self.count_details.normal
+		} else if self.me_burst && !self.me {
+			self.count.saturating_sub(1)
+		} else {
+			self.count
+		}
+	}
+	pub fn has_burst(&self) -> bool {
+		self.burst_count() > 0 || self.me_burst
+	}
 }
 pub fn reaction_bytes(reactions: &[Reaction]) -> usize {
 	std::mem::size_of_val(reactions)
 		+ reactions
 			.iter()
-			.map(|r| r.emoji.name.as_ref().map_or(0, String::capacity))
+			.map(|r| {
+				r.emoji.name.as_ref().map_or(0, String::capacity)
+					+ r.burst_colors.capacity() * std::mem::size_of::<String>()
+					+ r.burst_colors.iter().map(String::capacity).sum::<usize>()
+			})
 			.sum::<usize>()
 }
 pub fn valid_reactions(reactions: &[Reaction]) -> bool {
@@ -50,6 +97,8 @@ pub fn valid_reactions(reactions: &[Reaction]) -> bool {
 		&& reactions.iter().enumerate().all(|(index, r)| {
 			r.emoji.valid()
 				&& r.count > 0
+				&& r.burst_colors.len() <= MAX_BURST_COLORS
+				&& r.burst_colors.iter().all(|c| valid_burst_color(c))
 				&& !reactions[..index]
 					.iter()
 					.any(|other| r.emoji.same(&other.emoji))

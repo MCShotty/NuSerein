@@ -63,7 +63,69 @@ pub struct AppPreferences {
 	pub time_zone: model::TimeZonePreference,
 	/// Owner opt-in: keep saved logins in private plain files when no OS keyring works.
 	pub plaintext_login: bool,
+	/// Bounded recent conversation search queries (newest first, at most 20 entries).
+	#[serde(default)]
+	pub recent_searches: Vec<String>,
+	/// Per-channel timestamp (Unix milliseconds) when the owner last viewed Pinned Messages.
+	#[serde(default)]
+	pub pins_viewed_at: Vec<(u64, i64)>,
+	/// Hold-open time (0..=2000 ms) after releasing Push-to-Talk before muting the microphone.
+	#[serde(default)]
+	pub ptt_release_delay_ms: u16,
+	/// Attenuation (ducking) percentage (0..=100) applied to other audio while speaking.
+	#[serde(default)]
+	pub attenuation_percent: u8,
+	/// Duck other audio when the local user speaks.
+	#[serde(default)]
+	pub attenuation_when_i_speak: bool,
+	/// Duck streams/effects when other voice participants speak.
+	#[serde(default)]
+	pub attenuation_when_others_speak: bool,
+	/// Duck non-priority speakers and streams when a Priority Speaker speaks.
+	#[serde(default)]
+	pub attenuation_priority_speaker: bool,
+	/// Horizontally mirror the local camera self-preview without altering outgoing video.
+	#[serde(default)]
+	pub mirror_camera: bool,
+	/// Persisted soundboard playback volume (0..=200%).
+	#[serde(default)]
+	pub soundboard_volume: u16,
+	/// Per-streamer Go Live playback volume overrides (0..=200%), bounded to 128 entries.
+	#[serde(default)]
+	pub stream_volumes: Vec<(u64, u16)>,
+	/// Per-streamer Go Live local mute list, bounded to 128 entries.
+	#[serde(default)]
+	pub stream_muted: Vec<u64>,
+	/// Local Streamer Mode settings (manual toggle, auto-detection, redaction & suppression).
+	#[serde(default)]
+	pub streamer_mode: model::StreamerModePreferences,
+	/// Appearance, accessibility, chat font/spacing/density, saturation, and media display settings.
+	#[serde(default)]
+	pub appearance: model::AppearancePreferences,
+	/// Auto-idle inactivity threshold in minutes (`0` = Off, `5`, `10`, `15`, or `30`).
+	#[serde(default)]
+	pub auto_idle_minutes: u16,
+	/// Per-friend overrides to notify when specific friends come online (bounded to 256 IDs).
+	#[serde(default)]
+	pub friend_online_overrides: Vec<u64>,
 }
+
+/// Maximum number of recent search queries persisted in device-local preferences.
+pub const MAX_RECENT_SEARCHES: usize = 20;
+/// Maximum total byte size across all persisted recent search queries.
+pub const MAX_RECENT_SEARCH_BYTES: usize = 4096;
+/// Maximum number of per-channel viewed-pins timestamps persisted locally.
+pub const MAX_PINS_VIEWED: usize = 128;
+/// Maximum Push-to-Talk release delay in milliseconds.
+pub const MAX_PTT_RELEASE_DELAY_MS: u16 = 2000;
+/// Maximum number of persisted per-streamer volume overrides.
+pub const MAX_STREAM_VOLUMES: usize = 128;
+/// Maximum number of persisted per-streamer mute entries.
+pub const MAX_STREAM_MUTED: usize = 128;
+/// Maximum number of persisted per-friend online notification overrides.
+pub const MAX_FRIEND_ONLINE_OVERRIDES: usize = 256;
+/// Maximum serialized byte size of the `app_preferences` JSON record.
+const MAX_APP_PREFERENCES_BYTES: usize = 32_768;
 
 impl Default for AppPreferences {
 	fn default() -> Self {
@@ -106,6 +168,21 @@ impl Default for AppPreferences {
 			time_format: Default::default(),
 			time_zone: Default::default(),
 			plaintext_login: false,
+			recent_searches: Vec::new(),
+			pins_viewed_at: Vec::new(),
+			ptt_release_delay_ms: 0,
+			attenuation_percent: 0,
+			attenuation_when_i_speak: false,
+			attenuation_when_others_speak: true,
+			attenuation_priority_speaker: true,
+			mirror_camera: true,
+			soundboard_volume: 100,
+			stream_volumes: Vec::new(),
+			stream_muted: Vec::new(),
+			streamer_mode: Default::default(),
+			appearance: Default::default(),
+			auto_idle_minutes: 0,
+			friend_online_overrides: Vec::new(),
 		}
 	}
 }
@@ -136,6 +213,35 @@ impl AppPreferences {
 			&& [&self.voice_input, &self.voice_output, &self.media_output]
 				.into_iter()
 				.all(|value| value.as_ref().is_none_or(|value| value.len() <= 1024))
+			&& self.recent_searches.len() <= MAX_RECENT_SEARCHES
+			&& self
+				.recent_searches
+				.iter()
+				.all(|query| query.len() <= 256 && model::valid_search_query(query))
+			&& self.recent_searches.iter().map(String::len).sum::<usize>()
+				<= MAX_RECENT_SEARCH_BYTES
+			&& self.pins_viewed_at.len() <= MAX_PINS_VIEWED
+			&& self
+				.pins_viewed_at
+				.iter()
+				.all(|(channel, ts)| *channel != 0 && *ts >= 0)
+			&& self.ptt_release_delay_ms <= MAX_PTT_RELEASE_DELAY_MS
+			&& self.attenuation_percent <= 100
+			&& self.soundboard_volume <= 100
+			&& self.stream_volumes.len() <= MAX_STREAM_VOLUMES
+			&& self
+				.stream_volumes
+				.iter()
+				.all(|(user, volume)| *user != 0 && *volume <= 200)
+			&& self.stream_muted.len() <= MAX_STREAM_MUTED
+			&& self.stream_muted.iter().all(|user| *user != 0)
+			&& self.appearance.is_valid()
+			&& model::appearance_preferences::valid_auto_idle_minutes(self.auto_idle_minutes)
+			&& (model::notification_preferences::MIN_TTS_RATE_PERCENT
+				..=model::notification_preferences::MAX_TTS_RATE_PERCENT)
+				.contains(&self.notification_options.tts_rate_percent)
+			&& self.friend_online_overrides.len() <= MAX_FRIEND_ONLINE_OVERRIDES
+			&& self.friend_online_overrides.iter().all(|user| *user != 0)
 	}
 }
 
@@ -175,7 +281,7 @@ pub enum Appearance {
 impl LocalStore {
 	pub fn app_preferences(&self) -> Result<AppPreferences> {
 		let value: Option<String> = self.0.query_row(
-            "SELECT CASE WHEN length(CAST(value AS BLOB))<=16384 THEN value ELSE NULL END FROM app_preferences WHERE singleton=1",
+            "SELECT CASE WHEN length(CAST(value AS BLOB))<=32768 THEN value ELSE NULL END FROM app_preferences WHERE singleton=1",
             [], |row| row.get(0)).optional()?;
 		let value: AppPreferences = match value {
 			Some(value) => serde_json::from_str(&value).map_err(|_| StoreError::Incompatible)?,
@@ -220,6 +326,9 @@ impl LocalStore {
 			return Err(StoreError::Incompatible);
 		}
 		let value = serde_json::to_string(value).map_err(|_| StoreError::Incompatible)?;
+		if value.len() > MAX_APP_PREFERENCES_BYTES {
+			return Err(StoreError::Capacity);
+		}
 		self.0.execute(
 			"INSERT INTO app_preferences VALUES(1,?1)
             ON CONFLICT(singleton) DO UPDATE SET value=excluded.value",

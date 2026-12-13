@@ -335,12 +335,13 @@ mod tests {
 						{"type":3,"name":"label","description":"Label","required":true,"max_length":20},
 						{"type":5,"name":"private","description":"Private"},
 						{"type":6,"name":"user","description":"User"}]}]}]});
-			let index =
-				json!({"application_commands":[definition,{"type":0},{"type":1,"nsfw":true},
+			let nsfw_definition = json!({"type":1,"id":"11","version":"12","application_id":"12",
+				"name":"age_gated","description":"NSFW synthetic command","contexts":[0],"nsfw":true});
+			let index = json!({"application_commands":[definition,nsfw_definition,{"type":0},
 				{"type":1,"contexts":[1]}, {"type":1,"guild_id":"99"}],
 				"applications":[{"id":"12","name":"Synthetic App","icon":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 					"permissions":{"user":false,"roles":{"20":true},"channels":{"19":true}}}]})
-				.to_string();
+			.to_string();
 			let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
 			let mut api = DiscordApi::new(Arc::new(
 				SessionSecret::from_owner_input("SYNTHETIC_SLASH_TOKEN".into()).unwrap(),
@@ -474,7 +475,9 @@ mod tests {
 			else {
 				panic!("catalog failed")
 			};
-			assert_eq!(commands.len(), 1);
+			assert_eq!(commands.len(), 2);
+			assert!(!commands[0].nsfw);
+			assert!(commands[1].nsfw);
 			let command = commands.remove(0);
 			assert_eq!(command.application_name, "Synthetic App");
 			assert_eq!(

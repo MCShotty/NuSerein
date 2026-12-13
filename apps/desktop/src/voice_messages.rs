@@ -231,7 +231,7 @@ impl VoiceMessages {
 					if !state.demo
 						&& !fixture_only && let Some(recording) = &self.recording
 					{
-						self.review.output.clone_from(&ui.media_output);
+						self.review.output.clone_from(&ui.voice_output);
 						view.review_error = self
 							.review
 							.start_review(

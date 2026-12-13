@@ -9,22 +9,33 @@ pub(super) const SIGN_IN_HEADER_HEIGHT: f32 = if cfg!(target_os = "windows") {
 };
 
 impl Desktop {
+	fn cancel_session_pickers(&mut self) {
+		self.role_icon.cancel();
+		self.role_icon_scope = None;
+		self.group_icon.cancel();
+		self.create_server_icon.cancel();
+		self.profile_avatar.cancel();
+		self.server_profile_image.cancel();
+		self.server_icon.cancel();
+		self.event_cover.cancel();
+		self.community_artwork.cancel();
+		self.community_artwork_scope = None;
+		self.webhook_avatar.cancel();
+		self.webhook_avatar_scope = None;
+		self.emoji_upload.cancel();
+		self.sticker_upload.cancel();
+		self.sound_upload.cancel();
+		self.sound_upload.clear();
+		self.roster_failed = false;
+		self.server_cache_failed = false;
+	}
 	pub(super) fn connect(&mut self, secret: SessionSecret, save: bool, ctx: &egui::Context) {
 		if self.presence_load_pending {
 			self.deferred_connect = Some((self.state.generation, secret, save));
 			self.credential_status = "Connecting to Discord…";
 			return;
 		}
-		self.role_icon.cancel();
-		self.role_icon_scope = None;
-		self.group_icon.cancel();
-		self.create_server_icon.cancel();
-		self.profile_avatar.cancel();
-		self.server_icon.cancel();
-		self.emoji_upload.cancel();
-		self.sticker_upload.cancel();
-		self.sound_upload.cancel();
-		self.sound_upload.clear();
+		self.cancel_session_pickers();
 		if let Some(store) = &mut self.store {
 			store.cancel_load();
 		}
@@ -47,11 +58,7 @@ impl Desktop {
 		self.connection = None;
 		self.messaging.connection_diagnostics.clear();
 		self.messaging.connection_reason = None;
-		if let Some(worker) = self.avatars.take() {
-			self.avatar_cleanup = Some(worker.shutdown());
-		}
-		self.avatar_start_failed = false;
-		self.messaging.clear_avatars();
+		self.stop_avatars();
 		self.state.generation += 1;
 		self.messaging.channel_preferences = model::ChannelPreferences::default();
 		self.messaging.channel_preferences_changed = false;
@@ -110,17 +117,14 @@ impl Desktop {
 		self.captcha.close();
 		self.notification_runtime.clear(&self.window);
 		self.messaging.image_share_requested = None;
-		let extension_logout = self.extensions.logout(ctx);
-		self.role_icon.cancel();
-		self.role_icon_scope = None;
-		self.group_icon.cancel();
-		self.create_server_icon.cancel();
-		self.profile_avatar.cancel();
-		self.server_icon.cancel();
-		self.emoji_upload.cancel();
-		self.sticker_upload.cancel();
-		self.sound_upload.cancel();
-		self.sound_upload.clear();
+		let extension_logout = if intent.forgets() {
+			self.extensions.logout(ctx)
+		} else {
+			self.extensions.stop_session();
+			Ok(())
+		};
+		self.cancel_session_pickers();
+		self.registered_games.clear_playing();
 		self.notifications.clear();
 		self.uploads.cancel();
 		self.uploads.forget_parked();
@@ -133,7 +137,11 @@ impl Desktop {
 		self.messaging.camera_test_requested = false;
 		self.messaging.camera_test_texture = None;
 		let was_demo = self.state.demo;
-		self.clear_avatars(ctx);
+		if intent.forgets() {
+			self.clear_avatars(ctx);
+		} else {
+			self.stop_avatars();
+		}
 		self.login = None;
 		self.connection = None;
 		self.messaging.connection_diagnostics.clear();
@@ -181,7 +189,10 @@ impl Desktop {
 		ui::fonts::reset_session_memory(ctx);
 		ui::emoji::enable_lazy(ctx);
 		ui::design::apply(ctx);
-		ui::design::set_reduced_motion(ctx, self.messaging.reduce_interface_motion);
+		self.messaging.sync_appearance_globals(ctx);
+		self.published_presence = None;
+		self.auto_idle = Default::default();
+		self.pending_auto_tts = None;
 		ctx.set_theme(self.appearance);
 		self.sync_system_theme(ctx);
 		self.messaging
@@ -251,7 +262,7 @@ impl Desktop {
 			return;
 		}
 		if self.cache_forgets.contains(account) {
-			self.retry_account_forgets();
+			self.retry_account_forgets(ctx);
 			return;
 		}
 		let known_accounts = self
@@ -305,11 +316,13 @@ impl Desktop {
 				.push(ui::design::Level::Error, self.credential_status);
 		}
 	}
-	pub(super) fn retry_account_forgets(&mut self) {
+	pub(super) fn retry_account_forgets(&mut self, ctx: &egui::Context) {
 		if self.state.demo || self.fixture_only || self.state.auth == AuthState::Authenticating {
 			return;
 		}
-		let Some(cache) = &self.cache else { return };
+		if self.cache.is_none() {
+			return;
+		}
 		let active_account = self.state.user.as_ref().map(|user| user.id);
 		for _ in 0..model::MAX_SAVED_ACCOUNTS {
 			let Some(account) = self
@@ -318,12 +331,16 @@ impl Desktop {
 			else {
 				break;
 			};
-			if !cache.queue(self.state.generation, account, cache::Operation::Forget) {
+			if !self.cache.as_ref().is_some_and(|cache| {
+				cache.queue(self.state.generation, account, cache::Operation::Forget)
+			}) {
 				break;
 			}
 			self.cache_forgets.queued(account);
 			self.cache_pending += 1;
 			self.messaging.accounts.retain(|saved| saved.id != account);
+			self.queue_avatar_clear(account, ctx);
+			self.extensions.forget_account(account);
 			self.credential_status = "Saved login removed; removing local account data…";
 		}
 	}

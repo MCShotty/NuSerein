@@ -210,6 +210,16 @@ impl Desktop {
 		{
 			uploads.remove();
 		}
+		if let Some((field, local_index)) = self.messaging.interaction_file_remove.take()
+			&& !self.state.interactions.busy()
+			&& let Some((_, uploads)) = self
+				.interaction_files
+				.fields
+				.iter_mut()
+				.find(|(name, _)| *name == field)
+		{
+			uploads.remove_at(local_index);
+		}
 		let Some(field) = self.messaging.interaction_file_request.take() else {
 			return;
 		};

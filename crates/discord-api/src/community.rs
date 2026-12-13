@@ -199,6 +199,18 @@ impl DiscordApi {
 				}
 				Ok(Outcome::Event(event))
 			}
+			Action::ListUsers(id) => {
+				let bytes = self
+					.request_limited(
+						Method::GET,
+						&format!("{base}/{id}/users?with_member=true&limit={MAX_EVENT_USERS}"),
+						None,
+						256 * 1024,
+					)
+					.await?;
+				let users = wire::event_users(&bytes, *id).map_err(|_| Failure::Protocol)?;
+				Ok(Outcome::EventUsers { event: *id, users })
+			}
 			Action::Create(draft) | Action::Edit { after: draft, .. } => {
 				let before = if let Action::Edit { before, .. } = action {
 					Some(&before.draft)
@@ -223,7 +235,7 @@ impl DiscordApi {
 					.await
 					.map_err(write_failure)?;
 				let event = wire::event(&bytes, guild).map_err(|_| Failure::Ambiguous)?;
-				if event.draft != *draft
+				if !event.matches_draft(draft)
 					|| matches!(action,Action::Edit{before,..} if event.id!=before.id)
 				{
 					return Err(Failure::Ambiguous);
@@ -313,14 +325,19 @@ impl DiscordApi {
 				})
 			}
 			Action::CreateStage { channel, topic, .. } | Action::EditStage { channel, topic } => {
-				let event = if let Action::CreateStage { event, .. } = action {
-					*event
+				let (event, notify) = if let Action::CreateStage {
+					event,
+					send_start_notification,
+					..
+				} = action
+				{
+					(*event, *send_start_notification)
 				} else {
-					None
+					(None, false)
 				};
 				let create = matches!(action, Action::CreateStage { .. });
 				let body = if create {
-					json!({"channel_id":channel.to_string(),"topic":topic,"privacy_level":2,"send_start_notification":false,"guild_scheduled_event_id":event.map(|id|id.to_string())})
+					json!({"channel_id":channel.to_string(),"topic":topic,"privacy_level":2,"send_start_notification":notify,"guild_scheduled_event_id":event.map(|id|id.to_string())})
 				} else {
 					json!({"topic":topic})
 				};
@@ -400,6 +417,11 @@ impl DiscordApi {
 					StageVoiceChange::Invite(user) => {
 						target = user.to_string();
 						body["suppress"] = json!(false);
+					}
+					StageVoiceChange::DismissRequest(user) => {
+						target = user.to_string();
+						body["suppress"] = json!(true);
+						body["request_to_speak_timestamp"] = serde_json::Value::Null;
 					}
 					StageVoiceChange::MoveToAudience(user) => {
 						target = user.to_string();

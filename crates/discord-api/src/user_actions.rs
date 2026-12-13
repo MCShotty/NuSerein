@@ -84,15 +84,27 @@ impl DiscordApi {
 		} else if captcha.is_some() {
 			return Err(Failure::Protocol);
 		}
-		if let Action::AddFriend { username } = action {
+		if let Action::AddFriend { username, note } = action {
 			if !client_core::user_actions::valid_username(username) {
 				return Err(Failure::Protocol);
+			}
+			let mut body = json!({"username": username, "discriminator": null});
+			// Unofficial optional friend-request note field; live acceptance is unverified.
+			if let Some(note) = note.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+				if note.len() > client_core::user_actions::MAX_FRIEND_REQUEST_NOTE_CHARS * 4
+					|| note.chars().count()
+						> client_core::user_actions::MAX_FRIEND_REQUEST_NOTE_CHARS
+					|| note.chars().any(char::is_control)
+				{
+					return Err(Failure::Protocol);
+				}
+				body["note"] = json!(note);
 			}
 			return self
 				.request_with_captcha(
 					Method::POST,
 					"/users/@me/relationships",
-					Some(json!({"username":username,"discriminator":null})),
+					Some(body),
 					crate::MAX_WIRE,
 					captcha,
 					challenge,
@@ -446,9 +458,23 @@ mod tests {
 			(
 				Action::AddFriend {
 					username: "synthetic_friend".into(),
+					note: None,
 				},
 				"POST /users/@me/relationships",
 				Some(json!({"username":"synthetic_friend","discriminator":null})),
+				204,
+				"",
+				Ok(()),
+			),
+			(
+				Action::AddFriend {
+					username: "synthetic_friend_note".into(),
+					note: Some("Met in synthetic workspace".into()),
+				},
+				"POST /users/@me/relationships",
+				Some(
+					json!({"username":"synthetic_friend_note","discriminator":null,"note":"Met in synthetic workspace"}),
+				),
 				204,
 				"",
 				Ok(()),

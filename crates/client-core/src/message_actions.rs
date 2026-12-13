@@ -294,6 +294,7 @@ pub(crate) fn content_patch(channel: Id, id: Id, content: String) -> MessagePatc
 		id,
 		content: Patch::Value(content),
 		edited: Patch::Absent,
+		call: Patch::Absent,
 		mentions: Patch::Absent,
 		reactions: Patch::Absent,
 		embeds: Patch::Absent,

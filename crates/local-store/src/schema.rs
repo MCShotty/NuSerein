@@ -160,7 +160,20 @@ impl LocalStore {
 		}
 		transaction.execute_batch("CREATE TABLE IF NOT EXISTS app_preferences(
             singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-            value TEXT NOT NULL CHECK(typeof(value)='text' AND length(CAST(value AS BLOB))<=16384));")?;
+            value TEXT NOT NULL CHECK(typeof(value)='text' AND length(CAST(value AS BLOB))<=32768));")?;
+		let app_prefs_sql: String = transaction.query_row(
+			"SELECT sql FROM sqlite_schema WHERE type='table' AND name='app_preferences'",
+			[],
+			|row| row.get(0),
+		)?;
+		if !app_prefs_sql.contains("<=32768") {
+			transaction.execute_batch("CREATE TABLE app_preferences_32k(
+                singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                value TEXT NOT NULL CHECK(typeof(value)='text' AND length(CAST(value AS BLOB))<=32768));
+                INSERT INTO app_preferences_32k SELECT singleton,value FROM app_preferences;
+                DROP TABLE app_preferences;
+                ALTER TABLE app_preferences_32k RENAME TO app_preferences;")?;
+		}
 		transaction.execute_batch("CREATE TABLE IF NOT EXISTS custom_font(
             singleton INTEGER PRIMARY KEY CHECK(singleton=1),
             name TEXT NOT NULL CHECK(typeof(name)='text' AND length(CAST(name AS BLOB)) BETWEEN 1 AND 128),

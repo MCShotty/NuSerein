@@ -75,6 +75,8 @@ pub fn decode(bytes: &[u8]) -> Result<Option<Touched>, DecodeError> {
 	#[derive(Deserialize)]
 	struct Update {
 		settings: Proto,
+		#[serde(default)]
+		partial: bool,
 	}
 	#[derive(Deserialize)]
 	struct Proto {
@@ -100,8 +102,8 @@ pub fn decode(bytes: &[u8]) -> Result<Option<Touched>, DecodeError> {
 		return Ok(Some(everything));
 	};
 	Ok(Some(Touched {
-		status: fields.iter().any(|field| field.number == STATUS_FIELD),
-		folders: fields.iter().any(|field| field.number == FOLDERS_FIELD),
+		status: !update.partial || fields.iter().any(|field| field.number == STATUS_FIELD),
+		folders: !update.partial || fields.iter().any(|field| field.number == FOLDERS_FIELD),
 	}))
 }
 
@@ -218,6 +220,25 @@ mod tests {
 				status: true,
 				folders: true
 			})
+		);
+		assert_eq!(decode(&update(1, &[])).unwrap(), Some(Touched::default()));
+		assert_eq!(
+			decode(br#"{"settings":{"type":1,"proto":""},"partial":false}"#).unwrap(),
+			Some(Touched {
+				status: true,
+				folders: true
+			})
+		);
+		assert_eq!(
+			decode(br#"{"settings":{"type":1,"proto":""}}"#).unwrap(),
+			Some(Touched {
+				status: true,
+				folders: true
+			})
+		);
+		assert_eq!(
+			decode(br#"{"settings":{"type":2,"proto":""},"partial":false}"#).unwrap(),
+			None
 		);
 		assert!(decode(b"{}").is_err());
 	}

@@ -199,6 +199,11 @@ fn navigation() {
 	state.channels = channels
 		.into_iter()
 		.map(|id| model::Channel {
+			topic: None,
+			rate_limit_per_user: 0,
+			user_limit: 0,
+			nsfw: false,
+			last_pin_timestamp: None,
 			id,
 			guild: None,
 			parent_id: None,
@@ -299,6 +304,11 @@ fn hover_navigation() {
 	state.timeline.clear();
 	state.channels = (100..140)
 		.map(|id| model::Channel {
+			topic: None,
+			rate_limit_per_user: 0,
+			user_limit: 0,
+			nsfw: false,
+			last_pin_timestamp: None,
 			id: Id(id),
 			guild: None,
 			parent_id: None,
@@ -461,6 +471,7 @@ fn loading_person(id: u64) -> model::Member {
 		roles: vec![],
 		status: None,
 		custom_status: None,
+		custom_status_emoji: None,
 		activities: vec![],
 		clients: Default::default(),
 	}

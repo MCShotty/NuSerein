@@ -10,6 +10,9 @@ fn state() -> State {
 		freshness: Freshness::Fresh,
 		selected: Some(Id(10)),
 		channels: vec![model::Channel {
+			topic: None,
+			rate_limit_per_user: 0,
+			user_limit: 0,
 			id: Id(10),
 			guild: None,
 			parent_id: None,
@@ -22,6 +25,8 @@ fn state() -> State {
 			tags: None,
 			message_count: None,
 			last_message: None,
+			nsfw: false,
+			last_pin_timestamp: None,
 		}],
 		..State::default()
 	}
@@ -139,6 +144,11 @@ fn page(state: &mut State, total: u64) {
 				embeds: vec![],
 				embeds_suppressed: false,
 				forwarded: false,
+				reactions: vec![],
+				sticker_items: vec![],
+				reply_to: None,
+				reply_deleted: false,
+				reply_preview: None,
 			}],
 			total,
 			partial: false,
@@ -445,5 +455,129 @@ fn result_jump_and_numeric_pager_keep_scope_and_allow_explicit_retry() {
 				"pager exceeds {width}px pane: {pager:?}"
 			);
 		}
+	}
+}
+
+#[test]
+fn search_escape_respects_modals_popups_and_foreground_overlays() {
+	let escape = || key(egui::Key::Escape, egui::Modifiers::NONE);
+
+	// 1. Foreground modal blocks SearchUi::sync Escape.
+	let ctx = egui::Context::default();
+	let mut state = self::state();
+	let mut view = MessagingUi::default();
+	view.search
+		.open_extension(Id(10), false, Some("needle".into()));
+	frame(&ctx, &mut view, &mut state, vec![], false, true);
+	frame(&ctx, &mut view, &mut state, vec![escape()], false, true);
+	assert!(
+		view.search.open,
+		"background search must not steal Escape from an active modal"
+	);
+
+	// 2. Open popup blocks SearchUi::sync Escape.
+	let ctx = egui::Context::default();
+	let mut state = self::state();
+	let mut view = MessagingUi::default();
+	view.search
+		.open_extension(Id(10), false, Some("needle".into()));
+	frame(&ctx, &mut view, &mut state, vec![], false, false);
+	let popup_id = egui::Id::unique("synthetic-search-escape-popup");
+	egui::Popup::open_id(&ctx, popup_id);
+	frame(&ctx, &mut view, &mut state, vec![escape()], false, false);
+	assert!(
+		view.search.open,
+		"background search must not steal Escape from an open popup"
+	);
+	egui::Popup::close_id(&ctx, popup_id);
+
+	// 3. Profile popout above Search owns Escape first; next Escape closes Search.
+	let ctx = egui::Context::default();
+	let mut state = self::state();
+	let mut view = MessagingUi::default();
+	view.search
+		.open_extension(Id(10), false, Some("needle".into()));
+	let user = state.user.clone().unwrap();
+	view.profile.command_open(user);
+	frame(&ctx, &mut view, &mut state, vec![], false, false);
+	frame(&ctx, &mut view, &mut state, vec![escape()], false, false);
+	assert!(
+		view.profile.open_user().is_none(),
+		"Escape should close the foreground profile popout first"
+	);
+	assert!(
+		view.search.open,
+		"background search must remain open while profile popout handles Escape"
+	);
+	frame(&ctx, &mut view, &mut state, vec![escape()], false, false);
+	assert!(!view.search.open);
+
+	// 4. Mentions inbox above Search owns Escape first.
+	let ctx = egui::Context::default();
+	let mut state = self::state();
+	let mut view = MessagingUi::default();
+	view.search
+		.open_extension(Id(10), false, Some("needle".into()));
+	view.inbox_open = true;
+	frame(&ctx, &mut view, &mut state, vec![], false, false);
+	frame(&ctx, &mut view, &mut state, vec![escape()], false, false);
+	assert!(!view.inbox_open);
+	assert!(
+		view.search.open,
+		"background search must remain open while mentions inbox handles Escape"
+	);
+}
+
+#[test]
+fn browse_channels_search_shortcut_respects_guards() {
+	for guard in 0..3 {
+		let ctx = egui::Context::default();
+		let mut state = test_support::demo_state();
+		let guild = state.guilds[0].id;
+		state.browse_channels = Some(guild);
+		let mut view = MessagingUi {
+			guild: Some(guild),
+			..Default::default()
+		};
+		frame(&ctx, &mut view, &mut state, vec![], false, false);
+		// Clear initial browse_channels search focus before testing Ctrl+F.
+		ctx.memory_mut(|m| m.stop_text_input());
+		view.settings.open = guard == 0;
+		if guard == 1 {
+			frame(&ctx, &mut view, &mut state, vec![], false, true);
+		}
+		let popup_id = egui::Id::unique(("synthetic-browse-popup", guard));
+		if guard == 2 {
+			egui::Popup::open_id(&ctx, popup_id);
+		}
+		let mut shortcut_consumed = false;
+		let output = ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					egui::vec2(1200.0, 800.0),
+				)),
+				focused: true,
+				events: vec![key(egui::Key::F, primary())],
+				..Default::default()
+			},
+			|ui| {
+				if guard == 1 {
+					egui::Modal::new(egui::Id::unique("synthetic-browse-guard")).show(
+						ui.ctx(),
+						|ui| {
+							ui.label("Blocking modal");
+						},
+					);
+				}
+				let _ = view.show(ui, &mut state);
+				shortcut_consumed = !ui.input(|i| i.key_pressed(egui::Key::F));
+			},
+		);
+		output.drop_without_applying_deltas();
+		assert!(
+			!shortcut_consumed,
+			"guard {guard} allowed Browse Channels Ctrl+F to consume shortcut"
+		);
 	}
 }

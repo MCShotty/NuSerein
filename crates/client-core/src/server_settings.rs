@@ -141,6 +141,7 @@ impl State {
 		for (patch, voice) in [
 			(&edit.system_channel_id, false),
 			(&edit.afk_channel_id, true),
+			(&edit.safety_alerts_channel_id, false),
 		] {
 			if let Patch::Value(id) = patch
 				&& (!self.can_view(*id)

@@ -1048,6 +1048,9 @@ mod tests {
 						default_message_notifications: None,
 					}],
 					channels: vec![model::Channel {
+						topic: None,
+						rate_limit_per_user: 0,
+						user_limit: 0,
 						id: Id(4),
 						guild: Some(Id(2)),
 						parent_id: None,
@@ -1060,6 +1063,8 @@ mod tests {
 						tags: None,
 						icon: None,
 						last_message: None,
+						nsfw: false,
+						last_pin_timestamp: None,
 					}],
 					permissions: model::permissions::Snapshot {
 						guilds: vec![model::permissions::Guild {

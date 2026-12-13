@@ -291,4 +291,119 @@ mod tests {
 		audio.seek(0.0).unwrap();
 		assert!(matches!(audio.poll_video(), Ok(Poll::Ready(None))));
 	}
+
+	#[test]
+	fn upsampled_65536_sample_8khz_frames_drain_completely_with_monotonic_pts() {
+		fn ebml_vint(len: usize) -> Vec<u8> {
+			if len < 0x7f {
+				vec![0x80 | len as u8]
+			} else if len < 0x3fff {
+				(0x4000_u16 | len as u16).to_be_bytes().to_vec()
+			} else if len < 0x1f_ffff {
+				vec![0x20 | ((len >> 16) as u8), (len >> 8) as u8, len as u8]
+			} else {
+				(0x1000_0000_u32 | len as u32).to_be_bytes().to_vec()
+			}
+		}
+		fn element(id: &[u8], body: &[u8]) -> Vec<u8> {
+			let mut out = Vec::with_capacity(id.len() + 4 + body.len());
+			out.extend_from_slice(id);
+			out.extend_from_slice(&ebml_vint(body.len()));
+			out.extend_from_slice(body);
+			out
+		}
+		fn mkv_8khz_pcm(frame_count: usize) -> Vec<u8> {
+			let samples_per_frame = 65_536_usize;
+			let frame_ms = 8_192_u64;
+			let mut ebml = Vec::new();
+			ebml.extend_from_slice(&element(&[0x42, 0x82], b"matroska"));
+			ebml.extend_from_slice(&element(&[0x42, 0x87], &[2]));
+			ebml.extend_from_slice(&element(&[0x42, 0x85], &[2]));
+
+			let mut info = Vec::new();
+			info.extend_from_slice(&element(&[0x2a, 0xd7, 0xb1], &[0x0f, 0x42, 0x40]));
+			let duration_ms = (frame_count as u64 * frame_ms) as f64;
+			info.extend_from_slice(&element(&[0x44, 0x89], &duration_ms.to_be_bytes()));
+
+			let mut audio_meta = Vec::new();
+			audio_meta.extend_from_slice(&element(&[0xb5], &8000.0_f64.to_be_bytes()));
+			audio_meta.extend_from_slice(&element(&[0x9f], &[1]));
+			audio_meta.extend_from_slice(&element(&[0x62, 0x64], &[16]));
+
+			let mut track = Vec::new();
+			track.extend_from_slice(&element(&[0xd7], &[1]));
+			track.extend_from_slice(&element(&[0x73, 0xc5], &[1]));
+			track.extend_from_slice(&element(&[0x83], &[2]));
+			track.extend_from_slice(&element(&[0x86], b"A_PCM/INT/LIT"));
+			track.extend_from_slice(&element(&[0xe1], &audio_meta));
+
+			let mut segment = Vec::new();
+			segment.extend_from_slice(&element(&[0x15, 0x49, 0xa9, 0x66], &info));
+			segment.extend_from_slice(&element(
+				&[0x16, 0x54, 0xae, 0x6b],
+				&element(&[0xae], &track),
+			));
+			for frame_index in 0..frame_count {
+				let ts = (frame_index as u64 * frame_ms) as u32;
+				let mut block = Vec::with_capacity(4 + samples_per_frame * 2);
+				block.extend_from_slice(&[0x81, 0x00, 0x00, 0x80]);
+				for sample in 0..samples_per_frame {
+					let value = ((sample.wrapping_mul(17) & 0x3fff) as i16).wrapping_sub(8192);
+					block.extend_from_slice(&value.to_le_bytes());
+				}
+				let mut cluster = Vec::new();
+				cluster.extend_from_slice(&element(&[0xe7], &ts.to_be_bytes()));
+				cluster.extend_from_slice(&element(&[0xa3], &block));
+				segment.extend_from_slice(&element(&[0x1f, 0x43, 0xb6, 0x75], &cluster));
+			}
+
+			let mut file = element(&[0x1a, 0x45, 0xdf, 0xa3], &ebml);
+			file.extend_from_slice(&element(&[0x18, 0x53, 0x80, 0x67], &segment));
+			file
+		}
+
+		for frame_count in [1_usize, 2] {
+			let bytes = mkv_8khz_pcm(frame_count);
+			let mut audio = File::open_audio(Box::new(std::io::Cursor::new(bytes)))
+				.map_err(|(_, e)| e)
+				.unwrap();
+			assert_eq!(audio.info().sample_rate, 48_000);
+			assert_eq!(audio.info().channels, 2);
+			let mut total_samples = 0_usize;
+			let mut chunks = 0_usize;
+			let mut pts_values = Vec::new();
+			let mut ended = false;
+			for _ in 0..128 {
+				match audio.poll_audio().unwrap() {
+					Poll::Ready(Some(Sample::Audio { pts, frames })) => {
+						assert!(pts.is_finite());
+						assert!(frames.len() <= 65_536);
+						assert!(frames.iter().flatten().all(|sample| sample.is_finite()));
+						if !frames.is_empty() {
+							pts_values.push(pts);
+							total_samples += frames.len();
+							chunks += 1;
+						}
+					}
+					Poll::Ready(None) => {
+						ended = true;
+						break;
+					}
+					Poll::Pending => {}
+					Poll::Ready(Some(_)) => panic!("unexpected non-audio sample"),
+				}
+			}
+			assert!(ended, "8 kHz companion audio should reach EOF cleanly");
+			let expected = frame_count * 65_536 * 6;
+			assert!(
+				(expected - 1024..=expected + 1024).contains(&total_samples),
+				"expected ~{expected} upsampled 48 kHz frames, got {total_samples} across {chunks} chunks"
+			);
+			assert!(chunks >= frame_count * 6);
+			assert!(
+				pts_values.windows(2).all(|pair| pair[1] > pair[0]),
+				"PTS must advance strictly across drained chunks: {pts_values:?}"
+			);
+		}
+	}
 }

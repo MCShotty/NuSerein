@@ -22,6 +22,8 @@ struct Session {
 	cancelled: Arc<AtomicBool>,
 	paused: Arc<AtomicBool>,
 	volume: Arc<AtomicU32>,
+	speed: Arc<AtomicU32>,
+	looping: Arc<AtomicBool>,
 	seek: Arc<AtomicU64>,
 	wake: (Mutex<()>, Condvar),
 	update: Mutex<Update>,
@@ -35,6 +37,8 @@ impl Session {
 			cancelled: Arc::new(AtomicBool::new(false)),
 			paused: Arc::new(AtomicBool::new(false)),
 			volume: Arc::new(AtomicU32::new(volume.to_bits())),
+			speed: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
+			looping: Arc::new(AtomicBool::new(false)),
 			seek: Arc::new(AtomicU64::new(u64::MAX)),
 			wake: (Mutex::new(()), Condvar::new()),
 			startup: source::Startup::new(
@@ -189,9 +193,9 @@ struct ProviderSession {
 	target: model::YouTubeVideo,
 	view: platform::embed_player::ProviderPlayer,
 }
-#[derive(Default)]
 pub struct Video {
 	adapter: Option<model::VideoAdapter>,
+	pub hardware_decode: bool,
 	pub output: Option<String>,
 	session: Option<Arc<Session>>,
 	provider: Option<ProviderSession>,
@@ -206,13 +210,11 @@ pub struct Video {
 	/// GPU texture of the playing attachment.
 	texture: crate::gpu_video::VideoTexture,
 }
-
-/// In-flight poster ceiling; excess requests retry while still visible.
-const POSTER_JOBS_MAX: usize = 32;
-impl Video {
-	pub fn for_adapter(adapter: model::VideoAdapter) -> Self {
+impl Default for Video {
+	fn default() -> Self {
 		Self {
-			adapter: Some(adapter),
+			adapter: None,
+			hardware_decode: true,
 			output: None,
 			session: None,
 			provider: None,
@@ -223,6 +225,17 @@ impl Video {
 			poster_cancelled: Default::default(),
 			texture: Default::default(),
 		}
+	}
+}
+
+/// In-flight poster ceiling; excess requests retry while still visible.
+const POSTER_JOBS_MAX: usize = 32;
+impl Video {
+	#[allow(clippy::field_reassign_with_default)] // Video implements Drop.
+	pub fn for_adapter(adapter: model::VideoAdapter) -> Self {
+		let mut video = Self::default();
+		video.adapter = Some(adapter);
+		video
 	}
 	pub fn stop(&mut self) {
 		self.provider = None;
@@ -313,6 +326,15 @@ impl Video {
 					return;
 				}
 			}
+		} else if request.start_requested
+			&& player.seen
+			&& request.bounds.is_none()
+			&& !overlay
+			&& self.provider.is_none()
+		{
+			// Clicking Play on a poster sets `player.provider` before the provider card has
+			// laid out its stage bounds; wake one frame so it opens without pointer motion.
+			ctx.request_repaint();
 		}
 		let Some(session) = &self.provider else {
 			return;
@@ -418,8 +440,16 @@ impl Video {
 			VideoCommand::Stop => self.stop(),
 			VideoCommand::Play(attachment, post) => {
 				self.stop();
-				if let Err(error) = self.start(*attachment, post, player.volume, runtime, ctx, demo)
-				{
+				if let Err(error) = self.start(
+					*attachment,
+					post,
+					player.volume,
+					player.speed,
+					player.looping,
+					runtime,
+					ctx,
+					demo,
+				) {
 					player.state = VideoState::Failed(error);
 				}
 			}
@@ -437,6 +467,21 @@ impl Video {
 						.store(volume.clamp(0., 1.).to_bits(), Ordering::Release);
 				}
 			}
+			VideoCommand::Speed(speed) => {
+				if speed.is_finite()
+					&& let Some(s) = &self.session
+				{
+					s.speed
+						.store(speed.clamp(0.5, 2.0).to_bits(), Ordering::Release);
+					s.notify();
+				}
+			}
+			VideoCommand::Loop(looping) => {
+				if let Some(s) = &self.session {
+					s.looping.store(looping, Ordering::Release);
+					s.notify();
+				}
+			}
 			VideoCommand::Seek(seconds) => {
 				if seconds.is_finite()
 					&& let Some(s) = &self.session
@@ -448,11 +493,14 @@ impl Video {
 			}
 		}
 	}
+	#[allow(clippy::too_many_arguments)]
 	fn start(
 		&mut self,
 		attachment: model::Attachment,
 		post: Option<url::Url>,
 		volume: f32,
+		speed: f32,
+		looping: bool,
 		runtime: &tokio::runtime::Handle,
 		ctx: &eframe::egui::Context,
 		demo: bool,
@@ -506,13 +554,19 @@ impl Video {
 			return Err("Video worker stopped; restart NuSerein");
 		}
 		let session = Arc::new(Session::new(volume));
+		if speed.is_finite() {
+			session
+				.speed
+				.store(speed.clamp(0.5, 2.0).to_bits(), Ordering::Release);
+		}
+		session.looping.store(looping, Ordering::Release);
 		requests.send_replace(Some(Request {
 			output: self.output.clone(),
 			session: session.clone(),
 			url,
 			fallbacks,
 			size: attachment.size as usize,
-			adapter: self.adapter,
+			adapter: self.hardware_decode.then_some(self.adapter).flatten(),
 		}));
 		self.session = Some(session);
 		Ok(())
@@ -1008,10 +1062,17 @@ fn play_decoded_with_audio(
 			None
 		};
 
+		let active_speed =
+			f64::from(f32::from_bits(session.speed.load(Ordering::Acquire)).clamp(0.5, 2.0));
+		let mut stretcher = (output.is_some() && (active_speed - 1.0).abs() > 0.01)
+			.then(|| crate::audio::stretch::Stretch::new(active_speed, active_sample_rate, 0));
+		let mut stretch_out: Vec<crate::audio::stretch::Frame> = Vec::new();
 		let mut frames = VecDeque::new();
 		let mut seek_preview = None;
 		let mut pending_audio: Option<(Vec<[f32; 2]>, usize)> = None;
+		let mut silence_audio = 0usize;
 		let mut queued_audio = 0u64;
+		let mut source_audio_frames = 0u64;
 		let mut video_ended = false;
 		let mut audio_ended = output.is_none();
 		let mut preview_needed = true;
@@ -1048,16 +1109,33 @@ fn play_decoded_with_audio(
 			if failed.load(Ordering::Acquire) {
 				return Err("video-error-audio-stopped");
 			}
+			let requested_speed =
+				f64::from(f32::from_bits(session.speed.load(Ordering::Acquire)).clamp(0.5, 2.0));
+			if (requested_speed - active_speed).abs() > 0.01 {
+				let resume_at = if output.is_some() && !audio_ended {
+					target
+						+ position.load(Ordering::Acquire) as f64 * active_speed
+							/ f64::from(active_sample_rate.max(1))
+				} else {
+					wall
+				};
+				drop(output);
+				target = resume_at.min((info.duration - 0.001).max(0.));
+				seeking = true;
+				continue 'seek;
+			}
 			let now = Instant::now();
 			let elapsed = now.duration_since(last_tick).as_secs_f64();
 			last_tick = now;
 			let paused = session.paused.load(Ordering::Acquire);
 			if !paused && !preview_needed {
-				wall += elapsed;
+				wall += elapsed * active_speed;
 			}
 			let audio_position = target
-				+ position.load(Ordering::Acquire) as f64 / f64::from(active_sample_rate.max(1));
+				+ position.load(Ordering::Acquire) as f64 * active_speed
+					/ f64::from(active_sample_rate.max(1));
 			let audio_drained = audio_ended
+				&& silence_audio == 0
 				&& pending_audio.is_none()
 				&& position.load(Ordering::Acquire) >= queued_audio;
 			let current = if output.is_some() && !audio_drained {
@@ -1088,6 +1166,12 @@ fn play_decoded_with_audio(
 			if finished && preview_needed {
 				return Err("video-error-no-pictures");
 			}
+			if finished && session.looping.load(Ordering::Acquire) && info.duration > 0.05 {
+				drop(output);
+				target = 0.0;
+				seeking = true;
+				continue 'seek;
+			}
 			let mut changed = false;
 			if let Ok(mut update) = session.update.lock() {
 				let state = if finished {
@@ -1101,11 +1185,16 @@ fn play_decoded_with_audio(
 				} else {
 					VideoState::Playing
 				};
+				let display_position = if info.duration > 0.0 {
+					current.min(info.duration)
+				} else {
+					current.max(0.0)
+				};
 				changed = update.state != state
-					|| (update.position * 10.) as u64 != (current.min(info.duration) * 10.) as u64
+					|| (update.position * 10.) as u64 != (display_position * 10.) as u64
 					|| frame.is_some();
 				update.state = state;
-				update.position = current.min(info.duration);
+				update.position = display_position;
 				update.duration = info.duration;
 				update.has_audio = Some(active_sample_rate > 0);
 				if frame.is_some() {
@@ -1151,7 +1240,16 @@ fn play_decoded_with_audio(
 			{
 				return Err(source::STALL_TIMEOUT);
 			}
-			if let Some((samples, offset)) = &mut pending_audio {
+			if silence_audio > 0 {
+				let output = output.as_mut().ok_or("Unexpected video audio track")?;
+				while silence_audio > 0 && output.producer.push([0.; 2]).is_ok() {
+					silence_audio -= 1;
+					queued_audio += 1;
+				}
+			}
+			if silence_audio == 0
+				&& let Some((samples, offset)) = &mut pending_audio
+			{
 				let output = output.as_mut().ok_or("Unexpected video audio track")?;
 				while *offset < samples.len() && output.producer.push(samples[*offset]).is_ok() {
 					*offset += 1;
@@ -1163,7 +1261,7 @@ fn play_decoded_with_audio(
 			}
 			let mut decoded = false;
 			// Request each track independently so short/missing audio cannot hold video EOF hostage.
-			if !audio_ended && !paused && pending_audio.is_none() {
+			if !audio_ended && !paused && silence_audio == 0 && pending_audio.is_none() {
 				let sample = if let Some(audio) = &mut companion_audio {
 					match audio.poll_audio() {
 						Ok(sample) => sample,
@@ -1183,8 +1281,10 @@ fn play_decoded_with_audio(
 					})) => {
 						let packet_start =
 							((pts - target) * f64::from(active_sample_rate)).round() as i64;
-						let skip = (queued_audio as i64 - packet_start).max(0) as usize;
-						if packet_start > queued_audio as i64 + active_sample_rate as i64 * 2 {
+						let skip = (source_audio_frames as i64 - packet_start).max(0) as usize;
+						if packet_start
+							> source_audio_frames as i64 + active_sample_rate as i64 * 30
+						{
 							if companion_audio.is_some() {
 								companion_audio = None;
 								audio_ended = true;
@@ -1193,17 +1293,51 @@ fn play_decoded_with_audio(
 								return Err("Unsupported video audio timing");
 							}
 						} else {
-							let gap = (packet_start - queued_audio as i64).max(0) as usize;
+							let gap = (packet_start - source_audio_frames as i64).max(0) as usize;
 							if gap > 0 {
-								let mut padded = vec![[0.; 2]; gap];
-								padded.extend_from_slice(&samples);
-								pending_audio = Some((padded, 0));
+								source_audio_frames += gap as u64;
+								// Stream silence directly into the ring without allocating a gap buffer.
+								silence_audio = if stretcher.is_some() {
+									(gap as f64 / active_speed).round() as usize
+								} else {
+									gap
+								};
+							}
+							let aligned = if gap > 0 {
+								(!samples.is_empty()).then_some((samples, 0))
 							} else if skip < samples.len() {
-								pending_audio = Some((samples, skip));
+								Some((samples, skip))
+							} else {
+								None
+							};
+							if let Some((chunk, offset)) = aligned {
+								source_audio_frames += (chunk.len() - offset) as u64;
+								if let Some(stretch) = &mut stretcher {
+									stretch_out.clear();
+									for &frame in &chunk[offset..] {
+										stretch.push(frame, &mut stretch_out);
+									}
+									if !stretch_out.is_empty() {
+										let stretched: Vec<[f32; 2]> =
+											stretch_out.iter().map(|(f, _)| *f).collect();
+										pending_audio = Some((stretched, 0));
+									}
+								} else {
+									pending_audio = Some((chunk, offset));
+								}
 							}
 						}
 					}
 					Ready(None) => {
+						if let Some(mut stretch) = stretcher.take() {
+							stretch_out.clear();
+							stretch.finish(&mut stretch_out);
+							if !stretch_out.is_empty() {
+								let tail: Vec<[f32; 2]> =
+									stretch_out.iter().map(|(f, _)| *f).collect();
+								pending_audio = Some((tail, 0));
+							}
+						}
 						audio_ended = true;
 						eof.store(true, Ordering::Release);
 					}
@@ -1413,9 +1547,9 @@ mod tests {
 					.find_map(|l| l.strip_prefix("range: bytes="))
 					.unwrap();
 				let (start, end) = range.split_once('-').unwrap();
-				let start: usize = start.parse().unwrap();
-				let end: usize = end.parse().unwrap();
 				let movie = include_bytes!("../tests/fixtures/video.mov");
+				let start: usize = start.parse().unwrap();
+				let end: usize = end.parse::<usize>().unwrap().min(movie.len() - 1);
 				write!(socket,"HTTP/1.1 206 Partial Content\r\nContent-Type: video/quicktime\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",movie.len(),end-start+1).unwrap();
 				socket.write_all(&movie[start..=end]).unwrap();
 			}
@@ -1446,8 +1580,8 @@ mod tests {
 		stop.store(true, Ordering::Release);
 		assert_eq!(
 			server.join().unwrap(),
-			4,
-			"one failed proxy, one expired original and two final candidate ranges"
+			3,
+			"one failed proxy, one expired original and one cached probe range"
 		);
 		assert_eq!(result, Ok(()));
 		assert_eq!(session.update.lock().unwrap().state, VideoState::Ended);
@@ -1909,6 +2043,7 @@ struct MediaGpu {
 	pipeline: eframe::wgpu::RenderPipeline,
 	group: eframe::wgpu::BindGroup,
 	uniform: eframe::wgpu::Buffer,
+	last_color: Option<[u32; 12]>,
 	luma: eframe::wgpu::Texture,
 	chroma: eframe::wgpu::Texture,
 	uploaded: std::sync::Weak<platform::video::ffmpeg::Frame>,
@@ -2135,6 +2270,7 @@ impl MediaGpu {
 			pipeline,
 			group,
 			uniform,
+			last_color: None,
 			luma,
 			chroma,
 			shape: (p.width, p.height, p.format),
@@ -2143,7 +2279,7 @@ impl MediaGpu {
 		})
 	}
 	fn color(
-		&self,
+		&mut self,
 		queue: &eframe::wgpu::Queue,
 		p: platform::video::ffmpeg::Picture,
 		output: eframe::egui_wgpu::MediaOutput,
@@ -2173,8 +2309,15 @@ impl MediaGpu {
 			p.rotation,
 			p.format,
 		];
-		let bytes: Vec<u8> = words.iter().flat_map(|value| value.to_le_bytes()).collect();
+		if self.last_color == Some(words) {
+			return;
+		}
+		let mut bytes = [0u8; 48];
+		for (slot, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+			*slot = word.to_le_bytes();
+		}
 		queue.write_buffer(&self.uniform, 0, &bytes);
+		self.last_color = Some(words);
 	}
 	fn upload(&mut self, queue: &eframe::wgpu::Queue, frame: &Arc<platform::video::ffmpeg::Frame>) {
 		if std::sync::Weak::ptr_eq(&self.uploaded, &Arc::downgrade(frame)) {

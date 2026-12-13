@@ -126,12 +126,15 @@ impl DiscordApi {
 fn matches_edit(edit: &Edit, saved: &Settings) -> bool {
 	let mut expected = saved.clone();
 	edit.apply(&mut expected);
-	let icon_matches = match &edit.icon {
+	let image_matches = |patch: &Patch<String>, actual: &Option<String>| match patch {
 		Patch::Absent => true,
-		Patch::Null => saved.icon.is_none(),
-		Patch::Value(_) => saved.icon.is_some(),
+		Patch::Null => actual.is_none(),
+		Patch::Value(_) => actual.is_some(),
 	};
-	// Feature order is not meaningful; Edit::apply normalizes just the activity pair.
+	// Feature order is not meaningful; Edit::apply normalizes just the managed feature pairs.
 	expected.features.clone_from(&saved.features);
-	icon_matches && expected == *saved
+	image_matches(&edit.icon, &saved.icon)
+		&& image_matches(&edit.banner, &saved.banner)
+		&& image_matches(&edit.splash, &saved.splash)
+		&& expected == *saved
 }

@@ -20,6 +20,15 @@ pub enum Event {
 		channel: Option<Id>,
 		stage_ended: bool,
 	},
+	ActiveEvents {
+		guild: Id,
+		events: Vec<Id>,
+	},
+	ActiveEventChanged {
+		guild: Id,
+		event: Id,
+		active: bool,
+	},
 	CommunityFence(u64),
 	Polls(polls::Event),
 	Soundboard(soundboard::Event),
@@ -133,6 +142,11 @@ pub enum Event {
 		request: u64,
 		result: Result<Vec<Message>, auth::Failure>,
 	},
+	UnreadPreview {
+		channel: Id,
+		request: u64,
+		result: Result<Vec<Message>, auth::Failure>,
+	},
 	InboxAction {
 		request: u64,
 		result: Result<inbox::Outcome, auth::Failure>,
@@ -200,6 +214,23 @@ pub enum Event {
 		user: Id,
 		request: u64,
 		result: Result<Box<model::account_settings::Connections>, auth::Failure>,
+	},
+	AuthorizedApps {
+		user: Id,
+		request: u64,
+		result: Result<Box<model::account_settings::AuthorizedApps>, auth::Failure>,
+	},
+	AuthSessions {
+		user: Id,
+		request: u64,
+		result: Result<Box<model::account_settings::AuthSessions>, auth::Failure>,
+	},
+	AuthSessionHash(Option<String>),
+	PrimaryGuildUpdated {
+		user: Id,
+		request: u64,
+		guild: Option<Id>,
+		result: Result<Option<model::ClanTag>, auth::Failure>,
 	},
 	Voice(voice::Event),
 	ChannelCreated(Channel),
@@ -446,6 +477,9 @@ impl Event {
 				Self::GroupAction(group_actions::Event::Created { result, .. }) => result
 					.as_ref()
 					.map_or(0, |(channel, members)| channel.bytes() + members.bytes()),
+				Self::GroupAction(group_actions::Event::InviteCreated { result, .. }) => {
+					result.as_ref().map_or(0, String::capacity)
+				}
 				Self::ChannelAction(channel_actions::Event::Finished { result, .. }) => {
 					result.as_ref().map_or(0, channel_actions::Outcome::bytes)
 				}
@@ -506,9 +540,9 @@ impl Event {
 					.as_ref()
 					.map_or(0, |(u, n)| u.heap_bytes() + n.capacity()),
 				Self::UserAction(user_actions::Event::Written {
-					action: user_actions::Action::AddFriend { username },
+					action: user_actions::Action::AddFriend { username, note },
 					..
-				}) => username.capacity(),
+				}) => username.capacity() + note.as_ref().map_or(0, String::capacity),
 				Self::UserAction(user_actions::Event::Written {
 					action:
 						user_actions::Action::Note { text, .. }
@@ -580,6 +614,10 @@ impl Event {
 				Self::Mentions {
 					result: Ok(messages),
 					..
+				}
+				| Self::UnreadPreview {
+					result: Ok(messages),
+					..
 				} => {
 					messages.capacity() * size_of::<Message>()
 						+ messages.iter().map(Message::bytes).sum::<usize>()
@@ -617,16 +655,23 @@ impl Event {
 				Self::ReadState(read_state::Event::Latest(entries)) => {
 					entries.capacity() * size_of::<(Id, Patch<Id>)>()
 				}
-				Self::Reactions(
-					reactions::Event::Delta { emoji, .. }
-					| reactions::Event::Cleared {
-						emoji: Some(emoji), ..
-					},
-				) => emoji.name.as_ref().map_or(0, String::capacity),
+				Self::Reactions(reactions::Event::Delta {
+					emoji,
+					burst_colors,
+					..
+				}) => {
+					emoji.name.as_ref().map_or(0, String::capacity)
+						+ burst_colors.capacity() * size_of::<String>()
+						+ burst_colors.iter().map(String::capacity).sum::<usize>()
+				}
+				Self::Reactions(reactions::Event::Cleared {
+					emoji: Some(emoji), ..
+				}) => emoji.name.as_ref().map_or(0, String::capacity),
 				Self::Reactions(reactions::Event::Read { result, .. }) => {
 					result.as_ref().map_or(0, |r| model::reaction_bytes(r))
 				}
 				Self::GuildJoined(guild) => guild.bytes(),
+				Self::ActiveEvents { events, .. } => events.capacity() * size_of::<Id>(),
 				Self::Invite { code, result } => {
 					code.capacity() + result.as_ref().map_or(0, |embed| embed.bytes())
 				}
@@ -645,6 +690,18 @@ impl Event {
 				Self::AccountConnections { result, .. } => {
 					result.as_ref().map_or(0, |connections| connections.bytes())
 				}
+				Self::AuthorizedApps { result, .. } => {
+					result.as_ref().map_or(0, |apps| apps.bytes())
+				}
+				Self::AuthSessions { result, .. } => {
+					result.as_ref().map_or(0, |sessions| sessions.bytes())
+				}
+				Self::AuthSessionHash(hash) => hash.as_ref().map_or(0, String::capacity),
+				Self::PrimaryGuildUpdated { result, .. } => result.as_ref().map_or(0, |clan| {
+					clan.as_ref().map_or(0, |c| {
+						c.tag.capacity() + c.badge.as_ref().map_or(0, String::capacity)
+					})
+				}),
 				Self::StreamPreview { result, .. } => result.as_ref().map_or(0, String::capacity),
 				Self::BadgeSettings { result, .. } => result
 					.as_ref()
@@ -689,7 +746,7 @@ impl Event {
 						+ threads.iter().map(Channel::bytes).sum::<usize>()
 				}
 				Self::ChannelChanged(patch) | Self::ThreadChanged { patch, .. } => {
-					[&patch.name, &patch.icon]
+					[&patch.name, &patch.icon, &patch.topic]
 						.into_iter()
 						.map(|p| match p {
 							Patch::Value(s) => s.capacity(),

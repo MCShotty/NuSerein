@@ -77,6 +77,31 @@ impl DiscordApi {
 			}
 			return Ok(Outcome::Members { role: *role, page });
 		}
+		if let Action::AddMembers { role, users } = action {
+			if *role == guild {
+				return Err(Failure::Forbidden);
+			}
+			let mut added = Vec::with_capacity(users.len());
+			for &user in users {
+				let bytes = self
+					.request_limited(
+						Method::PUT,
+						&format!("/guilds/{guild}/members/{user}/roles/{role}"),
+						None,
+						4096,
+					)
+					.await
+					.map_err(write_failure)?;
+				if !bytes.is_empty() {
+					return Err(Failure::Ambiguous);
+				}
+				added.push(user);
+			}
+			return Ok(Outcome::MembersAdded {
+				role: *role,
+				users: added,
+			});
+		}
 		let latest = self.load_role_catalog(guild).await?;
 		let selected = match action {
 			Action::Load => {
@@ -184,7 +209,7 @@ impl DiscordApi {
 				}
 				Some(*id)
 			}
-			Action::Members { .. } => unreachable!(),
+			Action::Members { .. } | Action::AddMembers { .. } => unreachable!(),
 		};
 		let catalog = self
 			.load_role_catalog(guild)

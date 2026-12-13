@@ -578,7 +578,7 @@ mod tests {
 		)
 		.unwrap();
 		assert!(
-			matches!(&commands[..], [Command::UserAction { action: client_core::user_actions::Action::AddFriend { username }, .. }] if username == "new.synthetic")
+			matches!(&commands[..], [Command::UserAction { action: client_core::user_actions::Action::AddFriend { username, note: _ }, .. }] if username == "new.synthetic")
 		);
 		assert!(
 			view.apply_extension_account_action(

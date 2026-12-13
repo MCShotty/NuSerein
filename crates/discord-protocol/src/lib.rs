@@ -4,7 +4,7 @@ mod boost_goal;
 mod users;
 pub use users::{PrimaryGuildDto, UserDto};
 mod channels;
-pub use channels::{ChannelDto, ChannelPatchDto};
+pub use channels::{ChannelDto, ChannelPatchDto, pins_update};
 pub mod account_settings;
 pub mod activity_sessions;
 pub mod activity_sharing;
@@ -52,6 +52,7 @@ pub mod search;
 pub mod server_access;
 pub mod server_admin;
 pub mod server_audit_log;
+pub mod server_extras;
 pub mod server_integrations;
 pub mod server_invites;
 pub mod server_profile;
@@ -258,9 +259,9 @@ pub struct GuildDto {
 	#[serde(
 		default,
 		rename = "features",
-		deserialize_with = "boost_goal::tier_override"
+		deserialize_with = "boost_goal::features_mask"
 	)]
-	pub boost_tier_override: Patch<bool>,
+	pub features_mask: Patch<u32>,
 	#[serde(default)]
 	pub default_message_notifications: Patch<u8>,
 	#[serde(default)]
@@ -296,6 +297,17 @@ pub struct GuildDto {
 		deserialize_with = "lossy::strict_voice_members::<_, { model::account::MAX_ENTRIES + 1 }>"
 	)]
 	pub members: Vec<VoiceMemberDto>,
+	#[serde(
+		default,
+		deserialize_with = "lossy::bounded_vec::<_, _, { model::community::MAX_EVENTS }>"
+	)]
+	pub guild_scheduled_events: Vec<GuildScheduledEventSummaryDto>,
+}
+#[derive(Clone, Copy, Debug, Deserialize)]
+pub struct GuildScheduledEventSummaryDto {
+	pub id: Id,
+	#[serde(default)]
+	pub status: u8,
 }
 impl GuildDto {
 	/// Display fields from nested normal-user properties override flat fields only when present.
@@ -324,6 +336,18 @@ impl GuildDto {
 			Some(Some(value)) if model::valid_avatar_hash(value) => Patch::Value(value.clone()),
 			Some(_) => Patch::Null,
 			None => Patch::Absent,
+		};
+		let features_mask = match self.properties.as_ref().map(|p| &p.features_mask) {
+			Some(Patch::Value(mask)) => Patch::Value(*mask),
+			Some(Patch::Null) => Patch::Null,
+			_ => self.features_mask.clone(),
+		};
+		let boost_tier_override = match &features_mask {
+			Patch::Value(mask) => {
+				Patch::Value(*mask & model::GUILD_FEATURE_PREMIUM_TIER_3_OVERRIDE != 0)
+			}
+			Patch::Null => Patch::Null,
+			Patch::Absent => Patch::Absent,
 		};
 		model::GuildPatch {
 			banner: match choose(self.properties.as_ref().map(|p| &p.banner), &self.banner) {
@@ -354,12 +378,9 @@ impl GuildDto {
 				Some(Patch::Null) => Patch::Null,
 				_ => self.premium_progress_bar_enabled.clone(),
 			},
-			boost_tier_override: match self.properties.as_ref().map(|p| &p.boost_tier_override) {
-				Some(Patch::Value(value)) => Patch::Value(*value),
-				Some(Patch::Null) => Patch::Null,
-				_ => self.boost_tier_override.clone(),
-			},
+			boost_tier_override,
 			boost_game_servers: self.boost_game_servers.clone(),
+			features_mask,
 			id: self.id,
 			name,
 			icon,
@@ -410,9 +431,9 @@ pub struct GuildProperties {
 	#[serde(
 		default,
 		rename = "features",
-		deserialize_with = "boost_goal::tier_override"
+		deserialize_with = "boost_goal::features_mask"
 	)]
-	pub boost_tier_override: Patch<bool>,
+	pub features_mask: Patch<u32>,
 	#[serde(default)]
 	pub default_message_notifications: Patch<u8>,
 	#[serde(default)]
@@ -436,9 +457,9 @@ pub struct GuildPatchDto {
 	#[serde(
 		default,
 		rename = "features",
-		deserialize_with = "boost_goal::tier_override"
+		deserialize_with = "boost_goal::features_mask"
 	)]
-	boost_tier_override: Patch<bool>,
+	features_mask: Patch<u32>,
 	#[serde(default)]
 	default_message_notifications: Patch<u8>,
 	#[serde(default)]
@@ -448,6 +469,13 @@ pub struct GuildPatchDto {
 }
 impl GuildPatchDto {
 	pub fn into_model(self) -> model::GuildPatch {
+		let boost_tier_override = match &self.features_mask {
+			Patch::Value(mask) => {
+				Patch::Value(*mask & model::GUILD_FEATURE_PREMIUM_TIER_3_OVERRIDE != 0)
+			}
+			Patch::Null => Patch::Null,
+			Patch::Absent => Patch::Absent,
+		};
 		model::GuildPatch {
 			banner: match self.banner {
 				Patch::Value(hash) if !model::valid_avatar_hash(&hash) => Patch::Null,
@@ -456,8 +484,9 @@ impl GuildPatchDto {
 			boost_count: self.premium_subscription_count,
 			boost_tier: self.premium_tier,
 			boost_progress_visible: self.premium_progress_bar_enabled,
-			boost_tier_override: self.boost_tier_override,
+			boost_tier_override,
 			boost_game_servers: Patch::Absent,
+			features_mask: self.features_mask,
 			default_message_notifications: match self.default_message_notifications {
 				Patch::Value(level) if level > 1 => Patch::Null,
 				value => value,
@@ -495,6 +524,8 @@ pub struct Ready {
 	pub sessions: Option<notifications::Sessions>,
 	pub user: UserDto,
 	pub session_id: String,
+	#[serde(default)]
+	pub auth_session_id_hash: Option<String>,
 	pub resume_gateway_url: String,
 	#[serde(
 		default,
@@ -710,6 +741,8 @@ pub struct WireMessage<const HISTORY: bool> {
 	#[serde(default)]
 	pub mention_everyone: bool,
 	#[serde(default)]
+	pub tts: bool,
+	#[serde(default)]
 	pub edited_timestamp: Option<Timestamp>,
 	#[serde(default)]
 	pub nonce: Option<Nonce>,
@@ -732,6 +765,43 @@ pub struct WireMessage<const HISTORY: bool> {
 	pub flags: u64,
 	#[serde(rename = "type", default)]
 	pub kind: u8,
+	#[serde(default)]
+	pub call: Option<CallMessageDto>,
+}
+#[derive(Deserialize)]
+pub struct CallMessageDto {
+	#[serde(
+		default,
+		deserialize_with = "lossy::opt_truncating_vec::<_, _, { model::MAX_CALL_PARTICIPANTS }>"
+	)]
+	pub participants: Option<Vec<Id>>,
+	#[serde(default, deserialize_with = "lossy_call_timestamp")]
+	pub ended_timestamp: Option<i128>,
+}
+fn lossy_call_timestamp<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<i128>, D::Error> {
+	let raw = Option::<String>::deserialize(d)?;
+	Ok(raw.and_then(|value| {
+		time::OffsetDateTime::parse(&value, &time::format_description::well_known::Rfc3339)
+			.ok()
+			.map(time::OffsetDateTime::unix_timestamp_nanos)
+	}))
+}
+impl CallMessageDto {
+	fn into_model(self) -> Box<model::CallInfo> {
+		let mut participants = Vec::new();
+		if let Some(raw) = self.participants {
+			for id in raw {
+				if id.0 != 0 && !participants.contains(&id) {
+					participants.push(id);
+				}
+			}
+		}
+		participants.shrink_to_fit();
+		Box::new(model::CallInfo {
+			participants,
+			ended_at: self.ended_timestamp,
+		})
+	}
 }
 #[derive(Deserialize)]
 pub struct MessageMemberDto {
@@ -834,7 +904,7 @@ fn reply_preview_field<'de, D: serde::Deserializer<'de>>(
 	})
 }
 impl ReplyPreviewDto {
-	fn into_model(self, channel: Id, target: Id) -> Option<Box<model::ReplyPreview>> {
+	pub(crate) fn into_model(self, channel: Id, target: Id) -> Option<Box<model::ReplyPreview>> {
 		if self.id != Some(target) || self.channel_id.is_some_and(|id| id != channel) {
 			return None;
 		}
@@ -869,14 +939,17 @@ impl ReplyPreviewDto {
 			mention_roles: Vec::new(),
 			mention_everyone: false,
 			suppress_notifications: true,
+			tts: false,
 			edited: false,
 			edited_at: None,
+			call: None,
 			revision: 0,
 			nonce: None,
 			reply_to: None,
 			reply_preview: None,
 			reply_deleted: false,
 			forwarded: false,
+			forward_origin: None,
 			interaction: None,
 			unsupported: false,
 			extra_content: Default::default(),
@@ -917,6 +990,8 @@ impl InteractionDto {
 }
 #[derive(Deserialize)]
 pub struct Reference {
+	#[serde(default)]
+	pub guild_id: Option<Id>,
 	pub message_id: Option<Id>,
 	pub channel_id: Option<Id>,
 	#[serde(rename = "type", default)]
@@ -969,6 +1044,10 @@ pub(crate) struct SnapshotBody<const HISTORY: bool> {
 	#[serde(default)]
 	pub(crate) flags: u64,
 	#[serde(default)]
+	pub(crate) timestamp: Option<Timestamp>,
+	#[serde(default)]
+	pub(crate) edited_timestamp: Option<Timestamp>,
+	#[serde(default)]
 	poll: Option<polls::PollDto>,
 	#[serde(default)]
 	sticker_items: Patch<stickers::MessageStickers>,
@@ -987,7 +1066,16 @@ impl<const HISTORY: bool> WireMessage<HISTORY> {
 		});
 		let forwarded = snapshot.is_some();
 		let mut snapshot_flags = None;
+		let mut forward_origin = None;
 		if let Some(Snapshot { message }) = snapshot {
+			let reference = self.message_reference.as_ref();
+			forward_origin = Some(Box::new(model::ForwardOrigin {
+				guild_id: reference.and_then(|r| r.guild_id).filter(|id| id.0 != 0),
+				channel_id: reference.and_then(|r| r.channel_id).filter(|id| id.0 != 0),
+				message_id: reference.and_then(|r| r.message_id).filter(|id| id.0 != 0),
+				timestamp: message.timestamp.map(|t| t.0),
+				edited_at: message.edited_timestamp.map(|t| t.0),
+			}));
 			self.content = message.content;
 			self.mentions = message.mentions;
 			self.attachments = message.attachments;
@@ -1093,6 +1181,7 @@ impl<const HISTORY: bool> WireMessage<HISTORY> {
 			mention_roles: self.mention_roles,
 			mention_everyone: self.mention_everyone,
 			suppress_notifications: self.flags & (1 << 12) != 0,
+			tts: self.tts,
 			mentions: self
 				.mentions
 				.0
@@ -1110,6 +1199,8 @@ impl<const HISTORY: bool> WireMessage<HISTORY> {
 			reply_to,
 			reply_deleted,
 			forwarded,
+			forward_origin,
+			call: self.call.map(CallMessageDto::into_model),
 			interaction,
 			unsupported: !matches!(self.kind, 0 | 19 | 20 | 23) || unsupported_reference,
 			attachments: self.attachments.0,
@@ -1140,6 +1231,8 @@ pub struct PatchDto {
 	pub mentions: Patch<MentionList>,
 	#[serde(default)]
 	pub edited_timestamp: Patch<Timestamp>,
+	#[serde(default)]
+	pub call: Patch<CallMessageDto>,
 	#[serde(default)]
 	pub embeds: Patch<EmbedList<true>>,
 	#[serde(default)]
@@ -1224,6 +1317,11 @@ impl PatchDto {
 				Patch::Absent => Patch::Absent,
 				Patch::Null => Patch::Null,
 				Patch::Value(t) => Patch::Value(t.0),
+			},
+			call: match self.call {
+				Patch::Absent => Patch::Absent,
+				Patch::Null => Patch::Null,
+				Patch::Value(call) => Patch::Value(call.into_model()),
 			},
 		}
 	}
@@ -1865,6 +1963,9 @@ impl PresenceDto {
 	pub fn custom_status(&self) -> Option<String> {
 		self.activities.0.clone()
 	}
+	pub fn custom_status_emoji(&self) -> Option<model::CustomStatusEmoji> {
+		self.activities.1.clone()
+	}
 	pub fn clients(&self) -> model::ClientPlatforms {
 		self.client_status.platforms()
 	}
@@ -2023,6 +2124,7 @@ impl MemberItem {
 				status: status.clone(),
 				activities: presence::Activities(
 					previous.custom_status.clone(),
+					previous.custom_status_emoji.clone(),
 					previous.activities.clone(),
 				),
 				client_status: presence::ClientStatus::from(previous.clients),
@@ -2073,10 +2175,14 @@ impl MemberItem {
 						.as_ref()
 						.filter(|p| p.status != "offline")
 						.and_then(PresenceDto::custom_status),
+					custom_status_emoji: presence
+						.as_ref()
+						.filter(|p| p.status != "offline")
+						.and_then(PresenceDto::custom_status_emoji),
 					activities: presence
 						.as_mut()
 						.filter(|p| p.status != "offline")
-						.map_or_else(Vec::new, |p| std::mem::take(&mut p.activities.1)),
+						.map_or_else(Vec::new, |p| std::mem::take(&mut p.activities.2)),
 					clients: presence
 						.as_ref()
 						.filter(|p| p.status != "offline")
@@ -2516,6 +2622,8 @@ pub struct CallDto {
 	#[serde(default, deserialize_with = "lossy::opt_bounded_vec::<_, _, 256>")]
 	pub voice_states: Option<Vec<VoiceStateDto>>,
 	#[serde(default)]
+	pub region: Option<String>,
+	#[serde(default)]
 	pub unavailable: bool,
 }
 #[derive(Deserialize)]
@@ -2645,4 +2753,55 @@ pub struct PassiveVoiceUpdate {
 		deserialize_with = "lossy::strict_voice_members::<_, { model::account::MAX_ENTRIES + 1 }>"
 	)]
 	pub updated_members: Vec<VoiceMemberDto>,
+}
+
+#[cfg(test)]
+mod wave_c_tests {
+	use super::*;
+
+	#[test]
+	fn decodes_call_history_message_channel_user_limit_and_call_region() {
+		let active_json = r#"{
+			"id": "1300000000000000000",
+			"channel_id": "22",
+			"type": 3,
+			"author": {"id": "1", "username": "alice"},
+			"content": "",
+			"call": {"participants": ["1", "2"], "ended_timestamp": null}
+		}"#;
+		let active_msg: Message = serde_json::from_str::<MessageDto>(active_json)
+			.unwrap()
+			.into_model();
+		let call = active_msg.call.as_ref().expect("call info decoded");
+		assert_eq!(call.participants, vec![Id(1), Id(2)]);
+		assert!(call.ended_at.is_none());
+		assert!(!call.is_missed(active_msg.author.id, Some(Id(2))));
+		assert!(call.duration_seconds(active_msg.id).is_none());
+
+		let missed_json = r#"{
+			"id": "1300000000000000000",
+			"channel_id": "22",
+			"type": 3,
+			"author": {"id": "1", "username": "alice"},
+			"content": "",
+			"call": {"participants": ["1"], "ended_timestamp": "2024-10-27T05:00:00.000000+00:00"}
+		}"#;
+		let missed_msg: Message = serde_json::from_str::<MessageDto>(missed_json)
+			.unwrap()
+			.into_model();
+		let missed = missed_msg.call.as_ref().expect("missed call decoded");
+		assert!(missed.ended_at.is_some());
+		assert!(missed.is_missed(missed_msg.author.id, Some(Id(2))));
+
+		let ch_json = r#"{"id": "25", "type": 2, "name": "Lounge", "user_limit": 10}"#;
+		let ch: Channel = serde_json::from_str::<ChannelDto>(ch_json)
+			.unwrap()
+			.into_model();
+		assert_eq!(ch.user_limit, 10);
+
+		let call_dto: CallDto =
+			serde_json::from_str(r#"{"channel_id":"22","region":"rotterdam","ringing":["1"]}"#)
+				.unwrap();
+		assert_eq!(call_dto.region.as_deref(), Some("rotterdam"));
+	}
 }

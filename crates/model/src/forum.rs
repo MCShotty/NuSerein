@@ -53,6 +53,8 @@ pub struct Tags {
 	pub sort: Sort,
 	/// Unofficial `default_tag_setting`: a post must carry every selected tag, not just one.
 	pub match_all: bool,
+	/// Documented channel flag `PINNED = 1 << 1`: this forum post is pinned to the top.
+	pub pinned: bool,
 }
 impl Tags {
 	pub fn bytes(&self) -> usize {

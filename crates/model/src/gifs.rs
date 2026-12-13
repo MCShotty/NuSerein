@@ -117,6 +117,14 @@ pub fn valid_gif_preview(url: &str) -> bool {
 			"static.klipy.com",
 			"static1.klipy.com",
 			"static2.klipy.com",
+			"media.giphy.com",
+			"media0.giphy.com",
+			"media1.giphy.com",
+			"media2.giphy.com",
+			"media3.giphy.com",
+			"media4.giphy.com",
+			"i.giphy.com",
+			"i.imgur.com",
 		],
 		true,
 	) && has_extension(url, &[".png", ".gif", ".jpg", ".jpeg", ".webp"])
@@ -133,6 +141,14 @@ pub fn valid_gif_video_source(url: &str) -> bool {
 			"static.klipy.com",
 			"static1.klipy.com",
 			"static2.klipy.com",
+			"media.giphy.com",
+			"media0.giphy.com",
+			"media1.giphy.com",
+			"media2.giphy.com",
+			"media3.giphy.com",
+			"media4.giphy.com",
+			"i.giphy.com",
+			"i.imgur.com",
 		],
 		true,
 	) && has_extension(url, &[".mp4", ".webm", ".mov"])
@@ -397,5 +413,24 @@ mod tests {
 		long_fav.url = long_signed.clone();
 		long_fav.preview = long_signed;
 		assert!(long_fav.valid());
+		assert!(valid_gif_preview(
+			"https://media.giphy.com/media/1/giphy.gif"
+		));
+		assert!(valid_gif_preview(
+			"https://media2.giphy.com/media/1/giphy.webp?cid=1"
+		));
+		assert!(valid_gif_preview("https://i.imgur.com/abc123.gif"));
+		assert!(valid_gif_video_source(
+			"https://media.giphy.com/media/1/giphy.mp4"
+		));
+		assert!(valid_gif_video_source(
+			"https://media4.giphy.com/media/1/giphy.mp4"
+		));
+		assert!(valid_gif_video_source("https://i.giphy.com/1.mp4"));
+		assert!(valid_gif_video_source("https://i.imgur.com/abc123.mp4"));
+		assert!(!valid_gif_video_source(
+			"https://media.giphy.com.evil.test/media/1/giphy.mp4"
+		));
+		assert!(!valid_gif_video_source("https://imgur.com/abc123.mp4"));
 	}
 }

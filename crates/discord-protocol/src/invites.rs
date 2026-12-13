@@ -99,3 +99,44 @@ pub fn created_code(
 	}
 	Ok(created.code)
 }
+
+/// Validates a Group DM invite creation response (`POST /channels/{id}/invites`, documented).
+pub fn created_group_code(
+	bytes: &[u8],
+	channel: model::Id,
+	max_age: u32,
+	max_uses: u16,
+) -> Result<String, crate::DecodeError> {
+	#[derive(Deserialize)]
+	struct Scope {
+		id: model::Id,
+	}
+	#[derive(Deserialize)]
+	struct CreatedGroup {
+		code: String,
+		#[serde(default)]
+		guild: Option<Scope>,
+		channel: Scope,
+		max_age: u32,
+		max_uses: u16,
+	}
+	if bytes.len() > 64 * 1024 {
+		return Err(crate::DecodeError);
+	}
+	let created: CreatedGroup = serde_json::from_slice(bytes).map_err(|_| crate::DecodeError)?;
+	if created.guild.is_some()
+		|| created.channel.id != channel
+		|| created.max_age != max_age
+		|| created.max_uses != max_uses
+		|| channel.0 == 0
+		|| created.code.is_empty()
+		|| created.code.len() > 100
+		|| !created
+			.code
+			.bytes()
+			.all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+	{
+		return Err(crate::DecodeError);
+	}
+	Ok(created.code)
+}

@@ -101,6 +101,35 @@ static void check_presets(void)
         assert(av_opt_get_int(codec->priv_data, "rc-lookahead", 0, &value) == 0 && value == 16);
         assert(av_opt_get_int(codec->priv_data, "surfaces", 0, &value) == 0 && value == 24);
         avcodec_free_context(&codec);
+
+        /* Low-latency live mode (features == 0) disables lookahead shaders and trims surfaces. */
+        codec = avcodec_alloc_context3(implementation);
+        assert(codec);
+        SereinAvc live = {.codec = codec, .kind = kind, .features = 0};
+        assert(configure_backend(&live, 1));
+        assert(codec->refs == 1);
+        const AVOption *p4 = av_opt_find(codec->priv_data, "p4", "preset", 0, 0);
+        const AVOption *ll = av_opt_find(codec->priv_data, "ll", "tune", 0, 0);
+        assert(p4 && av_opt_get_int(codec->priv_data, "preset", 0, &value) == 0 && value == p4->default_val.i64);
+        assert(ll && av_opt_get_int(codec->priv_data, "tune", 0, &value) == 0 && value == ll->default_val.i64);
+        assert(av_opt_get_int(codec->priv_data, "rc-lookahead", 0, &value) == 0 && value == 0);
+        assert(av_opt_get_int(codec->priv_data, "surfaces", 0, &value) == 0 && value == 6);
+        avcodec_free_context(&codec);
+    }
+    const char *amf[] = {"h264_amf", "hevc_amf", "av1_amf"};
+    for (int kind = 0; kind < 3; kind++) {
+        const AVCodec *implementation = avcodec_find_encoder_by_name(amf[kind]);
+        if (!implementation)
+            continue;
+        AVCodecContext *codec = avcodec_alloc_context3(implementation);
+        assert(codec);
+        SereinAvc live = {.codec = codec, .kind = kind, .features = 0};
+        assert(configure_backend(&live, 3));
+        int64_t value;
+        const AVOption *usage = av_opt_find(codec->priv_data, "lowlatency", "usage", 0, 0);
+        assert(usage && av_opt_get_int(codec->priv_data, "usage", 0, &value) == 0 && value == usage->default_val.i64);
+        assert(av_opt_get_int(codec->priv_data, "preanalysis", 0, &value) == 0 && value == 0);
+        avcodec_free_context(&codec);
     }
     const char *qsv[] = {"h264_qsv", "hevc_qsv", "av1_qsv"};
     for (int kind = 0; kind < 3; kind++) {
@@ -112,6 +141,15 @@ static void check_presets(void)
         SereinAvc encoder = {.codec = codec, .kind = kind, .features = kind ? 3 : 2};
         assert(configure_backend(&encoder, 4));
         assert(codec->refs == (kind ? 0 : 1));
+        avcodec_free_context(&codec);
+
+        codec = avcodec_alloc_context3(implementation);
+        assert(codec);
+        SereinAvc live = {.codec = codec, .kind = kind, .features = 0};
+        assert(configure_backend(&live, 4));
+        int64_t value;
+        assert(av_opt_get_int(codec->priv_data, "look_ahead_depth", 0, &value) == 0 && value == 0);
+        assert(av_opt_get_int(codec->priv_data, "extbrc", 0, &value) == 0 && value == 0);
         avcodec_free_context(&codec);
     }
 }
@@ -399,6 +437,12 @@ static void check_surface_identity(void)
     codec->hw_frames_ctx = av_buffer_alloc(1);
     assert(codec->hw_frames_ctx);
     assert(!serein_avc_accepts_surface(&encoder, frame));
+    /* Derived QSV surface mode holds a different codec->hw_frames_ctx than the
+     * D3D11 source pool; serein_avc_accepts_surface matches source_frames_ctx. */
+    encoder.source_frames_ctx = av_buffer_ref(frame->hw_frames_ctx);
+    assert(encoder.source_frames_ctx);
+    assert(serein_avc_accepts_surface(&encoder, frame));
+    av_buffer_unref(&encoder.source_frames_ctx);
     assert(!serein_avc_accepts_surface(NULL, frame));
     av_frame_free(&frame);
     avcodec_free_context(&codec);

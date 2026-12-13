@@ -49,6 +49,7 @@ struct Context {
 }
 struct Pending {
 	video_adapter: Option<model::VideoAdapter>,
+	hardware_decode: bool,
 	context: Context,
 	user: Id,
 	peer: Option<Id>,
@@ -88,8 +89,12 @@ pub(super) struct Watch {
 	notice: &'static str,
 	/// GPU texture behind `ui.voice_stream_view`.
 	texture: crate::gpu_video::VideoTexture,
+	window_visible: crate::voice::WindowVisible,
 }
 impl Watch {
+	pub fn set_window_visible(&self, visible: bool) {
+		self.window_visible.set(visible);
+	}
 	pub fn stop(&mut self) {
 		if let Some(output) = self.output.take() {
 			output.cancel();
@@ -165,6 +170,7 @@ impl Watch {
 					}
 				}
 			}
+			screen::Event::Updated { .. } => {}
 			screen::Event::Deleted { reason } => {
 				self.ended = Some(reason.unwrap_or("The stream ended"));
 			}
@@ -199,6 +205,7 @@ impl Watch {
 		// Status is tied to the selected stream, even if no frame has been decoded yet.
 		if wanted.is_some() && wanted != ui.voice_stream_status_scope {
 			self.notice = "";
+			ui.voice_stream_paused_local = false;
 		}
 		ui.voice_stream_status_scope = wanted;
 		ui.voice_stream_audio_issue_scope = None;
@@ -219,8 +226,15 @@ impl Watch {
 				.active
 				.as_ref()
 				.is_some_and(|call| call.deafened || call.server_deafened);
+		let effective_volume = if ui.voice_stream_paused_local {
+			0
+		} else if let Some((_, _, _, streamer)) = wanted {
+			ui.voice_stream_volume_for(streamer)
+		} else {
+			ui.voice_stream_volume()
+		};
 		if let Some(output) = &self.output {
-			output.configure(&ui.media_output, ui.voice_stream_volume(), deafened);
+			output.configure(&None, effective_volume, deafened);
 			// Report device failure independently of the video/transport status below.
 		}
 		let current = self.context();
@@ -248,6 +262,7 @@ impl Watch {
 			self.notice = "";
 		}
 		if let Some(message) = self.ended.take() {
+			let was_live = self.live.is_some();
 			let context = self.context();
 			self.stop();
 			self.status = message;
@@ -257,6 +272,13 @@ impl Watch {
 			ui.voice_stream_hdr = None;
 			self.texture = Default::default();
 			ui.voice_stream_status = self.status;
+			if was_live && !state.demo {
+				let cue = model::notification_preferences::Sound::StreamEnded;
+				if ui.notification_options.allows(cue) {
+					ui.notification_preview = Some(cue);
+					ctx.request_repaint();
+				}
+			}
 			return command.or_else(|| {
 				let context = context.filter(|context| context.generation == state.generation)?;
 				Some(Command::Voice(voice::Command::StopWatching {
@@ -298,7 +320,7 @@ impl Watch {
 			let audio = match audio {
 				Some(fallback) => match crate::media_output::StreamRoute::new(fallback) {
 					Ok(route) => {
-						route.configure(&ui.media_output, ui.voice_stream_volume(), deafened);
+						route.configure(&None, effective_volume, deafened);
 						let sender = route.sender.clone();
 						self.output = Some(route);
 						Some(sender)
@@ -312,6 +334,7 @@ impl Watch {
 			};
 			self.pending = Some(Pending {
 				video_adapter: call.video_adapter,
+				hardware_decode: ui.video_settings.hardware_decode,
 				context,
 				user: call.user,
 				peer: call.peer,
@@ -344,8 +367,25 @@ impl Watch {
 			.is_some_and(|pending| pending.rtc.is_some() && pending.server.is_some())
 		{
 			let pending = self.pending.take().expect("complete stream negotiation");
+			let context = pending.context;
 			if let Err(error) = self.start(runtime, pending, ctx) {
-				self.ended = Some(error);
+				self.stop();
+				self.status = error;
+				self.notice = error;
+				state.stop_watching();
+				ui.voice_stream_view = None;
+				ui.voice_stream_hdr = None;
+				ui.voice_stream_status = self.status;
+				ctx.request_repaint();
+				return command.or_else(|| {
+					(context.generation == state.generation).then_some(Command::Voice(
+						voice::Command::StopWatching {
+							channel: context.channel,
+							request: context.request,
+							stream_request: context.stream_request,
+						},
+					))
+				});
 			}
 		}
 		if let Some(live) = &mut self.live {
@@ -377,26 +417,31 @@ impl Watch {
 			if live.task.is_finished() && self.ended.is_none() {
 				self.ended = Some("The stream connection ended");
 			}
-			let hdr = live.hdr.try_lock().ok().and_then(|mut slot| slot.take());
-			if let Some(frame) = hdr {
-				ui.voice_stream_hdr = Some(crate::video::media_view(
-					frame,
-					ui.voice_stream_hdr.as_ref(),
-				));
-				ui.voice_stream_view = None;
-				self.texture = Default::default();
-				self.status = "Watching the stream";
-			}
-			// Uploading copies the planes into GPU staging, so it runs under the slot lock
-			// and the decoder keeps refilling the same allocation.
-			if let Ok(mut slot) = live.frames.try_lock()
-				&& let Some((picture, fresh)) = slot.as_mut()
-				&& std::mem::take(fresh)
-				&& let Some(texture) = self.texture.upload(ctx, "remote-stream", picture.borrow())
-			{
-				ui.voice_stream_hdr = None;
-				ui.voice_stream_view = Some(texture);
-				self.status = "Watching the stream";
+			let window_visible = self.window_visible.is_visible();
+			let paused_local = ui.voice_stream_paused_local;
+			if window_visible && !paused_local {
+				let hdr = live.hdr.try_lock().ok().and_then(|mut slot| slot.take());
+				if let Some(frame) = hdr {
+					ui.voice_stream_hdr = Some(crate::video::media_view(
+						frame,
+						ui.voice_stream_hdr.as_ref(),
+					));
+					ui.voice_stream_view = None;
+					self.texture = Default::default();
+					self.status = "Watching the stream";
+				}
+				// Uploading copies the planes into GPU staging, so it runs under the slot lock
+				// and the decoder keeps refilling the same allocation.
+				if let Ok(mut slot) = live.frames.try_lock()
+					&& let Some((picture, fresh)) = slot.as_mut()
+					&& std::mem::take(fresh)
+					&& let Some(texture) =
+						self.texture.upload(ctx, "remote-stream", picture.borrow())
+				{
+					ui.voice_stream_hdr = None;
+					ui.voice_stream_view = Some(texture);
+					self.status = "Watching the stream";
+				}
 			}
 		} else {
 			ui.voice_stream_view = None;
@@ -443,6 +488,7 @@ impl Watch {
 		let hdr_slot = hdr.clone();
 		let slot = frames.clone();
 		let wake = ctx.clone();
+		let sink_visible = self.window_visible.clone();
 		let streamer = pending.context.streamer.0;
 		let sink: discord_voice::VideoSink = Arc::new(move |frame: discord_voice::RemoteFrame| {
 			if frame.user != streamer {
@@ -456,7 +502,9 @@ impl Watch {
 					if let Ok(mut slot) = hdr_slot.lock() {
 						*slot = Some(Arc::new(owned));
 					}
-					wake.request_repaint();
+					if sink_visible.is_visible() {
+						wake.request_repaint();
+					}
 				}
 				return;
 			}
@@ -466,6 +514,7 @@ impl Watch {
 			if slot
 				.lock()
 				.is_ok_and(|mut slot| store_frame(&mut slot, frame))
+				&& sink_visible.is_visible()
 			{
 				wake.request_repaint();
 			}
@@ -473,21 +522,26 @@ impl Watch {
 		let (send, events) = watch::channel(None);
 		let (diagnostics_send, diagnostics) = watch::channel(None);
 		let wake = ctx.clone();
+		let status_visible = self.window_visible.clone();
 		let identity = pending.identity;
 		let audio = pending.audio;
+		let hardware_decode = pending.hardware_decode;
 		let task = runtime.spawn(async move {
 			let (status_send, status_wake) = (send.clone(), wake.clone());
-			let result = discord_voice::watch_stream_on_adapter(
+			let result = discord_voice::watch_stream_with_hardware(
 				credentials,
 				identity,
 				sink,
 				audio,
 				pending.video_adapter,
+				hardware_decode,
 				move |event| {
 					let status = match event {
 						Status::Diagnostics(snapshot) => {
 							diagnostics_send.send_replace(Some(snapshot));
-							status_wake.request_repaint();
+							if status_visible.is_visible() {
+								status_wake.request_repaint();
+							}
 							return Ok(());
 						}
 						Status::Connecting => "Connecting to the stream…",
@@ -497,6 +551,7 @@ impl Watch {
 						Status::Ready { .. } => "Stream secured · waiting for video",
 						Status::RemoteVideoFailed { error, .. } => {
 							status_send.send_replace(Some(Notice::Failed(error)));
+							status_wake.request_repaint();
 							return Ok(());
 						}
 						Status::RemoteAudio | Status::Speaking(_) | Status::CameraAvailable(_) => {
@@ -630,6 +685,7 @@ mod tests {
 				output: None,
 				output_start_failed: false,
 				retiring_output: None,
+				window_visible: Default::default(),
 			};
 			for phase in [
 				voice::Phase::Connected,
@@ -660,6 +716,56 @@ mod tests {
 			));
 			assert!(watch.live.is_none());
 		}
+	}
+
+	#[test]
+	fn failed_start_emits_stop_watching_and_clears_watch_state() {
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_all()
+			.build()
+			.unwrap();
+		let mut state = test_support::voice_demo_state();
+		state.demo = false;
+		state.watch_stream(Id(3)).unwrap();
+		let call = state.voice.active.as_ref().unwrap();
+		let context = Context {
+			generation: state.generation,
+			channel: call.channel,
+			request: call.request,
+			stream_request: 7,
+			streamer: Id(3),
+		};
+		let mut ui = ui::MessagingUi::default();
+		let ctx = egui::Context::default();
+		let mut watch = Watch::default();
+		watch.pending = Some(Pending {
+			video_adapter: None,
+			hardware_decode: false,
+			context,
+			user: Id(1),
+			peer: None,
+			session: Zeroizing::new(String::new()),
+			identity: Identity::generate(),
+			audio: None,
+			rtc: Some((Id(10), Id(11))),
+			server: Some((
+				voice::Secret::new("token".into()).unwrap(),
+				"example.invalid".into(),
+			)),
+			started: Instant::now(),
+		});
+		assert!(matches!(
+			watch.poll(&runtime, &mut state, &mut ui, &ctx, None, None),
+			Some(Command::Voice(voice::Command::StopWatching {
+				channel,
+				request,
+				stream_request: 7,
+			})) if channel == context.channel && request == context.request
+		));
+		assert!(watch.pending.is_none());
+		assert!(watch.live.is_none());
+		assert!(state.voice.active.as_ref().unwrap().watching.is_none());
+		assert_eq!(ui.voice_stream_status, "Invalid stream voice session");
 	}
 
 	fn frame(width: u32, height: u32, data: &[u8]) -> discord_voice::RemoteFrame<'_> {

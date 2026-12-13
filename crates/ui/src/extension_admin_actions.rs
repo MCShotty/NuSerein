@@ -45,6 +45,8 @@ fn edit(value: ChannelEditInput) -> Result<Edit, String> {
 		topic: value.topic,
 		slowmode: value.slowmode,
 		nsfw: value.nsfw,
+		auto_archive_duration: None,
+		kind: None,
 		overwrites: value
 			.overwrites
 			.into_iter()
@@ -151,7 +153,15 @@ impl MessagingUi {
 					"forum" => CreateKind::Forum,
 					_ => return Err("Invalid channel kind".into()),
 				};
-				state.request_channel_action(channel, Action::Create { name, kind })
+				state.request_channel_action(
+					channel,
+					Action::Create {
+						name,
+						kind,
+						parent: model::Patch::Absent,
+						overwrites: vec![],
+					},
+				)
 			}
 			AppAction::CreateCategory { guild_id, name } => {
 				let guild = id(&guild_id)?;
@@ -215,6 +225,7 @@ impl MessagingUi {
 						max_age,
 						max_uses,
 						temporary,
+						..Default::default()
 					},
 				)
 			}
@@ -320,7 +331,7 @@ mod tests {
 			kind: "forum".into(),
 		});
 		assert!(
-			matches!(command, Command::ChannelAction { guild: Id(10), action: Action::Create { name, kind: CreateKind::Forum }, .. } if name == "sdk-room")
+			matches!(command, Command::ChannelAction { guild: Id(10), action: Action::Create { name, kind: CreateKind::Forum, .. }, .. } if name == "sdk-room")
 		);
 
 		let (_, command) = apply(AppAction::CreateServerInvite {
@@ -339,7 +350,8 @@ mod tests {
 					options: InviteOptions {
 						max_age: 3600,
 						max_uses: 5,
-						temporary: true
+						temporary: true,
+						..
 					}
 				},
 				..

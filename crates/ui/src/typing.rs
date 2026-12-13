@@ -305,6 +305,11 @@ mod tests {
 				cosmetics: None,
 			}),
 			channels: vec![Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
+				topic: None,
+				rate_limit_per_user: 0,
+				user_limit: 0,
 				id: Id(10),
 				guild: None,
 				parent_id: None,

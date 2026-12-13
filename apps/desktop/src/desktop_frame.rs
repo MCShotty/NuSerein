@@ -162,10 +162,10 @@ impl Desktop {
 				);
 			}
 		}
-		let mut tray_events = Vec::with_capacity(4);
+		let mut tray_events = Vec::with_capacity(16);
 		if let Some(tray) = &mut self.tray {
 			// The Linux worker can refill event bits while this frame consumes them.
-			for _ in 0..4 {
+			for _ in 0..16 {
 				let Some(event) = tray.take_event() else {
 					break;
 				};
@@ -185,6 +185,57 @@ impl Desktop {
 					if !quitting {
 						self.tray_window.minimize(ctx);
 					}
+				}
+				platform::tray::Event::ToggleMute => {
+					if !self.fixture_only {
+						let (muted, deafened) = self.messaging.toggle_voice(false);
+						if self.state.auth == AuthState::Authenticated
+							&& let Some(command) = self.state.set_call_mute(muted, deafened)
+							&& !self.state.demo
+						{
+							self.command(command);
+						}
+					}
+				}
+				platform::tray::Event::ToggleDeafen => {
+					if !self.fixture_only {
+						let (muted, deafened) = self.messaging.toggle_voice(true);
+						if self.state.auth == AuthState::Authenticated
+							&& let Some(command) = self.state.set_call_mute(muted, deafened)
+							&& !self.state.demo
+						{
+							self.command(command);
+						}
+					}
+				}
+				platform::tray::Event::SetStatusOnline
+				| platform::tray::Event::SetStatusIdle
+				| platform::tray::Event::SetStatusDnd
+				| platform::tray::Event::SetStatusInvisible => {
+					if !self.fixture_only
+						&& (self.state.demo || self.state.auth == AuthState::Authenticated)
+					{
+						let status = match event {
+							platform::tray::Event::SetStatusOnline => model::PresenceStatus::Online,
+							platform::tray::Event::SetStatusIdle => model::PresenceStatus::Idle,
+							platform::tray::Event::SetStatusDnd => {
+								model::PresenceStatus::DoNotDisturb
+							}
+							_ => model::PresenceStatus::Invisible,
+						};
+						if self.messaging.own_presence.status != status {
+							self.messaging.own_presence.status = status;
+							self.messaging.own_presence_changed = true;
+						}
+					}
+				}
+				platform::tray::Event::CheckForUpdates => {
+					self.tray_window.show(ctx);
+					if self.state.user.is_some() {
+						self.messaging.open_update_settings();
+					}
+					self.messaging.updates.check_requested = true;
+					ctx.request_repaint();
 				}
 				platform::tray::Event::Unavailable => {
 					self.tray = None;
@@ -225,7 +276,7 @@ impl Desktop {
 		}
 		self.video.poll(self.messaging.video(), ctx);
 		let audio = self.audio.poll();
-		self.audio.output.clone_from(&self.messaging.media_output);
+		self.audio.output.clone_from(&self.messaging.voice_output);
 		let player = self.messaging.audio();
 		player.position = audio.position.as_secs_f64();
 		player.duration = audio.duration.as_secs_f64();
@@ -275,17 +326,133 @@ impl Desktop {
 						worker.request(avatar_key);
 					}
 				}
+				notification_runtime::Alert::FriendOnline {
+					title,
+					body,
+					avatar_key,
+					image_path,
+				} => {
+					if self.notifications.notify_message(title, body, image_path)
+						&& !avatar_key.is_empty()
+						&& let Some(worker) = &self.avatars
+					{
+						worker.request(avatar_key);
+					}
+				}
 			}
 		}
-		self.messaging.voice_ptt_active = self.messaging.voice_push_to_talk
-			&& (self.state.voice.active.is_some()
-				|| self.messaging.voice_messages.scope.is_some()
-				|| self.voice_messages.capture_busy())
-			&& (self.messaging.push_to_talk_down(ctx) || self.hotkeys.push_to_talk_down());
-		self.messaging.voice_ptm_active = (self.state.voice.active.is_some()
+		let ptt_context = self.state.voice.active.is_some()
 			|| self.messaging.voice_messages.scope.is_some()
-			|| self.voice_messages.capture_busy())
+			|| self.voice_messages.capture_busy();
+		let now = std::time::Instant::now();
+		let delay = std::time::Duration::from_millis(u64::from(
+			self.messaging.voice_ptt_release_delay_ms.min(2000),
+		));
+		let update_hold = |down: bool,
+		                   context_active: bool,
+		                   until: &mut Option<std::time::Instant>,
+		                   ctx: &egui::Context|
+		 -> bool {
+			if !context_active {
+				*until = None;
+				return false;
+			}
+			if down {
+				*until = (!delay.is_zero()).then_some(now + delay);
+				true
+			} else if let Some(deadline) = *until {
+				if now < deadline {
+					ctx.request_repaint_after(deadline.saturating_duration_since(now));
+					true
+				} else {
+					*until = None;
+					false
+				}
+			} else {
+				false
+			}
+		};
+		let raw_ptt = self.messaging.voice_push_to_talk
+			&& ptt_context
+			&& (self.messaging.push_to_talk_down(ctx) || self.hotkeys.push_to_talk_down());
+		let raw_ptt_priority = self.state.voice.active.is_some()
+			&& (self.messaging.push_to_talk_priority_down(ctx)
+				|| self.hotkeys.push_to_talk_priority_down());
+		let priority_active = update_hold(
+			raw_ptt_priority,
+			self.state.voice.active.is_some(),
+			&mut self.ptt_priority_release_until,
+			ctx,
+		);
+		let ptt_active = update_hold(
+			raw_ptt || (self.messaging.voice_push_to_talk && raw_ptt_priority),
+			ptt_context,
+			&mut self.ptt_release_until,
+			ctx,
+		);
+		self.messaging.voice_ptt_priority_active = priority_active;
+		self.messaging.voice_ptt_active =
+			ptt_active || (self.messaging.voice_push_to_talk && priority_active);
+		let effective_ptt =
+			self.messaging.voice_ptt_active || self.messaging.voice_ptt_priority_active;
+		if self.state.voice.active.is_some() && !self.state.demo {
+			if effective_ptt && !self.prev_ptt_active {
+				let cue = model::notification_preferences::Sound::PttActivate;
+				if self.messaging.notification_options.allows(cue) {
+					self.notification_runtime.sounds.play(
+						cue,
+						self.messaging.notification_options.volume,
+						ctx,
+					);
+				}
+			} else if !effective_ptt && self.prev_ptt_active {
+				let cue = model::notification_preferences::Sound::PttDeactivate;
+				if self.messaging.notification_options.allows(cue) {
+					self.notification_runtime.sounds.play(
+						cue,
+						self.messaging.notification_options.volume,
+						ctx,
+					);
+				}
+			}
+			self.prev_ptt_active = effective_ptt;
+		} else {
+			self.prev_ptt_active = false;
+		}
+		self.messaging.voice_ptm_active = ptt_context
 			&& (self.messaging.push_to_mute_down(ctx) || self.hotkeys.push_to_mute_down());
+		if let Some(sound) = self
+			.messaging
+			.take_soundboard_preview_request()
+			.or_else(|| self.messaging.take_server_sound_catalog_preview())
+			&& !self.state.demo
+			&& !self.fixture_only
+		{
+			let level = (sound.volume.clamp(0.0, 1.0)
+				* f32::from(self.messaging.voice_soundboard_volume()))
+			.round()
+			.clamp(0.0, 100.0) as u8;
+			if level > 0
+				&& let Some((clip, volume)) =
+					self.voice
+						.preview_soundboard(&self.runtime, ctx, sound.id, level)
+			{
+				let len = clip.len();
+				self.notification_runtime.sounds.play_source(
+					crate::notification_sounds::Source::Clip(clip, 0..len),
+					volume,
+					ctx,
+				);
+			}
+		}
+		if let Some((clip, volume)) = self.voice.take_ready_soundboard_preview() {
+			let len = clip.len();
+			self.notification_runtime.sounds.play_source(
+				crate::notification_sounds::Source::Clip(clip, 0..len),
+				volume,
+				ctx,
+			);
+		}
 		self.poll_voice_messages(ctx);
 		if self.state.auth == AuthState::Authenticated || self.state.demo {
 			self.poll_voice(ctx);
@@ -436,6 +603,7 @@ impl Desktop {
 			self.messaging.attachment_previews = self.uploads.previews();
 			self.messaging.attachment_files = self.uploads.files();
 			self.messaging.attachment_spoilers = self.uploads.attachment_spoilers();
+			self.messaging.attachment_descriptions = self.uploads.attachment_descriptions();
 			self.messaging.stage_pending_upload(&ctx, &command);
 			if let Command::Send { channel, .. } = &command {
 				self.messaging.draft_changes.push(*channel);
@@ -487,6 +655,7 @@ impl Desktop {
 			self.messaging.attachment_previews = self.uploads.previews();
 			self.messaging.attachment_files = self.uploads.files();
 			self.messaging.attachment_spoilers = self.uploads.attachment_spoilers();
+			self.messaging.attachment_descriptions = self.uploads.attachment_descriptions();
 		}
 		self.messaging
 			.external_upload
@@ -510,6 +679,34 @@ impl Desktop {
 		}
 		if self.state.user.is_none() {
 			self.downloads.cancel();
+			self.downloads.cancel_text_preview();
+			self.messaging.downloads().text_previews.clear();
+		}
+		if let Some(preview) = self.downloads.poll_text_preview() {
+			match preview {
+				downloads::TextPreviewResult::Ready {
+					id,
+					filename,
+					text,
+					truncated,
+				} => {
+					self.messaging
+						.downloads()
+						.text_previews
+						.set_ready(id, filename, text, truncated);
+				}
+				downloads::TextPreviewResult::Failed {
+					id,
+					filename,
+					error,
+				} => {
+					self.messaging
+						.downloads()
+						.text_previews
+						.set_failed(id, filename, error);
+				}
+			}
+			ctx.request_repaint();
 		}
 
 		let download_status = match self.downloads.poll() {
@@ -525,28 +722,6 @@ impl Desktop {
 		};
 		self.messaging.downloads().active = self.downloads.is_active();
 		self.messaging.downloads().status = download_status;
-		if close_requested && self.extensions.cleanup_pending() {
-			self.extension_close_pending = true;
-			ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-		}
-		if self.extension_close_pending && !self.extensions.cleanup_pending() {
-			self.extension_close_pending = false;
-			ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-		}
-		if close_requested {
-			self.downloads.cancel();
-		}
-		if close_requested && self.downloads.is_active() {
-			self.download_close_pending = true;
-			ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-		}
-		if self.download_close_pending
-			&& !self.downloads.is_active()
-			&& (!self.confirming_close || self.close_approved)
-		{
-			self.download_close_pending = false;
-			ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-		}
 		self.poll_avatars(&ctx);
 		if let Some((scope, result)) = self.group_icon.poll(&self.state) {
 			self.messaging.accept_group_icon(&ctx, scope, result);
@@ -577,6 +752,13 @@ impl Desktop {
 		if let Some((scope, result)) = self.server_icon.poll_server(&self.state) {
 			self.messaging.accept_server_icon(&ctx, scope, result);
 		}
+		if let Some((scope, result)) = self
+			.event_cover
+			.poll_scoped(self.state.generation, |guild| {
+				self.state.can_browse_events(guild)
+			}) {
+			self.messaging.accept_event_cover(&ctx, scope, result);
+		}
 		if let Some((_, result)) =
 			self.community_artwork
 				.poll_scoped(self.state.generation, |guild| {
@@ -593,7 +775,7 @@ impl Desktop {
 			.poll_scoped(self.state.generation, |guild| {
 				self.webhook_avatar_scope.is_some_and(|scope| {
 					scope.1 == guild
-						&& self.state.can_set_webhook_avatar(guild, scope.2)
+						&& self.state.can_choose_webhook_avatar(guild, scope.2)
 						&& self.messaging.webhook_avatar_active(scope)
 				})
 			}) && let Some(scope) = self.webhook_avatar_scope.take()
@@ -633,7 +815,8 @@ impl Desktop {
 		self.messaging.voice_available = true;
 		if close_requested
 			&& !self.close_approved
-			&& ((self.state.demo && self.state.has_unsent())
+			&& (self.confirming_close
+				|| (self.state.demo && self.state.has_unsent())
 				|| self
 					.state
 					.pending
@@ -649,7 +832,8 @@ impl Desktop {
 				|| self.messaging.external_upload.has_unsent()
 				|| self.credential_cleanup_pending()
 				|| self.messaging.startup_busy
-				|| self.avatar_cleanup.is_some()
+				|| !self.avatar_cleanups.is_empty()
+				|| !self.avatar_clear_accounts.is_empty()
 				|| self.cache_pending > 0
 				|| self.cache_clears.pending()
 				|| self.cache_forgets.pending()
@@ -661,6 +845,37 @@ impl Desktop {
 		{
 			ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
 			self.confirming_close = true;
+		}
+		let close_proceeding = close_requested && (!self.confirming_close || self.close_approved);
+		if close_proceeding && self.extensions.cleanup_pending() {
+			self.extension_close_pending = true;
+			ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+		}
+		if self.extension_close_pending
+			&& !self.extensions.cleanup_pending()
+			&& (!self.confirming_close || self.close_approved)
+		{
+			self.extension_close_pending = false;
+			if !self.download_close_pending {
+				ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+			}
+		}
+		if close_proceeding {
+			self.downloads.cancel();
+			self.downloads.cancel_text_preview();
+		}
+		if close_proceeding && self.downloads.is_active() {
+			self.download_close_pending = true;
+			ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+		}
+		if self.download_close_pending
+			&& !self.downloads.is_active()
+			&& (!self.confirming_close || self.close_approved)
+		{
+			self.download_close_pending = false;
+			if !self.extension_close_pending {
+				ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+			}
 		}
 		if self.login.is_some() {
 			let p = ui::design::palette(ui);
@@ -794,7 +1009,8 @@ impl Desktop {
 					ui::AudioCommand::Stop => self.audio.stop(),
 				}
 			}
-			self.video.output.clone_from(&self.messaging.media_output);
+			self.video.output.clone_from(&self.messaging.voice_output);
+			self.video.hardware_decode = self.messaging.video_settings.hardware_decode;
 			let player = self.messaging.video();
 			if self.state.demo
 				&& let Some(pause) = self.demo_video_autoplay
@@ -910,6 +1126,24 @@ impl Desktop {
 				self.uploads.set_spoiler(generation, channel, key, spoiler);
 				ctx.request_repaint();
 			}
+			if let Some((generation, channel, key, filename, description, spoiler)) =
+				self.messaging.attachment_edit_request.take()
+				&& self.state.generation == generation
+				&& self.state.selected == Some(channel)
+				&& (self.state.can_attach(channel) || self.state.can_attach_post(channel))
+			{
+				if let Err(error) = self.uploads.edit_attachment(
+					generation,
+					channel,
+					key,
+					&filename,
+					description,
+					spoiler,
+				) {
+					self.messaging.toasts.push(ui::design::Level::Error, error);
+				}
+				ctx.request_repaint();
+			}
 			if let Some(index) = self.messaging.host_attachment_requested.take()
 				&& let Some(channel) = self.state.selected
 				&& self.state.can_send(channel)
@@ -967,6 +1201,7 @@ impl Desktop {
 					self.messaging.attachment = None;
 					self.messaging.attachment_files.clear();
 					self.messaging.attachment_spoilers.clear();
+					self.messaging.attachment_descriptions.clear();
 					self.messaging.attachment_previews.clear();
 				}
 			}
@@ -975,6 +1210,7 @@ impl Desktop {
 				self.messaging.attachment = None;
 				self.messaging.attachment_files.clear();
 				self.messaging.attachment_spoilers.clear();
+				self.messaging.attachment_descriptions.clear();
 				self.messaging.attachment_previews.clear();
 			}
 			let staged = self.messaging.staged_image_target(&self.state);
@@ -1075,6 +1311,22 @@ impl Desktop {
 				) {
 				self.state.status = error;
 			}
+			if let Some(attachment) = self.messaging.downloads().text_preview_request.take()
+				&& !self.state.demo
+				&& !self.fixture_only
+			{
+				let id = attachment.id;
+				let filename = attachment.filename.clone();
+				if let Err(error) =
+					self.downloads
+						.start_text_preview(attachment, self.runtime.handle(), &ctx)
+				{
+					self.messaging
+						.downloads()
+						.text_previews
+						.set_failed(id, filename, error);
+				}
+			}
 
 			if let Some(scope) = self.messaging.take_profile_picture_request() {
 				let result = if scope.0 != self.state.generation
@@ -1095,13 +1347,12 @@ impl Desktop {
 							"Choose profile banner",
 						)
 					} else {
-						self.profile_avatar.start_animated(
+						self.profile_avatar.start_animated_uncropped(
 							scope,
 							self.runtime.handle(),
 							&ctx,
 							self.window.clone(),
 							"Choose profile picture",
-							256,
 						)
 					}
 				};
@@ -1201,7 +1452,7 @@ impl Desktop {
 			}
 			if let Some(scope) = self.messaging.take_webhook_avatar_request() {
 				let result = if scope.0 != self.state.generation
-					|| !self.state.can_set_webhook_avatar(scope.1, scope.2)
+					|| !self.state.can_choose_webhook_avatar(scope.1, scope.2)
 				{
 					Err("You can no longer edit this webhook")
 				} else {
@@ -1244,21 +1495,59 @@ impl Desktop {
 				}
 			}
 			if let Some(scope) = self.messaging.take_server_icon_request() {
+				let kind = self.messaging.server_icon_kind();
 				let result =
 					if scope.0 != self.state.generation || !self.state.can_manage_guild(scope.1) {
 						Err("You can no longer manage this server")
 					} else {
-						self.server_icon.start_animated(
+						match kind {
+							1 => self.server_icon.start_animated_banner(
+								scope,
+								self.runtime.handle(),
+								&ctx,
+								self.window.clone(),
+								"Choose server banner",
+							),
+							2 => self.server_icon.start_image(
+								scope,
+								self.runtime.handle(),
+								&ctx,
+								self.window.clone(),
+								"Choose invite splash",
+								512,
+								false,
+							),
+							_ => self.server_icon.start_animated(
+								scope,
+								self.runtime.handle(),
+								&ctx,
+								self.window.clone(),
+								"Choose server icon",
+								512,
+							),
+						}
+					};
+				if let Err(error) = result {
+					self.messaging.accept_server_icon(&ctx, scope, Err(error));
+				}
+			}
+			if let Some(scope) = self.messaging.take_event_cover_request() {
+				let result =
+					if scope.0 != self.state.generation || !self.state.can_browse_events(scope.1) {
+						Err("Event server is no longer available")
+					} else {
+						self.event_cover.start_image(
 							scope,
 							self.runtime.handle(),
 							&ctx,
 							self.window.clone(),
-							"Choose server icon",
+							"Choose event cover image",
 							512,
+							false,
 						)
 					};
 				if let Err(error) = result {
-					self.messaging.accept_server_icon(&ctx, scope, Err(error));
+					self.messaging.accept_event_cover(&ctx, scope, Err(error));
 				}
 			}
 			if let Some((generation, guild, request, paths)) =
@@ -1599,14 +1888,20 @@ impl Desktop {
 			if !self.fixture_only && self.tray_setting.needs_attention() {
 				notes.push(self.tray_setting.status());
 			}
+			let switch_only =
+				!self.confirming_close && self.confirming_logout && !self.end_intent.forgets();
 			let mut confirm = ui::dialog::Confirm::new(
 				"leave-session",
-				if self.confirming_logout && !self.end_intent.forgets() {
+				if self.confirming_close {
+					"Close Serein?"
+				} else if switch_only {
 					"Leave this account?"
 				} else {
 					"Leave this session?"
 				},
-				if self.confirming_logout && !self.end_intent.forgets() {
+				if self.confirming_close {
+					"Saved text drafts survive exit; selected files must be reselected. Active uploads and downloads will be cancelled."
+				} else if switch_only {
 					"Saved text drafts survive the switch; selected files must be reselected. This account stays in the switcher."
 				} else {
 					"Saved text drafts survive exit; selected files must be reselected. Logging out removes local account data."
@@ -1624,10 +1919,15 @@ impl Desktop {
 					if self.confirming_close {
 						self.close_approved = true;
 						self.uploads.cancel();
+						self.downloads.cancel_text_preview();
+						if self.extensions.cleanup_pending() {
+							self.extension_close_pending = true;
+						}
 						if self.downloads.is_active() {
 							self.downloads.cancel();
 							self.download_close_pending = true;
-						} else {
+						}
+						if !self.extension_close_pending && !self.download_close_pending {
 							ctx.send_viewport_cmd(egui::ViewportCommand::Close);
 						}
 					} else {

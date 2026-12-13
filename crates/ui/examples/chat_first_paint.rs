@@ -59,6 +59,8 @@ fn worst(before: &[(String, f32)], after: &[(String, f32)]) -> f32 {
 
 fn thumb(count: u32) -> Reaction {
 	Reaction {
+		count_details: Default::default(),
+		burst_colors: Vec::new(),
 		emoji: ReactionEmoji {
 			id: None,
 			name: Some("👍".into()),

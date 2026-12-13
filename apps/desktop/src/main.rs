@@ -83,6 +83,7 @@ mod soundboard;
 mod spotify;
 mod startup;
 mod sticker_upload;
+mod streamer_mode_watch;
 mod toggle_setting;
 mod tray_window;
 mod updater;
@@ -527,8 +528,6 @@ struct Desktop {
 	connection: Option<connection::Connection>,
 	state: State,
 	messaging: ui::MessagingUi,
-	/// Last invite counter a local Rich Presence client published, so it opens exactly once.
-	rpc_invite_seen: u64,
 	pointer: pointer::Pointer,
 	downloads: downloads::Downloads,
 	audio: audio::Audio,
@@ -547,10 +546,11 @@ struct Desktop {
 	profile_avatar: group_icon::GroupIcon,
 	server_profile_image: group_icon::GroupIcon,
 	server_icon: group_icon::GroupIcon,
+	event_cover: group_icon::GroupIcon,
 	community_artwork: group_icon::GroupIcon,
 	community_artwork_scope: Option<(u64, model::Id, Option<model::Id>, bool, u64)>,
 	webhook_avatar: group_icon::GroupIcon,
-	webhook_avatar_scope: Option<(u64, model::Id, model::Id, u64)>,
+	webhook_avatar_scope: Option<(u64, model::Id, Option<model::Id>, u64)>,
 	role_icon: group_icon::GroupIcon,
 	role_icon_scope: Option<(u64, model::Id, model::Id, u64)>,
 	emoji_upload: emoji_upload::EmojiUpload,
@@ -586,8 +586,8 @@ struct Desktop {
 	rendering_demo: Option<rendering_demo::RenderingDemo>,
 	avatars: Option<avatars::AvatarWorker>,
 	avatar_start_failed: bool,
-	avatar_clear_account: Option<model::Id>,
-	avatar_cleanup: Option<std::sync::mpsc::Receiver<Result<(), &'static str>>>,
+	avatar_clear_accounts: std::collections::VecDeque<model::Id>,
+	avatar_cleanups: Vec<avatars::Cleanup>,
 	voice: voice::Voice,
 	runtime: tokio::runtime::Runtime,
 	store: Option<credentials::Store>,
@@ -614,8 +614,17 @@ struct Desktop {
 	startup: startup::Startup,
 	tray: Option<platform::tray::Tray>,
 	hotkeys: platform::hotkeys::Hotkeys,
+	ptt_release_until: Option<std::time::Instant>,
+	ptt_priority_release_until: Option<std::time::Instant>,
+	prev_ptt_active: bool,
 	/// Linux desktop light/dark preference; winit reports it everywhere else.
 	system_theme: platform::system_theme::SystemTheme,
+	reduced_motion: platform::reduced_motion::ReducedMotion,
+	streamer_mode_watch: streamer_mode_watch::Watcher,
+	last_input_activity: std::time::Instant,
+	auto_idle: model::AutoIdleState,
+	published_presence: Option<model::OwnPresence>,
+	pending_auto_tts: Option<(u64, String)>,
 	tray_error: Option<&'static str>,
 	tray_window: tray_window::State,
 	/// Native menu bar, retitled whenever the interface language changes.
@@ -953,6 +962,21 @@ impl eframe::App for Desktop {
 		}
 		// Before the pass begins, so the whole frame resolves System to the same theme.
 		self.sync_system_theme(ctx);
+		self.sync_reduced_motion(ctx);
+		self.sync_streamer_mode();
+		if raw_input.events.iter().any(|event| {
+			matches!(
+				event,
+				egui::Event::Key { .. }
+					| egui::Event::Text(_)
+					| egui::Event::PointerMoved(_)
+					| egui::Event::PointerButton { .. }
+					| egui::Event::MouseWheel { .. }
+					| egui::Event::Touch { .. }
+			)
+		}) {
+			self.last_input_activity = std::time::Instant::now();
+		}
 		if self.maximize_after_show && self.window.is_visible() == Some(true) {
 			self.maximize_after_show = false;
 			self.window.set_maximized(true);

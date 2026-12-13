@@ -4,7 +4,64 @@ use super::{
 	Pending, Reply, State, Sticker, auth, fingerprint, inbox,
 };
 
+/// Maximum number of per-channel slowmode cooldown timers retained simultaneously.
+pub const MAX_SLOWMODE_CHANNELS: usize = 64;
+
 impl State {
+	/// Returns the configured slowmode duration (seconds) for `channel`, or 0 if disabled.
+	pub fn channel_slowmode_seconds(&self, channel: Id) -> u32 {
+		self.channel(channel).map_or(0, |c| {
+			c.rate_limit_per_user.min(model::MAX_SLOWMODE_SECONDS)
+		})
+	}
+	/// Documented slowmode bypass: DM/Group DM, zero rate limit, or MANAGE_CHANNELS /
+	/// MANAGE_MESSAGES / BYPASS_SLOWMODE (including Administrator/owner via effective perms).
+	pub fn bypasses_slowmode(&self, channel: Id) -> bool {
+		let Some(known) = self.channel(channel) else {
+			return true;
+		};
+		if known.guild.is_none() || known.rate_limit_per_user == 0 {
+			return true;
+		}
+		use model::permissions as p;
+		self.permission(channel, p::MANAGE_CHANNELS) == Some(true)
+			|| self.permission(channel, p::MANAGE_MESSAGES) == Some(true)
+			|| self.permission(channel, p::BYPASS_SLOWMODE) == Some(true)
+	}
+	/// Remaining local slowmode cooldown for `channel` at `now`, if cooling down.
+	pub fn slowmode_remaining(
+		&self,
+		channel: Id,
+		now: std::time::Instant,
+	) -> Option<std::time::Duration> {
+		if self.bypasses_slowmode(channel) {
+			return None;
+		}
+		self.slowmode
+			.get(&channel)
+			.and_then(|expiry| expiry.checked_duration_since(now))
+			.filter(|remaining| !remaining.is_zero())
+	}
+	/// Starts the local slowmode cooldown timer for `channel` at `now` (bounded to 64 channels).
+	pub fn record_slowmode_send_at(&mut self, channel: Id, now: std::time::Instant) {
+		if self.bypasses_slowmode(channel) {
+			return;
+		}
+		let seconds = self.channel_slowmode_seconds(channel);
+		if seconds == 0 {
+			return;
+		}
+		self.slowmode.retain(|_, expiry| *expiry > now);
+		if self.slowmode.len() >= MAX_SLOWMODE_CHANNELS
+			&& !self.slowmode.contains_key(&channel)
+			&& let Some((&oldest, _)) = self.slowmode.iter().min_by_key(|(_, expiry)| *expiry)
+		{
+			self.slowmode.remove(&oldest);
+		}
+		if let Some(expiry) = now.checked_add(std::time::Duration::from_secs(u64::from(seconds))) {
+			self.slowmode.insert(channel, expiry);
+		}
+	}
 	pub fn has_unsent(&self) -> bool {
 		self.drafts.values().any(|s| !s.is_empty())
 			|| self
@@ -38,7 +95,24 @@ impl State {
 	}
 	/// Queue explicit text without consuming the composer draft or reply target.
 	pub fn prepare_text_send(&mut self, content: &str) -> Option<Command> {
-		self.prepare_message_content(&[], None, true, Some(content), None)
+		self.prepare_message_content(&[], None, true, Some(content), None, false)
+	}
+	/// Whether the account may send a text-to-speech (`/tts`) message in `channel`.
+	pub fn can_send_tts(&self, channel: Id) -> bool {
+		self.can_send(channel)
+			&& self.channel(channel).is_some_and(|c| {
+				c.guild.is_none()
+					|| self.permission(channel, model::permissions::SEND_TTS_MESSAGES) == Some(true)
+			})
+	}
+	/// Queue an explicit `/tts` message with `tts: true`.
+	pub fn prepare_tts_send(&mut self, content: &str) -> Option<Command> {
+		let channel = self.selected?;
+		if !self.can_send_tts(channel) {
+			self.status = "You don't have permission to send text-to-speech messages here";
+			return None;
+		}
+		self.prepare_message_content(&[], None, true, Some(content), None, true)
 	}
 	/// Queue an explicit reply without consuming the composer draft or its reply target.
 	pub fn prepare_reply_send(
@@ -53,7 +127,7 @@ impl State {
 		}
 		let mut reply = Reply::to(target);
 		reply.mention = mention;
-		self.prepare_message_content(&[], None, true, Some(content), Some(reply))
+		self.prepare_message_content(&[], None, true, Some(content), Some(reply), false)
 	}
 	pub fn prepare_send_with_attachment(&mut self, filename: Option<&str>) -> Option<Command> {
 		self.prepare_send_with_attachments(filename.as_slice())
@@ -80,7 +154,7 @@ impl State {
 		sticker: Option<&Sticker>,
 		preserve_draft: bool,
 	) -> Option<Command> {
-		self.prepare_message_content(filenames, sticker, preserve_draft, None, None)
+		self.prepare_message_content(filenames, sticker, preserve_draft, None, None, false)
 	}
 	pub(super) fn prepare_message_content(
 		&mut self,
@@ -89,10 +163,16 @@ impl State {
 		preserve_draft: bool,
 		explicit_content: Option<&str>,
 		explicit_reply: Option<Reply>,
+		tts: bool,
 	) -> Option<Command> {
 		let channel = self.selected?;
 		if !self.can_send(channel) || (!filenames.is_empty() && !self.can_attach(channel)) {
 			self.status = "Sending is unavailable with the current connection or permissions";
+			return None;
+		}
+		let now = std::time::Instant::now();
+		if self.slowmode_remaining(channel, now).is_some() {
+			self.status = "Slowmode is active in this channel; wait before sending again";
 			return None;
 		}
 		let use_composer_reply = explicit_reply.is_none() && explicit_content.is_none();
@@ -166,10 +246,13 @@ impl State {
 			delivery: Delivery::Sending,
 			confirmed: None,
 			reply,
+			tts,
 		});
 		if sticker.is_none() && !preserve_draft {
 			self.drafts.remove(&channel);
 		}
+		self.reset_outgoing_typing();
+		self.record_slowmode_send_at(channel, now);
 		self.search_target = None;
 		Some(Command::Send {
 			sticker: sticker.map(|s| s.id),
@@ -177,7 +260,38 @@ impl State {
 			content,
 			nonce,
 			reply,
+			tts,
 		})
+	}
+	/// One-click resend of a rejected text or sticker message without overwriting the active draft.
+	pub fn resend_pending(&mut self, nonce: &str) -> Option<Command> {
+		let channel = self.selected?;
+		let index = self.pending.iter().position(|p| {
+			p.nonce == nonce
+				&& p.channel == channel
+				&& p.delivery == Delivery::Rejected
+				&& p.attachments.is_empty()
+		})?;
+		let pending = self.pending.remove(index);
+		let reply = pending
+			.reply
+			.filter(|reply| !self.timeline.is_deleted(reply.target()));
+		let command = self.prepare_message_content(
+			&[],
+			pending.sticker.as_ref(),
+			true,
+			if pending.sticker.is_some() {
+				None
+			} else {
+				Some(&pending.content)
+			},
+			reply,
+			pending.tts,
+		);
+		if command.is_none() {
+			self.pending.insert(index.min(self.pending.len()), pending);
+		}
+		command
 	}
 	/// Hands a send the desktop stopped before any transport back to the composer: the
 	/// caption returns to an empty draft and the reply to an idle reply bar, so a retry
@@ -194,6 +308,7 @@ impl State {
 			self.command_rejected(command);
 			return false;
 		};
+		self.slowmode.remove(&channel);
 		let index = self.pending.iter().position(|p| {
 			p.nonce == nonce
 				&& p.channel == channel
@@ -406,6 +521,7 @@ impl State {
 					p.delivery = if f == auth::Failure::Ambiguous {
 						Delivery::Ambiguous
 					} else {
+						self.slowmode.remove(&p.channel);
 						Delivery::Rejected
 					};
 				}

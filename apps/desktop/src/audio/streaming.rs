@@ -85,30 +85,59 @@ impl Playback {
 }
 
 fn open_output(
-	playback: Playback,
-	gate: Arc<Gate>,
+	rate: u32,
+	target_frame: u64,
+	eof: &Arc<AtomicBool>,
+	finished: &Arc<AtomicBool>,
+	gate: &Arc<Gate>,
 	generation: u64,
 	selected: Option<&str>,
-) -> Result<cpal::Stream, &'static str> {
+) -> Result<(cpal::Stream, rtrb::Producer<super::stretch::Frame>), &'static str> {
 	let host = cpal::default_host();
-	let device = crate::media_output::choose(&host, selected)?;
-	let supported = device
-		.default_output_config()
-		.map_err(|_| "Audio output unavailable")?;
-	let config = playback_config(host.id(), supported.config());
-	if !(1..=8).contains(&config.channels) || !(8000..=192000).contains(&config.sample_rate) {
-		return Err("Unsupported audio output format");
-	}
-	let stream = match supported.sample_format() {
-		cpal::SampleFormat::F32 => output::<f32>(&device, &config, playback, gate, generation),
-		cpal::SampleFormat::I16 => output::<i16>(&device, &config, playback, gate, generation),
-		cpal::SampleFormat::I32 => output::<i32>(&device, &config, playback, gate, generation),
-		cpal::SampleFormat::U16 => output::<u16>(&device, &config, playback, gate, generation),
-		_ => return Err("Unsupported audio output format"),
-	}
-	.map_err(|_| "Audio output unavailable")?;
-	stream.play().map_err(|_| "Could not start audio output")?;
-	Ok(stream)
+	let host_id = host.id();
+	crate::media_output::open_output_device(
+		&host,
+		selected,
+		|| gate.current(generation),
+		|device| {
+			let supported = device
+				.default_output_config()
+				.map_err(|_| "Audio output unavailable")?;
+			let config = playback_config(host_id, supported.config());
+			if !(1..=8).contains(&config.channels) || !(8000..=192000).contains(&config.sample_rate)
+			{
+				return Err("Unsupported audio output format");
+			}
+			let (sender, frames) = RingBuffer::new(rate as usize);
+			let playback = Playback {
+				frames,
+				current: None,
+				phase: 0.0,
+				position: target_frame as f64,
+				rate,
+				eof: eof.clone(),
+				finished: finished.clone(),
+			};
+			let stream = match supported.sample_format() {
+				cpal::SampleFormat::F32 => {
+					output::<f32>(device, &config, playback, gate.clone(), generation)
+				}
+				cpal::SampleFormat::I16 => {
+					output::<i16>(device, &config, playback, gate.clone(), generation)
+				}
+				cpal::SampleFormat::I32 => {
+					output::<i32>(device, &config, playback, gate.clone(), generation)
+				}
+				cpal::SampleFormat::U16 => {
+					output::<u16>(device, &config, playback, gate.clone(), generation)
+				}
+				_ => return Err("Unsupported audio output format"),
+			}
+			.map_err(|_| "Audio output unavailable")?;
+			stream.play().map_err(|_| "Could not start audio output")?;
+			Ok((stream, sender))
+		},
+	)
 }
 
 fn output<T: cpal::SizedSample + cpal::FromSample<f32>>(
@@ -191,22 +220,17 @@ pub(super) fn play(
 							return Ok(());
 						}
 						if producer.is_none() {
-							let (sender, frames) = RingBuffer::new(rate as usize);
 							gate.position_frames.store(target_frame, Ordering::Release);
-							stream = Some(open_output(
-								Playback {
-									frames,
-									current: None,
-									phase: 0.0,
-									position: target_frame as f64,
-									rate,
-									eof: eof.clone(),
-									finished: finished.clone(),
-								},
-								gate.clone(),
+							let (opened_stream, sender) = open_output(
+								rate,
+								target_frame,
+								&eof,
+								&finished,
+								gate,
 								request.generation,
 								request.output.as_deref(),
-							)?);
+							)?;
+							stream = Some(opened_stream);
 							producer = Some(sender);
 							publish(Status {
 								state: State::Playing,

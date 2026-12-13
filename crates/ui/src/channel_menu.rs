@@ -19,26 +19,36 @@ enum Kind {
 enum Intent {
 	Read,
 	Dialog(Kind),
-	Write(Action),
+	Write(Box<Action>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Page {
 	Overview,
 	Permissions,
+	Invites,
 	Integrations,
 }
+
+const MAX_PRIVATE_CREATE_TARGETS: usize = 25;
 
 struct Dialog {
 	channel: Id,
 	guild: Id,
 	kind: Kind,
 	create_kind: CreateKind,
+	create_parent: model::Patch<Id>,
+	private_channel: bool,
+	private_roles: std::collections::BTreeSet<Id>,
+	private_members: std::collections::BTreeSet<Id>,
+	private_query: String,
 	draft: Edit,
 	before: Edit,
 	loaded: bool,
 	submitted: bool,
 	page: Page,
+	invites: crate::server_invites::InvitesUi,
+	invites_opened: bool,
 	integrations: crate::server_integrations::IntegrationsUi,
 	integrations_opened: bool,
 	discard: bool,
@@ -54,7 +64,9 @@ pub(super) struct ChannelMenu {
 	pub shortcut_requested: Option<crate::shortcuts::Intent>,
 	pub device_shortcut_requested: Option<crate::shortcuts::Intent>,
 	pub categories_collapsed_requested: Option<bool>,
+	pub spoiler_toggle_requested: Option<(Id, bool)>,
 	requested: Option<(Id, Intent)>,
+	requested_parent: model::Patch<Id>,
 	dialog: Option<Dialog>,
 	feedback: Option<Id>,
 	preference_feedback: Option<Id>,
@@ -63,12 +75,53 @@ pub(super) struct ChannelMenu {
 }
 
 impl ChannelMenu {
-	pub fn take_webhook_avatar_request(&mut self) -> Option<(u64, Id, Id, u64)> {
+	pub fn open_create_in_category(&mut self, state: &State, category: Id) {
+		if (state.demo || state.gateway_connected)
+			&& !state.channel_action_pending()
+			&& state.can_manage_channel(category)
+		{
+			self.generation = state.generation;
+			self.requested_parent = model::Patch::Value(category);
+			self.requested = Some((category, Intent::Dialog(Kind::Create)));
+		}
+	}
+
+	pub fn open_create_channel(&mut self, state: &State, guild: Id) {
+		if !(state.demo || state.gateway_connected) || state.channel_action_pending() {
+			return;
+		}
+		if let Some(anchor) = state
+			.channels
+			.iter()
+			.find(|channel| channel.guild == Some(guild) && state.can_manage_channel(channel.id))
+		{
+			self.generation = state.generation;
+			self.requested_parent = model::Patch::Null;
+			self.requested = Some((anchor.id, Intent::Dialog(Kind::Create)));
+		}
+	}
+
+	pub fn open_create_category(&mut self, state: &State, guild: Id) {
+		if !(state.demo || state.gateway_connected) || state.channel_action_pending() {
+			return;
+		}
+		if let Some(anchor) = state
+			.channels
+			.iter()
+			.find(|channel| channel.guild == Some(guild) && state.can_manage_channel(channel.id))
+		{
+			self.generation = state.generation;
+			self.requested_parent = model::Patch::Absent;
+			self.requested = Some((anchor.id, Intent::Dialog(Kind::CreateCategory)));
+		}
+	}
+
+	pub fn take_webhook_avatar_request(&mut self) -> Option<(u64, Id, Option<Id>, u64)> {
 		let dialog = self.dialog.as_mut()?;
 		let (webhook, request) = dialog.integrations.take_avatar_request()?;
 		Some((self.generation, dialog.guild, webhook, request))
 	}
-	pub fn webhook_avatar_active(&self, scope: (u64, Id, Id, u64)) -> bool {
+	pub fn webhook_avatar_active(&self, scope: (u64, Id, Option<Id>, u64)) -> bool {
 		self.generation == scope.0
 			&& self.dialog.as_ref().is_some_and(|dialog| {
 				dialog.guild == scope.1 && dialog.integrations.avatar_active(scope.2, scope.3)
@@ -77,7 +130,7 @@ impl ChannelMenu {
 	pub fn accept_webhook_avatar(
 		&mut self,
 		ctx: &egui::Context,
-		scope: (u64, Id, Id, u64),
+		scope: (u64, Id, Option<Id>, u64),
 		result: Result<Option<(String, egui::ColorImage)>, &'static str>,
 	) {
 		if self.webhook_avatar_active(scope)
@@ -153,6 +206,7 @@ impl ChannelMenu {
 	fn settings_requested(&mut self, state: &State, channel: Id) {
 		if Self::edit_available(state, channel) {
 			self.generation = state.generation;
+			self.requested_parent = model::Patch::Absent;
 			self.requested = Some((channel, Intent::Dialog(Kind::Edit)));
 		}
 	}
@@ -161,6 +215,7 @@ impl ChannelMenu {
 	#[cfg(feature = "demo")]
 	pub fn preview_settings(&mut self, channel: Id, generation: u64) {
 		self.generation = generation;
+		self.requested_parent = model::Patch::Absent;
 		self.requested = Some((channel, Intent::Dialog(Kind::Edit)));
 	}
 
@@ -169,6 +224,7 @@ impl ChannelMenu {
 	pub fn preview_creation(&mut self, channel: Id, generation: u64) {
 		debug_assert_eq!(CreateKind::Announcement.wire_kind(), 5);
 		self.generation = generation;
+		self.requested_parent = model::Patch::Absent;
 		self.requested = Some((channel, Intent::Dialog(Kind::Create)));
 	}
 
@@ -289,7 +345,7 @@ impl ChannelMenu {
 				.clicked() && let Some(action) =
 					state.personal_visibility_change(channel.id, !shown)
 				{
-					intent = Some(Intent::Write(action));
+					intent = Some(Intent::Write(Box::new(action)));
 				}
 			}
 			ui.separator();
@@ -345,7 +401,7 @@ impl ChannelMenu {
 						)
 						.clicked()
 					{
-						intent = Some(Intent::Write(Action::Mute(Mute::Unmute)));
+						intent = Some(Intent::Write(Box::new(Action::Mute(Mute::Unmute))));
 					}
 					if let Some(mute) = crate::server_notifications::mute_menu(
 						ui,
@@ -355,7 +411,7 @@ impl ChannelMenu {
 							"channel-menu-context-mute-channel"
 						},
 					) {
-						intent = Some(Intent::Write(Action::Mute(mute)));
+						intent = Some(Intent::Write(Box::new(Action::Mute(mute))));
 					}
 					ui.menu_button(
 						crate::i18n::translate("channel-menu-context-notification-settings"),
@@ -374,7 +430,8 @@ impl ChannelMenu {
 									)
 									.clicked()
 								{
-									intent = Some(Intent::Write(Action::Notifications(value)));
+									intent =
+										Some(Intent::Write(Box::new(Action::Notifications(value))));
 								}
 							}
 						},
@@ -406,7 +463,7 @@ impl ChannelMenu {
 							.clicked() && let Some(action) =
 							state.personal_channel_flag_change(channel.id, mask, bits)
 						{
-							intent = Some(Intent::Write(action));
+							intent = Some(Intent::Write(Box::new(action)));
 						}
 					}
 				});
@@ -437,13 +494,33 @@ impl ChannelMenu {
 									.clicked() && let Some(action) =
 									state.personal_channel_flag_change(channel.id, mask, bits)
 								{
-									intent = Some(Intent::Write(action));
+									intent = Some(Intent::Write(Box::new(action)));
 								}
 							}
 						},
 					);
 				}
 			});
+			if channel.kind != 4 && !matches!(channel.kind, 10..=12) {
+				let spoiler = view.is_spoiler(channel.id);
+				if row(
+					ui,
+					if spoiler {
+						"channel-menu-context-unmark-spoiler"
+					} else {
+						"channel-menu-context-mark-spoiler"
+					},
+					view.available(),
+					false,
+				)
+				.on_hover_text(crate::i18n::translate("channel-menu-context-spoiler-hint"))
+				.clicked()
+				{
+					self.spoiler_toggle_requested = Some((channel.id, !spoiler));
+					self.generation = state.generation;
+					ui.close();
+				}
+			}
 			if state.can_open_channel_settings(channel.id) {
 				ui.separator();
 				if row(
@@ -462,6 +539,49 @@ impl ChannelMenu {
 				}
 			}
 			if state.can_manage_channel(channel.id) {
+				if channel.kind != 4 && !matches!(channel.kind, 10..=12) {
+					let mut categories: Vec<_> = state
+						.channels
+						.iter()
+						.filter(|c| c.guild == Some(guild) && c.kind == 4)
+						.collect();
+					categories.sort_unstable_by_key(|c| (c.position, c.id));
+					ui.add_enabled_ui(available, |ui| {
+						ui.menu_button(
+							crate::i18n::translate("channel-menu-context-move-to"),
+							|ui| {
+								if ui
+									.selectable_label(
+										channel.parent_id.is_none(),
+										crate::i18n::translate("channel-menu-move-top-level"),
+									)
+									.clicked() && let Some(action) =
+									crate::categories::move_to_category(state, channel, None)
+								{
+									intent = Some(Intent::Write(Box::new(action)));
+								}
+								if !categories.is_empty() {
+									ui.separator();
+								}
+								for category in &categories {
+									if ui
+										.selectable_label(
+											channel.parent_id == Some(category.id),
+											&category.name,
+										)
+										.clicked() && let Some(action) =
+										crate::categories::move_to_category(
+											state,
+											channel,
+											Some(category.id),
+										) {
+										intent = Some(Intent::Write(Box::new(action)));
+									}
+								}
+							},
+						);
+					});
+				}
 				for (label, kind) in [
 					(
 						if channel.kind == 4 {
@@ -492,6 +612,7 @@ impl ChannelMenu {
 				ui.close();
 			}
 			if let Some(intent) = intent {
+				self.requested_parent = model::Patch::Absent;
 				self.requested = Some((channel.id, intent));
 				self.generation = state.generation;
 				ui.close();
@@ -607,6 +728,7 @@ impl ChannelMenu {
 					}
 				}
 				Intent::Write(action) => {
+					let action = *action;
 					if matches!(
 						action,
 						Action::Personal(_)
@@ -628,6 +750,19 @@ impl ChannelMenu {
 					} else {
 						channel.name.chars().take(100).collect()
 					};
+					let create_parent =
+						match std::mem::replace(&mut self.requested_parent, model::Patch::Absent) {
+							model::Patch::Absent => {
+								if channel.kind == 4 {
+									model::Patch::Value(channel.id)
+								} else {
+									channel
+										.parent_id
+										.map_or(model::Patch::Null, model::Patch::Value)
+								}
+							}
+							explicit => explicit,
+						};
 					if let Some(previous) = &self.dialog {
 						state.retire_channel_settings_read(previous.channel);
 					}
@@ -636,11 +771,18 @@ impl ChannelMenu {
 						guild,
 						kind,
 						create_kind: CreateKind::Text,
+						create_parent,
+						private_channel: false,
+						private_roles: Default::default(),
+						private_members: Default::default(),
+						private_query: String::new(),
 						draft: Edit {
 							name,
 							topic: String::new(),
 							slowmode: 0,
 							nsfw: false,
+							auto_archive_duration: None,
+							kind: None,
 							overwrites: vec![],
 							forum: None,
 							voice: None,
@@ -649,6 +791,8 @@ impl ChannelMenu {
 						before: Edit::default(),
 						submitted: false,
 						page: Page::Overview,
+						invites: crate::server_invites::InvitesUi::for_channel(id),
+						invites_opened: false,
 						integrations: crate::server_integrations::IntegrationsUi::for_channel(id),
 						integrations_opened: false,
 						discard: false,
@@ -728,7 +872,7 @@ impl ChannelMenu {
 			|| state.channel(dialog.channel).is_none()
 			|| (dialog.submitted && state.channel_action_succeeded(dialog.channel))
 		{
-			if dialog.integrations_opened {
+			if dialog.integrations_opened || dialog.invites_opened {
 				state.close_server_admin();
 			}
 			state.retire_channel_settings_read(dialog.channel);
@@ -736,12 +880,23 @@ impl ChannelMenu {
 			return;
 		}
 		dialog.integrations.sync(state, dialog.guild);
+		dialog.invites.sync(state, dialog.guild);
 		if dialog.page == Page::Integrations {
 			if !dialog.integrations_opened {
 				state.close_server_admin();
 				dialog.integrations_opened = true;
+				dialog.invites_opened = false;
 			}
 			if let Some(command) = dialog.integrations.load(state, dialog.guild) {
+				commands.push(command);
+			}
+		} else if dialog.page == Page::Invites {
+			if !dialog.invites_opened {
+				state.close_server_admin();
+				dialog.invites_opened = true;
+				dialog.integrations_opened = false;
+			}
+			if let Some(command) = dialog.invites.load(state, dialog.guild) {
 				commands.push(command);
 			}
 		}
@@ -815,7 +970,7 @@ impl ChannelMenu {
 			let mut builder = dialog::Dialog::new(("channel-dialog", self.generation), title)
 				.subtitle(subtitle)
 				.width(if dialog.kind == Kind::Create {
-					480.0
+					500.0
 				} else {
 					420.0
 				});
@@ -823,61 +978,75 @@ impl ChannelMenu {
 				builder = builder.danger();
 			}
 			let response = builder.show(ctx, |d| {
-				d.scroll(220.0, |ui| {
-					ui.spacing_mut().item_spacing.y = 10.0;
-					let gate = (allowed, pending_now, current);
-					dialog.guarded(ui, state, commands, gate, |dialog, ui, state, _| {
-						if dialog.kind == Kind::Delete {
-							let colors = design::palette(ui);
-							let key = if category {
-								"channel-menu-delete-category-confirm"
-							} else {
-								"channel-menu-delete-channel-confirm"
-							};
-							ui.add(
-								egui::Label::new(
-									egui::RichText::new(crate::i18n::translate_args(
-										key,
-										&[("name", &dialog.draft.name)],
-									))
-									.size(14.0)
-									.color(colors.text),
-								)
-								.wrap(),
-							);
-						} else if let Some(channel) = state.channel(dialog.channel) {
-							ui.add_enabled_ui(allowed && !pending_now, |ui| {
-								dialog.overview(ui, channel)
-							});
-							if dialog.kind == Kind::Create {
-								let parent = if channel.kind == 4 {
-									Some(channel)
+				d.scroll(
+					if dialog.kind == Kind::Create {
+						410.0
+					} else {
+						220.0
+					},
+					|ui| {
+						ui.spacing_mut().item_spacing.y = 10.0;
+						let gate = (allowed, pending_now, current);
+						dialog.guarded(ui, state, commands, gate, |dialog, ui, state, _| {
+							if dialog.kind == Kind::Delete {
+								let colors = design::palette(ui);
+								let key = if category {
+									"channel-menu-delete-category-confirm"
 								} else {
-									channel.parent_id.and_then(|id| state.channel(id))
+									"channel-menu-delete-channel-confirm"
 								};
-								if let Some(parent) = parent {
-									dialog::hint(
-										ui,
-										&crate::i18n::translate_args(
-											"channel-menu-dialog-in-category",
-											&[("category", &parent.name)],
-										),
-									);
-								} else if channel.parent_id.is_some() {
-									dialog::hint(
-										ui,
-										"channel-menu-show-in-this-channels-category-inherits-category-permissions",
-									);
-								} else {
-									dialog::hint(
-										ui,
-										"channel-menu-show-at-the-top-of-this-server-uses-server-permissions",
-									);
+								ui.add(
+									egui::Label::new(
+										egui::RichText::new(crate::i18n::translate_args(
+											key,
+											&[("name", &dialog.draft.name)],
+										))
+										.size(14.0)
+										.color(colors.text),
+									)
+									.wrap(),
+								);
+							} else if let Some(channel) = state.channel(dialog.channel).cloned() {
+								ui.add_enabled_ui(allowed && !pending_now, |ui| {
+									dialog.overview(ui, state, &channel)
+								});
+								if dialog.kind == Kind::Create {
+									let parent_id = match dialog.create_parent {
+										model::Patch::Value(id) => Some(id),
+										model::Patch::Null => None,
+										model::Patch::Absent => {
+											if channel.kind == 4 {
+												Some(channel.id)
+											} else {
+												channel.parent_id
+											}
+										}
+									};
+									if let Some(parent) = parent_id.and_then(|id| state.channel(id))
+									{
+										dialog::hint(
+											ui,
+											&crate::i18n::translate_args(
+												"channel-menu-dialog-in-category",
+												&[("category", &parent.name)],
+											),
+										);
+									} else if parent_id.is_some() {
+										dialog::hint(
+											ui,
+											"channel-menu-show-in-this-channels-category-inherits-category-permissions",
+										);
+									} else {
+										dialog::hint(
+											ui,
+											"channel-menu-show-at-the-top-of-this-server-uses-server-permissions",
+										);
+									}
 								}
 							}
-						}
-					});
-				});
+						});
+					},
+				);
 				d.footer(|ui| {
 					let valid = dialog.kind == Kind::Delete
 						|| if dialog.kind == Kind::Edit {
@@ -913,13 +1082,15 @@ impl ChannelMenu {
 					} else {
 						dialog::Action::Primary
 					};
-					if dialog.page != Page::Integrations {
+					let admin_saving = (dialog.integrations_opened || dialog.invites_opened)
+						&& state.server_admin.saving;
+					if dialog.page != Page::Integrations && dialog.page != Page::Invites {
 						ui.add_enabled_ui(
 							allowed
 								&& dialog.loaded && current
 								&& valid && !pending_now && !dialog.integrations.has_changes()
-								&& !(dialog.integrations_opened && state.server_admin.saving)
-								&& (dialog.kind != Kind::Edit || dialog.draft != dialog.before)
+								&& !admin_saving && (dialog.kind != Kind::Edit
+								|| dialog.draft != dialog.before)
 								&& (state.demo || state.gateway_connected),
 							|ui| {
 								if dialog::action(ui, label, kind).clicked() {
@@ -934,6 +1105,8 @@ impl ChannelMenu {
 										Kind::Create => Action::Create {
 											name: dialog.draft.name.clone(),
 											kind: dialog.create_kind,
+											parent: dialog.create_parent.clone(),
+											overwrites: dialog.private_create_overwrites(state),
 										},
 										Kind::CreateCategory => Action::CreateCategory {
 											name: dialog.draft.name.clone(),
@@ -980,19 +1153,23 @@ impl ChannelMenu {
 			});
 			(close || response.close, false)
 		};
-		let overlay_was_open = dialog.integrations.overlay_open();
+		let overlay_was_open = dialog.integrations.overlay_open() || dialog.invites.overlay_open();
 		dialog
 			.integrations
 			.overlays(ctx, state, dialog.guild, commands);
+		dialog
+			.invites
+			.overlays(ctx, state, dialog.guild, avatars, commands);
 		let mut dismiss = close && !overlay_was_open;
 		let unsaved_settings = dialog.kind == Kind::Edit
 			&& dialog.loaded
 			&& !dialog.submitted
 			&& dialog.draft != dialog.before;
+		let admin_opened = dialog.integrations_opened || dialog.invites_opened;
 		if dismiss
 			&& (unsaved_settings
 				|| dialog.integrations.has_changes()
-				|| state.server_admin.saving && dialog.integrations_opened)
+				|| state.server_admin.saving && admin_opened)
 		{
 			dialog.discard = true;
 			dismiss = false;
@@ -1016,13 +1193,13 @@ impl ChannelMenu {
 		}
 		if delete_requested {
 			self.requested = Some((dialog.channel, Intent::Dialog(Kind::Delete)));
-			if dialog.integrations_opened {
+			if admin_opened {
 				state.close_server_admin();
 			}
 			state.retire_channel_settings_read(dialog.channel);
 			self.dialog = None;
 		} else if dismiss {
-			if dialog.integrations_opened {
+			if admin_opened {
 				state.close_server_admin();
 			}
 			state.retire_channel_settings_read(dialog.channel);
@@ -1089,43 +1266,166 @@ impl ChannelMenu {
 }
 
 impl Dialog {
-	fn overview(&mut self, ui: &mut egui::Ui, channel: &Channel) {
+	fn private_create_overwrites(&self, state: &State) -> Vec<model::permissions::Overwrite> {
+		use model::permissions::{self as p, Overwrite};
+		if !self.private_channel {
+			return Vec::new();
+		}
+		let mut overwrites = Vec::with_capacity(
+			1 + self
+				.private_roles
+				.len()
+				.saturating_add(self.private_members.len())
+				.min(MAX_PRIVATE_CREATE_TARGETS)
+				+ 1,
+		);
+		overwrites.push(Overwrite {
+			id: self.guild,
+			kind: 0,
+			allow: 0,
+			deny: p::VIEW_CHANNEL,
+		});
+		let mut added = 0usize;
+		for &role in &self.private_roles {
+			if added >= MAX_PRIVATE_CREATE_TARGETS || role == self.guild {
+				break;
+			}
+			overwrites.push(Overwrite {
+				id: role,
+				kind: 0,
+				allow: p::VIEW_CHANNEL,
+				deny: 0,
+			});
+			added += 1;
+		}
+		for &member in &self.private_members {
+			if added >= MAX_PRIVATE_CREATE_TARGETS {
+				break;
+			}
+			overwrites.push(Overwrite {
+				id: member,
+				kind: 1,
+				allow: p::VIEW_CHANNEL,
+				deny: 0,
+			});
+			added += 1;
+		}
+		if let Some(own) = state.user.as_ref().map(|u| u.id)
+			&& state
+				.permissions
+				.guilds
+				.get(&self.guild)
+				.is_none_or(|meta| meta.owner != Some(own))
+			&& !self.private_members.contains(&own)
+			&& overwrites.len() < p::MAX_OVERWRITES
+		{
+			overwrites.push(Overwrite {
+				id: own,
+				kind: 1,
+				allow: p::VIEW_CHANNEL,
+				deny: 0,
+			});
+		}
+		overwrites
+	}
+
+	fn overview(&mut self, ui: &mut egui::Ui, state: &State, channel: &Channel) {
 		if self.kind == Kind::Create {
 			dialog::label(ui, "channel-menu-overview-channel-type");
+			let create_choices = [
+				(
+					CreateKind::Text,
+					"channel-menu-create-type-text",
+					"channel-menu-create-type-text-desc",
+				),
+				(
+					CreateKind::Voice,
+					"channel-menu-create-type-voice",
+					"channel-menu-create-type-voice-desc",
+				),
+				(
+					CreateKind::Announcement,
+					"channel-menu-create-type-announcement",
+					"channel-menu-create-type-announcement-desc",
+				),
+				(
+					CreateKind::Forum,
+					"channel-menu-create-type-forum",
+					"channel-menu-create-type-forum-desc",
+				),
+				(
+					CreateKind::Stage,
+					"channel-menu-create-type-stage",
+					"channel-menu-create-type-stage-desc",
+				),
+				(
+					CreateKind::Media,
+					"channel-menu-create-type-media",
+					"channel-menu-create-type-media-desc",
+				),
+			];
 			design::card(ui, |ui| {
-				ui.spacing_mut().item_spacing.y = 2.0;
-				for (kind, label, description) in [
-					(
-						CreateKind::Text,
-						"channel-menu-create-type-text",
-						"channel-menu-create-type-text-desc",
-					),
-					(
-						CreateKind::Voice,
-						"channel-menu-create-type-voice",
-						"channel-menu-create-type-voice-desc",
-					),
-					(
-						CreateKind::Announcement,
-						"channel-menu-create-type-announcement",
-						"channel-menu-create-type-announcement-desc",
-					),
-					(
-						CreateKind::Forum,
-						"channel-menu-create-type-forum",
-						"channel-menu-create-type-forum-desc",
-					),
-				] {
-					let label = crate::i18n::translate(label);
-					let description = crate::i18n::translate(description);
-					if design::radio_row(ui, self.create_kind == kind, &label, Some(&description))
-						.clicked()
-					{
-						self.create_kind = kind;
+				ui.spacing_mut().item_spacing = egui::vec2(10.0, 4.0);
+				ui.horizontal_wrapped(|ui| {
+					for (kind, label, _) in create_choices {
+						ui.radio_value(&mut self.create_kind, kind, crate::i18n::translate(label));
 					}
+				});
+				if let Some((_, _, description)) = create_choices
+					.iter()
+					.find(|(kind, _, _)| *kind == self.create_kind)
+				{
+					dialog::hint(ui, description);
 				}
 			});
-			ui.add_space(6.0);
+			ui.add_space(4.0);
+			let mut categories: Vec<_> = state
+				.channels
+				.iter()
+				.filter(|c| c.guild == Some(self.guild) && c.kind == 4)
+				.collect();
+			categories.sort_unstable_by_key(|c| (c.position, c.id));
+			if !categories.is_empty() {
+				dialog::label(ui, "channel-menu-create-category-label");
+				let current_parent = match self.create_parent {
+					model::Patch::Value(id) => Some(id),
+					model::Patch::Null => None,
+					model::Patch::Absent => {
+						if channel.kind == 4 {
+							Some(channel.id)
+						} else {
+							channel.parent_id
+						}
+					}
+				};
+				let selected_text = current_parent.and_then(|id| state.channel(id)).map_or_else(
+					|| crate::i18n::translate("channel-menu-move-top-level"),
+					|c| c.name.clone(),
+				);
+				egui::ComboBox::from_id_salt("create-channel-parent")
+					.width(ui.available_width())
+					.selected_text(selected_text)
+					.show_ui(ui, |ui| {
+						if ui
+							.selectable_label(
+								current_parent.is_none(),
+								crate::i18n::translate("channel-menu-move-top-level"),
+							)
+							.clicked()
+						{
+							self.create_parent = model::Patch::Null;
+						}
+						for cat in &categories {
+							if ui
+								.selectable_label(current_parent == Some(cat.id), &cat.name)
+								.clicked()
+							{
+								self.create_parent = model::Patch::Value(cat.id);
+							}
+						}
+					});
+				ui.add_space(6.0);
+			}
 		}
 		let label = dialog::label(
 			ui,
@@ -1153,20 +1453,142 @@ impl Dialog {
 		if name.changed() {
 			self.draft.name.shrink_to_fit();
 		}
+		if self.kind == Kind::Create {
+			ui.add_space(6.0);
+			design::switch(
+				ui,
+				"channel-menu-create-private-channel",
+				Some("channel-menu-create-private-channel-desc"),
+				&mut self.private_channel,
+			);
+			if self.private_channel {
+				let selected_total = self.private_roles.len() + self.private_members.len();
+				let at_limit = selected_total >= MAX_PRIVATE_CREATE_TARGETS;
+				ui.add_space(4.0);
+				dialog::input(
+					ui,
+					egui::TextEdit::singleline(&mut self.private_query)
+						.hint_text(crate::i18n::translate(
+							"channel-menu-create-private-search-hint",
+						))
+						.char_limit(64),
+				);
+				let query = self.private_query.trim().to_lowercase();
+				let mut roles: Vec<_> = state
+					.permissions
+					.guilds
+					.get(&self.guild)
+					.and_then(|meta| meta.roles.as_deref())
+					.into_iter()
+					.flatten()
+					.filter(|role| {
+						role.id != self.guild
+							&& (query.is_empty() || role.name.to_lowercase().contains(&query))
+					})
+					.collect();
+				roles.sort_unstable_by(|a, b| b.cmp_hierarchy(a));
+				let mut seen_members = std::collections::BTreeSet::new();
+				let mut members: Vec<(Id, String)> = Vec::new();
+				for list in state.members.iter().filter(|m| m.guild == Some(self.guild)) {
+					for slot in list.slots.iter().flatten() {
+						if let model::MemberSlot::Person(member) = slot
+							&& seen_members.insert(member.user.id)
+						{
+							let display = member.nick.as_deref().unwrap_or(&member.user.name);
+							if query.is_empty()
+								|| display.to_lowercase().contains(&query)
+								|| member
+									.user
+									.username
+									.as_deref()
+									.is_some_and(|u| u.to_lowercase().contains(&query))
+							{
+								members.push((member.user.id, display.to_owned()));
+							}
+							if members.len() >= 100 {
+								break;
+							}
+						}
+					}
+					if members.len() >= 100 {
+						break;
+					}
+				}
+				egui::ScrollArea::vertical()
+					.id_salt("create-channel-private-targets")
+					.max_height(150.0)
+					.show(ui, |ui| {
+						if !roles.is_empty() {
+							dialog::label(ui, "channel-menu-create-private-roles");
+							for role in roles.iter().take(64) {
+								let mut checked = self.private_roles.contains(&role.id);
+								let enabled = checked || !at_limit;
+								if ui
+									.add_enabled(
+										enabled,
+										egui::Checkbox::new(&mut checked, &role.name),
+									)
+									.changed()
+								{
+									if checked {
+										self.private_roles.insert(role.id);
+									} else {
+										self.private_roles.remove(&role.id);
+									}
+								}
+							}
+						}
+						if !members.is_empty() {
+							dialog::label(ui, "channel-menu-create-private-members");
+							for (id, display) in members.iter().take(64) {
+								let mut checked = self.private_members.contains(id);
+								let enabled = checked || !at_limit;
+								if ui
+									.add_enabled(
+										enabled,
+										egui::Checkbox::new(&mut checked, display),
+									)
+									.changed()
+								{
+									if checked {
+										self.private_members.insert(*id);
+									} else {
+										self.private_members.remove(id);
+									}
+								}
+							}
+						}
+						if roles.is_empty() && members.is_empty() {
+							dialog::hint(ui, "channel-menu-create-private-empty");
+						}
+					});
+			}
+		}
 		if self.kind == Kind::Edit
 			&& let Some(voice) = &mut self.draft.voice
 		{
 			ui.add_space(14.0);
 			dialog::label(ui, "channel-voice-bitrate");
-			ui.add(
-				egui::Slider::new(
-					&mut voice.bitrate,
-					8000..=if channel.kind == 13 { 64000 } else { 384000 },
+			let max_bitrate = state.max_voice_bitrate(self.guild, channel.kind == 13);
+			let mut shown_bitrate = voice.bitrate.clamp(8000, max_bitrate);
+			if ui
+				.add(
+					egui::Slider::new(&mut shown_bitrate, 8000..=max_bitrate)
+						.suffix(" bps")
+						.step_by(1000.0),
 				)
-				.suffix(" bps")
-				.step_by(1000.0),
+				.changed()
+			{
+				voice.bitrate = shown_bitrate;
+			}
+			let max_kbps = (max_bitrate / 1000).to_string();
+			dialog::hint(
+				ui,
+				&crate::i18n::translate_args(
+					"channel-voice-bitrate-boost-hint",
+					&[("kbps", &max_kbps)],
+				),
 			);
-			dialog::hint(ui, "channel-voice-bitrate-hint");
 			dialog::label(ui, "channel-voice-user-limit");
 			ui.add(egui::Slider::new(
 				&mut voice.user_limit,
@@ -1228,6 +1650,50 @@ impl Dialog {
 			if topic.changed() {
 				self.draft.topic.shrink_to_fit();
 			}
+			ui.add_space(10.0);
+			dialog::label(ui, "channel-menu-overview-auto-archive");
+			let current_archive = self.draft.auto_archive_duration.unwrap_or(1440);
+			let archive_choices = [
+				(60u32, "channel-auto-archive-1h"),
+				(1440u32, "channel-auto-archive-24h"),
+				(4320u32, "channel-auto-archive-3d"),
+				(10080u32, "channel-auto-archive-1w"),
+			];
+			let selected_archive = archive_choices
+				.iter()
+				.find(|(v, _)| *v == current_archive)
+				.map_or_else(
+					|| crate::i18n::translate("channel-auto-archive-24h"),
+					|(_, key)| crate::i18n::translate(key),
+				);
+			egui::ComboBox::from_id_salt("channel-default-auto-archive")
+				.width(ui.available_width())
+				.selected_text(selected_archive)
+				.show_ui(ui, |ui| {
+					for (value, key) in archive_choices {
+						if ui
+							.selectable_label(current_archive == value, crate::i18n::translate(key))
+							.clicked()
+						{
+							self.draft.auto_archive_duration = Some(value);
+						}
+					}
+				});
+			dialog::hint(ui, "channel-menu-overview-auto-archive-hint");
+			if state.can_convert_announcement(channel.id) {
+				ui.add_space(8.0);
+				let mut announcement = self.draft.kind.unwrap_or(channel.kind) == 5;
+				if design::switch(
+					ui,
+					"channel-menu-overview-announcement-channel",
+					Some("channel-menu-overview-announcement-channel-desc"),
+					&mut announcement,
+				)
+				.changed()
+				{
+					self.draft.kind = Some(if announcement { 5 } else { 0 });
+				}
+			}
 		}
 		if self.kind == Kind::Edit && matches!(channel.kind, 0 | 2 | 5 | 13) {
 			ui.add_space(14.0);
@@ -1253,16 +1719,22 @@ impl Dialog {
 		ui: &mut egui::Ui,
 		channel: &Channel,
 		can_delete: bool,
+		can_invites: bool,
 		can_integrate: bool,
 		compact: bool,
 	) -> bool {
 		let pages: Vec<(Page, &str)> = [
 			(Page::Overview, "channel-menu-editor-overview"),
 			(Page::Permissions, "server-roles-editor-permissions"),
+			(Page::Invites, "server-settings-page-invites"),
 			(Page::Integrations, "server-settings-page-integrations"),
 		]
 		.into_iter()
-		.filter(|(page, _)| *page != Page::Integrations || can_integrate)
+		.filter(|(page, _)| match page {
+			Page::Invites => can_invites,
+			Page::Integrations => can_integrate,
+			_ => true,
+		})
 		.collect();
 		if compact {
 			let labels: Vec<&str> = pages.iter().map(|(_, label)| *label).collect();
@@ -1393,11 +1865,14 @@ impl Dialog {
 		let Some(channel) = state.channel(self.channel).cloned() else {
 			return (true, false);
 		};
-		let can_delete = state.can_manage_channel(channel.id)
-			&& !pending
-			&& !(self.integrations_opened && state.server_admin.saving);
+		let admin_saving =
+			(self.integrations_opened || self.invites_opened) && state.server_admin.saving;
+		let can_delete = state.can_manage_channel(channel.id) && !pending && !admin_saving;
+		let can_invites = state.can_open_channel_invites(self.guild, channel.id);
 		let can_integrate = state.can_manage_webhook_channel(self.guild, channel.id);
-		if self.page == Page::Integrations && !can_integrate {
+		if (self.page == Page::Integrations && !can_integrate)
+			|| (self.page == Page::Invites && !can_invites)
+		{
 			self.page = Page::Overview;
 		}
 		let unsaved = self.loaded && self.draft != self.before;
@@ -1406,7 +1881,14 @@ impl Dialog {
 			.save_bar(unsaved || self.submitted && pending)
 			.show(ctx, |ui, region| match region {
 				dialog::ShellRegion::Navigation { compact } => {
-					delete |= self.navigation(ui, &channel, can_delete, can_integrate, compact);
+					delete |= self.navigation(
+						ui,
+						&channel,
+						can_delete,
+						can_invites,
+						can_integrate,
+						compact,
+					);
 				}
 				dialog::ShellRegion::SaveBar => {
 					dialog::save_bar_frame(ctx).show(ui, |ui| {
@@ -1446,13 +1928,15 @@ impl Dialog {
 		commands: &mut Vec<Command>,
 		(allowed, pending, current): (bool, bool, bool),
 	) {
+		let admin_saving =
+			(self.integrations_opened || self.invites_opened) && state.server_admin.saving;
 		let can_save =
 			allowed
 				&& self.loaded
 				&& current && self.draft.valid()
 				&& !pending && self.draft != self.before
 				&& !self.integrations.has_changes()
-				&& !(self.integrations_opened && state.server_admin.saving)
+				&& !admin_saving
 				&& (state.demo || state.gateway_connected);
 		let (save, reset) = design::save_bar(
 			ui,
@@ -1492,6 +1976,9 @@ impl Dialog {
 				self.permissions
 					.show(ui, state, channel, &mut self.draft.overwrites, commands);
 			}
+			Page::Invites => {
+				self.invites.show(ui, state, self.guild, avatars, commands);
+			}
 			Page::Integrations => {
 				self.integrations
 					.show(ui, state, self.guild, avatars, commands);
@@ -1499,7 +1986,7 @@ impl Dialog {
 			Page::Overview => {
 				design::page_title(ui, "channel-menu-editor-overview");
 				ui.add_enabled_ui(can_delete, |ui| {
-					self.overview(ui, channel);
+					self.overview(ui, state, channel);
 					if matches!(channel.kind, 15 | 16) {
 						self.forum
 							.show(ui, state, self.guild, &mut self.draft, avatars);
@@ -1651,6 +2138,8 @@ pub(super) fn debug_creation(mut state: State) {
 				Action::Create {
 					name: "announcements".into(),
 					kind: CreateKind::Announcement,
+					parent: model::Patch::Absent,
+					overwrites: vec![],
 				}
 			)
 			.is_none()
@@ -1680,7 +2169,7 @@ pub(super) fn debug_creation(mut state: State) {
 	}
 	assert!(menu.dialog.as_ref().unwrap().submitted);
 	assert!(matches!(commands.as_slice(), [Command::ChannelAction {
-		action: Action::Create { name, kind: CreateKind::Announcement }, ..
+		action: Action::Create { name, kind: CreateKind::Announcement, .. }, ..
 	}] if name == "announcements"));
 }
 
@@ -1908,6 +2397,7 @@ mod tests {
 		fn frame(
 			ctx: &egui::Context,
 			dialog: &mut Dialog,
+			state: &State,
 			channel: &Channel,
 			events: Vec<Event>,
 		) -> Vec<(String, Rect)> {
@@ -1917,7 +2407,7 @@ mod tests {
 					events,
 					..Default::default()
 				},
-				|ui| dialog.overview(ui, channel),
+				|ui| dialog.overview(ui, state, channel),
 			);
 			let mut text = vec![];
 			for shape in &output.shapes {
@@ -1948,18 +2438,25 @@ mod tests {
 				guild: Id(10),
 				kind: Kind::Edit,
 				create_kind: CreateKind::Text,
+				create_parent: model::Patch::Absent,
+				private_channel: false,
+				private_roles: Default::default(),
+				private_members: Default::default(),
+				private_query: String::new(),
 				draft: before.clone(),
 				before,
 				loaded: true,
 				submitted: false,
 				page: Page::Overview,
+				invites: crate::server_invites::InvitesUi::for_channel(channel.id),
+				invites_opened: false,
 				integrations: crate::server_integrations::IntegrationsUi::for_channel(channel.id),
 				integrations_opened: false,
 				discard: false,
 				permissions: Default::default(),
 				forum: Default::default(),
 			};
-			let text = frame(&ctx, &mut dialog, &channel, vec![]);
+			let text = frame(&ctx, &mut dialog, &state, &channel, vec![]);
 			assert!(!text.iter().any(|(text, _)| text
 				== &crate::i18n::translate("channel-menu-overview-topic").to_uppercase()));
 			assert!(text.iter().any(|(text, _)| text
@@ -1976,12 +2473,13 @@ mod tests {
 				frame(
 					&ctx,
 					&mut dialog,
+					&state,
 					&channel,
 					pointer(switch, PointerButton::Primary, pressed),
 				);
 			}
 			assert!(dialog.draft.nsfw);
-			let text = frame(&ctx, &mut dialog, &channel, vec![]);
+			let text = frame(&ctx, &mut dialog, &state, &channel, vec![]);
 			let combo = text
 				.iter()
 				.find(|(text, _)| text == &crate::i18n::translate("forum-settings-module-off"))
@@ -1992,11 +2490,12 @@ mod tests {
 				frame(
 					&ctx,
 					&mut dialog,
+					&state,
 					&channel,
 					pointer(combo, PointerButton::Primary, pressed),
 				);
 			}
-			let text = frame(&ctx, &mut dialog, &channel, vec![]);
+			let text = frame(&ctx, &mut dialog, &state, &channel, vec![]);
 			let step = text
 				.iter()
 				.find(|(text, _)| {
@@ -2009,6 +2508,7 @@ mod tests {
 				frame(
 					&ctx,
 					&mut dialog,
+					&state,
 					&channel,
 					pointer(step, PointerButton::Primary, pressed),
 				);
@@ -2481,7 +2981,7 @@ mod tests {
 			assert!(viewport.contains_rect(submit));
 			h.click(&ctx, submit.center(), PointerButton::Primary);
 			assert!(matches!(h.commands.as_slice(), [Command::ChannelAction {
-				action: Action::Create { name, kind: sent }, ..
+				action: Action::Create { name, kind: sent, .. }, ..
 			}] if name == "new-space" && *sent == kind));
 		}
 	}

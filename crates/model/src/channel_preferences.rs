@@ -24,6 +24,8 @@ pub struct ChannelPreferences {
 	pub favorites: Vec<Id>,
 	pub pinned: Vec<Id>,
 	pub collapsed_categories: Vec<Id>,
+	/// Device-local spoiler-gated channels requiring a session reveal click (`[local/UI]`).
+	pub spoiler_channels: Vec<Id>,
 	/// Last opened channel per server, oldest first; bounded separately from the lists above.
 	pub last_channels: Vec<(Id, Id)>,
 }
@@ -34,19 +36,24 @@ impl ChannelPreferences {
 	/// Keeps the worst case (256 list IDs plus these pairs of 20-digit IDs) under the JSON cap.
 	pub const MAX_LAST_CHANNELS: usize = 32;
 
-	pub fn is_valid(&self) -> bool {
-		// ponytail: duplicate scans are capped at 256 IDs; use a set if this limit grows.
+	fn entry_count(&self) -> usize {
 		self.favorites
 			.len()
 			.saturating_add(self.pinned.len())
 			.saturating_add(self.collapsed_categories.len())
-			<= Self::MAX_ENTRIES
+			.saturating_add(self.spoiler_channels.len())
+	}
+
+	pub fn is_valid(&self) -> bool {
+		// ponytail: duplicate scans are capped at 256 IDs; use a set if this limit grows.
+		self.entry_count() <= Self::MAX_ENTRIES
 			&& self
 				.favorites
 				.capacity()
 				.saturating_add(self.pinned.capacity())
 				.saturating_add(self.collapsed_categories.capacity())
-				<= Self::MAX_ENTRIES * 3
+				.saturating_add(self.spoiler_channels.capacity())
+				<= Self::MAX_ENTRIES * 4
 			&& self.last_channels.capacity() <= Self::MAX_LAST_CHANNELS * 2
 			&& self
 				.last_channels
@@ -57,13 +64,18 @@ impl ChannelPreferences {
 						&& channel.0 != 0 && !self.last_channels[..index]
 						.iter()
 						.any(|(id, _)| id == guild)
-				}) && [&self.favorites, &self.pinned, &self.collapsed_categories]
-			.into_iter()
-			.all(|ids| {
-				ids.iter()
-					.enumerate()
-					.all(|(index, id)| id.0 != 0 && !ids[..index].contains(id))
-			})
+				}) && [
+			&self.favorites,
+			&self.pinned,
+			&self.collapsed_categories,
+			&self.spoiler_channels,
+		]
+		.into_iter()
+		.all(|ids| {
+			ids.iter()
+				.enumerate()
+				.all(|(index, id)| id.0 != 0 && !ids[..index].contains(id))
+		})
 	}
 
 	fn list(&self, kind: Shortcut) -> &Vec<Id> {
@@ -97,8 +109,7 @@ impl ChannelPreferences {
 		if channel.0 == 0 || !self.is_valid() || self.contains(kind, channel) == on {
 			return PreferenceEdit::Unchanged;
 		}
-		let full = self.favorites.len() + self.pinned.len() + self.collapsed_categories.len()
-			== Self::MAX_ENTRIES;
+		let full = self.entry_count() == Self::MAX_ENTRIES;
 		let ids = match kind {
 			Shortcut::Pinned => &mut self.pinned,
 			Shortcut::Favorite => &mut self.favorites,
@@ -123,9 +134,7 @@ impl ChannelPreferences {
 			return PreferenceEdit::Unchanged;
 		}
 		if collapsed {
-			if self.favorites.len() + self.pinned.len() + self.collapsed_categories.len()
-				== Self::MAX_ENTRIES
-			{
+			if self.entry_count() == Self::MAX_ENTRIES {
 				return PreferenceEdit::CapacityReached;
 			}
 			self.collapsed_categories.push(category);
@@ -156,13 +165,34 @@ impl ChannelPreferences {
 		} else {
 			next.retain(|id| !categories.contains(id));
 		}
-		if self.favorites.len() + self.pinned.len() + next.len() > Self::MAX_ENTRIES {
+		if self.favorites.len() + self.pinned.len() + self.spoiler_channels.len() + next.len()
+			> Self::MAX_ENTRIES
+		{
 			return PreferenceEdit::CapacityReached;
 		}
 		if next == self.collapsed_categories {
 			return PreferenceEdit::Unchanged;
 		}
 		self.collapsed_categories = next;
+		PreferenceEdit::Changed
+	}
+
+	pub fn is_spoiler_channel(&self, channel: Id) -> bool {
+		self.spoiler_channels.contains(&channel)
+	}
+
+	pub fn set_spoiler_channel(&mut self, channel: Id, on: bool) -> PreferenceEdit {
+		if channel.0 == 0 || !self.is_valid() || self.is_spoiler_channel(channel) == on {
+			return PreferenceEdit::Unchanged;
+		}
+		if on {
+			if self.entry_count() == Self::MAX_ENTRIES {
+				return PreferenceEdit::CapacityReached;
+			}
+			self.spoiler_channels.push(channel);
+		} else {
+			self.spoiler_channels.retain(|id| *id != channel);
+		}
 		PreferenceEdit::Changed
 	}
 
@@ -181,16 +211,12 @@ impl ChannelPreferences {
 
 	/// Drops a confirmed-deleted channel from every local navigation list.
 	pub fn forget(&mut self, channel: Id) -> bool {
-		let count = |value: &Self| {
-			value.favorites.len()
-				+ value.pinned.len()
-				+ value.collapsed_categories.len()
-				+ value.last_channels.len()
-		};
+		let count = |value: &Self| value.entry_count() + value.last_channels.len();
 		let before = count(self);
 		self.favorites.retain(|id| *id != channel);
 		self.pinned.retain(|id| *id != channel);
 		self.collapsed_categories.retain(|id| *id != channel);
+		self.spoiler_channels.retain(|id| *id != channel);
 		self.last_channels.retain(|(_, id)| *id != channel);
 		before != count(self)
 	}
@@ -225,6 +251,40 @@ mod category_tests {
 		assert_eq!(
 			prefs.set_categories_collapsed(&[Id(0)], true),
 			PreferenceEdit::Unchanged
+		);
+	}
+
+	#[test]
+	fn spoiler_channels_are_bounded_and_toggle_cleanly() {
+		let mut prefs = ChannelPreferences::default();
+		assert!(!prefs.is_spoiler_channel(Id(42)));
+		assert_eq!(
+			prefs.set_spoiler_channel(Id(42), true),
+			PreferenceEdit::Changed
+		);
+		assert!(prefs.is_spoiler_channel(Id(42)));
+		assert_eq!(
+			prefs.set_spoiler_channel(Id(42), true),
+			PreferenceEdit::Unchanged
+		);
+		assert_eq!(
+			prefs.set_spoiler_channel(Id(42), false),
+			PreferenceEdit::Changed
+		);
+		assert!(!prefs.is_spoiler_channel(Id(42)));
+		assert_eq!(
+			prefs.set_spoiler_channel(Id(0), true),
+			PreferenceEdit::Unchanged
+		);
+		for id in 1..=ChannelPreferences::MAX_ENTRIES as u64 {
+			assert_eq!(
+				prefs.set_spoiler_channel(Id(id), true),
+				PreferenceEdit::Changed
+			);
+		}
+		assert_eq!(
+			prefs.set_spoiler_channel(Id(ChannelPreferences::MAX_ENTRIES as u64 + 1), true),
+			PreferenceEdit::CapacityReached
 		);
 	}
 }

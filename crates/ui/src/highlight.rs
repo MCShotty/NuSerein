@@ -47,6 +47,16 @@ pub enum Language {
 	Diff,
 	Dart,
 	Zig,
+	Markdown,
+	Dockerfile,
+	Makefile,
+	Nix,
+	PowerShell,
+	GraphQl,
+	Proto,
+	Glsl,
+	Wgsl,
+	Http,
 }
 
 /// One highlighted byte range; ranges are contiguous and cover the whole text.
@@ -80,8 +90,31 @@ impl Language {
 			"diff" | "patch" => Self::Diff,
 			"dart" => Self::Dart,
 			"zig" => Self::Zig,
+			"md" | "markdown" => Self::Markdown,
+			"dockerfile" | "docker" => Self::Dockerfile,
+			"makefile" | "make" | "mk" => Self::Makefile,
+			"nix" => Self::Nix,
+			"ps1" | "powershell" | "pwsh" => Self::PowerShell,
+			"graphql" | "gql" => Self::GraphQl,
+			"proto" | "protobuf" => Self::Proto,
+			"glsl" | "vert" | "frag" | "comp" | "geom" => Self::Glsl,
+			"wgsl" => Self::Wgsl,
+			"http" | "rest" => Self::Http,
 			_ => return None,
 		})
+	}
+	/// Infer a highlighting language from an attachment filename or extension.
+	pub fn from_filename(filename: &str) -> Option<Self> {
+		let base = filename.rsplit(['/', '\\']).next().unwrap_or(filename);
+		let lower = base.to_ascii_lowercase();
+		if lower == "dockerfile" || lower.starts_with("dockerfile.") {
+			return Some(Self::Dockerfile);
+		}
+		if matches!(lower.as_str(), "makefile" | "gnumakefile") {
+			return Some(Self::Makefile);
+		}
+		let (_, ext) = lower.rsplit_once('.')?;
+		Self::from_tag(ext)
 	}
 	pub fn name(self) -> &'static str {
 		match self {
@@ -109,6 +142,16 @@ impl Language {
 			Self::Diff => "Diff",
 			Self::Dart => "Dart",
 			Self::Zig => "Zig",
+			Self::Markdown => "Markdown",
+			Self::Dockerfile => "Dockerfile",
+			Self::Makefile => "Makefile",
+			Self::Nix => "Nix",
+			Self::PowerShell => "PowerShell",
+			Self::GraphQl => "GraphQL",
+			Self::Proto => "Protobuf",
+			Self::Glsl => "GLSL",
+			Self::Wgsl => "WGSL",
+			Self::Http => "HTTP",
 		}
 	}
 }
@@ -122,6 +165,10 @@ pub fn tokenize(language: Language, code: &str) -> Vec<Segment> {
 		Language::Diff => lines(code, &mut out, diff_line),
 		Language::Yaml => lines(code, &mut out, yaml_line),
 		Language::Toml => lines(code, &mut out, toml_line),
+		Language::Markdown => lines(code, &mut out, markdown_line),
+		Language::Dockerfile => lines(code, &mut out, dockerfile_line),
+		Language::Makefile => lines(code, &mut out, makefile_line),
+		Language::Http => lines(code, &mut out, http_line),
 		Language::Json => generic(&JSON, code, &mut out),
 		other => generic(syntax(other), code, &mut out),
 	}
@@ -1354,6 +1401,326 @@ static ZIG: Syntax = Syntax {
 	json_keys: false,
 };
 
+static NIX: Syntax = Syntax {
+	line_comment: &["#"],
+	block_comment: Some(("/*", "*/")),
+	quotes: b"\"'",
+	triple: false,
+	keywords: &[
+		"assert", "else", "if", "import", "in", "inherit", "let", "or", "rec", "then", "with",
+	],
+	types: &["builtins", "pkgs", "lib", "stdenv", "mkDerivation"],
+	constants: &["true", "false", "null"],
+	at_attribute: false,
+	rust: false,
+	preprocessor: false,
+	dollar: true,
+	case_insensitive: false,
+	capital_types: false,
+	json_keys: false,
+};
+static POWERSHELL: Syntax = Syntax {
+	line_comment: &["#"],
+	block_comment: Some(("<#", "#>")),
+	quotes: b"\"'",
+	triple: false,
+	keywords: &[
+		"begin",
+		"break",
+		"catch",
+		"class",
+		"continue",
+		"data",
+		"do",
+		"dynamicparam",
+		"else",
+		"elseif",
+		"end",
+		"enum",
+		"exit",
+		"filter",
+		"finally",
+		"for",
+		"foreach",
+		"from",
+		"function",
+		"hidden",
+		"if",
+		"in",
+		"param",
+		"process",
+		"return",
+		"static",
+		"switch",
+		"throw",
+		"trap",
+		"try",
+		"until",
+		"using",
+		"while",
+		"workflow",
+	],
+	types: &[
+		"string",
+		"int",
+		"int32",
+		"int64",
+		"bool",
+		"double",
+		"float",
+		"char",
+		"byte",
+		"array",
+		"hashtable",
+		"psobject",
+		"pscustomobject",
+		"void",
+		"datetime",
+		"regex",
+		"scriptblock",
+	],
+	constants: &["$true", "$false", "$null", "true", "false", "null"],
+	at_attribute: false,
+	rust: false,
+	preprocessor: false,
+	dollar: true,
+	case_insensitive: true,
+	capital_types: false,
+	json_keys: false,
+};
+static GRAPHQL: Syntax = Syntax {
+	line_comment: &["#"],
+	block_comment: None,
+	quotes: b"\"",
+	triple: true,
+	keywords: &[
+		"query",
+		"mutation",
+		"subscription",
+		"fragment",
+		"on",
+		"type",
+		"interface",
+		"union",
+		"enum",
+		"input",
+		"scalar",
+		"schema",
+		"extend",
+		"implements",
+		"directive",
+		"repeatable",
+	],
+	types: &["ID", "String", "Int", "Float", "Boolean"],
+	constants: &["true", "false", "null"],
+	at_attribute: true,
+	rust: false,
+	preprocessor: false,
+	dollar: true,
+	case_insensitive: false,
+	capital_types: true,
+	json_keys: false,
+};
+static PROTO: Syntax = Syntax {
+	line_comment: &["//"],
+	block_comment: Some(("/*", "*/")),
+	quotes: b"\"'",
+	triple: false,
+	keywords: &[
+		"syntax",
+		"edition",
+		"package",
+		"import",
+		"public",
+		"weak",
+		"option",
+		"message",
+		"enum",
+		"service",
+		"rpc",
+		"returns",
+		"stream",
+		"oneof",
+		"map",
+		"reserved",
+		"extensions",
+		"extend",
+		"repeated",
+		"optional",
+		"required",
+		"to",
+		"max",
+	],
+	types: &[
+		"double", "float", "int32", "int64", "uint32", "uint64", "sint32", "sint64", "fixed32",
+		"fixed64", "sfixed32", "sfixed64", "bool", "string", "bytes",
+	],
+	constants: &["true", "false"],
+	at_attribute: false,
+	rust: false,
+	preprocessor: false,
+	dollar: false,
+	case_insensitive: false,
+	capital_types: true,
+	json_keys: false,
+};
+static GLSL: Syntax = Syntax {
+	line_comment: &["//"],
+	block_comment: Some(("/*", "*/")),
+	quotes: b"\"",
+	triple: false,
+	keywords: &[
+		"attribute",
+		"break",
+		"buffer",
+		"case",
+		"centroid",
+		"coherent",
+		"const",
+		"continue",
+		"default",
+		"discard",
+		"do",
+		"else",
+		"flat",
+		"for",
+		"highp",
+		"if",
+		"in",
+		"inout",
+		"invariant",
+		"layout",
+		"lowp",
+		"mediump",
+		"noperspective",
+		"out",
+		"patch",
+		"precision",
+		"readonly",
+		"restrict",
+		"return",
+		"sample",
+		"shared",
+		"smooth",
+		"struct",
+		"subroutine",
+		"switch",
+		"uniform",
+		"varying",
+		"volatile",
+		"while",
+		"writeonly",
+	],
+	types: &[
+		"void",
+		"bool",
+		"int",
+		"uint",
+		"float",
+		"double",
+		"vec2",
+		"vec3",
+		"vec4",
+		"bvec2",
+		"bvec3",
+		"bvec4",
+		"ivec2",
+		"ivec3",
+		"ivec4",
+		"uvec2",
+		"uvec3",
+		"uvec4",
+		"dvec2",
+		"dvec3",
+		"dvec4",
+		"mat2",
+		"mat3",
+		"mat4",
+		"sampler2D",
+		"sampler3D",
+		"samplerCube",
+		"image2D",
+	],
+	constants: &["true", "false"],
+	at_attribute: false,
+	rust: false,
+	preprocessor: true,
+	dollar: false,
+	case_insensitive: false,
+	capital_types: false,
+	json_keys: false,
+};
+static WGSL: Syntax = Syntax {
+	line_comment: &["//"],
+	block_comment: Some(("/*", "*/")),
+	quotes: b"\"",
+	triple: false,
+	keywords: &[
+		"alias",
+		"break",
+		"case",
+		"const",
+		"const_assert",
+		"continue",
+		"continuing",
+		"default",
+		"diagnostic",
+		"discard",
+		"else",
+		"enable",
+		"fn",
+		"for",
+		"if",
+		"let",
+		"loop",
+		"override",
+		"requires",
+		"return",
+		"struct",
+		"switch",
+		"var",
+		"while",
+	],
+	types: &[
+		"bool",
+		"i32",
+		"u32",
+		"f16",
+		"f32",
+		"vec2",
+		"vec3",
+		"vec4",
+		"vec2f",
+		"vec3f",
+		"vec4f",
+		"vec2u",
+		"vec3u",
+		"vec4u",
+		"vec2i",
+		"vec3i",
+		"vec4i",
+		"mat2x2",
+		"mat3x3",
+		"mat4x4",
+		"mat4x4f",
+		"array",
+		"ptr",
+		"atomic",
+		"sampler",
+		"texture_2d",
+		"texture_3d",
+		"texture_storage_2d",
+	],
+	constants: &["true", "false"],
+	at_attribute: true,
+	rust: false,
+	preprocessor: false,
+	dollar: false,
+	case_insensitive: false,
+	capital_types: true,
+	json_keys: false,
+};
+
 fn syntax(language: Language) -> &'static Syntax {
 	match language {
 		Language::Rust => &RUST,
@@ -1372,7 +1739,21 @@ fn syntax(language: Language) -> &'static Syntax {
 		Language::Json => &JSON,
 		Language::Dart => &DART,
 		Language::Zig => &ZIG,
-		Language::Html | Language::Css | Language::Diff | Language::Yaml | Language::Toml => &JSON,
+		Language::Nix => &NIX,
+		Language::PowerShell => &POWERSHELL,
+		Language::GraphQl => &GRAPHQL,
+		Language::Proto => &PROTO,
+		Language::Glsl => &GLSL,
+		Language::Wgsl => &WGSL,
+		Language::Html
+		| Language::Css
+		| Language::Diff
+		| Language::Yaml
+		| Language::Toml
+		| Language::Markdown
+		| Language::Dockerfile
+		| Language::Makefile
+		| Language::Http => &JSON,
 	}
 }
 
@@ -2068,6 +2449,375 @@ fn css(code: &str, out: &mut Segments) {
 	}
 }
 
+fn markdown_line(line: &str, start: usize, out: &mut Segments) {
+	let trimmed = line.trim_start();
+	let offset = line.len() - trimmed.len();
+	if trimmed.starts_with('#') {
+		let hashes = trimmed.bytes().take_while(|b| *b == b'#').count();
+		if hashes <= 6 && trimmed.as_bytes().get(hashes) == Some(&b' ') {
+			out.push(start + offset, start + line.len(), Token::Keyword);
+			return;
+		}
+	}
+	if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+		out.push(start + offset, start + line.len(), Token::Attribute);
+		return;
+	}
+	if trimmed.starts_with('>') {
+		out.push(start + offset, start + line.len(), Token::Comment);
+		return;
+	}
+	let mut i = offset;
+	if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ") {
+		out.push(start + offset, start + offset + 1, Token::Punctuation);
+		i = offset + 1;
+	}
+	let bytes = line.as_bytes();
+	while i < bytes.len() {
+		if bytes[i] == b'`' {
+			let end = bytes[i + 1..]
+				.iter()
+				.position(|b| *b == b'`')
+				.map_or(bytes.len(), |off| i + 2 + off);
+			out.push(start + i, start + end, Token::String);
+			i = end;
+			continue;
+		}
+		if bytes[i] == b'['
+			&& let Some(close) = bytes[i + 1..].iter().position(|b| *b == b']')
+		{
+			let close_pos = i + 1 + close;
+			out.push(start + i, start + close_pos + 1, Token::Type);
+			if bytes.get(close_pos + 1) == Some(&b'(')
+				&& let Some(paren) = bytes[close_pos + 2..].iter().position(|b| *b == b')')
+			{
+				let paren_end = close_pos + 2 + paren + 1;
+				out.push(start + close_pos + 1, start + paren_end, Token::String);
+				i = paren_end;
+				continue;
+			}
+			i = close_pos + 1;
+			continue;
+		}
+		i += char_len(bytes, i);
+	}
+}
+
+fn dockerfile_line(line: &str, start: usize, out: &mut Segments) {
+	const INSTRUCTIONS: &[&str] = &[
+		"FROM",
+		"RUN",
+		"CMD",
+		"LABEL",
+		"MAINTAINER",
+		"EXPOSE",
+		"ENV",
+		"ADD",
+		"COPY",
+		"ENTRYPOINT",
+		"VOLUME",
+		"USER",
+		"WORKDIR",
+		"ARG",
+		"ONBUILD",
+		"STOPSIGNAL",
+		"HEALTHCHECK",
+		"SHELL",
+	];
+	let trimmed = line.trim_start();
+	let offset = line.len() - trimmed.len();
+	if trimmed.starts_with('#') {
+		out.push(start + offset, start + line.len(), Token::Comment);
+		return;
+	}
+	let end = trimmed
+		.bytes()
+		.position(|b| b.is_ascii_whitespace())
+		.unwrap_or(trimmed.len());
+	let word = &trimmed[..end];
+	let rest_offset = if INSTRUCTIONS
+		.iter()
+		.any(|inst| inst.eq_ignore_ascii_case(word))
+	{
+		out.push(start + offset, start + offset + end, Token::Keyword);
+		offset + end
+	} else {
+		offset
+	};
+	let bytes = line.as_bytes();
+	let mut i = rest_offset;
+	while i < bytes.len() {
+		match bytes[i] {
+			b'"' | b'\'' => {
+				let end = string_end(bytes, i, bytes[i], false);
+				out.push(start + i, start + end, Token::String);
+				i = end;
+			}
+			b'$' => {
+				let end = if bytes.get(i + 1) == Some(&b'{') {
+					bytes[i + 2..]
+						.iter()
+						.position(|b| *b == b'}')
+						.map_or(bytes.len(), |off| i + 3 + off)
+				} else {
+					ident_end(bytes, i + 1)
+				};
+				out.push(start + i, start + end, Token::Attribute);
+				i = end.max(i + 1);
+			}
+			_ => i += char_len(bytes, i),
+		}
+	}
+}
+
+fn makefile_line(line: &str, start: usize, out: &mut Segments) {
+	let trimmed = line.trim_start();
+	let offset = line.len() - trimmed.len();
+	if trimmed.starts_with('#') {
+		out.push(start + offset, start + line.len(), Token::Comment);
+		return;
+	}
+	let mut i = offset;
+	if !line.starts_with('\t') {
+		if let Some(colon) = line.find(':')
+			&& !line[..colon].contains('=')
+		{
+			out.push(start, start + colon, Token::Function);
+			out.push(start + colon, start + colon + 1, Token::Punctuation);
+			i = colon + 1;
+		} else if let Some(eq) = line.find('=') {
+			let key = line[..eq].trim_end_matches([' ', '\t', ':', '?', '+']);
+			out.push(start, start + key.len(), Token::Attribute);
+			out.push(start + eq, start + eq + 1, Token::Punctuation);
+			i = eq + 1;
+		}
+	}
+	let bytes = line.as_bytes();
+	while i < bytes.len() {
+		if bytes[i] == b'$' {
+			let end = match bytes.get(i + 1) {
+				Some(b'(') => bytes[i + 2..]
+					.iter()
+					.position(|b| *b == b')')
+					.map_or(bytes.len(), |off| i + 3 + off),
+				Some(b'{') => bytes[i + 2..]
+					.iter()
+					.position(|b| *b == b'}')
+					.map_or(bytes.len(), |off| i + 3 + off),
+				Some(_) => i + 2,
+				None => i + 1,
+			};
+			out.push(start + i, start + end, Token::Attribute);
+			i = end;
+			continue;
+		}
+		if bytes[i] == b'#' {
+			out.push(start + i, start + bytes.len(), Token::Comment);
+			return;
+		}
+		i += char_len(bytes, i);
+	}
+}
+
+fn http_line(line: &str, start: usize, out: &mut Segments) {
+	const METHODS: &[&str] = &[
+		"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "CONNECT", "TRACE",
+	];
+	let trimmed = line.trim_start();
+	let offset = line.len() - trimmed.len();
+	if trimmed.starts_with("###") || trimmed.starts_with('#') {
+		out.push(start + offset, start + line.len(), Token::Comment);
+		return;
+	}
+	let first_end = trimmed
+		.bytes()
+		.position(|b| b.is_ascii_whitespace())
+		.unwrap_or(trimmed.len());
+	let first = &trimmed[..first_end];
+	if METHODS.contains(&first) {
+		out.push(start + offset, start + offset + first_end, Token::Keyword);
+		if first_end < trimmed.len() {
+			out.push(
+				start + offset + first_end + 1,
+				start + line.len(),
+				Token::String,
+			);
+		}
+		return;
+	}
+	if first.starts_with("HTTP/") {
+		out.push(start + offset, start + offset + first_end, Token::Keyword);
+		let rest = &trimmed[first_end..];
+		let ws = rest.len() - rest.trim_start().len();
+		let code_start = offset + first_end + ws;
+		let code_end = line[code_start..]
+			.bytes()
+			.take_while(|b| b.is_ascii_digit())
+			.count();
+		if code_end > 0 {
+			out.push(
+				start + code_start,
+				start + code_start + code_end,
+				Token::Number,
+			);
+		}
+		return;
+	}
+	if let Some(colon) = trimmed.find(':')
+		&& colon > 0
+		&& trimmed[..colon]
+			.bytes()
+			.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+	{
+		out.push(start + offset, start + offset + colon, Token::Attribute);
+		out.push(
+			start + offset + colon,
+			start + offset + colon + 1,
+			Token::Punctuation,
+		);
+		if offset + colon + 1 < line.len() {
+			out.push(
+				start + offset + colon + 1,
+				start + line.len(),
+				Token::String,
+			);
+		}
+	}
+}
+
+/// Visual attributes decoded from a bounded ANSI SGR (`\x1b[...m`) stream.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct AnsiStyle {
+	/// Standard foreground index 0..=7 (SGR 30..=37).
+	pub fg: Option<u8>,
+	/// Standard background index 0..=7 (SGR 40..=47).
+	pub bg: Option<u8>,
+	pub bold: bool,
+	pub underline: bool,
+}
+
+/// One ANSI-styled byte range into the escape-stripped display string.
+pub type AnsiSegment = (u32, u32, AnsiStyle);
+
+/// Bounded O(n) ANSI SGR parser for Discord's ` ```ansi ` code blocks.
+/// Strips `\x1b[...m` control sequences and emits contiguous styled ranges over the cleaned text.
+pub fn parse_ansi(code: &str) -> (String, Vec<AnsiSegment>) {
+	let bytes = code.as_bytes();
+	let mut display = String::with_capacity(code.len());
+	let mut segments: Vec<AnsiSegment> = Vec::new();
+	let mut style = AnsiStyle::default();
+	let mut i = 0;
+	while i < bytes.len() {
+		if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'[') {
+			// Cap CSI parameter scan to 32 bytes so malformed escapes cannot stall.
+			let seq_start = i + 2;
+			let scan_limit = (seq_start + 32).min(bytes.len());
+			let mut j = seq_start;
+			while j < scan_limit && (bytes[j].is_ascii_digit() || bytes[j] == b';') {
+				j += 1;
+			}
+			if j < bytes.len() && bytes[j] == b'm' {
+				let params = &code[seq_start..j];
+				if params.is_empty() {
+					style = AnsiStyle::default();
+				} else {
+					for param in params.split(';').take(16) {
+						match param.parse::<u16>() {
+							Ok(0) => style = AnsiStyle::default(),
+							Ok(1) => style.bold = true,
+							Ok(4) => style.underline = true,
+							Ok(22) => style.bold = false,
+							Ok(24) => style.underline = false,
+							Ok(c @ 30..=37) => style.fg = Some((c - 30) as u8),
+							Ok(39) => style.fg = None,
+							Ok(c @ 40..=47) => style.bg = Some((c - 40) as u8),
+							Ok(49) => style.bg = None,
+							_ => {}
+						}
+					}
+				}
+				i = j + 1;
+				continue;
+			}
+			// Drop an incomplete/unsupported ESC[ sequence header safely.
+			i = j.max(seq_start);
+			continue;
+		}
+		let start = i;
+		while i < bytes.len() && !(bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'[')) {
+			i += char_len(bytes, i);
+		}
+		if i > start {
+			let out_start = display.len() as u32;
+			display.push_str(&code[start..i]);
+			let out_end = display.len() as u32;
+			match segments.last_mut() {
+				Some((_, last_end, last_style))
+					if *last_style == style && *last_end == out_start =>
+				{
+					*last_end = out_end;
+				}
+				_ => segments.push((out_start, out_end, style)),
+			}
+		}
+	}
+	(display, segments)
+}
+
+/// Discord-aligned ANSI foreground colors (SGR 30..=37).
+pub fn ansi_fg(index: u8, dark: bool) -> egui::Color32 {
+	if dark {
+		match index {
+			0 => egui::Color32::from_rgb(79, 84, 92),
+			1 => egui::Color32::from_rgb(220, 50, 47),
+			2 => egui::Color32::from_rgb(133, 153, 0),
+			3 => egui::Color32::from_rgb(181, 137, 0),
+			4 => egui::Color32::from_rgb(38, 139, 210),
+			5 => egui::Color32::from_rgb(211, 54, 130),
+			6 => egui::Color32::from_rgb(42, 161, 152),
+			_ => egui::Color32::from_rgb(255, 255, 255),
+		}
+	} else {
+		match index {
+			0 => egui::Color32::from_rgb(79, 86, 96),
+			1 => egui::Color32::from_rgb(203, 55, 51),
+			2 => egui::Color32::from_rgb(95, 118, 0),
+			3 => egui::Color32::from_rgb(154, 114, 0),
+			4 => egui::Color32::from_rgb(31, 117, 180),
+			5 => egui::Color32::from_rgb(185, 42, 111),
+			6 => egui::Color32::from_rgb(32, 134, 126),
+			_ => egui::Color32::from_rgb(28, 30, 34),
+		}
+	}
+}
+
+/// Discord-aligned ANSI background colors (SGR 40..=47).
+pub fn ansi_bg(index: u8, dark: bool) -> egui::Color32 {
+	if dark {
+		match index {
+			0 => egui::Color32::from_rgb(0, 43, 54),
+			1 => egui::Color32::from_rgb(203, 75, 22),
+			2 => egui::Color32::from_rgb(88, 110, 117),
+			3 => egui::Color32::from_rgb(101, 123, 131),
+			4 => egui::Color32::from_rgb(131, 148, 150),
+			5 => egui::Color32::from_rgb(108, 113, 196),
+			6 => egui::Color32::from_rgb(147, 161, 161),
+			_ => egui::Color32::from_rgb(253, 246, 227),
+		}
+	} else {
+		match index {
+			0 => egui::Color32::from_rgb(214, 224, 228),
+			1 => egui::Color32::from_rgb(245, 195, 174),
+			2 => egui::Color32::from_rgb(206, 217, 220),
+			3 => egui::Color32::from_rgb(214, 223, 226),
+			4 => egui::Color32::from_rgb(220, 227, 229),
+			5 => egui::Color32::from_rgb(209, 211, 244),
+			6 => egui::Color32::from_rgb(226, 232, 232),
+			_ => egui::Color32::from_rgb(244, 239, 222),
+		}
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -2218,5 +2968,111 @@ mod tests {
 		let mixed = tokens(Language::Shell, "${ok} ${ ${x\n${next}");
 		assert!(mixed.contains(&("${ok}", Token::Attribute)));
 		assert!(mixed.contains(&("${next}", Token::Attribute)));
+	}
+
+	#[test]
+	fn extra_grammars_and_filenames_cover_all_bytes() {
+		let samples = [
+			(
+				Language::Markdown,
+				"# Heading\n> quote\n- [link](https://example.com) `code`",
+			),
+			(
+				Language::Dockerfile,
+				"# base\nFROM rust:1.80\nENV APP=\"serein\"\nRUN echo $APP",
+			),
+			(
+				Language::Makefile,
+				"CC := clang\nall: main.o\n\t$(CC) -o app main.o # build",
+			),
+			(
+				Language::Nix,
+				"{ pkgs ? import <nixpkgs> {} }: let x = true; in pkgs.hello",
+			),
+			(
+				Language::PowerShell,
+				"function Get-Item { param([string]$Name) return $true }",
+			),
+			(
+				Language::GraphQl,
+				"query GetUser($id: ID!) { user(id: $id) @include(if: true) { name } }",
+			),
+			(
+				Language::Proto,
+				"syntax = \"proto3\";\nmessage Ping { repeated uint64 ids = 1; }",
+			),
+			(
+				Language::Glsl,
+				"#version 450\nuniform vec4 uColor;\nvoid main() { gl_FragColor = uColor; }",
+			),
+			(
+				Language::Wgsl,
+				"@fragment\nfn fs_main() -> @location(0) vec4f { return vec4f(1.0); }",
+			),
+			(
+				Language::Http,
+				"GET /api/v10/users/@me HTTP/1.1\nAccept: application/json\nHTTP/1.1 200 OK",
+			),
+		];
+		for (language, sample) in samples {
+			let toks = tokens(language, sample);
+			assert!(!toks.is_empty(), "{language:?} produced no tokens");
+		}
+		assert_eq!(
+			Language::from_filename("Dockerfile"),
+			Some(Language::Dockerfile)
+		);
+		assert_eq!(
+			Language::from_filename("Makefile"),
+			Some(Language::Makefile)
+		);
+		assert_eq!(Language::from_filename("flake.nix"), Some(Language::Nix));
+		assert_eq!(Language::from_filename("shader.wgsl"), Some(Language::Wgsl));
+		assert_eq!(
+			Language::from_filename("schema.graphql"),
+			Some(Language::GraphQl)
+		);
+		assert_eq!(
+			Language::from_filename("service.proto"),
+			Some(Language::Proto)
+		);
+	}
+
+	#[test]
+	fn ansi_sgr_parser_decodes_colors_styles_and_handles_malformed_escapes() {
+		let input = "\x1b[1;4;31;40mERR\x1b[0m plain \x1b[32mok\x1b[999;34mblue\x1b[incomplete";
+		let (display, segments) = parse_ansi(input);
+		assert_eq!(display, "ERR plain okblueincomplete");
+		assert_eq!(segments.len(), 4);
+		assert_eq!(
+			&display[segments[0].0 as usize..segments[0].1 as usize],
+			"ERR"
+		);
+		assert_eq!(
+			segments[0].2,
+			AnsiStyle {
+				fg: Some(1),
+				bg: Some(0),
+				bold: true,
+				underline: true,
+			}
+		);
+		assert_eq!(
+			&display[segments[1].0 as usize..segments[1].1 as usize],
+			" plain "
+		);
+		assert_eq!(segments[1].2, AnsiStyle::default());
+		assert_eq!(
+			&display[segments[2].0 as usize..segments[2].1 as usize],
+			"ok"
+		);
+		assert_eq!(segments[2].2.fg, Some(2));
+		assert_eq!(
+			&display[segments[3].0 as usize..segments[3].1 as usize],
+			"blueincomplete"
+		);
+		assert_eq!(segments[3].2.fg, Some(4));
+		let _ = ansi_fg(1, true);
+		let _ = ansi_bg(0, false);
 	}
 }

@@ -3,9 +3,9 @@
 //! previous grain, cross-faded with a Hann window, so voices keep their pitch at 0.75–2×.
 
 /// One stereo frame and its position in the source, in source frames.
-pub(super) type Frame = ([f32; 2], f64);
+pub(crate) type Frame = ([f32; 2], f64);
 
-pub(super) struct Stretch {
+pub(crate) struct Stretch {
 	speed: f64,
 	/// Half a grain: the output hop and the cross-fade length.
 	hop: usize,
@@ -22,7 +22,7 @@ pub(super) struct Stretch {
 }
 
 impl Stretch {
-	pub(super) fn new(speed: f64, rate: u32, start: usize) -> Self {
+	pub(crate) fn new(speed: f64, rate: u32, start: usize) -> Self {
 		// 40 ms grains with a 20 ms hop, searched ±10 ms, suit speech at any common rate.
 		let hop = (rate as usize / 50).max(16);
 		let length = 2 * hop;
@@ -46,7 +46,7 @@ impl Stretch {
 	}
 
 	/// Feeds one source frame; returns the stretched frames now ready, in order.
-	pub(super) fn push(&mut self, frame: [f32; 2], output: &mut Vec<Frame>) {
+	pub(crate) fn push(&mut self, frame: [f32; 2], output: &mut Vec<Frame>) {
 		self.input.push(frame);
 		let length = 2 * self.hop;
 		loop {
@@ -91,7 +91,7 @@ impl Stretch {
 	}
 
 	/// The fade-out of the last grain, once the source has ended.
-	pub(super) fn finish(&mut self, output: &mut Vec<Frame>) {
+	pub(crate) fn finish(&mut self, output: &mut Vec<Frame>) {
 		if self.previous.is_none() {
 			// Shorter than one grain: play it as it is.
 			for (i, frame) in self.input.drain(..).enumerate() {

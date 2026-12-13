@@ -167,7 +167,7 @@ impl State {
 			_ => {}
 		}
 	}
-	fn matches_thread_starter(&self, channel: Id, id: Id) -> bool {
+	pub(super) fn matches_thread_starter(&self, channel: Id, id: Id) -> bool {
 		self.selected == Some(id) && self.thread_starter_target() == Some((channel, id))
 	}
 	fn forget_deleted_thread_starter(&mut self, channel: Id, id: Id) {
@@ -219,6 +219,11 @@ mod tests {
 
 	fn state() -> State {
 		let parent = Channel {
+			nsfw: false,
+			last_pin_timestamp: None,
+			topic: None,
+			rate_limit_per_user: 0,
+			user_limit: 0,
 			id: Id(1),
 			guild: Some(Id(10)),
 			parent_id: None,

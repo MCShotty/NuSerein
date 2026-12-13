@@ -49,6 +49,10 @@ def input_packages(directory, format, distribution=None, architecture=None):
                 continue
             if format == "deb" and not package.name.endswith(f"_{architecture}.deb"):
                 continue
+            if format == "rpm" and not package.name.endswith(f".{architecture}.rpm"):
+                continue
+            if format == "arch" and not package.name.endswith(f"-{architecture}.pkg.tar.zst"):
+                continue
         packages.append(package)
         if len(packages) > 100:
             raise ValueError("input must contain 1–100 packages of the selected format")

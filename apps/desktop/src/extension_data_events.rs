@@ -726,6 +726,7 @@ mod tests {
 				poll: model::Patch::Absent,
 				content: model::Patch::Absent,
 				edited: model::Patch::Absent,
+				call: model::Patch::Absent,
 				sticker_items: model::Patch::Absent,
 				flags: model::Patch::Absent,
 				components: model::Patch::Absent,

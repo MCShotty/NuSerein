@@ -32,6 +32,8 @@ impl State {
 			view.audit_log.as_ref().map_or(0, |page| page.bytes()),
 			view.integrations.as_ref().map_or(0, |page| page.bytes()),
 			view.invites.as_ref().map_or(0, |page| page.bytes()),
+			view.vanity.as_ref().map_or(0, |v| v.heap_bytes()),
+			view.templates.as_ref().map_or(0, |t| t.heap_bytes()),
 			view.roles.as_ref().map_or(0, |page| page.bytes()),
 			view.members.as_ref().map_or(0, |page| page.bytes()),
 			self.server_settings
@@ -169,6 +171,7 @@ mod tests {
 		assert!(view.integrations.as_ref().unwrap().valid());
 		view.invites = Some(model::server_invites::Snapshot {
 			guild: Id(2),
+			channel: None,
 			items: Vec::with_capacity(PANEL / size_of::<model::server_invites::Invite>()),
 			features: Vec::new(),
 		});
@@ -184,7 +187,7 @@ mod tests {
 		let before = state.retained_admin_bytes();
 		let command = state.request_server_admin(
 			Id(2),
-			admin::Action::Invites(model::server_invites::Action::Load),
+			admin::Action::Invites(model::server_invites::Action::Load { channel: None }),
 		);
 		assert!(matches!(command, Some(crate::Command::ServerAdmin { .. })));
 		assert!(state.retained_admin_bytes() < MAX_ADMIN_BYTES);
@@ -356,6 +359,7 @@ mod tests {
 		let empty = state.retained_admin_bytes();
 		state.server_admin.invites = Some(model::server_invites::Snapshot {
 			guild: Id(1),
+			channel: None,
 			items: Vec::with_capacity(100),
 			features: vec![],
 		});

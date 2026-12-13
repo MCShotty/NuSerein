@@ -126,6 +126,11 @@ pub enum Target {
 		form: Box<model::onboarding::Form>,
 		submission: Box<model::onboarding::Submission>,
 	},
+	AccountSessions {
+		user: Id,
+		request: u64,
+		logout: Box<model::account_settings::SessionLogout>,
+	},
 }
 impl Target {
 	pub fn from_command(command: &Command) -> Option<Self> {
@@ -189,6 +194,15 @@ impl Target {
 				form: form.clone(),
 				submission: submission.clone(),
 			}),
+			Command::AuthSessions {
+				user,
+				request,
+				logout: Some(logout),
+			} if logout.valid() => Some(Self::AccountSessions {
+				user: *user,
+				request: *request,
+				logout: Box::new(logout.clone()),
+			}),
 			_ => None,
 		}
 	}
@@ -241,16 +255,22 @@ impl Target {
 					result: Err(failure),
 				})
 			}
+			Self::AccountSessions { user, request, .. } => crate::Event::AuthSessions {
+				user,
+				request,
+				result: Err(failure),
+			},
 		}
 	}
-	pub fn guild(&self) -> Id {
+	pub fn guild(&self) -> Option<Id> {
 		match self {
 			Self::Admin { guild, .. }
 			| Self::Settings { guild, .. }
 			| Self::Delete { guild, .. }
 			| Self::Channel { guild, .. }
 			| Self::Community { guild, .. }
-			| Self::Onboarding { guild, .. } => *guild,
+			| Self::Onboarding { guild, .. } => Some(*guild),
+			Self::AccountSessions { .. } => None,
 		}
 	}
 	pub fn bytes(&self) -> usize {
@@ -263,6 +283,7 @@ impl Target {
 				form, submission, ..
 			} => onboarding_bytes(form, submission),
 			Self::Delete { .. } => 0,
+			Self::AccountSessions { logout, .. } => logout.bytes(),
 		}
 	}
 	fn allowed(&self, state: &State) -> bool {
@@ -301,6 +322,11 @@ impl Target {
 				form,
 				submission,
 			} => state.onboarding_mfa_allowed(*guild, *request, form, submission),
+			Self::AccountSessions {
+				user,
+				request,
+				logout,
+			} => state.auth_sessions_command_allowed(*user, *request, &Some((**logout).clone())),
 		}
 	}
 }
@@ -310,12 +336,24 @@ fn channel_action_bytes(action: &crate::channel_actions::Action) -> usize {
 	size_of_val(action)
 		+ match action {
 			C::Edit { before, after } => before.bytes() + after.bytes(),
-			C::PostRename(name)
-			| C::Duplicate { name }
-			| C::Create { name, .. }
-			| C::CreateThread { name, .. }
-			| C::CreatePrivateThread { name, .. }
-			| C::CreateCategory { name } => name.capacity(),
+			C::Create {
+				name, overwrites, ..
+			} => {
+				name.capacity() + overwrites.capacity() * size_of::<model::permissions::Overwrite>()
+			}
+			C::CreateThread {
+				name,
+				starter_message,
+				..
+			}
+			| C::CreatePrivateThread {
+				name,
+				starter_message,
+				..
+			} => name.capacity() + starter_message.as_ref().map_or(0, String::capacity),
+			C::PostRename(name) | C::Duplicate { name } | C::CreateCategory { name } => {
+				name.capacity()
+			}
 			C::PostTags(tags) => tags.capacity() * size_of::<Id>(),
 			C::Move { shifts, .. } => shifts.capacity() * size_of::<(Id, i32)>(),
 			C::Personal(change) => {
@@ -336,6 +374,7 @@ fn channel_action_bytes(action: &crate::channel_actions::Action) -> usize {
 			| C::PostPin(_)
 			| C::PostMute(_)
 			| C::PostNotifications(_)
+			| C::SyncCategoryPermissions
 			| C::Delete
 			| C::Mute(_)
 			| C::Notifications(_)

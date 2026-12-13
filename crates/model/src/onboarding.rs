@@ -63,11 +63,20 @@ pub struct PromptOption {
 	pub description: Option<String>,
 	/// Unicode emoji or a custom emoji name.
 	pub emoji: Option<String>,
+	/// Custom guild emoji snowflake when the option uses a custom guild emoji.
+	pub emoji_id: Option<Id>,
+	/// Whether the custom guild emoji is animated.
+	pub emoji_animated: bool,
 }
+/// Prompt widget style (`0` = Multiple Choice cards, `1` = Dropdown, `[documented]`).
+pub const PROMPT_TYPE_MULTIPLE_CHOICE: u8 = 0;
+pub const PROMPT_TYPE_DROPDOWN: u8 = 1;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Prompt {
 	pub id: Id,
 	pub title: String,
+	/// `0` = Multiple Choice, `1` = Dropdown (`[documented]`).
+	pub kind: u8,
 	pub single_select: bool,
 	pub required: bool,
 	/// Asked while joining. `false` prompts appear only in Channels & Roles → Customize.
@@ -312,11 +321,14 @@ mod tests {
 			title: "Option".into(),
 			description: None,
 			emoji: None,
+			emoji_id: None,
+			emoji_animated: false,
 		};
 		let onboarding = Onboarding {
 			prompts: vec![Prompt {
 				id: Id(1),
 				title: "Pick".into(),
+				kind: 0,
 				single_select: true,
 				required: true,
 				in_onboarding: true,
@@ -337,10 +349,13 @@ mod tests {
 			title: "Option".into(),
 			description: None,
 			emoji: None,
+			emoji_id: None,
+			emoji_animated: false,
 		};
 		let prompt = |id, in_onboarding, options| Prompt {
 			id: Id(id),
 			title: "Pick".into(),
+			kind: 0,
 			single_select: true,
 			required: true,
 			in_onboarding,

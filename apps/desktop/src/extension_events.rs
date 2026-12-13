@@ -172,6 +172,7 @@ mod tests {
 			embeds: Patch::Absent,
 			embeds_suppressed: Patch::Absent,
 			attachments: Patch::Absent,
+			call: Patch::Absent,
 		}
 	}
 

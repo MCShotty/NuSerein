@@ -4,7 +4,7 @@ use model::notification_preferences::Sound;
 use std::{
 	io::Cursor,
 	sync::{
-		Arc,
+		Arc, Mutex,
 		atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
 		mpsc::{self, SyncSender},
 	},
@@ -22,9 +22,42 @@ pub enum Source {
 	Clip(Arc<[f32]>, std::ops::Range<usize>),
 }
 
+type PendingCue = (u64, Source, u8);
+
+/// One replaceable pending cue and one wake token remain buffered while audio work runs.
+struct Worker {
+	latest: Arc<Mutex<Option<PendingCue>>>,
+	wake: SyncSender<()>,
+}
+
+fn spawn_worker_with(
+	generation: Arc<AtomicU64>,
+	status: Arc<AtomicU8>,
+	mut play: impl FnMut(u64, Source, u8, &Arc<AtomicU64>, &Arc<AtomicU8>) + Send + 'static,
+) -> std::io::Result<Worker> {
+	let (wake, receive) = mpsc::sync_channel::<()>(1);
+	let latest = Arc::new(Mutex::new(None::<PendingCue>));
+	let pending = latest.clone();
+	std::thread::Builder::new()
+		.name("serein-notification-audio".into())
+		.spawn(move || {
+			while receive.recv().is_ok() {
+				while let Some((request, sound, volume)) =
+					pending.lock().ok().and_then(|mut slot| slot.take())
+				{
+					if generation.load(Ordering::Acquire) != request {
+						continue;
+					}
+					play(request, sound, volume, &generation, &status);
+				}
+			}
+		})?;
+	Ok(Worker { latest, wake })
+}
+
 #[derive(Default)]
 pub struct Sounds {
-	send: Option<SyncSender<(u64, Source, u8)>>,
+	worker: Option<Worker>,
 	generation: Arc<AtomicU64>,
 	status: Arc<AtomicU8>,
 }
@@ -38,6 +71,11 @@ impl Sounds {
 	}
 	pub fn stop(&mut self) {
 		self.generation.fetch_add(1, Ordering::AcqRel);
+		if let Some(worker) = &self.worker
+			&& let Ok(mut slot) = worker.latest.lock()
+		{
+			*slot = None;
+		}
 		self.status.store(0, Ordering::Release);
 	}
 	pub fn play(&mut self, sound: Sound, volume: u8, ctx: &eframe::egui::Context) {
@@ -45,75 +83,77 @@ impl Sounds {
 	}
 	/// Replace playback with one source; a newer request or `stop` ends it.
 	pub fn play_source(&mut self, sound: Source, volume: u8, ctx: &eframe::egui::Context) {
-		if self.send.is_none() {
-			let (send, receive) = mpsc::sync_channel::<(u64, Source, u8)>(1);
-			let generation = self.generation.clone();
-			let status = self.status.clone();
+		if self.worker.is_none() {
 			let context = ctx.clone();
-			if std::thread::Builder::new()
-				.name("serein-notification-audio".into())
-				.spawn(move || {
-					while let Ok((request, sound, volume)) = receive.recv() {
-						if generation.load(Ordering::Acquire) != request {
-							continue;
-						}
-						let finished = Arc::new(AtomicBool::new(false));
-						match open(
-							sound,
-							volume,
-							generation.clone(),
-							request,
-							status.clone(),
-							finished.clone(),
-						) {
-							Ok((stream, duration)) => {
-								let deadline = Instant::now() + duration + Duration::from_secs(2);
-								while !finished.load(Ordering::Acquire) && Instant::now() < deadline
-								{
-									if generation.load(Ordering::Acquire) != request {
-										break;
-									}
-									std::thread::sleep(Duration::from_millis(20));
+			let Ok(worker) = spawn_worker_with(
+				self.generation.clone(),
+				self.status.clone(),
+				move |request, sound, volume, generation, status| {
+					let finished = Arc::new(AtomicBool::new(false));
+					match open(
+						sound,
+						volume,
+						generation.clone(),
+						request,
+						status.clone(),
+						finished.clone(),
+					) {
+						Ok((stream, duration)) => {
+							let deadline = Instant::now() + duration + Duration::from_secs(2);
+							while !finished.load(Ordering::Acquire) && Instant::now() < deadline {
+								if generation.load(Ordering::Acquire) != request {
+									break;
 								}
-								drop(stream);
-								if generation.load(Ordering::Acquire) == request {
-									let _ = status.compare_exchange(
-										1,
-										if finished.load(Ordering::Acquire) {
-											0
-										} else {
-											2
-										},
-										Ordering::AcqRel,
-										Ordering::Acquire,
-									);
-								}
+								std::thread::sleep(Duration::from_millis(20));
 							}
-							Err(()) => {
-								if generation.load(Ordering::Acquire) == request {
-									status.store(2, Ordering::Release);
-								}
+							drop(stream);
+							if generation.load(Ordering::Acquire) == request {
+								let _ = status.compare_exchange(
+									1,
+									if finished.load(Ordering::Acquire) {
+										0
+									} else {
+										2
+									},
+									Ordering::AcqRel,
+									Ordering::Acquire,
+								);
 							}
 						}
-						context.request_repaint();
+						Err(()) => {
+							if generation.load(Ordering::Acquire) == request {
+								status.store(2, Ordering::Release);
+							}
+						}
 					}
-				})
-				.is_err()
-			{
+					context.request_repaint();
+				},
+			) else {
 				self.status.store(2, Ordering::Release);
 				return;
-			}
-			self.send = Some(send);
+			};
+			self.worker = Some(worker);
 		}
+		self.enqueue(sound, volume);
+	}
+	fn enqueue(&mut self, sound: Source, volume: u8) {
 		let request = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
 		self.status.store(1, Ordering::Release);
-		if self
-			.send
-			.as_ref()
-			.expect("worker started")
-			.try_send((request, sound, volume))
-			.is_err()
-		{
+		let worker = self.worker.as_ref().expect("worker started");
+		if let Ok(mut slot) = worker.latest.lock() {
+			*slot = Some((request, sound, volume));
+		} else {
+			self.status.store(0, Ordering::Release);
+			return;
+		}
+		if matches!(
+			worker.wake.try_send(()),
+			Err(mpsc::TrySendError::Disconnected(_))
+		) {
+			if let Ok(mut slot) = worker.latest.lock() {
+				*slot = None;
+			}
+			self.worker = None;
 			self.status.store(0, Ordering::Release);
 		}
 	}
@@ -122,6 +162,50 @@ impl Drop for Sounds {
 	fn drop(&mut self) {
 		self.stop();
 	}
+}
+
+/// Synthesizes a short, bounded (<= 220 ms) dual-tone or tri-tone stereo cue off the UI thread.
+fn synthesize_cue(sound: Sound, rate: u32) -> Result<Vec<[f32; 2]>, ()> {
+	if !(8000..=192000).contains(&rate) {
+		return Err(());
+	}
+	// Each segment is (frequency_hz, duration_ms, peak_gain).
+	let notes: &[(f32, u32, f32)] = match sound {
+		Sound::PttActivate => &[(660.0, 45, 0.22), (880.0, 55, 0.24)],
+		Sound::PttDeactivate => &[(620.0, 45, 0.20), (440.0, 55, 0.18)],
+		Sound::Disconnect => &[(494.0, 65, 0.26), (370.0, 75, 0.24), (277.0, 80, 0.20)],
+		Sound::StreamStarted => &[(523.25, 55, 0.22), (659.25, 55, 0.24), (783.99, 85, 0.26)],
+		Sound::StreamEnded => &[(783.99, 55, 0.22), (587.33, 60, 0.20), (440.0, 80, 0.18)],
+		Sound::ViewerJoin => &[(587.33, 50, 0.20), (880.0, 70, 0.22)],
+		Sound::ViewerLeave => &[(783.99, 50, 0.18), (523.25, 70, 0.18)],
+		Sound::Moved => &[(440.0, 55, 0.22), (659.25, 65, 0.24), (587.33, 65, 0.22)],
+		Sound::StageInvite => &[(587.33, 60, 0.24), (739.99, 60, 0.25), (880.0, 90, 0.26)],
+		_ => return Err(()),
+	};
+	let total_ms: u32 = notes.iter().map(|(_, ms, _)| *ms).sum();
+	let total_frames = ((u64::from(rate) * u64::from(total_ms)) / 1000) as usize;
+	let mut out = Vec::with_capacity(total_frames.min(rate as usize));
+	for &(freq, ms, gain) in notes {
+		let frames = ((u64::from(rate) * u64::from(ms)) / 1000).max(1) as usize;
+		let attack = (frames / 8).max(1);
+		let release = (frames / 3).max(1);
+		for i in 0..frames {
+			let env = if i < attack {
+				i as f32 / attack as f32
+			} else if i + release >= frames {
+				(frames - i) as f32 / release as f32
+			} else {
+				1.0
+			};
+			let t = i as f32 / rate as f32;
+			let phase = 2.0 * std::f32::consts::PI * freq * t;
+			// Soft fundamental + gentle second harmonic for a warm notification tone.
+			let sample =
+				((phase.sin() * 0.82 + (phase * 2.0).sin() * 0.18) * gain * env).clamp(-1.0, 1.0);
+			out.push([sample, sample]);
+		}
+	}
+	if out.is_empty() { Err(()) } else { Ok(out) }
 }
 
 fn samples(sound: Sound, rate: u32, current: &impl Fn() -> bool) -> Result<Vec<[f32; 2]>, ()> {
@@ -142,6 +226,15 @@ fn samples(sound: Sound, rate: u32, current: &impl Fn() -> bool) -> Result<Vec<[
 		}
 		Sound::UserJoin => include_bytes!("../../../assets/sounds/discord/user-join.mp3"),
 		Sound::UserLeave => include_bytes!("../../../assets/sounds/discord/user-leave.mp3"),
+		Sound::PttActivate
+		| Sound::PttDeactivate
+		| Sound::Disconnect
+		| Sound::StreamStarted
+		| Sound::StreamEnded
+		| Sound::ViewerJoin
+		| Sound::ViewerLeave
+		| Sound::Moved
+		| Sound::StageInvite => return synthesize_cue(sound, rate),
 	};
 	if bytes.len() > 128 * 1024 || !(8000..=192000).contains(&rate) {
 		return Err(());
@@ -480,5 +573,93 @@ mod tests {
 		}
 		assert!(samples(Sound::Message, 48000, &|| false).is_err());
 		assert!(samples(Sound::Message, 0, &|| true).is_err());
+	}
+
+	#[test]
+	fn synthesized_wave_c_cues_are_distinct_bounded_and_finite() {
+		let wave_c = [
+			Sound::PttActivate,
+			Sound::PttDeactivate,
+			Sound::Disconnect,
+			Sound::StreamStarted,
+			Sound::StreamEnded,
+			Sound::ViewerJoin,
+			Sound::ViewerLeave,
+			Sound::Moved,
+			Sound::StageInvite,
+		];
+		for rate in [8000, 44100, 48000, 192000] {
+			let rendered: Vec<Vec<[f32; 2]>> = wave_c
+				.iter()
+				.map(|&cue| samples(cue, rate, &|| true).unwrap())
+				.collect();
+			for pcm in &rendered {
+				let seconds = pcm.len() as f64 / f64::from(rate);
+				assert!((0.05..=0.30).contains(&seconds), "cue duration {seconds}s");
+				assert!(
+					pcm.iter()
+						.flatten()
+						.all(|s| s.is_finite() && s.abs() <= 1.0)
+				);
+				assert!(pcm.iter().flatten().any(|s| s.abs() > 0.01));
+			}
+			// Activate/Deactivate, StreamStarted/Ended, and ViewerJoin/Leave must sound distinct.
+			assert_ne!(rendered[0], rendered[1]);
+			assert_ne!(rendered[3], rendered[4]);
+			assert_ne!(rendered[5], rendered[6]);
+		}
+		assert!(samples(Sound::PttActivate, 0, &|| true).is_err());
+	}
+
+	#[test]
+	fn rapid_back_to_back_cues_replace_pending_slot_without_dropping_latest() {
+		let (started_send, started_recv) = mpsc::sync_channel(1);
+		let (release_send, release_recv) = mpsc::sync_channel(1);
+		let (played_send, played_recv) = mpsc::channel();
+		let generation = Arc::new(AtomicU64::new(0));
+		let status = Arc::new(AtomicU8::new(0));
+		let mut first = true;
+		let worker = spawn_worker_with(
+			generation.clone(),
+			status.clone(),
+			move |request, sound, volume, _, _| {
+				if first {
+					first = false;
+					started_send.send(request).unwrap();
+					release_recv.recv_timeout(Duration::from_secs(3)).unwrap();
+				}
+				let cue = match sound {
+					Source::Cue(cue) => cue,
+					Source::Clip(..) => panic!("expected bundled cue"),
+				};
+				played_send.send((request, cue, volume)).unwrap();
+			},
+		)
+		.unwrap();
+		let mut sounds = Sounds {
+			worker: Some(worker),
+			generation,
+			status,
+		};
+		sounds.enqueue(Source::Cue(Sound::Message), 50);
+		assert_eq!(
+			started_recv.recv_timeout(Duration::from_secs(3)).unwrap(),
+			1
+		);
+		// Rapid back-to-back cues while cue 1 is active must keep the latest cue instead of dropping both.
+		sounds.enqueue(Source::Cue(Sound::Mute), 60);
+		sounds.enqueue(Source::Cue(Sound::Unmute), 70);
+		sounds.enqueue(Source::Cue(Sound::Deafen), 80);
+		sounds.enqueue(Source::Cue(Sound::Undeafen), 90);
+		release_send.send(()).unwrap();
+		let first_played = played_recv.recv_timeout(Duration::from_secs(3)).unwrap();
+		assert_eq!(first_played, (1, Sound::Message, 50));
+		let latest_played = played_recv.recv_timeout(Duration::from_secs(3)).unwrap();
+		assert_eq!(latest_played, (5, Sound::Undeafen, 90));
+		drop(sounds);
+		assert_eq!(
+			played_recv.recv_timeout(Duration::from_secs(3)),
+			Err(mpsc::RecvTimeoutError::Disconnected)
+		);
 	}
 }

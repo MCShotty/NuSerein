@@ -195,7 +195,8 @@ impl eframe::App for Preview {
 					result: Ok(()),
 				},
 				command @ (client_core::Command::Mentions { .. }
-				| client_core::Command::InboxAction { .. }) => self.inbox_demo.execute(&self.state, command),
+				| client_core::Command::InboxAction { .. }
+				| client_core::Command::UnreadPreview { .. }) => self.inbox_demo.execute(&self.state, command),
 				client_core::Command::ApplicationCommands {
 					channel,
 					guild,
@@ -1906,6 +1907,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 						} else {
 							model::Patch::Absent
 						},
+						features_mask: model::Patch::Absent,
 						default_message_notifications: model::Patch::Absent,
 						name: model::Patch::Absent,
 						icon: model::Patch::Absent,

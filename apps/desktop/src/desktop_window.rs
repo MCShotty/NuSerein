@@ -83,6 +83,19 @@ impl Desktop {
 				platform::tray::VoiceState::Unmuted
 			};
 			tray.set_voice_state(voice_state);
+			let tray_status = match self.messaging.own_presence.status {
+				model::PresenceStatus::Online => platform::tray::Presence::Online,
+				model::PresenceStatus::Idle => platform::tray::Presence::Idle,
+				model::PresenceStatus::DoNotDisturb => platform::tray::Presence::DoNotDisturb,
+				model::PresenceStatus::Invisible => platform::tray::Presence::Invisible,
+			};
+			tray.set_menu_state(platform::tray::MenuState {
+				muted,
+				deafened,
+				status: tray_status,
+				authenticated: !self.fixture_only
+					&& (self.state.demo || self.state.auth == super::AuthState::Authenticated),
+			});
 		}
 		if self.tray_window.hidden && !self.background_available() {
 			self.tray_window.show(ctx);

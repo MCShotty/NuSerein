@@ -4,7 +4,7 @@ mod source;
 #[path = "audio/streaming.rs"]
 mod streaming;
 #[path = "audio/stretch.rs"]
-mod stretch;
+pub(crate) mod stretch;
 use model::Attachment;
 #[cfg(any(test, all(debug_assertions, feature = "demo")))]
 use std::io::Cursor;
@@ -158,7 +158,7 @@ impl Audio {
 		)
 	}
 	/// Explicit listening in the recorder's Review phase. Shares the bounded decoder
-	/// and selected media output; no URL, temporary file or microphone is involved.
+	/// and selected speaker output; no URL, temporary file or microphone is involved.
 	pub fn start_review(
 		&mut self,
 		bytes: Arc<[u8]>,

@@ -1477,6 +1477,8 @@ mod tests {
 		message.reactions = Some(
 			(0..20)
 				.map(|id| model::Reaction {
+					count_details: Default::default(),
+					burst_colors: Vec::new(),
 					emoji: model::ReactionEmoji {
 						id: Some(Id(100 + id)),
 						name: Some("test".into()),
@@ -1798,7 +1800,8 @@ mod tests {
 			guild: None,
 			query: String::new(),
 			before: None,
-			oldest: false,
+			sort: model::SearchSort::Newest,
+			include_nsfw: false,
 			offset: 0,
 			total: None,
 			pin_before: None,
@@ -1915,6 +1918,8 @@ mod tests {
 					topic: "\u{e9}".repeat(1200),
 					slowmode: 5,
 					nsfw: false,
+					auto_archive_duration: None,
+					kind: None,
 					overwrites: vec![],
 					forum: None,
 					voice: None,
@@ -2054,6 +2059,7 @@ mod tests {
 			nick: None,
 			status: Some("online".into()),
 			custom_status: None,
+			custom_status_emoji: None,
 			clients: model::ClientPlatforms::default(),
 			activities: Vec::new(),
 		};
@@ -2210,7 +2216,8 @@ mod tests {
 			guild: Some(guild),
 			query: "secret".into(),
 			before: None,
-			oldest: false,
+			sort: model::SearchSort::Newest,
+			include_nsfw: false,
 			offset: 0,
 			total: Some(1),
 			pin_before: None,
@@ -2255,6 +2262,7 @@ mod tests {
 			nick: Some("Staff".into()),
 			status: None,
 			custom_status: None,
+			custom_status_emoji: None,
 			clients: model::ClientPlatforms::default(),
 			activities: Vec::new(),
 		}];
