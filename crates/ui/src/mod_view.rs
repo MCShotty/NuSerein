@@ -103,29 +103,35 @@ impl ModViewUi {
 		let mut member_action = None;
 		let has_child = self.actions.has_changes();
 		let mut content = |ui: &mut egui::Ui| {
+			let colors = crate::design::palette(ui);
+			ui.spacing_mut().item_spacing.y = 8.0;
 			ui.horizontal(|ui| {
-				ui.weak(crate::i18n::translate("mod-view-member-review"));
-				if ui
-					.add_enabled_ui(!state.server_admin.pending, |ui| {
-						crate::design::button(
-							ui,
-							"mod-view-refresh",
-							crate::design::ButtonKind::Outline,
-						)
-					})
-					.inner
+				ui.label(crate::design::eyebrow(
+					ui,
+					crate::i18n::translate("mod-view-member-review"),
+					colors.muted,
+				));
+				ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+					if crate::design::compact_button_enabled(
+						ui,
+						!state.server_admin.pending,
+						"mod-view-refresh",
+						crate::design::ButtonKind::Outline,
+					)
 					.clicked() && let Some(command) = self.open(state, guild, user)
-				{
-					commands.push(command);
-				}
+					{
+						commands.push(command);
+					}
+				});
 			});
 			if state.server_admin.pending {
 				ui.add(crate::design::Busy::new());
 			}
 			if let Some(error) = state.server_admin.error {
-				ui.colored_label(
-					crate::design::palette(ui).danger,
-					crate::i18n::translate_if_key(error),
+				crate::design::notice(
+					ui,
+					crate::design::Level::Error,
+					&crate::i18n::translate_if_key(error),
 				);
 			}
 			let Some(review) = state
@@ -143,209 +149,299 @@ impl ModViewUi {
 			};
 			let loading = state.server_admin.member_review_loading;
 			let member = &review.member;
-			ui.heading(member.nick.as_deref().unwrap_or(&member.user.name));
-			if let Some(username) = member.user.username.as_deref() {
-				ui.weak(format!("@{username} · {user}"));
-			} else {
-				ui.weak(crate::i18n::translate_args(
-					"mod-view-account-id",
-					&[("id", &user.to_string())],
-				));
-			}
-			if let Some(joined) = member
-				.joined_at
-				.and_then(|at| crate::local_time::discord_timestamp((at / 1000) as i64, b'f'))
-			{
-				ui.label(crate::i18n::translate_args(
-					"mod-view-joined-server",
-					&[("date", &joined)],
-				));
-			}
-			if let Some(created) = crate::local_time::discord_timestamp(
-				(((user.0 >> 22) + 1_420_070_400_000) / 1000) as i64,
-				b'f',
-			) {
-				ui.label(crate::i18n::translate_args(
-					"mod-view-account-created",
-					&[("date", &created)],
-				));
-			}
-			let join_method = crate::i18n::translate(member.join_source.map_or(
-				"mod-view-join-source-unknown",
-				|source| match source {
-					1 => "mod-view-join-source-bot",
-					2 => "mod-view-join-source-integration",
-					3 => "mod-view-join-source-discovery",
-					4 => "mod-view-join-source-hub",
-					5 => "mod-view-join-source-invite",
-					6 => "mod-view-join-source-custom-invite",
-					7 => "mod-view-join-source-application",
-					8 => "mod-view-join-source-linked-channel",
-					_ => "mod-view-join-source-unknown",
-				},
-			));
-			ui.label(crate::i18n::translate_args(
-				"mod-view-join-method",
-				&[("method", &join_method)],
-			));
-			ui.horizontal_wrapped(|ui| {
-				ui.label(crate::i18n::translate("mod-view-roles-label"));
-				if loading & REVIEW_ROLES != 0 {
-					ui.add(crate::design::Busy::new());
-				}
-
-				for role in state
-					.guild_roles(guild)
-					.unwrap_or_default()
-					.iter()
-					.filter(|role| member.roles.contains(&role.id))
-				{
-					ui.label(&role.name);
-				}
-				if member.roles.is_empty() {
-					ui.weak(crate::i18n::translate("mod-view-no-roles"));
-				}
-			});
+			egui::Frame::new()
+				.fill(colors.raised)
+				.stroke(egui::Stroke::new(1.0, colors.border))
+				.corner_radius(crate::design::RADIUS_CONTROL)
+				.inner_margin(12)
+				.show(ui, |ui| {
+					ui.set_width(ui.available_width());
+					ui.spacing_mut().item_spacing.y = 4.0;
+					ui.label(
+						crate::design::semibold(
+							ui,
+							member.nick.as_deref().unwrap_or(&member.user.name),
+							18.0,
+						)
+						.color(colors.text_strong),
+					);
+					if let Some(username) = member.user.username.as_deref() {
+						ui.label(
+							egui::RichText::new(format!("@{username} · {user}"))
+								.size(12.5)
+								.color(colors.muted),
+						);
+					} else {
+						ui.label(
+							egui::RichText::new(crate::i18n::translate_args(
+								"mod-view-account-id",
+								&[("id", &user.to_string())],
+							))
+							.size(12.5)
+							.color(colors.muted),
+						);
+					}
+					ui.add_space(4.0);
+					crate::design::card_divider(ui);
+					ui.add_space(4.0);
+					if let Some(joined) = member.joined_at.and_then(|at| {
+						crate::local_time::discord_timestamp((at / 1000) as i64, b'f')
+					}) {
+						ui.label(
+							egui::RichText::new(crate::i18n::translate_args(
+								"mod-view-joined-server",
+								&[("date", &joined)],
+							))
+							.size(13.0)
+							.color(colors.text),
+						);
+					}
+					if let Some(created) = crate::local_time::discord_timestamp(
+						(((user.0 >> 22) + 1_420_070_400_000) / 1000) as i64,
+						b'f',
+					) {
+						ui.label(
+							egui::RichText::new(crate::i18n::translate_args(
+								"mod-view-account-created",
+								&[("date", &created)],
+							))
+							.size(13.0)
+							.color(colors.text),
+						);
+					}
+					let join_method = crate::i18n::translate(member.join_source.map_or(
+						"mod-view-join-source-unknown",
+						|source| match source {
+							1 => "mod-view-join-source-bot",
+							2 => "mod-view-join-source-integration",
+							3 => "mod-view-join-source-discovery",
+							4 => "mod-view-join-source-hub",
+							5 => "mod-view-join-source-invite",
+							6 => "mod-view-join-source-custom-invite",
+							7 => "mod-view-join-source-application",
+							8 => "mod-view-join-source-linked-channel",
+							_ => "mod-view-join-source-unknown",
+						},
+					));
+					ui.label(
+						egui::RichText::new(crate::i18n::translate_args(
+							"mod-view-join-method",
+							&[("method", &join_method)],
+						))
+						.size(13.0)
+						.color(colors.text),
+					);
+					ui.add_space(4.0);
+					ui.horizontal_wrapped(|ui| {
+						ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+						ui.label(crate::design::eyebrow(
+							ui,
+							crate::i18n::translate("mod-view-roles-label"),
+							colors.muted,
+						));
+						if loading & REVIEW_ROLES != 0 {
+							ui.add(crate::design::Busy::new().size(13.0));
+						}
+						for role in state
+							.guild_roles(guild)
+							.unwrap_or_default()
+							.iter()
+							.filter(|role| member.roles.contains(&role.id))
+						{
+							let primary = role.colors().primary;
+							let dot = if primary != 0 {
+								egui::Color32::from_rgb(
+									(primary >> 16) as u8,
+									(primary >> 8) as u8,
+									primary as u8,
+								)
+							} else {
+								colors.muted
+							};
+							egui::Frame::new()
+								.fill(colors.chat)
+								.stroke(egui::Stroke::new(1.0, colors.border))
+								.corner_radius(crate::design::RADIUS_MICRO)
+								.inner_margin(egui::Margin::symmetric(6, 2))
+								.show(ui, |ui| {
+									ui.horizontal(|ui| {
+										ui.spacing_mut().item_spacing.x = 5.0;
+										let (d, _) = ui.allocate_exact_size(
+											egui::Vec2::splat(8.0),
+											egui::Sense::hover(),
+										);
+										ui.painter().circle_filled(d.center(), 4.0, dot);
+										ui.label(
+											egui::RichText::new(&role.name)
+												.size(12.0)
+												.color(colors.text_strong),
+										);
+									});
+								});
+						}
+						if member.roles.is_empty() {
+							ui.weak(crate::i18n::translate("mod-view-no-roles"));
+						}
+					});
+				});
 			let now = time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
 			if member.unusual_dm_until.is_some_and(|until| until > now) {
-				ui.label(crate::i18n::translate("mod-view-signal-unusual-dm"));
+				crate::design::notice(
+					ui,
+					crate::design::Level::Warning,
+					"mod-view-signal-unusual-dm",
+				);
 			}
 			if member.flags.is_some_and(|flags| flags & (1 << 7) != 0) {
-				ui.label(crate::i18n::translate("mod-view-signal-quarantined-name"));
+				crate::design::notice(
+					ui,
+					crate::design::Level::Warning,
+					"mod-view-signal-quarantined-name",
+				);
 			}
 			if member.flags.is_none() && member.unusual_dm_until.is_none() {
-				ui.weak(crate::i18n::translate("mod-view-no-safety-info"));
+				ui.label(
+					egui::RichText::new(crate::i18n::translate("mod-view-no-safety-info"))
+						.size(12.5)
+						.color(colors.muted),
+				);
 			}
-			ui.separator();
-			egui::CollapsingHeader::new(crate::i18n::translate("mod-view-recent-messages"))
-				.id_salt("mod-view-recent-messages")
-				.default_open(true)
+			crate::design::card_divider(ui);
+			egui::CollapsingHeader::new(
+				crate::design::semibold(
+					ui,
+					crate::i18n::translate("mod-view-recent-messages"),
+					14.0,
+				)
+				.color(colors.text_strong),
+			)
+			.id_salt("mod-view-recent-messages")
+			.default_open(true)
+			.show(ui, |ui| {
+				if crate::design::compact_button_enabled(
+					ui,
+					search_channel(state, guild).is_some(),
+					"mod-view-search-messages",
+					crate::design::ButtonKind::Outline,
+				)
+				.on_disabled_hover_text(crate::i18n::translate("mod-view-search-messages-disabled"))
+				.clicked()
+				{
+					jump = Some(Intent::Messages { guild, user });
+				}
+				if state.user_content_restriction(user).is_some() {
+					ui.weak(crate::i18n::translate(
+						"mod-view-messages-hidden-restricted",
+					));
+					return;
+				}
+				if loading & REVIEW_MESSAGES != 0 {
+					ui.horizontal(|ui| {
+						ui.add(crate::design::Busy::new());
+						ui.weak(crate::i18n::translate("mod-view-loading-messages"));
+					});
+				}
+				if let Some(error) = review.messages_error {
+					ui.weak(crate::i18n::translate_if_key(error));
+				}
+				if review.messages.is_empty()
+					&& review.messages_error.is_none()
+					&& loading & REVIEW_MESSAGES == 0
+				{
+					ui.weak(crate::i18n::translate("mod-view-no-recent-messages"));
+				}
+				for row in &review.messages {
+					if !state.can_view(row.channel) {
+						continue;
+					}
+					crate::design::card_divider(ui);
+					ui.weak(state.channel(row.channel).map_or_else(
+						|| crate::i18n::translate("mod-view-channel-fallback"),
+						|channel| channel.name.clone(),
+					));
+					ui.label(visible_excerpt(&row.excerpt));
+					if crate::design::text_action(ui, "mod-view-open-original").clicked() {
+						jump = Some(Intent::Original(format!(
+							"https://discord.com/channels/{guild}/{}/{}",
+							row.channel, row.id
+						)));
+					}
+				}
+			});
+			if state.guild_permission(guild, model::permissions::VIEW_AUDIT_LOG) {
+				egui::CollapsingHeader::new(
+					crate::design::semibold(
+						ui,
+						crate::i18n::translate("mod-view-recent-audit"),
+						14.0,
+					)
+					.color(colors.text_strong),
+				)
+				.id_salt("mod-view-recent-audit")
 				.show(ui, |ui| {
-					if ui
-						.add_enabled_ui(search_channel(state, guild).is_some(), |ui| {
-							crate::design::button(
-								ui,
-								"mod-view-search-messages",
-								crate::design::ButtonKind::Outline,
-							)
-						})
-						.inner
-						.on_disabled_hover_text(crate::i18n::translate(
-							"mod-view-search-messages-disabled",
-						))
-						.clicked()
+					if crate::design::compact_button_enabled(
+						ui,
+						!state.server_admin.pending,
+						"mod-view-open-audit-log",
+						crate::design::ButtonKind::Outline,
+					)
+					.clicked()
 					{
-						jump = Some(Intent::Messages { guild, user });
+						jump = Some(Intent::Audit { guild, user });
 					}
-					if state.user_content_restriction(user).is_some() {
-						ui.weak(crate::i18n::translate(
-							"mod-view-messages-hidden-restricted",
+					ui.weak(crate::i18n::translate("mod-view-audit-disclaimer"));
+					if let Some((oldest, newest)) = review.audit_window {
+						let date = |id: Id| {
+							crate::local_time::discord_timestamp(
+								(((id.0 >> 22) + 1_420_070_400_000) / 1000) as i64,
+								b'f',
+							)
+							.unwrap_or_else(|| id.to_string())
+						};
+						ui.weak(crate::i18n::translate_args(
+							"mod-view-audit-window",
+							&[("oldest", &date(oldest)), ("newest", &date(newest))],
 						));
-						return;
 					}
-					if loading & REVIEW_MESSAGES != 0 {
+					if loading & REVIEW_AUDIT != 0 {
 						ui.horizontal(|ui| {
 							ui.add(crate::design::Busy::new());
-							ui.weak(crate::i18n::translate("mod-view-loading-messages"));
+							ui.weak(crate::i18n::translate("mod-view-loading-audit"));
 						});
 					}
-					if let Some(error) = review.messages_error {
+					if let Some(error) = review.audit_error {
 						ui.weak(crate::i18n::translate_if_key(error));
 					}
-					if review.messages.is_empty()
-						&& review.messages_error.is_none()
-						&& loading & REVIEW_MESSAGES == 0
+					if review.audit.is_empty()
+						&& review.audit_error.is_none()
+						&& loading & REVIEW_AUDIT == 0
 					{
-						ui.weak(crate::i18n::translate("mod-view-no-recent-messages"));
+						ui.weak(crate::i18n::translate("mod-view-no-audit-entries"));
 					}
-					for row in &review.messages {
-						if !state.can_view(row.channel) {
-							continue;
-						}
-						ui.separator();
-						ui.weak(state.channel(row.channel).map_or_else(
-							|| crate::i18n::translate("mod-view-channel-fallback"),
-							|channel| channel.name.clone(),
+					for entry in &review.audit {
+						crate::design::card_divider(ui);
+						ui.label(crate::i18n::translate_if_key(
+							crate::server_audit_log::action_text(entry.action),
 						));
-						ui.label(visible_excerpt(&row.excerpt));
-						if crate::design::text_action(ui, "mod-view-open-original").clicked() {
-							jump = Some(Intent::Original(format!(
-								"https://discord.com/channels/{guild}/{}/{}",
-								row.channel, row.id
-							)));
+						if let Some(actor) = entry.actor {
+							ui.weak(crate::i18n::translate_args(
+								"mod-view-audit-moderator",
+								&[("actor", &actor.to_string())],
+							));
+						}
+						if let Some(at) = crate::local_time::discord_timestamp(
+							(((entry.id.0 >> 22) + 1_420_070_400_000) / 1000) as i64,
+							b'f',
+						) {
+							ui.weak(at);
+						}
+						if let Some(reason) = &entry.reason {
+							ui.label(reason);
 						}
 					}
 				});
-			if state.guild_permission(guild, model::permissions::VIEW_AUDIT_LOG) {
-				egui::CollapsingHeader::new(crate::i18n::translate("mod-view-recent-audit"))
-					.id_salt("mod-view-recent-audit")
-					.show(ui, |ui| {
-						if ui
-							.add_enabled_ui(!state.server_admin.pending, |ui| {
-								crate::design::button(
-									ui,
-									"mod-view-open-audit-log",
-									crate::design::ButtonKind::Outline,
-								)
-							})
-							.inner
-							.clicked()
-						{
-							jump = Some(Intent::Audit { guild, user });
-						}
-						ui.weak(crate::i18n::translate("mod-view-audit-disclaimer"));
-						if let Some((oldest, newest)) = review.audit_window {
-							let date = |id: Id| {
-								crate::local_time::discord_timestamp(
-									(((id.0 >> 22) + 1_420_070_400_000) / 1000) as i64,
-									b'f',
-								)
-								.unwrap_or_else(|| id.to_string())
-							};
-							ui.weak(crate::i18n::translate_args(
-								"mod-view-audit-window",
-								&[("oldest", &date(oldest)), ("newest", &date(newest))],
-							));
-						}
-						if loading & REVIEW_AUDIT != 0 {
-							ui.horizontal(|ui| {
-								ui.add(crate::design::Busy::new());
-								ui.weak(crate::i18n::translate("mod-view-loading-audit"));
-							});
-						}
-						if let Some(error) = review.audit_error {
-							ui.weak(crate::i18n::translate_if_key(error));
-						}
-						if review.audit.is_empty()
-							&& review.audit_error.is_none()
-							&& loading & REVIEW_AUDIT == 0
-						{
-							ui.weak(crate::i18n::translate("mod-view-no-audit-entries"));
-						}
-						for entry in &review.audit {
-							ui.separator();
-							ui.label(crate::i18n::translate_if_key(
-								crate::server_audit_log::action_text(entry.action),
-							));
-							if let Some(actor) = entry.actor {
-								ui.weak(crate::i18n::translate_args(
-									"mod-view-audit-moderator",
-									&[("actor", &actor.to_string())],
-								));
-							}
-							if let Some(at) = crate::local_time::discord_timestamp(
-								(((entry.id.0 >> 22) + 1_420_070_400_000) / 1000) as i64,
-								b'f',
-							) {
-								ui.weak(at);
-							}
-							if let Some(reason) = &entry.reason {
-								ui.label(reason);
-							}
-						}
-					});
 			}
-			ui.separator();
+			crate::design::card_divider(ui);
 			let available = !state.server_admin.pending && !state.server_admin.needs_refresh;
 			if state.can_edit_guild_nickname(guild, user) {
 				let actual = member.nick.as_deref().unwrap_or_default();
@@ -359,7 +455,11 @@ impl ModViewUi {
 				}
 				let conflict = self.nickname_baseline.as_deref() != Some(actual);
 				if conflict {
-					crate::design::hint(ui, "mod-nickname-conflict");
+					crate::design::notice(
+						ui,
+						crate::design::Level::Warning,
+						"mod-nickname-conflict",
+					);
 					ui.label(crate::i18n::translate_args(
 						"mod-nickname-current",
 						&[(
@@ -381,42 +481,52 @@ impl ModViewUi {
 						}
 					});
 				}
-				ui.horizontal(|ui| {
-					ui.add(
-						egui::TextEdit::singleline(&mut self.nickname)
-							.char_limit(32)
-							.hint_text(crate::i18n::translate("mod-view-nickname-hint")),
-					);
-					if ui
-						.add_enabled_ui(available && !conflict && self.nickname != actual, |ui| {
-							crate::design::button(
-								ui,
-								"mod-view-save-nickname",
-								crate::design::ButtonKind::Primary,
-							)
-						})
-						.inner
-						.clicked()
-					{
-						member_action = Some(server_admin::Action::SetNickname {
-							user,
-							nick: self.nickname.clone(),
-						});
-					}
-				});
+				crate::design::input(
+					ui,
+					egui::TextEdit::singleline(&mut self.nickname)
+						.align(egui::Align2::LEFT_CENTER)
+						.char_limit(32)
+						.hint_text(crate::i18n::translate("mod-view-nickname-hint")),
+				);
+				if crate::design::compact_button_enabled(
+					ui,
+					available && !conflict && self.nickname != actual,
+					"mod-view-save-nickname",
+					crate::design::ButtonKind::Primary,
+				)
+				.clicked()
+				{
+					member_action = Some(server_admin::Action::SetNickname {
+						user,
+						nick: self.nickname.clone(),
+					});
+				}
 			}
 			if review
 				.roles
 				.iter()
 				.any(|role| state.can_edit_member_role(guild, user, role.role.id))
 			{
-				ui.add_enabled_ui(available, |ui| {
-					ui.menu_button(crate::i18n::translate("mod-view-edit-roles"), |ui| {
-						ui.add(
-							egui::TextEdit::singleline(&mut self.role_search)
-								.char_limit(100)
-								.hint_text(crate::i18n::translate("mod-view-search-roles")),
+				let trigger = crate::design::compact_button_enabled(
+					ui,
+					available,
+					"mod-view-edit-roles",
+					crate::design::ButtonKind::Outline,
+				);
+				egui::Popup::menu(&trigger)
+					.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+					.show(|ui| {
+						ui.set_min_width(220.0);
+						crate::design::search_input(
+							ui,
+							("mod-view-role-search", guild, user),
+							&mut self.role_search,
+							"mod-view-search-roles",
 						);
+						if self.role_search.chars().count() > 100 {
+							self.role_search = self.role_search.chars().take(100).collect();
+						}
+						ui.add_space(6.0);
 						let query = self.role_search.to_lowercase();
 						egui::ScrollArea::vertical()
 							.max_height(180.0)
@@ -436,8 +546,7 @@ impl ModViewUi {
 									}
 								}
 							});
-					})
-				});
+					});
 			}
 			self.actions.show_actions(ui, state, guild, user, commands);
 		};

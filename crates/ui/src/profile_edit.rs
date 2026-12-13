@@ -552,21 +552,25 @@ impl Editor {
 		ui.add_space(16.0);
 		egui::Frame::new()
 			.fill(colors.base)
-			.corner_radius(8)
-			.inner_margin(egui::Margin::symmetric(12, 8))
+			.stroke(egui::Stroke::new(1.0, colors.border))
+			.corner_radius(design::RADIUS_CONTROL)
+			.inner_margin(egui::Margin::symmetric(12, 10))
 			.show(ui, |ui| {
 				ui.set_width(ui.available_width());
 				ui.vertical(|ui| {
-					ui.spacing_mut().item_spacing.x = 12.0;
+					ui.spacing_mut().item_spacing = egui::vec2(12.0, 8.0);
 					if state.own_profile.saving {
-						ui.add(crate::design::Busy::new().size(14.0));
-						ui.label(
-							egui::RichText::new(crate::i18n::translate(
-								"profile-edit-show-saving-profile",
-							))
-							.size(13.0)
-							.color(colors.muted),
-						);
+						ui.horizontal(|ui| {
+							ui.spacing_mut().item_spacing.x = 8.0;
+							ui.add(crate::design::Busy::new().size(14.0));
+							ui.label(
+								egui::RichText::new(crate::i18n::translate(
+									"profile-edit-show-saving-profile",
+								))
+								.size(13.0)
+								.color(colors.muted),
+							);
+						});
 					} else if self.saved {
 						ui.horizontal_wrapped(|ui| {
 							crate::icons::inline(
@@ -999,9 +1003,13 @@ fn form(
 		Some(&crate::i18n::translate("profile-banner-hint")),
 		|ui| {
 			ui.horizontal_wrapped(|ui| {
-				if ui
-					.add_enabled(nitro && !choosing, egui::Button::new("Change banner"))
-					.clicked()
+				if design::compact_button_enabled(
+					ui,
+					nitro && !choosing,
+					"Change banner",
+					design::ButtonKind::Outline,
+				)
+				.clicked()
 				{
 					action = Some(AvatarAction::PickBanner);
 				}
@@ -1018,10 +1026,7 @@ fn form(
 	);
 	let mut custom_theme = draft.theme.is_some();
 	ui.add_enabled_ui(nitro || custom_theme, |ui| {
-		if ui
-			.checkbox(&mut custom_theme, "Customize profile theme")
-			.changed()
-		{
+		if design::switch(ui, "Customize profile theme", None, &mut custom_theme).changed() {
 			draft.theme =
 				custom_theme.then_some(profile.theme_colors.unwrap_or([0x5865f2, 0x232428]));
 		}

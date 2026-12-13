@@ -719,11 +719,12 @@ pub(super) fn option_card(
 				colors.border
 			},
 		))
-		.corner_radius(8)
+		.corner_radius(design::RADIUS_CONTROL)
 		.inner_margin(egui::Margin::symmetric(12, 10))
 		.show(ui, |ui| {
 			ui.set_width(ui.available_width());
 			ui.horizontal(|ui| {
+				ui.spacing_mut().item_spacing.x = 10.0;
 				if let Some(id) = emoji_id
 					&& let Some(image) = avatars
 						.and_then(|a| a.custom_emoji(ui.ctx(), id, emoji_animated, 22.0, demo))
@@ -738,6 +739,9 @@ pub(super) fn option_card(
 					// Leave room for the check mark so grid cells wrap instead of overflowing.
 					ui.set_max_width((ui.available_width() - 28.0).max(48.0));
 					ui.spacing_mut().item_spacing.y = 2.0;
+					if detail.is_none() {
+						ui.add_space(7.0);
+					}
 					ui.add(
 						egui::Label::new(design::medium(ui, title, 14.5).color(colors.text_strong))
 							.wrap(),
@@ -749,6 +753,8 @@ pub(super) fn option_card(
 							)
 							.wrap(),
 						);
+					} else {
+						ui.add_space(7.0);
 					}
 				});
 				ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -767,6 +773,7 @@ pub(super) fn option_card(
 			egui::Sense::hover()
 		},
 	);
+	design::focus_outline(ui, &response, design::RADIUS_CONTROL);
 	response.widget_info(|| {
 		egui::WidgetInfo::selected(
 			if single_select {

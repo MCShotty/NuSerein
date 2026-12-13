@@ -167,24 +167,26 @@ pub fn show_with_controls(
 		return None;
 	}
 	let mut action = None;
+	let colors = crate::design::palette(ui);
 	ui.horizontal_wrapped(|ui| {
-		ui.style_mut()
-			.text_styles
-			.insert(egui::TextStyle::Button, egui::FontId::proportional(14.0));
-		ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-		ui.spacing_mut().button_padding = egui::vec2(6.0, 3.0);
+		ui.style_mut().text_styles.insert(
+			egui::TextStyle::Button,
+			egui::FontId::new(13.0, egui::FontFamily::Name("medium".into())),
+		);
+		ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
+		ui.spacing_mut().button_padding = egui::vec2(7.0, 3.0);
 		ui.spacing_mut().interact_size.y = 28.0;
 		let Some(reactions) = reactions else {
 			ui.weak(crate::i18n::translate(
 				"reactions-show-reactions-unavailable",
 			));
-			if ui
-				.add_enabled(
-					enabled,
-					egui::Button::new(crate::i18n::translate("reactions-show-reload-reactions"))
-						.small(),
-				)
-				.clicked()
+			if crate::design::compact_button_enabled(
+				ui,
+				enabled,
+				&crate::i18n::translate("reactions-show-reload-reactions"),
+				crate::design::ButtonKind::Outline,
+			)
+			.clicked()
 			{
 				action = Some(Action::Reload);
 			}
@@ -194,7 +196,6 @@ pub fn show_with_controls(
 			ui.visuals_mut().disabled_alpha = 1.0;
 		}
 		for reaction in reactions {
-			let colors = crate::design::palette(ui);
 			let has_burst = reaction.has_burst();
 			let burst_only = has_burst && reaction.normal_count() == 0;
 			let burst_color = burst_accent(reaction);
@@ -207,11 +208,11 @@ pub fn show_with_controls(
 			let button =
 				reaction_button(ui.ctx(), media.0, &reaction.emoji, reaction.count, media.1);
 			let fill = if has_burst {
-				burst_color.gamma_multiply(if reaction.me_burst { 0.28 } else { 0.14 })
+				burst_color.gamma_multiply(if reaction.me_burst { 0.28 } else { 0.16 })
 			} else if reaction.me {
-				colors.accent.gamma_multiply(0.14)
+				colors.accent.gamma_multiply(0.16)
 			} else {
-				colors.raised
+				crate::design::message_card_fill(ui, colors.raised)
 			};
 			let stroke = if has_burst {
 				egui::Stroke::new(
@@ -221,7 +222,7 @@ pub fn show_with_controls(
 			} else if reaction.me {
 				egui::Stroke::new(1.0, colors.accent)
 			} else {
-				egui::Stroke::new(1.0, colors.border)
+				crate::design::message_card_stroke(ui)
 			};
 			let toggle_adds = if burst_only {
 				!reaction.me_burst
@@ -235,9 +236,9 @@ pub fn show_with_controls(
 				button
 					.fill(fill)
 					.stroke(stroke)
-					.gap(4.0)
+					.gap(5.0)
 					.min_size(egui::vec2(0.0, 28.0))
-					.corner_radius(6)
+					.corner_radius(crate::design::RADIUS_CONTROL)
 					.selected(mine),
 			);
 			if has_burst {
@@ -245,6 +246,7 @@ pub fn show_with_controls(
 				let dot = egui::pos2(response.rect.right() - 4.5, response.rect.top() + 4.5);
 				ui.painter().circle_filled(dot, 2.5, burst_color);
 			}
+			crate::design::focus_outline(ui, &response, crate::design::RADIUS_CONTROL);
 			response.widget_info(|| {
 				egui::WidgetInfo::selected(egui::Role::Button, response.enabled(), mine, &label)
 			});
@@ -272,15 +274,15 @@ pub fn show_with_controls(
 						&& !response.context_menu_opened()
 						&& egui::Tooltip::should_show_tooltip(&response, false),
 				)
-				.gap(4.0)
+				.gap(6.0)
 				.width(width)
 				.interactable(false)
 				.frame(
 					egui::Frame::popup(ui.style())
-						.fill(colors.base)
+						.fill(colors.raised)
 						.stroke(egui::Stroke::new(1.0, colors.border))
-						.inner_margin(12)
-						.corner_radius(6),
+						.inner_margin(egui::Margin::symmetric(12, 10))
+						.corner_radius(crate::design::RADIUS_OVERLAY),
 				);
 			tooltip.show(|ui| {
 				ui.set_width(width - 24.0);
@@ -289,25 +291,25 @@ pub fn show_with_controls(
 						Some(id) => Some(
 							media
 								.0
-								.custom_image(ui.ctx(), id, 52.0, media.1)
-								.unwrap_or_else(|| crate::emoji::blank(ui.ctx(), 52.0)),
+								.custom_image(ui.ctx(), id, 40.0, media.1)
+								.unwrap_or_else(|| crate::emoji::blank(ui.ctx(), 40.0)),
 						),
 						// The full-size raster matches message artwork; the atlas cell bridges it.
 						None => crate::emoji::lookup(&reaction.emoji.label())
-							.and_then(|cell| media.0.unicode_image(ui.ctx(), cell, 52.0))
+							.and_then(|cell| media.0.unicode_image(ui.ctx(), cell, 40.0))
 							.or_else(|| {
-								crate::emoji::image(ui.ctx(), &reaction.emoji.label(), 52.0)
+								crate::emoji::image(ui.ctx(), &reaction.emoji.label(), 40.0)
 							}),
 					} {
 						ui.add(image);
 					} else {
 						ui.label(
 							egui::RichText::new(reaction.emoji.label())
-								.size(26.0)
+								.size(24.0)
 								.color(colors.text_strong),
 						);
 					}
-					ui.add_space(8.0);
+					ui.add_space(10.0);
 					ui.vertical(|ui| {
 						let summary = if let Some(value) = matching
 							&& !value.users.is_empty()
@@ -339,7 +341,7 @@ pub fn show_with_controls(
 						};
 						ui.add(
 							egui::Label::new(
-								egui::RichText::new(summary).size(15.0).color(colors.text),
+								egui::RichText::new(summary).size(13.5).color(colors.text),
 							)
 							.wrap(),
 						);
@@ -411,18 +413,25 @@ pub fn show_with_controls(
 			}
 		}
 		if can_open_picker && !writing && !refreshing {
-			let colors = crate::design::palette(ui);
 			let label = crate::i18n::translate("reactions-add-inline");
 			let (rect, response) =
 				ui.allocate_exact_size(egui::vec2(32.0, 28.0), egui::Sense::click());
 			let hot = response.hovered() || response.has_focus();
 			ui.painter().rect(
 				rect,
-				6,
-				if hot { colors.hover } else { colors.raised },
-				egui::Stroke::new(1.0, if hot { colors.muted } else { colors.border }),
+				crate::design::RADIUS_CONTROL,
+				crate::design::message_card_fill(
+					ui,
+					if hot { colors.hover } else { colors.raised },
+				),
+				if hot {
+					egui::Stroke::new(1.0, colors.muted)
+				} else {
+					crate::design::message_card_stroke(ui)
+				},
 				egui::StrokeKind::Inside,
 			);
+			crate::design::focus_outline(ui, &response, crate::design::RADIUS_CONTROL);
 			crate::icons::paint(
 				ui.painter(),
 				crate::icons::Icon::Plus,
@@ -453,30 +462,60 @@ pub fn show_frozen(
 	if reactions.is_none_or(<[Reaction]>::is_empty) {
 		return;
 	}
+	let colors = crate::design::palette(ui);
 	ui.horizontal_wrapped(|ui| {
-		ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-		ui.spacing_mut().button_padding = egui::vec2(6.0, 3.0);
-		ui.spacing_mut().interact_size.y = 26.0;
+		ui.style_mut().text_styles.insert(
+			egui::TextStyle::Button,
+			egui::FontId::new(13.0, egui::FontFamily::Name("medium".into())),
+		);
+		ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
+		ui.spacing_mut().button_padding = egui::vec2(7.0, 3.0);
+		ui.spacing_mut().interact_size.y = 28.0;
 		ui.visuals_mut().disabled_alpha = 1.0;
 		for reaction in reactions.unwrap_or_default() {
-			let label = format!("{} {}", reaction.emoji.label(), reaction.count);
+			let has_burst = reaction.has_burst();
+			let burst_color = burst_accent(reaction);
+			let mine = reaction.me || reaction.me_burst;
+			let label = if has_burst {
+				format!("✦ {} {}", reaction.emoji.label(), reaction.count)
+			} else {
+				format!("{} {}", reaction.emoji.label(), reaction.count)
+			};
 			let button =
 				reaction_button(ui.ctx(), media.0, &reaction.emoji, reaction.count, media.1);
+			let fill = if has_burst {
+				burst_color.gamma_multiply(if reaction.me_burst { 0.28 } else { 0.16 })
+			} else if reaction.me {
+				colors.accent.gamma_multiply(0.16)
+			} else {
+				crate::design::message_card_fill(ui, colors.raised)
+			};
+			let stroke = if has_burst {
+				egui::Stroke::new(
+					if reaction.me_burst { 1.5 } else { 1.0 },
+					burst_color.gamma_multiply(if reaction.me_burst { 0.95 } else { 0.6 }),
+				)
+			} else if reaction.me {
+				egui::Stroke::new(1.0, colors.accent)
+			} else {
+				crate::design::message_card_stroke(ui)
+			};
 			let response = ui.add_enabled(
 				false,
 				button
-					.gap(4.0)
-					.min_size(egui::vec2(0.0, 26.0))
-					.corner_radius(6)
-					.selected(reaction.me || reaction.me_burst),
+					.fill(fill)
+					.stroke(stroke)
+					.gap(5.0)
+					.min_size(egui::vec2(0.0, 28.0))
+					.corner_radius(crate::design::RADIUS_CONTROL)
+					.selected(mine),
 			);
+			if has_burst {
+				let dot = egui::pos2(response.rect.right() - 4.5, response.rect.top() + 4.5);
+				ui.painter().circle_filled(dot, 2.5, burst_color);
+			}
 			response.widget_info(|| {
-				egui::WidgetInfo::selected(
-					egui::Role::Button,
-					false,
-					reaction.me || reaction.me_burst,
-					&label,
-				)
+				egui::WidgetInfo::selected(egui::Role::Button, false, mine, &label)
 			});
 		}
 	});
@@ -516,7 +555,7 @@ pub fn quick_button(
 	if reacted || response.hovered() || response.has_focus() {
 		ui.painter().rect_filled(
 			rect,
-			6,
+			crate::design::RADIUS_CONTROL,
 			if reacted {
 				colors.selected
 			} else {
@@ -524,6 +563,7 @@ pub fn quick_button(
 			},
 		);
 	}
+	crate::design::focus_outline(ui, &response, crate::design::RADIUS_CONTROL);
 	let size = if response.hovered() && ui.is_enabled() {
 		22.0
 	} else {

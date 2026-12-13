@@ -78,14 +78,12 @@ impl Controls {
 	) -> bool {
 		let trigger = ui
 			.push_id((channel, message), |ui| {
-				ui.add_enabled_ui(enabled, |ui| {
-					design::button(
-						ui,
-						&i18n::translate("inbox-remind"),
-						design::ButtonKind::Outline,
-					)
-				})
-				.inner
+				design::compact_button_enabled(
+					ui,
+					enabled,
+					&i18n::translate("inbox-remind"),
+					design::ButtonKind::Outline,
+				)
 			})
 			.inner;
 		let ctx = ui.ctx();
@@ -695,9 +693,7 @@ impl MessagingUi {
 		if eased < 1.0 {
 			ctx.request_repaint();
 		}
-		// Grow subtly out of the top-right trigger edge while keeping inner content crisp.
-		let animated_width = (width * (0.94 + 0.06 * eased)).max(1.0);
-		let animated_left = left + (width - animated_width);
+		// Slide subtly down with opacity while keeping fixed width so layout never reflows mid-frame.
 		// A click on an enabled icon is that icon's own toggle, not an outside click.
 		let clicked_trigger = any_click
 			&& pointer.is_some_and(|pos| {
@@ -709,7 +705,7 @@ impl MessagingUi {
 		let area = egui::Area::new(egui::Id::unique("mentions-inbox"))
 			.order(egui::Order::Foreground)
 			.fixed_pos(egui::pos2(
-				animated_left,
+				left,
 				top - (1.0 - eased) * POPOVER_ENTRANCE_SLIDE,
 			))
 			.constrain(true)
@@ -717,11 +713,11 @@ impl MessagingUi {
 			.show(ctx, |ui| {
 				ui.multiply_opacity(0.85 + 0.15 * eased);
 				egui::Frame::popup(ui.style())
-					.inner_margin(12)
-					.corner_radius(8)
+					.inner_margin(14)
+					.corner_radius(design::RADIUS_OVERLAY)
 					.show(ui, |ui| {
-						ui.set_width((animated_width - 24.0).max(1.0));
-						ui.set_max_height((height - 24.0).max(1.0));
+						ui.set_width((width - 28.0).max(1.0));
+						ui.set_max_height((height - 28.0).max(1.0));
 						let colors = design::palette(ui);
 						let saved = self.inbox_controls.tab == Tab::Saved;
 						ui.horizontal(|ui| {
@@ -753,7 +749,7 @@ impl MessagingUi {
 							)
 							.on_hover_text(i18n::translate("inbox-description"));
 						});
-						ui.add_space(4.0);
+						ui.add_space(6.0);
 						let selected = Tab::ALL
 							.iter()
 							.position(|tab| *tab == self.inbox_controls.tab)
@@ -772,15 +768,21 @@ impl MessagingUi {
 							}
 							changed_tab = true;
 						}
-						ui.add_space(4.0);
-						ui.add(
-							egui::TextEdit::singleline(&mut self.inbox_controls.filter)
-								.desired_width(f32::INFINITY)
-								.char_limit(128)
-								.hint_text(i18n::translate("inbox-filter")),
+						ui.add_space(8.0);
+						design::search_input(
+							ui,
+							"inbox-filter",
+							&mut self.inbox_controls.filter,
+							"inbox-filter",
 						);
+						if self.inbox_controls.filter.chars().count() > 128 {
+							self.inbox_controls.filter =
+								self.inbox_controls.filter.chars().take(128).collect();
+						}
+						ui.add_space(6.0);
 						let prev_mentions_filter = self.inbox_controls.mentions_filter(self.guild);
 						ui.horizontal_wrapped(|ui| {
+							ui.spacing_mut().item_spacing = egui::vec2(14.0, 6.0);
 							ui.checkbox(
 								&mut self.inbox_controls.include_muted,
 								i18n::translate("inbox-include-muted"),
@@ -806,24 +808,47 @@ impl MessagingUi {
 						{
 							load = Some((None, next_mentions_filter));
 						}
-						ui.separator();
+						ui.add_space(4.0);
+						design::card_divider(ui);
+						ui.add_space(6.0);
 						let footer = self.inbox_controls.tab != Tab::Unread || state.inbox.stale;
 						// Leave room for the refresh/paging footer below the scrolling list.
 						let list_height =
-							(ui.available_height() - if footer { 72.0 } else { 0.0 }).max(96.0);
+							(ui.available_height() - if footer { 56.0 } else { 0.0 }).max(96.0);
 						egui::ScrollArea::vertical()
 							.id_salt("inbox-items")
 							.auto_shrink([false, true])
 							.max_height(list_height)
 							.show(ui, |ui| {
 								let colors = design::palette(ui);
+								ui.spacing_mut().item_spacing.y = 8.0;
 								if state.inbox.loading {
-									ui.add(crate::design::Busy::new());
-									ui.label(i18n::translate("inbox-loading"));
+									ui.horizontal(|ui| {
+										ui.spacing_mut().item_spacing.x = 8.0;
+										ui.add(crate::design::Busy::new());
+										ui.label(
+											egui::RichText::new(i18n::translate("inbox-loading"))
+												.size(13.0)
+												.color(colors.muted),
+										);
+									});
 								}
 								if let Some(error) = state.inbox.error {
-									ui.colored_label(colors.danger, error);
+									design::notice(ui, design::Level::Error, error);
 								}
+								let item_card =
+									|ui: &mut egui::Ui, add: &mut dyn FnMut(&mut egui::Ui)| {
+										egui::Frame::new()
+											.fill(colors.chat)
+											.stroke(egui::Stroke::new(1.0, colors.border))
+											.corner_radius(design::RADIUS_CONTROL)
+											.inner_margin(egui::Margin::symmetric(10, 8))
+											.show(ui, |ui| {
+												ui.set_width(ui.available_width());
+												ui.spacing_mut().item_spacing.y = 6.0;
+												add(ui);
+											});
+									};
 								let mut shown = 0;
 								match self.inbox_controls.tab {
 									Tab::Unread => {
@@ -845,191 +870,223 @@ impl MessagingUi {
 										let shown_rows = &rows[..rows
 											.len()
 											.min(client_core::read_state::INBOX_PAGE_LIMIT)];
-										if !shown_rows.is_empty()
-											&& ui
-												.add_enabled_ui(
-													shown_rows.iter().any(|channel| {
-														state.can_mark_channel_read(channel.id)
-													}),
-													|ui| {
-														design::button(
-															ui,
-															&i18n::translate(
-																"inbox-mark-shown-read",
-															),
-															design::ButtonKind::Outline,
-														)
-													},
-												)
-												.inner
-												.clicked()
-										{
-											mark_page = Some(
-												shown_rows
-													.iter()
-													.map(|channel| channel.id)
-													.collect::<Vec<_>>(),
-											);
+										if !shown_rows.is_empty() {
+											let can_mark_any = shown_rows.iter().any(|channel| {
+												state.can_mark_channel_read(channel.id)
+											});
+											if design::compact_button_enabled(
+												ui,
+												can_mark_any,
+												&i18n::translate("inbox-mark-shown-read"),
+												design::ButtonKind::Outline,
+											)
+											.clicked()
+											{
+												mark_page = Some(
+													shown_rows
+														.iter()
+														.map(|channel| channel.id)
+														.collect::<Vec<_>>(),
+												);
+											}
 										}
 										for &channel in shown_rows {
 											shown += 1;
-											let expanded = self
-												.inbox_controls
-												.expanded_unread
-												.contains(&channel.id);
-											ui.horizontal(|ui| {
-												if icons::button(
-													ui,
-													if expanded {
-														icons::Icon::ChevronDown
-													} else {
-														icons::Icon::ChevronRight
-													},
-													22.0,
-													&i18n::translate("inbox-toggle-preview"),
-												)
-												.clicked()
-												{
-													if expanded {
-														self.inbox_controls
-															.expanded_unread
-															.retain(|id| *id != channel.id);
-													} else {
-														if self.inbox_controls.expanded_unread.len()
-															>= client_core::inbox::MAX_PREVIEW_CHANNELS
-														{
+											item_card(ui, &mut |ui| {
+												let expanded = self
+													.inbox_controls
+													.expanded_unread
+													.contains(&channel.id);
+												ui.horizontal(|ui| {
+													if icons::button(
+														ui,
+														if expanded {
+															icons::Icon::ChevronDown
+														} else {
+															icons::Icon::ChevronRight
+														},
+														22.0,
+														&i18n::translate("inbox-toggle-preview"),
+													)
+													.clicked()
+													{
+														if expanded {
 															self.inbox_controls
 																.expanded_unread
-																.remove(0);
-														}
-														self.inbox_controls
-															.expanded_unread
-															.push(channel.id);
-														if !state
-															.inbox
-															.unread_previews
-															.contains_key(&channel.id) && state
-															.inbox
-															.preview_loading
-															.is_none_or(|(c, _)| c != channel.id)
-														{
-															preview_request = Some(channel.id);
-														}
-													}
-												}
-												place(ui, state, channel);
-											});
-											if let Some(error) = state.read_state.status(channel.id)
-											{
-												dialog::notice(ui, dialog::Level::Warning, error);
-											}
-											if expanded {
-												ui.indent(("unread-preview", channel.id), |ui| {
-													if state
-														.inbox
-														.preview_loading
-														.is_some_and(|(c, _)| c == channel.id)
-													{
-														ui.horizontal(|ui| {
-															ui.add(crate::design::Busy::new());
-															ui.weak(i18n::translate(
-																"inbox-loading",
-															));
-														});
-													} else if let Some(entry) =
-														state.inbox.unread_previews.get(&channel.id)
-													{
-														if let Some(err) = entry.error {
-															ui.horizontal(|ui| {
-																ui.colored_label(
-																	colors.danger,
-																	err,
-																);
-																if design::button(
-																	ui,
-																	&i18n::translate(
-																		"inbox-refresh",
-																	),
-																	design::ButtonKind::Outline,
-																)
-																.clicked()
-																{
-																	preview_request =
-																		Some(channel.id);
-																}
-															});
-														} else if entry.messages.is_empty() {
-															ui.weak(i18n::translate(
-																"inbox-preview-empty",
-															));
+																.retain(|id| *id != channel.id);
 														} else {
-															for message in entry
-																.messages
-																.iter()
-																.take(client_core::inbox::MAX_PREVIEW_MESSAGES)
+															if self
+																.inbox_controls
+																.expanded_unread
+																.len()
+																>= client_core::inbox::MAX_PREVIEW_CHANNELS
 															{
-																ui.push_id(
-																	("unread-msg", message.id),
-																	|ui| {
-																		preview(
-																			ui,
-																			state,
-																			&mut self.inbox_controls,
-																			&mut self.avatars,
-																			&mut self.profile,
-																			&mut opening_link,
-																			&mut channel_ref,
-																			message,
-																		);
-																	},
-																);
-																ui.add_space(4.0);
+																self.inbox_controls
+																	.expanded_unread
+																	.remove(0);
+															}
+															self.inbox_controls
+																.expanded_unread
+																.push(channel.id);
+															if !state
+																.inbox
+																.unread_previews
+																.contains_key(&channel.id) && state
+																.inbox
+																.preview_loading
+																.is_none_or(|(c, _)| {
+																	c != channel.id
+																}) {
+																preview_request = Some(channel.id);
 															}
 														}
-													} else if ui
-														.small_button(i18n::translate(
-															"inbox-load-preview",
-														))
-														.clicked()
+													}
+													place(ui, state, channel);
+												});
+												if let Some(error) =
+													state.read_state.status(channel.id)
+												{
+													dialog::notice(
+														ui,
+														dialog::Level::Warning,
+														error,
+													);
+												}
+												if expanded {
+													ui.indent(
+														("unread-preview", channel.id),
+														|ui| {
+															if state
+																.inbox
+																.preview_loading
+																.is_some_and(|(c, _)| {
+																	c == channel.id
+																}) {
+																ui.horizontal(|ui| {
+																	ui.spacing_mut()
+																		.item_spacing
+																		.x = 8.0;
+																	ui.add(
+																		crate::design::Busy::new(),
+																	);
+																	ui.label(
+																		egui::RichText::new(
+																			i18n::translate(
+																				"inbox-loading",
+																			),
+																		)
+																		.size(13.0)
+																		.color(colors.muted),
+																	);
+																});
+															} else if let Some(entry) = state
+																.inbox
+																.unread_previews
+																.get(&channel.id)
+															{
+																if let Some(err) = entry.error {
+																	ui.horizontal_wrapped(|ui| {
+																		ui.spacing_mut()
+																			.item_spacing = egui::vec2(6.0, 6.0);
+																		ui.colored_label(
+																			colors.danger,
+																			err,
+																		);
+																		if design::compact_button(
+																			ui,
+																			&i18n::translate(
+																				"inbox-refresh",
+																			),
+																			design::ButtonKind::Outline,
+																		)
+																		.clicked()
+																		{
+																			preview_request =
+																				Some(channel.id);
+																		}
+																	});
+																} else if entry.messages.is_empty()
+																{
+																	ui.weak(i18n::translate(
+																		"inbox-preview-empty",
+																	));
+																} else {
+																	for message in entry
+																		.messages
+																		.iter()
+																		.take(client_core::inbox::MAX_PREVIEW_MESSAGES)
+																	{
+																		ui.push_id(
+																			(
+																				"unread-msg",
+																				message.id,
+																			),
+																			|ui| {
+																				preview(
+																					ui,
+																					state,
+																					&mut self.inbox_controls,
+																					&mut self.avatars,
+																					&mut self.profile,
+																					&mut opening_link,
+																					&mut channel_ref,
+																					message,
+																				);
+																			},
+																		);
+																		ui.add_space(4.0);
+																	}
+																}
+															} else if design::compact_button(
+																ui,
+																&i18n::translate(
+																	"inbox-load-preview",
+																),
+																design::ButtonKind::Outline,
+															)
+															.clicked()
+															{
+																preview_request = Some(channel.id);
+															}
+														},
+													);
+												}
+												ui.horizontal_wrapped(|ui| {
+													ui.spacing_mut().item_spacing =
+														egui::vec2(6.0, 6.0);
+													ui.style_mut().wrap_mode =
+														Some(egui::TextWrapMode::Extend);
+													if design::compact_button(
+														ui,
+														&i18n::translate("inbox-open-conversation"),
+														design::ButtonKind::Outline,
+													)
+													.clicked()
 													{
-														preview_request = Some(channel.id);
+														open =
+															Some((channel.guild, channel.id, None));
+													}
+													if design::compact_button_enabled(
+														ui,
+														state.can_mark_channel_read(channel.id),
+														&i18n::translate("inbox-mark-read"),
+														design::ButtonKind::Neutral,
+													)
+													.clicked()
+													{
+														mark_read = Some(channel.id);
 													}
 												});
-												ui.add_space(4.0);
-											}
-											ui.horizontal_wrapped(|ui| {
-												ui.style_mut().wrap_mode =
-													Some(egui::TextWrapMode::Extend);
-												if design::button(
-													ui,
-													&i18n::translate("inbox-open-conversation"),
-													design::ButtonKind::Outline,
-												)
-												.clicked()
-												{
-													open = Some((channel.guild, channel.id, None));
-												}
-												if ui
-													.add_enabled_ui(
-														state.can_mark_channel_read(channel.id),
-														|ui| {
-															design::button(
-																ui,
-																&i18n::translate("inbox-mark-read"),
-																design::ButtonKind::Neutral,
-															)
-														},
-													)
-													.inner
-													.clicked()
-												{
-													mark_read = Some(channel.id);
-												}
 											});
-											ui.separator();
 										}
 										if total > shown {
-											ui.weak(i18n::translate("inbox-more-unread"));
+											ui.label(
+												egui::RichText::new(i18n::translate(
+													"inbox-more-unread",
+												))
+												.size(12.5)
+												.color(colors.muted),
+											);
 										}
 									}
 									Tab::Mentions => {
@@ -1043,71 +1100,67 @@ impl MessagingUi {
 												continue;
 											};
 											shown += 1;
-											place(ui, state, channel);
-											ui.push_id(("mention-msg", message.id), |ui| {
-												preview(
-													ui,
-													state,
-													&mut self.inbox_controls,
-													&mut self.avatars,
-													&mut self.profile,
-													&mut opening_link,
-													&mut channel_ref,
-													message,
-												);
-											});
-											ui.add_space(4.0);
-											ui.horizontal_wrapped(|ui| {
-												ui.style_mut().wrap_mode =
-													Some(egui::TextWrapMode::Extend);
-												if design::button(
-													ui,
-													&i18n::translate("inbox-open-message"),
-													design::ButtonKind::Outline,
-												)
-												.clicked()
-												{
-													open = Some((
-														channel.guild,
-														channel.id,
-														Some(message.id),
-													));
-												}
-												if ui
-													.add_enabled_ui(!state.inbox.loading, |ui| {
-														design::button(
-															ui,
-															&i18n::translate("inbox-dismiss"),
-															design::ButtonKind::Neutral,
-														)
-													})
-													.inner
+											item_card(ui, &mut |ui| {
+												place(ui, state, channel);
+												ui.push_id(("mention-msg", message.id), |ui| {
+													preview(
+														ui,
+														state,
+														&mut self.inbox_controls,
+														&mut self.avatars,
+														&mut self.profile,
+														&mut opening_link,
+														&mut channel_ref,
+														message,
+													);
+												});
+												ui.horizontal_wrapped(|ui| {
+													ui.spacing_mut().item_spacing =
+														egui::vec2(6.0, 6.0);
+													ui.style_mut().wrap_mode =
+														Some(egui::TextWrapMode::Extend);
+													if design::compact_button(
+														ui,
+														&i18n::translate("inbox-open-message"),
+														design::ButtonKind::Outline,
+													)
 													.clicked()
-												{
-													action = Some(Action::Dismiss {
-														channel: channel.id,
-														message: message.id,
-													});
-												}
-												if ui
-													.add_enabled_ui(!state.inbox.loading, |ui| {
-														design::button(
-															ui,
-															&i18n::translate("inbox-bookmark"),
-															design::ButtonKind::Outline,
-														)
-													})
-													.inner
+													{
+														open = Some((
+															channel.guild,
+															channel.id,
+															Some(message.id),
+														));
+													}
+													if design::compact_button_enabled(
+														ui,
+														!state.inbox.loading,
+														&i18n::translate("inbox-dismiss"),
+														design::ButtonKind::Neutral,
+													)
 													.clicked()
-												{
-													action = Some(Action::Save {
-														channel: channel.id,
-														message: message.id,
-														due_at: None,
-													});
-												}
+													{
+														action = Some(Action::Dismiss {
+															channel: channel.id,
+															message: message.id,
+														});
+													}
+													if design::compact_button_enabled(
+														ui,
+														!state.inbox.loading,
+														&i18n::translate("inbox-bookmark"),
+														design::ButtonKind::Outline,
+													)
+													.clicked()
+													{
+														action = Some(Action::Save {
+															channel: channel.id,
+															message: message.id,
+															due_at: None,
+														});
+													}
+												});
 											});
-											ui.separator();
 										}
 									}
 									Tab::Saved => {
@@ -1119,81 +1172,78 @@ impl MessagingUi {
 														.allows(state, row, self.guild)
 												}) {
 												shown += 1;
-												place(ui, state, channel);
-												if let Some(message) = &saved.body {
-													ui.push_id(("saved-msg", message.id), |ui| {
-														preview(
-															ui,
-															state,
-															&mut self.inbox_controls,
-															&mut self.avatars,
-															&mut self.profile,
-															&mut opening_link,
-															&mut channel_ref,
-															message,
+												item_card(ui, &mut |ui| {
+													place(ui, state, channel);
+													if let Some(message) = &saved.body {
+														ui.push_id(
+															("saved-msg", message.id),
+															|ui| {
+																preview(
+																	ui,
+																	state,
+																	&mut self.inbox_controls,
+																	&mut self.avatars,
+																	&mut self.profile,
+																	&mut opening_link,
+																	&mut channel_ref,
+																	message,
+																);
+															},
 														);
-													});
-													ui.add_space(4.0);
-												} else {
-													ui.weak(i18n::translate(
-														"inbox-message-unavailable",
-													));
-												}
-												if let Some(due) = saved.due_at.and_then(|at| {
-													crate::local_time::discord_timestamp(
-														(at / 1_000_000_000) as i64,
-														b'f',
-													)
-												}) {
-													ui.weak(due);
-												}
-												ui.horizontal_wrapped(|ui| {
-													ui.style_mut().wrap_mode =
-														Some(egui::TextWrapMode::Extend);
-													if design::button(
-														ui,
-														&i18n::translate("inbox-open-message"),
-														design::ButtonKind::Outline,
-													)
-													.clicked()
-													{
-														open = Some((
-															channel.guild,
-															channel.id,
-															Some(saved.message),
+													} else {
+														ui.weak(i18n::translate(
+															"inbox-message-unavailable",
 														));
 													}
-													if ui
-														.add_enabled_ui(
-															!state.inbox.loading,
-															|ui| {
-																design::button(
-																	ui,
-																	&i18n::translate(
-																		"inbox-unsave",
-																	),
-																	design::ButtonKind::Neutral,
-																)
-															},
+													if let Some(due) = saved.due_at.and_then(|at| {
+														crate::local_time::discord_timestamp(
+															(at / 1_000_000_000) as i64,
+															b'f',
 														)
-														.inner
-														.clicked()
-													{
-														action = Some(Action::Unsave {
-															channel: saved.channel,
-															message: saved.message,
-														});
+													}) {
+														ui.weak(due);
 													}
+													ui.horizontal_wrapped(|ui| {
+														ui.spacing_mut().item_spacing =
+															egui::vec2(6.0, 6.0);
+														ui.style_mut().wrap_mode =
+															Some(egui::TextWrapMode::Extend);
+														if design::compact_button(
+															ui,
+															&i18n::translate("inbox-open-message"),
+															design::ButtonKind::Outline,
+														)
+														.clicked()
+														{
+															open = Some((
+																channel.guild,
+																channel.id,
+																Some(saved.message),
+															));
+														}
+														if design::compact_button_enabled(
+															ui,
+															!state.inbox.loading,
+															&i18n::translate("inbox-unsave"),
+															design::ButtonKind::Neutral,
+														)
+														.clicked()
+														{
+															action = Some(Action::Unsave {
+																channel: saved.channel,
+																message: saved.message,
+															});
+														}
+														reminder_open |=
+															self.inbox_controls.reminder_picker(
+																ui,
+																(saved.channel, saved.message),
+																saved.due_at.is_some(),
+																!state.inbox.loading,
+																&mut action,
+															);
+													});
 												});
-												reminder_open |=
-													self.inbox_controls.reminder_picker(
-														ui,
-														(saved.channel, saved.message),
-														saved.due_at.is_some(),
-														!state.inbox.loading,
-														&mut action,
-													);
-												ui.separator();
 											} else if self.inbox_controls.filter.is_empty()
 												&& !self.inbox_controls.guild_only && state
 												.channel(saved.channel)
@@ -1201,58 +1251,64 @@ impl MessagingUi {
 													!state.can_read_history(channel.id)
 												}) {
 												shown += 1;
-												ui.weak(i18n::translate(
-													"inbox-message-unavailable",
-												));
-												if ui
-													.add_enabled_ui(!state.inbox.loading, |ui| {
-														design::button(
-															ui,
-															&i18n::translate("inbox-unsave"),
-															design::ButtonKind::Neutral,
-														)
-													})
-													.inner
+												item_card(ui, &mut |ui| {
+													ui.weak(i18n::translate(
+														"inbox-message-unavailable",
+													));
+													if design::compact_button_enabled(
+														ui,
+														!state.inbox.loading,
+														&i18n::translate("inbox-unsave"),
+														design::ButtonKind::Neutral,
+													)
 													.clicked()
-												{
-													action = Some(Action::Unsave {
-														channel: saved.channel,
-														message: saved.message,
-													});
-												}
+													{
+														action = Some(Action::Unsave {
+															channel: saved.channel,
+															message: saved.message,
+														});
+													}
+												});
 											}
 										}
 									}
 								}
 								if shown == 0 && !state.inbox.loading && state.inbox.error.is_none()
 								{
-									ui.label(i18n::translate(
-										if self.inbox_controls.loaded(state) {
+									design::empty_state(
+										ui,
+										if saved {
+											icons::Icon::Bookmark
+										} else {
+											icons::Icon::Inbox
+										},
+										&i18n::translate(if self.inbox_controls.loaded(state) {
 											"inbox-empty"
 										} else {
 											"inbox-refresh-needed"
-										},
-									));
+										}),
+										"",
+									);
 								}
 							});
 						if footer {
-							ui.separator();
+							ui.add_space(4.0);
+							design::card_divider(ui);
+							ui.add_space(4.0);
 							ui.horizontal_wrapped(|ui| {
+								ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
 								if state.inbox.stale {
 									ui.weak(i18n::translate("inbox-refresh-needed"));
 								}
 								let enabled = state.can_load_mentions() && !state.inbox.loading;
 								if self.inbox_controls.tab != Tab::Unread
-									&& ui
-										.add_enabled_ui(enabled, |ui| {
-											design::button(
-												ui,
-												&i18n::translate("inbox-refresh"),
-												design::ButtonKind::Outline,
-											)
-										})
-										.inner
-										.clicked()
+									&& design::compact_button_enabled(
+										ui,
+										enabled,
+										&i18n::translate("inbox-refresh"),
+										design::ButtonKind::Outline,
+									)
+									.clicked()
 								{
 									if self.inbox_controls.tab == Tab::Saved {
 										action = Some(Action::Saved);
@@ -1264,19 +1320,13 @@ impl MessagingUi {
 									}
 								}
 								if self.inbox_controls.tab == Tab::Mentions
-									&& ui
-										.add_enabled_ui(
-											enabled && state.inbox.next.is_some(),
-											|ui| {
-												design::button(
-													ui,
-													&i18n::translate("inbox-older"),
-													design::ButtonKind::Neutral,
-												)
-											},
-										)
-										.inner
-										.clicked()
+									&& design::compact_button_enabled(
+										ui,
+										enabled && state.inbox.next.is_some(),
+										&i18n::translate("inbox-older"),
+										design::ButtonKind::Neutral,
+									)
+									.clicked()
 								{
 									load = Some((
 										state.inbox.next,

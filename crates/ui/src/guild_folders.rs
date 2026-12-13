@@ -604,6 +604,7 @@ impl MessagingUi {
 								if open { 0 } else { count },
 								colors.base,
 							);
+							design::focus_outline(ui, &response, 11);
 							let default_name =
 								crate::i18n::translate("guild-folders-server-folder");
 							let name = folder.name.as_deref().unwrap_or(&default_name);
@@ -637,6 +638,23 @@ impl MessagingUi {
 						}
 					};
 					response.context_menu(|ui| {
+						let menu_item = |ui: &mut egui::Ui, enabled: bool, text: String| {
+							ui.add_enabled(
+								enabled,
+								egui::Button::new(text)
+									.frame_when_inactive(false)
+									.min_size(egui::vec2(ui.available_width(), 30.0)),
+							)
+						};
+						let selectable_menu_item =
+							|ui: &mut egui::Ui, selected: bool, text: String| {
+								ui.add(
+									egui::Button::new(text)
+										.selected(selected)
+										.frame_when_inactive(selected)
+										.min_size(egui::vec2(ui.available_width(), 30.0)),
+								)
+							};
 						if let Item::Server(id) = item {
 							ui.set_width(design::clamped_popup_width(ui.ctx(), 232.0));
 							// The invite dialog belongs to the active server, so choosing it
@@ -682,14 +700,12 @@ impl MessagingUi {
 								.map_or(&[][..], |folder| folder.guild_ids.as_slice());
 							self.server_menu.folder_read_item(ui, state, guilds);
 							self.server_menu.folder_mute_item(ui, state, guilds);
-							if ui
-								.add_enabled(
-									!self.folder_ui.expanded.is_empty(),
-									egui::Button::new(crate::i18n::translate(
-										"guild-folders-close-all",
-									)),
-								)
-								.clicked()
+							if menu_item(
+								ui,
+								!self.folder_ui.expanded.is_empty(),
+								crate::i18n::translate("guild-folders-close-all"),
+							)
+							.clicked()
 							{
 								self.folder_ui.close_all();
 								self.expanded_folders.clear();
@@ -697,25 +713,28 @@ impl MessagingUi {
 							}
 							ui.separator();
 						}
-						if ui
-							.add_enabled(
-								!state.folders_pending,
-								egui::Button::new(crate::i18n::translate(
-									"guild-folders-server-folders-refresh-folders-from-discord",
-								)),
-							)
-							.clicked()
+						if menu_item(
+							ui,
+							!state.folders_pending,
+							crate::i18n::translate(
+								"guild-folders-server-folders-refresh-folders-from-discord",
+							),
+						)
+						.clicked()
 						{
 							refresh = true;
 							ui.close();
 						}
 						ui.add_enabled_ui(enabled, |ui| match item {
 							Item::Folder(id) => {
-								if ui
-									.button(crate::i18n::translate(
+								if menu_item(
+									ui,
+									true,
+									crate::i18n::translate(
 										"guild-folders-server-folders-folder-name-and-color",
-									))
-									.clicked()
+									),
+								)
+								.clicked()
 								{
 									if let Some(f) = state
 										.guild_folders
@@ -731,11 +750,14 @@ impl MessagingUi {
 									}
 									ui.close();
 								}
-								if ui
-									.button(crate::i18n::translate(
+								if menu_item(
+									ui,
+									true,
+									crate::i18n::translate(
 										"guild-folders-server-folders-ungroup-servers",
-									))
-									.clicked()
+									),
+								)
+								.clicked()
 								{
 									change = Some(Edit::Dissolve(id));
 									ui.close();
@@ -752,23 +774,24 @@ impl MessagingUi {
 												s.folders.iter().find(|f| f.guild_ids.contains(&id))
 											})
 											.and_then(|f| f.id);
-										if ui
-											.selectable_label(
-												in_folder.is_none(),
-												crate::i18n::translate(
-													"guild-folders-server-folders-move-outside-folders",
-												),
-											)
-											.clicked()
+										if selectable_menu_item(
+											ui,
+											in_folder.is_none(),
+											crate::i18n::translate(
+												"guild-folders-server-folders-move-outside-folders",
+											),
+										)
+										.clicked()
 										{
 											change = Some(Edit::Outside(id));
 											ui.close();
 										}
-										if ui
-											.button(crate::i18n::translate(
-												"guild-folders-move-new-folder",
-											))
-											.clicked()
+										if menu_item(
+											ui,
+											true,
+											crate::i18n::translate("guild-folders-move-new-folder"),
+										)
+										.clicked()
 										{
 											change = Some(Edit::NewFolder(id));
 											ui.close();
@@ -796,12 +819,12 @@ impl MessagingUi {
 												ui.separator();
 											}
 											for (fid, fname) in existing {
-												if ui
-													.selectable_label(
-														in_folder == Some(fid),
-														&fname,
-													)
-													.clicked()
+												if selectable_menu_item(
+													ui,
+													in_folder == Some(fid),
+													fname,
+												)
+												.clicked()
 												{
 													change = Some(Edit::Drop(
 														item,
@@ -820,7 +843,7 @@ impl MessagingUi {
 									),
 									|ui| {
 										for guild in state.guilds.iter().filter(|g| g.id != id) {
-											if ui.button(&guild.name).clicked() {
+											if menu_item(ui, true, guild.name.clone()).clicked() {
 												change = Some(Edit::Drop(
 													item,
 													Item::Server(guild.id),

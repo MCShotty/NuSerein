@@ -1193,7 +1193,7 @@ impl MessagingUi {
 				cancel_edit = icons::button(
 					ui,
 					icons::Icon::Close,
-					22.0,
+					26.0,
 					&crate::i18n::translate("lib-ime-updates-text-cancel-edit"),
 				)
 				.clicked();
@@ -1233,7 +1233,7 @@ impl MessagingUi {
 				if icons::button(
 					ui,
 					icons::Icon::Close,
-					22.0,
+					26.0,
 					&crate::i18n::translate("lib-ime-updates-text-cancel-reply"),
 				)
 				.clicked()
@@ -1550,404 +1550,432 @@ impl MessagingUi {
 			// The cap and the input form one block: undo the automatic vertical item gap.
 			ui.add_space(-ui.spacing().item_spacing.y);
 		}
-		design::glass_frame(ui, colors.raised, egui::Margin::symmetric(10, 6))
-			.corner_radius(if cap_top.is_some() {
-				egui::CornerRadius {
-					nw: 0,
-					ne: 0,
-					sw: 8,
-					se: 8,
-				}
-			} else {
-				egui::CornerRadius::same(8)
-			})
-			.show(ui, |ui| {
-				// Outer frame bounds for the autocomplete popout: undo the inner margin and
-				// include the reply/edit cap so the popout never covers it.
-				let composer_anchor = egui::Rect::from_min_max(
-					egui::pos2(
-						ui.max_rect().left() - 10.0,
-						cap_top.unwrap_or(ui.max_rect().top() - 6.0),
-					),
-					egui::pos2(ui.max_rect().right() + 10.0, ui.max_rect().top()),
-				);
-				if !editing_here && (self.attachment.is_some() || self.attachment_loading > 0) {
-					self.attachment_tray(
-						ui,
-						state.can_send(channel),
-						upload_limit,
-						state
-							.can_attach(channel)
-							.then_some((state.generation, channel)),
-					);
-				}
-				// Tall drafts stack the actions in bottom-aligned columns so the text keeps the
-				// width. Last pass's visible draft height decides.
-				let stack_id = composer_id.with("stacked-actions");
-				let (stacked, draft_height) = ctx
-					.data(|d| d.get_temp::<(bool, f32)>(stack_id))
-					.unwrap_or_default();
-				let column = |ui: &mut egui::Ui, add: &mut dyn FnMut(&mut egui::Ui)| {
-					if stacked {
-						ui.allocate_ui_with_layout(
-							egui::vec2(28.0, draft_height),
-							egui::Layout::bottom_up(egui::Align::Center),
-							|ui| {
-								ui.spacing_mut().item_spacing.y = 4.0;
-								add(ui);
-							},
-						);
-					} else {
-						add(ui);
+		let composer_focused = ui.memory(|m| m.has_focus(composer_id));
+		let mut composer_frame =
+			design::glass_frame(ui, colors.raised, egui::Margin::symmetric(10, 6)).corner_radius(
+				if cap_top.is_some() {
+					egui::CornerRadius {
+						nw: 0,
+						ne: 0,
+						sw: design::RADIUS_CONTROL,
+						se: design::RADIUS_CONTROL,
 					}
-				};
-				ui.horizontal(|ui| {
-					ui.spacing_mut().item_spacing.x = 8.0;
-					column(ui, &mut |ui| {
-						// An active application command shows its app in place of the attach button.
-						let attach = if !editing_here
-							&& self
-								.slash_commands
-								.composer_badge(ui, state, &mut self.avatars)
-						{
-							None
-						} else {
-							Some(
-								ui.add_enabled_ui(
-									can_attach || can_create_poll || self.voice_messages.available,
-									|ui| {
-										icons::button(
-											ui,
-											icons::Icon::Attach,
-											28.0,
-											&crate::i18n::translate(
-												"lib-ime-updates-text-attach-files",
-											),
-										)
-									},
-								)
-								.inner
-								.on_hover_text(crate::i18n::translate(
-									"lib-ime-updates-text-choose-drop-or-paste-files-ctrl-cmd-option-v-up",
-								)),
-							)
-						};
-						if !editing_here {
-							self.extensions.composer_menu(ui, state);
-						}
-						if let Some(attach) = attach {
-							egui::Popup::menu(&attach)
-								.id(attach.id.with(("composer-add", state.generation, channel)))
-								.show(|ui| {
-									ui.set_min_width(200.0);
-									ui.spacing_mut().button_padding = egui::vec2(8.0, 6.0);
-									// Discord-style rows: the glyph follows the row's text colour, so it dims when disabled.
-									let item = |icon: icons::Icon, key: &str| {
-										egui::Button::new((
-											egui::Atom::paint(
-												egui::Vec2::splat(18.0),
-												move |ui, args| {
-													icons::paint(
-														ui.painter(),
-														icon,
-														args.rect,
-														args.fallback_text_color,
-													);
-												},
-											),
-											crate::i18n::translate(key),
-										))
-									};
-									if ui
-										.add_enabled(
-											can_attach,
-											item(
-												icons::Icon::File,
-												"lib-ime-updates-text-attach-files",
-											),
-										)
-										.clicked()
-									{
-										self.attach_requested = true;
-										ui.close();
-									}
-									if self.voice_messages.config.is_some()
-										&& ui
-											.add_enabled(
-												self.voice_messages.available
-													&& !editing_here && self.attachment.is_none()
-													&& !self.upload_busy,
-												item(icons::Icon::Microphone, "voice-message-menu"),
-											)
-											.clicked()
-									{
-										self.voice_messages.open(state, channel);
-										ui.close();
-									}
-									if ui
-										.add_enabled(
-											can_create_poll,
-											item(
-												icons::Icon::ChartBar,
-												"lib-ime-updates-text-create-a-poll",
-											),
-										)
-										.clicked()
-									{
-										self.poll_creator.open(state, channel);
-										ui.close();
-									}
-								});
-						}
-					});
-					ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-						ui.spacing_mut().item_spacing.x = 4.0;
-						let mut actions = None;
-						column(ui, &mut |ui| {
-							let send_button = ui
-								.add_enabled_ui(can_send, |ui| {
-									icons::composer(
+				} else {
+					egui::CornerRadius::same(design::RADIUS_CONTROL)
+				},
+			);
+		if design::chat_alpha(ui) == 255 {
+			composer_frame = composer_frame.stroke(if composer_focused {
+				egui::Stroke::new(1.5, colors.accent)
+			} else {
+				egui::Stroke::new(1.0, colors.border)
+			});
+		}
+		composer_frame.show(ui, |ui| {
+			// Outer frame bounds for the autocomplete popout: undo the inner margin and
+			// include the reply/edit cap so the popout never covers it.
+			let composer_anchor = egui::Rect::from_min_max(
+				egui::pos2(
+					ui.max_rect().left() - 10.0,
+					cap_top.unwrap_or(ui.max_rect().top() - 6.0),
+				),
+				egui::pos2(ui.max_rect().right() + 10.0, ui.max_rect().top()),
+			);
+			if !editing_here && (self.attachment.is_some() || self.attachment_loading > 0) {
+				self.attachment_tray(
+					ui,
+					state.can_send(channel),
+					upload_limit,
+					state
+						.can_attach(channel)
+						.then_some((state.generation, channel)),
+				);
+			}
+			// Tall drafts stack the actions in bottom-aligned columns so the text keeps the
+			// width. Last pass's visible draft height decides.
+			let stack_id = composer_id.with("stacked-actions");
+			let (stacked, draft_height) = ctx
+				.data(|d| d.get_temp::<(bool, f32)>(stack_id))
+				.unwrap_or_default();
+			let column = |ui: &mut egui::Ui, add: &mut dyn FnMut(&mut egui::Ui)| {
+				if stacked {
+					ui.allocate_ui_with_layout(
+						egui::vec2(32.0, draft_height),
+						egui::Layout::bottom_up(egui::Align::Center),
+						|ui| {
+							ui.spacing_mut().item_spacing.y = 4.0;
+							add(ui);
+						},
+					);
+				} else {
+					add(ui);
+				}
+			};
+			ui.horizontal(|ui| {
+				ui.spacing_mut().item_spacing.x = 8.0;
+				column(ui, &mut |ui| {
+					// An active application command shows its app in place of the attach button.
+					let attach = if !editing_here
+						&& self
+							.slash_commands
+							.composer_badge(ui, state, &mut self.avatars)
+					{
+						None
+					} else {
+						Some(
+							ui.add_enabled_ui(
+								can_attach || can_create_poll || self.voice_messages.available,
+								|ui| {
+									icons::button(
 										ui,
-										icons::Icon::Send,
-										false,
-										&crate::i18n::translate_if_key(if editing_here {
-											"lib-ime-updates-text-save-edit"
-										} else if application_command {
-											"lib-ime-updates-text-send-command"
-										} else {
-											"lib-ime-updates-text-send-message"
-										}),
+										icons::Icon::Attach,
+										32.0,
+										&crate::i18n::translate(
+											"lib-ime-updates-text-attach-files",
+										),
 									)
-								})
-								.inner;
-							let send = enter || send_button.clicked();
-							if count_before + 200 >= max_content {
-								ui.label(
-									RichText::new(format!(
-										"{}",
-										max_content.saturating_sub(count_before)
+								},
+							)
+							.inner
+							.on_hover_text(crate::i18n::translate(
+								"lib-ime-updates-text-choose-drop-or-paste-files-ctrl-cmd-option-v-up",
+							)),
+						)
+					};
+					if !editing_here {
+						self.extensions.composer_menu(ui, state);
+					}
+					if let Some(attach) = attach {
+						egui::Popup::menu(&attach)
+							.id(attach.id.with(("composer-add", state.generation, channel)))
+							.show(|ui| {
+								ui.set_min_width(208.0);
+								ui.spacing_mut().button_padding = egui::vec2(10.0, 6.0);
+								// Discord-style frameless rows: the glyph follows the row's text colour, so it dims when disabled.
+								let item = |icon: icons::Icon, key: &str, width: f32| {
+									egui::Button::new((
+										egui::Atom::paint(
+											egui::Vec2::splat(18.0),
+											move |ui, args| {
+												icons::paint(
+													ui.painter(),
+													icon,
+													args.rect,
+													args.fallback_text_color,
+												);
+											},
+										),
+										crate::i18n::translate(key),
 									))
-									.size(11.0)
-									.color(if count_before >= max_content {
-										colors.danger
-									} else {
-										colors.muted
-									}),
-								);
-							}
-							let pick = ui
-								.add_enabled_ui(
-									!application_command && !self.ime_active && !ime_this_frame,
-									|ui| {
-										self.emoji_picker.hide_nitro_emojis =
-											self.hide_nitro_emojis;
-										self.emoji_picker.preload = self.preload_on_hover;
-										self.emoji_picker.show(
-											ui,
-											state,
-											channel,
-											&mut self.avatars,
-											commands,
-										)
-									},
-								)
-								.inner;
-							// A chosen GIF is its own message; the typed draft stays untouched.
-							if self.emoji_picker.is_open() {
-								self.reaction_picker.dismiss(state, commands);
-							}
-							let pick = match pick {
-								Some(emoji_picker::Pick::Insert(text)) => {
-									self.reaction_picker.record(&text);
-									Some(text)
+									.frame_when_inactive(false)
+									.min_size(egui::vec2(width, 32.0))
+								};
+								let w = ui.available_width();
+								if ui
+									.add_enabled(
+										can_attach,
+										item(
+											icons::Icon::File,
+											"lib-ime-updates-text-attach-files",
+											w,
+										),
+									)
+									.clicked()
+								{
+									self.attach_requested = true;
+									ui.close();
 								}
-								Some(
-									emoji_picker::Pick::React(_, _)
-									| emoji_picker::Pick::ReactBurst(_, _)
-									| emoji_picker::Pick::Choose(_),
-								) => None,
-								Some(emoji_picker::Pick::Sticker(sticker)) => {
-									if editing_here {
-										self.composer_notice(
-											state,
-											"Finish or cancel the edit before sending a sticker.",
-											"composer-sticker-edit",
-											design::Level::Warning,
+								if self.voice_messages.config.is_some()
+									&& ui
+										.add_enabled(
+											self.voice_messages.available
+												&& !editing_here && self.attachment.is_none()
+												&& !self.upload_busy,
+											item(icons::Icon::Microphone, "voice-message-menu", w),
+										)
+										.clicked()
+								{
+									self.voice_messages.open(state, channel);
+									ui.close();
+								}
+								if ui
+									.add_enabled(
+										can_create_poll,
+										item(
+											icons::Icon::ChartBar,
+											"lib-ime-updates-text-create-a-poll",
+											w,
+										),
+									)
+									.clicked()
+								{
+									self.poll_creator.open(state, channel);
+									ui.close();
+								}
+							});
+					}
+				});
+				ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+					ui.spacing_mut().item_spacing.x = 4.0;
+					let mut actions = None;
+					column(ui, &mut |ui| {
+						let send_label = crate::i18n::translate_if_key(if editing_here {
+							"lib-ime-updates-text-save-edit"
+						} else if application_command {
+							"lib-ime-updates-text-send-command"
+						} else {
+							"lib-ime-updates-text-send-message"
+						});
+						let send_button = ui
+							.add_enabled_ui(can_send, |ui| {
+								let (rect, response) = ui.allocate_exact_size(
+									egui::Vec2::splat(32.0),
+									egui::Sense::click(),
+								);
+								let enabled = ui.is_enabled();
+								let hot = enabled && (response.hovered() || response.has_focus());
+								if enabled {
+									let fill = if response.is_pointer_button_down_on() {
+										colors.accent.gamma_multiply(0.84)
+									} else if hot {
+										colors.accent.linear_multiply(1.1)
+									} else {
+										colors.accent
+									};
+									ui.painter().rect_filled(rect, design::RADIUS_CONTROL, fill);
+									icons::paint(
+										ui.painter(),
+										icons::Icon::Send,
+										rect.shrink(7.0),
+										colors.accent_text,
+									);
+									if response.has_focus() {
+										ui.painter().rect_stroke(
+											rect.shrink(1.0),
+											design::RADIUS_CONTROL.saturating_sub(1),
+											egui::Stroke::new(2.0, colors.accent_text),
+											egui::StrokeKind::Inside,
 										);
-									} else if self.upload_busy {
-										self.composer_notice(
-											state,
-											"Wait for the upload before sending a sticker.",
-											"composer-sticker-upload",
-											design::Level::Warning,
-										);
-									} else if let Some(command) =
-										state.prepare_sticker_send(&sticker)
-									{
+									}
+								} else {
+									icons::paint(
+										ui.painter(),
+										icons::Icon::Send,
+										rect.shrink(6.0),
+										colors.muted.gamma_multiply(0.55),
+									);
+								}
+								response.widget_info(|| {
+									egui::WidgetInfo::labeled(
+										egui::Role::Button,
+										enabled,
+										&send_label,
+									)
+								});
+								icons::immediate_tooltip(response, &send_label)
+							})
+							.inner;
+						let send = enter || send_button.clicked();
+						if count_before + 200 >= max_content {
+							ui.label(
+								RichText::new(format!(
+									"{}",
+									max_content.saturating_sub(count_before)
+								))
+								.size(11.0)
+								.color(if count_before >= max_content {
+									colors.danger
+								} else {
+									colors.muted
+								}),
+							);
+						}
+						let pick = ui
+							.add_enabled_ui(
+								!application_command && !self.ime_active && !ime_this_frame,
+								|ui| {
+									self.emoji_picker.hide_nitro_emojis = self.hide_nitro_emojis;
+									self.emoji_picker.preload = self.preload_on_hover;
+									self.emoji_picker.show(
+										ui,
+										state,
+										channel,
+										&mut self.avatars,
+										commands,
+									)
+								},
+							)
+							.inner;
+						// A chosen GIF is its own message; the typed draft stays untouched.
+						if self.emoji_picker.is_open() {
+							self.reaction_picker.dismiss(state, commands);
+						}
+						let pick = match pick {
+							Some(emoji_picker::Pick::Insert(text)) => {
+								self.reaction_picker.record(&text);
+								Some(text)
+							}
+							Some(
+								emoji_picker::Pick::React(_, _)
+								| emoji_picker::Pick::ReactBurst(_, _)
+								| emoji_picker::Pick::Choose(_),
+							) => None,
+							Some(emoji_picker::Pick::Sticker(sticker)) => {
+								if editing_here {
+									self.composer_notice(
+										state,
+										"Finish or cancel the edit before sending a sticker.",
+										"composer-sticker-edit",
+										design::Level::Warning,
+									);
+								} else if self.upload_busy {
+									self.composer_notice(
+										state,
+										"Wait for the upload before sending a sticker.",
+										"composer-sticker-upload",
+										design::Level::Warning,
+									);
+								} else if let Some(command) = state.prepare_sticker_send(&sticker) {
+									self.timeline.follow_latest(state);
+									commands.push(command);
+								} else {
+									self.composer_send_failure(state);
+								}
+								None
+							}
+							Some(emoji_picker::Pick::Send(url)) => {
+								if editing_here {
+									self.composer_notice(
+										state,
+										"Finish or cancel the edit before sending a GIF.",
+										"composer-gif-edit",
+										design::Level::Warning,
+									);
+								} else if self.upload_busy || !state.can_send(channel) {
+									self.composer_notice(
+										state,
+										"Sending is unavailable with the current connection or permissions",
+										"composer-gif-unavailable",
+										design::Level::Warning,
+									);
+								} else {
+									if let Some(command) = state.prepare_text_send(&url) {
 										self.timeline.follow_latest(state);
 										commands.push(command);
 									} else {
 										self.composer_send_failure(state);
 									}
-									None
 								}
-								Some(emoji_picker::Pick::Send(url)) => {
-									if editing_here {
-										self.composer_notice(
-											state,
-											"Finish or cancel the edit before sending a GIF.",
-											"composer-gif-edit",
-											design::Level::Warning,
-										);
-									} else if self.upload_busy || !state.can_send(channel) {
-										self.composer_notice(
-											state,
-											"Sending is unavailable with the current connection or permissions",
-											"composer-gif-unavailable",
-											design::Level::Warning,
-										);
-									} else {
-										if let Some(command) = state.prepare_text_send(&url) {
-											self.timeline.follow_latest(state);
-											commands.push(command);
-										} else {
-											self.composer_send_failure(state);
-										}
-									}
-									None
-								}
-								None => None,
-							};
-							actions = Some((send, pick));
-						});
-						let (send, pick) = actions.expect("composer actions ran");
-						let edit = ui
-							.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-								ui.vertical(|ui| {
-									ui.set_width(ui.available_width());
-									if application_command {
-										return ui
-											.scope(|ui| {
-												ui.add_enabled_ui(keyboard_enabled, |ui| {
-													self.slash_commands.composer(
-														ui,
-														state,
-														channel,
-														self.keybinds.chord(
-															model::KeybindAction::SendMessage,
-														),
-														&mut self.avatars,
-													);
-												});
-												if self.slash_commands.active.is_none() {
-													ctx.memory_mut(|memory| {
-														memory.request_focus(composer_id)
-													});
-												}
-												self.slash_commands.show(
+								None
+							}
+							None => None,
+						};
+						actions = Some((send, pick));
+					});
+					let (send, pick) = actions.expect("composer actions ran");
+					let edit = ui
+						.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+							ui.vertical(|ui| {
+								ui.set_width(ui.available_width());
+								if application_command {
+									return ui
+										.scope(|ui| {
+											ui.add_enabled_ui(keyboard_enabled, |ui| {
+												self.slash_commands.composer(
 													ui,
-													composer_anchor,
 													state,
 													channel,
+													self.keybinds
+														.chord(model::KeybindAction::SendMessage),
 													&mut self.avatars,
 												);
-												self.mention_lookup.text =
-													self.slash_commands.member_query().to_owned();
-												self.mention_lookup
-													.sync(ctx, state, channel, 0, commands);
-											})
-											.response;
-									}
-									let composer_escape = keyboard_enabled
-										&& !self.ime_active && !ime_this_frame
-										&& ctx.memory(|m| {
-											m.has_focus(composer_id)
-												|| m.had_focus_last_frame(composer_id)
-										});
-									cancel_edit |= editing_here
-										&& composer_escape && ctx.input_mut(|i| {
-										i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+											});
+											if self.slash_commands.active.is_none() {
+												ctx.memory_mut(|memory| {
+													memory.request_focus(composer_id)
+												});
+											}
+											self.slash_commands.show(
+												ui,
+												composer_anchor,
+												state,
+												channel,
+												&mut self.avatars,
+											);
+											self.mention_lookup.text =
+												self.slash_commands.member_query().to_owned();
+											self.mention_lookup
+												.sync(ctx, state, channel, 0, commands);
+										})
+										.response;
+								}
+								let composer_escape = keyboard_enabled
+									&& !self.ime_active && !ime_this_frame
+									&& ctx.memory(|m| {
+										m.has_focus(composer_id)
+											|| m.had_focus_last_frame(composer_id)
 									});
-									if !editing_here
-										&& state.reply.is_some() && composer_escape
-										&& ctx.input_mut(|i| {
-											i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
-										}) {
-										state.reply = None;
+								cancel_edit |= editing_here
+									&& composer_escape && ctx.input_mut(|i| {
+									i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+								});
+								if !editing_here
+									&& state.reply.is_some() && composer_escape
+									&& ctx.input_mut(|i| {
+										i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+									}) {
+									state.reply = None;
+								}
+								let remaining = if editing_here {
+									max_content * 4
+								} else {
+									MAX_DRAFT_BYTES.saturating_sub(state.draft_bytes())
+								};
+								// Temporarily own the buffer so suggestions can borrow the current
+								// permission state without cloning the draft or server catalogs.
+								let restore_empty_draft = self.draft_restore_pending
+									&& state.drafts.contains_key(&channel);
+								let mut new_draft = if editing_here {
+									String::new()
+								} else {
+									state.drafts.remove(&channel).unwrap_or_default()
+								};
+								let draft = if let Some((_, _, content)) = &mut editing {
+									content
+								} else {
+									&mut new_draft
+								};
+								let mut mention_changed = false;
+								match self.apply_pending_mention(
+									ctx,
+									composer_id,
+									draft,
+									remaining,
+									editing_here,
+								) {
+									None => {}
+									Some(MentionWrite::Inserted) => mention_changed = true,
+									Some(MentionWrite::DidNotFit) => {
+										self.composer_notice(
+											state,
+											"Mention will not fit. Shorten this message or free draft space.",
+											"composer-mention-too-large",
+											design::Level::Warning,
+										);
 									}
-									let remaining = if editing_here {
-										max_content * 4
-									} else {
-										MAX_DRAFT_BYTES.saturating_sub(state.draft_bytes())
-									};
-									// Temporarily own the buffer so suggestions can borrow the current
-									// permission state without cloning the draft or server catalogs.
-									let restore_empty_draft = self.draft_restore_pending
-										&& state.drafts.contains_key(&channel);
-									let mut new_draft = if editing_here {
-										String::new()
-									} else {
-										state.drafts.remove(&channel).unwrap_or_default()
-									};
-									let draft = if let Some((_, _, content)) = &mut editing {
-										content
-									} else {
-										&mut new_draft
-									};
-									let mut mention_changed = false;
-									match self.apply_pending_mention(
-										ctx,
-										composer_id,
+								}
+								if let Some(pick) = pick {
+									let mut edit_state =
+										egui::text_edit::TextEditState::load(ctx, composer_id)
+											.unwrap_or_default();
+									let range = edit_state.cursor.char_range();
+									if let Some(cursor) = emoji_picker::insert(
 										draft,
+										&pick,
+										range,
 										remaining,
 										editing_here,
 									) {
-										None => {}
-										Some(MentionWrite::Inserted) => mention_changed = true,
-										Some(MentionWrite::DidNotFit) => {
-											self.composer_notice(
-												state,
-												"Mention will not fit. Shorten this message or free draft space.",
-												"composer-mention-too-large",
-												design::Level::Warning,
-											);
-										}
-									}
-									if let Some(pick) = pick {
-										let mut edit_state =
-											egui::text_edit::TextEditState::load(ctx, composer_id)
-												.unwrap_or_default();
-										let range = edit_state.cursor.char_range();
-										if let Some(cursor) = emoji_picker::insert(
-											draft,
-											&pick,
-											range,
-											remaining,
-											editing_here,
-										) {
-											edit_state.cursor.set_char_range(Some(
-												egui::text::CCursorRange::one(
-													egui::text::CCursor::new(cursor),
-												),
-											));
-											edit_state.store(ctx, composer_id);
-											mention_changed = true;
-										} else {
-											self.composer_notice(
-												state,
-												"Emoji will not fit. Shorten this message or free draft space.",
-												"composer-emoji-too-large",
-												design::Level::Warning,
-											);
-										}
-									}
-									if let Some(pick) = slash_pick
-										&& let Some(cursor) =
-											self.slash_commands.accept(pick, draft, remaining)
-									{
-										let mut edit_state =
-											egui::text_edit::TextEditState::load(ctx, composer_id)
-												.unwrap_or_default();
 										edit_state.cursor.set_char_range(Some(
 											egui::text::CCursorRange::one(
 												egui::text::CCursor::new(cursor),
@@ -1955,472 +1983,480 @@ impl MessagingUi {
 										));
 										edit_state.store(ctx, composer_id);
 										mention_changed = true;
-									}
-									if let Some(pick) = mention_pick
-										&& let Some(cursor) = mentions::insert_checked(
+									} else {
+										self.composer_notice(
 											state,
-											channel,
-											draft,
-											pick,
-											editing_here,
-										) {
-										let mut edit_state =
-											egui::text_edit::TextEditState::load(ctx, composer_id)
-												.unwrap_or_default();
-										edit_state.cursor.set_char_range(Some(
-											egui::text::CCursorRange::one(
-												egui::text::CCursor::new(cursor),
-											),
-										));
-										edit_state.store(ctx, composer_id);
-										mention_changed = true;
+											"Emoji will not fit. Shorten this message or free draft space.",
+											"composer-emoji-too-large",
+											design::Level::Warning,
+										);
 									}
-									if mention_enabled
-										&& let Some(cursor) = cursor && let Some(cursor) =
-										emoji_picker::complete_shortcode(
-											state,
-											channel,
-											self.hide_nitro_emojis,
-											draft,
+								}
+								if let Some(pick) = slash_pick
+									&& let Some(cursor) =
+										self.slash_commands.accept(pick, draft, remaining)
+								{
+									let mut edit_state =
+										egui::text_edit::TextEditState::load(ctx, composer_id)
+											.unwrap_or_default();
+									edit_state.cursor.set_char_range(Some(
+										egui::text::CCursorRange::one(egui::text::CCursor::new(
 											cursor,
-											remaining,
-											editing_here,
-										) {
-										let mut edit_state =
-											egui::text_edit::TextEditState::load(ctx, composer_id)
-												.unwrap_or_default();
-										edit_state.cursor.set_char_range(Some(
-											egui::text::CCursorRange::one(
-												egui::text::CCursor::new(cursor),
-											),
-										));
-										edit_state.store(ctx, composer_id);
-										mention_changed = true;
-									}
-									if keyboard_enabled
-										&& !self.ime_active && !ime_this_frame
-										&& ctx.memory(|m| m.has_focus(composer_id))
-										&& let Some(style) =
-											formatting::Style::consume(ctx, &self.keybinds)
-									{
-										let mut edit_state =
-											egui::text_edit::TextEditState::load(ctx, composer_id)
-												.unwrap_or_default();
-										let range = edit_state.cursor.char_range();
-										if let Some(range) = formatting::apply(
-											draft,
-											style,
-											range,
-											remaining,
-											editing_here,
-										) {
-											edit_state.cursor.set_char_range(Some(range));
-											edit_state.store(ctx, composer_id);
-											mention_changed = true;
-										} else {
-											self.composer_notice(
-												state,
-												"Formatting will not fit. Shorten this message or free draft space.",
-												"composer-formatting-too-large",
-												design::Level::Warning,
-											);
-										}
-									}
-									let rich_layout = &mut self.composer_layout;
-									if !self.ime_active
-										&& !ime_this_frame && ctx.input(|i| {
-										i.key_pressed(egui::Key::Backspace)
-											|| i.key_pressed(egui::Key::Delete)
-									}) {
-										rich_layout.galley_games(
-											ui,
-											draft,
-											ui.available_width(),
-											&mentions::composer_users(
-												state,
-												channel,
-												draft,
-												&mention_users,
-											),
-											mentions::known_roles(state, channel),
-											&state.channels,
-											&state.game_mentions,
-											mass_mentions,
-											&mut self.avatars,
-											demo,
-										);
-										rich_layout.select_deleted_inline(ctx, composer_id);
-									}
-									let selection = text_menu::selection_for_menu(ctx, composer_id);
-									let pasted = keyboard_enabled
-										&& text_menu::begin_paste_undo(ctx, composer_id, draft);
-									let mut output = egui::ScrollArea::vertical()
-										.id_salt((composer_id, channel, editing_key))
-										.max_height(ui.ctx().viewport_rect().height() * 0.5)
-										.min_scrolled_height(
-											ui.ctx().viewport_rect().height() * 0.5,
-										)
-										.auto_shrink([false, true])
-										.show(ui, |ui| {
-											crate::scroll::claim_wheel_content(ui);
-											let mut layouter =
-												|ui: &egui::Ui,
-												 buffer: &dyn egui::TextBuffer,
-												 width: f32| {
-													rich_layout.galley_games(
-														ui,
-														buffer.as_str(),
-														width,
-														&mentions::composer_users(
-															state,
-															channel,
-															buffer.as_str(),
-															&mention_users,
-														),
-														mentions::known_roles(state, channel),
-														&state.channels,
-														&state.game_mentions,
-														mass_mentions,
-														&mut self.avatars,
-														demo,
-													)
-												};
-											// Multiline edits wrap their hint; a pre-laid galley keeps a
-											// long channel name on one elided line.
-											let hint = if draft.is_empty() {
-												let mut job =
-													egui::text::LayoutJob::simple_singleline(
-														placeholder.clone(),
-														egui::TextStyle::Body.resolve(ui.style()),
-														ui.visuals().weak_text_color(),
-													);
-												job.wrap =
-													egui::text::TextWrapping::truncate_at_width(
-														ui.available_width(),
-													);
-												egui::WidgetText::from(ui.painter().layout_job(job))
-											} else {
-												egui::WidgetText::default()
-											};
-											let output = TextEdit::multiline(draft)
-												.interactive(keyboard_enabled)
-												.layouter(&mut layouter)
-												.id(composer_id)
-												.event_filter(egui::EventFilter {
-													horizontal_arrows: true,
-													vertical_arrows: true,
-													escape: editing_here,
-													..Default::default()
-												})
-												.char_limit(
-													max_content
-														+ if editing_here {
-															0
-														} else {
-															model::message_options::PREFIX_ALLOWANCE
-														},
-												)
-												.desired_rows(1)
-												.desired_width(f32::INFINITY)
-												// Horizontal layouts reserve the interaction height, including around icons.
-												.min_size(egui::vec2(
-													0.0,
-													ui.spacing().interact_size.y,
-												))
-												.align(egui::Align2::LEFT_CENTER)
-												.frame(egui::Frame::NONE)
-												.hint_text(hint)
-												.show(ui);
-											rich_layout.paint(ui, &output, &mut self.avatars);
-											output
-										})
-										.inner;
-									if !self.ime_active && !ime_this_frame {
-										rich_layout.snap_cursor(&mut output, ctx);
-									}
-									if pasted {
-										text_menu::undo_checkpoint(ctx, composer_id, draft);
-									}
-									if mention_changed || (mention_enabled && suggestion_pointer) {
-										output.response.request_focus();
-									}
-									let mention_cursor = output
-										.cursor_range
-										.filter(|r| r.is_empty())
-										.map(|r| r.primary.index.0)
-										.or(cursor.filter(|_| suggestion_pointer))
-										.filter(|_| mention_enabled);
-									if output.response.changed()
-										|| mention_changed || mention_cursor != active_cursor
-									{
-										if let Some(query) =
-											mentions::user_query(draft, mention_cursor)
-											&& mention_query.as_deref() != Some(query)
-										{
-											mention_users = mentions::matching_users(
-												state,
-												channel,
-												Some(query),
-											);
-										}
-										self.mention_menu.refresh(
-											state,
-											channel,
-											draft,
-											mention_cursor,
-											&mention_users,
-										);
-									}
-									if let Some(pick) = self.mention_menu.show(
-										ui,
-										composer_anchor,
-										&mut self.avatars,
-										demo,
-									) && let Some(cursor) = mentions::insert_checked(
+										)),
+									));
+									edit_state.store(ctx, composer_id);
+									mention_changed = true;
+								}
+								if let Some(pick) = mention_pick
+									&& let Some(cursor) = mentions::insert_checked(
 										state,
 										channel,
 										draft,
 										pick,
 										editing_here,
 									) {
-										output.state.cursor.set_char_range(Some(
-											egui::text::CCursorRange::one(
-												egui::text::CCursor::new(cursor),
-											),
-										));
-										output.state.clone().store(ctx, composer_id);
-										output.response.request_focus();
-										mention_changed = true;
-									}
-									#[cfg(not(feature = "demo"))]
-									let slash_preview = false;
-									#[cfg(feature = "demo")]
-									let slash_preview = state.demo && self.preview_slash_commands;
-									self.slash_commands.refresh(
+									let mut edit_state =
+										egui::text_edit::TextEditState::load(ctx, composer_id)
+											.unwrap_or_default();
+									edit_state.cursor.set_char_range(Some(
+										egui::text::CCursorRange::one(egui::text::CCursor::new(
+											cursor,
+										)),
+									));
+									edit_state.store(ctx, composer_id);
+									mention_changed = true;
+								}
+								if mention_enabled
+									&& let Some(cursor) = cursor
+									&& let Some(cursor) = emoji_picker::complete_shortcode(
 										state,
 										channel,
+										self.hide_nitro_emojis,
 										draft,
-										!editing_here
-											&& keyboard_enabled && !self.ime_active
-											&& !ime_this_frame && (output.response.has_focus()
-											|| suggestion_pointer || self
-											.slash_commands
-											.active
-											.is_some() || slash_preview),
-									);
-									if let Some(pick) = self.slash_commands.show(
-										ui,
-										composer_anchor,
-										state,
-										channel,
-										&mut self.avatars,
-									) && let Some(cursor) =
-										self.slash_commands.accept(pick, draft, remaining)
-									{
-										output.state.cursor.set_char_range(Some(
-											egui::text::CCursorRange::one(
-												egui::text::CCursor::new(cursor),
-											),
-										));
-										output.state.clone().store(ctx, composer_id);
-										output.response.request_focus();
-										mention_changed = true;
-									}
-									// egui moves focus on unclaimed Tab before any menu can consume it.
-									self.composer_claims_tab = mention_enabled
-										&& (self.mention_menu.claims_tab()
-											|| (!editing_here
-												&& self.slash_commands.claims_tab(ctx)));
-									if self.composer_claims_tab {
-										ctx.memory_mut(|m| {
-											m.set_focus_lock_filter(
-												composer_id,
-												egui::EventFilter {
-													tab: true,
-													horizontal_arrows: true,
-													vertical_arrows: true,
-													escape: editing_here,
-												},
-											)
-										});
-									}
-									let before_menu = draft.clone();
-									if text_menu::show_with_formatting(
-										&mut output.response,
-										composer_id,
-										draft,
-										paste_allowed,
-										selection,
-										Some((remaining, editing_here)),
+										cursor,
+										remaining,
+										editing_here,
 									) {
-										self.menu_paste =
-											Some((state.generation, channel, composer_id));
-									}
-									if *draft != before_menu {
+									let mut edit_state =
+										egui::text_edit::TextEditState::load(ctx, composer_id)
+											.unwrap_or_default();
+									edit_state.cursor.set_char_range(Some(
+										egui::text::CCursorRange::one(egui::text::CCursor::new(
+											cursor,
+										)),
+									));
+									edit_state.store(ctx, composer_id);
+									mention_changed = true;
+								}
+								if keyboard_enabled
+									&& !self.ime_active && !ime_this_frame
+									&& ctx.memory(|m| m.has_focus(composer_id))
+									&& let Some(style) =
+										formatting::Style::consume(ctx, &self.keybinds)
+								{
+									let mut edit_state =
+										egui::text_edit::TextEditState::load(ctx, composer_id)
+											.unwrap_or_default();
+									let range = edit_state.cursor.char_range();
+									if let Some(range) = formatting::apply(
+										draft,
+										style,
+										range,
+										remaining,
+										editing_here,
+									) {
+										edit_state.cursor.set_char_range(Some(range));
+										edit_state.store(ctx, composer_id);
 										mention_changed = true;
+									} else {
+										self.composer_notice(
+											state,
+											"Formatting will not fit. Shorten this message or free draft space.",
+											"composer-formatting-too-large",
+											design::Level::Warning,
+										);
 									}
-									if keyboard_enabled
-										&& !self.ime_active && !ime_this_frame
-										&& !egui::Popup::is_any_open(ctx)
-										&& let Some(cursor_range) =
-											output.cursor_range.filter(|r| !r.is_empty())
-										&& let Some(updated) = show_selection_format_toolbar(
-											ctx,
-											composer_id,
-											output.response.rect,
+								}
+								let rich_layout = &mut self.composer_layout;
+								if !self.ime_active
+									&& !ime_this_frame && ctx.input(|i| {
+									i.key_pressed(egui::Key::Backspace)
+										|| i.key_pressed(egui::Key::Delete)
+								}) {
+									rich_layout.galley_games(
+										ui,
+										draft,
+										ui.available_width(),
+										&mentions::composer_users(
+											state,
+											channel,
 											draft,
-											cursor_range,
-											remaining,
-											editing_here,
-										) {
-										output.state.cursor.set_char_range(Some(updated));
-										output.state.clone().store(ctx, composer_id);
-										output.response.request_focus();
-										mention_changed = true;
-									}
-									let edit = output.response;
-									let cleared = draft.is_empty();
-									if edit.changed() || mention_changed {
-										if editing_here
-											&& let Some((_, _, modified)) = &mut self.edit_modified
-										{
-											*modified = true;
-										}
-										if editing_here {
-											self.edit_sent = None;
-										} else if cleared {
-											self.clear_draft(state, channel);
-											state.reset_outgoing_typing();
+											&mention_users,
+										),
+										mentions::known_roles(state, channel),
+										&state.channels,
+										&state.game_mentions,
+										mass_mentions,
+										&mut self.avatars,
+										demo,
+									);
+									rich_layout.select_deleted_inline(ctx, composer_id);
+								}
+								let selection = text_menu::selection_for_menu(ctx, composer_id);
+								let pasted = keyboard_enabled
+									&& text_menu::begin_paste_undo(ctx, composer_id, draft);
+								let mut output = egui::ScrollArea::vertical()
+									.id_salt((composer_id, channel, editing_key))
+									.max_height(ui.ctx().viewport_rect().height() * 0.5)
+									.min_scrolled_height(ui.ctx().viewport_rect().height() * 0.5)
+									.auto_shrink([false, true])
+									.show(ui, |ui| {
+										crate::scroll::claim_wheel_content(ui);
+										let mut layouter =
+											|ui: &egui::Ui,
+											 buffer: &dyn egui::TextBuffer,
+											 width: f32| {
+												rich_layout.galley_games(
+													ui,
+													buffer.as_str(),
+													width,
+													&mentions::composer_users(
+														state,
+														channel,
+														buffer.as_str(),
+														&mention_users,
+													),
+													mentions::known_roles(state, channel),
+													&state.channels,
+													&state.game_mentions,
+													mass_mentions,
+													&mut self.avatars,
+													demo,
+												)
+											};
+										// Multiline edits wrap their hint; a pre-laid galley keeps a
+										// long channel name on one elided line.
+										let hint = if draft.is_empty() {
+											let mut job = egui::text::LayoutJob::simple_singleline(
+												placeholder.clone(),
+												egui::TextStyle::Body.resolve(ui.style()),
+												ui.visuals().weak_text_color(),
+											);
+											job.wrap = egui::text::TextWrapping::truncate_at_width(
+												ui.available_width(),
+											);
+											egui::WidgetText::from(ui.painter().layout_job(job))
 										} else {
-											self.draft_changes.push(channel);
-											if let Some(command) =
-												state.maybe_send_typing(channel, draft, now)
-											{
-												commands.push(command);
-											}
-										}
-									}
-									self.mention_lookup.text =
-										self.mention_menu.member_query().to_owned();
-									self.mention_lookup.sync(ctx, state, channel, 0, commands);
-									if !editing_here
-										&& (!new_draft.is_empty() || restore_empty_draft)
+											egui::WidgetText::default()
+										};
+										let output = TextEdit::multiline(draft)
+											.interactive(keyboard_enabled)
+											.layouter(&mut layouter)
+											.id(composer_id)
+											.event_filter(egui::EventFilter {
+												horizontal_arrows: true,
+												vertical_arrows: true,
+												escape: editing_here,
+												..Default::default()
+											})
+											.char_limit(
+												max_content
+													+ if editing_here {
+														0
+													} else {
+														model::message_options::PREFIX_ALLOWANCE
+													},
+											)
+											.desired_rows(1)
+											.desired_width(f32::INFINITY)
+											// Horizontal layouts reserve the interaction height, including around icons.
+											.min_size(egui::vec2(0.0, ui.spacing().interact_size.y))
+											.align(egui::Align2::LEFT_CENTER)
+											.frame(egui::Frame::NONE)
+											.hint_text(hint)
+											.show(ui);
+										rich_layout.paint(ui, &output, &mut self.avatars);
+										output
+									})
+									.inner;
+								if !self.ime_active && !ime_this_frame {
+									rich_layout.snap_cursor(&mut output, ctx);
+								}
+								if pasted {
+									text_menu::undo_checkpoint(ctx, composer_id, draft);
+								}
+								if mention_changed || (mention_enabled && suggestion_pointer) {
+									output.response.request_focus();
+								}
+								let mention_cursor = output
+									.cursor_range
+									.filter(|r| r.is_empty())
+									.map(|r| r.primary.index.0)
+									.or(cursor.filter(|_| suggestion_pointer))
+									.filter(|_| mention_enabled);
+								if output.response.changed()
+									|| mention_changed || mention_cursor != active_cursor
+								{
+									if let Some(query) = mentions::user_query(draft, mention_cursor)
+										&& mention_query.as_deref() != Some(query)
 									{
-										// String growth can reserve more than the accepted paste bytes.
-										if new_draft.capacity()
-											> MAX_DRAFT_BYTES.saturating_sub(state.draft_bytes())
-										{
-											new_draft.shrink_to_fit();
-										}
-										state.drafts.insert(channel, new_draft);
+										mention_users =
+											mentions::matching_users(state, channel, Some(query));
 									}
-									edit.response
-								})
-								.inner
-							})
-							.inner;
-						// Stack once three buttons fit beside the draft; unstack only at one line,
-						// so the width gained by stacking cannot flip the layout back and forth.
-						// The text edit reports its full content height; the scroll area shows at most half the viewport.
-						let height = edit.rect.height().min(ctx.viewport_rect().height() * 0.5);
-						let stacked = if height >= 3.0 * 28.0 + 8.0 {
-							true
-						} else if height <= ui.spacing().interact_size.y + 1.0 {
-							false
-						} else {
-							stacked
-						};
-						ctx.data_mut(|d| d.insert_temp(stack_id, (stacked, height)));
-						if std::mem::take(&mut self.slash_commands.retry)
-							&& let Some(command) = state.request_application_commands(channel, true)
-						{
-							commands.push(command);
-						}
-						let slash_run =
-							std::mem::take(&mut self.slash_commands.run)
-								&& keyboard_enabled && !self.ime_active
-								&& !ime_this_frame && self.slash_commands.can_submit(state, channel);
-						if (send || slash_run) && !cancel_edit {
-							if let Some((edit_channel, message, content)) = &editing {
-								self.submit_message_edit(
+									self.mention_menu.refresh(
+										state,
+										channel,
+										draft,
+										mention_cursor,
+										&mention_users,
+									);
+								}
+								if let Some(pick) = self.mention_menu.show(
+									ui,
+									composer_anchor,
+									&mut self.avatars,
+									demo,
+								) && let Some(cursor) = mentions::insert_checked(
 									state,
-									*edit_channel,
-									*message,
-									content,
-									commands,
+									channel,
+									draft,
+									pick,
+									editing_here,
+								) {
+									output.state.cursor.set_char_range(Some(
+										egui::text::CCursorRange::one(egui::text::CCursor::new(
+											cursor,
+										)),
+									));
+									output.state.clone().store(ctx, composer_id);
+									output.response.request_focus();
+									mention_changed = true;
+								}
+								#[cfg(not(feature = "demo"))]
+								let slash_preview = false;
+								#[cfg(feature = "demo")]
+								let slash_preview = state.demo && self.preview_slash_commands;
+								self.slash_commands.refresh(
+									state,
+									channel,
+									draft,
+									!editing_here
+										&& keyboard_enabled && !self.ime_active
+										&& !ime_this_frame && (output.response.has_focus()
+										|| suggestion_pointer || self
+										.slash_commands
+										.active
+										.is_some() || slash_preview),
 								);
-							} else if self.send_application_command(state, channel, commands)
-								|| self.handle_builtin_slash(state, channel, ctx, commands)
-							{
-							} else if oversized {
-								self.toasts
-									.push(design::Level::Error, oversized_text(upload_limit));
-							} else if !self.upload_busy
-								&& slowmode_remaining.is_none()
-								&& !(state.demo && self.attachment.is_some())
-							{
-								self.submit_composer(state, ctx, commands);
-							}
-							if !application_command {
-								edit.request_focus();
-							}
-							if application_command && self.slash_commands.active.is_none() {
-								ctx.memory_mut(|memory| memory.request_focus(composer_id));
-							}
-						}
-					});
-				});
-				if let Some((edit_channel, message)) = editing_key {
-					if state.freshness != Freshness::Fresh || !state.can_edit(edit_channel, message)
+								if let Some(pick) = self.slash_commands.show(
+									ui,
+									composer_anchor,
+									state,
+									channel,
+									&mut self.avatars,
+								) && let Some(cursor) =
+									self.slash_commands.accept(pick, draft, remaining)
+								{
+									output.state.cursor.set_char_range(Some(
+										egui::text::CCursorRange::one(egui::text::CCursor::new(
+											cursor,
+										)),
+									));
+									output.state.clone().store(ctx, composer_id);
+									output.response.request_focus();
+									mention_changed = true;
+								}
+								// egui moves focus on unclaimed Tab before any menu can consume it.
+								self.composer_claims_tab = mention_enabled
+									&& (self.mention_menu.claims_tab()
+										|| (!editing_here && self.slash_commands.claims_tab(ctx)));
+								if self.composer_claims_tab {
+									ctx.memory_mut(|m| {
+										m.set_focus_lock_filter(
+											composer_id,
+											egui::EventFilter {
+												tab: true,
+												horizontal_arrows: true,
+												vertical_arrows: true,
+												escape: editing_here,
+											},
+										)
+									});
+								}
+								let before_menu = draft.clone();
+								if text_menu::show_with_formatting(
+									&mut output.response,
+									composer_id,
+									draft,
+									paste_allowed,
+									selection,
+									Some((remaining, editing_here)),
+								) {
+									self.menu_paste =
+										Some((state.generation, channel, composer_id));
+								}
+								if *draft != before_menu {
+									mention_changed = true;
+								}
+								if keyboard_enabled
+									&& !self.ime_active && !ime_this_frame
+									&& !egui::Popup::is_any_open(ctx)
+									&& let Some(cursor_range) =
+										output.cursor_range.filter(|r| !r.is_empty())
+									&& let Some(updated) = show_selection_format_toolbar(
+										ctx,
+										composer_id,
+										output.response.rect,
+										draft,
+										cursor_range,
+										remaining,
+										editing_here,
+									) {
+									output.state.cursor.set_char_range(Some(updated));
+									output.state.clone().store(ctx, composer_id);
+									output.response.request_focus();
+									mention_changed = true;
+								}
+								let edit = output.response;
+								let cleared = draft.is_empty();
+								if edit.changed() || mention_changed {
+									if editing_here
+										&& let Some((_, _, modified)) = &mut self.edit_modified
+									{
+										*modified = true;
+									}
+									if editing_here {
+										self.edit_sent = None;
+									} else if cleared {
+										self.clear_draft(state, channel);
+										state.reset_outgoing_typing();
+									} else {
+										self.draft_changes.push(channel);
+										if let Some(command) =
+											state.maybe_send_typing(channel, draft, now)
+										{
+											commands.push(command);
+										}
+									}
+								}
+								self.mention_lookup.text =
+									self.mention_menu.member_query().to_owned();
+								self.mention_lookup.sync(ctx, state, channel, 0, commands);
+								if !editing_here && (!new_draft.is_empty() || restore_empty_draft) {
+									// String growth can reserve more than the accepted paste bytes.
+									if new_draft.capacity()
+										> MAX_DRAFT_BYTES.saturating_sub(state.draft_bytes())
+									{
+										new_draft.shrink_to_fit();
+									}
+									state.drafts.insert(channel, new_draft);
+								}
+								edit.response
+							})
+							.inner
+						})
+						.inner;
+					// Stack once three buttons fit beside the draft; unstack only at one line,
+					// so the width gained by stacking cannot flip the layout back and forth.
+					// The text edit reports its full content height; the scroll area shows at most half the viewport.
+					let height = edit.rect.height().min(ctx.viewport_rect().height() * 0.5);
+					let stacked = if height >= 3.0 * 28.0 + 8.0 {
+						true
+					} else if height <= ui.spacing().interact_size.y + 1.0 {
+						false
+					} else {
+						stacked
+					};
+					ctx.data_mut(|d| d.insert_temp(stack_id, (stacked, height)));
+					if std::mem::take(&mut self.slash_commands.retry)
+						&& let Some(command) = state.request_application_commands(channel, true)
 					{
-						ui.weak(crate::i18n::translate(
-							"lib-ime-updates-text-editing-this-message-is-unavailable-your-text-is-kept-until",
-						));
+						commands.push(command);
 					}
-				} else if !state.can_send(channel) && !application_command {
-					ui.weak(crate::i18n::translate(
-						"lib-ime-updates-text-sending-messages-is-unavailable-in-this-conversation-your-draft-is",
-					));
-				} else if self.attachment.is_some() && !state.can_attach(channel) {
-					ui.weak(crate::i18n::translate(
-						"lib-ime-updates-text-attaching-files-is-unavailable-here-remove-the-attachment-to-send",
-					));
-				} else if slowmode_seconds > 0 && !application_command {
-					ui.add_space(4.0);
-					ui.horizontal(|ui| {
-						ui.spacing_mut().item_spacing.x = 6.0;
-						if let Some(remaining_cd) = slowmode_remaining {
-							let secs = (remaining_cd.as_millis().div_ceil(1000) as u32).max(1);
-							let formatted = format_slowmode_duration(secs);
-							icons::inline(ui, icons::Icon::Calendar, 13.0, colors.warning);
-							ui.label(
-								RichText::new(crate::i18n::translate_args(
-									"composer-slowmode-cooldown",
-									&[("remaining", &formatted)],
-								))
-								.size(12.0)
-								.color(colors.warning),
+					let slash_run =
+						std::mem::take(&mut self.slash_commands.run)
+							&& keyboard_enabled && !self.ime_active
+							&& !ime_this_frame && self.slash_commands.can_submit(state, channel);
+					if (send || slash_run) && !cancel_edit {
+						if let Some((edit_channel, message, content)) = &editing {
+							self.submit_message_edit(
+								state,
+								*edit_channel,
+								*message,
+								content,
+								commands,
 							);
-							ctx.request_repaint_after(std::time::Duration::from_millis(250));
-						} else {
-							let duration = format_slowmode_duration(slowmode_seconds);
-							let key = if slowmode_bypass {
-								"composer-slowmode-bypassed"
-							} else {
-								"composer-slowmode-enabled"
-							};
-							ui.label(
-								RichText::new(crate::i18n::translate_args(
-									key,
-									&[("duration", &duration)],
-								))
-								.size(12.0)
-								.color(colors.muted),
-							);
+						} else if self.send_application_command(state, channel, commands)
+							|| self.handle_builtin_slash(state, channel, ctx, commands)
+						{
+						} else if oversized {
+							self.toasts
+								.push(design::Level::Error, oversized_text(upload_limit));
+						} else if !self.upload_busy
+							&& slowmode_remaining.is_none()
+							&& !(state.demo && self.attachment.is_some())
+						{
+							self.submit_composer(state, ctx, commands);
 						}
-					});
-				}
+						if !application_command {
+							edit.request_focus();
+						}
+						if application_command && self.slash_commands.active.is_none() {
+							ctx.memory_mut(|memory| memory.request_focus(composer_id));
+						}
+					}
+				});
 			});
+			if let Some((edit_channel, message)) = editing_key {
+				if state.freshness != Freshness::Fresh || !state.can_edit(edit_channel, message) {
+					ui.weak(crate::i18n::translate(
+						"lib-ime-updates-text-editing-this-message-is-unavailable-your-text-is-kept-until",
+					));
+				}
+			} else if !state.can_send(channel) && !application_command {
+				ui.weak(crate::i18n::translate(
+					"lib-ime-updates-text-sending-messages-is-unavailable-in-this-conversation-your-draft-is",
+				));
+			} else if self.attachment.is_some() && !state.can_attach(channel) {
+				ui.weak(crate::i18n::translate(
+					"lib-ime-updates-text-attaching-files-is-unavailable-here-remove-the-attachment-to-send",
+				));
+			} else if slowmode_seconds > 0 && !application_command {
+				ui.add_space(4.0);
+				ui.horizontal(|ui| {
+					ui.spacing_mut().item_spacing.x = 6.0;
+					if let Some(remaining_cd) = slowmode_remaining {
+						let secs = (remaining_cd.as_millis().div_ceil(1000) as u32).max(1);
+						let formatted = format_slowmode_duration(secs);
+						icons::inline(ui, icons::Icon::Calendar, 13.0, colors.warning);
+						ui.label(
+							RichText::new(crate::i18n::translate_args(
+								"composer-slowmode-cooldown",
+								&[("remaining", &formatted)],
+							))
+							.size(12.0)
+							.color(colors.warning),
+						);
+						ctx.request_repaint_after(std::time::Duration::from_millis(250));
+					} else {
+						let duration = format_slowmode_duration(slowmode_seconds);
+						let key = if slowmode_bypass {
+							"composer-slowmode-bypassed"
+						} else {
+							"composer-slowmode-enabled"
+						};
+						ui.label(
+							RichText::new(crate::i18n::translate_args(
+								key,
+								&[("duration", &duration)],
+							))
+							.size(12.0)
+							.color(colors.muted),
+						);
+					}
+				});
+			}
+		});
 		if editing_here {
 			self.editing = if cancel_edit { None } else { editing };
 			if cancel_edit {

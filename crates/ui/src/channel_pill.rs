@@ -256,6 +256,7 @@ impl<'a> Pill<'a> {
 			for rect in &rows {
 				ui.painter().rect_filled(*rect, RADIUS, fill);
 			}
+			crate::design::focus_outline(ui, &response, RADIUS as u8);
 			ui.painter().add(egui::epaint::TextShape::new(
 				pos,
 				galley.clone(),

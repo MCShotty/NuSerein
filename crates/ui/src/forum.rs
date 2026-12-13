@@ -193,7 +193,6 @@ impl ForumUi {
 		if let Some(command) = state.request_forum_posts(forum, false) {
 			commands.push(command);
 		}
-		let colors = design::palette(ui);
 		let mut open = None;
 		let mut archive_request = None;
 		let mut posts_request = false;
@@ -219,10 +218,11 @@ impl ForumUi {
 							.map(str::trim)
 							.filter(|topic| !topic.is_empty())
 						{
+							let colors = design::palette(ui);
 							egui::Frame::new()
 								.fill(colors.raised)
 								.stroke(egui::Stroke::new(1.0, colors.border))
-								.corner_radius(8)
+								.corner_radius(design::RADIUS_CONTROL)
 								.inner_margin(egui::Margin::symmetric(12, 8))
 								.show(ui, |ui| {
 									ui.set_width(ui.available_width());
@@ -309,40 +309,29 @@ impl ForumUi {
 						let now = time::OffsetDateTime::now_utc();
 						let loading = state.posts.parent == Some(forum) && state.posts.loading;
 						if active.is_empty() && archived.is_empty() && !loading {
-							ui.add_space(24.0);
-							ui.vertical_centered(|ui| {
-								ui.label(
-									design::semibold(
-										ui,
-										crate::i18n::translate_if_key(if filtered {
-											"forum-show-no-posts-match"
-										} else {
-											"forum-show-no-posts-loaded"
-										}),
-										16.0,
-									)
-									.color(colors.text_strong),
-								);
-								ui.label(
-									RichText::new(crate::i18n::translate_if_key(
-										if !query.is_empty() {
-											"forum-no-loaded-titles-match"
-										} else if filtered {
-											"forum-show-no-loaded-post-carries-the-selected-tags-load-more-or"
-										} else {
-											"forum-show-nothing-is-posted-here-yet-archived-posts-load-on-request"
-										},
-									))
-									.color(colors.muted),
-								);
-								if filtered
-									&& design::text_action(ui, "forum-clear-post-filters").clicked()
-								{
-									self.query.clear();
-									self.tags.clear();
-									ui.ctx().request_repaint();
-								}
+							let title = crate::i18n::translate_if_key(if filtered {
+								"forum-show-no-posts-match"
+							} else {
+								"forum-show-no-posts-loaded"
 							});
+							let detail = crate::i18n::translate_if_key(if !query.is_empty() {
+								"forum-no-loaded-titles-match"
+							} else if filtered {
+								"forum-show-no-loaded-post-carries-the-selected-tags-load-more-or"
+							} else {
+								"forum-show-nothing-is-posted-here-yet-archived-posts-load-on-request"
+							});
+							design::empty_state(ui, icons::Icon::Forum, &title, &detail);
+							if filtered {
+								ui.vertical_centered(|ui| {
+									if design::text_action(ui, "forum-clear-post-filters").clicked()
+									{
+										self.query.clear();
+										self.tags.clear();
+										ui.ctx().request_repaint();
+									}
+								});
+							}
 						}
 						let active: Vec<&Channel> = active
 							.into_iter()
@@ -1847,11 +1836,11 @@ fn reaction_chip(
 	let fill = if reaction.me {
 		colors
 			.accent
-			.gamma_multiply(if hovered { 0.28 } else { 0.18 })
+			.gamma_multiply(if hovered { 0.26 } else { 0.16 })
 	} else if hovered {
 		colors.hover
 	} else {
-		colors.sidebar
+		colors.raised
 	};
 	let stroke = if reaction.me || hovered {
 		colors.accent
@@ -1860,11 +1849,12 @@ fn reaction_chip(
 	};
 	ui.painter().rect(
 		rect,
-		8,
+		design::RADIUS_CONTROL,
 		fill,
 		egui::Stroke::new(1.0, stroke),
 		egui::StrokeKind::Inside,
 	);
+	design::focus_outline(ui, &response, design::RADIUS_CONTROL);
 	paint_emoji(
 		ui,
 		images,
@@ -1991,8 +1981,8 @@ fn stats_row(
 	reaction_click: &mut Option<(Id, model::ReactionEmoji)>,
 ) {
 	let colors = design::palette(ui);
-	ui.horizontal(|ui| {
-		ui.spacing_mut().item_spacing.x = 6.0;
+	ui.horizontal_wrapped(|ui| {
+		ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
 		if let Some(reaction) = state.post_reaction_or_default(post) {
 			if reaction_chip(ui, (images, state.demo), &reaction).clicked() {
 				*reaction_click = Some((post.id, reaction.emoji));

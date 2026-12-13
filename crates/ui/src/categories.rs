@@ -474,20 +474,14 @@ fn category_header(
 	);
 	let mut job = egui::text::LayoutJob::simple_singleline(
 		name.to_owned(),
-		egui::FontId::new(12.0, crate::design::medium_family(ui.ctx())),
+		egui::FontId::new(12.0, crate::design::semibold_family(ui.ctx())),
 		color,
 	);
-	job.wrap.max_width = (rect.width() - 24.0).max(10.0);
-	job.wrap.max_rows = 1;
-	job.wrap.break_anywhere = true;
+	job.wrap = egui::text::TextWrapping::truncate_at_width((rect.width() - 24.0).max(10.0));
 	let label = ui.painter().layout_job(job);
-	let label_rect = egui::Rect::from_min_size(
-		egui::pos2(rect.left() + 16.0, rect.bottom() - 6.0 - label.size().y),
-		egui::vec2(rect.width() - 24.0, label.size().y),
-	);
-	ui.painter()
-		.with_clip_rect(label_rect)
-		.galley(label_rect.min, label, color);
+	let label_pos = egui::pos2(rect.left() + 16.0, rect.bottom() - 6.0 - label.size().y);
+	ui.painter().galley(label_pos, label, color);
+	design::focus_outline(ui, &response, design::RADIUS_CONTROL);
 	let response = response.on_hover_text_with(|| {
 		format!(
 			"{name} {} · {count} {} · {}",
@@ -561,7 +555,7 @@ fn paint_shelf_rule(ui: &egui::Ui, rect: egui::Rect, rows: &[CachedRow], index: 
 	let colors = design::palette(ui);
 	ui.painter().hline(
 		rect.x_range().shrink(8.0),
-		rect.bottom() + 7.5,
+		rect.bottom() - 0.5,
 		egui::Stroke::new(1.0, colors.border),
 	);
 }
@@ -999,10 +993,11 @@ impl MessagingUi {
 						} else if hovered {
 							ui.painter().rect_filled(
 								row,
-								8,
+								design::RADIUS_CONTROL,
 								crate::design::row_highlight(ui, colors.hover, 1.0),
 							);
 						}
+						design::focus_outline(ui, &response, design::RADIUS_CONTROL);
 						if dm_list
 							&& channel.kind == 1 && let Some(user) = channel.recipients.first()
 						{
@@ -1010,7 +1005,7 @@ impl MessagingUi {
 								ui,
 								user,
 								row,
-								8,
+								design::RADIUS_CONTROL,
 								hovered,
 								access.muted(),
 								state.demo,
@@ -1114,12 +1109,19 @@ impl MessagingUi {
 								if channel.kind == 1
 									&& let Some(status) = status
 								{
+									let ring_bg = if active {
+										colors.selected
+									} else if hovered {
+										colors.hover
+									} else {
+										colors.sidebar
+									};
 									crate::profiles::presence_badge(
 										&mut inner,
 										avatar.rect,
 										status,
 										clients,
-										colors.sidebar,
+										ring_bg,
 									);
 								}
 								if channel.kind == 1 {
@@ -3232,8 +3234,7 @@ mod tests {
 					.unwrap_or((egui::Pos2::ZERO, egui::Color32::TRANSPARENT));
 				let near = |rect: egui::Rect| (rect.center().y - pos.y).abs() < 20.0;
 				let badge = rects.iter().any(|(rect, fill)| {
-					*fill == crate::notifications::MENTION_BADGE_COLOR
-						&& near(*rect) && rect.height() >= 20.0
+					*fill == colors.danger_fill() && near(*rect) && rect.height() >= 20.0
 				});
 				let pill = rects.iter().any(|(rect, fill)| {
 					*fill == colors.text_strong
