@@ -4,6 +4,35 @@ Recent synthetic/offline measurements are workload-specific. They do not establi
 performance, universal device results or application-wide memory bounds. The older upstream PR screenshot,
 log and per-run evidence archive has been removed; the summaries below retain the useful results.
 
+## Streaming and application capture pipeline (`6c40d7c` baseline → `perf/optimize-capture-streaming`)
+
+Compared clean `main` baseline `6c40d7c` with `perf/optimize-capture-streaming` on Linux 6.18.65 x86_64
+(2 vCPU Intel Xeon @ 2.30 GHz, 7.8 GiB RAM) using locked Rust 1.98.1 (`rustc 1.98.1`) release artifacts
+(`-O` component harnesses linked against real `rayon`, `platform`, and `chacha20poly1305` release rlibs,
+plus standard `cargo xtask package --format deb` with `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`,
+`strip = "symbols"`, `--no-default-features`, voice included).
+
+| Metric / method | Baseline (`6c40d7c`) | `perf/optimize-capture-streaming` | Delta |
+| --- | ---: | ---: | ---: |
+| `bgra_1440p_1to1` (`2560×1440 → 2560×1440` BGRA→I420, 3 warmup + 5×8 blocks, 3 runs) | 14.590 ms (14.569–14.630) | 6.485 ms (6.375–6.537) | −8.105 ms (−55.6%, 2.25× faster; checksum `0xec50b5aa57a3089f`) |
+| `bgra_6k_to_3456x1440` (`6144×2560 → 3456×1440` BGRA→I420, 3 warmup + 5×8 blocks, 3 runs) | 50.450 ms (49.965–50.725) | 39.623 ms (39.544–39.942) | −10.827 ms (−21.5%, 1.27× faster; checksum `0x7730ae9f53596bdf`) |
+| `nv12_1440p_to_i420` (`2560×1440` NV12→I420, 3 warmup + 5×20 blocks, 3 runs) | 1.821 ms (1.817–1.822) | 1.682 ms (1.626–1.683) | −0.139 ms (−7.6%; checksum `0x4205bad56a27dc22`) |
+| `crypto_seal_60k` (60,000 × 1166 B RTP packets, 1 warmup + 5 alternating runs) | 231.885 ms (229.377–235.033; 120,000 allocs) | 223.553 ms (220.353–227.269; 0 allocs) | −8.332 ms (−3.6%; sig `7`, −120,000 heap allocs) |
+| Linux release executable (`dist/serein`, SHA-256 `db8be77f`) | Unmeasured on `6c40d7c` | 104,272,888 B | Standard voice-included `.deb` smoke passed (328 files) |
+| Linux installed payload (`dpkg-deb --fsys-tarfile`, 328 files) | Unmeasured on `6c40d7c` | 234,588,160 B (229,049 KiB Installed-Size) | — |
+| Linux compressed `.deb` (`dist/serein_1.1.1-1_amd64.deb`, SHA-256 `c69dc24c`) | Unmeasured on `6c40d7c` | 144,224,100 B | — |
+
+Key pipeline changes: low-latency zero-lookahead defaults for live NVENC (`p4`/`tune=ll`/`rc-lookahead=0`/`surfaces=6`),
+AMF (`lowlatency`/`balanced`/`preanalysis=0`), QSV (`fast`/`look_ahead_depth=0`/`extbrc=0`), and VideoToolbox (`realtime=1`);
+zero-copy D3D11 surface encoding extended from AMD-only to NVIDIA NVENC, AMD AMF, and Intel QSV (derived `AV_PIX_FMT_QSV`);
+Windows `CAPTURE_GPU_SLOTS` tightened from `24 → 8`, VideoProcessor state cached, NV12 CPU staging preferred over BGRA when
+GPU surface encode is unavailable, and `PROCESS_SYNCHRONIZE` removed from WASAPI process loopback (strictly `PROCESS_QUERY_LIMITED_INFORMATION`
+for anti-cheat compatibility); in-place forced IDR without encoder teardown on non-AMF backends; bit-exact 1:1 BGRA→I420 fast path
+and parallelized NV12 deinterleave; upstream GStreamer early drop before CPU conversion/crop/scale; macOS ScreenCaptureKit GPU
+scaling + pre-lock backpressure + buffer recycling; zero-allocation RTP AEAD sealing (`seal_into`); and visibility-gated desktop
+UI/preview uploads and cached wgpu texture views/uniforms. Live Windows/macOS game FPS impact, GPU/VRAM telemetry on physical
+NVIDIA/AMD/Intel hardware, Windows/macOS package sizes, and live Discord interoperability are unmeasured in this Linux environment.
+
 ## Active CPU hotpaths (`4193a6e` baseline → `perf/active-cpu-hotpaths`)
 
 Compared clean `main` baseline `4193a6e` (`replay-bench` SHA-256 `1d92ef7f`) with `perf/active-cpu-hotpaths`

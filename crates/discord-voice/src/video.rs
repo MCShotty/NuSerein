@@ -454,6 +454,12 @@ pub(crate) fn validate_source_for_codec(
 ) -> Result<(), &'static str> {
 	bitstream::validate(frame, codec)
 }
+pub(crate) fn inspect_source_for_codec(
+	frame: &[u8],
+	codec: VideoCodec,
+) -> Result<bitstream::SourceInspection, &'static str> {
+	bitstream::inspect_source(frame, codec)
+}
 /// Authenticate before calling: restore AV1 lengths removed for DAVE, then
 /// inspect the incoming access unit under its independent receive byte budget.
 pub(crate) fn prepare_received(data: Vec<u8>, codec: VideoCodec) -> Result<Vec<u8>, &'static str> {

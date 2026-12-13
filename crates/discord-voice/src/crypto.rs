@@ -1,6 +1,6 @@
 use chacha20poly1305::{
 	KeyInit, XChaCha20Poly1305, XNonce,
-	aead::{Aead, Payload},
+	aead::{Aead, AeadInPlace, Payload},
 };
 use davey::{DaveSession, ProposalsOperationType, SigningKeyPair};
 use openmls::prelude::{
@@ -69,54 +69,98 @@ impl Encryption {
 		}
 	}
 	pub fn seal(&mut self, header: &[u8; 12], frame: &[u8]) -> Result<Vec<u8>, &'static str> {
-		self.seal_packet(header, frame)
+		let mut packet = Vec::new();
+		self.seal_packet_into(header, frame, &mut packet)?;
+		Ok(packet)
+	}
+	/// Encrypt one RTP packet into a caller-owned buffer with zero heap allocations
+	/// once the buffer has been warmed to MTU capacity.
+	pub fn seal_into(
+		&mut self,
+		header: &[u8; 12],
+		frame: &[u8],
+		out: &mut Vec<u8>,
+	) -> Result<(), &'static str> {
+		self.seal_packet_into(header, frame, out)
 	}
 	/// Discord's unofficial RFC 8285 extension 9 marks context audio as soundshare.
 	/// The extension preamble is authenticated; its four-byte body is encrypted.
+	#[cfg_attr(not(test), allow(dead_code))]
 	pub fn seal_soundshare(
 		&mut self,
 		header: &[u8; 12],
 		frame: &[u8],
 	) -> Result<Vec<u8>, &'static str> {
+		let mut packet = Vec::new();
+		self.seal_soundshare_into(header, frame, &mut packet)?;
+		Ok(packet)
+	}
+	pub fn seal_soundshare_into(
+		&mut self,
+		header: &[u8; 12],
+		frame: &[u8],
+		out: &mut Vec<u8>,
+	) -> Result<(), &'static str> {
 		if frame.len() > MAX_PACKET - 40 {
 			return Err("Stream audio packet exceeds transport limit");
 		}
+		self.counter = self
+			.counter
+			.checked_add(1)
+			.ok_or("Voice transport nonce exhausted; rejoin the call")?;
 		let mut extended = [0; 16];
 		extended[..12].copy_from_slice(header);
 		extended[0] |= 0x10;
 		extended[12..].copy_from_slice(&[0xbe, 0xde, 0, 1]);
-		let mut payload = Vec::with_capacity(4 + frame.len());
-		payload.extend([0x90, 0x04, 0, 0]);
-		payload.extend_from_slice(frame);
-		self.seal_packet(&extended, &payload)
+		let mut nonce = [0; 24];
+		nonce[..4].copy_from_slice(&self.counter.to_be_bytes());
+		out.clear();
+		out.reserve(extended.len() + 4 + frame.len() + 20);
+		out.extend_from_slice(&extended);
+		out.extend_from_slice(&[0x90, 0x04, 0, 0]);
+		out.extend_from_slice(frame);
+		let tag = self
+			.cipher
+			.encrypt_in_place_detached(
+				XNonce::from_slice(&nonce),
+				&extended,
+				&mut out[extended.len()..],
+			)
+			.map_err(|_| "Voice transport encryption failed")?;
+		out.extend_from_slice(&tag);
+		out.extend_from_slice(&nonce[..4]);
+		Ok(())
 	}
-	fn seal_packet(&mut self, header: &[u8], frame: &[u8]) -> Result<Vec<u8>, &'static str> {
+	fn seal_packet_into(
+		&mut self,
+		header: &[u8],
+		frame: &[u8],
+		out: &mut Vec<u8>,
+	) -> Result<(), &'static str> {
 		self.counter = self
 			.counter
 			.checked_add(1)
 			.ok_or("Voice transport nonce exhausted; rejoin the call")?;
 		let mut nonce = [0; 24];
 		nonce[..4].copy_from_slice(&self.counter.to_be_bytes());
-		let data = self
+		out.clear();
+		out.reserve(header.len() + frame.len() + 20);
+		out.extend_from_slice(header);
+		out.extend_from_slice(frame);
+		let tag = self
 			.cipher
-			.encrypt(
-				XNonce::from_slice(&nonce),
-				Payload {
-					msg: frame,
-					aad: header,
-				},
-			)
+			.encrypt_in_place_detached(XNonce::from_slice(&nonce), header, &mut out[header.len()..])
 			.map_err(|_| "Voice transport encryption failed")?;
-		let mut packet = Vec::with_capacity(header.len() + data.len() + 4);
-		packet.extend_from_slice(header);
-		packet.extend_from_slice(&data);
-		packet.extend_from_slice(&nonce[..4]);
-		Ok(packet)
+		out.extend_from_slice(&tag);
+		out.extend_from_slice(&nonce[..4]);
+		Ok(())
 	}
 	/// Encrypt one RTCP packet: the eight-byte header stays clear as associated data, the
 	/// rest is sealed and the four-byte nonce trails, as in the `rtpsize` RTP framing.
 	pub fn seal_rtcp(&mut self, header: &[u8; 8], body: &[u8]) -> Result<Vec<u8>, &'static str> {
-		self.seal_packet(header, body)
+		let mut packet = Vec::new();
+		self.seal_packet_into(header, body, &mut packet)?;
+		Ok(packet)
 	}
 	/// Authenticate RTCP feedback before honoring a PLI for our video SSRC.
 	/// As with `seal_rtcp`, only the first eight bytes remain clear on the wire.
@@ -1031,5 +1075,32 @@ mod tests {
 		alice.enter_sole_member_waiting().unwrap();
 		assert!(alice.waiting);
 		assert!(!alice.ready);
+	}
+
+	#[test]
+	fn seal_into_matches_seal_byte_for_byte() {
+		let key = [42u8; 32];
+		let mut alloc_crypto = Encryption::new(&key);
+		let mut reuse_crypto = Encryption::new(&key);
+		let mut wire = Vec::with_capacity(MAX_PACKET);
+		let header = [0x80, 101 | 0x80, 0, 7, 0, 0, 0x0b, 0xb8, 0, 0, 0, 99];
+		for len in [1usize, 16, 480, 1166] {
+			let payload: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8).collect();
+			let expected = alloc_crypto.seal(&header, &payload).unwrap();
+			reuse_crypto
+				.seal_into(&header, &payload, &mut wire)
+				.unwrap();
+			assert_eq!(wire, expected);
+			let opened = reuse_crypto.open(&wire).unwrap();
+			assert_eq!(opened.payload, payload);
+
+			let expected_audio = alloc_crypto.seal_soundshare(&header, &payload).unwrap();
+			reuse_crypto
+				.seal_soundshare_into(&header, &payload, &mut wire)
+				.unwrap();
+			assert_eq!(wire, expected_audio);
+			let opened_audio = reuse_crypto.open(&wire).unwrap();
+			assert_eq!(opened_audio.payload, payload);
+		}
 	}
 }

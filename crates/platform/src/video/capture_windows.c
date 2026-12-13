@@ -20,7 +20,7 @@
 #include <libavutil/hwcontext_d3d11va.h>
 #include <libavutil/pixfmt.h>
 
-#define CAPTURE_GPU_SLOTS 24
+#define CAPTURE_GPU_SLOTS 8
 #define CAPTURE_CPU_SLOTS 3
 #define CAPTURE_MAX_SLOTS CAPTURE_GPU_SLOTS
 #define CAPTURE_MAX_BYTES ((size_t)512 * 1024 * 1024)
@@ -73,7 +73,8 @@ struct Capture {
     uint32_t source_width, source_height, width, height, format;
     DXGI_FORMAT input_format, output_format;
     int configured, gpu_export, adapter_matches, scaled;
-    int disable_processing;
+    int processor_configured, preview_configured;
+    int disable_nv12, disable_processing;
     LONG force_cpu;
     SereinVideoAdapter selected;
     int has_selected;
@@ -192,6 +193,7 @@ static void pool_clear(Capture *capture)
     capture->input_texture = NULL;
     capture->processor = NULL;
     capture->enumerator = NULL;
+    capture->processor_configured = 0;
     capture->count = 0;
 }
 
@@ -302,8 +304,8 @@ static int initialize_gpu(Capture *capture, uint32_t width, uint32_t height)
     AVD3D11VADeviceContext *native;
     AVHWFramesContext *frames;
     AVD3D11VAFramesContext *native_frames;
-    /* Lookahead is unchanged: twenty-four reusable NV12 frames accommodate
-     * sixteen-picture analysis plus capture/transport credits. */
+    /* Low-latency encoding needs only a compact 8-slot NV12 pool, keeping
+     * capture VRAM usage bounded even at 4K and 8K resolutions. */
     size_t bytes = (size_t)((width + 127) & ~127u) * ((height + 127) & ~127u) * 3 / 2;
     if (!capture->gpu_export || bytes > (CAPTURE_MAX_BYTES - 4 * 1024 * 1024) / CAPTURE_GPU_SLOTS)
         return 0;
@@ -361,7 +363,9 @@ static int configure(Capture *capture, uint32_t width, uint32_t height,
     capture->format = format;
     capture->output_format = capture->input_format;
     capture->scaled = 0;
-    if (format == 0 && !capture->disable_processing && make_processor(capture, width, height, target_width, target_height,
+    int even_target = (target_width & 1) == 0 && (target_height & 1) == 0;
+    if (capture->gpu_export && format == 0 && even_target && !capture->disable_processing && !capture->disable_nv12 &&
+            make_processor(capture, width, height, target_width, target_height,
             capture->input_format, DXGI_FORMAT_NV12, &capture->enumerator, &capture->processor)) {
         gpu = initialize_gpu(capture, target_width, target_height);
         if (gpu) {
@@ -376,30 +380,60 @@ static int configure(Capture *capture, uint32_t width, uint32_t height,
     }
     if (!gpu) {
         /* Preserve half-float HDR bytes for the existing shared tone mapper.
-         * SDR fallback still scales on the video processor before readback. */
-        if (format == 0 && !capture->disable_processing && make_processor(capture, width, height, target_width, target_height,
-                capture->input_format, DXGI_FORMAT_B8G8R8A8_UNORM, &capture->enumerator, &capture->processor)) {
-            capture->width = target_width;
-            capture->height = target_height;
-            capture->scaled = 1;
-        }
-        per_slot = (size_t)capture->width * capture->height * (format == 1 ? 8 : 4) * (capture->scaled ? 2 : 1);
-        capture->count = (unsigned)((CAPTURE_MAX_BYTES - 4 * 1024 * 1024) / per_slot);
-        if (capture->count > CAPTURE_CPU_SLOTS) capture->count = CAPTURE_CPU_SLOTS;
-        if (capture->count < 2) goto failed;
-        for (unsigned i = 0; i < capture->count; ++i) {
-            CaptureSlot *slot = &capture->slots[i];
-            if (!texture_new(capture, capture->width, capture->height, capture->output_format, 1, &slot->staging) ||
-                !query_new(capture, &slot->done)) goto failed;
-            if (capture->scaled && (!texture_new(capture, capture->width, capture->height, capture->output_format, 0, &slot->texture) ||
-                !output_view(capture, slot->texture, 0, capture->enumerator, &slot->view))) goto failed;
+         * SDR CPU fallback prefers GPU-scaled NV12 staging (1.5 B/px instead of
+         * 4 B/px BGRA) to cut PCIe readback by 62.5% and skip CPU RGB->YUV,
+         * falling back cleanly to BGRA or raw staging if NV12 allocation fails. */
+        int try_nv12 = format == 0 && even_target && !capture->disable_processing && !capture->disable_nv12;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            int ok = 1;
+            capture->width = width;
+            capture->height = height;
+            capture->format = format;
+            capture->output_format = capture->input_format;
+            capture->scaled = 0;
+            if (attempt == 0 && try_nv12 &&
+                    make_processor(capture, width, height, target_width, target_height,
+                    capture->input_format, DXGI_FORMAT_NV12, &capture->enumerator, &capture->processor)) {
+                capture->width = target_width;
+                capture->height = target_height;
+                capture->format = 2;
+                capture->output_format = DXGI_FORMAT_NV12;
+                capture->scaled = 1;
+            } else if (format == 0 && !capture->disable_processing && make_processor(capture, width, height, target_width, target_height,
+                    capture->input_format, DXGI_FORMAT_B8G8R8A8_UNORM, &capture->enumerator, &capture->processor)) {
+                capture->width = target_width;
+                capture->height = target_height;
+                capture->scaled = 1;
+            }
+            if (capture->format == 2) {
+                per_slot = (size_t)capture->width * capture->height * 3;
+            } else {
+                per_slot = (size_t)capture->width * capture->height * (format == 1 ? 8 : 4) * (capture->scaled ? 2 : 1);
+            }
+            capture->count = (unsigned)((CAPTURE_MAX_BYTES - 4 * 1024 * 1024) / per_slot);
+            if (capture->count > CAPTURE_CPU_SLOTS) capture->count = CAPTURE_CPU_SLOTS;
+            if (capture->count < 2) {
+                ok = 0;
+            } else {
+                for (unsigned i = 0; i < capture->count; ++i) {
+                    CaptureSlot *slot = &capture->slots[i];
+                    if (!texture_new(capture, capture->width, capture->height, capture->output_format, 1, &slot->staging) ||
+                        !query_new(capture, &slot->done)) { ok = 0; break; }
+                    if (capture->scaled && (!texture_new(capture, capture->width, capture->height, capture->output_format, 0, &slot->texture) ||
+                        !output_view(capture, slot->texture, 0, capture->enumerator, &slot->view))) { ok = 0; break; }
+                }
+            }
+            if (ok) break;
+            pool_clear(capture);
+            if (attempt == 0 && capture->format == 2) {
+                try_nv12 = 0;
+                continue;
+            }
+            return 0;
         }
     }
     capture->configured = 1;
     return 1;
-failed:
-    pool_clear(capture);
-    return 0;
 }
 
 static int process(Capture *capture, ID3D11Texture2D *source, uint32_t slice,
@@ -410,15 +444,12 @@ static int process(Capture *capture, ID3D11Texture2D *source, uint32_t slice,
 {
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC input_description = {0};
     ID3D11VideoProcessorInputView *input = NULL;
-    ID3D11VideoProcessorInputView **cached_view = enumerator == capture->enumerator ? &capture->input_view : &capture->preview_input_view;
-    ID3D11Texture2D **cached_texture = enumerator == capture->enumerator ? &capture->input_texture : &capture->preview_input_texture;
-    uint32_t *cached_slice = enumerator == capture->enumerator ? &capture->input_slice : &capture->preview_input_slice;
+    int main_pass = enumerator == capture->enumerator;
+    ID3D11VideoProcessorInputView **cached_view = main_pass ? &capture->input_view : &capture->preview_input_view;
+    ID3D11Texture2D **cached_texture = main_pass ? &capture->input_texture : &capture->preview_input_texture;
+    uint32_t *cached_slice = main_pass ? &capture->input_slice : &capture->preview_input_slice;
+    int *configured = main_pass ? &capture->processor_configured : &capture->preview_configured;
     D3D11_VIDEO_PROCESSOR_STREAM stream = {0};
-    D3D11_VIDEO_PROCESSOR_COLOR_SPACE input_color = {0}, output_color = {0};
-    RECT source_rect = {0, 0, (LONG)source_width, (LONG)source_height};
-    RECT output_rect = {0, 0, (LONG)width, (LONG)height};
-    RECT destination_rect = output_rect;
-    D3D11_VIDEO_COLOR background = {0};
     HRESULT result;
     input_description.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
     input_description.Texture2D.ArraySlice = slice;
@@ -436,31 +467,39 @@ static int process(Capture *capture, ID3D11Texture2D *source, uint32_t slice,
         capture->stats.resources_created++;
     }
     input = *cached_view;
-    input_color.Nominal_Range = input_yuv ? 1 : 2;
-    output_color.Nominal_Range = output_yuv ? 1 : 2;
-    /* Zero matrix selector is BT.601, matching the existing CPU I420 path. */
-    ID3D11VideoContext_VideoProcessorSetStreamColorSpace(capture->video_context, processor, 0, &input_color);
-    ID3D11VideoContext_VideoProcessorSetOutputColorSpace(capture->video_context, processor, &output_color);
-    ID3D11VideoContext_VideoProcessorSetStreamFrameFormat(capture->video_context, processor, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
-    ID3D11VideoContext_VideoProcessorSetStreamSourceRect(capture->video_context, processor, 0, TRUE, &source_rect);
-    /* Fit uniformly. Even codec alignment must not stretch an odd source. */
-    if ((uint64_t)source_width * height > (uint64_t)source_height * width) {
-        uint32_t scaled = (uint32_t)(((uint64_t)source_height * width + source_width / 2) / source_width);
-        if (!scaled) scaled = 1;
-        destination_rect.top = (LONG)(height - scaled) / 2;
-        destination_rect.bottom = destination_rect.top + (LONG)scaled;
-    } else {
-        uint32_t scaled = (uint32_t)(((uint64_t)source_width * height + source_height / 2) / source_height);
-        if (!scaled) scaled = 1;
-        destination_rect.left = (LONG)(width - scaled) / 2;
-        destination_rect.right = destination_rect.left + (LONG)scaled;
+    if (!*configured) {
+        D3D11_VIDEO_PROCESSOR_COLOR_SPACE input_color = {0}, output_color = {0};
+        RECT source_rect = {0, 0, (LONG)source_width, (LONG)source_height};
+        RECT output_rect = {0, 0, (LONG)width, (LONG)height};
+        RECT destination_rect = output_rect;
+        D3D11_VIDEO_COLOR background = {0};
+        input_color.Nominal_Range = input_yuv ? 1 : 2;
+        output_color.Nominal_Range = output_yuv ? 1 : 2;
+        /* Zero matrix selector is BT.601, matching the existing CPU I420 path. */
+        ID3D11VideoContext_VideoProcessorSetStreamColorSpace(capture->video_context, processor, 0, &input_color);
+        ID3D11VideoContext_VideoProcessorSetOutputColorSpace(capture->video_context, processor, &output_color);
+        ID3D11VideoContext_VideoProcessorSetStreamFrameFormat(capture->video_context, processor, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+        ID3D11VideoContext_VideoProcessorSetStreamSourceRect(capture->video_context, processor, 0, TRUE, &source_rect);
+        /* Fit uniformly. Even codec alignment must not stretch an odd source. */
+        if ((uint64_t)source_width * height > (uint64_t)source_height * width) {
+            uint32_t scaled = (uint32_t)(((uint64_t)source_height * width + source_width / 2) / source_width);
+            if (!scaled) scaled = 1;
+            destination_rect.top = (LONG)(height - scaled) / 2;
+            destination_rect.bottom = destination_rect.top + (LONG)scaled;
+        } else {
+            uint32_t scaled = (uint32_t)(((uint64_t)source_width * height + source_height / 2) / source_height);
+            if (!scaled) scaled = 1;
+            destination_rect.left = (LONG)(width - scaled) / 2;
+            destination_rect.right = destination_rect.left + (LONG)scaled;
+        }
+        background.RGBA.A = 1.0f;
+        ID3D11VideoContext_VideoProcessorSetOutputBackgroundColor(capture->video_context, processor, FALSE, &background);
+        ID3D11VideoContext_VideoProcessorSetStreamDestRect(capture->video_context, processor, 0, TRUE, &destination_rect);
+        ID3D11VideoContext_VideoProcessorSetOutputTargetRect(capture->video_context, processor, TRUE, &output_rect);
+        /* Capture has no interlacing or temporal filtering; avoid hidden history. */
+        ID3D11VideoContext_VideoProcessorSetStreamAutoProcessingMode(capture->video_context, processor, 0, FALSE);
+        *configured = 1;
     }
-    background.RGBA.A = 1.0f;
-    ID3D11VideoContext_VideoProcessorSetOutputBackgroundColor(capture->video_context, processor, FALSE, &background);
-    ID3D11VideoContext_VideoProcessorSetStreamDestRect(capture->video_context, processor, 0, TRUE, &destination_rect);
-    ID3D11VideoContext_VideoProcessorSetOutputTargetRect(capture->video_context, processor, TRUE, &output_rect);
-    /* Capture has no interlacing or temporal filtering; avoid hidden history. */
-    ID3D11VideoContext_VideoProcessorSetStreamAutoProcessingMode(capture->video_context, processor, 0, FALSE);
     stream.Enable = TRUE;
     stream.pInputSurface = input;
     result = ID3D11VideoContext_VideoProcessorBlt(capture->video_context, processor, output, 0, 1, &stream);
@@ -509,9 +548,9 @@ int serein_capture_submit(void *opaque, void *native_texture, uint32_t width,
         if (!process(capture, texture, 0, capture->enumerator, capture->processor, slot->view,
                 width, height, capture->width, capture->height, 0, capture->format == 2)) {
             /* Some drivers advertise a format then reject the actual blit or
-             * alignment. Request at most NV12->BGRA->raw staging, preserving
+             * alignment. Step down NV12 -> BGRA -> raw staging, preserving
              * the same approved texture and encoder quality. */
-            InterlockedExchange(&capture->force_cpu, capture->format == 2 ? 1 : 2);
+            InterlockedExchange(&capture->force_cpu, capture->format == 2 ? 2 : 3);
             ID3D11Texture2D_Release(slot->source);
             slot->source = NULL;
             capture->stats.skipped++;
@@ -609,11 +648,12 @@ void *serein_capture_replacement(void *opaque, int gpu_export)
     replacement = serein_capture_open(capture->device, capture->context,
         capture->has_selected ? &capture->selected : NULL, gpu_export);
     if (replacement) {
+        LONG reason = InterlockedCompareExchange(&capture->force_cpu, 0, 0);
         synchronization_release(replacement->synchronization);
         replacement->synchronization = capture->synchronization;
         InterlockedIncrement(&replacement->synchronization->references);
-        replacement->disable_processing = capture->disable_processing ||
-            InterlockedCompareExchange(&capture->force_cpu, 0, 0) >= 2;
+        replacement->disable_nv12 = capture->disable_nv12 || reason >= 2;
+        replacement->disable_processing = capture->disable_processing || reason >= 3;
     }
     return replacement;
 }
@@ -687,9 +727,13 @@ int serein_capture_frame_download(void *opaque, uint8_t *output, size_t capacity
         goto failed;
     }
     rows = slot->description.height + (slot->description.format == 2 ? slot->description.height / 2 : 0);
-    for (uint32_t row = 0; row < rows; ++row)
-        memcpy(output + (size_t)row * slot->description.stride,
-            (const uint8_t *)mapped.pData + (size_t)row * mapped.RowPitch, slot->description.stride);
+    if (mapped.RowPitch == slot->description.stride) {
+        memcpy(output, mapped.pData, slot->description.bytes);
+    } else {
+        for (uint32_t row = 0; row < rows; ++row)
+            memcpy(output + (size_t)row * slot->description.stride,
+                (const uint8_t *)mapped.pData + (size_t)row * mapped.RowPitch, slot->description.stride);
+    }
     ID3D11DeviceContext_Unmap(capture->context, (ID3D11Resource *)staging, 0);
     QueryPerformanceCounter(&ended);
     QueryPerformanceFrequency(&frequency);
@@ -720,7 +764,13 @@ static void preview_clear(Capture *capture)
     capture->preview_enumerator = NULL;
     capture->preview_input_view = NULL;
     capture->preview_input_texture = NULL;
+    capture->preview_configured = 0;
     capture->preview_pending = 0;
+}
+
+static inline uint8_t clamp_byte(int value)
+{
+    return value < 0 ? 0 : value > 255 ? 255 : (uint8_t)value;
 }
 
 int serein_capture_frame_preview(void *opaque, uint32_t max_width,
@@ -763,16 +813,40 @@ int serein_capture_frame_preview(void *opaque, uint32_t max_width,
             0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
         if (result == DXGI_ERROR_WAS_STILL_DRAWING) { capture_unlock(capture); return 0; }
         if (FAILED(result)) goto failed;
-        if (!mapped.pData || mapped.RowPitch < capture->width * bytes) {
+        if (!mapped.pData || mapped.RowPitch < slot->description.stride) {
             ID3D11DeviceContext_Unmap(capture->context, (ID3D11Resource *)slot->staging, 0);
             goto failed;
         }
-        for (uint32_t row = 0; row < height; ++row) {
-            uint32_t source_row = (uint32_t)((uint64_t)row * capture->height / height);
-            for (uint32_t column = 0; column < width; ++column) {
-                uint32_t source_column = (uint32_t)((uint64_t)column * capture->width / width);
-                memcpy(output + ((size_t)row * width + column) * bytes,
-                    (const uint8_t *)mapped.pData + (size_t)source_row * mapped.RowPitch + (size_t)source_column * bytes, bytes);
+        if (slot->description.format == 2) {
+            const uint8_t *y_plane = (const uint8_t *)mapped.pData;
+            const uint8_t *uv_plane = y_plane + (size_t)capture->height * mapped.RowPitch;
+            for (uint32_t row = 0; row < height; ++row) {
+                uint32_t source_row = (uint32_t)((uint64_t)row * capture->height / height);
+                const uint8_t *y_row = y_plane + (size_t)source_row * mapped.RowPitch;
+                const uint8_t *uv_row = uv_plane + (size_t)(source_row >> 1) * mapped.RowPitch;
+                uint8_t *dst_row = output + (size_t)row * width * 4;
+                for (uint32_t column = 0; column < width; ++column) {
+                    uint32_t source_column = (uint32_t)((uint64_t)column * capture->width / width);
+                    uint32_t uv_column = source_column & ~1U;
+                    int c = (int)y_row[source_column] - 16;
+                    int d = (int)uv_row[uv_column] - 128;
+                    int e = (int)uv_row[uv_column + 1] - 128;
+                    int y298 = 298 * c;
+                    uint8_t *dst = dst_row + (size_t)column * 4;
+                    dst[0] = clamp_byte((y298 + 516 * d + 128) >> 8);
+                    dst[1] = clamp_byte((y298 - 100 * d - 208 * e + 128) >> 8);
+                    dst[2] = clamp_byte((y298 + 409 * e + 128) >> 8);
+                    dst[3] = 255;
+                }
+            }
+        } else {
+            for (uint32_t row = 0; row < height; ++row) {
+                uint32_t source_row = (uint32_t)((uint64_t)row * capture->height / height);
+                for (uint32_t column = 0; column < width; ++column) {
+                    uint32_t source_column = (uint32_t)((uint64_t)column * capture->width / width);
+                    memcpy(output + ((size_t)row * width + column) * bytes,
+                        (const uint8_t *)mapped.pData + (size_t)source_row * mapped.RowPitch + (size_t)source_column * bytes, bytes);
+                }
             }
         }
         ID3D11DeviceContext_Unmap(capture->context, (ID3D11Resource *)slot->staging, 0);
@@ -818,8 +892,12 @@ int serein_capture_frame_preview(void *opaque, uint32_t max_width,
             ID3D11DeviceContext_Unmap(capture->context, (ID3D11Resource *)capture->preview_staging, 0);
             goto failed;
         }
-        for (uint32_t row = 0; row < height; ++row)
-            memcpy(output + (size_t)row * width * 4, (const uint8_t *)mapped.pData + (size_t)row * mapped.RowPitch, (size_t)width * 4);
+        if (mapped.RowPitch == width * 4) {
+            memcpy(output, mapped.pData, (size_t)width * height * 4);
+        } else {
+            for (uint32_t row = 0; row < height; ++row)
+                memcpy(output + (size_t)row * width * 4, (const uint8_t *)mapped.pData + (size_t)row * mapped.RowPitch, (size_t)width * 4);
+        }
         ID3D11DeviceContext_Unmap(capture->context, (ID3D11Resource *)capture->preview_staging, 0);
         capture->preview_pending = 0;
     }

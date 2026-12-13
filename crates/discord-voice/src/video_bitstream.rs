@@ -142,11 +142,194 @@ fn write_size(mut size: usize, bytes: &mut Vec<u8>) {
 	bytes.push(size as u8);
 }
 
-pub(super) fn validate(frame: &[u8], codec: VideoCodec) -> Result<(), &'static str> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SourceInspection {
+	pub keyframe: bool,
+	pub has_parameters: bool,
+}
+
+/// Single-pass zero-allocation validation, keyframe detection, and parameter-set
+/// inspection for outgoing encoder access units.
+pub(super) fn inspect_source(
+	frame: &[u8],
+	codec: VideoCodec,
+) -> Result<SourceInspection, &'static str> {
 	if frame.len() > MAX_BYTES {
 		return Err("Encoded video frame exceeds the sharing limit");
 	}
-	validate_units(frame, codec)
+	match codec {
+		VideoCodec::H264 | VideoCodec::H265 => inspect_annex_b(frame, codec),
+		VideoCodec::Av1 => inspect_av1(frame),
+	}
+}
+
+fn inspect_annex_b(frame: &[u8], codec: VideoCodec) -> Result<SourceInspection, &'static str> {
+	let len = frame.len();
+	let first_size = if frame.starts_with(&[0, 0, 0, 1]) {
+		4
+	} else if frame.starts_with(&[0, 0, 1]) {
+		3
+	} else {
+		return Err("Video frame is not Annex B");
+	};
+	let mut units = 0usize;
+	let mut keyframe = false;
+	let mut found_params = 0u8;
+	let mut unit_start = first_size;
+	let mut at = first_size;
+	loop {
+		let next = find_start_code(frame, at);
+		let unit_end = next.map_or(len, |(pos, _)| pos);
+		units += 1;
+		if units > MAX_UNITS {
+			return Err("Video frame exceeds its unit limit");
+		}
+		if unit_start >= unit_end {
+			return Err("Video frame contains an empty NAL unit");
+		}
+		let unit = &frame[unit_start..unit_end];
+		match codec {
+			VideoCodec::H264 => {
+				let nal_type = unit[0] & 31;
+				if unit.len() < 2 || unit[0] & 0x80 != 0 || !(1..=23).contains(&nal_type) {
+					return Err("Invalid video NAL header");
+				}
+				match nal_type {
+					5 => keyframe = true,
+					7 => found_params |= 1,
+					8 => found_params |= 2,
+					_ => {}
+				}
+			}
+			VideoCodec::H265 => {
+				let nal_type = (unit[0] >> 1) & 63;
+				if unit.len() < 3 || unit[0] & 0x80 != 0 || nal_type >= 48 || unit[1] & 7 == 0 {
+					return Err("Invalid video NAL header");
+				}
+				match nal_type {
+					16..=21 => keyframe = true,
+					32 => found_params |= 4,
+					33 => found_params |= 1,
+					34 => found_params |= 2,
+					_ => {}
+				}
+			}
+			VideoCodec::Av1 => return Err("Invalid video NAL header"),
+		}
+		match next {
+			Some((pos, size)) => {
+				unit_start = pos + size;
+				at = unit_start;
+			}
+			None => break,
+		}
+	}
+	let required = if codec == VideoCodec::H264 { 3 } else { 7 };
+	Ok(SourceInspection {
+		keyframe,
+		has_parameters: found_params == required,
+	})
+}
+
+fn find_start_code(frame: &[u8], mut at: usize) -> Option<(usize, usize)> {
+	let len = frame.len();
+	while at + 3 <= len {
+		if frame[at] == 0 && frame[at + 1] == 0 {
+			if frame[at + 2] == 1 {
+				return Some((at, 3));
+			}
+			if at + 4 <= len && frame[at + 2] == 0 && frame[at + 3] == 1 {
+				return Some((at, 4));
+			}
+		}
+		at += 1;
+	}
+	None
+}
+
+fn inspect_av1(frame: &[u8]) -> Result<SourceInspection, &'static str> {
+	let mut units = 0usize;
+	let mut at = 0usize;
+	let mut has_frame = false;
+	let mut has_sequence = false;
+	let mut reduced = None;
+	let mut keyframe = None;
+	while at < frame.len() {
+		if units == MAX_UNITS {
+			return Err("AV1 frame exceeds its OBU limit");
+		}
+		let header = frame[at];
+		at += 1;
+		let kind = (header >> 3) & 15;
+		if header & 0x81 != 0 || (!(1..=8).contains(&kind) && kind != 15) {
+			return Err("Invalid AV1 OBU header");
+		}
+		if header & 4 != 0 {
+			let value = *frame.get(at).ok_or("Truncated AV1 OBU extension")?;
+			if value & 7 != 0 {
+				return Err("Invalid AV1 OBU extension");
+			}
+			at += 1;
+		}
+		let size = if header & 2 != 0 {
+			let (size, consumed) = read_size(&frame[at..])?;
+			at += consumed;
+			size
+		} else {
+			return Err("AV1 encoder output requires explicit OBU sizes");
+		};
+		if size > frame.len() - at {
+			return Err("AV1 OBU exceeds its frame");
+		}
+		if size == 0 && !matches!(kind, 2 | 15) {
+			return Err("Empty AV1 OBU payload");
+		}
+		let payload = &frame[at..at + size];
+		units += 1;
+		if kind == 1 {
+			has_sequence = true;
+			let first = payload[0];
+			if first >> 5 > 2 || (first & 8 != 0 && first & 16 == 0) {
+				keyframe = Some(false);
+			} else {
+				reduced = Some(first & 8 != 0);
+			}
+		} else if matches!(kind, 3 | 6) {
+			has_frame = true;
+			if keyframe.is_none() {
+				keyframe = Some(reduced.is_some_and(|r| r || payload[0] & 0xe0 == 0));
+			}
+		}
+		at += size;
+	}
+	if units == 0 {
+		return Err("AV1 frame has no OBUs");
+	}
+	if !has_frame {
+		return Err("AV1 access unit has no frame header");
+	}
+	Ok(SourceInspection {
+		keyframe: keyframe.unwrap_or(false),
+		has_parameters: has_sequence,
+	})
+}
+
+fn all_four_byte_start_codes(frame: &[u8]) -> bool {
+	if !frame.starts_with(&[0, 0, 0, 1]) {
+		return false;
+	}
+	let mut at = 4;
+	while let Some((pos, size)) = find_start_code(frame, at) {
+		if size != 4 {
+			return false;
+		}
+		at = pos + 4;
+	}
+	true
+}
+
+pub(super) fn validate(frame: &[u8], codec: VideoCodec) -> Result<(), &'static str> {
+	inspect_source(frame, codec).map(|_| ())
 }
 
 pub(super) fn validate_received(frame: &[u8], codec: VideoCodec) -> Result<(), &'static str> {
@@ -157,79 +340,32 @@ pub(super) fn validate_received(frame: &[u8], codec: VideoCodec) -> Result<(), &
 }
 fn validate_units(frame: &[u8], codec: VideoCodec) -> Result<(), &'static str> {
 	match codec {
-		VideoCodec::H264 | VideoCodec::H265 => nalus(frame, codec).map(|_| ()),
-		VideoCodec::Av1 => {
-			let units = obus(frame, true)?;
-			if !units.iter().any(|unit| matches!(unit.kind(), 3 | 6)) {
-				return Err("AV1 access unit has no frame header");
-			}
-			Ok(())
-		}
+		VideoCodec::H264 | VideoCodec::H265 => inspect_annex_b(frame, codec).map(|_| ()),
+		VideoCodec::Av1 => inspect_av1(frame).map(|_| ()),
 	}
 }
 
 pub(super) fn has_parameters(frame: &[u8], codec: VideoCodec) -> bool {
-	if validate_received(frame, codec).is_err() {
+	if frame.is_empty() || frame.len() > MAX_RECEIVE_BYTES {
 		return false;
 	}
 	match codec {
 		VideoCodec::H264 | VideoCodec::H265 => {
-			let units = nalus(frame, codec).unwrap_or_default();
-			let mut found = 0;
-			for unit in units {
-				found |= match (
-					codec,
-					if codec == VideoCodec::H264 {
-						unit[0] & 31
-					} else {
-						unit[0] >> 1 & 63
-					},
-				) {
-					(VideoCodec::H264, 7) | (VideoCodec::H265, 33) => 1,
-					(VideoCodec::H264, 8) | (VideoCodec::H265, 34) => 2,
-					(VideoCodec::H265, 32) => 4,
-					_ => 0,
-				};
-			}
-			found == if codec == VideoCodec::H264 { 3 } else { 7 }
+			inspect_annex_b(frame, codec).is_ok_and(|i| i.has_parameters)
 		}
-		VideoCodec::Av1 => {
-			obus(frame, true).is_ok_and(|units| units.iter().any(|unit| unit.kind() == 1))
-		}
+		VideoCodec::Av1 => inspect_av1(frame).is_ok_and(|i| i.has_parameters),
 	}
 }
 
 pub(super) fn is_keyframe(frame: &[u8], codec: VideoCodec) -> bool {
-	if validate_received(frame, codec).is_err() {
+	if frame.is_empty() || frame.len() > MAX_RECEIVE_BYTES {
 		return false;
 	}
 	match codec {
-		VideoCodec::H264 | VideoCodec::H265 => nalus(frame, codec).is_ok_and(|units| {
-			units.iter().any(|unit| {
-				if codec == VideoCodec::H264 {
-					unit[0] & 31 == 5
-				} else {
-					(16..=21).contains(&(unit[0] >> 1 & 63))
-				}
-			})
-		}),
-		VideoCodec::Av1 => {
-			let mut reduced = None;
-			for unit in obus(frame, true).unwrap_or_default() {
-				if unit.kind() == 1 {
-					let first = unit.payload[0];
-					if first >> 5 > 2 || first & 8 != 0 && first & 16 == 0 {
-						return false;
-					}
-					reduced = Some(first & 8 != 0);
-				} else if matches!(unit.kind(), 3 | 6) {
-					// For regular sequences, show_existing_frame must be zero and
-					// the following two frame_type bits must name KEY_FRAME.
-					return reduced.is_some_and(|reduced| reduced || unit.payload[0] & 0xe0 == 0);
-				}
-			}
-			false
+		VideoCodec::H264 | VideoCodec::H265 => {
+			inspect_annex_b(frame, codec).is_ok_and(|i| i.keyframe)
 		}
+		VideoCodec::Av1 => inspect_av1(frame).is_ok_and(|i| i.keyframe),
 	}
 }
 
@@ -238,6 +374,9 @@ pub(super) fn prepare(frame: &[u8], codec: VideoCodec) -> Result<Cow<'_, [u8]>, 
 	match codec {
 		VideoCodec::H264 => crate::video_sps::normalize(frame),
 		VideoCodec::H265 => {
+			if all_four_byte_start_codes(frame) {
+				return Ok(Cow::Borrowed(frame));
+			}
 			let mut output = Vec::with_capacity(frame.len());
 			for unit in nalus(frame, codec)? {
 				output.extend([0, 0, 0, 1]);
