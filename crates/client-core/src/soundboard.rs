@@ -170,6 +170,7 @@ pub struct Pending {
 	call: u64,
 	requested: Instant,
 	source_guild: Option<Id>,
+	entrance: bool,
 }
 struct ExternalCatalog {
 	guild: Id,
@@ -246,6 +247,9 @@ impl Soundboard {
 	}
 }
 impl State {
+	pub(crate) fn clear_voice_emoji_sending(&mut self) {
+		self.soundboard.emoji_sending = None;
+	}
 	pub(crate) fn interrupt_soundboard(&mut self) {
 		self.soundboard.settings.interrupt();
 		self.soundboard.external = None;
@@ -508,6 +512,7 @@ impl State {
 			call,
 			requested: Instant::now(),
 			source_guild,
+			entrance: false,
 		});
 		self.soundboard.error = None;
 		Some(Command::Soundboard(Request::Send {
@@ -586,6 +591,7 @@ impl State {
 			call: call_request,
 			requested: Instant::now(),
 			source_guild: external,
+			entrance: true,
 		});
 		Some(Command::Soundboard(Request::SendEntrance {
 			request,
@@ -609,7 +615,12 @@ impl State {
 			&& self
 				.channel(channel)
 				.is_some_and(|c| c.kind == 2 || (c.guild.is_none() && matches!(c.kind, 1 | 3)))
-			&& self.soundboard.emoji_sending.is_none()
+			&& self
+				.soundboard
+				.emoji_sending
+				.is_none_or(|(_, pending_call, pending_channel)| {
+					pending_call != call.request || pending_channel != call.channel
+				})
 	}
 	pub fn send_voice_emoji_effect(
 		&mut self,
@@ -740,9 +751,9 @@ impl State {
 							&& pending.channel == *channel
 							&& pending.sound == *sound
 							&& pending.source_guild == *source_guild
-							&& self.voice.active.as_ref().is_some_and(|call| {
-								call.channel == *channel && call.request == pending.call
-							})
+							&& !pending.entrance && self.voice.active.as_ref().is_some_and(|call| {
+							call.channel == *channel && call.request == pending.call
+						})
 					}) && source_guild.is_none_or(|id| self.external_sound(id, *sound).is_some())
 			}
 			Request::SendEntrance {
@@ -760,9 +771,9 @@ impl State {
 							&& pending.channel == *channel
 							&& pending.sound == *sound
 							&& pending.source_guild == *source_guild
-							&& self.voice.active.as_ref().is_some_and(|active| {
-								active.channel == *channel && active.request == pending.call
-							})
+							&& pending.entrance && self.voice.active.as_ref().is_some_and(|active| {
+							active.channel == *channel && active.request == pending.call
+						})
 					}) && source_guild.is_none_or(|_| self.external_soundboard_unavailable().is_none())
 			}
 			Request::SendEmojiEffect {
@@ -820,7 +831,7 @@ impl State {
 					&& pending.call == call.request
 					&& call.channel == *channel
 					&& pending.requested.elapsed() <= MAX_PLAYBACK_LATENESS
-					&& (self.soundboard.entrance_triggered_call == Some(call.request)
+					&& (pending.entrance
 						|| pending
 							.source_guild
 							.is_none_or(|id| self.external_sound(id, *sound).is_some()))

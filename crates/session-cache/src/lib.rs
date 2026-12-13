@@ -663,12 +663,29 @@ impl Timeline {
 			}) {
 				return Ok(());
 			}
-			let merged = self.merge_pending_patch(patch.clone())?;
-			if let Some(Some(message)) = self.messages.get_mut(&merged.id) {
+			let id = patch.id;
+			self.merge_pending_patch(patch.clone())?;
+			if let Some(Some(message)) = self.messages.get_mut(&id) {
 				let before = message.bytes();
 				apply_patch(message, &patch);
 				let after = message.bytes();
 				self.bytes = self.bytes - before + after;
+			}
+			while self.row_count() > MAX_MESSAGES || self.row_bytes() > MAX_BYTES {
+				let item = if self.retain_older {
+					self.messages.pop_last()
+				} else {
+					self.older_evicted = true;
+					self.messages.pop_first()
+				};
+				if let Some((evicted_id, old)) = item {
+					self.member_changes.remove(&evicted_id);
+					self.provisional.remove(&evicted_id);
+					if let Some(old) = old {
+						self.bytes -= old.bytes();
+						self.payload_count -= 1;
+					}
+				}
 			}
 			return Ok(());
 		}
@@ -688,63 +705,67 @@ impl Timeline {
 			}) {
 				return Ok(());
 			}
-			let _ = self.merge_pending_patch(patch)?;
+			self.merge_pending_patch(patch)?;
 		}
 		Ok(())
 	}
-	fn merge_pending_patch(&mut self, patch: MessagePatch) -> Result<MessagePatch, &'static str> {
+	fn merge_pending_patch(&mut self, patch: MessagePatch) -> Result<(), &'static str> {
 		let bytes = self.patch_bytes;
-		let mut merged = self
-			.patches
-			.get(&patch.id)
-			.cloned()
-			.unwrap_or_else(|| patch.clone());
-		if !matches!(patch.poll, Patch::Absent) {
-			merged.poll = patch.poll;
-		}
-		if !matches!(patch.flags, Patch::Absent) {
-			merged.flags = patch.flags;
-		}
-		if !matches!(patch.sticker_items, Patch::Absent) {
-			merged.sticker_items = patch.sticker_items;
-		}
-		if !matches!(patch.components, Patch::Absent) {
-			merged.components = patch.components;
-		}
-		if !matches!(patch.application_id, Patch::Absent) {
-			merged.application_id = patch.application_id;
-		}
-		if !matches!(patch.content, Patch::Absent) {
-			merged.content = patch.content;
-		}
-		if !matches!(patch.reactions, Patch::Absent) {
-			merged.reactions = patch.reactions;
-		}
-		if !matches!(patch.mentions, Patch::Absent) {
-			merged.mentions = patch.mentions;
-		}
-		if matches!(patch.edited, Patch::Value(_))
-			|| (matches!(patch.edited, Patch::Null) && !matches!(merged.edited, Patch::Value(_)))
-		{
-			merged.edited = patch.edited;
-		}
-		if !matches!(patch.embeds, Patch::Absent) {
-			merged.embeds = patch.embeds;
-		}
-		if !matches!(patch.attachments, Patch::Absent) {
-			merged.attachments = patch.attachments;
-		}
-		if !matches!(patch.embeds_suppressed, Patch::Absent) {
-			merged.embeds_suppressed = patch.embeds_suppressed;
-		}
-		merged.extra_content.merge(&patch.extra_content);
-		let replaced = self.patches.get(&patch.id).map_or(0, patch_bytes);
-		if bytes - replaced + patch_bytes(&merged) > 1024 * 1024 {
+		let id = patch.id;
+		let merged = match self.patches.get(&id).cloned() {
+			Some(mut existing) => {
+				if !matches!(patch.poll, Patch::Absent) {
+					existing.poll = patch.poll;
+				}
+				if !matches!(patch.flags, Patch::Absent) {
+					existing.flags = patch.flags;
+				}
+				if !matches!(patch.sticker_items, Patch::Absent) {
+					existing.sticker_items = patch.sticker_items;
+				}
+				if !matches!(patch.components, Patch::Absent) {
+					existing.components = patch.components;
+				}
+				if !matches!(patch.application_id, Patch::Absent) {
+					existing.application_id = patch.application_id;
+				}
+				if !matches!(patch.content, Patch::Absent) {
+					existing.content = patch.content;
+				}
+				if !matches!(patch.reactions, Patch::Absent) {
+					existing.reactions = patch.reactions;
+				}
+				if !matches!(patch.mentions, Patch::Absent) {
+					existing.mentions = patch.mentions;
+				}
+				if matches!(patch.edited, Patch::Value(_))
+					|| (matches!(patch.edited, Patch::Null)
+						&& !matches!(existing.edited, Patch::Value(_)))
+				{
+					existing.edited = patch.edited;
+				}
+				if !matches!(patch.embeds, Patch::Absent) {
+					existing.embeds = patch.embeds;
+				}
+				if !matches!(patch.attachments, Patch::Absent) {
+					existing.attachments = patch.attachments;
+				}
+				if !matches!(patch.embeds_suppressed, Patch::Absent) {
+					existing.embeds_suppressed = patch.embeds_suppressed;
+				}
+				existing.extra_content.merge(&patch.extra_content);
+				existing
+			}
+			None => patch,
+		};
+		let replaced = self.patches.get(&id).map_or(0, patch_bytes);
+		let next = patch_bytes(&merged);
+		if bytes - replaced + next > 1024 * 1024 {
 			return Err("Pending patch byte budget exceeded; reload required");
 		}
-		self.patch_bytes = bytes - replaced + patch_bytes(&merged);
-		self.patches.insert(merged.id, merged.clone());
-		Ok(merged)
+		self.patch_bytes = bytes - replaced + next;
+		self.patches.insert(id, merged);
+		Ok(())
 	}
 	pub fn delete(&mut self, id: Id) -> Result<(), &'static str> {
 		if self.deleted.len() >= MAX_MUTATIONS && !self.deleted.contains(&id) {
@@ -2422,5 +2443,59 @@ mod tests {
 		suppress.embeds_suppressed = Patch::Value(true);
 		t.patch(suppress).unwrap();
 		assert!(t.get(Id(20)).unwrap().embeds_suppressed);
+	}
+
+	#[test]
+	fn pending_patches_with_spare_capacity_drain_to_zero_and_provisional_growth_enforces_cap() {
+		let mut t = Timeline::default();
+		t.begin_page(false);
+		let mut content = String::with_capacity(4096);
+		content.push_str("short");
+		let mut first = empty_patch(1);
+		first.content = Patch::Value(content);
+		t.patch(first).unwrap();
+		let mut second = empty_patch(1);
+		let mut updated = String::with_capacity(8192);
+		updated.push_str("next");
+		second.content = Patch::Value(updated);
+		t.patch(second).unwrap();
+		assert!(t.patch_bytes > 0);
+		t.delete(Id(1)).unwrap();
+		assert!(t.patches.is_empty());
+		assert_eq!(t.patch_bytes, 0);
+
+		let mut budgeted = Timeline::default();
+		budgeted.begin_page(false);
+		let mut seeded = Vec::new();
+		for id in 1..=49_u64 {
+			let mut row = message(id);
+			row.content = "a".repeat(60 * 1024);
+			seeded.push(row);
+		}
+		let mut small = message(50);
+		small.content = "a".into();
+		seeded.push(small);
+		budgeted.seed_cached_page(seeded, false).unwrap();
+		// Fill within 16 KiB of MAX_BYTES before growing provisional row 50 by >64 KiB.
+		let mut next_id = 51_u64;
+		while budgeted.row_bytes() + 16 * 1024 < MAX_BYTES {
+			let mut row = message(next_id);
+			row.content = "b".repeat(16 * 1024);
+			budgeted.insert(row, false, false).unwrap();
+			next_id += 1;
+		}
+		let rows_before = budgeted.row_count();
+		let mut growth = empty_patch(50);
+		growth.content = Patch::Value("c".repeat(64 * 1024));
+		growth.embeds = Patch::Value(vec![model::Embed {
+			kind: "rich".into(),
+			title: Some("d".repeat(256)),
+			description: Some("e".repeat(4096)),
+			..Default::default()
+		}]);
+		budgeted.patch(growth).unwrap();
+		assert!(budgeted.row_count() < rows_before);
+		assert!(budgeted.row_bytes() <= MAX_BYTES);
+		assert!(budgeted.bytes() <= MAX_BYTES);
 	}
 }

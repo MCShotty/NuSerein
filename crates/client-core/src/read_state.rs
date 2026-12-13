@@ -721,6 +721,9 @@ impl State {
 			&& self.gateway_connected
 			&& self.read_state.pending.is_none()
 			&& !self.spam_direct(channel)
+			&& self
+				.channel(channel)
+				.is_some_and(|source| source.last_message.is_some())
 			&& self.unread(channel) == Some(true)
 	}
 	pub fn prepare_mark_channel_read(&mut self, channel: Id) -> Option<crate::Command> {
@@ -792,7 +795,7 @@ impl State {
 			.map(|_| self.loaded_private_unreads(channel, Some(after)))
 	}
 	fn loaded_private_unreads(&self, channel: Id, after: Option<Id>) -> u32 {
-		const RECIPIENT_REMOVE: u8 = 8;
+		const RECIPIENT_REMOVE: u8 = 2;
 		let count = self
 			.timeline
 			.iter()
@@ -872,7 +875,9 @@ impl State {
 			&& self.read_state.pending.is_none()
 			&& self.guilds.iter().any(|g| g.id == guild)
 			&& self.channels.iter().any(|channel| {
-				channel.guild == Some(guild) && self.unread(channel.id) == Some(true)
+				channel.guild == Some(guild)
+					&& channel.last_message.is_some()
+					&& self.unread(channel.id) == Some(true)
 			})
 	}
 	pub fn prepare_mark_guild_read(&mut self, guild: Id) -> Option<crate::Command> {
@@ -1631,7 +1636,7 @@ mod navigation_tests {
 					state.timeline.insert(message(498), false, false).unwrap();
 					state.timeline.insert(message(499), false, false).unwrap();
 					let mut removed = message(501);
-					removed.kind = 8;
+					removed.kind = 2;
 					state.timeline.insert(removed, false, false).unwrap();
 					assert_eq!(state.unread_count(Id(1)), 0);
 					let Command::MarkRead {

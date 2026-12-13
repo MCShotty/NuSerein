@@ -496,18 +496,30 @@ impl Dave {
 		self.waiting = true;
 		Ok(())
 	}
-	/// Safely transition a sole member into waiting mode, reinitializing the group
-	/// if it still contains departed peers or has advanced beyond epoch zero.
-	pub fn enter_sole_member_waiting(&mut self) -> Result<(), &'static str> {
+	/// Safely transition a sole member into waiting mode without wiping an active
+	/// MLS group or KeyPackage storage; returns `Ok(false)` before Op 25 creates a group.
+	pub fn enter_sole_member_waiting(&mut self) -> Result<bool, &'static str> {
 		if !self.alone() {
 			return Err("Cannot enter sole member waiting with peers announced");
 		}
-		if self.session.epoch().is_none_or(|epoch| epoch.as_u64() != 0)
-			|| self.validate_group().is_err()
-		{
-			self.reinitialize()?;
+		if self.session.group().is_none() {
+			return Ok(false);
 		}
-		self.wait_for_peer()
+		self.validate_group()?;
+		if self
+			.session
+			.epoch()
+			.is_some_and(|epoch| epoch.as_u64() == 0)
+		{
+			self.wait_for_peer()?;
+		} else {
+			if self.pending_protocol == Some(0) {
+				self.pending_protocol = None;
+			}
+			self.ready = false;
+			self.waiting = true;
+		}
+		Ok(true)
 	}
 	pub fn reset(&mut self) -> Result<(), &'static str> {
 		self.resets += 1;
@@ -736,7 +748,16 @@ impl Dave {
 		}
 		self.validate_group()?;
 		self.pending = None;
-		self.ready = !self.has_departed_group_member();
+		let sole_group_member = self
+			.session
+			.get_user_ids()
+			.is_some_and(|ids| ids.len() == 1 && ids[0] == self.own);
+		if self.alone() && (self.waiting || sole_group_member) {
+			self.ready = false;
+			self.waiting = true;
+		} else {
+			self.ready = !self.has_departed_group_member();
+		}
 		Ok(())
 	}
 }
@@ -1071,10 +1092,81 @@ mod tests {
 		assert!(alice.alone());
 		assert!(alice.should_wait_for_peer());
 
-		// enter_sole_member_waiting reinitializes the epoch > 0 group and enters waiting cleanly.
-		alice.enter_sole_member_waiting().unwrap();
+		// enter_sole_member_waiting keeps the active epoch > 0 group intact while pausing media.
+		assert_eq!(alice.enter_sole_member_waiting(), Ok(true));
 		assert!(alice.waiting);
 		assert!(!alice.ready);
+		assert_eq!(alice.session.epoch().map(|epoch| epoch.as_u64()), Some(1));
+		assert!(alice.is_group_member(2));
+
+		// Subsequent Op 27 Remove + Op 29 Commit + Op 22 Execute stay in sync and remain waiting.
+		let remove = server.remove_proposal(&alice, 2);
+		let committed = alice.proposals(&remove).unwrap().unwrap();
+		let (commit, welcome) = crate::test_mls::Delivery::split(&committed);
+		assert!(welcome.is_empty());
+		alice
+			.group_changed(29, &[&[0, 5], commit.as_slice()].concat())
+			.unwrap();
+		alice.execute(5).unwrap();
+		assert!(alice.waiting && !alice.ready);
+		assert_eq!(alice.session.epoch().map(|epoch| epoch.as_u64()), Some(2));
+		assert!(!alice.is_group_member(2));
+
+		// A peer rejoining advances the preserved group cleanly without a forced Op 31 reset.
+		let mut bob_rejoin = Dave::new(2, Some(1), 3).unwrap();
+		bob_rejoin
+			.session
+			.set_external_sender(&server.external)
+			.unwrap();
+		bob_rejoin.connect(&[1]).unwrap();
+		alice.connect(&[2]).unwrap();
+		let (commit, welcome) = server.add(&mut alice, &bob_rejoin.key_package().unwrap());
+		alice
+			.group_changed(29, &[&[0, 6], commit.as_slice()].concat())
+			.unwrap();
+		bob_rejoin
+			.group_changed(30, &[&[0, 6], welcome.as_slice()].concat())
+			.unwrap();
+		alice.execute(6).unwrap();
+		bob_rejoin.execute(6).unwrap();
+		assert!(alice.ready && !alice.waiting && bob_rejoin.ready);
+		assert_eq!(
+			alice.session.voice_privacy_code(),
+			bob_rejoin.session.voice_privacy_code()
+		);
+	}
+	#[test]
+	fn enter_sole_member_waiting_before_external_sender_preserves_key_package() {
+		let server = crate::test_mls::Delivery::new();
+		let mut alice = Dave::new(1, None, 3).unwrap();
+		let package = alice.key_package().unwrap();
+		assert!(alice.session.group().is_none());
+		assert_eq!(alice.enter_sole_member_waiting(), Ok(false));
+		assert!(!alice.waiting && !alice.ready);
+
+		alice.connect(&[2]).unwrap();
+		assert!(alice.disconnect(2).unwrap());
+		assert!(alice.alone());
+		assert_eq!(alice.enter_sole_member_waiting(), Ok(false));
+		assert!(!alice.waiting && !alice.ready);
+
+		// Once Op 25 arrives, the earlier Op 26 KeyPackage still joins a Welcome cleanly.
+		alice.session.set_external_sender(&server.external).unwrap();
+		alice.connect(&[2]).unwrap();
+		let mut bob = Dave::new(2, None, 3).unwrap();
+		bob.session.set_external_sender(&server.external).unwrap();
+		bob.connect(&[1]).unwrap();
+		let (commit, welcome) = server.add(&mut bob, &package);
+		bob.group_changed(29, &[&[0, 0], commit.as_slice()].concat())
+			.unwrap();
+		alice
+			.group_changed(30, &[&[0, 0], welcome.as_slice()].concat())
+			.unwrap();
+		assert!(alice.ready && bob.ready);
+		assert_eq!(
+			alice.session.voice_privacy_code(),
+			bob.session.voice_privacy_code()
+		);
 	}
 
 	#[test]

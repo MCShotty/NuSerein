@@ -52,11 +52,16 @@ impl State {
 		self.newer_may_have_more = false;
 		self.revision += 1;
 		let command = self.history_range(None, Some(after));
-		self.timeline.begin_page(false);
-		self.timeline_unvalidated_load = true;
-		self.history_targeted = true;
-		self.search_target = Some(message);
-		self.restore_scroll = true;
+		if self.history_pending {
+			self.timeline.begin_page(false);
+			self.timeline_unvalidated_load = true;
+			self.history_targeted = true;
+			self.search_target = Some(message);
+			self.restore_scroll = true;
+		} else {
+			self.timeline_unvalidated_load = false;
+			self.history_targeted = false;
+		}
 		self.enforce_resident_budget();
 		Some(command)
 	}
@@ -106,6 +111,8 @@ impl State {
 			self.reply = None;
 			self.invalidate_members();
 			self.timeline.clear();
+			self.timeline_unvalidated_load = false;
+			self.history_targeted = false;
 			self.cancel_history();
 			self.freshness = Freshness::Unavailable;
 			self.status = "Conversation no longer available in navigation";
@@ -114,6 +121,8 @@ impl State {
 		if !self.can_read_history(channel) {
 			self.cancel_history();
 			self.timeline.clear();
+			self.timeline_unvalidated_load = false;
+			self.history_targeted = false;
 			self.reply = None;
 			self.freshness = if self.can_view(channel) && self.gateway_connected {
 				Freshness::Fresh
@@ -185,5 +194,134 @@ impl State {
 		self.newer_cursor = None;
 		self.newer_may_have_more = false;
 		self.timeline.cancel_page();
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::{Envelope, Event, auth::AuthState};
+	use model::{Channel, Guild, permissions as p};
+
+	#[test]
+	fn opening_saved_cursor_without_history_permission_keeps_live_messages_working() {
+		let mut state = State {
+			auth: AuthState::Authenticated,
+			gateway_connected: true,
+			user: Some(crate::tests::message(1).author),
+			guilds: vec![Guild {
+				id: Id(10),
+				name: "Synthetic".into(),
+				icon: None,
+				default_message_notifications: None,
+				stickers: None,
+				emojis: None,
+			}],
+			channels: vec![
+				Channel {
+					id: Id(1),
+					guild: Some(Id(10)),
+					parent_id: None,
+					kind: 0,
+					name: "chat".into(),
+					position: 0,
+					recipients: vec![],
+					last_message: Some(Id(10)),
+					icon: None,
+					member_list_id: None,
+					tags: None,
+					message_count: None,
+				},
+				Channel {
+					id: Id(2),
+					guild: Some(Id(10)),
+					parent_id: None,
+					kind: 0,
+					name: "other".into(),
+					position: 1,
+					recipients: vec![],
+					last_message: None,
+					icon: None,
+					member_list_id: None,
+					tags: None,
+					message_count: None,
+				},
+			],
+			selected: Some(Id(2)),
+			freshness: Freshness::Fresh,
+			..State::default()
+		};
+		state
+			.permissions
+			.replace(p::Snapshot {
+				guilds: vec![p::Guild {
+					id: Id(10),
+					owner: Some(Id(99)),
+					roles: Some(vec![p::Role {
+						id: Id(10),
+						name: "@everyone".into(),
+						bits: p::VIEW_CHANNEL,
+						color: 0,
+						secondary_color: None,
+						tertiary_color: None,
+						position: 0,
+						hoist: false,
+						icon: None,
+						unicode_emoji: None,
+					}]),
+					member: Some(p::Member {
+						roles: vec![],
+						timeout_until: None,
+					}),
+				}],
+				channels: vec![
+					p::Channel {
+						id: Id(1),
+						guild: Id(10),
+						overwrites: Some(vec![]),
+					},
+					p::Channel {
+						id: Id(2),
+						guild: Id(10),
+						overwrites: Some(vec![]),
+					},
+				],
+			})
+			.unwrap();
+		state.remember_reading(
+			Id(1),
+			ReadingCursor {
+				message: Some(Id(10)),
+				inset: 12.0,
+			},
+		);
+
+		let command = state.select(Id(1));
+		assert!(matches!(command, Some(Command::CancelSearch)));
+		assert!(!state.history_pending);
+		assert!(!state.history_targeted);
+		assert!(!state.timeline_unvalidated_load);
+		assert!(state.search_target.is_none());
+		assert!(!state.restore_scroll);
+		assert_eq!(state.freshness, Freshness::Fresh);
+
+		// A missing-message patch must not buffer in timeline.patches (proves timeline.loading == false).
+		let before_bytes = state.timeline.retained_bytes();
+		state
+			.timeline
+			.patch(crate::message_actions::content_patch(
+				Id(1),
+				Id(55),
+				"unbuffered".into(),
+			))
+			.unwrap();
+		assert_eq!(state.timeline.retained_bytes(), before_bytes);
+
+		let live = crate::tests::message(20);
+		state.apply(Envelope {
+			generation: state.generation,
+			event: Event::Message(live),
+		});
+		assert!(state.timeline.get(Id(20)).is_some());
 	}
 }

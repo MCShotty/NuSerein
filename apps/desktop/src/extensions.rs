@@ -105,6 +105,9 @@ pub enum Job {
 	Logout {
 		account: String,
 	},
+	ForgetAccount {
+		account: String,
+	},
 }
 
 #[derive(Clone)]
@@ -397,8 +400,12 @@ impl ExtensionHost {
 	pub fn cancel(&mut self) {
 		self.generation.fetch_add(1, Ordering::AcqRel);
 		self.wake_cancel.notify_waiters();
-		self.queue
-			.retain(|(_, job)| matches!(job, Job::Disable { .. } | Job::Logout { .. }));
+		self.queue.retain(|(_, job)| {
+			matches!(
+				job,
+				Job::Disable { .. } | Job::Logout { .. } | Job::ForgetAccount { .. }
+			)
+		});
 	}
 
 	pub fn submit(&mut self, job: Job, context: &eframe::egui::Context) -> Result<u64, String> {
@@ -449,7 +456,10 @@ impl ExtensionHost {
 		};
 		let (sender, receiver) = mpsc::sync_channel(1);
 		let root = self.root.clone();
-		let generation = if matches!(job, Job::Disable { .. } | Job::Logout { .. }) {
+		let generation = if matches!(
+			job,
+			Job::Disable { .. } | Job::Logout { .. } | Job::ForgetAccount { .. }
+		) {
 			Arc::new(AtomicU64::new(0))
 		} else {
 			self.generation.clone()
@@ -679,6 +689,9 @@ fn validate_job(job: &Job) -> Result<(), String> {
 		Job::InspectImport { path } if path.as_os_str().len() > 4096 => {
 			return Err("Import path is too long".into());
 		}
+		Job::Logout { account } | Job::ForgetAccount { account } => {
+			account_key(account)?;
+		}
 		_ => {}
 	}
 	Ok(())
@@ -888,7 +901,7 @@ fn run(root: &Path, job: Job, gate: &Gate) -> Result<Event, String> {
 			}
 			Ok(Event::Invoked { id, output })
 		}
-		Job::Logout { account } => {
+		Job::Logout { account } | Job::ForgetAccount { account } => {
 			let directory = scope(root, ExtensionKind::Plugin, Some(&account))?;
 			// The tombstone survives failed deletion and is retried before the next load.
 			if directory.exists() {
@@ -2544,5 +2557,50 @@ mod tests {
 			)
 			.is_err()
 		);
+	}
+
+	#[test]
+	fn forget_account_removes_target_directory_and_preserves_active_queue() {
+		let profile = Profile::new();
+		let root = profile.0.join("extensions");
+		let active_dir = scope(&root, ExtensionKind::Plugin, Some("1")).unwrap();
+		let forgotten_dir = scope(&root, ExtensionKind::Plugin, Some("2")).unwrap();
+		fs::create_dir_all(active_dir.join("plugin-a")).unwrap();
+		fs::write(active_dir.join("plugin-a/package.json"), b"{}").unwrap();
+		fs::create_dir_all(forgotten_dir.join("plugin-b")).unwrap();
+		fs::write(forgotten_dir.join("plugin-b/package.json"), b"{}").unwrap();
+
+		assert!(matches!(
+			run(
+				&root,
+				Job::ForgetAccount {
+					account: "2".into(),
+				},
+				&gate(),
+			),
+			Ok(Event::LoggedOut)
+		));
+		assert!(!forgotten_dir.exists());
+		assert!(active_dir.exists());
+
+		let mut host = ExtensionHost::new(root);
+		let (_tx, rx) = mpsc::sync_channel(1);
+		host.active = Some((0, rx));
+		host.queue.push_back((1, Job::RefreshCatalog));
+		let ctx = eframe::egui::Context::default();
+		host.submit(
+			Job::ForgetAccount {
+				account: "2".into(),
+			},
+			&ctx,
+		)
+		.unwrap();
+		assert_eq!(host.queue.len(), 2);
+		host.cancel();
+		assert_eq!(host.queue.len(), 1);
+		assert!(matches!(
+			host.queue.front(),
+			Some((_, Job::ForgetAccount { .. }))
+		));
 	}
 }

@@ -158,6 +158,24 @@ impl Gate {
 			.store(revision, Ordering::Release);
 		self.is_ready()
 	}
+	fn clear_input_failure(&self, revision: u64) {
+		let _ = self.input_failed_revision.compare_exchange(
+			revision,
+			0,
+			Ordering::AcqRel,
+			Ordering::Acquire,
+		);
+	}
+	fn open_input<T>(
+		&self,
+		revision: u64,
+		open: impl FnOnce() -> Result<T, &'static str>,
+	) -> Result<T, &'static str> {
+		// Clear any stale failure from an aborted attempt at the same revision
+		// before the replacement stream's callbacks can run.
+		self.clear_input_failure(revision);
+		open()
+	}
 	fn reopen_input<T>(
 		&self,
 		revision: u64,
@@ -807,18 +825,18 @@ impl Streams {
 		let (output_write, output_read) = rtrb::RingBuffer::new(8);
 		let (reference_write, reference_read) = rtrb::RingBuffer::new(8);
 		let render = Playback::new(output_config.sample_rate(), output_read, reference_write);
-		let (input_stream, input_read, input_id) = if gate.input_enabled.load(Ordering::Acquire) {
-			match open_input_stream(&host, settings, &gate, revision) {
-				Ok((stream, read, id)) => (Some(stream), read, id),
-				Err(_) => {
-					gate.input_failed_revision
-						.fetch_max(revision, Ordering::AcqRel);
-					(None, rtrb::RingBuffer::new(8).1, None)
+		let (input_stream, input_read, input_id, input_failed) =
+			if gate.input_enabled.load(Ordering::Acquire) {
+				match gate.open_input(revision, || {
+					open_input_stream(&host, settings, &gate, revision)
+				}) {
+					Ok((stream, read, id)) => (Some(stream), read, id, false),
+					Err(_) => (None, rtrb::RingBuffer::new(8).1, None, true),
 				}
-			}
-		} else {
-			(None, rtrb::RingBuffer::new(8).1, None)
-		};
+			} else {
+				gate.clear_input_failure(revision);
+				(None, rtrb::RingBuffer::new(8).1, None, false)
+			};
 		let output_stream = match output_config.sample_format() {
 			cpal::SampleFormat::F32 => {
 				output_stream::<f32>(&output, &stream_config, render, gate.clone(), revision)
@@ -843,6 +861,10 @@ impl Streams {
 		output_stream
 			.play()
 			.map_err(|_| "Could not start speaker playback")?;
+		if input_failed {
+			gate.input_failed_revision
+				.fetch_max(revision, Ordering::AcqRel);
+		}
 		Ok(Self {
 			host,
 			input_callbacks: gate.input_callbacks.load(Ordering::Acquire),
@@ -1901,5 +1923,44 @@ mod tests {
 				assert!(is_fatal_error(&cpal::Error::from(fatal)));
 			}
 		}
+	}
+
+	#[test]
+	fn stale_input_failure_on_same_revision_is_cleared_before_retry_open() {
+		let audio = audio_without_devices();
+		audio.set_ready(true);
+		let revision = audio.gate.revision.load(Ordering::Acquire);
+		assert!(audio.gate.acknowledge(revision));
+		let gate = &audio.gate;
+
+		// Simulate an earlier candidate/recovery attempt at the same revision recording
+		// a microphone failure before output failed.
+		gate.input_failed_revision
+			.fetch_max(revision, Ordering::AcqRel);
+		assert!(audio.microphone_unavailable());
+
+		// A retry at the same revision clears the stale failure before opening the new input.
+		gate.open_input(revision, || Ok(())).unwrap();
+		assert_eq!(gate.input_failed_revision.load(Ordering::Acquire), 0);
+		assert!(!audio.microphone_unavailable());
+
+		// A real callback failure from the newly opened stream is preserved.
+		gate.open_input(revision, || {
+			gate.input_failed_revision
+				.fetch_max(revision, Ordering::AcqRel);
+			Ok(())
+		})
+		.unwrap();
+		assert_eq!(gate.input_failed_revision.load(Ordering::Acquire), revision);
+		assert!(audio.microphone_unavailable());
+
+		// Clearing an older revision never wipes a failure recorded for a newer revision.
+		let newer = gate.revision.fetch_add(1, Ordering::AcqRel) + 1;
+		assert!(gate.acknowledge(newer));
+		gate.input_failed_revision
+			.fetch_max(newer, Ordering::AcqRel);
+		gate.clear_input_failure(revision);
+		assert_eq!(gate.input_failed_revision.load(Ordering::Acquire), newer);
+		assert!(audio.microphone_unavailable());
 	}
 }

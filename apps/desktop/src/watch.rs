@@ -367,8 +367,25 @@ impl Watch {
 			.is_some_and(|pending| pending.rtc.is_some() && pending.server.is_some())
 		{
 			let pending = self.pending.take().expect("complete stream negotiation");
+			let context = pending.context;
 			if let Err(error) = self.start(runtime, pending, ctx) {
-				self.ended = Some(error);
+				self.stop();
+				self.status = error;
+				self.notice = error;
+				state.stop_watching();
+				ui.voice_stream_view = None;
+				ui.voice_stream_hdr = None;
+				ui.voice_stream_status = self.status;
+				ctx.request_repaint();
+				return command.or_else(|| {
+					(context.generation == state.generation).then_some(Command::Voice(
+						voice::Command::StopWatching {
+							channel: context.channel,
+							request: context.request,
+							stream_request: context.stream_request,
+						},
+					))
+				});
 			}
 		}
 		if let Some(live) = &mut self.live {
@@ -534,6 +551,7 @@ impl Watch {
 						Status::Ready { .. } => "Stream secured · waiting for video",
 						Status::RemoteVideoFailed { error, .. } => {
 							status_send.send_replace(Some(Notice::Failed(error)));
+							status_wake.request_repaint();
 							return Ok(());
 						}
 						Status::RemoteAudio | Status::Speaking(_) | Status::CameraAvailable(_) => {
@@ -698,6 +716,55 @@ mod tests {
 			));
 			assert!(watch.live.is_none());
 		}
+	}
+
+	#[test]
+	fn failed_start_emits_stop_watching_and_clears_watch_state() {
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_all()
+			.build()
+			.unwrap();
+		let mut state = test_support::voice_demo_state();
+		state.demo = false;
+		state.watch_stream(Id(3)).unwrap();
+		let call = state.voice.active.as_ref().unwrap();
+		let context = Context {
+			generation: state.generation,
+			channel: call.channel,
+			request: call.request,
+			stream_request: 7,
+			streamer: Id(3),
+		};
+		let mut ui = ui::MessagingUi::default();
+		let ctx = egui::Context::default();
+		let mut watch = Watch::default();
+		watch.pending = Some(Pending {
+			video_adapter: None,
+			context,
+			user: Id(1),
+			peer: None,
+			session: Zeroizing::new(String::new()),
+			identity: Identity::generate(),
+			audio: None,
+			rtc: Some((Id(10), Id(11))),
+			server: Some((
+				voice::Secret::new("token".into()).unwrap(),
+				"example.invalid".into(),
+			)),
+			started: Instant::now(),
+		});
+		assert!(matches!(
+			watch.poll(&runtime, &mut state, &mut ui, &ctx, None, None),
+			Some(Command::Voice(voice::Command::StopWatching {
+				channel,
+				request,
+				stream_request: 7,
+			})) if channel == context.channel && request == context.request
+		));
+		assert!(watch.pending.is_none());
+		assert!(watch.live.is_none());
+		assert!(state.voice.active.as_ref().unwrap().watching.is_none());
+		assert_eq!(ui.voice_stream_status, "Invalid stream voice session");
 	}
 
 	fn frame(width: u32, height: u32, data: &[u8]) -> discord_voice::RemoteFrame<'_> {

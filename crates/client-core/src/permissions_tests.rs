@@ -2226,6 +2226,44 @@ fn message_deletion_uses_manage_messages_without_granting_edit_or_requiring_send
 }
 
 #[test]
+fn moderator_can_delete_other_members_messages_in_voice_text_chat() {
+	let mut state = state();
+	state.channels.push(channel(41, 2, None));
+	state.permissions.channels.insert(
+		Id(41),
+		p::Channel {
+			id: Id(41),
+			guild: Id(10),
+			overwrites: Some(vec![]),
+		},
+	);
+	state.permissions.clear_cache();
+	let Some(Command::History { request, .. }) = state.select(Id(41)) else {
+		panic!("voice text history");
+	};
+	history(&mut state, Id(41), request, 100);
+	let mut other = message(101, Id(41));
+	other.author.id = Id(3);
+	apply(&mut state, Event::Message(other));
+	assert!(state.can_delete(Id(41), Id(100)));
+	assert!(!state.can_delete(Id(41), Id(101)));
+	permission(
+		&mut state,
+		PermissionEvent::Channel {
+			channel: Id(41),
+			guild: Some(Id(10)),
+			overwrites: Patch::Value(vec![p::Overwrite {
+				id: Id(2),
+				kind: 1,
+				allow: p::MANAGE_MESSAGES,
+				deny: 0,
+			}]),
+		},
+	);
+	assert!(state.can_delete(Id(41), Id(101)));
+}
+
+#[test]
 fn revoked_view_cannot_return_through_stale_gateway_content_or_old_history() {
 	{
 		for resync in [false, true] {

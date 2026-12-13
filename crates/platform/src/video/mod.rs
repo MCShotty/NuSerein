@@ -24,7 +24,8 @@ pub use media_foundation::Decoder;
 
 #[cfg(target_os = "macos")]
 mod apple;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod mp4;
 #[cfg(target_os = "macos")]
 pub use apple::Decoder;

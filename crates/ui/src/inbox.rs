@@ -645,6 +645,8 @@ impl MessagingUi {
 		// An open reminder picker owns Escape and outside clicks until it closes.
 		let reminder_was_open = self.inbox_controls.reminder.is_some();
 		let escape = !reminder_was_open
+			&& !egui::Popup::is_any_open(ctx)
+			&& ctx.memory(|memory| memory.top_modal_layer().is_none())
 			&& ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
 		// The popover hangs right-aligned under whichever icons painted this frame; the last
 		// known anchor (or the content area's top-right corner) stands in otherwise.
@@ -2251,17 +2253,49 @@ mod tests {
 		assert!(!view.inbox_open, "a click outside the popover closes it");
 		view.open_inbox_surface(&mut state, &mut Vec::new(), true);
 		frame(&mut view, &mut state, vec![]);
-		frame(
-			&mut view,
-			&mut state,
-			vec![egui::Event::Key {
-				key: egui::Key::Escape,
-				physical_key: None,
-				pressed: true,
-				repeat: false,
-				modifiers: egui::Modifiers::NONE,
-			}],
+		let escape = egui::Event::Key {
+			key: egui::Key::Escape,
+			physical_key: None,
+			pressed: true,
+			repeat: false,
+			modifiers: egui::Modifiers::NONE,
+		};
+		let popup_id = egui::Id::unique("synthetic-inbox-popup");
+		egui::Popup::open_id(&ctx, popup_id);
+		frame(&mut view, &mut state, vec![escape.clone()]);
+		assert!(
+			view.inbox_open,
+			"an open popup must prevent Escape from closing the inbox popover"
 		);
+		egui::Popup::close_id(&ctx, popup_id);
+		let mut modal_frame = |events| {
+			view.inbox_icons = [Some((icon, true)), None];
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(900.0, 700.0),
+					)),
+					events,
+					..Default::default()
+				},
+				|_| {
+					egui::Modal::new(egui::Id::unique("synthetic-inbox-modal")).show(&ctx, |ui| {
+						ui.label("Foreground modal");
+					});
+					view.mentions_inbox(&ctx, &mut state, &mut Vec::new());
+				},
+			);
+			output.drop_without_applying_deltas();
+		};
+		modal_frame(vec![]);
+		modal_frame(vec![escape.clone()]);
+		assert!(
+			view.inbox_open,
+			"a foreground modal must prevent Escape from closing the inbox popover"
+		);
+		frame(&mut view, &mut state, vec![]);
+		frame(&mut view, &mut state, vec![escape]);
 		assert!(!view.inbox_open, "Escape closes the popover");
 	}
 }

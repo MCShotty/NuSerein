@@ -35,7 +35,7 @@ pub struct H264Decoder {
 	provides_samples: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct OutputFormat {
 	width: u32,
 	height: u32,
@@ -161,11 +161,7 @@ impl H264Decoder {
 				.map_err(|_| UNSUPPORTED)?;
 			let size = current.GetUINT64(&MF_MT_FRAME_SIZE).map_err(|_| INVALID)?;
 			let (width, height) = ((size >> 32) as u32, size as u32);
-			let stride = current
-				.GetUINT32(&MF_MT_DEFAULT_STRIDE)
-				.ok()
-				.filter(|stride| *stride >= width)
-				.unwrap_or(width);
+			let raw_stride = current.GetUINT32(&MF_MT_DEFAULT_STRIDE).ok();
 			let mut crop = (0, 0, width, height);
 			let mut bytes = [0_u8; std::mem::size_of::<MFVideoArea>()];
 			let mut written = 0;
@@ -184,14 +180,14 @@ impl H264Decoder {
 					area.OffsetY.value.max(0) as u32,
 				);
 				let (w, h) = (area.Area.cx.max(0) as u32, area.Area.cy.max(0) as u32);
-				if w > 0 && h > 0 && x + w <= width && y + h <= height {
+				if w > 0
+					&& h > 0 && x.checked_add(w).is_some_and(|end| end <= width)
+					&& y.checked_add(h).is_some_and(|end| end <= height)
+				{
 					crop = (x, y, w, h);
 				}
 			}
-			super::check_dimensions(crop.2, crop.3)?;
-			if (stride as usize) * (height as usize) * 3 / 2 > MAX_OUTPUT_BYTES {
-				return Err(INVALID);
-			}
+			let format = validate_output_format(width, height, raw_stride, crop)?;
 			let info = self
 				.transform
 				.GetOutputStreamInfo(0)
@@ -200,12 +196,7 @@ impl H264Decoder {
 				& (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32
 					| MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32)
 				!= 0;
-			self.output = Some(OutputFormat {
-				width,
-				height,
-				stride,
-				crop,
-			});
+			self.output = Some(format);
 			Ok(())
 		}
 	}
@@ -261,6 +252,50 @@ impl H264Decoder {
 			(self.sink)(crop_nv12(&bytes, format)?);
 		}
 	}
+}
+
+fn nv12_buffer_len(stride: u32, height: u32) -> Result<usize, &'static str> {
+	let (stride, height) = (stride as usize, height as usize);
+	let luma_len = stride.checked_mul(height).ok_or(INVALID)?;
+	let chroma_len = stride.checked_mul(height.div_ceil(2)).ok_or(INVALID)?;
+	luma_len.checked_add(chroma_len).ok_or(INVALID)
+}
+
+fn validate_output_format(
+	width: u32,
+	height: u32,
+	raw_stride: Option<u32>,
+	crop: (u32, u32, u32, u32),
+) -> Result<OutputFormat, &'static str> {
+	if width == 0 || height == 0 {
+		return Err(INVALID);
+	}
+	super::check_dimensions(crop.2, crop.3)?;
+	let width_i32 = i32::try_from(width).map_err(|_| INVALID)?;
+	let stride = match raw_stride {
+		None => width,
+		Some(raw) => {
+			let signed = raw as i32;
+			if signed <= 0 || signed < width_i32 {
+				return Err(INVALID);
+			}
+			signed as u32
+		}
+	};
+	if crop.0.checked_add(crop.2).is_none_or(|end| end > width)
+		|| crop.1.checked_add(crop.3).is_none_or(|end| end > height)
+	{
+		return Err(INVALID);
+	}
+	if nv12_buffer_len(stride, height)? > MAX_OUTPUT_BYTES {
+		return Err(INVALID);
+	}
+	Ok(OutputFormat {
+		width,
+		height,
+		stride,
+		crop,
+	})
 }
 
 /// Try to enable DXVA: a D3D11 video device shared with the transform. Any failure leaves
@@ -332,10 +367,14 @@ fn crop_nv12(bytes: &[u8], format: OutputFormat) -> Result<Frame, &'static str> 
 		format.crop.2 as usize,
 		format.crop.3 as usize,
 	);
-	let luma_len = stride * height;
-	if x0 + width > format.width as usize
-		|| y0 + out_height > height
-		|| bytes.len() < luma_len + stride * height.div_ceil(2)
+	let luma_len = stride.checked_mul(height).ok_or(INVALID)?;
+	let needed = nv12_buffer_len(format.stride, format.height)?;
+	if stride < format.width as usize
+		|| x0
+			.checked_add(width)
+			.is_none_or(|end| end > format.width as usize)
+		|| y0.checked_add(out_height).is_none_or(|end| end > height)
+		|| bytes.len() < needed
 	{
 		return Err(INVALID);
 	}
@@ -344,21 +383,28 @@ fn crop_nv12(bytes: &[u8], format: OutputFormat) -> Result<Frame, &'static str> 
 		// H.264 4:2:0 crops in two-sample units, so decoders should not report this. Packed
 		// NV12 cannot start between chroma pairs: convert the enclosing even aperture on the
 		// CPU and trim the extra leading column/row instead of misaligning chroma.
+		let aligned_w = format.crop.2.checked_add(odd_x as u32).ok_or(INVALID)?;
+		let aligned_h = format.crop.3.checked_add(odd_y as u32).ok_or(INVALID)?;
 		let aligned = crop_nv12(
 			bytes,
 			OutputFormat {
 				crop: (
 					format.crop.0 - odd_x as u32,
 					format.crop.1 - odd_y as u32,
-					format.crop.2 + odd_x as u32,
-					format.crop.3 + odd_y as u32,
+					aligned_w,
+					aligned_h,
 				),
 				..format
 			},
 		)?;
 		let (aligned_width, _, rgba) = aligned.to_rgba().ok_or(INVALID)?;
-		let mut data = Vec::with_capacity(width * out_height * 4);
-		for row in rgba.chunks_exact(aligned_width as usize * 4).skip(odd_y) {
+		let rgba_len = width
+			.checked_mul(out_height)
+			.and_then(|pixels| pixels.checked_mul(4))
+			.ok_or(INVALID)?;
+		let mut data = Vec::with_capacity(rgba_len);
+		let row_bytes = (aligned_width as usize).checked_mul(4).ok_or(INVALID)?;
+		for row in rgba.chunks_exact(row_bytes).skip(odd_y) {
 			data.extend_from_slice(&row[odd_x * 4..]);
 		}
 		let picture = Picture {
@@ -377,23 +423,28 @@ fn crop_nv12(bytes: &[u8], format: OutputFormat) -> Result<Frame, &'static str> 
 		.ok_or(INVALID)?;
 	let mut data = Vec::with_capacity(len);
 	let (chroma_x, chroma_y) = (x0, y0 / 2);
-	pack_plane(
-		&mut data,
-		&luma[y0 * stride + x0..],
-		stride,
-		width,
-		out_height,
-	)
-	.and_then(|()| {
-		pack_plane(
-			&mut data,
-			&chroma[chroma_y * stride + chroma_x..],
-			stride,
-			width.div_ceil(2) * 2,
-			out_height.div_ceil(2),
-		)
-	})
-	.ok_or(INVALID)?;
+	let luma_start = y0
+		.checked_mul(stride)
+		.and_then(|offset| offset.checked_add(x0))
+		.ok_or(INVALID)?;
+	let chroma_start = chroma_y
+		.checked_mul(stride)
+		.and_then(|offset| offset.checked_add(chroma_x))
+		.ok_or(INVALID)?;
+	let chroma_row_bytes = width.div_ceil(2).checked_mul(2).ok_or(INVALID)?;
+	let luma_slice = luma.get(luma_start..).ok_or(INVALID)?;
+	let chroma_slice = chroma.get(chroma_start..).ok_or(INVALID)?;
+	pack_plane(&mut data, luma_slice, stride, width, out_height)
+		.and_then(|()| {
+			pack_plane(
+				&mut data,
+				chroma_slice,
+				stride,
+				chroma_row_bytes,
+				out_height.div_ceil(2),
+			)
+		})
+		.ok_or(INVALID)?;
 	let picture = Picture {
 		width: format.crop.2,
 		height: format.crop.3,
@@ -418,6 +469,82 @@ mod tests {
 		assert_eq!(sample_length(1, 1, false), Ok(1));
 		assert_eq!(
 			sample_length(MAX_OUTPUT_BYTES as u32 + 1, u32::MAX, false),
+			Err(INVALID)
+		);
+	}
+	#[test]
+	fn output_format_rejects_negative_strides_oversized_coded_frames_and_overflows() {
+		assert_eq!(
+			validate_output_format(1920, 1080, None, (0, 0, 1920, 1080)),
+			Ok(OutputFormat {
+				width: 1920,
+				height: 1080,
+				stride: 1920,
+				crop: (0, 0, 1920, 1080),
+			})
+		);
+		assert_eq!(
+			validate_output_format(1280, 720, Some(1536), (0, 0, 1280, 720)),
+			Ok(OutputFormat {
+				width: 1280,
+				height: 720,
+				stride: 1536,
+				crop: (0, 0, 1280, 720),
+			})
+		);
+		// Negative MF_MT_DEFAULT_STRIDE values (reinterpreted from UINT32) must be rejected.
+		for raw in [
+			(-1920_i32) as u32,
+			(-1_i32) as u32,
+			i32::MIN as u32,
+			0,
+			1919,
+		] {
+			assert_eq!(
+				validate_output_format(1920, 1080, Some(raw), (0, 0, 1920, 1080)),
+				Err(INVALID)
+			);
+		}
+		// Macroblock-aligned 1080p coded frames (1920x1088) with a 1920x1080 display aperture pass.
+		assert_eq!(
+			validate_output_format(1920, 1088, Some(1920), (0, 0, 1920, 1080)),
+			Ok(OutputFormat {
+				width: 1920,
+				height: 1088,
+				stride: 1920,
+				crop: (0, 0, 1920, 1080),
+			})
+		);
+		// Coded frames exceeding MAX_OUTPUT_BYTES or zero dimensions fail even with a small crop.
+		assert!(validate_output_format(4096, 4096, Some(4096), (0, 0, 16, 16)).is_err());
+		assert!(validate_output_format(0, 16, None, (0, 0, 16, 16)).is_err());
+		// Stride causing NV12 buffer size beyond MAX_OUTPUT_BYTES or overflow is rejected.
+		assert_eq!(
+			validate_output_format(1920, 1080, Some(i32::MAX as u32), (0, 0, 1920, 1080)),
+			Err(INVALID)
+		);
+		assert_eq!(
+			crop_nv12(
+				&[],
+				OutputFormat {
+					width: 4,
+					height: u32::MAX,
+					stride: u32::MAX,
+					crop: (0, 0, 2, 2),
+				},
+			),
+			Err(INVALID)
+		);
+		assert_eq!(
+			crop_nv12(
+				&[0; 32],
+				OutputFormat {
+					width: 4,
+					height: 2,
+					stride: 4,
+					crop: (u32::MAX, 0, 2, 2),
+				},
+			),
 			Err(INVALID)
 		);
 	}

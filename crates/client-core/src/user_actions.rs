@@ -726,6 +726,7 @@ impl State {
 			self.user_actions.spam_directs.remove(&channel);
 			self.user_actions.spam_pending_requests.remove(&channel);
 			self.user_actions.uncertain_spam.remove(&channel);
+			self.clear_first_direct_message(channel);
 			self.user_actions.message_requests.insert(channel);
 		} else {
 			self.user_actions.message_requests.remove(&channel);
@@ -1793,6 +1794,20 @@ impl State {
 					"Message requests exceed safe capacity",
 					"Message requests contain invalid or duplicate channels",
 				)?;
+				self.user_actions
+					.spam_pending_requests
+					.retain(|id| self.user_actions.spam_directs.contains(id));
+				self.user_actions
+					.uncertain_spam
+					.retain(|id| self.user_actions.spam_directs.contains(id));
+				if self
+					.user_actions
+					.first_dm
+					.as_ref()
+					.is_some_and(|entry| !self.user_actions.spam_directs.contains(&entry.channel))
+				{
+					self.user_actions.first_dm = None;
+				}
 				self.user_actions.bump_view();
 			}
 			Event::MessageRequest { channel, pending } => {
@@ -2039,10 +2054,18 @@ impl State {
 	}
 	fn store_relationship(&mut self, user: Id, blocked: bool) -> Result<(), &'static str> {
 		self.user_actions.bump_view();
+		let mut unfriended = false;
 		if blocked {
-			self.user_actions.friends.remove(&user);
+			unfriended = self.user_actions.friends.remove(&user).is_some();
+			self.user_actions.friends_since.remove(&user);
 			self.user_actions.nicknames.remove(&user);
 			self.user_actions.requests.remove(&user);
+			self.user_actions.spam_requests.remove(&user);
+		}
+		if unfriended {
+			self.profile_cache.forget(user);
+			self.preload.profiles.touch(None);
+			self.refresh_open_profile(user);
 		}
 		let entries = &mut self.user_actions.relationships;
 		// Fixed-size IDs and booleans: <= 4000 entries and a conservative 32-byte entry estimate.

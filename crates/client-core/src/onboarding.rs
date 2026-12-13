@@ -323,6 +323,21 @@ impl State {
 			..Onboarding::default()
 		};
 	}
+	pub(crate) fn remove_onboarding_guild(&mut self, guild: Id) {
+		self.onboarding.gates.remove(&guild);
+		if self.onboarding.watch == Some(guild) {
+			self.onboarding.watch = None;
+		}
+		if self
+			.onboarding
+			.flow
+			.as_ref()
+			.is_some_and(|flow| flow.guild == guild)
+		{
+			self.onboarding.flow = None;
+			self.onboarding.sequence = self.onboarding.sequence.wrapping_add(1);
+		}
+	}
 	/// A fresh invite join: ask for anything the server requires before the member can talk.
 	pub(crate) fn watch_onboarding(&mut self, guild: Id) {
 		self.onboarding.watch = Some(guild);

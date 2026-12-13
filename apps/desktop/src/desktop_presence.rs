@@ -238,7 +238,7 @@ impl Desktop {
 		let sharing_request = self.messaging.discord_activity_sharing_request.take();
 		let mut own_activity = None;
 		self.messaging.game_activity_status = self.game_activity.status();
-		if let Some(connection) = &self.connection {
+		if let Some(connection) = &mut self.connection {
 			let custom_changed = self.extensions.take_rich_presence_change();
 			let custom = self.extensions.rich_presence();
 			connection.custom_rich_presence.send_if_modified(|current| {
@@ -267,12 +267,12 @@ impl Desktop {
 				true
 			});
 			// A local client may ask for an invite once; the dialog then waits for the user.
-			if let Some((count, code)) = connection.rpc_invite.borrow().clone()
-				&& self.rpc_invite_seen < count
-			{
-				self.rpc_invite_seen = count;
-				self.messaging
-					.open_rpc_invite(self.state.generation, code.clone());
+			let mut latest_invite = None;
+			while let Ok(code) = connection.rpc_invite.try_recv() {
+				latest_invite = Some(code);
+			}
+			if let Some(code) = latest_invite {
+				self.messaging.open_rpc_invite(self.state.generation, code);
 			}
 			if self.game_activity.enabled && self.state.gateway_connected {
 				match &*connection.game_activity.borrow() {

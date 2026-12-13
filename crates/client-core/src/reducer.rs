@@ -67,6 +67,7 @@ impl State {
 		if matches!(envelope.event, Event::Resync) {
 			self.read_state.reset();
 			self.notification_preferences.suspend();
+			self.community.reset();
 		}
 		if matches!(
 			envelope.event,
@@ -92,6 +93,12 @@ impl State {
 			self.interrupt_server_profile();
 			self.interrupt_account_settings();
 			self.interrupt_owned_cosmetics();
+			self.interrupt_badge_settings();
+			if self.folders_pending {
+				self.folders_pending = false;
+				self.folders_error = Some("Server folder request interrupted; try again");
+			}
+			self.interrupt_inbox();
 		}
 		if let Event::Typing(signal) = envelope.event {
 			self.observe_typing_at(
@@ -254,12 +261,7 @@ impl State {
 		}
 		if matches!(
 			&envelope.event,
-			Event::Disconnected
-				| Event::Resync
-				| Event::PermissionsChanged
-				| Event::Ready { .. }
-				| Event::Permissions(_)
-				| Event::Unavailable(_)
+			Event::PermissionsChanged | Event::Permissions(_) | Event::Unavailable(_)
 		) || self
 			.inbox
 			.messages
@@ -1037,21 +1039,12 @@ impl State {
 			}
 			Event::RecipientRemoved { channel, user } => {
 				if self.user.as_ref().is_some_and(|u| u.id == user) {
-					self.end_voice_channel(channel);
-					self.read_state.forget(channel);
-					self.forget_direct_inbox(channel);
-					self.channels.retain(|c| c.id != channel);
+					self.remove_channels(&BTreeSet::from([channel]));
 					self.prune_direct_presence();
 					if self.selected == Some(channel) {
-						self.invalidate_members();
-						self.timeline.clear();
-						self.freshness = Freshness::Unavailable;
-						self.cancel_history();
 						self.status = "Conversation unavailable; account removed";
 					}
-					return;
-				}
-				if let Some(index) = self
+				} else if let Some(index) = self
 					.channel_index(channel)
 					.filter(|&index| self.channels[index].guild.is_none())
 				{
@@ -1489,6 +1482,7 @@ impl State {
 				self.voice.dm_ringing.shrink_to_fit();
 				self.voice.ring_error = None;
 				self.members = None;
+				self.member_chunks.clear();
 				self.member_search = Default::default();
 				self.member_labels.clear();
 				self.parked_members = None;
@@ -1515,6 +1509,7 @@ impl State {
 				self.reset_onboarding();
 				self.member_guide.reset();
 				self.server_admin.reset();
+				self.community.reset();
 				self.server_members_shortcuts.clear();
 				self.server_incidents.clear();
 				self.group_actions.reset();
@@ -1921,6 +1916,7 @@ impl State {
 				self.member_labels.clear();
 				self.parked_members = None;
 				self.members = None;
+				self.member_chunks.clear();
 				self.timeline.clear();
 				self.freshness = Freshness::Stale;
 				self.cancel_history();

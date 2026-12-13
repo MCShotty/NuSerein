@@ -140,10 +140,17 @@ fn queue_leave(
 	pending: &mut Option<client_core::voice::Command>,
 	control: client_core::voice::Command,
 	owner: Option<(model::Id, u64)>,
+	online: bool,
 ) -> Result<(), Failure> {
 	debug_assert!(matches!(control, client_core::voice::Command::Leave { .. }));
 	if !matches!(control, client_core::voice::Command::Leave { channel, request } if owner == Some((channel, request)))
 	{
+		return Ok(());
+	}
+	if !online {
+		if pending.is_none() {
+			*pending = Some(control);
+		}
 		return Ok(());
 	}
 	match sender.try_send(control) {
@@ -155,6 +162,330 @@ fn queue_leave(
 			Ok(())
 		}
 		Err(mpsc::error::TrySendError::Closed(_)) => Err(Failure::Network),
+	}
+}
+
+fn offline_voice_event(control: client_core::voice::Command) -> Event {
+	use client_core::voice::{Command as V, Event as E};
+	match control {
+		V::Join {
+			channel, request, ..
+		}
+		| V::Ring { channel, request } => Event::Voice(E::Failed {
+			channel,
+			request,
+			message: "Voice is disconnected; no call was started",
+		}),
+		V::SetMute { .. } | V::SetCamera { .. } | V::Decline { .. } => {
+			Event::CommandRejected(Box::new(Command::Voice(control)))
+		}
+		V::Leave { .. }
+		| V::AbandonSession { .. }
+		| V::ConfirmSession { .. }
+		| V::ChannelInfo { .. }
+		| V::RingRecipient { .. }
+		| V::Sync { .. }
+		| V::StartStream { .. }
+		| V::StopStream { .. }
+		| V::WatchStream { .. }
+		| V::StopWatching { .. } => unreachable!("routed before offline voice check"),
+	}
+}
+
+fn session_ending_failure(event: &Event) -> Option<Failure> {
+	let fatal = |failure: Failure| failure.ends_session().then_some(failure);
+	let fatal_non_capacity = |failure: Failure| {
+		(failure.ends_session() && failure != Failure::Capacity).then_some(failure)
+	};
+	match event {
+		Event::ChannelPreferences(finished) => {
+			finished.result.as_ref().err().copied().and_then(fatal)
+		}
+		Event::Mfa(mfa) => match mfa {
+			client_core::mfa::Event::Updated { result: Err(f), .. } => fatal(*f),
+			client_core::mfa::Event::Updated { result: Ok(_), .. }
+			| client_core::mfa::Event::Required(_) => None,
+		},
+		Event::Autocomplete(completion) => match completion {
+			client_core::application_commands::CompletionEvent::Submitted {
+				result: Err(f),
+				..
+			} => fatal(*f),
+			client_core::application_commands::CompletionEvent::Submitted {
+				result: Ok(_), ..
+			}
+			| client_core::application_commands::CompletionEvent::Choices { .. } => None,
+		},
+		Event::Community(community) => community
+			.result
+			.as_ref()
+			.err()
+			.copied()
+			.and_then(fatal_non_capacity),
+		Event::Polls(poll) => match poll {
+			client_core::polls::Event::Result { result: Err(f), .. }
+			| client_core::polls::Event::Voters { result: Err(f), .. } => fatal_non_capacity(*f),
+			client_core::polls::Event::Result { result: Ok(_), .. }
+			| client_core::polls::Event::Voters { result: Ok(_), .. }
+			| client_core::polls::Event::Vote { .. } => None,
+		},
+		Event::Soundboard(sound) => match sound {
+			client_core::soundboard::Event::Settings { result: Err(f), .. }
+			| client_core::soundboard::Event::Default { result: Err(f), .. }
+			| client_core::soundboard::Event::Guild { result: Err(f), .. }
+			| client_core::soundboard::Event::Sent { result: Err(f), .. }
+			| client_core::soundboard::Event::EmojiSent { result: Err(f), .. } => fatal_non_capacity(*f),
+			client_core::soundboard::Event::Settings { result: Ok(_), .. }
+			| client_core::soundboard::Event::Default { result: Ok(_), .. }
+			| client_core::soundboard::Event::Guild { result: Ok(_), .. }
+			| client_core::soundboard::Event::Sent { result: Ok(_), .. }
+			| client_core::soundboard::Event::EmojiSent { result: Ok(_), .. }
+			| client_core::soundboard::Event::Effect { .. }
+			| client_core::soundboard::Event::Changed(_) => None,
+		},
+		Event::StickerPacks(result) => result.as_ref().err().copied().and_then(fatal_non_capacity),
+		Event::Sticker { result, .. } => {
+			result.as_ref().err().copied().and_then(fatal_non_capacity)
+		}
+		Event::Interaction(interaction) => match interaction {
+			client_core::interactions::Event::Submitted { result: Err(f), .. } => fatal(*f),
+			client_core::interactions::Event::Submitted { result: Ok(_), .. }
+			| client_core::interactions::Event::Session(_)
+			| client_core::interactions::Event::Success { .. }
+			| client_core::interactions::Event::Failed { .. }
+			| client_core::interactions::Event::Modal { .. }
+			| client_core::interactions::Event::Ephemeral(_) => None,
+		},
+		Event::ApplicationCommands { result, .. } => {
+			result.as_ref().err().copied().and_then(fatal_non_capacity)
+		}
+		Event::MemberSearch { result, .. } => {
+			result.as_ref().err().copied().and_then(fatal_non_capacity)
+		}
+		Event::MessagingPermissions { result, .. } => {
+			result.as_ref().err().copied().and_then(fatal_non_capacity)
+		}
+		Event::ChannelAction(action) => match action {
+			client_core::channel_actions::Event::Finished { result: Err(f), .. } => fatal(*f),
+			client_core::channel_actions::Event::Finished { result: Ok(_), .. } => None,
+		},
+		Event::ServerAdmin(admin) => admin.result.as_ref().err().copied().and_then(fatal),
+		Event::ServerSettings(settings) => settings.result.as_ref().err().copied().and_then(fatal),
+		Event::MemberGuide(guide) => guide.result.as_ref().err().copied().and_then(fatal),
+		Event::Onboarding(onboarding) => match onboarding {
+			client_core::onboarding::Event::Loaded { result: Err(f), .. }
+			| client_core::onboarding::Event::Submitted { result: Err(f), .. } => fatal(*f),
+			client_core::onboarding::Event::Loaded { result: Ok(_), .. }
+			| client_core::onboarding::Event::Submitted { result: Ok(_), .. }
+			| client_core::onboarding::Event::Gates { .. } => None,
+		},
+		Event::JoinInvite { result, .. } => result.as_ref().err().copied().and_then(fatal),
+		Event::GuildCreated { result, .. } => result.as_ref().err().copied().and_then(fatal),
+		Event::GuildFolders(result) => result.as_ref().err().copied().and_then(fatal_non_capacity),
+		Event::UserAction(action) => match action {
+			client_core::user_actions::Event::DmOpened { result: Err(f), .. }
+			| client_core::user_actions::Event::NoteLoaded { result: Err(f), .. }
+			| client_core::user_actions::Event::Written { result: Err(f), .. } => fatal(*f),
+			client_core::user_actions::Event::DmOpened { result: Ok(_), .. }
+			| client_core::user_actions::Event::NoteLoaded { result: Ok(_), .. }
+			| client_core::user_actions::Event::Written { result: Ok(_), .. }
+			| client_core::user_actions::Event::NoteChanged { .. }
+			| client_core::user_actions::Event::Nicknames(_)
+			| client_core::user_actions::Event::FriendsSince { .. }
+			| client_core::user_actions::Event::Nickname { .. }
+			| client_core::user_actions::Event::Requests(_)
+			| client_core::user_actions::Event::Request { .. }
+			| client_core::user_actions::Event::FriendProfile(_)
+			| client_core::user_actions::Event::Friends(_)
+			| client_core::user_actions::Event::Friend { .. }
+			| client_core::user_actions::Event::Restrictions(_)
+			| client_core::user_actions::Event::Restriction { .. }
+			| client_core::user_actions::Event::Relationships(_)
+			| client_core::user_actions::Event::Relationship { .. }
+			| client_core::user_actions::Event::MessageRequests(_)
+			| client_core::user_actions::Event::MessageRequest { .. }
+			| client_core::user_actions::Event::MessageSpams(_)
+			| client_core::user_actions::Event::DirectInbox { .. }
+			| client_core::user_actions::Event::DirectDeleted(_)
+			| client_core::user_actions::Event::RequestSpams(_)
+			| client_core::user_actions::Event::RequestSpam { .. }
+			| client_core::user_actions::Event::Challenge { .. } => None,
+		},
+		Event::ServerAction(action) => match action {
+			client_core::server_actions::Event::InviteSent { result: Err(f), .. }
+			| client_core::server_actions::Event::Written { result: Err(f), .. } => fatal(*f),
+			client_core::server_actions::Event::InviteSent { result: Ok(_), .. }
+			| client_core::server_actions::Event::Written { result: Ok(_), .. } => None,
+		},
+		Event::GroupAction(action) => match action {
+			client_core::group_actions::Event::Created { result: Err(f), .. }
+			| client_core::group_actions::Event::MembersLoaded { result: Err(f), .. }
+			| client_core::group_actions::Event::Written { result: Err(f), .. }
+			| client_core::group_actions::Event::InviteCreated { result: Err(f), .. } => fatal(*f),
+			client_core::group_actions::Event::Created { result: Ok(_), .. }
+			| client_core::group_actions::Event::MembersLoaded { result: Ok(_), .. }
+			| client_core::group_actions::Event::Written { result: Ok(_), .. }
+			| client_core::group_actions::Event::InviteCreated { result: Ok(_), .. } => None,
+		},
+		Event::Invite { result, .. } => result.as_ref().err().copied().and_then(fatal),
+		Event::PostCreated { result, .. } => {
+			result.as_ref().err().copied().and_then(fatal_non_capacity)
+		}
+		Event::Archives { result, .. } => {
+			result.as_ref().err().copied().and_then(fatal_non_capacity)
+		}
+		Event::ThreadStarter { result, .. } => {
+			result.as_ref().err().copied().and_then(fatal_non_capacity)
+		}
+		Event::ForumSummaries { results, .. } => results
+			.iter()
+			.find_map(|(_, result)| result.as_ref().err().copied().and_then(fatal_non_capacity)),
+		Event::ForumPosts { result, .. } => {
+			result.as_ref().err().copied().and_then(fatal_non_capacity)
+		}
+		Event::Search { result, .. } => result.as_ref().err().copied().and_then(fatal_non_capacity),
+		Event::Mentions { result, .. } => {
+			result.as_ref().err().copied().and_then(fatal_non_capacity)
+		}
+		Event::UnreadPreview { result, .. } => {
+			result.as_ref().err().copied().and_then(fatal_non_capacity)
+		}
+		Event::InboxAction { result, .. } => {
+			result.as_ref().err().copied().and_then(fatal_non_capacity)
+		}
+		Event::Report(report) => report.result.as_ref().err().copied().and_then(fatal),
+		Event::FirstDirectMessage { result, .. } => result.as_ref().err().copied().and_then(fatal),
+		Event::VoiceStatusSet { result, .. } => result.as_ref().err().copied().and_then(fatal),
+		Event::Gifs { result, .. } => result.as_ref().err().copied().and_then(fatal_non_capacity),
+		Event::GifFavorites { result, .. } => {
+			result.as_ref().err().copied().and_then(fatal_non_capacity)
+		}
+		Event::ReactionPreferences { result, .. } => {
+			result.as_ref().err().copied().and_then(fatal_non_capacity)
+		}
+		Event::ReadState(read) => match read {
+			client_core::read_state::Event::Result { result: Err(f), .. }
+			| client_core::read_state::Event::GuildAck { result: Err(f), .. }
+			| client_core::read_state::Event::AllAck { result: Err(f), .. } => fatal(*f),
+			client_core::read_state::Event::Result { result: Ok(_), .. }
+			| client_core::read_state::Event::GuildAck { result: Ok(_), .. }
+			| client_core::read_state::Event::AllAck { result: Ok(_), .. }
+			| client_core::read_state::Event::Snapshot { .. }
+			| client_core::read_state::Event::Ack { .. }
+			| client_core::read_state::Event::Latest(_) => None,
+		},
+		Event::Reactions(reaction) => match reaction {
+			client_core::reactions::Event::Read { result: Err(f), .. }
+			| client_core::reactions::Event::Written { result: Err(f), .. }
+			| client_core::reactions::Event::Users { result: Err(f), .. } => fatal(*f),
+			client_core::reactions::Event::Read { result: Ok(_), .. }
+			| client_core::reactions::Event::Written { result: Ok(_), .. }
+			| client_core::reactions::Event::Users { result: Ok(_), .. }
+			| client_core::reactions::Event::Delta { .. }
+			| client_core::reactions::Event::Cleared { .. }
+			| client_core::reactions::Event::Changed { .. } => None,
+		},
+		Event::Profile { result, .. } => {
+			result.as_ref().err().copied().and_then(fatal_non_capacity)
+		}
+		Event::StreamPreview { result, .. } => {
+			result.as_ref().err().copied().and_then(fatal_non_capacity)
+		}
+		Event::BadgeSettings { result, .. } => {
+			result.as_ref().err().copied().and_then(fatal_non_capacity)
+		}
+		Event::ProfileEdited { result, .. } => {
+			result.as_ref().err().copied().and_then(fatal_non_capacity)
+		}
+		Event::ServerProfile(profile) => profile
+			.result
+			.as_ref()
+			.err()
+			.copied()
+			.and_then(fatal_non_capacity),
+		Event::OwnedCosmetics(cosmetics) => cosmetics
+			.result
+			.as_ref()
+			.err()
+			.copied()
+			.and_then(fatal_non_capacity),
+		Event::AccountOverview { result, .. } => {
+			result.as_ref().err().copied().and_then(fatal_non_capacity)
+		}
+		Event::AccountConnections { result, .. } => {
+			result.as_ref().err().copied().and_then(fatal_non_capacity)
+		}
+		Event::AuthorizedApps { result, .. } => {
+			result.as_ref().err().copied().and_then(fatal_non_capacity)
+		}
+		Event::AuthSessions { result, .. } => {
+			result.as_ref().err().copied().and_then(fatal_non_capacity)
+		}
+		Event::PrimaryGuildUpdated { result, .. } => {
+			result.as_ref().err().copied().and_then(fatal_non_capacity)
+		}
+		Event::HistoryFailed { failure, .. } => fatal_non_capacity(*failure),
+		Event::ReplyPreview(preview) => preview.result.as_ref().err().copied().and_then(fatal),
+		Event::Edited { result, .. } => result.as_ref().err().copied().and_then(fatal_non_capacity),
+		Event::Pinned { result, .. } => result.as_ref().err().copied().and_then(fatal_non_capacity),
+		Event::SendResult { result, .. } => result.as_ref().err().copied().and_then(fatal),
+		Event::Failure(failure) => fatal(*failure),
+		Event::CommunityChanged { .. }
+		| Event::ActiveEvents { .. }
+		| Event::ActiveEventChanged { .. }
+		| Event::CommunityFence(_)
+		| Event::StickerEntitlement { .. }
+		| Event::GuildStickers { .. }
+		| Event::MemberSearchPartial { .. }
+		| Event::MemberIdentity(_)
+		| Event::Startup(_)
+		| Event::StartupWarnings(_)
+		| Event::FailureDetail(_)
+		| Event::InviteChallenge { .. }
+		| Event::MemberReviewProgress(_)
+		| Event::BulkModeration { .. }
+		| Event::GuildJoined(_)
+		| Event::GuildRemoved(_)
+		| Event::AccountSettings { .. }
+		| Event::Typing(_)
+		| Event::InboxInvalidated
+		| Event::GifFavoritesChanged
+		| Event::ReactionPreferencesChanged
+		| Event::NotificationPreferences(_)
+		| Event::AuthSessionHash(_)
+		| Event::Voice(_)
+		| Event::ChannelCreated(_)
+		| Event::ChannelRestored(_)
+		| Event::ChannelChanged(_)
+		| Event::ThreadChanged { .. }
+		| Event::ThreadRemoved { .. }
+		| Event::ThreadsSync { .. }
+		| Event::GuildChanged(_)
+		| Event::GuildDisplayMetadata(_)
+		| Event::ServerIncident { .. }
+		| Event::GuildApplicationChanged { .. }
+		| Event::GuildEmojis { .. }
+		| Event::Members(_)
+		| Event::DirectPresence(_)
+		| Event::MemberPresence { .. }
+		| Event::RecipientAdded { .. }
+		| Event::RecipientRemoved { .. }
+		| Event::Ready { .. }
+		| Event::History { .. }
+		| Event::Message(_)
+		| Event::Patch(_)
+		| Event::Delete { .. }
+		| Event::DeleteBulk { .. }
+		| Event::SendThrottled { .. }
+		| Event::SendChallenge { .. }
+		| Event::Disconnected
+		| Event::Resumed
+		| Event::Resync
+		| Event::Unavailable(_)
+		| Event::PermissionsChanged
+		| Event::Permissions(_)
+		| Event::CommandRejected(_)
+		| Event::MemberSearchCooldown { .. } => None,
 	}
 }
 
@@ -209,7 +540,7 @@ impl Connection {
 		let (running_send, running_game) = watch::channel(None);
 		let (spotify_send, spotify_activity) = watch::channel(None);
 		let spotify_receive = spotify_activity.clone();
-		let (invite_send, rpc_invite) = watch::channel(None);
+		let (invite_send, rpc_invite) = mpsc::channel(4);
 		let (activity_observed, activity_observation) =
 			watch::channel(discord_gateway::ActivityObservation::Unconfirmed);
 		let (sharing_report, activity_sharing) = watch::channel(Ok(None));
@@ -351,8 +682,8 @@ impl Connection {
                     while let Some(command)=write_receive.recv().await {
                         if write_delivery.wait_for(|state| !state.blocked && !state.recovering).await.is_err(){break;}
                         let event=write_api.execute_write(command,|nonce|{let _=write_emit(Event::SendThrottled{nonce:nonce.to_owned()});write_wake.request_repaint();}).await;
-                        let failure=match &event {Event::MemberGuide(client_core::member_guide::Event{result:Err(f),..})=>Some(*f),Event::Interaction(client_core::interactions::Event::Submitted{result:Err(f),..})=>Some(*f),Event::MessagingPermissions{result:Err(f),..}=>Some(*f),Event::ChannelAction(client_core::channel_actions::Event::Finished{result:Err(f),..})=>Some(*f),Event::ChannelPreferences(client_core::preferences_sync::Finished{result:Err(f),..})=>Some(*f),Event::ServerAdmin(client_core::server_admin::Event{result:Err(f),..})=>Some(*f),Event::ServerSettings(client_core::server_settings::Event{result:Err(f),..})=>Some(*f),Event::Onboarding(client_core::onboarding::Event::Loaded{result:Err(f),..}|client_core::onboarding::Event::Submitted{result:Err(f),..})=>Some(*f),Event::Failure(f)=>Some(*f),Event::ProfileEdited{result:Err(f),..} if *f != Failure::Capacity =>Some(*f),Event::OwnedCosmetics(client_core::owned_cosmetics::Event{result:Err(f),..})|Event::ServerProfile(client_core::server_profile::Event{result:Err(f),..})|Event::AccountOverview{result:Err(f),..}|Event::AccountConnections{result:Err(f),..}|Event::AuthorizedApps{result:Err(f),..}|Event::AuthSessions{result:Err(f),..}|Event::PrimaryGuildUpdated{result:Err(f),..} if *f != Failure::Capacity =>Some(*f),Event::Edited{result:Err(f),..}|Event::Pinned{result:Err(f),..}=>Some(*f),Event::GuildFolders(Err(f))=>Some(*f),Event::JoinInvite{result:Err(f),..}|Event::GuildCreated{result:Err(f),..}=>Some(*f),Event::SendResult{result:Err(f),..}=>Some(*f),Event::UserAction(client_core::user_actions::Event::Written{result:Err(f),..})=>Some(*f),Event::UserAction(client_core::user_actions::Event::DmOpened{result:Err(f),..})=>Some(*f),Event::ServerAction(client_core::server_actions::Event::Written{result:Err(f),..})=>Some(*f),Event::ServerAction(client_core::server_actions::Event::InviteSent{result:Err(f),..})=>Some(*f),Event::GroupAction(client_core::group_actions::Event::Written{result:Err(f),..}|client_core::group_actions::Event::MembersLoaded{result:Err(f),..}|client_core::group_actions::Event::Created{result:Err(f),..}|client_core::group_actions::Event::InviteCreated{result:Err(f),..})=>Some(*f),Event::Reactions(client_core::reactions::Event::Written{result:Err(f),..})=>Some(*f),Event::ReadState(client_core::read_state::Event::Result{result:Err(f),..})=>Some(*f),_=>None};
-                        let error=write_emit(event).err().or(failure.filter(|f|f.ends_session()));
+                        let failure=session_ending_failure(&event);
+                        let error=write_emit(event).err().or(failure);
                         if let Some(error)=error {write_api.stop();let _=write_finished.send(Some(error));write_wake.request_repaint();break;}
                     }
                 }));
@@ -514,7 +845,7 @@ impl Connection {
                                         changed=updates.changed(), if observing=>{observing=changed.is_ok();wake.request_repaint();}
                                     }
                                 };
-                                let failure=match &event {Event::Interaction(client_core::interactions::Event::Submitted{result:Err(f),..}) | Event::SendResult{result:Err(f),..} if f.ends_session()=>Some(*f),_=>None};
+                                let failure=session_ending_failure(&event);
                                 let error=emit(event).err().or(failure);
                                 if let Some(error)=error {api.stop();let _=finished.send(Some(error));}
                                 wake.request_repaint();
@@ -949,18 +1280,46 @@ impl Connection {
                                     if let Some(error)=queue_confirmation(&voice_send,control,voice_request,*voice_availability.borrow()) {report_confirmation_failure(&confirmation_report,generation,error,voice_request,&wake);}
                                     continue;
                                 }
+                                if let V::Leave{channel,request}=control {
+                                    let online=*voice_availability.borrow();
+                                    if voice_request.is_some_and(|(id,r,_)|id==channel && r==request) {
+                                        drop(ringing.take());drop(recipient_ringing.take());
+                                        recipient_call.lock().map_err(|_|Failure::Protocol)?.active=None;
+                                    }
+                                    let previous_owner=voice_request.map(|(channel,request,_)|(channel,request));
+                                    let dm=dm_channels.lock().map_err(|_|Failure::Protocol)?.contains_key(&channel);
+                                    let ring=ring_action(control,user.id,&mut voice_request,dm).expect("Leave never fails ring_action");
+                                    queue_leave(&voice_send,&mut pending_release,control,previous_owner,online)?;
+                                    if online && let Some((recipient,stop))=ring {
+                                        drop(ringing.take());
+                                        let api=api.clone();let emit=emit.clone();let finished=finished.clone();let ring_wake=wake.clone();
+                                        let takeover=takeover_receive.clone();
+                                        let lifecycle=lifecycle_changed.clone();let revision=current_lifecycle.interruption;
+                                        ringing=Some(AbortTask(tokio::spawn(async move {
+                                            let result=tokio::select! {
+                                                biased;
+                                                _=wait_for_takeover(takeover,(channel,request))=>return,
+                                                _=wait_for_voice_interruption(lifecycle,revision)=>return,
+                                                result=api.ring_call(channel,recipient,stop)=>result,
+                                            };
+                                            if let Err(failure)=result {
+                                                let _=emit(Event::Voice(E::Failed{channel,request,message:failure.label()}));
+                                                if failure.ends_session(){api.stop();let _=finished.send(Some(failure));ring_wake.request_repaint();}
+                                            }
+                                        })));
+                                    }
+                                    continue;
+                                }
                                 if abandonment_blocks_join(pending_release,control) {
                                     emit(Event::Voice(E::Failed{channel,request,message:"Previous call is releasing locally; retry joining after it finishes"}))?;continue;
                                 }
                                 if !*voice_availability.borrow() {
-                                    emit(Event::Voice(E::Failed{channel,request,message:"Voice is disconnected; no call was started"}))?;continue;
+                                    emit(offline_voice_event(control))?;continue;
                                 }
                                 if join_taken_over(control,*takeover_receive.borrow()) {
                                     emit(Event::Voice(E::Failed{channel,request,message:"Call attempt ended; join again to start a new attempt"}))?;continue;
                                 }
                                 if matches!(control,V::Join{..}) {drop(ringing.take());drop(recipient_ringing.take());}
-                                if let V::Leave{channel,request}=control && voice_request.is_some_and(|(id,r,_)|id==channel && r==request) {drop(ringing.take());drop(recipient_ringing.take());recipient_call.lock().map_err(|_|Failure::Protocol)?.active=None;}
-                                let previous_owner=voice_request.map(|(channel,request,_)|(channel,request));
                                 let ring=match ring_action(control,user.id,&mut voice_request,dm_channels.lock().map_err(|_|Failure::Protocol)?.contains_key(&channel)) {
                                     Ok(action)=>action,
                                     Err(())=>{emit(Event::Voice(E::Failed{channel,request,message:"Call action expired; no ringing request was sent"}))?;continue;}
@@ -973,8 +1332,6 @@ impl Connection {
                                     }
                                     let private=dm_channels.lock().map_err(|_|Failure::Protocol)?.contains_key(&channel);
                                     recipient_call.lock().map_err(|_|Failure::Protocol)?.join(channel,request,private);
-                                } else if matches!(control,V::Leave{..}) {
-                                    queue_leave(&voice_send,&mut pending_release,control,previous_owner)?;
                                 } else {
                                     match voice_send.try_send(control) {
                                         Ok(())=>{},
@@ -1369,7 +1726,7 @@ mod tests {
 			request: 2,
 		};
 		let mut pending = None;
-		queue_leave(&sender, &mut pending, leave, Some((Id(10), 2))).unwrap();
+		queue_leave(&sender, &mut pending, leave, Some((Id(10), 2)), true).unwrap();
 		// Leave supersedes the still-unsent Stop and is kept in the ordered
 		// release lane; its Gateway handler clears the old stream ownership.
 		stops.reconcile(None, true, 7, None);
@@ -1402,7 +1759,7 @@ mod tests {
 				.iter()
 				.any(|command| matches!(command, V::StopStream { .. }))
 		);
-		queue_leave(&sender, &mut pending, leave, Some((Id(10), 4))).unwrap();
+		queue_leave(&sender, &mut pending, leave, Some((Id(10), 4)), true).unwrap();
 		assert!(receive.try_recv().is_err());
 		assert!(pending.is_none());
 	}
@@ -1420,6 +1777,7 @@ mod tests {
 				request: 2,
 			},
 			Some((Id(10), 2)),
+			true,
 		)
 		.unwrap();
 		assert!(release_ready(pending, true));
@@ -1485,6 +1843,7 @@ mod tests {
 				request: 2,
 			},
 			Some((Id(10), 2)),
+			true,
 		)
 		.unwrap();
 		let controls: Vec<_> = std::iter::from_fn(|| receive.try_recv().ok()).collect();
@@ -1515,6 +1874,218 @@ mod tests {
 				.request(&sender, (Id(10), 2, 4), true)
 				.unwrap_err()
 				.contains("disconnected")
+		);
+	}
+
+	#[tokio::test]
+	async fn offline_leave_parks_for_resume_and_offline_controls_keep_call_alive() {
+		let (sender, mut receive) = mpsc::channel(8);
+		let leave = V::Leave {
+			channel: Id(10),
+			request: 2,
+		};
+		let mut pending = None;
+		queue_leave(&sender, &mut pending, leave, Some((Id(10), 2)), false).unwrap();
+		assert!(receive.try_recv().is_err());
+		assert!(matches!(
+			pending,
+			Some(V::Leave {
+				channel: Id(10),
+				request: 2,
+			})
+		));
+		assert!(!release_ready(pending, false));
+		assert!(release_ready(pending, true));
+		dispatch_release(sender.reserve().await.unwrap(), &mut pending, true);
+		assert!(pending.is_none());
+		assert!(matches!(
+			receive.try_recv(),
+			Ok(V::Leave {
+				channel: Id(10),
+				request: 2,
+			})
+		));
+
+		let mut state = test_support::voice_demo_state();
+		let active = state.voice.active.as_ref().unwrap();
+		let (channel, request) = (active.channel, active.request);
+		state.voice.active.as_mut().unwrap().camera = true;
+		let generation = state.generation;
+		for control in [
+			V::SetMute {
+				channel,
+				request,
+				mute: true,
+				deaf: false,
+			},
+			V::SetCamera {
+				channel,
+				request,
+				enabled: true,
+			},
+			V::Decline { channel },
+		] {
+			let event = offline_voice_event(control);
+			assert!(matches!(event, Event::CommandRejected(_)));
+			state.apply(Envelope { generation, event });
+		}
+		let active = state.voice.active.as_ref().unwrap();
+		assert_ne!(active.phase, client_core::voice::Phase::Failed);
+		assert!(!active.camera);
+
+		for start in [
+			V::Join {
+				channel,
+				request,
+				ring: false,
+				mute: false,
+				deaf: false,
+			},
+			V::Ring { channel, request },
+		] {
+			assert!(matches!(
+				offline_voice_event(start),
+				Event::Voice(client_core::voice::Event::Failed { .. })
+			));
+		}
+	}
+
+	#[test]
+	fn session_ending_failure_covers_write_and_upload_variants() {
+		let fatal_events = [
+			Event::PostCreated {
+				parent: Id(1),
+				request: 1,
+				result: Err(Failure::Expired),
+			},
+			Event::Polls(client_core::polls::Event::Result {
+				channel: Id(1),
+				message: None,
+				request: 1,
+				result: Err(Failure::Challenged),
+			}),
+			Event::Report(client_core::reporting::Event {
+				target: model::reporting::Target::message(Id(1), Id(2)),
+				request: 1,
+				result: Err(Failure::InvalidCredential),
+			}),
+			Event::Reactions(client_core::reactions::Event::Users {
+				channel: Id(1),
+				message: Id(2),
+				emoji: model::ReactionEmoji {
+					id: None,
+					name: Some("👍".into()),
+				},
+				burst: false,
+				request: 1,
+				result: Err(Failure::Expired),
+			}),
+			Event::ReadState(client_core::read_state::Event::GuildAck {
+				guild: Id(1),
+				request: 1,
+				result: Err(Failure::Expired),
+			}),
+			Event::ReadState(client_core::read_state::Event::AllAck {
+				request: 1,
+				acked: 0,
+				result: Err(Failure::Expired),
+			}),
+			Event::ThreadStarter {
+				thread: Id(1),
+				request: 1,
+				result: Err(Failure::Expired),
+			},
+			Event::FirstDirectMessage {
+				channel: Id(1),
+				request: 1,
+				result: Err(Failure::Expired),
+			},
+			Event::ForumPosts {
+				parent: Id(1),
+				request: 1,
+				result: Err(Failure::Expired),
+			},
+			Event::ForumSummaries {
+				request: 1,
+				results: vec![(Id(1), Err(Failure::Expired))],
+			},
+			Event::VoiceStatusSet {
+				channel: Id(1),
+				status: String::new(),
+				request: 1,
+				result: Err(Failure::Expired),
+			},
+			Event::BadgeSettings {
+				request: 1,
+				result: Err(Failure::Expired),
+			},
+			Event::ReactionPreferences {
+				request: 1,
+				result: Err(Failure::Expired),
+			},
+			Event::GroupAction(client_core::group_actions::Event::InviteCreated {
+				channel: Id(1),
+				request: 1,
+				result: Err(Failure::Expired),
+			}),
+			Event::UnreadPreview {
+				channel: Id(1),
+				request: 1,
+				result: Err(Failure::Expired),
+			},
+			Event::AuthorizedApps {
+				user: Id(1),
+				request: 1,
+				result: Err(Failure::Expired),
+			},
+			Event::AuthSessions {
+				user: Id(1),
+				request: 1,
+				result: Err(Failure::Expired),
+			},
+			Event::PrimaryGuildUpdated {
+				user: Id(1),
+				request: 1,
+				guild: None,
+				result: Err(Failure::Expired),
+			},
+		];
+		for event in &fatal_events {
+			assert!(session_ending_failure(event).is_some());
+		}
+		assert_eq!(
+			session_ending_failure(&Event::PostCreated {
+				parent: Id(1),
+				request: 1,
+				result: Err(Failure::Capacity),
+			}),
+			None
+		);
+		assert_eq!(
+			session_ending_failure(&Event::PostCreated {
+				parent: Id(1),
+				request: 1,
+				result: Err(Failure::Forbidden),
+			}),
+			None
+		);
+		assert_eq!(
+			session_ending_failure(&Event::AuthorizedApps {
+				user: Id(1),
+				request: 1,
+				result: Err(Failure::Capacity),
+			}),
+			None
+		);
+		assert_eq!(session_ending_failure(&Event::AuthSessionHash(None)), None);
+		assert_eq!(
+			session_ending_failure(&Event::VoiceStatusSet {
+				channel: Id(1),
+				status: String::new(),
+				request: 1,
+				result: Err(Failure::Capacity),
+			}),
+			Some(Failure::Capacity)
 		);
 	}
 }

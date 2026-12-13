@@ -7,67 +7,88 @@ use super::{
 };
 
 impl Desktop {
-	pub(super) fn clear_avatars(&mut self, ctx: &egui::Context) {
+	pub(super) fn stop_avatars(&mut self) {
 		self.avatar_start_failed = false;
-		if self.avatar_cleanup.is_some() && !self.fixture_only && !self.state.demo {
-			self.avatar_clear_account = self.state.user.as_ref().map(|user| user.id);
+		if let Some(worker) = self.avatars.take() {
+			self.avatar_cleanups.push(worker.shutdown());
 		}
-		// Logout may follow expiry, when the downloading worker was already stopped.
-		if self.avatars.is_none()
-			&& self.avatar_cleanup.is_none()
-			&& !self.fixture_only
-			&& !self.state.demo
-			&& let Some(user) = &self.state.user
-		{
-			match avatars::AvatarWorker::start(
-				&self.runtime,
-				user.id,
-				ctx.clone(),
-				self.messaging.image_cache,
-				self.api_proxy.subscribe(),
-			) {
-				Ok(worker) => self.avatars = Some(worker),
+		self.messaging.clear_avatars();
+	}
+	pub(super) fn queue_avatar_clear(&mut self, account: model::Id, ctx: &egui::Context) {
+		if self.fixture_only || self.state.demo {
+			return;
+		}
+		let active_matches = self.avatars.is_some()
+			&& self
+				.state
+				.user
+				.as_ref()
+				.is_some_and(|user| user.id == account);
+		if self.avatar_cleanups.is_empty() && !active_matches {
+			match avatars::AvatarWorker::clear_account(account, ctx.clone()) {
+				Ok(cleanup) => self.avatar_cleanups.push(cleanup),
 				Err(error) => {
 					self.cache_error = true;
 					self.cache_status = error;
 				}
 			}
+			return;
 		}
+		if !self.avatar_clear_accounts.contains(&account)
+			&& self.avatar_clear_accounts.len() < model::MAX_SAVED_ACCOUNTS
+		{
+			self.avatar_clear_accounts.push_back(account);
+		}
+	}
+	pub(super) fn clear_avatars(&mut self, ctx: &egui::Context) {
+		self.avatar_start_failed = false;
+		let active = self.state.user.as_ref().map(|user| user.id);
 		if let Some(worker) = self.avatars.take() {
-			self.avatar_cleanup = Some(worker.shutdown_and_clear());
+			if let Some(account) = active {
+				self.avatar_clear_accounts
+					.retain(|queued| *queued != account);
+			}
+			self.avatar_cleanups.push(worker.shutdown_and_clear());
+		} else if let Some(account) = active {
+			// Logout or manual clear may follow expiry, when the worker was already stopped.
+			self.queue_avatar_clear(account, ctx);
 		}
 		self.messaging.clear_avatars();
 	}
 	pub(super) fn poll_avatars(&mut self, ctx: &egui::Context) {
-		if let Some(cleanup) = &self.avatar_cleanup {
-			match cleanup.try_recv() {
+		let mut idx = 0;
+		while idx < self.avatar_cleanups.len() {
+			match self.avatar_cleanups[idx].try_recv() {
 				Ok(result) => {
-					self.avatar_cleanup = None;
+					self.avatar_cleanups.swap_remove(idx);
 					if let Err(error) = result {
 						self.cache_error = true;
 						self.cache_status = error;
 					}
 				}
 				Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-					self.avatar_cleanup = None;
+					self.avatar_cleanups.swap_remove(idx);
 					self.cache_error = true;
 					self.cache_status =
 						"Avatar cache cleanup failed; cached pictures may remain on disk";
 				}
-				Err(std::sync::mpsc::TryRecvError::Empty) => {}
+				Err(std::sync::mpsc::TryRecvError::Empty) => idx += 1,
 			}
 		}
-		if self.avatar_cleanup.is_none()
-			&& let Some(account) = self.avatar_clear_account.take()
+		while self.avatar_cleanups.is_empty()
+			&& let Some(account) = self.avatar_clear_accounts.pop_front()
 		{
-			match avatars::AvatarWorker::start(
-				&self.runtime,
-				account,
-				ctx.clone(),
-				self.messaging.image_cache,
-				self.api_proxy.subscribe(),
-			) {
-				Ok(worker) => self.avatar_cleanup = Some(worker.shutdown_and_clear()),
+			if self.avatars.is_some()
+				&& self
+					.state
+					.user
+					.as_ref()
+					.is_some_and(|user| user.id == account)
+			{
+				continue;
+			}
+			match avatars::AvatarWorker::clear_account(account, ctx.clone()) {
+				Ok(cleanup) => self.avatar_cleanups.push(cleanup),
 				Err(error) => {
 					self.cache_error = true;
 					self.cache_status = error;
@@ -76,13 +97,14 @@ impl Desktop {
 		}
 		if !self.fixture_only && !self.state.demo && self.state.auth != AuthState::Authenticated {
 			if let Some(worker) = self.avatars.take() {
-				self.avatar_cleanup = Some(worker.shutdown());
+				self.avatar_cleanups.push(worker.shutdown());
 			}
 			return;
 		}
 		if !self.avatar_start_failed
 			&& self.avatars.is_none()
-			&& self.avatar_cleanup.is_none()
+			&& self.avatar_cleanups.is_empty()
+			&& self.avatar_clear_accounts.is_empty()
 			&& let Some(user) = &self.state.user
 		{
 			match if self.fixture_only || self.state.demo {
@@ -541,6 +563,8 @@ impl Desktop {
 							self.credential_status = "Could not queue pruned account login removal; its OS credential may remain";
 						}
 						self.queue_cache_for(*account, cache::Operation::Forget);
+						self.queue_avatar_clear(*account, ctx);
+						self.extensions.forget_account(*account);
 					}
 					match roster {
 						Ok(accounts) => {
@@ -1446,7 +1470,7 @@ impl Desktop {
 			}
 		}
 		// Process READY first so a new session can supersede its own old deletion.
-		self.retry_account_forgets();
+		self.retry_account_forgets(ctx);
 		// Network and store workers request repaint only when their outcomes change.
 		if let Some(connection) = &self.connection {
 			connection.set_typing_channel(self.state.typing_scope());

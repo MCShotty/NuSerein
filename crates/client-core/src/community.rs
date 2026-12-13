@@ -91,6 +91,13 @@ impl Community {
 		self.pending = None;
 		self.sequence = self.sequence.wrapping_add(1);
 	}
+	pub(crate) fn reset(&mut self) {
+		*self = Self {
+			fence: self.fence,
+			sequence: self.sequence.wrapping_add(1),
+			..Self::default()
+		};
+	}
 	pub fn invalidate_metadata(&mut self, guild: Id, channel: Option<Id>) {
 		if self.events.as_ref().is_some_and(|p| p.guild == guild) {
 			self.stale = true;
@@ -184,6 +191,17 @@ impl State {
 		}) {
 			self.community.stage = None;
 			self.community.stage_channel = None;
+		}
+		if self.community.refresh_channel.is_some_and(|channel| {
+			!self.is_stage(channel)
+				|| !self.can_view(channel)
+				|| self
+					.channel(channel)
+					.and_then(|c| c.guild)
+					.is_none_or(|guild| !self.can_browse_events(guild))
+		}) {
+			self.community.needs_refresh = false;
+			self.community.refresh_channel = None;
 		}
 	}
 
@@ -556,6 +574,14 @@ impl State {
 			return Ok(());
 		}
 		let action = action.clone();
+		let consent_channel = match &action {
+			Action::StageVoice {
+				channel,
+				change: StageVoiceChange::AcceptInvitation | StageVoiceChange::BecomeSpeaker,
+				..
+			} => Some(*channel),
+			_ => None,
+		};
 		self.community.pending = None;
 		// A matching Gateway deletion may retire the instance before its DELETE response.
 		// The accepted request still requires the current guild and moderator permissions.
@@ -569,6 +595,9 @@ impl State {
 			self.community_action_allowed(event.guild, &action)
 		};
 		if !allowed {
+			if let Some(channel) = consent_channel {
+				self.stop_stage_participation(channel);
+			}
 			self.community.stale = true;
 			if action.write() {
 				self.community.needs_refresh = true;
@@ -579,13 +608,8 @@ impl State {
 		}
 		let result = event.result;
 		if let Err(failure) = result {
-			if let Action::StageVoice {
-				channel,
-				change: StageVoiceChange::AcceptInvitation | StageVoiceChange::BecomeSpeaker,
-				..
-			} = &action
-			{
-				self.stop_stage_participation(*channel);
+			if let Some(channel) = consent_channel {
+				self.stop_stage_participation(channel);
 			}
 			if failure.ends_session() && failure != Failure::Capacity {
 				self.fail(failure);
@@ -608,10 +632,15 @@ impl State {
 		if outcome.bytes() > MAX_BYTES
 			|| !self.community_outcome_expected(event.guild, &action, &outcome)
 		{
+			if let Some(channel) = consent_channel {
+				self.stop_stage_participation(channel);
+			}
 			self.community.error =
 				Some("Community response did not match the request; refresh to continue");
-			self.community.needs_refresh = action.write();
-			self.community.refresh_channel = action.stage_channel();
+			if action.write() {
+				self.community.needs_refresh = true;
+				self.community.refresh_channel = action.stage_channel();
+			}
 			self.community.stale = true;
 			self.community.stage_stale = true;
 			return Ok(());
@@ -1777,5 +1806,114 @@ mod tests {
 					}
 				)
 		));
+	}
+	#[test]
+	fn disappearing_stage_channel_and_session_reset_clear_community_needs_refresh() {
+		let mut state = fixture(p::ADMINISTRATOR);
+		let r = request(
+			&mut state,
+			Action::CreateStage {
+				channel: Id(21),
+				topic: "Synthetic stage".into(),
+				event: None,
+				send_start_notification: false,
+			},
+		);
+		apply(&mut state, r, Err(Failure::Ambiguous));
+		assert!(state.community.needs_refresh);
+		assert_eq!(state.community.refresh_channel, Some(Id(21)));
+		assert!(
+			state
+				.request_community(Id(10), Action::Create(draft()))
+				.is_none()
+		);
+		state.apply(Envelope {
+			generation: state.generation,
+			event: CoreEvent::Unavailable(Id(21)),
+		});
+		assert!(!state.community.needs_refresh);
+		assert!(state.community.refresh_channel.is_none());
+		listed(&mut state);
+		assert!(
+			state
+				.request_community(Id(10), Action::Create(draft()))
+				.is_some()
+		);
+
+		let mut reset_state = fixture(p::ADMINISTRATOR);
+		reset_state.apply(Envelope {
+			generation: reset_state.generation,
+			event: CoreEvent::CommunityFence(5),
+		});
+		listed(&mut reset_state);
+		let r = request(&mut reset_state, Action::Create(draft()));
+		apply(&mut reset_state, r, Err(Failure::Ambiguous));
+		assert!(reset_state.community.needs_refresh);
+		reset_state.apply(Envelope {
+			generation: reset_state.generation,
+			event: CoreEvent::Resync,
+		});
+		assert!(!reset_state.community.needs_refresh);
+		assert_eq!(reset_state.community.fence, 5);
+	}
+	#[test]
+	fn out_of_scope_and_invalid_stage_voice_responses_roll_back_speaker_consent() {
+		let mut state =
+			fixture(p::VIEW_CHANNEL | p::CONNECT | p::SPEAK | p::USE_VAD | p::MUTE_MEMBERS);
+		state.start_call(Id(21), false).unwrap();
+		let call_request = state.voice.active.as_ref().unwrap().request;
+		state.voice.active.as_mut().unwrap().phase = voice::Phase::Connected;
+		voice_state(&mut state, call_request, StageParticipation::Speaker);
+
+		let become_speaker = Action::StageVoice {
+			channel: Id(21),
+			call_request,
+			change: StageVoiceChange::BecomeSpeaker,
+		};
+		let req = request(&mut state, become_speaker);
+		assert!(state.voice.active.as_ref().unwrap().stage_consent);
+		assert!(state.can_speak(Id(21)));
+		// Revoke MUTE_MEMBERS directly so apply_community takes the !allowed path.
+		state
+			.permissions
+			.guilds
+			.get_mut(&Id(10))
+			.unwrap()
+			.roles
+			.as_mut()
+			.unwrap()[0]
+			.bits = p::VIEW_CHANNEL | p::CONNECT | p::SPEAK | p::USE_VAD;
+		state.permissions.clear_cache();
+		apply(&mut state, req, Ok(Outcome::StageVoice { channel: Id(21) }));
+		assert!(!state.voice.active.as_ref().unwrap().stage_consent);
+		assert!(!state.can_speak(Id(21)));
+		assert_eq!(
+			state.voice.active.as_ref().unwrap().stage,
+			StageParticipation::Unknown
+		);
+
+		state.community.needs_refresh = false;
+		state.community.stage_stale = false;
+		voice_state(&mut state, call_request, StageParticipation::Speaker);
+		let accept = Action::StageVoice {
+			channel: Id(21),
+			call_request,
+			change: StageVoiceChange::AcceptInvitation,
+		};
+		let req = request(&mut state, accept);
+		assert!(state.voice.active.as_ref().unwrap().stage_consent);
+		assert!(state.can_speak(Id(21)));
+		// Mismatched response triggers the invalid-outcome early return.
+		apply(
+			&mut state,
+			req,
+			Ok(Outcome::StageVoice { channel: Id(999) }),
+		);
+		assert!(!state.voice.active.as_ref().unwrap().stage_consent);
+		assert!(!state.can_speak(Id(21)));
+		assert_eq!(
+			state.voice.active.as_ref().unwrap().stage,
+			StageParticipation::Unknown
+		);
 	}
 }

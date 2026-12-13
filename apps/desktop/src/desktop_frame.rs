@@ -722,29 +722,6 @@ impl Desktop {
 		};
 		self.messaging.downloads().active = self.downloads.is_active();
 		self.messaging.downloads().status = download_status;
-		if close_requested && self.extensions.cleanup_pending() {
-			self.extension_close_pending = true;
-			ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-		}
-		if self.extension_close_pending && !self.extensions.cleanup_pending() {
-			self.extension_close_pending = false;
-			ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-		}
-		if close_requested {
-			self.downloads.cancel();
-			self.downloads.cancel_text_preview();
-		}
-		if close_requested && self.downloads.is_active() {
-			self.download_close_pending = true;
-			ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-		}
-		if self.download_close_pending
-			&& !self.downloads.is_active()
-			&& (!self.confirming_close || self.close_approved)
-		{
-			self.download_close_pending = false;
-			ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-		}
 		self.poll_avatars(&ctx);
 		if let Some((scope, result)) = self.group_icon.poll(&self.state) {
 			self.messaging.accept_group_icon(&ctx, scope, result);
@@ -838,7 +815,8 @@ impl Desktop {
 		self.messaging.voice_available = true;
 		if close_requested
 			&& !self.close_approved
-			&& ((self.state.demo && self.state.has_unsent())
+			&& (self.confirming_close
+				|| (self.state.demo && self.state.has_unsent())
 				|| self
 					.state
 					.pending
@@ -854,7 +832,8 @@ impl Desktop {
 				|| self.messaging.external_upload.has_unsent()
 				|| self.credential_cleanup_pending()
 				|| self.messaging.startup_busy
-				|| self.avatar_cleanup.is_some()
+				|| !self.avatar_cleanups.is_empty()
+				|| !self.avatar_clear_accounts.is_empty()
 				|| self.cache_pending > 0
 				|| self.cache_clears.pending()
 				|| self.cache_forgets.pending()
@@ -866,6 +845,37 @@ impl Desktop {
 		{
 			ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
 			self.confirming_close = true;
+		}
+		let close_proceeding = close_requested && (!self.confirming_close || self.close_approved);
+		if close_proceeding && self.extensions.cleanup_pending() {
+			self.extension_close_pending = true;
+			ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+		}
+		if self.extension_close_pending
+			&& !self.extensions.cleanup_pending()
+			&& (!self.confirming_close || self.close_approved)
+		{
+			self.extension_close_pending = false;
+			if !self.download_close_pending {
+				ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+			}
+		}
+		if close_proceeding {
+			self.downloads.cancel();
+			self.downloads.cancel_text_preview();
+		}
+		if close_proceeding && self.downloads.is_active() {
+			self.download_close_pending = true;
+			ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+		}
+		if self.download_close_pending
+			&& !self.downloads.is_active()
+			&& (!self.confirming_close || self.close_approved)
+		{
+			self.download_close_pending = false;
+			if !self.extension_close_pending {
+				ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+			}
 		}
 		if self.login.is_some() {
 			let p = ui::design::palette(ui);
@@ -1878,14 +1888,20 @@ impl Desktop {
 			if !self.fixture_only && self.tray_setting.needs_attention() {
 				notes.push(self.tray_setting.status());
 			}
+			let switch_only =
+				!self.confirming_close && self.confirming_logout && !self.end_intent.forgets();
 			let mut confirm = ui::dialog::Confirm::new(
 				"leave-session",
-				if self.confirming_logout && !self.end_intent.forgets() {
+				if self.confirming_close {
+					"Close Serein?"
+				} else if switch_only {
 					"Leave this account?"
 				} else {
 					"Leave this session?"
 				},
-				if self.confirming_logout && !self.end_intent.forgets() {
+				if self.confirming_close {
+					"Saved text drafts survive exit; selected files must be reselected. Active uploads and downloads will be cancelled."
+				} else if switch_only {
 					"Saved text drafts survive the switch; selected files must be reselected. This account stays in the switcher."
 				} else {
 					"Saved text drafts survive exit; selected files must be reselected. Logging out removes local account data."
@@ -1903,10 +1919,15 @@ impl Desktop {
 					if self.confirming_close {
 						self.close_approved = true;
 						self.uploads.cancel();
+						self.downloads.cancel_text_preview();
+						if self.extensions.cleanup_pending() {
+							self.extension_close_pending = true;
+						}
 						if self.downloads.is_active() {
 							self.downloads.cancel();
 							self.download_close_pending = true;
-						} else {
+						}
+						if !self.extension_close_pending && !self.download_close_pending {
 							ctx.send_viewport_cmd(egui::ViewportCommand::Close);
 						}
 					} else {

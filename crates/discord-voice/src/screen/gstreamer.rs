@@ -8,7 +8,7 @@ use gstreamer_video::{self as video, VideoFrameExt};
 use model::voice_settings::VideoResolution;
 use std::sync::{
 	Arc, Mutex,
-	atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering},
+	atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, Ordering},
 };
 
 const INVALID: &str = "Screen capture returned an unsupported frame";
@@ -83,7 +83,7 @@ impl Capture {
 				"P010_10LE",
 			),
 		];
-		let was_hdr = AtomicBool::new(false);
+		let previous_hdr = AtomicU8::new(0);
 		let input_size = Arc::new(AtomicU64::new(0));
 		let probe_size = input_size.clone();
 		bin.by_name("crop-input")
@@ -103,22 +103,35 @@ impl Capture {
 						})
 						.unwrap_or(0);
 					probe_size.store(packed, Ordering::Release);
-					let hdr = video::VideoInfo::from_caps(caps.caps()).is_ok_and(|info| {
-						info.format_info().depth()[0] >= 10
-							&& matches!(
-								info.colorimetry().transfer().into_glib(),
-								video::ffi::GST_VIDEO_TRANSFER_SMPTE2084
-									| video::ffi::GST_VIDEO_TRANSFER_ARIB_STD_B67
-							) && info.colorimetry().primaries() == video::VideoColorPrimaries::Bt2020
-					});
-					if was_hdr.swap(hdr, Ordering::AcqRel) != hdr {
+					let hdr = video::VideoInfo::from_caps(caps.caps())
+						.ok()
+						.filter(|info| {
+							info.format_info().depth()[0] >= 10
+								&& info.colorimetry().primaries()
+									== video::VideoColorPrimaries::Bt2020
+						})
+						.and_then(|info| match info.colorimetry().transfer().into_glib() {
+							video::ffi::GST_VIDEO_TRANSFER_SMPTE2084 => Some((1_u8, "bt2100-pq")),
+							video::ffi::GST_VIDEO_TRANSFER_ARIB_STD_B67 => {
+								Some((2_u8, "bt2100-hlg"))
+							}
+							_ => None,
+						});
+					let mode = hdr.map_or(0, |(mode, _)| mode);
+					if previous_hdr.swap(mode, Ordering::AcqRel) != mode {
 						for (weak, hdr_format) in &filters {
 							let Some(filter) = weak.upgrade() else {
 								continue;
 							};
 							let mut caps = filter.property::<gst::Caps>("caps");
 							if let Some(structure) = caps.make_mut().structure_mut(0) {
-								structure.set("format", if hdr { *hdr_format } else { "BGRA" });
+								if let Some((_, colorimetry)) = hdr {
+									structure.set("format", *hdr_format);
+									structure.set("colorimetry", colorimetry);
+								} else {
+									structure.set("format", "BGRA");
+									structure.remove_field("colorimetry");
+								}
 							}
 							filter.set_property("caps", caps);
 						}
@@ -662,6 +675,125 @@ mod tests {
 						luma.any(|value| value % 4 != 0),
 						"HDR capture must retain precision beyond eight bits"
 					);
+				} else {
+					assert!(matches!(frame.format, crate::screen::RawFormat::Bgra8));
+				}
+				break;
+			}
+		}
+	}
+
+	#[test]
+	fn rgb_hdr_capture_negotiates_bt2100_pq_and_hlg_and_returns_to_sdr() {
+		gst::init().unwrap();
+		let source = app::AppSrc::builder()
+			.is_live(true)
+			.format(gst::Format::Time)
+			.block(false)
+			.build();
+		source.set_max_bytes(MAX_RAW_BYTES as u64);
+		let request = RequestSettings {
+			source: super::super::SourceId::Portal,
+			resolution: client_core::screen::Resolution::Source,
+			fps: 30,
+			cursor: false,
+			audio: false,
+		};
+		let capture = Capture::new(
+			request,
+			source.clone().upcast(),
+			Arc::new(AtomicBool::new(false)),
+			Arc::new(AtomicBool::new(true)),
+			Arc::new(AtomicBool::new(true)),
+			|| true,
+		)
+		.unwrap();
+		let mut timestamp = 0;
+		for (format_name, colorimetry, expected_format, expected_transfer) in [
+			// GStreamer numeric colorimetry is range:matrix:transfer:primaries:
+			// 1:1:14:7 = full-range RGB + SMPTE2084 (PQ) + BT.2020,
+			// 1:1:15:7 = full-range RGB + ARIB_STD_B67 (HLG) + BT.2020.
+			(
+				"RGBA64_LE",
+				Some("1:1:14:7"),
+				video::VideoFormat::P01010le,
+				Some((video::ffi::GST_VIDEO_TRANSFER_SMPTE2084, 16_u8)),
+			),
+			(
+				"RGBA64_LE",
+				Some("1:1:15:7"),
+				video::VideoFormat::P01010le,
+				Some((video::ffi::GST_VIDEO_TRANSFER_ARIB_STD_B67, 18_u8)),
+			),
+			("BGRA", None, video::VideoFormat::Bgra, None),
+		] {
+			let mut builder = gst::Caps::builder("video/x-raw")
+				.field("format", format_name)
+				.field("width", 640_i32)
+				.field("height", 360_i32)
+				.field("framerate", gst::Fraction::new(30, 1));
+			if let Some(colorimetry) = colorimetry {
+				builder = builder.field("colorimetry", colorimetry);
+			}
+			let caps = builder.build();
+			let info = video::VideoInfo::from_caps(&caps).unwrap();
+			source.set_caps(Some(&caps));
+			for _ in 0..3 {
+				let pixels = vec![128_u8; info.size()];
+				let mut buffer = gst::Buffer::from_mut_slice(pixels);
+				let buffer_mut = buffer.get_mut().unwrap();
+				buffer_mut.set_pts(gst::ClockTime::from_mseconds(timestamp));
+				buffer_mut.set_duration(gst::ClockTime::from_mseconds(33));
+				timestamp += 34;
+				source.push_buffer(buffer).unwrap();
+			}
+			let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+			loop {
+				assert!(
+					!capture.failed(),
+					"capture failed during RGB HDR/SDR negotiation"
+				);
+				assert!(
+					std::time::Instant::now() < deadline,
+					"capture did not negotiate {format_name} {colorimetry:?}"
+				);
+				let Some(sample) = capture
+					.frames
+					.try_pull_sample(gst::ClockTime::from_mseconds(100))
+				else {
+					continue;
+				};
+				let output = video::VideoInfo::from_caps(sample.caps().unwrap()).unwrap();
+				if output.format() != expected_format {
+					continue;
+				}
+				if let Some((gst_transfer, _)) = expected_transfer
+					&& output.colorimetry().transfer().into_glib() != gst_transfer
+				{
+					continue;
+				}
+				let frame = raw(&sample).unwrap();
+				assert_eq!((frame.width, frame.height), (640, 360));
+				if let Some((gst_transfer, cicp_transfer)) = expected_transfer {
+					assert_eq!(
+						output.colorimetry().primaries(),
+						video::VideoColorPrimaries::Bt2020
+					);
+					assert_eq!(
+						output.colorimetry().matrix(),
+						video::VideoColorMatrix::Bt2020
+					);
+					assert_eq!(output.colorimetry().transfer().into_glib(), gst_transfer);
+					assert!(matches!(
+						frame.format,
+						crate::screen::RawFormat::P010 {
+							transfer,
+							primaries: 9,
+							matrix: 9,
+							full_range: false,
+							..
+						} if transfer == u32::from(cicp_transfer)
+					));
 				} else {
 					assert!(matches!(frame.format, crate::screen::RawFormat::Bgra8));
 				}

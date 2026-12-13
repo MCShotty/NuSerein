@@ -521,16 +521,7 @@ fn package() -> Result<(), String> {
 		} else {
 			identity
 		};
-		for name in [
-			"libavcodec-serein.61.dylib",
-			"libavutil-serein.59.dylib",
-			"libavformat-serein.61.dylib",
-			"libavfilter-serein.10.dylib",
-			"libswscale-serein.8.dylib",
-			"libswresample-serein.5.dylib",
-			"libopenh264.8.dylib",
-		] {
-			let library = root.join("Serein.app/Contents/Frameworks").join(name);
+		for library in macos_framework_dylibs(&root.join("Serein.app/Contents/Frameworks"))? {
 			run_tool(
 				"codesign",
 				&[
@@ -575,6 +566,30 @@ fn package() -> Result<(), String> {
 			.len()
 	);
 	Ok(())
+}
+fn macos_framework_dylibs(frameworks: &std::path::Path) -> Result<Vec<PathBuf>, String> {
+	let mut libraries = Vec::new();
+	for entry in std::fs::read_dir(frameworks)
+		.map_err(|e| format!("Failed to read {}: {e}", frameworks.display()))?
+	{
+		let entry = entry.map_err(|e| e.to_string())?;
+		let path = entry.path();
+		if entry.file_type().map_err(|e| e.to_string())?.is_file()
+			&& path
+				.extension()
+				.is_some_and(|extension| extension == "dylib")
+		{
+			libraries.push(path);
+		}
+	}
+	libraries.sort_by(|left, right| left.file_name().cmp(&right.file_name()));
+	if libraries.is_empty() {
+		return Err(format!(
+			"No .dylib libraries found in {}",
+			frameworks.display()
+		));
+	}
+	Ok(libraries)
 }
 fn enter_workspace() -> Result<(), String> {
 	// Shared target caches can reuse an executable built in a different worktree.
@@ -624,5 +639,64 @@ fn main() -> ExitCode {
 			eprintln!("{error}");
 			ExitCode::FAILURE
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::macos_framework_dylibs;
+	use std::path::PathBuf;
+
+	struct TempDir(PathBuf);
+
+	impl TempDir {
+		fn new(label: &str) -> Self {
+			let path =
+				std::env::temp_dir().join(format!("serein-xtask-{label}-{}", std::process::id()));
+			let _ = std::fs::remove_dir_all(&path);
+			std::fs::create_dir_all(&path).unwrap();
+			Self(path)
+		}
+	}
+
+	impl Drop for TempDir {
+		fn drop(&mut self) {
+			let _ = std::fs::remove_dir_all(&self.0);
+		}
+	}
+
+	#[test]
+	fn macos_framework_dylibs_enumerates_sorted_dylib_files_and_includes_onnxruntime() {
+		let dir = TempDir::new("dylibs");
+		for name in [
+			"libswscale-serein.8.dylib",
+			"libonnxruntime.1.23.2.dylib",
+			"libavcodec-serein.61.dylib",
+			"README.txt",
+		] {
+			std::fs::write(dir.0.join(name), b"synthetic").unwrap();
+		}
+		std::fs::create_dir(dir.0.join("nested.dylib")).unwrap();
+		let found = macos_framework_dylibs(&dir.0).unwrap();
+		let names: Vec<_> = found
+			.iter()
+			.map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+			.collect();
+		assert_eq!(
+			names,
+			vec![
+				"libavcodec-serein.61.dylib",
+				"libonnxruntime.1.23.2.dylib",
+				"libswscale-serein.8.dylib",
+			]
+		);
+	}
+
+	#[test]
+	fn macos_framework_dylibs_fails_when_empty_or_unreadable() {
+		let dir = TempDir::new("empty");
+		std::fs::write(dir.0.join("notice.txt"), b"not a dylib").unwrap();
+		assert!(macos_framework_dylibs(&dir.0).is_err());
+		assert!(macos_framework_dylibs(&dir.0.join("missing")).is_err());
 	}
 }

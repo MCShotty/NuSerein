@@ -1179,7 +1179,7 @@ impl State {
 		}
 		(message.author.id == user.id && message.kind != 24)
 			|| (target.guild.is_some()
-				&& matches!(target.kind, 0 | 5 | 10..=12)
+				&& matches!(target.kind, 0 | 2 | 5 | 10..=12)
 				&& self.permission(channel, p::MANAGE_MESSAGES) == Some(true))
 	}
 	/// Pinning needs Pin Messages in servers; direct and group messages allow any member.

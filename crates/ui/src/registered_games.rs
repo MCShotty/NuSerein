@@ -248,7 +248,8 @@ impl MessagingUi {
 				if !response.has_focus() && !response.lost_focus() {
 					response.request_focus();
 				}
-				let cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
+				let cancel =
+					ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
 				if response.lost_focus() || cancel {
 					let draft = clamp(draft);
 					let target = target.clone();
@@ -653,6 +654,60 @@ mod tests {
 		assert_eq!(
 			view.running_game.as_ref().map(|g| (&*g.name, g.renamed)),
 			Some(("New Name", true))
+		);
+	}
+
+	#[test]
+	fn inline_rename_escape_keeps_settings_modal_open() {
+		let ctx = egui::Context::default();
+		crate::design::apply(&ctx);
+		let mut state = test_support::demo_state();
+		let mut view = MessagingUi::default();
+		view.registered_games.push(RegisteredGame {
+			executable: "opt/game".into(),
+			name: "Old Name".into(),
+			application: None,
+			hidden: false,
+			last_played: None,
+		});
+		view.preview_settings("registered");
+		view.settings.games.editing =
+			Some((EditSurface::Added, "opt/game".into(), "Draft Name".into()));
+		let step = |view: &mut MessagingUi, state: &mut client_core::State, events| {
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(900.0, 700.0),
+					)),
+					focused: true,
+					events,
+					..Default::default()
+				},
+				|ui| view.show_settings(ui.ctx(), state, &mut Vec::new()),
+			);
+			output.drop_without_applying_deltas();
+		};
+		for _ in 0..2 {
+			step(&mut view, &mut state, vec![]);
+		}
+		assert!(view.settings.games.editing.is_some());
+		step(
+			&mut view,
+			&mut state,
+			vec![egui::Event::Key {
+				key: egui::Key::Escape,
+				physical_key: None,
+				pressed: true,
+				repeat: false,
+				modifiers: egui::Modifiers::NONE,
+			}],
+		);
+		assert!(view.settings.games.editing.is_none());
+		assert_eq!(view.registered_games[0].name, "Old Name");
+		assert!(
+			view.settings.open,
+			"cancelling inline game rename with Escape must not close Settings"
 		);
 	}
 }

@@ -14,6 +14,8 @@ pub const MAX_BYTES: u64 = 500_000_000;
 pub const MAX_FILES: usize = 10;
 pub const MAX_TOTAL_BYTES: u64 = MAX_BYTES;
 const CHUNK_BYTES: usize = 64 * 1024;
+const MAX_FILENAME_BYTES: usize = 256;
+const SPOILER_PREFIX: &str = "SPOILER_";
 const MAX_RESPONSE: usize = 64 * 1024;
 const CANCELLED: &str = "Upload cancelled; no message was sent";
 const CHANGED: &str = "Selected file changed or disappeared; select it again";
@@ -43,7 +45,7 @@ impl Source {
 			.ok_or("Unsupported filename")?;
 		if filename.trim().is_empty()
 			|| matches!(filename, "." | "..")
-			|| filename.len() > 256
+			|| filename.len() > MAX_FILENAME_BYTES
 			|| filename
 				.chars()
 				.any(|c| c.is_control() || matches!(c, '/' | '\\' | ':'))
@@ -170,15 +172,40 @@ impl Source {
 	pub fn set_spoiler(&mut self, spoiler: bool) {
 		self.spoiler = Some(spoiler);
 	}
-	fn outgoing_filename(&self) -> &str {
+	fn outgoing_filename(&self) -> std::borrow::Cow<'_, str> {
 		if self.spoiler == Some(false) {
-			let name = self.filename.trim_start_matches("SPOILER_");
+			let name = self.filename.trim_start_matches(SPOILER_PREFIX);
 			if name.trim().is_empty() || matches!(name, "." | "..") {
-				return "attachment";
+				return std::borrow::Cow::Borrowed("attachment");
 			}
-			return name;
+			return std::borrow::Cow::Borrowed(name);
 		}
-		&self.filename
+		if self.spoiler() && !self.filename.starts_with(SPOILER_PREFIX) {
+			let budget = MAX_FILENAME_BYTES - SPOILER_PREFIX.len();
+			if self.filename.len() <= budget {
+				return std::borrow::Cow::Owned(format!("{SPOILER_PREFIX}{}", self.filename));
+			}
+			if let Some((stem, ext)) = self.filename.rsplit_once('.')
+				&& !stem.is_empty()
+				&& !ext.is_empty()
+				&& let Some(stem_budget) = budget.checked_sub(ext.len() + 1)
+			{
+				let end = stem.floor_char_boundary(stem_budget);
+				if end > 0 && !stem[..end].trim().is_empty() {
+					return std::borrow::Cow::Owned(format!(
+						"{SPOILER_PREFIX}{}.{ext}",
+						&stem[..end]
+					));
+				}
+			}
+			let end = self.filename.floor_char_boundary(budget);
+			let truncated = &self.filename[..end];
+			if truncated.trim().is_empty() || matches!(truncated, "." | "..") {
+				return std::borrow::Cow::Borrowed("SPOILER_attachment");
+			}
+			return std::borrow::Cow::Owned(format!("{SPOILER_PREFIX}{truncated}"));
+		}
+		std::borrow::Cow::Borrowed(&self.filename)
 	}
 	pub fn size(&self) -> u64 {
 		self.size
@@ -586,7 +613,7 @@ impl DiscordApi {
 			.put(url)
 			.header(
 				reqwest::header::CONTENT_TYPE,
-				content_type(source.outgoing_filename()),
+				content_type(&source.outgoing_filename()),
 			)
 			.header(reqwest::header::CONTENT_LENGTH, total)
 			.body(reqwest::Body::wrap_stream(stream))
@@ -633,10 +660,11 @@ impl DiscordApi {
 		if self.stopped() {
 			return Err(Failure::Expired);
 		}
-		let mut attachment = serde_json::json!({"id": id.to_string(), "filename": source.outgoing_filename(), "uploaded_filename": target.upload_filename});
-		if source.spoiler == Some(true) {
-			attachment["is_spoiler"] = true.into();
-		}
+		let mut attachment = serde_json::json!({
+			"id": id.to_string(),
+			"filename": source.outgoing_filename(),
+			"uploaded_filename": target.upload_filename,
+		});
 		if let Some(description) = source.description() {
 			attachment["description"] = description.into();
 		}
@@ -1068,6 +1096,79 @@ mod tests {
 		assert!(VoiceMessage::new(vec![0; voice::MAX_BYTES].into(), 120.0, vec![0; 256]).is_ok());
 	}
 
+	#[test]
+	fn spoiler_outgoing_filenames_prepend_prefix_and_respect_utf8_cap() {
+		let mut pasted = Source::pasted_png(vec![1, 2, 3]).unwrap();
+		assert!(!pasted.spoiler());
+		assert_eq!(pasted.outgoing_filename(), "pasted-image.png");
+		pasted.set_spoiler(true);
+		assert!(pasted.spoiler());
+		assert_eq!(pasted.outgoing_filename(), "SPOILER_pasted-image.png");
+		pasted.set_spoiler(false);
+		assert_eq!(pasted.outgoing_filename(), "pasted-image.png");
+
+		let mut already = Source::pasted_png(vec![1]).unwrap();
+		already.filename = "SPOILER_shot.png".into();
+		assert_eq!(already.outgoing_filename(), "SPOILER_shot.png");
+		already.set_spoiler(true);
+		assert_eq!(already.outgoing_filename(), "SPOILER_shot.png");
+		already.set_spoiler(false);
+		assert_eq!(already.outgoing_filename(), "shot.png");
+
+		for degenerate in ["SPOILER_", "SPOILER_.", "SPOILER_.."] {
+			let mut cleared = Source::pasted_png(vec![1]).unwrap();
+			cleared.filename = degenerate.into();
+			cleared.set_spoiler(false);
+			assert_eq!(cleared.outgoing_filename(), "attachment");
+		}
+
+		// 256-byte ASCII name with extension truncates stem cleanly and keeps extension.
+		let mut long_ascii = Source::pasted_png(vec![1]).unwrap();
+		long_ascii.filename = format!("{}.png", "a".repeat(252));
+		assert_eq!(long_ascii.filename.len(), MAX_FILENAME_BYTES);
+		long_ascii.set_spoiler(true);
+		let out = long_ascii.outgoing_filename();
+		assert!(out.starts_with(SPOILER_PREFIX));
+		assert!(out.ends_with(".png"));
+		assert_eq!(out.len(), MAX_FILENAME_BYTES);
+
+		// Multibyte UTF-8 stem with 5-byte ".jpeg" extension truncates on a char boundary.
+		let mut long_utf8 = Source::pasted_png(vec![1]).unwrap();
+		long_utf8.filename = format!("{}.jpeg", "é".repeat(125));
+		assert_eq!(long_utf8.filename.len(), 255);
+		long_utf8.set_spoiler(true);
+		let out = long_utf8.outgoing_filename();
+		assert!(out.starts_with(SPOILER_PREFIX));
+		assert!(out.ends_with(".jpeg"));
+		assert!(out.len() <= MAX_FILENAME_BYTES);
+		assert_eq!(out.len(), 8 + 242 + 5);
+
+		// Long name without extension truncates cleanly on a UTF-8 char boundary.
+		let mut no_ext = Source::pasted_png(vec![1]).unwrap();
+		no_ext.filename = "é".repeat(128);
+		assert_eq!(no_ext.filename.len(), MAX_FILENAME_BYTES);
+		no_ext.set_spoiler(true);
+		let out = no_ext.outgoing_filename();
+		assert!(out.starts_with(SPOILER_PREFIX));
+		assert_eq!(out.len(), MAX_FILENAME_BYTES);
+
+		// Long name whose extension alone exceeds stem budget falls back to prefix+truncated name.
+		let mut huge_ext = Source::pasted_png(vec![1]).unwrap();
+		huge_ext.filename = format!("a.{}", "b".repeat(254));
+		huge_ext.set_spoiler(true);
+		let out = huge_ext.outgoing_filename();
+		assert!(out.starts_with("SPOILER_a."));
+		assert_eq!(out.len(), MAX_FILENAME_BYTES);
+
+		// 4-byte stem char that doesn't fit before a huge extension still produces valid UTF-8.
+		let mut emoji_stem = Source::pasted_png(vec![1]).unwrap();
+		emoji_stem.filename = format!("🦀.{}", "b".repeat(245));
+		emoji_stem.set_spoiler(true);
+		let out = emoji_stem.outgoing_filename();
+		assert!(out.starts_with("SPOILER_🦀."));
+		assert!(out.len() <= MAX_FILENAME_BYTES);
+	}
+
 	#[tokio::test]
 	async fn staged_upload_streams_without_credentials_and_reconciles_message() {
 		{
@@ -1075,14 +1176,16 @@ mod tests {
 	            let fixture = Fixture::new(&vec![b'x'; CHUNK_BYTES * 2 + 9]).await;
 	            let source = Source::inspect(fixture.0.clone()).await.unwrap();
 	            let filename = source.filename().to_owned();
+	            let spoiler_filename = format!("SPOILER_{filename}");
             let mut clear_legacy = source.clone();
-            clear_legacy.filename = format!("SPOILER_{filename}");
+            clear_legacy.filename = spoiler_filename.clone();
             assert!(clear_legacy.spoiler());
             clear_legacy.set_spoiler(false);
-            assert_eq!(clear_legacy.outgoing_filename(), filename);
+            assert_eq!(clear_legacy.outgoing_filename(), filename.as_str());
             assert!(clear_legacy.filename().starts_with("SPOILER_"));
             let mut marked = source;
             marked.set_spoiler(true);
+            assert_eq!(marked.outgoing_filename(), spoiler_filename.as_str());
 	            let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
 	            let storage = TcpListener::bind("127.0.0.1:0").await.unwrap();
 	            let mut api = api();
@@ -1097,7 +1200,8 @@ mod tests {
 	                assert!(head.contains("SYNTHETIC_UPLOAD_TOKEN"));
 	                assert!(head.to_ascii_lowercase().contains("x-super-properties: "));
 	                assert!(head.contains(&format!("user-agent: {}", client_core::fingerprint::user_agent())));
-	                assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(), serde_json::json!({"files":[{"id":id.to_string(),"filename":filename,"file_size":CHUNK_BYTES*2+9,"is_clip":false}]}));
+	                let expected_name = if id == 0 { &filename } else { &spoiler_filename };
+	                assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(), serde_json::json!({"files":[{"id":id.to_string(),"filename":expected_name,"file_size":CHUNK_BYTES*2+9,"is_clip":false}]}));
 	                respond(&mut socket, "200 OK", &serde_json::json!({"attachments":[{"id":id,"upload_url":upload_url,"upload_filename":format!("synthetic-upload/{id}/file.txt")}]}).to_string()).await;
 	                let (mut socket, _) = storage.accept().await.unwrap();
 	                let (head, bytes) = request(&mut socket).await;
@@ -1117,7 +1221,7 @@ mod tests {
 	                let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
 	                assert_eq!(body["content"], "");
 	                assert_eq!(body["nonce"], "synthetic-upload");
-	                assert_eq!(body["attachments"], serde_json::json!([{"id":"0","filename":filename,"uploaded_filename":"synthetic-upload/0/file.txt"},{"id":"1","filename":filename,"uploaded_filename":"synthetic-upload/1/file.txt","is_spoiler":true}]));
+	                assert_eq!(body["attachments"], serde_json::json!([{"id":"0","filename":filename,"uploaded_filename":"synthetic-upload/0/file.txt"},{"id":"1","filename":spoiler_filename,"uploaded_filename":"synthetic-upload/1/file.txt"}]));
 	                assert_eq!(body["allowed_mentions"], serde_json::json!({"parse":[],"users":[],"roles":[],"replied_user":true}));
 	                assert_eq!(body["message_reference"], serde_json::json!({"message_id":"2","channel_id":"1"}));
 	                respond(&mut socket, "200 OK", r#"{"id":"3","channel_id":"1","author":{"id":"4","username":"Synthetic"},"nonce":"synthetic-upload"}"#).await;

@@ -663,9 +663,9 @@ async fn run_inner(
 					connection.websocket_sent(heartbeat_nonce, sent_at);
 					awaiting_ack=Some(heartbeat_nonce);heartbeat_at=now+Duration::from_millis(interval);
 				}
-				if !stage && secured_at.is_some_and(|at| now>=at+PEER_GRACE) && probing.is_none() && !resuming && dave.should_wait_for_peer() {dave.enter_sole_member_waiting()?;}
+				if !stage && secured_at.is_some_and(|at| now>=at+PEER_GRACE) && probing.is_none() && !resuming && dave.should_wait_for_peer() {let _=dave.enter_sole_member_waiting()?;}
 				let enabled=(stage || dave.ready) && encryption.is_some() && probing.is_none() && !resuming;
-				let waiting=!stage && dave.waiting && encryption.is_some() && probing.is_none() && !resuming;
+				let waiting=!stage && dave.waiting && !dave.transitioning() && encryption.is_some() && probing.is_none() && !resuming;
 				let configuration = (controls.borrow().camera != 0 && video.available()).then(|| {
 					let (width, height) = video_settings.camera_resolution.camera_dimensions();
 					VideoConfiguration { codec: outgoing_codec, width, height, fps: video_settings.camera_frame_rate.fps(), target_bitrate: video_settings.bandwidth.rates(width, height, video_settings.camera_frame_rate.fps()).average }
@@ -987,11 +987,12 @@ async fn run_inner(
 										video.clear();
 										capture_reset=true;
 										mixer.clear();
-										dave.enter_sole_member_waiting()?;
-										deadline=None;
-										waiting_announced=true;
-										ready_announced=false;
-										emit(Status::WaitingForPeer).map_err(|_|"Call interface closed")?;
+										if dave.enter_sole_member_waiting()? {
+											deadline=None;
+											waiting_announced=true;
+											ready_announced=false;
+											emit(Status::WaitingForPeer).map_err(|_|"Call interface closed")?;
+										}
 									} else if was_group_member {
 										dave.ready=false;
 										video.clear();
@@ -1017,13 +1018,12 @@ async fn run_inner(
 								if id == 0 {
 									if dave.session.is_ready(){
 										dave.execute(0)?;
-										if dave.ready && !dave.transitioning() && !dave.awaiting_group_sync() {
+										if (dave.ready || dave.waiting) && !dave.transitioning() && !dave.awaiting_group_sync() {
 											deadline=None;
 										} else {
 											deadline.get_or_insert(Instant::now()+Duration::from_secs(30));
 										}
-									} else if dave.alone(){
-										dave.enter_sole_member_waiting()?;
+									} else if dave.alone() && dave.enter_sole_member_waiting()? {
 										deadline=None;
 										waiting_announced=true;
 										ready_announced=false;
@@ -1040,7 +1040,7 @@ async fn run_inner(
 							22=>{
 								video.clear();
 								dave.execute(transition(data)?)?;
-								if dave.ready && !dave.transitioning() && !dave.awaiting_group_sync() {
+								if (dave.ready || dave.waiting) && !dave.transitioning() && !dave.awaiting_group_sync() {
 									deadline=None;
 								} else {
 									deadline.get_or_insert(Instant::now()+Duration::from_secs(30));
@@ -1102,6 +1102,11 @@ async fn run_inner(
 									} else {
 										deadline=None;
 									}
+								} else if dave.waiting && !dave.transitioning() {
+									capture_reset=true;mixer.clear();
+									deadline=None;
+									waiting_announced=true;
+									emit(Status::WaitingForPeer).map_err(|_|"Call interface closed")?;
 								} else {
 									capture_reset=true;mixer.clear();
 									deadline=Some(Instant::now()+Duration::from_secs(30));
@@ -1894,7 +1899,7 @@ async fn run_stream_inner(
 					connection.websocket_sent(heartbeat_nonce, sent_at);
 					awaiting_ack=Some(heartbeat_nonce); heartbeat_at=now+Duration::from_millis(interval);
 				}
-				if secured_at.is_some_and(|at| now>=at+PEER_GRACE) && probing.is_none() && dave.should_wait_for_peer() {dave.enter_sole_member_waiting()?;}
+				if secured_at.is_some_and(|at| now>=at+PEER_GRACE) && probing.is_none() && dave.should_wait_for_peer() {let _=dave.enter_sole_member_waiting()?;}
 				let waiting=dave.waiting && !dave.transitioning() && encryption.is_some() && probing.is_none();
 				let configuration = video.as_ref().and_then(|video| video.output()).map(|output| VideoConfiguration { codec: outgoing_codec, width: output.settings.width, height: output.settings.height, fps: output.settings.fps, target_bitrate: output.rates.limited_to(rate.target).average });
 				if let Some(mut snapshot) = connection.snapshot(now.into_std(), udp_failures.1, udp_failures.2, metrics.connection_counters(), configuration, dave.ready && dave.session.is_ready() && !dave.transitioning() && encryption.is_some() && probing.is_none() && announced) { snapshot.participants = connection.participants(&mixer, &receivers, decoder.as_ref(), now.into_std()); let _ = emit(Status::Diagnostics(Arc::new(snapshot))); }
@@ -2154,8 +2159,8 @@ async fn run_stream_inner(
 									if audio.is_some() && let Some(value)=data["audio_ssrc"].as_u64().and_then(|v|u32::try_from(v).ok()).filter(|v|*v!=0) {mixer.announce(user,value)?;}
 								}
 							},
-							13=>{let user=id(data,"user_id")?;timing.remove(user);receivers.remove(user);if let Some(decoder)=decoder.as_ref(){remove_decoder(decoder,user);}mixer.remove(user);let was_group_member=dave.is_group_member(user);let was_ready=dave.ready;if dave.disconnect(user)?{if dave.alone(){announced=false;awaiting_keyframe=true;invalidate_stream(&mut video, &mut share_audio);dave.enter_sole_member_waiting()?;deadline=None;}else if was_group_member{deadline=Some(Instant::now()+Duration::from_secs(30));announced=false;awaiting_keyframe=true;invalidate_stream(&mut video, &mut share_audio);}else if was_ready{dave.ready=true;deadline=None;}}},
-							21=>{if number(data,"protocol_version")?!=1{return Err("Discord requested a stream encryption downgrade");}announced=false;awaiting_keyframe=true;invalidate_stream(&mut video, &mut share_audio);let id=transition(data)?;dave.prepare_protocol(id);if id==0{if dave.session.is_ready(){dave.execute(0)?;}else if dave.alone(){dave.enter_sole_member_waiting()?;deadline=None;}else{dave.pending_protocol=None;dave.ready=false;}}else{json_send(&mut ws,json!({"op":23,"d":{"transition_id":id}})).await?;}},
+							13=>{let user=id(data,"user_id")?;timing.remove(user);receivers.remove(user);if let Some(decoder)=decoder.as_ref(){remove_decoder(decoder,user);}mixer.remove(user);let was_group_member=dave.is_group_member(user);let was_ready=dave.ready;if dave.disconnect(user)?{if dave.alone(){announced=false;awaiting_keyframe=true;invalidate_stream(&mut video, &mut share_audio);if dave.enter_sole_member_waiting()?{deadline=None;}}else if was_group_member{deadline=Some(Instant::now()+Duration::from_secs(30));announced=false;awaiting_keyframe=true;invalidate_stream(&mut video, &mut share_audio);}else if was_ready{dave.ready=true;deadline=None;}}},
+							21=>{if number(data,"protocol_version")?!=1{return Err("Discord requested a stream encryption downgrade");}announced=false;awaiting_keyframe=true;invalidate_stream(&mut video, &mut share_audio);let id=transition(data)?;dave.prepare_protocol(id);if id==0{if dave.session.is_ready(){dave.execute(0)?;if (dave.ready||dave.waiting)&&!dave.transitioning()&&!dave.awaiting_group_sync(){deadline=None;}}else if dave.alone() && dave.enter_sole_member_waiting()?{deadline=None;}else{dave.pending_protocol=None;dave.ready=false;}}else{json_send(&mut ws,json!({"op":23,"d":{"transition_id":id}})).await?;}},
 							22=>{dave.execute(transition(data)?)?;},
 							24=>{if number(data,"protocol_version")?!=1{return Err("Unsupported stream DAVE version");}
 							if number(data,"epoch")?==1{announced=false;awaiting_keyframe=true;invalidate_stream(&mut video, &mut share_audio);dave.reinitialize()?;send(&mut ws,Message::Binary(dave.key_package()?.into())).await?;}},
@@ -4419,6 +4424,295 @@ mod tests {
 			assert!(
 				!task.is_finished(),
 				"completed transition must clear the 30s negotiation deadline"
+			);
+		}
+		drop(control_tx);
+		assert_eq!(
+			timeout(Duration::from_secs(5), &mut task)
+				.await
+				.unwrap()
+				.unwrap(),
+			Ok(())
+		);
+	}
+
+	#[tokio::test]
+	async fn pre_op25_waiting_and_sole_member_rekey_stay_in_sync() {
+		use client_core::voice::Secret;
+		use model::Id;
+		use tokio::net::TcpListener;
+
+		async fn fence_ws(ws: &mut WebSocketStream<TcpStream>, tag: &[u8]) {
+			ws.send(Message::Ping(tag.to_vec().into())).await.unwrap();
+			loop {
+				match ws.next().await.unwrap().unwrap() {
+					Message::Pong(data) if data.as_ref() == tag => break,
+					Message::Text(text) => {
+						let value: Value = serde_json::from_str(&text).unwrap();
+						assert_ne!(value["op"], 31, "unexpected DAVE Op 31 recovery");
+						if value["op"] == 3 {
+							ws.send(Message::Text(
+								json!({"op":6,"d":{"t":value["d"]["t"]}}).to_string().into(),
+							))
+							.await
+							.unwrap();
+						}
+					}
+					_ => {}
+				}
+			}
+		}
+
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let address = listener.local_addr().unwrap();
+		let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		let port = udp.local_addr().unwrap().port();
+
+		let credentials = VoiceConnection {
+			mode: Default::default(),
+			channel: Id(3),
+			user: Id(1),
+			peer: None,
+			guild: Some(Id(30)),
+			session: Secret::new("synthetic-session".into()).unwrap(),
+			token: Secret::new("synthetic-token".into()).unwrap(),
+			endpoint: "not-used-in-test".into(),
+			request: 1,
+		};
+		let (_capture_tx, capture) = std::sync::mpsc::sync_channel(8);
+		let (playback, _playback_rx) = std::sync::mpsc::sync_channel(8);
+		let (control_tx, control_rx) = watch::channel(Controls::default());
+		let (status_tx, mut status_rx) = tokio::sync::mpsc::channel(32);
+		let mut task = tokio::spawn(run_inner(
+			credentials,
+			capture,
+			playback,
+			control_rx,
+			None,
+			None,
+			None,
+			None,
+			move |status| match status {
+				Status::Diagnostics(_) => Ok(()),
+				other => status_tx.try_send(other).map_err(|_| ()),
+			},
+			Identity::generate(),
+			format!("ws://{address}"),
+			true,
+		));
+
+		let (tcp, _) = listener.accept().await.unwrap();
+		let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+		let _identify = ws.next().await.unwrap().unwrap();
+		ws.send(Message::Text(
+			json!({"op":8,"d":{"heartbeat_interval":5000}})
+				.to_string()
+				.into(),
+		))
+		.await
+		.unwrap();
+		ws.send(Message::Text(
+			json!({"op":2,"d":{"ssrc":42,"ip":"127.0.0.1","port":port,"modes":[MODE]}})
+				.to_string()
+				.into(),
+		))
+		.await
+		.unwrap();
+
+		let mut probe = [0u8; 4096];
+		let (n, client) = udp.recv_from(&mut probe).await.unwrap();
+		assert_eq!(n, 74);
+		probe[..4].copy_from_slice(&[0, 2, 0, 70]);
+		probe[8..17].copy_from_slice(b"127.0.0.1");
+		probe[72..74].copy_from_slice(&client.port().to_be_bytes());
+		udp.send_to(&probe[..74], client).await.unwrap();
+
+		loop {
+			let frame = ws.next().await.unwrap().unwrap();
+			let event: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+			if event["op"] == 3 {
+				ws.send(Message::Text(
+					json!({"op":6,"d":{"t":event["d"]["t"]}}).to_string().into(),
+				))
+				.await
+				.unwrap();
+				continue;
+			}
+			assert_eq!(event["op"], 1);
+			break;
+		}
+
+		// Send Op 4 before Op 25 so the client emits its Op 26 KeyPackage while group() is None.
+		ws.send(Message::Text(
+			json!({"op":4,"d":{"mode":MODE,"secret_key":vec![7;32],"dave_protocol_version":1}})
+				.to_string()
+				.into(),
+		))
+		.await
+		.unwrap();
+		let package = loop {
+			match ws.next().await.unwrap().unwrap() {
+				Message::Binary(bytes) => break bytes,
+				Message::Text(text) => {
+					let value: Value = serde_json::from_str(&text).unwrap();
+					if value["op"] == 3 {
+						ws.send(Message::Text(
+							json!({"op":6,"d":{"t":value["d"]["t"]}}).to_string().into(),
+						))
+						.await
+						.unwrap();
+					}
+				}
+				_ => {}
+			}
+		};
+		assert_eq!(package[0], 26);
+
+		// Pre-Op-25 Op 11 + Op 13 and Op 21 (transition_id=0) must neither crash nor wipe KeyPackage.
+		ws.send(Message::Text(
+			json!({"op":11,"d":{"user_ids":["1","2"]}})
+				.to_string()
+				.into(),
+		))
+		.await
+		.unwrap();
+		ws.send(Message::Text(
+			json!({"op":13,"d":{"user_id":"2"}}).to_string().into(),
+		))
+		.await
+		.unwrap();
+		ws.send(Message::Text(
+			json!({"op":21,"d":{"protocol_version":1,"transition_id":0}})
+				.to_string()
+				.into(),
+		))
+		.await
+		.unwrap();
+		fence_ws(&mut ws, b"pre-op25").await;
+		assert!(!task.is_finished());
+
+		// Now deliver Op 25 + Op 11 + Op 30 Welcome using the original pre-Op-25 KeyPackage.
+		let delivery = crate::test_mls::Delivery::new();
+		let mut bob = Dave::new(2, None, 3).unwrap();
+		bob.session.set_external_sender(&delivery.external).unwrap();
+		bob.connect(&[1, 2]).unwrap();
+		let (commit_a, welcome_a) = delivery.add(&mut bob, &package);
+		bob.group_changed(29, &[&[0, 0], commit_a.as_slice()].concat())
+			.unwrap();
+
+		let mut external = vec![0, 1, 25];
+		external.extend(&delivery.external);
+		ws.send(Message::Binary(external.into())).await.unwrap();
+		ws.send(Message::Text(
+			json!({"op":11,"d":{"user_ids":["1","2"]}})
+				.to_string()
+				.into(),
+		))
+		.await
+		.unwrap();
+		let mut welcome_frame = vec![0, 2, 30, 0, 0];
+		welcome_frame.extend(welcome_a);
+		ws.send(Message::Binary(welcome_frame.into()))
+			.await
+			.unwrap();
+
+		timeout(Duration::from_secs(5), async {
+			while let Some(status) = status_rx.recv().await {
+				if matches!(status, Status::Ready { .. }) {
+					break;
+				}
+			}
+		})
+		.await
+		.unwrap();
+
+		// Bob departs, leaving the client alone; it must enter WaitingForPeer without wiping epoch 1.
+		ws.send(Message::Text(
+			json!({"op":13,"d":{"user_id":"2"}}).to_string().into(),
+		))
+		.await
+		.unwrap();
+		timeout(Duration::from_secs(5), async {
+			while let Some(status) = status_rx.recv().await {
+				if matches!(status, Status::WaitingForPeer) {
+					break;
+				}
+			}
+		})
+		.await
+		.unwrap();
+
+		// Server sends Op 27 Remove(2) for the active epoch-1 group.
+		let remove = delivery.remove_proposal(&bob, 2);
+		let mut proposal_frame = vec![0, 3, 27];
+		proposal_frame.extend_from_slice(&remove);
+		ws.send(Message::Binary(proposal_frame.into()))
+			.await
+			.unwrap();
+		let commit_welcome = loop {
+			match ws.next().await.unwrap().unwrap() {
+				Message::Binary(bytes) => {
+					assert_eq!(bytes.first().copied(), Some(28));
+					break bytes;
+				}
+				Message::Text(text) => {
+					let value: Value = serde_json::from_str(&text).unwrap();
+					assert_ne!(value["op"], 31, "unexpected DAVE Op 31 recovery");
+					if value["op"] == 3 {
+						ws.send(Message::Text(
+							json!({"op":6,"d":{"t":value["d"]["t"]}}).to_string().into(),
+						))
+						.await
+						.unwrap();
+					}
+				}
+				_ => {}
+			}
+		};
+		let (commit_rm, welcome_rm) = crate::test_mls::Delivery::split(&commit_welcome);
+		assert!(welcome_rm.is_empty());
+
+		let mut commit_frame = vec![0, 4, 29, 0, 8];
+		commit_frame.extend(commit_rm);
+		ws.send(Message::Binary(commit_frame.into())).await.unwrap();
+		loop {
+			let frame = ws.next().await.unwrap().unwrap();
+			let value: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+			assert_ne!(value["op"], 31, "unexpected DAVE Op 31 recovery");
+			if value["op"] == 3 {
+				ws.send(Message::Text(
+					json!({"op":6,"d":{"t":value["d"]["t"]}}).to_string().into(),
+				))
+				.await
+				.unwrap();
+				continue;
+			}
+			assert_eq!(value, json!({"op":23,"d":{"transition_id":8}}));
+			break;
+		}
+		ws.send(Message::Text(
+			json!({"op":22,"d":{"transition_id":8}}).to_string().into(),
+		))
+		.await
+		.unwrap();
+		timeout(Duration::from_secs(5), async {
+			while let Some(status) = status_rx.recv().await {
+				if matches!(status, Status::WaitingForPeer) {
+					break;
+				}
+			}
+		})
+		.await
+		.unwrap();
+
+		for step in 0..11u8 {
+			tokio::time::pause();
+			tokio::time::advance(Duration::from_secs(3)).await;
+			tokio::time::resume();
+			fence_ws(&mut ws, &[b'w', step]).await;
+			assert!(
+				!task.is_finished(),
+				"sole-member waiting after Op 27/29/22 removal must not time out"
 			);
 		}
 		drop(control_tx);

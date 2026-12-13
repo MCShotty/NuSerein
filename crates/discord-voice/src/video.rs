@@ -1037,4 +1037,27 @@ mod tests {
 			);
 		}
 	}
+
+	#[test]
+	fn annex_b_validator_accepts_minimal_h264_and_h265_end_nalus() {
+		// H.264 EOS (10) and EOStream (11) have a 1-byte NAL header with no RBSP payload.
+		for nal in [10_u8, 11_u8] {
+			let frame = [0, 0, 0, 1, 0x65, 1, 0, 0, 0, 1, nal];
+			assert!(validate_source_for_codec(&frame, VideoCodec::H264).is_ok());
+			assert!(validate_received(&frame, VideoCodec::H264).is_ok());
+		}
+		// Other 1-byte H.264 NAL units remain invalid.
+		assert!(validate_source_for_codec(&[0, 0, 0, 1, 0x65], VideoCodec::H264).is_err());
+		assert!(validate_source_for_codec(&[0, 0, 0, 1, 9], VideoCodec::H264).is_err());
+
+		// H.265 EOS (36) and EOB (37) have a 2-byte NAL header with no RBSP payload.
+		for kind in [36_u8, 37_u8] {
+			let frame = [0, 0, 0, 1, 19 << 1, 1, 7, 0, 0, 0, 1, kind << 1, 1];
+			assert!(validate_source_for_codec(&frame, VideoCodec::H265).is_ok());
+			assert!(validate_received(&frame, VideoCodec::H265).is_ok());
+		}
+		// Other 2-byte H.265 NAL units, or EOS/EOB with temporal_id_plus1 == 0, remain invalid.
+		assert!(validate_source_for_codec(&[0, 0, 0, 1, 19 << 1, 1], VideoCodec::H265).is_err());
+		assert!(validate_source_for_codec(&[0, 0, 0, 1, 36 << 1, 0], VideoCodec::H265).is_err());
+	}
 }

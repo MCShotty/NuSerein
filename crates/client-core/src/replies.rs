@@ -235,8 +235,10 @@ impl State {
 			Some(message) if self.timeline.is_deleted(message) || message.0 <= 1 => {
 				self.timeline.clear_window_preserving_deletions();
 				let command = self.history_range(None, Some(Id(message.0.saturating_sub(1))));
-				self.history_targeted = true;
-				self.restore_scroll = true;
+				if self.history_pending {
+					self.history_targeted = true;
+					self.restore_scroll = true;
+				}
 				Some(command)
 			}
 			Some(message) => self.open_scrolled_window(message),

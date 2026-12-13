@@ -127,13 +127,14 @@ pub(crate) fn backdrop(style: &NameStyle, galley: &Arc<Galley>, pos: Pos2) -> Ve
 			})
 			.collect::<Vec<_>>()
 	};
-	let glow = rgb(style.colors[0]);
+	let neon = rgb(style.colors[0]);
+	let glow = rgb(style.colors.get(1).copied().unwrap_or(style.colors[0]));
 	let shadow = rgb(style.colors.get(1).copied().unwrap_or(0));
 	match style.effect {
 		// Faint, so the halo lifts the name without smearing its letters.
 		NameEffect::Neon => {
-			let mut shapes = ring(2.0, glow.gamma_multiply(0.1));
-			shapes.extend(ring(1.0, glow.gamma_multiply(0.16)));
+			let mut shapes = ring(2.0, neon.gamma_multiply(0.1));
+			shapes.extend(ring(1.0, neon.gamma_multiply(0.16)));
 			shapes
 		}
 		NameEffect::Glow => ring(1.2, glow.gamma_multiply(0.12)),
@@ -242,5 +243,40 @@ mod tests {
 		set_enabled(true);
 		assert!(super::style(&user).is_some());
 		set_enabled(false);
+	}
+
+	#[test]
+	fn glow_backdrop_uses_second_color_when_present() {
+		let ctx = egui::Context::default();
+		let mut two_color = Vec::new();
+		let mut one_color = Vec::new();
+		let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+			let galley = ui.fonts_mut(|fonts| {
+				fonts.layout_no_wrap(
+					"Synthetic".into(),
+					egui::FontId::proportional(14.0),
+					Color32::WHITE,
+				)
+			});
+			two_color = backdrop(
+				&style(NameEffect::Glow, &[0xff0000, 0x00ff00]),
+				&galley,
+				Pos2::ZERO,
+			);
+			one_color = backdrop(&style(NameEffect::Glow, &[0xff0000]), &galley, Pos2::ZERO);
+		});
+		output.drop_without_applying_deltas();
+		assert!(!two_color.is_empty());
+		assert!(two_color.iter().all(|shape| matches!(
+			shape,
+			Shape::Text(text)
+				if text.override_text_color == Some(rgb(0x00ff00).gamma_multiply(0.12))
+		)));
+		assert!(!one_color.is_empty());
+		assert!(one_color.iter().all(|shape| matches!(
+			shape,
+			Shape::Text(text)
+				if text.override_text_color == Some(rgb(0xff0000).gamma_multiply(0.12))
+		)));
 	}
 }

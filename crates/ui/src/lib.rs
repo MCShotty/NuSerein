@@ -1598,6 +1598,8 @@ impl MessagingUi {
 			accounts: std::mem::take(&mut self.accounts),
 			updates: std::mem::take(&mut self.updates),
 			custom_font: std::mem::take(&mut self.custom_font),
+			gpu_adapter: std::mem::take(&mut self.gpu_adapter),
+			registered_games: std::mem::take(&mut self.registered_games),
 			minimize_to_tray: self.minimize_to_tray,
 			tray_available: self.tray_available,
 			tray_status: self.tray_status,
@@ -4714,6 +4716,56 @@ mod composer_tests {
 			view.editing.as_ref().unwrap().2,
 			"Keep this unfinished edit"
 		);
+	}
+
+	#[test]
+	fn switcher_shortcut_respects_modals_and_popups() {
+		let shortcut = || egui::Event::Key {
+			key: egui::Key::K,
+			physical_key: None,
+			pressed: true,
+			repeat: false,
+			modifiers: egui::Modifiers::COMMAND,
+		};
+		for guard in 0..2 {
+			let ctx = egui::Context::default();
+			let mut state = edit_state();
+			let mut view = MessagingUi::default();
+			let run =
+				|view: &mut MessagingUi, state: &mut State, events: Vec<egui::Event>, modal| {
+					let output = ctx.run_ui(
+						egui::RawInput {
+							screen_rect: Some(egui::Rect::from_min_size(
+								egui::Pos2::ZERO,
+								egui::vec2(1200.0, 800.0),
+							)),
+							focused: true,
+							events,
+							..Default::default()
+						},
+						|ui| {
+							if modal {
+								egui::Modal::new(egui::Id::unique("synthetic-switcher-guard"))
+									.show(ui.ctx(), |ui| {
+										ui.label("Blocking modal");
+									});
+							}
+							let _ = view.show(ui, state);
+						},
+					);
+					output.drop_without_applying_deltas();
+				};
+			run(&mut view, &mut state, vec![], guard == 0);
+			let popup_id = egui::Id::unique(("synthetic-switcher-popup", guard));
+			if guard == 1 {
+				egui::Popup::open_id(&ctx, popup_id);
+			}
+			run(&mut view, &mut state, vec![shortcut()], guard == 0);
+			assert!(
+				!view.switcher.is_open(),
+				"guard {guard} must prevent SwitchConversation from opening Quick Switcher"
+			);
+		}
 	}
 
 	#[test]

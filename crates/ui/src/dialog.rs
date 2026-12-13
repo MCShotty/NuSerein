@@ -291,6 +291,7 @@ pub enum ShellRegion {
 pub struct SettingsShell {
 	id: egui::Id,
 	save_bar: bool,
+	allow_escape: bool,
 }
 
 impl SettingsShell {
@@ -298,11 +299,17 @@ impl SettingsShell {
 		Self {
 			id: egui::Id::unique(id),
 			save_bar: false,
+			allow_escape: true,
 		}
 	}
 	/// Show the save bar region under the page this frame.
 	pub fn save_bar(mut self, visible: bool) -> Self {
 		self.save_bar = visible;
+		self
+	}
+	/// Allow Escape to dismiss this shell when no foreground overlay owns it.
+	pub fn allow_escape(mut self, allow: bool) -> Self {
+		self.allow_escape = allow;
 		self
 	}
 	/// Draws the layer, calling `add` once per region. Returns whether the close control, the
@@ -312,7 +319,11 @@ impl SettingsShell {
 		ctx: &egui::Context,
 		mut add: impl FnMut(&mut egui::Ui, ShellRegion),
 	) -> bool {
-		let Self { id, save_bar } = self;
+		let Self {
+			id,
+			save_bar,
+			allow_escape,
+		} = self;
 		let colors = design::palette_for(ctx);
 		let size = ctx.content_rect().size();
 		let width = (size.x - 32.0).clamp(0.0, 1160.0);
@@ -401,7 +412,10 @@ impl SettingsShell {
 						add(ui, ShellRegion::Body);
 					});
 			});
-		close || modal.should_close()
+		close
+			|| modal.backdrop_response.clicked()
+			|| modal.response.should_close()
+			|| (allow_escape && modal.should_close())
 	}
 }
 

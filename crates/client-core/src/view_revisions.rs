@@ -85,10 +85,22 @@ impl State {
 			| Event::MemberPresence { .. }
 			| Event::Voice(_)
 			| Event::ReadState(_) => true,
-			Event::Message(message) => selected != Some(message.channel),
-			Event::Patch(patch) => selected != Some(patch.channel),
-			Event::Delete { channel, .. } | Event::DeleteBulk { channel, .. } => {
+			Event::Message(message) => {
+				selected != Some(message.channel)
+					&& !self.matches_thread_starter(message.channel, message.id)
+			}
+			Event::Patch(patch) => {
+				selected != Some(patch.channel)
+					&& !self.matches_thread_starter(patch.channel, patch.id)
+			}
+			Event::Delete { channel, id } => {
+				selected != Some(*channel) && !self.matches_thread_starter(*channel, *id)
+			}
+			Event::DeleteBulk { channel, ids } => {
 				selected != Some(*channel)
+					&& !selected.is_some_and(|thread| {
+						ids.contains(&thread) && self.matches_thread_starter(*channel, thread)
+					})
 			}
 			Event::ReplyPreview(preview) => selected != Some(preview.channel),
 			Event::Reactions(

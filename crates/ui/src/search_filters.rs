@@ -369,12 +369,12 @@ fn user_id(value: &str, state: &State, labels: &Labels) -> Option<Id> {
 		.or_else(|| {
 			let value = value.to_lowercase();
 			let mut matches = users(state).into_iter().filter(|user| {
-				label(&user.name).eq_ignore_ascii_case(&value)
+				label(&user.name).to_lowercase() == value
 					|| user
 						.username
 						.as_deref()
-						.is_some_and(|name| name.eq_ignore_ascii_case(&value))
-					|| label(user_name(state, user)).eq_ignore_ascii_case(&value)
+						.is_some_and(|name| name.to_lowercase() == value)
+					|| label(user_name(state, user)).to_lowercase() == value
 			});
 			let first = matches.next()?.id;
 			matches.next().is_none().then_some(first)
@@ -1382,5 +1382,30 @@ mod tests {
 			assert_eq!(super::display(&wire, &state, &mut labels), query);
 			assert_eq!(super::Draft::new(&wire, true).applied().is_ok(), valid);
 		}
+	}
+
+	#[test]
+	fn user_filters_match_non_ascii_uppercase_names_case_insensitively() {
+		let mut state = test_support::demo_state();
+		let mut cenek = test_support::message(1, model::Id(20)).author;
+		cenek.id = model::Id(701);
+		cenek.name = "Čeněk".into();
+		cenek.username = Some("cenek_handle".into());
+		let mut alice = test_support::message(2, model::Id(20)).author;
+		alice.id = model::Id(702);
+		alice.name = "Plain".into();
+		alice.username = Some("Älice".into());
+		state.channels[0].recipients.push(cenek);
+		state.channels[0].recipients.push(alice);
+		state.selected = Some(state.channels[0].id);
+		let labels = super::Labels::default();
+		assert_eq!(
+			super::wire("from:Čeněk mentions:Älice", &state, &labels),
+			Ok("from:701 mentions:702".into())
+		);
+		assert_eq!(
+			super::wire("from:čeněk mentions:älice", &state, &labels),
+			Ok("from:701 mentions:702".into())
+		);
 	}
 }

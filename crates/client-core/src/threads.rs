@@ -110,6 +110,7 @@ impl State {
 		next.append(&mut self.channels);
 		next.extend(threads);
 		self.channels = next;
+		self.invalidate_navigation();
 		// The snapshot just replaced this scope, so any fetched forum page is stale.
 		if let Some(parent) = self.posts.parent
 			&& self.channel(parent).and_then(|c| c.guild) == Some(guild)

@@ -447,11 +447,12 @@ impl State {
 			}
 			_ => {}
 		}
-		if let Command::Autocomplete(request) = &command {
+		if let Command::Autocomplete(request) = command {
 			self.apply_autocomplete(application_commands::CompletionEvent::Submitted {
-				nonce: request.nonce.clone(),
+				nonce: request.nonce,
 				result: Err(auth::Failure::Network),
 			});
+			return;
 		}
 		if let Command::Interaction(request) = command {
 			let _ = self.apply_interaction(interactions::Event::Submitted {
@@ -819,7 +820,11 @@ impl State {
 		}
 		if matches!(
 			command,
-			Command::CancelSearch | Command::CancelGifs | Command::CancelMentions
+			Command::CancelSearch
+				| Command::CancelGifs
+				| Command::CancelMentions
+				| Command::CancelAutocomplete
+				| Command::MemberSearchLocal(_)
 		) {
 			return;
 		}
@@ -1142,5 +1147,72 @@ impl State {
 		}
 		self.status = "Work queue full; action was not sent";
 		self.freshness = Freshness::Stale;
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn autocomplete_and_local_member_search_rejections_preserve_freshness() {
+		let mut state = State {
+			auth: auth::AuthState::Authenticated,
+			gateway_connected: true,
+			freshness: Freshness::Fresh,
+			status: "",
+			..State::default()
+		};
+		let autocomplete = interactions::Request {
+			request: 1,
+			nonce: "12345".into(),
+			application_id: Id(10),
+			channel_id: Id(20),
+			guild_id: Some(Id(30)),
+			message_id: None,
+			message_flags: 0,
+			data: interactions::Data::Autocomplete {
+				query: Box::new(model::application_commands::Completion {
+					command: model::application_commands::Command {
+						id: Id(1),
+						version: Id(2),
+						application_id: Id(10),
+						guild_id: Some(Id(30)),
+						kind: 1,
+						name: "lookup".into(),
+						description: "Synthetic command".into(),
+						options: vec![],
+						contexts: None,
+						integration_types: None,
+						application_name: "Synthetic".into(),
+						application_icon: None,
+						default_member_permissions: None,
+						permissions: Default::default(),
+						application_permissions: Default::default(),
+					},
+					path: vec![],
+					values: vec![("term".into(), "a".into())],
+					focused: "term".into(),
+				}),
+			},
+		};
+		state.command_rejected(Command::Autocomplete(autocomplete));
+		assert_eq!(state.freshness, Freshness::Fresh);
+		assert_eq!(state.status, "");
+
+		state.command_rejected(Command::CancelAutocomplete);
+		assert_eq!(state.freshness, Freshness::Fresh);
+		assert_eq!(state.status, "");
+
+		state.command_rejected(Command::MemberSearchLocal(member_search::Request {
+			guild: Id(30),
+			channel: Id(20),
+			query: "syn".into(),
+			users: vec![],
+			nonce: 1,
+			slot: 0,
+		}));
+		assert_eq!(state.freshness, Freshness::Fresh);
+		assert_eq!(state.status, "");
 	}
 }

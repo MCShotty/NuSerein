@@ -47,9 +47,14 @@ impl DiscordApi {
 		}
 		if let Some(changes) = &changes {
 			let mut body = profile::encode_edit(changes).map_err(|_| Failure::Protocol)?;
-			let theme = body
-				.as_object_mut()
-				.and_then(|body| body.remove("theme_colors"));
+			let mut profile_body = serde_json::Map::new();
+			if let Some(object) = body.as_object_mut() {
+				for key in ["pronouns", "theme_colors"] {
+					if let Some(value) = object.remove(key) {
+						profile_body.insert(key.into(), value);
+					}
+				}
+			}
 			if changes != &ProfileEdit::default() {
 				if body.as_object().is_some_and(|body| !body.is_empty()) {
 					// One explicitly requested write, without retries. Account responses may
@@ -72,12 +77,12 @@ impl DiscordApi {
 						return Err(Failure::Protocol);
 					}
 				}
-				if let Some(theme) = theme {
+				if !profile_body.is_empty() {
 					let _bytes = zeroize::Zeroizing::new(
 						self.request_limited(
 							Method::PATCH,
 							"/users/@me/profile",
-							Some(serde_json::json!({"theme_colors":theme})),
+							Some(serde_json::Value::Object(profile_body)),
 							profile::MAX_PROFILE_WIRE,
 						)
 						.await?,
@@ -327,11 +332,17 @@ mod tests {
 				respond(
 					&listener,
 					PATCH,
-					Some(
-						json!({"global_name":null,"bio":"hello","pronouns":"","accent_color":null}),
-					),
+					Some(json!({"global_name":null,"bio":"hello","accent_color":null})),
 					200,
 					USER,
+				)
+				.await;
+				respond(
+					&listener,
+					"PATCH /users/@me/profile",
+					Some(json!({"pronouns":""})),
+					200,
+					"{}",
 				)
 				.await;
 				respond(&listener, GET, None, 200, PROFILE).await;
@@ -363,12 +374,69 @@ mod tests {
 				..Default::default()
 			};
 			let server = async {
-				respond(&listener, PATCH, Some(json!({"global_name":"New name","bio":"","pronouns":"they/them","accent_color":0x123456})), 200, USER).await;
+				respond(
+					&listener,
+					PATCH,
+					Some(json!({"global_name":"New name","bio":"","accent_color":0x123456})),
+					200,
+					USER,
+				)
+				.await;
+				respond(
+					&listener,
+					"PATCH /users/@me/profile",
+					Some(json!({"pronouns":"they/them"})),
+					200,
+					"{}",
+				)
+				.await;
 				let saved = json!({"user":{"id":"1","username":"synthetic","global_name":"New name"},"user_profile":{"bio":"","pronouns":"they/them","accent_color":0x123456}}).to_string();
 				respond(&listener, GET, None, 200, &saved).await;
 			};
 			let (result, ()) = tokio::join!(api.edit_profile(Id(1), Some(set)), server);
 			assert_eq!(result.unwrap().user.name, "New name");
+
+			let only_pronouns = ProfileEdit {
+				pronouns: Some("she/her".into()),
+				..Default::default()
+			};
+			let server = async {
+				respond(
+					&listener,
+					"PATCH /users/@me/profile",
+					Some(json!({"pronouns":"she/her"})),
+					200,
+					"{}",
+				)
+				.await;
+				let saved = json!({"user":{"id":"1","username":"synthetic"},"user_profile":{"pronouns":"she/her"}}).to_string();
+				respond(&listener, GET, None, 200, &saved).await;
+			};
+			let (result, ()) = tokio::join!(api.edit_profile(Id(1), Some(only_pronouns)), server);
+			assert_eq!(result.unwrap().pronouns, "she/her");
+
+			let pronouns_and_theme = ProfileEdit {
+				pronouns: Some("they/them".into()),
+				theme_colors: Some(Some([0x123456, 0xabcdef])),
+				..Default::default()
+			};
+			let server = async {
+				respond(
+					&listener,
+					"PATCH /users/@me/profile",
+					Some(json!({"pronouns":"they/them","theme_colors":[0x123456,0xabcdef]})),
+					200,
+					"{}",
+				)
+				.await;
+				let saved = json!({"user":{"id":"1","username":"synthetic"},"user_profile":{"pronouns":"they/them","theme_colors":[0x123456,0xabcdef]}}).to_string();
+				respond(&listener, GET, None, 200, &saved).await;
+			};
+			let (result, ()) =
+				tokio::join!(api.edit_profile(Id(1), Some(pronouns_and_theme)), server);
+			let saved = result.unwrap();
+			assert_eq!(saved.pronouns, "they/them");
+			assert_eq!(saved.theme_colors, Some([0x123456, 0xabcdef]));
 
 			let only_bio = ProfileEdit {
 				bio: Some("hello".into()),

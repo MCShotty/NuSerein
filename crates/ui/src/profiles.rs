@@ -3413,6 +3413,7 @@ pub fn show_with_session(
 	let menu_id = egui::Id::unique(("user-profile-more", user.id));
 	// A menu that was already open owns Escape and clicks on its own items this frame.
 	let menu_open = egui::Popup::is_id_open(ui.ctx(), menu_id);
+	let popup_open = egui::Popup::is_any_open(ui.ctx());
 	// The mutuals side panel stays open across frames until toggled, dismissed or navigated.
 	let mutuals_id = egui::Id::unique(("profile-mutuals", user.id));
 	let mut mutuals = ui.ctx().data(|d| d.get_temp::<Mutuals>(mutuals_id));
@@ -4447,7 +4448,7 @@ pub fn show_with_session(
 			paint_collectibles(ui, avatars, data, rect, frame_back, full, state.demo);
 		}
 	};
-	let rect = if full {
+	let (rect, modal_allows_escape) = if full {
 		let id = egui::Id::unique("user-profile-full");
 		let modal = egui::Modal::new(id)
 			.backdrop_color(crate::dialog::backdrop(ui.ctx()))
@@ -4545,14 +4546,14 @@ pub fn show_with_session(
 				ui.ctx().request_discard("full profile layout settling");
 			}
 		}
-		modal.response.rect
+		(modal.response.rect, modal.is_top_modal)
 	} else {
 		let x = if anchor.x + 12.0 + width <= bounds.right() {
 			anchor.x + 12.0
 		} else {
 			(anchor.x - 12.0 - width).max(bounds.left())
 		};
-		egui::Area::new(egui::Id::unique("user-profile-popout"))
+		let rect = egui::Area::new(egui::Id::unique("user-profile-popout"))
 			.kind(egui::UiKind::Popup)
 			.order(egui::Order::Foreground)
 			.fixed_pos(pos2(x, (anchor.y - 40.0).max(bounds.top())))
@@ -4560,7 +4561,13 @@ pub fn show_with_session(
 			.interactable(true)
 			.show(ui.ctx(), |ui| card(ui, avatars))
 			.response
-			.rect
+			.rect;
+		let server_settings_layer =
+			egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("server-settings"));
+		let allowed = ui.ctx().memory(|m| {
+			m.top_modal_layer().is_none() || m.top_modal_layer() == Some(server_settings_layer)
+		});
+		(rect, allowed)
 	};
 	session.full_tab = full_tab;
 	action = action.or(panel_action);
@@ -4643,8 +4650,10 @@ pub fn show_with_session(
 	}) {
 		mutuals = None;
 	}
+	let can_escape = modal_allows_escape && !popup_open && !egui::Popup::is_any_open(ui.ctx());
 	// Escape closes the side panel before the card.
-	let panel_escape = mutuals.is_some()
+	let panel_escape = can_escape
+		&& mutuals.is_some()
 		&& ui
 			.ctx()
 			.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
@@ -4658,7 +4667,8 @@ pub fn show_with_session(
 		None => d.remove::<Mutuals>(mutuals_id),
 	});
 	// Escape closes an open badge menu before the card.
-	let badge_escape = badge_panels
+	let badge_escape = can_escape
+		&& badge_panels
 		&& !panel_escape
 		&& ui
 			.ctx()
@@ -4666,7 +4676,8 @@ pub fn show_with_session(
 	if badge_escape {
 		session.badges.close_top();
 	}
-	let escape = opening.is_none()
+	let escape = can_escape
+		&& opening.is_none()
 		&& !menu_open
 		&& !panel_escape
 		&& !badge_escape
@@ -6554,6 +6565,92 @@ mod tests {
 				.iter()
 				.any(|t| t.contains("Hidden in Streamer Mode")),
 			"{redacted_labels:?}"
+		);
+	}
+
+	#[test]
+	fn profile_escape_respects_popups_and_foreground_modals() {
+		let ctx = egui::Context::default();
+		let state = test_support::demo_state();
+		let user = state.user.clone().unwrap();
+		let mut images = Avatars::default();
+		let mut opening = None;
+		let mut formatted = FormatCache::default();
+		let anchor = pos2(100.0, 100.0);
+		let escape = egui::Event::Key {
+			key: egui::Key::Escape,
+			physical_key: None,
+			pressed: true,
+			repeat: false,
+			modifiers: egui::Modifiers::NONE,
+		};
+
+		// An open popup owns Escape before the profile popout.
+		let popup_id = egui::Id::unique("synthetic-profile-popup");
+		egui::Popup::open_id(&ctx, popup_id);
+		let mut action = None;
+		let output = ctx.run_ui(input(vec2(1000.0, 900.0), vec![escape.clone()]), |ui| {
+			action = show(
+				ui,
+				&user,
+				None,
+				&state,
+				&mut images,
+				&mut opening,
+				&mut formatted,
+				true,
+				anchor,
+			);
+		});
+		output.drop_without_applying_deltas();
+		assert!(
+			action.is_none(),
+			"profile popout must not close on Escape while a popup is open"
+		);
+		egui::Popup::close_id(&ctx, popup_id);
+
+		// A foreground modal above the profile popout owns Escape first.
+		let modal_id = egui::Id::unique("synthetic-profile-foreground-modal");
+		let output = ctx.run_ui(input(vec2(1000.0, 900.0), vec![]), |ui| {
+			egui::Modal::new(modal_id).show(ui.ctx(), |ui| {
+				ui.label("Foreground modal");
+			});
+			let _ = show(
+				ui,
+				&user,
+				None,
+				&state,
+				&mut images,
+				&mut opening,
+				&mut formatted,
+				true,
+				anchor,
+			);
+		});
+		output.drop_without_applying_deltas();
+		let mut modal_closed = false;
+		let output = ctx.run_ui(input(vec2(1000.0, 900.0), vec![escape]), |ui| {
+			let modal = egui::Modal::new(modal_id).show(ui.ctx(), |ui| {
+				ui.label("Foreground modal");
+			});
+			action = show(
+				ui,
+				&user,
+				None,
+				&state,
+				&mut images,
+				&mut opening,
+				&mut formatted,
+				true,
+				anchor,
+			);
+			modal_closed = modal.should_close();
+		});
+		output.drop_without_applying_deltas();
+		assert!(modal_closed);
+		assert!(
+			action.is_none(),
+			"profile popout must not steal Escape from a foreground modal"
 		);
 	}
 }

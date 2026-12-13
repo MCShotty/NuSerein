@@ -719,6 +719,107 @@ mod tests {
 		spool.read_to_end(&mut out).unwrap();
 		assert_eq!(out, b"serein-spool");
 	}
+
+	#[test]
+	fn decode_receive_errors_clear_pending_instead_of_wedging_media_video() {
+		use std::io::{Cursor, Read};
+		let mut bytes = Vec::new();
+		flate2::read::ZlibDecoder::new(FILE_HEVC_PQ)
+			.take(100 * 1024)
+			.read_to_end(&mut bytes)
+			.unwrap();
+		let mut reader = Box::new(Reader {
+			length: bytes.len() as u64,
+			source: Box::new(Cursor::new(bytes)),
+		});
+		let mut info = MediaInfo::default();
+		// SAFETY: Reader Box has a stable address and stays alive until serein_media_close.
+		let media = unsafe {
+			serein_media_open(
+				(&mut *reader as *mut Reader).cast(),
+				media_read,
+				media_seek,
+				std::ptr::null(),
+				&mut info,
+			)
+		};
+		assert!(!media.is_null());
+		let poll_next = |media: *mut c_void| {
+			for _ in 0..64 {
+				// SAFETY: media is a live context opened above.
+				let status = unsafe { serein_media_poll(media, 0) };
+				if status != 0 {
+					return status;
+				}
+			}
+			0
+		};
+		// Frame 0: valid NULL/0 probe keeps pending=1, then invalid NULL/non-zero probe clears pending.
+		assert_eq!(poll_next(media), 1);
+		let mut picture = Picture::default();
+		let mut pts = 0.0;
+		// SAFETY: Valid inspection probe retains frame 0.
+		assert_eq!(
+			unsafe { serein_media_video(media, &mut picture, std::ptr::null_mut(), 0, &mut pts) },
+			1
+		);
+		let pts0 = pts;
+		assert!(pts0.abs() < 0.001, "{pts0}");
+		// SAFETY: Invalid probe arguments must fail and clear pending.
+		assert_eq!(
+			unsafe { serein_media_video(media, &mut picture, std::ptr::null_mut(), 1, &mut pts) },
+			-1
+		);
+		// Frame 1: polling advances cleanly instead of returning wedged frame 0.
+		assert_eq!(poll_next(media), 1);
+		// SAFETY: Valid inspection probe retains frame 1 cleanly.
+		assert_eq!(
+			unsafe { serein_media_video(media, &mut picture, std::ptr::null_mut(), 0, &mut pts) },
+			1
+		);
+		assert!(picture.bytes > 1);
+		let pts1 = pts;
+		assert!((pts1 - 1.0 / 60.0).abs() < 0.001, "{pts1}");
+		let mut short = vec![0_u8; picture.bytes - 1];
+		// SAFETY: Passing a mismatched capacity must fail and clear pending.
+		assert_eq!(
+			unsafe {
+				serein_media_video(
+					media,
+					&mut picture,
+					short.as_mut_ptr(),
+					short.len(),
+					&mut pts,
+				)
+			},
+			-3
+		);
+		// Frame 2: subsequent frame decodes, probes, and copies cleanly, then reaches EOF.
+		assert_eq!(poll_next(media), 1);
+		// SAFETY: Inspect frame 2 before allocating exact output capacity.
+		assert_eq!(
+			unsafe { serein_media_video(media, &mut picture, std::ptr::null_mut(), 0, &mut pts) },
+			1
+		);
+		let mut exact = vec![0_u8; picture.bytes];
+		// SAFETY: Output slice matches inspected picture.bytes exactly.
+		assert_eq!(
+			unsafe {
+				serein_media_video(
+					media,
+					&mut picture,
+					exact.as_mut_ptr(),
+					exact.len(),
+					&mut pts,
+				)
+			},
+			1
+		);
+		assert!((pts - 2.0 / 60.0).abs() < 0.001, "{pts}");
+		assert_eq!(poll_next(media), 2);
+		// SAFETY: Close native media before dropping reader.
+		unsafe { serein_media_close(media) };
+	}
 }
 
 /// An owned, byte-accounted display frame. Cloning an Arc does not copy its planes.

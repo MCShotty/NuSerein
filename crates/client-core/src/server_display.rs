@@ -237,6 +237,19 @@ impl State {
 		}
 	}
 
+	pub(crate) fn remove_server_display(&mut self, guild: Id) {
+		self.force_sync_banners.remove(&guild);
+		if self.server_display.boosts.remove(&guild).is_some() {
+			self.navigation_index.bytes.set(None);
+		}
+		if let Some((name, icon, dirty)) = self.server_display.fields.remove(&guild) {
+			self.server_display.missing -= usize::from(!name || !icon);
+			self.server_display.dirty -= usize::from(dirty);
+			self.navigation_index.bytes.set(None);
+		}
+		self.server_display.revision = self.server_display.revision.wrapping_add(1);
+	}
+
 	#[cold]
 	#[inline(never)]
 	pub(crate) fn observe_server_display(&mut self, event: &Event) {
@@ -254,18 +267,7 @@ impl State {
 				self.server_display.available = false;
 				self.server_display.revision = self.server_display.revision.wrapping_add(1);
 			}
-			Event::GuildRemoved(id) => {
-				self.force_sync_banners.remove(id);
-				if self.server_display.boosts.remove(id).is_some() {
-					self.navigation_index.bytes.set(None);
-				}
-				if let Some((name, icon, dirty)) = self.server_display.fields.remove(id) {
-					self.server_display.missing -= usize::from(!name || !icon);
-					self.server_display.dirty -= usize::from(dirty);
-					self.navigation_index.bytes.set(None);
-				}
-				self.server_display.revision = self.server_display.revision.wrapping_add(1);
-			}
+			Event::GuildRemoved(id) => self.remove_server_display(*id),
 			Event::GuildDisplayMetadata(patches) if patches.len() <= MAX_SERVERS => {
 				self.server_display.fields.clear();
 				self.server_display.missing = 0;

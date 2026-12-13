@@ -8,6 +8,11 @@ const QUERY_BYTES: usize = QUERY_CHARS * 4;
 const RESULTS: usize = 20;
 /// Bounded visited-channel frecency history retained per session.
 pub(super) const MAX_VISITED_HISTORY: usize = 64;
+const SWITCHER_MODAL_ID: &str = "conversation-switcher";
+
+pub(crate) fn modal_layer() -> egui::LayerId {
+	egui::LayerId::new(egui::Order::Foreground, egui::Id::unique(SWITCHER_MODAL_ID))
+}
 
 #[derive(Default)]
 pub(super) struct Switcher {
@@ -983,7 +988,7 @@ impl Switcher {
 		let colors = design::palette_for(ctx);
 		let narrow = ctx.content_rect().width() < 420.0;
 		let margin: i8 = if narrow { 12 } else { 16 };
-		let modal = egui::Modal::new(egui::Id::unique("conversation-switcher"))
+		let modal = egui::Modal::new(egui::Id::unique(SWITCHER_MODAL_ID))
 			.backdrop_color(crate::dialog::backdrop(ctx))
 			.frame(crate::dialog::frame(ctx).inner_margin(margin));
 		let response = modal.show(ctx, |ui| {

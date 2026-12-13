@@ -211,7 +211,12 @@ fn select(fields: &BTreeMap<String, String>, id: &str, label: &str, options: &[&
 		id: id.into(),
 		label: label.into(),
 		options: options.iter().map(|v| (*v).into()).collect(),
-		value: if value.is_empty() { options[0] } else { value }.into(),
+		value: if options.contains(&value) {
+			value
+		} else {
+			options[0]
+		}
+		.into(),
 	}
 }
 
@@ -514,5 +519,64 @@ mod tests {
 				.sum()
 		}
 		assert!(count(&invalid.output.panel) < 64);
+	}
+	#[test]
+	fn select_clamps_unrecognized_values_to_first_option() {
+		let options = ["Playing", "Streaming", "Listening"];
+		let mut fields = BTreeMap::new();
+		assert!(matches!(
+			select(&fields, "kind", "Activity type", &options),
+			Element::Select { value, .. } if value == "Playing"
+		));
+		fields.insert("kind".into(), "Bogus".into());
+		assert!(matches!(
+			select(&fields, "kind", "Activity type", &options),
+			Element::Select { value, .. } if value == "Playing"
+		));
+		fields.insert("kind".into(), "Streaming".into());
+		assert!(matches!(
+			select(&fields, "kind", "Activity type", &options),
+			Element::Select { value, .. } if value == "Streaming"
+		));
+
+		let opened = handle(Invocation {
+			action: "open".into(),
+			storage: Some(r#"{"active":false,"fields":{"kind":"Bogus","timer":"Invalid"}}"#.into()),
+			..Default::default()
+		});
+		let mut checked = 0;
+		for element in &opened.output.panel {
+			if let Element::Select {
+				id, options, value, ..
+			} = element
+			{
+				assert!(
+					options.contains(value),
+					"{id}: {value:?} not in {options:?}"
+				);
+				if id == "kind" {
+					assert_eq!(value, "Playing");
+				} else if id == "timer" {
+					assert_eq!(value, "None");
+				}
+				checked += 1;
+			}
+		}
+		assert_eq!(checked, 2);
+
+		let mut invalid = Invocation {
+			action: "apply".into(),
+			..Default::default()
+		};
+		invalid.values.insert("kind".into(), "Bogus".into());
+		invalid.values.insert("timer".into(), "Invalid".into());
+		let applied = handle(invalid);
+		assert!(applied.rich_presence.is_none());
+		assert!(applied.output.storage.is_none());
+		for element in &applied.output.panel {
+			if let Element::Select { options, value, .. } = element {
+				assert!(options.contains(value));
+			}
+		}
 	}
 }

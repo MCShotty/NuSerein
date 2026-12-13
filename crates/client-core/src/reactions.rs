@@ -948,19 +948,17 @@ impl State {
 							if let Some(before) = before {
 								self.posts.set_preview_reactions(channel, before);
 							}
-						} else {
+						} else if failure == Failure::Ambiguous {
 							// A timed-out write may have succeeded. Read back; never repeat the write.
-							if failure == Failure::Ambiguous {
-								self.refresh_reactions(message);
-							}
-							if let Some(before) = before
-								&& self
-									.timeline
-									.get(message)
-									.is_some_and(|m| m.reactions.is_none())
-							{
-								self.timeline.set_reactions(message, Some(before))?;
-							}
+							self.refresh_reactions(message);
+						} else if let Some(before) = before
+							&& !self.reactions.dirty.contains(&message)
+							&& self
+								.timeline
+								.get(message)
+								.is_some_and(|m| m.reactions.is_none())
+						{
+							self.timeline.set_reactions(message, Some(before))?;
 						}
 						self.revision += 1;
 						self.status = failure.label();

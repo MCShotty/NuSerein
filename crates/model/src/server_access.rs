@@ -305,7 +305,7 @@ impl Outcome {
 				} => {
 					application.valid()
 						&& application.interview == Some(channel.id)
-						&& channel.id == application.id
+						&& channel.id.0 != 0
 						&& channel.guild.is_none()
 						&& channel.kind == 3
 						&& channel.bytes() <= 64 * 1024
@@ -388,6 +388,75 @@ mod tests {
 			!Action::Transfer {
 				before_owner: Id(1),
 				recipient: Id(1)
+			}
+			.valid()
+		);
+	}
+	#[test]
+	fn interview_outcome_allows_distinct_channel_and_application_ids() {
+		let applicant = User {
+			kind: crate::AccountKind::Human,
+			webhook: false,
+			id: Id(3),
+			name: "Applicant".into(),
+			username: None,
+			avatar: None,
+			member_avatar: None,
+			discriminator: 0,
+			primary_guild: None,
+			cosmetics: None,
+		};
+		let application = Application {
+			id: Id(10),
+			guild: Id(2),
+			user_id: Id(3),
+			user: None,
+			status: Status::Pending,
+			created_at: 1_000_000_000,
+			reviewed_at: None,
+			moderator: None,
+			reason: None,
+			answers: Vec::new(),
+			interview: Some(Id(99)),
+		};
+		let channel = Channel {
+			icon: None,
+			last_message: None,
+			id: Id(99),
+			guild: None,
+			parent_id: None,
+			position: 0,
+			name: "Interview".into(),
+			kind: 3,
+			recipients: vec![applicant],
+			member_list_id: None,
+			message_count: None,
+			tags: None,
+		};
+		assert!(
+			Outcome::Interview {
+				application: application.clone(),
+				channel: Box::new(channel.clone()),
+			}
+			.valid()
+		);
+		let mut mismatched = application.clone();
+		mismatched.interview = Some(Id(98));
+		assert!(
+			!Outcome::Interview {
+				application: mismatched,
+				channel: Box::new(channel.clone()),
+			}
+			.valid()
+		);
+		let mut zero_application = application;
+		zero_application.interview = Some(Id(0));
+		let mut zero_channel = channel;
+		zero_channel.id = Id(0);
+		assert!(
+			!Outcome::Interview {
+				application: zero_application,
+				channel: Box::new(zero_channel),
 			}
 			.valid()
 		);

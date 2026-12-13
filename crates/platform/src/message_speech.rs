@@ -235,6 +235,20 @@ fn ssip_rate(rate_percent: u16) -> i32 {
 	}
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn sanitize_macos_speech_text(text: &str) -> String {
+	let mut sanitized = String::with_capacity(text.len());
+	let mut prev_bracket = false;
+	for ch in text.chars() {
+		if ch == '[' && prev_bracket {
+			sanitized.push(' ');
+		}
+		sanitized.push(ch);
+		prev_bracket = ch == '[';
+	}
+	sanitized
+}
+
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 fn start(text: String, rate_percent: u16) -> Result<Box<dyn Engine>> {
 	use std::{
@@ -285,7 +299,7 @@ fn start(text: String, rate_percent: u16) -> Result<Box<dyn Engine>> {
 		.map_err(|_| UNAVAILABLE)?;
 	let mut stdin = child.stdin.take().ok_or(FAILED)?;
 	#[cfg(target_os = "macos")]
-	let text = text.replace("[[", "[ [");
+	let text = sanitize_macos_speech_text(&text);
 	let input = std::thread::Builder::new()
 		.name("message-speech-input".into())
 		.spawn(move || stdin.write_all(text.as_bytes()));
@@ -560,6 +574,24 @@ mod tests {
 		reads.recv_timeout(Duration::from_secs(2)).unwrap();
 		drop(speaker);
 		assert_eq!(alive.load(Ordering::SeqCst), 0);
+	}
+
+	#[test]
+	fn macos_speech_sanitization_breaks_all_embedded_command_delimiters() {
+		assert_eq!(sanitize_macos_speech_text("plain [note]"), "plain [note]");
+		for input in [
+			"[[rate 1]]",
+			"[[[rate 1]]",
+			"[[[[volm 1.0]]",
+			"[[[[[slnc 500]]",
+			"hello [[[rate 1]] world [[[[volm 1.0]]",
+		] {
+			let sanitized = sanitize_macos_speech_text(input);
+			assert!(
+				!sanitized.contains("[["),
+				"sanitized output still contains `[[`: {input:?} -> {sanitized:?}"
+			);
+		}
 	}
 
 	#[cfg(target_os = "linux")]

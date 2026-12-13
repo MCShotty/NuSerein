@@ -463,9 +463,6 @@ impl DiscordApi {
 				}
 				return Err(overflow);
 			}
-			let declared_overflow = response
-				.content_length()
-				.is_some_and(|n| n > max_bytes as u64);
 			let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(
 				response
 					.content_length()
@@ -477,9 +474,7 @@ impl DiscordApi {
 					self.stop();
 					return Failure::Expired;
 				}
-				if declared_overflow {
-					overflow
-				} else if write {
+				if write {
 					Failure::Ambiguous
 				} else {
 					Failure::Network
@@ -537,9 +532,9 @@ impl DiscordApi {
 					return Err(Failure::Expired);
 				}
 			}
-			// Error bodies are read up to the small MFA envelope limit only to classify a
-			// genuine authentication challenge. Other replies retain the caller's limit.
-			if bytes.len() > max_bytes {
+			// Error bodies are already bounded by `mfa::MAX_WIRE` and never returned to
+			// callers; apply the caller's `max_bytes` cap only to successful responses.
+			if status.is_success() && bytes.len() > max_bytes {
 				return Err(overflow);
 			}
 			if status != StatusCode::TOO_MANY_REQUESTS {

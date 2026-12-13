@@ -602,6 +602,7 @@ fn hash_mention_label(
 	}
 }
 
+#[cfg(any(test, debug_assertions))]
 pub fn presentation_fingerprint(state: &State, message: &model::Message) -> u64 {
 	presentation_fingerprint_with_authors(state, message, None)
 }

@@ -92,6 +92,12 @@ impl Registered {
 		&self.saved
 	}
 
+	/// Clears the active play-session tracker when a session ends so a running game's stop
+	/// timestamp is not attributed across account transitions.
+	pub fn clear_playing(&mut self) {
+		self.playing = None;
+	}
+
 	/// Adds detected games to the Added Games list and keeps their last-played time, as
 	/// Discord does. Edits land in `messaging` and are written by the next [`Self::sync`].
 	pub fn record(&mut self, messaging: &mut ui::MessagingUi, now_ms: u64) {
@@ -337,6 +343,27 @@ mod tests {
 		fresh.running_game = running;
 		loading.record(&mut fresh, 30);
 		assert!(fresh.registered_games.is_empty());
+	}
+
+	#[test]
+	fn clear_playing_prevents_attributing_stop_timestamp_across_sessions() {
+		let mut registered = Registered {
+			loaded: true,
+			..Registered::default()
+		};
+		let mut messaging = ui::MessagingUi::default();
+		messaging.running_game = Some(games::RunningGame {
+			executable: "opt/scanned".into(),
+			name: "Scanned game".into(),
+			application: Some(model::Id(7)),
+			renamed: false,
+		});
+		registered.record(&mut messaging, 10);
+		assert_eq!(messaging.registered_games[0].last_played, Some(10));
+		registered.clear_playing();
+		messaging.running_game = None;
+		registered.record(&mut messaging, 99);
+		assert_eq!(messaging.registered_games[0].last_played, Some(10));
 	}
 
 	#[test]
