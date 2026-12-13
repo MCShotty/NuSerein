@@ -1189,6 +1189,7 @@ mod tests {
 						default_member_permissions: None,
 						permissions: Default::default(),
 						application_permissions: Default::default(),
+						nsfw: false,
 					},
 					path: vec![],
 					values: vec![("term".into(), "a".into())],

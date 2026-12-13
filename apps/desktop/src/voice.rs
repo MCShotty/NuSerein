@@ -495,17 +495,11 @@ pub struct Voice {
 	early_effects: Vec<EarlyEffect>,
 	device_scan: Option<mpsc::Receiver<Result<discord_voice::audio::DeviceList, &'static str>>>,
 	camera_scan: Option<mpsc::Receiver<Result<discord_voice::camera::DeviceList, &'static str>>>,
-<<<<<<< HEAD
-	/// Remote camera textures behind `ui.voice_remote_video`, by user.
-	remote_textures: Vec<(Id, crate::gpu_video::VideoTexture)>,
-	/// A joined call failed; the next poll plays the disconnect cue a hangup would.
-=======
 	/// Remote camera textures behind `ui.voice_remote_video`, by user (with cached texture label).
 	remote_textures: Vec<(Id, String, crate::gpu_video::VideoTexture)>,
 	/// Shared desktop window visibility; false when minimized or hidden to tray.
 	window_visible: WindowVisible,
-	/// A joined call failed; the next poll plays the leave cue a hangup would.
->>>>>>> origin/perf/optimize-capture-streaming
+	/// A joined call failed; the next poll plays the disconnect cue a hangup would.
 	leave_cue: bool,
 	/// The user was moved to another voice channel by a moderator.
 	moved_cue: bool,

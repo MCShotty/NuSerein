@@ -2335,6 +2335,7 @@ mod cache_search_tests {
 				roles: vec![],
 				status: None,
 				custom_status: None,
+				custom_status_emoji: None,
 				activities: vec![],
 				clients: Default::default(),
 			}))

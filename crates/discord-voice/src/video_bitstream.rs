@@ -194,7 +194,10 @@ fn inspect_annex_b(frame: &[u8], codec: VideoCodec) -> Result<SourceInspection, 
 		match codec {
 			VideoCodec::H264 => {
 				let nal_type = unit[0] & 31;
-				if unit.len() < 2 || unit[0] & 0x80 != 0 || !(1..=23).contains(&nal_type) {
+				if unit[0] & 0x80 != 0
+					|| !(1..=23).contains(&nal_type)
+					|| (unit.len() < 2 && !matches!(nal_type, 10 | 11))
+				{
 					return Err("Invalid video NAL header");
 				}
 				match nal_type {
@@ -206,7 +209,12 @@ fn inspect_annex_b(frame: &[u8], codec: VideoCodec) -> Result<SourceInspection, 
 			}
 			VideoCodec::H265 => {
 				let nal_type = (unit[0] >> 1) & 63;
-				if unit.len() < 3 || unit[0] & 0x80 != 0 || nal_type >= 48 || unit[1] & 7 == 0 {
+				if unit.len() < 2
+					|| unit[0] & 0x80 != 0
+					|| nal_type >= 48
+					|| unit[1] & 7 == 0
+					|| (unit.len() < 3 && !matches!(nal_type, 36 | 37))
+				{
 					return Err("Invalid video NAL header");
 				}
 				match nal_type {

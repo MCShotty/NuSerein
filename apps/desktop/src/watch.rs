@@ -740,6 +740,7 @@ mod tests {
 		let mut watch = Watch::default();
 		watch.pending = Some(Pending {
 			video_adapter: None,
+			hardware_decode: false,
 			context,
 			user: Id(1),
 			peer: None,

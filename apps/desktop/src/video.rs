@@ -1282,7 +1282,8 @@ fn play_decoded_with_audio(
 						let packet_start =
 							((pts - target) * f64::from(active_sample_rate)).round() as i64;
 						let skip = (source_audio_frames as i64 - packet_start).max(0) as usize;
-						if packet_start > source_audio_frames as i64 + active_sample_rate as i64 * 30
+						if packet_start
+							> source_audio_frames as i64 + active_sample_rate as i64 * 30
 						{
 							if companion_audio.is_some() {
 								companion_audio = None;

@@ -2828,6 +2828,7 @@ mod tests {
 					content: "slowmode".into(),
 					nonce: "long-wait".into(),
 					reply: None,
+					tts: false,
 				},
 				|nonce| throttled.push(nonce.to_owned()),
 			),
