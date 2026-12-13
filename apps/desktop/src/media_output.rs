@@ -1,5 +1,5 @@
-//! Independent media routing. Device opening and watched-stream playout stay off rendering.
-use cpal::traits::HostTrait;
+//! Media output device fallback and watched-stream audio routing. Device opening stays off rendering.
+use cpal::traits::{DeviceTrait, HostTrait};
 use std::sync::{
 	Arc,
 	atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
@@ -8,31 +8,97 @@ use std::sync::{
 #[cfg(test)]
 use std::time::Duration;
 
-pub fn choose(host: &cpal::Host, selected: Option<&str>) -> Result<cpal::Device, &'static str> {
+/// Opens an audio output stream on the selected Speakers device when available,
+/// otherwise falls back to the OS default output and any remaining available output devices.
+pub fn open_output_device<T>(
+	host: &cpal::Host,
+	selected: Option<&str>,
+	still_active: impl Fn() -> bool,
+	open: impl FnMut(&cpal::Device) -> Result<T, &'static str>,
+) -> Result<T, &'static str> {
 	discord_voice::audio::ensure_host_com();
-	select(
+	open_with_fallback(
 		selected,
+		still_active,
 		|selected| {
-			let id = selected
-				.parse()
-				.map_err(|_| "Invalid media output device")?;
-			Ok(host.device_by_id(&id))
+			let id = selected.parse().ok()?;
+			host.device_by_id(&id).filter(DeviceTrait::supports_output)
 		},
-		|| host.default_output_device(),
+		|| {
+			host.default_output_device()
+				.filter(DeviceTrait::supports_output)
+		},
+		|| {
+			host.devices()
+				.ok()
+				.into_iter()
+				.flatten()
+				.take(64)
+				.filter(DeviceTrait::supports_output)
+				.collect()
+		},
+		|device| device.id().ok().map(|id| id.to_string()),
+		open,
 	)
 }
-fn select<T>(
+fn open_with_fallback<D, T>(
 	selected: Option<&str>,
-	lookup: impl FnOnce(&str) -> Result<Option<T>, &'static str>,
-	default: impl FnOnce() -> Option<T>,
+	still_active: impl Fn() -> bool,
+	lookup: impl FnOnce(&str) -> Option<D>,
+	default: impl FnOnce() -> Option<D>,
+	enumerate: impl FnOnce() -> Vec<D>,
+	device_id: impl Fn(&D) -> Option<String>,
+	mut open: impl FnMut(&D) -> Result<T, &'static str>,
 ) -> Result<T, &'static str> {
-	if let Some(selected) = selected {
-		if selected.len() > 1024 {
-			return Err("Invalid media output device");
-		}
-		return lookup(selected)?.ok_or("Selected media output is unavailable");
+	if !still_active() {
+		return Err("Audio output cancelled");
 	}
-	default().ok_or("No audio output device")
+	let mut tried_ids = Vec::<String>::with_capacity(16);
+	let mut attempts = 0usize;
+	let mut last_error = None;
+	let mut try_device = |device: D| -> Result<Option<T>, &'static str> {
+		if !still_active() {
+			return Err("Audio output cancelled");
+		}
+		if attempts >= 16 {
+			return Ok(None);
+		}
+		if let Some(id) = device_id(&device) {
+			if tried_ids.iter().any(|seen| seen == &id) {
+				return Ok(None);
+			}
+			tried_ids.push(id);
+		}
+		attempts += 1;
+		match open(&device) {
+			Ok(value) => Ok(Some(value)),
+			Err(error) => {
+				if !still_active() {
+					return Err("Audio output cancelled");
+				}
+				last_error = Some(error);
+				Ok(None)
+			}
+		}
+	};
+	if let Some(selected) = selected
+		&& selected.len() <= 1024
+		&& let Some(device) = lookup(selected)
+		&& let Some(value) = try_device(device)?
+	{
+		return Ok(value);
+	}
+	if let Some(device) = default()
+		&& let Some(value) = try_device(device)?
+	{
+		return Ok(value);
+	}
+	for device in enumerate() {
+		if let Some(value) = try_device(device)? {
+			return Ok(value);
+		}
+	}
+	Err(last_error.unwrap_or("No audio output device"))
 }
 
 pub struct StreamRoute {
@@ -227,34 +293,103 @@ impl Drop for StreamRoute {
 mod tests {
 	use super::*;
 	#[test]
-	fn explicit_media_selection_never_falls_back_to_another_device() {
+	fn unavailable_or_failing_output_falls_back_to_default_and_available_devices() {
+		// Selected working device succeeds without touching default or enumeration.
 		assert_eq!(
-			select::<u8>(
-				Some("missing"),
-				|_| Ok(None),
-				|| panic!("unexpected default routing")
-			),
-			Err("Selected media output is unavailable")
-		);
-		assert_eq!(
-			select(
+			open_with_fallback(
 				Some("selected"),
-				|_| Ok(Some(1u8)),
-				|| panic!("unexpected default routing")
+				|| true,
+				|_| Some("selected"),
+				|| panic!("unexpected default routing"),
+				|| panic!("unexpected enumeration"),
+				|d| Some((*d).to_owned()),
+				|d| Ok(*d),
 			),
-			Ok(1)
+			Ok("selected")
+		);
+		// Missing selected device falls back to default.
+		assert_eq!(
+			open_with_fallback(
+				Some("missing"),
+				|| true,
+				|_| None::<&str>,
+				|| Some("default-speakers"),
+				|| panic!("unexpected enumeration"),
+				|d| Some((*d).to_owned()),
+				|d| Ok(*d),
+			),
+			Ok("default-speakers")
+		);
+		// Oversized invalid ID is skipped without calling lookup and falls back to first available.
+		assert_eq!(
+			open_with_fallback(
+				Some(&"x".repeat(1025)),
+				|| true,
+				|_| panic!("unbounded ID reached lookup"),
+				|| None::<&str>,
+				|| vec!["enumerated-speakers"],
+				|d| Some((*d).to_owned()),
+				|d| Ok(*d),
+			),
+			Ok("enumerated-speakers")
+		);
+		// Failing selected and failing default deduplicate and fall back to first working output.
+		let mut attempts = Vec::new();
+		assert_eq!(
+			open_with_fallback(
+				Some("broken-selected"),
+				|| true,
+				|_| Some("broken-selected"),
+				|| Some("broken-default"),
+				|| vec!["broken-selected", "broken-default", "working-speakers"],
+				|d| Some((*d).to_owned()),
+				|d| {
+					attempts.push(*d);
+					if *d == "working-speakers" {
+						Ok(*d)
+					} else {
+						Err("Audio output unavailable")
+					}
+				},
+			),
+			Ok("working-speakers")
 		);
 		assert_eq!(
-			select(None, |_| panic!("unexpected lookup"), || Some(2u8)),
-			Ok(2)
+			attempts,
+			vec!["broken-selected", "broken-default", "working-speakers"]
 		);
-		assert!(
-			select::<u8>(
-				Some(&"x".repeat(1025)),
-				|_| panic!("unbounded ID reached lookup"),
-				|| None
-			)
-			.is_err()
+		// Cancellation stops fallback immediately.
+		let active = std::cell::Cell::new(true);
+		let mut tried = Vec::new();
+		assert_eq!(
+			open_with_fallback::<&str, &str>(
+				Some("first"),
+				|| active.get(),
+				|_| Some("first"),
+				|| Some("second"),
+				|| vec!["third"],
+				|d| Some((*d).to_owned()),
+				|d| {
+					tried.push(*d);
+					active.set(false);
+					Err("Audio output unavailable")
+				},
+			),
+			Err("Audio output cancelled")
+		);
+		assert_eq!(tried, vec!["first"]);
+		// No output devices at all reports No audio output device.
+		assert_eq!(
+			open_with_fallback::<&str, &str>(
+				Some("missing"),
+				|| true,
+				|_| None,
+				|| None,
+				Vec::new,
+				|d| Some((*d).to_owned()),
+				|d| Ok(*d),
+			),
+			Err("No audio output device")
 		);
 	}
 	#[test]
@@ -316,16 +451,21 @@ mod tests {
 			let host = cpal::default_host();
 			if let Some(id) = selected {
 				assert!(
-					choose(&host, Some(&id)).is_ok(),
-					"selected active media output should resolve on a fresh playback worker thread"
+					open_output_device(&host, Some(&id), || true, |_| Ok(())).is_ok(),
+					"selected active speaker output should resolve on a fresh playback worker thread"
 				);
 			} else {
-				// Even with zero endpoints on a headless runner, choose() must initialize COM
+				// Even with zero endpoints on a headless runner, open_output_device() must initialize COM
 				// so WASAPI enumeration succeeds instead of failing with CO_E_NOTINITIALIZED.
-				let _ = choose(&host, Some("wasapi:missing-synthetic-endpoint"));
+				let _ = open_output_device(
+					&host,
+					Some("wasapi:missing-synthetic-endpoint"),
+					|| true,
+					|_| Ok(()),
+				);
 				assert!(
 					host.devices().is_ok(),
-					"choose() should leave COM initialized for WASAPI enumeration on this thread"
+					"open_output_device() should leave COM initialized for WASAPI enumeration on this thread"
 				);
 			}
 		})

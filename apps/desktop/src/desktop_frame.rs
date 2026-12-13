@@ -276,7 +276,7 @@ impl Desktop {
 		}
 		self.video.poll(self.messaging.video(), ctx);
 		let audio = self.audio.poll();
-		self.audio.output.clone_from(&self.messaging.media_output);
+		self.audio.output.clone_from(&self.messaging.voice_output);
 		let player = self.messaging.audio();
 		player.position = audio.position.as_secs_f64();
 		player.duration = audio.duration.as_secs_f64();
@@ -1009,7 +1009,7 @@ impl Desktop {
 					ui::AudioCommand::Stop => self.audio.stop(),
 				}
 			}
-			self.video.output.clone_from(&self.messaging.media_output);
+			self.video.output.clone_from(&self.messaging.voice_output);
 			self.video.hardware_decode = self.messaging.video_settings.hardware_decode;
 			let player = self.messaging.video();
 			if self.state.demo

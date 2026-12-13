@@ -5465,18 +5465,6 @@ impl MessagingUi {
 			device(ui, true);
 			device(ui, false);
 		}
-		let media_label = ui.label(crate::i18n::translate("voice-media-output"));
-		device_combo(
-			ui,
-			"media-output",
-			&self.voice_outputs,
-			&mut self.media_output,
-		)
-		.labelled_by(media_label.id);
-		ui.label(
-			design::medium(ui, crate::i18n::translate("voice-media-output-hint"), 12.0)
-				.color(colors.muted),
-		);
 		gain_controls(ui, &mut self.voice_gain);
 		ui.horizontal(|ui| {
 			ui.spacing_mut().item_spacing.x = 4.0;
@@ -13818,5 +13806,53 @@ mod tests {
 			"warning should reappear on a subsequent microphone outage"
 		);
 		assert!(reappeared_dismiss.is_some());
+	}
+
+	#[test]
+	fn voice_audio_controls_omit_separate_media_output_selector() {
+		use crate::test_ui::logical_text as labels;
+		let ctx = egui::Context::default();
+		crate::fonts::install(&ctx);
+		crate::design::apply(&ctx);
+		let mut view = crate::MessagingUi {
+			voice_available: true,
+			voice_device_status: "Audio devices loaded",
+			voice_inputs: vec![("mic-1".into(), "Synthetic Mic".into())],
+			voice_outputs: vec![("spk-1".into(), "Synthetic Speakers".into())],
+			..Default::default()
+		};
+		let mut output = ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					egui::vec2(720.0, 480.0),
+				)),
+				..Default::default()
+			},
+			|ui| {
+				egui::CentralPanel::default().show(ui, |ui| {
+					view.voice_audio_controls(ui);
+				});
+			},
+		);
+		output.textures_delta.clear();
+		let mut texts = Vec::new();
+		for shape in &output.shapes {
+			labels(&shape.shape, &mut texts);
+		}
+		let mic_label = crate::i18n::translate("voice-voice-audio-controls-microphone");
+		let speakers_label = crate::i18n::translate("voice-voice-audio-controls-speakers");
+		assert!(
+			texts.iter().any(|(text, _)| text == &mic_label),
+			"Microphone label should be rendered: {texts:?}"
+		);
+		assert!(
+			texts.iter().any(|(text, _)| text == &speakers_label),
+			"Speakers label should be rendered: {texts:?}"
+		);
+		assert!(
+			!texts.iter().any(|(text, _)| text == "Media output"),
+			"Separate Media output control must not be rendered: {texts:?}"
+		);
 	}
 }

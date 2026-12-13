@@ -72,7 +72,8 @@ impl Settings {
 			voice_deafened: ui.voice_deafened,
 			voice_input: ui.voice_input.clone(),
 			voice_output: ui.voice_output.clone(),
-			media_output: ui.media_output.clone(),
+			// Legacy preference kept in local-store for compatibility; media now uses voice_output.
+			media_output: None,
 			input_percent: ui.voice_gain.input_percent,
 			output_percent: ui.voice_gain.output_percent,
 			keybinds: ui.keybinds.clone(),
@@ -144,7 +145,6 @@ impl Settings {
 		ui.voice_deafened = value.voice_deafened;
 		ui.voice_input.clone_from(&value.voice_input);
 		ui.voice_output.clone_from(&value.voice_output);
-		ui.media_output.clone_from(&value.media_output);
 		ui.voice_gain.input_percent = value.input_percent;
 		ui.voice_gain.output_percent = value.output_percent;
 		ui.keybinds = value.keybinds.clone();
@@ -570,5 +570,28 @@ mod tests {
 		assert!(restored.friend_online_overrides.contains(&model::Id(42)));
 		// Restore global appearance defaults so parallel tests see defaults.
 		ui::design::apply_appearance(&model::AppearancePreferences::default());
+	}
+
+	#[test]
+	fn legacy_media_output_preference_is_ignored_and_cleared_on_observe() {
+		let current: AppPreferences = serde_json::from_str(
+			r#"{"voice_output":"speakers-1","media_output":"stale-dead-media-device"}"#,
+		)
+		.unwrap();
+		assert_eq!(
+			current.media_output.as_deref(),
+			Some("stale-dead-media-device")
+		);
+		let mut settings = Settings {
+			current,
+			loaded: true,
+			..Default::default()
+		};
+		let mut ui = ui::MessagingUi::default();
+		settings.apply(&mut ui);
+		assert_eq!(ui.voice_output.as_deref(), Some("speakers-1"));
+		settings.observe(&ui);
+		assert!(settings.current.media_output.is_none());
+		assert!(settings.state.dirty);
 	}
 }

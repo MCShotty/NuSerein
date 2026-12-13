@@ -1173,6 +1173,16 @@ impl Voice {
 				Ok(Ok(devices)) => {
 					ui.voice_inputs = devices.inputs;
 					ui.voice_outputs = devices.outputs;
+					remap_audio_device(
+						&mut ui.voice_input,
+						&ui.voice_inputs,
+						devices.default_input.as_deref(),
+					);
+					remap_audio_device(
+						&mut ui.voice_output,
+						&ui.voice_outputs,
+						devices.default_output.as_deref(),
+					);
 					ui.voice_device_status =
 						"Audio devices loaded · headphones avoid microphone echo";
 					self.device_scan = None;
@@ -1307,7 +1317,7 @@ impl Voice {
 			live.audio
 				.set_gain(ui.voice_gain.input_percent, ui.voice_gain.output_percent);
 			let user_volumes = ui.voice_user_volumes();
-			let stream_volume = if ui.media_output.is_some() || ui.voice_stream_paused_local {
+			let stream_volume = if ui.voice_stream_paused_local {
 				0
 			} else if let Some(streamer) = call.watching {
 				ui.voice_stream_volume_for(streamer)
@@ -2197,7 +2207,7 @@ impl Voice {
 			video_adapter: self.video_adapter,
 			deafened: false,
 			user_volumes: ui.voice_user_volumes(),
-			stream_volume: if ui.media_output.is_some() || ui.voice_stream_paused_local {
+			stream_volume: if ui.voice_stream_paused_local {
 				0
 			} else {
 				ui.voice_stream_volume()
@@ -2555,6 +2565,33 @@ pub fn takeover_notice(state: &State, event: &Event) -> Option<&'static str> {
 		.as_ref()
 		.is_some_and(|call| call.channel == *channel && call.request == *request)
 		.then_some("voice-call-moved-to-another-client")
+}
+
+/// Remaps an unavailable Speakers or Microphone selection to an available device,
+/// preferring the OS default when present and falling back to the first available device.
+fn remap_audio_device(
+	selected: &mut Option<String>,
+	available: &[(String, String)],
+	default_id: Option<&str>,
+) {
+	if let Some(current) = selected.as_deref()
+		&& available.iter().any(|(id, _)| id == current)
+	{
+		return;
+	}
+	let default_available =
+		default_id.filter(|default_id| available.iter().any(|(id, _)| id == default_id));
+	if selected.is_none() {
+		if default_available.is_none()
+			&& let Some((first_id, _)) = available.first()
+		{
+			*selected = Some(first_id.clone());
+		}
+		return;
+	}
+	*selected = default_available
+		.map(str::to_owned)
+		.or_else(|| available.first().map(|(id, _)| id.clone()));
 }
 
 #[cfg(test)]
@@ -3822,5 +3859,43 @@ mod tests {
 			cues.poll_extra(true, owner, true, true, 0, &[peer]),
 			Some(Sound::StreamStarted)
 		);
+	}
+
+	#[test]
+	fn remap_audio_device_replaces_unavailable_selections_with_available_device() {
+		let available = vec![
+			("dev-hdmi".to_owned(), "HDMI Monitor".to_owned()),
+			("dev-realtek".to_owned(), "Realtek Speakers".to_owned()),
+		];
+
+		// Working explicit selection is preserved.
+		let mut selected = Some("dev-hdmi".to_owned());
+		remap_audio_device(&mut selected, &available, Some("dev-realtek"));
+		assert_eq!(selected.as_deref(), Some("dev-hdmi"));
+
+		// Unavailable explicit selection remaps to OS default when available.
+		let mut selected = Some("dev-unplugged".to_owned());
+		remap_audio_device(&mut selected, &available, Some("dev-realtek"));
+		assert_eq!(selected.as_deref(), Some("dev-realtek"));
+
+		// Unavailable explicit selection falls back to first available when no OS default exists.
+		let mut selected = Some("dev-unplugged".to_owned());
+		remap_audio_device(&mut selected, &available, None);
+		assert_eq!(selected.as_deref(), Some("dev-hdmi"));
+
+		// Unavailable explicit selection clears to System default when no devices exist.
+		let mut selected = Some("dev-unplugged".to_owned());
+		remap_audio_device(&mut selected, &[], None);
+		assert_eq!(selected, None);
+
+		// System default stays None when an OS default exists.
+		let mut selected = None;
+		remap_audio_device(&mut selected, &available, Some("dev-realtek"));
+		assert_eq!(selected, None);
+
+		// System default remaps to the first available device when the OS reports no default.
+		let mut selected = None;
+		remap_audio_device(&mut selected, &available, None);
+		assert_eq!(selected.as_deref(), Some("dev-hdmi"));
 	}
 }

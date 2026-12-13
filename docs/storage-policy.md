@@ -2311,21 +2311,20 @@ PCM and pending plays; blocking decoders check cancellation between packets. Ano
 reads never receive the API session. Playback speed processing has a bounded grain/search
 window and operates on the decoder worker, outside rendering and device callbacks.
 
-## Independent media output (October 17, 2026)
+## Media output routing (updated December 13, 2026)
 
-The optional media output device ID joins device-local application preferences,
-bounded to 1,024 bytes and the existing 16 KiB preference record. It survives logout
-and restart; demo changes remain in memory. Attachment audio/video workers take
-one selected ID per playback request. A watched-stream routing worker retains at
-most eight mono 20 ms frames (30,720 bytes), one stereo output ring of at most
-2,880 sample pairs (23,040 bytes), and one frame being processed (3,840 bytes).
-The media callback and native driver buffers are additional. There is one worker
-per explicit watched stream, replaced and stopped with its owning watch context.
-A retiring worker must finish native output teardown before the next worker starts;
-rapid watch switches cannot accumulate output workers. Each drain pass examines
-at most eight frames even if incoming packets continue refilling the channel.
-Mute/deafen, device changes and stop clear the pending PCM; nothing is persisted,
-recorded, logged or sent anywhere beyond existing Discord transports.
+Attachment audio/video playback, inline video embeds, voice-message reviews, and
+watched screen-share streams use the existing device-local `voice_output`
+(**Speakers**) preference rather than a separate media-output selector. The legacy
+`media_output` field remains in `AppPreferences` (bounded to 1,024 bytes within the
+16 KiB preference record) solely for backward-compatible deserialization of older
+saved settings; it is ignored on load and cleared to `None` when preferences are
+saved. Attachment audio/video workers take the current `voice_output` selection per
+playback request and fall back to the OS default or first working available output
+device if unavailable. Watched-stream audio forwards through the bounded worker
+(eight mono 20 ms frames / 30,720 bytes) into the active call's Speakers mix;
+mute/deafen and stop clear pending PCM, and nothing is persisted, recorded, logged,
+or sent beyond existing Discord transports.
 
 ### Watched-stream synchronization metadata (October 17, 2026)
 

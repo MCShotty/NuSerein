@@ -46,6 +46,8 @@ pub struct Devices {
 pub struct DeviceList {
 	pub inputs: Vec<(String, String)>,
 	pub outputs: Vec<(String, String)>,
+	pub default_input: Option<String>,
+	pub default_output: Option<String>,
 }
 /// Initializes COM on the calling thread on Windows before CPAL WASAPI device enumeration.
 ///
@@ -86,9 +88,17 @@ pub fn ensure_host_com() {}
 pub fn devices() -> Result<DeviceList, &'static str> {
 	ensure_host_com();
 	let host = cpal::default_host();
+	let default_id = |device: Option<cpal::Device>| {
+		device
+			.and_then(|d| d.id().ok())
+			.map(|id| id.to_string())
+			.filter(|id| id.len() <= 512)
+	};
 	let mut list = DeviceList {
 		inputs: vec![],
 		outputs: vec![],
+		default_input: default_id(host.default_input_device()),
+		default_output: default_id(host.default_output_device()),
 	};
 	for device in host
 		.devices()
@@ -794,35 +804,7 @@ impl Streams {
 		revision: u64,
 		prefer_default: bool,
 	) -> Result<Self, &'static str> {
-		let mut candidates = [
-			settings.clone(),
-			Devices {
-				input: settings.input.clone(),
-				output: None,
-			},
-		];
-		if prefer_default {
-			candidates.rotate_right(1);
-		}
-		let mut attempted = Vec::with_capacity(candidates.len());
-		let mut last_error = "No default audio device is available";
-		for candidate in candidates {
-			if attempted.contains(&candidate) {
-				continue;
-			}
-			attempted.push(candidate.clone());
-			match Self::open(&candidate, gate.clone(), revision) {
-				Ok(streams) => return Ok(streams),
-				Err(error) => last_error = error,
-			}
-			if gate.stopped.load(Ordering::Acquire)
-				|| !gate.ready.load(Ordering::Acquire)
-				|| gate.revision.load(Ordering::Acquire) != revision
-			{
-				break;
-			}
-		}
-		Err(last_error)
+		Self::open(settings, gate, revision, prefer_default)
 	}
 	/// True when the call follows the system default and that default now points elsewhere.
 	fn default_changed(&self, settings: &Devices) -> bool {
@@ -837,31 +819,98 @@ impl Streams {
 			id(self.host.default_input_device())
 		})
 	}
-	fn open(settings: &Devices, gate: Arc<Gate>, revision: u64) -> Result<Self, &'static str> {
-		if gate.stopped.load(Ordering::Acquire)
-			|| !gate.ready.load(Ordering::Acquire)
-			|| gate.revision.load(Ordering::Acquire) != revision
-		{
-			return Err("Call changed before audio devices could open");
-		}
-		let host = cpal::default_host();
-		let output = choose(&host, settings.output.as_deref(), false)?;
-		let output_id = output.id().ok().map(|id| id.to_string());
-		let output_config = config(&output, false)?;
-		let stream_config = output_config.config();
-		#[cfg(target_os = "linux")]
-		let stream_config = {
-			let mut config = stream_config;
-			if host.id() == cpal::HostId::PulseAudio {
-				// Server-default playback buffers add seconds of latency and
-				// desync the echo-cancellation reference from what is heard.
-				config.buffer_size = cpal::BufferSize::Fixed(config.sample_rate / 50);
+	fn open(
+		settings: &Devices,
+		gate: Arc<Gate>,
+		revision: u64,
+		prefer_default: bool,
+	) -> Result<Self, &'static str> {
+		let check_open = || {
+			if gate.stopped.load(Ordering::Acquire)
+				|| !gate.ready.load(Ordering::Acquire)
+				|| gate.revision.load(Ordering::Acquire) != revision
+			{
+				Err("Call changed before audio devices could open")
+			} else {
+				Ok(())
 			}
-			config
 		};
-		let (output_write, output_read) = rtrb::RingBuffer::new(8);
-		let (reference_write, reference_read) = rtrb::RingBuffer::new(8);
-		let render = Playback::new(output_config.sample_rate(), output_read, reference_write);
+		check_open()?;
+		let host = cpal::default_host();
+		#[cfg(target_os = "linux")]
+		let host_id = host.id();
+		let ((output_stream, output_write, reference_read), opened_output_id) =
+			open_device_with_fallback(
+				&host,
+				settings.output.as_deref(),
+				false,
+				prefer_default,
+				check_open,
+				|output| {
+					let output_config = config(output, false)?;
+					let stream_config = output_config.config();
+					#[cfg(target_os = "linux")]
+					let stream_config = {
+						let mut config = stream_config;
+						if host_id == cpal::HostId::PulseAudio {
+							// Server-default playback buffers add seconds of latency and
+							// desync the echo-cancellation reference from what is heard.
+							config.buffer_size = cpal::BufferSize::Fixed(config.sample_rate / 50);
+						}
+						config
+					};
+					let (output_write, output_read) = rtrb::RingBuffer::new(8);
+					let (reference_write, reference_read) = rtrb::RingBuffer::new(8);
+					let render =
+						Playback::new(output_config.sample_rate(), output_read, reference_write);
+					let stream = match output_config.sample_format() {
+						cpal::SampleFormat::F32 => output_stream::<f32>(
+							output,
+							&stream_config,
+							render,
+							gate.clone(),
+							revision,
+						),
+						cpal::SampleFormat::I16 => output_stream::<i16>(
+							output,
+							&stream_config,
+							render,
+							gate.clone(),
+							revision,
+						),
+						cpal::SampleFormat::I32 => output_stream::<i32>(
+							output,
+							&stream_config,
+							render,
+							gate.clone(),
+							revision,
+						),
+						cpal::SampleFormat::U16 => output_stream::<u16>(
+							output,
+							&stream_config,
+							render,
+							gate.clone(),
+							revision,
+						),
+						_ => Err("Speaker sample format is not supported"),
+					}?;
+					if !gate.ready.load(Ordering::Acquire)
+						|| gate.stopped.load(Ordering::Acquire)
+						|| gate.revision.load(Ordering::Acquire) != revision
+					{
+						return Err("Call ended before audio devices were ready");
+					}
+					stream
+						.play()
+						.map_err(|_| "Could not start speaker playback")?;
+					Ok((stream, output_write, reference_read))
+				},
+			)?;
+		let output_id = host
+			.default_output_device()
+			.and_then(|d| d.id().ok())
+			.map(|id| id.to_string())
+			.or(opened_output_id);
 		let (input_stream, input_read, input_id, input_failed) =
 			if gate.input_enabled.load(Ordering::Acquire) {
 				match gate.open_input(revision, || {
@@ -874,30 +923,12 @@ impl Streams {
 				gate.clear_input_failure(revision);
 				(None, rtrb::RingBuffer::new(8).1, None, false)
 			};
-		let output_stream = match output_config.sample_format() {
-			cpal::SampleFormat::F32 => {
-				output_stream::<f32>(&output, &stream_config, render, gate.clone(), revision)
-			}
-			cpal::SampleFormat::I16 => {
-				output_stream::<i16>(&output, &stream_config, render, gate.clone(), revision)
-			}
-			cpal::SampleFormat::I32 => {
-				output_stream::<i32>(&output, &stream_config, render, gate.clone(), revision)
-			}
-			cpal::SampleFormat::U16 => {
-				output_stream::<u16>(&output, &stream_config, render, gate.clone(), revision)
-			}
-			_ => Err("Speaker sample format is not supported"),
-		}?;
 		if !gate.ready.load(Ordering::Acquire)
 			|| gate.stopped.load(Ordering::Acquire)
 			|| gate.revision.load(Ordering::Acquire) != revision
 		{
 			return Err("Call ended before audio devices were ready");
 		}
-		output_stream
-			.play()
-			.map_err(|_| "Could not start speaker playback")?;
 		if input_failed {
 			gate.input_failed_revision
 				.fetch_max(revision, Ordering::AcqRel);
@@ -954,63 +985,181 @@ fn open_input_stream(
 	#[cfg(target_os = "macos")]
 	permission_macos::authorize(gate, revision)?;
 	gate.check_input_open(revision)?;
-	let input = choose(host, settings.input.as_deref(), true)?;
-	let input_id = input.id().ok().map(|id| id.to_string());
-	let input_config = config(&input, true)?;
-	let stream_config = input_config.config();
 	#[cfg(target_os = "linux")]
-	let stream_config = {
-		let mut config = stream_config;
-		if host.id() == cpal::HostId::PulseAudio {
-			// Server-default record fragments can exceed our 160 ms ring. An
-			// overrun resets and drains it, repeatedly discarding captured speech.
-			config.buffer_size = cpal::BufferSize::Fixed(config.sample_rate / 50);
-		}
-		config
-	};
-	let (input_write, input_read) = rtrb::RingBuffer::new(8);
-	let capture = Capture::new(input_config.sample_rate(), input_write);
-	gate.check_input_open(revision)?;
-	let stream = match input_config.sample_format() {
-		cpal::SampleFormat::F32 => {
-			input_stream::<f32>(&input, &stream_config, capture, gate.clone(), revision)
-		}
-		cpal::SampleFormat::I16 => {
-			input_stream::<i16>(&input, &stream_config, capture, gate.clone(), revision)
-		}
-		cpal::SampleFormat::I32 => {
-			input_stream::<i32>(&input, &stream_config, capture, gate.clone(), revision)
-		}
-		cpal::SampleFormat::U16 => {
-			input_stream::<u16>(&input, &stream_config, capture, gate.clone(), revision)
-		}
-		_ => Err("Microphone sample format is not supported"),
-	}?;
-	gate.check_input_open(revision)?;
-	stream
-		.play()
-		.map_err(|_| "Could not start microphone; check system microphone permission")?;
-	gate.check_input_open(revision)?;
+	let host_id = host.id();
+	let ((stream, input_read), opened_input_id) = open_device_with_fallback(
+		host,
+		settings.input.as_deref(),
+		true,
+		false,
+		|| gate.check_input_open(revision),
+		|input| {
+			let input_config = config(input, true)?;
+			let stream_config = input_config.config();
+			#[cfg(target_os = "linux")]
+			let stream_config = {
+				let mut config = stream_config;
+				if host_id == cpal::HostId::PulseAudio {
+					// Server-default record fragments can exceed our 160 ms ring. An
+					// overrun resets and drains it, repeatedly discarding captured speech.
+					config.buffer_size = cpal::BufferSize::Fixed(config.sample_rate / 50);
+				}
+				config
+			};
+			let (input_write, input_read) = rtrb::RingBuffer::new(8);
+			let capture = Capture::new(input_config.sample_rate(), input_write);
+			gate.check_input_open(revision)?;
+			let stream = match input_config.sample_format() {
+				cpal::SampleFormat::F32 => {
+					input_stream::<f32>(input, &stream_config, capture, gate.clone(), revision)
+				}
+				cpal::SampleFormat::I16 => {
+					input_stream::<i16>(input, &stream_config, capture, gate.clone(), revision)
+				}
+				cpal::SampleFormat::I32 => {
+					input_stream::<i32>(input, &stream_config, capture, gate.clone(), revision)
+				}
+				cpal::SampleFormat::U16 => {
+					input_stream::<u16>(input, &stream_config, capture, gate.clone(), revision)
+				}
+				_ => Err("Microphone sample format is not supported"),
+			}?;
+			gate.check_input_open(revision)?;
+			stream
+				.play()
+				.map_err(|_| "Could not start microphone; check system microphone permission")?;
+			gate.check_input_open(revision)?;
+			Ok((stream, input_read))
+		},
+	)?;
+	let input_id = host
+		.default_input_device()
+		.and_then(|d| d.id().ok())
+		.map(|id| id.to_string())
+		.or(opened_input_id);
 	Ok((stream, input_read, input_id))
 }
-fn choose(host: &cpal::Host, id: Option<&str>, input: bool) -> Result<cpal::Device, &'static str> {
-	ensure_host_com();
-	if let Some(id) = id {
-		let id = id.parse().map_err(|_| "Invalid audio device selection")?;
-		if let Some(device) = host.device_by_id(&id) {
-			return Ok(device);
-		}
-		if input {
-			return Err("Selected microphone is unavailable");
-		}
-	}
-	// Keep the preference, but use the default while the selected device is absent.
+fn supports_direction(device: &cpal::Device, input: bool) -> bool {
 	if input {
-		host.default_input_device()
+		device.supports_input()
 	} else {
-		host.default_output_device()
+		device.supports_output()
 	}
-	.ok_or("No default audio device is available")
+}
+fn open_device_with_fallback<T>(
+	host: &cpal::Host,
+	selected: Option<&str>,
+	input: bool,
+	prefer_default: bool,
+	still_valid: impl Fn() -> Result<(), &'static str>,
+	open: impl FnMut(&cpal::Device) -> Result<T, &'static str>,
+) -> Result<(T, Option<String>), &'static str> {
+	ensure_host_com();
+	open_from_candidates(
+		selected,
+		prefer_default,
+		if input {
+			"No microphone device is available"
+		} else {
+			"No speaker device is available"
+		},
+		still_valid,
+		|selected| {
+			let parsed = selected.parse().ok()?;
+			host.device_by_id(&parsed)
+				.filter(|device| supports_direction(device, input))
+		},
+		|| {
+			if input {
+				host.default_input_device()
+			} else {
+				host.default_output_device()
+			}
+			.filter(|device| supports_direction(device, input))
+		},
+		|| {
+			host.devices()
+				.ok()
+				.into_iter()
+				.flatten()
+				.take(64)
+				.filter(|device| supports_direction(device, input))
+				.collect()
+		},
+		|device| device.id().ok().map(|id| id.to_string()),
+		open,
+	)
+}
+#[allow(clippy::too_many_arguments)]
+fn open_from_candidates<D, T>(
+	selected: Option<&str>,
+	prefer_default: bool,
+	empty_error: &'static str,
+	still_valid: impl Fn() -> Result<(), &'static str>,
+	lookup_selected: impl FnOnce(&str) -> Option<D>,
+	lookup_default: impl FnOnce() -> Option<D>,
+	enumerate: impl FnOnce() -> Vec<D>,
+	device_id: impl Fn(&D) -> Option<String>,
+	mut open: impl FnMut(&D) -> Result<T, &'static str>,
+) -> Result<(T, Option<String>), &'static str> {
+	still_valid()?;
+	let mut tried_ids = Vec::<String>::with_capacity(16);
+	let mut attempts = 0usize;
+	let mut last_error = None;
+	let mut try_device = |device: D| -> Result<Option<(T, Option<String>)>, &'static str> {
+		still_valid()?;
+		if attempts >= 16 {
+			return Ok(None);
+		}
+		let id = device_id(&device);
+		if let Some(id) = &id {
+			if tried_ids.iter().any(|seen| seen == id) {
+				return Ok(None);
+			}
+			tried_ids.push(id.clone());
+		}
+		attempts += 1;
+		match open(&device) {
+			Ok(value) => Ok(Some((value, id))),
+			Err(error) => {
+				still_valid()?;
+				last_error = Some(error);
+				Ok(None)
+			}
+		}
+	};
+	let selected = selected.filter(|id| id.len() <= 1024);
+	if prefer_default {
+		if let Some(device) = lookup_default()
+			&& let Some(opened) = try_device(device)?
+		{
+			return Ok(opened);
+		}
+		if let Some(selected) = selected
+			&& let Some(device) = lookup_selected(selected)
+			&& let Some(opened) = try_device(device)?
+		{
+			return Ok(opened);
+		}
+	} else {
+		if let Some(selected) = selected
+			&& let Some(device) = lookup_selected(selected)
+			&& let Some(opened) = try_device(device)?
+		{
+			return Ok(opened);
+		}
+		if let Some(device) = lookup_default()
+			&& let Some(opened) = try_device(device)?
+		{
+			return Ok(opened);
+		}
+	}
+	for device in enumerate() {
+		if let Some(opened) = try_device(device)? {
+			return Ok(opened);
+		}
+	}
+	Err(last_error.unwrap_or(empty_error))
 }
 fn config(device: &cpal::Device, input: bool) -> Result<cpal::SupportedStreamConfig, &'static str> {
 	let supported: Vec<_> = if input {
@@ -2000,6 +2149,144 @@ mod tests {
 		gate.clear_input_failure(revision);
 		assert_eq!(gate.input_failed_revision.load(Ordering::Acquire), newer);
 		assert!(audio.microphone_unavailable());
+	}
+
+	#[test]
+	fn unavailable_or_failing_speaker_and_mic_fall_back_to_available_device() {
+		// Explicit device succeeds directly without touching default or enumeration.
+		let opened = open_from_candidates(
+			Some("mic-1"),
+			false,
+			"empty",
+			|| Ok(()),
+			|id| (id == "mic-1").then_some("mic-1"),
+			|| panic!("default should not be queried when selected opens"),
+			|| panic!("enumeration should not run when selected opens"),
+			|d| Some((*d).to_owned()),
+			|d| Ok(*d),
+		);
+		assert_eq!(opened, Ok(("mic-1", Some("mic-1".to_owned()))));
+
+		// Missing or oversized selection falls back to default.
+		let opened = open_from_candidates(
+			Some("missing-mic"),
+			false,
+			"empty",
+			|| Ok(()),
+			|_| None::<&str>,
+			|| Some("default-mic"),
+			|| panic!("enumeration should not run when default opens"),
+			|d| Some((*d).to_owned()),
+			|d| Ok(*d),
+		);
+		assert_eq!(opened, Ok(("default-mic", Some("default-mic".to_owned()))));
+
+		let oversized = "x".repeat(1025);
+		let opened = open_from_candidates(
+			Some(&oversized),
+			false,
+			"empty",
+			|| Ok(()),
+			|_| panic!("oversized ID should not reach lookup"),
+			|| None::<&str>,
+			|| vec!["fallback-1"],
+			|d| Some((*d).to_owned()),
+			|d| Ok(*d),
+		);
+		assert_eq!(opened, Ok(("fallback-1", Some("fallback-1".to_owned()))));
+
+		// Failing selected + failing default deduplicate and fall back to first working enumerated device.
+		let mut attempts = Vec::new();
+		let opened = open_from_candidates(
+			Some("broken-selected"),
+			false,
+			"empty",
+			|| Ok(()),
+			|_| Some("broken-selected"),
+			|| Some("broken-default"),
+			|| vec!["broken-selected", "broken-default", "working-device"],
+			|d| Some((*d).to_owned()),
+			|d| {
+				attempts.push(*d);
+				if *d == "working-device" {
+					Ok(*d)
+				} else {
+					Err("device failed")
+				}
+			},
+		);
+		assert_eq!(
+			opened,
+			Ok(("working-device", Some("working-device".to_owned())))
+		);
+		assert_eq!(
+			attempts,
+			vec!["broken-selected", "broken-default", "working-device"]
+		);
+
+		// prefer_default tries default before explicit selection.
+		let mut order = Vec::new();
+		let opened = open_from_candidates(
+			Some("selected-ok"),
+			true,
+			"empty",
+			|| Ok(()),
+			|_| Some("selected-ok"),
+			|| Some("broken-default"),
+			|| vec!["other"],
+			|d| Some((*d).to_owned()),
+			|d| {
+				order.push(*d);
+				if *d == "selected-ok" {
+					Ok(*d)
+				} else {
+					Err("default failed")
+				}
+			},
+		);
+		assert_eq!(opened, Ok(("selected-ok", Some("selected-ok".to_owned()))));
+		assert_eq!(order, vec!["broken-default", "selected-ok"]);
+
+		// Cancellation aborts fallback immediately without trying further devices.
+		let cancelled = std::cell::Cell::new(false);
+		let mut tried = Vec::new();
+		let aborted = open_from_candidates::<&str, &str>(
+			Some("first"),
+			false,
+			"empty",
+			|| {
+				if cancelled.get() {
+					Err("cancelled")
+				} else {
+					Ok(())
+				}
+			},
+			|_| Some("first"),
+			|| Some("second"),
+			|| vec!["third"],
+			|d| Some((*d).to_owned()),
+			|d| {
+				tried.push(*d);
+				cancelled.set(true);
+				Err("open failed")
+			},
+		);
+		assert_eq!(aborted, Err("cancelled"));
+		assert_eq!(tried, vec!["first"]);
+
+		// No available devices returns the empty error.
+		let none = open_from_candidates::<&str, &str>(
+			Some("missing"),
+			false,
+			"No microphone device is available",
+			|| Ok(()),
+			|_| None,
+			|| None,
+			Vec::new,
+			|d| Some((*d).to_owned()),
+			|d| Ok(*d),
+		);
+		assert_eq!(none, Err("No microphone device is available"));
 	}
 
 	#[cfg(target_os = "windows")]

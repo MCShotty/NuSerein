@@ -234,7 +234,7 @@ impl Watch {
 			ui.voice_stream_volume()
 		};
 		if let Some(output) = &self.output {
-			output.configure(&ui.media_output, effective_volume, deafened);
+			output.configure(&None, effective_volume, deafened);
 			// Report device failure independently of the video/transport status below.
 		}
 		let current = self.context();
@@ -320,7 +320,7 @@ impl Watch {
 			let audio = match audio {
 				Some(fallback) => match crate::media_output::StreamRoute::new(fallback) {
 					Ok(route) => {
-						route.configure(&ui.media_output, effective_volume, deafened);
+						route.configure(&None, effective_volume, deafened);
 						let sender = route.sender.clone();
 						self.output = Some(route);
 						Some(sender)

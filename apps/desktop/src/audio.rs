@@ -158,7 +158,7 @@ impl Audio {
 		)
 	}
 	/// Explicit listening in the recorder's Review phase. Shares the bounded decoder
-	/// and selected media output; no URL, temporary file or microphone is involved.
+	/// and selected speaker output; no URL, temporary file or microphone is involved.
 	pub fn start_review(
 		&mut self,
 		bytes: Arc<[u8]>,

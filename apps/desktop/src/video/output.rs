@@ -124,40 +124,49 @@ pub fn open(
 	}
 	let revision = controls.revision.load(Ordering::Acquire);
 	let host = cpal::default_host();
-	let device = crate::media_output::choose(&host, selected)?;
-	let supported = device
-		.default_output_config()
-		.map_err(|_| "Audio output unavailable")?;
-	let config = crate::audio::playback_config(host.id(), supported.config());
-	if !(1..=8).contains(&config.channels) || !(8000..=192000).contains(&config.sample_rate) {
-		return Err("Unsupported audio output format");
-	}
-	let (producer, frames) = rtrb::RingBuffer::new(capacity.clamp(960, rate as usize));
-	controls.position.store(0, Ordering::Release);
-	let playback = Playback {
-		frames,
-		current: None,
-		phase: 0.0,
-		read_frames: 0,
-		rate,
-		revision,
-		controls,
-	};
-	let stream = match supported.sample_format() {
-		cpal::SampleFormat::F32 => output::<f32>(&device, &config, playback),
-		cpal::SampleFormat::I16 => output::<i16>(&device, &config, playback),
-		cpal::SampleFormat::I32 => output::<i32>(&device, &config, playback),
-		cpal::SampleFormat::U16 => output::<u16>(&device, &config, playback),
-		_ => return Err("Unsupported audio output format"),
-	}
-	.map_err(|_| "Audio output unavailable")?;
-	stream.play().map_err(|_| "Could not start audio output")?;
-	Ok(Output {
-		producer,
-		_stream: Some(stream),
-		#[cfg(test)]
-		_synthetic: None,
-	})
+	let host_id = host.id();
+	let capacity = capacity.clamp(960, rate as usize);
+	crate::media_output::open_output_device(
+		&host,
+		selected,
+		|| !controls.cancelled.load(Ordering::Acquire),
+		|device| {
+			let supported = device
+				.default_output_config()
+				.map_err(|_| "Audio output unavailable")?;
+			let config = crate::audio::playback_config(host_id, supported.config());
+			if !(1..=8).contains(&config.channels) || !(8000..=192000).contains(&config.sample_rate)
+			{
+				return Err("Unsupported audio output format");
+			}
+			let (producer, frames) = rtrb::RingBuffer::new(capacity);
+			controls.position.store(0, Ordering::Release);
+			let playback = Playback {
+				frames,
+				current: None,
+				phase: 0.0,
+				read_frames: 0,
+				rate,
+				revision,
+				controls: controls.clone(),
+			};
+			let stream = match supported.sample_format() {
+				cpal::SampleFormat::F32 => output::<f32>(device, &config, playback),
+				cpal::SampleFormat::I16 => output::<i16>(device, &config, playback),
+				cpal::SampleFormat::I32 => output::<i32>(device, &config, playback),
+				cpal::SampleFormat::U16 => output::<u16>(device, &config, playback),
+				_ => return Err("Unsupported audio output format"),
+			}
+			.map_err(|_| "Audio output unavailable")?;
+			stream.play().map_err(|_| "Could not start audio output")?;
+			Ok(Output {
+				producer,
+				_stream: Some(stream),
+				#[cfg(test)]
+				_synthetic: None,
+			})
+		},
+	)
 }
 fn output<T: cpal::SizedSample + cpal::FromSample<f32>>(
 	device: &cpal::Device,
