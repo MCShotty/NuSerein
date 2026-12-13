@@ -27,8 +27,8 @@ mod view;
 pub use audio::{AudioCommand, AudioState, AudioUi};
 mod video;
 pub use video::{
-	MediaView, VideoCommand, VideoState, VideoUi, embedded_video_candidates, embedded_video_url,
-	social_video_page,
+	MediaView, VideoCommand, VideoState, VideoUi, embedded_video_candidates,
+	embedded_video_redirect_url, embedded_video_url, social_video_page,
 };
 mod attachments;
 pub use attachments::MAX_TEXT_PREVIEW_BYTES;
