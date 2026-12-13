@@ -3552,6 +3552,52 @@ pub fn notice(ui: &mut egui::Ui, level: Level, text: &str) {
 		});
 }
 
+/// Tinted callout with an explicit close button so persistent non-blocking warnings can be dismissed.
+pub fn dismissible_notice(
+	ui: &mut egui::Ui,
+	level: Level,
+	text: &str,
+	dismiss_label: &str,
+) -> bool {
+	let text = crate::i18n::translate_if_key(text);
+	let dismiss_label = crate::i18n::translate_if_key(dismiss_label);
+	let colors = palette(ui);
+	let (tint, icon) = match level {
+		Level::Info => (colors.accent, crate::icons::Icon::Help),
+		Level::Success => (colors.positive, crate::icons::Icon::Check),
+		Level::Warning => (colors.warning, crate::icons::Icon::ShieldWarning),
+		Level::Error => (colors.danger, crate::icons::Icon::ShieldWarning),
+	};
+	let mut dismissed = false;
+	egui::Frame::new()
+		.fill(tint.gamma_multiply(0.13))
+		.stroke(Stroke::new(1.0, tint.gamma_multiply(0.45)))
+		.corner_radius(8)
+		.inner_margin(egui::Margin::symmetric(12, 10))
+		.show(ui, |ui| {
+			ui.set_width(ui.available_width());
+			ui.horizontal_top(|ui| {
+				ui.spacing_mut().item_spacing.x = 8.0;
+				let (rect, _) =
+					ui.allocate_exact_size(egui::Vec2::splat(16.0), egui::Sense::hover());
+				crate::icons::paint(ui.painter(), icon, rect, tint);
+				ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+					ui.spacing_mut().item_spacing.x = 6.0;
+					dismissed =
+						crate::icons::button(ui, crate::icons::Icon::Close, 20.0, &dismiss_label)
+							.clicked();
+					ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
+						ui.add(
+							egui::Label::new(RichText::new(text).size(13.0).color(colors.text))
+								.wrap(),
+						);
+					});
+				});
+			});
+		});
+	dismissed
+}
+
 /// Compact neutral callout banner for explaining why a settings section or action is unavailable.
 pub fn notice_banner(ui: &mut egui::Ui, text: &str) {
 	let text = crate::i18n::translate_if_key(text);

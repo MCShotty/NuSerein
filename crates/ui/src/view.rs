@@ -90,6 +90,9 @@ impl MessagingUi {
 		if std::mem::take(&mut self.clear_selection_cache) {
 			crate::select::clear(ui.ctx());
 		}
+		if !self.voice_microphone_unavailable {
+			self.voice_microphone_notice_dismissed = false;
+		}
 		self.retire_watch_mute(state);
 		self.retire_menu_paste(state);
 		self.sync_spam_review(state);

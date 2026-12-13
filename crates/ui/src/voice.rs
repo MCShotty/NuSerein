@@ -4580,7 +4580,7 @@ impl MessagingUi {
 				);
 			}
 		});
-		if self.voice_microphone_unavailable {
+		if self.voice_microphone_unavailable && !self.voice_microphone_notice_dismissed {
 			ui.label(
 				RichText::new(crate::i18n::translate(
 					"voice-voice-popup-content-microphone-unavailable-a-choose-another-input-you-are-still-connected",
@@ -5505,14 +5505,15 @@ impl MessagingUi {
 				);
 			}
 		});
-		if self.voice_microphone_unavailable {
-			design::notice(
+		if self.voice_microphone_unavailable
+			&& !self.voice_microphone_notice_dismissed
+			&& design::dismissible_notice(
 				ui,
 				design::Level::Warning,
-				&crate::i18n::translate(
-					"voice-voice-audio-controls-microphone-unavailable-a-choose-another-input-you-are-still-connected",
-				),
-			);
+				"voice-voice-audio-controls-microphone-unavailable-a-choose-another-input-you-are-still-connected",
+				"toasts-show-dismiss",
+			) {
+			self.voice_microphone_notice_dismissed = true;
 		}
 	}
 
@@ -7891,13 +7892,17 @@ impl MessagingUi {
 			.show(ui, |ui| {
 				ui.set_width(ui.available_width());
 				ui.spacing_mut().item_spacing.y = 8.0;
-				if self.voice_microphone_unavailable {
-					design::notice(
+				if self.voice_microphone_unavailable && !self.voice_microphone_notice_dismissed {
+					if design::dismissible_notice(
 						ui,
 						design::Level::Warning,
 						"voice-voice-card-section-microphone-unavailable-a-still-connected-choose-another-input-in-audio",
-					);
-					if self.voice_available
+						"toasts-show-dismiss",
+					) {
+						self.voice_microphone_notice_dismissed = true;
+					}
+					if !self.voice_microphone_notice_dismissed
+						&& self.voice_available
 						&& design::text_action(ui, "voice-popout-choose-input").clicked()
 					{
 						self.open_voice_settings();
@@ -13680,5 +13685,138 @@ mod tests {
 			ui.screen.selected,
 			Some(client_core::screen::SourceId::Window(7))
 		);
+	}
+
+	#[test]
+	fn microphone_unavailable_warning_can_be_dismissed_and_resets_after_recovery() {
+		use crate::test_ui::logical_text as labels;
+		let mut state = test_support::voice_demo_state();
+		let mut view = MessagingUi {
+			voice_available: true,
+			voice_microphone_unavailable: true,
+			..MessagingUi::default()
+		};
+		let ctx = egui::Context::default();
+		ctx.enable_accesskit();
+		crate::design::apply(&ctx);
+		let warning_text = crate::i18n::translate(
+			"voice-voice-card-section-microphone-unavailable-a-still-connected-choose-another-input-in-audio",
+		);
+		let dismiss_label = crate::i18n::translate("toasts-show-dismiss");
+		let choose_input = crate::i18n::translate("voice-popout-choose-input");
+		let render = |view: &mut MessagingUi, state: &mut State, events: Vec<egui::Event>| {
+			let mut commands = Vec::new();
+			let mut output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(260.0, 260.0),
+					)),
+					events,
+					..Default::default()
+				},
+				|ui| {
+					egui::CentralPanel::default().show(ui, |ui| {
+						view.voice_card_section(ui, state, &mut commands);
+					});
+				},
+			);
+			output.textures_delta.clear();
+			let mut text = Vec::new();
+			for shape in &output.shapes {
+				labels(&shape.shape, &mut text);
+			}
+			let dismiss_rect = output
+				.platform_output
+				.accesskit_update
+				.as_ref()
+				.and_then(|update| {
+					update.nodes.iter().find_map(|(_, node)| {
+						(node.label() == Some(dismiss_label.as_str()))
+							.then(|| node.bounds())
+							.flatten()
+					})
+				})
+				.map(|bounds| {
+					egui::Rect::from_min_max(
+						egui::pos2(bounds.x0 as f32, bounds.y0 as f32),
+						egui::pos2(bounds.x1 as f32, bounds.y1 as f32),
+					)
+				});
+			(text, dismiss_rect)
+		};
+
+		let (text, dismiss_rect) = render(&mut view, &mut state, vec![]);
+		assert!(
+			text.iter()
+				.any(|(value, _)| value.contains(warning_text.as_str())),
+			"microphone unavailable warning should initially be visible: {text:?}"
+		);
+		assert!(
+			text.iter().any(|(value, _)| value == &choose_input),
+			"choose input action should accompany the warning"
+		);
+		let center = dismiss_rect
+			.expect("dismiss button should be exposed with accessible label")
+			.center();
+		for pressed in [true, false] {
+			let _ = render(
+				&mut view,
+				&mut state,
+				vec![
+					egui::Event::PointerMoved(center),
+					egui::Event::PointerButton {
+						pos: center,
+						button: egui::PointerButton::Primary,
+						pressed,
+						modifiers: egui::Modifiers::NONE,
+					},
+				],
+			);
+		}
+		assert!(view.voice_microphone_notice_dismissed);
+
+		let (after_text, after_dismiss) = render(&mut view, &mut state, vec![]);
+		assert!(
+			!after_text
+				.iter()
+				.any(|(value, _)| value.contains(warning_text.as_str())),
+			"dismissed warning should stay hidden while outage continues"
+		);
+		assert!(
+			!after_text.iter().any(|(value, _)| value == &choose_input),
+			"choose input action should also hide when warning is dismissed"
+		);
+		assert!(
+			after_dismiss.is_none(),
+			"dismiss button should disappear along with the banner"
+		);
+
+		// Recovery (or ending the call) resets the dismissal so a future outage alerts again.
+		view.voice_microphone_unavailable = false;
+		ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					egui::vec2(1120.0, 760.0),
+				)),
+				..Default::default()
+			},
+			|ui| {
+				let _ = view.show(ui, &mut state);
+			},
+		)
+		.drop_without_applying_deltas();
+		assert!(!view.voice_microphone_notice_dismissed);
+
+		view.voice_microphone_unavailable = true;
+		let (reappeared_text, reappeared_dismiss) = render(&mut view, &mut state, vec![]);
+		assert!(
+			reappeared_text
+				.iter()
+				.any(|(value, _)| value.contains(warning_text.as_str())),
+			"warning should reappear on a subsequent microphone outage"
+		);
+		assert!(reappeared_dismiss.is_some());
 	}
 }
