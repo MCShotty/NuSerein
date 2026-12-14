@@ -5,6 +5,115 @@ use super::{
 	extension_data_events, extension_events, hydrate_cache_result, recovery_draft,
 	user_action_notice, voice,
 };
+use std::time::Instant;
+
+/// Transient Gateway drops shorter than this window stay silent in the UI and keep REST active.
+pub(super) const DISCONNECT_GRACE: Duration = Duration::from_secs(20);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct DisconnectGrace {
+	pending: Option<(u64, Instant)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DisconnectDisposition {
+	Deferred { remaining: Duration },
+	ApplyNow,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ResumeDisposition {
+	Silent,
+	Normal,
+}
+
+impl DisconnectGrace {
+	pub(super) fn is_pending(&self) -> bool {
+		self.pending.is_some()
+	}
+
+	pub(super) fn clear(&mut self) {
+		self.pending = None;
+	}
+
+	pub(super) fn on_disconnected(
+		&mut self,
+		state: &mut client_core::State,
+		generation: u64,
+		now: Instant,
+		fixture_only: bool,
+	) -> DisconnectDisposition {
+		if fixture_only
+			|| state.demo
+			|| state.auth != AuthState::Authenticated
+			|| !state.gateway_connected
+			|| generation != state.generation
+		{
+			self.pending = None;
+			return DisconnectDisposition::ApplyNow;
+		}
+		if let Some((pending_gen, started)) = self.pending
+			&& pending_gen == generation
+		{
+			let elapsed = now.saturating_duration_since(started);
+			if elapsed >= DISCONNECT_GRACE {
+				self.pending = None;
+				return DisconnectDisposition::ApplyNow;
+			}
+			return DisconnectDisposition::Deferred {
+				remaining: DISCONNECT_GRACE - elapsed,
+			};
+		}
+		self.pending = Some((generation, now));
+		state.retire_transient_member_labels();
+		DisconnectDisposition::Deferred {
+			remaining: DISCONNECT_GRACE,
+		}
+	}
+
+	pub(super) fn on_resumed(
+		&mut self,
+		state: &mut client_core::State,
+		generation: u64,
+	) -> ResumeDisposition {
+		if let Some((pending_gen, _)) = self.pending.take()
+			&& pending_gen == generation
+			&& state.generation == generation
+			&& state.auth == AuthState::Authenticated
+			&& state.gateway_connected
+		{
+			state.apply_silent_resume();
+			return ResumeDisposition::Silent;
+		}
+		self.pending = None;
+		ResumeDisposition::Normal
+	}
+
+	pub(super) fn on_ready_or_startup(&mut self) {
+		self.pending = None;
+	}
+
+	pub(super) fn on_resync_or_congestion(&mut self, generation: u64) -> bool {
+		self.pending
+			.take()
+			.is_some_and(|(pending_gen, _)| pending_gen == generation)
+	}
+
+	pub(super) fn poll(&mut self, generation: u64, now: Instant) -> Option<Result<(), Duration>> {
+		let (pending_gen, started) = self.pending?;
+		if pending_gen != generation {
+			self.pending = None;
+			return None;
+		}
+		let elapsed = now.saturating_duration_since(started);
+		if elapsed >= DISCONNECT_GRACE {
+			self.pending = None;
+			Some(Ok(()))
+		} else {
+			Some(Err(DISCONNECT_GRACE - elapsed))
+		}
+	}
+}
 
 impl Desktop {
 	pub(super) fn stop_avatars(&mut self) {
@@ -139,28 +248,38 @@ impl Desktop {
 				ctx.request_repaint();
 			}
 			self.messaging.image_cache_usage = worker.usage();
+			let mut drained = 0usize;
 			for _ in 0..32 {
 				let Some(result) = worker.poll() else {
 					break;
 				};
+				drained += 1;
 				if let Some(error) = result.error {
 					self.cache_error = true;
 					self.cache_status = error;
 				}
-				let stage = result.stage;
-				if stage == avatars::DecodeStage::Settled {
-					self.messaging.accept_avatar_with_failure(
-						ctx,
-						result.key.clone(),
-						result.image,
-						result.failure,
-					);
-					self.messaging
-						.accept_gif_animation(result.key, result.frames);
-				} else {
-					self.messaging
-						.accept_avatar_preview(ctx, result.key, result.image);
+				match result.stage {
+					avatars::DecodeStage::Settled => {
+						self.messaging.accept_avatar_with_failure(
+							ctx,
+							result.key.clone(),
+							result.image,
+							result.failure,
+						);
+						self.messaging
+							.accept_gif_animation(result.key, result.frames);
+					}
+					avatars::DecodeStage::Preview => {
+						self.messaging
+							.accept_avatar_preview(ctx, result.key, result.image);
+					}
+					avatars::DecodeStage::Cancelled => {
+						self.messaging.cancel_avatar_pending(&result.key);
+					}
 				}
+			}
+			if drained == 32 {
+				ctx.request_repaint();
 			}
 		}
 	}
@@ -195,6 +314,8 @@ impl Desktop {
 			&& ctx.input(|input| input.viewport().minimized != Some(true));
 		self.messaging.screen.preview_window_visible = visible;
 		self.voice.set_window_visible(visible);
+		self.voice
+			.set_gateway_grace(self.pending_disconnect.is_pending());
 		if let Some(command) =
 			self.voice
 				.poll(&self.runtime, &mut self.state, &mut self.messaging, ctx)
@@ -765,11 +886,14 @@ impl Desktop {
 		let mut delivery_pressure = false;
 		if let Some(connection) = &mut self.connection {
 			delivery_pressure = connection.events.take_pressure();
-			for _ in 0..client_core::EVENT_SLOTS {
+			for _ in 0..64 {
 				match connection.events.try_recv_epoch() {
 					Ok((event, epoch)) => events.push((event, Some(epoch))),
 					Err(_) => break,
 				}
+			}
+			if connection.has_pending_events() {
+				ctx.request_repaint();
 			}
 			// Collect reliable events first: their preceding typing signals are now queued.
 			// Apply typing first so messages/access changes retire those older signals.
@@ -797,6 +921,7 @@ impl Desktop {
 			}
 		}
 		if delivery_pressure {
+			self.pending_disconnect.clear();
 			self.voice.stop();
 			self.state.apply(Envelope {
 				generation: self.state.generation,
@@ -816,6 +941,7 @@ impl Desktop {
 			}
 		}
 
+		let now = Instant::now();
 		let mut persist_timeline = false;
 		let mut full_window = false;
 		let mut changed_messages = std::collections::BTreeSet::new();
@@ -830,6 +956,50 @@ impl Desktop {
 			}
 			if event.generation != self.state.generation {
 				continue;
+			}
+			match &event.event {
+				Event::Disconnected => {
+					if let DisconnectDisposition::Deferred { remaining } = self
+						.pending_disconnect
+						.on_disconnected(&mut self.state, event.generation, now, self.fixture_only)
+					{
+						self.observe_force_sync_event(&event.event);
+						ctx.request_repaint_after(remaining);
+						continue;
+					}
+				}
+				Event::Resumed => {
+					if self
+						.pending_disconnect
+						.on_resumed(&mut self.state, event.generation)
+						== ResumeDisposition::Silent
+					{
+						if let Some(connection) = &self.connection {
+							connection.gateway_recovered();
+						}
+						if self.state.auth == AuthState::Authenticated
+							&& self.state.selected.is_some_and(|selected| {
+								self.state.channels.iter().any(|channel| {
+									channel.id == selected && channel.supports_text()
+								})
+							}) {
+							let command = self.state.history(None);
+							self.command(command);
+						}
+						continue;
+					}
+				}
+				Event::Startup(_) | Event::Ready { .. } => {
+					self.pending_disconnect.on_ready_or_startup();
+				}
+				Event::Resync
+					if self
+						.pending_disconnect
+						.on_resync_or_congestion(event.generation) =>
+				{
+					self.flush_deferred_disconnect(ctx);
+				}
+				_ => {}
 			}
 			if let Event::GuildRemoved(guild) = &event.event {
 				self.invalidate_cache_scope(cache::Operation::RemoveServer { guild: *guild });
@@ -1276,6 +1446,7 @@ impl Desktop {
 		}
 
 		if let Some(failure) = terminal {
+			self.pending_disconnect.clear();
 			for (setting, scope) in [
 				("SEREIN_MEMBER_DIAGNOSTICS", "members"),
 				("SEREIN_GATEWAY_DIAGNOSTICS", "gateway"),
@@ -1324,6 +1495,11 @@ impl Desktop {
 					credentials::Operation::Forget(None),
 				));
 			}
+		} else if let Some(status) = self.pending_disconnect.poll(self.state.generation, now) {
+			match status {
+				Ok(()) => self.flush_deferred_disconnect(ctx),
+				Err(remaining) => ctx.request_repaint_after(remaining),
+			}
 		}
 		if let Some(login) = &self.login {
 			login.pump();
@@ -1365,6 +1541,36 @@ impl Desktop {
 		if self.login.is_some() {
 			ctx.request_repaint_after(Duration::from_secs(1));
 		}
+	}
+
+	fn flush_deferred_disconnect(&mut self, ctx: &egui::Context) {
+		let envelope = Envelope {
+			generation: self.state.generation,
+			event: Event::Disconnected,
+		};
+		self.observe_force_sync_event(&envelope.event);
+		self.notifications.dismiss();
+		let data_changes = extension_data_events::Changes::capture(&self.state, &envelope);
+		self.extensions.access_changed(&mut self.messaging);
+		if self
+			.member_cache_load
+			.observe_session(self.state.generation, &envelope)
+		{
+			self.member_cache_saved = None;
+			self.member_cache_cleared = Default::default();
+			self.member_cache_search = Default::default();
+		}
+		self.sticker_pack_cache_load
+			.observe_session(self.state.generation, &envelope);
+		self.sticker_pack_cache_save
+			.observe_session(self.state.generation, &envelope);
+		self.server_cache_load
+			.observe_session(self.state.generation, &envelope);
+		self.state.apply(envelope);
+		self.expression_cache = Default::default();
+		self.extensions.data_changed(data_changes);
+		self.extensions.cancel_stale_message_events(&self.state);
+		ctx.request_repaint();
 	}
 
 	pub(super) fn poll_credentials(&mut self, ctx: &egui::Context) {
@@ -1497,5 +1703,119 @@ impl Desktop {
 				}
 			}
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn live_authenticated_state() -> client_core::State {
+		let mut state = test_support::demo_state();
+		state.demo = false;
+		state.auth = AuthState::Authenticated;
+		state.gateway_connected = true;
+		state.freshness = model::Freshness::Fresh;
+		state.status = "";
+		state
+	}
+
+	#[test]
+	fn transient_disconnect_stays_invisible_under_20s_and_surfaces_after_20s() {
+		let mut state = live_authenticated_state();
+		let generation = state.generation;
+		let mut grace = DisconnectGrace::default();
+		let t0 = Instant::now();
+
+		assert_eq!(
+			grace.on_disconnected(&mut state, generation, t0, false),
+			DisconnectDisposition::Deferred {
+				remaining: DISCONNECT_GRACE,
+			}
+		);
+		assert!(grace.is_pending());
+		assert!(state.gateway_connected);
+		assert_eq!(state.freshness, model::Freshness::Fresh);
+
+		// Repeated retry drops within the 20s window preserve the original timestamp.
+		assert_eq!(
+			grace.on_disconnected(&mut state, generation, t0 + Duration::from_secs(7), false),
+			DisconnectDisposition::Deferred {
+				remaining: Duration::from_secs(13),
+			}
+		);
+		assert_eq!(
+			grace.poll(generation, t0 + Duration::from_secs(19)),
+			Some(Err(Duration::from_secs(1)))
+		);
+		assert!(state.gateway_connected);
+		assert_eq!(state.freshness, model::Freshness::Fresh);
+
+		// At 20 seconds elapsed, the deferred disconnect expires and surfaces to the UI.
+		assert_eq!(grace.poll(generation, t0 + DISCONNECT_GRACE), Some(Ok(())));
+		assert!(!grace.is_pending());
+		state.apply(Envelope {
+			generation,
+			event: Event::Disconnected,
+		});
+		assert!(!state.gateway_connected);
+		assert_eq!(state.freshness, model::Freshness::Stale);
+	}
+
+	#[test]
+	fn resume_within_20s_clears_pending_disconnect_without_stale_banner() {
+		let mut state = live_authenticated_state();
+		let generation = state.generation;
+		let mut grace = DisconnectGrace::default();
+		let t0 = Instant::now();
+
+		assert!(matches!(
+			grace.on_disconnected(&mut state, generation, t0, false),
+			DisconnectDisposition::Deferred { .. }
+		));
+		assert!(grace.is_pending());
+
+		// Resuming at 4 seconds recovers silently with zero Stale banner or lost connection flag.
+		assert_eq!(
+			grace.on_resumed(&mut state, generation),
+			ResumeDisposition::Silent
+		);
+		assert!(!grace.is_pending());
+		assert!(state.gateway_connected);
+		assert_eq!(state.freshness, model::Freshness::Fresh);
+		assert_eq!(state.status, "");
+		assert_eq!(grace.poll(generation, t0 + Duration::from_secs(30)), None);
+	}
+
+	#[test]
+	fn auth_failure_and_congestion_bypass_20s_disconnect_grace() {
+		let mut state = live_authenticated_state();
+		let generation = state.generation;
+		let mut grace = DisconnectGrace::default();
+		let t0 = Instant::now();
+
+		assert!(matches!(
+			grace.on_disconnected(&mut state, generation, t0, false),
+			DisconnectDisposition::Deferred { .. }
+		));
+		// Delivery congestion / Resync flushes the deferred disconnect immediately.
+		assert!(grace.on_resync_or_congestion(generation));
+		assert!(!grace.is_pending());
+		assert!(!grace.on_resync_or_congestion(generation));
+
+		// Unauthenticated / Expired / Challenged states never enter the 20s grace window.
+		state.auth = AuthState::Expired;
+		assert_eq!(
+			grace.on_disconnected(&mut state, generation, t0 + Duration::from_secs(1), false),
+			DisconnectDisposition::ApplyNow
+		);
+		assert!(!grace.is_pending());
+
+		state.auth = AuthState::Challenged;
+		assert_eq!(
+			grace.on_disconnected(&mut state, generation, t0 + Duration::from_secs(2), false),
+			DisconnectDisposition::ApplyNow
+		);
+		assert!(!grace.is_pending());
 	}
 }

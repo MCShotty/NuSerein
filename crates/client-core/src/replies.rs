@@ -2142,7 +2142,7 @@ mod tests {
 				channel,
 				message: message_id,
 				request,
-				result: Ok(()),
+				result: Err(crate::auth::Failure::Ambiguous),
 			}),
 		);
 		let Some(Command::Reactions(R::Read {
@@ -2171,7 +2171,7 @@ mod tests {
 		};
 		assert_eq!(message, message_id);
 		assert_ne!(request, cancelled);
-		assert!(state.reactions.busy());
+		assert!(state.reactions.invalidated(message));
 		apply(
 			&mut state,
 			Event::Reactions(E::Read {
@@ -2181,7 +2181,7 @@ mod tests {
 				result: Ok(vec![]),
 			}),
 		);
-		assert!(state.reactions.busy());
+		assert!(state.reactions.invalidated(message));
 		apply(
 			&mut state,
 			Event::Reactions(E::Read {
@@ -2198,7 +2198,7 @@ mod tests {
 				}]),
 			}),
 		);
-		assert!(!state.reactions.busy());
+		assert!(!state.reactions.invalidated(message));
 	}
 
 	#[test]

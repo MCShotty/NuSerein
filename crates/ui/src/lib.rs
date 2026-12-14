@@ -1585,6 +1585,9 @@ impl MessagingUi {
 	) {
 		self.avatars.accept_preview(ctx, key, image);
 	}
+	pub fn cancel_avatar_pending(&mut self, key: &str) {
+		self.avatars.cancel_pending(key);
+	}
 	pub fn clear(&mut self) {
 		// The native window must not stay in media fullscreen after the account is gone.
 		self.exit_voice_fullscreen();

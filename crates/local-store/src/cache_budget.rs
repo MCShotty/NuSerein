@@ -85,6 +85,10 @@ impl Default for State {
 pub struct CacheBudget {
 	root: PathBuf,
 	limits: Limits,
+	/// Serializes directory scans, evictions, and SQLite reclamation without blocking
+	/// fast in-memory file protection, reservation drops, or usage reads on `state`.
+	/// Lock order: always acquire `maintenance` before `state`, never the reverse.
+	maintenance: Mutex<()>,
 	state: Mutex<State>,
 }
 
@@ -102,25 +106,35 @@ impl CacheReservation {
 	/// Call after the atomic rename succeeds. Consumes the reservation so its delta
 	/// cannot accidentally be committed twice.
 	pub fn commit_file(self, previous: u64, written: u64, artwork: bool) -> io::Result<()> {
-		let mut state = self.budget.state.lock().unwrap_or_else(|e| e.into_inner());
-		if written > self.bytes {
-			state.measured = false;
-			return Err(io::ErrorKind::InvalidInput.into());
-		}
-		if state.inventory != self.inventory {
-			// A maintenance/clear scan may already include this renamed replacement.
-			// Applying its old→new delta again can undercount unrelated files when it
-			// shrank. Reconcile the actual inventory instead of guessing its old charge.
-			self.budget.measure(&mut state)?;
-			return Ok(());
-		}
-		let bytes = if artwork {
-			&mut state.usage.artwork
-		} else {
-			&mut state.usage.media
+		let needs_remeasure = {
+			let mut state = self.budget.state.lock().unwrap_or_else(|e| e.into_inner());
+			if written > self.bytes {
+				state.measured = false;
+				return Err(io::ErrorKind::InvalidInput.into());
+			}
+			if state.inventory != self.inventory {
+				true
+			} else {
+				let bytes = if artwork {
+					&mut state.usage.artwork
+				} else {
+					&mut state.usage.media
+				};
+				*bytes = bytes.saturating_sub(previous).saturating_add(written);
+				update_total(&mut state);
+				false
+			}
 		};
-		*bytes = bytes.saturating_sub(previous).saturating_add(written);
-		update_total(&mut state);
+		if needs_remeasure {
+			// A maintenance/clear scan may already include this renamed replacement.
+			// Reconcile the actual inventory outside `state` to avoid double-counting.
+			let _guard = self
+				.budget
+				.maintenance
+				.lock()
+				.unwrap_or_else(|e| e.into_inner());
+			self.budget.measure_unlocked(&_guard)?;
+		}
 		Ok(())
 	}
 }
@@ -172,6 +186,7 @@ impl CacheBudget {
 		let budget = Arc::new(Self {
 			root: root.to_owned(),
 			limits,
+			maintenance: Mutex::new(()),
 			state: Mutex::new(State::default()),
 		});
 		if limits.ceiling != 0 {
@@ -194,6 +209,27 @@ impl CacheBudget {
 			.lock()
 			.unwrap_or_else(|e| e.into_inner())
 			.retention = retention;
+	}
+	/// Applies an incremental eviction delta from a partition prune without rescanning
+	/// every account's disk cache directory.
+	pub fn record_evicted(&self, bytes: u64, artwork: bool) {
+		if bytes == 0 {
+			return;
+		}
+		let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+		if !state.measured {
+			return;
+		}
+		let category = if artwork {
+			&mut state.usage.artwork
+		} else {
+			&mut state.usage.media
+		};
+		*category = category.saturating_sub(bytes);
+		update_total(&mut state);
+		if state.usage.total <= self.limits.target {
+			state.usage.pressure = false;
+		}
 	}
 	pub fn protect(self: &Arc<Self>, path: &Path) -> io::Result<CacheFileGuard> {
 		if !path.starts_with(self.root.join("avatars")) {
@@ -242,23 +278,44 @@ impl CacheBudget {
 		state.recent.insert(path.to_owned(), Instant::now());
 		state.recent_bytes += charge;
 	}
-	/// Worker-only remeasurement. Directory traversal never follows symlinks.
+	/// Worker-only remeasurement. Directory traversal never follows symlinks and runs
+	/// outside `state` so concurrent cache readers never block on directory walks.
 	pub fn refresh(&self) -> io::Result<CacheUsage> {
-		let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-		self.measure(&mut state)?;
-		Ok(state.usage)
+		let guard = self.maintenance.lock().unwrap_or_else(|e| e.into_inner());
+		self.measure_unlocked(&guard)?;
+		Ok(self.usage())
 	}
 	/// Fast worker-only snapshot after a SQLite transaction. Image commits maintain
 	/// their own inventory; do not rescan the artwork tree for every progress update.
 	pub fn refresh_database(&self) -> io::Result<CacheUsage> {
-		let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-		self.measure_admission(&mut state)?;
-		Ok(state.usage)
+		let guard = self.maintenance.lock().unwrap_or_else(|e| e.into_inner());
+		self.measure_admission_unlocked(&guard)?;
+		Ok(self.usage())
 	}
 	/// Image-worker admission. Database reclamation is requested through cached pressure.
 	pub fn reserve(self: &Arc<Self>, bytes: u64) -> io::Result<CacheReservation> {
+		let measured = self
+			.state
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.measured;
+		if !measured {
+			let guard = self.maintenance.lock().unwrap_or_else(|e| e.into_inner());
+			self.measure_admission_unlocked(&guard)?;
+		} else {
+			let database = self.database_bytes()?;
+			let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+			if state.measured {
+				state.usage.database = database;
+				update_total(&mut state);
+				state.usage.pressure |= state.usage.total >= self.limits.start;
+				return self.admit(&mut state, bytes);
+			}
+			drop(state);
+			let guard = self.maintenance.lock().unwrap_or_else(|e| e.into_inner());
+			self.measure_admission_unlocked(&guard)?;
+		}
 		let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-		self.measure_admission(&mut state)?;
 		self.admit(&mut state, bytes)
 	}
 	/// Storage-worker admission with priority-ordered database reclamation.
@@ -269,11 +326,16 @@ impl CacheBudget {
 		bytes: u64,
 		mut reclaim: impl FnMut(ReclaimStage, u64) -> io::Result<()>,
 	) -> io::Result<CacheReservation> {
-		let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-		self.measure_admission(&mut state)?;
-		if state.usage.total.saturating_add(bytes) >= self.limits.start || state.usage.pressure {
-			self.cleanup(&mut state, bytes, &mut reclaim)?;
+		let guard = self.maintenance.lock().unwrap_or_else(|e| e.into_inner());
+		self.measure_admission_unlocked(&guard)?;
+		let needs_cleanup = {
+			let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+			state.usage.total.saturating_add(bytes) >= self.limits.start || state.usage.pressure
+		};
+		if needs_cleanup {
+			self.cleanup_unlocked(&guard, bytes, &mut reclaim)?;
 		}
+		let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
 		self.admit(&mut state, bytes)
 	}
 	/// Explicit startup/pressure maintenance, run by the serialized storage owner.
@@ -326,20 +388,34 @@ impl CacheBudget {
 		}
 		Ok(bytes)
 	}
-	fn measure_admission(&self, state: &mut State) -> io::Result<()> {
-		if !state.measured {
-			return self.measure(state);
+	fn measure_admission_unlocked(&self, guard: &std::sync::MutexGuard<'_, ()>) -> io::Result<()> {
+		if !self
+			.state
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.measured
+		{
+			return self.measure_unlocked(guard);
 		}
 		// SQLite changes pages and its WAL during a transaction. Four metadata reads
 		// account for that without traversing the image tree for every history page.
-		state.usage.database = self.database_bytes()?;
-		update_total(state);
+		let database = self.database_bytes()?;
+		let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+		if !state.measured {
+			drop(state);
+			return self.measure_unlocked(guard);
+		}
+		state.usage.database = database;
+		update_total(&mut state);
 		state.usage.pressure |= state.usage.total >= self.limits.start;
 		Ok(())
 	}
-	fn measure(&self, state: &mut State) -> io::Result<()> {
+	fn measure_unlocked(&self, _guard: &std::sync::MutexGuard<'_, ()>) -> io::Result<()> {
 		// A failed scan cannot leave an old successful inventory admitting new files.
-		state.measured = false;
+		{
+			let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+			state.measured = false;
+		}
 		let mut usage = CacheUsage {
 			database: self.database_bytes()?,
 			..CacheUsage::default()
@@ -355,6 +431,7 @@ impl CacheBudget {
 			*bytes = bytes.saturating_add(metadata.len());
 			Ok(())
 		})?;
+		let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
 		usage.reserved = state.reserved;
 		usage.total = usage
 			.database
@@ -370,52 +447,62 @@ impl CacheBudget {
 		state.inventory = state.inventory.wrapping_add(1);
 		Ok(())
 	}
-	fn cleanup(
+	fn cleanup_unlocked(
 		&self,
-		state: &mut State,
+		guard: &std::sync::MutexGuard<'_, ()>,
 		reserve: u64,
 		reclaim: &mut impl FnMut(ReclaimStage, u64) -> io::Result<()>,
 	) -> io::Result<()> {
-		self.measure(state)?;
-		let before = state.usage.total;
+		self.measure_unlocked(guard)?;
+		let before = self.usage().total;
 		let target = self.limits.target.saturating_sub(reserve);
 		// Stale temporary/expired files and old history precede reusable recent data.
-		self.evict_files(state, target, Evict::Expired)?;
+		self.evict_files_unlocked(guard, target, Evict::Expired)?;
 		reclaim(
 			ReclaimStage::ExpiredHistory,
-			state.usage.total.saturating_sub(target),
+			self.usage().total.saturating_sub(target),
 		)?;
-		self.measure(state)?;
-		if state.usage.total > target {
-			self.evict_files(state, target, Evict::Media)?;
+		self.measure_unlocked(guard)?;
+		if self.usage().total > target {
+			self.evict_files_unlocked(guard, target, Evict::Media)?;
 		}
-		if state.usage.total > target {
+		if self.usage().total > target {
 			reclaim(
 				ReclaimStage::RecentHistory,
-				state.usage.total.saturating_sub(target),
+				self.usage().total.saturating_sub(target),
 			)?;
-			self.measure(state)?;
+			self.measure_unlocked(guard)?;
 		}
-		if state.usage.total > target {
-			self.evict_files(state, target, Evict::Artwork)?;
+		if self.usage().total > target {
+			self.evict_files_unlocked(guard, target, Evict::Artwork)?;
 		}
-		if state.usage.total > target {
+		if self.usage().total > target {
 			reclaim(
 				ReclaimStage::PresentationHints,
-				state.usage.total.saturating_sub(target),
+				self.usage().total.saturating_sub(target),
 			)?;
-			self.measure(state)?;
+			self.measure_unlocked(guard)?;
 		}
+		let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
 		state.usage.last_cleanup_reclaimed = before.saturating_sub(state.usage.total);
 		state.usage.pressure = state.usage.total > target;
 		Ok(())
 	}
-	fn evict_files(&self, state: &mut State, target: u64, kind: Evict) -> io::Result<()> {
+	fn evict_files_unlocked(
+		&self,
+		guard: &std::sync::MutexGuard<'_, ()>,
+		target: u64,
+		kind: Evict,
+	) -> io::Result<()> {
 		loop {
+			let (retention, active) = {
+				let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+				(state.retention, state.active.clone())
+			};
 			// Only a fixed batch is retained, even for a hostile or very large old cache.
 			let mut oldest = BinaryHeap::new();
 			self.visit_files(|path, metadata, artwork, account| {
-				if file_is_protected(state, path) {
+				if self.is_protected(path) {
 					return Ok(());
 				}
 				let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
@@ -428,16 +515,16 @@ impl CacheBudget {
 						if temporary {
 							age >= Duration::from_secs(86_400)
 						} else {
-							age >= state.retention
+							age >= retention
 						}
 					}
 					Evict::Media => !artwork && !temporary,
 					Evict::Artwork => artwork && !temporary,
 				};
 				if eligible {
-					let active = state.active.as_deref() == Some(account);
+					let is_active = active.as_deref() == Some(account);
 					oldest.push((
-						active,
+						is_active,
 						modified,
 						std::cmp::Reverse(metadata.len()),
 						artwork,
@@ -457,9 +544,14 @@ impl CacheBudget {
 			for (_, _, std::cmp::Reverse(bytes), artwork, temporary, path) in
 				oldest.into_sorted_vec()
 			{
-				match fs::remove_file(path) {
+				// Re-check protection right before unlinking so a reader arriving mid-scan wins.
+				if self.is_protected(&path) {
+					continue;
+				}
+				match fs::remove_file(&path) {
 					Ok(()) => {
 						removed = true;
+						let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
 						let category = if temporary {
 							&mut state.usage.temporary
 						} else if artwork {
@@ -468,7 +560,7 @@ impl CacheBudget {
 							&mut state.usage.media
 						};
 						*category = category.saturating_sub(bytes);
-						update_total(state);
+						update_total(&mut state);
 					}
 					Err(error)
 						if matches!(
@@ -477,12 +569,12 @@ impl CacheBudget {
 						) => {}
 					Err(error) => return Err(error),
 				}
-				if removed && !matches!(kind, Evict::Expired) && state.usage.total <= target {
+				if removed && !matches!(kind, Evict::Expired) && self.usage().total <= target {
 					break;
 				}
 			}
-			self.measure(state)?;
-			if !removed || !matches!(kind, Evict::Expired) && state.usage.total <= target {
+			self.measure_unlocked(guard)?;
+			if !removed || !matches!(kind, Evict::Expired) && self.usage().total <= target {
 				break;
 			}
 		}
@@ -600,6 +692,7 @@ mod tests {
 					start: 900,
 					target: 700,
 				},
+				maintenance: Mutex::new(()),
 				state: Mutex::new(State::default()),
 			});
 			Self { root, budget }
@@ -824,5 +917,34 @@ mod tests {
 				.root
 				.join(format!("avatars/1/{}.png", RECENT_FILES + 15))
 		));
+	}
+
+	#[test]
+	fn cache_budget_readers_do_not_block_on_maintenance_walk() {
+		let fixture = Fixture::new();
+		fixture.file("client.sqlite3", 700);
+		fixture.file("avatars/1/live.png", 250);
+		let path = fixture.root.join("avatars/1/live.png");
+		let budget = fixture.budget.clone();
+		fixture
+			.budget
+			.maintain(|stage, _| {
+				if stage == ReclaimStage::ExpiredHistory {
+					let reader_budget = budget.clone();
+					let reader_path = path.clone();
+					std::thread::spawn(move || {
+						let guard = reader_budget.protect(&reader_path).unwrap();
+						assert!(reader_budget.is_protected(&reader_path));
+						reader_budget.record_file_use(&reader_path);
+						let _ = reader_budget.usage();
+						drop(guard);
+					})
+					.join()
+					.unwrap();
+				}
+				Ok(())
+			})
+			.unwrap();
+		assert!(path.exists());
 	}
 }

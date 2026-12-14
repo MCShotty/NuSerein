@@ -125,12 +125,15 @@ pub(super) struct Cooldowns {
 	pub connection_until: Option<Instant>,
 	deadlines: BTreeMap<(u8, Option<Id>), Instant>,
 	blocked_until: Option<Instant>,
+	/// Preserved across reconnects so rapid reconnects cannot trip Discord's 120/60s Close(4008).
+	sent: VecDeque<Instant>,
 }
 
 struct State {
 	queue: VecDeque<Packet>,
 	bytes: usize,
 	in_flight: bool,
+	pending_flush: bool,
 	serial: u64,
 	subscription_serial: u64,
 	heartbeat_serial: u64,
@@ -148,6 +151,7 @@ impl Default for State {
 			queue: VecDeque::with_capacity(PACKETS),
 			bytes: 0,
 			in_flight: false,
+			pending_flush: false,
 			serial: 0,
 			subscription_serial: 0,
 			heartbeat_serial: 0,
@@ -245,11 +249,28 @@ impl Outgoing {
 			let report = worker_report;
 			let _failure_on_exit = FailureOnExit(report.clone());
 			let mut budget = Budget::new(interval);
-			// Identify/Resume was sent before the writer was installed.
-			budget.sent.push_back(Instant::now());
+			// Seed rolling 60s window from shared Cooldowns and account for Identify/Resume.
+			let now = Instant::now();
+			if let Ok(mut shared) = worker_limits.lock() {
+				while shared
+					.sent
+					.front()
+					.is_some_and(|at| now.saturating_duration_since(*at) >= WINDOW)
+				{
+					shared.sent.pop_front();
+				}
+				shared.sent.push_back(now);
+				while shared.sent.len() > EVENTS {
+					shared.sent.pop_front();
+				}
+				budget.sent.extend(shared.sent.iter().copied());
+			} else {
+				budget.sent.push_back(now);
+			}
 			loop {
 				let notified = worker_wake.notified();
 				let now = Instant::now();
+				let mut flush_only = false;
 				let selected = {
 					let Ok(mut state) = worker_state.lock() else {
 						report.send_modify(|p| p.failed = true);
@@ -299,11 +320,27 @@ impl Outgoing {
 					match next {
 						Some(index) => {
 							state.in_flight = true;
+							state.pending_flush = false;
 							Some(Ok(state.queue.remove(index).unwrap()))
 						}
-						None => deadline.map(Err),
+						None => {
+							if std::mem::take(&mut state.pending_flush) {
+								flush_only = true;
+							}
+							deadline.map(Err)
+						}
 					}
 				};
+				if flush_only {
+					if !matches!(
+						timeout(Duration::from_secs(15), sink.flush()).await,
+						Ok(Ok(()))
+					) {
+						report.send_modify(|p| p.failed = true);
+						return;
+					}
+					continue;
+				}
 				let packet = match selected {
 					Some(Ok(packet)) => packet,
 					Some(Err(at)) => {
@@ -331,13 +368,26 @@ impl Outgoing {
 					};
 					started && sink.flush().await.is_ok()
 				};
-				if !matches!(timeout(Duration::from_secs(5), transmit).await, Ok(true)) {
+				if !matches!(timeout(Duration::from_secs(15), transmit).await, Ok(true)) {
 					report.send_modify(|p| p.failed = true);
 					return;
 				}
 				let sent = Instant::now();
 				if packet.meta.opcode.is_some() {
 					budget.sent.push_back(sent);
+					if let Ok(mut shared) = worker_limits.lock() {
+						while shared
+							.sent
+							.front()
+							.is_some_and(|at| sent.saturating_duration_since(*at) >= WINDOW)
+						{
+							shared.sent.pop_front();
+						}
+						shared.sent.push_back(sent);
+						while shared.sent.len() > EVENTS {
+							shared.sent.pop_front();
+						}
+					}
 				}
 				if let Ok(mut state) = worker_state.lock() {
 					state.bytes = state.bytes.saturating_sub(packet.bytes);
@@ -599,6 +649,14 @@ impl Outgoing {
 			} else {
 				limits.blocked_until = Some(limits.blocked_until.map_or(until, |at| at.max(until)));
 			}
+		}
+		self.wake.notify_one();
+	}
+	/// Requests an immediate sink flush so queued automatic WebSocket Pong frames are not
+	/// stranded until the next read or outgoing packet.
+	pub fn request_flush(&self) {
+		if let Ok(mut state) = self.state.lock() {
+			state.pending_flush = true;
 		}
 		self.wake.notify_one();
 	}

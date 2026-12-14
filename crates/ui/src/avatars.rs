@@ -55,7 +55,8 @@ const EMOJI_TEXTURES: usize = 1024;
 const EMOJI_TEXTURE_BYTES: usize = 16 * 1024 * 1024;
 const TEXTURES: usize = 512;
 const TEXTURE_BYTES: usize = 64 * 1024 * 1024;
-const IDLE_TEXTURES: Duration = Duration::from_secs(60);
+const IDLE_TEXTURES: Duration = Duration::from_secs(180);
+const PENDING_TIMEOUT: Duration = Duration::from_secs(30);
 /// Longest edge for string-keyed artwork: stickers, picker previews, banners and activity art.
 pub const EMBED_EDGE: u32 = 512;
 /// Longest edge for profile frame layers, which span a whole card.
@@ -82,6 +83,8 @@ pub(crate) struct Avatars {
 	sticker_hover_active: bool,
 	/// Hidden cosmetics are neither painted nor requested.
 	pub cosmetics: model::CosmeticPreferences,
+	/// When true (live history refresh pending), skip queuing expired signed Discord URLs.
+	pub defer_expired_media: bool,
 	avatar_animation: bool,
 	animations: HashMap<String, Animation>,
 	no_animations: HashSet<String>,
@@ -107,6 +110,8 @@ pub(crate) struct Avatars {
 	attempts: HashMap<String, (Instant, bool)>,
 	retry_counts: HashMap<String, u8>,
 	requests: Vec<String>,
+	request_cap_hit: bool,
+	next_retry_wakeup: Option<Instant>,
 	media: media::MediaLibrary,
 }
 
@@ -364,13 +369,11 @@ fn animated_emoji_key(id: model::Id, play: bool) -> Option<String> {
 	(play && id.0 != 0).then(|| format!("anim:emoji-{id}"))
 }
 
-fn is_animated_profile_or_avatar_key(key: &str) -> bool {
-	// Decorations, nameplates, and server icons/banners animate on hover or in open previews.
+fn is_animated_profile_or_avatar_base_key(key: &str) -> bool {
+	// Decorations, banners, icons, and avatars default to static `.webp`/`passthrough=false`
+	// and upgrade to an `anim:`-prefixed request only when hovered or actively animated.
 	if let Some(asset) = key.strip_prefix("decoration-") {
 		return asset.starts_with("a_");
-	}
-	if key.starts_with("nameplate-anim-") {
-		return true;
 	}
 	if let Some(value) = key.strip_prefix("banner-") {
 		return value
@@ -401,6 +404,13 @@ fn is_animated_profile_or_avatar_key(key: &str) -> bool {
 		return hash.starts_with("a_");
 	}
 	false
+}
+
+fn is_animated_profile_or_avatar_key(key: &str) -> bool {
+	if key.starts_with("nameplate-anim-") {
+		return true;
+	}
+	is_animated_profile_or_avatar_base_key(key.strip_prefix("anim:").unwrap_or(key))
 }
 
 impl Avatars {
@@ -620,17 +630,59 @@ impl Avatars {
 			_ => None,
 		}
 	}
-	fn request(&mut self, key: String) {
-		let now = Instant::now();
-		if key.len() <= 2054
-			&& self.requests.len() < REQUESTS
-			&& self.attempts.get(&key).is_none_or(|(at, failed)| {
-				*failed
-					&& self
-						.retry_delay(&key)
-						.is_some_and(|delay| now.duration_since(*at) >= delay)
-			}) && self.reserve_attempt(now)
+	/// Schedules next-frame or backoff wakeups needed by artwork/media requests from this pass.
+	pub fn schedule_wakeups(&mut self, ctx: &egui::Context) {
+		if std::mem::take(&mut self.request_cap_hit) {
+			ctx.request_repaint();
+		}
+		if let Some(at) = self.next_retry_wakeup.take()
+			&& ctx.input(|input| input.focused)
 		{
+			ctx.request_repaint_after(
+				at.saturating_duration_since(Instant::now())
+					.max(Duration::from_secs(1)),
+			);
+		}
+	}
+	pub(super) fn has_animated_attempt(&self, key: &str) -> bool {
+		is_animated_profile_or_avatar_base_key(key)
+			&& self.attempts.contains_key(&format!("anim:{key}"))
+	}
+	fn request_static_fallback(&mut self, key: String) {
+		if self.has_animated_attempt(&key) {
+			return;
+		}
+		self.request(key);
+	}
+	fn request(&mut self, key: String) {
+		if key.len() > 2054 {
+			return;
+		}
+		let now = Instant::now();
+		let allow = match self.attempts.get(&key) {
+			None => true,
+			Some((at, false)) => now.duration_since(*at) >= PENDING_TIMEOUT,
+			Some((at, true)) => match self.retry_delay(&key) {
+				Some(delay) if now.duration_since(*at) >= delay => true,
+				Some(delay) => {
+					let wake_at = *at + delay;
+					self.next_retry_wakeup = Some(
+						self.next_retry_wakeup
+							.map_or(wake_at, |cur| cur.min(wake_at)),
+					);
+					false
+				}
+				None => false,
+			},
+		};
+		if !allow {
+			return;
+		}
+		if self.requests.len() >= REQUESTS {
+			self.request_cap_hit = true;
+			return;
+		}
+		if self.reserve_attempt(now) {
 			self.attempts.insert(key.clone(), (now, false));
 			self.requests.push(key);
 		}
@@ -641,7 +693,11 @@ impl Avatars {
 		}
 		let retry_counts = &mut self.retry_counts;
 		self.attempts.retain(|key, (at, failed)| {
-			let keep = !*failed || now.duration_since(*at) < RETRY;
+			let keep = if *failed {
+				now.duration_since(*at) < RETRY
+			} else {
+				now.duration_since(*at) < PENDING_TIMEOUT
+			};
 			if !keep {
 				retry_counts.remove(key);
 			}
@@ -676,6 +732,19 @@ impl Avatars {
 	/// in-flight until `DecodeStage::Settled` arrives, preventing duplicate per-frame decode requests.
 	pub fn accept_preview(&mut self, ctx: &egui::Context, key: String, image: Option<ColorImage>) {
 		self.accept_stage(ctx, key, image, false, LoadFailure::Transient);
+	}
+	/// Clears an unstarted/cancelled in-flight marker without recording a failure or retry backoff.
+	pub fn cancel_pending(&mut self, key: &str) {
+		if key.starts_with("media:") {
+			if let Some(rendition) = media::Rendition::parse(key) {
+				self.media.cancel_pending(&rendition);
+			}
+			return;
+		}
+		if self.attempts.get(key).is_some_and(|(_, failed)| !*failed) {
+			self.attempts.remove(key);
+		}
+		self.effect_decoding.remove(key);
 	}
 	fn accept_stage(
 		&mut self,
@@ -1237,17 +1306,6 @@ impl Avatars {
 		if ui.is_rect_visible(rect)
 			&& let Some(key) = profile.banner_key()
 		{
-			let is_animated = is_animated_profile_or_avatar_key(&key);
-			if self.animate_gifs
-				&& is_animated
-				&& !self.animations.contains_key(&key)
-				&& !self.no_animations.contains(&key)
-				&& !self.released.contains(&key)
-				&& !demo
-			{
-				self.request(key.clone());
-			}
-			let animated_texture = self.advance_animation(ui.ctx(), &key, true);
 			#[cfg(any(test, feature = "demo"))]
 			if demo && !self.textures.contains_key(&key) {
 				let mut image = ColorImage::filled([128, 48], color);
@@ -1262,11 +1320,7 @@ impl Avatars {
 				self.attempts.insert(key.clone(), (Instant::now(), false));
 				self.accept(ui.ctx(), key.clone(), Some(image));
 			}
-			let pass = self.pass.max(1);
-			if let Some(entry) = self.textures.get_mut(&key) {
-				entry.0 = Instant::now();
-				entry.2 = pass;
-				let texture = animated_texture.as_ref().unwrap_or(&entry.1);
+			if let Some(texture) = self.resolve_artwork_texture(ui.ctx(), &key, true, demo) {
 				let source = texture.size_vec2();
 				if !rect.is_positive() || source.x <= 0.0 || source.y <= 0.0 {
 					return;
@@ -1274,12 +1328,12 @@ impl Avatars {
 				let scale = (rect.width() / source.x).max(rect.height() / source.y);
 				let uv_size = rect.size() / (source * scale);
 				let uv = egui::Rect::from_center_size(egui::pos2(0.5, 0.5), uv_size);
-				egui::Image::new(texture)
+				egui::Image::new(&texture)
 					.uv(uv)
 					.corner_radius(corner)
 					.paint_at(ui, rect);
 			} else if !demo {
-				self.request(key);
+				self.request_static_fallback(key);
 			}
 		}
 	}
@@ -1321,11 +1375,11 @@ impl Avatars {
 					self.attempts.insert(key.clone(), (Instant::now(), false));
 					self.accept(ui.ctx(), key.clone(), Some(image));
 				}
-				if !self.paint(ui, &key, rect, (size * 0.25) as u8) {
+				if !self.paint_fitted_demo(ui, &key, rect, (size * 0.25) as u8, false, demo) {
 					ui.painter()
 						.circle_filled(rect.center(), size * 0.4, colors.raised);
 					if !demo {
-						self.request(key);
+						self.request_static_fallback(key);
 					}
 				}
 			} else {
@@ -1364,31 +1418,15 @@ impl Avatars {
 				Some(synthetic_guild_banner(guild, hash)),
 			);
 		}
-		let animated_texture = {
-			let is_animated = is_animated_profile_or_avatar_key(&key);
-			if is_animated
-				&& self.animate_gifs
-				&& !self.animations.contains_key(&key)
-				&& !self.no_animations.contains(&key)
-				&& !self.released.contains(&key)
-				&& !demo
-			{
-				self.request(key.clone());
-			}
-			self.advance_animation(ui.ctx(), &key, ui.rect_contains_pointer(rect))
-		};
-		let pass = self.pass.max(1);
-		let Some(entry) = self.textures.get_mut(&key) else {
+		let hovered = ui.rect_contains_pointer(rect);
+		let Some(texture) = self.resolve_artwork_texture(ui.ctx(), &key, hovered, demo) else {
 			paint_faded_banner_placeholder(ui, rect, nw_radius, crate::design::palette(ui).raised);
 			if !demo {
-				self.request(key);
+				self.request_static_fallback(key);
 			}
 			return;
 		};
-		entry.0 = Instant::now();
-		entry.2 = pass;
-		let texture = animated_texture.as_ref().unwrap_or(&entry.1);
-		paint_faded_banner_texture(ui, texture, rect, nw_radius);
+		paint_faded_banner_texture(ui, &texture, rect, nw_radius);
 	}
 
 	/// Paint a guild splash or event cover image cropped to `rect`, requesting it when missing.
@@ -1555,10 +1593,10 @@ impl Avatars {
 			let rect = ui
 				.layout()
 				.align_size_within_rect(egui::Vec2::splat(size), response.rect);
-			if !self.paint(ui, &key, rect, (size * 0.5) as u8) {
+			if !self.paint_fitted_demo(ui, &key, rect, (size * 0.5) as u8, false, demo) {
 				crate::design::paint_avatar(ui, &profile.user.name, size, response.rect);
 				if !demo {
-					self.request(key);
+					self.request_static_fallback(key);
 				}
 			}
 			self.paint_decoration(ui, &profile.user, size, rect, demo);
@@ -1601,6 +1639,70 @@ impl Avatars {
 		}
 		None
 	}
+	/// Resolves the texture to paint for a potentially animated profile/avatar/icon/banner key,
+	/// requesting `anim:{key}` only when motion is actively desired (hovered or `avatar_animation`)
+	/// and keeping lightweight static `key` artwork otherwise.
+	fn resolve_artwork_texture(
+		&mut self,
+		ctx: &egui::Context,
+		key: &str,
+		hovered: bool,
+		demo: bool,
+	) -> Option<TextureHandle> {
+		let pass = self.pass.max(1);
+		let now = Instant::now();
+		if is_animated_profile_or_avatar_base_key(key) {
+			let wants_motion = !demo
+				&& self.animate_gifs
+				&& ctx.input(|input| input.focused)
+				&& (hovered || self.avatar_animation);
+			if wants_motion {
+				let anim_key = format!("anim:{key}");
+				if !self.no_animations.contains(&anim_key) {
+					let frame = self.advance_animation(ctx, &anim_key, true);
+					if frame.is_none()
+						&& !self.animations.contains_key(&anim_key)
+						&& !self.released.contains(&anim_key)
+					{
+						self.request(anim_key.clone());
+					}
+					if let Some(entry) = self.textures.get_mut(&anim_key) {
+						entry.0 = now;
+						entry.2 = pass;
+						let texture = frame.unwrap_or_else(|| entry.1.clone());
+						if let Some(static_entry) = self.textures.get_mut(key) {
+							static_entry.0 = now;
+							static_entry.2 = pass;
+						}
+						return Some(texture);
+					}
+				}
+			}
+			if let Some(entry) = self.textures.get_mut(key) {
+				entry.0 = now;
+				entry.2 = pass;
+				return Some(entry.1.clone());
+			}
+			return None;
+		}
+		let animated_texture = if key.starts_with("anim:") || key.starts_with("nameplate-anim-") {
+			if self.animate_gifs
+				&& !self.animations.contains_key(key)
+				&& !self.no_animations.contains(key)
+				&& !self.released.contains(key)
+				&& !demo
+			{
+				self.request(key.to_owned());
+			}
+			self.advance_animation(ctx, key, hovered)
+		} else {
+			None
+		};
+		let entry = self.textures.get_mut(key)?;
+		entry.0 = now;
+		entry.2 = pass;
+		Some(animated_texture.unwrap_or_else(|| entry.1.clone()))
+	}
 	fn paint(&mut self, ui: &mut egui::Ui, key: &str, rect: egui::Rect, radius: u8) -> bool {
 		self.paint_fitted(ui, key, rect, radius, false)
 	}
@@ -1642,30 +1744,27 @@ impl Avatars {
 		radius: u8,
 		cover: bool,
 	) -> bool {
-		let mut animated_texture = None;
-		if ui.is_rect_visible(rect) {
-			let is_animated = key.starts_with("anim:") || is_animated_profile_or_avatar_key(key);
-			if is_animated
-				&& self.animate_gifs
-				&& !self.animations.contains_key(key)
-				&& !self.no_animations.contains(key)
-				&& !self.released.contains(key)
-			{
-				self.request(key.to_string());
-			}
-			animated_texture =
-				self.advance_animation(ui.ctx(), key, ui.rect_contains_pointer(rect));
-		}
-		let pass = self.pass.max(1);
-		let Some(entry) = self.textures.get_mut(key) else {
+		self.paint_fitted_demo(ui, key, rect, radius, cover, false)
+	}
+	fn paint_fitted_demo(
+		&mut self,
+		ui: &mut egui::Ui,
+		key: &str,
+		rect: egui::Rect,
+		radius: u8,
+		cover: bool,
+		demo: bool,
+	) -> bool {
+		let texture = if ui.is_rect_visible(rect) {
+			let hovered = ui.rect_contains_pointer(rect);
+			self.resolve_artwork_texture(ui.ctx(), key, hovered, demo)
+		} else {
+			self.textures.get(key).map(|entry| entry.1.clone())
+		};
+		let Some(texture) = texture else {
 			return false;
 		};
-		if ui.is_rect_visible(rect) {
-			entry.0 = Instant::now();
-			entry.2 = pass;
-		}
-		let texture = animated_texture.as_ref().unwrap_or(&entry.1);
-		paint_texture(ui, texture, rect, radius, cover, egui::Color32::WHITE);
+		paint_texture(ui, &texture, rect, radius, cover, egui::Color32::WHITE);
 		true
 	}
 	pub fn show_group(
@@ -1886,9 +1985,9 @@ impl Avatars {
 				self.attempts.insert(key.clone(), (Instant::now(), false));
 				self.accept(ui.ctx(), key.clone(), Some(image));
 			}
-			painted = self.paint(ui, &key, rect, radius);
+			painted = self.paint_fitted_demo(ui, &key, rect, radius, false, demo);
 			if !painted && !demo {
-				self.request(key);
+				self.request_static_fallback(key);
 			}
 		}
 		if !painted {
@@ -2074,10 +2173,10 @@ impl Avatars {
 					.insert(key.to_string(), (Instant::now(), false));
 				self.accept(ui.ctx(), key.to_string(), Some(image));
 			}
-			if !self.paint(ui, &key, rect, (size * 0.5) as u8) {
+			if !self.paint_fitted_demo(ui, &key, rect, (size * 0.5) as u8, false, demo) {
 				crate::design::paint_avatar(ui, &user.name, size, rect);
 				if !demo {
-					self.request(key.to_string());
+					self.request_static_fallback(key.to_string());
 				}
 			}
 			self.paint_decoration(ui, user, size, rect, demo);
@@ -3117,6 +3216,7 @@ mod tests {
 		let mut images = Avatars::default();
 		images.set_animation(true);
 		let key = "123-a_0123456789abcdef0123456789abcdef".to_owned();
+		let anim_key = format!("anim:{key}");
 		let rect = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(32.0, 32.0));
 		let paint = |images: &mut Avatars, hovered: bool| {
 			ctx.run_ui(
@@ -3130,29 +3230,35 @@ mod tests {
 					..Default::default()
 				},
 				|ui| {
-					images.paint(ui, &key, rect, 4);
+					if !images.paint(ui, &key, rect, 4) {
+						images.request_static_fallback(key.clone());
+					}
 				},
 			)
 			.drop_without_applying_deltas();
 		};
-		let deliver = |images: &mut Avatars| {
-			let frame = |color| std::sync::Arc::new(ColorImage::filled([2, 2], color));
+		let deliver_still = |images: &mut Avatars, target: &str| {
 			images.accept(
 				&ctx,
-				key.clone(),
+				target.to_owned(),
 				Some(ColorImage::filled([2, 2], egui::Color32::RED)),
 			);
+		};
+		let deliver_anim = |images: &mut Avatars, target: &str| {
+			let frame = |color| std::sync::Arc::new(ColorImage::filled([2, 2], color));
+			deliver_still(images, target);
 			images.accept_animation(
-				key.clone(),
+				target.to_owned(),
 				vec![
 					(Duration::from_secs(1), frame(egui::Color32::RED)),
 					(Duration::from_secs(1), frame(egui::Color32::BLUE)),
 				],
 			);
 		};
+		// Unhovered a_ avatar requests only the lightweight static key, never anim:.
 		paint(&mut images, false);
 		assert_eq!(images.take_requests(), vec![key.clone()]);
-		deliver(&mut images);
+		deliver_still(&mut images, &key);
 		assert!(
 			images.animations.is_empty(),
 			"An avatar that is not hovered keeps only its still"
@@ -3161,12 +3267,13 @@ mod tests {
 		paint(&mut images, false);
 		assert!(
 			images.take_requests().is_empty(),
-			"Declined frames are not decoded again until they would play"
+			"Static avatar does not request animated frames while unhovered"
 		);
+		// Hovering upgrades to anim:{key} while keeping the still painted.
 		paint(&mut images, true);
-		assert_eq!(images.take_requests(), vec![key.clone()]);
-		deliver(&mut images);
-		assert!(images.animations.contains_key(&key));
+		assert_eq!(images.take_requests(), vec![anim_key.clone()]);
+		deliver_anim(&mut images, &anim_key);
+		assert!(images.animations.contains_key(&anim_key));
 		images.release_idle(Instant::now() + IDLE_FRAMES);
 		assert!(images.animations.is_empty());
 		paint(&mut images, false);
@@ -3809,8 +3916,12 @@ mod tests {
 		};
 		let icon_key = guild.icon_key().unwrap();
 		let banner_key = format!("guild-banner-42-{banner_hash}");
+		let anim_icon_key = format!("anim:{icon_key}");
+		let anim_banner_key = format!("anim:{banner_key}");
 		assert!(is_animated_profile_or_avatar_key(&icon_key));
 		assert!(is_animated_profile_or_avatar_key(&banner_key));
+		assert!(is_animated_profile_or_avatar_key(&anim_icon_key));
+		assert!(is_animated_profile_or_avatar_key(&anim_banner_key));
 		assert!(!is_animated_profile_or_avatar_key(
 			"guild-42-0123456789abcdef0123456789abcdef"
 		));
@@ -3818,12 +3929,15 @@ mod tests {
 			"guild-banner-42-fedcba9876543210fedcba9876543210"
 		));
 
-		let deliver = |avatars: &mut Avatars, key: &str| {
+		let deliver_still = |avatars: &mut Avatars, key: &str| {
 			avatars.accept(
 				&ctx,
 				key.to_owned(),
 				Some(ColorImage::filled([32, 32], egui::Color32::RED)),
 			);
+		};
+		let deliver_anim = |avatars: &mut Avatars, key: &str| {
+			deliver_still(avatars, key);
 			avatars.accept_animation(
 				key.to_owned(),
 				vec![
@@ -3839,7 +3953,7 @@ mod tests {
 			);
 		};
 
-		// Unhovered first paint requests both still/animation, then drops frames to released.
+		// Unhovered first paint requests only static keys (no multi-MB animated downloads).
 		let banner_rect =
 			egui::Rect::from_min_size(egui::pos2(0.0, 60.0), egui::vec2(200.0, 100.0));
 		let mut output = ctx.run_ui(Default::default(), |ui| {
@@ -3850,14 +3964,13 @@ mod tests {
 		let requested = avatars.take_requests();
 		assert!(requested.contains(&icon_key));
 		assert!(requested.contains(&banner_key));
-		deliver(&mut avatars, &icon_key);
-		deliver(&mut avatars, &banner_key);
-		assert!(avatars.released.contains(&icon_key));
-		assert!(avatars.released.contains(&banner_key));
-		assert!(!avatars.animations.contains_key(&icon_key));
-		assert!(!avatars.animations.contains_key(&banner_key));
+		assert!(!requested.contains(&anim_icon_key));
+		assert!(!requested.contains(&anim_banner_key));
+		deliver_still(&mut avatars, &icon_key);
+		deliver_still(&mut avatars, &banner_key);
+		assert!(avatars.animations.is_empty());
 
-		// With avatar animation enabled (e.g. Server Settings preview or hover), both reload and play.
+		// With avatar animation enabled (e.g. Server Settings preview or hover), both upgrade to anim:.
 		let mut input = egui::RawInput {
 			focused: true,
 			..Default::default()
@@ -3873,16 +3986,18 @@ mod tests {
 		});
 		output.textures_delta.clear();
 		let reload = avatars.take_requests();
-		assert!(reload.contains(&icon_key));
-		assert!(reload.contains(&banner_key));
-		deliver(&mut avatars, &icon_key);
-		deliver(&mut avatars, &banner_key);
-		assert!(avatars.animations.contains_key(&icon_key));
-		assert!(avatars.animations.contains_key(&banner_key));
+		assert!(reload.contains(&anim_icon_key));
+		assert!(reload.contains(&anim_banner_key));
+		deliver_anim(&mut avatars, &anim_icon_key);
+		deliver_anim(&mut avatars, &anim_banner_key);
+		assert!(avatars.animations.contains_key(&anim_icon_key));
+		assert!(avatars.animations.contains_key(&anim_banner_key));
 
-		// Disabling GIF animation clears active guild animations.
+		// Disabling GIF animation clears active guild animations while keeping static textures warm.
 		avatars.set_animation(false);
 		assert!(avatars.animations.is_empty());
+		assert!(avatars.textures.contains_key(&icon_key));
+		assert!(avatars.textures.contains_key(&banner_key));
 	}
 
 	#[test]
@@ -3900,6 +4015,7 @@ mod tests {
 			icon: Some(icon_hash.into()),
 		};
 		let key = guild.icon_key().unwrap();
+		let anim_key = format!("anim:{key}");
 		let focused = egui::RawInput {
 			focused: true,
 			..Default::default()
@@ -3910,15 +4026,15 @@ mod tests {
 			});
 		})
 		.drop_without_applying_deltas();
-		assert_eq!(avatars.take_requests(), vec![key.clone()]);
+		assert_eq!(avatars.take_requests(), vec![anim_key.clone()]);
 
 		// Preview stage uploads the opening frame but must NOT clear the in-flight attempt.
 		avatars.accept_preview(
 			&ctx,
-			key.clone(),
+			anim_key.clone(),
 			Some(ColorImage::filled([32, 32], egui::Color32::RED)),
 		);
-		assert!(avatars.textures.contains_key(&key));
+		assert!(avatars.textures.contains_key(&anim_key));
 		ctx.run_ui(focused.clone(), |ui| {
 			avatars.with_avatar_animation(true, |avatars| {
 				avatars.show_guild_sized(ui, &guild, true, false, 72.0);
@@ -3933,11 +4049,11 @@ mod tests {
 		// Settled stage completes the attempt and starts animation playback.
 		avatars.accept(
 			&ctx,
-			key.clone(),
+			anim_key.clone(),
 			Some(ColorImage::filled([32, 32], egui::Color32::RED)),
 		);
 		avatars.accept_animation(
-			key.clone(),
+			anim_key.clone(),
 			vec![
 				(
 					Duration::from_millis(40),
@@ -3949,7 +4065,7 @@ mod tests {
 				),
 			],
 		);
-		assert!(avatars.animations.contains_key(&key));
+		assert!(avatars.animations.contains_key(&anim_key));
 	}
 
 	#[test]
@@ -4063,5 +4179,67 @@ mod tests {
 		.drop_without_applying_deltas();
 		let requests = images.take_requests();
 		assert_eq!(requests, vec![format!("media:is:320x180:{poster}")]);
+	}
+
+	#[test]
+	fn ui_avatars_pending_attempt_times_out_and_recovers() {
+		let mut avatars = Avatars::default();
+		let key = "999-0123456789abcdef0123456789abcdef".to_owned();
+		avatars.request(key.clone());
+		assert_eq!(avatars.take_requests(), vec![key.clone()]);
+		// Still in flight before PENDING_TIMEOUT -> not re-queued.
+		avatars.request(key.clone());
+		assert!(avatars.take_requests().is_empty());
+		// Simulate a dropped worker result exceeding 30s pending timeout -> recovers cleanly.
+		avatars
+			.attempts
+			.insert(key.clone(), (Instant::now() - PENDING_TIMEOUT, false));
+		avatars.request(key.clone());
+		assert_eq!(avatars.take_requests(), vec![key.clone()]);
+
+		// Same recovery guard for MediaLibrary pending slots and per-frame REQUESTS cap repaint.
+		let ctx = egui::Context::default();
+		for i in 0..=REQUESTS {
+			avatars.request(format!("bulk-{i}"));
+		}
+		assert!(avatars.request_cap_hit);
+		avatars.schedule_wakeups(&ctx);
+		assert!(!avatars.request_cap_hit);
+	}
+
+	#[test]
+	fn expired_signed_media_deferred_while_history_pending() {
+		let ctx = egui::Context::default();
+		let mut images = Avatars::default();
+		let expired_url = "https://cdn.discordapp.com/attachments/1/2/photo.png?ex=65000000&is=64f00000&hm=deadbeef";
+		assert!(media::is_expired_discord_signed_url(
+			expired_url,
+			0x6600_0000
+		));
+		assert!(!media::is_expired_discord_signed_url(
+			expired_url,
+			0x64ff_ffff
+		));
+		let media = model::EmbedMedia {
+			url: Some(expired_url.into()),
+			width: 320,
+			height: 240,
+			..Default::default()
+		};
+		images.defer_expired_media = true;
+		ctx.run_ui(Default::default(), |ui| {
+			images.show_media(ui, &media, egui::vec2(320.0, 240.0), false, Surface::Inline);
+		})
+		.drop_without_applying_deltas();
+		assert!(
+			images.take_requests().is_empty(),
+			"expired signed attachment URL must not queue while live history is pending"
+		);
+		images.defer_expired_media = false;
+		ctx.run_ui(Default::default(), |ui| {
+			images.show_media(ui, &media, egui::vec2(320.0, 240.0), false, Surface::Inline);
+		})
+		.drop_without_applying_deltas();
+		assert_eq!(images.take_requests().len(), 1);
 	}
 }

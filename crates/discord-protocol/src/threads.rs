@@ -35,6 +35,25 @@ pub(crate) fn list<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
 fn parents<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<Id>>, D::Error> {
 	list(d).map(Some)
 }
+fn optional_removed<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Id>, D::Error> {
+	struct OptEntries;
+	impl<'de> Visitor<'de> for OptEntries {
+		type Value = Vec<Id>;
+		fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+			f.write_str("optional bounded member ID list")
+		}
+		fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+			Ok(Vec::new())
+		}
+		fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+			Ok(Vec::new())
+		}
+		fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+			crate::read_state::entries(d)
+		}
+	}
+	d.deserialize_option(OptEntries)
+}
 
 #[derive(Deserialize)]
 pub struct ThreadListSync {
@@ -148,7 +167,7 @@ pub struct ThreadMetadata {
 pub struct ThreadMembers {
 	pub id: Id,
 	pub guild_id: Id,
-	#[serde(default, deserialize_with = "crate::read_state::entries")]
+	#[serde(default, deserialize_with = "optional_removed")]
 	pub removed_member_ids: Vec<Id>,
 }
 impl ThreadListSync {

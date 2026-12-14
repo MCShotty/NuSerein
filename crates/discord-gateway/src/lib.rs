@@ -150,7 +150,7 @@ pub enum Reconnect {
 pub fn close_action(code: u16) -> Reconnect {
 	match code {
 		4004 | 4010..=4014 | 1008 | 1009 => Reconnect::Stop,
-		4007 | 4009 => Reconnect::Identify,
+		1000 | 1001 | 4003 | 4005 | 4007 | 4009 => Reconnect::Identify,
 		_ => Reconnect::Resume,
 	}
 }
@@ -267,10 +267,15 @@ impl ResumeState {
 }
 /// How long a recovery heartbeat may wait for its acknowledgement before the socket is replaced.
 #[cfg(not(test))]
-const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Short in tests, so the silent-socket case does not spend its deadline waiting.
 #[cfg(test)]
 const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+/// Bounded grace window for draining buffered frames / BiLock contention before firing a timeout.
+#[cfg(not(test))]
+const OVERDUE_GRACE: Duration = Duration::from_millis(500);
+#[cfg(test)]
+const OVERDUE_GRACE: Duration = Duration::from_millis(100);
 #[derive(Default)]
 struct Heartbeat {
 	pending: std::collections::VecDeque<(u64, Instant)>,
@@ -455,7 +460,7 @@ pub struct MemberSubscription {
 }
 
 const MEMBER_LIST_BYTES: usize = 256 * 1024;
-const REPLAYED_PRESENCE_BATCHES: usize = 3;
+const REPLAYED_PRESENCE_BATCHES: usize = 16;
 /// Busy lists batch many row moves into one dispatch; each costs at most one 200-slot shift.
 const MAX_MEMBER_OPS: usize = 1024;
 
@@ -2043,7 +2048,7 @@ async fn run_observed_inner(
 	let mut last_dial_detail: Option<String> = None;
 	let mut proxy_open = proxy.is_some();
 	// Initial login is bounded, but an established session must survive long outages.
-	while was_ready || attempt < 6 {
+	while was_ready || attempt < 12 {
 		let mut route_changed = false;
 		if attempt == 0 {
 			let penalty = limits
@@ -2059,7 +2064,12 @@ async fn run_observed_inner(
 			roster_worker.fail(Failure::Network);
 			calls.disconnected();
 			while voice_controls.try_recv().is_ok() {}
-			emit(Event::Disconnected)?;
+			let awaiting_bootstrap = presence_ready
+				.as_ref()
+				.is_some_and(|gate| gate.bootstrap.is_some());
+			if was_ready || !awaiting_bootstrap {
+				emit(Event::Disconnected)?;
+			}
 			let penalty = limits
 				.lock()
 				.map_err(|_| Failure::Network)?
@@ -2283,6 +2293,7 @@ async fn run_observed_inner(
 		if !(1000..=120_000).contains(&hello.heartbeat_interval) {
 			return Err(Failure::Protocol);
 		}
+		let hello_at = Instant::now();
 		if state.session.is_none()
 			&& let Some(mut gate) = presence_ready.take()
 		{
@@ -2324,7 +2335,7 @@ async fn run_observed_inner(
 		let encoded = Zeroizing::new(handshake.to_string());
 		drop(handshake);
 		let handshake_write = timeout(
-			Duration::from_secs(5),
+			Duration::from_secs(10),
 			socket.send(Frame::Text(encoded.as_str().to_owned().into())),
 		)
 		.await;
@@ -2345,10 +2356,12 @@ async fn run_observed_inner(
 		}
 		let mut heartbeat = Heartbeat::default();
 		let interval = Duration::from_millis(hello.heartbeat_interval);
-		let mut timer = interval_at(
-			Instant::now() + Duration::from_millis(jitter_ms(hello.heartbeat_interval)),
+		let first_delay = first_heartbeat_delay(
+			hello_at.elapsed(),
 			interval,
+			jitter_ms(hello.heartbeat_interval),
 		);
+		let mut timer = interval_at(Instant::now() + first_delay, interval);
 		let (sink, mut incoming) = socket.split();
 		let mut writer = outgoing::Outgoing::with_limits(sink, interval, limits.clone());
 		let mut written_subscription = None;
@@ -2429,7 +2442,7 @@ async fn run_observed_inner(
 				let started = *overdue_started.get_or_insert(now);
 				if first_overdue {
 					// Yield to the I/O driver before inspecting cached readiness.
-					// The finite32 polls also bound this path under a paused test clock.
+					// The finite 32 polls also bound this path under a paused test clock.
 					for _ in 0..32 {
 						pending_frame = incoming.next().now_or_never();
 						if pending_frame.is_some() {
@@ -2438,14 +2451,21 @@ async fn run_observed_inner(
 						tokio::task::yield_now().await;
 					}
 				}
-				if now.saturating_duration_since(started) < Duration::from_millis(100)
-					&& pending_frame.is_none()
-				{
+				let elapsed = now.saturating_duration_since(started);
+				if elapsed < OVERDUE_GRACE && pending_frame.is_none() {
 					if priority_reads >= 32 {
 						tokio::task::yield_now().await;
 						priority_reads = 0;
 					}
 					pending_frame = incoming.next().now_or_never();
+					if pending_frame.is_none() {
+						// Brief BiLock contention from the outgoing writer or an in-flight TLS
+						// record must not tear down a healthy socket; wait cleanly up to the grace bound.
+						let remaining = OVERDUE_GRACE.saturating_sub(elapsed);
+						if let Ok(frame) = timeout(remaining, incoming.next()).await {
+							pending_frame = Some(frame);
+						}
+					}
 					if pending_frame.is_some() {
 						priority_reads += 1;
 					}
@@ -2763,7 +2783,7 @@ async fn run_observed_inner(
 								if retired_lists.len() == RETIRED_LISTS { retired_lists.remove(0); }
 								retired_lists.push((old.subscription.guild, old.subscription.list_id.clone(), old.wire_list.clone()));
 							}
-							if !matches!(timeout(Duration::from_secs(5),writer.send(subscription_packet(old.subscription.guild,false,None,old.subscription.thread))).await,Ok(Ok(()))) {break;}
+							let _ = writer.send(subscription_packet(old.subscription.guild,false,None,old.subscription.thread)).await;
 							queries.canceled_subscription(old.subscription.guild);
 						}
 						members_deadline=None;
@@ -2775,8 +2795,9 @@ async fn run_observed_inner(
 				}
 				_=tokio::time::sleep_until(members_deadline.unwrap_or(ready_deadline)), if members_deadline.is_some() && writer.optional_capacity(3) => {
 					member_diagnostics.record("timeout: resetting stalled member subscription");
-					if let Some(active) = &active_members
-						&& !matches!(timeout(Duration::from_secs(5), writer.send(subscription_packet(active.subscription.guild, true, None, active.subscription.thread))).await, Ok(Ok(()))) { break; }
+					if let Some(active) = &active_members {
+						let _ = writer.send(subscription_packet(active.subscription.guild, true, None, active.subscription.thread)).await;
+					}
 					if let Some(active)=active_members.as_mut() {
 						active.awaiting_sync = true;
 						active.retries = active.retries.saturating_add(1);
@@ -2795,18 +2816,39 @@ async fn run_observed_inner(
 				_ = timer.tick(), if pending_frame.is_none() => {
 					if heartbeat.expired(Instant::now(), interval) {continue;}
 					let packet = serde_json::json!({"op":1,"d":state.sequence}).to_string();
-					if !matches!(timeout(Duration::from_secs(5), writer.send(Frame::Text(packet.into()))).await, Ok(Ok(()))) { break; }
+					if !matches!(timeout(Duration::from_secs(5), writer.send(Frame::Text(packet.into()))).await, Ok(Ok(()))) {
+						record(ConnectionReason::SocketWrite, None, attempt, writer.occupancy());
+						break;
+					}
 				}
 				frame = async {match pending_frame.take() {Some(frame)=>frame,None=>incoming.next().await}} => {
 					let frame = match frame {
-						Some(Ok(frame)) => match compression.frame(frame)? {
-							Some(frame) => Some(Ok(frame)),
-							None => continue,
+						Some(Ok(frame)) => match compression.frame(frame) {
+							Ok(Some(frame)) => Some(Ok(frame)),
+							Ok(None) => continue,
+							Err(failure) => {
+								if ready_at.is_none() {
+									return Err(failure);
+								}
+								// Recover from a corrupt or desynchronized zlib stream during a live
+								// session by reconnecting rather than permanently terminating auth.
+								record(ConnectionReason::Protocol, None, attempt, writer.occupancy());
+								state.failed();
+								break;
+							}
 						},
 						Some(Err(error)) => {
 							record(ConnectionReason::SocketRead,None,attempt,writer.occupancy());
 							let failure = socket_failure(error);
-							if failure.ends_session() { return Err(failure); }
+							if failure.ends_session()
+								&& (ready_at.is_none()
+									|| !matches!(
+										failure,
+										Failure::Capacity | Failure::CapacityAt(_)
+									))
+							{
+								return Err(failure);
+							}
 							break;
 						},
 						other => other,
@@ -3224,13 +3266,20 @@ async fn run_observed_inner(
 									}
 									"INTERACTION_SUCCESS" | "INTERACTION_FAILURE" | "INTERACTION_MODAL_CREATE" | "APPLICATION_COMMAND_AUTOCOMPLETE_RESPONSE" => { if let Some(event) = interactions::event(packet.t.as_deref().unwrap_or_default(),packet.d.get().as_bytes())? { emit(event)?; } },
 									"MESSAGE_CREATE" => {
-										let message = decode::<MessageDto>(packet.d.get().as_bytes()).map_err(|_| Failure::Protocol)?.into_model();
-										if message.ephemeral { emit(Event::Interaction(client_core::interactions::Event::Ephemeral(Box::new(message))))?; }
-										else { emit(Event::Message(message))?; }
+										match decode::<MessageDto>(packet.d.get().as_bytes()) {
+											Ok(dto) => {
+												let message = dto.into_model();
+												if message.ephemeral { emit(Event::Interaction(client_core::interactions::Event::Ephemeral(Box::new(message))))?; }
+												else { emit(Event::Message(message))?; }
+											}
+											Err(_) => gateway_diagnostics.record("skipped unsupported MESSAGE_CREATE payload"),
+										}
 									},
 									"MESSAGE_ACK" => {
-										let ack=decode::<read_state::Ack>(packet.d.get().as_bytes()).map_err(|_|Failure::Protocol)?;
-										emit(Event::ReadState(client_core::read_state::Event::Ack{channel:ack.channel_id,message:ack.message_id,manual:ack.manual,mention_count:ack.mention_count,version:ack.version}))?;
+										match decode::<read_state::Ack>(packet.d.get().as_bytes()) {
+											Ok(ack) => emit(Event::ReadState(client_core::read_state::Event::Ack{channel:ack.channel_id,message:ack.message_id,manual:ack.manual,mention_count:ack.mention_count,version:ack.version}))?,
+											Err(_) => gateway_diagnostics.record("skipped unsupported MESSAGE_ACK payload"),
+										}
 									}
 									"PASSIVE_UPDATE_V2" => {
 										let envelope = ready::passive(packet.d.get().as_bytes()).map_err(|_|Failure::Protocol)?;
@@ -3241,24 +3290,52 @@ async fn run_observed_inner(
 											if let Some(active) = &mut active_members { active.identity(&update); }
 											emit(Event::MemberIdentity(Box::new(update)))?;
 										}
-										let mut update = envelope.voice().map_err(|_|Failure::Protocol)?;
-										let latest = std::mem::take(&mut update.updated_channels);
-										calls.passive(update,owner_id,&emit)?;
-										emit(Event::ReadState(client_core::read_state::Event::Latest(latest.into_iter().map(|c|(c.id,c.last_message_id)).collect())))?;
+										if let Ok(mut update) = envelope.voice() {
+											let latest = std::mem::take(&mut update.updated_channels);
+											calls.passive(update,owner_id,&emit)?;
+											emit(Event::ReadState(client_core::read_state::Event::Latest(latest.into_iter().map(|c|(c.id,c.last_message_id)).collect())))?;
+										} else {
+											gateway_diagnostics.record("skipped partial PASSIVE_UPDATE_V2 voice/channel block");
+										}
 									}
 									"MESSAGE_POLL_VOTE_ADD" | "MESSAGE_POLL_VOTE_REMOVE" => {
-										let vote: discord_protocol::polls::Vote = decode(packet.d.get().as_bytes()).map_err(|_| Failure::Protocol)?;
-										if vote.channel_id.0 == 0 || vote.message_id.0 == 0 || vote.user_id.0 == 0 || vote.answer_id == 0 { return Err(Failure::Protocol); }
-										if packet.s.is_some() { emit(Event::Polls(client_core::polls::Event::Vote { channel: vote.channel_id, message: vote.message_id,
-											user: vote.user_id, answer: vote.answer_id, add: packet.t.as_deref() == Some("MESSAGE_POLL_VOTE_ADD") }))?; }
+										if let Ok(vote) = decode::<discord_protocol::polls::Vote>(packet.d.get().as_bytes())
+											&& vote.channel_id.0 != 0 && vote.message_id.0 != 0 && vote.user_id.0 != 0 && vote.answer_id != 0
+										{
+											if packet.s.is_some() { emit(Event::Polls(client_core::polls::Event::Vote { channel: vote.channel_id, message: vote.message_id,
+												user: vote.user_id, answer: vote.answer_id, add: packet.t.as_deref() == Some("MESSAGE_POLL_VOTE_ADD") }))?; }
+										} else {
+											gateway_diagnostics.record("skipped unsupported poll vote dispatch");
+										}
 									}
-									"MESSAGE_UPDATE" => emit(Event::Patch(decode::<PatchDto>(packet.d.get().as_bytes()).map_err(|_| Failure::Protocol)?.into_model()))?,
+									"MESSAGE_UPDATE" => {
+										match decode::<PatchDto>(packet.d.get().as_bytes()) {
+											Ok(patch) => emit(Event::Patch(patch.into_model()))?,
+											Err(_) => gateway_diagnostics.record("skipped unsupported MESSAGE_UPDATE payload"),
+										}
+									}
 									"MESSAGE_REACTION_ADD" | "MESSAGE_REACTION_REMOVE" | "MESSAGE_REACTION_REMOVE_ALL" | "MESSAGE_REACTION_REMOVE_EMOJI" => {
-										emit(Event::Reactions(reaction_event(packet.t.as_deref().unwrap_or(""), packet.d.get().as_bytes(), packet.s.is_some())?))?;
+										if let Ok(event) = reaction_event(packet.t.as_deref().unwrap_or(""), packet.d.get().as_bytes(), packet.s.is_some()) {
+											emit(Event::Reactions(event))?;
+										} else {
+											gateway_diagnostics.record("skipped unsupported reaction dispatch");
+										}
 									}
 									"RECENT_MENTION_DELETE" | "SAVED_MESSAGE_CREATE" | "SAVED_MESSAGE_UPDATE" | "SAVED_MESSAGE_DELETE" => { emit(Event::InboxInvalidated)?; }
-									"MESSAGE_DELETE" => { let d: Deleted = decode(packet.d.get().as_bytes()).map_err(|_| Failure::Protocol)?; emit(Event::Delete { channel:d.channel_id, id:d.id })?; }
-									"MESSAGE_DELETE_BULK" => { let d: BulkDeleted = decode(packet.d.get().as_bytes()).map_err(|_| Failure::Protocol)?; if d.ids.len() > 100 { return Err(Failure::Capacity); } emit(Event::DeleteBulk { channel:d.channel_id, ids: d.ids })?; }
+									"MESSAGE_DELETE" => {
+										if let Ok(d) = decode::<Deleted>(packet.d.get().as_bytes()) {
+											emit(Event::Delete { channel:d.channel_id, id:d.id })?;
+										} else {
+											gateway_diagnostics.record("skipped unsupported MESSAGE_DELETE payload");
+										}
+									}
+									"MESSAGE_DELETE_BULK" => {
+										if let Ok(d) = decode::<BulkDeleted>(packet.d.get().as_bytes()) && d.ids.len() <= 100 {
+											emit(Event::DeleteBulk { channel:d.channel_id, ids: d.ids })?;
+										} else {
+											gateway_diagnostics.record("skipped unsupported MESSAGE_DELETE_BULK payload");
+										}
+									}
 									// Only the auth-session hash changed; revocation arrives as HTTP 401 or close 4004.
 									"AUTH_SESSION_CHANGE" => {}
 									"CHANNEL_DELETE" => { let c: ChannelDto = decode(packet.d.get().as_bytes()).map_err(|_| Failure::Protocol)?; inbox.forget(c.id); calls.invalidate(c.id); if c.guild_id.is_none() && c.kind == 1 { emit(Event::UserAction(client_core::user_actions::Event::DirectDeleted(c.id)))?; } emit(Event::Unavailable(c.id))?; }
@@ -3356,8 +3433,18 @@ async fn run_observed_inner(
 											}
 											emit(event)?;
 										}
-										emit(calls.snapshot(&mut guild, false)?)?;
-										if let Some(stickers) = guild.stickers { emit(Event::GuildStickers { guild: guild.id, stickers: discord_protocol::stickers::guild_catalog(stickers.0, guild.id).map_err(|_| Failure::Protocol)? })?; }
+										if let Ok(snapshot) = calls.snapshot(&mut guild, false) {
+											emit(snapshot)?;
+										} else {
+											gateway_diagnostics.record("skipped unsupported GUILD_CREATE voice snapshot");
+										}
+										if let Some(stickers) = guild.stickers {
+											if let Ok(stickers) = discord_protocol::stickers::guild_catalog(stickers.0, guild.id) {
+												emit(Event::GuildStickers { guild: guild.id, stickers })?;
+											} else {
+												gateway_diagnostics.record("skipped unsupported GUILD_CREATE sticker catalog");
+											}
+										}
 										if let Some(emojis) = guild.emojis { emit(Event::GuildEmojis { guild: guild.id, emojis: emojis.0 })?; }
 									}
 									"GUILD_JOIN_REQUEST_CREATE"|"GUILD_JOIN_REQUEST_UPDATE"|"GUILD_JOIN_REQUEST_DELETE"=>{
@@ -3372,8 +3459,11 @@ async fn run_observed_inner(
 										if let Some(gate)=owner_id.and_then(|owner|onboarding::guild(packet.d.get().as_bytes(),owner)) {emit(Event::Onboarding(client_core::onboarding::Event::Gates { snapshot: false, gates: vec![gate] }))?;}
 									}
 									"GUILD_BULK_BAN_UPDATE" => {
-										let (guild,report)=discord_protocol::moderation::bulk_update(packet.d.get().as_bytes()).map_err(|_|Failure::Protocol)?;
-										emit(Event::BulkModeration {guild,report})?;
+										if let Ok((guild,report))=discord_protocol::moderation::bulk_update(packet.d.get().as_bytes()) {
+											emit(Event::BulkModeration {guild,report})?;
+										} else {
+											gateway_diagnostics.record("skipped unsupported GUILD_BULK_BAN_UPDATE payload");
+										}
 									}
 									"GUILD_MEMBER_UPDATE" => {
 										if let Ok(update) = discord_protocol::member_identity::update(packet.d.get().as_bytes()) {
@@ -3433,7 +3523,10 @@ async fn run_observed_inner(
 							state.close(code)?;
 							break;
 						}
-						Some(Ok(Frame::Ping(_))) => { /* Tungstenite queues and flushes its automatic Pong on the next read. */ }
+						Some(Ok(Frame::Ping(_))) => {
+							// Tungstenite queues its automatic Pong on read; wake the writer to flush it.
+							writer.request_flush();
+						}
 						Some(Ok(Frame::Pong(_))) => {},
 						Some(Ok(Frame::Binary(_))) => return Err(Failure::Protocol),
 						_ => {record(ConnectionReason::SocketRead,None,attempt,writer.occupancy());break;},
@@ -3466,6 +3559,22 @@ async fn run_observed_inner(
 		return Err(diagnosed(emit, Failure::Network, detail));
 	}
 	Err(Failure::Network)
+}
+/// Computes the initial heartbeat delay relative to when `HELLO` arrived, clamping within 75%
+/// of the remaining heartbeat interval so speculative `HELLO` + bootstrap waits never overrun
+/// Discord's first-heartbeat watchdog.
+fn first_heartbeat_delay(
+	elapsed_since_hello: Duration,
+	interval: Duration,
+	jitter: u64,
+) -> Duration {
+	let ceiling = interval.mul_f64(0.75);
+	let remaining = ceiling.saturating_sub(elapsed_since_hello);
+	if remaining.is_zero() {
+		Duration::ZERO
+	} else {
+		Duration::from_millis(jitter).min(remaining)
+	}
 }
 fn notification_settings(
 	entries: Vec<discord_protocol::notifications::Setting>,
@@ -3557,6 +3666,35 @@ mod tests {
 			Err(Failure::Busy)
 		);
 		assert_eq!(pending.len(), REPLAYED_PRESENCE_BATCHES);
+	}
+	#[test]
+	fn first_heartbeat_accounts_for_hello_elapsed_time_and_close_codes_skip_doomed_resumes() {
+		let interval = Duration::from_millis(41_250);
+		// Full jitter roll is clamped to 75% of interval even with 0 elapsed.
+		assert_eq!(
+			first_heartbeat_delay(Duration::ZERO, interval, 41_249),
+			interval.mul_f64(0.75)
+		);
+		// Slow bootstrap/presence wait subtracts from the 75% budget.
+		assert_eq!(
+			first_heartbeat_delay(Duration::from_secs(20), interval, 30_000),
+			interval.mul_f64(0.75) - Duration::from_secs(20)
+		);
+		// If bootstrap already consumed >= 75% of interval, heartbeat immediately.
+		assert_eq!(
+			first_heartbeat_delay(Duration::from_secs(35), interval, 10_000),
+			Duration::ZERO
+		);
+		// Normal jitter well inside remaining budget is preserved.
+		assert_eq!(
+			first_heartbeat_delay(Duration::from_secs(1), interval, 5_000),
+			Duration::from_secs(5)
+		);
+		for code in [1000, 1001, 4003, 4005, 4007, 4009] {
+			assert_eq!(close_action(code), Reconnect::Identify, "code {code}");
+		}
+		assert_eq!(close_action(1006), Reconnect::Resume);
+		assert_eq!(close_action(4004), Reconnect::Stop);
 	}
 	#[test]
 	fn notification_settings_forward_explicit_mention_suppression() {

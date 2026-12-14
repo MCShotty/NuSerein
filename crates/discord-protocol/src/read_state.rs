@@ -100,12 +100,18 @@ impl<'de> Deserialize<'de> for Snapshot {
 		d.deserialize_any(SnapshotVisitor)
 	}
 }
+fn patch_optional_id<'de, D: Deserializer<'de>>(d: D) -> Result<Patch<Id>, D::Error> {
+	Ok(match optional_id(d)? {
+		Some(id) => Patch::Value(id),
+		None => Patch::Null,
+	})
+}
 #[derive(Deserialize)]
 pub struct Ack {
 	pub channel_id: Id,
-	#[serde(deserialize_with = "optional_id")]
+	#[serde(default, deserialize_with = "optional_id")]
 	pub message_id: Option<Id>,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "crate::lossy::null_default")]
 	pub manual: bool,
 	#[serde(default)]
 	pub mention_count: Option<u32>,
@@ -115,7 +121,7 @@ pub struct Ack {
 #[derive(Deserialize)]
 pub struct LatestChannel {
 	pub id: Id,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "patch_optional_id")]
 	pub last_message_id: Patch<Id>,
 }
 #[derive(Deserialize)]
@@ -178,6 +184,20 @@ mod tests {
 		));
 		assert!(matches!(
 			update.updated_channels[1].last_message_id,
+			Patch::Null
+		));
+		let omitted: Ack = crate::decode(br#"{"channel_id":"1","manual":null}"#).unwrap();
+		assert_eq!(omitted.message_id, None);
+		assert!(!omitted.manual);
+		let zero_latest: PassiveUpdate =
+			crate::decode(br#"{"updated_channels":[{"id":"1","last_message_id":"0"},{"id":"2","last_message_id":0}]}"#)
+				.unwrap();
+		assert!(matches!(
+			zero_latest.updated_channels[0].last_message_id,
+			Patch::Null
+		));
+		assert!(matches!(
+			zero_latest.updated_channels[1].last_message_id,
 			Patch::Null
 		));
 		assert!(matches!(

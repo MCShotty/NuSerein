@@ -196,6 +196,7 @@ impl MessagingUi {
 		{
 			self.pending_upload = None;
 		}
+		self.avatars.defer_expired_media = state.history_pending;
 		self.timeline.audio.seen = false;
 		self.timeline.video.seen = false;
 		if let Some(player) = &mut self.timeline.video.provider {
@@ -1841,12 +1842,8 @@ impl MessagingUi {
 							&mut self.avatars,
 							&mut commands,
 						);
-						if let Some((message, emoji, burst, open)) =
-							self.timeline.reaction_users.take()
-							&& let Some(command) =
-								state.request_reaction_users_typed(message, emoji, burst, open)
-						{
-							commands.push(command);
+						if let Some((message, emoji, open)) = self.timeline.reaction_users.take() {
+							commands.extend(state.request_reaction_users(message, emoji, open));
 						}
 						if state.reactions.users.as_ref().is_some_and(|users| {
 							!self.timeline.message_visible(state, users.message)
@@ -2270,6 +2267,7 @@ impl MessagingUi {
 				}
 			} else {
 				state.refresh_reactions(message);
+				ctx.request_repaint();
 			}
 		}
 		if let Some((message, emoji)) = self.timeline.reaction_burst.take()
@@ -2981,6 +2979,7 @@ impl MessagingUi {
 			profile_guild,
 			&mut commands,
 		);
+		self.avatars.schedule_wakeups(&ctx);
 		if !commands.is_empty() {
 			ctx.request_repaint();
 		}

@@ -1611,7 +1611,7 @@ impl State {
 					self.observe_last_message(channel, latest);
 				}
 				for message in &mut messages {
-					if self.reactions.invalidated(message.id) {
+					if self.reactions.preserve_on_history(message.id) {
 						// Keep newer live counts without retaining stale message content.
 						message.reactions = self
 							.timeline
@@ -1619,6 +1619,7 @@ impl State {
 							.and_then(|current| current.reactions.clone());
 					}
 				}
+				self.reactions.clear_history_touches();
 				self.older_exhausted = if older {
 					// A short page of older messages is the conversation's start.
 					messages.len() < 50
@@ -1730,7 +1731,7 @@ impl State {
 				{
 					self.queue_reaction_read(p.id);
 				}
-				if self.reactions.invalidated(p.id) {
+				if self.reactions.preserve_on_history(p.id) {
 					p.reactions = Patch::Absent;
 				}
 				if self.selected == Some(p.channel)
@@ -2053,5 +2054,18 @@ impl State {
 			self.cancel_history();
 			self.status = "Conversation no longer available in navigation";
 		}
+	}
+	/// Retires unverified member label hints when a transient Gateway drop begins during the
+	/// silent disconnect grace window so replayed `GUILD_MEMBER_UPDATE` events stay accurate.
+	pub fn retire_transient_member_labels(&mut self) {
+		self.member_labels.clear();
+		self.parked_members = None;
+	}
+	/// Completes a Gateway `RESUMED` that recovered inside the silent disconnect grace window
+	/// without flashing `Freshness::Stale`, cancelling uploads, or disabling REST interactions.
+	pub fn apply_silent_resume(&mut self) {
+		self.member_search = Default::default();
+		self.gateway_connected = true;
+		self.status = "";
 	}
 }

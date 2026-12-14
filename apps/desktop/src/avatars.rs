@@ -5,7 +5,7 @@ use model::Id;
 use rasterlottie::{Animation as Lottie, RenderConfig, Renderer, Rgba8};
 use sha2::{Digest, Sha256};
 use std::{
-	collections::{BinaryHeap, HashMap, VecDeque},
+	collections::{BinaryHeap, HashMap, HashSet, VecDeque},
 	fs::{self, OpenOptions},
 	io::{self, Cursor, Read, Write},
 	path::{Path, PathBuf},
@@ -31,41 +31,7 @@ const MAX_COOLDOWN_HOSTS: usize = 32;
 const MAX_RETRY_AFTER_SECS: f64 = 300.0;
 const CDN_USER_AGENT: &str = concat!("Serein/", env!("CARGO_PKG_VERSION"));
 fn is_animated_key(key: &str) -> bool {
-	if key.starts_with("anim:") {
-		return true;
-	}
-	if let Some(cosmetic) = Cosmetic::parse(key) {
-		return cosmetic.animated();
-	}
-	if let Some(value) = key.strip_prefix("banner-") {
-		return value
-			.split_once('-')
-			.is_some_and(|(_, hash)| hash.starts_with("a_"));
-	}
-	if let Some(value) = key.strip_prefix("guild-banner-") {
-		return value
-			.split_once('-')
-			.is_some_and(|(_, hash)| hash.starts_with("a_"));
-	}
-	if let Some(value) = key.strip_prefix("guild-") {
-		return value
-			.split_once('-')
-			.is_some_and(|(id, hash)| id.parse::<Id>().is_ok() && hash.starts_with("a_"));
-	}
-	if let Some(value) = key.strip_prefix("member-banner-") {
-		let mut parts = value.split('-');
-		return parts.nth(2).is_some_and(|hash| hash.starts_with("a_"));
-	}
-	if let Some(value) = key.strip_prefix("member-avatar-") {
-		let mut parts = value.split('-');
-		return parts.nth(2).is_some_and(|hash| hash.starts_with("a_"));
-	}
-	if let Some((id, hash)) = key.split_once('-')
-		&& id.parse::<Id>().is_ok()
-	{
-		return hash.starts_with("a_");
-	}
-	false
+	key.starts_with("anim:") || Cosmetic::parse(key).is_some_and(Cosmetic::animated)
 }
 fn encoded_limit(key: &str) -> usize {
 	if let Some(cosmetic) = Cosmetic::parse(key) {
@@ -108,9 +74,21 @@ fn media_encoded(rendition: &Rendition) -> usize {
 	}
 }
 fn decode_edge(key: &str) -> u32 {
-	// Animated emoji fall through to the still emoji edge, which keeps their frames small.
-	if (key.starts_with("anim:") && !key.starts_with("anim:emoji-"))
-		|| key.starts_with("embed:")
+	if let Some(rest) = key.strip_prefix("anim:") {
+		// Animated avatars, server icons, and custom emoji keep compact 128px frames;
+		// banners, stickers, and GIF previews use EMBED_EDGE.
+		if rest.starts_with("emoji-")
+			|| rest.starts_with("member-avatar-")
+			|| (rest.starts_with("guild-") && !rest.starts_with("guild-banner-"))
+			|| rest
+				.split_once('-')
+				.is_some_and(|(id, _)| id.parse::<Id>().is_ok())
+		{
+			return 128;
+		}
+		return ui::EMBED_EDGE;
+	}
+	if key.starts_with("embed:")
 		|| key.starts_with("gif:")
 		|| key.starts_with("spotify-")
 		|| key.starts_with("banner-")
@@ -200,10 +178,13 @@ enum Cosmetic {
 
 impl Cosmetic {
 	fn parse(key: &str) -> Option<Self> {
-		if let Some(asset) = key.strip_prefix("decoration-") {
-			return Some(Self::Decoration {
-				animated: asset.starts_with("a_"),
-			});
+		if let Some(asset) = key.strip_prefix("anim:decoration-") {
+			return asset
+				.starts_with("a_")
+				.then_some(Self::Decoration { animated: true });
+		}
+		if key.starts_with("decoration-") {
+			return Some(Self::Decoration { animated: false });
 		}
 		if key.starts_with("nameplate-anim-") {
 			return Some(Self::AnimatedNameplate);
@@ -229,7 +210,9 @@ impl Cosmetic {
 		const CDN: &str = "https://cdn.discordapp.com";
 		match Self::parse(key)? {
 			Self::Decoration { animated } => {
-				let asset = key.strip_prefix("decoration-")?;
+				let asset = key
+					.strip_prefix("anim:decoration-")
+					.or_else(|| key.strip_prefix("decoration-"))?;
 				model::valid_avatar_hash(asset).then(|| {
 					format!(
 						"{CDN}/avatar-decoration-presets/{asset}.png?size=240&passthrough={animated}"
@@ -458,12 +441,26 @@ impl ResultSender {
 		self.wake.request_repaint();
 		true
 	}
+
+	fn cancel(&self, key: String) {
+		let _ = self.send.try_send(AvatarResult {
+			key,
+			image: None,
+			frames: Vec::new(),
+			error: None,
+			stage: DecodeStage::Cancelled,
+			failure: LoadFailure::Transient,
+			_reservation: None,
+		});
+	}
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum DecodeStage {
 	Preview,
 	Settled,
+	/// Queued inline item evicted on channel switch; UI clears its pending marker without backoff.
+	Cancelled,
 }
 
 pub struct AvatarWorker {
@@ -476,6 +473,7 @@ pub struct AvatarWorker {
 	bundled_only: bool,
 	limits: watch::Sender<model::CachePreferences>,
 	clear_partition: async_mpsc::Sender<model::CachePartition>,
+	clear_inline: watch::Sender<u64>,
 	usage: watch::Receiver<Option<Usage>>,
 }
 /// Disk use of the media and shared-artwork caches, in that order.
@@ -537,6 +535,7 @@ impl AvatarWorker {
 		let (cancel, cancelled) = watch::channel(false);
 		let (limits, watched_limits) = watch::channel(limits);
 		let (clear_partition, clears) = async_mpsc::channel(4);
+		let (clear_inline, watched_clear_inline) = watch::channel(0u64);
 		let (publish, usage) = watch::channel(None);
 		let clear = Arc::new(AtomicBool::new(false));
 		let cleanup_flag = clear.clone();
@@ -555,6 +554,7 @@ impl AvatarWorker {
 					Control {
 						limits: watched_limits,
 						clears,
+						clear_inline: watched_clear_inline,
 						usage: publish,
 						wake: ctx.clone(),
 					},
@@ -578,6 +578,7 @@ impl AvatarWorker {
 			bundled_only,
 			limits,
 			clear_partition,
+			clear_inline,
 			usage,
 		})
 	}
@@ -587,6 +588,12 @@ impl AvatarWorker {
 			let changed = *current != limits;
 			*current = limits;
 			changed
+		});
+	}
+	/// Drops queued (not-yet-started) inline channel media when navigating to a new channel.
+	pub fn clear_queued_inline(&self) {
+		self.clear_inline.send_modify(|generation| {
+			*generation = generation.wrapping_add(1);
 		});
 	}
 	/// Empties one partition without stopping image loading. False only while the worker's
@@ -720,12 +727,101 @@ fn cdn_url(key: &str) -> Option<String> {
 		return Cosmetic::url(key);
 	}
 	// Published CDN paths, constructed from typed IDs and hashes; no arbitrary host is accepted.
-	if let Some(value) = key.strip_prefix("guild-banner-") {
+	if let Some(value) = key
+		.strip_prefix("anim:sticker-")
+		.or_else(|| key.strip_prefix("embed:sticker-"))
+	{
+		let (id, format) = value.split_once('-')?;
+		let id: Id = id.parse().ok()?;
+		if id.0 == 0 {
+			return None;
+		}
+		return match format {
+			"1" | "2" => Some(format!("https://cdn.discordapp.com/stickers/{id}.png")),
+			"4" => Some(format!("https://media.discordapp.net/stickers/{id}.gif")),
+			"3" if key.starts_with("embed:") => {
+				Some(format!("https://cdn.discordapp.com/stickers/{id}.json"))
+			}
+			_ => None,
+		};
+	}
+	// Animated custom emoji; GIF is a documented custom emoji format in the CDN reference.
+	if let Some(id) = key.strip_prefix("anim:emoji-") {
+		let id: Id = id.parse().ok()?;
+		return (id.0 != 0).then(|| format!("https://cdn.discordapp.com/emojis/{id}.gif?size=64"));
+	}
+	let (want_anim, base) = match key.strip_prefix("anim:") {
+		Some(rest) => (true, rest),
+		None => (false, key),
+	};
+	let hash_ext = |hash: &str| -> Option<&'static str> {
+		if want_anim {
+			hash.starts_with("a_").then_some("gif")
+		} else if hash.starts_with("a_") {
+			Some("webp")
+		} else {
+			Some("png")
+		}
+	};
+	if let Some(value) = base.strip_prefix("guild-banner-") {
 		let (id, hash) = value.split_once('-')?;
 		let id: Id = id.parse().ok()?;
-		let ext = if hash.starts_with("a_") { "gif" } else { "png" };
+		let ext = hash_ext(hash)?;
 		return (id.0 != 0 && model::valid_avatar_hash(hash))
 			.then(|| format!("https://cdn.discordapp.com/banners/{id}/{hash}.{ext}?size=512"));
+	}
+	if let Some(value) = base.strip_prefix("banner-") {
+		let (id, hash) = value.split_once('-')?;
+		let id: Id = id.parse().ok()?;
+		let ext = hash_ext(hash)?;
+		return model::valid_avatar_hash(hash)
+			.then(|| format!("https://cdn.discordapp.com/banners/{id}/{hash}.{ext}?size=512"));
+	}
+	if let Some(value) = base.strip_prefix("member-banner-") {
+		let (guild, value) = value.split_once('-')?;
+		let (user, hash) = value.split_once('-')?;
+		let guild: Id = guild.parse().ok()?;
+		let user: Id = user.parse().ok()?;
+		let ext = hash_ext(hash)?;
+		return model::valid_avatar_hash(hash).then(|| {
+			format!(
+				"https://cdn.discordapp.com/guilds/{guild}/users/{user}/banners/{hash}.{ext}?size=512"
+			)
+		});
+	}
+	if let Some(value) = base.strip_prefix("member-avatar-") {
+		let (guild, value) = value.split_once('-')?;
+		let (user, hash) = value.split_once('-')?;
+		let guild: Id = guild.parse().ok()?;
+		let user: Id = user.parse().ok()?;
+		let ext = hash_ext(hash)?;
+		return model::valid_avatar_hash(hash).then(|| {
+			format!(
+				"https://cdn.discordapp.com/guilds/{guild}/users/{user}/avatars/{hash}.{ext}?size=128"
+			)
+		});
+	}
+	if let Some(icon) = base.strip_prefix("guild-")
+		&& !base.starts_with("guild-splash-")
+	{
+		let (id, hash) = icon.split_once('-')?;
+		let id: Id = id.parse().ok()?;
+		let ext = hash_ext(hash)?;
+		return model::valid_avatar_hash(hash)
+			.then(|| format!("https://cdn.discordapp.com/icons/{id}/{hash}.{ext}?size=128"));
+	}
+	if want_anim {
+		if let Some((id, hash)) = base.split_once('-')
+			&& let Ok(id) = id.parse::<Id>()
+			&& let Some(ext) = hash_ext(hash)
+		{
+			let digest = hash.strip_prefix("a_").unwrap_or(hash);
+			return (digest.len() == 32 && digest.bytes().all(|b| b.is_ascii_hexdigit()))
+				.then(|| format!("https://cdn.discordapp.com/avatars/{id}/{hash}.{ext}?size=128"));
+		}
+		return (model::valid_gif_preview(base)
+			&& (base.ends_with(".gif") || base.ends_with(".webp")))
+		.then(|| base.to_owned());
 	}
 	if let Some(value) = key.strip_prefix("guild-splash-") {
 		let (id, hash) = value.split_once('-')?;
@@ -752,24 +848,6 @@ fn cdn_url(key: &str) -> Option<String> {
 			});
 		}
 	}
-	if let Some(value) = key
-		.strip_prefix("anim:sticker-")
-		.or_else(|| key.strip_prefix("embed:sticker-"))
-	{
-		let (id, format) = value.split_once('-')?;
-		let id: Id = id.parse().ok()?;
-		if id.0 == 0 {
-			return None;
-		}
-		return match format {
-			"1" | "2" => Some(format!("https://cdn.discordapp.com/stickers/{id}.png")),
-			"4" => Some(format!("https://media.discordapp.net/stickers/{id}.gif")),
-			"3" if key.starts_with("embed:") => {
-				Some(format!("https://cdn.discordapp.com/stickers/{id}.json"))
-			}
-			_ => None,
-		};
-	}
 	if let Some(value) = key.strip_prefix("role-icon-") {
 		let (role, hash) = value.split_once('-')?;
 		let role: Id = role.parse().ok()?;
@@ -785,7 +863,7 @@ fn cdn_url(key: &str) -> Option<String> {
 						width: 256,
 						height: 256,
 					},
-					ProxyFormat::LosslessWebp,
+					ProxyFormat::Webp,
 				)
 			})
 			.flatten();
@@ -830,47 +908,6 @@ fn cdn_url(key: &str) -> Option<String> {
 			"https://cdn.discordapp.com/emojis/{id}.png?size=64"
 		));
 	}
-	// Animated custom emoji; GIF is a documented custom emoji format in the CDN reference.
-	if let Some(id) = key.strip_prefix("anim:emoji-") {
-		let id: Id = id.parse().ok()?;
-		return (id.0 != 0).then(|| format!("https://cdn.discordapp.com/emojis/{id}.gif?size=64"));
-	}
-	if let Some(value) = key.strip_prefix("banner-") {
-		let (id, hash) = value.split_once('-')?;
-		let id: Id = id.parse().ok()?;
-		let ext = if hash.starts_with("a_") { "gif" } else { "png" };
-		return model::valid_avatar_hash(hash)
-			.then(|| format!("https://cdn.discordapp.com/banners/{id}/{hash}.{ext}?size=512"));
-	}
-	if let Some(value) = key.strip_prefix("member-banner-") {
-		let (guild, value) = value.split_once('-')?;
-		let (user, hash) = value.split_once('-')?;
-		let guild: Id = guild.parse().ok()?;
-		let user: Id = user.parse().ok()?;
-		let ext = if hash.starts_with("a_") { "gif" } else { "png" };
-		return model::valid_avatar_hash(hash).then(|| {
-			format!(
-				"https://cdn.discordapp.com/guilds/{guild}/users/{user}/banners/{hash}.{ext}?size=512"
-			)
-		});
-	}
-	if let Some(value) = key.strip_prefix("member-avatar-") {
-		let (guild, value) = value.split_once('-')?;
-		let (user, hash) = value.split_once('-')?;
-		let guild: Id = guild.parse().ok()?;
-		let user: Id = user.parse().ok()?;
-		let ext = if hash.starts_with("a_") { "gif" } else { "png" };
-		return model::valid_avatar_hash(hash).then(|| {
-			format!(
-				"https://cdn.discordapp.com/guilds/{guild}/users/{user}/avatars/{hash}.{ext}?size=128"
-			)
-		});
-	}
-	if let Some(source) = key.strip_prefix("anim:") {
-		return (model::valid_gif_preview(source)
-			&& (source.ends_with(".gif") || source.ends_with(".webp")))
-		.then(|| source.to_owned());
-	}
 	if let Some(source) = key.strip_prefix("embed:") {
 		return embed_url(source, ui::EMBED_EDGE);
 	}
@@ -893,13 +930,6 @@ fn cdn_url(key: &str) -> Option<String> {
 		return model::valid_avatar_hash(hash)
 			.then(|| format!("https://cdn.discordapp.com/clan-badges/{guild}/{hash}.png?size=64"));
 	}
-	if let Some(icon) = key.strip_prefix("guild-") {
-		let (id, hash) = icon.split_once('-')?;
-		let id: Id = id.parse().ok()?;
-		let ext = if hash.starts_with("a_") { "gif" } else { "png" };
-		return model::valid_avatar_hash(hash)
-			.then(|| format!("https://cdn.discordapp.com/icons/{id}/{hash}.{ext}?size=128"));
-	}
 	if let Some(index) = key.strip_prefix("default-") {
 		return (index.len() == 1 && matches!(index.as_bytes()[0], b'0'..=b'5'))
 			.then(|| format!("https://cdn.discordapp.com/embed/avatars/{index}.png"));
@@ -907,7 +937,7 @@ fn cdn_url(key: &str) -> Option<String> {
 	let (id, hash) = key.split_once('-')?;
 	let id: Id = id.parse().ok()?;
 	let digest = hash.strip_prefix("a_").unwrap_or(hash);
-	let ext = if hash.starts_with("a_") { "gif" } else { "png" };
+	let ext = hash_ext(hash)?;
 	(digest.len() == 32 && digest.bytes().all(|b| b.is_ascii_hexdigit()))
 		.then(|| format!("https://cdn.discordapp.com/avatars/{id}/{hash}.{ext}?size=128"))
 }
@@ -915,7 +945,9 @@ fn cdn_url(key: &str) -> Option<String> {
 /// Every value is unofficial proxy behavior.
 #[derive(Clone, Copy)]
 enum ProxyFormat {
-	/// Observed in official client URLs, not documented.
+	/// Compact lossy WebP for inline chat previews (unofficial proxy parameter).
+	Webp,
+	/// Observed in official client URLs for full-resolution viewer inspection, not documented.
 	LosslessWebp,
 	/// Unverified for attachments.
 	AnimatedWebp,
@@ -925,6 +957,7 @@ enum ProxyFormat {
 impl ProxyFormat {
 	fn query(self) -> &'static [(&'static str, &'static str)] {
 		match self {
+			Self::Webp => &[("format", "webp")],
 			Self::LosslessWebp => &[("format", "webp"), ("quality", "lossless")],
 			Self::AnimatedWebp => &[("format", "webp"), ("animated", "true")],
 			Self::Gif => &[("format", "gif")],
@@ -957,7 +990,11 @@ fn media_urls(rendition: &Rendition) -> Option<MediaUrls> {
 			None,
 		),
 		Motion::Still => {
-			let primary = proxy_url(source, size, ProxyFormat::LosslessWebp);
+			let format = match rendition.lane {
+				Lane::Inline => ProxyFormat::Webp,
+				Lane::Viewer => ProxyFormat::LosslessWebp,
+			};
+			let primary = proxy_url(source, size, format);
 			let fallback = unmodified.filter(|orig| primary.as_deref() != Some(orig.as_str()));
 			(primary, fallback)
 		}
@@ -1413,16 +1450,13 @@ fn disk_key(key: &str) -> Option<String> {
 			return None;
 		}
 		cdn_url(key)?;
-		let lane = match rendition.lane {
-			Lane::Inline => 'i',
-			Lane::Viewer => 'v',
-		};
 		let motion = match rendition.motion {
 			Motion::Still => 's',
 			Motion::Animated => 'a',
 		};
+		// Share disk cache entries between Inline and Viewer when motion, size, and source match.
 		let stable = format!(
-			"media:{lane}{motion}:{}:{}",
+			"media:{motion}:{}:{}",
 			rendition.size,
 			strip_signature_params(rendition.source.as_str())
 		);
@@ -1439,9 +1473,10 @@ fn disk_key(key: &str) -> Option<String> {
 		|| key.starts_with("nameplate-")
 		|| key.starts_with("badge-art:")
 	{
+		let stable = strip_signature_params(&url);
 		Some(format!(
 			"embed-{}",
-			hex::encode(Sha256::digest(url.as_bytes()))
+			hex::encode(Sha256::digest(stable.as_bytes()))
 		))
 	} else {
 		Some(key.to_owned())
@@ -1519,14 +1554,12 @@ fn adopt_artwork(root: &Path) -> io::Result<()> {
 	Ok(())
 }
 
-struct Control {
-	limits: watch::Receiver<model::CachePreferences>,
-	clears: async_mpsc::Receiver<model::CachePartition>,
+struct UsagePublisher {
 	usage: watch::Sender<Option<Usage>>,
 	/// Storage settings show usage as soon as a removal or new budget settles.
 	wake: egui::Context,
 }
-impl Control {
+impl UsagePublisher {
 	fn publish(&self, disks: &[Option<Disk>; 2]) {
 		let usage = match disks {
 			[Some(media), Some(artwork)] if media.pruned && artwork.pruned => {
@@ -1543,6 +1576,15 @@ impl Control {
 			self.wake.request_repaint();
 		}
 	}
+}
+
+struct Control {
+	limits: watch::Receiver<model::CachePreferences>,
+	clears: async_mpsc::Receiver<model::CachePartition>,
+	clear_inline: watch::Receiver<u64>,
+	usage: watch::Sender<Option<Usage>>,
+	/// Storage settings show usage as soon as a removal or new budget settles.
+	wake: egui::Context,
 }
 
 #[cfg(test)]
@@ -1787,19 +1829,73 @@ fn host_cooldown_mut<'a>(cooldowns: &'a mut Vec<(String, Instant)>, host: &str) 
 	&mut cooldowns.last_mut().expect("pushed cooldown").1
 }
 
+const PERSIST_QUEUE: usize = 64;
+const PERSIST_BYTES: usize = 32 * 1024 * 1024;
+
+enum PersistOp {
+	Write {
+		partition: usize,
+		generation: u64,
+		key: String,
+		bytes: Vec<u8>,
+		_permit: OwnedSemaphorePermit,
+	},
+	SetLimits(model::CachePreferences),
+	Clear {
+		partition: usize,
+		generation: u64,
+	},
+	StartupPrune,
+}
+
+fn is_chat_inline_key(key: &str) -> bool {
+	key.starts_with("media:")
+		|| key.starts_with("embed:")
+		|| key.starts_with("gif:")
+		|| key.starts_with("anim:sticker-")
+		|| key.starts_with("anim:emoji-")
+		|| key.starts_with("anim:https://")
+}
+
 fn enqueue_key(
 	key: String,
 	viewer: &mut VecDeque<String>,
-	artwork: &mut VecDeque<String>,
 	inline: &mut VecDeque<String>,
+	artwork: &mut VecDeque<String>,
 ) {
 	if Rendition::parse(&key).is_some_and(|rendition| rendition.lane == Lane::Viewer) {
 		viewer.push_back(key);
-	} else if partition(&key) == model::CachePartition::Artwork && !is_animated_key(&key) {
-		// Animated decorations decode every frame; they must not delay server icons.
-		artwork.push_back(key);
-	} else {
+	} else if is_chat_inline_key(&key) {
+		// Visible chat images/embeds/stickers preempt sidebar/member-list chrome artwork.
 		inline.push_back(key);
+	} else {
+		artwork.push_back(key);
+	}
+}
+
+fn enqueue_unique(
+	key: String,
+	active_or_queued: &mut HashSet<String>,
+	viewer: &mut VecDeque<String>,
+	inline: &mut VecDeque<String>,
+	artwork: &mut VecDeque<String>,
+) {
+	if active_or_queued.insert(key.clone()) {
+		enqueue_key(key, viewer, inline, artwork);
+	}
+}
+
+fn drain_deferred_if_ready(
+	cdn_client: &mut Option<CdnClient>,
+	deferred_keys: &mut VecDeque<String>,
+	viewer: &mut VecDeque<String>,
+	inline: &mut VecDeque<String>,
+	artwork: &mut VecDeque<String>,
+) {
+	if !deferred_keys.is_empty() && cdn_client.as_mut().is_some_and(CdnClient::is_ready) {
+		while let Some(key) = deferred_keys.pop_front() {
+			enqueue_key(key, viewer, inline, artwork);
+		}
 	}
 }
 
@@ -1814,31 +1910,144 @@ async fn run(
 ) {
 	let limits = *control.limits.borrow_and_update();
 	let mut disks = open_disks_deferred(root, limits);
-	let mut startup_maintenance_pending = root.is_some();
+	let mut readers = [
+		disks[0].as_ref().map(Disk::reader),
+		disks[1].as_ref().map(Disk::reader),
+	];
+	let disk_failed = Arc::new([AtomicBool::new(false), AtomicBool::new(false)]);
+	let publisher = UsagePublisher {
+		usage: control.usage,
+		wake: control.wake,
+	};
+	let (persist_tx, persist_handle) = if !bundled_only && root.is_some() {
+		let (tx, mut rx) = async_mpsc::channel::<PersistOp>(PERSIST_QUEUE);
+		let failed = disk_failed.clone();
+		let handle = tokio::task::spawn_blocking(move || {
+			let mut actor_cleared = [0u64; 2];
+			while let Some(op) = rx.blocking_recv() {
+				match op {
+					PersistOp::Write {
+						partition,
+						generation,
+						key,
+						bytes,
+						_permit,
+					} => {
+						if generation != actor_cleared[partition] {
+							continue;
+						}
+						if let Some(disk) = disks[partition].as_mut() {
+							if disk.write(&key, &bytes).is_err() {
+								failed[partition].store(true, Ordering::Release);
+							}
+							publisher.publish(&disks);
+						}
+					}
+					PersistOp::SetLimits(limits) => {
+						let [media, artwork] = &mut disks;
+						for (index, (disk, limit)) in [
+							(media, limits.media_limit()),
+							(artwork, limits.artwork_limit()),
+						]
+						.into_iter()
+						.enumerate()
+						{
+							if let Some(cache) = disk.as_mut()
+								&& cache.set_limits(limit, limits.retention()).is_err()
+							{
+								*disk = None;
+								failed[index].store(true, Ordering::Release);
+							}
+						}
+						publisher.publish(&disks);
+					}
+					PersistOp::Clear {
+						partition,
+						generation,
+					} => {
+						actor_cleared[partition] = generation;
+						let disk = &mut disks[partition];
+						if let Some(cache) = disk.as_mut()
+							&& cache.clear().is_err()
+						{
+							*disk = None;
+							failed[partition].store(true, Ordering::Release);
+						}
+						publisher.publish(&disks);
+					}
+					PersistOp::StartupPrune => {
+						for (index, disk) in disks.iter_mut().enumerate() {
+							if let Some(cache) = disk.as_mut()
+								&& !cache.pruned && cache.prune(0, 0).is_err()
+							{
+								*disk = None;
+								failed[index].store(true, Ordering::Release);
+							}
+						}
+						publisher.publish(&disks);
+					}
+				}
+			}
+		});
+		(Some(tx), Some(handle))
+	} else {
+		(None, None)
+	};
+	let persist_bytes = Arc::new(Semaphore::new(PERSIST_BYTES));
+	let mut startup_maintenance_pending = root.is_some() && !bundled_only;
 	let mut cdn_client = (!bundled_only).then(|| CdnClient::new(api_proxy.clone()));
 	let api_client =
 		(!bundled_only).then(|| Arc::new(tokio::sync::Mutex::new(ApiClient::new(api_proxy))));
 	let mut cdn_cooldowns = HostCooldowns::default();
 	let mut api_cooldown = Instant::now();
-	// Eight bounded loads overlap; each downloads and decodes off this loop, which owns the disk.
+	// Twenty-four bounded fetches overlap while CPU decoding stays bounded by DECODE_SLOTS /
+	// ANIMATION_DECODE_SLOTS, and disk writes never stall UI delivery.
 	let mut jobs = tokio::task::JoinSet::new();
 	// Each partition's clear generation. Every job carries the generation it began in, so a
 	// download started before a clear still reaches the UI but is not written back to disk.
 	let mut cleared = [0u64; 2];
-	// Opened pictures first, then small shared artwork, then everything else in order.
-	let (mut viewer, mut artwork, mut inline, mut deferred_keys) = (
+	// Opened pictures first, then visible chat media/embeds, then sidebar/member-list artwork.
+	let (mut viewer, mut inline, mut artwork, mut deferred_keys) = (
 		VecDeque::<String>::new(),
 		VecDeque::<String>::new(),
 		VecDeque::<String>::new(),
 		VecDeque::<String>::new(),
 	);
+	let mut active_or_queued = HashSet::<String>::new();
+	let _ = *control.clear_inline.borrow_and_update();
 	loop {
+		if *cancelled.borrow() {
+			break;
+		}
+		// Batch-drain ready requests before dispatching jobs so viewer/inline bursts preempt chrome.
+		while viewer.len() + inline.len() + artwork.len() + deferred_keys.len() < QUEUED {
+			match requests.try_recv() {
+				Ok(key) => {
+					enqueue_unique(
+						key,
+						&mut active_or_queued,
+						&mut viewer,
+						&mut inline,
+						&mut artwork,
+					);
+				}
+				Err(_) => break,
+			}
+		}
+		// Always drain deferred keys if proxy readiness flipped during a prior borrow_and_update().
+		drain_deferred_if_ready(
+			&mut cdn_client,
+			&mut deferred_keys,
+			&mut viewer,
+			&mut inline,
+			&mut artwork,
+		);
 		while jobs.len() < JOBS
 			&& !*cancelled.borrow()
 			&& let Some(key) = viewer
 				.pop_front()
-				.or_else(|| artwork.pop_front())
 				.or_else(|| inline.pop_front())
+				.or_else(|| artwork.pop_front())
 		{
 			if let Some((source, edge)) = ui::emoji::bundled_svg(&key) {
 				jobs.spawn(async move {
@@ -1865,9 +2074,11 @@ async fn run(
 				continue;
 			}
 			if bundled_only {
+				active_or_queued.remove(&key);
 				continue;
 			}
 			let Some(MediaUrls { primary, fallback }) = job_urls(&key) else {
+				active_or_queued.remove(&key);
 				// Settle rejected keys immediately so gifv embeds fall back to their poster instead
 				// of waiting forever in a pending placeholder state.
 				tokio::select! {
@@ -1885,18 +2096,32 @@ async fn run(
 				}
 				continue;
 			};
+			let part = partition(&key) as usize;
 			let persistent = disk_key(&key).is_some();
-			let disk = &disks[partition(&key) as usize];
-			let error = (persistent && disk.is_none()).then_some(CACHE_ERROR);
-			// The job reads its cached copy, so a large stored clip never stalls dispatch.
-			let cache = disk.as_ref().filter(|_| persistent).map(Disk::reader);
-			let generation = cleared[partition(&key) as usize];
+			let reader_ready =
+				readers[part].is_some() && !disk_failed[part].load(Ordering::Acquire);
+			let error = (persistent && !reader_ready).then_some(CACHE_ERROR);
+			// The job reads its cached copy off the loop, so a large stored clip never stalls dispatch.
+			let cache = readers[part]
+				.as_ref()
+				.filter(|_| persistent && reader_ready)
+				.cloned();
+			let generation = cleared[part];
 			let mut urls = vec![primary.as_str()];
 			if let Some(fb) = fallback.as_deref() {
 				urls.push(fb);
 			}
 			let job_cooldowns = cdn_cooldowns.subset_for(&urls);
 			let client = cdn_client.as_mut().and_then(CdnClient::client);
+			if client.is_some() {
+				drain_deferred_if_ready(
+					&mut cdn_client,
+					&mut deferred_keys,
+					&mut viewer,
+					&mut inline,
+					&mut artwork,
+				);
+			}
 			let proxy_pending = cdn_client
 				.as_ref()
 				.is_some_and(|cdn| cdn.proxy_pending() && !cdn.proxy_closed());
@@ -1919,6 +2144,15 @@ async fn run(
 		let loaded = tokio::select! {
 			biased;
 			_ = cancelled.changed() => break,
+			changed = control.clear_inline.changed() => {
+				if changed.is_err() { break; }
+				let _ = *control.clear_inline.borrow_and_update();
+				while let Some(key) = inline.pop_front() {
+					active_or_queued.remove(&key);
+					results.cancel(key);
+				}
+				continue;
+			},
 			completed = jobs.join_next(), if !jobs.is_empty() => {
 				let Some(Ok(loaded)) = completed else { break };
 				loaded
@@ -1931,15 +2165,18 @@ async fn run(
 			}, if !deferred_keys.is_empty() => {
 				match changed {
 					Ok(()) => {
-						if cdn_client.as_mut().is_some_and(CdnClient::is_ready) {
-							while let Some(key) = deferred_keys.pop_front() {
-								enqueue_key(key, &mut viewer, &mut artwork, &mut inline);
-							}
-						}
+						drain_deferred_if_ready(
+							&mut cdn_client,
+							&mut deferred_keys,
+							&mut viewer,
+							&mut inline,
+							&mut artwork,
+						);
 					}
 					Err(_) => {
 						let mut aborted = false;
 						while let Some(key) = deferred_keys.pop_front() {
+							active_or_queued.remove(&key);
 							tokio::select! {
 								biased;
 								_ = cancelled.changed() => {
@@ -1967,36 +2204,41 @@ async fn run(
 				}
 				continue;
 			},
-			key = requests.recv(), if viewer.len() + artwork.len() + inline.len() + deferred_keys.len() < QUEUED => {
+			key = requests.recv(), if viewer.len() + inline.len() + artwork.len() + deferred_keys.len() < QUEUED => {
 				let Some(key) = key else { break };
 				if *cancelled.borrow() { break; }
-				enqueue_key(key, &mut viewer, &mut artwork, &mut inline);
+				enqueue_unique(
+					key,
+					&mut active_or_queued,
+					&mut viewer,
+					&mut inline,
+					&mut artwork,
+				);
 				continue;
 			},
 			changed = control.limits.changed() => {
 				if changed.is_err() { break; }
 				let limits = *control.limits.borrow_and_update();
-				let [media, artwork] = &mut disks;
-				for (disk, limit) in [(media, limits.media_limit()), (artwork, limits.artwork_limit())] {
-					if let Some(cache) = disk.as_mut()
-						&& cache.set_limits(limit, limits.retention()).is_err()
-					{
-						*disk = None;
-					}
+				for reader in readers.iter_mut().flatten() {
+					reader.retention = limits.retention();
 				}
-				control.publish(&disks);
+				if let Some(tx) = &persist_tx {
+					let _ = tx.send(PersistOp::SetLimits(limits)).await;
+				}
 				continue;
 			},
 			partition = control.clears.recv() => {
 				let Some(partition) = partition else { break };
-				cleared[partition as usize] += 1;
-				let disk = &mut disks[partition as usize];
-				if let Some(cache) = disk.as_mut()
-					&& cache.clear().is_err()
-				{
-					*disk = None;
+				let index = partition as usize;
+				cleared[index] += 1;
+				if let Some(tx) = &persist_tx {
+					let _ = tx
+						.send(PersistOp::Clear {
+							partition: index,
+							generation: cleared[index],
+						})
+						.await;
 				}
-				control.publish(&disks);
 				continue;
 			},
 			_ = tokio::time::sleep(Duration::from_millis(500)),
@@ -2007,15 +2249,9 @@ async fn run(
 					&& inline.is_empty() =>
 			{
 				startup_maintenance_pending = false;
-				for disk in &mut disks {
-					if let Some(cache) = disk.as_mut()
-						&& !cache.pruned
-						&& cache.prune(0, 0).is_err()
-					{
-						*disk = None;
-					}
+				if let Some(tx) = &persist_tx {
+					let _ = tx.try_send(PersistOp::StartupPrune);
 				}
-				control.publish(&disks);
 				continue;
 			},
 		};
@@ -2026,7 +2262,7 @@ async fn run(
 				fetched,
 				image,
 				frames,
-				mut error,
+				error,
 				failure,
 				deferred,
 				cdn_cooldowns: updated_cooldowns,
@@ -2042,7 +2278,14 @@ async fn run(
 		}
 		if deferred {
 			if cdn_client.as_mut().is_some_and(CdnClient::is_ready) {
-				enqueue_key(key, &mut viewer, &mut artwork, &mut inline);
+				enqueue_key(key, &mut viewer, &mut inline, &mut artwork);
+				drain_deferred_if_ready(
+					&mut cdn_client,
+					&mut deferred_keys,
+					&mut viewer,
+					&mut inline,
+					&mut artwork,
+				);
 				continue;
 			}
 			if cdn_client
@@ -2053,32 +2296,48 @@ async fn run(
 				continue;
 			}
 		}
-		if generation == cleared[partition(&key) as usize]
+		active_or_queued.remove(&key);
+		let part = partition(&key) as usize;
+		let persist_key = (generation == cleared[part]
 			&& disk_key(&key).is_some()
-			&& let (Some(disk), Some(bytes)) = (&mut disks[partition(&key) as usize], &fetched)
-		{
-			if disk.write(&key, bytes).is_err() {
-				error = Some(CACHE_ERROR);
-			}
-			control.publish(&disks);
-		}
-		// Decoded results can wait for the UI; the encoded source is no longer needed.
-		drop(fetched);
+			&& fetched.is_some()
+			&& persist_tx.is_some())
+		.then(|| key.clone());
+		// Deliver decoded pixels to the UI FIRST; never stall rendering on disk writes or prunes.
 		tokio::select! {
 			biased;
 			_ = cancelled.changed() => break,
 			result = results.send(AvatarResult {
-			key,
-			image,
-			frames,
-			error,
-			stage: DecodeStage::Settled,
-			failure,
-			_reservation: None,
-		}) => if !result { break },
+				key,
+				image,
+				frames,
+				error,
+				stage: DecodeStage::Settled,
+				failure,
+				_reservation: None,
+			}) => if !result { break },
+		}
+		if let (Some(tx), Some(persist_key), Some(bytes)) = (&persist_tx, persist_key, fetched)
+			&& bytes.len() <= PERSIST_BYTES
+			&& let Ok(permit) = persist_bytes
+				.clone()
+				.try_acquire_many_owned(bytes.len() as u32)
+		{
+			// Drop write-back on overflow rather than blocking live UI delivery.
+			let _ = tx.try_send(PersistOp::Write {
+				partition: part,
+				generation,
+				key: persist_key,
+				bytes,
+				_permit: permit,
+			});
 		}
 	}
 	jobs.abort_all();
+	drop(persist_tx);
+	if let Some(handle) = persist_handle {
+		let _ = handle.await;
+	}
 }
 
 fn rasterize_emoji(source: &[u8], edge: u32) -> Option<egui::ColorImage> {
@@ -2121,10 +2380,15 @@ fn job_urls(key: &str) -> Option<MediaUrls> {
 	}
 }
 
-const JOBS: usize = 8;
+const JOBS: usize = 24;
+const DECODE_CONCURRENCY: usize = 8;
+const ANIMATION_DECODE_CONCURRENCY: usize = 2;
 // Blocking decoders outlive an aborted async waiter. Share admission across
 // worker/account replacements and retain each permit in the actual decoder.
-static DECODE_SLOTS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(JOBS)));
+static DECODE_SLOTS: LazyLock<Arc<Semaphore>> =
+	LazyLock::new(|| Arc::new(Semaphore::new(DECODE_CONCURRENCY)));
+static ANIMATION_DECODE_SLOTS: LazyLock<Arc<Semaphore>> =
+	LazyLock::new(|| Arc::new(Semaphore::new(ANIMATION_DECODE_CONCURRENCY)));
 
 async fn bounded_decode<T: Send + 'static>(
 	slots: Arc<Semaphore>,
@@ -2351,7 +2615,12 @@ async fn decode_blocking(
 	early: Option<ResultSender>,
 ) -> (Option<egui::ColorImage>, ui::GifFrames, Option<Vec<u8>>) {
 	let key = key.to_owned();
-	bounded_decode(DECODE_SLOTS.clone(), move || {
+	let slots = if budget.frames.is_some() {
+		ANIMATION_DECODE_SLOTS.clone()
+	} else {
+		DECODE_SLOTS.clone()
+	};
+	bounded_decode(slots, move || {
 		let Some(bytes) = (if lottie {
 			render_lottie(&bytes)
 		} else {
@@ -2534,22 +2803,39 @@ fn decode(bytes: &[u8], budget: &Budget) -> Option<egui::ColorImage> {
 	decoder.set_limits(limits).ok()?;
 	let (width, height) = decoder.dimensions();
 	if orientation == image::metadata::Orientation::NoTransforms
-		&& decoder.color_type() == image::ColorType::Rgba8
 		&& width <= budget.fit
 		&& height <= budget.fit
 	{
-		// CDN renditions already at their target size need one full-image allocation.
-		// Decode into Color32's safe byte view, then premultiply with bounded scratch.
-		let mut image = egui::ColorImage::filled(
-			[width as usize, height as usize],
-			egui::Color32::TRANSPARENT,
-		);
-		decoder.read_image(image.as_raw_mut()).ok()?;
-		for chunk in image.as_raw_mut().chunks_mut(64 * 1024) {
-			let converted = egui::ColorImage::from_rgba_unmultiplied([chunk.len() / 4, 1], chunk);
-			chunk.copy_from_slice(converted.as_raw());
+		match decoder.color_type() {
+			image::ColorType::Rgba8 => {
+				// CDN renditions already at their target size need one full-image allocation.
+				// Decode into Color32's safe byte view, then premultiply with bounded scratch.
+				let mut image = egui::ColorImage::filled(
+					[width as usize, height as usize],
+					egui::Color32::TRANSPARENT,
+				);
+				decoder.read_image(image.as_raw_mut()).ok()?;
+				for chunk in image.as_raw_mut().chunks_mut(64 * 1024) {
+					let converted =
+						egui::ColorImage::from_rgba_unmultiplied([chunk.len() / 4, 1], chunk);
+					chunk.copy_from_slice(converted.as_raw());
+				}
+				return Some(image);
+			}
+			image::ColorType::Rgb8 => {
+				// Opaque JPEG/WebP stills skip DynamicImage + intermediate Rgba8 allocation.
+				let len = (width as usize)
+					.checked_mul(height as usize)?
+					.checked_mul(3)?;
+				let mut rgb = vec![0u8; len];
+				decoder.read_image(&mut rgb).ok()?;
+				return Some(egui::ColorImage::from_rgb(
+					[width as usize, height as usize],
+					&rgb,
+				));
+			}
+			_ => {}
 		}
-		return Some(image);
 	}
 	let mut image = image::DynamicImage::from_decoder(decoder).ok()?;
 	image.apply_orientation(orientation);
@@ -2557,7 +2843,7 @@ fn decode(bytes: &[u8], budget: &Budget) -> Option<egui::ColorImage> {
 		image = image.resize(
 			budget.fit,
 			budget.fit,
-			image::imageops::FilterType::Lanczos3,
+			image::imageops::FilterType::Triangle,
 		);
 	}
 	let image = image.into_rgba8();
@@ -2572,16 +2858,11 @@ fn resize_to(image: image::RgbaImage, fit: u32) -> image::RgbaImage {
 	if (width, height) == image.dimensions() {
 		return image;
 	}
-	let filter = if image.width().max(image.height()) <= 2 * width.max(height) {
-		image::imageops::FilterType::Triangle
-	} else {
-		image::imageops::FilterType::Lanczos3
-	};
 	// The generic `imageops::resize` would be instantiated in this unoptimized dev crate, about
 	// 30 times slower per animation frame; the `DynamicImage` method runs the same filter
 	// compiled in the optimized `image` crate.
 	image::DynamicImage::ImageRgba8(image)
-		.resize_exact(width, height, filter)
+		.resize_exact(width, height, image::imageops::FilterType::Triangle)
 		.into_rgba8()
 }
 
@@ -2853,6 +3134,78 @@ fn frame_delay(seconds: f64) -> Duration {
 	Duration::from_millis(millis.clamp(20, 10_000))
 }
 
+fn prefit_animation_edge(
+	fit: u32,
+	shrinks: u32,
+	width: u32,
+	height: u32,
+	estimated_frames: usize,
+	budget: &FrameBudget,
+) -> (u32, u32) {
+	if shrinks == 0 || width == 0 || height == 0 || estimated_frames < 2 {
+		return (fit, shrinks);
+	}
+	let count = estimated_frames.min(budget.count);
+	let mut current_fit = fit;
+	let mut remaining_shrinks = shrinks;
+	while remaining_shrinks > 0 {
+		let (w, h) = ui::fit_edge(width, height, current_fit);
+		let frame_bytes = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+		if frame_bytes.saturating_mul(count + 1) <= budget.bytes {
+			break;
+		}
+		remaining_shrinks -= 1;
+		current_fit = ((current_fit as f32 * 0.707) as u32).max(1);
+	}
+	(current_fit, remaining_shrinks)
+}
+
+fn webp_frame_count(bytes: &[u8]) -> Option<u32> {
+	if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+		return None;
+	}
+	let mut pos = 12usize;
+	let mut count = 0u32;
+	while let Some(header) = bytes.get(pos..pos + 8) {
+		let fourcc = &header[..4];
+		let size = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
+		if fourcc == b"ANMF" {
+			count = count.saturating_add(1);
+		}
+		// RIFF chunks are padded to an even byte boundary.
+		let padded = size.saturating_add(size & 1);
+		pos = pos.checked_add(8)?.checked_add(padded)?;
+	}
+	(count > 0).then_some(count)
+}
+
+fn animation_header_hint(bytes: &[u8]) -> Option<(u32, u32, usize)> {
+	use image::ImageDecoder;
+	match image::guess_format(bytes).ok()? {
+		image::ImageFormat::Gif => {
+			let decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)).ok()?;
+			let (w, h) = decoder.dimensions();
+			// Large animated GIFs (>256px) typically carry dozens of frames; estimate 80 frames
+			// conservatively so oversized banners/embeds scale in a single decode pass.
+			let est = if w > 256 || h > 256 { 80 } else { 32 };
+			Some((w, h, est))
+		}
+		image::ImageFormat::WebP => {
+			let decoder = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes)).ok()?;
+			let (w, h) = decoder.dimensions();
+			let count = webp_frame_count(bytes).unwrap_or(32).max(2) as usize;
+			Some((w, h, count))
+		}
+		image::ImageFormat::Png => {
+			let decoder = image::codecs::png::PngDecoder::new(Cursor::new(bytes)).ok()?;
+			let (w, h) = decoder.dimensions();
+			let count = apng_frame_count(bytes).unwrap_or(32).max(2) as usize;
+			Some((w, h, count))
+		}
+		_ => None,
+	}
+}
+
 fn decode_animation(
 	bytes: &[u8],
 	budget: &FrameBudget,
@@ -2871,8 +3224,10 @@ fn decode_animation(
 		});
 	}
 	let started = Instant::now();
-	let mut fit = budget.fit;
-	let mut shrinks = budget.shrinks;
+	let (mut fit, mut shrinks) = match animation_header_hint(bytes) {
+		Some((w, h, est)) => prefit_animation_edge(budget.fit, budget.shrinks, w, h, est, budget),
+		None => (budget.fit, budget.shrinks),
+	};
 	let mut posted = false;
 	'decode: loop {
 		let mut frames: ui::GifFrames = Vec::new();
@@ -2935,6 +3290,23 @@ fn decode_animation(
 	}
 }
 
+/// The APNG frame count from `acTL`; `None` for non-APNG images.
+fn apng_frame_count(bytes: &[u8]) -> Option<u32> {
+	let mut chunks = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n")?;
+	while let [a, b, c, d, kind @ ..] = chunks
+		&& kind.len() >= 8
+	{
+		let length = u32::from_be_bytes([*a, *b, *c, *d]) as usize;
+		let (name, data) = kind.split_at(4);
+		match name {
+			b"acTL" => return Some(u32::from_be_bytes(data.get(0..4)?.try_into().ok()?)),
+			b"IDAT" => return None,
+			_ => chunks = data.get(length.checked_add(4)?..)?,
+		}
+	}
+	None
+}
+
 /// The APNG play count from `acTL`, where 0 means forever; `None` for other images.
 fn apng_plays(bytes: &[u8]) -> Option<u32> {
 	let mut chunks = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n")?;
@@ -2979,6 +3351,7 @@ fn animation_frames(bytes: &[u8]) -> Option<image::Frames<'_>> {
 }
 
 /// What a job needs to read one cached file off the worker loop; the loop keeps the accounting.
+#[derive(Clone)]
 struct DiskReader {
 	root: PathBuf,
 	retention: Duration,
@@ -2993,15 +3366,17 @@ impl DiskReader {
 			.as_ref()
 			.map(|shared| shared.protect(&path))
 			.transpose()?;
-		let file = match OpenOptions::new().read(true).write(true).open(&path) {
+		// Open read-only so cache hits never trigger write-intent AV scans on Windows.
+		let file = match OpenOptions::new().read(true).open(&path) {
 			Ok(file) => file,
 			Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
 			Err(error) => return Err(error),
 		};
 		let metadata = file.metadata()?;
+		let modified = metadata.modified()?;
 		if metadata.len() > encoded_limit(key) as u64
 			|| SystemTime::now()
-				.duration_since(metadata.modified()?)
+				.duration_since(modified)
 				.unwrap_or_default()
 				>= self.retention
 		{
@@ -3011,14 +3386,16 @@ impl DiskReader {
 		(&file)
 			.take(encoded_limit(key) as u64 + 1)
 			.read_to_end(&mut bytes)?;
+		drop(file);
 		if bytes.len() > encoded_limit(key) {
 			return Ok(None);
 		}
-		// Disk LRU follows successful reads, with coarse writes outside rendering.
-		// Repeated decodes during a minute must not cause repeated timestamp writes.
+		// Disk LRU follows successful reads, touching mtime best-effort at most once per 5 minutes.
 		let now = SystemTime::now();
-		if now.duration_since(metadata.modified()?).unwrap_or_default() >= Duration::from_secs(60) {
-			file.set_modified(now)?;
+		if now.duration_since(modified).unwrap_or_default() >= Duration::from_secs(300)
+			&& let Ok(writable) = OpenOptions::new().write(true).open(&path)
+		{
+			let _ = writable.set_modified(now);
 		}
 		if let Some(shared) = &self.shared {
 			shared.record_file_use(&path);
@@ -3183,7 +3560,29 @@ impl Disk {
 		Ok(())
 	}
 	fn prune(&mut self, reserve_bytes: u64, reserve_files: usize) -> io::Result<()> {
-		// Keep only 32 eviction candidates in RAM even if a pre-existing directory is enormous.
+		const PRUNE_BATCH: usize = 256;
+		let was_pruned = self.pruned;
+		let full_refresh_due = !was_pruned
+			|| (reserve_bytes == 0 && reserve_files == 0)
+			|| self.last_prune.elapsed() >= Duration::from_secs(24 * 60 * 60);
+		// Evict down to 85% of realistic limits (15% headroom) so full caches do not trigger a
+		// full directory walk on every single subsequent write.
+		let target_bytes = if self.limit.bytes >= 64 * 1024 {
+			(self.limit.bytes * 85 / 100)
+				.max(reserve_bytes)
+				.min(self.limit.bytes)
+		} else {
+			self.limit.bytes
+		};
+		let target_files = if self.limit.files >= 16 {
+			(self.limit.files * 85 / 100)
+				.max(reserve_files)
+				.min(self.limit.files)
+		} else {
+			self.limit.files
+		};
+		let mut evicted_bytes = 0u64;
+		// Keep at most PRUNE_BATCH eviction candidates in RAM even if a directory is huge.
 		loop {
 			let mut oldest = BinaryHeap::new();
 			self.bytes = 0;
@@ -3223,13 +3622,14 @@ impl Disk {
 						.unwrap_or_default()
 						>= self.retention
 				{
+					evicted_bytes = evicted_bytes.saturating_add(metadata.len());
 					remove_file_if_present(entry.path())?;
 					continue;
 				}
 				self.bytes = self.bytes.saturating_add(metadata.len());
 				self.files += 1;
 				oldest.push((modified, entry.path(), metadata.len()));
-				if oldest.len() > 32 {
+				if oldest.len() > PRUNE_BATCH {
 					oldest.pop();
 				}
 			}
@@ -3245,17 +3645,27 @@ impl Disk {
 				remove_file_if_present(path)?;
 				self.bytes = self.bytes.saturating_sub(bytes);
 				self.files = self.files.saturating_sub(1);
-				if self.bytes + reserve_bytes <= self.limit.bytes
-					&& self.files + reserve_files <= self.limit.files
+				evicted_bytes = evicted_bytes.saturating_add(bytes);
+				if self.bytes + reserve_bytes <= target_bytes
+					&& self.files + reserve_files <= target_files
 				{
 					break;
 				}
+			}
+			if self.bytes + reserve_bytes <= target_bytes
+				&& self.files + reserve_files <= target_files
+			{
+				break;
 			}
 		}
 		self.last_prune = Instant::now();
 		self.pruned = true;
 		if let Some(shared) = &self.shared {
-			shared.refresh()?;
+			if full_refresh_due {
+				shared.refresh()?;
+			} else if evicted_bytes > 0 {
+				shared.record_evicted(evicted_bytes, self.artwork);
+			}
 		}
 		Ok(())
 	}
@@ -3513,7 +3923,7 @@ mod tests {
 			image = image.resize(
 				budget.fit,
 				budget.fit,
-				image::imageops::FilterType::Lanczos3,
+				image::imageops::FilterType::Triangle,
 			);
 		}
 		let image = image.into_rgba8();
@@ -3784,6 +4194,7 @@ mod tests {
 			bundled_only: false,
 			limits: watch::channel(Default::default()).0,
 			clear_partition: async_mpsc::channel(1).0,
+			clear_inline: watch::channel(0).0,
 			usage: watch::channel(None).1,
 		};
 		let mut oversized = queued_image(1);
@@ -4246,7 +4657,7 @@ mod tests {
 					.unwrap();
 			}
 		}
-		let banner_budget = super::budget("guild-banner-1-a_0123456789abcdef0123456789abcdef")
+		let banner_budget = super::budget("anim:guild-banner-1-a_0123456789abcdef0123456789abcdef")
 			.frames
 			.unwrap();
 		let banner_frames = super::decode_animation(&banner, &banner_budget, |_| {}).unwrap();
@@ -4276,7 +4687,7 @@ mod tests {
 					.unwrap();
 			}
 		}
-		let icon_budget = super::budget("guild-1-a_0123456789abcdef0123456789abcdef")
+		let icon_budget = super::budget("anim:guild-1-a_0123456789abcdef0123456789abcdef")
 			.frames
 			.unwrap();
 		let icon_frames = super::decode_animation(&icon, &icon_budget, |_| {}).unwrap();
@@ -4334,7 +4745,7 @@ mod tests {
 		disk.write("default-0", &[1, 2, 3]).unwrap();
 		let path = root.join("default-0.png");
 		let file = OpenOptions::new().write(true).open(&path).unwrap();
-		file.set_modified(SystemTime::now() - Duration::from_secs(120))
+		file.set_modified(SystemTime::now() - Duration::from_secs(360))
 			.unwrap();
 		assert_eq!(disk.reader().read("default-0").unwrap().unwrap(), [1, 2, 3]);
 		assert!(
@@ -4343,7 +4754,7 @@ mod tests {
 				.unwrap_or_default()
 				< Duration::from_secs(60)
 		);
-		file.set_modified(SystemTime::now() - Duration::from_secs(20))
+		file.set_modified(SystemTime::now() - Duration::from_secs(120))
 			.unwrap();
 		let recent = file.metadata().unwrap().modified().unwrap();
 		disk.reader().read("default-0").unwrap().unwrap();
@@ -4519,6 +4930,10 @@ mod tests {
 		for (key, url) in [
 			(
 				"decoration-a_fed43ab12698df65902ba06727e20c0e".to_owned(),
+				"https://cdn.discordapp.com/avatar-decoration-presets/a_fed43ab12698df65902ba06727e20c0e.png?size=240&passthrough=false".to_owned(),
+			),
+			(
+				"anim:decoration-a_fed43ab12698df65902ba06727e20c0e".to_owned(),
 				"https://cdn.discordapp.com/avatar-decoration-presets/a_fed43ab12698df65902ba06727e20c0e.png?size=240&passthrough=true".to_owned(),
 			),
 			(
@@ -4554,6 +4969,7 @@ mod tests {
 		}
 		for bad in [
 			"decoration-../x",
+			"anim:decoration-fed43ab12698df65902ba06727e20c0e",
 			"nameplate-nameplates/../avatars/",
 			"nameplate-anim-0",
 			"effect-x-aaaa",
@@ -4563,8 +4979,11 @@ mod tests {
 		] {
 			assert!(cdn_url(bad).is_none(), "{bad}");
 		}
-		assert!(is_animated_key(
+		assert!(!is_animated_key(
 			"decoration-a_fed43ab12698df65902ba06727e20c0e"
+		));
+		assert!(is_animated_key(
+			"anim:decoration-a_fed43ab12698df65902ba06727e20c0e"
 		));
 		assert!(!is_animated_key(
 			"decoration-fed43ab12698df65902ba06727e20c0e"
@@ -4593,17 +5012,30 @@ mod tests {
 
 	#[test]
 	fn animated_banner_and_avatar_urls_and_keys() {
-		assert!(super::is_animated_key(
+		// Bare `a_` keys stay static by default; `anim:` explicitly opts into animated GIF frames.
+		assert!(!super::is_animated_key(
 			"banner-123-a_abcdef0123456789abcdef0123456789"
 		));
-		assert!(super::is_animated_key(
+		assert!(!super::is_animated_key(
 			"member-banner-999-123-a_abcdef0123456789abcdef0123456789"
 		));
-		assert!(super::is_animated_key(
+		assert!(!super::is_animated_key(
 			"member-avatar-999-123-a_abcdef0123456789abcdef0123456789"
 		));
-		assert!(super::is_animated_key(
+		assert!(!super::is_animated_key(
 			"123-a_abcdef0123456789abcdef0123456789"
+		));
+		assert!(super::is_animated_key(
+			"anim:banner-123-a_abcdef0123456789abcdef0123456789"
+		));
+		assert!(super::is_animated_key(
+			"anim:member-banner-999-123-a_abcdef0123456789abcdef0123456789"
+		));
+		assert!(super::is_animated_key(
+			"anim:member-avatar-999-123-a_abcdef0123456789abcdef0123456789"
+		));
+		assert!(super::is_animated_key(
+			"anim:123-a_abcdef0123456789abcdef0123456789"
 		));
 		assert!(!super::is_animated_key(
 			"banner-123-abcdef0123456789abcdef0123456789"
@@ -4621,17 +5053,36 @@ mod tests {
 		assert_eq!(
 			super::cdn_url("banner-123-a_abcdef0123456789abcdef0123456789").as_deref(),
 			Some(
+				"https://cdn.discordapp.com/banners/123/a_abcdef0123456789abcdef0123456789.webp?size=512"
+			)
+		);
+		assert_eq!(
+			super::cdn_url("anim:banner-123-a_abcdef0123456789abcdef0123456789").as_deref(),
+			Some(
 				"https://cdn.discordapp.com/banners/123/a_abcdef0123456789abcdef0123456789.gif?size=512"
 			)
 		);
 		assert_eq!(
 			super::cdn_url("member-banner-999-123-a_abcdef0123456789abcdef0123456789").as_deref(),
 			Some(
+				"https://cdn.discordapp.com/guilds/999/users/123/banners/a_abcdef0123456789abcdef0123456789.webp?size=512"
+			)
+		);
+		assert_eq!(
+			super::cdn_url("anim:member-banner-999-123-a_abcdef0123456789abcdef0123456789")
+				.as_deref(),
+			Some(
 				"https://cdn.discordapp.com/guilds/999/users/123/banners/a_abcdef0123456789abcdef0123456789.gif?size=512"
 			)
 		);
 		assert_eq!(
 			super::cdn_url("123-a_abcdef0123456789abcdef0123456789").as_deref(),
+			Some(
+				"https://cdn.discordapp.com/avatars/123/a_abcdef0123456789abcdef0123456789.webp?size=128"
+			)
+		);
+		assert_eq!(
+			super::cdn_url("anim:123-a_abcdef0123456789abcdef0123456789").as_deref(),
 			Some(
 				"https://cdn.discordapp.com/avatars/123/a_abcdef0123456789abcdef0123456789.gif?size=128"
 			)
@@ -4674,6 +5125,10 @@ mod tests {
 		);
 		assert_eq!(
 			cdn_url("member-banner-2-1-a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap(),
+			"https://cdn.discordapp.com/guilds/2/users/1/banners/a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.webp?size=512"
+		);
+		assert_eq!(
+			cdn_url("anim:member-banner-2-1-a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap(),
 			"https://cdn.discordapp.com/guilds/2/users/1/banners/a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.gif?size=512"
 		);
 		assert_eq!(
@@ -4697,6 +5152,10 @@ mod tests {
 		assert!(cdn_url("1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/").is_none());
 		assert_eq!(
 			cdn_url("1-a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap(),
+			"https://cdn.discordapp.com/avatars/1/a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.webp?size=128"
+		);
+		assert_eq!(
+			cdn_url("anim:1-a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap(),
 			"https://cdn.discordapp.com/avatars/1/a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.gif?size=128"
 		);
 		assert_eq!(
@@ -4705,6 +5164,10 @@ mod tests {
 		);
 		assert_eq!(
 			cdn_url("guild-1-a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap(),
+			"https://cdn.discordapp.com/icons/1/a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.webp?size=128"
+		);
+		assert_eq!(
+			cdn_url("anim:guild-1-a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap(),
 			"https://cdn.discordapp.com/icons/1/a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.gif?size=128"
 		);
 		assert_eq!(
@@ -4713,39 +5176,54 @@ mod tests {
 		);
 		assert_eq!(
 			cdn_url("guild-banner-1-a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap(),
+			"https://cdn.discordapp.com/banners/1/a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.webp?size=512"
+		);
+		assert_eq!(
+			cdn_url("anim:guild-banner-1-a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap(),
 			"https://cdn.discordapp.com/banners/1/a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.gif?size=512"
 		);
 		assert_eq!(
 			cdn_url("guild-banner-1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap(),
 			"https://cdn.discordapp.com/banners/1/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png?size=512"
 		);
-		assert!(is_animated_key(
+		assert!(!is_animated_key(
 			"guild-1-a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 		));
-		assert!(!is_animated_key("guild-1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
 		assert!(is_animated_key(
+			"anim:guild-1-a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		));
+		assert!(!is_animated_key("guild-1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+		assert!(!is_animated_key(
 			"guild-banner-1-a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		));
+		assert!(is_animated_key(
+			"anim:guild-banner-1-a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 		));
 		assert!(!is_animated_key(
 			"guild-banner-1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 		));
 		assert_eq!(
-			budget("1-a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").encoded,
+			budget("anim:1-a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").encoded,
 			MAX_ANIMATED_ENCODED
 		);
 		assert_eq!(
-			budget("guild-1-a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").encoded,
+			budget("anim:guild-1-a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").encoded,
 			MAX_ANIMATED_ENCODED
+		);
+		assert!(
+			budget("anim:guild-1-a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+				.frames
+				.is_some()
+		);
+		assert!(
+			budget("anim:guild-banner-1-a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+				.frames
+				.is_some()
 		);
 		assert!(
 			budget("guild-1-a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 				.frames
-				.is_some()
-		);
-		assert!(
-			budget("guild-banner-1-a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
-				.frames
-				.is_some()
+				.is_none()
 		);
 		assert_eq!(
 			partition("guild-banner-1-a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
@@ -4900,9 +5378,12 @@ mod tests {
 			fs::write(eviction.join(format!("synthetic-{index}.png")), []).unwrap();
 		}
 		disk.prune(0, 0).unwrap();
-		assert_eq!(disk.files, MAX_FILES);
+		// Headroom prune evicts a batch below MAX_FILES so subsequent writes stay O(1).
+		let after_prune = disk.files;
+		assert!((MAX_FILES * 80 / 100..MAX_FILES).contains(&after_prune));
 		disk.write("default-0", &bytes).unwrap();
-		assert_eq!(disk.files, MAX_FILES);
+		assert_eq!(disk.files, after_prune + 1);
+		assert!(disk.files <= MAX_FILES);
 		drop(disk);
 		clear_directory(Some(&eviction)).unwrap();
 		assert!(!eviction.exists());
@@ -4910,6 +5391,9 @@ mod tests {
 		let mut disk = Disk::open(account_a.clone()).unwrap();
 		disk.write("default-0", &bytes).unwrap();
 		assert_eq!(disk.files, 1);
+		for index in 1..6 {
+			disk.write(&format!("default-{index}"), &bytes).unwrap();
+		}
 		drop(disk);
 		let runtime = tokio::runtime::Runtime::new().unwrap();
 		let mut worker =
@@ -4924,9 +5408,9 @@ mod tests {
 		});
 		assert_eq!(result.image.unwrap().size, [128, 128]);
 		assert!(result.error.is_none());
-		// Fill the result channel, then cancel: shutdown must not wait on the renderer.
-		for _ in 0..32 {
-			assert!(worker.request("default-0".into()));
+		// Fill the result channel with distinct keys, then cancel: shutdown must not wait on the renderer.
+		for index in 0..6 {
+			assert!(worker.request(format!("default-{index}")));
 		}
 		runtime.block_on(async {
 			tokio::time::timeout(Duration::from_secs(5), async {
@@ -5177,7 +5661,14 @@ mod tests {
 		let c_inline = "media:is:1024x512:https://cdn.discordapp.com/attachments/1/2/pic.png?ex=111&is=222&hm=aaa";
 		assert_eq!(disk_key(a), disk_key(a_rotated));
 		assert_ne!(disk_key(a), disk_key(b_larger));
-		assert_ne!(disk_key(a), disk_key(c_inline));
+		// Inline and viewer share the disk entry for identical motion, size, and source.
+		assert_eq!(disk_key(a), disk_key(c_inline));
+		// Legacy embed keys also survive signature parameter rotation.
+		let legacy_a =
+			"embed:https://cdn.discordapp.com/attachments/1/2/pic.png?ex=111&is=222&hm=aaa";
+		let legacy_b =
+			"embed:https://cdn.discordapp.com/attachments/1/2/pic.png?ex=999&is=888&hm=bbb";
+		assert_eq!(disk_key(legacy_a), disk_key(legacy_b));
 	}
 
 	#[tokio::test]
@@ -5527,10 +6018,12 @@ fn rejected_media_keys_settle_permanently_instead_of_hanging_ui() {
 		let (_proxy_tx, proxy_rx) = watch::channel(None);
 		let (_limits_tx, limits_rx) = watch::channel(model::CachePreferences::default());
 		let (_clear_tx, clear_rx) = async_mpsc::channel(4);
+		let (_clear_inline_tx, clear_inline_rx) = watch::channel(0u64);
 		let (usage_tx, _usage_rx) = watch::channel(None);
 		let control = Control {
 			limits: limits_rx,
 			clears: clear_rx,
+			clear_inline: clear_inline_rx,
 			usage: usage_tx,
 			wake: egui::Context::default(),
 		};
@@ -5551,4 +6044,185 @@ fn rejected_media_keys_settle_permanently_instead_of_hanging_ui() {
 		let _ = cancel_tx.send(true);
 		worker.await.unwrap();
 	});
+}
+
+#[test]
+fn disk_prune_evicts_with_headroom_without_full_budget_refresh_every_write() {
+	let root = std::env::temp_dir().join(format!(
+		"serein-prune-headroom-test-{}-{}",
+		std::process::id(),
+		SystemTime::now()
+			.duration_since(SystemTime::UNIX_EPOCH)
+			.unwrap()
+			.as_nanos()
+	));
+	let limit = model::DiskLimit {
+		bytes: 1024 * 1024,
+		files: 100,
+	};
+	let mut disk = Disk::open_with(root.clone(), limit, Duration::from_secs(3600)).unwrap();
+	let payload = [42u8; 64];
+	for i in 0..100u64 {
+		let key = format!("{}-{:032x}", i + 1, i + 1);
+		disk.write(&key, &payload).unwrap();
+	}
+	assert_eq!(disk.usage().files, 100);
+	// Writing the 101st file evicts with 15% headroom (to <= 85 files total after write).
+	let overflow = format!("101-{:032x}", 101u64);
+	disk.write(&overflow, &payload).unwrap();
+	assert!(
+		disk.usage().files <= 85,
+		"expected 15% headroom after prune, got {} files",
+		disk.usage().files
+	);
+	let last_prune = disk.last_prune;
+	// Subsequent writes within the headroom must NOT trigger another prune walk.
+	for i in 102..112u64 {
+		let key = format!("{}-{:032x}", i, i);
+		disk.write(&key, &payload).unwrap();
+	}
+	assert_eq!(
+		disk.last_prune, last_prune,
+		"writes within 15% headroom must skip Disk::prune"
+	);
+	clear_directory(Some(&root)).unwrap();
+}
+
+#[test]
+fn deferred_keys_drain_when_proxy_becomes_ready_during_inflight_completion() {
+	let (proxy_tx, proxy_rx) = watch::channel(None);
+	let mut cdn = Some(CdnClient::new(proxy_rx));
+	let (mut viewer, mut inline, mut artwork, mut deferred) = (
+		VecDeque::new(),
+		VecDeque::new(),
+		VecDeque::new(),
+		VecDeque::new(),
+	);
+	let key_a = "media:is:512x512:https://cdn.discordapp.com/attachments/1/2/a.png".to_owned();
+	let key_b = "1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned();
+	deferred.push_back(key_a.clone());
+	deferred.push_back(key_b.clone());
+
+	// Proxy flips to ready and is observed via CdnClient::client() (consuming watch changed()).
+	proxy_tx
+		.send(Some(discord_api::proxy::ApiProxy::Direct))
+		.unwrap();
+	assert!(cdn.as_mut().and_then(CdnClient::client).is_some());
+	// Even though watch::Receiver::changed() would now block forever, drain_deferred_if_ready
+	// immediately re-queues every deferred key into its priority lane.
+	drain_deferred_if_ready(
+		&mut cdn,
+		&mut deferred,
+		&mut viewer,
+		&mut inline,
+		&mut artwork,
+	);
+	assert!(deferred.is_empty());
+	assert_eq!(inline.pop_front().as_deref(), Some(key_a.as_str()));
+	assert_eq!(artwork.pop_front().as_deref(), Some(key_b.as_str()));
+}
+
+#[test]
+fn inline_still_uses_lossy_webp_and_static_default_for_unhovered_animated_avatar() {
+	let inline = Rendition::parse(
+		"media:is:512x512:https://cdn.discordapp.com/attachments/1/2/photo.png?ex=abc&is=def&hm=sig",
+	)
+	.unwrap();
+	let inline_urls = media_urls(&inline).unwrap();
+	assert!(inline_urls.primary.contains("format=webp"));
+	assert!(
+		!inline_urls.primary.contains("quality=lossless"),
+		"inline still previews must use compact lossy WebP, not lossless: {}",
+		inline_urls.primary
+	);
+	let viewer = Rendition::parse(
+		"media:vs:2048x2048:https://cdn.discordapp.com/attachments/1/2/photo.png?ex=abc&is=def&hm=sig",
+	)
+	.unwrap();
+	let viewer_urls = media_urls(&viewer).unwrap();
+	assert!(viewer_urls.primary.contains("quality=lossless"));
+
+	assert_eq!(
+		cdn_url("42-a_0123456789abcdef0123456789abcdef").as_deref(),
+		Some(
+			"https://cdn.discordapp.com/avatars/42/a_0123456789abcdef0123456789abcdef.webp?size=128"
+		)
+	);
+	assert_eq!(
+		cdn_url("anim:42-a_0123456789abcdef0123456789abcdef").as_deref(),
+		Some(
+			"https://cdn.discordapp.com/avatars/42/a_0123456789abcdef0123456789abcdef.gif?size=128"
+		)
+	);
+	assert!(!is_animated_key("42-a_0123456789abcdef0123456789abcdef"));
+	assert!(is_animated_key(
+		"anim:42-a_0123456789abcdef0123456789abcdef"
+	));
+}
+
+#[test]
+fn viewer_and_inline_media_preempt_artwork_and_batch_drain_requests() {
+	let mut active = HashSet::new();
+	let (mut viewer, mut inline, mut artwork) = (VecDeque::new(), VecDeque::new(), VecDeque::new());
+	let avatar = "1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned();
+	let guild = "guild-2-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned();
+	let chat = "media:is:512x512:https://cdn.discordapp.com/attachments/1/2/photo.png".to_owned();
+	let lightbox =
+		"media:vs:2048x2048:https://cdn.discordapp.com/attachments/1/2/photo.png".to_owned();
+	// Enqueue chrome artwork first, then chat inline and lightbox viewer (with duplicates).
+	for key in [
+		avatar.clone(),
+		guild.clone(),
+		avatar.clone(),
+		chat.clone(),
+		chat.clone(),
+		lightbox.clone(),
+	] {
+		enqueue_unique(key, &mut active, &mut viewer, &mut inline, &mut artwork);
+	}
+	let mut dispatch_order = Vec::new();
+	while let Some(key) = viewer
+		.pop_front()
+		.or_else(|| inline.pop_front())
+		.or_else(|| artwork.pop_front())
+	{
+		dispatch_order.push(key);
+	}
+	assert_eq!(dispatch_order, vec![lightbox, chat, avatar, guild]);
+}
+
+#[test]
+#[ignore = "manual release timing; run with --release --ignored --nocapture"]
+fn disk_write_prune_full_cache_benchmark() {
+	let root = std::env::temp_dir().join(format!(
+		"serein-prune-bench-{}-{}",
+		std::process::id(),
+		SystemTime::now()
+			.duration_since(SystemTime::UNIX_EPOCH)
+			.unwrap()
+			.as_nanos()
+	));
+	let limit = model::DiskLimit {
+		bytes: 1024 * 1024 * 1024,
+		files: 4096,
+	};
+	let mut disk = Disk::open_with(root.clone(), limit, Duration::from_secs(90 * 86_400)).unwrap();
+	let payload = vec![7u8; 4096];
+	for i in 0..4096u64 {
+		let key = format!("{}-{:032x}", i + 1, i + 1);
+		disk.write(&key, &payload).unwrap();
+	}
+	assert_eq!(disk.usage().files, 4096);
+	let start = Instant::now();
+	for i in 4096..4196u64 {
+		let key = format!("{}-{:032x}", i + 1, i + 1);
+		disk.write(&key, &payload).unwrap();
+	}
+	let elapsed = start.elapsed();
+	println!(
+		"full-cache 100 writes at 4096-file cap: {:.2}ms (final files={})",
+		elapsed.as_secs_f64() * 1000.0,
+		disk.usage().files
+	);
+	clear_directory(Some(&root)).unwrap();
 }

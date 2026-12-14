@@ -1651,7 +1651,29 @@ mod tests {
 			panic!()
 		};
 		assert!(add);
-		assert!(state.prepare_reaction(id, emoji.clone()).is_none());
+		// Second rapid click queues optimistically instead of dropping while first is in flight.
+		let other_emoji = model::ReactionEmoji {
+			id: None,
+			name: Some("🔥".into()),
+		};
+		let Command::Reactions(R::Set {
+			request: second_request,
+			add: second_add,
+			..
+		}) = state.prepare_reaction(id, other_emoji.clone()).unwrap()
+		else {
+			panic!()
+		};
+		assert!(second_add);
+		apply(
+			&mut state,
+			Event::Reactions(E::Written {
+				channel,
+				message: id,
+				request: second_request,
+				result: Ok(()),
+			}),
+		);
 		apply(
 			&mut state,
 			Event::Reactions(E::Written {
@@ -1712,7 +1734,11 @@ mod tests {
 		state.command_rejected(command);
 		assert!(state.reactions.writing.is_none());
 		assert_eq!(state.freshness, Freshness::Fresh);
-		// Successful reaction removal/readback changes only reactions, not chat access.
+		assert_eq!(
+			state.timeline.get(id).unwrap().reactions,
+			Some(values.clone())
+		);
+		// Successful reaction removal commits immediately without wiping reactions or scheduling a readback.
 		let original_content = state.timeline.get(id).unwrap().content.clone();
 		let Command::Reactions(R::Set {
 			request,
@@ -1731,22 +1757,16 @@ mod tests {
 				result: Ok(()),
 			}),
 		);
+		let expected = vec![model::Reaction {
+			count_details: model::ReactionCountDetails::default(),
+			burst_colors: Vec::new(),
+			emoji: emoji.clone(),
+			count: 2,
+			me: false,
+			me_burst: false,
+		}];
 		assert_eq!(state.timeline.get(id).unwrap().content, original_content);
-		let Command::Reactions(R::Read { request, .. }) = state.next_reaction_read().unwrap()
-		else {
-			panic!()
-		};
-		apply(
-			&mut state,
-			Event::Reactions(E::Read {
-				channel,
-				message: id,
-				request,
-				result: Ok(vec![]),
-			}),
-		);
-		assert_eq!(state.timeline.get(id).unwrap().content, original_content);
-		assert_eq!(state.timeline.get(id).unwrap().reactions, Some(vec![]));
+		assert_eq!(state.timeline.get(id).unwrap().reactions, Some(expected));
 		assert_eq!(state.freshness, Freshness::Fresh);
 		assert!(state.next_reaction_read().is_none());
 		// Reaction events during history loading cannot be overwritten by that page.

@@ -93,7 +93,7 @@ impl Desktop {
 		let runtime = match prebuilt_runtime {
 			Some(runtime) => runtime,
 			None => tokio::runtime::Builder::new_multi_thread()
-				.worker_threads(2)
+				.worker_threads(super::tokio_worker_threads())
 				.enable_all()
 				.build()?,
 		};
@@ -998,6 +998,8 @@ impl Desktop {
 			login: None,
 			captcha: captcha::Captcha::default(),
 			connection: None,
+			pending_disconnect: Default::default(),
+			last_avatar_channel: state.selected,
 			state,
 			messaging,
 			pointer: pointer::Pointer::default(),

@@ -192,17 +192,73 @@ fn offline_voice_event(control: client_core::voice::Command) -> Event {
 	}
 }
 
+fn pre_bootstrap_gateway_event_ignored(event: &Event, owner_ready: bool) -> bool {
+	!owner_ready && matches!(event, Event::Disconnected | Event::Resync)
+}
+
+#[derive(Default)]
+struct ReactionUsersTasks {
+	target: Option<(model::Id, model::Id, model::ReactionEmoji)>,
+	normal: Option<AbortTask>,
+	burst: Option<AbortTask>,
+}
+
+impl ReactionUsersTasks {
+	fn cancel_all(&mut self) {
+		self.target = None;
+		drop(self.normal.take());
+		drop(self.burst.take());
+	}
+
+	fn cancel_for_channel_change(&mut self, channel: model::Id) {
+		if self
+			.target
+			.as_ref()
+			.is_some_and(|(current, _, _)| *current != channel)
+		{
+			self.cancel_all();
+		}
+	}
+
+	fn replace(
+		&mut self,
+		channel: model::Id,
+		message: model::Id,
+		emoji: model::ReactionEmoji,
+		burst: bool,
+		task: AbortTask,
+	) {
+		let same_target = self
+			.target
+			.as_ref()
+			.is_some_and(|(c, m, e)| *c == channel && *m == message && e.same(&emoji));
+		if !same_target {
+			self.cancel_all();
+			self.target = Some((channel, message, emoji));
+		}
+		if burst {
+			self.burst = Some(task);
+		} else {
+			self.normal = Some(task);
+		}
+	}
+}
+
 fn session_ending_failure(event: &Event) -> Option<Failure> {
 	let fatal = |failure: Failure| failure.ends_session().then_some(failure);
 	let fatal_non_capacity = |failure: Failure| {
-		(failure.ends_session() && failure != Failure::Capacity).then_some(failure)
+		(failure.ends_session() && !matches!(failure, Failure::Capacity | Failure::CapacityAt(_)))
+			.then_some(failure)
 	};
 	match event {
-		Event::ChannelPreferences(finished) => {
-			finished.result.as_ref().err().copied().and_then(fatal)
-		}
+		Event::ChannelPreferences(finished) => finished
+			.result
+			.as_ref()
+			.err()
+			.copied()
+			.and_then(fatal_non_capacity),
 		Event::Mfa(mfa) => match mfa {
-			client_core::mfa::Event::Updated { result: Err(f), .. } => fatal(*f),
+			client_core::mfa::Event::Updated { result: Err(f), .. } => fatal_non_capacity(*f),
 			client_core::mfa::Event::Updated { result: Ok(_), .. }
 			| client_core::mfa::Event::Required(_) => None,
 		},
@@ -210,7 +266,7 @@ fn session_ending_failure(event: &Event) -> Option<Failure> {
 			client_core::application_commands::CompletionEvent::Submitted {
 				result: Err(f),
 				..
-			} => fatal(*f),
+			} => fatal_non_capacity(*f),
 			client_core::application_commands::CompletionEvent::Submitted {
 				result: Ok(_), ..
 			}
@@ -248,7 +304,9 @@ fn session_ending_failure(event: &Event) -> Option<Failure> {
 			result.as_ref().err().copied().and_then(fatal_non_capacity)
 		}
 		Event::Interaction(interaction) => match interaction {
-			client_core::interactions::Event::Submitted { result: Err(f), .. } => fatal(*f),
+			client_core::interactions::Event::Submitted { result: Err(f), .. } => {
+				fatal_non_capacity(*f)
+			}
 			client_core::interactions::Event::Submitted { result: Ok(_), .. }
 			| client_core::interactions::Event::Session(_)
 			| client_core::interactions::Event::Success { .. }
@@ -266,26 +324,47 @@ fn session_ending_failure(event: &Event) -> Option<Failure> {
 			result.as_ref().err().copied().and_then(fatal_non_capacity)
 		}
 		Event::ChannelAction(action) => match action {
-			client_core::channel_actions::Event::Finished { result: Err(f), .. } => fatal(*f),
+			client_core::channel_actions::Event::Finished { result: Err(f), .. } => {
+				fatal_non_capacity(*f)
+			}
 			client_core::channel_actions::Event::Finished { result: Ok(_), .. } => None,
 		},
-		Event::ServerAdmin(admin) => admin.result.as_ref().err().copied().and_then(fatal),
-		Event::ServerSettings(settings) => settings.result.as_ref().err().copied().and_then(fatal),
-		Event::MemberGuide(guide) => guide.result.as_ref().err().copied().and_then(fatal),
+		Event::ServerAdmin(admin) => admin
+			.result
+			.as_ref()
+			.err()
+			.copied()
+			.and_then(fatal_non_capacity),
+		Event::ServerSettings(settings) => settings
+			.result
+			.as_ref()
+			.err()
+			.copied()
+			.and_then(fatal_non_capacity),
+		Event::MemberGuide(guide) => guide
+			.result
+			.as_ref()
+			.err()
+			.copied()
+			.and_then(fatal_non_capacity),
 		Event::Onboarding(onboarding) => match onboarding {
 			client_core::onboarding::Event::Loaded { result: Err(f), .. }
-			| client_core::onboarding::Event::Submitted { result: Err(f), .. } => fatal(*f),
+			| client_core::onboarding::Event::Submitted { result: Err(f), .. } => fatal_non_capacity(*f),
 			client_core::onboarding::Event::Loaded { result: Ok(_), .. }
 			| client_core::onboarding::Event::Submitted { result: Ok(_), .. }
 			| client_core::onboarding::Event::Gates { .. } => None,
 		},
-		Event::JoinInvite { result, .. } => result.as_ref().err().copied().and_then(fatal),
-		Event::GuildCreated { result, .. } => result.as_ref().err().copied().and_then(fatal),
+		Event::JoinInvite { result, .. } => {
+			result.as_ref().err().copied().and_then(fatal_non_capacity)
+		}
+		Event::GuildCreated { result, .. } => {
+			result.as_ref().err().copied().and_then(fatal_non_capacity)
+		}
 		Event::GuildFolders(result) => result.as_ref().err().copied().and_then(fatal_non_capacity),
 		Event::UserAction(action) => match action {
 			client_core::user_actions::Event::DmOpened { result: Err(f), .. }
 			| client_core::user_actions::Event::NoteLoaded { result: Err(f), .. }
-			| client_core::user_actions::Event::Written { result: Err(f), .. } => fatal(*f),
+			| client_core::user_actions::Event::Written { result: Err(f), .. } => fatal_non_capacity(*f),
 			client_core::user_actions::Event::DmOpened { result: Ok(_), .. }
 			| client_core::user_actions::Event::NoteLoaded { result: Ok(_), .. }
 			| client_core::user_actions::Event::Written { result: Ok(_), .. }
@@ -313,7 +392,7 @@ fn session_ending_failure(event: &Event) -> Option<Failure> {
 		},
 		Event::ServerAction(action) => match action {
 			client_core::server_actions::Event::InviteSent { result: Err(f), .. }
-			| client_core::server_actions::Event::Written { result: Err(f), .. } => fatal(*f),
+			| client_core::server_actions::Event::Written { result: Err(f), .. } => fatal_non_capacity(*f),
 			client_core::server_actions::Event::InviteSent { result: Ok(_), .. }
 			| client_core::server_actions::Event::Written { result: Ok(_), .. } => None,
 		},
@@ -321,13 +400,15 @@ fn session_ending_failure(event: &Event) -> Option<Failure> {
 			client_core::group_actions::Event::Created { result: Err(f), .. }
 			| client_core::group_actions::Event::MembersLoaded { result: Err(f), .. }
 			| client_core::group_actions::Event::Written { result: Err(f), .. }
-			| client_core::group_actions::Event::InviteCreated { result: Err(f), .. } => fatal(*f),
+			| client_core::group_actions::Event::InviteCreated { result: Err(f), .. } => {
+				fatal_non_capacity(*f)
+			}
 			client_core::group_actions::Event::Created { result: Ok(_), .. }
 			| client_core::group_actions::Event::MembersLoaded { result: Ok(_), .. }
 			| client_core::group_actions::Event::Written { result: Ok(_), .. }
 			| client_core::group_actions::Event::InviteCreated { result: Ok(_), .. } => None,
 		},
-		Event::Invite { result, .. } => result.as_ref().err().copied().and_then(fatal),
+		Event::Invite { result, .. } => result.as_ref().err().copied().and_then(fatal_non_capacity),
 		Event::PostCreated { result, .. } => {
 			result.as_ref().err().copied().and_then(fatal_non_capacity)
 		}
@@ -353,9 +434,18 @@ fn session_ending_failure(event: &Event) -> Option<Failure> {
 		Event::InboxAction { result, .. } => {
 			result.as_ref().err().copied().and_then(fatal_non_capacity)
 		}
-		Event::Report(report) => report.result.as_ref().err().copied().and_then(fatal),
-		Event::FirstDirectMessage { result, .. } => result.as_ref().err().copied().and_then(fatal),
-		Event::VoiceStatusSet { result, .. } => result.as_ref().err().copied().and_then(fatal),
+		Event::Report(report) => report
+			.result
+			.as_ref()
+			.err()
+			.copied()
+			.and_then(fatal_non_capacity),
+		Event::FirstDirectMessage { result, .. } => {
+			result.as_ref().err().copied().and_then(fatal_non_capacity)
+		}
+		Event::VoiceStatusSet { result, .. } => {
+			result.as_ref().err().copied().and_then(fatal_non_capacity)
+		}
 		Event::Gifs { result, .. } => result.as_ref().err().copied().and_then(fatal_non_capacity),
 		Event::GifFavorites { result, .. } => {
 			result.as_ref().err().copied().and_then(fatal_non_capacity)
@@ -366,7 +456,7 @@ fn session_ending_failure(event: &Event) -> Option<Failure> {
 		Event::ReadState(read) => match read {
 			client_core::read_state::Event::Result { result: Err(f), .. }
 			| client_core::read_state::Event::GuildAck { result: Err(f), .. }
-			| client_core::read_state::Event::AllAck { result: Err(f), .. } => fatal(*f),
+			| client_core::read_state::Event::AllAck { result: Err(f), .. } => fatal_non_capacity(*f),
 			client_core::read_state::Event::Result { result: Ok(_), .. }
 			| client_core::read_state::Event::GuildAck { result: Ok(_), .. }
 			| client_core::read_state::Event::AllAck { result: Ok(_), .. }
@@ -377,7 +467,7 @@ fn session_ending_failure(event: &Event) -> Option<Failure> {
 		Event::Reactions(reaction) => match reaction {
 			client_core::reactions::Event::Read { result: Err(f), .. }
 			| client_core::reactions::Event::Written { result: Err(f), .. }
-			| client_core::reactions::Event::Users { result: Err(f), .. } => fatal(*f),
+			| client_core::reactions::Event::Users { result: Err(f), .. } => fatal_non_capacity(*f),
 			client_core::reactions::Event::Read { result: Ok(_), .. }
 			| client_core::reactions::Event::Written { result: Ok(_), .. }
 			| client_core::reactions::Event::Users { result: Ok(_), .. }
@@ -425,10 +515,17 @@ fn session_ending_failure(event: &Event) -> Option<Failure> {
 			result.as_ref().err().copied().and_then(fatal_non_capacity)
 		}
 		Event::HistoryFailed { failure, .. } => fatal_non_capacity(*failure),
-		Event::ReplyPreview(preview) => preview.result.as_ref().err().copied().and_then(fatal),
+		Event::ReplyPreview(preview) => preview
+			.result
+			.as_ref()
+			.err()
+			.copied()
+			.and_then(fatal_non_capacity),
 		Event::Edited { result, .. } => result.as_ref().err().copied().and_then(fatal_non_capacity),
 		Event::Pinned { result, .. } => result.as_ref().err().copied().and_then(fatal_non_capacity),
-		Event::SendResult { result, .. } => result.as_ref().err().copied().and_then(fatal),
+		Event::SendResult { result, .. } => {
+			result.as_ref().err().copied().and_then(fatal_non_capacity)
+		}
 		Event::Failure(failure) => fatal(*failure),
 		Event::CommunityChanged { .. }
 		| Event::ActiveEvents { .. }
@@ -683,6 +780,13 @@ impl Connection {
                         if activity_observed.send_if_modified(|current| { if *current == observation { false } else { *current = observation; true } }) { activity_wake.request_repaint(); }
                         Ok(())
                     },|event,epoch|{
+                        if pre_bootstrap_gateway_event_ignored(&event, gateway_owner_slot.get().is_some()) {
+                            if let Some(gateway_api) = gateway_api_slot.get() {
+                                let _ = gateway_api.interaction_session(None);
+                            }
+                            let _ = voice_online.send(false);
+                            return Ok(());
+                        }
                         let gateway_api = gateway_api_slot.get().ok_or(Failure::Protocol)?;
                         let owner_id = *gateway_owner_slot.get().ok_or(Failure::Protocol)?;
                         if gateway_delivery.delivery_blocked() {let _=voice_online.send(false);gateway_api.interaction_session(None)?;return Err(Failure::Busy);}
@@ -836,6 +940,8 @@ impl Connection {
                 // Keep hangup/mute controls responsive while an HTTP message write is awaiting Discord.
                 let (write_send,mut write_receive)=mpsc::channel(COMMAND_SLOTS);
                 let write_api=api.clone();let write_emit=emit.clone();let write_finished=finished.clone();let write_wake=wake.clone();
+                let upload_delivery=delivery_gate.clone();
+                let mut reaction_delivery=delivery_gate.clone();
                 let mut write_delivery=delivery_gate;
                 let mut writes=AbortTask(tokio::spawn(async move {
                     while let Some(command)=write_receive.recv().await {
@@ -844,6 +950,19 @@ impl Connection {
                         let failure=session_ending_failure(&event);
                         let error=write_emit(event).err().or(failure);
                         if let Some(error)=error {write_api.stop();let _=write_finished.send(Some(error));write_wake.request_repaint();break;}
+                    }
+                }));
+                // Dedicated reaction write lane so 429 message-send retries or MarkRead bursts never stall clicks.
+                let (reaction_write_send,mut reaction_write_receive)=mpsc::channel(COMMAND_SLOTS);
+                let reaction_api=api.clone();let reaction_emit=emit.clone();let reaction_finished=finished.clone();let reaction_wake=wake.clone();
+                let mut reaction_writes=AbortTask(tokio::spawn(async move {
+                    while let Some(command)=reaction_write_receive.recv().await {
+                        if reaction_delivery.wait_for(|state| !state.blocked && !state.recovering).await.is_err(){break;}
+                        let event=reaction_api.execute(command).await;
+                        let failure=session_ending_failure(&event);
+                        let error=reaction_emit(event).err().or(failure);
+                        if let Some(error)=error {reaction_api.stop();let _=reaction_finished.send(Some(error));reaction_wake.request_repaint();break;}
+                        reaction_wake.request_repaint();
                     }
                 }));
                 // Administrative writes may wait for owner verification without holding up
@@ -876,6 +995,7 @@ impl Connection {
                 let mut soundboard:[Option<AbortTask>;6]=[None,None,None,None,None,None];
                 let mut poll_voters:Option<AbortTask>=None;
                 let mut reaction_read:Option<AbortTask>=None;
+                let mut reaction_users=ReactionUsersTasks::default();
                 let mut typing_send:Option<AbortTask>=None;
                 let mut ringing:Option<AbortTask>=None;
                 let mut recipient_ringing:Option<(client_core::voice::Command,AbortTask)>=None;
@@ -906,7 +1026,7 @@ impl Connection {
                                 Ok(request)=>request,Err(event)=>{if let Err(error)=emit(Event::ChannelPreferences(*event)){api.stop();let _=finished.send(Some(error));}wake.request_repaint();return;}
                             };
                             let event=api.execute(Command::ChannelPreferences(request)).await;
-                            let failure=match &event {Event::ChannelPreferences(client_core::preferences_sync::Finished{result:Err(f),..}) if f.ends_session()=>Some(*f),_=>None};
+                            let failure=session_ending_failure(&event);
                             if let Some(error)=emit(event).err().or(failure) {api.stop();let _=finished.send(Some(error));}
                             wake.request_repaint();
                         })));
@@ -927,6 +1047,7 @@ impl Connection {
 						}
                         _=&mut gateway_task.0=>{break;}
                         _=&mut writes.0=>{break;}
+                        _=&mut reaction_writes.0=>{break;}
                         changed=recipient_scope_changed.changed()=> {
                             if changed.is_err() {break;}
                             recipient_scope_changed.borrow_and_update();
@@ -964,18 +1085,25 @@ impl Connection {
                         }
                         changed=voice_availability.changed()=> {
 								if changed.is_err() {break;}
-								if !*voice_availability.borrow_and_update() {drop(pending_preferences.take());drop(ringing.take());drop(recipient_ringing.take());drop(profile.take());drop(stream_preview.take());drop(search.take());drop(typing_send.take());inbox.cancel_read();if let Some(cancel)=&upload_cancel {let _=cancel.send(true);}}
+								if !*voice_availability.borrow_and_update() {drop(ringing.take());drop(recipient_ringing.take());drop(stream_preview.take());drop(typing_send.take());}
                         }
                         changed=lifecycle_changed.changed()=> {
                             if changed.is_err() {break;}
                             let latest=*lifecycle_changed.borrow_and_update();
+                            let session_reset=current_lifecycle.session!=latest.session;
                             let channels=dm_channels.lock().map_err(|_|Failure::Protocol)?;
                             let calls=recipient_call.lock().map_err(|_|Failure::Protocol)?;
-                            if apply_voice_lifecycle(&mut current_lifecycle,latest,&mut voice_request,&calls,&channels) {drop(ringing.take());drop(recipient_ringing.take());drop(profile.take());drop(stream_preview.take());drop(search.take());drop(typing_send.take());inbox.cancel_read();if let Some(cancel)=&upload_cancel {let _=cancel.send(true);}}
+                            if apply_voice_lifecycle(&mut current_lifecycle,latest,&mut voice_request,&calls,&channels) {
+                                drop(ringing.take());drop(recipient_ringing.take());drop(stream_preview.take());drop(typing_send.take());
+                                if session_reset {
+                                    drop(pending_preferences.take());drop(profile.take());drop(search.take());inbox.cancel_read();reaction_users.cancel_all();
+                                    if let Some(cancel)=&upload_cancel {let _=cancel.send(true);}
+                                }
+                            }
                         }
                         request=upload_receive.recv()=>{
                             let Some(request)=request else {break;};
-                            if !*voice_availability.borrow() || upload.as_ref().is_some_and(|job|!job.0.is_finished()) {
+                            if upload_delivery.borrow().blocked || upload.as_ref().is_some_and(|job|!job.0.is_finished()) {
                                 match request.command {
                                     Command::Interaction(request)=>emit(Event::Interaction(client_core::interactions::Event::Submitted{nonce:request.nonce,result:Err(Failure::ProtocolAt("Upload unavailable; reselect the file to retry"))}))?,
                                     Command::Send{nonce,..}=>emit(Event::SendResult{nonce,result:Err(Failure::ProtocolAt("Upload unavailable; reselect the file to retry"))})?,
@@ -1015,9 +1143,16 @@ impl Connection {
                             if release_taken_over(&mut voice_request,*takeover_receive.borrow()) {drop(ringing.take());drop(recipient_ringing.take());recipient_call.lock().map_err(|_|Failure::Protocol)?.active=None;}
                             {
                                 let latest=*lifecycle_changed.borrow_and_update();
+                                let session_reset=current_lifecycle.session!=latest.session;
                                 let channels=dm_channels.lock().map_err(|_|Failure::Protocol)?;
                                 let calls=recipient_call.lock().map_err(|_|Failure::Protocol)?;
-                                if apply_voice_lifecycle(&mut current_lifecycle,latest,&mut voice_request,&calls,&channels) {drop(ringing.take());drop(recipient_ringing.take());drop(profile.take());drop(stream_preview.take());drop(search.take());if let Some(cancel)=&upload_cancel {let _=cancel.send(true);}}
+                                if apply_voice_lifecycle(&mut current_lifecycle,latest,&mut voice_request,&calls,&channels) {
+                                    drop(ringing.take());drop(recipient_ringing.take());drop(stream_preview.take());
+                                    if session_reset {
+                                        drop(pending_preferences.take());drop(profile.take());drop(search.take());inbox.cancel_read();reaction_users.cancel_all();
+                                        if let Some(cancel)=&upload_cancel {let _=cancel.send(true);}
+                                    }
+                                }
                             }
                             let Some(command)=command else {break;};
 							if let Some(key)=ReadKey::of(&command,generation) {
@@ -1060,7 +1195,7 @@ impl Connection {
                                 let api=api.clone();let emit=emit.clone();let finished=finished.clone();let wake=wake.clone();
                                 mfa_job=Some(AbortTask(tokio::spawn(async move {
                                     let event=api.execute(Command::Mfa(request)).await;
-                                    let failure=match &event {Event::Mfa(client_core::mfa::Event::Updated{result:Err(f),..}) if f.ends_session()=>Some(*f),_=>None};
+                                    let failure=session_ending_failure(&event);
                                     if let Some(error)=emit(event).err().or(failure) {api.stop();let _=finished.send(Some(error));}
                                     wake.request_repaint();
                                 })));
@@ -1075,10 +1210,7 @@ impl Connection {
                                 let api=api.clone();let emit=emit.clone();let finished=finished.clone();let wake=wake.clone();
                                 administrative=Some(AbortTask(tokio::spawn(async move {
                                     let event=api.execute(command).await;
-                                    let failure=match &event {
-                                        Event::ServerAdmin(client_core::server_admin::Event{result:Err(f),..})|Event::ServerSettings(client_core::server_settings::Event{result:Err(f),..})|Event::ServerAction(client_core::server_actions::Event::Written{result:Err(f),..})|Event::ChannelAction(client_core::channel_actions::Event::Finished{result:Err(f),..})|Event::Onboarding(client_core::onboarding::Event::Submitted{result:Err(f),..})|Event::AuthSessions{result:Err(f),..} if f.ends_session()=>Some(*f),
-                                        _=>None,
-                                    };
+                                    let failure=session_ending_failure(&event);
                                     if let Some(error)=emit(event).err().or(failure) {api.stop();let _=finished.send(Some(error));}
                                     wake.request_repaint();
                                 })));
@@ -1103,7 +1235,7 @@ impl Connection {
                                     }}=>return,
                                         event=api.execute(command)=>event,
                                     };
-                                    let failure=match &event {Event::Community(client_core::community::Event{result:Err(f),..}) if f.ends_session()=>Some(*f),_=>None};
+                                    let failure=session_ending_failure(&event);
                                     if let Some(error)=emit(event).err().or(failure) {api.stop();let _=finished.send(Some(error));}
                                     wake.request_repaint();
                                 })));
@@ -1121,7 +1253,7 @@ impl Connection {
                                 let api=api.clone();let emit=emit.clone();let finished=finished.clone();let wake=wake.clone();
                                 reply_previews.push(AbortTask(tokio::spawn(async move {
                                     let event=api.execute(Command::ReplyPreview { channel,message,request }).await;
-                                    let failure=match &event {Event::ReplyPreview(result)=>result.result.as_ref().err().copied().filter(|f|f.ends_session()),_=>None};
+                                    let failure=session_ending_failure(&event);
                                     if let Some(error)=emit(event).err().or(failure) {api.stop();let _=finished.send(Some(error));}
                                     wake.request_repaint();
                                 })));
@@ -1138,7 +1270,7 @@ impl Connection {
                                 let api=api.clone();let emit=emit.clone();let finished=finished.clone();let wake=wake.clone();
                                 inbox.track(write,tokio::spawn(async move {
                                     let event=api.execute(command).await;
-                                    let failure=match &event {Event::Mentions{result:Err(f),..}|Event::InboxAction{result:Err(f),..}|Event::UnreadPreview{result:Err(f),..} if f.ends_session() && *f!=Failure::Capacity=>Some(*f),_=>None};
+                                    let failure=session_ending_failure(&event);
                                     let error=emit(event).err().or(failure);
                                     if let Some(error)=error {api.stop();let _=finished.send(Some(error));}
                                     wake.request_repaint();
@@ -1151,7 +1283,7 @@ impl Connection {
                                 let api=api.clone();let emit=emit.clone();let finished=finished.clone();let wake=wake.clone();
                                 gif_favorites=Some(AbortTask(tokio::spawn(async move {
                                     let event=api.execute(command).await;
-                                    let failure=match &event {Event::GifFavorites{result:Err(f),..} if f.ends_session() && *f!=Failure::Capacity=>Some(*f),_=>None};
+                                    let failure=session_ending_failure(&event);
                                     let error=emit(event).err().or(failure);
                                     if let Some(error)=error {api.stop();let _=finished.send(Some(error));}
                                     wake.request_repaint();
@@ -1164,7 +1296,7 @@ impl Connection {
                                 let api=api.clone();let emit=emit.clone();let finished=finished.clone();let wake=wake.clone();
                                 autocomplete=Some(AbortTask(tokio::spawn(async move {
                                     let event=api.execute(command).await;
-                                    let failure=match &event {Event::Autocomplete(client_core::application_commands::CompletionEvent::Submitted{result:Err(f),..}) if f.ends_session()=>Some(*f),_=>None};
+                                    let failure=session_ending_failure(&event);
                                     let error=emit(event).err().or(failure);
                                     if let Some(error)=error {api.stop();let _=finished.send(Some(error));}
                                     wake.request_repaint();
@@ -1302,11 +1434,32 @@ impl Connection {
                                 let api=api.clone();let emit=emit.clone();let finished=finished.clone();let wake=wake.clone();
                                 reaction_read=Some(AbortTask(tokio::spawn(async move {
                                     let event=api.execute(command).await;
-                                    let failure=match &event {Event::Reactions(client_core::reactions::Event::Read{result:Err(f),..}) if f.ends_session()=>Some(*f),_=>None};
+                                    let failure=session_ending_failure(&event);
                                     let error=emit(event).err().or(failure);
                                     if let Some(error)=error {api.stop();let _=finished.send(Some(error));}
                                     wake.request_repaint();
                                 })));
+                                continue;
+                            }
+                            if let Command::Reactions(client_core::reactions::Command::Users { channel, message, ref emoji, burst, .. }) = command {
+                                let (channel, message, emoji, burst) = (channel, message, emoji.clone(), burst);
+                                let api=api.clone();let emit=emit.clone();let finished=finished.clone();let wake=wake.clone();
+                                reaction_users.replace(channel, message, emoji, burst, AbortTask(tokio::spawn(async move {
+                                    let event=api.execute(command).await;
+                                    let failure=session_ending_failure(&event);
+                                    let error=emit(event).err().or(failure);
+                                    if let Some(error)=error {api.stop();let _=finished.send(Some(error));}
+                                    wake.request_repaint();
+                                })));
+                                continue;
+                            }
+                            if matches!(command,Command::Reactions(
+                                client_core::reactions::Command::Set{..}
+                                | client_core::reactions::Command::RemoveAll{..}
+                                | client_core::reactions::Command::RemoveEmoji{..}
+                                | client_core::reactions::Command::RemoveUser{..}
+                            )) {
+                                queue_write(&reaction_write_send,command,&*emit)?;
                                 continue;
                             }
                             if let Command::Voice(control @ client_core::voice::Command::ChannelInfo { guild }) = &command {
@@ -1549,10 +1702,7 @@ impl Connection {
                                 let api=api.clone();let emit=emit.clone();let finished=finished.clone();let wake=wake.clone();
                                 profile_note=Some(AbortTask(tokio::spawn(async move {
                                     let event=api.execute(command).await;
-                                    let failure=match &event {
-                                        Event::UserAction(client_core::user_actions::Event::NoteLoaded{result:Err(f),..}) if f.ends_session()=>Some(*f),
-                                        _=>None,
-                                    };
+                                    let failure=session_ending_failure(&event);
                                     if let Some(error)=emit(event).err().or(failure) {api.stop();let _=finished.send(Some(error));}
                                     wake.request_repaint();
                                 })));
@@ -1563,7 +1713,7 @@ impl Connection {
                                 let api=api.clone();let emit=emit.clone();let finished=finished.clone();let wake=wake.clone();
                                 profile=Some(AbortTask(tokio::spawn(async move {
                                     let event=api.execute(command).await;
-                                    let failure=match &event {Event::Profile{result:Err(failure),..} if failure.ends_session() && *failure!=Failure::Capacity=>Some(*failure),_=>None};
+                                    let failure=session_ending_failure(&event);
                                     let error=emit(event).err().or(failure);
                                     if let Some(error)=error {api.stop();let _=finished.send(Some(error));}
                                     wake.request_repaint();
@@ -1603,7 +1753,7 @@ impl Connection {
                                 prefetches.push(AbortTask(tokio::spawn(async move {
                                     let event=api.execute(*preload).await;
                                     let event=match history {Some((channel,request))=>scope_history_failure(event,channel,request),None=>event};
-                                    let failure=match &event {Event::Failure(f)|Event::Profile{result:Err(f),..} if f.ends_session() && *f!=Failure::Capacity=>Some(*f),_=>None};
+                                    let failure=match &event {Event::Failure(f)|Event::Profile{result:Err(f),..} if f.ends_session() && !matches!(*f,Failure::Capacity|Failure::CapacityAt(_))=>Some(*f),_=>None};
                                     if let Some(error)=emit(event).err().or(failure) {api.stop();let _=finished.send(Some(error));}
                                     wake.request_repaint();
                                 })));
@@ -1613,6 +1763,7 @@ impl Connection {
                                 reply_previews.clear();
                                 retain_search_for_history(&mut search,&mut search_channel,*channel);
                                 drop(reaction_read.take());
+                                reaction_users.cancel_for_channel_change(*channel);
                                 let (channel, request) = (*channel, *request);
                                 drop(history.take());
                                 let api=api.clone();let emit=emit.clone();let finished=finished.clone();let history_wake=wake.clone();
@@ -2245,7 +2396,77 @@ mod tests {
 				request: 1,
 				result: Err(Failure::Capacity),
 			}),
-			Some(Failure::Capacity)
+			None
+		);
+	}
+
+	#[test]
+	fn speculative_attempt_zero_retry_before_owner_slot_does_not_kill_session() {
+		assert!(pre_bootstrap_gateway_event_ignored(
+			&Event::Disconnected,
+			false
+		));
+		assert!(pre_bootstrap_gateway_event_ignored(&Event::Resync, false));
+		assert!(!pre_bootstrap_gateway_event_ignored(
+			&Event::Disconnected,
+			true
+		));
+		assert!(!pre_bootstrap_gateway_event_ignored(&Event::Resumed, false));
+	}
+
+	#[test]
+	fn rest_capacity_error_does_not_abort_live_gateway() {
+		let non_fatal_capacity = [
+			Event::VoiceStatusSet {
+				channel: Id(1),
+				status: String::new(),
+				request: 1,
+				result: Err(Failure::Capacity),
+			},
+			Event::SendResult {
+				nonce: "n1".into(),
+				result: Err(Failure::Capacity),
+			},
+			Event::Reactions(client_core::reactions::Event::Written {
+				channel: Id(1),
+				message: Id(2),
+				request: 1,
+				result: Err(Failure::Capacity),
+			}),
+			Event::Reactions(client_core::reactions::Event::Users {
+				channel: Id(1),
+				message: Id(2),
+				emoji: model::ReactionEmoji {
+					id: None,
+					name: Some("👍".into()),
+				},
+				burst: false,
+				request: 1,
+				result: Err(Failure::CapacityAt("Synthetic oversized list")),
+			}),
+			Event::ChannelAction(client_core::channel_actions::Event::Finished {
+				guild: Id(1),
+				channel: Id(1),
+				request: 1,
+				result: Err(Failure::Capacity),
+			}),
+			Event::ReplyPreview(client_core::reply_previews::ResultEvent {
+				channel: Id(1),
+				message: Id(2),
+				request: 1,
+				result: Err(Failure::Capacity),
+			}),
+		];
+		for event in &non_fatal_capacity {
+			assert_eq!(session_ending_failure(event), None);
+		}
+		// Real auth/credential failures still end the session immediately.
+		assert_eq!(
+			session_ending_failure(&Event::SendResult {
+				nonce: "n2".into(),
+				result: Err(Failure::Expired),
+			}),
+			Some(Failure::Expired)
 		);
 	}
 }

@@ -71,8 +71,42 @@ pub struct Downloads {
 	clipboard_done: Arc<AtomicBool>,
 	copy_cleanup_failed: Arc<AtomicBool>,
 	text_preview: Option<TextPreviewJob>,
+	download_client: Option<reqwest::Client>,
+	preview_client: Option<reqwest::Client>,
 }
 impl Downloads {
+	fn pooled_download_client(&mut self) -> Result<reqwest::Client, &'static str> {
+		if let Some(client) = &self.download_client {
+			return Ok(client.clone());
+		}
+		let client = reqwest::Client::builder()
+			.no_proxy()
+			.redirect(reqwest::redirect::Policy::none())
+			.connect_timeout(Duration::from_secs(15))
+			.read_timeout(Duration::from_secs(30))
+			.timeout(Duration::from_secs(300))
+			.build()
+			.map_err(|_| "Download unavailable")?;
+		self.download_client = Some(client.clone());
+		Ok(client)
+	}
+
+	fn pooled_preview_client(&mut self) -> Result<reqwest::Client, &'static str> {
+		if let Some(client) = &self.preview_client {
+			return Ok(client.clone());
+		}
+		let client = reqwest::Client::builder()
+			.https_only(true)
+			.no_proxy()
+			.redirect(reqwest::redirect::Policy::none())
+			.timeout(Duration::from_secs(15))
+			.connect_timeout(Duration::from_secs(5))
+			.build()
+			.map_err(|_| "Could not prepare text preview")?;
+		self.preview_client = Some(client.clone());
+		Ok(client)
+	}
+
 	/// Starts a bounded (<= 64 KiB) UTF-8 preview download for a text/code/Markdown attachment.
 	/// Reuses `original_url` host/path validation; cancels any superseded preview fetch.
 	pub fn start_text_preview(
@@ -82,6 +116,7 @@ impl Downloads {
 		context: &eframe::egui::Context,
 	) -> Result<(), &'static str> {
 		let url = original_url(&attachment).ok_or("Preview unavailable for this attachment")?;
+		let client = self.pooled_preview_client()?;
 		let cancelled = Arc::new(AtomicBool::new(false));
 		let flag = cancelled.clone();
 		let (send, receive) = std::sync::mpsc::channel();
@@ -89,7 +124,7 @@ impl Downloads {
 		let id = attachment.id;
 		let filename = attachment.filename.clone();
 		runtime.spawn(async move {
-			let outcome = fetch_text_preview(url, &flag).await;
+			let outcome = fetch_text_preview(&client, url, &flag).await;
 			let message = match outcome {
 				Ok((text, truncated)) => TextPreviewResult::Ready {
 					id,
@@ -221,6 +256,9 @@ impl Downloads {
 		if self.is_active() {
 			return Err("A download or clipboard cleanup is already active");
 		}
+		let client = self
+			.pooled_download_client()
+			.inspect_err(|&error| self.status = Status::Failed(error))?;
 		// Construct on the native UI thread; Cocoa reads its application/window here.
 		let copying = parent.is_none();
 		let dialog = parent
@@ -293,14 +331,6 @@ impl Downloads {
 					let Some(path) = path else {
 						return Err("Cancelled");
 					};
-					let client = reqwest::Client::builder()
-						.no_proxy()
-						.redirect(reqwest::redirect::Policy::none())
-						.connect_timeout(Duration::from_secs(15))
-						.read_timeout(Duration::from_secs(30))
-						.timeout(Duration::from_secs(300))
-						.build()
-						.map_err(|_| "Download unavailable")?;
 					download(
 						&client,
 						url,
@@ -551,18 +581,11 @@ pub(crate) fn original_url(attachment: &Attachment) -> Option<url::Url> {
 }
 
 async fn fetch_text_preview(
+	client: &reqwest::Client,
 	url: url::Url,
 	cancelled: &AtomicBool,
 ) -> Result<(String, bool), &'static str> {
 	let limit = ui::MAX_TEXT_PREVIEW_BYTES;
-	let client = reqwest::Client::builder()
-		.https_only(true)
-		.no_proxy()
-		.redirect(reqwest::redirect::Policy::none())
-		.timeout(Duration::from_secs(15))
-		.connect_timeout(Duration::from_secs(5))
-		.build()
-		.map_err(|_| "Could not prepare text preview")?;
 	if cancelled.load(Ordering::Acquire) {
 		return Err("Preview cancelled");
 	}
@@ -888,6 +911,8 @@ mod tests {
 			clipboard_done: Arc::new(AtomicBool::new(false)),
 			copy_cleanup_failed: Arc::new(AtomicBool::new(false)),
 			text_preview: None,
+			download_client: None,
+			preview_client: None,
 		};
 		downloads.cancel();
 		status.send_replace(Status::Copied);

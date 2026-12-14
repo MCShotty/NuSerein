@@ -1729,9 +1729,9 @@ impl TimelineView {
 									crate::reactions::Action::ToggleBurst(emoji) => {
 										self.reaction_burst = Some((id, emoji));
 									}
-									crate::reactions::Action::Inspect(emoji, burst, open) => {
+									crate::reactions::Action::Inspect(emoji, open) => {
 										reaction_menu |= open;
-										self.reaction_users = Some((id, emoji, burst, open));
+										self.reaction_users = Some((id, emoji, open));
 									}
 									crate::reactions::Action::AddReaction(rect, trigger) => {
 										self.reaction_picker = Some((id, rect, trigger));
@@ -2230,18 +2230,12 @@ impl TimelineView {
 						&mut self.thread_request,
 					),
 					(state.can_forward(id), &mut self.forward_request),
-					message
+					state
 						.reactions
-						.as_ref()
+						.display(message)
 						.filter(|_| state.can_read_history(message.channel))
 						.and_then(|items| items.first())
-						.map(|reaction| {
-							(
-								reaction.emoji.clone(),
-								reaction.has_burst() && reaction.normal_count() == 0,
-								&mut self.reaction_users,
-							)
-						}),
+						.map(|reaction| (reaction.emoji.clone(), &mut self.reaction_users)),
 					(
 						target,
 						&mut self.menu,

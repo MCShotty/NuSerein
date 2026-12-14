@@ -116,8 +116,12 @@ impl Avatars {
 			avatar.center(),
 			Vec2::splat(size * model::DECORATION_TO_AVATAR),
 		);
-		self.cosmetic(ui.ctx(), &key, demo);
-		self.paint_fitted(ui, &key, rect, 0, false);
+		if !self.paint_fitted(ui, &key, rect, 0, false) {
+			if demo || !self.has_animated_attempt(&key) {
+				self.cosmetic(ui.ctx(), &key, demo);
+			}
+			let _ = self.paint_fitted(ui, &key, rect, 0, false);
+		}
 	}
 
 	/// Paints the user's nameplate behind a row. Offline rows keep only a faint image until
@@ -941,7 +945,7 @@ mod tests {
 		// Expiring textures prunes `effect_reloaded` and `effect_decoding`.
 		avatars.effect_reloaded.insert(key.clone());
 		avatars.effect_decoding.insert(key.clone());
-		avatars.release_idle(Instant::now() + Duration::from_secs(60));
+		avatars.release_idle(Instant::now() + crate::avatars::IDLE_TEXTURES);
 		assert!(!avatars.effect_reloaded.contains(&key));
 		assert!(!avatars.effect_decoding.contains(&key));
 	}
