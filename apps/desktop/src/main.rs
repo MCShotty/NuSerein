@@ -145,6 +145,9 @@ pub(crate) struct StartupBootstrap {
 	game_activity: Option<Result<bool, local_store::StoreError>>,
 	reading: Option<Result<model::ReadingPreferences, local_store::StoreError>>,
 	local_store: Option<Result<local_store::LocalStore, local_store::StoreError>>,
+	runtime: Option<tokio::runtime::Runtime>,
+	api_proxy: Option<tokio::sync::watch::Sender<Option<discord_api::proxy::ApiProxy>>>,
+	early_connect: Option<Arc<std::sync::Mutex<credentials::EarlyConnect>>>,
 	credentials: Option<(credentials::Store, bool)>,
 	predecoded_icons: Option<std::thread::JoinHandle<ui::icons::Predecoded>>,
 	#[cfg(target_os = "windows")]
@@ -291,7 +294,36 @@ fn main() -> eframe::Result {
 			Some(store),
 		)
 	};
-	// Overlap OS credential lookup, icon PNG decoding, and Fluent catalog parsing with GPU setup.
+	// Overlap Tokio startup, OS credential lookup, early Discord network handshake (when no
+	// API proxy plugin exists), icon PNG decoding, and Fluent catalog parsing with GPU setup.
+	let initial_proxy = (!demo
+		&& local_store::data_dir()
+			.ok()
+			.is_some_and(|dir| extensions::proxy_plugins_empty(&dir.join("extensions"))))
+	.then_some(discord_api::proxy::ApiProxy::Direct);
+	let api_proxy_sender = tokio::sync::watch::channel(initial_proxy.clone()).0;
+	let early_runtime = tokio::runtime::Builder::new_multi_thread()
+		.worker_threads(2)
+		.enable_all()
+		.build()
+		.ok();
+	let early_connect = if !demo
+		&& initial_proxy.is_some()
+		&& let Some(runtime) = &early_runtime
+	{
+		let presences = account_presences
+			.as_ref()
+			.and_then(|rows| rows.as_ref().ok())
+			.cloned()
+			.unwrap_or_default();
+		Some(credentials::EarlyConnect::armed(
+			runtime.handle().clone(),
+			presences,
+			api_proxy_sender.subscribe(),
+		))
+	} else {
+		None
+	};
 	let credentials = if demo {
 		None
 	} else {
@@ -299,7 +331,7 @@ fn main() -> eframe::Result {
 			.as_ref()
 			.is_ok_and(|preferences| preferences.plaintext_login);
 		platform::plaintext_login::configure(plaintext_login_dir(), plaintext_login);
-		let mut store = credentials::Store::start_early();
+		let mut store = credentials::Store::start_early_with_connect(early_connect.clone());
 		let loading_saved = store.load(0, std::time::Instant::now());
 		Some((store, loading_saved))
 	};
@@ -421,6 +453,9 @@ fn main() -> eframe::Result {
 		game_activity,
 		reading,
 		local_store,
+		runtime: early_runtime,
+		api_proxy: Some(api_proxy_sender),
+		early_connect,
 		credentials,
 		predecoded_icons,
 		#[cfg(target_os = "windows")]

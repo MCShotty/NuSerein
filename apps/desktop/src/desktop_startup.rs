@@ -1,15 +1,15 @@
 //! Construct the desktop owner and restore its existing settings.
+use super::{
+	AuthState, Desktop, Duration, FrameMetrics, SessionEnd, StartupBootstrap, State, Zeroizing,
+	app_settings, audio, cache, captcha, credentials, downloads, egui, emoji_upload,
+	extension_bridge, gpu, gpu_video, group_icon, plaintext_login_dir, pointer, proxy_auth,
+	reading_settings, registered_games, sound_upload, startup, sticker_upload, toggle_setting,
+	tray_window, updater, uploads, video, voice, voice_messages,
+};
 #[cfg(feature = "demo")]
 use super::{
-	AuthState, Command, Event, community_admin_demo, components_demo, demo_members, inbox_demo,
+	Command, Event, community_admin_demo, components_demo, demo_members, inbox_demo,
 	onboarding_demo, polls_demo, rendering_demo, server_settings_demo, slash_demo,
-};
-use super::{
-	Desktop, Duration, FrameMetrics, SessionEnd, StartupBootstrap, State, Zeroizing, app_settings,
-	audio, cache, captcha, credentials, downloads, egui, emoji_upload, extension_bridge, gpu,
-	gpu_video, group_icon, plaintext_login_dir, pointer, proxy_auth, reading_settings,
-	registered_games, sound_upload, startup, sticker_upload, toggle_setting, tray_window, updater,
-	uploads, video, voice, voice_messages,
 };
 #[cfg(target_os = "windows")]
 use super::{align_undecorated_surface, set_windows_taskbar_icon, set_windows_taskbar_icon_data};
@@ -30,6 +30,9 @@ impl Desktop {
 			game_activity: preloaded_game_activity,
 			reading: preloaded_reading,
 			local_store,
+			runtime: prebuilt_runtime,
+			api_proxy: prebuilt_api_proxy,
+			early_connect,
 			credentials: early_credentials,
 			predecoded_icons,
 			#[cfg(target_os = "windows")]
@@ -87,10 +90,13 @@ impl Desktop {
 		}
 		ui::design::apply(&cc.egui_ctx);
 		cc.egui_ctx.set_theme(initial_appearance);
-		let runtime = tokio::runtime::Builder::new_multi_thread()
-			.worker_threads(2)
-			.enable_all()
-			.build()?;
+		let runtime = match prebuilt_runtime {
+			Some(runtime) => runtime,
+			None => tokio::runtime::Builder::new_multi_thread()
+				.worker_threads(2)
+				.enable_all()
+				.build()?,
+		};
 		// Configured before the worker's first read, so a plaintext login restores on launch.
 		let plaintext_login = !demo
 			&& preferences
@@ -973,18 +979,20 @@ impl Desktop {
 			.ok()
 			.map(|menu| (menu, ui::i18n::Language::System))
 		};
-		// When no API proxy plugin directory or entry exists on disk, unlock direct Discord
-		// networking immediately instead of waiting for Frame 1 extension catalog/theme loading.
-		let initial_proxy = (!demo
-			&& local_store::data_dir().ok().is_some_and(|dir| {
-				super::extensions::proxy_plugins_empty(&dir.join("extensions"))
-			}))
-		.then_some(discord_api::proxy::ApiProxy::Direct);
+		// Reuse the pre-window proxy watch channel (already Direct when proxy-plugins is empty).
+		let api_proxy = prebuilt_api_proxy.unwrap_or_else(|| {
+			let initial_proxy = (!demo
+				&& local_store::data_dir().ok().is_some_and(|dir| {
+					super::extensions::proxy_plugins_empty(&dir.join("extensions"))
+				}))
+			.then_some(discord_api::proxy::ApiProxy::Direct);
+			tokio::sync::watch::channel(initial_proxy).0
+		});
 		let mut desktop = Self {
 			#[cfg(feature = "demo")]
 			inbox_demo: inbox_demo::Store::default(),
 			proxy_auth: proxy_auth::Authentication::default(),
-			api_proxy: tokio::sync::watch::channel(initial_proxy).0,
+			api_proxy,
 			extensions: extension_bridge::Bridge::default(),
 			extension_close_pending: false,
 			login: None,
@@ -1149,8 +1157,26 @@ impl Desktop {
 			demo_groups: Default::default(),
 			token_input: Zeroizing::new(String::new()),
 		};
-		// If the early OS credential lookup finished during GPU init, start connecting before Frame 1.
+		// Claim any pre-window connection launched during GPU init, or disarm and poll credentials.
 		if !demo {
+			if let Some(slot) = early_connect
+				&& let Some((secret, connection)) =
+					credentials::EarlyConnect::claim_or_disarm(&slot)
+			{
+				if let Some(store) = &mut desktop.store {
+					store.cancel_load();
+				}
+				connection.attach_context(cc.egui_ctx.clone());
+				desktop.state.generation += 1;
+				desktop.state.auth = AuthState::Authenticating;
+				desktop.state.status = "Connecting to Discord…";
+				desktop.state.failure_detail = None;
+				desktop.credential_status =
+					"Connecting with the supplied session; saved login unchanged";
+				desktop.current_login = Some(secret.clone());
+				desktop.pending_account_save = Some(secret);
+				desktop.connection = Some(connection);
+			}
 			desktop.poll_credentials(&cc.egui_ctx);
 		}
 		Ok(desktop)

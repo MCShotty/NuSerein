@@ -2,15 +2,15 @@
 use super::{
 	AbortTask, AdminReads, Arc, AtomicU64, BTreeMap, COMMAND_SLOTS, Command, Connection,
 	DiscordApi, Envelope, Event, Failure, Handle, InboxTasks, Instant, Mutex, Ordering,
-	PresenceSync, ReadKey, ReadScopes, RecipientCalls, SessionSecret, TypingGate, VoiceLifecycle,
-	abandonment_blocks_join, admin_mutation_busy, admin_read_failure, apply_voice_lifecycle, egui,
-	emit_event_at, join_taken_over, mfa_job_available, mpsc, private_call, queue_abandonment,
-	queue_confirmation, queue_join, recipient_action, recipient_ids, recipient_write_allowed,
-	reject_prefetch_at_capacity, release_taken_over, reliable_events, report_confirmation_failure,
-	resolve_account_presence, ring_action, run_activity_sharing, run_presence_sync,
-	scope_history_failure, scoped_admin_read, scoped_soundboard_event,
-	stream_preview_session_failure, wait_for_recipient_invalidation, wait_for_takeover,
-	wait_for_voice_interruption, watch,
+	PresenceSync, ReadKey, ReadScopes, RecipientCalls, SessionSecret, TypingGate, UiWake,
+	VoiceLifecycle, abandonment_blocks_join, admin_mutation_busy, admin_read_failure,
+	apply_voice_lifecycle, egui, emit_event_at, join_taken_over, mfa_job_available, mpsc,
+	private_call, queue_abandonment, queue_confirmation, queue_join, recipient_action,
+	recipient_ids, recipient_write_allowed, reject_prefetch_at_capacity, release_taken_over,
+	reliable_events, report_confirmation_failure, resolve_account_presence_from_remote,
+	ring_action, run_activity_sharing, run_presence_sync, scope_history_failure, scoped_admin_read,
+	scoped_soundboard_event, stream_preview_session_failure, wait_for_recipient_invalidation,
+	wait_for_takeover, wait_for_voice_interruption, watch,
 };
 
 type StreamScope = (model::Id, u64, u64);
@@ -506,6 +506,15 @@ fn dispatch_release(
 	}
 }
 
+struct AbortJoin<T>(Option<tokio::task::JoinHandle<T>>);
+impl<T> Drop for AbortJoin<T> {
+	fn drop(&mut self) {
+		if let Some(handle) = self.0.take() {
+			handle.abort();
+		}
+	}
+}
+
 impl Connection {
 	pub fn start(
 		runtime: &Handle,
@@ -516,6 +525,48 @@ impl Connection {
 		api_proxy: watch::Receiver<Option<discord_api::proxy::ApiProxy>>,
 		ctx: egui::Context,
 	) -> Self {
+		Self::start_with_wake(
+			runtime,
+			secret,
+			generation,
+			expected_user,
+			cached_presence,
+			api_proxy,
+			UiWake::from_context(ctx),
+		)
+	}
+
+	/// Start connecting before `eframe` creates an `egui::Context`; repaints requested during
+	/// GPU/window initialization are flushed when `Connection::attach_context` runs.
+	pub fn start_early(
+		runtime: &Handle,
+		secret: Arc<SessionSecret>,
+		generation: u64,
+		expected_user: Option<model::Id>,
+		cached_presence: BTreeMap<model::Id, model::OwnPresence>,
+		api_proxy: watch::Receiver<Option<discord_api::proxy::ApiProxy>>,
+	) -> Self {
+		Self::start_with_wake(
+			runtime,
+			secret,
+			generation,
+			expected_user,
+			cached_presence,
+			api_proxy,
+			UiWake::default(),
+		)
+	}
+
+	fn start_with_wake(
+		runtime: &Handle,
+		secret: Arc<SessionSecret>,
+		generation: u64,
+		expected_user: Option<model::Id>,
+		cached_presence: BTreeMap<model::Id, model::OwnPresence>,
+		api_proxy: watch::Receiver<Option<discord_api::proxy::ApiProxy>>,
+		wake: UiWake,
+	) -> Self {
+		let wake_handle = wake.clone();
 		let (commands, mut receive) = mpsc::channel(COMMAND_SLOTS);
 		let (sync_api_send, sync_api) = watch::channel(None);
 		let (sync_roster, sync_roster_input) = discord_gateway::roster::channel();
@@ -523,7 +574,7 @@ impl Connection {
 		let (admin_scopes, mut admin_scope) = watch::channel(ReadScopes::default());
 		let (preference_scope, mut preference_updates) = watch::channel(None);
 		let (uploads, mut upload_receive) = mpsc::channel::<crate::uploads::UploadRequest>(1);
-		let (send, events) = reliable_events(ctx.clone());
+		let (send, events) = reliable_events(wake.clone());
 		let (typing_send, typing) = mpsc::channel(8);
 		let (finished, terminal) = watch::channel(None);
 		let sync_failure = finished.clone();
@@ -545,7 +596,7 @@ impl Connection {
 			watch::channel(discord_gateway::ActivityObservation::Unconfirmed);
 		let (sharing_report, activity_sharing) = watch::channel(Ok(None));
 		let (activity_sharing_request, sharing_requests) = mpsc::channel(1);
-		let wake = ctx.clone();
+		let ctx = wake.clone();
 		let typing_channel = Arc::new(AtomicU64::new(0));
 		let active_typing = typing_channel.clone();
 		let typing_gate = Mutex::new(TypingGate::default());
@@ -577,16 +628,146 @@ impl Connection {
             // HTTP completion loss triggers a fresh snapshot, never a repeated mutation.
             let emit=move |event| {let result=emit_scoped(event,None);if result==Err(Failure::Busy){Ok(())}else{result}};
             let result=async {
-                // Warm OS root CA loading off the async worker while bootstrap HTTP connects.
+                // Warm Gateway TLS roots and build the REST client concurrently off async workers.
                 let _tls_warm = tokio::task::spawn_blocking(discord_gateway::warm_tls);
                 let gateway_proxy = api_proxy.clone();
-                let api=DiscordApi::with_proxy(secret.clone(), api_proxy)?;
-                let (user,gateway)=api.bootstrap().await?;
-                if expected_user.is_some_and(|id|id!=user.id){return Err(Failure::InvalidCredential);}
-                let api=Arc::new(api);
+                let api_secret = secret.clone();
+                let api_build = tokio::task::spawn_blocking(move || {
+                    DiscordApi::with_proxy(api_secret, api_proxy)
+                });
+
+                // Dial the canonical Gateway URL immediately in parallel with REST bootstrap and
+                // remote presence discovery. Zero credentials are sent until BootstrapOutcome::Ready
+                // unblocks initial IDENTIFY after HELLO.
+                let (bootstrap_send, bootstrap_receive) =
+                    watch::channel::<Option<discord_gateway::BootstrapOutcome>>(None);
+                let (presence_ready_send, presence_ready_receive) = watch::channel(false);
+                let has_cached_presence = expected_user.map_or_else(
+                    || cached_presence.values().any(model::OwnPresence::valid),
+                    |id| cached_presence.get(&id).is_some_and(model::OwnPresence::valid),
+                );
+                let presence_gate = discord_gateway::PresenceGate {
+                    ready: presence_ready_receive,
+                    grace: if has_cached_presence {
+                        std::time::Duration::from_millis(600)
+                    } else {
+                        std::time::Duration::from_millis(1500)
+                    },
+                    bootstrap: Some(bootstrap_receive),
+                };
+                let (member_send,member_receive)=watch::channel(None);
+                let (voice_send,voice_receive)=mpsc::channel(8);
+				let (activity_send,activity_receive)=watch::channel(None);
+				let (member_query_send, member_query_receive) = watch::channel([None, None]);
+                let dm_channels=Arc::new(Mutex::new(BTreeMap::new()));
+                let (recipient_scope,mut recipient_scope_changed)=watch::channel(0u64);
+                let recipient_call=Arc::new(Mutex::new(RecipientCalls::default()));
+                let gateway_recipient_call=recipient_call.clone();
+                let gateway_channels=dm_channels.clone();
+                let (voice_online,mut voice_availability)=watch::channel(false);
+                let (stream_ended,mut stream_ended_receive)=watch::channel(None);
+                let (voice_lifecycle,mut lifecycle_changed)=watch::channel(VoiceLifecycle::default());
+                let (takeover_send,mut takeover_receive)=watch::channel(None);
+                let gateway_takeover=takeover_send.clone();
+                let api_slot: Arc<std::sync::OnceLock<Arc<DiscordApi>>> = Arc::new(std::sync::OnceLock::new());
+                let owner_slot: Arc<std::sync::OnceLock<model::Id>> = Arc::new(std::sync::OnceLock::new());
+                let gateway_api_slot=api_slot.clone();
+                let gateway_owner_slot=owner_slot.clone();
+                let gateway_emit=gateway_emit_scoped;let terminal_send=finished.clone();
+                let gateway_wake=wake.clone();
+                let activity_wake=wake.clone();
+                let gateway_delivery_gate=delivery_gate.clone();
+                let spotify_presence=presence_receive.clone();
+                let mut gateway_task=AbortTask(tokio::spawn(async move {
+					let error=discord_gateway::run_with_activity_recovery_diagnostics_sync_proxy_presence(secret,discord_gateway::DEFAULT_GATEWAY_URL.to_owned(),member_receive,voice_receive,gateway_reconnect,(activity_receive,presence_receive,member_query_receive,spotify_receive),Some(presence_gate),Some(member_watch_receive),Some(sync_roster_input),gateway_delivery_gate,gateway_diagnostics,Some(gateway_proxy),move |observation| {
+                        if activity_observed.send_if_modified(|current| { if *current == observation { false } else { *current = observation; true } }) { activity_wake.request_repaint(); }
+                        Ok(())
+                    },|event,epoch|{
+                        let gateway_api = gateway_api_slot.get().ok_or(Failure::Protocol)?;
+                        let owner_id = *gateway_owner_slot.get().ok_or(Failure::Protocol)?;
+                        if gateway_delivery.delivery_blocked() {let _=voice_online.send(false);gateway_api.interaction_session(None)?;return Err(Failure::Busy);}
+                        if let Event::Interaction(client_core::interactions::Event::Session(session)) = event { return gateway_api.interaction_session(Some(session)); }
+                        if matches!(&event,Event::Disconnected|Event::Resync) { gateway_api.interaction_session(None)?; }
+                        if let Some((ready_user,_,channels))=event.ready_navigation() {
+                            if ready_user.id!=owner_id {return Err(Failure::InvalidCredential);}
+                            *gateway_channels.lock().map_err(|_|Failure::Protocol)?=channels.iter().filter(|c|private_call(c)).take(client_core::MAX_NAV).map(|c|(c.id,recipient_ids(c))).collect();
+                        }
+                        if let Event::ChannelCreated(channel)=&event {
+                            let mut channels=gateway_channels.lock().map_err(|_|Failure::Protocol)?;
+                            channels.remove(&channel.id);
+                            if private_call(channel) && channels.len()<client_core::MAX_NAV {channels.insert(channel.id,recipient_ids(channel));}
+                        }
+                        if let Event::Unavailable(channel)=&event {gateway_channels.lock().map_err(|_|Failure::Protocol)?.remove(channel);}
+                        if let Event::RecipientRemoved {channel,user:removed}=&event {
+                            let mut channels=gateway_channels.lock().map_err(|_|Failure::Protocol)?;
+                            if *removed==owner_id {channels.remove(channel);}
+                            else if let Some(recipients)=channels.get_mut(channel) {recipients.retain(|id|id!=removed);}
+                        }
+                        if let Event::RecipientAdded {channel,user:added}=&event && let Some(recipients)=gateway_channels.lock().map_err(|_|Failure::Protocol)?.get_mut(channel) && !recipients.contains(&added.id) {
+                            if recipients.len()+1<client_core::voice::MAX_PARTICIPANTS {recipients.push(added.id);} else {recipients.clear();}
+                        }
+                        let invalidates_recipient = {
+                            let channels=gateway_channels.lock().map_err(|_|Failure::Protocol)?;
+                            let mut calls=gateway_recipient_call.lock().map_err(|_|Failure::Protocol)?;
+                            let (invalidates,released)=calls.observe_scoped(&event,owner_id,&channels);
+                            if let Some(scope)=released {let _=gateway_takeover.send_replace(Some(scope));}
+                            invalidates
+                        };
+                        if invalidates_recipient {
+                            recipient_scope.send_modify(|revision|*revision=revision.wrapping_add(1));
+                        }
+                        if let Event::ChannelChanged(patch)=&event && let model::Patch::Value(kind)=patch.kind && !matches!(kind,1|3) {gateway_channels.lock().map_err(|_|Failure::Protocol)?.remove(&patch.id);}
+
+                        if event.ready_navigation().is_some() || matches!(&event,Event::Resumed) {let _=voice_online.send(true);}
+                        if matches!(&event,Event::Disconnected|Event::Resync) {let _=voice_online.send(false);}
+                        if let Event::Voice(client_core::voice::Event::Stream{channel,request,stream_request,event:client_core::screen::Event::Deleted{..}})=&event {let _=stream_ended.send_replace(Some((*channel,*request,*stream_request)));}
+                        voice_lifecycle.send_if_modified(|lifecycle|lifecycle.observe(&event));
+                        if let Event::Voice(client_core::voice::Event::TakenOver { channel, request, .. })=&event {let _=gateway_takeover.send_replace(Some((*channel,*request)));}
+                        gateway_emit(event,Some(epoch))?;
+                        if gateway_delivery.delivery_blocked(){let _=voice_online.send(false);gateway_api.interaction_session(None)?;Err(Failure::Busy)}else{Ok(())}
+                    }).await.err().unwrap_or(Failure::Network).protocol_at("Gateway connection: unsupported handshake or event");
+                    if let Some(gateway_api) = gateway_api_slot.get() { gateway_api.stop(); }
+                    let _=terminal_send.send(Some(error));gateway_wake.request_repaint();
+                }));
+
+                let api = match api_build.await {
+                    Ok(Ok(api)) => Arc::new(api),
+                    Ok(Err(err)) => {
+                        let _ = bootstrap_send.send(Some(discord_gateway::BootstrapOutcome::Failed(err)));
+                        return Err(err);
+                    }
+                    Err(_) => {
+                        let _ = bootstrap_send.send(Some(discord_gateway::BootstrapOutcome::Failed(Failure::Network)));
+                        return Err(Failure::Network);
+                    }
+                };
+                let _ = api_slot.set(api.clone());
+                // Multiplex GET /users/@me/settings-proto/1 on the same HTTP/2 connection as
+                // GET /users/@me and GET /gateway, overlapped with Gateway dial + HELLO.
+                let remote_presence_api = api.clone();
+                let mut remote_presence_guard = AbortJoin(Some(tokio::spawn(async move {
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(8),
+                        remote_presence_api.account_presence(),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                })));
+                let (user,gateway)=match api.bootstrap().await {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        let _ = bootstrap_send.send(Some(discord_gateway::BootstrapOutcome::Failed(err)));
+                        return Err(err);
+                    }
+                };
+                if expected_user.is_some_and(|id|id!=user.id){
+                    let _ = bootstrap_send.send(Some(discord_gateway::BootstrapOutcome::Failed(Failure::InvalidCredential)));
+                    return Err(Failure::InvalidCredential);
+                }
+                let _ = owner_slot.set(user.id);
 				let _ = sync_api_send.send_replace(Some(api.clone()));
 				let cached = cached_presence.get(&user.id).cloned().filter(|presence| presence.valid());
-				let has_cached_presence = cached.is_some();
 				if let Some(cached) = &cached {
 					let _ = presence_send.send_if_modified(|slot| {
 						if *slot == model::OwnPresence::default() && *slot != *cached {
@@ -608,104 +789,50 @@ impl Connection {
 					finished: finished.clone(),
 					wake: wake.clone(),
 				})));
-				// Overlap remote presence fetch (over the already-warm HTTP/2 connection) with
-				// gateway TCP+TLS+WS dial and HELLO; gateway awaits briefly right before IDENTIFY.
-				let (presence_ready_send, presence_ready_receive) = watch::channel(false);
-				let presence_api = api.clone();
-				let presence_watch = presence_send.clone();
-				let presence_account = account_presence_send.clone();
-				let presence_wake = wake.clone();
-				let _initial_presence = AbortTask(tokio::spawn(async move {
-					let chosen =
-						resolve_account_presence(&presence_api, &presence_watch, cached).await;
+				let remote_presence_handle = remote_presence_guard.0.take().expect("presence task");
+				let _initial_presence = if remote_presence_handle.is_finished() {
+					let chosen = resolve_account_presence_from_remote(
+						async move { remote_presence_handle.await.ok().flatten() },
+						&presence_send,
+						cached,
+					)
+					.await;
 					if chosen.is_some() {
-						presence_wake.request_repaint();
+						wake.request_repaint();
 					}
-					let _ = presence_account.send_replace(chosen);
+					let _ = account_presence_send.send_replace(chosen);
 					let _ = presence_ready_send.send(true);
-				}));
-				let presence_gate = discord_gateway::PresenceGate {
-					ready: presence_ready_receive,
-					grace: if has_cached_presence {
-						std::time::Duration::from_millis(1500)
-					} else {
-						std::time::Duration::from_millis(4000)
-					},
+					None
+				} else {
+					let presence_watch = presence_send.clone();
+					let presence_account = account_presence_send.clone();
+					let presence_wake = wake.clone();
+					Some(AbortTask(tokio::spawn(async move {
+						let chosen = resolve_account_presence_from_remote(
+							async move { remote_presence_handle.await.ok().flatten() },
+							&presence_watch,
+							cached,
+						)
+						.await;
+						if chosen.is_some() {
+							presence_wake.request_repaint();
+						}
+						let _ = presence_account.send_replace(chosen);
+						let _ = presence_ready_send.send(true);
+					})))
 				};
                 let emit=Arc::new(emit);
                 let mfa_emit=emit.clone();
                 api.set_mfa_notifier(move |event| mfa_emit(Event::Mfa(event)))?;
                 let review_emit=emit.clone();
                 api.set_member_review_notifier(move |event| review_emit(Event::MemberReviewProgress(event)))?;
-                let (member_send,member_receive)=watch::channel(None);
-                let (voice_send,voice_receive)=mpsc::channel(8);
-				let (activity_send,activity_receive)=watch::channel(None);
-				let (member_query_send, member_query_receive) = watch::channel([None, None]);
+                // Identity, notifiers and cached/settled presence are now wired: unblock IDENTIFY.
+                let _ = bootstrap_send.send(Some(discord_gateway::BootstrapOutcome::Ready {
+                    gateway_url: gateway,
+                }));
 				let _sharing_task=AbortTask(tokio::spawn(run_activity_sharing(api.clone(),share_receive.clone(),sharing_requests,sharing_report,finished.clone(),wake.clone())));
 				let _activity_task=AbortTask(tokio::spawn(crate::game_activity::run((share_receive,custom_receive,crate::game_activity::Registered{games:registered_receive,current:running_send}),activity_send,game_report,invite_send,wake.clone(),user.clone(),api.clone())));
-				let _spotify_task=AbortTask(tokio::spawn(crate::spotify::run(api.clone(),user.id,presence_receive.clone(),spotify_send,wake.clone())));
-                let dm_channels=Arc::new(Mutex::new(BTreeMap::new()));
-                let (recipient_scope,mut recipient_scope_changed)=watch::channel(0u64);
-                let recipient_call=Arc::new(Mutex::new(RecipientCalls::default()));
-                let gateway_recipient_call=recipient_call.clone();
-                let gateway_channels=dm_channels.clone();
-                let (voice_online,mut voice_availability)=watch::channel(false);
-                let (stream_ended,mut stream_ended_receive)=watch::channel(None);
-                let (voice_lifecycle,mut lifecycle_changed)=watch::channel(VoiceLifecycle::default());
-                let (takeover_send,mut takeover_receive)=watch::channel(None);
-                let gateway_takeover=takeover_send.clone();
-                let gateway_api=api.clone();let gateway_emit=gateway_emit_scoped;let terminal_send=finished.clone();
-                let gateway_wake=wake.clone();
-                let activity_wake=wake.clone();
-                let gateway_delivery_gate=delivery_gate.clone();
-                let mut gateway_task=AbortTask(tokio::spawn(async move {
-					let error=discord_gateway::run_with_activity_recovery_diagnostics_sync_proxy_presence(secret,gateway,member_receive,voice_receive,gateway_reconnect,(activity_receive,presence_receive,member_query_receive,spotify_receive),Some(presence_gate),Some(member_watch_receive),Some(sync_roster_input),gateway_delivery_gate,gateway_diagnostics,Some(gateway_proxy),move |observation| {
-                        if activity_observed.send_if_modified(|current| { if *current == observation { false } else { *current = observation; true } }) { activity_wake.request_repaint(); }
-                        Ok(())
-                    },|event,epoch|{
-                        if gateway_delivery.delivery_blocked() {let _=voice_online.send(false);gateway_api.interaction_session(None)?;return Err(Failure::Busy);}
-                        if let Event::Interaction(client_core::interactions::Event::Session(session)) = event { return gateway_api.interaction_session(Some(session)); }
-                        if matches!(&event,Event::Disconnected|Event::Resync) { gateway_api.interaction_session(None)?; }
-                        if let Some((ready_user,_,channels))=event.ready_navigation() {
-                            if ready_user.id!=user.id {return Err(Failure::InvalidCredential);}
-                            *gateway_channels.lock().map_err(|_|Failure::Protocol)?=channels.iter().filter(|c|private_call(c)).take(client_core::MAX_NAV).map(|c|(c.id,recipient_ids(c))).collect();
-                        }
-                        if let Event::ChannelCreated(channel)=&event {
-                            let mut channels=gateway_channels.lock().map_err(|_|Failure::Protocol)?;
-                            channels.remove(&channel.id);
-                            if private_call(channel) && channels.len()<client_core::MAX_NAV {channels.insert(channel.id,recipient_ids(channel));}
-                        }
-                        if let Event::Unavailable(channel)=&event {gateway_channels.lock().map_err(|_|Failure::Protocol)?.remove(channel);}
-                        if let Event::RecipientRemoved {channel,user:removed}=&event {
-                            let mut channels=gateway_channels.lock().map_err(|_|Failure::Protocol)?;
-                            if *removed==user.id {channels.remove(channel);}
-                            else if let Some(recipients)=channels.get_mut(channel) {recipients.retain(|id|id!=removed);}
-                        }
-                        if let Event::RecipientAdded {channel,user:added}=&event && let Some(recipients)=gateway_channels.lock().map_err(|_|Failure::Protocol)?.get_mut(channel) && !recipients.contains(&added.id) {
-                            if recipients.len()+1<client_core::voice::MAX_PARTICIPANTS {recipients.push(added.id);} else {recipients.clear();}
-                        }
-                        let invalidates_recipient = {
-                            let channels=gateway_channels.lock().map_err(|_|Failure::Protocol)?;
-                            let mut calls=gateway_recipient_call.lock().map_err(|_|Failure::Protocol)?;
-                            let (invalidates,released)=calls.observe_scoped(&event,user.id,&channels);
-                            if let Some(scope)=released {let _=gateway_takeover.send_replace(Some(scope));}
-                            invalidates
-                        };
-                        if invalidates_recipient {
-                            recipient_scope.send_modify(|revision|*revision=revision.wrapping_add(1));
-                        }
-                        if let Event::ChannelChanged(patch)=&event && let model::Patch::Value(kind)=patch.kind && !matches!(kind,1|3) {gateway_channels.lock().map_err(|_|Failure::Protocol)?.remove(&patch.id);}
-
-                        if event.ready_navigation().is_some() || matches!(&event,Event::Resumed) {let _=voice_online.send(true);}
-                        if matches!(&event,Event::Disconnected|Event::Resync) {let _=voice_online.send(false);}
-                        if let Event::Voice(client_core::voice::Event::Stream{channel,request,stream_request,event:client_core::screen::Event::Deleted{..}})=&event {let _=stream_ended.send_replace(Some((*channel,*request,*stream_request)));}
-                        voice_lifecycle.send_if_modified(|lifecycle|lifecycle.observe(&event));
-                        if let Event::Voice(client_core::voice::Event::TakenOver { channel, request, .. })=&event {let _=gateway_takeover.send_replace(Some((*channel,*request)));}
-                        gateway_emit(event,Some(epoch))?;
-                        if gateway_delivery.delivery_blocked(){let _=voice_online.send(false);gateway_api.interaction_session(None)?;Err(Failure::Busy)}else{Ok(())}
-                    }).await.err().unwrap_or(Failure::Network).protocol_at("Gateway connection: unsupported handshake or event");
-                    gateway_api.stop();let _=terminal_send.send(Some(error));gateway_wake.request_repaint();
-                }));
+				let _spotify_task=AbortTask(tokio::spawn(crate::spotify::run(api.clone(),user.id,spotify_presence,spotify_send,wake.clone())));
                 // Keep hangup/mute controls responsive while an HTTP message write is awaiting Discord.
                 let (write_send,mut write_receive)=mpsc::channel(COMMAND_SLOTS);
                 let write_api=api.clone();let write_emit=emit.clone();let write_finished=finished.clone();let write_wake=wake.clone();
@@ -1540,6 +1667,7 @@ impl Connection {
 			diagnostic_copied: std::cell::Cell::new(0),
 			foreground: std::cell::Cell::new(super::ForegroundRecovery::new(Instant::now())),
 			send_recovery_pending: std::cell::Cell::new(false),
+			wake: wake_handle,
 			task,
 		}
 	}

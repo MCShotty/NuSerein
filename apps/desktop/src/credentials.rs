@@ -68,8 +68,86 @@ struct Removal {
 	/// A later deliberate sign-in keeps its roster/cache when the old deletion completes.
 	superseded: bool,
 }
+/// Coordinates an optional pre-window Discord connection launched directly from the
+/// startup credential read while `winit`/`wgpu` initializes the window and shaders.
+pub enum EarlyConnect {
+	Armed {
+		runtime: tokio::runtime::Handle,
+		account_presences: BTreeMap<model::Id, model::OwnPresence>,
+		api_proxy: tokio::sync::watch::Receiver<Option<discord_api::proxy::ApiProxy>>,
+	},
+	Started {
+		secret: Arc<SessionSecret>,
+		connection: Box<crate::connection::Connection>,
+	},
+	Disarmed,
+}
+
+impl EarlyConnect {
+	pub fn armed(
+		runtime: tokio::runtime::Handle,
+		account_presences: BTreeMap<model::Id, model::OwnPresence>,
+		api_proxy: tokio::sync::watch::Receiver<Option<discord_api::proxy::ApiProxy>>,
+	) -> Arc<std::sync::Mutex<Self>> {
+		Arc::new(std::sync::Mutex::new(Self::Armed {
+			runtime,
+			account_presences,
+			api_proxy,
+		}))
+	}
+
+	/// Atomically claims an already-started early connection, or disarms the hook so any
+	/// slower credential read falls through to the ordinary `poll_credentials` path.
+	pub fn claim_or_disarm(
+		slot: &std::sync::Mutex<Self>,
+	) -> Option<(Arc<SessionSecret>, crate::connection::Connection)> {
+		let previous = {
+			let mut guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+			std::mem::replace(&mut *guard, Self::Disarmed)
+		};
+		match previous {
+			Self::Started { secret, connection } => Some((secret, *connection)),
+			Self::Armed { .. } | Self::Disarmed => None,
+		}
+	}
+}
+
+fn try_start_early_connect(
+	slot: &std::sync::Mutex<EarlyConnect>,
+	secret: SessionSecret,
+) -> Option<SessionSecret> {
+	let mut guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+	if !matches!(&*guard, EarlyConnect::Armed { .. }) {
+		return Some(secret);
+	}
+	let EarlyConnect::Armed {
+		runtime,
+		account_presences,
+		api_proxy,
+	} = std::mem::replace(&mut *guard, EarlyConnect::Disarmed)
+	else {
+		unreachable!()
+	};
+	let secret = Arc::new(secret);
+	let connection = Box::new(crate::connection::Connection::start_early(
+		&runtime,
+		secret.clone(),
+		1,
+		None,
+		account_presences,
+		api_proxy,
+	));
+	*guard = EarlyConnect::Started { secret, connection };
+	None
+}
+
 impl Store {
 	pub fn start_early() -> Self {
+		Self::start_early_with_connect(None)
+	}
+	pub fn start_early_with_connect(
+		mut early_connect: Option<Arc<std::sync::Mutex<EarlyConnect>>>,
+	) -> Self {
 		let (send, commands) = mpsc::sync_channel::<(u64, Request, Operation)>(4);
 		let (events, receive) = mpsc::sync_channel(4);
 		let wake = Arc::new(std::sync::OnceLock::<egui::Context>::new());
@@ -94,7 +172,22 @@ impl Store {
 			let mut unacknowledged = std::collections::BTreeSet::new();
 			while let Ok((generation, request, operation)) = commands.recv() {
 				let outcome = match operation {
-					Operation::Load => Outcome::Loaded(platform::load_session()),
+					Operation::Load => {
+						let result = platform::load_session();
+						let slot = early_connect.take();
+						if generation == 0
+							&& let Some(slot) = slot
+							&& let Ok(Some(secret)) = result
+						{
+							if let Some(secret) = try_start_early_connect(&slot, secret) {
+								Outcome::Loaded(Ok(Some(secret)))
+							} else {
+								continue;
+							}
+						} else {
+							Outcome::Loaded(result)
+						}
+					}
 					Operation::Forget(account) => {
 						if let Some(account) = account {
 							unacknowledged.remove(&account);
@@ -1210,5 +1303,31 @@ mod tests {
 		assert!(unacknowledged.is_empty());
 		// Only a later committed roster that prunes B can remove it now.
 		assert!(!cleanup_accounts(old_roster, None, &mut unacknowledged).contains(&model::Id(2)));
+	}
+	#[test]
+	fn early_connect_atomic_claim_and_disarm_handoff() {
+		let runtime = tokio::runtime::Builder::new_multi_thread()
+			.worker_threads(1)
+			.enable_all()
+			.build()
+			.unwrap();
+		// Keep proxy unset (`None`) so `Connection::start_early` pauses all network activity offline.
+		let (_proxy_tx, proxy_rx) =
+			tokio::sync::watch::channel::<Option<discord_api::proxy::ApiProxy>>(None);
+		let slot = EarlyConnect::armed(runtime.handle().clone(), BTreeMap::new(), proxy_rx.clone());
+		let secret = SessionSecret::from_owner_input("synthetic-early-connect".into()).unwrap();
+		// Fast credential read before Desktop::new starts the connection and consumes the secret.
+		assert!(try_start_early_connect(&slot, secret).is_none());
+		let claimed = EarlyConnect::claim_or_disarm(&slot);
+		assert!(claimed.is_some());
+		// A second claim sees Disarmed and returns None.
+		assert!(EarlyConnect::claim_or_disarm(&slot).is_none());
+		drop(claimed);
+
+		// Slow credential read after Desktop::new already disarmed returns the secret for normal polling.
+		let slot = EarlyConnect::armed(runtime.handle().clone(), BTreeMap::new(), proxy_rx);
+		assert!(EarlyConnect::claim_or_disarm(&slot).is_none());
+		let secret = SessionSecret::from_owner_input("synthetic-late-connect".into()).unwrap();
+		assert!(try_start_early_connect(&slot, secret).is_some());
 	}
 }

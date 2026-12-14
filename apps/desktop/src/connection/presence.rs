@@ -1,16 +1,13 @@
 //! Serialized account presence and activity reconciliation.
-use super::{Arc, DiscordApi, Duration, Failure, egui, mpsc, watch};
+use super::{Arc, DiscordApi, Duration, Failure, UiWake, mpsc, watch};
 
-pub(super) async fn resolve_account_presence(
-	api: &DiscordApi,
+pub(super) async fn resolve_account_presence_from_remote(
+	remote_future: impl std::future::Future<Output = Option<model::OwnPresence>>,
 	presence: &watch::Sender<model::OwnPresence>,
 	cached: Option<model::OwnPresence>,
 ) -> Option<model::OwnPresence> {
 	let baseline = presence.borrow().clone();
-	let remote = tokio::time::timeout(Duration::from_secs(8), api.account_presence())
-		.await
-		.ok()
-		.and_then(Result::ok);
+	let remote = remote_future.await;
 	let edited = presence.borrow().clone() != baseline;
 	if !edited && (remote.is_some() || cached.is_some()) {
 		let chosen = remote.clone().or(cached.clone()).unwrap_or_default();
@@ -35,7 +32,7 @@ pub(super) struct PresenceSync {
 	pub(super) account: Arc<watch::Sender<Option<model::OwnPresence>>>,
 	pub(super) note: watch::Sender<Option<&'static str>>,
 	pub(super) finished: watch::Sender<Option<Failure>>,
-	pub(super) wake: egui::Context,
+	pub(super) wake: UiWake,
 }
 
 /// Saves local status edits and adopts status changed on other devices, one request at a
@@ -145,7 +142,7 @@ pub(super) async fn run_activity_sharing(
 	mut requests: mpsc::Receiver<bool>,
 	report: watch::Sender<Result<Option<bool>, Failure>>,
 	finished: watch::Sender<Option<Failure>>,
-	wake: egui::Context,
+	wake: UiWake,
 ) {
 	let mut refresh = true;
 	let mut request = None;

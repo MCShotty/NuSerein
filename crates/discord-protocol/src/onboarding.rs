@@ -54,22 +54,22 @@ fn features<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Features>, D::Erro
 }
 
 #[derive(Deserialize)]
-struct Identity {
-	id: Id,
+pub(crate) struct Identity {
+	pub(crate) id: Id,
 }
 #[derive(Deserialize)]
-struct Member {
+pub(crate) struct Member {
 	#[serde(default)]
-	user: Option<Identity>,
+	pub(crate) user: Option<Identity>,
 	#[serde(default)]
-	user_id: Option<Id>,
+	pub(crate) user_id: Option<Id>,
 	#[serde(default, deserialize_with = "null_default")]
-	pending: bool,
+	pub(crate) pending: bool,
 	#[serde(default, deserialize_with = "null_default")]
-	flags: u64,
+	pub(crate) flags: u64,
 }
 impl Member {
-	fn gate(&self, user: Id) -> Option<MemberGate> {
+	pub(crate) fn gate(&self, user: Id) -> Option<MemberGate> {
 		(self.user.as_ref().map(|u| u.id).or(self.user_id) == Some(user)).then_some(MemberGate {
 			pending: self.pending,
 			flags: self.flags,
@@ -77,22 +77,22 @@ impl Member {
 	}
 }
 #[derive(Default, Deserialize)]
-struct Properties {
+pub(crate) struct Properties {
 	#[serde(default, deserialize_with = "features")]
-	features: Option<Features>,
+	pub(crate) features: Option<Features>,
 }
 #[derive(Deserialize)]
-struct Guild {
-	id: Id,
+pub(crate) struct Guild {
+	pub(crate) id: Id,
 	#[serde(default, deserialize_with = "features")]
-	features: Option<Features>,
+	pub(crate) features: Option<Features>,
 	#[serde(default)]
-	properties: Option<Properties>,
+	pub(crate) properties: Option<Properties>,
 	#[serde(default)]
-	members: Lossy<Member, MAX_MEMBERS, true>,
+	pub(crate) members: Lossy<Member, MAX_MEMBERS, true>,
 }
 impl Guild {
-	fn gate(self, extra: Vec<Member>, user: Id) -> Option<GuildGate> {
+	pub(crate) fn gate(self, extra: Vec<Member>, user: Id) -> Option<GuildGate> {
 		let features = self.properties.and_then(|p| p.features).or(self.features);
 		let member = self
 			.members
@@ -107,10 +107,38 @@ impl Guild {
 		})
 	}
 }
-fn relevant(gate: &GuildGate) -> bool {
+pub(crate) fn features_from_raw(raw: &serde_json::value::RawValue) -> Option<Features> {
+	#[derive(Deserialize)]
+	struct Wrapper(#[serde(deserialize_with = "features")] Option<Features>);
+	serde_json::from_str::<Wrapper>(raw.get())
+		.ok()
+		.and_then(|w| w.0)
+}
+pub(crate) fn relevant(gate: &GuildGate) -> bool {
 	gate.features
 		.is_some_and(|f| f.verification || f.onboarding)
 		|| gate.member.is_some_and(|m| m.pending)
+}
+pub(crate) fn finish_ready(
+	guilds: Vec<Option<Guild>>,
+	merged: Vec<Option<Vec<Member>>>,
+	user: Id,
+) -> Vec<GuildGate> {
+	let mut merged = if merged.len() == guilds.len() {
+		merged
+	} else {
+		Vec::new()
+	}
+	.into_iter();
+	let mut seen = BTreeSet::new();
+	guilds
+		.into_iter()
+		.filter_map(|guild| {
+			let extra = merged.next().flatten().unwrap_or_default();
+			guild?.gate(extra, user)
+		})
+		.filter(|gate| relevant(gate) && seen.insert(gate.guild))
+		.collect()
 }
 
 /// READY: only servers that can gate a member are kept; everything else is implicitly open.
@@ -119,22 +147,17 @@ pub fn ready(guilds: &[u8], merged: Option<&[u8]>, user: Id) -> Vec<GuildGate> {
 	let Ok(guilds) = serde_json::from_slice::<Slots<Guild, MAX_GUILDS>>(guilds) else {
 		return Vec::new();
 	};
-	let mut merged = merged
+	let merged = merged
 		.and_then(|bytes| serde_json::from_slice::<Merged>(bytes).ok())
 		.filter(|rows| rows.items.len() == guilds.items.len())
-		.map(|rows| rows.items)
-		.unwrap_or_default()
-		.into_iter();
-	let mut seen = BTreeSet::new();
-	guilds
-		.items
-		.into_iter()
-		.filter_map(|guild| {
-			let extra = merged.next().flatten().map(|m| m.items).unwrap_or_default();
-			guild?.gate(extra, user)
+		.map(|rows| {
+			rows.items
+				.into_iter()
+				.map(|row| row.map(|m| m.items))
+				.collect()
 		})
-		.filter(|gate| relevant(gate) && seen.insert(gate.guild))
-		.collect()
+		.unwrap_or_default();
+	finish_ready(guilds.items, merged, user)
 }
 /// GUILD_CREATE and GUILD_UPDATE; a payload without members only refreshes features.
 pub fn guild(bytes: &[u8], user: Id) -> Option<GuildGate> {

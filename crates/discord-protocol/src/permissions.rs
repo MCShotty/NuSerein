@@ -10,9 +10,9 @@ use serde::{
 };
 use std::{collections::BTreeSet, marker::PhantomData};
 
-const MAX_ITEMS: usize = model::account::MAX_ENTRIES;
+pub(crate) const MAX_ITEMS: usize = model::account::MAX_ENTRIES;
 const MAX_BYTES: usize = model::account::MAX_PERMISSION_BYTES;
-const MAX_MEMBERS: usize = 4000;
+pub(crate) const MAX_MEMBERS: usize = 4000;
 
 pub(crate) struct List<T, const N: usize>(pub(crate) Vec<T>);
 impl<T, const N: usize> Default for List<T, N> {
@@ -152,12 +152,12 @@ impl Role {
 	}
 }
 #[derive(Deserialize)]
-struct Overwrite {
-	id: Id,
+pub(crate) struct Overwrite {
+	pub(crate) id: Id,
 	#[serde(rename = "type")]
-	kind: u8,
-	allow: Bits,
-	deny: Bits,
+	pub(crate) kind: u8,
+	pub(crate) allow: Bits,
+	pub(crate) deny: Bits,
 }
 /// A truncated or partly malformed list is never read as complete: that could drop a deny.
 fn overwrites(rows: Overwrites, user: Id) -> Result<Vec<p::Overwrite>, DecodeError> {
@@ -184,24 +184,24 @@ fn overwrites(rows: Overwrites, user: Id) -> Result<Vec<p::Overwrite>, DecodeErr
 	retained.shrink_to_fit();
 	Ok(retained)
 }
-type Overwrites = Lossy<Overwrite, 1000, true>;
+pub(crate) type Overwrites = Lossy<Overwrite, 1000, true>;
 #[derive(Deserialize)]
-struct Identity {
-	id: Id,
+pub(crate) struct Identity {
+	pub(crate) id: Id,
 }
 #[derive(Deserialize)]
-struct Member {
+pub(crate) struct Member {
 	#[serde(default)]
-	user: Option<Identity>,
+	pub(crate) user: Option<Identity>,
 	#[serde(default)]
-	user_id: Option<Id>,
+	pub(crate) user_id: Option<Id>,
 	#[serde(default)]
-	roles: Patch<List<Id, 512>>,
+	pub(crate) roles: Patch<List<Id, 512>>,
 	#[serde(default)]
-	communication_disabled_until: Patch<Timestamp>,
+	pub(crate) communication_disabled_until: Patch<Timestamp>,
 }
 impl Member {
-	fn is_self(&self, user: Id) -> Result<bool, DecodeError> {
+	pub(crate) fn is_self(&self, user: Id) -> Result<bool, DecodeError> {
 		let embedded = self.user.as_ref().map(|u| u.id);
 		if embedded.zip(self.user_id).is_some_and(|(a, b)| a != b) {
 			return Err(DecodeError);
@@ -243,35 +243,35 @@ impl Member {
 pub type MemberUpdate = (Id, Patch<Vec<Id>>, Patch<i64>);
 
 #[derive(Default, Deserialize)]
-struct Properties {
+pub(crate) struct Properties {
 	#[serde(default)]
-	owner_id: Patch<Id>,
+	pub(crate) owner_id: Patch<Id>,
 }
 #[derive(Deserialize)]
-struct Guild {
-	id: Id,
+pub(crate) struct Guild {
+	pub(crate) id: Id,
 	#[serde(default)]
-	owner_id: Patch<Id>,
+	pub(crate) owner_id: Patch<Id>,
 	#[serde(default)]
-	properties: Option<Properties>,
+	pub(crate) properties: Option<Properties>,
 	#[serde(default)]
-	roles: Option<Lossy<Role, 512, true>>,
+	pub(crate) roles: Option<Lossy<Role, 512, true>>,
 	#[serde(default)]
-	members: Lossy<Member, MAX_MEMBERS, true>,
+	pub(crate) members: Lossy<Member, MAX_MEMBERS, true>,
 	#[serde(default)]
-	channels: Lossy<Channel, MAX_ITEMS>,
+	pub(crate) channels: Lossy<Channel, MAX_ITEMS>,
 }
 #[derive(Deserialize)]
-struct Channel {
-	id: Id,
+pub(crate) struct Channel {
+	pub(crate) id: Id,
 	#[serde(default)]
-	guild_id: Option<Id>,
+	pub(crate) guild_id: Option<Id>,
 	#[serde(default, deserialize_with = "null_default")]
-	flags: u64,
+	pub(crate) flags: u64,
 	#[serde(rename = "type", default)]
-	kind: Option<u8>,
+	pub(crate) kind: Option<u8>,
 	#[serde(default)]
-	permission_overwrites: Patch<Overwrites>,
+	pub(crate) permission_overwrites: Patch<Overwrites>,
 }
 type Merged = Slots<Lossy<Member, MAX_MEMBERS, true>, MAX_ITEMS>;
 #[derive(Deserialize)]
@@ -340,7 +340,7 @@ fn self_member(
 	}
 	Ok(selected)
 }
-fn checked_snapshot(
+pub(crate) fn checked_snapshot(
 	guilds: impl IntoIterator<Item = Result<(Guild, Vec<Member>), DecodeError>>,
 	user: Id,
 ) -> Result<p::Snapshot, DecodeError> {
@@ -618,29 +618,25 @@ fn passive_member(
 	}
 }
 
-pub fn supplemental(bytes: &[u8], user: Id) -> Result<Vec<MemberUpdate>, DecodeError> {
-	if bytes.len() > crate::MAX_GATEWAY_WIRE {
-		return Err(DecodeError);
+pub(crate) fn supplemental_from_parts(
+	guilds: Vec<Option<(Id, Vec<Member>)>>,
+	merged: Vec<Vec<Member>>,
+	user: Id,
+) -> Result<Vec<MemberUpdate>, DecodeError> {
+	let mut merged = if merged.len() == guilds.len() {
+		merged
+	} else {
+		Vec::new()
 	}
-	let ready: Ready<'_> = serde_json::from_slice(bytes).map_err(|_| DecodeError)?;
-	let mut merged = merged_rows(
-		ready.merged_members.map(|m| m.get().as_bytes()),
-		ready.guilds.items.len(),
-	)
 	.into_iter();
 	let mut updates = Vec::new();
 	let mut ids = BTreeSet::new();
-	for guild in ready.guilds.items {
+	for guild in guilds {
 		let extra = merged.next().unwrap_or_default();
-		let Some(guild) = guild.filter(|g| g.id.0 != 0 && ids.insert(g.id)) else {
+		let Some((guild_id, members)) = guild.filter(|(id, _)| id.0 != 0 && ids.insert(*id)) else {
 			continue;
 		};
-		if let Some(update) = self_member(
-			guild.members.items.into_iter().chain(extra),
-			user,
-			guild.id,
-			true,
-		)? {
+		if let Some(update) = self_member(members.into_iter().chain(extra), user, guild_id, true)? {
 			updates.push(update);
 		}
 	}
@@ -656,6 +652,24 @@ pub fn supplemental(bytes: &[u8], user: Id) -> Result<Vec<MemberUpdate>, DecodeE
 		return Err(DecodeError);
 	}
 	Ok(updates)
+}
+
+pub fn supplemental(bytes: &[u8], user: Id) -> Result<Vec<MemberUpdate>, DecodeError> {
+	if bytes.len() > crate::MAX_GATEWAY_WIRE {
+		return Err(DecodeError);
+	}
+	let ready: Ready<'_> = serde_json::from_slice(bytes).map_err(|_| DecodeError)?;
+	let merged = merged_rows(
+		ready.merged_members.map(|m| m.get().as_bytes()),
+		ready.guilds.items.len(),
+	);
+	let guilds = ready
+		.guilds
+		.items
+		.into_iter()
+		.map(|guild| guild.map(|g| (g.id, g.members.items)))
+		.collect();
+	supplemental_from_parts(guilds, merged, user)
 }
 pub struct ChannelUpdate {
 	pub id: Id,

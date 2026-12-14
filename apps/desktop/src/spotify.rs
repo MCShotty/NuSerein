@@ -9,7 +9,7 @@ pub async fn run(
 	user: model::Id,
 	mut presence: watch::Receiver<model::OwnPresence>,
 	activity: watch::Sender<Option<Activity>>,
-	ctx: eframe::egui::Context,
+	ctx: crate::connection::UiWake,
 ) {
 	let Ok(mut playback) = discord_api::spotify::Playback::new() else {
 		return;
@@ -88,7 +88,7 @@ fn remaining(activity: &watch::Sender<Option<Activity>>) -> Duration {
 fn publish(
 	sender: &watch::Sender<Option<Activity>>,
 	next: Option<Activity>,
-	ctx: &eframe::egui::Context,
+	ctx: &crate::connection::UiWake,
 ) {
 	if sender.send_if_modified(|current| {
 		if *current == next {
