@@ -68,3 +68,94 @@ fn settled_font_frames() {
 		}
 	}
 }
+
+#[test]
+#[ignore = "release component benchmark; one warmup and five measured icon atlas installs"]
+fn icons_install() {
+	measure(ui::icons::install);
+}
+
+#[test]
+#[ignore = "release component benchmark; one warmup and five measured first-frame font layouts"]
+fn first_frame_fonts() {
+	for run in 0..6 {
+		let ctx = egui::Context::default();
+		let start = Instant::now();
+		ui::fonts::install(&ctx);
+		ui::design::apply(&ctx);
+		ctx.run_ui(Default::default(), |ui| {
+			ui.heading("Welcome back to NuSerein");
+			ui.label("Connecting to Discord…");
+			ui.monospace("12:34:56");
+		})
+		.drop_without_applying_deltas();
+		let elapsed = start.elapsed();
+		if run > 0 {
+			println!(
+				"first_frame_fonts sample {run}: {:.3} ms",
+				elapsed.as_secs_f64() * 1000.0
+			);
+		}
+	}
+}
+
+#[test]
+#[ignore = "release component benchmark; one warmup and five cold thread Fluent catalog parses"]
+fn i18n_cold_load() {
+	for run in 0..6 {
+		let elapsed = std::thread::spawn(|| {
+			let start = Instant::now();
+			let text = ui::i18n::Language::English.text("app-menu-quit");
+			assert!(!text.is_empty());
+			start.elapsed()
+		})
+		.join()
+		.unwrap();
+		if run > 0 {
+			println!(
+				"i18n_cold_load sample {run}: {:.3} ms",
+				elapsed.as_secs_f64() * 1000.0
+			);
+		}
+	}
+}
+
+#[test]
+#[ignore = "release component benchmark; one warmup and five UI-thread installs after background predecode"]
+fn icons_install_predecoded() {
+	for run in 0..6 {
+		let predecoded = ui::icons::predecode();
+		let ctx = egui::Context::default();
+		let start = Instant::now();
+		ui::icons::install_predecoded(&ctx, predecoded);
+		let elapsed = start.elapsed();
+		if run > 0 {
+			println!(
+				"icons_install_predecoded sample {run}: {:.3} ms",
+				elapsed.as_secs_f64() * 1000.0
+			);
+		}
+	}
+}
+
+#[test]
+#[ignore = "release component benchmark; one warmup and five UI-thread first lookups after background preload"]
+fn i18n_preloaded_load() {
+	for run in 0..6 {
+		ui::i18n::preload(ui::i18n::Language::English);
+		let elapsed = std::thread::spawn(|| {
+			let start = Instant::now();
+			let text = ui::i18n::Language::English.text("app-menu-quit");
+			assert!(!text.is_empty());
+			start.elapsed()
+		})
+		.join()
+		.unwrap();
+		if run > 0 {
+			println!(
+				"i18n_preloaded_load sample {run}: {:.3} ms",
+				elapsed.as_secs_f64() * 1000.0
+			);
+		}
+	}
+}

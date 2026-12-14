@@ -1471,6 +1471,7 @@ pub async fn run_with_activity(
 		Some(ActivityInput {
 			receiver: activity.0,
 			own_presence: activity.1,
+			presence_ready: None,
 			member_queries: activity.2,
 			member_watches: None,
 			roster: None,
@@ -1509,6 +1510,7 @@ pub async fn run_with_activity_recovery(
 		Some(ActivityInput {
 			receiver: activity.0,
 			own_presence: activity.1,
+			presence_ready: None,
 			member_queries: activity.2,
 			member_watches: None,
 			roster: None,
@@ -1525,6 +1527,11 @@ pub async fn run_with_activity_recovery(
 /// Sparse display-identity observations for the current accessible conversation.
 /// IDs are bounded to 128 and never authorize membership or permissions.
 pub type MemberWatch = (Id, Id, Vec<Id>);
+
+/// Preloads the cached TLS root certificate store off the dial hot path.
+pub fn warm_tls() {
+	tokio_tungstenite::warm_default_tls_config();
+}
 
 /// As recovery, with one account-owned bounded diagnostic history.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -1635,6 +1642,14 @@ pub async fn run_with_activity_recovery_diagnostics_sync(
 	.await
 }
 
+/// Optional startup gate allowing an overlapping remote account-presence read to settle
+/// before the initial `IDENTIFY` frame is written, bounded by `grace`.
+#[derive(Clone)]
+pub struct PresenceGate {
+	pub ready: watch::Receiver<bool>,
+	pub grace: Duration,
+}
+
 /// As `run_with_activity_recovery_diagnostics_sync`, tunneling WebSocket dials through `proxy`
 /// (`None` pauses dialing until configured; route changes reconnect cleanly without direct fallback).
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -1662,6 +1677,53 @@ where
 	A: Fn(ActivityObservation) -> Result<(), Failure> + Sync,
 	F: Fn(Event, u64) -> Result<(), Failure>,
 {
+	run_with_activity_recovery_diagnostics_sync_proxy_presence(
+		secret,
+		initial_url,
+		subscriptions,
+		controls,
+		reconnect,
+		activity,
+		None,
+		member_watches,
+		roster,
+		delivery,
+		diagnostics,
+		proxy,
+		observe,
+		emit,
+	)
+	.await
+}
+
+/// As `run_with_activity_recovery_diagnostics_sync_proxy`, allowing an overlapping initial
+/// remote presence read to finish before `IDENTIFY` is transmitted.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub async fn run_with_activity_recovery_diagnostics_sync_proxy_presence<F, A>(
+	secret: Arc<SessionSecret>,
+	initial_url: String,
+	subscriptions: watch::Receiver<Option<MemberSubscription>>,
+	controls: mpsc::Receiver<client_core::voice::Command>,
+	reconnect: Arc<Notify>,
+	activity: (
+		watch::Receiver<Option<discord_protocol::rpc::Activity>>,
+		watch::Receiver<model::OwnPresence>,
+		watch::Receiver<[Option<client_core::member_search::Request>; 2]>,
+		watch::Receiver<Option<discord_protocol::spotify::Activity>>,
+	),
+	presence_ready: Option<PresenceGate>,
+	member_watches: Option<watch::Receiver<Option<MemberWatch>>>,
+	roster: Option<roster::RosterInput>,
+	delivery: watch::Receiver<DeliveryState>,
+	diagnostics: Arc<Mutex<ConnectionDiagnostics>>,
+	proxy: Option<watch::Receiver<Option<discord_api::ApiProxy>>>,
+	observe: A,
+	emit: F,
+) -> Result<(), Failure>
+where
+	A: Fn(ActivityObservation) -> Result<(), Failure> + Sync,
+	F: Fn(Event, u64) -> Result<(), Failure>,
+{
 	run_observed_with_proxy(
 		secret,
 		initial_url,
@@ -1670,6 +1732,7 @@ where
 		Some(ActivityInput {
 			receiver: activity.0,
 			own_presence: activity.1,
+			presence_ready,
 			member_queries: activity.2,
 			member_watches,
 			roster,
@@ -1694,6 +1757,7 @@ struct ActivityInput<'a> {
 	roster: Option<roster::RosterInput>,
 	receiver: watch::Receiver<Option<discord_protocol::rpc::Activity>>,
 	own_presence: watch::Receiver<model::OwnPresence>,
+	presence_ready: Option<PresenceGate>,
 	observe: &'a (dyn Fn(ActivityObservation) -> Result<(), Failure> + Sync),
 }
 async fn run_inner(
@@ -1918,6 +1982,7 @@ async fn run_observed_inner(
 		member_watches,
 		roster,
 		mut own_presence,
+		mut presence_ready,
 		observe,
 	} = activity.unwrap_or_else(|| ActivityInput {
 		receiver: watch::channel(None).1,
@@ -1926,6 +1991,7 @@ async fn run_observed_inner(
 		member_watches: None,
 		roster: None,
 		own_presence: watch::channel(model::OwnPresence::default()).1,
+		presence_ready: None,
 		observe: &ignore_observation,
 	});
 	let mut roster_open = roster.is_some();
@@ -2172,6 +2238,12 @@ async fn run_observed_inner(
 		let hello: Hello = decode(packet.d.get().as_bytes()).map_err(|_| Failure::Protocol)?;
 		if !(1000..=120_000).contains(&hello.heartbeat_interval) {
 			return Err(Failure::Protocol);
+		}
+		if state.session.is_none()
+			&& let Some(mut gate) = presence_ready.take()
+			&& !*gate.ready.borrow()
+		{
+			let _ = timeout(gate.grace, gate.ready.wait_for(|done| *done)).await;
 		}
 		outgoing_activity.update_presence(&own_presence.borrow_and_update())?;
 		let handshake = if let (Some(session), Some(sequence)) = (&state.session, state.sequence) {
@@ -4083,7 +4155,7 @@ mod tests {
 	                let result = run_inner(
 	                    Arc::new(SessionSecret::from_owner_input("synthetic-owner-session".into()).unwrap()),
 	                    "wss://gateway.discord.gg/".into(), watch::channel(None).1,
-	                    mpsc::channel(1).1, Some(ActivityInput { member_watches: None, roster: None, spotify: watch::channel(None).1, member_queries: watch::channel(Default::default()).1, receiver, own_presence: presence_receiver, observe: &|value| { observations.send_replace(value); Ok(()) } }), |_| Ok(()), Some(&endpoint),
+	                    mpsc::channel(1).1, Some(ActivityInput { member_watches: None, roster: None, spotify: watch::channel(None).1, member_queries: watch::channel(Default::default()).1, receiver, own_presence: presence_receiver, presence_ready: None, observe: &|value| { observations.send_replace(value); Ok(()) } }), |_| Ok(()), Some(&endpoint),
 	                ).await;
 	                finished.send(()).unwrap();
 	                result
@@ -4297,7 +4369,7 @@ mod tests {
 			let client = run_inner(
 				Arc::new(SessionSecret::from_owner_input("SYNTHETIC_MEMBER_SESSION".into()).unwrap()),
 				"wss://gateway.discord.gg/".into(), watch::channel(None).1, mpsc::channel(1).1,
-				Some(ActivityInput { member_watches: cached_watch.then_some(watch_receive), roster: None, spotify: watch::channel(None).1, member_queries, receiver: watch::channel(None).1, own_presence: watch::channel(Default::default()).1, observe: &|_| Ok(()) }),
+				Some(ActivityInput { member_watches: cached_watch.then_some(watch_receive), roster: None, spotify: watch::channel(None).1, member_queries, receiver: watch::channel(None).1, own_presence: watch::channel(Default::default()).1, presence_ready: None, observe: &|_| Ok(()) }),
 				|event| {
 					let startup = matches!(&event, Event::Startup(_) | Event::Ready { .. });
 					let changed = matches!(&event, Event::MemberIdentity(_) | Event::Typing(_));
@@ -6403,6 +6475,105 @@ mod member_tests {
 		assert!(!notes[0].1.contains('\r'));
 		assert!(!notes[0].1.contains('\0'));
 		assert!(notes[0].1.len() <= 256);
+	}
+
+	#[tokio::test]
+	async fn presence_gate_adopts_concurrent_remote_presence_and_bounds_slow_lookup() {
+		for (settle_remote, expected_status) in [(true, "invisible"), (false, "dnd")] {
+			let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+			let endpoint = format!("ws://{}/", listener.local_addr().unwrap());
+			let initial = model::OwnPresence {
+				status: model::PresenceStatus::DoNotDisturb,
+				..Default::default()
+			};
+			let (presence_tx, presence_rx) = watch::channel(initial);
+			let (ready_tx, ready_rx) = watch::channel(false);
+			let (hello_sent_tx, hello_sent_rx) = tokio::sync::oneshot::channel::<()>();
+			let observed_status = Arc::new(Mutex::new(None::<String>));
+			let observed_clone = Arc::clone(&observed_status);
+
+			let remote_task = tokio::spawn(async move {
+				let _ = hello_sent_rx.await;
+				if settle_remote {
+					sleep(Duration::from_millis(25)).await;
+					let _ = presence_tx.send(model::OwnPresence {
+						status: model::PresenceStatus::Invisible,
+						..Default::default()
+					});
+					let _ = ready_tx.send(true);
+				} else {
+					sleep(Duration::from_secs(5)).await;
+					drop((presence_tx, ready_tx));
+				}
+			});
+
+			let server = async move {
+				let (stream, _) = listener.accept().await.unwrap();
+				let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+				socket
+					.send(Frame::Text(
+						serde_json::json!({"op":10,"d":{"heartbeat_interval":60000}})
+							.to_string()
+							.into(),
+					))
+					.await
+					.unwrap();
+				let _ = hello_sent_tx.send(());
+				let identify = socket.next().await.unwrap().unwrap();
+				let Frame::Text(text) = identify else {
+					panic!("expected IDENTIFY text frame");
+				};
+				let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+				assert_eq!(value["op"], 2);
+				*observed_clone.lock().unwrap() =
+					value["d"]["presence"]["status"].as_str().map(str::to_owned);
+				socket
+					.send(Frame::Close(Some(
+						tokio_tungstenite::tungstenite::protocol::CloseFrame {
+							code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Library(4004),
+							reason: "done".into(),
+						},
+					)))
+					.await
+					.unwrap();
+			};
+
+			let client = run_inner(
+				Arc::new(
+					SessionSecret::from_owner_input("synthetic-presence-gate".into()).unwrap(),
+				),
+				"wss://gateway.discord.gg/".into(),
+				watch::channel(None).1,
+				mpsc::channel(1).1,
+				Some(ActivityInput {
+					receiver: watch::channel(None).1,
+					own_presence: presence_rx,
+					presence_ready: Some(PresenceGate {
+						ready: ready_rx,
+						grace: Duration::from_millis(if settle_remote { 500 } else { 60 }),
+					}),
+					member_queries: watch::channel(Default::default()).1,
+					member_watches: None,
+					roster: None,
+					spotify: watch::channel(None).1,
+					observe: &|_| Ok(()),
+				}),
+				|_| Ok(()),
+				Some(&endpoint),
+			);
+
+			let ((), result) = timeout(Duration::from_secs(3), async {
+				tokio::join!(server, client)
+			})
+			.await
+			.expect("presence gate test timed out");
+			remote_task.abort();
+			assert_eq!(result, Err(Failure::Expired));
+			assert_eq!(
+				observed_status.lock().unwrap().as_deref(),
+				Some(expected_status)
+			);
+		}
 	}
 }
 

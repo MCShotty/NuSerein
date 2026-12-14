@@ -577,6 +577,8 @@ impl Connection {
             // HTTP completion loss triggers a fresh snapshot, never a repeated mutation.
             let emit=move |event| {let result=emit_scoped(event,None);if result==Err(Failure::Busy){Ok(())}else{result}};
             let result=async {
+                // Warm OS root CA loading off the async worker while bootstrap HTTP connects.
+                let _tls_warm = tokio::task::spawn_blocking(discord_gateway::warm_tls);
                 let gateway_proxy = api_proxy.clone();
                 let api=DiscordApi::with_proxy(secret.clone(), api_proxy)?;
                 let (user,gateway)=api.bootstrap().await?;
@@ -584,6 +586,17 @@ impl Connection {
                 let api=Arc::new(api);
 				let _ = sync_api_send.send_replace(Some(api.clone()));
 				let cached = cached_presence.get(&user.id).cloned().filter(|presence| presence.valid());
+				let has_cached_presence = cached.is_some();
+				if let Some(cached) = &cached {
+					let _ = presence_send.send_if_modified(|slot| {
+						if *slot == model::OwnPresence::default() && *slot != *cached {
+							slot.clone_from(cached);
+							true
+						} else {
+							false
+						}
+					});
+				}
 				let account_presence_send = Arc::new(account_presence_send);
 				let _presence_edits = AbortTask(tokio::spawn(run_presence_sync(PresenceSync {
 					api: api.clone(),
@@ -595,11 +608,30 @@ impl Connection {
 					finished: finished.clone(),
 					wake: wake.clone(),
 				})));
-				let chosen = resolve_account_presence(&api, &presence_send, cached).await;
-				if chosen.is_some() {
-					wake.request_repaint();
-				}
-				let _ = account_presence_send.send_replace(chosen);
+				// Overlap remote presence fetch (over the already-warm HTTP/2 connection) with
+				// gateway TCP+TLS+WS dial and HELLO; gateway awaits briefly right before IDENTIFY.
+				let (presence_ready_send, presence_ready_receive) = watch::channel(false);
+				let presence_api = api.clone();
+				let presence_watch = presence_send.clone();
+				let presence_account = account_presence_send.clone();
+				let presence_wake = wake.clone();
+				let _initial_presence = AbortTask(tokio::spawn(async move {
+					let chosen =
+						resolve_account_presence(&presence_api, &presence_watch, cached).await;
+					if chosen.is_some() {
+						presence_wake.request_repaint();
+					}
+					let _ = presence_account.send_replace(chosen);
+					let _ = presence_ready_send.send(true);
+				}));
+				let presence_gate = discord_gateway::PresenceGate {
+					ready: presence_ready_receive,
+					grace: if has_cached_presence {
+						std::time::Duration::from_millis(1500)
+					} else {
+						std::time::Duration::from_millis(4000)
+					},
+				};
                 let emit=Arc::new(emit);
                 let mfa_emit=emit.clone();
                 api.set_mfa_notifier(move |event| mfa_emit(Event::Mfa(event)))?;
@@ -627,7 +659,7 @@ impl Connection {
                 let activity_wake=wake.clone();
                 let gateway_delivery_gate=delivery_gate.clone();
                 let mut gateway_task=AbortTask(tokio::spawn(async move {
-					let error=discord_gateway::run_with_activity_recovery_diagnostics_sync_proxy(secret,gateway,member_receive,voice_receive,gateway_reconnect,(activity_receive,presence_receive,member_query_receive,spotify_receive),Some(member_watch_receive),Some(sync_roster_input),gateway_delivery_gate,gateway_diagnostics,Some(gateway_proxy),move |observation| {
+					let error=discord_gateway::run_with_activity_recovery_diagnostics_sync_proxy_presence(secret,gateway,member_receive,voice_receive,gateway_reconnect,(activity_receive,presence_receive,member_query_receive,spotify_receive),Some(presence_gate),Some(member_watch_receive),Some(sync_roster_input),gateway_delivery_gate,gateway_diagnostics,Some(gateway_proxy),move |observation| {
                         if activity_observed.send_if_modified(|current| { if *current == observation { false } else { *current = observation; true } }) { activity_wake.request_repaint(); }
                         Ok(())
                     },|event,epoch|{

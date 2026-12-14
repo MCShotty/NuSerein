@@ -389,10 +389,60 @@ fn decoded() -> egui::ColorImage {
 	egui::ColorImage::from_rgba_unmultiplied(size, &image)
 }
 
+fn decoded_brand() -> egui::ColorImage {
+	let image = image::load_from_memory_with_format(BRAND, image::ImageFormat::Png)
+		.expect("bundled NuSerein logo")
+		.into_rgba8();
+	let size = [image.width() as usize, image.height() as usize];
+	egui::ColorImage::from_rgba_unmultiplied(size, &image)
+}
+
+/// Bundled icon images decoded on a startup worker and consumed once on upload.
+pub struct Predecoded {
+	atlas: egui::ColorImage,
+	brand: egui::ColorImage,
+}
+
+/// Decode the bundled icon atlas and brand mark off the UI thread during startup.
+pub fn predecode() -> Predecoded {
+	Predecoded {
+		atlas: decoded(),
+		brand: decoded_brand(),
+	}
+}
+
 /// Upload the atlas and small full-color brand for `ctx` during application creation.
 pub fn install(ctx: &egui::Context) {
 	let _ = texture(ctx);
 	let _ = brand_texture(ctx);
+}
+
+/// Upload previously decoded atlas and brand images without re-decoding PNGs on the UI thread.
+pub fn install_predecoded(ctx: &egui::Context, predecoded: Predecoded) {
+	let atlas_id = egui::Id::unique(TEXTURE_KEY);
+	if ctx.data(|data| data.get_temp::<TextureHandle>(atlas_id).is_none()) {
+		let texture = ctx.load_texture(
+			"Phosphor Icons 2.1.1",
+			predecoded.atlas,
+			egui::TextureOptions {
+				mipmap_mode: Some(egui::TextureFilter::Linear),
+				..egui::TextureOptions::LINEAR
+			},
+		);
+		ctx.data_mut(|data| data.insert_temp(atlas_id, texture));
+	}
+	let brand_id = egui::Id::unique("nuserein-brand");
+	if ctx.data(|data| data.get_temp::<TextureHandle>(brand_id).is_none()) {
+		let texture = ctx.load_texture(
+			"NuSerein logo",
+			predecoded.brand,
+			egui::TextureOptions {
+				mipmap_mode: Some(egui::TextureFilter::Linear),
+				..egui::TextureOptions::LINEAR
+			},
+		);
+		ctx.data_mut(|data| data.insert_temp(brand_id, texture));
+	}
 }
 
 fn brand_texture(ctx: &egui::Context) -> TextureHandle {
@@ -400,13 +450,9 @@ fn brand_texture(ctx: &egui::Context) -> TextureHandle {
 	if let Some(texture) = ctx.data(|data| data.get_temp::<TextureHandle>(id)) {
 		return texture;
 	}
-	let image = image::load_from_memory_with_format(BRAND, image::ImageFormat::Png)
-		.expect("bundled NuSerein logo")
-		.into_rgba8();
-	let size = [image.width() as usize, image.height() as usize];
 	let texture = ctx.load_texture(
 		"NuSerein logo",
-		egui::ColorImage::from_rgba_unmultiplied(size, &image),
+		decoded_brand(),
 		egui::TextureOptions {
 			mipmap_mode: Some(egui::TextureFilter::Linear),
 			..egui::TextureOptions::LINEAR
@@ -699,5 +745,17 @@ mod tests {
 			assert!(bounds.is_negative() || bounds.min.x >= -1.0, "{:?}", bounds);
 		}
 		output.drop_without_applying_deltas();
+	}
+
+	#[test]
+	fn predecode_installs_atlas_and_brand_textures() {
+		let predecoded = predecode();
+		let ctx = egui::Context::default();
+		install_predecoded(&ctx, predecoded);
+		let first_atlas = texture(&ctx);
+		let first_brand = brand_texture(&ctx);
+		assert_eq!(first_atlas.id(), texture(&ctx).id());
+		assert_eq!(first_brand.id(), brand_texture(&ctx).id());
+		assert_eq!(first_brand.size(), [64, 64]);
 	}
 }

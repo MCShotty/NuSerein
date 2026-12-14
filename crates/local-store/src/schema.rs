@@ -1,12 +1,33 @@
 //! Transactional initialization and the unchanged historical schema migrations.
 use super::{Connection, LocalStore, NATIVE_SCHEMA, READABLE_SCHEMA, Result, StoreError};
 
+const RUNTIME_PRAGMAS: &str = "PRAGMA max_page_count=732421; PRAGMA cache_size=-2048; PRAGMA temp_store=MEMORY; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=256; PRAGMA journal_size_limit=8388608; PRAGMA secure_delete=ON;";
+
 impl LocalStore {
 	pub(super) fn initialize(mut connection: Connection) -> Result<Self> {
 		connection.busy_timeout(std::time::Duration::from_secs(2))?;
 		let version: u32 = connection.pragma_query_value(None, "user_version", |r| r.get(0))?;
 		if version > READABLE_SCHEMA {
 			return Err(StoreError::Incompatible);
+		}
+		if version == NATIVE_SCHEMA {
+			let journal_mode: String =
+				connection.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
+			let schema_version: i64 =
+				connection.pragma_query_value(None, "schema_version", |r| r.get(0))?;
+			let stamped: Option<i64> = connection
+				.query_row(
+					"SELECT schema_version FROM schema_stamp WHERE singleton=1 AND user_version=?1",
+					[NATIVE_SCHEMA],
+					|row| row.get(0),
+				)
+				.ok();
+			if journal_mode.eq_ignore_ascii_case("wal") && stamped == Some(schema_version) {
+				connection.execute_batch(RUNTIME_PRAGMAS)?;
+				let mut store = Self(connection);
+				store.finish_cache_cleanups()?;
+				return Ok(store);
+			}
 		}
 		let fresh: bool = connection
 			.pragma_query_value(None, "page_count", |row| Ok(row.get::<_, i64>(0)? == 0))?;
@@ -437,7 +458,14 @@ INSERT OR IGNORE INTO member_cache_totals SELECT 1,(SELECT count(*) FROM member_
 CREATE TRIGGER IF NOT EXISTS member_cache_insert AFTER INSERT ON member_displays BEGIN UPDATE member_cache_totals SET count=count+1,bytes=bytes+256+length(CAST(new.name AS BLOB))+coalesce(length(CAST(new.username AS BLOB)),0)+coalesce(length(CAST(new.nick AS BLOB)),0)+length(CAST(new.search_key AS BLOB)) WHERE singleton=1; END;
 CREATE TRIGGER IF NOT EXISTS member_cache_delete AFTER DELETE ON member_displays BEGIN UPDATE member_cache_totals SET count=count-1,bytes=bytes-(256+length(CAST(old.name AS BLOB))+coalesce(length(CAST(old.username AS BLOB)),0)+coalesce(length(CAST(old.nick AS BLOB)),0)+length(CAST(old.search_key AS BLOB))) WHERE singleton=1; END;
 CREATE TRIGGER IF NOT EXISTS member_cache_update AFTER UPDATE OF name,username,nick,search_key ON member_displays BEGIN UPDATE member_cache_totals SET bytes=bytes+256+length(CAST(new.name AS BLOB))+coalesce(length(CAST(new.username AS BLOB)),0)+coalesce(length(CAST(new.nick AS BLOB)),0)+length(CAST(new.search_key AS BLOB))-(256+length(CAST(old.name AS BLOB))+coalesce(length(CAST(old.username AS BLOB)),0)+coalesce(length(CAST(old.nick AS BLOB)),0)+length(CAST(old.search_key AS BLOB))) WHERE singleton=1; END;
+CREATE TABLE IF NOT EXISTS schema_stamp(singleton INTEGER PRIMARY KEY CHECK(singleton=1),user_version INTEGER NOT NULL,schema_version INTEGER NOT NULL);
 ")?;
+		let schema_version: i64 =
+			transaction.pragma_query_value(None, "schema_version", |row| row.get(0))?;
+		transaction.execute(
+			"INSERT OR REPLACE INTO schema_stamp(singleton,user_version,schema_version) VALUES(1,?1,?2)",
+			rusqlite::params![version.max(NATIVE_SCHEMA), schema_version],
+		)?;
 
 		transaction.commit()?;
 		if fresh
@@ -448,5 +476,48 @@ CREATE TRIGGER IF NOT EXISTS member_cache_update AFTER UPDATE OF name,username,n
 		let mut store = Self(connection);
 		store.finish_cache_cleanups()?;
 		Ok(store)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn stamped_schema_reopens_without_write_transaction_and_self_heals_on_ddl() {
+		let root = std::env::temp_dir().join(format!(
+			"serein-schema-stamp-{}-{}",
+			std::process::id(),
+			std::time::SystemTime::now()
+				.duration_since(std::time::UNIX_EPOCH)
+				.unwrap_or_default()
+				.as_nanos()
+		));
+		std::fs::create_dir_all(&root).unwrap();
+		let path = root.join("client.sqlite3");
+
+		let store = LocalStore::open(&path).unwrap();
+		store.save_game_activity_enabled(true).unwrap();
+		drop(store);
+
+		// A query-only connection proves initialize() takes the read-only fast path
+		// (no DDL or write transaction runs when schema_stamp matches).
+		let ro = Connection::open(&path).unwrap();
+		ro.execute_batch("PRAGMA query_only=ON;").unwrap();
+		let ro_store = LocalStore::initialize(ro).unwrap();
+		assert!(ro_store.game_activity_enabled().unwrap());
+		drop(ro_store);
+
+		// Any DDL increments SQLite's schema_version, invalidating the fast path so
+		// initialize() runs the full migration and restores missing tables.
+		let mutated = Connection::open(&path).unwrap();
+		mutated.execute_batch("DROP TABLE game_activity;").unwrap();
+		drop(mutated);
+
+		let healed = LocalStore::open(&path).unwrap();
+		assert!(!healed.game_activity_enabled().unwrap());
+		drop(healed);
+
+		let _ = std::fs::remove_dir_all(&root);
 	}
 }

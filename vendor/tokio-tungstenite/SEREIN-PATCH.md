@@ -14,8 +14,10 @@ RUSTSEC-2026-0382 and RUSTSEC-2026-0383.
 
 No certificate checks, audit findings, TLS features or platform trust policies
 are disabled. `connect.rs` also brackets IPv6 literals for `TcpStream::connect`,
-and `tls.rs` exposes `client_tls_stream` so HTTPS proxy `CONNECT` tunnels share
-the same TLS root configuration. Remove this patch when an upstream release
+and `tls.rs` exposes `client_tls_stream` (for HTTPS proxy `CONNECT` tunnels),
+caches the default Rustls `ClientConfig` in a process-wide `OnceLock`, and
+exposes `warm_default_tls_config` so OS root certificate loading runs once off
+the hot WebSocket dial path. Remove this patch when an upstream release
 supports patched roots and IPv6 literal dials.
 
 Validation: cargo audit --deny warnings, the workspace check and synthetic

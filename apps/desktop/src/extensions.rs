@@ -119,6 +119,20 @@ pub struct Starter {
 }
 
 pub(crate) fn starters() -> Result<Vec<Starter>, String> {
+	static CACHE: std::sync::OnceLock<Result<Vec<Starter>, String>> = std::sync::OnceLock::new();
+	CACHE.get_or_init(build_starters).clone()
+}
+
+/// Returns `true` only when `root/proxy-plugins` is missing or empty. Fails closed (`false`)
+/// on any entry or IO error so installed proxy plugins still gate Discord network traffic.
+pub(crate) fn proxy_plugins_empty(root: &Path) -> bool {
+	match fs::read_dir(root.join("proxy-plugins")) {
+		Ok(mut entries) => entries.next().is_none(),
+		Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+	}
+}
+
+fn build_starters() -> Result<Vec<Starter>, String> {
 	let packages: &[(&'static [u8], &'static str)] = &[
 		(
 			include_bytes!("../../../extensions/plugins/packages/voice-messages.serein-extension"),
@@ -2602,5 +2616,17 @@ mod tests {
 			host.queue.front(),
 			Some((_, Job::ForgetAccount { .. }))
 		));
+	}
+
+	#[test]
+	fn proxy_plugins_empty_checks_missing_empty_and_populated_directories() {
+		let profile = Profile::new();
+		let root = profile.0.join("extensions");
+		assert!(proxy_plugins_empty(&root));
+		let proxy_dir = root.join("proxy-plugins");
+		fs::create_dir_all(&proxy_dir).unwrap();
+		assert!(proxy_plugins_empty(&root));
+		fs::create_dir_all(proxy_dir.join("api-proxy")).unwrap();
+		assert!(!proxy_plugins_empty(&root));
 	}
 }

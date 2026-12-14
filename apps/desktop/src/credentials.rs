@@ -53,6 +53,7 @@ impl Request {
 pub struct Store {
 	pub send: SyncSender<(u64, Request, Operation)>,
 	receive: Receiver<(u64, Request, Outcome)>,
+	wake: Arc<std::sync::OnceLock<egui::Context>>,
 	/// The read in flight: its request, the session it belongs to and its deadline. The
 	/// request distinguishes a timed-out read from the one that replaced it, which a
 	/// generation alone cannot once a switch reuses the session it just started.
@@ -68,9 +69,11 @@ struct Removal {
 	superseded: bool,
 }
 impl Store {
-	pub fn start(ctx: egui::Context) -> Self {
+	pub fn start_early() -> Self {
 		let (send, commands) = mpsc::sync_channel::<(u64, Request, Operation)>(4);
 		let (events, receive) = mpsc::sync_channel(4);
+		let wake = Arc::new(std::sync::OnceLock::<egui::Context>::new());
+		let worker_wake = Arc::clone(&wake);
 		std::thread::spawn(move || {
 			let (directory, enabled) = platform::plaintext_login::configuration();
 			if let Some(directory) = directory {
@@ -81,7 +84,9 @@ impl Store {
 				};
 				if result.is_err() {
 					let _ = events.send((0, Request::NONE, Outcome::PlaintextSet(enabled, result)));
-					ctx.request_repaint();
+					if let Some(ctx) = worker_wake.get() {
+						ctx.request_repaint();
+					}
 				}
 			}
 			// Saved entries remain protected until a later committed roster acknowledges
@@ -162,16 +167,25 @@ impl Store {
 				if events.send((generation, request, outcome)).is_err() {
 					break;
 				}
-				ctx.request_repaint();
+				if let Some(ctx) = worker_wake.get() {
+					ctx.request_repaint();
+				}
 			}
 		});
 		Self {
 			send,
 			receive,
+			wake,
 			loading: None,
 			next_request: 0,
 			removing: BTreeMap::new(),
 			retain_accounts: None,
+		}
+	}
+	pub fn attach_context(&self, ctx: egui::Context) {
+		let _ = self.wake.set(ctx);
+		if let Some(ctx) = self.wake.get() {
+			ctx.request_repaint();
 		}
 	}
 	/// Coalesce repeated removals and keep accepted work visible until its acknowledgment.
@@ -522,6 +536,7 @@ mod tests {
 		let mut store = Store {
 			send,
 			receive,
+			wake: Arc::new(std::sync::OnceLock::new()),
 			loading: None,
 			next_request: 0,
 			removing: BTreeMap::new(),
@@ -581,6 +596,7 @@ mod tests {
 		let mut store = Store {
 			send,
 			receive,
+			wake: Arc::new(std::sync::OnceLock::new()),
 			loading: None,
 			next_request: 0,
 			removing: BTreeMap::new(),
@@ -971,6 +987,7 @@ mod tests {
 		let mut store = Store {
 			send,
 			receive,
+			wake: Arc::new(std::sync::OnceLock::new()),
 			loading: None,
 			next_request: 0,
 			removing: BTreeMap::new(),
@@ -1071,6 +1088,7 @@ mod tests {
 		let mut store = Store {
 			send,
 			receive,
+			wake: Arc::new(std::sync::OnceLock::new()),
 			loading: None,
 			next_request: 0,
 			removing: BTreeMap::new(),
@@ -1148,6 +1166,7 @@ mod tests {
 		let mut store = Store {
 			send,
 			receive,
+			wake: Arc::new(std::sync::OnceLock::new()),
 			loading: None,
 			next_request: 0,
 			removing: BTreeMap::new(),

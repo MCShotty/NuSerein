@@ -704,6 +704,7 @@ mod tests {
 				Some(crate::ActivityInput {
 					receiver: watch::channel(None).1,
 					own_presence: watch::channel(Default::default()).1,
+					presence_ready: None,
 					member_queries: watch::channel(Default::default()).1,
 					member_watches: None,
 					roster: Some(input),
