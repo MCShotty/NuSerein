@@ -332,7 +332,7 @@ fn main() -> eframe::Result {
 			.is_ok_and(|preferences| preferences.plaintext_login);
 		platform::plaintext_login::configure(plaintext_login_dir(), plaintext_login);
 		let mut store = credentials::Store::start_early_with_connect(early_connect.clone());
-		let loading_saved = store.load(0, std::time::Instant::now());
+		let loading_saved = store.load(State::INITIAL_GENERATION, std::time::Instant::now());
 		Some((store, loading_saved))
 	};
 	let startup_language = preferences

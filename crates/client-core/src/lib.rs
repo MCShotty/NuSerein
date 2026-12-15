@@ -537,7 +537,7 @@ impl Default for State {
 			invite_join: Default::default(),
 			guild_creation: Default::default(),
 			voice: voice::State::default(),
-			generation: 1,
+			generation: Self::INITIAL_GENERATION,
 			auth: auth::AuthState::Unauthenticated,
 			user: None,
 			members: None,
@@ -606,6 +606,8 @@ fn navigable(channel: &Channel) -> bool {
 		|| (channel.guild.is_some() && matches!(channel.kind, 15 | 16))
 }
 impl State {
+	/// Session generation assigned to a newly initialized `State::default()`.
+	pub const INITIAL_GENERATION: u64 = 1;
 	const MAX_READING_CURSORS: usize = 64;
 }
 

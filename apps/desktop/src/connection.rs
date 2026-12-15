@@ -117,6 +117,7 @@ pub struct Connection {
 	diagnostic_copied: std::cell::Cell<u64>,
 	foreground: std::cell::Cell<ForegroundRecovery>,
 	send_recovery_pending: std::cell::Cell<bool>,
+	generation: u64,
 	wake: UiWake,
 	task: JoinHandle<()>,
 }
@@ -175,6 +176,10 @@ impl Drop for AbortTask {
 }
 
 impl Connection {
+	/// Session generation stamped onto every `Envelope` emitted by this connection.
+	pub fn generation(&self) -> u64 {
+		self.generation
+	}
 	/// Attach the native UI context after an early pre-window connection has started,
 	/// flushing any repaint requests that fired while `eframe` was still initializing.
 	pub fn attach_context(&self, ctx: egui::Context) {

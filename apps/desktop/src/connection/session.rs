@@ -1818,6 +1818,7 @@ impl Connection {
 			diagnostic_copied: std::cell::Cell::new(0),
 			foreground: std::cell::Cell::new(super::ForegroundRecovery::new(Instant::now())),
 			send_recovery_pending: std::cell::Cell::new(false),
+			generation,
 			wake: wake_handle,
 			task,
 		}

@@ -111,7 +111,7 @@ impl Desktop {
 			platform::plaintext_login::configure(plaintext_login_dir(), plaintext_login);
 			let mut store = credentials::Store::start_early();
 			store.attach_context(cc.egui_ctx.clone());
-			let loading = store.load(0, std::time::Instant::now());
+			let loading = store.load(State::INITIAL_GENERATION, std::time::Instant::now());
 			(Some(store), loading)
 		};
 		let cache = (!demo).then(|| match local_store {
@@ -1169,7 +1169,8 @@ impl Desktop {
 					store.cancel_load();
 				}
 				connection.attach_context(cc.egui_ctx.clone());
-				desktop.state.generation += 1;
+				debug_assert_eq!(connection.generation(), desktop.state.generation + 1);
+				desktop.state.generation = connection.generation();
 				desktop.state.auth = AuthState::Authenticating;
 				desktop.state.status = "Connecting to Discord…";
 				desktop.state.failure_detail = None;
