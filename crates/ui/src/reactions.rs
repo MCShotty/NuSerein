@@ -64,32 +64,113 @@ fn summary_name(emoji: &ReactionEmoji) -> String {
 	}
 }
 
-fn reaction_button(
+struct ReactionPill<'a> {
+	emoji: &'a ReactionEmoji,
+	image: Option<egui::Image<'static>>,
+	text: String,
+	sense: egui::Sense,
+	fill: egui::Color32,
+	hover_fill: egui::Color32,
+	stroke: egui::Stroke,
+	hover_stroke: egui::Stroke,
+	selected: bool,
+	burst_dot: Option<egui::Color32>,
+}
+
+impl egui::Widget for ReactionPill<'_> {
+	fn ui(self, ui: &mut egui::Ui) -> egui::Response {
+		use egui::AtomExt as _;
+		let colors = crate::design::palette(ui);
+		let mut atoms = egui::Atoms::default();
+		if let Some(image) = self.image {
+			atoms.push_right(image.atom_max_height_font_size(ui));
+		}
+		atoms.push_right(self.text);
+		let frame = egui::Frame::new()
+			.inner_margin(egui::Margin::symmetric(7, 3))
+			.corner_radius(crate::design::RADIUS_CONTROL)
+			.fill(self.fill)
+			.stroke(self.stroke);
+		// Stamp the per-emoji persistent Id directly onto the WidgetAtom instead of wrapping
+		// in ui.push_id (which creates a child Ui that breaks horizontal_wrapped row wrapping),
+		// and force TextWrapMode::Extend so multi-digit counts never break vertically.
+		let mut allocated = egui::WidgetAtom::new(atoms)
+			.id(ui.make_persistent_id(self.emoji))
+			.sense(self.sense)
+			.wrap_mode(egui::TextWrapMode::Extend)
+			.fallback_font(egui::TextStyle::Button)
+			.gap(5.0)
+			.min_size(egui::vec2(0.0, 28.0))
+			.frame(frame)
+			.allocate(ui);
+		let hot = ui.is_enabled()
+			&& (allocated.response.hovered()
+				|| allocated.response.is_pointer_button_down_on()
+				|| allocated.response.has_focus());
+		if hot {
+			allocated.container.frame.fill = self.hover_fill;
+			allocated.container.frame.stroke = self.hover_stroke;
+		}
+		allocated.container.fallback_text_color = if self.selected || hot {
+			colors.text_strong
+		} else {
+			colors.text
+		};
+		let response = allocated.paint(ui).response;
+		if let Some(dot_color) = self.burst_dot {
+			let dot = egui::pos2(response.rect.right() - 4.5, response.rect.top() + 4.5);
+			ui.painter().circle_filled(dot, 2.5, dot_color);
+		}
+		response
+	}
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reaction_pill<'a>(
 	ctx: &egui::Context,
 	avatars: &mut crate::avatars::Avatars,
-	emoji: &ReactionEmoji,
+	emoji: &'a ReactionEmoji,
 	count: u32,
 	demo: bool,
-) -> egui::Button<'static> {
+	sense: egui::Sense,
+	fill: egui::Color32,
+	hover_fill: egui::Color32,
+	stroke: egui::Stroke,
+	hover_stroke: egui::Stroke,
+	selected: bool,
+	burst_dot: Option<egui::Color32>,
+) -> ReactionPill<'a> {
 	let label = emoji.label();
 	let count = count.to_string();
-	match emoji.id {
+	let (image, text) = match emoji.id {
 		None => {
-			if let Some(image) =
-				crate::emoji::lookup(&label).and_then(|cell| avatars.unicode_image(ctx, cell, 22.0))
+			if let Some(image) = crate::emoji::lookup(&label)
+				.and_then(|cell| avatars.unicode_image(ctx, cell, 22.0))
+				.or_else(|| crate::emoji::image(ctx, &label, 22.0))
 			{
-				egui::Button::image_and_text(image, count).image_tint_follows_text_color(false)
+				(Some(image), count)
 			} else {
-				crate::emoji::button_sized(ctx, &label, count, 22.0)
+				(None, format!("{label} {count}"))
 			}
 		}
 		Some(id) => {
 			let image = avatars
 				.custom_image(ctx, id, 22.0, demo)
 				.unwrap_or_else(|| crate::emoji::blank(ctx, 22.0));
-			egui::Button::image_and_text(image.alt_text(label), count)
-				.image_tint_follows_text_color(false)
+			(Some(image.alt_text(label)), count)
 		}
+	};
+	ReactionPill {
+		emoji,
+		image,
+		text,
+		sense,
+		fill,
+		hover_fill,
+		stroke,
+		hover_stroke,
+		selected,
+		burst_dot,
 	}
 }
 
@@ -210,6 +291,13 @@ pub fn show_with_controls(
 			} else {
 				crate::design::message_card_fill(ui, colors.raised)
 			};
+			let hover_fill = if has_burst {
+				burst_color.gamma_multiply(if reaction.me_burst { 0.34 } else { 0.22 })
+			} else if reaction.me {
+				colors.accent.gamma_multiply(0.24)
+			} else {
+				crate::design::message_card_fill(ui, colors.hover)
+			};
 			let stroke = if has_burst {
 				egui::Stroke::new(
 					if reaction.me_burst { 1.5 } else { 1.0 },
@@ -220,6 +308,16 @@ pub fn show_with_controls(
 			} else {
 				crate::design::message_card_stroke(ui)
 			};
+			let hover_stroke = if has_burst {
+				egui::Stroke::new(
+					if reaction.me_burst { 1.5 } else { 1.0 },
+					burst_color.gamma_multiply(if reaction.me_burst { 1.0 } else { 0.85 }),
+				)
+			} else if reaction.me {
+				stroke
+			} else {
+				egui::Stroke::new(1.0, colors.muted)
+			};
 			let toggle_adds = if burst_only && reaction.me_burst {
 				false
 			} else {
@@ -229,184 +327,201 @@ pub fn show_with_controls(
 				&& !refreshing
 				&& reaction.emoji.name.is_some()
 				&& can_react(&reaction.emoji, toggle_adds);
-			// Stable per-emoji ID prevents pointer-down/up mismatches when earlier pills change,
-			// and Sense::click_and_drag absorbs tiny jitter so ScrollArea drag-scroll never steals clicks.
-			ui.push_id(&reaction.emoji, |ui| {
-				let button =
-					reaction_button(ui.ctx(), media.0, &reaction.emoji, reaction.count, media.1);
-				let mut response = ui.add_enabled(
-					pill_enabled,
-					button
-						.sense(egui::Sense::click_and_drag())
-						.fill(fill)
-						.stroke(stroke)
-						.gap(5.0)
-						.min_size(egui::vec2(0.0, 28.0))
-						.corner_radius(crate::design::RADIUS_CONTROL)
-						.selected(mine),
+			// Stable per-emoji ID on ReactionPill prevents pointer-down/up mismatches when earlier
+			// pills change without breaking horizontal_wrapped, and Sense::click_and_drag absorbs
+			// tiny jitter so ScrollArea drag-scroll never steals clicks.
+			let mut response = ui.add_enabled(
+				pill_enabled,
+				reaction_pill(
+					ui.ctx(),
+					media.0,
+					&reaction.emoji,
+					reaction.count,
+					media.1,
+					egui::Sense::click_and_drag(),
+					fill,
+					hover_fill,
+					stroke,
+					hover_stroke,
+					mine,
+					has_burst.then_some(burst_color),
+				),
+			);
+			if pill_enabled {
+				response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+			}
+			crate::design::focus_outline(ui, &response, crate::design::RADIUS_CONTROL);
+			response.widget_info(|| {
+				egui::WidgetInfo::selected(egui::Role::Button, response.enabled(), mine, &label)
+			});
+			let matching = details
+				.filter(|value| value.message == message && value.emoji.same(&reaction.emoji));
+			let show_tooltip = enabled
+				&& !response.context_menu_opened()
+				&& egui::Tooltip::should_show_tooltip(&response, false);
+			// Only fetch reactor names once the hover tooltip actually activates, never on
+			// frame-0 pointer-down when the user is simply clicking to react.
+			if show_tooltip && matching.is_none() && action.is_none() {
+				action = Some(Action::Inspect(reaction.emoji.clone(), false));
+			}
+			let clicked = response.clicked();
+			let shift = ui.input(|i| i.modifiers.shift);
+			let width = 320.0_f32.min((ui.ctx().content_rect().width() - 40.0).max(180.0));
+			let mut tooltip = egui::Tooltip::for_widget(&response);
+			tooltip.popup = tooltip
+				.popup
+				.open(show_tooltip)
+				.gap(6.0)
+				.width(width)
+				.interactable(false)
+				.frame(
+					egui::Frame::popup(ui.style())
+						.fill(colors.raised)
+						.stroke(egui::Stroke::new(1.0, colors.border))
+						.inner_margin(egui::Margin::symmetric(12, 10))
+						.corner_radius(crate::design::RADIUS_OVERLAY),
 				);
-				if pill_enabled {
-					response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-				}
-				if has_burst {
-					// Paint a subtle corner sparkle dot distinguishing Super Reactions.
-					let dot = egui::pos2(response.rect.right() - 4.5, response.rect.top() + 4.5);
-					ui.painter().circle_filled(dot, 2.5, burst_color);
-				}
-				crate::design::focus_outline(ui, &response, crate::design::RADIUS_CONTROL);
-				response.widget_info(|| {
-					egui::WidgetInfo::selected(egui::Role::Button, response.enabled(), mine, &label)
-				});
-				let matching = details
-					.filter(|value| value.message == message && value.emoji.same(&reaction.emoji));
-				let show_tooltip = enabled
-					&& !response.context_menu_opened()
-					&& egui::Tooltip::should_show_tooltip(&response, false);
-				// Only fetch reactor names once the hover tooltip actually activates, never on
-				// frame-0 pointer-down when the user is simply clicking to react.
-				if show_tooltip && matching.is_none() && action.is_none() {
-					action = Some(Action::Inspect(reaction.emoji.clone(), false));
-				}
-				let clicked = response.clicked();
-				let shift = ui.input(|i| i.modifiers.shift);
-				let width = 320.0_f32.min((ui.ctx().content_rect().width() - 40.0).max(180.0));
-				let mut tooltip = egui::Tooltip::for_widget(&response);
-				tooltip.popup = tooltip
-					.popup
-					.open(show_tooltip)
-					.gap(6.0)
-					.width(width)
-					.interactable(false)
-					.frame(
-						egui::Frame::popup(ui.style())
-							.fill(colors.raised)
-							.stroke(egui::Stroke::new(1.0, colors.border))
-							.inner_margin(egui::Margin::symmetric(12, 10))
-							.corner_radius(crate::design::RADIUS_OVERLAY),
-					);
-				tooltip.show(|ui| {
-					ui.set_width(width - 24.0);
-					ui.horizontal_centered(|ui| {
-						if let Some(image) = match reaction.emoji.id {
-							Some(id) => Some(
-								media
-									.0
-									.custom_image(ui.ctx(), id, 40.0, media.1)
-									.unwrap_or_else(|| crate::emoji::blank(ui.ctx(), 40.0)),
-							),
-							// The full-size raster matches message artwork; the atlas cell bridges it.
-							None => crate::emoji::lookup(&reaction.emoji.label())
-								.and_then(|cell| media.0.unicode_image(ui.ctx(), cell, 40.0))
-								.or_else(|| {
-									crate::emoji::image(ui.ctx(), &reaction.emoji.label(), 40.0)
-								}),
-						} {
-							ui.add(image);
+			tooltip.show(|ui| {
+				ui.set_width(width - 24.0);
+				ui.horizontal_centered(|ui| {
+					if let Some(image) = match reaction.emoji.id {
+						Some(id) => Some(
+							media
+								.0
+								.custom_image(ui.ctx(), id, 40.0, media.1)
+								.unwrap_or_else(|| crate::emoji::blank(ui.ctx(), 40.0)),
+						),
+						// The full-size raster matches message artwork; the atlas cell bridges it.
+						None => crate::emoji::lookup(&reaction.emoji.label())
+							.and_then(|cell| media.0.unicode_image(ui.ctx(), cell, 40.0))
+							.or_else(|| {
+								crate::emoji::image(ui.ctx(), &reaction.emoji.label(), 40.0)
+							}),
+					} {
+						ui.add(image);
+					} else {
+						ui.label(
+							egui::RichText::new(reaction.emoji.label())
+								.size(24.0)
+								.color(colors.text_strong),
+						);
+					}
+					ui.add_space(10.0);
+					ui.vertical(|ui| {
+						let summary = if let Some(value) = matching
+							&& !value.users.is_empty()
+						{
+							let reactors = reacting_names(
+								value.users.iter().map(|r| r.user.name.as_str()),
+								reaction.count.max(1),
+							);
+							crate::i18n::translate_args(
+								"reactions-tooltip-reacted-by",
+								&[
+									("emoji", &summary_name(&reaction.emoji)),
+									("reactors", &reactors),
+								],
+							)
+						} else if matching.is_some_and(|value| value.error().is_some()) {
+							crate::i18n::translate("reactions-tooltip-unavailable")
+						} else if matching.is_some_and(|value| !value.loading()) {
+							crate::i18n::translate(
+								"reactions-show-users-nobody-currently-has-this-reaction",
+							)
 						} else {
+							crate::i18n::translate("reactions-show-users-loading-reactions")
+						};
+						ui.add(
+							egui::Label::new(
+								egui::RichText::new(summary).size(13.5).color(colors.text),
+							)
+							.wrap(),
+						);
+						if has_burst {
 							ui.label(
-								egui::RichText::new(reaction.emoji.label())
-									.size(24.0)
-									.color(colors.text_strong),
+								egui::RichText::new(crate::i18n::translate_args(
+									"reactions-super-summary",
+									&[
+										("burst", &reaction.burst_count().to_string()),
+										("normal", &reaction.normal_count().to_string()),
+									],
+								))
+								.size(12.0)
+								.color(burst_color),
 							);
 						}
-						ui.add_space(10.0);
-						ui.vertical(|ui| {
-							let summary = if let Some(value) = matching
-								&& !value.users.is_empty()
-							{
-								let reactors = reacting_names(
-									value.users.iter().map(|r| r.user.name.as_str()),
-									reaction.count.max(1),
-								);
-								crate::i18n::translate_args(
-									"reactions-tooltip-reacted-by",
-									&[
-										("emoji", &summary_name(&reaction.emoji)),
-										("reactors", &reactors),
-									],
-								)
-							} else if matching.is_some_and(|value| value.error().is_some()) {
-								crate::i18n::translate("reactions-tooltip-unavailable")
-							} else if matching.is_some_and(|value| !value.loading()) {
-								crate::i18n::translate(
-									"reactions-show-users-nobody-currently-has-this-reaction",
-								)
-							} else {
-								crate::i18n::translate("reactions-show-users-loading-reactions")
-							};
-							ui.add(
-								egui::Label::new(
-									egui::RichText::new(summary).size(13.5).color(colors.text),
-								)
-								.wrap(),
-							);
-							if has_burst {
-								ui.label(
-									egui::RichText::new(crate::i18n::translate_args(
-										"reactions-super-summary",
-										&[
-											("burst", &reaction.burst_count().to_string()),
-											("normal", &reaction.normal_count().to_string()),
-										],
-									))
-									.size(12.0)
-									.color(burst_color),
-								);
-							}
-						});
 					});
 				});
-				response.context_menu(|ui| {
-					if ui
-						.button(crate::i18n::translate(
+			});
+			egui::Popup::context_menu(&response)
+				.frame(crate::message_menu::frame(ui.ctx()))
+				.show(|ui| {
+					crate::message_menu::content(ui, |ui| {
+						if crate::message_menu::row(
+							ui,
 							"timeline-message-actions-view-reactions",
-						))
+							crate::icons::Icon::Smile,
+							true,
+							false,
+						)
 						.clicked()
-					{
-						action = Some(Action::Inspect(reaction.emoji.clone(), true));
-						ui.close();
-					}
-					if enabled
-						&& !writing && !refreshing
-						&& reaction.emoji.name.is_some()
-						&& can_react(&reaction.emoji, !reaction.me_burst)
-						&& ui
-							.button(crate::i18n::translate("reactions-super-toggle"))
-							.clicked()
-					{
-						action = Some(Action::ToggleBurst(reaction.emoji.clone()));
-						ui.close();
-					}
-					if can_manage && !writing && !refreshing {
-						ui.separator();
-						if reaction.emoji.name.is_some()
-							&& ui
-								.button(crate::i18n::translate("reactions-remove-emoji"))
-								.clicked()
 						{
-							action = Some(Action::RemoveEmoji(reaction.emoji.clone()));
+							action = Some(Action::Inspect(reaction.emoji.clone(), true));
 							ui.close();
 						}
-						if ui
-							.button(
-								egui::RichText::new(crate::i18n::translate("reactions-remove-all"))
-									.color(colors.danger),
+						if enabled
+							&& !writing && !refreshing
+							&& reaction.emoji.name.is_some()
+							&& can_react(&reaction.emoji, !reaction.me_burst)
+							&& crate::message_menu::row(
+								ui,
+								"reactions-super-toggle",
+								crate::icons::Icon::Sparkle,
+								true,
+								false,
 							)
 							.clicked()
 						{
-							action = Some(Action::RemoveAll);
+							action = Some(Action::ToggleBurst(reaction.emoji.clone()));
 							ui.close();
 						}
-					}
+						if can_manage && !writing && !refreshing {
+							crate::message_menu::separator(ui);
+							if reaction.emoji.name.is_some()
+								&& crate::message_menu::row(
+									ui,
+									"reactions-remove-emoji",
+									crate::icons::Icon::Trash,
+									true,
+									false,
+								)
+								.clicked()
+							{
+								action = Some(Action::RemoveEmoji(reaction.emoji.clone()));
+								ui.close();
+							}
+							if crate::message_menu::row(
+								ui,
+								"reactions-remove-all",
+								crate::icons::Icon::Trash,
+								true,
+								true,
+							)
+							.clicked()
+							{
+								action = Some(Action::RemoveAll);
+								ui.close();
+							}
+						}
+					});
 				});
-				if clicked {
-					if shift || (burst_only && reaction.me_burst) {
-						action = Some(Action::ToggleBurst(reaction.emoji.clone()));
-					} else {
-						action = Some(Action::Toggle(reaction.emoji.clone()));
-					}
+			if clicked {
+				if shift || (burst_only && reaction.me_burst) {
+					action = Some(Action::ToggleBurst(reaction.emoji.clone()));
+				} else {
+					action = Some(Action::Toggle(reaction.emoji.clone()));
 				}
-			});
+			}
 		}
 		if can_open_picker {
 			let label = crate::i18n::translate("reactions-add-inline");
@@ -489,8 +604,6 @@ pub fn show_frozen(
 			} else {
 				format!("{} {}", reaction.emoji.label(), reaction.count)
 			};
-			let button =
-				reaction_button(ui.ctx(), media.0, &reaction.emoji, reaction.count, media.1);
 			let fill = if has_burst {
 				burst_color.gamma_multiply(if reaction.me_burst { 0.28 } else { 0.16 })
 			} else if reaction.me {
@@ -510,18 +623,21 @@ pub fn show_frozen(
 			};
 			let response = ui.add_enabled(
 				false,
-				button
-					.fill(fill)
-					.stroke(stroke)
-					.gap(5.0)
-					.min_size(egui::vec2(0.0, 28.0))
-					.corner_radius(crate::design::RADIUS_CONTROL)
-					.selected(mine),
+				reaction_pill(
+					ui.ctx(),
+					media.0,
+					&reaction.emoji,
+					reaction.count,
+					media.1,
+					egui::Sense::hover(),
+					fill,
+					fill,
+					stroke,
+					stroke,
+					mine,
+					has_burst.then_some(burst_color),
+				),
 			);
-			if has_burst {
-				let dot = egui::pos2(response.rect.right() - 4.5, response.rect.top() + 4.5);
-				ui.painter().circle_filled(dot, 2.5, burst_color);
-			}
 			response.widget_info(|| {
 				egui::WidgetInfo::selected(egui::Role::Button, false, mine, &label)
 			});
@@ -658,29 +774,90 @@ pub fn show_users(
 	.width(560.0)
 	.show(ctx, |dialog| {
 		dialog.content(|ui| {
-			ui.horizontal_wrapped(|ui| {
-				for reaction in &reactions {
-					let selected = active_emoji.same(&reaction.emoji);
-					ui.push_id(&reaction.emoji, |ui| {
-						if ui
-							.add(
-								reaction_button(
+			let colors = crate::design::palette(ui);
+			ui.style_mut().text_styles.insert(
+				egui::TextStyle::Button,
+				egui::FontId::new(13.0, egui::FontFamily::Name("medium".into())),
+			);
+			ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
+			egui::ScrollArea::vertical()
+				.id_salt("reaction-users-pills")
+				.max_height(104.0)
+				.auto_shrink([false, true])
+				.animated(false)
+				.show(ui, |ui| {
+					ui.set_width(ui.available_width());
+					ui.horizontal_wrapped(|ui| {
+						for reaction in &reactions {
+							let selected = active_emoji.same(&reaction.emoji);
+							let has_burst = reaction.has_burst();
+							let burst_color = burst_accent(reaction);
+							let fill = if selected {
+								if has_burst {
+									burst_color.gamma_multiply(0.24)
+								} else {
+									colors.accent.gamma_multiply(0.20)
+								}
+							} else if has_burst {
+								burst_color.gamma_multiply(0.10)
+							} else {
+								colors.raised
+							};
+							let hover_fill = if selected {
+								fill
+							} else if has_burst {
+								burst_color.gamma_multiply(0.18)
+							} else {
+								colors.hover
+							};
+							let stroke = if selected {
+								egui::Stroke::new(
+									1.5,
+									if has_burst {
+										burst_color
+									} else {
+										colors.accent
+									},
+								)
+							} else if has_burst {
+								egui::Stroke::new(1.0, burst_color.gamma_multiply(0.55))
+							} else {
+								egui::Stroke::new(1.0, colors.border)
+							};
+							let hover_stroke = if selected {
+								stroke
+							} else if has_burst {
+								egui::Stroke::new(1.0, burst_color.gamma_multiply(0.85))
+							} else {
+								egui::Stroke::new(1.0, colors.muted)
+							};
+							let response = ui
+								.add(reaction_pill(
 									ui.ctx(),
 									avatars,
 									&reaction.emoji,
 									reaction.count,
 									state.demo,
-								)
-								.selected(selected),
-							)
-							.on_hover_cursor(egui::CursorIcon::PointingHand)
-							.clicked() && !selected
-						{
-							select = Some(reaction.emoji.clone());
+									egui::Sense::click(),
+									fill,
+									hover_fill,
+									stroke,
+									hover_stroke,
+									selected,
+									has_burst.then_some(burst_color),
+								))
+								.on_hover_cursor(egui::CursorIcon::PointingHand);
+							crate::design::focus_outline(
+								ui,
+								&response,
+								crate::design::RADIUS_CONTROL,
+							);
+							if response.clicked() && !selected {
+								select = Some(reaction.emoji.clone());
+							}
 						}
 					});
-				}
-			});
+				});
 			if can_manage && active_emoji.name.is_some() {
 				ui.add_space(6.0);
 				ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -692,8 +869,10 @@ pub fn show_users(
 					}
 				});
 			}
+			ui.add_space(4.0);
+			ui.separator();
 		});
-		dialog.scroll(210.0, |ui| {
+		dialog.scroll(240.0, |ui| {
 			if details.users.is_empty() && loading {
 				ui.horizontal(|ui| {
 					ui.add(crate::design::Busy::new());
@@ -827,7 +1006,7 @@ mod tests {
 		let ctx = egui::Context::default();
 		let mut avatars = crate::avatars::Avatars::default();
 		let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-			ui.add(reaction_button(
+			ui.add(reaction_pill(
 				ui.ctx(),
 				&mut avatars,
 				&ReactionEmoji {
@@ -836,6 +1015,13 @@ mod tests {
 				},
 				2,
 				true,
+				egui::Sense::click(),
+				egui::Color32::TRANSPARENT,
+				egui::Color32::TRANSPARENT,
+				egui::Stroke::NONE,
+				egui::Stroke::NONE,
+				false,
+				None,
 			));
 		});
 		assert!(!output.textures_delta.set.is_empty());
@@ -1575,5 +1761,214 @@ mod tests {
 			],
 		);
 		assert_eq!(action, Some(Action::Toggle(target.emoji)));
+	}
+
+	#[test]
+	fn show_users_wraps_many_reactions_without_expanding_dialog_or_breaking_counts() {
+		let mut state = test_support::demo_state();
+		let channel = model::Id(22);
+		state.selected = Some(channel);
+		state.gateway_connected = true;
+		state.auth = client_core::auth::AuthState::Authenticated;
+		state.freshness = model::Freshness::Fresh;
+		let mut message = test_support::message(502, channel);
+		let samples = [
+			("💜", 505),
+			("👎", 1458),
+			("🔥", 872),
+			("👍", 1318),
+			("🎉", 393),
+			("🚀", 58),
+			("❤️", 100),
+			("😂", 74),
+			("👀", 40),
+			("🤡", 267),
+			("🐸", 181),
+			("⭐", 178),
+			("💯", 437),
+			("😎", 37),
+			("🙏", 251),
+			("✨", 39),
+			("❌", 255),
+			("⚡", 40),
+			("🐷", 87),
+			("💎", 28),
+		];
+		let first_emoji = ReactionEmoji {
+			id: None,
+			name: Some(samples[0].0.into()),
+		};
+		message.reactions = Some(
+			samples
+				.iter()
+				.map(|(name, count)| Reaction {
+					emoji: ReactionEmoji {
+						id: None,
+						name: Some((*name).into()),
+					},
+					count: *count,
+					count_details: model::ReactionCountDetails {
+						normal: *count,
+						burst: 0,
+					},
+					burst_colors: Vec::new(),
+					me: false,
+					me_burst: false,
+				})
+				.collect(),
+		);
+		state.timeline.insert(message, false, false).unwrap();
+		let _ = state.request_reaction_users(model::Id(502), first_emoji, true);
+
+		let ctx = egui::Context::default();
+		crate::emoji::install(&ctx).unwrap();
+		let mut avatars = crate::avatars::Avatars::default();
+		let mut commands = Vec::new();
+		let mut labels = Vec::new();
+		for _ in 0..3 {
+			labels.clear();
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(1280.0, 720.0),
+					)),
+					..Default::default()
+				},
+				|ui| {
+					show_users(ui.ctx(), &mut state, &mut avatars, &mut commands);
+				},
+			);
+			for shape in &output.shapes {
+				crate::test_ui::visual_text(&shape.shape, &mut labels);
+			}
+			output.drop_without_applying_deltas();
+		}
+
+		let count_rects: Vec<_> = samples
+			.iter()
+			.map(|(_, count)| {
+				let needle = count.to_string();
+				labels
+					.iter()
+					.find(|(text, _)| text.trim() == needle || text.ends_with(&needle))
+					.unwrap_or_else(|| panic!("missing reaction count {needle:?} in {labels:?}"))
+					.1
+			})
+			.collect();
+		let min_x = count_rects
+			.iter()
+			.map(|r| r.left())
+			.fold(f32::INFINITY, f32::min);
+		let max_x = count_rects
+			.iter()
+			.map(|r| r.right())
+			.fold(f32::NEG_INFINITY, f32::max);
+		assert!(
+			max_x - min_x <= 560.0,
+			"Reactions modal pill strip overflowed 560px width: span={:.1} ({min_x:.1}..{max_x:.1})",
+			max_x - min_x
+		);
+		let distinct_rows: std::collections::BTreeSet<i32> = count_rects
+			.iter()
+			.map(|r| (r.center().y / 16.0).round() as i32)
+			.collect();
+		assert!(
+			distinct_rows.len() >= 2,
+			"20 reactions must wrap onto multiple rows inside 560px modal: rows={distinct_rows:?}"
+		);
+		for ((_, count), rect) in samples.iter().zip(&count_rects) {
+			assert!(
+				rect.height() < 24.0,
+				"reaction count {count} wrapped vertically (height={:.1})",
+				rect.height()
+			);
+		}
+	}
+
+	#[test]
+	fn show_with_controls_wraps_many_reactions_within_container_width() {
+		let ctx = egui::Context::default();
+		crate::emoji::install(&ctx).unwrap();
+		let mut avatars = crate::avatars::Avatars::default();
+		let items: Vec<_> = [
+			"💜", "👎", "🔥", "👍", "🎉", "🚀", "❤️", "😂", "👀", "🤡", "🐸", "⭐", "💯", "😎",
+		]
+		.iter()
+		.enumerate()
+		.map(|(idx, name)| Reaction {
+			emoji: ReactionEmoji {
+				id: None,
+				name: Some((*name).into()),
+			},
+			count: 100 + idx as u32 * 37,
+			count_details: Default::default(),
+			burst_colors: Vec::new(),
+			me: false,
+			me_burst: false,
+		})
+		.collect();
+		let mut labels = Vec::new();
+		let output = ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					egui::vec2(360.0, 240.0),
+				)),
+				..Default::default()
+			},
+			|ui| {
+				ui.set_max_width(340.0);
+				let _ = show_with_controls(
+					ui,
+					Some(&items),
+					true,
+					false,
+					false,
+					(&mut avatars, true),
+					model::Id(77),
+					None,
+					true,
+					false,
+					|_, _| true,
+				);
+			},
+		);
+		for shape in &output.shapes {
+			crate::test_ui::visual_text(&shape.shape, &mut labels);
+		}
+		output.drop_without_applying_deltas();
+		let rects: Vec<_> = items
+			.iter()
+			.map(|r| {
+				let needle = r.count.to_string();
+				labels
+					.iter()
+					.find(|(t, _)| t.trim() == needle || t.ends_with(&needle))
+					.unwrap_or_else(|| panic!("missing count {needle:?} in {labels:?}"))
+					.1
+			})
+			.collect();
+		let max_x = rects.iter().map(|r| r.right()).fold(0.0_f32, f32::max);
+		assert!(
+			max_x <= 360.0,
+			"chat reaction pills overflowed 360px container: max_x={max_x:.1}"
+		);
+		let rows: std::collections::BTreeSet<i32> = rects
+			.iter()
+			.map(|r| (r.center().y / 16.0).round() as i32)
+			.collect();
+		assert!(
+			rows.len() >= 2,
+			"14 chat reactions must wrap onto multiple rows within 340px: rows={rows:?}"
+		);
+		for (item, rect) in items.iter().zip(&rects) {
+			assert!(
+				rect.height() < 24.0,
+				"chat reaction count {} wrapped vertically (height={:.1})",
+				item.count,
+				rect.height()
+			);
+		}
 	}
 }
