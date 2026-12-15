@@ -114,6 +114,7 @@ impl EarlyConnect {
 
 fn try_start_early_connect(
 	slot: &std::sync::Mutex<EarlyConnect>,
+	generation: u64,
 	secret: SessionSecret,
 ) -> Option<SessionSecret> {
 	let mut guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -129,10 +130,11 @@ fn try_start_early_connect(
 		unreachable!()
 	};
 	let secret = Arc::new(secret);
+	// Match `Desktop::connect`, which advances `state.generation` by 1 when starting a connection.
 	let connection = Box::new(crate::connection::Connection::start_early(
 		&runtime,
 		secret.clone(),
-		1,
+		generation + 1,
 		None,
 		account_presences,
 		api_proxy,
@@ -175,11 +177,12 @@ impl Store {
 					Operation::Load => {
 						let result = platform::load_session();
 						let slot = early_connect.take();
-						if generation == 0
+						if generation == client_core::State::INITIAL_GENERATION
 							&& let Some(slot) = slot
 							&& let Ok(Some(secret)) = result
 						{
-							if let Some(secret) = try_start_early_connect(&slot, secret) {
+							if let Some(secret) = try_start_early_connect(&slot, generation, secret)
+							{
 								Outcome::Loaded(Ok(Some(secret)))
 							} else {
 								continue;
@@ -1314,20 +1317,64 @@ mod tests {
 		// Keep proxy unset (`None`) so `Connection::start_early` pauses all network activity offline.
 		let (_proxy_tx, proxy_rx) =
 			tokio::sync::watch::channel::<Option<discord_api::proxy::ApiProxy>>(None);
+		let mut state = client_core::State::default();
+		assert_eq!(state.generation, client_core::State::INITIAL_GENERATION);
+
 		let slot = EarlyConnect::armed(runtime.handle().clone(), BTreeMap::new(), proxy_rx.clone());
 		let secret = SessionSecret::from_owner_input("synthetic-early-connect".into()).unwrap();
 		// Fast credential read before Desktop::new starts the connection and consumes the secret.
-		assert!(try_start_early_connect(&slot, secret).is_none());
+		assert!(
+			try_start_early_connect(&slot, client_core::State::INITIAL_GENERATION, secret)
+				.is_none()
+		);
 		let claimed = EarlyConnect::claim_or_disarm(&slot);
-		assert!(claimed.is_some());
+		let (_, connection) = claimed.expect("early connection should be claimed");
+		// Claimed connection must stamp events with State::default().generation + 1 so Desktop::new
+		// does not drop READY and subsequent gateway envelopes as stale.
+		assert_eq!(connection.generation(), state.generation + 1);
+		state.generation = connection.generation();
+		assert_eq!(connection.generation(), state.generation);
 		// A second claim sees Disarmed and returns None.
 		assert!(EarlyConnect::claim_or_disarm(&slot).is_none());
-		drop(claimed);
+		drop(connection);
 
-		// Slow credential read after Desktop::new already disarmed returns the secret for normal polling.
+		// Slow credential read after Desktop::new already disarmed returns the secret for normal
+		// polling at the initial state generation.
 		let slot = EarlyConnect::armed(runtime.handle().clone(), BTreeMap::new(), proxy_rx);
 		assert!(EarlyConnect::claim_or_disarm(&slot).is_none());
 		let secret = SessionSecret::from_owner_input("synthetic-late-connect".into()).unwrap();
-		assert!(try_start_early_connect(&slot, secret).is_some());
+		assert!(
+			try_start_early_connect(&slot, client_core::State::INITIAL_GENERATION, secret)
+				.is_some()
+		);
+		let (send, commands) = mpsc::sync_channel(1);
+		let (events, receive) = mpsc::sync_channel(1);
+		let mut store = Store {
+			send,
+			receive,
+			wake: Arc::new(std::sync::OnceLock::new()),
+			loading: None,
+			next_request: 0,
+			removing: BTreeMap::new(),
+			retain_accounts: None,
+		};
+		let now = Instant::now();
+		assert!(store.load(client_core::State::INITIAL_GENERATION, now));
+		let (queued_gen, req, _) = commands.try_recv().unwrap();
+		assert_eq!(queued_gen, client_core::State::default().generation);
+		assert!(
+			events
+				.send((
+					queued_gen,
+					req,
+					Outcome::Loaded(Ok(Some(
+						SessionSecret::from_owner_input("synthetic-late-poll".into()).unwrap()
+					))),
+				))
+				.is_ok()
+		);
+		let (polled_gen, outcome) = store.poll(now, None).expect("fallback load must poll");
+		assert_eq!(polled_gen, client_core::State::default().generation);
+		assert!(matches!(outcome, Outcome::Loaded(Ok(Some(_)))));
 	}
 }
