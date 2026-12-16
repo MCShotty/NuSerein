@@ -1,7 +1,7 @@
 //! Reliable event byte admission and deliberately lossy typing delivery.
 use super::{
 	Arc, Duration, EVENT_SLOTS, Envelope, Event, Failure, Instant, MAX_EVENT_BYTES,
-	OwnedSemaphorePermit, Semaphore, egui, mpsc,
+	OwnedSemaphorePermit, Semaphore, UiWake, mpsc,
 };
 
 // Ordinary bursts retain their original budget. Startup uses one reserved slot in this
@@ -49,7 +49,7 @@ impl Pressure {
 }
 pub struct ReliableEvents {
 	pub(super) receive: mpsc::Receiver<QueuedEvent>,
-	pub(super) wake: egui::Context,
+	pub(super) wake: UiWake,
 	bytes: Arc<Semaphore>,
 	pressure: Arc<Pressure>,
 	reported_pressure: u64,
@@ -144,7 +144,7 @@ impl ReliableEvents {
 	}
 }
 
-pub(super) fn reliable_events(wake: egui::Context) -> (ReliableSender, ReliableEvents) {
+pub(super) fn reliable_events(wake: UiWake) -> (ReliableSender, ReliableEvents) {
 	let (send, receive) = mpsc::channel(RELIABLE_ITEMS);
 	let bytes = Arc::new(Semaphore::new(RELIABLE_BYTES));
 	let pressure = Arc::new(Pressure::default());
@@ -172,7 +172,7 @@ pub(super) fn emit_event(
 	reliable: &ReliableSender,
 	typing: &mpsc::Sender<Envelope>,
 	envelope: Envelope,
-	ctx: &egui::Context,
+	ctx: &UiWake,
 ) -> Result<(), Failure> {
 	emit_event_at(reliable, typing, envelope, ctx, None)
 }
@@ -181,7 +181,7 @@ pub(super) fn emit_event_at(
 	reliable: &ReliableSender,
 	typing: &mpsc::Sender<Envelope>,
 	envelope: Envelope,
-	ctx: &egui::Context,
+	ctx: &UiWake,
 	epoch: Option<u64>,
 ) -> Result<(), Failure> {
 	let epoch = epoch.unwrap_or_else(|| reliable.pressure.revision.load(super::Ordering::Acquire));

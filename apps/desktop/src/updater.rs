@@ -22,6 +22,7 @@ const RELEASES: &str = "https://api.github.com/repos/MCShotty/NuSerein/releases"
 const MAX_METADATA: usize = 2 * 1024 * 1024;
 const MAX_DOWNLOAD: u64 = 512 * 1024 * 1024;
 const CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
+const STARTUP_CHECK_DELAY: Duration = Duration::from_secs(10);
 const LOG_RELEASES: usize = 30;
 const LOG_NOTES: usize = 16 * 1024;
 const LOG_ITEMS: usize = 60;
@@ -116,7 +117,7 @@ impl Updater {
 		Self {
 			demo,
 			channel: None,
-			next_check: Instant::now(),
+			next_check: Instant::now() + STARTUP_CHECK_DELAY,
 			last_check: None,
 			job: None,
 			package: None,
@@ -199,6 +200,7 @@ impl Updater {
 			return false;
 		}
 		if self.channel != Some(view.nightly) {
+			let initial = self.channel.is_none();
 			if let Some(job) = &self.job {
 				job.cancel.store(true, Ordering::Relaxed);
 			}
@@ -207,7 +209,9 @@ impl Updater {
 			self.auto_download = false;
 			self.cancel_restart();
 			self.discard_stage();
-			self.next_check = Instant::now();
+			if !initial {
+				self.next_check = Instant::now();
+			}
 			self.last_check = None;
 			self.status = "Updates have not been checked on this channel yet.".into();
 			view.log.clear();
@@ -1300,5 +1304,23 @@ mod windows_asset_tests {
 		let mut fixture = release(tag, &[&name, "SHA256SUMS.txt"]);
 		fixture.assets[0].browser_download_url = "https://example.invalid/package.zip".into();
 		assert!(select_release_with_asset(vec![fixture], false, &current, archive_name).is_err());
+	}
+
+	#[test]
+	fn startup_defers_automatic_check_until_delay_while_channel_switch_checks_immediately() {
+		let before = Instant::now();
+		let mut updater = Updater::new(false);
+		assert!(updater.next_check >= before + STARTUP_CHECK_DELAY - Duration::from_secs(1));
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_all()
+			.build()
+			.unwrap();
+		let ctx = egui::Context::default();
+		let mut view = ui::updates::Updates::default();
+		// First sync binds the initial channel without resetting next_check or starting network IO.
+		assert!(!updater.sync(&ctx, &runtime, &mut view, true));
+		assert!(updater.job.is_none());
+		assert_eq!(updater.channel, Some(view.nightly));
+		assert!(updater.next_check > Instant::now());
 	}
 }

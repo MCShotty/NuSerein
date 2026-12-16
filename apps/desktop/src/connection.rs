@@ -31,6 +31,52 @@ use voice::*;
 
 type MemberWatchKey = (u64, Option<model::Id>, u64, u64, u64, bool);
 
+/// Deferred repaint handle that lets a pre-window early connection request UI repaints before
+/// `eframe` hands over an `egui::Context`, flushing any missed wake on `attach`.
+#[derive(Clone, Default)]
+pub struct UiWake {
+	inner: Arc<UiWakeInner>,
+}
+#[derive(Default)]
+struct UiWakeInner {
+	ctx: std::sync::OnceLock<egui::Context>,
+	pending: std::sync::atomic::AtomicBool,
+}
+impl UiWake {
+	pub fn from_context(ctx: egui::Context) -> Self {
+		let inner = UiWakeInner::default();
+		let _ = inner.ctx.set(ctx);
+		Self {
+			inner: Arc::new(inner),
+		}
+	}
+	pub fn attach(&self, ctx: egui::Context) {
+		let _ = self.inner.ctx.set(ctx);
+		if self.inner.pending.swap(false, Ordering::AcqRel)
+			&& let Some(ctx) = self.inner.ctx.get()
+		{
+			ctx.request_repaint();
+		}
+	}
+	pub fn request_repaint(&self) {
+		if let Some(ctx) = self.inner.ctx.get() {
+			ctx.request_repaint();
+		} else {
+			self.inner.pending.store(true, Ordering::Release);
+			if let Some(ctx) = self.inner.ctx.get()
+				&& self.inner.pending.swap(false, Ordering::AcqRel)
+			{
+				ctx.request_repaint();
+			}
+		}
+	}
+}
+impl From<egui::Context> for UiWake {
+	fn from(ctx: egui::Context) -> Self {
+		Self::from_context(ctx)
+	}
+}
+
 pub struct Connection {
 	/// Authenticated transport snapshot for cancellable, read-only background sync.
 	pub sync_api: watch::Receiver<Option<Arc<DiscordApi>>>,
@@ -71,6 +117,8 @@ pub struct Connection {
 	diagnostic_copied: std::cell::Cell<u64>,
 	foreground: std::cell::Cell<ForegroundRecovery>,
 	send_recovery_pending: std::cell::Cell<bool>,
+	generation: u64,
+	wake: UiWake,
 	task: JoinHandle<()>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,6 +176,15 @@ impl Drop for AbortTask {
 }
 
 impl Connection {
+	/// Session generation stamped onto every `Envelope` emitted by this connection.
+	pub fn generation(&self) -> u64 {
+		self.generation
+	}
+	/// Attach the native UI context after an early pre-window connection has started,
+	/// flushing any repaint requests that fired while `eframe` was still initializing.
+	pub fn attach_context(&self, ctx: egui::Context) {
+		self.wake.attach(ctx);
+	}
 	/// A suspended UI must not replace a healthy Gateway merely because focus changed.
 	pub fn observe_foreground(&self, focused: bool, now: Instant) {
 		let mut foreground = self.foreground.get();
@@ -1039,7 +1096,7 @@ mod tests {
 	#[tokio::test]
 	async fn confirmation_report_waits_for_replacement_signaling_beyond_one_frame_batch() {
 		use client_core::voice::Event as E;
-		let ctx = egui::Context::default();
+		let ctx = UiWake::from_context(egui::Context::default());
 		let (reliable, mut events) = reliable_events(ctx.clone());
 		let (typing, _) = mpsc::channel(8);
 		for id in 1..=EVENT_SLOTS as u64 {
@@ -1116,7 +1173,7 @@ mod tests {
 	#[tokio::test]
 	async fn closed_confirmation_report_is_delivered_once_without_repeating_each_frame() {
 		use client_core::voice::Event as E;
-		let ctx = egui::Context::default();
+		let ctx = UiWake::from_context(egui::Context::default());
 		let (report, mut receiver) = watch::channel(None);
 		let (_, events) = reliable_events(ctx.clone());
 		assert!(take_confirmation_failure(&mut receiver, &events).is_none());
@@ -1152,7 +1209,7 @@ mod tests {
 	#[tokio::test]
 	async fn confirmation_failure_bypasses_full_account_events_and_keeps_latest_candidate() {
 		use client_core::voice::{Command as V, Event as E};
-		let ctx = egui::Context::default();
+		let ctx = UiWake::from_context(egui::Context::default());
 		let (reliable, mut events) = reliable_events(ctx.clone());
 		let (typing, _) = mpsc::channel(8);
 		for id in 1..=RELIABLE_ITEMS as u64 {
@@ -1480,7 +1537,7 @@ mod tests {
 			receive_requests,
 			send_report,
 			finished,
-			egui::Context::default(),
+			UiWake::from_context(egui::Context::default()),
 		));
 		report.changed().await.unwrap();
 		assert_eq!(*report.borrow_and_update(), Ok(None));
@@ -1576,7 +1633,7 @@ mod tests {
 
 	#[test]
 	fn large_startup_crosses_the_queue_atomically_and_keeps_ordinary_budgets() {
-		let ctx = egui::Context::default();
+		let ctx = UiWake::from_context(egui::Context::default());
 		let (send, mut events) = reliable_events(ctx.clone());
 		let (typing, _) = mpsc::channel(8);
 		let startup = large_startup();
@@ -1671,7 +1728,7 @@ mod tests {
 
 	#[test]
 	fn reliable_navigation_burst_is_fifo_and_item_bounded() {
-		let ctx = egui::Context::default();
+		let ctx = UiWake::from_context(egui::Context::default());
 		let (send, mut events) = reliable_events(ctx.clone());
 		let (typing, _) = mpsc::channel(8);
 		// One entire navigation fanout plus ordinary event slots fits without a UI drain.
@@ -1749,7 +1806,7 @@ mod tests {
 
 	#[test]
 	fn recovery_during_a_ui_batch_retires_old_events_without_resetting_the_new_snapshot() {
-		let ctx = egui::Context::default();
+		let ctx = UiWake::from_context(egui::Context::default());
 		let (send, mut events) = reliable_events(ctx.clone());
 		let (typing, _) = mpsc::channel(8);
 		let mut state = client_core::State::default();
@@ -1793,7 +1850,7 @@ mod tests {
 
 	#[test]
 	fn reliable_byte_budget_releases_on_receive_rejection_and_drop() {
-		let ctx = egui::Context::default();
+		let ctx = UiWake::from_context(egui::Context::default());
 		let (send, mut events) = reliable_events(ctx.clone());
 		let (typing, _) = mpsc::channel(8);
 		let envelope = queued_channel(2);
@@ -1843,7 +1900,7 @@ mod tests {
 
 	#[test]
 	fn typing_burst_cannot_consume_reliable_message_slots() {
-		let ctx = eframe::egui::Context::default();
+		let ctx = UiWake::from_context(eframe::egui::Context::default());
 		let (send, mut events) = super::reliable_events(ctx.clone());
 		let (typing_send, mut typing) = tokio::sync::mpsc::channel(8);
 		for user in 1..=100 {
@@ -3106,5 +3163,34 @@ mod tests {
 			scope_history_failure(Event::Failure(Failure::Expired), model::Id(1), 9),
 			Event::Failure(Failure::Expired)
 		));
+	}
+	#[test]
+	fn ui_wake_flushes_pre_attach_repaints_on_attach() {
+		let wake = UiWake::default();
+		let repaints = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+		let counter = Arc::clone(&repaints);
+		let ctx = egui::Context::default();
+		ctx.set_request_repaint_callback(move |_| {
+			counter.fetch_add(1, Ordering::SeqCst);
+		});
+		// Requesting a repaint before attach records pending without panicking.
+		wake.request_repaint();
+		assert_eq!(repaints.load(Ordering::SeqCst), 0);
+		// Attaching the UI context flushes the deferred repaint immediately.
+		wake.attach(ctx);
+		assert_eq!(repaints.load(Ordering::SeqCst), 1);
+
+		// When attached with no prior pending wake, attaching stays silent until requested.
+		let quiet = UiWake::default();
+		let quiet_repaints = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+		let quiet_counter = Arc::clone(&quiet_repaints);
+		let quiet_ctx = egui::Context::default();
+		quiet_ctx.set_request_repaint_callback(move |_| {
+			quiet_counter.fetch_add(1, Ordering::SeqCst);
+		});
+		quiet.attach(quiet_ctx);
+		assert_eq!(quiet_repaints.load(Ordering::SeqCst), 0);
+		quiet.request_repaint();
+		assert_eq!(quiet_repaints.load(Ordering::SeqCst), 1);
 	}
 }

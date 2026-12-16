@@ -22,6 +22,20 @@ fn main() {
 	}
 	if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
 		windows_icon();
+		if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+			// Delay-load FFmpeg media DLLs (and transitive openh264.dll) until video decode/encode
+			// runs so Windows launch skips mapping, relocating, and scanning ~10.7 MB before main().
+			println!("cargo:rustc-link-arg-bin=serein=delayimp.lib");
+			for dll in [
+				"avcodec-serein-61.dll",
+				"avutil-serein-59.dll",
+				"avformat-serein-61.dll",
+				"swscale-serein-8.dll",
+				"swresample-serein-5.dll",
+			] {
+				println!("cargo:rustc-link-arg-bin=serein=/DELAYLOAD:{dll}");
+			}
+		}
 	}
 	println!("cargo:rerun-if-changed=../../packaging/macos/Info.plist");
 	if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {

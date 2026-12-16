@@ -1471,6 +1471,7 @@ pub async fn run_with_activity(
 		Some(ActivityInput {
 			receiver: activity.0,
 			own_presence: activity.1,
+			presence_ready: None,
 			member_queries: activity.2,
 			member_watches: None,
 			roster: None,
@@ -1509,6 +1510,7 @@ pub async fn run_with_activity_recovery(
 		Some(ActivityInput {
 			receiver: activity.0,
 			own_presence: activity.1,
+			presence_ready: None,
 			member_queries: activity.2,
 			member_watches: None,
 			roster: None,
@@ -1525,6 +1527,11 @@ pub async fn run_with_activity_recovery(
 /// Sparse display-identity observations for the current accessible conversation.
 /// IDs are bounded to 128 and never authorize membership or permissions.
 pub type MemberWatch = (Id, Id, Vec<Id>);
+
+/// Preloads the cached TLS root certificate store off the dial hot path.
+pub fn warm_tls() {
+	tokio_tungstenite::warm_default_tls_config();
+}
 
 /// As recovery, with one account-owned bounded diagnostic history.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -1635,6 +1642,28 @@ pub async fn run_with_activity_recovery_diagnostics_sync(
 	.await
 }
 
+/// Canonical Discord Gateway endpoint dialed speculatively while REST bootstrap runs in parallel.
+pub const DEFAULT_GATEWAY_URL: &str = "wss://gateway.discord.gg/";
+
+/// Outcome of an overlapping REST bootstrap (`GET /users/@me` + `GET /gateway`)
+/// awaited after Gateway `HELLO` and before initial `IDENTIFY`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BootstrapOutcome {
+	/// Account verified; carries the authoritative gateway URL returned by `GET /gateway`.
+	Ready { gateway_url: String },
+	/// REST bootstrap failed; never send `IDENTIFY` on the pre-dialed socket.
+	Failed(Failure),
+}
+
+/// Optional startup gate allowing overlapping REST bootstrap and account-presence reads to settle
+/// before the initial `IDENTIFY` frame is written, with presence wait bounded by `grace`.
+#[derive(Clone)]
+pub struct PresenceGate {
+	pub ready: watch::Receiver<bool>,
+	pub grace: Duration,
+	pub bootstrap: Option<watch::Receiver<Option<BootstrapOutcome>>>,
+}
+
 /// As `run_with_activity_recovery_diagnostics_sync`, tunneling WebSocket dials through `proxy`
 /// (`None` pauses dialing until configured; route changes reconnect cleanly without direct fallback).
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -1662,6 +1691,53 @@ where
 	A: Fn(ActivityObservation) -> Result<(), Failure> + Sync,
 	F: Fn(Event, u64) -> Result<(), Failure>,
 {
+	run_with_activity_recovery_diagnostics_sync_proxy_presence(
+		secret,
+		initial_url,
+		subscriptions,
+		controls,
+		reconnect,
+		activity,
+		None,
+		member_watches,
+		roster,
+		delivery,
+		diagnostics,
+		proxy,
+		observe,
+		emit,
+	)
+	.await
+}
+
+/// As `run_with_activity_recovery_diagnostics_sync_proxy`, allowing an overlapping initial
+/// remote presence read to finish before `IDENTIFY` is transmitted.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub async fn run_with_activity_recovery_diagnostics_sync_proxy_presence<F, A>(
+	secret: Arc<SessionSecret>,
+	initial_url: String,
+	subscriptions: watch::Receiver<Option<MemberSubscription>>,
+	controls: mpsc::Receiver<client_core::voice::Command>,
+	reconnect: Arc<Notify>,
+	activity: (
+		watch::Receiver<Option<discord_protocol::rpc::Activity>>,
+		watch::Receiver<model::OwnPresence>,
+		watch::Receiver<[Option<client_core::member_search::Request>; 2]>,
+		watch::Receiver<Option<discord_protocol::spotify::Activity>>,
+	),
+	presence_ready: Option<PresenceGate>,
+	member_watches: Option<watch::Receiver<Option<MemberWatch>>>,
+	roster: Option<roster::RosterInput>,
+	delivery: watch::Receiver<DeliveryState>,
+	diagnostics: Arc<Mutex<ConnectionDiagnostics>>,
+	proxy: Option<watch::Receiver<Option<discord_api::ApiProxy>>>,
+	observe: A,
+	emit: F,
+) -> Result<(), Failure>
+where
+	A: Fn(ActivityObservation) -> Result<(), Failure> + Sync,
+	F: Fn(Event, u64) -> Result<(), Failure>,
+{
 	run_observed_with_proxy(
 		secret,
 		initial_url,
@@ -1670,6 +1746,7 @@ where
 		Some(ActivityInput {
 			receiver: activity.0,
 			own_presence: activity.1,
+			presence_ready,
 			member_queries: activity.2,
 			member_watches,
 			roster,
@@ -1694,6 +1771,7 @@ struct ActivityInput<'a> {
 	roster: Option<roster::RosterInput>,
 	receiver: watch::Receiver<Option<discord_protocol::rpc::Activity>>,
 	own_presence: watch::Receiver<model::OwnPresence>,
+	presence_ready: Option<PresenceGate>,
 	observe: &'a (dyn Fn(ActivityObservation) -> Result<(), Failure> + Sync),
 }
 async fn run_inner(
@@ -1905,7 +1983,7 @@ async fn run_observed_inner(
 		emit(event)
 	};
 	let mut delivery_open = delivery.is_some();
-	let initial_url = validated_url(&initial_url)?;
+	let mut initial_url = validated_url(&initial_url)?;
 	let activity_enabled = activity.is_some();
 	let mut activity_open = activity_enabled;
 	let mut presence_open = activity_enabled;
@@ -1918,6 +1996,7 @@ async fn run_observed_inner(
 		member_watches,
 		roster,
 		mut own_presence,
+		mut presence_ready,
 		observe,
 	} = activity.unwrap_or_else(|| ActivityInput {
 		receiver: watch::channel(None).1,
@@ -1926,6 +2005,7 @@ async fn run_observed_inner(
 		member_watches: None,
 		roster: None,
 		own_presence: watch::channel(model::OwnPresence::default()).1,
+		presence_ready: None,
 		observe: &ignore_observation,
 	});
 	let mut roster_open = roster.is_some();
@@ -2088,6 +2168,21 @@ async fn run_observed_inner(
 			Err(_) => {
 				last_dial_detail = Some("Gateway dial timed out after 15s".into());
 				record(ConnectionReason::DialTimeout, None, attempt, (0, 0));
+				if let Some(gate) = presence_ready.as_mut()
+					&& let Some(bootstrap) = gate.bootstrap.as_mut()
+					&& let Some(outcome) = bootstrap.borrow_and_update().clone()
+				{
+					match outcome {
+						BootstrapOutcome::Failed(failure) => return Err(failure),
+						BootstrapOutcome::Ready { gateway_url } => {
+							let discovered = validated_url(&gateway_url)?;
+							if discovered != initial_url {
+								initial_url = discovered;
+								skip_backoff = true;
+							}
+						}
+					}
+				}
 				state.failed();
 				attempt = next_attempt(attempt, None);
 				continue;
@@ -2096,6 +2191,21 @@ async fn run_observed_inner(
 				let (code, detail) = dial_failure_detail(&error);
 				last_dial_detail = Some(detail);
 				record(ConnectionReason::DialFailed, code, attempt, (0, 0));
+				if let Some(gate) = presence_ready.as_mut()
+					&& let Some(bootstrap) = gate.bootstrap.as_mut()
+					&& let Some(outcome) = bootstrap.borrow_and_update().clone()
+				{
+					match outcome {
+						BootstrapOutcome::Failed(failure) => return Err(failure),
+						BootstrapOutcome::Ready { gateway_url } => {
+							let discovered = validated_url(&gateway_url)?;
+							if discovered != initial_url {
+								initial_url = discovered;
+								skip_backoff = true;
+							}
+						}
+					}
+				}
 				state.failed();
 				attempt = next_attempt(attempt, None);
 				continue;
@@ -2172,6 +2282,34 @@ async fn run_observed_inner(
 		let hello: Hello = decode(packet.d.get().as_bytes()).map_err(|_| Failure::Protocol)?;
 		if !(1000..=120_000).contains(&hello.heartbeat_interval) {
 			return Err(Failure::Protocol);
+		}
+		if state.session.is_none()
+			&& let Some(mut gate) = presence_ready.take()
+		{
+			if let Some(mut bootstrap) = gate.bootstrap {
+				let outcome = timeout(Duration::from_secs(30), async {
+					loop {
+						if let Some(outcome) = bootstrap.borrow_and_update().clone() {
+							return Ok(outcome);
+						}
+						if bootstrap.changed().await.is_err() {
+							return Err(Failure::Network);
+						}
+					}
+				})
+				.await
+				.unwrap_or(Err(Failure::Network))?;
+				match outcome {
+					BootstrapOutcome::Ready { gateway_url } => {
+						initial_url = validated_url(&gateway_url)
+							.map_err(|f| f.protocol_at("Gateway discovery: address rejected"))?;
+					}
+					BootstrapOutcome::Failed(failure) => return Err(failure),
+				}
+			}
+			if !*gate.ready.borrow() {
+				let _ = timeout(gate.grace, gate.ready.wait_for(|done| *done)).await;
+			}
 		}
 		outgoing_activity.update_presence(&own_presence.borrow_and_update())?;
 		let handshake = if let (Some(session), Some(sequence)) = (&state.session, state.sequence) {
@@ -2720,9 +2858,13 @@ async fn run_observed_inner(
 										active_members=None;members_deadline=None;sent_members = !subscriptions_open;
 										let envelope = ready::decode(packet.d.get().as_bytes()).map_err(|_| diagnosed(emit, Failure::ProtocolAt("Gateway login: invalid READY identity or relationships"), ready::diagnose(packet.d.get().as_bytes())))?;
 										if envelope.user.bot { return Err(Failure::InvalidCredential); }
-										let permissions = envelope.permissions().map_err(|_| diagnosed(emit, Failure::ProtocolAt("Gateway login: invalid permission metadata"), ready::diagnose(packet.d.get().as_bytes())))?;
-										let gates = envelope.onboarding();
-										let (mut ready, mut warnings) = envelope.navigation().map_err(|_| diagnosed(emit, Failure::ProtocolAt("Gateway login: invalid READY guild or channel metadata"), ready::diagnose(packet.d.get().as_bytes())))?;
+										let ready::ReadyProjection { mut ready, permissions, onboarding: gates, mut warnings } = envelope.project().map_err(|err| {
+											let label = match err {
+												ready::ReadyProjectError::Permissions => "Gateway login: invalid permission metadata",
+												ready::ReadyProjectError::Navigation => "Gateway login: invalid READY guild or channel metadata",
+											};
+											diagnosed(emit, Failure::ProtocolAt(label), ready::diagnose(packet.d.get().as_bytes()))
+										})?;
 										owner_id=Some(ready.user.id);
 										if ready.user.username.is_empty() || ready.user.username.len() > 128 || ready.user.username.chars().any(char::is_control) || ready.session_id.is_empty() || ready.session_id.chars().any(char::is_control) {
 											return Err(Failure::ProtocolAt("Gateway login: invalid account identity or session ID"));
@@ -2861,15 +3003,25 @@ async fn run_observed_inner(
 										if !roster_worker.chunk(packet.d.get().as_bytes()) && let Some(event) = queries.chunk(packet.d.get().as_bytes()) { emit(event)?; }
 									}
 									"READY_SUPPLEMENTAL" => {
-										let (mut extra, warnings) = ready::supplemental(packet.d.get().as_bytes()).map_err(|_| diagnosed(emit, Failure::ProtocolAt("Gateway login: invalid supplemental guild or voice metadata"), ready::diagnose_supplemental(packet.d.get().as_bytes())))?;
+										let ready::SupplementalProjection {
+											supplemental: mut extra,
+											permission_updates,
+											warnings,
+										} = ready::supplemental_with_permissions(packet.d.get().as_bytes(), owner_id).map_err(|err| match err {
+											ready::SupplementalProjectError::Supplemental => diagnosed(
+												emit,
+												Failure::ProtocolAt("Gateway login: invalid supplemental guild or voice metadata"),
+												ready::diagnose_supplemental(packet.d.get().as_bytes()),
+											),
+											ready::SupplementalProjectError::Permissions => Failure::Protocol,
+										})?;
 										if warnings != model::account::Warnings::default() { emit(Event::StartupWarnings(warnings))?; }
 										if let Some(friends) = extra.merged_presences.as_ref().and_then(|m| m.friends.as_deref()).or(extra.presences.as_deref()) {
 											direct_presence.friends(friends, Instant::now(), &emit)?;
 										}
 										direct_presence.bootstrap_users.clear();
-										if let Some(owner)=owner_id {
-											let updates=permissions::supplemental(packet.d.get().as_bytes(),owner).map_err(|_|Failure::Protocol)?;
-											if !updates.is_empty() {emit(Event::Permissions(client_core::permissions::Event::Members(updates)))?;}
+										if !permission_updates.is_empty() {
+											emit(Event::Permissions(client_core::permissions::Event::Members(permission_updates)))?;
 										}
 
 										if extra.guilds.len() > MAX_NAV || extra.merged_members.len() > MAX_NAV { return Err(Failure::CapacityAt("Supplemental login exceeds 131,072 server groups; connection stopped")); }
@@ -4083,7 +4235,7 @@ mod tests {
 	                let result = run_inner(
 	                    Arc::new(SessionSecret::from_owner_input("synthetic-owner-session".into()).unwrap()),
 	                    "wss://gateway.discord.gg/".into(), watch::channel(None).1,
-	                    mpsc::channel(1).1, Some(ActivityInput { member_watches: None, roster: None, spotify: watch::channel(None).1, member_queries: watch::channel(Default::default()).1, receiver, own_presence: presence_receiver, observe: &|value| { observations.send_replace(value); Ok(()) } }), |_| Ok(()), Some(&endpoint),
+	                    mpsc::channel(1).1, Some(ActivityInput { member_watches: None, roster: None, spotify: watch::channel(None).1, member_queries: watch::channel(Default::default()).1, receiver, own_presence: presence_receiver, presence_ready: None, observe: &|value| { observations.send_replace(value); Ok(()) } }), |_| Ok(()), Some(&endpoint),
 	                ).await;
 	                finished.send(()).unwrap();
 	                result
@@ -4297,7 +4449,7 @@ mod tests {
 			let client = run_inner(
 				Arc::new(SessionSecret::from_owner_input("SYNTHETIC_MEMBER_SESSION".into()).unwrap()),
 				"wss://gateway.discord.gg/".into(), watch::channel(None).1, mpsc::channel(1).1,
-				Some(ActivityInput { member_watches: cached_watch.then_some(watch_receive), roster: None, spotify: watch::channel(None).1, member_queries, receiver: watch::channel(None).1, own_presence: watch::channel(Default::default()).1, observe: &|_| Ok(()) }),
+				Some(ActivityInput { member_watches: cached_watch.then_some(watch_receive), roster: None, spotify: watch::channel(None).1, member_queries, receiver: watch::channel(None).1, own_presence: watch::channel(Default::default()).1, presence_ready: None, observe: &|_| Ok(()) }),
 				|event| {
 					let startup = matches!(&event, Event::Startup(_) | Event::Ready { .. });
 					let changed = matches!(&event, Event::MemberIdentity(_) | Event::Typing(_));
@@ -6403,6 +6555,202 @@ mod member_tests {
 		assert!(!notes[0].1.contains('\r'));
 		assert!(!notes[0].1.contains('\0'));
 		assert!(notes[0].1.len() <= 256);
+	}
+
+	#[tokio::test]
+	async fn presence_gate_adopts_concurrent_remote_presence_and_bounds_slow_lookup() {
+		for (settle_remote, expected_status) in [(true, "invisible"), (false, "dnd")] {
+			let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+			let endpoint = format!("ws://{}/", listener.local_addr().unwrap());
+			let initial = model::OwnPresence {
+				status: model::PresenceStatus::DoNotDisturb,
+				..Default::default()
+			};
+			let (presence_tx, presence_rx) = watch::channel(initial);
+			let (ready_tx, ready_rx) = watch::channel(false);
+			let (hello_sent_tx, hello_sent_rx) = tokio::sync::oneshot::channel::<()>();
+			let observed_status = Arc::new(Mutex::new(None::<String>));
+			let observed_clone = Arc::clone(&observed_status);
+
+			let remote_task = tokio::spawn(async move {
+				let _ = hello_sent_rx.await;
+				if settle_remote {
+					sleep(Duration::from_millis(25)).await;
+					let _ = presence_tx.send(model::OwnPresence {
+						status: model::PresenceStatus::Invisible,
+						..Default::default()
+					});
+					let _ = ready_tx.send(true);
+				} else {
+					sleep(Duration::from_secs(5)).await;
+					drop((presence_tx, ready_tx));
+				}
+			});
+
+			let server = async move {
+				let (stream, _) = listener.accept().await.unwrap();
+				let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+				socket
+					.send(Frame::Text(
+						serde_json::json!({"op":10,"d":{"heartbeat_interval":60000}})
+							.to_string()
+							.into(),
+					))
+					.await
+					.unwrap();
+				let _ = hello_sent_tx.send(());
+				let identify = socket.next().await.unwrap().unwrap();
+				let Frame::Text(text) = identify else {
+					panic!("expected IDENTIFY text frame");
+				};
+				let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+				assert_eq!(value["op"], 2);
+				*observed_clone.lock().unwrap() =
+					value["d"]["presence"]["status"].as_str().map(str::to_owned);
+				socket
+					.send(Frame::Close(Some(
+						tokio_tungstenite::tungstenite::protocol::CloseFrame {
+							code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Library(4004),
+							reason: "done".into(),
+						},
+					)))
+					.await
+					.unwrap();
+			};
+
+			let client = run_inner(
+				Arc::new(
+					SessionSecret::from_owner_input("synthetic-presence-gate".into()).unwrap(),
+				),
+				"wss://gateway.discord.gg/".into(),
+				watch::channel(None).1,
+				mpsc::channel(1).1,
+				Some(ActivityInput {
+					receiver: watch::channel(None).1,
+					own_presence: presence_rx,
+					presence_ready: Some(PresenceGate {
+						ready: ready_rx,
+						grace: Duration::from_millis(if settle_remote { 500 } else { 60 }),
+						bootstrap: None,
+					}),
+					member_queries: watch::channel(Default::default()).1,
+					member_watches: None,
+					roster: None,
+					spotify: watch::channel(None).1,
+					observe: &|_| Ok(()),
+				}),
+				|_| Ok(()),
+				Some(&endpoint),
+			);
+
+			let ((), result) = timeout(Duration::from_secs(3), async {
+				tokio::join!(server, client)
+			})
+			.await
+			.expect("presence gate test timed out");
+			remote_task.abort();
+			assert_eq!(result, Err(Failure::Expired));
+			assert_eq!(
+				observed_status.lock().unwrap().as_deref(),
+				Some(expected_status)
+			);
+		}
+	}
+
+	#[tokio::test]
+	async fn bootstrap_gate_prevents_identify_on_failure_and_allows_parallel_hello() {
+		for fail_bootstrap in [true, false] {
+			let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+			let addr = listener.local_addr().unwrap();
+			let endpoint = format!("ws://{addr}/");
+			let (bootstrap_tx, bootstrap_rx) = watch::channel(None);
+			let (ready_tx, ready_rx) = watch::channel(true);
+			let _keep_ready = ready_tx;
+			let identify_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+			let identify_seen_server = Arc::clone(&identify_seen);
+
+			let bootstrap_task = tokio::spawn(async move {
+				sleep(Duration::from_millis(35)).await;
+				let outcome = if fail_bootstrap {
+					BootstrapOutcome::Failed(Failure::InvalidCredential)
+				} else {
+					BootstrapOutcome::Ready {
+						gateway_url: DEFAULT_GATEWAY_URL.to_owned(),
+					}
+				};
+				let _ = bootstrap_tx.send(Some(outcome));
+			});
+
+			let server = async move {
+				let (stream, _) = listener.accept().await.unwrap();
+				let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+				socket
+					.send(Frame::Text(
+						r#"{"op":10,"d":{"heartbeat_interval":45000}}"#.into(),
+					))
+					.await
+					.unwrap();
+				if let Some(Ok(Frame::Text(text))) = socket.next().await {
+					let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+					if value["op"] == 2 {
+						identify_seen_server.store(true, std::sync::atomic::Ordering::Release);
+					}
+					let _ = socket
+						.send(Frame::Close(Some(
+							tokio_tungstenite::tungstenite::protocol::CloseFrame {
+								code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Library(4004),
+								reason: "done".into(),
+							},
+						)))
+						.await;
+				}
+			};
+
+			let client = run_inner(
+				Arc::new(
+					SessionSecret::from_owner_input("synthetic-bootstrap-gate".into()).unwrap(),
+				),
+				DEFAULT_GATEWAY_URL.into(),
+				watch::channel(None).1,
+				mpsc::channel(1).1,
+				Some(ActivityInput {
+					receiver: watch::channel(None).1,
+					own_presence: watch::channel(model::OwnPresence::default()).1,
+					presence_ready: Some(PresenceGate {
+						ready: ready_rx,
+						grace: Duration::from_millis(50),
+						bootstrap: Some(bootstrap_rx),
+					}),
+					member_queries: watch::channel(Default::default()).1,
+					member_watches: None,
+					roster: None,
+					spotify: watch::channel(None).1,
+					observe: &|_| Ok(()),
+				}),
+				|_| Ok(()),
+				Some(&endpoint),
+			);
+
+			let ((), result) = timeout(Duration::from_secs(3), async {
+				tokio::join!(server, client)
+			})
+			.await
+			.expect("bootstrap gate test timed out");
+			bootstrap_task.abort();
+			if fail_bootstrap {
+				assert_eq!(result, Err(Failure::InvalidCredential));
+				assert!(
+					!identify_seen.load(std::sync::atomic::Ordering::Acquire),
+					"IDENTIFY must never be transmitted when REST bootstrap fails"
+				);
+			} else {
+				assert_eq!(result, Err(Failure::Expired));
+				assert!(
+					identify_seen.load(std::sync::atomic::Ordering::Acquire),
+					"IDENTIFY must be transmitted once REST bootstrap succeeds"
+				);
+			}
+		}
 	}
 }
 

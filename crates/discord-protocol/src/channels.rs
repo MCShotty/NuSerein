@@ -58,7 +58,9 @@ pub struct ChannelDto {
 	pub default_tag_setting: Option<String>,
 }
 
-fn lossy_timestamp<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<i128>, D::Error> {
+pub(crate) fn lossy_timestamp<'de, D: serde::Deserializer<'de>>(
+	d: D,
+) -> Result<Option<i128>, D::Error> {
 	let raw = Option::<String>::deserialize(d)?;
 	Ok(raw.and_then(|value| {
 		time::OffsetDateTime::parse(&value, &time::format_description::well_known::Rfc3339)

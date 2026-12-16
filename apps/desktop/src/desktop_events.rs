@@ -759,136 +759,7 @@ impl Desktop {
 		}
 		self.retry_history_clears();
 		self.sync_plaintext_login();
-		let mut results = Vec::new();
-		if let Some(store) = &mut self.store {
-			for _ in 0..4 {
-				match store.poll(
-					std::time::Instant::now(),
-					self.state.user.as_ref().map(|user| user.id),
-				) {
-					Some(result) => results.push(result),
-					None => break,
-				}
-			}
-			if let Some(remaining) = store.remaining(std::time::Instant::now()) {
-				ctx.request_repaint_after(remaining);
-			}
-		}
-		for (generation, outcome) in results {
-			if generation != self.state.generation
-				&& !matches!(&outcome, credentials::Outcome::AccountForgotten(account, _) | credentials::Outcome::Forgotten(Some(account), _)
-					if credentials::account_removal_applies(generation, self.state.generation,
-						*account, self.state.user.as_ref().map(|user| user.id)))
-				&& !matches!(
-					&outcome,
-					credentials::Outcome::PlaintextSet(..) | credentials::Outcome::Reconciled(..)
-				) {
-				continue;
-			}
-			match outcome {
-				credentials::Outcome::Loaded(result) => {
-					let switching = self.switching.take();
-					if let Ok(Some(secret)) = result {
-						// `connect()` already sets a "Connecting to Discord…" status; avoid
-						// stacking a second, near-duplicate line under the restore screen.
-						self.credential_status = "";
-						self.connect(secret, switching.is_some(), ctx);
-					} else {
-						self.credential_status = credentials::loaded_status(&result);
-						if let Some(account) = switching {
-							// The entry stays: the owner decides whether to forget it. Signing
-							// in again with "Use another account" refreshes its token, which the
-							// roster must expect again.
-							self.queue_cache_for(
-								model::Id(0),
-								cache::Operation::SetAccountToken {
-									account,
-									has_token: false,
-								},
-							);
-							self.credential_status = "No saved login for that account on this device. Use another account to sign in again, or forget it with ×.";
-							self.messaging.toasts.push(
-								ui::design::Level::Warning,
-								"That account's saved login is missing; sign in again to refresh it",
-							);
-						}
-					}
-				}
-				credentials::Outcome::AccountSaved(account, result, launch) => {
-					if result.is_ok() {
-						self.queue_cache_for(
-							model::Id(0),
-							cache::Operation::SetAccountToken {
-								account,
-								has_token: true,
-							},
-						);
-					} else if result != Err(platform::CredentialError::NoStore) {
-						self.credential_status =
-							"Could not save this account for the switcher; sign in again to retry";
-					}
-					match launch {
-						Some(Ok(saved)) => {
-							self.credential_status = match saved {
-								platform::Saved::CredentialStore => {
-									"Login saved in the OS credential store"
-								}
-								platform::Saved::Plaintext => {
-									"Login saved in plaintext because no OS keyring is available"
-								}
-							};
-						}
-						Some(Err(_)) => {
-							self.credential_status =
-								"Account login saved, but automatic sign-in could not be updated"
-						}
-						None if result == Err(platform::CredentialError::NoStore) => {
-							self.messaging.toasts.push(
-								ui::design::Level::Warning,
-								"No OS keyring found, so you will need to sign in again next launch. Settings › Storage can save it in plaintext instead.",
-							);
-						}
-						None => {}
-					}
-				}
-
-				credentials::Outcome::AccountForgotten(account, result) => {
-					self.account_forgotten(generation, account, result, false);
-				}
-				credentials::Outcome::Reconciled(result) => {
-					if result.is_err() {
-						self.messaging.toasts.push(
-							ui::design::Level::Error,
-							"Could not remove orphaned plaintext saved logins",
-						);
-					}
-				}
-				credentials::Outcome::PlaintextSet(enabled, result) => {
-					if result.is_err() {
-						self.messaging.toasts.push(
-							ui::design::Level::Error,
-							"Could not delete the plaintext saved logins in NuSerein's data folder",
-						);
-					} else if !enabled {
-						self.credential_status = "Plaintext saved logins deleted";
-					}
-				}
-				credentials::Outcome::Forgotten(account, result) => {
-					self.forgetting = false;
-					self.credential_status = match result {
-						Ok(()) => "Saved login removed",
-						// Nothing could have been saved without a credential store.
-						Err(platform::CredentialError::NoStore) => "",
-						Err(_) => {
-							"Could not remove NuSerein's saved login (under cz.viceverse.serein) in your OS credential manager"
-						}
-					};
-					if let Some(account) = account {
-						self.account_forgotten(generation, account, result, true);
-					}
-				}
-			}
-		}
+		self.poll_credentials(ctx);
 		let mut events = Vec::new();
 		let mut terminal = None;
 		let mut delivery_pressure = false;
@@ -1493,6 +1364,138 @@ impl Desktop {
 		#[cfg(not(target_os = "linux"))]
 		if self.login.is_some() {
 			ctx.request_repaint_after(Duration::from_secs(1));
+		}
+	}
+
+	pub(super) fn poll_credentials(&mut self, ctx: &egui::Context) {
+		let mut results = Vec::new();
+		if let Some(store) = &mut self.store {
+			for _ in 0..4 {
+				match store.poll(
+					std::time::Instant::now(),
+					self.state.user.as_ref().map(|user| user.id),
+				) {
+					Some(result) => results.push(result),
+					None => break,
+				}
+			}
+			if let Some(remaining) = store.remaining(std::time::Instant::now()) {
+				ctx.request_repaint_after(remaining);
+			}
+		}
+		for (generation, outcome) in results {
+			if generation != self.state.generation
+				&& !matches!(&outcome, credentials::Outcome::AccountForgotten(account, _) | credentials::Outcome::Forgotten(Some(account), _)
+					if credentials::account_removal_applies(generation, self.state.generation,
+						*account, self.state.user.as_ref().map(|user| user.id)))
+				&& !matches!(
+					&outcome,
+					credentials::Outcome::PlaintextSet(..) | credentials::Outcome::Reconciled(..)
+				) {
+				continue;
+			}
+			match outcome {
+				credentials::Outcome::Loaded(result) => {
+					let switching = self.switching.take();
+					if let Ok(Some(secret)) = result {
+						// `connect()` already sets a "Connecting to Discord…" status; avoid
+						// stacking a second, near-duplicate line under the restore screen.
+						self.credential_status = "";
+						self.connect(secret, switching.is_some(), ctx);
+					} else {
+						self.credential_status = credentials::loaded_status(&result);
+						if let Some(account) = switching {
+							// The entry stays: the owner decides whether to forget it. Signing
+							// in again with "Use another account" refreshes its token, which the
+							// roster must expect again.
+							self.queue_cache_for(
+								model::Id(0),
+								cache::Operation::SetAccountToken {
+									account,
+									has_token: false,
+								},
+							);
+							self.credential_status = "No saved login for that account on this device. Use another account to sign in again, or forget it with ×.";
+							self.messaging.toasts.push(
+								ui::design::Level::Warning,
+								"That account's saved login is missing; sign in again to refresh it",
+							);
+						}
+					}
+				}
+				credentials::Outcome::AccountSaved(account, result, launch) => {
+					if result.is_ok() {
+						self.queue_cache_for(
+							model::Id(0),
+							cache::Operation::SetAccountToken {
+								account,
+								has_token: true,
+							},
+						);
+					} else if result != Err(platform::CredentialError::NoStore) {
+						self.credential_status =
+							"Could not save this account for the switcher; sign in again to retry";
+					}
+					match launch {
+						Some(Ok(saved)) => {
+							self.credential_status = match saved {
+								platform::Saved::CredentialStore => {
+									"Login saved in the OS credential store"
+								}
+								platform::Saved::Plaintext => {
+									"Login saved in plaintext because no OS keyring is available"
+								}
+							};
+						}
+						Some(Err(_)) => {
+							self.credential_status =
+								"Account login saved, but automatic sign-in could not be updated"
+						}
+						None if result == Err(platform::CredentialError::NoStore) => {
+							self.messaging.toasts.push(
+								ui::design::Level::Warning,
+								"No OS keyring found, so you will need to sign in again next launch. Settings › Storage can save it in plaintext instead.",
+							);
+						}
+						None => {}
+					}
+				}
+				credentials::Outcome::AccountForgotten(account, result) => {
+					self.account_forgotten(generation, account, result, false);
+				}
+				credentials::Outcome::Reconciled(result) => {
+					if result.is_err() {
+						self.messaging.toasts.push(
+							ui::design::Level::Error,
+							"Could not remove orphaned plaintext saved logins",
+						);
+					}
+				}
+				credentials::Outcome::PlaintextSet(enabled, result) => {
+					if result.is_err() {
+						self.messaging.toasts.push(
+							ui::design::Level::Error,
+							"Could not delete the plaintext saved logins in NuSerein's data folder",
+						);
+					} else if !enabled {
+						self.credential_status = "Plaintext saved logins deleted";
+					}
+				}
+				credentials::Outcome::Forgotten(account, result) => {
+					self.forgetting = false;
+					self.credential_status = match result {
+						Ok(()) => "Saved login removed",
+						// Nothing could have been saved without a credential store.
+						Err(platform::CredentialError::NoStore) => "",
+						Err(_) => {
+							"Could not remove NuSerein's saved login (under cz.viceverse.serein) in your OS credential manager"
+						}
+					};
+					if let Some(account) = account {
+						self.account_forgotten(generation, account, result, true);
+					}
+				}
+			}
 		}
 	}
 }

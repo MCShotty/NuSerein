@@ -331,9 +331,8 @@ impl DiscordApi {
 		let deadline = Instant::now() + Duration::from_secs(30);
 		for attempt in 0..=2 {
 			let result = tokio::time::timeout_at(deadline, async {
-				let user = self.current_user().await?;
-				let gateway = self.gateway_url().await?;
-				Ok((user, gateway))
+				let (user, gateway) = tokio::join!(self.current_user(), self.gateway_url());
+				Ok((user?, gateway?))
 			})
 			.await
 			.unwrap_or(Err(Failure::Network));
@@ -746,40 +745,56 @@ mod tests {
 			))
 			.unwrap();
 			api.base = format!("http://{}", listener.local_addr().unwrap());
-			let server = async {
-				let replies = if revoked {
-					vec![("401 Unauthorized", "{\"code\":0}")]
-				} else {
-					vec![
-						("503 Service Unavailable", "{}"),
-						("200 OK", "{\"id\":\"1\",\"username\":\"Synthetic\"}"),
-						("200 OK", "{\"url\":\"wss://gateway.discord.gg/\"}"),
-					]
-				};
-				for (status, body) in replies {
-					let (mut stream, _) = listener.accept().await.unwrap();
-					let mut headers = Vec::new();
-					while !headers.ends_with(b"\r\n\r\n") {
-						headers.push(stream.read_u8().await.unwrap());
-						assert!(headers.len() < 4096);
-					}
-					stream
-						.write_all(
-							format!(
-								"HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-								body.len()
+			let user_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+			let server_attempts = Arc::clone(&user_attempts);
+			let server = tokio::spawn(async move {
+				loop {
+					let Ok((mut stream, _)) = listener.accept().await else {
+						break;
+					};
+					let attempts = Arc::clone(&server_attempts);
+					tokio::spawn(async move {
+						let mut headers = Vec::new();
+						while !headers.ends_with(b"\r\n\r\n") {
+							let Ok(byte) = stream.read_u8().await else {
+								return;
+							};
+							headers.push(byte);
+							assert!(headers.len() < 4096);
+						}
+						let request_line = String::from_utf8_lossy(&headers);
+						let is_user = request_line.starts_with("GET /users/@me ");
+						let (status, body) = if revoked {
+							if is_user {
+								("401 Unauthorized", "{\"code\":0}")
+							} else {
+								("200 OK", "{\"url\":\"wss://gateway.discord.gg/\"}")
+							}
+						} else if is_user {
+							if attempts.fetch_add(1, Ordering::AcqRel) == 0 {
+								("503 Service Unavailable", "{}")
+							} else {
+								("200 OK", "{\"id\":\"1\",\"username\":\"Synthetic\"}")
+							}
+						} else {
+							("200 OK", "{\"url\":\"wss://gateway.discord.gg/\"}")
+						};
+						let _ = stream
+							.write_all(
+								format!(
+									"HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+									body.len()
+								)
+								.as_bytes(),
 							)
-							.as_bytes(),
-						)
-						.await
-						.unwrap();
+							.await;
+					});
 				}
-			};
-			let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-				tokio::join!(api.bootstrap(), server)
-			})
-			.await
-			.unwrap();
+			});
+			let result = tokio::time::timeout(Duration::from_secs(5), api.bootstrap())
+				.await
+				.unwrap();
+			server.abort();
 			if revoked {
 				assert!(matches!(result, Err(Failure::Expired)));
 				assert!(api.stopped());
@@ -788,8 +803,58 @@ mod tests {
 				assert_eq!(user.id, Id(1));
 				assert_eq!(url, "wss://gateway.discord.gg/");
 				assert!(!api.stopped());
+				assert_eq!(user_attempts.load(Ordering::Acquire), 2);
 			}
 		}
+	}
+	#[tokio::test]
+	async fn bootstrap_fetches_user_and_gateway_concurrently() {
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let mut api = DiscordApi::new(Arc::new(
+			SessionSecret::from_owner_input("synthetic-bootstrap-concurrent".into()).unwrap(),
+		))
+		.unwrap();
+		api.base = format!("http://{}", listener.local_addr().unwrap());
+		let barrier = Arc::new(tokio::sync::Barrier::new(2));
+		let server_barrier = Arc::clone(&barrier);
+		let server = tokio::spawn(async move {
+			for _ in 0..2 {
+				let (mut stream, _) = listener.accept().await.unwrap();
+				let barrier = Arc::clone(&server_barrier);
+				tokio::spawn(async move {
+					let mut headers = Vec::new();
+					while !headers.ends_with(b"\r\n\r\n") {
+						headers.push(stream.read_u8().await.unwrap());
+						assert!(headers.len() < 4096);
+					}
+					// Only releases once both /users/@me and /gateway are simultaneously in flight.
+					barrier.wait().await;
+					let request_line = String::from_utf8_lossy(&headers);
+					let body = if request_line.starts_with("GET /users/@me ") {
+						"{\"id\":\"1\",\"username\":\"Synthetic\"}"
+					} else {
+						"{\"url\":\"wss://gateway.discord.gg/\"}"
+					};
+					stream
+						.write_all(
+							format!(
+								"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+								body.len()
+							)
+							.as_bytes(),
+						)
+						.await
+						.unwrap();
+				});
+			}
+		});
+		let (user, url) = tokio::time::timeout(Duration::from_secs(3), api.bootstrap())
+			.await
+			.expect("bootstrap requests should run concurrently")
+			.unwrap();
+		server.await.unwrap();
+		assert_eq!(user.id, Id(1));
+		assert_eq!(url, "wss://gateway.discord.gg/");
 	}
 	#[tokio::test]
 	async fn cooling_route_waiters_leave_permits_for_unrelated_requests() {

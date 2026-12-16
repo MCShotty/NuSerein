@@ -1090,6 +1090,15 @@ impl Cache {
 			.is_ok()
 	}
 	pub fn start(ctx: egui::Context) -> Self {
+		Self::start_inner(ctx, LocalStore::open_default)
+	}
+	pub fn start_with_store(ctx: egui::Context, store: Result<LocalStore, StoreError>) -> Self {
+		Self::start_inner(ctx, move || store)
+	}
+	fn start_inner(
+		ctx: egui::Context,
+		open: impl FnOnce() -> Result<LocalStore, StoreError> + Send + 'static,
+	) -> Self {
 		let (send, commands) = mpsc::sync_channel::<(u64, Id, u64, Operation, Reservation)>(16);
 		let (events, receive) = mpsc::sync_channel(16);
 		let budget = Arc::new(Budget::default());
@@ -1098,18 +1107,13 @@ impl Cache {
 		let protected_history = Arc::new(Mutex::new(HistoryPins::default()));
 		let worker_protected = protected_history.clone();
 		std::thread::spawn(move || {
-			let mut store = LocalStore::open_default();
+			let mut store = open();
 			let disk_budget = local_store::data_dir()
 				.ok()
 				.map(|root| local_store::cache_budget::CacheBudget::for_root(&root));
-			if let Ok(store) = &mut store {
-				// Schema initialization preserves legacy layouts. Reserve the bounded
-				// one-time rebuild here, on the worker, before admitting cache growth.
-				let _ = prepare_cache_layout(store, disk_budget.as_ref(), &HistoryPins::default());
-				if let Some(budget) = &disk_budget {
-					let _ = maintain_disk_cache(store, budget, &HistoryPins::default());
-				}
-			}
+			// Defer cold full-tree measurement and maintenance until the worker is idle;
+			// cache writes still enforce layout and byte/item caps before admitting growth.
+			let mut startup_maintenance_pending = true;
 			let results = Arc::new(Budget::default());
 			loop {
 				let (generation, account, epoch, operation, reservation) =
@@ -1121,10 +1125,11 @@ impl Cache {
 								.lock()
 								.unwrap_or_else(|error| error.into_inner());
 							if let (Some(budget), Ok(store)) = (&disk_budget, &mut store)
-								&& budget.needs_maintenance()
+								&& (startup_maintenance_pending || budget.needs_maintenance())
 							{
-								let _ = maintain_disk_cache(store, budget, &protected);
+								startup_maintenance_pending = false;
 								let _ = prepare_cache_layout(store, Some(budget), &protected);
+								let _ = maintain_disk_cache(store, budget, &protected);
 							}
 							continue;
 						}
@@ -1150,6 +1155,7 @@ impl Cache {
 				if let (Some(budget), Ok(store)) = (&disk_budget, &mut store)
 					&& budget.needs_maintenance()
 				{
+					startup_maintenance_pending = false;
 					let _ = maintain_disk_cache(store, budget, &protected);
 				}
 				drop(reservation);
@@ -1589,7 +1595,9 @@ fn execute_with_disk_budget(
 	}
 	let outcome = execute(store, history, account, epoch, operation);
 	drop(reservation);
-	if let Some(budget) = budget {
+	if required.is_some()
+		&& let Some(budget) = budget
+	{
 		let _ = budget.refresh_database();
 	}
 	outcome

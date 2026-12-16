@@ -124,11 +124,34 @@ fn bundled_application_icon_decodes_with_transparency() {
 
 #[cfg(target_os = "windows")]
 fn set_windows_taskbar_icon(window: &winit::window::Window) {
+	set_windows_taskbar_icon_data(window, application_icon());
+}
+
+#[cfg(target_os = "windows")]
+fn set_windows_taskbar_icon_data(window: &winit::window::Window, icon: egui::IconData) {
 	use winit::platform::windows::WindowExtWindows as _;
-	let icon = application_icon();
 	let icon = winit::window::Icon::from_rgba(icon.rgba, icon.width, icon.height)
 		.expect("bundled taskbar icon");
 	window.set_taskbar_icon(Some(icon));
+}
+
+pub(crate) struct StartupBootstrap {
+	preferences: Result<local_store::AppPreferences, local_store::StoreError>,
+	appearance: Option<Result<(local_store::Appearance, Option<String>), local_store::StoreError>>,
+	account_presences: Option<
+		Result<std::collections::BTreeMap<model::Id, model::OwnPresence>, local_store::StoreError>,
+	>,
+	minimize_to_tray: Option<Result<bool, local_store::StoreError>>,
+	game_activity: Option<Result<bool, local_store::StoreError>>,
+	reading: Option<Result<model::ReadingPreferences, local_store::StoreError>>,
+	local_store: Option<Result<local_store::LocalStore, local_store::StoreError>>,
+	runtime: Option<tokio::runtime::Runtime>,
+	api_proxy: Option<tokio::sync::watch::Sender<Option<discord_api::proxy::ApiProxy>>>,
+	early_connect: Option<Arc<std::sync::Mutex<credentials::EarlyConnect>>>,
+	credentials: Option<(credentials::Store, bool)>,
+	predecoded_icons: Option<std::thread::JoinHandle<ui::icons::Predecoded>>,
+	#[cfg(target_os = "windows")]
+	taskbar_icon: Option<egui::IconData>,
 }
 
 #[cfg(all(test, target_os = "windows"))]
@@ -216,11 +239,112 @@ fn main() -> eframe::Result {
 		return Ok(());
 	}
 	// Native GPU/window capabilities are selected before the first window exists.
-	let preferences = if demo {
-		Ok(local_store::AppPreferences::default())
+	// Open SQLite once and reuse the connection for the background cache worker.
+	let (
+		preferences,
+		appearance,
+		account_presences,
+		minimize_to_tray,
+		game_activity,
+		reading,
+		local_store,
+	) = if demo {
+		(
+			Ok(local_store::AppPreferences::default()),
+			None,
+			None,
+			None,
+			None,
+			None,
+			None,
+		)
 	} else {
-		local_store::LocalStore::open_default().and_then(|store| store.app_preferences())
+		let store = local_store::LocalStore::open_default();
+		let preferences = store
+			.as_ref()
+			.map_err(|&error| error)
+			.and_then(|store| store.app_preferences());
+		let appearance = store
+			.as_ref()
+			.map_err(|&error| error)
+			.and_then(|store| Ok((store.appearance()?, store.theme_variant()?)));
+		let account_presences = store
+			.as_ref()
+			.map_err(|&error| error)
+			.and_then(|store| store.account_presences());
+		let minimize_to_tray = store
+			.as_ref()
+			.map_err(|&error| error)
+			.and_then(|store| store.minimize_to_tray());
+		let game_activity = store
+			.as_ref()
+			.map_err(|&error| error)
+			.and_then(|store| store.game_activity_enabled());
+		let reading = store
+			.as_ref()
+			.map_err(|&error| error)
+			.and_then(|store| store.reading_preferences());
+		(
+			preferences,
+			Some(appearance),
+			Some(account_presences),
+			Some(minimize_to_tray),
+			Some(game_activity),
+			Some(reading),
+			Some(store),
+		)
 	};
+	// Overlap Tokio startup, OS credential lookup, early Discord network handshake (when no
+	// API proxy plugin exists), icon PNG decoding, and Fluent catalog parsing with GPU setup.
+	let initial_proxy = (!demo
+		&& local_store::data_dir()
+			.ok()
+			.is_some_and(|dir| extensions::proxy_plugins_empty(&dir.join("extensions"))))
+	.then_some(discord_api::proxy::ApiProxy::Direct);
+	let api_proxy_sender = tokio::sync::watch::channel(initial_proxy.clone()).0;
+	let early_runtime = tokio::runtime::Builder::new_multi_thread()
+		.worker_threads(2)
+		.enable_all()
+		.build()
+		.ok();
+	let early_connect = if !demo
+		&& initial_proxy.is_some()
+		&& let Some(runtime) = &early_runtime
+	{
+		let presences = account_presences
+			.as_ref()
+			.and_then(|rows| rows.as_ref().ok())
+			.cloned()
+			.unwrap_or_default();
+		Some(credentials::EarlyConnect::armed(
+			runtime.handle().clone(),
+			presences,
+			api_proxy_sender.subscribe(),
+		))
+	} else {
+		None
+	};
+	let credentials = if demo {
+		None
+	} else {
+		let plaintext_login = preferences
+			.as_ref()
+			.is_ok_and(|preferences| preferences.plaintext_login);
+		platform::plaintext_login::configure(plaintext_login_dir(), plaintext_login);
+		let mut store = credentials::Store::start_early_with_connect(early_connect.clone());
+		let loading_saved = store.load(State::INITIAL_GENERATION, std::time::Instant::now());
+		Some((store, loading_saved))
+	};
+	let startup_language = preferences
+		.as_ref()
+		.ok()
+		.map(|value| ui::i18n::Language::from_preference(value.language.as_deref()))
+		.unwrap_or(ui::i18n::Language::System);
+	let predecoded_icons = Some(std::thread::spawn(move || {
+		let icons = ui::icons::predecode();
+		ui::i18n::preload(startup_language);
+		icons
+	}));
 	let (gpu_preference, transparency_available, hide_window_decorations, window_geometry) =
 		preferences
 			.as_ref()
@@ -236,6 +360,8 @@ fn main() -> eframe::Result {
 	#[cfg(feature = "demo")]
 	let transparency_available =
 		transparency_available || demo && std::env::args().any(|arg| arg == "--demo-transparency");
+	#[cfg(target_os = "windows")]
+	let taskbar_icon = Some(application_icon());
 	let options = eframe::NativeOptions {
 		viewport: {
 			let builder = egui::ViewportBuilder::default()
@@ -253,7 +379,9 @@ fn main() -> eframe::Result {
 				.with_min_inner_size(app_settings::MIN_WINDOW_SIZE.map(|size| size as f32))
 				.with_active(!start_minimized)
 				.with_app_id("cz.viceverse.serein");
-			#[cfg(any(target_os = "windows", target_os = "linux"))]
+			#[cfg(target_os = "windows")]
+			let builder = builder.with_icon(taskbar_icon.clone().expect("bundled app icon"));
+			#[cfg(target_os = "linux")]
 			let builder = builder.with_icon(application_icon());
 			if cfg!(target_os = "macos") {
 				// Discord-style inline title bar: traffic lights sit over the app's own strip.
@@ -317,12 +445,28 @@ fn main() -> eframe::Result {
 		persistence_path: None,
 		..Default::default()
 	};
+	let bootstrap = StartupBootstrap {
+		preferences,
+		appearance,
+		account_presences,
+		minimize_to_tray,
+		game_activity,
+		reading,
+		local_store,
+		runtime: early_runtime,
+		api_proxy: Some(api_proxy_sender),
+		early_connect,
+		credentials,
+		predecoded_icons,
+		#[cfg(target_os = "windows")]
+		taskbar_icon,
+	};
 	eframe::run_native(
 		model::APP_NAME,
 		options,
 		Box::new(move |cc| {
 			let mut desktop =
-				Desktop::new(cc, demo, frame_sample, transparency_available, preferences)?;
+				Desktop::new(cc, demo, frame_sample, transparency_available, bootstrap)?;
 			let wake = cc.egui_ctx.clone();
 			instance.listen(
 				desktop.window.clone(),

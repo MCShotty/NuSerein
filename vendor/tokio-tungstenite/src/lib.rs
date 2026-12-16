@@ -53,6 +53,8 @@ use tungstenite::{
 pub use tls::Connector;
 #[cfg(any(feature = "native-tls", feature = "__rustls-tls"))]
 pub use tls::{client_async_tls, client_async_tls_with_config, client_tls_stream};
+#[cfg(all(feature = "__rustls-tls", not(feature = "native-tls")))]
+pub use tls::warm_default_tls_config;
 
 #[cfg(feature = "connect")]
 pub use connect::{connect_async, connect_async_with_config};

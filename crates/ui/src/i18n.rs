@@ -35,6 +35,17 @@ struct ActiveBundle {
 	bundle: FluentBundle<FluentResource>,
 }
 
+/// One pre-parsed startup bundle moved onto the UI thread on first lookup.
+static PRELOADED: std::sync::Mutex<Option<ActiveBundle>> = std::sync::Mutex::new(None);
+
+/// Parse the startup translation catalog off the UI thread so frame 1 skips Fluent parsing.
+pub fn preload(language: Language) {
+	let bundle = language.load();
+	*PRELOADED
+		.lock()
+		.unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bundle);
+}
+
 const MAX_CACHED_TRANSLATIONS: usize = 2048;
 
 struct TranslationCache {
@@ -230,7 +241,12 @@ impl Language {
 				.as_ref()
 				.is_none_or(|active| active.language != language)
 			{
-				*active = Some(language.load());
+				let preloaded = PRELOADED
+					.lock()
+					.unwrap_or_else(std::sync::PoisonError::into_inner)
+					.take()
+					.filter(|bundle| bundle.language == language);
+				*active = Some(preloaded.unwrap_or_else(|| language.load()));
 			}
 			let result = render(&active.as_ref()?.bundle, key, args);
 			result.or_else(|| {
@@ -688,5 +704,19 @@ mod tests {
 				Some(Language::Czech)
 			);
 		});
+	}
+
+	#[test]
+	fn preload_moves_bundle_into_active_thread_and_clears_slot() {
+		ACTIVE_BUNDLE.with_borrow_mut(|active| *active = None);
+		TRANSLATION_CACHE.with_borrow_mut(|cache| *cache = None);
+		preload(Language::French);
+		assert_eq!(Language::French.text("page-general"), "Général");
+		assert!(
+			PRELOADED
+				.lock()
+				.unwrap_or_else(std::sync::PoisonError::into_inner)
+				.is_none()
+		);
 	}
 }

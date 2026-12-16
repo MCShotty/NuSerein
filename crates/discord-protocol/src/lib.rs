@@ -45,6 +45,7 @@ pub mod profile_cosmetics;
 mod reactions;
 pub mod read_state;
 pub mod ready;
+mod ready_project;
 pub mod relationships;
 pub mod reporting;
 pub mod rpc;

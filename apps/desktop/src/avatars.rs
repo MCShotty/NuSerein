@@ -1529,7 +1529,9 @@ struct Control {
 impl Control {
 	fn publish(&self, disks: &[Option<Disk>; 2]) {
 		let usage = match disks {
-			[Some(media), Some(artwork)] => Some([media.usage(), artwork.usage()]),
+			[Some(media), Some(artwork)] if media.pruned && artwork.pruned => {
+				Some([media.usage(), artwork.usage()])
+			}
 			_ => None,
 		};
 		let changed = self.usage.send_if_modified(|current| {
@@ -1543,7 +1545,20 @@ impl Control {
 	}
 }
 
+#[cfg(test)]
 fn open_disks(root: Option<&Path>, limits: model::CachePreferences) -> [Option<Disk>; 2] {
+	open_disks_inner(root, limits, true)
+}
+
+fn open_disks_deferred(root: Option<&Path>, limits: model::CachePreferences) -> [Option<Disk>; 2] {
+	open_disks_inner(root, limits, false)
+}
+
+fn open_disks_inner(
+	root: Option<&Path>,
+	limits: model::CachePreferences,
+	prune_now: bool,
+) -> [Option<Disk>; 2] {
 	let Some(root) = root else {
 		return [None, None];
 	};
@@ -1558,8 +1573,11 @@ fn open_disks(root: Option<&Path>, limits: model::CachePreferences) -> [Option<D
 		);
 	}
 	let open = |partition, limit| {
-		let mut disk =
-			Disk::open_with(partition_root(root, partition), limit, limits.retention()).ok()?;
+		let mut disk = if prune_now {
+			Disk::open_with(partition_root(root, partition), limit, limits.retention()).ok()?
+		} else {
+			Disk::open_deferred(partition_root(root, partition), limit, limits.retention()).ok()?
+		};
 		disk.shared = shared.clone();
 		disk.artwork = partition == model::CachePartition::Artwork;
 		Some(disk)
@@ -1568,7 +1586,7 @@ fn open_disks(root: Option<&Path>, limits: model::CachePreferences) -> [Option<D
 		open(model::CachePartition::Media, limits.media_limit()),
 		open(model::CachePartition::Artwork, limits.artwork_limit()),
 	];
-	if let Some(shared) = shared {
+	if prune_now && let Some(shared) = shared {
 		let _ = shared.refresh();
 	}
 	disks
@@ -1795,8 +1813,8 @@ async fn run(
 	mut control: Control,
 ) {
 	let limits = *control.limits.borrow_and_update();
-	let mut disks = open_disks(root, limits);
-	control.publish(&disks);
+	let mut disks = open_disks_deferred(root, limits);
+	let mut startup_maintenance_pending = root.is_some();
 	let mut cdn_client = (!bundled_only).then(|| CdnClient::new(api_proxy.clone()));
 	let api_client =
 		(!bundled_only).then(|| Arc::new(tokio::sync::Mutex::new(ApiClient::new(api_proxy))));
@@ -1977,6 +1995,25 @@ async fn run(
 					&& cache.clear().is_err()
 				{
 					*disk = None;
+				}
+				control.publish(&disks);
+				continue;
+			},
+			_ = tokio::time::sleep(Duration::from_millis(500)),
+				if startup_maintenance_pending
+					&& jobs.is_empty()
+					&& viewer.is_empty()
+					&& artwork.is_empty()
+					&& inline.is_empty() =>
+			{
+				startup_maintenance_pending = false;
+				for disk in &mut disks {
+					if let Some(cache) = disk.as_mut()
+						&& !cache.pruned
+						&& cache.prune(0, 0).is_err()
+					{
+						*disk = None;
+					}
 				}
 				control.publish(&disks);
 				continue;
@@ -2994,6 +3031,7 @@ struct Disk {
 	bytes: u64,
 	files: usize,
 	last_prune: Instant,
+	pruned: bool,
 	limit: model::DiskLimit,
 	retention: Duration,
 	shared: Option<Arc<local_store::cache_budget::CacheBudget>>,
@@ -3012,24 +3050,32 @@ impl Disk {
 		)
 	}
 	fn open_with(root: PathBuf, limit: model::DiskLimit, retention: Duration) -> io::Result<Self> {
+		let mut disk = Self::open_deferred(root, limit, retention)?;
+		disk.prune(0, 0)?;
+		Ok(disk)
+	}
+	fn open_deferred(
+		root: PathBuf,
+		limit: model::DiskLimit,
+		retention: Duration,
+	) -> io::Result<Self> {
 		fs::create_dir_all(&root)?;
 		#[cfg(unix)]
 		{
 			use std::os::unix::fs::PermissionsExt;
 			fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
 		}
-		let mut disk = Self {
+		Ok(Self {
 			root,
 			bytes: 0,
 			files: 0,
 			last_prune: Instant::now(),
+			pruned: false,
 			limit,
 			retention,
 			shared: None,
 			artwork: false,
-		};
-		disk.prune(0, 0)?;
-		Ok(disk)
+		})
 	}
 	fn usage(&self) -> model::CacheUsage {
 		model::CacheUsage {
@@ -3063,6 +3109,7 @@ impl Disk {
 		}
 		self.bytes = 0;
 		self.files = 0;
+		self.pruned = true;
 		if let Some(shared) = &self.shared {
 			shared.refresh()?;
 		}
@@ -3081,7 +3128,8 @@ impl Disk {
 		}
 		let name = disk_key(key).ok_or(io::ErrorKind::InvalidInput)?;
 		let path = self.root.join(format!("{name}.png"));
-		if self.bytes + bytes.len() as u64 > self.limit.bytes
+		if !self.pruned
+			|| self.bytes + bytes.len() as u64 > self.limit.bytes
 			|| self.files + 1 > self.limit.files
 			|| self.last_prune.elapsed() >= Duration::from_secs(24 * 60 * 60)
 		{
@@ -3205,6 +3253,7 @@ impl Disk {
 			}
 		}
 		self.last_prune = Instant::now();
+		self.pruned = true;
 		if let Some(shared) = &self.shared {
 			shared.refresh()?;
 		}
@@ -4425,6 +4474,42 @@ mod tests {
 			.set_limits(limits.media_limit(), Duration::from_secs(7 * 86_400))
 			.unwrap();
 		assert_eq!(media.usage().files, 0);
+		clear_directory(Some(&root)).unwrap();
+	}
+
+	#[test]
+	fn deferred_disk_open_serves_cached_reads_and_prunes_before_first_write() {
+		let root = std::env::temp_dir().join(format!(
+			"serein-deferred-avatar-test-{}-{}",
+			std::process::id(),
+			SystemTime::now()
+				.duration_since(SystemTime::UNIX_EPOCH)
+				.unwrap()
+				.as_nanos()
+		));
+		fs::create_dir_all(&root).unwrap();
+		let key = "7-0123456789abcdef0123456789abcdef";
+		let stale = root.join("stale.part");
+		fs::write(&stale, [9_u8; 4]).unwrap();
+		let cached_path = root.join(format!("{}.png", disk_key(key).unwrap()));
+		fs::write(&cached_path, [1, 2, 3]).unwrap();
+
+		let limits = model::CachePreferences::default();
+		let [Some(mut media), Some(artwork)] = open_disks_deferred(Some(&root), limits) else {
+			panic!("both partitions open");
+		};
+		assert!(!media.pruned);
+		assert!(!artwork.pruned);
+		// Startup deferred open did not crawl or remove stale .part files yet, and reads still work.
+		assert!(stale.exists());
+		assert_eq!(media.reader().read(key).unwrap(), Some(vec![1, 2, 3]));
+
+		// First write prunes first (removing stale.part and measuring existing files) before admitting.
+		media.write(key, &[4, 5, 6, 7]).unwrap();
+		assert!(media.pruned);
+		assert!(!stale.exists());
+		assert_eq!(media.usage().files, 1);
+		assert_eq!(media.usage().bytes, 4);
 		clear_directory(Some(&root)).unwrap();
 	}
 

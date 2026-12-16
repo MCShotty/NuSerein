@@ -1,18 +1,18 @@
 //! Construct the desktop owner and restore its existing settings.
+use super::{
+	AuthState, Desktop, Duration, FrameMetrics, SessionEnd, StartupBootstrap, State, Zeroizing,
+	app_settings, audio, cache, captcha, credentials, downloads, egui, emoji_upload,
+	extension_bridge, gpu, gpu_video, group_icon, plaintext_login_dir, pointer, proxy_auth,
+	reading_settings, registered_games, sound_upload, startup, sticker_upload, toggle_setting,
+	tray_window, updater, uploads, video, voice, voice_messages,
+};
 #[cfg(feature = "demo")]
 use super::{
-	AuthState, Command, Event, community_admin_demo, components_demo, demo_members, inbox_demo,
+	Command, Event, community_admin_demo, components_demo, demo_members, inbox_demo,
 	onboarding_demo, polls_demo, rendering_demo, server_settings_demo, slash_demo,
 };
-use super::{
-	Desktop, Duration, FrameMetrics, SessionEnd, State, Zeroizing, app_settings, audio, cache,
-	captcha, credentials, downloads, egui, emoji_upload, extension_bridge, gpu, gpu_video,
-	group_icon, plaintext_login_dir, pointer, proxy_auth, reading_settings, registered_games,
-	sound_upload, startup, sticker_upload, toggle_setting, tray_window, updater, uploads, video,
-	voice, voice_messages,
-};
 #[cfg(target_os = "windows")]
-use super::{align_undecorated_surface, set_windows_taskbar_icon};
+use super::{align_undecorated_surface, set_windows_taskbar_icon, set_windows_taskbar_icon_data};
 
 impl Desktop {
 	pub(super) fn new(
@@ -20,11 +20,31 @@ impl Desktop {
 		demo: bool,
 		frame_sample: Option<(Duration, Duration)>,
 		transparency_available: bool,
-		preferences: Result<local_store::AppPreferences, local_store::StoreError>,
+		bootstrap: StartupBootstrap,
 	) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+		let StartupBootstrap {
+			preferences,
+			appearance: preloaded_appearance,
+			account_presences: preloaded_presences,
+			minimize_to_tray: preloaded_tray,
+			game_activity: preloaded_game_activity,
+			reading: preloaded_reading,
+			local_store,
+			runtime: prebuilt_runtime,
+			api_proxy: prebuilt_api_proxy,
+			early_connect,
+			credentials: early_credentials,
+			predecoded_icons,
+			#[cfg(target_os = "windows")]
+			taskbar_icon,
+		} = bootstrap;
 		ui::fonts::install(&cc.egui_ctx);
 		ui::emoji::enable_lazy(&cc.egui_ctx);
-		ui::icons::install(&cc.egui_ctx);
+		if let Some(predecoded) = predecoded_icons.and_then(|handle| handle.join().ok()) {
+			ui::icons::install_predecoded(&cc.egui_ctx, predecoded);
+		} else {
+			ui::icons::install(&cc.egui_ctx);
+		}
 		#[cfg(feature = "demo")]
 		if demo {
 			// Fixture-only preset preview, e.g. `--demo --demo-theme=onyx --demo-light`.
@@ -35,28 +55,69 @@ impl Desktop {
 				ui::design::set_variant(variant);
 			}
 		}
+		let mut initial_appearance = if demo && std::env::args().any(|arg| arg == "--demo-light") {
+			egui::ThemePreference::Light
+		} else {
+			egui::ThemePreference::System
+		};
+		let mut cache_error = false;
+		let mut cache_status = "Loading local appearance…";
+		let mut queue_appearance = false;
+		if !demo {
+			match preloaded_appearance {
+				Some(Ok((saved_appearance, saved_variant))) => {
+					initial_appearance = match saved_appearance {
+						local_store::Appearance::System => egui::ThemePreference::System,
+						local_store::Appearance::Light => egui::ThemePreference::Light,
+						local_store::Appearance::Dark => egui::ThemePreference::Dark,
+					};
+					let variant = saved_variant
+						.as_deref()
+						.and_then(ui::design::Variant::from_key)
+						.unwrap_or_default();
+					ui::design::set_variant(variant);
+					cache_status = "Local appearance loaded";
+				}
+				Some(Err(_)) => {
+					cache_error = true;
+					cache_status =
+						"Local storage unavailable; appearance and history will not be saved";
+				}
+				None => {
+					queue_appearance = true;
+				}
+			}
+		}
 		ui::design::apply(&cc.egui_ctx);
-		cc.egui_ctx.set_theme(
-			if demo && std::env::args().any(|arg| arg == "--demo-light") {
-				egui::ThemePreference::Light
-			} else {
-				egui::ThemePreference::System
-			},
-		);
-		let runtime = tokio::runtime::Builder::new_multi_thread()
-			.worker_threads(2)
-			.enable_all()
-			.build()?;
+		cc.egui_ctx.set_theme(initial_appearance);
+		let runtime = match prebuilt_runtime {
+			Some(runtime) => runtime,
+			None => tokio::runtime::Builder::new_multi_thread()
+				.worker_threads(2)
+				.enable_all()
+				.build()?,
+		};
 		// Configured before the worker's first read, so a plaintext login restores on launch.
 		let plaintext_login = !demo
 			&& preferences
 				.as_ref()
 				.is_ok_and(|preferences| preferences.plaintext_login);
-		if !demo {
+		let (store, loading_saved) = if demo {
+			(None, false)
+		} else if let Some((store, loading_saved)) = early_credentials {
+			store.attach_context(cc.egui_ctx.clone());
+			(Some(store), loading_saved)
+		} else {
 			platform::plaintext_login::configure(plaintext_login_dir(), plaintext_login);
-		}
-		let mut store = (!demo).then(|| credentials::Store::start(cc.egui_ctx.clone()));
-		let cache = (!demo).then(|| cache::Cache::start(cc.egui_ctx.clone()));
+			let mut store = credentials::Store::start_early();
+			store.attach_context(cc.egui_ctx.clone());
+			let loading = store.load(State::INITIAL_GENERATION, std::time::Instant::now());
+			(Some(store), loading)
+		};
+		let cache = (!demo).then(|| match local_store {
+			Some(opened) => cache::Cache::start_with_store(cc.egui_ctx.clone(), opened),
+			None => cache::Cache::start(cc.egui_ctx.clone()),
+		});
 		#[cfg(all(debug_assertions, feature = "demo"))]
 		if demo && std::env::args().any(|arg| arg == "--demo-voice-messages") {
 			audio::debug_voice_message_check();
@@ -222,17 +283,16 @@ impl Desktop {
 				}
 			}
 		}
-		let loading_saved = store
-			.as_mut()
-			.is_some_and(|store| store.load(state.generation, std::time::Instant::now()));
-		let mut cache_pending = usize::from(cache.as_ref().is_some_and(|cache| {
-			// Appearance has its own singleton table; this account ID is unused.
-			cache.queue(
-				state.generation,
-				model::Id(0),
-				cache::Operation::LoadAppearance,
-			)
-		}));
+		let mut cache_pending = usize::from(
+			queue_appearance
+				&& cache.as_ref().is_some_and(|cache| {
+					cache.queue(
+						state.generation,
+						model::Id(0),
+						cache::Operation::LoadAppearance,
+					)
+				}),
+		);
 		if let Some(cache) = &cache
 			&& cache.queue(
 				state.generation,
@@ -241,19 +301,29 @@ impl Desktop {
 			) {
 			cache_pending += 1;
 		}
-		let presence_load_pending = cache.as_ref().is_some_and(|cache| {
-			cache.queue(
-				state.generation,
-				model::Id(0),
-				cache::Operation::LoadAccountPresences,
-			)
-		});
+		let mut account_presences = std::collections::BTreeMap::new();
+		let presence_load_pending = if let Some(result) = preloaded_presences {
+			if let Ok(rows) = result {
+				account_presences = rows;
+			}
+			false
+		} else {
+			cache.as_ref().is_some_and(|cache| {
+				cache.queue(
+					state.generation,
+					model::Id(0),
+					cache::Operation::LoadAccountPresences,
+				)
+			})
+		};
 		cache_pending += usize::from(presence_load_pending);
 		let mut app_settings = app_settings::Settings::from_preferences(preferences);
 		let mut reading = reading_settings::ReadingSettings::default();
 		let mut game_activity = toggle_setting::Settings::default();
 		let mut tray_setting = toggle_setting::Settings::with_default(true);
-		if cache.as_ref().is_some_and(|cache| {
+		if let Some(result) = preloaded_tray {
+			tray_setting.restore(result);
+		} else if cache.as_ref().is_some_and(|cache| {
 			cache.queue(
 				state.generation,
 				model::Id(0),
@@ -264,7 +334,9 @@ impl Desktop {
 		} else if !demo {
 			tray_setting.failed = true;
 		}
-		if cache.as_ref().is_some_and(|cache| {
+		if let Some(result) = preloaded_game_activity {
+			game_activity.restore(result);
+		} else if cache.as_ref().is_some_and(|cache| {
 			cache.queue(
 				state.generation,
 				model::Id(0),
@@ -275,7 +347,10 @@ impl Desktop {
 		} else if !demo {
 			game_activity.failed = true;
 		}
-		if let Some(cache) = &cache {
+		let mut preloaded_reading_value = None;
+		if let Some(result) = preloaded_reading {
+			preloaded_reading_value = reading.restore(result);
+		} else if let Some(cache) = &cache {
 			if cache.queue(
 				state.generation,
 				model::Id(0),
@@ -312,7 +387,13 @@ impl Desktop {
 			};
 		}
 		messaging.minimize_to_tray = tray_setting.enabled;
+		if !demo {
+			messaging.share_game_activity = game_activity.enabled;
+		}
 		app_settings.apply(&mut messaging);
+		if !demo && let Some(value) = preloaded_reading_value {
+			messaging.apply_reading_preferences(&cc.egui_ctx, value);
+		}
 		messaging.sync_appearance_globals(&cc.egui_ctx);
 		#[cfg(feature = "demo")]
 		if demo {
@@ -872,7 +953,11 @@ impl Desktop {
 		{
 			use winit::platform::windows::{CornerPreference, WindowExtWindows as _};
 			// egui sets ICON_SMALL; winit otherwise leaves ICON_BIG empty for the taskbar.
-			set_windows_taskbar_icon(&window);
+			if let Some(icon) = taskbar_icon {
+				set_windows_taskbar_icon_data(&window, icon);
+			} else {
+				set_windows_taskbar_icon(&window);
+			}
 			window.set_corner_preference(CornerPreference::Round);
 			align_undecorated_surface(&window);
 		}
@@ -894,11 +979,20 @@ impl Desktop {
 			.ok()
 			.map(|menu| (menu, ui::i18n::Language::System))
 		};
-		Ok(Self {
+		// Reuse the pre-window proxy watch channel (already Direct when proxy-plugins is empty).
+		let api_proxy = prebuilt_api_proxy.unwrap_or_else(|| {
+			let initial_proxy = (!demo
+				&& local_store::data_dir().ok().is_some_and(|dir| {
+					super::extensions::proxy_plugins_empty(&dir.join("extensions"))
+				}))
+			.then_some(discord_api::proxy::ApiProxy::Direct);
+			tokio::sync::watch::channel(initial_proxy).0
+		});
+		let mut desktop = Self {
 			#[cfg(feature = "demo")]
 			inbox_demo: inbox_demo::Store::default(),
 			proxy_auth: proxy_auth::Authentication::default(),
-			api_proxy: tokio::sync::watch::channel(None).0,
+			api_proxy,
 			extensions: extension_bridge::Bridge::default(),
 			extension_close_pending: false,
 			login: None,
@@ -984,9 +1078,9 @@ impl Desktop {
 			cache_pending,
 			cache_clears: Default::default(),
 			cache_forgets: Default::default(),
-			cache_error: false,
-			cache_status: "Loading local appearance…",
-			appearance: egui::ThemePreference::System,
+			cache_error,
+			cache_status,
+			appearance: initial_appearance,
 			appearance_changed: false,
 			transparency_available,
 			window_transparent: transparency_available,
@@ -1029,7 +1123,7 @@ impl Desktop {
 			current_login: None,
 			plaintext_login,
 			plaintext_save_pending: false,
-			account_presences: std::collections::BTreeMap::new(),
+			account_presences,
 			presence_load_pending,
 			deferred_connect: None,
 			presence_authoritative: false,
@@ -1062,6 +1156,30 @@ impl Desktop {
 			#[cfg(feature = "demo")]
 			demo_groups: Default::default(),
 			token_input: Zeroizing::new(String::new()),
-		})
+		};
+		// Claim any pre-window connection launched during GPU init, or disarm and poll credentials.
+		if !demo {
+			if let Some(slot) = early_connect
+				&& let Some((secret, connection)) =
+					credentials::EarlyConnect::claim_or_disarm(&slot)
+			{
+				if let Some(store) = &mut desktop.store {
+					store.cancel_load();
+				}
+				connection.attach_context(cc.egui_ctx.clone());
+				debug_assert_eq!(connection.generation(), desktop.state.generation + 1);
+				desktop.state.generation = connection.generation();
+				desktop.state.auth = AuthState::Authenticating;
+				desktop.state.status = "Connecting to Discord…";
+				desktop.state.failure_detail = None;
+				desktop.credential_status =
+					"Connecting with the supplied session; saved login unchanged";
+				desktop.current_login = Some(secret.clone());
+				desktop.pending_account_save = Some(secret);
+				desktop.connection = Some(connection);
+			}
+			desktop.poll_credentials(&cc.egui_ctx);
+		}
+		Ok(desktop)
 	}
 }

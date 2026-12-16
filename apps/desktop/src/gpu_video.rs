@@ -7,12 +7,32 @@ use eframe::{egui, egui_wgpu, wgpu};
 use platform::video::{Layout, Picture};
 use std::sync::{Arc, OnceLock};
 
-/// The window's one wgpu device; every video texture converts through it.
+/// Lightweight renderer handles captured at startup; shaders compile lazily on first video upload.
+struct RenderHandles {
+	device: wgpu::Device,
+	queue: wgpu::Queue,
+	renderer: Arc<egui::mutex::RwLock<egui_wgpu::Renderer>>,
+}
+
+static HANDLES: OnceLock<RenderHandles> = OnceLock::new();
+/// The window's one wgpu device; every video texture converts through it once initialized.
 static CONVERTER: OnceLock<Arc<Converter>> = OnceLock::new();
 
-/// Builds the converter for the window's renderer; later calls keep the first one.
+/// Registers the window's renderer handles without compiling video shaders during startup.
 pub fn install(state: &egui_wgpu::RenderState) {
-	CONVERTER.get_or_init(|| Converter::new(state));
+	let _ = HANDLES.set(RenderHandles {
+		device: state.device.clone(),
+		queue: state.queue.clone(),
+		renderer: state.renderer.clone(),
+	});
+}
+
+fn converter() -> Option<&'static Arc<Converter>> {
+	if let Some(converter) = CONVERTER.get() {
+		return Some(converter);
+	}
+	let handles = HANDLES.get()?;
+	Some(CONVERTER.get_or_init(|| Converter::from_handles(handles)))
 }
 
 /// Frees textures retired since the last call. Call once at the start of each frame: a
@@ -102,8 +122,8 @@ pub struct Converter {
 }
 
 impl Converter {
-	pub fn new(state: &egui_wgpu::RenderState) -> Arc<Self> {
-		let device = &state.device;
+	fn from_handles(handles: &RenderHandles) -> Arc<Self> {
+		let device = &handles.device;
 		let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
 			label: Some("video-yuv"),
 			source: wgpu::ShaderSource::Wgsl(SHADER.into()),
@@ -182,8 +202,8 @@ impl Converter {
 		});
 		Arc::new(Self {
 			device: device.clone(),
-			queue: state.queue.clone(),
-			renderer: state.renderer.clone(),
+			queue: handles.queue.clone(),
+			renderer: handles.renderer.clone(),
 			nv12: pipeline("fs_nv12"),
 			i420: pipeline("fs_i420"),
 			layout,
@@ -306,7 +326,7 @@ impl VideoTexture {
 			return None;
 		}
 		let (width, height) = picture.display_size();
-		match CONVERTER.get() {
+		match converter() {
 			Some(converter) => {
 				let limit = converter.device.limits().max_texture_dimension_2d;
 				if !within_texture_limit(&picture, limit) {

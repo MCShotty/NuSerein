@@ -12,35 +12,39 @@ use serde::{
 };
 use serde_json::value::RawValue;
 
+pub use crate::ready_project::{
+	ReadyProjectError, ReadyProjection, SupplementalProjectError, SupplementalProjection,
+};
+
 #[derive(Deserialize)]
 pub struct Envelope<'a> {
 	#[serde(default)]
-	relationships: Option<crate::relationships::Snapshot>,
+	pub(crate) relationships: Option<crate::relationships::Snapshot>,
 	pub user: UserDto,
 	pub session_id: String,
 	#[serde(default)]
 	pub auth_session_id_hash: Option<String>,
 	pub resume_gateway_url: String,
 	#[serde(default)]
-	users: Lossy<UserDto, MAX_ENTRIES, true>,
+	pub(crate) users: Lossy<UserDto, MAX_ENTRIES, true>,
 	#[serde(default, borrow)]
-	read_state: Option<&'a RawValue>,
+	pub(crate) read_state: Option<&'a RawValue>,
 	#[serde(default, borrow)]
-	user_guild_settings: Option<&'a RawValue>,
+	pub(crate) user_guild_settings: Option<&'a RawValue>,
 	#[serde(default, borrow)]
-	sessions: Option<&'a RawValue>,
+	pub(crate) sessions: Option<&'a RawValue>,
 	#[serde(default)]
-	private_channels: Lossy<ChannelDto, MAX_ENTRIES>,
+	pub(crate) private_channels: Lossy<ChannelDto, MAX_ENTRIES>,
 	#[serde(default = "empty_array", borrow)]
-	guilds: &'a RawValue,
+	pub(crate) guilds: &'a RawValue,
 	#[serde(default, borrow)]
-	guild_experiments: Option<&'a RawValue>,
+	pub(crate) guild_experiments: Option<&'a RawValue>,
 	#[serde(default, borrow)]
-	merged_members: Option<&'a RawValue>,
+	pub(crate) merged_members: Option<&'a RawValue>,
 	#[serde(default, borrow)]
-	presences: Option<&'a RawValue>,
+	pub(crate) presences: Option<&'a RawValue>,
 	#[serde(default, borrow)]
-	merged_presences: Option<&'a RawValue>,
+	pub(crate) merged_presences: Option<&'a RawValue>,
 }
 pub(crate) fn empty_array() -> &'static RawValue {
 	serde_json::from_str("[]").expect("constant JSON array")
@@ -52,6 +56,11 @@ pub fn decode(bytes: &[u8]) -> Result<Envelope<'_>, DecodeError> {
 	serde_json::from_slice(bytes).map_err(|_| DecodeError)
 }
 impl Envelope<'_> {
+	/// Project permissions, onboarding and navigation in a single pass over `guilds` and
+	/// `merged_members`, falling back to independent per-element decoders on malformed entries.
+	pub fn project(self) -> Result<ReadyProjection, ReadyProjectError> {
+		crate::ready_project::project_ready(self)
+	}
 	pub fn permissions(&self) -> Result<model::permissions::Snapshot, DecodeError> {
 		permissions::ready_fields(
 			self.guilds.get().as_bytes(),
@@ -192,6 +201,14 @@ struct Supplemental<'a> {
 	merged_presences: Option<&'a RawValue>,
 }
 /// Supplemental optional metadata cannot invalidate an already accepted account snapshot.
+pub fn supplemental_with_permissions(
+	bytes: &[u8],
+	owner: Option<model::Id>,
+) -> Result<SupplementalProjection, SupplementalProjectError> {
+	crate::ready_project::project_supplemental(bytes, owner)
+}
+
+/// Supplemental optional metadata cannot invalidate an already accepted account snapshot.
 pub fn supplemental(bytes: &[u8]) -> Result<(crate::ReadySupplemental, Warnings), DecodeError> {
 	if bytes.len() > MAX_GATEWAY_WIRE {
 		return Err(DecodeError);
@@ -256,7 +273,7 @@ pub fn supplemental(bytes: &[u8]) -> Result<(crate::ReadySupplemental, Warnings)
 	))
 }
 
-fn checked_merged_presences(
+pub(crate) fn checked_merged_presences(
 	raw: Option<&RawValue>,
 	warning: &mut bool,
 ) -> Option<presence::MergedPresences> {
@@ -270,7 +287,10 @@ fn checked_merged_presences(
 	})
 }
 
-fn optional<'a, T: Deserialize<'a>>(raw: Option<&'a RawValue>, warning: &mut bool) -> Option<T> {
+pub(crate) fn optional<'a, T: Deserialize<'a>>(
+	raw: Option<&'a RawValue>,
+	warning: &mut bool,
+) -> Option<T> {
 	raw.and_then(|raw| match serde_json::from_str(raw.get()) {
 		Ok(value) => Some(value),
 		Err(_) => {
@@ -280,7 +300,10 @@ fn optional<'a, T: Deserialize<'a>>(raw: Option<&'a RawValue>, warning: &mut boo
 	})
 }
 
-fn checked_presences(raw: Option<&RawValue>, warning: &mut bool) -> Option<Box<RawValue>> {
+pub(crate) fn checked_presences(
+	raw: Option<&RawValue>,
+	warning: &mut bool,
+) -> Option<Box<RawValue>> {
 	raw.and_then(|raw| {
 		let valid = serde_json::from_str::<presence::Friends<'_>>(raw.get()).is_ok_and(|friends| {
 			friends
@@ -299,59 +322,59 @@ fn checked_presences(raw: Option<&RawValue>, warning: &mut bool) -> Option<Box<R
 
 // Only READY tolerates unavailable optional catalogs. Ordinary guild responses remain strict.
 #[derive(Deserialize)]
-struct Guild<'a> {
+pub(crate) struct Guild<'a> {
 	#[serde(default, deserialize_with = "crate::server_access::incident_patch")]
-	incidents_data: model::Patch<model::server_access::Incident>,
+	pub(crate) incidents_data: model::Patch<model::server_access::Incident>,
 	#[serde(default, deserialize_with = "crate::sidebar_field")]
-	banner: model::Patch<String>,
+	pub(crate) banner: model::Patch<String>,
 	#[serde(default, deserialize_with = "crate::sidebar_field")]
-	premium_subscription_count: model::Patch<u32>,
+	pub(crate) premium_subscription_count: model::Patch<u32>,
 	#[serde(default, deserialize_with = "crate::sidebar_field")]
-	premium_tier: model::Patch<u8>,
+	pub(crate) premium_tier: model::Patch<u8>,
 	#[serde(default, deserialize_with = "crate::sidebar_field")]
-	premium_progress_bar_enabled: model::Patch<bool>,
+	pub(crate) premium_progress_bar_enabled: model::Patch<bool>,
 	#[serde(
 		default,
 		rename = "features",
 		deserialize_with = "crate::boost_goal::features_mask"
 	)]
-	features_mask: model::Patch<u32>,
+	pub(crate) features_mask: model::Patch<u32>,
 	#[serde(default)]
-	default_message_notifications: model::Patch<u8>,
+	pub(crate) default_message_notifications: model::Patch<u8>,
 	#[serde(default, borrow)]
-	stickers: Option<&'a RawValue>,
-	id: model::Id,
+	pub(crate) stickers: Option<&'a RawValue>,
+	pub(crate) id: model::Id,
 	#[serde(default, borrow)]
-	emojis: Option<&'a RawValue>,
+	pub(crate) emojis: Option<&'a RawValue>,
 	#[serde(default)]
-	properties: Option<crate::GuildProperties>,
+	pub(crate) properties: Option<crate::GuildProperties>,
 	#[serde(default)]
-	icon: model::Patch<String>,
+	pub(crate) icon: model::Patch<String>,
 	#[serde(default)]
-	name: model::Patch<String>,
+	pub(crate) name: model::Patch<String>,
 	#[serde(default)]
-	channels: Lossy<ChannelDto, MAX_ENTRIES>,
+	pub(crate) channels: Lossy<ChannelDto, MAX_ENTRIES>,
 	#[serde(default)]
-	threads: Lossy<ChannelDto, MAX_ENTRIES>,
+	pub(crate) threads: Lossy<ChannelDto, MAX_ENTRIES>,
 	#[serde(default)]
-	roles: Lossy<crate::RoleDto, MAX_ENTRIES>,
+	pub(crate) roles: Lossy<crate::RoleDto, MAX_ENTRIES>,
 	#[serde(default)]
-	voice_states: Lossy<crate::VoiceStateDto, MAX_ENTRIES, true>,
+	pub(crate) voice_states: Lossy<crate::VoiceStateDto, MAX_ENTRIES, true>,
 	#[serde(default)]
-	members: crate::lossy::VoiceMembers<MAX_ENTRIES, true>,
+	pub(crate) members: crate::lossy::VoiceMembers<MAX_ENTRIES, true>,
 	#[serde(default)]
-	guild_scheduled_events:
+	pub(crate) guild_scheduled_events:
 		Lossy<crate::GuildScheduledEventSummaryDto, { model::community::MAX_EVENTS }>,
 }
 #[derive(Default)]
-struct Guilds {
-	items: Vec<crate::GuildDto>,
-	emojis: bool,
-	stickers: bool,
+pub(crate) struct Guilds {
+	pub(crate) items: Vec<crate::GuildDto>,
+	pub(crate) emojis: bool,
+	pub(crate) stickers: bool,
 	/// Anything inside a guild, or a whole guild, was dropped.
-	skipped: bool,
+	pub(crate) skipped: bool,
 	/// Array positions of guilds that could not be decoded at all.
-	dropped: Vec<usize>,
+	pub(crate) dropped: Vec<usize>,
 }
 impl<'de> Deserialize<'de> for Guilds {
 	fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {

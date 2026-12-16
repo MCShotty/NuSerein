@@ -6,6 +6,7 @@ use discord_api::{
 	rpc::Metadata,
 };
 use discord_protocol::rpc::{self, Activity, Request};
+#[cfg(test)]
 use eframe::egui;
 use futures_util::{SinkExt, StreamExt};
 use model::{
@@ -129,7 +130,7 @@ pub async fn run(
 	activity: watch::Sender<Option<Activity>>,
 	report: watch::Sender<Detection>,
 	invites: mpsc::Sender<String>,
-	ctx: egui::Context,
+	ctx: crate::connection::UiWake,
 	user: User,
 	api: Arc<discord_api::DiscordApi>,
 ) {
@@ -201,7 +202,7 @@ async fn run_enabled<F, Fut>(
 	mut enabled: watch::Receiver<bool>,
 	activity: &watch::Sender<Option<Activity>>,
 	report: &watch::Sender<Detection>,
-	ctx: &egui::Context,
+	ctx: &crate::connection::UiWake,
 	start: F,
 ) where
 	F: Fn() -> Fut,
@@ -257,7 +258,7 @@ async fn listen<A: Applications>(
 	activity: &watch::Sender<Option<Activity>>,
 	report: &watch::Sender<Detection>,
 	invites: &mpsc::Sender<String>,
-	ctx: &egui::Context,
+	ctx: &crate::connection::UiWake,
 	user: &User,
 	service: &A,
 	registered: &Registered,
@@ -371,7 +372,7 @@ fn publish(
 	scanned: &Option<Activity>,
 	activity: &watch::Sender<Option<Activity>>,
 	report: &watch::Sender<Detection>,
-	ctx: &egui::Context,
+	ctx: &crate::connection::UiWake,
 ) {
 	let latest = values
 		.iter()
@@ -799,7 +800,7 @@ async fn scan<A: Applications>(
 	send: mpsc::Sender<Option<Activity>>,
 	mut registered: watch::Receiver<Vec<RegisteredGame>>,
 	report: watch::Sender<Option<RunningGame>>,
-	ctx: egui::Context,
+	ctx: crate::connection::UiWake,
 ) {
 	// A failed list download still leaves the user's own games detectable.
 	let games = Index::new(&detectable(&service).await.unwrap_or_default());
@@ -1460,7 +1461,7 @@ mod tests {
 			&Some(scanned.clone()),
 			&activity,
 			&report,
-			&egui::Context::default(),
+			&crate::connection::UiWake::from_context(egui::Context::default()),
 		);
 		assert_eq!(*activity.borrow(), Some(scanned.clone()));
 		// A connected client knows more than a process name and always wins.
@@ -1476,7 +1477,7 @@ mod tests {
 			&Some(scanned.clone()),
 			&activity,
 			&report,
-			&egui::Context::default(),
+			&crate::connection::UiWake::from_context(egui::Context::default()),
 		);
 		assert_eq!(*activity.borrow(), Some(connected));
 		values[0] = None;
@@ -1485,7 +1486,7 @@ mod tests {
 			&Some(scanned.clone()),
 			&activity,
 			&report,
-			&egui::Context::default(),
+			&crate::connection::UiWake::from_context(egui::Context::default()),
 		);
 		assert_eq!(*activity.borrow(), Some(scanned));
 
@@ -1506,7 +1507,7 @@ mod tests {
 				&None,
 				&activity,
 				&report,
-				&egui::Context::default(),
+				&crate::connection::UiWake::from_context(egui::Context::default()),
 			);
 			assert_eq!(*activity.borrow(), Some(second));
 			values[1] = None;
@@ -1515,7 +1516,7 @@ mod tests {
 				&None,
 				&activity,
 				&report,
-				&egui::Context::default(),
+				&crate::connection::UiWake::from_context(egui::Context::default()),
 			);
 			assert_eq!(*activity.borrow(), Some(first));
 			let first = values[0].as_mut().unwrap();
@@ -1530,7 +1531,7 @@ mod tests {
 				&None,
 				&activity,
 				&report,
-				&egui::Context::default(),
+				&crate::connection::UiWake::from_context(egui::Context::default()),
 			);
 			let display = report.borrow().as_ref().unwrap().clone().unwrap();
 			assert!(display.valid());
@@ -1550,7 +1551,7 @@ mod tests {
 				&None,
 				&activity,
 				&report,
-				&egui::Context::default(),
+				&crate::connection::UiWake::from_context(egui::Context::default()),
 			);
 			assert!(activity.borrow().is_none());
 			assert_eq!(*report.borrow(), Ok(None));
@@ -1576,7 +1577,7 @@ mod tests {
 				receiver,
 				&activity,
 				&report,
-				&egui::Context::default(),
+				&crate::connection::UiWake::from_context(egui::Context::default()),
 				|| async {
 					count.fetch_add(1, Ordering::SeqCst);
 					let _running = Running(count.clone());
@@ -1725,7 +1726,7 @@ mod tests {
 		let round = Arc::new(AtomicUsize::new(0));
 		let round_clone = round.clone();
 		let worker = tokio::spawn(async move {
-			let ctx = egui::Context::default();
+			let ctx = crate::connection::UiWake::from_context(egui::Context::default());
 			run_enabled(enabled_rx, &activity, &report, &ctx, || {
 				let invite_tx = invite_tx.clone();
 				let id = round_clone.fetch_add(1, Ordering::SeqCst) + 1;

@@ -4,6 +4,54 @@ Recent synthetic/offline measurements are workload-specific. They do not establi
 performance, universal device results or application-wide memory bounds. The older upstream PR screenshot,
 log and per-run evidence archive has been removed; the summaries below retain the useful results.
 
+## Startup latency (`04415f2` baseline → `perf/optimize-startup`)
+
+Compared clean `main` baseline `04415f2` (`startup_bench` SHA-256 `f4a101c5`, `startup_memory` SHA-256
+`2a995145`) with `perf/optimize-startup` (`startup_bench` SHA-256 `e1232d49`, `startup_memory` SHA-256
+`5e4f6460`, `ready_bench` SHA-256 `40d12d09`) on Linux 6.18.65 x86_64 (2 vCPU Intel Xeon @ 2.30 GHz,
+7.8 GiB RAM) using locked Rust 1.98.1 (`rustc 1.98.1 (48a229cea 2026-09-01)`) release builds
+(`opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `strip = "symbols"`), pinned to CPU 0
+(`taskset -c 0`) with 1 warmup and `n = 15` alternating measured samples per metric.
+
+| Metric / method | Baseline (`04415f2`) | `perf/optimize-startup` | Delta |
+| --- | ---: | ---: | ---: |
+| SQLite startup open + settings read (end-to-end launch: baseline `double_open_startup` → patched `single_open_startup`, `taskset -c 0`, `n = 15`) | 41.855 ms (40.345–44.836) | 1.304 ms (1.202–2.338) | −40.551 ms (−96.9%, 32.1× faster) |
+| Isolated single `LocalStore::open` + settings read (`single_open_startup`, `taskset -c 0`, `n = 15`) | 21.932 ms (20.479–24.767) | 1.304 ms (1.202–2.338) | −20.628 ms (−94.1%, 16.8× faster) |
+| Cold `CacheBudget::maintain` over 5,000 synthetic cached files (warm Linux tmpfs, `n = 15`) | 13.578 ms (11.347–14.663) synchronous in `Cache::start()` | Deferred to 5 s idle tick (0 ms blocking startup; 13.154 ms when run) | Moved off blocking launch path |
+| UI-thread icon atlas + brand install (`icons_install` → `icons_install_predecoded`, `taskset -c 0`, `n = 15`) | 4.110 ms (3.791–6.580) | 0.001 ms (0.001–0.009) | −4.109 ms (−99.98% off UI thread) |
+| UI-thread cold Fluent i18n first lookup (`i18n_cold_load` → `i18n_preloaded_load`, `taskset -c 0`, `n = 15`) | 4.117 ms (3.869–4.419) | 0.004 ms (0.003–0.004) | −4.113 ms (−99.90% off UI thread) |
+| Large synthetic `READY` decode (2.31 MiB: 100 guilds, 4,000 channels, 2,000 roles, 24,000 overwrites; legacy 3-pass → `Envelope::project`, `taskset -c 0`, `n = 15`) | 111.719 ms (103.749–123.145) | 56.128 ms (48.343–74.123) | −55.592 ms (−49.8%, 1.99× faster) |
+| Large synthetic `READY_SUPPLEMENTAL` decode (0.28 MiB: 100 guilds, 4,000 member entries; legacy 2-pass → `supplemental_with_permissions`, `taskset -c 0`, `n = 15`) | 10.191 ms (9.493–13.760) | 6.437 ms (6.041–9.020) | −3.754 ms (−36.8%, 1.58× faster) |
+| Regression guard: `settled_font_frames` (2,000 frames, `taskset -c 0`, `n = 15`) | 50.123 ms (48.079–51.881) | 49.853 ms (48.902–55.179) | −0.270 ms (−0.5%, overlapping ranges) |
+| Linux release executable (`dist/serein`, SHA-256 `6450ade0`, local `CARGO_PROFILE_RELEASE_LTO=thin` smoke) | Unmeasured locally (`v1.2.0` CI fat-LTO `.deb` 145,103,764 B) | 112,435,448 B | Debian smoke passed (328 files) |
+| Linux installed payload (`dpkg-deb --fsys-tarfile`, 328 files, local thin-LTO smoke) | Unmeasured locally | 242,749,440 B (237,021 KiB Installed-Size) | — |
+| Linux compressed `.deb` (`dist/serein_1.2.0-1_amd64.deb`, SHA-256 `4d0a9f37`, local thin-LTO smoke) | Unmeasured locally | 145,755,456 B | — |
+
+Key startup and closed-to-home-screen changes: Windows MSVC `/DELAYLOAD` for the five directly imported
+FFmpeg DLLs (and transitive `openh264.dll`, deferring ~10.7 MB of DLL load/Defender scan until video
+decode or encode runs); read-only `schema_stamp` + `PRAGMA schema_version` fast path in
+`LocalStore::initialize()` (self-healing on any DDL change) combined with single-open `LocalStore`
+reuse from `main()` into `Cache::start_with_store()`; deferred cold disk-cache crawls in `Cache` and
+`avatars::open_disks_deferred()` (preserving write-time cap/retention enforcement); lazy `gpu_video`
+WGSL shader and render-pipeline compilation on first video upload; single Windows application icon PNG
+decode; pre-`eframe` overlap of Tokio runtime creation, OS credential lookup, icon PNG decode, Fluent
+catalog parse, and—when `extensions::proxy_plugins_empty()` unlocks `ApiProxy::Direct`—launching
+`Connection::start_early` directly from the credential worker (via atomic `EarlyConnect` handoff and
+`UiWake` deferred repaint flushing) while `winit`/`wgpu` initializes the window and shaders; parallel
+speculative Gateway dial + `HELLO` (`wss://gateway.discord.gg/`) overlapped with concurrent `reqwest`
+client construction, `DiscordApi::bootstrap()` (`GET /users/@me` + `GET /gateway`), and
+`GET /users/@me/settings-proto/1` (never sending `IDENTIFY` until `BootstrapOutcome::Ready` confirms
+the account and authoritative gateway URL, with tightened `PresenceGate` grace 600 ms cached / 1,500 ms
+uncached); cached and pre-warmed default `rustls::ClientConfig` in vendored `tokio-tungstenite`;
+single-pass `READY` (`Envelope::project`) and `READY_SUPPLEMENTAL` (`supplemental_with_permissions`)
+projections with direct overwrite streaming and per-element fault-isolation fallbacks; and a 10 s
+initial delay on automatic release update checks. Local unmodified fat-LTO `cargo xtask package` was
+OOM-killed on this 7.8 GiB RAM VM (`rustc` peak ~12 GiB RSS+swap with `debug = "line-tables-only"`), so
+local `.deb` smoke used `CARGO_PROFILE_RELEASE_LTO=thin` while native CI verifies unmodified fat-LTO
+packaging across Linux, Windows x64/ARM64, and macOS ARM64. Windows cold process launch, Defender scan
+latency, DX12 swapchain setup, OS keyring latency, and live Discord RTT are unmeasured in this Linux
+environment.
+
 ## Streaming and application capture pipeline (`6c40d7c` baseline → `perf/optimize-capture-streaming`)
 
 Compared clean `main` baseline `6c40d7c` with `perf/optimize-capture-streaming` on Linux 6.18.65 x86_64

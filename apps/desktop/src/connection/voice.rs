@@ -1,5 +1,5 @@
 //! Call signaling, recipient and takeover fences.
-use super::{Arc, BTreeMap, ConfirmationFailure, Event, Mutex, egui, mpsc, watch};
+use super::{Arc, BTreeMap, ConfirmationFailure, Event, Mutex, mpsc, watch};
 
 // Separate revisions retain interruptions even when a fast Resume coalesces the online watch.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -575,7 +575,7 @@ pub(super) fn report_confirmation_failure(
 	generation: u64,
 	event: client_core::voice::Event,
 	owner: Option<(model::Id, u64, bool)>,
-	wake: &egui::Context,
+	wake: &super::UiWake,
 ) {
 	let client_core::voice::Event::SessionConfirmationFailed {
 		channel,
