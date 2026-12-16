@@ -4145,10 +4145,11 @@ mod tests {
 			for shape in shapes {
 				crate::test_ui::logical_text(&shape.shape, &mut items);
 			}
-			// Find the header breadcrumb ("ideas") near y < 48.
+			// Find the header breadcrumb ("ideas") in the central pane (past the 72px rail
+			// + 240px sidebar; Windows renders a 36px custom title bar above the header).
 			back_pos = items
 				.into_iter()
-				.find(|(s, r)| s == "ideas" && r.center().y < 48.0)
+				.find(|(s, r)| s == "ideas" && r.center().x > 312.0 && r.center().y < 100.0)
 				.map(|(_, r)| r.center());
 		});
 		let back_pos = back_pos.expect("parent forum back breadcrumb in post header");
