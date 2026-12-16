@@ -104,7 +104,7 @@ impl ServerMenu {
 			.add_enabled_ui(enabled, |ui| {
 				menu_row(
 					ui,
-					icons::Icon::Plus,
+					icons::Icon::Folder,
 					"channel-menu-context-create-category",
 					design::palette(ui).text,
 				)
@@ -175,14 +175,15 @@ impl ServerMenu {
 		let available =
 			state.hides_muted_channels(guild).is_some() && (state.demo || state.gateway_connected);
 		if ui
-			.add_enabled(
-				available,
-				egui::Checkbox::new(
+			.add_enabled_ui(available, |ui| {
+				menu_toggle_row(
+					ui,
+					icons::Icon::EyeSlash,
+					"channel-menu-sidebar-context-hide-muted-channels",
 					&mut hide,
-					crate::i18n::translate("channel-menu-sidebar-context-hide-muted-channels"),
-				),
-			)
-			.changed()
+				)
+			})
+			.inner
 		{
 			self.channel_preferences_requested =
 				Some((guild, client_core::channel_actions::Action::HideMuted(hide)));
@@ -192,15 +193,15 @@ impl ServerMenu {
 	pub fn show_all_item(&mut self, ui: &mut egui::Ui, state: &State, guild: Id) {
 		let mut show_all = state.personally_shows_all_channels(guild);
 		if ui
-			.add_enabled(
-				state.personal_channel_controls_available(guild),
-				egui::Checkbox::new(
+			.add_enabled_ui(state.personal_channel_controls_available(guild), |ui| {
+				menu_toggle_row(
+					ui,
+					icons::Icon::Hash,
+					"browse-channels-show-all",
 					&mut show_all,
-					crate::i18n::translate("browse-channels-show-all"),
-				),
-			)
-			.changed()
-			&& let Some(action) = state.personal_show_all_change(guild, show_all)
+				)
+			})
+			.inner && let Some(action) = state.personal_show_all_change(guild, show_all)
 		{
 			self.channel_preferences_requested = Some((guild, action));
 			ui.close();
@@ -249,9 +250,7 @@ impl ServerMenu {
 					));
 					ui.close();
 				}
-			} else if let Some(mute) =
-				crate::server_notifications::mute_menu(ui, "guild-folders-mute-folder")
-			{
+			} else if let Some(mute) = mute_submenu_row(ui, "guild-folders-mute-folder") {
 				self.folder_mute_requested = Some((state.generation, eligible, mute));
 				ui.close();
 			}
@@ -279,7 +278,7 @@ impl ServerMenu {
 		if state.guild(guild).is_some()
 			&& menu_row(
 				ui,
-				icons::Icon::Check,
+				icons::Icon::Bookmark,
 				"community-guide",
 				design::palette(ui).text,
 			)
@@ -371,7 +370,7 @@ impl ServerMenu {
 				));
 				ui.close();
 			}
-			if let Some(mute) = crate::server_notifications::mute_menu(ui, "qol-mute-server") {
+			if let Some(mute) = mute_submenu_row(ui, "qol-mute-server") {
 				self.mute_requested = Some((state.generation, guild, mute));
 				ui.close();
 			}
@@ -479,10 +478,15 @@ impl ServerMenu {
 	/// Both server menus use the same actionable destination or disabled explanation.
 	pub fn invite_item(&mut self, ui: &mut egui::Ui, state: &mut State, guild: Id) -> bool {
 		let Some(channel) = state.invite_channel(guild) else {
-			ui.add_enabled(
-				false,
-				egui::Button::new(crate::i18n::translate("server-menu-header-create-invite")),
-			)
+			ui.add_enabled_ui(false, |ui| {
+				menu_row(
+					ui,
+					icons::Icon::AddPeople,
+					"server-menu-header-create-invite",
+					design::palette(ui).accent,
+				)
+			})
+			.inner
 			.on_disabled_hover_text(crate::i18n::translate(
 				"server-invite-picker-no-eligible-channel",
 			));
@@ -621,60 +625,55 @@ impl ServerMenu {
 				)
 			});
 			egui::Popup::menu(&button)
-				.frame(
-					egui::Frame::popup(ui.style())
-						.fill(colors.chat)
-						.inner_margin(6)
-						.corner_radius(8),
-				)
+				.frame(popup_frame(ui.ctx()))
 				.show(|ui| {
-					ui.set_width(232.0);
-					ui.spacing_mut().item_spacing.y = 1.0;
-					ui.spacing_mut().interact_size.y = 22.0;
-					let available = !state.server_action_pending()
-						&& !state.server_invite_pending()
-						&& (state.demo || state.gateway_connected);
-					self.read_item(ui, state, guild);
-					ui.separator();
-					self.boost_item(ui, state, guild);
-					self.invite_item(ui, state, guild);
-					self.settings_item(ui, state, guild);
-					self.create_channel_item(ui, state, guild);
-					self.create_category_item(ui, state, guild);
-					self.create_event_item(ui, state, guild);
-					ui.separator();
-					self.guide_item(ui, state, guild);
-					self.force_sync_item(ui, state, guild);
-					if menu_row(
-						ui,
-						icons::Icon::Compass,
-						"browse-channels-title",
-						colors.text,
-					)
-					.clicked()
-					{
-						self.browse_requested = Some(guild);
-						ui.close();
-					}
-					self.show_all_item(ui, state, guild);
-					self.hide_muted_item(ui, state, guild);
-					ui.separator();
-					self.notifications_item(ui, state, guild);
-					self.mute_item(ui, state, guild);
-					self.privacy_item(ui, state, guild);
-					self.profile_item(ui, state, guild);
-					ui.separator();
-					self.copy_id_item(ui, guild);
-					self.leave_item(ui, state, guild);
-					if !available {
-						ui.small(crate::i18n::translate_if_key(
-							if state.server_action_pending() {
-								"server-menu-header-a-server-action-is-in-progress"
-							} else {
-								"server-menu-header-reconnect-to-manage-this-server"
-							},
-						));
-					}
+					menu_body(ui, |ui| {
+						let available = !state.server_action_pending()
+							&& !state.server_invite_pending()
+							&& (state.demo || state.gateway_connected);
+						self.read_item(ui, state, guild);
+						menu_separator(ui);
+						self.boost_item(ui, state, guild);
+						self.invite_item(ui, state, guild);
+						self.settings_item(ui, state, guild);
+						self.create_channel_item(ui, state, guild);
+						self.create_category_item(ui, state, guild);
+						self.create_event_item(ui, state, guild);
+						menu_separator(ui);
+						self.guide_item(ui, state, guild);
+						self.force_sync_item(ui, state, guild);
+						if menu_row(
+							ui,
+							icons::Icon::Compass,
+							"browse-channels-title",
+							colors.text,
+						)
+						.clicked()
+						{
+							self.browse_requested = Some(guild);
+							ui.close();
+						}
+						self.show_all_item(ui, state, guild);
+						self.hide_muted_item(ui, state, guild);
+						menu_separator(ui);
+						self.notifications_item(ui, state, guild);
+						self.mute_item(ui, state, guild);
+						self.privacy_item(ui, state, guild);
+						self.profile_item(ui, state, guild);
+						menu_separator(ui);
+						self.copy_id_item(ui, guild);
+						self.leave_item(ui, state, guild);
+						if !available {
+							ui.add_space(4.0);
+							ui.small(crate::i18n::translate_if_key(
+								if state.server_action_pending() {
+									"server-menu-header-a-server-action-is-in-progress"
+								} else {
+									"server-menu-header-reconnect-to-manage-this-server"
+								},
+							));
+						}
+					});
 				});
 			button
 		})
@@ -823,37 +822,285 @@ impl ServerMenu {
 	}
 }
 
-fn menu_row(
+const MENU_ROW_HEIGHT: f32 = 26.0;
+const MENU_FONT_SIZE: f32 = 13.5;
+const MENU_ICON_SIZE: f32 = 16.0;
+const MENU_GAP: f32 = 8.0;
+
+pub(super) fn popup_frame(ctx: &egui::Context) -> egui::Frame {
+	let colors = design::palette_for(ctx);
+	egui::Frame::popup(&ctx.style_of(ctx.theme()))
+		.fill(colors.raised.to_opaque())
+		.stroke(egui::Stroke::new(1.0, colors.border))
+		.corner_radius(design::RADIUS_OVERLAY)
+		.inner_margin(6)
+}
+
+pub(super) fn menu_body<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+	let width = design::clamped_popup_width(ui.ctx(), 240.0);
+	// Default egui floating areas cap height at 400pt; expand to the viewport
+	// before ScrollArea decides its contents need clipping.
+	let max_height = (ui.ctx().content_rect().height() - 24.0).max(120.0);
+	ui.set_width(width);
+	ui.set_max_height(max_height);
+	ui.spacing_mut().interact_size.y = MENU_ROW_HEIGHT;
+	ui.spacing_mut().item_spacing.y = 1.0;
+	ui.spacing_mut().button_padding = egui::vec2(8.0, 3.0);
+	egui::ScrollArea::vertical()
+		.max_height(max_height)
+		.show(ui, |ui| {
+			crate::scroll::claim_wheel_content(ui);
+			ui.set_width(ui.available_width());
+			add(ui)
+		})
+		.inner
+}
+
+pub(super) fn menu_separator(ui: &mut egui::Ui) {
+	let colors = design::palette(ui);
+	let (rect, _) =
+		ui.allocate_exact_size(egui::vec2(ui.available_width(), 9.0), egui::Sense::hover());
+	ui.painter().hline(
+		(rect.left() + 6.0)..=(rect.right() - 6.0),
+		rect.center().y,
+		egui::Stroke::new(1.0, colors.border.gamma_multiply(0.75)),
+	);
+}
+
+pub(super) fn menu_row(
 	ui: &mut egui::Ui,
 	icon: icons::Icon,
 	label: &str,
 	color: egui::Color32,
 ) -> egui::Response {
 	let label = crate::i18n::translate_if_key(label);
+	let enabled = ui.is_enabled();
 	ui.scope(|ui| {
-		ui.spacing_mut().button_padding = egui::vec2(28.0, 1.0);
-		ui.spacing_mut().interact_size.y = 22.0;
-		let response = ui.add_sized(
-			[ui.available_width(), 22.0],
-			egui::Button::new(())
-				.left_text(design::medium(ui, &label, 13.0).color(color))
+		ui.spacing_mut().interact_size.y = MENU_ROW_HEIGHT;
+		ui.spacing_mut().button_padding = egui::vec2(8.0, 3.0);
+		ui.visuals_mut().widgets.hovered.bg_stroke = egui::Stroke::NONE;
+		ui.visuals_mut().widgets.active.bg_stroke = egui::Stroke::NONE;
+		let response = ui.add(
+			egui::Button::new((
+				icons::atom(icon, MENU_ICON_SIZE, color),
+				design::medium(ui, &label, MENU_FONT_SIZE).color(color),
+				egui::Atom::grow(),
+			))
+			.gap(MENU_GAP)
+			.wrap_mode(egui::TextWrapMode::Truncate)
+			.min_size(egui::vec2(ui.available_width(), MENU_ROW_HEIGHT))
+			.frame_when_inactive(false)
+			.corner_radius(design::RADIUS_CONTROL),
+		);
+		if enabled && response.hovered() {
+			ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+		}
+		design::focus_outline(ui, &response, design::RADIUS_CONTROL);
+		response.accessible_name(label)
+	})
+	.inner
+}
+
+fn menu_toggle_row(ui: &mut egui::Ui, icon: icons::Icon, label: &str, checked: &mut bool) -> bool {
+	let label = crate::i18n::translate_if_key(label);
+	let colors = design::palette(ui);
+	let enabled = ui.is_enabled();
+	let is_checked = *checked;
+	let checkbox = egui::Atom::paint(egui::Vec2::splat(16.0), move |ui, args| {
+		let rect = args.rect;
+		let radius = 4.0;
+		if is_checked {
+			ui.painter().rect_filled(rect, radius, colors.accent);
+			icons::paint(
+				ui.painter(),
+				icons::Icon::Check,
+				rect.shrink(2.5),
+				egui::Color32::WHITE,
+			);
+		} else {
+			ui.painter().rect(
+				rect,
+				radius,
+				egui::Color32::TRANSPARENT,
+				egui::Stroke::new(1.5, colors.muted),
+				egui::StrokeKind::Inside,
+			);
+		}
+	});
+	let response = ui
+		.scope(|ui| {
+			ui.spacing_mut().interact_size.y = MENU_ROW_HEIGHT;
+			ui.spacing_mut().button_padding = egui::vec2(8.0, 3.0);
+			ui.visuals_mut().widgets.hovered.bg_stroke = egui::Stroke::NONE;
+			ui.visuals_mut().widgets.active.bg_stroke = egui::Stroke::NONE;
+			let response = ui.add(
+				egui::Button::new((
+					icons::atom(icon, MENU_ICON_SIZE, colors.text),
+					design::medium(ui, &label, MENU_FONT_SIZE).color(colors.text),
+					egui::Atom::grow(),
+					checkbox,
+				))
+				.gap(MENU_GAP)
+				.wrap_mode(egui::TextWrapMode::Truncate)
+				.min_size(egui::vec2(ui.available_width(), MENU_ROW_HEIGHT))
 				.frame_when_inactive(false)
-				.corner_radius(4),
+				.corner_radius(design::RADIUS_CONTROL),
+			);
+			if enabled && response.hovered() {
+				ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+			}
+			design::focus_outline(ui, &response, design::RADIUS_CONTROL);
+			response.widget_info(|| {
+				egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, is_checked, &label)
+			});
+			response.accessible_name(label)
+		})
+		.inner;
+	if response.clicked() {
+		*checked = !*checked;
+		true
+	} else {
+		false
+	}
+}
+
+fn muted_bell_atom(color: egui::Color32, open: bool) -> egui::Atom<'static> {
+	egui::Atom::paint(egui::Vec2::splat(MENU_ICON_SIZE), move |ui, args| {
+		let rect = args.rect;
+		let colors = design::palette(ui);
+		let hovered = ui
+			.ctx()
+			.pointer_hover_pos()
+			.is_some_and(|pos| pos.y >= rect.top() - 6.0 && pos.y <= rect.bottom() + 6.0);
+		let surface = if open {
+			colors.selected.to_opaque()
+		} else if hovered {
+			colors.hover.to_opaque()
+		} else {
+			colors.raised.to_opaque()
+		};
+		icons::paint(ui.painter(), icons::Icon::Bell, rect, color);
+		let a = rect.left_top() + egui::vec2(2.0, 2.0);
+		let b = rect.right_bottom() - egui::vec2(2.0, 2.0);
+		ui.painter()
+			.line_segment([a, b], egui::Stroke::new(3.0, surface));
+		ui.painter()
+			.line_segment([a, b], egui::Stroke::new(1.6, color));
+	})
+}
+
+fn menu_submenu_atom_row<R>(
+	ui: &mut egui::Ui,
+	icon: impl FnOnce(bool) -> egui::Atom<'static>,
+	label: &str,
+	color: egui::Color32,
+	content: impl FnOnce(&mut egui::Ui) -> R,
+) -> Option<R> {
+	let label = crate::i18n::translate_if_key(label);
+	let colors = design::palette(ui);
+	let enabled = ui.is_enabled();
+	let response = ui
+		.scope(|ui| {
+			let my_id = ui.next_auto_id();
+			let open = egui::containers::menu::MenuState::from_ui(ui, |state, _| {
+				state.open_item == Some(egui::containers::menu::SubMenu::id_from_widget_id(my_id))
+			});
+			let inactive = ui.style().visuals.widgets.inactive;
+			ui.visuals_mut().widgets.hovered.bg_stroke = egui::Stroke::NONE;
+			ui.visuals_mut().widgets.active.bg_stroke = egui::Stroke::NONE;
+			if open {
+				let mut open_visuals = ui.style().visuals.widgets.open;
+				open_visuals.bg_stroke = egui::Stroke::NONE;
+				ui.style_mut().visuals.widgets.inactive = open_visuals;
+			}
+			ui.spacing_mut().interact_size.y = MENU_ROW_HEIGHT;
+			ui.spacing_mut().button_padding = egui::vec2(8.0, 3.0);
+			let response = ui.add(
+				egui::Button::new((
+					icon(open),
+					design::medium(ui, &label, MENU_FONT_SIZE).color(color),
+					egui::Atom::grow(),
+					icons::atom(icons::Icon::ChevronRight, 14.0, colors.muted),
+				))
+				.gap(MENU_GAP)
+				.wrap_mode(egui::TextWrapMode::Truncate)
+				.min_size(egui::vec2(ui.available_width(), MENU_ROW_HEIGHT))
+				.frame_when_inactive(open)
+				.corner_radius(design::RADIUS_CONTROL),
+			);
+			ui.style_mut().visuals.widgets.inactive = inactive;
+			if enabled && response.hovered() {
+				ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+			}
+			design::focus_outline(ui, &response, design::RADIUS_CONTROL);
+			response.accessible_name(label)
+		})
+		.inner;
+	egui::containers::menu::SubMenu::new()
+		.show(ui, &response, content)
+		.map(|inner| inner.inner)
+}
+
+pub(super) fn menu_submenu_row<R>(
+	ui: &mut egui::Ui,
+	icon: icons::Icon,
+	label: &str,
+	color: egui::Color32,
+	content: impl FnOnce(&mut egui::Ui) -> R,
+) -> Option<R> {
+	menu_submenu_atom_row(
+		ui,
+		move |_| icons::atom(icon, MENU_ICON_SIZE, color),
+		label,
+		color,
+		content,
+	)
+}
+
+fn mute_submenu_row(ui: &mut egui::Ui, label: &str) -> Option<client_core::channel_actions::Mute> {
+	let colors = design::palette(ui);
+	menu_submenu_atom_row(
+		ui,
+		move |open| muted_bell_atom(colors.text, open),
+		label,
+		colors.text,
+		crate::server_notifications::mute_duration_items,
+	)
+	.flatten()
+}
+
+pub(super) fn plain_menu_row(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
+	let label = crate::i18n::translate_if_key(label);
+	let colors = design::palette(ui);
+	let enabled = ui.is_enabled();
+	let tint = if selected {
+		colors.text_strong
+	} else {
+		colors.text
+	};
+	ui.scope(|ui| {
+		ui.spacing_mut().interact_size.y = MENU_ROW_HEIGHT;
+		ui.spacing_mut().button_padding = egui::vec2(10.0, 3.0);
+		ui.visuals_mut().widgets.hovered.bg_stroke = egui::Stroke::NONE;
+		ui.visuals_mut().widgets.active.bg_stroke = egui::Stroke::NONE;
+		let mut atoms = egui::Atoms::default();
+		atoms.push_right(design::medium(ui, &label, MENU_FONT_SIZE).color(tint));
+		atoms.push_right(egui::Atom::grow());
+		if selected {
+			atoms.push_right(icons::atom(icons::Icon::Check, 14.0, colors.accent));
+		}
+		let response = ui.add(
+			egui::Button::new(atoms)
+				.gap(MENU_GAP)
+				.wrap_mode(egui::TextWrapMode::Truncate)
+				.min_size(egui::vec2(ui.available_width(), MENU_ROW_HEIGHT))
+				.frame_when_inactive(false)
+				.corner_radius(design::RADIUS_CONTROL),
 		);
-		icons::paint(
-			ui.painter(),
-			icon,
-			egui::Rect::from_center_size(
-				egui::pos2(response.rect.left() + 14.0, response.rect.center().y),
-				egui::Vec2::splat(15.0),
-			),
-			if ui.is_enabled() {
-				color
-			} else {
-				color.gamma_multiply(0.5)
-			},
-		);
-		design::focus_outline(ui, &response, 4);
+		if enabled && response.hovered() {
+			ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+		}
+		design::focus_outline(ui, &response, design::RADIUS_CONTROL);
 		response.accessible_name(label)
 	})
 	.inner
@@ -1137,6 +1384,65 @@ mod tests {
 				frame(&ctx, width, &mut menu, &mut state, vec![], &mut commands);
 				assert!(menu.dialog.is_none(), "old account dialogs close");
 			}
+		}
+	}
+
+	#[test]
+	fn server_menu_rows_toggles_and_mute_submenu_share_alignment_and_typography() {
+		let ctx = egui::Context::default();
+		design::apply(&ctx);
+		let mut state = test_support::chat_demo_state();
+		let mut menu = ServerMenu::default();
+		let mut commands = Vec::new();
+		let (trigger, _) = frame(&ctx, 800.0, &mut menu, &mut state, vec![], &mut commands);
+		for pressed in [true, false] {
+			frame(
+				&ctx,
+				800.0,
+				&mut menu,
+				&mut state,
+				pointer(trigger.rect.center(), pressed),
+				&mut commands,
+			);
+		}
+		let (_, text) = frame(&ctx, 800.0, &mut menu, &mut state, vec![], &mut commands);
+		let required = [
+			"Mark As Read",
+			"Server Boosts",
+			"Browse Channels",
+			"Show All Channels",
+			"Hide Muted Channels",
+			"Notification Settings",
+			"Mute Server",
+			"Privacy Settings",
+			"Edit Per-Server Profile",
+			"Copy Server ID",
+		];
+		let rects: Vec<_> = required
+			.iter()
+			.map(|name| {
+				(
+					*name,
+					text.iter()
+						.find(|(label, _)| label == name)
+						.unwrap_or_else(|| panic!("missing menu row {name:?} in {text:?}"))
+						.1,
+				)
+			})
+			.collect();
+		let baseline_x = rects[0].1.left();
+		let baseline_h = rects[0].1.height();
+		for (name, rect) in &rects {
+			assert!(
+				(rect.left() - baseline_x).abs() <= 0.5,
+				"menu row {name:?} misaligned horizontally: left={:.2} vs baseline={baseline_x:.2}",
+				rect.left()
+			);
+			assert!(
+				(rect.height() - baseline_h).abs() <= 2.0,
+				"menu row {name:?} mismatched font height: height={:.2} vs baseline={baseline_h:.2}",
+				rect.height()
+			);
 		}
 	}
 }
