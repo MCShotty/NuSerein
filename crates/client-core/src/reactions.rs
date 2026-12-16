@@ -235,27 +235,78 @@ pub enum Event {
 pub const REACTION_USER_PAGE: usize = 100;
 pub const MAX_REACTION_USERS: usize = 1_000;
 pub const MAX_REACTION_USER_BYTES: usize = 256 * 1024;
+pub const MAX_PENDING_REACTION_OPS: usize = 16;
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct ReactionReactor {
+	pub user: User,
+	pub burst: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReactorStream {
+	pub loading: bool,
+	pub exhausted: bool,
+	pub after: Option<Id>,
+	request: Option<u64>,
+	pub error: Option<&'static str>,
+}
 
 pub struct ReactionUsers {
 	pub channel: Id,
 	pub message: Id,
 	pub emoji: ReactionEmoji,
-	pub burst: bool,
-	pub users: Vec<User>,
-	pub loading: bool,
-	pub exhausted: bool,
+	pub normal: ReactorStream,
+	pub burst: ReactorStream,
+	pub users: Vec<ReactionReactor>,
 	pub open: bool,
-	pub error: Option<&'static str>,
 	bytes: usize,
-	request: u64,
 }
+impl ReactionUsers {
+	pub fn loading(&self) -> bool {
+		self.normal.loading || self.burst.loading
+	}
+	pub fn exhausted(&self) -> bool {
+		self.normal.exhausted && self.burst.exhausted
+	}
+	pub fn error(&self) -> Option<&'static str> {
+		self.normal.error.or(self.burst.error)
+	}
+}
+
+enum ReactionWriteOp {
+	Set {
+		emoji: ReactionEmoji,
+		add: bool,
+		burst: bool,
+	},
+	RemoveAll {
+		before: Vec<Reaction>,
+	},
+	RemoveEmoji {
+		before: Vec<Reaction>,
+	},
+	RemoveUser {
+		emoji: ReactionEmoji,
+		removed: Option<ReactionReactor>,
+	},
+}
+
+struct InFlightWrite {
+	message: Id,
+	request: u64,
+	forum_post: bool,
+	echoed: bool,
+	op: ReactionWriteOp,
+}
+
 #[derive(Default)]
 pub struct Reactions {
 	dirty: BTreeSet<Id>,
+	touched_during_history: BTreeSet<Id>,
 	read: Option<(Id, u64)>,
+	in_flight: std::collections::VecDeque<InFlightWrite>,
 	pub writing: Option<(Id, u64)>,
-	// One bounded reaction list before/after the single in-flight write.
-	preview: Option<(Id, Vec<Reaction>, Vec<Reaction>)>,
 	sequence: u64,
 	pub users: Option<ReactionUsers>,
 }
@@ -267,24 +318,44 @@ impl Reactions {
 	}
 	pub fn reset(&mut self) {
 		self.dirty.clear();
+		self.touched_during_history.clear();
 		self.read = None;
+		self.in_flight.clear();
 		self.writing = None;
-		self.preview = None;
 		self.users = None;
 		self.sequence = self.sequence.wrapping_add(1);
 	}
+	pub fn clear_history_touches(&mut self) {
+		self.touched_during_history.clear();
+	}
 	pub fn busy(&self) -> bool {
-		self.writing.is_some() || self.preview.is_some()
+		self.in_flight.len() >= MAX_PENDING_REACTION_OPS
+			|| (self.in_flight.is_empty() && self.writing.is_some())
+	}
+	pub fn has_pending_write(&self, message: Id) -> bool {
+		self.in_flight
+			.iter()
+			.any(|entry| !entry.forum_post && entry.message == message)
+	}
+	pub fn pending_count(&self) -> usize {
+		self.in_flight.len()
 	}
 	pub fn display<'a>(&'a self, message: &'a model::Message) -> Option<&'a [Reaction]> {
-		self.preview
-			.as_ref()
-			.filter(|(id, _, _)| *id == message.id)
-			.map(|(_, _, after)| after.as_slice())
-			.or(message.reactions.as_deref())
+		message.reactions.as_deref()
 	}
 	pub fn invalidated(&self, id: Id) -> bool {
 		self.dirty.contains(&id) || self.read.is_some_and(|(message, _)| message == id)
+	}
+	pub fn preserve_on_history(&self, id: Id) -> bool {
+		self.invalidated(id)
+			|| self.touched_during_history.contains(&id)
+			|| self.has_pending_write(id)
+	}
+	fn sync_writing_head(&mut self) {
+		self.writing = self
+			.in_flight
+			.front()
+			.map(|entry| (entry.message, entry.request));
 	}
 }
 impl State {
@@ -298,7 +369,7 @@ impl State {
 			&& !self.timeline.is_deleted(message)
 			&& self.timeline.get(message).is_some_and(|m| {
 				m.channel == channel
-					&& !m.ephemeral && m.reactions.as_ref().is_some_and(|r| !r.is_empty())
+					&& !m.ephemeral && self.reactions.display(m).is_some_and(|r| !r.is_empty())
 			}) && self.permission(channel, model::permissions::MANAGE_MESSAGES) == Some(true)
 	}
 	pub fn request_reaction_users(
@@ -306,85 +377,129 @@ impl State {
 		message: Id,
 		emoji: ReactionEmoji,
 		open: bool,
-	) -> Option<crate::Command> {
-		self.request_reaction_users_typed(message, emoji, false, open)
-	}
-	pub fn request_reaction_users_typed(
-		&mut self,
-		message: Id,
-		emoji: ReactionEmoji,
-		burst: bool,
-		open: bool,
-	) -> Option<crate::Command> {
+	) -> Vec<crate::Command> {
 		if self.auth != AuthState::Authenticated
 			|| !self.gateway_connected
 			|| self.freshness != Freshness::Fresh
 			|| !emoji.valid()
 			|| emoji.name.is_none()
 		{
-			return None;
+			return Vec::new();
 		}
-		let channel = self.selected?;
-		let source = self.timeline.get(message)?;
-		if !self.can_read_history(channel)
-			|| source.channel != channel
-			|| !source
-				.reactions
-				.as_ref()?
-				.iter()
-				.any(|reaction| reaction.emoji.same(&emoji))
-		{
-			return None;
+		let Some(channel) = self.selected else {
+			return Vec::new();
+		};
+		let Some(source) = self.timeline.get(message) else {
+			return Vec::new();
+		};
+		if !self.can_read_history(channel) || source.channel != channel {
+			return Vec::new();
 		}
+		let Some(reaction) = self
+			.reactions
+			.display(source)
+			.and_then(|list| list.iter().find(|r| r.emoji.same(&emoji)))
+			.cloned()
+		else {
+			return Vec::new();
+		};
 		if let Some(details) = &mut self.reactions.users
 			&& details.message == message
 			&& details.emoji.same(&emoji)
-			&& details.burst == burst
 		{
 			details.open |= open;
-			return None;
+			return Vec::new();
 		}
-		self.reactions.sequence = self.reactions.sequence.wrapping_add(1);
-		let request = self.reactions.sequence;
+		let has_normal = reaction.normal_count() > 0 || !reaction.has_burst();
+		let has_burst = reaction.burst_count() > 0;
+		let mut commands = Vec::with_capacity(2);
+		let mut normal = ReactorStream {
+			exhausted: !has_normal,
+			..ReactorStream::default()
+		};
+		let mut burst = ReactorStream {
+			exhausted: !has_burst,
+			..ReactorStream::default()
+		};
+		if has_normal {
+			self.reactions.sequence = self.reactions.sequence.wrapping_add(1);
+			let request = self.reactions.sequence;
+			normal.loading = true;
+			normal.request = Some(request);
+			commands.push(crate::Command::Reactions(Command::Users {
+				channel,
+				message,
+				emoji: emoji.clone(),
+				burst: false,
+				after: None,
+				request,
+			}));
+		}
+		if has_burst {
+			self.reactions.sequence = self.reactions.sequence.wrapping_add(1);
+			let request = self.reactions.sequence;
+			burst.loading = true;
+			burst.request = Some(request);
+			commands.push(crate::Command::Reactions(Command::Users {
+				channel,
+				message,
+				emoji: emoji.clone(),
+				burst: true,
+				after: None,
+				request,
+			}));
+		}
 		self.reactions.users = Some(ReactionUsers {
 			channel,
 			message,
-			emoji: emoji.clone(),
+			emoji,
+			normal,
 			burst,
 			users: Vec::new(),
-			loading: true,
-			exhausted: false,
 			open,
-			error: None,
 			bytes: 0,
-			request,
 		});
-		Some(crate::Command::Reactions(Command::Users {
-			channel,
-			message,
-			emoji,
-			burst,
-			after: None,
-			request,
-		}))
+		commands
 	}
-	pub fn next_reaction_users_page(&mut self) -> Option<crate::Command> {
-		let details = self.reactions.users.as_mut()?;
-		if details.loading || details.exhausted || details.users.len() >= MAX_REACTION_USERS {
-			return None;
+	pub fn next_reaction_users_page(&mut self) -> Vec<crate::Command> {
+		let Some(details) = self.reactions.users.as_mut() else {
+			return Vec::new();
+		};
+		if details.users.len() >= MAX_REACTION_USERS {
+			return Vec::new();
 		}
-		details.loading = true;
-		details.error = None;
-		self.reactions.sequence = self.reactions.sequence.wrapping_add(1);
-		details.request = self.reactions.sequence;
-		Some(crate::Command::Reactions(Command::Users {
-			channel: details.channel,
-			message: details.message,
-			emoji: details.emoji.clone(),
-			burst: details.burst,
-			after: details.users.last().map(|user| user.id),
-			request: details.request,
-		}))
+		let mut commands = Vec::with_capacity(2);
+		if !details.normal.loading && !details.normal.exhausted {
+			self.reactions.sequence = self.reactions.sequence.wrapping_add(1);
+			let request = self.reactions.sequence;
+			details.normal.loading = true;
+			details.normal.error = None;
+			details.normal.request = Some(request);
+			commands.push(crate::Command::Reactions(Command::Users {
+				channel: details.channel,
+				message: details.message,
+				emoji: details.emoji.clone(),
+				burst: false,
+				after: details.normal.after,
+				request,
+			}));
+		}
+		if !details.burst.loading && !details.burst.exhausted {
+			self.reactions.sequence = self.reactions.sequence.wrapping_add(1);
+			let request = self.reactions.sequence;
+			details.burst.loading = true;
+			details.burst.error = None;
+			details.burst.request = Some(request);
+			commands.push(crate::Command::Reactions(Command::Users {
+				channel: details.channel,
+				message: details.message,
+				emoji: details.emoji.clone(),
+				burst: true,
+				after: details.burst.after,
+				request,
+			}));
+		}
+		commands
 	}
 	pub fn close_reaction_users(&mut self) {
 		self.reactions.users = None;
@@ -393,14 +508,14 @@ impl State {
 		&mut self,
 		channel: Id,
 		message: Id,
+		changed_emoji: Option<&ReactionEmoji>,
 		update: impl Fn(&mut Vec<Reaction>) -> Result<(), &'static str>,
 	) -> Result<(), &'static str> {
-		if self
-			.reactions
-			.users
-			.as_ref()
-			.is_some_and(|details| details.message == message && !details.open)
-		{
+		if self.reactions.users.as_ref().is_some_and(|details| {
+			details.message == message
+				&& !details.open
+				&& changed_emoji.is_none_or(|emoji| details.emoji.same(emoji))
+		}) {
 			self.reactions.users = None;
 		}
 		if self.selected != Some(channel)
@@ -410,36 +525,26 @@ impl State {
 		{
 			return Ok(());
 		}
-		let preview = self
-			.reactions
-			.preview
-			.as_ref()
-			.filter(|(id, _, _)| *id == message);
-		let known = self
-			.timeline
-			.get(message)
-			.and_then(|m| m.reactions.as_ref())
-			.or_else(|| preview.map(|(_, before, _)| before));
-		let Some(mut values) = known.cloned() else {
+		let Some(mut values) = self.timeline.get(message).and_then(|m| m.reactions.clone()) else {
 			// A delta cannot reconstruct a missing snapshot. Keep the bounded readback.
 			self.refresh_reactions(message);
 			return Ok(());
 		};
-		update(&mut values)?;
-		let mut preview = preview.cloned();
-		if let Some((_, before, after)) = &mut preview {
-			update(before)?;
-			update(after)?;
-		}
-		// Keep the existing coalesced verification: a snapshot can already include a
-		// delayed Gateway event. Paint the delta now, never an empty loading row.
-		if !self.queue_reaction_read(message) {
+		if update(&mut values).is_err() {
+			// Corrupted or out-of-range delta: reconcile via one bounded readback.
+			self.refresh_reactions(message);
 			return Ok(());
 		}
-		self.timeline.set_reactions(message, Some(values))?;
-		if let Some(preview) = preview {
-			self.reactions.preview = Some(preview);
+		if self.history_pending
+			&& self.reactions.touched_during_history.len() < session_cache::MAX_MUTATIONS
+		{
+			self.reactions.touched_during_history.insert(message);
 		}
+		if self.reactions.read.is_some_and(|(id, _)| id == message) {
+			// An older readback is in flight; mark dirty so its stale snapshot won't clobber this delta.
+			self.queue_reaction_read(message);
+		}
+		self.timeline.set_reactions(message, Some(values))?;
 		self.revision += 1;
 		Ok(())
 	}
@@ -463,21 +568,12 @@ impl State {
 		true
 	}
 	pub fn next_reaction_read(&mut self) -> Option<crate::Command> {
-		if self.reactions.writing.is_none()
-			&& self
-				.reactions
-				.preview
-				.as_ref()
-				.is_some_and(|(id, _, _)| self.timeline.get(*id).is_none())
-		{
-			self.reactions.preview = None;
-		}
 		if self.auth != AuthState::Authenticated
 			|| !self.gateway_connected
 			|| self.freshness != Freshness::Fresh
 			|| self.history_pending
 			|| self.reactions.read.is_some()
-			|| self.reactions.writing.is_some()
+			|| !self.reactions.in_flight.is_empty()
 		{
 			return None;
 		}
@@ -509,8 +605,8 @@ impl State {
 			"This reaction is unavailable with the current access or pending action";
 		if !emoji.valid()
 			|| emoji.name.is_none()
-			|| self.reactions.writing.is_some()
-			|| self.reactions.preview.is_some()
+			|| self.reactions.busy()
+			|| self.reactions.has_pending_write(message)
 			|| self.timeline.is_deleted(message)
 			|| !self.can_react(message, Some(&emoji), add)
 		{
@@ -519,7 +615,7 @@ impl State {
 		let reactions = self
 			.timeline
 			.get(message)
-			.and_then(|message| message.reactions.as_ref())
+			.and_then(|message| self.reactions.display(message))
 			.ok_or(UNAVAILABLE)?;
 		if reactions
 			.iter()
@@ -556,8 +652,7 @@ impl State {
 		if self.auth != AuthState::Authenticated
 			|| !self.gateway_connected
 			|| self.freshness != Freshness::Fresh
-			|| self.reactions.writing.is_some()
-			|| self.reactions.preview.is_some()
+			|| self.reactions.busy()
 			|| !emoji.valid()
 			|| emoji.name.is_none()
 		{
@@ -577,58 +672,35 @@ impl State {
 		if !self.can_react(message, Some(&emoji), add) {
 			return None;
 		}
-		let before = reactions.clone();
-		let mut after = before.clone();
-		if let Some(reaction) = after.iter_mut().find(|r| r.emoji.same(&emoji)) {
-			let had_details = reaction.count_details.normal > 0 || reaction.count_details.burst > 0;
-			let normal = reaction.normal_count();
-			let burst_count = reaction.burst_count();
-			reaction.count = if add {
-				reaction.count.checked_add(1)?
-			} else {
-				reaction.count.saturating_sub(1)
-			};
-			if burst {
-				reaction.me_burst = add;
-				if had_details || add {
-					reaction.count_details.normal = normal;
-					reaction.count_details.burst = if add {
-						burst_count.saturating_add(1)
-					} else {
-						burst_count.saturating_sub(1)
-					};
-				}
-			} else {
-				reaction.me = add;
-				if had_details {
-					reaction.count_details.normal = if add {
-						normal.saturating_add(1)
-					} else {
-						normal.saturating_sub(1)
-					};
-					reaction.count_details.burst = burst_count;
-				}
-			}
-		} else {
-			after.push(Reaction {
-				emoji: emoji.clone(),
-				count: 1,
-				me: !burst,
-				me_burst: burst,
-				count_details: model::ReactionCountDetails {
-					normal: u32::from(!burst),
-					burst: u32::from(burst),
-				},
-				burst_colors: Vec::new(),
-			});
+		let mut after = reactions.clone();
+		apply_optimistic_toggle(&mut after, &emoji, add, burst)?;
+		if self.timeline.set_reactions(message, Some(after)).is_err() {
+			return None;
 		}
-		after.retain(|r| r.count > 0);
-		self.reactions.cancel_read();
-		self.reactions.preview = Some((message, before, after));
+		if self.history_pending
+			&& self.reactions.touched_during_history.len() < session_cache::MAX_MUTATIONS
+		{
+			self.reactions.touched_during_history.insert(message);
+		}
+		if self.reactions.read.is_some_and(|(id, _)| id == message) {
+			self.reactions.read = None;
+		}
+		self.reactions.dirty.remove(&message);
 		self.revision += 1;
 		self.reactions.sequence = self.reactions.sequence.wrapping_add(1);
 		let request = self.reactions.sequence;
-		self.reactions.writing = Some((message, request));
+		self.reactions.in_flight.push_back(InFlightWrite {
+			message,
+			request,
+			forum_post: false,
+			echoed: false,
+			op: ReactionWriteOp::Set {
+				emoji: emoji.clone(),
+				add,
+				burst,
+			},
+		});
+		self.reactions.sync_writing_head();
 		Some(crate::Command::Reactions(Command::Set {
 			channel,
 			message,
@@ -654,7 +726,7 @@ impl State {
 		if !self.demo
 			&& (self.auth != AuthState::Authenticated
 				|| !self.gateway_connected
-				|| self.reactions.writing.is_some())
+				|| self.reactions.busy())
 		{
 			return None;
 		}
@@ -672,42 +744,27 @@ impl State {
 		if add && self.permission(post, model::permissions::ADD_REACTIONS) != Some(true) {
 			return None;
 		}
-		let mut after = before.clone();
-		if let Some(reaction) = after.iter_mut().find(|r| r.emoji.same(&emoji)) {
-			reaction.count = if add {
-				reaction.count.checked_add(1)?
-			} else {
-				reaction.count.saturating_sub(1)
-			};
-			reaction.me = add;
-			reaction.count_details.normal = if add {
-				reaction.count_details.normal.saturating_add(1)
-			} else {
-				reaction.count_details.normal.saturating_sub(1)
-			};
-		} else {
-			after.push(Reaction {
-				emoji: emoji.clone(),
-				count: 1,
-				me: true,
-				me_burst: false,
-				count_details: model::ReactionCountDetails {
-					normal: 1,
-					burst: 0,
-				},
-				burst_colors: Vec::new(),
-			});
-		}
-		after.retain(|r| r.count > 0);
-		self.posts.set_preview_reactions(post, after.clone());
+		let mut after = before;
+		apply_optimistic_toggle(&mut after, &emoji, add, false)?;
+		self.posts.set_preview_reactions(post, after);
 		self.revision += 1;
 		if self.demo {
 			return None;
 		}
-		self.reactions.preview = Some((post, before, after));
 		self.reactions.sequence = self.reactions.sequence.wrapping_add(1);
 		let request = self.reactions.sequence;
-		self.reactions.writing = Some((post, request));
+		self.reactions.in_flight.push_back(InFlightWrite {
+			message: post,
+			request,
+			forum_post: true,
+			echoed: false,
+			op: ReactionWriteOp::Set {
+				emoji: emoji.clone(),
+				add,
+				burst: false,
+			},
+		});
+		self.reactions.sync_writing_head();
 		Some(crate::Command::Reactions(Command::Set {
 			channel: post,
 			message: post,
@@ -719,22 +776,33 @@ impl State {
 	}
 	pub fn prepare_remove_all_reactions(&mut self, message: Id) -> Option<crate::Command> {
 		let channel = self.selected?;
-		if self.reactions.writing.is_some()
-			|| self.reactions.preview.is_some()
-			|| !self.can_manage_reactions(channel, message)
-		{
+		if self.reactions.busy() || !self.can_manage_reactions(channel, message) {
 			return None;
 		}
 		let before = self.timeline.get(message)?.reactions.clone()?;
 		if before.is_empty() {
 			return None;
 		}
+		if self
+			.timeline
+			.set_reactions(message, Some(Vec::new()))
+			.is_err()
+		{
+			return None;
+		}
 		self.reactions.cancel_read();
-		self.reactions.preview = Some((message, before, Vec::new()));
+		self.reactions.dirty.remove(&message);
 		self.revision += 1;
 		self.reactions.sequence = self.reactions.sequence.wrapping_add(1);
 		let request = self.reactions.sequence;
-		self.reactions.writing = Some((message, request));
+		self.reactions.in_flight.push_back(InFlightWrite {
+			message,
+			request,
+			forum_post: false,
+			echoed: false,
+			op: ReactionWriteOp::RemoveAll { before },
+		});
+		self.reactions.sync_writing_head();
 		Some(crate::Command::Reactions(Command::RemoveAll {
 			channel,
 			message,
@@ -747,8 +815,7 @@ impl State {
 		emoji: ReactionEmoji,
 	) -> Option<crate::Command> {
 		let channel = self.selected?;
-		if self.reactions.writing.is_some()
-			|| self.reactions.preview.is_some()
+		if self.reactions.busy()
 			|| !emoji.valid()
 			|| emoji.name.is_none()
 			|| !self.can_manage_reactions(channel, message)
@@ -761,12 +828,22 @@ impl State {
 		}
 		let mut after = before.clone();
 		after.retain(|r| !r.emoji.same(&emoji));
+		if self.timeline.set_reactions(message, Some(after)).is_err() {
+			return None;
+		}
 		self.reactions.cancel_read();
-		self.reactions.preview = Some((message, before, after));
+		self.reactions.dirty.remove(&message);
 		self.revision += 1;
 		self.reactions.sequence = self.reactions.sequence.wrapping_add(1);
 		let request = self.reactions.sequence;
-		self.reactions.writing = Some((message, request));
+		self.reactions.in_flight.push_back(InFlightWrite {
+			message,
+			request,
+			forum_post: false,
+			echoed: false,
+			op: ReactionWriteOp::RemoveEmoji { before },
+		});
+		self.reactions.sync_writing_head();
 		Some(crate::Command::Reactions(Command::RemoveEmoji {
 			channel,
 			message,
@@ -782,8 +859,7 @@ impl State {
 	) -> Option<crate::Command> {
 		let channel = self.selected?;
 		if user.0 == 0
-			|| self.reactions.writing.is_some()
-			|| self.reactions.preview.is_some()
+			|| self.reactions.busy()
 			|| !emoji.valid()
 			|| emoji.name.is_none()
 			|| !self.can_manage_reactions(channel, message)
@@ -794,16 +870,30 @@ impl State {
 		if !before.iter().any(|r| r.emoji.same(&emoji)) {
 			return None;
 		}
+		let mut removed = None;
 		if let Some(details) = self.reactions.users.as_mut()
 			&& details.message == message
 			&& details.emoji.same(&emoji)
+			&& let Some(pos) = details.users.iter().position(|r| r.user.id == user)
 		{
-			details.users.retain(|u| u.id != user);
+			let reactor = details.users.remove(pos);
+			let bytes = reactor_bytes(&reactor);
+			details.bytes = details.bytes.saturating_sub(bytes);
+			removed = Some(reactor);
 		}
-		self.reactions.cancel_read();
 		self.reactions.sequence = self.reactions.sequence.wrapping_add(1);
 		let request = self.reactions.sequence;
-		self.reactions.writing = Some((message, request));
+		self.reactions.in_flight.push_back(InFlightWrite {
+			message,
+			request,
+			forum_post: false,
+			echoed: false,
+			op: ReactionWriteOp::RemoveUser {
+				emoji: emoji.clone(),
+				removed,
+			},
+		});
+		self.reactions.sync_writing_head();
 		Some(crate::Command::Reactions(Command::RemoveUser {
 			channel,
 			message,
@@ -827,7 +917,31 @@ impl State {
 					return Err("Invalid reaction delta");
 				}
 				let own = self.user.as_ref().is_some_and(|me| me.id == user);
-				self.update_reactions(channel, message, |values| {
+				if own {
+					let mut matched_in_flight = false;
+					for entry in &mut self.reactions.in_flight {
+						if !entry.forum_post
+							&& entry.message == message
+							&& let ReactionWriteOp::Set {
+								emoji: op_emoji,
+								add: op_add,
+								burst: op_burst,
+							} = &entry.op && op_emoji.same(&emoji)
+							&& *op_burst == burst
+						{
+							matched_in_flight = true;
+							if *op_add == add {
+								entry.echoed = true;
+							}
+						}
+					}
+					if matched_in_flight {
+						// Our optimistic timeline already reflects the latest local click for this
+						// `(message, emoji, burst)`; ignore intermediate echoes until writes settle.
+						return Ok(());
+					}
+				}
+				self.update_reactions(channel, message, Some(&emoji), |values| {
 					apply_delta(values, &emoji, own, add, burst, &burst_colors)
 				})?;
 			}
@@ -839,7 +953,7 @@ impl State {
 				if emoji.as_ref().is_some_and(|e| !e.valid()) {
 					return Err("Invalid reaction emoji");
 				}
-				self.update_reactions(channel, message, |values| {
+				self.update_reactions(channel, message, emoji.as_ref(), |values| {
 					values.retain(|r| emoji.as_ref().is_some_and(|e| !r.emoji.same(e)));
 					Ok(())
 				})?;
@@ -871,28 +985,15 @@ impl State {
 					return Ok(());
 				}
 				match result {
-					Ok(reactions) if !self.reactions.dirty.contains(&message) => {
+					Ok(reactions)
+						if !self.reactions.dirty.contains(&message)
+							&& !self.reactions.has_pending_write(message) =>
+					{
 						self.timeline.set_reactions(message, Some(reactions))?;
-						if self
-							.reactions
-							.preview
-							.as_ref()
-							.is_some_and(|(id, _, _)| *id == message)
-						{
-							self.reactions.preview = None;
-						}
+						self.revision += 1;
 					}
-					Ok(_) => {} // A newer invalidation schedules one fresh read, never an old snapshot.
+					Ok(_) => {} // A newer invalidation or local write supersedes this older snapshot.
 					Err(failure) => {
-						if self
-							.reactions
-							.preview
-							.as_ref()
-							.is_some_and(|(id, _, _)| *id == message)
-							&& let Some((_, _, after)) = self.reactions.preview.take()
-						{
-							self.timeline.set_reactions(message, Some(after))?;
-						}
 						self.reactions.dirty.remove(&message); // No retry storm on a rejected read.
 						self.status = if self
 							.timeline
@@ -928,37 +1029,87 @@ impl State {
 						.is_some_and(|parent| {
 							self.selected == Some(parent) && self.is_forum(parent)
 						});
-				if (self.selected != Some(channel) && !forum_post)
-					|| self.reactions.writing != Some((message, request))
-				{
+				let Some(pos) = self
+					.reactions
+					.in_flight
+					.iter()
+					.position(|entry| entry.message == message && entry.request == request)
+				else {
+					return Ok(());
+				};
+				if self.selected != Some(channel) && !forum_post {
 					return Ok(());
 				}
-				self.reactions.writing = None;
+				let entry = self.reactions.in_flight.remove(pos).unwrap();
+				self.reactions.sync_writing_head();
 				match result {
 					Ok(()) => {
-						if forum_post {
-							self.reactions.preview = None;
-						} else {
-							self.refresh_reactions(message);
-						}
+						// Optimistic reaction state is already committed in `self.timeline` /
+						// `self.posts`; no readback round-trip or `reactions = None` wipe needed.
 					}
 					Err(failure) => {
-						let before = self.reactions.preview.take().map(|(_, before, _)| before);
-						if forum_post {
-							if let Some(before) = before {
-								self.posts.set_preview_reactions(channel, before);
+						if entry.forum_post {
+							if !entry.echoed
+								&& let ReactionWriteOp::Set { emoji, add, burst } = entry.op
+							{
+								let mut current = self
+									.posts
+									.preview_reactions(channel)
+									.unwrap_or_default()
+									.to_vec();
+								if apply_delta(&mut current, &emoji, true, !add, burst, &[]).is_ok()
+								{
+									self.posts.set_preview_reactions(channel, current);
+								}
 							}
 						} else if failure == Failure::Ambiguous {
-							// A timed-out write may have succeeded. Read back; never repeat the write.
+							// A timed-out write may have succeeded. Read back once; never repeat the write.
 							self.refresh_reactions(message);
-						} else if let Some(before) = before
-							&& !self.reactions.dirty.contains(&message)
-							&& self
-								.timeline
-								.get(message)
-								.is_some_and(|m| m.reactions.is_none())
-						{
-							self.timeline.set_reactions(message, Some(before))?;
+						} else if !entry.echoed {
+							match entry.op {
+								ReactionWriteOp::Set { emoji, add, burst } => {
+									let superseded = self.reactions.in_flight.iter().any(|other| {
+										!other.forum_post
+											&& other.message == message && matches!(
+											&other.op,
+											ReactionWriteOp::Set { emoji: e, burst: b, .. }
+												if e.same(&emoji) && *b == burst
+										)
+									});
+									if !superseded
+										&& let Some(mut current) = self
+											.timeline
+											.get(message)
+											.and_then(|m| m.reactions.clone())
+									{
+										if apply_delta(&mut current, &emoji, true, !add, burst, &[])
+											.is_ok()
+										{
+											let _ =
+												self.timeline.set_reactions(message, Some(current));
+										} else {
+											self.refresh_reactions(message);
+										}
+									}
+								}
+								ReactionWriteOp::RemoveAll { before }
+								| ReactionWriteOp::RemoveEmoji { before } => {
+									if !self.reactions.dirty.contains(&message) {
+										let _ = self.timeline.set_reactions(message, Some(before));
+									}
+								}
+								ReactionWriteOp::RemoveUser {
+									emoji,
+									removed: Some(reactor),
+								} => {
+									if let Some(details) = self.reactions.users.as_mut()
+										&& details.message == message && details.emoji.same(&emoji)
+									{
+										merge_reactor(details, reactor, true);
+									}
+								}
+								ReactionWriteOp::RemoveUser { removed: None, .. } => {}
+							}
 						}
 						self.revision += 1;
 						self.status = failure.label();
@@ -982,12 +1133,19 @@ impl State {
 				if details.channel != channel
 					|| details.message != message
 					|| !details.emoji.same(&emoji)
-					|| details.burst != burst
-					|| details.request != request
 				{
 					return Ok(());
 				}
-				details.loading = false;
+				let stream = if burst {
+					&mut details.burst
+				} else {
+					&mut details.normal
+				};
+				if stream.request != Some(request) {
+					return Ok(());
+				}
+				stream.loading = false;
+				stream.request = None;
 				match result {
 					Ok(users) => {
 						if users.len() > REACTION_USER_PAGE
@@ -996,25 +1154,31 @@ impl State {
 							return Err("Invalid reaction users");
 						}
 						let full_page = users.len() == REACTION_USER_PAGE;
+						if let Some(last) = users.last() {
+							stream.after = Some(last.id);
+						}
+						let mixed = details.users.iter().any(|r| r.burst != burst)
+							|| (burst
+								&& (!details.normal.exhausted || details.normal.after.is_some()))
+							|| (!burst
+								&& (!details.burst.exhausted || details.burst.after.is_some()));
+						let mut capped = false;
 						for user in users {
-							if details.users.len() >= MAX_REACTION_USERS {
+							if !merge_reactor(details, ReactionReactor { user, burst }, mixed) {
+								capped = true;
 								break;
 							}
-							if !details.users.iter().any(|known| known.id == user.id) {
-								let bytes = std::mem::size_of::<User>() + user.heap_bytes();
-								if details.bytes.saturating_add(bytes) > MAX_REACTION_USER_BYTES {
-									details.exhausted = true;
-									break;
-								}
-								details.bytes += bytes;
-								details.users.push(user);
-							}
 						}
-						details.exhausted |=
-							!full_page || details.users.len() >= MAX_REACTION_USERS;
+						let stream = if burst {
+							&mut details.burst
+						} else {
+							&mut details.normal
+						};
+						stream.exhausted |=
+							!full_page || capped || details.users.len() >= MAX_REACTION_USERS;
 					}
 					Err(failure) => {
-						details.error = Some(failure.label());
+						stream.error = Some(failure.label());
 						if failure.ends_session() {
 							self.fail(failure);
 						}
@@ -1024,6 +1188,91 @@ impl State {
 		}
 		Ok(())
 	}
+}
+
+fn reactor_bytes(reactor: &ReactionReactor) -> usize {
+	std::mem::size_of::<ReactionReactor>() + reactor.user.heap_bytes()
+}
+
+fn merge_reactor(details: &mut ReactionUsers, reactor: ReactionReactor, sorted: bool) -> bool {
+	if let Some(existing) = details
+		.users
+		.iter_mut()
+		.find(|known| known.user.id == reactor.user.id)
+	{
+		existing.burst |= reactor.burst;
+		return true;
+	}
+	if details.users.len() >= MAX_REACTION_USERS {
+		return false;
+	}
+	let bytes = reactor_bytes(&reactor);
+	if details.bytes.saturating_add(bytes) > MAX_REACTION_USER_BYTES {
+		return false;
+	}
+	details.bytes += bytes;
+	if sorted {
+		let pos = details
+			.users
+			.partition_point(|known| known.user.id < reactor.user.id);
+		details.users.insert(pos, reactor);
+	} else {
+		details.users.push(reactor);
+	}
+	true
+}
+
+fn apply_optimistic_toggle(
+	values: &mut Vec<Reaction>,
+	emoji: &ReactionEmoji,
+	add: bool,
+	burst: bool,
+) -> Option<()> {
+	if let Some(reaction) = values.iter_mut().find(|r| r.emoji.same(emoji)) {
+		let had_details = reaction.count_details.normal > 0 || reaction.count_details.burst > 0;
+		let normal = reaction.normal_count();
+		let burst_count = reaction.burst_count();
+		reaction.count = if add {
+			reaction.count.checked_add(1)?
+		} else {
+			reaction.count.saturating_sub(1)
+		};
+		if burst {
+			reaction.me_burst = add;
+			if had_details || add {
+				reaction.count_details.normal = normal;
+				reaction.count_details.burst = if add {
+					burst_count.saturating_add(1)
+				} else {
+					burst_count.saturating_sub(1)
+				};
+			}
+		} else {
+			reaction.me = add;
+			if had_details {
+				reaction.count_details.normal = if add {
+					normal.saturating_add(1)
+				} else {
+					normal.saturating_sub(1)
+				};
+				reaction.count_details.burst = burst_count;
+			}
+		}
+	} else if add {
+		values.push(Reaction {
+			emoji: emoji.clone(),
+			count: 1,
+			me: !burst,
+			me_burst: burst,
+			count_details: model::ReactionCountDetails {
+				normal: u32::from(!burst),
+				burst: u32::from(burst),
+			},
+			burst_colors: Vec::new(),
+		});
+	}
+	values.retain(|r| r.count > 0);
+	Some(())
 }
 
 fn apply_delta(
@@ -1214,9 +1463,9 @@ mod tests {
 			..State::default()
 		};
 		state.timeline.insert(message, false, false).unwrap();
-		let Some(crate::Command::Reactions(Command::Users { request, .. })) =
-			state.request_reaction_users(id, emoji.clone(), true)
-		else {
+		let commands = state.request_reaction_users(id, emoji.clone(), true);
+		assert_eq!(commands.len(), 1);
+		let crate::Command::Reactions(Command::Users { request, .. }) = commands[0] else {
 			panic!()
 		};
 		let user = |id| User {
@@ -1241,11 +1490,13 @@ mod tests {
 				result: Ok((1..=REACTION_USER_PAGE as u64).map(user).collect()),
 			})
 			.unwrap();
-		let Some(crate::Command::Reactions(Command::Users {
+		let next_commands = state.next_reaction_users_page();
+		assert_eq!(next_commands.len(), 1);
+		let crate::Command::Reactions(Command::Users {
 			after: Some(after),
 			request,
 			..
-		})) = state.next_reaction_users_page()
+		}) = next_commands[0]
 		else {
 			panic!()
 		};
@@ -1262,9 +1513,171 @@ mod tests {
 			.unwrap();
 		let details = state.reactions.users.as_ref().unwrap();
 		assert_eq!(details.users.len(), 101);
-		assert!(details.exhausted && details.open);
+		assert!(details.exhausted() && details.open);
 		state.close_reaction_users();
 		assert!(state.reactions.users.is_none());
+	}
+
+	#[test]
+	fn reaction_users_merges_normal_and_burst_in_order_with_independent_pagination_and_single_request_for_unmixed()
+	 {
+		let mut message = crate::tests::message(10);
+		let channel = message.channel;
+		let id = message.id;
+		let mixed_emoji = ReactionEmoji {
+			id: None,
+			name: Some("🔥".into()),
+		};
+		let plain_emoji = ReactionEmoji {
+			id: None,
+			name: Some("👍".into()),
+		};
+		message.reactions = Some(vec![
+			Reaction {
+				emoji: mixed_emoji.clone(),
+				count: 4,
+				me: false,
+				me_burst: false,
+				count_details: model::ReactionCountDetails {
+					normal: 2,
+					burst: 2,
+				},
+				burst_colors: vec!["#ffaa00".into()],
+			},
+			Reaction {
+				emoji: plain_emoji.clone(),
+				count: 2,
+				me: false,
+				me_burst: false,
+				count_details: model::ReactionCountDetails {
+					normal: 2,
+					burst: 0,
+				},
+				burst_colors: Vec::new(),
+			},
+		]);
+		let mut state = State {
+			selected: Some(channel),
+			user: Some(message.author.clone()),
+			channels: vec![Channel {
+				nsfw: false,
+				last_pin_timestamp: None,
+				topic: None,
+				rate_limit_per_user: 0,
+				user_limit: 0,
+				id: channel,
+				guild: None,
+				parent_id: None,
+				kind: 1,
+				name: "Synthetic".into(),
+				position: 0,
+				recipients: vec![],
+				last_message: None,
+				icon: None,
+				member_list_id: None,
+				tags: None,
+				message_count: None,
+			}],
+			gateway_connected: true,
+			auth: AuthState::Authenticated,
+			freshness: Freshness::Fresh,
+			..State::default()
+		};
+		state.timeline.insert(message, false, false).unwrap();
+		let user = |id| User {
+			member_avatar: None,
+			username: None,
+			primary_guild: None,
+			cosmetics: None,
+			id: Id(id),
+			name: format!("User {id}"),
+			avatar: None,
+			discriminator: 0,
+			kind: Default::default(),
+			webhook: false,
+		};
+		// Unmixed reaction issues only 1 HTTP request and preserves server order verbatim.
+		let plain_cmds = state.request_reaction_users(id, plain_emoji.clone(), true);
+		assert_eq!(plain_cmds.len(), 1);
+		let crate::Command::Reactions(Command::Users {
+			burst: false,
+			request,
+			..
+		}) = plain_cmds[0]
+		else {
+			panic!()
+		};
+		state
+			.apply_reactions(Event::Users {
+				channel,
+				message: id,
+				emoji: plain_emoji,
+				burst: false,
+				request,
+				result: Ok(vec![user(20), user(10)]),
+			})
+			.unwrap();
+		let details = state.reactions.users.as_ref().unwrap();
+		assert_eq!(
+			details.users.iter().map(|r| r.user.id).collect::<Vec<_>>(),
+			vec![Id(20), Id(10)]
+		);
+		assert!(details.exhausted());
+
+		// Mixed reaction issues both type=0 and type=1 in parallel, merges in order, and deduplicates shared users.
+		let mixed_cmds = state.request_reaction_users(id, mixed_emoji.clone(), true);
+		assert_eq!(mixed_cmds.len(), 2);
+		let crate::Command::Reactions(Command::Users {
+			burst: false,
+			request: normal_req,
+			..
+		}) = mixed_cmds[0]
+		else {
+			panic!()
+		};
+		let crate::Command::Reactions(Command::Users {
+			burst: true,
+			request: burst_req,
+			..
+		}) = mixed_cmds[1]
+		else {
+			panic!()
+		};
+		state
+			.apply_reactions(Event::Users {
+				channel,
+				message: id,
+				emoji: mixed_emoji.clone(),
+				burst: true,
+				request: burst_req,
+				result: Ok(vec![user(15), user(30)]),
+			})
+			.unwrap();
+		state
+			.apply_reactions(Event::Users {
+				channel,
+				message: id,
+				emoji: mixed_emoji,
+				burst: false,
+				request: normal_req,
+				result: Ok(vec![user(5), user(15), user(40)]),
+			})
+			.unwrap();
+		let details = state.reactions.users.as_ref().unwrap();
+		assert_eq!(
+			details
+				.users
+				.iter()
+				.map(|r| (r.user.id, r.burst))
+				.collect::<Vec<_>>(),
+			vec![
+				(Id(5), false),
+				(Id(15), true),
+				(Id(30), true),
+				(Id(40), false),
+			]
+		);
+		assert!(details.exhausted());
 	}
 
 	#[test]
@@ -1341,8 +1754,9 @@ mod tests {
 				visible(&state).iter().map(|r| r.count).collect::<Vec<_>>(),
 				[2, 1]
 			);
-			assert!(state.reactions.invalidated(id));
-			// Another user and our own echo update both sides of the optimistic write.
+			// Clean Gateway deltas do not mark the message dirty or force a redundant readback.
+			assert!(!state.reactions.invalidated(id));
+			// Another user and our own echo update cleanly during an optimistic write.
 			let Some(crate::Command::Reactions(Command::Set { request, .. })) =
 				state.prepare_reaction(id, emoji.clone())
 			else {
@@ -1395,6 +1809,12 @@ mod tests {
 					result: Ok(()),
 				})
 				.unwrap();
+			assert!(
+				state.next_reaction_read().is_none(),
+				"Written(Ok) commits optimistically without redundant readback"
+			);
+			// Explicit readback still ignores stale HTTP snapshots superseded by a live delta.
+			assert!(state.queue_reaction_read(id));
 			let Some(crate::Command::Reactions(Command::Read { request, .. })) =
 				state.next_reaction_read()
 			else {
@@ -1454,19 +1874,6 @@ mod tests {
 				state.timeline.get(id).unwrap().content,
 				"Newer history content"
 			);
-			let Some(crate::Command::Reactions(Command::Read { request, .. })) =
-				state.next_reaction_read()
-			else {
-				panic!()
-			};
-			state
-				.apply_reactions(Event::Read {
-					channel,
-					message: id,
-					request,
-					result: Ok(visible(&state)),
-				})
-				.unwrap();
 			state
 				.apply_reactions(Event::Cleared {
 					channel,
@@ -1490,8 +1897,7 @@ mod tests {
 				})
 				.unwrap();
 			assert!(visible(&state).is_empty());
-			assert!(state.reactions.invalidated(id));
-			// A successful write/readback can arrive before our Gateway echo.
+			// A successful write can arrive before our Gateway echo without double-counting.
 			let named = ReactionEmoji {
 				id: None,
 				name: Some("x".into()),
@@ -1509,19 +1915,7 @@ mod tests {
 					result: Ok(()),
 				})
 				.unwrap();
-			let Some(crate::Command::Reactions(Command::Read { request, .. })) =
-				state.next_reaction_read()
-			else {
-				panic!()
-			};
-			state
-				.apply_reactions(Event::Read {
-					channel,
-					message: id,
-					request,
-					result: Ok(visible(&state)),
-				})
-				.unwrap();
+			assert!(state.next_reaction_read().is_none());
 			state
 				.apply_reactions(delta(own, &named, true, false))
 				.unwrap();
@@ -1618,6 +2012,12 @@ mod tests {
 			});
 			assert_eq!(visible(&state), 3);
 			assert!(state.timeline.get(id).unwrap().reactions.is_some());
+			assert!(
+				state.next_reaction_read().is_none(),
+				"ordinary live delta updates in place without triggering an HTTP readback"
+			);
+			// Explicit refresh repairs cross-transport ordering when requested.
+			assert!(state.queue_reaction_read(id));
 			let Some(crate::Command::Reactions(Command::Read {
 				channel: read_channel,
 				message: read_message,

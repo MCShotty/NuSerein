@@ -5,7 +5,7 @@ pub enum Action {
 	Reload,
 	Toggle(ReactionEmoji),
 	ToggleBurst(ReactionEmoji),
-	Inspect(ReactionEmoji, bool, bool),
+	Inspect(ReactionEmoji, bool),
 	AddReaction(egui::Rect, egui::Id),
 	RemoveEmoji(ReactionEmoji),
 	RemoveAll,
@@ -64,43 +64,124 @@ fn summary_name(emoji: &ReactionEmoji) -> String {
 	}
 }
 
-fn reaction_button(
+struct ReactionPill<'a> {
+	emoji: &'a ReactionEmoji,
+	image: Option<egui::Image<'static>>,
+	text: String,
+	sense: egui::Sense,
+	fill: egui::Color32,
+	hover_fill: egui::Color32,
+	stroke: egui::Stroke,
+	hover_stroke: egui::Stroke,
+	selected: bool,
+	burst_dot: Option<egui::Color32>,
+}
+
+impl egui::Widget for ReactionPill<'_> {
+	fn ui(self, ui: &mut egui::Ui) -> egui::Response {
+		use egui::AtomExt as _;
+		let colors = crate::design::palette(ui);
+		let mut atoms = egui::Atoms::default();
+		if let Some(image) = self.image {
+			atoms.push_right(image.atom_max_height_font_size(ui));
+		}
+		atoms.push_right(self.text);
+		let frame = egui::Frame::new()
+			.inner_margin(egui::Margin::symmetric(7, 3))
+			.corner_radius(crate::design::RADIUS_CONTROL)
+			.fill(self.fill)
+			.stroke(self.stroke);
+		// Stamp the per-emoji persistent Id directly onto the WidgetAtom instead of wrapping
+		// in ui.push_id (which creates a child Ui that breaks horizontal_wrapped row wrapping),
+		// and force TextWrapMode::Extend so multi-digit counts never break vertically.
+		let mut allocated = egui::WidgetAtom::new(atoms)
+			.id(ui.make_persistent_id(self.emoji))
+			.sense(self.sense)
+			.wrap_mode(egui::TextWrapMode::Extend)
+			.fallback_font(egui::TextStyle::Button)
+			.gap(5.0)
+			.min_size(egui::vec2(0.0, 28.0))
+			.frame(frame)
+			.allocate(ui);
+		let hot = ui.is_enabled()
+			&& (allocated.response.hovered()
+				|| allocated.response.is_pointer_button_down_on()
+				|| allocated.response.has_focus());
+		if hot {
+			allocated.container.frame.fill = self.hover_fill;
+			allocated.container.frame.stroke = self.hover_stroke;
+		}
+		allocated.container.fallback_text_color = if self.selected || hot {
+			colors.text_strong
+		} else {
+			colors.text
+		};
+		let response = allocated.paint(ui).response;
+		if let Some(dot_color) = self.burst_dot {
+			let dot = egui::pos2(response.rect.right() - 4.5, response.rect.top() + 4.5);
+			ui.painter().circle_filled(dot, 2.5, dot_color);
+		}
+		response
+	}
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reaction_pill<'a>(
 	ctx: &egui::Context,
 	avatars: &mut crate::avatars::Avatars,
-	emoji: &ReactionEmoji,
+	emoji: &'a ReactionEmoji,
 	count: u32,
 	demo: bool,
-) -> egui::Button<'static> {
+	sense: egui::Sense,
+	fill: egui::Color32,
+	hover_fill: egui::Color32,
+	stroke: egui::Stroke,
+	hover_stroke: egui::Stroke,
+	selected: bool,
+	burst_dot: Option<egui::Color32>,
+) -> ReactionPill<'a> {
 	let label = emoji.label();
 	let count = count.to_string();
-	match emoji.id {
+	let (image, text) = match emoji.id {
 		None => {
-			if let Some(image) =
-				crate::emoji::lookup(&label).and_then(|cell| avatars.unicode_image(ctx, cell, 22.0))
+			if let Some(image) = crate::emoji::lookup(&label)
+				.and_then(|cell| avatars.unicode_image(ctx, cell, 22.0))
+				.or_else(|| crate::emoji::image(ctx, &label, 22.0))
 			{
-				egui::Button::image_and_text(image, count).image_tint_follows_text_color(false)
+				(Some(image), count)
 			} else {
-				crate::emoji::button_sized(ctx, &label, count, 22.0)
+				(None, format!("{label} {count}"))
 			}
 		}
 		Some(id) => {
 			let image = avatars
 				.custom_image(ctx, id, 22.0, demo)
 				.unwrap_or_else(|| crate::emoji::blank(ctx, 22.0));
-			egui::Button::image_and_text(image.alt_text(label), count)
-				.image_tint_follows_text_color(false)
+			(Some(image.alt_text(label)), count)
 		}
+	};
+	ReactionPill {
+		emoji,
+		image,
+		text,
+		sense,
+		fill,
+		hover_fill,
+		stroke,
+		hover_stroke,
+		selected,
+		burst_dot,
 	}
 }
 
-/// Height of the pill strip, using the same row size as [`show`].
+/// Height of the pill strip, using the same row/spacing metrics as [`show_with_controls`].
 /// Empty and still-loading counts reserve nothing.
 pub fn estimated_height(ui: &egui::Ui, reactions: Option<&[Reaction]>, width: f32) -> f32 {
 	let Some(reactions) = reactions.filter(|reactions| !reactions.is_empty()) else {
 		return 0.0;
 	};
 	let width = width.max(40.0);
-	let font = egui::FontId::proportional(14.0);
+	let font = egui::FontId::new(13.0, egui::FontFamily::Name("medium".into()));
 	let mut rows = 1u32;
 	let mut used = 0.0_f32;
 	for reaction in reactions {
@@ -113,19 +194,20 @@ pub fn estimated_height(ui: &egui::Ui, reactions: Option<&[Reaction]>, width: f3
 			)
 			.size()
 			.x;
-		let pill = 38.0 + text_width + if reaction.has_burst() { 6.0 } else { 0.0 };
-		if used > 0.0 && used + 4.0 + pill > width {
+		// 22px icon + 5px gap + 14px horizontal padding = 41px chrome.
+		let pill = 41.0 + text_width;
+		if used > 0.0 && used + 5.0 + pill > width {
 			rows += 1;
 			used = pill;
 		} else {
-			used = if used == 0.0 { pill } else { used + 4.0 + pill };
+			used = if used == 0.0 { pill } else { used + 5.0 + pill };
 		}
 	}
-	// Reserve room for the trailing inline `+` Add Reaction pill.
-	if used > 0.0 && used + 4.0 + 34.0 > width {
+	// Reserve room for the trailing inline `+` Add Reaction pill (32px wide).
+	if used > 0.0 && used + 5.0 + 32.0 > width {
 		rows += 1;
 	}
-	6.0 + rows as f32 * 32.0
+	5.0 + rows as f32 * 33.0
 }
 
 #[cfg(test)]
@@ -192,9 +274,6 @@ pub fn show_with_controls(
 			}
 			return;
 		};
-		if writing || refreshing {
-			ui.visuals_mut().disabled_alpha = 1.0;
-		}
 		for reaction in reactions {
 			let has_burst = reaction.has_burst();
 			let burst_only = has_burst && reaction.normal_count() == 0;
@@ -205,14 +284,19 @@ pub fn show_with_controls(
 			} else {
 				format!("{} {}", reaction.emoji.label(), reaction.count)
 			};
-			let button =
-				reaction_button(ui.ctx(), media.0, &reaction.emoji, reaction.count, media.1);
 			let fill = if has_burst {
 				burst_color.gamma_multiply(if reaction.me_burst { 0.28 } else { 0.16 })
 			} else if reaction.me {
 				colors.accent.gamma_multiply(0.16)
 			} else {
 				crate::design::message_card_fill(ui, colors.raised)
+			};
+			let hover_fill = if has_burst {
+				burst_color.gamma_multiply(if reaction.me_burst { 0.34 } else { 0.22 })
+			} else if reaction.me {
+				colors.accent.gamma_multiply(0.24)
+			} else {
+				crate::design::message_card_fill(ui, colors.hover)
 			};
 			let stroke = if has_burst {
 				egui::Stroke::new(
@@ -224,44 +308,61 @@ pub fn show_with_controls(
 			} else {
 				crate::design::message_card_stroke(ui)
 			};
-			let toggle_adds = if burst_only {
-				!reaction.me_burst
+			let hover_stroke = if has_burst {
+				egui::Stroke::new(
+					if reaction.me_burst { 1.5 } else { 1.0 },
+					burst_color.gamma_multiply(if reaction.me_burst { 1.0 } else { 0.85 }),
+				)
+			} else if reaction.me {
+				stroke
+			} else {
+				egui::Stroke::new(1.0, colors.muted)
+			};
+			let toggle_adds = if burst_only && reaction.me_burst {
+				false
 			} else {
 				!reaction.me
 			};
-			let response = ui.add_enabled(
-				!writing
-					&& !refreshing && reaction.emoji.name.is_some()
-					&& can_react(&reaction.emoji, toggle_adds),
-				button
-					.fill(fill)
-					.stroke(stroke)
-					.gap(5.0)
-					.min_size(egui::vec2(0.0, 28.0))
-					.corner_radius(crate::design::RADIUS_CONTROL)
-					.selected(mine),
+			let pill_enabled = !writing
+				&& !refreshing
+				&& reaction.emoji.name.is_some()
+				&& can_react(&reaction.emoji, toggle_adds);
+			// Stable per-emoji ID on ReactionPill prevents pointer-down/up mismatches when earlier
+			// pills change without breaking horizontal_wrapped, and Sense::click_and_drag absorbs
+			// tiny jitter so ScrollArea drag-scroll never steals clicks.
+			let mut response = ui.add_enabled(
+				pill_enabled,
+				reaction_pill(
+					ui.ctx(),
+					media.0,
+					&reaction.emoji,
+					reaction.count,
+					media.1,
+					egui::Sense::click_and_drag(),
+					fill,
+					hover_fill,
+					stroke,
+					hover_stroke,
+					mine,
+					has_burst.then_some(burst_color),
+				),
 			);
-			if has_burst {
-				// Paint a subtle corner sparkle dot distinguishing Super Reactions.
-				let dot = egui::pos2(response.rect.right() - 4.5, response.rect.top() + 4.5);
-				ui.painter().circle_filled(dot, 2.5, burst_color);
+			if pill_enabled {
+				response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
 			}
 			crate::design::focus_outline(ui, &response, crate::design::RADIUS_CONTROL);
 			response.widget_info(|| {
 				egui::WidgetInfo::selected(egui::Role::Button, response.enabled(), mine, &label)
 			});
-			let inspect_burst = burst_only;
-			let matching = details.filter(|value| {
-				value.message == message
-					&& value.emoji.same(&reaction.emoji)
-					&& value.burst == inspect_burst
-			});
-			if enabled && response.contains_pointer() && matching.is_none() && action.is_none() {
-				action = Some(Action::Inspect(
-					reaction.emoji.clone(),
-					inspect_burst,
-					false,
-				));
+			let matching = details
+				.filter(|value| value.message == message && value.emoji.same(&reaction.emoji));
+			let show_tooltip = enabled
+				&& !response.context_menu_opened()
+				&& egui::Tooltip::should_show_tooltip(&response, false);
+			// Only fetch reactor names once the hover tooltip actually activates, never on
+			// frame-0 pointer-down when the user is simply clicking to react.
+			if show_tooltip && matching.is_none() && action.is_none() {
+				action = Some(Action::Inspect(reaction.emoji.clone(), false));
 			}
 			let clicked = response.clicked();
 			let shift = ui.input(|i| i.modifiers.shift);
@@ -269,11 +370,7 @@ pub fn show_with_controls(
 			let mut tooltip = egui::Tooltip::for_widget(&response);
 			tooltip.popup = tooltip
 				.popup
-				.open(
-					enabled
-						&& !response.context_menu_opened()
-						&& egui::Tooltip::should_show_tooltip(&response, false),
-				)
+				.open(show_tooltip)
 				.gap(6.0)
 				.width(width)
 				.interactable(false)
@@ -314,14 +411,9 @@ pub fn show_with_controls(
 						let summary = if let Some(value) = matching
 							&& !value.users.is_empty()
 						{
-							let count = if inspect_burst {
-								reaction.burst_count().max(1)
-							} else {
-								reaction.normal_count().max(1)
-							};
 							let reactors = reacting_names(
-								value.users.iter().map(|user| user.name.as_str()),
-								count,
+								value.users.iter().map(|r| r.user.name.as_str()),
+								reaction.count.max(1),
 							);
 							crate::i18n::translate_args(
 								"reactions-tooltip-reacted-by",
@@ -330,9 +422,9 @@ pub fn show_with_controls(
 									("reactors", &reactors),
 								],
 							)
-						} else if matching.is_some_and(|value| value.error.is_some()) {
+						} else if matching.is_some_and(|value| value.error().is_some()) {
 							crate::i18n::translate("reactions-tooltip-unavailable")
-						} else if matching.is_some_and(|value| !value.loading) {
+						} else if matching.is_some_and(|value| !value.loading()) {
 							crate::i18n::translate(
 								"reactions-show-users-nobody-currently-has-this-reaction",
 							)
@@ -361,62 +453,88 @@ pub fn show_with_controls(
 					});
 				});
 			});
-			response.context_menu(|ui| {
-				if ui
-					.button(crate::i18n::translate(
-						"timeline-message-actions-view-reactions",
-					))
-					.clicked()
-				{
-					action = Some(Action::Inspect(reaction.emoji.clone(), inspect_burst, true));
-					ui.close();
-				}
-				if enabled
-					&& !writing && !refreshing
-					&& reaction.emoji.name.is_some()
-					&& can_react(&reaction.emoji, !reaction.me_burst)
-					&& ui
-						.button(crate::i18n::translate("reactions-super-toggle"))
-						.clicked()
-				{
-					action = Some(Action::ToggleBurst(reaction.emoji.clone()));
-					ui.close();
-				}
-				if can_manage && !writing && !refreshing {
-					ui.separator();
-					if reaction.emoji.name.is_some()
-						&& ui
-							.button(crate::i18n::translate("reactions-remove-emoji"))
-							.clicked()
-					{
-						action = Some(Action::RemoveEmoji(reaction.emoji.clone()));
-						ui.close();
-					}
-					if ui
-						.button(
-							egui::RichText::new(crate::i18n::translate("reactions-remove-all"))
-								.color(colors.danger),
+			egui::Popup::context_menu(&response)
+				.frame(crate::message_menu::frame(ui.ctx()))
+				.show(|ui| {
+					crate::message_menu::content(ui, |ui| {
+						if crate::message_menu::row(
+							ui,
+							"timeline-message-actions-view-reactions",
+							crate::icons::Icon::Smile,
+							true,
+							false,
 						)
 						.clicked()
-					{
-						action = Some(Action::RemoveAll);
-						ui.close();
-					}
-				}
-			});
+						{
+							action = Some(Action::Inspect(reaction.emoji.clone(), true));
+							ui.close();
+						}
+						if enabled
+							&& !writing && !refreshing
+							&& reaction.emoji.name.is_some()
+							&& can_react(&reaction.emoji, !reaction.me_burst)
+							&& crate::message_menu::row(
+								ui,
+								"reactions-super-toggle",
+								crate::icons::Icon::Sparkle,
+								true,
+								false,
+							)
+							.clicked()
+						{
+							action = Some(Action::ToggleBurst(reaction.emoji.clone()));
+							ui.close();
+						}
+						if can_manage && !writing && !refreshing {
+							crate::message_menu::separator(ui);
+							if reaction.emoji.name.is_some()
+								&& crate::message_menu::row(
+									ui,
+									"reactions-remove-emoji",
+									crate::icons::Icon::Trash,
+									true,
+									false,
+								)
+								.clicked()
+							{
+								action = Some(Action::RemoveEmoji(reaction.emoji.clone()));
+								ui.close();
+							}
+							if crate::message_menu::row(
+								ui,
+								"reactions-remove-all",
+								crate::icons::Icon::Trash,
+								true,
+								true,
+							)
+							.clicked()
+							{
+								action = Some(Action::RemoveAll);
+								ui.close();
+							}
+						}
+					});
+				});
 			if clicked {
-				if burst_only || shift {
+				if shift || (burst_only && reaction.me_burst) {
 					action = Some(Action::ToggleBurst(reaction.emoji.clone()));
 				} else {
 					action = Some(Action::Toggle(reaction.emoji.clone()));
 				}
 			}
 		}
-		if can_open_picker && !writing && !refreshing {
+		if can_open_picker {
 			let label = crate::i18n::translate("reactions-add-inline");
-			let (rect, response) =
-				ui.allocate_exact_size(egui::vec2(32.0, 28.0), egui::Sense::click());
-			let hot = response.hovered() || response.has_focus();
+			let add_enabled = !writing && !refreshing;
+			let (rect, response) = ui.allocate_exact_size(
+				egui::vec2(32.0, 28.0),
+				if add_enabled {
+					egui::Sense::click_and_drag()
+				} else {
+					egui::Sense::hover()
+				},
+			);
+			let hot = add_enabled && (response.hovered() || response.has_focus());
 			ui.painter().rect(
 				rect,
 				crate::design::RADIUS_CONTROL,
@@ -442,11 +560,16 @@ pub fn show_with_controls(
 					colors.muted
 				},
 			);
-			response.widget_info(|| {
-				egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &label)
-			});
-			let response = response.on_hover_text(label);
-			if response.clicked() {
+			response
+				.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, add_enabled, &label));
+			let response = if add_enabled {
+				response
+					.on_hover_cursor(egui::CursorIcon::PointingHand)
+					.on_hover_text(label)
+			} else {
+				response.on_hover_text(label)
+			};
+			if add_enabled && response.clicked() {
 				action = Some(Action::AddReaction(response.rect, response.id));
 			}
 		}
@@ -481,8 +604,6 @@ pub fn show_frozen(
 			} else {
 				format!("{} {}", reaction.emoji.label(), reaction.count)
 			};
-			let button =
-				reaction_button(ui.ctx(), media.0, &reaction.emoji, reaction.count, media.1);
 			let fill = if has_burst {
 				burst_color.gamma_multiply(if reaction.me_burst { 0.28 } else { 0.16 })
 			} else if reaction.me {
@@ -502,18 +623,21 @@ pub fn show_frozen(
 			};
 			let response = ui.add_enabled(
 				false,
-				button
-					.fill(fill)
-					.stroke(stroke)
-					.gap(5.0)
-					.min_size(egui::vec2(0.0, 28.0))
-					.corner_radius(crate::design::RADIUS_CONTROL)
-					.selected(mine),
+				reaction_pill(
+					ui.ctx(),
+					media.0,
+					&reaction.emoji,
+					reaction.count,
+					media.1,
+					egui::Sense::hover(),
+					fill,
+					fill,
+					stroke,
+					stroke,
+					mine,
+					has_burst.then_some(burst_color),
+				),
 			);
-			if has_burst {
-				let dot = egui::pos2(response.rect.right() - 4.5, response.rect.top() + 4.5);
-				ui.painter().circle_filled(dot, 2.5, burst_color);
-			}
 			response.widget_info(|| {
 				egui::WidgetInfo::selected(egui::Role::Button, false, mine, &label)
 			});
@@ -623,17 +747,21 @@ pub fn show_users(
 	let message_id = details.message;
 	let channel_id = details.channel;
 	let active_emoji = details.emoji.clone();
-	let active_burst = details.burst;
 	let can_manage = state.can_manage_reactions(channel_id, message_id) && !state.reactions.busy();
 	let reactions = state
 		.timeline
 		.get(message_id)
-		.and_then(|message| message.reactions.clone())
+		.and_then(|message| state.reactions.display(message))
+		.map(<[Reaction]>::to_vec)
 		.unwrap_or_default();
-	let active_reaction = reactions.iter().find(|r| r.emoji.same(&active_emoji));
-	let normal_count = active_reaction.map_or(0, Reaction::normal_count);
-	let burst_count = active_reaction.map_or(0, Reaction::burst_count);
-	let mut select: Option<(ReactionEmoji, bool)> = None;
+	let active_burst_color = reactions
+		.iter()
+		.find(|r| r.emoji.same(&active_emoji))
+		.map(burst_accent);
+	let loading = details.loading();
+	let exhausted = details.exhausted();
+	let error = details.error();
+	let mut select: Option<ReactionEmoji> = None;
 	let mut remove_user: Option<model::Id> = None;
 	let mut remove_emoji = false;
 	let mut remove_all = false;
@@ -646,57 +774,106 @@ pub fn show_users(
 	.width(560.0)
 	.show(ctx, |dialog| {
 		dialog.content(|ui| {
-			ui.horizontal_wrapped(|ui| {
-				for reaction in &reactions {
-					let selected = active_emoji.same(&reaction.emoji);
-					if ui
-						.add(
-							reaction_button(
-								ui.ctx(),
-								avatars,
-								&reaction.emoji,
-								reaction.count,
-								state.demo,
-							)
-							.selected(selected),
-						)
-						.clicked() && !selected
-					{
-						let prefer_burst = reaction.has_burst() && reaction.normal_count() == 0;
-						select = Some((reaction.emoji.clone(), prefer_burst));
-					}
-				}
-			});
-			ui.add_space(6.0);
-			ui.horizontal(|ui| {
-				let normal_label = crate::i18n::translate_args(
-					"reactions-tab-normal",
-					&[("count", &normal_count.to_string())],
-				);
-				if ui.selectable_label(!active_burst, normal_label).clicked() && active_burst {
-					select = Some((active_emoji.clone(), false));
-				}
-				let super_label = crate::i18n::translate_args(
-					"reactions-tab-super",
-					&[("count", &burst_count.to_string())],
-				);
-				if ui.selectable_label(active_burst, super_label).clicked() && !active_burst {
-					select = Some((active_emoji.clone(), true));
-				}
-				if can_manage && active_emoji.name.is_some() {
-					ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-						if ui
-							.small_button(crate::i18n::translate("reactions-remove-emoji"))
-							.clicked()
-						{
-							remove_emoji = true;
+			let colors = crate::design::palette(ui);
+			ui.style_mut().text_styles.insert(
+				egui::TextStyle::Button,
+				egui::FontId::new(13.0, egui::FontFamily::Name("medium".into())),
+			);
+			ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
+			egui::ScrollArea::vertical()
+				.id_salt("reaction-users-pills")
+				.max_height(104.0)
+				.auto_shrink([false, true])
+				.animated(false)
+				.show(ui, |ui| {
+					ui.set_width(ui.available_width());
+					ui.horizontal_wrapped(|ui| {
+						for reaction in &reactions {
+							let selected = active_emoji.same(&reaction.emoji);
+							let has_burst = reaction.has_burst();
+							let burst_color = burst_accent(reaction);
+							let fill = if selected {
+								if has_burst {
+									burst_color.gamma_multiply(0.24)
+								} else {
+									colors.accent.gamma_multiply(0.20)
+								}
+							} else if has_burst {
+								burst_color.gamma_multiply(0.10)
+							} else {
+								colors.raised
+							};
+							let hover_fill = if selected {
+								fill
+							} else if has_burst {
+								burst_color.gamma_multiply(0.18)
+							} else {
+								colors.hover
+							};
+							let stroke = if selected {
+								egui::Stroke::new(
+									1.5,
+									if has_burst {
+										burst_color
+									} else {
+										colors.accent
+									},
+								)
+							} else if has_burst {
+								egui::Stroke::new(1.0, burst_color.gamma_multiply(0.55))
+							} else {
+								egui::Stroke::new(1.0, colors.border)
+							};
+							let hover_stroke = if selected {
+								stroke
+							} else if has_burst {
+								egui::Stroke::new(1.0, burst_color.gamma_multiply(0.85))
+							} else {
+								egui::Stroke::new(1.0, colors.muted)
+							};
+							let response = ui
+								.add(reaction_pill(
+									ui.ctx(),
+									avatars,
+									&reaction.emoji,
+									reaction.count,
+									state.demo,
+									egui::Sense::click(),
+									fill,
+									hover_fill,
+									stroke,
+									hover_stroke,
+									selected,
+									has_burst.then_some(burst_color),
+								))
+								.on_hover_cursor(egui::CursorIcon::PointingHand);
+							crate::design::focus_outline(
+								ui,
+								&response,
+								crate::design::RADIUS_CONTROL,
+							);
+							if response.clicked() && !selected {
+								select = Some(reaction.emoji.clone());
+							}
 						}
 					});
-				}
-			});
+				});
+			if can_manage && active_emoji.name.is_some() {
+				ui.add_space(6.0);
+				ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+					if ui
+						.small_button(crate::i18n::translate("reactions-remove-emoji"))
+						.clicked()
+					{
+						remove_emoji = true;
+					}
+				});
+			}
+			ui.add_space(4.0);
+			ui.separator();
 		});
-		dialog.scroll(190.0, |ui| {
-			if details.users.is_empty() && details.loading {
+		dialog.scroll(240.0, |ui| {
+			if details.users.is_empty() && loading {
 				ui.horizontal(|ui| {
 					ui.add(crate::design::Busy::new());
 					ui.label(crate::i18n::translate(
@@ -706,34 +883,56 @@ pub fn show_users(
 			} else if details.users.is_empty() {
 				crate::dialog::hint(
 					ui,
-					details
-						.error
-						.unwrap_or("reactions-show-users-nobody-currently-has-this-reaction"),
+					error.unwrap_or("reactions-show-users-nobody-currently-has-this-reaction"),
 				);
 			}
-			for user in &details.users {
-				ui.horizontal(|ui| {
-					avatars.show_plain(ui, user, 36.0, state.demo);
-					ui.label(crate::design::medium(ui, &user.name, 15.0));
-					if can_manage && active_emoji.name.is_some() {
-						ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-							if crate::icons::button(
-								ui,
-								crate::icons::Icon::Close,
-								24.0,
-								"reactions-remove-user",
-							)
-							.clicked()
-							{
-								remove_user = Some(user.id);
-							}
-						});
-					}
+			for reactor in &details.users {
+				let user = &reactor.user;
+				let display_name = state
+					.member_nickname(channel_id, user.id)
+					.flatten()
+					.unwrap_or(&user.name);
+				ui.push_id(user.id, |ui| {
+					ui.horizontal(|ui| {
+						avatars.show_plain(ui, user, 36.0, state.demo);
+						ui.label(crate::design::medium(ui, display_name, 15.0));
+						if reactor.burst {
+							let burst_color = active_burst_color
+								.unwrap_or_else(|| crate::design::palette(ui).accent);
+							ui.add(
+								egui::Button::new(
+									egui::RichText::new("✦").size(12.0).color(burst_color),
+								)
+								.sense(egui::Sense::hover())
+								.fill(burst_color.gamma_multiply(0.18))
+								.stroke(egui::Stroke::new(1.0, burst_color.gamma_multiply(0.75)))
+								.corner_radius(egui::CornerRadius::same(10))
+								.min_size(egui::vec2(20.0, 20.0)),
+							);
+						}
+						if can_manage && active_emoji.name.is_some() {
+							ui.with_layout(
+								egui::Layout::right_to_left(egui::Align::Center),
+								|ui| {
+									if crate::icons::button(
+										ui,
+										crate::icons::Icon::Close,
+										24.0,
+										"reactions-remove-user",
+									)
+									.clicked()
+									{
+										remove_user = Some(user.id);
+									}
+								},
+							);
+						}
+					});
 				});
 			}
 			if details.users.len() >= client_core::reactions::MAX_REACTION_USERS {
 				crate::dialog::hint(ui, "reactions-show-users-showing-the-first-1-000-reactions");
-			} else if let Some(error) = details.error {
+			} else if let Some(error) = error {
 				crate::dialog::notice(ui, crate::dialog::Level::Warning, error);
 				if crate::dialog::action(
 					ui,
@@ -744,8 +943,8 @@ pub fn show_users(
 				{
 					more = true;
 				}
-			} else if !details.exhausted {
-				if details.loading {
+			} else if !exhausted {
+				if loading {
 					ui.add(crate::design::Busy::new());
 				} else if crate::dialog::action(
 					ui,
@@ -791,12 +990,10 @@ pub fn show_users(
 		{
 			commands.push(command);
 		}
-	} else if let Some((emoji, burst)) = select {
-		if let Some(command) = state.request_reaction_users_typed(message_id, emoji, burst, true) {
-			commands.push(command);
-		}
-	} else if more && let Some(command) = state.next_reaction_users_page() {
-		commands.push(command);
+	} else if let Some(emoji) = select {
+		commands.extend(state.request_reaction_users(message_id, emoji, true));
+	} else if more {
+		commands.extend(state.next_reaction_users_page());
 	}
 }
 
@@ -809,7 +1006,7 @@ mod tests {
 		let ctx = egui::Context::default();
 		let mut avatars = crate::avatars::Avatars::default();
 		let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-			ui.add(reaction_button(
+			ui.add(reaction_pill(
 				ui.ctx(),
 				&mut avatars,
 				&ReactionEmoji {
@@ -818,6 +1015,13 @@ mod tests {
 				},
 				2,
 				true,
+				egui::Sense::click(),
+				egui::Color32::TRANSPARENT,
+				egui::Color32::TRANSPARENT,
+				egui::Stroke::NONE,
+				egui::Stroke::NONE,
+				false,
+				None,
 			));
 		});
 		assert!(!output.textures_delta.set.is_empty());
@@ -831,13 +1035,14 @@ mod tests {
 				name: Some("👍".into()),
 			};
 			let mut action = None;
-			for frame in 0..2 {
+			for frame in 0..3 {
 				let output = ctx.run_ui(
 					egui::RawInput {
 						screen_rect: Some(egui::Rect::from_min_size(
 							egui::Pos2::ZERO,
 							egui::vec2(240.0, 180.0),
 						)),
+						time: Some(frame as f64),
 						events: (frame == 0)
 							.then(|| egui::Event::PointerMoved(egui::pos2(20.0, 15.0)))
 							.into_iter()
@@ -867,8 +1072,96 @@ mod tests {
 				);
 				output.drop_without_applying_deltas();
 			}
-			assert_eq!(action, Some(Action::Inspect(emoji, false, false)));
+			assert_eq!(action, Some(Action::Inspect(emoji, false)));
 		}
+	}
+
+	#[test]
+	fn reaction_hover_does_not_fire_users_inspect_before_tooltip_delay() {
+		let ctx = egui::Context::default();
+		crate::emoji::install(&ctx).unwrap();
+		let emoji = ReactionEmoji {
+			id: None,
+			name: Some("👍".into()),
+		};
+		let mut avatars = crate::avatars::Avatars::default();
+		let mut early_action = None;
+		for (frame, time) in [(0, 0.0), (1, 0.05)] {
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(320.0, 180.0),
+					)),
+					time: Some(time),
+					events: (frame == 0)
+						.then(|| egui::Event::PointerMoved(egui::pos2(20.0, 15.0)))
+						.into_iter()
+						.collect(),
+					..Default::default()
+				},
+				|ui| {
+					early_action = show(
+						ui,
+						Some(&[Reaction {
+							count_details: Default::default(),
+							burst_colors: Vec::new(),
+							emoji: emoji.clone(),
+							count: 3,
+							me: false,
+							me_burst: false,
+						}]),
+						true,
+						false,
+						false,
+						(&mut avatars, true),
+						model::Id(1),
+						None,
+						|_, _| true,
+					);
+				},
+			);
+			output.drop_without_applying_deltas();
+			assert!(
+				early_action.is_none(),
+				"quick hover at t={time}s must not enqueue Command::Users before tooltip delay"
+			);
+		}
+		let mut delayed_action = None;
+		for time in [1.0, 1.5] {
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(320.0, 180.0),
+					)),
+					time: Some(time),
+					..Default::default()
+				},
+				|ui| {
+					delayed_action = show(
+						ui,
+						Some(&[Reaction {
+							count_details: Default::default(),
+							burst_colors: Vec::new(),
+							emoji: emoji.clone(),
+							count: 3,
+							me: false,
+							me_burst: false,
+						}]),
+						true,
+						false,
+						false,
+						(&mut avatars, true),
+						model::Id(1),
+						None,
+						|_, _| true,
+					);
+				},
+			);
+			output.drop_without_applying_deltas();
+		}
+		assert_eq!(delayed_action, Some(Action::Inspect(emoji, false)));
 	}
 
 	#[test]
@@ -919,7 +1212,7 @@ mod tests {
 				);
 				output.drop_without_applying_deltas();
 			}
-			assert_eq!(action, Some(Action::Inspect(emoji, false, false)));
+			assert_eq!(action, Some(Action::Inspect(emoji, false)));
 		}
 	}
 
@@ -952,10 +1245,12 @@ mod tests {
 			})
 			.collect();
 		state.timeline.insert(message, false, false).unwrap();
-		let Some(client_core::Command::Reactions(client_core::reactions::Command::Users {
-			request,
-			..
-		})) = state.request_reaction_users(model::Id(500), emoji.clone(), false)
+		let requests = state.request_reaction_users(model::Id(500), emoji.clone(), false);
+		let [
+			client_core::Command::Reactions(client_core::reactions::Command::Users {
+				request, ..
+			}),
+		] = requests.as_slice()
 		else {
 			panic!("The hover requests the actual reactor list");
 		};
@@ -965,7 +1260,7 @@ mod tests {
 				channel,
 				message: model::Id(500),
 				emoji,
-				request,
+				request: *request,
 				result: Ok(users),
 			})
 			.unwrap();
@@ -1256,5 +1551,424 @@ mod tests {
 		assert!(
 			matches!(mod_action, Some(Action::RemoveEmoji(ref e)) if e.same(&burst_reaction.emoji))
 		);
+	}
+
+	#[test]
+	fn show_users_renders_unified_ordered_list_without_normal_super_tabs() {
+		let mut state = test_support::demo_state();
+		let channel = model::Id(22);
+		state.selected = Some(channel);
+		state.gateway_connected = true;
+		state.auth = client_core::auth::AuthState::Authenticated;
+		state.freshness = model::Freshness::Fresh;
+		let mut message = test_support::message(501, channel);
+		let fire = ReactionEmoji {
+			id: None,
+			name: Some("🔥".into()),
+		};
+		message.reactions = Some(vec![Reaction {
+			emoji: fire.clone(),
+			count: 3,
+			count_details: model::ReactionCountDetails {
+				normal: 2,
+				burst: 1,
+			},
+			burst_colors: vec!["#ff66aa".into()],
+			me: false,
+			me_burst: false,
+		}]);
+		let base_author = message.author.clone();
+		state.timeline.insert(message, false, false).unwrap();
+		let requests = state.request_reaction_users(model::Id(501), fire.clone(), true);
+		assert_eq!(requests.len(), 2);
+		for command in requests {
+			let client_core::Command::Reactions(client_core::reactions::Command::Users {
+				burst,
+				request,
+				..
+			}) = command
+			else {
+				panic!("expected reaction users command")
+			};
+			let mk_user = |id: u64, name: &str| {
+				let mut u = base_author.clone();
+				u.id = model::Id(id);
+				u.name = name.into();
+				u
+			};
+			let batch = if burst {
+				vec![mk_user(20, "Nova")]
+			} else {
+				vec![mk_user(10, "Avery"), mk_user(30, "Sam")]
+			};
+			state
+				.apply_reactions(client_core::reactions::Event::Users {
+					channel,
+					message: model::Id(501),
+					emoji: fire.clone(),
+					burst,
+					request,
+					result: Ok(batch),
+				})
+				.unwrap();
+		}
+		let ctx = egui::Context::default();
+		crate::emoji::install(&ctx).unwrap();
+		let mut avatars = crate::avatars::Avatars::default();
+		let mut commands = Vec::new();
+		let mut labels = Vec::new();
+		for _ in 0..2 {
+			labels.clear();
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(640.0, 480.0),
+					)),
+					..Default::default()
+				},
+				|ui| {
+					show_users(ui.ctx(), &mut state, &mut avatars, &mut commands);
+				},
+			);
+			for shape in &output.shapes {
+				crate::test_ui::visual_text(&shape.shape, &mut labels);
+			}
+			output.drop_without_applying_deltas();
+		}
+		assert!(
+			!labels
+				.iter()
+				.any(|(t, _)| t.starts_with("Normal (") || t.starts_with("Super (")),
+			"Who Reacted modal must not render Normal/Super split tabs: {labels:?}"
+		);
+		let y_of = |needle: &str| {
+			labels
+				.iter()
+				.find(|(t, _)| t == needle)
+				.unwrap_or_else(|| panic!("missing reactor {needle:?} in {labels:?}"))
+				.1
+				.center()
+				.y
+		};
+		assert!(y_of("Avery") < y_of("Nova") && y_of("Nova") < y_of("Sam"));
+		assert!(
+			labels.iter().any(|(t, _)| t == "✦"),
+			"Super reactor must display inline burst badge: {labels:?}"
+		);
+	}
+
+	#[test]
+	fn reaction_pill_click_survives_scrollarea_drag_jitter_and_emoji_list_shift() {
+		let ctx = egui::Context::default();
+		crate::emoji::install(&ctx).unwrap();
+		let mut avatars = crate::avatars::Avatars::default();
+		let first = Reaction {
+			emoji: ReactionEmoji {
+				id: None,
+				name: Some("👍".into()),
+			},
+			count: 2,
+			count_details: Default::default(),
+			burst_colors: Vec::new(),
+			me: false,
+			me_burst: false,
+		};
+		let target = Reaction {
+			emoji: ReactionEmoji {
+				id: None,
+				name: Some("🔥".into()),
+			},
+			count: 7,
+			count_details: Default::default(),
+			burst_colors: Vec::new(),
+			me: false,
+			me_burst: false,
+		};
+		let mut render = |items: &[Reaction], events: Vec<egui::Event>| {
+			let mut action = None;
+			let mut labels = Vec::new();
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(360.0, 200.0),
+					)),
+					events,
+					..Default::default()
+				},
+				|ui| {
+					egui::ScrollArea::vertical()
+						.scroll_source(egui::scroll_area::ScrollSource::ALL)
+						.show(ui, |ui| {
+							action = show(
+								ui,
+								Some(items),
+								true,
+								false,
+								false,
+								(&mut avatars, true),
+								model::Id(42),
+								None,
+								|_, _| true,
+							);
+							ui.allocate_space(egui::vec2(320.0, 600.0));
+						});
+				},
+			);
+			for shape in &output.shapes {
+				crate::test_ui::visual_text(&shape.shape, &mut labels);
+			}
+			output.drop_without_applying_deltas();
+			(action, labels)
+		};
+
+		let both = vec![first, target.clone()];
+		let (_, labels) = render(&both, vec![]);
+		let pos = labels
+			.iter()
+			.find(|(t, _)| t.contains('7'))
+			.expect("target pill")
+			.1
+			.center();
+
+		// Press on second pill inside drag-to-scroll ScrollArea, jitter slightly, and release
+		// after an earlier pill shifts out — per-emoji push_id + drag sense preserve the click.
+		let _ = render(
+			&both,
+			vec![
+				egui::Event::PointerMoved(pos),
+				egui::Event::PointerButton {
+					pos,
+					button: egui::PointerButton::Primary,
+					pressed: true,
+					modifiers: egui::Modifiers::NONE,
+				},
+			],
+		);
+		let jitter = pos + egui::vec2(2.0, 2.0);
+		let _ = render(&both, vec![egui::Event::PointerMoved(jitter)]);
+		let (action, _) = render(
+			&both,
+			vec![
+				egui::Event::PointerMoved(jitter),
+				egui::Event::PointerButton {
+					pos: jitter,
+					button: egui::PointerButton::Primary,
+					pressed: false,
+					modifiers: egui::Modifiers::NONE,
+				},
+			],
+		);
+		assert_eq!(action, Some(Action::Toggle(target.emoji)));
+	}
+
+	#[test]
+	fn show_users_wraps_many_reactions_without_expanding_dialog_or_breaking_counts() {
+		let mut state = test_support::demo_state();
+		let channel = model::Id(22);
+		state.selected = Some(channel);
+		state.gateway_connected = true;
+		state.auth = client_core::auth::AuthState::Authenticated;
+		state.freshness = model::Freshness::Fresh;
+		let mut message = test_support::message(502, channel);
+		let samples = [
+			("💜", 505),
+			("👎", 1458),
+			("🔥", 872),
+			("👍", 1318),
+			("🎉", 393),
+			("🚀", 58),
+			("❤️", 100),
+			("😂", 74),
+			("👀", 40),
+			("🤡", 267),
+			("🐸", 181),
+			("⭐", 178),
+			("💯", 437),
+			("😎", 37),
+			("🙏", 251),
+			("✨", 39),
+			("❌", 255),
+			("⚡", 40),
+			("🐷", 87),
+			("💎", 28),
+		];
+		let first_emoji = ReactionEmoji {
+			id: None,
+			name: Some(samples[0].0.into()),
+		};
+		message.reactions = Some(
+			samples
+				.iter()
+				.map(|(name, count)| Reaction {
+					emoji: ReactionEmoji {
+						id: None,
+						name: Some((*name).into()),
+					},
+					count: *count,
+					count_details: model::ReactionCountDetails {
+						normal: *count,
+						burst: 0,
+					},
+					burst_colors: Vec::new(),
+					me: false,
+					me_burst: false,
+				})
+				.collect(),
+		);
+		state.timeline.insert(message, false, false).unwrap();
+		let _ = state.request_reaction_users(model::Id(502), first_emoji, true);
+
+		let ctx = egui::Context::default();
+		crate::emoji::install(&ctx).unwrap();
+		let mut avatars = crate::avatars::Avatars::default();
+		let mut commands = Vec::new();
+		let mut labels = Vec::new();
+		for _ in 0..3 {
+			labels.clear();
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(1280.0, 720.0),
+					)),
+					..Default::default()
+				},
+				|ui| {
+					show_users(ui.ctx(), &mut state, &mut avatars, &mut commands);
+				},
+			);
+			for shape in &output.shapes {
+				crate::test_ui::visual_text(&shape.shape, &mut labels);
+			}
+			output.drop_without_applying_deltas();
+		}
+
+		let count_rects: Vec<_> = samples
+			.iter()
+			.map(|(_, count)| {
+				let needle = count.to_string();
+				labels
+					.iter()
+					.find(|(text, _)| text.trim() == needle || text.ends_with(&needle))
+					.unwrap_or_else(|| panic!("missing reaction count {needle:?} in {labels:?}"))
+					.1
+			})
+			.collect();
+		let min_x = count_rects
+			.iter()
+			.map(|r| r.left())
+			.fold(f32::INFINITY, f32::min);
+		let max_x = count_rects
+			.iter()
+			.map(|r| r.right())
+			.fold(f32::NEG_INFINITY, f32::max);
+		assert!(
+			max_x - min_x <= 560.0,
+			"Reactions modal pill strip overflowed 560px width: span={:.1} ({min_x:.1}..{max_x:.1})",
+			max_x - min_x
+		);
+		let distinct_rows: std::collections::BTreeSet<i32> = count_rects
+			.iter()
+			.map(|r| (r.center().y / 16.0).round() as i32)
+			.collect();
+		assert!(
+			distinct_rows.len() >= 2,
+			"20 reactions must wrap onto multiple rows inside 560px modal: rows={distinct_rows:?}"
+		);
+		for ((_, count), rect) in samples.iter().zip(&count_rects) {
+			assert!(
+				rect.height() < 24.0,
+				"reaction count {count} wrapped vertically (height={:.1})",
+				rect.height()
+			);
+		}
+	}
+
+	#[test]
+	fn show_with_controls_wraps_many_reactions_within_container_width() {
+		let ctx = egui::Context::default();
+		crate::emoji::install(&ctx).unwrap();
+		let mut avatars = crate::avatars::Avatars::default();
+		let items: Vec<_> = [
+			"💜", "👎", "🔥", "👍", "🎉", "🚀", "❤️", "😂", "👀", "🤡", "🐸", "⭐", "💯", "😎",
+		]
+		.iter()
+		.enumerate()
+		.map(|(idx, name)| Reaction {
+			emoji: ReactionEmoji {
+				id: None,
+				name: Some((*name).into()),
+			},
+			count: 100 + idx as u32 * 37,
+			count_details: Default::default(),
+			burst_colors: Vec::new(),
+			me: false,
+			me_burst: false,
+		})
+		.collect();
+		let mut labels = Vec::new();
+		let output = ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					egui::vec2(360.0, 240.0),
+				)),
+				..Default::default()
+			},
+			|ui| {
+				ui.set_max_width(340.0);
+				let _ = show_with_controls(
+					ui,
+					Some(&items),
+					true,
+					false,
+					false,
+					(&mut avatars, true),
+					model::Id(77),
+					None,
+					true,
+					false,
+					|_, _| true,
+				);
+			},
+		);
+		for shape in &output.shapes {
+			crate::test_ui::visual_text(&shape.shape, &mut labels);
+		}
+		output.drop_without_applying_deltas();
+		let rects: Vec<_> = items
+			.iter()
+			.map(|r| {
+				let needle = r.count.to_string();
+				labels
+					.iter()
+					.find(|(t, _)| t.trim() == needle || t.ends_with(&needle))
+					.unwrap_or_else(|| panic!("missing count {needle:?} in {labels:?}"))
+					.1
+			})
+			.collect();
+		let max_x = rects.iter().map(|r| r.right()).fold(0.0_f32, f32::max);
+		assert!(
+			max_x <= 360.0,
+			"chat reaction pills overflowed 360px container: max_x={max_x:.1}"
+		);
+		let rows: std::collections::BTreeSet<i32> = rects
+			.iter()
+			.map(|r| (r.center().y / 16.0).round() as i32)
+			.collect();
+		assert!(
+			rows.len() >= 2,
+			"14 chat reactions must wrap onto multiple rows within 340px: rows={rows:?}"
+		);
+		for (item, rect) in items.iter().zip(&rects) {
+			assert!(
+				rect.height() < 24.0,
+				"chat reaction count {} wrapped vertically (height={:.1})",
+				item.count,
+				rect.height()
+			);
+		}
 	}
 }

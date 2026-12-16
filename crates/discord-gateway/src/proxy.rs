@@ -148,17 +148,27 @@ pub(crate) async fn dial_gateway(
 		.to_owned();
 	let target_port = request.uri().port_u16().unwrap_or(default_port);
 
+	fn configure_tcp(tcp: &TcpStream) -> std::io::Result<()> {
+		tcp.set_nodelay(true)?;
+		let keepalive = socket2::TcpKeepalive::new()
+			.with_time(std::time::Duration::from_secs(30))
+			.with_interval(std::time::Duration::from_secs(10));
+		// Best-effort: some virtualized/sandboxed sockets reject keepalive tuning.
+		let _ = socket2::SockRef::from(tcp).set_tcp_keepalive(&keepalive);
+		Ok(())
+	}
+
 	let stream: Box<dyn AsyncStream> = match proxy {
 		None => {
 			let addr = format_host_port(&target_host, target_port);
 			let tcp = TcpStream::connect(addr).await.map_err(WsError::Io)?;
-			tcp.set_nodelay(true).map_err(WsError::Io)?;
+			configure_tcp(&tcp).map_err(WsError::Io)?;
 			Box::new(tcp)
 		}
 		Some(proxy_target) => {
 			let proxy_addr = format_host_port(&proxy_target.host, proxy_target.port);
 			let tcp = TcpStream::connect(proxy_addr).await.map_err(WsError::Io)?;
-			tcp.set_nodelay(true).map_err(WsError::Io)?;
+			configure_tcp(&tcp).map_err(WsError::Io)?;
 			if proxy_target.tls {
 				let mut tls_proxy = client_tls_stream(tcp, proxy_target.host.clone()).await?;
 				http_connect(&mut tls_proxy, &target_host, target_port, &proxy_target).await?;

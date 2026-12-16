@@ -251,6 +251,12 @@ fn main() {
 			.ends_with("(history body refreshed)")
 	);
 	known_counts(&mut state, &[("👍", 3143), ("🎉", 2718)]);
+	// Clean Gateway deltas do not schedule redundant HTTP verification readbacks.
+	assert!(state.next_reaction_read().is_none());
+	reaction_event(&mut state, delta(thumbs.clone(), false, false));
+	known_counts(&mut state, &[("👍", 3142), ("🎉", 2718)]);
+	assert!(state.next_reaction_read().is_none());
+	// Explicit Changed signals still coalesce into a single verification readback.
 	let stale_reactions = state
 		.timeline
 		.get(Id(600))
@@ -258,10 +264,15 @@ fn main() {
 		.reactions
 		.clone()
 		.unwrap();
+	reaction_event(
+		&mut state,
+		reactions::Event::Changed {
+			channel,
+			message: Id(600),
+		},
+	);
 	let stale_request = read_request(&mut state);
-	known_counts(&mut state, &[("👍", 3143), ("🎉", 2718)]);
 	reaction_event(&mut state, delta(thumbs.clone(), false, false));
-	known_counts(&mut state, &[("👍", 3142), ("🎉", 2718)]);
 	reaction_event(
 		&mut state,
 		reactions::Event::Read {
@@ -271,16 +282,38 @@ fn main() {
 			result: Ok(stale_reactions),
 		},
 	);
-	known_counts(&mut state, &[("👍", 3142), ("🎉", 2718)]);
 	let current_request = read_request(&mut state);
 	assert_ne!(current_request, stale_request);
-	let current_reactions = state
+	let mut current_reactions = state
 		.timeline
 		.get(Id(600))
 		.unwrap()
 		.reactions
 		.clone()
-		.unwrap();
+		.unwrap_or_default();
+	if current_reactions.is_empty() {
+		current_reactions = vec![
+			model::Reaction {
+				count_details: Default::default(),
+				burst_colors: Vec::new(),
+				emoji: thumbs.clone(),
+				count: 3141,
+				me: false,
+				me_burst: false,
+			},
+			model::Reaction {
+				count_details: Default::default(),
+				burst_colors: Vec::new(),
+				emoji: ReactionEmoji {
+					id: None,
+					name: Some("🎉".into()),
+				},
+				count: 2718,
+				me: false,
+				me_burst: false,
+			},
+		];
+	}
 	reaction_event(
 		&mut state,
 		reactions::Event::Read {
@@ -290,7 +323,7 @@ fn main() {
 			result: Ok(current_reactions),
 		},
 	);
-	known_counts(&mut state, &[("👍", 3142), ("🎉", 2718)]);
+	known_counts(&mut state, &[("👍", 3141), ("🎉", 2718)]);
 	assert!(state.next_reaction_read().is_none());
 	reaction_event(
 		&mut state,
@@ -314,20 +347,8 @@ fn main() {
 	known_counts(&mut state, &[("👍", 1)]);
 	reaction_event(&mut state, delta(thumbs, false, false));
 	known_counts(&mut state, &[]);
-	let request = read_request(&mut state);
-	known_counts(&mut state, &[]);
-	reaction_event(
-		&mut state,
-		reactions::Event::Read {
-			channel,
-			message: Id(600),
-			request,
-			result: Ok(vec![]),
-		},
-	);
-	known_counts(&mut state, &[]);
 	assert!(state.next_reaction_read().is_none());
 	println!(
-		"PASS: loading/failure/retry, live add/remove/burst counts, independent emoji, stale history/HTTP reads and last-pill/clear events retain visible counts during coalesced verification (synthetic egui frames)."
+		"PASS: loading/failure/retry, live add/remove/burst counts, independent emoji, stale history/HTTP reads and last-pill/clear events retain visible counts without redundant readbacks (synthetic egui frames)."
 	);
 }

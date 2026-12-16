@@ -41,7 +41,7 @@ impl Desktop {
 			self.state.command_rejected(command);
 			return;
 		}
-		if !self.state.gateway_connected
+		if !self.gateway_live()
 			&& self.state.auth == AuthState::Authenticated
 			&& matches!(command, Command::Send { .. })
 			&& let Some(connection) = &self.connection
@@ -676,57 +676,53 @@ impl Desktop {
 							channel,
 							message,
 							request,
-						} => E::Read {
-							channel,
-							message,
-							request,
-							result: Ok(vec![]),
-						},
-						R::Set {
-							channel,
-							message,
-							emoji,
-							add,
-							request,
 						} => {
-							let mut reactions = self
+							let reactions = self
 								.state
 								.timeline
 								.get(message)
 								.and_then(|m| m.reactions.clone())
 								.unwrap_or_default();
-							if let Some(r) = reactions.iter_mut().find(|r| r.emoji.same(&emoji)) {
-								if r.me != add {
-									r.count = if add {
-										r.count + 1
-									} else {
-										r.count.saturating_sub(1)
-									};
-									r.me = add;
-								}
-							} else if add {
-								reactions.push(model::Reaction {
-									emoji,
-									count: 1,
-									me: true,
-									me_burst: false,
-								});
-							}
-							reactions.retain(|r| r.count > 0);
-							self.state.reactions.reset();
-							let _ = self.state.timeline.set_reactions(message, Some(reactions));
-							// The fixture has no service readback; it updates synthetic RAM only.
-							E::Written {
+							E::Read {
 								channel,
 								message,
 								request,
-								result: Ok(()),
+								result: Ok(reactions),
 							}
 						}
+						R::Set {
+							channel,
+							message,
+							request,
+							..
+						}
+						| R::RemoveAll {
+							channel,
+							message,
+							request,
+						}
+						| R::RemoveEmoji {
+							channel,
+							message,
+							request,
+							..
+						}
+						| R::RemoveUser {
+							channel,
+							message,
+							request,
+							..
+						} => E::Written {
+							channel,
+							message,
+							request,
+							result: Ok(()),
+						},
 						R::Users {
 							channel,
 							message,
 							emoji,
+							burst,
 							request,
 							..
 						} => {
@@ -734,12 +730,24 @@ impl Desktop {
 								.state
 								.timeline
 								.get(message)
-								.map(|message| vec![message.author.clone()])
+								.map(|message| {
+									if burst {
+										self.state
+											.user
+											.clone()
+											.filter(|user| user.id != message.author.id)
+											.map(|user| vec![user])
+											.unwrap_or_else(|| vec![message.author.clone()])
+									} else {
+										vec![message.author.clone()]
+									}
+								})
 								.unwrap_or_default();
 							E::Users {
 								channel,
 								message,
 								emoji,
+								burst,
 								request,
 								result: Ok(users),
 							}

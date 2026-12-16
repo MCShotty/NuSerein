@@ -974,161 +974,12 @@ impl MessagingUi {
 			.inner_margin(egui::Margin {
 				left: 8,
 				right: 8,
-				top: if has_banner { 2 } else { 8 },
+				top: if self.guild.is_some() { 0 } else { 8 },
 				bottom: 0,
 			})
 			.show(ui, |ui| {
 				let ctx = ui.ctx().clone();
-				if let Some(guild) = self.guild {
-					let members_here = state.selected.is_some_and(|id| {
-						state
-							.channel(id)
-							.is_some_and(|c| c.guild == Some(guild) && c.supports_text())
-							&& state.can_view(id)
-					});
-					let directory = state.server_members_shortcut(guild);
-					ui.vertical(|ui| {
-						ui.spacing_mut().item_spacing.y = 2.0;
-						if sidebar_boost_widget(
-							ui,
-							state,
-							guild,
-							self.boost_overview == Some((state.generation, guild)),
-							&language.text("sidebar-server-boosts"),
-						)
-						.clicked()
-						{
-							self.boost_overview = Some((state.generation, guild));
-						}
-						if (state.guild_has_feature(guild, model::GUILD_FEATURE_SERVER_GUIDE)
-							|| state
-								.member_guide
-								.snapshot
-								.as_ref()
-								.is_some_and(|s| s.guild == guild && s.guide.enabled))
-							&& sidebar_shortcut_row(
-								ui,
-								(guild, "community-guide"),
-								icons::Icon::Compass,
-								&language.text("community-guide"),
-								state.member_guide.open && state.member_guide.guild == Some(guild),
-								None,
-							)
-							.clicked()
-						{
-							state.browse_channels = None;
-							if let Some(command) = state.open_server_guide(guild) {
-								commands.push(command);
-							}
-						}
-						if state.can_browse_events(guild) {
-							let live_events = state.active_event_count(guild);
-							let events_label = if live_events == 1 {
-								format!(
-									"{} · {}",
-									language.text("server-events-title"),
-									language.text("sidebar-events-live")
-								)
-							} else if live_events > 1 {
-								format!(
-									"{} · {}",
-									language.text("server-events-title"),
-									crate::i18n::translate_args(
-										"sidebar-events-live-count",
-										&[("count", &live_events.to_string())],
-									)
-								)
-							} else {
-								language.text("server-events-title")
-							};
-							if sidebar_shortcut_row(
-								ui,
-								(guild, "server-events-title"),
-								icons::Icon::Calendar,
-								&events_label,
-								false,
-								(live_events > 0)
-									.then_some(live_events.min(u32::MAX as usize) as u32),
-							)
-							.clicked()
-							{
-								self.community_ui.open_events(state, guild, commands);
-							}
-						}
-						if state.has_member_onboarding(guild) {
-							if sidebar_shortcut_row(
-								ui,
-								(guild, "sidebar-channels-roles"),
-								icons::Icon::Thread,
-								&language.text("sidebar-channels-roles"),
-								state.browse_channels == Some(guild),
-								None,
-							)
-							.clicked()
-							{
-								self.browse_channels.open_tab(
-									state,
-									guild,
-									crate::browse_channels::Tab::Customize,
-								);
-							}
-						} else if sidebar_shortcut_row(
-							ui,
-							(guild, "browse-channels-title"),
-							icons::Icon::Hash,
-							&language.text("browse-channels-title"),
-							state.browse_channels == Some(guild),
-							None,
-						)
-						.clicked()
-						{
-							self.browse_channels.open(state, guild);
-						}
-						if directory
-							&& sidebar_shortcut_row(
-								ui,
-								(guild, "members"),
-								icons::Icon::People,
-								&language.text("members"),
-								false,
-								None,
-							)
-							.clicked()
-						{
-							commands.extend(self.open_member_sidebar(state, guild));
-						}
-						if let Some(channel) = state.selected.filter(|_| members_here)
-							&& sidebar_shortcut_row(
-								ui,
-								(guild, "sidebar-channel-members"),
-								icons::Icon::People,
-								&language.text("sidebar-channel-members"),
-								self.guild_member_view_channel(state).is_some(),
-								None,
-							)
-							.clicked()
-						{
-							self.guild_members_view = Some((state.generation, guild, channel));
-							self.compact_navigation_open = false;
-							state.browse_channels = None;
-							ui.ctx().request_repaint();
-						}
-					});
-					if !state.channel_preferences_known(guild) {
-						ui.small(language.text("sidebar-channel-list-not-synced"))
-							.on_hover_text(
-								language.text("sidebar-channel-list-not-synced-tooltip"),
-							);
-					}
-					if state.browse_channels != Some(guild) {
-						crate::browse_channels::preference_feedback(
-							ui, state, guild, None, commands,
-						);
-					}
-					ui.add_space(4.0);
-					ui.separator();
-					ui.add_space(4.0);
-				} else {
+				if self.guild.is_none() {
 					let search_enabled = !self.ime_active
 						&& !ctx.input(|input| {
 							input
@@ -1189,24 +1040,198 @@ impl MessagingUi {
 						}
 					});
 					ui.add_space(6.0);
-				}
-				if !self.channel_preferences_status.is_empty() {
-					ui.colored_label(
-						design::palette(ui).warning,
-						crate::i18n::translate_if_key(self.channel_preferences_status),
-					);
-					if design::text_action(ui, "retry-shortcuts").clicked() {
-						if self.channel_preferences_loaded {
-							self.channel_preferences_changed = true;
-						} else {
-							self.channel_preferences_reload = true;
+					if !self.channel_preferences_status.is_empty() {
+						ui.colored_label(
+							design::palette(ui).warning,
+							crate::i18n::translate_if_key(self.channel_preferences_status),
+						);
+						if design::text_action(ui, "retry-shortcuts").clicked() {
+							if self.channel_preferences_loaded {
+								self.channel_preferences_changed = true;
+							} else {
+								self.channel_preferences_reload = true;
+							}
 						}
 					}
 				}
 				if let Some(command) = state.request_sidebar_forum_posts(self.guild) {
 					commands.push(command);
 				}
-				let select = self.channel_list(ui, state);
+				let select = if let Some(guild) = self.guild {
+					self.channel_list_with_header(
+						ui,
+						state,
+						Some(|this: &mut Self, ui: &mut egui::Ui, state: &mut State| {
+							ui.add_space(if has_banner { 2.0 } else { 8.0 });
+							let members_here = state.selected.is_some_and(|id| {
+								state
+									.channel(id)
+									.is_some_and(|c| c.guild == Some(guild) && c.supports_text())
+									&& state.can_view(id)
+							});
+							let directory = state.server_members_shortcut(guild);
+							ui.vertical(|ui| {
+								ui.spacing_mut().item_spacing.y = 2.0;
+								if sidebar_boost_widget(
+									ui,
+									state,
+									guild,
+									this.boost_overview == Some((state.generation, guild)),
+									&language.text("sidebar-server-boosts"),
+								)
+								.clicked()
+								{
+									this.boost_overview = Some((state.generation, guild));
+								}
+								if (state
+									.guild_has_feature(guild, model::GUILD_FEATURE_SERVER_GUIDE)
+									|| state
+										.member_guide
+										.snapshot
+										.as_ref()
+										.is_some_and(|s| s.guild == guild && s.guide.enabled))
+									&& sidebar_shortcut_row(
+										ui,
+										(guild, "community-guide"),
+										icons::Icon::Compass,
+										&language.text("community-guide"),
+										state.member_guide.open
+											&& state.member_guide.guild == Some(guild),
+										None,
+									)
+									.clicked()
+								{
+									state.browse_channels = None;
+									if let Some(command) = state.open_server_guide(guild) {
+										commands.push(command);
+									}
+								}
+								if state.can_browse_events(guild) {
+									let live_events = state.active_event_count(guild);
+									let events_label = if live_events == 1 {
+										format!(
+											"{} · {}",
+											language.text("server-events-title"),
+											language.text("sidebar-events-live")
+										)
+									} else if live_events > 1 {
+										format!(
+											"{} · {}",
+											language.text("server-events-title"),
+											crate::i18n::translate_args(
+												"sidebar-events-live-count",
+												&[("count", &live_events.to_string())],
+											)
+										)
+									} else {
+										language.text("server-events-title")
+									};
+									if sidebar_shortcut_row(
+										ui,
+										(guild, "server-events-title"),
+										icons::Icon::Calendar,
+										&events_label,
+										false,
+										(live_events > 0)
+											.then_some(live_events.min(u32::MAX as usize) as u32),
+									)
+									.clicked()
+									{
+										this.community_ui.open_events(state, guild, commands);
+									}
+								}
+								if state.has_member_onboarding(guild) {
+									if sidebar_shortcut_row(
+										ui,
+										(guild, "sidebar-channels-roles"),
+										icons::Icon::Thread,
+										&language.text("sidebar-channels-roles"),
+										state.browse_channels == Some(guild),
+										None,
+									)
+									.clicked()
+									{
+										this.browse_channels.open_tab(
+											state,
+											guild,
+											crate::browse_channels::Tab::Customize,
+										);
+									}
+								} else if sidebar_shortcut_row(
+									ui,
+									(guild, "browse-channels-title"),
+									icons::Icon::Hash,
+									&language.text("browse-channels-title"),
+									state.browse_channels == Some(guild),
+									None,
+								)
+								.clicked()
+								{
+									this.browse_channels.open(state, guild);
+								}
+								if directory
+									&& sidebar_shortcut_row(
+										ui,
+										(guild, "members"),
+										icons::Icon::People,
+										&language.text("members"),
+										false,
+										None,
+									)
+									.clicked()
+								{
+									commands.extend(this.open_member_sidebar(state, guild));
+								}
+								if let Some(channel) = state.selected.filter(|_| members_here)
+									&& sidebar_shortcut_row(
+										ui,
+										(guild, "sidebar-channel-members"),
+										icons::Icon::People,
+										&language.text("sidebar-channel-members"),
+										this.guild_member_view_channel(state).is_some(),
+										None,
+									)
+									.clicked()
+								{
+									this.guild_members_view =
+										Some((state.generation, guild, channel));
+									this.compact_navigation_open = false;
+									state.browse_channels = None;
+									ui.ctx().request_repaint();
+								}
+							});
+							if !state.channel_preferences_known(guild) {
+								ui.small(language.text("sidebar-channel-list-not-synced"))
+									.on_hover_text(
+										language.text("sidebar-channel-list-not-synced-tooltip"),
+									);
+							}
+							if state.browse_channels != Some(guild) {
+								crate::browse_channels::preference_feedback(
+									ui, state, guild, None, commands,
+								);
+							}
+							if !this.channel_preferences_status.is_empty() {
+								ui.colored_label(
+									design::palette(ui).warning,
+									crate::i18n::translate_if_key(this.channel_preferences_status),
+								);
+								if design::text_action(ui, "retry-shortcuts").clicked() {
+									if this.channel_preferences_loaded {
+										this.channel_preferences_changed = true;
+									} else {
+										this.channel_preferences_reload = true;
+									}
+								}
+							}
+							ui.add_space(4.0);
+							ui.separator();
+							ui.add_space(4.0);
+						}),
+					)
+				} else {
+					self.channel_list(ui, state)
+				};
 				if let Some((guild, channel, user)) = self.stream_preview_request.take()
 					&& let Some(command) = state.request_stream_preview(guild, channel, user)
 				{
@@ -1621,6 +1646,16 @@ impl MessagingUi {
 		let dm = channel
 			.as_ref()
 			.is_some_and(|c| c.kind == 1 && c.guild.is_none());
+		let is_forum = channel.as_ref().is_some_and(|c| state.is_forum(c.id));
+		let forum_parent = channel
+			.as_ref()
+			.filter(|c| state.is_forum_post(c.id))
+			.and_then(|c| c.parent_id)
+			.and_then(|parent_id| {
+				state
+					.channel(parent_id)
+					.map(|parent| (parent_id, parent.name.clone()))
+			});
 		let shortcuts_available = self.shortcuts_available(state);
 		ui.horizontal_centered(|ui| {
 			ui.spacing_mut().item_spacing.x = 8.0;
@@ -1667,6 +1702,45 @@ impl MessagingUi {
 						}
 					} else {
 						icons::inline(ui, icons::Icon::People, 22.0, colors.muted);
+					}
+				}
+				Some(_) if forum_parent.is_some() => {
+					if let Some((parent_id, parent_name)) = &forum_parent {
+						let max_crumb = (ui.available_width() * 0.28).clamp(72.0, 168.0);
+						let back_response = ui
+							.scope(|ui| {
+								ui.spacing_mut().button_padding = egui::vec2(8.0, 4.0);
+								ui.set_max_width(max_crumb);
+								let button = egui::Button::new((
+									icons::atom(icons::Icon::ArrowLeft, 14.0, colors.text),
+									design::medium(ui, parent_name.as_str(), 13.0)
+										.color(colors.text),
+								))
+								.gap(5.0)
+								.wrap_mode(egui::TextWrapMode::Truncate)
+								.fill(colors.raised)
+								.stroke(egui::Stroke::new(1.0, colors.border))
+								.corner_radius(design::RADIUS_CONTROL)
+								.min_size(egui::vec2(0.0, 28.0));
+								let response = ui
+									.add(button)
+									.on_hover_cursor(egui::CursorIcon::PointingHand)
+									.on_hover_text(parent_name.as_str());
+								design::focus_outline(ui, &response, design::RADIUS_CONTROL);
+								response.accessible_name(parent_name.clone())
+							})
+							.inner;
+						if back_response.clicked()
+							&& let Some(command) = state.select(*parent_id)
+						{
+							commands.push(command);
+						}
+						icons::inline(
+							ui,
+							icons::Icon::ChevronRight,
+							14.0,
+							colors.muted.gamma_multiply(0.8),
+						);
 					}
 				}
 				Some(c) => {
@@ -1756,18 +1830,17 @@ impl MessagingUi {
 							self.search.return_to_results(state);
 						}
 					} else {
-						let forum = channel.as_ref().is_some_and(|c| state.is_forum(c.id));
-						let label = language.text(if forum {
+						let label = language.text(if is_forum {
 							"forum-search-messages"
 						} else {
 							"search"
 						});
-						let clicked = if forum && ui.ctx().content_rect().width() < 620.0 {
+						let clicked = if is_forum && ui.ctx().content_rect().width() < 620.0 {
 							state.can_search()
 								&& icons::button(ui, icons::Icon::Search, 32.0, &label).clicked()
 						} else {
 							header_search_button(ui, state.can_search(), &label)
-								.on_hover_text(if forum {
+								.on_hover_text(if is_forum {
 									label
 								} else {
 									language.text("search-conversation")
@@ -1782,54 +1855,59 @@ impl MessagingUi {
 						}
 					}
 					ui.add_space(4.0);
-					if icons::toggle(
-						ui,
-						icons::Icon::People,
-						32.0,
-						show_members,
-						&language.text("show-member-list"),
-					)
-					.clicked()
-					{
-						if self.guild_member_view_channel(state).is_some() {
-							self.guild_members_view = None;
-						} else if wide_members {
-							let shown = self.members_preference(state);
-							*shown = !*shown;
-						} else {
-							self.members_narrow_open = !self.members_narrow_open;
+					if !is_forum {
+						if icons::toggle(
+							ui,
+							icons::Icon::People,
+							32.0,
+							show_members,
+							&language.text("show-member-list"),
+						)
+						.clicked()
+						{
+							if self.guild_member_view_channel(state).is_some() {
+								self.guild_members_view = None;
+							} else if wide_members {
+								let shown = self.members_preference(state);
+								*shown = !*shown;
+							} else {
+								self.members_narrow_open = !self.members_narrow_open;
+							}
 						}
-					}
-					let pins_open = self.search.open && self.search.pins();
-					let unread_pins =
-						!pins_open && channel.as_ref().is_some_and(|c| self.has_unread_pins(c));
-					let pins = ui
-						.add_enabled_ui(state.can_search() || pins_open, |ui| {
-							icons::toggle(
-								ui,
-								icons::Icon::Pin,
-								32.0,
-								pins_open,
-								&language.text("pinned-messages"),
-							)
-						})
-						.inner;
-					if unread_pins {
-						let dot_center = egui::pos2(pins.rect.right() - 6.0, pins.rect.top() + 7.0);
-						ui.painter().circle_filled(dot_center, 4.0, colors.danger);
-					}
-					if pins.clicked() && self.search.toggle(true) {
-						if let Some(c) = channel.as_ref() {
-							self.mark_pins_viewed(c.id, state);
+						let pins_open = self.search.open && self.search.pins();
+						let unread_pins =
+							!pins_open && channel.as_ref().is_some_and(|c| self.has_unread_pins(c));
+						let pins = ui
+							.add_enabled_ui(state.can_search() || pins_open, |ui| {
+								icons::toggle(
+									ui,
+									icons::Icon::Pin,
+									32.0,
+									pins_open,
+									&language.text("pinned-messages"),
+								)
+							})
+							.inner;
+						if unread_pins {
+							let dot_center =
+								egui::pos2(pins.rect.right() - 6.0, pins.rect.top() + 7.0);
+							ui.painter().circle_filled(dot_center, 4.0, colors.danger);
 						}
-						if let Some(command) = state.request_pins() {
-							commands.push(command);
+						if pins.clicked() && self.search.toggle(true) {
+							if let Some(c) = channel.as_ref() {
+								self.mark_pins_viewed(c.id, state);
+							}
+							if let Some(command) = state.request_pins() {
+								commands.push(command);
+							}
 						}
-					}
-					self.pins_anchor =
-						(self.search.open && self.search.pins()).then_some(pins.rect);
-					if self.pins_anchor.is_some() {
-						self.search.remember_pins_trigger(state, pins.id);
+						self.pins_anchor =
+							(self.search.open && self.search.pins()).then_some(pins.rect);
+						if self.pins_anchor.is_some() {
+							self.search.remember_pins_trigger(state, pins.id);
+						}
+					} else {
+						self.pins_anchor = None;
 					}
 					if let Some(c) = channel
 						.as_ref()
@@ -1891,7 +1969,7 @@ impl MessagingUi {
 						|| language.text("direct-messages"),
 						|c| state.conversation_name(c).to_owned(),
 					);
-					let channel_topic = (!selected_voice && !dm)
+					let channel_topic = (!selected_voice && !dm && !is_forum)
 						.then(|| {
 							channel.as_ref().and_then(|c| {
 								let topic = c.topic.as_deref()?.trim();

@@ -8,15 +8,15 @@ use model::{
 	forum::{Layout, Sort, Tag},
 };
 
-/// Filter chips beside Sort & View, and the smaller ones on a post card.
+/// Filter chips beside Sort & View, and the smaller recessed ones on a post card.
 const TAG_HEIGHT: f32 = 30.0;
-const CARD_TAG_HEIGHT: f32 = 24.0;
+const CARD_TAG_HEIGHT: f32 = 22.0;
 /// Tags a card lists before folding the rest into a "+N" pill.
 const CARD_TAGS: usize = 3;
 /// Edge of the starter image beside a post card.
-const PREVIEW: f32 = 72.0;
+const PREVIEW: f32 = 80.0;
 /// Narrowest gallery tile before a row drops a column.
-const GALLERY_TILE: f32 = 300.0;
+const GALLERY_TILE: f32 = 280.0;
 
 fn sort_label(sort: Sort) -> String {
 	crate::i18n::translate_if_key(match sort {
@@ -208,10 +208,15 @@ impl ForumUi {
 			)
 			.show(ui, |ui| {
 				egui::Frame::new()
-					.inner_margin(egui::Margin::symmetric(16, 12))
+					.inner_margin(egui::Margin {
+						left: 16,
+						right: 16,
+						top: 12,
+						bottom: 24,
+					})
 					.show(ui, |ui| {
 						ui.set_width(ui.available_width());
-						ui.spacing_mut().item_spacing.y = 12.0;
+						ui.spacing_mut().item_spacing.y = 10.0;
 						if let Some(topic) = state
 							.channel(forum)
 							.and_then(|channel| channel.topic.as_deref())
@@ -219,14 +224,25 @@ impl ForumUi {
 							.filter(|topic| !topic.is_empty())
 						{
 							let colors = design::palette(ui);
+							let first_line = topic.lines().next().unwrap_or(topic).trim();
+							let overflows =
+								topic.contains('\n') || first_line.chars().count() > 140;
 							egui::Frame::new()
 								.fill(colors.raised)
 								.stroke(egui::Stroke::new(1.0, colors.border))
-								.corner_radius(design::RADIUS_CONTROL)
+								.corner_radius(10)
 								.inner_margin(egui::Margin::symmetric(12, 8))
 								.show(ui, |ui| {
 									ui.set_width(ui.available_width());
+									ui.spacing_mut().item_spacing.y = 4.0;
 									ui.horizontal(|ui| {
+										ui.spacing_mut().item_spacing.x = 6.0;
+										icons::inline(
+											ui,
+											icons::Icon::Bookmark,
+											14.0,
+											colors.muted,
+										);
 										ui.label(
 											design::semibold(
 												ui,
@@ -235,39 +251,42 @@ impl ForumUi {
 											)
 											.color(colors.text_strong),
 										);
-										ui.with_layout(
-											egui::Layout::right_to_left(egui::Align::Center),
-											|ui| {
-												if design::text_action(
-													ui,
-													if self.guidelines_expanded {
-														"forum-guidelines-collapse"
-													} else {
-														"forum-guidelines-expand"
-													},
-												)
-												.clicked()
-												{
-													self.guidelines_expanded =
-														!self.guidelines_expanded;
-												}
-											},
-										);
+										if overflows {
+											ui.with_layout(
+												egui::Layout::right_to_left(egui::Align::Center),
+												|ui| {
+													if design::text_action(
+														ui,
+														if self.guidelines_expanded {
+															"forum-guidelines-collapse"
+														} else {
+															"forum-guidelines-expand"
+														},
+													)
+													.clicked()
+													{
+														self.guidelines_expanded =
+															!self.guidelines_expanded;
+													}
+												},
+											);
+										}
 									});
-									let preview: String = if self.guidelines_expanded {
+									let preview: String = if self.guidelines_expanded || !overflows
+									{
 										topic.to_owned()
 									} else {
-										let line = topic.lines().next().unwrap_or(topic);
-										if line.chars().count() > 140 || topic.contains('\n') {
-											format!(
-												"{}…",
-												line.chars().take(140).collect::<String>()
-											)
-										} else {
-											line.to_owned()
-										}
+										let clipped: String =
+											first_line.chars().take(140).collect();
+										let clean = clipped.trim_end().trim_end_matches('.');
+										format!("{clean}…")
 									};
-									ui.label(RichText::new(preview).size(13.0).color(colors.muted));
+									ui.add(
+										egui::Label::new(
+											RichText::new(preview).size(13.0).color(colors.muted),
+										)
+										.wrap(),
+									);
 								});
 						}
 						server_search |= self.toolbar(ui, state, forum);
@@ -276,7 +295,10 @@ impl ForumUi {
 						}
 						ui.horizontal(|ui| {
 							ui.spacing_mut().item_spacing.x = 8.0;
-							self.sort_menu(ui);
+							if self.sort_menu(ui) && state.can_load_posts(forum) {
+								server_search = true;
+							}
+							self.layout_switcher(ui);
 							self.tag_filter(ui, state, forum, images);
 						});
 						// Only tags the forum still offers filter; a removed one matches nothing.
@@ -353,9 +375,8 @@ impl ForumUi {
 							{
 								summary_requests.push(post.id);
 							}
-							if let Some(latest) = state
-								.post_summary(post.id)
-								.and_then(|summary| summary.latest.as_ref())
+							if state.selected == Some(forum)
+								&& let Some(latest) = state.post_preview_message(post.id)
 								&& !latest.webhook && latest.roles.is_empty()
 								&& author_lookup.len() < client_core::member_search::LIMIT
 								&& !author_lookup.contains(&latest.author_id)
@@ -400,8 +421,9 @@ impl ForumUi {
 		}
 		if server_search {
 			let name = (!self.query.trim().is_empty()).then(|| self.query.trim().to_owned());
-			let tag = self.tags.first().copied();
-			if let Some(command) = state.search_forum_posts(forum, name, tag) {
+			if let Some(command) =
+				state.search_forum_posts(forum, self.sort, name, &self.tags, self.match_all)
+			{
 				commands.push(command);
 			}
 		}
@@ -441,32 +463,47 @@ impl ForumUi {
 	fn toolbar(&mut self, ui: &mut egui::Ui, state: &State, forum: Id) -> bool {
 		let colors = design::palette(ui);
 		let mut server_search = false;
+		let search_id = ui.scope_id().with(("forum-search-input", forum));
+		let search_focused = ui.ctx().memory(|m| m.has_focus(search_id));
+		let border_color = if search_focused {
+			colors.accent.gamma_multiply(0.8)
+		} else {
+			colors.border
+		};
 		egui::Frame::new()
 			.fill(colors.raised)
-			.stroke(egui::Stroke::new(1.0, colors.border))
-			.corner_radius(8)
-			.inner_margin(egui::Margin::symmetric(12, 8))
+			.stroke(egui::Stroke::new(1.0, border_color))
+			.corner_radius(10)
+			.inner_margin(egui::Margin::symmetric(12, 6))
 			.show(ui, |ui| {
 				ui.set_width(ui.available_width());
 				ui.horizontal(|ui| {
 					ui.spacing_mut().item_spacing.x = 8.0;
 					let allowed = state.can_create_post(forum);
 					ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+						let can_new = allowed && self.draft.is_none();
 						let button = ui.add_enabled(
-							allowed && self.draft.is_none(),
-							egui::Button::new(
-								design::medium(
+							can_new,
+							egui::Button::new((
+								icons::atom(icons::Icon::Plus, 15.0, colors.accent_text),
+								design::semibold(
 									ui,
 									crate::i18n::translate("forum-toolbar-new-post"),
-									14.0,
+									13.5,
 								)
 								.color(colors.accent_text),
-							)
+							))
+							.gap(5.0)
 							.fill(colors.accent)
 							.stroke(egui::Stroke::NONE)
 							.corner_radius(8)
 							.min_size(egui::vec2(0.0, 32.0)),
 						);
+						let button = if can_new {
+							button.on_hover_cursor(egui::CursorIcon::PointingHand)
+						} else {
+							button
+						};
 						if button.clicked() {
 							self.start_draft(String::new());
 						}
@@ -477,7 +514,7 @@ impl ForumUi {
 						}
 						if state.can_load_posts(forum)
 							&& (!self.query.trim().is_empty() || !self.tags.is_empty())
-							&& design::button(
+							&& design::compact_button(
 								ui,
 								"forum-search-server",
 								design::ButtonKind::Outline,
@@ -486,11 +523,32 @@ impl ForumUi {
 						{
 							server_search = true;
 						}
+						if !self.query.is_empty()
+							&& icons::button(
+								ui,
+								icons::Icon::Close,
+								24.0,
+								&crate::i18n::translate("forum-clear-post-filters"),
+							)
+							.clicked()
+						{
+							self.query.clear();
+						}
 						ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-							icons::inline(ui, icons::Icon::Search, 20.0, colors.muted);
+							icons::inline(
+								ui,
+								icons::Icon::Search,
+								18.0,
+								if search_focused {
+									colors.text
+								} else {
+									colors.muted
+								},
+							);
 							let response = ui
 								.add(
 									egui::TextEdit::singleline(&mut self.query)
+										.id(search_id)
 										.align(egui::Align2::LEFT_CENTER)
 										.char_limit(MAX_TITLE)
 										.frame(egui::Frame::NONE)
@@ -547,8 +605,10 @@ impl ForumUi {
 		});
 	}
 
-	fn sort_menu(&mut self, ui: &mut egui::Ui) {
+	/// Sort & View dropdown; returns `true` when the user changes the server sort order.
+	fn sort_menu(&mut self, ui: &mut egui::Ui) -> bool {
 		let colors = design::palette(ui);
+		let mut sort_changed = false;
 		let button = action_pill(
 			ui,
 			(
@@ -570,35 +630,158 @@ impl ForumUi {
 			crate::i18n::translate("forum-sort-menu-view")
 		));
 		egui::Popup::menu(&button)
+			.frame(crate::server_menu::popup_frame(ui.ctx()))
 			.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
 			.show(|ui| {
-				ui.set_min_width(200.0);
-				ui.spacing_mut().item_spacing.y = 6.0;
-				ui.label(design::eyebrow(
-					ui,
-					crate::i18n::translate("forum-sort-menu-sort-by"),
-					colors.muted,
-				));
+				ui.set_width(210.0);
+				ui.spacing_mut().item_spacing.y = 1.0;
+				egui::Frame::new()
+					.inner_margin(egui::Margin {
+						left: 8,
+						right: 8,
+						top: 4,
+						bottom: 3,
+					})
+					.show(ui, |ui| {
+						ui.label(design::eyebrow(
+							ui,
+							crate::i18n::translate("forum-sort-menu-sort-by"),
+							colors.muted,
+						));
+					});
 				for sort in [Sort::Activity, Sort::Created] {
-					ui.radio_value(&mut self.sort, sort, sort_label(sort));
+					if crate::server_menu::plain_menu_row(ui, &sort_label(sort), self.sort == sort)
+						.clicked()
+					{
+						if self.sort != sort {
+							self.sort = sort;
+							sort_changed = true;
+						}
+						ui.close();
+					}
 				}
-				ui.separator();
-				ui.label(design::eyebrow(
-					ui,
-					crate::i18n::translate("forum-sort-menu-view-as"),
-					colors.muted,
-				));
-				ui.radio_value(
-					&mut self.layout,
-					Layout::List,
-					crate::i18n::translate("forum-sort-menu-list"),
-				);
-				ui.radio_value(
-					&mut self.layout,
-					Layout::Gallery,
-					crate::i18n::translate("forum-sort-menu-gallery"),
-				);
+				crate::server_menu::menu_separator(ui);
+				egui::Frame::new()
+					.inner_margin(egui::Margin {
+						left: 8,
+						right: 8,
+						top: 4,
+						bottom: 3,
+					})
+					.show(ui, |ui| {
+						ui.label(design::eyebrow(
+							ui,
+							crate::i18n::translate("forum-sort-menu-view-as"),
+							colors.muted,
+						));
+					});
+				for (layout, label) in [
+					(Layout::List, "forum-sort-menu-list"),
+					(Layout::Gallery, "forum-sort-menu-gallery"),
+				] {
+					if crate::server_menu::plain_menu_row(ui, label, self.layout == layout)
+						.clicked()
+					{
+						self.layout = layout;
+						ui.close();
+					}
+				}
 			});
+		sort_changed
+	}
+
+	/// Direct 1-click segmented toggle between List View and Gallery View.
+	fn layout_switcher(&mut self, ui: &mut egui::Ui) {
+		let colors = design::palette(ui);
+		let height = TAG_HEIGHT;
+		let seg_w = 30.0;
+		let total = egui::vec2(seg_w * 2.0 + 4.0, height);
+		let (outer, _) = ui.allocate_exact_size(total, egui::Sense::hover());
+		ui.painter().rect(
+			outer,
+			height / 2.0,
+			colors.raised,
+			egui::Stroke::new(1.0, colors.border),
+			egui::StrokeKind::Inside,
+		);
+		let inner = outer.shrink(2.0);
+		let left = egui::Rect::from_min_max(
+			inner.left_top(),
+			egui::pos2(inner.center().x, inner.bottom()),
+		);
+		let right = egui::Rect::from_min_max(
+			egui::pos2(inner.center().x, inner.top()),
+			inner.right_bottom(),
+		);
+		for (layout, rect, label, id_salt) in [
+			(
+				Layout::List,
+				left,
+				crate::i18n::translate("forum-sort-menu-list"),
+				"forum-layout-list",
+			),
+			(
+				Layout::Gallery,
+				right,
+				crate::i18n::translate("forum-sort-menu-gallery"),
+				"forum-layout-gallery",
+			),
+		] {
+			let selected = self.layout == layout;
+			let response = ui
+				.interact(rect, ui.scope_id().with(id_salt), egui::Sense::click())
+				.on_hover_cursor(egui::CursorIcon::PointingHand)
+				.on_hover_text(&label);
+			response.widget_info(|| {
+				egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, &label)
+			});
+			let hot = response.hovered() || response.has_focus();
+			if selected {
+				ui.painter()
+					.rect_filled(rect, (height - 4.0) / 2.0, colors.selected);
+			} else if hot {
+				ui.painter()
+					.rect_filled(rect, (height - 4.0) / 2.0, colors.hover);
+			}
+			let fg = if selected || hot {
+				colors.text_strong
+			} else {
+				colors.muted
+			};
+			let c = rect.center();
+			match layout {
+				Layout::List => {
+					for dy in [-4.0_f32, 0.0, 4.0] {
+						ui.painter().rect_filled(
+							egui::Rect::from_center_size(
+								egui::pos2(c.x, c.y + dy),
+								egui::vec2(12.0, 1.8),
+							),
+							0.9,
+							fg,
+						);
+					}
+				}
+				Layout::Gallery => {
+					for dx in [-3.2_f32, 3.2] {
+						for dy in [-3.2_f32, 3.2] {
+							ui.painter().rect_filled(
+								egui::Rect::from_center_size(
+									egui::pos2(c.x + dx, c.y + dy),
+									egui::vec2(4.6, 4.6),
+								),
+								1.2,
+								fg,
+							);
+						}
+					}
+				}
+			}
+			design::focus_outline(ui, &response, ((height - 4.0) / 2.0) as u8);
+			if response.clicked() {
+				self.layout = layout;
+			}
+		}
 	}
 
 	/// Discord's tag bar: the tags that fit as toggles, then a menu holding all of them.
@@ -608,7 +791,7 @@ impl ForumUi {
 		if offered.is_empty() {
 			return;
 		}
-		let (rule, _) = ui.allocate_exact_size(egui::vec2(1.0, 20.0), egui::Sense::hover());
+		let (rule, _) = ui.allocate_exact_size(egui::vec2(1.0, 18.0), egui::Sense::hover());
 		ui.painter().rect_filled(rule, 0, colors.border);
 		let menu_label = if self.tags.is_empty() {
 			crate::i18n::translate("forum-tag-filter-all")
@@ -654,75 +837,102 @@ impl ForumUi {
 			button
 		};
 		egui::Popup::menu(&button)
+			.frame(crate::server_menu::popup_frame(ui.ctx()))
 			.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
 			.show(|ui| {
-				ui.set_max_width(360.0);
-				ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
-				ui.horizontal(|ui| {
-					ui.label(
-						design::semibold(
-							ui,
-							crate::i18n::translate("forum-tag-filter-select-tags"),
-							15.0,
-						)
-						.color(colors.muted),
-					);
-					count_badge(ui, self.tags.len());
-				});
-				ui.horizontal_wrapped(|ui| {
-					for tag in offered {
-						let selected = self.tags.contains(&tag.id);
-						if tag_pill(
-							ui,
-							(images, state.demo),
-							tag,
-							selected,
-							TAG_HEIGHT,
-							egui::Sense::click(),
-						)
-						.clicked()
-						{
-							toggle(&mut self.tags, tag.id, usize::MAX);
-						}
-					}
-				});
-				ui.horizontal(|ui| {
-					ui.label(
-						RichText::new(crate::i18n::translate("forum-tag-filter-match"))
-							.size(13.0)
-							.color(colors.muted),
-					);
-					ui.radio_value(
-						&mut self.match_all,
-						false,
-						crate::i18n::translate("forum-tag-filter-some"),
-					)
-					.on_hover_text(crate::i18n::translate(
-						"forum-tag-filter-show-posts-with-any-selected-tag",
-					));
-					ui.radio_value(
-						&mut self.match_all,
-						true,
-						crate::i18n::translate("forum-tag-filter-all"),
-					)
-					.on_hover_text(crate::i18n::translate(
-						"forum-tag-filter-show-only-posts-with-every-selected-tag",
-					));
-				});
-				ui.separator();
-				if ui
-					.add_enabled(
-						!self.tags.is_empty(),
-						egui::Button::new(
-							RichText::new(crate::i18n::translate("forum-tag-filter-clear-all"))
-								.color(colors.link),
-						)
-						.frame(false),
-					)
-					.clicked()
-				{
-					self.tags.clear();
-				}
+				egui::Frame::new()
+					.inner_margin(egui::Margin::same(6))
+					.show(ui, |ui| {
+						ui.set_max_width(340.0);
+						ui.spacing_mut().item_spacing = egui::vec2(6.0, 8.0);
+						ui.horizontal(|ui| {
+							ui.label(
+								design::semibold(
+									ui,
+									crate::i18n::translate("forum-tag-filter-select-tags"),
+									14.0,
+								)
+								.color(colors.text_strong),
+							);
+							count_badge(ui, self.tags.len());
+						});
+						ui.horizontal_wrapped(|ui| {
+							for tag in offered {
+								let selected = self.tags.contains(&tag.id);
+								if tag_pill(
+									ui,
+									(images, state.demo),
+									tag,
+									selected,
+									TAG_HEIGHT,
+									egui::Sense::click(),
+								)
+								.clicked()
+								{
+									toggle(&mut self.tags, tag.id, usize::MAX);
+								}
+							}
+						});
+						crate::server_menu::menu_separator(ui);
+						ui.horizontal(|ui| {
+							ui.spacing_mut().item_spacing.x = 6.0;
+							ui.label(
+								RichText::new(crate::i18n::translate("forum-tag-filter-match"))
+									.size(12.5)
+									.color(colors.muted),
+							);
+							for (value, label, tip) in [
+								(
+									false,
+									"forum-tag-filter-some",
+									"forum-tag-filter-show-posts-with-any-selected-tag",
+								),
+								(
+									true,
+									"forum-tag-filter-all",
+									"forum-tag-filter-show-only-posts-with-every-selected-tag",
+								),
+							] {
+								let active = self.match_all == value;
+								let pill = action_pill(ui, (None, None), label, 24.0, active)
+									.on_hover_text(crate::i18n::translate(tip));
+								if pill.clicked() {
+									self.match_all = value;
+								}
+							}
+							ui.with_layout(
+								egui::Layout::right_to_left(egui::Align::Center),
+								|ui| {
+									let clear = ui.add_enabled(
+										!self.tags.is_empty(),
+										egui::Button::new(
+											design::medium(
+												ui,
+												crate::i18n::translate(
+													"forum-tag-filter-clear-all",
+												),
+												12.5,
+											)
+											.color(if self.tags.is_empty() {
+												colors.muted.gamma_multiply(0.5)
+											} else {
+												colors.link
+											}),
+										)
+										.frame(false),
+									);
+									let clear = if !self.tags.is_empty() {
+										clear.on_hover_cursor(egui::CursorIcon::PointingHand)
+									} else {
+										clear
+									};
+									if clear.clicked() {
+										self.tags.clear();
+									}
+								},
+							);
+						});
+					});
 			});
 	}
 
@@ -765,76 +975,97 @@ impl ForumUi {
 				ui.set_width(ui.available_width());
 				ui.spacing_mut().item_spacing.y = 0.0;
 				egui::Frame::new()
-					.inner_margin(egui::Margin::symmetric(16, 14))
+					.inner_margin(egui::Margin::symmetric(16, 12))
 					.show(ui, |ui| {
 						ui.set_width(ui.available_width());
+						ui.spacing_mut().item_spacing.y = 6.0;
+						// Title aligns flush-left with the body; the discard button sits top-right.
+						ui.horizontal(|ui| {
+							ui.spacing_mut().item_spacing.x = 8.0;
+							ui.with_layout(
+								egui::Layout::right_to_left(egui::Align::Center),
+								|ui| {
+									if icons::button(
+										ui,
+										icons::Icon::Close,
+										24.0,
+										&crate::i18n::translate("forum-composer-discard-this-post"),
+									)
+									.clicked()
+									{
+										cancel = true;
+									}
+									ui.with_layout(
+										egui::Layout::left_to_right(egui::Align::Center),
+										|ui| {
+											let title_selection =
+												crate::text_menu::selection_for_menu(
+													ui.ctx(),
+													title_id(),
+												);
+											let title_pasted = crate::text_menu::begin_paste_undo(
+												ui.ctx(),
+												title_id(),
+												&draft.title,
+											);
+											let mut title = ui.add(
+												egui::TextEdit::singleline(&mut draft.title)
+													.id(title_id())
+													.align(egui::Align2::LEFT_CENTER)
+													.char_limit(MAX_TITLE)
+													.frame(egui::Frame::NONE)
+													.font(egui::FontId::new(
+														18.0,
+														design::semibold_family(ui.ctx()),
+													))
+													.text_color(colors.text_strong)
+													.hint_text(
+														design::semibold(
+															ui,
+															crate::i18n::translate(
+																"forum-composer-title",
+															),
+															18.0,
+														)
+														.color(colors.muted),
+													)
+													.desired_width(ui.available_width().max(80.0)),
+											);
+											if title_pasted {
+												crate::text_menu::undo_checkpoint(
+													ui.ctx(),
+													title_id(),
+													&draft.title,
+												);
+											}
+											if crate::text_menu::show(
+												&mut title,
+												title_id(),
+												&mut draft.title,
+												true,
+												title_selection,
+											) {
+												*paste =
+													Some((state.generation, forum, title_id()));
+											}
+											let title = title.accessible_name(
+												crate::i18n::translate("forum-composer-title"),
+											);
+											if draft.focus {
+												title.request_focus();
+												draft.focus = false;
+											}
+										},
+									);
+								},
+							);
+						});
 						ui.horizontal_top(|ui| {
-							ui.spacing_mut().item_spacing.x = 10.0;
-							if icons::button(
-								ui,
-								icons::Icon::Close,
-								22.0,
-								&crate::i18n::translate("forum-composer-discard-this-post"),
-							)
-							.clicked()
-							{
-								cancel = true;
-							}
-							let fields = (ui.available_width() - THUMB - 10.0).max(160.0);
+							ui.spacing_mut().item_spacing.x = 12.0;
+							let fields = (ui.available_width() - THUMB - 12.0).max(160.0);
 							ui.vertical(|ui| {
 								ui.set_width(fields);
 								ui.spacing_mut().item_spacing.y = 4.0;
-								let title_selection =
-									crate::text_menu::selection_for_menu(ui.ctx(), title_id());
-								let title_pasted = crate::text_menu::begin_paste_undo(
-									ui.ctx(),
-									title_id(),
-									&draft.title,
-								);
-								let mut title = ui.add(
-									egui::TextEdit::singleline(&mut draft.title)
-										.id(title_id())
-										.align(egui::Align2::LEFT_CENTER)
-										.char_limit(MAX_TITLE)
-										.frame(egui::Frame::NONE)
-										.font(egui::FontId::new(
-											20.0,
-											design::semibold_family(ui.ctx()),
-										))
-										.text_color(colors.text_strong)
-										.hint_text(
-											design::semibold(
-												ui,
-												crate::i18n::translate("forum-composer-title"),
-												20.0,
-											)
-											.color(colors.muted),
-										)
-										.desired_width(f32::INFINITY),
-								);
-								if title_pasted {
-									crate::text_menu::undo_checkpoint(
-										ui.ctx(),
-										title_id(),
-										&draft.title,
-									);
-								}
-								if crate::text_menu::show(
-									&mut title,
-									title_id(),
-									&mut draft.title,
-									true,
-									title_selection,
-								) {
-									*paste = Some((state.generation, forum, title_id()));
-								}
-								let title = title.accessible_name(crate::i18n::translate(
-									"forum-composer-title",
-								));
-								if draft.focus {
-									title.request_focus();
-									draft.focus = false;
-								}
 								let body_focused = ui.ctx().memory(|m| m.has_focus(body_id()));
 								let cursor_before =
 									egui::text_edit::TextEditState::load(ui.ctx(), body_id())
@@ -899,7 +1130,7 @@ impl ForumUi {
 											RichText::new(crate::i18n::translate(
 												"forum-composer-enter-a-message",
 											))
-											.size(15.0)
+											.size(14.5)
 											.color(colors.muted),
 										)
 										.desired_rows(3)
@@ -946,17 +1177,18 @@ impl ForumUi {
 					egui::vec2(ui.available_width(), 1.0),
 					egui::Sense::hover(),
 				);
-				ui.painter().rect_filled(rule, 0, colors.border);
+				ui.painter()
+					.rect_filled(rule, 0, colors.border.gamma_multiply(0.75));
 				egui::Frame::new()
-					.inner_margin(egui::Margin::symmetric(12, 10))
+					.inner_margin(egui::Margin::symmetric(12, 8))
 					.show(ui, |ui| {
 						ui.set_width(ui.available_width());
 						ui.horizontal_wrapped(|ui| {
-							ui.spacing_mut().item_spacing.x = 6.0;
+							ui.spacing_mut().item_spacing.x = 4.0;
 							let emoji_trigger = icons::button(
 								ui,
 								icons::Icon::Smile,
-								24.0,
+								26.0,
 								&crate::i18n::translate("forum-composer-emoji"),
 							);
 							if emoji_trigger.clicked() {
@@ -975,26 +1207,44 @@ impl ForumUi {
 									false,
 								);
 							}
-							for (label, style) in [
-								("B", crate::formatting::Style::Bold),
-								("I", crate::formatting::Style::Italic),
-								("`", crate::formatting::Style::Code),
-								("||", crate::formatting::Style::Spoiler),
-								(">", crate::formatting::Style::Quote),
-							] {
-								if ui
-									.add(
-										egui::Button::new(
-											RichText::new(label).size(12.0).color(colors.muted),
+							ui.scope(|ui| {
+								ui.visuals_mut().widgets.hovered.bg_stroke = egui::Stroke::NONE;
+								ui.visuals_mut().widgets.active.bg_stroke = egui::Stroke::NONE;
+								for (label, style, tip) in [
+									("B", crate::formatting::Style::Bold, "Bold"),
+									("I", crate::formatting::Style::Italic, "Italic"),
+									("`", crate::formatting::Style::Code, "Inline code"),
+									("||", crate::formatting::Style::Spoiler, "Spoiler"),
+									(">", crate::formatting::Style::Quote, "Quote"),
+								] {
+									let rich = match style {
+										crate::formatting::Style::Bold => {
+											design::semibold(ui, label, 13.0).color(colors.muted)
+										}
+										crate::formatting::Style::Italic => RichText::new(label)
+											.italics()
+											.size(13.0)
+											.color(colors.muted),
+										crate::formatting::Style::Code => RichText::new(label)
+											.monospace()
+											.size(13.0)
+											.color(colors.muted),
+										_ => design::medium(ui, label, 12.5).color(colors.muted),
+									};
+									let button = ui
+										.add(
+											egui::Button::new(rich)
+												.frame_when_inactive(false)
+												.min_size(egui::vec2(26.0, 26.0))
+												.corner_radius(6),
 										)
-										.min_size(egui::vec2(24.0, 24.0))
-										.corner_radius(6),
-									)
-									.clicked()
-								{
-									apply_forum_format(ui.ctx(), &mut draft.body, style);
+										.on_hover_cursor(egui::CursorIcon::PointingHand)
+										.on_hover_text(tip);
+									if button.clicked() {
+										apply_forum_format(ui.ctx(), &mut draft.body, style);
+									}
 								}
-							}
+							});
 							ui.with_layout(
 								egui::Layout::right_to_left(egui::Align::Center),
 								|ui| {
@@ -1006,21 +1256,27 @@ impl ForumUi {
 											!staged.files.is_empty(),
 										) && (!draft.tags.is_empty()
 										|| !state.forum_requires_tag(forum));
+									let can_post = ready && !draft.submitted && !posting;
 									let post = ui.add_enabled(
-										ready && !draft.submitted && !posting,
+										can_post,
 										egui::Button::new(
-											design::medium(
+											design::semibold(
 												ui,
 												crate::i18n::translate("forum-composer-post"),
-												14.0,
+												13.5,
 											)
 											.color(colors.accent_text),
 										)
 										.fill(colors.accent)
 										.stroke(egui::Stroke::NONE)
 										.corner_radius(8)
-										.min_size(egui::vec2(96.0, 34.0)),
+										.min_size(egui::vec2(88.0, 32.0)),
 									);
+									let post = if can_post {
+										post.on_hover_cursor(egui::CursorIcon::PointingHand)
+									} else {
+										post
+									};
 									submit = post.clicked();
 									if posting {
 										ui.label(
@@ -1043,7 +1299,7 @@ impl ForumUi {
 											.chars()
 											.count()
 										))
-										.size(11.0)
+										.size(11.5)
 										.color(colors.muted),
 									);
 								},
@@ -1479,60 +1735,65 @@ fn post_tags(
 			);
 		}
 		egui::Popup::menu(&button)
+			.frame(crate::server_menu::popup_frame(ui.ctx()))
 			.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
 			.show(|ui| {
-				ui.set_max_width(360.0);
-				ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
-				ui.horizontal(|ui| {
-					ui.label(
-						design::semibold(
-							ui,
-							crate::i18n::translate("forum-post-tags-select-tags"),
-							15.0,
-						)
-						.color(colors.muted),
-					);
-					count_badge(ui, picked.len());
-					ui.label(
-						RichText::new(format!(
-							"{} {}",
-							crate::i18n::translate("forum-post-tags-up-to"),
-							model::forum::MAX_APPLIED_TAGS
-						))
-						.size(12.0)
-						.color(colors.muted),
-					);
-				});
-				ui.horizontal_wrapped(|ui| {
-					for tag in offered {
-						let selected = picked.contains(&tag.id);
-						let allowed = selected
-							|| (picked.len() < model::forum::MAX_APPLIED_TAGS
-								&& state.can_apply_tag(forum, tag));
-						let pill = ui
-							.add_enabled_ui(allowed, |ui| {
-								tag_pill(
+				egui::Frame::new()
+					.inner_margin(egui::Margin::same(6))
+					.show(ui, |ui| {
+						ui.set_max_width(340.0);
+						ui.spacing_mut().item_spacing = egui::vec2(6.0, 8.0);
+						ui.horizontal(|ui| {
+							ui.label(
+								design::semibold(
 									ui,
-									(images, demo),
-									tag,
-									selected,
-									TAG_HEIGHT,
-									egui::Sense::click(),
+									crate::i18n::translate("forum-post-tags-select-tags"),
+									14.0,
 								)
-							})
-							.inner;
-						let pill = if tag.moderated && !state.can_apply_tag(forum, tag) {
-							pill.on_disabled_hover_text(crate::i18n::translate(
-								"forum-post-tags-only-moderators-can-apply-this-tag",
-							))
-						} else {
-							pill
-						};
-						if pill.clicked() {
-							toggle(picked, tag.id, model::forum::MAX_APPLIED_TAGS);
-						}
-					}
-				});
+								.color(colors.text_strong),
+							);
+							count_badge(ui, picked.len());
+							ui.label(
+								RichText::new(format!(
+									"{} {}",
+									crate::i18n::translate("forum-post-tags-up-to"),
+									model::forum::MAX_APPLIED_TAGS
+								))
+								.size(12.0)
+								.color(colors.muted),
+							);
+						});
+						ui.horizontal_wrapped(|ui| {
+							for tag in offered {
+								let selected = picked.contains(&tag.id);
+								let allowed = selected
+									|| (picked.len() < model::forum::MAX_APPLIED_TAGS
+										&& state.can_apply_tag(forum, tag));
+								let pill = ui
+									.add_enabled_ui(allowed, |ui| {
+										tag_pill(
+											ui,
+											(images, demo),
+											tag,
+											selected,
+											TAG_HEIGHT,
+											egui::Sense::click(),
+										)
+									})
+									.inner;
+								let pill = if tag.moderated && !state.can_apply_tag(forum, tag) {
+									pill.on_disabled_hover_text(crate::i18n::translate(
+										"forum-post-tags-only-moderators-can-apply-this-tag",
+									))
+								} else {
+									pill
+								};
+								if pill.clicked() {
+									toggle(picked, tag.id, model::forum::MAX_APPLIED_TAGS);
+								}
+							}
+						});
+					});
 			});
 	});
 }
@@ -1562,6 +1823,11 @@ fn action_pill(
 		egui::Sense::click(),
 	);
 	let enabled = ui.is_enabled();
+	let response = if enabled {
+		response.on_hover_cursor(egui::CursorIcon::PointingHand)
+	} else {
+		response
+	};
 	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, &label));
 	if !ui.is_rect_visible(rect) {
 		return response;
@@ -1641,10 +1907,11 @@ fn count_badge(ui: &mut egui::Ui, count: usize) {
 }
 
 fn tag_font(ui: &egui::Ui, height: f32) -> egui::FontId {
-	egui::FontId::new(
-		if height < TAG_HEIGHT { 12.0 } else { 14.0 },
-		design::semibold_family(ui.ctx()),
-	)
+	if height < TAG_HEIGHT {
+		egui::FontId::new(11.5, design::medium_family(ui.ctx()))
+	} else {
+		egui::FontId::new(13.5, design::semibold_family(ui.ctx()))
+	}
 }
 
 /// Does this emoji have artwork to paint: a custom emoji, or a Unicode one in the atlas?
@@ -1653,7 +1920,8 @@ fn has_emoji(ctx: &egui::Context, id: Option<Id>, name: Option<&str>) -> bool {
 		|| name.is_some_and(|name| crate::emoji::lookup(name).is_some() && crate::emoji::ready(ctx))
 }
 
-/// Paint a custom emoji from the image cache, or a Unicode one from the Twemoji atlas.
+/// Paint a custom emoji from the image cache, or a Unicode one from the Twemoji atlas,
+/// falling back cleanly so emoji slots never collapse into blank holes.
 pub(crate) fn paint_emoji(
 	ui: &egui::Ui,
 	(images, demo): (&mut Avatars, bool),
@@ -1666,6 +1934,28 @@ pub(crate) fn paint_emoji(
 	};
 	if let Some(image) = image {
 		image.paint_at(ui, rect);
+		return;
+	}
+	let colors = design::palette(ui);
+	if id.is_none()
+		&& let Some(text) = name.map(str::trim).filter(|text| !text.is_empty())
+	{
+		let galley = ui.painter().layout_no_wrap(
+			text.to_owned(),
+			egui::FontId::proportional((rect.height() * 0.78).clamp(10.0, 16.0)),
+			colors.text,
+		);
+		let pos = rect.center() - galley.size() / 2.0;
+		ui.painter()
+			.with_clip_rect(rect.expand(2.0))
+			.galley(pos, galley, colors.text);
+	} else {
+		icons::paint(
+			ui.painter(),
+			icons::Icon::Smile,
+			rect.shrink(1.0),
+			colors.muted.gamma_multiply(0.55),
+		);
 	}
 }
 
@@ -1676,11 +1966,11 @@ pub(crate) fn pill_width(ui: &egui::Ui, tag: &Tag, height: f32) -> f32 {
 		.size()
 		.x;
 	let emoji = if has_emoji(ui.ctx(), tag.emoji_id, tag.emoji_name.as_deref()) {
-		(height * 0.6).round() + 6.0
+		(height * 0.6).round() + 5.0
 	} else {
 		0.0
 	};
-	(height * 0.45).round() * 2.0 + text + emoji
+	(height * 0.42).round() * 2.0 + text + emoji
 }
 
 /// One rounded tag with its emoji: accent-filled when selected, quiet otherwise.
@@ -1697,6 +1987,11 @@ pub(crate) fn tag_pill(
 		ui.allocate_exact_size(egui::vec2(pill_width(ui, tag, height), height), sense);
 	let enabled = ui.is_enabled();
 	let interactive = sense.senses_click();
+	let response = if interactive && enabled {
+		response.on_hover_cursor(egui::CursorIcon::PointingHand)
+	} else {
+		response
+	};
 	if interactive {
 		response.widget_info(|| {
 			egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, selected, &tag.name)
@@ -1706,10 +2001,17 @@ pub(crate) fn tag_pill(
 		return response;
 	}
 	let hot = interactive && enabled && (response.hovered() || response.has_focus());
+	let recessed_card_chip = !interactive && height < TAG_HEIGHT;
 	let (fill, stroke, text) = if selected {
 		(colors.accent, colors.accent, colors.accent_text)
 	} else if hot {
 		(colors.hover, colors.border, colors.text_strong)
+	} else if recessed_card_chip {
+		(
+			design::mix(colors.sidebar, colors.chat, 0.45),
+			colors.border.gamma_multiply(0.85),
+			colors.text,
+		)
 	} else {
 		(colors.raised, colors.border, colors.text_strong)
 	};
@@ -1733,7 +2035,7 @@ pub(crate) fn tag_pill(
 			egui::StrokeKind::Outside,
 		);
 	}
-	let mut x = rect.left() + (height * 0.45).round();
+	let mut x = rect.left() + (height * 0.42).round();
 	if has_emoji(ui.ctx(), tag.emoji_id, tag.emoji_name.as_deref()) {
 		let size = (height * 0.6).round();
 		paint_emoji(
@@ -1745,7 +2047,7 @@ pub(crate) fn tag_pill(
 				egui::Vec2::splat(size),
 			),
 		);
-		x += size + 6.0;
+		x += size + 5.0;
 	}
 	let galley = ui
 		.painter()
@@ -1758,10 +2060,119 @@ pub(crate) fn tag_pill(
 	response
 }
 
+/// High-contrast foreground for accent-tinted pills (`Pinned`, `New`) in dark and light themes.
+fn accent_tint_fg(colors: design::Palette) -> egui::Color32 {
+	if colors.is_dark() {
+		design::mix(colors.accent, egui::Color32::WHITE, 0.45)
+	} else {
+		colors.accent
+	}
+}
+
+/// Paint a compact tinted badge pill directly at a deterministic height so inline rows stay centered.
+fn paint_inline_badge(
+	ui: &mut egui::Ui,
+	icon: Option<icons::Icon>,
+	label: &str,
+	height: f32,
+	fill: egui::Color32,
+	stroke: Option<egui::Color32>,
+	fg: egui::Color32,
+) {
+	let font = egui::FontId::new(11.0, design::semibold_family(ui.ctx()));
+	let galley = ui.painter().layout_no_wrap(label.to_owned(), font, fg);
+	let icon_w = icon.map_or(0.0, |_| 11.0 + 3.0);
+	let width = (6.0 + icon_w + galley.size().x + 6.0).ceil();
+	let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+	if !ui.is_rect_visible(rect) {
+		return;
+	}
+	let stroke = stroke.map_or(egui::Stroke::NONE, |color| egui::Stroke::new(1.0, color));
+	ui.painter()
+		.rect(rect, 5.0, fill, stroke, egui::StrokeKind::Inside);
+	let mut x = rect.left() + 6.0;
+	if let Some(icon) = icon {
+		icons::paint(
+			ui.painter(),
+			icon,
+			egui::Rect::from_min_size(
+				egui::pos2(x, rect.center().y - 5.5),
+				egui::Vec2::splat(11.0),
+			),
+			fg,
+		);
+		x += 14.0;
+	}
+	ui.painter().galley(
+		egui::pos2(x, rect.center().y - galley.size().y / 2.0),
+		galley,
+		fg,
+	);
+}
+
+/// Crisp `Pinned` pill badge with leading pin icon, legible on dark and light surfaces.
+fn pinned_badge(ui: &mut egui::Ui) {
+	let colors = design::palette(ui);
+	let fg = accent_tint_fg(colors);
+	let label = crate::i18n::translate("forum-post-pinned");
+	paint_inline_badge(
+		ui,
+		Some(icons::Icon::Pin),
+		&label,
+		20.0,
+		colors
+			.accent
+			.gamma_multiply(if colors.is_dark() { 0.22 } else { 0.14 }),
+		Some(colors.accent.gamma_multiply(0.45)),
+		fg,
+	);
+}
+
+/// Compact metadata strip rendered under the header of an opened forum post when pinned or tagged.
+pub(crate) fn post_meta_bar(ui: &mut egui::Ui, state: &State, channel: Id, images: &mut Avatars) {
+	let Some(post) = state.channel(channel) else {
+		return;
+	};
+	let tags = state.post_tags(post);
+	if !post.is_pinned() && tags.is_empty() {
+		return;
+	}
+	let colors = design::palette(ui);
+	let response = egui::Frame::new()
+		.inner_margin(egui::Margin::symmetric(16, 6))
+		.show(ui, |ui| {
+			ui.set_width(ui.available_width());
+			ui.spacing_mut().interact_size.y = 0.0;
+			ui.horizontal_wrapped(|ui| {
+				ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+				if post.is_pinned() {
+					pinned_badge(ui);
+				}
+				for tag in tags {
+					tag_pill(
+						ui,
+						(images, state.demo),
+						tag,
+						false,
+						CARD_TAG_HEIGHT,
+						egui::Sense::hover(),
+					);
+				}
+			});
+		})
+		.response;
+	ui.painter().hline(
+		response.rect.x_range(),
+		response.rect.bottom(),
+		egui::Stroke::new(1.0, colors.border.gamma_multiply(0.65)),
+	);
+}
+
 /// A post's tags in the forum's order, folding extras past `limit` into "+N" like Discord.
 fn card_tags(ui: &mut egui::Ui, (images, demo): (&mut Avatars, bool), tags: &[&Tag], limit: usize) {
 	ui.horizontal(|ui| {
-		ui.spacing_mut().item_spacing.x = 6.0;
+		ui.spacing_mut().interact_size.y = 0.0;
+		ui.spacing_mut().item_spacing.x = 5.0;
 		for tag in tags.iter().take(limit) {
 			tag_pill(
 				ui,
@@ -1806,21 +2217,26 @@ fn reaction_chip(
 	reaction: &model::Reaction,
 ) -> egui::Response {
 	let colors = design::palette(ui);
-	let height = 26.0;
+	let height = 24.0;
 	let galley = ui.painter().layout_no_wrap(
 		reaction.count.to_string(),
-		egui::FontId::new(13.0, design::semibold_family(ui.ctx())),
+		egui::FontId::new(12.5, design::semibold_family(ui.ctx())),
 		if reaction.me {
 			colors.text_strong
 		} else {
 			colors.text
 		},
 	);
-	let emoji = 18.0;
+	let emoji = 15.0;
 	let (rect, response) = ui.allocate_exact_size(
-		egui::vec2(10.0 + emoji + 8.0 + galley.size().x + 12.0, height),
+		egui::vec2(8.0 + emoji + 6.0 + galley.size().x + 10.0, height),
 		egui::Sense::click(),
 	);
+	let response = if ui.is_enabled() {
+		response.on_hover_cursor(egui::CursorIcon::PointingHand)
+	} else {
+		response
+	};
 	response.widget_info(|| {
 		egui::WidgetInfo::selected(
 			egui::Role::Button,
@@ -1836,16 +2252,18 @@ fn reaction_chip(
 	let fill = if reaction.me {
 		colors
 			.accent
-			.gamma_multiply(if hovered { 0.26 } else { 0.16 })
+			.gamma_multiply(if hovered { 0.28 } else { 0.18 })
 	} else if hovered {
 		colors.hover
 	} else {
-		colors.raised
+		design::mix(colors.sidebar, colors.chat, 0.45)
 	};
-	let stroke = if reaction.me || hovered {
-		colors.accent
+	let stroke = if reaction.me {
+		colors.accent.gamma_multiply(0.7)
+	} else if hovered {
+		design::mix(colors.border, colors.muted, 0.45)
 	} else {
-		colors.border
+		colors.border.gamma_multiply(0.85)
 	};
 	ui.painter().rect(
 		rect,
@@ -1860,18 +2278,20 @@ fn reaction_chip(
 		images,
 		(reaction.emoji.id, reaction.emoji.name.as_deref()),
 		egui::Rect::from_min_size(
-			egui::pos2(rect.left() + 10.0, rect.center().y - emoji / 2.0),
+			egui::pos2(rect.left() + 8.0, rect.center().y - emoji / 2.0),
 			egui::Vec2::splat(emoji),
 		),
 	);
-	let color = if reaction.me || hovered {
+	let color = if reaction.me {
+		accent_tint_fg(colors)
+	} else if hovered {
 		colors.text_strong
 	} else {
 		colors.text
 	};
 	ui.painter().galley(
 		egui::pos2(
-			rect.left() + 10.0 + emoji + 8.0,
+			rect.left() + 8.0 + emoji + 6.0,
 			rect.center().y - galley.size().y / 2.0,
 		),
 		galley,
@@ -1880,147 +2300,201 @@ fn reaction_chip(
 	response
 }
 
-/// A post's title; read posts stay quiet and unread ones bright, like Discord.
+/// Calm interactive card surface for forum posts (subtle hover lift, accent outline only on focus).
+fn forum_card_frame(ui: &egui::Ui, response: &egui::Response) -> egui::Frame {
+	let colors = design::palette(ui);
+	let hot = response.hovered() || response.has_focus();
+	let fill = if response.is_pointer_button_down_on() {
+		design::mix(colors.raised, colors.selected, 0.45)
+	} else if hot {
+		design::mix(colors.raised, colors.hover, 0.7)
+	} else {
+		colors.raised
+	};
+	let stroke_color = if response.has_focus() {
+		colors.accent
+	} else if hot {
+		design::mix(colors.border, colors.muted, 0.45)
+	} else {
+		colors.border
+	};
+	if response.hovered() {
+		ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+	}
+	egui::Frame::new()
+		.fill(fill)
+		.stroke(egui::Stroke::new(1.0, stroke_color))
+		.corner_radius(10)
+}
+
+/// A post's title; unread posts stay bright and read posts remain clearly legible.
 fn title_row(ui: &mut egui::Ui, post: &Channel, unread: bool, mentions: u32, size: f32) {
 	let colors = design::palette(ui);
-	ui.horizontal(|ui| {
-		ui.spacing_mut().item_spacing.x = 8.0;
-		if unread {
-			let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-			ui.painter()
-				.circle_filled(rect.center(), 4.0, colors.text_strong);
-		}
-		if post.is_pinned() {
-			let label = crate::i18n::translate("forum-post-pinned");
-			egui::Frame::new()
-				.fill(colors.accent.gamma_multiply(0.18))
-				.stroke(egui::Stroke::new(1.0, colors.accent.gamma_multiply(0.5)))
-				.corner_radius(6)
-				.inner_margin(egui::Margin::symmetric(6, 1))
-				.show(ui, |ui| {
-					ui.label(design::semibold(ui, label, 11.0).color(colors.accent));
-				});
-		}
-		let badge = crate::notifications::badge_size(mentions);
-		let title_width =
-			(ui.available_width() - if mentions > 0 { badge.x + 8.0 } else { 0.0 }).max(0.0);
-		ui.allocate_ui_with_layout(
-			egui::vec2(title_width, size + 4.0),
-			egui::Layout::left_to_right(egui::Align::Center),
-			|ui| {
-				ui.set_min_width(title_width);
-				ui.add(
-					egui::Label::new(if unread {
-						design::semibold(ui, &post.name, size).color(colors.text_strong)
-					} else {
-						design::medium(ui, &post.name, size).color(colors.muted)
-					})
-					.truncate()
-					.selectable(false),
-				);
-			},
-		);
-		if mentions > 0 {
-			let (rect, _) = ui.allocate_exact_size(badge, egui::Sense::hover());
-			crate::notifications::badge(ui, rect.center(), mentions, colors.raised);
-		}
-	});
+	let row_height = (size + 6.0).max(22.0);
+	ui.allocate_ui_with_layout(
+		egui::vec2(ui.available_width(), row_height),
+		egui::Layout::left_to_right(egui::Align::Center),
+		|ui| {
+			ui.spacing_mut().interact_size.y = 0.0;
+			ui.spacing_mut().item_spacing.x = 7.0;
+			if unread {
+				let (rect, _) =
+					ui.allocate_exact_size(egui::vec2(6.0, row_height), egui::Sense::hover());
+				ui.painter()
+					.circle_filled(rect.center(), 3.0, colors.text_strong);
+			}
+			if post.is_pinned() {
+				pinned_badge(ui);
+			}
+			let badge = crate::notifications::badge_size(mentions);
+			let title_width =
+				(ui.available_width() - if mentions > 0 { badge.x + 8.0 } else { 0.0 }).max(0.0);
+			ui.allocate_ui_with_layout(
+				egui::vec2(title_width, row_height),
+				egui::Layout::left_to_right(egui::Align::Center),
+				|ui| {
+					ui.set_min_width(title_width);
+					ui.add(
+						egui::Label::new(if unread {
+							design::semibold(ui, &post.name, size).color(colors.text_strong)
+						} else {
+							design::medium(ui, &post.name, size).color(colors.text)
+						})
+						.truncate()
+						.selectable(false),
+					);
+				},
+			);
+			if mentions > 0 {
+				let (rect, _) = ui.allocate_exact_size(badge, egui::Sense::hover());
+				crate::notifications::badge(ui, rect.center(), mentions, colors.raised);
+			}
+		},
+	);
 }
 
-/// "Author: latest message" under the title.
+/// "Author: latest or starter message" under the title.
 fn latest_row(ui: &mut egui::Ui, state: &State, post: &Channel) {
+	const HEIGHT: f32 = 20.0;
 	let colors = design::palette(ui);
-	let latest = state
-		.post_summary(post.id)
-		.and_then(|summary| summary.latest.as_ref());
-	let Some(latest) = latest else {
-		ui.label(
-			RichText::new(crate::i18n::translate("forum-post-no-message-preview"))
-				.size(14.0)
-				.color(colors.muted),
-		);
-		return;
-	};
-	ui.horizontal(|ui| {
-		ui.spacing_mut().item_spacing.x = 5.0;
-		ui.label(crate::role_names::galley(
-			ui,
-			&format!("{}:", latest.author),
-			egui::FontId::new(14.0, design::semibold_family(ui.ctx())),
-			state.forum_author_colors(post.id, latest.author_id, latest.webhook, &latest.roles),
-			colors.raised,
-			colors.text_strong,
-			ui.available_width(),
-		));
-		ui.add(
-			egui::Label::new(
-				RichText::new(crate::i18n::translate_if_key(
-					if latest.excerpt.trim().is_empty() {
-						"forum-latest-row-attachment-or-non-text-message"
-					} else {
-						&latest.excerpt
-					},
-				))
-				.size(14.0)
-				.color(colors.text),
-			)
-			.truncate()
-			.selectable(false),
-		);
-	});
+	ui.allocate_ui_with_layout(
+		egui::vec2(ui.available_width(), HEIGHT),
+		egui::Layout::left_to_right(egui::Align::Center),
+		|ui| {
+			ui.spacing_mut().interact_size.y = 0.0;
+			let Some(latest) = state.post_preview_message(post.id) else {
+				ui.label(
+					RichText::new(crate::i18n::translate("forum-post-no-message-preview"))
+						.size(13.0)
+						.color(colors.muted.gamma_multiply(0.75)),
+				);
+				return;
+			};
+			ui.spacing_mut().item_spacing.x = 5.0;
+			ui.label(crate::role_names::galley(
+				ui,
+				&format!("{}:", latest.author),
+				egui::FontId::new(13.5, design::semibold_family(ui.ctx())),
+				state.forum_author_colors(post.id, latest.author_id, latest.webhook, &latest.roles),
+				colors.raised,
+				colors.text_strong,
+				(ui.available_width() * 0.45).max(40.0),
+			));
+			ui.add(
+				egui::Label::new(
+					RichText::new(crate::i18n::translate_if_key(
+						if latest.excerpt.trim().is_empty() {
+							"forum-latest-row-attachment-or-non-text-message"
+						} else {
+							&latest.excerpt
+						},
+					))
+					.size(13.5)
+					.color(colors.muted),
+				)
+				.truncate()
+				.selectable(false),
+			);
+		},
+	);
 }
 
-/// Reaction, reply count, new-message count and age along a card's bottom edge.
+/// Reaction, reply count, new-message badge, and age along a card's bottom edge.
 fn stats_row(
 	ui: &mut egui::Ui,
 	state: &State,
 	images: &mut Avatars,
 	post: &Channel,
-	(archived, unread): (bool, bool),
+	(archived, unread, compact): (bool, bool, bool),
 	now: time::OffsetDateTime,
 	reaction_click: &mut Option<(Id, model::ReactionEmoji)>,
 ) {
 	let colors = design::palette(ui);
-	ui.horizontal_wrapped(|ui| {
+	let draw = |ui: &mut egui::Ui| {
+		ui.spacing_mut().interact_size.y = 0.0;
 		ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
 		if let Some(reaction) = state.post_reaction_or_default(post) {
 			if reaction_chip(ui, (images, state.demo), &reaction).clicked() {
 				*reaction_click = Some((post.id, reaction.emoji));
 			}
-			ui.add_space(4.0);
+			ui.add_space(2.0);
 		}
 		if let Some(count) = post.message_count {
-			icons::inline(ui, icons::Icon::Forum, 16.0, colors.muted);
-			ui.label(design::medium(ui, count.to_string(), 13.0).color(colors.text));
+			icons::inline(ui, icons::Icon::Forum, 14.0, colors.muted);
+			ui.label(design::medium(ui, count.to_string(), 12.5).color(colors.muted));
 		}
 		if unread {
 			let label = match state.post_new_count(post) {
-				Some((count, exact)) if count > 0 => {
-					format!(
-						"({count}{} {})",
-						if exact { "" } else { "+" },
-						crate::i18n::translate("forum-stats-row-new")
-					)
-				}
-				_ => format!("({})", crate::i18n::translate("forum-stats-row-new")),
+				Some((count, exact)) if count > 0 => format!(
+					"{count}{} {}",
+					if exact { "" } else { "+" },
+					crate::i18n::translate("forum-stats-row-new").to_lowercase()
+				),
+				_ => crate::i18n::translate("forum-stats-row-new"),
 			};
-			ui.label(design::medium(ui, label, 13.0).color(colors.accent));
-		}
-		ui.label(RichText::new("·").color(colors.muted));
-		ui.label(
-			RichText::new(ago(post.last_message.unwrap_or(post.id), now))
-				.size(13.0)
-				.color(colors.muted),
-		);
-		if archived {
-			ui.label(RichText::new("·").color(colors.muted));
-			ui.label(
-				RichText::new(crate::i18n::translate("forum-stats-row-archived"))
-					.size(13.0)
-					.color(colors.muted),
+			paint_inline_badge(
+				ui,
+				None,
+				&label,
+				18.0,
+				colors
+					.accent
+					.gamma_multiply(if colors.is_dark() { 0.18 } else { 0.12 }),
+				None,
+				accent_tint_fg(colors),
 			);
 		}
-	});
+		ui.label(RichText::new("·").size(12.5).color(colors.muted));
+		ui.add(
+			egui::Label::new(
+				RichText::new(ago(post.last_message.unwrap_or(post.id), now))
+					.size(12.5)
+					.color(colors.muted),
+			)
+			.truncate()
+			.selectable(false),
+		);
+		if archived {
+			paint_inline_badge(
+				ui,
+				None,
+				&crate::i18n::translate("forum-stats-row-archived"),
+				18.0,
+				colors.sidebar,
+				Some(colors.border.gamma_multiply(0.75)),
+				colors.muted,
+			);
+		}
+	};
+	if compact {
+		ui.allocate_ui_with_layout(
+			egui::vec2(ui.available_width(), 24.0),
+			egui::Layout::left_to_right(egui::Align::Center),
+			draw,
+		);
+	} else {
+		ui.horizontal_wrapped(draw);
+	}
 }
 
 fn describe(
@@ -2058,7 +2532,7 @@ fn describe(
 	});
 }
 
-/// List view: one full-width card per post with the starter image at its right edge.
+/// List view: one full-width card per post with title-first hierarchy and starter thumbnail.
 fn card(
 	ui: &mut egui::Ui,
 	state: &State,
@@ -2075,35 +2549,58 @@ fn card(
 				.sense(egui::Sense::click()),
 			|ui| {
 				let response = ui.response();
-				design::interactive_card_frame(ui, &response)
-					.inner_margin(egui::Margin::symmetric(16, 14))
+				forum_card_frame(ui, &response)
+					.inner_margin(egui::Margin::symmetric(16, 13))
 					.show(ui, |ui| {
 						ui.set_width(ui.available_width());
+						ui.spacing_mut().interact_size.y = 0.0;
 						let preview = state.post_preview(post.id);
 						let tags = state.post_tags(post);
 						ui.horizontal_top(|ui| {
-							ui.spacing_mut().item_spacing.x = 12.0;
+							ui.spacing_mut().item_spacing.x = 14.0;
 							let width =
-								ui.available_width() - preview.map_or(0.0, |_| PREVIEW + 12.0);
+								ui.available_width() - preview.map_or(0.0, |_| PREVIEW + 14.0);
 							ui.vertical(|ui| {
 								ui.set_width(width.max(120.0));
-								ui.spacing_mut().item_spacing.y = 6.0;
+								ui.spacing_mut().item_spacing.y = 5.0;
+								title_row(ui, post, flags.1, state.mention_count(post.id), 15.5);
+								latest_row(ui, state, post);
 								if !tags.is_empty() {
+									ui.add_space(1.0);
 									card_tags(ui, (images, state.demo), &tags, CARD_TAGS);
 								}
-								title_row(ui, post, flags.1, state.mention_count(post.id), 16.0);
-								latest_row(ui, state, post);
-								stats_row(ui, state, images, post, flags, now, reaction_click);
-							});
-							// Discord shows the starter's first image at the card's right edge.
-							if let Some(media) = preview {
-								images.show_media(
+								ui.add_space(2.0);
+								stats_row(
 									ui,
-									media,
-									egui::Vec2::splat(PREVIEW),
-									state.demo,
-									crate::avatars::media::Surface::Banner,
+									state,
+									images,
+									post,
+									(flags.0, flags.1, false),
+									now,
+									reaction_click,
 								);
+							});
+							// Starter's first image sits cleanly at the card's right edge.
+							if let Some(media) = preview {
+								ui.vertical(|ui| {
+									ui.add_space(4.0);
+									let shown = images.show_media(
+										ui,
+										media,
+										egui::Vec2::splat(PREVIEW),
+										state.demo,
+										crate::avatars::media::Surface::Banner,
+									);
+									ui.painter().rect_stroke(
+										shown.response.rect,
+										8,
+										egui::Stroke::new(
+											1.0,
+											design::palette(ui).border.gamma_multiply(0.65),
+										),
+										egui::StrokeKind::Inside,
+									);
+								});
 							}
 						});
 					});
@@ -2114,7 +2611,7 @@ fn card(
 	response
 }
 
-/// Gallery view: a tile led by the starter image, or a quiet stand-in when it has none.
+/// Gallery view: equal-height tiles led by starter artwork or a rich text-excerpt cover card.
 fn tile(
 	ui: &mut egui::Ui,
 	state: &State,
@@ -2133,44 +2630,115 @@ fn tile(
 				.sense(egui::Sense::click()),
 			|ui| {
 				let response = ui.response();
-				design::interactive_card_frame(ui, &response)
-					.inner_margin(egui::Margin::same(8))
+				forum_card_frame(ui, &response)
+					.inner_margin(egui::Margin::same(10))
 					.show(ui, |ui| {
-						let inner = (width - 18.0).max(1.0);
+						let inner = (width - 22.0).max(1.0);
 						ui.set_width(inner);
 						ui.set_max_width(inner);
+						ui.spacing_mut().interact_size.y = 0.0;
 						ui.spacing_mut().item_spacing.y = 8.0;
-						let art = egui::vec2(inner, (inner * 0.6).round());
-						match state.post_preview(post.id) {
-							Some(media) => {
-								images.show_media(
+						let cover_h = (inner * 0.54).round().clamp(112.0, 152.0);
+						let media = state.post_preview(post.id);
+						let latest = state.post_preview_message(post.id);
+						// Text-only posts with a starter excerpt use a taller excerpt cover panel
+						// and omit the duplicate single-line preview below so every tile aligns.
+						let text_cover = media.is_none() && latest.is_some();
+						const LATEST_H: f32 = 20.0;
+						const META_GAP: f32 = 6.0;
+						let art = egui::vec2(
+							inner,
+							cover_h + if text_cover { LATEST_H + META_GAP } else { 0.0 },
+						);
+						if let Some(media) = media {
+							let shown = images.show_media(
+								ui,
+								media,
+								art,
+								state.demo,
+								crate::avatars::media::Surface::Banner,
+							);
+							ui.painter().rect_stroke(
+								shown.response.rect,
+								8,
+								egui::Stroke::new(1.0, colors.border.gamma_multiply(0.65)),
+								egui::StrokeKind::Inside,
+							);
+						} else {
+							let (rect, _) = ui.allocate_exact_size(art, egui::Sense::hover());
+							let surface = design::mix(colors.sidebar, colors.chat, 0.35);
+							ui.painter().rect(
+								rect,
+								8,
+								surface,
+								egui::Stroke::new(1.0, colors.border.gamma_multiply(0.7)),
+								egui::StrokeKind::Inside,
+							);
+							if let Some(latest) = latest {
+								let content = rect.shrink2(egui::vec2(12.0, 10.0));
+								let author = crate::role_names::galley(
 									ui,
-									media,
-									art,
-									state.demo,
-									crate::avatars::media::Surface::Banner,
+									&latest.author,
+									egui::FontId::new(12.5, design::semibold_family(ui.ctx())),
+									state.forum_author_colors(
+										post.id,
+										latest.author_id,
+										latest.webhook,
+										&latest.roles,
+									),
+									surface,
+									colors.text_strong,
+									content.width(),
 								);
-							}
-							None => {
-								let (rect, _) = ui.allocate_exact_size(art, egui::Sense::hover());
-								ui.painter().rect_filled(rect, 8, colors.sidebar);
+								let author_h = author.size().y;
+								let clipped = ui.painter().with_clip_rect(content);
+								clipped.galley(content.min, author, colors.text_strong);
+								let body_text = crate::i18n::translate_if_key(
+									if latest.excerpt.trim().is_empty() {
+										"forum-latest-row-attachment-or-non-text-message"
+									} else {
+										&latest.excerpt
+									},
+								);
+								let body_top = content.min.y + author_h + 5.0;
+								let body_rect = egui::Rect::from_min_max(
+									egui::pos2(content.left(), body_top),
+									content.max,
+								);
+								let body = ui.painter().layout(
+									body_text,
+									egui::FontId::proportional(13.0),
+									colors.text,
+									body_rect.width().max(24.0),
+								);
+								ui.painter().with_clip_rect(body_rect).galley(
+									body_rect.min,
+									body,
+									colors.text,
+								);
+							} else {
 								icons::paint(
 									ui.painter(),
 									icons::Icon::Forum,
 									egui::Rect::from_center_size(
 										rect.center(),
-										egui::Vec2::splat(36.0),
+										egui::Vec2::splat(28.0),
 									),
-									colors.muted.gamma_multiply(0.6),
+									colors.muted.gamma_multiply(0.45),
 								);
 							}
 						}
 						egui::Frame::new()
-							.inner_margin(egui::Margin::symmetric(6, 0))
+							.inner_margin(egui::Margin::symmetric(2, 0))
 							.show(ui, |ui| {
-								ui.set_width((inner - 12.0).max(1.0));
-								ui.spacing_mut().item_spacing.y = 6.0;
-								// Every tile keeps a tag row so a gallery row lines up.
+								ui.set_width((inner - 4.0).max(1.0));
+								ui.spacing_mut().interact_size.y = 0.0;
+								ui.spacing_mut().item_spacing.y = META_GAP;
+								title_row(ui, post, flags.1, state.mention_count(post.id), 14.5);
+								if !text_cover {
+									latest_row(ui, state, post);
+								}
+								// Every tile keeps a tag slot so gallery rows align evenly.
 								let tags = state.post_tags(post);
 								if tags.is_empty() {
 									ui.allocate_exact_size(
@@ -2180,9 +2748,15 @@ fn tile(
 								} else {
 									card_tags(ui, (images, state.demo), &tags, 2);
 								}
-								title_row(ui, post, flags.1, state.mention_count(post.id), 15.0);
-								latest_row(ui, state, post);
-								stats_row(ui, state, images, post, flags, now, reaction_click);
+								stats_row(
+									ui,
+									state,
+									images,
+									post,
+									(flags.0, flags.1, true),
+									now,
+									reaction_click,
+								);
 							});
 					});
 			},
@@ -2243,6 +2817,7 @@ fn posts_footer(ui: &mut egui::Ui, state: &State, forum: Id) -> bool {
 	}
 	let mut request = false;
 	ui.horizontal_wrapped(|ui| {
+		ui.spacing_mut().item_spacing.x = 8.0;
 		if state.posts.loading {
 			ui.label(
 				RichText::new(crate::i18n::translate("forum-posts-footer-loading-posts"))
@@ -2251,26 +2826,20 @@ fn posts_footer(ui: &mut egui::Ui, state: &State, forum: Id) -> bool {
 			);
 		} else if let Some(error) = state.posts.error {
 			ui.label(RichText::new(error).size(13.0).color(colors.danger));
-			request = ui
-				.add_enabled(
-					state.can_load_posts(forum),
-					egui::Button::new(
-						RichText::new(crate::i18n::translate("forum-posts-footer-retry"))
-							.size(13.0),
-					),
-				)
-				.clicked();
+			request = design::compact_button_enabled(
+				ui,
+				state.can_load_posts(forum),
+				"forum-posts-footer-retry",
+				design::ButtonKind::Outline,
+			)
+			.clicked();
 		} else if state.posts.more {
-			request = ui
-				.add(
-					egui::Button::new(
-						RichText::new(crate::i18n::translate("forum-posts-footer-load-more-posts"))
-							.size(13.0)
-							.color(colors.link),
-					)
-					.frame(false),
-				)
-				.clicked();
+			request = design::compact_button(
+				ui,
+				"forum-posts-footer-load-more-posts",
+				design::ButtonKind::Outline,
+			)
+			.clicked();
 		}
 	});
 	request
@@ -2286,82 +2855,73 @@ fn archive_footer(
 	let colors = design::palette(ui);
 	let allowed = state.can_archive(forum, Kind::Public);
 	let mut request = None;
-	ui.horizontal_wrapped(|ui| match view {
-		None => {
-			let button = ui.add_enabled(
-				allowed,
-				egui::Button::new(
-					RichText::new(crate::i18n::translate(
-						"forum-archive-footer-load-archived-posts",
-					))
-					.size(13.0)
-					.color(colors.link),
+	ui.horizontal_wrapped(|ui| {
+		ui.spacing_mut().item_spacing.x = 8.0;
+		match view {
+			None => {
+				if design::compact_button_enabled(
+					ui,
+					allowed,
+					"forum-archive-footer-load-archived-posts",
+					design::ButtonKind::Outline,
 				)
-				.frame(false),
-			);
-			if button.clicked() {
-				request = Some(None);
-			}
-			if !allowed {
-				ui.label(
-					RichText::new(crate::i18n::translate(
-						"forum-archive-footer-archived-posts-need-a-connected-session-with-history-access",
-					))
-					.size(12.0)
-					.color(colors.muted),
-				);
-			}
-		}
-		Some(view) if view.loading => {
-			ui.label(
-				RichText::new(crate::i18n::translate(
-					"forum-archive-footer-loading-archived-posts",
-				))
-				.size(13.0)
-				.color(colors.muted),
-			);
-		}
-		Some(view) => {
-			if let Some(error) = view.error {
-				ui.label(RichText::new(error).size(13.0).color(colors.danger));
-				if ui
-					.add_enabled(
-						allowed,
-						egui::Button::new(
-							RichText::new(crate::i18n::translate("forum-archive-footer-retry"))
-								.size(13.0),
-						),
-					)
-					.clicked()
+				.clicked()
 				{
-					request = Some(view.before);
+					request = Some(None);
 				}
-			} else if let Some(page) = &view.page {
-				if let Some(next) = page.next {
-					if ui
-						.add_enabled(
-							allowed,
-							egui::Button::new(
-								RichText::new(crate::i18n::translate(
-									"forum-archive-footer-older-archived-posts",
-								))
-								.size(13.0)
-								.color(colors.link),
-							)
-							.frame(false),
-						)
-						.clicked()
-					{
-						request = Some(Some(next));
-					}
-				} else {
+				if !allowed {
 					ui.label(
 						RichText::new(crate::i18n::translate(
-							"forum-archive-footer-no-older-archived-posts-reported",
+							"forum-archive-footer-archived-posts-need-a-connected-session-with-history-access",
 						))
 						.size(12.0)
 						.color(colors.muted),
 					);
+				}
+			}
+			Some(view) if view.loading => {
+				ui.label(
+					RichText::new(crate::i18n::translate(
+						"forum-archive-footer-loading-archived-posts",
+					))
+					.size(13.0)
+					.color(colors.muted),
+				);
+			}
+			Some(view) => {
+				if let Some(error) = view.error {
+					ui.label(RichText::new(error).size(13.0).color(colors.danger));
+					if design::compact_button_enabled(
+						ui,
+						allowed,
+						"forum-archive-footer-retry",
+						design::ButtonKind::Outline,
+					)
+					.clicked()
+					{
+						request = Some(view.before);
+					}
+				} else if let Some(page) = &view.page {
+					if let Some(next) = page.next {
+						if design::compact_button_enabled(
+							ui,
+							allowed,
+							"forum-archive-footer-older-archived-posts",
+							design::ButtonKind::Outline,
+						)
+						.clicked()
+						{
+							request = Some(Some(next));
+						}
+					} else {
+						ui.label(
+							RichText::new(crate::i18n::translate(
+								"forum-archive-footer-no-older-archived-posts-reported",
+							))
+							.size(12.0)
+							.color(colors.muted),
+						);
+					}
 				}
 			}
 		}
@@ -3499,5 +4059,123 @@ mod tests {
 				}
 			}
 		}
+	}
+
+	#[test]
+	fn forum_cards_and_tiles_render_starter_previews_without_no_message_preview() {
+		let ctx = egui::Context::default();
+		let state = test_support::demo_state();
+		let post = state.channel(Id(27)).unwrap();
+		let no_preview = crate::i18n::translate("forum-post-no-message-preview");
+		for gallery in [false, true] {
+			let mut images = Avatars::default();
+			let mut reaction_click = None;
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(520.0, 400.0),
+					)),
+					..Default::default()
+				},
+				|ui| {
+					if gallery {
+						tile(
+							ui,
+							&state,
+							&mut images,
+							post,
+							(false, true),
+							(320.0, crate::local_time::now()),
+							&mut reaction_click,
+						);
+					} else {
+						card(
+							ui,
+							&state,
+							&mut images,
+							post,
+							(false, true),
+							crate::local_time::now(),
+							&mut reaction_click,
+						);
+					}
+				},
+			);
+			let text = painted_text(&output.shapes);
+			assert!(
+				text.iter()
+					.any(|s| s.contains("Welcome to the ideas forum")),
+				"missing starter preview text, gallery={gallery}: {text:?}"
+			);
+			assert!(
+				!text.iter().any(|s| s == &no_preview),
+				"unexpected no-message-preview fallback, gallery={gallery}: {text:?}"
+			);
+			output.drop_without_applying_deltas();
+		}
+	}
+
+	#[test]
+	fn forum_container_hides_member_sidebar_and_post_header_navigates_back_to_parent() {
+		let ctx = egui::Context::default();
+		let mut state = test_support::demo_state();
+		state.gateway_connected = true;
+		state.auth = client_core::auth::AuthState::Authenticated;
+		let mut view = crate::MessagingUi::default();
+
+		// Selecting a forum container must not render the right-hand member sidebar.
+		state.select(Id(26));
+		let mut forum_text = Vec::new();
+		paste_frame_with_shapes(&ctx, &mut view, &mut state, vec![], |shapes| {
+			forum_text = painted_text(shapes);
+		});
+		assert!(
+			!forum_text.iter().any(|s| s == "Loading people..."),
+			"forum container should not show member list sidebar: {forum_text:?}"
+		);
+
+		// Opening a forum post renders the parent breadcrumb, applied tags, and `#`-free placeholder.
+		state.select(Id(27));
+		let mut post_text = Vec::new();
+		let mut back_pos = None;
+		paste_frame_with_shapes(&ctx, &mut view, &mut state, vec![], |shapes| {
+			post_text = painted_text(shapes);
+			let mut items = Vec::new();
+			for shape in shapes {
+				crate::test_ui::logical_text(&shape.shape, &mut items);
+			}
+			// Find the header breadcrumb ("ideas") in the central pane (past the 72px rail
+			// + 240px sidebar; Windows renders a 36px custom title bar above the header).
+			back_pos = items
+				.into_iter()
+				.find(|(s, r)| s == "ideas" && r.center().x > 312.0 && r.center().y < 100.0)
+				.map(|(_, r)| r.center());
+		});
+		let back_pos = back_pos.expect("parent forum back breadcrumb in post header");
+		assert!(
+			post_text.iter().any(|s| s == "Announcement"),
+			"opened forum post should show applied tag strip: {post_text:?}"
+		);
+		assert!(
+			post_text.iter().any(|s| s.contains("Message")
+				&& s.contains("A synthetic forum post")
+				&& !s.contains('#')
+				&& !s.contains('@')),
+			"forum post composer placeholder should omit '#' and '@': {post_text:?}"
+		);
+
+		// Clicking the header breadcrumb navigates directly back to the parent forum.
+		let mut events = vec![egui::Event::PointerMoved(back_pos)];
+		for pressed in [true, false] {
+			events.push(egui::Event::PointerButton {
+				pos: back_pos,
+				button: egui::PointerButton::Primary,
+				pressed,
+				modifiers: egui::Modifiers::NONE,
+			});
+		}
+		paste_frame(&ctx, &mut view, &mut state, events);
+		assert_eq!(state.selected, Some(Id(26)));
 	}
 }

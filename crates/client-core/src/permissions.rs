@@ -1077,7 +1077,7 @@ impl State {
 			&& self.timeline.get(message).is_some_and(|row| {
 				!row.ephemeral
 					&& (self.can_react(message, None, true)
-						|| row.reactions.as_ref().is_some_and(|items| {
+						|| self.reactions.display(row).is_some_and(|items| {
 							items.iter().any(|r| {
 								r.emoji.name.is_some()
 									&& self.can_react(message, Some(&r.emoji), true)
@@ -1099,15 +1099,16 @@ impl State {
 		let Some(message) = self.timeline.get(message) else {
 			return false;
 		};
-		if message.channel != channel || message.ephemeral || message.reactions.is_none() {
+		let Some(reactions) = self.reactions.display(message) else {
+			return false;
+		};
+		if message.channel != channel || message.ephemeral {
 			return false;
 		}
 		let existing = emoji.is_some_and(|emoji| {
-			message.reactions.as_ref().is_some_and(|reactions| {
-				reactions
-					.iter()
-					.any(|reaction| reaction.emoji.same(emoji) && reaction.count > 0)
-			})
+			reactions
+				.iter()
+				.any(|reaction| reaction.emoji.same(emoji) && reaction.count > 0)
 		});
 		if add
 			&& !existing

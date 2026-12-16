@@ -36,7 +36,7 @@ impl Desktop {
 			connection.copy_diagnostics_to(&mut self.messaging);
 			let focused =
 				ctx.input(|input| input.focused && input.viewport().minimized != Some(true));
-			connection.observe_foreground(focused, std::time::Instant::now());
+			connection.observe_foreground(focused, std::time::Instant::now(), self.gateway_live());
 		}
 		if let Some(connection) = &self.connection {
 			connection.sync_admin_reads(&self.state);
@@ -273,6 +273,14 @@ impl Desktop {
 			self.messaging.audio().stop();
 			self.video.stop();
 			self.messaging.video().stop();
+		}
+		if hidden_or_closing
+			&& self
+				.connection
+				.as_ref()
+				.is_some_and(crate::connection::Connection::has_pending_events)
+		{
+			ctx.request_repaint_after(Duration::from_secs(1));
 		}
 		self.video.poll(self.messaging.video(), ctx);
 		let audio = self.audio.poll();
@@ -1627,6 +1635,12 @@ impl Desktop {
 						&& self.state.can_create_guild_sound(*guild)
 				});
 			self.sound_upload.retain(review);
+			if self.state.selected != self.last_avatar_channel {
+				self.last_avatar_channel = self.state.selected;
+				if let Some(worker) = &self.avatars {
+					worker.clear_queued_inline();
+				}
+			}
 			for key in self.messaging.take_avatar_requests() {
 				match self
 					.avatars
@@ -1639,12 +1653,8 @@ impl Desktop {
 							.accept_avatar_with_failure(&ctx, key, None, failure);
 					}
 					None => {
-						self.messaging.accept_avatar_with_failure(
-							&ctx,
-							key,
-							None,
-							ui::LoadFailure::Transient,
-						);
+						// Defer cleanly until the avatar worker starts instead of poisoning backoff.
+						self.messaging.cancel_avatar_pending(&key);
 					}
 				}
 			}

@@ -56,6 +56,7 @@ impl Desktop {
 		self.state.interrupt_gif_favorites();
 		self.state.interrupt_preloads();
 		self.connection = None;
+		self.pending_disconnect.clear();
 		self.messaging.connection_diagnostics.clear();
 		self.messaging.connection_reason = None;
 		self.stop_avatars();
@@ -144,6 +145,7 @@ impl Desktop {
 		}
 		self.login = None;
 		self.connection = None;
+		self.pending_disconnect.clear();
 		self.messaging.connection_diagnostics.clear();
 		self.messaging.connection_reason = None;
 		self.pending_save = None;

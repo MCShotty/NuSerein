@@ -115,7 +115,7 @@ pub struct TimelineView {
 	pub(super) reaction_burst: Option<(Id, model::ReactionEmoji)>,
 	pub(super) reaction_remove_emoji: Option<(Id, model::ReactionEmoji)>,
 	pub(super) reaction_remove_all: Option<Id>,
-	pub(super) reaction_users: Option<(Id, model::ReactionEmoji, bool, bool)>,
+	pub(super) reaction_users: Option<(Id, model::ReactionEmoji, bool)>,
 	/// Hover-bar reactions, most used first; `None` uses the defaults.
 	pub(super) quick_reactions: Option<[&'static str; 3]>,
 	/// Explicit preset for the double-click gesture; `None` disables it.
@@ -1669,8 +1669,7 @@ fn message_actions(
 	forward: (bool, &mut Option<Id>),
 	view_reactions: Option<(
 		model::ReactionEmoji,
-		bool,
-		&mut Option<(Id, model::ReactionEmoji, bool, bool)>,
+		&mut Option<(Id, model::ReactionEmoji, bool)>,
 	)>,
 	menu: (
 		Option<crate::message_menu::Target>,
@@ -1954,7 +1953,7 @@ fn message_actions(
 					}
 					ui.close();
 				}
-				if let Some((emoji, burst, view)) = view_reactions
+				if let Some((emoji, view)) = view_reactions
 					&& menu_ui::row(
 						ui,
 						"timeline-message-actions-view-reactions",
@@ -1964,7 +1963,7 @@ fn message_actions(
 					)
 					.clicked()
 				{
-					*view = Some((message.id, emoji, burst, true));
+					*view = Some((message.id, emoji, true));
 					ui.close();
 				}
 				if can_manage_reactions
@@ -8532,7 +8531,7 @@ mod tests {
 			);
 		}
 		assert!(
-			matches!(view.reaction_users, Some((Id(1), _, false, true))),
+			matches!(view.reaction_users, Some((Id(1), _, true))),
 			"View Reactions from the reaction menu must open the reaction details"
 		);
 		render(&mut view, &mut state, vec![]);

@@ -24,9 +24,11 @@ pub struct Posts {
 	pub loaded: usize,
 	pub more: bool,
 	pub error: Option<&'static str>,
-	/// Active server-side search filters (`name=` and `tag=`, unofficial).
+	/// Active server-side sort & search filters (`sort_by=`, `name=`, `tag=`, `tag_setting=`, unofficial).
+	pub search_sort: model::forum::Sort,
 	pub search_name: Option<String>,
-	pub search_tag: Option<Id>,
+	pub search_tags: Vec<Id>,
+	pub search_match_all: bool,
 }
 
 impl Posts {
@@ -41,7 +43,7 @@ impl Posts {
 	/// Remember what a post card shows of its starter; fixtures seed theirs the same way.
 	pub fn remember_preview(&mut self, post: Id, starter: model::forum::Starter) {
 		if post.0 > 0
-			&& starter.valid()
+			&& starter.valid_for(post)
 			&& (self.previews.contains_key(&post) || self.previews.len() < model::forum::MAX_POSTS)
 		{
 			self.previews.insert(post, starter);
@@ -89,6 +91,22 @@ impl State {
 			.then(|| self.posts.previews.get(&post))
 			.flatten()
 			.and_then(|starter| starter.image.as_ref())
+	}
+
+	/// Best available preview line for a post card: the latest reply when loaded, otherwise
+	/// the starter message decoded directly from `/threads/search` `first_messages`.
+	pub fn post_preview_message(&self, post: Id) -> Option<&model::forum::Latest> {
+		if !self.can_read_history(post) {
+			return None;
+		}
+		self.post_summary(post)
+			.and_then(|summary| summary.latest.as_ref())
+			.or_else(|| {
+				self.posts
+					.previews
+					.get(&post)
+					.and_then(|starter| starter.message.as_ref())
+			})
 	}
 
 	/// The reaction a post card shows: the forum's default one when used, else the most used.
@@ -185,7 +203,17 @@ impl State {
 				|| self.posts.summaries.len() < model::forum::MAX_POSTS)
 			&& self.can_read_history(channel)
 			&& self.channel(channel).is_some_and(|post| {
-				post.parent_id == self.posts.parent
+				let starter_is_latest = self
+					.posts
+					.previews
+					.get(&channel)
+					.and_then(|starter| starter.message.as_ref())
+					.is_some_and(|starter| {
+						post.message_count == Some(0)
+							|| post.last_message.is_none_or(|last| last == starter.id)
+					});
+				!starter_is_latest
+					&& post.parent_id == self.posts.parent
 					&& self.selected == self.posts.parent
 					&& matches!(post.kind, 11 | 12)
 					&& self
@@ -381,12 +409,14 @@ impl State {
 		Some(command)
 	}
 
-	/// Server-side forum post search using unofficial `name=` and `tag=` parameters.
+	/// Server-side forum post search using unofficial `sort_by=`, `name=`, `tag=`, and `tag_setting=` parameters.
 	pub fn search_forum_posts(
 		&mut self,
 		parent: Id,
+		sort: model::forum::Sort,
 		name: Option<String>,
-		tag: Option<Id>,
+		tags: &[Id],
+		match_all: bool,
 	) -> Option<Command> {
 		if !self.can_load_posts(parent) {
 			return None;
@@ -401,21 +431,33 @@ impl State {
 					.collect::<String>()
 			})
 			.filter(|s| !s.is_empty());
-		let tag = tag.filter(|id| id.0 != 0);
+		let mut filtered_tags = Vec::new();
+		for &id in tags {
+			if id.0 != 0
+				&& !filtered_tags.contains(&id)
+				&& filtered_tags.len() < model::forum::MAX_APPLIED_TAGS
+			{
+				filtered_tags.push(id);
+			}
+		}
 		self.posts.request = self.posts.request.wrapping_add(1);
 		self.posts.parent = Some(parent);
 		self.posts.loading = true;
 		self.posts.error = None;
 		self.posts.loaded = 0;
 		self.posts.more = false;
+		self.posts.search_sort = sort;
 		self.posts.search_name.clone_from(&name);
-		self.posts.search_tag = tag;
+		self.posts.search_tags = filtered_tags.clone();
+		self.posts.search_match_all = match_all;
 		Some(Command::ForumPosts {
 			parent,
 			guild,
 			offset: 0,
+			sort,
 			name,
-			tag,
+			tags: filtered_tags,
+			match_all,
 			request: self.posts.request,
 		})
 	}
@@ -438,6 +480,9 @@ impl State {
 		}
 		let guild = self.channel(parent)?.guild?;
 		let offset = if more { self.posts.loaded } else { 0 };
+		let default_sort = self
+			.forum_defaults(parent)
+			.map_or(model::forum::Sort::Activity, |defaults| defaults.sort);
 		self.posts.request = self.posts.request.wrapping_add(1);
 		self.posts.parent = Some(parent);
 		self.posts.loading = true;
@@ -445,15 +490,19 @@ impl State {
 		if !more {
 			self.posts.loaded = 0;
 			self.posts.more = false;
+			self.posts.search_sort = default_sort;
 			self.posts.search_name = None;
-			self.posts.search_tag = None;
+			self.posts.search_tags.clear();
+			self.posts.search_match_all = false;
 		}
 		Some(Command::ForumPosts {
 			parent,
 			guild,
 			offset,
+			sort: self.posts.search_sort,
 			name: self.posts.search_name.clone(),
-			tag: self.posts.search_tag,
+			tags: self.posts.search_tags.clone(),
+			match_all: self.posts.search_match_all,
 			request: self.posts.request,
 		})
 	}
@@ -816,6 +865,7 @@ mod tests {
 						me: false,
 						me_burst: false,
 					}],
+					message: None,
 				},
 			);
 		}
@@ -1133,5 +1183,129 @@ mod tests {
 		state.command_rejected(command);
 		assert!(state.posting.pending.is_none());
 		assert!(state.posting.error.is_some());
+	}
+
+	#[test]
+	fn post_preview_message_uses_starter_skips_redundant_summaries_and_prefers_newer_replies() {
+		let mut state = state();
+		state.select(Id(20));
+		let mut post = channel(31, Some(Id(20)), 11);
+		post.last_message = Some(Id(31));
+		post.message_count = Some(0);
+		state.channels.push(post);
+		state.posts.parent = Some(Id(20));
+
+		let starter = model::forum::Latest {
+			id: Id(31),
+			channel: Id(31),
+			author_id: Id(2),
+			author: "Ava".into(),
+			roles: vec![],
+			webhook: false,
+			excerpt: "Starter text from first_messages".into(),
+		};
+		state.posts.remember_preview(
+			Id(31),
+			model::forum::Starter {
+				image: None,
+				reactions: vec![],
+				message: Some(starter.clone()),
+			},
+		);
+
+		assert_eq!(state.post_preview_message(Id(31)), Some(&starter));
+		assert!(
+			!state.needs_post_summary(Id(31)),
+			"starter already matches last_message with 0 replies"
+		);
+
+		// A newer reply advances last_message past the starter, triggering a summary fetch.
+		let entry = state.channels.iter_mut().find(|c| c.id == Id(31)).unwrap();
+		entry.last_message = Some(Id(500));
+		entry.message_count = Some(2);
+		assert!(state.needs_post_summary(Id(31)));
+		let Some(Command::ForumSummaries { request, .. }) =
+			state.request_post_summaries(vec![Id(31)])
+		else {
+			panic!("summary request expected once a newer reply exists");
+		};
+		let reply = model::forum::Latest {
+			id: Id(500),
+			channel: Id(31),
+			author_id: Id(3),
+			author: "Noah".into(),
+			roles: vec![],
+			webhook: false,
+			excerpt: "Latest reply overrides starter excerpt".into(),
+		};
+		state.apply_forum_summaries(
+			request,
+			vec![(
+				Id(31),
+				Ok(model::forum::Summary {
+					latest: Some(reply.clone()),
+					messages: vec![Id(500), Id(31)],
+					complete: true,
+				}),
+			)],
+		);
+		assert_eq!(state.post_preview_message(Id(31)), Some(&reply));
+		assert!(!state.needs_post_summary(Id(31)));
+	}
+
+	#[test]
+	fn search_forum_posts_records_sort_multiple_tags_and_match_all_across_pages() {
+		let mut state = state();
+		let Some(Command::ForumPosts {
+			parent,
+			offset,
+			sort,
+			name,
+			tags,
+			match_all,
+			request,
+			..
+		}) = state.search_forum_posts(
+			Id(20),
+			model::forum::Sort::Created,
+			Some("  roadmap ".into()),
+			&[Id(201), Id(202), Id(201), Id(0)],
+			true,
+		)
+		else {
+			panic!("expected ForumPosts search command");
+		};
+		assert_eq!(parent, Id(20));
+		assert_eq!(offset, 0);
+		assert_eq!(sort, model::forum::Sort::Created);
+		assert_eq!(name.as_deref(), Some("roadmap"));
+		assert_eq!(tags, vec![Id(201), Id(202)]);
+		assert!(match_all);
+
+		state.apply_forum_posts(
+			Id(20),
+			request,
+			Ok(model::forum::Page {
+				threads: vec![channel(31, Some(Id(20)), 11)],
+				more: true,
+				previews: vec![],
+			}),
+		);
+		let Some(Command::ForumPosts {
+			offset,
+			sort,
+			name,
+			tags,
+			match_all,
+			..
+		}) = state.request_forum_posts(Id(20), true)
+		else {
+			panic!("expected next page ForumPosts command");
+		};
+		assert_eq!(offset, 1);
+		assert_eq!(sort, model::forum::Sort::Created);
+		assert_eq!(name.as_deref(), Some("roadmap"));
+		assert_eq!(tags, vec![Id(201), Id(202)]);
+		assert!(match_all);
 	}
 }

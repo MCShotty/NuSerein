@@ -507,6 +507,9 @@ pub struct Voice {
 	/// Media dropped and a rejoin is scheduled: the main gateway may have died with it, so the
 	/// app should confirm that socket before the rejoin depends on it.
 	pub gateway_check: bool,
+	/// True while the desktop is inside the 20-second silent disconnect grace window;
+	/// prevents voice rejoin from spending attempts while the Gateway socket is down.
+	gateway_grace: bool,
 }
 struct EarlyEffect {
 	generation: u64,
@@ -517,6 +520,10 @@ struct EarlyEffect {
 	received: Instant,
 }
 impl Voice {
+	pub fn set_gateway_grace(&mut self, in_grace: bool) {
+		self.gateway_grace = in_grace;
+	}
+
 	pub fn set_window_visible(&self, visible: bool) {
 		self.window_visible.set(visible);
 		self.screen.set_window_visible(visible);
@@ -1065,7 +1072,7 @@ impl Voice {
 		}
 		let at = rejoin.at?;
 		let now = Instant::now();
-		if now >= at && !state.gateway_connected {
+		if now >= at && (!state.gateway_connected || self.gateway_grace) {
 			// The gateway's reconnect event wakes the next frame.
 			return None;
 		}
@@ -1252,7 +1259,7 @@ impl Voice {
 		}
 		// A rejoin hears back over the main gateway, so an outage there loses Discord's answer.
 		// Ask again once the gateway is back instead of spending an attempt on the outage.
-		if !state.gateway_connected
+		if (!state.gateway_connected || self.gateway_grace)
 			&& self.pending.is_some()
 			&& let Some(rejoin) = self.rejoin.as_mut()
 			&& rejoin.at.is_none()

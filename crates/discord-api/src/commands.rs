@@ -360,12 +360,22 @@ impl DiscordApi {
 				parent,
 				guild,
 				offset,
+				sort,
 				name,
-				tag,
+				tags,
+				match_all,
 				request,
 			} => {
 				let result = self
-					.forum_posts(parent, guild, offset, name.as_deref(), tag)
+					.forum_posts(
+						parent,
+						guild,
+						offset,
+						sort,
+						name.as_deref(),
+						&tags,
+						match_all,
+					)
 					.await;
 				Event::ForumPosts {
 					parent,

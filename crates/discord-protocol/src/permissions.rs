@@ -587,33 +587,79 @@ pub fn member(bytes: &[u8], user: Id) -> Result<Option<MemberUpdate>, DecodeErro
 	nonzero(update.guild_id)?;
 	self_member([update.member], user, update.guild_id, false)
 }
-pub fn passive(bytes: &[u8], user: Id) -> Result<Option<MemberUpdate>, DecodeError> {
+fn decode_passive_owner_members(
+	raw_members: Vec<&serde_json::value::RawValue>,
+	user: Id,
+) -> Result<(bool, Vec<Member>), DecodeError> {
 	#[derive(Deserialize)]
-	struct Update {
+	struct PeekUser {
+		#[serde(default)]
+		id: Option<Id>,
+	}
+	#[derive(Deserialize)]
+	struct PeekMember {
+		#[serde(default)]
+		user: Option<PeekUser>,
+		#[serde(default)]
+		user_id: Option<Id>,
+	}
+	let has_any = !raw_members.is_empty();
+	let mut owner_members = Vec::new();
+	for raw in raw_members {
+		let peek: PeekMember = match serde_json::from_str(raw.get()) {
+			Ok(peek) => peek,
+			Err(_) => continue,
+		};
+		let id = peek
+			.user
+			.and_then(|u| u.id)
+			.or(peek.user_id)
+			.unwrap_or(Id(0));
+		if id != user {
+			continue;
+		}
+		let member: Member = decode(raw.get().as_bytes())?;
+		owner_members.push(member);
+	}
+	Ok((has_any, owner_members))
+}
+pub fn passive(bytes: &[u8], user: Id) -> Result<Option<MemberUpdate>, DecodeError> {
+	if bytes.len() > crate::MAX_WIRE {
+		return Err(DecodeError);
+	}
+	#[derive(Deserialize)]
+	struct Update<'a> {
 		#[serde(default)]
 		guild_id: Option<Id>,
-		#[serde(default)]
-		updated_members: List<Member, MAX_MEMBERS>,
+		#[serde(default, borrow)]
+		updated_members: List<&'a serde_json::value::RawValue, MAX_MEMBERS>,
 	}
-	let update: Update = decode(bytes)?;
-	passive_member(update.guild_id, update.updated_members.0, user)
+	let update: Update<'_> = serde_json::from_slice(bytes).map_err(|_| DecodeError)?;
+	let (has_any, members) = decode_passive_owner_members(update.updated_members.0, user)?;
+	passive_member(update.guild_id, has_any, members, user)
 }
 pub fn passive_fields(
 	guild: Option<Id>,
 	members: &[u8],
 	user: Id,
 ) -> Result<Option<MemberUpdate>, DecodeError> {
-	let members: List<Member, MAX_MEMBERS> = decode(members)?;
-	passive_member(guild, members.0, user)
+	if members.len() > crate::MAX_WIRE {
+		return Err(DecodeError);
+	}
+	let raw: List<&serde_json::value::RawValue, MAX_MEMBERS> =
+		serde_json::from_slice(members).map_err(|_| DecodeError)?;
+	let (has_any, members) = decode_passive_owner_members(raw.0, user)?;
+	passive_member(guild, has_any, members, user)
 }
 fn passive_member(
 	guild: Option<Id>,
+	has_any: bool,
 	members: Vec<Member>,
 	user: Id,
 ) -> Result<Option<MemberUpdate>, DecodeError> {
 	match guild {
 		Some(guild) => self_member(members, user, guild, false),
-		None if members.is_empty() => Ok(None),
+		None if !has_any => Ok(None),
 		None => Err(DecodeError),
 	}
 }

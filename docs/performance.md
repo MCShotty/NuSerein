@@ -4,6 +4,38 @@ Recent synthetic/offline measurements are workload-specific. They do not establi
 performance, universal device results or application-wide memory bounds. The older upstream PR screenshot,
 log and per-run evidence archive has been removed; the summaries below retain the useful results.
 
+## Image loading, reactions, and Gateway stability (`c48d5bb` baseline → `fix/media-reactions-gateway-stability`)
+
+Compared `perf/optimize-startup` baseline `c48d5bb` with `fix/media-reactions-gateway-stability` on
+Linux 6.18.65 x86_64 (2 vCPU Intel Xeon @ 2.30 GHz, 7.8 GiB RAM) using locked Rust 1.98.1
+(`rustc 1.98.1 (48a229cea 2026-09-01)`), pinned to CPU 0 (`taskset -c 0`) with 1 warmup and `n = 5`
+alternating measured pairs per benchmark.
+
+| Metric / method | Baseline (`c48d5bb`) | `fix/media-reactions-gateway-stability` | Delta |
+| --- | ---: | ---: | ---: |
+| Full-cache `Disk::write` + `Disk::prune` (100 × 4 KiB writes at 4,096-file cap, `opt-level = 3` on `serein` + `local-store`, `taskset -c 0`, 1 warmup + 5 alternating pairs; SHA-256 `6d511537` vs `a3cc99fa`) | 3,202.19 ms (3,108.40–3,359.09; 4,096 files) | 43.70 ms (43.22–45.67; 3,940 files) | −3,158.49 ms (−98.6%, 73.3× faster) |
+| `replay-bench` 100,000 synthetic Gateway events (fat LTO release, `taskset -c 0`, 1 warmup + 5 alternating pairs; SHA-256 `6da1275b` vs `d2c7591b`) | 116.102 ms (114.595–125.070; 425,492–425,977 B retained) | 118.328 ms (115.484–120.676; 425,492–425,977 B retained) | +2.226 ms (+1.9%, overlapping ranges; retained bytes unchanged) |
+| Linux release executable (`dist/serein`, local `CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_DEBUG=0` `.deb` smoke, voice included; SHA-256 `6450ade0` vs `5957219d`) | 112,435,448 B | 112,966,696 B | +531,248 B (+0.47%; `reqwest/http2` + `h2`) |
+| Linux installed payload (`dpkg-deb --fsys-tarfile`, 328 files, local thin-LTO smoke) | 242,749,440 B (237,021 KiB Installed-Size) | 243,281,920 B (237,540 KiB Installed-Size) | +532,480 B (+0.22%) |
+| Linux compressed `.deb` (`dist/serein_1.2.0-1_amd64.deb`, local thin-LTO smoke; SHA-256 `4d0a9f37` vs `c947f00b`) | 145,755,456 B | 145,912,716 B | +157,260 B (+0.11%; Debian smoke passed) |
+
+Key runtime changes: asynchronous `DiskActor` cache writes with 15% `Disk::prune` headroom and
+incremental `CacheBudget` eviction tracking (eliminating full-directory `read_dir` + `stat` crawls on
+every write at the 4,096-file cap), `CacheBudget::maintenance` lock decoupling, `deferred_keys`
+deadlock removal, lossy WebP inline proxy sizing, static-by-default `a_` avatars/icons/banners with
+`anim:` hover/profile opt-in and RIFF `ANMF` frame counting, HTTP/2 multiplexing via workspace
+`reqwest/http2`, chat-first media scheduling (`viewer → inline → artwork`, `JOBS = 24`,
+`DECODE_SLOTS = 8`, `ANIMATION_DECODE_SLOTS = 2`, batch-drain, dedup, stale inline cancellation),
+4-worker LIFO `video.rs` poster pool, pooled `reqwest::Client` in `downloads.rs`, Tokio worker clamp
+`2..=4`, optimistic queued reaction writes without redundant readbacks or hover-frame-0 fetches,
+parallel cancellable normal+burst "Who Reacted" fetches, Gateway disconnect root-cause fixes (idle
+`ForegroundRecovery`, 15 s probe/write timeouts, OS TCP keepalive via `socket2`, rolling outbound
+budget, automatic `Pong` flush, hidden-window congestion prevention, resilient live dispatch
+decoders), and a 20 s silent disconnect grace window. Local `.deb` smoke used
+`CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_DEBUG=0` on this 7.8 GiB RAM VM while CI builds
+unmodified fat-LTO packages. Live Discord CDN HTTP/2 RTT, Windows Defender scan latency, and
+Windows/macOS package sizes are unmeasured locally.
+
 ## Startup latency (`04415f2` baseline → `perf/optimize-startup`)
 
 Compared clean `main` baseline `04415f2` (`startup_bench` SHA-256 `f4a101c5`, `startup_memory` SHA-256

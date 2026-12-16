@@ -303,7 +303,7 @@ fn main() -> eframe::Result {
 	.then_some(discord_api::proxy::ApiProxy::Direct);
 	let api_proxy_sender = tokio::sync::watch::channel(initial_proxy.clone()).0;
 	let early_runtime = tokio::runtime::Builder::new_multi_thread()
-		.worker_threads(2)
+		.worker_threads(tokio_worker_threads())
 		.enable_all()
 		.build()
 		.ok();
@@ -670,6 +670,8 @@ struct Desktop {
 	login: Option<platform::LoginView>,
 	captcha: captcha::Captcha,
 	connection: Option<connection::Connection>,
+	pending_disconnect: desktop_events::DisconnectGrace,
+	last_avatar_channel: Option<model::Id>,
 	state: State,
 	messaging: ui::MessagingUi,
 	pointer: pointer::Pointer,
@@ -826,6 +828,19 @@ struct Desktop {
 	#[cfg(feature = "demo")]
 	demo_groups: group_demo::Groups,
 	token_input: Zeroizing<String>,
+}
+
+fn tokio_worker_threads() -> usize {
+	std::thread::available_parallelism()
+		.map_or(2, usize::from)
+		.clamp(2, 4)
+}
+
+impl Desktop {
+	/// True only when the Gateway socket is live (outside the 20s silent disconnect grace window).
+	fn gateway_live(&self) -> bool {
+		self.state.gateway_connected && !self.pending_disconnect.is_pending()
+	}
 }
 /// Check only navigation whose effective access can change with this event.
 fn access_candidates(state: &State, event: &Event) -> Vec<model::Id> {

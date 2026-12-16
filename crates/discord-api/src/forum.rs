@@ -30,45 +30,61 @@ impl DiscordApi {
 
 	/// Active posts of one forum. The gateway only syncs joined threads, so the list is fetched.
 	///
-	/// The per-forum search route and `name=`/`tag=` query params are unofficial normal-account client behavior.
+	/// The per-forum search route and `sort_by=`/`name=`/`tag=`/`tag_setting=` query params are
+	/// unofficial normal-account client behavior.
+	#[allow(clippy::too_many_arguments)]
 	pub(super) async fn forum_posts(
 		&self,
 		parent: Id,
 		guild: Id,
 		offset: usize,
+		sort: model::forum::Sort,
 		name: Option<&str>,
-		tag: Option<Id>,
+		tags: &[Id],
+		match_all: bool,
 	) -> Result<Page, Failure> {
 		if parent.0 == 0
 			|| guild.0 == 0
 			|| offset > model::forum::MAX_POSTS
 			|| name.is_some_and(|n| n.chars().count() > 100 || n.chars().any(char::is_control))
-			|| tag.is_some_and(|t| t.0 == 0)
+			|| tags.len() > model::forum::MAX_APPLIED_TAGS
+			|| tags.iter().any(|t| t.0 == 0)
 		{
 			return Err(Failure::Protocol);
 		}
 
-		self.searched_posts(parent, guild, offset, name, tag).await
+		self.searched_posts(parent, guild, offset, sort, name, tags, match_all)
+			.await
 	}
 
+	#[allow(clippy::too_many_arguments)]
 	async fn searched_posts(
 		&self,
 		parent: Id,
 		guild: Id,
 		offset: usize,
+		sort: model::forum::Sort,
 		name: Option<&str>,
-		tag: Option<Id>,
+		tags: &[Id],
+		match_all: bool,
 	) -> Result<Page, Failure> {
+		let sort_by = match sort {
+			model::forum::Sort::Activity => "last_message_time",
+			model::forum::Sort::Created => "creation_time",
+		};
 		let mut path = format!(
-			"/channels/{parent}/threads/search?archived=false&sort_by=last_message_time&sort_order=desc&limit={}&offset={offset}",
+			"/channels/{parent}/threads/search?archived=false&sort_by={sort_by}&sort_order=desc&limit={}&offset={offset}",
 			model::forum::PAGE_SIZE
 		);
 		if let Some(name) = name.map(str::trim).filter(|s| !s.is_empty()) {
 			path.push_str("&name=");
 			percent_encode_query(&mut path, name);
 		}
-		if let Some(tag) = tag {
+		for tag in tags {
 			path.push_str(&format!("&tag={tag}"));
+		}
+		if match_all && tags.len() > 1 {
+			path.push_str("&tag_setting=match_all");
 		}
 
 		let bytes = self
@@ -215,8 +231,10 @@ mod tests {
 				parent: Id(2),
 				guild: Id(1),
 				offset: 0,
+				sort: model::forum::Sort::Activity,
 				name: None,
-				tag: None,
+				tags: vec![],
+				match_all: false,
 				request: 4,
 			})
 			.await
@@ -227,11 +245,58 @@ mod tests {
 			assert_eq!(page.threads[0].id, Id(9));
 			assert!(page.more);
 
-			let exhausted = api.forum_posts(Id(2), Id(1), 25, None, None).await.unwrap();
+			let exhausted = api
+				.forum_posts(
+					Id(2),
+					Id(1),
+					25,
+					model::forum::Sort::Activity,
+					None,
+					&[],
+					false,
+				)
+				.await
+				.unwrap();
 
 			assert!(exhausted.threads.is_empty());
 			assert!(!exhausted.more);
 
+			server.await.unwrap();
+		})
+		.await
+		.unwrap();
+	}
+
+	#[tokio::test]
+	async fn forum_posts_encode_creation_sort_multiple_tags_and_match_all() {
+		tokio::time::timeout(Duration::from_secs(10), async {
+			let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+			let api = create_api(&listener).await;
+			let expected_route = format!(
+				"/channels/2/threads/search?archived=false&sort_by=creation_time&sort_order=desc&limit={}&offset=0&name=ui%20bug&tag=10&tag=20&tag_setting=match_all",
+				model::forum::PAGE_SIZE
+			);
+			let body = format!(
+				r#"{{"threads":[{}],"members":[],"has_more":false}}"#,
+				thread_row("1")
+			);
+			let server = tokio::spawn(async move {
+				respond(&listener, &expected_route, "200 OK", &body).await;
+			});
+
+			let page = api
+				.forum_posts(
+					Id(2),
+					Id(1),
+					0,
+					model::forum::Sort::Created,
+					Some("ui bug"),
+					&[Id(10), Id(20)],
+					true,
+				)
+				.await
+				.unwrap();
+			assert_eq!(page.threads.len(), 1);
 			server.await.unwrap();
 		})
 		.await
@@ -255,7 +320,16 @@ mod tests {
 			});
 
 			assert!(matches!(
-				api.forum_posts(Id(2), Id(1), 0, None, None).await,
+				api.forum_posts(
+					Id(2),
+					Id(1),
+					0,
+					model::forum::Sort::Activity,
+					None,
+					&[],
+					false
+				)
+				.await,
 				Err(Failure::RateLimited)
 			));
 			let route = crate::rate_limits::Route::new(&Method::GET, &search_route(0));
@@ -283,7 +357,16 @@ mod tests {
 				.await;
 			});
 			assert!(matches!(
-				api.forum_posts(Id(2), Id(1), 0, None, None).await,
+				api.forum_posts(
+					Id(2),
+					Id(1),
+					0,
+					model::forum::Sort::Activity,
+					None,
+					&[],
+					false
+				)
+				.await,
 				Err(Failure::Protocol)
 			));
 			server.await.unwrap();
@@ -308,7 +391,16 @@ mod tests {
 			});
 
 			assert!(matches!(
-				api.forum_posts(Id(2), Id(1), 25, None, None).await,
+				api.forum_posts(
+					Id(2),
+					Id(1),
+					25,
+					model::forum::Sort::Activity,
+					None,
+					&[],
+					false
+				)
+				.await,
 				Err(Failure::Protocol)
 			));
 
@@ -335,7 +427,16 @@ mod tests {
 			});
 
 			assert!(matches!(
-				api.forum_posts(Id(2), Id(1), 0, None, None).await,
+				api.forum_posts(
+					Id(2),
+					Id(1),
+					0,
+					model::forum::Sort::Activity,
+					None,
+					&[],
+					false
+				)
+				.await,
 				Err(Failure::Forbidden)
 			));
 
@@ -351,18 +452,44 @@ mod tests {
 		let api = create_api(&listener).await;
 
 		assert!(matches!(
-			api.forum_posts(Id(0), Id(1), 0, None, None).await,
+			api.forum_posts(
+				Id(0),
+				Id(1),
+				0,
+				model::forum::Sort::Activity,
+				None,
+				&[],
+				false
+			)
+			.await,
 			Err(Failure::Protocol)
 		));
 
 		assert!(matches!(
-			api.forum_posts(Id(2), Id(0), 0, None, None).await,
+			api.forum_posts(
+				Id(2),
+				Id(0),
+				0,
+				model::forum::Sort::Activity,
+				None,
+				&[],
+				false
+			)
+			.await,
 			Err(Failure::Protocol)
 		));
 
 		assert!(matches!(
-			api.forum_posts(Id(2), Id(1), model::forum::MAX_POSTS + 1, None, None)
-				.await,
+			api.forum_posts(
+				Id(2),
+				Id(1),
+				model::forum::MAX_POSTS + 1,
+				model::forum::Sort::Activity,
+				None,
+				&[],
+				false
+			)
+			.await,
 			Err(Failure::Protocol)
 		));
 	}

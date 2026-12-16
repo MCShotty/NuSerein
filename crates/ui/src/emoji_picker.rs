@@ -1214,7 +1214,12 @@ impl Picker {
 			return false;
 		}
 		if let Some((Target::React(message), _, _)) = self.reaction {
-			return !state.reactions.busy() && state.can_react(message, Some(emoji), true);
+			let already_me = state
+				.timeline
+				.get(message)
+				.and_then(|row| state.reactions.display(row))
+				.is_some_and(|list| list.iter().any(|r| r.emoji.same(emoji) && r.me));
+			return !state.reactions.busy() && state.can_react(message, Some(emoji), !already_me);
 		}
 		if self.nitro_locked(state, custom) {
 			return false;

@@ -26,19 +26,47 @@ pub(super) fn mute_label(mute: Mute) -> &'static str {
 	}
 }
 
+pub(super) fn mute_duration_items(ui: &mut egui::Ui) -> Option<Mute> {
+	let colors = design::palette(ui);
+	let mut selected = None;
+	ui.set_width(design::clamped_popup_width(ui.ctx(), 184.0));
+	ui.spacing_mut().interact_size.y = 26.0;
+	ui.spacing_mut().item_spacing.y = 1.0;
+	ui.spacing_mut().button_padding = egui::vec2(10.0, 3.0);
+	ui.visuals_mut().widgets.hovered.bg_stroke = egui::Stroke::NONE;
+	ui.visuals_mut().widgets.active.bg_stroke = egui::Stroke::NONE;
+	for mute in Mute::DURATIONS
+		.into_iter()
+		.map(Mute::For)
+		.chain([Mute::Forever])
+	{
+		let label = translate(mute_label(mute));
+		let response = ui.add(
+			egui::Button::new((
+				design::medium(ui, &label, 13.5).color(colors.text),
+				egui::Atom::grow(),
+			))
+			.wrap_mode(egui::TextWrapMode::Truncate)
+			.min_size(egui::vec2(ui.available_width(), 26.0))
+			.frame_when_inactive(false)
+			.corner_radius(design::RADIUS_CONTROL),
+		);
+		if response.hovered() && ui.is_enabled() {
+			ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+		}
+		design::focus_outline(ui, &response, design::RADIUS_CONTROL);
+		if response.clicked() {
+			selected = Some(mute);
+			ui.close();
+		}
+	}
+	selected
+}
+
 pub(super) fn mute_menu(ui: &mut egui::Ui, label: &str) -> Option<Mute> {
 	let mut selected = None;
 	ui.menu_button(crate::i18n::translate_if_key(label), |ui| {
-		for mute in Mute::DURATIONS
-			.into_iter()
-			.map(Mute::For)
-			.chain([Mute::Forever])
-		{
-			if ui.button(translate(mute_label(mute))).clicked() {
-				selected = Some(mute);
-				ui.close();
-			}
-		}
+		selected = mute_duration_items(ui);
 	});
 	selected
 }

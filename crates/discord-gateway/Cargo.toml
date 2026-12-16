@@ -18,6 +18,7 @@ serde.workspace = true
 flate2.workspace = true
 url.workspace = true
 zeroize.workspace = true
+socket2 = "=0.6.5"
 
 [lints]
 workspace = true

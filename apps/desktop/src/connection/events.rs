@@ -96,6 +96,9 @@ impl ReliableEvents {
 		// newly installed snapshot on the next frame's delayed pressure notification.
 		changed && self.awaiting_snapshot.is_some()
 	}
+	pub fn has_pending(&self) -> bool {
+		!self.receive.is_empty()
+	}
 	pub fn is_current(&self, epoch: u64) -> bool {
 		epoch == self.pressure.revision.load(super::Ordering::Acquire)
 	}
@@ -185,9 +188,11 @@ pub(super) fn emit_event_at(
 	epoch: Option<u64>,
 ) -> Result<(), Failure> {
 	let epoch = epoch.unwrap_or_else(|| reliable.pressure.revision.load(super::Ordering::Acquire));
+	let high_occupancy = reliable.send.capacity() <= RELIABLE_ITEMS / 2
+		|| reliable.bytes.available_permits() <= RELIABLE_BYTES / 2;
 	if matches!(envelope.event, Event::Typing(_)) {
 		// Optional member labels use the same eight lossy slots, with a per-slot byte cap.
-		if envelope.event.bytes() > 32 * 1024 {
+		if high_occupancy || envelope.event.bytes() > 32 * 1024 {
 			return Ok(());
 		}
 		if reliable.pressure.blocked.borrow().blocked
@@ -199,6 +204,17 @@ pub(super) fn emit_event_at(
 		if typing.try_send(envelope).is_ok() {
 			ctx.request_repaint();
 		}
+		return Ok(());
+	}
+	// Under background queue pressure (e.g., while minimized/occluded), shed non-critical
+	// high-volume ephemeral updates before they can saturate reliable capacity and force a resync.
+	if high_occupancy
+		&& matches!(
+			&envelope.event,
+			Event::MemberPresence { .. }
+				| Event::DirectPresence(_)
+				| Event::Voice(client_core::voice::Event::ChannelStatus { .. })
+		) {
 		return Ok(());
 	}
 	let bytes = envelope.event.bytes();

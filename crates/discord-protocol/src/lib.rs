@@ -733,15 +733,15 @@ pub struct WireMessage<const HISTORY: bool> {
 	pub author: UserDto,
 	#[serde(default)]
 	pub member: Option<MessageMemberDto>,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "lossy::null_default")]
 	pub content: String,
 	#[serde(default)]
 	pub mentions: MentionList,
 	#[serde(default, deserialize_with = "mention_roles")]
 	pub mention_roles: Vec<Id>,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "lossy::null_default")]
 	pub mention_everyone: bool,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "lossy::null_default")]
 	pub tts: bool,
 	#[serde(default)]
 	pub edited_timestamp: Option<Timestamp>,
@@ -762,9 +762,9 @@ pub struct WireMessage<const HISTORY: bool> {
 	pub attachments: AttachmentList<HISTORY>,
 	#[serde(default)]
 	pub embeds: EmbedList<true>,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "lossy::null_default")]
 	pub flags: u64,
-	#[serde(rename = "type", default)]
+	#[serde(rename = "type", default, deserialize_with = "lossy::null_default")]
 	pub kind: u8,
 	#[serde(default)]
 	pub call: Option<CallMessageDto>,
@@ -829,7 +829,7 @@ pub struct ReplyPreviewDto {
 	channel_id: Option<Id>,
 	#[serde(default)]
 	author: Option<UserDto>,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "lossy::null_default")]
 	content: String,
 	#[serde(default)]
 	mentions: MentionList,
@@ -839,9 +839,9 @@ pub struct ReplyPreviewDto {
 	embeds: EmbedList<true>,
 	#[serde(default)]
 	member: Option<MessageMemberDto>,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "lossy::null_default")]
 	flags: u64,
-	#[serde(default, rename = "type")]
+	#[serde(default, rename = "type", deserialize_with = "lossy::null_default")]
 	kind: u8,
 }
 fn reply_preview_field<'de, D: serde::Deserializer<'de>>(
@@ -863,7 +863,7 @@ fn reply_preview_field<'de, D: serde::Deserializer<'de>>(
 					let key = self.inner.next_key_seed(seed)?;
 					if key.is_some() {
 						self.count += 1;
-						if self.count > 64 {
+						if self.count > 256 {
 							return Err(serde::de::Error::custom("Too many reply preview fields"));
 						}
 					}
@@ -1727,7 +1727,7 @@ mod tests {
 				serde_json::json!([]),
 				serde_json::json!("invalid"),
 				serde_json::Value::Object(
-					(0..65)
+					(0..257)
 						.map(|i| (i.to_string(), serde_json::Value::Null))
 						.collect(),
 				),

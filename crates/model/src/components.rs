@@ -272,9 +272,11 @@ fn valid_component(c: &Component, depth: usize, count: &mut usize) -> bool {
 		&& *count <= MAX_COMPONENTS
 		&& c.file_types.len() <= 10
 		&& c.file_types.iter().all(|kind| {
-			kind.len() <= 32
+			kind.len() <= 64
 				&& !kind.is_empty()
-				&& kind.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.')
+				&& kind.bytes().all(|b| {
+					b.is_ascii_alphanumeric() || matches!(b, b'.' | b'/' | b'-' | b'*' | b'+')
+				})
 		}) && c.values.len() <= 25
 		&& c.values.iter().all(|v| option_text(v))
 		&& c.components.len() <= MAX_COMPONENTS

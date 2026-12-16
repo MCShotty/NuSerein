@@ -75,9 +75,24 @@ struct PosterJob {
 	cancelled: Arc<AtomicBool>,
 	_permit: tokio::sync::OwnedSemaphorePermit,
 }
+const POSTER_WORKERS: usize = 4;
+
+#[derive(Default)]
+struct PosterQueue {
+	stack: Vec<PosterJob>,
+	active: usize,
+	closed: bool,
+}
 struct PosterWorker {
-	send: std::sync::mpsc::Sender<PosterJob>,
+	queue: Arc<(Mutex<PosterQueue>, Condvar)>,
 	slots: Arc<tokio::sync::Semaphore>,
+}
+impl Drop for PosterWorker {
+	fn drop(&mut self) {
+		let mut guard = self.queue.0.lock().unwrap_or_else(|e| e.into_inner());
+		guard.closed = true;
+		self.queue.1.notify_all();
+	}
 }
 /// Decoded poster answer waiting for UI delivery through `poll`.
 struct PosterDone {
@@ -617,54 +632,69 @@ impl Video {
 			}
 		};
 		if self.poster_worker.is_none() {
-			let (sender, receiver) = std::sync::mpsc::channel::<PosterJob>();
-			let runtime = runtime.clone();
-			let ctx = ctx.clone();
-			let results = self.poster_results.clone();
-			if std::thread::Builder::new()
-				.name("serein-video-poster".into())
-				.spawn(move || {
-					// Newest first: after a scroll or channel switch the visible stages
-					// decode before posters requested for stages already scrolled past.
-					let mut stack = Vec::new();
-					loop {
-						if stack.is_empty() {
-							let Ok(job) = receiver.try_recv().or_else(|_| {
+			let queue = Arc::new((Mutex::new(PosterQueue::default()), Condvar::new()));
+			let mut spawned = 0usize;
+			for worker_idx in 0..POSTER_WORKERS {
+				let queue = queue.clone();
+				let runtime = runtime.clone();
+				let ctx = ctx.clone();
+				let results = self.poster_results.clone();
+				if std::thread::Builder::new()
+					.name(format!("serein-video-poster-{worker_idx}"))
+					.spawn(move || {
+						// Newest first: after a scroll or channel switch the visible stages
+						// decode before posters requested for stages already scrolled past.
+						loop {
+							let job = {
+								let mut guard = queue.0.lock().unwrap_or_else(|e| e.into_inner());
+								loop {
+									if guard.closed {
+										guard.stack.clear();
+										return;
+									}
+									if let Some(job) = guard.stack.pop() {
+										guard.active += 1;
+										break job;
+									}
+									guard = queue.1.wait(guard).unwrap_or_else(|e| e.into_inner());
+								}
+							};
+							if !job.cancelled.load(Ordering::Acquire) {
+								let frame = decode_poster(&job, &runtime);
+								if let Ok(mut results) = results.lock()
+									&& !job.cancelled.load(Ordering::Acquire)
+								{
+									results.push(PosterDone {
+										id: job.id,
+										frame,
+										cancelled: job.cancelled.clone(),
+									});
+								}
+							}
+							drop(job);
+							let batch_done = {
+								let mut guard = queue.0.lock().unwrap_or_else(|e| e.into_inner());
+								guard.active = guard.active.saturating_sub(1);
+								guard.active == 0 && guard.stack.is_empty()
+							};
+							if batch_done {
 								// The batch is done: return its decoders' memory once.
 								platform::memory::release_freed_memory();
-								receiver.recv()
-							}) else {
-								break;
-							};
-							stack.push(job);
-						}
-						stack.extend(receiver.try_iter());
-						let Some(job) = stack.pop() else {
-							continue;
-						};
-						if !job.cancelled.load(Ordering::Acquire) {
-							let frame = decode_poster(&job, &runtime);
-							if let Ok(mut results) = results.lock()
-								&& !job.cancelled.load(Ordering::Acquire)
-							{
-								results.push(PosterDone {
-									id: job.id,
-									frame,
-									cancelled: job.cancelled.clone(),
-								});
 							}
+							ctx.request_repaint();
 						}
-						drop(job);
-						ctx.request_repaint();
-					}
-				})
-				.is_err()
-			{
+					})
+					.is_ok()
+				{
+					spawned += 1;
+				}
+			}
+			if spawned == 0 {
 				player.poster_failed(id);
 				return;
 			}
 			self.poster_worker = Some(PosterWorker {
-				send: sender,
+				queue,
 				slots: Arc::new(tokio::sync::Semaphore::new(POSTER_JOBS_MAX)),
 			});
 		}
@@ -673,20 +703,21 @@ impl Video {
 		let Ok(permit) = worker.slots.clone().try_acquire_owned() else {
 			return;
 		};
-		if worker
-			.send
-			.send(PosterJob {
+		let mut guard = worker.queue.0.lock().unwrap_or_else(|e| e.into_inner());
+		if !guard.closed {
+			guard.stack.push(PosterJob {
 				id,
 				url,
 				size: attachment.size as usize,
 				cancelled: self.poster_cancelled.clone(),
 				_permit: permit,
-			})
-			.is_ok()
-		{
+			});
+			drop(guard);
+			worker.queue.1.notify_one();
 			self.poster_pending.insert(id);
 			return;
 		}
+		drop(guard);
 		player.poster_failed(id);
 	}
 }
@@ -1402,10 +1433,10 @@ mod tests {
 			.build()
 			.unwrap();
 		let ctx = eframe::egui::Context::default();
-		let (send, receive) = std::sync::mpsc::channel();
+		let queue = Arc::new((Mutex::new(PosterQueue::default()), Condvar::new()));
 		let mut video = Video::for_adapter(model::VideoAdapter::default());
 		video.poster_worker = Some(PosterWorker {
-			send,
+			queue: queue.clone(),
 			slots: Arc::new(tokio::sync::Semaphore::new(POSTER_JOBS_MAX)),
 		});
 		let mut player = VideoUi::default();
@@ -1428,7 +1459,7 @@ mod tests {
 			video.poster(attachment(100), &mut player, runtime.handle(), &ctx, true);
 			assert!(video.poster_pending.is_empty());
 		}
-		let retired: Vec<_> = receive.try_iter().collect();
+		let retired: Vec<_> = std::mem::take(&mut queue.0.lock().unwrap().stack);
 		assert_eq!(retired.len(), POSTER_JOBS_MAX);
 		assert!(
 			retired
@@ -1437,7 +1468,7 @@ mod tests {
 		);
 		drop(retired);
 		video.poster(attachment(100), &mut player, runtime.handle(), &ctx, true);
-		let current = receive.try_recv().unwrap();
+		let current = queue.0.lock().unwrap().stack.pop().unwrap();
 		assert_eq!(current.id, model::Id(100));
 		assert!(!current.cancelled.load(Ordering::Acquire));
 		drop(video);

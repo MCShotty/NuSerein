@@ -37,7 +37,7 @@ impl State {
 		{
 			self.queue_reaction_read(m.id);
 		}
-		if self.reactions.invalidated(m.id) {
+		if self.reactions.preserve_on_history(m.id) {
 			m.reactions = self
 				.timeline
 				.get(m.id)

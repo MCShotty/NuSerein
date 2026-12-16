@@ -637,226 +637,249 @@ impl MessagingUi {
 							response
 						}
 					};
-					response.context_menu(|ui| {
-						let menu_item = |ui: &mut egui::Ui, enabled: bool, text: String| {
-							ui.add_enabled(
-								enabled,
-								egui::Button::new(text)
-									.frame_when_inactive(false)
-									.min_size(egui::vec2(ui.available_width(), 30.0)),
-							)
-						};
-						let selectable_menu_item =
-							|ui: &mut egui::Ui, selected: bool, text: String| {
-								ui.add(
-									egui::Button::new(text)
-										.selected(selected)
-										.frame_when_inactive(selected)
-										.min_size(egui::vec2(ui.available_width(), 30.0)),
-								)
-							};
-						if let Item::Server(id) = item {
-							ui.set_width(design::clamped_popup_width(ui.ctx(), 232.0));
-							// The invite dialog belongs to the active server, so choosing it
-							// from the rail also opens that server, like settings do.
-							let invite = self.server_menu.invite_item(ui, state, id);
-							self.server_menu.read_item(ui, state, id);
-							ui.separator();
-							let boost = self.server_menu.boost_item(ui, state, id);
-							let settings = self.server_menu.settings_item(ui, state, id);
-							let create_channel =
-								self.server_menu.create_channel_item(ui, state, id);
-							let create_category =
-								self.server_menu.create_category_item(ui, state, id);
-							let create_event = self.server_menu.create_event_item(ui, state, id);
-							self.server_menu.force_sync_item(ui, state, id);
-							ui.separator();
-							self.server_menu.show_all_item(ui, state, id);
-							self.server_menu.hide_muted_item(ui, state, id);
-							let notifications = self.server_menu.notifications_item(ui, state, id);
-							self.server_menu.mute_item(ui, state, id);
-							self.server_menu.privacy_item(ui, state, id);
-							self.server_menu.profile_item(ui, state, id);
-							ui.separator();
-							self.server_menu.copy_id_item(ui, id);
-							let leave = self.server_menu.leave_item(ui, state, id);
-							if invite
-								|| boost || settings || create_channel
-								|| create_category || create_event
-								|| notifications || leave
-							{
-								self.guild = Some(id);
-							}
-							ui.separator();
-						}
-						if let Item::Folder(id) = item {
-							ui.set_width(design::clamped_popup_width(ui.ctx(), 232.0));
-							let guilds = state
-								.guild_folders
-								.as_ref()
-								.and_then(|settings| {
-									settings.folders.iter().find(|folder| folder.id == Some(id))
-								})
-								.map_or(&[][..], |folder| folder.guild_ids.as_slice());
-							self.server_menu.folder_read_item(ui, state, guilds);
-							self.server_menu.folder_mute_item(ui, state, guilds);
-							if menu_item(
-								ui,
-								!self.folder_ui.expanded.is_empty(),
-								crate::i18n::translate("guild-folders-close-all"),
-							)
-							.clicked()
-							{
-								self.folder_ui.close_all();
-								self.expanded_folders.clear();
-								ui.close();
-							}
-							ui.separator();
-						}
-						if menu_item(
-							ui,
-							!state.folders_pending,
-							crate::i18n::translate(
-								"guild-folders-server-folders-refresh-folders-from-discord",
-							),
-						)
-						.clicked()
-						{
-							refresh = true;
-							ui.close();
-						}
-						ui.add_enabled_ui(enabled, |ui| match item {
-							Item::Folder(id) => {
-								if menu_item(
-									ui,
-									true,
-									crate::i18n::translate(
-										"guild-folders-server-folders-folder-name-and-color",
-									),
-								)
-								.clicked()
-								{
-									if let Some(f) = state
+					egui::Popup::context_menu(&response)
+						.frame(crate::server_menu::popup_frame(ui.ctx()))
+						.show(|ui| {
+							crate::server_menu::menu_body(ui, |ui| {
+								let colors = design::palette(ui);
+								if let Item::Server(id) = item {
+									// The invite dialog belongs to the active server, so choosing it
+									// from the rail also opens that server, like settings do.
+									let invite = self.server_menu.invite_item(ui, state, id);
+									self.server_menu.read_item(ui, state, id);
+									crate::server_menu::menu_separator(ui);
+									let boost = self.server_menu.boost_item(ui, state, id);
+									let settings = self.server_menu.settings_item(ui, state, id);
+									let create_channel =
+										self.server_menu.create_channel_item(ui, state, id);
+									let create_category =
+										self.server_menu.create_category_item(ui, state, id);
+									let create_event =
+										self.server_menu.create_event_item(ui, state, id);
+									self.server_menu.force_sync_item(ui, state, id);
+									crate::server_menu::menu_separator(ui);
+									self.server_menu.show_all_item(ui, state, id);
+									self.server_menu.hide_muted_item(ui, state, id);
+									let notifications =
+										self.server_menu.notifications_item(ui, state, id);
+									self.server_menu.mute_item(ui, state, id);
+									self.server_menu.privacy_item(ui, state, id);
+									self.server_menu.profile_item(ui, state, id);
+									crate::server_menu::menu_separator(ui);
+									self.server_menu.copy_id_item(ui, id);
+									let leave = self.server_menu.leave_item(ui, state, id);
+									if invite
+										|| boost || settings || create_channel
+										|| create_category || create_event
+										|| notifications || leave
+									{
+										self.guild = Some(id);
+									}
+									crate::server_menu::menu_separator(ui);
+								}
+								if let Item::Folder(id) = item {
+									let guilds = state
 										.guild_folders
 										.as_ref()
-										.and_then(|s| s.folders.iter().find(|f| f.id == Some(id)))
-									{
-										let color = f.color.unwrap_or(design::DEFAULT_PRIMARY_RGB);
-										self.folder_ui.editor = Some((
-											id,
-											f.name.clone().unwrap_or_default(),
-											[(color >> 16) as u8, (color >> 8) as u8, color as u8],
-										));
-									}
-									ui.close();
-								}
-								if menu_item(
-									ui,
-									true,
-									crate::i18n::translate(
-										"guild-folders-server-folders-ungroup-servers",
-									),
-								)
-								.clicked()
-								{
-									change = Some(Edit::Dissolve(id));
-									ui.close();
-								}
-							}
-							Item::Server(id) => {
-								ui.menu_button(
-									crate::i18n::translate("guild-folders-move-to"),
-									|ui| {
-										let in_folder = state
-											.guild_folders
-											.as_ref()
-											.and_then(|s| {
-												s.folders.iter().find(|f| f.guild_ids.contains(&id))
-											})
-											.and_then(|f| f.id);
-										if selectable_menu_item(
-											ui,
-											in_folder.is_none(),
-											crate::i18n::translate(
-												"guild-folders-server-folders-move-outside-folders",
-											),
-										)
-										.clicked()
-										{
-											change = Some(Edit::Outside(id));
-											ui.close();
-										}
-										if menu_item(
-											ui,
-											true,
-											crate::i18n::translate("guild-folders-move-new-folder"),
-										)
-										.clicked()
-										{
-											change = Some(Edit::NewFolder(id));
-											ui.close();
-										}
-										if let Some(settings) = &state.guild_folders {
-											let default_name = crate::i18n::translate(
-												"guild-folders-server-folder",
-											);
-											let existing: Vec<_> = settings
+										.and_then(|settings| {
+											settings
 												.folders
 												.iter()
-												.filter_map(|f| {
-													f.id.map(|fid| {
-														(
-															fid,
-															f.name
-																.as_deref()
-																.unwrap_or(&default_name)
-																.to_owned(),
-														)
-													})
-												})
-												.collect();
-											if !existing.is_empty() {
-												ui.separator();
+												.find(|folder| folder.id == Some(id))
+										})
+										.map_or(&[][..], |folder| folder.guild_ids.as_slice());
+									self.server_menu.folder_read_item(ui, state, guilds);
+									self.server_menu.folder_mute_item(ui, state, guilds);
+									if ui
+										.add_enabled_ui(!self.folder_ui.expanded.is_empty(), |ui| {
+											crate::server_menu::menu_row(
+												ui,
+												icons::Icon::FolderOpen,
+												"guild-folders-close-all",
+												colors.text,
+											)
+										})
+										.inner
+										.clicked()
+									{
+										self.folder_ui.close_all();
+										self.expanded_folders.clear();
+										ui.close();
+									}
+									crate::server_menu::menu_separator(ui);
+								}
+								if ui
+									.add_enabled_ui(!state.folders_pending, |ui| {
+										crate::server_menu::menu_row(
+											ui,
+											icons::Icon::Reload,
+											"guild-folders-server-folders-refresh-folders-from-discord",
+											colors.text,
+										)
+									})
+									.inner
+									.clicked()
+								{
+									refresh = true;
+									ui.close();
+								}
+								ui.add_enabled_ui(enabled, |ui| match item {
+									Item::Folder(id) => {
+										if crate::server_menu::menu_row(
+											ui,
+											icons::Icon::Pencil,
+											"guild-folders-server-folders-folder-name-and-color",
+											colors.text,
+										)
+										.clicked()
+										{
+											if let Some(f) =
+												state.guild_folders.as_ref().and_then(|s| {
+													s.folders.iter().find(|f| f.id == Some(id))
+												}) {
+												let color =
+													f.color.unwrap_or(design::DEFAULT_PRIMARY_RGB);
+												self.folder_ui.editor = Some((
+													id,
+													f.name.clone().unwrap_or_default(),
+													[
+														(color >> 16) as u8,
+														(color >> 8) as u8,
+														color as u8,
+													],
+												));
 											}
-											for (fid, fname) in existing {
-												if selectable_menu_item(
+											ui.close();
+										}
+										if crate::server_menu::menu_row(
+											ui,
+											icons::Icon::Trash,
+											"guild-folders-server-folders-ungroup-servers",
+											colors.danger,
+										)
+										.clicked()
+										{
+											change = Some(Edit::Dissolve(id));
+											ui.close();
+										}
+									}
+									Item::Server(id) => {
+										crate::server_menu::menu_submenu_row(
+											ui,
+											icons::Icon::Folder,
+											"guild-folders-move-to",
+											colors.text,
+											|ui| {
+												ui.set_width(design::clamped_popup_width(
+													ui.ctx(),
+													200.0,
+												));
+												ui.spacing_mut().item_spacing.y = 1.0;
+												let in_folder = state
+													.guild_folders
+													.as_ref()
+													.and_then(|s| {
+														s.folders
+															.iter()
+															.find(|f| f.guild_ids.contains(&id))
+													})
+													.and_then(|f| f.id);
+												if crate::server_menu::plain_menu_row(
 													ui,
-													in_folder == Some(fid),
-													fname,
+													"guild-folders-server-folders-move-outside-folders",
+													in_folder.is_none(),
 												)
 												.clicked()
 												{
-													change = Some(Edit::Drop(
-														item,
-														Item::Folder(fid),
-														Placement::Inside,
-													));
+													change = Some(Edit::Outside(id));
 													ui.close();
 												}
-											}
-										}
-									},
-								);
-								ui.menu_button(
-									crate::i18n::translate(
-										"guild-folders-server-folders-group-with-server",
-									),
-									|ui| {
-										for guild in state.guilds.iter().filter(|g| g.id != id) {
-											if menu_item(ui, true, guild.name.clone()).clicked() {
-												change = Some(Edit::Drop(
-													item,
-													Item::Server(guild.id),
-													Placement::Inside,
+												if crate::server_menu::plain_menu_row(
+													ui,
+													"guild-folders-move-new-folder",
+													false,
+												)
+												.clicked()
+												{
+													change = Some(Edit::NewFolder(id));
+													ui.close();
+												}
+												if let Some(settings) = &state.guild_folders {
+													let default_name = crate::i18n::translate(
+														"guild-folders-server-folder",
+													);
+													let existing: Vec<_> = settings
+														.folders
+														.iter()
+														.filter_map(|f| {
+															f.id.map(|fid| {
+																(
+																	fid,
+																	f.name
+																		.as_deref()
+																		.unwrap_or(&default_name)
+																		.to_owned(),
+																)
+															})
+														})
+														.collect();
+													if !existing.is_empty() {
+														crate::server_menu::menu_separator(ui);
+													}
+													for (fid, fname) in existing {
+														if crate::server_menu::plain_menu_row(
+															ui,
+															&fname,
+															in_folder == Some(fid),
+														)
+														.clicked()
+														{
+															change = Some(Edit::Drop(
+																item,
+																Item::Folder(fid),
+																Placement::Inside,
+															));
+															ui.close();
+														}
+													}
+												}
+											},
+										);
+										crate::server_menu::menu_submenu_row(
+											ui,
+											icons::Icon::Servers,
+											"guild-folders-server-folders-group-with-server",
+											colors.text,
+											|ui| {
+												ui.set_width(design::clamped_popup_width(
+													ui.ctx(),
+													200.0,
 												));
-												ui.close();
-											}
-										}
-									},
-								);
-							}
+												ui.spacing_mut().item_spacing.y = 1.0;
+												for guild in
+													state.guilds.iter().filter(|g| g.id != id)
+												{
+													if crate::server_menu::plain_menu_row(
+														ui,
+														&guild.name,
+														false,
+													)
+													.clicked()
+													{
+														change = Some(Edit::Drop(
+															item,
+															Item::Server(guild.id),
+															Placement::Inside,
+														));
+														ui.close();
+													}
+												}
+											},
+										);
+									}
+								});
+							});
 						});
-					});
 					if enabled && response.drag_started_by(egui::PointerButton::Primary) {
 						response.dnd_set_drag_payload(item);
 					}

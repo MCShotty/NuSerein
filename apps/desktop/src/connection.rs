@@ -186,12 +186,15 @@ impl Connection {
 		self.wake.attach(ctx);
 	}
 	/// A suspended UI must not replace a healthy Gateway merely because focus changed.
-	pub fn observe_foreground(&self, focused: bool, now: Instant) {
+	pub fn observe_foreground(&self, focused: bool, now: Instant, allow_reconnect: bool) {
 		let mut foreground = self.foreground.get();
-		if foreground.observe(focused, now) {
+		if foreground.observe(focused, now) && allow_reconnect {
 			self.reconnect();
 		}
 		self.foreground.set(foreground);
+	}
+	pub fn has_pending_events(&self) -> bool {
+		self.events.has_pending()
 	}
 	pub fn copy_diagnostics_to(&self, messaging: &mut ui::MessagingUi) {
 		let revision = self.diagnostic_revision.load(Ordering::Acquire);
@@ -271,6 +274,7 @@ impl Connection {
 struct ForegroundRecovery {
 	last_frame: Instant,
 	last_wall_frame: std::time::SystemTime,
+	was_focused: bool,
 	interrupted: bool,
 }
 impl ForegroundRecovery {
@@ -278,6 +282,7 @@ impl ForegroundRecovery {
 		Self {
 			last_frame: now,
 			last_wall_frame: std::time::SystemTime::now(),
+			was_focused: false,
 			interrupted: false,
 		}
 	}
@@ -285,15 +290,19 @@ impl ForegroundRecovery {
 		self.observe_at(focused, now, std::time::SystemTime::now())
 	}
 	fn observe_at(&mut self, focused: bool, now: Instant, wall_now: std::time::SystemTime) -> bool {
-		// Some monotonic clocks pause during system sleep. Wall time is used only to
-		// request an advisory probe; actual transport deadlines remain monotonic.
-		self.interrupted |= now.saturating_duration_since(self.last_frame)
-			>= Duration::from_secs(30)
-			|| wall_now
-				.duration_since(self.last_wall_frame)
-				.is_ok_and(|gap| gap >= Duration::from_secs(30));
+		// Only request an advisory probe after actual system sleep/suspend:
+		// - Monotonic clocks that pause during sleep show wall time outrunning monotonic time by >= 10s.
+		// - Monotonic clocks that advance during sleep show an extreme gap (>= 120s) while previously focused.
+		// Ordinary unfocused reactive egui idle (30s+ with no frames) must not disrupt a live Gateway.
+		let mono_gap = now.saturating_duration_since(self.last_frame);
+		let wall_gap = wall_now.duration_since(self.last_wall_frame).ok();
+		let sleep_clock_jump =
+			wall_gap.is_some_and(|gap| gap.saturating_sub(mono_gap) >= Duration::from_secs(10));
+		let long_focused_stall = self.was_focused && mono_gap >= Duration::from_secs(120);
+		self.interrupted |= sleep_clock_jump || long_focused_stall;
 		self.last_frame = now;
 		self.last_wall_frame = wall_now;
+		self.was_focused = focused;
 		focused && std::mem::take(&mut self.interrupted)
 	}
 }
@@ -333,6 +342,7 @@ mod tests {
 		let mut recovery = ForegroundRecovery {
 			last_frame: mono,
 			last_wall_frame: wall,
+			was_focused: false,
 			interrupted: false,
 		};
 		assert!(recovery.observe_at(
@@ -350,21 +360,72 @@ mod tests {
 		assert!(!recovery.observe_at(true, mono + Duration::from_millis(4), wall));
 	}
 	#[test]
-	fn foreground_recovery_probes_one_long_gap_and_keeps_ordinary_focus_changes_quiet() {
-		let now = Instant::now();
-		let mut recovery = ForegroundRecovery::new(now);
-		assert!(!recovery.observe(true, now + Duration::from_secs(1)));
-		assert!(!recovery.observe(false, now + Duration::from_secs(2)));
-		assert!(!recovery.observe(true, now + Duration::from_secs(3)));
-		assert!(recovery.observe(true, now + Duration::from_secs(33)));
-		assert!(!recovery.observe(true, now + Duration::from_secs(34)));
-		assert!(!recovery.observe(false, now + Duration::from_secs(100)));
-		assert!(!recovery.observe(false, now + Duration::from_secs(101)));
-		assert!(recovery.observe(true, now + Duration::from_secs(102)));
-		assert!(!recovery.observe(true, now + Duration::from_secs(103)));
+	fn foreground_recovery_ignores_normal_30s_idle_and_fires_on_sleep_clock_jump() {
+		let mono = Instant::now();
+		let wall = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(20_000);
+		let mut recovery = ForegroundRecovery {
+			last_frame: mono,
+			last_wall_frame: wall,
+			was_focused: true,
+			interrupted: false,
+		};
+		// Unfocusing and sitting idle for 35s or 90s while the OS is awake must NOT probe.
+		assert!(!recovery.observe_at(
+			false,
+			mono + Duration::from_secs(1),
+			wall + Duration::from_secs(1)
+		));
+		assert!(!recovery.observe_at(
+			true,
+			mono + Duration::from_secs(36),
+			wall + Duration::from_secs(36)
+		));
+		assert!(!recovery.observe_at(
+			false,
+			mono + Duration::from_secs(37),
+			wall + Duration::from_secs(37)
+		));
+		assert!(!recovery.observe_at(
+			true,
+			mono + Duration::from_secs(130),
+			wall + Duration::from_secs(130)
+		));
+		// A system sleep where wall time outruns monotonic time by >= 10s while unfocused
+		// queues exactly one probe on the next focused frame.
+		assert!(!recovery.observe_at(
+			false,
+			mono + Duration::from_secs(131),
+			wall + Duration::from_secs(131)
+		));
+		assert!(!recovery.observe_at(
+			false,
+			mono + Duration::from_secs(132),
+			wall + Duration::from_secs(180)
+		));
+		assert!(recovery.observe_at(
+			true,
+			mono + Duration::from_secs(133),
+			wall + Duration::from_secs(181)
+		));
+		assert!(!recovery.observe_at(
+			true,
+			mono + Duration::from_secs(134),
+			wall + Duration::from_secs(182)
+		));
+		// An extreme 120s+ gap while previously focused (e.g. Windows monotonic sleep) probes once.
+		assert!(recovery.observe_at(
+			true,
+			mono + Duration::from_secs(260),
+			wall + Duration::from_secs(308)
+		));
+		assert!(!recovery.observe_at(
+			true,
+			mono + Duration::from_secs(261),
+			wall + Duration::from_secs(309)
+		));
 		// A new account gets a fresh observation window, never the previous account's gap.
-		let mut next_account = ForegroundRecovery::new(now + Duration::from_secs(200));
-		assert!(!next_account.observe(true, now + Duration::from_secs(201)));
+		let mut next_account = ForegroundRecovery::new(mono + Duration::from_secs(300));
+		assert!(!next_account.observe(true, mono + Duration::from_secs(301)));
 	}
 	#[tokio::test]
 	async fn administrative_and_community_mutations_cannot_overlap() {

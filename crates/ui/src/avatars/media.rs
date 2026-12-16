@@ -33,7 +33,37 @@ const ATTEMPTS: usize = 8;
 const FADE: Duration = Duration::from_millis(150);
 const DIM: f32 = 48.0;
 // Keep recent scroll-back cheap without retaining a day's inline image textures.
-const IDLE_TEXTURES: Duration = Duration::from_secs(60);
+const IDLE_TEXTURES: Duration = Duration::from_secs(180);
+const PENDING_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Returns true when a signed Discord CDN attachment URL carries an `ex` hex expiry timestamp
+/// that is already in the past, so cached SQLite messages wait for live history to refresh it.
+pub(super) fn is_expired_discord_signed_url(url: &str, now_unix: u64) -> bool {
+	let Some(rest) = url.strip_prefix("https://") else {
+		return false;
+	};
+	let host = rest.split('/').next().unwrap_or("");
+	if !host.eq_ignore_ascii_case("cdn.discordapp.com")
+		&& !host.eq_ignore_ascii_case("media.discordapp.net")
+	{
+		return false;
+	}
+	let before_frag = rest.split('#').next().unwrap_or(rest);
+	let Some((_, query)) = before_frag.split_once('?') else {
+		return false;
+	};
+	for pair in query.split('&') {
+		if let Some((key, value)) = pair.split_once('=')
+			&& key.eq_ignore_ascii_case("ex")
+			&& let Ok(expiry) = u64::from_str_radix(value, 16)
+		{
+			// Ignore tiny synthetic test values (e.g. ex=1 / ex=abc); real Discord signed URLs
+			// are Unix epoch timestamps well past 2021 (>= 0x6000_0000).
+			return expiry >= 0x6000_0000 && expiry <= now_unix;
+		}
+	}
+	false
+}
 
 fn media_retry_delay(count: u8) -> Option<Duration> {
 	match count {
@@ -352,8 +382,14 @@ enum Learned {
 
 #[derive(Clone, Copy)]
 enum Attempt {
-	Pending { prior_failures: u8 },
-	Failed { at: Instant, count: u8 },
+	Pending {
+		started: Instant,
+		prior_failures: u8,
+	},
+	Failed {
+		at: Instant,
+		count: u8,
+	},
 	Rejected,
 }
 
@@ -439,17 +475,28 @@ impl Slot {
 	}
 	fn pending_failures(&self, motion: Motion, size: Size) -> Option<u8> {
 		match self.attempt(motion, size) {
-			Some(Attempt::Pending { prior_failures }) => Some(prior_failures),
+			Some(Attempt::Pending { prior_failures, .. }) => Some(prior_failures),
 			_ => None,
 		}
 	}
+	#[cfg(any(test, feature = "demo"))]
 	fn record_pending(&mut self, motion: Motion, size: Size) {
+		self.record_pending_at(motion, size, Instant::now());
+	}
+	fn record_pending_at(&mut self, motion: Motion, size: Size, now: Instant) {
 		let prior_failures = match self.attempt(motion, size) {
 			Some(Attempt::Failed { count, .. }) => count,
-			Some(Attempt::Pending { prior_failures }) => prior_failures,
+			Some(Attempt::Pending { prior_failures, .. }) => prior_failures,
 			_ => 0,
 		};
-		self.record(motion, size, Attempt::Pending { prior_failures });
+		self.record(
+			motion,
+			size,
+			Attempt::Pending {
+				started: now,
+				prior_failures,
+			},
+		);
 	}
 	fn record(&mut self, motion: Motion, size: Size, attempt: Attempt) {
 		if let Some(entry) = self
@@ -547,7 +594,10 @@ fn choose(slot: &Slot, motion: Motion, size: Size, now: Instant) -> Choice {
 		.or_else(|| ranked().max_by_key(longest))
 		.map(|(index, _)| index);
 	let (failed, request) = match slot.attempt(motion, size) {
-		Some(Attempt::Pending { .. }) => (false, false),
+		Some(Attempt::Pending { started, .. }) => (
+			false,
+			now.saturating_duration_since(started) >= PENDING_TIMEOUT,
+		),
 		Some(Attempt::Rejected) => (true, false),
 		Some(Attempt::Failed { at, count }) => match media_retry_delay(count) {
 			Some(delay) if now.saturating_duration_since(at) < delay => (true, false),
@@ -906,6 +956,14 @@ impl MediaLibrary {
 		}
 	}
 
+	pub(super) fn cancel_pending(&mut self, rendition: &Rendition) {
+		if let Some(slot) = self.slots.get_mut(&rendition.source)
+			&& slot.pending(rendition.motion, rendition.size)
+		{
+			slot.forget(rendition.motion, rendition.size);
+		}
+	}
+
 	/// Once per frame after painting: a closed viewer releases its full-size pixels at once.
 	pub(super) fn end_frame(&mut self) {
 		let pass = self.frame_pass.max(1);
@@ -942,7 +1000,10 @@ impl MediaLibrary {
 			slot.attempts.retain(|(_, _, attempt)| match attempt {
 				Attempt::Failed { at, count } => media_retry_delay(*count)
 					.is_none_or(|delay| now.saturating_duration_since(*at) < delay + IDLE_TEXTURES),
-				Attempt::Pending { .. } | Attempt::Rejected => true,
+				Attempt::Pending { started, .. } => {
+					now.saturating_duration_since(*started) < PENDING_TIMEOUT + IDLE_TEXTURES
+				}
+				Attempt::Rejected => true,
 			});
 			!slot.held.is_empty()
 				|| !slot.attempts.is_empty()
@@ -1631,11 +1692,18 @@ impl Avatars {
 		// A shown still waits for playback before asking for frames, so an unfocused window
 		// does not decode frames that would only be released again unplayed.
 		let deferred = want.motion == Motion::Animated && !playing && choice.base.is_some();
-		if choice.request && !deferred && !demo && self.requests.len() < REQUESTS {
-			self.requests.push(want.key());
-			self.media
-				.slot(&source)
-				.record_pending(want.motion, want.size);
+		let expired_cached = self.defer_expired_media
+			&& is_expired_discord_signed_url(source.as_str(), model::unix_now());
+		if choice.request && !deferred && !demo && !expired_cached {
+			if self.requests.len() < REQUESTS {
+				self.requests.push(want.key());
+				self.media
+					.slot(&source)
+					.record_pending_at(want.motion, want.size, now);
+			} else {
+				self.request_cap_hit = true;
+				ui.ctx().request_repaint();
+			}
 		} else if !demo
 			&& ui.input(|input| input.focused)
 			&& let Some(Attempt::Failed { at, count }) = self

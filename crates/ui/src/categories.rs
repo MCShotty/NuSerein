@@ -578,6 +578,17 @@ fn kind_label(kind: u8) -> &'static str {
 
 impl MessagingUi {
 	pub(super) fn channel_list(&mut self, ui: &mut egui::Ui, state: &mut State) -> Option<Id> {
+		self.channel_list_with_header(ui, state, None::<fn(&mut Self, &mut egui::Ui, &mut State)>)
+	}
+
+	/// Renders the virtualized channel list with an optional scrolling header placed inside
+	/// the same vertical `ScrollArea` above the channel rows.
+	pub(super) fn channel_list_with_header(
+		&mut self,
+		ui: &mut egui::Ui,
+		state: &mut State,
+		header: Option<impl FnOnce(&mut Self, &mut egui::Ui, &mut State)>,
+	) -> Option<Id> {
 		if self
 			.channel_cache
 			.mute_expiry
@@ -717,15 +728,13 @@ impl MessagingUi {
 		}
 		let colors = design::palette(ui);
 		let mut selected = None;
-		if self.guild.is_some() && self.channel_cache.rows.is_empty() {
-			ui.label(RichText::new(language.text("no-conversations")).color(colors.muted));
-		}
 		let dm_list = self.guild.is_none();
 		let row_height = if dm_list { 44.0 } else { 34.0 };
 		let row_count = self.channel_cache.rows.len().max(usize::from(dm_list));
 		let previous_spacing = ui.spacing().item_spacing.y;
 		ui.spacing_mut().item_spacing.y = 0.0;
 		let mut drop_rows = Vec::new();
+		let mut header_height = 0.0_f32;
 		let mut area = self.scroll.attach(
 			ui,
 			("channel-list", self.guild),
@@ -734,360 +743,233 @@ impl MessagingUi {
 		if let Some(offset) = self.channel_cache.pending_scroll_offset.take() {
 			area = area.vertical_scroll_offset(offset.max(0.0));
 		}
-		let output = area.show_rows(ui, row_height, row_count, |ui, range| {
-			for index in range {
-				let Some(row) = self.channel_cache.rows.get(index).copied() else {
-					ui.label(RichText::new(language.text("no-conversations")).color(colors.muted));
-					continue;
-				};
-				match row {
-					CachedRow::Heading(heading) => {
-						let rect = eyebrow_row(
-							ui,
-							&crate::i18n::translate_if_key(heading.key()),
-							row_height,
+		let output = area.show_viewport(ui, |ui, viewport| {
+			let top_y = ui.max_rect().top();
+			if let Some(header) = header {
+				ui.scope(|ui| {
+					ui.spacing_mut().item_spacing.y = previous_spacing;
+					header(self, ui, state);
+				});
+				header_height = (ui.cursor().top() - top_y).max(0.0);
+			}
+			if self.guild.is_some() && self.channel_cache.rows.is_empty() {
+				ui.label(RichText::new(language.text("no-conversations")).color(colors.muted));
+				return;
+			}
+			let rows_total_height = (row_height * row_count as f32).max(0.0);
+			ui.set_height(header_height + rows_total_height);
+
+			let rows_viewport_min = (viewport.min.y - header_height).max(0.0);
+			let rows_viewport_max = (viewport.max.y - header_height).max(0.0);
+			let (min_row, max_row) = if row_count == 0 || rows_viewport_max <= 0.0 {
+				(0, 0)
+			} else {
+				let mut min_row = (rows_viewport_min / row_height).floor() as usize;
+				let mut max_row = (rows_viewport_max / row_height).ceil() as usize + 1;
+				if max_row > row_count {
+					let diff = max_row.saturating_sub(min_row);
+					max_row = row_count;
+					min_row = row_count.saturating_sub(diff);
+				}
+				(min_row, max_row)
+			};
+
+			let y_min = top_y + header_height + min_row as f32 * row_height;
+			let y_max = top_y + header_height + max_row as f32 * row_height;
+			let rect = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), y_min..=y_max);
+			ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+				ui.skip_ahead_auto_ids(min_row);
+				for index in min_row..max_row {
+					let Some(row) = self.channel_cache.rows.get(index).copied() else {
+						ui.label(
+							RichText::new(language.text("no-conversations")).color(colors.muted),
 						);
-						paint_shelf_rule(ui, rect, &self.channel_cache.rows, index);
-					}
-					CachedRow::Participant(entry) => {
-						let Some(entry) = state.voice.roster.get(entry) else {
-							continue;
-						};
-						let response = ui.horizontal(|ui| {
-							ui.add_space(28.0);
-							if self.voice_participant(ui, state, entry) {
-								selected = Some(entry.channel);
-							}
-						});
-						paint_shelf_rule(
-							ui,
-							response.response.rect,
-							&self.channel_cache.rows,
-							index,
-						);
-					}
-					CachedRow::Category(category, count) => {
-						let Some(category) = state.channels.get(category) else {
-							continue;
-						};
-						let draggable = !state.channel_action_pending()
-							&& state.can_manage_channel(category.id);
-						let collapsed = state
-							.account_category_collapsed(category.id)
-							.unwrap_or_else(|| {
-								self.channel_preferences.category_collapsed(category.id)
+						continue;
+					};
+					match row {
+						CachedRow::Heading(heading) => {
+							let rect = eyebrow_row(
+								ui,
+								&crate::i18n::translate_if_key(heading.key()),
+								row_height,
+							);
+							paint_shelf_rule(ui, rect, &self.channel_cache.rows, index);
+						}
+						CachedRow::Participant(entry) => {
+							let Some(entry) = state.voice.roster.get(entry) else {
+								continue;
+							};
+							let response = ui.horizontal(|ui| {
+								ui.add_space(28.0);
+								if self.voice_participant(ui, state, entry) {
+									selected = Some(entry.channel);
+								}
 							});
-						let response = category_header(
-							ui,
-							category.id,
-							&category.name,
-							count,
-							collapsed,
-							row_height,
-							draggable,
-						);
-						let mut add_clicked = false;
-						if category.guild.is_some()
-							&& state.can_manage_channel(category.id)
-							&& response.rect.width() >= 96.0
-						{
-							let add_rect = egui::Rect::from_center_size(
-								egui::pos2(
-									response.rect.right() - 12.0,
-									response.rect.bottom() - 13.0,
-								),
-								egui::Vec2::splat(22.0),
+							paint_shelf_rule(
+								ui,
+								response.response.rect,
+								&self.channel_cache.rows,
+								index,
 							);
-							let mut control = ui.new_child(
-								egui::UiBuilder::new()
-									.scope_id(response.id.with("category-create-channel"))
-									.max_rect(add_rect)
-									.layout(egui::Layout::left_to_right(egui::Align::Center)),
+						}
+						CachedRow::Category(category, count) => {
+							let Some(category) = state.channels.get(category) else {
+								continue;
+							};
+							let draggable = !state.channel_action_pending()
+								&& state.can_manage_channel(category.id);
+							let collapsed = state
+								.account_category_collapsed(category.id)
+								.unwrap_or_else(|| {
+									self.channel_preferences.category_collapsed(category.id)
+								});
+							let response = category_header(
+								ui,
+								category.id,
+								&category.name,
+								count,
+								collapsed,
+								row_height,
+								draggable,
 							);
-							let control_id = control.next_auto_id();
-							if !ui.rect_contains_pointer(response.rect)
-								&& !ui.memory(|memory| {
-									memory.has_focus(response.id) || memory.has_focus(control_id)
-								}) {
-								control.set_opacity(0.0);
-							}
-							let available = (state.demo || state.gateway_connected)
-								&& !state.channel_action_pending();
-							if !available {
-								control.disable();
-							}
-							let label = crate::i18n::translate_args(
-								"categories-create-channel-in-category",
-								&[("category", &category.name)],
-							);
-							if crate::icons::button(
-								&mut control,
-								crate::icons::Icon::Plus,
-								22.0,
-								&label,
-							)
-							.clicked()
+							let mut add_clicked = false;
+							if category.guild.is_some()
+								&& state.can_manage_channel(category.id)
+								&& response.rect.width() >= 96.0
 							{
-								add_clicked = true;
-								self.channel_menu
-									.open_create_in_category(state, category.id);
-							}
-						}
-						if draggable && response.drag_started_by(egui::PointerButton::Primary) {
-							response.dnd_set_drag_payload(ChannelDrag(category.id));
-						}
-						if draggable {
-							drop_rows.push(DropRow {
-								id: category.id,
-								kind: category.kind,
-								parent: category.parent_id,
-								rect: response.rect,
-							});
-						}
-						if response.clicked()
-							&& !add_clicked && let Some(guild) = category.guild
-							&& let Some(action) =
-								state.personal_collapse_change(guild, &[category.id], !collapsed)
-						{
-							self.channel_move = Some((category.id, action));
-						}
-						self.channel_menu.context(
-							&response,
-							state,
-							category,
-							ShortcutView::new(&self.channel_preferences, shortcuts_available),
-						);
-					}
-					CachedRow::Channel(channel, slot, nested) => {
-						let Some(channel) = state.channels.get(channel) else {
-							continue;
-						};
-						let draggable = slot == Slot::Tree
-							&& !nested && !state.channel_action_pending()
-							&& state.can_manage_channel(channel.id);
-						let active =
-							state.browse_channels.is_none() && state.selected == Some(channel.id);
-						if matches!(channel.kind, 2 | 13) {
-							let mut voice_clip = ui.clip_rect();
-							voice_clip.min.x = (voice_clip.min.x - 8.0).max(0.0);
-							let response = ui
-								.push_id(slot, |ui| {
-									ui.set_clip_rect(voice_clip);
-									self.voice_channel_button(ui, state, channel, active, draggable)
-								})
-								.inner;
-							if draggable && response.drag_started_by(egui::PointerButton::Primary) {
-								response.dnd_set_drag_payload(ChannelDrag(channel.id));
-							}
-							if let Some(source) =
-								response.dnd_hover_payload::<crate::voice::VoiceDrag>()
-								&& state.can_moderate_voice(
-									source.0,
-									source.1,
-									source.2,
-									model::server_admin::VoiceChange::Move(Some(channel.id)),
-								) {
-								ui.painter().rect_stroke(
-									response.rect.shrink(1.0),
-									6,
-									(2.0, colors.positive),
-									egui::StrokeKind::Inside,
+								let add_rect = egui::Rect::from_center_size(
+									egui::pos2(
+										response.rect.right() - 12.0,
+										response.rect.bottom() - 13.0,
+									),
+									egui::Vec2::splat(22.0),
 								);
-								if response
-									.dnd_release_payload::<crate::voice::VoiceDrag>()
-									.is_some()
+								let mut control = ui.new_child(
+									egui::UiBuilder::new()
+										.scope_id(response.id.with("category-create-channel"))
+										.max_rect(add_rect)
+										.layout(egui::Layout::left_to_right(egui::Align::Center)),
+								);
+								let control_id = control.next_auto_id();
+								if !ui.rect_contains_pointer(response.rect)
+									&& !ui.memory(|memory| {
+										memory.has_focus(response.id)
+											|| memory.has_focus(control_id)
+									}) {
+									control.set_opacity(0.0);
+								}
+								let available = (state.demo || state.gateway_connected)
+									&& !state.channel_action_pending();
+								if !available {
+									control.disable();
+								}
+								let label = crate::i18n::translate_args(
+									"categories-create-channel-in-category",
+									&[("category", &category.name)],
+								);
+								if crate::icons::button(
+									&mut control,
+									crate::icons::Icon::Plus,
+									22.0,
+									&label,
+								)
+								.clicked()
 								{
-									self.voice_moderation = Some((
-										source.0,
-										source.1,
-										source.2,
-										model::server_admin::VoiceChange::Move(Some(channel.id)),
-									));
+									add_clicked = true;
+									self.channel_menu
+										.open_create_in_category(state, category.id);
 								}
 							}
-							if slot == Slot::Tree && !nested {
+							if draggable && response.drag_started_by(egui::PointerButton::Primary) {
+								response.dnd_set_drag_payload(ChannelDrag(category.id));
+							}
+							if draggable {
 								drop_rows.push(DropRow {
-									id: channel.id,
-									kind: channel.kind,
-									parent: channel.parent_id,
+									id: category.id,
+									kind: category.kind,
+									parent: category.parent_id,
 									rect: response.rect,
 								});
+							}
+							if response.clicked()
+								&& !add_clicked && let Some(guild) = category.guild
+								&& let Some(action) = state.personal_collapse_change(
+									guild,
+									&[category.id],
+									!collapsed,
+								) {
+								self.channel_move = Some((category.id, action));
 							}
 							self.channel_menu.context(
 								&response,
 								state,
-								channel,
+								category,
 								ShortcutView::new(&self.channel_preferences, shortcuts_available),
 							);
-							self.preload.conversation(&response, || Some(channel.id));
-							if response.clicked() {
-								selected = Some(channel.id);
-							}
-							paint_shelf_rule(ui, response.rect, &self.channel_cache.rows, index);
-							continue;
 						}
-						let access = state.channel_access(channel.id);
-						let visible = !access.hidden();
-						// Forum containers open their post list; Discord lists them as browsable rows.
-						let forum = channel.guild.is_some() && matches!(channel.kind, 15 | 16);
-						let (unread, direct_count) =
-							crate::notifications::row_activity(state, channel, visible);
-						let count = if visible && channel.guild.is_some() {
-							self.channel_cache
-								.mention_counts
-								.get(&channel.id)
-								.copied()
-								.unwrap_or(0)
-						} else {
-							direct_count
-						};
-						let unread = unread || (count > 0 && !matches!(channel.kind, 2 | 13));
-						let new_posts = if visible && forum {
-							state.forum_new_count(channel.id)
-						} else {
-							0
-						};
-						let enabled = visible && (channel.supports_text() || forum);
-						// Kinds Serein cannot render keep Discord's own destination.
-						let external = (!channel.supports_text() && !forum)
-							.then(|| crate::markdown::discord_url(channel, None))
-							.flatten()
-							.filter(|_| visible);
-						let (rect, response) = ui
-							.push_id((channel.id, slot), |ui| {
-								ui.allocate_exact_size(
-									egui::vec2(ui.available_width(), row_height),
-									if enabled || channel.guild.is_some() {
-										if draggable {
-											egui::Sense::click_and_drag()
-										} else {
-											egui::Sense::click()
-										}
-									} else {
-										egui::Sense::hover()
-									},
-								)
-							})
-							.inner;
-						let row = rect.shrink2(egui::vec2(0.0, 1.0));
-						let settings_row = row;
-						if draggable && response.drag_started_by(egui::PointerButton::Primary) {
-							response.dnd_set_drag_payload(ChannelDrag(channel.id));
-						}
-						if slot == Slot::Tree && !nested {
-							drop_rows.push(DropRow {
-								id: channel.id,
-								kind: channel.kind,
-								parent: channel.parent_id,
-								rect,
-							});
-						}
-						let hovered = enabled && (response.hovered() || response.has_focus());
-						if active {
-							design::gliding_selection(
-								ui,
-								egui::Id::unique(("sidebar-selection", self.guild)),
-								egui::Id::unique(("channel", channel.id)),
-								row,
-							);
-						} else if hovered {
-							ui.painter().rect_filled(
-								row,
-								design::RADIUS_CONTROL,
-								crate::design::row_highlight(ui, colors.hover, 1.0),
-							);
-						}
-						design::focus_outline(ui, &response, design::RADIUS_CONTROL);
-						if dm_list
-							&& channel.kind == 1 && let Some(user) = channel.recipients.first()
-						{
-							self.avatars.paint_nameplate(
-								ui,
-								user,
-								row,
-								design::RADIUS_CONTROL,
-								hovered,
-								access.muted(),
-								state.demo,
-							);
-						}
-						if unread && !active && !access.muted() {
-							let pill = egui::Rect::from_center_size(
-								egui::pos2(row.left() - 6.0, row.center().y),
-								egui::vec2(4.0, 8.0),
-							);
-							let mut pill_clip = ui.clip_rect();
-							pill_clip.min.x = (pill_clip.min.x - 8.0).max(0.0);
-							ui.painter().with_clip_rect(pill_clip).rect_filled(
-								pill,
-								2,
-								colors.text_strong,
-							);
-						}
-						// Unread badges and access marks must not share the gear's hit box.
-						let mut row = row;
-						row.max.x -= crate::channel_menu::ChannelMenu::settings_lane(
-							state,
-							channel.id,
-							row.width(),
-						);
-						let name_color = channel_marks::tint(
-							&colors,
-							access,
-							if !enabled {
-								Emphasis::Unavailable
-							} else if active || hovered {
-								Emphasis::Focused
-							} else if unread {
-								Emphasis::Unread
-							} else {
-								Emphasis::Idle
-							},
-						);
-						let new_label = (new_posts > 0 && count == 0).then(|| {
-							ui.painter().layout_no_wrap(
-								format!(
-									"{} {}",
-									if new_posts > 99 {
-										"99+".to_owned()
-									} else {
-										new_posts.to_string()
-									},
-									language.text("new")
-								),
-								egui::FontId::proportional(12.0),
-								colors.muted,
-							)
-						});
-						let badge_width = new_label
-							.as_ref()
-							.map_or(if count > 0 { 34.0 } else { 0.0 }, |label| {
-								label.size().x + 12.0
-							});
-						let trailing = badge_width
-							+ if external.is_some() { 30.0 } else { 0.0 }
-							+ channel_marks::trailing(access);
-						let content = egui::Rect::from_min_max(
-							egui::pos2(
-								row.left() + 8.0 + if nested { 14.0 } else { 0.0 },
-								row.top(),
-							),
-							egui::pos2(row.right() - 8.0 - trailing, row.bottom()),
-						);
-						let mut inner = ui.new_child(
-							egui::UiBuilder::new()
-								.max_rect(content)
-								.layout(egui::Layout::left_to_right(egui::Align::Center)),
-						);
-						inner.spacing_mut().item_spacing.x = if dm_list { 12.0 } else { 6.0 };
-						let mut glyph = None;
-						if channel.guild.is_none() {
-							if channel.kind == 3 {
-								let avatar = self
-									.avatars
-									.show_group(&mut inner, channel, 32.0, state.demo);
-								self.group_menu.context(
-									&avatar,
+						CachedRow::Channel(channel, slot, nested) => {
+							let Some(channel) = state.channels.get(channel) else {
+								continue;
+							};
+							let draggable = slot == Slot::Tree
+								&& !nested && !state.channel_action_pending()
+								&& state.can_manage_channel(channel.id);
+							let active = state.browse_channels.is_none()
+								&& state.selected == Some(channel.id);
+							if matches!(channel.kind, 2 | 13) {
+								let mut voice_clip = ui.clip_rect();
+								voice_clip.min.x = (voice_clip.min.x - 8.0).max(0.0);
+								let response = ui
+									.push_id(slot, |ui| {
+										ui.set_clip_rect(voice_clip);
+										self.voice_channel_button(
+											ui, state, channel, active, draggable,
+										)
+									})
+									.inner;
+								if draggable
+									&& response.drag_started_by(egui::PointerButton::Primary)
+								{
+									response.dnd_set_drag_payload(ChannelDrag(channel.id));
+								}
+								if let Some(source) =
+									response.dnd_hover_payload::<crate::voice::VoiceDrag>()
+									&& state.can_moderate_voice(
+										source.0,
+										source.1,
+										source.2,
+										model::server_admin::VoiceChange::Move(Some(channel.id)),
+									) {
+									ui.painter().rect_stroke(
+										response.rect.shrink(1.0),
+										6,
+										(2.0, colors.positive),
+										egui::StrokeKind::Inside,
+									);
+									if response
+										.dnd_release_payload::<crate::voice::VoiceDrag>()
+										.is_some()
+									{
+										self.voice_moderation = Some((
+											source.0,
+											source.1,
+											source.2,
+											model::server_admin::VoiceChange::Move(Some(
+												channel.id,
+											)),
+										));
+									}
+								}
+								if slot == Slot::Tree && !nested {
+									drop_rows.push(DropRow {
+										id: channel.id,
+										kind: channel.kind,
+										parent: channel.parent_id,
+										rect: response.rect,
+									});
+								}
+								self.channel_menu.context(
+									&response,
 									state,
 									channel,
 									ShortcutView::new(
@@ -1095,343 +977,536 @@ impl MessagingUi {
 										shortcuts_available,
 									),
 								);
-								if enabled {
-									self.preload.conversation(&avatar, || Some(channel.id));
-								}
-								if enabled && avatar.clicked() {
+								self.preload.conversation(&response, || Some(channel.id));
+								if response.clicked() {
 									selected = Some(channel.id);
 								}
-							} else if let Some(user) = channel.recipients.first() {
-								let avatar = self.avatars.show(&mut inner, user, 32.0, state.demo);
-								let (status, _, _, clients) =
-									crate::profiles::presence(state, user.id, None);
-								let status = crate::profiles::shown_status(state, user.id, status);
-								if channel.kind == 1
-									&& let Some(status) = status
+								paint_shelf_rule(
+									ui,
+									response.rect,
+									&self.channel_cache.rows,
+									index,
+								);
+								continue;
+							}
+							let access = state.channel_access(channel.id);
+							let visible = !access.hidden();
+							// Forum containers open their post list; Discord lists them as browsable rows.
+							let forum = channel.guild.is_some() && matches!(channel.kind, 15 | 16);
+							let (unread, direct_count) =
+								crate::notifications::row_activity(state, channel, visible);
+							let count = if visible && channel.guild.is_some() {
+								self.channel_cache
+									.mention_counts
+									.get(&channel.id)
+									.copied()
+									.unwrap_or(0)
+							} else {
+								direct_count
+							};
+							let unread = unread || (count > 0 && !matches!(channel.kind, 2 | 13));
+							let new_posts = if visible && forum {
+								state.forum_new_count(channel.id)
+							} else {
+								0
+							};
+							let enabled = visible && (channel.supports_text() || forum);
+							// Kinds Serein cannot render keep Discord's own destination.
+							let external = (!channel.supports_text() && !forum)
+								.then(|| crate::markdown::discord_url(channel, None))
+								.flatten()
+								.filter(|_| visible);
+							let (rect, response) = ui
+								.push_id((channel.id, slot), |ui| {
+									ui.allocate_exact_size(
+										egui::vec2(ui.available_width(), row_height),
+										if enabled || channel.guild.is_some() {
+											if draggable {
+												egui::Sense::click_and_drag()
+											} else {
+												egui::Sense::click()
+											}
+										} else {
+											egui::Sense::hover()
+										},
+									)
+								})
+								.inner;
+							let row = rect.shrink2(egui::vec2(0.0, 1.0));
+							let settings_row = row;
+							if draggable && response.drag_started_by(egui::PointerButton::Primary) {
+								response.dnd_set_drag_payload(ChannelDrag(channel.id));
+							}
+							if slot == Slot::Tree && !nested {
+								drop_rows.push(DropRow {
+									id: channel.id,
+									kind: channel.kind,
+									parent: channel.parent_id,
+									rect,
+								});
+							}
+							let hovered = enabled && (response.hovered() || response.has_focus());
+							if active {
+								design::gliding_selection(
+									ui,
+									egui::Id::unique(("sidebar-selection", self.guild)),
+									egui::Id::unique(("channel", channel.id)),
+									row,
+								);
+							} else if hovered {
+								ui.painter().rect_filled(
+									row,
+									design::RADIUS_CONTROL,
+									crate::design::row_highlight(ui, colors.hover, 1.0),
+								);
+							}
+							design::focus_outline(ui, &response, design::RADIUS_CONTROL);
+							if dm_list
+								&& channel.kind == 1 && let Some(user) = channel.recipients.first()
+							{
+								self.avatars.paint_nameplate(
+									ui,
+									user,
+									row,
+									design::RADIUS_CONTROL,
+									hovered,
+									access.muted(),
+									state.demo,
+								);
+							}
+							if unread && !active && !access.muted() {
+								let pill = egui::Rect::from_center_size(
+									egui::pos2(row.left() - 6.0, row.center().y),
+									egui::vec2(4.0, 8.0),
+								);
+								let mut pill_clip = ui.clip_rect();
+								pill_clip.min.x = (pill_clip.min.x - 8.0).max(0.0);
+								ui.painter().with_clip_rect(pill_clip).rect_filled(
+									pill,
+									2,
+									colors.text_strong,
+								);
+							}
+							// Unread badges and access marks must not share the gear's hit box.
+							let mut row = row;
+							row.max.x -= crate::channel_menu::ChannelMenu::settings_lane(
+								state,
+								channel.id,
+								row.width(),
+							);
+							let name_color = channel_marks::tint(
+								&colors,
+								access,
+								if !enabled {
+									Emphasis::Unavailable
+								} else if active || hovered {
+									Emphasis::Focused
+								} else if unread {
+									Emphasis::Unread
+								} else {
+									Emphasis::Idle
+								},
+							);
+							let new_label = (new_posts > 0 && count == 0).then(|| {
+								ui.painter().layout_no_wrap(
+									format!(
+										"{} {}",
+										if new_posts > 99 {
+											"99+".to_owned()
+										} else {
+											new_posts.to_string()
+										},
+										language.text("new")
+									),
+									egui::FontId::proportional(12.0),
+									colors.muted,
+								)
+							});
+							let badge_width = new_label
+								.as_ref()
+								.map_or(if count > 0 { 34.0 } else { 0.0 }, |label| {
+									label.size().x + 12.0
+								});
+							let trailing = badge_width
+								+ if external.is_some() { 30.0 } else { 0.0 }
+								+ channel_marks::trailing(access);
+							let content = egui::Rect::from_min_max(
+								egui::pos2(
+									row.left() + 8.0 + if nested { 14.0 } else { 0.0 },
+									row.top(),
+								),
+								egui::pos2(row.right() - 8.0 - trailing, row.bottom()),
+							);
+							let mut inner = ui.new_child(
+								egui::UiBuilder::new()
+									.max_rect(content)
+									.layout(egui::Layout::left_to_right(egui::Align::Center)),
+							);
+							inner.spacing_mut().item_spacing.x = if dm_list { 12.0 } else { 6.0 };
+							let mut glyph = None;
+							if channel.guild.is_none() {
+								if channel.kind == 3 {
+									let avatar = self
+										.avatars
+										.show_group(&mut inner, channel, 32.0, state.demo);
+									self.group_menu.context(
+										&avatar,
+										state,
+										channel,
+										ShortcutView::new(
+											&self.channel_preferences,
+											shortcuts_available,
+										),
+									);
+									if enabled {
+										self.preload.conversation(&avatar, || Some(channel.id));
+									}
+									if enabled && avatar.clicked() {
+										selected = Some(channel.id);
+									}
+								} else if let Some(user) = channel.recipients.first() {
+									let avatar =
+										self.avatars.show(&mut inner, user, 32.0, state.demo);
+									let (status, _, _, clients) =
+										crate::profiles::presence(state, user.id, None);
+									let status =
+										crate::profiles::shown_status(state, user.id, status);
+									if channel.kind == 1
+										&& let Some(status) = status
+									{
+										let ring_bg = if active {
+											colors.selected
+										} else if hovered {
+											colors.hover
+										} else {
+											colors.sidebar
+										};
+										crate::profiles::presence_badge(
+											&mut inner,
+											avatar.rect,
+											status,
+											clients,
+											ring_bg,
+										);
+									}
+									if channel.kind == 1 {
+										crate::user_menu::show_with_pin(
+											&avatar,
+											state,
+											user,
+											&mut self.profile,
+											&mut self.user_action,
+											Some(ShortcutView::new(
+												&self.channel_preferences,
+												shortcuts_available,
+											)),
+										);
+									}
+									// The avatar is part of the row: clicking it opens the conversation,
+									// the profile stays behind the context menu and the header avatar.
+									if enabled {
+										self.preload.conversation(&avatar, || Some(channel.id));
+									}
+									if enabled && avatar.clicked() {
+										selected = Some(channel.id);
+									}
+								} else {
+									design::avatar(&mut inner, &channel.name, 32.0);
+								}
+							} else {
+								let icon = match channel.kind {
+									13 => crate::icons::Icon::Speaker,
+									5 => crate::icons::Icon::Megaphone,
+									15 | 16 => crate::icons::Icon::Forum,
+									10..=12 => crate::icons::Icon::Thread,
+									_ => crate::icons::Icon::Hash,
+								};
+								let (rect, _) = inner.allocate_exact_size(
+									egui::Vec2::splat(20.0),
+									egui::Sense::hover(),
+								);
+								glyph = Some(rect);
+								// Personal hiding does not revoke access. Temporary reveals keep
+								// a distinct glyph; the normal icon remains for selected channels.
+								let outside_list = visible
+									&& state.channel_in_custom_list(channel.id) == Some(false);
+								channel_marks::paint_glyph(
+									inner.painter(),
+									access,
+									if outside_list {
+										crate::icons::Icon::EyeSlash
+									} else {
+										icon
+									},
+									rect,
+									name_color.gamma_multiply(
+										if (active || hovered) && !access.dim() {
+											1.0
+										} else {
+											0.85
+										},
+									),
+								);
+							}
+							let mut label = String::from(state.conversation_name(channel));
+							if !enabled && visible {
+								label.push_str(" · unavailable");
+							}
+							let subtitle = if dm_list && channel.kind == 1 {
+								channel.recipients.first().and_then(|user| {
+									let (_, custom, activities, _) =
+										crate::profiles::presence(state, user.id, None);
+									crate::profiles::subtitle(custom, activities)
+								})
+							} else {
+								(dm_list && channel.kind == 3).then(|| {
+									format!(
+										"{} {}",
+										channel.recipients.len() + 1,
+										language.text("members-count")
+									)
+								})
+							};
+							let direct_user = (dm_list && channel.kind == 1)
+								.then(|| channel.recipients.first())
+								.flatten();
+							let in_voice =
+								direct_user.is_some_and(|user| voice_users.contains(&user.id));
+							let show_name =
+								|ui: &mut egui::Ui, avatars: &mut crate::avatars::Avatars| {
+									ui.allocate_ui_with_layout(
+										egui::vec2(ui.available_width(), 18.0),
+										egui::Layout::left_to_right(egui::Align::Center),
+										|ui| {
+											ui.spacing_mut().item_spacing.x = 5.0;
+											if let Some(user) = direct_user {
+												let server_tag = user.primary_guild.as_deref();
+												let trailing = crate::profiles::server_tag_width(
+													ui, server_tag,
+												) + if server_tag.is_some() {
+													5.0
+												} else {
+													0.0
+												};
+												crate::name_styles::in_row(hovered, || {
+													crate::account_badge::name(
+														ui,
+														user,
+														&label,
+														15.0,
+														(name_color, None, colors.sidebar),
+														egui::Sense::hover(),
+														trailing,
+													)
+												});
+												if let Some(tag) = server_tag {
+													crate::profiles::server_tag_with_state(
+														ui,
+														tag,
+														Some(state),
+														avatars,
+														state.demo,
+													);
+												}
+											} else {
+												ui.add(
+													egui::Label::new(
+														if unread || active {
+															design::medium(ui, &label, 15.0)
+														} else {
+															RichText::new(&label).size(15.0)
+														}
+														.color(name_color),
+													)
+													.truncate()
+													.selectable(false),
+												);
+											}
+										},
+									);
+								};
+							let dm_status_emoji = direct_user.and_then(|user| {
+								crate::profiles::custom_status_emoji(state, user.id, None)
+							});
+							if subtitle.is_some() || dm_status_emoji.is_some() || in_voice {
+								inner.allocate_ui_with_layout(
+									egui::vec2(inner.available_width(), 32.0),
+									egui::Layout::top_down(egui::Align::Min),
+									|ui| {
+										ui.spacing_mut().item_spacing.y = 0.0;
+										ui.spacing_mut().interact_size.y = 14.0;
+										show_name(ui, &mut self.avatars);
+										ui.horizontal(|ui| {
+											ui.spacing_mut().item_spacing.x = 4.0;
+											crate::profiles::voice_badge(
+												ui,
+												in_voice,
+												subtitle.is_some() || dm_status_emoji.is_some(),
+											);
+											if let Some(emoji) = dm_status_emoji {
+												crate::profiles::custom_status_row(
+													ui,
+													&mut self.avatars,
+													state.demo,
+													Some(emoji),
+													subtitle.as_deref(),
+													12.0,
+													colors.muted,
+													false,
+												);
+											} else if let Some(subtitle) = subtitle {
+												ui.add(
+													egui::Label::new(
+														RichText::new(subtitle)
+															.size(12.0)
+															.color(colors.muted),
+													)
+													.truncate()
+													.selectable(false),
+												);
+											}
+										});
+									},
+								);
+							} else {
+								show_name(&mut inner, &mut self.avatars);
+							}
+							let lane = channel_marks::trailing(access);
+							if let Some(url) = &external {
+								let mut open = ui.new_child(
+									egui::UiBuilder::new()
+										.max_rect(egui::Rect::from_center_size(
+											row.right_center() - egui::vec2(18.0 + lane, 0.0),
+											egui::Vec2::splat(28.0),
+										))
+										.layout(egui::Layout::left_to_right(egui::Align::Center)),
+								);
+								if crate::icons::button(
+									&mut open,
+									crate::icons::Icon::External,
+									28.0,
+									&language.text("open-in-discord"),
+								)
+								.clicked()
 								{
-									let ring_bg = if active {
+									self.timeline.browser_opening = Some(url.clone());
+								}
+							}
+							if let Some(label) = new_label {
+								let pos = row.right_center()
+									- egui::vec2(8.0 + lane + label.size().x, label.size().y * 0.5);
+								ui.painter().galley(pos, label, colors.muted);
+							}
+							if count > 0 {
+								crate::notifications::badge(
+									ui,
+									row.right_center()
+										- egui::vec2(
+											20.0 + lane
+												+ if external.is_some() { 30.0 } else { 0.0 },
+											0.0,
+										),
+									count,
+									if active {
 										colors.selected
 									} else if hovered {
 										colors.hover
 									} else {
 										colors.sidebar
-									};
-									crate::profiles::presence_badge(
-										&mut inner,
-										avatar.rect,
-										status,
-										clients,
-										ring_bg,
-									);
-								}
-								if channel.kind == 1 {
-									crate::user_menu::show_with_pin(
-										&avatar,
-										state,
-										user,
-										&mut self.profile,
-										&mut self.user_action,
-										Some(ShortcutView::new(
-											&self.channel_preferences,
-											shortcuts_available,
-										)),
-									);
-								}
-								// The avatar is part of the row: clicking it opens the conversation,
-								// the profile stays behind the context menu and the header avatar.
-								if enabled {
-									self.preload.conversation(&avatar, || Some(channel.id));
-								}
-								if enabled && avatar.clicked() {
-									selected = Some(channel.id);
-								}
-							} else {
-								design::avatar(&mut inner, &channel.name, 32.0);
-							}
-						} else {
-							let icon = match channel.kind {
-								13 => crate::icons::Icon::Speaker,
-								5 => crate::icons::Icon::Megaphone,
-								15 | 16 => crate::icons::Icon::Forum,
-								10..=12 => crate::icons::Icon::Thread,
-								_ => crate::icons::Icon::Hash,
-							};
-							let (rect, _) = inner
-								.allocate_exact_size(egui::Vec2::splat(20.0), egui::Sense::hover());
-							glyph = Some(rect);
-							// Personal hiding does not revoke access. Temporary reveals keep
-							// a distinct glyph; the normal icon remains for selected channels.
-							let outside_list =
-								visible && state.channel_in_custom_list(channel.id) == Some(false);
-							channel_marks::paint_glyph(
-								inner.painter(),
-								access,
-								if outside_list {
-									crate::icons::Icon::EyeSlash
-								} else {
-									icon
-								},
-								rect,
-								name_color.gamma_multiply(
-									if (active || hovered) && !access.dim() {
-										1.0
-									} else {
-										0.85
-									},
-								),
-							);
-						}
-						let mut label = String::from(state.conversation_name(channel));
-						if !enabled && visible {
-							label.push_str(" · unavailable");
-						}
-						let subtitle = if dm_list && channel.kind == 1 {
-							channel.recipients.first().and_then(|user| {
-								let (_, custom, activities, _) =
-									crate::profiles::presence(state, user.id, None);
-								crate::profiles::subtitle(custom, activities)
-							})
-						} else {
-							(dm_list && channel.kind == 3).then(|| {
-								format!(
-									"{} {}",
-									channel.recipients.len() + 1,
-									language.text("members-count")
-								)
-							})
-						};
-						let direct_user = (dm_list && channel.kind == 1)
-							.then(|| channel.recipients.first())
-							.flatten();
-						let in_voice =
-							direct_user.is_some_and(|user| voice_users.contains(&user.id));
-						let show_name =
-							|ui: &mut egui::Ui, avatars: &mut crate::avatars::Avatars| {
-								ui.allocate_ui_with_layout(
-									egui::vec2(ui.available_width(), 18.0),
-									egui::Layout::left_to_right(egui::Align::Center),
-									|ui| {
-										ui.spacing_mut().item_spacing.x = 5.0;
-										if let Some(user) = direct_user {
-											let server_tag = user.primary_guild.as_deref();
-											let trailing =
-												crate::profiles::server_tag_width(ui, server_tag)
-													+ if server_tag.is_some() { 5.0 } else { 0.0 };
-											crate::name_styles::in_row(hovered, || {
-												crate::account_badge::name(
-													ui,
-													user,
-													&label,
-													15.0,
-													(name_color, None, colors.sidebar),
-													egui::Sense::hover(),
-													trailing,
-												)
-											});
-											if let Some(tag) = server_tag {
-												crate::profiles::server_tag_with_state(
-													ui,
-													tag,
-													Some(state),
-													avatars,
-													state.demo,
-												);
-											}
-										} else {
-											ui.add(
-												egui::Label::new(
-													if unread || active {
-														design::medium(ui, &label, 15.0)
-													} else {
-														RichText::new(&label).size(15.0)
-													}
-													.color(name_color),
-												)
-												.truncate()
-												.selectable(false),
-											);
-										}
 									},
 								);
-							};
-						let dm_status_emoji = direct_user.and_then(|user| {
-							crate::profiles::custom_status_emoji(state, user.id, None)
-						});
-						if subtitle.is_some() || dm_status_emoji.is_some() || in_voice {
-							inner.allocate_ui_with_layout(
-								egui::vec2(inner.available_width(), 32.0),
-								egui::Layout::top_down(egui::Align::Min),
-								|ui| {
-									ui.spacing_mut().item_spacing.y = 0.0;
-									ui.spacing_mut().interact_size.y = 14.0;
-									show_name(ui, &mut self.avatars);
-									ui.horizontal(|ui| {
-										ui.spacing_mut().item_spacing.x = 4.0;
-										crate::profiles::voice_badge(
-											ui,
-											in_voice,
-											subtitle.is_some() || dm_status_emoji.is_some(),
-										);
-										if let Some(emoji) = dm_status_emoji {
-											crate::profiles::custom_status_row(
-												ui,
-												&mut self.avatars,
-												state.demo,
-												Some(emoji),
-												subtitle.as_deref(),
-												12.0,
-												colors.muted,
-												false,
-											);
-										} else if let Some(subtitle) = subtitle {
-											ui.add(
-												egui::Label::new(
-													RichText::new(subtitle)
-														.size(12.0)
-														.color(colors.muted),
-												)
-												.truncate()
-												.selectable(false),
-											);
-										}
-									});
-								},
-							);
-						} else {
-							show_name(&mut inner, &mut self.avatars);
-						}
-						let lane = channel_marks::trailing(access);
-						if let Some(url) = &external {
-							let mut open = ui.new_child(
-								egui::UiBuilder::new()
-									.max_rect(egui::Rect::from_center_size(
-										row.right_center() - egui::vec2(18.0 + lane, 0.0),
-										egui::Vec2::splat(28.0),
-									))
-									.layout(egui::Layout::left_to_right(egui::Align::Center)),
-							);
-							if crate::icons::button(
-								&mut open,
-								crate::icons::Icon::External,
-								28.0,
-								&language.text("open-in-discord"),
-							)
-							.clicked()
-							{
-								self.timeline.browser_opening = Some(url.clone());
 							}
-						}
-						if let Some(label) = new_label {
-							let pos = row.right_center()
-								- egui::vec2(8.0 + lane + label.size().x, label.size().y * 0.5);
-							ui.painter().galley(pos, label, colors.muted);
-						}
-						if count > 0 {
-							crate::notifications::badge(
-								ui,
-								row.right_center()
-									- egui::vec2(
-										20.0 + lane + if external.is_some() { 30.0 } else { 0.0 },
-										0.0,
-									),
-								count,
-								if active {
-									colors.selected
-								} else if hovered {
-									colors.hover
-								} else {
-									colors.sidebar
-								},
-							);
-						}
-						if let Some(glyph) = glyph {
-							channel_marks::paint(ui.painter(), access, row, glyph, name_color);
-						}
-						let response = response.on_hover_text_with(|| {
-							format!(
-								"{} · {}{}{}{}",
-								channel.name,
-								crate::i18n::translate_if_key(kind_label(channel.kind)),
-								channel_marks::label(access),
-								if state.channel_in_custom_list(channel.id) == Some(false) {
-									" · Outside your saved channel list; temporarily visible"
-								} else {
-									""
-								},
-								if unread && !forum && state.channel_unread(channel).is_none() {
-									" · Session activity; read sync unavailable"
-								} else if count > 0 {
-									" · Notification count may be a lower bound"
-								} else if !visible {
-									" · Unavailable with current permission information"
-								} else {
-									""
-								}
-							)
-						});
-						response.widget_info(|| {
-							egui::WidgetInfo::labeled(
-								egui::Role::Button,
-								enabled,
+							if let Some(glyph) = glyph {
+								channel_marks::paint(ui.painter(), access, row, glyph, name_color);
+							}
+							let response = response.on_hover_text_with(|| {
 								format!(
-									"{}{}{}; {} {}",
+									"{} · {}{}{}{}",
 									channel.name,
+									crate::i18n::translate_if_key(kind_label(channel.kind)),
 									channel_marks::label(access),
-									if unread {
-										crate::i18n::translate("categories-channel-list-unread")
+									if state.channel_in_custom_list(channel.id) == Some(false) {
+										" · Outside your saved channel list; temporarily visible"
 									} else {
-										String::new()
+										""
 									},
-									count,
-									crate::i18n::translate("categories-channel-list-notifications")
-								),
-							)
-						});
-						if channel.kind == 1
-							&& let Some(user) = channel.recipients.first()
-						{
-							crate::user_menu::show_with_pin(
-								&response,
-								state,
-								user,
-								&mut self.profile,
-								&mut self.user_action,
-								Some(ShortcutView::new(
-									&self.channel_preferences,
-									shortcuts_available,
-								)),
-							);
+									if unread && !forum && state.channel_unread(channel).is_none() {
+										" · Session activity; read sync unavailable"
+									} else if count > 0 {
+										" · Notification count may be a lower bound"
+									} else if !visible {
+										" · Unavailable with current permission information"
+									} else {
+										""
+									}
+								)
+							});
+							response.widget_info(|| {
+								egui::WidgetInfo::labeled(
+									egui::Role::Button,
+									enabled,
+									format!(
+										"{}{}{}; {} {}",
+										channel.name,
+										channel_marks::label(access),
+										if unread {
+											crate::i18n::translate("categories-channel-list-unread")
+										} else {
+											String::new()
+										},
+										count,
+										crate::i18n::translate(
+											"categories-channel-list-notifications"
+										)
+									),
+								)
+							});
+							if channel.kind == 1
+								&& let Some(user) = channel.recipients.first()
+							{
+								crate::user_menu::show_with_pin(
+									&response,
+									state,
+									user,
+									&mut self.profile,
+									&mut self.user_action,
+									Some(ShortcutView::new(
+										&self.channel_preferences,
+										shortcuts_available,
+									)),
+								);
+							}
+							let view =
+								ShortcutView::new(&self.channel_preferences, shortcuts_available);
+							if channel.kind == 3 && channel.guild.is_none() {
+								self.group_menu.context(&response, state, channel, view);
+							}
+							if channel.guild.is_some() {
+								self.channel_menu.row_settings(
+									ui,
+									state,
+									channel,
+									settings_row,
+									response.id,
+								);
+								self.channel_menu.context(&response, state, channel, view);
+							}
+							if enabled {
+								self.preload.conversation(&response, || Some(channel.id));
+							}
+							if enabled && response.clicked() {
+								selected = Some(channel.id);
+							}
+							if !enabled
+								&& response.clicked() && let Some(url) = external
+							{
+								self.timeline.browser_opening = Some(url);
+							}
+							paint_shelf_rule(ui, rect, &self.channel_cache.rows, index);
 						}
-						let view =
-							ShortcutView::new(&self.channel_preferences, shortcuts_available);
-						if channel.kind == 3 && channel.guild.is_none() {
-							self.group_menu.context(&response, state, channel, view);
-						}
-						if channel.guild.is_some() {
-							self.channel_menu.row_settings(
-								ui,
-								state,
-								channel,
-								settings_row,
-								response.id,
-							);
-							self.channel_menu.context(&response, state, channel, view);
-						}
-						if enabled {
-							self.preload.conversation(&response, || Some(channel.id));
-						}
-						if enabled && response.clicked() {
-							selected = Some(channel.id);
-						}
-						if !enabled
-							&& response.clicked() && let Some(url) = external
-						{
-							self.timeline.browser_opening = Some(url);
-						}
-						paint_shelf_rule(ui, rect, &self.channel_cache.rows, index);
 					}
 				}
-			}
+			});
 		});
 		if let Some(source) = egui::DragAndDrop::payload::<ChannelDrag>(ui.ctx())
 			&& let Some(pointer) = ui.ctx().pointer_hover_pos()
@@ -1532,6 +1607,7 @@ impl MessagingUi {
 				state,
 				&self.channel_cache.rows,
 				&self.channel_cache.mention_counts,
+				header_height,
 				row_height,
 				scroll_y,
 				viewport_h,
@@ -1544,8 +1620,9 @@ impl MessagingUi {
 					mentions,
 					("sidebar-jump-above", self.guild),
 				) {
-				self.channel_cache.pending_scroll_offset =
-					Some((target_row as f32 * row_height - row_height * 0.5).max(0.0));
+				self.channel_cache.pending_scroll_offset = Some(
+					(header_height + target_row as f32 * row_height - row_height * 0.5).max(0.0),
+				);
 				ui.ctx().request_repaint();
 			}
 			if let Some((target_row, mentions)) = offscreen.below
@@ -1557,7 +1634,8 @@ impl MessagingUi {
 					("sidebar-jump-below", self.guild),
 				) {
 				let max_offset = (output.content_size.y - viewport_h).max(0.0);
-				let target_y = (target_row as f32 * row_height - viewport_h + row_height * 2.0)
+				let target_y = (header_height + target_row as f32 * row_height - viewport_h
+					+ row_height * 2.0)
 					.clamp(0.0, max_offset);
 				self.channel_cache.pending_scroll_offset = Some(target_y);
 				ui.ctx().request_repaint();
@@ -1578,6 +1656,7 @@ fn offscreen_unread_targets(
 	state: &State,
 	rows: &[CachedRow],
 	mention_counts: &BTreeMap<Id, u32>,
+	rows_offset: f32,
 	row_height: f32,
 	scroll_y: f32,
 	viewport_h: f32,
@@ -1611,7 +1690,7 @@ fn offscreen_unread_targets(
 		if !has_unread {
 			continue;
 		}
-		let top = index as f32 * row_height;
+		let top = rows_offset + index as f32 * row_height;
 		let bottom = top + row_height;
 		if bottom <= scroll_y + 2.0 {
 			if has_mention {
@@ -3802,8 +3881,141 @@ mod tests {
 			}),
 		});
 
-		let targets = offscreen_unread_targets(&state, &rows, &mention_counts, 32.0, 200.0, 200.0);
+		let targets =
+			offscreen_unread_targets(&state, &rows, &mention_counts, 0.0, 32.0, 200.0, 200.0);
 		assert_eq!(targets.above, Some((2, true)));
 		assert_eq!(targets.below, Some((17, false)));
+
+		// With a 220px scrolling header above row 0, scroll_y=200 keeps row 0..2 inside the
+		// viewport (top=220..284), while row 17 remains offscreen below.
+		let shifted =
+			offscreen_unread_targets(&state, &rows, &mention_counts, 220.0, 32.0, 200.0, 200.0);
+		assert_eq!(shifted.above, None);
+		assert_eq!(shifted.below, Some((17, false)));
+
+		// Once scrolled past both the header and rows 0..2, row 2 becomes offscreen above.
+		let past_header =
+			offscreen_unread_targets(&state, &rows, &mention_counts, 220.0, 32.0, 420.0, 200.0);
+		assert_eq!(past_header.above, Some((2, true)));
+		assert_eq!(past_header.below, Some((17, false)));
+	}
+
+	#[test]
+	fn guild_sidebar_shortcuts_and_boost_card_scroll_with_channel_list() {
+		let ctx = egui::Context::default();
+		crate::design::apply(&ctx);
+		let mut state = test_support::chat_demo_state();
+		let guild = Id(10);
+		for idx in 0..30u64 {
+			state.channels.push(model::Channel {
+				id: Id(900 + idx),
+				guild: Some(guild),
+				parent_id: None,
+				position: 100 + idx as i32,
+				name: format!("extra-channel-{idx}"),
+				topic: None,
+				rate_limit_per_user: 0,
+				user_limit: 0,
+				nsfw: false,
+				last_pin_timestamp: None,
+				kind: 0,
+				recipients: vec![],
+				icon: None,
+				member_list_id: None,
+				tags: None,
+				message_count: None,
+				last_message: None,
+			});
+		}
+		state.invalidate_navigation();
+		state
+			.permissions
+			.replace(test_support::permission_snapshot(&state))
+			.unwrap();
+		let mut view = MessagingUi {
+			guild: Some(guild),
+			..Default::default()
+		};
+
+		let run = |view: &mut MessagingUi, state: &mut State, events: Vec<egui::Event>| {
+			let mut labels = Vec::new();
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(260.0, 480.0),
+					)),
+					events,
+					..Default::default()
+				},
+				|ui| {
+					let mut commands = Vec::new();
+					view.sidebar(ui, state, "Synthetic server", &mut commands);
+				},
+			);
+			fn collect(shape: &egui::Shape, clip: egui::Rect, out: &mut Vec<(String, egui::Rect)>) {
+				match shape {
+					egui::Shape::Text(text) => {
+						let rect = text.visual_bounding_rect();
+						if clip.intersects(rect) {
+							out.push((text.galley.job.text.clone(), rect));
+						}
+					}
+					egui::Shape::Vec(shapes) => {
+						for s in shapes {
+							collect(s, clip, out);
+						}
+					}
+					_ => {}
+				}
+			}
+			for clipped in &output.shapes {
+				collect(&clipped.shape, clipped.clip_rect, &mut labels);
+			}
+			output.drop_without_applying_deltas();
+			labels
+		};
+
+		let initial = run(&mut view, &mut state, vec![]);
+		let boost_before = initial
+			.iter()
+			.find(|(text, _)| text == "Server Boosts")
+			.expect("Server Boosts should be visible at scroll top")
+			.1;
+		assert!(
+			!initial.iter().any(|(text, _)| text == "extra-channel-25"),
+			"deep channel should start below the viewport"
+		);
+
+		let pointer = egui::pos2(120.0, 260.0);
+		for _ in 0..8 {
+			run(
+				&mut view,
+				&mut state,
+				vec![
+					egui::Event::PointerMoved(pointer),
+					egui::Event::MouseWheel {
+						unit: egui::MouseWheelUnit::Point,
+						delta: egui::vec2(0.0, -120.0),
+						phase: egui::TouchPhase::Move,
+						source: egui::MouseWheelSource::Unknown,
+						modifiers: egui::Modifiers::NONE,
+					},
+				],
+			);
+		}
+		let scrolled = run(&mut view, &mut state, vec![]);
+		let boost_after = scrolled
+			.iter()
+			.find(|(text, _)| text == "Server Boosts")
+			.map(|(_, rect)| *rect);
+		assert!(
+			boost_after.is_none_or(|rect| rect.top() < boost_before.top() - 100.0),
+			"Server Boosts should scroll up out of view with the channel list (before={boost_before:?}, after={boost_after:?})"
+		);
+		assert!(
+			scrolled.iter().any(|(text, _)| text == "extra-channel-25"),
+			"scrolling past the server shortcuts should reveal lower channels: {scrolled:?}"
+		);
 	}
 }

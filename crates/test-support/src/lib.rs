@@ -853,7 +853,32 @@ pub fn demo_state() -> State {
 		.replace(permission_snapshot(&state))
 		.unwrap();
 	// Offline starters for the fixture posts; the demo painter draws a synthetic grid.
-	for (post, image, count) in [(27, Some(710), 12), (41, None, 3), (42, Some(711), 321)] {
+	for (post, image, count, author_id, author, excerpt) in [
+		(
+			27,
+			Some(710),
+			12,
+			2,
+			"Robin (synthetic)",
+			"Welcome to the ideas forum! Share concrete proposals, screenshots, or edge cases so we can discuss them together.",
+		),
+		(
+			41,
+			None,
+			3,
+			1,
+			"You (synthetic)",
+			"Has anyone measured how well incremental retraining holds up on lower-RAM devices without blocking startup?",
+		),
+		(
+			42,
+			Some(711),
+			321,
+			2,
+			"Robin (synthetic)",
+			"Attached side-by-side latency charts comparing quantized vs full-precision weights across mid-range phones.",
+		),
+	] {
 		state.posts.remember_preview(
 			Id(post),
 			model::forum::Starter {
@@ -876,6 +901,15 @@ pub fn demo_state() -> State {
 					me: post == 27,
 					me_burst: false,
 				}],
+				message: Some(model::forum::Latest {
+					id: Id(post),
+					channel: Id(post),
+					author_id: Id(author_id),
+					author: author.into(),
+					roles: Vec::new(),
+					webhook: false,
+					excerpt: excerpt.into(),
+				}),
 			},
 		);
 	}
