@@ -2,7 +2,7 @@
 use crate::{Channel, EmbedMedia, Id, Reaction, ReactionEmoji};
 
 pub const PAGE_SIZE: usize = 25;
-pub const MAX_BYTES: usize = 64 * 1024;
+pub const MAX_BYTES: usize = 256 * 1024;
 /// How many posts one forum may pull in before the list stops offering more.
 pub const MAX_POSTS: usize = 200;
 
@@ -86,20 +86,34 @@ pub struct Starter {
 	pub image: Option<EmbedMedia>,
 	/// Reactions on the starter; the card shows the forum's default one or the most used.
 	pub reactions: Vec<Reaction>,
+	/// Starter author and inert excerpt decoded directly from `/threads/search` `first_messages`.
+	pub message: Option<Latest>,
 }
 impl Starter {
 	pub fn bytes(&self) -> usize {
 		size_of::<Self>()
 			+ self.image.as_ref().map_or(0, EmbedMedia::bytes)
 			+ crate::reactions::reaction_bytes(&self.reactions)
+			+ self.message.as_ref().map_or(0, Latest::bytes)
 	}
 	pub fn valid(&self) -> bool {
 		self.image.as_ref().is_none_or(EmbedMedia::valid)
 			&& self.reactions.len() <= 20
 			&& crate::reactions::valid_reactions(&self.reactions)
+			&& self
+				.message
+				.as_ref()
+				.is_none_or(|message| message.channel.0 > 0 && message.valid(message.channel))
+	}
+	pub fn valid_for(&self, channel: Id) -> bool {
+		self.valid()
+			&& self
+				.message
+				.as_ref()
+				.is_none_or(|message| message.valid(channel))
 	}
 	pub fn is_empty(&self) -> bool {
-		self.image.is_none() && self.reactions.is_empty()
+		self.image.is_none() && self.reactions.is_empty() && self.message.is_none()
 	}
 }
 
@@ -136,7 +150,7 @@ impl Page {
 					&& self.threads[..i].iter().all(|other| other.id != thread.id)
 			}) && self.previews.len() <= self.threads.len()
 			&& self.previews.iter().all(|(id, starter)| {
-				starter.valid() && self.threads.iter().any(|thread| thread.id == *id)
+				starter.valid_for(*id) && self.threads.iter().any(|thread| thread.id == *id)
 			})
 	}
 }
@@ -147,6 +161,7 @@ pub struct Summary {
 	pub latest: Option<Latest>,
 	pub complete: bool,
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Latest {
 	pub id: Id,
 	pub channel: Id,
@@ -156,15 +171,24 @@ pub struct Latest {
 	pub webhook: bool,
 	pub excerpt: String,
 }
+impl Latest {
+	pub fn bytes(&self) -> usize {
+		self.author.capacity() + self.roles.capacity() * size_of::<Id>() + self.excerpt.capacity()
+	}
+	pub fn valid(&self, channel: Id) -> bool {
+		self.id.0 > 0
+			&& self.channel == channel
+			&& self.author_id.0 > 0
+			&& self.author.len() <= 512
+			&& self.roles.len() <= crate::permissions::MAX_MEMBER_ROLES
+			&& self.excerpt.len() <= 1024
+	}
+}
 impl Summary {
 	pub fn bytes(&self) -> usize {
 		size_of::<Self>()
 			+ self.messages.capacity() * size_of::<Id>()
-			+ self.latest.as_ref().map_or(0, |hit| {
-				hit.author.capacity()
-					+ hit.roles.capacity() * size_of::<Id>()
-					+ hit.excerpt.capacity()
-			})
+			+ self.latest.as_ref().map_or(0, Latest::bytes)
 	}
 	pub fn valid(&self, channel: Id) -> bool {
 		self.messages.len() <= 50
@@ -173,14 +197,7 @@ impl Summary {
 			&& self.messages.windows(2).all(|w| w[0] > w[1])
 			&& (self.complete || self.messages.len() == 50)
 			&& match &self.latest {
-				Some(hit) => {
-					self.messages.first() == Some(&hit.id)
-						&& hit.channel == channel
-						&& hit.author_id.0 > 0
-						&& hit.author.len() <= 512
-						&& hit.roles.len() <= crate::permissions::MAX_MEMBER_ROLES
-						&& hit.excerpt.len() <= 1024
-				}
+				Some(hit) => self.messages.first() == Some(&hit.id) && hit.valid(channel),
 				None => self.messages.is_empty(),
 			}
 	}

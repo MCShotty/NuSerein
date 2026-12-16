@@ -1057,7 +1057,10 @@ pub(super) fn menu_submenu_row<R>(
 	)
 }
 
-fn mute_submenu_row(ui: &mut egui::Ui, label: &str) -> Option<client_core::channel_actions::Mute> {
+pub(super) fn mute_submenu_row(
+	ui: &mut egui::Ui,
+	label: &str,
+) -> Option<client_core::channel_actions::Mute> {
 	let colors = design::palette(ui);
 	menu_submenu_atom_row(
 		ui,

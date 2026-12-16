@@ -153,8 +153,10 @@ pub enum Command {
 		parent: Id,
 		guild: Id,
 		offset: usize,
+		sort: model::forum::Sort,
 		name: Option<String>,
-		tag: Option<Id>,
+		tags: Vec<Id>,
+		match_all: bool,
 		request: u64,
 	},
 	Archives {

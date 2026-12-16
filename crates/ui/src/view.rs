@@ -1144,6 +1144,7 @@ impl MessagingUi {
 			&& !navigation_page
 			&& !browsing_channels
 			&& !selected_voice
+			&& !selected_forum
 			&& !search_open
 			&& state.selected.is_some()
 			&& (member_destination.is_some()
@@ -1675,6 +1676,9 @@ impl MessagingUi {
 							message_surface,
 						),
 					);
+				}
+				if state.is_forum_post(channel) {
+					forum::post_meta_bar(ui, state, channel, &mut self.avatars);
 				}
 				let notices: Vec<String> = [
 					match state.freshness {

@@ -1506,7 +1506,13 @@ impl MessagingUi {
 		let placeholder = state.channel(channel).map_or_else(
 			|| crate::i18n::translate("composer-placeholder"),
 			|c| {
-				if c.guild.is_some() {
+				if c.guild.is_some() && matches!(c.kind, 10..=12) {
+					crate::i18n::translate_args(
+						"composer-placeholder-channel",
+						&[("channel", &c.name)],
+					)
+					.replacen('#', "", 1)
+				} else if c.guild.is_some() {
 					crate::i18n::translate_args(
 						"composer-placeholder-channel",
 						&[("channel", &c.name)],

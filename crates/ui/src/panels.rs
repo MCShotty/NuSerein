@@ -1646,6 +1646,16 @@ impl MessagingUi {
 		let dm = channel
 			.as_ref()
 			.is_some_and(|c| c.kind == 1 && c.guild.is_none());
+		let is_forum = channel.as_ref().is_some_and(|c| state.is_forum(c.id));
+		let forum_parent = channel
+			.as_ref()
+			.filter(|c| state.is_forum_post(c.id))
+			.and_then(|c| c.parent_id)
+			.and_then(|parent_id| {
+				state
+					.channel(parent_id)
+					.map(|parent| (parent_id, parent.name.clone()))
+			});
 		let shortcuts_available = self.shortcuts_available(state);
 		ui.horizontal_centered(|ui| {
 			ui.spacing_mut().item_spacing.x = 8.0;
@@ -1692,6 +1702,45 @@ impl MessagingUi {
 						}
 					} else {
 						icons::inline(ui, icons::Icon::People, 22.0, colors.muted);
+					}
+				}
+				Some(_) if forum_parent.is_some() => {
+					if let Some((parent_id, parent_name)) = &forum_parent {
+						let max_crumb = (ui.available_width() * 0.28).clamp(72.0, 168.0);
+						let back_response = ui
+							.scope(|ui| {
+								ui.spacing_mut().button_padding = egui::vec2(8.0, 4.0);
+								ui.set_max_width(max_crumb);
+								let button = egui::Button::new((
+									icons::atom(icons::Icon::ArrowLeft, 14.0, colors.text),
+									design::medium(ui, parent_name.as_str(), 13.0)
+										.color(colors.text),
+								))
+								.gap(5.0)
+								.wrap_mode(egui::TextWrapMode::Truncate)
+								.fill(colors.raised)
+								.stroke(egui::Stroke::new(1.0, colors.border))
+								.corner_radius(design::RADIUS_CONTROL)
+								.min_size(egui::vec2(0.0, 28.0));
+								let response = ui
+									.add(button)
+									.on_hover_cursor(egui::CursorIcon::PointingHand)
+									.on_hover_text(parent_name.as_str());
+								design::focus_outline(ui, &response, design::RADIUS_CONTROL);
+								response.accessible_name(parent_name.clone())
+							})
+							.inner;
+						if back_response.clicked()
+							&& let Some(command) = state.select(*parent_id)
+						{
+							commands.push(command);
+						}
+						icons::inline(
+							ui,
+							icons::Icon::ChevronRight,
+							14.0,
+							colors.muted.gamma_multiply(0.8),
+						);
 					}
 				}
 				Some(c) => {
@@ -1781,18 +1830,17 @@ impl MessagingUi {
 							self.search.return_to_results(state);
 						}
 					} else {
-						let forum = channel.as_ref().is_some_and(|c| state.is_forum(c.id));
-						let label = language.text(if forum {
+						let label = language.text(if is_forum {
 							"forum-search-messages"
 						} else {
 							"search"
 						});
-						let clicked = if forum && ui.ctx().content_rect().width() < 620.0 {
+						let clicked = if is_forum && ui.ctx().content_rect().width() < 620.0 {
 							state.can_search()
 								&& icons::button(ui, icons::Icon::Search, 32.0, &label).clicked()
 						} else {
 							header_search_button(ui, state.can_search(), &label)
-								.on_hover_text(if forum {
+								.on_hover_text(if is_forum {
 									label
 								} else {
 									language.text("search-conversation")
@@ -1807,54 +1855,59 @@ impl MessagingUi {
 						}
 					}
 					ui.add_space(4.0);
-					if icons::toggle(
-						ui,
-						icons::Icon::People,
-						32.0,
-						show_members,
-						&language.text("show-member-list"),
-					)
-					.clicked()
-					{
-						if self.guild_member_view_channel(state).is_some() {
-							self.guild_members_view = None;
-						} else if wide_members {
-							let shown = self.members_preference(state);
-							*shown = !*shown;
-						} else {
-							self.members_narrow_open = !self.members_narrow_open;
+					if !is_forum {
+						if icons::toggle(
+							ui,
+							icons::Icon::People,
+							32.0,
+							show_members,
+							&language.text("show-member-list"),
+						)
+						.clicked()
+						{
+							if self.guild_member_view_channel(state).is_some() {
+								self.guild_members_view = None;
+							} else if wide_members {
+								let shown = self.members_preference(state);
+								*shown = !*shown;
+							} else {
+								self.members_narrow_open = !self.members_narrow_open;
+							}
 						}
-					}
-					let pins_open = self.search.open && self.search.pins();
-					let unread_pins =
-						!pins_open && channel.as_ref().is_some_and(|c| self.has_unread_pins(c));
-					let pins = ui
-						.add_enabled_ui(state.can_search() || pins_open, |ui| {
-							icons::toggle(
-								ui,
-								icons::Icon::Pin,
-								32.0,
-								pins_open,
-								&language.text("pinned-messages"),
-							)
-						})
-						.inner;
-					if unread_pins {
-						let dot_center = egui::pos2(pins.rect.right() - 6.0, pins.rect.top() + 7.0);
-						ui.painter().circle_filled(dot_center, 4.0, colors.danger);
-					}
-					if pins.clicked() && self.search.toggle(true) {
-						if let Some(c) = channel.as_ref() {
-							self.mark_pins_viewed(c.id, state);
+						let pins_open = self.search.open && self.search.pins();
+						let unread_pins =
+							!pins_open && channel.as_ref().is_some_and(|c| self.has_unread_pins(c));
+						let pins = ui
+							.add_enabled_ui(state.can_search() || pins_open, |ui| {
+								icons::toggle(
+									ui,
+									icons::Icon::Pin,
+									32.0,
+									pins_open,
+									&language.text("pinned-messages"),
+								)
+							})
+							.inner;
+						if unread_pins {
+							let dot_center =
+								egui::pos2(pins.rect.right() - 6.0, pins.rect.top() + 7.0);
+							ui.painter().circle_filled(dot_center, 4.0, colors.danger);
 						}
-						if let Some(command) = state.request_pins() {
-							commands.push(command);
+						if pins.clicked() && self.search.toggle(true) {
+							if let Some(c) = channel.as_ref() {
+								self.mark_pins_viewed(c.id, state);
+							}
+							if let Some(command) = state.request_pins() {
+								commands.push(command);
+							}
 						}
-					}
-					self.pins_anchor =
-						(self.search.open && self.search.pins()).then_some(pins.rect);
-					if self.pins_anchor.is_some() {
-						self.search.remember_pins_trigger(state, pins.id);
+						self.pins_anchor =
+							(self.search.open && self.search.pins()).then_some(pins.rect);
+						if self.pins_anchor.is_some() {
+							self.search.remember_pins_trigger(state, pins.id);
+						}
+					} else {
+						self.pins_anchor = None;
 					}
 					if let Some(c) = channel
 						.as_ref()
@@ -1916,7 +1969,7 @@ impl MessagingUi {
 						|| language.text("direct-messages"),
 						|c| state.conversation_name(c).to_owned(),
 					);
-					let channel_topic = (!selected_voice && !dm)
+					let channel_topic = (!selected_voice && !dm && !is_forum)
 						.then(|| {
 							channel.as_ref().and_then(|c| {
 								let topic = c.topic.as_deref()?.trim();

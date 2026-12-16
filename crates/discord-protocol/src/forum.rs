@@ -201,8 +201,56 @@ fn spoilered_in_content(content: &str, target: &str) -> bool {
 	false
 }
 
+fn latest_from_message(message: &model::Message) -> Option<model::forum::Latest> {
+	let excerpt = if message.content.contains("||") {
+		"Spoiler content - open message to reveal".into()
+	} else {
+		let collapsed = message
+			.content
+			.split_whitespace()
+			.collect::<Vec<_>>()
+			.join(" ");
+		if !collapsed.is_empty() {
+			collapsed.chars().take(256).collect()
+		} else if message.attachments.iter().any(|a| a.is_image()) {
+			"Image attachment".into()
+		} else if !message.attachments.is_empty() {
+			"Attachment".into()
+		} else if !message.embeds.is_empty() {
+			message
+				.embeds
+				.iter()
+				.find_map(|embed| embed.title.as_deref().or(embed.description.as_deref()))
+				.map(|text| {
+					text.split_whitespace()
+						.collect::<Vec<_>>()
+						.join(" ")
+						.chars()
+						.take(256)
+						.collect()
+				})
+				.unwrap_or_default()
+		} else {
+			String::new()
+		}
+	};
+	let latest = model::forum::Latest {
+		id: message.id,
+		channel: message.channel,
+		author_id: message.author.id,
+		author: message
+			.author_nick
+			.clone()
+			.unwrap_or_else(|| message.author.name.clone()),
+		roles: message.author_roles.clone(),
+		webhook: message.author.webhook,
+		excerpt,
+	};
+	latest.valid(message.channel).then_some(latest)
+}
+
 /// What a card shows of a starter: its first image (an attachment first, then an embed's
-/// artwork) and its reactions.
+/// artwork), its reactions, and its spoiler-safe author/text preview.
 fn preview(message: crate::MessageDto) -> Option<(Id, Starter)> {
 	let message = message.into_model();
 	let content = &message.content;
@@ -229,11 +277,17 @@ fn preview(message: crate::MessageDto) -> Option<(Id, Starter)> {
 			})
 		})
 		.filter(|media| media.valid() && (media.url.is_some() || media.proxy_url.is_some()));
+	let preview_message = latest_from_message(&message);
 	let mut reactions = message.reactions.unwrap_or_default();
 	reactions.sort_by_key(|reaction| std::cmp::Reverse(reaction.count));
 	reactions.truncate(20);
-	let starter = Starter { image, reactions };
-	(!starter.is_empty() && starter.valid()).then_some((message.channel, starter))
+	let starter = Starter {
+		image,
+		reactions,
+		message: preview_message,
+	};
+	(!starter.is_empty() && starter.valid_for(message.channel))
+		.then_some((message.channel, starter))
 }
 pub const MAX_WIRE: usize = 512 * 1024;
 /// The guild-wide fallback lists every visible thread, so it needs the snapshot budget.
@@ -344,22 +398,7 @@ impl Recent {
 			return Err("Invalid forum preview");
 		}
 		messages.sort_unstable_by_key(|message| std::cmp::Reverse(message.id));
-		let latest = messages.first().map(|message| model::forum::Latest {
-			id: message.id,
-			channel: message.channel,
-			author_id: message.author.id,
-			author: message
-				.author_nick
-				.clone()
-				.unwrap_or_else(|| message.author.name.clone()),
-			roles: message.author_roles.clone(),
-			webhook: message.author.webhook,
-			excerpt: if message.content.contains("||") {
-				"Spoiler content - open message to reveal".into()
-			} else {
-				message.content.chars().take(256).collect()
-			},
-		});
+		let latest = messages.first().and_then(latest_from_message);
 		let summary = model::forum::Summary {
 			complete: messages.len() < 50,
 			messages: messages.iter().map(|message| message.id).collect(),
@@ -485,7 +524,7 @@ mod tests {
 			.unwrap(),
 		)
 		.unwrap();
-		assert!(preview(suppressed).is_none());
+		assert!(preview(suppressed).is_none_or(|(_, starter)| starter.image.is_none()));
 		let spoilered: crate::MessageDto = crate::decode(
 			&serde_json::to_vec(&json!({
 				"id": "11",
@@ -497,19 +536,26 @@ mod tests {
 			.unwrap(),
 		)
 		.unwrap();
-		assert!(preview(spoilered).is_none());
+		let (_, spoilered_starter) = preview(spoilered).unwrap();
+		assert!(spoilered_starter.image.is_none());
+		let excerpt = &spoilered_starter.message.unwrap().excerpt;
+		assert!(!excerpt.contains("secret.png"));
 		let visible: crate::MessageDto = crate::decode(
 			&serde_json::to_vec(&json!({
 				"id": "12",
 				"channel_id": "3",
 				"author": {"id": "2", "username": "Poster"},
-				"content": "https://example.com/public.png",
+				"content": "Check out this screenshot",
 				"embeds": [{"url": "https://example.com/public.png", "image": {"url": "https://example.com/public.png", "width": 100, "height": 100}}]
 			}))
 			.unwrap(),
 		)
 		.unwrap();
-		assert!(preview(visible).unwrap().1.image.is_some());
+		let (_, visible_starter) = preview(visible).unwrap();
+		assert!(visible_starter.image.is_some());
+		let msg = visible_starter.message.unwrap();
+		assert_eq!(msg.author, "Poster");
+		assert_eq!(msg.excerpt, "Check out this screenshot");
 	}
 
 	#[test]
