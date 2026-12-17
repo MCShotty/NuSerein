@@ -42,6 +42,19 @@ class BundleTests(unittest.TestCase):
                         bundle.fetch(cache, "model", 3, "0" * 64, "https://example.invalid", False)
                 self.assertEqual(list(cache.iterdir()), [])
 
+    def test_fetch_retries_transient_network_errors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory)
+            data = b"verified-model"
+            digest = hashlib.sha256(data).hexdigest()
+            calls = [TimeoutError("read timed out"), TimeoutError("read timed out"), io.BytesIO(data)]
+            with patch.object(bundle, "urlopen", side_effect=calls) as mocked_open, \
+                 patch.object(bundle.time, "sleep") as mocked_sleep:
+                result = bundle.fetch(cache, "model", len(data), digest, "https://example.invalid", False)
+            self.assertEqual(result.read_bytes(), data)
+            self.assertEqual(mocked_open.call_count, 3)
+            self.assertEqual(mocked_sleep.call_count, 2)
+
     def test_clean_and_cached_staging_and_native_locations(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

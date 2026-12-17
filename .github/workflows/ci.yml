@@ -29,7 +29,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest, macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     env:
@@ -64,7 +64,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest, windows-11-arm, ubuntu-latest]
+        os: [macos-15, windows-latest, windows-11-arm, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     env:
       # The Windows ARM64 runner's PowerShell can crash extracting Bun. Its preinstalled
@@ -72,6 +72,16 @@ jobs:
       FIXTURE_JS: ${{ matrix.os == 'windows-11-arm' && 'node' || 'bun' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Select Xcode 26 for macOS icon compilation
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcode=$(python3 -c 'import glob, re; xs=sorted(glob.glob("/Applications/Xcode_26*.app"), key=lambda p:[int(x) for x in re.findall(r"\d+", p)]); print(xs[-1] if xs else "")')
+          if [ -n "$xcode" ]; then
+            sudo xcode-select -s "$xcode"
+          fi
+          xcodebuild -version
       # Steps in one parallel group must not share a Cargo target directory.
       - parallel:
           - name: Mac signing regression (offline)

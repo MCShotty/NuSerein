@@ -124,7 +124,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest, windows-11-arm]
+        os: [macos-15, windows-latest, windows-11-arm]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 150
     env:
@@ -135,6 +135,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Select Xcode 26 for macOS icon compilation
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcode=$(python3 -c 'import glob, re; xs=sorted(glob.glob("/Applications/Xcode_26*.app"), key=lambda p:[int(x) for x in re.findall(r"\d+", p)]); print(xs[-1] if xs else "")')
+          if [ -n "$xcode" ]; then
+            sudo xcode-select -s "$xcode"
+          fi
+          xcodebuild -version
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: release-manifests
@@ -347,7 +357,6 @@ jobs:
               by_name[job["name"]] = job.get("conclusion")
           required = [
               "prepare",
-              "build (macos-latest)",
               "build (windows-latest)",
               "build (windows-11-arm)",
               "linux / appimage",
@@ -360,9 +369,11 @@ jobs:
               "linux / native (arch, archlinux:base, arch)",
           ]
           bad = [name for name in required if by_name.get(name) != "success"]
+          if by_name.get("build (macos-15)") != "success" and by_name.get("build (macos-latest)") != "success":
+              bad.append("build (macos-15)")
           if bad:
               raise SystemExit(f"Source run missing successful build jobs: {bad}")
-          print(f"Verified all {len(required)} release build jobs succeeded in source run.")
+          print(f"Verified all {len(required) + 1} release build jobs succeeded in source run.")
           PY
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
