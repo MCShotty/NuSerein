@@ -43,6 +43,7 @@ impl Default for InputGate {
 	}
 }
 impl InputGate {
+	#[cfg(any(test, debug_assertions))]
 	pub fn apply(&mut self, frame: &mut [f32; 960], threshold: Option<i16>) -> bool {
 		self.apply_mode(frame, threshold, false)
 	}

@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,8 @@ import platform
 import shutil
 import stat
 import tempfile
+import time
+from urllib.error import URLError
 from urllib.request import urlopen
 import zipfile
 
@@ -61,23 +64,30 @@ def fetch(cache, name, size, digest, url, offline):
     if offline:
         raise ValueError(f"Missing or corrupt pinned offline asset: {name}")
     cache.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=cache, delete=False) as stream:
-        temporary = Path(stream.name)
-        try:
-            with urlopen(url, timeout=60) as response:
-                count = 0
-                while data := response.read(65536):
-                    count += len(data)
-                    if count > size:
-                        raise ValueError(f"Oversized download: {name}")
-                    stream.write(data)
-            stream.close()
-            if not valid(temporary, size, digest):
-                raise ValueError(f"Asset checksum/size mismatch: {name}")
-            temporary.replace(path)
-        finally:
-            stream.close()
-            temporary.unlink(missing_ok=True)
+    delays = (5, 15)
+    for attempt in range(len(delays) + 1):
+        with tempfile.NamedTemporaryFile(dir=cache, delete=False) as stream:
+            temporary = Path(stream.name)
+            try:
+                with urlopen(url, timeout=60) as response:
+                    count = 0
+                    while data := response.read(65536):
+                        count += len(data)
+                        if count > size:
+                            raise ValueError(f"Oversized download: {name}")
+                        stream.write(data)
+                stream.close()
+                if not valid(temporary, size, digest):
+                    raise ValueError(f"Asset checksum/size mismatch: {name}")
+                temporary.replace(path)
+                return path
+            except (URLError, TimeoutError, http.client.HTTPException, OSError):
+                if attempt == len(delays):
+                    raise
+            finally:
+                stream.close()
+                temporary.unlink(missing_ok=True)
+        time.sleep(delays[attempt])
     return path
 
 
