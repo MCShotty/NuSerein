@@ -150,6 +150,10 @@ SIMPLE_SCALE = 0.8  # Phosphor fill glyphs span roughly 205 of their 256 units.
 # which the Windows tray and `tools/generate-brand-assets.py` rely on.
 APPENDED_ICONS = [
     ("bookmark-simple", "fill/bookmark-simple-fill.svg", "379dfd32059dc79b50e9e51a92ff94e028f0325262a985ad8136b0d4c661db65"),
+    ("speaker-slash", "fill/speaker-slash-fill.svg", "029fae09171e356142aef7db03006e84e6bd1534960e2f9cc4a2b73e8325004c"),
+    ("pause", "fill/pause-fill.svg", "156d3cdfa5cea803caec50b35f49bc635070c8bd84e7fe78df94b025017ccee1"),
+    ("play", "fill/play-fill.svg", "6d2a75bc5700a68dec50516ebae121c307807e4e6fcca5c863e5b4af006df880"),
+    ("corners-in", "bold/corners-in-bold.svg", "2664fc88c8de3564849e732f5950232109cd7d201b93ede1e516e60931e56300"),
 ]
 
 

@@ -2567,6 +2567,10 @@ pub(crate) fn debug_activity_panel(state: &State) {
 		state: None,
 		image: None,
 		small_image: None,
+		large_text: None,
+		small_text: None,
+		party_size: None,
+		sync_id: None,
 		started_at: None,
 		ends_at: None,
 	};

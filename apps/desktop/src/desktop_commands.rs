@@ -835,6 +835,9 @@ impl Desktop {
 							message_count: Some(0),
 							nsfw: false,
 							last_pin_timestamp: None,
+							topic: None,
+							rate_limit_per_user: 0,
+							user_limit: 0,
 						}),
 					}
 				}
@@ -888,6 +891,9 @@ impl Desktop {
 							message_count: None,
 							nsfw: false,
 							last_pin_timestamp: None,
+							topic: None,
+							rate_limit_per_user: 0,
+							user_limit: 0,
 						})
 						.collect();
 					Event::Archives {
@@ -930,7 +936,7 @@ impl Desktop {
 							embeds: message.embeds,
 							embeds_suppressed: message.embeds_suppressed,
 							forwarded: message.forwarded,
-							reactions: message.reactions.map(|r| *r).unwrap_or_default(),
+							reactions: message.reactions.map(Vec::from).unwrap_or_default(),
 							sticker_items: message.sticker_items,
 							reply_to: message.reply_to,
 							reply_deleted: message.reply_deleted,
@@ -1046,7 +1052,7 @@ impl Desktop {
 									embeds: message.embeds,
 									embeds_suppressed: message.embeds_suppressed,
 									forwarded: message.forwarded,
-									reactions: message.reactions.map(|r| *r).unwrap_or_default(),
+									reactions: message.reactions.map(Vec::from).unwrap_or_default(),
 									sticker_items: message.sticker_items,
 									reply_to: message.reply_to,
 									reply_deleted: message.reply_deleted,
@@ -1310,6 +1316,7 @@ impl Desktop {
 					call: model::Patch::Absent,
 					attachments: model::Patch::Absent,
 				}),
+				Command::SetCallRegion { .. } | Command::SendTyping(_) => return,
 			};
 			self.state.apply(Envelope {
 				generation: self.state.generation,

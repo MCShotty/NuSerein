@@ -829,6 +829,9 @@ impl MessagingUi {
 						)?;
 					}
 					AppAction::SetCamera { enabled } => {
+						if enabled && self.disable_local_camera {
+							return Err("Local camera is disabled in Voice & Video settings".into());
+						}
 						if enabled && !self.voice_camera_available {
 							return Err("Camera capture is unavailable".into());
 						}

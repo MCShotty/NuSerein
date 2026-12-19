@@ -8081,4 +8081,21 @@ server-admin-dialog-emoji-roles = Role Restrictions
 server-admin-dialog-emoji-roles-hint = Leave all unchecked so everyone can use this emoji, or select specific roles.
 server-sounds-custom-emoji = Custom Server Emoji (optional)
 server-sounds-custom-emoji-none = None (use Unicode emoji above)
+voice-auto-pip = Show floating mini-player when switching channels
+voice-auto-pip-desc = Automatically open an in-app Picture-in-Picture mini-player when browsing other channels during a video or screen-share call. Off by default.
+voice-pip-show = Show Mini-Player
+voice-pip-popout = Pop Out Window
+voice-disable-incoming-cameras = Disable incoming cameras
+voice-disable-incoming-cameras-desc = Stop receiving and displaying other participants' cameras in voice calls. Watched screen shares keep playing.
+voice-enable-incoming-cameras = Enable incoming cameras
+voice-disable-local-camera = Disable local camera
+voice-disable-local-camera-desc = Block your camera from turning on in calls, video calls, keyboard shortcuts, and previews.
+voice-camera-disabled-hint = Local camera is disabled in Voice & Video settings
+voice-stream-paused-remote = Stream paused by streamer
+voice-stream-volume-reset = Reset to 100%
+voice-stream-popout-button = Pop Out Stream
+voice-stream-popout-hint = Open the watched stream in a detached window
+voice-stream-mute-toggle = Mute Stream Audio
+voice-stream-unmute-toggle = Unmute Stream Audio
+
 

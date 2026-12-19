@@ -5,19 +5,28 @@ use discord_voice::{Identity, Status};
 use eframe::egui;
 use model::Id;
 use std::{
-	sync::{Arc, Mutex},
+	collections::VecDeque,
+	sync::{
+		Arc, Mutex,
+		atomic::{AtomicBool, Ordering},
+	},
 	time::{Duration, Instant},
 };
 use tokio::{runtime::Runtime, sync::watch, task::JoinHandle};
 use zeroize::Zeroizing;
 
 const SIGNAL_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_PRESENTATION_FRAMES: usize = 4;
+const MAX_PRESENTATION_BYTES: usize = 16 * 1024 * 1024;
+const MAX_STREAM_RECONNECTS: u8 = 2;
 
 /// Latest stream picture and whether the UI still has to upload it.
+#[cfg(test)]
 type Slot = Option<(platform::video::Picture, bool)>;
 
 /// Replace the latest picture in place: a plain copy of the decoder's planes into one reused
 /// allocation. Colour conversion happens on the GPU when the UI uploads it.
+#[cfg(test)]
 fn store_frame(slot: &mut Slot, frame: discord_voice::RemoteFrame<'_>) -> bool {
 	let Some(picture) = frame.picture.native() else {
 		return false;
@@ -37,6 +46,96 @@ fn store_frame(slot: &mut Slot, frame: discord_voice::RemoteFrame<'_>) -> bool {
 	data.extend_from_slice(picture.data);
 	*slot = Some((picture.with_data(data), true));
 	true
+}
+
+struct QueuedFrame {
+	picture: platform::video::Picture,
+	present_at: Option<Instant>,
+}
+
+/// Bounded presentation FIFO (`<= 4` frames & `<= 16 MiB`) with double-buffered plane recycling
+/// so GPU texture staging runs completely outside the mutex.
+#[derive(Default)]
+struct FrameQueue {
+	queued: VecDeque<QueuedFrame>,
+	queued_bytes: usize,
+	spare: Vec<Vec<u8>>,
+	sync_generation: u64,
+}
+
+impl FrameQueue {
+	fn clear(&mut self) {
+		while let Some(item) = self.queued.pop_front() {
+			self.recycle(item.picture.data);
+		}
+		self.queued_bytes = 0;
+	}
+
+	fn recycle(&mut self, mut buf: Vec<u8>) {
+		if self.spare.len() >= MAX_PRESENTATION_FRAMES || buf.capacity() > MAX_PRESENTATION_BYTES {
+			return;
+		}
+		buf.clear();
+		self.spare.push(buf);
+	}
+
+	/// Store a decoded SDR picture; returns `Some(next_present_at)` when accepted.
+	fn push(&mut self, frame: discord_voice::RemoteFrame<'_>) -> Option<Option<Instant>> {
+		let picture = frame.picture.native()?;
+		if !picture.is_valid() {
+			return None;
+		}
+		let len = picture.data.len();
+		if frame.sync_generation != self.sync_generation {
+			self.clear();
+			self.sync_generation = frame.sync_generation;
+		}
+		// Immediate/unpaced frames and huge 4K frames bypass queueing to keep latency and RAM tight.
+		if frame.present_at.is_none() || len > MAX_PRESENTATION_BYTES / 2 {
+			self.clear();
+		} else {
+			while self.queued.len() >= MAX_PRESENTATION_FRAMES
+				|| self.queued_bytes.saturating_add(len) > MAX_PRESENTATION_BYTES
+			{
+				let Some(old) = self.queued.pop_front() else {
+					break;
+				};
+				self.queued_bytes = self.queued_bytes.saturating_sub(old.picture.data.len());
+				self.recycle(old.picture.data);
+			}
+		}
+		let mut data = self.spare.pop().unwrap_or_default();
+		if data.capacity() > 1024 * 1024 && data.capacity() > len.saturating_mul(4) {
+			data = Vec::new();
+		}
+		data.clear();
+		data.reserve_exact(len);
+		data.extend_from_slice(picture.data);
+		self.queued_bytes = self.queued_bytes.saturating_add(len);
+		self.queued.push_back(QueuedFrame {
+			picture: picture.with_data(data),
+			present_at: frame.present_at,
+		});
+		Some(self.queued.front().and_then(|front| front.present_at))
+	}
+
+	/// Pop the latest frame whose deadline has arrived, recycling any superseded earlier frames,
+	/// and return the next pending deadline (if any) so the UI can schedule a precise wake-up.
+	fn take_due(&mut self, now: Instant) -> (Option<platform::video::Picture>, Option<Instant>) {
+		let mut ready: Option<platform::video::Picture> = None;
+		while let Some(front) = self.queued.front() {
+			if front.present_at.is_some_and(|due| due > now) {
+				break;
+			}
+			let item = self.queued.pop_front().expect("checked front");
+			self.queued_bytes = self.queued_bytes.saturating_sub(item.picture.data.len());
+			if let Some(previous) = ready.replace(item.picture) {
+				self.recycle(previous.data);
+			}
+		}
+		let next_due = self.queued.front().and_then(|front| front.present_at);
+		(ready, next_due)
+	}
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -70,8 +169,14 @@ struct Live {
 	task: JoinHandle<()>,
 	events: watch::Receiver<Option<Notice>>,
 	diagnostics: watch::Receiver<Option<Arc<model::voice_diagnostics::ConnectionSnapshot>>>,
-	frames: Arc<Mutex<Slot>>,
+	frames: Arc<Mutex<FrameQueue>>,
 	hdr: Arc<Mutex<Option<Arc<platform::video::ffmpeg::Frame>>>>,
+	paused: Arc<AtomicBool>,
+}
+struct StreamReconnect {
+	scope: (u64, Id, u64, Id),
+	attempts: u8,
+	at: Instant,
 }
 
 #[derive(Default)]
@@ -83,6 +188,9 @@ pub(super) struct Watch {
 	live: Option<Live>,
 	/// The streamer stopped or Discord failed the view; the state choice is cleared next poll.
 	ended: Option<&'static str>,
+	/// True when `ended` came from a terminal gateway/codec failure that must not auto-reconnect.
+	terminal_end: bool,
+	reconnect: Option<StreamReconnect>,
 	sequence: u64,
 	status: &'static str,
 	/// Stream/transport notice, independent of audio output availability.
@@ -103,6 +211,7 @@ impl Watch {
 		self.output_start_failed = false;
 		self.pending = None;
 		self.ended = None;
+		self.terminal_end = false;
 		if let Some(live) = self.live.take() {
 			live.task.abort();
 		}
@@ -166,6 +275,7 @@ impl Watch {
 						(_, None) => pending.server = None,
 						(None, Some(_)) => {
 							self.ended = Some("Discord omitted the stream connection token");
+							self.terminal_end = true;
 						}
 					}
 				}
@@ -173,8 +283,12 @@ impl Watch {
 			screen::Event::Updated { .. } => {}
 			screen::Event::Deleted { reason } => {
 				self.ended = Some(reason.unwrap_or("The stream ended"));
+				self.terminal_end = true;
 			}
-			screen::Event::Failed(message) => self.ended = Some(message),
+			screen::Event::Failed(message) => {
+				self.ended = Some(message);
+				self.terminal_end = true;
+			}
 		}
 	}
 	pub fn poll(
@@ -202,6 +316,13 @@ impl Watch {
 				streamer,
 			))
 		});
+		if self
+			.reconnect
+			.as_ref()
+			.is_some_and(|retry| wanted != Some(retry.scope))
+		{
+			self.reconnect = None;
+		}
 		// Status is tied to the selected stream, even if no frame has been decoded yet.
 		if wanted.is_some() && wanted != ui.voice_stream_status_scope {
 			self.notice = "";
@@ -249,6 +370,9 @@ impl Watch {
 						context.streamer,
 					))) {
 			self.stop();
+			self.reconnect = None;
+			ui.voice_stream_view = None;
+			ui.voice_stream_hdr = None;
 			self.status = "Stopped watching";
 			if context.generation == state.generation && !state.demo {
 				command = Some(Command::Voice(voice::Command::StopWatching {
@@ -260,23 +384,69 @@ impl Watch {
 		}
 		if state.voice.active.is_none() {
 			self.notice = "";
+			self.reconnect = None;
 		}
 		if let Some(message) = self.ended.take() {
+			let terminal = std::mem::take(&mut self.terminal_end);
 			let was_live = self.live.is_some();
 			let context = self.context();
+			let streamer_still_live =
+				wanted.is_some_and(|(_, _, _, streamer)| {
+					state.voice.active.as_ref().is_some_and(|active| {
+						active.participants.iter().any(|participant| {
+							participant.user == streamer && participant.streaming
+						}) || state.voice.roster.iter().any(|entry| {
+							entry.channel == active.channel
+								&& entry.participant.user == streamer
+								&& entry.participant.streaming
+						})
+					})
+				});
+			let next_attempt = self
+				.reconnect
+				.as_ref()
+				.filter(|retry| wanted == Some(retry.scope))
+				.map_or(1, |retry| retry.attempts.saturating_add(1));
 			self.stop();
-			self.status = message;
-			self.notice = message;
-			state.stop_watching();
 			ui.voice_stream_view = None;
 			ui.voice_stream_hdr = None;
 			self.texture = Default::default();
+			if !terminal
+				&& was_live && !state.demo
+				&& streamer_still_live
+				&& next_attempt <= MAX_STREAM_RECONNECTS
+				&& let Some(scope) = wanted
+			{
+				let backoff = Duration::from_secs(u64::from(next_attempt));
+				self.reconnect = Some(StreamReconnect {
+					scope,
+					attempts: next_attempt,
+					at: Instant::now() + backoff,
+				});
+				self.status = "Reconnecting to the stream…";
+				self.notice = "";
+				ui.voice_stream_status = self.status;
+				ctx.request_repaint_after(backoff);
+				return command.or_else(|| {
+					let context =
+						context.filter(|context| context.generation == state.generation)?;
+					Some(Command::Voice(voice::Command::StopWatching {
+						channel: context.channel,
+						request: context.request,
+						stream_request: context.stream_request,
+					}))
+				});
+			}
+			self.reconnect = None;
+			self.status = message;
+			self.notice = message;
+			state.stop_watching();
 			ui.voice_stream_status = self.status;
+			ctx.request_repaint();
 			if was_live && !state.demo {
 				let cue = model::notification_preferences::Sound::StreamEnded;
 				if ui.notification_options.allows(cue) {
 					ui.notification_preview = Some(cue);
-					ctx.request_repaint();
 				}
 			}
 			return command.or_else(|| {
@@ -289,12 +459,29 @@ impl Watch {
 			});
 		}
 		if state.demo {
+			if wanted.is_none() {
+				ui.voice_stream_view = None;
+				ui.voice_stream_hdr = None;
+			}
 			ui.voice_stream_status = if wanted.is_some() {
 				"Offline preview · no stream is received"
 			} else {
 				""
 			};
 			return command;
+		}
+		if let Some(retry) = &self.reconnect {
+			let now = Instant::now();
+			if now < retry.at {
+				ui.voice_stream_status = "Reconnecting to the stream…";
+				ctx.request_repaint_after(
+					retry
+						.at
+						.saturating_duration_since(now)
+						.max(Duration::from_millis(50)),
+				);
+				return command;
+			}
 		}
 		if let Some((generation, channel, request, streamer)) = wanted
 			&& self.context().is_none()
@@ -304,6 +491,8 @@ impl Watch {
 			let Some(call) = call.filter(|call| {
 				call.generation == generation && call.channel == channel && call.request == request
 			}) else {
+				ui.voice_stream_view = None;
+				ui.voice_stream_hdr = None;
 				ui.voice_stream_status = "Connect the call before watching a stream";
 				return None;
 			};
@@ -356,6 +545,7 @@ impl Watch {
 		if let Some(pending) = &self.pending {
 			if pending.started.elapsed() >= SIGNAL_TIMEOUT {
 				self.ended = Some("Discord did not provide the stream connection; try again");
+				self.terminal_end = true;
 				ctx.request_repaint();
 			} else {
 				ctx.request_repaint_after(SIGNAL_TIMEOUT.saturating_sub(pending.started.elapsed()));
@@ -368,8 +558,9 @@ impl Watch {
 		{
 			let pending = self.pending.take().expect("complete stream negotiation");
 			let context = pending.context;
-			if let Err(error) = self.start(runtime, pending, ctx) {
+			if let Err(error) = self.start(runtime, pending, ui.voice_stream_paused_local, ctx) {
 				self.stop();
+				self.reconnect = None;
 				self.status = error;
 				self.notice = error;
 				state.stop_watching();
@@ -396,6 +587,8 @@ impl Watch {
 				picture.request,
 				picture.streamer,
 			));
+			let paused_local = ui.voice_stream_paused_local;
+			live.paused.store(paused_local, Ordering::Release);
 			if let Some(snapshot) = live.diagnostics.borrow_and_update().as_ref() {
 				ui.voice_diagnostics.update(
 					(
@@ -409,16 +602,21 @@ impl Watch {
 				ui.voice_diagnostics
 					.remove(model::voice_diagnostics::ConnectionKind::ScreenReceive);
 			}
-			match *live.events.borrow_and_update() {
-				Some(Notice::Status(status)) => self.status = status,
-				Some(Notice::Failed(error)) => self.ended = Some(error),
-				None => {}
+			if live.events.has_changed().unwrap_or(false) {
+				match *live.events.borrow_and_update() {
+					Some(Notice::Status(status)) => self.status = status,
+					Some(Notice::Failed(error)) => {
+						self.ended = Some(error);
+						ctx.request_repaint();
+					}
+					None => {}
+				}
 			}
 			if live.task.is_finished() && self.ended.is_none() {
 				self.ended = Some("The stream connection ended");
+				ctx.request_repaint();
 			}
 			let window_visible = self.window_visible.is_visible();
-			let paused_local = ui.voice_stream_paused_local;
 			if window_visible && !paused_local {
 				let hdr = live.hdr.try_lock().ok().and_then(|mut slot| slot.take());
 				if let Some(frame) = hdr {
@@ -429,18 +627,35 @@ impl Watch {
 					ui.voice_stream_view = None;
 					self.texture = Default::default();
 					self.status = "Watching the stream";
+					self.reconnect = None;
 				}
-				// Uploading copies the planes into GPU staging, so it runs under the slot lock
-				// and the decoder keeps refilling the same allocation.
-				if let Ok(mut slot) = live.frames.try_lock()
-					&& let Some((picture, fresh)) = slot.as_mut()
-					&& std::mem::take(fresh)
-					&& let Some(texture) =
+				// Pop due picture under a short lock, upload to GPU outside the lock,
+				// then recycle the plane buffer back to the decoder sink.
+				let now = Instant::now();
+				let (due_picture, next_due) = live
+					.frames
+					.try_lock()
+					.map(|mut queue| queue.take_due(now))
+					.unwrap_or((None, None));
+				if let Some(picture) = due_picture {
+					if let Some(texture) =
 						self.texture.upload(ctx, "remote-stream", picture.borrow())
-				{
-					ui.voice_stream_hdr = None;
-					ui.voice_stream_view = Some(texture);
-					self.status = "Watching the stream";
+					{
+						ui.voice_stream_hdr = None;
+						ui.voice_stream_view = Some(texture);
+						self.status = "Watching the stream";
+						self.reconnect = None;
+					}
+					if let Ok(mut queue) = live.frames.lock() {
+						queue.recycle(picture.data);
+					}
+				}
+				if let Some(next_due) = next_due {
+					ctx.request_repaint_after(
+						next_due
+							.saturating_duration_since(now)
+							.max(Duration::from_millis(1)),
+					);
 				}
 			}
 		} else {
@@ -466,6 +681,7 @@ impl Watch {
 		&mut self,
 		runtime: &Runtime,
 		mut pending: Pending,
+		paused_local: bool,
 		ctx: &egui::Context,
 	) -> Result<(), &'static str> {
 		let (rtc_server, rtc_channel) = pending.rtc.take().ok_or("Missing stream RTC identity")?;
@@ -483,21 +699,23 @@ impl Watch {
 			endpoint,
 			request: pending.context.stream_request,
 		};
-		let frames = Arc::new(Mutex::new(None));
+		let frames = Arc::new(Mutex::new(FrameQueue::default()));
 		let hdr = Arc::new(Mutex::new(None));
+		let paused = Arc::new(AtomicBool::new(paused_local));
 		let hdr_slot = hdr.clone();
-		let slot = frames.clone();
+		let queue = frames.clone();
 		let wake = ctx.clone();
 		let sink_visible = self.window_visible.clone();
+		let sink_paused = paused.clone();
 		let streamer = pending.context.streamer.0;
 		let sink: discord_voice::VideoSink = Arc::new(move |frame: discord_voice::RemoteFrame| {
-			if frame.user != streamer {
+			if frame.user != streamer || sink_paused.load(Ordering::Acquire) {
 				return;
 			}
 			if let Some((picture, data)) = frame.picture.hdr() {
 				if let Ok(owned) = platform::video::ffmpeg::Frame::copy(picture, data) {
-					if let Ok(mut slot) = slot.lock() {
-						*slot = None;
+					if let Ok(mut queue) = queue.lock() {
+						queue.clear();
 					}
 					if let Ok(mut slot) = hdr_slot.lock() {
 						*slot = Some(Arc::new(owned));
@@ -511,12 +729,21 @@ impl Watch {
 			if let Ok(mut slot) = hdr_slot.lock() {
 				*slot = None;
 			}
-			if slot
-				.lock()
-				.is_ok_and(|mut slot| store_frame(&mut slot, frame))
+			let next_due = queue.lock().ok().and_then(|mut queue| queue.push(frame));
+			if let Some(present_at) = next_due
 				&& sink_visible.is_visible()
 			{
-				wake.request_repaint();
+				match present_at {
+					Some(due) => {
+						let wait = due.saturating_duration_since(Instant::now());
+						if wait.is_zero() {
+							wake.request_repaint();
+						} else {
+							wake.request_repaint_after(wait);
+						}
+					}
+					None => wake.request_repaint(),
+				}
 			}
 		});
 		let (send, events) = watch::channel(None);
@@ -526,15 +753,17 @@ impl Watch {
 		let identity = pending.identity;
 		let audio = pending.audio;
 		let hardware_decode = pending.hardware_decode;
+		let transport_paused = paused.clone();
 		let task = runtime.spawn(async move {
 			let (status_send, status_wake) = (send.clone(), wake.clone());
-			let result = discord_voice::watch_stream_with_hardware(
+			let result = discord_voice::watch_stream_controlled(
 				credentials,
 				identity,
 				sink,
 				audio,
 				pending.video_adapter,
 				hardware_decode,
+				Some(transport_paused),
 				move |event| {
 					let status = match event {
 						Status::Diagnostics(snapshot) => {
@@ -577,6 +806,7 @@ impl Watch {
 			diagnostics,
 			frames,
 			hdr,
+			paused,
 		});
 		Ok(())
 	}
@@ -674,10 +904,13 @@ mod tests {
 					task: runtime.spawn(std::future::pending()),
 					events,
 					diagnostics: watch::channel(None).1,
-					frames: Arc::new(Mutex::new(None)),
+					frames: Arc::new(Mutex::new(FrameQueue::default())),
 					hdr: Arc::new(Mutex::new(None)),
+					paused: Arc::new(AtomicBool::new(false)),
 				}),
 				ended: None,
+				terminal_end: false,
+				reconnect: None,
 				sequence: 0,
 				status: "",
 				notice: "",
@@ -779,6 +1012,8 @@ mod tests {
 				rotation: 0,
 				data,
 			}),
+			present_at: None,
+			sync_generation: 0,
 		}
 	}
 
@@ -890,5 +1125,34 @@ mod tests {
 			samples[2],
 			planes.len()
 		);
+	}
+
+	#[test]
+	fn frame_queue_bounds_frames_and_invalidates_generation() {
+		let mut queue = FrameQueue::default();
+		let now = Instant::now();
+		let data = i420(32, 16, 7);
+		for i in 0..8u64 {
+			let mut f = frame(32, 16, &data);
+			f.present_at = Some(now + Duration::from_millis(20 * (i + 1)));
+			f.sync_generation = 1;
+			assert!(queue.push(f).is_some());
+		}
+		assert!(
+			queue.queued.len() <= MAX_PRESENTATION_FRAMES,
+			"presentation queue must stay capped at {MAX_PRESENTATION_FRAMES} frames"
+		);
+		assert!(queue.queued_bytes <= MAX_PRESENTATION_BYTES);
+		// Generation change (e.g. DAVE rekey) drops stale queued frames immediately.
+		let mut next = frame(32, 16, &data);
+		next.present_at = Some(now);
+		next.sync_generation = 2;
+		assert!(queue.push(next).is_some());
+		assert_eq!(queue.queued.len(), 1);
+		let (due, next_due) = queue.take_due(now);
+		assert!(due.is_some());
+		assert!(next_due.is_none());
+		queue.recycle(due.unwrap().data);
+		assert_eq!(queue.spare.len(), MAX_PRESENTATION_FRAMES);
 	}
 }

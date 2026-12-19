@@ -1033,6 +1033,21 @@ const SEARCH_TARGETS: &[SearchTarget] = &[
 	),
 	target(Page::Voice, "voice-voice-processing-controls-push-to-talk"),
 	target(Page::Voice, "voice-voice-settings-content-camera"),
+	section_target(
+		Page::Voice,
+		"voice-disable-incoming-cameras",
+		"voice-voice-settings-content-camera",
+	),
+	section_target(
+		Page::Voice,
+		"voice-disable-local-camera",
+		"voice-voice-settings-content-camera",
+	),
+	section_target(
+		Page::Voice,
+		"voice-auto-pip",
+		"voice-voice-settings-content-camera",
+	),
 	target(Page::Voice, "voice-soundboard-global-entrance"),
 	target(Page::Voice, "voice-video-settings-title"),
 	target(Page::StreamerMode, "streamer-mode-enable"),

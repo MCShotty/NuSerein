@@ -406,4 +406,79 @@ mod tests {
 			);
 		}
 	}
+
+	#[test]
+	fn native_yuv_picture_validation_handles_odd_dimensions_and_attachments_stay_rgba() {
+		// Native NV12 (format 2) and I420 (format 3) accept even and odd dimensions at 8-bit depth.
+		for format in [2u32, 3u32] {
+			for (width, height) in [(1920u32, 1080u32), (1366, 768), (1919, 1079)] {
+				let bytes = width as usize * height as usize
+					+ 2 * (width as usize).div_ceil(2) * (height as usize).div_ceil(2);
+				let mut pic = Picture {
+					width,
+					height,
+					bytes,
+					format,
+					depth: 8,
+					rotation: 0,
+					full_range: 0,
+					primaries: 1,
+					transfer: 1,
+					matrix: 1,
+					chroma_location: 0,
+					peak_nits: 0.0,
+					pts: 0,
+				};
+				assert!(
+					pic.validate().is_ok(),
+					"format {format} {width}x{height} ({bytes} B) should validate"
+				);
+				pic.full_range = 1;
+				assert!(
+					pic.validate().is_ok(),
+					"full-range YUVJ420P should validate"
+				);
+				pic.depth = 10;
+				assert!(
+					pic.validate().is_err(),
+					"8-bit native YUV formats must reject 10-bit depth"
+				);
+				pic.depth = 8;
+				pic.bytes = bytes.saturating_sub(1);
+				assert!(
+					pic.validate().is_err(),
+					"short byte length must be rejected"
+				);
+			}
+		}
+
+		// Attachment video (`serein_media_open`) must keep RGBA (`format == 0`) so MediaGpu and thumbnails never regress.
+		let bytes = include_bytes!("../../../../test-support/fixtures/queued-video.mov");
+		let mut media = File::open(Box::new(std::io::Cursor::new(bytes.to_vec())), None)
+			.map_err(|(_, e)| e)
+			.unwrap();
+		let mut saw_rgba = false;
+		for _ in 0..32 {
+			match media.poll_video().unwrap() {
+				Poll::Ready(Some(Sample::Picture { frame, .. })) => {
+					assert_eq!(
+						frame.picture.format, 0,
+						"attachment video must remain RGBA (format 0)"
+					);
+					assert_eq!(
+						frame.data.len(),
+						frame.picture.width as usize * frame.picture.height as usize * 4
+					);
+					saw_rgba = true;
+					break;
+				}
+				Poll::Ready(None) => break,
+				_ => {}
+			}
+		}
+		assert!(
+			saw_rgba,
+			"queued-video.mov should decode an RGBA attachment frame"
+		);
+	}
 }

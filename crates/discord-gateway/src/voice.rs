@@ -2967,4 +2967,52 @@ mod tests {
 		).unwrap();
 		assert_eq!(events.lock().unwrap().len(), 4);
 	}
+
+	#[test]
+	fn stream_update_dispatch_updates_viewers_and_paused_state() {
+		let mut calls = Calls::default();
+		calls.allowed.insert(Id(20), Some(Id(10)));
+		calls.active = Some((Id(20), 7));
+		calls.active_guild = Some(Id(10));
+		calls.active_session = Some(Secret::new("sess".into()).unwrap());
+		let _ = calls
+			.stream_packet(
+				Command::WatchStream {
+					channel: Id(20),
+					request: 7,
+					stream_request: 11,
+					streamer: Id(2),
+				},
+				Some(Id(1)),
+			)
+			.unwrap();
+		let events = Mutex::new(Vec::new());
+		let emit = |event| {
+			events.lock().unwrap().push(event);
+			Ok(())
+		};
+		calls
+			.dispatch(
+				"STREAM_UPDATE",
+				br#"{"stream_key":"guild:10:20:2","viewer_ids":["1","3"],"paused":true}"#,
+				Some(Id(1)),
+				&emit,
+			)
+			.unwrap();
+		let events = events.lock().unwrap();
+		assert!(
+			events.iter().any(|event| matches!(
+				event,
+				Event::Voice(voice::Event::Watch {
+					channel: Id(20),
+					request: 7,
+					stream_request: 11,
+					streamer: Id(2),
+					event: screen::Event::Updated { viewers, paused: Some(true) },
+				}) if viewers == &vec![Id(1), Id(3)]
+			)),
+			"STREAM_UPDATE must emit screen::Event::Updated with viewers and paused state (got {} events)",
+			events.len()
+		);
+	}
 }

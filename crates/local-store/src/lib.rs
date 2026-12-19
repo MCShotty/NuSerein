@@ -2611,6 +2611,27 @@ mod tests {
 		bad_mutes.stream_muted = (1..=129).collect();
 		assert!(!bad_mutes.is_valid());
 	}
+
+	#[test]
+	fn app_preferences_stream_pip_and_camera_disable_defaults_and_roundtrip() {
+		let store = LocalStore::initialize(Connection::open_in_memory().unwrap()).unwrap();
+		let default_prefs = store.app_preferences().unwrap();
+		assert!(!default_prefs.auto_voice_pip);
+		assert!(!default_prefs.disable_incoming_cameras);
+		assert!(!default_prefs.disable_local_camera);
+
+		let updated = AppPreferences {
+			auto_voice_pip: true,
+			disable_incoming_cameras: true,
+			disable_local_camera: true,
+			..default_prefs
+		};
+		store.save_app_preferences(&updated).unwrap();
+		let reloaded = store.app_preferences().unwrap();
+		assert!(reloaded.auto_voice_pip);
+		assert!(reloaded.disable_incoming_cameras);
+		assert!(reloaded.disable_local_camera);
+	}
 }
 
 #[cfg(test)]

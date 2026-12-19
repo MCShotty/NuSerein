@@ -59,6 +59,9 @@ impl Groups {
 				message_count: None,
 				nsfw: false,
 				last_pin_timestamp: None,
+				topic: None,
+				rate_limit_per_user: 0,
+				user_limit: 0,
 			};
 			return Event::Created {
 				request,
@@ -128,6 +131,9 @@ impl Groups {
 				tags: Patch::Absent,
 				nsfw: Patch::Absent,
 				last_pin_timestamp: Patch::Absent,
+				topic: Patch::Absent,
+				rate_limit_per_user: Patch::Absent,
+				user_limit: Patch::Absent,
 			}),
 			_ => None,
 		};

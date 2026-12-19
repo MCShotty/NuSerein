@@ -799,6 +799,11 @@ fn execute_access(
 					member_list_id: None,
 					message_count: None,
 					tags: None,
+					nsfw: false,
+					last_pin_timestamp: None,
+					topic: None,
+					rate_limit_per_user: 0,
+					user_limit: 0,
 				}),
 			}
 		}
@@ -1297,7 +1302,7 @@ pub fn execute_action(
 		Action::CreateInvite {
 			guild,
 			channel,
-			options,
+			ref options,
 		} => {
 			let code = format!("synthetic-{request}");
 			if state.server_admin.guild == Some(guild) {

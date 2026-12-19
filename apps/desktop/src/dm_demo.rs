@@ -75,6 +75,11 @@ pub fn channel(state: &State, user: Id) -> Result<Channel, Failure> {
 			member_list_id: None,
 			tags: None,
 			message_count: None,
+			nsfw: false,
+			last_pin_timestamp: None,
+			topic: None,
+			rate_limit_per_user: 0,
+			user_limit: 0,
 		}))
 }
 

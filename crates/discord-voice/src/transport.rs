@@ -7,7 +7,7 @@ use crate::{
 	diagnostics::{Signal, Video},
 	video_receive::{
 		Admission, DecoderQueue, Encoded, MAX_SOURCES, Receivers, SourceLifetime, VideoSink, admit,
-		pli, remove as remove_decoder, retain_sources, spawn_decoder_with_hardware,
+		nack, pli, remove as remove_decoder, retain_sources, spawn_decoder_with_hardware,
 	},
 };
 use client_core::voice::VoiceConnection;
@@ -45,6 +45,33 @@ impl Drop for StreamTiming {
 
 /// Time a sole member gives the roster announcement before waiting for a peer.
 const PEER_GRACE: Duration = Duration::from_millis(500);
+/// Approximate downstream audio buffer playout delay (jitter + StreamPlayout + OS ring).
+const PLAYOUT_OFFSET: Duration = Duration::from_millis(40);
+
+/// Build call-transport `op: 15` (`MEDIA_SINK_WANTS`, unofficial / live-unverified).
+/// `{"any": 0}` asks the SFU to pause all incoming call cameras; per-user disables keep
+/// `"any": 100` while setting each disabled user's announced video SSRCs to `0`.
+fn call_sink_wants(
+	disable_incoming_video: bool,
+	disabled_video: &[u64; 64],
+	receivers: &Receivers,
+) -> Value {
+	let mut map = serde_json::Map::new();
+	if disable_incoming_video {
+		map.insert("any".into(), json!(0));
+	} else {
+		map.insert("any".into(), json!(100));
+		for &user in disabled_video {
+			if user == 0 {
+				continue;
+			}
+			for ssrc in receivers.user_ssrcs(user) {
+				map.insert(ssrc.to_string(), json!(0));
+			}
+		}
+	}
+	json!({"op": 15, "d": Value::Object(map)})
+}
 
 fn malformed_video(
 	receivers: &mut Receivers,
@@ -534,7 +561,12 @@ async fn run_inner(
 	let mut heard = false;
 	let mut speaking = false;
 	let mut speaking_flags = 0u8;
-	let mut disabled_video = [0u64; 64];
+	let initial_controls = *controls.borrow();
+	let mut disable_incoming_video = initial_controls.disable_incoming_video;
+	let mut disabled_video = initial_controls.disabled_video_users;
+	let mut sink_wants_dirty = false;
+	let mut next_call_sink_wants = Instant::now();
+	let mut last_call_sink_wants: Option<Value> = None;
 	let mut silence = 0u8;
 	// Capture is mono; a mono stream halves Opus work and decodes identically on stereo receivers.
 	let mut encoder = Encoder::new(48_000, Channels::Mono, Application::Voip)
@@ -684,19 +716,93 @@ async fn run_inner(
 				if !stage && !waiting && (!enabled || dave.transitioning() || dave.awaiting_group_sync()) {
 					deadline.get_or_insert(now+Duration::from_secs(30));
 				}
-				watch.tick(&mut metrics,&mut receivers,decoder.as_ref(),now);
+				let control=*controls.borrow();
+				if control.disable_incoming_video != disable_incoming_video {
+					let was_disabled = disable_incoming_video;
+					disable_incoming_video = control.disable_incoming_video;
+					sink_wants_dirty = true;
+					let users: Vec<u64> = receivers.users().collect();
+					if disable_incoming_video {
+						for user in users {
+							if let Some(decoder) = &decoder { remove_decoder(decoder, user); }
+							receivers.clear_user_buffers(user);
+						}
+					} else if was_disabled {
+						for user in users {
+							if !control.disabled_video_users.contains(&user) {
+								receivers.require_keyframe(user);
+							}
+						}
+						next_pli = now;
+					}
+				}
+				if control.disabled_video_users != disabled_video {
+					let previous = disabled_video;
+					disabled_video = control.disabled_video_users;
+					sink_wants_dirty = true;
+					for user in disabled_video {
+						if user != 0 && !previous.contains(&user) {
+							if let Some(decoder) = &decoder { remove_decoder(decoder, user); }
+							receivers.clear_user_buffers(user);
+						}
+					}
+					let mut reenabled = false;
+					for user in previous {
+						if user != 0 && !disabled_video.contains(&user) && !disable_incoming_video {
+							receivers.require_keyframe(user);
+							reenabled = true;
+						}
+					}
+					if reenabled {
+						next_pli = now;
+					}
+				}
+				if !stage && decoder.is_some() && encryption.is_some() && probing.is_none() && !resuming
+					&& sink_wants_dirty && now >= next_call_sink_wants
+				{
+					let desired = call_sink_wants(disable_incoming_video, &disabled_video, &receivers);
+					if last_call_sink_wants.as_ref() != Some(&desired) {
+						json_send(&mut ws, desired.clone()).await?;
+						metrics.signal(Signal::SinkWantsSent, 1);
+						last_call_sink_wants = Some(desired);
+						next_call_sink_wants = now + Duration::from_millis(100);
+					}
+					sink_wants_dirty = false;
+				}
+				watch.tick_filtered(&mut metrics,&mut receivers,decoder.as_ref(),now,|user| disable_incoming_video || disabled_video.contains(&user));
 				if let Some(decoder)=&decoder && let Ok(mut failures)=decoder.counters.failures.lock() {
 					for (user,error) in failures.drain(..) {receivers.remove(user);remove_decoder(decoder,user);emit(Status::RemoteVideoFailed{user,error}).map_err(|_|"Call interface closed")?;}
 				}
+				if enabled && !disable_incoming_video && decoder.is_some()
+					&& let Some(crypto)=encryption.as_mut()
+					&& let Some(socket)=&udp
+				{
+					for (media, seqs) in receivers.due_nacks(now.into_std(), |user| disabled_video.contains(&user)) {
+						if let Some((header, body)) = nack(ssrc, media, &seqs) {
+							udp_failures.send(socket, &crypto.seal_rtcp(&header, &body)?, "Voice RTCP send failed")?;
+						}
+					}
+				}
 				// Lost or stalled pictures stay frozen until the sender refreshes; ask twice a second at most.
 				if enabled && now>=next_pli && let Some(lost)=&lost && let Some(crypto)=encryption.as_mut() && let Some(socket)=&udp {
-					receivers.absorb(lost);
-					let requests:Vec<u32>=receivers.keyframe_requests().collect();
+					if let Ok(mut lost) = lost.try_lock() {
+						for user in lost.drain(..) {
+							if !disable_incoming_video && !disabled_video.contains(&user) {
+								receivers.require_keyframe(user);
+							}
+						}
+					}
+					let requests:Vec<u32>=if disable_incoming_video {
+						Vec::new()
+					} else {
+						receivers.keyframe_requests()
+							.filter(|&media| receivers.user(media).is_some_and(|user| !disabled_video.contains(&user)))
+							.collect()
+					};
 					metrics.video(Video::PliSent,requests.len() as u64);
 					for media in requests {let (header,body)=pli(ssrc,media);udp_failures.send(socket,&crypto.seal_rtcp(&header,&body)?,"Voice RTCP send failed")?;}
 					next_pli=now+Duration::from_millis(500);
 				}
-				let control=*controls.borrow();
 				let camera_enabled=enabled && (stage || (dave.pending.is_none() && dave.session.is_ready())) && camera.is_some() && udp.is_some() && video.available() && control.camera!=0 && (!stage || control.stage_speaker);
 				video.set_generation(control.camera);
 				video.set_ready(camera_enabled);
@@ -747,22 +853,6 @@ async fn run_inner(
 					sequence=sequence.wrapping_add(1);
 					if !active && silence==0 {json_send(&mut ws,json!({"op":5,"d":{"speaking":0,"delay":0,"ssrc":ssrc}})).await?;speaking=false;speaking_flags=0;}
 					if active {silence=0;}
-				}
-				if control.disabled_video_users != disabled_video {
-					if let Some(decoder) = &decoder {
-						for user in control.disabled_video_users {
-							if user != 0 && !disabled_video.contains(&user) {
-								remove_decoder(decoder, user);
-								receivers.require_keyframe(user);
-							}
-						}
-					}
-					for user in disabled_video {
-						if user != 0 && !control.disabled_video_users.contains(&user) {
-							receivers.require_keyframe(user);
-						}
-					}
-					disabled_video = control.disabled_video_users;
 				}
 				timestamp=timestamp.wrapping_add(960);
 				let mut drops = 0;
@@ -848,24 +938,42 @@ async fn run_inner(
 					}
 					continue;
 				}
+				// Drop incoming camera video packets before AEAD decryption when globally disabled.
+				if disable_incoming_video
+					&& length >= 2
+					&& (packet[0] >> 6) == 2
+					&& matches!(packet[1] & 0x7f, 101 | 102 | 103 | 104 | 109 | 110)
+				{
+					continue;
+				}
 				let start = metrics.start();
 				let Some(mut rtp)=crypto.open(&packet[..length]) else{metrics.video(Video::OpenFailed,1);continue;};
-				if matches!(rtp.payload_type,102|104|110) {metrics.video(Video::Rtx,1);let Some((media,sequence))=receivers.restore_rtx(rtp.ssrc,&mut rtp.payload) else{continue;};rtp.ssrc=media;rtp.sequence=sequence;rtp.payload_type-=1;}
+				if matches!(rtp.payload_type,102|104|110) {
+					if disable_incoming_video || receivers.rtx_user(rtp.ssrc).is_some_and(|u| disabled_video.contains(&u)) {
+						continue;
+					}
+					metrics.video(Video::Rtx,1);
+					let Some((media,sequence))=receivers.restore_rtx(rtp.ssrc,&mut rtp.payload) else{continue;};
+					rtp.ssrc=media;rtp.sequence=sequence;rtp.payload_type-=1;
+				}
 				if matches!(rtp.payload_type,101|103|109) {
+					if disable_incoming_video || receivers.user(rtp.ssrc).is_some_and(|u| disabled_video.contains(&u)) {
+						continue;
+					}
 					metrics.video(Video::Packets,1);
 					let Some(decoder)=&decoder else{continue;};
 					if !stage && !dave.ready {metrics.video(Video::NotReady,1);continue;}
 					let codec=receive_codec(rtp.payload_type).expect("video payload");
 					connection.received_video_codec=Some(codec);
 					let Some((user,frame))=receivers.push_codec(rtp.ssrc,rtp.sequence,rtp.timestamp,rtp.marker,&rtp.payload,codec) else{continue;};
-					if disabled_video.contains(&user) {receivers.require_keyframe(user);continue;}
+					if disable_incoming_video || disabled_video.contains(&user) {continue;}
 					if !stage && !dave.contains(user) {metrics.video(Video::NotReady,1);continue;}
 					let Ok(data)=(if stage {Ok(frame)}else{dave.session.decrypt(user,davey::MediaType::VIDEO,&frame)}) else{receivers.require_keyframe(user);metrics.video(Video::DecryptFailed,1);continue;};
 					let Ok(data)=crate::video::prepare_received(data,codec) else{if let Some(error)=malformed_video(&mut receivers,decoder,user){emit(Status::RemoteVideoFailed{user,error}).map_err(|_|"Call interface closed")?;}metrics.video(Video::Rejected,1);continue;};
 					let keyframe=crate::video::is_keyframe_for_codec(&data,codec);
 					if keyframe {metrics.video(Video::Keyframes,1);metrics.video(Video::KeyframesWithoutParams,u64::from(!crate::video::has_parameter_sets_for_codec(&data,codec)));}
 					if !receivers.accept(user,keyframe) {metrics.video(Video::Gated,1);continue;}
-					match admit(decoder,Encoded{user,data,keyframe,codec,timestamp:rtp.timestamp})? {
+					match admit(decoder,Encoded{ssrc:rtp.ssrc,user,data,keyframe,codec,timestamp:rtp.timestamp})? {
 						Admission::Queued => receivers.admitted(user),
 						Admission::Congested => {receivers.queue_drop(user);receivers.require_keyframe(user);metrics.video(Video::QueueFull,1);},
 						Admission::Malformed => {if let Some(error)=malformed_video(&mut receivers,decoder,user){emit(Status::RemoteVideoFailed{user,error}).map_err(|_|"Call interface closed")?;}metrics.video(Video::Rejected,1);},
@@ -940,6 +1048,9 @@ async fn run_inner(
 								video.negotiated=video_negotiated(data,outgoing_codec);
 								if camera.is_some(){emit(Status::CameraAvailable(video.available())).map_err(|_|"Call interface closed")?;}
 								if !stage {send(&mut ws,Message::Binary(dave.key_package()?.into())).await?;}
+								last_call_sink_wants = None;
+								sink_wants_dirty = !stage && decoder.is_some();
+								next_call_sink_wants = Instant::now();
 								emit(Status::TransportReady).map_err(|_|"Call interface closed")?;
 								emit(Status::Securing).map_err(|_|"Call interface closed")?;
 							},
@@ -979,6 +1090,7 @@ async fn run_inner(
 							},
 							13=>{
 								let user=id(data,"user_id")?;mixer.remove(user);receivers.remove(user);if let Some(decoder)=decoder.as_ref(){remove_decoder(decoder,user);}
+								if !stage && decoder.is_some() {sink_wants_dirty = true;}
 								if stage {stage_sources.retain(|id|*id!=user);continue;}
 								let was_group_member=dave.is_group_member(user);
 								let was_ready=dave.ready;
@@ -1058,6 +1170,9 @@ async fn run_inner(
 								json_send(&mut ws,json!({"op":5,"d":{"speaking":0,"delay":0,"ssrc":ssrc}})).await?;
 								speaking=false;silence=0;
 								resuming=false;
+								last_call_sink_wants = None;
+								sink_wants_dirty = !stage && decoder.is_some();
+								next_call_sink_wants = Instant::now();
 							},
 							12=>{
 								let user=id(data,"user_id")?;
@@ -1065,7 +1180,14 @@ async fn run_inner(
 									// Audience source metadata does not allocate audio decoders. Stage
 									// audio is admitted only by an active speaking announcement above.
 									if !stage && let Some(value)=data["audio_ssrc"].as_u64().and_then(|v|u32::try_from(v).ok()) {mixer.announce(user,value)?;}
-									if let Some(decoder) = decoder.as_ref() {announce_video(&mut receivers,decoder,user,data)?;}
+									if let Some(decoder) = decoder.as_ref() {
+										announce_video(&mut receivers,decoder,user,data)?;
+										if disable_incoming_video || disabled_video.contains(&user) {
+											receivers.clear_keyframe_request(user);
+											remove_decoder(decoder, user);
+										}
+										if !stage {sink_wants_dirty = true;}
+									}
 								}
 							},
 							14..=20=>{},
@@ -1295,12 +1417,24 @@ impl VideoWatch {
 
 	/// Returns true while any announced sender is stalled. Progress from another sender
 	/// cannot hide its stall; only that user's current lifetime resets its picture deadline.
+	#[cfg(test)]
 	fn tick(
 		&mut self,
 		metrics: &mut crate::diagnostics::Metrics,
 		receivers: &mut Receivers,
 		decoder: Option<&DecoderQueue>,
 		now: Instant,
+	) -> bool {
+		self.tick_filtered(metrics, receivers, decoder, now, |_| false)
+	}
+
+	fn tick_filtered(
+		&mut self,
+		metrics: &mut crate::diagnostics::Metrics,
+		receivers: &mut Receivers,
+		decoder: Option<&DecoderQueue>,
+		now: Instant,
+		mut is_disabled: impl FnMut(u64) -> bool,
 	) -> bool {
 		let stats = receivers.take_stats();
 		metrics.video(Video::UnknownSsrc, stats.unknown_ssrc);
@@ -1337,9 +1471,13 @@ impl VideoWatch {
 			self.sources.clear();
 			return false;
 		}
-		self.sources
-			.retain(|source| receivers.users().any(|user| user == source.user));
+		self.sources.retain(|source| {
+			!is_disabled(source.user) && receivers.users().any(|user| user == source.user)
+		});
 		for user in receivers.users() {
+			if is_disabled(user) {
+				continue;
+			}
 			let lifetime = decoder.source_lifetime(user);
 			let pictures = lifetime
 				.as_ref()
@@ -1367,6 +1505,9 @@ impl VideoWatch {
 		// A clean stop leaves nothing marked lost, so only elapsed time can reveal it.
 		let mut stalled = false;
 		for source in &self.sources {
+			if is_disabled(source.user) {
+				continue;
+			}
 			let gap = now.saturating_duration_since(source.last_picture_at);
 			if source.pictures > 0 {
 				metrics.video_max(
@@ -1566,6 +1707,7 @@ pub async fn run_stream(
 			None,
 			None,
 			true,
+			None,
 			emit,
 			url,
 			false,
@@ -1605,6 +1747,30 @@ pub async fn watch_stream_with_hardware(
 	prefer_hardware: bool,
 	emit: impl Fn(Status) -> Result<(), ()> + Send + 'static,
 ) -> Result<(), &'static str> {
+	watch_stream_controlled(
+		credentials,
+		identity,
+		sink,
+		audio,
+		adapter,
+		prefer_hardware,
+		None,
+		emit,
+	)
+	.await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn watch_stream_controlled(
+	credentials: VoiceConnection,
+	identity: Arc<Identity>,
+	sink: VideoSink,
+	audio: Option<SyncSender<Frame>>,
+	adapter: Option<model::VideoAdapter>,
+	prefer_hardware: bool,
+	paused: Option<Arc<AtomicBool>>,
+	emit: impl Fn(Status) -> Result<(), ()> + Send + 'static,
+) -> Result<(), &'static str> {
 	let url = endpoint(&credentials.endpoint)?;
 	crate::timer::isolated("serein-watch", move || {
 		run_stream_inner(
@@ -1615,6 +1781,7 @@ pub async fn watch_stream_with_hardware(
 			audio,
 			adapter,
 			prefer_hardware,
+			paused,
 			emit,
 			url,
 			false,
@@ -1631,6 +1798,7 @@ async fn run_stream_inner(
 	audio: Option<SyncSender<Frame>>,
 	adapter: Option<model::VideoAdapter>,
 	prefer_hardware: bool,
+	paused: Option<Arc<AtomicBool>>,
 	emit: impl Fn(Status) -> Result<(), ()>,
 	url: String,
 	local_test: bool,
@@ -1651,13 +1819,20 @@ async fn run_stream_inner(
 	let timing = Arc::new(crate::stream_sync::StreamSync::default());
 	let sink = sink.map(|sink| {
 		let timing = timing.clone();
-		Arc::new(move |frame: crate::RemoteFrame<'_>| {
-			if frame
-				.picture
-				.timestamp()
-				.is_some_and(|timestamp| !timing.present(frame.user, timestamp))
-			{
-				return;
+		Arc::new(move |mut frame: crate::RemoteFrame<'_>| {
+			if let Some(timestamp) = frame.picture.timestamp() {
+				let (generation, plan) = timing.plan_presentation(frame.user, timestamp);
+				match plan {
+					crate::stream_sync::Presentation::Drop => return,
+					crate::stream_sync::Presentation::Now => {
+						frame.present_at = None;
+						frame.sync_generation = generation;
+					}
+					crate::stream_sync::Presentation::At(deadline) => {
+						frame.present_at = Some(deadline);
+						frame.sync_generation = generation;
+					}
+				}
 			}
 			sink(frame);
 		}) as VideoSink
@@ -1796,6 +1971,7 @@ async fn run_stream_inner(
 	let mut tick = tokio::time::interval(Duration::from_millis(20));
 	tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 	let mut sync_secure = false;
+	let mut was_paused = false;
 	loop {
 		let current_secure = dave.ready && dave.session.is_ready() && !dave.transitioning();
 		if sync_secure && !current_secure {
@@ -1935,7 +2111,9 @@ async fn run_stream_inner(
 					} else {
 						json_send(&mut ws,json!({"op":12,"d":{"audio_ssrc":audio_ssrc,"video_ssrc":0,"rtx_ssrc":0,"streams":[]}})).await?;
 						metrics.signal(Signal::SubscribeSent,1);
-						json_send(&mut ws,json!({"op":15,"d":{"any":100}})).await?;
+						let initially_paused = paused.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire));
+						was_paused = initially_paused;
+						json_send(&mut ws,json!({"op":15,"d":{"any":if initially_paused { 0 } else { 100 }}})).await?;
 						metrics.signal(Signal::SinkWantsSent,1);
 						next_sink_wants=now+SINK_WANTS_INTERVAL;
 						emit(Status::Ready{privacy_code:dave.session.voice_privacy_code().unwrap_or_default().into()}).map_err(|_|"Stream interface closed")?;
@@ -1967,22 +2145,53 @@ async fn run_stream_inner(
 						let start=metrics.start();
 						if let (Some(frame),_,clock)=mixer.pop_timed() {
 							let dropped=audio.try_send(frame).is_err();
-							if !dropped { if let Some((user,timestamp))=clock { timing.audio(user,timestamp,now.into_std()); } else { timing.mixed_audio(); } }
+							if !dropped { if let Some((user,timestamp))=clock { timing.audio(user,timestamp,now.into_std()+PLAYOUT_OFFSET); } else { timing.mixed_audio(); } }
 							metrics.finish(crate::diagnostics::Stage::Mix,start);
 							metrics.poll(false,u64::from(dropped),false,0);
 						}
 					} else {mixer.clear();timing.reset();}
 				}
-				let stalled=watch.tick(&mut metrics,&mut receivers,decoder.as_ref(),now);
+				let is_paused = video.is_none() && paused.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire));
+				if is_paused != was_paused {
+					was_paused = is_paused;
+					let users: Vec<u64> = receivers.users().collect();
+					if is_paused {
+						for user in users {
+							if let Some(decoder) = &decoder { remove_decoder(decoder, user); }
+							receivers.clear_user_buffers(user);
+						}
+					} else {
+						for user in users {
+							receivers.require_keyframe(user);
+						}
+						next_pli = now;
+					}
+					if secure && announced && video.is_none() {
+						json_send(&mut ws,json!({"op":15,"d":{"any":if is_paused { 0 } else { 100 }}})).await?;
+						metrics.signal(Signal::SinkWantsSent,1);
+						next_sink_wants=now+SINK_WANTS_INTERVAL;
+					}
+				}
+				let stalled=watch.tick_filtered(&mut metrics,&mut receivers,decoder.as_ref(),now,|_| is_paused);
 				if let Some(decoder)=&decoder && let Ok(mut failures)=decoder.counters.failures.lock() && let Some((_,error))=failures.pop() {return Err(error);}
 				// A viewer's subscription lapses silently and video stops with no loss to
 				// observe; refresh the sink wants while watching, and sooner while stalled.
 				if secure && announced && video.is_none() && now>=next_sink_wants {
-					json_send(&mut ws,json!({"op":15,"d":{"any":100}})).await?;
+					json_send(&mut ws,json!({"op":15,"d":{"any":if is_paused { 0 } else { 100 }}})).await?;
 					metrics.signal(Signal::SinkWantsSent,1);
-					next_sink_wants=now+if stalled {SINK_WANTS_STALLED_INTERVAL} else {SINK_WANTS_INTERVAL};
+					next_sink_wants=now+if stalled && !is_paused {SINK_WANTS_STALLED_INTERVAL} else {SINK_WANTS_INTERVAL};
 				}
-				if secure && now>=next_pli && let Some(lost)=&lost && let Some(crypto)=encryption.as_mut() && let Some(socket)=&udp {
+				if secure && !is_paused && decoder.is_some()
+					&& let Some(crypto)=encryption.as_mut()
+					&& let Some(socket)=&udp
+				{
+					for (media, seqs) in receivers.due_nacks(now.into_std(), |_| false) {
+						if let Some((header, body)) = nack(audio_ssrc, media, &seqs) {
+							udp_failures.send(socket, &crypto.seal_rtcp(&header, &body)?, "Stream RTCP send failed")?;
+						}
+					}
+				}
+				if secure && !is_paused && now>=next_pli && let Some(lost)=&lost && let Some(crypto)=encryption.as_mut() && let Some(socket)=&udp {
 					receivers.absorb(lost);
 					let requests:Vec<u32>=receivers.keyframe_requests().collect();
 					metrics.video(Video::PliSent,requests.len() as u64);
@@ -2075,6 +2284,15 @@ async fn run_stream_inner(
 					}
 					continue;
 				}
+				// Drop incoming stream video RTP early while locally paused.
+				if video.is_none()
+					&& (was_paused || paused.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire)))
+					&& length >= 2
+					&& (packet[0] >> 6) == 2
+					&& matches!(packet[1] & 0x7f, 101 | 102 | 103 | 104 | 109 | 110)
+				{
+					continue;
+				}
 				let Some(mut rtp)=crypto.open(&packet[..length]) else {metrics.video(Video::OpenFailed,1);continue;};
 				if matches!(rtp.payload_type,102|104|110) {metrics.video(Video::Rtx,1);let Some((media,sequence))=receivers.restore_rtx(rtp.ssrc,&mut rtp.payload) else{continue;};rtp.ssrc=media;rtp.sequence=sequence;rtp.payload_type-=1;}
 				if matches!(rtp.payload_type,101|103|109) {metrics.video(Video::Packets,1);}
@@ -2102,7 +2320,7 @@ async fn run_stream_inner(
 					let keyframe=crate::video::is_keyframe_for_codec(&data,codec);
 				if keyframe {metrics.video(Video::Keyframes,1);metrics.video(Video::KeyframesWithoutParams,u64::from(!crate::video::has_parameter_sets_for_codec(&data,codec)));}
 				if !receivers.accept(user,keyframe) {metrics.video(Video::Gated,1);continue;}
-				match admit(decoder,Encoded{user,data,keyframe,codec,timestamp:rtp.timestamp})? {
+				match admit(decoder,Encoded{ssrc:rtp.ssrc,user,data,keyframe,codec,timestamp:rtp.timestamp})? {
 					Admission::Queued => {receivers.admitted(user);metrics.finish(crate::diagnostics::Stage::VideoReceive,start);},
 					Admission::Congested => {receivers.queue_drop(user);receivers.require_keyframe(user);metrics.video(Video::QueueFull,1);},
 					Admission::Malformed => {if let Some(error)=malformed_video(&mut receivers,decoder,user){return Err(error);}metrics.video(Video::Rejected,1);},
@@ -4722,6 +4940,71 @@ mod tests {
 				.unwrap()
 				.unwrap(),
 			Ok(())
+		);
+	}
+
+	#[test]
+	fn call_sink_wants_encodes_global_per_user_and_enabled_states() {
+		let mut receivers = Receivers::default();
+		receivers.announce(42, 1111).unwrap();
+		receivers.announce(42, 2222).unwrap();
+		receivers.announce(99, 3333).unwrap();
+		let none = [0u64; 64];
+		assert_eq!(
+			call_sink_wants(true, &none, &receivers),
+			json!({"op": 15, "d": {"any": 0}})
+		);
+		assert_eq!(
+			call_sink_wants(false, &none, &receivers),
+			json!({"op": 15, "d": {"any": 100}})
+		);
+		let mut disabled = [0u64; 64];
+		disabled[0] = 42;
+		assert_eq!(
+			call_sink_wants(false, &disabled, &receivers),
+			json!({"op": 15, "d": {"any": 100, "1111": 0, "2222": 0}})
+		);
+	}
+
+	#[test]
+	fn video_watch_tick_filtered_suppresses_pli_for_disabled_users() {
+		let mut receivers = Receivers::default();
+		receivers.announce(42, 1111).unwrap();
+		receivers.clear_keyframe_request(42);
+		let (decoder, _lost) = crate::video_receive::spawn_decoder(Arc::new(|_| {})).unwrap();
+		let mut watch = VideoWatch::new();
+		let mut metrics = crate::diagnostics::Metrics::new(crate::diagnostics::Scope::Transport);
+		let start = Instant::now();
+		assert!(
+			!watch.tick_filtered(&mut metrics, &mut receivers, Some(&decoder), start, |u| u
+				== 42)
+		);
+		// Even after VIDEO_STALL elapses, a disabled camera must never trigger a PLI request.
+		let later = start + Duration::from_secs(5);
+		assert!(
+			!watch.tick_filtered(&mut metrics, &mut receivers, Some(&decoder), later, |u| u
+				== 42)
+		);
+		assert!(receivers.keyframe_requests().next().is_none());
+		// Once re-enabled, VideoWatch tracks the user from a fresh stall window and then triggers PLI.
+		let reenabled = later + Duration::from_secs(2);
+		assert!(!watch.tick_filtered(
+			&mut metrics,
+			&mut receivers,
+			Some(&decoder),
+			reenabled,
+			|_| false
+		));
+		assert!(watch.tick_filtered(
+			&mut metrics,
+			&mut receivers,
+			Some(&decoder),
+			reenabled + Duration::from_secs(2),
+			|_| false
+		));
+		assert_eq!(
+			receivers.keyframe_requests().collect::<Vec<_>>(),
+			vec![1111]
 		);
 	}
 }

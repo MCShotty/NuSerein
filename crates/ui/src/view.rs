@@ -423,6 +423,7 @@ impl MessagingUi {
 						let next = !call.camera;
 						let allowed = !next
 							|| (!state.demo
+								&& !self.disable_local_camera
 								&& self.voice_camera_available
 								&& state.can_camera(call.channel));
 						if allowed && let Some(command) = state.set_call_camera(next) {
