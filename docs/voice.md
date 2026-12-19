@@ -1446,3 +1446,25 @@ remaining tile rather than permanently truncating the roster to the first row.
 Existing explicit join/answer/recipient-ring, bounded group membership, mute/deafen,
 per-user levels and encrypted readiness remain the admission path. Physical calls,
 portal capture, output routing and official-client interoperability remain unverified.
+
+## Stream playback overhaul, floating mini-player default, and camera disable
+
+- **Native NV12/I420 live decode:** Live incoming video (`serein_decode_open`) preserves native
+  8-bit NV12/I420 planes instead of running CPU `sws_scale` RGBA conversion, feeding the existing
+  `gpu_video` YUV shader (while attachment video `serein_media_open` retains RGBA output).
+- **RTP recovery & presentation pacing:** Video RTP reassembly expands the bounded pending
+  reorder window to 256 packets / 1 MiB, realigns sequence tracking when a newer picture supersedes
+  a partial frame so recovery keyframes are not discarded, and emits rate-limited encrypted RFC
+  4585 Generic NACK packets alongside simulcast active-SSRC PLI requests. `StreamSync` now computes
+  non-blocking presentation timestamps paired with a bounded 4-frame / 16 MiB desktop presentation
+  FIFO and double-buffered GPU texture upload so the decoder worker never sleeps on A/V sync.
+- **Floating mini-player (PiP) off by default:** `auto_voice_pip` defaults to `false`, so switching
+  channels during a call does not open an in-app floating overlay unless explicitly enabled in
+  Settings → Voice & Video → Camera or opened manually via the sidebar voice card. Detached OS
+  popout windows keep video playback alive when the main window is minimized.
+- **Camera disabling:** Persisted **Disable incoming cameras** (`op: 15` `{"any": 0}` on the call
+  transport, early RTP drop, decoder teardown, zero PLI spam) disables remote call cameras without
+  interrupting watched Go Live streams. Persisted **Disable local camera** gates every local camera
+  entry point and settings preview. Unofficial protocol behavior (`op: 15`, `STREAM_UPDATE`,
+  receiver Generic NACK) and live playback remain owner-verified.
+

@@ -26,11 +26,10 @@ legal disclaimer applies. The license file is staged in both packages as
 One repository-drawn glyph, `thread.svg` (four slanted round-capped bars on the same 256-unit
 grid), marks threads; it is rasterized with the Phosphor set and carries no upstream license.
 
-- `atlas.png`: 512×896 indexed PNG with alpha (decodes to RGBA), 26,748 bytes after
-  `oxipng -o max --strip all`.
-  SHA-256 `f5be640301e64416c9fc1ebc4cf688e26befa3e9169f99efbf6103bf50473ae6`.
+- `atlas.png`: 512×896 RGBA PNG, 54,707 bytes.
+  SHA-256 `bcb5ba3c590bcd1d87318712a9e1416ed65f6ed34d4936d0e1bc50fc93a3e8e8`.
 - `index.tsv`: icon name, tab, zero-based cell; SHA-256
-  `5fa46e979b219948cb53a0157e73ffb6befd2e87b66d33de859165c0d2f77273`.
+  `70091a41c2457bae6207e6cdfcc87faa350fb38c99bf95aa9989f9b66f56e8ca`.
 
 Every upstream SVG's SHA-256 is pinned in `tools/generate-icons.py`, which refuses to build
 from mismatching files. Regenerate from the repository root:
@@ -58,6 +57,11 @@ The Bookmarks glyph is unmodified Phosphor `bookmark-simple-fill.svg`, fetched f
 pinned 2.1.1 package on December 2, 2026. It is appended after the Simple Icons marks (cell 107)
 so every earlier cell index stays stable; the regeneration kept the Inkscape-rendered
 `serein-mark` cell from the previous atlas pixel-for-pixel, and every other cell is unchanged.
+
+The stream mute, pause, resume, and exit-fullscreen glyphs (`speaker-slash-fill.svg`,
+`pause-fill.svg`, `play-fill.svg`, and `corners-in-bold.svg`) are unmodified Phosphor 2.1.1 SVGs
+appended into cells 108..=111 of the existing 8×14 atlas while preserving cells 0..=107
+pixel-for-pixel.
 
 The `serein-mark` cell is our own artwork, not an upstream icon: it is the solid silhouette of
 the NuSerein Signal N and waveform from `assets/brand/serein-mark.svg`, sized to match

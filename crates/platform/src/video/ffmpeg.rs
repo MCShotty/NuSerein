@@ -144,6 +144,13 @@ impl Picture {
 					.checked_mul(2)
 					.and_then(|bytes| bytes.checked_add(chroma?))
 			}
+			2 | 3 => {
+				let chroma = (self.width as usize)
+					.div_ceil(2)
+					.checked_mul((self.height as usize).div_ceil(2))
+					.and_then(|bytes| bytes.checked_mul(2));
+				chroma.and_then(|bytes| pixels.checked_add(bytes))
+			}
 			_ => return Err(super::UNSUPPORTED),
 		};
 		if self.hdr()
@@ -158,6 +165,7 @@ impl Picture {
 			|| pixels > MAX_PIXELS
 			|| expected != Some(self.bytes)
 			|| !(8..=10).contains(&self.depth)
+			|| (matches!(self.format, 2 | 3) && self.depth != 8)
 			|| !matches!(self.rotation, 0 | 90 | 180 | 270)
 			|| self.full_range > 1
 			|| self.chroma_location > 6

@@ -267,19 +267,15 @@ impl MessagingUi {
 				volume_percent,
 				muted,
 			} => {
-				if state
-					.voice
-					.active
-					.as_ref()
-					.is_none_or(|call| call.watching.is_none())
-				{
+				let Some(streamer) = state.voice.active.as_ref().and_then(|call| call.watching)
+				else {
 					return Err("There is no watched stream".into());
-				}
+				};
 				if let Some(volume) = volume_percent {
-					self.voice_stream_volume = Some(volume);
+					self.set_voice_stream_volume_for(streamer, volume);
 				}
 				if let Some(muted) = muted {
-					self.voice_stream_muted = muted;
+					self.set_voice_stream_muted_for(streamer, muted);
 				}
 			}
 			AppAction::OpenAttachmentPicker { channel_id } => {

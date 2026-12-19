@@ -105,6 +105,9 @@ impl Settings {
 				.take(256)
 				.map(|id| id.0)
 				.collect(),
+			auto_voice_pip: ui.voice_auto_pip,
+			disable_incoming_cameras: ui.disable_incoming_cameras,
+			disable_local_camera: ui.disable_local_camera,
 		};
 		if value != self.current {
 			self.state.touched = true;
@@ -180,6 +183,9 @@ impl Settings {
 			.filter(|id| *id != 0)
 			.map(model::Id)
 			.collect();
+		ui.voice_auto_pip = value.auto_voice_pip;
+		ui.disable_incoming_cameras = value.disable_incoming_cameras;
+		ui.disable_local_camera = value.disable_local_camera;
 		ui::design::apply_appearance(&ui.appearance);
 		ui::local_time::set_format(ui.time_format, ui.language);
 		ui::local_time::set_timezone(&ui.time_zone);

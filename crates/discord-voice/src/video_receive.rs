@@ -33,6 +33,10 @@ const MAX_DECODE_AGE: Duration = Duration::from_millis(150);
 pub struct RemoteFrame<'a> {
 	pub user: u64,
 	pub picture: RemotePicture<'a>,
+	/// Optional audio-correlated presentation deadline from `StreamSync::plan_presentation`.
+	pub present_at: Option<Instant>,
+	/// Clock generation under which `present_at` was computed; changes invalidate queued frames.
+	pub sync_generation: u64,
 }
 
 pub enum RemotePicture<'a> {
@@ -58,11 +62,37 @@ impl<'a> RemotePicture<'a> {
 			Self::Ffmpeg { picture, data }
 				if !picture.hdr() && picture.validate().is_ok() && data.len() == picture.bytes =>
 			{
+				let layout = match picture.format {
+					0 => platform::video::Layout::Rgba,
+					2 => platform::video::Layout::Nv12,
+					3 => platform::video::Layout::I420,
+					_ => return None,
+				};
+				let full_range = picture.full_range != 0;
+				let color = match picture.matrix {
+					1 => platform::video::Color {
+						matrix: platform::video::Matrix::Bt709,
+						full_range,
+					},
+					5 | 6 => platform::video::Color {
+						matrix: platform::video::Matrix::Bt601,
+						full_range,
+					},
+					7 => platform::video::Color {
+						matrix: platform::video::Matrix::Smpte240m,
+						full_range,
+					},
+					9 | 10 => platform::video::Color {
+						matrix: platform::video::Matrix::Bt2020,
+						full_range,
+					},
+					_ => platform::video::Color::untagged(picture.height, full_range),
+				};
 				Some(platform::video::Picture {
 					width: picture.width,
 					height: picture.height,
-					layout: platform::video::Layout::Rgba,
-					color: platform::video::Color::WEBRTC,
+					layout,
+					color,
 					rotation: picture.rotation as u16,
 					data,
 				})
@@ -176,6 +206,7 @@ pub(crate) struct DecoderCounters {
 
 /// A cleartext Annex-B access unit handed to the decoder thread.
 pub(crate) struct Encoded {
+	pub ssrc: u32,
 	pub timestamp: u32,
 	pub codec: model::voice_settings::VideoCodec,
 	pub user: u64,
@@ -240,6 +271,11 @@ pub(crate) fn is_keyframe(frame: &[u8]) -> bool {
 	}
 	false
 }
+
+const MAX_PENDING_PACKETS: usize = 256;
+const MAX_PENDING_BYTES: usize = 1024 * 1024;
+const MAX_PENDING_DISTANCE: u16 = 256;
+const MAX_RETAINED_FRAME_CAPACITY: usize = 512 * 1024;
 
 /// Reassembles RTP payloads of one SSRC into Annex-B access units (single NAL, STAP-A, FU-A).
 #[derive(Default)]
@@ -315,16 +351,17 @@ impl Assembler {
 				if self.pending.iter().any(|(seq, _, _)| *seq == sequence) {
 					return None;
 				}
-				if distance < 128
-					&& self.pending.len() < 128
+				if distance < MAX_PENDING_DISTANCE
+					&& self.pending.len() < MAX_PENDING_PACKETS
 					&& payload.len() <= 4096
-					&& self.pending_bytes + payload.len() <= 256 * 1024
+					&& self.pending_bytes + payload.len() <= MAX_PENDING_BYTES
 				{
 					self.pending_bytes += payload.len();
 					self.pending_timestamp = Some(timestamp);
 					self.pending.push((sequence, marker, payload.to_vec()));
 					return None;
 				}
+				self.lost = true;
 				self.clear_pending();
 			}
 		}
@@ -363,10 +400,17 @@ impl Assembler {
 		payload: &[u8],
 	) -> Option<Vec<u8>> {
 		if self.started && timestamp != self.timestamp {
-			// A new picture started before the previous marker arrived: drop the partial one.
+			// Ignore late packets from an older wrapped RTP timestamp.
+			if (timestamp.wrapping_sub(self.timestamp) as i32) < 0 {
+				return None;
+			}
+			// A new picture started before the previous marker arrived: drop the partial one
+			// and realign sequence tracking so a recovery keyframe starting at `sequence` is
+			// assembled intact instead of being marked broken.
 			self.lost = true;
 			self.reset_frame();
 			self.timestamp = timestamp;
+			self.next_sequence = Some(sequence);
 		}
 		if !self.started {
 			self.started = true;
@@ -395,7 +439,7 @@ impl Assembler {
 	}
 	fn reset_frame(&mut self) {
 		self.frame.clear();
-		if self.frame.capacity() > 256 * 1024 {
+		if self.frame.capacity() > MAX_RETAINED_FRAME_CAPACITY {
 			self.frame = Vec::new();
 		}
 		self.fragmenting = false;
@@ -630,13 +674,106 @@ impl Assembler {
 	}
 }
 
+const MAX_NACK_MISSING: usize = 64;
+const MAX_NACK_FCIS: usize = 16;
+const NACK_JUMP_RESET: u16 = 256;
+const NACK_INITIAL_DELAY: Duration = Duration::from_millis(10);
+const NACK_RETRY_INTERVAL: Duration = Duration::from_millis(25);
+const NACK_MAX_RETRIES: u8 = 3;
+const NACK_EXPIRY: Duration = Duration::from_millis(200);
+
+struct MissingSeq {
+	seq: u16,
+	detected_at: Instant,
+	next_send: Instant,
+	retries: u8,
+}
+
+#[derive(Default)]
+struct NackTracker {
+	highest: Option<u16>,
+	missing: Vec<MissingSeq>,
+}
+
+impl NackTracker {
+	fn clear(&mut self) {
+		self.highest = None;
+		self.missing.clear();
+	}
+	/// Track incoming media RTP sequence numbers (after RTX restoration).
+	/// Returns true on a large forward jump (`>= NACK_JUMP_RESET`), signaling PLI recovery.
+	fn observe(&mut self, seq: u16, now: Instant) -> bool {
+		let Some(highest) = self.highest else {
+			self.highest = Some(seq);
+			return false;
+		};
+		let delta = seq.wrapping_sub(highest);
+		if delta == 0 {
+			return false;
+		}
+		if delta >= 32768 {
+			// Retransmitted or reordered packet arrived; clear it from pending NACKs.
+			self.missing.retain(|entry| entry.seq != seq);
+			return false;
+		}
+		if delta >= NACK_JUMP_RESET {
+			self.missing.clear();
+			self.highest = Some(seq);
+			return true;
+		}
+		for step in 1..delta {
+			let missed = highest.wrapping_add(step);
+			if !self.missing.iter().any(|entry| entry.seq == missed) {
+				if self.missing.len() >= MAX_NACK_MISSING {
+					self.missing.remove(0);
+				}
+				self.missing.push(MissingSeq {
+					seq: missed,
+					detected_at: now,
+					next_send: now + NACK_INITIAL_DELAY,
+					retries: 0,
+				});
+			}
+		}
+		self.highest = Some(seq);
+		false
+	}
+	fn due(&mut self, now: Instant) -> Vec<u16> {
+		self.missing.retain(|entry| {
+			now.saturating_duration_since(entry.detected_at) < NACK_EXPIRY
+				&& entry.retries < NACK_MAX_RETRIES
+		});
+		let mut out = Vec::new();
+		for entry in &mut self.missing {
+			if now >= entry.next_send {
+				entry.retries = entry.retries.saturating_add(1);
+				entry.next_send = now + NACK_RETRY_INTERVAL;
+				out.push(entry.seq);
+			}
+		}
+		out
+	}
+}
+
+struct SourceEntry {
+	ssrc: u32,
+	user: u64,
+	assembler: Assembler,
+	last_packet: Option<Instant>,
+	announced_seq: u64,
+	nack: NackTracker,
+}
+
 /// Remote video SSRC ownership and per-source reassembly for one media transport.
 #[derive(Default)]
 pub(crate) struct Receivers {
-	sources: Vec<(u32, u64, Assembler)>,
+	sources: Vec<SourceEntry>,
+	next_announced: u64,
 	rtx: Vec<(u32, u32)>,
 	/// Users whose decoder lost a reference picture; only a keyframe restarts their video.
 	awaiting_keyframe: Vec<u64>,
+	/// Users that just observed a wire packet-loss gap; gives one-frame malformed grace.
+	recovery_gap: Vec<u64>,
 	/// Consecutive complete, decrypted access units that failed syntax validation.
 	malformed: Vec<(u64, u8)>,
 	/// Depacketizer outcomes since the last `take_stats`, for diagnostics.
@@ -653,8 +790,44 @@ impl Receivers {
 	pub fn user(&self, ssrc: u32) -> Option<u64> {
 		self.sources
 			.iter()
-			.find(|(source, _, _)| *source == ssrc)
-			.map(|(_, user, _)| *user)
+			.find(|entry| entry.ssrc == ssrc)
+			.map(|entry| entry.user)
+	}
+	pub fn rtx_user(&self, rtx_ssrc: u32) -> Option<u64> {
+		let (_, media) = self.rtx.iter().find(|(rtx, _)| *rtx == rtx_ssrc)?;
+		self.user(*media)
+	}
+	pub fn user_ssrcs(&self, user: u64) -> impl Iterator<Item = u32> + '_ {
+		self.sources
+			.iter()
+			.filter(move |entry| entry.user == user)
+			.map(|entry| entry.ssrc)
+	}
+	pub fn has_rtx(&self, media_ssrc: u32) -> bool {
+		self.rtx.iter().any(|(_, media)| *media == media_ssrc)
+	}
+	/// Reset buffers and NACK/keyframe state for a locally disabled user without
+	/// forgetting their announced SSRCs (needed for MEDIA_SINK_WANTS).
+	pub fn clear_user_buffers(&mut self, user: u64) {
+		for entry in &mut self.sources {
+			if entry.user == user {
+				entry.assembler = Assembler {
+					codec: entry.assembler.codec,
+					incoming: std::mem::take(&mut entry.assembler.incoming),
+					complete: entry.assembler.complete,
+					incomplete: entry.assembler.incomplete,
+					queue_drops: entry.assembler.queue_drops,
+					..Default::default()
+				};
+				entry.nack.clear();
+			}
+		}
+		self.awaiting_keyframe.retain(|u| *u != user);
+		self.recovery_gap.retain(|u| *u != user);
+		self.malformed.retain(|(u, _)| *u != user);
+	}
+	pub fn clear_keyframe_request(&mut self, user: u64) {
+		self.awaiting_keyframe.retain(|u| *u != user);
 	}
 	/// Bind an announced video SSRC to a user; zero clears that user's sources.
 	pub fn announce(&mut self, user: u64, ssrc: u32) -> Result<(), &'static str> {
@@ -662,14 +835,20 @@ impl Receivers {
 			self.remove(user);
 			return Ok(());
 		}
-		if let Some(entry) = self.sources.iter_mut().find(|(s, _, _)| *s == ssrc) {
-			if entry.1 != user {
-				let previous = entry.1;
-				entry.1 = user;
-				entry.2 = Assembler::default();
+		self.next_announced = self.next_announced.wrapping_add(1);
+		let announced_seq = self.next_announced;
+		if let Some(entry) = self.sources.iter_mut().find(|entry| entry.ssrc == ssrc) {
+			if entry.user != user {
+				let previous = entry.user;
+				entry.user = user;
+				entry.assembler = Assembler::default();
+				entry.last_packet = None;
+				entry.announced_seq = announced_seq;
+				entry.nack.clear();
 				self.rtx.retain(|(_, media)| *media != ssrc);
-				if !self.sources.iter().any(|(_, owner, _)| *owner == previous) {
+				if !self.sources.iter().any(|entry| entry.user == previous) {
 					self.awaiting_keyframe.retain(|owner| *owner != previous);
+					self.recovery_gap.retain(|owner| *owner != previous);
 					self.admitted(previous);
 				}
 				self.admitted(user);
@@ -680,7 +859,14 @@ impl Receivers {
 		if self.sources.len() >= MAX_SOURCES {
 			return Err("Voice channel announces more video sources than supported");
 		}
-		self.sources.push((ssrc, user, Assembler::default()));
+		self.sources.push(SourceEntry {
+			ssrc,
+			user,
+			assembler: Assembler::default(),
+			last_packet: None,
+			announced_seq,
+			nack: NackTracker::default(),
+		});
 		self.admitted(user);
 		self.require_keyframe(user);
 		Ok(())
@@ -691,17 +877,25 @@ impl Receivers {
 	/// Reconcile a complete stream announcement without resetting unchanged assemblers.
 	pub fn retain_user_sources(&mut self, user: u64, keep: &[u32]) {
 		self.sources
-			.retain(|(ssrc, owner, _)| *owner != user || keep.contains(ssrc));
+			.retain(|entry| entry.user != user || keep.contains(&entry.ssrc));
 		self.rtx
-			.retain(|(_, media)| self.sources.iter().any(|(ssrc, _, _)| ssrc == media));
-		if !self.sources.iter().any(|(_, owner, _)| *owner == user) {
+			.retain(|(_, media)| self.sources.iter().any(|entry| entry.ssrc == *media));
+		if !self.sources.iter().any(|entry| entry.user == user) {
 			self.awaiting_keyframe.retain(|u| *u != user);
+			self.recovery_gap.retain(|u| *u != user);
 			self.admitted(user);
 		}
 	}
 	/// Packet loss, reordering and DAVE failures never count toward a permanent data error.
 	pub fn reject_malformed(&mut self, user: u64) -> Option<&'static str> {
-		if !self.sources.iter().any(|(_, owner, _)| *owner == user) {
+		if !self.sources.iter().any(|entry| entry.user == user) {
+			return None;
+		}
+		if let Some(pos) = self.recovery_gap.iter().position(|u| *u == user) {
+			// A missing-SPS/truncated frame right after wire packet loss triggers PLI
+			// recovery rather than counting toward the 5-strike permanent kick.
+			self.recovery_gap.swap_remove(pos);
+			self.require_keyframe(user);
 			return None;
 		}
 		let count = if let Some((_, count)) = self.malformed.iter_mut().find(|(u, _)| *u == user) {
@@ -722,14 +916,15 @@ impl Receivers {
 	}
 	pub fn admitted(&mut self, user: u64) {
 		self.malformed.retain(|(u, _)| *u != user);
+		self.recovery_gap.retain(|u| *u != user);
 	}
 	pub fn announce_rtx(&mut self, media: u32, rtx: u32) -> Result<(), &'static str> {
 		if media == 0 || rtx == 0 {
 			self.rtx.retain(|(_, source)| *source != media);
 			return Ok(());
 		}
-		if !self.sources.iter().any(|(ssrc, _, _)| *ssrc == media)
-			|| self.sources.iter().any(|(ssrc, _, _)| *ssrc == rtx)
+		if !self.sources.iter().any(|entry| entry.ssrc == media)
+			|| self.sources.iter().any(|entry| entry.ssrc == rtx)
 			|| self
 				.rtx
 				.iter()
@@ -756,7 +951,7 @@ impl Receivers {
 	}
 	/// A dropped or undecodable picture invalidates every later prediction until an IDR.
 	pub fn require_keyframe(&mut self, user: u64) {
-		if self.sources.iter().any(|(_, owner, _)| *owner == user)
+		if self.sources.iter().any(|entry| entry.user == user)
 			&& !self.awaiting_keyframe.contains(&user)
 			&& self.awaiting_keyframe.len() < MAX_SOURCES
 		{
@@ -771,14 +966,36 @@ impl Receivers {
 			}
 		}
 	}
-	/// One video SSRC per user still waiting for a keyframe, for Picture Loss Indications.
+	/// One video SSRC per user still waiting for a keyframe, preferring the most recently
+	/// active simulcast layer for Picture Loss Indications.
 	pub fn keyframe_requests(&self) -> impl Iterator<Item = u32> + '_ {
 		self.awaiting_keyframe.iter().filter_map(|user| {
 			self.sources
 				.iter()
-				.find(|(_, u, _)| u == user)
-				.map(|(ssrc, _, _)| *ssrc)
+				.filter(|entry| entry.user == *user)
+				.max_by_key(|entry| (entry.last_packet, entry.announced_seq))
+				.map(|entry| entry.ssrc)
 		})
+	}
+	/// Collect bounded RFC 4585 Generic NACK batches for RTX-capable sources.
+	pub fn due_nacks(
+		&mut self,
+		now: Instant,
+		mut is_disabled: impl FnMut(u64) -> bool,
+	) -> Vec<(u32, Vec<u16>)> {
+		let rtx = &self.rtx;
+		let mut batches = Vec::new();
+		for entry in &mut self.sources {
+			if is_disabled(entry.user) || !rtx.iter().any(|(_, media)| *media == entry.ssrc) {
+				entry.nack.missing.clear();
+				continue;
+			}
+			let seqs = entry.nack.due(now);
+			if !seqs.is_empty() {
+				batches.push((entry.ssrc, seqs));
+			}
+		}
+		batches
 	}
 	/// Whether any sender still owes this receiver a keyframe.
 	pub fn awaiting(&self) -> bool {
@@ -789,11 +1006,16 @@ impl Receivers {
 		!self.sources.is_empty()
 	}
 	pub fn users(&self) -> impl Iterator<Item = u64> + '_ {
-		self.sources.iter().map(|(_, user, _)| *user)
+		self.sources.iter().map(|entry| entry.user)
 	}
 	pub fn queue_drop(&mut self, user: u64) {
-		if let Some((_, _, source)) = self.sources.iter_mut().find(|(_, owner, _)| *owner == user) {
-			source.queue_drops = source.queue_drops.saturating_add(1);
+		if let Some(entry) = self
+			.sources
+			.iter_mut()
+			.filter(|entry| entry.user == user)
+			.max_by_key(|entry| entry.last_packet)
+		{
+			entry.assembler.queue_drops = entry.assembler.queue_drops.saturating_add(1);
 		}
 	}
 	pub fn diagnostics(
@@ -802,7 +1024,9 @@ impl Receivers {
 	) -> Vec<(u64, model::voice_diagnostics::VideoStatistics)> {
 		use model::voice_diagnostics::VideoStatistics;
 		let mut result: Vec<(u64, VideoStatistics)> = Vec::new();
-		for (_, user, source) in &self.sources {
+		for entry in &self.sources {
+			let user = &entry.user;
+			let source = &entry.assembler;
 			let row = if let Some(index) = result.iter().position(|(owner, _)| owner == user) {
 				&mut result[index].1
 			} else {
@@ -906,12 +1130,15 @@ impl Receivers {
 		payload: &[u8],
 		codec: model::voice_settings::VideoCodec,
 	) -> Option<(u64, Vec<u8>)> {
-		let Some((_, user, assembler)) = self.sources.iter_mut().find(|(s, _, _)| *s == ssrc)
-		else {
+		let has_rtx = self.has_rtx(ssrc);
+		let Some(entry) = self.sources.iter_mut().find(|entry| entry.ssrc == ssrc) else {
 			self.stats.unknown_ssrc += 1;
 			return None;
 		};
-		let user = *user;
+		let now = Instant::now();
+		let user = entry.user;
+		entry.last_packet = Some(now);
+		let assembler = &mut entry.assembler;
 		if assembler.codec != codec {
 			*assembler = Assembler {
 				codec,
@@ -921,11 +1148,13 @@ impl Receivers {
 				queue_drops: assembler.queue_drops,
 				..Default::default()
 			};
+			entry.nack.clear();
 			self.malformed.retain(|(owner, _)| *owner != user);
+			self.recovery_gap.retain(|owner| *owner != user);
 		}
-		assembler
-			.incoming
-			.packet(sequence, payload.len(), Instant::now());
+		let jump_reset = has_rtx && entry.nack.observe(sequence, now);
+		let assembler = &mut entry.assembler;
+		assembler.incoming.packet(sequence, payload.len(), now);
 		let frame = assembler.push(sequence, timestamp, marker, payload);
 		assembler.complete = assembler
 			.complete
@@ -934,14 +1163,17 @@ impl Receivers {
 		assembler.incomplete = assembler.incomplete.saturating_add(u64::from(lost));
 		self.stats.incomplete += u64::from(lost);
 		self.stats.complete += u64::from(frame.is_some());
-		if lost {
+		if lost || jump_reset {
+			if lost && !self.recovery_gap.contains(&user) && self.recovery_gap.len() < MAX_SOURCES {
+				self.recovery_gap.push(user);
+			}
 			self.require_keyframe(user);
 		}
 		frame.map(|frame| (user, frame))
 	}
 }
 
-/// Decoder thread: cleartext access units in, bounded RGBA frames out through the sink.
+/// Decoder thread: cleartext access units in, bounded pictures out through the sink.
 /// Dropping the returned sender ends the thread and releases every decoder.
 #[cfg(test)]
 pub(crate) fn spawn_decoder(sink: VideoSink) -> Result<(DecoderQueue, Lost), &'static str> {
@@ -1003,6 +1235,61 @@ pub(crate) fn pli(sender: u32, media: u32) -> ([u8; 8], [u8; 4]) {
 	let mut header = [0x81, 206, 0, 2, 0, 0, 0, 0];
 	header[4..].copy_from_slice(&sender.to_be_bytes());
 	(header, media.to_be_bytes())
+}
+
+/// RFC 4585 Generic NACK (PT=205, FMT=1) requesting retransmission of lost RTP packets.
+/// Bounded to at most `MAX_NACK_FCIS` (16) PID/BLP entries per packet.
+pub(crate) fn nack(sender: u32, media: u32, sequences: &[u16]) -> Option<([u8; 8], Vec<u8>)> {
+	if media == 0 || sequences.is_empty() {
+		return None;
+	}
+	// Order sequences in modular 16-bit sequence space relative to the oldest sequence.
+	let mut ordered = Vec::with_capacity(sequences.len().min(MAX_NACK_MISSING));
+	for &seq in sequences.iter().take(MAX_NACK_MISSING) {
+		if !ordered.contains(&seq) {
+			ordered.push(seq);
+		}
+	}
+	let mut base = ordered[0];
+	for &seq in &ordered[1..] {
+		if base.wrapping_sub(seq) < 32768 && base != seq {
+			base = seq;
+		}
+	}
+	ordered.sort_by_key(|&seq| seq.wrapping_sub(base));
+
+	let mut fcis: Vec<[u8; 4]> = Vec::new();
+	let mut iter = ordered.into_iter();
+	let mut pid = iter.next()?;
+	let mut blp = 0u16;
+	for seq in iter {
+		let diff = seq.wrapping_sub(pid);
+		if (1..=16).contains(&diff) {
+			blp |= 1u16 << (diff - 1);
+		} else {
+			fcis.push([(pid >> 8) as u8, pid as u8, (blp >> 8) as u8, blp as u8]);
+			if fcis.len() >= MAX_NACK_FCIS {
+				break;
+			}
+			pid = seq;
+			blp = 0;
+		}
+	}
+	if fcis.len() < MAX_NACK_FCIS {
+		fcis.push([(pid >> 8) as u8, pid as u8, (blp >> 8) as u8, blp as u8]);
+	}
+	if fcis.is_empty() {
+		return None;
+	}
+	let length = (2 + fcis.len()) as u16;
+	let mut header = [0x81, 205, (length >> 8) as u8, length as u8, 0, 0, 0, 0];
+	header[4..].copy_from_slice(&sender.to_be_bytes());
+	let mut body = Vec::with_capacity(4 + fcis.len() * 4);
+	body.extend_from_slice(&media.to_be_bytes());
+	for fci in fcis {
+		body.extend_from_slice(&fci);
+	}
+	Some((header, body))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1105,8 +1392,8 @@ pub(crate) fn retain_sources(sender: &DecoderQueue, receivers: &Receivers) {
 			let ssrcs: Vec<_> = receivers
 				.sources
 				.iter()
-				.filter(|(_, owner, _)| owner == user)
-				.map(|(ssrc, _, _)| *ssrc)
+				.filter(|entry| entry.user == *user)
+				.map(|entry| entry.ssrc)
 				.collect();
 			if ssrcs.is_empty() {
 				source.lifetime.active.store(false, Ordering::Release);
@@ -1131,8 +1418,8 @@ pub(crate) fn retain_sources(sender: &DecoderQueue, receivers: &Receivers) {
 				ssrcs: receivers
 					.sources
 					.iter()
-					.filter(|(_, owner, _)| *owner == user)
-					.map(|(ssrc, _, _)| *ssrc)
+					.filter(|entry| entry.user == user)
+					.map(|entry| entry.ssrc)
 					.collect(),
 			});
 		}
@@ -1237,6 +1524,8 @@ impl Backend {
 					sink(RemoteFrame {
 						user,
 						picture: RemotePicture::Native(frame.borrow()),
+						present_at: None,
+						sync_generation: 0,
 					});
 				}
 			});
@@ -1417,7 +1706,7 @@ fn decode_loop_on_adapter(
 	prefer_hardware: bool,
 	adapter: Option<model::VideoAdapter>,
 ) {
-	let mut decoders: HashMap<u64, Backend> = HashMap::new();
+	let mut decoders: HashMap<u64, (u32, Backend)> = HashMap::new();
 	let mut active: HashMap<u64, Arc<SourceLifetime>> = HashMap::new();
 	// Users whose hardware decoder rejected the stream fall back to software.
 	let mut software_only: Vec<u64> = Vec::new();
@@ -1477,13 +1766,14 @@ fn decode_loop_on_adapter(
 		} else if broken.contains(&frame.user) {
 			continue;
 		}
-		if decoders
-			.get(&frame.user)
-			.is_some_and(|decoder| match decoder {
-				Backend::Ffmpeg(native, _) => native.codec() != frame.codec.index() as u32,
-				#[cfg(test)]
-				_ => frame.codec != model::voice_settings::VideoCodec::H264,
-			}) {
+		if decoders.get(&frame.user).is_some_and(|(ssrc, decoder)| {
+			*ssrc != frame.ssrc
+				|| match decoder {
+					Backend::Ffmpeg(native, _) => native.codec() != frame.codec.index() as u32,
+					#[cfg(test)]
+					_ => frame.codec != model::voice_settings::VideoCodec::H264,
+				}
+		}) {
 			decoders.remove(&frame.user);
 			software_only.retain(|user| *user != frame.user);
 			if !frame.keyframe {
@@ -1514,7 +1804,7 @@ fn decode_loop_on_adapter(
 				);
 				continue;
 			};
-			decoders.insert(frame.user, decoder);
+			decoders.insert(frame.user, (frame.ssrc, decoder));
 		}
 		let data = match crate::video::decoder_frame(&frame.data, frame.codec) {
 			Ok(data) => data,
@@ -1523,20 +1813,28 @@ fn decode_loop_on_adapter(
 				continue;
 			}
 		};
-		let decoder = decoders.get_mut(&frame.user).expect("decoder inserted");
+		let (_, decoder) = decoders.get_mut(&frame.user).expect("decoder inserted");
 		let hardware = decoder.hardware();
 		let mut outcome = decoder.decode(&data, i64::from(frame.timestamp), &mut scratch);
 		if !lifetime.active.load(Ordering::Acquire) {
 			continue;
 		}
-		if hardware && frame.keyframe && outcome.is_err() && outcome != Err(DecodeError::Busy) {
+		let hw_fallback = matches!(outcome, Err(DecodeError::Failed))
+			|| matches!(outcome, Err(DecodeError::Permanent(error)) if error == platform::video::UNSUPPORTED);
+		if hardware && hw_fallback {
 			decoders.remove(&frame.user);
 			if !software_only.contains(&frame.user) {
 				software_only.push(frame.user);
 			}
-			if let Some(mut fallback) = Backend::ffmpeg(frame.codec, false, None) {
-				outcome = fallback.decode(&data, i64::from(frame.timestamp), &mut scratch);
-				decoders.insert(frame.user, fallback);
+			if frame.keyframe {
+				if let Some(mut fallback) = Backend::ffmpeg(frame.codec, false, None) {
+					outcome = fallback.decode(&data, i64::from(frame.timestamp), &mut scratch);
+					decoders.insert(frame.user, (frame.ssrc, fallback));
+				}
+			} else {
+				decoder_counts(&decoders, &counters);
+				mark_broken(frame.user, &mut broken, &lost);
+				continue;
 			}
 		}
 		let decoded = match outcome {
@@ -1566,7 +1864,7 @@ fn decode_loop_on_adapter(
 				lifetime.errors.fetch_add(1, Ordering::Relaxed);
 				decoders.remove(&frame.user);
 				decoder_counts(&decoders, &counters);
-				if hardware && frame.keyframe && !software_only.contains(&frame.user) {
+				if hardware && !software_only.contains(&frame.user) {
 					software_only.push(frame.user);
 				}
 				if frame.keyframe {
@@ -1592,6 +1890,7 @@ fn decode_loop_on_adapter(
 		let picture = decoders
 			.get(&frame.user)
 			.expect("decoded backend")
+			.1
 			.picture(width, height, &scratch);
 		if !lifetime.active.load(Ordering::Acquire) {
 			continue;
@@ -1605,11 +1904,13 @@ fn decode_loop_on_adapter(
 		sink(RemoteFrame {
 			user: frame.user,
 			picture,
+			present_at: None,
+			sync_generation: 0,
 		});
 	}
 	// Hardware pictures still in flight must land before the sink goes away.
 	#[cfg(all(test, target_os = "macos"))]
-	for decoder in decoders.values() {
+	for (_, decoder) in decoders.values() {
 		if let Backend::Hardware(decoder) = decoder {
 			decoder.flush();
 		}
@@ -1632,10 +1933,10 @@ fn fail_source(
 	}
 }
 
-fn decoder_counts(decoders: &HashMap<u64, Backend>, counters: &DecoderCounters) {
+fn decoder_counts(decoders: &HashMap<u64, (u32, Backend)>, counters: &DecoderCounters) {
 	let hardware = decoders
 		.values()
-		.filter(|decoder| decoder.hardware())
+		.filter(|(_, decoder)| decoder.hardware())
 		.count();
 	counters.hardware.store(hardware as u64, Ordering::Relaxed);
 	counters
@@ -1940,6 +2241,7 @@ mod tests {
 				offer(
 					queue,
 					Encoded {
+						ssrc: 0,
 						timestamp: 0,
 						codec: model::voice_settings::VideoCodec::H264,
 						user,
@@ -2005,6 +2307,7 @@ mod tests {
 			let outcome = admit(
 				&queue,
 				Encoded {
+					ssrc: 0,
 					timestamp: 0,
 					codec: model::voice_settings::VideoCodec::H264,
 					user: 7,
@@ -2046,6 +2349,7 @@ mod tests {
 			offer(
 				&queue,
 				Encoded {
+					ssrc: 0,
 					timestamp: 0,
 					codec: model::voice_settings::VideoCodec::H264,
 					user: 7,
@@ -2069,6 +2373,7 @@ mod tests {
 				offer(
 					&queue,
 					Encoded {
+						ssrc: 0,
 						timestamp: 0,
 						codec: model::voice_settings::VideoCodec::H264,
 						user: 7,
@@ -2086,6 +2391,7 @@ mod tests {
 			offer(
 				&queue,
 				Encoded {
+					ssrc: 0,
 					timestamp: 0,
 					codec: model::voice_settings::VideoCodec::H264,
 					user: 7,
@@ -2104,6 +2410,7 @@ mod tests {
 				!offer(
 					&queue,
 					Encoded {
+						ssrc: 0,
 						timestamp: 0,
 						codec: model::voice_settings::VideoCodec::H264,
 						user: 7,
@@ -2119,6 +2426,7 @@ mod tests {
 			offer(
 				&queue,
 				Encoded {
+					ssrc: 0,
 					timestamp: 0,
 					codec: model::voice_settings::VideoCodec::H264,
 					user: 7,
@@ -2140,6 +2448,7 @@ mod tests {
 					offer(
 						&queue,
 						Encoded {
+							ssrc: 0,
 							timestamp: 0,
 							codec: model::voice_settings::VideoCodec::H264,
 							user: 7,
@@ -2157,6 +2466,7 @@ mod tests {
 					offer(
 						&queue,
 						Encoded {
+							ssrc: 0,
 							timestamp: 0,
 							codec: model::voice_settings::VideoCodec::H264,
 							user: 7,
@@ -2202,6 +2512,7 @@ mod tests {
 			offer(
 				&queue,
 				Encoded {
+					ssrc: 0,
 					timestamp: 0,
 					codec: model::voice_settings::VideoCodec::H264,
 					user: 7,
@@ -2256,6 +2567,7 @@ mod tests {
 			offer(
 				&queue,
 				Encoded {
+					ssrc: 0,
 					timestamp: 0,
 					codec: model::voice_settings::VideoCodec::H264,
 					user: 1,
@@ -2272,6 +2584,7 @@ mod tests {
 				offer(
 					&queue,
 					Encoded {
+						ssrc: 0,
 						timestamp: 0,
 						codec: model::voice_settings::VideoCodec::H264,
 						user: 7,
@@ -2288,6 +2601,7 @@ mod tests {
 			!offer(
 				&queue,
 				Encoded {
+					ssrc: 0,
 					timestamp: 0,
 					codec: model::voice_settings::VideoCodec::H264,
 					user: 7,
@@ -2302,6 +2616,7 @@ mod tests {
 		while !offer(
 			&queue,
 			Encoded {
+				ssrc: 0,
 				timestamp: 0,
 				codec: model::voice_settings::VideoCodec::H264,
 				user: 7,
@@ -2331,6 +2646,7 @@ mod tests {
 			offer(
 				&queue,
 				Encoded {
+					ssrc: 0,
 					timestamp: 0,
 					codec: model::voice_settings::VideoCodec::H264,
 					user: 7,
@@ -2365,6 +2681,7 @@ mod tests {
 			offer(
 				&queue,
 				Encoded {
+					ssrc: 0,
 					timestamp: 0,
 					codec: model::voice_settings::VideoCodec::H264,
 					user: 8,
@@ -2922,6 +3239,7 @@ mod tests {
 			offer(
 				&sender,
 				Encoded {
+					ssrc: 0,
 					timestamp: 0,
 					codec: model::voice_settings::VideoCodec::H264,
 					user: 1,
@@ -2950,5 +3268,70 @@ mod tests {
 		let (header, body) = pli(7, 100);
 		assert_eq!(header, [0x81, 206, 0, 2, 0, 0, 0, 7]);
 		assert_eq!(body, 100u32.to_be_bytes());
+	}
+
+	#[test]
+	fn assembler_preserves_recovery_keyframe_after_lost_marker_and_sequence_gap() {
+		let mut assembler = Assembler::default();
+		// Frame 1 starts at seq 10, timestamp 1000 (single non-IDR NAL), and its marker packet (seq 11) is lost.
+		assert!(
+			assembler
+				.push(10, 1000, false, &[0x41, 0x9a, 0x01, 0x02])
+				.is_none()
+		);
+		// Recovery IDR keyframe arrives at seq 13 (gap across seq 11..=12), timestamp 4000, FU-A start + end.
+		assert!(
+			assembler
+				.push(13, 4000, false, &[0x7c, 0x85, 0x11, 0x22])
+				.is_none()
+		);
+		let frame = assembler
+			.push(14, 4000, true, &[0x7c, 0x45, 0xaa, 0xbb])
+			.expect("recovery keyframe after sequence gap must assemble cleanly");
+		assert_eq!(frame, vec![0, 0, 0, 1, 0x65, 0x11, 0x22, 0xaa, 0xbb]);
+		assert!(assembler.lost);
+	}
+
+	#[test]
+	fn encrypted_generic_nack_encodes_rfc4585_fci_and_seals_over_rtpsize() {
+		let (header, body) = nack(0x1122_3344, 0x5566_7788, &[100, 101, 103, 116]).unwrap();
+		// Version=2, FMT=1 (0x81), PT=205 (RTPFB), length=(2 + 1) words = 3.
+		assert_eq!(header[0], 0x81);
+		assert_eq!(header[1], 205);
+		assert_eq!(u16::from_be_bytes([header[2], header[3]]), 3);
+		assert_eq!(&header[4..8], &0x1122_3344u32.to_be_bytes());
+		assert_eq!(&body[0..4], &0x5566_7788u32.to_be_bytes());
+		// PID=100, BLP bit 0 (seq 101), bit 2 (seq 103), bit 15 (seq 116).
+		assert_eq!(u16::from_be_bytes([body[4], body[5]]), 100);
+		assert_eq!(
+			u16::from_be_bytes([body[6], body[7]]),
+			(1 << 0) | (1 << 2) | (1 << 15)
+		);
+		// Must seal cleanly under Discord rtpsize AEAD RTCP framing.
+		let mut crypto = crate::crypto::Encryption::new(&[0x42; 32]);
+		let packet = crypto.seal_rtcp(&header, &body).unwrap();
+		assert!(packet.len() > header.len() + body.len());
+		assert_eq!(&packet[..8], &header);
+	}
+
+	#[test]
+	fn simulcast_keyframe_requests_select_most_recently_active_ssrc() {
+		let mut receivers = Receivers::default();
+		receivers.announce(7, 1000).unwrap();
+		receivers.announce(7, 2000).unwrap();
+		// Feed a packet on simulcast SSRC 2000 so it becomes the active SSRC.
+		let _ = receivers.push_codec(
+			2000,
+			1,
+			9000,
+			false,
+			&[0x41, 0x9a],
+			model::voice_settings::VideoCodec::H264,
+		);
+		receivers.require_keyframe(7);
+		assert_eq!(
+			receivers.keyframe_requests().collect::<Vec<_>>(),
+			vec![2000]
+		);
 	}
 }

@@ -151,6 +151,13 @@ impl Clock {
 	}
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Presentation {
+	Drop,
+	Now,
+	At(Instant),
+}
+
 #[derive(Default)]
 pub(crate) struct StreamSync(Mutex<Clock>);
 impl StreamSync {
@@ -203,33 +210,20 @@ impl StreamSync {
 			clock.clear();
 		}
 	}
-	/// Decoder-worker only. No renderer/audio callback waits or locks on this clock.
-	pub fn present(&self, user: u64, timestamp: u32) -> bool {
-		let started = Instant::now();
-		let (generation, deadline) = match self.0.lock() {
-			Ok(clock) if clock.active => (clock.generation, clock.plan(user, timestamp, started)),
-			_ => return false,
+	/// Non-blocking presentation planner for the remote-video decode worker.
+	/// Returns the clock generation alongside whether the frame should drop,
+	/// present immediately, or be paced by the UI presentation queue until `Instant`.
+	pub fn plan_presentation(&self, user: u64, timestamp: u32) -> (u64, Presentation) {
+		let now = Instant::now();
+		let Ok(clock) = self.0.lock() else {
+			return (0, Presentation::Drop);
 		};
-		let Some(deadline) = deadline else {
-			return true;
-		};
-		loop {
-			if !self
-				.0
-				.lock()
-				.is_ok_and(|clock| clock.active && clock.generation == generation)
-			{
-				return false;
-			}
-			let now = Instant::now();
-			if now >= deadline || now.saturating_duration_since(started) >= MAX_WAIT {
-				return true;
-			}
-			std::thread::park_timeout(
-				deadline
-					.saturating_duration_since(now)
-					.min(Duration::from_millis(2)),
-			);
+		if !clock.active {
+			return (clock.generation, Presentation::Drop);
+		}
+		match clock.plan(user, timestamp, now) {
+			Some(deadline) if deadline > now => (clock.generation, Presentation::At(deadline)),
+			_ => (clock.generation, Presentation::Now),
 		}
 	}
 }
@@ -305,19 +299,20 @@ mod tests {
 		assert!(sync.0.lock().unwrap().plan(7, 200, now).is_none());
 	}
 	#[test]
-	fn cancellation_interrupts_decoder_wait_without_waiting_for_its_deadline() {
-		let sync = std::sync::Arc::new(StreamSync::default());
+	fn cancellation_and_rekey_invalidate_planned_presentation_immediately() {
+		let sync = StreamSync::default();
 		let now = Instant::now();
 		reports(&sync, now, 100, 200);
-		let worker = sync.clone();
-		let thread = std::thread::spawn(move || worker.present(7, 9_200));
-		// Exercise cancellation while a valid future presentation is scheduled.
-		std::thread::sleep(Duration::from_millis(10));
-		assert!(!thread.is_finished());
-		let cancelled = Instant::now();
+		let (generation, presentation) = sync.plan_presentation(7, 9_200);
+		assert!(matches!(presentation, Presentation::At(at) if at > now));
+		sync.reset();
+		let (after_reset, presentation) = sync.plan_presentation(7, 9_200);
+		assert_ne!(after_reset, generation);
+		assert_eq!(presentation, Presentation::Now);
 		sync.stop();
-		assert!(!thread.join().unwrap());
-		assert!(cancelled.elapsed() < MAX_WAIT);
+		let (after_stop, presentation) = sync.plan_presentation(7, 9_200);
+		assert_ne!(after_stop, after_reset);
+		assert_eq!(presentation, Presentation::Drop);
 	}
 	#[test]
 	fn mixed_audio_and_source_budget_keep_unknown_clocks_on_immediate_fallback() {
@@ -330,6 +325,6 @@ mod tests {
 			sync.report(user, Kind::Audio, user as u32, 0, 100u64 << 32, now);
 		}
 		assert_eq!(sync.0.lock().unwrap().sources.len(), MAX_USERS);
-		assert!(sync.present(99, 0));
+		assert_eq!(sync.plan_presentation(99, 0).1, Presentation::Now);
 	}
 }

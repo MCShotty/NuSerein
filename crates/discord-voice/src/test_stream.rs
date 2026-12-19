@@ -231,6 +231,7 @@ async fn reject_h264_selection(codec: VideoCodec) {
 		None,
 		None,
 		true,
+		None,
 		|_| Ok(()),
 		url,
 		true,
@@ -366,6 +367,7 @@ async fn exchange(rekey_timeout: bool, picture_case: TestPicture) {
 			None,
 			None,
 			true,
+			None,
 			move |status| {
 				if matches!(status, Status::Ready { .. }) {
 					sender_sharing.store(true, Ordering::Release);
@@ -409,6 +411,7 @@ async fn exchange(rekey_timeout: bool, picture_case: TestPicture) {
 			Some(playback_tx),
 			None,
 			true,
+			None,
 			|_| Ok(()),
 			url,
 			true,
@@ -782,25 +785,33 @@ async fn exchange(rekey_timeout: bool, picture_case: TestPicture) {
 	}
 	assert!(audio_packets > 0 && video_packets > 0);
 	assert!(sharing.load(Ordering::Acquire));
-	assert_eq!(
-		picture.unwrap(),
-		if ultrawide {
-			(1, 6144, 2560, 6144 * 2560 * 4, 0, 2)
-		} else if let TestPicture::Hdr(_, _, transfer) = picture_case {
+	let (user, got_w, got_h, got_bytes, got_format, got_transfer) = picture.unwrap();
+	if ultrawide {
+		assert_eq!((user, got_w, got_h, got_transfer), (1, 6144, 2560, 2));
+		assert!(
+			matches!(got_format, 2 | 3),
+			"live SDR ultrawide decode should emit native NV12/I420, got format={got_format}"
+		);
+		assert_eq!(got_bytes, 6144 * 2560 * 3 / 2);
+	} else if let TestPicture::Hdr(_, _, transfer) = picture_case {
+		assert_eq!(
+			(user, got_w, got_h, got_bytes, got_format, got_transfer),
 			(1, 32, 16, 32 * 16 * 3, 1, transfer)
-		} else {
-			// The production FFmpeg encoder explicitly signals IEC 61966-2-1
-			// (sRGB, value 13); the pinned ultrawide fixture remains unspecified (2).
-			(
-				1,
-				width,
-				height,
-				width as usize * height as usize * 4,
-				0,
-				13,
-			)
-		}
-	);
+		);
+	} else {
+		// The production FFmpeg encoder explicitly signals IEC 61966-2-1
+		// (sRGB, value 13); live decoders emit native NV12/I420 directly.
+		assert_eq!((user, got_w, got_h, got_transfer), (1, width, height, 13));
+		assert!(
+			matches!(got_format, 2 | 3),
+			"live SDR decode should emit native NV12/I420, got format={got_format}"
+		);
+		assert_eq!(
+			got_bytes,
+			width as usize * height as usize
+				+ 2 * (width as usize).div_ceil(2) * (height as usize).div_ceil(2)
+		);
+	}
 	if rekey_timeout {
 		// Both have cleared their initial negotiation deadline. Keep acknowledging
 		// heartbeats, but withhold the sender's Execute and viewer's new Welcome.

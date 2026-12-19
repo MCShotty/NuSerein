@@ -374,7 +374,7 @@ fn main() {
 					],
 				);
 			}
-			assert_eq!(view.voice_stream_volume(), expected_volume);
+			assert_eq!(view.voice_stream_volume_for(model::Id(7)), expected_volume);
 			assert!(
 				view.voice_focus.is_none(),
 				"audio controls must not expand the stream"

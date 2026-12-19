@@ -127,13 +127,21 @@ pub enum Icon {
 	Fullscreen,
 	/// Saved messages (Discord's Bookmarks), appended after the brand marks.
 	Bookmark,
+	/// Muted stream / audio output glyph.
+	SpeakerSlash,
+	/// Pause stream glyph.
+	Pause,
+	/// Resume/play stream glyph.
+	Play,
+	/// Exit fullscreen glyph.
+	ExitFullscreen,
 	/// Horizontally mirrored reply glyph from the shared atlas.
 	Forward,
 }
 
 impl Icon {
 	/// Canonical atlas cells; Forward reuses the mirrored Reply cell.
-	pub const ALL: [Icon; 108] = [
+	pub const ALL: [Icon; 112] = [
 		Icon::ChevronDown,
 		Icon::ChevronRight,
 		Icon::Gear,
@@ -242,6 +250,10 @@ impl Icon {
 		Icon::Servers,
 		Icon::Fullscreen,
 		Icon::Bookmark,
+		Icon::SpeakerSlash,
+		Icon::Pause,
+		Icon::Play,
+		Icon::ExitFullscreen,
 	];
 	/// Upstream icon name recorded in `index.tsv`.
 	fn asset(self) -> &'static str {
@@ -354,6 +366,10 @@ impl Icon {
 			Icon::Servers => "hard-drives",
 			Icon::Fullscreen => "corners-out",
 			Icon::Bookmark => "bookmark-simple",
+			Icon::SpeakerSlash => "speaker-slash",
+			Icon::Pause => "pause",
+			Icon::Play => "play",
+			Icon::ExitFullscreen => "corners-in",
 		}
 	}
 	fn cell(self) -> usize {

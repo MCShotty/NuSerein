@@ -497,6 +497,8 @@ pub struct Voice {
 	camera_scan: Option<mpsc::Receiver<Result<discord_voice::camera::DeviceList, &'static str>>>,
 	/// Remote camera textures behind `ui.voice_remote_video`, by user (with cached texture label).
 	remote_textures: Vec<(Id, String, crate::gpu_video::VideoTexture)>,
+	/// Recycled plane buffers swapped with `live.remote_video` so GPU uploads run outside the lock.
+	remote_spare_buffers: Vec<(Id, Vec<u8>)>,
 	/// Shared desktop window visibility; false when minimized or hidden to tray.
 	window_visible: WindowVisible,
 	/// A joined call failed; the next poll plays the disconnect cue a hangup would.
@@ -560,6 +562,7 @@ impl Voice {
 		// Logout stops polling; the next poll (or `MessagingUi::clear`) drops the borrowed
 		// ids before a frame paints, and disposal waits for the current frame.
 		self.remote_textures.clear();
+		self.remote_spare_buffers.clear();
 		self.screen.stop();
 		self.watch.stop();
 		self.pending = None;
@@ -1059,7 +1062,9 @@ impl Voice {
 				return None;
 			}
 			let recovered = *rejoin.recovered.get_or_insert_with(Instant::now);
-			if rejoin.camera && ui.voice_camera_available {
+			if rejoin.camera && ui.disable_local_camera {
+				rejoin.camera = false;
+			} else if rejoin.camera && ui.voice_camera_available {
 				rejoin.camera = false;
 				return state.set_call_camera(true);
 			}
@@ -1340,6 +1345,7 @@ impl Voice {
 				priority_speaker: ui.voice_attenuation.priority_speaker,
 			};
 			let disabled_video_users = ui.voice_disabled_video_array();
+			let disable_incoming_video = ui.disable_incoming_cameras;
 			let activity_threshold_db = ui
 				.voice_processing
 				.effective()
@@ -1400,6 +1406,7 @@ impl Voice {
 					&& control.priority_speaking == priority_speaking
 					&& control.attenuation == attenuation
 					&& control.disabled_video_users == disabled_video_users
+					&& control.disable_incoming_video == disable_incoming_video
 					&& control.video == ui.video_settings
 				{
 					false
@@ -1415,6 +1422,7 @@ impl Voice {
 					control.priority_speaking = priority_speaking;
 					control.attenuation = attenuation;
 					control.disabled_video_users = disabled_video_users;
+					control.disable_incoming_video = disable_incoming_video;
 					control.video = ui.video_settings;
 					true
 				}
@@ -1633,47 +1641,70 @@ impl Voice {
 						ui.voice_remote_hdr.push((Id(user), view));
 					}
 				}
-				// Uploading is a plane copy into GPU staging, so it runs under the slot lock
-				// instead of cloning each picture out first.
+				// Swap dirty pictures out under a brief lock so GPU staging never stalls the
+				// remote-video decode worker, then return the spare plane buffers for reuse.
+				let mut pending_uploads: Vec<(Id, platform::video::Picture)> = Vec::new();
 				if let Ok(mut slot) = live.remote_video.try_lock() {
 					for (user, picture, dirty) in slot.iter_mut() {
 						if !std::mem::take(dirty) {
 							continue;
 						}
 						let user = Id(*user);
-						ui.voice_remote_hdr.retain(|(owner, _)| *owner != user);
-						let index = match self
-							.remote_textures
-							.iter()
-							.position(|(id, _, _)| *id == user)
-						{
-							Some(index) => index,
-							None if self.remote_textures.len() < MAX_REMOTE_VIDEO => {
-								self.remote_textures.push((
-									user,
-									format!("remote-camera-{}", user.0),
-									Default::default(),
-								));
-								self.remote_textures.len() - 1
-							}
-							None => continue,
-						};
-						let (_, name, video_texture) = &mut self.remote_textures[index];
-						let Some(texture) = video_texture.upload(ctx, name, picture.borrow())
-						else {
-							continue;
-						};
-						match ui.voice_remote_video.iter_mut().find(|(id, _)| *id == user) {
-							Some((_, shown)) => *shown = texture,
-							None => ui.voice_remote_video.push((user, texture)),
+						let spare = self
+							.remote_spare_buffers
+							.iter_mut()
+							.find(|(id, _)| *id == user)
+							.map(|(_, buf)| std::mem::take(buf))
+							.unwrap_or_default();
+						let data = std::mem::replace(&mut picture.data, spare);
+						pending_uploads.push((user, picture.with_data(data)));
+					}
+				}
+				for (user, picture) in pending_uploads {
+					ui.voice_remote_hdr.retain(|(owner, _)| *owner != user);
+					let index = match self
+						.remote_textures
+						.iter()
+						.position(|(id, _, _)| *id == user)
+					{
+						Some(index) => Some(index),
+						None if self.remote_textures.len() < MAX_REMOTE_VIDEO => {
+							self.remote_textures.push((
+								user,
+								format!("remote-camera-{}", user.0),
+								Default::default(),
+							));
+							Some(self.remote_textures.len() - 1)
 						}
+						None => None,
+					};
+					if let Some(index) = index {
+						let (_, name, video_texture) = &mut self.remote_textures[index];
+						if let Some(texture) = video_texture.upload(ctx, name, picture.borrow()) {
+							match ui.voice_remote_video.iter_mut().find(|(id, _)| *id == user) {
+								Some((_, shown)) => *shown = texture,
+								None => ui.voice_remote_video.push((user, texture)),
+							}
+						}
+					}
+					let mut recycled = picture.data;
+					recycled.clear();
+					if let Some((_, buf)) = self
+						.remote_spare_buffers
+						.iter_mut()
+						.find(|(id, _)| *id == user)
+					{
+						*buf = recycled;
+					} else if self.remote_spare_buffers.len() < MAX_REMOTE_VIDEO {
+						self.remote_spare_buffers.push((user, recycled));
 					}
 				}
 			}
 			// Cameras announced off, locally disabled video, or participants who left release their textures.
 			let has_remote_state = !ui.voice_remote_video.is_empty()
 				|| !ui.voice_remote_hdr.is_empty()
-				|| !self.remote_textures.is_empty();
+				|| !self.remote_textures.is_empty()
+				|| !self.remote_spare_buffers.is_empty();
 			if has_remote_state {
 				let visible: Vec<Id> = state
 					.voice
@@ -1683,7 +1714,8 @@ impl Voice {
 						call.participants
 							.iter()
 							.filter(|participant| {
-								participant.video && !ui.voice_video_disabled(participant.user)
+								participant.video
+									&& !ui.voice_remote_video_blocked(participant.user)
 							})
 							.map(|participant| participant.user)
 							.collect()
@@ -1696,6 +1728,8 @@ impl Voice {
 				}
 				self.remote_textures
 					.retain(|(id, _, _)| visible.contains(id));
+				self.remote_spare_buffers
+					.retain(|(id, _)| visible.contains(id));
 				if let Ok(mut pictures) = live.remote_video.try_lock() {
 					pictures.retain(|(id, _, _)| visible.contains(&Id(*id)));
 				}
@@ -1754,7 +1788,10 @@ impl Voice {
 						let channel = call.channel;
 						let already_camera = call.camera;
 						ui.voice_start_with_camera = false;
-						if !already_camera && ui.voice_camera_available && state.can_camera(channel)
+						if !already_camera
+							&& !ui.disable_local_camera
+							&& ui.voice_camera_available
+							&& state.can_camera(channel)
 						{
 							return state.set_call_camera(true);
 						}
@@ -1906,6 +1943,7 @@ impl Voice {
 
 	fn poll_camera_test(&mut self, state: &State, ui: &mut ui::MessagingUi, ctx: &egui::Context) {
 		ui.camera_test_available = !state.demo
+			&& !ui.disable_local_camera
 			&& !ui.voice_messages.capture_busy
 			&& ui.voice_available
 			&& discord_voice::camera::SUPPORTED
@@ -2053,6 +2091,15 @@ impl Voice {
 				.as_ref()
 				.is_some_and(|live| live.camera_negotiated);
 		let requested = state.voice.active.as_ref().is_some_and(|call| call.camera);
+		if ui.disable_local_camera {
+			self.stop_camera();
+			ui.voice_camera_preview = None;
+			if requested {
+				ui.voice_camera_status = "Local camera is disabled in Voice & Video settings";
+				return state.set_call_camera(false);
+			}
+			return None;
+		}
 		if requested && self.camera.is_some() && self.camera_device != ui.voice_camera_device {
 			self.stop_camera();
 			ui.voice_camera_preview = None;
@@ -2227,6 +2274,7 @@ impl Voice {
 				priority_speaker: ui.voice_attenuation.priority_speaker,
 			},
 			disabled_video_users: ui.voice_disabled_video_array(),
+			disable_incoming_video: ui.disable_incoming_cameras,
 		});
 		let remote_video: Arc<std::sync::Mutex<RemotePictures>> =
 			Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -2787,6 +2835,8 @@ mod tests {
 				rotation: 0,
 				data,
 			}),
+			present_at: None,
+			sync_generation: 0,
 		};
 		const TWO: [u8; 6] = [16, 16, 16, 16, 128, 128];
 		assert!(store_remote_frame(&mut pictures, frame(&TWO, 2)));

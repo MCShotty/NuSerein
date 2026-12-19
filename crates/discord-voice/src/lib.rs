@@ -25,7 +25,7 @@ pub use crypto::Identity;
 pub use effects::{Effects, MAX_CLIP_SAMPLES};
 pub use transport::{
 	DISCONNECTED_BY_DISCORD, run, run_stream, run_with_identity, watch_stream,
-	watch_stream_on_adapter, watch_stream_with_hardware,
+	watch_stream_controlled, watch_stream_on_adapter, watch_stream_with_hardware,
 };
 pub use video_receive::{RemoteFrame, RemotePicture, VideoSink};
 pub mod camera_video;
@@ -85,6 +85,8 @@ pub struct Controls {
 	pub stream_volume: u16,
 	/// Participants whose incoming video decoding is locally disabled; zero entries are unused.
 	pub disabled_video_users: [u64; 64],
+	/// When true, drops all incoming call camera video and signals MEDIA_SINK_WANTS `{"any": 0}`.
+	pub disable_incoming_video: bool,
 }
 impl Default for Controls {
 	fn default() -> Self {
@@ -102,6 +104,7 @@ impl Default for Controls {
 			user_volumes: [(0, 100); 64],
 			stream_volume: 100,
 			disabled_video_users: [0; 64],
+			disable_incoming_video: false,
 		}
 	}
 }

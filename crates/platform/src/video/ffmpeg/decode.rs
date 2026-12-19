@@ -104,6 +104,8 @@ impl LiveDecoder {
 				.try_reserve_exact(picture.bytes - output.len())
 				.map_err(|_| crate::video::INVALID)?;
 			output.resize(picture.bytes, 0);
+		} else {
+			output.truncate(picture.bytes);
 		}
 		// SAFETY: The validated length exactly matches the writable output slice.
 		let bytes = picture.bytes;

@@ -138,7 +138,7 @@ typedef struct SereinDecoder {
     AVPacket *packet;
     struct SwsContext *scale;
     enum AVPixelFormat hardware_format;
-    int hardware, pending, surface_width, surface_height;
+    int hardware, native_yuv, pending, surface_width, surface_height;
 } SereinDecoder;
 
 static int valid_geometry(int width, int height, int coded)
@@ -215,7 +215,8 @@ static const AVCodec *find_decoder(int codec, int hardware, const SereinVideoAda
 }
 
 static void *decoder_open(int codec, const SereinVideoAdapter *adapter, int hardware,
-                          const AVCodecParameters *parameters, AVRational time_base)
+                          const AVCodecParameters *parameters, AVRational time_base,
+                          int native_yuv)
 {
     const AVCodec *implementation = find_decoder(codec, hardware, adapter);
     if (!implementation || (hardware && !serein_video_adapter_valid(adapter)))
@@ -224,6 +225,7 @@ static void *decoder_open(int codec, const SereinVideoAdapter *adapter, int hard
     if (!decoder)
         return NULL;
     decoder->hardware_format = AV_PIX_FMT_NONE;
+    decoder->native_yuv = native_yuv != 0;
     if (parameters) {
         decoder->surface_width = (parameters->width + 127) & ~127;
         decoder->surface_height = (parameters->height + 127) & ~127;
@@ -242,14 +244,16 @@ static void *decoder_open(int codec, const SereinVideoAdapter *adapter, int hard
         goto failed;
     decoder->codec->opaque = decoder;
     decoder->codec->max_pixels = SEREIN_MAX_CODED_PIXELS;
-    decoder->codec->thread_count = 2;
+    /* Keep slice-level threading (never FF_THREAD_FRAME) on live decoders so low-fps
+     * static screen shares never stall waiting for extra pipeline frames. */
+    decoder->codec->thread_count = parameters ? 2 : 4;
     decoder->codec->thread_type = FF_THREAD_SLICE;
     decoder->codec->pkt_timebase = time_base;
     decoder->codec->get_buffer2 = bounded_buffer;
     decoder->codec->err_recognition = AV_EF_CAREFUL;
     AVDictionary *options = NULL;
     if (codec == 2 && !hardware) {
-        av_dict_set(&options, "max_frame_delay", "2", 0);
+        av_dict_set(&options, "max_frame_delay", parameters ? "2" : "1", 0);
     }
     if (hardware) {
         if (!serein_video_bind_decoder(decoder->codec, adapter)) {
@@ -286,7 +290,7 @@ failed:
 
 void *serein_decode_open(int codec, const SereinVideoAdapter *adapter, int hardware)
 {
-    return decoder_open(codec, adapter, hardware, NULL, (AVRational){1, 90000});
+    return decoder_open(codec, adapter, hardware, NULL, (AVRational){1, 90000}, 1);
 }
 
 int serein_decode_hardware(void *pointer)
@@ -438,7 +442,7 @@ int serein_decode_receive(void *pointer, SereinPicture *picture, uint8_t *output
         if (!decoder->downloaded->data[0]) {
             if (av_hwframe_transfer_data(decoder->downloaded, frame, 0) < 0 ||
                 av_frame_copy_props(decoder->downloaded, frame) < 0) {
-                status = -2;
+                status = -1;
                 goto failed;
             }
         }
@@ -449,6 +453,7 @@ int serein_decode_receive(void *pointer, SereinPicture *picture, uint8_t *output
         status = -2;
         goto failed;
     }
+    const enum AVPixelFormat src_fmt = (enum AVPixelFormat)frame->format;
     const int hdr = frame->color_trc == AVCOL_TRC_SMPTE2084 || frame->color_trc == AVCOL_TRC_ARIB_STD_B67;
     if (hdr && ((description->flags & (AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_BITSTREAM)) ||
         description->comp[0].depth < 8 ||
@@ -457,24 +462,45 @@ int serein_decode_receive(void *pointer, SereinPicture *picture, uint8_t *output
         status = -2;
         goto failed;
     }
-    const enum AVPixelFormat format = hdr ? AV_PIX_FMT_P010LE : AV_PIX_FMT_RGBA;
-    const int bytes = av_image_get_buffer_size(format, frame->width, frame->height, 1);
-    if (bytes <= 0 || (size_t)bytes > SEREIN_MAX_PICTURE) {
+    const int native_nv12 = !hdr && decoder->native_yuv && src_fmt == AV_PIX_FMT_NV12;
+    const int native_i420 = !hdr && decoder->native_yuv &&
+        (src_fmt == AV_PIX_FMT_YUV420P || src_fmt == AV_PIX_FMT_YUVJ420P);
+    const enum AVPixelFormat format = hdr ? AV_PIX_FMT_P010LE
+        : native_nv12 ? AV_PIX_FMT_NV12
+        : native_i420 ? AV_PIX_FMT_YUV420P
+        : AV_PIX_FMT_RGBA;
+    const int cw = (frame->width + 1) / 2;
+    const int ch = (frame->height + 1) / 2;
+    size_t total_bytes = 0;
+    if (native_nv12 || native_i420) {
+        total_bytes = (size_t)frame->width * (size_t)frame->height + (size_t)cw * (size_t)ch * 2;
+    } else {
+        const int bytes = av_image_get_buffer_size(format, frame->width, frame->height, 1);
+        if (bytes <= 0) {
+            status = -3;
+            goto failed;
+        }
+        total_bytes = (size_t)bytes;
+    }
+    if (total_bytes == 0 || total_bytes > SEREIN_MAX_PICTURE) {
         status = -3;
         goto failed;
     }
     picture->width = (uint32_t)frame->width;
     picture->height = (uint32_t)frame->height;
-    picture->format = (uint32_t)hdr;
+    picture->format = hdr ? SEREIN_PICTURE_P010
+        : native_nv12 ? SEREIN_PICTURE_NV12
+        : native_i420 ? SEREIN_PICTURE_I420
+        : SEREIN_PICTURE_RGBA;
     picture->primaries = (uint32_t)(hdr && frame->color_primaries == AVCOL_PRI_UNSPECIFIED ? AVCOL_PRI_BT2020 : frame->color_primaries);
     picture->transfer = (uint32_t)frame->color_trc;
     picture->matrix = (uint32_t)(hdr && frame->colorspace == AVCOL_SPC_UNSPECIFIED ? AVCOL_SPC_BT2020_NCL : frame->colorspace);
-    picture->full_range = frame->color_range == AVCOL_RANGE_JPEG;
+    picture->full_range = (frame->color_range == AVCOL_RANGE_JPEG || src_fmt == AV_PIX_FMT_YUVJ420P) ? 1 : 0;
     picture->chroma_location = (uint32_t)frame->chroma_location;
     picture->depth = (uint32_t)description->comp[0].depth;
     picture->peak_nits = peak_nits(frame);
     picture->pts = frame->best_effort_timestamp;
-    picture->bytes = (size_t)bytes;
+    picture->bytes = total_bytes;
     if (!output) {
         if (capacity == 0) {
             decoder->pending = 1;
@@ -487,9 +513,55 @@ int serein_decode_receive(void *pointer, SereinPicture *picture, uint8_t *output
         status = -3;
         goto failed;
     }
+    if (native_nv12) {
+        const size_t y_row = (size_t)frame->width;
+        const size_t uv_row = (size_t)cw * 2;
+        if (!frame->data[0] || !frame->data[1] ||
+            frame->linesize[0] < (int)y_row || frame->linesize[1] < (int)uv_row) {
+            status = -1;
+            goto failed;
+        }
+        uint8_t *dst = output;
+        for (int y = 0; y < frame->height; ++y) {
+            memcpy(dst, frame->data[0] + (ptrdiff_t)y * frame->linesize[0], y_row);
+            dst += y_row;
+        }
+        for (int y = 0; y < ch; ++y) {
+            memcpy(dst, frame->data[1] + (ptrdiff_t)y * frame->linesize[1], uv_row);
+            dst += uv_row;
+        }
+        decoder_clear_pending(decoder);
+        return 1;
+    }
+    if (native_i420) {
+        const size_t y_row = (size_t)frame->width;
+        const size_t c_row = (size_t)cw;
+        if (!frame->data[0] || !frame->data[1] || !frame->data[2] ||
+            frame->linesize[0] < (int)y_row ||
+            frame->linesize[1] < (int)c_row ||
+            frame->linesize[2] < (int)c_row) {
+            status = -1;
+            goto failed;
+        }
+        uint8_t *dst = output;
+        for (int y = 0; y < frame->height; ++y) {
+            memcpy(dst, frame->data[0] + (ptrdiff_t)y * frame->linesize[0], y_row);
+            dst += y_row;
+        }
+        for (int y = 0; y < ch; ++y) {
+            memcpy(dst, frame->data[1] + (ptrdiff_t)y * frame->linesize[1], c_row);
+            dst += c_row;
+        }
+        for (int y = 0; y < ch; ++y) {
+            memcpy(dst, frame->data[2] + (ptrdiff_t)y * frame->linesize[2], c_row);
+            dst += c_row;
+        }
+        decoder_clear_pending(decoder);
+        return 1;
+    }
     uint8_t *planes[4] = {NULL};
     int strides[4] = {0};
-    if (av_image_fill_arrays(planes, strides, output, format, frame->width, frame->height, 1) != bytes) {
+    if ((size_t)av_image_fill_arrays(planes, strides, output, format, frame->width, frame->height, 1) != total_bytes) {
         status = -1;
         goto failed;
     }
@@ -501,8 +573,8 @@ int serein_decode_receive(void *pointer, SereinPicture *picture, uint8_t *output
             for (int x = 0; x < frame->width; ++x)
                 write_p010(planes[0] + (ptrdiff_t)y * strides[0] + x * 2,
                            hdr_component(frame, description, 0, x, y));
-        for (int y = 0; y < (frame->height + 1) / 2; ++y)
-            for (int x = 0; x < (frame->width + 1) / 2; ++x) {
+        for (int y = 0; y < ch; ++y)
+            for (int x = 0; x < cw; ++x) {
                 uint8_t *at = planes[1] + (ptrdiff_t)y * strides[1] + x * 4;
                 write_p010(at, description->nb_components == 1 ? 512 : hdr_component(frame, description, 1, x, y));
                 write_p010(at + 2, description->nb_components == 1 ? 512 : hdr_component(frame, description, 2, x, y));
@@ -511,7 +583,7 @@ int serein_decode_receive(void *pointer, SereinPicture *picture, uint8_t *output
         return 1;
     }
     decoder->scale = sws_getCachedContext(decoder->scale, frame->width, frame->height,
-        (enum AVPixelFormat)frame->format, frame->width, frame->height, format,
+        src_fmt, frame->width, frame->height, format,
         SWS_BILINEAR | SWS_ACCURATE_RND, NULL, NULL, NULL);
     if (!decoder->scale) {
         status = -3;
@@ -708,8 +780,8 @@ void *serein_media_open(void *reader, SereinMediaRead read, SereinMediaSeek seek
         if (fabs(degrees - quarter * 90.0) > 1.0) goto failed;
         media->rotation = (uint32_t)((quarter % 4 + 4) % 4) * 90;
     }
-    media->video = (adapter && !high_chroma) ? decoder_open(codec, adapter, 1, parameters, video->time_base) : NULL;
-    if (!media->video) media->video = decoder_open(codec, NULL, 0, parameters, video->time_base);
+    media->video = (adapter && !high_chroma) ? decoder_open(codec, adapter, 1, parameters, video->time_base, 0) : NULL;
+    if (!media->video) media->video = decoder_open(codec, NULL, 0, parameters, video->time_base, 0);
     if (!media->video) goto failed;
     /* Containers cannot silently replace a reserved surface with a larger one. */
     media->video->codec->max_pixels = (int64_t)((parameters->width + 127) & ~127) *
@@ -816,7 +888,7 @@ static int media_software_fallback(SereinMedia *media)
 {
     AVStream *stream = media->format->streams[media->video_stream];
     SereinDecoder *software = decoder_open(stream_codec(stream->codecpar->codec_id), NULL, 0,
-                                           stream->codecpar, stream->time_base);
+                                           stream->codecpar, stream->time_base, 0);
     if (!software) return -2;
     software->codec->max_pixels = media->video->codec->max_pixels;
     serein_decode_close(media->video);

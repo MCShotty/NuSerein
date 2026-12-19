@@ -670,15 +670,25 @@ pub struct MessagingUi {
 	voice_stream_zoom_scope: Option<(u64, Id, u64, Id)>,
 	/// Participants whose remote video decoding/rendering is locally disabled (max 64).
 	voice_disabled_video_users: Vec<u64>,
+	/// Persisted opt-in for automatic floating mini-player on channel switch (default false).
+	pub voice_auto_pip: bool,
+	/// Persisted toggle to disable all incoming call cameras without affecting watched Go Live streams.
+	pub disable_incoming_cameras: bool,
+	/// Persisted toggle to disable local camera activation across all UI, keybind, extension, and desktop paths.
+	pub disable_local_camera: bool,
 	/// Hide audio-only tiles in call stage while at least one video/stream tile is active.
 	pub voice_hide_non_video: bool,
 	/// Multi-pin spotlight tiles (max 8), supporting both video and audio-only participants.
 	voice_pinned_tiles: Vec<voice::StageFocus>,
 	/// Current 0-based grid page when a call has more than 24 visible tiles.
 	voice_grid_page: usize,
-	/// In-app Picture-in-Picture mini-player dismissal scope & dragged position.
+	/// In-app Picture-in-Picture mini-player dismissal/manual scope, dragged position & custom size.
 	voice_pip_dismissed: Option<(u64, Id, u64)>,
+	voice_pip_manual: Option<(u64, Id, u64)>,
 	voice_pip_pos: Option<egui::Pos2>,
+	voice_pip_size: Option<egui::Vec2>,
+	/// Last pointer position & timestamp inside the focused/fullscreen stage for one-shot hover auto-hide.
+	voice_stage_last_activity: Option<(egui::Pos2, f64)>,
 	/// Join/start DM or Group DM call with camera enabled once connected.
 	pub voice_start_with_camera: bool,
 	/// Soundboard search filter, local audition preview request, and quick reaction picker.
@@ -1032,7 +1042,7 @@ impl MessagingUi {
 		self.voice_stream_volumes
 			.iter()
 			.find(|(id, _)| *id == streamer.0)
-			.map_or(self.voice_stream_volume.unwrap_or(100), |(_, v)| *v)
+			.map_or(100, |(_, v)| *v)
 			.min(200)
 	}
 
@@ -1040,14 +1050,14 @@ impl MessagingUi {
 		self.voice_stream_volumes
 			.iter()
 			.find(|(id, _)| *id == streamer.0)
-			.map_or(self.voice_stream_volume.unwrap_or(100), |(_, v)| *v)
+			.map_or(100, |(_, v)| *v)
 			.min(200)
 	}
 
 	pub fn set_voice_stream_volume_for(&mut self, streamer: Id, volume: u16) {
 		let clamped = volume.min(200);
-		self.voice_stream_volume = Some(clamped);
 		if streamer.0 == 0 {
+			self.voice_stream_volume = Some(clamped);
 			return;
 		}
 		if clamped == 100 {
@@ -1068,15 +1078,15 @@ impl MessagingUi {
 	}
 
 	pub fn voice_stream_muted_for(&self, streamer: Id) -> bool {
-		if streamer.0 != 0 && self.voice_stream_muted_users.contains(&streamer.0) {
-			return true;
+		if streamer.0 == 0 {
+			return self.voice_stream_muted;
 		}
-		self.voice_stream_muted
+		self.voice_stream_muted_users.contains(&streamer.0)
 	}
 
 	pub fn set_voice_stream_muted_for(&mut self, streamer: Id, muted: bool) {
-		self.voice_stream_muted = muted;
 		if streamer.0 == 0 {
+			self.voice_stream_muted = muted;
 			return;
 		}
 		if muted {
@@ -1093,6 +1103,16 @@ impl MessagingUi {
 
 	pub fn voice_video_disabled(&self, user: Id) -> bool {
 		user.0 != 0 && self.voice_disabled_video_users.contains(&user.0)
+	}
+
+	/// True when remote camera video for `user` is suppressed globally or individually.
+	/// Watched Go Live streams are unaffected.
+	pub fn voice_remote_video_blocked(&self, user: Id) -> bool {
+		self.disable_incoming_cameras || self.voice_video_disabled(user)
+	}
+
+	pub fn voice_popout_open(&self) -> bool {
+		self.voice_popout.is_some()
 	}
 
 	pub fn set_voice_video_disabled(&mut self, user: Id, disabled: bool) {

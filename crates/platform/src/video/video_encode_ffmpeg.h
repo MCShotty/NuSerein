@@ -164,9 +164,16 @@ int serein_avc_receive_timed(void *encoder, uint8_t *output,
                             size_t output_capacity, size_t *output_length,
                             int *keyframe, int64_t *presentation_index);
 
-/* Decoded pixels remain on the owning media worker. SDR is packed RGBA8;
- * PQ/HLG uses tightly packed P010 (Y followed by interleaved UV), preserving
- * ten-bit samples and color metadata for display conversion. */
+/* Decoded pixels remain on the owning media worker. Live SDR decoders may
+ * emit tightly packed NV12 or I420 for GPU color conversion (or RGBA8 fallback);
+ * attachment media emits RGBA8; PQ/HLG uses tightly packed P010 (Y followed by
+ * interleaved UV), preserving ten-bit samples and color metadata. */
+enum {
+    SEREIN_PICTURE_RGBA = 0,
+    SEREIN_PICTURE_P010 = 1,
+    SEREIN_PICTURE_NV12 = 2,
+    SEREIN_PICTURE_I420 = 3
+};
 typedef struct SereinPicture {
     uint32_t width, height, format, primaries, transfer, matrix, full_range, depth;
     uint32_t rotation;

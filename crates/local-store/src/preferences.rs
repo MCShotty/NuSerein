@@ -108,6 +108,15 @@ pub struct AppPreferences {
 	/// Per-friend overrides to notify when specific friends come online (bounded to 256 IDs).
 	#[serde(default)]
 	pub friend_online_overrides: Vec<u64>,
+	/// Show floating in-app mini-player automatically when switching channels away from a video/stream call.
+	#[serde(default)]
+	pub auto_voice_pip: bool,
+	/// Globally disable receiving and rendering remote participants' cameras in voice calls (Go Live unaffected).
+	#[serde(default)]
+	pub disable_incoming_cameras: bool,
+	/// Globally block local camera capture across call controls, video call buttons, keybinds, and extensions.
+	#[serde(default)]
+	pub disable_local_camera: bool,
 }
 
 /// Maximum number of recent search queries persisted in device-local preferences.
@@ -183,6 +192,9 @@ impl Default for AppPreferences {
 			appearance: Default::default(),
 			auto_idle_minutes: 0,
 			friend_online_overrides: Vec::new(),
+			auto_voice_pip: false,
+			disable_incoming_cameras: false,
+			disable_local_camera: false,
 		}
 	}
 }

@@ -860,14 +860,21 @@ pub fn show_users(
 				});
 			if can_manage && active_emoji.name.is_some() {
 				ui.add_space(6.0);
-				ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-					if ui
-						.small_button(crate::i18n::translate("reactions-remove-emoji"))
-						.clicked()
-					{
-						remove_emoji = true;
-					}
-				});
+				// Right-to-left centered layouts expand to fill all offered height inside a modal;
+				// bound the row height to a single control row (matching Dialog::footer).
+				let row_size = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+				ui.allocate_ui_with_layout(
+					row_size,
+					egui::Layout::right_to_left(egui::Align::Center),
+					|ui| {
+						if ui
+							.small_button(crate::i18n::translate("reactions-remove-emoji"))
+							.clicked()
+						{
+							remove_emoji = true;
+						}
+					},
+				);
 			}
 			ui.add_space(4.0);
 			ui.separator();
@@ -1970,5 +1977,141 @@ mod tests {
 				rect.height()
 			);
 		}
+	}
+
+	#[test]
+	fn show_users_with_manage_permission_stays_compact_and_keeps_header_visible() {
+		let mut state = test_support::demo_state();
+		let channel = model::Id(20);
+		let guild = model::Id(10);
+		state.selected = Some(channel);
+		state.gateway_connected = true;
+		state.auth = client_core::auth::AuthState::Authenticated;
+		state.freshness = model::Freshness::Fresh;
+		state.permissions.guilds.insert(
+			guild,
+			model::permissions::Guild {
+				id: guild,
+				owner: Some(model::Id(1)),
+				roles: Some(Vec::new()),
+				member: Some(model::permissions::Member {
+					roles: Vec::new(),
+					timeout_until: None,
+				}),
+			},
+		);
+		state.permissions.channels.insert(
+			channel,
+			model::permissions::Channel {
+				id: channel,
+				guild,
+				overwrites: Some(Vec::new()),
+			},
+		);
+		state.permissions.clear_cache();
+		let mut message = test_support::message(502, channel);
+		let fire = ReactionEmoji {
+			id: None,
+			name: Some("🔥".into()),
+		};
+		message.reactions = Some(vec![Reaction {
+			emoji: fire.clone(),
+			count: 1,
+			count_details: model::ReactionCountDetails {
+				normal: 1,
+				burst: 0,
+			},
+			burst_colors: Vec::new(),
+			me: false,
+			me_burst: false,
+		}]);
+		let mut reactor = message.author.clone();
+		reactor.id = model::Id(42);
+		reactor.name = "Avery".into();
+		state.timeline.insert(message, false, false).unwrap();
+		assert!(
+			state.can_manage_reactions(channel, model::Id(502)),
+			"guild owner must have MANAGE_MESSAGES permission for test setup"
+		);
+		let requests = state.request_reaction_users(model::Id(502), fire.clone(), true);
+		for command in requests {
+			let client_core::Command::Reactions(client_core::reactions::Command::Users {
+				burst,
+				request,
+				..
+			}) = command
+			else {
+				continue;
+			};
+			let batch = if burst {
+				Vec::new()
+			} else {
+				vec![reactor.clone()]
+			};
+			state
+				.apply_reactions(client_core::reactions::Event::Users {
+					channel,
+					message: model::Id(502),
+					emoji: fire.clone(),
+					burst,
+					request,
+					result: Ok(batch),
+				})
+				.unwrap();
+		}
+		let ctx = egui::Context::default();
+		crate::emoji::install(&ctx).unwrap();
+		let mut avatars = crate::avatars::Avatars::default();
+		let mut commands = Vec::new();
+		let mut labels = Vec::new();
+		let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 760.0));
+		for _ in 0..3 {
+			labels.clear();
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(screen),
+					..Default::default()
+				},
+				|ui| {
+					show_users(ui.ctx(), &mut state, &mut avatars, &mut commands);
+				},
+			);
+			for shape in &output.shapes {
+				crate::test_ui::visual_text(&shape.shape, &mut labels);
+			}
+			output.drop_without_applying_deltas();
+		}
+		let rect_of = |needle: &str| {
+			labels
+				.iter()
+				.find(|(t, _)| t == needle)
+				.unwrap_or_else(|| panic!("missing {needle:?} in {labels:?}"))
+				.1
+		};
+		let title = rect_of("Reactions");
+		let remove_emoji = rect_of("Remove Emoji Reactions");
+		let user_row = rect_of("Avery");
+		let close = rect_of("Close");
+		let remove_all = rect_of("Remove All Reactions");
+		for (name, rect) in [
+			("Reactions", title),
+			("Remove Emoji Reactions", remove_emoji),
+			("Avery", user_row),
+			("Close", close),
+			("Remove All Reactions", remove_all),
+		] {
+			assert!(
+				rect.top() >= 0.0 && rect.bottom() <= screen.height(),
+				"{name} was pushed off-screen ({rect:?}) in {screen:?}"
+			);
+		}
+		assert!(title.bottom() < remove_emoji.top());
+		assert!(remove_emoji.bottom() < user_row.top());
+		assert!(user_row.bottom() < close.top());
+		assert!(
+			close.bottom() - title.top() < 520.0,
+			"Who Reacted dialog exploded vertically (span={:.1}px)",
+			close.bottom() - title.top()
+		);
 	}
 }

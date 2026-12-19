@@ -3835,3 +3835,26 @@ already-loaded lazy sidebar chunks and retain observed display members as a fall
 These paths are covered by synthetic offline tests; live normal-account Gateway acceptance remains
 unofficial and unverified.
 
+### Watched-stream reception, RTCP Generic NACK, and camera `MEDIA_SINK_WANTS`
+
+Unofficial, live-unverified protocol behavior:
+- **Gateway `STREAM_UPDATE`:** `STREAM_UPDATE` dispatches are routed alongside `STREAM_CREATE`,
+  `STREAM_SERVER_UPDATE`, and `STREAM_DELETE` to update bounded viewer lists and remote-paused
+  status for active shares and watched streams.
+- **Encrypted RTCP Generic NACK (RFC 4585):** Watched-stream and call video receivers emit
+  bounded, rate-limited RFC 4585 Generic NACK (`PT=205`, `FMT=1`) packets sealed under Discord's
+  `rtpsize` transport AEAD on detected RTP sequence gaps (alongside existing PLI keyframe recovery).
+  Discord SFU acceptance and lossy-network improvement remain live-unverified.
+- **Call-transport `op: 15` (`MEDIA_SINK_WANTS`) camera disabling:** Enabling **Disable incoming
+  cameras** (Settings → Voice & Video → Camera or the call `...` menu) sends `{"any": 0}` on the
+  call voice WebSocket, immediately drops incoming call-camera RTP packets before transport AEAD
+  decryption, tears down active camera decoders, and suppresses camera RTCP PLI requests. Watched
+  Go Live streams run on separate stream RTC transports and remain unaffected. Per-user **Disable
+  Video** emits `{"any": 100, "<ssrc>": 0}` for that participant's announced video SSRCs and
+  suppresses their PLI requests.
+- **Local camera disable:** **Disable local camera** blocks camera capture across call controls,
+  video call starts/answers, shortcuts, extensions, rejoin, and settings preview; active capture
+  stops immediately when toggled on.
+- **Offline verification only:** All protocol framing, RTP recovery, native NV12/I420 decode,
+  presentation pacing, PiP default-off behavior, and camera disable gates are verified by synthetic
+  offline tests and `--demo` fixtures; live Discord client interoperability remains unverified.
