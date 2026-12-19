@@ -267,7 +267,11 @@ impl MessagingUi {
 				volume_percent,
 				muted,
 			} => {
-				let Some(streamer) = state.voice.active.as_ref().and_then(|call| call.watching)
+				let Some(streamer) = state
+					.voice
+					.active
+					.as_ref()
+					.and_then(|call| call.primary_watched_stream())
 				else {
 					return Err("There is no watched stream".into());
 				};
@@ -341,7 +345,7 @@ impl MessagingUi {
 					.voice
 					.active
 					.as_ref()
-					.is_none_or(|call| call.watching.is_none())
+					.is_none_or(|call| call.watched_streams.is_empty())
 				{
 					return Err("There is no watched stream".into());
 				}

@@ -224,8 +224,9 @@ struct Live {
 	/// Latest decoded camera picture per remote user, replaced (never queued) by the decoder.
 	remote_video: Arc<std::sync::Mutex<RemotePictures>>,
 	remote_hdr: Arc<std::sync::Mutex<RemoteHdrPictures>>,
-	/// Decoded audio of a watched stream, mixed into this call's playback.
-	stream_audio: mpsc::SyncSender<discord_voice::Frame>,
+	/// Decoded audio of up to `MAX_WATCHED_STREAMS` watched streams, mixed into this call's playback.
+	stream_audio:
+		[mpsc::SyncSender<discord_voice::StreamFrame>; discord_voice::MAX_WATCHED_STREAMS],
 	/// Soundboard clips mixed into this call's playback; never transmitted.
 	effects: discord_voice::Effects,
 }
@@ -482,7 +483,7 @@ pub struct Voice {
 	camera_test: Option<CameraTest>,
 	mic_preview: Option<MicPreview>,
 	screen: crate::screen::Screen,
-	watch: crate::watch::Watch,
+	watch: crate::watch::WatchManager,
 	camera: Option<discord_voice::camera::Camera>,
 	camera_device: Option<String>,
 	camera_generation: u64,
@@ -1098,7 +1099,7 @@ impl Voice {
 			),
 		}
 	}
-	pub fn poll(
+	fn poll_call(
 		&mut self,
 		runtime: &Runtime,
 		state: &mut State,
@@ -1329,13 +1330,7 @@ impl Voice {
 			live.audio
 				.set_gain(ui.voice_gain.input_percent, ui.voice_gain.output_percent);
 			let user_volumes = ui.voice_user_volumes();
-			let stream_volume = if ui.voice_stream_paused_local {
-				0
-			} else if let Some(streamer) = call.watching {
-				ui.voice_stream_volume_for(streamer)
-			} else {
-				ui.voice_stream_volume()
-			};
+			let stream_volumes = self.watch.audio_controls(ui, deafened);
 			let priority_speaking =
 				!muted && ui.voice_ptt_priority_active && state.can_priority_speaker(call.channel);
 			let attenuation = discord_voice::Attenuation {
@@ -1401,7 +1396,7 @@ impl Voice {
 					&& control.capture_generation == capture_generation
 					&& control.deafened == deafened
 					&& control.user_volumes == user_volumes
-					&& control.stream_volume == stream_volume
+					&& control.stream_volumes == stream_volumes
 					&& control.activity_threshold_db == activity_threshold_db
 					&& control.priority_speaking == priority_speaking
 					&& control.attenuation == attenuation
@@ -1417,7 +1412,7 @@ impl Voice {
 					control.capture_generation = capture_generation;
 					control.deafened = deafened;
 					control.user_volumes = user_volumes;
-					control.stream_volume = stream_volume;
+					control.stream_volumes = stream_volumes;
 					control.activity_threshold_db = activity_threshold_db;
 					control.priority_speaking = priority_speaking;
 					control.attenuation = attenuation;
@@ -1775,7 +1770,7 @@ impl Voice {
 			ctx.request_repaint_after(Duration::from_millis(50));
 			return None;
 		}
-		let command = if let Some(error) = failure {
+		if let Some(error) = failure {
 			self.fail_or_rejoin(state, error)
 		} else {
 			command
@@ -1798,9 +1793,19 @@ impl Voice {
 					}
 					None
 				})
-		};
-		if command.is_some() {
-			return command;
+		}
+	}
+	pub fn poll(
+		&mut self,
+		runtime: &Runtime,
+		state: &mut State,
+		ui: &mut ui::MessagingUi,
+		ctx: &egui::Context,
+	) -> Vec<Command> {
+		let mut commands = Vec::new();
+		if let Some(command) = self.poll_call(runtime, state, ui, ctx) {
+			commands.push(command);
+			return commands;
 		}
 		ui.voice_call_picture_scope = self
 			.live
@@ -1826,12 +1831,37 @@ impl Voice {
 			session: live.session.as_str(),
 			identity: live.identity.clone(),
 		});
-		let stream_audio = self.live.as_ref().map(|live| live.stream_audio.clone());
 		if let Some(command) = self.screen.poll(runtime, state, ui, ctx, call) {
-			return Some(command);
+			commands.push(command);
 		}
-		self.watch
-			.poll(runtime, state, ui, ctx, watched, stream_audio)
+		let stream_audio = self.live.as_ref().map(|live| &live.stream_audio);
+		self.watch.poll(
+			runtime,
+			state,
+			ui,
+			ctx,
+			watched,
+			stream_audio,
+			&mut commands,
+		);
+		if let Some(live) = &self.live {
+			let deafened = ui.voice_deafened
+				|| state
+					.voice
+					.active
+					.as_ref()
+					.is_some_and(|call| call.deafened || call.server_deafened);
+			let stream_volumes = self.watch.audio_controls(ui, deafened);
+			live.controls.send_if_modified(|control| {
+				if control.stream_volumes == stream_volumes {
+					false
+				} else {
+					control.stream_volumes = stream_volumes;
+					true
+				}
+			});
+		}
+		commands
 	}
 	fn poll_mic_preview(&mut self, state: &State, ui: &mut ui::MessagingUi, ctx: &egui::Context) {
 		if state.demo
@@ -2216,7 +2246,12 @@ impl Voice {
 	) -> Result<(), &'static str> {
 		let (capture_send, capture) = mpsc::sync_channel(8);
 		let (camera_frames, camera_receive) = tokio::sync::mpsc::channel(1);
-		let (stream_audio, stream_audio_receive) = mpsc::sync_channel(8);
+		let (s0, r0) = mpsc::sync_channel(8);
+		let (s1, r1) = mpsc::sync_channel(8);
+		let (s2, r2) = mpsc::sync_channel(8);
+		let (s3, r3) = mpsc::sync_channel(8);
+		let stream_audio = [s0, s1, s2, s3];
+		let stream_audio_receive = [r0, r1, r2, r3];
 		let (playback, playback_receive) = mpsc::sync_channel(8);
 		let (send, events) = mpsc::sync_channel(8);
 		let (diagnostics_send, diagnostics) = watch::channel(None);
@@ -2261,11 +2296,7 @@ impl Voice {
 			video_adapter: self.video_adapter,
 			deafened: false,
 			user_volumes: ui.voice_user_volumes(),
-			stream_volume: if ui.voice_stream_paused_local {
-				0
-			} else {
-				ui.voice_stream_volume()
-			},
+			stream_volumes: self.watch.audio_controls(ui, false),
 			priority_speaking: false,
 			attenuation: discord_voice::Attenuation {
 				percent: ui.voice_attenuation.percent.min(100),
@@ -3220,7 +3251,7 @@ mod tests {
 		assert!(
 			manager
 				.poll(&runtime, &mut state, &mut ui, &context)
-				.is_none()
+				.is_empty()
 		);
 		assert!(manager.pending.is_none());
 		let rejoin = manager.rejoin.as_ref().unwrap();
@@ -3229,12 +3260,15 @@ mod tests {
 		assert!(
 			manager
 				.poll(&runtime, &mut state, &mut ui, &context)
-				.is_none()
+				.is_empty()
 		);
 		// Back online, the same attempt asks again.
 		state.gateway_connected = true;
 		assert!(is_join(
-			&manager.poll(&runtime, &mut state, &mut ui, &context)
+			&manager
+				.poll(&runtime, &mut state, &mut ui, &context)
+				.into_iter()
+				.next()
 		));
 		assert_eq!(
 			state
@@ -3316,11 +3350,13 @@ mod tests {
 		let mut ui = ui::MessagingUi::default();
 		let context = egui::Context::default();
 		assert!(matches!(
-			manager.poll(&runtime, &mut state, &mut ui, &context),
-			Some(Command::Voice(voice::Command::AbandonSession {
+			manager
+				.poll(&runtime, &mut state, &mut ui, &context)
+				.as_slice(),
+			[Command::Voice(voice::Command::AbandonSession {
 				channel: Id(25),
 				..
-			}))
+			})]
 		));
 		assert!(manager.pending.is_none());
 		state.leave_call();
@@ -3330,7 +3366,7 @@ mod tests {
 		assert!(
 			manager
 				.poll(&runtime, &mut state, &mut ui, &context)
-				.is_none()
+				.is_empty()
 		);
 		assert!(manager.pending.is_none());
 	}
@@ -3392,7 +3428,7 @@ mod tests {
 		assert!(
 			manager
 				.poll(&runtime, &mut state, &mut ui, &context)
-				.is_none()
+				.is_empty()
 		);
 		assert!(state.start_call(Id(22), false).is_some());
 		assert!(manager.begin(&state, false).is_ok());
@@ -3562,7 +3598,11 @@ mod tests {
 		let (_notices, events) = mpsc::sync_channel(8);
 		let (_speaking, speakers) = watch::channel([0; 64]);
 		let (camera_frames, _camera_frames) = tokio::sync::mpsc::channel(1);
-		let (stream_audio, _stream_audio) = mpsc::sync_channel(8);
+		let (s0, _r0) = mpsc::sync_channel(8);
+		let (s1, _r1) = mpsc::sync_channel(8);
+		let (s2, _r2) = mpsc::sync_channel(8);
+		let (s3, _r3) = mpsc::sync_channel(8);
+		let stream_audio = [s0, s1, s2, s3];
 		manager.live = Some(Live {
 			generation: pending.generation,
 			channel: pending.channel,
@@ -3759,7 +3799,7 @@ mod tests {
 			assert!(
 				manager
 					.poll(&runtime, &mut state, &mut view, &ctx)
-					.is_none()
+					.is_empty()
 			);
 			assert!(
 				manager.pending.is_some() && manager.live.is_none() && manager.retiring.is_some()
@@ -3774,7 +3814,7 @@ mod tests {
 					.is_none()
 			);
 			assert!(
-				matches!(manager.poll(&runtime, &mut state, &mut view, &ctx), Some(Command::Voice(voice::Command::AbandonSession { channel:Id(22), request:r })) if r == request)
+				matches!(manager.poll(&runtime, &mut state, &mut view, &ctx).as_slice(), [Command::Voice(voice::Command::AbandonSession { channel:Id(22), request:r })] if *r == request)
 			);
 			assert!(manager.pending.is_none() && manager.live.is_none());
 			drop(closing);

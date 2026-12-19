@@ -172,7 +172,12 @@ fn main() {
 			frame(&ctx, &mut view, &mut state, width, click(watch, pressed));
 		}
 		assert_eq!(
-			state.voice.active.as_ref().unwrap().watching,
+			state
+				.voice
+				.active
+				.as_ref()
+				.unwrap()
+				.primary_watched_stream(),
 			Some(model::Id(3)),
 			"clicking the stream box must start watching"
 		);
@@ -181,9 +186,15 @@ fn main() {
 			Some(ui::StageFocus::Stream(model::Id(3))),
 			"watching must enlarge the stream at once"
 		);
-		state.voice.active.as_mut().unwrap().watching = Some(model::Id(7));
+		let watch_scope = {
+			let call = state.voice.active.as_mut().unwrap();
+			call.watched_streams = vec![client_core::voice::WatchedStream::new(model::Id(7))];
+			(state.generation, call.channel, call.request, model::Id(7))
+		};
 		if right_click {
-			view.voice_stream_view = Some(stream_view);
+			let entry = view.ensure_watched_stream_ui(watch_scope).unwrap();
+			entry.view = Some(stream_view);
+			entry.picture_scope = Some(watch_scope);
 		}
 		assert_eq!(view.voice_stream_volume(), 100);
 		for expanded in [true, false] {
@@ -191,9 +202,11 @@ fn main() {
 			for _ in 0..3 {
 				labels = frame(&ctx, &mut view, &mut state, width, vec![]);
 			}
+			let participant_screen =
+				ui::i18n::translate_args("voice-stream-owner-screen", &[("name", "Participant")]);
 			let pos = labels
 				.iter()
-				.find(|(text, _)| text == "Participant's screen")
+				.find(|(text, _)| *text == participant_screen)
 				.unwrap()
 				.1
 				// The enlarged share runs under the call bar, so click well above it.
@@ -303,7 +316,25 @@ fn main() {
 				frame(&ctx, &mut view, &mut state, width, vec![]);
 				assert_eq!(state.selected, Some(channel));
 				assert_eq!(view.take_voice_fullscreen_request(), None);
-				let labels = frame(&ctx, &mut view, &mut state, width, vec![]);
+				let mut labels = vec![];
+				for _ in 0..100 {
+					labels = frame(
+						&ctx,
+						&mut view,
+						&mut state,
+						width,
+						vec![egui::Event::Key {
+							key: egui::Key::Tab,
+							physical_key: None,
+							pressed: true,
+							repeat: false,
+							modifiers: egui::Modifiers::NONE,
+						}],
+					);
+					if labels.iter().any(|(text, _)| text == "Stop watching") {
+						break;
+					}
+				}
 				let stop = labels
 					.iter()
 					.find(|(text, _)| text == "Stop watching")
@@ -313,17 +344,27 @@ fn main() {
 				for pressed in [true, false] {
 					frame(&ctx, &mut view, &mut state, width, click(stop, pressed));
 				}
-				assert_eq!(state.voice.active.as_ref().unwrap().watching, None);
+				assert!(
+					state
+						.voice
+						.active
+						.as_ref()
+						.unwrap()
+						.watched_streams
+						.is_empty()
+				);
 				assert_eq!(view.take_voice_fullscreen_request(), Some(false));
 				// A share that ends while fullscreen restores the window on its own.
-				state.voice.active.as_mut().unwrap().watching = Some(model::Id(7));
+				state.voice.active.as_mut().unwrap().watched_streams =
+					vec![client_core::voice::WatchedStream::new(model::Id(7))];
 				view.voice_focus = Some(ui::StageFocus::Stream(model::Id(7)));
 				frame(&ctx, &mut view, &mut state, width, vec![]);
 				enter(&mut view, &mut state);
-				state.voice.active.as_mut().unwrap().watching = None;
+				state.voice.active.as_mut().unwrap().watched_streams.clear();
 				frame(&ctx, &mut view, &mut state, width, vec![]);
 				assert_eq!(view.take_voice_fullscreen_request(), Some(false));
-				state.voice.active.as_mut().unwrap().watching = Some(model::Id(7));
+				state.voice.active.as_mut().unwrap().watched_streams =
+					vec![client_core::voice::WatchedStream::new(model::Id(7))];
 				view.voice_focus = Some(ui::StageFocus::Stream(model::Id(7)));
 				// Signing out while fullscreen still hands the desktop a restore request.
 				enter(&mut view, &mut state);
@@ -332,13 +373,17 @@ fn main() {
 				view.language = ui::i18n::Language::English;
 				view.voice_focus = Some(ui::StageFocus::Stream(model::Id(7)));
 				if right_click {
-					view.voice_stream_view = Some(stream_view);
+					let entry = view.ensure_watched_stream_ui(watch_scope).unwrap();
+					entry.view = Some(stream_view);
+					entry.picture_scope = Some(watch_scope);
 				}
 			}
 		}
 		// Stream audio lives in the share's context menu outside the enlarged view.
+		let participant_screen =
+			ui::i18n::translate_args("voice-stream-owner-screen", &[("name", "Participant")]);
 		for (label, expected_volume) in [
-			("Participant's screen", 100),
+			(participant_screen.as_str(), 100),
 			("Mute stream audio", 0),
 			("Mute stream audio", 100),
 		] {
@@ -352,7 +397,7 @@ fn main() {
 				.unwrap()
 				.1
 				.center();
-			let button = if label == "Participant's screen" {
+			let button = if label == participant_screen {
 				egui::PointerButton::Secondary
 			} else {
 				egui::PointerButton::Primary

@@ -1,5 +1,5 @@
 //! Bounded, session-only voice connection information. No credentials or media payloads.
-use crate::voice_settings::VideoCodec;
+use crate::{Id, voice_settings::VideoCodec};
 use std::{
 	sync::Arc,
 	time::{Duration, Instant},
@@ -193,6 +193,8 @@ pub struct ParticipantStatistics {
 pub struct ConnectionSnapshot {
 	pub server: Option<Arc<VoiceServer>>,
 	pub kind: ConnectionKind,
+	/// Local attribution for concurrent `ScreenReceive` streams; never written to copied reports.
+	pub streamer: Option<Id>,
 	pub started: Instant,
 	pub at: Instant,
 	/// Changes when a resumed transport retires its old latency samples.

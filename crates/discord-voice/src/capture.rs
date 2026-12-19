@@ -105,7 +105,7 @@ mod tests {
 		.unwrap();
 		assert!(pacer.next(&receive, true, false, 2).is_none());
 		// Playback-volume changes preserve current microphone PCM and its lookahead.
-		controls.send_modify(|controls| controls.stream_volume = 50);
+		controls.send_modify(|controls| controls.stream_volumes[0].volume = 50);
 		assert_eq!(
 			pacer.next(&receive, true, false, latest.borrow().capture_generation),
 			Some([0.75; 960])

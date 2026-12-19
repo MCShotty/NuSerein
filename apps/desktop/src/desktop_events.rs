@@ -318,9 +318,9 @@ impl Desktop {
 		self.voice.set_window_visible(visible);
 		self.voice
 			.set_gateway_grace(self.pending_disconnect.is_pending());
-		if let Some(command) =
-			self.voice
-				.poll(&self.runtime, &mut self.state, &mut self.messaging, ctx)
+		for command in self
+			.voice
+			.poll(&self.runtime, &mut self.state, &mut self.messaging, ctx)
 		{
 			self.command(command);
 		}

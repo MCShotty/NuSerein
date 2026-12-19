@@ -1467,4 +1467,15 @@ portal capture, output routing and official-client interoperability remain unver
   interrupting watched Go Live streams. Persisted **Disable local camera** gates every local camera
   entry point and settings preview. Unofficial protocol behavior (`op: 15`, `STREAM_UPDATE`,
   receiver Generic NACK) and live playback remain owner-verified.
-
+- **Simultaneous multi-stream watching (up to 4 streams):** Active calls support watching up to
+  `MAX_WATCHED_STREAMS = 4` Go Live streams simultaneously. Watching a second stream auto-pins
+  active watched streams into the spotlight multi-stream grid with per-tile hover controls
+  (mute/volume, local pause, focus/pin, stop watching), independent zoom/pan, per-streamer volume
+  and mute persistence, multi-stream popout support, and per-stream `Watching · <name>` Voice
+  Debug diagnostics (with privacy-safe clipboard reports). Received mono stream audio from all
+  four slots mixes directly into the active call's **Speakers** output through a lock-free
+  epoch-fenced `StreamAudioBus` with soft limiting (retiring the legacy single-slot `StreamRoute`),
+  and each watched stream decoder queue is capped at 16 MiB (64 MiB combined). Offline fixtures
+  (`--demo --demo-multi-stream` and `--demo --demo-multi-stream-debug`) and unit tests verify
+  concurrency bounds, routing, audio mixing, and layout; live Discord multi-stream session limits
+  and physical audio output remain unverified.

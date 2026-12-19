@@ -299,6 +299,38 @@ struct SubmittedEdit {
 	content: String,
 }
 
+/// Account generation, channel ID, call request ID, and streamer ID identifying a watched stream.
+pub type StreamScope = (u64, Id, u64, Id);
+
+/// Per-stream UI view, picture, status, and local interaction state for up to `MAX_WATCHED_STREAMS`.
+pub struct WatchedStreamUi {
+	pub scope: StreamScope,
+	pub view: Option<egui::load::SizedTexture>,
+	pub hdr: Option<MediaView>,
+	pub picture_scope: Option<StreamScope>,
+	pub status: &'static str,
+	pub audio_issue: bool,
+	pub paused_local: bool,
+	pub zoom: f32,
+	pub pan: egui::Vec2,
+}
+
+impl WatchedStreamUi {
+	pub fn new(scope: StreamScope) -> Self {
+		Self {
+			scope,
+			view: None,
+			hdr: None,
+			picture_scope: None,
+			status: "",
+			audio_issue: false,
+			paused_local: false,
+			zoom: 1.0,
+			pan: egui::Vec2::ZERO,
+		}
+	}
+}
+
 #[derive(Default)]
 pub struct MessagingUi {
 	/// Explicit requests; the desktop owns synchronization and persistence.
@@ -568,17 +600,13 @@ pub struct MessagingUi {
 	pub voice_remote_video: Vec<(Id, egui::load::SizedTexture)>,
 	/// The joined media request that owns the camera textures.
 	pub voice_call_picture_scope: Option<(u64, Id, u64)>,
-	/// Latest picture of the screen share this device chose to watch; desktop-owned texture.
-	pub voice_stream_view: Option<egui::load::SizedTexture>,
-	pub voice_stream_hdr: Option<MediaView>,
-	/// Owner of the current receive texture, supplied by the desktop watch transport.
-	pub voice_stream_picture_scope: Option<(u64, Id, u64, Id)>,
+	/// Active watched Go Live streams (max `MAX_WATCHED_STREAMS = 4`), owned and updated by desktop.
+	pub voice_streams: Vec<WatchedStreamUi>,
+	/// Notice shown after a watched stream fails or ends (cleared when watching starts or call ends).
+	pub voice_stream_notice: &'static str,
 	pub voice_popout_available: bool,
 	voice_popout: Option<voice::VoicePopout>,
 	pub voice_remote_hdr: Vec<(Id, MediaView)>,
-	pub voice_stream_status: &'static str,
-	pub voice_stream_status_scope: Option<(u64, Id, u64, Id)>,
-	pub voice_stream_audio_issue_scope: Option<(u64, Id, u64, Id)>,
 	/// Session-only stream playback level; unset is 100%. Mute preserves the level.
 	voice_stream_volume: Option<u16>,
 	voice_stream_muted: bool,
@@ -663,11 +691,6 @@ pub struct MessagingUi {
 	/// Persisted per-streamer volume overrides (max 128) and local mutes (max 128).
 	voice_stream_volumes: Vec<(u64, u16)>,
 	voice_stream_muted_users: Vec<u64>,
-	/// Local Go Live watch pause, zoom (`1.0..=4.0`), pan offset, and viewer list popover.
-	pub voice_stream_paused_local: bool,
-	voice_stream_zoom: f32,
-	voice_stream_pan: egui::Vec2,
-	voice_stream_zoom_scope: Option<(u64, Id, u64, Id)>,
 	/// Participants whose remote video decoding/rendering is locally disabled (max 64).
 	voice_disabled_video_users: Vec<u64>,
 	/// Persisted opt-in for automatic floating mini-player on channel switch (default false).
@@ -1099,6 +1122,47 @@ impl MessagingUi {
 		} else {
 			self.voice_stream_muted_users.retain(|id| *id != streamer.0);
 		}
+	}
+
+	pub fn watched_stream_ui(&self, scope: StreamScope) -> Option<&WatchedStreamUi> {
+		self.voice_streams.iter().find(|entry| entry.scope == scope)
+	}
+
+	pub fn watched_stream_ui_mut(&mut self, scope: StreamScope) -> Option<&mut WatchedStreamUi> {
+		self.voice_streams
+			.iter_mut()
+			.find(|entry| entry.scope == scope)
+	}
+
+	pub fn ensure_watched_stream_ui(&mut self, scope: StreamScope) -> Option<&mut WatchedStreamUi> {
+		if let Some(index) = self
+			.voice_streams
+			.iter()
+			.position(|entry| entry.scope == scope)
+		{
+			return self.voice_streams.get_mut(index);
+		}
+		if self.voice_streams.len() >= client_core::voice::MAX_WATCHED_STREAMS {
+			return None;
+		}
+		self.voice_streams.push(WatchedStreamUi::new(scope));
+		self.voice_streams.last_mut()
+	}
+
+	pub fn voice_stream_paused_local_for(&self, scope: StreamScope) -> bool {
+		self.watched_stream_ui(scope)
+			.is_some_and(|entry| entry.paused_local)
+	}
+
+	pub fn set_voice_stream_paused_local_for(&mut self, scope: StreamScope, paused: bool) {
+		if let Some(entry) = self.ensure_watched_stream_ui(scope) {
+			entry.paused_local = paused;
+		}
+	}
+
+	pub fn retain_voice_streams(&mut self, scopes: &[StreamScope]) {
+		self.voice_streams
+			.retain(|entry| scopes.contains(&entry.scope));
 	}
 
 	pub fn voice_video_disabled(&self, user: Id) -> bool {

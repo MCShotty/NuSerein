@@ -7,7 +7,8 @@ use crate::{
 	diagnostics::{Signal, Video},
 	video_receive::{
 		Admission, DecoderQueue, Encoded, MAX_SOURCES, Receivers, SourceLifetime, VideoSink, admit,
-		nack, pli, remove as remove_decoder, retain_sources, spawn_decoder_with_hardware,
+		nack, pli, remove as remove_decoder, retain_sources, spawn_decoder_with_budget,
+		spawn_decoder_with_hardware,
 	},
 };
 use client_core::voice::VoiceConnection;
@@ -417,7 +418,7 @@ pub async fn run(
 	controls: watch::Receiver<Controls>,
 	camera: Option<tokio::sync::mpsc::Receiver<crate::camera_video::Frame>>,
 	remote_video: Option<VideoSink>,
-	stream_audio: Option<Receiver<Frame>>,
+	stream_audio: Option<[Receiver<crate::StreamFrame>; crate::MAX_WATCHED_STREAMS]>,
 	effects: Option<crate::Effects>,
 	emit: impl Fn(Status) -> Result<(), ()> + Send + 'static,
 ) -> Result<(), &'static str> {
@@ -444,7 +445,7 @@ pub async fn run_with_identity(
 	controls: watch::Receiver<Controls>,
 	camera: Option<tokio::sync::mpsc::Receiver<crate::camera_video::Frame>>,
 	remote_video: Option<VideoSink>,
-	stream_audio: Option<Receiver<Frame>>,
+	stream_audio: Option<[Receiver<crate::StreamFrame>; crate::MAX_WATCHED_STREAMS]>,
 	effects: Option<crate::Effects>,
 	emit: impl Fn(Status) -> Result<(), ()> + Send + 'static,
 	identity: Arc<Identity>,
@@ -476,7 +477,7 @@ async fn run_inner(
 	mut controls: watch::Receiver<Controls>,
 	mut camera: Option<tokio::sync::mpsc::Receiver<crate::camera_video::Frame>>,
 	remote_video: Option<VideoSink>,
-	stream_audio: Option<Receiver<Frame>>,
+	stream_audio: Option<[Receiver<crate::StreamFrame>; crate::MAX_WATCHED_STREAMS]>,
 	effects: Option<crate::Effects>,
 	emit: impl Fn(Status) -> Result<(), ()>,
 	identity: Arc<Identity>,
@@ -544,7 +545,7 @@ async fn run_inner(
 	let mut ssrc = 0u32;
 	let mut video = crate::camera_video::Sender::new(video_settings);
 	let mut mixer = crate::mixer::Mixer::default();
-	let mut stream_playout = crate::stream_playout::Playout::default();
+	let mut stream_playout = crate::stream_playout::StreamAudioBus::default();
 	let mut seq_ack: i64 = -1;
 	let mut heartbeat_ms: Option<u64> = None;
 	let mut heartbeat_at = Instant::now();
@@ -862,8 +863,8 @@ async fn run_inner(
 					let local_speaking = local_activity > 0;
 					let local_priority = local_speaking && control.priority_speaking;
 					let (mut frame,remote_audio,aux_duck)=mixer.pop_with_attenuation(&control.user_volumes,local_speaking,local_priority,control.attenuation);
-					// Keep the auxiliary stream close to live even if this clock misses a tick.
-					if let Some(aux)=&stream_audio && let Some(extra)=stream_playout.next(aux,control.stream_volume,true,stalled) {
+					// Keep auxiliary watched streams close to live even if this clock misses a tick.
+					if let Some(aux)=&stream_audio && let Some(extra)=stream_playout.next(aux,&control.stream_volumes,true,stalled) {
 						match &mut frame {
 							Some(mixed)=>for (out,sample) in mixed.iter_mut().zip(extra.iter()) {*out=(*out+sample*aux_duck).clamp(-1.0,1.0);},
 							None=>{
@@ -895,7 +896,7 @@ async fn run_inner(
 					if let Some(frame)=frame {drops = u64::from(playback.try_send(frame).is_err());}
 					if !heard && remote_audio {heard=true;emit(Status::RemoteAudio).map_err(|_|"Call interface closed")?;}
 				} else {
-					mixer.clear();if let Some(aux)=&stream_audio {let _=stream_playout.next(aux,0,false,false);}
+					mixer.clear();if let Some(aux)=&stream_audio {let _=stream_playout.next(aux,&[crate::StreamAudioControl::default(); crate::MAX_WATCHED_STREAMS],false,false);}
 					// Local clips need no encrypted peer audio; deafen still silences them.
 					if let Some(effects)=&effects {
 						if control.deafened {effects.clear();} else {
@@ -1702,6 +1703,7 @@ pub async fn run_stream(
 		run_stream_inner(
 			credentials,
 			identity,
+			None,
 			Some(video),
 			None,
 			None,
@@ -1721,7 +1723,7 @@ pub async fn watch_stream(
 	credentials: VoiceConnection,
 	identity: Arc<Identity>,
 	sink: VideoSink,
-	audio: Option<SyncSender<Frame>>,
+	audio: Option<crate::StreamAudioSink>,
 	emit: impl Fn(Status) -> Result<(), ()> + Send + 'static,
 ) -> Result<(), &'static str> {
 	watch_stream_on_adapter(credentials, identity, sink, audio, None, emit).await
@@ -1731,7 +1733,7 @@ pub async fn watch_stream_on_adapter(
 	credentials: VoiceConnection,
 	identity: Arc<Identity>,
 	sink: VideoSink,
-	audio: Option<SyncSender<Frame>>,
+	audio: Option<crate::StreamAudioSink>,
 	adapter: Option<model::VideoAdapter>,
 	emit: impl Fn(Status) -> Result<(), ()> + Send + 'static,
 ) -> Result<(), &'static str> {
@@ -1742,7 +1744,7 @@ pub async fn watch_stream_with_hardware(
 	credentials: VoiceConnection,
 	identity: Arc<Identity>,
 	sink: VideoSink,
-	audio: Option<SyncSender<Frame>>,
+	audio: Option<crate::StreamAudioSink>,
 	adapter: Option<model::VideoAdapter>,
 	prefer_hardware: bool,
 	emit: impl Fn(Status) -> Result<(), ()> + Send + 'static,
@@ -1750,6 +1752,7 @@ pub async fn watch_stream_with_hardware(
 	watch_stream_controlled(
 		credentials,
 		identity,
+		None,
 		sink,
 		audio,
 		adapter,
@@ -1764,8 +1767,9 @@ pub async fn watch_stream_with_hardware(
 pub async fn watch_stream_controlled(
 	credentials: VoiceConnection,
 	identity: Arc<Identity>,
+	streamer: Option<model::Id>,
 	sink: VideoSink,
-	audio: Option<SyncSender<Frame>>,
+	audio: Option<crate::StreamAudioSink>,
 	adapter: Option<model::VideoAdapter>,
 	prefer_hardware: bool,
 	paused: Option<Arc<AtomicBool>>,
@@ -1776,6 +1780,7 @@ pub async fn watch_stream_controlled(
 		run_stream_inner(
 			credentials,
 			identity,
+			streamer,
 			None,
 			Some(sink),
 			audio,
@@ -1793,9 +1798,10 @@ pub async fn watch_stream_controlled(
 async fn run_stream_inner(
 	credentials: VoiceConnection,
 	identity: Arc<Identity>,
+	streamer: Option<model::Id>,
 	mut video: Option<crate::screen::Video>,
 	sink: Option<VideoSink>,
-	audio: Option<SyncSender<Frame>>,
+	audio: Option<crate::StreamAudioSink>,
 	adapter: Option<model::VideoAdapter>,
 	prefer_hardware: bool,
 	paused: Option<Arc<AtomicBool>>,
@@ -1803,6 +1809,7 @@ async fn run_stream_inner(
 	url: String,
 	local_test: bool,
 ) -> Result<(), &'static str> {
+	const STREAM_RECEIVE_QUEUE_BYTES: usize = 16 * 1024 * 1024;
 	let video_settings = video
 		.as_ref()
 		.map_or_else(VideoSettings::default, |video| video.video_settings);
@@ -1816,6 +1823,9 @@ async fn run_stream_inner(
 		},
 		std::time::Instant::now(),
 	);
+	if video.is_none() {
+		connection.streamer = streamer;
+	}
 	let timing = Arc::new(crate::stream_sync::StreamSync::default());
 	let sink = sink.map(|sink| {
 		let timing = timing.clone();
@@ -1839,7 +1849,9 @@ async fn run_stream_inner(
 	});
 
 	let (decoder, lost) = match sink
-		.map(|sink| spawn_decoder_with_hardware(sink, adapter, prefer_hardware))
+		.map(|sink| {
+			spawn_decoder_with_budget(sink, adapter, prefer_hardware, STREAM_RECEIVE_QUEUE_BYTES)
+		})
 		.transpose()?
 	{
 		Some((decoder, lost)) => (Some(decoder), Some(lost)),
@@ -2144,7 +2156,11 @@ async fn run_stream_inner(
 					if secure {
 						let start=metrics.start();
 						if let (Some(frame),_,clock)=mixer.pop_timed() {
-							let dropped=audio.try_send(frame).is_err();
+							let dropped=audio.sender.try_send(crate::StreamFrame {
+								streamer: audio.streamer,
+								epoch: audio.epoch,
+								pcm: frame,
+							}).is_err();
 							if !dropped { if let Some((user,timestamp))=clock { timing.audio(user,timestamp,now.into_std()+PLAYOUT_OFFSET); } else { timing.mixed_audio(); } }
 							metrics.finish(crate::diagnostics::Stage::Mix,start);
 							metrics.poll(false,u64::from(dropped),false,0);

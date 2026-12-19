@@ -753,7 +753,7 @@ impl Connection {
                     bootstrap: Some(bootstrap_receive),
                 };
                 let (member_send,member_receive)=watch::channel(None);
-                let (voice_send,voice_receive)=mpsc::channel(8);
+                let (voice_send,voice_receive)=mpsc::channel(32);
 				let (activity_send,activity_receive)=watch::channel(None);
 				let (member_query_send, member_query_receive) = watch::channel([None, None]);
                 let dm_channels=Arc::new(Mutex::new(BTreeMap::new()));
@@ -1521,7 +1521,7 @@ impl Connection {
 								let control=*control;
 								let (channel,request,stream_request,streamer)=match control {
 									V::WatchStream{channel,request,stream_request,streamer}=>(channel,request,stream_request,Some(streamer)),
-									V::StopWatching{channel,request,stream_request}=>(channel,request,stream_request,None),
+									V::StopWatching{channel,request,stream_request,streamer: _}=>(channel,request,stream_request,None),
 									_=>unreachable!(),
 								};
 								let message=if !*voice_availability.borrow() {

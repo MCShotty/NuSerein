@@ -1189,10 +1189,8 @@ pub fn voice_demo_state() -> State {
 	state.voice.roster[2].participant.streaming = true;
 	state.voice.active = Some(Call {
 		camera: false,
-		watching: None,
+		watched_streams: Vec::new(),
 		stream_viewers: Vec::new(),
-		watched_stream_viewers: Vec::new(),
-		watched_stream_paused: false,
 		channel: Id(25),
 		guild: Some(Id(10)),
 		initial_request: 0,
@@ -1290,10 +1288,8 @@ pub fn call_demo_state() -> State {
 	};
 	state.voice.active = Some(Call {
 		camera: false,
-		watching: None,
+		watched_streams: Vec::new(),
 		stream_viewers: Vec::new(),
-		watched_stream_viewers: Vec::new(),
-		watched_stream_paused: false,
 		channel: Id(22),
 		guild: None,
 		initial_request: 0,
