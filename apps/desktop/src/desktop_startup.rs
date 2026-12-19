@@ -125,67 +125,70 @@ impl Desktop {
 		let mut state = State::default();
 		#[cfg(feature = "demo")]
 		if demo {
-			state = {
-				if std::env::args().any(|arg| arg == "--demo-slash-commands") {
-					slash_demo::preview()
-				} else if std::env::args().any(|arg| arg == "--demo-polls") {
-					polls_demo::preview()
-				} else if std::env::args().any(|arg| arg == "--demo-components") {
-					components_demo::preview()
-				} else if std::env::args().any(|arg| arg == "--demo-forwarded") {
-					test_support::forwarded_demo_state()
-				} else if std::env::args()
-					.any(|arg| arg == "--demo-audio" || arg == "--demo-voice-messages")
+			state =
 				{
-					test_support::audio_demo_state()
-				} else if std::env::args().any(|arg| {
-					matches!(
-						arg.as_str(),
-						"--demo-video" | "--demo-video-playing" | "--demo-video-paused"
-					)
-				}) {
-					test_support::video_demo_state()
-				} else if std::env::args().any(|arg| arg == "--demo-friends") {
-					test_support::friends_demo_state()
-				} else if std::env::args().any(|arg| arg == "--demo-system-messages") {
-					test_support::system_demo_state()
-				} else if std::env::args().any(|arg| arg == "--demo-code") {
-					test_support::code_demo_state()
-				} else if std::env::args().any(|arg| arg == "--demo-message-links") {
-					test_support::message_links_demo_state()
-				} else if std::env::args().any(|arg| arg == "--demo-notifications") {
-					test_support::notification_demo_state()
-				} else if std::env::args().any(|arg| {
-					matches!(
-						arg.as_str(),
-						"--demo-voice" | "--demo-voice-failed" | "--demo-voice-video"
-					)
-				}) {
-					test_support::voice_demo_state()
-				} else if std::env::args().any(|arg| arg == "--demo-existing-call") {
-					test_support::existing_call_demo_state()
-				} else if std::env::args()
-					.any(|arg| matches!(arg.as_str(), "--demo-call" | "--demo-call-stream"))
-				{
-					test_support::call_demo_state()
-				} else if std::env::args().any(|arg| {
-					matches!(
-						arg.as_str(),
-						"--demo-empty-channel" | "--demo-empty-channel-long"
-					)
-				}) {
-					test_support::empty_channel_demo_state(
-						std::env::args().any(|arg| arg == "--demo-empty-channel-long"),
-					)
-				} else if std::env::args().any(|arg| arg == "--demo-chat") {
-					test_support::chat_demo_state()
-				} else {
-					let mut state = test_support::demo_state();
-					test_support::seed_demo_folder_mosaic(&mut state);
-					test_support::seed_access_marks(&mut state);
-					state
-				}
-			};
+					if std::env::args().any(|arg| arg == "--demo-slash-commands") {
+						slash_demo::preview()
+					} else if std::env::args().any(|arg| arg == "--demo-polls") {
+						polls_demo::preview()
+					} else if std::env::args().any(|arg| arg == "--demo-components") {
+						components_demo::preview()
+					} else if std::env::args().any(|arg| arg == "--demo-forwarded") {
+						test_support::forwarded_demo_state()
+					} else if std::env::args()
+						.any(|arg| arg == "--demo-audio" || arg == "--demo-voice-messages")
+					{
+						test_support::audio_demo_state()
+					} else if std::env::args().any(|arg| {
+						matches!(
+							arg.as_str(),
+							"--demo-video" | "--demo-video-playing" | "--demo-video-paused"
+						)
+					}) {
+						test_support::video_demo_state()
+					} else if std::env::args().any(|arg| arg == "--demo-friends") {
+						test_support::friends_demo_state()
+					} else if std::env::args().any(|arg| arg == "--demo-system-messages") {
+						test_support::system_demo_state()
+					} else if std::env::args().any(|arg| arg == "--demo-code") {
+						test_support::code_demo_state()
+					} else if std::env::args().any(|arg| arg == "--demo-message-links") {
+						test_support::message_links_demo_state()
+					} else if std::env::args().any(|arg| arg == "--demo-notifications") {
+						test_support::notification_demo_state()
+					} else if std::env::args().any(|arg| {
+						matches!(
+							arg.as_str(),
+							"--demo-voice"
+								| "--demo-voice-failed" | "--demo-voice-video"
+								| "--demo-multi-stream" | "--demo-multi-stream-debug"
+						)
+					}) {
+						test_support::voice_demo_state()
+					} else if std::env::args().any(|arg| arg == "--demo-existing-call") {
+						test_support::existing_call_demo_state()
+					} else if std::env::args()
+						.any(|arg| matches!(arg.as_str(), "--demo-call" | "--demo-call-stream"))
+					{
+						test_support::call_demo_state()
+					} else if std::env::args().any(|arg| {
+						matches!(
+							arg.as_str(),
+							"--demo-empty-channel" | "--demo-empty-channel-long"
+						)
+					}) {
+						test_support::empty_channel_demo_state(
+							std::env::args().any(|arg| arg == "--demo-empty-channel-long"),
+						)
+					} else if std::env::args().any(|arg| arg == "--demo-chat") {
+						test_support::chat_demo_state()
+					} else {
+						let mut state = test_support::demo_state();
+						test_support::seed_demo_folder_mosaic(&mut state);
+						test_support::seed_access_marks(&mut state);
+						state
+					}
+				};
 		}
 		#[cfg(feature = "demo")]
 		if demo && std::env::args().any(|arg| arg == "--demo-group-dm") {
@@ -496,12 +499,166 @@ impl Desktop {
 			let texture =
 				cc.egui_ctx
 					.load_texture("synthetic-stream", image, egui::TextureOptions::LINEAR);
-			messaging.voice_stream_view = Some(egui::load::SizedTexture::from_handle(&texture));
+			if let Some(call) = state.voice.active.as_ref() {
+				let scope = (state.generation, call.channel, call.request, peer);
+				if let Some(entry) = messaging.ensure_watched_stream_ui(scope) {
+					entry.view = Some(egui::load::SizedTexture::from_handle(&texture));
+					entry.picture_scope = Some(scope);
+					entry.status = "Watching the stream";
+				}
+			}
 			demo_textures.push(texture);
-			messaging.voice_stream_status = "Watching the stream";
 			// `--demo-focus` additionally opens the enlarged stage layout.
 			if std::env::args().any(|arg| arg == "--demo-focus") {
 				messaging.voice_focus = Some(ui::StageFocus::Stream(peer));
+			}
+		}
+		// `--demo-multi-stream` / `--demo-multi-stream-debug`: four peers stream simultaneously in
+		// the guild voice room so the 4-stream spotlight grid and multi-stream Voice Debug tabs
+		// render offline without any capture or network.
+		#[cfg(feature = "demo")]
+		if demo
+			&& std::env::args().any(|arg| {
+				matches!(
+					arg.as_str(),
+					"--demo-multi-stream" | "--demo-multi-stream-debug"
+				)
+			}) {
+			let debug_open = std::env::args().any(|arg| arg == "--demo-multi-stream-debug");
+			let extra_peers = [
+				(model::Id(4), "Kai", false, false),
+				(model::Id(5), "Nadia", true, false),
+			];
+			for (id, name, muted, deafened) in extra_peers {
+				let participant = client_core::voice::Participant {
+					user: id,
+					muted,
+					deafened,
+					server_muted: false,
+					server_deafened: false,
+					stage: Default::default(),
+					video: false,
+					streaming: true,
+				};
+				state.voice.roster.push(client_core::voice::RosterEntry {
+					guild: model::Id(10),
+					channel: model::Id(25),
+					participant,
+					member: Some(model::Member {
+						roles: vec![],
+						user: model::User {
+							member_avatar: None,
+							username: None,
+							id,
+							name: name.into(),
+							avatar: None,
+							webhook: false,
+							kind: Default::default(),
+							discriminator: 0,
+							primary_guild: None,
+							cosmetics: None,
+						},
+						nick: None,
+						status: None,
+						custom_status: None,
+						custom_status_emoji: None,
+						activities: vec![],
+						clients: model::ClientPlatforms::default(),
+					}),
+				});
+				if let Some(call) = &mut state.voice.active {
+					call.participants.push(participant);
+				}
+			}
+			let streamers = [model::Id(2), model::Id(3), model::Id(4), model::Id(5)];
+			for entry in &mut state.voice.roster {
+				if streamers.contains(&entry.participant.user) {
+					entry.participant.streaming = true;
+				}
+			}
+			if let Some(call) = &mut state.voice.active {
+				for participant in &mut call.participants {
+					if streamers.contains(&participant.user) {
+						participant.streaming = true;
+					}
+				}
+			}
+			for peer in streamers {
+				let _ = state.watch_stream(peer);
+			}
+			if let Some(call) = &mut state.voice.active {
+				let viewer_sets: [&[model::Id]; 4] = [
+					&[model::Id(1), model::Id(5)],
+					&[model::Id(1), model::Id(2), model::Id(4)],
+					&[model::Id(1)],
+					&[model::Id(1), model::Id(3)],
+				];
+				for (idx, watched) in call.watched_streams.iter_mut().enumerate() {
+					if let Some(viewers) = viewer_sets.get(idx) {
+						watched.viewers = viewers.to_vec();
+					}
+				}
+			}
+			let palettes: [([u8; 3], [u8; 3], [u8; 3]); 4] = [
+				([20, 34, 62], [38, 128, 198], [96, 188, 240]),
+				([52, 26, 36], [190, 92, 54], [244, 178, 92]),
+				([18, 46, 42], [44, 152, 118], [116, 224, 176]),
+				([42, 24, 66], [142, 74, 198], [218, 138, 244]),
+			];
+			let (width, height) = (640usize, 360usize);
+			if let Some(call) = state.voice.active.as_ref() {
+				let (generation, channel, request) = (state.generation, call.channel, call.request);
+				for (idx, peer) in streamers.into_iter().enumerate() {
+					let (base, mid, accent) = palettes[idx];
+					let pixels = (0..width * height)
+						.map(|i| {
+							let (x, y) = (i % width, i / width);
+							let grid = usize::from(x % 64 < 2 || y % 64 < 2) as f32;
+							let panel = usize::from(
+								(40..width - 40).contains(&x) && (36..height - 36).contains(&y),
+							) as f32;
+							let fx = x as f32 / width as f32;
+							let fy = y as f32 / height as f32;
+							let diag = (((fx * 3.0 + fy * 2.0 + idx as f32 * 0.7).sin() + 1.0)
+								* 0.5) * panel;
+							let mix = |a: u8, b: u8, c: u8| -> u8 {
+								let v = f32::from(a) * (1.0 - diag * 0.65)
+									+ f32::from(b) * (diag * 0.65)
+									+ f32::from(c) * (grid * 0.35);
+								v.clamp(0.0, 255.0) as u8
+							};
+							egui::Color32::from_rgb(
+								mix(base[0], mid[0], accent[0]),
+								mix(base[1], mid[1], accent[1]),
+								mix(base[2], mid[2], accent[2]),
+							)
+						})
+						.collect();
+					let image = egui::ColorImage {
+						size: [width, height],
+						source_size: egui::vec2(width as f32, height as f32),
+						pixels,
+					};
+					let texture = cc.egui_ctx.load_texture(
+						format!("synthetic-multi-stream-{idx}"),
+						image,
+						egui::TextureOptions::LINEAR,
+					);
+					let scope = (generation, channel, request, peer);
+					if let Some(entry) = messaging.ensure_watched_stream_ui(scope) {
+						entry.view = Some(egui::load::SizedTexture::from_handle(&texture));
+						entry.picture_scope = Some(scope);
+						entry.status = "Watching the stream";
+					}
+					demo_textures.push(texture);
+				}
+			}
+			messaging.set_voice_stream_volume_for(model::Id(3), 70);
+			messaging.pin_watched_streams(&state);
+			if debug_open {
+				messaging.preview_voice_connection(&state, true);
+			} else {
+				messaging.preview_voice_connection_stage(&state);
 			}
 		}
 		// `--demo-voice-video`: Robin's camera is a synthetic gradient and starts enlarged, so the

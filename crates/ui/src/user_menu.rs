@@ -967,10 +967,8 @@ mod tests {
 					deafened: true,
 					participants: vec![],
 					camera: false,
-					watching: None,
+					watched_streams: Vec::new(),
 					stream_viewers: Vec::new(),
-					watched_stream_viewers: Vec::new(),
-					watched_stream_paused: false,
 					error: None,
 					reconnecting: None,
 				});

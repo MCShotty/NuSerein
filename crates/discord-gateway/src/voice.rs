@@ -61,7 +61,7 @@ pub(super) struct Calls {
 	departing_session: Option<Secret>,
 	pub(super) departure_deadline: Option<Instant>,
 	stream: Option<StreamAttempt>,
-	watch: Option<WatchAttempt>,
+	watches: Vec<WatchAttempt>,
 	// Optional metadata, retained until READY_SUPPLEMENTAL or reset within the roster budget.
 	// Overflow leaves participants using the existing user-ID fallback.
 	pub(super) users: BTreeMap<Id, User>,
@@ -96,7 +96,7 @@ impl Calls {
 		self.departing_session = None;
 		self.departure_deadline = None;
 		self.stream = None;
-		self.watch = None;
+		self.watches.clear();
 		self.users.clear();
 	}
 	pub(super) fn invalidate(&mut self, channel: Id) {
@@ -108,7 +108,7 @@ impl Calls {
 			self.negotiation_server = None;
 			self.session_confirmed = false;
 			self.stream = None;
-			self.watch = None;
+			self.watches.clear();
 			self.camera = false;
 		}
 	}
@@ -348,7 +348,7 @@ impl Calls {
 				}
 				self.active = Some((channel, request));
 				self.stream = None;
-				self.watch = None;
+				self.watches.clear();
 				self.active_guild = guild;
 				self.active_session = None;
 				self.negotiation_server = None;
@@ -366,7 +366,7 @@ impl Calls {
 					self.negotiation_server = None;
 					self.session_confirmed = false;
 					self.stream = None;
-					self.watch = None;
+					self.watches.clear();
 					self.camera = false;
 				}
 				return Ok(None);
@@ -385,7 +385,7 @@ impl Calls {
 				self.departing_guild = self.active_guild;
 				self.departure_deadline = Some(Instant::now() + Duration::from_secs(10));
 				self.stream = None;
-				self.watch = None;
+				self.watches.clear();
 				self.muted = true;
 				self.deafened = true;
 				self.camera = false;
@@ -586,12 +586,10 @@ impl Calls {
 				stream_request,
 				streamer,
 			} => {
-				// Re-requesting the same stream replaces a stale attempt; a different one
-				// requires stopping first, which the viewer always sends.
-				if self
-					.watch
-					.as_ref()
-					.is_some_and(|watch| watch.streamer != streamer)
+				// Re-requesting the same stream replaces a stale attempt; up to
+				// `MAX_WATCHED_STREAMS` concurrent distinct streamers may be watched at once.
+				let existing = self.watches.iter().position(|w| w.streamer == streamer);
+				if (existing.is_none() && self.watches.len() >= voice::MAX_WATCHED_STREAMS)
 					|| self.active != Some((channel, request))
 					|| self.allowed.get(&channel) != Some(&self.active_guild)
 					|| streamer.0 == 0
@@ -604,33 +602,43 @@ impl Calls {
 					|guild| format!("guild:{guild}:{channel}:{streamer}"),
 				);
 				let packet = json!({"op":20,"d":{"stream_key":key}});
-				self.watch = Some(WatchAttempt {
+				let attempt = WatchAttempt {
 					channel,
 					request,
 					stream_request,
 					streamer,
 					key,
 					created: None,
-				});
+				};
+				if let Some(index) = existing {
+					self.watches[index] = attempt;
+				} else {
+					self.watches.push(attempt);
+				}
 				Ok(Some(Frame::Text(packet.to_string().into())))
 			}
 			Command::StopWatching {
 				channel,
 				request,
 				stream_request,
+				streamer,
 			} => {
-				let Some(watch) = &self.watch else {
+				let Some(index) = self.watches.iter().position(|watch| {
+					(
+						watch.channel,
+						watch.request,
+						watch.stream_request,
+						watch.streamer,
+					) == (channel, request, stream_request, streamer)
+				}) else {
 					return Ok(None);
 				};
-				if (watch.channel, watch.request, watch.stream_request)
-					!= (channel, request, stream_request)
-				{
-					return Ok(None);
-				}
 				// Viewers leave with the same opcode; later events for the key are ignored.
-				let key = self.watch.take().map(|watch| watch.key);
+				let watch = self.watches.remove(index);
 				Ok(Some(Frame::Text(
-					json!({"op":19,"d":{"stream_key":key}}).to_string().into(),
+					json!({"op":19,"d":{"stream_key":watch.key}})
+						.to_string()
+						.into(),
 				)))
 			}
 			Command::StopStream {
@@ -672,14 +680,15 @@ impl Calls {
 		}
 		Ok(())
 	}
-	/// Emit a watch outcome. A failure also releases the slot so the viewer can retry.
+	/// Emit a watch outcome for `index`. A failure also releases the slot so the viewer can retry.
 	fn emit_watch(
 		&mut self,
+		index: usize,
 		event: screen::Event,
 		emit: &impl Fn(Event) -> Result<(), Failure>,
 	) -> Result<(), Failure> {
 		let failed = matches!(event, screen::Event::Failed(_));
-		if let Some(watch) = &self.watch {
+		if let Some(watch) = self.watches.get(index) {
 			emit(Event::Voice(voice::Event::Watch {
 				channel: watch.channel,
 				request: watch.request,
@@ -688,13 +697,14 @@ impl Calls {
 				event,
 			}))?;
 		}
-		if failed {
-			self.watch = None;
+		if failed && index < self.watches.len() {
+			self.watches.remove(index);
 		}
 		Ok(())
 	}
 	fn watch_dispatch(
 		&mut self,
+		index: usize,
 		kind: &str,
 		data: &[u8],
 		emit: &impl Fn(Event) -> Result<(), Failure>,
@@ -703,6 +713,7 @@ impl Calls {
 			"STREAM_CREATE" => {
 				let Ok(created) = decode::<stream::Created>(data) else {
 					return self.emit_watch(
+						index,
 						screen::Event::Failed("Discord sent invalid stream setup"),
 						emit,
 					);
@@ -711,15 +722,17 @@ impl Calls {
 					created.rtc_server_id,
 					created.rtc_channel_id.unwrap_or(created.rtc_server_id),
 				);
-				match self.watch.as_ref().and_then(|watch| watch.created) {
+				match self.watches.get(index).and_then(|watch| watch.created) {
 					Some(previous) if previous != ids => self.emit_watch(
+						index,
 						screen::Event::Failed("Discord changed the stream connection identity"),
 						emit,
 					)?,
 					Some(_) => {}
 					None => {
-						self.watch.as_mut().unwrap().created = Some(ids);
+						self.watches[index].created = Some(ids);
 						self.emit_watch(
+							index,
 							screen::Event::Created {
 								rtc_server: ids.0,
 								rtc_channel: ids.1,
@@ -732,6 +745,7 @@ impl Calls {
 			"STREAM_SERVER_UPDATE" => {
 				let Ok(mut server) = decode::<stream::ServerUpdate>(data) else {
 					return self.emit_watch(
+						index,
 						screen::Event::Failed("Discord sent invalid stream server data"),
 						emit,
 					);
@@ -743,6 +757,7 @@ impl Calls {
 						.is_some_and(|endpoint| endpoint.len() > 512)
 				{
 					return self.emit_watch(
+						index,
 						screen::Event::Failed("Discord sent oversized stream server data"),
 						emit,
 					);
@@ -750,11 +765,13 @@ impl Calls {
 				let token = Zeroizing::new(std::mem::take(&mut server.token));
 				let Ok(token) = Secret::new(token.to_string()) else {
 					return self.emit_watch(
+						index,
 						screen::Event::Failed("Discord sent invalid stream server data"),
 						emit,
 					);
 				};
 				self.emit_watch(
+					index,
 					screen::Event::Server {
 						token: Some(token),
 						endpoint: server.endpoint,
@@ -773,6 +790,7 @@ impl Calls {
 					.filter(|id| id.0 != 0)
 					.collect();
 				self.emit_watch(
+					index,
 					screen::Event::Updated {
 						paused: updated.paused,
 						viewers,
@@ -784,8 +802,10 @@ impl Calls {
 				let reason = decode::<stream::Deleted>(data)
 					.ok()
 					.and_then(|deleted| deletion_reason(deleted.reason.as_deref()));
-				self.emit_watch(screen::Event::Deleted { reason }, emit)?;
-				self.watch = None;
+				self.emit_watch(index, screen::Event::Deleted { reason }, emit)?;
+				if index < self.watches.len() {
+					self.watches.remove(index);
+				}
 			}
 			_ => {}
 		}
@@ -800,26 +820,24 @@ impl Calls {
 		let Ok(key) = decode::<stream::Key>(data) else {
 			return Ok(());
 		};
-		if let Some(watch) = &self.watch
-			&& (self.active != Some((watch.channel, watch.request))
-				|| self.allowed.get(&watch.channel) != Some(&self.active_guild))
-		{
-			self.watch = None;
-		}
+		self.watches.retain(|watch| {
+			self.active == Some((watch.channel, watch.request))
+				&& self.allowed.get(&watch.channel) == Some(&self.active_guild)
+		});
 		if key.stream_key.len() <= 128
-			&& self
-				.watch
-				.as_ref()
-				.is_some_and(|watch| watch.key == key.stream_key)
+			&& let Some(index) = self
+				.watches
+				.iter()
+				.position(|watch| watch.key == key.stream_key)
 		{
-			return self.watch_dispatch(kind, data, emit);
+			return self.watch_dispatch(index, kind, data, emit);
 		}
 		if let Some(stream) = &self.stream
 			&& (self.active != Some((stream.channel, stream.request))
 				|| self.allowed.get(&stream.channel) != Some(&self.active_guild))
 		{
 			self.stream = None;
-			self.watch = None;
+			self.watches.clear();
 			return Ok(());
 		}
 		if key.stream_key.len() > 128
@@ -1011,7 +1029,7 @@ impl Calls {
 			self.negotiation_server = None;
 			self.session_confirmed = false;
 			self.stream = None;
-			self.watch = None;
+			self.watches.clear();
 			self.camera = false;
 			emit(Event::Voice(voice::Event::TakenOver {
 				channel,
@@ -1059,7 +1077,7 @@ impl Calls {
 			self.negotiation_server = None;
 			self.session_confirmed = false;
 			self.stream = None;
-			self.watch = None;
+			self.watches.clear();
 			self.camera = false;
 		}
 		Ok(())
@@ -1100,7 +1118,7 @@ impl Calls {
 						self.negotiation_server = None;
 						self.session_confirmed = false;
 						self.stream = None;
-						self.watch = None;
+						self.watches.clear();
 						self.camera = false;
 					}
 					emit(Event::Voice(voice::Event::Deleted {
@@ -3014,5 +3032,95 @@ mod tests {
 			"STREAM_UPDATE must emit screen::Event::Updated with viewers and paused state (got {} events)",
 			events.len()
 		);
+	}
+
+	#[test]
+	fn concurrent_multi_stream_watches_bound_slots_and_route_by_stream_key() {
+		let mut calls = Calls::default();
+		calls.allowed.insert(Id(20), Some(Id(10)));
+		calls.active = Some((Id(20), 7));
+		calls.active_guild = Some(Id(10));
+		calls.active_session = Some(Secret::new("sess".into()).unwrap());
+		// Up to MAX_WATCHED_STREAMS (4) concurrent op:20 watch requests succeed.
+		for (idx, streamer) in [2_u64, 3, 4, 5].into_iter().enumerate() {
+			let frame = calls
+				.stream_packet(
+					Command::WatchStream {
+						channel: Id(20),
+						request: 7,
+						stream_request: 100 + idx as u64,
+						streamer: Id(streamer),
+					},
+					Some(Id(1)),
+				)
+				.unwrap();
+			assert!(frame.is_some(), "streamer {streamer} must send op:20");
+		}
+		// A 5th distinct streamer is rejected with Forbidden.
+		assert!(matches!(
+			calls.stream_packet(
+				Command::WatchStream {
+					channel: Id(20),
+					request: 7,
+					stream_request: 104,
+					streamer: Id(6),
+				},
+				Some(Id(1)),
+			),
+			Err(Failure::Forbidden)
+		));
+		// Dispatches for streamer 3 route solely to streamer 3's stream_request (101).
+		let events = Mutex::new(Vec::new());
+		let emit = |event| {
+			events.lock().unwrap().push(event);
+			Ok(())
+		};
+		calls
+			.dispatch(
+				"STREAM_UPDATE",
+				br#"{"stream_key":"guild:10:20:3","viewer_ids":["1","9"],"paused":true}"#,
+				Some(Id(1)),
+				&emit,
+			)
+			.unwrap();
+		assert!(events.lock().unwrap().iter().any(|event| matches!(
+			event,
+			Event::Voice(voice::Event::Watch {
+				channel: Id(20),
+				request: 7,
+				stream_request: 101,
+				streamer: Id(3),
+				event: screen::Event::Updated { viewers, paused: Some(true) },
+			}) if viewers == &vec![Id(1), Id(9)]
+		)));
+		// Targeted op:19 StopWatching removes only streamer 3 and frees a slot for streamer 6.
+		let stop = calls
+			.stream_packet(
+				Command::StopWatching {
+					channel: Id(20),
+					request: 7,
+					stream_request: 101,
+					streamer: Id(3),
+				},
+				Some(Id(1)),
+			)
+			.unwrap();
+		assert!(matches!(stop, Some(Frame::Text(ref t)) if t.contains("guild:10:20:3")));
+		assert_eq!(calls.watches.len(), 3);
+		assert!(
+			calls
+				.stream_packet(
+					Command::WatchStream {
+						channel: Id(20),
+						request: 7,
+						stream_request: 105,
+						streamer: Id(6),
+					},
+					Some(Id(1)),
+				)
+				.unwrap()
+				.is_some()
+		);
+		assert_eq!(calls.watches.len(), voice::MAX_WATCHED_STREAMS);
 	}
 }

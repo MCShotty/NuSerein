@@ -30,7 +30,32 @@ pub use transport::{
 pub use video_receive::{RemoteFrame, RemotePicture, VideoSink};
 pub mod camera_video;
 
+pub const MAX_WATCHED_STREAMS: usize = client_core::voice::MAX_WATCHED_STREAMS;
 pub type Frame = [f32; 960];
+/// Per-slot watched stream audio control passed from desktop to the call mixer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct StreamAudioControl {
+	/// Streamer user ID (`0` means unused slot).
+	pub streamer: u64,
+	/// Monotonic watch session epoch; discards stale frames on instant slot reuse.
+	pub epoch: u64,
+	/// Playback percentage (`0..=200`); `0` mutes or locally pauses this stream.
+	pub volume: u16,
+}
+/// One decoded 20 ms mono 48 kHz PCM frame tagged with its owning watched stream and epoch.
+#[derive(Clone, Copy, Debug)]
+pub struct StreamFrame {
+	pub streamer: u64,
+	pub epoch: u64,
+	pub pcm: Frame,
+}
+/// Bounded sender handed to a watched-stream transport to feed one `StreamAudioBus` slot.
+#[derive(Clone)]
+pub struct StreamAudioSink {
+	pub sender: std::sync::mpsc::SyncSender<StreamFrame>,
+	pub streamer: u64,
+	pub epoch: u64,
+}
 /// Microphone PCM retains the privacy generation under which its callback began.
 #[derive(Clone, Copy, Debug)]
 pub struct CapturedFrame {
@@ -81,8 +106,8 @@ pub struct Controls {
 	pub deafened: bool,
 	/// Session-only playback percentages (0–200); zero user IDs are unused.
 	pub user_volumes: [(u64, u16); 64],
-	/// Watched stream playback percentage, independently muted with zero.
-	pub stream_volume: u16,
+	/// Up to `MAX_WATCHED_STREAMS` concurrent watched stream audio slots (`streamer == 0` unused).
+	pub stream_volumes: [StreamAudioControl; MAX_WATCHED_STREAMS],
 	/// Participants whose incoming video decoding is locally disabled; zero entries are unused.
 	pub disabled_video_users: [u64; 64],
 	/// When true, drops all incoming call camera video and signals MEDIA_SINK_WANTS `{"any": 0}`.
@@ -102,7 +127,7 @@ impl Default for Controls {
 			video_adapter: None,
 			deafened: false,
 			user_volumes: [(0, 100); 64],
-			stream_volume: 100,
+			stream_volumes: [StreamAudioControl::default(); MAX_WATCHED_STREAMS],
 			disabled_video_users: [0; 64],
 			disable_incoming_video: false,
 		}

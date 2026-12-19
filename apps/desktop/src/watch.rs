@@ -138,6 +138,8 @@ impl FrameQueue {
 	}
 }
 
+const MAX_SLOTS: usize = client_core::voice::MAX_WATCHED_STREAMS;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Context {
 	generation: u64,
@@ -145,6 +147,11 @@ struct Context {
 	request: u64,
 	stream_request: u64,
 	streamer: Id,
+}
+impl Context {
+	fn scope(self) -> ui::StreamScope {
+		(self.generation, self.channel, self.request, self.streamer)
+	}
 }
 struct Pending {
 	video_adapter: Option<model::VideoAdapter>,
@@ -154,7 +161,7 @@ struct Pending {
 	peer: Option<Id>,
 	session: Zeroizing<String>,
 	identity: Arc<Identity>,
-	audio: Option<std::sync::mpsc::SyncSender<discord_voice::Frame>>,
+	audio: Option<discord_voice::StreamAudioSink>,
 	rtc: Option<(Id, Id)>,
 	server: Option<(voice::Secret, String)>,
 	started: Instant,
@@ -174,514 +181,70 @@ struct Live {
 	paused: Arc<AtomicBool>,
 }
 struct StreamReconnect {
-	scope: (u64, Id, u64, Id),
+	scope: ui::StreamScope,
 	attempts: u8,
 	at: Instant,
 }
 
-#[derive(Default)]
-pub(super) struct Watch {
-	output: Option<crate::media_output::StreamRoute>,
-	output_start_failed: bool,
-	retiring_output: Option<crate::media_output::StreamRoute>,
+struct WatchSlot {
+	audio_slot: usize,
+	epoch: u64,
 	pending: Option<Pending>,
 	live: Option<Live>,
-	/// The streamer stopped or Discord failed the view; the state choice is cleared next poll.
+	/// The streamer stopped or Discord failed the view; handled on next poll.
 	ended: Option<&'static str>,
 	/// True when `ended` came from a terminal gateway/codec failure that must not auto-reconnect.
 	terminal_end: bool,
 	reconnect: Option<StreamReconnect>,
-	sequence: u64,
 	status: &'static str,
-	/// Stream/transport notice, independent of audio output availability.
-	notice: &'static str,
-	/// GPU texture behind `ui.voice_stream_view`.
+	/// GPU texture behind this slot's `WatchedStreamUi.view`.
 	texture: crate::gpu_video::VideoTexture,
-	window_visible: crate::voice::WindowVisible,
 }
-impl Watch {
-	pub fn set_window_visible(&self, visible: bool) {
-		self.window_visible.set(visible);
-	}
-	pub fn stop(&mut self) {
-		if let Some(output) = self.output.take() {
-			output.cancel();
-			self.retiring_output = Some(output);
+
+impl WatchSlot {
+	fn new(audio_slot: usize, epoch: u64) -> Self {
+		Self {
+			audio_slot,
+			epoch,
+			pending: None,
+			live: None,
+			ended: None,
+			terminal_end: false,
+			reconnect: None,
+			status: "",
+			texture: Default::default(),
 		}
-		self.output_start_failed = false;
+	}
+
+	fn active_context(&self) -> Option<Context> {
+		self.pending
+			.as_ref()
+			.map(|pending| pending.context)
+			.or_else(|| self.live.as_ref().map(|live| live.context))
+	}
+
+	fn scope(&self) -> Option<ui::StreamScope> {
+		self.active_context()
+			.map(Context::scope)
+			.or_else(|| self.reconnect.as_ref().map(|retry| retry.scope))
+	}
+
+	fn stop_transport(&mut self) {
 		self.pending = None;
 		self.ended = None;
 		self.terminal_end = false;
 		if let Some(live) = self.live.take() {
 			live.task.abort();
 		}
-		// Logout stops polling, so release the GPU picture here; disposal waits a frame.
 		self.texture = Default::default();
 	}
-	fn stage_status(&self, watching: bool) -> &'static str {
-		if !self.notice.is_empty() {
-			self.notice
-		} else if watching {
-			self.status
-		} else {
-			""
-		}
-	}
-	fn context(&self) -> Option<Context> {
-		self.pending
-			.as_ref()
-			.map(|pending| pending.context)
-			.or_else(|| self.live.as_ref().map(|live| live.context))
-	}
-	/// Take negotiation secrets before the UI reduces the event. Nothing is persisted.
-	pub fn observe(&mut self, state: &State, event: &mut Event) {
-		let Event::Voice(voice::Event::Watch {
-			channel,
-			request,
-			stream_request,
-			streamer,
-			event,
-		}) = event
-		else {
-			return;
-		};
-		let Some(context) = self.context() else {
-			return;
-		};
-		if context.generation != state.generation
-			|| (
-				context.channel,
-				context.request,
-				context.stream_request,
-				context.streamer,
-			) != (*channel, *request, *stream_request, *streamer)
-		{
-			return;
-		}
-		match event {
-			screen::Event::Created {
-				rtc_server,
-				rtc_channel,
-			} => {
-				if let Some(pending) = &mut self.pending {
-					pending.rtc = Some((*rtc_server, *rtc_channel));
-				}
-			}
-			screen::Event::Server { token, endpoint } => {
-				if let Some(pending) = &mut self.pending {
-					match (token.take(), endpoint.take()) {
-						(Some(token), Some(endpoint)) => pending.server = Some((token, endpoint)),
-						// A null endpoint means Discord is still allocating the stream server.
-						(_, None) => pending.server = None,
-						(None, Some(_)) => {
-							self.ended = Some("Discord omitted the stream connection token");
-							self.terminal_end = true;
-						}
-					}
-				}
-			}
-			screen::Event::Updated { .. } => {}
-			screen::Event::Deleted { reason } => {
-				self.ended = Some(reason.unwrap_or("The stream ended"));
-				self.terminal_end = true;
-			}
-			screen::Event::Failed(message) => {
-				self.ended = Some(message);
-				self.terminal_end = true;
-			}
-		}
-	}
-	pub fn poll(
-		&mut self,
-		runtime: &Runtime,
-		state: &mut State,
-		ui: &mut ui::MessagingUi,
-		ctx: &egui::Context,
-		call: Option<super::screen::Call<'_>>,
-		audio: Option<std::sync::mpsc::SyncSender<discord_voice::Frame>>,
-	) -> Option<Command> {
-		// Project only this frame's still-owned connection; early returns retire old data.
-		ui.voice_stream_picture_scope = None;
-		if !state.demo {
-			ui.voice_diagnostics
-				.remove(model::voice_diagnostics::ConnectionKind::ScreenReceive);
-		}
-		let wanted = state.voice.active.as_ref().and_then(|active| {
-			let streamer = active.watching?;
-			// The separate stream transport survives call rekeys and voice resumption.
-			(active.phase != voice::Phase::Failed).then_some((
-				state.generation,
-				active.channel,
-				active.request,
-				streamer,
-			))
-		});
-		if self
-			.reconnect
-			.as_ref()
-			.is_some_and(|retry| wanted != Some(retry.scope))
-		{
-			self.reconnect = None;
-		}
-		// Status is tied to the selected stream, even if no frame has been decoded yet.
-		if wanted.is_some() && wanted != ui.voice_stream_status_scope {
-			self.notice = "";
-			ui.voice_stream_paused_local = false;
-		}
-		ui.voice_stream_status_scope = wanted;
-		ui.voice_stream_audio_issue_scope = None;
-		if self
-			.retiring_output
-			.as_ref()
-			.is_some_and(|output| output.finished())
-		{
-			self.retiring_output = None;
-		}
-		if self.retiring_output.is_some() && wanted.is_some() {
-			self.status = "Waiting for previous stream audio to stop";
-			ctx.request_repaint_after(Duration::from_millis(200));
-		}
-		let deafened = ui.voice_deafened
-			|| state
-				.voice
-				.active
-				.as_ref()
-				.is_some_and(|call| call.deafened || call.server_deafened);
-		let effective_volume = if ui.voice_stream_paused_local {
-			0
-		} else if let Some((_, _, _, streamer)) = wanted {
-			ui.voice_stream_volume_for(streamer)
-		} else {
-			ui.voice_stream_volume()
-		};
-		if let Some(output) = &self.output {
-			output.configure(&None, effective_volume, deafened);
-			// Report device failure independently of the video/transport status below.
-		}
-		let current = self.context();
-		let mut command = None;
-		if let Some(context) = current
-			&& (state.demo
-				|| wanted
-					!= Some((
-						context.generation,
-						context.channel,
-						context.request,
-						context.streamer,
-					))) {
-			self.stop();
-			self.reconnect = None;
-			ui.voice_stream_view = None;
-			ui.voice_stream_hdr = None;
-			self.status = "Stopped watching";
-			if context.generation == state.generation && !state.demo {
-				command = Some(Command::Voice(voice::Command::StopWatching {
-					channel: context.channel,
-					request: context.request,
-					stream_request: context.stream_request,
-				}));
-			}
-		}
-		if state.voice.active.is_none() {
-			self.notice = "";
-			self.reconnect = None;
-		}
-		if let Some(message) = self.ended.take() {
-			let terminal = std::mem::take(&mut self.terminal_end);
-			let was_live = self.live.is_some();
-			let context = self.context();
-			let streamer_still_live =
-				wanted.is_some_and(|(_, _, _, streamer)| {
-					state.voice.active.as_ref().is_some_and(|active| {
-						active.participants.iter().any(|participant| {
-							participant.user == streamer && participant.streaming
-						}) || state.voice.roster.iter().any(|entry| {
-							entry.channel == active.channel
-								&& entry.participant.user == streamer
-								&& entry.participant.streaming
-						})
-					})
-				});
-			let next_attempt = self
-				.reconnect
-				.as_ref()
-				.filter(|retry| wanted == Some(retry.scope))
-				.map_or(1, |retry| retry.attempts.saturating_add(1));
-			self.stop();
-			ui.voice_stream_view = None;
-			ui.voice_stream_hdr = None;
-			self.texture = Default::default();
-			if !terminal
-				&& was_live && !state.demo
-				&& streamer_still_live
-				&& next_attempt <= MAX_STREAM_RECONNECTS
-				&& let Some(scope) = wanted
-			{
-				let backoff = Duration::from_secs(u64::from(next_attempt));
-				self.reconnect = Some(StreamReconnect {
-					scope,
-					attempts: next_attempt,
-					at: Instant::now() + backoff,
-				});
-				self.status = "Reconnecting to the stream…";
-				self.notice = "";
-				ui.voice_stream_status = self.status;
-				ctx.request_repaint_after(backoff);
-				return command.or_else(|| {
-					let context =
-						context.filter(|context| context.generation == state.generation)?;
-					Some(Command::Voice(voice::Command::StopWatching {
-						channel: context.channel,
-						request: context.request,
-						stream_request: context.stream_request,
-					}))
-				});
-			}
-			self.reconnect = None;
-			self.status = message;
-			self.notice = message;
-			state.stop_watching();
-			ui.voice_stream_status = self.status;
-			ctx.request_repaint();
-			if was_live && !state.demo {
-				let cue = model::notification_preferences::Sound::StreamEnded;
-				if ui.notification_options.allows(cue) {
-					ui.notification_preview = Some(cue);
-				}
-			}
-			return command.or_else(|| {
-				let context = context.filter(|context| context.generation == state.generation)?;
-				Some(Command::Voice(voice::Command::StopWatching {
-					channel: context.channel,
-					request: context.request,
-					stream_request: context.stream_request,
-				}))
-			});
-		}
-		if state.demo {
-			if wanted.is_none() {
-				ui.voice_stream_view = None;
-				ui.voice_stream_hdr = None;
-			}
-			ui.voice_stream_status = if wanted.is_some() {
-				"Offline preview · no stream is received"
-			} else {
-				""
-			};
-			return command;
-		}
-		if let Some(retry) = &self.reconnect {
-			let now = Instant::now();
-			if now < retry.at {
-				ui.voice_stream_status = "Reconnecting to the stream…";
-				ctx.request_repaint_after(
-					retry
-						.at
-						.saturating_duration_since(now)
-						.max(Duration::from_millis(50)),
-				);
-				return command;
-			}
-		}
-		if let Some((generation, channel, request, streamer)) = wanted
-			&& self.context().is_none()
-			&& self.retiring_output.is_none()
-			&& command.is_none()
-		{
-			let Some(call) = call.filter(|call| {
-				call.generation == generation && call.channel == channel && call.request == request
-			}) else {
-				ui.voice_stream_view = None;
-				ui.voice_stream_hdr = None;
-				ui.voice_stream_status = "Connect the call before watching a stream";
-				return None;
-			};
-			self.sequence = self.sequence.wrapping_add(1);
-			let context = Context {
-				generation,
-				channel,
-				request,
-				stream_request: self.sequence,
-				streamer,
-			};
-			self.notice = "";
-			self.output_start_failed = false;
-			let audio = match audio {
-				Some(fallback) => match crate::media_output::StreamRoute::new(fallback) {
-					Ok(route) => {
-						route.configure(&None, effective_volume, deafened);
-						let sender = route.sender.clone();
-						self.output = Some(route);
-						Some(sender)
-					}
-					Err(_) => {
-						self.output_start_failed = true;
-						None
-					}
-				},
-				None => None,
-			};
-			self.pending = Some(Pending {
-				video_adapter: call.video_adapter,
-				hardware_decode: ui.video_settings.hardware_decode,
-				context,
-				user: call.user,
-				peer: call.peer,
-				session: Zeroizing::new(call.session.to_owned()),
-				identity: call.identity,
-				audio,
-				rtc: None,
-				server: None,
-				started: Instant::now(),
-			});
-			self.status = "Requesting the stream…";
-			command = Some(Command::Voice(voice::Command::WatchStream {
-				channel,
-				request,
-				stream_request: context.stream_request,
-				streamer,
-			}));
-		}
-		if let Some(pending) = &self.pending {
-			if pending.started.elapsed() >= SIGNAL_TIMEOUT {
-				self.ended = Some("Discord did not provide the stream connection; try again");
-				self.terminal_end = true;
-				ctx.request_repaint();
-			} else {
-				ctx.request_repaint_after(SIGNAL_TIMEOUT.saturating_sub(pending.started.elapsed()));
-			}
-		}
-		if self
-			.pending
-			.as_ref()
-			.is_some_and(|pending| pending.rtc.is_some() && pending.server.is_some())
-		{
-			let pending = self.pending.take().expect("complete stream negotiation");
-			let context = pending.context;
-			if let Err(error) = self.start(runtime, pending, ui.voice_stream_paused_local, ctx) {
-				self.stop();
-				self.reconnect = None;
-				self.status = error;
-				self.notice = error;
-				state.stop_watching();
-				ui.voice_stream_view = None;
-				ui.voice_stream_hdr = None;
-				ui.voice_stream_status = self.status;
-				ctx.request_repaint();
-				return command.or_else(|| {
-					(context.generation == state.generation).then_some(Command::Voice(
-						voice::Command::StopWatching {
-							channel: context.channel,
-							request: context.request,
-							stream_request: context.stream_request,
-						},
-					))
-				});
-			}
-		}
-		if let Some(live) = &mut self.live {
-			let picture = live.context;
-			ui.voice_stream_picture_scope = Some((
-				picture.generation,
-				picture.channel,
-				picture.request,
-				picture.streamer,
-			));
-			let paused_local = ui.voice_stream_paused_local;
-			live.paused.store(paused_local, Ordering::Release);
-			if let Some(snapshot) = live.diagnostics.borrow_and_update().as_ref() {
-				ui.voice_diagnostics.update(
-					(
-						live.context.generation,
-						live.context.channel,
-						live.context.request,
-					),
-					snapshot.clone(),
-				);
-			} else {
-				ui.voice_diagnostics
-					.remove(model::voice_diagnostics::ConnectionKind::ScreenReceive);
-			}
-			if live.events.has_changed().unwrap_or(false) {
-				match *live.events.borrow_and_update() {
-					Some(Notice::Status(status)) => self.status = status,
-					Some(Notice::Failed(error)) => {
-						self.ended = Some(error);
-						ctx.request_repaint();
-					}
-					None => {}
-				}
-			}
-			if live.task.is_finished() && self.ended.is_none() {
-				self.ended = Some("The stream connection ended");
-				ctx.request_repaint();
-			}
-			let window_visible = self.window_visible.is_visible();
-			if window_visible && !paused_local {
-				let hdr = live.hdr.try_lock().ok().and_then(|mut slot| slot.take());
-				if let Some(frame) = hdr {
-					ui.voice_stream_hdr = Some(crate::video::media_view(
-						frame,
-						ui.voice_stream_hdr.as_ref(),
-					));
-					ui.voice_stream_view = None;
-					self.texture = Default::default();
-					self.status = "Watching the stream";
-					self.reconnect = None;
-				}
-				// Pop due picture under a short lock, upload to GPU outside the lock,
-				// then recycle the plane buffer back to the decoder sink.
-				let now = Instant::now();
-				let (due_picture, next_due) = live
-					.frames
-					.try_lock()
-					.map(|mut queue| queue.take_due(now))
-					.unwrap_or((None, None));
-				if let Some(picture) = due_picture {
-					if let Some(texture) =
-						self.texture.upload(ctx, "remote-stream", picture.borrow())
-					{
-						ui.voice_stream_hdr = None;
-						ui.voice_stream_view = Some(texture);
-						self.status = "Watching the stream";
-						self.reconnect = None;
-					}
-					if let Ok(mut queue) = live.frames.lock() {
-						queue.recycle(picture.data);
-					}
-				}
-				if let Some(next_due) = next_due {
-					ctx.request_repaint_after(
-						next_due
-							.saturating_duration_since(now)
-							.max(Duration::from_millis(1)),
-					);
-				}
-			}
-		} else {
-			ui.voice_stream_view = None;
-			ui.voice_stream_hdr = None;
-			self.texture = Default::default();
-		}
-		ui.voice_stream_status = self.stage_status(wanted.is_some());
-		ui.voice_stream_audio_issue_scope = wanted.filter(|scope| {
-			self.context().is_some_and(|current| {
-				(
-					current.generation,
-					current.channel,
-					current.request,
-					current.streamer,
-				) == *scope
-			}) && (self.output_start_failed
-				|| self.output.as_ref().is_some_and(|output| output.failed()))
-		});
-		command
-	}
+
 	fn start(
 		&mut self,
 		runtime: &Runtime,
 		mut pending: Pending,
 		paused_local: bool,
+		window_visible: &crate::voice::WindowVisible,
 		ctx: &egui::Context,
 	) -> Result<(), &'static str> {
 		let (rtc_server, rtc_channel) = pending.rtc.take().ok_or("Missing stream RTC identity")?;
@@ -705,9 +268,10 @@ impl Watch {
 		let hdr_slot = hdr.clone();
 		let queue = frames.clone();
 		let wake = ctx.clone();
-		let sink_visible = self.window_visible.clone();
+		let sink_visible = window_visible.clone();
 		let sink_paused = paused.clone();
-		let streamer = pending.context.streamer.0;
+		let streamer_id = pending.context.streamer;
+		let streamer = streamer_id.0;
 		let sink: discord_voice::VideoSink = Arc::new(move |frame: discord_voice::RemoteFrame| {
 			if frame.user != streamer || sink_paused.load(Ordering::Acquire) {
 				return;
@@ -749,7 +313,7 @@ impl Watch {
 		let (send, events) = watch::channel(None);
 		let (diagnostics_send, diagnostics) = watch::channel(None);
 		let wake = ctx.clone();
-		let status_visible = self.window_visible.clone();
+		let status_visible = window_visible.clone();
 		let identity = pending.identity;
 		let audio = pending.audio;
 		let hardware_decode = pending.hardware_decode;
@@ -759,6 +323,7 @@ impl Watch {
 			let result = discord_voice::watch_stream_controlled(
 				credentials,
 				identity,
+				Some(streamer_id),
 				sink,
 				audio,
 				pending.video_adapter,
@@ -811,7 +376,532 @@ impl Watch {
 		Ok(())
 	}
 }
-impl Drop for Watch {
+
+impl Drop for WatchSlot {
+	fn drop(&mut self) {
+		self.stop_transport();
+	}
+}
+
+#[derive(Default)]
+pub(super) struct WatchManager {
+	slots: Vec<WatchSlot>,
+	sequence: u64,
+	epoch_counter: u64,
+	window_visible: crate::voice::WindowVisible,
+}
+
+impl WatchManager {
+	pub fn set_window_visible(&self, visible: bool) {
+		self.window_visible.set(visible);
+	}
+
+	pub fn stop(&mut self) {
+		for slot in &mut self.slots {
+			slot.stop_transport();
+			slot.reconnect = None;
+		}
+		self.slots.clear();
+	}
+
+	fn next_epoch(&mut self) -> u64 {
+		self.epoch_counter = self.epoch_counter.wrapping_add(1);
+		if self.epoch_counter == 0 {
+			self.epoch_counter = 1;
+		}
+		self.epoch_counter
+	}
+
+	fn alloc_audio_slot(&self) -> Option<usize> {
+		(0..MAX_SLOTS).find(|&idx| self.slots.iter().all(|slot| slot.audio_slot != idx))
+	}
+
+	/// Build the 4-slot stream audio control array for the active call transport.
+	pub fn audio_controls(
+		&self,
+		ui: &ui::MessagingUi,
+		deafened: bool,
+	) -> [discord_voice::StreamAudioControl; MAX_SLOTS] {
+		let mut controls = [discord_voice::StreamAudioControl::default(); MAX_SLOTS];
+		if deafened {
+			return controls;
+		}
+		for slot in &self.slots {
+			let Some(context) = slot.active_context() else {
+				continue;
+			};
+			if slot.audio_slot >= MAX_SLOTS {
+				continue;
+			}
+			let scope = context.scope();
+			let volume = if ui.voice_stream_paused_local_for(scope) {
+				0
+			} else {
+				ui.voice_stream_volume_for(context.streamer)
+			};
+			controls[slot.audio_slot] = discord_voice::StreamAudioControl {
+				streamer: context.streamer.0,
+				epoch: slot.epoch,
+				volume,
+			};
+		}
+		controls
+	}
+
+	/// Take negotiation secrets before the UI reduces the event. Nothing is persisted.
+	pub fn observe(&mut self, state: &State, event: &mut Event) {
+		let Event::Voice(voice::Event::Watch {
+			channel,
+			request,
+			stream_request,
+			streamer,
+			event,
+		}) = event
+		else {
+			return;
+		};
+		let Some(slot) = self.slots.iter_mut().find(|slot| {
+			slot.active_context().is_some_and(|context| {
+				context.generation == state.generation
+					&& (
+						context.channel,
+						context.request,
+						context.stream_request,
+						context.streamer,
+					) == (*channel, *request, *stream_request, *streamer)
+			})
+		}) else {
+			return;
+		};
+		match event {
+			screen::Event::Created {
+				rtc_server,
+				rtc_channel,
+			} => {
+				if let Some(pending) = &mut slot.pending {
+					pending.rtc = Some((*rtc_server, *rtc_channel));
+				}
+			}
+			screen::Event::Server { token, endpoint } => {
+				if let Some(pending) = &mut slot.pending {
+					match (token.take(), endpoint.take()) {
+						(Some(token), Some(endpoint)) => pending.server = Some((token, endpoint)),
+						// A null endpoint means Discord is still allocating the stream server.
+						(_, None) => pending.server = None,
+						(None, Some(_)) => {
+							slot.ended = Some("Discord omitted the stream connection token");
+							slot.terminal_end = true;
+						}
+					}
+				}
+			}
+			screen::Event::Updated { .. } => {}
+			screen::Event::Deleted { reason } => {
+				slot.ended = Some(reason.unwrap_or("The stream ended"));
+				slot.terminal_end = true;
+			}
+			screen::Event::Failed(message) => {
+				slot.ended = Some(message);
+				slot.terminal_end = true;
+			}
+		}
+	}
+
+	#[allow(clippy::too_many_arguments)]
+	pub fn poll(
+		&mut self,
+		runtime: &Runtime,
+		state: &mut State,
+		ui: &mut ui::MessagingUi,
+		ctx: &egui::Context,
+		call: Option<super::screen::Call<'_>>,
+		audio: Option<&[std::sync::mpsc::SyncSender<discord_voice::StreamFrame>; MAX_SLOTS]>,
+		commands: &mut Vec<Command>,
+	) {
+		let mut wanted: Vec<ui::StreamScope> = state
+			.voice
+			.active
+			.as_ref()
+			.filter(|active| active.phase != voice::Phase::Failed)
+			.map(|active| {
+				active
+					.watched_streams
+					.iter()
+					.take(MAX_SLOTS)
+					.map(|stream| {
+						(
+							state.generation,
+							active.channel,
+							active.request,
+							stream.streamer,
+						)
+					})
+					.collect()
+			})
+			.unwrap_or_default();
+
+		if state.voice.active.is_none()
+			|| wanted
+				.iter()
+				.any(|scope| ui.watched_stream_ui(*scope).is_none())
+		{
+			ui.voice_stream_notice = "";
+		}
+
+		if state.demo {
+			self.stop();
+			ui.retain_voice_streams(&wanted);
+			for &scope in &wanted {
+				if let Some(entry) = ui.ensure_watched_stream_ui(scope)
+					&& entry.status.is_empty()
+				{
+					entry.status = "Offline preview · no stream is received";
+				}
+			}
+			return;
+		}
+
+		// 1. Stop and remove slots that are no longer wanted.
+		let mut index = 0;
+		while index < self.slots.len() {
+			let keep = self.slots[index]
+				.scope()
+				.is_some_and(|scope| wanted.contains(&scope));
+			if keep {
+				index += 1;
+				continue;
+			}
+			let mut slot = self.slots.remove(index);
+			if let Some(context) = slot.active_context()
+				&& context.generation == state.generation
+			{
+				commands.push(Command::Voice(voice::Command::StopWatching {
+					channel: context.channel,
+					request: context.request,
+					stream_request: context.stream_request,
+					streamer: context.streamer,
+				}));
+			}
+			if let Some(scope) = slot.scope() {
+				ui.voice_diagnostics.remove_stream(scope.3);
+			}
+			slot.stop_transport();
+		}
+
+		// 2. Process transport/gateway endings independently per slot.
+		let mut index = 0;
+		while index < self.slots.len() {
+			let Some(message) = self.slots[index].ended.take() else {
+				index += 1;
+				continue;
+			};
+			let terminal = std::mem::take(&mut self.slots[index].terminal_end);
+			let was_live = self.slots[index].live.is_some();
+			let context = self.slots[index].active_context();
+			let scope = self.slots[index].scope();
+			let streamer_still_live =
+				scope.is_some_and(|(_, _, _, streamer)| {
+					state.voice.active.as_ref().is_some_and(|active| {
+						active.participants.iter().any(|participant| {
+							participant.user == streamer && participant.streaming
+						}) || state.voice.roster.iter().any(|entry| {
+							entry.channel == active.channel
+								&& entry.participant.user == streamer
+								&& entry.participant.streaming
+						})
+					})
+				});
+			let next_attempt = self.slots[index]
+				.reconnect
+				.as_ref()
+				.filter(|retry| scope == Some(retry.scope))
+				.map_or(1, |retry| retry.attempts.saturating_add(1));
+			self.slots[index].stop_transport();
+			if let Some(scope) = scope {
+				if let Some(entry) = ui.watched_stream_ui_mut(scope) {
+					entry.view = None;
+					entry.hdr = None;
+					entry.picture_scope = None;
+				}
+				ui.voice_diagnostics.remove_stream(scope.3);
+			}
+			if let Some(context) = context.filter(|c| c.generation == state.generation) {
+				commands.push(Command::Voice(voice::Command::StopWatching {
+					channel: context.channel,
+					request: context.request,
+					stream_request: context.stream_request,
+					streamer: context.streamer,
+				}));
+			}
+			if !terminal
+				&& was_live && streamer_still_live
+				&& next_attempt <= MAX_STREAM_RECONNECTS
+				&& let Some(scope) = scope
+			{
+				let backoff = Duration::from_secs(u64::from(next_attempt));
+				self.slots[index].reconnect = Some(StreamReconnect {
+					scope,
+					attempts: next_attempt,
+					at: Instant::now() + backoff,
+				});
+				self.slots[index].status = "Reconnecting to the stream…";
+				ctx.request_repaint_after(backoff);
+				index += 1;
+			} else {
+				self.slots.remove(index);
+				ui.voice_stream_notice = message;
+				if let Some(scope) = scope {
+					state.stop_watching_stream(scope.3);
+					wanted.retain(|item| *item != scope);
+				}
+				if was_live {
+					let cue = model::notification_preferences::Sound::StreamEnded;
+					if ui.notification_options.allows(cue) {
+						ui.notification_preview = Some(cue);
+					}
+				}
+				ctx.request_repaint();
+			}
+		}
+
+		// 3. Ensure UI entries exist and start newly requested or reconnect-due streams.
+		for &scope in &wanted {
+			let (generation, channel, request, streamer) = scope;
+			let existing = self
+				.slots
+				.iter()
+				.position(|slot| slot.scope() == Some(scope));
+			if let Some(slot_index) = existing {
+				if self.slots[slot_index].active_context().is_some() {
+					continue;
+				}
+				if let Some(retry_at) = self.slots[slot_index].reconnect.as_ref().map(|r| r.at) {
+					let now = Instant::now();
+					if now < retry_at {
+						self.slots[slot_index].status = "Reconnecting to the stream…";
+						ctx.request_repaint_after(
+							retry_at
+								.saturating_duration_since(now)
+								.max(Duration::from_millis(50)),
+						);
+						continue;
+					}
+				}
+			}
+			let Some(call_info) = call.as_ref().filter(|call| {
+				call.generation == generation && call.channel == channel && call.request == request
+			}) else {
+				if let Some(entry) = ui.ensure_watched_stream_ui(scope) {
+					entry.view = None;
+					entry.hdr = None;
+					entry.picture_scope = None;
+					entry.status = "Connect the call before watching a stream";
+				}
+				continue;
+			};
+			let slot_index = if let Some(slot_index) = existing {
+				let epoch = self.next_epoch();
+				self.slots[slot_index].epoch = epoch;
+				slot_index
+			} else {
+				let Some(audio_slot) = self.alloc_audio_slot() else {
+					continue;
+				};
+				let epoch = self.next_epoch();
+				self.slots.push(WatchSlot::new(audio_slot, epoch));
+				self.slots.len() - 1
+			};
+			self.sequence = self.sequence.wrapping_add(1);
+			let context = Context {
+				generation,
+				channel,
+				request,
+				stream_request: self.sequence,
+				streamer,
+			};
+			let audio_slot = self.slots[slot_index].audio_slot;
+			let epoch = self.slots[slot_index].epoch;
+			let audio_sink = audio.map(|senders| discord_voice::StreamAudioSink {
+				sender: senders[audio_slot].clone(),
+				streamer: streamer.0,
+				epoch,
+			});
+			self.slots[slot_index].pending = Some(Pending {
+				video_adapter: call_info.video_adapter,
+				hardware_decode: ui.video_settings.hardware_decode,
+				context,
+				user: call_info.user,
+				peer: call_info.peer,
+				session: Zeroizing::new(call_info.session.to_owned()),
+				identity: call_info.identity.clone(),
+				audio: audio_sink,
+				rtc: None,
+				server: None,
+				started: Instant::now(),
+			});
+			self.slots[slot_index].status = "Requesting the stream…";
+			commands.push(Command::Voice(voice::Command::WatchStream {
+				channel,
+				request,
+				stream_request: context.stream_request,
+				streamer,
+			}));
+		}
+
+		// 4. Advance pending negotiation timeouts and spawn ready watch transports.
+		let mut index = 0;
+		while index < self.slots.len() {
+			if let Some(pending) = &self.slots[index].pending {
+				if pending.started.elapsed() >= SIGNAL_TIMEOUT {
+					self.slots[index].ended =
+						Some("Discord did not provide the stream connection; try again");
+					self.slots[index].terminal_end = true;
+					ctx.request_repaint();
+				} else {
+					ctx.request_repaint_after(
+						SIGNAL_TIMEOUT.saturating_sub(pending.started.elapsed()),
+					);
+				}
+			}
+			let ready = self.slots[index]
+				.pending
+				.as_ref()
+				.is_some_and(|pending| pending.rtc.is_some() && pending.server.is_some());
+			if ready {
+				let pending = self.slots[index]
+					.pending
+					.take()
+					.expect("complete stream negotiation");
+				let context = pending.context;
+				let scope = context.scope();
+				let paused_local = ui.voice_stream_paused_local_for(scope);
+				if let Err(error) = self.slots[index].start(
+					runtime,
+					pending,
+					paused_local,
+					&self.window_visible,
+					ctx,
+				) {
+					self.slots.remove(index);
+					ui.voice_stream_notice = error;
+					state.stop_watching_stream(context.streamer);
+					wanted.retain(|item| *item != scope);
+					ui.voice_diagnostics.remove_stream(context.streamer);
+					ctx.request_repaint();
+					if context.generation == state.generation {
+						commands.push(Command::Voice(voice::Command::StopWatching {
+							channel: context.channel,
+							request: context.request,
+							stream_request: context.stream_request,
+							streamer: context.streamer,
+						}));
+					}
+					continue;
+				}
+			}
+			index += 1;
+		}
+
+		// 5. Retain only active UI entries, upload frames outside locks, and project diagnostics.
+		ui.retain_voice_streams(&wanted);
+		let mut active_diag_streamers: Vec<Id> = Vec::with_capacity(MAX_SLOTS);
+		let window_visible = self.window_visible.is_visible();
+		for slot in &mut self.slots {
+			let Some(scope) = slot.scope() else {
+				continue;
+			};
+			if let Some(live) = &mut slot.live {
+				let picture = live.context;
+				if let Some(snapshot) = live.diagnostics.borrow_and_update().as_ref() {
+					ui.voice_diagnostics.update(
+						(picture.generation, picture.channel, picture.request),
+						snapshot.clone(),
+					);
+					active_diag_streamers.push(picture.streamer);
+				} else {
+					ui.voice_diagnostics.remove_stream(picture.streamer);
+				}
+			}
+			let Some(entry) = ui.ensure_watched_stream_ui(scope) else {
+				continue;
+			};
+			entry.picture_scope = None;
+			entry.audio_issue = false;
+			if let Some(live) = &mut slot.live {
+				let picture = live.context;
+				entry.picture_scope = Some(picture.scope());
+				let paused_local = entry.paused_local;
+				live.paused.store(paused_local, Ordering::Release);
+				if live.events.has_changed().unwrap_or(false) {
+					match *live.events.borrow_and_update() {
+						Some(Notice::Status(status)) => slot.status = status,
+						Some(Notice::Failed(error)) => {
+							slot.ended = Some(error);
+							ctx.request_repaint();
+						}
+						None => {}
+					}
+				}
+				if live.task.is_finished() && slot.ended.is_none() {
+					slot.ended = Some("The stream connection ended");
+					ctx.request_repaint();
+				}
+				if window_visible && !paused_local {
+					let hdr = live.hdr.try_lock().ok().and_then(|mut slot| slot.take());
+					if let Some(frame) = hdr {
+						entry.hdr = Some(crate::video::media_view(frame, entry.hdr.as_ref()));
+						entry.view = None;
+						slot.texture = Default::default();
+						slot.status = "Watching the stream";
+						slot.reconnect = None;
+					}
+					let now = Instant::now();
+					let (due_picture, next_due) = live
+						.frames
+						.try_lock()
+						.map(|mut queue| queue.take_due(now))
+						.unwrap_or((None, None));
+					if let Some(picture) = due_picture {
+						if let Some(texture) =
+							slot.texture.upload(ctx, "remote-stream", picture.borrow())
+						{
+							entry.hdr = None;
+							entry.view = Some(texture);
+							slot.status = "Watching the stream";
+							slot.reconnect = None;
+						}
+						if let Ok(mut queue) = live.frames.lock() {
+							queue.recycle(picture.data);
+						}
+					}
+					if let Some(next_due) = next_due {
+						ctx.request_repaint_after(
+							next_due
+								.saturating_duration_since(now)
+								.max(Duration::from_millis(1)),
+						);
+					}
+				}
+			} else {
+				entry.view = None;
+				entry.hdr = None;
+				slot.texture = Default::default();
+			}
+			entry.status = slot.status;
+		}
+		if let Some(active) = state.voice.active.as_ref() {
+			ui.voice_diagnostics.retain_streams(
+				(state.generation, active.channel, active.request),
+				&active_diag_streamers,
+			);
+		} else {
+			ui.voice_diagnostics
+				.remove(model::voice_diagnostics::ConnectionKind::ScreenReceive);
+		}
+	}
+}
+
+impl Drop for WatchManager {
 	fn drop(&mut self) {
 		self.stop();
 	}
@@ -826,7 +916,7 @@ mod tests {
 		let mut state = test_support::call_demo_state();
 		state.demo = false;
 		let call = state.voice.active.as_mut().unwrap();
-		call.watching = None;
+		call.watched_streams.clear();
 		let context = (state.generation, call.channel, call.request);
 		let now = std::time::Instant::now();
 		let mut view = ui::MessagingUi::default();
@@ -835,6 +925,7 @@ mod tests {
 			ConnectionSnapshot {
 				server: None,
 				kind: ConnectionKind::ScreenReceive,
+				streamer: Some(Id(3)),
 				started: now,
 				at: now,
 				latency_generation: 0,
@@ -854,19 +945,18 @@ mod tests {
 				participants: Vec::new(),
 			},
 		);
-		let mut watching = super::Watch::default();
-		assert!(
-			watching
-				.poll(
-					&runtime,
-					&mut state,
-					&mut view,
-					&eframe::egui::Context::default(),
-					None,
-					None
-				)
-				.is_none()
+		let mut watching = super::WatchManager::default();
+		let mut commands = Vec::new();
+		watching.poll(
+			&runtime,
+			&mut state,
+			&mut view,
+			&eframe::egui::Context::default(),
+			None,
+			None,
+			&mut commands,
 		);
+		assert!(commands.is_empty());
 		assert!(
 			view.voice_diagnostics
 				.get(context, ConnectionKind::ScreenReceive)
@@ -895,29 +985,23 @@ mod tests {
 		let mut ui = ui::MessagingUi::default();
 		let ctx = egui::Context::default();
 		for failed in [false, true] {
-			state.voice.active.as_mut().unwrap().watching = Some(context.streamer);
+			state.voice.active.as_mut().unwrap().watched_streams =
+				vec![voice::WatchedStream::new(context.streamer)];
 			let (_send, events) = watch::channel(None);
-			let mut watch = Watch {
-				pending: None,
-				live: Some(Live {
-					context,
-					task: runtime.spawn(std::future::pending()),
-					events,
-					diagnostics: watch::channel(None).1,
-					frames: Arc::new(Mutex::new(FrameQueue::default())),
-					hdr: Arc::new(Mutex::new(None)),
-					paused: Arc::new(AtomicBool::new(false)),
-				}),
-				ended: None,
-				terminal_end: false,
-				reconnect: None,
-				sequence: 0,
-				status: "",
-				notice: "",
-				texture: Default::default(),
-				output: None,
-				output_start_failed: false,
-				retiring_output: None,
+			let mut slot = WatchSlot::new(0, 1);
+			slot.live = Some(Live {
+				context,
+				task: runtime.spawn(std::future::pending()),
+				events,
+				diagnostics: watch::channel(None).1,
+				frames: Arc::new(Mutex::new(FrameQueue::default())),
+				hdr: Arc::new(Mutex::new(None)),
+				paused: Arc::new(AtomicBool::new(false)),
+			});
+			let mut watch = WatchManager {
+				slots: vec![slot],
+				sequence: 2,
+				epoch_counter: 1,
 				window_visible: Default::default(),
 			};
 			for phase in [
@@ -929,25 +1013,41 @@ mod tests {
 				voice::Phase::Connected,
 			] {
 				state.voice.active.as_mut().unwrap().phase = phase;
-				assert!(
-					watch
-						.poll(&runtime, &mut state, &mut ui, &ctx, None, None)
-						.is_none()
+				let mut commands = Vec::new();
+				watch.poll(
+					&runtime,
+					&mut state,
+					&mut ui,
+					&ctx,
+					None,
+					None,
+					&mut commands,
 				);
-				assert!(watch.live.is_some());
+				assert!(commands.is_empty());
+				assert!(watch.slots.len() == 1 && watch.slots[0].live.is_some());
 			}
 			if failed {
 				state.voice.active.as_mut().unwrap().phase = voice::Phase::Failed;
 			} else {
 				state.stop_watching();
 			}
+			let mut commands = Vec::new();
+			watch.poll(
+				&runtime,
+				&mut state,
+				&mut ui,
+				&ctx,
+				None,
+				None,
+				&mut commands,
+			);
 			assert!(matches!(
-				watch.poll(&runtime, &mut state, &mut ui, &ctx, None, None),
-				Some(Command::Voice(voice::Command::StopWatching {
-					channel, request, stream_request: 2,
-				})) if channel == context.channel && request == context.request
+				commands.as_slice(),
+				[Command::Voice(voice::Command::StopWatching {
+					channel, request, stream_request: 2, streamer
+				})] if *channel == context.channel && *request == context.request && *streamer == context.streamer
 			));
-			assert!(watch.live.is_none());
+			assert!(watch.slots.is_empty());
 		}
 	}
 
@@ -970,8 +1070,8 @@ mod tests {
 		};
 		let mut ui = ui::MessagingUi::default();
 		let ctx = egui::Context::default();
-		let mut watch = Watch::default();
-		watch.pending = Some(Pending {
+		let mut slot = WatchSlot::new(0, 1);
+		slot.pending = Some(Pending {
 			video_adapter: None,
 			hardware_decode: false,
 			context,
@@ -987,18 +1087,146 @@ mod tests {
 			)),
 			started: Instant::now(),
 		});
+		let mut watch = WatchManager {
+			slots: vec![slot],
+			sequence: 7,
+			epoch_counter: 1,
+			window_visible: Default::default(),
+		};
+		let mut commands = Vec::new();
+		watch.poll(
+			&runtime,
+			&mut state,
+			&mut ui,
+			&ctx,
+			None,
+			None,
+			&mut commands,
+		);
 		assert!(matches!(
-			watch.poll(&runtime, &mut state, &mut ui, &ctx, None, None),
-			Some(Command::Voice(voice::Command::StopWatching {
+			commands.as_slice(),
+			[Command::Voice(voice::Command::StopWatching {
 				channel,
 				request,
 				stream_request: 7,
-			})) if channel == context.channel && request == context.request
+				streamer,
+			})] if *channel == context.channel && *request == context.request && *streamer == context.streamer
 		));
-		assert!(watch.pending.is_none());
-		assert!(watch.live.is_none());
-		assert!(state.voice.active.as_ref().unwrap().watching.is_none());
-		assert_eq!(ui.voice_stream_status, "Invalid stream voice session");
+		assert!(watch.slots.is_empty());
+		assert!(
+			state
+				.voice
+				.active
+				.as_ref()
+				.unwrap()
+				.watched_streams
+				.is_empty()
+		);
+		assert_eq!(ui.voice_stream_notice, "Invalid stream voice session");
+	}
+
+	#[test]
+	fn multi_slot_watch_manager_stops_targeted_stream_and_bumps_audio_epoch_on_reuse() {
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_all()
+			.build()
+			.unwrap();
+		let mut state = test_support::voice_demo_state();
+		state.demo = false;
+		let call = state.voice.active.as_mut().unwrap();
+		for id in [Id(3), Id(4), Id(5)] {
+			if !call.participants.iter().any(|p| p.user == id) {
+				call.participants.push(voice::Participant {
+					user: id,
+					muted: false,
+					deafened: false,
+					server_muted: false,
+					server_deafened: false,
+					stage: Default::default(),
+					video: false,
+					streaming: true,
+				});
+			} else if let Some(p) = call.participants.iter_mut().find(|p| p.user == id) {
+				p.streaming = true;
+			}
+		}
+		let (channel, request) = (call.channel, call.request);
+		assert!(state.watch_stream(Id(3)).is_some());
+		assert!(state.watch_stream(Id(4)).is_some());
+		let mut ui = ui::MessagingUi::default();
+		let ctx = egui::Context::default();
+		let mut watch = WatchManager::default();
+		let identity = Identity::generate();
+		let call_info = crate::screen::Call {
+			video_adapter: None,
+			generation: state.generation,
+			channel,
+			request,
+			user: Id(1),
+			peer: None,
+			session: "sess",
+			identity: identity.clone(),
+		};
+		let mut commands = Vec::new();
+		watch.poll(
+			&runtime,
+			&mut state,
+			&mut ui,
+			&ctx,
+			Some(call_info),
+			None,
+			&mut commands,
+		);
+		assert_eq!(commands.len(), 2);
+		assert_eq!(watch.slots.len(), 2);
+		let first_epoch = watch.slots[0].epoch;
+		let second_epoch = watch.slots[1].epoch;
+		assert_ne!(watch.slots[0].audio_slot, watch.slots[1].audio_slot);
+		// Pausing streamer 3 zeroes only streamer 3's audio slot while streamer 4 keeps 100%.
+		let scope3 = (state.generation, channel, request, Id(3));
+		ui.set_voice_stream_paused_local_for(scope3, true);
+		let controls = watch.audio_controls(&ui, false);
+		assert_eq!(controls[watch.slots[0].audio_slot].volume, 0);
+		assert_eq!(controls[watch.slots[1].audio_slot].volume, 100);
+		// Stop only streamer 3 and start streamer 5; audio slot 0 is reused with a strictly newer epoch.
+		state.stop_watching_stream(Id(3));
+		assert!(!state.voice.active.as_ref().unwrap().is_watching(Id(3)));
+		assert!(state.watch_stream(Id(5)).is_some());
+		commands.clear();
+		let call_info = crate::screen::Call {
+			video_adapter: None,
+			generation: state.generation,
+			channel,
+			request,
+			user: Id(1),
+			peer: None,
+			session: "sess",
+			identity,
+		};
+		watch.poll(
+			&runtime,
+			&mut state,
+			&mut ui,
+			&ctx,
+			Some(call_info),
+			None,
+			&mut commands,
+		);
+		assert!(commands.iter().any(|cmd| matches!(
+			cmd,
+			Command::Voice(voice::Command::StopWatching { streamer, .. }) if *streamer == Id(3)
+		)));
+		assert!(commands.iter().any(|cmd| matches!(
+			cmd,
+			Command::Voice(voice::Command::WatchStream { streamer, .. }) if *streamer == Id(5)
+		)));
+		assert_eq!(watch.slots.len(), 2);
+		let slot5 = watch
+			.slots
+			.iter()
+			.find(|s| s.active_context().is_some_and(|c| c.streamer == Id(5)))
+			.unwrap();
+		assert!(slot5.epoch > first_epoch && slot5.epoch > second_epoch);
 	}
 
 	fn frame(width: u32, height: u32, data: &[u8]) -> discord_voice::RemoteFrame<'_> {
@@ -1015,19 +1243,6 @@ mod tests {
 			present_at: None,
 			sync_generation: 0,
 		}
-	}
-
-	#[test]
-	fn media_output_failure_remains_visible_while_stream_video_continues() {
-		let mut view = Watch::default();
-		view.status = "Watching the stream";
-		view.notice = "Stream media output unavailable; choose another device";
-		assert_eq!(view.stage_status(true), view.notice);
-		view.status = "Connecting to the stream…";
-		assert_eq!(view.stage_status(true), view.notice);
-		view.notice = ""; // Worker recovery after an explicit output selection change.
-		assert_eq!(view.stage_status(true), view.status);
-		assert_eq!(view.stage_status(false), "");
 	}
 	fn i420(width: u32, height: u32, value: u8) -> Vec<u8> {
 		vec![value; platform::video::Layout::I420.len(width, height).unwrap()]

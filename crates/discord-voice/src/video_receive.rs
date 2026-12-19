@@ -1191,6 +1191,14 @@ pub(crate) fn spawn_decoder_with_hardware(
 	adapter: Option<model::VideoAdapter>,
 	prefer_hardware: bool,
 ) -> Result<(DecoderQueue, Lost), &'static str> {
+	spawn_decoder_with_budget(sink, adapter, prefer_hardware, QUEUE_BYTES)
+}
+pub(crate) fn spawn_decoder_with_budget(
+	sink: VideoSink,
+	adapter: Option<model::VideoAdapter>,
+	prefer_hardware: bool,
+	queue_bytes: usize,
+) -> Result<(DecoderQueue, Lost), &'static str> {
 	// Keep short bursts, but recover from a fresh keyframe instead of replaying stale video.
 	let (send, receive) = sync_channel(16);
 	let lost: Lost = Arc::new(Mutex::new(Vec::new()));
@@ -1222,7 +1230,7 @@ pub(crate) fn spawn_decoder_with_hardware(
 			send,
 			#[cfg(test)]
 			worker: Some((worker, completion)),
-			bytes: Arc::new(tokio::sync::Semaphore::new(QUEUE_BYTES)),
+			bytes: Arc::new(tokio::sync::Semaphore::new(queue_bytes)),
 			active: Mutex::new(HashMap::new()),
 			counters,
 		},

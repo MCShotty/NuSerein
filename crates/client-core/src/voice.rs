@@ -134,6 +134,27 @@ pub const MAX_REJOIN_ATTEMPTS: u8 = 3;
 pub const MAX_INCOMING_CALLS: usize = 8;
 /// Bounded Go Live viewers retained per stream.
 pub const MAX_STREAM_VIEWERS: usize = 128;
+/// Bounded simultaneous Go Live streams watched concurrently in a single call.
+pub const MAX_WATCHED_STREAMS: usize = 4;
+
+/// State of one Go Live screen share this device explicitly chose to watch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WatchedStream {
+	pub streamer: Id,
+	/// Viewers currently watching this Go Live stream (`STREAM_UPDATE`).
+	pub viewers: Vec<Id>,
+	/// Service-reported pause state of this Go Live stream (`STREAM_UPDATE`).
+	pub paused: bool,
+}
+impl WatchedStream {
+	pub fn new(streamer: Id) -> Self {
+		Self {
+			streamer,
+			viewers: Vec::new(),
+			paused: false,
+		}
+	}
+}
 
 pub struct Call {
 	pub channel: Id,
@@ -156,20 +177,30 @@ pub struct Call {
 	pub deafened: bool,
 	pub participants: Vec<Participant>,
 	pub camera: bool,
-	/// Participant whose screen share this device explicitly chose to watch.
-	pub watching: Option<Id>,
+	/// Participants whose screen shares this device explicitly chose to watch (bounded to `MAX_WATCHED_STREAMS`).
+	pub watched_streams: Vec<WatchedStream>,
 	/// Viewers currently watching this user's outgoing Go Live stream (`STREAM_UPDATE`).
 	pub stream_viewers: Vec<Id>,
-	/// Viewers currently watching the watched Go Live stream (`STREAM_UPDATE`).
-	pub watched_stream_viewers: Vec<Id>,
-	/// Service-reported pause state of the watched Go Live stream (`STREAM_UPDATE`).
-	pub watched_stream_paused: bool,
 	pub error: Option<&'static str>,
 	/// Automatic rejoin after joined media dropped: the attempt (1-based) and why it dropped.
 	/// Cleared once the replacement session connects.
 	pub reconnecting: Option<(u8, &'static str)>,
 }
 impl Call {
+	pub fn is_watching(&self, streamer: Id) -> bool {
+		self.watched_streams.iter().any(|w| w.streamer == streamer)
+	}
+	pub fn watched_stream(&self, streamer: Id) -> Option<&WatchedStream> {
+		self.watched_streams.iter().find(|w| w.streamer == streamer)
+	}
+	pub fn watched_stream_mut(&mut self, streamer: Id) -> Option<&mut WatchedStream> {
+		self.watched_streams
+			.iter_mut()
+			.find(|w| w.streamer == streamer)
+	}
+	pub fn primary_watched_stream(&self) -> Option<Id> {
+		self.watched_streams.first().map(|w| w.streamer)
+	}
 	pub fn stage_role(&self) -> StageParticipation {
 		if self.stage == StageParticipation::Speaker && !self.stage_consent {
 			StageParticipation::Invited
@@ -338,6 +369,7 @@ pub enum Command {
 		channel: Id,
 		request: u64,
 		stream_request: u64,
+		streamer: Id,
 	},
 	Decline {
 		channel: Id,
@@ -879,10 +911,8 @@ impl ClientState {
 			muted,
 			deafened,
 			camera: false,
-			watching: None,
+			watched_streams: Vec::new(),
 			stream_viewers: Vec::new(),
-			watched_stream_viewers: Vec::new(),
-			watched_stream_paused: false,
 			participants,
 			error: None,
 			reconnecting: None,
@@ -922,10 +952,8 @@ impl ClientState {
 		{
 			call.phase = Phase::Connecting;
 			call.camera = false;
-			call.watching = None;
+			call.watched_streams.clear();
 			call.stream_viewers.clear();
-			call.watched_stream_viewers.clear();
-			call.watched_stream_paused = false;
 			call.reconnecting = Some((attempt, reason));
 			if is_stage {
 				call.stage = StageParticipation::Unknown;
@@ -1117,13 +1145,15 @@ impl ClientState {
 			enabled,
 		}))
 	}
-	/// Choose one streaming participant of the connected call to watch. Nothing connects
-	/// until the desktop negotiates the stream; `None` when the choice is not possible.
+	/// Choose a streaming participant of the connected call to watch (up to `MAX_WATCHED_STREAMS`
+	/// simultaneously). Nothing connects until the desktop negotiates the stream; `None` when the
+	/// choice is not possible or the concurrent limit is reached.
 	pub fn watch_stream(&mut self, streamer: Id) -> Option<()> {
 		let own = self.user.as_ref().map(|user| user.id);
 		let call = self.voice.active.as_mut()?;
 		if !matches!(call.phase, Phase::Connected | Phase::Waiting)
-			|| call.watching == Some(streamer)
+			|| call.is_watching(streamer)
+			|| call.watched_streams.len() >= MAX_WATCHED_STREAMS
 			|| own == Some(streamer)
 			|| !call
 				.participants
@@ -1132,17 +1162,23 @@ impl ClientState {
 		{
 			return None;
 		}
-		call.watching = Some(streamer);
-		call.watched_stream_viewers.clear();
-		call.watched_stream_paused = false;
+		call.watched_streams.push(WatchedStream::new(streamer));
 		Some(())
 	}
-	pub fn stop_watching(&mut self) {
+	/// Stop watching one specific participant's Go Live stream.
+	pub fn stop_watching_stream(&mut self, streamer: Id) {
 		if let Some(call) = &mut self.voice.active {
-			call.watching = None;
-			call.watched_stream_viewers.clear();
-			call.watched_stream_paused = false;
+			call.watched_streams.retain(|w| w.streamer != streamer);
 		}
+	}
+	/// Stop watching all currently watched Go Live streams.
+	pub fn stop_watching_all(&mut self) {
+		if let Some(call) = &mut self.voice.active {
+			call.watched_streams.clear();
+		}
+	}
+	pub fn stop_watching(&mut self) {
+		self.stop_watching_all();
 	}
 	pub fn apply_voice(&mut self, event: Event) {
 		match event {
@@ -1317,13 +1353,11 @@ impl ClientState {
 							self.voice.outgoing = None;
 						}
 						call.participants = participants.clone();
-						if call.watching.is_some_and(|user| {
-							!participants.iter().any(|p| p.user == user && p.streaming)
-						}) {
-							call.watching = None;
-							call.watched_stream_viewers.clear();
-							call.watched_stream_paused = false;
-						}
+						call.watched_streams.retain(|watched| {
+							participants
+								.iter()
+								.any(|p| p.user == watched.streamer && p.streaming)
+						});
 					}
 					self.remember_dm_participants(channel, participants);
 				}
@@ -1556,8 +1590,8 @@ impl ClientState {
 					}
 					call.participants.push(participant);
 				}
-				if call.watching == Some(user) && (channel != Some(call.channel) || !streaming) {
-					call.watching = None;
+				if channel != Some(call.channel) || !streaming {
+					call.watched_streams.retain(|w| w.streamer != user);
 				}
 			}
 			Event::Progress {
@@ -1599,10 +1633,8 @@ impl ClientState {
 					self.voice.outgoing = None;
 					call.phase = Phase::Failed;
 					call.camera = false;
-					call.watching = None;
+					call.watched_streams.clear();
 					call.stream_viewers.clear();
-					call.watched_stream_viewers.clear();
-					call.watched_stream_paused = false;
 					call.reconnecting = None;
 					call.error.get_or_insert(message);
 					call.participants.clear();
@@ -1642,7 +1674,7 @@ impl ClientState {
 				if let Some(call) = &mut self.voice.active
 					&& call.channel == channel
 					&& call.request == request
-					&& call.watching == Some(streamer)
+					&& let Some(watched) = call.watched_stream_mut(streamer)
 				{
 					match event {
 						screen::Event::Updated {
@@ -1651,14 +1683,14 @@ impl ClientState {
 						} => {
 							viewers.truncate(MAX_STREAM_VIEWERS);
 							viewers.shrink_to_fit();
-							call.watched_stream_viewers = viewers;
+							watched.viewers = viewers;
 							if let Some(paused) = paused {
-								call.watched_stream_paused = paused;
+								watched.paused = paused;
 							}
 						}
 						screen::Event::Deleted { .. } | screen::Event::Failed(_) => {
-							call.watched_stream_viewers.clear();
-							call.watched_stream_paused = false;
+							watched.viewers.clear();
+							watched.paused = false;
 						}
 						_ => {}
 					}
@@ -1738,14 +1770,11 @@ impl ClientState {
 					call.camera = false;
 				}
 			}
-			if call
-				.watching
-				.is_some_and(|w| !call.participants.iter().any(|p| p.user == w && p.streaming))
-			{
-				call.watching = None;
-				call.watched_stream_viewers.clear();
-				call.watched_stream_paused = false;
-			}
+			call.watched_streams.retain(|watched| {
+				call.participants
+					.iter()
+					.any(|p| p.user == watched.streamer && p.streaming)
+			});
 			if call.participants.len() > call.media_mode.participant_limit() {
 				self.disconnect_voice("Voice channel exceeds the bounded participant limit");
 			}
@@ -1821,10 +1850,8 @@ impl ClientState {
 		if let Some(call) = &mut self.voice.active {
 			call.phase = Phase::Failed;
 			call.camera = false;
-			call.watching = None;
+			call.watched_streams.clear();
 			call.stream_viewers.clear();
-			call.watched_stream_viewers.clear();
-			call.watched_stream_paused = false;
 			call.reconnecting = None;
 			call.error.get_or_insert(reason);
 			call.participants.clear();
@@ -3443,8 +3470,14 @@ mod tests {
 			vec![Id(2), Id(3)]
 		);
 
-		// STREAM_UPDATE on watched stream updates watched_stream_viewers and paused state.
-		state.voice.active.as_mut().unwrap().watching = Some(Id(2));
+		// STREAM_UPDATE on watched stream updates per-streamer viewers and paused state.
+		state
+			.voice
+			.active
+			.as_mut()
+			.unwrap()
+			.watched_streams
+			.push(WatchedStream::new(Id(2)));
 		state.apply_voice(Event::Watch {
 			channel: dm,
 			request,
@@ -3456,7 +3489,97 @@ mod tests {
 			},
 		});
 		let call = state.voice.active.as_ref().unwrap();
-		assert!(call.watched_stream_paused);
-		assert_eq!(call.watched_stream_viewers, vec![Id(1), Id(4)]);
+		let watched = call.watched_stream(Id(2)).unwrap();
+		assert!(watched.paused);
+		assert_eq!(watched.viewers, vec![Id(1), Id(4)]);
+	}
+
+	#[test]
+	fn multi_stream_watching_bounds_concurrency_and_isolates_updates() {
+		let mut state = stream_preview_state();
+		let channel = Id(20);
+		let cmd = state.start_call(channel, false).unwrap();
+		let crate::Command::Voice(Command::Join { request, .. }) = cmd else {
+			panic!("expected voice join");
+		};
+		let call = state.voice.active.as_mut().unwrap();
+		call.phase = Phase::Connected;
+		for uid in 2..=6 {
+			call.participants.push(Participant {
+				user: Id(uid),
+				muted: false,
+				deafened: false,
+				server_muted: false,
+				server_deafened: false,
+				stage: StageParticipation::Unknown,
+				video: false,
+				streaming: true,
+			});
+		}
+		// Up to MAX_WATCHED_STREAMS (4) concurrent streams succeed; duplicate and 5th are rejected.
+		assert!(state.watch_stream(Id(2)).is_some());
+		assert!(state.watch_stream(Id(2)).is_none());
+		assert!(state.watch_stream(Id(3)).is_some());
+		assert!(state.watch_stream(Id(4)).is_some());
+		assert!(state.watch_stream(Id(5)).is_some());
+		assert!(state.watch_stream(Id(6)).is_none());
+		assert_eq!(
+			state.voice.active.as_ref().unwrap().watched_streams.len(),
+			MAX_WATCHED_STREAMS
+		);
+		// STREAM_UPDATE isolates viewers and pause state to the matching streamer.
+		state.apply_voice(Event::Watch {
+			channel,
+			request,
+			stream_request: 10,
+			streamer: Id(3),
+			event: crate::screen::Event::Updated {
+				paused: Some(true),
+				viewers: vec![Id(1), Id(7)],
+			},
+		});
+		let call = state.voice.active.as_ref().unwrap();
+		assert!(call.watched_stream(Id(3)).unwrap().paused);
+		assert_eq!(
+			call.watched_stream(Id(3)).unwrap().viewers,
+			vec![Id(1), Id(7)]
+		);
+		assert!(!call.watched_stream(Id(2)).unwrap().paused);
+		assert!(call.watched_stream(Id(2)).unwrap().viewers.is_empty());
+		// Targeted stop removes only one streamer and frees a slot for a 5th.
+		state.stop_watching_stream(Id(3));
+		assert!(!state.voice.active.as_ref().unwrap().is_watching(Id(3)));
+		assert!(state.voice.active.as_ref().unwrap().is_watching(Id(2)));
+		assert!(state.watch_stream(Id(6)).is_some());
+		// Streamer turning off self_stream removes only that streamer.
+		state.apply_voice(Event::State {
+			request: Some(request),
+			guild: Some(Id(10)),
+			channel: Some(channel),
+			user: Id(4),
+			negotiation_revision: None,
+			session: None,
+			member: None,
+			muted: false,
+			deafened: false,
+			server_muted: false,
+			server_deafened: false,
+			stage: StageParticipation::Unknown,
+			video: false,
+			streaming: false,
+		});
+		let call = state.voice.active.as_ref().unwrap();
+		assert!(!call.is_watching(Id(4)));
+		assert_eq!(call.watched_streams.len(), 3);
+		state.stop_watching_all();
+		assert!(
+			state
+				.voice
+				.active
+				.as_ref()
+				.unwrap()
+				.watched_streams
+				.is_empty()
+		);
 	}
 }

@@ -3855,6 +3855,17 @@ Unofficial, live-unverified protocol behavior:
 - **Local camera disable:** **Disable local camera** blocks camera capture across call controls,
   video call starts/answers, shortcuts, extensions, rejoin, and settings preview; active capture
   stops immediately when toggled on.
-- **Offline verification only:** All protocol framing, RTP recovery, native NV12/I420 decode,
-  presentation pacing, PiP default-off behavior, and camera disable gates are verified by synthetic
-  offline tests and `--demo` fixtures; live Discord client interoperability remains unverified.
+- **Simultaneous multi-stream watching (up to 4 streams):** `client-core` tracks up to
+  `MAX_WATCHED_STREAMS = 4` concurrent watched Go Live streams per active call, and
+  `discord-gateway` allows up to four concurrent stream watch sessions (`op: 20` `STREAM_WATCH`
+  and targeted `op: 19` `STREAM_DELETE`), routing `STREAM_CREATE`, `STREAM_UPDATE`,
+  `STREAM_SERVER_UPDATE`, and `STREAM_DELETE` dispatches by `stream_key`. Each watched stream runs
+  its own bounded RTC receive transport with a 16 MiB video decoder queue budget (64 MiB combined
+  cap) and mixes received mono audio through a 4-slot epoch-fenced `StreamAudioBus` with soft
+  limiting directly into the active call's **Speakers** output (retiring the legacy single-stream
+  `StreamRoute` path). Discord's current concurrent multi-stream session limits, multi-watch
+  `op: 20`/`op: 19` acceptance, and live mixed stream audio remain unofficial and live-unverified.
+- **Offline verification only:** All protocol framing, multi-stream dispatch routing, RTP recovery,
+  native NV12/I420 decode, presentation pacing, PiP default-off behavior, and camera disable gates
+  are verified by synthetic offline tests and `--demo` fixtures; live Discord client
+  interoperability remains unverified.

@@ -98,6 +98,7 @@ impl AudioMonitor {
 pub(crate) struct Connection {
 	server: Option<Arc<VoiceServer>>,
 	kind: ConnectionKind,
+	pub streamer: Option<model::Id>,
 	started: Instant,
 	published: Option<Instant>,
 	latency_generation: u64,
@@ -121,6 +122,7 @@ impl Connection {
 		Self {
 			server,
 			kind,
+			streamer: None,
 			started: now,
 			published: None,
 			latency_generation: 0,
@@ -276,6 +278,7 @@ impl Connection {
 		let result = ConnectionSnapshot {
 			server: self.server.clone(),
 			kind: self.kind,
+			streamer: self.streamer,
 			started: self.started,
 			at: now,
 			latency_generation: self.latency_generation,

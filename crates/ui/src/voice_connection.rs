@@ -14,16 +14,18 @@ use std::{
 
 type Context = (u64, Id, u64);
 const HISTORY: usize = 60;
+const MAX_STREAM_DIAGNOSTICS: usize = client_core::voice::MAX_WATCHED_STREAMS;
+#[cfg(test)]
 const KINDS: [ConnectionKind; 3] = [
 	ConnectionKind::Call,
 	ConnectionKind::ScreenSend,
 	ConnectionKind::ScreenReceive,
 ];
-fn slot(kind: ConnectionKind) -> usize {
+fn source_slot(kind: ConnectionKind) -> usize {
 	match kind {
 		ConnectionKind::Call => 0,
 		ConnectionKind::ScreenSend => 1,
-		ConnectionKind::ScreenReceive => 2,
+		ConnectionKind::ScreenReceive => unreachable!("ScreenReceive uses screen_receives"),
 	}
 }
 
@@ -35,6 +37,7 @@ mod tests {
 		ConnectionSnapshot {
 			server: VoiceServer::new("rotterdam123.discord.media").map(std::sync::Arc::new),
 			kind,
+			streamer: None,
 			started: now - Duration::from_secs(60),
 			at: now,
 			latency_generation: 0,
@@ -59,6 +62,41 @@ mod tests {
 			decoded_fps_milli: 0,
 			participants: Vec::new(),
 		}
+	}
+	#[test]
+	fn multi_stream_diagnostics_track_four_streams_independently_and_keep_report_private() {
+		let now = Instant::now();
+		let context = (10, Id(20), 30);
+		let mut d = VoiceDiagnostics::default();
+		d.update(context, sample(now, ConnectionKind::Call));
+		for (idx, streamer) in [Id(101), Id(202), Id(303), Id(404)].into_iter().enumerate() {
+			let mut snap = sample(now, ConnectionKind::ScreenReceive);
+			snap.streamer = Some(streamer);
+			snap.udp_ping = Some(Latency {
+				at: now,
+				milliseconds: 20 + idx as u32 * 5,
+			});
+			d.update(context, snap);
+		}
+		assert_eq!(d.streams(context).count(), 4);
+		assert_eq!(
+			d.get_stream(context, Id(303))
+				.unwrap()
+				.udp_ping
+				.unwrap()
+				.milliseconds,
+			30
+		);
+		let copied = report(&d, context, now);
+		assert!(copied.len() < 8192);
+		assert!(copied.contains("ScreenReceive #1:") && copied.contains("ScreenReceive #4:"));
+		for id in ["101", "202", "303", "404"] {
+			assert!(!copied.contains(id));
+		}
+		d.retain_streams(context, &[Id(101), Id(303)]);
+		assert_eq!(d.streams(context).count(), 2);
+		assert!(d.get_stream(context, Id(202)).is_none());
+		assert!(d.get_stream(context, Id(303)).is_some());
 	}
 	#[test]
 	fn diagnostics_are_isolated_by_call_and_source_and_ignore_retired_snapshots() {
@@ -484,9 +522,14 @@ fn text(key: &str) -> String {
 #[derive(Default)]
 pub struct VoiceDiagnostics {
 	context: Option<Context>,
-	sources: [Option<std::sync::Arc<ConnectionSnapshot>>; 3],
+	sources: [Option<std::sync::Arc<ConnectionSnapshot>>; 2],
+	screen_receives:
+		[Option<(Option<Id>, std::sync::Arc<ConnectionSnapshot>)>; MAX_STREAM_DIAGNOSTICS],
 }
 impl VoiceDiagnostics {
+	fn is_newer(old: &ConnectionSnapshot, incoming: &ConnectionSnapshot) -> bool {
+		incoming.started > old.started || (incoming.started == old.started && incoming.at >= old.at)
+	}
 	pub fn update(
 		&mut self,
 		context: Context,
@@ -497,25 +540,136 @@ impl VoiceDiagnostics {
 			self.clear();
 			self.context = Some(context);
 		}
-		let index = slot(snapshot.kind);
-		if self.sources[index].as_ref().is_none_or(|old| {
-			snapshot.started > old.started
-				|| (snapshot.started == old.started && snapshot.at >= old.at)
-		}) {
-			self.sources[index] = Some(snapshot);
+		match snapshot.kind {
+			ConnectionKind::Call | ConnectionKind::ScreenSend => {
+				let index = source_slot(snapshot.kind);
+				if self.sources[index]
+					.as_ref()
+					.is_none_or(|old| Self::is_newer(old, &snapshot))
+				{
+					self.sources[index] = Some(snapshot);
+				}
+			}
+			ConnectionKind::ScreenReceive => {
+				let key = snapshot.streamer;
+				if let Some(slot) = self
+					.screen_receives
+					.iter_mut()
+					.find(|slot| slot.as_ref().is_some_and(|(id, _)| *id == key))
+				{
+					if slot
+						.as_ref()
+						.is_none_or(|(_, old)| Self::is_newer(old, &snapshot))
+					{
+						*slot = Some((key, snapshot));
+					}
+					return;
+				}
+				if let Some(empty) = self.screen_receives.iter_mut().find(|slot| slot.is_none()) {
+					*empty = Some((key, snapshot));
+					return;
+				}
+				if let Some(oldest) = self
+					.screen_receives
+					.iter_mut()
+					.min_by_key(|slot| slot.as_ref().map(|(_, s)| s.at))
+					&& oldest.as_ref().is_none_or(|(_, old)| snapshot.at >= old.at)
+				{
+					*oldest = Some((key, snapshot));
+				}
+			}
 		}
 	}
 	pub fn remove(&mut self, kind: ConnectionKind) {
-		self.sources[slot(kind)] = None;
+		match kind {
+			ConnectionKind::Call | ConnectionKind::ScreenSend => {
+				self.sources[source_slot(kind)] = None;
+			}
+			ConnectionKind::ScreenReceive => {
+				self.screen_receives = Default::default();
+			}
+		}
+	}
+	pub fn remove_stream(&mut self, streamer: Id) {
+		for slot in &mut self.screen_receives {
+			if slot.as_ref().is_some_and(|(id, _)| *id == Some(streamer)) {
+				*slot = None;
+			}
+		}
+	}
+	pub fn retain_streams(&mut self, context: Context, active: &[Id]) {
+		if self.context != Some(context) {
+			return;
+		}
+		for slot in &mut self.screen_receives {
+			let keep = match slot.as_ref() {
+				Some((Some(id), _)) => active.contains(id),
+				Some((None, _)) => !active.is_empty(),
+				None => false,
+			};
+			if !keep {
+				*slot = None;
+			}
+		}
 	}
 	pub fn clear(&mut self) {
 		self.context = None;
 		self.sources = Default::default();
+		self.screen_receives = Default::default();
 	}
 	pub fn get(&self, context: Context, kind: ConnectionKind) -> Option<&ConnectionSnapshot> {
-		(self.context == Some(context))
-			.then(|| self.sources[slot(kind)].as_deref())
+		if self.context != Some(context) {
+			return None;
+		}
+		match kind {
+			ConnectionKind::Call | ConnectionKind::ScreenSend => {
+				self.sources[source_slot(kind)].as_deref()
+			}
+			ConnectionKind::ScreenReceive => self
+				.screen_receives
+				.iter()
+				.flatten()
+				.map(|(_, snapshot)| snapshot.as_ref())
+				.next(),
+		}
+	}
+	pub fn get_stream(&self, context: Context, streamer: Id) -> Option<&ConnectionSnapshot> {
+		if self.context != Some(context) {
+			return None;
+		}
+		self.screen_receives
+			.iter()
 			.flatten()
+			.find_map(|(id, snapshot)| (*id == Some(streamer)).then_some(snapshot.as_ref()))
+	}
+	pub fn screen_receive_slot(
+		&self,
+		context: Context,
+		index: usize,
+	) -> Option<&ConnectionSnapshot> {
+		if self.context != Some(context) {
+			return None;
+		}
+		self.screen_receives
+			.get(index)
+			.and_then(|slot| slot.as_ref())
+			.map(|(_, snapshot)| snapshot.as_ref())
+	}
+	pub fn streams(
+		&self,
+		context: Context,
+	) -> impl Iterator<Item = (usize, Option<Id>, &ConnectionSnapshot)> + '_ {
+		let matched = self.context == Some(context);
+		self.screen_receives
+			.iter()
+			.enumerate()
+			.filter_map(move |(index, slot)| {
+				if !matched {
+					return None;
+				}
+				slot.as_ref()
+					.map(|(streamer, snapshot)| (index, *streamer, snapshot.as_ref()))
+			})
 	}
 }
 
@@ -561,14 +715,23 @@ impl History {
 	}
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum SelectedSource {
+	#[default]
+	Call,
+	ScreenSend,
+	ScreenReceive(usize),
+}
+
 #[derive(Default)]
 pub(super) struct ConnectionView {
 	context: Option<Context>,
 	popup_open: bool,
 	debug_open: bool,
-	selected: ConnectionKind,
+	selected: SelectedSource,
 	participant: Option<Id>,
-	histories: [History; 3],
+	histories: [History; 2],
+	stream_histories: [History; MAX_STREAM_DIAGNOSTICS],
 	copied: Option<Instant>,
 }
 
@@ -1122,68 +1285,78 @@ fn preview_participant(user: u64, now: Instant) -> ParticipantStatistics {
 	}
 }
 
+fn write_snapshot_report(output: &mut String, label: &str, s: &ConnectionSnapshot, now: Instant) {
+	let _ = writeln!(
+		output,
+		"\n{label}: current={} secure={}",
+		s.fresh(now),
+		s.secure
+	);
+	let _ = writeln!(
+		output,
+		"server={} region={} (hostname inference)",
+		s.server.as_ref().map_or("unavailable", |s| s.host()),
+		s.server
+			.as_ref()
+			.and_then(|s| s.inferred_region())
+			.unwrap_or("unavailable")
+	);
+	let latency = |value: Option<Latency>| {
+		value
+			.and_then(|v| v.fresh(now))
+			.filter(|_| s.fresh(now))
+			.map_or_else(|| "unavailable".to_owned(), |v| format!("{v} ms"))
+	};
+	let _ = writeln!(
+		output,
+		"udp_ping={} websocket_ping={}",
+		latency(s.udp_ping),
+		latency(s.websocket_ping)
+	);
+	let _ = writeln!(
+		output,
+		"udp_sent_packets={} udp_sent_bytes={} udp_received_packets={} udp_received_bytes={} send_errors={}",
+		s.sent.packets, s.sent.bytes, s.received.packets, s.received.bytes, s.send_errors
+	);
+	let _ = writeln!(
+		output,
+		"udp_send_bps={} udp_receive_bps={} reported_video_loss_percent={}",
+		s.send_bps,
+		s.receive_bps,
+		s.loss_percent(now)
+			.filter(|_| s.fresh(now))
+			.map_or_else(|| "unavailable".to_owned(), |v| format!("{v:.2}"))
+	);
+	let _ = writeln!(output, "audio_codec=Opus audio_sample_rate=48000");
+	if let Some(video) = s.video {
+		let _ = writeln!(
+			output,
+			"outgoing_video={:?} {}x{} configured_fps={} target_bitrate={}",
+			video.codec, video.width, video.height, video.fps, video.target_bitrate
+		);
+	}
+	let _ = writeln!(
+		output,
+		"received_video_codec={:?} decoded_fps_milli={} media={:?}",
+		s.received_video_codec, s.decoded_fps_milli, s.media
+	);
+}
+
 fn report(diagnostics: &VoiceDiagnostics, context: Context, now: Instant) -> String {
 	let mut output = String::from(
 		"NuSerein voice diagnostics (local snapshot; no credentials or participant identifiers)\n",
 	);
-	for kind in KINDS {
-		let Some(s) = diagnostics.get(context, kind) else {
-			continue;
-		};
-		let _ = writeln!(
-			output,
-			"\n{kind:?}: current={} secure={}",
-			s.fresh(now),
-			s.secure
-		);
-		let _ = writeln!(
-			output,
-			"server={} region={} (hostname inference)",
-			s.server.as_ref().map_or("unavailable", |s| s.host()),
-			s.server
-				.as_ref()
-				.and_then(|s| s.inferred_region())
-				.unwrap_or("unavailable")
-		);
-		let latency = |value: Option<Latency>| {
-			value
-				.and_then(|v| v.fresh(now))
-				.filter(|_| s.fresh(now))
-				.map_or_else(|| "unavailable".to_owned(), |v| format!("{v} ms"))
-		};
-		let _ = writeln!(
-			output,
-			"udp_ping={} websocket_ping={}",
-			latency(s.udp_ping),
-			latency(s.websocket_ping)
-		);
-		let _ = writeln!(
-			output,
-			"udp_sent_packets={} udp_sent_bytes={} udp_received_packets={} udp_received_bytes={} send_errors={}",
-			s.sent.packets, s.sent.bytes, s.received.packets, s.received.bytes, s.send_errors
-		);
-		let _ = writeln!(
-			output,
-			"udp_send_bps={} udp_receive_bps={} reported_video_loss_percent={}",
-			s.send_bps,
-			s.receive_bps,
-			s.loss_percent(now)
-				.filter(|_| s.fresh(now))
-				.map_or_else(|| "unavailable".to_owned(), |v| format!("{v:.2}"))
-		);
-		let _ = writeln!(output, "audio_codec=Opus audio_sample_rate=48000");
-		if let Some(video) = s.video {
-			let _ = writeln!(
-				output,
-				"outgoing_video={:?} {}x{} configured_fps={} target_bitrate={}",
-				video.codec, video.width, video.height, video.fps, video.target_bitrate
-			);
+	for (kind, label) in [
+		(ConnectionKind::Call, "Call"),
+		(ConnectionKind::ScreenSend, "ScreenSend"),
+	] {
+		if let Some(s) = diagnostics.get(context, kind) {
+			write_snapshot_report(&mut output, label, s, now);
 		}
-		let _ = writeln!(
-			output,
-			"received_video_codec={:?} decoded_fps_milli={} media={:?}",
-			s.received_video_codec, s.decoded_fps_milli, s.media
-		);
+	}
+	for (ordinal, (_, _, s)) in diagnostics.streams(context).enumerate() {
+		let label = format!("ScreenReceive #{}", ordinal + 1);
+		write_snapshot_report(&mut output, &label, s, now);
 	}
 	output
 }
@@ -1275,9 +1448,19 @@ impl MessagingUi {
 			self.voice_diagnostics.clear();
 		}
 		let now = Instant::now();
-		for kind in KINDS {
-			self.voice_connection_view.histories[slot(kind)]
+		for kind in [ConnectionKind::Call, ConnectionKind::ScreenSend] {
+			self.voice_connection_view.histories[source_slot(kind)]
 				.observe(self.voice_diagnostics.get(context, kind), now);
+		}
+		for index in 0..MAX_STREAM_DIAGNOSTICS {
+			let snapshot = (self.voice_diagnostics.context == Some(context))
+				.then(|| {
+					self.voice_diagnostics.screen_receives[index]
+						.as_ref()
+						.map(|(_, s)| s.as_ref())
+				})
+				.flatten();
+			self.voice_connection_view.stream_histories[index].observe(snapshot, now);
 		}
 	}
 
@@ -1292,13 +1475,31 @@ impl MessagingUi {
 		if !self.voice_connection_view.debug_open {
 			return;
 		}
-		if self.voice_connection_view.selected != ConnectionKind::Call
-			&& self
+		let selected_valid = match self.voice_connection_view.selected {
+			SelectedSource::Call => true,
+			SelectedSource::ScreenSend => self
 				.voice_diagnostics
-				.get(context, self.voice_connection_view.selected)
-				.is_none()
-		{
-			self.voice_connection_view.selected = ConnectionKind::Call;
+				.get(context, ConnectionKind::ScreenSend)
+				.is_some(),
+			SelectedSource::ScreenReceive(index) => self
+				.voice_diagnostics
+				.screen_receive_slot(context, index)
+				.is_some(),
+		};
+		if !selected_valid {
+			self.voice_connection_view.selected = self
+				.voice_diagnostics
+				.streams(context)
+				.next()
+				.filter(|_| {
+					matches!(
+						self.voice_connection_view.selected,
+						SelectedSource::ScreenReceive(_)
+					)
+				})
+				.map_or(SelectedSource::Call, |(index, _, _)| {
+					SelectedSource::ScreenReceive(index)
+				});
 		}
 		let mut open = true;
 		let width = (ctx.content_rect().width() - 32.0).clamp(280.0, 560.0);
@@ -1326,30 +1527,78 @@ impl MessagingUi {
 						design::notice(ui, design::Level::Warning, error);
 					}
 				}
+				let active_streams: Vec<(usize, Option<Id>)> = self
+					.voice_diagnostics
+					.streams(context)
+					.map(|(index, streamer, _)| (index, streamer))
+					.collect();
 				ui.horizontal_wrapped(|ui| {
-					for (kind, key) in KINDS.into_iter().zip([
-						"voice-connection-call",
-						"voice-connection-sending",
-						"voice-connection-watching",
-					]) {
-						let available = kind == ConnectionKind::Call
-							|| self.voice_diagnostics.get(context, kind).is_some();
-						if ui
-							.add_enabled(
-								available,
-								egui::Button::selectable(
-									self.voice_connection_view.selected == kind,
-									text(key),
+					if ui
+						.add(egui::Button::selectable(
+							self.voice_connection_view.selected == SelectedSource::Call,
+							text("voice-connection-call"),
+						))
+						.clicked()
+					{
+						self.voice_connection_view.selected = SelectedSource::Call;
+					}
+					let sending_available = self
+						.voice_diagnostics
+						.get(context, ConnectionKind::ScreenSend)
+						.is_some();
+					if ui
+						.add_enabled(
+							sending_available,
+							egui::Button::selectable(
+								self.voice_connection_view.selected == SelectedSource::ScreenSend,
+								text("voice-connection-sending"),
+							),
+						)
+						.clicked()
+					{
+						self.voice_connection_view.selected = SelectedSource::ScreenSend;
+					}
+					if active_streams.is_empty() {
+						let _ = ui.add_enabled(
+							false,
+							egui::Button::selectable(false, text("voice-connection-watching")),
+						);
+					} else {
+						for &(index, streamer) in &active_streams {
+							let label = match streamer {
+								Some(id) => format!(
+									"{} · {}",
+									text("voice-connection-watching"),
+									participant_name(state, context.1, id)
 								),
-							)
-							.clicked()
-						{
-							self.voice_connection_view.selected = kind;
+								None => text("voice-connection-watching"),
+							};
+							if ui
+								.add(egui::Button::selectable(
+									self.voice_connection_view.selected
+										== SelectedSource::ScreenReceive(index),
+									label,
+								))
+								.clicked()
+							{
+								self.voice_connection_view.selected =
+									SelectedSource::ScreenReceive(index);
+							}
 						}
 					}
 				});
-				let kind = self.voice_connection_view.selected;
-				let snapshot = self.voice_diagnostics.get(context, kind);
+				let selected = self.voice_connection_view.selected;
+				let snapshot = match selected {
+					SelectedSource::Call => {
+						self.voice_diagnostics.get(context, ConnectionKind::Call)
+					}
+					SelectedSource::ScreenSend => self
+						.voice_diagnostics
+						.get(context, ConnectionKind::ScreenSend),
+					SelectedSource::ScreenReceive(index) => {
+						self.voice_diagnostics.screen_receive_slot(context, index)
+					}
+				};
 				let options = participant_options(state, snapshot);
 				if self
 					.voice_connection_view
@@ -1396,12 +1645,14 @@ impl MessagingUi {
 							return;
 						}
 						overview(ui, snapshot, now);
-						graph(
-							ui,
-							&self.voice_connection_view.histories[slot(kind)],
-							snapshot,
-							now,
-						);
+						let history = match selected {
+							SelectedSource::Call => &self.voice_connection_view.histories[0],
+							SelectedSource::ScreenSend => &self.voice_connection_view.histories[1],
+							SelectedSource::ScreenReceive(index) => {
+								&self.voice_connection_view.stream_histories[index]
+							}
+						};
+						graph(ui, history, snapshot, now);
 						ui.small(text("voice-connection-history"));
 						if snapshot.is_none_or(|s| !s.fresh(now)) {
 							design::notice(
@@ -1631,6 +1882,7 @@ impl MessagingUi {
 		let snapshot = ConnectionSnapshot {
 			server: VoiceServer::new("rotterdam123.discord.media").map(std::sync::Arc::new),
 			kind: ConnectionKind::Call,
+			streamer: None,
 			started,
 			at: now,
 			latency_generation: 0,
@@ -1673,10 +1925,57 @@ impl MessagingUi {
 			participants: vec![preview_participant(2, now)],
 		};
 		self.voice_diagnostics.update(context, snapshot.clone());
+		let mut selected = SelectedSource::Call;
+		if let Some(call) = state.voice.active.as_ref() {
+			for (idx, watched) in call
+				.watched_streams
+				.iter()
+				.take(MAX_STREAM_DIAGNOSTICS)
+				.enumerate()
+			{
+				let ping = 24 + (idx as u32) * 9;
+				let mut stream_snap = snapshot.clone();
+				stream_snap.kind = ConnectionKind::ScreenReceive;
+				stream_snap.streamer = Some(watched.streamer);
+				stream_snap.udp_ping = Some(Latency {
+					at: now,
+					milliseconds: ping,
+				});
+				stream_snap.receive_bps = 4_200_000 - (idx as u64) * 650_000;
+				stream_snap.decoded_fps_milli = if idx == 0 { 60_000 } else { 30_000 };
+				stream_snap.video = None;
+				stream_snap.participants = vec![preview_participant(watched.streamer.0, now)];
+				self.voice_diagnostics.update(context, stream_snap.clone());
+				if idx == 0 {
+					selected = SelectedSource::ScreenReceive(0);
+				}
+			}
+		}
 		self.voice_connection_view = ConnectionView {
 			context: Some(context),
 			debug_open: debug,
-			participant: debug.then_some(Id(2)),
+			selected: if debug
+				&& state
+					.voice
+					.active
+					.as_ref()
+					.is_some_and(|c| !c.watched_streams.is_empty())
+			{
+				selected
+			} else {
+				SelectedSource::Call
+			},
+			participant: if debug
+				&& state
+					.voice
+					.active
+					.as_ref()
+					.is_none_or(|c| c.watched_streams.is_empty())
+			{
+				Some(Id(2))
+			} else {
+				None
+			},
 			popup_open: !debug,
 			..Default::default()
 		};
@@ -1688,5 +1987,25 @@ impl MessagingUi {
 			});
 			self.voice_connection_view.histories[0].observe(Some(&s), now);
 		}
+		for idx in 0..MAX_STREAM_DIAGNOSTICS {
+			if let Some((_, snap)) = &self.voice_diagnostics.screen_receives[idx] {
+				let base = snap.udp_ping.map_or(28, |l| l.milliseconds);
+				for (offset, delta) in [4i32, -2, 3, -1, 0].into_iter().enumerate() {
+					let mut s = (**snap).clone();
+					s.udp_ping = Some(Latency {
+						at: now - Duration::from_secs(10 - offset as u64 * 2),
+						milliseconds: base.saturating_add_signed(delta),
+					});
+					self.voice_connection_view.stream_histories[idx].observe(Some(&s), now);
+				}
+			}
+		}
+	}
+
+	/// Populate offline preview diagnostics without opening the connection popup or debug window.
+	#[cfg(feature = "demo")]
+	pub fn preview_voice_connection_stage(&mut self, state: &State) {
+		self.preview_voice_connection(state, false);
+		self.voice_connection_view.popup_open = false;
 	}
 }

@@ -226,6 +226,7 @@ async fn reject_h264_selection(codec: VideoCodec) {
 	let sender = tokio::spawn(run_stream_inner(
 		credentials(1),
 		Identity::generate(),
+		None,
 		Some(video),
 		None,
 		None,
@@ -362,6 +363,7 @@ async fn exchange(rekey_timeout: bool, picture_case: TestPicture) {
 		run_stream_inner(
 			credentials(1),
 			Identity::generate(),
+			None,
 			Some(video),
 			None,
 			None,
@@ -406,9 +408,14 @@ async fn exchange(rekey_timeout: bool, picture_case: TestPicture) {
 		run_stream_inner(
 			credentials(2),
 			Identity::generate(),
+			Some(model::Id(1)),
 			None,
 			Some(sink),
-			Some(playback_tx),
+			Some(crate::StreamAudioSink {
+				sender: playback_tx,
+				streamer: 1,
+				epoch: 1,
+			}),
 			None,
 			true,
 			None,
@@ -749,7 +756,7 @@ async fn exchange(rekey_timeout: bool, picture_case: TestPicture) {
 					if !frame.data.is_empty() { frames_tx.try_send(frame).unwrap(); }
 				}
 				timestamp += if ultrawide { 1500 } else { 1800 };
-				while let Ok(frame) = playback_rx.try_recv() { heard |= frame.iter().any(|sample| sample.abs() > 0.01); }
+				while let Ok(frame) = playback_rx.try_recv() { heard |= frame.pcm.iter().any(|sample| sample.abs() > 0.01); }
 				if let Ok(frame) = picture_rx.try_recv() { picture = Some(frame); }
 				if heard && picture.is_some() && audio_packets >= 3 && (encoder.is_none() || decoded.load(Ordering::Relaxed) >= 2) { break; }
 			}
