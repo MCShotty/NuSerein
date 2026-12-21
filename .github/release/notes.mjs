@@ -152,6 +152,10 @@ async function generateAnnotatedNotes(pluginConfig, context, previousRef) {
     }
     return `https://github.com/${process.env.GITHUB_REPOSITORY?.trim() || 'MCShotty/NuSerein'}`;
   })();
+  const releaseTag =
+    context?.nextRelease?.gitTag ||
+    (context?.nextRelease?.version ? `v${context.nextRelease.version}` : 'main');
+  const repoSlug = repoUrl.replace(/^https?:\/\/github\.com\//, '');
   const footer = `
 ## Windows upgrades
 
@@ -161,8 +165,22 @@ existing installation. Portable users should extract the complete \`X64-media-v5
 \`ARM64-media-v6.zip\` into a new folder.
 Subsequent in-app updates are supported. See the
 [Windows migration guide](${repoUrl}/blob/main/packaging/windows/README.md).
+
+## Nix
+
+Import the prebuilt Nix closure (\`serein-${releaseTag}-Nix-x86_64-linux.nar.zst\` on Linux x86_64 or
+\`serein-${releaseTag}-Nix-aarch64-darwin.nar.zst\` on Apple Silicon macOS) without compiling locally:
+
+\`\`\`sh
+out=$(zstd -dc serein-${releaseTag}-Nix-x86_64-linux.nar.zst | sudo nix-store --import | tail -n 1)
+nix profile install "$out"
+\`\`\`
+
+On single-user Nix or with a trusted user, omit \`sudo\`. Once imported, \`nix run github:${repoSlug}/${releaseTag}#serein\`
+and \`nix profile install github:${repoSlug}/${releaseTag}#serein\` reuse the imported store paths directly (or build
+from source if not imported). See the [Nix package guide](${repoUrl}/blob/main/nix/README.md).
 `;
-  return boundReleaseNotes(`${notes}${footer}`, repoUrl, context?.nextRelease?.gitTag || 'main');
+  return boundReleaseNotes(`${notes}${footer}`, repoUrl, releaseTag);
 }
 
 export function getLatestReleaseTag(ref = 'HEAD') {

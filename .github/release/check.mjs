@@ -66,6 +66,8 @@ try {
   assert(prodNotes.includes('notification sounds'));
   assert(prodNotes.includes('need one manual upgrade'));
   assert(prodNotes.includes('\n## Windows upgrades\n'));
+  assert(prodNotes.includes('\n## Nix\n'));
+  assert(prodNotes.includes('-Nix-x86_64-linux.nar.zst'));
   assert(prodNotes.includes('-media-v5.zip'));
   assert(prodNotes.includes('ARM64-media-v6.zip'));
   assert(prodNotes.includes('by Release Note Author'));
@@ -79,6 +81,7 @@ try {
   assert(!nightlyNotes.includes('notification sounds'));
   assert(nightlyNotes.includes('need one manual upgrade'));
   assert(nightlyNotes.includes('\n## Windows upgrades\n'));
+  assert(nightlyNotes.includes('\n## Nix\n'));
   assert(nightlyNotes.includes('-media-v5.zip'));
   assert(nightlyNotes.includes('ARM64-media-v6.zip'));
 
@@ -94,6 +97,7 @@ try {
   assert(hugeNotes.length <= 120_000, `oversized release notes must stay within GitHub limit, got ${hugeNotes.length}`);
   assert(hugeNotes.includes('Changelog truncated to fit GitHub'));
   assert(hugeNotes.includes('\n## Windows upgrades\n'));
+  assert(hugeNotes.includes('\n## Nix\n'));
 } finally {
   process.chdir(sourceRoot);
   rmSync(notesFixture, { recursive: true, force: true });
@@ -102,9 +106,14 @@ try {
 const workflow = load(readFileSync('.github/workflows/release.yml', 'utf8'));
 assert.deepEqual(Object.keys(workflow.on), ['workflow_dispatch']);
 assert(workflow.jobs.build.strategy.matrix.os.includes('windows-11-arm'));
-for (const job of Object.values(workflow.jobs)) {
-  for (const step of job.steps ?? []) {
-    if (step.run && step.shell !== 'pwsh') execFileSync('bash', ['-n'], { input: step.run });
+assert.equal(workflow.jobs.nix.uses, './.github/workflows/nix.yml');
+assert(workflow.jobs.publish.needs.includes('nix'));
+for (const workflowPath of ['.github/workflows/release.yml', '.github/workflows/nix.yml']) {
+  const doc = load(readFileSync(workflowPath, 'utf8'));
+  for (const job of Object.values(doc.jobs)) {
+    for (const step of job.steps ?? []) {
+      if (step.run && step.shell !== 'pwsh') execFileSync('bash', ['-n'], { input: step.run });
+    }
   }
 }
 execFileSync('bash', ['-n', 'packaging/macos/sign-release.sh']);
