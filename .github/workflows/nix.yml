@@ -40,9 +40,14 @@ on:
         type: string
         default: ''
         required: false
+      publish_run_id:
+        description: Optional completed Nix workflow run ID whose verified closures should be attached to the release tag
+        type: string
+        default: ''
+        required: false
 
 concurrency:
-  group: nix-test-build-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}-${{ inputs.tag || inputs.ref }}
+  group: nix-test-build-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}-${{ inputs.publish_run_id || inputs.tag || inputs.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -50,6 +55,7 @@ permissions:
 
 jobs:
   build:
+    if: github.event_name != 'workflow_dispatch' || inputs.publish_run_id == ''
     strategy:
       fail-fast: false
       matrix:
@@ -210,3 +216,98 @@ jobs:
           path: release-assets/*.nar.zst
           if-no-files-found: error
           retention-days: 14
+
+  attach:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_run_id != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SOURCE_RUN: ${{ inputs.publish_run_id }}
+      RELEASE_TAG: ${{ inputs.tag }}
+    steps:
+      - name: Verify source Nix run succeeded on both platforms
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_RUN" =~ ^[0-9]+$ ]] || { echo "Invalid publish_run_id: $SOURCE_RUN" >&2; exit 1; }
+          [[ "$RELEASE_TAG" =~ ^v[A-Za-z0-9._-]+$ ]] || { echo "Invalid release tag: $RELEASE_TAG" >&2; exit 1; }
+          run_path=$(gh api "repos/$GH_REPO/actions/runs/$SOURCE_RUN" --jq '.path')
+          test "$run_path" = ".github/workflows/nix.yml" || { echo "Unexpected workflow: $run_path" >&2; exit 1; }
+          jobs_json=$(gh api "repos/$GH_REPO/actions/runs/$SOURCE_RUN/jobs?per_page=100" --jq '.jobs')
+          python3 - "$jobs_json" <<'PY'
+          import json, sys
+          jobs = json.loads(sys.argv[1])
+          by_name = {job["name"]: job.get("conclusion") for job in jobs}
+          required = ["build (ubuntu-latest)", "build (macos-latest)"]
+          bad = [name for name in required if by_name.get(name) != "success"]
+          if bad:
+              raise SystemExit(f"Source Nix run missing successful jobs: {bad}")
+          print("Verified both Linux and macOS Nix builds succeeded in source run.")
+          PY
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.publish_run_id }}
+          pattern: serein-${{ inputs.tag }}-Nix-*
+          path: nix-assets
+          merge-multiple: true
+      - name: Download existing release assets and rebuild SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          linux_asset="serein-${RELEASE_TAG}-Nix-x86_64-linux.nar.zst"
+          macos_asset="serein-${RELEASE_TAG}-Nix-aarch64-darwin.nar.zst"
+          test -s "nix-assets/${linux_asset}"
+          test -s "nix-assets/${macos_asset}"
+          rm -rf release-assets
+          mkdir -p release-assets
+          gh release download "$RELEASE_TAG" --dir release-assets
+          rm -f release-assets/SHA256SUMS.txt release-assets/*-Nix-*.nar.zst
+          cp "nix-assets/${linux_asset}" "nix-assets/${macos_asset}" release-assets/
+      - name: Compute and verify full SHA256SUMS.txt
+        working-directory: release-assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          LC_ALL=C bash -c 'sha256sum ./* > ../SHA256SUMS.txt'
+          mv ../SHA256SUMS.txt SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Upload Nix closures, SHA256SUMS.txt, and Nix release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          linux_asset="release-assets/serein-${RELEASE_TAG}-Nix-x86_64-linux.nar.zst"
+          macos_asset="release-assets/serein-${RELEASE_TAG}-Nix-aarch64-darwin.nar.zst"
+          gh release upload "$RELEASE_TAG" \
+            "$linux_asset" \
+            "$macos_asset" \
+            release-assets/SHA256SUMS.txt \
+            --clobber
+          body="$(gh release view "$RELEASE_TAG" --json body -q .body)"
+          if ! printf '%s\n' "$body" | grep -q '^## Nix$'; then
+            {
+              printf '%s\n' "$body"
+              cat <<EOF
+
+          ## Nix
+
+          Import the prebuilt Nix closure (\`serein-${RELEASE_TAG}-Nix-x86_64-linux.nar.zst\` on Linux x86_64 or
+          \`serein-${RELEASE_TAG}-Nix-aarch64-darwin.nar.zst\` on Apple Silicon macOS) without compiling locally:
+
+          \`\`\`sh
+          out=\$(zstd -dc serein-${RELEASE_TAG}-Nix-x86_64-linux.nar.zst | sudo nix-store --import | tail -n 1)
+          nix profile install "\$out"
+          \`\`\`
+
+          On single-user Nix or with a trusted user, omit \`sudo\`. Once imported, \`nix run github:${GH_REPO}/${RELEASE_TAG}#serein\`
+          and \`nix profile install github:${GH_REPO}/${RELEASE_TAG}#serein\` reuse the imported store paths directly (or build
+          from source if not imported). See the [Nix package guide](https://github.com/${GH_REPO}/blob/main/nix/README.md).
+          EOF
+            } > release-notes.md
+            gh release edit "$RELEASE_TAG" --notes-file release-notes.md
+          fi
