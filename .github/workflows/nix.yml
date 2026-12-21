@@ -183,7 +183,7 @@ jobs:
           fi
           nix_system="$(nix eval --raw --impure --expr builtins.currentSystem)"
           asset="serein-${RELEASE_TAG}-Nix-${nix_system}.nar.zst"
-          zstd_bin="$(nix shell --inputs-from . nixpkgs#zstd -c command -v zstd)"
+          zstd_bin="$(nix shell --inputs-from . nixpkgs#zstd -c sh -c 'command -v zstd')"
           test -x "$zstd_bin"
           rm -rf release-assets
           mkdir -p release-assets
