@@ -293,8 +293,16 @@ jobs:
       release: true
       tag: ${{ needs.prepare.outputs.tag }}
 
+  nix:
+    needs: prepare
+    if: needs.prepare.outputs.release == 'true'
+    uses: ./.github/workflows/nix.yml
+    with:
+      release: true
+      tag: ${{ needs.prepare.outputs.tag }}
+
   publish:
-    needs: [prepare, build, linux]
+    needs: [prepare, build, linux, nix]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -367,6 +375,8 @@ jobs:
               "linux / native (fedora-44, fedora:44, rpm)",
               "linux / native (opensuse-tumbleweed, opensuse/tumbleweed:latest, rpm)",
               "linux / native (arch, archlinux:base, arch)",
+              "nix / build (ubuntu-latest)",
+              "nix / build (macos-latest)",
           ]
           bad = [name for name in required if by_name.get(name) != "success"]
           if by_name.get("build (macos-15)") != "success" and by_name.get("build (macos-latest)") != "success":
@@ -406,7 +416,7 @@ jobs:
         run: bun .github/release/release.mjs recover
 
   repositories:
-    needs: [prepare, build, linux, publish]
+    needs: [prepare, build, linux, nix, publish]
     if: needs.prepare.outputs.release == 'true' && needs.prepare.outputs.publish_repositories == 'true'
     permissions:
       contents: read

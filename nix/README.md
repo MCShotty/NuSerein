@@ -52,7 +52,26 @@ The package version is the Cargo workspace version, as with `cargo build`. Nix
 installations are updated through Nix; the in-app updater does not replace store
 paths. The macOS bundle is not Developer ID signed or notarized.
 
-CI builds both systems and compares installed notices and source with the checkout.
+## Prebuilt release closures
+
+GitHub Releases include self-contained, zstd-compressed Nix closure archives
+(`serein-<tag>-Nix-x86_64-linux.nar.zst` and `serein-<tag>-Nix-aarch64-darwin.nar.zst`),
+listed in `SHA256SUMS.txt`. Importing the matching closure populates `/nix/store`
+with the exact built output and its runtime closure without compiling Rust or FFmpeg locally:
+
+```sh
+sha256sum -c --ignore-missing SHA256SUMS.txt
+out=$(zstd -dc serein-<tag>-Nix-x86_64-linux.nar.zst | sudo nix-store --import | tail -n 1)
+nix profile install "$out"
+```
+
+On single-user Nix or with a trusted user, omit `sudo`. Because the exported store
+path matches the tagged flake output, running `nix run github:MCShotty/NuSerein/<tag>#serein`
+or `nix profile install github:MCShotty/NuSerein/<tag>#serein` after import reuses the
+imported store paths directly.
+
+CI builds both systems, round-trip verifies each exported `.nar.zst` closure in an isolated
+store, and compares installed notices and source with the checkout.
 A successful build does not establish live Discord, keyring, screen capture or
 physical audio compatibility. Linux still needs a graphical session, GPU driver,
 Secret Service provider and an XDG desktop portal backend.
