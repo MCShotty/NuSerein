@@ -44,10 +44,12 @@ under that codec's transport metadata. FFmpeg Media Foundation and all three
 nonfree and version-3-only components, command-line programs and networking are disabled.
 The filter allowlist enables atadenoise, hqdn3d and unsharp alongside FFmpeg’s built-in audio/video
 buffer sources and sinks. Decoder allowlists include H.264/HEVC, AV1/dav1d and supported
-hardware paths, plus AAC, Opus, Vorbis, MP3 and required PCM audio. MOV/MP4,
+hardware paths (Windows `*_d3d11va`/`*_d3d11va2`, macOS VideoToolbox, CUDA/NVDEC and Linux
+x64 VA-API), plus AAC, Opus, Vorbis, MP3 and required PCM audio. MOV/MP4,
 Matroska/WebM demuxers, scaling and audio resampling serve attachment
-playback. `build.json` records exact encoder and decoder names; native registry
-checks reject additions outside those allowlists. Decoders receive an anonymous
+playback. `build.json` records exact encoder, decoder and hwaccel names; native registry
+and `AVCodecHWConfig` checks reject additions outside those allowlists or missing
+`AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX` support. Decoders receive an anonymous
 reader bounded to 100 MiB, never a service URL or credentials.
 Standalone audio playback and bundled sounds feed bounded packets from the
 existing audio demuxer into these same libraries, falling back when the compiled
@@ -207,9 +209,11 @@ imports for those dependencies; that binary check still requires a Windows
 runner. FFmpeg loads NVIDIA/AMD driver libraries only when attempting those
 encoders, and the oneVPL dispatcher loads a system-provided compatible Intel
 GPU runtime (`libmfx-gen.so.1.2` or
-`libmfxhw64.so.1` on Linux). Linux QSV uses libva/libva-drm/libdrm to create the
-Intel driver device; VA-API encoders remain disabled. Windows AMF/QSV use
-D3D11 devices bound by the renderer's LUID. Linux AMF derives a Vulkan device
+`libmfxhw64.so.1` on Linux). Linux QSV encoding uses libva/libva-drm/libdrm to create the
+Intel driver device, while Linux Intel and AMD hardware decoding binds VA-API directly on
+the selected DRM render node; VA-API encoders remain disabled. Windows AMF/QSV use
+D3D11 devices bound by the renderer's LUID, and Windows hardware decoding uses D3D11VA2 on
+that same LUID-bound device. Linux AMF derives a Vulkan device
 from that physical GPU's explicit DRM render node and gives its native handles
 to AMF; encoding uses no AMD VA-API driver interface or Vulkan video encoder. The
 runtime's bounded `GetVulkanDeviceExtensions` list is used for both capability

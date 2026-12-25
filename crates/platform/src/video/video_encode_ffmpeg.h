@@ -206,6 +206,7 @@ void *serein_media_open(void *reader, SereinMediaRead read, SereinMediaSeek seek
 void *serein_media_open_audio(void *reader, SereinMediaRead read, SereinMediaSeek seek,
                               SereinMediaInfo *info);
 void serein_media_close(void *media);
+int serein_media_hardware(void *media);
 /* poll: 1=sample ready, 0=pending, 2=EOF, -4=compressed queue budget exceeded.
  * Both tracks together retain at most 8 MiB / 512 compressed packets. */
 int serein_media_poll(void *media, int audio);

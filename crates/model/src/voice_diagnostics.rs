@@ -166,11 +166,29 @@ pub struct AudioStatistics {
 	pub concealed: u64,
 	pub decoder_errors: u64,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoDecodeMode {
+	Hardware,
+	Software,
+	Mixed,
+}
+impl VideoDecodeMode {
+	pub fn from_counts(hardware: u64, software: u64) -> Option<Self> {
+		match (hardware > 0, software > 0) {
+			(true, false) => Some(Self::Hardware),
+			(false, true) => Some(Self::Software),
+			(true, true) => Some(Self::Mixed),
+			(false, false) => None,
+		}
+	}
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct VideoStatistics {
 	pub started: Instant,
 	pub packets: IncomingPackets,
 	pub codec: Option<VideoCodec>,
+	pub decoder: Option<VideoDecodeMode>,
 	pub complete: u64,
 	pub incomplete: u64,
 	pub queue_drops: u64,
@@ -212,6 +230,7 @@ pub struct ConnectionSnapshot {
 	pub media: MediaCounters,
 	pub video: Option<VideoConfiguration>,
 	pub received_video_codec: Option<VideoCodec>,
+	pub video_decoder: Option<VideoDecodeMode>,
 	/// Measured decoder deliveries, not the configured encoder frame rate.
 	pub decoded_fps_milli: u64,
 	pub participants: Vec<ParticipantStatistics>,
@@ -270,5 +289,21 @@ mod tests {
 		assert_eq!(sample.fresh(at), Some(42));
 		assert_eq!(sample.fresh(at + SAMPLE_LIFETIME), None);
 		assert_eq!(sample.fresh(at - Duration::from_millis(1)), None);
+	}
+	#[test]
+	fn video_decode_mode_classifies_counts() {
+		assert_eq!(VideoDecodeMode::from_counts(0, 0), None);
+		assert_eq!(
+			VideoDecodeMode::from_counts(1, 0),
+			Some(VideoDecodeMode::Hardware)
+		);
+		assert_eq!(
+			VideoDecodeMode::from_counts(0, 2),
+			Some(VideoDecodeMode::Software)
+		);
+		assert_eq!(
+			VideoDecodeMode::from_counts(2, 1),
+			Some(VideoDecodeMode::Mixed)
+		);
 	}
 }

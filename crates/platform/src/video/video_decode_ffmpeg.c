@@ -198,18 +198,10 @@ void serein_decode_close(void *pointer)
     free(decoder);
 }
 
-static const AVCodec *find_decoder(int codec, int hardware, const SereinVideoAdapter *adapter)
+static const AVCodec *find_decoder(int codec, int hardware)
 {
     if (codec < 0 || codec > 2)
         return NULL;
-#if defined(__linux__)
-    if (hardware && adapter && adapter->vendor_id == 0x8086) {
-        const char *names[] = {"h264_qsv", "hevc_qsv", "av1_qsv"};
-        return avcodec_find_decoder_by_name(names[codec]);
-    }
-#else
-    (void)adapter;
-#endif
     const char *names[] = {"h264", "hevc", hardware ? "av1" : "libdav1d"};
     return avcodec_find_decoder_by_name(names[codec]);
 }
@@ -218,7 +210,7 @@ static void *decoder_open(int codec, const SereinVideoAdapter *adapter, int hard
                           const AVCodecParameters *parameters, AVRational time_base,
                           int native_yuv)
 {
-    const AVCodec *implementation = find_decoder(codec, hardware, adapter);
+    const AVCodec *implementation = find_decoder(codec, hardware);
     if (!implementation || (hardware && !serein_video_adapter_valid(adapter)))
         return NULL;
     SereinDecoder *decoder = calloc(1, sizeof(*decoder));
@@ -245,8 +237,9 @@ static void *decoder_open(int codec, const SereinVideoAdapter *adapter, int hard
     decoder->codec->opaque = decoder;
     decoder->codec->max_pixels = SEREIN_MAX_CODED_PIXELS;
     /* Keep slice-level threading (never FF_THREAD_FRAME) on live decoders so low-fps
-     * static screen shares never stall waiting for extra pipeline frames. */
-    decoder->codec->thread_count = parameters ? 2 : 4;
+     * static screen shares never stall waiting for extra pipeline frames. Hardware
+     * decoders run on the GPU and do not need extra CPU slice worker threads. */
+    decoder->codec->thread_count = hardware ? 1 : (parameters ? 2 : 4);
     decoder->codec->thread_type = FF_THREAD_SLICE;
     decoder->codec->pkt_timebase = time_base;
     decoder->codec->get_buffer2 = bounded_buffer;
@@ -707,6 +700,12 @@ void serein_media_close(void *pointer)
     if (media->io) av_freep(&media->io->buffer);
     avio_context_free(&media->io);
     free(media);
+}
+
+int serein_media_hardware(void *pointer)
+{
+    const SereinMedia *media = pointer;
+    return media && serein_decode_hardware(media->video);
 }
 
 static int stream_codec(enum AVCodecID id)

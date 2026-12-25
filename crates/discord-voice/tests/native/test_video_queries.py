@@ -313,11 +313,56 @@ static void audio_resampler_transitions(void) {
     assert(serein_media_audio(media, guard + 1, 65536, &written, &pts) == -2);
     assert(!media->resample && media->resample_layout.nb_channels == 0);
     free(guard);
+    assert(serein_media_hardware(media) == 0);
+    assert(serein_media_hardware(NULL) == 0);
     serein_media_close(media);
     puts("Attachment audio safely rebuilds for channel layout, sample format and rate changes");
 }
+static int has_hw_device_type(enum AVHWDeviceType target) {
+    enum AVHWDeviceType type = AV_HWDEVICE_TYPE_NONE;
+    while ((type = av_hwdevice_iterate_types(type)) != AV_HWDEVICE_TYPE_NONE)
+        if (type == target) return 1;
+    return 0;
+}
+static int has_hw_device_config(const AVCodec *codec, enum AVHWDeviceType type) {
+    for (int i = 0;; i++) {
+        const AVCodecHWConfig *cfg = avcodec_get_hw_config(codec, i);
+        if (!cfg) return 0;
+        if ((cfg->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) &&
+            cfg->device_type == type && cfg->pix_fmt != AV_PIX_FMT_NONE)
+            return 1;
+    }
+}
+static void decoder_selection_and_hw_configs(void) {
+    const char *hw_names[] = {"h264", "hevc", "av1"};
+    const char *sw_names[] = {"h264", "hevc", "libdav1d"};
+    for (int i = 0; i < 3; i++) {
+        const AVCodec *hw = find_decoder(i, 1);
+        const AVCodec *sw = find_decoder(i, 0);
+        assert(hw && !strcmp(hw->name, hw_names[i]));
+        assert(sw && !strcmp(sw->name, sw_names[i]));
+#if defined(_WIN32)
+        assert(has_hw_device_type(AV_HWDEVICE_TYPE_D3D11VA));
+        assert(has_hw_device_config(hw, AV_HWDEVICE_TYPE_D3D11VA));
+#elif defined(__APPLE__)
+        assert(has_hw_device_type(AV_HWDEVICE_TYPE_VIDEOTOOLBOX));
+        if (i < 2) assert(has_hw_device_config(hw, AV_HWDEVICE_TYPE_VIDEOTOOLBOX));
+#elif defined(__linux__)
+        assert(has_hw_device_type(AV_HWDEVICE_TYPE_CUDA));
+        assert(has_hw_device_config(hw, AV_HWDEVICE_TYPE_CUDA));
+        if (has_hw_device_type(AV_HWDEVICE_TYPE_VAAPI))
+            assert(has_hw_device_config(hw, AV_HWDEVICE_TYPE_VAAPI));
+#endif
+    }
+    assert(find_decoder(-1, 1) == NULL && find_decoder(3, 0) == NULL);
+    SereinDecoder *sw = serein_decode_open(0, NULL, 0);
+    assert(sw && !serein_decode_hardware(sw) && sw->codec->thread_count == 4);
+    serein_decode_close(sw);
+    puts("Decoders select native hwaccel codecs with HW_DEVICE_CTX configs and bounded thread counts");
+}
 int main(void) {
     audio_resampler_transitions();
+    decoder_selection_and_hw_configs();
     SereinDecoder *d = serein_decode_open(0, NULL, 0);
     assert(d);
     const enum AVPixelFormat formats[] = {AV_PIX_FMT_YUV420P10LE, AV_PIX_FMT_P010LE,

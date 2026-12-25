@@ -2,8 +2,8 @@
 use super::{
 	Adapter, Frame, MediaInfo, MemoryLease, NonNull, PhantomData, Picture, Rc, Reader, Sample,
 	VideoAdapter, c_void, decode_result, decoder_bytes, media_read, media_seek, serein_media_audio,
-	serein_media_close, serein_media_open, serein_media_open_audio, serein_media_poll,
-	serein_media_seek, serein_media_video,
+	serein_media_close, serein_media_hardware, serein_media_open, serein_media_open_audio,
+	serein_media_poll, serein_media_seek, serein_media_video,
 };
 
 /// MOV/Matroska H264/HEVC/AV1 decoding from the application's anonymous reader.
@@ -159,6 +159,11 @@ impl File {
 	pub fn info(&self) -> crate::video::Info {
 		self.info
 	}
+	/// True while this media file's active video track is decoded on the GPU.
+	pub fn hardware(&self) -> bool {
+		// SAFETY: Native media handle stays owned and valid until Drop.
+		unsafe { serein_media_hardware(self.native.as_ptr()) != 0 }
+	}
 	/// Retire presentation/audio buffers after a first-frame hardware fallback.
 	pub fn take_restart(&mut self) -> bool {
 		std::mem::take(&mut self.restarted)
@@ -275,6 +280,7 @@ mod tests {
 		assert_eq!(audio.info().sample_rate, 48_000);
 		assert_eq!(audio.info().channels, 2);
 		assert_eq!(audio.info().width, 0);
+		assert!(!audio.hardware());
 		assert!(matches!(audio.poll_video(), Ok(Poll::Ready(None))));
 		let mut got_audio = false;
 		for _ in 0..32 {

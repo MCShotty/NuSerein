@@ -507,12 +507,32 @@ def decoder_names(backends):
     return names
 
 
+def hwaccel_names(system, backends):
+    names = set()
+    if system == "Windows":
+        # FFmpeg 7.1 registers AV_PIX_FMT_D3D11 + AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX
+        # via *_d3d11va2 while codec get_format() still gates emitting AV_PIX_FMT_D3D11
+        # on CONFIG_*_D3D11VA_HWACCEL. Both names are required for D3D11VA decoding.
+        names.update([
+            "h264_d3d11va", "h264_d3d11va2",
+            "hevc_d3d11va", "hevc_d3d11va2",
+            "av1_d3d11va", "av1_d3d11va2",
+        ])
+    if system == "Darwin":
+        names.update(["h264_videotoolbox", "hevc_videotoolbox"])
+    if backends["nvenc"]:
+        names.update(["h264_nvdec", "hevc_nvdec", "av1_nvdec"])
+    if system == "Linux" and backends["qsv"]:
+        names.update(["h264_vaapi", "hevc_vaapi", "av1_vaapi"])
+    return names
+
+
 def hardware_options(system, backends):
     options = ["--disable-mediafoundation", "--disable-encoder=h264_vaapi,hevc_vaapi,av1_vaapi", "--disable-dxva2"]
     options += ["--enable-vulkan" if system == "Linux" and backends["amf"] else "--disable-vulkan"]
     options += ["--enable-vaapi" if system == "Linux" and backends["qsv"] else "--disable-vaapi"]
     options += ["--enable-libdrm" if system == "Linux" and (backends["qsv"] or backends["amf"]) else "--disable-libdrm"]
-    options += ["--enable-d3d11va" if system == "Windows" and (backends["qsv"] or backends["amf"]) else "--disable-d3d11va"]
+    options += ["--enable-d3d11va" if system == "Windows" else "--disable-d3d11va"]
     options += (["--enable-ffnvcodec", "--enable-nvenc"] if backends["nvenc"] else
                 ["--disable-ffnvcodec", "--disable-nvenc"])
     options += (["--enable-amf"] if backends["amf"] else ["--disable-amf"])
@@ -521,14 +541,14 @@ def hardware_options(system, backends):
                 ["--disable-videotoolbox"])
     options += ["--enable-encoder=" + ",".join(sorted(encoder_names(backends) - {"libopenh264"}))] if any(backends.values()) else []
     if system == "Windows":
-        options += ["--enable-d3d11va", "--enable-hwaccel=h264_d3d11va,hevc_d3d11va,av1_d3d11va"]
+        options += ["--enable-hwaccel=h264_d3d11va,h264_d3d11va2,hevc_d3d11va,hevc_d3d11va2,av1_d3d11va,av1_d3d11va2"]
     if system == "Darwin":
         options += ["--enable-hwaccel=h264_videotoolbox,hevc_videotoolbox"]
     if backends["nvenc"]:
         options += ["--enable-nvdec", "--enable-hwaccel=h264_nvdec,hevc_nvdec,av1_nvdec"]
     if system == "Linux" and backends["qsv"]:
-        # VA's driver interface supplies selected-render-node decoding, including
-        # AMD GPUs. The h264/hevc/av1_vaapi encoders remain explicitly disabled.
+        # VA's driver interface supplies selected-render-node decoding for Intel
+        # and AMD GPUs. The h264/hevc/av1_vaapi encoders remain explicitly disabled.
         options += ["--enable-hwaccel=h264_vaapi,hevc_vaapi,av1_vaapi"]
     return options
 
@@ -1050,7 +1070,8 @@ def build(args):
     cache.mkdir(parents=True, exist_ok=True)
     recipe = {"sources": SOURCES, "system": system, "architecture": architecture,
               "license": "GPL-2.0-or-later", "filters": ["atadenoise", "hqdn3d", "unsharp"],
-              **backends, "encoders": sorted(encoder_names(backends)), "decoders": sorted(decoder_names(backends)), "toolchain": toolchain, "recipe_sha256":
+              **backends, "encoders": sorted(encoder_names(backends)), "decoders": sorted(decoder_names(backends)),
+              "hwaccels": sorted(hwaccel_names(system, backends)), "toolchain": toolchain, "recipe_sha256":
               hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}
     stamp = prefix / "share/serein-ffmpeg/build.json"
     if stamp.is_file() and json.loads(stamp.read_text()) == recipe:
@@ -1185,6 +1206,12 @@ def build(args):
                        and "_DECODER 1" in line}
     if actual_decoders != expected_decoders:
         raise ValueError(f"Unexpected FFmpeg decoder allowlist: {sorted(actual_decoders)}")
+    expected_hwaccels = {name.upper() for name in hwaccel_names(system, backends)}
+    actual_hwaccels = {line.split()[1].removeprefix("CONFIG_").removesuffix("_HWACCEL")
+                       for line in component_config.splitlines() if line.startswith("#define CONFIG_")
+                       and "_HWACCEL 1" in line}
+    if actual_hwaccels != expected_hwaccels:
+        raise ValueError(f"Unexpected FFmpeg hwaccel allowlist: {sorted(actual_hwaccels)}, expected {sorted(expected_hwaccels)}")
     # FFmpeg always compiles its four audio/video buffer source/sink filters;
     # they are not CONFIG_*_FILTER entries. Enable only the webcam filter chain.
     expected_filters = {"ATADENOISE", "HQDN3D", "UNSHARP"}

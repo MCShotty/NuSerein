@@ -299,6 +299,7 @@ impl Connection {
 			media,
 			video,
 			received_video_codec: self.received_video_codec,
+			video_decoder: None,
 			participants: Vec::new(),
 			decoded_fps_milli: per_second(
 				media

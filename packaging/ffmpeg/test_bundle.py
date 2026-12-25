@@ -155,6 +155,7 @@ class BundleTest(unittest.TestCase):
             recipe = {"sources": builder.SOURCES, "system": "Linux", "architecture": "x86_64", **backends,
                       "license": "GPL-2.0-or-later", "filters": ["atadenoise", "hqdn3d", "unsharp"],
                       "encoders": sorted(builder.encoder_names(backends)), "decoders": sorted(builder.decoder_names(backends)),
+                      "hwaccels": sorted(builder.hwaccel_names("Linux", backends)),
                       "toolchain": builder.toolchain_options("Linux", False),
                       "recipe_sha256": hashlib.sha256(Path(builder.__file__).read_bytes()).hexdigest()}
             (notices / "build.json").write_text(json.dumps(recipe))
@@ -219,6 +220,7 @@ class BundleTest(unittest.TestCase):
                 recipe = {"sources": builder.SOURCES, "system": system, "architecture": "x86_64", **backends,
                           "license": "GPL-2.0-or-later", "filters": ["atadenoise", "hqdn3d", "unsharp"],
                           "encoders": sorted(builder.encoder_names(backends)), "decoders": sorted(builder.decoder_names(backends)),
+                          "hwaccels": sorted(builder.hwaccel_names(system, backends)),
                           "toolchain": builder.toolchain_options(system, False),
                           "recipe_sha256": hashlib.sha256(Path(builder.__file__).read_bytes()).hexdigest()}
                 (prefix / "share/serein-ffmpeg/build.json").write_text(json.dumps(recipe))
@@ -425,14 +427,24 @@ class BundleTest(unittest.TestCase):
                     self.assertIn("--disable-mediafoundation", options)
                     enabled = {name for option in options if option.startswith("--enable-encoder=")
                                for name in option.split("=", 1)[1].split(",")}
+                    enabled_hwaccels = {name for option in options if option.startswith("--enable-hwaccel=")
+                                        for name in option.split("=", 1)[1].split(",")}
                     for codec in ("h264", "hevc", "av1"):
                         self.assertEqual(f"{codec}_amf" in enabled, system == "Linux" or (system == "Windows" and not arm64))
                         self.assertEqual(f"{codec}_qsv" in enabled, system in {"Linux", "Windows"} and not arm64)
                         self.assertEqual(f"{codec}_nvenc" in enabled, system in {"Linux", "Windows"} and not (system == "Windows" and arm64))
+                        self.assertEqual(f"{codec}_d3d11va" in enabled_hwaccels, system == "Windows")
+                        self.assertEqual(f"{codec}_d3d11va2" in enabled_hwaccels, system == "Windows")
+                        self.assertEqual(f"{codec}_nvdec" in enabled_hwaccels, backends["nvenc"])
+                        self.assertEqual(f"{codec}_vaapi" in enabled_hwaccels, system == "Linux" and not arm64)
                     self.assertEqual("hevc_videotoolbox" in enabled, system == "Darwin")
                     self.assertNotIn("av1_videotoolbox", enabled)
+                    self.assertEqual("h264_videotoolbox" in enabled_hwaccels, system == "Darwin")
+                    self.assertEqual("hevc_videotoolbox" in enabled_hwaccels, system == "Darwin")
+                    self.assertEqual(enabled_hwaccels, builder.hwaccel_names(system, backends))
                     self.assertEqual("--enable-vaapi" in options, system == "Linux" and not arm64)
                     self.assertEqual("--enable-d3d11va" in options, system == "Windows")
+                    self.assertEqual("--disable-d3d11va" in options, system != "Windows")
                     self.assertNotIn("--enable-libmfx", options)
 
     @unittest.skipUnless(os.environ.get("FFMPEG_DIR") and bundle.platform.system() in bundle.LIBRARIES,
@@ -457,6 +469,61 @@ class BundleTest(unittest.TestCase):
         self.assertEqual(encoders, builder.encoder_names(backends))
         self.assertEqual(decoders, set(recipe["decoders"]))
         self.assertEqual(decoders, builder.decoder_names(backends))
+        if "hwaccels" in recipe:
+            self.assertEqual(set(recipe["hwaccels"]), builder.hwaccel_names(system, backends))
+
+    @unittest.skipUnless(os.environ.get("FFMPEG_DIR") and bundle.platform.system() in bundle.LIBRARIES,
+                         "Requires a native FFmpeg build; no media is opened")
+    def test_native_decoder_hw_configs_support_hw_device_ctx(self):
+        class AVCodecHWConfig(ctypes.Structure):
+            _fields_ = [
+                ("pix_fmt", ctypes.c_int),
+                ("methods", ctypes.c_int),
+                ("device_type", ctypes.c_int),
+            ]
+
+        prefix = Path(os.environ["FFMPEG_DIR"])
+        system = bundle.platform.system()
+        codec = native_codec(prefix, system)
+        avutil = codec._serein_dependencies[-1]
+        avutil.av_hwdevice_find_type_by_name.argtypes = [ctypes.c_char_p]
+        avutil.av_hwdevice_find_type_by_name.restype = ctypes.c_int
+        codec.avcodec_find_decoder_by_name.argtypes = [ctypes.c_char_p]
+        codec.avcodec_find_decoder_by_name.restype = ctypes.c_void_p
+        codec.avcodec_get_hw_config.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        codec.avcodec_get_hw_config.restype = ctypes.POINTER(AVCodecHWConfig)
+
+        recipe = json.loads((prefix / "share/serein-ffmpeg/build.json").read_text())
+        backends = {name: recipe[name] for name in ("nvenc", "amf", "qsv", "videotoolbox")}
+        expected = []
+        if system == "Windows":
+            expected += [(name, b"d3d11va") for name in (b"h264", b"hevc", b"av1")]
+        if system == "Darwin":
+            expected += [(name, b"videotoolbox") for name in (b"h264", b"hevc")]
+        if backends["nvenc"]:
+            expected += [(name, b"cuda") for name in (b"h264", b"hevc", b"av1")]
+        if system == "Linux" and backends["qsv"]:
+            expected += [(name, b"vaapi") for name in (b"h264", b"hevc", b"av1")]
+
+        HW_DEVICE_CTX = 1
+        for decoder_name, device_name in expected:
+            with self.subTest(decoder=decoder_name.decode(), device=device_name.decode()):
+                decoder = codec.avcodec_find_decoder_by_name(decoder_name)
+                self.assertTrue(decoder, f"Missing decoder {decoder_name.decode()}")
+                device_type = avutil.av_hwdevice_find_type_by_name(device_name)
+                self.assertGreater(device_type, 0, f"Unknown AVHWDeviceType {device_name.decode()}")
+                found = False
+                index = 0
+                while cfg := codec.avcodec_get_hw_config(decoder, index):
+                    if (cfg.contents.methods & HW_DEVICE_CTX) and cfg.contents.device_type == device_type:
+                        self.assertGreaterEqual(cfg.contents.pix_fmt, 0)
+                        found = True
+                        break
+                    index += 1
+                self.assertTrue(
+                    found,
+                    f"Decoder {decoder_name.decode()} lacks AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX for {device_name.decode()}",
+                )
 
     def test_amf_offline_rebuild_uses_shipped_headers_without_sdk(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(builder.urllib.request, "urlopen") as download:

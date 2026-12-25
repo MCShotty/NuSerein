@@ -43,6 +43,36 @@ impl Drop for StreamTiming {
 		self.0.stop();
 	}
 }
+fn snapshot_video_decoder(
+	decoder: Option<&DecoderQueue>,
+	participants: &[model::voice_diagnostics::ParticipantStatistics],
+) -> Option<model::voice_diagnostics::VideoDecodeMode> {
+	use model::voice_diagnostics::VideoDecodeMode;
+	let active = decoder.and_then(|queue| {
+		VideoDecodeMode::from_counts(
+			queue.counters.hardware.load(Ordering::Relaxed),
+			queue.counters.software.load(Ordering::Relaxed),
+		)
+	});
+	if active.is_some() {
+		return active;
+	}
+	let (mut hardware, mut software) = (0u64, 0u64);
+	for mode in participants
+		.iter()
+		.filter_map(|peer| peer.video.and_then(|video| video.decoder))
+	{
+		match mode {
+			VideoDecodeMode::Hardware => hardware += 1,
+			VideoDecodeMode::Software => software += 1,
+			VideoDecodeMode::Mixed => {
+				hardware += 1;
+				software += 1;
+			}
+		}
+	}
+	VideoDecodeMode::from_counts(hardware, software)
+}
 
 /// Time a sole member gives the roster announcement before waiting for a peer.
 const PEER_GRACE: Duration = Duration::from_millis(500);
@@ -703,7 +733,11 @@ async fn run_inner(
 					let (width, height) = video_settings.camera_resolution.camera_dimensions();
 					VideoConfiguration { codec: outgoing_codec, width, height, fps: video_settings.camera_frame_rate.fps(), target_bitrate: video_settings.bandwidth.rates(width, height, video_settings.camera_frame_rate.fps()).average }
 				});
-				if let Some(mut snapshot) = connection.snapshot(now.into_std(), udp_failures.1, udp_failures.2, metrics.connection_counters(), configuration, enabled) { snapshot.participants = connection.participants(&mixer, &receivers, decoder.as_ref(), now.into_std()); let _ = emit(Status::Diagnostics(Arc::new(snapshot))); }
+				if let Some(mut snapshot) = connection.snapshot(now.into_std(), udp_failures.1, udp_failures.2, metrics.connection_counters(), configuration, enabled) {
+					snapshot.participants = connection.participants(&mixer, &receivers, decoder.as_ref(), now.into_std());
+					snapshot.video_decoder = snapshot_video_decoder(decoder.as_ref(), &snapshot.participants);
+					let _ = emit(Status::Diagnostics(Arc::new(snapshot)));
+				}
 				if (!enabled && ready_announced) || (!waiting && waiting_announced) {ready_announced=false;waiting_announced=false;emit(Status::Securing).map_err(|_|"Call interface closed")?;}
 				if waiting && !waiting_announced {deadline=None;waiting_announced=true;emit(Status::WaitingForPeer).map_err(|_|"Call interface closed")?;}
 				if !waiting {waiting_announced=false;}
@@ -2090,7 +2124,11 @@ async fn run_stream_inner(
 				if secured_at.is_some_and(|at| now>=at+PEER_GRACE) && probing.is_none() && dave.should_wait_for_peer() {let _=dave.enter_sole_member_waiting()?;}
 				let waiting=dave.waiting && !dave.transitioning() && encryption.is_some() && probing.is_none();
 				let configuration = video.as_ref().and_then(|video| video.output()).map(|output| VideoConfiguration { codec: outgoing_codec, width: output.settings.width, height: output.settings.height, fps: output.settings.fps, target_bitrate: output.rates.limited_to(rate.target).average });
-				if let Some(mut snapshot) = connection.snapshot(now.into_std(), udp_failures.1, udp_failures.2, metrics.connection_counters(), configuration, dave.ready && dave.session.is_ready() && !dave.transitioning() && encryption.is_some() && probing.is_none() && announced) { snapshot.participants = connection.participants(&mixer, &receivers, decoder.as_ref(), now.into_std()); let _ = emit(Status::Diagnostics(Arc::new(snapshot))); }
+				if let Some(mut snapshot) = connection.snapshot(now.into_std(), udp_failures.1, udp_failures.2, metrics.connection_counters(), configuration, dave.ready && dave.session.is_ready() && !dave.transitioning() && encryption.is_some() && probing.is_none() && announced) {
+					snapshot.participants = connection.participants(&mixer, &receivers, decoder.as_ref(), now.into_std());
+					snapshot.video_decoder = snapshot_video_decoder(decoder.as_ref(), &snapshot.participants);
+					let _ = emit(Status::Diagnostics(Arc::new(snapshot)));
+				}
 				if waiting {deadline=None;}
 				if waiting!=waiting_announced {
 					emit(if waiting {Status::WaitingForPeer} else {Status::Securing}).map_err(|_|"Stream interface closed")?;
