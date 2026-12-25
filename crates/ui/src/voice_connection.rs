@@ -5,6 +5,7 @@ use model::{
 	Id,
 	voice_diagnostics::{
 		ConnectionKind, ConnectionSnapshot, IncomingPackets, Latency, ParticipantStatistics,
+		VideoDecodeMode,
 	},
 };
 use std::{
@@ -59,6 +60,7 @@ mod tests {
 			media: MediaCounters::default(),
 			video: None,
 			received_video_codec: None,
+			video_decoder: None,
 			decoded_fps_milli: 0,
 			participants: Vec::new(),
 		}
@@ -512,6 +514,52 @@ mod tests {
 			signal_quality(Some(&snap), now + Duration::from_secs(60)),
 			None
 		);
+	}
+
+	#[test]
+	fn voice_debug_displays_and_reports_video_decoder_mode() {
+		let now = Instant::now();
+		let context = (10, Id(20), 30);
+		let mut d = VoiceDiagnostics::default();
+		let mut snap = sample(now, ConnectionKind::ScreenReceive);
+		snap.streamer = Some(Id(101));
+		snap.received_video_codec = Some(model::voice_settings::VideoCodec::H264);
+		snap.video_decoder = Some(VideoDecodeMode::Hardware);
+		d.update(context, snap);
+		let copied = report(&d, context, now);
+		assert!(copied.contains("video_decoder=hardware"));
+		let stale = report(&d, context, now + Duration::from_secs(20));
+		assert!(stale.contains("video_decoder=unavailable"));
+
+		let mut peer = preview_participant(7, now);
+		assert!(participant_report(&peer, now, true).contains("decoder=hardware"));
+		assert!(participant_report(&peer, now, false).contains("decoder=unavailable"));
+		peer.video.as_mut().unwrap().decoder = Some(VideoDecodeMode::Software);
+		assert!(participant_report(&peer, now, true).contains("decoder=software"));
+
+		let ctx = egui::Context::default();
+		design::apply(&ctx);
+		let mut state = test_support::call_demo_state();
+		let call_ctx = call_context(&state).unwrap();
+		let mut view = MessagingUi {
+			language: i18n::Language::English,
+			..Default::default()
+		};
+		let mut call_snap = sample(now, ConnectionKind::Call);
+		call_snap.received_video_codec = Some(model::voice_settings::VideoCodec::H264);
+		call_snap.video_decoder = Some(VideoDecodeMode::Hardware);
+		let mut video_peer = preview_participant(2, now);
+		video_peer.audio = None;
+		call_snap.participants.push(video_peer);
+		view.voice_diagnostics.update(call_ctx, call_snap);
+		frame(&ctx, &mut view, &mut state, vec![], 0.0).drop_without_applying_deltas();
+		view.voice_connection_view.debug_open = true;
+		view.voice_connection_view.participant = Some(Id(2));
+		frame(&ctx, &mut view, &mut state, vec![], 0.1).drop_without_applying_deltas();
+		let output = frame(&ctx, &mut view, &mut state, vec![], 0.2);
+		assert!(find(&output, "Video decoder").is_some());
+		assert!(find(&output, "Hardware").is_some());
+		output.drop_without_applying_deltas();
 	}
 }
 fn text(key: &str) -> String {
@@ -1051,6 +1099,22 @@ fn incoming_rows(ui: &mut egui::Ui, packets: IncomingPackets, fresh: bool) {
 		packets.duplicates.to_string(),
 	);
 }
+fn video_decoder_label(mode: Option<VideoDecodeMode>) -> String {
+	match mode {
+		Some(VideoDecodeMode::Hardware) => text("voice-connection-decoder-hardware"),
+		Some(VideoDecodeMode::Software) => text("voice-connection-decoder-software"),
+		Some(VideoDecodeMode::Mixed) => text("voice-connection-decoder-mixed"),
+		None => text("voice-connection-unavailable"),
+	}
+}
+fn video_decoder_report(mode: Option<VideoDecodeMode>) -> &'static str {
+	match mode {
+		Some(VideoDecodeMode::Hardware) => "hardware",
+		Some(VideoDecodeMode::Software) => "software",
+		Some(VideoDecodeMode::Mixed) => "mixed",
+		None => "unavailable",
+	}
+}
 fn participant_details(
 	ui: &mut egui::Ui,
 	peer: Option<&ParticipantStatistics>,
@@ -1123,6 +1187,15 @@ fn participant_details(
 						|| text("voice-connection-unavailable"),
 						|v| crate::voice::video_codec_name(v).into(),
 					),
+				);
+				row(
+					ui,
+					&text("voice-connection-video-decoder"),
+					if fresh {
+						video_decoder_label(video.decoder)
+					} else {
+						text("voice-connection-unavailable")
+					},
 				);
 				incoming_rows(ui, video.packets, fresh);
 				row(
@@ -1215,8 +1288,13 @@ fn participant_report(peer: &ParticipantStatistics, now: Instant, fresh: bool) -
 	if let Some(video) = peer.video {
 		let _ = writeln!(
 			output,
-			"video_codec={:?} dimensions={:?} reassembled={} incomplete={} queue_drops={} decoded={} decoder_errors={} expired={} decoded_fps_milli={}",
+			"video_codec={:?} decoder={} dimensions={:?} reassembled={} incomplete={} queue_drops={} decoded={} decoder_errors={} expired={} decoded_fps_milli={}",
 			video.codec,
+			if fresh {
+				video_decoder_report(video.decoder)
+			} else {
+				"unavailable"
+			},
 			video.dimensions,
 			video.complete,
 			video.incomplete,
@@ -1272,6 +1350,7 @@ fn preview_participant(user: u64, now: Instant) -> ParticipantStatistics {
 				duplicates: 2,
 			},
 			codec: Some(model::voice_settings::VideoCodec::H264),
+			decoder: Some(VideoDecodeMode::Hardware),
 			complete: 2100,
 			incomplete: 1,
 			queue_drops: 0,
@@ -1337,8 +1416,15 @@ fn write_snapshot_report(output: &mut String, label: &str, s: &ConnectionSnapsho
 	}
 	let _ = writeln!(
 		output,
-		"received_video_codec={:?} decoded_fps_milli={} media={:?}",
-		s.received_video_codec, s.decoded_fps_milli, s.media
+		"received_video_codec={:?} video_decoder={} decoded_fps_milli={} media={:?}",
+		s.received_video_codec,
+		if s.fresh(now) {
+			video_decoder_report(s.video_decoder)
+		} else {
+			"unavailable"
+		},
+		s.decoded_fps_milli,
+		s.media
 	);
 }
 
@@ -1772,6 +1858,18 @@ impl MessagingUi {
 											crate::voice::video_codec_name(codec),
 										);
 									}
+									if s.received_video_codec.is_some() || s.video_decoder.is_some()
+									{
+										row(
+											ui,
+											&text("voice-connection-video-decoder"),
+											if s.fresh(now) {
+												video_decoder_label(s.video_decoder)
+											} else {
+												text("voice-connection-unavailable")
+											},
+										);
+									}
 									row(
 										ui,
 										&text("voice-connection-decoded-fps"),
@@ -1921,6 +2019,7 @@ impl MessagingUi {
 				target_bitrate: 4_000_000,
 			}),
 			received_video_codec: Some(model::voice_settings::VideoCodec::H264),
+			video_decoder: Some(VideoDecodeMode::Hardware),
 			decoded_fps_milli: 30000,
 			participants: vec![preview_participant(2, now)],
 		};

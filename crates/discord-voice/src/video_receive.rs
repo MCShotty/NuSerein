@@ -5,7 +5,7 @@ use std::{
 	collections::HashMap,
 	sync::{
 		Arc, Mutex,
-		atomic::{AtomicBool, AtomicU64, Ordering},
+		atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
 		mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
 	},
 	time::{Duration, Instant},
@@ -117,6 +117,7 @@ pub(crate) struct SourceLifetime {
 	errors: AtomicU64,
 	stale: AtomicU64,
 	dimensions: AtomicU64,
+	decoder_mode: AtomicU8,
 }
 
 impl SourceLifetime {
@@ -128,6 +129,26 @@ impl SourceLifetime {
 			errors: AtomicU64::new(0),
 			stale: AtomicU64::new(0),
 			dimensions: AtomicU64::new(0),
+			decoder_mode: AtomicU8::new(0),
+		}
+	}
+	fn set_decoder_mode(&self, mode: Option<model::voice_diagnostics::VideoDecodeMode>) {
+		use model::voice_diagnostics::VideoDecodeMode;
+		let encoded = match mode {
+			None => 0,
+			Some(VideoDecodeMode::Hardware) => 1,
+			Some(VideoDecodeMode::Software) => 2,
+			Some(VideoDecodeMode::Mixed) => 3,
+		};
+		self.decoder_mode.store(encoded, Ordering::Relaxed);
+	}
+	pub(crate) fn decoder_mode(&self) -> Option<model::voice_diagnostics::VideoDecodeMode> {
+		use model::voice_diagnostics::VideoDecodeMode;
+		match self.decoder_mode.load(Ordering::Relaxed) {
+			1 => Some(VideoDecodeMode::Hardware),
+			2 => Some(VideoDecodeMode::Software),
+			3 => Some(VideoDecodeMode::Mixed),
+			_ => None,
 		}
 	}
 }
@@ -1036,6 +1057,7 @@ impl Receivers {
 						started: source.incoming.started,
 						packets: Default::default(),
 						codec: None,
+						decoder: None,
 						complete: 0,
 						incomplete: 0,
 						queue_drops: 0,
@@ -1078,6 +1100,7 @@ impl Receivers {
 					// Adding/removing an overlapping simulcast layer must not restart
 					// the rate baseline for this still-current decoder lifetime.
 					row.started = source.lifetime.started;
+					row.decoder = source.lifetime.decoder_mode();
 					row.decoded = source.lifetime.pictures.load(Ordering::Relaxed);
 					row.decoder_errors = source.lifetime.errors.load(Ordering::Relaxed);
 					row.stale = source.lifetime.stale.load(Ordering::Relaxed);
@@ -1696,6 +1719,49 @@ impl Backend {
 	}
 }
 
+struct ActiveDecoder {
+	ssrc: u32,
+	backend: Backend,
+	hw_succeeded: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HardwareErrorAction {
+	/// Hardware explicitly rejected the format/profile or failed before producing any
+	/// picture on a non-keyframe; switch permanently to software for this SSRC/codec.
+	SwitchToSoftware,
+	/// Hardware failed on a keyframe; probe software on this exact keyframe and only
+	/// switch to software if software succeeds (so corrupt keyframes keep hardware).
+	ProbeSoftwareOnKeyframe,
+	/// Hardware already decoded this stream; treat a non-keyframe error as transient
+	/// data loss and keep hardware for the next keyframe.
+	KeepHardwareAndRecover,
+}
+
+fn classify_hardware_error(
+	error: &DecodeError,
+	keyframe: bool,
+	hw_succeeded: bool,
+) -> Option<HardwareErrorAction> {
+	match error {
+		DecodeError::Permanent(reason) if *reason == platform::video::UNSUPPORTED => {
+			Some(HardwareErrorAction::SwitchToSoftware)
+		}
+		DecodeError::Failed if keyframe => Some(HardwareErrorAction::ProbeSoftwareOnKeyframe),
+		DecodeError::Failed if hw_succeeded => Some(HardwareErrorAction::KeepHardwareAndRecover),
+		DecodeError::Failed => Some(HardwareErrorAction::SwitchToSoftware),
+		DecodeError::Busy | DecodeError::Permanent(_) => None,
+	}
+}
+
+fn decode_mode_for(hardware: bool) -> model::voice_diagnostics::VideoDecodeMode {
+	if hardware {
+		model::voice_diagnostics::VideoDecodeMode::Hardware
+	} else {
+		model::voice_diagnostics::VideoDecodeMode::Software
+	}
+}
+
 #[cfg(test)]
 fn decode_loop(
 	receive: Receiver<Decode>,
@@ -1714,7 +1780,7 @@ fn decode_loop_on_adapter(
 	prefer_hardware: bool,
 	adapter: Option<model::VideoAdapter>,
 ) {
-	let mut decoders: HashMap<u64, (u32, Backend)> = HashMap::new();
+	let mut decoders: HashMap<u64, ActiveDecoder> = HashMap::new();
 	let mut active: HashMap<u64, Arc<SourceLifetime>> = HashMap::new();
 	// Users whose hardware decoder rejected the stream fall back to software.
 	let mut software_only: Vec<u64> = Vec::new();
@@ -1732,6 +1798,7 @@ fn decode_loop_on_adapter(
 		active.retain(|user, lifetime| {
 			let retained = lifetime.active.load(Ordering::Acquire);
 			if !retained {
+				lifetime.set_decoder_mode(None);
 				decoders.remove(user);
 				software_only.retain(|known| known != user);
 				broken.retain(|known| known != user);
@@ -1774,9 +1841,9 @@ fn decode_loop_on_adapter(
 		} else if broken.contains(&frame.user) {
 			continue;
 		}
-		if decoders.get(&frame.user).is_some_and(|(ssrc, decoder)| {
-			*ssrc != frame.ssrc
-				|| match decoder {
+		if decoders.get(&frame.user).is_some_and(|entry| {
+			entry.ssrc != frame.ssrc
+				|| match &entry.backend {
 					Backend::Ffmpeg(native, _) => native.codec() != frame.codec.index() as u32,
 					#[cfg(test)]
 					_ => frame.codec != model::voice_settings::VideoCodec::H264,
@@ -1799,7 +1866,7 @@ fn decode_loop_on_adapter(
 				);
 				continue;
 			}
-			let Some(decoder) = Backend::ffmpeg(
+			let Some(backend) = Backend::ffmpeg(
 				frame.codec,
 				prefer_hardware && !software_only.contains(&frame.user),
 				adapter,
@@ -1812,7 +1879,15 @@ fn decode_loop_on_adapter(
 				);
 				continue;
 			};
-			decoders.insert(frame.user, (frame.ssrc, decoder));
+			lifetime.set_decoder_mode(Some(decode_mode_for(backend.hardware())));
+			decoders.insert(
+				frame.user,
+				ActiveDecoder {
+					ssrc: frame.ssrc,
+					backend,
+					hw_succeeded: false,
+				},
+			);
 		}
 		let data = match crate::video::decoder_frame(&frame.data, frame.codec) {
 			Ok(data) => data,
@@ -1821,28 +1896,75 @@ fn decode_loop_on_adapter(
 				continue;
 			}
 		};
-		let (_, decoder) = decoders.get_mut(&frame.user).expect("decoder inserted");
-		let hardware = decoder.hardware();
-		let mut outcome = decoder.decode(&data, i64::from(frame.timestamp), &mut scratch);
+		let entry = decoders.get_mut(&frame.user).expect("decoder inserted");
+		let hardware = entry.backend.hardware();
+		let hw_succeeded = entry.hw_succeeded;
+		let mut outcome = entry
+			.backend
+			.decode(&data, i64::from(frame.timestamp), &mut scratch);
 		if !lifetime.active.load(Ordering::Acquire) {
 			continue;
 		}
-		let hw_fallback = matches!(outcome, Err(DecodeError::Failed))
-			|| matches!(outcome, Err(DecodeError::Permanent(error)) if error == platform::video::UNSUPPORTED);
-		if hardware && hw_fallback {
-			decoders.remove(&frame.user);
-			if !software_only.contains(&frame.user) {
-				software_only.push(frame.user);
-			}
-			if frame.keyframe {
-				if let Some(mut fallback) = Backend::ffmpeg(frame.codec, false, None) {
-					outcome = fallback.decode(&data, i64::from(frame.timestamp), &mut scratch);
-					decoders.insert(frame.user, (frame.ssrc, fallback));
+		if hardware
+			&& let Err(error) = &outcome
+			&& let Some(action) = classify_hardware_error(error, frame.keyframe, hw_succeeded)
+		{
+			match action {
+				HardwareErrorAction::SwitchToSoftware => {
+					decoders.remove(&frame.user);
+					if !software_only.contains(&frame.user) {
+						software_only.push(frame.user);
+					}
+					if frame.keyframe {
+						if let Some(mut fallback) = Backend::ffmpeg(frame.codec, false, None) {
+							outcome =
+								fallback.decode(&data, i64::from(frame.timestamp), &mut scratch);
+							if outcome.is_ok() {
+								lifetime.set_decoder_mode(Some(decode_mode_for(false)));
+								decoders.insert(
+									frame.user,
+									ActiveDecoder {
+										ssrc: frame.ssrc,
+										backend: fallback,
+										hw_succeeded: false,
+									},
+								);
+							}
+						}
+					} else {
+						decoder_counts(&decoders, &counters);
+						mark_broken(frame.user, &mut broken, &lost);
+						continue;
+					}
 				}
-			} else {
-				decoder_counts(&decoders, &counters);
-				mark_broken(frame.user, &mut broken, &lost);
-				continue;
+				HardwareErrorAction::ProbeSoftwareOnKeyframe => {
+					decoders.remove(&frame.user);
+					if let Some(mut fallback) = Backend::ffmpeg(frame.codec, false, None) {
+						let probe =
+							fallback.decode(&data, i64::from(frame.timestamp), &mut scratch);
+						if probe.is_ok() {
+							// Software decoded this keyframe cleanly, proving the stream
+							// itself is valid and hardware rejected its profile/format.
+							if !software_only.contains(&frame.user) {
+								software_only.push(frame.user);
+							}
+							lifetime.set_decoder_mode(Some(decode_mode_for(false)));
+							decoders.insert(
+								frame.user,
+								ActiveDecoder {
+									ssrc: frame.ssrc,
+									backend: fallback,
+									hw_succeeded: false,
+								},
+							);
+							outcome = probe;
+						}
+					}
+				}
+				HardwareErrorAction::KeepHardwareAndRecover => {
+					// Already decoded frames in hardware; do not poison software_only
+					// on a transient predicted-frame error. Fall through to PLI recovery.
+				}
 			}
 		}
 		let decoded = match outcome {
@@ -1853,7 +1975,9 @@ fn decode_loop_on_adapter(
 			}
 			Err(DecodeError::Permanent(error)) => {
 				fail_source(frame.user, error, &lifetime, &counters);
+				lifetime.set_decoder_mode(None);
 				decoders.remove(&frame.user);
+				decoder_counts(&decoders, &counters);
 				continue;
 			}
 			Err(DecodeError::Busy) => {
@@ -1866,15 +1990,12 @@ fn decode_loop_on_adapter(
 				continue;
 			}
 			Err(DecodeError::Failed) => {
-				// Corrupt or lost data: a fresh decoder waits for the next keyframe. A
-				// hardware decoder that fails on a keyframe is replaced by software.
+				// Corrupt or lost data: drop decoder state and wait for the next keyframe.
+				// Hardware fallback was already decided above without poisoning software_only.
 				counters.errors.fetch_add(1, Ordering::Relaxed);
 				lifetime.errors.fetch_add(1, Ordering::Relaxed);
 				decoders.remove(&frame.user);
 				decoder_counts(&decoders, &counters);
-				if hardware && !software_only.contains(&frame.user) {
-					software_only.push(frame.user);
-				}
 				if frame.keyframe {
 					let failures = failed_keyframes.entry(frame.user).or_default();
 					*failures = failures.saturating_add(1);
@@ -1885,6 +2006,7 @@ fn decode_loop_on_adapter(
 							&lifetime,
 							&counters,
 						);
+						lifetime.set_decoder_mode(None);
 						continue;
 					}
 				}
@@ -1895,11 +2017,12 @@ fn decode_loop_on_adapter(
 		decoder_counts(&decoders, &counters);
 		failed_keyframes.remove(&frame.user);
 		let (width, height) = decoded;
-		let picture = decoders
-			.get(&frame.user)
-			.expect("decoded backend")
-			.1
-			.picture(width, height, &scratch);
+		let entry = decoders.get_mut(&frame.user).expect("decoded backend");
+		if entry.backend.hardware() {
+			entry.hw_succeeded = true;
+		}
+		lifetime.set_decoder_mode(Some(decode_mode_for(entry.backend.hardware())));
+		let picture = entry.backend.picture(width, height, &scratch);
 		if !lifetime.active.load(Ordering::Acquire) {
 			continue;
 		}
@@ -1918,8 +2041,8 @@ fn decode_loop_on_adapter(
 	}
 	// Hardware pictures still in flight must land before the sink goes away.
 	#[cfg(all(test, target_os = "macos"))]
-	for (_, decoder) in decoders.values() {
-		if let Backend::Hardware(decoder) = decoder {
+	for entry in decoders.values() {
+		if let Backend::Hardware(decoder) = &entry.backend {
 			decoder.flush();
 		}
 	}
@@ -1941,10 +2064,10 @@ fn fail_source(
 	}
 }
 
-fn decoder_counts(decoders: &HashMap<u64, (u32, Backend)>, counters: &DecoderCounters) {
+fn decoder_counts(decoders: &HashMap<u64, ActiveDecoder>, counters: &DecoderCounters) {
 	let hardware = decoders
 		.values()
-		.filter(|(_, decoder)| decoder.hardware())
+		.filter(|entry| entry.backend.hardware())
 		.count();
 	counters.hardware.store(hardware as u64, Ordering::Relaxed);
 	counters
@@ -3340,6 +3463,102 @@ mod tests {
 		assert_eq!(
 			receivers.keyframe_requests().collect::<Vec<_>>(),
 			vec![2000]
+		);
+	}
+
+	#[test]
+	fn hardware_error_classification_keeps_hardware_on_transient_errors() {
+		// Explicit UNSUPPORTED always switches permanently to software.
+		assert_eq!(
+			classify_hardware_error(
+				&DecodeError::Permanent(platform::video::UNSUPPORTED),
+				true,
+				false
+			),
+			Some(HardwareErrorAction::SwitchToSoftware)
+		);
+		assert_eq!(
+			classify_hardware_error(
+				&DecodeError::Permanent(platform::video::UNSUPPORTED),
+				false,
+				true
+			),
+			Some(HardwareErrorAction::SwitchToSoftware)
+		);
+		// Keyframe failure probes software first so corrupt keyframes do not poison software_only.
+		assert_eq!(
+			classify_hardware_error(&DecodeError::Failed, true, false),
+			Some(HardwareErrorAction::ProbeSoftwareOnKeyframe)
+		);
+		assert_eq!(
+			classify_hardware_error(&DecodeError::Failed, true, true),
+			Some(HardwareErrorAction::ProbeSoftwareOnKeyframe)
+		);
+		// A non-keyframe failure after hardware already produced frames keeps hardware.
+		assert_eq!(
+			classify_hardware_error(&DecodeError::Failed, false, true),
+			Some(HardwareErrorAction::KeepHardwareAndRecover)
+		);
+		// A non-keyframe failure before hardware ever succeeded falls back to software.
+		assert_eq!(
+			classify_hardware_error(&DecodeError::Failed, false, false),
+			Some(HardwareErrorAction::SwitchToSoftware)
+		);
+		// Backpressure and permanent resource/safety rejections never trigger software fallback.
+		assert_eq!(
+			classify_hardware_error(&DecodeError::Busy, true, true),
+			None
+		);
+		assert_eq!(
+			classify_hardware_error(
+				&DecodeError::Permanent(platform::video::INVALID),
+				true,
+				false
+			),
+			None
+		);
+	}
+
+	#[test]
+	fn receivers_diagnostics_reports_active_decoder_mode() {
+		let seen = Arc::new(Mutex::new(0usize));
+		let frames = seen.clone();
+		let (queue, _lost) = spawn_decoder_with_hardware(
+			Arc::new(move |_| *frames.lock().unwrap() += 1),
+			None,
+			false,
+		)
+		.unwrap();
+		let mut receivers = Receivers::default();
+		receivers.announce(7, 700).unwrap();
+		assert!(
+			offer(
+				&queue,
+				Encoded {
+					ssrc: 700,
+					timestamp: 90_000,
+					codec: model::voice_settings::VideoCodec::H264,
+					user: 7,
+					data: decoder_cleanup_keyframe(32, 32),
+					keyframe: true,
+				}
+			)
+			.unwrap()
+		);
+		let _ = decoder_cleanup_sync(&queue);
+		let stats = receivers.diagnostics(Some(&queue));
+		let video = stats.iter().find(|(user, _)| *user == 7).unwrap().1;
+		assert_eq!(
+			video.decoder,
+			Some(model::voice_diagnostics::VideoDecodeMode::Software)
+		);
+		assert_eq!(video.decoded, 1);
+		remove(&queue, 7);
+		let _ = decoder_cleanup_sync(&queue);
+		let stats = receivers.diagnostics(Some(&queue));
+		assert_eq!(
+			stats.iter().find(|(user, _)| *user == 7).unwrap().1.decoder,
+			None
 		);
 	}
 }

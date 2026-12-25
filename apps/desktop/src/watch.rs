@@ -941,6 +941,7 @@ mod tests {
 				media: Default::default(),
 				video: None,
 				received_video_codec: None,
+				video_decoder: None,
 				decoded_fps_milli: 0,
 				participants: Vec::new(),
 			},

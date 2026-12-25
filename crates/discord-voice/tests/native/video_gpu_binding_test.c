@@ -199,7 +199,7 @@ int main(void)
     assert(!serein_video_bind_adapter(&codec, 3, &target));
     derive_failure = 0;
     assert(!codec.hw_device_ctx && option_blocks == 0 && created + derived == released);
-    /* Intel must derive QSV from the selected GPU's explicit VA child node. */
+    /* Intel must derive QSV from the selected GPU's explicit VA child node for encoding. */
     target.vendor_id = 0x8086;
     target.bus = 2;
     assert(serein_video_bind_adapter(&codec, 4, &target));
@@ -207,13 +207,36 @@ int main(void)
     assert(last_type == AV_HWDEVICE_TYPE_VAAPI);
     assert(((AVHWDeviceContext *)codec.hw_device_ctx->data)->type == AV_HWDEVICE_TYPE_QSV);
     av_buffer_unref(&codec.hw_device_ctx);
+    /* Decoding binds VA-API directly on the selected render node for both Intel and AMD
+     * without deriving a QSV session (so Intel GPUs work without oneVPL vpl-gpu-rt). */
+    const int derived_before_decode = derived;
+    for (int i = 0; i < 2; i++) {
+        target.vendor_id = i == 0 ? 0x8086 : 0x1002;
+        target.bus = 2;
+        assert(serein_video_bind_decoder(&codec, &target));
+        assert(!strcmp(last_path, "/dev/dri/renderD129"));
+        assert(last_type == AV_HWDEVICE_TYPE_VAAPI);
+        assert(((AVHWDeviceContext *)codec.hw_device_ctx->data)->type == AV_HWDEVICE_TYPE_VAAPI);
+        assert(derived == derived_before_decode);
+        av_buffer_unref(&codec.hw_device_ctx);
+        target.bus = 1;
+        assert(serein_video_bind_decoder(&codec, &target));
+        assert(!strcmp(last_path, "/dev/dri/renderD128"));
+        assert(((AVHWDeviceContext *)codec.hw_device_ctx->data)->type == AV_HWDEVICE_TYPE_VAAPI);
+        av_buffer_unref(&codec.hw_device_ctx);
+    }
+    target.vendor_id = 0x8086;
+    target.bus = 2;
     const int previous = created;
     missing = 1;
     assert(!serein_video_bind_adapter(&codec, 4, &target));
+    assert(!serein_video_bind_decoder(&codec, &target));
     assert(created == previous && !codec.hw_device_ctx);
     target.identity = SEREIN_GPU_UNIDENTIFIED;
     assert(!serein_video_bind_adapter(&codec, 4, &target));
     assert(!serein_video_bind_adapter(&codec, 4, NULL));
+    assert(!serein_video_bind_decoder(&codec, &target));
+    assert(!serein_video_bind_decoder(&codec, NULL));
     assert(created == previous && created + derived == released && option_blocks == 0);
-    puts("Exact GPU binding: identical AMD/Intel models use selected render node; missing identities fail closed; all contexts released");
+    puts("Exact GPU binding: identical AMD/Intel models use selected render node; Intel/AMD decoders bind VA-API directly; missing identities fail closed; all contexts released");
 }

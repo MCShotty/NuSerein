@@ -987,6 +987,12 @@ impl From<super::Decoder> for AttachmentDecoder {
 	}
 }
 impl AttachmentDecoder {
+	pub fn hardware(&self) -> bool {
+		match self {
+			Self::Ffmpeg(d) => d.hardware(),
+			Self::Native(_) => false,
+		}
+	}
 	pub fn take_restart(&mut self) -> bool {
 		match self {
 			Self::Ffmpeg(d) => d.take_restart(),
@@ -1166,6 +1172,7 @@ unsafe extern "C" {
 		info: *mut MediaInfo,
 	) -> *mut c_void;
 	fn serein_media_close(media: *mut c_void);
+	fn serein_media_hardware(media: *mut c_void) -> i32;
 	fn serein_media_poll(media: *mut c_void, audio: i32) -> i32;
 	fn serein_media_video(
 		media: *mut c_void,

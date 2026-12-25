@@ -548,9 +548,8 @@ int serein_video_bind_decoder(AVCodecContext *codec, const SereinVideoAdapter *a
         return av_hwdevice_ctx_create(&codec->hw_device_ctx, AV_HWDEVICE_TYPE_CUDA,
                                       device, NULL, 0) >= 0;
     }
-    if (a->vendor_id == 0x8086)
-        return serein_video_bind_adapter(codec, 4, a);
-    if (a->vendor_id == 0x1002 && serein_video_drm_device(a, device, sizeof(device)))
+    if ((a->vendor_id == 0x8086 || a->vendor_id == 0x1002) &&
+        serein_video_drm_device(a, device, sizeof(device)))
         return av_hwdevice_ctx_create(&codec->hw_device_ctx, AV_HWDEVICE_TYPE_VAAPI,
                                       device, NULL, 0) >= 0;
     return 0;
