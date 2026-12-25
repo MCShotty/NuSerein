@@ -419,11 +419,18 @@ impl Timeline {
 		if self.deleted.contains(&message.id) {
 			return Ok(());
 		}
+		let mut message = message;
 		if live {
 			self.remember(message.id)?;
 			self.provisional.remove(&message.id);
+			if let Some(old) = self.patches.remove(&message.id) {
+				self.patch_bytes -= patch_bytes(&old);
+				apply_patch(&mut message, &old);
+				if !Self::valid_message(&message) {
+					return Err("Message exceeds safe capacity");
+				}
+			}
 		}
-		let mut message = message;
 		message.reply_deleted |= matches!(message.kind, 19 | 23)
 			&& message.reply_to.is_some_and(|target| {
 				target.0 != 0 && target < message.id && self.is_deleted(target)
@@ -457,6 +464,8 @@ impl Timeline {
 					previous.poll != message.poll
 						|| previous.content != message.content
 						|| previous.mentions != message.mentions
+						|| previous.mention_roles != message.mention_roles
+						|| previous.mention_everyone != message.mention_everyone
 						|| previous.reactions != message.reactions
 						|| previous.edited != message.edited
 						|| previous.unsupported != message.unsupported
@@ -579,6 +588,10 @@ impl Timeline {
 		mut items: Vec<Message>,
 		older: bool,
 	) -> Result<(), &'static str> {
+		if items.iter().any(|item| !Self::valid_message(item)) {
+			self.cancel_page();
+			return Err("Message exceeds safe capacity");
+		}
 		self.retain_older = older;
 		// A full page proves only the interval it actually reached. A shorter
 		// page proves the end in the requested direction. Live changes win.
@@ -630,7 +643,10 @@ impl Timeline {
 			});
 		}
 		for item in items {
-			self.insert(item, false, older)?;
+			if let Err(err) = self.insert(item, false, older) {
+				self.cancel_page();
+				return Err(err);
+			}
 		}
 		self.loading = false;
 		self.changed.clear();
@@ -689,24 +705,77 @@ impl Timeline {
 			}
 			return Ok(());
 		}
-		self.remember(patch.id)?;
-		if let Some(Some(mut message)) = self.messages.remove(&patch.id) {
-			self.bytes -= message.bytes();
-			self.payload_count -= 1;
+		if let Some(Some(existing)) = self.messages.get(&patch.id) {
+			let mut updated = existing.as_ref().clone();
+			apply_patch(&mut updated, &patch);
+			if !Self::valid_message(&updated) {
+				return Err("Message exceeds safe capacity");
+			}
+			self.remember(patch.id)?;
+			if let Some(Some(old)) = self.messages.remove(&patch.id) {
+				self.bytes -= old.bytes();
+				self.payload_count -= 1;
+			}
 			// Once hydrated, changed protects this record from the in-flight history page.
 			if let Some(old) = self.patches.remove(&patch.id) {
 				self.patch_bytes -= patch_bytes(&old);
 			}
-			apply_patch(&mut message, &patch);
-			self.insert(*message, true, false)?;
-		} else if self.loading {
-			if self.patches.get(&patch.id).is_some_and(|previous| {
-				matches!((&previous.edited, &patch.edited), (Patch::Value(old), Patch::Value(new)) if new < old)
-			}) {
-				return Ok(());
+			self.insert(updated, true, false)?;
+		} else {
+			self.remember(patch.id)?;
+			if self.loading {
+				if self.patches.get(&patch.id).is_some_and(|previous| {
+					matches!((&previous.edited, &patch.edited), (Patch::Value(old), Patch::Value(new)) if new < old)
+				}) {
+					return Ok(());
+				}
+				self.merge_pending_patch(patch)?;
 			}
-			self.merge_pending_patch(patch)?;
 		}
+		Ok(())
+	}
+	/// Reconcile `mention_roles` and `mention_everyone` on an existing row without altering `MessagePatch`.
+	pub fn update_message_mentions(
+		&mut self,
+		id: Id,
+		mention_roles: Vec<Id>,
+		mention_everyone: bool,
+	) -> Result<(), &'static str> {
+		if !model::valid_mention_roles(&mention_roles) {
+			return Err("Message patch exceeds capacity");
+		}
+		if self.deleted.contains(&id) {
+			return Ok(());
+		}
+		let changed = match self.messages.get(&id).and_then(Option::as_ref) {
+			Some(message) => {
+				message.mention_roles != mention_roles
+					|| message.mention_everyone != mention_everyone
+			}
+			None => return Ok(()),
+		};
+		if !changed {
+			return Ok(());
+		}
+		if self.loading && self.changed.len() >= MAX_MUTATIONS && !self.changed.contains(&id) {
+			return Err("Reconciliation capacity exceeded; reload required");
+		}
+		let current_row_bytes = self.row_bytes();
+		let Some(Some(message)) = self.messages.get_mut(&id) else {
+			return Ok(());
+		};
+		let before = message.bytes();
+		let old_roles = std::mem::replace(&mut message.mention_roles, mention_roles);
+		let old_everyone = std::mem::replace(&mut message.mention_everyone, mention_everyone);
+		let after = message.bytes();
+		if !Self::valid_message(message) || current_row_bytes - before + after > MAX_BYTES {
+			message.mention_roles = old_roles;
+			message.mention_everyone = old_everyone;
+			return Err("Message exceeds safe capacity");
+		}
+		message.revision += 1;
+		self.bytes = self.bytes - before + after;
+		self.remember(id)?;
 		Ok(())
 	}
 	fn merge_pending_patch(&mut self, patch: MessagePatch) -> Result<(), &'static str> {
@@ -743,6 +812,9 @@ impl Timeline {
 						&& !matches!(existing.edited, Patch::Value(_)))
 				{
 					existing.edited = patch.edited;
+				}
+				if !matches!(patch.call, Patch::Absent) {
+					existing.call = patch.call;
 				}
 				if !matches!(patch.embeds, Patch::Absent) {
 					existing.embeds = patch.embeds;
@@ -864,6 +936,9 @@ fn patch_bytes(patch: &MessagePatch) -> usize {
 		_ => 0,
 	} + match &patch.mentions {
 		Patch::Value(users) => model::mention_bytes(users),
+		_ => 0,
+	} + match &patch.call {
+		Patch::Value(call) => call.bytes(),
 		_ => 0,
 	} + match &patch.embeds {
 		Patch::Value(value) => {
@@ -2497,5 +2572,121 @@ mod tests {
 		assert!(budgeted.row_count() < rows_before);
 		assert!(budgeted.row_bytes() <= MAX_BYTES);
 		assert!(budgeted.bytes() <= MAX_BYTES);
+	}
+
+	#[test]
+	fn merge_pending_patch_preserves_call_and_live_insert_retires_stale_patch() {
+		let mut t = Timeline::default();
+		t.begin_page(false);
+		let mut first = empty_patch(10);
+		first.content = Patch::Value("before".into());
+		t.patch(first).unwrap();
+		let mut second = empty_patch(10);
+		second.call = Patch::Value(Box::new(model::CallInfo {
+			participants: vec![Id(1), Id(2)],
+			ended_at: Some(999),
+		}));
+		t.patch(second).unwrap();
+		assert!(t.patch_bytes >= size_of::<model::CallInfo>() + 2 * size_of::<Id>());
+		t.finish_page(vec![message(10)], false).unwrap();
+		let applied = t.get(Id(10)).unwrap();
+		assert_eq!(applied.content, "before");
+		assert_eq!(applied.call.as_deref().and_then(|c| c.ended_at), Some(999));
+
+		// Live insert retires pending patch so stale history page cannot overwrite it.
+		let mut t2 = Timeline::default();
+		t2.begin_page(false);
+		let mut old_patch = empty_patch(20);
+		old_patch.content = Patch::Value("old-patch".into());
+		old_patch.edited = Patch::Value(10);
+		t2.patch(old_patch).unwrap();
+		let mut live_row = message(20);
+		live_row.content = "newer-live".into();
+		live_row.edited = true;
+		live_row.edited_at = Some(20);
+		t2.insert(live_row, true, false).unwrap();
+		assert!(t2.patches.is_empty());
+		assert_eq!(t2.patch_bytes, 0);
+		let mut stale_history = message(20);
+		stale_history.content = "stale-history".into();
+		t2.finish_page(vec![stale_history], false).unwrap();
+		assert_eq!(t2.get(Id(20)).unwrap().content, "newer-live");
+	}
+
+	#[test]
+	fn failed_patch_preserves_row_finish_page_clears_loading_and_mentions_reconcile() {
+		let mut t = Timeline::default();
+		let mut base = message(30);
+		base.content = "x".repeat(60 * 1024);
+		t.insert(base, false, false).unwrap();
+		// Rejecting an oversized patch leaves the existing row intact.
+		let mut bad = empty_patch(30);
+		bad.content = Patch::Value("y".repeat(64 * 1024 + 1));
+		assert!(t.patch(bad).is_err());
+		assert_eq!(t.get(Id(30)).unwrap().content.len(), 60 * 1024);
+
+		// Invalid finish_page clears loading instead of sticking in loading=true.
+		t.begin_page(false);
+		let mut invalid = message(31);
+		invalid.content = "z".repeat(64 * 1024 + 1);
+		assert!(t.finish_page(vec![invalid], false).is_err());
+		assert!(!t.loading);
+
+		// update_message_mentions reconciles role/everyone mentions and bumps revision.
+		let before_rev = t.get(Id(30)).unwrap().revision;
+		t.update_message_mentions(Id(30), vec![Id(7), Id(8)], true)
+			.unwrap();
+		let updated = t.get(Id(30)).unwrap();
+		assert_eq!(updated.mention_roles, vec![Id(7), Id(8)]);
+		assert!(updated.mention_everyone);
+		assert_eq!(updated.revision, before_rev + 1);
+	}
+
+	#[test]
+	fn update_message_mentions_enforces_max_bytes_and_remember_atomicity() {
+		// 1. Exceeding MAX_BYTES restores original mention_roles/mention_everyone and revision.
+		let mut t = Timeline::default();
+		let mut id = 1_u64;
+		while t.row_bytes() + 60 * 1024 < MAX_BYTES {
+			let mut row = message(id);
+			row.content = "a".repeat(60 * 1024);
+			t.insert(row, false, false).unwrap();
+			id += 1;
+		}
+		// Fill remaining room to within ~200 bytes of MAX_BYTES.
+		let remaining = MAX_BYTES.saturating_sub(t.row_bytes());
+		let mut filler = message(id);
+		let pad = remaining.saturating_sub(filler.bytes() + 300);
+		filler.content = "b".repeat(pad);
+		t.insert(filler, false, false).unwrap();
+		let target_id = Id(1);
+		let before_rev = t.get(target_id).unwrap().revision;
+		let before_bytes = t.bytes();
+		let roles: Vec<Id> = (1..=64).map(Id).collect(); // 512 bytes > remaining headroom
+		assert!(t.update_message_mentions(target_id, roles, true).is_err());
+		let intact = t.get(target_id).unwrap();
+		assert!(intact.mention_roles.is_empty());
+		assert!(!intact.mention_everyone);
+		assert_eq!(intact.revision, before_rev);
+		assert_eq!(t.bytes(), before_bytes);
+
+		// 2. When loading and changed is at MAX_MUTATIONS, update_message_mentions fails without mutating.
+		let mut t2 = Timeline::default();
+		t2.insert(message(10), false, false).unwrap();
+		t2.begin_page(false);
+		for i in 100..(100 + MAX_MUTATIONS as u64) {
+			t2.changed.insert(Id(i));
+		}
+		let rev_before = t2.get(Id(10)).unwrap().revision;
+		let bytes_before = t2.bytes();
+		assert!(
+			t2.update_message_mentions(Id(10), vec![Id(5)], true)
+				.is_err()
+		);
+		let row = t2.get(Id(10)).unwrap();
+		assert!(row.mention_roles.is_empty());
+		assert!(!row.mention_everyone);
+		assert_eq!(row.revision, rev_before);
+		assert_eq!(t2.bytes(), bytes_before);
 	}
 }

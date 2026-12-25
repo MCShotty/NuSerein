@@ -56,6 +56,9 @@ impl State {
 					reply: None,
 					tts: false,
 				});
+				if content.is_some() {
+					self.record_pending_anchor(nonce.clone(), channel);
+				}
 				commands.push(if let Some(content) = content {
 					Command::Send {
 						sticker: None,

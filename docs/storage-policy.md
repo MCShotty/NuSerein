@@ -12,6 +12,12 @@ so FFmpeg can seek cleanly without unbounded heap growth. HTML responses, non-`i
 anonymous file is unlinked by the OS when playback stops, is cancelled, or exits. Opportunistic
 poster probes remain in RAM only and capped at 256 KiB.
 
+## Schema 34, private SQLite permissions, and debounced window geometry
+
+- **Schema 34 (`account_presence.emoji`):** Additive `ALTER TABLE account_presence ADD COLUMN emoji TEXT` (`NULL` default for legacy rows, `<= 512`-byte JSON check) persists the account's custom-status emoji (Unicode or custom static/animated emoji) alongside status, custom text, and optional expiry. Corrupt or oversized emoji cells are skipped without failing startup.
+- **Unix `0o600` database files:** `LocalStore::open()` enforces private `0o600` permissions on `client.sqlite3`, `-wal`, and `-shm` on Unix (while preserving `0o700` for newly created data directories). Literal `:memory:` and empty in-memory paths skip on-disk file creation and permission calls so tests never materialize a `:memory:` file on disk.
+- **Debounced `window_geometry`:** Normal window geometry capture is skipped while the window is hidden in the system tray (`!tray_window.hidden`), debounced across a 500 ms quiet window before writing to the bounded `app_preferences` singleton, and force-flushed on graceful close and exit.
+
 ## Interface motion preference
 
 Reduce interface motion stores one device-local boolean in the existing app preferences. It
@@ -1673,9 +1679,10 @@ The account status and custom status are Discord settings (`settings-proto/1`,
 status field). Serein reads them before gateway identify, so a launch does not
 force Online, and writes that field again when the owner changes them. The
 gateway still publishes one replaceable watch value. One local row per account
-(`account_presence`: status, custom text at most 512 bytes, optional expiry) is
+(`account_presence`: status, custom text at most 512 bytes, optional expiry, and since schema 34
+optional `emoji` JSON at most 512 bytes) is
 the fallback when that read fails, and logout removes it with the account.
-Schema 22 adds the table. Older clients cannot open it. The
+Schema 22 adds the table and schema 34 adds the nullable `emoji` column. Older clients cannot open it. The
 editor retains one draft capped at 128 Unicode characters (512 UTF-8 bytes).
 There is no status history. Demo changes never publish, persist, or call Discord.
 

@@ -1269,6 +1269,8 @@ fn preference_snapshots_are_bounded_and_old_hosts_can_omit_them() {
 	data.audio_settings.as_mut().unwrap().sensitivity_db = None;
 	data.validate(&manifest).unwrap();
 	data.own_presence.as_mut().unwrap().custom_status = " padded ".into();
+	data.validate(&manifest).unwrap();
+	data.own_presence.as_mut().unwrap().custom_status = "bad\nstatus".into();
 	assert!(data.validate(&manifest).is_err());
 	data.own_presence.as_mut().unwrap().custom_status = "x".repeat(129);
 	assert!(data.validate(&manifest).is_err());
@@ -1374,6 +1376,115 @@ fn preference_snapshots_are_bounded_and_old_hosts_can_omit_them() {
 				serde_json::json!({"unknown": true})
 			)
 			.is_err()
+		);
+	}
+}
+
+#[test]
+fn own_presence_snapshot_allows_untrimmed_remote_custom_status() {
+	let snapshot = OwnPresenceSnapshot {
+		status: "online".into(),
+		custom_status: "  away for lunch  ".into(),
+		expires_at_ms: None,
+		share_game_activity: true,
+	};
+	snapshot.validate().unwrap();
+	let control_char = OwnPresenceSnapshot {
+		custom_status: "bad\nstatus".into(),
+		..snapshot.clone()
+	};
+	assert!(matches!(control_char.validate(), Err(Error::Invalid)));
+	let bad_status = OwnPresenceSnapshot {
+		status: "offline".into(),
+		..snapshot
+	};
+	assert!(matches!(bad_status.validate(), Err(Error::Invalid)));
+}
+
+#[test]
+fn request_archives_validates_joined_private_cursor_as_entity_id() {
+	let valid_joined = AppAction::RequestArchives {
+		parent_id: "10".into(),
+		kind: ArchiveQueryKind::JoinedPrivate,
+		before: Some("123456789".into()),
+	};
+	valid_joined.validate().unwrap();
+	for invalid in ["0", "-1", "+123", "18446744073709551616", "not-a-snowflake"] {
+		let action = AppAction::RequestArchives {
+			parent_id: "10".into(),
+			kind: ArchiveQueryKind::JoinedPrivate,
+			before: Some(invalid.into()),
+		};
+		assert!(
+			matches!(action.validate(), Err(Error::Invalid)),
+			"JoinedPrivate accepted invalid cursor {invalid:?}"
+		);
+	}
+	let valid_public = AppAction::RequestArchives {
+		parent_id: "10".into(),
+		kind: ArchiveQueryKind::Public,
+		before: Some("1700000000000".into()),
+	};
+	valid_public.validate().unwrap();
+}
+
+#[test]
+fn tracked_app_action_reports_both_required_capabilities() {
+	let effect = HostEffect::TrackedAppAction {
+		request_id: "req-1".into(),
+		action: AppAction::DeleteMessage {
+			channel_id: "10".into(),
+			message_id: "20".into(),
+		},
+	};
+	let caps: Vec<_> = effect.required_capabilities().collect();
+	assert_eq!(
+		caps,
+		vec![Capability::ActionFeedback, Capability::MessageManage]
+	);
+	assert!(matches!(
+		effect.validate(&test_manifest(vec![Capability::ActionFeedback])),
+		Err(Error::Capability)
+	));
+	assert!(matches!(
+		effect.validate(&test_manifest(vec![Capability::MessageManage])),
+		Err(Error::Capability)
+	));
+	effect.validate(&test_manifest(caps)).unwrap();
+}
+
+#[test]
+fn gif_query_snapshot_validates_https_urls_strictly() {
+	let mut query = QuerySnapshot {
+		gifs: Some(GifQuerySnapshot {
+			query: Some("wave".into()),
+			loading: false,
+			error: None,
+			items: vec![GifQueryItem {
+				id: "1".into(),
+				title: "Wave".into(),
+				url: "https://media.example.org/wave.gif".into(),
+				preview: "https://media.example.org/wave.webp".into(),
+				width: 200,
+				height: 200,
+			}],
+			categories: vec![],
+			truncated: false,
+		}),
+		..Default::default()
+	};
+	query.validate().unwrap();
+	for bad in [
+		"https://",
+		"https://user:pass@media.example.org/wave.gif",
+		"https://media.example.org/wave.gif\n",
+		"https://media.example.org/wave gif",
+		"http://media.example.org/wave.gif",
+	] {
+		query.gifs.as_mut().unwrap().items[0].url = bad.into();
+		assert!(
+			matches!(query.validate(), Err(Error::Invalid)),
+			"accepted invalid GIF url {bad:?}"
 		);
 	}
 }

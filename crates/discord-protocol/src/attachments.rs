@@ -299,10 +299,17 @@ mod tests {
 					message.attachments[0].media.placeholder, expected,
 					"{len} bytes"
 				);
-				assert_eq!(
-					message.embeds[0].thumbnail.as_ref().unwrap().placeholder,
-					expected
-				);
+				if len <= model::MAX_PLACEHOLDER_BYTES {
+					assert_eq!(
+						message.embeds[0].thumbnail.as_ref().unwrap().placeholder,
+						expected
+					);
+				} else {
+					assert!(
+						message.embeds[0].thumbnail.is_none(),
+						"URL-less embed media with invalid placeholder must be dropped"
+					);
+				}
 			}
 		}
 		assert!(placeholder(Some("AAECAwQ==".into()), Some(1)).is_empty());

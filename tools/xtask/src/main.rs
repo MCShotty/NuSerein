@@ -342,7 +342,7 @@ fn package() -> Result<(), String> {
 	};
 	let (source, version) = package_build()?;
 	let root = PathBuf::from("dist");
-	std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+	clean_staging_dir(&root)?;
 	let exe = if cfg!(windows) {
 		"serein.exe"
 	} else {
@@ -506,6 +506,11 @@ fn package() -> Result<(), String> {
 	] {
 		std::fs::copy(file, resources.join(file)).map_err(|e| e.to_string())?;
 	}
+	let mut signing_label = if cfg!(target_os = "macos") {
+		"Locally ad-hoc signed (not notarized)"
+	} else {
+		"Unsigned"
+	};
 	if cfg!(target_os = "macos") {
 		// Seal only after every bundle resource has been staged. Ad-hoc signing
 		// needs no identity and makes no Developer ID or notarization claim.
@@ -516,23 +521,20 @@ fn package() -> Result<(), String> {
 		// Developer ID identity keeps that trust stable across rebuilds; releases are signed
 		// and notarized separately by packaging/macos/sign-release.sh, which overrides this.
 		let identity = std::env::var("SEREIN_SIGNING_IDENTITY").unwrap_or_default();
-		let identity = if identity.trim().is_empty() {
-			"-".to_owned()
-		} else {
-			identity
-		};
+		let (identity, label) = macos_signing_identity(&identity);
+		signing_label = label;
 		for library in macos_framework_dylibs(&root.join("Serein.app/Contents/Frameworks"))? {
 			run_tool(
 				"codesign",
 				&[
 					"--force",
 					"--sign",
-					&identity,
+					identity,
 					library.to_str().ok_or("Invalid library path")?,
 				],
 			)?;
 		}
-		run_tool("codesign", &["--force", "--sign", &identity, bundle])?;
+		run_tool("codesign", &["--force", "--sign", identity, bundle])?;
 		run_tool("codesign", &["--verify", "--deep", "--strict", bundle])?;
 	}
 	if cfg!(target_os = "linux") {
@@ -554,18 +556,41 @@ fn package() -> Result<(), String> {
 		package_windows(&root, &version)?;
 	}
 	println!(
-		"{} package executable: {} ({} bytes)",
-		if cfg!(target_os = "macos") {
-			"Locally ad-hoc signed (not notarized)"
-		} else {
-			"Unsigned"
-		},
+		"{signing_label} package executable: {} ({} bytes)",
 		destination.display(),
 		std::fs::metadata(&destination)
 			.map_err(|e| e.to_string())?
 			.len()
 	);
 	Ok(())
+}
+fn clean_staging_dir(root: &std::path::Path) -> Result<(), String> {
+	match std::fs::symlink_metadata(root) {
+		Ok(meta) => {
+			if meta.file_type().is_symlink() {
+				return Err(format!("Refusing symlink staging path: {}", root.display()));
+			}
+			if meta.is_dir() {
+				std::fs::remove_dir_all(root).map_err(|e| e.to_string())?;
+			} else {
+				std::fs::remove_file(root).map_err(|e| e.to_string())?;
+			}
+		}
+		Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+		Err(error) => return Err(error.to_string()),
+	}
+	std::fs::create_dir_all(root).map_err(|e| e.to_string())
+}
+fn macos_signing_identity(configured: &str) -> (&str, &'static str) {
+	let trimmed = configured.trim();
+	if trimmed.is_empty() {
+		("-", "Locally ad-hoc signed (not notarized)")
+	} else {
+		(
+			trimmed,
+			"Locally signed with SEREIN_SIGNING_IDENTITY (not notarized)",
+		)
+	}
 }
 fn macos_framework_dylibs(frameworks: &std::path::Path) -> Result<Vec<PathBuf>, String> {
 	let mut libraries = Vec::new();
@@ -644,7 +669,7 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-	use super::macos_framework_dylibs;
+	use super::{clean_staging_dir, macos_framework_dylibs, macos_signing_identity};
 	use std::path::PathBuf;
 
 	struct TempDir(PathBuf);
@@ -663,6 +688,46 @@ mod tests {
 		fn drop(&mut self) {
 			let _ = std::fs::remove_dir_all(&self.0);
 		}
+	}
+
+	#[test]
+	fn clean_staging_dir_removes_stale_files_and_refuses_symlinks() {
+		let dir = TempDir::new("clean-staging");
+		let staging = dir.0.join("dist");
+		std::fs::create_dir_all(staging.join("nested")).unwrap();
+		std::fs::write(staging.join("stale.dll"), b"stale").unwrap();
+		std::fs::write(staging.join("nested/old.txt"), b"old").unwrap();
+		clean_staging_dir(&staging).unwrap();
+		assert!(staging.is_dir());
+		assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0);
+		#[cfg(unix)]
+		{
+			let target = dir.0.join("real");
+			std::fs::create_dir(&target).unwrap();
+			let link = dir.0.join("link");
+			std::os::unix::fs::symlink(&target, &link).unwrap();
+			assert!(clean_staging_dir(&link).is_err());
+			assert!(target.is_dir());
+		}
+	}
+
+	#[test]
+	fn macos_signing_identity_reports_ad_hoc_vs_configured_identity() {
+		assert_eq!(
+			macos_signing_identity(""),
+			("-", "Locally ad-hoc signed (not notarized)")
+		);
+		assert_eq!(
+			macos_signing_identity("   "),
+			("-", "Locally ad-hoc signed (not notarized)")
+		);
+		assert_eq!(
+			macos_signing_identity("  Developer ID Application: Test  "),
+			(
+				"Developer ID Application: Test",
+				"Locally signed with SEREIN_SIGNING_IDENTITY (not notarized)"
+			)
+		);
 	}
 
 	#[test]

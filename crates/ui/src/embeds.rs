@@ -54,14 +54,7 @@ struct MessageSpoilerLinks {
 }
 
 impl MessageSpoilerLinks {
-	fn from_message(message: &Message) -> Self {
-		if !message.content.contains("||") {
-			return Self {
-				all_spoilered: false,
-				hidden_keys: Vec::new(),
-			};
-		}
-		let parsed = crate::markdown::Formatted::parse(&message.content);
+	fn from_formatted(parsed: &crate::markdown::Formatted) -> Self {
 		let spoilered_links = parsed.spoilered_links();
 		if spoilered_links.is_empty() {
 			return Self {
@@ -78,6 +71,28 @@ impl MessageSpoilerLinks {
 			all_spoilered,
 			hidden_keys,
 		}
+	}
+
+	fn from_message(message: &Message) -> Self {
+		if !message.content.contains("||") {
+			return Self {
+				all_spoilered: false,
+				hidden_keys: Vec::new(),
+			};
+		}
+		let parsed = crate::markdown::Formatted::parse(&message.content);
+		Self::from_formatted(&parsed)
+	}
+
+	fn from_message_cached(message: &Message, cache: &mut FormatCache) -> Self {
+		if !message.content.contains("||") {
+			return Self {
+				all_spoilered: false,
+				hidden_keys: Vec::new(),
+			};
+		}
+		let parsed = cache.get(message.id, &message.content);
+		Self::from_formatted(parsed)
 	}
 
 	fn matches_embed(&self, embed: &Embed) -> bool {
@@ -1370,7 +1385,7 @@ pub fn show(
 	};
 	let demo = state.demo;
 	let fingerprint = crate::attachments::message_media_fingerprint(message);
-	let spoiler_links = MessageSpoilerLinks::from_message(message);
+	let spoiler_links = MessageSpoilerLinks::from_message_cached(message, cache);
 	let mut index = 0;
 	while index < message.embeds.len() {
 		let count = gallery_len(&message.embeds[index..]);

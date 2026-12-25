@@ -46,6 +46,12 @@ pub enum Action {
 		accept: bool,
 	},
 	ToggleFriendOnlineNotify(model::Id),
+	SetMemberRole {
+		guild: model::Id,
+		user: model::Id,
+		role: model::Id,
+		assigned: bool,
+	},
 	Shortcut(Intent),
 }
 impl std::fmt::Debug for Action {
@@ -77,6 +83,19 @@ pub(super) fn prepare(action: Action, state: &mut State) -> Option<Command> {
 		| Action::StartCall(_)
 		| Action::RemoveFriend(_)
 		| Action::ToggleFriendOnlineNotify(_) => None,
+		Action::SetMemberRole {
+			guild,
+			user,
+			role,
+			assigned,
+		} => state.request_server_admin(
+			guild,
+			model::server_admin::Action::SetRole {
+				user,
+				role,
+				assigned,
+			},
+		),
 		Action::AddFriend(user) => state.add_profile_friend(user.id),
 		Action::AcceptFriend(user) => state.resolve_friend_request(user, true),
 		Action::CloseDm(channel) => state.close_dm(channel),
@@ -291,7 +310,8 @@ pub(super) fn contents_scoped(
 	if !user.webhook {
 		application_menu(ui, state, 2, user.id, action);
 	}
-	ui.spacing_mut().button_padding = egui::vec2(8.0, 6.0);
+	ui.spacing_mut().button_padding = egui::vec2(8.0, 4.0);
+	ui.spacing_mut().item_spacing.y = 2.0;
 	if ui
 		.button(crate::i18n::translate("user-menu-contents-profile"))
 		.clicked()
@@ -321,6 +341,7 @@ pub(super) fn contents_scoped(
 	}
 	if !user.webhook {
 		crate::profiles::copy_username_button(ui, state, user);
+		crate::profiles::copy_user_id_button(ui, user);
 	}
 	if user.webhook || state.user.as_ref().is_some_and(|own| own.id == user.id) {
 		return;

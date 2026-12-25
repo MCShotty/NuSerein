@@ -44,13 +44,26 @@ pub(super) fn input_code(raw: &str) -> Option<String> {
 		code(raw)
 	}
 }
+fn contains_ascii_case_insensitive(haystack: &str, needle: &[u8]) -> bool {
+	haystack
+		.as_bytes()
+		.windows(needle.len())
+		.any(|window| window.eq_ignore_ascii_case(needle))
+}
+
 fn codes(message: &Message) -> Vec<String> {
-	if message.embeds_suppressed || message.content.contains("||") {
+	if message.embeds_suppressed
+		|| message.content.contains("||")
+		|| !contains_ascii_case_insensitive(&message.content, b"discord")
+	{
 		return Vec::new();
 	}
+	let input = &message.content[..message
+		.content
+		.floor_char_boundary(crate::markdown::MAX_INPUT)];
 	let mut found = Vec::new();
 	let mut in_code = false;
-	for event in pulldown_cmark::Parser::new(&message.content) {
+	for event in pulldown_cmark::Parser::new(input).take(512) {
 		use pulldown_cmark::{Event, Tag, TagEnd};
 		match event {
 			Event::Start(Tag::CodeBlock(_)) => in_code = true,
@@ -449,5 +462,23 @@ mod tests {
 			},
 		);
 		output.drop_without_applying_deltas();
+	}
+
+	#[test]
+	fn codes_fast_path_skips_non_discord_and_bounds_large_messages() {
+		let mut message = test_support::message(1, model::Id(2));
+		message.content = "hello world without invite".into();
+		assert!(super::codes(&message).is_empty());
+
+		message.content =
+			"Join https://DISCORD.GG/upper123 and https://discordapp.com/invite/legacy1".into();
+		assert_eq!(super::codes(&message), vec!["upper123", "legacy1"]);
+
+		// Invite buried past MAX_INPUT is ignored cleanly without unbounded parsing.
+		message.content = format!(
+			"{} https://discord.gg/late123",
+			"a ".repeat(crate::markdown::MAX_INPUT)
+		);
+		assert!(super::codes(&message).is_empty());
 	}
 }

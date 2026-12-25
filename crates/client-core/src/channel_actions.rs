@@ -938,6 +938,29 @@ impl State {
 		}
 	}
 	fn channel_action_allowed(&self, guild: Id, channel: Id, action: &Action) -> bool {
+		if channel == Id(0) {
+			if self.guild(guild).is_none()
+				|| !self.can_manage_guild_channels(guild)
+				|| !action.valid()
+			{
+				return false;
+			}
+			return match action {
+				Action::CreateCategory { .. } => true,
+				Action::Create {
+					parent: Patch::Null,
+					overwrites,
+					..
+				} => {
+					overwrites.is_empty()
+						|| (self.guild_permission(guild, model::permissions::MANAGE_ROLES)
+							&& overwrites
+								.iter()
+								.all(|row| self.guild_permission(guild, row.allow | row.deny)))
+				}
+				_ => false,
+			};
+		}
 		if self
 			.channel(channel)
 			.is_none_or(|source| source.guild != Some(guild))
@@ -1035,6 +1058,41 @@ impl State {
 			&& !matches!(action,Action::Edit {before,..} if self.channel_details(channel) != Some(before))
 			&& !matches!(action,Action::Delete if self.pending.iter().any(|p|p.channel == channel)
 				|| self.voice.active.as_ref().is_some_and(|call|call.channel == channel))
+	}
+	/// Guild-scoped channel/category creation for guilds with no visible anchor channel (`channel == Id(0)`).
+	pub fn request_guild_channel_action(&mut self, guild: Id, action: Action) -> Option<Command> {
+		if self.channel_description_pending()
+			&& self.channel_actions.retired_description.is_none()
+			&& let Some((g, c, request, _, _)) = self.channel_actions.pending.take()
+		{
+			self.channel_actions.retired_description = Some((g, c, request));
+		}
+		if self.channel_action_pending() {
+			return None;
+		}
+		self.clear_channel_action_result(Id(0));
+		if !self.channel_action_allowed(guild, Id(0), &action) {
+			self.channel_actions.status =
+				Some((Id(0), "Channel action unavailable or invalid", false));
+			return None;
+		}
+		if !self.demo && (self.auth != AuthState::Authenticated || !self.gateway_connected) {
+			self.channel_actions.status = Some((
+				Id(0),
+				"Channel actions unavailable while disconnected",
+				false,
+			));
+			return None;
+		}
+		self.channel_actions.sequence = self.channel_actions.sequence.wrapping_add(1);
+		let request = self.channel_actions.sequence;
+		self.channel_actions.pending = Some((guild, Id(0), request, action.clone(), false));
+		Some(Command::ChannelAction {
+			guild,
+			channel: Id(0),
+			request,
+			action,
+		})
 	}
 	pub fn request_channel_action(&mut self, channel: Id, action: Action) -> Option<Command> {
 		if matches!(action, Action::Load)
@@ -1691,7 +1749,11 @@ impl State {
 							self.can_create_thread(channel)
 						}
 					} else if creating {
-						self.can_manage_channel(channel)
+						if channel == Id(0) {
+							self.can_manage_guild_channels(guild)
+						} else {
+							self.can_manage_channel(channel)
+						}
 					} else {
 						self.can_open_channel_settings(channel)
 					}) && (if creating {

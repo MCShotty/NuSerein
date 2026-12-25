@@ -893,6 +893,21 @@ pub(crate) fn copy_username_button(ui: &mut egui::Ui, state: &State, user: &User
 		ui.close();
 	}
 }
+/// Copies the user's numeric snowflake ID.
+pub(crate) fn copy_user_id_button(ui: &mut egui::Ui, user: &User) {
+	if ui
+		.add_enabled(
+			user.id != Id(0),
+			egui::Button::new(crate::i18n::translate(
+				"server-admin-member-menu-copy-user-id",
+			)),
+		)
+		.clicked()
+	{
+		ui.ctx().copy_text(user.id.to_string());
+		ui.close();
+	}
+}
 /// Ignore toggle backed by the account relationship; blocked users stay on Unblock instead.
 pub(crate) fn ignore_button(
 	ui: &mut egui::Ui,
@@ -1089,6 +1104,7 @@ fn more_menu(
 			ui.close();
 		}
 		copy_username_button(ui, state, user);
+		copy_user_id_button(ui, user);
 	}
 	if user.webhook || own_profile {
 		return action;
@@ -2342,16 +2358,24 @@ fn role_chips(
 	state: &State,
 	user: Id,
 	guild: &model::GuildProfile,
-) {
-	let Some(roles) = state.guild_roles(guild.guild) else {
-		return;
-	};
+) -> Option<Action> {
+	let all_roles = state.guild_roles(guild.guild)?;
 	let assigned = state.profile_role_ids(user, guild);
-	let roles: Vec<_> = roles
+	let roles: Vec<_> = all_roles
 		.iter()
 		.rev()
 		.filter(|role| role.id != guild.guild && assigned.contains(&role.id))
 		.collect();
+	let addable: Vec<_> = all_roles
+		.iter()
+		.rev()
+		.filter(|role| {
+			role.id != guild.guild
+				&& !assigned.contains(&role.id)
+				&& state.can_edit_member_role(guild.guild, user, role.id)
+		})
+		.collect();
+	let mut role_action = None;
 	let max_width = ui.available_width();
 	let widths: Vec<_> = roles
 		.iter()
@@ -2399,6 +2423,7 @@ fn role_chips(
 	ui.horizontal_wrapped(|ui| {
 		ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
 		for (role, width) in roles.iter().zip(&widths).take(visible) {
+			let removable = state.can_edit_member_role(guild.guild, user, role.id);
 			let galley = crate::role_names::galley(
 				ui,
 				&role.name,
@@ -2410,21 +2435,54 @@ fn role_chips(
 				(*width - 21.0).max(0.0),
 			);
 			let size = vec2(*width, galley.size().y + 6.0);
-			let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
-			ui.painter().rect_filled(rect, 6, theme.chip);
+			let (rect, response) = ui.allocate_exact_size(
+				size,
+				if removable {
+					egui::Sense::click()
+				} else {
+					egui::Sense::hover()
+				},
+			);
+			let hot = removable && (response.hovered() || response.has_focus());
+			ui.painter()
+				.rect_filled(rect, 6, if hot { theme.chip_hover } else { theme.chip });
 			let color = if role.color == 0 {
 				theme.muted
 			} else {
 				rgb(role.color)
 			};
-			ui.painter()
-				.circle_filled(pos2(rect.left() + 10.0, rect.center().y), 4.0, color);
+			let dot_center = pos2(rect.left() + 10.0, rect.center().y);
+			if hot {
+				ui.painter().circle_filled(dot_center, 5.5, color);
+				icons::paint(
+					ui.painter(),
+					Icon::Close,
+					Rect::from_center_size(dot_center, Vec2::splat(7.0)),
+					Color32::WHITE,
+				);
+			} else {
+				ui.painter().circle_filled(dot_center, 4.0, color);
+			}
 			ui.painter().with_clip_rect(rect.shrink(3.0)).galley(
 				pos2(rect.left() + 18.0, rect.center().y - galley.size().y * 0.5),
 				galley,
 				theme.text,
 			);
-			response.on_hover_text(&role.name);
+			if removable {
+				let response = response
+					.on_hover_cursor(egui::CursorIcon::PointingHand)
+					.on_hover_text(format!("{} ×", role.name));
+				if response.clicked() {
+					role_action = Some(Action::Menu(crate::user_menu::Action::SetMemberRole {
+						guild: guild.guild,
+						user,
+						role: role.id,
+						assigned: false,
+					}));
+				}
+			} else {
+				response.on_hover_text(&role.name);
+			}
 		}
 		let hidden = roles.len() - visible;
 		if hidden > 0 {
@@ -2458,7 +2516,68 @@ fn role_chips(
 				ui.data_mut(|data| data.insert_temp(expanded_id, true));
 			}
 		}
+		if !addable.is_empty() {
+			let (rect, add_button) = ui.allocate_exact_size(vec2(22.0, 22.0), egui::Sense::click());
+			let hot = add_button.hovered() || add_button.has_focus();
+			ui.painter()
+				.rect_filled(rect, 6, if hot { theme.chip_hover } else { theme.chip });
+			icons::paint(
+				ui.painter(),
+				Icon::Plus,
+				Rect::from_center_size(rect.center(), Vec2::splat(12.0)),
+				theme.text,
+			);
+			add_button.widget_info(|| {
+				egui::WidgetInfo::labeled(
+					egui::Role::Button,
+					true,
+					crate::i18n::translate("profiles-show-roles"),
+				)
+			});
+			let add_button = add_button
+				.on_hover_cursor(egui::CursorIcon::PointingHand)
+				.on_hover_text(crate::i18n::translate("profiles-show-roles"));
+			egui::Popup::menu(&add_button)
+				.id(ui.make_persistent_id(("profile-add-role", guild.guild, user)))
+				.show(|ui| {
+					ui.set_min_width(180.0);
+					egui::ScrollArea::vertical()
+						.max_height(220.0)
+						.auto_shrink([false, true])
+						.show(ui, |ui| {
+							for role in &addable {
+								let dot = if role.color == 0 {
+									theme.muted
+								} else {
+									rgb(role.color)
+								};
+								let row = ui
+									.horizontal(|ui| {
+										let (dot_rect, _) = ui.allocate_exact_size(
+											Vec2::splat(10.0),
+											egui::Sense::hover(),
+										);
+										ui.painter().circle_filled(dot_rect.center(), 4.0, dot);
+										ui.button(&role.name)
+									})
+									.inner;
+								if row.clicked() {
+									role_action = Some(Action::Menu(
+										crate::user_menu::Action::SetMemberRole {
+											guild: guild.guild,
+											user,
+											role: role.id,
+											assigned: true,
+										},
+									));
+									ui.close();
+								}
+							}
+						});
+				});
+		}
 	});
+	role_action
 }
 
 /// One board entry: portrait cover, then the name, tag chips and comment centred beside it.
@@ -4200,7 +4319,12 @@ pub fn show_with_session(
 										&& state.guild_roles(guild.guild).is_some_and(|roles| {
 											roles.iter().any(|role| {
 												role.id != guild.guild
-													&& guild.roles.contains(&role.id)
+													&& (guild.roles.contains(&role.id)
+														|| state.can_edit_member_role(
+															guild.guild,
+															data.user.id,
+															role.id,
+														))
 											})
 										}) {
 										section(
@@ -4210,7 +4334,11 @@ pub fn show_with_session(
 											"profiles-show-roles",
 											full,
 										);
-										role_chips(ui, &theme, state, data.user.id, guild);
+										if let Some(picked) =
+											role_chips(ui, &theme, state, data.user.id, guild)
+										{
+											action = Some(picked);
+										}
 									}
 									if !data.private {
 										section(
@@ -4331,17 +4459,27 @@ pub fn show_with_session(
 												session.note_draft = remote_note.to_owned();
 											}
 											let enabled = actions_enabled(state);
-											let enter_pressed = ui.input_mut(|input| {
-												!input.modifiers.shift
-													&& input.key_pressed(egui::Key::Enter)
-											});
+											let note_id = ui.make_persistent_id((
+												"profile-inline-note",
+												user.id,
+												full,
+											));
+											let submit_enter = enabled
+												&& ui.ctx().memory(|m| m.has_focus(note_id))
+												&& ui.input_mut(|input| {
+													!input.modifiers.shift
+														&& input.consume_key(
+															egui::Modifiers::NONE,
+															egui::Key::Enter,
+														)
+												});
 											let response = ui
 												.add_enabled(
 													enabled,
 													egui::TextEdit::multiline(
 														&mut session.note_draft,
 													)
-													.id_salt(("profile-inline-note", user.id, full))
+													.id(note_id)
 													.desired_width(f32::INFINITY)
 													.desired_rows(2)
 													.char_limit(256)
@@ -4359,15 +4497,7 @@ pub fn show_with_session(
 											if response.changed() {
 												session.note_dirty = true;
 											}
-											let submit_enter =
-												response.has_focus() && enter_pressed && enabled;
 											if submit_enter {
-												// Trim trailing newline inserted by Enter.
-												while session.note_draft.ends_with('\n')
-													|| session.note_draft.ends_with('\r')
-												{
-													session.note_draft.pop();
-												}
 												response.surrender_focus();
 											}
 											if enabled
@@ -4647,6 +4777,7 @@ pub fn show_with_session(
 		session.badges.close();
 	}
 	let pressed_outside = !menu_open
+		&& !popup_open
 		&& !badge_panels
 		&& pressed.is_some_and(|pos| !rect.contains(pos) && !in_panel(pos));
 	if pressed.is_some_and(|pos| {

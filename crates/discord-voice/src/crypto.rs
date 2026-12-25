@@ -379,7 +379,9 @@ pub(crate) struct Dave {
 	pub resets: u8,
 	epochs: u16,
 	identity: Arc<Identity>,
-	pending_commit: Option<Vec<u8>>,
+	/// Bounded ring (up to 4) of locally proposed epoch-0 commits so a second Op 27
+	/// arriving before Discord echoes Op 29 cannot cause a spurious Op 31 reset.
+	pending_commits: Vec<Vec<u8>>,
 }
 impl Dave {
 	#[cfg(test)]
@@ -407,7 +409,7 @@ impl Dave {
 			resets: 0,
 			epochs: 0,
 			identity,
-			pending_commit: None,
+			pending_commits: Vec::with_capacity(4),
 		})
 	}
 	pub fn contains(&self, user: u64) -> bool {
@@ -534,7 +536,7 @@ impl Dave {
 		self.waiting = false;
 		self.pending = None;
 		self.pending_protocol = None;
-		self.pending_commit = None;
+		self.pending_commits.clear();
 		self.session
 			.reinit(
 				NonZeroU16::new(1).unwrap(),
@@ -610,7 +612,16 @@ impl Dave {
 		}
 		match result {
 			Some(result) => {
-				self.pending_commit = Some(result.commit.clone());
+				if self
+					.session
+					.epoch()
+					.is_some_and(|epoch| epoch.as_u64() == 0)
+				{
+					if self.pending_commits.len() >= 4 {
+						self.pending_commits.remove(0);
+					}
+					self.pending_commits.push(result.commit.clone());
+				}
 				let mut frame = vec![28];
 				frame.extend(result.commit);
 				if let Some(welcome) = result.welcome {
@@ -621,10 +632,7 @@ impl Dave {
 				}
 				Ok(Some(frame))
 			}
-			None => {
-				self.pending_commit = None;
-				Ok(None)
-			}
+			None => Ok(None),
 		}
 	}
 	pub fn group_changed(&mut self, opcode: u8, payload: &[u8]) -> Result<u16, &'static str> {
@@ -643,7 +651,10 @@ impl Dave {
 				.session
 				.epoch()
 				.is_some_and(|epoch| epoch.as_u64() == 0)
-				&& self.pending_commit.as_deref() != Some(&payload[2..])
+				&& !self
+					.pending_commits
+					.iter()
+					.any(|commit| commit.as_slice() == &payload[2..])
 			{
 				return Err("Initial DAVE commit differs from the locally proposed commit");
 			}
@@ -656,7 +667,7 @@ impl Dave {
 				.map_err(|_| "DAVE welcome validation failed")?;
 		}
 		self.validate_group()?;
-		self.pending_commit = None;
+		self.pending_commits.clear();
 		self.prune();
 		self.pending = Some(transition);
 		if transition == 0 {
@@ -781,7 +792,7 @@ mod tests {
 		let early = server.add_proposal(&bob, &alice.key_package().unwrap());
 		assert!(alice.session.group().is_none());
 		assert!(alice.proposals(&early).unwrap().is_none());
-		assert!(alice.pending_commit.is_none());
+		assert!(alice.pending_commits.is_empty());
 		assert!(!alice.ready);
 		assert!(alice.proposals(&vec![0; MAX_SIGNAL + 1]).is_err());
 		alice.session.set_external_sender(&server.external).unwrap();
@@ -1194,5 +1205,43 @@ mod tests {
 			let opened_audio = reuse_crypto.open(&wire).unwrap();
 			assert_eq!(opened_audio.payload, payload);
 		}
+	}
+
+	#[test]
+	fn epoch_zero_retains_multiple_pending_commits_across_concurrent_proposals() {
+		let server = crate::test_mls::Delivery::new();
+		let mut alice = Dave::new(1, None, 3).unwrap();
+		let mut bob = Dave::new(2, None, 3).unwrap();
+		let mut charlie = Dave::new(4, None, 3).unwrap();
+		alice.session.set_external_sender(&server.external).unwrap();
+		bob.session.set_external_sender(&server.external).unwrap();
+		charlie
+			.session
+			.set_external_sender(&server.external)
+			.unwrap();
+		alice.connect(&[2, 4]).unwrap();
+		let bob_kp = bob.key_package().unwrap();
+		let charlie_kp = charlie.key_package().unwrap();
+
+		// First Op 27 proposal (add bob) produces Commit C1 at epoch 0.
+		let p1 = server.add_proposal(&alice, &bob_kp);
+		let resp1 = alice.proposals(&p1).unwrap().expect("commit C1");
+		// A second Op 27 proposal (add charlie) arrives before Discord echoes Op 29 for C1.
+		let p2 = server.add_proposal(&alice, &charlie_kp);
+		let _resp2 = alice.proposals(&p2).unwrap().expect("commit C2");
+		assert_eq!(alice.pending_commits.len(), 2);
+		let c1 = alice.pending_commits[0].clone();
+		let c2 = alice.pending_commits[1].clone();
+		assert_ne!(c1, c2);
+		// A third Op 27 (empty revoke re-committing pending proposals) keeps C1 in the 4-slot ring.
+		let empty_revoke = [1u8, 0];
+		let _resp3 = alice.proposals(&empty_revoke).unwrap().expect("commit C3");
+		assert_eq!(alice.pending_commits.len(), 3);
+		// Discord accepting C1 (the earlier commit) at epoch 0 must succeed instead of forcing Op 31.
+		let mut commit_frame = vec![0, 5];
+		commit_frame.extend_from_slice(&c1);
+		assert_eq!(alice.group_changed(29, &commit_frame).unwrap(), 5);
+		assert!(alice.pending_commits.is_empty());
+		assert_eq!(resp1[0], 28);
 	}
 }

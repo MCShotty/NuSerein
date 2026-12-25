@@ -261,6 +261,14 @@ impl State {
 	pub(crate) fn sync_incoming(&mut self) {
 		self.incoming = self.incoming_calls.first().copied();
 	}
+	pub(crate) fn clear_incoming(&mut self) {
+		self.incoming_calls.clear();
+		self.ignored_incoming.clear();
+		self.sync_incoming();
+	}
+	pub(crate) fn clear_outgoing(&mut self) {
+		self.outgoing = None;
+	}
 	pub fn dm_call_region(&self, channel: Id) -> Option<&str> {
 		self.dm_call_regions
 			.iter()
@@ -1701,7 +1709,7 @@ impl ClientState {
 			| Event::Server { .. } => {} // The desktop consumes negotiation material; core never retains it.
 		}
 	}
-	fn update_roster(&mut self, entry: RosterEntry) -> bool {
+	fn update_roster(&mut self, mut entry: RosterEntry) -> bool {
 		if !self.can_view(entry.channel)
 			|| !self.channels.iter().any(|c| {
 				c.id == entry.channel && c.guild == Some(entry.guild) && matches!(c.kind, 2 | 13)
@@ -1711,19 +1719,91 @@ impl ClientState {
 		self.voice
 			.roster
 			.retain(|r| r.guild != entry.guild || r.participant.user != entry.participant.user);
-		if self.voice.roster.len() >= MAX_ROSTER
-			|| self
-				.voice
-				.roster
-				.iter()
-				.map(RosterEntry::bytes)
-				.sum::<usize>()
-				+ entry.bytes()
-				> MAX_ROSTER_BYTES
-		{
-			self.disconnect_voice("Voice roster exceeds safe capacity; reconnect to refresh");
-			self.status = "Voice roster exceeds safe capacity; reconnect to refresh";
-			return false;
+		let active_channel = self
+			.voice
+			.active
+			.as_ref()
+			.filter(|call| call.phase != Phase::Failed)
+			.map(|call| call.channel);
+		let selected_guild = self
+			.selected
+			.and_then(|id| self.channel(id))
+			.and_then(|c| c.guild);
+		let roster_bytes = |roster: &[RosterEntry]| -> usize {
+			roster.iter().map(RosterEntry::bytes).sum::<usize>()
+		};
+		let over_limit = |roster: &[RosterEntry], item: &RosterEntry| {
+			roster.len() >= MAX_ROSTER || roster_bytes(roster) + item.bytes() > MAX_ROSTER_BYTES
+		};
+		if over_limit(&self.voice.roster, &entry) {
+			if active_channel.is_some_and(|ch| ch != entry.channel) {
+				// Never disconnect an active call due to unrelated guild roster pressure.
+				entry.member = None;
+				if over_limit(&self.voice.roster, &entry) {
+					for existing in &mut self.voice.roster {
+						if Some(existing.channel) != active_channel {
+							existing.member = None;
+						}
+					}
+				}
+				while over_limit(&self.voice.roster, &entry) {
+					let victim = self
+						.voice
+						.roster
+						.iter()
+						.position(|r| {
+							Some(r.channel) != active_channel && Some(r.guild) != selected_guild
+						})
+						.or_else(|| {
+							self.voice
+								.roster
+								.iter()
+								.position(|r| Some(r.channel) != active_channel)
+						});
+					let Some(index) = victim else {
+						break;
+					};
+					self.voice.roster.remove(index);
+				}
+				if over_limit(&self.voice.roster, &entry) {
+					self.status = "Voice roster exceeds safe capacity; reconnect to refresh";
+					return true;
+				}
+			} else if active_channel == Some(entry.channel) {
+				for existing in &mut self.voice.roster {
+					if existing.channel != entry.channel {
+						existing.member = None;
+					}
+				}
+				while over_limit(&self.voice.roster, &entry) {
+					let victim = self
+						.voice
+						.roster
+						.iter()
+						.position(|r| r.channel != entry.channel && Some(r.guild) != selected_guild)
+						.or_else(|| {
+							self.voice
+								.roster
+								.iter()
+								.position(|r| r.channel != entry.channel)
+						});
+					let Some(index) = victim else {
+						break;
+					};
+					self.voice.roster.remove(index);
+				}
+				if over_limit(&self.voice.roster, &entry) {
+					self.disconnect_voice(
+						"Voice roster exceeds safe capacity; reconnect to refresh",
+					);
+					self.status = "Voice roster exceeds safe capacity; reconnect to refresh";
+					return false;
+				}
+			} else {
+				self.disconnect_voice("Voice roster exceeds safe capacity; reconnect to refresh");
+				self.status = "Voice roster exceeds safe capacity; reconnect to refresh";
+				return false;
+			}
 		}
 		self.voice.roster.push(entry);
 		true

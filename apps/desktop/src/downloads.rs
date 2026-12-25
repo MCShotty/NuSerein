@@ -476,10 +476,14 @@ impl Drop for CopyFile {
 	}
 }
 
+fn matches_copied_file(paths: &[PathBuf], target: &Path) -> bool {
+	paths.len() == 1 && crate::clipboard::normalize_uri_path(paths[0].clone()) == target
+}
+
 /// Invalidate our file reference before deletion, without clearing a newer clipboard.
 fn clear_copied_file(clipboard: &mut arboard::Clipboard, path: &Path) -> Result<(), &'static str> {
 	match clipboard.get().file_list() {
-		Ok(paths) if paths.len() == 1 && paths[0] == path => {
+		Ok(paths) if matches_copied_file(&paths, path) => {
 			clipboard.clear().map_err(|_| "Could not clear copied file")
 		}
 		Ok(_) | Err(arboard::Error::ContentNotAvailable) => Ok(()),
@@ -1794,5 +1798,34 @@ mod tests {
 		server.await.unwrap();
 		assert_eq!(fs::read(&destination).unwrap(), content);
 		let _ = fs::remove_dir_all(&root);
+	}
+
+	#[test]
+	#[cfg(unix)]
+	fn matches_copied_file_normalizes_linux_uri_list_paths() {
+		let target = Path::new("/tmp/serein-clipboard-abc/clip.mp4");
+		assert!(matches_copied_file(&[target.to_path_buf()], target));
+		assert!(matches_copied_file(
+			&[PathBuf::from("/tmp/serein-clipboard-abc/clip.mp4\r")],
+			target
+		));
+		assert!(matches_copied_file(
+			&[PathBuf::from("localhost/tmp/serein-clipboard-abc/clip.mp4")],
+			target
+		));
+		assert!(matches_copied_file(
+			&[PathBuf::from(
+				"localhost/tmp/serein-clipboard-abc/clip.mp4\r"
+			)],
+			target
+		));
+		assert!(!matches_copied_file(
+			&[PathBuf::from("/tmp/other/clip.mp4")],
+			target
+		));
+		assert!(!matches_copied_file(
+			&[target.to_path_buf(), target.to_path_buf()],
+			target
+		));
 	}
 }

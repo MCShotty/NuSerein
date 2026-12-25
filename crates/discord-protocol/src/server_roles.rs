@@ -8,8 +8,11 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 #[derive(Deserialize)]
 struct ColorsWire {
-	primary_color: u32,
+	#[serde(default)]
+	primary_color: Option<u32>,
+	#[serde(default)]
 	secondary_color: Option<u32>,
+	#[serde(default)]
 	tertiary_color: Option<u32>,
 }
 #[derive(Deserialize)]
@@ -18,14 +21,21 @@ struct RoleWire {
 	name: String,
 	#[serde(deserialize_with = "crate::permissions::bits")]
 	permissions: u128,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "crate::lossy::null_default")]
 	color: u32,
+	#[serde(default)]
 	colors: Option<ColorsWire>,
+	#[serde(default, deserialize_with = "crate::lossy::null_default")]
 	position: i32,
+	#[serde(default, deserialize_with = "crate::lossy::null_default")]
 	hoist: bool,
+	#[serde(default, deserialize_with = "crate::lossy::null_default")]
 	mentionable: bool,
+	#[serde(default, deserialize_with = "crate::lossy::null_default")]
 	managed: bool,
+	#[serde(default)]
 	icon: Option<String>,
+	#[serde(default)]
 	unicode_emoji: Option<String>,
 }
 impl RoleWire {
@@ -36,7 +46,7 @@ impl RoleWire {
 				..Colors::default()
 			},
 			|colors| Colors {
-				primary: colors.primary_color,
+				primary: colors.primary_color.unwrap_or(self.color),
 				secondary: colors.secondary_color,
 				tertiary: colors.tertiary_color,
 			},
@@ -225,5 +235,11 @@ mod tests {
 			)
 			.is_err()
 		);
+		let decoded = super::role(
+			br#"{"id":"4","name":"Member","permissions":"0","color":65280,"colors":{"primary_color":null,"secondary_color":null,"tertiary_color":null},"position":1,"hoist":false,"mentionable":false,"managed":false}"#,
+		)
+		.unwrap();
+		assert_eq!(decoded.colors.primary, 65280);
+		assert_eq!(decoded.colors.secondary, None);
 	}
 }

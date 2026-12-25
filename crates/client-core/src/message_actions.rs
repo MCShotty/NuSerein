@@ -34,6 +34,9 @@ impl MessageActions {
 			.get(&(channel, message))
 			.is_some_and(|pin| pin.pending)
 	}
+	pub(crate) fn clear_pins(&mut self) {
+		self.pins.clear();
+	}
 	pub(crate) fn reconcile_pins(&mut self, channel: Id, page: &model::SearchPage, first: bool) {
 		self.pins.retain(|(c, id), pin| {
 			*c != channel
@@ -181,6 +184,11 @@ impl State {
 						components_v2: Patch::Value(updated.extra_content.components_v2),
 					};
 					let _ = self.timeline.patch(patch);
+					let _ = self.timeline.update_message_mentions(
+						message,
+						updated.mention_roles,
+						updated.mention_everyone,
+					);
 				}
 			}
 			result => {

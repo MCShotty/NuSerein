@@ -12,10 +12,11 @@ impl State {
 			self.message_actions.observe_content(m.channel, m.id);
 		}
 		self.typing_message(&m);
-		if let Some(post) = self
-			.channel_index(m.channel)
-			.and_then(|index| self.channels.get_mut(index))
-			.filter(|c| matches!(c.kind, 10..=12))
+		if !m.ephemeral
+			&& let Some(post) = self
+				.channel_index(m.channel)
+				.and_then(|index| self.channels.get_mut(index))
+				.filter(|c| matches!(c.kind, 10..=12))
 		{
 			post.message_count = post.message_count.map(|n| n.saturating_add(1));
 		}
@@ -29,8 +30,10 @@ impl State {
 		} else {
 			Ok(())
 		};
-		self.observe_notification(&m);
-		self.observe_last_message(m.channel, m.id);
+		if !m.ephemeral {
+			self.observe_notification(&m);
+			self.observe_last_message(m.channel, m.id);
+		}
 		if self.selected == Some(m.channel)
 			&& self.reactions.invalidated(m.id)
 			&& m.reactions.is_some()

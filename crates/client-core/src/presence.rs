@@ -209,6 +209,9 @@ impl State {
 	}
 
 	fn known_presence_user(&self, user: Id) -> bool {
+		if self.user_blocked(user) == Some(true) {
+			return false;
+		}
 		if self.friend_username(user).is_some() && self.user_blocked(user) == Some(false) {
 			return true;
 		}
@@ -253,6 +256,8 @@ impl State {
 			self.direct_presence_lossy = true;
 			return;
 		}
+		let max_record_bytes = MAX_DIRECT_PRESENCE_BYTES
+			.saturating_sub(MAX_DIRECT_PRESENCES * size_of::<MemberPresence>());
 		let mut membership_changed = false;
 		let mut retained_bytes = self
 			.direct_presence_bytes
@@ -275,7 +280,7 @@ impl State {
 				.iter()
 				.position(|p| p.user == update.user);
 			let resolved = update.resolve(index.map(|i| &self.direct_presences[i]));
-			if !resolved.valid() || resolved.heap_bytes() > MAX_DIRECT_PRESENCE_BYTES {
+			if !resolved.valid() || resolved.heap_bytes() > max_record_bytes {
 				self.direct_presence_lossy = true;
 				continue;
 			}
@@ -289,6 +294,7 @@ impl State {
 			if !was_online
 				&& now_online
 				&& !self.demo
+				&& !self.direct_presence_lossy
 				&& updates.len() == 1
 				&& let Some(friend) = self.friend(update.user)
 			{

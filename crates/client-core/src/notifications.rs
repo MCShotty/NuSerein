@@ -76,6 +76,9 @@ impl Activity {
 			self.recount(channel);
 		}
 	}
+	pub(crate) fn latest(&self, channel: Id) -> Option<Id> {
+		self.high_water.get(&channel).copied()
+	}
 	pub(crate) fn observe_latest(&mut self, channel: Id, message: Id) {
 		let latest = self.high_water.entry(channel).or_insert(message);
 		*latest = (*latest).max(message);
@@ -1098,7 +1101,7 @@ impl State {
 	}
 
 	pub(crate) fn observe_notification(&mut self, message: &Message) {
-		if !model::valid_mention_roles(&message.mention_roles) {
+		if message.ephemeral || !model::valid_mention_roles(&message.mention_roles) {
 			return;
 		}
 		if !self
@@ -1107,29 +1110,51 @@ impl State {
 		{
 			return;
 		}
-		let activity = &mut self.read_state.activity;
-		let previous = activity.high_water.get(&message.channel).copied();
+		let previous = self
+			.read_state
+			.activity
+			.high_water
+			.get(&message.channel)
+			.copied();
+		if previous.is_some_and(|id| message.id < id) {
+			return;
+		}
+		if let Some(owner) = self.user.as_ref()
+			&& message.author.id == owner.id
+		{
+			self.read_state
+				.activity
+				.observe_latest(message.channel, message.id);
+			if self.can_view(message.channel)
+				&& self
+					.read_marker(message.channel)
+					.flatten()
+					.is_none_or(|read| message.id > read)
+			{
+				// The unofficial service also implicitly acknowledges our own gateway messages.
+				let _ = self.apply_read_state(crate::read_state::Event::Ack {
+					channel: message.channel,
+					message: Some(message.id),
+					manual: false,
+					mention_count: Some(0),
+					version: None,
+				});
+			}
+			return;
+		}
 		if previous.is_some_and(|id| message.id <= id) {
 			return;
 		}
-		activity.high_water.insert(message.channel, message.id);
+		self.read_state
+			.activity
+			.high_water
+			.insert(message.channel, message.id);
 		if !self.can_view(message.channel) {
 			return;
 		}
 		let Some(owner) = self.user.as_ref() else {
 			return;
 		};
-		if message.author.id == owner.id {
-			// The unofficial service also implicitly acknowledges our own gateway messages.
-			let _ = self.apply_read_state(crate::read_state::Event::Ack {
-				channel: message.channel,
-				message: Some(message.id),
-				manual: false,
-				mention_count: Some(0),
-				version: None,
-			});
-			return;
-		}
 		if self
 			.read_marker(message.channel)
 			.flatten()

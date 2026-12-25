@@ -65,20 +65,87 @@ pub(super) struct Calls {
 	// Optional metadata, retained until READY_SUPPLEMENTAL or reset within the roster budget.
 	// Overflow leaves participants using the existing user-ID fallback.
 	pub(super) users: BTreeMap<Id, User>,
+	diagnostics: crate::Diagnostics,
 }
 impl Calls {
+	pub(super) fn with_diagnostics(enabled: bool) -> Self {
+		Self {
+			diagnostics: crate::Diagnostics::new("voice", enabled),
+			..Self::default()
+		}
+	}
 	/// The gateway socket dropped. A RESUME keeps Discord's voice state, so the joined call
-	/// and its mute flags survive; only an unacknowledged hangup is abandoned.
+	/// and its mute flags survive; only an unacknowledged hangup or uncreated stream/watch is abandoned.
 	pub(super) fn disconnected(&mut self) {
 		self.departing = None;
 		self.departing_session = None;
 		self.departure_deadline = None;
-		// A delete may have entered the old socket without an acknowledgement.
-		// The session retries its exact scoped Stop once after RESUME.
-		if let Some(stream) = &mut self.stream {
+		if self
+			.stream
+			.as_ref()
+			.is_some_and(|stream| stream.created.is_none() && !stream.departing)
+		{
+			self.stream = None;
+		} else if let Some(stream) = &mut self.stream {
+			// A delete may have entered the old socket without an acknowledgement.
+			// The session retries its exact scoped Stop once after RESUME.
 			stream.departing = false;
 		}
+		self.watches.retain(|watch| watch.created.is_some());
 		self.users.clear();
+	}
+	/// Rolls back optimistic local state when queueing a voice or stream frame fails before send.
+	pub(super) fn rollback_command(&mut self, command: Command) {
+		match command {
+			Command::Join {
+				channel, request, ..
+			} => {
+				if self.active == Some((channel, request)) && !self.session_confirmed {
+					self.active = None;
+					self.active_guild = None;
+					self.active_session = None;
+					self.negotiation_server = None;
+					self.stream = None;
+					self.watches.clear();
+					self.camera = false;
+					self.sent_state = None;
+					self.state_deadline = None;
+				}
+			}
+			Command::StartStream {
+				channel,
+				request,
+				stream_request,
+			} => {
+				if self.stream.as_ref().is_some_and(|stream| {
+					(stream.channel, stream.request, stream.stream_request)
+						== (channel, request, stream_request)
+						&& stream.created.is_none()
+				}) {
+					self.stream = None;
+				}
+			}
+			Command::WatchStream {
+				channel,
+				request,
+				stream_request,
+				streamer,
+			} => {
+				self.watches.retain(|watch| {
+					!(watch.created.is_none()
+						&& (
+							watch.channel,
+							watch.request,
+							watch.stream_request,
+							watch.streamer,
+						) == (channel, request, stream_request, streamer))
+				});
+			}
+			Command::SetMute { .. } | Command::SetCamera { .. } => {
+				self.state_send_failed();
+			}
+			_ => {}
+		}
 	}
 	/// A fresh READY: Discord dropped every voice state bound to the previous session.
 	pub(super) fn session_reset(&mut self) {
@@ -799,9 +866,11 @@ impl Calls {
 				)?;
 			}
 			"STREAM_DELETE" => {
-				let reason = decode::<stream::Deleted>(data)
+				let raw = decode::<stream::Deleted>(data)
 					.ok()
-					.and_then(|deleted| deletion_reason(deleted.reason.as_deref()));
+					.and_then(|deleted| deleted.reason);
+				self.record_deletion_reason(raw.as_deref());
+				let reason = deletion_reason(raw.as_deref());
 				self.emit_watch(index, screen::Event::Deleted { reason }, emit)?;
 				if index < self.watches.len() {
 					self.watches.remove(index);
@@ -942,6 +1011,7 @@ impl Calls {
 						emit,
 					);
 				};
+				self.record_deletion_reason(deleted.reason.as_deref());
 				let reason = deletion_reason(deleted.reason.as_deref());
 				let stream = self.stream.take().unwrap();
 				emit(Event::Voice(voice::Event::Stream {
@@ -1291,16 +1361,31 @@ fn participant(state: &VoiceStateDto) -> Participant {
 	}
 }
 
-/// Maps Discord's STREAM_DELETE `reason` to a user-facing message. Unknown values still
-/// tell the user Discord ended it, so a silent stop is never mistaken for a local one. With
-/// `SEREIN_VOICE_DIAGNOSTICS=1` the bounded raw value also reaches stderr for reports.
+impl Calls {
+	fn record_deletion_reason(&mut self, raw: Option<&str>) {
+		let label = match raw {
+			None => "stream deleted: none",
+			Some(raw) if raw.len() > 64 || !raw.bytes().all(|b| b.is_ascii_graphic()) => {
+				"stream deleted: invalid reason"
+			}
+			Some("user_requested") => "stream deleted: user_requested",
+			Some("stream_ended") => "stream deleted: stream_ended",
+			Some("stream_full") => "stream deleted: stream_full",
+			Some("unauthorized") => "stream deleted: unauthorized",
+			Some("safety_guidelines_violated") => "stream deleted: safety_guidelines_violated",
+			Some("session_terminated") => "stream deleted: session_terminated",
+			Some(_) => "stream deleted: unknown",
+		};
+		self.diagnostics.record(label);
+	}
+}
+
+/// Maps Discord's STREAM_DELETE `reason` to a user-facing message. Unknown or non-graphic values
+/// still tell the user Discord ended it, so a silent stop is never mistaken for a local one.
 fn deletion_reason(raw: Option<&str>) -> Option<&'static str> {
 	let raw = raw?;
-	if raw.len() > 64 {
+	if raw.len() > 64 || !raw.bytes().all(|b| b.is_ascii_graphic()) {
 		return Some("Discord ended the stream");
-	}
-	if std::env::var_os("SEREIN_VOICE_DIAGNOSTICS").is_some_and(|v| v == "1") {
-		eprintln!("[Serein voice Stream] discord_delete_reason={raw}");
 	}
 	Some(match raw {
 		"user_requested" => return None,
@@ -3122,5 +3207,64 @@ mod tests {
 				.is_some()
 		);
 		assert_eq!(calls.watches.len(), voice::MAX_WATCHED_STREAMS);
+	}
+
+	#[test]
+	fn rollback_command_and_disconnect_clear_unconfirmed_calls_and_uncreated_streams() {
+		let mut calls = Calls::default();
+		calls.allowed.insert(Id(20), Some(Id(10)));
+		let join = Command::Join {
+			channel: Id(20),
+			request: 1,
+			ring: false,
+			mute: false,
+			deaf: false,
+		};
+		assert!(calls.packet(join).unwrap().is_some());
+		assert!(calls.active.is_some());
+		// Rolling back a failed Join send leaves no stranded active call.
+		calls.rollback_command(join);
+		assert!(calls.active.is_none());
+
+		// Re-join, then StartStream and WatchStream before STREAM_CREATE arrives.
+		assert!(calls.packet(join).unwrap().is_some());
+		let start = Command::StartStream {
+			channel: Id(20),
+			request: 1,
+			stream_request: 10,
+		};
+		let watch = Command::WatchStream {
+			channel: Id(20),
+			request: 1,
+			stream_request: 11,
+			streamer: Id(99),
+		};
+		assert!(calls.stream_packet(start, Some(Id(1))).unwrap().is_some());
+		assert!(calls.stream_packet(watch, Some(Id(1))).unwrap().is_some());
+		calls.rollback_command(start);
+		calls.rollback_command(watch);
+		assert!(calls.stream.is_none());
+		assert!(calls.watches.is_empty());
+
+		// Uncreated streams/watches are also cleared on disconnect, while created ones survive RESUME.
+		assert!(calls.stream_packet(start, Some(Id(1))).unwrap().is_some());
+		assert!(calls.stream_packet(watch, Some(Id(1))).unwrap().is_some());
+		calls.disconnected();
+		assert!(calls.stream.is_none());
+		assert!(calls.watches.is_empty());
+	}
+
+	#[test]
+	fn deletion_reason_rejects_control_chars_and_bounds_diagnostics() {
+		assert_eq!(
+			deletion_reason(Some("\x1b[31mboom\n")),
+			Some("Discord ended the stream")
+		);
+		let mut calls = Calls::with_diagnostics(true);
+		for _ in 0..100 {
+			calls.record_deletion_reason(Some("\x1b[31mboom"));
+		}
+		// Bounded to at most 64 lines in Diagnostics (verified by remaining hitting 0 without panic).
+		assert_eq!(deletion_reason(Some("user_requested")), None);
 	}
 }

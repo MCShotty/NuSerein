@@ -1902,11 +1902,18 @@ impl AppAction {
 				}
 			}
 			Self::RequestArchives {
-				parent_id, before, ..
+				parent_id,
+				kind,
+				before,
 			} => {
 				entity_id(parent_id)?;
 				if let Some(before) = before {
-					before.parse::<i128>().map_err(|_| Error::Invalid)?;
+					match kind {
+						ArchiveQueryKind::JoinedPrivate => entity_id(before)?,
+						ArchiveQueryKind::Public | ArchiveQueryKind::Private => {
+							before.parse::<i128>().map_err(|_| Error::Invalid)?;
+						}
+					}
 				}
 			}
 			Self::RequestMemberSearch { channel_id, query } => {
@@ -2172,14 +2179,26 @@ impl HostEffect {
 		}
 	}
 
+	/// All capabilities required to authorize this host effect (including both
+	/// `ActionFeedback` and the inner action's capability for `TrackedAppAction`).
+	pub fn required_capabilities(&self) -> impl Iterator<Item = Capability> {
+		let primary = self.required_capability();
+		let secondary = match self {
+			Self::TrackedAppAction { action, .. } => Some(action.required_capability()),
+			_ => None,
+		};
+		[Some(primary), secondary].into_iter().flatten()
+	}
+
 	pub fn validate(&self, manifest: &Manifest) -> Result<(), Error> {
-		grant(manifest, self.required_capability())?;
+		for capability in self.required_capabilities() {
+			grant(manifest, capability)?;
+		}
 		match self {
 			Self::AppAction { action } => action.validate()?,
 			Self::TrackedAppAction { request_id, action } => {
 				label(request_id, 64)?;
 				action.validate()?;
-				grant(manifest, action.required_capability())?;
 			}
 			Self::Navigate { channel_id } => entity_id(channel_id)?,
 			Self::OpenProfile { user_id } => entity_id(user_id)?,
@@ -2241,11 +2260,13 @@ impl AudioSettingsSnapshot {
 }
 impl OwnPresenceSnapshot {
 	pub fn validate(&self) -> Result<(), Error> {
-		OwnPresencePatch {
-			status: Some(self.status.clone()),
-			custom_status: Some(self.custom_status.clone()),
-			clear_after_seconds: None,
+		if !matches!(
+			self.status.as_str(),
+			"online" | "idle" | "dnd" | "invisible"
+		) {
+			return Err(Error::Invalid);
 		}
-		.validate()
+		// Remote Discord custom statuses may carry leading or trailing whitespace.
+		action_text(&self.custom_status, 128, false, true)
 	}
 }

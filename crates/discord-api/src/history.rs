@@ -1,5 +1,5 @@
 //! Bounded history windows, reply originals and conversation search.
-use super::{DiscordApi, Event, Failure, Id, Method, safe_delay};
+use super::{DiscordApi, Event, Failure, Id, Method, SPECULATIVE, safe_delay};
 use discord_protocol::{MessageDto, decode, pins, search};
 
 fn history_page(bytes: &[u8]) -> Result<Vec<model::Message>, Failure> {
@@ -101,6 +101,7 @@ impl DiscordApi {
 		if let Some(after) = after {
 			path.push_str(&format!("&after={after}"));
 		}
+		let speculative = SPECULATIVE.try_with(|()| ()).is_ok();
 		match self
 			.request(Method::GET, &path, None)
 			.await
@@ -113,12 +114,16 @@ impl DiscordApi {
 				messages,
 			},
 			Err(Failure::Forbidden) => Event::Unavailable(channel),
-			Err(Failure::ResponseLimit) => Event::HistoryFailed {
+			Err(failure)
+				if failure.ends_session() && !(speculative && failure == Failure::Capacity) =>
+			{
+				Event::Failure(failure)
+			}
+			Err(failure) => Event::HistoryFailed {
 				channel,
 				request,
-				failure: Failure::ResponseLimit,
+				failure,
 			},
-			Err(f) => Event::Failure(f),
 		}
 	}
 	/// Bounded read of the earliest message in a DM (`limit=1&after=0`) for first-DM reporting.
@@ -220,8 +225,6 @@ impl DiscordApi {
 			return Err(Failure::Protocol);
 		}
 		let (content, filters) = model::search_terms(query).map_err(|_| Failure::Protocol)?;
-		// Encode values separately; user input cannot add arbitrary query parameters.
-		let encoded: String = content.bytes().map(|b| format!("%{b:02X}")).collect();
 		// Server searches span every readable channel unless `in:` narrows them.
 		let mut path = match guild {
 			Some(guild) => format!("/guilds/{guild}/messages/search?"),
@@ -233,8 +236,13 @@ impl DiscordApi {
 			model::SearchSort::Oldest => ("timestamp", "asc"),
 			model::SearchSort::Relevant => ("relevance", "desc"),
 		};
+		if !content.is_empty() {
+			// Encode values separately; user input cannot add arbitrary query parameters.
+			let encoded: String = content.bytes().map(|b| format!("%{b:02X}")).collect();
+			path.push_str(&format!("content={encoded}&"));
+		}
 		path.push_str(&format!(
-			"content={encoded}&limit=25&sort_by={sort_by}&sort_order={sort_order}"
+			"limit=25&sort_by={sort_by}&sort_order={sort_order}"
 		));
 		if include_nsfw {
 			path.push_str("&include_nsfw=true");

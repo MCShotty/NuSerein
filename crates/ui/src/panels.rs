@@ -437,9 +437,108 @@ impl MessagingUi {
 		let reset_scroll = self.member_extent.is_none_or(|(key, _)| key != member_key);
 		if reset_scroll {
 			self.member_extent = Some((member_key, 100));
+			self.member_filter.clear();
+		}
+		if has_entry {
+			egui::Frame::new()
+				.inner_margin(egui::Margin {
+					left: 8,
+					right: 8,
+					top: 6,
+					bottom: 6,
+				})
+				.show(ui, |ui| {
+					design::search_input(
+						ui,
+						("member-list-filter", guild_or_channel),
+						&mut self.member_filter,
+						"server-roles-members-search-members",
+					);
+				});
+		}
+		let filter_query = self.member_filter.trim().to_lowercase();
+		let filtered_slots: Option<Vec<&model::MemberSlot>> =
+			(!filter_query.is_empty()).then(|| {
+				let mut seen = std::collections::BTreeSet::new();
+				let mut matches = Vec::new();
+				let mut accept = |slot: &model::MemberSlot| -> bool {
+					let model::MemberSlot::Person(member) = slot else {
+						return false;
+					};
+					if !seen.insert(member.user.id) {
+						return false;
+					}
+					let nick = state
+						.member_nickname(channel, member.user.id)
+						.unwrap_or(member.nick.as_deref());
+					let display = state.user_display_name(&member.user);
+					nick.is_some_and(|n| n.to_lowercase().contains(&filter_query))
+						|| display.to_lowercase().contains(&filter_query)
+						|| member.user.name.to_lowercase().contains(&filter_query)
+						|| member
+							.user
+							.username
+							.as_deref()
+							.is_some_and(|u| u.to_lowercase().contains(&filter_query))
+				};
+				if complete_roster {
+					for slot in list.slots.iter().flatten() {
+						if accept(slot) {
+							matches.push(slot);
+						}
+					}
+				} else if lazy {
+					let scan = self
+						.member_extent
+						.unwrap()
+						.1
+						.min(list.total.min(250_000) as usize);
+					for index in 0..scan {
+						if let Some(slot) = state.member_slot(index).or_else(|| {
+							(index >= start)
+								.then(|| list.slots.get(index - start).and_then(Option::as_ref))
+								.flatten()
+						}) && accept(slot)
+						{
+							matches.push(slot);
+						}
+					}
+				} else if let Some(rows) = &thread_rows {
+					for (slot, _) in rows {
+						let slot = slot.as_ref();
+						if accept(slot) {
+							matches.push(slot);
+						}
+					}
+				} else {
+					for slot in list.slots.iter().flatten() {
+						if accept(slot) {
+							matches.push(slot);
+						}
+					}
+				}
+				matches
+			});
+		if let Some(matches) = &filtered_slots
+			&& matches.is_empty()
+		{
+			egui::Frame::new()
+				.inner_margin(egui::Margin::symmetric(12, 8))
+				.show(ui, |ui| {
+					ui.label(
+						RichText::new(crate::i18n::translate(
+							"search-filters-user-picker-no-matching-users",
+						))
+						.small()
+						.color(colors.muted),
+					);
+				});
+			return;
 		}
 		let total = list.total.min(250_000) as usize;
-		let row_count = if lazy {
+		let row_count = if let Some(matches) = &filtered_slots {
+			matches.len()
+		} else if lazy {
 			self.member_extent.unwrap().1.min(total)
 		} else {
 			thread_rows.as_ref().map_or(list.slots.len(), Vec::len)
@@ -457,7 +556,9 @@ impl MessagingUi {
 			.show_rows(ui, 42.0, row_count, |ui, range| {
 				visible = range.clone();
 				for index in range {
-					let slot = if complete_roster {
+					let slot = if let Some(matches) = &filtered_slots {
+						matches.get(index).copied()
+					} else if complete_roster {
 						list.slots.get(index).and_then(Option::as_ref)
 					} else if lazy {
 						state.member_slot(index).or_else(|| {
@@ -779,7 +880,9 @@ impl MessagingUi {
 				}
 			});
 		ui.spacing_mut().item_spacing.y = row_spacing;
-		if lazy && !visible.is_empty() {
+		let is_filtered = filtered_slots.is_some();
+		drop(filtered_slots);
+		if lazy && !is_filtered && !visible.is_empty() {
 			let first = visible.start;
 			let mut last = visible.end.saturating_sub(1);
 			if row_count < total
@@ -1040,6 +1143,13 @@ impl MessagingUi {
 						}
 					});
 					ui.add_space(6.0);
+					design::search_input(
+						ui,
+						("dm-sidebar-filter", state.generation),
+						&mut self.dm_filter,
+						"sidebar-filter-dms",
+					);
+					ui.add_space(4.0);
 					if !self.channel_preferences_status.is_empty() {
 						ui.colored_label(
 							design::palette(ui).warning,

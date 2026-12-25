@@ -337,6 +337,14 @@ impl Search {
 			frame: Frame::Text(serde_json::json!({"op":8,"d":data}).to_string().into()),
 		}))
 	}
+	pub fn requeue(&mut self, purpose: Purpose) {
+		let slot = purpose.slot();
+		if let Some((request, None)) = self.active[slot].take()
+			&& self.queued[slot].is_none()
+		{
+			self.queued[slot] = Some(request);
+		}
+	}
 	pub fn sent(&mut self, _guild: Id, nonce: u64, sent: Instant) {
 		for (request, deadline) in self.active.iter_mut().flatten() {
 			if request.nonce == nonce && deadline.is_none() {
@@ -1181,5 +1189,24 @@ mod tests {
 			}
 			_ => panic!("rich member chunk must retain bounded prefix"),
 		}
+	}
+
+	#[test]
+	fn requeue_restores_unacknowledged_active_query_for_retry() {
+		let mut search = Search::default();
+		let req = Request {
+			guild: Id(1),
+			channel: Id(2),
+			nonce: 42,
+			query: "alice".into(),
+			users: vec![],
+			slot: 0,
+		};
+		search.update(&[Some(req.clone()), None]);
+		let query = search.tick(&|_| Ok(())).unwrap().unwrap();
+		assert_eq!(query.purpose, Purpose::Composer);
+		assert!(search.queued[0].is_none());
+		search.requeue(Purpose::Composer);
+		assert_eq!(search.queued[0].as_ref().map(|r| r.nonce), Some(42));
 	}
 }

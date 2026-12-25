@@ -56,7 +56,8 @@ if [[ "${#signing_hashes[@]}" != 1 ]]; then
 fi
 
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION%%-*}" "$app/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c "Add :CFBundleVersion string $GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT" "$app/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT" "$app/Contents/Info.plist" 2>/dev/null \
+  || /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string $GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT" "$app/Contents/Info.plist"
 sign_options=(--force --timestamp --options runtime --keychain "$keychain" --sign "${signing_hashes[0]}")
 if [[ -d "$app/Contents/Frameworks" ]]; then
   for library in "$app/Contents/Frameworks/"*.dylib; do

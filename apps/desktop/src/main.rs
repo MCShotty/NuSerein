@@ -345,18 +345,24 @@ fn main() -> eframe::Result {
 		ui::i18n::preload(startup_language);
 		icons
 	}));
-	let (gpu_preference, transparency_available, hide_window_decorations, window_geometry) =
-		preferences
-			.as_ref()
-			.map(|value| {
-				(
-					value.gpu_preference,
-					value.transparency_blur,
-					value.hide_window_decorations,
-					value.window_geometry,
-				)
-			})
-			.unwrap_or_default();
+	let (
+		gpu_preference,
+		transparency_available,
+		hide_title_bar,
+		hide_window_decorations,
+		window_geometry,
+	) = preferences
+		.as_ref()
+		.map(|value| {
+			(
+				value.gpu_preference,
+				value.transparency_blur,
+				value.hide_title_bar,
+				value.hide_window_decorations,
+				value.window_geometry,
+			)
+		})
+		.unwrap_or_default();
 	#[cfg(feature = "demo")]
 	let transparency_available =
 		transparency_available || demo && std::env::args().any(|arg| arg == "--demo-transparency");
@@ -393,8 +399,8 @@ fn main() -> eframe::Result {
 					.with_titlebar_shown(false)
 					.with_fullsize_content_view(true)
 			} else if cfg!(target_os = "windows") {
-				// The app paints its own caption strip and buttons; see `ui::design::window_controls`.
-				builder.with_decorations(false)
+				// The app paints its own caption strip unless the user chose the native title bar.
+				builder.with_decorations(hide_title_bar)
 			} else if cfg!(target_os = "linux") {
 				builder.with_decorations(!hide_window_decorations)
 			} else {
@@ -703,6 +709,8 @@ struct Desktop {
 	sticker_upload: sticker_upload::StickerUpload,
 	sound_upload: sound_upload::SoundUpload,
 	clipboard: Option<clipboard::Paste>,
+	#[cfg(target_os = "macos")]
+	menu_paste: Option<clipboard::MenuTextPaste>,
 	download_close_pending: bool,
 	window: Arc<winit::window::Window>,
 	/// The recent-page request whose cached window was already asked for.
@@ -810,6 +818,10 @@ struct Desktop {
 	end_intent: SessionEnd,
 	/// Saved account whose token is being read for a switch.
 	switching: Option<model::Id>,
+	/// Saved account whose token is currently connecting before READY identifies `state.user`.
+	connecting_account: Option<model::Id>,
+	/// True when the in-flight pre-READY connection came from the launch-restore credential slot.
+	launch_restore_active: bool,
 	/// A switcher-roster write is in flight; failures stop retrying for this session.
 	roster_pending: bool,
 	roster_failed: bool,
@@ -1146,6 +1158,7 @@ impl eframe::App for Desktop {
 			&& !self.state.demo
 			&& self.app_settings.loaded
 			&& !self.maximize_after_show
+			&& !self.tray_window.hidden
 			&& let Some(viewport) = raw_input.viewports.get(&raw_input.viewport_id)
 			&& viewport.minimized != Some(true)
 			&& viewport.fullscreen != Some(true)
@@ -1179,10 +1192,8 @@ impl eframe::App for Desktop {
 					maximized: false,
 				}
 			};
-			if geometry.is_valid() && self.app_settings.current.window_geometry != Some(geometry) {
-				self.app_settings.current.window_geometry = Some(geometry);
-				self.app_settings.state.dirty = true;
-			}
+			self.app_settings
+				.observe_window_geometry(geometry, std::time::Instant::now());
 		}
 		// Monitor size also detects Wayland moves without a global window position.
 		if let Some(viewport) = raw_input.viewports.get(&raw_input.viewport_id) {
@@ -1221,6 +1232,7 @@ impl eframe::App for Desktop {
 		}
 	}
 	fn on_exit(&mut self) {
+		self.save_app_preferences(None, true);
 		if self.updater.finish_restart().is_err() {
 			eprintln!(
 				"Could not hand off the prepared update. The installed app was not replaced."

@@ -285,11 +285,11 @@ impl Desktop {
 	}
 	pub(super) fn poll_voice_messages(&mut self, ctx: &egui::Context) {
 		let demo = self.state.demo && std::env::args().any(|arg| arg == "--demo-recorder");
-		let config = if demo {
-			Some(::extensions::VoiceMessagesConfig::default())
+		let config = effective_voice_messages_config(if demo {
+			None
 		} else {
 			self.extensions.voice_messages()
-		};
+		});
 		let blocked = self.tray_window.hidden
 			|| ctx.input(|input| {
 				input.viewport().minimized == Some(true) || input.viewport().close_requested()
@@ -1368,6 +1368,8 @@ impl Desktop {
 				self.queue_cache(cache::Operation::SaveDraft { channel, content });
 			}
 			if ready && self.state.auth == AuthState::Authenticated {
+				self.connecting_account = None;
+				self.launch_restore_active = false;
 				// The worker survives logout; each accepted account READY restores its own drafts.
 				if !self.messaging.draft_restore_pending {
 					self.messaging.draft_restore_pending =
@@ -1463,6 +1465,13 @@ impl Desktop {
 					);
 				}
 			}
+			let expired_account = self
+				.state
+				.user
+				.as_ref()
+				.map(|user| user.id)
+				.or(self.connecting_account.take());
+			let from_launch_restore = std::mem::take(&mut self.launch_restore_active);
 			self.state.interrupt_gif_favorites();
 			self.connection = None;
 			self.pending_save = None;
@@ -1489,13 +1498,11 @@ impl Desktop {
 				}
 			}
 			if failure == Failure::Expired
-				&& let Some(store) = &self.store
+				&& (expired_account.is_some() || from_launch_restore)
+				&& let Some(store) = &mut self.store
 			{
-				let _ = store.send.try_send((
-					self.state.generation,
-					credentials::Request::NONE,
-					credentials::Operation::Forget(None),
-				));
+				let known_accounts = self.messaging.accounts.iter().map(|saved| saved.id);
+				store.expire_login(self.state.generation, expired_account, known_accounts);
 			}
 		} else if let Some(status) = self.pending_disconnect.poll(self.state.generation, now) {
 			match status {
@@ -1506,6 +1513,8 @@ impl Desktop {
 		if let Some(login) = &self.login {
 			login.pump();
 			if let Some(secret) = login.token() {
+				self.connecting_account = None;
+				self.launch_restore_active = false;
 				self.connect(secret, true, ctx);
 			} else if login.expired() {
 				let crashed = login.crashed();
@@ -1593,7 +1602,7 @@ impl Desktop {
 		}
 		for (generation, outcome) in results {
 			if generation != self.state.generation
-				&& !matches!(&outcome, credentials::Outcome::AccountForgotten(account, _) | credentials::Outcome::Forgotten(Some(account), _)
+				&& !matches!(&outcome, credentials::Outcome::AccountForgotten(account, _) | credentials::Outcome::Forgotten(Some(account), _) | credentials::Outcome::ExpiredCleared(Some(account), _)
 					if credentials::account_removal_applies(generation, self.state.generation,
 						*account, self.state.user.as_ref().map(|user| user.id)))
 				&& !matches!(
@@ -1609,6 +1618,8 @@ impl Desktop {
 						// `connect()` already sets a "Connecting to Discord…" status; avoid
 						// stacking a second, near-duplicate line under the restore screen.
 						self.credential_status = "";
+						self.connecting_account = switching;
+						self.launch_restore_active = switching.is_none();
 						self.connect(secret, switching.is_some(), ctx);
 					} else {
 						self.credential_status = credentials::loaded_status(&result);
@@ -1671,6 +1682,31 @@ impl Desktop {
 				credentials::Outcome::AccountForgotten(account, result) => {
 					self.account_forgotten(generation, account, result, false);
 				}
+				credentials::Outcome::ExpiredCleared(account, result) => {
+					if let Some(account) = account {
+						if result.is_ok() || result == Err(platform::CredentialError::NoStore) {
+							self.queue_cache_for(
+								model::Id(0),
+								cache::Operation::SetAccountToken {
+									account,
+									has_token: false,
+								},
+							);
+							self.credential_status =
+								"Expired login removed; sign in again to refresh this account";
+						} else {
+							self.credential_status = "Could not remove NuSerein's expired login (under cz.viceverse.serein) in your OS credential manager";
+						}
+					} else {
+						self.credential_status = match result {
+							Ok(()) => "Expired saved login removed",
+							Err(platform::CredentialError::NoStore) => "",
+							Err(_) => {
+								"Could not remove NuSerein's expired login (under cz.viceverse.serein) in your OS credential manager"
+							}
+						};
+					}
+				}
 				credentials::Outcome::Reconciled(result) => {
 					if result.is_err() {
 						self.messaging.toasts.push(
@@ -1706,6 +1742,13 @@ impl Desktop {
 			}
 		}
 	}
+}
+
+/// Native voice messages are enabled by default; an installed extension may still override limits.
+fn effective_voice_messages_config(
+	extension_override: Option<::extensions::VoiceMessagesConfig>,
+) -> Option<::extensions::VoiceMessagesConfig> {
+	Some(extension_override.unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -1819,5 +1862,18 @@ mod tests {
 			DisconnectDisposition::ApplyNow
 		);
 		assert!(!grace.is_pending());
+	}
+
+	#[test]
+	fn native_voice_messages_enabled_by_default_and_respects_extension_override() {
+		assert_eq!(
+			effective_voice_messages_config(None),
+			Some(::extensions::VoiceMessagesConfig::default())
+		);
+		let custom = ::extensions::VoiceMessagesConfig {
+			max_duration_seconds: 60,
+			..::extensions::VoiceMessagesConfig::default()
+		};
+		assert_eq!(effective_voice_messages_config(Some(custom)), Some(custom));
 	}
 }

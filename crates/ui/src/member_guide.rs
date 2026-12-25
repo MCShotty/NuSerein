@@ -245,6 +245,16 @@ pub(super) fn show_inline(
 	{
 		commands.push(command);
 	}
+	if !close
+		&& !ui.ctx().egui_wants_keyboard_input()
+		&& ui.ctx().memory(|memory| memory.top_modal_layer().is_none())
+		&& !egui::Popup::is_any_open(ui.ctx())
+		&& ui
+			.ctx()
+			.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+	{
+		close = true;
+	}
 	if close {
 		state.close_server_guide();
 	}

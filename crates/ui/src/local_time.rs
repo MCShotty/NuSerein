@@ -246,15 +246,13 @@ pub fn discord_timestamp(seconds: i64, style: u8) -> Option<String> {
 	let at = local(instant);
 	let date = at.date();
 	let clock = clock(at);
+	let short_date = DateOrder::current().date(date);
 	Some(match style {
 		b't' => clock,
 		b'T' => clock_seconds(at),
-		b'd' => format!(
-			"{:02}/{:02}/{}",
-			u8::from(date.month()),
-			date.day(),
-			date.year()
-		),
+		b'd' => short_date,
+		b's' => format!("{short_date} {clock}"),
+		b'S' => format!("{short_date} {}", clock_seconds(at)),
 		b'D' => format!("{} {}, {}", date.month(), date.day(), date.year()),
 		b'F' => format!(
 			"{}, {} {}, {} {clock}",
@@ -702,6 +700,8 @@ mod tests {
 			(b't', "22:13"),
 			(b'T', "22:13:20"),
 			(b'd', "11/14/2023"),
+			(b's', "11/14/2023 22:13"),
+			(b'S', "11/14/2023 22:13:20"),
 			(b'D', "November 14, 2023"),
 			(b'f', "November 14, 2023 22:13"),
 			(b'F', "Tuesday, November 14, 2023 22:13"),
@@ -711,6 +711,26 @@ mod tests {
 				Some(expected)
 			);
 		}
+		super::set_format(
+			model::TimeFormat::TwentyFourHour,
+			crate::i18n::Language::German,
+		);
+		assert_eq!(
+			super::discord_timestamp(at, b'd').as_deref(),
+			Some("14.11.2023")
+		);
+		assert_eq!(
+			super::discord_timestamp(at, b's').as_deref(),
+			Some("14.11.2023 22:13")
+		);
+		assert_eq!(
+			super::discord_timestamp(at, b'S').as_deref(),
+			Some("14.11.2023 22:13:20")
+		);
+		super::set_format(
+			model::TimeFormat::TwentyFourHour,
+			crate::i18n::Language::English,
+		);
 		assert_eq!(super::discord_timestamp(i64::MAX, b'f'), None);
 	}
 }

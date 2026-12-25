@@ -54,7 +54,7 @@ impl DiscordApi {
 			Ok(bytes) => bytes,
 			// An oversized or refused product will not change this session; remember it so each
 			// profile opening does not repeat the read. Other errors may be transient.
-			Err(Failure::Capacity | Failure::Forbidden) => {
+			Err(Failure::Capacity | Failure::ResponseLimit | Failure::Forbidden) => {
 				self.remember(sku, Product::Unsupported);
 				return Ok(Product::Unsupported);
 			}
@@ -141,5 +141,51 @@ mod tests {
 		] {
 			assert!(!ends_profile(optional), "{optional:?}");
 		}
+	}
+
+	#[tokio::test]
+	async fn oversized_product_response_limit_is_cached_as_unsupported() {
+		use client_core::auth::SessionSecret;
+		use std::sync::atomic::{AtomicUsize, Ordering};
+		use tokio::{
+			io::{AsyncReadExt, AsyncWriteExt},
+			net::TcpListener,
+		};
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let mut api = DiscordApi::new(Arc::new(
+			SessionSecret::from_owner_input("SYNTHETIC_CATALOG_TOKEN".into()).unwrap(),
+		))
+		.unwrap();
+		api.base = format!("http://{}", listener.local_addr().unwrap());
+		let hits = Arc::new(AtomicUsize::new(0));
+		let server_hits = Arc::clone(&hits);
+		let server = tokio::spawn(async move {
+			let (mut socket, _) = listener.accept().await.unwrap();
+			server_hits.fetch_add(1, Ordering::AcqRel);
+			let mut buf = [0u8; 4096];
+			let _ = socket.read(&mut buf).await.unwrap();
+			let _ = socket
+				.write_all(
+					format!(
+						"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+						collectibles::MAX_PRODUCT_WIRE + 1
+					)
+					.as_bytes(),
+				)
+				.await;
+		});
+		let first = api
+			.load_profile_collectibles(Some(Id(77)), None)
+			.await
+			.unwrap();
+		assert!(first.0.is_none());
+		server.await.unwrap();
+		// Second load hits the cached Unsupported entry without issuing another HTTP read.
+		let second = api
+			.load_profile_collectibles(Some(Id(77)), None)
+			.await
+			.unwrap();
+		assert!(second.0.is_none());
+		assert_eq!(hits.load(Ordering::Acquire), 1);
 	}
 }

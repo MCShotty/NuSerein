@@ -51,11 +51,19 @@ pub(crate) fn account_entries<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
 #[derive(Deserialize)]
 pub struct Entry {
 	pub id: Id,
-	#[serde(rename = "type", default)]
+	#[serde(
+		rename = "type",
+		default,
+		deserialize_with = "crate::lossy::null_default"
+	)]
 	pub kind: u8,
 	#[serde(default, deserialize_with = "optional_id")]
 	pub last_message_id: Option<Id>,
-	#[serde(default, alias = "badge_count")]
+	#[serde(
+		default,
+		alias = "badge_count",
+		deserialize_with = "crate::lossy::null_default"
+	)]
 	pub mention_count: u32,
 }
 pub struct Snapshot {
@@ -85,7 +93,7 @@ impl<'de> Deserialize<'de> for Snapshot {
 					entries: Vec<Entry>,
 					#[serde(default)]
 					version: Option<u64>,
-					#[serde(default)]
+					#[serde(default, deserialize_with = "crate::lossy::null_default")]
 					partial: bool,
 				}
 				let value =
@@ -204,5 +212,13 @@ mod tests {
 			update.updated_channels[2].last_message_id,
 			Patch::Value(Id(4))
 		));
+		let nullable: Snapshot = crate::decode(
+			br#"{"entries":[{"id":"1","type":null,"mention_count":null,"last_message_id":null}],"version":5,"partial":null}"#,
+		)
+		.unwrap();
+		assert_eq!(nullable.entries.len(), 1);
+		assert_eq!(nullable.entries[0].kind, 0);
+		assert_eq!(nullable.entries[0].mention_count, 0);
+		assert!(!nullable.partial);
 	}
 }

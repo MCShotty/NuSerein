@@ -154,6 +154,8 @@ impl Desktop {
 		self.pending_account_save = None;
 		let old_account = self.state.user.as_ref().filter(|_| !was_demo).map(|u| u.id);
 		self.switching = None;
+		self.connecting_account = None;
+		self.launch_restore_active = false;
 		self.roster_pending = false;
 		self.state.logout();
 		self.force_sync = Default::default();
@@ -1246,6 +1248,8 @@ impl Desktop {
 						match SessionSecret::from_owner_input(input) {
 							Ok(secret) => {
 								self.retire_saved_restore();
+								self.connecting_account = None;
+								self.launch_restore_active = false;
 								self.connect(secret, true, ctx);
 							}
 							Err(failure) => self.state.status = failure.label(),

@@ -13,11 +13,25 @@ pub struct Reply {
 	threads: Vec<Thread>,
 	has_more: bool,
 }
-#[derive(Deserialize)]
 struct Thread {
-	#[serde(flatten)]
 	channel: ChannelDto,
 	thread_metadata: Metadata,
+}
+impl<'de> Deserialize<'de> for Thread {
+	fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+		#[derive(Deserialize)]
+		struct MetaOnly {
+			thread_metadata: Metadata,
+		}
+		let raw = <&'de serde_json::value::RawValue>::deserialize(d)?;
+		let channel =
+			serde_json::from_str::<ChannelDto>(raw.get()).map_err(serde::de::Error::custom)?;
+		let meta = serde_json::from_str::<MetaOnly>(raw.get()).map_err(serde::de::Error::custom)?;
+		Ok(Self {
+			channel,
+			thread_metadata: meta.thread_metadata,
+		})
+	}
 }
 #[derive(Deserialize)]
 struct Metadata {
@@ -193,5 +207,13 @@ mod tests {
 			.unwrap();
 		excessive.threads[0].name = "x".repeat(model::archives::MAX_BYTES + 1);
 		assert!(!excessive.valid(Id(2), Id(1), Kind::Public, None));
+
+		let mut with_recipients = thread(11, 11, "2026-09-10T10:00:00Z");
+		with_recipients["recipients"] = json!([{"id": "5", "username": "member"}]);
+		let page = decode(vec![with_recipients], false)
+			.unwrap()
+			.into_page(Id(2), Id(1), Kind::Public, None)
+			.unwrap();
+		assert_eq!(page.threads.len(), 1);
 	}
 }

@@ -56,7 +56,23 @@ pub(crate) fn member_roles<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Id>, D
 pub(crate) fn member_role_patch<'de, D: Deserializer<'de>>(
 	d: D,
 ) -> Result<Patch<Vec<Id>>, D::Error> {
-	member_roles(d).map(Patch::Value)
+	struct OptRoles;
+	impl<'de> Visitor<'de> for OptRoles {
+		type Value = Patch<Vec<Id>>;
+		fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+			f.write_str("bounded member roles or null")
+		}
+		fn visit_none<E>(self) -> Result<Self::Value, E> {
+			Ok(Patch::Null)
+		}
+		fn visit_unit<E>(self) -> Result<Self::Value, E> {
+			Ok(Patch::Null)
+		}
+		fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+			member_roles(d).map(Patch::Value)
+		}
+	}
+	d.deserialize_option(OptRoles)
 }
 #[derive(Deserialize)]
 pub(crate) struct Bits(#[serde(deserialize_with = "bits")] pub(crate) u128);

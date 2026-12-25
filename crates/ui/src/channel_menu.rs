@@ -66,6 +66,7 @@ pub(super) struct ChannelMenu {
 	pub categories_collapsed_requested: Option<bool>,
 	pub spoiler_toggle_requested: Option<(Id, bool)>,
 	requested: Option<(Id, Intent)>,
+	requested_guild: Option<(Id, Kind)>,
 	requested_parent: model::Patch<Id>,
 	dialog: Option<Dialog>,
 	feedback: Option<Id>,
@@ -82,38 +83,35 @@ impl ChannelMenu {
 		{
 			self.generation = state.generation;
 			self.requested_parent = model::Patch::Value(category);
+			self.requested_guild = None;
 			self.requested = Some((category, Intent::Dialog(Kind::Create)));
 		}
 	}
 
 	pub fn open_create_channel(&mut self, state: &State, guild: Id) {
-		if !(state.demo || state.gateway_connected) || state.channel_action_pending() {
+		if !(state.demo || state.gateway_connected)
+			|| state.channel_action_pending()
+			|| !state.can_manage_guild_channels(guild)
+		{
 			return;
 		}
-		if let Some(anchor) = state
-			.channels
-			.iter()
-			.find(|channel| channel.guild == Some(guild) && state.can_manage_channel(channel.id))
-		{
-			self.generation = state.generation;
-			self.requested_parent = model::Patch::Null;
-			self.requested = Some((anchor.id, Intent::Dialog(Kind::Create)));
-		}
+		self.generation = state.generation;
+		self.requested_parent = model::Patch::Null;
+		self.requested = None;
+		self.requested_guild = Some((guild, Kind::Create));
 	}
 
 	pub fn open_create_category(&mut self, state: &State, guild: Id) {
-		if !(state.demo || state.gateway_connected) || state.channel_action_pending() {
+		if !(state.demo || state.gateway_connected)
+			|| state.channel_action_pending()
+			|| !state.can_manage_guild_channels(guild)
+		{
 			return;
 		}
-		if let Some(anchor) = state
-			.channels
-			.iter()
-			.find(|channel| channel.guild == Some(guild) && state.can_manage_channel(channel.id))
-		{
-			self.generation = state.generation;
-			self.requested_parent = model::Patch::Absent;
-			self.requested = Some((anchor.id, Intent::Dialog(Kind::CreateCategory)));
-		}
+		self.generation = state.generation;
+		self.requested_parent = model::Patch::Absent;
+		self.requested = None;
+		self.requested_guild = Some((guild, Kind::CreateCategory));
 	}
 
 	pub fn take_webhook_avatar_request(&mut self) -> Option<(u64, Id, Option<Id>, u64)> {
@@ -809,6 +807,62 @@ impl ChannelMenu {
 			}
 		}
 
+		if let Some((guild, kind)) = self.requested_guild.take()
+			&& Some(guild) == active
+			&& state.guild(guild).is_some()
+			&& state.can_manage_guild_channels(guild)
+		{
+			let anchor = state
+				.channels
+				.iter()
+				.find(|c| c.guild == Some(guild) && state.can_manage_channel(c.id))
+				.map_or(Id(0), |c| c.id);
+			let create_parent =
+				match std::mem::replace(&mut self.requested_parent, model::Patch::Absent) {
+					model::Patch::Absent if kind == Kind::Create => model::Patch::Null,
+					explicit => explicit,
+				};
+			if let Some(previous) = &self.dialog {
+				state.retire_channel_settings_read(previous.channel);
+			}
+			self.dialog = Some(Dialog {
+				channel: anchor,
+				guild,
+				kind,
+				create_kind: CreateKind::Text,
+				create_parent,
+				private_channel: false,
+				private_roles: Default::default(),
+				private_members: Default::default(),
+				private_query: String::new(),
+				draft: Edit {
+					name: String::new(),
+					topic: String::new(),
+					slowmode: 0,
+					nsfw: false,
+					auto_archive_duration: None,
+					kind: None,
+					overwrites: vec![],
+					forum: None,
+					voice: None,
+				},
+				loaded: true,
+				before: Edit::default(),
+				submitted: false,
+				page: Page::Overview,
+				invites: crate::server_invites::InvitesUi::for_channel(anchor),
+				invites_opened: false,
+				integrations: crate::server_integrations::IntegrationsUi::for_channel(anchor),
+				integrations_opened: false,
+				discard: false,
+				permissions: Default::default(),
+				forum: Default::default(),
+			});
+			if anchor != Id(0) {
+				state.clear_channel_action_result(anchor);
+			}
+		}
+
 		if let Some(id) = self.preference_feedback {
 			let scope = state.channel(id).and_then(|channel| channel.guild);
 			if scope != active
@@ -868,8 +922,11 @@ impl ChannelMenu {
 				dialog.before.clone_from(&dialog.draft);
 			}
 		}
+		let guild_level_create = matches!(dialog.kind, Kind::Create | Kind::CreateCategory)
+			&& dialog.channel == Id(0)
+			&& state.guild(dialog.guild).is_some();
 		if active != Some(dialog.guild)
-			|| state.channel(dialog.channel).is_none()
+			|| (!guild_level_create && state.channel(dialog.channel).is_none())
 			|| (dialog.submitted && state.channel_action_succeeded(dialog.channel))
 		{
 			if dialog.integrations_opened || dialog.invites_opened {
@@ -911,10 +968,21 @@ impl ChannelMenu {
 			dialog.loaded = true;
 		}
 		let pending_now = pending;
-		let allowed = if dialog.kind == Kind::Edit {
-			state.can_open_channel_settings(dialog.channel)
-		} else {
-			state.can_manage_channel(dialog.channel)
+		let allowed = match dialog.kind {
+			Kind::Edit => state.can_open_channel_settings(dialog.channel),
+			Kind::CreateCategory => state.can_manage_guild_channels(dialog.guild),
+			Kind::Create => match dialog.create_parent {
+				model::Patch::Null => state.can_manage_guild_channels(dialog.guild),
+				model::Patch::Value(category) => state.can_manage_channel(category),
+				model::Patch::Absent => {
+					if dialog.channel == Id(0) {
+						state.can_manage_guild_channels(dialog.guild)
+					} else {
+						state.can_manage_channel(dialog.channel)
+					}
+				}
+			},
+			Kind::Duplicate | Kind::Delete => state.can_manage_channel(dialog.channel),
 		};
 		let category = state.channel(dialog.channel).is_some_and(|c| c.kind == 4);
 		let current = dialog.kind != Kind::Edit || state.channel_details(dialog.channel).is_some();
@@ -1006,41 +1074,49 @@ impl ChannelMenu {
 									)
 									.wrap(),
 								);
-							} else if let Some(channel) = state.channel(dialog.channel).cloned() {
-								ui.add_enabled_ui(allowed && !pending_now, |ui| {
-									dialog.overview(ui, state, &channel)
-								});
-								if dialog.kind == Kind::Create {
-									let parent_id = match dialog.create_parent {
-										model::Patch::Value(id) => Some(id),
-										model::Patch::Null => None,
-										model::Patch::Absent => {
-											if channel.kind == 4 {
-												Some(channel.id)
-											} else {
-												channel.parent_id
+							} else {
+								let channel = state.channel(dialog.channel).cloned();
+								if channel.is_some()
+									|| matches!(dialog.kind, Kind::Create | Kind::CreateCategory)
+								{
+									ui.add_enabled_ui(allowed && !pending_now, |ui| {
+										dialog.overview(ui, state, channel.as_ref())
+									});
+									if dialog.kind == Kind::Create {
+										let parent_id = match dialog.create_parent {
+											model::Patch::Value(id) => Some(id),
+											model::Patch::Null => None,
+											model::Patch::Absent => {
+												channel.as_ref().and_then(|c| {
+													if c.kind == 4 {
+														Some(c.id)
+													} else {
+														c.parent_id
+													}
+												})
 											}
+										};
+										if let Some(parent) =
+											parent_id.and_then(|id| state.channel(id))
+										{
+											dialog::hint(
+												ui,
+												&crate::i18n::translate_args(
+													"channel-menu-dialog-in-category",
+													&[("category", &parent.name)],
+												),
+											);
+										} else if parent_id.is_some() {
+											dialog::hint(
+												ui,
+												"channel-menu-show-in-this-channels-category-inherits-category-permissions",
+											);
+										} else {
+											dialog::hint(
+												ui,
+												"channel-menu-show-at-the-top-of-this-server-uses-server-permissions",
+											);
 										}
-									};
-									if let Some(parent) = parent_id.and_then(|id| state.channel(id))
-									{
-										dialog::hint(
-											ui,
-											&crate::i18n::translate_args(
-												"channel-menu-dialog-in-category",
-												&[("category", &parent.name)],
-											),
-										);
-									} else if parent_id.is_some() {
-										dialog::hint(
-											ui,
-											"channel-menu-show-in-this-channels-category-inherits-category-permissions",
-										);
-									} else {
-										dialog::hint(
-											ui,
-											"channel-menu-show-at-the-top-of-this-server-uses-server-permissions",
-										);
 									}
 								}
 							}
@@ -1113,9 +1189,25 @@ impl ChannelMenu {
 										},
 										Kind::Delete => Action::Delete,
 									};
-									if let Some(command) =
-										state.request_channel_action(dialog.channel, action)
-									{
+									let target = if dialog.channel == Id(0) {
+										state
+											.channels
+											.iter()
+											.find(|c| {
+												c.guild == Some(dialog.guild)
+													&& state.can_manage_channel(c.id)
+											})
+											.map_or(Id(0), |c| c.id)
+									} else {
+										dialog.channel
+									};
+									let command = if target == Id(0) {
+										state.request_guild_channel_action(dialog.guild, action)
+									} else {
+										state.request_channel_action(target, action)
+									};
+									if let Some(command) = command {
+										dialog.channel = target;
 										commands.push(command);
 										dialog.submitted = true;
 									}
@@ -1329,7 +1421,7 @@ impl Dialog {
 		overwrites
 	}
 
-	fn overview(&mut self, ui: &mut egui::Ui, state: &State, channel: &Channel) {
+	fn overview(&mut self, ui: &mut egui::Ui, state: &State, channel: Option<&Channel>) {
 		if self.kind == Kind::Create {
 			dialog::label(ui, "channel-menu-overview-channel-type");
 			let create_choices = [
@@ -1391,11 +1483,7 @@ impl Dialog {
 					model::Patch::Value(id) => Some(id),
 					model::Patch::Null => None,
 					model::Patch::Absent => {
-						if channel.kind == 4 {
-							Some(channel.id)
-						} else {
-							channel.parent_id
-						}
+						channel.and_then(|c| if c.kind == 4 { Some(c.id) } else { c.parent_id })
 					}
 				};
 				let selected_text = current_parent.and_then(|id| state.channel(id)).map_or_else(
@@ -1427,9 +1515,11 @@ impl Dialog {
 				ui.add_space(6.0);
 			}
 		}
+		let is_category_target = channel.is_some_and(|c| c.kind == 4);
 		let label = dialog::label(
 			ui,
-			if self.kind == Kind::CreateCategory || (channel.kind == 4 && self.kind != Kind::Create)
+			if self.kind == Kind::CreateCategory
+				|| (is_category_target && self.kind != Kind::Create)
 			{
 				"channel-menu-overview-category-name"
 			} else {
@@ -1565,6 +1655,7 @@ impl Dialog {
 			}
 		}
 		if self.kind == Kind::Edit
+			&& let Some(channel) = channel
 			&& let Some(voice) = &mut self.draft.voice
 		{
 			ui.add_space(14.0);
@@ -1634,7 +1725,10 @@ impl Dialog {
 			);
 			ui.radio_value(&mut voice.video_quality, 2, "720p");
 		}
-		if self.kind == Kind::Edit && matches!(channel.kind, 0 | 5) {
+		if self.kind == Kind::Edit
+			&& let Some(channel) = channel
+			&& matches!(channel.kind, 0 | 5)
+		{
 			ui.add_space(14.0);
 			let label = dialog::label(ui, "channel-menu-overview-topic");
 			let topic = dialog::input(
@@ -1695,7 +1789,10 @@ impl Dialog {
 				}
 			}
 		}
-		if self.kind == Kind::Edit && matches!(channel.kind, 0 | 2 | 5 | 13) {
+		if self.kind == Kind::Edit
+			&& let Some(channel) = channel
+			&& matches!(channel.kind, 0 | 2 | 5 | 13)
+		{
 			ui.add_space(14.0);
 			dialog::label(ui, "channel-menu-overview-slowmode");
 			crate::forum_settings::slowmode(ui, "slowmode", &mut self.draft.slowmode);
@@ -1986,7 +2083,7 @@ impl Dialog {
 			Page::Overview => {
 				design::page_title(ui, "channel-menu-editor-overview");
 				ui.add_enabled_ui(can_delete, |ui| {
-					self.overview(ui, state, channel);
+					self.overview(ui, state, Some(channel));
 					if matches!(channel.kind, 15 | 16) {
 						self.forum
 							.show(ui, state, self.guild, &mut self.draft, avatars);
@@ -2407,7 +2504,7 @@ mod tests {
 					events,
 					..Default::default()
 				},
-				|ui| dialog.overview(ui, state, channel),
+				|ui| dialog.overview(ui, state, Some(channel)),
 			);
 			let mut text = vec![];
 			for shape in &output.shapes {
@@ -3374,5 +3471,161 @@ mod tests {
 				}
 			}
 		}
+	}
+
+	#[test]
+	fn create_channel_and_category_open_in_empty_guild_with_guild_permission() {
+		let run = |ctx: &egui::Context,
+		           menu: &mut ChannelMenu,
+		           state: &mut State,
+		           guild: Id,
+		           avatars: &mut crate::avatars::Avatars,
+		           events: Vec<egui::Event>|
+		 -> (Vec<Command>, Vec<(String, egui::Rect)>) {
+			let mut commands = Vec::new();
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(800.0, 700.0),
+					)),
+					focused: true,
+					events,
+					..Default::default()
+				},
+				|ui| {
+					menu.show(ui.ctx(), state, Some(guild), avatars, &mut commands);
+				},
+			);
+			let mut labels = Vec::new();
+			for shape in &output.shapes {
+				crate::test_ui::visual_text(&shape.shape, &mut labels);
+			}
+			output.drop_without_applying_deltas();
+			(commands, labels)
+		};
+		let click = |pos: egui::Pos2| {
+			vec![
+				egui::Event::PointerMoved(pos),
+				egui::Event::PointerButton {
+					pos,
+					button: egui::PointerButton::Primary,
+					pressed: true,
+					modifiers: egui::Modifiers::NONE,
+				},
+				egui::Event::PointerButton {
+					pos,
+					button: egui::PointerButton::Primary,
+					pressed: false,
+					modifiers: egui::Modifiers::NONE,
+				},
+			]
+		};
+
+		let mut state = test_support::demo_state();
+		let guild = state.guilds[0].id;
+		state.channels.retain(|c| c.guild != Some(guild));
+		let mut permissions = test_support::permission_snapshot(&state);
+		for g in &mut permissions.guilds {
+			if g.id == guild {
+				g.owner = state.user.as_ref().map(|u| u.id);
+			}
+		}
+		state.permissions.replace(permissions).unwrap();
+		assert!(state.can_manage_guild_channels(guild));
+
+		let ctx = egui::Context::default();
+		design::apply(&ctx);
+		let mut menu = ChannelMenu::default();
+		let mut avatars = crate::avatars::Avatars::default();
+		menu.open_create_channel(&state, guild);
+		run(&ctx, &mut menu, &mut state, guild, &mut avatars, vec![]);
+		assert!(
+			menu.is_open(),
+			"Create Channel dialog must open even with 0 channels"
+		);
+		menu.dialog.as_mut().unwrap().draft.name = "welcome".into();
+		let (_, labels) = run(&ctx, &mut menu, &mut state, guild, &mut avatars, vec![]);
+		let submit_pos = labels
+			.iter()
+			.rev()
+			.find(|(text, _)| text == "Create Channel")
+			.expect("Create Channel button")
+			.1
+			.center();
+		let (commands, _) = run(
+			&ctx,
+			&mut menu,
+			&mut state,
+			guild,
+			&mut avatars,
+			click(submit_pos),
+		);
+		assert!(
+			commands.iter().any(|cmd| matches!(
+				cmd,
+				Command::ChannelAction {
+					guild: g,
+					channel: Id(0),
+					action: Action::Create {
+						name,
+						parent: model::Patch::Null,
+						..
+					},
+					..
+				} if *g == guild && name == "welcome"
+			)),
+			"submitting Create Channel in empty guild must emit Command::ChannelAction (got {} commands)",
+			commands.len()
+		);
+
+		let mut state = test_support::demo_state();
+		state.channels.retain(|c| c.guild != Some(guild));
+		let mut permissions = test_support::permission_snapshot(&state);
+		for g in &mut permissions.guilds {
+			if g.id == guild {
+				g.owner = state.user.as_ref().map(|u| u.id);
+			}
+		}
+		state.permissions.replace(permissions).unwrap();
+		let ctx2 = egui::Context::default();
+		design::apply(&ctx2);
+		let mut menu = ChannelMenu::default();
+		menu.open_create_category(&state, guild);
+		run(&ctx2, &mut menu, &mut state, guild, &mut avatars, vec![]);
+		assert!(
+			menu.is_open(),
+			"Create Category dialog must open even with 0 channels"
+		);
+		menu.dialog.as_mut().unwrap().draft.name = "General".into();
+		let (_, labels) = run(&ctx2, &mut menu, &mut state, guild, &mut avatars, vec![]);
+		let submit_pos = labels
+			.iter()
+			.rev()
+			.find(|(text, _)| text == "Create Category")
+			.expect("Create Category button")
+			.1
+			.center();
+		let (commands, _) = run(
+			&ctx2,
+			&mut menu,
+			&mut state,
+			guild,
+			&mut avatars,
+			click(submit_pos),
+		);
+		assert!(
+			commands.iter().any(|cmd| matches!(
+				cmd,
+				Command::ChannelAction {
+					guild: g,
+					channel: Id(0),
+					action: Action::CreateCategory { name },
+					..
+				} if *g == guild && name == "General"
+			)),
+			"submitting Create Category in empty guild must emit Command::ChannelAction (got {} commands)",
+			commands.len()
+		);
 	}
 }

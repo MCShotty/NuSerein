@@ -301,7 +301,7 @@ impl Settings {
 					.iter()
 					.any(|row| row.kind == effect.kind)
 					&& effect.message.chars().count() <= 150
-					&& !effect.message.chars().any(char::is_control)
+					&& !effect.message.chars().any(|c| c.is_control() && c != '\n')
 					&& match effect.kind {
 						1 => self.trigger != 6 && effect.channel.is_none() && effect.duration == 0,
 						2 => {

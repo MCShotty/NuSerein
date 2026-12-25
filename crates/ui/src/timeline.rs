@@ -2863,6 +2863,12 @@ impl TimelineView {
 			}
 			let restored = state.selected.and_then(|id| state.reading(id));
 			let following = restored.is_none_or(|cursor| cursor.message.is_none());
+			let mut audio = std::mem::take(&mut self.audio);
+			if audio.active.is_some() {
+				audio.stop();
+			} else {
+				audio.command = None;
+			}
 			*self = Self {
 				extension_actions: self.extension_actions.clone(),
 				quick_reactions: self.quick_reactions,
@@ -2870,6 +2876,8 @@ impl TimelineView {
 				compact_messages: self.compact_messages,
 				hide_media_links: self.hide_media_links,
 				instant_scrolling: self.instant_scrolling,
+				appearance: self.appearance,
+				applied_appearance: self.appearance,
 				suppressed_deleted_highlight: std::mem::take(
 					&mut self.suppressed_deleted_highlight,
 				),
@@ -2881,6 +2889,7 @@ impl TimelineView {
 					download.spoilers.clear();
 					download
 				},
+				audio,
 				inline_edit_enabled: self.inline_edit_enabled,
 				inline_edit_keybinds: self.inline_edit_keybinds.clone(),
 				// Posters survive the switch so idle stages repaint from cache.
@@ -3111,8 +3120,10 @@ impl TimelineView {
 				.collect();
 			self.heights
 				.retain(|id, _| row_ids.binary_search(id).is_ok());
-			self.suppressed_deleted_highlight
-				.retain(|id| row_ids.binary_search(id).is_ok());
+			if self.suppressed_deleted_highlight.len() > 256 {
+				self.suppressed_deleted_highlight
+					.retain(|id| row_ids.binary_search(id).is_ok());
+			}
 			self.formatted
 				.retain(|id| display_message(state, id).is_some() || starter_id == Some(id));
 			self.toolbar = self

@@ -1898,16 +1898,20 @@ fn viewer_with_mode(
 ) -> Option<Id> {
 	let mut current = current;
 	// Both bindings are consumed so a single gesture never steps twice.
-	let (previous, next) = ui.ctx().input_mut(|input| {
-		let mut pressed = |first, second| {
-			let a = input.consume_key(egui::Modifiers::NONE, first);
-			let b = input.consume_key(egui::Modifiers::NONE, second);
-			a || b
-		};
-		(
-			pressed(egui::Key::ArrowLeft, egui::Key::A),
-			pressed(egui::Key::ArrowRight, egui::Key::D),
-		)
+	let (previous, next, zoom_in, zoom_out, zoom_reset) = ui.ctx().input_mut(|input| {
+		let previous = input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)
+			|| input.consume_key(egui::Modifiers::NONE, egui::Key::A);
+		let next = input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)
+			|| input.consume_key(egui::Modifiers::NONE, egui::Key::D);
+		let zoom_in = input.consume_key(egui::Modifiers::NONE, egui::Key::Plus)
+			|| input.consume_key(egui::Modifiers::NONE, egui::Key::Equals)
+			|| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Plus)
+			|| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Equals);
+		let zoom_out = input.consume_key(egui::Modifiers::NONE, egui::Key::Minus)
+			|| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Minus);
+		let zoom_reset = input.consume_key(egui::Modifiers::NONE, egui::Key::Num0)
+			|| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Num0);
+		(previous, next, zoom_in, zoom_out, zoom_reset)
 	});
 	if previous != next {
 		current = gallery_step(attachments, current, previous, is_embed)?;
@@ -1984,6 +1988,15 @@ fn viewer_with_mode(
 			let fitted = (original * scale).max(egui::vec2(1.0, 1.0));
 			let image_rect = Rect::from_center_size(stage.center(), fitted);
 			let max_zoom = (4096.0 / fitted.max_elem()).clamp(1.0, 8.0);
+			if zoom_reset {
+				zoom = 1.0;
+				pan = egui::Vec2::ZERO;
+			} else if zoom_in != zoom_out {
+				let step = if zoom_in { 1.25 } else { 0.8 };
+				let next = (zoom * step).clamp(1.0, max_zoom);
+				pan *= next / zoom;
+				zoom = next;
+			}
 			if let Some(pointer) = ui.input(|i| i.pointer.hover_pos())
 				&& stage.contains(pointer)
 			{
@@ -2121,6 +2134,29 @@ fn viewer_with_mode(
 							download.embed_request = Some((attachment.media.clone(), false));
 						} else {
 							download.request = Some(attachment.clone());
+						}
+					}
+					if ui
+						.add_enabled_ui(idle, |ui| {
+							glass_button(
+								ui,
+								Icon::Copy,
+								40.0,
+								&crate::i18n::translate("attachments-media-menu-copy-image"),
+							)
+						})
+						.inner
+						.on_disabled_hover_text(crate::i18n::translate_if_key(if demo {
+							"attachments-media-menu-unavailable-for-synthetic-attachments"
+						} else {
+							"attachments-media-menu-a-media-transfer-is-already-active"
+						}))
+						.clicked()
+					{
+						if is_embed || attachment.id == Id(0) {
+							download.embed_request = Some((attachment.media.clone(), true));
+						} else {
+							download.copy_request = Some(attachment.clone());
 						}
 					}
 				},
@@ -2354,7 +2390,9 @@ fn viewer_with_mode(
 				close = true;
 			}
 		});
-	let result = (!close && !overlay.should_close()).then_some(current);
+	// The shared link confirmation is drawn before the timeline. Leave the image
+	// overlay when opening an external URL so that confirmation remains visible.
+	let result = (!close && !overlay.should_close() && opening.is_none()).then_some(current);
 	ui.ctx().data_mut(|data| {
 		if result == Some(attachment.id) {
 			data.insert_temp(zoom_id, (current, zoom, pan));

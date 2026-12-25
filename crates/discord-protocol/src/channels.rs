@@ -69,7 +69,9 @@ pub(crate) fn lossy_timestamp<'de, D: serde::Deserializer<'de>>(
 	}))
 }
 
-fn patch_lossy_timestamp<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Patch<i128>, D::Error> {
+pub(crate) fn patch_lossy_timestamp<'de, D: serde::Deserializer<'de>>(
+	d: D,
+) -> Result<Patch<i128>, D::Error> {
 	let raw = Option::<String>::deserialize(d)?;
 	Ok(match raw {
 		None => Patch::Null,
@@ -112,6 +114,12 @@ pub fn pins_update(bytes: &[u8]) -> Result<model::ChannelPatch, crate::DecodeErr
 	})
 }
 
+pub(crate) fn bounded_channel_name(name: String) -> String {
+	let mut bounded: String = name.chars().filter(|c| !c.is_control()).take(128).collect();
+	bounded.shrink_to_fit();
+	bounded
+}
+
 pub(crate) fn bounded_topic(topic: String) -> Option<String> {
 	if topic.trim().is_empty() {
 		return None;
@@ -152,6 +160,13 @@ impl ChannelDto {
 			.take(64)
 			.map(UserDto::into_model)
 			.collect();
+		let name = bounded_channel_name(self.name.unwrap_or_else(|| {
+			recipients
+				.iter()
+				.map(|u| u.name.as_str())
+				.collect::<Vec<_>>()
+				.join(", ")
+		}));
 		Channel {
 			icon: self.icon.filter(|hash| model::valid_avatar_hash(hash)),
 			last_message: self.last_message_id,
@@ -159,13 +174,7 @@ impl ChannelDto {
 			guild: self.guild_id,
 			parent_id: self.parent_id,
 			position: self.position,
-			name: self.name.unwrap_or_else(|| {
-				recipients
-					.iter()
-					.map(|u| u.name.as_str())
-					.collect::<Vec<_>>()
-					.join(", ")
-			}),
+			name,
 			topic: self.topic.and_then(bounded_topic),
 			rate_limit_per_user: self.rate_limit_per_user.min(model::MAX_SLOWMODE_SECONDS),
 			user_limit: self.user_limit.min(model::MAX_USER_LIMIT),
@@ -234,13 +243,13 @@ pub struct ChannelPatchDto {
 	#[serde(default)]
 	pub applied_tags: Patch<forum::AppliedTags>,
 	#[serde(default)]
-	pub default_reaction_emoji: Option<forum::DefaultReaction>,
+	pub default_reaction_emoji: Patch<forum::DefaultReaction>,
 	#[serde(default)]
-	pub default_forum_layout: Option<u8>,
+	pub default_forum_layout: Patch<u8>,
 	#[serde(default)]
-	pub default_sort_order: Option<u8>,
+	pub default_sort_order: Patch<u8>,
 	#[serde(default)]
-	pub default_tag_setting: Option<String>,
+	pub default_tag_setting: Patch<String>,
 }
 
 impl ChannelPatchDto {
@@ -311,7 +320,11 @@ impl ChannelPatchDto {
 			},
 			last_message: self.last_message_id,
 			id: self.id,
-			name: self.name,
+			name: match self.name {
+				Patch::Value(name) => Patch::Value(bounded_channel_name(name)),
+				Patch::Null => Patch::Null,
+				Patch::Absent => Patch::Absent,
+			},
 			topic: match self.topic {
 				Patch::Value(topic) => bounded_topic(topic).map_or(Patch::Null, Patch::Value),
 				Patch::Null => Patch::Null,
@@ -336,7 +349,7 @@ impl ChannelPatchDto {
 				self.available_tags,
 				self.applied_tags,
 				&self.flags,
-				forum::Defaults {
+				forum::PatchedDefaults {
 					reaction: self.default_reaction_emoji,
 					layout: self.default_forum_layout,
 					sort: self.default_sort_order,

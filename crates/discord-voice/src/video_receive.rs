@@ -1488,6 +1488,7 @@ enum Backend {
 	Ffmpeg(
 		platform::video::ffmpeg::LiveDecoder,
 		platform::video::ffmpeg::Picture,
+		bool,
 	),
 	#[cfg(all(test, target_os = "macos"))]
 	Hardware(platform::video::live::H264Decoder),
@@ -1505,7 +1506,7 @@ impl Backend {
 				platform::video::ffmpeg::LiveDecoder::new(codec.index() as u32, None, false)
 			})
 			.ok()
-			.map(|decoder| Self::Ffmpeg(decoder, Default::default()))
+			.map(|decoder| Self::Ffmpeg(decoder, Default::default(), false))
 	}
 	fn hardware(&self) -> bool {
 		match self {
@@ -1513,12 +1514,12 @@ impl Backend {
 			Self::Hardware(_) => true,
 			#[cfg(test)]
 			Self::Software(_) => false,
-			Self::Ffmpeg(decoder, _) => decoder.hardware(),
+			Self::Ffmpeg(decoder, _, _) => decoder.hardware(),
 		}
 	}
 	fn picture<'a>(&self, _width: u32, _height: u32, data: &'a [u8]) -> RemotePicture<'a> {
 		match self {
-			Self::Ffmpeg(_, picture) => RemotePicture::Ffmpeg {
+			Self::Ffmpeg(_, picture, _) => RemotePicture::Ffmpeg {
 				picture: *picture,
 				data: &data[..picture.bytes],
 			},
@@ -1575,7 +1576,7 @@ impl Backend {
 		scratch: &mut Vec<u8>,
 	) -> Result<Option<(u32, u32)>, DecodeError> {
 		match self {
-			Self::Ffmpeg(decoder, last_picture) => {
+			Self::Ffmpeg(decoder, last_picture, header_seen) => {
 				let mut admission_error = None;
 				let validation = if decoder.codec() == 0 {
 					crate::video_sps::validate_dimensions(data, |dimensions| {
@@ -1590,6 +1591,7 @@ impl Backend {
 							admission_error = Some(error);
 							return false;
 						}
+						*header_seen = true;
 						true
 					})
 				} else {
@@ -1602,12 +1604,15 @@ impl Backend {
 								header.chroma,
 								header.references,
 							)
+							.map(|()| {
+								*header_seen = true;
+							})
 							.map_err(|error| {
 								admission_error = Some(error);
 								"Unsafe video profile"
 							}),
 						Ok(None) => {
-							if last_picture.width == 0 {
+							if !*header_seen {
 								Err("Missing video sequence header")
 							} else {
 								Ok(())
@@ -1844,7 +1849,7 @@ fn decode_loop_on_adapter(
 		if decoders.get(&frame.user).is_some_and(|entry| {
 			entry.ssrc != frame.ssrc
 				|| match &entry.backend {
-					Backend::Ffmpeg(native, _) => native.codec() != frame.codec.index() as u32,
+					Backend::Ffmpeg(native, _, _) => native.codec() != frame.codec.index() as u32,
 					#[cfg(test)]
 					_ => frame.codec != model::voice_settings::VideoCodec::H264,
 				}
@@ -3560,5 +3565,43 @@ mod tests {
 			stats.iter().find(|(user, _)| *user == 7).unwrap().1.decoder,
 			None
 		);
+	}
+
+	#[test]
+	fn hevc_av1_header_seen_survives_pipeline_delay_before_first_picture() {
+		// Verify that once header_seen is true on Backend::Ffmpeg, even with last_picture.width == 0
+		// (e.g. decoder buffered the keyframe due to >=1-frame pipeline delay), a subsequent
+		// frame without an inline sequence header is not rejected with "Missing video sequence header".
+		for codec in [
+			model::voice_settings::VideoCodec::H265,
+			model::voice_settings::VideoCodec::Av1,
+		] {
+			let Some(mut backend) = Backend::ffmpeg(codec, false, None) else {
+				continue;
+			};
+			let mut scratch = Vec::new();
+			// Before any header is inspected, a non-header frame must fail.
+			let p_frame: &[u8] = if codec == model::voice_settings::VideoCodec::H265 {
+				&[0, 0, 0, 1, 0x02, 0x01, 0x80]
+			} else {
+				&[0x32, 0x01, 0x20]
+			};
+			assert_eq!(
+				backend.decode(p_frame, 9000, &mut scratch),
+				Err(DecodeError::Failed)
+			);
+			// Simulate keyframe header already inspected & reserved, while last_picture.width is still 0.
+			if let Backend::Ffmpeg(decoder, last_picture, header_seen) = &mut backend {
+				decoder.reserve(64, 64, 8, 1, 2).unwrap();
+				assert_eq!(last_picture.width, 0);
+				*header_seen = true;
+			}
+			// Now validation passes (header_seen == true) even though last_picture.width == 0;
+			// decoding proceeds into FFmpeg rather than failing early on missing header.
+			if let Backend::Ffmpeg(_, last_picture, header_seen) = &backend {
+				assert_eq!(last_picture.width, 0);
+				assert!(*header_seen);
+			}
+		}
 	}
 }

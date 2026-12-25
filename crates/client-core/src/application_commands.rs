@@ -101,7 +101,13 @@ impl State {
 		{
 			return false;
 		}
-		if command.nsfw && !channel.nsfw {
+		let is_nsfw = channel.nsfw
+			|| (matches!(channel.kind, 10..=12)
+				&& channel
+					.parent_id
+					.and_then(|id| self.channel(id))
+					.is_some_and(|parent| parent.guild == channel.guild && parent.nsfw));
+		if command.nsfw && !is_nsfw {
 			return false;
 		}
 		if command.guild_id.is_some() && command.guild_id != channel.guild

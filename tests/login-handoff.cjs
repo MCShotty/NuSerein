@@ -5,13 +5,15 @@ const fs = require('node:fs');
 const source = fs.readFileSync('crates/platform/src/login-handoff.js', 'utf8').replace('__SEREIN_LOGIN_CAPABILITY__', 'SYNTHETIC_CAPABILITY:');
 function setup(origin = 'https://discord.com') {
   const messages = [];
+  let now = 0;
+  let fetchCalls = 0;
   class XHR { open() {} setRequestHeader() {} }
-  const context = { location: {origin, href: origin + '/login'}, XMLHttpRequest: XHR, Headers, Request, URL, Date, WeakMap };
+  const context = { location: {origin, href: origin + '/login'}, XMLHttpRequest: XHR, Headers, Request, URL, Date: { now: () => now }, WeakMap };
   context.window = context; context.top = context;
   context.ipc = {postMessage: value => messages.push(value)};
-  context.fetch = () => Promise.resolve();
+  context.fetch = () => { fetchCalls += 1; return Promise.resolve(); };
   vm.runInNewContext(source, context);
-  return {context, messages};
+  return {context, messages, expire: () => now = 600001, fetchCalls: () => fetchCalls};
 }
 {
   const {context, messages} = setup();
@@ -20,23 +22,56 @@ function setup(origin = 'https://discord.com') {
   xhr.setRequestHeader('Authorization', 'SYNTHETIC_OTHER_ORIGIN');
   assert.equal(messages.length, 0);
   xhr.open('GET', '/api/v10/users/@me');
-  xhr.setRequestHeader('Authorization', 'x'.repeat(2049));
+  for (const invalid of ['x'.repeat(2049), 'short', 'Bearer SYNTHETIC_TOKEN', '\u00e9'.repeat(20), 'SYNTHETIC\x01CONTROL']) {
+    xhr.setRequestHeader('Authorization', invalid);
+  }
   assert.equal(messages.length, 0);
   xhr.setRequestHeader('Authorization', 'SYNTHETIC_SESSION_MARKER');
-  xhr.setRequestHeader('Authorization', 'SYNTHETIC_DUPLICATE_MARKER');
+  xhr.setRequestHeader('Authorization', 'SYNTHETIC_SESSION_MARKER');
   assert.deepEqual(messages, ['SYNTHETIC_CAPABILITY:SYNTHETIC_SESSION_MARKER']);
+  // Distinct non-session header followed by a later valid session token can redeliver within the cap.
+  xhr.setRequestHeader('Authorization', 'SYNTHETIC_UPDATED_MARKER');
+  assert.deepEqual(messages, [
+    'SYNTHETIC_CAPABILITY:SYNTHETIC_SESSION_MARKER',
+    'SYNTHETIC_CAPABILITY:SYNTHETIC_UPDATED_MARKER',
+  ]);
+  for (let i = 0; i < 16; i += 1) {
+    xhr.setRequestHeader('Authorization', `SYNTHETIC_BOUNDED_${String(i).padStart(4, '0')}`);
+  }
+  assert.equal(messages.length, 8);
 }
 {
-  const {context, messages} = setup();
+  const {context, messages, fetchCalls} = setup();
   context.fetch('https://discord.com/api/v10/users/@me', {headers:{authorization:'SYNTHETIC_FETCH_MARKER'}});
   assert.deepEqual(messages, ['SYNTHETIC_CAPABILITY:SYNTHETIC_FETCH_MARKER']);
+  const request = new Request('https://discord.com/api/v10/users/@me', {
+    headers: { authorization: 'SYNTHETIC_REQUEST_MARKER' },
+  });
+  context.fetch(request);
+  assert.deepEqual(messages, [
+    'SYNTHETIC_CAPABILITY:SYNTHETIC_FETCH_MARKER',
+    'SYNTHETIC_CAPABILITY:SYNTHETIC_REQUEST_MARKER',
+  ]);
+  // Malformed Headers input or missing/throwing IPC must never break Discord's fetch call.
+  const before = fetchCalls();
+  context.fetch('https://discord.com/api/v10/users/@me', { headers: [['Bad Header\nName', 'value']] });
+  assert.equal(fetchCalls(), before + 1);
+  context.ipc = undefined;
+  context.fetch('https://discord.com/api/v10/users/@me', { headers: { authorization: 'SYNTHETIC_NO_IPC_MARKER' } });
+  assert.equal(fetchCalls(), before + 2);
+}
+{
+  const {context, messages, expire} = setup();
+  expire();
+  context.fetch('https://discord.com/api/v10/users/@me', {headers:{authorization:'SYNTHETIC_EXPIRED_MARKER'}});
+  assert.equal(messages.length, 0);
 }
 {
   const {context, messages} = setup('https://evil.test');
   context.fetch('https://discord.com/api/v10/users/@me', {headers:{authorization:'SYNTHETIC_FETCH_MARKER'}});
   assert.equal(messages.length, 0);
 }
-console.log('Authentication handoff: origin, byte cap, one-shot and fetch/XHR checks passed (synthetic only).');
+console.log('Authentication handoff: origin, ASCII/byte cap, bounded redelivery, Request/error safety and fetch/XHR checks passed (synthetic only).');
 
 
 // WebKit6 does not identify the sender frame in its script-message callback.
@@ -76,6 +111,13 @@ function linuxSetup({ origin = 'https://discord.com', frame = false } = {}) {
   assert.equal(context.ipc, ipc);
   assert.equal(Object.getOwnPropertyDescriptor(context, 'ipc').configurable, false);
   assert.equal(Object.getOwnPropertyDescriptor(context, '__serein_login_take_' + linuxCapability.slice(0, -1)).writable, false);
+  // Non-ASCII and control-character headers via XHR must be rejected before touching the Linux bridge latch.
+  const xhr = new context.XMLHttpRequest();
+  xhr.open('GET', '/api/v10/users/@me');
+  xhr.setRequestHeader('Authorization', '\u00e9'.repeat(20));
+  xhr.setRequestHeader('Authorization', 'SYNTHETIC\x07CONTROL');
+  assert.equal(messages.length, 0);
+  assert.equal(take(), null);
   context.fetch('/api/v10/users/@me', { headers: { authorization: 'SYNTHETIC_LINUX_SESSION' } });
   assert.deepEqual(messages, [true]);
   assert.equal(take(), linuxCapability + 'SYNTHETIC_LINUX_SESSION');

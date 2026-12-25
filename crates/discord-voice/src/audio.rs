@@ -174,12 +174,20 @@ impl Default for Gate {
 	}
 }
 impl Gate {
+	#[cfg(test)]
 	fn check_input_open(&self, revision: u64) -> Result<(), &'static str> {
+		self.check_input_open_mode(revision, true)
+	}
+	fn check_input_open_mode(
+		&self,
+		revision: u64,
+		require_enabled: bool,
+	) -> Result<(), &'static str> {
 		// Device opening precedes acknowledgement; requiring is_ready here would
 		// prevent the worker from ever priming the first transport-ready revision.
 		if self.stopped.load(Ordering::Acquire)
 			|| !self.ready.load(Ordering::Acquire)
-			|| !self.input_enabled.load(Ordering::Acquire)
+			|| (require_enabled && !self.input_enabled.load(Ordering::Acquire))
 			|| self.revision.load(Ordering::Acquire) != revision
 		{
 			Err("Call changed before microphone could open")
@@ -555,7 +563,7 @@ impl Audio {
 								let status = speech
 									.as_ref()
 									.map_or(SpeechStatus::Fallback, lavasr::Controller::status);
-								if matches!(status, SpeechStatus::Warming | SpeechStatus::Active) {
+								if status == SpeechStatus::Active {
 									continue;
 								}
 								let duration = echo.fallback_capture(&mut frame, start.is_some());
@@ -981,10 +989,27 @@ fn open_input_stream(
 	gate: &Arc<Gate>,
 	revision: u64,
 ) -> Result<(cpal::Stream, rtrb::Consumer<CapturedFrame>, Option<String>), &'static str> {
-	gate.check_input_open(revision)?;
+	open_input_stream_inner(host, settings, gate, revision, true)
+}
+fn open_input_stream_for_recording(
+	host: &cpal::Host,
+	settings: &Devices,
+	gate: &Arc<Gate>,
+	revision: u64,
+) -> Result<(cpal::Stream, rtrb::Consumer<CapturedFrame>, Option<String>), &'static str> {
+	open_input_stream_inner(host, settings, gate, revision, false)
+}
+fn open_input_stream_inner(
+	host: &cpal::Host,
+	settings: &Devices,
+	gate: &Arc<Gate>,
+	revision: u64,
+	require_enabled: bool,
+) -> Result<(cpal::Stream, rtrb::Consumer<CapturedFrame>, Option<String>), &'static str> {
+	gate.check_input_open_mode(revision, require_enabled)?;
 	#[cfg(target_os = "macos")]
 	permission_macos::authorize(gate, revision)?;
-	gate.check_input_open(revision)?;
+	gate.check_input_open_mode(revision, require_enabled)?;
 	#[cfg(target_os = "linux")]
 	let host_id = host.id();
 	let ((stream, input_read), opened_input_id) = open_device_with_fallback(
@@ -992,7 +1017,7 @@ fn open_input_stream(
 		settings.input.as_deref(),
 		true,
 		false,
-		|| gate.check_input_open(revision),
+		|| gate.check_input_open_mode(revision, require_enabled),
 		|input| {
 			let input_config = config(input, true)?;
 			let stream_config = input_config.config();
@@ -1008,7 +1033,7 @@ fn open_input_stream(
 			};
 			let (input_write, input_read) = rtrb::RingBuffer::new(8);
 			let capture = Capture::new(input_config.sample_rate(), input_write);
-			gate.check_input_open(revision)?;
+			gate.check_input_open_mode(revision, require_enabled)?;
 			let stream = match input_config.sample_format() {
 				cpal::SampleFormat::F32 => {
 					input_stream::<f32>(input, &stream_config, capture, gate.clone(), revision)
@@ -1024,11 +1049,11 @@ fn open_input_stream(
 				}
 				_ => Err("Microphone sample format is not supported"),
 			}?;
-			gate.check_input_open(revision)?;
+			gate.check_input_open_mode(revision, require_enabled)?;
 			stream
 				.play()
 				.map_err(|_| "Could not start microphone; check system microphone permission")?;
-			gate.check_input_open(revision)?;
+			gate.check_input_open_mode(revision, require_enabled)?;
 			Ok((stream, input_read))
 		},
 	)?;
@@ -1619,6 +1644,12 @@ mod tests {
 				_ => gate.input_enabled.store(false, Ordering::Release),
 			}
 			assert!(gate.check_input_open(revision).is_err());
+			// Voice-message recording opens the mic even when PTT (input_enabled) is unheld,
+			// while still honoring stop/unready/revision cancellations.
+			assert_eq!(
+				gate.check_input_open_mode(revision, false).is_ok(),
+				change == 3
+			);
 		}
 	}
 

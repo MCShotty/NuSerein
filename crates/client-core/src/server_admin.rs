@@ -470,7 +470,7 @@ impl State {
 		self.guild(guild).is_some()
 			&& self
 				.permissions
-				.effective(guild, metadata, user.id, Some(&[]), Self::permission_time())
+				.effective(Id(0), metadata, user.id, Some(&[]), Self::permission_time())
 				.is_some_and(|value| value & bits == bits)
 	}
 	pub fn can_open_emoji_settings(&self, guild: Id) -> bool {

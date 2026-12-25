@@ -135,7 +135,10 @@ impl State {
 		filter: MentionsFilter,
 	) -> Option<Command> {
 		let filter_changed = filter != self.inbox.filter;
+		let write_pending =
+			self.inbox.loading && self.inbox.operation.as_ref().is_some_and(Action::write);
 		if !self.can_load_mentions()
+			|| write_pending
 			|| (self.inbox.loading && !filter_changed)
 			|| (!filter_changed
 				&& before.is_some_and(|before| {
@@ -150,6 +153,9 @@ impl State {
 			loading: true,
 			before,
 			filter,
+			saved: std::mem::take(&mut self.inbox.saved),
+			saved_loaded: self.inbox.saved_loaded,
+			stale: self.inbox.stale,
 			unread_previews: std::mem::take(&mut self.inbox.unread_previews),
 			preview_order: std::mem::take(&mut self.inbox.preview_order),
 			preview_loading: self.inbox.preview_loading,
@@ -161,6 +167,40 @@ impl State {
 			filter,
 			request: self.inbox.request,
 		})
+	}
+	pub(crate) fn prune_unread_previews_channels(
+		&mut self,
+		removed: &std::collections::BTreeSet<Id>,
+	) {
+		self.inbox
+			.unread_previews
+			.retain(|channel, _| !removed.contains(channel));
+		self.inbox
+			.preview_order
+			.retain(|channel| !removed.contains(channel));
+		if self
+			.inbox
+			.preview_loading
+			.is_some_and(|(channel, _)| removed.contains(&channel))
+		{
+			self.inbox.preview_loading = None;
+		}
+	}
+	pub(crate) fn prune_unread_previews_messages(&mut self, channel: Id, ids: &[Id]) {
+		if let Some(preview) = self.inbox.unread_previews.get_mut(&channel) {
+			preview.messages.retain(|m| !ids.contains(&m.id));
+		}
+	}
+	pub(crate) fn invalidate_unread_preview_message(&mut self, channel: Id, id: Id) {
+		if self
+			.inbox
+			.unread_previews
+			.get(&channel)
+			.is_some_and(|preview| preview.messages.iter().any(|m| m.id == id))
+		{
+			self.inbox.unread_previews.remove(&channel);
+			self.inbox.preview_order.retain(|c| *c != channel);
+		}
 	}
 	pub fn request_unread_preview(&mut self, channel: Id) -> Option<Command> {
 		if !self.can_load_mentions()

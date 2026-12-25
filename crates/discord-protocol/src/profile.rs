@@ -105,7 +105,7 @@ struct ProfileDto {
 	mutual_friends: Small<UserDto, 50>,
 	/// Unofficial, observed in the official client: the profile is private to this viewer
 	/// (Profile Privacy), so the service withheld bio, status, badges and similar details.
-	#[serde(default)]
+	#[serde(default, deserialize_with = "crate::lossy::null_default")]
 	private: bool,
 }
 #[derive(Deserialize)]
@@ -334,6 +334,7 @@ struct Member {
 #[derive(Deserialize)]
 struct Badge {
 	id: String,
+	#[serde(default, deserialize_with = "crate::lossy::null_default")]
 	description: String,
 	#[serde(default)]
 	icon: Option<String>,
@@ -342,10 +343,10 @@ struct Badge {
 struct Connection {
 	#[serde(rename = "type")]
 	kind: String,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "crate::lossy::null_default")]
 	id: String,
 	name: String,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "crate::lossy::null_default")]
 	verified: bool,
 	#[serde(default)]
 	metadata: Option<std::collections::BTreeMap<String, serde_json::Value>>,
@@ -959,5 +960,16 @@ mod tests {
 			.unwrap()
 			.limited
 		);
+		let nullable = json!({
+			"user": {"id": "1", "username": "User"},
+			"user_profile": {},
+			"private": null,
+			"badges": [{"id": "staff", "description": null}],
+			"connected_accounts": [{"type": "github", "id": null, "name": "octo", "verified": null}]
+		});
+		let decoded = decode_profile(nullable.to_string().as_bytes(), None, false).unwrap();
+		assert!(!decoded.private);
+		assert_eq!(decoded.badges.len(), 1);
+		assert_eq!(decoded.connections.len(), 1);
 	}
 }

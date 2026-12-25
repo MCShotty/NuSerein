@@ -248,7 +248,9 @@ pub(crate) fn move_to_category(
 #[derive(Default)]
 pub(super) struct Cache {
 	key: Option<CacheKey>,
+	dm_filter: String,
 	rows: Vec<CachedRow>,
+	row_offsets: Vec<f32>,
 	mention_counts: BTreeMap<Id, u32>,
 	mute_expiry: Option<std::time::SystemTime>,
 	pending_scroll_offset: Option<f32>,
@@ -256,6 +258,33 @@ pub(super) struct Cache {
 impl Cache {
 	pub(super) fn invalidate(&mut self) {
 		self.key = None;
+	}
+	fn rebuild_offsets(&mut self, state: &State, dm_list: bool) {
+		let base_height = if dm_list { 44.0 } else { 34.0 };
+		self.row_offsets.clear();
+		let count = self.rows.len().max(usize::from(dm_list));
+		self.row_offsets.reserve(count + 1);
+		let mut y = 0.0_f32;
+		self.row_offsets.push(y);
+		if self.rows.is_empty() && dm_list {
+			y += base_height;
+			self.row_offsets.push(y);
+			return;
+		}
+		for row in &self.rows {
+			let height = match *row {
+				CachedRow::Channel(idx, ..) if !dm_list => state
+					.channels
+					.get(idx)
+					.filter(|c| {
+						matches!(c.kind, 2 | 13) && state.voice_channel_status(c.id).is_some()
+					})
+					.map_or(base_height, |_| 52.0),
+				_ => base_height,
+			};
+			y += height;
+			self.row_offsets.push(y);
+		}
 	}
 }
 
@@ -615,7 +644,14 @@ impl MessagingUi {
 			channels_len: state.channels.len(),
 			voice_roster_len: state.voice.roster.len(),
 		};
-		if self.channel_cache.key != Some(key) {
+		let dm_list = self.guild.is_none();
+		let dm_filter_trimmed = if dm_list {
+			self.dm_filter.trim().to_lowercase()
+		} else {
+			String::new()
+		};
+		if self.channel_cache.key != Some(key) || self.channel_cache.dm_filter != dm_filter_trimmed
+		{
 			self.channel_cache.mute_expiry = state.next_mute_deadline();
 			self.channel_cache.mention_counts = state.channel_mention_counts();
 			let categories: BTreeSet<_> = state
@@ -658,6 +694,38 @@ impl MessagingUi {
 				self.show_hidden_channels,
 				false,
 			);
+			if dm_list && !dm_filter_trimmed.is_empty() {
+				channel_rows.retain(|row| match row {
+					Row::Channel(channel, ..) => {
+						state
+							.conversation_name(channel)
+							.to_lowercase()
+							.contains(&dm_filter_trimmed)
+							|| channel.name.to_lowercase().contains(&dm_filter_trimmed)
+							|| channel.recipients.iter().any(|user| {
+								user.name.to_lowercase().contains(&dm_filter_trimmed)
+									|| state
+										.user_display_name(user)
+										.to_lowercase()
+										.contains(&dm_filter_trimmed)
+									|| user.username.as_deref().is_some_and(|u| {
+										u.to_lowercase().contains(&dm_filter_trimmed)
+									})
+							})
+					}
+					_ => true,
+				});
+				let mut index = 0;
+				while index < channel_rows.len() {
+					if matches!(channel_rows[index], Row::Heading(..))
+						&& !matches!(channel_rows.get(index + 1), Some(Row::Channel(..)))
+					{
+						channel_rows.remove(index);
+					} else {
+						index += 1;
+					}
+				}
+			}
 			if hide_muted {
 				channel_rows.retain(|row| {
 					!matches!(row, Row::Channel(channel, ..) if Some(channel.id) != state.selected
@@ -717,8 +785,12 @@ impl MessagingUi {
 						.map(CachedRow::Participant),
 				})
 				.collect();
+			self.channel_cache.dm_filter = dm_filter_trimmed;
 			self.channel_cache.key = Some(key);
 		}
+		// Keep variable voice-status heights (52px vs 34px) accurate even if status updates
+		// arrive between channel-list revisions.
+		self.channel_cache.rebuild_offsets(state, dm_list);
 		if let Some(until) = self
 			.channel_cache
 			.mute_expiry
@@ -728,7 +800,6 @@ impl MessagingUi {
 		}
 		let colors = design::palette(ui);
 		let mut selected = None;
-		let dm_list = self.guild.is_none();
 		let row_height = if dm_list { 44.0 } else { 34.0 };
 		let row_count = self.channel_cache.rows.len().max(usize::from(dm_list));
 		let previous_spacing = ui.spacing().item_spacing.y;
@@ -756,7 +827,13 @@ impl MessagingUi {
 				ui.label(RichText::new(language.text("no-conversations")).color(colors.muted));
 				return;
 			}
-			let rows_total_height = (row_height * row_count as f32).max(0.0);
+			let rows_total_height = self
+				.channel_cache
+				.row_offsets
+				.last()
+				.copied()
+				.unwrap_or(0.0)
+				.max(0.0);
 			ui.set_height(header_height + rows_total_height);
 
 			let rows_viewport_min = (viewport.min.y - header_height).max(0.0);
@@ -764,18 +841,18 @@ impl MessagingUi {
 			let (min_row, max_row) = if row_count == 0 || rows_viewport_max <= 0.0 {
 				(0, 0)
 			} else {
-				let mut min_row = (rows_viewport_min / row_height).floor() as usize;
-				let mut max_row = (rows_viewport_max / row_height).ceil() as usize + 1;
-				if max_row > row_count {
-					let diff = max_row.saturating_sub(min_row);
-					max_row = row_count;
-					min_row = row_count.saturating_sub(diff);
-				}
+				let offsets = &self.channel_cache.row_offsets;
+				let min_row = offsets[1..]
+					.partition_point(|&bottom| bottom <= rows_viewport_min)
+					.min(row_count);
+				let max_row =
+					(offsets[..row_count].partition_point(|&top| top < rows_viewport_max) + 1)
+						.min(row_count);
 				(min_row, max_row)
 			};
 
-			let y_min = top_y + header_height + min_row as f32 * row_height;
-			let y_max = top_y + header_height + max_row as f32 * row_height;
+			let y_min = top_y + header_height + self.channel_cache.row_offsets[min_row];
+			let y_max = top_y + header_height + self.channel_cache.row_offsets[max_row];
 			let rect = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), y_min..=y_max);
 			ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
 				ui.skip_ahead_auto_ids(min_row);
@@ -1088,12 +1165,35 @@ impl MessagingUi {
 								);
 							}
 							// Unread badges and access marks must not share the gear's hit box.
+							let has_draft = !active
+								&& state
+									.drafts
+									.get(&channel.id)
+									.is_some_and(|draft| !draft.trim().is_empty());
+							let can_quick_close_dm = dm_list
+								&& channel.guild.is_none()
+								&& channel.kind == 1 && !state
+								.user_action_pending() && (state.demo
+								|| (state.gateway_connected
+									&& state.auth == client_core::auth::AuthState::Authenticated));
+							let dm_close_hot = can_quick_close_dm
+								&& settings_row.width() >= 116.0
+								&& (ui.rect_contains_pointer(settings_row)
+									|| ui.memory(|m| {
+										m.has_focus(response.id)
+											|| m.has_focus(
+												response.id.with("dm-quick-close").with(0usize),
+											)
+									}));
 							let mut row = row;
 							row.max.x -= crate::channel_menu::ChannelMenu::settings_lane(
 								state,
 								channel.id,
 								row.width(),
 							);
+							if dm_close_hot {
+								row.max.x -= 26.0;
+							}
 							let name_color = channel_marks::tint(
 								&colors,
 								access,
@@ -1127,9 +1227,11 @@ impl MessagingUi {
 								.map_or(if count > 0 { 34.0 } else { 0.0 }, |label| {
 									label.size().x + 12.0
 								});
-							let trailing = badge_width
-								+ if external.is_some() { 30.0 } else { 0.0 }
-								+ channel_marks::trailing(access);
+							let draft_width = if has_draft { 18.0 } else { 0.0 };
+							let trailing =
+								badge_width
+									+ draft_width + if external.is_some() { 30.0 } else { 0.0 }
+									+ channel_marks::trailing(access);
 							let content = egui::Rect::from_min_max(
 								egui::pos2(
 									row.left() + 8.0 + if nested { 14.0 } else { 0.0 },
@@ -1416,15 +1518,33 @@ impl MessagingUi {
 									},
 								);
 							}
+							if has_draft {
+								let draft_center = row.right_center()
+									- egui::vec2(
+										10.0 + lane
+											+ badge_width + if external.is_some() { 30.0 } else { 0.0 },
+										0.0,
+									);
+								crate::icons::paint(
+									ui.painter(),
+									crate::icons::Icon::Pencil,
+									egui::Rect::from_center_size(
+										draft_center,
+										egui::Vec2::splat(12.0),
+									),
+									colors.muted,
+								);
+							}
 							if let Some(glyph) = glyph {
 								channel_marks::paint(ui.painter(), access, row, glyph, name_color);
 							}
 							let response = response.on_hover_text_with(|| {
 								format!(
-									"{} · {}{}{}{}",
+									"{} · {}{}{}{}{}",
 									channel.name,
 									crate::i18n::translate_if_key(kind_label(channel.kind)),
 									channel_marks::label(access),
+									if has_draft { " · Unsaved draft" } else { "" },
 									if state.channel_in_custom_list(channel.id) == Some(false) {
 										" · Outside your saved channel list; temporarily visible"
 									} else {
@@ -1461,6 +1581,38 @@ impl MessagingUi {
 									),
 								)
 							});
+							let mut dm_close_clicked = false;
+							if can_quick_close_dm && settings_row.width() >= 116.0 {
+								let close_rect = egui::Rect::from_center_size(
+									settings_row.right_center() - egui::vec2(14.0, 0.0),
+									egui::Vec2::splat(22.0),
+								);
+								let mut control = ui.new_child(
+									egui::UiBuilder::new()
+										.scope_id(response.id.with("dm-quick-close"))
+										.max_rect(close_rect)
+										.layout(egui::Layout::left_to_right(egui::Align::Center)),
+								);
+								let control_id = control.next_auto_id();
+								if !ui.rect_contains_pointer(settings_row)
+									&& !ui.memory(|m| {
+										m.has_focus(response.id) || m.has_focus(control_id)
+									}) {
+									control.set_opacity(0.0);
+								}
+								if crate::icons::button(
+									&mut control,
+									crate::icons::Icon::Close,
+									22.0,
+									&crate::i18n::translate("user-menu-contents-close-dm"),
+								)
+								.clicked()
+								{
+									dm_close_clicked = true;
+									self.user_action =
+										Some(crate::user_menu::Action::CloseDm(channel.id));
+								}
+							}
 							if channel.kind == 1
 								&& let Some(user) = channel.recipients.first()
 							{
@@ -1494,7 +1646,7 @@ impl MessagingUi {
 							if enabled {
 								self.preload.conversation(&response, || Some(channel.id));
 							}
-							if enabled && response.clicked() {
+							if enabled && response.clicked() && !dm_close_clicked {
 								selected = Some(channel.id);
 							}
 							if !enabled
@@ -1606,6 +1758,7 @@ impl MessagingUi {
 			let offscreen = offscreen_unread_targets(
 				state,
 				&self.channel_cache.rows,
+				&self.channel_cache.row_offsets,
 				&self.channel_cache.mention_counts,
 				header_height,
 				row_height,
@@ -1620,9 +1773,14 @@ impl MessagingUi {
 					mentions,
 					("sidebar-jump-above", self.guild),
 				) {
-				self.channel_cache.pending_scroll_offset = Some(
-					(header_height + target_row as f32 * row_height - row_height * 0.5).max(0.0),
-				);
+				let row_top = self
+					.channel_cache
+					.row_offsets
+					.get(target_row)
+					.copied()
+					.unwrap_or(target_row as f32 * row_height);
+				self.channel_cache.pending_scroll_offset =
+					Some((header_height + row_top - row_height * 0.5).max(0.0));
 				ui.ctx().request_repaint();
 			}
 			if let Some((target_row, mentions)) = offscreen.below
@@ -1634,9 +1792,14 @@ impl MessagingUi {
 					("sidebar-jump-below", self.guild),
 				) {
 				let max_offset = (output.content_size.y - viewport_h).max(0.0);
-				let target_y = (header_height + target_row as f32 * row_height - viewport_h
-					+ row_height * 2.0)
-					.clamp(0.0, max_offset);
+				let row_bottom = self
+					.channel_cache
+					.row_offsets
+					.get(target_row + 1)
+					.copied()
+					.unwrap_or((target_row + 1) as f32 * row_height);
+				let target_y =
+					(header_height + row_bottom - viewport_h + row_height).clamp(0.0, max_offset);
 				self.channel_cache.pending_scroll_offset = Some(target_y);
 				ui.ctx().request_repaint();
 			}
@@ -1652,9 +1815,11 @@ struct OffscreenTargets {
 	below: Option<(usize, bool)>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn offscreen_unread_targets(
 	state: &State,
 	rows: &[CachedRow],
+	row_offsets: &[f32],
 	mention_counts: &BTreeMap<Id, u32>,
 	rows_offset: f32,
 	row_height: f32,
@@ -1690,8 +1855,13 @@ fn offscreen_unread_targets(
 		if !has_unread {
 			continue;
 		}
-		let top = rows_offset + index as f32 * row_height;
-		let bottom = top + row_height;
+		let (top, bottom) = match (row_offsets.get(index), row_offsets.get(index + 1)) {
+			(Some(&y0), Some(&y1)) => (rows_offset + y0, rows_offset + y1),
+			_ => {
+				let top = rows_offset + index as f32 * row_height;
+				(top, top + row_height)
+			}
+		};
 		if bottom <= scroll_y + 2.0 {
 			if has_mention {
 				above_mention = Some(index);
@@ -1980,7 +2150,9 @@ mod tests {
 		let key = view.channel_cache.key;
 		let rows = view.channel_cache.rows.as_ptr();
 		assert!(!view.channel_cache.rows.is_empty());
-		for id in 1_000_000..1_000_010 {
+		// Ordinary guild messages from other users (odd ids) reuse cached channel rows;
+		// own messages (even ids) implicitly acknowledge and intentionally advance revisions.
+		for id in (1_000_001..1_000_020).step_by(2) {
 			state.apply(client_core::Envelope {
 				generation: state.generation,
 				event: client_core::Event::Message(test_support::message(id, selected)),
@@ -3875,23 +4047,75 @@ mod tests {
 			}),
 		});
 
-		let targets =
-			offscreen_unread_targets(&state, &rows, &mention_counts, 0.0, 32.0, 200.0, 200.0);
+		let uniform_offsets: Vec<f32> = (0..=rows.len()).map(|i| i as f32 * 32.0).collect();
+		let targets = offscreen_unread_targets(
+			&state,
+			&rows,
+			&uniform_offsets,
+			&mention_counts,
+			0.0,
+			32.0,
+			200.0,
+			200.0,
+		);
 		assert_eq!(targets.above, Some((2, true)));
 		assert_eq!(targets.below, Some((17, false)));
 
 		// With a 220px scrolling header above row 0, scroll_y=200 keeps row 0..2 inside the
 		// viewport (top=220..284), while row 17 remains offscreen below.
-		let shifted =
-			offscreen_unread_targets(&state, &rows, &mention_counts, 220.0, 32.0, 200.0, 200.0);
+		let shifted = offscreen_unread_targets(
+			&state,
+			&rows,
+			&uniform_offsets,
+			&mention_counts,
+			220.0,
+			32.0,
+			200.0,
+			200.0,
+		);
 		assert_eq!(shifted.above, None);
 		assert_eq!(shifted.below, Some((17, false)));
 
 		// Once scrolled past both the header and rows 0..2, row 2 becomes offscreen above.
-		let past_header =
-			offscreen_unread_targets(&state, &rows, &mention_counts, 220.0, 32.0, 420.0, 200.0);
+		let past_header = offscreen_unread_targets(
+			&state,
+			&rows,
+			&uniform_offsets,
+			&mention_counts,
+			220.0,
+			32.0,
+			420.0,
+			200.0,
+		);
 		assert_eq!(past_header.above, Some((2, true)));
 		assert_eq!(past_header.below, Some((17, false)));
+
+		// Variable-height rows (e.g. two 52px voice-status rows ahead of row 2) push row 2 down
+		// from y=64..96 to y=104..136, so scroll_y=110 keeps row 2 visible instead of marking it
+		// offscreen above.
+		let mut tall_offsets = Vec::with_capacity(rows.len() + 1);
+		let mut y = 0.0_f32;
+		tall_offsets.push(y);
+		for i in 0..rows.len() {
+			y += if i < 2 { 52.0 } else { 32.0 };
+			tall_offsets.push(y);
+		}
+		let tall_targets = offscreen_unread_targets(
+			&state,
+			&rows,
+			&tall_offsets,
+			&mention_counts,
+			0.0,
+			32.0,
+			110.0,
+			200.0,
+		);
+		assert_eq!(
+			tall_targets.above,
+			Some((1, false)),
+			"row 2 (y=104..136) stays visible while row 1 (y=52..104) is offscreen above"
+		);
+		assert_eq!(tall_targets.below, Some((17, false)));
 	}
 
 	#[test]
@@ -4011,5 +4235,44 @@ mod tests {
 			scrolled.iter().any(|(text, _)| text == "extra-channel-25"),
 			"scrolling past the server shortcuts should reveal lower channels: {scrolled:?}"
 		);
+	}
+
+	#[test]
+	fn variable_height_virtualization_tracks_voice_channel_status_rows() {
+		let mut state = test_support::demo_state();
+		let guild = state.guilds[0].id;
+		let voice_id = state
+			.channels
+			.iter()
+			.find(|c| c.guild == Some(guild) && c.kind == 2)
+			.map(|c| c.id)
+			.expect("demo voice channel");
+		let voice_idx = state.channel_index(voice_id).unwrap();
+		let text_idx = state
+			.channels
+			.iter()
+			.position(|c| c.guild == Some(guild) && c.kind == 0)
+			.expect("demo text channel");
+		let mut cache = Cache {
+			rows: vec![
+				CachedRow::Channel(voice_idx, Slot::Tree, false),
+				CachedRow::Channel(text_idx, Slot::Tree, false),
+			],
+			..Default::default()
+		};
+		cache.rebuild_offsets(&state, false);
+		let before_total = *cache.row_offsets.last().unwrap();
+		assert_eq!(cache.row_offsets.len(), 3);
+		state.apply(client_core::Envelope {
+			generation: state.generation,
+			event: client_core::Event::Voice(client_core::voice::Event::ChannelStatus {
+				guild,
+				channel: voice_id,
+				status: Some("Raid night".into()),
+			}),
+		});
+		cache.rebuild_offsets(&state, false);
+		assert_eq!(cache.row_offsets, vec![0.0, 52.0, 86.0]);
+		assert!(cache.row_offsets.last().unwrap() >= &before_total);
 	}
 }

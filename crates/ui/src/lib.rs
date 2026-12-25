@@ -400,6 +400,9 @@ pub struct MessagingUi {
 	rail_cache: notifications::RailCache,
 	composer_layout: composer_text::Layout,
 	channel_cache: categories::Cache,
+	dm_filter: String,
+	member_filter: String,
+	incoming_calls_shown_inline: bool,
 	channel_move: Option<(Id, client_core::channel_actions::Action)>,
 	search: search::SearchUi,
 	settings: settings::Settings,
@@ -1234,22 +1237,29 @@ impl MessagingUi {
 
 	/// Returns focused-window mute/deafen presses that were not claimed by a native global hotkey.
 	pub fn voice_toggle_pressed(&self, ctx: &egui::Context, global_mask: u8) -> u8 {
-		if !ctx.input(|input| input.focused) {
+		if self.keybind_capture.is_some() || !ctx.input(|input| input.focused) {
 			return 0;
 		}
 		let wants_kb = ctx.egui_wants_keyboard_input();
+		let allowed_during_input = |chord: &model::KeyChord| {
+			!wants_kb
+				|| model::keybinds::is_mouse_button(&chord.key)
+				|| chord.modifiers
+					& (model::keybinds::PRIMARY | model::keybinds::CTRL | model::keybinds::ALT)
+					!= 0
+		};
 		ctx.input_mut(|input| {
 			let mut toggles = 0;
 			let mute_chord = self.keybinds.chord(model::KeybindAction::ToggleMute);
 			if global_mask & 1 == 0
-				&& (!wants_kb || model::keybinds::is_mouse_button(&mute_chord.key))
+				&& allowed_during_input(mute_chord)
 				&& crate::keybinds::pressed(input, mute_chord)
 			{
 				toggles |= 1;
 			}
 			let deafen_chord = self.keybinds.chord(model::KeybindAction::ToggleDeafen);
 			if global_mask & 2 == 0
-				&& (!wants_kb || model::keybinds::is_mouse_button(&deafen_chord.key))
+				&& allowed_during_input(deafen_chord)
 				&& crate::keybinds::pressed(input, deafen_chord)
 			{
 				toggles |= 2;
@@ -1970,6 +1980,94 @@ mod gif_favorite_tests;
 mod composer_tests {
 	use super::*;
 	use client_core::MAX_CONTENT;
+
+	#[test]
+	fn voice_toggle_pressed_allows_modifier_chords_during_text_input_and_blocks_during_capture() {
+		let ctx = egui::Context::default();
+		let mut view = MessagingUi::default();
+		let mut draft = String::new();
+		// Focus a TextEdit so ctx.egui_wants_keyboard_input() becomes true.
+		let output = ctx.run_ui(
+			egui::RawInput {
+				focused: true,
+				..Default::default()
+			},
+			|ui| {
+				let edit = ui.text_edit_singleline(&mut draft);
+				edit.request_focus();
+			},
+		);
+		output.drop_without_applying_deltas();
+
+		let press_mute = egui::RawInput {
+			focused: true,
+			events: vec![egui::Event::Key {
+				key: egui::Key::M,
+				physical_key: None,
+				pressed: true,
+				repeat: false,
+				modifiers: egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+			}],
+			..Default::default()
+		};
+		let mut toggled = 0;
+		let output = ctx.run_ui(press_mute.clone(), |ui| {
+			let _ = ui.text_edit_singleline(&mut draft);
+			toggled = view.voice_toggle_pressed(ui.ctx(), 0);
+		});
+		output.drop_without_applying_deltas();
+		assert_eq!(
+			toggled, 1,
+			"Ctrl/Cmd+Shift+M must toggle mute even while a text input has focus"
+		);
+
+		view.keybind_capture = Some(model::KeybindAction::PushToTalk);
+		let mut toggled_during_capture = 0;
+		let output = ctx.run_ui(press_mute, |ui| {
+			toggled_during_capture = view.voice_toggle_pressed(ui.ctx(), 0);
+		});
+		output.drop_without_applying_deltas();
+		assert_eq!(
+			toggled_during_capture, 0,
+			"voice_toggle_pressed must not fire while capturing a keybind"
+		);
+	}
+
+	#[test]
+	fn custom_status_dialog_renders_in_compact_mode_when_opened_from_profile() {
+		let ctx = egui::Context::default();
+		design::apply(&ctx);
+		ctx.all_styles_mut(|style| style.animation_time = 0.0);
+		let mut state = test_support::demo_state();
+		let mut view = MessagingUi::default();
+		view.open_custom_status_editor();
+		let run = |view: &mut MessagingUi, state: &mut State| {
+			ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(480.0, 700.0),
+					)),
+					focused: true,
+					..Default::default()
+				},
+				|ui| {
+					let _ = view.show(ui, state);
+				},
+			)
+		};
+		run(&mut view, &mut state).drop_without_applying_deltas();
+		let output = run(&mut view, &mut state);
+		let mut labels = Vec::new();
+		for shape in &output.shapes {
+			crate::test_ui::visual_text(&shape.shape, &mut labels);
+		}
+		output.drop_without_applying_deltas();
+		assert!(
+			labels.iter().any(|(text, _)| text == "Custom status"),
+			"Custom status dialog must render in compact mode without the sidebar visible: {labels:?}"
+		);
+	}
 
 	#[test]
 	fn notification_navigation_targets_the_message_and_updates_the_sidebar_without_acknowledging() {

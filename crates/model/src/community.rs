@@ -40,17 +40,17 @@ impl Recurrence {
 				.end
 				.is_none_or(|end| end > self.start && end <= 253_402_300_799)
 			&& self.frequency <= 3
-			&& (1..=2).contains(&self.interval)
+			&& self.interval >= 1
 			&& self.by_weekday.len() <= 7
 			&& self.by_weekday.iter().all(|d| *d <= 6)
-			&& self.by_n_weekday.len() <= 1
+			&& self.by_n_weekday.len() <= 35
 			&& self
 				.by_n_weekday
 				.iter()
 				.all(|d| (1..=5).contains(&d.n) && d.day <= 6)
-			&& self.by_month.len() <= 1
+			&& self.by_month.len() <= 12
 			&& self.by_month.iter().all(|m| (1..=12).contains(m))
-			&& self.by_month_day.len() <= 1
+			&& self.by_month_day.len() <= 31
 			&& self.by_month_day.iter().all(|d| (1..=31).contains(d))
 			&& self.by_year_day.len() <= 366
 			&& self.by_year_day.iter().all(|d| (1..=366).contains(d))

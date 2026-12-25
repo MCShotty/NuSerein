@@ -105,10 +105,20 @@ impl Limits {
 	}
 	pub fn deadline(&mut self, route: &Route) -> Result<Instant, Failure> {
 		let now = Instant::now();
+		let penalized_buckets: Vec<String> = self
+			.routes
+			.values()
+			.filter(|entry| entry.deadline > now)
+			.filter_map(|entry| entry.bucket.clone())
+			.collect();
 		self.routes.retain(|_, entry| {
 			entry.expires > now
 				|| entry.deadline > now
 				|| entry.in_flight.load(Ordering::Acquire) > 0
+				|| entry
+					.bucket
+					.as_ref()
+					.is_some_and(|bucket| penalized_buckets.contains(bucket))
 		});
 		if let Some(entry) = self.routes.get_mut(&route.key) {
 			self.next_order = self.next_order.wrapping_add(1);
@@ -189,6 +199,17 @@ impl Limits {
 		}
 		entry.deadline = entry.deadline.max(now + delay.unwrap_or_default());
 		entry.expires = entry.deadline.max(now + RETAIN);
+		let active_bucket = (entry.deadline > now)
+			.then(|| entry.bucket.clone())
+			.flatten();
+		let extended_expires = entry.expires;
+		if let Some(active_bucket) = active_bucket {
+			for other in self.routes.values_mut() {
+				if other.bucket.as_deref() == Some(active_bucket.as_str()) {
+					other.expires = other.expires.max(extended_expires);
+				}
+			}
+		}
 		Ok(())
 	}
 }
@@ -302,6 +323,36 @@ mod tests {
 		let first_penalized = Route::new(&Method::POST, "/channels/1/messages");
 		assert!(
 			limits.deadline(&first_penalized).unwrap() > Instant::now() + Duration::from_secs(55)
+		);
+	}
+	#[test]
+	fn sibling_route_in_penalized_bucket_survives_expiry_retention() {
+		let mut limits = Limits::default();
+		let route_a = Route::new(&Method::POST, "/channels/1/messages");
+		let route_b = Route::new(&Method::GET, "/channels/1/messages");
+		limits
+			.observe(&route_a, Some("shared"), None, false)
+			.unwrap();
+		limits
+			.observe(&route_b, Some("shared"), None, false)
+			.unwrap();
+		limits
+			.observe(
+				&route_a,
+				Some("shared"),
+				Some(Duration::from_secs(30)),
+				false,
+			)
+			.unwrap();
+		// Simulate route_b's own retention window elapsing while route_a's shared bucket
+		// penalty is active; retain must preserve route_b so it cannot bypass the penalty.
+		let past = Instant::now()
+			.checked_sub(Duration::from_secs(5))
+			.unwrap_or_else(Instant::now);
+		limits.routes.get_mut(&route_b.key).unwrap().expires = past;
+		assert!(
+			limits.deadline(&route_b).unwrap() > Instant::now() + Duration::from_secs(25),
+			"sibling route sharing an active penalized bucket must not bypass its penalty"
 		);
 	}
 }

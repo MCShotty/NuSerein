@@ -249,7 +249,9 @@ messages expose confirmed Publish. All of these keep the ordinary conversation d
 - The lists and conversation share one rounded surface beside the rail. Channel sidebar
   (240px default, resizable): 48px header with the server name, category eyebrows with chevrons,
   32px rows with `#`/speaker/forum/thread glyphs, `selected`/`hover` fills, unread edge pill,
-  mention badge; DM rows are 44px with 32px avatars. Forum rows open their post archive.
+  mention badge, and a subtle pencil indicator on inactive channels/DMs holding unsaved drafts;
+  DM rows are 44px with 32px avatars, an inline DM filter at the top of the list, and a hover/focus
+  `×` quick-close button on 1:1 DMs. Forum rows open their post archive.
   Account card at the bottom (`raised`, avatar with presence dot, name, status, settings gear).
   During a call, hovering the connection icon/title shows ping and voice-server details.
   Clicking or keyboard-activating it opens connection details and the opt-in Voice Debug view;
@@ -275,9 +277,11 @@ messages expose confirmed Publish. All of these keep the ordinary conversation d
   message bodies; the same visibility and bounded image cache rules apply. Draft mention pills
   resolve current server nicknames consistently with the picker and received messages, while the
   editor retains the original user-ID tokens for selection, copying, undo and sending.
-- Member list (240px): ONLINE/OFFLINE eyebrows with counts; group DMs show a localized
-  Members — N heading including the current account, updated with participant changes. 42px rows with
-  presence dots, custom status and hover fill; opens a Members window on narrow layouts.
+- Member list (240px): compact inline filter box for loaded members (nickname, display name or
+  username; resets on channel switch), ONLINE/OFFLINE eyebrows with counts; group DMs show a
+  localized Members — N heading including the current account, updated with participant changes.
+  42px rows with presence dots, custom status and hover fill; opens a Members window on narrow
+  layouts.
 
 Confirmed empty guild text, announcement and thread histories show a welcome above the
 composer: a circular channel-kind icon, a wrapped semibold channel heading and a short
@@ -329,13 +333,14 @@ native shortcut adapter; unsupported global bindings continue to work while Sere
 
 Voice follows Discord's call screens: a black stage with 80px participant avatars (DM calls,
 above the conversation) or 16:9 tiles with name badges (guild channels), a bottom control bar
-of dark pills (mute with settings chevron, camera, screen share, activities, soundboard, more)
+of dark pills (mute with settings chevron, camera, screen share, soundboard, more)
 and a red hang-up button, a green "In a call" badge in the header, mute/deafen toggles in the
-account card, and a "Voice Connected" panel above it while connected. Camera and screen
+account card, and a "Voice Connected" panel above it while connected. Incoming calls also
+surface in a top-level floating overlay when the inline DM banner is obscured (Settings, Server
+Settings, Browse Channels, Server Guide, Compact Navigation and Fullscreen). Camera and screen
 sharing depend on native capture and negotiated codec support; offline previews keep
-capture inert. Activities and soundboard remain disabled where unsupported.
-The soundboard pill opens a popup of bounded sound buttons and a volume slider; it is
-disabled outside server voice channels.
+capture inert. Soundboard remains disabled where unsupported (outside server voice channels);
+its pill opens a popup of bounded sound buttons and a volume slider. Activities are excluded.
 
 ## Verification notes
 

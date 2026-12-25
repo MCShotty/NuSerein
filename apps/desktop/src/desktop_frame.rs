@@ -869,6 +869,7 @@ impl Desktop {
 			}
 		}
 		if close_proceeding {
+			self.save_app_preferences(None, true);
 			self.downloads.cancel();
 			self.downloads.cancel_text_preview();
 		}
@@ -1757,7 +1758,9 @@ impl Desktop {
 		#[cfg(target_os = "windows")]
 		if self.window.is_decorated() != self.messaging.hide_title_bar {
 			self.window.set_decorations(self.messaging.hide_title_bar);
-			align_undecorated_surface(&self.window);
+			if !self.messaging.hide_title_bar {
+				align_undecorated_surface(&self.window);
+			}
 		}
 		#[cfg(target_os = "macos")]
 		if let Err(error) =
@@ -1770,7 +1773,7 @@ impl Desktop {
 			frame.set_traffic_lights_position(&ctx, egui::Rangef::new(0.0, title_bar_height), 12.0);
 		}
 		self.sync_customization(&ctx);
-		self.save_app_preferences();
+		self.save_app_preferences(Some(&ctx), false);
 		self.messaging.updates_save_failed = self.app_settings.state.failed;
 		self.save_reading_preferences(&ctx);
 		self.sync_own_presence(&ctx);

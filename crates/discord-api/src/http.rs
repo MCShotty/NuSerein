@@ -36,19 +36,37 @@ impl DiscordApi {
 
 	/// Credential-free client snapshot for Discord REST; authorization is added per request.
 	pub async fn rest_client(&self) -> Result<Client, Failure> {
-		let mut state = self.proxy.lock().await;
+		let mut state = {
+			let stopped = self.stop_signal.notified();
+			tokio::pin!(stopped);
+			stopped.as_mut().enable();
+			if self.stopped() {
+				return Err(Failure::Expired);
+			}
+			tokio::select! {
+				_ = &mut stopped => return Err(Failure::Expired),
+				state = self.proxy.lock() => state,
+			}
+		};
 		let route = loop {
+			let stopped = self.stop_signal.notified();
+			tokio::pin!(stopped);
+			stopped.as_mut().enable();
+			if self.stopped() {
+				return Err(Failure::Expired);
+			}
 			let current = state.receiver.borrow_and_update().clone();
 			if let Some(route) = current {
 				break route;
 			}
 			state.cached = None;
 			state.cached_upload = None;
-			state
-				.receiver
-				.changed()
-				.await
-				.map_err(|_| Failure::ProtocolAt("API proxy configuration unavailable"))?;
+			tokio::select! {
+				_ = &mut stopped => return Err(Failure::Expired),
+				changed = state.receiver.changed() => {
+					changed.map_err(|_| Failure::ProtocolAt("API proxy configuration unavailable"))?;
+				}
+			}
 		};
 		if let Some((previous, client)) = &state.cached
 			&& previous == &route
@@ -68,19 +86,37 @@ impl DiscordApi {
 
 	/// Credential-free upload client honoring the active proxy and None pause gate.
 	pub(crate) async fn upload_client(&self) -> Result<Client, Failure> {
-		let mut state = self.proxy.lock().await;
+		let mut state = {
+			let stopped = self.stop_signal.notified();
+			tokio::pin!(stopped);
+			stopped.as_mut().enable();
+			if self.stopped() {
+				return Err(Failure::Expired);
+			}
+			tokio::select! {
+				_ = &mut stopped => return Err(Failure::Expired),
+				state = self.proxy.lock() => state,
+			}
+		};
 		let route = loop {
+			let stopped = self.stop_signal.notified();
+			tokio::pin!(stopped);
+			stopped.as_mut().enable();
+			if self.stopped() {
+				return Err(Failure::Expired);
+			}
 			let current = state.receiver.borrow_and_update().clone();
 			if let Some(route) = current {
 				break route;
 			}
 			state.cached = None;
 			state.cached_upload = None;
-			state
-				.receiver
-				.changed()
-				.await
-				.map_err(|_| Failure::ProtocolAt("API proxy configuration unavailable"))?;
+			tokio::select! {
+				_ = &mut stopped => return Err(Failure::Expired),
+				changed = state.receiver.changed() => {
+					changed.map_err(|_| Failure::ProtocolAt("API proxy configuration unavailable"))?;
+				}
+			}
 		};
 		if let Some((previous, client)) = &state.cached_upload
 			&& previous == &route
@@ -311,11 +347,13 @@ impl DiscordApi {
 				None
 			};
 			let _permit = if speculative {
-				// A hover preload takes only spare capacity, so it never delays a click.
-				if self.requests.available_permits() <= FOREGROUND_PERMITS {
-					return Err(Failure::Capacity);
-				}
-				self.requests.try_acquire().map_err(|_| Failure::Capacity)?
+				// Atomically verify and reserve above FOREGROUND_PERMITS so concurrent preloads
+				// cannot consume foreground permits, then release the extra reserved permits.
+				let mut held = self
+					.requests
+					.try_acquire_many((FOREGROUND_PERMITS + 1) as u32)
+					.map_err(|_| Failure::Capacity)?;
+				held.split(1).ok_or(Failure::Capacity)?
 			} else {
 				self.request_permit(&self.requests, mfa_deadline).await?
 			};
@@ -347,12 +385,20 @@ impl DiscordApi {
 					.header(AUTHORIZATION, authorization)
 			});
 			if !replaying && let Some(reason) = reason.filter(|reason| !reason.is_empty()) {
-				let encoded: String = reason.bytes().map(|byte| format!("%{byte:02X}")).collect();
+				let mut encoded = String::with_capacity(reason.len());
+				for byte in reason.bytes() {
+					if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+						encoded.push(char::from(byte));
+					} else {
+						use std::fmt::Write;
+						let _ = write!(encoded, "%{byte:02X}");
+					}
+				}
 				let mut value = HeaderValue::from_str(&encoded).map_err(|_| Failure::Protocol)?;
 				value.set_sensitive(true);
 				request = request.header("x-audit-log-reason", value);
 			}
-			if let Some(retry) = retry {
+			if !replaying && let Some(retry) = retry {
 				if retry.expired() {
 					return Err(Failure::ProtocolAt(
 						"Verification expired; start the check again",
@@ -453,41 +499,66 @@ impl DiscordApi {
 			} else {
 				Failure::ResponseLimit
 			};
-			if response
+			let mut body_overflowed = response
 				.content_length()
-				.is_some_and(|n| n > body_limit as u64)
-			{
+				.is_some_and(|n| n > body_limit as u64);
+			let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(if body_overflowed {
+				0
+			} else {
+				response
+					.content_length()
+					.unwrap_or(0)
+					.min(body_limit as u64) as usize
+			}));
+			if !body_overflowed {
+				while let Some(chunk) = response.chunk().await.map_err(|_| {
+					if status == StatusCode::UNAUTHORIZED {
+						self.stop();
+						return Failure::Expired;
+					}
+					if write {
+						Failure::Ambiguous
+					} else {
+						Failure::Network
+					}
+				})? {
+					if bytes.len() + chunk.len() > body_limit {
+						body_overflowed = true;
+						break;
+					}
+					bytes.extend_from_slice(&chunk);
+				}
+			}
+			if body_overflowed {
 				if status == StatusCode::UNAUTHORIZED {
 					self.stop();
 					return Err(Failure::Expired);
 				}
-				return Err(overflow);
-			}
-			let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(
-				response
-					.content_length()
-					.unwrap_or(0)
-					.min(body_limit as u64) as usize,
-			));
-			while let Some(chunk) = response.chunk().await.map_err(|_| {
-				if status == StatusCode::UNAUTHORIZED {
-					self.stop();
-					return Failure::Expired;
-				}
-				if write {
-					Failure::Ambiguous
-				} else {
-					Failure::Network
-				}
-			})? {
-				if bytes.len() + chunk.len() > body_limit {
-					if status == StatusCode::UNAUTHORIZED {
-						self.stop();
-						return Err(Failure::Expired);
+				if status == StatusCode::TOO_MANY_REQUESTS {
+					if cloudflare_block {
+						if on_stable {
+							self.move_to_test_host();
+							if idempotent {
+								continue;
+							}
+							return Err(Failure::RateLimited);
+						}
+						let delay = safe_delay(retry_header.or(reset).or(Some(60.0)))?;
+						self.cooldown
+							.lock()
+							.await
+							.observe(&route, None, Some(delay), true)?;
+						return Err(Failure::RateLimited);
 					}
-					return Err(overflow);
+					let delay = safe_delay(retry_header.or(reset))?;
+					self.cooldown.lock().await.observe(
+						&route,
+						bucket.as_deref(),
+						Some(delay),
+						global_header,
+					)?;
 				}
-				bytes.extend_from_slice(&chunk);
+				return Err(overflow);
 			}
 			let error =
 				(!status.is_success()).then(|| decode::<ErrorBody>(&bytes).unwrap_or_default());

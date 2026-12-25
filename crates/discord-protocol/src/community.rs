@@ -27,11 +27,20 @@ struct RecurrenceDto {
 	interval: u8,
 	#[serde(default, deserialize_with = "crate::lossy::opt_bounded_vec::<_, _, 7>")]
 	by_weekday: Option<Vec<u8>>,
-	#[serde(default, deserialize_with = "crate::lossy::opt_bounded_vec::<_, _, 1>")]
+	#[serde(
+		default,
+		deserialize_with = "crate::lossy::opt_bounded_vec::<_, _, 35>"
+	)]
 	by_n_weekday: Option<Vec<NWeekday>>,
-	#[serde(default, deserialize_with = "crate::lossy::opt_bounded_vec::<_, _, 1>")]
+	#[serde(
+		default,
+		deserialize_with = "crate::lossy::opt_bounded_vec::<_, _, 12>"
+	)]
 	by_month: Option<Vec<u8>>,
-	#[serde(default, deserialize_with = "crate::lossy::opt_bounded_vec::<_, _, 1>")]
+	#[serde(
+		default,
+		deserialize_with = "crate::lossy::opt_bounded_vec::<_, _, 31>"
+	)]
 	by_month_day: Option<Vec<u8>>,
 	#[serde(
 		default,
@@ -68,9 +77,9 @@ struct Metadata {
 struct EventDto {
 	#[serde(
 		default,
-		deserialize_with = "crate::lossy::bounded_vec::<_, _, MAX_EXCEPTIONS>"
+		deserialize_with = "crate::lossy::opt_bounded_vec::<_, _, MAX_EXCEPTIONS>"
 	)]
-	guild_scheduled_event_exceptions: Vec<ExceptionDto>,
+	guild_scheduled_event_exceptions: Option<Vec<ExceptionDto>>,
 	id: Id,
 	guild_id: Id,
 	#[serde(default)]
@@ -108,6 +117,7 @@ impl EventDto {
 			image: self.image.filter(|h| model::valid_avatar_hash(h)),
 			exceptions: self
 				.guild_scheduled_event_exceptions
+				.unwrap_or_default()
 				.into_iter()
 				.map(|e| e.model(self.id))
 				.collect::<Result<Vec<_>, _>>()?,
@@ -216,6 +226,7 @@ pub fn event_users(bytes: &[u8], event: Id) -> Result<Vec<EventUser>, &'static s
 struct ExceptionDto {
 	event_id: Id,
 	event_exception_id: Id,
+	#[serde(default, deserialize_with = "crate::lossy::null_default")]
 	is_canceled: bool,
 	#[serde(default)]
 	scheduled_start_time: Option<String>,
@@ -580,5 +591,31 @@ mod tests {
 		assert_eq!(users.len(), 1);
 		assert_eq!(users[0].user.id, Id(7));
 		assert_eq!(users[0].nick.as_deref(), Some("Captain Alex"));
+
+		let recurring = json!({
+			"id": "45",
+			"guild_id": "10",
+			"name": "Quarterly Townhall",
+			"scheduled_start_time": "2030-01-01T10:00:00Z",
+			"scheduled_end_time": "2030-01-01T11:00:00Z",
+			"privacy_level": 2,
+			"status": 1,
+			"entity_type": 3,
+			"entity_metadata": {"location": "Hall B"},
+			"guild_scheduled_event_exceptions": null,
+			"recurrence_rule": {
+				"start": "2030-01-01T10:00:00Z",
+				"frequency": 0,
+				"interval": 3,
+				"by_month": [1, 4, 7, 10],
+				"by_month_day": [1, 15]
+			}
+		})
+		.to_string();
+		let ev = event(recurring.as_bytes(), Id(10)).unwrap();
+		let rule = ev.draft.recurrence.as_ref().unwrap();
+		assert_eq!(rule.interval, 3);
+		assert_eq!(rule.by_month, vec![1, 4, 7, 10]);
+		assert_eq!(rule.by_month_day, vec![1, 15]);
 	}
 }

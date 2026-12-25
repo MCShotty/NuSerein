@@ -1230,4 +1230,38 @@ mod tests {
 			"hi <@42>č你!"
 		);
 	}
+
+	#[test]
+	fn crlf_and_bare_cr_keep_inline_mention_projection_aligned() {
+		let ctx = egui::Context::default();
+		let mut layout = super::Layout::default();
+		let mut avatars = crate::avatars::Avatars::default();
+		let text = "line1\r\n<@42> tail\r<@42>";
+		let mut glyphs = String::new();
+		ctx.run_ui(Default::default(), |ui| {
+			let galley = layout.galley(
+				ui,
+				text,
+				320.0,
+				&users(),
+				&[],
+				&[],
+				false,
+				&mut avatars,
+				true,
+			);
+			for row in &galley.rows {
+				for g in &row.glyphs {
+					glyphs.push(g.chr);
+				}
+			}
+		})
+		.drop_without_applying_deltas();
+		assert_eq!(layout.inlines.len(), 2);
+		assert!(
+			glyphs.contains("<@42>"),
+			"expanded glyphs missing mention: {glyphs:?}"
+		);
+		assert_eq!(glyphs.matches("<@42>").count(), 2);
+	}
 }

@@ -191,5 +191,13 @@ mod component_bounds {
 			)
 			.is_err()
 		);
+		let nullable: model::ComponentList = crate::decode(
+			r#"[{"type":1,"id":null,"disabled":null,"required":null,"spoiler":null,"options":null,"values":null,"components":[{"type":2,"label":"Go","disabled":null,"emoji":{"name":"👍","animated":null},"components":null}]}]"#.as_bytes(),
+		)
+		.unwrap();
+		assert!(nullable.0[0].required);
+		assert!(!nullable.0[0].disabled);
+		assert!(nullable.0[0].options.is_empty());
+		assert!(!nullable.0[0].components[0].emoji.as_ref().unwrap().animated);
 	}
 }

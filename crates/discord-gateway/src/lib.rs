@@ -294,6 +294,9 @@ impl Heartbeat {
 			.front()
 			.is_some_and(|(_, sent)| now.saturating_duration_since(*sent) >= interval)
 	}
+	fn expiry(&self, interval: Duration) -> Option<Instant> {
+		self.pending.front().map(|(_, sent)| *sent + interval)
+	}
 	fn collect(&mut self, writer: &outgoing::Outgoing, probe_requested: &mut Option<u64>) -> bool {
 		while let Some(receipt) = writer.take_heartbeat() {
 			if receipt.acknowledged {
@@ -410,20 +413,25 @@ fn jitter_ms(max: u64) -> u64 {
 
 // Explicit troubleshooting only. Each scope shares its budgets across reconnects.
 // Static labels never contain received event names, credentials, IDs or payloads.
-struct Diagnostics {
+pub(crate) struct Diagnostics {
 	scope: &'static str,
 	remaining: u8,
 	bytes: usize,
 }
+impl Default for Diagnostics {
+	fn default() -> Self {
+		Self::new("voice", false)
+	}
+}
 impl Diagnostics {
-	fn new(scope: &'static str, enabled: bool) -> Self {
+	pub(crate) fn new(scope: &'static str, enabled: bool) -> Self {
 		Self {
 			scope,
 			remaining: if enabled { 64 } else { 0 },
 			bytes: 8 * 1024,
 		}
 	}
-	fn record(&mut self, label: &'static str) {
+	pub(crate) fn record(&mut self, label: &'static str) {
 		self.record_to(label, &mut std::io::stderr());
 	}
 	fn record_to(&mut self, label: &'static str, writer: &mut impl std::io::Write) {
@@ -1911,9 +1919,20 @@ pub(crate) async fn run_observed_with_proxy(
 		}
 		// Once any part of a dispatch was admitted, replaying it could duplicate
 		// mutations. Revoke stale permissions and obtain a fresh snapshot instead.
+		let mut disconnected_sent = false;
 		loop {
 			let epoch = delivery.as_ref().map_or(0, |d| d.borrow().generation);
-			match emit(Event::Disconnected, epoch).and_then(|()| emit(Event::Resync, epoch)) {
+			if !disconnected_sent {
+				match emit(Event::Disconnected, epoch) {
+					Ok(()) => disconnected_sent = true,
+					Err(Failure::Busy) => {
+						sleep(Duration::from_millis(250)).await;
+						continue;
+					}
+					Err(failure) => return Err(failure),
+				}
+			}
+			match emit(Event::Resync, epoch) {
 				Ok(()) => break,
 				Err(Failure::Busy) => sleep(Duration::from_millis(250)).await,
 				Err(failure) => return Err(failure),
@@ -1951,6 +1970,50 @@ pub(crate) async fn run_observed_with_proxy(
 		}
 	}
 	result
+}
+async fn wait_connection_penalty(
+	limits: &Mutex<outgoing::Cooldowns>,
+	delivery: &mut Option<watch::Receiver<DeliveryState>>,
+	delivery_open: &mut bool,
+	delivery_epoch: u64,
+) -> Result<bool, Failure> {
+	let penalty = limits
+		.lock()
+		.map_err(|_| Failure::Network)?
+		.connection_until;
+	let Some(until) = penalty else {
+		return Ok(false);
+	};
+	loop {
+		if delivery.as_ref().is_some_and(|d| {
+			let state = *d.borrow();
+			state.blocked || state.generation != delivery_epoch
+		}) {
+			return Err(Failure::Busy);
+		}
+		if Instant::now() >= until {
+			break;
+		}
+		tokio::select! {
+			_ = tokio::time::sleep_until(until) => break,
+			changed = async {
+				match delivery.as_mut() {
+					Some(d) => d.changed().await,
+					None => std::future::pending().await,
+				}
+			}, if *delivery_open => {
+				if changed.is_err() {
+					*delivery_open = false;
+				}
+			}
+		}
+	}
+	if let Ok(mut guard) = limits.lock()
+		&& guard.connection_until == Some(until)
+	{
+		guard.connection_until = None;
+	}
+	Ok(true)
 }
 #[allow(clippy::too_many_arguments)]
 async fn run_observed_inner(
@@ -2036,7 +2099,9 @@ async fn run_observed_inner(
 	let mut was_ready = recovering;
 	let mut owner_id = None;
 	let mut attempt = 0;
-	let mut calls = voice::Calls::default();
+	let mut calls = voice::Calls::with_diagnostics(
+		std::env::var_os("SEREIN_VOICE_DIAGNOSTICS").as_deref() == Some(std::ffi::OsStr::new("1")),
+	);
 	// Survives RESUME: the service keeps delivering to lists subscribed before the drop.
 	let mut retired_lists: Vec<RetiredList> = Vec::new();
 	let mut inbox = channel_events::Inbox::default();
@@ -2051,14 +2116,9 @@ async fn run_observed_inner(
 	while was_ready || attempt < 12 {
 		let mut route_changed = false;
 		if attempt == 0 {
-			let penalty = limits
-				.lock()
-				.map_err(|_| Failure::Network)?
-				.connection_until
-				.take();
-			if let Some(until) = penalty {
-				tokio::time::sleep_until(until).await;
-			}
+			let _ =
+				wait_connection_penalty(&limits, &mut delivery, &mut delivery_open, delivery_epoch)
+					.await?;
 		}
 		if attempt > 0 {
 			roster_worker.fail(Failure::Network);
@@ -2070,13 +2130,9 @@ async fn run_observed_inner(
 			if was_ready || !awaiting_bootstrap {
 				emit(Event::Disconnected)?;
 			}
-			let penalty = limits
-				.lock()
-				.map_err(|_| Failure::Network)?
-				.connection_until
-				.take();
-			if let Some(until) = penalty {
-				tokio::time::sleep_until(until).await;
+			if wait_connection_penalty(&limits, &mut delivery, &mut delivery_open, delivery_epoch)
+				.await?
+			{
 				skip_backoff = true;
 			}
 			if !std::mem::take(&mut skip_backoff) {
@@ -2247,8 +2303,8 @@ async fn run_observed_inner(
 		{
 			return Err(failure);
 		}
-		if let Ok(Ok(Frame::Close(Some(close)))) = &hello {
-			let code = u16::from(close.code);
+		if let Ok(Ok(Frame::Close(close))) = &hello {
+			let code = close.as_ref().map_or(1006, |f| u16::from(f.code));
 			record(
 				if code == 4008 {
 					ConnectionReason::RateLimited
@@ -2323,22 +2379,56 @@ async fn run_observed_inner(
 			}
 		}
 		outgoing_activity.update_presence(&own_presence.borrow_and_update())?;
-		let handshake = if let (Some(session), Some(sequence)) = (&state.session, state.sequence) {
-			serde_json::json!({"op":6,"d":{"token":secret.expose(),"session_id":session.as_str(),"seq":sequence}})
-		} else {
-			// Normal-user Identify with the same browser fingerprint as REST; a mismatched or
-			// custom identity is what gets the account quarantined as spam.
-			let properties: serde_json::Value =
-				serde_json::from_str(&client_core::fingerprint::properties()).unwrap_or_default();
-			serde_json::json!({"op":2,"d":{"token":secret.expose(),"compress":false,"properties":properties,"presence":outgoing_activity.identify_presence()}})
+		let frame = {
+			#[derive(serde::Serialize)]
+			struct ResumeData<'a> {
+				token: &'a str,
+				session_id: &'a str,
+				seq: u64,
+			}
+			#[derive(serde::Serialize)]
+			struct IdentifyData<'a> {
+				token: &'a str,
+				compress: bool,
+				properties: serde_json::Value,
+				presence: serde_json::Value,
+			}
+			#[derive(serde::Serialize)]
+			struct HandshakeFrame<D> {
+				op: u8,
+				d: D,
+			}
+			let encoded = Zeroizing::new(
+				if let (Some(session), Some(sequence)) = (&state.session, state.sequence) {
+					serde_json::to_string(&HandshakeFrame {
+						op: 6,
+						d: ResumeData {
+							token: secret.expose(),
+							session_id: session.as_str(),
+							seq: sequence,
+						},
+					})
+				} else {
+					// Normal-user Identify with the same browser fingerprint as REST; a mismatched or
+					// custom identity is what gets the account quarantined as spam.
+					let properties: serde_json::Value =
+						serde_json::from_str(&client_core::fingerprint::properties())
+							.unwrap_or_default();
+					serde_json::to_string(&HandshakeFrame {
+						op: 2,
+						d: IdentifyData {
+							token: secret.expose(),
+							compress: false,
+							properties,
+							presence: outgoing_activity.identify_presence(),
+						},
+					})
+				}
+				.map_err(|_| Failure::Protocol)?,
+			);
+			Frame::Text(encoded.as_str().into())
 		};
-		let encoded = Zeroizing::new(handshake.to_string());
-		drop(handshake);
-		let handshake_write = timeout(
-			Duration::from_secs(10),
-			socket.send(Frame::Text(encoded.as_str().to_owned().into())),
-		)
-		.await;
+		let handshake_write = timeout(Duration::from_secs(10), socket.send(frame)).await;
 		if !matches!(handshake_write, Ok(Ok(()))) {
 			record(
 				if handshake_write.is_err() {
@@ -2379,7 +2469,10 @@ async fn run_observed_inner(
 		// these bounded batches, request a fresh sync rather than silently dropping it.
 		let mut replayed_presence = Vec::with_capacity(REPLAYED_PRESENCE_BATCHES);
 		let mut sent_members = false;
+		let mut members_send_retry: Option<Instant> = None;
 		let mut members_deadline: Option<Instant> = None;
+		let mut roster_retry_at: Option<Instant> = None;
+		let mut roster_synced = false;
 		let mut subscriptions_open = true;
 		let mut queries_open = true;
 		queries.reconnect(state.session.is_some());
@@ -2408,6 +2501,12 @@ async fn run_observed_inner(
 			if watches_open && member_watches.has_changed().unwrap_or(false) {
 				writer.clear_queries(queries.watch(&member_watches.borrow_and_update()));
 			}
+			if ready_at.is_some() && !roster_synced {
+				roster_synced = true;
+				if let Some(input) = roster_input.as_mut() {
+					roster_worker.update(*input.receive.borrow_and_update());
+				}
+			}
 			if !heartbeat.collect(&writer, &mut probe_requested) {
 				record(
 					ConnectionReason::LocalCapacity,
@@ -2418,6 +2517,7 @@ async fn run_observed_inner(
 				break;
 			}
 			let probe_deadline = heartbeat.probe_deadline(probe_requested);
+			let heartbeat_expiry = heartbeat.expiry(interval);
 			if writer.is_finished() {
 				record(
 					ConnectionReason::SocketWrite,
@@ -2500,7 +2600,12 @@ async fn run_observed_inner(
 					Err(_) => break,
 				}
 			}
-			if ready_at.is_some() && !sent_members && writer.optional_capacity(2) {
+			if ready_at.is_some()
+				&& !sent_members
+				&& members_send_retry.is_none_or(|at| Instant::now() >= at)
+				&& writer.optional_capacity(2)
+			{
+				let mut deferred_busy = false;
 				let subscription = subscriptions.borrow_and_update().clone();
 				if let Some(subscription) = subscription {
 					if subscription.list_id.len() > 32 {
@@ -2524,62 +2629,74 @@ async fn run_observed_inner(
 					});
 					if !guild_open {
 						let typing = subscription_packet(subscription.guild, true, None, false);
-						if !matches!(
-							timeout(Duration::from_secs(5), writer.send(typing)).await,
-							Ok(Ok(()))
-						) {
-							break;
+						match timeout(Duration::from_secs(5), writer.send(typing)).await {
+							Ok(Ok(())) => {}
+							Ok(Err(Failure::Busy)) => {
+								deferred_busy = true;
+							}
+							_ => break,
 						}
 					}
-					if !matches!(
-						timeout(Duration::from_secs(5), writer.send(ranges)).await,
-						Ok(Ok(()))
-					) {
-						break;
+					if !deferred_busy {
+						match timeout(Duration::from_secs(5), writer.send(ranges)).await {
+							Ok(Ok(())) => {}
+							Ok(Err(Failure::Busy)) => {
+								deferred_busy = true;
+							}
+							_ => break,
+						}
 					}
-					member_ticket = writer.subscription_ticket();
-					members_deadline = None;
-					member_diagnostics.record("subscription queued: member ranges");
-					if let Some(active) = &mut active_members {
-						// Channels with the same list identity share the existing SYNC.
-						// A new viewport still has to move the stored span, or the next
-						// snapshot keeps the previous hundred slots under the new ranges.
-						if !subscription.thread
-							&& !active.subscription.thread
-							&& active.subscription.ranges != subscription.ranges
-						{
-							active.retarget_ranges(subscription.ranges.clone());
-						}
-						active.subscription = subscription;
-						active.clear_presence();
-						let freshness = if active.synced && !active.awaiting_sync {
-							Freshness::Fresh
-						} else {
-							Freshness::Loading
-						};
-						if active.awaiting_sync {
-							members_deadline = None;
-						}
-						emit(Event::Members(active.snapshot(freshness)))?;
-					} else {
-						let mut active = ActiveMembers::new(subscription);
-						if !active.subscription.thread
-							&& let Some(index) = retired_lists.iter().position(|(guild, id, _)| {
-								*guild == active.subscription.guild
-									&& *id == active.subscription.list_id
-							}) {
-							active.wire_list = retired_lists.remove(index).2;
-						}
+					if !deferred_busy {
+						member_ticket = writer.subscription_ticket();
 						members_deadline = None;
-						active_members = Some(active);
+						member_diagnostics.record("subscription queued: member ranges");
+						if let Some(active) = &mut active_members {
+							// Channels with the same list identity share the existing SYNC.
+							// A new viewport still has to move the stored span, or the next
+							// snapshot keeps the previous hundred slots under the new ranges.
+							if !subscription.thread
+								&& !active.subscription.thread
+								&& active.subscription.ranges != subscription.ranges
+							{
+								active.retarget_ranges(subscription.ranges.clone());
+							}
+							active.subscription = subscription;
+							active.clear_presence();
+							let freshness = if active.synced && !active.awaiting_sync {
+								Freshness::Fresh
+							} else {
+								Freshness::Loading
+							};
+							if active.awaiting_sync {
+								members_deadline = None;
+							}
+							emit(Event::Members(active.snapshot(freshness)))?;
+						} else {
+							let mut active = ActiveMembers::new(subscription);
+							if !active.subscription.thread
+								&& let Some(index) =
+									retired_lists.iter().position(|(guild, id, _)| {
+										*guild == active.subscription.guild
+											&& *id == active.subscription.list_id
+									}) {
+								active.wire_list = retired_lists.remove(index).2;
+							}
+							members_deadline = None;
+							active_members = Some(active);
+						}
 					}
 				}
-				if active_members.is_none() {
-					member_diagnostics.record(
-						"no active server subscription (closed pane or unavailable metadata)",
-					);
+				if deferred_busy {
+					members_send_retry = Some(Instant::now() + Duration::from_millis(50));
+				} else {
+					members_send_retry = None;
+					if active_members.is_none() {
+						member_diagnostics.record(
+							"no active server subscription (closed pane or unavailable metadata)",
+						);
+					}
+					sent_members = true;
 				}
-				sent_members = true;
 			}
 			let presence_deadline = active_members
 				.as_ref()
@@ -2632,6 +2749,16 @@ async fn run_observed_inner(
 					// Re-enter the bounded buffered-frame check before retiring this socket.
 					continue;
 				}
+				_ = tokio::time::sleep_until(heartbeat_expiry.unwrap_or(ready_deadline)), if heartbeat_expiry.is_some() && pending_frame.is_none() => {
+					// Re-enter the bounded buffered-frame check promptly at 1x heartbeat interval.
+					continue;
+				}
+				_ = tokio::time::sleep_until(members_send_retry.unwrap_or(ready_deadline)), if members_send_retry.is_some() && !sent_members && ready_at.is_some() => {
+					if !writer.optional_capacity(2) {
+						members_send_retry = Some(Instant::now() + Duration::from_millis(50));
+					}
+					continue;
+				}
 				changed = own_presence.changed(), if presence_open => {
 					presence_open = changed.is_ok();
 					outgoing_activity.update_presence(&own_presence.borrow_and_update())?;
@@ -2649,8 +2776,13 @@ async fn run_observed_inner(
 					outgoing_activity.update_spotify(&spotify.borrow_and_update())?;
 					outgoing_activity.update(&activity.borrow_and_update())?;
 					outgoing_activity.update_presence(&own_presence.borrow_and_update())?;
-					if let Some(packet) = outgoing_activity.packet(Instant::now())
-						&& !matches!(timeout(Duration::from_secs(5), writer.send(packet)).await, Ok(Ok(()))) { break; }
+					if let Some(packet) = outgoing_activity.packet(Instant::now()) {
+						match timeout(Duration::from_secs(5), writer.send(packet)).await {
+							Ok(Ok(())) => {}
+							Ok(Err(Failure::Busy)) => outgoing_activity.reconnect(),
+							_ => break,
+						}
+					}
 				}
 				_=tokio::time::sleep_until(direct_presence.deadline.unwrap_or(ready_deadline)), if direct_presence.deadline.is_some() && ready_at.is_some() => {
 					if let Some(event)=direct_presence.take() { emit(event)?; }
@@ -2681,11 +2813,12 @@ async fn run_observed_inner(
 						emit(Event::Voice(client_core::voice::Event::Departed { channel, request }))?;
 					}
 					if let Some(channel)=connect && let Some(packet)=calls.packet(client_core::voice::Command::Sync { channel })?
-						&& !matches!(timeout(Duration::from_secs(5),writer.send(packet)).await,Ok(Ok(()))) {break;}
+						&& !matches!(timeout(Duration::from_secs(5),writer.send(packet)).await,Ok(Ok(()))) {
+						calls.rollback_command(command);
+						break;
+					}
 					if let Some(packet)=packet && !matches!(timeout(Duration::from_secs(5),writer.send(packet)).await,Ok(Ok(()))) {
-						if matches!(command,client_core::voice::Command::SetMute{..}|client_core::voice::Command::SetCamera{..}) {
-							calls.state_send_failed();
-						}
+						calls.rollback_command(command);
 						break;
 					}
 					if let Some(channel)=connect && let Some(packet)=calls.channel_info_packet(channel)
@@ -2703,19 +2836,36 @@ async fn run_observed_inner(
 				}
 				changed = async { match roster_input.as_mut() { Some(input) => input.receive.changed().await, None => std::future::pending().await } }, if roster_open && ready_at.is_some() => {
 					roster_open = changed.is_ok();
+					roster_retry_at = None;
 					writer.clear_roster();
 					let request = if roster_open { roster_input.as_mut().and_then(|input| *input.receive.borrow_and_update()) } else { None };
 					roster_worker.update(request);
 				}
-				_ = async {}, if roster_worker.pending() && ready_at.is_some() && writer.optional_capacity(1) => {
-					if let Some(frame) = roster_worker.frame()
-						&& let Some(job)=roster_input.as_ref().and_then(|input| input.receive.borrow().as_ref().map(|request| request.job)) {
-							match writer.send_roster(frame,job).await {
-								Ok(()) => roster_worker.queued(),
-								Err(Failure::Busy) => {},
-								Err(failure) => roster_worker.fail(failure),
+				_ = tokio::time::sleep_until(roster_retry_at.unwrap_or_else(Instant::now)), if roster_worker.pending() && ready_at.is_some() && writer.optional_capacity(1) => {
+					let current = roster_input
+						.as_mut()
+						.and_then(|input| *input.receive.borrow_and_update());
+					if let Some(request) = current {
+						roster_worker.update(Some(request));
+						if let Some(frame) = roster_worker.frame() {
+							match writer.send_roster(frame, request.job).await {
+								Ok(()) => {
+									roster_worker.queued();
+									roster_retry_at = None;
+								}
+								Err(Failure::Busy) => {
+									roster_retry_at = Some(Instant::now() + Duration::from_millis(50));
+								}
+								Err(failure) => {
+									roster_retry_at = None;
+									roster_worker.fail(failure);
+								}
 							}
 						}
+					} else {
+						roster_retry_at = None;
+						roster_worker.update(None);
+					}
 				}
 				_ = tokio::time::sleep_until(roster_worker.deadline().unwrap_or(ready_deadline)), if roster_worker.deadline().is_some() => { roster_worker.expire(); }
 
@@ -2732,8 +2882,14 @@ async fn run_observed_inner(
 					queries.report_cooldowns(&emit)?;
 				}
 				_ = tokio::time::sleep_until(queries.deadline().unwrap_or(ready_deadline)), if queries.deadline().is_some() && ready_at.is_some() && writer.optional_capacity(1) => {
-					if let Some(query) = queries.tick(&emit)?
-						&& !matches!(timeout(Duration::from_secs(5), writer.send_query(query)).await, Ok(Ok(()))) { break; }
+					if let Some(query) = queries.tick(&emit)? {
+						let purpose = query.purpose;
+						match timeout(Duration::from_secs(5), writer.send_query(query)).await {
+							Ok(Ok(())) => {}
+							Ok(Err(Failure::Busy)) => queries.requeue(purpose),
+							_ => break,
+						}
+					}
 				}
 				changed=subscriptions.changed(), if subscriptions_open && ready_at.is_some() && writer.optional_capacity(2) => {
 					subscriptions_open=changed.is_ok();
@@ -2773,6 +2929,7 @@ async fn run_observed_inner(
 							}
 							range_only = true;
 							sent_members = false;
+							members_send_retry = None;
 						}
 					}
 					if !same_list {
@@ -2791,6 +2948,7 @@ async fn run_observed_inner(
 					if !range_only {
 						member_diagnostics.record("subscription replaced or canceled");
 						sent_members = !subscriptions_open;
+						members_send_retry = None;
 					}
 				}
 				_=tokio::time::sleep_until(members_deadline.unwrap_or(ready_deadline)), if members_deadline.is_some() && writer.optional_capacity(3) => {
@@ -2804,6 +2962,7 @@ async fn run_observed_inner(
 						}
 
 					sent_members = false;
+					members_send_retry = None;
 					members_deadline=None;
 				}
 				_=tokio::time::sleep_until(presence_deadline.unwrap_or(ready_deadline)), if presence_deadline.is_some() => {
@@ -3292,7 +3451,13 @@ async fn run_observed_inner(
 										}
 										if let Ok(mut update) = envelope.voice() {
 											let latest = std::mem::take(&mut update.updated_channels);
-											calls.passive(update,owner_id,&emit)?;
+											match calls.passive(update, owner_id, &emit) {
+												Ok(()) => {}
+												Err(failure @ (Failure::Busy | Failure::Expired | Failure::Challenged | Failure::InvalidCredential)) => {
+													return Err(failure);
+												}
+												Err(_) => gateway_diagnostics.record("skipped unsupported PASSIVE_UPDATE_V2 voice block"),
+											}
 											emit(Event::ReadState(client_core::read_state::Event::Latest(latest.into_iter().map(|c|(c.id,c.last_message_id)).collect())))?;
 										} else {
 											gateway_diagnostics.record("skipped partial PASSIVE_UPDATE_V2 voice/channel block");
@@ -6889,6 +7054,108 @@ mod member_tests {
 				);
 			}
 		}
+	}
+
+	#[test]
+	fn heartbeat_expiry_returns_oldest_pending_deadline() {
+		let mut hb = Heartbeat::default();
+		let interval = Duration::from_secs(41);
+		assert!(hb.expiry(interval).is_none());
+		let t0 = Instant::now();
+		hb.tick(t0, interval).unwrap();
+		assert_eq!(hb.expiry(interval), Some(t0 + interval));
+		hb.ack();
+		assert!(hb.expiry(interval).is_none());
+	}
+
+	#[tokio::test]
+	async fn wait_connection_penalty_preserves_unexpired_cooldown_on_delivery_pressure() {
+		let limits = Mutex::new(outgoing::Cooldowns::default());
+		let until = Instant::now() + Duration::from_secs(30);
+		limits.lock().unwrap().connection_until = Some(until);
+		let (tx, rx) = watch::channel(DeliveryState {
+			blocked: false,
+			recovering: false,
+			generation: 1,
+		});
+		let mut delivery = Some(rx);
+		let mut delivery_open = true;
+		let wake = tokio::spawn(async move {
+			tokio::time::sleep(Duration::from_millis(20)).await;
+			tx.send_replace(DeliveryState {
+				blocked: true,
+				recovering: false,
+				generation: 1,
+			});
+		});
+		let result = timeout(
+			Duration::from_secs(1),
+			wait_connection_penalty(&limits, &mut delivery, &mut delivery_open, 1),
+		)
+		.await
+		.expect("must wake immediately on delivery pressure");
+		wake.await.unwrap();
+		assert_eq!(result, Err(Failure::Busy));
+		assert_eq!(
+			limits.lock().unwrap().connection_until,
+			Some(until),
+			"unexpired 4008 cooldown must remain intact when interrupted by delivery pressure"
+		);
+	}
+
+	#[tokio::test]
+	async fn close_none_during_hello_records_server_close_1006() {
+		use tokio::net::TcpListener;
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+		let server = tokio::spawn(async move {
+			// First connection closes without a CloseFrame (None -> 1006); second closes with 4004 to stop.
+			let (stream, _) = listener.accept().await.unwrap();
+			let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+			ws.send(Frame::Close(None)).await.unwrap();
+			let _ = ws.close(None).await;
+
+			let (stream, _) = listener.accept().await.unwrap();
+			let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+			ws.send(Frame::Close(Some(
+				tokio_tungstenite::tungstenite::protocol::CloseFrame {
+					code:
+						tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Library(
+							4004,
+						),
+					reason: "".into(),
+				},
+			)))
+			.await
+			.unwrap();
+		});
+		let diagnostics = Arc::new(Mutex::new(ConnectionDiagnostics::default()));
+		let result = timeout(
+			Duration::from_secs(5),
+			run_observed(
+				Arc::new(
+					SessionSecret::from_owner_input("SYNTHETIC_CLOSE_NONE_TOKEN".into()).unwrap(),
+				),
+				"wss://gateway.discord.gg/".into(),
+				watch::channel(None).1,
+				mpsc::channel(1).1,
+				None,
+				None,
+				None,
+				Arc::clone(&diagnostics),
+				|_, _| Ok(()),
+				Some((&endpoint, &endpoint)),
+			),
+		)
+		.await
+		.expect("close(none) test timed out");
+		assert_eq!(result, Err(Failure::Expired));
+		server.await.unwrap();
+		let summary = diagnostics.lock().unwrap().summary();
+		assert!(
+			summary.contains("code=1006"),
+			"expected Frame::Close(None) during HELLO to record code=1006; got:\n{summary}"
+		);
 	}
 }
 

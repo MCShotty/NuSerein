@@ -7,9 +7,12 @@ pub struct PollDto(pub Option<Box<Poll>>);
 struct Wire {
 	question: Text,
 	answers: Vec<WireAnswer>,
+	#[serde(default)]
 	expiry: Option<crate::Timestamp>,
+	#[serde(default, deserialize_with = "crate::lossy::null_default")]
 	allow_multiselect: bool,
 	layout_type: u8,
+	#[serde(default)]
 	results: Option<Results>,
 }
 #[derive(Deserialize)]
@@ -23,13 +26,16 @@ struct WireAnswer {
 }
 #[derive(Deserialize)]
 struct Results {
+	#[serde(default, deserialize_with = "crate::lossy::null_default")]
 	is_finalized: bool,
+	#[serde(default, deserialize_with = "crate::lossy::null_default")]
 	answer_counts: Vec<Count>,
 }
 #[derive(Deserialize)]
 struct Count {
 	id: u32,
 	count: u32,
+	#[serde(default, deserialize_with = "crate::lossy::null_default")]
 	me_voted: bool,
 }
 impl<'de> Deserialize<'de> for PollDto {
@@ -92,4 +98,32 @@ pub struct Vote {
 	pub message_id: model::Id,
 	pub user_id: model::Id,
 	pub answer_id: u32,
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	#[test]
+	fn polls_accept_emoji_only_null_text_and_single_answer_polls() {
+		let raw = r#"{
+			"question": {"text": "Ready?"},
+			"answers": [{"answer_id": 1, "poll_media": {"text": null, "emoji": {"id": null, "name": "👍"}}}],
+			"expiry": null,
+			"allow_multiselect": null,
+			"layout_type": 1,
+			"results": {"is_finalized": null, "answer_counts": null}
+		}"#;
+		let decoded: PollDto = crate::decode(raw.as_bytes()).unwrap();
+		let poll = decoded.0.expect("1-answer emoji-only poll should decode");
+		assert_eq!(poll.answers.len(), 1);
+		assert!(poll.answers[0].media.text.is_empty());
+		assert_eq!(
+			poll.answers[0]
+				.media
+				.emoji
+				.as_ref()
+				.and_then(|e| e.name.as_deref()),
+			Some("👍")
+		);
+	}
 }

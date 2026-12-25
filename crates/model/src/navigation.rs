@@ -170,7 +170,7 @@ impl Channel {
 			+ self.recipients.iter().map(User::heap_bytes).sum::<usize>()
 	}
 	pub fn supports_text(&self) -> bool {
-		matches!(self.kind, 0..=3 | 5 | 10..=12)
+		matches!(self.kind, 0..=3 | 5 | 10..=13)
 	}
 	pub fn is_pinned(&self) -> bool {
 		self.tags.as_deref().is_some_and(|tags| tags.pinned)

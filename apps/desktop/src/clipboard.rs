@@ -102,7 +102,7 @@ fn read(request: ui::AttachmentPaste) -> Result<Read, &'static str> {
 			if paths.len() > discord_api::upload::MAX_FILES {
 				return Err("Attach up to 10 files per message");
 			}
-			let paths: Vec<_> = paths.into_iter().map(normalize).collect();
+			let paths: Vec<_> = paths.into_iter().map(normalize_uri_path).collect();
 			if paths
 				.iter()
 				.any(|path| !path.is_absolute() || path.as_os_str().as_encoded_bytes().len() > 4096)
@@ -153,10 +153,61 @@ fn supplied_text(text: String) -> Result<Read, &'static str> {
 	Ok(Read::Content(Content::Text(text.replace("\r\n", "\n"))))
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub struct MenuTextPaste {
+	result: mpsc::Receiver<Result<String, &'static str>>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl MenuTextPaste {
+	#[cfg(target_os = "macos")]
+	pub fn start(runtime: &tokio::runtime::Handle, context: &egui::Context) -> Self {
+		let (send, result) = mpsc::sync_channel(1);
+		let context = context.clone();
+		runtime.spawn(async move {
+			let outcome = match tokio::task::spawn_blocking(read_menu_text).await {
+				Ok(outcome) => outcome,
+				Err(_) => Err("Clipboard reading interrupted; paste again"),
+			};
+			let _ = send.send(outcome);
+			context.request_repaint();
+		});
+		Self { result }
+	}
+
+	pub fn poll(&self) -> Option<Result<String, &'static str>> {
+		match self.result.try_recv() {
+			Ok(result) => Some(result),
+			Err(mpsc::TryRecvError::Empty) => None,
+			Err(mpsc::TryRecvError::Disconnected) => Some(Err("Clipboard reading interrupted")),
+		}
+	}
+}
+
+#[cfg(target_os = "macos")]
+fn read_menu_text() -> Result<String, &'static str> {
+	let mut clipboard = match arboard::Clipboard::new() {
+		Ok(clipboard) => clipboard,
+		Err(_) => return Ok(String::new()),
+	};
+	match clipboard.get_text() {
+		Ok(text) => prepare_menu_text(text),
+		Err(_) => Ok(String::new()),
+	}
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn prepare_menu_text(text: String) -> Result<String, &'static str> {
+	if text.len() > client_core::MAX_DRAFT_BYTES {
+		return Err("Pasted text exceeds the draft limit");
+	}
+	Ok(text.replace("\r\n", "\n"))
+}
+
 /// Linux file managers publish `text/uri-list` with CRLF line endings and may name a
 /// `localhost` authority; arboard leaves both in the path, which then fails as a filename.
 #[cfg(unix)]
-fn normalize(path: std::path::PathBuf) -> std::path::PathBuf {
+pub(crate) fn normalize_uri_path(path: std::path::PathBuf) -> std::path::PathBuf {
 	use std::os::unix::ffi::OsStrExt;
 	let bytes = path.as_os_str().as_bytes();
 	let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
@@ -168,7 +219,7 @@ fn normalize(path: std::path::PathBuf) -> std::path::PathBuf {
 }
 
 #[cfg(not(unix))]
-fn normalize(path: std::path::PathBuf) -> std::path::PathBuf {
+pub(crate) fn normalize_uri_path(path: std::path::PathBuf) -> std::path::PathBuf {
 	path
 }
 
@@ -206,11 +257,31 @@ mod tests {
 	#[cfg(unix)]
 	fn uri_list_paths_lose_line_endings_and_localhost() {
 		use std::path::PathBuf;
-		let normalize = |s: &str| super::normalize(PathBuf::from(s));
+		let normalize = |s: &str| super::normalize_uri_path(PathBuf::from(s));
 		assert_eq!(normalize("/home/a/b.png\r"), PathBuf::from("/home/a/b.png"));
 		assert_eq!(normalize("localhost/tmp/x"), PathBuf::from("/tmp/x"));
 		assert_eq!(normalize("/plain"), PathBuf::from("/plain"));
 		assert_eq!(normalize("localhost"), PathBuf::from("localhost"));
+	}
+
+	#[test]
+	fn menu_paste_text_normalizes_crlf_and_enforces_draft_limit() {
+		assert_eq!(
+			super::prepare_menu_text("a\r\nb\r\nc".into()),
+			Ok("a\nb\nc".into())
+		);
+		let exact = "x".repeat(client_core::MAX_DRAFT_BYTES);
+		assert_eq!(super::prepare_menu_text(exact.clone()), Ok(exact));
+		let oversized = "x".repeat(client_core::MAX_DRAFT_BYTES + 1);
+		assert!(super::prepare_menu_text(oversized).is_err());
+
+		let (send, result) = std::sync::mpsc::sync_channel(1);
+		let paste = super::MenuTextPaste { result };
+		assert_eq!(paste.poll(), None);
+		send.send(Ok("hello".into())).unwrap();
+		assert_eq!(paste.poll(), Some(Ok("hello".into())));
+		drop(send);
+		assert!(matches!(paste.poll(), Some(Err(_))));
 	}
 
 	#[test]

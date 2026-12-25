@@ -121,7 +121,7 @@ pub const REDACTED_WEBHOOK_URL: &str = "https://discord.com/api/webhooks/••�
 /// Masks any Discord invite URL segments (`discord.gg/<code>`, `discord.com/invite/<code>`,
 /// `discordapp.com/invite/<code>`) within a bounded text snippet.
 pub fn redact_invite_links(text: &str) -> String {
-	const PREFIXES: &[&str] = &[
+	const SCHEME_PREFIXES: &[&str] = &[
 		"https://discord.gg/",
 		"http://discord.gg/",
 		"https://discord.com/invite/",
@@ -129,16 +129,35 @@ pub fn redact_invite_links(text: &str) -> String {
 		"https://discordapp.com/invite/",
 		"http://discordapp.com/invite/",
 	];
+	const BARE_PREFIXES: &[&str] = &[
+		"discord.gg/",
+		"discord.com/invite/",
+		"discordapp.com/invite/",
+	];
 	let mut out = String::with_capacity(text.len());
 	let bytes = text.as_bytes();
 	let mut cursor = 0;
 	while cursor < text.len() {
 		let remaining = &text[cursor..];
-		let matched = PREFIXES.iter().find(|prefix| {
-			remaining.len() >= prefix.len()
-				&& remaining.is_char_boundary(prefix.len())
-				&& remaining[..prefix.len()].eq_ignore_ascii_case(prefix)
-		});
+		let matched = SCHEME_PREFIXES
+			.iter()
+			.find(|prefix| {
+				remaining.len() >= prefix.len()
+					&& remaining.is_char_boundary(prefix.len())
+					&& remaining[..prefix.len()].eq_ignore_ascii_case(prefix)
+			})
+			.or_else(|| {
+				let at_boundary = cursor == 0
+					|| !(bytes[cursor - 1].is_ascii_alphanumeric()
+						|| matches!(bytes[cursor - 1], b'-' | b'.' | b'_'));
+				at_boundary.then(|| {
+					BARE_PREFIXES.iter().find(|prefix| {
+						remaining.len() >= prefix.len()
+							&& remaining.is_char_boundary(prefix.len())
+							&& remaining[..prefix.len()].eq_ignore_ascii_case(prefix)
+					})
+				})?
+			});
 		if let Some(prefix) = matched {
 			out.push_str(&remaining[..prefix.len()]);
 			cursor += prefix.len();
@@ -232,6 +251,14 @@ mod tests {
 		assert_eq!(
 			redact_invite_links("Use https://DISCORD.COM/invite/secret99 or plain text."),
 			"Use https://DISCORD.COM/invite/•••••••• or plain text."
+		);
+		assert_eq!(
+			redact_invite_links("Try discord.gg/bareCode12 and (discord.com/invite/xyz_9)!"),
+			"Try discord.gg/•••••••• and (discord.com/invite/••••••••)!"
+		);
+		assert_eq!(
+			redact_invite_links("Not matching notdiscord.gg/keepme or sub.discord.gg/keepme."),
+			"Not matching notdiscord.gg/keepme or sub.discord.gg/keepme."
 		);
 	}
 }

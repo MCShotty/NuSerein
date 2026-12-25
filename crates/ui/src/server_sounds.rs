@@ -127,6 +127,7 @@ pub(super) struct SoundsUi {
 	error: Option<&'static str>,
 	closed: bool,
 	catalog_preview: Option<model::soundboard::Sound>,
+	emoji_picker: crate::emoji_picker::Picker,
 }
 
 impl SoundsUi {
@@ -338,6 +339,7 @@ impl SoundsUi {
 					state,
 					guild,
 					avatars,
+					&mut self.emoji_picker,
 					&mut upload.name,
 					&mut upload.emoji,
 					&mut upload.emoji_id,
@@ -705,7 +707,17 @@ impl SoundsUi {
 					volume,
 					..
 				} => {
-					fields(ui, state, guild, avatars, name, emoji, emoji_id, volume);
+					fields(
+						ui,
+						state,
+						guild,
+						avatars,
+						&mut self.emoji_picker,
+						name,
+						emoji,
+						emoji_id,
+						volume,
+					);
 				}
 				Dialog::Delete { .. } => {}
 			});
@@ -1049,6 +1061,7 @@ fn fields(
 	state: &State,
 	guild: Id,
 	avatars: &mut Avatars,
+	emoji_picker: &mut crate::emoji_picker::Picker,
 	name: &mut String,
 	emoji: &mut String,
 	emoji_id: &mut Option<Id>,
@@ -1058,9 +1071,27 @@ fn fields(
 	crate::dialog::input(ui, egui::TextEdit::singleline(name).char_limit(32)).labelled_by(label.id);
 	ui.add_space(12.0);
 	let label = crate::dialog::label(ui, "server-sounds-emoji");
-	let unicode = crate::dialog::input(ui, egui::TextEdit::singleline(emoji).char_limit(32))
-		.labelled_by(label.id);
-	if unicode.changed() && !emoji.trim().is_empty() {
+	let mut unicode_changed = false;
+	ui.horizontal(|ui| {
+		ui.spacing_mut().item_spacing.x = 8.0;
+		let picker_width = 118.0;
+		let field_width = (ui.available_width() - picker_width - 8.0).max(80.0);
+		let unicode = ui
+			.allocate_ui(egui::vec2(field_width, 36.0), |ui| {
+				crate::dialog::input(ui, egui::TextEdit::singleline(emoji).char_limit(32))
+					.labelled_by(label.id)
+			})
+			.inner;
+		unicode_changed |= unicode.changed();
+		let mut picked = (!emoji.trim().is_empty()).then(|| emoji.trim().to_owned());
+		let before = picked.clone();
+		emoji_picker.unicode_button(ui, &mut picked);
+		if picked != before {
+			*emoji = picked.unwrap_or_default();
+			unicode_changed = true;
+		}
+	});
+	if unicode_changed && !emoji.trim().is_empty() {
 		*emoji_id = None;
 	}
 	let custom_emojis: Vec<(Id, String)> = state

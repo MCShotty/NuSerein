@@ -13,6 +13,9 @@ pub enum Action {
 
 fn parse_burst_color(raw: &str) -> Option<egui::Color32> {
 	let hex = raw.strip_prefix('#')?;
+	if !hex.is_ascii() {
+		return None;
+	}
 	let parse_byte = |s: &str| u8::from_str_radix(s, 16).ok();
 	match hex.len() {
 		3 => {
@@ -2113,5 +2116,20 @@ mod tests {
 			"Who Reacted dialog exploded vertically (span={:.1}px)",
 			close.bottom() - title.top()
 		);
+	}
+
+	#[test]
+	fn parse_burst_color_rejects_non_ascii_without_panicking() {
+		assert_eq!(
+			super::parse_burst_color("#f0a"),
+			Some(egui::Color32::from_rgb(0xff, 0x00, 0xaa))
+		);
+		assert_eq!(
+			super::parse_burst_color("#ff66aa"),
+			Some(egui::Color32::from_rgb(0xff, 0x66, 0xaa))
+		);
+		for bad in ["#中", "#ééé", "#aé", "#😀😀"] {
+			assert_eq!(super::parse_burst_color(bad), None, "{bad:?}");
+		}
 	}
 }

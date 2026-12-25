@@ -1,6 +1,6 @@
-use super::{Event, MenuState};
+use super::{Event, MenuState, VoiceState};
 use ksni::{
-	MenuItem, TrayMethods,
+	MenuItem, ToolTip, TrayMethods,
 	menu::{CheckmarkItem, RadioGroup, RadioItem, StandardItem, SubMenu},
 };
 use std::sync::{
@@ -9,6 +9,107 @@ use std::sync::{
 };
 use std::time::Duration;
 use tokio::sync::{oneshot, watch};
+
+const ATLAS: &[u8] = include_bytes!("../../../../assets/icons/atlas.png");
+const ICON_SIZE: usize = 32;
+
+fn voice_icon_index(state: VoiceState) -> usize {
+	if state == VoiceState::TemporarilyMuted {
+		VoiceState::Muted as usize
+	} else {
+		state as usize
+	}
+}
+
+fn voice_state_tip(state: VoiceState) -> &'static str {
+	match state {
+		VoiceState::Unmuted => "NuSerein",
+		VoiceState::Speaking => "NuSerein (Speaking)",
+		VoiceState::Muted => "NuSerein (Muted)",
+		VoiceState::TemporarilyMuted => "NuSerein (Push to Mute held)",
+		VoiceState::Deafened => "NuSerein (Deafened)",
+	}
+}
+
+fn load_voice_icons() -> [Option<Vec<u8>>; 4] {
+	let Ok(atlas_image) = image::load_from_memory_with_format(ATLAS, image::ImageFormat::Png)
+	else {
+		return [None, None, None, None];
+	};
+	let atlas = atlas_image.into_rgba8();
+
+	let extract = |cell: usize, rgb: [u8; 3]| -> Option<Vec<u8>> {
+		let col = cell % 8;
+		let row = cell / 8;
+		let base_x = (col * 64) as u32;
+		let base_y = (row * 64) as u32;
+		if base_x + 64 > atlas.width() || base_y + 64 > atlas.height() {
+			return None;
+		}
+		// StatusNotifier pixmaps use ARGB32 network byte order.
+		let mut argb = vec![0u8; ICON_SIZE * ICON_SIZE * 4];
+		let [cr, cg, cb] = rgb;
+		for dy in 0..ICON_SIZE {
+			for dx in 0..ICON_SIZE {
+				let sx = base_x + (dx as u32) * 2;
+				let sy = base_y + (dy as u32) * 2;
+				let a00 = atlas.get_pixel(sx, sy)[3] as u32;
+				let a01 = atlas.get_pixel(sx + 1, sy)[3] as u32;
+				let a10 = atlas.get_pixel(sx, sy + 1)[3] as u32;
+				let a11 = atlas.get_pixel(sx + 1, sy + 1)[3] as u32;
+				let alpha = ((a00 + a01 + a10 + a11 + 2) / 4) as u8;
+				let idx = (dy * ICON_SIZE + dx) * 4;
+				argb[idx] = alpha;
+				argb[idx + 1] = cr;
+				argb[idx + 2] = cg;
+				argb[idx + 3] = cb;
+			}
+		}
+		Some(argb)
+	};
+
+	let extract_gradient = |cell: usize,
+	                        top_left: [u8; 3],
+	                        bottom_right: [u8; 3]|
+	 -> Option<Vec<u8>> {
+		let col = cell % 8;
+		let row = cell / 8;
+		let base_x = (col * 64) as u32;
+		let base_y = (row * 64) as u32;
+		if base_x + 64 > atlas.width() || base_y + 64 > atlas.height() {
+			return None;
+		}
+		let mut argb = vec![0u8; ICON_SIZE * ICON_SIZE * 4];
+		for dy in 0..ICON_SIZE {
+			for dx in 0..ICON_SIZE {
+				let sx = base_x + (dx as u32) * 2;
+				let sy = base_y + (dy as u32) * 2;
+				let a00 = atlas.get_pixel(sx, sy)[3] as u32;
+				let a01 = atlas.get_pixel(sx + 1, sy)[3] as u32;
+				let a10 = atlas.get_pixel(sx, sy + 1)[3] as u32;
+				let a11 = atlas.get_pixel(sx + 1, sy + 1)[3] as u32;
+				let alpha = ((a00 + a01 + a10 + a11 + 2) / 4) as u8;
+				let t = (dx + dy) as u32;
+				let cr = ((top_left[0] as u32 * (62 - t) + bottom_right[0] as u32 * t) / 62) as u8;
+				let cg = ((top_left[1] as u32 * (62 - t) + bottom_right[1] as u32 * t) / 62) as u8;
+				let cb = ((top_left[2] as u32 * (62 - t) + bottom_right[2] as u32 * t) / 62) as u8;
+				let idx = (dy * ICON_SIZE + dx) * 4;
+				argb[idx] = alpha;
+				argb[idx + 1] = cr;
+				argb[idx + 2] = cg;
+				argb[idx + 3] = cb;
+			}
+		}
+		Some(argb)
+	};
+
+	[
+		extract(58, [215, 218, 224]),
+		extract_gradient(58, [100, 165, 255], [120, 50, 230]),
+		extract(4, [242, 63, 67]),
+		extract(6, [242, 63, 67]),
+	]
+}
 
 struct Events {
 	bits: AtomicU16,
@@ -33,10 +134,16 @@ impl Events {
 	}
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TrayState {
+	menu: MenuState,
+	voice: VoiceState,
+}
+
 /// One cancellable registration on the application's runtime, never a UI-thread D-Bus call.
 pub struct Tray {
 	events: Arc<Events>,
-	menu_state: watch::Sender<MenuState>,
+	tray_state: watch::Sender<TrayState>,
 	_stop: oneshot::Sender<()>,
 }
 
@@ -54,7 +161,7 @@ impl Tray {
 			wake: Box::new(wake),
 			restore: Box::new(restore),
 		});
-		let (menu_state, mut menu_state_rx) = watch::channel(MenuState::default());
+		let (tray_state, mut tray_state_rx) = watch::channel(TrayState::default());
 		let (stop, mut stopped) = oneshot::channel();
 		let worker_events = events.clone();
 		runtime.spawn(async move {
@@ -69,10 +176,14 @@ impl Tray {
 			for pixel in pixels.as_chunks_mut::<4>().0 {
 				pixel.rotate_right(1); // StatusNotifier pixmaps use ARGB, not RGBA.
 			}
+			let voice_icons = load_voice_icons();
+			let initial = *tray_state_rx.borrow_and_update();
 			let item = Item {
 				events: worker_events.clone(),
-				pixels,
-				state: *menu_state_rx.borrow_and_update(),
+				fallback_pixels: pixels,
+				voice_icons,
+				state: initial.menu,
+				voice_state: initial.voice,
 			};
 			let registration = item.disable_dbus_name(true).spawn();
 			let result = tokio::select! {
@@ -108,14 +219,17 @@ impl Tray {
 			loop {
 				tokio::select! {
 					_ = &mut stopped => break,
-					changed = menu_state_rx.changed() => {
+					changed = tray_state_rx.changed() => {
 						if changed.is_err() {
 							break;
 						}
-						let next = *menu_state_rx.borrow_and_update();
+						let next = *tray_state_rx.borrow_and_update();
 						let _ = tokio::time::timeout(
 							Duration::from_secs(2),
-							handle.update(|item| item.state = next),
+							handle.update(|item| {
+								item.state = next.menu;
+								item.voice_state = next.voice;
+							}),
 						)
 						.await;
 					}
@@ -125,7 +239,7 @@ impl Tray {
 		});
 		Ok(Self {
 			events,
-			menu_state,
+			tray_state,
 			_stop: stop,
 		})
 	}
@@ -133,14 +247,23 @@ impl Tray {
 		self.events.availability.load(Ordering::Acquire) == 1
 	}
 
-	pub fn set_voice_state(&self, _state: super::VoiceState) {}
-
-	pub fn set_menu_state(&self, state: MenuState) {
-		self.menu_state.send_if_modified(|current| {
-			if *current == state {
+	pub fn set_voice_state(&self, state: VoiceState) {
+		self.tray_state.send_if_modified(|current| {
+			if current.voice == state {
 				false
 			} else {
-				*current = state;
+				current.voice = state;
+				true
+			}
+		});
+	}
+
+	pub fn set_menu_state(&self, state: MenuState) {
+		self.tray_state.send_if_modified(|current| {
+			if current.menu == state {
+				false
+			} else {
+				current.menu = state;
 				true
 			}
 		});
@@ -182,8 +305,10 @@ fn status_index(status: super::Presence) -> usize {
 
 struct Item {
 	events: Arc<Events>,
-	pixels: Vec<u8>,
+	fallback_pixels: Vec<u8>,
+	voice_icons: [Option<Vec<u8>>; 4],
 	state: MenuState,
+	voice_state: VoiceState,
 }
 
 impl ksni::Tray for Item {
@@ -191,13 +316,23 @@ impl ksni::Tray for Item {
 		"serein".into()
 	}
 	fn title(&self) -> String {
-		"NuSerein".into()
+		voice_state_tip(self.voice_state).into()
+	}
+	fn tool_tip(&self) -> ToolTip {
+		ToolTip {
+			title: voice_state_tip(self.voice_state).into(),
+			..Default::default()
+		}
 	}
 	fn icon_pixmap(&self) -> Vec<ksni::Icon> {
+		let data = self.voice_icons[voice_icon_index(self.voice_state)]
+			.as_ref()
+			.unwrap_or(&self.fallback_pixels)
+			.clone();
 		vec![ksni::Icon {
-			width: 32,
-			height: 32,
-			data: self.pixels.clone(),
+			width: ICON_SIZE as i32,
+			height: ICON_SIZE as i32,
+			data,
 		}]
 	}
 	fn activate(&mut self, _x: i32, _y: i32) {
@@ -296,5 +431,56 @@ impl ksni::Tray for Item {
 	fn watcher_offline(&self, _reason: ksni::OfflineReason) -> bool {
 		self.events.push(Event::Unavailable);
 		false
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use ksni::Tray as _;
+
+	#[test]
+	fn linux_tray_voice_icons_and_tooltips_cover_all_voice_states() {
+		let icons = load_voice_icons();
+		assert!(icons.iter().all(Option::is_some));
+		for icon in icons.iter().flatten() {
+			assert_eq!(icon.len(), ICON_SIZE * ICON_SIZE * 4);
+			// Atlas glyphs contain both transparent and opaque alpha bytes (ARGB byte 0).
+			assert!(icon.as_chunks::<4>().0.iter().any(|px| px[0] == 0));
+			assert!(icon.as_chunks::<4>().0.iter().any(|px| px[0] > 0));
+		}
+
+		let events = Arc::new(Events {
+			bits: AtomicU16::new(0),
+			availability: AtomicU8::new(1),
+			wake: Box::new(|| {}),
+			restore: Box::new(|| {}),
+		});
+		let mut item = Item {
+			events,
+			fallback_pixels: vec![0; ICON_SIZE * ICON_SIZE * 4],
+			voice_icons: icons,
+			state: MenuState::default(),
+			voice_state: VoiceState::Unmuted,
+		};
+		for (state, expected_tip) in [
+			(VoiceState::Unmuted, "NuSerein"),
+			(VoiceState::Speaking, "NuSerein (Speaking)"),
+			(VoiceState::Muted, "NuSerein (Muted)"),
+			(VoiceState::TemporarilyMuted, "NuSerein (Push to Mute held)"),
+			(VoiceState::Deafened, "NuSerein (Deafened)"),
+		] {
+			item.voice_state = state;
+			assert_eq!(item.title(), expected_tip);
+			assert_eq!(item.tool_tip().title, expected_tip);
+			let pixmap = item.icon_pixmap();
+			assert_eq!(pixmap.len(), 1);
+			assert_eq!((pixmap[0].width, pixmap[0].height), (32, 32));
+			assert_eq!(pixmap[0].data.len(), ICON_SIZE * ICON_SIZE * 4);
+		}
+		assert_eq!(
+			voice_icon_index(VoiceState::TemporarilyMuted),
+			voice_icon_index(VoiceState::Muted)
+		);
 	}
 }

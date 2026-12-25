@@ -620,7 +620,11 @@ impl State {
 		Ok(())
 	}
 	pub(crate) fn remove_server(&mut self, guild: Id) {
+		self.interrupt_forum_for_guild(guild);
 		self.forget_guild_preferences(guild);
+		if self.application_commands.scope == Some(guild) {
+			self.application_commands.clear();
+		}
 		let removed = self
 			.channels
 			.iter()
@@ -633,6 +637,9 @@ impl State {
 		}
 		self.guilds.retain(|g| g.id != guild);
 		self.remove_server_display(guild);
+		self.force_sync_banners.remove(&guild);
+		self.guild_clans.remove(&guild);
+		self.community.remove_guild_active_events(guild);
 		self.server_incidents.remove(&guild);
 		self.remove_onboarding_guild(guild);
 		if self.voice.status_requested == Some(guild) {

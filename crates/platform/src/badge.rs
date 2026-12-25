@@ -1,10 +1,230 @@
 //! Native taskbar/Dock unread indicator; no message text or account identity leaves the app.
 pub const fn supported() -> bool {
-	cfg!(any(target_os = "windows", target_os = "macos"))
+	cfg!(any(
+		target_os = "windows",
+		target_os = "macos",
+		target_os = "linux"
+	))
 }
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 pub fn set(_window: &winit::window::Window, _count: u32) -> Result<(), &'static str> {
-	Err("App icon badges are currently available on Windows and macOS.")
+	Err("App icon badges are currently available on Windows, macOS, and Linux.")
+}
+#[cfg(target_os = "linux")]
+pub fn set(_window: &winit::window::Window, count: u32) -> Result<(), &'static str> {
+	linux::set(count)
+}
+#[cfg(target_os = "linux")]
+mod linux {
+	use std::{
+		collections::HashMap,
+		sync::{
+			Arc, Condvar, Mutex, OnceLock,
+			atomic::{AtomicBool, Ordering},
+		},
+	};
+	use zbus::zvariant::Value;
+
+	const ERROR: &str = "Desktop icon badge unavailable on this session bus.";
+	const OBJECT_PATH: &str = "/cz/viceverse/serein";
+	const INTERFACE: &str = "com.canonical.Unity.LauncherEntry";
+	const SIGNAL: &str = "Update";
+	const MAX_BADGE_COUNT: u32 = 9_999;
+
+	struct Worker {
+		pending: Arc<(Mutex<Option<u32>>, Condvar)>,
+		unavailable: Arc<AtomicBool>,
+	}
+
+	impl Worker {
+		fn start<F>(mut emit: F) -> Result<Self, &'static str>
+		where
+			F: FnMut(u32) -> Result<(), ()> + Send + 'static,
+		{
+			let pending = Arc::new((Mutex::new(None::<u32>), Condvar::new()));
+			let unavailable = Arc::new(AtomicBool::new(false));
+			let state = pending.clone();
+			let failed = unavailable.clone();
+			std::thread::Builder::new()
+				.name("serein-badge".into())
+				.spawn(move || {
+					let (lock, signal) = &*state;
+					loop {
+						let count = {
+							let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+							while guard.is_none() {
+								guard = signal.wait(guard).unwrap_or_else(|e| e.into_inner());
+							}
+							guard.take().expect("checked Some")
+						};
+						if emit(count).is_err() {
+							failed.store(true, Ordering::Release);
+						} else {
+							failed.store(false, Ordering::Release);
+						}
+					}
+				})
+				.map_err(|_| ERROR)?;
+			Ok(Self {
+				pending,
+				unavailable,
+			})
+		}
+
+		fn submit(&self, count: u32) -> Result<(), &'static str> {
+			{
+				let mut guard = self.pending.0.lock().unwrap_or_else(|e| e.into_inner());
+				*guard = Some(count);
+				self.pending.1.notify_one();
+			}
+			if self.unavailable.load(Ordering::Acquire) {
+				Err(ERROR)
+			} else {
+				Ok(())
+			}
+		}
+	}
+
+	static WORKER: OnceLock<Result<Worker, &'static str>> = OnceLock::new();
+
+	fn valid_app_id(id: &str) -> bool {
+		!id.is_empty()
+			&& id.len() <= 255
+			&& id.starts_with(|first: char| first.is_ascii_alphanumeric())
+			&& id
+				.bytes()
+				.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+	}
+
+	fn app_uri_for(flatpak_id: Option<&str>) -> String {
+		let id = flatpak_id
+			.filter(|id| valid_app_id(id))
+			.unwrap_or(crate::SERVICE);
+		format!("application://{id}.desktop")
+	}
+
+	fn badge_properties(count: u32) -> HashMap<&'static str, Value<'static>> {
+		let clamped = count.min(MAX_BADGE_COUNT);
+		HashMap::from([
+			("count", Value::from(i64::from(clamped))),
+			("count-visible", Value::from(clamped > 0)),
+		])
+	}
+
+	fn emit_dbus_update(
+		connection: &mut Option<zbus::blocking::Connection>,
+		app_uri: &str,
+		count: u32,
+	) -> Result<(), ()> {
+		if connection.is_none() {
+			*connection = Some(zbus::blocking::Connection::session().map_err(|_| ())?);
+		}
+		let properties = badge_properties(count);
+		let bus = connection.as_ref().expect("initialized above");
+		if bus
+			.emit_signal(
+				Option::<&str>::None,
+				OBJECT_PATH,
+				INTERFACE,
+				SIGNAL,
+				&(app_uri, properties),
+			)
+			.is_err()
+		{
+			// Drop broken connection so a later update can reconnect once.
+			*connection = None;
+			return Err(());
+		}
+		Ok(())
+	}
+
+	pub(super) fn set(count: u32) -> Result<(), &'static str> {
+		let worker = WORKER
+			.get_or_init(|| {
+				let app_uri = app_uri_for(std::env::var("FLATPAK_ID").ok().as_deref());
+				let mut connection = None;
+				Worker::start(move |count| emit_dbus_update(&mut connection, &app_uri, count))
+			})
+			.as_ref()
+			.map_err(|error| *error)?;
+		worker.submit(count)
+	}
+
+	#[cfg(test)]
+	mod tests {
+		use super::*;
+		use std::sync::mpsc;
+
+		#[test]
+		fn unity_launcher_payload_clamps_count_and_validates_app_uri() {
+			assert_eq!(
+				app_uri_for(None),
+				"application://cz.viceverse.serein.desktop"
+			);
+			assert_eq!(
+				app_uri_for(Some("cz.viceverse.serein")),
+				"application://cz.viceverse.serein.desktop"
+			);
+			assert_eq!(
+				app_uri_for(Some("../bad")),
+				"application://cz.viceverse.serein.desktop"
+			);
+
+			let zero = badge_properties(0);
+			assert_eq!(zero.get("count"), Some(&Value::from(0_i64)));
+			assert_eq!(zero.get("count-visible"), Some(&Value::from(false)));
+
+			let five = badge_properties(5);
+			assert_eq!(five.get("count"), Some(&Value::from(5_i64)));
+			assert_eq!(five.get("count-visible"), Some(&Value::from(true)));
+
+			let capped = badge_properties(u32::MAX);
+			assert_eq!(
+				capped.get("count"),
+				Some(&Value::from(i64::from(MAX_BADGE_COUNT)))
+			);
+			assert_eq!(capped.get("count-visible"), Some(&Value::from(true)));
+		}
+
+		#[test]
+		fn badge_worker_coalesces_rapid_updates_off_ui_thread() {
+			let (started_tx, started_rx) = mpsc::sync_channel(1);
+			let (release_tx, release_rx) = mpsc::sync_channel(1);
+			let (seen_tx, seen_rx) = mpsc::channel();
+			let mut first = true;
+			let worker = Worker::start(move |count| {
+				if first {
+					first = false;
+					started_tx.send(()).unwrap();
+					release_rx.recv().unwrap();
+				}
+				seen_tx.send(count).unwrap();
+				Ok(())
+			})
+			.unwrap();
+
+			worker.submit(1).unwrap();
+			started_rx
+				.recv_timeout(std::time::Duration::from_secs(2))
+				.unwrap();
+			for count in 2..=50 {
+				worker.submit(count).unwrap();
+			}
+			release_tx.send(()).unwrap();
+			assert_eq!(
+				seen_rx
+					.recv_timeout(std::time::Duration::from_secs(2))
+					.unwrap(),
+				1
+			);
+			assert_eq!(
+				seen_rx
+					.recv_timeout(std::time::Duration::from_secs(2))
+					.unwrap(),
+				50
+			);
+		}
+	}
 }
 #[cfg(target_os = "macos")]
 pub fn set(_window: &winit::window::Window, count: u32) -> Result<(), &'static str> {

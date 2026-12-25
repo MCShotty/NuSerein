@@ -27,7 +27,6 @@ pub(crate) struct InputGate {
 	hp_prev_in: f32,
 	hp_prev_out: f32,
 	lp_prev_out: f32,
-	auto_initialized: bool,
 }
 impl Default for InputGate {
 	fn default() -> Self {
@@ -38,7 +37,6 @@ impl Default for InputGate {
 			hp_prev_in: 0.0,
 			hp_prev_out: 0.0,
 			lp_prev_out: 0.0,
-			auto_initialized: false,
 		}
 	}
 }
@@ -115,11 +113,6 @@ impl InputGate {
 			0.0
 		};
 		let zcr = zero_crossings as f32 / 960.0;
-
-		if !self.auto_initialized {
-			self.noise_floor_db = db.clamp(-75.0, -35.0);
-			self.auto_initialized = true;
-		}
 
 		let closing = self.remaining > 0;
 		let snr = db - self.noise_floor_db;
@@ -222,5 +215,16 @@ mod tests {
 		}
 		assert!(still_open);
 		assert!(eventually_closed);
+	}
+
+	#[test]
+	fn auto_vad_opens_immediately_when_unmuting_mid_speech() {
+		let mut gate = InputGate::default();
+		// Even if the very first frame after unmuting is loud speech (-20 dBFS),
+		// conservative noise-floor initialization must not latch onto it and gate out normal speech.
+		let mut loud = sine_frame(800.0, 0.14);
+		assert!(gate.apply_mode(&mut loud, None, true));
+		let mut normal = sine_frame(800.0, 0.04);
+		assert!(gate.apply_mode(&mut normal, None, true));
 	}
 }

@@ -37,6 +37,8 @@ pub mod stickers;
 pub use permissions::ChannelAccess;
 #[cfg(test)]
 mod permissions_tests;
+#[cfg(test)]
+mod wave2b_tests;
 
 pub mod account_settings;
 pub mod admin_resources;
@@ -284,6 +286,9 @@ pub struct State {
 	pub failure_detail: Option<Box<str>>,
 	pub drafts: BTreeMap<Id, String>,
 	pub pending: Vec<Pending>,
+	/// Send-time channel message-ID anchor per pending nonce (bounded to `pending.len() <= 64`).
+	#[doc(hidden)]
+	pub pending_anchors: BTreeMap<String, Id>,
 	/// Discord rate-limited a send; the UI shows "sending too quickly" until dismissed.
 	pub send_throttled: bool,
 	/// The notice was dismissed for this burst; it returns only after the queue drains.
@@ -574,6 +579,7 @@ impl Default for State {
 			failure_detail: None,
 			drafts: BTreeMap::new(),
 			pending: vec![],
+			pending_anchors: BTreeMap::new(),
 			send_throttled: false,
 			send_throttle_seen: false,
 			search_sort: model::SearchSort::Newest,

@@ -136,7 +136,7 @@ struct Emoji {
 	name: Option<Text<128>>,
 	#[serde(default)]
 	id: Option<Id>,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "crate::lossy::null_default")]
 	animated: bool,
 }
 impl Activity {
@@ -241,7 +241,7 @@ impl Activity {
 			let candidate = match emoji.id {
 				Some(id) => CustomStatusEmoji::custom(id, name, emoji.animated),
 				None => {
-					if name.chars().count() > 8 {
+					if name.chars().count() > 16 {
 						return None;
 					}
 					CustomStatusEmoji::unicode(name)
@@ -253,7 +253,7 @@ impl Activity {
 			.filter(|e| e.id.is_none())
 			.and_then(|e| e.name.as_ref())
 			.map(|name| name.0.as_str())
-			.filter(|name| name.chars().count() <= 8);
+			.filter(|name| name.chars().count() <= 16);
 		let state = self.state.as_ref().map(|s| s.0.trim()).unwrap_or_default();
 		let text: String = unicode_emoji
 			.into_iter()
@@ -345,7 +345,7 @@ struct Identity {
 }
 
 #[derive(Deserialize, Default)]
-pub(crate) struct ClientStatus {
+struct ClientStatusWire {
 	#[serde(default)]
 	desktop: Option<String>,
 	#[serde(default)]
@@ -354,30 +354,36 @@ pub(crate) struct ClientStatus {
 	web: Option<String>,
 	#[serde(default)]
 	vr: Option<String>,
+	#[serde(default)]
+	embedded: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(from = "ClientStatusWire")]
+pub(crate) struct ClientStatus(ClientPlatforms);
+
+impl From<ClientStatusWire> for ClientStatus {
+	fn from(wire: ClientStatusWire) -> Self {
+		let active =
+			|status: &Option<String>| matches!(status.as_deref(), Some("online" | "idle" | "dnd"));
+		Self(ClientPlatforms {
+			desktop: active(&wire.desktop) || active(&wire.embedded),
+			mobile: active(&wire.mobile),
+			web: active(&wire.web),
+			vr: active(&wire.vr),
+		})
+	}
 }
 
 impl ClientStatus {
 	pub(crate) fn platforms(&self) -> ClientPlatforms {
-		let active =
-			|status: &Option<String>| matches!(status.as_deref(), Some("online" | "idle" | "dnd"));
-		ClientPlatforms {
-			desktop: active(&self.desktop),
-			mobile: active(&self.mobile),
-			web: active(&self.web),
-			vr: active(&self.vr),
-		}
+		self.0
 	}
 }
 
 impl From<ClientPlatforms> for ClientStatus {
 	fn from(platforms: ClientPlatforms) -> Self {
-		let active = || "online".to_owned();
-		Self {
-			desktop: platforms.desktop.then(active),
-			mobile: platforms.mobile.then(active),
-			web: platforms.web.then(active),
-			vr: platforms.vr.then(active),
-		}
+		Self(platforms)
 	}
 }
 
@@ -845,7 +851,7 @@ mod tests {
 					Some("Text"),
 				),
 				(
-					r#"[{"type":4,"state":"Text","emoji":{"name":"123456789"}}]"#,
+					r#"[{"type":4,"state":"Text","emoji":{"name":"12345678901234567"}}]"#,
 					Some("Text"),
 				),
 				(
@@ -972,6 +978,31 @@ mod tests {
 				.unwrap()
 				.clients,
 			Patch::Null
+		);
+		let embedded = decode(br#"{"user_id":"2","client_status":{"embedded":"online"}}"#).unwrap();
+		assert_eq!(
+			embedded.clients,
+			Patch::Value(ClientPlatforms {
+				desktop: true,
+				mobile: false,
+				web: false,
+				vr: false,
+			})
+		);
+		let zwj = "👩🏽\u{200d}❤\u{fe0f}\u{200d}💋\u{200d}👨🏻";
+		assert!(zwj.chars().count() > 8 && zwj.chars().count() <= 16);
+		let decoded = decode(
+			serde_json::json!({
+				"user_id": "2",
+				"activities": [{"type": 4, "state": "Hi", "emoji": {"name": zwj, "animated": null}}]
+			})
+			.to_string()
+			.as_bytes(),
+		)
+		.unwrap();
+		assert_eq!(
+			decoded.custom_status_emoji,
+			Patch::Value(CustomStatusEmoji::unicode(zwj))
 		);
 	}
 

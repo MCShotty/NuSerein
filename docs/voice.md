@@ -227,10 +227,11 @@ one other joined server at a time, gated by USE_EXTERNAL_SOUNDS and the service-
 Nitro tier. An explicit selection reads that catalog; an exact available entry emits one play
 request naming its source server. Switching sources, losing membership or changing calls
 invalidates old results. Favorites store up to 32 sound/source pairs per saved account on
-this device. Restoring or starring a sound never loads a catalog or plays it; favorites do not
-sync to Discord, and unavailable storage leaves changes in the session only. The separately
-labeled **Discord favorites** mode explicitly loads or refreshes the account's list and writes
-only the sound you star or unstar. Local favorites are not merged or uploaded automatically.
+this device. Restoring or starring a sound never loads a catalog or plays it; these device-local
+favorites stay local to this device, and unavailable storage leaves changes in the session only.
+The separately labeled **Discord favorites** mode explicitly loads or refreshes the account's
+synced list and writes only the sound you star or unstar. Local favorites are not merged or
+uploaded automatically.
 **Settings → Voice & Video → Entrance Sound for All Servers** lets full-Nitro users load,
 set or remove the account default without joining a call. Choose built-in sounds or load one
 joined server’s catalog. **Entrance sound for this server** sets a server override; removing
@@ -315,9 +316,10 @@ truncated rather than rejected (a high-rate stereo file may end sooner, at the d
 57.6 MB for five minutes) and its waveform peaks (one per 10 ms, at most 30 KB) are held in
 RAM; closing the review, or anything else that ends it, such as a permission change or
 signing out, releases them.
-Nothing is written to disk. The related emoji is a text field for one Unicode emoji: there
-is no emoji picker, and a sound's existing custom emoji is kept on edit but cannot be
-chosen. Sounds cannot be previewed from the list.
+Nothing is written to disk. The related emoji supports both a Unicode emoji picker (alongside
+direct Unicode text entry) and a custom guild emoji selector, preserving existing custom emoji on
+edit. Each row in the list also includes a local **Preview** button that plays the sound through
+the selected output device without joining a call.
 
 The routes are Discord's documented Create, Modify and Delete Guild Soundboard Sound;
 acceptance from a normal account, and of an Ogg Opus upload in particular, is
@@ -391,10 +393,13 @@ This addresses a device-restart path consistent with issue #569's repeated audio
 resets; the reporter's Linux/PipeWire call still requires a live retest.
 
 A voice-server crash (WebSocket close 4015) uses the existing two-attempt resume budget,
-retaining the UDP connection, acknowledged signaling cursor and encrypted group. Terminal
-closes, including 4014, still require an explicit new call. Bounded proposals arriving before
-DAVE has a local group are ignored as required by its initial-group procedure; established
-groups retain strict proposal validation and no early proposal enables audio.
+retaining the UDP connection, acknowledged signaling cursor and encrypted group. Watched-stream
+and outgoing-share WebSockets also perform bounded Op 7 Resume recovery (up to two attempts on
+close 4015, socket drops, write errors/timeouts, or missed heartbeats once encrypted), preserving
+their UDP/DAVE state. Terminal closes, including 4014, still require an explicit new call or watch.
+Bounded proposals arriving before DAVE has a local group are ignored as required by its
+initial-group procedure; established groups retain strict proposal validation and no early
+proposal enables audio.
 
 Device readiness belongs to the current device configuration. A rapid encryption pause while
 devices are opening invalidates old readiness even when both events reach one UI frame;
@@ -402,7 +407,8 @@ late readiness cannot mark the call connected. Once opened, devices stay open ac
 rekey while callbacks are silenced and old PCM is discarded.
 
 A watched screen share keeps its separate transport during these call rekeys and voice
-resumption. Another participant leaving no longer sends Stop Watching just because the
+resumption, and continues mixing into playback whenever the listener is not deafened.
+Another participant leaving no longer sends Stop Watching just because the
 call briefly leaves the connected phase. Explicit Stop Watching, the streamer's departure,
 call failure and a changed call/account still close the view. Synthetic lifecycle coverage
 does not establish live Discord behavior.
@@ -711,9 +717,12 @@ Guild voice-channel custom status is displayed beneath the channel name, with
 the full text on hover. Initial metadata and live status/clear updates are
 independent of joining a call. Text is ephemeral, permission gated and bounded
 to 512 entries/1 MiB, with 500 characters per status; disconnect, logout,
-channel removal and guild selection retire obsolete state. The status gateway
-dispatch/opcode is an unofficial client protocol path; offline fixtures do not
-prove live Discord behavior. Editing the server's status is not exposed here.
+channel removal and guild selection retire obsolete state. Regular guild voice
+channels also expose permission-gated (`SET_VOICE_CHANNEL_STATUS` / `MANAGE_CHANNELS`)
+**Set Voice Status** editing from the channel context menu and voice header
+(`PUT /channels/{channel}/voice-status`). Both the status Gateway dispatch/opcode
+and the HTTP write route are unofficial client protocol paths; offline fixtures do
+not prove live Discord behavior.
 
 ## Screen sharing
 
@@ -1181,7 +1190,7 @@ between the UDP socket and the display, so a frozen viewer is diagnosed from one
 
 - `packets` / `rtx`: accepted video RTP packets (including restored retransmissions),
   and received retransmission packets (payload 102). Announced RTX sources can repair
-  gaps in the current picture; Serein does not yet send NACK requests.
+  gaps in the current picture using rate-limited encrypted RFC 4585 Generic NACK requests.
 - `open_failed`: packets of any payload rejected by the transport AEAD.
 - `not_ready`: video packets received before the DAVE session was ready or from a
   user outside the group; expected briefly after joining or an epoch change.
@@ -1313,13 +1322,13 @@ GPU-engine counters and receiver delivery are separate measurements.
 
 ## Explicit voice messages
 
-**Voice Messages** is an opt-in bundled Starter plugin under Settings → Extensions.
-Install/enable it and grant its declared voice-message and settings-storage access;
-opening its card or saving preferences never opens the microphone. The plugin
-configures the native host and never receives microphone samples, encoded audio,
-credentials or device access. Settings offer a maximum duration of 5–120 seconds
-(default 120), Bars/Line waveform style and RNNoise suppression on/off (default on).
-Changes apply to new recordings.
+Native **Voice Messages** recording is enabled by default with bounded settings (120-second
+maximum duration, Bars waveform style, and RNNoise suppression on). Installing/enabling the
+optional bundled **Voice Messages** Starter plugin under Settings → Extensions can override
+the maximum duration (5–120 seconds), Bars/Line waveform style, and RNNoise suppression;
+opening the plugin card or saving preferences never opens the microphone, and the plugin
+never receives microphone samples, encoded audio, credentials, or device access. Changes
+apply to new recordings.
 
 Choose **Record voice message** from the composer's **+** menu in an eligible
 conversation, then **Record**. A timer and 64-point waveform show capture progress.
@@ -1333,8 +1342,9 @@ active uploads, message edits and selected ordinary attachments block recording.
 Calls, microphone tests and camera previews cannot start conflicting capture.
 
 The recorder uses the selected microphone and existing native permission path,
-including the bounded macOS authorization wait. Mute, deafen, Push to Mute and
-push-to-talk apply before capture and during recording; a closed gate records
+including the bounded macOS authorization wait; opening the microphone for an explicit
+recording succeeds even when Push-to-Talk is not currently held. Mute, deafen, Push to Mute and
+push-to-talk still gate active audio during recording; a closed gate records
 silence while the duration continues. The selected profile's gain and sensitivity
 still apply, with the recorder's suppression choice overriding profile suppression.
 Capture opens no speaker device or playback echo reference. Review playback
@@ -1428,9 +1438,10 @@ sender-report availability still require owner-controlled measurements. Received
 stream audio remains mono; stereo attachment playback and stereo outgoing screen
 audio are separate existing paths. This change consumes sender reports; it does
 not synthesize outgoing reports from unknown capture-clock origins. Receivers
-retain PLI recovery without emitting NACK requests; the sender's bounded NACK/RTX
-repair remains supported. Offline scheduling/reorder/crypto tests do not
-establish audible lip sync or current Discord/SFU interoperability.
+combine PLI recovery with rate-limited encrypted RFC 4585 Generic NACK requests (see
+below), and the sender's bounded NACK/RTX repair remains supported. Offline
+scheduling/reorder/crypto tests do not establish audible lip sync or current
+Discord/SFU interoperability.
 
 The screen-audio audit confirms existing Linux per-stream monitors and Windows
 process-loopback capture exclude Serein's own playback while sharing other eligible

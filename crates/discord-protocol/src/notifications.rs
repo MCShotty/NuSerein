@@ -311,10 +311,10 @@ impl Setting {
 pub enum Snapshot {
 	Versioned {
 		#[serde(default)]
-		version: Option<u64>,
+		version: Option<i64>,
 		#[serde(deserialize_with = "crate::read_state::account_entries")]
 		entries: Vec<Setting>,
-		#[serde(default)]
+		#[serde(default, deserialize_with = "crate::lossy::null_default")]
 		partial: bool,
 	},
 	Legacy(#[serde(deserialize_with = "crate::read_state::account_entries")] Vec<Setting>),
@@ -327,6 +327,7 @@ impl Snapshot {
 				partial,
 				version,
 			} => {
+				let version = version.and_then(|value| u64::try_from(value).ok());
 				for entry in &mut entries {
 					if entry.version.is_none() {
 						entry.version = version;
@@ -410,6 +411,12 @@ mod tests {
 		assert_eq!(update.channels, Some(vec![]));
 		let record: Setting = crate::decode(br#"{"guild_id":"1","version":-1}"#).unwrap();
 		assert_eq!(record.version, None);
+		let neg_snapshot: Snapshot =
+			crate::decode(br#"{"version":-1,"entries":[{"guild_id":"1"}],"partial":null}"#)
+				.unwrap();
+		let (rows, replace) = neg_snapshot.entries();
+		assert!(replace);
+		assert_eq!(rows[0].version, None);
 	}
 
 	#[test]

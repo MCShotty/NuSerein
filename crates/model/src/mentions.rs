@@ -113,7 +113,7 @@ pub fn channel_mention_prefix(text: &str) -> Option<(Id, usize)> {
 }
 /// Return one exact `<t:seconds[:style]>` timestamp reference: its instant, style and length.
 ///
-/// Discord accepts a single style letter from `tTdDfFR` and falls back to `f` when omitted;
+/// Discord accepts a single style letter from `tTdDfFRsS` and falls back to `f` when omitted;
 /// anything else stays literal text.
 pub fn timestamp_prefix(text: &str) -> Option<(i64, u8, usize)> {
 	let rest = text.strip_prefix("<t:")?;
@@ -126,7 +126,8 @@ pub fn timestamp_prefix(text: &str) -> Option<(i64, u8, usize)> {
 		Some((digits, style)) => {
 			let mut letters = style.chars();
 			let style = letters.next()?;
-			if letters.next().is_some() || !matches!(style, 't' | 'T' | 'd' | 'D' | 'f' | 'F' | 'R')
+			if letters.next().is_some()
+				|| !matches!(style, 't' | 'T' | 'd' | 'D' | 'f' | 'F' | 'R' | 's' | 'S')
 			{
 				return None;
 			}
@@ -252,6 +253,14 @@ mod tests {
 		assert_eq!(
 			timestamp_prefix("<t:1700000000:R> suffix"),
 			Some((1_700_000_000, b'R', 16))
+		);
+		assert_eq!(
+			timestamp_prefix("<t:1700000000:s>"),
+			Some((1_700_000_000, b's', 16))
+		);
+		assert_eq!(
+			timestamp_prefix("<t:1700000000:S>"),
+			Some((1_700_000_000, b'S', 16))
 		);
 		assert_eq!(timestamp_prefix("<t:0>"), Some((0, b'f', 5)));
 		assert_eq!(timestamp_prefix("<t:-100:D>"), Some((-100, b'D', 10)));
