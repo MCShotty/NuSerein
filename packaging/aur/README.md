@@ -4,7 +4,7 @@ This directory prepares `serein-bin` for an AUR maintainer. It is **not an AUR
 publication**, and no AUR package availability or ownership is claimed. The recipe
 repackages the project's existing, voice-enabled x86_64 Arch release without
 compiling Rust or configuring an additional pacman repository. It currently pins
-nightly `v1.0.0-nightly.20261001.53`, verified against that release's `SHA256SUMS.txt`.
+release `v1.2.2`, verified against that release's `SHA256SUMS.txt`.
 The native package's dependency version floors, desktop integration, icons, notices
 and bundled licenses are preserved. ARM Arch binaries are not provided.
 
