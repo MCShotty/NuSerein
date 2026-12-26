@@ -43,8 +43,11 @@ only to the chosen destination. Never include unrelated work.
 
 For application work outside `!fast`, use the pinned toolchain and lockfile, run focused checks and
 `cargo xtask check`; run `node tests/login-handoff.cjs` for auth changes and `cargo xtask package`
-for runtime changes. Use synthetic fixtures. Instructions-only changes need skill validation and
-diff review, not application builds. Re-run only checks invalidated by a fix.
+for runtime changes. Nix packaging (`flake.nix`, `nix/`, and the `Nix test build` CI workflow) is a
+mandatory requirement for packaging/runtime changes and releases; keep Nix expressions/inputs in
+sync whenever build inputs, assets, or runtime dependencies change. Use synthetic fixtures.
+Instructions-only changes need skill validation and diff review, not application builds. Re-run only
+checks invalidated by a fix.
 
 ## Repository map
 
