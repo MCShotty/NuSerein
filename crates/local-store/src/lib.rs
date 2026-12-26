@@ -30,8 +30,8 @@ use std::{
 
 const MAX_MEDIA_JSON: usize = 256 * 1024;
 const MAX_WINDOW_BYTES: usize = 4 * 1024 * 1024;
-const NATIVE_SCHEMA: u32 = 33;
-const READABLE_SCHEMA: u32 = 33;
+const NATIVE_SCHEMA: u32 = 34;
+const READABLE_SCHEMA: u32 = 34;
 #[derive(serde::Deserialize)]
 struct CachedMentions(#[serde(deserialize_with = "model::deserialize_mentions")] Vec<User>);
 fn parse_author_roles(raw: &str) -> std::result::Result<Vec<Id>, StoreError> {
@@ -152,6 +152,40 @@ impl<'de> serde::Deserialize<'de> for CachedEmbeds {
 		deserializer.deserialize_seq(Visitor)
 	}
 }
+#[cfg(unix)]
+fn restrict_file_mode(path: &Path) -> Result<()> {
+	use std::os::unix::fs::PermissionsExt;
+	match std::fs::symlink_metadata(path) {
+		Ok(metadata) if metadata.file_type().is_symlink() => Err(StoreError::Unavailable),
+		Ok(metadata) if metadata.is_file() => {
+			if metadata.permissions().mode() & 0o077 != 0 {
+				std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+					.map_err(|_| StoreError::Unavailable)?;
+			}
+			Ok(())
+		}
+		Ok(_) => Err(StoreError::Unavailable),
+		Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+		Err(_) => Err(StoreError::Unavailable),
+	}
+}
+
+#[cfg(unix)]
+fn ensure_private_database_files(path: &Path) -> Result<()> {
+	let mut wal = path.as_os_str().to_os_string();
+	wal.push("-wal");
+	let mut shm = path.as_os_str().to_os_string();
+	shm.push("-shm");
+	restrict_file_mode(path)?;
+	restrict_file_mode(Path::new(&wal))?;
+	restrict_file_mode(Path::new(&shm))
+}
+
+#[cfg(unix)]
+fn is_memory_path(path: &Path) -> bool {
+	path == Path::new(":memory:") || path.as_os_str().is_empty()
+}
+
 impl LocalStore {
 	/// Opens the SQLite store beneath the selected application-data root.
 	pub fn open_default() -> Result<Self> {
@@ -160,7 +194,31 @@ impl LocalStore {
 		Self::open(&root.join("client.sqlite3"))
 	}
 	pub fn open(path: &Path) -> Result<Self> {
-		Self::initialize(Connection::open(path)?)
+		#[cfg(unix)]
+		let on_disk = !is_memory_path(path);
+		#[cfg(unix)]
+		if on_disk {
+			use std::os::unix::fs::OpenOptionsExt;
+			// Create missing database files privately before SQLite opens them.
+			match std::fs::OpenOptions::new()
+				.write(true)
+				.create_new(true)
+				.mode(0o600)
+				.open(path)
+			{
+				Ok(_) => {}
+				Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+					restrict_file_mode(path)?;
+				}
+				Err(_) => return Err(StoreError::Unavailable),
+			}
+		}
+		let store = Self::initialize(Connection::open(path)?)?;
+		#[cfg(unix)]
+		if on_disk {
+			ensure_private_database_files(path)?;
+		}
+		Ok(store)
 	}
 }
 #[cfg(test)]
@@ -233,6 +291,70 @@ mod tests {
 			0o755
 		);
 		std::fs::remove_dir(root).unwrap();
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn open_enforces_private_0600_permissions_on_database_and_wal_files() {
+		use std::os::unix::fs::PermissionsExt;
+		let root = std::env::temp_dir().join(format!(
+			"serein-db-perms-{}-{}",
+			std::process::id(),
+			std::time::SystemTime::now()
+				.duration_since(std::time::UNIX_EPOCH)
+				.unwrap()
+				.as_nanos()
+		));
+		create_data_dir(&root).unwrap();
+		assert_eq!(
+			std::fs::metadata(&root).unwrap().permissions().mode() & 0o777,
+			0o700
+		);
+		let db = root.join("client.sqlite3");
+		let store = LocalStore::open(&db).unwrap();
+		store.save_game_activity_enabled(true).unwrap();
+		for suffix in ["", "-wal", "-shm"] {
+			let mut file = db.as_os_str().to_os_string();
+			file.push(suffix);
+			let path = Path::new(&file);
+			if path.exists() {
+				assert_eq!(
+					std::fs::symlink_metadata(path)
+						.unwrap()
+						.permissions()
+						.mode() & 0o077,
+					0,
+					"expected 0o600 on {}",
+					path.display()
+				);
+			}
+		}
+		drop(store);
+
+		// Reopening tightens a database file whose permissions were widened.
+		std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).unwrap();
+		let reopened = LocalStore::open(&db).unwrap();
+		assert_eq!(
+			std::fs::symlink_metadata(&db).unwrap().permissions().mode() & 0o777,
+			0o600
+		);
+		drop(reopened);
+		let _ = std::fs::remove_dir_all(&root);
+	}
+
+	#[test]
+	fn open_in_memory_path_creates_no_file_on_disk() {
+		assert!(
+			!Path::new(":memory:").exists(),
+			"precondition: no literal :memory: file in workspace"
+		);
+		let store = LocalStore::open(Path::new(":memory:")).unwrap();
+		store.save_game_activity_enabled(true).unwrap();
+		assert!(store.game_activity_enabled().unwrap());
+		assert!(
+			!Path::new(":memory:").exists(),
+			"LocalStore::open(\":memory:\") must not create a file on disk"
+		);
 	}
 
 	#[cfg(not(feature = "development-data"))]

@@ -26,6 +26,7 @@ description-profile = Choose how you appear across Discord.
 description-general = Startup, window and graphics behavior on this device.
 description-appearance = Theme, colours, window effects and layout.
 description-chat = How messages, media, links and scrolling behave.
+sidebar-filter-dms = Filter direct messages
 description-messaging-permissions = Control who can contact you and how messages are filtered.
 description-notifications = Choose which notifications you receive and how they appear.
 description-registered-games = Share what you play, and fix or add the games NuSerein detects.

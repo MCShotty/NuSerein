@@ -324,19 +324,23 @@ mod native {
 			cbSize: 0,
 		};
 		// Native conversion gives stereo 48 kHz independently of physical output formats.
+		// Request a 40 ms buffer explicitly (400_000 in 100 ns units) so high-latency
+		// drivers do not default to oversized buffers, while keeping per-packet bounds below.
 		unsafe {
 			client.Initialize(
 				AUDCLNT_SHAREMODE_SHARED,
 				AUDCLNT_STREAMFLAGS_LOOPBACK
 					| AUDCLNT_STREAMFLAGS_EVENTCALLBACK
 					| AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-				0,
+				400_000,
 				0,
 				&format,
 				None,
 			)?;
 		}
-		if unsafe { client.GetBufferSize()? } as usize > MAX_AUDIO_SAMPLES / 2 {
+		// Allow drivers that round up their internal ring buffer (up to 400 ms / 19,200 frames);
+		// every GetBuffer packet is still strictly bounded to MAX_AUDIO_SAMPLES in packets().
+		if unsafe { client.GetBufferSize()? } as usize > MAX_AUDIO_SAMPLES * 2 {
 			return Err(E_FAIL.into());
 		}
 		let capture: IAudioCaptureClient = unsafe { client.GetService()? };

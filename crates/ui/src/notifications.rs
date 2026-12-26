@@ -433,6 +433,17 @@ impl MessagingUi {
 									&mut self.profile,
 									&mut self.user_action,
 								);
+							} else if channel.kind == 3 {
+								let shortcuts_available = self.shortcuts_available(state);
+								self.group_menu.context(
+									&response,
+									state,
+									channel,
+									crate::shortcuts::ShortcutView::new(
+										&self.channel_preferences,
+										shortcuts_available,
+									),
+								);
 							}
 							let (unread, count) = row_activity(state, channel, true);
 							// Keyed by channel: auto ids shift as unread conversations come and go.

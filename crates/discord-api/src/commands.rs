@@ -611,7 +611,7 @@ impl DiscordApi {
 						}
 						action => {
 							let id = message.filter(|id| *id != Id(0)).ok_or(Failure::Protocol)?;
-							match action {
+							let wrote = match action {
 								Action::End => {
 									return self
 										.request(
@@ -621,9 +621,12 @@ impl DiscordApi {
 										)
 										.await
 										.and_then(|bytes| {
-											decode::<MessageDto>(&bytes)
-												.map(MessageDto::into_model)
-												.map_err(|_| Failure::Protocol)
+											let dto = decode::<MessageDto>(&bytes)
+												.map_err(|_| Failure::Ambiguous)?;
+											if dto.id != id || dto.channel_id != channel {
+												return Err(Failure::Ambiguous);
+											}
+											Ok(dto.into_model())
 										});
 								}
 								Action::Vote(answers) => {
@@ -641,28 +644,39 @@ impl DiscordApi {
 										Some(serde_json::json!({"answer_ids":answers})),
 									)
 									.await?;
+									true
 								}
-								Action::Read => {}
+								Action::Read => false,
 								Action::Create(_) | Action::Voters { .. } => unreachable!(),
-							}
+							};
+							let read_err = |failure: Failure| {
+								if wrote && !failure.ends_session() {
+									Failure::Ambiguous
+								} else {
+									failure
+								}
+							};
 							let bytes = self
 								.request(
 									Method::GET,
 									&format!("/channels/{channel}/messages?limit=1&around={id}"),
 									None,
 								)
-								.await?;
-							let [dto] =
-								decode::<[MessageDto; 1]>(&bytes).map_err(|_| Failure::Protocol)?;
+								.await
+								.map_err(read_err)?;
+							let [dto] = decode::<[MessageDto; 1]>(&bytes)
+								.map_err(|_| read_err(Failure::Protocol))?;
 							if dto.id != id || dto.channel_id != channel {
-								return Err(Failure::Protocol);
+								return Err(read_err(Failure::Protocol));
 							}
 							return Ok(dto.into_model());
 						}
 					};
-					decode::<MessageDto>(&bytes)
-						.map(MessageDto::into_model)
-						.map_err(|_| Failure::Protocol)
+					let dto = decode::<MessageDto>(&bytes).map_err(|_| Failure::Ambiguous)?;
+					if dto.channel_id != channel {
+						return Err(Failure::Ambiguous);
+					}
+					Ok(dto.into_model())
 				}
 				.await;
 				Event::Polls(E::Result {
@@ -1291,7 +1305,6 @@ impl DiscordApi {
 						channel,
 						id: message,
 					},
-					Err(Failure::Forbidden) => Event::Unavailable(channel),
 					Err(f) => Event::Failure(f),
 				}
 			}
@@ -1358,23 +1371,25 @@ impl DiscordApi {
 					Err(failure) => Event::Failure(failure),
 				}
 			}
-			Command::SendTyping(channel) => {
-				let _ = self.send_typing(channel).await;
-				Event::Typing(client_core::typing::Signal {
+			Command::SendTyping(channel) => match self.send_typing(channel).await {
+				Err(failure) if failure.ends_session() => Event::Failure(failure),
+				_ => Event::Typing(client_core::typing::Signal {
 					channel: Id(0),
 					user: Id(0),
 					timestamp: 0,
 					member: None,
-				})
-			}
+				}),
+			},
 			Command::SetCallRegion { channel, region } => {
-				let _ = self.set_call_region(channel, region.as_deref()).await;
-				Event::Typing(client_core::typing::Signal {
-					channel: Id(0),
-					user: Id(0),
-					timestamp: 0,
-					member: None,
-				})
+				match self.set_call_region(channel, region.as_deref()).await {
+					Err(failure) if failure.ends_session() => Event::Failure(failure),
+					_ => Event::Typing(client_core::typing::Signal {
+						channel: Id(0),
+						user: Id(0),
+						timestamp: 0,
+						member: None,
+					}),
+				}
 			}
 		}
 	}

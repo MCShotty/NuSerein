@@ -1062,7 +1062,10 @@ fn encode_loop(
 			|| keyframe.load(Ordering::Acquire)
 			|| encoding.as_ref().is_some_and(ScreenEncoder::pending)
 		{
-			interval.min(Duration::from_millis(100))
+			next_frame
+				.saturating_duration_since(Instant::now())
+				.min(interval)
+				.min(Duration::from_millis(100))
 		} else {
 			Duration::from_millis(100)
 		};

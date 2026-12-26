@@ -5,9 +5,15 @@ use serde::{Deserialize, Serialize};
 pub const MAX_ANSWERS: usize = 10;
 pub const MAX_BYTES: usize = 8 * 1024;
 
+fn null_default<'de, D: serde::Deserializer<'de>, T: Default + Deserialize<'de>>(
+	d: D,
+) -> Result<T, D::Error> {
+	Option::<T>::deserialize(d).map(Option::unwrap_or_default)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Media {
-	#[serde(default)]
+	#[serde(default, deserialize_with = "null_default")]
 	pub text: String,
 	pub emoji: Option<ReactionEmoji>,
 }
@@ -55,7 +61,7 @@ impl Poll {
 	}
 	pub fn valid(&self) -> bool {
 		valid_question(&self.question)
-			&& (2..=MAX_ANSWERS).contains(&self.answers.len())
+			&& (1..=MAX_ANSWERS).contains(&self.answers.len())
 			&& self.bytes() <= MAX_BYTES
 			&& self.answers.iter().enumerate().all(|(i, a)| {
 				a.id != 0

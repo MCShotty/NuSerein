@@ -44,8 +44,10 @@ fn decode(bytes: &[u8], number: u64) -> Result<(u32, Vec<u8>), DecodeError> {
 	let top = fields(&wire)?;
 	let versions = fields(unique(&top, 1)?.ok_or(DecodeError)?)?;
 	let mut versions = versions.iter().filter(|field| field.number == 3);
-	let version =
-		u32::try_from(versions.next().ok_or(DecodeError)?.integer()?).map_err(|_| DecodeError)?;
+	let version = match versions.next() {
+		Some(field) => u32::try_from(field.integer()?).map_err(|_| DecodeError)?,
+		None => 0,
+	};
 	if versions.next().is_some() {
 		return Err(DecodeError);
 	}
@@ -326,6 +328,16 @@ mod tests {
 		assert!(Favorites::parse(&raw).is_err());
 		assert!(Favorites::decode(br#"{"settings":"","out_of_date":true}"#).is_err());
 		assert!(Favorites::decode(br#"{"settings":""}"#).is_err());
+		// Proto3 omits Versions.data_version (field 3) when it is 0.
+		let fresh = serde_json::to_vec(&serde_json::json!({
+			"settings": STANDARD.encode([10u8, 0])
+		}))
+		.unwrap();
+		assert_eq!(Favorites::decode(&fresh).unwrap().0, 0);
+		assert_eq!(
+			Entrance::decode(&fresh, EntranceTarget::Global).unwrap().0,
+			0
+		);
 	}
 
 	#[test]

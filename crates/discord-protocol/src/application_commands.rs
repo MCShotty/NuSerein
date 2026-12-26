@@ -45,7 +45,16 @@ fn permission_map<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<Id, bool>,
 	impl<'de> Visitor<'de> for PermissionMap {
 		type Value = BTreeMap<Id, bool>;
 		fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-			f.write_str("bounded command permission overrides")
+			f.write_str("bounded command permission overrides or null")
+		}
+		fn visit_none<E>(self) -> Result<Self::Value, E> {
+			Ok(BTreeMap::new())
+		}
+		fn visit_unit<E>(self) -> Result<Self::Value, E> {
+			Ok(BTreeMap::new())
+		}
+		fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+			d.deserialize_map(self)
 		}
 		fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
 			let mut permissions = BTreeMap::new();
@@ -61,7 +70,7 @@ fn permission_map<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<Id, bool>,
 			Ok(permissions)
 		}
 	}
-	d.deserialize_map(PermissionMap)
+	d.deserialize_option(PermissionMap)
 }
 
 #[derive(Deserialize)]
@@ -79,9 +88,19 @@ struct Index {
 	#[serde(default)]
 	applications: Option<List<Application, MAX_COMMANDS>>,
 }
+fn default_chat_input() -> u8 {
+	1
+}
+fn null_chat_input<'de, D: Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
+	Option::<u8>::deserialize(d).map(|v| v.unwrap_or(1))
+}
 #[derive(Deserialize)]
 struct Header {
-	#[serde(rename = "type")]
+	#[serde(
+		rename = "type",
+		default = "default_chat_input",
+		deserialize_with = "null_chat_input"
+	)]
 	kind: u8,
 	#[serde(default)]
 	guild_id: Option<Id>,
@@ -89,7 +108,7 @@ struct Header {
 	contexts: Option<List<u8, 3>>,
 	#[serde(default)]
 	dm_permission: Option<bool>,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "crate::lossy::null_default")]
 	nsfw: bool,
 	#[serde(default)]
 	default_member_permissions: Option<Bits>,
@@ -139,8 +158,11 @@ pub fn decode_context(
 	}
 	let mut commands = Vec::new();
 	let mut command_bytes = 0;
+	let mut seen_ids = std::collections::BTreeSet::new();
 	for raw in index.application_commands.0 {
-		let header: Header = serde_json::from_str(raw.get()).map_err(|_| DecodeError)?;
+		let Ok(header) = serde_json::from_str::<Header>(raw.get()) else {
+			continue;
+		};
 		// NSFW commands are retained here and gated per channel in client-core.
 		if !(1..=3).contains(&header.kind)
 			|| header.guild_id.is_some_and(|id| Some(id) != guild)
@@ -152,16 +174,24 @@ pub fn decode_context(
 		{
 			continue;
 		}
-		let mut command: Command = serde_json::from_str(raw.get()).map_err(|_| DecodeError)?;
+		let Ok(mut command) = serde_json::from_str::<Command>(raw.get()) else {
+			continue;
+		};
+		let Ok(permissions) = header.permissions.unwrap_or_default().checked() else {
+			continue;
+		};
 		command.nsfw = header.nsfw;
 		command.default_member_permissions = header.default_member_permissions.map(|bits| bits.0);
-		command.permissions = header.permissions.unwrap_or_default().checked()?;
+		command.permissions = permissions;
 		if let Some((name, icon, permissions)) = applications.get(&command.application_id) {
 			command.application_name = name.clone();
 			command.application_icon = icon.clone();
 			command.application_permissions = permissions.clone();
 		} else {
 			command.application_name = command.application_id.to_string();
+		}
+		if !command.valid() || !seen_ids.insert(command.id) {
+			continue;
 		}
 		command_bytes += command.bytes();
 		if command_bytes > MAX_CATALOG_BYTES {
@@ -250,5 +280,30 @@ mod parity_tests {
 			)
 			.is_err()
 		);
+		let tolerant = serde_json::json!({
+			"application_commands": [
+				{
+					"id": "40",
+					"version": "41",
+					"application_id": "12",
+					"name": "ping",
+					"description": "Ping command",
+					"nsfw": null,
+					"permissions": {"roles": null, "channels": null}
+				},
+				{
+					"type": 1,
+					"id": "42",
+					"version": "43",
+					"application_id": "12",
+					"name": "INVALID NAME WITH SPACES",
+					"description": "Malformed command"
+				}
+			]
+		});
+		let decoded = decode(&serde_json::to_vec(&tolerant).unwrap(), Some(Id(1))).unwrap();
+		assert_eq!(decoded.len(), 1);
+		assert_eq!(decoded[0].id, Id(40));
+		assert_eq!(decoded[0].kind, 1);
 	}
 }

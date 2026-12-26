@@ -151,7 +151,7 @@ fn validate_attachment_filename(raw: &str) -> Result<String, &'static str> {
 	if trimmed.is_empty()
 		|| trimmed == "."
 		|| trimmed == ".."
-		|| trimmed.chars().count() > 256
+		|| trimmed.len() > 256
 		|| trimmed
 			.chars()
 			.any(|c| c.is_control() || matches!(c, '/' | '\\' | ':'))
@@ -361,6 +361,23 @@ impl MessagingUi {
 	// Core retains static status strings for its callers. Translate the known
 	// admission failures only at the presentation boundary.
 	pub(super) fn composer_send_failure(&mut self, state: &State) {
+		if state.status == "Slowmode is active in this channel; wait before sending again" {
+			let text = if let Some(remaining) = state
+				.selected
+				.and_then(|channel| state.slowmode_remaining(channel, std::time::Instant::now()))
+			{
+				let secs = (remaining.as_millis().div_ceil(1000) as u32).max(1);
+				let formatted = format_slowmode_duration(secs);
+				crate::i18n::translate_args(
+					"composer-slowmode-cooldown",
+					&[("remaining", &formatted)],
+				)
+			} else {
+				state.status.to_owned()
+			};
+			self.toasts.push(design::Level::Warning, text);
+			return;
+		}
 		let key = match state.status {
 			"Nitro is required to use this sticker outside its server" => "composer-sticker-nitro",
 			"This sticker is unavailable in this conversation" => "composer-sticker-unavailable",
@@ -516,8 +533,8 @@ impl MessagingUi {
 							too_large = true;
 							return false;
 						}
-						if text.contains("\r\n") {
-							*text = text.replace("\r\n", "\n");
+						if text.contains('\r') {
+							*text = text.replace("\r\n", "\n").replace('\r', "\n");
 						}
 						let replacement = paste_replacement(&projected, cursor, text);
 						let content = if editing || forum_title {
@@ -1784,18 +1801,18 @@ impl MessagingUi {
 							.inner;
 						let send = enter || send_button.clicked();
 						if count_before + 200 >= max_content {
-							ui.label(
-								RichText::new(format!(
-									"{}",
-									max_content.saturating_sub(count_before)
-								))
-								.size(11.0)
-								.color(if count_before >= max_content {
+							let counter = if count_before > max_content {
+								format!("-{}", count_before - max_content)
+							} else {
+								format!("{}", max_content - count_before)
+							};
+							ui.label(RichText::new(counter).size(11.0).color(
+								if count_before >= max_content {
 									colors.danger
 								} else {
 									colors.muted
-								}),
-							);
+								},
+							));
 						}
 						let pick = ui
 							.add_enabled_ui(
@@ -2111,6 +2128,27 @@ impl MessagingUi {
 									);
 									rich_layout.select_deleted_inline(ctx, composer_id);
 								}
+								let format_bar_rect_id = composer_id.with("selection-format-rect");
+								let format_bar_pointer = ctx
+									.data(|d| d.get_temp::<egui::Rect>(format_bar_rect_id))
+									.is_some_and(|rect| {
+										ctx.input(|i| {
+											i.pointer
+												.interact_pos()
+												.or_else(|| i.pointer.hover_pos())
+												.is_some_and(|pos| rect.contains(pos))
+										})
+									});
+								let prev_format_selection =
+									egui::text_edit::TextEditState::load(ctx, composer_id)
+										.and_then(|s| s.cursor.char_range())
+										.filter(|r| !r.is_empty());
+								if keyboard_enabled
+									&& !self.ime_active && !ime_this_frame
+									&& format_bar_pointer && prev_format_selection.is_some()
+								{
+									ctx.memory_mut(|m| m.request_focus(composer_id));
+								}
 								let selection = text_menu::selection_for_menu(ctx, composer_id);
 								let pasted = keyboard_enabled
 									&& text_menu::begin_paste_undo(ctx, composer_id, draft);
@@ -2307,24 +2345,40 @@ impl MessagingUi {
 								if *draft != before_menu {
 									mention_changed = true;
 								}
+								let format_selection =
+									output.cursor_range.filter(|r| !r.is_empty()).or_else(|| {
+										format_bar_pointer
+											.then_some(prev_format_selection)
+											.flatten()
+									});
 								if keyboard_enabled
 									&& !self.ime_active && !ime_this_frame
 									&& !egui::Popup::is_any_open(ctx)
-									&& let Some(cursor_range) =
-										output.cursor_range.filter(|r| !r.is_empty())
-									&& let Some(updated) = show_selection_format_toolbar(
+									&& let Some(cursor_range) = format_selection
+								{
+									let anchor =
+										output.text_clip_rect.intersect(ctx.content_rect());
+									if let Some(updated) = show_selection_format_toolbar(
 										ctx,
 										composer_id,
-										output.response.rect,
+										anchor,
 										draft,
 										cursor_range,
 										remaining,
 										editing_here,
 									) {
-									output.state.cursor.set_char_range(Some(updated));
-									output.state.clone().store(ctx, composer_id);
-									output.response.request_focus();
-									mention_changed = true;
+										let mut edit_state =
+											egui::text_edit::TextEditState::load(ctx, composer_id)
+												.unwrap_or_else(|| output.state.clone());
+										edit_state.cursor.set_char_range(Some(updated));
+										edit_state.clone().store(ctx, composer_id);
+										text_menu::undo_checkpoint(ctx, composer_id, draft);
+										output.state = edit_state;
+										output.response.request_focus();
+										mention_changed = true;
+									}
+								} else {
+									ctx.data_mut(|d| d.remove::<egui::Rect>(format_bar_rect_id));
 								}
 								let edit = output.response;
 								let cleared = draft.is_empty();
@@ -2620,9 +2674,12 @@ impl MessagingUi {
 		let Some(mut draft) = self.editing_attachment.take() else {
 			return;
 		};
-		if draft.generation != state.generation
-			|| state.selected != Some(draft.channel)
-			|| !state.can_attach(draft.channel)
+		let allowed = if state.is_forum(draft.channel) {
+			self.forum.can_preview_draft(draft.channel) && state.can_attach_post(draft.channel)
+		} else {
+			state.can_attach(draft.channel)
+		};
+		if draft.generation != state.generation || state.selected != Some(draft.channel) || !allowed
 		{
 			return;
 		}
@@ -2880,10 +2937,15 @@ fn show_selection_format_toolbar(
 	editing: bool,
 ) -> Option<egui::text::CCursorRange> {
 	let mut updated = None;
-	let pos = egui::pos2(text_rect.left().max(8.0), (text_rect.top() - 36.0).max(8.0));
-	egui::Area::new(composer_id.with("selection-format-bar"))
+	let bounds = ctx.content_rect().shrink(8.0);
+	let pos = egui::pos2(
+		text_rect.left().clamp(bounds.left(), bounds.right()),
+		(text_rect.top() - 36.0).clamp(bounds.top(), bounds.bottom()),
+	);
+	let area = egui::Area::new(composer_id.with("selection-format-bar"))
 		.order(egui::Order::Foreground)
 		.fixed_pos(pos)
+		.constrain_to(bounds)
 		.show(ctx, |ui| {
 			let colors = design::palette(ui);
 			egui::Frame::new()
@@ -2931,21 +2993,28 @@ fn show_selection_format_toolbar(
 							button.widget_info(|| {
 								egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &tip)
 							});
-							if button.clicked()
-								&& let Some(next) = formatting::apply(
+							if button.clicked() {
+								text_menu::undo_checkpoint(ctx, composer_id, draft);
+								if let Some(next) = formatting::apply(
 									draft,
 									style,
 									Some(cursor),
 									remaining,
 									editing,
 								) {
-								text_menu::undo_checkpoint(ctx, composer_id, draft);
-								updated = Some(next);
+									updated = Some(next);
+								}
 							}
 						}
 					});
 				});
 		});
+	ctx.data_mut(|d| {
+		d.insert_temp(
+			composer_id.with("selection-format-rect"),
+			area.response.rect.expand(4.0),
+		)
+	});
 	updated
 }
 
@@ -3477,5 +3546,14 @@ pub(crate) mod tests {
 		assert!(commands.is_empty());
 		assert_eq!(state.drafts[&channel], "Keep this draft");
 		assert_eq!(state.pending.len(), 64);
+	}
+
+	#[test]
+	fn validate_attachment_filename_enforces_utf8_byte_limit() {
+		assert!(validate_attachment_filename(&"a".repeat(256)).is_ok());
+		assert!(validate_attachment_filename(&"a".repeat(257)).is_err());
+		// 100 CJK chars = 300 UTF-8 bytes (> 256 bytes, must fail to match outgoing.rs).
+		assert!(validate_attachment_filename(&"漢".repeat(100)).is_err());
+		assert!(validate_attachment_filename(&"漢".repeat(85)).is_ok());
 	}
 }

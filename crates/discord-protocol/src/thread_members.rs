@@ -10,15 +10,21 @@ use std::collections::BTreeSet;
 pub const MAX_WIRE: usize = 512 * 1024;
 const MAX_BYTES: usize = 128 * 1024;
 
+fn lenient_member<'de, D: Deserializer<'de>>(d: D) -> Result<MemberDto, D::Error> {
+	let raw = Box::<serde_json::value::RawValue>::deserialize(d)?;
+	crate::decode_member(raw.get().as_bytes())
+		.ok_or_else(|| serde::de::Error::custom("invalid thread member"))
+}
+
 #[derive(Deserialize)]
 struct ThreadMember {
 	user_id: Id,
+	#[serde(deserialize_with = "lenient_member")]
 	member: MemberDto,
 	#[serde(default, deserialize_with = "crate::lenient_presence")]
 	presence: model::Patch<PresenceDto>,
 }
 
-#[derive(Deserialize)]
 struct Snapshot {
 	guild_id: Id,
 	thread_id: Id,
@@ -31,9 +37,12 @@ struct Rows {
 	total: u64,
 }
 
-impl<'de> Deserialize<'de> for Rows {
-	fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-		struct Bounded;
+struct RowsSeed(Id);
+
+impl<'de> serde::de::DeserializeSeed<'de> for RowsSeed {
+	type Value = Rows;
+	fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+		struct Bounded(Id);
 		impl<'de> Visitor<'de> for Bounded {
 			type Value = Rows;
 			fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
@@ -62,12 +71,15 @@ impl<'de> Deserialize<'de> for Rows {
 					if fields.needs_metadata() {
 						missing_identity.push(fields);
 					}
-					let member = MemberItem::Member {
+					let slot = MemberItem::Member {
 						presence: entry.presence,
 						member: Box::new(entry.member),
 					}
-					.into_model()
+					.into_guild_slot(self.0)
 					.ok_or_else(|| serde::de::Error::custom("Invalid thread member"))?;
+					let MemberSlot::Person(member) = slot else {
+						return Err(serde::de::Error::custom("Invalid thread member"));
+					};
 					retained += member.bytes() - size_of::<model::Member>();
 					if !member.valid() || retained > MAX_BYTES {
 						return Err(serde::de::Error::custom("Thread member capacity exceeded"));
@@ -85,7 +97,48 @@ impl<'de> Deserialize<'de> for Rows {
 				})
 			}
 		}
-		d.deserialize_seq(Bounded)
+		d.deserialize_seq(Bounded(self.0))
+	}
+}
+
+struct SnapshotSeed(Id);
+
+impl<'de> serde::de::DeserializeSeed<'de> for SnapshotSeed {
+	type Value = Snapshot;
+	fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+		struct MapVisitor(Id);
+		impl<'de> Visitor<'de> for MapVisitor {
+			type Value = Snapshot;
+			fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+				f.write_str("a thread member snapshot")
+			}
+			fn visit_map<A: serde::de::MapAccess<'de>>(
+				self,
+				mut map: A,
+			) -> Result<Snapshot, A::Error> {
+				let mut guild_id = None;
+				let mut thread_id = None;
+				let mut members = None;
+				while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+					match key.as_ref() {
+						"guild_id" => guild_id = Some(map.next_value()?),
+						"thread_id" => thread_id = Some(map.next_value()?),
+						"members" => members = Some(map.next_value_seed(RowsSeed(self.0))?),
+						_ => {
+							let _ = map.next_value::<IgnoredAny>()?;
+						}
+					}
+				}
+				Ok(Snapshot {
+					guild_id: guild_id
+						.ok_or_else(|| serde::de::Error::missing_field("guild_id"))?,
+					thread_id: thread_id
+						.ok_or_else(|| serde::de::Error::missing_field("thread_id"))?,
+					members: members.ok_or_else(|| serde::de::Error::missing_field("members"))?,
+				})
+			}
+		}
+		d.deserialize_map(MapVisitor(self.0))
 	}
 }
 
@@ -98,7 +151,10 @@ pub fn members(
 	if bytes.len() > MAX_WIRE || guild.0 == 0 || channel.0 == 0 {
 		return Err(DecodeError);
 	}
-	let snapshot: Snapshot = crate::decode(bytes)?;
+	let mut de = serde_json::Deserializer::from_slice(bytes);
+	let snapshot = serde::de::DeserializeSeed::deserialize(SnapshotSeed(guild), &mut de)
+		.map_err(|_| DecodeError)?;
+	de.end().map_err(|_| DecodeError)?;
 	if snapshot.guild_id != guild || snapshot.thread_id != channel {
 		return Err(DecodeError);
 	}
@@ -232,5 +288,28 @@ mod tests {
 			members(&bytes, Id(1), Id(2), 7).is_err(),
 			"retained role vectors exceed the byte cap"
 		);
+
+		let hash = "a".repeat(32);
+		let with_avatar_and_embedded_presence = json!({
+			"user_id": "3",
+			"member": {
+				"user": {"id": "3", "username": "Synthetic"},
+				"avatar": hash,
+				"presence": {"status": "dnd", "activities": [{"type": 0, "name": "Game", "timestamps": {"start": 1.5}}]}
+			}
+		});
+		let list = parse(snapshot(json!([with_avatar_and_embedded_presence]))).unwrap();
+		let model::MemberSlot::Person(member) = list.slots[0].as_ref().unwrap() else {
+			panic!("expected person slot");
+		};
+		assert_eq!(
+			member
+				.user
+				.member_avatar
+				.as_deref()
+				.and_then(|a| a.hash.as_deref()),
+			Some(hash.as_str())
+		);
+		assert_eq!(member.status.as_deref(), Some("dnd"));
 	}
 }

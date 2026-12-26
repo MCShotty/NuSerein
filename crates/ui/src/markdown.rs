@@ -583,6 +583,67 @@ pub(super) fn discord_chat_link(input: &str) -> Option<ChatLink> {
 	})
 }
 
+/// Case-insensitive, multi-word match ranges on `haystack`, guaranteed to lie on UTF-8 char
+/// boundaries and merged in ascending order.
+fn search_highlight_ranges(haystack: &str, query: &str) -> Vec<(usize, usize)> {
+	if haystack.is_empty() || query.is_empty() {
+		return Vec::new();
+	}
+	let terms: Vec<String> = query
+		.split_whitespace()
+		.filter(|term| !term.is_empty())
+		.take(16)
+		.map(str::to_lowercase)
+		.collect();
+	if terms.is_empty() {
+		return Vec::new();
+	}
+	let mut lower = String::with_capacity(haystack.len());
+	let mut byte_map = Vec::with_capacity(haystack.len() + 1);
+	for (orig_index, ch) in haystack.char_indices() {
+		for lowered in ch.to_lowercase() {
+			let len = lowered.len_utf8();
+			lower.push(lowered);
+			for _ in 0..len {
+				byte_map.push(orig_index);
+			}
+		}
+	}
+	byte_map.push(haystack.len());
+	let mut ranges: Vec<(usize, usize)> = Vec::new();
+	for term in &terms {
+		for (offset, matched) in lower.match_indices(term.as_str()) {
+			let start = byte_map[offset];
+			let mut end = byte_map[offset + matched.len()];
+			if end == start {
+				// Case-folding expansion (e.g. 'İ' -> "i\u{307}") landed inside one original char.
+				end = haystack[start..]
+					.chars()
+					.next()
+					.map_or(haystack.len(), |c| start + c.len_utf8());
+			}
+			if start < end {
+				ranges.push((start, end));
+			}
+		}
+	}
+	if ranges.is_empty() {
+		return ranges;
+	}
+	ranges.sort_unstable();
+	let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+	for (start, end) in ranges {
+		if let Some((_, last_end)) = merged.last_mut()
+			&& start <= *last_end
+		{
+			*last_end = (*last_end).max(end);
+		} else {
+			merged.push((start, end));
+		}
+	}
+	merged
+}
+
 pub(super) fn confirm_external_link(
 	ctx: &egui::Context,
 	opening: &mut Option<String>,
@@ -596,19 +657,19 @@ pub(super) fn confirm_external_link(
 		url.scheme() == "https"
 			&& url.port().is_none()
 			&& url.host_str().is_some_and(|host| {
-				[
-					"discord.com",
-					"discord.gg",
-					"discordapp.com",
-					"discordapp.net",
-				]
-				.iter()
-				.any(|domain| {
-					host == *domain
-						|| host
-							.strip_suffix(domain)
-							.is_some_and(|prefix| prefix.ends_with('.'))
-				})
+				matches!(
+					host,
+					"discord.com"
+						| "www.discord.com"
+						| "ptb.discord.com"
+						| "canary.discord.com"
+						| "support.discord.com"
+						| "status.discord.com"
+						| "discord.gg" | "www.discord.gg"
+						| "discordapp.com" | "www.discordapp.com"
+						| "ptb.discordapp.com"
+						| "canary.discordapp.com"
+				)
 			})
 	});
 	if !confirm_links || discord {
@@ -2701,6 +2762,16 @@ impl Formatted {
 		let (spans, right_aligned) = bidi
 			.as_ref()
 			.map_or((spans, false), |(spans, right)| (spans.as_slice(), *right));
+		let visual_source = if bidi.is_some() {
+			Some(
+				spans
+					.iter()
+					.map(|(text, _)| text.as_str())
+					.collect::<String>(),
+			)
+		} else {
+			None
+		};
 		job.halign = if right_aligned {
 			egui::Align::RIGHT
 		} else {
@@ -2765,20 +2836,19 @@ impl Formatted {
 			let mut sections = Vec::new();
 			for section in &job.sections {
 				let mut start = section.byte_range.start;
-				for (offset, matched) in job.text
-					[section.byte_range.start.0..section.byte_range.end.0]
-					.match_indices(query)
-				{
-					let from = section.byte_range.start + offset;
+				let slice = &job.text[section.byte_range.start.0..section.byte_range.end.0];
+				for (match_start, match_end) in search_highlight_ranges(slice, query) {
+					let from = section.byte_range.start + match_start;
+					let to = section.byte_range.start + match_end;
 					let mut normal = section.clone();
 					normal.byte_range = start..from;
 					sections.push(normal);
 					let mut highlighted = section.clone();
-					highlighted.byte_range = from..from + matched.len();
+					highlighted.byte_range = from..to;
 					highlighted.format.background =
 						egui::Color32::from_rgba_unmultiplied(200, 160, 30, 85);
 					sections.push(highlighted);
-					start = from + matched.len();
+					start = to;
 				}
 				let mut tail = section.clone();
 				tail.byte_range = start..section.byte_range.end;
@@ -2856,9 +2926,9 @@ impl Formatted {
 				}
 				row.glyphs = glyphs;
 			}
-			// Selection and copy read the galley's text: expose exactly the original characters.
+			// Selection and copy read the galley's text in glyph order; keep BiDi spans aligned.
 			galley_mut.job = std::sync::Arc::new(LayoutJob::simple(
-				source,
+				visual_source.unwrap_or(source),
 				body,
 				ui.visuals().text_color(),
 				wrap,
@@ -3780,7 +3850,21 @@ mod tests {
 			for (target, confirm_links, opens) in [
 				("https://discord.com/channels/@me/1", true, true),
 				("https://discord.gg/example", true, true),
-				("https://cdn.discordapp.com/attachments/example", true, true),
+				(
+					"https://cdn.discordapp.com/attachments/example",
+					true,
+					false,
+				),
+				(
+					"https://media.discordapp.net/attachments/example",
+					true,
+					false,
+				),
+				(
+					"https://cdn.discordapp.com/attachments/example",
+					false,
+					true,
+				),
 				("https://discord.com.evil.example/", true, false),
 				("https://evildiscord.com/", true, false),
 				("https://discord.com@evil.example/", false, false),
@@ -3804,6 +3888,14 @@ mod tests {
 				output.drop_without_applying_deltas();
 			}
 		}
+		// Case-insensitive and multi-word search highlighting handles ASCII and Unicode safely.
+		let text = "Hello Rust World — RUST and İstanbul";
+		let ranges = search_highlight_ranges(text, "rust hello istanbul");
+		let matched: Vec<&str> = ranges.iter().map(|&(s, e)| &text[s..e]).collect();
+		assert_eq!(matched, vec!["Hello", "Rust", "RUST"]);
+		let unicode = search_highlight_ranges("Café résumé", "café");
+		assert_eq!(unicode.len(), 1);
+		assert_eq!(&"Café résumé"[unicode[0].0..unicode[0].1], "Café");
 	}
 
 	#[test]

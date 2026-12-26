@@ -299,6 +299,7 @@ enum Destination {
 	Send {
 		nonce: String,
 		reply: Option<client_core::Reply>,
+		tts: bool,
 	},
 	Post {
 		guild: model::Id,
@@ -388,8 +389,8 @@ impl DiscordApi {
 				nonce,
 				reply,
 				sticker: None,
-				..
-			} => (channel, content, Destination::Send { nonce, reply }),
+				tts,
+			} => (channel, content, Destination::Send { nonce, reply, tts }),
 			// A forum post is one request: its files are staged before the thread exists.
 			Command::CreatePost {
 				parent,
@@ -480,11 +481,11 @@ impl DiscordApi {
 					result,
 				})
 			}
-			Destination::Send { nonce, reply } => {
+			Destination::Send { nonce, reply, tts } => {
 				let result = tokio::select! {
 					biased;
 					_ = cancelled(&mut cancel) => Err(Failure::Ambiguous),
-					result = self.send_message(channel, &content, &nonce, reply, Some(attachment), None) => result,
+					result = self.send_message_with_captcha(channel, &content, &nonce, (reply, Some(attachment), None), tts, None, None) => result,
 				};
 				progress.send_replace(status(&result));
 				Event::SendResult { nonce, result }
@@ -1375,5 +1376,63 @@ mod tests {
 	            }
 	        }).await.unwrap();
 		}
+	}
+
+	#[tokio::test]
+	async fn upload_message_preserves_tts_flag() {
+		tokio::time::timeout(Duration::from_secs(5), async {
+			let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+			let storage = TcpListener::bind("127.0.0.1:0").await.unwrap();
+			let mut api = api();
+			api.base = format!("http://{}", listener.local_addr().unwrap());
+			api.upload_origin = Some(storage.local_addr().unwrap());
+			let target = format!("http://{}/signed", storage.local_addr().unwrap());
+			let server = tokio::spawn(async move {
+				let (mut socket, _) = listener.accept().await.unwrap();
+				request(&mut socket).await;
+				respond(
+					&mut socket,
+					"200 OK",
+					&serde_json::json!({"attachments":[{"upload_url":target,"upload_filename":"synthetic/tts.png"}]}).to_string(),
+				)
+				.await;
+				let (mut put_socket, _) = storage.accept().await.unwrap();
+				request(&mut put_socket).await;
+				respond(&mut put_socket, "200 OK", "").await;
+				let (mut msg_socket, _) = listener.accept().await.unwrap();
+				let (head, body) = request(&mut msg_socket).await;
+				assert!(head.starts_with("POST /channels/1/messages HTTP/1.1"));
+				let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+				assert_eq!(payload["tts"], serde_json::json!(true));
+				respond(
+					&mut msg_socket,
+					"200 OK",
+					r#"{"id":"99","channel_id":"1","author":{"id":"2","username":"Synthetic"},"content":"hello","nonce":"n1"}"#,
+				)
+				.await;
+			});
+			let source = Source::pasted_png(b"PNG".to_vec()).unwrap();
+			let (progress, _) = watch::channel(Status::Preparing);
+			let (_cancel, cancel) = watch::channel(false);
+			let event = api
+				.upload_message(
+					Command::Send {
+						channel: model::Id(1),
+						content: "hello".into(),
+						nonce: "n1".into(),
+						reply: None,
+						sticker: None,
+						tts: true,
+					},
+					source,
+					progress,
+					cancel,
+				)
+				.await;
+			assert!(matches!(event, Event::SendResult { result: Ok(_), .. }));
+			server.await.unwrap();
+		})
+		.await
+		.unwrap();
 	}
 }

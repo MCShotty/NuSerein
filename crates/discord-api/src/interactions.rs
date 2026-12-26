@@ -579,6 +579,13 @@ mod tests {
 				permission_index["application_commands"][0]["default_member_permissions"] = bits;
 				assert!(decode_permissions(&permission_index).is_ok());
 			}
+			let rejected = |index: &Value, application_layer: bool| {
+				if application_layer {
+					decode_permissions(index).is_err()
+				} else {
+					decode_permissions(index).map_or(true, |cmds| cmds.is_empty())
+				}
+			};
 			for bits in [
 				json!(-1),
 				json!(""),
@@ -586,7 +593,7 @@ mod tests {
 				json!(format!("{}0", u128::MAX)),
 			] {
 				permission_index["application_commands"][0]["default_member_permissions"] = bits;
-				assert!(decode_permissions(&permission_index).is_err());
+				assert!(rejected(&permission_index, false));
 			}
 			permission_index["application_commands"][0]["default_member_permissions"] = Value::Null;
 			let roles: serde_json::Map<_, _> =
@@ -601,23 +608,25 @@ mod tests {
 				permission_index[rows][0]["permissions"] = json!({"roles":roles});
 				assert!(decode_permissions(&permission_index).is_ok());
 				permission_index[rows][0]["permissions"]["roles"]["101"] = json!(true);
-				assert!(decode_permissions(&permission_index).is_err());
+				assert!(rejected(&permission_index, application_layer));
 				permission_index[rows][0]["permissions"] = json!({"roles":roles});
 				permission_index[rows][0]["permissions"]["user"] = json!(false);
-				assert!(decode_permissions(&permission_index).is_err());
+				assert!(rejected(&permission_index, application_layer));
 				permission_index[rows][0]["permissions"] = json!({"roles":{"0":true}});
-				assert!(decode_permissions(&permission_index).is_err());
+				assert!(rejected(&permission_index, application_layer));
 				permission_index[rows][0]["permissions"] = json!({"roles":{"20":true}});
 				let duplicate = serde_json::to_string(&permission_index)
 					.unwrap()
 					.replace("\"20\":true", "\"20\":true,\"20\":false");
-				assert!(
-					discord_protocol::application_commands::decode(
-						duplicate.as_bytes(),
-						Some(Id(20))
-					)
-					.is_err()
+				let dup_result = discord_protocol::application_commands::decode(
+					duplicate.as_bytes(),
+					Some(Id(20)),
 				);
+				assert!(if application_layer {
+					dup_result.is_err()
+				} else {
+					dup_result.map_or(true, |cmds| cmds.is_empty())
+				});
 			}
 			permission_index["applications"][0]["permissions"] = json!({"roles":roles});
 			permission_index["application_commands"][0]["permissions"] = Value::Null;

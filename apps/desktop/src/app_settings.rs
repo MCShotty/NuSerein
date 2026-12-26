@@ -1,13 +1,16 @@
 use local_store::AppPreferences;
+use std::time::{Duration, Instant};
 
 pub const MIN_WINDOW_SIZE: [u32; 2] = [760, 520];
 pub const DEFAULT_WINDOW_SIZE: [u32; 2] = [1120, 760];
+const GEOMETRY_DEBOUNCE: Duration = Duration::from_millis(500);
 
 #[derive(Default)]
 pub struct Settings {
 	pub current: AppPreferences,
 	pub loaded: bool,
 	pub state: crate::toggle_setting::Settings,
+	pub(crate) geometry_pending: Option<(local_store::WindowGeometry, Instant)>,
 }
 
 impl Settings {
@@ -19,6 +22,38 @@ impl Settings {
 		};
 		settings.state.failed = !settings.loaded;
 		settings
+	}
+	/// Records a valid window geometry change for debounced persistence.
+	pub fn observe_window_geometry(&mut self, geometry: local_store::WindowGeometry, now: Instant) {
+		if !geometry.is_valid() {
+			return;
+		}
+		if self.current.window_geometry == Some(geometry) {
+			self.geometry_pending = None;
+			return;
+		}
+		if self
+			.geometry_pending
+			.is_some_and(|(pending, _)| pending == geometry)
+		{
+			return;
+		}
+		self.geometry_pending = Some((geometry, now + GEOMETRY_DEBOUNCE));
+	}
+	/// Promotes debounced geometry to `dirty` once the quiet window elapses (or immediately when `force`).
+	/// Returns the remaining delay when a repaint timer should be scheduled.
+	pub fn flush_window_geometry(&mut self, now: Instant, force: bool) -> Option<Duration> {
+		let (geometry, due) = self.geometry_pending?;
+		if force || now >= due {
+			self.geometry_pending = None;
+			if self.current.window_geometry != Some(geometry) {
+				self.current.window_geometry = Some(geometry);
+				self.state.dirty = true;
+			}
+			None
+		} else {
+			Some(due.saturating_duration_since(now))
+		}
 	}
 	pub fn save(&mut self, cache: Option<&crate::cache::Cache>, generation: u64) -> bool {
 		// Never replace an unread preference row with startup defaults after a read failure.
@@ -599,5 +634,66 @@ mod tests {
 		settings.observe(&ui);
 		assert!(settings.current.media_output.is_none());
 		assert!(settings.state.dirty);
+	}
+
+	#[test]
+	fn window_geometry_debounce_coalesces_drag_and_flushes_on_exit() {
+		let mut settings = Settings {
+			loaded: true,
+			..Default::default()
+		};
+		let t0 = Instant::now();
+		let first = local_store::WindowGeometry {
+			size: [1200, 800],
+			position: Some([10, 20]),
+			maximized: false,
+		};
+		let second = local_store::WindowGeometry {
+			size: [1280, 820],
+			position: Some([30, 40]),
+			maximized: false,
+		};
+		settings.observe_window_geometry(first, t0);
+		assert!(!settings.state.dirty);
+		assert_eq!(settings.current.window_geometry, None);
+		assert!(
+			settings
+				.flush_window_geometry(t0 + Duration::from_millis(200), false)
+				.is_some()
+		);
+		assert!(!settings.state.dirty);
+
+		// A later drag step pushes the deadline forward and supersedes the earlier step.
+		settings.observe_window_geometry(second, t0 + Duration::from_millis(300));
+		assert!(
+			settings
+				.flush_window_geometry(t0 + Duration::from_millis(600), false)
+				.is_some()
+		);
+		assert!(!settings.state.dirty);
+
+		// Once 500ms elapse after the last step, geometry promotes to dirty.
+		assert_eq!(
+			settings.flush_window_geometry(t0 + Duration::from_millis(800), false),
+			None
+		);
+		assert!(settings.state.dirty);
+		assert_eq!(settings.current.window_geometry, Some(second));
+
+		// Forced flush on clean exit promotes pending geometry immediately.
+		settings.state.dirty = false;
+		let third = local_store::WindowGeometry {
+			size: [1400, 900],
+			position: Some([50, 60]),
+			maximized: true,
+		};
+		settings.observe_window_geometry(third, t0 + Duration::from_secs(2));
+		assert!(!settings.state.dirty);
+		assert_eq!(
+			settings.flush_window_geometry(t0 + Duration::from_secs(2), true),
+			None
+		);
+		assert!(settings.state.dirty);
+		assert_eq!(settings.current.window_geometry, Some(third));
 	}
 }

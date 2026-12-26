@@ -20,6 +20,52 @@ struct DragRole {
 	guild: Id,
 	role: Id,
 }
+
+/// Computes target Discord role position (higher position = higher in list) for dropping `source_pos`
+/// above or below `target_pos`. Returns `None` if the drop is a no-op or targets `@everyone` (0).
+fn role_drop_position(source_pos: i32, target_pos: i32, below: bool) -> Option<i32> {
+	if target_pos <= 0 || source_pos <= 0 {
+		return None;
+	}
+	let position = if below {
+		if source_pos > target_pos {
+			target_pos
+		} else {
+			(target_pos - 1).max(1)
+		}
+	} else if source_pos < target_pos {
+		target_pos
+	} else {
+		target_pos + 1
+	};
+	(position != source_pos && position > 0).then_some(position)
+}
+
+fn paint_drag_grip(painter: &egui::Painter, center: egui::Pos2, color: Color32) {
+	for dx in [-2.0, 2.0] {
+		for dy in [-4.0, 0.0, 4.0] {
+			painter.circle_filled(center + egui::vec2(dx, dy), 1.1, color);
+		}
+	}
+}
+
+fn paint_drag_ghost(ctx: &egui::Context, pos: egui::Pos2, name: &str) {
+	let colors = design::palette_for(ctx);
+	egui::Area::new(egui::Id::unique("role-drag-ghost"))
+		.order(egui::Order::Tooltip)
+		.interactable(false)
+		.fixed_pos(pos + egui::vec2(14.0, 12.0))
+		.show(ctx, |ui| {
+			egui::Frame::new()
+				.fill(colors.raised.to_opaque())
+				.stroke(egui::Stroke::new(1.0, colors.accent))
+				.corner_radius(6)
+				.inner_margin(egui::Margin::symmetric(10, 5))
+				.show(ui, |ui| {
+					ui.label(design::medium(ui, name, 13.0).color(colors.text_strong));
+				});
+		});
+}
 #[derive(Default)]
 pub(super) struct RolesUi {
 	role_preview: crate::role_preview::Preview,
@@ -314,17 +360,45 @@ impl RolesUi {
 		});
 		ui.add_space(20.0);
 		if let Some(catalog) = &state.server_admin.roles {
+			let mut nav_move = None;
+			let mut dragged_name: Option<String> = None;
+			let dragging = egui::DragAndDrop::payload::<DragRole>(ui.ctx());
+			let can_reorder = !state.server_admin.pending && !self.has_changes();
 			egui::ScrollArea::vertical()
 				.id_salt("role-navigation-scroll")
 				.show(ui, |ui| {
 					for role in &catalog.items {
+						let is_dragged = dragging.as_deref().is_some_and(|d| {
+							d.generation == state.generation
+								&& d.guild == guild && d.role == role.id
+						});
+						if is_dragged {
+							dragged_name = Some(role.name.clone());
+						}
 						let color = rgb(role.colors.primary);
-						let response = ui.add_sized(
-							[width, 36.0],
-							egui::Button::new(())
-								.selected(self.selected == Some(role.id))
-								.right_text(""),
-						);
+						let response = ui
+							.scope(|ui| {
+								if is_dragged {
+									ui.set_opacity(0.45);
+								}
+								ui.add_sized(
+									[width, 36.0],
+									egui::Button::new(())
+										.sense(
+											if role.id != guild
+												&& can_reorder && state
+												.can_edit_guild_role(guild, role.id)
+											{
+												egui::Sense::click_and_drag()
+											} else {
+												egui::Sense::click()
+											},
+										)
+										.selected(self.selected == Some(role.id))
+										.right_text(""),
+								)
+							})
+							.inner;
 						ui.painter().circle_filled(
 							response.rect.left_center() + egui::vec2(14.0, 0.0),
 							6.0,
@@ -359,8 +433,72 @@ impl RolesUi {
 						if response.clicked() {
 							self.switch(Some(role.id), guild);
 						}
+						if role.id != guild
+							&& can_reorder && state.can_edit_guild_role(guild, role.id)
+							&& response.drag_started_by(egui::PointerButton::Primary)
+						{
+							response.dnd_set_drag_payload(DragRole {
+								generation: state.generation,
+								guild,
+								role: role.id,
+							});
+						}
+						if role.id != guild && can_reorder {
+							let below = ui
+								.ctx()
+								.pointer_hover_pos()
+								.is_some_and(|p| p.y >= response.rect.center().y);
+							if let Some(source) = response.dnd_hover_payload::<DragRole>()
+								&& source.generation == state.generation
+								&& source.guild == guild && source.role != role.id
+								&& let Some(source_pos) = catalog
+									.items
+									.iter()
+									.find(|r| r.id == source.role)
+									.map(|r| r.position) && let Some(target_pos) =
+								role_drop_position(source_pos, role.position, below)
+								&& state.can_move_guild_role(guild, source.role, target_pos)
+							{
+								let y = if below {
+									response.rect.bottom()
+								} else {
+									response.rect.top()
+								};
+								ui.painter().hline(
+									response.rect.x_range(),
+									y,
+									egui::Stroke::new(2.0, design::palette(ui).accent),
+								);
+							}
+							if let Some(source) = response.dnd_release_payload::<DragRole>()
+								&& source.generation == state.generation
+								&& source.guild == guild && source.role != role.id
+								&& let Some(source_pos) = catalog
+									.items
+									.iter()
+									.find(|r| r.id == source.role)
+									.map(|r| r.position) && let Some(target_pos) =
+								role_drop_position(source_pos, role.position, below)
+								&& state.can_move_guild_role(guild, source.role, target_pos)
+							{
+								nav_move = Some(Action::Move {
+									id: source.role,
+									position: target_pos,
+								});
+							}
+						}
 					}
 				});
+			if let Some(name) = dragged_name
+				&& let Some(pos) = ui.ctx().pointer_hover_pos()
+			{
+				paint_drag_ghost(ui.ctx(), pos, &name);
+			}
+			if let Some(action) = nav_move
+				&& !Self::dispatch(state, guild, action, commands)
+			{
+				self.error = Some("server-roles-cannot-move");
+			}
 		}
 	}
 	pub fn show(
@@ -548,176 +686,230 @@ impl RolesUi {
 		});
 		ui.separator();
 		let mut action = None;
+		let mut dragged_name: Option<String> = None;
+		let dragging = egui::DragAndDrop::payload::<DragRole>(ui.ctx());
 		for role in catalog.items.iter().filter(|role| {
 			role.id != guild && (query.is_empty() || role.name.to_lowercase().contains(&query))
 		}) {
+			let is_dragged = dragging.as_deref().is_some_and(|d| {
+				d.generation == state.generation && d.guild == guild && d.role == role.id
+			});
+			if is_dragged {
+				dragged_name = Some(role.name.clone());
+			}
+			let can_drag = state.can_edit_guild_role(guild, role.id)
+				&& !state.server_admin.pending
+				&& self.search.is_empty();
 			ui.push_id(role.id, |ui| {
 				let row = ui
-					.horizontal(|ui| {
-						let color = if role.colors.primary == 0 {
-							colors.muted
-						} else {
-							rgb(role.colors.primary)
-						};
-						let name_width = width * 0.52;
-						let (rect, response) = ui.allocate_exact_size(
-							egui::vec2(name_width, 58.0),
-							egui::Sense::click_and_drag(),
-						);
-						let name = crate::role_names::galley(
-							ui,
-							&role.name,
-							egui::FontId::proportional(16.0),
-							Some(role.colors),
-							colors.chat,
-							colors.text,
-							name_width - 32.0,
-						);
-						ui.painter().circle_filled(
-							rect.left_center() + egui::vec2(9.0, 0.0),
-							8.0,
-							color,
-						);
-						ui.painter().galley(
-							rect.left_center() + egui::vec2(28.0, -name.size().y / 2.0),
-							name,
-							colors.text,
-						);
-						response.widget_info(|| {
-							egui::WidgetInfo::labeled(
-								egui::Role::Button,
-								true,
-								format!(
-									"{} {}",
-									crate::i18n::translate("server-roles-list-edit-role"),
-									role.name
-								),
-							)
-						});
-						if response.clicked() {
-							self.switch(Some(role.id), guild);
+					.scope(|ui| {
+						if is_dragged {
+							ui.set_opacity(0.45);
 						}
-						if state.can_edit_guild_role(guild, role.id)
-							&& !state.server_admin.pending
-							&& self.search.is_empty()
-						{
-							response.dnd_set_drag_payload(DragRole {
-								generation: state.generation,
-								guild,
-								role: role.id,
-							});
-						}
-						fixed_label(
-							ui,
-							&role.member_count.map_or_else(
-								|| crate::i18n::translate("server-roles-list-unknown"),
-								|count| count.to_string(),
-							),
-							(width * 0.48 - 116.0).max(48.0),
-							false,
-						);
-						if boxed_icon(ui, icons::Icon::Pencil, "server-roles-list-edit-role-2")
-							.clicked()
-						{
-							self.switch(Some(role.id), guild);
-						}
-						let menu =
-							boxed_icon(ui, icons::Icon::More, "server-roles-list-role-actions");
-						egui::Popup::menu(&menu).show(|ui| {
-							if state.guild_permission(guild, p::ADMINISTRATOR)
-								&& ui
-									.button(crate::i18n::translate(
-										"server-roles-list-view-as-role",
-									))
-									.clicked()
-							{
-								self.preview_as_role(state, guild, role.id);
-								ui.close();
+						ui.horizontal(|ui| {
+							let color = if role.colors.primary == 0 {
+								colors.muted
+							} else {
+								rgb(role.colors.primary)
+							};
+							let name_width = width * 0.52;
+							let (rect, response) = ui.allocate_exact_size(
+								egui::vec2(name_width, 58.0),
+								if can_drag {
+									egui::Sense::click_and_drag()
+								} else {
+									egui::Sense::click()
+								},
+							);
+							let grip_offset = if can_drag {
+								paint_drag_grip(
+									ui.painter(),
+									rect.left_center() + egui::vec2(6.0, 0.0),
+									if response.hovered() || is_dragged {
+										colors.text
+									} else {
+										colors.muted.gamma_multiply(0.6)
+									},
+								);
+								14.0
+							} else {
+								0.0
+							};
+							let name = crate::role_names::galley(
+								ui,
+								&role.name,
+								egui::FontId::proportional(16.0),
+								Some(role.colors),
+								colors.chat,
+								colors.text,
+								(name_width - 32.0 - grip_offset).max(24.0),
+							);
+							ui.painter().circle_filled(
+								rect.left_center() + egui::vec2(9.0 + grip_offset, 0.0),
+								8.0,
+								color,
+							);
+							ui.painter().galley(
+								rect.left_center()
+									+ egui::vec2(28.0 + grip_offset, -name.size().y / 2.0),
+								name,
+								colors.text,
+							);
+							if can_drag && response.hovered() {
+								ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
 							}
-							if !role.managed
-								&& state.can_create_guild_role(guild)
-								&& ui
-									.button(crate::i18n::translate(
-										"server-roles-list-duplicate-role",
-									))
-									.clicked()
-							{
-								let base: String = role.name.chars().take(95).collect();
-								let name = crate::i18n::translate_args(
-									"server-roles-duplicate-name",
-									&[("name", &base)],
+							response.widget_info(|| {
+								egui::WidgetInfo::labeled(
+									egui::Role::Button,
+									true,
+									format!(
+										"{} {}",
+										crate::i18n::translate("server-roles-list-edit-role"),
+										role.name
+									),
 								)
-								.replace(['\u{2068}', '\u{2069}'], "");
-								action = Some(Action::Create(Edit {
-									name: Some(name),
-									colors: Some(role.colors),
-									permissions: Some(role.permissions),
-									permission_mask: role.permissions,
-									hoist: Some(role.hoist),
-									mentionable: Some(role.mentionable),
-									unicode_emoji: role
-										.unicode_emoji
-										.clone()
-										.map_or(Patch::Absent, Patch::Value),
-									..Edit::default()
-								}));
-								ui.close();
+							});
+							if response.clicked() {
+								self.switch(Some(role.id), guild);
 							}
-
-							if ui
-								.button(crate::i18n::translate("server-roles-list-edit-role-2"))
+							if can_drag {
+								response.dnd_set_drag_payload(DragRole {
+									generation: state.generation,
+									guild,
+									role: role.id,
+								});
+							}
+							fixed_label(
+								ui,
+								&role.member_count.map_or_else(
+									|| crate::i18n::translate("server-roles-list-unknown"),
+									|count| count.to_string(),
+								),
+								(width * 0.48 - 116.0).max(48.0),
+								false,
+							);
+							if boxed_icon(ui, icons::Icon::Pencil, "server-roles-list-edit-role-2")
 								.clicked()
 							{
 								self.switch(Some(role.id), guild);
-								ui.close();
 							}
-							if state.can_move_guild_role(guild, role.id, role.position + 1)
-								&& ui
-									.button(crate::i18n::translate("server-roles-list-move-up"))
-									.clicked()
-							{
-								action = Some(Action::Move {
-									id: role.id,
-									position: role.position + 1,
-								});
-								ui.close();
-							}
-							if state.can_move_guild_role(guild, role.id, role.position - 1)
-								&& ui
-									.button(crate::i18n::translate("server-roles-list-move-down"))
-									.clicked()
-							{
-								action = Some(Action::Move {
-									id: role.id,
-									position: role.position - 1,
-								});
-								ui.close();
-							}
-							if state.can_delete_guild_role(guild, role.id)
-								&& ui
-									.button(
-										RichText::new(crate::i18n::translate(
-											"server-roles-list-delete-role",
+							let menu =
+								boxed_icon(ui, icons::Icon::More, "server-roles-list-role-actions");
+							egui::Popup::menu(&menu).show(|ui| {
+								if state.guild_permission(guild, p::ADMINISTRATOR)
+									&& ui
+										.button(crate::i18n::translate(
+											"server-roles-list-view-as-role",
 										))
-										.color(colors.danger),
+										.clicked()
+								{
+									self.preview_as_role(state, guild, role.id);
+									ui.close();
+								}
+								if !role.managed
+									&& state.can_create_guild_role(guild)
+									&& ui
+										.button(crate::i18n::translate(
+											"server-roles-list-duplicate-role",
+										))
+										.clicked()
+								{
+									let base: String = role.name.chars().take(95).collect();
+									let name = crate::i18n::translate_args(
+										"server-roles-duplicate-name",
+										&[("name", &base)],
 									)
+									.replace(['\u{2068}', '\u{2069}'], "");
+									action = Some(Action::Create(Edit {
+										name: Some(name),
+										colors: Some(role.colors),
+										permissions: Some(role.permissions),
+										permission_mask: role.permissions,
+										hoist: Some(role.hoist),
+										mentionable: Some(role.mentionable),
+										unicode_emoji: role
+											.unicode_emoji
+											.clone()
+											.map_or(Patch::Absent, Patch::Value),
+										..Edit::default()
+									}));
+									ui.close();
+								}
+
+								if ui
+									.button(crate::i18n::translate("server-roles-list-edit-role-2"))
 									.clicked()
-							{
-								self.delete = Some(role.id);
-								ui.close();
-							}
-						});
+								{
+									self.switch(Some(role.id), guild);
+									ui.close();
+								}
+								if state.can_move_guild_role(guild, role.id, role.position + 1)
+									&& ui
+										.button(crate::i18n::translate("server-roles-list-move-up"))
+										.clicked()
+								{
+									action = Some(Action::Move {
+										id: role.id,
+										position: role.position + 1,
+									});
+									ui.close();
+								}
+								if state.can_move_guild_role(guild, role.id, role.position - 1)
+									&& ui
+										.button(crate::i18n::translate(
+											"server-roles-list-move-down",
+										))
+										.clicked()
+								{
+									action = Some(Action::Move {
+										id: role.id,
+										position: role.position - 1,
+									});
+									ui.close();
+								}
+								if state.can_delete_guild_role(guild, role.id)
+									&& ui
+										.button(
+											RichText::new(crate::i18n::translate(
+												"server-roles-list-delete-role",
+											))
+											.color(colors.danger),
+										)
+										.clicked()
+								{
+									self.delete = Some(role.id);
+									ui.close();
+								}
+							});
+						})
+						.response
 					})
-					.response;
+					.inner;
+				let below = ui
+					.ctx()
+					.pointer_hover_pos()
+					.is_some_and(|p| p.y >= row.rect.center().y);
 				if let Some(source) = row.dnd_hover_payload::<DragRole>()
 					&& source.generation == state.generation
 					&& source.guild == guild
 					&& source.role != role.id
-					&& state.can_move_guild_role(guild, source.role, role.position)
+					&& self.search.is_empty()
+					&& let Some(source_pos) = catalog
+						.items
+						.iter()
+						.find(|r| r.id == source.role)
+						.map(|r| r.position)
+					&& let Some(target_pos) = role_drop_position(source_pos, role.position, below)
+					&& state.can_move_guild_role(guild, source.role, target_pos)
 				{
+					let y = if below {
+						row.rect.bottom()
+					} else {
+						row.rect.top()
+					};
 					ui.painter().hline(
 						row.rect.x_range(),
-						row.rect.top(),
+						y,
 						egui::Stroke::new(2.0, colors.accent),
 					);
 				}
@@ -726,15 +918,26 @@ impl RolesUi {
 					&& source.guild == guild
 					&& source.role != role.id
 					&& self.search.is_empty()
-					&& state.can_move_guild_role(guild, source.role, role.position)
+					&& let Some(source_pos) = catalog
+						.items
+						.iter()
+						.find(|r| r.id == source.role)
+						.map(|r| r.position)
+					&& let Some(target_pos) = role_drop_position(source_pos, role.position, below)
+					&& state.can_move_guild_role(guild, source.role, target_pos)
 				{
 					action = Some(Action::Move {
 						id: source.role,
-						position: role.position,
+						position: target_pos,
 					});
 				}
 				ui.separator();
 			});
+		}
+		if let Some(name) = dragged_name
+			&& let Some(pos) = ui.ctx().pointer_hover_pos()
+		{
+			paint_drag_ghost(ui.ctx(), pos, &name);
 		}
 		if let Some(action) = action
 			&& !Self::dispatch(state, guild, action, commands)
@@ -2673,5 +2876,17 @@ mod tests {
 			}
 			.valid()
 		);
+	}
+
+	#[test]
+	fn role_drop_position_computes_above_and_below_moves() {
+		assert_eq!(role_drop_position(1, 3, false), Some(3));
+		assert_eq!(role_drop_position(1, 3, true), Some(2));
+		assert_eq!(role_drop_position(4, 2, true), Some(2));
+		assert_eq!(role_drop_position(4, 2, false), Some(3));
+		assert_eq!(role_drop_position(3, 2, false), None);
+		assert_eq!(role_drop_position(2, 3, true), None);
+		assert_eq!(role_drop_position(2, 0, false), None);
+		assert_eq!(role_drop_position(0, 2, false), None);
 	}
 }

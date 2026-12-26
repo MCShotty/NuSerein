@@ -87,7 +87,7 @@ pub struct AppPreferences {
 	/// Horizontally mirror the local camera self-preview without altering outgoing video.
 	#[serde(default)]
 	pub mirror_camera: bool,
-	/// Persisted soundboard playback volume (0..=200%).
+	/// Persisted soundboard playback volume (0..=100%).
 	#[serde(default)]
 	pub soundboard_volume: u16,
 	/// Per-streamer Go Live playback volume overrides (0..=200%), bounded to 128 entries.
@@ -292,11 +292,19 @@ pub enum Appearance {
 
 impl LocalStore {
 	pub fn app_preferences(&self) -> Result<AppPreferences> {
-		let value: Option<String> = self.0.query_row(
-            "SELECT CASE WHEN length(CAST(value AS BLOB))<=32768 THEN value ELSE NULL END FROM app_preferences WHERE singleton=1",
-            [], |row| row.get(0)).optional()?;
+		let value: Option<Option<String>> = self
+			.0
+			.query_row(
+				"SELECT CASE WHEN typeof(value)='text' AND length(CAST(value AS BLOB))<=32768 THEN value ELSE NULL END FROM app_preferences WHERE singleton=1",
+				[],
+				|row| row.get(0),
+			)
+			.optional()?;
 		let value: AppPreferences = match value {
-			Some(value) => serde_json::from_str(&value).map_err(|_| StoreError::Incompatible)?,
+			Some(Some(value)) => {
+				serde_json::from_str(&value).map_err(|_| StoreError::Incompatible)?
+			}
+			Some(None) => return Err(StoreError::Incompatible),
 			None => AppPreferences::default(),
 		};
 		if !value.is_valid() {
@@ -547,5 +555,33 @@ impl LocalStore {
 			Some(_) => return Err(StoreError::Capacity),
 		}
 		Ok(())
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use rusqlite::Connection;
+
+	#[test]
+	fn oversized_app_preferences_returns_incompatible_instead_of_unavailable() {
+		let store = LocalStore::initialize(Connection::open_in_memory().unwrap()).unwrap();
+		let oversized = format!("{{\"language\":\"{}\"}}", "a".repeat(33_000));
+		store
+			.0
+			.execute_batch("PRAGMA ignore_check_constraints=ON;")
+			.unwrap();
+		store
+			.0
+			.execute(
+				"INSERT OR REPLACE INTO app_preferences(singleton, value) VALUES(1, ?1)",
+				[&oversized],
+			)
+			.unwrap();
+		store
+			.0
+			.execute_batch("PRAGMA ignore_check_constraints=OFF;")
+			.unwrap();
+		assert_eq!(store.app_preferences(), Err(StoreError::Incompatible));
 	}
 }

@@ -1646,6 +1646,9 @@ impl MessagingUi {
 		if !self.settings.open || self.settings.page != Page::Account {
 			self.settings.account.conceal();
 		}
+		if !self.settings.open || !matches!(self.settings.page, Page::Keybinds | Page::Voice) {
+			self.keybind_capture = None;
+		}
 	}
 
 	fn profile_settings(
@@ -3939,6 +3942,49 @@ mod keybind_tests {
 		assert!(
 			last_delay >= std::time::Duration::from_secs(1),
 			"idle sub-nav page must settle without continuous repaint requests; got {last_delay:?}"
+		);
+	}
+
+	#[test]
+	fn keybind_capture_clears_when_switching_page_or_closing_settings() {
+		let ctx = egui::Context::default();
+		crate::design::apply(&ctx);
+		let mut state = test_support::demo_state();
+		let mut view = MessagingUi::default();
+		let run = |view: &mut MessagingUi, state: &mut State| {
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(1080.0, 800.0),
+					)),
+					focused: true,
+					..Default::default()
+				},
+				|ui| view.show_settings(ui.ctx(), state, &mut Vec::new()),
+			);
+			output.drop_without_applying_deltas();
+		};
+		view.settings.open = true;
+		view.settings.page = Page::Keybinds;
+		view.keybind_capture = Some(model::KeybindAction::ToggleMute);
+		run(&mut view, &mut state);
+		assert_eq!(view.keybind_capture, Some(model::KeybindAction::ToggleMute));
+
+		view.settings.page = Page::General;
+		run(&mut view, &mut state);
+		assert_eq!(
+			view.keybind_capture, None,
+			"switching off Keybinds/Voice must clear keybind_capture"
+		);
+
+		view.settings.page = Page::Voice;
+		view.keybind_capture = Some(model::KeybindAction::PushToTalk);
+		view.settings.open = false;
+		run(&mut view, &mut state);
+		assert_eq!(
+			view.keybind_capture, None,
+			"closing Settings must clear keybind_capture"
 		);
 	}
 }

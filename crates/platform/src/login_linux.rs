@@ -62,6 +62,13 @@ impl Handoff {
 		self.pending.set(false);
 		self.token.borrow_mut().take();
 	}
+
+	fn on_web_process_terminated(&self, terminated_by_api: bool) {
+		if !self.closed.get() && !terminated_by_api {
+			self.crashed.set(true);
+		}
+		self.close();
+	}
 }
 
 pub struct LoginView {
@@ -299,10 +306,11 @@ impl LoginView {
 		});
 		let weak_state = Rc::downgrade(&state);
 		let notify = wake.clone();
-		view.connect_web_process_terminated(move |_, _| {
+		view.connect_web_process_terminated(move |_, reason| {
 			if let Some(state) = weak_state.upgrade() {
-				state.crashed.set(true);
-				state.close();
+				state.on_web_process_terminated(
+					reason == webkit6::WebProcessTerminationReason::TerminatedByApi,
+				);
 			}
 			notify();
 		});
@@ -508,5 +516,46 @@ mod tests {
 		assert!(state.token.borrow().is_none());
 		assert!(!state.pending.get());
 		assert!(!state.accept("https://discord.com/login", &valid));
+	}
+
+	#[test]
+	fn web_process_termination_distinguishes_manual_close_from_crash() {
+		let fresh = || Handoff {
+			opened: Instant::now(),
+			closed: Cell::new(false),
+			crashed: Cell::new(false),
+			pending: Cell::new(false),
+			querying: Cell::new(false),
+			delivered: Cell::new(false),
+			last_query: Cell::new(Instant::now()),
+			token: RefCell::new(None),
+			capability: "a".repeat(64) + ":",
+		};
+
+		// Manual X-close closes state first, then terminate_web_process emits TerminatedByApi.
+		let manual = fresh();
+		manual.close();
+		manual.on_web_process_terminated(true);
+		assert!(manual.closed.get());
+		assert!(!manual.crashed.get());
+
+		// Even a non-API termination signal arriving after close() is not a crash.
+		let late = fresh();
+		late.close();
+		late.on_web_process_terminated(false);
+		assert!(late.closed.get());
+		assert!(!late.crashed.get());
+
+		// API-initiated termination before close() is also not a crash.
+		let api_stop = fresh();
+		api_stop.on_web_process_terminated(true);
+		assert!(api_stop.closed.get());
+		assert!(!api_stop.crashed.get());
+
+		// Unexpected web-process crash while open sets both crashed and closed.
+		let crashed = fresh();
+		crashed.on_web_process_terminated(false);
+		assert!(crashed.closed.get());
+		assert!(crashed.crashed.get());
 	}
 }

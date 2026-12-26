@@ -737,11 +737,37 @@ fn code_name(name: &str) -> Option<&'static str> {
 	}
 }
 
+/// Evaluates whether a mouse-button binding matches the currently held modifiers.
+/// Unmodified hold-to-talk/mute actions (`PushToTalk`, `PushToTalkPriority`, `PushToMute`)
+/// stay active even while extra `Ctrl` is held (e.g. crouching in a game), unless another
+/// watched binding on the same mouse button explicitly requires `Ctrl`.
+#[cfg(any(target_os = "windows", test))]
+fn mouse_modifiers_match(
+	action: usize,
+	modifiers: u8,
+	ctrl_down: bool,
+	shift_down: bool,
+	alt_down: bool,
+	same_button_has_ctrl_binding: bool,
+) -> bool {
+	use model::keybinds::{ALT, CTRL, PRIMARY, SHIFT};
+	let requires_ctrl = modifiers & (PRIMARY | CTRL) != 0;
+	let allow_extra_ctrl = modifiers == 0
+		&& !same_button_has_ctrl_binding
+		&& matches!(action, PUSH_TO_TALK | PUSH_TO_TALK_PRIORITY | PUSH_TO_MUTE);
+	let ctrl_ok = if requires_ctrl {
+		ctrl_down
+	} else {
+		allow_extra_ctrl || !ctrl_down
+	};
+	ctrl_ok && (modifiers & SHIFT == 0 || shift_down) && (modifiers & ALT == 0 || alt_down)
+}
+
 /// Windows has no global mouse-button hotkeys, so the physical button state is polled instead.
 #[cfg(target_os = "windows")]
 mod mouse {
-	use super::{KeyChord, NativeInput, TOGGLE_DEAFEN, TOGGLE_MUTE};
-	use model::keybinds::{ALT, CTRL, PRIMARY, SHIFT};
+	use super::{KeyChord, NativeInput, TOGGLE_DEAFEN, TOGGLE_MUTE, mouse_modifiers_match};
+	use model::keybinds::{CTRL, PRIMARY};
 	use std::sync::{
 		Arc, Condvar, Mutex,
 		atomic::{AtomicBool, Ordering},
@@ -771,14 +797,25 @@ mod mouse {
 			native: Arc<NativeInput>,
 			active: bool,
 		) -> Option<Self> {
-			let watched: Vec<_> = bindings
+			let raw: Vec<_> = bindings
 				.iter()
 				.enumerate()
 				.filter_map(|(index, chord)| Some((index, button(&chord.key)?, chord.modifiers)))
 				.collect();
-			if watched.is_empty() {
+			if raw.is_empty() {
 				return None;
 			}
+			let watched: Vec<_> = raw
+				.iter()
+				.map(|&(index, btn, modifiers)| {
+					let same_button_has_ctrl =
+						raw.iter().any(|&(other_idx, other_btn, other_mods)| {
+							other_idx != index
+								&& other_btn == btn && other_mods & (PRIMARY | CTRL) != 0
+						});
+					(index, btn, modifiers, same_button_has_ctrl)
+				})
+				.collect();
 			let toggles = watched.iter().fold(0, |mask, (index, ..)| {
 				mask | match *index {
 					TOGGLE_MUTE => 1,
@@ -807,8 +844,18 @@ mod mouse {
 						if stopped.load(Ordering::Relaxed) {
 							break;
 						}
-						for ((index, button, modifiers), held) in watched.iter().zip(&mut held) {
-							let down = key_down(*button) && modifiers_match(*modifiers);
+						for ((index, button, modifiers, same_button_has_ctrl), held) in
+							watched.iter().zip(&mut held)
+						{
+							let down = key_down(*button)
+								&& mouse_modifiers_match(
+									*index,
+									*modifiers,
+									key_down(VK_CONTROL),
+									key_down(VK_SHIFT),
+									key_down(VK_MENU),
+									*same_button_has_ctrl,
+								);
 							if down != *held {
 								*held = down;
 								native.apply(*index, down);
@@ -874,14 +921,6 @@ mod mouse {
 			"MouseExtra2" => Some(VK_XBUTTON2),
 			_ => None,
 		}
-	}
-
-	/// Mirrors egui's `matches_logically` for focused input: extra Shift or Alt still
-	/// match, while Ctrl must agree so Ctrl+button stays a distinct binding.
-	fn modifiers_match(modifiers: u8) -> bool {
-		key_down(VK_CONTROL) == (modifiers & (PRIMARY | CTRL) != 0)
-			&& (modifiers & SHIFT == 0 || key_down(VK_SHIFT))
-			&& (modifiers & ALT == 0 || key_down(VK_MENU))
 	}
 
 	#[allow(unsafe_code)]
@@ -1041,5 +1080,69 @@ mod tests {
 			.lock()
 			.expect("native hotkey targets poisoned")
 			.clear();
+	}
+
+	#[test]
+	fn mouse_ptt_and_ptm_allow_extra_ctrl_without_breaking_modified_bindings() {
+		use model::keybinds::{ALT, CTRL, SHIFT};
+		// Unmodified PTT / Priority PTT / PTM still fire when extra Ctrl is held (e.g. crouch in games).
+		for action in [PUSH_TO_TALK, PUSH_TO_TALK_PRIORITY, PUSH_TO_MUTE] {
+			assert!(mouse_modifiers_match(action, 0, false, false, false, false));
+			assert!(mouse_modifiers_match(action, 0, true, false, false, false));
+			assert!(mouse_modifiers_match(action, 0, true, true, true, false));
+			// If another binding on the same mouse button explicitly requires Ctrl, stay distinct.
+			assert!(!mouse_modifiers_match(action, 0, true, false, false, true));
+			assert!(mouse_modifiers_match(action, 0, false, false, false, true));
+		}
+		// Toggle bindings keep strict Ctrl matching so Ctrl+button stays distinct.
+		assert!(mouse_modifiers_match(
+			TOGGLE_MUTE,
+			0,
+			false,
+			false,
+			false,
+			false
+		));
+		assert!(!mouse_modifiers_match(
+			TOGGLE_MUTE,
+			0,
+			true,
+			false,
+			false,
+			false
+		));
+		// Modified mouse bindings still require their exact modifiers.
+		assert!(mouse_modifiers_match(
+			PUSH_TO_TALK,
+			CTRL,
+			true,
+			false,
+			false,
+			false
+		));
+		assert!(!mouse_modifiers_match(
+			PUSH_TO_TALK,
+			CTRL,
+			false,
+			false,
+			false,
+			false
+		));
+		assert!(mouse_modifiers_match(
+			PUSH_TO_TALK,
+			SHIFT | ALT,
+			false,
+			true,
+			true,
+			false
+		));
+		assert!(!mouse_modifiers_match(
+			PUSH_TO_TALK,
+			SHIFT | ALT,
+			true,
+			true,
+			true,
+			false
+		));
 	}
 }

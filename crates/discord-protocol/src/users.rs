@@ -76,6 +76,17 @@ impl UserDto {
 			.filter(|c| !c.is_control())
 			.take(128)
 			.collect();
+		let display_name = match self.global_name {
+			model::Patch::Value(name) => {
+				let cleaned: String = name.chars().filter(|c| !c.is_control()).take(128).collect();
+				if cleaned.trim().is_empty() {
+					username.clone()
+				} else {
+					cleaned
+				}
+			}
+			model::Patch::Null | model::Patch::Absent => username.clone(),
+		};
 		User {
 			member_avatar: None,
 			kind: if self.bot && (self.public_flags | self.flags) & (1 << 16) != 0 {
@@ -86,13 +97,7 @@ impl UserDto {
 				model::AccountKind::Human
 			},
 			id: self.id,
-			name: match self.global_name {
-				model::Patch::Value(name) => name,
-				model::Patch::Null | model::Patch::Absent => username.clone(),
-			}
-			.chars()
-			.take(128)
-			.collect(),
+			name: display_name,
 			username: (!username.is_empty()).then(|| username.into_boxed_str()),
 			avatar: self.avatar.filter(|hash| model::valid_avatar_hash(hash)),
 			webhook: false,

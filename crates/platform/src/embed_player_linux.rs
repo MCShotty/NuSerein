@@ -20,6 +20,22 @@ struct Status {
 	querying: Cell<bool>,
 	playback: Cell<PlaybackStatus>,
 }
+impl Status {
+	/// Completes an async JS status poll; returns true when the host must wake to
+	/// observe a new playback state or drain a queued follow-up notification.
+	fn finish_query(&self, update: Option<PlaybackStatus>) -> bool {
+		self.querying.set(false);
+		if self.closed.get() {
+			return false;
+		}
+		let mut should_wake = self.pending.get();
+		if let Some(update) = update {
+			self.playback.set(update);
+			should_wake = true;
+		}
+		should_wake
+	}
+}
 pub struct ProviderPlayer {
 	view: webkit6::WebView,
 	window: gtk4::Window,
@@ -31,6 +47,7 @@ pub struct ProviderPlayer {
 	progress: RefCell<Progress>,
 	visible: Cell<bool>,
 	visibility_applied: Cell<bool>,
+	wake: Arc<dyn Fn() + Send + Sync>,
 }
 impl ProviderPlayer {
 	pub fn open(
@@ -210,7 +227,7 @@ impl ProviderPlayer {
 		let closed = Rc::downgrade(&status);
 		let stop = view.downgrade();
 		let close_cancel = cancel.clone();
-		let close_wake = wake;
+		let close_wake = wake.clone();
 		window.connect_close_request(move |_| {
 			if let Some(s) = closed.upgrade() {
 				s.closed.set(true);
@@ -242,6 +259,7 @@ impl ProviderPlayer {
 			progress: Default::default(),
 			visible: Cell::new(true),
 			visibility_applied: Cell::new(false),
+			wake,
 		})
 	}
 	pub fn set_bounds(&self, _: Bounds, _: Bounds) -> Result<(), &'static str> {
@@ -284,6 +302,7 @@ impl ProviderPlayer {
 		self.status.querying.set(true);
 		let weak_status = Rc::downgrade(&self.status);
 		let weak_view = self.view.downgrade();
+		let notify = self.wake.clone();
 		self.view.evaluate_javascript(
 			&self.take_script,
 			None,
@@ -293,8 +312,7 @@ impl ProviderPlayer {
 				let Some(status) = weak_status.upgrade() else {
 					return;
 				};
-				status.querying.set(false);
-				if !status.closed.get()
+				let update = if !status.closed.get()
 					&& weak_view
 						.upgrade()
 						.and_then(|v| v.uri())
@@ -303,11 +321,14 @@ impl ProviderPlayer {
 					&& value.is_string()
 				{
 					let raw = value.to_str();
-					if raw.len() <= 256
-						&& let Some(update) = status_message(raw.as_str())
-					{
-						status.playback.set(update);
-					}
+					(raw.len() <= 256)
+						.then(|| status_message(raw.as_str()))
+						.flatten()
+				} else {
+					None
+				};
+				if status.finish_query(update) {
+					notify();
 				}
 			},
 		);
@@ -434,5 +455,40 @@ mod tests {
 			status.upgrade().is_none(),
 			"provider status retained after closing"
 		);
+	}
+
+	#[test]
+	fn finish_query_wakes_on_status_update_and_queued_pending_event() {
+		let status = Status::default();
+		status.querying.set(true);
+		assert!(!status.finish_query(None));
+		assert!(!status.querying.get());
+
+		let playing = PlaybackStatus {
+			state: super::super::PlaybackState::Playing,
+			position: 4.5,
+			error: None,
+		};
+		status.querying.set(true);
+		assert!(status.finish_query(Some(playing)));
+		assert!(!status.querying.get());
+		assert_eq!(status.playback.get(), playing);
+
+		// A newer IPC message arriving while querying==true still requests a wake even if this poll returned None.
+		status.querying.set(true);
+		status.pending.set(true);
+		assert!(status.finish_query(None));
+		assert!(!status.querying.get());
+		assert!(status.pending.get());
+
+		// Closed views suppress further wakes and playback mutations.
+		status.closed.set(true);
+		status.querying.set(true);
+		assert!(!status.finish_query(Some(PlaybackStatus {
+			state: super::super::PlaybackState::Ended,
+			position: 10.0,
+			error: None,
+		})));
+		assert_eq!(status.playback.get(), playing);
 	}
 }

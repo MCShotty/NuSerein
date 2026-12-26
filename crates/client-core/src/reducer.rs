@@ -84,7 +84,8 @@ impl State {
 			self.clear_all_first_direct_message();
 			self.voice.status_edit_pending = None;
 			self.voice.status_edit_error = None;
-			self.posts.clear_summaries();
+			self.interrupt_forum();
+			self.interrupt_gif_search();
 			self.interactions.reset();
 			self.application_commands.clear();
 			self.local_game_activity = Default::default();
@@ -619,12 +620,35 @@ impl State {
 			}
 			Event::GuildJoined(guild) => {
 				self.observe_server_joined(guild.id);
-				if !self.guilds.iter().any(|g| g.id == guild.id) {
+				if guild.id.0 == 0
+					|| guild.name.len() > 512
+					|| guild
+						.emojis
+						.as_ref()
+						.is_some_and(|e| !valid_custom_emojis(e))
+					|| guild.stickers.as_ref().is_some_and(|s| {
+						!valid_stickers(s, MAX_GUILD_STICKERS)
+							|| s.iter().any(|sticker| sticker.guild_id != Some(guild.id))
+					}) {
+					self.fail(auth::Failure::Capacity);
+					return;
+				}
+				if let Some(index) = self.guilds.iter().position(|g| g.id == guild.id) {
+					let old_bytes = self.guilds[index].bytes();
+					let bytes = self
+						.navigation_bytes()
+						.saturating_sub(old_bytes)
+						.saturating_add(guild.bytes());
+					if bytes + self.permissions.bytes() > model::account::MAX_BYTES {
+						self.fail(auth::Failure::Capacity);
+						return;
+					}
+					self.guilds[index] = guild;
+					self.set_navigation_bytes(bytes);
+				} else {
 					let capacity = self.guilds.capacity();
 					let mut bytes = self.navigation_bytes() + guild.bytes() - size_of::<Guild>();
-					if guild.id.0 == 0
-						|| guild.name.len() > 512
-						|| self.guilds.len() + self.channels.len() >= MAX_NAV
+					if self.guilds.len() + self.channels.len() >= MAX_NAV
 						|| bytes + self.permissions.bytes() > model::account::MAX_BYTES
 					{
 						self.fail(auth::Failure::Capacity);
@@ -1478,6 +1502,10 @@ impl State {
 				self.voice.dm_participants.shrink_to_fit();
 				self.voice.dm_ringing.clear();
 				self.voice.dm_ringing.shrink_to_fit();
+				self.voice.dm_call_regions.clear();
+				self.voice.dm_call_regions.shrink_to_fit();
+				self.voice.clear_incoming();
+				self.voice.clear_outgoing();
 				self.voice.ring_error = None;
 				self.members = None;
 				self.member_chunks.clear();
@@ -1490,6 +1518,8 @@ impl State {
 				self.notification_preferences = notifications::Preferences::default();
 				self.preference_queue = Default::default();
 				self.browse_channels = None;
+				self.cancel_message_actions();
+				self.message_actions.clear_pins();
 				self.cancel_user_action();
 				self.cancel_server_action();
 				self.cancel_channel_action();
@@ -1639,6 +1669,7 @@ impl State {
 				if self.older_exhausted {
 					self.timeline.mark_start_loaded();
 				}
+				let live_tail = !older && !self.history_targeted && self.history_after.is_none();
 				let r = self.timeline.finish_page(messages, older);
 				if r.is_ok() && jump {
 					self.search_target = self.timeline.iter().next().map(|m| m.id);
@@ -1647,6 +1678,9 @@ impl State {
 					}
 				}
 				if r.is_ok() {
+					if live_tail {
+						self.reconcile_ambiguous_history(channel);
+					}
 					self.timeline_unvalidated_load = false;
 					self.finish_history_navigation(channel, request);
 					self.freshness = if self.gateway_connected {
@@ -1716,6 +1750,7 @@ impl State {
 			}
 			Event::Message(m) => self.apply_message(m),
 			Event::Patch(mut p) => {
+				self.invalidate_unread_preview_message(p.channel, p.id);
 				if !matches!(p.content, Patch::Absent)
 					&& self.message_actions.edit_pending(p.channel, p.id)
 					&& self.timeline.get(p.id).is_some_and(
@@ -1742,6 +1777,7 @@ impl State {
 				}
 			}
 			Event::Delete { channel, id } => {
+				self.prune_unread_previews_messages(channel, &[id]);
 				self.parked_replies.forget_targets(channel, &[id]);
 				self.read_state.activity.delete(channel, id);
 				self.forget_pending_replies(channel, &[id]);
@@ -1785,6 +1821,7 @@ impl State {
 			Event::DeleteBulk { channel, ids } => {
 				self.parked_replies.forget_targets(channel, &ids);
 				if ids.len() <= 100 {
+					self.prune_unread_previews_messages(channel, &ids);
 					for id in &ids {
 						self.read_state.activity.delete(channel, *id);
 					}
@@ -1871,7 +1908,7 @@ impl State {
 				self.clear_profile();
 				// The voice socket is independent and a RESUME replays roster changes, so the call,
 				// roster and known DM calls all stay. Only a fresh READY invalidates the voice state.
-				self.voice.incoming = None;
+				self.voice.clear_incoming();
 				if std::mem::replace(&mut self.gateway_connected, false) {
 					self.cancel_history();
 					self.freshness = Freshness::Stale;
@@ -2029,6 +2066,7 @@ impl State {
 		self.inbox
 			.messages
 			.retain(|message| !removed.contains(&message.channel));
+		self.prune_unread_previews_channels(removed);
 		for item in &mut self.inbox.saved {
 			if removed.contains(&item.channel) {
 				item.body = None;

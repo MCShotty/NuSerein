@@ -10,18 +10,21 @@ pub struct Sticker {
 	pub name: String,
 	#[serde(default, deserialize_with = "description")]
 	pub description: String,
-	#[serde(default, deserialize_with = "text::<_, 1024>")]
+	#[serde(default, deserialize_with = "optional_text::<_, 1024>")]
 	pub tags: String,
 	pub format_type: u8,
 	#[serde(default)]
 	pub guild_id: Option<Id>,
 	#[serde(default)]
 	pub pack_id: Option<Id>,
-	#[serde(default = "available")]
+	#[serde(default = "available", deserialize_with = "null_available")]
 	pub available: bool,
 }
 fn available() -> bool {
 	true
+}
+fn null_available<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+	Option::<bool>::deserialize(d).map(|v| v.unwrap_or(true))
 }
 fn text<'de, D: serde::Deserializer<'de>, const MAX: usize>(d: D) -> Result<String, D::Error> {
 	struct Text<const MAX: usize>;
@@ -39,12 +42,14 @@ fn text<'de, D: serde::Deserializer<'de>, const MAX: usize>(d: D) -> Result<Stri
 	}
 	d.deserialize_str(Text::<MAX>)
 }
-fn description<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
-	struct Description;
-	impl<'de> serde::de::Visitor<'de> for Description {
+fn optional_text<'de, D: serde::Deserializer<'de>, const MAX: usize>(
+	d: D,
+) -> Result<String, D::Error> {
+	struct OptionalText<const MAX: usize>;
+	impl<'de, const MAX: usize> serde::de::Visitor<'de> for OptionalText<MAX> {
 		type Value = String;
 		fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-			f.write_str("optional sticker description")
+			f.write_str("optional bounded sticker text")
 		}
 		fn visit_none<E: serde::de::Error>(self) -> Result<String, E> {
 			Ok(String::new())
@@ -53,10 +58,13 @@ fn description<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Erro
 			Ok(String::new())
 		}
 		fn visit_some<D: serde::Deserializer<'de>>(self, d: D) -> Result<String, D::Error> {
-			text::<D, 4096>(d)
+			text::<D, MAX>(d)
 		}
 	}
-	d.deserialize_option(Description)
+	d.deserialize_option(OptionalText::<MAX>)
+}
+fn description<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+	optional_text::<D, 4096>(d)
 }
 impl Sticker {
 	pub fn heap_bytes(&self) -> usize {

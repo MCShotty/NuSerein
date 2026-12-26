@@ -30,7 +30,7 @@ fn returning(json: &str) -> Package {
 	plugin(&format!(
 		r#"(module (memory (export "memory") 1 256)
 		(data (i32.const 32768) "{data}")
-		(func (export "serein_alloc") (param i32) (result i32) (i32.const 0))
+		(func (export "serein_alloc") (param i32) (result i32) (i32.const 1024))
 		(func (export "serein_invoke") (param i32 i32) (result i64) (i64.const {})))"#,
 		(32768_u64 << 32) | json.len() as u64
 	))
@@ -57,7 +57,7 @@ fn rejects_imports_start_and_excessive_memory() {
 			.is_err()
 	);
 	let package = plugin(
-		r#"(module (memory (export "memory") 257) (func (export "serein_alloc") (param i32) (result i32) i32.const 0) (func (export "serein_invoke") (param i32 i32) (result i64) i64.const 0))"#,
+		r#"(module (memory (export "memory") 257) (func (export "serein_alloc") (param i32) (result i32) i32.const 1024) (func (export "serein_invoke") (param i32 i32) (result i64) i64.const 0))"#,
 	);
 	assert!(invoke(&package, &input()).is_err());
 }
@@ -72,7 +72,7 @@ fn fuel_interrupts_infinite_loop_and_memory_growth_traps() {
 		),
 	] {
 		let package = plugin(&format!(
-			r#"(module (memory (export "memory") 1) (func (export "serein_alloc") (param i32) (result i32) i32.const 0) (func (export "serein_invoke") (param i32 i32) (result i64) {body}))"#
+			r#"(module (memory (export "memory") 1) (func (export "serein_alloc") (param i32) (result i32) i32.const 1024) (func (export "serein_invoke") (param i32 i32) (result i64) {body}))"#
 		));
 		let error = invoke(&package, &input()).unwrap_err();
 		assert_eq!(
@@ -86,13 +86,13 @@ fn fuel_interrupts_infinite_loop_and_memory_growth_traps() {
 fn diagnostics_distinguish_safe_runtime_input_and_output_failures() {
 	let trap = plugin(
 		r#"(module (memory (export "memory") 1)
-        (func (export "serein_alloc") (param i32) (result i32) i32.const 0)
+        (func (export "serein_alloc") (param i32) (result i32) i32.const 1024)
         (func (export "serein_invoke") (param i32 i32) (result i64) unreachable))"#,
 	);
 	assert!(matches!(invoke(&trap, &input()), Err(Error::Trap)));
 	let recursive = plugin(
 		r#"(module (memory (export "memory") 1)
-        (func (export "serein_alloc") (param i32) (result i32) i32.const 0)
+        (func (export "serein_alloc") (param i32) (result i32) i32.const 1024)
         (func $recurse (result i64) call $recurse i64.const 1 i64.add)
         (func (export "serein_invoke") (param i32 i32) (result i64) call $recurse))"#,
 	);
@@ -120,7 +120,7 @@ fn diagnostics_distinguish_safe_runtime_input_and_output_failures() {
 	));
 	let oversized = plugin(&format!(
 		r#"(module (memory (export "memory") 1)
-        (func (export "serein_alloc") (param i32) (result i32) i32.const 0)
+        (func (export "serein_alloc") (param i32) (result i32) i32.const 1024)
         (func (export "serein_invoke") (param i32 i32) (result i64) i64.const {}))"#,
 		MAX_IO_BYTES + 1
 	));
@@ -137,9 +137,15 @@ fn diagnostics_distinguish_safe_runtime_input_and_output_failures() {
 
 #[test]
 fn rejects_oversized_or_invalid_pointers_and_json_responses() {
+	let null_alloc = plugin(
+		r#"(module (memory (export "memory") 1)
+        (func (export "serein_alloc") (param i32) (result i32) i32.const 0)
+        (func (export "serein_invoke") (param i32 i32) (result i64) i64.const 0))"#,
+	);
+	assert!(matches!(invoke(&null_alloc, &input()), Err(Error::Memory)));
 	for packed in [MAX_IO_BYTES as u64 + 1, (u32::MAX as u64) << 32 | 4] {
 		let package = plugin(&format!(
-			r#"(module (memory (export "memory") 1) (func (export "serein_alloc") (param i32) (result i32) i32.const 0) (func (export "serein_invoke") (param i32 i32) (result i64) i64.const {packed}))"#
+			r#"(module (memory (export "memory") 1) (func (export "serein_alloc") (param i32) (result i32) i32.const 1024) (func (export "serein_invoke") (param i32 i32) (result i64) i64.const {packed}))"#
 		));
 		assert!(invoke(&package, &input()).is_err());
 	}

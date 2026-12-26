@@ -41,20 +41,29 @@ struct Guild {
 struct Profile {
 	id: Id,
 	name: String,
+	#[serde(default)]
 	icon_hash: Option<String>,
+	#[serde(default)]
 	description: Option<String>,
+	#[serde(default)]
 	brand_color_primary: Option<String>,
-	#[serde(deserialize_with = "crate::lossy::bounded_vec::<_, _, 5>")]
-	traits: Vec<ProfileTrait>,
+	#[serde(default, deserialize_with = "crate::lossy::opt_bounded_vec::<_, _, 5>")]
+	traits: Option<Vec<ProfileTrait>>,
+	#[serde(default)]
 	online_count: Option<u64>,
+	#[serde(default)]
 	member_count: Option<u64>,
 }
 #[derive(Deserialize)]
 struct ProfileTrait {
 	label: String,
+	#[serde(default)]
 	emoji_name: Option<String>,
+	#[serde(default)]
 	emoji_id: Option<Id>,
+	#[serde(default, deserialize_with = "crate::lossy::null_default")]
 	emoji_animated: bool,
+	#[serde(default, deserialize_with = "crate::lossy::null_default")]
 	position: u8,
 }
 pub fn decode_settings(
@@ -66,18 +75,15 @@ pub fn decode_settings(
 		return Err(DecodeError);
 	}
 	let metadata: Guild = crate::decode(guild_bytes)?;
-	let mut profile: Profile = crate::decode(profile_bytes)?;
+	let profile: Profile = crate::decode(profile_bytes)?;
 	if metadata.id != guild || profile.id != guild {
 		return Err(DecodeError);
 	}
-	profile.traits.sort_by_key(|value| value.position);
-	if profile.traits.iter().enumerate().any(|(position, value)| {
-		usize::from(value.position) != position || value.emoji_id.is_some() || value.emoji_animated
-	}) {
-		return Err(DecodeError);
-	}
+	let mut raw_traits = profile.traits.unwrap_or_default();
+	raw_traits.sort_by_key(|value| value.position);
 	let banner_color = profile
 		.brand_color_primary
+		.filter(|color| !color.is_empty())
 		.map(|color| {
 			let hex = color.strip_prefix('#').ok_or(DecodeError)?;
 			if hex.len() != 6 {
@@ -108,12 +114,15 @@ pub fn decode_settings(
 		banner: metadata.banner,
 		splash: metadata.splash,
 		banner_color,
-		traits: profile
-			.traits
+		traits: raw_traits
 			.into_iter()
 			.map(|value| Trait {
 				label: value.label,
-				emoji: value.emoji_name,
+				emoji: if value.emoji_id.is_some() || value.emoji_animated {
+					None
+				} else {
+					value.emoji_name
+				},
 			})
 			.collect(),
 		description: profile.description.unwrap_or_default(),
@@ -310,5 +319,21 @@ mod tests {
 		);
 		draft.verification_level = 5;
 		assert!(!Edit::between(&plain, &draft).valid());
+
+		let custom_traits_profile = br#"{"id":"10","name":"Synthetic","icon_hash":null,"description":null,"brand_color_primary":"","traits":[{"label":"Gaming","emoji_name":"custom_emoji","emoji_id":"99","emoji_animated":true,"position":2},{"label":"Chat","emoji_name":null,"emoji_id":null,"emoji_animated":null,"position":0}]}"#;
+		let decoded = decode_settings(Id(10), GUILD, custom_traits_profile).unwrap();
+		assert_eq!(decoded.banner_color, None);
+		assert_eq!(decoded.traits.len(), 2);
+		assert_eq!(decoded.traits[0].label, "Chat");
+		assert_eq!(decoded.traits[1].label, "Gaming");
+		assert_eq!(decoded.traits[1].emoji, None);
+
+		let null_traits = br#"{"id":"10","name":"Synthetic","traits":null}"#;
+		assert!(
+			decode_settings(Id(10), GUILD, null_traits)
+				.unwrap()
+				.traits
+				.is_empty()
+		);
 	}
 }

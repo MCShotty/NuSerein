@@ -44,7 +44,7 @@ impl Attachment {
 		self.filename
 			.rsplit_once('.')
 			.is_some_and(|(_, extension)| {
-				["mp3", "wav", "ogg", "opus"]
+				["mp3", "wav", "ogg", "opus", "flac", "m4a", "aac"]
 					.iter()
 					.any(|kind| extension.eq_ignore_ascii_case(kind))
 			}) || self.content_type.as_deref().is_some_and(|kind| {
@@ -57,6 +57,12 @@ impl Attachment {
 				"audio/wave",
 				"audio/ogg",
 				"audio/opus",
+				"audio/flac",
+				"audio/x-flac",
+				"audio/mp4",
+				"audio/x-m4a",
+				"audio/aac",
+				"audio/webm",
 			]
 			.iter()
 			.any(|supported| kind.eq_ignore_ascii_case(supported))
@@ -196,7 +202,15 @@ mod audio_tests {
 				media: EmbedMedia::default(),
 				spoiler: false,
 			};
-			for filename in ["TRACK.MP3", "track.WaV", "voice-message.ogg", "track.opus"] {
+			for filename in [
+				"TRACK.MP3",
+				"track.WaV",
+				"voice-message.ogg",
+				"track.opus",
+				"lossless.flac",
+				"memo.m4a",
+				"clip.AAC",
+			] {
 				file.filename = filename.into();
 				for kind in [
 					None,
@@ -218,9 +232,13 @@ mod audio_tests {
 				"Audio/Wav; codec=pcm",
 				"audio/x-wav",
 				"audio/wave",
+				"audio/flac",
+				"audio/mp4",
+				"audio/aac",
+				"audio/webm",
 			] {
 				file.content_type = Some(kind.into());
-				assert!(file.is_audio());
+				assert!(file.is_audio(), "{kind}");
 				assert!(!file.is_image());
 			}
 			for (filename, kind, image) in [

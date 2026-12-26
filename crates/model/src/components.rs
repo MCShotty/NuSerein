@@ -6,20 +6,34 @@ pub const MAX_COMPONENTS: usize = 40;
 pub const MAX_COMPONENT_BYTES: usize = 128 * 1024;
 pub const MAX_COMPONENT_DEPTH: usize = 8;
 
+fn null_default<'de, D: serde::Deserializer<'de>, T: Default + Deserialize<'de>>(
+	d: D,
+) -> Result<T, D::Error> {
+	Option::<T>::deserialize(d).map(Option::unwrap_or_default)
+}
+
+fn null_required_default<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+	Option::<bool>::deserialize(d).map(|v| v.unwrap_or(true))
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ComponentEmoji {
 	pub id: Option<Id>,
 	pub name: Option<String>,
+	#[serde(deserialize_with = "null_default")]
 	pub animated: bool,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ComponentOption {
+	#[serde(deserialize_with = "null_default")]
 	pub label: String,
+	#[serde(deserialize_with = "null_default")]
 	pub value: String,
 	pub description: Option<String>,
 	pub emoji: Option<ComponentEmoji>,
+	#[serde(deserialize_with = "null_default")]
 	pub default: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -31,6 +45,7 @@ pub struct ComponentDefaultValue {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ComponentMedia {
+	#[serde(deserialize_with = "null_default")]
 	pub url: String,
 	pub proxy_url: Option<String>,
 	pub height: Option<u32>,
@@ -39,16 +54,19 @@ pub struct ComponentMedia {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ComponentMediaItem {
+	#[serde(deserialize_with = "null_default")]
 	pub media: ComponentMedia,
 	pub description: Option<String>,
+	#[serde(deserialize_with = "null_default")]
 	pub spoiler: bool,
 }
 /// Unknown numeric kinds retain a visible fallback without preserving arbitrary JSON.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(default, remote = "Self")]
 pub struct Component {
-	#[serde(rename = "type")]
+	#[serde(rename = "type", deserialize_with = "null_default")]
 	pub kind: u8,
+	#[serde(deserialize_with = "null_default")]
 	pub id: u32,
 	pub custom_id: Option<String>,
 	pub label: Option<String>,
@@ -63,11 +81,17 @@ pub struct Component {
 	#[serde(deserialize_with = "bounded_list")]
 	pub file_types: Vec<String>,
 	pub checked: Option<bool>,
+	#[serde(deserialize_with = "null_default")]
 	pub default: bool,
 	pub style: Option<u8>,
+	#[serde(deserialize_with = "null_default")]
 	pub disabled: bool,
-	#[serde(default = "required_by_default")]
+	#[serde(
+		default = "required_by_default",
+		deserialize_with = "null_required_default"
+	)]
 	pub required: bool,
+	#[serde(deserialize_with = "null_default")]
 	pub spoiler: bool,
 	pub min_values: Option<u16>,
 	pub max_values: Option<u16>,
@@ -112,7 +136,7 @@ impl Serialize for Component {
 		Self::serialize(self, s)
 	}
 }
-fn bounded_list<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+fn strict_bounded_list<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 	d: D,
 ) -> Result<Vec<T>, D::Error> {
 	struct List<T>(std::marker::PhantomData<T>);
@@ -134,11 +158,32 @@ fn bounded_list<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 	}
 	d.deserialize_seq(List(std::marker::PhantomData))
 }
+fn bounded_list<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+	d: D,
+) -> Result<Vec<T>, D::Error> {
+	struct OptList<T>(std::marker::PhantomData<T>);
+	impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for OptList<T> {
+		type Value = Vec<T>;
+		fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+			f.write_str("a bounded component array or null")
+		}
+		fn visit_none<E>(self) -> Result<Vec<T>, E> {
+			Ok(Vec::new())
+		}
+		fn visit_unit<E>(self) -> Result<Vec<T>, E> {
+			Ok(Vec::new())
+		}
+		fn visit_some<D: serde::Deserializer<'de>>(self, d: D) -> Result<Vec<T>, D::Error> {
+			strict_bounded_list(d)
+		}
+	}
+	d.deserialize_option(OptList(std::marker::PhantomData))
+}
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ComponentList(pub Vec<Component>);
 impl<'de> Deserialize<'de> for ComponentList {
 	fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-		let components = bounded_list(d)?;
+		let components = strict_bounded_list(d)?;
 		if !valid_components(&components) {
 			return Err(serde::de::Error::custom("Components exceed capacity"));
 		}
@@ -165,30 +210,96 @@ impl ComponentMedia {
 	}
 }
 impl Component {
-	/// Discord file filters match filename extensions, never sniffed contents.
+	/// Discord file filters match filename extensions or MIME types, never sniffed contents.
 	pub fn accepts_file(&self, filename: &str) -> bool {
 		if self.file_types.is_empty() {
 			return true;
 		}
-		let Some((_, extension)) = filename.rsplit_once('.') else {
-			return false;
-		};
+		let extension = filename.rsplit_once('.').map(|(_, ext)| ext);
 		self.file_types.iter().any(|kind| {
+			let kind = kind.trim();
+			if kind == "*" || kind == "*/*" {
+				return true;
+			}
+			let Some(extension) = extension else {
+				return false;
+			};
 			if let Some(expected) = kind.strip_prefix('.') {
 				return extension.eq_ignore_ascii_case(expected);
 			}
-			let extensions: &[&str] = match kind.as_str() {
-				"image" => &[
+			let normalized = kind.to_ascii_lowercase();
+			let extensions: &[&str] = match normalized.as_str() {
+				"image" | "image/*" => &[
 					"png", "jpg", "jpeg", "gif", "webp", "avif", "bmp", "tif", "tiff", "svg",
 					"ico", "heic", "heif",
 				],
-				"video" => &[
+				"video" | "video/*" => &[
 					"mp4", "webm", "mov", "mkv", "avi", "m4v", "mpeg", "mpg", "3gp", "ogv",
 				],
-				"audio" => &[
+				"audio" | "audio/*" => &[
 					"mp3", "wav", "ogg", "opus", "flac", "m4a", "aac", "wma", "aiff", "aif",
 				],
-				_ => &[],
+				"text" | "text/*" => &[
+					"txt", "md", "markdown", "csv", "tsv", "log", "json", "xml", "yaml", "yml",
+					"toml", "html", "htm", "css", "js", "ts", "rs", "py", "c", "cpp", "h", "hpp",
+					"java", "go", "sh",
+				],
+				"image/png" => &["png"],
+				"image/jpeg" | "image/jpg" => &["jpg", "jpeg"],
+				"image/gif" => &["gif"],
+				"image/webp" => &["webp"],
+				"image/avif" => &["avif"],
+				"image/bmp" => &["bmp"],
+				"image/tiff" => &["tif", "tiff"],
+				"image/svg+xml" => &["svg"],
+				"image/x-icon" | "image/vnd.microsoft.icon" => &["ico"],
+				"image/heic" => &["heic"],
+				"image/heif" => &["heif"],
+				"video/mp4" => &["mp4", "m4v"],
+				"video/webm" => &["webm"],
+				"video/quicktime" => &["mov"],
+				"video/x-matroska" => &["mkv"],
+				"video/x-msvideo" => &["avi"],
+				"video/mpeg" => &["mpeg", "mpg"],
+				"video/3gpp" => &["3gp"],
+				"video/ogg" => &["ogv"],
+				"audio/mpeg" | "audio/mp3" => &["mp3"],
+				"audio/wav" | "audio/x-wav" | "audio/wave" => &["wav"],
+				"audio/ogg" => &["ogg", "opus"],
+				"audio/opus" => &["opus"],
+				"audio/flac" | "audio/x-flac" => &["flac"],
+				"audio/mp4" | "audio/x-m4a" | "audio/m4a" => &["m4a", "mp4"],
+				"audio/aac" => &["aac"],
+				"audio/webm" => &["webm"],
+				"audio/aiff" | "audio/x-aiff" => &["aiff", "aif"],
+				"application/pdf" => &["pdf"],
+				"application/json" => &["json"],
+				"application/zip" | "application/x-zip-compressed" => &["zip"],
+				"application/gzip" => &["gz", "gzip"],
+				"application/x-tar" => &["tar"],
+				"application/x-7z-compressed" => &["7z"],
+				"application/vnd.rar" | "application/x-rar-compressed" => &["rar"],
+				"application/xml" | "text/xml" => &["xml"],
+				"text/plain" => &["txt", "log"],
+				"text/markdown" => &["md", "markdown"],
+				"text/csv" => &["csv"],
+				"text/tab-separated-values" => &["tsv"],
+				"text/html" => &["html", "htm"],
+				"text/css" => &["css"],
+				"text/javascript" | "application/javascript" => &["js", "mjs", "cjs"],
+				other => {
+					if let Some((_, subtype)) = other.split_once('/') {
+						let subtype = subtype.strip_prefix("x-").unwrap_or(subtype);
+						let subtype = subtype.split('+').next().unwrap_or(subtype);
+						if !subtype.is_empty()
+							&& subtype.bytes().all(|b| b.is_ascii_alphanumeric())
+							&& extension.eq_ignore_ascii_case(subtype)
+						{
+							return true;
+						}
+					}
+					&[]
+				}
 			};
 			extensions
 				.iter()
@@ -374,5 +485,22 @@ mod tests {
 			content: Some("x".repeat(MAX_COMPONENT_BYTES)),
 			..Component::default()
 		}]));
+	}
+
+	#[test]
+	fn accepts_file_matches_extensions_and_mime_filters() {
+		let comp = |types: &[&str]| Component {
+			kind: 19,
+			file_types: types.iter().map(|s| (*s).to_owned()).collect(),
+			..Component::default()
+		};
+		assert!(comp(&["image/*"]).accepts_file("photo.PNG"));
+		assert!(!comp(&["image/*"]).accepts_file("doc.pdf"));
+		assert!(comp(&["image/png", "application/pdf"]).accepts_file("report.pdf"));
+		assert!(comp(&["image/svg+xml"]).accepts_file("logo.svg"));
+		assert!(comp(&["video/quicktime"]).accepts_file("clip.mov"));
+		assert!(comp(&["audio/flac"]).accepts_file("song.flac"));
+		assert!(comp(&["*/*"]).accepts_file("noext"));
+		assert!(!comp(&["image/png"]).accepts_file("noext"));
 	}
 }

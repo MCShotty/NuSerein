@@ -14,7 +14,7 @@ pub struct Reply {
 	pub retry_after: Option<f64>,
 	#[serde(default)]
 	pub total_results: Option<u64>,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "crate::lossy::null_default")]
 	pub doing_deep_historical_index: bool,
 	#[serde(default)]
 	messages: Option<Groups>,
@@ -30,7 +30,7 @@ pub(crate) struct Hit {
 	author: UserDto,
 	#[serde(default)]
 	mentions: MentionList,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "crate::lossy::null_default")]
 	content: String,
 	#[serde(default)]
 	attachments: crate::attachments::AttachmentList<true>,
@@ -42,13 +42,17 @@ pub(crate) struct Hit {
 	sticker_items: model::Patch<crate::stickers::MessageStickers>,
 	#[serde(default)]
 	stickers: model::Patch<crate::stickers::MessageStickers>,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "crate::lossy::null_default")]
 	flags: u64,
-	#[serde(rename = "type", default)]
+	#[serde(
+		rename = "type",
+		default,
+		deserialize_with = "crate::lossy::null_default"
+	)]
 	kind: u8,
 	#[serde(default)]
 	message_reference: Option<crate::Reference>,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "crate::reply_preview_field")]
 	referenced_message: model::Patch<crate::ReplyPreviewDto>,
 	#[serde(default)]
 	message_snapshots: crate::Snapshots<true>,
@@ -133,7 +137,7 @@ impl Hit {
 			self.attachments = message.attachments;
 			self.embeds = message.embeds;
 			self.sticker_items = message.sticker_items;
-			self.stickers = model::Patch::Absent;
+			self.stickers = message.stickers;
 			snapshot_flags = Some(message.flags);
 		}
 		let reply_to = (!forwarded)
@@ -363,5 +367,34 @@ mod tests {
 		.unwrap();
 		assert_eq!(rich_page.hits.len(), 25);
 		assert!(rich_page.bytes() <= model::MAX_SEARCH_BYTES);
+
+		let forwarded_legacy = json!({
+			"total_results": 1,
+			"doing_deep_historical_index": null,
+			"messages": [[{
+				"id": "12",
+				"channel_id": "1",
+				"author": {"id": "7", "username": "Synthetic"},
+				"type": null,
+				"content": null,
+				"flags": null,
+				"message_reference": {"type": 1, "channel_id": "9", "message_id": "1"},
+				"message_snapshots": [{
+					"message": {
+						"type": null,
+						"content": null,
+						"flags": null,
+						"stickers": [{"id": "77", "name": "Legacy", "format_type": 1}]
+					}
+				}]
+			}]]
+		});
+		let legacy_page = crate::decode::<Reply>(&serde_json::to_vec(&forwarded_legacy).unwrap())
+			.unwrap()
+			.into_page(Some(Id(1)), None, model::SearchSort::Newest)
+			.unwrap();
+		assert!(legacy_page.hits[0].forwarded);
+		assert_eq!(legacy_page.hits[0].sticker_items.len(), 1);
+		assert_eq!(legacy_page.hits[0].sticker_items[0].id, Id(77));
 	}
 }

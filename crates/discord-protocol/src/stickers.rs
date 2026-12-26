@@ -230,11 +230,12 @@ mod tests {
 			let mut pack = sticker;
 			pack.pack_id = Some(Id(5));
 			assert!(guild_catalog(vec![pack], Id(2)).is_err());
-			let mut ready:crate::Ready=crate::decode(br#"{"user":{"id":"1","username":"Synthetic"},"session_id":"synthetic","resume_gateway_url":"wss://gateway.discord.gg","guilds":[{"id":"2","stickers":[{"id":"4","name":"Wave","format_type":1}]}]}"#).unwrap();
-			assert_eq!(
-				ready.navigation().unwrap().0[0].stickers.as_ref().unwrap()[0].guild_id,
-				Some(Id(2))
-			);
+			let mut ready:crate::Ready=crate::decode(br#"{"user":{"id":"1","username":"Synthetic"},"session_id":"synthetic","resume_gateway_url":"wss://gateway.discord.gg","guilds":[{"id":"2","stickers":[{"id":"4","name":"Wave","format_type":1,"tags":null,"available":null}]}]}"#).unwrap();
+			let (guilds, _) = ready.navigation().unwrap();
+			let stickers = guilds[0].stickers.as_ref().unwrap();
+			assert_eq!(stickers[0].guild_id, Some(Id(2)));
+			assert!(stickers[0].tags.is_empty());
+			assert!(stickers[0].available);
 		}
 	}
 }

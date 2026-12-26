@@ -66,12 +66,6 @@ impl MessagingUi {
 		if !self.streamer_mode_active() {
 			return;
 		}
-		let colors = design::palette(ui);
-		let inset = if !self.settings.open && self.shows_title_bar() {
-			design::TRAFFIC_LIGHT_INSET
-		} else {
-			0.0
-		};
 		let fill = egui::Color32::from_rgb(0x58, 0x3b, 0xb8);
 		let fill = design::desaturate(fill, design::color_saturation());
 		let text_color = egui::Color32::WHITE;
@@ -86,58 +80,61 @@ impl MessagingUi {
 		egui::Panel::top("streamer-mode-banner")
 			.exact_size(34.0)
 			.frame(egui::Frame::new().fill(fill).inner_margin(egui::Margin {
-				left: 12 + inset as i8,
+				left: 12,
 				right: 12,
 				top: 4,
 				bottom: 4,
 			}))
 			.show(ui, |ui| {
-				ui.horizontal_centered(|ui| {
-					ui.label(design::semibold(ui, &label, 13.0).color(text_color));
-					ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-						if ui
+				ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+					ui.spacing_mut().item_spacing.x = 8.0;
+					if ui
+						.add(
+							egui::Button::new(
+								RichText::new(crate::i18n::translate(
+									"streamer-mode-banner-disable",
+								))
+								.size(12.0)
+								.strong()
+								.color(text_color),
+							)
+							.fill(egui::Color32::from_rgba_unmultiplied(0, 0, 0, 72))
+							.stroke(egui::Stroke::new(
+								1.0,
+								egui::Color32::from_rgba_unmultiplied(255, 255, 255, 90),
+							))
+							.corner_radius(4),
+						)
+						.clicked()
+					{
+						disable_clicked = true;
+					}
+					if !self.settings.open
+						&& ui
 							.add(
 								egui::Button::new(
 									RichText::new(crate::i18n::translate(
-										"streamer-mode-banner-disable",
+										"streamer-mode-banner-settings",
 									))
 									.size(12.0)
-									.strong()
 									.color(text_color),
 								)
-								.fill(egui::Color32::from_rgba_unmultiplied(0, 0, 0, 72))
+								.fill(egui::Color32::TRANSPARENT)
 								.stroke(egui::Stroke::new(
 									1.0,
-									egui::Color32::from_rgba_unmultiplied(255, 255, 255, 90),
+									egui::Color32::from_rgba_unmultiplied(255, 255, 255, 70),
 								))
 								.corner_radius(4),
 							)
 							.clicked()
-						{
-							disable_clicked = true;
-						}
-						if !self.settings.open
-							&& ui
-								.add(
-									egui::Button::new(
-										RichText::new(crate::i18n::translate(
-											"streamer-mode-banner-settings",
-										))
-										.size(12.0)
-										.color(text_color),
-									)
-									.fill(egui::Color32::TRANSPARENT)
-									.stroke(egui::Stroke::new(
-										1.0,
-										egui::Color32::from_rgba_unmultiplied(255, 255, 255, 70),
-									))
-									.corner_radius(4),
-								)
-								.clicked()
-						{
-							settings_clicked = true;
-						}
-						let _ = colors;
+					{
+						settings_clicked = true;
+					}
+					ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+						design::truncated_label(
+							ui,
+							design::semibold(ui, &label, 13.0).color(text_color),
+						);
 					});
 				});
 			});

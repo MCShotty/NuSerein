@@ -329,8 +329,8 @@ pub(super) fn create_stage() -> Result<Staged, String> {
 fn process_alive(pid: u32) -> bool {
 	#[cfg(unix)]
 	{
-		Command::new("/bin/kill")
-			.args(["-0", &pid.to_string()])
+		Command::new("/bin/sh")
+			.args(["-c", "kill -0 \"$1\"", "serein-pid", &pid.to_string()])
 			.stdout(Stdio::null())
 			.stderr(Stdio::null())
 			.status()
@@ -1310,16 +1310,15 @@ pub(super) fn prepare_restart(
 #[cfg(windows)]
 fn powershell() -> Command {
 	use std::os::windows::process::CommandExt;
-	let root = std::env::var_os("SystemRoot")
-		.map(PathBuf::from)
-		.unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-	let mut command = Command::new(root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"));
+	let system32 =
+		platform::windows_system32().unwrap_or_else(|_| PathBuf::from(r"C:\Windows\System32"));
+	let mut command = Command::new(system32.join(r"WindowsPowerShell\v1.0\powershell.exe"));
 	// Pin PSModulePath to built-in 5.1 modules so parent PowerShell 7 (pwsh) sessions
 	// cannot leak incompatible .NET Core modules (e.g. Microsoft.PowerShell.Security 7.x)
 	// or user-writable module paths into Windows PowerShell 5.1.
 	command.env(
 		"PSModulePath",
-		root.join(r"System32\WindowsPowerShell\v1.0\Modules"),
+		system32.join(r"WindowsPowerShell\v1.0\Modules"),
 	);
 	command.creation_flags(0x0800_0000);
 	command
@@ -1865,5 +1864,21 @@ mod tests {
 				.is_err()
 			);
 		}
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn linux_helper_uses_fixed_safe_path_without_hardcoded_bin_tools() {
+		assert!(
+			super::LINUX_HELPER
+				.contains("PATH=\"/usr/bin:/bin:/run/current-system/sw/bin:/usr/local/bin\"")
+		);
+		for forbidden in ["/bin/kill", "/bin/sleep", "/bin/ln", "/bin/mv", "/bin/rm"] {
+			assert!(
+				!super::LINUX_HELPER.contains(forbidden),
+				"updater_linux.sh must not hardcode {forbidden}"
+			);
+		}
+		assert!(super::process_alive(std::process::id()));
 	}
 }

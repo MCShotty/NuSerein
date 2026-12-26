@@ -483,8 +483,9 @@ impl ScreenUi {
 			} else {
 				ui.label(crate::i18n::translate("screen-body-screen-or-window"));
 			}
+			let portal_only = self.sources.iter().any(|s| s.id == SourceId::Portal);
 			if ui
-				.add_enabled_ui(!state.demo && !cfg!(target_os = "linux"), |ui| {
+				.add_enabled_ui(!state.demo && !portal_only, |ui| {
 					crate::design::text_action(ui, &crate::i18n::translate("screen-body-refresh"))
 				})
 				.inner

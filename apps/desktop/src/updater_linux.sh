@@ -6,32 +6,35 @@ parent=$3
 commit=$4
 # The old image's mount disappears after shutdown. Never reuse its runtime paths.
 unset APPIMAGE APPDIR ARGV0 OWD LD_LIBRARY_PATH LD_PRELOAD
+# Fixed system PATH covering FHS distros and NixOS without trusting user directories.
+PATH="/usr/bin:/bin:/run/current-system/sw/bin:/usr/local/bin"
+export PATH
 printf '%s\n' "$$" > "$stage/helper-ready"
 while [ ! -f "$commit" ]; do
-  if ! /bin/kill -0 "$parent" 2>/dev/null; then
+  if ! kill -0 "$parent" 2>/dev/null; then
     [ -f "$commit" ] && break
     exit 0
   fi
-  /bin/sleep 1
+  sleep 1
 done
 count=0
-while /bin/kill -0 "$parent" 2>/dev/null; do
+while kill -0 "$parent" 2>/dev/null; do
   count=$((count + 1)); [ "$count" -lt 120 ] || exit 0
-  /bin/sleep 1
+  sleep 1
 done
 backup="$stage/previous.AppImage"
 # Keep the old inode recoverable while replacing the public path atomically.
-/bin/ln "$installed" "$backup" || exit 1
-if ! /bin/mv -f "$stage/package.AppImage" "$installed"; then
+ln "$installed" "$backup" || exit 1
+if ! mv -f "$stage/package.AppImage" "$installed"; then
   "$installed" &
   exit 1
 fi
 "$installed" &
 launched=$!
-/bin/sleep 2
-if ! /bin/kill -0 "$launched" 2>/dev/null; then
-  /bin/mv -f "$backup" "$installed"
+sleep 2
+if ! kill -0 "$launched" 2>/dev/null; then
+  mv -f "$backup" "$installed"
   "$installed" &
   exit 1
 fi
-/bin/rm -rf "$stage"
+rm -rf "$stage"

@@ -22,6 +22,8 @@ pub enum Operation {
 	SaveAccount(model::Id, Arc<SessionSecret>, bool),
 	/// Known account IDs allow ownership checks even after a failed switch signs out.
 	ForgetAccount(model::Id, Vec<model::Id>),
+	/// Invalidates an expired login without erasing local history/drafts or another account's launch token.
+	ExpireLogin(Option<model::Id>, Vec<model::Id>),
 	/// Turns the owner's plaintext fallback on, or off while deleting every file it wrote.
 	SetPlaintext {
 		directory: PathBuf,
@@ -40,6 +42,8 @@ pub enum Outcome {
 	Forgotten(Option<model::Id>, Result<(), CredentialError>),
 	/// Includes identity so removal is acknowledged before the roster is changed.
 	AccountForgotten(model::Id, Result<(), CredentialError>),
+	/// Expired token removal: clears stored credential(s) while preserving local account data.
+	ExpiredCleared(Option<model::Id>, Result<(), CredentialError>),
 	PlaintextSet(bool, Result<(), CredentialError>),
 	Reconciled(Result<(), CredentialError>),
 }
@@ -60,6 +64,8 @@ pub struct Store {
 	loading: Option<(u64, Request, Instant)>,
 	next_request: u64,
 	removing: BTreeMap<model::Id, Removal>,
+	/// Latest expired-login invalidation awaiting credential-queue capacity.
+	pending_expire: Option<(u64, Option<model::Id>, Vec<model::Id>)>,
 	/// Latest bounded roster snapshot awaiting credential-queue capacity.
 	retain_accounts: Option<Vec<model::Id>>,
 }
@@ -240,6 +246,23 @@ impl Store {
 							),
 						)
 					}
+					Operation::ExpireLogin(account, known_accounts) => {
+						let result = match account {
+							Some(account) => {
+								unacknowledged.remove(&account);
+								forget_account(
+									account,
+									&known_accounts,
+									platform::load_account_session,
+									platform::load_session,
+									platform::forget_session,
+									platform::forget_account_session,
+								)
+							}
+							None => platform::forget_session(),
+						};
+						Outcome::ExpiredCleared(account, result)
+					}
 					Operation::RetainAccounts(accounts, active) => {
 						let accounts = cleanup_accounts(accounts, active, &mut unacknowledged);
 						let (directory, _) = platform::plaintext_login::configuration();
@@ -275,6 +298,7 @@ impl Store {
 			loading: None,
 			next_request: 0,
 			removing: BTreeMap::new(),
+			pending_expire: None,
 			retain_accounts: None,
 		}
 	}
@@ -351,10 +375,59 @@ impl Store {
 		{
 			removal.superseded = true;
 		}
+		if self
+			.pending_expire
+			.as_ref()
+			.is_some_and(|(_, target, _)| *target == Some(account) || (restore && target.is_none()))
+		{
+			self.pending_expire = None;
+		}
 		true
 	}
+	/// Queues bounded invalidation of an expired token, retrying on `poll()` if the worker queue is full.
+	/// When `account` is `Some`, only that account's token (and launch restore if owned by it) is removed.
+	pub fn expire_login(
+		&mut self,
+		generation: u64,
+		account: Option<model::Id>,
+		known_accounts: impl IntoIterator<Item = model::Id>,
+	) -> bool {
+		let mut owners = Vec::with_capacity(model::MAX_SAVED_ACCOUNTS);
+		if let Some(account) = account {
+			for id in known_accounts {
+				if id != account && !owners.contains(&id) {
+					owners.push(id);
+					if owners.len() == model::MAX_SAVED_ACCOUNTS {
+						break;
+					}
+				}
+			}
+		}
+		self.pending_expire = Some((generation, account, owners));
+		self.flush_pending_expire()
+	}
+	fn flush_pending_expire(&mut self) -> bool {
+		let Some((generation, account, owners)) = &self.pending_expire else {
+			return true;
+		};
+		match self.send.try_send((
+			*generation,
+			Request::NONE,
+			Operation::ExpireLogin(*account, owners.clone()),
+		)) {
+			Ok(()) => {
+				self.pending_expire = None;
+				true
+			}
+			Err(mpsc::TrySendError::Disconnected(_)) => {
+				self.pending_expire = None;
+				false
+			}
+			Err(mpsc::TrySendError::Full(_)) => false,
+		}
+	}
 	pub fn has_pending_removals(&self) -> bool {
-		!self.removing.is_empty()
+		!self.removing.is_empty() || self.pending_expire.is_some()
 	}
 	pub fn retain_accounts(&mut self, mut accounts: Vec<model::Id>) {
 		accounts.truncate(8);
@@ -392,6 +465,7 @@ impl Store {
 			.map(|(_, _, deadline)| deadline.saturating_duration_since(now))
 	}
 	pub fn poll(&mut self, now: Instant, active: Option<model::Id>) -> Option<(u64, Outcome)> {
+		self.flush_pending_expire();
 		// Refresh protection when the operation is actually admitted: READY can change
 		// the active account while an older roster snapshot waits behind a full queue.
 		if let Some(accounts) = &self.retain_accounts {
@@ -636,6 +710,7 @@ mod tests {
 			loading: None,
 			next_request: 0,
 			removing: BTreeMap::new(),
+			pending_expire: None,
 			retain_accounts: None,
 		};
 		let account = model::Id(7);
@@ -696,6 +771,7 @@ mod tests {
 			loading: None,
 			next_request: 0,
 			removing: BTreeMap::new(),
+			pending_expire: None,
 			retain_accounts: None,
 		};
 		assert!(store.forget_account(1, model::Id(7), None));
@@ -1087,6 +1163,7 @@ mod tests {
 			loading: None,
 			next_request: 0,
 			removing: BTreeMap::new(),
+			pending_expire: None,
 			retain_accounts: None,
 		};
 		let known = [model::Id(1), model::Id(2), model::Id(2)]
@@ -1188,6 +1265,7 @@ mod tests {
 			loading: None,
 			next_request: 0,
 			removing: BTreeMap::new(),
+			pending_expire: None,
 			retain_accounts: None,
 		};
 		let request =
@@ -1266,6 +1344,7 @@ mod tests {
 			loading: None,
 			next_request: 0,
 			removing: BTreeMap::new(),
+			pending_expire: None,
 			retain_accounts: None,
 		};
 		assert!(
@@ -1356,6 +1435,7 @@ mod tests {
 			loading: None,
 			next_request: 0,
 			removing: BTreeMap::new(),
+			pending_expire: None,
 			retain_accounts: None,
 		};
 		let now = Instant::now();
@@ -1376,5 +1456,103 @@ mod tests {
 		let (polled_gen, outcome) = store.poll(now, None).expect("fallback load must poll");
 		assert_eq!(polled_gen, client_core::State::default().generation);
 		assert!(matches!(outcome, Outcome::Loaded(Ok(Some(_)))));
+	}
+
+	#[test]
+	fn expire_login_retries_on_full_queue_and_is_superseded_by_fresh_save() {
+		let (send, commands) = mpsc::sync_channel(1);
+		let (_events, receive) = mpsc::sync_channel(1);
+		let mut store = Store {
+			send,
+			receive,
+			wake: Arc::new(std::sync::OnceLock::new()),
+			loading: None,
+			next_request: 0,
+			removing: BTreeMap::new(),
+			pending_expire: None,
+			retain_accounts: None,
+		};
+		// Fill the 1-slot command channel so expire_login must defer.
+		store
+			.send
+			.try_send((1, Request::NONE, Operation::Load))
+			.unwrap();
+		assert!(!store.expire_login(2, Some(model::Id(20)), [model::Id(10), model::Id(20)]));
+		assert!(store.has_pending_removals());
+
+		// Draining one slot lets poll() deliver the deferred ExpireLogin without losing it.
+		assert!(matches!(commands.try_recv().unwrap().2, Operation::Load));
+		assert!(store.poll(Instant::now(), None).is_none());
+		assert!(!store.has_pending_removals());
+		match commands.try_recv().unwrap() {
+			(2, Request::NONE, Operation::ExpireLogin(Some(id), owners)) => {
+				assert_eq!(id, model::Id(20));
+				assert_eq!(owners, vec![model::Id(10)]);
+			}
+			_ => panic!("expected deferred ExpireLogin for account 20"),
+		}
+
+		// A fresh save_account for the same account supersedes a queued expiration.
+		store
+			.send
+			.try_send((2, Request::NONE, Operation::Load))
+			.unwrap();
+		assert!(!store.expire_login(2, Some(model::Id(20)), [model::Id(10)]));
+		assert!(store.has_pending_removals());
+		let _ = commands.try_recv().unwrap();
+		let secret =
+			Arc::new(SessionSecret::from_owner_input("synthetic-refreshed-token".into()).unwrap());
+		assert!(store.save_account(3, model::Id(20), secret, true));
+		assert!(!store.has_pending_removals());
+		assert!(matches!(
+			commands.try_recv().unwrap().2,
+			Operation::SaveAccount(id, _, true) if id == model::Id(20)
+		));
+		assert!(commands.try_recv().is_err());
+	}
+
+	#[test]
+	fn expired_switch_account_preserves_other_accounts_launch_token() {
+		let secret_a =
+			SessionSecret::from_owner_input("synthetic-valid-account-a-token".into()).unwrap();
+		let secret_b =
+			SessionSecret::from_owner_input("synthetic-expired-account-b-token".into()).unwrap();
+		let mut launch_forgotten = false;
+		let mut account_forgotten = None;
+		// Account A owns the launch slot; switching to Account B fails with Expired.
+		let result = forget_account(
+			model::Id(2),
+			&[model::Id(1)],
+			|id| {
+				Ok(match id.0 {
+					1 => {
+						Some(SessionSecret::from_owner_input(secret_a.expose().to_owned()).unwrap())
+					}
+					2 => {
+						Some(SessionSecret::from_owner_input(secret_b.expose().to_owned()).unwrap())
+					}
+					_ => None,
+				})
+			},
+			|| {
+				Ok(Some(
+					SessionSecret::from_owner_input(secret_a.expose().to_owned()).unwrap(),
+				))
+			},
+			|| {
+				launch_forgotten = true;
+				Ok(())
+			},
+			|id| {
+				account_forgotten = Some(id);
+				Ok(())
+			},
+		);
+		assert_eq!(result, Ok(()));
+		assert!(
+			!launch_forgotten,
+			"Account A's valid launch restore must not be deleted when Account B expires"
+		);
+		assert_eq!(account_forgotten, Some(model::Id(2)));
 	}
 }

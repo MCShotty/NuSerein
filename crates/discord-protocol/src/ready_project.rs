@@ -10,7 +10,10 @@ use crate::{
 	forum,
 	lossy::{self, Lossy, MAX_AUX_BYTES, null_default},
 	onboarding, permissions,
-	ready::{Envelope, Guild, Guilds, checked_merged_presences, checked_presences, optional},
+	ready::{
+		Envelope, Guild, Guilds, checked_emojis, checked_merged_presences, checked_presences,
+		optional,
+	},
 	server_access, sidebar_field, stickers,
 };
 use model::{
@@ -831,7 +834,7 @@ impl NavAccumulator {
 			boost_game_servers: Patch::Absent,
 			default_message_notifications: guild.default_message_notifications,
 			id: guild.id,
-			emojis: optional(guild.emojis, &mut self.unavailable),
+			emojis: checked_emojis(guild.emojis, &mut self.unavailable),
 			properties: guild.properties,
 			icon: guild.icon,
 			name: guild.name,

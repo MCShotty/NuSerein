@@ -94,6 +94,8 @@ impl<'de> Deserialize<'de> for ThreadUpdate {
 			rate_limit_per_user: model::Patch<u32>,
 			#[serde(default)]
 			nsfw: model::Patch<bool>,
+			#[serde(default, deserialize_with = "crate::channels::patch_lossy_timestamp")]
+			last_pin_timestamp: model::Patch<i128>,
 			#[serde(default)]
 			parent_id: model::Patch<Id>,
 			#[serde(default)]
@@ -118,13 +120,13 @@ impl<'de> Deserialize<'de> for ThreadUpdate {
 			#[serde(default)]
 			applied_tags: model::Patch<crate::forum::AppliedTags>,
 			#[serde(default)]
-			default_reaction_emoji: Option<crate::forum::DefaultReaction>,
+			default_reaction_emoji: model::Patch<crate::forum::DefaultReaction>,
 			#[serde(default)]
-			default_forum_layout: Option<u8>,
+			default_forum_layout: model::Patch<u8>,
 			#[serde(default)]
-			default_sort_order: Option<u8>,
+			default_sort_order: model::Patch<u8>,
 			#[serde(default)]
-			default_tag_setting: Option<String>,
+			default_tag_setting: model::Patch<String>,
 		}
 		let wire = Wire::deserialize(d)?;
 		Ok(Self {
@@ -139,7 +141,7 @@ impl<'de> Deserialize<'de> for ThreadUpdate {
 				rate_limit_per_user: wire.rate_limit_per_user,
 				user_limit: model::Patch::Absent,
 				nsfw: wire.nsfw,
-				last_pin_timestamp: model::Patch::Absent,
+				last_pin_timestamp: wire.last_pin_timestamp,
 				parent_id: wire.parent_id,
 				position: wire.position,
 				kind: wire.kind,
@@ -160,7 +162,7 @@ impl<'de> Deserialize<'de> for ThreadUpdate {
 }
 #[derive(Deserialize)]
 pub struct ThreadMetadata {
-	#[serde(default)]
+	#[serde(default, deserialize_with = "crate::lossy::null_default")]
 	pub archived: bool,
 }
 #[derive(Deserialize)]

@@ -599,6 +599,44 @@ impl State {
 		self.posts.more = page.more && returned > 0;
 	}
 
+	pub(crate) fn interrupt_forum(&mut self) {
+		self.posts.clear_summaries();
+		self.posts.loading = false;
+		self.posts.request = self.posts.request.wrapping_add(1);
+		self.posts.summary_request = self.posts.summary_request.wrapping_add(1);
+		if self.posting.pending.take().is_some() {
+			self.posting.request = self.posting.request.wrapping_add(1);
+			self.posting.error = Some("Post outcome unknown; refresh before retrying");
+		}
+	}
+
+	pub(crate) fn interrupt_forum_for_guild(&mut self, guild: Id) {
+		if self.posts.sidebar_guild == Some(guild) {
+			self.posts.sidebar_guild = None;
+			self.posts.sidebar_attempts.clear();
+		}
+		if self
+			.posts
+			.parent
+			.and_then(|id| self.channel(id))
+			.is_some_and(|c| c.guild == Some(guild))
+		{
+			self.posts.loading = false;
+			self.posts.parent = None;
+			self.posts.request = self.posts.request.wrapping_add(1);
+		}
+		if self
+			.posting
+			.pending
+			.and_then(|(parent, _)| self.channel(parent))
+			.is_some_and(|c| c.guild == Some(guild))
+		{
+			self.posting.pending = None;
+			self.posting.request = self.posting.request.wrapping_add(1);
+			self.posting.error = Some("Server is no longer available");
+		}
+	}
+
 	pub fn can_create_post(&self, parent: Id) -> bool {
 		self.posting.pending.is_none() && self.can_post(parent)
 	}
@@ -608,6 +646,10 @@ impl State {
 			&& self.gateway_connected
 			&& self.is_forum(parent)
 			&& self.can_view(parent)
+			&& self
+				.channel(parent)
+				.and_then(|c| c.guild)
+				.is_some_and(|guild| !self.verification_pending(guild))
 			&& self.permission(parent, p::SEND_MESSAGES) == Some(true)
 	}
 

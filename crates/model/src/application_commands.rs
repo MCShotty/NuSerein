@@ -14,6 +14,14 @@ const SAFE_INTEGER: i64 = 9_007_199_254_740_991;
 fn chat_input() -> u8 {
 	1
 }
+fn null_chat_input<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
+	Option::<u8>::deserialize(d).map(|v| v.unwrap_or(1))
+}
+fn null_default<'de, D: serde::Deserializer<'de>, T: Default + Deserialize<'de>>(
+	d: D,
+) -> Result<T, D::Error> {
+	Option::<T>::deserialize(d).map(Option::unwrap_or_default)
+}
 fn is_false(value: &bool) -> bool {
 	!value
 }
@@ -25,19 +33,31 @@ pub struct Command {
 	pub application_id: Id,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub guild_id: Option<Id>,
-	#[serde(rename = "type", default = "chat_input")]
+	#[serde(
+		rename = "type",
+		default = "chat_input",
+		deserialize_with = "null_chat_input"
+	)]
 	pub kind: u8,
 	pub name: String,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "null_default")]
 	pub description: String,
-	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	#[serde(
+		default,
+		deserialize_with = "null_default",
+		skip_serializing_if = "Vec::is_empty"
+	)]
 	pub options: Vec<CommandOption>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub contexts: Option<Vec<u8>>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub integration_types: Option<Vec<u8>>,
 	/// Documented age-restricted (NSFW) command flag; only usable inside NSFW channels.
-	#[serde(default, skip_serializing_if = "is_false")]
+	#[serde(
+		default,
+		deserialize_with = "null_default",
+		skip_serializing_if = "is_false"
+	)]
 	pub nsfw: bool,
 	#[serde(skip)]
 	pub application_name: String,

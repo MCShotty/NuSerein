@@ -92,6 +92,7 @@ impl State {
 			&& self.selected == Some(message.channel)
 			&& self.freshness == Freshness::Fresh
 			&& self.can_read_history(message.channel)
+			&& !self.timed_out(message.channel)
 			&& !message.forwarded
 			&& !message.ephemeral
 			&& !self.timeline.is_deleted(message.id)

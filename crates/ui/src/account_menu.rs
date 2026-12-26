@@ -9,11 +9,12 @@ pub(super) struct AccountMenu {
 	open: bool,
 	/// Set inside the popout: the popup owns `open` until its frame finishes.
 	close: bool,
-	generation: u64,
+	generation: Option<u64>,
 	draft: String,
 	emoji_draft: Option<model::CustomStatusEmoji>,
 	emoji_picker: crate::emoji_picker::Picker,
 	custom_open: bool,
+	pub(crate) custom_dialog_deferred: bool,
 	/// Chosen while the editor is open; only Apply commits it to a deadline.
 	clear_after: ClearAfter,
 }
@@ -102,7 +103,7 @@ impl AccountMenu {
 	#[cfg(any(test, feature = "demo"))]
 	pub(super) fn preview(&mut self, generation: u64) {
 		self.open = true;
-		self.generation = generation;
+		self.generation = Some(generation);
 	}
 	/// Fixture-only: open the custom-status editor over the popout.
 	#[cfg(any(test, feature = "demo"))]
@@ -139,11 +140,16 @@ impl MessagingUi {
 		state: &mut State,
 		commands: &mut Vec<Command>,
 	) {
-		if self.account_menu.generation != state.generation {
-			self.account_menu = AccountMenu {
-				generation: state.generation,
-				..Default::default()
-			};
+		if let Some(generation) = self.account_menu.generation {
+			if generation != state.generation {
+				self.account_menu = AccountMenu {
+					generation: Some(state.generation),
+					custom_dialog_deferred: self.account_menu.custom_dialog_deferred,
+					..Default::default()
+				};
+			}
+		} else {
+			self.account_menu.generation = Some(state.generation);
 		}
 		if anchor.clicked() {
 			self.account_menu.open = !self.account_menu.open;
@@ -183,8 +189,26 @@ impl MessagingUi {
 					.show(ui, |ui| self.account_menu_contents(ui, state, commands));
 			});
 		self.account_menu.open = open && !std::mem::take(&mut self.account_menu.close);
-		if self.account_menu.custom_open {
+		if !self.account_menu.custom_dialog_deferred {
 			let ctx = anchor.ctx.clone();
+			self.show_custom_status_dialog(&ctx, state);
+		}
+	}
+
+	/// Renders the custom status dialog at top level so it remains reachable in compact mode.
+	pub(super) fn show_custom_status_dialog(&mut self, ctx: &egui::Context, state: &mut State) {
+		if let Some(generation) = self.account_menu.generation {
+			if generation != state.generation {
+				self.account_menu = AccountMenu {
+					generation: Some(state.generation),
+					custom_dialog_deferred: self.account_menu.custom_dialog_deferred,
+					..Default::default()
+				};
+			}
+		} else {
+			self.account_menu.generation = Some(state.generation);
+		}
+		if self.account_menu.custom_open {
 			let response = crate::dialog::Dialog::new(
 				"custom-status-editor",
 				crate::i18n::translate("account-menu-account-menu-custom-status"),
@@ -193,7 +217,7 @@ impl MessagingUi {
 				"account-menu-account-menu-shown-next-to-your-name-across-discord",
 			))
 			.width(420.0)
-			.show(&ctx, |d| {
+			.show(ctx, |d| {
 				d.content(|ui| self.custom_status_editor(ui, state));
 				d.footer(|ui| self.custom_status_actions(ui));
 			});
@@ -517,17 +541,36 @@ impl MessagingUi {
 						.allocate_exact_size(vec2(ui.available_width(), 1.0), egui::Sense::hover());
 					ui.painter().rect_filled(line, 0, colors.border);
 					ui.add_space(10.0);
-					profiles::custom_status_row(
-						ui,
-						&mut self.avatars,
-						state.demo,
-						self.own_presence.emoji.as_ref(),
-						(!self.own_presence.custom_status.is_empty())
-							.then_some(self.own_presence.custom_status.as_str()),
-						14.0,
-						colors.text,
-						true,
-					);
+					let mut clear_clicked = false;
+					ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+						ui.spacing_mut().item_spacing.x = 6.0;
+						if icons::button(
+							ui,
+							icons::Icon::Close,
+							22.0,
+							&crate::i18n::translate("profiles-status-clear"),
+						)
+						.clicked()
+						{
+							clear_clicked = true;
+						}
+						ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+							profiles::custom_status_row(
+								ui,
+								&mut self.avatars,
+								state.demo,
+								self.own_presence.emoji.as_ref(),
+								(!self.own_presence.custom_status.is_empty())
+									.then_some(self.own_presence.custom_status.as_str()),
+								14.0,
+								colors.text,
+								true,
+							);
+						});
+					});
+					if clear_clicked {
+						self.clear_custom_status();
+					}
 				}
 				if state.own_profile.loading {
 					ui.add_space(6.0);
@@ -663,13 +706,15 @@ impl MessagingUi {
 				status,
 				background,
 			);
-			ui.painter().text(
-				egui::pos2(x, y),
-				egui::Align2::LEFT_TOP,
-				&label,
+			let mut label_job = egui::text::LayoutJob::simple_singleline(
+				label.clone(),
 				egui::FontId::new(14.0, design::medium_family(ui.ctx())),
 				colors.text_strong,
 			);
+			label_job.wrap = egui::text::TextWrapping::truncate_at_width((width - 46.0).max(40.0));
+			let label_galley = ui.painter().layout_job(label_job);
+			ui.painter()
+				.galley(egui::pos2(x, y), label_galley, colors.text_strong);
 			if let Some(galley) = desc_galley {
 				ui.painter()
 					.galley(egui::pos2(x, y + 21.0), galley, colors.muted);

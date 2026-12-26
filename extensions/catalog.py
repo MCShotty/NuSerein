@@ -15,7 +15,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parent
-REPOSITORY = "ViceVerse-cz/Serein"
+REPOSITORY = "MCShotty/NuSerein"
 PACKAGE_DIRS = ("themes", "plugins/packages")
 # Keep this authoring schema aligned with Manifest::validate in crates/extensions/src/lib.rs.
 CAPABILITIES = {

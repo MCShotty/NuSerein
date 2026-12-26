@@ -501,7 +501,7 @@ impl State {
 		}
 		let read = match self.read_state.entries.get(&channel.id) {
 			Some((id, _)) => *id,
-			None if self.read_state.known && matches!(channel.kind, 10..=12) => None,
+			None if self.read_state.known => None,
 			None => return None,
 		};
 		let latest = channel.last_message?;

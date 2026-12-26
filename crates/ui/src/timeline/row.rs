@@ -1010,16 +1010,19 @@ impl TimelineView {
 												crate::formatting::Style::consume(
 													ui.ctx(),
 													&self.inline_edit_keybinds,
-												) && let Some(mut edit_state) =
+												) && let Some(range) =
 												egui::text_edit::TextEditState::load(
 													ui.ctx(),
 													inline_id,
-												) && let Some(range) =
-												edit_state.cursor.char_range()
+												)
+												.and_then(|state| state.cursor.char_range())
 											{
-												let remaining = state
-													.content_limit()
-													.saturating_sub(edit_text.chars().count());
+												let remaining = state.content_limit() * 4;
+												crate::text_menu::undo_checkpoint(
+													ui.ctx(),
+													inline_id,
+													edit_text,
+												);
 												if let Some(updated) = crate::formatting::apply(
 													edit_text,
 													style,
@@ -1027,13 +1030,19 @@ impl TimelineView {
 													remaining,
 													true,
 												) {
+													let mut edit_state =
+														egui::text_edit::TextEditState::load(
+															ui.ctx(),
+															inline_id,
+														)
+														.unwrap_or_default();
+													edit_state.cursor.set_char_range(Some(updated));
+													edit_state.store(ui.ctx(), inline_id);
 													crate::text_menu::undo_checkpoint(
 														ui.ctx(),
 														inline_id,
 														edit_text,
 													);
-													edit_state.cursor.set_char_range(Some(updated));
-													edit_state.store(ui.ctx(), inline_id);
 													self.inline_edit_changed = true;
 												}
 											}
@@ -1128,9 +1137,7 @@ impl TimelineView {
 													output.response.request_focus();
 													mention_changed = true;
 												}
-												let remaining = state
-													.content_limit()
-													.saturating_sub(edit_text.chars().count());
+												let remaining = state.content_limit() * 4;
 												let paste_allowed =
 													state.can_edit(message.channel, id);
 												if crate::text_menu::show_with_formatting(
@@ -1244,7 +1251,11 @@ impl TimelineView {
 										})
 										.response
 										.rect;
-									ui.ctx().request_repaint();
+									if ui.input(|input| input.focused) {
+										ui.ctx().request_repaint_after(
+											std::time::Duration::from_millis(120),
+										);
+									}
 								} else if !content_shown
 									&& !(self.hide_media_links
 										&& crate::embeds::standalone_media_links(message))
@@ -1665,6 +1676,12 @@ impl TimelineView {
 														&& let Some(mid) = origin.message_id
 													{
 														self.request_reply_target(mid);
+													} else if let Some(mid) = origin.message_id
+														&& let Some(url) = state
+															.channel(cid)
+															.and_then(|c| discord_url(c, Some(mid)))
+													{
+														self.opening = Some(url);
 													} else {
 														self.channel_reference = Some(cid);
 													}

@@ -297,6 +297,7 @@ struct InFlightWrite {
 	request: u64,
 	forum_post: bool,
 	echoed: bool,
+	prior_failed: bool,
 	op: ReactionWriteOp,
 }
 
@@ -694,6 +695,7 @@ impl State {
 			request,
 			forum_post: false,
 			echoed: false,
+			prior_failed: false,
 			op: ReactionWriteOp::Set {
 				emoji: emoji.clone(),
 				add,
@@ -740,9 +742,23 @@ impl State {
 			self.status = "Reaction limit reached";
 			return None;
 		}
+		let existing_nonzero = existing.is_some_and(|r| r.count > 0);
 		let add = existing.is_none_or(|r| !r.me);
-		if add && self.permission(post, model::permissions::ADD_REACTIONS) != Some(true) {
-			return None;
+		if add {
+			if self.timed_out(post) {
+				return None;
+			}
+			if !existing_nonzero {
+				if self.permission(post, model::permissions::ADD_REACTIONS) != Some(true) {
+					return None;
+				}
+				if let Some(id) = emoji.id {
+					let (source, custom) = self.custom_emoji(id)?;
+					if !self.can_send_custom_emoji(post, source.id, custom) {
+						return None;
+					}
+				}
+			}
 		}
 		let mut after = before;
 		apply_optimistic_toggle(&mut after, &emoji, add, false)?;
@@ -758,6 +774,7 @@ impl State {
 			request,
 			forum_post: true,
 			echoed: false,
+			prior_failed: false,
 			op: ReactionWriteOp::Set {
 				emoji: emoji.clone(),
 				add,
@@ -800,6 +817,7 @@ impl State {
 			request,
 			forum_post: false,
 			echoed: false,
+			prior_failed: false,
 			op: ReactionWriteOp::RemoveAll { before },
 		});
 		self.reactions.sync_writing_head();
@@ -841,6 +859,7 @@ impl State {
 			request,
 			forum_post: false,
 			echoed: false,
+			prior_failed: false,
 			op: ReactionWriteOp::RemoveEmoji { before },
 		});
 		self.reactions.sync_writing_head();
@@ -888,6 +907,7 @@ impl State {
 			request,
 			forum_post: false,
 			echoed: false,
+			prior_failed: false,
 			op: ReactionWriteOp::RemoveUser {
 				emoji: emoji.clone(),
 				removed,
@@ -901,6 +921,15 @@ impl State {
 			user,
 			request,
 		}))
+	}
+	fn is_visible_forum_starter(&self, channel: Id, message: Id) -> bool {
+		channel == message
+			&& self.gateway_connected
+			&& self.can_read_history(channel)
+			&& self
+				.channel(channel)
+				.and_then(|c| c.parent_id)
+				.is_some_and(|parent| self.selected == Some(parent) && self.is_forum(parent))
 	}
 	pub fn apply_reactions(&mut self, event: Event) -> Result<(), &'static str> {
 		match event {
@@ -916,11 +945,12 @@ impl State {
 				if !emoji.valid() || user.0 == 0 {
 					return Err("Invalid reaction delta");
 				}
+				let forum_post = self.is_visible_forum_starter(channel, message);
 				let own = self.user.as_ref().is_some_and(|me| me.id == user);
 				if own {
 					let mut matched_in_flight = false;
 					for entry in &mut self.reactions.in_flight {
-						if !entry.forum_post
+						if entry.forum_post == forum_post
 							&& entry.message == message
 							&& let ReactionWriteOp::Set {
 								emoji: op_emoji,
@@ -941,6 +971,18 @@ impl State {
 						return Ok(());
 					}
 				}
+				if forum_post && self.selected != Some(channel) {
+					let mut values = self
+						.posts
+						.preview_reactions(channel)
+						.unwrap_or_default()
+						.to_vec();
+					if apply_delta(&mut values, &emoji, own, add, burst, &burst_colors).is_ok() {
+						self.posts.set_preview_reactions(channel, values);
+						self.revision += 1;
+					}
+					return Ok(());
+				}
 				self.update_reactions(channel, message, Some(&emoji), |values| {
 					apply_delta(values, &emoji, own, add, burst, &burst_colors)
 				})?;
@@ -952,6 +994,16 @@ impl State {
 			} => {
 				if emoji.as_ref().is_some_and(|e| !e.valid()) {
 					return Err("Invalid reaction emoji");
+				}
+				if self.is_visible_forum_starter(channel, message) && self.selected != Some(channel)
+				{
+					if let Some(current) = self.posts.preview_reactions(channel) {
+						let mut values = current.to_vec();
+						values.retain(|r| emoji.as_ref().is_some_and(|e| !r.emoji.same(e)));
+						self.posts.set_preview_reactions(channel, values);
+						self.revision += 1;
+					}
+					return Ok(());
 				}
 				self.update_reactions(channel, message, emoji.as_ref(), |values| {
 					values.retain(|r| emoji.as_ref().is_some_and(|e| !r.emoji.same(e)));
@@ -1052,14 +1104,29 @@ impl State {
 							if !entry.echoed
 								&& let ReactionWriteOp::Set { emoji, add, burst } = entry.op
 							{
-								let mut current = self
-									.posts
-									.preview_reactions(channel)
-									.unwrap_or_default()
-									.to_vec();
-								if apply_delta(&mut current, &emoji, true, !add, burst, &[]).is_ok()
-								{
-									self.posts.set_preview_reactions(channel, current);
+								let mut superseded = false;
+								for other in &mut self.reactions.in_flight {
+									if other.forum_post
+										&& other.message == message && matches!(
+										&other.op,
+										ReactionWriteOp::Set { emoji: e, burst: b, .. }
+											if e.same(&emoji) && *b == burst
+									) {
+										other.prior_failed = true;
+										superseded = true;
+									}
+								}
+								if !superseded && !entry.prior_failed {
+									let mut current = self
+										.posts
+										.preview_reactions(channel)
+										.unwrap_or_default()
+										.to_vec();
+									if apply_delta(&mut current, &emoji, true, !add, burst, &[])
+										.is_ok()
+									{
+										self.posts.set_preview_reactions(channel, current);
+									}
 								}
 							}
 						} else if failure == Failure::Ambiguous {
@@ -1068,27 +1135,44 @@ impl State {
 						} else if !entry.echoed {
 							match entry.op {
 								ReactionWriteOp::Set { emoji, add, burst } => {
-									let superseded = self.reactions.in_flight.iter().any(|other| {
-										!other.forum_post
+									let mut superseded = false;
+									for other in &mut self.reactions.in_flight {
+										if !other.forum_post
 											&& other.message == message && matches!(
 											&other.op,
 											ReactionWriteOp::Set { emoji: e, burst: b, .. }
 												if e.same(&emoji) && *b == burst
-										)
-									});
-									if !superseded
-										&& let Some(mut current) = self
+										) {
+											other.prior_failed = true;
+											superseded = true;
+										}
+									}
+									if !superseded {
+										if entry.prior_failed {
+											// An earlier write in this toggle burst also failed, so
+											// inverting this delta could resurrect a phantom state.
+											self.refresh_reactions(message);
+										} else if let Some(mut current) = self
 											.timeline
 											.get(message)
 											.and_then(|m| m.reactions.clone())
-									{
-										if apply_delta(&mut current, &emoji, true, !add, burst, &[])
-											.is_ok()
 										{
-											let _ =
-												self.timeline.set_reactions(message, Some(current));
-										} else {
-											self.refresh_reactions(message);
+											if apply_delta(
+												&mut current,
+												&emoji,
+												true,
+												!add,
+												burst,
+												&[],
+											)
+											.is_ok()
+											{
+												let _ = self
+													.timeline
+													.set_reactions(message, Some(current));
+											} else {
+												self.refresh_reactions(message);
+											}
 										}
 									}
 								}

@@ -305,19 +305,75 @@ pub(crate) fn checked_presences(
 	warning: &mut bool,
 ) -> Option<Box<RawValue>> {
 	raw.and_then(|raw| {
-		let valid = serde_json::from_str::<presence::Friends<'_>>(raw.get()).is_ok_and(|friends| {
-			friends
-				.0
-				.iter()
-				.all(|friend| presence::decode(friend.get().as_bytes()).is_ok())
-		});
-		if valid {
-			Some(raw.to_owned())
-		} else {
+		let Ok(friends) = serde_json::from_str::<presence::Friends<'_>>(raw.get()) else {
 			*warning = true;
-			None
+			return None;
+		};
+		let mut valid_raws = Vec::with_capacity(friends.0.len());
+		let mut dropped = false;
+		for friend in friends.0 {
+			if presence::decode(friend.get().as_bytes()).is_ok() {
+				valid_raws.push(friend);
+			} else {
+				dropped = true;
+			}
 		}
+		if !dropped {
+			return Some(raw.to_owned());
+		}
+		*warning = true;
+		if valid_raws.is_empty() {
+			return None;
+		}
+		let mut buf = String::from("[");
+		for (index, item) in valid_raws.into_iter().enumerate() {
+			if index > 0 {
+				buf.push(',');
+			}
+			buf.push_str(item.get());
+		}
+		buf.push(']');
+		RawValue::from_string(buf).ok()
 	})
+}
+
+pub(crate) fn checked_emojis(
+	raw: Option<&RawValue>,
+	warning: &mut bool,
+) -> Option<crate::reactions::CustomEmojiList> {
+	let raw = raw?;
+	if let Ok(list) = serde_json::from_str::<crate::reactions::CustomEmojiList>(raw.get()) {
+		return Some(list);
+	}
+	*warning = true;
+	let rows = serde_json::from_str::<
+		crate::permissions::List<&RawValue, { model::MAX_GUILD_EMOJIS * 2 }>,
+	>(raw.get())
+	.ok()?;
+	let mut items = Vec::new();
+	let mut bytes = 0usize;
+	let mut ids = std::collections::BTreeSet::new();
+	for item_raw in rows.0 {
+		if items.len() >= model::MAX_GUILD_EMOJIS {
+			break;
+		}
+		let Ok(emoji) = serde_json::from_str::<model::CustomEmoji>(item_raw.get()) else {
+			continue;
+		};
+		if !emoji.valid() || !ids.insert(emoji.id) {
+			continue;
+		}
+		let next_bytes = bytes + emoji.heap_bytes();
+		if next_bytes + (items.len() + 1) * size_of::<model::CustomEmoji>()
+			> model::MAX_GUILD_EMOJI_BYTES
+		{
+			break;
+		}
+		bytes = next_bytes;
+		items.push(emoji);
+	}
+	items.shrink_to_fit();
+	(!items.is_empty()).then_some(crate::reactions::CustomEmojiList(items))
 }
 
 // Only READY tolerates unavailable optional catalogs. Ordinary guild responses remain strict.
@@ -462,7 +518,7 @@ impl<'de> Deserialize<'de> for Guilds {
 						boost_game_servers: model::Patch::Absent,
 						default_message_notifications: guild.default_message_notifications,
 						id: guild.id,
-						emojis: optional(guild.emojis, &mut unavailable),
+						emojis: checked_emojis(guild.emojis, &mut unavailable),
 						properties: guild.properties,
 						icon: guild.icon,
 						name: guild.name,
@@ -836,6 +892,30 @@ mod tests {
 				supplemental(br#"{"guilds":[{"id":"1","voice_states":[{"user_id":false}]}]}"#)
 					.unwrap();
 			assert!(warnings.entries && extra.guilds[0].voice_states.is_empty());
+
+			// One malformed presence or guild emoji drops only that item, keeping valid siblings.
+			let mut mixed = fixture();
+			mixed["presences"] = json!([
+				{"user_id": "3", "activities": false},
+				{"user_id": "4", "status": "online", "activities": []}
+			]);
+			mixed["guilds"][0]["emojis"] = json!([
+				{"id": "4", "name": "invalid emoji name"},
+				{"id": "5", "name": "valid_emoji", "animated": null, "available": true, "roles": []}
+			]);
+			let bytes = serde_json::to_vec(&mixed).unwrap();
+			let (mut ready, warnings) = decode(&bytes).unwrap().navigation().unwrap();
+			assert!(warnings.presence && warnings.emojis);
+			let presences_raw = ready
+				.presences
+				.as_ref()
+				.expect("valid friend presence kept");
+			let friends: presence::Friends<'_> = serde_json::from_str(presences_raw.get()).unwrap();
+			assert_eq!(friends.0.len(), 1);
+			let (guilds, _) = ready.navigation().unwrap();
+			let emojis = guilds[0].emojis.as_ref().expect("valid guild emoji kept");
+			assert_eq!(emojis.len(), 1);
+			assert_eq!(emojis[0].id, Id(5));
 		}
 		{
 			for stickers in [

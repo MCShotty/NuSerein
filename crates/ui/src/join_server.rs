@@ -70,11 +70,16 @@ fn option_row(ui: &mut egui::Ui, icon: icons::Icon, label: &str) -> egui::Respon
 			colors.muted
 		},
 	);
-	ui.painter().text(
-		egui::pos2(rect.left() + 50.0, rect.center().y),
-		egui::Align2::LEFT_CENTER,
-		&label,
+	let mut job = egui::text::LayoutJob::simple_singleline(
+		label.clone(),
 		egui::FontId::new(15.0, design::medium_family(ui.ctx())),
+		colors.text,
+	);
+	job.wrap = egui::text::TextWrapping::truncate_at_width((rect.width() - 84.0).max(1.0));
+	let galley = ui.painter().layout_job(job);
+	ui.painter().galley(
+		egui::pos2(rect.left() + 50.0, rect.center().y - galley.size().y * 0.5),
+		galley,
 		colors.text,
 	);
 	icons::paint(

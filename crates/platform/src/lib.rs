@@ -346,7 +346,7 @@ fn forget_entry(name: &str) -> Result<(), CredentialError> {
 }
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
-pub(crate) fn windows_system32() -> std::io::Result<std::path::PathBuf> {
+pub fn windows_system32() -> std::io::Result<std::path::PathBuf> {
 	use std::ffi::OsString;
 	use std::os::windows::ffi::OsStringExt;
 	use windows::Win32::System::SystemInformation::GetSystemDirectoryW;

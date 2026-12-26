@@ -1,6 +1,6 @@
 //! Explicit, microphone-only voice-message capture. Nothing is written to disk or sent.
 //! The native callback shares call input conversion; processing and Opus/Ogg run here.
-use super::{CaptureLease, Devices, Gate, amplify, echo, open_input_stream};
+use super::{CaptureLease, Devices, Gate, amplify, echo};
 use crate::Frame;
 use model::voice_settings::Processing;
 use std::sync::{
@@ -175,7 +175,8 @@ fn capture(
 		return Err("Recording cancelled");
 	}
 	let host = cpal::default_host();
-	let (stream, mut input, _) = open_input_stream(&host, &config.devices, gate, 1)?;
+	let (stream, mut input, _) =
+		super::open_input_stream_for_recording(&host, &config.devices, gate, 1)?;
 	// A driver can finish opening after cancellation. Never allow its callbacks then.
 	if gate.stopped.load(Ordering::Acquire) {
 		drop(stream);
@@ -216,13 +217,60 @@ fn capture(
 				}
 				processing.reset();
 				sensitivity = crate::activity::InputGate::default();
+				next_frame = Instant::now() + FRAME_TIME;
+			}
+			// While unmuted, drive encoding from actual hardware-delivered frames so clock
+			// skew never causes 20 ms zero-gap clicks or 160 ms ring-buffer overruns.
+			let mut drained = false;
+			if gate.capture() {
+				for _ in 0..4 {
+					if gate.stopped.load(Ordering::Acquire)
+						|| encoded.full() || gate.capture_generation.load(Ordering::Acquire)
+						!= generation
+					{
+						break;
+					}
+					let Ok(captured) = input.pop() else {
+						break;
+					};
+					let Some(mut frame) = admitted_captured(captured, gate, generation) else {
+						continue;
+					};
+					processing.capture(&mut frame, false)?;
+					let gain = f32::from(config.input_gain) / 100.0;
+					for sample in &mut frame {
+						*sample = amplify(*sample, gain);
+					}
+					sensitivity.apply_mode(
+						&mut frame,
+						config.processing.sensitivity_db,
+						config.processing.auto_sensitivity,
+					);
+					if !gate.capture()
+						|| gate.capture_generation.load(Ordering::Acquire) != generation
+					{
+						frame.fill(0.0);
+					}
+					encoded.push(&frame)?;
+					publish.send_modify(|s| {
+						s.elapsed_ms = encoded.frames * 20;
+						s.waveform = encoded.live_waveform();
+					});
+					drained = true;
+				}
+				if drained {
+					// Reset wall-clock silence fallback deadline after real captured audio.
+					next_frame = Instant::now() + FRAME_TIME * 3;
+					continue;
+				}
 			}
 			if now < next_frame {
-				std::thread::park_timeout(next_frame - now);
+				std::thread::park_timeout((next_frame - now).min(Duration::from_millis(5)));
 				continue;
 			}
-			let mut frame = admitted_frame(input.pop().ok(), gate, generation);
-			if gate.capture() {
+			let frame = admitted_frame(input.pop().ok(), gate, generation);
+			let mut frame = if gate.capture() {
+				let mut frame = frame;
 				processing.capture(&mut frame, false)?;
 				let gain = f32::from(config.input_gain) / 100.0;
 				for sample in &mut frame {
@@ -233,9 +281,10 @@ fn capture(
 					config.processing.sensitivity_db,
 					config.processing.auto_sensitivity,
 				);
+				frame
 			} else {
-				frame.fill(0.0);
-			}
+				[0.0; 960]
+			};
 			if !gate.capture() || gate.capture_generation.load(Ordering::Acquire) != generation {
 				frame.fill(0.0);
 			}
@@ -261,13 +310,18 @@ fn capture(
 
 /// Keep the callback's own generation. A mute/unmute between the worker's
 /// generation check and dequeue must never promote previously captured PCM.
+fn admitted_captured(
+	captured: crate::CapturedFrame,
+	gate: &Gate,
+	generation: u64,
+) -> Option<Frame> {
+	(captured.generation == generation && gate.capture_in_generation(generation))
+		.then_some(captured.pcm)
+}
 fn admitted_frame(captured: Option<crate::CapturedFrame>, gate: &Gate, generation: u64) -> Frame {
-	match captured {
-		Some(frame) if frame.generation == generation && gate.capture_in_generation(generation) => {
-			frame.pcm
-		}
-		_ => [0.0; 960],
-	}
+	captured
+		.and_then(|frame| admitted_captured(frame, gate, generation))
+		.unwrap_or([0.0; 960])
 }
 
 /// Minimal single-stream Ogg mux, one complete bounded Opus packet per page.

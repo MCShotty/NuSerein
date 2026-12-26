@@ -1116,7 +1116,9 @@ impl Desktop {
 				set_windows_taskbar_icon(&window);
 			}
 			window.set_corner_preference(CornerPreference::Round);
-			align_undecorated_surface(&window);
+			if !messaging.hide_title_bar {
+				align_undecorated_surface(&window);
+			}
 		}
 		// The GPU surface and X11 visual are selected at startup. Opaque launches
 		// keep the same native/compositor path as builds without window effects.
@@ -1198,6 +1200,8 @@ impl Desktop {
 			sticker_upload: sticker_upload::StickerUpload::default(),
 			sound_upload: sound_upload::SoundUpload::default(),
 			clipboard: None,
+			#[cfg(target_os = "macos")]
+			menu_paste: None,
 			download_close_pending: false,
 			window_blur: transparency_available
 				.then(|| platform::window_effects::Blur::new(window.clone())),
@@ -1301,6 +1305,8 @@ impl Desktop {
 			confirming_logout: false,
 			end_intent: SessionEnd::Logout,
 			switching: None,
+			connecting_account: None,
+			launch_restore_active: false,
 			roster_pending: false,
 			roster_failed: false,
 			roster_generation: None,
@@ -1335,6 +1341,7 @@ impl Desktop {
 					"Connecting with the supplied session; saved login unchanged";
 				desktop.current_login = Some(secret.clone());
 				desktop.pending_account_save = Some(secret);
+				desktop.launch_restore_active = true;
 				desktop.connection = Some(connection);
 			}
 			desktop.poll_credentials(&cc.egui_ctx);

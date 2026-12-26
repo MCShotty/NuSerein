@@ -1851,7 +1851,8 @@ fn char_len(bytes: &[u8], at: usize) -> usize {
 		byte if byte < 0x80 => 1,
 		byte if byte >= 0xf0 => 4,
 		byte if byte >= 0xe0 => 3,
-		_ => 2,
+		byte if byte >= 0xc0 => 2,
+		_ => 1,
 	}
 }
 
@@ -2604,8 +2605,8 @@ fn makefile_line(line: &str, start: usize, out: &mut Segments) {
 					.iter()
 					.position(|b| *b == b'}')
 					.map_or(bytes.len(), |off| i + 3 + off),
-				Some(_) => i + 2,
-				None => i + 1,
+				Some(b) if b.is_ascii() => i + 2,
+				Some(_) | None => i + 1,
 			};
 			out.push(start + i, start + end, Token::Attribute);
 			i = end;
@@ -3074,5 +3075,28 @@ mod tests {
 		assert_eq!(segments[3].2.fg, Some(4));
 		let _ = ansi_fg(1, true);
 		let _ = ansi_bg(0, false);
+	}
+
+	#[test]
+	fn makefile_dollar_before_multibyte_utf8_never_splits_char_boundaries() {
+		let code = "$é\n$😀\n$@\n$(CC)\n${OUT}";
+		let segments = tokenize(Language::Makefile, code);
+		let mut covered = 0;
+		for (start, end, _) in segments {
+			let (start, end) = (start as usize, end as usize);
+			assert_eq!(start, covered);
+			assert!(code.is_char_boundary(start));
+			assert!(code.is_char_boundary(end));
+			let _ = &code[start..end];
+			covered = end;
+		}
+		assert_eq!(covered, code.len());
+		let parsed = crate::markdown::Formatted::parse("```makefile\n$é\n$😀\n```");
+		let ctx = egui::Context::default();
+		let mut opening = None;
+		ctx.run_ui(Default::default(), |ui| {
+			parsed.show(ui, &mut opening);
+		})
+		.drop_without_applying_deltas();
 	}
 }

@@ -228,7 +228,10 @@ pub(super) fn query(draft: &str) -> Option<&str> {
 /// Unknown commands remain available for server application-command lookup.
 pub(super) fn parse(draft: &str) -> Option<Invocation<'_>> {
 	let (name, arguments) = split_word(draft.strip_prefix('/')?);
-	let command = ALL.iter().find(|entry| entry.name == name)?.command;
+	let command = ALL
+		.iter()
+		.find(|entry| entry.name.eq_ignore_ascii_case(name))?
+		.command;
 	Some(Invocation { command, arguments })
 }
 
@@ -238,10 +241,14 @@ fn split_word(text: &str) -> (&str, &str) {
 }
 
 impl<'a> Invocation<'a> {
+	#[cfg_attr(not(test), allow(dead_code))]
 	pub fn action(self) -> Result<Action<'a>, &'static str> {
+		self.action_with_limit(client_core::MAX_CONTENT)
+	}
+
+	pub fn action_with_limit(self, limit: usize) -> Result<Action<'a>, &'static str> {
 		const TOO_LONG: &str = "The slash command result exceeds the message length limit.";
-		if self.arguments.len() > client_core::MAX_CONTENT * 4
-			|| self.arguments.chars().count() > client_core::MAX_CONTENT
+		if self.arguments.len() > limit.saturating_mul(4) || self.arguments.chars().count() > limit
 		{
 			return Err(TOO_LONG);
 		}
@@ -300,7 +307,7 @@ impl<'a> Invocation<'a> {
 				}
 			}
 		};
-		if content.chars().count() > client_core::MAX_CONTENT {
+		if content.chars().count() > limit {
 			return Err(TOO_LONG);
 		}
 		Ok(Action::Text(content))
@@ -402,7 +409,7 @@ impl crate::MessagingUi {
 			);
 			return true;
 		}
-		let action = match invocation.action() {
+		let action = match invocation.action_with_limit(state.content_limit()) {
 			Ok(action) => action,
 			Err(error) => {
 				self.action_notice(state, error, crate::design::Level::Warning);
@@ -885,5 +892,12 @@ mod tests {
 		assert!(ui.handle_builtin_slash(&mut state, guild_channel, &ctx, &mut commands));
 		assert!(!state.drafts.contains_key(&guild_channel));
 		assert!(commands.is_empty());
+
+		assert_eq!(parse("/Me waves").map(|i| i.command), Some(Builtin::Me));
+		assert_eq!(parse("/SHRUG ok").map(|i| i.command), Some(Builtin::Shrug));
+		let long = format!("/me {}", "a".repeat(2500));
+		let inv = parse(&long).unwrap();
+		assert!(inv.action_with_limit(2000).is_err());
+		assert!(inv.action_with_limit(4000).is_ok());
 	}
 }

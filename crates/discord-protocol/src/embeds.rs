@@ -180,7 +180,8 @@ fn media(value: Option<MediaDto>, limited: &mut bool) -> Option<EmbedMedia> {
 	let m = value?;
 	let source_url = url(m.url, limited);
 	let proxy_url = url(m.proxy_url, limited);
-	if source_url.is_none() && proxy_url.is_none() && m.placeholder.is_none() {
+	let placeholder = crate::attachments::placeholder(m.placeholder, m.placeholder_version);
+	if source_url.is_none() && proxy_url.is_none() && placeholder.is_empty() {
 		return None;
 	}
 	let mut item = EmbedMedia {
@@ -188,7 +189,7 @@ fn media(value: Option<MediaDto>, limited: &mut bool) -> Option<EmbedMedia> {
 		proxy_url,
 		width: m.width.unwrap_or_default(),
 		height: m.height.unwrap_or_default(),
-		placeholder: crate::attachments::placeholder(m.placeholder, m.placeholder_version),
+		placeholder,
 		content_type: content_type(m.content_type),
 		flags: m.flags,
 	};

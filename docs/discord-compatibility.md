@@ -1035,8 +1035,9 @@ no administrator permission or bot-only REST member search is used. The
 [documented Gateway request](https://docs.discord.com/developers/events/gateway-events#request-guild-members)
 specifies the wire shape; normal-account interoperability remains unofficial and
 live-unverified. Name matching is controlled by the service; numeric queries request
-an exact user ID. Results are capped at 100 matches. The unfiltered live sidebar
-still retains its first 100 positions and has no search field. Lookups are on
+an exact user ID. Results are capped at 100 matches. The live sidebar retains its
+bounded subscribed viewport and offers a local inline filter over already-loaded
+members without issuing server-wide search queries. Lookups are on
 demand, debounced by 350 ms, spaced by at least one second, and time out after
 15 seconds. No complete directory is downloaded. Offline debug validation covers
 remote nickname mention insertion, stale replies and response limits.
@@ -3869,3 +3870,30 @@ Unofficial, live-unverified protocol behavior:
   native NV12/I420 decode, presentation pacing, PiP default-off behavior, and camera disable gates
   are verified by synthetic offline tests and `--demo` fixtures; live Discord client
   interoperability remains unverified.
+
+### Protocol, search, Stage text, and stream resume updates
+
+- **Stage text chat (`type: 13`):** `Channel::supports_text()` includes Stage channels (`13`),
+  enabling text-in-Stage alongside guild voice (`2`) under existing channel permissions
+  (**documented** channel type; normal-account interoperability **unverified**).
+- **Timestamps (`<t:...:s>` / `<t:...:S>`) and `DateOrder`:** Short date-and-time (`s`) and short
+  date-with-seconds (`S`) timestamp formats are parsed and rendered alongside existing styles, and
+  numeric short dates (`d`, `s`, `S`) respect the configured locale `DateOrder` (**documented**
+  Discord timestamp styles; live comparison **unverified**).
+- **Presence `embedded` client status & custom-status emoji:** `ClientStatus` admits `embedded`
+  (**unofficial** client status key), custom-status Unicode emoji strings allow up to 16 UTF-8
+  bytes, and custom-status emoji persists locally across restarts via SQLite schema 34.
+- **Expanded audio attachment recognition:** `Attachment::is_audio()` admits `flac`, `m4a`, `aac`,
+  and `audio/{flac,x-flac,mp4,x-m4a,aac,webm}` (**documented** media/MIME conventions; actual
+  playback depends on local decoder/FFmpeg support).
+- **Filter-only message search:** Queries containing only search filters (without free-text
+  content) omit an empty `content=` parameter (**unofficial** normal-account search route,
+  **unverified**).
+- **Stream WebSocket Op 7 Resume:** Watched-stream and outgoing-share transports (`run_stream_inner`)
+  support bounded Op 7 Resume recovery (up to 2 attempts on `Close(4015)`, drops, write failures,
+  or missed heartbeats once encrypted; terminal on `4014`), preserving UDP/DAVE state (**documented**
+  voice resume opcode; normal-account stream recovery **unofficial** and **unverified**).
+- **Embed media placeholder validation & lenient display decoding:** URL-less `EmbedMedia`
+  requires a valid placeholder; display-only history/gateway decoders tolerate nullable fields and
+  per-item malformed entries without dropping surrounding valid entries, while exact mutation
+  readbacks retain strict validation. Non-list, non-null embed fields continue to fail.

@@ -1462,30 +1462,42 @@ impl SearchUi {
 					.clicked();
 			}
 			if let Some(page) = &view.page {
-				egui::ScrollArea::vertical()
-					.id_salt(("pins", view.request))
-					.auto_shrink([false, true])
-					.show(ui, |ui| {
-						ui.spacing_mut().item_spacing.y = 8.0;
-						for hit in &page.hits {
-							if view.pins && !state.is_pinned(hit.channel, hit.id) {
-								continue;
+				let dm = state
+					.selected
+					.and_then(|id| state.channel(id))
+					.is_some_and(|channel| channel.guild.is_none());
+				let has_pins = page
+					.hits
+					.iter()
+					.any(|hit| !view.pins || state.is_pinned(hit.channel, hit.id));
+				if !has_pins && !view.loading && view.error.is_none() {
+					Self::pins_empty(ui, dm);
+				} else {
+					egui::ScrollArea::vertical()
+						.id_salt(("pins", view.request))
+						.auto_shrink([false, true])
+						.show(ui, |ui| {
+							ui.spacing_mut().item_spacing.y = 8.0;
+							for hit in &page.hits {
+								if view.pins && !state.is_pinned(hit.channel, hit.id) {
+									continue;
+								}
+								ui.push_id(hit.id, |ui| {
+									self.result_card(
+										ui,
+										state,
+										hit,
+										"",
+										avatars,
+										media,
+										profile,
+										&mut target,
+										Some(&mut unpin),
+									);
+								});
 							}
-							ui.push_id(hit.id, |ui| {
-								self.result_card(
-									ui,
-									state,
-									hit,
-									"",
-									avatars,
-									media,
-									profile,
-									&mut target,
-									Some(&mut unpin),
-								);
-							});
-						}
-					});
+						});
+				}
 				if page.pin_cursor.is_none() && !view.loading && page.partial {
 					ui.label(
 						RichText::new(crate::i18n::translate(

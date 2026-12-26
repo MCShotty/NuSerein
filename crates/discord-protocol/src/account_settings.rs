@@ -200,13 +200,13 @@ pub fn authorized_apps(
 		name: String,
 		#[serde(default)]
 		icon: Option<String>,
-		#[serde(default)]
+		#[serde(default, deserialize_with = "crate::lossy::null_default")]
 		description: String,
 	}
 	#[derive(Deserialize)]
 	struct TokenDto {
 		id: Id,
-		#[serde(default)]
+		#[serde(default, deserialize_with = "crate::lossy::null_default")]
 		scopes: Vec<String>,
 		application: AppInfo,
 	}
@@ -270,6 +270,7 @@ pub fn authorized_apps(
 							continue;
 						}
 						if list.bytes() + item.bytes() > MAX_AUTHORIZED_APP_BYTES {
+							while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
 							break;
 						}
 						list.items.push(item);
@@ -308,11 +309,11 @@ pub fn auth_sessions(
 	}
 	#[derive(Deserialize, Default)]
 	struct ClientInfoDto {
-		#[serde(default)]
+		#[serde(default, deserialize_with = "crate::lossy::null_default")]
 		os: String,
-		#[serde(default)]
+		#[serde(default, deserialize_with = "crate::lossy::null_default")]
 		platform: String,
-		#[serde(default)]
+		#[serde(default, deserialize_with = "crate::lossy::null_default")]
 		location: String,
 	}
 	#[derive(Deserialize)]
@@ -320,14 +321,14 @@ pub fn auth_sessions(
 		id_hash: String,
 		#[serde(default)]
 		approx_last_used_time: Option<String>,
-		#[serde(default)]
+		#[serde(default, deserialize_with = "crate::lossy::null_default")]
 		client_info: ClientInfoDto,
-		#[serde(default)]
+		#[serde(default, deserialize_with = "crate::lossy::null_default")]
 		is_current: bool,
 	}
 	#[derive(Deserialize)]
 	struct Envelope {
-		#[serde(default)]
+		#[serde(default, deserialize_with = "crate::lossy::null_default")]
 		user_sessions: Vec<SessionDto>,
 	}
 	let dto: Envelope = crate::decode(bytes)?;
@@ -478,5 +479,38 @@ mod tests {
 		})
 		.unwrap();
 		assert_eq!(body, json!({"session_id_hashes": ["hash-other"]}));
+
+		let nullable_sessions = json!({
+			"user_sessions": [{
+				"id_hash": "hash-null-info",
+				"client_info": { "os": null, "platform": null, "location": null },
+				"is_current": null
+			}, {
+				"id_hash": "hash-null-obj",
+				"client_info": null
+			}]
+		});
+		let decoded_sessions =
+			auth_sessions(&serde_json::to_vec(&nullable_sessions).unwrap(), None).unwrap();
+		assert_eq!(decoded_sessions.items.len(), 2);
+
+		let filler = "a".repeat(512);
+		let many_apps: Vec<_> = (1..=350u64)
+			.map(|id| {
+				json!({
+					"id": id.to_string(),
+					"scopes": null,
+					"application": {
+						"id": (id + 1000).to_string(),
+						"name": format!("App {id}"),
+						"description": filler
+					}
+				})
+			})
+			.collect();
+		let capped = authorized_apps(&serde_json::to_vec(&many_apps).unwrap()).unwrap();
+		assert!(!capped.items.is_empty());
+		assert!(capped.items.len() < many_apps.len());
+		assert!(capped.bytes() <= model::account_settings::MAX_AUTHORIZED_APP_BYTES);
 	}
 }

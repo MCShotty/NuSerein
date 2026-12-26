@@ -12,17 +12,33 @@ struct Speaker {
 	length: usize,
 	activity: u8,
 	priority: bool,
+	retiring: bool,
+	/// Current smoothed per-user gain (initialized on first frame to avoid fade-in clicks).
+	gain: Option<f32>,
 	duck_gain: f32,
 	/// Timestamp of the next sample in the current decoded packet.
 	timestamp: Option<u32>,
 	diagnostics: crate::connection_diagnostics::AudioMonitor,
 }
-#[derive(Default)]
 pub(crate) struct Mixer {
 	speakers: Vec<Speaker>,
+	aux_duck_gain: f32,
+}
+impl Default for Mixer {
+	fn default() -> Self {
+		Self {
+			speakers: Vec::new(),
+			aux_duck_gain: 1.0,
+		}
+	}
 }
 impl Mixer {
 	pub fn announce(&mut self, user: u64, ssrc: u32) -> Result<(), &'static str> {
+		// SSRC 0 is never a valid audio source (Discord sends audio_ssrc: 0 in video-clear Op 12);
+		// ignore it so existing speakers are never wiped or collided across participants.
+		if ssrc == 0 {
+			return Ok(());
+		}
 		if self
 			.speakers
 			.iter()
@@ -30,11 +46,12 @@ impl Mixer {
 		{
 			return Err("Voice SSRC belongs to another participant");
 		}
-		if self
+		if let Some(existing) = self
 			.speakers
-			.iter()
-			.any(|s| s.user == user && s.ssrc == ssrc)
+			.iter_mut()
+			.find(|s| s.user == user && s.ssrc == ssrc)
 		{
+			existing.retiring = false;
 			return Ok(());
 		}
 		self.remove(user);
@@ -52,6 +69,8 @@ impl Mixer {
 			length: 0,
 			activity: 0,
 			priority: false,
+			retiring: false,
+			gain: None,
 			duck_gain: 1.0,
 			timestamp: None,
 			diagnostics: Default::default(),
@@ -62,6 +81,57 @@ impl Mixer {
 		if let Some(speaker) = self.speakers.iter_mut().find(|s| s.user == user) {
 			speaker.priority = priority;
 		}
+	}
+	/// Mark a Stage speaker as retiring so buffered jitter/PCM drains smoothly before removal.
+	pub fn retire(&mut self, user: u64) {
+		if let Some(speaker) = self.speakers.iter_mut().find(|s| s.user == user) {
+			speaker.retiring = true;
+		}
+	}
+	/// Drop retiring speakers whose buffered PCM and jitter packets have finished draining,
+	/// returning their user IDs so Stage source tracking stays in sync.
+	pub fn prune_retired(&mut self) -> Vec<u64> {
+		let mut removed = Vec::new();
+		self.speakers.retain(|s| {
+			if s.retiring && s.offset == s.length && s.jitter.is_empty() {
+				removed.push(s.user);
+				false
+			} else {
+				true
+			}
+		});
+		removed
+	}
+	/// Apply smooth 5 ms (240 sample) auxiliary ducking ramp to watched stream / soundboard audio.
+	pub fn ramp_aux_duck(&mut self, frame: &mut Frame, target_duck: f32) {
+		let target = if target_duck.is_finite() {
+			target_duck.clamp(0.0, 1.0)
+		} else {
+			1.0
+		};
+		let step = 1.0 / 240.0;
+		for sample in frame.iter_mut() {
+			if self.aux_duck_gain < target {
+				self.aux_duck_gain = (self.aux_duck_gain + step).min(target);
+			} else if self.aux_duck_gain > target {
+				self.aux_duck_gain = (self.aux_duck_gain - step).max(target);
+			}
+			*sample = if sample.is_finite() {
+				(*sample * self.aux_duck_gain).clamp(-1.0, 1.0)
+			} else {
+				0.0
+			};
+		}
+	}
+	/// Advance auxiliary ducking ramp smoothly when no auxiliary frame is currently playing.
+	pub fn step_aux_duck(&mut self, target_duck: f32) {
+		let target = if target_duck.is_finite() {
+			target_duck.clamp(0.0, 1.0)
+		} else {
+			1.0
+		};
+		// One 20 ms tick (960 samples) covers 4x the 5 ms ramp window.
+		self.aux_duck_gain = target;
 	}
 	pub fn remove(&mut self, user: u64) {
 		self.speakers.retain(|s| s.user != user);
@@ -111,6 +181,7 @@ impl Mixer {
 		}
 	}
 	pub fn clear(&mut self) {
+		self.aux_duck_gain = 1.0;
 		for speaker in &mut self.speakers {
 			speaker.jitter.clear();
 			speaker.pcm.fill(0.0);
@@ -118,6 +189,7 @@ impl Mixer {
 			speaker.length = 0;
 			speaker.activity = 0;
 			speaker.priority = false;
+			speaker.gain = None;
 			speaker.duck_gain = 1.0;
 			speaker.timestamp = None;
 			speaker.diagnostics.reset_timing();
@@ -188,6 +260,7 @@ impl Mixer {
 					.find(|(user, _)| *user == speaker.user)
 					.map_or(100, |(_, percent)| (*percent).min(200)),
 			) / 100.0;
+			let current_gain = speaker.gain.get_or_insert(base_gain);
 			let target_duck = if priority_active && !speaker.priority {
 				priority_duck_scale
 			} else if duck_percent > 0
@@ -206,6 +279,9 @@ impl Mixer {
 				if speaker.offset == speaker.length {
 					// The shortest supported packet is 2.5ms: at most eight decodes per tick.
 					if decoded == 8 {
+						break;
+					}
+					if speaker.retiring && speaker.jitter.is_empty() {
 						break;
 					}
 					let Some((opus, timestamp)) = speaker.jitter.pop_timed() else {
@@ -258,15 +334,21 @@ impl Mixer {
 					.iter_mut()
 					.zip(&speaker.pcm[speaker.offset..speaker.offset + count])
 				{
-					// Smooth 5 ms (240 sample) ramp prevents clicks on ducking transitions.
+					// Smooth 5 ms (240 sample) ramp prevents clicks on ducking and volume transitions.
 					let step = 1.0 / 240.0;
 					if speaker.duck_gain < target_duck {
 						speaker.duck_gain = (speaker.duck_gain + step).min(target_duck);
 					} else if speaker.duck_gain > target_duck {
 						speaker.duck_gain = (speaker.duck_gain - step).max(target_duck);
 					}
+					let gain_step = 2.0 / 240.0;
+					if *current_gain < base_gain {
+						*current_gain = (*current_gain + gain_step).min(base_gain);
+					} else if *current_gain > base_gain {
+						*current_gain = (*current_gain - gain_step).max(base_gain);
+					}
 					if sample.is_finite() {
-						*mixed += sample * base_gain * speaker.duck_gain;
+						*mixed += sample * *current_gain * speaker.duck_gain;
 						energy += sample * sample;
 					}
 				}
@@ -408,6 +490,7 @@ mod tests {
 				for speaker in &mut mixer.speakers {
 					speaker.pcm.fill(speaker.user as f32 * 0.1);
 					speaker.timestamp = None;
+					speaker.gain = None;
 					speaker.diagnostics.reset_timing();
 					speaker.offset = 0;
 					speaker.length = 960;
@@ -776,5 +859,94 @@ mod tests {
 		// Remote priority speaker (user 20) stays at full volume when local is not priority.
 		let (_, _, prio_full) = run(prio, false, false, Some(20));
 		assert!((prio_full - base_solo).abs() < 0.05);
+	}
+
+	#[test]
+	fn announce_zero_ssrc_preserves_existing_speakers_and_never_collides() {
+		let mut mixer = Mixer::default();
+		mixer.announce(1, 101).unwrap();
+		mixer.announce(2, 202).unwrap();
+		// Discord video-clear Op 12 can send audio_ssrc: 0 for multiple participants.
+		mixer.announce(1, 0).unwrap();
+		mixer.announce(2, 0).unwrap();
+		mixer.announce(3, 0).unwrap();
+		assert_eq!(mixer.ssrc(1), Some(101));
+		assert_eq!(mixer.ssrc(2), Some(202));
+		assert_eq!(mixer.ssrc(3), None);
+		assert_eq!(mixer.user(0), None);
+	}
+
+	#[test]
+	fn volume_and_aux_duck_ramp_smoothly_without_step_clicks() {
+		let mut mixer = Mixer::default();
+		mixer.announce(1, 101).unwrap();
+		mixer.speakers[0].pcm.fill(0.5);
+		mixer.speakers[0].length = 960;
+		let first = mixer.pop_with_volumes(&[(1, 100)]).0.unwrap();
+		assert!((first[0] - 0.5).abs() < 1e-4);
+
+		// Dropping user volume from 100% -> 0% ramps over ~120 samples (at 2.0/240 step) rather than a step click.
+		mixer.speakers[0].pcm.fill(0.5);
+		mixer.speakers[0].offset = 0;
+		mixer.speakers[0].length = 960;
+		let ramped = mixer.pop_with_volumes(&[(1, 0)]).0.unwrap();
+		assert!(ramped[0] > 0.45 && ramped[0] < 0.5);
+		assert!(ramped[60] > 0.1 && ramped[60] < 0.35);
+		assert!(ramped[240].abs() < 1e-5);
+
+		// Auxiliary ducking ramps smoothly over 240 samples (5 ms) instead of jumping on frame boundary.
+		let mut aux = [1.0; 960];
+		mixer.ramp_aux_duck(&mut aux, 0.2);
+		assert!(aux[0] > 0.99);
+		assert!(aux[120] > 0.45 && aux[120] < 0.55);
+		assert!((aux[240] - 0.2).abs() < 1e-5);
+		assert!((aux[959] - 0.2).abs() < 1e-5);
+	}
+
+	#[test]
+	fn retiring_stage_speaker_drains_buffered_tail_before_removal() {
+		let mut mixer = Mixer::default();
+		mixer.announce(7, 700).unwrap();
+		let mut encoder = Encoder::new(48_000, Channels::Mono, Application::Voip).unwrap();
+		let tone: Vec<f32> = (0..960).map(|i| (i as f32 * 0.08).sin() * 0.2).collect();
+		let mut encoded = [0u8; 4000];
+		let len = encoder.encode_float(&tone, &mut encoded).unwrap();
+		for seq in 1u16..=4 {
+			mixer.push(700, seq, encoded[..len].to_vec());
+		}
+		// Start draining the first packet, then mark speaker retiring (Stage speaking=0).
+		let _ = mixer.pop();
+		mixer.retire(7);
+		assert!(mixer.prune_retired().is_empty());
+		// Remaining packets continue draining smoothly without abrupt drop.
+		let mut drained = 0;
+		for _ in 0..8 {
+			if mixer.pop().0.is_some() {
+				drained += 1;
+			}
+			if !mixer.prune_retired().is_empty() {
+				break;
+			}
+		}
+		assert!(drained >= 2, "expected buffered tail frames to drain");
+		assert_eq!(mixer.user(700), None);
+	}
+
+	#[test]
+	fn clear_preserves_retiring_state_so_prune_retired_removes_cleared_stage_speakers() {
+		let mut mixer = Mixer::default();
+		mixer.announce(7, 700).unwrap();
+		mixer.announce(8, 800).unwrap();
+		mixer.push(700, 1, vec![0xf8, 0xff, 0xfe]);
+		mixer.push(800, 1, vec![0xf8, 0xff, 0xfe]);
+		mixer.retire(7);
+		// Before clear, buffered jitter keeps user 7 alive to drain its tail.
+		assert!(mixer.prune_retired().is_empty());
+		// Deafen/stall clears buffers; retiring must be preserved so prune_retired() removes user 7
+		// immediately instead of leaving it leaked in mixer/stage_sources.
+		mixer.clear();
+		assert_eq!(mixer.prune_retired(), vec![7]);
+		assert_eq!(mixer.user(700), None);
+		assert_eq!(mixer.user(800), Some(8));
 	}
 }

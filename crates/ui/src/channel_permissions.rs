@@ -185,9 +185,6 @@ impl PermissionsUi {
 				client_core::channel_actions::Action::SyncCategoryPermissions,
 			) {
 				commands.push(command);
-				if let Some(parent_rows) = &source {
-					*rows = parent_rows.clone();
-				}
 				self.sync_review = false;
 			}
 			if ui

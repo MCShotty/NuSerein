@@ -1066,13 +1066,19 @@ impl ForumUi {
 							ui.vertical(|ui| {
 								ui.set_width(fields);
 								ui.spacing_mut().item_spacing.y = 4.0;
+								let suggestion_pointer =
+									mention_menu.pointer_interacting(ui.ctx(), forum);
+								if suggestion_pointer {
+									ui.ctx().memory_mut(|m| m.request_focus(body_id()));
+								}
 								let body_focused = ui.ctx().memory(|m| m.has_focus(body_id()));
 								let cursor_before =
 									egui::text_edit::TextEditState::load(ui.ctx(), body_id())
 										.and_then(|s| s.cursor.char_range())
 										.filter(|r| r.is_empty())
 										.map(|r| r.primary.index.0);
-								let active_cursor = cursor_before.filter(|_| body_focused);
+								let active_cursor =
+									cursor_before.filter(|_| body_focused || suggestion_pointer);
 								let mention_query =
 									crate::mentions::user_query(&draft.body, active_cursor)
 										.map(str::to_owned);
@@ -1199,13 +1205,34 @@ impl ForumUi {
 							{
 								let token =
 									format_reaction_emoji_for_composer(state, forum, &picked);
-								crate::emoji_picker::insert(
+								let mut edit_state =
+									egui::text_edit::TextEditState::load(ui.ctx(), body_id())
+										.unwrap_or_default();
+								let range = edit_state.cursor.char_range();
+								crate::text_menu::undo_checkpoint(ui.ctx(), body_id(), &draft.body);
+								if let Some(next_cursor) = crate::emoji_picker::insert(
 									&mut draft.body,
 									&token,
-									None,
-									MAX_CONTENT,
+									range,
+									MAX_CONTENT * 4,
 									false,
-								);
+								) {
+									edit_state =
+										egui::text_edit::TextEditState::load(ui.ctx(), body_id())
+											.unwrap_or_default();
+									edit_state.cursor.set_char_range(Some(
+										egui::text::CCursorRange::one(egui::text::CCursor::new(
+											next_cursor,
+										)),
+									));
+									edit_state.store(ui.ctx(), body_id());
+									crate::text_menu::undo_checkpoint(
+										ui.ctx(),
+										body_id(),
+										&draft.body,
+									);
+									ui.ctx().memory_mut(|m| m.request_focus(body_id()));
+								}
 							}
 							ui.scope(|ui| {
 								ui.visuals_mut().widgets.hovered.bg_stroke = egui::Stroke::NONE;
@@ -1320,6 +1347,7 @@ impl ForumUi {
 					egui::text::CCursor::new(next_cursor),
 				)));
 			edit_state.store(ui.ctx(), body_id());
+			ui.ctx().memory_mut(|m| m.request_focus(body_id()));
 		}
 		if cancel {
 			self.discard_draft(staged);
@@ -1358,11 +1386,16 @@ fn format_reaction_emoji_for_composer(
 }
 
 fn apply_forum_format(ctx: &egui::Context, body: &mut String, style: crate::formatting::Style) {
-	let mut edit_state = egui::text_edit::TextEditState::load(ctx, body_id()).unwrap_or_default();
-	let range = edit_state.cursor.char_range();
-	if let Some(next_range) = crate::formatting::apply(body, style, range, MAX_CONTENT, true) {
+	let range = egui::text_edit::TextEditState::load(ctx, body_id())
+		.and_then(|state| state.cursor.char_range());
+	crate::text_menu::undo_checkpoint(ctx, body_id(), body);
+	if let Some(next_range) = crate::formatting::apply(body, style, range, MAX_CONTENT * 4, true) {
+		let mut edit_state =
+			egui::text_edit::TextEditState::load(ctx, body_id()).unwrap_or_default();
 		edit_state.cursor.set_char_range(Some(next_range));
 		edit_state.store(ctx, body_id());
+		crate::text_menu::undo_checkpoint(ctx, body_id(), body);
+		ctx.memory_mut(|m| m.request_focus(body_id()));
 	}
 }
 

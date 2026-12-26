@@ -248,7 +248,7 @@ impl ForwardDialog {
 								"forwarding-show-add-an-optional-message",
 							))
 							.char_limit(
-								client_core::MAX_CONTENT + model::message_options::PREFIX_ALLOWANCE,
+								state.content_limit() + model::message_options::PREFIX_ALLOWANCE,
 							)
 							.desired_width(f32::INFINITY),
 					)

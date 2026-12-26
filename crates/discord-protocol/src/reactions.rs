@@ -139,8 +139,9 @@ fn frecency_varint(bytes: &mut &[u8]) -> Result<u64, crate::DecodeError> {
 	Err(crate::DecodeError)
 }
 
-fn sanitize_burst_colors(colors: Vec<String>) -> Vec<String> {
+fn sanitize_burst_colors(colors: Option<Vec<String>>) -> Vec<String> {
 	let mut cleaned: Vec<String> = colors
+		.unwrap_or_default()
 		.into_iter()
 		.filter(|color| model::valid_burst_color(color))
 		.take(model::MAX_BURST_COLORS)
@@ -157,12 +158,15 @@ struct ReactionWire {
 	emoji: ReactionEmoji,
 	count: u32,
 	me: bool,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "crate::lossy::null_default")]
 	me_burst: bool,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "crate::lossy::null_default")]
 	count_details: model::ReactionCountDetails,
-	#[serde(default)]
-	burst_colors: Vec<String>,
+	#[serde(
+		default,
+		deserialize_with = "crate::lossy::opt_truncating_vec::<_, _, { model::MAX_BURST_COLORS * 4 }>"
+	)]
+	burst_colors: Option<Vec<String>>,
 }
 
 #[derive(Default)]
@@ -173,13 +177,26 @@ impl<'de> Deserialize<'de> for ReactionList {
 		impl<'de> Visitor<'de> for List {
 			type Value = ReactionList;
 			fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-				f.write_str("a bounded list of reactions")
+				f.write_str("a bounded list of reactions or null")
+			}
+			fn visit_none<E>(self) -> Result<Self::Value, E> {
+				Ok(ReactionList(Vec::new()))
+			}
+			fn visit_unit<E>(self) -> Result<Self::Value, E> {
+				Ok(ReactionList(Vec::new()))
+			}
+			fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+				d.deserialize_seq(self)
 			}
 			fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
 				let mut items = Vec::new();
 				while let Some(wire) = seq.next_element::<ReactionWire>()? {
 					let mut emoji = wire.emoji;
-					emoji.name = emoji.name.map(|name| name.as_str().to_owned());
+					if emoji.id.is_some() && emoji.name.as_deref() == Some("") {
+						emoji.name = None;
+					} else {
+						emoji.name = emoji.name.map(|name| name.as_str().to_owned());
+					}
 					let item = Reaction {
 						emoji,
 						count: wire.count,
@@ -200,7 +217,7 @@ impl<'de> Deserialize<'de> for ReactionList {
 				Ok(ReactionList(items))
 			}
 		}
-		deserializer.deserialize_seq(List)
+		deserializer.deserialize_option(List)
 	}
 }
 
@@ -212,6 +229,9 @@ pub struct ReactionTarget {
 
 fn reaction_emoji<'de, D: Deserializer<'de>>(deserializer: D) -> Result<ReactionEmoji, D::Error> {
 	let mut emoji = ReactionEmoji::deserialize(deserializer)?;
+	if emoji.id.is_some() && emoji.name.as_deref() == Some("") {
+		emoji.name = None;
+	}
 	if !emoji.valid() {
 		return Err(serde::de::Error::custom("Invalid reaction emoji"));
 	}
@@ -250,8 +270,11 @@ struct ReactionDeltaWire {
 	kind: Patch<u8>,
 	#[serde(default)]
 	burst: Patch<bool>,
-	#[serde(default)]
-	burst_colors: Vec<String>,
+	#[serde(
+		default,
+		deserialize_with = "crate::lossy::opt_truncating_vec::<_, _, { model::MAX_BURST_COLORS * 4 }>"
+	)]
+	burst_colors: Option<Vec<String>>,
 }
 impl TryFrom<ReactionDeltaWire> for ReactionDelta {
 	type Error = &'static str;
@@ -446,6 +469,37 @@ mod tests {
 				bad["reactions"] = serde_json::json!(values);
 				assert!(decode::<MessageDto>(&serde_json::to_vec(&bad).unwrap()).is_err());
 			}
+			let nullable = serde_json::json!({
+				"id": "1",
+				"channel_id": "2",
+				"author": {"id": "3", "username": "Test"},
+				"reactions": null
+			});
+			assert!(
+				decode::<MessageDto>(&serde_json::to_vec(&nullable).unwrap())
+					.unwrap()
+					.into_model()
+					.reactions
+					.unwrap()
+					.is_empty()
+			);
+			let custom_empty = serde_json::json!({
+				"id": "1",
+				"channel_id": "2",
+				"author": {"id": "3", "username": "Test"},
+				"reactions": [{
+					"emoji": {"id": "99", "name": ""},
+					"count": 1,
+					"me": false,
+					"me_burst": null,
+					"count_details": null,
+					"burst_colors": null
+				}]
+			});
+			let decoded_msg = decode::<MessageDto>(&serde_json::to_vec(&custom_empty).unwrap())
+				.unwrap()
+				.into_model();
+			assert_eq!(decoded_msg.reactions.unwrap()[0].emoji.name, None);
 		}
 	}
 }

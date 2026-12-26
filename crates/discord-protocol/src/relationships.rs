@@ -231,10 +231,28 @@ impl Snapshot {
 		let users: std::collections::BTreeMap<_, _> = users.iter().map(|u| (u.id, u)).collect();
 		self.unique()
 			.filter(|r| r.kind == 2 || r.user_ignored)
-			.filter_map(|r| {
+			.map(|r| {
 				let profile = r.user.as_ref().or_else(|| users.get(&r.id).copied());
-				valid_profile(r, profile)
-					.map(|(user, username)| Ok((user, username, r.user_ignored && r.kind != 2)))
+				let (user, username) = if let Some(profile) = valid_profile(r, profile) {
+					profile
+				} else {
+					(
+						model::User {
+							member_avatar: None,
+							username: None,
+							id: r.id,
+							name: "Unknown user".into(),
+							avatar: None,
+							discriminator: 0,
+							primary_guild: None,
+							cosmetics: None,
+							webhook: false,
+							kind: Default::default(),
+						},
+						format!("User ID: {}", r.id),
+					)
+				};
+				Ok((user, username, r.user_ignored && r.kind != 2))
 			})
 			.collect()
 	}
@@ -397,5 +415,27 @@ mod tests {
 			(Id(7), String::new())
 		);
 		assert!(decode_note_update(r#"{"id":"0","note":"bad"}"#).is_err());
+
+		let no_profile: Snapshot =
+			crate::decode(br#"[{"id":"11","type":2},{"id":"12","type":1,"user_ignored":true}]"#)
+				.unwrap();
+		let restricted = no_profile.restricted(&[]).unwrap();
+		assert_eq!(restricted.len(), 2);
+		assert_eq!(
+			(
+				restricted[0].0.id,
+				restricted[0].0.name.as_str(),
+				restricted[0].2
+			),
+			(Id(11), "Unknown user", false)
+		);
+		assert_eq!(
+			(
+				restricted[1].0.id,
+				restricted[1].0.name.as_str(),
+				restricted[1].2
+			),
+			(Id(12), "Unknown user", true)
+		);
 	}
 }

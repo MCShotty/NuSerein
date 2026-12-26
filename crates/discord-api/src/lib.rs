@@ -1285,11 +1285,11 @@ mod tests {
 		let gave_way = |event: Event| {
 			matches!(
 				event,
-				Event::Failure(Failure::Capacity)
-					| Event::HistoryFailed {
-						failure: Failure::Capacity,
-						..
-					}
+				Event::HistoryFailed {
+					channel: model::Id(21),
+					request,
+					failure: Failure::Capacity,
+				} if request == (1 << 63)
 			)
 		};
 		// During a service cooldown a preload fails at once instead of waiting it out.
@@ -1712,7 +1712,7 @@ mod tests {
 				));
 				assert!(matches!(
 					api.execute(command()).await,
-					Event::Unavailable(Id(20))
+					Event::Failure(Failure::Forbidden)
 				));
 				assert!(matches!(
 					api.execute(command()).await,
@@ -3157,6 +3157,252 @@ mod tests {
 		}
 		assert!(safe_delay(Some(f64::NAN)).is_err());
 		assert!(safe_delay(Some(-1.0)).is_err());
+	}
+
+	#[tokio::test]
+	async fn proxy_paused_rest_and_upload_clients_abort_on_stop() {
+		let (_tx, rx) = tokio::sync::watch::channel::<Option<proxy::ApiProxy>>(None);
+		let api = Arc::new(
+			DiscordApi::with_proxy(
+				Arc::new(
+					SessionSecret::from_owner_input("SYNTHETIC_PROXY_STOP_TOKEN".into()).unwrap(),
+				),
+				rx,
+			)
+			.unwrap(),
+		);
+		let api_rest = Arc::clone(&api);
+		let api_upload = Arc::clone(&api);
+		let rest = tokio::spawn(async move { api_rest.rest_client().await });
+		let upload = tokio::spawn(async move { api_upload.upload_client().await });
+		tokio::task::yield_now().await;
+		api.stop();
+		assert_eq!(
+			tokio::time::timeout(Duration::from_secs(1), rest)
+				.await
+				.expect("rest_client must wake on stop")
+				.unwrap()
+				.err(),
+			Some(Failure::Expired)
+		);
+		assert_eq!(
+			tokio::time::timeout(Duration::from_secs(1), upload)
+				.await
+				.expect("upload_client must wake on stop")
+				.unwrap()
+				.err(),
+			Some(Failure::Expired)
+		);
+	}
+
+	#[tokio::test]
+	async fn oversized_429_records_cooldown_and_triggers_cloudflare_failover() {
+		// 1. Non-Cloudflare oversized 429 still records Retry-After cooldown before returning ResponseLimit.
+		{
+			let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+			let mut api = DiscordApi::new(Arc::new(
+				SessionSecret::from_owner_input("SYNTHETIC_429_OVERFLOW_TOKEN".into()).unwrap(),
+			))
+			.unwrap();
+			api.base = format!("http://{}", listener.local_addr().unwrap());
+			let server = tokio::spawn(async move {
+				let (mut stream, _) = listener.accept().await.unwrap();
+				let mut buf = [0u8; 4096];
+				let _ = stream.read(&mut buf).await.unwrap();
+				stream
+					.write_all(
+						format!(
+							"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 30\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+							mfa::MAX_WIRE + 1
+						)
+						.as_bytes(),
+					)
+					.await
+					.unwrap();
+			});
+			assert_eq!(
+				api.request_limited(Method::POST, "/synthetic/big429", None, 64)
+					.await,
+				Err(Failure::ResponseLimit)
+			);
+			let route = rate_limits::Route::new(&Method::POST, "/synthetic/big429");
+			assert!(
+				api.cooldown.lock().await.deadline(&route).unwrap()
+					> Instant::now() + MAX_RATE_LIMIT_WAIT,
+				"oversized 429 must still record header-derived cooldown"
+			);
+			server.await.unwrap();
+		}
+		// 2. Oversized Cloudflare HTML 429 on stable host fails over to test_host on idempotent GET.
+		{
+			let stable = TcpListener::bind("127.0.0.1:0").await.unwrap();
+			let test = TcpListener::bind("127.0.0.1:0").await.unwrap();
+			let mut api = DiscordApi::new(Arc::new(
+				SessionSecret::from_owner_input("SYNTHETIC_CF_OVERFLOW_TOKEN".into()).unwrap(),
+			))
+			.unwrap();
+			api.base = format!("http://{}", stable.local_addr().unwrap());
+			api.test_host = Some((
+				format!("http://{}", test.local_addr().unwrap()),
+				AtomicBool::new(false),
+			));
+			let stable_task = tokio::spawn(async move {
+				let (mut stream, _) = stable.accept().await.unwrap();
+				let mut buf = [0u8; 4096];
+				let _ = stream.read(&mut buf).await.unwrap();
+				stream
+					.write_all(
+						format!(
+							"HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+							mfa::MAX_WIRE + 1
+						)
+						.as_bytes(),
+					)
+					.await
+					.unwrap();
+			});
+			let test_task = tokio::spawn(async move {
+				let (mut stream, _) = test.accept().await.unwrap();
+				let mut buf = [0u8; 4096];
+				let _ = stream.read(&mut buf).await.unwrap();
+				let body = r#"{"id":"42","username":"Synthetic"}"#;
+				stream
+					.write_all(
+						format!(
+							"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+							body.len()
+						)
+						.as_bytes(),
+					)
+					.await
+					.unwrap();
+			});
+			assert_eq!(api.current_user().await.unwrap().id, Id(42));
+			stable_task.await.unwrap();
+			test_task.await.unwrap();
+		}
+	}
+
+	#[tokio::test]
+	async fn send_typing_set_call_region_audit_reason_poll_ambiguity_and_filter_search() {
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let mut api = DiscordApi::new(Arc::new(
+			SessionSecret::from_owner_input("SYNTHETIC_MISC_FIXES_TOKEN".into()).unwrap(),
+		))
+		.unwrap();
+		api.base = format!("http://{}", listener.local_addr().unwrap());
+
+		// 1. Filter-only search omits empty `content=` query parameter, and audit reason keeps unreserved ASCII unencoded.
+		let server = tokio::spawn(async move {
+			// Request 1: filter-only search
+			let (mut s1, _) = listener.accept().await.unwrap();
+			let mut buf = [0u8; 4096];
+			let n = s1.read(&mut buf).await.unwrap();
+			let req1 = std::str::from_utf8(&buf[..n]).unwrap();
+			assert!(
+				req1.starts_with(
+					"GET /channels/1/messages/search?limit=25&sort_by=timestamp&sort_order=desc&has="
+				),
+				"unexpected filter-only search request: {req1}"
+			);
+			assert!(!req1.contains("content="));
+			let body = r#"{"messages":[],"total_results":0}"#;
+			s1.write_all(
+				format!(
+					"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+					body.len()
+				)
+				.as_bytes(),
+			)
+			.await
+			.unwrap();
+
+			// Request 2: X-Audit-Log-Reason keeps unreserved ASCII unencoded
+			let (mut s2, _) = listener.accept().await.unwrap();
+			let n = s2.read(&mut buf).await.unwrap();
+			let req2 = std::str::from_utf8(&buf[..n]).unwrap();
+			assert!(
+				req2.to_ascii_lowercase()
+					.contains("x-audit-log-reason: spam%20check_1.0"),
+				"unexpected audit reason header: {req2}"
+			);
+			s2.write_all(
+				b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+			)
+			.await
+			.unwrap();
+
+			// Request 3: Poll Action::End 200 OK with bad JSON -> Failure::Ambiguous
+			let (mut s3, _) = listener.accept().await.unwrap();
+			let _ = s3.read(&mut buf).await.unwrap();
+			s3.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+				.await
+				.unwrap();
+
+			// Request 4: SendTyping 401 -> Event::Failure(Failure::Expired)
+			let (mut s4, _) = listener.accept().await.unwrap();
+			let _ = s4.read(&mut buf).await.unwrap();
+			s4.write_all(
+				b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+			)
+			.await
+			.unwrap();
+		});
+
+		let search_event = api
+			.execute(Command::Search {
+				channel: Id(1),
+				guild: None,
+				query: "has:image".into(),
+				before: None,
+				offset: 0,
+				sort: model::SearchSort::Newest,
+				include_nsfw: false,
+				request: 1,
+			})
+			.await;
+		assert!(matches!(search_event, Event::Search { result: Ok(_), .. }));
+
+		api.request_reason_limited(
+			Method::DELETE,
+			"/synthetic/reason",
+			None,
+			64,
+			"spam check_1.0",
+		)
+		.await
+		.unwrap();
+
+		let poll_event = api
+			.execute(Command::Polls(client_core::polls::Request {
+				channel: Id(1),
+				message: Some(Id(10)),
+				request: 2,
+				nonce: String::new(),
+				action: client_core::polls::Action::End,
+			}))
+			.await;
+		assert!(matches!(
+			poll_event,
+			Event::Polls(client_core::polls::Event::Result {
+				result: Err(Failure::Ambiguous),
+				..
+			})
+		));
+
+		let typing_event = api.execute(Command::SendTyping(Id(1))).await;
+		assert!(matches!(typing_event, Event::Failure(Failure::Expired)));
+		assert!(api.stopped());
+		// SetCallRegion after stop also propagates Failure::Expired instead of dummy Typing.
+		assert!(matches!(
+			api.execute(Command::SetCallRegion {
+				channel: Id(1),
+				region: None,
+			})
+			.await,
+			Event::Failure(Failure::Expired)
+		));
+		server.await.unwrap();
 	}
 }
 

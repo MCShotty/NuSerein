@@ -673,6 +673,9 @@ impl MessagingUi {
 										|| create_category || create_event
 										|| notifications || leave
 									{
+										if state.browse_channels != Some(id) {
+											state.browse_channels = None;
+										}
 										self.guild = Some(id);
 									}
 									crate::server_menu::menu_separator(ui);

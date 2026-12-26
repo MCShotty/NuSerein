@@ -4,7 +4,9 @@
 (() => {
   if (window !== window.top || location.origin !== "https://discord.com") return;
   const capability = "__SEREIN_LOGIN_CAPABILITY__";
-  let delivered = false;
+  let lastDelivered = null;
+  let attempts = 0;
+  const maxAttempts = 8;
   const opened = Date.now();
   const allowed = value => {
     try {
@@ -13,9 +15,17 @@
     } catch { return false; }
   };
   const deliver = value => {
-    if (delivered || Date.now() - opened > 600000 || typeof value !== "string" || value.length < 16 || value.length > 2048 || /\s/.test(value)) return;
-    delivered = true;
-    window.ipc.postMessage(capability + value);
+    try {
+      if (window !== window.top || location.origin !== "https://discord.com") return;
+      if (attempts >= maxAttempts || Date.now() - opened > 600000) return;
+      if (typeof value !== "string" || value.length < 16 || value.length > 2048 || !/^[\x21-\x7e]+$/.test(value)) return;
+      if (value === lastDelivered) return;
+      const post = window.ipc && typeof window.ipc.postMessage === "function" ? window.ipc.postMessage : null;
+      if (!post) return;
+      post.call(window.ipc, capability + value);
+      lastDelivered = value;
+      attempts += 1;
+    } catch {}
   };
   const destinations = new WeakMap();
   const open = XMLHttpRequest.prototype.open;
@@ -30,10 +40,12 @@
   };
   const originalFetch = window.fetch;
   window.fetch = function(input, init) {
-    if (allowed(input instanceof Request ? input.url : input)) {
-      const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
-      deliver(headers.get("authorization"));
-    }
+    try {
+      if (allowed(input instanceof Request ? input.url : input)) {
+        const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+        deliver(headers.get("authorization"));
+      }
+    } catch {}
     return originalFetch.apply(this, arguments);
   };
 })();

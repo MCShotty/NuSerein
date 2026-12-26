@@ -127,6 +127,26 @@ impl Desktop {
 			repeat: false,
 			modifiers: egui::Modifiers::MAC_CMD | egui::Modifiers::COMMAND | modifiers,
 		};
+		if let Some(paste) = &self.menu_paste
+			&& let Some(result) = paste.poll()
+		{
+			self.menu_paste = None;
+			match result {
+				Ok(text) => {
+					if !text.is_empty() {
+						ctx.input_mut(|input| input.events.push(egui::Event::Paste(text)));
+					}
+					ctx.input_mut(|input| {
+						input
+							.events
+							.push(key(egui::Key::V, egui::Modifiers::NONE, false));
+					});
+				}
+				Err(error) => {
+					self.messaging.toasts.push(ui::design::Level::Error, error);
+				}
+			}
+		}
 		while let Some(command) = menu.take_command() {
 			let event = match command {
 				Command::Settings | Command::Updates => {
@@ -155,15 +175,16 @@ impl Desktop {
 				Command::Cut => Some(egui::Event::Cut),
 				Command::Copy => Some(egui::Event::Copy),
 				Command::Paste => {
-					// Like eframe's Cmd+V: the text, then the key release the composer also
-					// reads to paste files and images.
-					if let Ok(text) = arboard::Clipboard::new().and_then(|mut c| c.get_text())
-						&& !text.is_empty()
-					{
-						let text = text.replace("\r\n", "\n");
-						ctx.input_mut(|input| input.events.push(egui::Event::Paste(text)));
+					// Read and bound clipboard text off the UI thread, then emit Paste + key
+					// release (matching eframe's Cmd+V) so both text inputs and composer
+					// file/image paste work without stalling rendering.
+					if self.menu_paste.is_none() {
+						self.menu_paste = Some(crate::clipboard::MenuTextPaste::start(
+							self.runtime.handle(),
+							ctx,
+						));
 					}
-					Some(key(egui::Key::V, egui::Modifiers::NONE, false))
+					None
 				}
 				Command::ZoomIn => {
 					egui::gui_zoom::zoom_in(ctx);

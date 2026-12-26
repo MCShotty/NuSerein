@@ -392,6 +392,15 @@ impl State {
 			self.reject_voice_status_set(channel, request);
 			return;
 		}
+		if let Command::SetCallRegion { channel, .. } = command {
+			self.voice.dm_call_regions.retain(|(id, _)| *id != channel);
+			self.status = "Call region update was not queued; retry explicitly";
+			return;
+		}
+		if matches!(command, Command::Delete { .. }) {
+			self.status = "Message deletion was not queued; retry explicitly";
+			return;
+		}
 		if matches!(command, Command::CancelReplyPreviews) {
 			// Core retired these request IDs before asking the worker to cancel. A full
 			// queue cannot make their late results current or invalidate this conversation.

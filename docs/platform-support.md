@@ -183,7 +183,7 @@ verification on the affected system.
 
 `cargo xtask package` stages the standard release including voice under `dist` (`dist/Serein.app` on macOS). The macOS bundle includes its microphone-use description; actual microphone permission, capture/playback, device switching and sleep/resume have not been exercised. Windows x64 voice release packaging and synthetic protocol/audio tests pass; physical audio and live calls remain unverified on Windows. Linux x64 text/voice release builds and Debian package smoke passed on Ubuntu 26.04 under WSL2; native Linux desktop/audio runtime remains unverified. CMake is a source-build dependency, not a runtime voice service.
 
-Device choices, voice keybinds and the owner's mute/deafen intent are device-local. Mute and deafen can be changed while idle, survive restart and apply to the first voice-state packet when the next call is joined. Voice bindings use native global registration on supported Windows/macOS/Linux X11 setups and the desktop GlobalShortcuts portal on Wayland when they include a modifier. Unmodified focused Push to Talk (V by default) observes key state without consuming typed text and is never registered as an OS-global shortcut. Missing/denied portal access and unavailable/conflicting registrations fall back to focused input. Use headphones because there is no acoustic echo cancellation. No signing, desktop integration, physical audio or live-compatibility claim follows from compilation alone.
+Device choices, voice keybinds and the owner's mute/deafen intent are device-local. Mute and deafen can be changed while idle, survive restart and apply to the first voice-state packet when the next call is joined. Voice bindings use native global registration on supported Windows/macOS/Linux X11 setups and the desktop GlobalShortcuts portal on Wayland when they include a modifier. Unmodified focused Push to Talk (V by default) observes key state without consuming typed text and is never registered as an OS-global shortcut. On Windows, unmodified mouse `Push to Talk`, `Push to Talk (Priority)` and `Push to Mute` bindings remain active while an extra `Ctrl` key is held (unless another binding on the same mouse button explicitly requires `Ctrl`), while toggles and modified chords retain strict modifier matching. Missing/denied portal access and unavailable/conflicting registrations fall back to focused input. Use headphones because there is no acoustic echo cancellation. No signing, desktop integration, physical audio or live-compatibility claim follows from compilation alone.
 
 Wayland shortcut requests use the [XDG shortcut specification](https://specifications.freedesktop.org/shortcuts/latest/)
 and XKB keysyms (for example `CTRL+SHIFT+m`, `CTRL+1`, and `CTRL+Down`),
@@ -253,9 +253,16 @@ repair session; synthetic update-state tests do not prove native shell behavior.
 
 macOS retains its 18-point template Serein menu-bar mark and Show/Quit actions.
 Linux uses ksni StatusNotifierItem with Show, Minimize and Quit. A StatusNotifier
-host is required. Registration failures remain visible independently of the Close
-preference; toggling that preference retries registration while healthy icons stay
-registered. Demo setting changes are session-only.
+host is required. Linux tray updates also reflect active voice states (`Unmuted`,
+`Speaking`, `Muted`, `TemporarilyMuted`, and `Deafened`) in the ksni tooltip/title and
+ARGB32 voice-state icons rendered from the bundled icon atlas. Registration failures remain
+visible independently of the Close preference; toggling that preference retries registration
+while healthy icons stay registered. Demo setting changes are session-only.
+
+On Linux, unread/mention counts also emit `com.canonical.Unity.LauncherEntry` `Update` D-Bus
+signals via `zbus` on a bounded single-slot coalescing background thread for desktops/docks
+supporting the Unity LauncherEntry API. Native Linux desktop badge and tray-icon rendering
+remain unverified.
 
 **Hyprland / native Wayland:** winit cannot hide, unhide, focus or unminimize a native
 Wayland window. On Hyprland, Close and tray Minimize instead park Serein on
@@ -286,8 +293,8 @@ prepared on macOS; NixOS/Hyprland and Flatpak desktop validation remain pending.
 
 ## Opt-in automatic startup
 
-General settings offer automatic launch at Windows sign-in and a dependent Start
-Serein minimized preference. Both default off. Registration uses the current user's
+General settings offer automatic launch at sign-in and a dependent Start
+Serein minimized preference. Both default off. Windows registration uses the current user's
 Run key; no administrator access, service, scheduled task or new dependency is needed.
 Windows Startup Apps can override this registration. Disable startup before deleting
 a portable installation, or re-enable it after moving the executable.
@@ -298,12 +305,13 @@ work checks. macOS registers a per-user `~/Library/LaunchAgents/cz.viceverse.ser
 for the next graphical login, with the same launch flags. Turning it off removes only
 that file. It does not launch a second client when enabled or restart after Quit.
 Re-enable startup after moving the executable; disable it before uninstalling. macOS
-Login Items settings can independently block launch. Built-in Linux autostart remains
-unavailable; desktop-session entries can launch `serein --start-minimized`, while ordinary
-launches without the flag remain visible.
-Native macOS sign-out/sign-in remains unverified.
-Offline tests cover isolated registry writes/removal, launch flags and settings
-interaction; an actual Windows sign-out/sign-in has not been exercised.
+Login Items settings can independently block launch. Linux writes an XDG autostart desktop
+entry at `~/.config/autostart/cz.viceverse.serein.desktop` (AppImage-aware, XDG `Exec`
+escaping, atomic `0o600` write, Flatpak-guarded, with round-trip verification); disabling
+removes only that file, and desktop-session entries can also launch `serein --start-minimized`.
+Native Windows, macOS and Linux sign-out/sign-in behavior remains unverified; offline tests
+cover isolated registry/plist/desktop-entry writes, removal, launch flags and settings
+interaction.
 
 ## In-app updates
 

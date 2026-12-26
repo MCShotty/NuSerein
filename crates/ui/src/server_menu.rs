@@ -63,12 +63,7 @@ impl ServerMenu {
 		false
 	}
 	pub fn create_channel_item(&mut self, ui: &mut egui::Ui, state: &State, guild: Id) -> bool {
-		let can_manage = state.can_manage_guild_channels(guild)
-			|| state
-				.channels
-				.iter()
-				.any(|c| c.guild == Some(guild) && state.can_manage_channel(c.id));
-		if !can_manage {
+		if !state.can_manage_guild_channels(guild) {
 			return false;
 		}
 		let enabled = (state.demo || state.gateway_connected) && !state.channel_action_pending();
@@ -91,12 +86,7 @@ impl ServerMenu {
 		false
 	}
 	pub fn create_category_item(&mut self, ui: &mut egui::Ui, state: &State, guild: Id) -> bool {
-		let can_manage = state.can_manage_guild_channels(guild)
-			|| state
-				.channels
-				.iter()
-				.any(|c| c.guild == Some(guild) && state.can_manage_channel(c.id));
-		if !can_manage {
+		if !state.can_manage_guild_channels(guild) {
 			return false;
 		}
 		let enabled = (state.demo || state.gateway_connected) && !state.channel_action_pending();

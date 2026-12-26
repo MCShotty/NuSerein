@@ -239,7 +239,8 @@ impl LocalStore {
                 account TEXT PRIMARY KEY NOT NULL,
                 status TEXT NOT NULL CHECK(status IN ('online','idle','dnd','invisible')),
                 custom_status TEXT NOT NULL CHECK(typeof(custom_status)='text' AND length(CAST(custom_status AS BLOB))<=512),
-                expires INTEGER CHECK(expires IS NULL OR (typeof(expires)='integer' AND expires>=0))
+                expires INTEGER CHECK(expires IS NULL OR (typeof(expires)='integer' AND expires>=0)),
+                emoji TEXT CHECK(emoji IS NULL OR (typeof(emoji)='text' AND length(CAST(emoji AS BLOB))<=512))
             );
             CREATE TABLE IF NOT EXISTS accounts(
                 account TEXT PRIMARY KEY NOT NULL,
@@ -250,6 +251,16 @@ impl LocalStore {
                 touched INTEGER NOT NULL CHECK(typeof(touched)='integer'),
                 has_token INTEGER NOT NULL DEFAULT 0 CHECK(typeof(has_token)='integer' AND has_token IN (0,1))
             );")?;
+		let has_presence_emoji: bool = transaction.query_row(
+			"SELECT EXISTS(SELECT 1 FROM pragma_table_info('account_presence') WHERE name='emoji')",
+			[],
+			|row| row.get(0),
+		)?;
+		if !has_presence_emoji {
+			transaction.execute_batch(
+				"ALTER TABLE account_presence ADD COLUMN emoji TEXT CHECK(emoji IS NULL OR (typeof(emoji)='text' AND length(CAST(emoji AS BLOB))<=512));",
+			)?;
+		}
 		transaction.execute_batch("CREATE TABLE IF NOT EXISTS soundboard_favorites(
             account TEXT PRIMARY KEY NOT NULL CHECK(length(account) BETWEEN 1 AND 20),
             value TEXT NOT NULL CHECK(typeof(value)='text' AND length(CAST(value AS BLOB))<=2048));")?;

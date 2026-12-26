@@ -275,9 +275,19 @@ impl State {
 	pub fn gif_favorites_cache_safe(&self) -> bool {
 		self.gifs.favorites_restored && !self.gifs.sync_restore_ambiguous
 	}
+	pub(crate) fn interrupt_gif_search(&mut self) {
+		if let Some(view) = &mut self.gifs.view
+			&& view.loading
+		{
+			view.loading = false;
+			view.error = Some("GIF search interrupted; retry");
+			self.gifs.request = self.gifs.request.wrapping_add(1);
+		}
+	}
 	/// Call before the host replaces or shuts down its account connection.
 	/// Retain local metadata, but never replay an interrupted server write.
 	pub fn interrupt_gif_favorites(&mut self) {
+		self.interrupt_gif_search();
 		self.gifs.sync_pending = None;
 		self.gifs.sync_command = None;
 		self.gifs.sync_dirty = false;

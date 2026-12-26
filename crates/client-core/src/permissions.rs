@@ -1124,7 +1124,7 @@ impl State {
 		(!add || existing || self.permission(channel, p::ADD_REACTIONS) == Some(true))
 			&& (!add || !self.timed_out(channel))
 	}
-	fn timed_out(&self, channel: Id) -> bool {
+	pub(crate) fn timed_out(&self, channel: Id) -> bool {
 		self.channel(channel)
 			.and_then(|c| c.guild)
 			.and_then(|guild| self.permissions.guilds.get(&guild))
@@ -1141,10 +1141,13 @@ impl State {
 		self.auth == AuthState::Authenticated
 			&& self.gateway_connected
 			&& self.can_view(channel)
+			&& !self.timed_out(channel)
 			&& self.timeline.get(message).is_some_and(|message| {
 				message.channel == channel
 					&& !message.forwarded
+					&& !message.ephemeral
 					&& !message.extra_content.poll
+					&& matches!(message.kind, 0 | 19)
 					&& self
 						.user
 						.as_ref()
@@ -1183,7 +1186,7 @@ impl State {
 				&& matches!(target.kind, 0 | 2 | 5 | 10..=12)
 				&& self.permission(channel, p::MANAGE_MESSAGES) == Some(true))
 	}
-	/// Pinning needs Pin Messages in servers; direct and group messages allow any member.
+	/// Pinning needs Pin Messages (or legacy Manage Messages) in servers; direct and group messages allow any member.
 	pub fn can_pin(&self, channel: Id, message: Id) -> bool {
 		if self.auth != AuthState::Authenticated
 			|| !self.gateway_connected
@@ -1206,7 +1209,9 @@ impl State {
 		else {
 			return false;
 		};
-		target.guild.is_none() || self.permission(channel, p::PIN_MESSAGES) == Some(true)
+		target.guild.is_none()
+			|| self.permission(channel, p::PIN_MESSAGES) == Some(true)
+			|| self.permission(channel, p::MANAGE_MESSAGES) == Some(true)
 	}
 	/// True when the current pins page lists `message`.
 	pub fn is_pinned(&self, channel: Id, message: Id) -> bool {

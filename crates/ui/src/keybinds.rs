@@ -341,7 +341,7 @@ fn capture(ui: &mut egui::Ui, bindings: &mut Keybinds, capturing: &mut Option<Ke
 					modifiers,
 					..
 				} => {
-					if key == Key::Escape {
+					if key == Key::Escape && modifiers.is_none() {
 						cancelled = true;
 					} else if let Some(name) = key_name(key) {
 						captured = Some(KeyChord::new(name, modifier_bits(modifiers)));
@@ -1486,5 +1486,51 @@ mod tests {
 		assert!(joined.contains("Unassigned"), "{joined}");
 		assert!(joined.contains("Customize Keybinds"), "{joined}");
 		assert!(open);
+	}
+
+	#[test]
+	fn shift_escape_is_captured_while_bare_escape_cancels() {
+		let ctx = egui::Context::default();
+		let mut bindings = Keybinds::default();
+		let mut capturing = Some(KeybindAction::MarkServerRead);
+		let output = ctx.run_ui(
+			egui::RawInput {
+				events: vec![Event::Key {
+					key: Key::Escape,
+					physical_key: None,
+					pressed: true,
+					repeat: false,
+					modifiers: Modifiers::SHIFT,
+				}],
+				..Default::default()
+			},
+			|ui| capture(ui, &mut bindings, &mut capturing),
+		);
+		output.drop_without_applying_deltas();
+		assert_eq!(capturing, None);
+		assert_eq!(
+			bindings.chord(KeybindAction::MarkServerRead),
+			&KeyChord::new("Escape", model::keybinds::SHIFT)
+		);
+
+		let ctx2 = egui::Context::default();
+		let mut capturing = Some(KeybindAction::ToggleMute);
+		let before = bindings.chord(KeybindAction::ToggleMute).clone();
+		let output = ctx2.run_ui(
+			egui::RawInput {
+				events: vec![Event::Key {
+					key: Key::Escape,
+					physical_key: None,
+					pressed: true,
+					repeat: false,
+					modifiers: Modifiers::NONE,
+				}],
+				..Default::default()
+			},
+			|ui| capture(ui, &mut bindings, &mut capturing),
+		);
+		output.drop_without_applying_deltas();
+		assert_eq!(capturing, None);
+		assert_eq!(bindings.chord(KeybindAction::ToggleMute), &before);
 	}
 }

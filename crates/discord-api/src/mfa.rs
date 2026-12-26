@@ -270,27 +270,52 @@ impl Broker {
 			Err(failure) => Err(failure),
 		}
 	}
-	fn resume(&self, id: u64) -> Result<Status, Failure> {
-		let mut slot = self.pending.lock().map_err(|_| Failure::Protocol)?;
-		let pending = slot
-			.as_mut()
-			.filter(|p| p.id == id && p.at.elapsed() < core::LIFETIME)
-			.ok_or(Failure::ProtocolAt(
-				"Verification expired; start the action again",
-			))?;
-		if pending.busy || pending.proof.is_none() {
-			return Err(Failure::Protocol);
+	fn clear_busy(&self, id: u64) {
+		if let Ok(mut pending) = self.pending.lock()
+			&& let Some(pending) = pending.as_mut()
+			&& pending.id == id
+		{
+			pending.busy = false;
 		}
-		let mut pending = slot.take().ok_or(Failure::Protocol)?;
-		let proof = pending.proof.take().ok_or(Failure::Protocol)?;
-		// Publish completion before waking the original continuation. It may immediately
-		// encounter another protected route in a multi-route settings operation.
-		if let Some(notify) = self.notify.lock().map_err(|_| Failure::Protocol)?.clone() {
-			notify(core::Event::Updated {
+	}
+	fn resume(&self, id: u64) -> Result<Status, Failure> {
+		let notify = self.notify.lock().map_err(|_| Failure::Protocol)?.clone();
+		{
+			let mut slot = self.pending.lock().map_err(|_| Failure::Protocol)?;
+			let pending = slot
+				.as_mut()
+				.filter(|p| p.id == id && p.at.elapsed() < core::LIFETIME)
+				.ok_or(Failure::ProtocolAt(
+					"Verification expired; start the action again",
+				))?;
+			if pending.busy || pending.proof.is_none() {
+				return Err(Failure::Protocol);
+			}
+			pending.busy = true;
+		}
+		// Publish completion before waking the original continuation, without holding
+		// `self.pending` across the external notifier callback.
+		if let Some(notify) = notify
+			&& let Err(failure) = notify(core::Event::Updated {
 				id,
 				result: Ok(Status::Resumed),
-			})?;
+			}) {
+			self.clear_busy(id);
+			return Err(failure);
 		}
+		let mut pending = {
+			let mut slot = self.pending.lock().map_err(|_| Failure::Protocol)?;
+			let matches = slot
+				.as_ref()
+				.is_some_and(|p| p.id == id && p.at.elapsed() < core::LIFETIME);
+			if !matches {
+				return Err(Failure::ProtocolAt(
+					"Verification expired; start the action again",
+				));
+			}
+			slot.take().ok_or(Failure::Protocol)?
+		};
+		let proof = pending.proof.take().ok_or(Failure::Protocol)?;
 		pending
 			.sender
 			.take()
@@ -298,6 +323,18 @@ impl Broker {
 			.send(Ok(proof))
 			.map_err(|_| Failure::ProtocolAt("The original operation is no longer available"))?;
 		Ok(Status::Resumed)
+	}
+}
+struct BusyGuard<'a> {
+	broker: &'a Broker,
+	id: u64,
+	active: bool,
+}
+impl Drop for BusyGuard<'_> {
+	fn drop(&mut self) {
+		if self.active {
+			self.broker.clear_busy(self.id);
+		}
 	}
 }
 struct Lease<'a> {
@@ -363,6 +400,11 @@ impl DiscordApi {
 			Action::SendSms => match self.mfa.ticket(id, None) {
 				Err(failure) => Err(failure),
 				Ok(ticket) => {
+					let mut busy = BusyGuard {
+						broker: &self.mfa,
+						id,
+						active: true,
+					};
 					#[derive(serde::Serialize)]
 					struct Body<'a> {
 						ticket: &'a str,
@@ -388,6 +430,7 @@ impl DiscordApi {
 							}),
 						Err(failure) => Err(failure),
 					};
+					busy.active = false;
 					self.mfa.finish(id, result)
 				}
 			},
@@ -398,6 +441,11 @@ impl DiscordApi {
 					match self.mfa.ticket(id, Some(method)) {
 						Err(failure) => Err(failure),
 						Ok(ticket) => {
+							let mut busy = BusyGuard {
+								broker: &self.mfa,
+								id,
+								active: true,
+							};
 							#[derive(serde::Serialize)]
 							struct Body<'a> {
 								ticket: &'a str,
@@ -426,6 +474,7 @@ impl DiscordApi {
 									}),
 								Err(failure) => Err(failure),
 							};
+							busy.active = false;
 							self.mfa.finish(id, result)
 						}
 					}
@@ -928,5 +977,55 @@ mod tests {
 		assert!(format!("{proof:?}").contains("REDACTED"));
 		assert!(!format!("{proof:?}").contains("SYNTHETIC"));
 		assert!(proof.header().unwrap().is_sensitive());
+	}
+	#[test]
+	fn busy_guard_clears_on_drop_and_resume_preserves_proof_on_notify_failure() {
+		let broker = Arc::new(Broker::default());
+		let fail_first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+		let broker_cb = Arc::clone(&broker);
+		let fail_cb = Arc::clone(&fail_first);
+		broker
+			.set_notify(Arc::new(move |event| {
+				if let core::Event::Updated {
+					id,
+					result: Ok(Status::Resumed),
+				} = event
+				{
+					// Must not deadlock: `self.pending` lock is not held across notify.
+					let _ = broker_cb.resume_ready(id);
+					if fail_cb.swap(false, Ordering::AcqRel) {
+						return Err(Failure::Busy);
+					}
+				}
+				Ok(())
+			}))
+			.unwrap();
+		let challenge = challenge(
+			br#"{"code":60003,"mfa":{"ticket":"SYNTHETIC_TICKET","methods":[{"type":"totp"}]}}"#,
+		)
+		.unwrap();
+		let (id, mut rx) = broker.begin(target(), challenge).unwrap();
+		let _ticket = broker.ticket(id, Some(Method::Totp)).unwrap();
+		{
+			let _guard = BusyGuard {
+				broker: &broker,
+				id,
+				active: true,
+			};
+		}
+		// Dropping BusyGuard cleared `busy`, allowing a new verify attempt.
+		let _ticket = broker.ticket(id, Some(Method::Totp)).unwrap();
+		let proof = Proof::new("SYNTHETIC_PROOF".into()).unwrap();
+		assert!(matches!(
+			broker.finish(id, Ok(Some(proof))),
+			Ok(Status::Verified)
+		));
+		assert!(broker.resume_ready(id));
+		// First resume notify fails: proof is preserved and busy is cleared for retry.
+		assert!(matches!(broker.resume(id), Err(Failure::Busy)));
+		assert!(broker.resume_ready(id));
+		// Second resume succeeds and delivers proof.
+		assert!(matches!(broker.resume(id), Ok(Status::Resumed)));
+		assert!(rx.try_recv().unwrap().is_ok());
 	}
 }

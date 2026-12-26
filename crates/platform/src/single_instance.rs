@@ -285,14 +285,37 @@ mod linux {
 		claim_at(&path)
 	}
 
+	fn accept_backoff(error: &std::io::Error) -> Option<std::time::Duration> {
+		use std::time::Duration;
+		match error.kind() {
+			ErrorKind::Interrupted => Some(Duration::from_millis(10)),
+			ErrorKind::WouldBlock | ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset => {
+				Some(Duration::from_millis(25))
+			}
+			_ => match error.raw_os_error() {
+				// EMFILE (24), ENFILE (23), ENOBUFS (105), ENOMEM (12), EAGAIN (11)
+				Some(11 | 12 | 23 | 24 | 105) => Some(Duration::from_millis(100)),
+				// Fatal descriptor/socket errors (e.g. EBADF, EINVAL, ENOTSOCK, EOPNOTSUPP).
+				_ => None,
+			},
+		}
+	}
+
 	pub fn listen(listener: UnixListener, request: impl Fn() + Send + 'static) {
 		let _ = std::thread::Builder::new()
 			.name("serein-instance".into())
 			.spawn(move || {
 				// Connections carry no data; accepting one is the request.
 				for stream in listener.incoming() {
-					if stream.is_ok() {
-						request();
+					match stream {
+						Ok(_) => request(),
+						Err(error) => {
+							if let Some(delay) = accept_backoff(&error) {
+								std::thread::sleep(delay);
+							} else {
+								break;
+							}
+						}
 					}
 				}
 			});
@@ -361,6 +384,17 @@ mod linux {
 			let rebound = claim_at(&socket).unwrap().unwrap();
 			assert_eq!(fs::symlink_metadata(&socket).unwrap().mode() & 0o777, 0o600);
 			drop(rebound);
+		}
+
+		#[test]
+		fn accept_backoff_sleeps_on_transient_errors_and_exits_on_fatal_errors() {
+			assert!(accept_backoff(&std::io::Error::from(ErrorKind::Interrupted)).is_some());
+			assert!(accept_backoff(&std::io::Error::from(ErrorKind::WouldBlock)).is_some());
+			assert!(accept_backoff(&std::io::Error::from(ErrorKind::ConnectionAborted)).is_some());
+			assert!(accept_backoff(&std::io::Error::from_raw_os_error(24)).is_some()); // EMFILE
+			assert!(accept_backoff(&std::io::Error::from_raw_os_error(23)).is_some()); // ENFILE
+			assert_eq!(accept_backoff(&std::io::Error::from_raw_os_error(9)), None); // EBADF
+			assert_eq!(accept_backoff(&std::io::Error::from_raw_os_error(22)), None); // EINVAL
 		}
 	}
 }

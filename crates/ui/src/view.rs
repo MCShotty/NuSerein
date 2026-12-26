@@ -266,6 +266,9 @@ impl MessagingUi {
 			]
 			.into_iter()
 			.find(|action| {
+				if self.inbox_open && *action != model::KeybindAction::ToggleInbox {
+					return false;
+				}
 				let chord = self.keybinds.chord(*action);
 				if chord.is_empty() {
 					return false;
@@ -456,9 +459,30 @@ impl MessagingUi {
 				Some(_) | None => {}
 			}
 		}
+		self.incoming_calls_shown_inline = false;
+		self.account_menu.custom_dialog_deferred = false;
 		self.sync_voice_connection(state);
 		// Fullscreen media owns the whole client surface, including during native resizing.
 		if self.show_fullscreen_voice(ui.ctx(), state) {
+			let ctx = ui.ctx().clone();
+			if let Some((guild, channel, user, change)) = self.voice_moderation.take()
+				&& let Some(command) = state.request_server_admin(
+					guild,
+					model::server_admin::Action::Voice {
+						user,
+						channel,
+						change,
+					},
+				) {
+				commands.push(command);
+			}
+			self.screen.show(&ctx, state);
+			if self.user_action.is_some() || self.profile.open_user().is_some() {
+				self.exit_voice_fullscreen();
+				ctx.request_repaint();
+			}
+			self.show_incoming_call_overlay(&ctx, state, &mut commands);
+			self.toasts.show(&ctx, 16.0);
 			ui.painter()
 				.rect_filled(ui.max_rect(), 0, egui::Color32::BLACK);
 			return commands;
@@ -475,6 +499,7 @@ impl MessagingUi {
 				.rect_filled(ui.max_rect(), 0, egui::Color32::BLACK);
 			return commands;
 		}
+		self.account_menu.custom_dialog_deferred = true;
 		self.show_voice_connection_debug(ui.ctx(), state);
 		self.profile.disarm();
 		ui.ctx().data_mut(|data| {
@@ -516,8 +541,6 @@ impl MessagingUi {
 			self.open_keybinds_settings();
 		}
 		self.sync_appearance_globals(&ctx);
-		self.streamer_mode_banner(ui);
-		self.theme_preview_navigation(ui);
 		let settings_open = self.settings.open
 			|| self.shortcuts_modal_open
 			|| self.soundboard_modal_open
@@ -700,6 +723,8 @@ impl MessagingUi {
 		if self.shows_title_bar() {
 			self.title_bar(ui, state, &mut commands, &title);
 		}
+		self.streamer_mode_banner(ui);
+		self.theme_preview_navigation(ui);
 		// Server rail and channel list share one resizable column so the account card can
 		// span both, like Discord's bottom-left user pill.
 		let rail = notifications::RAIL_WIDTH;
@@ -1082,8 +1107,13 @@ impl MessagingUi {
 						_ => false,
 					})
 			});
+		let viewing_guide = !navigation_page
+			&& !browsing_channels
+			&& state.member_guide.open
+			&& state.member_guide.guild == self.guild;
 		if search_shortcut_ready
 			&& !browsing_channels
+			&& !viewing_guide
 			&& state.can_search()
 			&& ctx.input_mut(|input| {
 				crate::keybinds::pressed_exact(
@@ -1127,6 +1157,7 @@ impl MessagingUi {
 		let search_open = member_destination.is_none()
 			&& !navigation_page
 			&& !browsing_channels
+			&& !viewing_guide
 			&& self.search.results_visible(state)
 			&& state.selected.is_some()
 			&& !selected_voice;
@@ -1134,6 +1165,7 @@ impl MessagingUi {
 			&& !navigation_page
 			&& !search_open
 			&& !browsing_channels
+			&& !viewing_guide
 			&& !selected_voice
 			&& ui.available_width() >= 690.0;
 		if docked_mod_view
@@ -1144,6 +1176,7 @@ impl MessagingUi {
 		let show_members = !docked_mod_view
 			&& !navigation_page
 			&& !browsing_channels
+			&& !viewing_guide
 			&& !selected_voice
 			&& !selected_forum
 			&& !search_open
@@ -2023,7 +2056,19 @@ impl MessagingUi {
 			self.join_server
 				.show(&ctx, state, &mut self.avatars, &mut commands);
 		}
-		if let Some(anchor) = self.pins_anchor {
+		let pins_anchor = self.pins_anchor.or_else(|| {
+			(self.search.open && self.search.pins() && state.selected.is_some()).then(|| {
+				let rect = ctx.content_rect();
+				egui::Rect::from_min_size(
+					egui::pos2(
+						(rect.right() - 160.0).max(rect.left() + 8.0),
+						rect.top() + 48.0,
+					),
+					egui::vec2(32.0, 32.0),
+				)
+			})
+		});
+		if let Some(anchor) = pins_anchor {
 			let dm = state
 				.channels
 				.iter()
@@ -2923,8 +2968,12 @@ impl MessagingUi {
 			member_guide::show(&ctx, state, &mut self.avatars, &mut commands);
 		}
 		self.show_soundboard_modal(&ctx, state, &mut commands);
+		self.show_custom_status_dialog(&ctx, state);
+		self.account_menu.custom_dialog_deferred = false;
 		self.show_voice_pip(&ctx, state, &mut commands);
+		self.show_incoming_call_overlay(&ctx, state, &mut commands);
 		if !settings_open
+			&& !viewing_guide
 			&& !self.shortcuts_modal_open
 			&& !self.soundboard_modal_open
 			&& !self.bulk_leave_groups.is_open()
@@ -2971,9 +3020,17 @@ impl MessagingUi {
 		if let Some(gif) = self.timeline.download.gif_favorite_request.take() {
 			self.toggle_gif_favorite(&ctx, state, &gif);
 		}
-		// Clear the title bar, compact workspace bar and channel header so a notice never sits on chrome.
-		let toast_top =
-			if self.shows_title_bar() { 96.0 } else { 60.0 } + if compact { 34.0 } else { 0.0 };
+		// Clear the title bar, active top banners, compact workspace bar and channel header so a notice never sits on chrome.
+		let toast_top = if self.shows_title_bar() { 96.0 } else { 60.0 }
+			+ if self.streamer_mode_active() {
+				34.0
+			} else {
+				0.0
+			} + if self.extensions.previewing_theme() {
+			34.0
+		} else {
+			0.0
+		} + if compact { 34.0 } else { 0.0 };
 		self.toasts.show(&ctx, toast_top);
 		self.preload.person(self.profile.take_hovered());
 		let profile_guild = self.profile_guild(state);

@@ -322,12 +322,10 @@ extern "C" fn listed_input(
 		return;
 	}
 	// SAFETY: Pulse guarantees info is valid for the duration of this callback.
-	if let Some(input) = input(unsafe { &*info }, &result.own) {
-		if result.inputs.len() == MAX_INPUTS {
-			result.failed = true;
-		} else {
-			result.inputs.push(input);
-		}
+	if let Some(input) = input(unsafe { &*info }, &result.own)
+		&& result.inputs.len() < MAX_INPUTS
+	{
+		result.inputs.push(input);
 	}
 }
 
@@ -563,14 +561,10 @@ impl Capture {
 		unsafe { pulse::pa_stream_get_state(self.stream) }
 	}
 	fn read(&mut self) -> Result<(), &'static str> {
-		// SAFETY: stream is Ready; returned attributes and peeked memory remain borrowed
-		// from it until the next native operation. Lengths are checked before making slices.
+		// SAFETY: stream is Ready; peeked memory remains borrowed from it until
+		// the next native operation. Lengths are checked before making slices.
 		unsafe {
-			let attr = pulse::pa_stream_get_buffer_attr(self.stream);
-			if pulse::pa_stream_get_monitor_stream(self.stream) != self.input.index
-				|| attr.is_null()
-				|| (*attr).maxlength as usize > MAX_AUDIO_SAMPLES * 4
-			{
+			if pulse::pa_stream_get_monitor_stream(self.stream) != self.input.index {
 				return Err(UNAVAILABLE);
 			}
 			for _ in 0..4 {
@@ -962,7 +956,7 @@ pub(super) fn check_isolation() {
 		for _ in 0..MAX_INPUTS {
 			listed_input(null_mut(), &info, 0, (&mut list as *mut Listing).cast());
 		}
-		assert!(list.failed);
+		assert!(!list.failed);
 		assert_eq!(list.inputs.len(), MAX_INPUTS);
 		let mut missing = vec![Input {
 			index: 9,

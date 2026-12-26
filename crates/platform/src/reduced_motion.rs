@@ -7,16 +7,25 @@
 
 use std::sync::{
 	Arc,
-	atomic::{AtomicU8, Ordering},
+	atomic::{AtomicBool, AtomicU8, Ordering},
 };
 
 const UNKNOWN: u8 = 0;
 const REDUCED: u8 = 1;
 const NORMAL: u8 = 2;
 
+struct RefreshGuard(Arc<AtomicBool>);
+
+impl Drop for RefreshGuard {
+	fn drop(&mut self) {
+		self.0.store(false, Ordering::Release);
+	}
+}
+
 /// Latest OS reduced-motion preference, queried off the UI thread.
 pub struct ReducedMotion {
 	state: Arc<AtomicU8>,
+	refreshing: Arc<AtomicBool>,
 	#[cfg(target_os = "linux")]
 	task: tokio::task::JoinHandle<()>,
 }
@@ -28,24 +37,16 @@ impl ReducedMotion {
 		wake: impl Fn() + Send + Sync + 'static,
 	) -> Self {
 		let state = Arc::new(AtomicU8::new(UNKNOWN));
+		let refreshing = Arc::new(AtomicBool::new(false));
 		#[cfg(target_os = "linux")]
 		let task = {
 			let state = state.clone();
 			runtime.spawn(async move {
-				let publish = |reduced: bool| {
+				if let Some(reduced) = query_async().await {
 					let value = if reduced { REDUCED } else { NORMAL };
 					if state.swap(value, Ordering::Relaxed) != value {
 						wake();
 					}
-				};
-				if let Some(reduced) = linux_portal_reduced_motion().await {
-					publish(reduced);
-					return;
-				}
-				if let Ok(Some(reduced)) =
-					tokio::task::spawn_blocking(linux_gsettings_reduced_motion).await
-				{
-					publish(reduced);
 				}
 			})
 		};
@@ -53,7 +54,7 @@ impl ReducedMotion {
 		{
 			let state = state.clone();
 			runtime.spawn(async move {
-				if let Ok(Some(reduced)) = tokio::task::spawn_blocking(query_once).await {
+				if let Some(reduced) = query_async().await {
 					let value = if reduced { REDUCED } else { NORMAL };
 					if state.swap(value, Ordering::Relaxed) != value {
 						wake();
@@ -63,43 +64,51 @@ impl ReducedMotion {
 		}
 		Self {
 			state,
+			refreshing,
 			#[cfg(target_os = "linux")]
 			task,
 		}
 	}
 
 	/// Refreshes the OS preference off the UI thread (e.g. when the window regains focus).
+	/// Deduplicates overlapping refresh calls so rapid focus changes never stack tasks.
 	pub fn refresh(
 		&self,
 		runtime: &tokio::runtime::Runtime,
 		wake: impl Fn() + Send + Sync + 'static,
 	) {
+		self.refresh_with(runtime, query_async, wake);
+	}
+
+	fn refresh_with<F, Fut>(
+		&self,
+		runtime: &tokio::runtime::Runtime,
+		query: F,
+		wake: impl Fn() + Send + Sync + 'static,
+	) -> bool
+	where
+		F: FnOnce() -> Fut + Send + 'static,
+		Fut: std::future::Future<Output = Option<bool>> + Send + 'static,
+	{
+		if self
+			.refreshing
+			.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+			.is_err()
+		{
+			return false;
+		}
 		let state = self.state.clone();
+		let guard = RefreshGuard(self.refreshing.clone());
 		runtime.spawn(async move {
-			let observed = {
-				#[cfg(target_os = "linux")]
-				{
-					if let Some(reduced) = linux_portal_reduced_motion().await {
-						Some(reduced)
-					} else {
-						tokio::task::spawn_blocking(linux_gsettings_reduced_motion)
-							.await
-							.ok()
-							.flatten()
-					}
-				}
-				#[cfg(not(target_os = "linux"))]
-				{
-					tokio::task::spawn_blocking(query_once).await.ok().flatten()
-				}
-			};
-			if let Some(reduced) = observed {
+			let _guard = guard;
+			if let Some(reduced) = query().await {
 				let value = if reduced { REDUCED } else { NORMAL };
 				if state.swap(value, Ordering::Relaxed) != value {
 					wake();
 				}
 			}
 		});
+		true
 	}
 
 	/// `Some(true)` if the OS requests reduced motion, `Some(false)` if normal motion, `None` if unknown.
@@ -117,6 +126,14 @@ impl Drop for ReducedMotion {
 	fn drop(&mut self) {
 		self.task.abort();
 	}
+}
+
+#[cfg(target_os = "linux")]
+async fn query_async() -> Option<bool> {
+	if let Some(reduced) = linux_portal_reduced_motion().await {
+		return Some(reduced);
+	}
+	linux_gsettings_reduced_motion().await
 }
 
 #[cfg(target_os = "linux")]
@@ -157,11 +174,13 @@ fn parse_portal_reduced_motion(raw: u32) -> Option<bool> {
 }
 
 #[cfg(target_os = "linux")]
-fn linux_gsettings_reduced_motion() -> Option<bool> {
+async fn linux_gsettings_reduced_motion() -> Option<bool> {
 	let mut command = std::process::Command::new("gsettings");
 	command.args(["get", "org.gnome.desktop.interface", "enable-animations"]);
 	let output =
-		crate::processes::command_output(command, 64, std::time::Duration::from_secs(2)).ok()?;
+		crate::processes::command_output_async(command, 64, std::time::Duration::from_secs(2))
+			.await
+			.ok()?;
 	let text = String::from_utf8(output).ok()?;
 	parse_gnome_enable_animations(&text)
 }
@@ -176,7 +195,15 @@ fn parse_gnome_enable_animations(output: &str) -> Option<bool> {
 }
 
 #[cfg(target_os = "windows")]
-fn query_once() -> Option<bool> {
+async fn query_async() -> Option<bool> {
+	tokio::task::spawn_blocking(query_windows)
+		.await
+		.ok()
+		.flatten()
+}
+
+#[cfg(target_os = "windows")]
+fn query_windows() -> Option<bool> {
 	use windows::Win32::UI::WindowsAndMessaging::{
 		SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
 	};
@@ -194,11 +221,13 @@ fn query_once() -> Option<bool> {
 }
 
 #[cfg(target_os = "macos")]
-fn query_once() -> Option<bool> {
+async fn query_async() -> Option<bool> {
 	let mut command = std::process::Command::new("/usr/bin/defaults");
 	command.args(["read", "com.apple.universalaccess", "reduceMotion"]);
 	let output =
-		crate::processes::command_output(command, 64, std::time::Duration::from_secs(2)).ok()?;
+		crate::processes::command_output_async(command, 64, std::time::Duration::from_secs(2))
+			.await
+			.ok()?;
 	let text = String::from_utf8(output).ok()?;
 	parse_macos_reduce_motion(&text)
 }
@@ -213,7 +242,7 @@ fn parse_macos_reduce_motion(output: &str) -> Option<bool> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
-fn query_once() -> Option<bool> {
+async fn query_async() -> Option<bool> {
 	None
 }
 
@@ -232,5 +261,54 @@ mod tests {
 		assert_eq!(parse_macos_reduce_motion("1\n"), Some(true));
 		assert_eq!(parse_macos_reduce_motion("0\n"), Some(false));
 		assert_eq!(parse_macos_reduce_motion(""), None);
+	}
+
+	#[test]
+	fn refresh_deduplicates_overlapping_queries_and_releases_guard() {
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_all()
+			.build()
+			.unwrap();
+		let watcher = ReducedMotion {
+			state: Arc::new(AtomicU8::new(UNKNOWN)),
+			refreshing: Arc::new(AtomicBool::new(false)),
+			#[cfg(target_os = "linux")]
+			task: runtime.spawn(std::future::pending()),
+		};
+		let (release_tx, release_rx) = tokio::sync::oneshot::channel::<bool>();
+		let wakes = Arc::new(AtomicU8::new(0));
+		let wake_first = wakes.clone();
+		assert!(watcher.refresh_with(
+			&runtime,
+			move || async move { release_rx.await.ok() },
+			move || {
+				wake_first.fetch_add(1, Ordering::SeqCst);
+			},
+		));
+		// While the first refresh is still in flight, a second refresh is deduplicated.
+		assert!(!watcher.refresh_with(&runtime, || async { Some(false) }, || {}));
+		release_tx.send(true).unwrap();
+		runtime.block_on(async {
+			for _ in 0..50 {
+				if !watcher.refreshing.load(Ordering::Acquire) {
+					break;
+				}
+				tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+			}
+		});
+		assert!(!watcher.refreshing.load(Ordering::Acquire));
+		assert_eq!(watcher.prefers_reduced_motion(), Some(true));
+		assert_eq!(wakes.load(Ordering::SeqCst), 1);
+		// Once finished, subsequent refreshes run again.
+		assert!(watcher.refresh_with(&runtime, || async { Some(false) }, || {}));
+		runtime.block_on(async {
+			for _ in 0..50 {
+				if watcher.prefers_reduced_motion() == Some(false) {
+					break;
+				}
+				tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+			}
+		});
+		assert_eq!(watcher.prefers_reduced_motion(), Some(false));
 	}
 }

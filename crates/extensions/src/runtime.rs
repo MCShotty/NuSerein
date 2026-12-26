@@ -59,12 +59,16 @@ fn compile_module(engine: &Engine, bytes: &[u8]) -> Result<Module, Error> {
 	Ok(module)
 }
 
+fn shared_cache() -> &'static Mutex<ModuleCache> {
+	static CACHE: OnceLock<Mutex<ModuleCache>> = OnceLock::new();
+	CACHE.get_or_init(|| Mutex::new(ModuleCache::default()))
+}
+
 fn cached_module(engine: &Engine, bytes: &[u8]) -> Result<Module, Error> {
 	if bytes.len() > MAX_MODULE_BYTES {
 		return Err(Error::Limit);
 	}
-	static CACHE: OnceLock<Mutex<ModuleCache>> = OnceLock::new();
-	let cache = CACHE.get_or_init(|| Mutex::new(ModuleCache::default()));
+	let cache = shared_cache();
 	if let Ok(mut guard) = cache.lock()
 		&& let Some(pos) = guard
 			.entries
@@ -103,7 +107,7 @@ fn cached_module(engine: &Engine, bytes: &[u8]) -> Result<Module, Error> {
 
 pub(crate) fn validate_module(bytes: &[u8]) -> Result<(), Error> {
 	let engine = shared_engine();
-	let module = cached_module(engine, bytes)?;
+	let module = compile_module(engine, bytes)?;
 	instantiate(engine, &module).map(|_| ())
 }
 
@@ -183,6 +187,9 @@ pub fn invoke(package: &Package, input: &Invocation) -> Result<Output, Error> {
 	let pointer = alloc
 		.call(&mut store, bytes.len() as i32)
 		.map_err(execution_error)?;
+	if pointer == 0 {
+		return Err(Error::Memory);
+	}
 	memory
 		.write(&mut store, pointer as u32 as usize, &bytes)
 		.map_err(|_| Error::Trap)?;
@@ -209,4 +216,30 @@ pub fn invoke(package: &Package, input: &Invocation) -> Result<Output, Error> {
 			other => other,
 		})?;
 	Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn validate_module_does_not_populate_shared_module_cache() {
+		let bytes = wat::parse_str(
+			r#"(module
+				(memory (export "memory") 1)
+				(func (export "serein_alloc") (param i32) (result i32) i32.const 1024)
+				(func (export "serein_invoke") (param i32 i32) (result i64) i64.const 42)
+			)"#,
+		)
+		.unwrap();
+		validate_module(&bytes).unwrap();
+		assert!(
+			!shared_cache()
+				.lock()
+				.unwrap()
+				.entries
+				.iter()
+				.any(|entry| entry.bytes.as_ref() == bytes.as_slice())
+		);
+	}
 }

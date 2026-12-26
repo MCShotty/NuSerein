@@ -37,9 +37,20 @@ impl Desktop {
 			self.plaintext_save_pending = false;
 		}
 	}
-	pub(super) fn save_app_preferences(&mut self) {
+	pub(super) fn save_app_preferences(
+		&mut self,
+		ctx: Option<&egui::Context>,
+		force_geometry: bool,
+	) {
 		if self.fixture_only || self.state.demo {
 			return;
+		}
+		if let Some(delay) = self
+			.app_settings
+			.flush_window_geometry(std::time::Instant::now(), force_geometry)
+			&& let Some(ctx) = ctx
+		{
+			ctx.request_repaint_after(delay);
 		}
 		self.app_settings.observe(&self.messaging);
 		self.cache_pending += usize::from(

@@ -1006,7 +1006,19 @@ impl<'de, const HISTORY: bool> Deserialize<'de> for Snapshots<HISTORY> {
 		impl<'de, const HISTORY: bool> serde::de::Visitor<'de> for Visitor<HISTORY> {
 			type Value = Snapshots<HISTORY>;
 			fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-				f.write_str("a bounded message snapshot array")
+				f.write_str("a bounded message snapshot array or null")
+			}
+			fn visit_none<E>(self) -> Result<Self::Value, E> {
+				Ok(Snapshots(None))
+			}
+			fn visit_unit<E>(self) -> Result<Self::Value, E> {
+				Ok(Snapshots(None))
+			}
+			fn visit_some<D: serde::Deserializer<'de>>(
+				self,
+				d: D,
+			) -> Result<Self::Value, D::Error> {
+				d.deserialize_seq(self)
 			}
 			fn visit_seq<A: serde::de::SeqAccess<'de>>(
 				self,
@@ -1023,7 +1035,7 @@ impl<'de, const HISTORY: bool> Deserialize<'de> for Snapshots<HISTORY> {
 				Err(serde::de::Error::custom("Too many message snapshots"))
 			}
 		}
-		d.deserialize_seq(Visitor::<HISTORY>)
+		d.deserialize_option(Visitor::<HISTORY>)
 	}
 }
 #[derive(Deserialize)]
@@ -1032,9 +1044,9 @@ pub(crate) struct Snapshot<const HISTORY: bool> {
 }
 #[derive(Deserialize)]
 pub(crate) struct SnapshotBody<const HISTORY: bool> {
-	#[serde(rename = "type", default)]
+	#[serde(rename = "type", default, deserialize_with = "lossy::null_default")]
 	pub(crate) kind: u8,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "lossy::null_default")]
 	pub(crate) content: String,
 	#[serde(default)]
 	pub(crate) mentions: MentionList,
@@ -1042,7 +1054,7 @@ pub(crate) struct SnapshotBody<const HISTORY: bool> {
 	pub(crate) attachments: AttachmentList<HISTORY>,
 	#[serde(default)]
 	pub(crate) embeds: EmbedList<true>,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "lossy::null_default")]
 	pub(crate) flags: u64,
 	#[serde(default)]
 	pub(crate) timestamp: Option<Timestamp>,
@@ -1051,9 +1063,9 @@ pub(crate) struct SnapshotBody<const HISTORY: bool> {
 	#[serde(default)]
 	poll: Option<polls::PollDto>,
 	#[serde(default)]
-	sticker_items: Patch<stickers::MessageStickers>,
+	pub(crate) sticker_items: Patch<stickers::MessageStickers>,
 	#[serde(default)]
-	stickers: Patch<stickers::MessageStickers>,
+	pub(crate) stickers: Patch<stickers::MessageStickers>,
 	#[serde(default)]
 	components: Option<model::ComponentList>,
 }
@@ -1152,7 +1164,7 @@ impl<const HISTORY: bool> WireMessage<HISTORY> {
 		Message {
 			reply_preview,
 			poll: self.poll.and_then(|poll| poll.0),
-			flags: self.flags,
+			flags: self.flags | (snapshot_flags.unwrap_or(0) & (1 << 13)),
 			ephemeral: self.flags & (1 << 6) != 0,
 			extra_content: model::ExtraContent {
 				poll: has_poll,
@@ -1349,6 +1361,12 @@ pub fn diagnose_packet(bytes: &[u8]) -> String {
 	diagnostics::trace::<GatewayPacket>("packet", bytes)
 		.unwrap_or_else(|| "Gateway packet decoded; a later check failed".into())
 }
+fn null_raw_value() -> &'static RawValue {
+	serde_json::from_str("null").expect("constant JSON null")
+}
+fn null_raw_value_owned() -> Box<RawValue> {
+	null_raw_value().to_owned()
+}
 #[derive(Deserialize)]
 pub struct GatewayPacket {
 	pub op: u8,
@@ -1356,6 +1374,7 @@ pub struct GatewayPacket {
 	pub s: Option<u64>,
 	#[serde(default)]
 	pub t: Option<String>,
+	#[serde(default = "null_raw_value_owned")]
 	pub d: Box<RawValue>,
 }
 /// Zero-copy counterpart of [`GatewayPacket`] borrowing `t` and raw `d` from the WebSocket frame.
@@ -1366,7 +1385,7 @@ pub struct BorrowedGatewayPacket<'a> {
 	pub s: Option<u64>,
 	#[serde(default, borrow)]
 	pub t: Option<std::borrow::Cow<'a, str>>,
-	#[serde(borrow)]
+	#[serde(default = "null_raw_value", borrow)]
 	pub d: &'a RawValue,
 }
 #[derive(Deserialize)]
@@ -1954,9 +1973,9 @@ fn lenient_activities<'de, D: serde::Deserializer<'de>>(
 #[derive(Deserialize)]
 pub struct PresenceDto {
 	pub status: String,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "lossy::null_default")]
 	pub activities: presence::Activities,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "lossy::null_default")]
 	client_status: presence::ClientStatus,
 }
 impl PresenceDto {
@@ -2804,5 +2823,52 @@ mod wave_c_tests {
 			serde_json::from_str(r#"{"channel_id":"22","region":"rotterdam","ringing":["1"]}"#)
 				.unwrap();
 		assert_eq!(call_dto.region.as_deref(), Some("rotterdam"));
+	}
+
+	#[test]
+	fn gateway_omitted_d_null_snapshots_forwarded_voice_flag_and_sanitization() {
+		let owned: GatewayPacket = serde_json::from_str(r#"{"op":11}"#).unwrap();
+		assert_eq!(owned.op, 11);
+		assert_eq!(owned.d.get(), "null");
+		let borrowed: BorrowedGatewayPacket<'_> = serde_json::from_str(r#"{"op":11}"#).unwrap();
+		assert_eq!(borrowed.op, 11);
+		assert_eq!(borrowed.d.get(), "null");
+
+		let null_snaps: Message = serde_json::from_str::<MessageDto>(
+			r#"{"id":"10","channel_id":"2","author":{"id":"3","username":"alice","global_name":"  \u0007 "},"message_snapshots":null}"#,
+		)
+		.unwrap()
+		.into_model();
+		assert!(!null_snaps.forwarded);
+		assert_eq!(null_snaps.author.name, "alice");
+
+		let forwarded_voice: Message = serde_json::from_str::<MessageDto>(
+			r#"{
+				"id":"11","channel_id":"2","author":{"id":"3","username":"alice"},
+				"type":0,"flags":16384,
+				"message_reference":{"type":1,"channel_id":"9","message_id":"1"},
+				"message_snapshots":[{"message":{"type":0,"content":"","flags":8192}}]
+			}"#,
+		)
+		.unwrap()
+		.into_model();
+		assert!(forwarded_voice.forwarded);
+		assert_ne!(forwarded_voice.flags & (1 << 13), 0);
+
+		let null_roles_member: MemberDto = serde_json::from_str(
+			r#"{"user":{"id":"3","username":"alice"},"roles":null,"presence":{"status":"online","activities":null,"client_status":null}}"#,
+		)
+		.unwrap();
+		assert!(matches!(null_roles_member.roles, Patch::Null));
+
+		let stage_ch = serde_json::from_str::<ChannelDto>(&format!(
+			r#"{{"id":"26","type":13,"name":"Stage\n\u0007{}"}}"#,
+			"x".repeat(200)
+		))
+		.unwrap()
+		.into_model();
+		assert!(stage_ch.supports_text());
+		assert_eq!(stage_ch.name.chars().count(), 128);
+		assert!(!stage_ch.name.chars().any(char::is_control));
 	}
 }

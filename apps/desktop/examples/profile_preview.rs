@@ -427,6 +427,10 @@ fn prime_activities(state: &mut client_core::State) {
 			state: state.map(Into::into),
 			image: None,
 			small_image: None,
+			large_text: None,
+			small_text: None,
+			party_size: None,
+			sync_id: None,
 			ends_at: None,
 			started_at: Some(1_700_000_000_000),
 		};
@@ -450,6 +454,7 @@ fn prime_activities(state: &mut client_core::State) {
 					user,
 					status: model::Patch::Value("online".into()),
 					custom_status: model::Patch::Absent,
+					custom_status_emoji: model::Patch::Absent,
 					activities: model::Patch::Value(activities.clone()),
 					clients: model::Patch::Absent,
 				})
@@ -1076,6 +1081,7 @@ fn prime_conversation(state: &mut client_core::State, inline_media: bool) {
 				roles: vec![],
 				status: Some("online".into()),
 				custom_status: Some("Offline typography fixture".into()),
+				custom_status_emoji: None,
 				activities: vec![],
 				clients: Default::default(),
 			}))
@@ -1503,6 +1509,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 						// `--presence=` shows another status glyph (idle, dnd, offline).
 						status: Some(member_presence.clone()),
 						custom_status: Some("Building a quieter place".into()),
+						custom_status_emoji: None,
 						activities: vec![],
 						clients: model::ClientPlatforms {
 							mobile: true,
@@ -1715,6 +1722,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 						roles: vec![],
 						status: Some(status.into()),
 						custom_status: None,
+						custom_status_emoji: None,
 						activities: vec![],
 						clients: model::ClientPlatforms::default(),
 					}))
@@ -1778,6 +1786,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 						status: Some("online".into()),
 						// `--status=` gives the synthetic member a custom status.
 						custom_status: card_status.clone(),
+						custom_status_emoji: None,
 						activities: vec![],
 						clients: model::ClientPlatforms {
 							mobile: true,

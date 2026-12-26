@@ -4,23 +4,24 @@ use model::{Id, automod as m};
 use serde::Deserialize;
 #[derive(Default, Deserialize)]
 struct Metadata {
-	#[serde(default)]
+	#[serde(default, deserialize_with = "crate::lossy::null_default")]
 	keyword_filter: List<String, 1000>,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "crate::lossy::null_default")]
 	regex_patterns: List<String, 10>,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "crate::lossy::null_default")]
 	presets: List<u8, 3>,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "crate::lossy::null_default")]
 	allow_list: List<String, 1000>,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "crate::lossy::null_default")]
 	mention_total_limit: u8,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "crate::lossy::null_default")]
 	mention_raid_protection_enabled: bool,
 }
 #[derive(Default, Deserialize)]
 struct EffectData {
-	channel_id: Option<Id>,
 	#[serde(default)]
+	channel_id: Option<Id>,
+	#[serde(default, deserialize_with = "crate::lossy::null_default")]
 	duration_seconds: u32,
 	#[serde(default)]
 	custom_message: Option<String>,
@@ -29,7 +30,7 @@ struct EffectData {
 struct Effect {
 	#[serde(rename = "type")]
 	kind: u8,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "crate::lossy::null_default")]
 	metadata: EffectData,
 }
 #[derive(Deserialize)]
@@ -40,13 +41,14 @@ struct Rule {
 	name: String,
 	event_type: u8,
 	trigger_type: u8,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "crate::lossy::null_default")]
 	trigger_metadata: Metadata,
 	actions: List<Effect, 4>,
+	#[serde(default, deserialize_with = "crate::lossy::null_default")]
 	enabled: bool,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "crate::lossy::null_default")]
 	exempt_roles: List<Id, 20>,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "crate::lossy::null_default")]
 	exempt_channels: List<Id, 50>,
 }
 impl Rule {
@@ -131,5 +133,30 @@ mod tests {
 			row["actions"] = serde_json::json!([{"type":effect,"metadata":if effect==3 {serde_json::json!({"duration_seconds":60})} else {serde_json::json!({})}}]);
 			assert!(rule(&serde_json::to_vec(&row).unwrap(), Id(2)).is_ok());
 		}
+		let nullable = serde_json::json!({
+			"id": "11",
+			"guild_id": "2",
+			"creator_id": "1",
+			"name": "Nullable Rule",
+			"trigger_type": 3,
+			"event_type": 1,
+			"trigger_metadata": {
+				"keyword_filter": null,
+				"regex_patterns": null,
+				"presets": null,
+				"allow_list": null,
+				"mention_total_limit": null,
+				"mention_raid_protection_enabled": null
+			},
+			"actions": [
+				{"type": 1, "metadata": {"custom_message": "Line 1\nLine 2", "duration_seconds": null}},
+				{"type": 2, "metadata": {"channel_id": "9", "duration_seconds": null}}
+			],
+			"enabled": true,
+			"exempt_roles": null,
+			"exempt_channels": null
+		});
+		let decoded = rule(&serde_json::to_vec(&nullable).unwrap(), Id(2)).unwrap();
+		assert_eq!(decoded.settings.effects[0].message, "Line 1\nLine 2");
 	}
 }

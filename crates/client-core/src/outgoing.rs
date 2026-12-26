@@ -248,6 +248,7 @@ impl State {
 			reply,
 			tts,
 		});
+		self.record_pending_anchor(nonce.clone(), channel);
 		if sticker.is_none() && !preserve_draft {
 			self.drafts.remove(&channel);
 		}
@@ -408,6 +409,7 @@ impl State {
 			self.server_incidents.clear();
 			self.community = Default::default();
 			self.reset_thread_starter();
+			self.interrupt_forum();
 			self.application_commands.clear();
 			self.interrupt_stickers();
 			self.interrupt_soundboard();
@@ -453,6 +455,69 @@ impl State {
 }
 
 impl State {
+	pub(super) fn record_pending_anchor(&mut self, nonce: String, channel: Id) {
+		self.prune_pending_anchors();
+		let channel_latest = self.channel(channel).and_then(|c| c.last_message);
+		let timeline_latest = (self.selected == Some(channel))
+			.then(|| self.timeline.iter().next_back().map(|m| m.id))
+			.flatten();
+		let high_water = self.read_state.activity.latest(channel);
+		let anchor = channel_latest
+			.max(timeline_latest)
+			.max(high_water)
+			.unwrap_or(Id(0));
+		if self.pending_anchors.len() < 64 || self.pending_anchors.contains_key(&nonce) {
+			self.pending_anchors.insert(nonce, anchor);
+		}
+	}
+
+	pub(super) fn prune_pending_anchors(&mut self) {
+		self.pending_anchors
+			.retain(|nonce, _| self.pending.iter().any(|p| p.nonce == *nonce));
+	}
+
+	/// Clear `Delivery::Ambiguous` pending rows confirmed by a settled live-tail history load.
+	pub(super) fn reconcile_ambiguous_history(&mut self, channel: Id) {
+		let Some(owner) = self.user.as_ref().map(|u| u.id) else {
+			return;
+		};
+		if !self
+			.pending
+			.iter()
+			.any(|p| p.channel == channel && p.delivery == Delivery::Ambiguous)
+		{
+			return;
+		}
+		let mut claimed = std::collections::BTreeSet::new();
+		let anchors = &self.pending_anchors;
+		let timeline = &self.timeline;
+		self.pending.retain(|pending| {
+			if pending.channel != channel || pending.delivery != Delivery::Ambiguous {
+				return true;
+			}
+			let anchor = anchors.get(&pending.nonce).copied();
+			let matched = timeline.iter().find(|message| {
+				message.channel == channel
+					&& message.author.id == owner
+					&& !claimed.contains(&message.id)
+					&& (message.nonce.as_deref() == Some(pending.nonce.as_str())
+						|| (anchor.is_some_and(|a| message.id > a)
+							&& !message.forwarded && message.content == pending.content
+							&& message.reply_to == pending.reply.map(Reply::target)
+							&& message.attachments.len() == pending.attachments.len()
+							&& pending.sticker.as_ref().map(|s| s.id)
+								== message.sticker_items.first().map(|s| s.id)))
+			});
+			if let Some(message) = matched {
+				claimed.insert(message.id);
+				false
+			} else {
+				true
+			}
+		});
+		self.prune_pending_anchors();
+	}
+
 	pub(super) fn apply_send_result(
 		&mut self,
 		nonce: String,
@@ -483,7 +548,23 @@ impl State {
 					{
 						self.remember_sticker(sticker);
 					}
-					self.observe_last_message(m.channel, m.id);
+					if !m.ephemeral {
+						self.observe_last_message(m.channel, m.id);
+						if self.can_view(m.channel)
+							&& self
+								.read_marker(m.channel)
+								.flatten()
+								.is_none_or(|read| m.id > read)
+						{
+							let _ = self.apply_read_state(crate::read_state::Event::Ack {
+								channel: m.channel,
+								message: Some(m.id),
+								manual: false,
+								mention_count: Some(0),
+								version: None,
+							});
+						}
+					}
 				}
 				let accepted_reference = correlated && self.accepts_reply_source(&m);
 				if accepted_reference {
@@ -533,6 +614,7 @@ impl State {
 			}
 		}
 		self.pending.retain(|p| p.delivery != Delivery::Confirmed);
+		self.prune_pending_anchors();
 		if !self.pending.iter().any(|p| p.delivery == Delivery::Sending) {
 			self.send_throttle_seen = false;
 		}

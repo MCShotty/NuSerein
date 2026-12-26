@@ -992,3 +992,194 @@ async fn pq_and_hlg_hevc_and_av1_decode_through_rtp_and_dave() {
 		.expect("HDR encrypted sender/viewer exchange timed out");
 	}
 }
+
+#[tokio::test]
+async fn stream_viewer_accepts_omitted_or_vp8_video_codec_and_resumes_on_4015() {
+	timeout(Duration::from_secs(15), async {
+		for video_codec in [None, Some("VP8")] {
+			let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+			let url = format!("ws://{}", listener.local_addr().unwrap());
+			let delivery = crate::test_mls::Delivery::new();
+			let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+			let ready_tx = std::sync::Mutex::new(Some(ready_tx));
+			let (resumed_tx, resumed_rx) = tokio::sync::oneshot::channel();
+			let resumed_tx = std::sync::Mutex::new(Some(resumed_tx));
+			let ready_count = Arc::new(std::sync::atomic::AtomicU8::new(0));
+			let count = ready_count.clone();
+			let viewer = tokio::spawn(run_stream_inner(
+				credentials(2),
+				Identity::generate(),
+				None,
+				None,
+				Some(Arc::new(|_| {})),
+				None,
+				None,
+				false,
+				None,
+				move |status| {
+					if matches!(status, Status::Ready { .. }) {
+						let n = count.fetch_add(1, Ordering::AcqRel);
+						if n == 0 {
+							if let Some(tx) = ready_tx.lock().unwrap().take() {
+								let _ = tx.send(());
+							}
+						} else if n == 1
+							&& let Some(tx) = resumed_tx.lock().unwrap().take()
+						{
+							let _ = tx.send(());
+						}
+					}
+					Ok(())
+				},
+				url,
+				true,
+			));
+			let (tcp, _) = listener.accept().await.unwrap();
+			let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+			let identify: Value =
+				serde_json::from_str(message(&mut ws).await.to_text().unwrap()).unwrap();
+			assert_eq!(identify["op"], 0);
+			let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+			event(&mut ws, json!({"op":8,"d":{"heartbeat_interval":5000}})).await;
+			event(
+				&mut ws,
+				json!({"op":2,"d":{"ssrc":42,"ip":"127.0.0.1","port":udp.local_addr().unwrap().port(),"modes":[MODE]}}),
+			)
+			.await;
+			let mut probe = [0; 74];
+			let (length, client) = udp.recv_from(&mut probe).await.unwrap();
+			assert_eq!(length, 74);
+			probe[..4].copy_from_slice(&[0, 2, 0, 70]);
+			probe[8..17].copy_from_slice(b"127.0.0.1");
+			probe[72..].copy_from_slice(&client.port().to_be_bytes());
+			udp.send_to(&probe, client).await.unwrap();
+			let selected: Value =
+				serde_json::from_str(message(&mut ws).await.to_text().unwrap()).unwrap();
+			assert_eq!(selected["op"], 1);
+			ws.send(Message::Binary(
+				[&[0, 1, 25], delivery.external.as_slice()].concat().into(),
+			))
+			.await
+			.unwrap();
+			event(&mut ws, json!({"op":11,"d":{"user_ids":["1","2"]}})).await;
+			let mut op4 = json!({"mode":MODE,"secret_key":vec![7;32],"dave_protocol_version":1});
+			if let Some(codec) = video_codec {
+				op4["video_codec"] = json!(codec);
+			}
+			event(&mut ws, json!({"op":4,"d":op4})).await;
+			let package = match message(&mut ws).await {
+				Message::Binary(package) => package.to_vec(),
+				other => panic!("expected binary key package, got {other:?}"),
+			};
+			assert_eq!(package[0], 26);
+			let mut sender = Dave::new(1, Some(2), 3).unwrap();
+			sender.session.set_external_sender(&delivery.external).unwrap();
+			let (_commit, welcome) = delivery.add(&mut sender, &package);
+			ws.send(Message::Binary(
+				[&[0, 2, 30, 0, 0], welcome.as_slice()].concat().into(),
+			))
+			.await
+			.unwrap();
+			// Viewer subscribes (op 12 + op 15) and becomes Ready even with omitted/VP8 video_codec.
+			let op12: Value =
+				serde_json::from_str(message(&mut ws).await.to_text().unwrap()).unwrap();
+			assert_eq!(op12["op"], 12);
+			let op15: Value =
+				serde_json::from_str(message(&mut ws).await.to_text().unwrap()).unwrap();
+			assert_eq!(op15["op"], 15);
+			ready_rx.await.unwrap();
+
+			// Trigger 4015 server crash close: viewer must resume with Op 7 instead of failing.
+			ws.send(Message::Close(Some(
+				tokio_tungstenite::tungstenite::protocol::CloseFrame {
+					code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Library(4015),
+					reason: "server crash".into(),
+				},
+			)))
+			.await
+			.unwrap();
+			let (tcp2, _) = listener.accept().await.unwrap();
+			let mut ws2 = tokio_tungstenite::accept_async(tcp2).await.unwrap();
+			let resume: Value =
+				serde_json::from_str(message(&mut ws2).await.to_text().unwrap()).unwrap();
+			assert_eq!(resume["op"], 7);
+			assert_eq!(resume["d"]["server_id"], "4");
+			assert_eq!(resume["d"]["seq_ack"], 2);
+			event(&mut ws2, json!({"op":8,"d":{"heartbeat_interval":5000}})).await;
+			event(&mut ws2, json!({"op":9,"d":null})).await;
+			// Viewer re-subscribes and emits Ready again after Op 9 Resumed.
+			let op12: Value =
+				serde_json::from_str(message(&mut ws2).await.to_text().unwrap()).unwrap();
+			assert_eq!(op12["op"], 12);
+			let op15: Value =
+				serde_json::from_str(message(&mut ws2).await.to_text().unwrap()).unwrap();
+			assert_eq!(op15["op"], 15);
+			resumed_rx.await.unwrap();
+			// Terminal 4014 closes cleanly without retrying.
+			ws2.send(Message::Close(Some(
+				tokio_tungstenite::tungstenite::protocol::CloseFrame {
+					code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Library(4014),
+					reason: "disconnected".into(),
+				},
+			)))
+			.await
+			.unwrap();
+			assert_eq!(
+				viewer.await.unwrap(),
+				Err("Discord stream connection closed")
+			);
+		}
+	})
+	.await
+	.expect("Stream viewer Op 4 / Op 7 Resume test timed out");
+}
+
+#[tokio::test]
+async fn stream_viewer_reports_encryption_mode_error_separately_from_codec() {
+	timeout(Duration::from_secs(10), async {
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let url = format!("ws://{}", listener.local_addr().unwrap());
+		let viewer = tokio::spawn(run_stream_inner(
+			credentials(2),
+			Identity::generate(),
+			None,
+			None,
+			Some(Arc::new(|_| {})),
+			None,
+			None,
+			false,
+			None,
+			|_| Ok(()),
+			url,
+			true,
+		));
+		let (tcp, _) = listener.accept().await.unwrap();
+		let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+		let _ = message(&mut ws).await;
+		let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		event(&mut ws, json!({"op":8,"d":{"heartbeat_interval":5000}})).await;
+		event(
+			&mut ws,
+			json!({"op":2,"d":{"ssrc":42,"ip":"127.0.0.1","port":udp.local_addr().unwrap().port(),"modes":[MODE]}}),
+		)
+		.await;
+		let mut probe = [0; 74];
+		let (_, client) = udp.recv_from(&mut probe).await.unwrap();
+		probe[..4].copy_from_slice(&[0, 2, 0, 70]);
+		probe[8..17].copy_from_slice(b"127.0.0.1");
+		probe[72..].copy_from_slice(&client.port().to_be_bytes());
+		udp.send_to(&probe, client).await.unwrap();
+		let _ = message(&mut ws).await;
+		event(
+			&mut ws,
+			json!({"op":4,"d":{"mode":MODE,"secret_key":vec![7;32],"dave_protocol_version":0,"video_codec":"H264"}}),
+		)
+		.await;
+		assert_eq!(
+			viewer.await.unwrap(),
+			Err("The stream did not negotiate its required encrypted media mode")
+		);
+	})
+	.await
+	.expect("Stream mode validation test timed out");
+}

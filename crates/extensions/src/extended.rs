@@ -286,7 +286,12 @@ impl QuerySnapshot {
 				text(&item.id, 64)?;
 				text(&item.title, 256)?;
 				for url in [&item.url, &item.preview] {
-					if url.len() > 512 || !url.starts_with("https://") || !url.is_ascii() {
+					if url.len() > 512
+						|| !crate::valid_https_url(url)
+						|| !url.is_ascii() || url
+						.chars()
+						.any(|c| c.is_control() || c.is_ascii_whitespace())
+					{
 						return Err(Error::Invalid);
 					}
 				}

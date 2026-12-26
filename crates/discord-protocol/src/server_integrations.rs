@@ -6,12 +6,21 @@ use model::{
 };
 use serde::Deserialize;
 pub const MAX_WIRE: usize = 2 * 1024 * 1024;
+fn default_true() -> bool {
+	true
+}
+fn null_true<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+	Option::<bool>::deserialize(d).map(|v| v.unwrap_or(true))
+}
 #[derive(Deserialize)]
 struct WireApplication {
 	id: Id,
 	name: String,
+	#[serde(default)]
 	icon: Option<String>,
+	#[serde(default, deserialize_with = "crate::lossy::null_default")]
 	description: String,
+	#[serde(default)]
 	bot: Option<UserDto>,
 }
 #[derive(Deserialize)]
@@ -20,10 +29,15 @@ struct WireIntegration {
 	name: String,
 	#[serde(rename = "type")]
 	kind: String,
+	#[serde(default = "default_true", deserialize_with = "null_true")]
 	enabled: bool,
+	#[serde(default)]
 	user: Option<UserDto>,
+	#[serde(default)]
 	synced_at: Option<Timestamp>,
+	#[serde(default)]
 	role_id: Option<Id>,
+	#[serde(default)]
 	application: Option<WireApplication>,
 }
 impl WireIntegration {
@@ -49,20 +63,28 @@ impl WireIntegration {
 #[derive(Deserialize)]
 struct WireSource {
 	id: Id,
+	#[serde(default)]
 	name: Option<String>,
 }
 #[derive(Deserialize)]
 struct WireWebhook {
 	id: Id,
 	guild_id: Id,
+	#[serde(default)]
 	channel_id: Option<Id>,
 	#[serde(rename = "type")]
 	kind: u8,
+	#[serde(default)]
 	name: Option<String>,
+	#[serde(default)]
 	avatar: Option<String>,
+	#[serde(default)]
 	application_id: Option<Id>,
+	#[serde(default)]
 	user: Option<UserDto>,
+	#[serde(default)]
 	source_guild: Option<WireSource>,
+	#[serde(default)]
 	source_channel: Option<WireSource>,
 	// token and url intentionally have no fields: serde skips them without allocating strings.
 }
@@ -204,6 +226,18 @@ mod tests {
 			assert_eq!(
 				value.application.as_ref().unwrap().bot.as_ref().unwrap().id,
 				Id(6)
+			);
+			let app_integration = json!({"id":"10","name":"BotApp","type":"discord","application":{"id":"11","name":"BotApp","description":null}});
+			let decoded_app =
+				integrations(&serde_json::to_vec(&vec![app_integration]).unwrap(), Id(2)).unwrap();
+			assert!(decoded_app.integrations.as_ref().unwrap()[0].enabled);
+			assert!(
+				decoded_app.integrations.as_ref().unwrap()[0]
+					.application
+					.as_ref()
+					.unwrap()
+					.description
+					.is_empty()
 			);
 			assert!(page.webhooks.is_none());
 			assert!(

@@ -47,9 +47,9 @@ fn capped<'de, D: Deserializer<'de>, T: Deserialize<'de>, const N: usize>(
 #[derive(Deserialize)]
 struct TagDto {
 	id: Id,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "crate::lossy::null_default")]
 	name: String,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "crate::lossy::null_default")]
 	moderated: bool,
 	#[serde(default)]
 	emoji_id: Option<Id>,
@@ -152,21 +152,58 @@ pub(crate) fn tags(
 	(!tags.is_empty()).then(|| Box::new(tags))
 }
 
-/// Channel updates carry whole objects; any tag-bearing field replaces the known tags.
+/// A forum's post defaults as they arrive on a channel update patch.
+#[derive(Default)]
+pub(crate) struct PatchedDefaults {
+	pub reaction: Patch<DefaultReaction>,
+	pub layout: Patch<u8>,
+	pub sort: Patch<u8>,
+	pub tag_setting: Patch<String>,
+}
+impl PatchedDefaults {
+	fn any_present(&self) -> bool {
+		!matches!(self.reaction, Patch::Absent)
+			|| !matches!(self.layout, Patch::Absent)
+			|| !matches!(self.sort, Patch::Absent)
+			|| !matches!(self.tag_setting, Patch::Absent)
+	}
+	fn into_defaults(self) -> Defaults {
+		fn value<T>(patch: Patch<T>) -> Option<T> {
+			match patch {
+				Patch::Value(value) => Some(value),
+				_ => None,
+			}
+		}
+		Defaults {
+			reaction: value(self.reaction),
+			layout: value(self.layout),
+			sort: value(self.sort),
+			tag_setting: value(self.tag_setting),
+		}
+	}
+}
+
+/// Channel updates carry whole objects; any tag- or default-bearing field replaces the known tags.
 pub(crate) fn patched_tags(
 	kind: Patch<u8>,
 	available: Patch<TagList>,
 	applied: Patch<AppliedTags>,
 	flags: &Patch<u64>,
-	defaults: Defaults,
+	defaults: PatchedDefaults,
 ) -> Patch<Box<Tags>> {
 	let Patch::Value(kind) = kind else {
 		return Patch::Absent;
 	};
-	if matches!(available, Patch::Absent)
-		&& matches!(applied, Patch::Absent)
-		&& !matches!(flags, Patch::Value(_))
-	{
+	let relevant = match kind {
+		15 | 16 => {
+			!matches!(available, Patch::Absent)
+				|| defaults.any_present()
+				|| matches!(flags, Patch::Value(flags) if flags & REQUIRE_TAG != 0)
+		}
+		10..=12 => !matches!(applied, Patch::Absent) || matches!(flags, Patch::Value(_)),
+		_ => !matches!(available, Patch::Absent) || !matches!(applied, Patch::Absent),
+	};
+	if !relevant {
 		return Patch::Absent;
 	}
 	fn value<T>(patch: Patch<T>) -> Option<T> {
@@ -179,7 +216,14 @@ pub(crate) fn patched_tags(
 		Patch::Value(flags) => *flags,
 		_ => 0,
 	};
-	tags(kind, value(available), value(applied), flags, defaults).map_or(Patch::Null, Patch::Value)
+	tags(
+		kind,
+		value(available),
+		value(applied),
+		flags,
+		defaults.into_defaults(),
+	)
+	.map_or(Patch::Null, Patch::Value)
 }
 
 fn spoilered_in_content(content: &str, target: &str) -> bool {
@@ -297,22 +341,36 @@ pub const GUILD_MAX_WIRE: usize = 2 * 1024 * 1024;
 pub struct Reply {
 	#[serde(deserialize_with = "crate::search::list::<_,_,25>")]
 	threads: Vec<Thread>,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "crate::lossy::null_default")]
 	has_more: bool,
 	/// Unofficial: the starter message of each listed post, used for its card preview.
 	#[serde(default, deserialize_with = "capped::<_,_,25>")]
 	first_messages: Vec<crate::MessageDto>,
 }
-#[derive(Deserialize)]
 struct Thread {
-	#[serde(flatten)]
 	channel: ChannelDto,
-	#[serde(default)]
 	thread_metadata: Option<Metadata>,
+}
+impl<'de> Deserialize<'de> for Thread {
+	fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+		#[derive(Deserialize)]
+		struct MetaOnly {
+			#[serde(default)]
+			thread_metadata: Option<Metadata>,
+		}
+		let raw = <&'de serde_json::value::RawValue>::deserialize(d)?;
+		let channel =
+			serde_json::from_str::<ChannelDto>(raw.get()).map_err(serde::de::Error::custom)?;
+		let meta = serde_json::from_str::<MetaOnly>(raw.get()).map_err(serde::de::Error::custom)?;
+		Ok(Self {
+			channel,
+			thread_metadata: meta.thread_metadata,
+		})
+	}
 }
 #[derive(Deserialize)]
 struct Metadata {
-	#[serde(default)]
+	#[serde(default, deserialize_with = "crate::lossy::null_default")]
 	archived: bool,
 }
 
@@ -590,5 +648,46 @@ mod tests {
 		let page = reply.into_page(Id(20), Id(10)).unwrap();
 		assert!(page.threads[0].is_pinned());
 		assert!(!page.threads[1].is_pinned());
+
+		// Non-empty recipients must not fail deserialization (no serde flatten conflict).
+		let with_recipients: Reply = crate::decode(
+			&serde_json::to_vec(&json!({
+				"threads": [{
+					"id": "503",
+					"type": 11,
+					"guild_id": "10",
+					"parent_id": "20",
+					"name": "Recipient post",
+					"recipients": [{"id": "9", "username": "alice"}],
+					"thread_metadata": {"archived": null}
+				}],
+				"has_more": null
+			}))
+			.unwrap(),
+		)
+		.unwrap();
+		assert_eq!(
+			with_recipients
+				.into_page(Id(20), Id(10))
+				.unwrap()
+				.threads
+				.len(),
+			1
+		);
+
+		// Forum default updates produce a Tags patch; sparse non-REQUIRE_TAG flag updates do not wipe tags.
+		let default_patch: crate::ChannelPatchDto = crate::decode(
+			br#"{"id":"20","type":15,"default_forum_layout":2,"default_sort_order":1}"#,
+		)
+		.unwrap();
+		let Patch::Value(tags) = default_patch.into_model().tags else {
+			panic!("expected forum default update to emit Tags patch");
+		};
+		assert_eq!(tags.layout, Layout::Gallery);
+		assert_eq!(tags.sort, Sort::Created);
+
+		let sparse_flags: crate::ChannelPatchDto =
+			crate::decode(br#"{"id":"20","type":15,"flags":0}"#).unwrap();
+		assert!(matches!(sparse_flags.into_model().tags, Patch::Absent));
 	}
 }

@@ -485,7 +485,16 @@ impl DiscordApi {
 		channel: Id,
 		action: &Action,
 	) -> Result<Outcome, Failure> {
-		if guild.0 == 0 || channel.0 == 0 || !action.valid() {
+		let guild_level_create = channel == Id(0)
+			&& matches!(
+				action,
+				Action::CreateCategory { .. }
+					| Action::Create {
+						parent: model::Patch::Null,
+						..
+					}
+			);
+		if guild.0 == 0 || (channel.0 == 0 && !guild_level_create) || !action.valid() {
 			return Err(Failure::Protocol);
 		}
 		if let Action::FollowAnnouncement(destination) = action {
@@ -611,35 +620,40 @@ impl DiscordApi {
 			};
 		}
 		let path = format!("/channels/{channel}");
-		let bytes = self
-			.request_limited(Method::GET, &path, None, MAX_CHANNEL_BYTES)
-			.await?;
-		if *action == Action::Reference {
-			return thread_reference_result(&bytes, guild, channel);
-		}
-		if matches!(
-			action,
-			Action::PostLoad
-				| Action::PostFollow(_)
-				| Action::PostArchive(_)
-				| Action::PostLock(_)
-				| Action::PostRename(_)
-				| Action::PostTags(_)
-				| Action::PostAddMember(_)
-				| Action::PostRemoveMember(_)
-				| Action::PostPin(_)
-				| Action::PostMute(_)
-				| Action::PostNotifications(_)
-		) || (matches!(action, Action::Delete)
-			&& serde_json::from_slice::<Value>(&bytes)
-				.ok()
-				.is_some_and(|v| matches!(v["type"].as_u64(), Some(10..=12))))
-		{
-			return self.post_action(guild, channel, action, &bytes).await;
-		}
-		let source = channel_value(&bytes, guild, Some(channel))?;
-		// Validate full overwrite metadata before copying it to a creation request.
-		channel_result(&bytes, guild, Some(channel))?;
+		let (source, bytes) = if guild_level_create {
+			(Value::Null, Vec::new())
+		} else {
+			let bytes = self
+				.request_limited(Method::GET, &path, None, MAX_CHANNEL_BYTES)
+				.await?;
+			if *action == Action::Reference {
+				return thread_reference_result(&bytes, guild, channel);
+			}
+			if matches!(
+				action,
+				Action::PostLoad
+					| Action::PostFollow(_)
+					| Action::PostArchive(_)
+					| Action::PostLock(_)
+					| Action::PostRename(_)
+					| Action::PostTags(_)
+					| Action::PostAddMember(_)
+					| Action::PostRemoveMember(_)
+					| Action::PostPin(_)
+					| Action::PostMute(_)
+					| Action::PostNotifications(_)
+			) || (matches!(action, Action::Delete)
+				&& serde_json::from_slice::<Value>(&bytes)
+					.ok()
+					.is_some_and(|v| matches!(v["type"].as_u64(), Some(10..=12))))
+			{
+				return self.post_action(guild, channel, action, &bytes).await;
+			}
+			let source = channel_value(&bytes, guild, Some(channel))?;
+			// Validate full overwrite metadata before copying it to a creation request.
+			channel_result(&bytes, guild, Some(channel))?;
+			(source, bytes)
+		};
 		if let Action::CreateThread {
 			name,
 			message,
@@ -1930,6 +1944,97 @@ pub(crate) mod tests {
 		}
 		assert!(duplicate_body(&json!({"type":0}), "copy").is_err());
 		assert!(channel_result(&serde_json::to_vec(&json!({"id":"3","guild_id":"2","type":0,"name":"private","permission_overwrites":[{"id":"2","type":0,"allow":"oops","deny":"0"}]})).unwrap(),Id(2),Some(Id(3))).is_err());
+	}
+
+	#[tokio::test]
+	async fn guild_level_create_skips_channel_prefetch_and_rejects_other_id_zero_actions() {
+		let category_resp = json!({
+			"id": "100",
+			"guild_id": "2",
+			"type": 4,
+			"name": "Projects",
+			"permission_overwrites": []
+		});
+		let channel_resp = json!({
+			"id": "101",
+			"guild_id": "2",
+			"type": 0,
+			"name": "lobby",
+			"parent_id": null,
+			"permission_overwrites": []
+		});
+		let (api, captured, server) = crate::community_admin::tests::fixture(vec![
+			("200 OK", category_resp.to_string()),
+			("200 OK", channel_resp.to_string()),
+		])
+		.await;
+
+		let created_category = api
+			.channel_action(
+				Id(2),
+				Id(0),
+				&Action::CreateCategory {
+					name: "Projects".into(),
+				},
+			)
+			.await
+			.unwrap();
+		assert!(matches!(
+			created_category,
+			Outcome::Channel { channel, .. } if channel.id == Id(100) && channel.kind == 4
+		));
+
+		let created_channel = api
+			.channel_action(
+				Id(2),
+				Id(0),
+				&Action::Create {
+					name: "lobby".into(),
+					kind: client_core::channel_actions::CreateKind::Text,
+					parent: model::Patch::Null,
+					overwrites: vec![],
+				},
+			)
+			.await
+			.unwrap();
+		assert!(matches!(
+			created_channel,
+			Outcome::Channel { channel, .. } if channel.id == Id(101) && channel.kind == 0
+		));
+
+		// Non-guild-level actions with channel == Id(0) must be rejected before any HTTP call.
+		for rejected in [
+			Action::Delete,
+			Action::Load,
+			Action::Create {
+				name: "bad".into(),
+				kind: client_core::channel_actions::CreateKind::Text,
+				parent: model::Patch::Absent,
+				overwrites: vec![],
+			},
+			Action::Create {
+				name: "bad".into(),
+				kind: client_core::channel_actions::CreateKind::Text,
+				parent: model::Patch::Value(Id(50)),
+				overwrites: vec![],
+			},
+		] {
+			assert!(matches!(
+				api.channel_action(Id(2), Id(0), &rejected).await,
+				Err(Failure::Protocol)
+			));
+		}
+
+		server.await.unwrap();
+		let requests = captured.lock().unwrap();
+		assert_eq!(requests.len(), 2);
+		assert!(requests[0].0.starts_with("POST /guilds/2/channels "));
+		assert_eq!(requests[0].1, json!({"name": "Projects", "type": 4}));
+		assert!(requests[1].0.starts_with("POST /guilds/2/channels "));
+		assert_eq!(
+			requests[1].1,
+			json!({"name": "lobby", "type": 0, "parent_id": null})
+		);
 	}
 }
 

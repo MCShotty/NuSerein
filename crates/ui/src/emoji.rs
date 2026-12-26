@@ -90,7 +90,27 @@ pub fn enable_lazy(ctx: &Context) {
 	ctx.data_mut(|data| data.insert_temp(egui::Id::unique("twemoji-lazy"), true));
 }
 
-/// Decode once during application creation or lazily on first Unicode emoji use.
+enum LazyAtlas {
+	Pending,
+	Ready(egui::ColorImage),
+	Failed,
+}
+
+fn upload_atlas(ctx: &Context, image: egui::ColorImage) -> TextureHandle {
+	let texture = ctx.load_texture(
+		"Twemoji 17.0.3",
+		image,
+		egui::TextureOptions {
+			mipmap_mode: Some(egui::TextureFilter::Linear),
+			..egui::TextureOptions::LINEAR
+		},
+	);
+	ctx.data_mut(|data| data.insert_temp(egui::Id::unique("twemoji"), texture.clone()));
+	entries();
+	texture
+}
+
+/// Decode once during application creation or synchronously in tests.
 pub fn install(ctx: &Context) -> Result<(), image::ImageError> {
 	if ctx.data(|data| {
 		data.get_temp::<TextureHandle>(egui::Id::unique("twemoji"))
@@ -98,16 +118,7 @@ pub fn install(ctx: &Context) -> Result<(), image::ImageError> {
 	}) {
 		return Ok(());
 	}
-	let texture = ctx.load_texture(
-		"Twemoji 17.0.3",
-		decode_atlas()?,
-		egui::TextureOptions {
-			mipmap_mode: Some(egui::TextureFilter::Linear),
-			..egui::TextureOptions::LINEAR
-		},
-	);
-	ctx.data_mut(|data| data.insert_temp(egui::Id::unique("twemoji"), texture));
-	entries();
+	let _ = upload_atlas(ctx, decode_atlas()?);
 	Ok(())
 }
 
@@ -170,14 +181,47 @@ pub(crate) fn atlas(ctx: &Context) -> Option<egui::load::SizedTexture> {
 	{
 		return Some((&texture).into());
 	}
-	if ctx.data(|data| {
+	if !ctx.data(|data| {
 		data.get_temp::<bool>(egui::Id::unique("twemoji-lazy"))
 			.unwrap_or(false)
-	}) && install(ctx).is_ok()
-	{
-		let texture =
-			ctx.data(|data| data.get_temp::<TextureHandle>(egui::Id::unique("twemoji")))?;
-		return Some((&texture).into());
+	}) {
+		return None;
+	}
+	let pending_id = egui::Id::unique("twemoji-pending");
+	type Slot = std::sync::Arc<std::sync::Mutex<LazyAtlas>>;
+	if let Some(slot) = ctx.data(|data| data.get_temp::<Slot>(pending_id)) {
+		let ready = {
+			let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+			match &*guard {
+				LazyAtlas::Ready(_) => match std::mem::replace(&mut *guard, LazyAtlas::Failed) {
+					LazyAtlas::Ready(image) => Some(image),
+					_ => None,
+				},
+				LazyAtlas::Pending | LazyAtlas::Failed => None,
+			}
+		};
+		if let Some(image) = ready {
+			ctx.data_mut(|data| data.remove::<Slot>(pending_id));
+			let texture = upload_atlas(ctx, image);
+			return Some((&texture).into());
+		}
+		return None;
+	}
+	let slot: Slot = std::sync::Arc::new(std::sync::Mutex::new(LazyAtlas::Pending));
+	ctx.data_mut(|data| data.insert_temp(pending_id, std::sync::Arc::clone(&slot)));
+	let notify = ctx.clone();
+	let spawn = std::thread::Builder::new()
+		.name("serein-twemoji-atlas".into())
+		.spawn(move || {
+			let next = match decode_atlas() {
+				Ok(image) => LazyAtlas::Ready(image),
+				Err(_) => LazyAtlas::Failed,
+			};
+			*slot.lock().unwrap_or_else(|e| e.into_inner()) = next;
+			notify.request_repaint();
+		});
+	if spawn.is_err() {
+		ctx.data_mut(|data| data.remove::<Slot>(pending_id));
 	}
 	None
 }
@@ -248,7 +292,14 @@ mod tests {
 			data.get_temp::<TextureHandle>(egui::Id::unique("twemoji"))
 				.is_none()
 		}));
-		assert!(atlas(&ctx).is_some());
+		// First request schedules background decoding and returns immediately without blocking UI.
+		let mut loaded = atlas(&ctx);
+		let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+		while loaded.is_none() && std::time::Instant::now() < deadline {
+			std::thread::sleep(std::time::Duration::from_millis(5));
+			loaded = atlas(&ctx);
+		}
+		assert!(loaded.is_some());
 		assert!(ctx.data(|data| {
 			data.get_temp::<TextureHandle>(egui::Id::unique("twemoji"))
 				.is_some()

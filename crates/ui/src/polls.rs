@@ -165,6 +165,11 @@ impl Cards {
 				}
 				ui.add_space(8.0);
 				let remaining_ms = poll.expiry.map(|e| (e - now_ms()).max(0));
+				if !ended && let Some(rem) = remaining_ms {
+					let next_secs = if rem <= 60_000 { 1 } else { 30 };
+					ui.ctx()
+						.request_repaint_after(std::time::Duration::from_secs(next_secs));
+				}
 				let footer = if ended {
 					translate(if poll.finalized {
 						"polls-card-final-results"

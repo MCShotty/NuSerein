@@ -59,6 +59,14 @@ impl Playback {
 			self.token = None;
 			return Err(Failure::Expired);
 		}
+		if self
+			.account
+			.as_ref()
+			.is_some_and(|(owner, _)| *owner == user)
+			&& self.retry_at.is_none_or(|at| Instant::now() < at)
+		{
+			return Err(Failure::RateLimited);
+		}
 		let bytes = Zeroizing::new(
 			api.request_limited(
 				Method::GET,
@@ -138,14 +146,13 @@ impl Playback {
 			}
 			StatusCode::TOO_MANY_REQUESTS => {
 				// Invalid or unrepresentable Retry-After halts this poller instead of retrying early.
-				self.retry_at = response
-					.headers()
-					.get("retry-after")
-					.and_then(|v| v.to_str().ok())
-					.and_then(|v| v.parse::<u64>().ok())
-					.and_then(|seconds| {
-						Instant::now().checked_add(Duration::from_secs(seconds.max(15)))
-					});
+				self.retry_at = parse_retry_after(
+					response
+						.headers()
+						.get("retry-after")
+						.and_then(|v| v.to_str().ok()),
+					Instant::now(),
+				);
 				return Err(Failure::RateLimited);
 			}
 			StatusCode::OK => {}
@@ -175,6 +182,16 @@ impl Playback {
 		)
 		.map_err(|_| Failure::ProtocolAt("Spotify playback response is unsupported"))
 	}
+}
+
+fn parse_retry_after(header: Option<&str>, now: Instant) -> Option<Instant> {
+	let seconds = header?
+		.trim()
+		.parse::<f64>()
+		.ok()
+		.filter(|seconds| seconds.is_finite() && (0.0..=86_400.0).contains(seconds))?;
+	let delay = Duration::try_from_secs_f64(seconds.max(15.0)).ok()?;
+	now.checked_add(delay)
 }
 
 fn valid_connection_id(id: &str) -> bool {
@@ -359,5 +376,41 @@ mod tests {
 			assert!(response.ends_with(b"}"));
 		}
 		server.await.unwrap();
+	}
+
+	#[tokio::test]
+	async fn cooldown_skips_discord_connections_and_parses_float_retry_after() {
+		let now = Instant::now();
+		let clamped = parse_retry_after(Some("2.5"), now).unwrap();
+		assert!(clamped >= now + Duration::from_secs(15));
+		let fractional = parse_retry_after(Some("17.5"), now).unwrap();
+		assert!(fractional >= now + Duration::from_millis(17_500));
+		assert!(parse_retry_after(Some("NaN"), now).is_none());
+		assert!(parse_retry_after(None, now).is_none());
+
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let mut api = DiscordApi::new(Arc::new(
+			SessionSecret::from_owner_input("SYNTHETIC_SPOTIFY_COOLDOWN".into()).unwrap(),
+		))
+		.unwrap();
+		api.base = format!("http://{}", listener.local_addr().unwrap());
+		let mut playback = Playback::new().unwrap();
+		playback.account = Some((Id(42), "synthetic_user".into()));
+		playback.retry_at = Some(Instant::now() + Duration::from_secs(60));
+		assert_eq!(
+			playback.poll(&api, Id(42)).await.unwrap_err(),
+			Failure::RateLimited
+		);
+		playback.retry_at = None;
+		assert_eq!(
+			playback.poll(&api, Id(42)).await.unwrap_err(),
+			Failure::RateLimited
+		);
+		assert!(
+			tokio::time::timeout(Duration::from_millis(30), listener.accept())
+				.await
+				.is_err(),
+			"Discord /users/@me/connections must not be polled while Spotify is in cooldown or halted"
+		);
 	}
 }

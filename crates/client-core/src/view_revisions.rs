@@ -66,12 +66,25 @@ impl State {
 	pub(super) fn filter_view_revisions(&mut self, event: &Event) {
 		let guild_message = matches!(event, Event::Message(message)
 		if self.channel(message.channel).is_some_and(|channel| {
+			let transitions_unread = !message.ephemeral
+				&& self
+					.user
+					.as_ref()
+					.is_none_or(|owner| message.author.id != owner.id)
+				&& (self.channel_unread(channel) == Some(false)
+					|| (self.read_state.known()
+						&& self.gateway_connected
+						&& self.can_view(channel.id)
+						&& channel.last_message.is_none()));
 			channel.guild.is_some()
-				// Existing pings reorder active threads; our own messages acknowledge
-				// their conversation. Ordinary text-channel traffic changes neither.
-				&& ((!matches!(channel.kind, 10..=12)
-					&& self.user.as_ref().is_none_or(|owner| message.author.id != owner.id))
-					|| self.mention_count(message.channel) == 0)
+				&& !transitions_unread
+				// Threads reorder on new activity; our own messages acknowledge their
+				// conversation. Ordinary text-channel traffic after unread changes neither.
+				&& !matches!(channel.kind, 10..=12)
+				&& self
+					.user
+					.as_ref()
+					.is_none_or(|owner| message.author.id != owner.id)
 				// An ordinary guild message has no badge work to repeat here.
 				&& ((message.mentions.is_empty()
 					&& !message.mention_everyone
@@ -83,8 +96,19 @@ impl State {
 			Event::Typing(_)
 			| Event::DirectPresence(_)
 			| Event::MemberPresence { .. }
-			| Event::Voice(_)
-			| Event::ReadState(_) => true,
+			| Event::Voice(_) => true,
+			Event::ReadState(read_state) => match read_state {
+				crate::read_state::Event::Snapshot { .. }
+				| crate::read_state::Event::AllAck { .. } => false,
+				crate::read_state::Event::Ack { channel, .. }
+				| crate::read_state::Event::Result { channel, .. } => selected != Some(*channel),
+				crate::read_state::Event::Latest(entries) => {
+					selected.is_none_or(|ch| !entries.iter().any(|(id, _)| *id == ch))
+				}
+				crate::read_state::Event::GuildAck { guild, .. } => selected
+					.and_then(|ch| self.channel(ch))
+					.is_none_or(|ch| ch.guild != Some(*guild)),
+			},
 			Event::Message(message) => {
 				selected != Some(message.channel)
 					&& !self.matches_thread_starter(message.channel, message.id)
