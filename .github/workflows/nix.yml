@@ -46,7 +46,7 @@ on:
         required: false
 
 concurrency:
-  group: nix-test-build-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}-${{ inputs.publish_run_id || inputs.tag || inputs.ref }}
+  group: nix-test-build-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}-${{ github.event.inputs.publish_run_id || inputs.tag || github.event.inputs.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -54,7 +54,9 @@ permissions:
 
 jobs:
   build:
-    if: github.event_name != 'workflow_dispatch' || inputs.publish_run_id == ''
+    if: github.event_name != 'workflow_dispatch' || github.event.inputs.publish_run_id == ''
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -65,7 +67,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ github.event.inputs.ref }}
           persist-credentials: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         if: inputs.release == true
@@ -217,7 +219,7 @@ jobs:
           retention-days: 14
 
   attach:
-    if: github.event_name == 'workflow_dispatch' && inputs.publish_run_id != ''
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.publish_run_id != ''
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -225,7 +227,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      SOURCE_RUN: ${{ inputs.publish_run_id }}
+      SOURCE_RUN: ${{ github.event.inputs.publish_run_id }}
       RELEASE_TAG: ${{ inputs.tag }}
     steps:
       - name: Verify source Nix run succeeded on both platforms
@@ -250,7 +252,7 @@ jobs:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           github-token: ${{ github.token }}
-          run-id: ${{ inputs.publish_run_id }}
+          run-id: ${{ github.event.inputs.publish_run_id }}
           pattern: serein-${{ inputs.tag }}-Nix-*
           path: nix-assets
           merge-multiple: true

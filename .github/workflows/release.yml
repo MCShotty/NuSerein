@@ -296,6 +296,9 @@ jobs:
   nix:
     needs: prepare
     if: needs.prepare.outputs.release == 'true'
+    permissions:
+      contents: write
+      actions: read
     uses: ./.github/workflows/nix.yml
     with:
       release: true
