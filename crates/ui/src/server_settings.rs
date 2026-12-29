@@ -683,6 +683,12 @@ impl MessagingUi {
 			Page::Stickers
 		} else if page == "soundboard" {
 			Page::Soundboard
+		} else if page == "vanity" {
+			Page::VanityUrl
+		} else if page == "widget" {
+			Page::Widget
+		} else if page == "templates" {
+			Page::Templates
 		} else {
 			Page::Emoji
 		};
@@ -721,6 +727,16 @@ impl MessagingUi {
 			self.server_settings.stickers.load(state, guild)
 		} else if page == Page::Soundboard {
 			self.server_settings.sounds.load(state, guild)
+		} else if page == Page::VanityUrl {
+			if state.guild_has_feature(guild, model::GUILD_FEATURE_VANITY_URL) {
+				self.server_settings.extras.load_vanity(state, guild)
+			} else {
+				None
+			}
+		} else if page == Page::Widget {
+			self.server_settings.extras.load_widget(state, guild)
+		} else if page == Page::Templates {
+			self.server_settings.extras.load_templates(state, guild)
 		} else {
 			self.server_settings
 				.admin
@@ -1255,6 +1271,7 @@ impl Editor {
 			commands.push(command);
 		}
 		if self.page == Page::VanityUrl
+			&& state.guild_has_feature(guild, model::GUILD_FEATURE_VANITY_URL)
 			&& let Some(command) = self.extras.load_vanity(state, guild)
 		{
 			commands.push(command);
@@ -1269,7 +1286,7 @@ impl Editor {
 		{
 			commands.push(command);
 		}
-		if self.page == Page::Bans
+		if matches!(self.page, Page::Bans | Page::Moderation)
 			&& let Some(command) = self.moderation.load_bans(state, guild)
 		{
 			commands.push(command);
@@ -1357,7 +1374,7 @@ impl Editor {
 		let roles_bar = self.page == Page::Roles && self.roles.has_changes();
 		let mut compact_navigation = false;
 		let close = dialog::SettingsShell::new("server-settings")
-			.save_bar(settings_bar || roles_bar)
+			.save_bar(settings_bar || roles_bar || self.discard)
 			.allow_escape(!child_overlay)
 			.show(ctx, |ui, region| match region {
 				dialog::ShellRegion::Navigation { compact } => {
@@ -1367,11 +1384,44 @@ impl Editor {
 				dialog::ShellRegion::Body
 					if compact_navigation && !self.navigation_search.trim().is_empty() => {}
 				dialog::ShellRegion::SaveBar => {
-					if settings_bar {
+					if self.discard {
+						let busy = self.write_pending(state);
+						dialog::save_bar_frame(ctx).show(ui, |ui| {
+							if busy {
+								design::notice(
+									ui,
+									design::Level::Info,
+									"server-settings-discard-busy",
+								);
+								ui.add_space(6.0);
+							}
+							if let Some(confirmed) = inline_confirm_gated(
+								ui,
+								!busy,
+								"server-settings-discard-message",
+								"channel-menu-discard-confirm",
+								"channel-menu-discard-keep",
+								true,
+							) {
+								if confirmed {
+									ctx.data_mut(|data| {
+										data.insert_temp(
+											egui::Id::unique(("server-settings-discard", guild)),
+											true,
+										);
+									});
+								} else {
+									self.discard = false;
+								}
+							}
+						});
+					} else if roles_bar && self.page == Page::Roles {
+						dialog::save_bar_frame(ctx)
+							.show(ui, |ui| self.roles.save_bar(ui, state, guild, commands));
+					} else if settings_bar {
 						dialog::save_bar_frame(ctx)
 							.show(ui, |ui| self.save_bar(ui, state, commands));
-					}
-					if roles_bar {
+					} else if roles_bar {
 						dialog::save_bar_frame(ctx)
 							.show(ui, |ui| self.roles.save_bar(ui, state, guild, commands));
 					}
@@ -1419,26 +1469,13 @@ impl Editor {
 				self.close(state);
 			}
 		}
-		if self.discard {
-			let busy = self.write_pending(state);
-			let mut confirmation = dialog::Confirm::new(
-				"discard-server-settings",
-				"channel-menu-discard-title",
-				"server-settings-discard-message",
-			)
-			.danger()
-			.confirm_label("channel-menu-discard-confirm")
-			.cancel_label("channel-menu-discard-keep")
-			.enabled(!busy);
-			if busy {
-				confirmation =
-					confirmation.note(dialog::Level::Info, "server-settings-discard-busy");
-			}
-			match confirmation.show(ctx) {
-				Some(dialog::Choice::Confirmed) => self.close(state),
-				Some(dialog::Choice::Cancelled) => self.discard = false,
-				None => {}
-			}
+		let confirmed_discard = ctx
+			.data_mut(|data| {
+				data.remove_temp::<bool>(egui::Id::unique(("server-settings-discard", guild)))
+			})
+			.unwrap_or(false);
+		if confirmed_discard {
+			self.close(state);
 		}
 		if self.delete {
 			self.delete_dialog(ctx, state, guild, commands);
@@ -1694,11 +1731,16 @@ impl Editor {
 			if section != Some(target.page.section()) {
 				section = Some(target.page.section());
 				ui.add_space(10.0);
-				ui.label(design::eyebrow(
-					ui,
-					crate::i18n::translate_if_key(target.page.section().label()),
-					colors.muted,
-				));
+				ui.label(
+					design::semibold(
+						ui,
+						sentence_case(&crate::i18n::translate_if_key(
+							target.page.section().label(),
+						)),
+						design::FONT_CAPTION,
+					)
+					.color(colors.muted),
+				);
 			}
 			let selected = if search_focused && !self.navigation_search.trim().is_empty() {
 				index == self.navigation_cursor
@@ -1941,15 +1983,9 @@ impl Editor {
 	) {
 		match self.page {
 			Page::Applications | Page::Access => {
-				if self.page == Page::Applications
-					&& Page::Members.allowed(state, guild)
-					&& design::text_action(ui, "server-settings-applications-back-to-members")
-						.clicked() && self.select_page(Page::Members, state)
-				{
-					state.retire_server_admin_read();
-					commands.extend(self.admin.load(state, guild, true));
-					return;
-				}
+				self.access.show_back_to_members =
+					self.page == Page::Applications && Page::Members.allowed(state, guild);
+				self.access.back_to_members_clicked = false;
 				self.access.show(
 					ui,
 					state,
@@ -1961,6 +1997,14 @@ impl Editor {
 					},
 					commands,
 				);
+				if self.page == Page::Applications
+					&& std::mem::take(&mut self.access.back_to_members_clicked)
+					&& self.select_page(Page::Members, state)
+				{
+					state.retire_server_admin_read();
+					commands.extend(self.admin.load(state, guild, true));
+					return;
+				}
 				if self.page == Page::Access
 					&& std::mem::take(&mut self.access.open_safety_requirements)
 					&& !self.shared_changes()
@@ -2038,15 +2082,22 @@ impl Editor {
 				return;
 			}
 			Page::Moderation => {
-				if Page::Members.allowed(state, guild)
-					&& design::text_action(ui, "moderation-search-server-members").clicked()
-					&& self.select_page(Page::Members, state)
-				{
-					state.retire_server_admin_read();
-					commands.extend(self.admin.load(state, guild, true));
-					return;
-				}
 				self.moderation.show(ui, state, guild, avatars, commands);
+				if Page::Members.allowed(state, guild) {
+					ui.add_space(16.0);
+					let clicked = design::card(ui, |ui| {
+						design::button(
+							ui,
+							"moderation-search-server-members",
+							design::ButtonKind::Outline,
+						)
+						.clicked()
+					});
+					if clicked && self.select_page(Page::Members, state) {
+						state.retire_server_admin_read();
+						commands.extend(self.admin.load(state, guild, true));
+					}
+				}
 				return;
 			}
 			Page::AuditLog => {
@@ -2101,24 +2152,6 @@ impl Editor {
 				return;
 			}
 			Page::Emoji | Page::Members => {
-				if self.page == Page::Members && Page::Applications.allowed(state, guild) {
-					let label =
-						Page::Applications.activity_label(state, guild, Page::Applications.label());
-					if design::text_action(
-						ui,
-						label.as_deref().unwrap_or(Page::Applications.label()),
-					)
-					.clicked() && self.select_page(Page::Applications, state)
-					{
-						state.retire_server_admin_read();
-						commands.extend(self.access.load(
-							state,
-							guild,
-							crate::server_access::Page::Applications,
-						));
-						return;
-					}
-				}
 				self.admin.show(
 					ui,
 					state,
@@ -2143,6 +2176,39 @@ impl Editor {
 				return;
 			}
 			Page::Profile | Page::Engagement | Page::Safety => {}
+		}
+		if self.page == Page::Safety {
+			let available = !state.server_admin.pending && (state.demo || state.gateway_connected);
+			design::page_header(
+				ui,
+				"server-settings-page-safety",
+				Some("server-settings-safety-subtitle"),
+				|ui| {
+					if design::button_enabled(
+						ui,
+						available,
+						"server-access-reload",
+						design::ButtonKind::Outline,
+					)
+					.clicked()
+					{
+						if let Some(command) = state.request_server_admin(
+							guild,
+							model::server_admin::Action::Access(
+								model::server_access::Action::Settings,
+							),
+						) {
+							commands.push(command);
+						}
+						if (self.draft.is_none() || state.server_settings.needs_refresh)
+							&& !state.server_settings.pending
+							&& let Some(command) = state.load_server_settings(guild)
+						{
+							commands.push(command);
+						}
+					}
+				},
+			);
 		}
 		if let Some(error) = state.server_settings.error {
 			dialog::notice(ui, dialog::Level::Error, error);
@@ -2438,7 +2504,7 @@ impl Editor {
 							} else {
 								"server-settings-banner-image-upload"
 							},
-							design::ButtonKind::Primary,
+							design::ButtonKind::Outline,
 						)
 					})
 					.inner
@@ -2518,7 +2584,7 @@ impl Editor {
 							} else {
 								"server-settings-splash-upload"
 							},
-							design::ButtonKind::Primary,
+							design::ButtonKind::Outline,
 						)
 					})
 					.inner
@@ -2552,7 +2618,8 @@ impl Editor {
 		ui.add_space(16.0);
 		design::group(ui, "server-settings-profile-form-banner", |ui| {
 			ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
-			let swatch_width = ((ui.available_width() - 32.0) / 5.0).max(20.0);
+			let gap = ui.spacing().item_spacing.x * 4.0;
+			let swatch_width = ((ui.available_width() - gap) / 5.0).max(20.0);
 			for row in BANNER_SWATCHES.chunks(5) {
 				ui.horizontal(|ui| {
 					for &color in row {
@@ -2677,12 +2744,14 @@ impl Editor {
 		ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
 		ui.style_mut().override_font_id = Some(egui::FontId::proportional(13.0));
 		let width = ui.available_width().min(300.0) - 2.0;
+		let inner_width = (width - 32.0).max(40.0);
 		egui::Frame::new()
 			.fill(colors.raised)
 			.stroke(egui::Stroke::new(1.0, colors.border))
 			.corner_radius(16)
 			.show(ui, |ui| {
 				ui.set_width(width);
+				ui.set_max_width(width);
 				let (banner, _) =
 					ui.allocate_exact_size(egui::vec2(width, 125.0), egui::Sense::hover());
 				gradient(ui, banner, draft.banner_color.unwrap_or(0x2153dc), 16);
@@ -2701,7 +2770,8 @@ impl Editor {
 					avatars.paint_guild_banner(ui, draft.guild, hash, banner, 16, state.demo);
 				}
 				egui::Frame::new().inner_margin(16).show(ui, |ui| {
-					ui.set_width(width - 32.0);
+					ui.set_width(inner_width);
+					ui.set_max_width(inner_width);
 					let icon_rect = egui::Rect::from_min_size(
 						egui::pos2(ui.cursor().left(), banner.bottom() - 36.0),
 						egui::Vec2::splat(72.0),
@@ -2728,53 +2798,137 @@ impl Editor {
 					ui.label(design::semibold(ui, &draft.name, 16.0));
 					ui.horizontal_wrapped(|ui| {
 						if let Some(count) = draft.online_count {
-							ui.colored_label(
-								colors.positive,
-								format!(
-									"● {count} {}",
-									crate::i18n::translate("server-settings-preview-online")
-								),
-							);
+							ui.horizontal(|ui| {
+								ui.spacing_mut().item_spacing.x = 5.0;
+								let (dot, _) = ui.allocate_exact_size(
+									egui::Vec2::splat(8.0),
+									egui::Sense::hover(),
+								);
+								ui.painter()
+									.circle_filled(dot.center(), 3.5, colors.positive);
+								ui.colored_label(
+									colors.positive,
+									format!(
+										"{count} {}",
+										crate::i18n::translate("server-settings-preview-online")
+									),
+								);
+							});
 						}
 						if let Some(count) = draft.member_count {
-							ui.weak(format!(
-								"● {count} {}",
-								crate::i18n::translate("server-settings-preview-members")
-							));
+							ui.horizontal(|ui| {
+								ui.spacing_mut().item_spacing.x = 5.0;
+								let (dot, _) = ui.allocate_exact_size(
+									egui::Vec2::splat(8.0),
+									egui::Sense::hover(),
+								);
+								ui.painter().circle_filled(dot.center(), 3.5, colors.muted);
+								ui.weak(format!(
+									"{count} {}",
+									crate::i18n::translate("server-settings-preview-members")
+								));
+							});
 						}
 					});
 					let seconds = ((draft.guild.0 >> 22) + 1_420_070_400_000) / 1000;
-					if let Ok(date) = time::OffsetDateTime::from_unix_timestamp(seconds as i64) {
-						let date = crate::local_time::local(date);
+					if let Some(date) = crate::local_time::discord_timestamp(seconds as i64, b'D') {
 						ui.weak(format!(
-							"{} {} {}",
-							crate::i18n::translate("server-settings-preview-established"),
-							date.month(),
-							date.year()
+							"{} {date}",
+							crate::i18n::translate("server-settings-preview-established")
 						));
 					}
-					ui.horizontal_wrapped(|ui| {
-						for entry in &draft.traits {
-							if !entry.label.is_empty() {
-								ui.add(
-									egui::Button::new(format!(
-										"{}{}{}",
-										entry.emoji.as_deref().unwrap_or(""),
-										if entry.emoji.is_some() { " " } else { "" },
-										entry.label
-									))
-									.wrap()
-									.sense(egui::Sense::hover())
-									.fill(Color32::TRANSPARENT)
-									.stroke(egui::Stroke::new(1.0, colors.border))
-									.corner_radius(20),
-								);
+					struct TraitPill<'a> {
+						image: Option<egui::Image<'static>>,
+						glyph: Option<&'a str>,
+						label: &'a str,
+					}
+					let pill_font = egui::FontId::proportional(13.0);
+					let pill_gap = 6.0;
+					let mut rows: Vec<Vec<TraitPill<'_>>> = Vec::new();
+					let mut row_width = 0.0;
+					for entry in &draft.traits {
+						if entry.label.is_empty() {
+							continue;
+						}
+						let mut image = None;
+						let mut glyph = None;
+						let mut emoji_w = 0.0;
+						if let Some(emoji) = entry.emoji.as_deref().filter(|s| !s.is_empty()) {
+							if let Some(resolved) =
+								crate::emoji_picker::resolve_unicode_image(ui.ctx(), emoji, 15.0)
+							{
+								image = Some(resolved);
+								emoji_w = 20.0;
+							} else if !emoji.is_ascii() {
+								glyph = Some(emoji);
+								emoji_w = ui
+									.painter()
+									.layout_no_wrap(
+										emoji.to_owned(),
+										pill_font.clone(),
+										colors.text,
+									)
+									.size()
+									.x + 5.0;
 							}
 						}
-					});
+						let label_w = ui
+							.painter()
+							.layout_no_wrap(entry.label.clone(), pill_font.clone(), colors.text)
+							.size()
+							.x;
+						let pill_w = (24.0 + emoji_w + label_w).min(inner_width);
+						let pill = TraitPill {
+							image,
+							glyph,
+							label: entry.label.as_str(),
+						};
+						if rows.is_empty()
+							|| (row_width > 0.0 && row_width + pill_gap + pill_w > inner_width)
+						{
+							rows.push(vec![pill]);
+							row_width = pill_w;
+						} else if let Some(current) = rows.last_mut() {
+							row_width += pill_gap + pill_w;
+							current.push(pill);
+						}
+					}
+					let max_pill_inner = (inner_width - 22.0).max(20.0);
+					for row in rows {
+						ui.horizontal(|ui| {
+							ui.spacing_mut().item_spacing.x = pill_gap;
+							for pill in row {
+								egui::Frame::new()
+									.fill(Color32::TRANSPARENT)
+									.stroke(egui::Stroke::new(1.0, colors.border))
+									.corner_radius(20)
+									.inner_margin(egui::Margin::symmetric(10, 4))
+									.show(ui, |ui| {
+										ui.set_max_width(max_pill_inner);
+										ui.horizontal(|ui| {
+											ui.spacing_mut().item_spacing.x = 5.0;
+											if let Some(image) = pill.image {
+												ui.add(
+													image
+														.fit_to_exact_size(egui::Vec2::splat(15.0)),
+												);
+											} else if let Some(glyph) = pill.glyph {
+												ui.label(egui::RichText::new(glyph).size(13.0));
+											}
+											ui.add(
+												egui::Label::new(
+													egui::RichText::new(pill.label).size(13.0),
+												)
+												.wrap(),
+											);
+										});
+									});
+							}
+						});
+					}
 					if !draft.description.is_empty() {
 						ui.add_space(8.0);
-						ui.label(&draft.description);
+						ui.add(egui::Label::new(&draft.description).wrap());
 					}
 				});
 			});
@@ -2839,7 +2993,7 @@ fn icon_buttons(ui: &mut egui::Ui, pending: bool, removable: bool) -> (bool, boo
 				} else {
 					"server-settings-profile-form-change-server-icon"
 				},
-				design::ButtonKind::Primary,
+				design::ButtonKind::Outline,
 			)
 		})
 		.inner
@@ -2865,44 +3019,37 @@ fn banner_swatch(
 	colors: &design::Palette,
 ) {
 	let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 56.0), egui::Sense::click());
-	let selected = draft.banner_color == Some(color);
-	let lift = ui.ctx().animate_bool_with_time(
-		response.id.with("lift"),
-		response.hovered() || response.has_focus(),
-		ui.style().animation_time,
-	);
-	gradient(
-		ui,
-		rect.shrink(2.0 * (1.0 - lift)),
-		color,
+	let selected = draft.banner_color.unwrap_or(BANNER_SWATCHES[0]) == color;
+	let fill = Color32::from_rgb((color >> 16) as u8, (color >> 8) as u8, color as u8);
+	ui.painter().rect_filled(rect, design::RADIUS_CONTROL, fill);
+	let stroke = if selected {
+		egui::Stroke::new(2.0, colors.text_strong)
+	} else if response.has_focus() {
+		egui::Stroke::new(2.0, colors.link)
+	} else if response.hovered() {
+		egui::Stroke::new(1.5, colors.text.gamma_multiply(0.5))
+	} else {
+		egui::Stroke::new(1.0, colors.border.gamma_multiply(0.85))
+	};
+	ui.painter().rect_stroke(
+		rect,
 		design::RADIUS_CONTROL,
+		stroke,
+		egui::StrokeKind::Inside,
 	);
-	if selected || response.has_focus() {
-		ui.painter().rect_stroke(
-			rect.expand(1.0),
-			design::RADIUS_CONTROL + 1,
-			egui::Stroke::new(
-				2.0,
-				if selected {
-					colors.text_strong
-				} else {
-					colors.link
-				},
-			),
-			egui::StrokeKind::Inside,
-		);
-	}
 	if selected {
 		let badge = egui::Rect::from_center_size(
 			rect.right_top() + egui::vec2(-14.0, 14.0),
 			egui::Vec2::splat(18.0),
 		);
 		ui.painter()
-			.circle_filled(badge.center(), 9.0, Color32::from_black_alpha(140));
+			.circle_filled(badge.center(), 9.0, Color32::from_black_alpha(195));
+		ui.painter()
+			.circle_stroke(badge.center(), 9.0, egui::Stroke::new(1.5, Color32::WHITE));
 		crate::icons::paint(
 			ui.painter(),
 			crate::icons::Icon::Check,
-			badge.shrink(3.0),
+			badge.shrink(3.5),
 			Color32::WHITE,
 		);
 	}
@@ -2925,81 +3072,191 @@ fn trait_cell(
 	cell_width: f32,
 	colors: &design::Palette,
 ) {
+	let _ = colors;
 	let filled = !entry.label.is_empty();
-	egui::Frame::new()
-		.fill(colors.base)
-		.stroke(egui::Stroke::new(
-			1.0,
-			if filled {
-				colors.border
-			} else {
-				colors.border.gamma_multiply(0.6)
-			},
-		))
-		.corner_radius(8)
-		.inner_margin(8)
-		.show(ui, |ui| {
-			ui.set_width((cell_width - 18.0).max(60.0));
-			ui.horizontal(|ui| {
-				picker.unicode_button(ui, &mut entry.emoji);
-				ui.add(
-					egui::TextEdit::singleline(&mut entry.label)
-						.align(egui::Align2::LEFT_CENTER)
-						.char_limit(100)
-						.hint_text(crate::i18n::translate(
-							"server-settings-profile-form-trait-name",
-						))
-						.desired_width((cell_width - 90.0).max(24.0))
-						.frame(egui::Frame::NONE),
+	let reserved = 28.0 + 6.0 + if filled { 24.0 } else { 0.0 };
+	let input_w = (cell_width - reserved).clamp(0.0, cell_width);
+	ui.allocate_ui_with_layout(
+		egui::vec2(cell_width, 42.0),
+		egui::Layout::left_to_right(egui::Align::Center),
+		|ui| {
+			ui.spacing_mut().item_spacing.x = 6.0;
+			picker.unicode_button(ui, &mut entry.emoji);
+			let hint = crate::i18n::translate("server-settings-profile-form-trait-name");
+			design::input_width(
+				ui,
+				egui::TextEdit::singleline(&mut entry.label)
+					.align(egui::Align2::LEFT_CENTER)
+					.char_limit(100)
+					.hint_text(hint.clone()),
+				input_w,
+			)
+			.on_hover_text(hint);
+			if filled
+				&& crate::icons::button(
+					ui,
+					crate::icons::Icon::Close,
+					18.0,
+					&crate::i18n::translate("server-settings-profile-form-remove-trait"),
 				)
-				.on_hover_text(crate::i18n::translate(
-					"server-settings-profile-form-trait-name",
-				));
-				if filled
-					&& crate::icons::button(
-						ui,
-						crate::icons::Icon::Close,
-						18.0,
-						&crate::i18n::translate("server-settings-profile-form-remove-trait"),
-					)
-					.clicked()
-				{
-					entry.label.clear();
-					entry.emoji = None;
-				}
-			});
+				.clicked()
+			{
+				entry.label.clear();
+				entry.emoji = None;
+			}
+		},
+	);
+}
+/// Converts ALL-CAPS localized section and table headings into sentence case without modifying
+/// catalog strings shared by other locales.
+pub(crate) fn sentence_case(text: &str) -> String {
+	let mut chars = text.chars();
+	let Some(first) = chars.next() else {
+		return String::new();
+	};
+	let mut out = first.to_uppercase().collect::<String>();
+	for ch in chars {
+		out.extend(ch.to_lowercase());
+	}
+	out
+}
+/// Inline two-step confirmation banner where Confirm reflects `can_confirm` while Cancel/Keep
+/// always stays clickable so users are never trapped during offline/refresh/invalid-reason states.
+pub(crate) fn inline_confirm_gated(
+	ui: &mut egui::Ui,
+	can_confirm: bool,
+	message: &str,
+	confirm_label: &str,
+	cancel_label: &str,
+	danger: bool,
+) -> Option<bool> {
+	let message = crate::i18n::translate_if_key(message);
+	let confirm_text = crate::i18n::translate_if_key(confirm_label);
+	let cancel_text = crate::i18n::translate_if_key(cancel_label);
+	let p = design::palette(ui);
+	let fill = if danger {
+		p.danger.gamma_multiply(0.12)
+	} else {
+		p.raised
+	};
+	let stroke = if danger {
+		egui::Stroke::NONE
+	} else {
+		egui::Stroke::new(1.0, p.border)
+	};
+	let confirm_kind = if danger {
+		design::ButtonKind::Danger
+	} else {
+		design::ButtonKind::Primary
+	};
+	let mut decision = None;
+	egui::Frame::new()
+		.fill(fill)
+		.stroke(stroke)
+		.corner_radius(design::RADIUS_CONTROL)
+		.inner_margin(egui::Margin::symmetric(12, 8))
+		.show(ui, |ui| {
+			let avail_w = ui.available_width().max(1.0);
+			ui.set_width(avail_w);
+			let font = egui::FontId::new(design::FONT_BODY, design::medium_family(ui.ctx()));
+			let confirm_w = (ui
+				.painter()
+				.layout_no_wrap(confirm_text.clone(), font.clone(), p.text)
+				.size()
+				.x + 24.0)
+				.max(60.0);
+			let cancel_w = (ui
+				.painter()
+				.layout_no_wrap(cancel_text.clone(), font, p.text)
+				.size()
+				.x + 24.0)
+				.max(60.0);
+			let actions_w = confirm_w + 8.0 + cancel_w;
+			if avail_w < 420.0 || actions_w + 120.0 > avail_w {
+				ui.vertical(|ui| {
+					ui.spacing_mut().item_spacing.y = 8.0;
+					ui.add(
+						egui::Label::new(
+							egui::RichText::new(&message)
+								.size(design::FONT_BODY)
+								.color(p.text),
+						)
+						.wrap(),
+					);
+					ui.horizontal_wrapped(|ui| {
+						ui.spacing_mut().item_spacing.x = 8.0;
+						if design::compact_button_enabled(
+							ui,
+							can_confirm,
+							&confirm_text,
+							confirm_kind,
+						)
+						.clicked()
+						{
+							decision = Some(true);
+						}
+						if design::compact_button(ui, &cancel_text, design::ButtonKind::Neutral)
+							.clicked()
+						{
+							decision = Some(false);
+						}
+					});
+				});
+			} else {
+				let text_w = (avail_w - actions_w - 12.0).max(40.0);
+				let msg_galley = ui.painter().layout(
+					message.clone(),
+					egui::FontId::proportional(design::FONT_BODY),
+					p.text,
+					text_w,
+				);
+				let row_h = msg_galley.size().y.max(design::COMPACT_BUTTON_HEIGHT);
+				ui.horizontal_top(|ui| {
+					ui.spacing_mut().item_spacing.x = 12.0;
+					let (text_rect, _) =
+						ui.allocate_exact_size(egui::vec2(text_w, row_h), egui::Sense::hover());
+					let text_y = text_rect.center().y - msg_galley.size().y * 0.5;
+					ui.painter()
+						.galley(egui::pos2(text_rect.left(), text_y), msg_galley, p.text);
+					ui.allocate_ui_with_layout(
+						egui::vec2(actions_w, row_h),
+						egui::Layout::right_to_left(egui::Align::Center),
+						|ui| {
+							ui.spacing_mut().item_spacing.x = 8.0;
+							if design::compact_button_enabled(
+								ui,
+								can_confirm,
+								&confirm_text,
+								confirm_kind,
+							)
+							.clicked()
+							{
+								decision = Some(true);
+							}
+							if design::compact_button(ui, &cancel_text, design::ButtonKind::Neutral)
+								.clicked()
+							{
+								decision = Some(false);
+							}
+						},
+					);
+				});
+			}
 		});
+	decision
 }
 fn gradient(ui: &mut egui::Ui, rect: egui::Rect, color: u32, radius: u8) {
-	let top = Color32::from_rgb((color >> 16) as u8, (color >> 8) as u8, color as u8);
-	let bottom = top.lerp_to_gamma(Color32::WHITE, 0.38);
-	ui.painter().rect_filled(rect, radius, top);
-	// Match the profile-card gradient: rounded solid caps and an interpolated middle band.
+	let fill = Color32::from_rgb((color >> 16) as u8, (color >> 8) as u8, color as u8);
 	ui.painter().rect_filled(
-		egui::Rect::from_min_max(
-			egui::pos2(rect.left(), rect.bottom() - f32::from(radius)),
-			rect.right_bottom(),
-		),
+		rect,
 		egui::CornerRadius {
-			nw: 0,
-			ne: 0,
-			sw: radius,
-			se: radius,
+			nw: radius,
+			ne: radius,
+			sw: 0,
+			se: 0,
 		},
-		bottom,
+		fill,
 	);
-	let band = egui::Rect::from_min_max(
-		egui::pos2(rect.left(), rect.top() + f32::from(radius) - 1.0),
-		egui::pos2(rect.right(), rect.bottom() - f32::from(radius) + 1.0),
-	);
-	let mut mesh = egui::Mesh::default();
-	mesh.colored_vertex(band.left_top(), top);
-	mesh.colored_vertex(band.right_top(), top);
-	mesh.colored_vertex(band.left_bottom(), bottom);
-	mesh.colored_vertex(band.right_bottom(), bottom);
-	mesh.add_triangle(0, 1, 2);
-	mesh.add_triangle(1, 3, 2);
-	ui.painter().add(egui::Shape::mesh(mesh));
 }
 /// System message toggles: the flag bit is set when the message is suppressed.
 const SYSTEM_MESSAGES: [(u64, &str); 4] = [
@@ -3009,7 +3266,7 @@ const SYSTEM_MESSAGES: [(u64, &str); 4] = [
 	(2, "server-settings-engagement-system-tips"),
 ];
 /// Controls sit at a fixed width on the right of a [`design::row`].
-const PICKER_WIDTH: f32 = 240.0;
+const PICKER_WIDTH: f32 = design::CONTROL_DROPDOWN_WIDTH;
 
 fn engagement(
 	ui: &mut egui::Ui,
@@ -3017,7 +3274,6 @@ fn engagement(
 	draft: &mut Settings,
 	anchor: &mut Option<&'static str>,
 ) {
-	ui.set_max_width(ui.available_width().min(850.0));
 	design::page_header(
 		ui,
 		"server-settings-engagement-engagement",
@@ -3113,7 +3369,7 @@ fn engagement(
 		design::switch(
 			ui,
 			"server-settings-engagement-boost-bar",
-			Some("server-settings-engagement-boost-bar-help"),
+			None,
 			&mut draft.premium_progress_bar_enabled,
 		);
 	});
@@ -3205,13 +3461,6 @@ fn safety(
 	draft: &mut Settings,
 	anchor: &mut Option<&'static str>,
 ) {
-	ui.set_max_width(ui.available_width().min(850.0));
-	design::page_header(
-		ui,
-		"server-settings-page-safety",
-		Some("server-settings-safety-subtitle"),
-		|_| {},
-	);
 	let community = draft.community();
 	if community {
 		design::notice(
@@ -3271,14 +3520,7 @@ fn safety(
 	);
 	design::card(ui, |ui| {
 		let mut enabled = !draft.raid_alerts_disabled;
-		if design::switch(
-			ui,
-			"server-settings-safety-raid-alerts",
-			Some("server-settings-safety-raid-alerts-help"),
-			&mut enabled,
-		)
-		.changed()
-		{
+		if design::switch(ui, "server-settings-safety-raid-alerts", None, &mut enabled).changed() {
 			draft.raid_alerts_disabled = !enabled;
 		}
 		design::card_divider(ui);
@@ -3505,15 +3747,22 @@ mod navigation_tests {
 		(output, commands)
 	}
 	fn text_position(output: &egui::FullOutput, label: &str) -> egui::Pos2 {
-		output
-			.shapes
-			.iter()
-			.find_map(|shape| match &shape.shape {
+		fn find(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+			match shape {
 				egui::Shape::Text(text) if text.galley.job.text == label => {
 					Some(text.pos + text.galley.size() / 2.0)
 				}
+				egui::Shape::Vec(shapes) => {
+					shapes.iter().rev().find_map(|shape| find(shape, label))
+				}
 				_ => None,
-			})
+			}
+		}
+		output
+			.shapes
+			.iter()
+			.rev()
+			.find_map(|shape| find(&shape.shape, label))
 			.unwrap_or_else(|| panic!("production button {label}"))
 	}
 	fn click(position: egui::Pos2) -> Vec<egui::Event> {
@@ -3542,10 +3791,10 @@ mod navigation_tests {
 		editor.discard = true;
 		let ctx = egui::Context::default();
 		design::apply(&ctx);
+		access_settle(&ctx, &mut editor, &mut state);
 		for _ in 0..3 {
 			let (output, _) = access_frame(&ctx, &mut editor, &mut state, vec![]);
 			for key in [
-				"channel-menu-discard-title",
 				"server-settings-discard-message",
 				"channel-menu-discard-confirm",
 				"channel-menu-discard-keep",
@@ -3858,7 +4107,10 @@ mod navigation_tests {
 					.mfa_level = 1;
 			}
 			let (output, _) = access_frame(&ctx, &mut editor, &mut state, vec![]);
-			let confirm = text_position(&output, "Confirm");
+			let confirm = text_position(
+				&output,
+				&crate::i18n::translate("server-access-require-mfa"),
+			);
 			assert_eq!(
 				ctx.layer_id_at(confirm),
 				Some(egui::LayerId::new(
@@ -4573,5 +4825,147 @@ mod navigation_tests {
 		editor.accept_latest(&state, false);
 		assert_eq!(editor.draft, Some(latest));
 		assert!(!editor.dirty());
+	}
+
+	#[test]
+	fn moderation_auto_loads_bans_once_when_permitted_and_skips_when_not() {
+		let (mut state, guild, mut editor) = fixture();
+		editor.page = Page::Moderation;
+		let ctx = egui::Context::default();
+		design::apply(&ctx);
+		let (output, commands) = access_frame(&ctx, &mut editor, &mut state, vec![]);
+		output.drop_without_applying_deltas();
+		assert!(matches!(
+			commands.as_slice(),
+			[Command::ServerAdmin { guild: target, action, .. }]
+				if *target == guild
+					&& matches!(
+						action.as_ref(),
+						model::server_admin::Action::Moderation(
+							model::moderation::Action::Bans { after: None }
+						)
+					)
+		));
+
+		state.server_admin.pending = false;
+		state.server_admin.guild = Some(guild);
+		state.server_admin.bans = Some(model::moderation::Bans {
+			guild,
+			items: vec![],
+			next: None,
+		});
+		let (output, commands) = access_frame(&ctx, &mut editor, &mut state, vec![]);
+		output.drop_without_applying_deltas();
+		assert!(commands.is_empty());
+
+		state.server_admin.bans = None;
+		state.server_admin.pending = false;
+		state.server_admin.error = None;
+		restrict_settings_to(&mut state, guild, model::permissions::MODERATE_MEMBERS);
+		assert!(Page::Moderation.allowed(&state, guild));
+		assert!(!state.can_view_guild_bans(guild));
+		let (output, commands) = access_frame(&ctx, &mut editor, &mut state, vec![]);
+		output.drop_without_applying_deltas();
+		assert!(commands.is_empty());
+	}
+
+	#[test]
+	fn vanity_url_skips_auto_fetch_without_feature_and_fetches_once_with_it() {
+		let (mut state, guild, mut editor) = fixture();
+		editor.page = Page::VanityUrl;
+		let ctx = egui::Context::default();
+		design::apply(&ctx);
+		assert!(!state.guild_has_feature(guild, model::GUILD_FEATURE_VANITY_URL));
+		let (output, commands) = access_frame(&ctx, &mut editor, &mut state, vec![]);
+		output.drop_without_applying_deltas();
+		assert!(commands.is_empty());
+
+		let mut snapshot = editor.baseline.clone().unwrap();
+		snapshot.features = vec!["VANITY_URL".into()];
+		state.server_settings.snapshot = Some(snapshot);
+		assert!(state.guild_has_feature(guild, model::GUILD_FEATURE_VANITY_URL));
+		let (output, commands) = access_frame(&ctx, &mut editor, &mut state, vec![]);
+		output.drop_without_applying_deltas();
+		assert!(matches!(
+			commands.as_slice(),
+			[Command::ServerAdmin { guild: target, action, .. }]
+				if *target == guild
+					&& matches!(
+						action.as_ref(),
+						model::server_admin::Action::Extras(
+							model::server_extras::Action::LoadVanity
+						)
+					)
+		));
+
+		state.server_admin.pending = false;
+		state.server_admin.guild = Some(guild);
+		state.server_admin.vanity = Some(model::server_extras::VanityUrl {
+			guild,
+			code: None,
+			uses: 0,
+		});
+		let (output, commands) = access_frame(&ctx, &mut editor, &mut state, vec![]);
+		output.drop_without_applying_deltas();
+		assert!(commands.is_empty());
+	}
+
+	#[test]
+	fn safety_page_renders_title_above_reload_without_orphan_button() {
+		let (mut state, guild, mut editor) = fixture();
+		editor.page = Page::Safety;
+		state.server_admin.guild = Some(guild);
+		state.server_admin.access.settings = Some(model::server_access::Settings {
+			guild,
+			owner: state.user.as_ref().unwrap().id,
+			features: vec![],
+			configuration: model::server_access::Configuration::default(),
+			mfa_level: 0,
+			verification_level: 0,
+			content_filter: 0,
+			incident: Some(model::server_access::Incident::default()),
+			raid_detected_at: None,
+			dm_spam_detected_at: None,
+		});
+		let ctx = egui::Context::default();
+		design::apply(&ctx);
+		let mut commands = Vec::new();
+		let output = ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					egui::vec2(820.0, 900.0),
+				)),
+				..Default::default()
+			},
+			|ui| {
+				editor.page_body(
+					ui,
+					&mut state,
+					guild,
+					&mut Avatars::default(),
+					&mut Default::default(),
+					&mut commands,
+				)
+			},
+		);
+		let title = crate::i18n::translate("server-settings-page-safety");
+		let reload = crate::i18n::translate("server-access-reload");
+		let mut texts = Vec::new();
+		for shape in &output.shapes {
+			crate::test_ui::logical_text(&shape.shape, &mut texts);
+		}
+		assert_eq!(
+			texts.iter().filter(|(s, _)| s == &title).count(),
+			1,
+			"Safety Setup header must render exactly once"
+		);
+		let title_pos = text_position(&output, &title);
+		let reload_pos = text_position(&output, &reload);
+		assert!(
+			reload_pos.x > title_pos.x && reload_pos.y >= title_pos.y - 4.0,
+			"expected Reload ({reload_pos:?}) inside header row right of/not above Safety Setup ({title_pos:?})"
+		);
+		output.drop_without_applying_deltas();
 	}
 }

@@ -551,7 +551,7 @@ impl State {
 			Ok(page) => page,
 		};
 		let Some(guild) = guild.filter(|guild| page.valid(parent, *guild)) else {
-			self.posts.error = Some("The service returned unexpected posts");
+			self.posts.error = Some("Could not load forum posts. Try reloading.");
 			return;
 		};
 		for (post, starter) in page.previews {
@@ -754,7 +754,7 @@ impl State {
 			|| post.guild != guild
 			|| post.name.len() > 512
 		{
-			self.posting.error = Some("The service returned an unexpected post");
+			self.posting.error = Some("Could not confirm the new post. Reload to check.");
 			return;
 		}
 		if let Some(existing) = self.channels.iter_mut().find(|c| c.id == post.id) {
@@ -1091,7 +1091,7 @@ mod tests {
 			state.apply_forum_posts(Id(20), request, Ok(foreign));
 			assert_eq!(
 				state.posts.error,
-				Some("The service returned unexpected posts")
+				Some("Could not load forum posts. Try reloading.")
 			);
 			assert!(state.channels.iter().all(|c| c.id != Id(31)));
 			// A failure surfaces once and only a retry clears it.

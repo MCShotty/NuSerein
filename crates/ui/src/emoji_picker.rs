@@ -182,6 +182,52 @@ pub(crate) fn discord_names() -> &'static [(&'static str, &'static str, &'static
 	})
 }
 
+fn discord_shortcode_map() -> &'static std::collections::HashMap<&'static str, &'static str> {
+	static NAMES: OnceLock<std::collections::HashMap<&'static str, &'static str>> = OnceLock::new();
+	NAMES.get_or_init(|| {
+		let mut names = std::collections::HashMap::new();
+		for &(text, primary, aliases) in discord_names() {
+			names.insert(text, text);
+			names.insert(primary, text);
+			for alias in aliases.split(',') {
+				if !alias.is_empty() {
+					names.insert(alias, text);
+				}
+			}
+		}
+		names
+	})
+}
+
+/// Resolve a Discord shortcode (bare or `:wrapped:`) or Unicode emoji to its bundled glyph.
+pub(crate) fn resolve_shortcode(name: &str) -> Option<&'static str> {
+	let trimmed = name.trim_matches(':');
+	if trimmed.is_empty() || trimmed.len() > 128 {
+		return None;
+	}
+	let names = discord_shortcode_map();
+	if let Some(&glyph) = names.get(trimmed) {
+		return Some(glyph);
+	}
+	if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+		let lower = trimmed.to_ascii_lowercase();
+		return names.get(lower.as_str()).copied();
+	}
+	None
+}
+
+/// Resolve a Unicode glyph or bare/`:wrapped:` Discord shortcode to its Twemoji image.
+pub(crate) fn resolve_unicode_image(
+	ctx: &egui::Context,
+	value: &str,
+	size: f32,
+) -> Option<egui::Image<'static>> {
+	let glyph = crate::emoji::lookup(value)
+		.map(|_| value)
+		.or_else(|| resolve_shortcode(value))?;
+	crate::emoji::image(ctx, glyph, size)
+}
+
 pub(crate) fn synced_reaction(state: &State, key: &str) -> Option<model::ReactionEmoji> {
 	if let Ok(id) = key.parse::<u64>() {
 		let (_, emoji) = state.custom_emoji(Id(id))?;
@@ -190,19 +236,7 @@ pub(crate) fn synced_reaction(state: &State, key: &str) -> Option<model::Reactio
 			name: Some(emoji.name.clone()),
 		});
 	}
-	static NAMES: OnceLock<std::collections::HashMap<&'static str, &'static str>> = OnceLock::new();
-	let names = NAMES.get_or_init(|| {
-		let mut names = std::collections::HashMap::new();
-		for &(text, primary, aliases) in discord_names() {
-			names.insert(text, text);
-			names.insert(primary, text);
-			for alias in aliases.split(',') {
-				names.insert(alias, text);
-			}
-		}
-		names
-	});
-	let name = *names.get(key.trim_matches(':'))?;
+	let name = resolve_shortcode(key)?;
 	Some(model::ReactionEmoji {
 		id: None,
 		name: Some(name.into()),
@@ -249,17 +283,65 @@ impl UnicodeCategory {
 		}
 	}
 
-	fn icon(self) -> &'static str {
+	fn paint_icon(self, painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
+		let stroke = egui::Stroke::new((rect.width() * 1.5 / 24.0).max(1.2), color);
+		let c = rect.center();
+		let r = rect.width().min(rect.height()) * 0.36;
 		match self {
-			Self::Smileys => "😀",
-			Self::People => "👋",
-			Self::Nature => "🐵",
-			Self::Food => "🍇",
-			Self::Travel => "🌍",
-			Self::Activities => "🎃",
-			Self::Objects => "👓",
-			Self::Symbols => "🏧",
-			Self::Flags => "🏁",
+			Self::Smileys => crate::icons::paint(painter, crate::icons::Icon::Smile, rect, color),
+			Self::People => crate::icons::paint(painter, crate::icons::Icon::People, rect, color),
+			Self::Travel => crate::icons::paint(painter, crate::icons::Icon::Globe, rect, color),
+			Self::Activities => {
+				crate::icons::paint(painter, crate::icons::Icon::GameController, rect, color)
+			}
+			Self::Objects => {
+				crate::icons::paint(painter, crate::icons::Icon::Bookmark, rect, color)
+			}
+			Self::Symbols => crate::icons::paint(painter, crate::icons::Icon::Hash, rect, color),
+			Self::Nature => {
+				// Crisp geometric leaf matching Phosphor stroke weight.
+				let left = egui::pos2(c.x - r * 0.75, c.y + r * 0.75);
+				let tip = egui::pos2(c.x + r * 0.75, c.y - r * 0.75);
+				painter.add(egui::Shape::closed_line(
+					vec![
+						left,
+						egui::pos2(c.x - r * 0.65, c.y - r * 0.4),
+						tip,
+						egui::pos2(c.x + r * 0.4, c.y + r * 0.65),
+					],
+					stroke,
+				));
+				painter.line_segment([left, egui::pos2(c.x + r * 0.15, c.y - r * 0.15)], stroke);
+			}
+			Self::Food => {
+				// Crisp geometric cup glyph.
+				let rim = egui::Rect::from_min_max(
+					egui::pos2(c.x - r * 0.75, c.y - r * 0.55),
+					egui::pos2(c.x + r * 0.45, c.y + r * 0.75),
+				);
+				painter.rect_stroke(rim, 2.0, stroke, egui::StrokeKind::Middle);
+				let handle = egui::Rect::from_min_max(
+					egui::pos2(rim.right(), c.y - r * 0.25),
+					egui::pos2(c.x + r * 0.85, c.y + r * 0.3),
+				);
+				painter.rect_stroke(handle, 2.0, stroke, egui::StrokeKind::Middle);
+			}
+			Self::Flags => {
+				// Crisp geometric flag glyph.
+				let pole_x = c.x - r * 0.55;
+				painter.line_segment(
+					[
+						egui::pos2(pole_x, c.y - r * 0.8),
+						egui::pos2(pole_x, c.y + r * 0.85),
+					],
+					stroke,
+				);
+				let cloth = egui::Rect::from_min_max(
+					egui::pos2(pole_x, c.y - r * 0.75),
+					egui::pos2(c.x + r * 0.75, c.y + r * 0.1),
+				);
+				painter.rect_stroke(cloth, 1.0, stroke, egui::StrokeKind::Middle);
+			}
 		}
 	}
 
@@ -642,6 +724,7 @@ pub(crate) struct Picker {
 	/// Device preference: resting on the GIF button loads the picker home before it opens.
 	pub preload: bool,
 	stickers: crate::stickers::Browser,
+	scroll: crate::scroll::Session,
 	reaction: Option<(Target, egui::Rect, egui::Id)>,
 	// ponytail: session-only Unicode usage; persist if cross-launch favorites are needed.
 	frequent: Vec<(usize, u32)>,
@@ -678,6 +761,7 @@ impl Default for Picker {
 			hide_nitro_emojis: false,
 			preload: false,
 			stickers: crate::stickers::Browser::default(),
+			scroll: crate::scroll::Session::default(),
 			reaction: None,
 			frequent: Vec::with_capacity(32),
 			open: false,
@@ -723,31 +807,68 @@ impl Picker {
 		selected: &mut Option<String>,
 		removable: bool,
 	) {
+		let mut hover = crate::i18n::translate("emoji-picker-unicode-button-with-choose-emoji");
+		let mut from_icon_button = false;
 		let button = if let Some(image) = selected
 			.as_deref()
-			.and_then(|emoji| crate::emoji::image(ui.ctx(), emoji, 22.0))
+			.and_then(|emoji| resolve_unicode_image(ui.ctx(), emoji, 22.0))
 		{
 			ui.add(
 				egui::Button::image(image)
 					.frame(false)
 					.min_size(egui::Vec2::splat(28.0)),
 			)
-		} else if selected.is_none() {
-			crate::icons::button(
-				ui,
-				crate::icons::Icon::Smile,
-				28.0,
-				&crate::i18n::translate("emoji-picker-unicode-button-with-choose-emoji"),
-			)
+		} else if let Some(value) = selected.as_deref() {
+			let trimmed = value.trim_matches(':');
+			let is_ascii_shortcode = !trimmed.is_empty()
+				&& trimmed
+					.bytes()
+					.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'+');
+			if is_ascii_shortcode {
+				hover = format!(":{trimmed}:");
+				from_icon_button = true;
+				crate::icons::button(ui, crate::icons::Icon::Smile, 28.0, &hover)
+			} else {
+				let (rect, response) =
+					ui.allocate_exact_size(egui::Vec2::splat(28.0), egui::Sense::click());
+				let colors = crate::design::palette(ui);
+				if ui.is_enabled() && response.is_pointer_button_down_on() {
+					ui.painter()
+						.rect_filled(rect, crate::design::RADIUS_CONTROL, colors.selected);
+				} else if ui.is_enabled() && (response.hovered() || response.has_focus()) {
+					ui.painter()
+						.rect_filled(rect, crate::design::RADIUS_CONTROL, colors.hover);
+				}
+				crate::design::focus_outline(ui, &response, crate::design::RADIUS_CONTROL);
+				let mut job = egui::text::LayoutJob::simple_singleline(
+					value.to_owned(),
+					egui::FontId::proportional(16.0),
+					colors.text_strong,
+				);
+				job.wrap = egui::text::TextWrapping {
+					max_width: 24.0,
+					max_rows: 1,
+					break_anywhere: false,
+					overflow_character: Some('…'),
+				};
+				let galley = ui.painter().layout_job(job);
+				let painter = ui.painter().with_clip_rect(rect.shrink(2.0));
+				painter.galley(
+					rect.center() - galley.size() * 0.5,
+					galley,
+					colors.text_strong,
+				);
+				response
+			}
 		} else {
-			ui.add_sized(
-				[28.0, 28.0],
-				egui::Button::new(selected.as_deref().unwrap_or("☺")).frame(false),
-			)
-		}
-		.on_hover_text(crate::i18n::translate(
-			"emoji-picker-unicode-button-with-choose-emoji",
-		));
+			from_icon_button = true;
+			crate::icons::button(ui, crate::icons::Icon::Smile, 28.0, &hover)
+		};
+		let button = if from_icon_button {
+			button
+		} else {
+			button.on_hover_text(&hover)
+		};
 		button.widget_info(|| {
 			egui::WidgetInfo::labeled(
 				egui::Role::Button,
@@ -1352,12 +1473,22 @@ impl Picker {
 				},
 			)
 		} else {
-			// Anchor above the composer with the right edge on the trigger, like a Discord popout.
+			// Anchor above the trigger with the right edge aligned; flip below when above doesn't fit
+			// and below offers more space.
+			let above = trigger.rect.top() - 8.0 - height;
+			let below = trigger.rect.bottom() + 8.0;
+			let space_above = (trigger.rect.top() - 8.0 - bounds.top()).max(0.0);
+			let space_below = (bounds.bottom() - below).max(0.0);
+			let y = if above >= bounds.top() || space_above >= space_below {
+				above.max(bounds.top())
+			} else {
+				below.min((bounds.bottom() - height).max(bounds.top()))
+			};
 			(
 				(trigger.rect.right() - width)
 					.min(bounds.right() - width)
 					.max(bounds.left()),
-				(trigger.rect.top() - 8.0 - height).max(bounds.top()),
+				y,
 			)
 		};
 		let mut selected: Option<Pick> = None;
@@ -1423,13 +1554,16 @@ impl Picker {
 							egui::pos2(rect.left(), tabs_rect.bottom()),
 							egui::vec2(width, SEARCH),
 						);
-						let footer_rect = egui::Rect::from_min_size(
-							egui::pos2(rect.left(), rect.bottom() - FOOTER),
-							egui::vec2(width, FOOTER),
+						let footer_top = (rect.bottom() - FOOTER)
+							.max(search_rect.bottom())
+							.min(rect.bottom());
+						let footer_rect = egui::Rect::from_min_max(
+							egui::pos2(rect.left(), footer_top),
+							egui::pos2(rect.right(), rect.bottom()),
 						);
 						let body_rect = egui::Rect::from_min_max(
-							egui::pos2(rect.left(), search_rect.bottom()),
-							egui::pos2(rect.right(), footer_rect.top()),
+							egui::pos2(rect.left(), search_rect.bottom().min(footer_top)),
+							egui::pos2(rect.right(), footer_top),
 						);
 						let rail_rect = egui::Rect::from_min_max(
 							body_rect.min,
@@ -1518,8 +1652,8 @@ impl Picker {
 											let response = ui
 												.add(
 													egui::Button::new(
-														egui::RichText::new("✦ Super")
-															.size(12.0)
+														egui::RichText::new("Super")
+															.size(crate::design::FONT_CAPTION)
 															.color(if burst {
 																colors.accent_text
 															} else {
@@ -1586,88 +1720,58 @@ impl Picker {
 								}
 								let remove = clearable == Some(true);
 								let search_id = ui.scope_id().with("picker-search");
-								let search_focused = ui.memory(|m| m.has_focus(search_id));
-								egui::Frame::new()
-									.fill(colors.base)
-									.corner_radius(crate::design::RADIUS_CONTROL)
-									.stroke(if search_focused {
-										egui::Stroke::new(2.0, colors.accent)
-									} else {
-										egui::Stroke::new(1.0, colors.border)
+								let (text, hint, label) = if gifs_tab {
+									(
+										&mut self.gif_query,
+										"emoji-picker-search-klipy",
+										"emoji-picker-search-gifs-label",
+									)
+								} else if stickers_tab {
+									(
+										&mut self.stickers.query,
+										"emoji-picker-search-stickers",
+										"emoji-picker-search-stickers-label",
+									)
+								} else {
+									(
+										&mut self.query,
+										"emoji-picker-search-emoji",
+										"emoji-picker-search-emoji-label",
+									)
+								};
+								// New Areas have an invisible sizing pass before they can take focus.
+								// Request before TextEdit runs so the first typed character is retained.
+								if self.focus
+									&& !ui.is_sizing_pass() && ui
+									.ctx()
+									.memory(|memory| memory.allows_interaction(ui.layer_id()))
+								{
+									ui.memory_mut(|memory| memory.request_focus(search_id));
+									self.focus = false;
+								}
+								let search_width = (ui.available_width()
+									- if remove { 38.0 } else { 0.0 })
+								.max(1.0);
+								let search = ui
+									.allocate_ui(egui::vec2(search_width, 36.0), |ui| {
+										crate::design::search_input_with_id(
+											ui, search_id, text, hint,
+										)
 									})
-									.inner_margin(egui::Margin::symmetric(10, 0))
-									.show(ui, |ui| {
-										ui.set_width(
-											(ui.available_width()
-												- if remove { 38.0 } else { 0.0 })
-											.max(1.0),
-										);
-										ui.set_height(30.0);
-										ui.horizontal_centered(|ui| {
-											ui.spacing_mut().item_spacing.x = 8.0;
-											crate::icons::inline(
-												ui,
-												crate::icons::Icon::Search,
-												16.0,
-												if search_focused {
-													colors.text
-												} else {
-													colors.muted
-												},
-											);
-											let (text, hint, label) = if gifs_tab {
-												(
-													&mut self.gif_query,
-													"emoji-picker-search-klipy",
-													"emoji-picker-search-gifs-label",
-												)
-											} else if stickers_tab {
-												(
-													&mut self.stickers.query,
-													"emoji-picker-search-stickers",
-													"emoji-picker-search-stickers-label",
-												)
-											} else {
-												(
-													&mut self.query,
-													"emoji-picker-search-emoji",
-													"emoji-picker-search-emoji-label",
-												)
-											};
-											// New Areas have an invisible sizing pass before they can take focus.
-											// Request before TextEdit runs so the first typed character is retained.
-											if self.focus
-												&& !ui.is_sizing_pass() && ui.ctx().memory(
-												|memory| memory.allows_interaction(ui.layer_id()),
-											) {
-												ui.memory_mut(|memory| {
-													memory.request_focus(search_id)
-												});
-												self.focus = false;
-											}
-											let search = ui.add(
-												egui::TextEdit::singleline(text)
-													.id(search_id)
-													.char_limit(64)
-													.frame(egui::Frame::NONE)
-													.min_size(egui::vec2(0.0, 30.0))
-													.align(egui::Align2::LEFT_CENTER)
-													.hint_text(crate::i18n::translate_if_key(hint))
-													.desired_width(ui.available_width()),
-											);
-											let search = search.accessible_name(
-												crate::i18n::translate_if_key(label),
-											);
-											if search.changed() {
-												if gifs_tab {
-													self.gif_changed_at =
-														Some(ui.input(|i| i.time));
-												} else if !stickers_tab {
-													self.filter();
-												}
-											}
-										});
-									});
+									.inner
+									.accessible_name(crate::i18n::translate_if_key(label));
+								if text.chars().count() > 64 {
+									let end =
+										text.char_indices().nth(64).map_or(text.len(), |(i, _)| i);
+									text.truncate(end);
+								}
+								if search.changed() {
+									if gifs_tab {
+										self.gif_changed_at = Some(ui.input(|i| i.time));
+									} else if !stickers_tab {
+										self.filter();
+									}
+								}
 								if remove
 									&& crate::icons::button(
 										ui,
@@ -1765,12 +1869,17 @@ impl Picker {
 										);
 										self.rail_guild = current_guild;
 									}
-									let rail = egui::ScrollArea::vertical()
-										.id_salt("emoji-server-rail")
-										.scroll_bar_visibility(
-											egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+									let rail = self
+										.scroll
+										.attach(
+											ui,
+											"emoji-server-rail",
+											egui::ScrollArea::vertical()
+												.scroll_bar_visibility(
+													egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+												)
+												.max_height(ui.available_height()),
 										)
-										.max_height(ui.available_height())
 										.show_rows(ui, 32.0, state.guilds.len(), |ui, rows| {
 											for index in rows {
 												let guild = &state.guilds
@@ -1938,16 +2047,15 @@ impl Picker {
 													tab_rect.center(),
 													egui::Vec2::splat(16.0),
 												);
-												let img = crate::emoji::image(
-													ui.ctx(),
-													category.icon(),
-													16.0,
-												);
-												paint_emoji(
-													ui,
+												category.paint_icon(
+													ui.painter(),
 													icon_rect,
-													img.as_ref(),
-													category.icon(),
+													if active || resp.hovered() || resp.has_focus()
+													{
+														colors.text_strong
+													} else {
+														colors.muted
+													},
 												);
 												let resp = resp.on_hover_text(category.label());
 												if resp.clicked() {
@@ -1977,8 +2085,8 @@ impl Picker {
 										egui::Label::new(
 											crate::design::semibold(
 												ui,
-												heading.to_uppercase(),
-												12.0,
+												heading,
+												crate::design::FONT_CAPTION,
 											)
 											.color(colors.muted),
 										)
@@ -2106,16 +2214,21 @@ impl Picker {
 											.color(colors.muted),
 										);
 									}
-									egui::ScrollArea::vertical()
-										.id_salt((
-											"emoji-grid",
-											channel,
-											self.server,
-											self.unicode_category,
-											&self.query,
-										))
-										.max_height(ui.available_height())
-										.auto_shrink([false, false])
+									let grid_id = ui.make_persistent_id((
+										"emoji-grid",
+										channel,
+										self.server,
+										self.unicode_category,
+										&self.query,
+									));
+									self.scroll
+										.attach(
+											ui,
+											grid_id,
+											egui::ScrollArea::vertical()
+												.max_height(ui.available_height())
+												.auto_shrink([false, false]),
+										)
 										.show_rows(
 											ui,
 											CELL,
@@ -2554,6 +2667,7 @@ impl Picker {
 		if !self.open {
 			self.close_gifs(state, commands);
 		}
+		self.scroll.clear_if_unbound(ui.ctx());
 		if selected.is_some() && !shift_multi_insert {
 			trigger.request_focus();
 		}
@@ -2646,7 +2760,7 @@ impl Picker {
 				if let Some(heading) = heading {
 					ui.add_space(4.0);
 					ui.label(
-						crate::design::semibold(ui, heading.to_uppercase(), 12.0)
+						crate::design::semibold(ui, heading, crate::design::FONT_CAPTION)
 							.color(colors.muted),
 					);
 					ui.add_space(8.0);
@@ -2654,11 +2768,13 @@ impl Picker {
 					ui.add_space(4.0);
 				}
 				match mode {
-					GifMode::Home => match gif_home(ui, state, avatars, colors, demo) {
-						Some(Ok(section)) => self.gif_section = section,
-						Some(Err(retry)) => action = Some(retry),
-						None => {}
-					},
+					GifMode::Home => {
+						match gif_home(ui, state, avatars, colors, demo, &mut self.scroll) {
+							Some(Ok(section)) => self.gif_section = section,
+							Some(Err(retry)) => action = Some(retry),
+							None => {}
+						}
+					}
 					GifMode::Favorites => {
 						if state.gifs.favorites.is_empty() {
 							crate::design::empty_state(
@@ -2679,6 +2795,7 @@ impl Picker {
 								colors,
 								demo,
 								hovered,
+								&mut self.scroll,
 							);
 							if grid_action.is_some() {
 								action = grid_action;
@@ -2730,6 +2847,7 @@ impl Picker {
 										colors,
 										demo,
 										hovered,
+										&mut self.scroll,
 									);
 								}
 							}
@@ -2894,6 +3012,7 @@ fn gif_home(
 	avatars: &mut Avatars,
 	colors: &crate::design::Palette,
 	demo: bool,
+	scroll: &mut crate::scroll::Session,
 ) -> Option<Result<GifSection, GifAction>> {
 	let trending = state.gifs.view.as_ref().filter(|view| view.query.is_none());
 	let page = trending.and_then(|view| view.page.as_ref());
@@ -2917,9 +3036,12 @@ fn gif_home(
 	let status_row = failed.is_some() || loading;
 	let tiles_height = rows as f32 * TILE_HEIGHT + (rows.saturating_sub(1)) as f32 * TILE_GAP;
 	let total = tiles_height + 8.0 + if status_row { TILE_GAP + 40.0 } else { 0.0 };
-	egui::ScrollArea::vertical()
-		.id_salt("gif-home")
-		.auto_shrink([false, false])
+	scroll
+		.attach(
+			ui,
+			"gif-home",
+			egui::ScrollArea::vertical().auto_shrink([false, false]),
+		)
 		.show(ui, |ui| {
 			let width = ui.available_width().max(1.0);
 			let column = ((width - TILE_GAP) / 2.0).max(1.0);
@@ -3040,11 +3162,16 @@ fn gif_grid(
 	colors: &crate::design::Palette,
 	demo: bool,
 	hovered: &mut Option<String>,
+	scroll: &mut crate::scroll::Session,
 ) -> Option<GifAction> {
 	let mut action = None;
-	egui::ScrollArea::vertical()
-		.id_salt(("gif-grid", salt))
-		.auto_shrink([false, false])
+	let grid_id = ui.make_persistent_id(("gif-grid", salt));
+	scroll
+		.attach(
+			ui,
+			grid_id,
+			egui::ScrollArea::vertical().auto_shrink([false, false]),
+		)
 		.show(ui, |ui| {
 			let width = ui.available_width().max(1.0);
 			let column = ((width - TILE_GAP) / 2.0).max(1.0);
@@ -4877,6 +5004,51 @@ mod tests {
 			);
 		}
 	}
+
+	#[test]
+	fn resolve_shortcode_maps_discord_names_case_insensitively() {
+		assert_eq!(resolve_shortcode("desktop"), Some("🖥️"));
+		assert_eq!(resolve_shortcode("video_game"), Some("🎮"));
+		assert_eq!(resolve_shortcode("telescope"), Some("🔭"));
+		assert_eq!(resolve_shortcode("mobile_phone"), Some("📱"));
+		assert_eq!(resolve_shortcode("computer"), Some("💻"));
+		assert_eq!(resolve_shortcode("duck"), Some("🦆"));
+		assert_eq!(resolve_shortcode(":desktop:"), Some("🖥️"));
+		assert_eq!(resolve_shortcode("DESKTOP"), Some("🖥️"));
+		assert_eq!(resolve_shortcode("unknown_long_shortcode_name"), None);
+		assert_eq!(resolve_shortcode(""), None);
+		assert_eq!(resolve_shortcode(":::"), None);
+	}
+
+	#[test]
+	fn unicode_button_stays_single_line_for_shortcodes_and_unknown_values() {
+		let ctx = egui::Context::default();
+		crate::design::apply(&ctx);
+		let mut picker = Picker::default();
+		for sample in ["mobile_phone", "unknown_long_shortcode_name", "😀✨🎉🌟🔥"] {
+			let mut selected = Some(sample.to_owned());
+			let mut height = 0.0_f32;
+			let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(36.0, 120.0));
+			let out = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(area),
+					..Default::default()
+				},
+				|ui| {
+					ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
+						picker.unicode_button(ui, &mut selected);
+						height = ui.min_rect().height();
+					});
+				},
+			);
+			out.drop_without_applying_deltas();
+			assert!(
+				height <= 32.0,
+				"unicode_button for {sample:?} wrapped to height {height}px"
+			);
+			assert_eq!(selected.as_deref(), Some(sample));
+		}
+	}
 }
 
 #[cfg(all(debug_assertions, feature = "demo"))]
@@ -4934,7 +5106,14 @@ pub(crate) fn debug_gif_retry(state: &mut State) {
 				},
 				|ui| {
 					let colors = crate::design::palette(ui);
-					picked = gif_home(ui, state, &mut images, &colors, true);
+					picked = gif_home(
+						ui,
+						state,
+						&mut images,
+						&colors,
+						true,
+						&mut crate::scroll::Session::default(),
+					);
 				},
 			);
 			output.textures_delta.clear();

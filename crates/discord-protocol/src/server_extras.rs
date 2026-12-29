@@ -8,12 +8,13 @@ use serde::Deserialize;
 
 pub const MAX_EXTRAS_WIRE: usize = 256 * 1024;
 
+/// Unofficial/unverified live responses may send `uses: null` or omit `uses`.
 #[derive(Deserialize)]
 struct VanityDto {
 	#[serde(default)]
 	code: Option<String>,
 	#[serde(default)]
-	uses: u64,
+	uses: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -59,11 +60,20 @@ pub fn decode_vanity(guild: Id, bytes: &[u8]) -> Result<VanityUrl, DecodeError> 
 	if bytes.len() > MAX_EXTRAS_WIRE {
 		return Err(DecodeError);
 	}
+	// Defensive handling for empty 2xx/204 responses (unofficial/unverified live behavior).
+	if bytes.iter().all(u8::is_ascii_whitespace) {
+		let vanity = VanityUrl {
+			guild,
+			code: None,
+			uses: 0,
+		};
+		return vanity.valid().then_some(vanity).ok_or(DecodeError);
+	}
 	let dto: VanityDto = crate::decode(bytes)?;
 	let vanity = VanityUrl {
 		guild,
 		code: dto.code.filter(|c| !c.is_empty()),
-		uses: dto.uses,
+		uses: dto.uses.unwrap_or(0),
 	};
 	vanity.valid().then_some(vanity).ok_or(DecodeError)
 }
@@ -125,5 +135,31 @@ mod tests {
 		.unwrap();
 		assert_eq!(templates.items.len(), 1);
 		assert_eq!(templates.items[0].code, "2TffvPucqHkN");
+	}
+
+	#[test]
+	fn decodes_null_uses_omitted_uses_mixed_case_and_empty_vanity_bodies() {
+		let null_both = decode_vanity(Id(10), br#"{"code":null,"uses":null}"#).unwrap();
+		assert_eq!(null_both.code, None);
+		assert_eq!(null_both.uses, 0);
+
+		let omitted_uses = decode_vanity(Id(10), br#"{"code":null}"#).unwrap();
+		assert_eq!(omitted_uses.code, None);
+		assert_eq!(omitted_uses.uses, 0);
+
+		let mixed_case = decode_vanity(Id(10), br#"{"code":"MyServer","uses":7}"#).unwrap();
+		assert_eq!(mixed_case.code.as_deref(), Some("MyServer"));
+		assert_eq!(mixed_case.uses, 7);
+
+		let empty = decode_vanity(Id(10), b"").unwrap();
+		assert_eq!(empty.code, None);
+		assert_eq!(empty.uses, 0);
+
+		let whitespace = decode_vanity(Id(10), b"  \r\n").unwrap();
+		assert_eq!(whitespace.code, None);
+		assert_eq!(whitespace.uses, 0);
+
+		assert!(decode_vanity(Id(0), b"").is_err());
+		assert!(decode_vanity(Id(10), br#"{"code":"bad slug","uses":0}"#).is_err());
 	}
 }

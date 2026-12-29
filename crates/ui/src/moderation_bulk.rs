@@ -66,7 +66,8 @@ impl BulkUi {
 					.all(|(_, status)| matches!(status, BanStatus::Banned | BanStatus::Failed))
 			});
 
-		if state.can_manage_guild(guild)
+		if !self.selected.is_empty()
+			&& state.can_manage_guild(guild)
 			&& state.guild_permission(guild, model::permissions::BAN_MEMBERS)
 		{
 			ui.horizontal_wrapped(|ui| {

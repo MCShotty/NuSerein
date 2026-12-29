@@ -27,6 +27,10 @@ pub use crate::design::{Level, hint, input, label, notice};
 pub const RADIUS: u8 = 16;
 /// Horizontal padding of dialog content. The footer strip bleeds back over it.
 pub const PAD: f32 = 20.0;
+/// Standard width for confirmations and compact forms.
+pub const WIDTH_STANDARD: f32 = 440.0;
+/// Wide width for editors, directories, and multi-column dialogs.
+pub const WIDTH_WIDE: f32 = 600.0;
 
 /// Whether a dialog's confirming action is destructive.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
@@ -84,7 +88,7 @@ impl Dialog {
 			subtitle: None,
 			tone: Tone::Neutral,
 			icon: None,
-			width: 440.0,
+			width: WIDTH_STANDARD,
 			dismissable: true,
 		}
 	}
@@ -325,33 +329,66 @@ impl SettingsShell {
 			allow_escape,
 		} = self;
 		let colors = design::palette_for(ctx);
-		let size = ctx.content_rect().size();
-		let width = (size.x - 32.0).clamp(0.0, 1160.0);
-		let height = (size.y - 32.0).max(0.0);
-		let wide = width >= 720.0;
+		let screen = ctx.content_rect();
+		let wide = screen.width() >= 720.0;
 		let mut close = false;
-		let modal = egui::Modal::new(id)
-			.backdrop_color(backdrop(ctx))
-			.frame(frame(ctx))
-			.show(ctx, |ui| {
-				ui.set_width(width);
-				ui.set_height(height);
+		// Full-window opaque workspace sheet (matching Discord desktop's settings layer) so
+		// an unavoidable dialog over Settings never stacks two dark modal backdrops.
+		// Still registers its layer as the modal layer so workspace shortcuts stay blocked.
+		let area_builder = egui::Area::new(id)
+			.kind(egui::UiKind::Modal)
+			.order(egui::Order::Foreground)
+			.fixed_pos(screen.min)
+			.sense(egui::Sense::hover())
+			.interactable(true);
+		let is_top_modal = ctx.memory_mut(|mem| {
+			mem.set_modal_layer(area_builder.layer());
+			mem.top_modal_layer() == Some(area_builder.layer())
+		});
+		let any_popup_open = egui::Popup::is_any_open(ctx);
+		let area = area_builder.show(ctx, |ui| {
+			ui.set_min_size(screen.size());
+			ui.set_max_size(screen.size());
+			let mut blocker = ui.new_child(
+				egui::UiBuilder::new()
+					.sense(egui::Sense::CLICK | egui::Sense::DRAG)
+					.max_rect(screen),
+			);
+			blocker.set_min_size(screen.size());
+			let _ = blocker.response();
+			ui.painter().rect_filled(screen, 0, colors.chat.to_opaque());
+			let inner_width = screen.width().min(1160.0);
+			let inner_rect = egui::Rect::from_center_size(
+				screen.center(),
+				egui::vec2(inner_width, screen.height()),
+			);
+			if wide {
+				let sidebar_right = inner_rect.left() + 232.0;
+				let sidebar_bg = egui::Rect::from_min_max(
+					screen.left_top(),
+					egui::pos2(sidebar_right, screen.bottom()),
+				);
+				ui.painter()
+					.rect_filled(sidebar_bg, 0, colors.sidebar.to_opaque());
+				ui.painter().vline(
+					sidebar_right - 0.5,
+					screen.y_range(),
+					Stroke::new(1.0, colors.border),
+				);
+			}
+			ui.scope_builder(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
+				ui.set_width(inner_width);
+				ui.set_height(screen.height());
 				ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
 				ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
 				if wide {
-					let nav_resp = egui::Panel::left(id.with("navigation"))
+					egui::Panel::left(id.with("navigation"))
 						.exact_size(232.0)
 						.resizable(false)
 						.show_separator_line(false)
 						.frame(
 							egui::Frame::new()
 								.fill(colors.sidebar.to_opaque())
-								.corner_radius(egui::CornerRadius {
-									nw: RADIUS,
-									sw: RADIUS,
-									ne: 0,
-									se: 0,
-								})
 								.inner_margin(egui::Margin::symmetric(12, 24)),
 						)
 						.show(ui, |ui| {
@@ -362,19 +399,18 @@ impl SettingsShell {
 								.auto_shrink([false, false])
 								.show(ui, |ui| add(ui, ShellRegion::Navigation { compact: false }));
 						});
-					ui.painter().vline(
-						nav_resp.response.rect.right() - 0.5,
-						nav_resp.response.rect.y_range(),
-						Stroke::new(1.0, colors.border),
-					);
 				}
 				egui::CentralPanel::default()
-					.frame(egui::Frame::new().inner_margin(egui::Margin {
-						left: if wide { 32 } else { 16 },
-						right: if wide { 64 } else { 16 },
-						top: if wide { 36 } else { 16 },
-						bottom: 24,
-					}))
+					.frame(
+						egui::Frame::new()
+							.fill(colors.chat.to_opaque())
+							.inner_margin(egui::Margin {
+								left: if wide { 32 } else { 16 },
+								right: if wide { 64 } else { 16 },
+								top: if wide { 36 } else { 16 },
+								bottom: 24,
+							}),
+					)
 					.show(ui, |ui| {
 						if wide {
 							let rect = egui::Rect::from_min_size(
@@ -407,15 +443,26 @@ impl SettingsShell {
 								.frame(egui::Frame::NONE)
 								.show_separator_line(false)
 								.resizable(false)
-								.show(ui, |ui| add(ui, ShellRegion::SaveBar));
+								.show(ui, |ui| {
+									let width =
+										ui.available_width().min(design::SETTINGS_CONTENT_WIDTH);
+									ui.set_max_width(width);
+									add(ui, ShellRegion::SaveBar);
+								});
 						}
-						add(ui, ShellRegion::Body);
+						let body_width = ui.available_width().min(design::SETTINGS_CONTENT_WIDTH);
+						ui.scope(|ui| {
+							ui.set_max_width(body_width);
+							add(ui, ShellRegion::Body);
+						});
 					});
 			});
-		close
-			|| modal.backdrop_response.clicked()
-			|| modal.response.should_close()
-			|| (allow_escape && modal.should_close())
+		});
+		let escape_close = allow_escape
+			&& is_top_modal
+			&& !any_popup_open
+			&& ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+		close || area.response.should_close() || escape_close
 	}
 }
 
@@ -427,7 +474,7 @@ pub fn save_bar_frame(ctx: &egui::Context) -> egui::Frame {
 		.stroke(Stroke::new(1.0, colors.border))
 		.corner_radius(design::RADIUS_OVERLAY)
 		.shadow(ctx.style_of(ctx.theme()).visuals.window_shadow)
-		.inner_margin(egui::Margin::symmetric(14, 12))
+		.inner_margin(egui::Margin::symmetric(12, 8))
 		.outer_margin(egui::Margin {
 			left: 0,
 			right: 0,
@@ -448,6 +495,8 @@ pub fn settings_page<R>(
 		.id_salt(id_salt)
 		.auto_shrink([false, false])
 		.show(ui, |ui| {
+			let width = ui.available_width().min(design::SETTINGS_CONTENT_WIDTH);
+			ui.set_max_width(width);
 			fixed_width(ui, |ui| {
 				let inner = add(ui);
 				ui.add_space(24.0);
@@ -479,8 +528,10 @@ pub fn danger_nav_item_with_icon(
 	let label = crate::i18n::translate_if_key(label);
 	let colors = design::palette(ui);
 	let enabled = ui.is_enabled();
-	let (rect, response) =
-		ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::click());
+	let (rect, response) = ui.allocate_exact_size(
+		egui::vec2(ui.available_width(), design::ROW_HEIGHT),
+		egui::Sense::click(),
+	);
 	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, &label));
 	let tint = if enabled {
 		colors.danger
@@ -498,7 +549,7 @@ pub fn danger_nav_item_with_icon(
 	let trailing = if icon.is_some() { 46.0 } else { 24.0 };
 	let mut job = egui::text::LayoutJob::simple_singleline(
 		label.clone(),
-		egui::FontId::new(15.0, design::medium_family(ui.ctx())),
+		egui::FontId::new(design::FONT_CHAT, design::medium_family(ui.ctx())),
 		tint,
 	);
 	job.wrap = egui::text::TextWrapping::truncate_at_width((rect.width() - trailing).max(0.0));
@@ -568,8 +619,11 @@ fn toolbar_header(
 fn header_icon(ui: &mut egui::Ui, tone: Tone, icon: Option<icons::Icon>, colors: &design::Palette) {
 	if tone == Tone::Danger {
 		let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(32.0), egui::Sense::hover());
-		ui.painter()
-			.rect_filled(rect, 8, colors.danger.gamma_multiply(0.16));
+		ui.painter().rect_filled(
+			rect,
+			design::RADIUS_CONTROL,
+			colors.danger.gamma_multiply(0.16),
+		);
 		icons::paint(
 			ui.painter(),
 			icons::Icon::ShieldWarning,
@@ -671,10 +725,19 @@ impl Confirm {
 		title: impl Into<String>,
 		message: impl Into<String>,
 	) -> Self {
+		Self::with_action(id, title, message, "components-field-confirm")
+	}
+	/// Constructs a confirmation dialog with an explicit verb+object confirming button label.
+	pub fn with_action(
+		id: impl std::hash::Hash + std::fmt::Debug,
+		title: impl Into<String>,
+		message: impl Into<String>,
+		confirm_label: impl Into<String>,
+	) -> Self {
 		Self {
-			dialog: Dialog::new(id, title).width(420.0),
+			dialog: Dialog::new(id, title).width(WIDTH_STANDARD),
 			message: message.into(),
-			confirm: "components-field-confirm".to_owned(),
+			confirm: confirm_label.into(),
 			cancel: "dialog-module-cancel".to_owned(),
 			tone: Tone::Neutral,
 			enabled: true,
@@ -724,7 +787,12 @@ impl Confirm {
 			d.content(|ui| {
 				let colors = design::palette(ui);
 				ui.add(
-					egui::Label::new(RichText::new(&message).size(14.0).color(colors.text)).wrap(),
+					egui::Label::new(
+						RichText::new(&message)
+							.size(design::FONT_BODY)
+							.color(colors.text),
+					)
+					.wrap(),
 				);
 				if let Some((level, text)) = &note {
 					ui.add_space(12.0);

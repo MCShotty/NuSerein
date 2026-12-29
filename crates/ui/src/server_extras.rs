@@ -1,5 +1,5 @@
 //! Vanity URL, Server Widget, and Server Templates pages inside Server Settings.
-use crate::{design, dialog};
+use crate::{design, dialog, icons};
 use client_core::{Command, State};
 use model::{
 	Id, server_admin,
@@ -33,9 +33,10 @@ impl ExtrasUi {
 
 	pub fn load_vanity(&mut self, state: &mut State, guild: Id) -> Option<Command> {
 		self.sync_scope(state, guild);
-		if state.server_admin.pending
-			|| state.server_admin.error.is_some()
-			|| (state.server_admin.guild == Some(guild) && state.server_admin.vanity.is_some())
+		if !state.guild_has_feature(guild, model::GUILD_FEATURE_VANITY_URL)
+			|| state.server_admin.pending
+			|| (state.server_admin.guild == Some(guild)
+				&& (state.server_admin.error.is_some() || state.server_admin.vanity.is_some()))
 		{
 			return None;
 		}
@@ -73,20 +74,26 @@ impl ExtrasUi {
 	) {
 		self.sync_scope(state, guild);
 		let pending = state.server_admin.pending;
+		let can_edit = state.can_edit_vanity_url(guild);
+		let snapshot = state
+			.server_admin
+			.vanity
+			.as_ref()
+			.filter(|v| v.guild == guild)
+			.cloned();
 		design::page_header(
 			ui,
 			"server-settings-page-vanity",
 			Some("server-settings-vanity-subtitle"),
 			|ui| {
-				if ui
-					.add_enabled_ui(!pending, |ui| {
-						design::button(
-							ui,
-							"server-invites-show-reload",
-							design::ButtonKind::Outline,
-						)
-					})
-					.inner
+				if can_edit
+					&& (snapshot.is_some() || pending)
+					&& design::button_enabled(
+						ui,
+						!pending,
+						"server-invites-show-reload",
+						design::ButtonKind::Outline,
+					)
 					.clicked() && let Some(cmd) = state
 					.request_server_admin(guild, server_admin::Action::Extras(Action::LoadVanity))
 				{
@@ -94,65 +101,77 @@ impl ExtrasUi {
 				}
 			},
 		);
+		if !can_edit {
+			design::card(ui, |ui| {
+				design::notice(
+					ui,
+					dialog::Level::Info,
+					"server-settings-vanity-tier-notice",
+				);
+			});
+			return;
+		}
 		if let Some(error) = state.server_admin.error {
 			dialog::notice(ui, dialog::Level::Error, error);
 		}
-		let snapshot = state
-			.server_admin
-			.vanity
-			.as_ref()
-			.filter(|v| v.guild == guild)
-			.cloned();
 		if let Some(vanity) = &snapshot
 			&& self.vanity_synced.as_ref() != Some(&vanity.code)
 		{
 			self.vanity_code = vanity.code.clone().unwrap_or_default();
 			self.vanity_synced = Some(vanity.code.clone());
 		}
+		if snapshot.is_none() {
+			design::card(ui, |ui| {
+				if pending {
+					design::skeleton_rows(ui, 2, 40.0, false);
+				} else if design::button_enabled(
+					ui,
+					state.demo || state.gateway_connected,
+					"server-invites-show-reload",
+					design::ButtonKind::Outline,
+				)
+				.clicked() && let Some(cmd) = state
+					.request_server_admin(guild, server_admin::Action::Extras(Action::LoadVanity))
+				{
+					commands.push(cmd);
+				}
+			});
+			return;
+		}
 		if pending {
 			ui.add(design::Busy::new());
 		}
-		let can_edit = state.can_edit_vanity_url(guild);
-		if !can_edit {
-			dialog::notice(
-				ui,
-				dialog::Level::Info,
-				"server-settings-vanity-tier-notice",
-			);
-		}
 		design::card(ui, |ui| {
-			if let Some(vanity) = &snapshot {
+			if let Some(vanity) = &snapshot
+				&& let Some(code) = &vanity.code
+			{
 				let uses = vanity.uses.to_string();
 				ui.label(crate::i18n::translate_args(
 					"server-settings-vanity-uses",
 					&[("uses", &uses)],
 				));
-				if let Some(code) = &vanity.code {
-					let url = format!("https://discord.gg/{code}");
-					ui.horizontal_wrapped(|ui| {
-						ui.monospace(&url);
-						if design::button(
-							ui,
-							"server-settings-copy-link",
-							design::ButtonKind::Outline,
-						)
+				let url = format!("https://discord.gg/{code}");
+				ui.horizontal_wrapped(|ui| {
+					ui.monospace(&url);
+					if design::button(ui, "server-settings-copy-link", design::ButtonKind::Outline)
 						.clicked()
-						{
-							ui.ctx().copy_text(url);
-						}
-					});
-				}
+					{
+						ui.ctx().copy_text(url);
+					}
+				});
 				design::card_divider(ui);
 			}
 			dialog::label(ui, "server-settings-vanity-slug-label");
 			ui.horizontal(|ui| {
 				ui.monospace("discord.gg/");
-				ui.add_enabled(
-					can_edit && !pending,
-					egui::TextEdit::singleline(&mut self.vanity_code)
-						.hint_text("my-server")
-						.char_limit(32),
-				);
+				ui.add_enabled_ui(!pending, |ui| {
+					design::input(
+						ui,
+						egui::TextEdit::singleline(&mut self.vanity_code)
+							.hint_text("my-server")
+							.char_limit(32),
+					);
+				});
 			});
 			let trimmed = self.vanity_code.trim().to_ascii_lowercase();
 			let valid = trimmed.is_empty() || valid_vanity_code(&trimmed);
@@ -161,19 +180,13 @@ impl ExtrasUi {
 			}
 			ui.add_space(6.0);
 			ui.horizontal_wrapped(|ui| {
-				if ui
-					.add_enabled_ui(
-						can_edit && !pending && valid && (state.demo || state.gateway_connected),
-						|ui| {
-							design::button(
-								ui,
-								"server-settings-vanity-save",
-								design::ButtonKind::Primary,
-							)
-						},
-					)
-					.inner
-					.clicked()
+				if design::button_enabled(
+					ui,
+					!pending && valid && (state.demo || state.gateway_connected),
+					"server-settings-vanity-save",
+					design::ButtonKind::Primary,
+				)
+				.clicked()
 				{
 					let code = (!trimmed.is_empty()).then_some(trimmed);
 					if let Some(cmd) = state.request_server_admin(
@@ -184,19 +197,13 @@ impl ExtrasUi {
 					}
 				}
 				if snapshot.as_ref().is_some_and(|v| v.code.is_some())
-					&& ui
-						.add_enabled_ui(
-							can_edit && !pending && (state.demo || state.gateway_connected),
-							|ui| {
-								design::button(
-									ui,
-									"server-settings-vanity-clear",
-									design::ButtonKind::Danger,
-								)
-							},
-						)
-						.inner
-						.clicked() && let Some(cmd) = state.request_server_admin(
+					&& design::button_enabled(
+						ui,
+						!pending && (state.demo || state.gateway_connected),
+						"server-settings-vanity-clear",
+						design::ButtonKind::Danger,
+					)
+					.clicked() && let Some(cmd) = state.request_server_admin(
 					guild,
 					server_admin::Action::Extras(Action::SaveVanity { code: None }),
 				) {
@@ -445,7 +452,14 @@ impl ExtrasUi {
 		ui.add_space(16.0);
 		if let Some(snapshot) = templates {
 			if snapshot.items.is_empty() {
-				dialog::hint(ui, "server-settings-templates-empty");
+				design::card(ui, |ui| {
+					design::empty_state(
+						ui,
+						icons::Icon::FileText,
+						"server-settings-templates-empty",
+						"",
+					);
+				});
 			}
 			for template in &snapshot.items {
 				ui.push_id(&template.code, |ui| {

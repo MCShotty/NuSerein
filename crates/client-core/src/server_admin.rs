@@ -326,10 +326,13 @@ impl State {
 	}
 	/// Leaving a settings destination cancels its read without disturbing saved data or writes.
 	pub fn retire_server_admin_read(&mut self) {
-		if self.server_admin.pending && !self.server_admin.saving {
-			self.server_admin.pending = false;
-			self.server_admin.action = None;
-			self.server_admin.sequence = self.server_admin.sequence.wrapping_add(1);
+		if !self.server_admin.saving {
+			if self.server_admin.pending {
+				self.server_admin.pending = false;
+				self.server_admin.action = None;
+				self.server_admin.sequence = self.server_admin.sequence.wrapping_add(1);
+			}
+			self.server_admin.error = None;
 		}
 	}
 	pub fn can_moderate_voice(
@@ -1521,7 +1524,12 @@ impl State {
 				match (action, result) {
 					(E::LoadVanity, R::Vanity(v)) => v.guild == event.guild && v.valid(),
 					(E::SaveVanity { code }, R::Vanity(v)) => {
-						v.guild == event.guild && v.valid() && v.code == *code
+						v.guild == event.guild
+							&& v.valid() && match (code.as_deref(), v.code.as_deref()) {
+							(Some(expected), Some(actual)) => expected.eq_ignore_ascii_case(actual),
+							(None, None) => true,
+							_ => false,
+						}
 					}
 					(E::LoadWidget, R::Widget(w)) => w.guild == event.guild && w.valid(),
 					(
@@ -2195,6 +2203,74 @@ mod invite_tests {
 		assert!(state.admin_read_scopes().0.iter().all(Option::is_none));
 		state.logout();
 		assert!(state.admin_read_scopes().0.iter().all(Option::is_none));
+	}
+	#[test]
+	fn retire_clears_read_error_but_preserves_save_error_and_vanity_matches_case_insensitively() {
+		let mut state = state();
+		state.server_admin.pending = false;
+		state.server_admin.saving = false;
+		state.server_admin.error = Some("Could not load custom invite link.");
+		state.retire_server_admin_read();
+		assert_eq!(state.server_admin.error, None);
+
+		state.server_admin.pending = true;
+		state.server_admin.saving = true;
+		state.server_admin.error = Some("Save still in flight.");
+		state.retire_server_admin_read();
+		assert!(state.server_admin.pending && state.server_admin.saving);
+		assert_eq!(state.server_admin.error, Some("Save still in flight."));
+
+		state.server_admin.pending = false;
+		state.server_admin.saving = false;
+		state.server_admin.error = None;
+		state.apply(Envelope {
+			generation: state.generation,
+			event: CoreEvent::GuildChanged(model::GuildPatch {
+				id: Id(2),
+				name: model::Patch::Absent,
+				icon: model::Patch::Absent,
+				banner: model::Patch::Absent,
+				boost_count: model::Patch::Absent,
+				boost_tier: model::Patch::Absent,
+				boost_progress_visible: model::Patch::Absent,
+				boost_tier_override: model::Patch::Absent,
+				boost_game_servers: model::Patch::Absent,
+				features_mask: model::Patch::Value(model::GUILD_FEATURE_VANITY_URL),
+				default_message_notifications: model::Patch::Absent,
+			}),
+		});
+		let Command::ServerAdmin { request, .. } = state
+			.request_server_admin(
+				Id(2),
+				Action::Extras(model::server_extras::Action::SaveVanity {
+					code: Some("myserver".into()),
+				}),
+			)
+			.unwrap()
+		else {
+			panic!("vanity save command");
+		};
+		deliver(
+			&mut state,
+			Id(2),
+			request,
+			Ok(Outcome::Extras(model::server_extras::Result::Vanity(
+				model::server_extras::VanityUrl {
+					guild: Id(2),
+					code: Some("MyServer".into()),
+					uses: 3,
+				},
+			))),
+		);
+		assert_eq!(state.server_admin.error, None);
+		assert_eq!(
+			state
+				.server_admin
+				.vanity
+				.as_ref()
+				.and_then(|v| v.code.as_deref()),
+			Some("MyServer")
+		);
 	}
 	#[test]
 	fn roster_is_visible_only_for_the_confirmed_query_and_not_for_role_editor_reads() {

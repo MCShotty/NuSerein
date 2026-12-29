@@ -406,12 +406,15 @@ impl MessagingUi {
 		if !has_entry {
 			ui.add_space(8.0);
 			if list.freshness != Freshness::Fresh {
-				let text = if list.freshness == Freshness::Unavailable {
-					language.text("people-unavailable")
+				if list.freshness == Freshness::Unavailable {
+					ui.label(
+						RichText::new(language.text("people-unavailable"))
+							.small()
+							.color(colors.muted),
+					);
 				} else {
-					language.text("loading-people")
-				};
-				ui.label(RichText::new(text).small().color(colors.muted));
+					design::skeleton_rows(ui, 6, 42.0, true);
+				}
 			} else {
 				ui.label(
 					RichText::new(language.text("no-people"))
@@ -871,10 +874,7 @@ impl MessagingUi {
 							});
 						}
 						None => {
-							ui.allocate_exact_size(
-								egui::vec2(ui.available_width(), 42.0),
-								egui::Sense::hover(),
-							);
+							design::skeleton_rows(ui, 1, 42.0, true);
 						}
 					}
 				}
@@ -1142,13 +1142,6 @@ impl MessagingUi {
 							}
 						}
 					});
-					ui.add_space(6.0);
-					design::search_input(
-						ui,
-						("dm-sidebar-filter", state.generation),
-						&mut self.dm_filter,
-						"sidebar-filter-dms",
-					);
 					ui.add_space(4.0);
 					if !self.channel_preferences_status.is_empty() {
 						ui.colored_label(
@@ -1173,23 +1166,19 @@ impl MessagingUi {
 						state,
 						Some(|this: &mut Self, ui: &mut egui::Ui, state: &mut State| {
 							ui.add_space(if has_banner { 2.0 } else { 8.0 });
-							let members_here = state.selected.is_some_and(|id| {
-								state
-									.channel(id)
-									.is_some_and(|c| c.guild == Some(guild) && c.supports_text())
-									&& state.can_view(id)
-							});
 							let directory = state.server_members_shortcut(guild);
 							ui.vertical(|ui| {
 								ui.spacing_mut().item_spacing.y = 2.0;
-								if sidebar_boost_widget(
-									ui,
-									state,
-									guild,
-									this.boost_overview == Some((state.generation, guild)),
-									&language.text("sidebar-server-boosts"),
-								)
-								.clicked()
+								if let Some(goal) = state.sidebar_boost_goal(guild)
+									&& sidebar_boost_widget(
+										ui,
+										state,
+										guild,
+										goal,
+										this.boost_overview == Some((state.generation, guild)),
+										&language.text("sidebar-server-boosts"),
+									)
+									.clicked()
 								{
 									this.boost_overview = Some((state.generation, guild));
 								}
@@ -1291,23 +1280,6 @@ impl MessagingUi {
 									.clicked()
 								{
 									commands.extend(this.open_member_sidebar(state, guild));
-								}
-								if let Some(channel) = state.selected.filter(|_| members_here)
-									&& sidebar_shortcut_row(
-										ui,
-										(guild, "sidebar-channel-members"),
-										icons::Icon::People,
-										&language.text("sidebar-channel-members"),
-										this.guild_member_view_channel(state).is_some(),
-										None,
-									)
-									.clicked()
-								{
-									this.guild_members_view =
-										Some((state.generation, guild, channel));
-									this.compact_navigation_open = false;
-									state.browse_channels = None;
-									ui.ctx().request_repaint();
 								}
 							});
 							if !state.channel_preferences_known(guild) {
@@ -1427,6 +1399,9 @@ impl MessagingUi {
 						ui.set_width(ui.available_width());
 						ui.horizontal(|ui| {
 							ui.spacing_mut().item_spacing.x = 8.0;
+							let bg_slot = ui.painter().add(egui::Shape::Noop);
+							let mut avatar_rect = None;
+							let mut avatar_hot = false;
 							if let Some(user) = &state.user {
 								let avatar = self.avatars.show(ui, user, 32.0, state.demo);
 								avatar.widget_info(|| {
@@ -1436,7 +1411,8 @@ impl MessagingUi {
 										language.text("profile-and-status"),
 									)
 								});
-								design::focus_outline(ui, &avatar, design::RADIUS_CONTROL);
+								avatar_rect = Some(avatar.rect);
+								avatar_hot = avatar.hovered() || avatar.has_focus();
 								user_menu::show(
 									&avatar,
 									state,
@@ -1537,7 +1513,7 @@ impl MessagingUi {
 															.and_then(name_styles::style),
 														&name,
 														egui::FontId::new(
-															14.0,
+															design::FONT_BODY,
 															design::semibold_family(ui.ctx()),
 														),
 														None,
@@ -1549,7 +1525,7 @@ impl MessagingUi {
 													ui.add(
 														egui::Label::new(
 															RichText::new(&status_text)
-																.size(12.0)
+																.size(design::FONT_CAPTION)
 																.color(colors.muted),
 														)
 														.truncate()
@@ -1570,7 +1546,7 @@ impl MessagingUi {
 														.layout_no_wrap(
 															name.clone(),
 															egui::FontId::new(
-																14.0,
+																design::FONT_BODY,
 																design::semibold_family(ui.ctx()),
 															),
 															colors.text_strong,
@@ -1581,7 +1557,9 @@ impl MessagingUi {
 														.painter()
 														.layout_no_wrap(
 															status_text.clone(),
-															egui::FontId::proportional(12.0),
+															egui::FontId::proportional(
+																design::FONT_CAPTION,
+															),
 															colors.muted,
 														)
 														.size()
@@ -1595,15 +1573,19 @@ impl MessagingUi {
 														);
 														ui.add(
 															egui::Label::new(
-																design::semibold(ui, &name, 13.0)
-																	.color(colors.text_strong),
+																design::semibold(
+																	ui,
+																	&name,
+																	design::FONT_BODY,
+																)
+																.color(colors.text_strong),
 															)
 															.wrap(),
 														);
 														ui.add(
 															egui::Label::new(
 																RichText::new(&status_text)
-																	.size(12.0)
+																	.size(design::FONT_CAPTION)
 																	.color(colors.muted),
 															)
 															.wrap(),
@@ -1612,7 +1594,7 @@ impl MessagingUi {
 														ui.add(
 															egui::Label::new(
 																RichText::new(hint)
-																	.size(11.0)
+																	.size(design::FONT_CAPTION)
 																	.color(colors.muted),
 															)
 															.wrap(),
@@ -1629,11 +1611,36 @@ impl MessagingUi {
 												)
 											});
 											if let Some(avatar) = anchor.take() {
-												design::focus_outline(
-													ui,
-													&identity,
-													design::RADIUS_CONTROL,
-												);
+												let pill = avatar_rect
+													.map_or(identity.rect, |r| {
+														r.union(identity.rect)
+													})
+													.expand(3.0);
+												let hot = avatar_hot
+													|| identity.hovered() || identity
+													.has_focus();
+												if hot {
+													ui.painter().set(
+														bg_slot,
+														egui::Shape::rect_filled(
+															pill,
+															design::RADIUS_CONTROL,
+															design::row_highlight(
+																ui,
+																colors.hover,
+																1.0,
+															),
+														),
+													);
+												}
+												if avatar.has_focus() || identity.has_focus() {
+													ui.painter().rect_stroke(
+														pill,
+														design::RADIUS_CONTROL,
+														egui::Stroke::new(2.0, colors.accent),
+														egui::StrokeKind::Outside,
+													);
+												}
 												anchor = Some(avatar.union(identity));
 											}
 										},
@@ -2044,24 +2051,33 @@ impl MessagingUi {
 							}
 						}
 					}
+					let needs_reload = !state.gateway_connected
+						|| state.freshness != Freshness::Fresh
+						|| state.history_failure.is_some()
+						|| state.history_targeted
+						|| state.history_after.is_some()
+						|| state.status.starts_with("Could not ")
+						|| state.status.starts_with("Original message");
 					let enabled =
 						Self::can_reload_history(state) || Self::can_reconnect_gateway(state);
-					let reload = ui
-						.add_enabled_ui(enabled, |ui| {
-							icons::button(
-								ui,
-								icons::Icon::Reload,
-								32.0,
-								&language.text(if Self::can_reconnect_gateway(state) {
-									"history-reconnect-action"
-								} else {
-									"reload-history"
-								}),
-							)
-						})
-						.inner;
-					if reload.clicked() {
-						self.reload_history(state, commands);
+					if needs_reload {
+						let reload = ui
+							.add_enabled_ui(enabled, |ui| {
+								icons::button(
+									ui,
+									icons::Icon::Reload,
+									32.0,
+									&language.text(if Self::can_reconnect_gateway(state) {
+										"history-reconnect-action"
+									} else {
+										"reload-history"
+									}),
+								)
+							})
+							.inner;
+						if reload.clicked() {
+							self.reload_history(state, commands);
+						}
 					}
 				}
 				if let Some(channel) = state.selected.filter(|_| {
@@ -2587,22 +2603,6 @@ pub(super) fn boost_goal_label(goal: client_core::server_display::BoostGoal) -> 
 	}
 }
 
-pub(super) fn boost_accent(ui: &egui::Ui) -> (egui::Color32, egui::Color32, egui::Color32) {
-	if design::palette(ui).is_dark() {
-		(
-			egui::Color32::from_rgb(0xb4, 0x73, 0xf5),
-			egui::Color32::from_rgb(0xff, 0x73, 0xfa),
-			egui::Color32::from_rgb(0xff, 0x73, 0xfa),
-		)
-	} else {
-		(
-			egui::Color32::from_rgb(0x9b, 0x4d, 0xe0),
-			egui::Color32::from_rgb(0xe0, 0x40, 0xd8),
-			egui::Color32::from_rgb(0x9d, 0x1e, 0x99),
-		)
-	}
-}
-
 /// Top readability gradient behind the white server title over a guild banner.
 fn paint_banner_top_scrim(painter: &egui::Painter, art: egui::Rect, nw_radius: u8) {
 	let height = 64.0_f32.min(art.height());
@@ -2683,61 +2683,12 @@ fn banner_icon_button(
 	response.on_hover_text(label)
 }
 
-fn paint_rounded_horizontal_gradient(
-	painter: &egui::Painter,
-	rect: egui::Rect,
-	left: egui::Color32,
-	right: egui::Color32,
-) {
-	if rect.width() <= 0.5 || rect.height() <= 0.5 {
-		return;
-	}
-	let radius = (rect.height() * 0.5).min(rect.width() * 0.5);
-	let mut outline: Vec<egui::Pos2> = Vec::with_capacity(28);
-	let corners = [
-		(
-			egui::pos2(rect.right() - radius, rect.top() + radius),
-			-90.0_f32,
-		),
-		(
-			egui::pos2(rect.right() - radius, rect.bottom() - radius),
-			0.0,
-		),
-		(
-			egui::pos2(rect.left() + radius, rect.bottom() - radius),
-			90.0,
-		),
-		(egui::pos2(rect.left() + radius, rect.top() + radius), 180.0),
-	];
-	for (center, start) in corners {
-		for step in 0..=6 {
-			let angle = (start + step as f32 * 90.0 / 6.0).to_radians();
-			outline.push(center + egui::vec2(angle.cos(), angle.sin()) * radius);
-		}
-	}
-	let color = |x: f32| {
-		let t = ((x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
-		left.lerp_to_gamma(right, t)
-	};
-	let mut mesh = egui::Mesh::default();
-	mesh.colored_vertex(rect.center(), color(rect.center().x));
-	for point in &outline {
-		mesh.colored_vertex(*point, color(point.x));
-	}
-	let count = outline.len() as u32;
-	for index in 0..count {
-		mesh.add_triangle(0, 1 + index, 1 + (index + 1) % count);
-	}
-	painter.add(egui::Shape::mesh(mesh));
-}
-
-pub(super) fn paint_boost_gradient_bar(
+fn paint_boost_bar(
 	painter: &egui::Painter,
 	rect: egui::Rect,
 	fill: f32,
 	track: egui::Color32,
-	start: egui::Color32,
-	end: egui::Color32,
+	accent: egui::Color32,
 ) {
 	let radius = (rect.height() * 0.5).ceil() as u8;
 	painter.rect_filled(rect, radius, track);
@@ -2747,74 +2698,21 @@ pub(super) fn paint_boost_gradient_bar(
 			.max(rect.height())
 			.min(rect.width());
 		let filled = egui::Rect::from_min_size(rect.min, egui::vec2(width, rect.height()));
-		paint_rounded_horizontal_gradient(painter, filled, start, end);
+		painter.rect_filled(filled, radius, accent);
 	}
 }
 
-fn paint_boost_tier_segments(
-	painter: &egui::Painter,
-	rect: egui::Rect,
-	tier: u8,
-	track: egui::Color32,
-	start: egui::Color32,
-	end: egui::Color32,
-) {
-	const LEVELS: usize = 3;
-	let gap = 3.0;
-	let seg_width = ((rect.width() - gap * (LEVELS - 1) as f32) / LEVELS as f32).max(4.0);
-	let radius = (rect.height() * 0.5).ceil() as u8;
-	for index in 0..LEVELS {
-		let x = rect.left() + index as f32 * (seg_width + gap);
-		let seg = egui::Rect::from_min_size(
-			egui::pos2(x, rect.top()),
-			egui::vec2(seg_width, rect.height()),
-		);
-		if u8::try_from(index + 1).is_ok_and(|level| level <= tier) {
-			let t0 = index as f32 / LEVELS as f32;
-			let t1 = (index + 1) as f32 / LEVELS as f32;
-			paint_rounded_horizontal_gradient(
-				painter,
-				seg,
-				start.lerp_to_gamma(end, t0),
-				start.lerp_to_gamma(end, t1),
-			);
-		} else {
-			painter.rect_filled(seg, radius, track);
-		}
-	}
-}
-
-/// Cohesive Discord-style Server Boosts sidebar widget (replaces the old indented hint row).
+/// Slim, flat Boost Goal strip rendered only when a server has an active Boost Goal.
 fn sidebar_boost_widget(
 	ui: &mut egui::Ui,
 	state: &State,
 	guild: Id,
+	goal: client_core::server_display::BoostGoal,
 	selected: bool,
 	label: &str,
 ) -> egui::Response {
-	let goal = state.sidebar_boost_goal(guild);
-	let count = state.sidebar_boost_count(guild);
-	if goal.is_none() && count.is_none() {
-		return sidebar_shortcut_row(
-			ui,
-			(guild, "sidebar-server-boosts"),
-			icons::Icon::Sparkle,
-			label,
-			selected,
-			None,
-		);
-	}
-	let tier = state.server_boost_tier(guild);
-	let fresh = state.gateway_connected && state.freshness == Freshness::Fresh;
-	let show_goal_bar = goal.is_some();
-	let show_tier_row = !show_goal_bar && tier.is_some();
-	let show_stale_row = !show_goal_bar && !show_tier_row && !fresh;
-	let has_second_row = show_goal_bar || show_tier_row || show_stale_row;
-	let height = if has_second_row { 54.0 } else { 36.0 };
-
 	let colors = design::palette(ui);
-	let (grad_start, grad_end, boost_text) = boost_accent(ui);
-
+	let height = 38.0;
 	let response = ui
 		.push_id((guild, "sidebar-server-boosts"), |ui| {
 			let (rect, response) = ui.allocate_exact_size(
@@ -2825,48 +2723,33 @@ fn sidebar_boost_widget(
 			if hot {
 				ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
 			}
-			let fill = if selected {
-				design::mix(colors.hover, grad_end, 0.12)
-			} else if hot {
-				design::mix(colors.hover, grad_end, 0.08)
-			} else {
-				design::mix(
-					design::mix(colors.sidebar, colors.raised, 0.55),
-					grad_end,
-					0.04,
-				)
-			};
-			let border = if selected {
-				design::mix(colors.border, grad_end, 0.50)
-			} else if hot {
-				design::mix(colors.border, grad_end, 0.35)
-			} else {
-				colors.border.gamma_multiply(0.70)
-			};
 			if selected {
 				design::selection_surface(ui, rect);
-			} else {
-				ui.painter().rect(
+			} else if hot {
+				ui.painter().rect_filled(
 					rect,
 					design::RADIUS_CONTROL,
-					fill,
-					egui::Stroke::new(1.0, border),
-					egui::StrokeKind::Inside,
+					design::row_highlight(ui, colors.hover, 1.0),
 				);
 			}
 			design::focus_outline(ui, &response, design::RADIUS_CONTROL);
 
 			let pad_x = 10.0;
-			let row1_y = if has_second_row {
-				rect.top() + 17.0
-			} else {
-				rect.center().y
-			};
+			let row1_y = rect.top() + 14.0;
 			let icon_rect = egui::Rect::from_center_size(
-				egui::pos2(rect.left() + pad_x + 7.5, row1_y),
-				egui::Vec2::splat(15.0),
+				egui::pos2(rect.left() + pad_x + 7.0, row1_y),
+				egui::Vec2::splat(14.0),
 			);
-			icons::paint(ui.painter(), icons::Icon::Sparkle, icon_rect, boost_text);
+			icons::paint(
+				ui.painter(),
+				icons::Icon::Boost,
+				icon_rect,
+				if selected || hot {
+					colors.text_strong
+				} else {
+					colors.accent
+				},
+			);
 
 			let chevron_size = 12.0;
 			let chevron_rect = egui::Rect::from_center_size(
@@ -2884,42 +2767,25 @@ fn sidebar_boost_widget(
 				},
 			);
 
-			let pill_text = if let Some(goal) = goal {
-				if goal.reached() {
-					goal.count.to_string()
-				} else {
-					format!("{}/{}", goal.count, goal.target)
-				}
+			let count_text = if goal.reached() {
+				goal.count.to_string()
 			} else {
-				count.map(|c| c.to_string()).unwrap_or_default()
+				format!("{}/{}", goal.count, goal.target)
 			};
-			let pill_galley = ui.painter().layout_no_wrap(
-				pill_text,
-				egui::FontId::new(11.5, design::semibold_family(ui.ctx())),
-				boost_text,
+			let count_galley = ui.painter().layout_no_wrap(
+				count_text,
+				design::numeric_font(design::FONT_CAPTION),
+				colors.muted,
 			);
-			let pill_width = (pill_galley.size().x + 12.0).max(24.0);
-			let pill_rect = egui::Rect::from_center_size(
-				egui::pos2(chevron_rect.left() - 5.0 - pill_width * 0.5, row1_y),
-				egui::vec2(pill_width, 18.0),
-			);
-			let pill_fill = if ui.visuals().dark_mode {
-				grad_end.gamma_multiply(0.16)
-			} else {
-				grad_end.gamma_multiply(0.14)
-			};
-			ui.painter().rect_filled(pill_rect, 9, pill_fill);
-			ui.painter().galley(
-				pill_rect.center() - pill_galley.size() * 0.5,
-				pill_galley,
-				boost_text,
-			);
+			let count_x = chevron_rect.left() - 6.0 - count_galley.size().x;
+			let count_pos = egui::pos2(count_x, row1_y - count_galley.size().y * 0.5);
+			ui.painter().galley(count_pos, count_galley, colors.muted);
 
 			let text_left = icon_rect.right() + 7.0;
-			let text_width = (pill_rect.left() - 6.0 - text_left).max(1.0);
+			let text_width = (count_x - 6.0 - text_left).max(1.0);
 			let mut job = egui::text::LayoutJob::simple_singleline(
 				label.to_owned(),
-				egui::FontId::new(13.5, design::semibold_family(ui.ctx())),
+				egui::FontId::new(design::FONT_BODY, design::medium_family(ui.ctx())),
 				colors.text_strong,
 			);
 			job.wrap = egui::text::TextWrapping::truncate_at_width(text_width);
@@ -2930,89 +2796,28 @@ fn sidebar_boost_widget(
 				colors.text_strong,
 			);
 
-			let track = boost_track_color(ui, &colors);
-			if show_goal_bar && let Some(goal) = goal {
-				let bar_rect = egui::Rect::from_min_max(
-					egui::pos2(rect.left() + pad_x, rect.bottom() - 15.0),
-					egui::pos2(rect.right() - pad_x, rect.bottom() - 9.5),
-				);
-				let fill_ratio = if goal.count > 0 {
-					goal.fill().max(0.06)
-				} else {
-					0.0
-				};
-				paint_boost_gradient_bar(
-					ui.painter(),
-					bar_rect,
-					fill_ratio,
-					track,
-					grad_start,
-					grad_end,
-				);
-			} else if show_tier_row && let Some(tier) = tier {
-				let row2_y = rect.bottom() - 13.0;
-				let seg_width = ((rect.width() - pad_x * 2.0) * 0.42).clamp(48.0, 82.0);
-				let seg_rect = egui::Rect::from_center_size(
-					egui::pos2(rect.right() - pad_x - seg_width * 0.5, row2_y),
-					egui::vec2(seg_width, 5.0),
-				);
-				paint_boost_tier_segments(
-					ui.painter(),
-					seg_rect,
-					tier,
-					track,
-					grad_start,
-					grad_end,
-				);
-				let tier_label = crate::i18n::translate_args(
-					"sidebar-boost-tier",
-					&[("tier", &tier.to_string())],
-				);
-				let tier_color = if tier > 0 { colors.text } else { colors.muted };
-				let tier_max = (seg_rect.left() - 8.0 - (rect.left() + pad_x)).max(1.0);
-				let mut tier_job = egui::text::LayoutJob::simple_singleline(
-					tier_label,
-					egui::FontId::new(11.5, design::medium_family(ui.ctx())),
-					tier_color,
-				);
-				tier_job.wrap = egui::text::TextWrapping::truncate_at_width(tier_max);
-				let tier_galley = ui.painter().layout_job(tier_job);
-				ui.painter().galley(
-					egui::pos2(rect.left() + pad_x, row2_y - tier_galley.size().y * 0.5),
-					tier_galley,
-					tier_color,
-				);
-			} else if show_stale_row && let Some(count) = count {
-				let row2_y = rect.bottom() - 13.0;
-				let mut stale_job = egui::text::LayoutJob::simple_singleline(
-					boost_count_label(state, count),
-					egui::FontId::new(11.5, design::medium_family(ui.ctx())),
-					colors.muted,
-				);
-				stale_job.wrap = egui::text::TextWrapping::truncate_at_width(
-					(rect.width() - pad_x * 2.0).max(1.0),
-				);
-				let stale_galley = ui.painter().layout_job(stale_job);
-				ui.painter().galley(
-					egui::pos2(rect.left() + pad_x, row2_y - stale_galley.size().y * 0.5),
-					stale_galley,
-					colors.muted,
-				);
-			}
-
-			design::focus_outline(ui, &response, 8);
+			let bar_rect = egui::Rect::from_min_max(
+				egui::pos2(rect.left() + pad_x, rect.bottom() - 9.0),
+				egui::pos2(rect.right() - pad_x, rect.bottom() - 5.0),
+			);
+			let fill_ratio = if goal.count > 0 {
+				goal.fill().max(0.06)
+			} else {
+				0.0
+			};
+			paint_boost_bar(
+				ui.painter(),
+				bar_rect,
+				fill_ratio,
+				boost_track_color(ui, &colors),
+				colors.accent,
+			);
 			response
 		})
 		.inner;
 
-	let mut summary = if let Some(goal) = goal {
-		boost_goal_label(goal)
-	} else if let Some(count) = count {
-		boost_count_label(state, count)
-	} else {
-		label.to_owned()
-	};
-	if let Some(tier) = tier {
+	let mut summary = boost_goal_label(goal);
+	if let Some(tier) = state.server_boost_tier(guild) {
 		summary.push_str(" · ");
 		summary.push_str(&crate::i18n::translate_args(
 			"sidebar-boost-tier",
@@ -3044,9 +2849,8 @@ pub(super) fn boost_goal_meter(
 	summary: &str,
 ) {
 	let colors = design::palette(ui);
-	let (grad_start, grad_end, _) = boost_accent(ui);
 	let (rect, response) = ui.allocate_exact_size(
-		egui::vec2(ui.available_width().max(1.0), 7.0),
+		egui::vec2(ui.available_width().max(1.0), 6.0),
 		egui::Sense::hover(),
 	);
 	let fill = if goal.count > 0 {
@@ -3054,13 +2858,12 @@ pub(super) fn boost_goal_meter(
 	} else {
 		0.0
 	};
-	paint_boost_gradient_bar(
+	paint_boost_bar(
 		ui.painter(),
 		rect,
 		fill,
 		boost_track_color(ui, &colors),
-		grad_start,
-		grad_end,
+		colors.accent,
 	);
 	response.on_hover_text(summary);
 }

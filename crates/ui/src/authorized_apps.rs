@@ -64,11 +64,52 @@ impl MessagingUi {
 		{
 			commands.push(command);
 		}
-		design::hint(
-			ui,
-			&crate::i18n::translate("authorized-apps-unofficial-hint"),
-		);
-		if state.account_settings.authorized_apps_pending {
+		let pending = state.account_settings.authorized_apps_pending;
+		let mut reload = false;
+		let width = ui.available_width();
+		if width < 400.0 {
+			design::hint(
+				ui,
+				&crate::i18n::translate("authorized-apps-unofficial-hint"),
+			);
+			if design::button_enabled(
+				ui,
+				!pending,
+				&crate::i18n::translate("authorized-apps-reload"),
+				design::ButtonKind::Outline,
+			)
+			.clicked()
+			{
+				reload = true;
+			}
+		} else {
+			ui.horizontal(|ui| {
+				ui.spacing_mut().item_spacing.x = 12.0;
+				ui.allocate_ui_with_layout(
+					vec2((width - 140.0).max(160.0), 0.0),
+					egui::Layout::top_down(egui::Align::Min),
+					|ui| {
+						design::hint(
+							ui,
+							&crate::i18n::translate("authorized-apps-unofficial-hint"),
+						);
+					},
+				);
+				ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+					if design::button_enabled(
+						ui,
+						!pending,
+						&crate::i18n::translate("authorized-apps-reload"),
+						design::ButtonKind::Outline,
+					)
+					.clicked()
+					{
+						reload = true;
+					}
+				});
+			});
+		}
+		if pending {
 			ui.horizontal(|ui| {
 				ui.add(design::Busy::new().size(14.0));
 				ui.label(crate::i18n::translate(
@@ -83,15 +124,16 @@ impl MessagingUi {
 		if let Some(error) = state.account_settings.authorized_apps_error {
 			design::notice(ui, design::Level::Error, error);
 		}
-		if !state.account_settings.authorized_apps_pending
-			&& design::text_action(ui, &crate::i18n::translate("authorized-apps-reload")).clicked()
-		{
+		if reload && let Some(command) = state.request_authorized_apps() {
 			self.settings.authorized_apps.confirm_revoke = None;
-			if let Some(command) = state.request_authorized_apps() {
-				commands.push(command);
-			}
+			commands.push(command);
 		}
 		let Some(apps) = state.account_settings.authorized_apps.clone() else {
+			if pending {
+				design::card(ui, |ui| {
+					design::skeleton_rows(ui, 3, 64.0, true);
+				});
+			}
 			return;
 		};
 		if apps.items.is_empty() {
@@ -104,7 +146,6 @@ impl MessagingUi {
 			return;
 		}
 		let colors = design::palette(ui);
-		let pending = state.account_settings.authorized_apps_pending;
 		let mut revoke_target = None;
 		for app in &apps.items {
 			design::card(ui, |ui| {
@@ -123,73 +164,49 @@ impl MessagingUi {
 					}
 					ui.vertical(|ui| {
 						ui.set_width(ui.available_width());
+						let confirming =
+							self.settings.authorized_apps.confirm_revoke == Some(app.id);
 						ui.horizontal_wrapped(|ui| {
 							ui.label(
 								design::semibold(ui, &app.name, 15.0).color(colors.text_strong),
 							);
-							ui.with_layout(
-								egui::Layout::right_to_left(egui::Align::Center),
-								|ui| {
-									let confirming = self.settings.authorized_apps.confirm_revoke
-										== Some(app.id);
-									if confirming {
-										if ui
-											.add_enabled(
-												!pending,
-												egui::Button::new(
-													RichText::new(crate::i18n::translate(
-														"authorized-apps-deauthorize-confirm",
-													))
-													.color(egui::Color32::WHITE),
-												)
-												.fill(colors.danger_fill())
-												.corner_radius(6),
-											)
-											.clicked()
-										{
-											revoke_target = Some(app.id);
-											self.settings.authorized_apps.confirm_revoke = None;
-										}
-										if design::text_action(
+							if !confirming {
+								ui.with_layout(
+									egui::Layout::right_to_left(egui::Align::Center),
+									|ui| {
+										if design::button_enabled(
 											ui,
-											&crate::i18n::translate(
-												"authorized-apps-deauthorize-cancel",
-											),
+											!pending,
+											&crate::i18n::translate("authorized-apps-deauthorize"),
+											design::ButtonKind::Danger,
 										)
 										.clicked()
 										{
-											self.settings.authorized_apps.confirm_revoke = None;
+											self.settings.authorized_apps.confirm_revoke =
+												Some(app.id);
 										}
-									} else if ui
-										.add_enabled(
-											!pending,
-											egui::Button::new(
-												RichText::new(crate::i18n::translate(
-													"authorized-apps-deauthorize",
-												))
-												.color(colors.danger),
-											)
-											.fill(colors.base)
-											.stroke(egui::Stroke::new(1.0, colors.danger))
-											.corner_radius(6),
-										)
-										.clicked()
-									{
-										self.settings.authorized_apps.confirm_revoke = Some(app.id);
-									}
-								},
-							);
+									},
+								);
+							}
 						});
-						if self.settings.authorized_apps.confirm_revoke == Some(app.id) {
-							ui.add_space(4.0);
-							ui.label(
-								RichText::new(crate::i18n::translate_args(
+						if confirming {
+							ui.add_space(6.0);
+							if let Some(confirmed) = crate::server_settings::inline_confirm_gated(
+								ui,
+								!pending,
+								&crate::i18n::translate_args(
 									"authorized-apps-deauthorize-prompt",
 									&[("name", &app.name)],
-								))
-								.size(12.0)
-								.color(colors.warning),
-							);
+								),
+								"authorized-apps-deauthorize-confirm",
+								"authorized-apps-deauthorize-cancel",
+								true,
+							) {
+								if confirmed && !pending {
+									revoke_target = Some(app.id);
+								}
+								self.settings.authorized_apps.confirm_revoke = None;
+							}
 						}
 						if !app.description.trim().is_empty() {
 							ui.add_space(4.0);
@@ -216,12 +233,13 @@ impl MessagingUi {
 									let label = scope_label(scope);
 									egui::Frame::new()
 										.fill(colors.base)
-										.stroke(egui::Stroke::new(1.0, colors.border))
-										.corner_radius(10)
+										.corner_radius(design::RADIUS_MICRO)
 										.inner_margin(egui::Margin::symmetric(8, 3))
 										.show(ui, |ui| {
 											ui.label(
-												RichText::new(label).size(12.0).color(colors.text),
+												RichText::new(label)
+													.size(design::FONT_CAPTION)
+													.color(colors.text),
 											);
 										})
 										.response

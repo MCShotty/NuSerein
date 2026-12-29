@@ -117,32 +117,50 @@ impl ThreadCreateUi {
 		} else {
 			"thread-create-show-everyone-who-can-see-this-channel-can-see-the-thread"
 		}))
-		.width(420.0)
+		.width(440.0)
 		.show(ctx, |d| {
-			d.content(|ui| {
+			d.scroll(200.0, |ui| {
 				if request.message.is_none() {
 					ui.add_enabled_ui(!state.channel_action_pending(), |ui| {
-						ui.add_enabled_ui(state.can_create_thread(channel), |ui| {
-							ui.radio_value(
-								&mut request.private,
-								false,
-								crate::i18n::translate("thread-create-public"),
-							);
-						});
-						ui.add_enabled_ui(state.can_create_private_thread(channel), |ui| {
-							ui.radio_value(
-								&mut request.private,
-								true,
-								crate::i18n::translate("thread-create-private"),
-							);
-						});
+						if ui
+							.add_enabled_ui(state.can_create_thread(channel), |ui| {
+								crate::design::radio_row(
+									ui,
+									!request.private,
+									"thread-create-public",
+									None,
+								)
+							})
+							.inner
+							.clicked()
+						{
+							request.private = false;
+						}
+						if ui
+							.add_enabled_ui(state.can_create_private_thread(channel), |ui| {
+								crate::design::radio_row(
+									ui,
+									request.private,
+									"thread-create-private",
+									None,
+								)
+							})
+							.inner
+							.clicked()
+						{
+							request.private = true;
+						}
 						if request.private {
-							ui.checkbox(
+							ui.add_space(4.0);
+							crate::design::switch(
+								ui,
+								"thread-create-invitable",
+								None,
 								&mut request.invitable,
-								crate::i18n::translate("thread-create-invitable"),
 							);
 						}
 					});
+					ui.add_space(10.0);
 				}
 				let label = dialog::label(ui, "thread-create-show-thread-name");
 				dialog::input(
@@ -153,7 +171,7 @@ impl ThreadCreateUi {
 				)
 				.labelled_by(label.id);
 				request.name.shrink_to_fit();
-				ui.add_space(6.0);
+				ui.add_space(10.0);
 				dialog::label(ui, "thread-create-auto-archive");
 				let archive_label = |minutes: u16| match minutes {
 					60 => crate::i18n::translate("channel-auto-archive-1h"),
@@ -174,7 +192,7 @@ impl ThreadCreateUi {
 						}
 					});
 				if request.message.is_none() {
-					ui.add_space(6.0);
+					ui.add_space(10.0);
 					let starter_label = dialog::label(ui, "thread-create-starter-message");
 					dialog::input(
 						ui,
@@ -193,6 +211,7 @@ impl ThreadCreateUi {
 					.channel_action_status(channel)
 					.filter(|_| !state.channel_action_succeeded(channel))
 				{
+					ui.add_space(8.0);
 					dialog::notice(ui, dialog::Level::Error, error);
 				}
 			});
@@ -207,8 +226,12 @@ impl ThreadCreateUi {
 						} && (state.demo || state.gateway_connected)
 						&& client_core::channel_actions::valid_name(&request.name),
 					|ui| {
-						if dialog::action(ui, "thread-create-show-create", dialog::Action::Primary)
-							.clicked()
+						if dialog::action(
+							ui,
+							"thread-create-show-create-thread",
+							dialog::Action::Primary,
+						)
+						.clicked()
 						{
 							let starter = (request.message.is_none()
 								&& !request.starter_message.trim().is_empty())
@@ -336,7 +359,9 @@ mod tests {
 			}
 			let create = text
 				.iter()
-				.find(|(text, _)| text == &crate::i18n::translate("thread-create-show-create"))
+				.rfind(|(text, _)| {
+					text == &crate::i18n::translate("thread-create-show-create-thread")
+				})
 				.unwrap()
 				.1
 				.center();

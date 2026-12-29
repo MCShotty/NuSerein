@@ -1111,37 +1111,45 @@ impl MessagingUi {
 				.filter(|guild| state.needs_onboarding(*guild));
 			if let Some(guild) = gated {
 				design::glass_frame(ui, colors.raised, egui::Margin::same(12))
-					.corner_radius(8)
+					.corner_radius(design::RADIUS_CONTROL)
 					.show(ui, |ui| {
-						ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-							if dialog::action(
-								ui,
-								"lib-composer-onboarding-complete",
-								dialog::Action::Primary,
-							)
-							.clicked()
-							{
-								state.open_onboarding(guild);
-							}
-							let hint =
-								crate::i18n::translate(if state.verification_pending(guild) {
-									"lib-composer-onboarding-rules-pending"
-								} else {
-									"lib-composer-onboarding-incomplete"
-								});
-							ui.with_layout(
-								egui::Layout::left_to_right(egui::Align::Center),
-								|ui| {
-									ui.add(
-										egui::Label::new(
-											egui::RichText::new(&hint).color(colors.muted),
+						ui.allocate_ui_with_layout(
+							egui::vec2(ui.available_width().max(0.0), design::BUTTON_HEIGHT),
+							egui::Layout::right_to_left(egui::Align::Center),
+							|ui| {
+								if dialog::action(
+									ui,
+									"lib-composer-onboarding-complete",
+									dialog::Action::Primary,
+								)
+								.clicked()
+								{
+									state.open_onboarding(guild);
+								}
+								let hint =
+									crate::i18n::translate(if state.verification_pending(guild) {
+										"lib-composer-onboarding-rules-pending"
+									} else {
+										"lib-composer-onboarding-incomplete"
+									});
+								ui.allocate_ui_with_layout(
+									egui::vec2(
+										ui.available_width().max(0.0),
+										design::BUTTON_HEIGHT,
+									),
+									egui::Layout::left_to_right(egui::Align::Center),
+									|ui| {
+										ui.add(
+											egui::Label::new(
+												egui::RichText::new(&hint).color(colors.muted),
+											)
+											.truncate(),
 										)
-										.truncate(),
-									)
-									.on_hover_text(&hint);
-								},
-							);
-						});
+										.on_hover_text(&hint);
+									},
+								);
+							},
+						);
 					});
 				return;
 			}
@@ -1766,7 +1774,9 @@ impl MessagingUi {
 									} else {
 										colors.accent
 									};
-									ui.painter().rect_filled(rect, design::RADIUS_CONTROL, fill);
+									let send_radius =
+										design::inner_radius(design::RADIUS_CONTROL, 6);
+									ui.painter().rect_filled(rect, send_radius, fill);
 									icons::paint(
 										ui.painter(),
 										icons::Icon::Send,
@@ -1776,7 +1786,7 @@ impl MessagingUi {
 									if response.has_focus() {
 										ui.painter().rect_stroke(
 											rect.shrink(1.0),
-											design::RADIUS_CONTROL.saturating_sub(1),
+											send_radius.saturating_sub(1),
 											egui::Stroke::new(2.0, colors.accent_text),
 											egui::StrokeKind::Inside,
 										);
@@ -1806,13 +1816,15 @@ impl MessagingUi {
 							} else {
 								format!("{}", max_content - count_before)
 							};
-							ui.label(RichText::new(counter).size(11.0).color(
-								if count_before >= max_content {
-									colors.danger
-								} else {
-									colors.muted
-								},
-							));
+							ui.label(
+								RichText::new(counter)
+									.font(design::numeric_font(design::FONT_CAPTION))
+									.color(if count_before >= max_content {
+										colors.danger
+									} else {
+										colors.muted
+									}),
+							);
 						}
 						let pick = ui
 							.add_enabled_ui(
@@ -2741,13 +2753,15 @@ impl MessagingUi {
 					);
 					ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
 						let len = draft.description.chars().count();
-						ui.label(RichText::new(format!("{len}/1024")).size(11.5).color(
-							if len >= 1024 {
-								colors.warning
-							} else {
-								colors.muted
-							},
-						));
+						ui.label(
+							RichText::new(format!("{len}/1024"))
+								.font(design::numeric_font(design::FONT_CAPTION))
+								.color(if len >= 1024 {
+									colors.warning
+								} else {
+									colors.muted
+								}),
+						);
 					});
 				});
 				ui.add_space(4.0);
@@ -2761,24 +2775,16 @@ impl MessagingUi {
 						.desired_width(f32::INFINITY),
 				);
 				ui.add_space(8.0);
-				ui.checkbox(
-					&mut draft.spoiler,
-					crate::i18n::translate("attachments-edit-spoiler"),
-				);
+				design::switch(ui, "attachments-edit-spoiler", None, &mut draft.spoiler);
 			});
 			dialog.footer(|ui| {
-				ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-					if dialog::action(ui, "attachments-edit-save", dialog::Action::Primary)
-						.clicked()
-					{
-						save = true;
-					}
-					if dialog::action(ui, "attachments-edit-cancel", dialog::Action::Neutral)
-						.clicked()
-					{
-						cancel = true;
-					}
-				});
+				if dialog::action(ui, "attachments-edit-save", dialog::Action::Primary).clicked() {
+					save = true;
+				}
+				if dialog::action(ui, "attachments-edit-cancel", dialog::Action::Neutral).clicked()
+				{
+					cancel = true;
+				}
 			});
 		});
 		if response.close || cancel {
@@ -2951,7 +2957,7 @@ fn show_selection_format_toolbar(
 			egui::Frame::new()
 				.fill(colors.raised)
 				.stroke(egui::Stroke::new(1.0, colors.border))
-				.corner_radius(6)
+				.corner_radius(design::RADIUS_CONTROL)
 				.inner_margin(egui::Margin::symmetric(6, 4))
 				.shadow(egui::Shadow::NONE)
 				.show(ui, |ui| {
@@ -3539,7 +3545,7 @@ pub(crate) mod tests {
 			labels
 				.iter()
 				.filter(|text| *text
-					== "Message could not be queued. Free draft space or wait for pending messages to finish.")
+					== "Draft is too long. Shorten this message or clear an unsent draft in another channel.")
 				.count(),
 			1
 		);
@@ -3555,5 +3561,70 @@ pub(crate) mod tests {
 		// 100 CJK chars = 300 UTF-8 bytes (> 256 bytes, must fail to match outgoing.rs).
 		assert!(validate_attachment_filename(&"漢".repeat(100)).is_err());
 		assert!(validate_attachment_filename(&"漢".repeat(85)).is_ok());
+	}
+
+	#[test]
+	fn onboarding_gated_composer_bar_stays_bounded_after_taller_frame() {
+		crate::i18n::set_current(crate::i18n::Language::English);
+		let ctx = egui::Context::default();
+		design::apply(&ctx);
+		let mut state = test_support::demo_state();
+		let channel = state
+			.channels
+			.iter()
+			.find(|c| c.guild.is_some() && c.kind == 0)
+			.expect("demo guild text channel")
+			.id;
+		let guild = state.channel(channel).and_then(|c| c.guild).unwrap();
+		state.selected = Some(channel);
+		state.apply(client_core::Envelope {
+			generation: state.generation,
+			event: client_core::Event::Onboarding(client_core::onboarding::Event::Gates {
+				snapshot: false,
+				gates: vec![model::onboarding::GuildGate {
+					guild,
+					features: Some(model::onboarding::Features {
+						verification: false,
+						onboarding: true,
+					}),
+					member: Some(model::onboarding::MemberGate {
+						pending: false,
+						flags: 0,
+					}),
+				}],
+			}),
+		});
+		assert!(state.needs_onboarding(guild));
+		let mut view = MessagingUi::default();
+		let mut commands = Vec::new();
+		let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+		let mut last_height = 0.0;
+		for frame_idx in 0..6 {
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(screen),
+					..Default::default()
+				},
+				|ui| {
+					egui::Panel::bottom("composer-onboarding-test").show(ui, |ui| {
+						if frame_idx == 0 {
+							// Simulate a previously taller composer panel before switching into an
+							// onboarding-gated channel.
+							ui.allocate_space(egui::vec2(ui.available_width(), 220.0));
+						} else {
+							let panel_ctx = ui.ctx().clone();
+							view.composer(ui, &mut state, channel, &panel_ctx, &mut commands);
+						}
+						last_height = ui.min_rect().height();
+					});
+				},
+			);
+			output.drop_without_applying_deltas();
+		}
+		let expected_max = design::BUTTON_HEIGHT + 40.0;
+		assert!(
+			last_height <= expected_max,
+			"onboarding-gated composer trapped taller height: {last_height} > {expected_max}"
+		);
 	}
 }

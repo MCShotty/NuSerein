@@ -464,7 +464,11 @@ impl SoundsUi {
 								design::button(
 									ui,
 									"server-sounds-upload-sound",
-									design::ButtonKind::Primary,
+									if self.upload.is_none() {
+										design::ButtonKind::Primary
+									} else {
+										design::ButtonKind::Outline
+									},
 								)
 							},
 						)
@@ -477,12 +481,13 @@ impl SoundsUi {
 		);
 		if let Some(error) = state.server_admin.error.or(self.error) {
 			design::notice(ui, design::Level::Error, error);
-			if ui
-				.add_enabled(
-					!state.server_admin.pending,
-					egui::Button::new(crate::i18n::translate("server-sounds-reload")),
-				)
-				.clicked() && let Some(command) =
+			if design::button_enabled(
+				ui,
+				!state.server_admin.pending,
+				"server-sounds-reload",
+				design::ButtonKind::Outline,
+			)
+			.clicked() && let Some(command) =
 				state.request_server_admin(guild, Action::LoadSounds)
 			{
 				commands.push(command);
@@ -498,10 +503,6 @@ impl SoundsUi {
 					"server-sounds-loading"
 				}));
 			});
-		}
-		if can_create {
-			design::hint(ui, "server-sounds-hint");
-			ui.add_space(12.0);
 		}
 		if self.choosing {
 			ui.weak(crate::i18n::translate("server-sounds-preparing"));
@@ -559,13 +560,37 @@ impl SoundsUi {
 								egui::pos2(cell.left() + 14.0, cell.center().y),
 								egui::Vec2::splat(24.0),
 							);
-							if row.sound.emoji_id.is_some() || row.sound.emoji_name.is_some() {
+							if row.sound.emoji_id.is_some() {
 								crate::forum::paint_emoji(
 									ui,
 									(avatars, state.demo),
 									(row.sound.emoji_id, row.sound.emoji_name.as_deref()),
 									glyph,
 								);
+							} else if let Some(name) =
+								row.sound.emoji_name.as_deref().filter(|s| !s.is_empty())
+							{
+								if let Some(image) = crate::emoji_picker::resolve_unicode_image(
+									ui.ctx(),
+									name,
+									glyph.width(),
+								) {
+									image.paint_at(ui, glyph);
+								} else if !name.is_ascii() {
+									crate::forum::paint_emoji(
+										ui,
+										(avatars, state.demo),
+										(None, Some(name)),
+										glyph,
+									);
+								} else {
+									icons::paint(
+										ui.painter(),
+										icons::Icon::Soundboard,
+										glyph.shrink(2.0),
+										design::palette(ui).muted,
+									);
+								}
 							} else {
 								icons::paint(
 									ui.painter(),
@@ -893,7 +918,7 @@ fn waveform(ui: &mut egui::Ui, upload: &mut Upload, enabled: bool) {
 		egui::pos2(button.center().x, button.bottom() + 12.0),
 		egui::Align2::CENTER_CENTER,
 		format!("{:.2}s", (upload.end - upload.start) / 1000.0),
-		egui::FontId::proportional(11.0),
+		design::numeric_font(design::FONT_CAPTION),
 		if upload.end - upload.start > MAX_MS + 0.5 {
 			colors.warning
 		} else {

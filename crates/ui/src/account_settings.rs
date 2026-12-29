@@ -56,124 +56,147 @@ impl MessagingUi {
 				ui.label(crate::i18n::translate("account-settings-loading-overview"));
 			});
 		}
+		let overview_pending = state.account_settings.overview_pending;
 		if let Some(error) = state.account_settings.overview_error {
 			design::notice(ui, design::Level::Error, error);
 		}
 		let mut reload_overview = false;
-		if let Some(overview) = &state.account_settings.overview {
-			design::group(
-				ui,
-				&crate::i18n::translate("account-settings-info-heading"),
-				|ui| {
-					detail_row(
-						ui,
-						&crate::i18n::translate("account-settings-username"),
-						&overview.username,
-					);
-					let hide_personal = self.streamer_mode_hides_personal_info();
-					if hide_personal {
-						self.settings.account.conceal();
-					}
-					design::card_divider(ui);
-					design::row(
-						ui,
-						&crate::i18n::translate("account-settings-user-id"),
-						None,
-						|ui| {
-							let colors = design::palette(ui);
-							if hide_personal {
-								ui.add(
-									egui::Label::new(
-										egui::RichText::new(crate::i18n::translate(
-											"streamer-mode-hidden-personal",
-										))
-										.color(colors.muted),
-									)
-									.wrap(),
-								);
-							} else {
-								// design::row lays out right-to-left, so place the trailing action first
-								// for crisp left-to-right reading: "<value>  Copy".
-								ui.spacing_mut().item_spacing.x = 10.0;
-								if design::text_action(
-									ui,
-									&crate::i18n::translate("account-settings-copy"),
-								)
-								.clicked()
-								{
-									ui.ctx().copy_text(overview.user.id.to_string());
-								}
-								ui.label(
-									egui::RichText::new(overview.user.id.to_string())
-										.color(colors.text_strong),
-								);
-							}
-						},
-					);
-					design::card_divider(ui);
-					private_row(
-						ui,
-						&crate::i18n::translate("account-settings-email"),
-						overview.email.as_deref(),
-						&mut self.settings.account.email_revealed,
-						hide_personal,
-					);
-					design::card_divider(ui);
-					private_row(
-						ui,
-						&crate::i18n::translate("account-settings-phone"),
-						overview.phone.as_deref(),
-						&mut self.settings.account.phone_revealed,
-						hide_personal,
-					);
-					design::card_divider(ui);
-					detail_row(
-						ui,
-						&crate::i18n::translate("account-settings-email-verification"),
-						&crate::i18n::translate(match overview.verified {
-							Some(true) => "account-settings-verified",
-							Some(false) => "account-settings-not-verified",
-							None => "account-settings-unavailable",
-						}),
-					);
-					design::card_divider(ui);
-					detail_row(
-						ui,
-						&crate::i18n::translate("account-settings-mfa"),
-						&crate::i18n::translate(match overview.mfa_enabled {
-							Some(true) => "account-settings-enabled",
-							Some(false) => "account-settings-not-enabled",
-							None => "account-settings-unavailable",
-						}),
-					);
-					if !state.account_settings.overview_pending {
-						design::card_divider(ui);
-						ui.horizontal(|ui| {
-							if design::compact_button(
-								ui,
-								&crate::i18n::translate("account-settings-reload-overview"),
-								design::ButtonKind::Outline,
-							)
-							.clicked()
-							{
-								reload_overview = true;
-							}
-						});
-					}
-				},
+		crate::settings::reveal_search_target(ui, "account-settings-info-heading");
+		ui.add_space(4.0);
+		if ui.available_width() < 400.0 {
+			ui.label(
+				design::semibold(
+					ui,
+					crate::i18n::translate("account-settings-info-heading"),
+					design::FONT_BODY,
+				)
+				.color(design::palette(ui).text_strong),
 			);
-			if reload_overview && let Some(command) = state.request_account_overview() {
-				commands.push(command);
-			}
-		} else if !state.account_settings.overview_pending
-			&& design::compact_button(
+			if design::button_enabled(
 				ui,
+				!overview_pending,
 				&crate::i18n::translate("account-settings-reload-overview"),
 				design::ButtonKind::Outline,
 			)
 			.clicked()
-			&& let Some(command) = state.request_account_overview()
-		{
+			{
+				reload_overview = true;
+			}
+		} else {
+			ui.horizontal(|ui| {
+				ui.label(
+					design::semibold(
+						ui,
+						crate::i18n::translate("account-settings-info-heading"),
+						design::FONT_BODY,
+					)
+					.color(design::palette(ui).text_strong),
+				);
+				ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+					if design::button_enabled(
+						ui,
+						!overview_pending,
+						&crate::i18n::translate("account-settings-reload-overview"),
+						design::ButtonKind::Outline,
+					)
+					.clicked()
+					{
+						reload_overview = true;
+					}
+				});
+			});
+		}
+		ui.add_space(6.0);
+		if let Some(overview) = &state.account_settings.overview {
+			design::card(ui, |ui| {
+				detail_row(
+					ui,
+					&crate::i18n::translate("account-settings-username"),
+					&overview.username,
+				);
+				let hide_personal = self.streamer_mode_hides_personal_info();
+				if hide_personal {
+					self.settings.account.conceal();
+				}
+				design::card_divider(ui);
+				design::row(
+					ui,
+					&crate::i18n::translate("account-settings-user-id"),
+					None,
+					|ui| {
+						let colors = design::palette(ui);
+						if hide_personal {
+							ui.add(
+								egui::Label::new(
+									egui::RichText::new(crate::i18n::translate(
+										"streamer-mode-hidden-personal",
+									))
+									.color(colors.muted),
+								)
+								.wrap(),
+							);
+						} else {
+							// design::row lays out right-to-left, so place the trailing action first
+							// for crisp left-to-right reading: "<value>  Copy".
+							ui.spacing_mut().item_spacing.x = 10.0;
+							if design::text_action(
+								ui,
+								&crate::i18n::translate("account-settings-copy"),
+							)
+							.clicked()
+							{
+								ui.ctx().copy_text(overview.user.id.to_string());
+							}
+							ui.label(
+								egui::RichText::new(overview.user.id.to_string())
+									.color(colors.text_strong),
+							);
+						}
+					},
+				);
+				design::card_divider(ui);
+				private_row(
+					ui,
+					&crate::i18n::translate("account-settings-email"),
+					overview.email.as_deref(),
+					&mut self.settings.account.email_revealed,
+					hide_personal,
+				);
+				design::card_divider(ui);
+				private_row(
+					ui,
+					&crate::i18n::translate("account-settings-phone"),
+					overview.phone.as_deref(),
+					&mut self.settings.account.phone_revealed,
+					hide_personal,
+				);
+				design::card_divider(ui);
+				detail_row(
+					ui,
+					&crate::i18n::translate("account-settings-email-verification"),
+					&crate::i18n::translate(match overview.verified {
+						Some(true) => "account-settings-verified",
+						Some(false) => "account-settings-not-verified",
+						None => "account-settings-unavailable",
+					}),
+				);
+				design::card_divider(ui);
+				detail_row(
+					ui,
+					&crate::i18n::translate("account-settings-mfa"),
+					&crate::i18n::translate(match overview.mfa_enabled {
+						Some(true) => "account-settings-enabled",
+						Some(false) => "account-settings-not-enabled",
+						None => "account-settings-unavailable",
+					}),
+				);
+			});
+		} else if overview_pending {
+			design::card(ui, |ui| {
+				design::skeleton_rows(ui, 4, 36.0, false);
+			});
+		}
+		if reload_overview && let Some(command) = state.request_account_overview() {
 			commands.push(command);
 		}
 		if let Some(tier) = state
@@ -257,18 +280,28 @@ impl MessagingUi {
 				));
 			});
 		}
+		let connections_pending = state.account_settings.connections_pending;
 		if let Some(error) = state.account_settings.connections_error {
 			design::notice(ui, design::Level::Error, error);
 		}
-		if !state.account_settings.connections_pending
-			&& design::text_action(
-				ui,
-				&crate::i18n::translate("account-settings-reload-connections"),
-			)
-			.clicked()
-			&& let Some(command) = state.request_account_connections()
-		{
-			commands.push(command);
+		ui.horizontal(|ui| {
+			ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+				if design::button_enabled(
+					ui,
+					!connections_pending,
+					&crate::i18n::translate("account-settings-reload-connections"),
+					design::ButtonKind::Outline,
+				)
+				.clicked() && let Some(command) = state.request_account_connections()
+				{
+					commands.push(command);
+				}
+			});
+		});
+		if state.account_settings.connections.is_none() && connections_pending {
+			design::card(ui, |ui| {
+				design::skeleton_rows(ui, 2, 64.0, false);
+			});
 		}
 		let editable = !state.account_settings.connections_pending
 			&& !state.account_settings.connections_reload_required;

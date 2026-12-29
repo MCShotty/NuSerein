@@ -252,369 +252,371 @@ impl ChannelMenu {
 			self.generation = state.generation;
 			return;
 		}
-		let colors = design::palette_for(&response.ctx);
 		user_menu::popup(
 			response,
 			response.id.with(("channel-menu", state.generation)),
 		)
-		.frame(
-			egui::Frame::popup(&response.ctx.style_of(response.ctx.theme()))
-				.fill(colors.chat)
-				.inner_margin(8)
-				.corner_radius(8),
-		)
+		.frame(crate::server_menu::popup_frame(&response.ctx))
 		.show(|ui| {
-			ui.set_width(232.0);
-			ui.spacing_mut().button_padding = egui::vec2(12.0, 8.0);
-			let available = (state.demo || state.gateway_connected)
-				&& (!state.channel_action_pending() || state.channel_description_pending())
-				&& state.can_view(channel.id);
-			let mut intent = None;
-			if row(
-				ui,
-				"channel-menu-context-mark-as-read",
-				state.can_mark_channel_read(channel.id),
-				false,
-			)
-			.clicked()
-			{
-				intent = Some(Intent::Read);
-			}
-			ui.separator();
-			if channel.kind != 4
-				&& row(
-					ui,
-					if state.channel_account_favorite(channel.id) {
-						"channel-menu-context-remove-from-favorites"
-					} else {
-						"channel-menu-context-add-to-favorites"
-					},
-					state.personal_channel_controls_available(guild),
-					false,
-				)
-				.on_hover_text(crate::i18n::translate(
-					"channel-favorites-synced-description",
-				))
-				.clicked()
-			{
-				self.shortcut_requested = Some(crate::shortcuts::Intent {
-					channel: channel.id,
-					kind: Shortcut::Favorite,
-					on: !state.channel_account_favorite(channel.id),
-				});
-				self.generation = state.generation;
-				ui.close();
-			}
-			if view.contains(Shortcut::Favorite, channel.id)
-				&& row(
-					ui,
-					&crate::i18n::translate("channel-menu-context-remove-from-device-favorites"),
-					view.available(),
-					false,
-				)
-				.clicked()
-			{
-				self.device_shortcut_requested = Some(view.toggle(Shortcut::Favorite, channel.id));
-				self.generation = state.generation;
-				ui.close();
-			}
-			if !matches!(channel.kind, 10..=12) {
-				let shown = if channel.kind == 4 {
-					state
-						.channels
-						.iter()
-						.filter(|row| row.parent_id == Some(channel.id) && state.can_view(row.id))
-						.any(|row| state.channel_personally_selected(row.id))
-				} else {
-					state.channel_personally_selected(channel.id)
-				};
-				let label = crate::i18n::translate(match (channel.kind == 4, shown) {
-					(true, true) => "channel-menu-context-hide-category",
-					(true, false) => "channel-menu-context-show-category",
-					(false, true) => "channel-menu-context-hide-channel",
-					(false, false) => "channel-menu-context-show-channel",
-				});
+			crate::server_menu::menu_body(ui, |ui| {
+				let available = (state.demo || state.gateway_connected)
+					&& (!state.channel_action_pending() || state.channel_description_pending())
+					&& state.can_view(channel.id);
+				let mut intent = None;
 				if row(
 					ui,
-					&label,
-					state.personal_channel_controls_available(guild),
+					"channel-menu-context-mark-as-read",
+					state.can_mark_channel_read(channel.id),
 					false,
 				)
-				.clicked() && let Some(action) =
-					state.personal_visibility_change(channel.id, !shown)
+				.clicked()
 				{
-					intent = Some(Intent::Write(Box::new(action)));
+					intent = Some(Intent::Read);
 				}
-			}
-			ui.separator();
-			if state.can_create_server_invite(guild, channel.id)
-				&& row(
-					ui,
-					"channel-menu-context-invite-to-channel",
-					available && !state.server_invite_pending() && !state.server_action_pending(),
-					false,
-				)
-				.clicked()
-			{
-				self.invite_requested = Some((guild, channel.id));
-				self.generation = state.generation;
-				ui.close();
-			}
-			if channel.kind == 2
-				&& state.can_set_voice_channel_status(channel.id)
-				&& row(
-					ui,
-					"voice-status-set-action",
-					!state.voice_status_edit_pending(channel.id),
-					false,
-				)
-				.clicked()
-			{
-				self.voice_status_requested = Some(channel.id);
-				self.generation = state.generation;
-				ui.close();
-			}
-			if row(ui, "channel-menu-context-copy-link", true, false).clicked() {
-				ui.ctx().copy_text(format!(
-					"https://discord.com/channels/{guild}/{}",
-					channel.id
-				));
-				ui.close();
-			}
-			ui.separator();
-			ui.add_enabled_ui(
-				state.personal_channel_controls_available(guild)
-					&& state.guild_channel_muted(channel.id).is_some(),
-				|ui| {
-					if state.guild_channel_muted(channel.id) == Some(true)
-						&& row(
-							ui,
-							if channel.kind == 4 {
-								"qol-unmute-category"
-							} else {
-								"channel-menu-context-unmute-channel"
-							},
-							true,
-							false,
-						)
-						.clicked()
-					{
-						intent = Some(Intent::Write(Box::new(Action::Mute(Mute::Unmute))));
-					}
-					if let Some(mute) = crate::server_notifications::mute_menu(
+				ui.separator();
+				if channel.kind != 4
+					&& row(
 						ui,
-						if channel.kind == 4 {
-							"qol-mute-category"
+						if state.channel_account_favorite(channel.id) {
+							"channel-menu-context-remove-from-favorites"
 						} else {
-							"channel-menu-context-mute-channel"
+							"channel-menu-context-add-to-favorites"
 						},
-					) {
-						intent = Some(Intent::Write(Box::new(Action::Mute(mute))));
-					}
-					ui.menu_button(
-						crate::i18n::translate("channel-menu-context-notification-settings"),
-						|ui| {
-							let level = state.channel_notification_level(channel.id);
-							for (value, label) in [
-								(0, "channel-menu-report-capacity-all-messages"),
-								(1, "channel-menu-report-capacity-only-mentions"),
-								(2, "channel-menu-report-capacity-nothing"),
-								(3, "qol-use-inherited"),
-							] {
-								if ui
-									.selectable_label(
-										level == Some(value),
-										crate::i18n::translate_if_key(label),
-									)
-									.clicked()
-								{
-									intent =
-										Some(Intent::Write(Box::new(Action::Notifications(value))));
-								}
-							}
-						},
-					);
-				},
-			);
-			ui.add_enabled_ui(state.personal_channel_controls_available(guild), |ui| {
-				ui.menu_button(crate::i18n::translate("channel-unread-badges"), |ui| {
-					let mask = model::channel_visibility::UNREADS_ONLY_MENTIONS
-						| model::channel_visibility::UNREADS_ALL_MESSAGES;
-					for (label, bits) in [
-						("channel-use-notification-setting", 0),
-						(
-							"channel-all-new",
-							model::channel_visibility::UNREADS_ALL_MESSAGES,
-						),
-						(
-							"server-notifications-mentions",
-							model::channel_visibility::UNREADS_ONLY_MENTIONS,
-						),
-					] {
-						if ui
-							.selectable_label(
-								state
-									.personal_channel_flags(channel.id)
-									.is_some_and(|flags| flags & mask == bits),
-								crate::i18n::translate(label),
-							)
-							.clicked() && let Some(action) =
-							state.personal_channel_flag_change(channel.id, mask, bits)
-						{
-							intent = Some(Intent::Write(Box::new(action)));
-						}
-					}
-				});
-				if matches!(channel.kind, 15 | 16) {
-					ui.menu_button(
-						crate::i18n::translate("channel-new-post-notifications"),
-						|ui| {
-							let mask = model::channel_visibility::NEW_FORUM_THREADS_OFF
-								| model::channel_visibility::NEW_FORUM_THREADS_ON;
-							for (label, bits) in [
-								("channel-server-default", 0),
-								(
-									"channel-show-unread-posts",
-									model::channel_visibility::NEW_FORUM_THREADS_ON,
-								),
-								(
-									"channel-hide-unread-posts",
-									model::channel_visibility::NEW_FORUM_THREADS_OFF,
-								),
-							] {
-								if ui
-									.selectable_label(
-										state
-											.personal_channel_flags(channel.id)
-											.is_some_and(|flags| flags & mask == bits),
-										crate::i18n::translate(label),
-									)
-									.clicked() && let Some(action) =
-									state.personal_channel_flag_change(channel.id, mask, bits)
-								{
-									intent = Some(Intent::Write(Box::new(action)));
-								}
-							}
-						},
-					);
-				}
-			});
-			if channel.kind != 4 && !matches!(channel.kind, 10..=12) {
-				let spoiler = view.is_spoiler(channel.id);
-				if row(
-					ui,
-					if spoiler {
-						"channel-menu-context-unmark-spoiler"
-					} else {
-						"channel-menu-context-mark-spoiler"
-					},
-					view.available(),
-					false,
-				)
-				.on_hover_text(crate::i18n::translate("channel-menu-context-spoiler-hint"))
-				.clicked()
+						state.personal_channel_controls_available(guild),
+						false,
+					)
+					.on_hover_text(crate::i18n::translate(
+						"channel-favorites-synced-description",
+					))
+					.clicked()
 				{
-					self.spoiler_toggle_requested = Some((channel.id, !spoiler));
+					self.shortcut_requested = Some(crate::shortcuts::Intent {
+						channel: channel.id,
+						kind: Shortcut::Favorite,
+						on: !state.channel_account_favorite(channel.id),
+					});
 					self.generation = state.generation;
 					ui.close();
 				}
-			}
-			if state.can_open_channel_settings(channel.id) {
-				ui.separator();
-				if row(
-					ui,
-					if channel.kind == 4 {
-						"channel-menu-context-edit-category"
-					} else {
-						"channel-menu-context-edit-channel"
-					},
-					available,
-					false,
-				)
-				.clicked()
+				if view.contains(Shortcut::Favorite, channel.id)
+					&& row(
+						ui,
+						&crate::i18n::translate(
+							"channel-menu-context-remove-from-device-favorites",
+						),
+						view.available(),
+						false,
+					)
+					.clicked()
 				{
-					intent = Some(Intent::Dialog(Kind::Edit));
+					self.device_shortcut_requested =
+						Some(view.toggle(Shortcut::Favorite, channel.id));
+					self.generation = state.generation;
+					ui.close();
 				}
-			}
-			if state.can_manage_channel(channel.id) {
-				if channel.kind != 4 && !matches!(channel.kind, 10..=12) {
-					let mut categories: Vec<_> = state
-						.channels
-						.iter()
-						.filter(|c| c.guild == Some(guild) && c.kind == 4)
-						.collect();
-					categories.sort_unstable_by_key(|c| (c.position, c.id));
-					ui.add_enabled_ui(available, |ui| {
+				if !matches!(channel.kind, 10..=12) {
+					let shown = if channel.kind == 4 {
+						state
+							.channels
+							.iter()
+							.filter(|row| {
+								row.parent_id == Some(channel.id) && state.can_view(row.id)
+							})
+							.any(|row| state.channel_personally_selected(row.id))
+					} else {
+						state.channel_personally_selected(channel.id)
+					};
+					let label = crate::i18n::translate(match (channel.kind == 4, shown) {
+						(true, true) => "channel-menu-context-hide-category",
+						(true, false) => "channel-menu-context-show-category",
+						(false, true) => "channel-menu-context-hide-channel",
+						(false, false) => "channel-menu-context-show-channel",
+					});
+					if row(
+						ui,
+						&label,
+						state.personal_channel_controls_available(guild),
+						false,
+					)
+					.clicked() && let Some(action) =
+						state.personal_visibility_change(channel.id, !shown)
+					{
+						intent = Some(Intent::Write(Box::new(action)));
+					}
+				}
+				ui.separator();
+				if state.can_create_server_invite(guild, channel.id)
+					&& row(
+						ui,
+						"channel-menu-context-invite-to-channel",
+						available
+							&& !state.server_invite_pending()
+							&& !state.server_action_pending(),
+						false,
+					)
+					.clicked()
+				{
+					self.invite_requested = Some((guild, channel.id));
+					self.generation = state.generation;
+					ui.close();
+				}
+				if channel.kind == 2
+					&& state.can_set_voice_channel_status(channel.id)
+					&& row(
+						ui,
+						"voice-status-set-action",
+						!state.voice_status_edit_pending(channel.id),
+						false,
+					)
+					.clicked()
+				{
+					self.voice_status_requested = Some(channel.id);
+					self.generation = state.generation;
+					ui.close();
+				}
+				if row(ui, "channel-menu-context-copy-link", true, false).clicked() {
+					ui.ctx().copy_text(format!(
+						"https://discord.com/channels/{guild}/{}",
+						channel.id
+					));
+					ui.close();
+				}
+				ui.separator();
+				ui.add_enabled_ui(
+					state.personal_channel_controls_available(guild)
+						&& state.guild_channel_muted(channel.id).is_some(),
+					|ui| {
+						if state.guild_channel_muted(channel.id) == Some(true)
+							&& row(
+								ui,
+								if channel.kind == 4 {
+									"qol-unmute-category"
+								} else {
+									"channel-menu-context-unmute-channel"
+								},
+								true,
+								false,
+							)
+							.clicked()
+						{
+							intent = Some(Intent::Write(Box::new(Action::Mute(Mute::Unmute))));
+						}
+						if let Some(mute) = crate::server_notifications::mute_menu(
+							ui,
+							if channel.kind == 4 {
+								"qol-mute-category"
+							} else {
+								"channel-menu-context-mute-channel"
+							},
+						) {
+							intent = Some(Intent::Write(Box::new(Action::Mute(mute))));
+						}
 						ui.menu_button(
-							crate::i18n::translate("channel-menu-context-move-to"),
+							crate::i18n::translate("channel-menu-context-notification-settings"),
 							|ui| {
-								if ui
-									.selectable_label(
-										channel.parent_id.is_none(),
-										crate::i18n::translate("channel-menu-move-top-level"),
-									)
-									.clicked() && let Some(action) =
-									crate::categories::move_to_category(state, channel, None)
-								{
-									intent = Some(Intent::Write(Box::new(action)));
-								}
-								if !categories.is_empty() {
-									ui.separator();
-								}
-								for category in &categories {
+								let level = state.channel_notification_level(channel.id);
+								for (value, label) in [
+									(0, "channel-menu-report-capacity-all-messages"),
+									(1, "channel-menu-report-capacity-only-mentions"),
+									(2, "channel-menu-report-capacity-nothing"),
+									(3, "qol-use-inherited"),
+								] {
 									if ui
 										.selectable_label(
-											channel.parent_id == Some(category.id),
-											&category.name,
+											level == Some(value),
+											crate::i18n::translate_if_key(label),
+										)
+										.clicked()
+									{
+										intent = Some(Intent::Write(Box::new(
+											Action::Notifications(value),
+										)));
+									}
+								}
+							},
+						);
+					},
+				);
+				ui.add_enabled_ui(state.personal_channel_controls_available(guild), |ui| {
+					ui.menu_button(crate::i18n::translate("channel-unread-badges"), |ui| {
+						let mask = model::channel_visibility::UNREADS_ONLY_MENTIONS
+							| model::channel_visibility::UNREADS_ALL_MESSAGES;
+						for (label, bits) in [
+							("channel-use-notification-setting", 0),
+							(
+								"channel-all-new",
+								model::channel_visibility::UNREADS_ALL_MESSAGES,
+							),
+							(
+								"server-notifications-mentions",
+								model::channel_visibility::UNREADS_ONLY_MENTIONS,
+							),
+						] {
+							if ui
+								.selectable_label(
+									state
+										.personal_channel_flags(channel.id)
+										.is_some_and(|flags| flags & mask == bits),
+									crate::i18n::translate(label),
+								)
+								.clicked() && let Some(action) =
+								state.personal_channel_flag_change(channel.id, mask, bits)
+							{
+								intent = Some(Intent::Write(Box::new(action)));
+							}
+						}
+					});
+					if matches!(channel.kind, 15 | 16) {
+						ui.menu_button(
+							crate::i18n::translate("channel-new-post-notifications"),
+							|ui| {
+								let mask = model::channel_visibility::NEW_FORUM_THREADS_OFF
+									| model::channel_visibility::NEW_FORUM_THREADS_ON;
+								for (label, bits) in [
+									("channel-server-default", 0),
+									(
+										"channel-show-unread-posts",
+										model::channel_visibility::NEW_FORUM_THREADS_ON,
+									),
+									(
+										"channel-hide-unread-posts",
+										model::channel_visibility::NEW_FORUM_THREADS_OFF,
+									),
+								] {
+									if ui
+										.selectable_label(
+											state
+												.personal_channel_flags(channel.id)
+												.is_some_and(|flags| flags & mask == bits),
+											crate::i18n::translate(label),
 										)
 										.clicked() && let Some(action) =
-										crate::categories::move_to_category(
-											state,
-											channel,
-											Some(category.id),
-										) {
+										state.personal_channel_flag_change(channel.id, mask, bits)
+									{
 										intent = Some(Intent::Write(Box::new(action)));
 									}
 								}
 							},
 						);
-					});
-				}
-				for (label, kind) in [
-					(
-						if channel.kind == 4 {
-							"channel-menu-report-capacity-duplicate-category"
+					}
+				});
+				if channel.kind != 4 && !matches!(channel.kind, 10..=12) {
+					let spoiler = view.is_spoiler(channel.id);
+					if row(
+						ui,
+						if spoiler {
+							"channel-menu-context-unmark-spoiler"
 						} else {
-							"channel-menu-report-capacity-duplicate-channel"
+							"channel-menu-context-mark-spoiler"
 						},
-						Kind::Duplicate,
-					),
-					("channel-menu-report-capacity-create-channel", Kind::Create),
-					(
-						if channel.kind == 4 {
-							"channel-menu-report-capacity-delete-category"
-						} else {
-							"channel-menu-report-capacity-delete-channel"
-						},
-						Kind::Delete,
-					),
-				] {
-					if row(ui, label, available, kind == Kind::Delete).clicked() {
-						intent = Some(Intent::Dialog(kind));
+						view.available(),
+						false,
+					)
+					.on_hover_text(crate::i18n::translate("channel-menu-context-spoiler-hint"))
+					.clicked()
+					{
+						self.spoiler_toggle_requested = Some((channel.id, !spoiler));
+						self.generation = state.generation;
+						ui.close();
 					}
 				}
-			}
-			ui.separator();
-			if row(ui, "channel-menu-context-copy-channel-id", true, false).clicked() {
-				ui.ctx().copy_text(channel.id.to_string());
-				ui.close();
-			}
-			if let Some(intent) = intent {
-				self.requested_parent = model::Patch::Absent;
-				self.requested = Some((channel.id, intent));
-				self.generation = state.generation;
-				ui.close();
-			}
+				if state.can_open_channel_settings(channel.id) {
+					ui.separator();
+					if row(
+						ui,
+						if channel.kind == 4 {
+							"channel-menu-context-edit-category"
+						} else {
+							"channel-menu-context-edit-channel"
+						},
+						available,
+						false,
+					)
+					.clicked()
+					{
+						intent = Some(Intent::Dialog(Kind::Edit));
+					}
+				}
+				if state.can_manage_channel(channel.id) {
+					if channel.kind != 4 && !matches!(channel.kind, 10..=12) {
+						let mut categories: Vec<_> = state
+							.channels
+							.iter()
+							.filter(|c| c.guild == Some(guild) && c.kind == 4)
+							.collect();
+						categories.sort_unstable_by_key(|c| (c.position, c.id));
+						ui.add_enabled_ui(available, |ui| {
+							ui.menu_button(
+								crate::i18n::translate("channel-menu-context-move-to"),
+								|ui| {
+									if ui
+										.selectable_label(
+											channel.parent_id.is_none(),
+											crate::i18n::translate("channel-menu-move-top-level"),
+										)
+										.clicked() && let Some(action) =
+										crate::categories::move_to_category(state, channel, None)
+									{
+										intent = Some(Intent::Write(Box::new(action)));
+									}
+									if !categories.is_empty() {
+										ui.separator();
+									}
+									for category in &categories {
+										if ui
+											.selectable_label(
+												channel.parent_id == Some(category.id),
+												&category.name,
+											)
+											.clicked() && let Some(action) =
+											crate::categories::move_to_category(
+												state,
+												channel,
+												Some(category.id),
+											) {
+											intent = Some(Intent::Write(Box::new(action)));
+										}
+									}
+								},
+							);
+						});
+					}
+					for (label, kind) in [
+						(
+							if channel.kind == 4 {
+								"channel-menu-report-capacity-duplicate-category"
+							} else {
+								"channel-menu-report-capacity-duplicate-channel"
+							},
+							Kind::Duplicate,
+						),
+						("channel-menu-report-capacity-create-channel", Kind::Create),
+						(
+							if channel.kind == 4 {
+								"channel-menu-report-capacity-delete-category"
+							} else {
+								"channel-menu-report-capacity-delete-channel"
+							},
+							Kind::Delete,
+						),
+					] {
+						if row(ui, label, available, kind == Kind::Delete).clicked() {
+							intent = Some(Intent::Dialog(kind));
+						}
+					}
+				}
+				ui.separator();
+				if row(ui, "channel-menu-context-copy-channel-id", true, false).clicked() {
+					ui.ctx().copy_text(channel.id.to_string());
+					ui.close();
+				}
+				if let Some(intent) = intent {
+					self.requested_parent = model::Patch::Absent;
+					self.requested = Some((channel.id, intent));
+					self.generation = state.generation;
+					ui.close();
+				}
+			});
 		});
 	}
 
@@ -625,80 +627,76 @@ impl ChannelMenu {
 		guild: Id,
 		hide_muted: &mut bool,
 	) {
-		let colors = design::palette_for(&response.ctx);
 		user_menu::popup(
 			response,
 			response.id.with(("server-channel-area", state.generation)),
 		)
-		.frame(
-			egui::Frame::popup(&response.ctx.style_of(response.ctx.theme()))
-				.fill(colors.chat)
-				.inner_margin(8)
-				.corner_radius(8),
-		)
+		.frame(crate::server_menu::popup_frame(&response.ctx))
 		.show(|ui| {
-			ui.set_width(232.0);
-			ui.spacing_mut().button_padding = egui::vec2(12.0, 8.0);
-			if ui
-				.add_enabled_ui(
-					state.hides_muted_channels(guild).is_some()
-						&& (state.demo || state.gateway_connected),
-					|ui| {
-						toggle_row(
-							ui,
-							"channel-menu-sidebar-context-hide-muted-channels",
-							hide_muted,
-						)
-					},
-				)
-				.inner
-				.changed()
-			{
-				ui.close();
-			}
-			ui.separator();
-			let available =
-				(state.demo || state.gateway_connected) && !state.channel_action_pending();
-			let anchor = state.channels.iter().find(|channel| {
-				channel.guild == Some(guild) && state.can_manage_channel(channel.id)
-			});
-			for (collapsed, label) in [
-				(true, "qol-collapse-categories"),
-				(false, "qol-expand-categories"),
-			] {
-				if row(ui, label, true, false).clicked() {
-					self.categories_collapsed_requested = Some(collapsed);
-					self.generation = state.generation;
+			crate::server_menu::menu_body(ui, |ui| {
+				if ui
+					.add_enabled_ui(
+						state.hides_muted_channels(guild).is_some()
+							&& (state.demo || state.gateway_connected),
+						|ui| {
+							toggle_row(
+								ui,
+								"channel-menu-sidebar-context-hide-muted-channels",
+								hide_muted,
+							)
+						},
+					)
+					.inner
+					.changed()
+				{
 					ui.close();
 				}
-			}
-			if let Some(anchor) = anchor {
-				for (label, kind) in [
-					("channel-menu-context-create-channel", Kind::Create),
-					("channel-menu-context-create-category", Kind::CreateCategory),
+				ui.separator();
+				let available =
+					(state.demo || state.gateway_connected) && !state.channel_action_pending();
+				let anchor = state.channels.iter().find(|channel| {
+					channel.guild == Some(guild) && state.can_manage_channel(channel.id)
+				});
+				for (collapsed, label) in [
+					(true, "qol-collapse-categories"),
+					(false, "qol-expand-categories"),
 				] {
-					if row(ui, label, available, false).clicked() {
-						self.requested = Some((anchor.id, Intent::Dialog(kind)));
+					if row(ui, label, true, false).clicked() {
+						self.categories_collapsed_requested = Some(collapsed);
 						self.generation = state.generation;
 						ui.close();
 					}
 				}
-			}
-			if let Some(channel) = state
-				.invite_channel(guild)
-				.filter(|channel| state.can_create_server_invite(guild, *channel))
-				&& row(
-					ui,
-					"channel-menu-sidebar-context-invite-to-server",
-					available && !state.server_invite_pending() && !state.server_action_pending(),
-					false,
-				)
-				.clicked()
-			{
-				self.invite_requested = Some((guild, channel));
-				self.generation = state.generation;
-				ui.close();
-			}
+				if let Some(anchor) = anchor {
+					for (label, kind) in [
+						("channel-menu-context-create-channel", Kind::Create),
+						("channel-menu-context-create-category", Kind::CreateCategory),
+					] {
+						if row(ui, label, available, false).clicked() {
+							self.requested = Some((anchor.id, Intent::Dialog(kind)));
+							self.generation = state.generation;
+							ui.close();
+						}
+					}
+				}
+				if let Some(channel) = state
+					.invite_channel(guild)
+					.filter(|channel| state.can_create_server_invite(guild, *channel))
+					&& row(
+						ui,
+						"channel-menu-sidebar-context-invite-to-server",
+						available
+							&& !state.server_invite_pending()
+							&& !state.server_action_pending(),
+						false,
+					)
+					.clicked()
+				{
+					self.invite_requested = Some((guild, channel));
+					self.generation = state.generation;
+					ui.close();
+				}
+			});
 		});
 	}
 
@@ -880,7 +878,7 @@ impl ChannelMenu {
 						egui::Frame::popup(ui.style())
 							.inner_margin(12)
 							.show(ui, |ui| {
-								ui.set_max_width(300.0);
+								ui.set_max_width(design::clamped_popup_width(ctx, 300.0));
 								crate::browse_channels::preference_feedback(
 									ui,
 									state,
@@ -1266,22 +1264,17 @@ impl ChannelMenu {
 			dialog.discard = true;
 			dismiss = false;
 		}
-		if dialog.discard {
-			match dialog::Confirm::new(
-				"discard-channel-settings",
-				"channel-menu-discard-title",
-				"channel-menu-discard-message",
-			)
-			.danger()
-			.confirm_label("channel-menu-discard-confirm")
-			.cancel_label("channel-menu-discard-keep")
-			.enabled(!state.server_admin.saving)
-			.show(ctx)
-			{
-				Some(dialog::Choice::Confirmed) => dismiss = true,
-				Some(dialog::Choice::Cancelled) => dialog.discard = false,
-				None => {}
-			}
+		let confirmed_discard = ctx
+			.data_mut(|data| {
+				data.remove_temp::<bool>(egui::Id::unique((
+					"channel-settings-discard",
+					dialog.channel,
+				)))
+			})
+			.unwrap_or(false);
+		if confirmed_discard {
+			dismiss = true;
+			dialog.discard = false;
 		}
 		if delete_requested {
 			self.requested = Some((dialog.channel, Intent::Dialog(Kind::Delete)));
@@ -1460,7 +1453,15 @@ impl Dialog {
 				ui.spacing_mut().item_spacing = egui::vec2(10.0, 4.0);
 				ui.horizontal_wrapped(|ui| {
 					for (kind, label, _) in create_choices {
-						ui.radio_value(&mut self.create_kind, kind, crate::i18n::translate(label));
+						if design::choice_chip(
+							ui,
+							self.create_kind == kind,
+							&crate::i18n::translate(label),
+						)
+						.clicked()
+						{
+							self.create_kind = kind;
+						}
 					}
 				});
 				if let Some((_, _, description)) = create_choices
@@ -1718,12 +1719,19 @@ impl Dialog {
 					}
 				});
 			dialog::label(ui, "channel-voice-video-quality");
-			ui.radio_value(
-				&mut voice.video_quality,
-				1,
-				crate::i18n::translate("channel-voice-automatic"),
-			);
-			ui.radio_value(&mut voice.video_quality, 2, "720p");
+			if design::radio_row(
+				ui,
+				voice.video_quality == 1,
+				&crate::i18n::translate("channel-voice-automatic"),
+				None,
+			)
+			.clicked()
+			{
+				voice.video_quality = 1;
+			}
+			if design::radio_row(ui, voice.video_quality == 2, "720p", None).clicked() {
+				voice.video_quality = 2;
+			}
 		}
 		if self.kind == Kind::Edit
 			&& let Some(channel) = channel
@@ -1975,7 +1983,7 @@ impl Dialog {
 		let unsaved = self.loaded && self.draft != self.before;
 		let mut delete = false;
 		let close = dialog::SettingsShell::new(("channel-settings", generation))
-			.save_bar(unsaved || self.submitted && pending)
+			.save_bar(unsaved || self.discard || self.submitted && pending)
 			.show(ctx, |ui, region| match region {
 				dialog::ShellRegion::Navigation { compact } => {
 					delete |= self.navigation(
@@ -1988,9 +1996,36 @@ impl Dialog {
 					);
 				}
 				dialog::ShellRegion::SaveBar => {
-					dialog::save_bar_frame(ctx).show(ui, |ui| {
-						self.save_bar(ui, state, commands, gate);
-					});
+					if self.discard {
+						dialog::save_bar_frame(ctx).show(ui, |ui| {
+							if let Some(confirmed) = crate::server_settings::inline_confirm_gated(
+								ui,
+								!state.server_admin.saving,
+								"channel-menu-discard-message",
+								"channel-menu-discard-confirm",
+								"channel-menu-discard-keep",
+								true,
+							) {
+								if confirmed {
+									ctx.data_mut(|data| {
+										data.insert_temp(
+											egui::Id::unique((
+												"channel-settings-discard",
+												self.channel,
+											)),
+											true,
+										);
+									});
+								} else {
+									self.discard = false;
+								}
+							}
+						});
+					} else {
+						dialog::save_bar_frame(ctx).show(ui, |ui| {
+							self.save_bar(ui, state, commands, gate);
+						});
+					}
 				}
 				dialog::ShellRegion::Body => {
 					let mut body = |this: &mut Self, ui: &mut egui::Ui| {
@@ -2069,7 +2104,7 @@ impl Dialog {
 	) {
 		match self.page {
 			Page::Permissions => {
-				design::page_title(ui, "server-roles-editor-permissions");
+				design::page_header(ui, "server-roles-editor-permissions", None, |_| {});
 				self.permissions
 					.show(ui, state, channel, &mut self.draft.overwrites, commands);
 			}
@@ -2081,7 +2116,7 @@ impl Dialog {
 					.show(ui, state, self.guild, avatars, commands);
 			}
 			Page::Overview => {
-				design::page_title(ui, "channel-menu-editor-overview");
+				design::page_header(ui, "channel-menu-editor-overview", None, |_| {});
 				ui.add_enabled_ui(can_delete, |ui| {
 					self.overview(ui, state, Some(channel));
 					if matches!(channel.kind, 15 | 16) {
@@ -2104,7 +2139,7 @@ fn toggle_row(ui: &mut egui::Ui, label: &str, value: &mut bool) -> egui::Respons
 	let colors = design::palette(ui);
 	let mark = egui::Rect::from_center_size(
 		egui::pos2(response.rect.right() - 16.0, response.rect.center().y),
-		egui::Vec2::splat(24.0),
+		egui::Vec2::splat(16.0),
 	);
 	ui.painter().rect(
 		mark,
@@ -2117,7 +2152,7 @@ fn toggle_row(ui: &mut egui::Ui, label: &str, value: &mut bool) -> egui::Respons
 		icons::paint(
 			ui.painter(),
 			icons::Icon::Check,
-			mark.shrink(4.0),
+			mark.shrink(2.5),
 			colors.text_strong,
 		);
 	}
@@ -2130,14 +2165,14 @@ pub(super) fn row(ui: &mut egui::Ui, label: &str, enabled: bool, danger: bool) -
 	ui.add_enabled(
 		enabled,
 		egui::Button::new(())
-			.left_text(design::medium(ui, label, 14.0).color(if danger {
+			.left_text(design::medium(ui, label, 13.5).color(if danger {
 				colors.danger
 			} else {
 				colors.text
 			}))
-			.min_size(egui::vec2(ui.available_width(), 34.0))
+			.min_size(egui::vec2(ui.available_width(), 26.0))
 			.frame_when_inactive(false)
-			.corner_radius(4),
+			.corner_radius(design::RADIUS_CONTROL),
 	)
 }
 
@@ -2241,27 +2276,27 @@ pub(super) fn debug_creation(mut state: State) {
 			)
 			.is_none()
 	);
-	frame(&mut menu, &mut state, vec![], "Create Channel");
-	let submit = frame(&mut menu, &mut state, vec![], "Create Channel").unwrap();
+	frame(&mut menu, &mut state, vec![], "Create channel");
+	let submit = frame(&mut menu, &mut state, vec![], "Create channel").unwrap();
 	for pressed in [true, false] {
 		frame(
 			&mut menu,
 			&mut state,
 			pointer(submit, pressed),
-			"Create Channel",
+			"Create channel",
 		);
 	}
 	assert!(!menu.dialog.as_ref().unwrap().submitted);
 	state.permissions = permissions;
 	state.clear_channel_action_result(channel);
-	frame(&mut menu, &mut state, vec![], "Create Channel");
-	let submit = frame(&mut menu, &mut state, vec![], "Create Channel").unwrap();
+	frame(&mut menu, &mut state, vec![], "Create channel");
+	let submit = frame(&mut menu, &mut state, vec![], "Create channel").unwrap();
 	for pressed in [true, false] {
 		frame(
 			&mut menu,
 			&mut state,
 			pointer(submit, pressed),
-			"Create Channel",
+			"Create channel",
 		);
 	}
 	assert!(menu.dialog.as_ref().unwrap().submitted);
@@ -2303,6 +2338,7 @@ mod tests {
 		prefs: ChannelPreferences,
 		commands: Vec<Command>,
 		copied: Vec<String>,
+		allow_radios: Vec<(String, Rect)>,
 		width: f32,
 	}
 	impl Harness {
@@ -2342,6 +2378,28 @@ mod tests {
 			let mut text = vec![];
 			for shape in &output.shapes {
 				labels(&shape.shape, &mut text);
+			}
+			self.allow_radios.clear();
+			let allow_prefix = format!(
+				"{} ",
+				crate::i18n::translate("channel-permissions-add-allow")
+			);
+			if let Some(update) = &output.platform_output.accesskit_update {
+				for (_, node) in &update.nodes {
+					if node.role() == egui::Role::RadioButton
+						&& let Some(label) = node.label()
+						&& label.starts_with(&allow_prefix)
+						&& let Some(bounds) = node.bounds()
+					{
+						self.allow_radios.push((
+							label.to_owned(),
+							Rect::from_min_max(
+								Pos2::new(bounds.x0 as f32, bounds.y0 as f32),
+								Pos2::new(bounds.x1 as f32, bounds.y1 as f32),
+							),
+						));
+					}
+				}
 			}
 			for command in &output.platform_output.commands {
 				if let egui::OutputCommand::CopyText(value) = command {
@@ -2467,6 +2525,7 @@ mod tests {
 			prefs: Default::default(),
 			commands: vec![],
 			copied: vec![],
+			allow_radios: vec![],
 			width: 1000.0,
 		};
 		h.menu.generation = h.state.generation;
@@ -2554,10 +2613,16 @@ mod tests {
 				forum: Default::default(),
 			};
 			let text = frame(&ctx, &mut dialog, &state, &channel, vec![]);
-			assert!(!text.iter().any(|(text, _)| text
-				== &crate::i18n::translate("channel-menu-overview-topic").to_uppercase()));
-			assert!(text.iter().any(|(text, _)| text
-				== &crate::i18n::translate("channel-menu-overview-slowmode").to_uppercase()));
+			assert!(
+				!text
+					.iter()
+					.any(|(text, _)| text == &crate::i18n::translate("channel-menu-overview-topic"))
+			);
+			assert!(
+				text.iter()
+					.any(|(text, _)| text
+						== &crate::i18n::translate("channel-menu-overview-slowmode"))
+			);
 			let switch = text
 				.iter()
 				.find(|(text, _)| {
@@ -2642,6 +2707,7 @@ mod tests {
 				prefs: Default::default(),
 				commands: vec![],
 				copied: vec![],
+				allow_radios: vec![],
 				width,
 			};
 			h.menu.generation = h.state.generation;
@@ -2761,6 +2827,7 @@ mod tests {
 		use model::server_integrations::Snapshot;
 		for width in [1280.0, 1120.0, 760.0, 640.0] {
 			let ctx = egui::Context::default();
+			ctx.enable_accesskit();
 			design::apply(&ctx);
 			let mut state = test_support::chat_demo_state();
 			let mut permissions = test_support::permission_snapshot(&state);
@@ -2774,6 +2841,7 @@ mod tests {
 				prefs: Default::default(),
 				commands: vec![],
 				copied: vec![],
+				allow_radios: vec![],
 				width,
 			};
 			h.menu.generation = h.state.generation;
@@ -2840,18 +2908,15 @@ mod tests {
 						}),
 					});
 				}
-				let (rect, delete, text) = measure(&mut h);
+				let (rect, delete, _) = measure(&mut h);
 				if page == "Permissions" {
-					let toggles = |text: &[(String, Rect)]| {
-						text.iter()
-							.filter(|(s, _)| s == "\u{2713}")
-							.map(|(_, r)| r.right())
-							.collect::<Vec<f32>>()
+					let toggles = |radios: &[(String, Rect)]| {
+						radios.iter().map(|(_, r)| r.right()).collect::<Vec<f32>>()
 					};
-					let mut rights = toggles(&text);
+					let mut rights = toggles(&h.allow_radios);
 					// Scroll the page so rows further down the list are measured too.
 					for _ in 0..4 {
-						let (_, text) = h.frame(
+						let _ = h.frame(
 							&ctx,
 							vec![
 								Event::PointerMoved(rect.center()),
@@ -2864,7 +2929,7 @@ mod tests {
 								},
 							],
 						);
-						rights.extend(toggles(&text));
+						rights.extend(toggles(&h.allow_radios));
 					}
 					assert!(rights.len() > 6, "width {width}: {rights:?}");
 					assert!(
@@ -3003,7 +3068,13 @@ mod tests {
 			);
 			let (_, _, text) = measure(&mut h);
 			assert!(h.menu.dialog.as_ref().is_some_and(|d| d.discard));
-			assert!(has(&text, &crate::i18n::translate("channel-menu-discard-title")).is_some());
+			assert!(
+				has(
+					&text,
+					&crate::i18n::translate("channel-menu-discard-message")
+				)
+				.is_some()
+			);
 		}
 	}
 
@@ -3039,6 +3110,7 @@ mod tests {
 				prefs: Default::default(),
 				commands: vec![],
 				copied: vec![],
+				allow_radios: vec![],
 				width,
 			};
 			let (row, _) = h.frame(&ctx, vec![]);
@@ -3047,15 +3119,15 @@ mod tests {
 			h.click(
 				&ctx,
 				text.iter()
-					.find(|(s, _)| s == "Create Channel")
+					.find(|(s, _)| s == "Create channel")
 					.unwrap()
 					.1
 					.center(),
 				PointerButton::Primary,
 			);
 			let (_, text) = h.frame(&ctx, vec![]);
-			assert!(text.iter().any(|(s, _)| s == "CHANNEL NAME"));
-			assert!(!text.iter().any(|(s, _)| s == "CATEGORY NAME"));
+			assert!(text.iter().any(|(s, _)| s == "Channel name"));
+			assert!(!text.iter().any(|(s, _)| s == "Category name"));
 			let viewport = Rect::from_min_size(Pos2::ZERO, egui::vec2(width, 760.0));
 			for choice in ["Text", "Voice", "Forum"] {
 				assert!(viewport.contains_rect(text.iter().find(|(s, _)| s == choice).unwrap().1));
@@ -3072,7 +3144,7 @@ mod tests {
 			let submit = text
 				.iter()
 				.rev()
-				.find(|(s, _)| s == "Create Channel")
+				.find(|(s, _)| s == "Create channel")
 				.unwrap()
 				.1;
 			assert!(viewport.contains_rect(submit));
@@ -3089,6 +3161,7 @@ mod tests {
 		use model::permissions as p;
 		for (kind, width) in [(4, 1120.0), (0, 720.0), (2, 1120.0)] {
 			let ctx = egui::Context::default();
+			ctx.enable_accesskit();
 			design::apply(&ctx);
 			let mut state = test_support::chat_demo_state();
 			state
@@ -3108,15 +3181,16 @@ mod tests {
 				prefs: Default::default(),
 				commands: vec![],
 				copied: vec![],
+				allow_radios: vec![],
 				width,
 			};
 			let (row, _) = h.frame(&ctx, vec![]);
 			h.click(&ctx, row.rect.center(), PointerButton::Secondary);
 			let (_, text) = h.frame(&ctx, vec![]);
 			let label = if kind == 4 {
-				"Edit Category"
+				"Edit category"
 			} else {
-				"Edit Channel"
+				"Edit channel"
 			};
 			h.click(
 				&ctx,
@@ -3181,16 +3255,28 @@ mod tests {
 					.center(),
 				PointerButton::Primary,
 			);
-			let (_, text) = h.frame(&ctx, vec![]);
-			h.click(
+			let _ = h.frame(
 				&ctx,
-				text.iter()
-					.find(|(s, _)| s == "\u{2713}")
-					.unwrap()
-					.1
-					.center(),
-				PointerButton::Primary,
+				vec![
+					Event::PointerMoved(egui::pos2(width / 2.0, 420.0)),
+					Event::MouseWheel {
+						phase: egui::TouchPhase::Move,
+						source: egui::MouseWheelSource::Unknown,
+						unit: egui::MouseWheelUnit::Point,
+						delta: egui::vec2(0.0, -240.0),
+						modifiers: Modifiers::NONE,
+					},
+				],
 			);
+			let _ = h.frame(&ctx, vec![]);
+			let allow = h
+				.allow_radios
+				.iter()
+				.find(|(label, _)| label.contains("View Channel"))
+				.unwrap()
+				.1
+				.center();
+			h.click(&ctx, allow, PointerButton::Primary);
 			let (_, text) = h.frame(&ctx, vec![]);
 			let save = text
 				.iter()
@@ -3210,10 +3296,15 @@ mod tests {
 				panic!("save must issue an edit")
 			};
 			assert_eq!(sent_before, before);
-			assert!(after.overwrites.contains(&p::Overwrite {
-				allow: preserved.allow | p::VIEW_CHANNEL,
-				..preserved
-			}));
+			assert!(
+				after.overwrites.contains(&p::Overwrite {
+					allow: preserved.allow | p::VIEW_CHANNEL,
+					..preserved
+				}),
+				"kind={kind} width={width} allow_pos={allow:?} after={:?} preserved={preserved:?} radios={:?}",
+				after.overwrites,
+				h.allow_radios,
+			);
 			assert!(
 				after.overwrites.iter().any(|o| o.id == guild
 					&& o.kind == 0 && o.deny & p::VIEW_CHANNEL != 0
@@ -3259,6 +3350,7 @@ mod tests {
 			prefs: Default::default(),
 			commands: vec![],
 			copied: vec![],
+			allow_radios: vec![],
 			width: 1000.0,
 		};
 		let (source, _) = h.frame(&ctx, vec![]);
@@ -3307,12 +3399,13 @@ mod tests {
 			},
 			commands: vec![],
 			copied: vec![],
+			allow_radios: vec![],
 			width: 320.0,
 		};
 		let (source, _) = h.frame(&ctx, vec![]);
 		h.click(&ctx, source.rect.center(), PointerButton::Secondary);
 		let (_, text) = h.frame(&ctx, vec![]);
-		assert!(text.iter().any(|(label, _)| label == "Add To Favorites"));
+		assert!(text.iter().any(|(label, _)| label == "Add to favorites"));
 		let remove = text
 			.iter()
 			.find(|(label, _)| label == "Remove from device favorites")
@@ -3335,10 +3428,10 @@ mod tests {
 	fn context_menu_keyboard_mouse_permissions_and_delete_confirmation() {
 		for light in [false, true] {
 			for action in [
-				"Add To Favorites",
-				"Copy Channel ID",
-				"Invite to Channel",
-				"Delete Channel",
+				"Add to favorites",
+				"Copy channel ID",
+				"Invite to channel",
+				"Delete channel",
 			] {
 				let ctx = egui::Context::default();
 				design::apply(&ctx);
@@ -3359,6 +3452,7 @@ mod tests {
 					prefs: ChannelPreferences::default(),
 					commands: vec![],
 					copied: vec![],
+					allow_radios: vec![],
 					width: 320.0,
 				};
 				let (row, _) = h.frame(&ctx, vec![]);
@@ -3379,17 +3473,17 @@ mod tests {
 				}
 				let (_, text) = h.frame(&ctx, vec![]);
 				for expected in [
-					"Mark As Read",
-					"Add To Favorites",
-					"Invite to Channel",
-					"Copy Link",
-					"Mute Channel",
-					"Notification Settings",
-					"Edit Channel",
-					"Duplicate Channel",
-					"Create Channel",
-					"Delete Channel",
-					"Copy Channel ID",
+					"Mark as read",
+					"Add to favorites",
+					"Invite to channel",
+					"Copy link",
+					"Mute channel",
+					"Notification settings",
+					"Edit channel",
+					"Duplicate channel",
+					"Create channel",
+					"Delete channel",
+					"Copy channel ID",
 				] {
 					let rect = text
 						.iter()
@@ -3417,7 +3511,7 @@ mod tests {
 					"Opening a dialog does not send a destructive action"
 				);
 				match action {
-					"Add To Favorites" => assert_eq!(
+					"Add to favorites" => assert_eq!(
 						h.menu.shortcut_requested,
 						Some(crate::shortcuts::Intent {
 							channel: Id(20),
@@ -3425,8 +3519,8 @@ mod tests {
 							on: true,
 						})
 					),
-					"Copy Channel ID" => assert_eq!(h.copied, ["20"]),
-					"Invite to Channel" => {
+					"Copy channel ID" => assert_eq!(h.copied, ["20"]),
+					"Invite to channel" => {
 						assert_eq!(h.menu.invite_requested, Some((Id(10), Id(20))))
 					}
 					_ => {
@@ -3434,7 +3528,7 @@ mod tests {
 						h.click(
 							&ctx,
 							text.iter()
-								.find(|(label, _)| label == "Delete Channel")
+								.find(|(label, _)| label == "Delete channel")
 								.unwrap()
 								.1
 								.center(),
@@ -3461,11 +3555,11 @@ mod tests {
 				h.click(&ctx, row.rect.center(), PointerButton::Secondary);
 				let (_, text) = h.frame(&ctx, vec![]);
 				for hidden in [
-					"Invite to Channel",
-					"Edit Channel",
-					"Duplicate Channel",
-					"Create Channel",
-					"Delete Channel",
+					"Invite to channel",
+					"Edit channel",
+					"Duplicate channel",
+					"Create channel",
+					"Delete channel",
 				] {
 					assert!(!text.iter().any(|(label, _)| label == hidden));
 				}
@@ -3549,7 +3643,7 @@ mod tests {
 		let submit_pos = labels
 			.iter()
 			.rev()
-			.find(|(text, _)| text == "Create Channel")
+			.find(|(text, _)| text == "Create channel")
 			.expect("Create Channel button")
 			.1
 			.center();
@@ -3602,7 +3696,7 @@ mod tests {
 		let submit_pos = labels
 			.iter()
 			.rev()
-			.find(|(text, _)| text == "Create Category")
+			.find(|(text, _)| text == "Create category")
 			.expect("Create Category button")
 			.1
 			.center();

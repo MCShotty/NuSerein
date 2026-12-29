@@ -130,8 +130,8 @@ impl PostMenu {
 					if view.contains(Shortcut::Favorite, post.id)
 						&& post_row(
 							ui,
-							icons::Icon::Star,
-							"Remove from device favorites",
+							icons::Icon::DeviceMobile,
+							"channel-menu-context-remove-from-device-favorites",
 							view.available(),
 							false,
 						)
@@ -145,7 +145,11 @@ impl PostMenu {
 					let followed = details.is_some_and(|d| d.followed);
 					if post_row(
 						ui,
-						icons::Icon::Bell,
+						if followed {
+							icons::Icon::EyeSlash
+						} else {
+							icons::Icon::Inbox
+						},
 						&if followed {
 							noun_action(
 								noun,
@@ -234,7 +238,7 @@ impl PostMenu {
 					}
 					if state.is_forum_post(post.id)
 						&& state.can_edit_post(post.id)
-						&& post_row(ui, icons::Icon::Bookmark, "post-tags-title", ready, false)
+						&& post_row(ui, icons::Icon::Hash, "post-tags-title", ready, false)
 							.clicked()
 					{
 						intent = Some(Intent::Tags);
@@ -289,7 +293,7 @@ impl PostMenu {
 						}
 						server_menu::menu_submenu_row(
 							ui,
-							icons::Icon::Bell,
+							icons::Icon::Sliders,
 							"post-menu-context-notification-settings",
 							colors.text,
 							|ui| {

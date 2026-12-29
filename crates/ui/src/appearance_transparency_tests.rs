@@ -133,40 +133,39 @@ fn settings_colors(light: bool, size: Vec2, effects: (bool, u8)) -> SettingsColo
 		.rects
 		.iter()
 		.find(|(rect, radius, fill)| {
-			*radius == CornerRadius::same(crate::dialog::RADIUS)
-				&& rect.width() > 280.0
-				&& rect.height() > 240.0
+			*radius == CornerRadius::ZERO
+				&& rect.width() >= size.x - 1.0
+				&& rect.height() >= size.y - 1.0
 				&& fill.a() == 255
 		})
 		.expect("Appearance modal surface must be painted");
-	let wide = size.x - 32.0 >= 620.0;
-	let navigation =
-		wide.then(|| {
-			paint
-				.rects
-				.iter()
-				.find(|(rect, radius, fill)| {
-					(200.0..=260.0).contains(&rect.width())
-						&& rect.height() > 240.0
-						&& (rect.left() - modal_rect.left()).abs() < 32.0
-						&& (rect.top() - modal_rect.top()).abs() < 32.0
-						&& radius.nw > 0 && radius.sw > 0
-						&& radius.ne == 0 && radius.se == 0
-						&& fill.a() == 255
-				})
-				.unwrap_or_else(|| {
-					let candidates: Vec<_> = paint
-						.rects
-						.iter()
-						.filter(|(rect, _, _)| rect.height() > 240.0)
-						.take(8)
-						.collect();
-					panic!(
-						"wide Appearance navigation must be painted beside {modal_rect:?}: {candidates:?}"
-					)
-				})
-				.2
-		});
+	let wide = size.x >= 620.0;
+	let navigation = wide.then(|| {
+		let max_nav_w = (size.x - 1160.0).max(0.0) * 0.5 + 260.0;
+		paint
+			.rects
+			.iter()
+			.find(|(rect, radius, fill)| {
+				(200.0..=max_nav_w).contains(&rect.width())
+					&& rect.height() >= size.y - 1.0
+					&& (rect.left() - modal_rect.left()).abs() < 1.0
+					&& (rect.top() - modal_rect.top()).abs() < 1.0
+					&& *radius == CornerRadius::ZERO
+					&& fill.a() == 255
+			})
+			.unwrap_or_else(|| {
+				let candidates: Vec<_> = paint
+					.rects
+					.iter()
+					.filter(|(rect, _, _)| rect.height() > 240.0)
+					.take(8)
+					.collect();
+				panic!(
+					"wide Appearance navigation must be painted beside {modal_rect:?}: {candidates:?}"
+				)
+			})
+			.2
+	});
 	let previews: Vec<_> = paint
 		.rects
 		.iter()

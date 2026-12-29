@@ -485,7 +485,7 @@ fn system_icon(kind: u8, colors: &crate::design::Palette) -> (crate::icons::Icon
 		5 => (Icon::Image, colors.muted),
 		6 => (Icon::Pin, colors.muted),
 		8..=11 => (
-			Icon::Sparkle,
+			Icon::Boost,
 			crate::design::role_name_color(BOOST_RGB, colors.chat, colors.accent),
 		),
 		12 | 27..=31 => (Icon::Megaphone, colors.muted),
@@ -591,8 +591,8 @@ fn thread_card(
 		let text_right = rect.right() - 16.0;
 		let open_width = painter
 			.layout_no_wrap(
-				"View thread ›".to_owned(),
-				egui::FontId::proportional(13.0),
+				"View thread".to_owned(),
+				egui::FontId::proportional(crate::design::FONT_CAPTION),
 				colors.link,
 			)
 			.size()
@@ -600,13 +600,14 @@ fn thread_card(
 		painter.text(
 			egui::pos2(text_right, rect.center().y),
 			egui::Align2::RIGHT_CENTER,
-			"View thread ›",
-			egui::FontId::proportional(13.0),
+			"View thread",
+			egui::FontId::proportional(crate::design::FONT_CAPTION),
 			colors.link,
 		);
 		let name_width = (text_right - open_width - 12.0 - text_left).max(40.0);
 		let name = egui::WidgetText::from(
-			crate::design::semibold(ui, thread.name.as_str(), 14.5).color(colors.text_strong),
+			crate::design::semibold(ui, thread.name.as_str(), crate::design::FONT_BODY)
+				.color(colors.text_strong),
 		)
 		.into_galley(
 			ui,
@@ -619,14 +620,17 @@ fn thread_card(
 			name,
 			colors.text_strong,
 		);
-		let activity =
-			egui::WidgetText::from(RichText::new(&activity_text).size(12.5).color(colors.muted))
-				.into_galley(
-					ui,
-					Some(egui::TextWrapMode::Truncate),
-					name_width,
-					egui::FontSelection::Default,
-				);
+		let activity = egui::WidgetText::from(
+			RichText::new(&activity_text)
+				.size(crate::design::FONT_CAPTION)
+				.color(colors.muted),
+		)
+		.into_galley(
+			ui,
+			Some(egui::TextWrapMode::Truncate),
+			name_width,
+			egui::FontSelection::Default,
+		);
 		activity_elided = activity.elided;
 		painter.galley(
 			egui::pos2(text_left, rect.top() + 30.0),
@@ -1152,7 +1156,7 @@ fn dm_intro(
 							.size(14.0)
 							.color(colors.muted),
 					);
-					ui.label(RichText::new("•").color(colors.muted));
+					ui.label(RichText::new("·").color(colors.muted));
 				}
 				let enabled = crate::profiles::actions_enabled(state);
 				let button = |ui: &mut egui::Ui,
@@ -1843,7 +1847,7 @@ fn message_actions(
 							(86400, "inbox-in-day"),
 							(604800, "inbox-in-week"),
 						] {
-							if ui.button(crate::i18n::translate(key)).clicked() {
+							if crate::server_menu::plain_menu_row(ui, key, false).clicked() {
 								controls.save = Some(client_core::inbox::Action::Save {
 									channel: message.channel,
 									message: message.id,
@@ -1855,8 +1859,7 @@ fn message_actions(
 								ui.close();
 							}
 						}
-						if ui
-							.button(crate::i18n::translate("menu-reminder-custom"))
+						if crate::server_menu::plain_menu_row(ui, "menu-reminder-custom", false)
 							.clicked()
 						{
 							controls.custom_reminder = Some(owner);
@@ -1993,7 +1996,9 @@ fn message_actions(
 						Icon::Activities,
 						|ui| {
 							for action in extension_actions {
-								if ui.button(&action.label).clicked() {
+								if crate::server_menu::plain_menu_row(ui, &action.label, false)
+									.clicked()
+								{
 									*extension_request =
 										Some((action.clone(), message.display_text().into_owned()));
 									ui.close();
@@ -2069,7 +2074,7 @@ fn message_actions(
 			if menu_ui::row(
 				ui,
 				"timeline-message-actions-copy-message-id",
-				Icon::FileText,
+				Icon::Copy,
 				true,
 				false,
 			)
@@ -2723,7 +2728,7 @@ impl TimelineView {
 		let time = if at.date() == crate::local_time::now().date() {
 			clock
 		} else {
-			format!("{} {}, {clock}", at.month(), at.day())
+			format!("{}, {clock}", crate::local_time::short_date(at.date()))
 		};
 		Some(crate::i18n::translate_count(
 			if more {
@@ -3762,12 +3767,12 @@ impl TimelineView {
 								timestamp(previous.id).date() != timestamp(id).date()
 							}) {
 								let date = timestamp(id);
-								divider(
-									ui,
-									format!("{} {}, {}", date.month(), date.day(), date.year()),
-									false,
-									self.compact_messages,
-								);
+								let label = crate::local_time::discord_timestamp(
+									date.unix_timestamp(),
+									b'D',
+								)
+								.unwrap_or_else(|| crate::local_time::short_date(date.date()));
+								divider(ui, label, false, self.compact_messages);
 							}
 							if self.unread_boundary == Some(id) {
 								divider(ui, "New messages".into(), true, self.compact_messages);
@@ -6310,12 +6315,7 @@ mod tests {
 				}
 				output.drop_without_applying_deltas();
 			}
-			for label in [
-				"Robin",
-				"\u{21aa} Forwarded",
-				"Forwarded caption",
-				"Synthetic.mp3",
-			] {
+			for label in ["Robin", "Forwarded", "Forwarded caption", "Synthetic.mp3"] {
 				assert!(
 					painted.iter().any(|text| text == label),
 					"missing {label}: {painted:?}"
@@ -6423,12 +6423,12 @@ mod tests {
 			assert_eq!(
 				labels
 					.iter()
-					.filter(|(text, _)| text == "Copy Text")
+					.filter(|(text, _)| text == "Copy text")
 					.count(),
 				1
 			);
 			assert_eq!(
-				labels.iter().any(|(text, _)| text == "Copy Link"),
+				labels.iter().any(|(text, _)| text == "Copy link"),
 				link_focus
 			);
 			assert!(view.opening.is_none());
@@ -6564,23 +6564,23 @@ mod tests {
 			output.drop_without_applying_deltas();
 		}
 		let expected = [
-			"Add Reaction",
-			"Edit Message",
+			"Add reaction",
+			"Edit message",
 			"Reply",
 			"Forward",
-			"Create Thread",
-			"Copy Text",
-			"Pin Message",
-			"Bookmark Message",
-			"Create Reminder",
-			"Mark Unread",
-			"Copy Message Link",
-			"Speak Message",
+			"Create thread",
+			"Copy text",
+			"Pin message",
+			"Bookmark message",
+			"Create reminder",
+			"Mark unread",
+			"Copy message link",
+			"Speak message",
 			"Mark read through here",
-			"Delete Message",
-			"Copy Link",
-			"Open Link",
-			"Copy Message ID",
+			"Delete message",
+			"Copy link",
+			"Open link",
+			"Copy message ID",
 		];
 		let mut last = 0;
 		for label in expected {
@@ -6591,7 +6591,7 @@ mod tests {
 			assert!(index >= last, "{label} is out of order: {painted:?}");
 			last = index;
 		}
-		assert!(!painted.iter().any(|text| text == "Report Message"));
+		assert!(!painted.iter().any(|text| text == "Report message"));
 	}
 	#[test]
 	fn message_menu_allows_authorized_delete_without_exposing_other_authors_edit() {
@@ -6672,21 +6672,21 @@ mod tests {
 			}
 			frame(vec![]);
 			let labels = frame(vec![]);
-			assert!(labels.iter().any(|(label, _)| label == "Copy Text"));
+			assert!(labels.iter().any(|(label, _)| label == "Copy text"));
 			assert_eq!(
 				labels
 					.iter()
-					.any(|(label, _)| label.starts_with("Create Thread")),
+					.any(|(label, _)| label.starts_with("Create thread")),
 				own,
 				"Create Thread appears only where a thread may be started"
 			);
-			assert_eq!(labels.iter().any(|(label, _)| label == "Edit Message"), own);
+			assert_eq!(labels.iter().any(|(label, _)| label == "Edit message"), own);
 			let delete = labels
 				.iter()
-				.find(|(label, _)| label.starts_with("Delete Message"));
+				.find(|(label, _)| label.starts_with("Delete message"));
 			assert_eq!(delete.is_some(), own || can_delete);
 			let action = if own {
-				labels.iter().find(|(label, _)| label == "Edit Message")
+				labels.iter().find(|(label, _)| label == "Edit message")
 			} else {
 				delete
 			};
@@ -7388,8 +7388,7 @@ mod tests {
 					.count(),
 				1
 			);
-			let unsupported =
-				crate::i18n::translate_args("conversation-unsupported-type", &[("kind", "222")]);
+			let unsupported = crate::i18n::translate("conversation-unsupported-type");
 			assert!(painted.iter().any(|s| s == &unsupported));
 		}
 	}
@@ -8125,12 +8124,12 @@ mod tests {
 			// Shared actions keep their order on selectable text, row whitespace and
 			// Shift+right-click. Extra Serein actions belong only to toolbar overflow.
 			let menu_labels = [
-				"Edit Message",
+				"Edit message",
 				"Reply",
-				"Copy Text",
-				"Mark Unread",
+				"Copy text",
+				"Mark unread",
 				"Mark read through here",
-				"Delete Message",
+				"Delete message",
 			];
 			for (button, point, modifiers) in [
 				(
@@ -8514,7 +8513,7 @@ mod tests {
 			);
 		}
 		let menu_labels = render(&mut view, &mut state, vec![]);
-		for menu in ["Copy Text", "Reply", "Pin Message"] {
+		for menu in ["Copy text", "Reply", "Pin message"] {
 			assert!(
 				!menu_labels.iter().any(|(label, _)| label == menu),
 				"Reaction right click also opened the message menu: {menu_labels:?}"

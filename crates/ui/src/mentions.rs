@@ -1296,14 +1296,15 @@ impl Menu {
 		} else {
 			0
 		};
+		let max_height = (anchor.top() - bounds.top() - 16.0)
+			.max(1.0)
+			.min(bounds.height());
 		let rows = (self.candidates.len().max(1) as f32
 			+ section_count as f32 * 24.0 / ROW
 			+ f32::from(self.cooldown_seconds.is_some()))
 		.min(VISIBLE_ROWS)
-		.min(((bounds.height() - HEADER - PADDING) / ROW).max(1.0));
-		let height = (HEADER + rows * ROW + PADDING)
-			.min(bounds.height())
-			.max(1.0);
+		.min(((max_height - HEADER - PADDING) / ROW).max(1.0));
+		let height = (HEADER + rows * ROW + PADDING).min(max_height).max(1.0);
 		let x = anchor
 			.left()
 			.clamp(bounds.left(), (bounds.right() - width).max(bounds.left()));

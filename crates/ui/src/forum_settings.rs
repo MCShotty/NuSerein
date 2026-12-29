@@ -386,7 +386,7 @@ impl ForumSettingsUi {
 					dialog::action(
 						ui,
 						"forum-settings-tags-create-tag",
-						dialog::Action::Primary,
+						dialog::Action::Outline,
 					)
 				})
 				.inner;
@@ -502,7 +502,7 @@ impl ForumSettingsUi {
 							} else {
 								"forum-settings-tag-editor-add-tag"
 							},
-							dialog::Action::Primary,
+							dialog::Action::Outline,
 						)
 					})
 					.inner
@@ -676,7 +676,7 @@ impl ForumSettingsUi {
 							crate::i18n::translate("forum-settings-chooser-server-emoji"),
 							crate::i18n::translate("forum-settings-chooser-then-standard-emoji")
 						))
-						.size(11.0)
+						.size(design::FONT_CAPTION)
 						.color(design::palette(ui).muted),
 					);
 				}
@@ -704,7 +704,7 @@ pub(crate) fn slowmode(ui: &mut egui::Ui, salt: &str, seconds: &mut u32) {
 			)
 	};
 	egui::ComboBox::from_id_salt(salt)
-		.width(ui.available_width().min(560.0))
+		.width(ui.available_width().min(design::CONTROL_DROPDOWN_WIDTH))
 		.selected_text(label(*seconds))
 		.show_ui(ui, |ui| {
 			for (step, text) in SLOWMODE {
@@ -724,7 +724,7 @@ fn select<T: Copy + PartialEq>(
 		.find(|(option, _)| option == value)
 		.map_or("", |(_, label)| label);
 	egui::ComboBox::from_id_salt(salt)
-		.width(ui.available_width().min(560.0))
+		.width(ui.available_width().min(design::CONTROL_DROPDOWN_WIDTH))
 		.selected_text(crate::i18n::translate_if_key(current))
 		.show_ui(ui, |ui| {
 			for (option, label) in options {
@@ -747,7 +747,7 @@ fn reaction_preview(
 	let painter = ui.painter();
 	painter.rect(
 		rect,
-		10,
+		design::RADIUS_OVERLAY,
 		colors.raised,
 		egui::Stroke::new(1.0, colors.border),
 		egui::StrokeKind::Inside,
@@ -759,14 +759,14 @@ fn reaction_preview(
 		)
 	};
 	for (y, width) in [(16.0, 140.0), (30.0, 100.0), (50.0, 120.0), (64.0, 80.0)] {
-		painter.rect_filled(bar(y, width), 4, colors.hover);
+		painter.rect_filled(bar(y, width), design::RADIUS_MICRO, colors.hover);
 	}
 	painter.rect_filled(
 		egui::Rect::from_min_size(
 			egui::pos2(rect.right() - 70.0, rect.top() + 14.0),
 			egui::Vec2::splat(56.0),
 		),
-		8,
+		design::inner_radius(design::RADIUS_OVERLAY, 8),
 		colors.hover,
 	);
 	let chip_y = rect.bottom() - 26.0;
@@ -790,11 +790,4 @@ fn reaction_preview(
 			colors.muted,
 		),
 	}
-	ui.painter().text(
-		egui::pos2(rect.left() + 38.0, chip_y),
-		egui::Align2::LEFT_CENTER,
-		"17",
-		egui::FontId::new(13.0, design::semibold_family(ui.ctx())),
-		colors.text,
-	);
 }

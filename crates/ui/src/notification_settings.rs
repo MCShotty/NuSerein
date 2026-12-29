@@ -30,6 +30,7 @@ mod tests {
 		}
 		for (width, dark) in [(320.0, true), (900.0, false)] {
 			let ctx = egui::Context::default();
+			ctx.enable_accesskit();
 			ctx.set_visuals(if dark {
 				egui::Visuals::dark()
 			} else {
@@ -38,6 +39,7 @@ mod tests {
 			let mut view = MessagingUi::default();
 			let render = |view: &mut MessagingUi, events| {
 				let mut labels = vec![];
+				let mut buttons = vec![];
 				let output = ctx.run_ui(
 					egui::RawInput {
 						screen_rect: Some(egui::Rect::from_min_size(
@@ -59,10 +61,26 @@ mod tests {
 				for shape in &output.shapes {
 					texts(&shape.shape, &mut labels);
 				}
+				if let Some(update) = &output.platform_output.accesskit_update {
+					for (_, node) in &update.nodes {
+						if node.role() == egui::Role::Button
+							&& let Some(label) = node.label()
+							&& let Some(bounds) = node.bounds()
+						{
+							buttons.push((
+								label.to_owned(),
+								egui::Rect::from_min_max(
+									egui::pos2(bounds.x0 as f32, bounds.y0 as f32),
+									egui::pos2(bounds.x1 as f32, bounds.y1 as f32),
+								),
+							));
+						}
+					}
+				}
 				output.drop_without_applying_deltas();
-				labels
+				(labels, buttons)
 			};
-			let labels = render(&mut view, vec![]);
+			let (labels, buttons) = render(&mut view, vec![]);
 			for label in [
 				"Overview",
 				"Sounds",
@@ -85,16 +103,16 @@ mod tests {
 				assert!(!labels.iter().any(|(s, _)| s == label), "stale {label}");
 			}
 			for (label, sound) in [
-				("Outgoing Ring", Sound::OutgoingRing),
-				("Camera On", Sound::CameraOn),
-				("Screen Share Started", Sound::ScreenShareOn),
-				("Call Joined", Sound::UserJoin),
-				("User Left Call", Sound::UserLeave),
+				("Outgoing ring", Sound::OutgoingRing),
+				("Camera on", Sound::CameraOn),
+				("Screen share started", Sound::ScreenShareOn),
+				("Call joined", Sound::UserJoin),
+				("User left call", Sound::UserLeave),
 			] {
-				let point = labels
+				let expected = format!("Preview Sound: {label}");
+				let point = buttons
 					.iter()
-					.skip_while(|(text, _)| text != label)
-					.find(|(text, _)| text == "Preview Sound")
+					.find(|(text, _)| text == &expected)
 					.unwrap_or_else(|| panic!("missing preview for {label}"))
 					.1
 					.center();
@@ -114,10 +132,10 @@ mod tests {
 				}
 				assert_eq!(view.notification_preview.take(), Some(sound));
 			}
-			let labels = render(&mut view, vec![]);
-			let point = labels
+			let (_, buttons) = render(&mut view, vec![]);
+			let point = buttons
 				.iter()
-				.find(|(text, _)| text == "Preview Sound")
+				.find(|(text, _)| text == "Preview Sound: New message")
 				.unwrap()
 				.1
 				.center();
@@ -279,62 +297,62 @@ impl MessagingUi {
 			design::card_divider(ui);
 			let sounds = vec![
 				(
-					"New Message",
+					"notification-sound-message",
 					&mut self.notification_options.new_message,
 					Sound::Message,
 				),
 				(
-					"New Message in the channel I'm currently reading",
+					"notification-sound-current-channel",
 					&mut self.notification_options.current_channel,
 					Sound::CurrentChannel,
 				),
 				(
-					"Incoming Ring",
+					"notification-sound-incoming-ring",
 					&mut self.notification_options.incoming_ring,
 					Sound::IncomingRing,
 				),
 				(
-					"Outgoing Ring",
+					"notification-sound-outgoing-ring",
 					&mut self.notification_options.outgoing_ring,
 					Sound::OutgoingRing,
 				),
 				(
-					"Microphone Muted",
+					"notification-sound-mute",
 					&mut self.notification_options.mute,
 					Sound::Mute,
 				),
 				(
-					"Microphone Unmuted",
+					"notification-sound-unmute",
 					&mut self.notification_options.unmute,
 					Sound::Unmute,
 				),
 				(
-					"Deafen",
+					"notification-sound-deafen",
 					&mut self.notification_options.deafen,
 					Sound::Deafen,
 				),
 				(
-					"Undeafen",
+					"notification-sound-undeafen",
 					&mut self.notification_options.undeafen,
 					Sound::Undeafen,
 				),
 				(
-					"Camera On",
+					"notification-sound-camera-on",
 					&mut self.notification_options.camera_on,
 					Sound::CameraOn,
 				),
 				(
-					"Screen Share Started",
+					"notification-sound-screen-share-on",
 					&mut self.notification_options.screen_share_on,
 					Sound::ScreenShareOn,
 				),
 				(
-					"Call Joined",
+					"notification-sound-user-join",
 					&mut self.notification_options.user_join,
 					Sound::UserJoin,
 				),
 				(
-					"User Left Call",
+					"notification-sound-user-leave",
 					&mut self.notification_options.user_leave,
 					Sound::UserLeave,
 				),
@@ -388,17 +406,31 @@ impl MessagingUi {
 				if index > 0 {
 					design::card_divider(ui);
 				}
-				design::switch(ui, label, None, value);
-				if design::text_action(
-					ui,
-					&crate::i18n::translate(
+				let preview_label = format!(
+					"{}: {}",
+					crate::i18n::translate(
 						"notification-settings-notification-settings-preview-sound",
 					),
-				)
-				.clicked()
-				{
-					self.notification_preview = Some(sound);
-				}
+					crate::i18n::translate_if_key(label),
+				);
+				ui.horizontal(|ui| {
+					ui.spacing_mut().item_spacing.x = 6.0;
+					let switch_w = (ui.available_width() - 34.0).max(80.0);
+					ui.allocate_ui_with_layout(
+						egui::vec2(switch_w, 0.0),
+						egui::Layout::top_down(egui::Align::Min),
+						|ui| {
+							ui.set_width(switch_w);
+							design::switch(ui, label, None, value);
+						},
+					);
+					if crate::icons::button(ui, crate::icons::Icon::Play, 28.0, &preview_label)
+						.on_hover_text(preview_label)
+						.clicked()
+					{
+						self.notification_preview = Some(sound);
+					}
+				});
 			}
 			if !self.notification_sound_status.is_empty() {
 				design::card_divider(ui);

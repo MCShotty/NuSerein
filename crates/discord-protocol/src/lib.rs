@@ -97,7 +97,7 @@ pub const MAX_WIRE: usize = 4 * 1024 * 1024;
 /// and legitimately exceeds the per-event/REST bound. Retained projections keep their own limits.
 pub const MAX_GATEWAY_WIRE: usize = 64 * 1024 * 1024;
 #[derive(Debug, thiserror::Error)]
-#[error("Unsupported or oversized Discord payload")]
+#[error("Could not read response from Discord")]
 pub struct DecodeError;
 pub fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, DecodeError> {
 	decode_limited(bytes, MAX_WIRE)

@@ -272,9 +272,7 @@ mod search_tests {
 			}
 		)));
 		state.apply_messaging_permissions(request, Ok(Snapshot::default()));
-		let heading = Language::Spanish
-			.text("messaging-permissions-heading-friend-requests")
-			.to_uppercase();
+		let heading = Language::Spanish.text("messaging-permissions-heading-friend-requests");
 		let mut visible = false;
 		for step in 1..=30 {
 			let output = ctx.run_ui(input(f64::from(step) * 0.05), |ui| {
@@ -1392,223 +1390,237 @@ impl MessagingUi {
 		let composing = self.settings.ime_active || ime_this_frame;
 		let was_capturing = self.keybind_capture.is_some();
 		let colors = design::palette_for(ctx);
-		let size = ctx.content_rect().size() - egui::vec2(32.0, 40.0);
-		let width = size.x.clamp(0.0, 1100.0);
-		let height = size.y.clamp(0.0, 820.0);
+		let screen = ctx.content_rect();
+		let width = screen.width();
+		let height = screen.height();
 		let compact = width < 280.0 || height < 240.0;
 		let wide = width >= 620.0;
-		let modal = egui::Modal::new(egui::Id::unique("user-settings"))
-			.backdrop_color(egui::Color32::from_black_alpha(180))
-			.frame(
-				egui::Frame::new()
-					.fill(colors.chat.to_opaque())
-					.corner_radius(crate::dialog::RADIUS)
-					.shadow(ctx.style_of(ctx.theme()).visuals.window_shadow)
-					.stroke(egui::Stroke::new(1.0, colors.border)),
-			)
+		let inner_width = width.min(1160.0);
+		let id = egui::Id::unique("user-settings");
+		let modal = egui::Modal::new(id)
+			.area(egui::Modal::default_area(id).fixed_pos(screen.min))
+			.backdrop_color(colors.chat.to_opaque())
+			.frame(egui::Frame::new().fill(colors.chat.to_opaque()))
 			.show(ctx, |ui| {
-				ui.set_width(width);
-				ui.set_height(height);
+				ui.set_min_size(screen.size());
+				ui.set_max_size(screen.size());
+				let inner_rect =
+					egui::Rect::from_center_size(screen.center(), egui::vec2(inner_width, height));
 				if wide {
-					egui::Panel::left("settings-navigation")
-						.exact_size(232.0)
-						.resizable(false)
-						.frame(
-							egui::Frame::new()
-								.fill(colors.sidebar.to_opaque())
-								.corner_radius(egui::CornerRadius {
-									nw: crate::dialog::RADIUS,
-									sw: crate::dialog::RADIUS,
-									ne: 0,
-									se: 0,
-								})
-								.inner_margin(egui::Margin {
-									left: 12,
-									right: 8,
-									top: 20,
-									bottom: 16,
-								}),
-						)
-						.show(ui, |ui| self.settings_navigation(ui, state));
+					let sidebar_right = inner_rect.left() + 232.0;
+					let sidebar_bg = egui::Rect::from_min_max(
+						screen.left_top(),
+						egui::pos2(sidebar_right, screen.bottom()),
+					);
+					ui.painter()
+						.rect_filled(sidebar_bg, 0, colors.sidebar.to_opaque());
+					ui.painter().vline(
+						sidebar_right - 0.5,
+						screen.y_range(),
+						egui::Stroke::new(1.0, colors.border),
+					);
 				}
-				egui::CentralPanel::default()
-					.frame(egui::Frame::new().inner_margin(egui::Margin {
-						left: if wide {
-							32
-						} else if compact {
-							8
-						} else {
-							20
-						},
-						right: if compact { 8 } else { 20 },
-						top: if compact { 8 } else { 24 },
-						bottom: if compact { 8 } else { 24 },
-					}))
-					.show(ui, |ui| {
-						let editing_theme =
-							self.settings.page == Page::Themes && self.extensions.editing_theme();
-						let heading = if editing_theme {
-							self.language.text("theme-maker")
-						} else {
-							self.settings.page.label(self.language)
-						};
-						let description = if editing_theme {
-							self.language.text("theme-maker-description")
-						} else {
-							self.settings.page.description(self.language)
-						};
-						if page_header(ui, &heading, &description, compact).clicked() {
-							self.settings.open = false;
-						}
-						if !wide {
-							ui.add_space(if compact { 2.0 } else { 8.0 });
-							if compact {
-								ui.horizontal_top(|ui| {
-									let search_width = ((ui.available_width()
-										- ui.spacing().item_spacing.x) * 0.5)
-										.max(1.0);
-									ui.allocate_ui_with_layout(
-										egui::vec2(search_width, 0.0),
-										egui::Layout::top_down(egui::Align::Min),
-										|ui| {
-											ui.set_width(search_width);
-											self.settings_search(ui);
-										},
-									);
-									self.settings_page_picker(ui);
-								});
+				ui.scope_builder(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
+					ui.set_width(inner_width);
+					ui.set_height(height);
+					if wide {
+						egui::Panel::left("settings-navigation")
+							.exact_size(232.0)
+							.resizable(false)
+							.show_separator_line(false)
+							.frame(
+								egui::Frame::new()
+									.fill(colors.sidebar.to_opaque())
+									.inner_margin(egui::Margin {
+										left: 12,
+										right: 8,
+										top: 24,
+										bottom: 16,
+									}),
+							)
+							.show(ui, |ui| self.settings_navigation(ui, state));
+					}
+					egui::CentralPanel::default()
+						.frame(egui::Frame::new().inner_margin(egui::Margin {
+							left: if wide {
+								32
+							} else if compact {
+								8
 							} else {
-								self.settings_search(ui);
-								self.settings_page_picker(ui);
+								20
+							},
+							right: if compact { 8 } else { 20 },
+							top: if compact { 8 } else { 24 },
+							bottom: if compact { 8 } else { 24 },
+						}))
+						.show(ui, |ui| {
+							let editing_theme = self.settings.page == Page::Themes
+								&& self.extensions.editing_theme();
+							let heading = if editing_theme {
+								self.language.text("theme-maker")
+							} else {
+								self.settings.page.label(self.language)
+							};
+							let description = if editing_theme {
+								self.language.text("theme-maker-description")
+							} else {
+								self.settings.page.description(self.language)
+							};
+							if page_header(ui, &heading, &description, compact).clicked() {
+								self.settings.open = false;
 							}
-						}
-						ui.add_space(if compact { 0.0 } else { 8.0 });
-						crate::dialog::settings_signal(
-							ui,
-							egui::Id::unique("user-settings-page"),
-							egui::Id::unique((
-								self.settings.page as u8,
-								self.extensions.theme_editor_tab_key(),
-							)),
-						);
-						if self.settings.page == Page::Themes && self.extensions.editing_theme() {
-							self.extensions.theme_editor_toolbar(ui);
-							ui.add_space(12.0);
-						}
-						self.cancel_search_jump_on_content_interaction(ui);
-						let content_scroll = if compact {
-							egui::ScrollArea::both()
-						} else {
-							egui::ScrollArea::vertical()
-						};
-						content_scroll
-							.id_salt((
-								"settings-content",
-								self.settings.page as u8,
-								self.extensions.theme_editor_tab_key(),
-							))
-							.auto_shrink([false, false])
-							.show(ui, |ui| {
-								crate::scroll::claim_wheel_content(ui);
-								let scroll_padding = if self.settings.page == Page::Profile {
-									8.0
+							if !wide {
+								ui.add_space(if compact { 2.0 } else { 8.0 });
+								if compact {
+									ui.horizontal_top(|ui| {
+										let search_width = ((ui.available_width()
+											- ui.spacing().item_spacing.x) * 0.5)
+											.max(1.0);
+										ui.allocate_ui_with_layout(
+											egui::vec2(search_width, 0.0),
+											egui::Layout::top_down(egui::Align::Min),
+											|ui| {
+												ui.set_width(search_width);
+												self.settings_search(ui);
+											},
+										);
+										self.settings_page_picker(ui);
+									});
 								} else {
-									0.0
-								};
-								ui.set_width(
-									(ui.available_width() - scroll_padding)
-										.min(design::SETTINGS_CONTENT_WIDTH),
-								);
-								ui.spacing_mut().item_spacing.y = 12.0;
-								let jump = self
-									.settings
-									.search_jump
-									.take()
-									.filter(|target| target.page == self.settings.page);
-								let section_jump =
-									jump.filter(|target| target.page == Page::MessagingPermissions);
-								let control_jump =
-									jump.filter(|target| target.page != Page::MessagingPermissions);
-								let search_scope =
-									SearchScrollScope::new(control_jump, self.language);
-								match self.settings.page {
-									Page::General => self.general_settings(ui, state.demo),
-									Page::LanguageTime => self.language_time_settings(ui),
-									Page::Account => self.account_page(ui, state, commands),
-									Page::Privacy => {
-										self.privacy_settings(ui, state, commands, false)
-									}
-									Page::ContentFilters => {
-										self.privacy_settings(ui, state, commands, true)
-									}
-									Page::Connections => {
-										self.connection_settings(ui, state, commands)
-									}
-									Page::AuthorizedApps => {
-										self.authorized_apps_settings(ui, state, commands)
-									}
-									Page::Devices => self.devices_settings(ui, state, commands),
-									Page::StreamerMode => self.streamer_mode_settings(ui),
-									Page::Accessibility => self.accessibility_settings(ui),
-									Page::Profile => self.profile_settings(ui, state, commands),
-									Page::Appearance => self.appearance_settings(ui, state.demo),
-									Page::Chat => self.chat_settings(ui, state.demo),
-									Page::MessagingPermissions => {
-										self.messaging_permissions_settings(ui, state, commands);
-										if let Some(target) = section_jump
-											&& let Some(tab) =
-												crate::messaging_permissions::Tab::ALL
-													.into_iter()
-													.find(|tab| tab.label() == target.anchor)
-										{
-											self.settings.messaging_permissions.jump = Some(tab);
-											self.settings.messaging_permissions.active = tab;
-											ui.ctx().request_repaint();
+									self.settings_search(ui);
+									self.settings_page_picker(ui);
+								}
+							}
+							ui.add_space(if compact { 0.0 } else { 8.0 });
+							crate::dialog::settings_signal(
+								ui,
+								egui::Id::unique("user-settings-page"),
+								egui::Id::unique((
+									self.settings.page as u8,
+									self.extensions.theme_editor_tab_key(),
+								)),
+							);
+							if self.settings.page == Page::Themes && self.extensions.editing_theme()
+							{
+								self.extensions.theme_editor_toolbar(ui);
+								ui.add_space(12.0);
+							}
+							self.cancel_search_jump_on_content_interaction(ui);
+							let content_scroll = if compact {
+								egui::ScrollArea::both()
+							} else {
+								egui::ScrollArea::vertical()
+							};
+							content_scroll
+								.id_salt((
+									"settings-content",
+									self.settings.page as u8,
+									self.extensions.theme_editor_tab_key(),
+								))
+								.auto_shrink([false, false])
+								.show(ui, |ui| {
+									crate::scroll::claim_wheel_content(ui);
+									ui.set_width(
+										ui.available_width().min(design::SETTINGS_CONTENT_WIDTH),
+									);
+									ui.spacing_mut().item_spacing.y = 12.0;
+									let jump = self
+										.settings
+										.search_jump
+										.take()
+										.filter(|target| target.page == self.settings.page);
+									let section_jump = jump
+										.filter(|target| target.page == Page::MessagingPermissions);
+									let control_jump = jump
+										.filter(|target| target.page != Page::MessagingPermissions);
+									let search_scope =
+										SearchScrollScope::new(control_jump, self.language);
+									match self.settings.page {
+										Page::General => self.general_settings(ui, state.demo),
+										Page::LanguageTime => self.language_time_settings(ui),
+										Page::Account => self.account_page(ui, state, commands),
+										Page::Privacy => {
+											self.privacy_settings(ui, state, commands, false)
+										}
+										Page::ContentFilters => {
+											self.privacy_settings(ui, state, commands, true)
+										}
+										Page::Connections => {
+											self.connection_settings(ui, state, commands)
+										}
+										Page::AuthorizedApps => {
+											self.authorized_apps_settings(ui, state, commands)
+										}
+										Page::Devices => self.devices_settings(ui, state, commands),
+										Page::StreamerMode => self.streamer_mode_settings(ui),
+										Page::Accessibility => self.accessibility_settings(ui),
+										Page::Profile => self.profile_settings(ui, state, commands),
+										Page::Appearance => {
+											self.appearance_settings(ui, state.demo)
+										}
+										Page::Chat => self.chat_settings(ui, state.demo),
+										Page::MessagingPermissions => {
+											self.messaging_permissions_settings(
+												ui, state, commands,
+											);
+											if let Some(target) = section_jump
+												&& let Some(tab) =
+													crate::messaging_permissions::Tab::ALL
+														.into_iter()
+														.find(|tab| tab.label() == target.anchor)
+											{
+												self.settings.messaging_permissions.jump =
+													Some(tab);
+												self.settings.messaging_permissions.active = tab;
+												ui.ctx().request_repaint();
+											}
+										}
+										Page::Notifications => {
+											self.notification_settings(ui, state.demo)
+										}
+										Page::Activity => self.activity_settings(ui, state),
+										Page::Voice => {
+											self.voice_settings_content(
+												ui,
+												state.demo,
+												state.voice.active.is_some(),
+												false,
+											);
+											crate::voice::global_entrance_settings(
+												ui, state, commands,
+											);
+										}
+										Page::Storage => self.storage_page(ui, state),
+										Page::Updates => self.update_settings(ui, state.demo),
+										Page::Keybinds => crate::keybinds::show(
+											ui,
+											&mut self.keybinds,
+											&mut self.keybind_capture,
+											self.global_keybind_status,
+										),
+										Page::Extensions | Page::Themes => {
+											self.extensions.confirm_external_links =
+												self.reading_preferences.confirm_external_links;
+											self.extensions
+												.select_themes(self.settings.page == Page::Themes);
+											self.extensions.settings(ui, state);
 										}
 									}
-									Page::Notifications => {
-										self.notification_settings(ui, state.demo)
+									if let Some(target) = control_jump
+										&& !search_scope.revealed()
+									{
+										// A profile can still be loading. Keep one bounded target until it appears,
+										// the query/page changes, or the settings window closes.
+										self.settings.search_jump = Some(target);
 									}
-									Page::Activity => self.activity_settings(ui, state),
-									Page::Voice => {
-										self.voice_settings_content(
-											ui,
-											state.demo,
-											state.voice.active.is_some(),
-											false,
-										);
-										crate::voice::global_entrance_settings(ui, state, commands);
+									if state.demo {
+										ui.add_space(20.0);
+										design::hint(ui, &self.language.text("offline-preview"));
 									}
-									Page::Storage => self.storage_page(ui, state),
-									Page::Updates => self.update_settings(ui, state.demo),
-									Page::Keybinds => crate::keybinds::show(
-										ui,
-										&mut self.keybinds,
-										&mut self.keybind_capture,
-										self.global_keybind_status,
-									),
-									Page::Extensions | Page::Themes => {
-										self.extensions.confirm_external_links =
-											self.reading_preferences.confirm_external_links;
-										self.extensions
-											.select_themes(self.settings.page == Page::Themes);
-										self.extensions.settings(ui, state);
-									}
-								}
-								if let Some(target) = control_jump
-									&& !search_scope.revealed()
-								{
-									// A profile can still be loading. Keep one bounded target until it appears,
-									// the query/page changes, or the settings window closes.
-									self.settings.search_jump = Some(target);
-								}
-								if state.demo {
-									ui.add_space(20.0);
-									design::hint(ui, &self.language.text("offline-preview"));
-								}
-								ui.add_space(24.0);
-							});
-					});
+									ui.add_space(24.0);
+								});
+						});
+				});
 			});
 		if modal.backdrop_response.clicked()
 			|| modal.response.should_close()
@@ -1779,7 +1791,7 @@ impl MessagingUi {
 				);
 				ui.label(
 					RichText::new(language.text("unofficial"))
-						.size(11.0)
+						.size(design::FONT_CAPTION)
 						.color(colors.muted),
 				);
 			});
@@ -1903,8 +1915,7 @@ impl MessagingUi {
 			.map_or_else(|| self.language.text("your-account"), |u| u.name.clone());
 		egui::Frame::new()
 			.fill(colors.raised)
-			.stroke(egui::Stroke::new(1.0, colors.border))
-			.corner_radius(design::RADIUS_CONTROL)
+			.corner_radius(design::RADIUS_OVERLAY)
 			.show(ui, |ui| {
 				ui.set_width(ui.available_width());
 				ui.spacing_mut().item_spacing.y = 0.0;
@@ -1915,8 +1926,8 @@ impl MessagingUi {
 				ui.painter().rect_filled(
 					banner,
 					egui::CornerRadius {
-						nw: design::RADIUS_CONTROL,
-						ne: design::RADIUS_CONTROL,
+						nw: design::RADIUS_OVERLAY,
+						ne: design::RADIUS_OVERLAY,
 						sw: 0,
 						se: 0,
 					},
@@ -1937,7 +1948,7 @@ impl MessagingUi {
 								ui.spacing_mut().item_spacing.y = 2.0;
 								design::truncated_label(
 									ui,
-									design::semibold(ui, name.clone(), 20.0)
+									design::semibold(ui, name.clone(), design::FONT_PAGE_COMPACT)
 										.color(colors.text_strong),
 								);
 								ui.label(
@@ -1946,7 +1957,7 @@ impl MessagingUi {
 									} else {
 										"settings-account-page-signed-in-with-your-discord-account"
 									}))
-									.size(13.0)
+									.size(design::FONT_BODY)
 									.color(colors.muted),
 								);
 							});
@@ -1954,7 +1965,6 @@ impl MessagingUi {
 						ui.add_space(16.0);
 						egui::Frame::new()
 							.fill(colors.chat)
-							.stroke(egui::Stroke::new(1.0, colors.border))
 							.corner_radius(design::RADIUS_CONTROL)
 							.inner_margin(egui::Margin::symmetric(16, 12))
 							.show(ui, |ui| {
@@ -2110,11 +2120,13 @@ impl MessagingUi {
 						self.settings.timezone_fixed_for = Some(minutes);
 					}
 					ui.horizontal_wrapped(|ui| {
-						ui.add(
+						design::input_width(
+							ui,
 							egui::TextEdit::singleline(&mut self.settings.timezone_fixed)
-								.desired_width(140.0)
+								.align(egui::Align2::LEFT_CENTER)
 								.char_limit(9)
 								.hint_text("UTC+03:00"),
+							140.0,
 						);
 						let parsed =
 							model::TimeZonePreference::parse_fixed(&self.settings.timezone_fixed);
@@ -2146,11 +2158,14 @@ impl MessagingUi {
 						.selected_text(selected.replace('_', " "))
 						.width(ui.available_width().min(300.0))
 						.show_ui(ui, |ui| {
-							ui.add(
+							design::input(
+								ui,
 								egui::TextEdit::singleline(&mut self.settings.timezone_query)
+									.align(egui::Align2::LEFT_CENTER)
 									.char_limit(128)
 									.hint_text(language.text("timezone-search")),
 							);
+							ui.add_space(4.0);
 							let query = self
 								.settings
 								.timezone_query
@@ -2331,11 +2346,11 @@ impl MessagingUi {
 					});
 			});
 		});
-		design::group(ui, &language.text("page-general"), |ui| {
+		design::card(ui, |ui| {
 			design::row(ui, "auto-idle-label", Some("auto-idle-desc"), |ui| {
 				egui::ComboBox::from_id_salt("auto-idle-minutes")
 					.selected_text(auto_idle_label(language, self.auto_idle_minutes))
-					.width(ui.available_width().min(180.0))
+					.width(ui.available_width().min(design::CONTROL_DROPDOWN_WIDTH))
 					.show_ui(ui, |ui| {
 						for minutes in model::ALLOWED_AUTO_IDLE_MINUTES {
 							ui.selectable_value(
@@ -2876,23 +2891,18 @@ impl MessagingUi {
 					if state.demo {
 						self.settings.confirm_clear_cache = false;
 					} else {
-						match crate::dialog::Confirm::new(
-							"confirm-clear-local-cache",
-							"settings-storage-clear-cache-confirm-title",
+						ui.add_space(6.0);
+						if let Some(confirmed) = design::inline_confirm(
+							ui,
 							"settings-storage-clear-cache-confirm-message",
-						)
-						.danger()
-						.confirm_label("settings-storage-clear-cache-confirm-action")
-						.show(ui.ctx())
-						{
-							Some(crate::dialog::Choice::Confirmed) => {
-								self.settings.confirm_clear_cache = false;
+							"settings-storage-clear-cache-confirm-action",
+							"dialog-module-cancel",
+							true,
+						) {
+							self.settings.confirm_clear_cache = false;
+							if confirmed {
 								self.clear_cache_requested = true;
 							}
-							Some(crate::dialog::Choice::Cancelled) => {
-								self.settings.confirm_clear_cache = false;
-							}
-							None => {}
 						}
 					}
 				}
@@ -2946,8 +2956,8 @@ impl MessagingUi {
 						(
 							"used",
 							&format!(
-								"{:.2} MiB",
-								usage[partition as usize].bytes as f64 / 1_048_576.0
+								"{:.2} MB",
+								usage[partition as usize].bytes as f64 / 1_000_000.0
 							),
 						),
 						("limit", &cache_size_label(limit)),
@@ -3057,9 +3067,9 @@ fn preset_combo<T: Copy + PartialEq>(
 
 fn cache_size_label(mib: u32) -> String {
 	if mib >= 1024 && mib.is_multiple_of(1024) {
-		format!("{} GiB", mib / 1024)
+		format!("{} GB", mib / 1024)
 	} else {
-		format!("{mib} MiB")
+		format!("{mib} MB")
 	}
 }
 
@@ -3156,7 +3166,7 @@ fn sub_nav_item(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Respons
 	};
 	let mut job = egui::text::LayoutJob::simple_singleline(
 		label.clone(),
-		egui::FontId::new(13.5, design::medium_family(ui.ctx())),
+		egui::FontId::new(design::FONT_BODY, design::medium_family(ui.ctx())),
 		color,
 	);
 	job.wrap = egui::text::TextWrapping::truncate_at_width((rect.width() - 22.0).max(1.0));
@@ -3272,7 +3282,7 @@ fn close_control_mode(ui: &mut egui::Ui, compact: bool) -> egui::Response {
 			egui::pos2(rect.center().x, rect.bottom() - 6.0),
 			egui::Align2::CENTER_CENTER,
 			"ESC",
-			egui::FontId::new(11.0, design::semibold_family(ui.ctx())),
+			egui::FontId::new(design::FONT_CAPTION, design::semibold_family(ui.ctx())),
 			colors.muted,
 		);
 	}
@@ -3333,7 +3343,7 @@ fn preset_swatch(
 		egui::pos2(rect.center().x, rect.bottom() - 10.0),
 		egui::Align2::CENTER_CENTER,
 		&label,
-		egui::FontId::proportional(11.0),
+		egui::FontId::proportional(design::FONT_CAPTION),
 		if selected {
 			colors.text_strong
 		} else {

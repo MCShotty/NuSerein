@@ -138,12 +138,15 @@ impl MessagingUi {
 		// Discord lists the most recently played first; never-played entries keep their order.
 		let mut order: Vec<usize> = (0..self.registered_games.len()).collect();
 		order.sort_by_key(|&index| std::cmp::Reverse(self.registered_games[index].last_played));
-		for index in order {
-			let game = self.registered_games[index].clone();
-			let playing = running
-				.as_ref()
-				.is_some_and(|r| r.executable == game.executable);
-			design::card(ui, |ui| {
+		design::card(ui, |ui| {
+			for (pos, index) in order.into_iter().enumerate() {
+				if pos > 0 {
+					design::card_divider(ui);
+				}
+				let game = self.registered_games[index].clone();
+				let playing = running
+					.as_ref()
+					.is_some_and(|r| r.executable == game.executable);
 				ui.horizontal(|ui| {
 					ui.vertical(|ui| {
 						ui.spacing_mut().item_spacing.y = 2.0;
@@ -167,8 +170,12 @@ impl MessagingUi {
 							(game_detail(&game, today), p.muted)
 						};
 						ui.add(
-							egui::Label::new(RichText::new(detail).size(12.0).color(color))
-								.truncate(),
+							egui::Label::new(
+								RichText::new(detail)
+									.size(design::FONT_CAPTION)
+									.color(color),
+							)
+							.truncate(),
 						)
 						.on_hover_text(&game.executable);
 					});
@@ -198,8 +205,8 @@ impl MessagingUi {
 						}
 					});
 				});
-			});
-		}
+			}
+		});
 		if let Some(index) = restore {
 			self.registered_games[index].hidden = false;
 		}
@@ -309,6 +316,7 @@ impl MessagingUi {
 				.char_limit(64),
 		);
 		ui.add_space(4.0);
+		let mut double_clicked_add = false;
 		match &self.running_processes {
 			None => {
 				ui.horizontal(|ui| {
@@ -356,20 +364,21 @@ impl MessagingUi {
 							}
 							if response.double_clicked() {
 								picker.selected = Some(path.clone());
+								double_clicked_add = true;
 							}
 						}
 					});
 			}
 		}
 		ui.add_space(8.0);
-		let mut add = false;
+		let mut add = double_clicked_add;
 		let mut cancel = false;
 		ui.horizontal(|ui| {
 			ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
 				ui.add_enabled_ui(
 					self.running_processes.is_some() && picker.selected.is_some(),
 					|ui| {
-						add = design::button(
+						add |= design::button(
 							ui,
 							"settings-activity-add-game",
 							design::ButtonKind::Primary,
@@ -410,8 +419,7 @@ impl MessagingUi {
 }
 
 fn heading(ui: &mut egui::Ui, key: &str) {
-	let p = design::palette(ui);
-	ui.label(design::medium(ui, tr(key), 22.0).color(p.text_strong));
+	ui.label(design::section_title(ui, tr(key)));
 }
 
 /// How an entry got here and when it last ran: "Detected · Last played today".
@@ -433,15 +441,7 @@ fn game_detail(game: &RegisteredGame, today: time::Date) -> String {
 			} else {
 				crate::i18n::translate_args(
 					"settings-activity-last-played",
-					&[(
-						"date",
-						&format!(
-							"{}-{:02}-{:02}",
-							date.year(),
-							u8::from(date.month()),
-							date.day()
-						),
-					)],
+					&[("date", &crate::local_time::short_date(date))],
 				)
 			}
 		});
@@ -463,7 +463,7 @@ fn process_row(ui: &mut egui::Ui, path: &str, selected: bool) -> egui::Response 
 		} else {
 			egui::Color32::TRANSPARENT
 		};
-		ui.painter().rect_filled(rect, 6, fill);
+		ui.painter().rect_filled(rect, design::RADIUS_CONTROL, fill);
 		let icon = egui::Rect::from_center_size(
 			egui::pos2(rect.left() + 18.0, rect.center().y),
 			egui::Vec2::splat(18.0),
@@ -480,15 +480,20 @@ fn process_row(ui: &mut egui::Ui, path: &str, selected: bool) -> egui::Response 
 		child.spacing_mut().item_spacing.y = 0.0;
 		child.add(
 			egui::Label::new(
-				design::medium(&child, games::default_name(path), 14.0).color(p.text_strong),
+				design::medium(&child, games::default_name(path), design::FONT_BODY)
+					.color(p.text_strong),
 			)
 			.truncate()
 			.selectable(false),
 		);
 		child.add(
-			egui::Label::new(RichText::new(path).size(11.0).color(p.muted))
-				.truncate()
-				.selectable(false),
+			egui::Label::new(
+				RichText::new(path)
+					.size(design::FONT_CAPTION)
+					.color(p.muted),
+			)
+			.truncate()
+			.selectable(false),
 		);
 	}
 	response.widget_info(|| {

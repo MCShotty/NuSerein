@@ -224,14 +224,14 @@ impl JoinDialog {
 			*self = Self::default();
 			return;
 		}
+		if state.verification().is_some() {
+			return;
+		}
 		let mut close = false;
 		let response = dialog::Dialog::new(
 			"join-server-dialog",
 			crate::i18n::translate("join-server-show-join-join-a-server"),
 		)
-		.subtitle(crate::i18n::translate(
-			"join-server-show-join-enter-an-invite-below-to-join-an-existing-server",
-		))
 		.width(460.0)
 		.show(ctx, |d| {
 			let (ready, member, loading, accepted, parsed) =
@@ -338,7 +338,9 @@ impl JoinDialog {
 			));
 			for template in client_core::guild_creation::PresetTemplate::PRESETS {
 				let icon = match template {
-					client_core::guild_creation::PresetTemplate::Gaming => icons::Icon::Sparkle,
+					client_core::guild_creation::PresetTemplate::Gaming => {
+						icons::Icon::GameController
+					}
 					client_core::guild_creation::PresetTemplate::SchoolClub => icons::Icon::Globe,
 					client_core::guild_creation::PresetTemplate::StudyGroup => {
 						icons::Icon::Calendar
@@ -965,7 +967,14 @@ mod tests {
 		assert_eq!(dialog.page, Page::Audience);
 		dialog.begin_customize(&state);
 		assert_eq!(dialog.name, "Synthetic server");
-		click(&ctx, &mut dialog, &mut state, &mut commands, size, "Create");
+		click(
+			&ctx,
+			&mut dialog,
+			&mut state,
+			&mut commands,
+			size,
+			"Create server",
+		);
 		let Some(Command::CreateGuild { request, .. }) = commands.pop() else {
 			panic!("create command missing")
 		};

@@ -252,7 +252,9 @@ impl MessagingUi {
 					if let Some(bytes) = bytes {
 						let used = format!("{:.1}", bytes as f64 / 1_000_000.0);
 						let line = i18n::translate_args(key, &[("used", &used)]);
-						let (name, value) = line.split_once(':').unwrap_or((line.as_str(), ""));
+						let (name, value) = line
+							.split_once([':', '\u{ff1a}'])
+							.unwrap_or((line.as_str(), ""));
 						ui.horizontal(|ui| {
 							ui.label(
 								egui::RichText::new(name.trim())
@@ -301,75 +303,90 @@ impl MessagingUi {
 				.show(ctx, |dialog| {
 					dialog.content(|ui| {
 						ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-						if let Some(progress) = progress {
-							let scope = match progress.scope {
-								Scope::Account => i18n::translate("force-sync-scope-account"),
-								Scope::Server(guild) => state.guild(guild).map_or_else(
-									|| i18n::translate("force-sync-scope-server"),
-									|guild| guild.name.clone(),
-								),
-							};
-							ui.label(design::semibold(ui, &scope, 15.0));
-							ui.label(i18n::translate(status_label(progress)));
-							if progress.status.active() {
-								ui.label(i18n::translate(progress.stage.label()));
-							}
-							let done = progress.channels_done.to_string();
-							let total = progress.channels_total.to_string();
-							let messages = progress.messages_saved.to_string();
-							ui.label(i18n::translate_args(
-								"force-sync-counts",
-								&[("done", &done), ("total", &total), ("messages", &messages)],
-							));
-							ui.label(cache_label(progress.cache_bytes));
-							if let Some(detail) = progress.detail {
-								design::hint(ui, &i18n::translate_if_key(detail));
-							}
-							if !progress.sections.is_empty() {
-								ui.separator();
-								egui::ScrollArea::vertical()
-									.id_salt("force-sync-sections")
-									.max_height(
-										(ui.ctx().content_rect().height() * 0.32)
-											.clamp(64.0, 240.0),
-									)
-									.show(ui, |ui| {
-										for stage in Stage::ALL {
-											if let Some(section) = progress
-												.sections
-												.iter()
-												.take(7)
-												.find(|s| s.stage == stage)
-											{
-												ui.horizontal_wrapped(|ui| {
-													ui.label(design::medium(
-														ui,
-														i18n::translate(stage.label()),
-														14.0,
-													));
-													let colors = design::palette(ui);
-													ui.colored_label(
-														if section.outcome == Outcome::Failed {
-															colors.danger
-														} else {
-															colors.muted
-														},
-														i18n::translate(section.outcome.label()),
-													);
-												});
-												if let Some(detail) = section.detail {
-													design::hint(
-														ui,
-														&i18n::translate_if_key(detail),
-													);
+						design::card(ui, |ui| {
+							if let Some(progress) = progress {
+								let scope = match progress.scope {
+									Scope::Account => i18n::translate("force-sync-scope-account"),
+									Scope::Server(guild) => state.guild(guild).map_or_else(
+										|| i18n::translate("force-sync-scope-server"),
+										|guild| guild.name.clone(),
+									),
+								};
+								ui.horizontal_wrapped(|ui| {
+									ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+									ui.label(design::semibold(ui, &scope, 15.0));
+									design::status_pill(
+										ui,
+										status_label(progress),
+										status_tone(progress),
+									);
+								});
+								if progress.status.active() {
+									ui.label(
+										egui::RichText::new(i18n::translate(
+											progress.stage.label(),
+										))
+										.size(design::FONT_CAPTION)
+										.color(design::palette(ui).muted),
+									);
+								}
+								ui.add_space(4.0);
+								let done = progress.channels_done.to_string();
+								let total = progress.channels_total.to_string();
+								let messages = progress.messages_saved.to_string();
+								ui.label(i18n::translate_args(
+									"force-sync-counts",
+									&[("done", &done), ("total", &total), ("messages", &messages)],
+								));
+								ui.label(cache_label(progress.cache_bytes));
+								if let Some(detail) = progress.detail {
+									design::hint(ui, &i18n::translate_if_key(detail));
+								}
+								if !progress.sections.is_empty() {
+									design::card_divider(ui);
+									egui::ScrollArea::vertical()
+										.id_salt("force-sync-sections")
+										.max_height(
+											(ui.ctx().content_rect().height() * 0.32)
+												.clamp(64.0, 240.0),
+										)
+										.show(ui, |ui| {
+											for stage in Stage::ALL {
+												if let Some(section) = progress
+													.sections
+													.iter()
+													.take(7)
+													.find(|s| s.stage == stage)
+												{
+													ui.horizontal_wrapped(|ui| {
+														ui.spacing_mut().item_spacing =
+															egui::vec2(8.0, 4.0);
+														ui.label(design::medium(
+															ui,
+															i18n::translate(stage.label()),
+															14.0,
+														));
+														design::status_pill(
+															ui,
+															section.outcome.label(),
+															outcome_tone(section.outcome),
+														);
+													});
+													if let Some(detail) = section.detail {
+														design::hint(
+															ui,
+															&i18n::translate_if_key(detail),
+														);
+													}
+													ui.add_space(4.0);
 												}
 											}
-										}
-									});
+										});
+								}
+							} else {
+								design::hint(ui, "force-sync-preparing");
 							}
-						} else {
-							design::hint(ui, "force-sync-preparing");
-						}
+						});
 					});
 					dialog.footer(|ui| {
 						ui.horizontal_wrapped(|ui| {
@@ -384,6 +401,33 @@ impl MessagingUi {
 		if response.close {
 			self.force_sync_open = false;
 		}
+	}
+}
+
+fn status_tone(progress: &Progress) -> design::StatusTone {
+	match progress.status {
+		Status::Running | Status::Waiting => design::StatusTone::Accent,
+		Status::Paused => design::StatusTone::Warning,
+		Status::Complete
+			if progress
+				.sections
+				.iter()
+				.take(7)
+				.any(|s| s.outcome != Outcome::Updated) =>
+		{
+			design::StatusTone::Warning
+		}
+		Status::Complete => design::StatusTone::Success,
+		Status::Cancelled => design::StatusTone::Neutral,
+	}
+}
+
+fn outcome_tone(outcome: Outcome) -> design::StatusTone {
+	match outcome {
+		Outcome::Updated => design::StatusTone::Success,
+		Outcome::Partial => design::StatusTone::Warning,
+		Outcome::Unavailable => design::StatusTone::Neutral,
+		Outcome::Failed => design::StatusTone::Danger,
 	}
 }
 

@@ -283,7 +283,7 @@ pub fn show_with_controls(
 			let burst_color = burst_accent(reaction);
 			let mine = reaction.me || reaction.me_burst;
 			let label = if has_burst {
-				format!("✦ {} {}", reaction.emoji.label(), reaction.count)
+				format!("{} {} (Super)", reaction.emoji.label(), reaction.count)
 			} else {
 				format!("{} {}", reaction.emoji.label(), reaction.count)
 			};
@@ -479,7 +479,7 @@ pub fn show_with_controls(
 							&& crate::message_menu::row(
 								ui,
 								"reactions-super-toggle",
-								crate::icons::Icon::Sparkle,
+								crate::icons::Icon::Boost,
 								true,
 								false,
 							)
@@ -603,7 +603,7 @@ pub fn show_frozen(
 			let burst_color = burst_accent(reaction);
 			let mine = reaction.me || reaction.me_burst;
 			let label = if has_burst {
-				format!("✦ {} {}", reaction.emoji.label(), reaction.count)
+				format!("{} {} (Super)", reaction.emoji.label(), reaction.count)
 			} else {
 				format!("{} {}", reaction.emoji.label(), reaction.count)
 			};
@@ -870,9 +870,12 @@ pub fn show_users(
 					row_size,
 					egui::Layout::right_to_left(egui::Align::Center),
 					|ui| {
-						if ui
-							.small_button(crate::i18n::translate("reactions-remove-emoji"))
-							.clicked()
+						if crate::design::compact_button(
+							ui,
+							&crate::i18n::translate("reactions-remove-emoji"),
+							crate::design::ButtonKind::Outline,
+						)
+						.clicked()
 						{
 							remove_emoji = true;
 						}
@@ -884,12 +887,7 @@ pub fn show_users(
 		});
 		dialog.scroll(240.0, |ui| {
 			if details.users.is_empty() && loading {
-				ui.horizontal(|ui| {
-					ui.add(crate::design::Busy::new());
-					ui.label(crate::i18n::translate(
-						"reactions-show-users-loading-reactions",
-					));
-				});
+				crate::design::skeleton_rows(ui, 4, 44.0, true);
 			} else if details.users.is_empty() {
 				crate::dialog::hint(
 					ui,
@@ -902,43 +900,65 @@ pub fn show_users(
 					.member_nickname(channel_id, user.id)
 					.flatten()
 					.unwrap_or(&user.name);
-				ui.push_id(user.id, |ui| {
-					ui.horizontal(|ui| {
-						avatars.show_plain(ui, user, 36.0, state.demo);
-						ui.label(crate::design::medium(ui, display_name, 15.0));
+				let _ = crate::design::list_row(
+					ui,
+					("reactor", user.id),
+					44.0,
+					false,
+					|ui| {
+						ui.spacing_mut().item_spacing.x = 8.0;
+						avatars.show_plain(ui, user, 32.0, state.demo);
+						ui.add(
+							egui::Label::new(crate::design::medium(
+								ui,
+								display_name,
+								crate::design::FONT_BODY,
+							))
+							.truncate()
+							.selectable(false),
+						);
+					},
+					|ui| {
+						if can_manage
+							&& active_emoji.name.is_some()
+							&& crate::icons::button(
+								ui,
+								crate::icons::Icon::Close,
+								24.0,
+								"reactions-remove-user",
+							)
+							.clicked()
+						{
+							remove_user = Some(user.id);
+						}
 						if reactor.burst {
 							let burst_color = active_burst_color
 								.unwrap_or_else(|| crate::design::palette(ui).accent);
-							ui.add(
-								egui::Button::new(
-									egui::RichText::new("✦").size(12.0).color(burst_color),
-								)
-								.sense(egui::Sense::hover())
-								.fill(burst_color.gamma_multiply(0.18))
-								.stroke(egui::Stroke::new(1.0, burst_color.gamma_multiply(0.75)))
-								.corner_radius(egui::CornerRadius::same(10))
-								.min_size(egui::vec2(20.0, 20.0)),
+							let (badge_rect, badge_response) = ui
+								.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
+							ui.painter().rect(
+								badge_rect,
+								egui::CornerRadius::same(10),
+								burst_color.gamma_multiply(0.18),
+								egui::Stroke::new(1.0, burst_color.gamma_multiply(0.75)),
+								egui::StrokeKind::Inside,
 							);
-						}
-						if can_manage && active_emoji.name.is_some() {
-							ui.with_layout(
-								egui::Layout::right_to_left(egui::Align::Center),
-								|ui| {
-									if crate::icons::button(
-										ui,
-										crate::icons::Icon::Close,
-										24.0,
-										"reactions-remove-user",
-									)
-									.clicked()
-									{
-										remove_user = Some(user.id);
-									}
-								},
+							crate::icons::paint(
+								ui.painter(),
+								crate::icons::Icon::Boost,
+								egui::Rect::from_center_size(
+									badge_rect.center(),
+									egui::Vec2::splat(12.0),
+								),
+								burst_color,
 							);
+							badge_response.widget_info(|| {
+								egui::WidgetInfo::labeled(egui::Role::Image, true, "Super")
+							});
+							badge_response.on_hover_text("Super");
 						}
-					});
-				});
+					},
+				);
 			}
 			if details.users.len() >= client_core::reactions::MAX_REACTION_USERS {
 				crate::dialog::hint(ui, "reactions-show-users-showing-the-first-1-000-reactions");
@@ -955,7 +975,7 @@ pub fn show_users(
 				}
 			} else if !exhausted {
 				if loading {
-					ui.add(crate::design::Busy::new());
+					crate::design::skeleton_rows(ui, 2, 44.0, true);
 				} else if crate::dialog::action(
 					ui,
 					"reactions-show-users-load-more",
@@ -971,7 +991,7 @@ pub fn show_users(
 			close = crate::dialog::action(
 				ui,
 				"reactions-show-users-close",
-				crate::dialog::Action::Primary,
+				crate::dialog::Action::Neutral,
 			)
 			.clicked();
 			if can_manage
@@ -1531,7 +1551,7 @@ mod tests {
 		}
 		let (_, menu) = find_labels(vec![], true);
 		assert!(
-			menu.iter().any(|(t, _)| t == "Remove All Reactions"),
+			menu.iter().any(|(t, _)| t == "Remove all reactions"),
 			"moderator context menu must include Remove All Reactions: {menu:?}"
 		);
 		let remove_emoji_pos = menu
@@ -1663,8 +1683,35 @@ mod tests {
 		};
 		assert!(y_of("Avery") < y_of("Nova") && y_of("Nova") < y_of("Sam"));
 		assert!(
-			labels.iter().any(|(t, _)| t == "✦"),
-			"Super reactor must display inline burst badge: {labels:?}"
+			!labels.iter().any(|(t, _)| t.contains('✦')),
+			"Who Reacted modal must not render literal sparkle glyph: {labels:?}"
+		);
+		let mut badge_count = 0usize;
+		let output = ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					egui::vec2(640.0, 480.0),
+				)),
+				..Default::default()
+			},
+			|ui| {
+				show_users(ui.ctx(), &mut state, &mut avatars, &mut commands);
+			},
+		);
+		for shape in &output.shapes {
+			if let egui::Shape::Rect(rect_shape) = &shape.shape
+				&& rect_shape.corner_radius == egui::CornerRadius::same(10)
+				&& (rect_shape.rect.width() - 20.0).abs() < 0.5
+				&& (rect_shape.rect.height() - 20.0).abs() < 0.5
+			{
+				badge_count += 1;
+			}
+		}
+		output.drop_without_applying_deltas();
+		assert!(
+			badge_count >= 1,
+			"Super reactor must display inline burst badge"
 		);
 	}
 
@@ -2095,13 +2142,13 @@ mod tests {
 		let remove_emoji = rect_of("Remove Emoji Reactions");
 		let user_row = rect_of("Avery");
 		let close = rect_of("Close");
-		let remove_all = rect_of("Remove All Reactions");
+		let remove_all = rect_of("Remove all reactions");
 		for (name, rect) in [
 			("Reactions", title),
 			("Remove Emoji Reactions", remove_emoji),
 			("Avery", user_row),
 			("Close", close),
-			("Remove All Reactions", remove_all),
+			("Remove all reactions", remove_all),
 		] {
 			assert!(
 				rect.top() >= 0.0 && rect.bottom() <= screen.height(),

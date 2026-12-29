@@ -166,8 +166,10 @@ impl Settings {
 		let default = crate::i18n::translate("fonts-show-inter-default");
 		let current = self.name.clone().unwrap_or_else(|| default.clone());
 		ui.add_space(4.0);
-		let (rect, button) =
-			ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), egui::Sense::click());
+		let (rect, button) = ui.allocate_exact_size(
+			egui::vec2(ui.available_width(), design::ROW_HEIGHT),
+			egui::Sense::click(),
+		);
 		button.widget_info(|| {
 			egui::WidgetInfo::labeled(egui::Role::ComboBox, button.enabled(), &current)
 		});
@@ -179,20 +181,25 @@ impl Settings {
 		} else {
 			egui::Stroke::new(1.0, colors.border)
 		};
-		ui.painter()
-			.rect(rect, 8, colors.base, stroke, egui::StrokeKind::Inside);
+		ui.painter().rect(
+			rect,
+			design::RADIUS_CONTROL,
+			colors.base,
+			stroke,
+			egui::StrokeKind::Inside,
+		);
 		ui.painter().text(
 			rect.left_center() + egui::vec2(12.0, 0.0),
 			egui::Align2::LEFT_CENTER,
 			&current,
-			egui::FontId::proportional(15.0),
+			egui::FontId::proportional(design::FONT_BODY),
 			colors.text_strong,
 		);
 		paint(
 			ui.painter(),
 			Icon::ChevronDown,
 			egui::Rect::from_center_size(
-				rect.right_center() - egui::vec2(20.0, 0.0),
+				rect.right_center() - egui::vec2(18.0, 0.0),
 				egui::vec2(14.0, 14.0),
 			),
 			colors.muted,
@@ -202,6 +209,7 @@ impl Settings {
 			self.focus = true;
 		}
 		let mut picked = None;
+		let inner_radius = design::inner_radius(design::RADIUS_OVERLAY, 6);
 		egui::Popup::menu(&button)
 			.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
 			.width(rect.width())
@@ -211,22 +219,40 @@ impl Settings {
 					.fill(colors.base)
 					.stroke(egui::Stroke::new(1.0, colors.border))
 					.inner_margin(6)
-					.corner_radius(8),
+					.corner_radius(design::RADIUS_OVERLAY),
 			)
 			.show(|ui| {
 				ui.set_width(rect.width() - 12.0);
-				let search = design::input(
-					ui,
+				let search = ui.add(
 					egui::TextEdit::singleline(&mut self.query)
+						.desired_width(f32::INFINITY)
 						.align(egui::Align2::LEFT_CENTER)
 						.hint_text(crate::i18n::translate("fonts-show-search"))
-						.char_limit(64),
+						.char_limit(64)
+						.background_color(colors.base)
+						.frame(
+							egui::Frame::new()
+								.fill(colors.base)
+								.corner_radius(inner_radius)
+								.inner_margin(egui::Margin::symmetric(10, 7)),
+						),
+				);
+				let search_stroke = if search.has_focus() {
+					egui::Stroke::new(2.0, colors.accent)
+				} else {
+					egui::Stroke::new(1.0, colors.border)
+				};
+				ui.painter().rect_stroke(
+					search.rect,
+					inner_radius,
+					search_stroke,
+					egui::StrokeKind::Inside,
 				);
 				paint(
 					ui.painter(),
 					Icon::Search,
 					egui::Rect::from_center_size(
-						search.rect.right_center() - egui::vec2(18.0, 0.0),
+						search.rect.right_center() - egui::vec2(16.0, 0.0),
 						egui::vec2(14.0, 14.0),
 					),
 					colors.muted,
@@ -289,12 +315,12 @@ impl Settings {
 						} else {
 							egui::Color32::TRANSPARENT
 						};
-						ui.painter().rect_filled(rect, 6, fill);
+						ui.painter().rect_filled(rect, inner_radius, fill);
 						ui.painter().text(
 							rect.left_center() + egui::vec2(10.0, 0.0),
 							egui::Align2::LEFT_CENTER,
 							label,
-							egui::FontId::proportional(14.0),
+							egui::FontId::proportional(design::FONT_BODY),
 							if selected {
 								colors.text_strong
 							} else {

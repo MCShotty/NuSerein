@@ -15,15 +15,27 @@ fn snapshot(state: &State, guild: Id) -> Settings {
 		guild,
 		name: server.name.clone(),
 		icon: server.icon.clone(),
-		banner_color: Some(0x245ae8),
+		banner_color: None,
 		traits: vec![
 			Trait {
-				label: "Games".into(),
-				emoji: Some("🎮".into()),
+				label: "pc".into(),
+				emoji: Some("desktop".into()),
 			},
 			Trait {
-				label: "Community".into(),
-				emoji: None,
+				label: "gaming".into(),
+				emoji: Some("video_game".into()),
+			},
+			Trait {
+				label: "tech world".into(),
+				emoji: Some("telescope".into()),
+			},
+			Trait {
+				label: "mobiles".into(),
+				emoji: Some("mobile_phone".into()),
+			},
+			Trait {
+				label: "laptops".into(),
+				emoji: Some("computer".into()),
 			},
 		],
 		description: "A synthetic workspace for friends, games and conversation.".into(),
@@ -1708,9 +1720,15 @@ fn execute_audit_log(
 		.find(|channel| channel.guild == Some(guild) && channel.kind == 0)
 		.unwrap()
 		.id;
+	let now_ms = std::time::SystemTime::now()
+		.duration_since(std::time::UNIX_EPOCH)
+		.unwrap_or_default()
+		.as_millis() as u64;
+	let discord_epoch_ms = 1_420_070_400_000u64;
+	let base_ms = now_ms.max(discord_epoch_ms + 300 * 86_400_000);
 	let entries: Vec<_> = (0..75)
 		.map(|index| {
-			let action_type = [30, 61, 60, 1, 40, 40, 50, 31, 72][index % 9];
+			let action_type = [30, 40, 61, 60, 1, 40, 50, 31, 72][index % 9];
 			let (key, name) = match action_type {
 				30 | 31 => ("name", "Community".to_owned()),
 				60 | 61 => ("name", "serein".to_owned()),
@@ -1744,12 +1762,10 @@ fn execute_audit_log(
 					}),
 				);
 			}
+			let ts_ms = base_ms - index as u64 * 4_500_000;
 			Entry {
-				// Fixed synthetic September 12, 2026 timestamps; never real account history.
-				id: Id(
-					((1_789_243_200_000u64 - index as u64 * 900_000 - 1_420_070_400_000) << 22)
-						+ index as u64,
-				),
+				// Synthetic timestamps spanning ~2.5 days ago through today; never real history.
+				id: Id(((ts_ms - discord_epoch_ms) << 22) + index as u64),
 				user_id: Some(users[index % 2].id),
 				target_id: Some(if action_type == 40 {
 					name
@@ -1757,7 +1773,13 @@ fn execute_audit_log(
 					(9700 + index).to_string()
 				}),
 				action_type,
-				reason: (index == 0).then(|| "Organize community permissions (synthetic).".into()),
+				reason: if index == 0 {
+					Some("Organize community permissions (synthetic).".into())
+				} else if index == 1 {
+					Some("Created a temporary community onboarding invite for the weekend design review workshop so external contributors can join, inspect synthetic preview assets, verify channel permissions, and post accessibility notes without needing permanent server membership.".into())
+				} else {
+					None
+				},
 				changes,
 				options: vec![],
 			}

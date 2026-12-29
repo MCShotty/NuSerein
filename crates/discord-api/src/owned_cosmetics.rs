@@ -20,7 +20,7 @@ impl DiscordApi {
 			.await?,
 		);
 		wire::inventory(&bytes).map_err(|_| {
-			Failure::ProtocolAt("Owned cosmetic inventory is unsupported or too large")
+			Failure::ProtocolAt("Could not load your cosmetic items. Try again in a moment.")
 		})
 	}
 	async fn read_equipped_cosmetics(
@@ -37,7 +37,7 @@ impl DiscordApi {
 				.await?,
 		);
 		wire::current(&bytes, user, guild).map_err(|_| {
-			Failure::ProtocolAt("Full equipped cosmetic data is unavailable; reload to continue")
+			Failure::ProtocolAt("Could not load equipped cosmetics. Reload to try again.")
 		})
 	}
 	pub(super) async fn owned_cosmetics(

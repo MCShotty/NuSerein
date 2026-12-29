@@ -109,7 +109,6 @@ pub enum Icon {
 	Download,
 	ArrowRight,
 	Image,
-	Sparkle,
 	Compass,
 	Megaphone,
 	ShieldWarning,
@@ -137,11 +136,21 @@ pub enum Icon {
 	ExitFullscreen,
 	/// Horizontally mirrored reply glyph from the shared atlas.
 	Forward,
+	/// Vector-painted info circle matching Phosphor regular weight.
+	Info,
+	/// Vector-painted warning circle for errors, distinct from ShieldWarning.
+	ErrorCircle,
+	/// Vector-painted geometric gem/diamond for Server Boosts (replaces Sparkle).
+	Boost,
+	/// Vector-painted exit door and outward arrow for leave/sign-out actions.
+	SignOut,
 }
 
 impl Icon {
-	/// Canonical atlas cells; Forward reuses the mirrored Reply cell.
-	pub const ALL: [Icon; 112] = [
+	/// Canonical atlas cells; Forward reuses the mirrored Reply cell, and
+	/// Info/ErrorCircle/Boost/SignOut are vector-painted. The retired `sparkle` atlas slot stays
+	/// unused until the next asset regen.
+	pub const ALL: [Icon; 111] = [
 		Icon::ChevronDown,
 		Icon::ChevronRight,
 		Icon::Gear,
@@ -234,7 +243,6 @@ impl Icon {
 		Icon::Download,
 		Icon::ArrowRight,
 		Icon::Image,
-		Icon::Sparkle,
 		Icon::Compass,
 		Icon::Megaphone,
 		Icon::ShieldWarning,
@@ -351,7 +359,6 @@ impl Icon {
 			Icon::Download => "download-simple",
 			Icon::ArrowRight => "arrow-right",
 			Icon::Image => "image",
-			Icon::Sparkle => "sparkle",
 			Icon::Compass => "compass",
 			Icon::Megaphone => "megaphone-simple",
 			Icon::ShieldWarning => "shield-warning",
@@ -370,12 +377,17 @@ impl Icon {
 			Icon::Pause => "pause",
 			Icon::Play => "play",
 			Icon::ExitFullscreen => "corners-in",
+			Icon::Info | Icon::ErrorCircle | Icon::Boost | Icon::SignOut => "",
 		}
 	}
 	fn cell(self) -> usize {
 		if self == Self::Forward {
 			return Self::Reply.cell();
 		}
+		debug_assert!(!matches!(
+			self,
+			Self::Info | Self::ErrorCircle | Self::Boost | Self::SignOut
+		));
 		// Resolved once from the bundled index, then a plain array lookup per paint.
 		static CELLS: OnceLock<[usize; Icon::ALL.len()]> = OnceLock::new();
 		CELLS.get_or_init(|| {
@@ -513,6 +525,25 @@ pub fn paint(painter: &egui::Painter, icon: Icon, rect: Rect, color: Color32) {
 	let size = rect.width().min(rect.height());
 	let rect = Rect::from_center_size(rect.center(), Vec2::splat(size))
 		.round_to_pixels(painter.pixels_per_point());
+	match icon {
+		Icon::Info => {
+			paint_info(painter, rect, color);
+			return;
+		}
+		Icon::ErrorCircle => {
+			paint_error_circle(painter, rect, color);
+			return;
+		}
+		Icon::Boost => {
+			paint_boost(painter, rect, color);
+			return;
+		}
+		Icon::SignOut => {
+			paint_sign_out(painter, rect, color);
+			return;
+		}
+		_ => {}
+	}
 	let texture = texture(painter.ctx());
 	let [width, height] = texture.size();
 	let cell = icon.cell();
@@ -528,6 +559,97 @@ pub fn paint(painter: &egui::Painter, icon: Icon, rect: Rect, color: Color32) {
 	// Glyphs occupy 56 of every 64 cell pixels; draw the cell slightly larger so the visible
 	// glyph fills `rect` like the previous painted icons did.
 	painter.image(texture.id(), rect.expand(size * 4.0 / 56.0), uv, color);
+}
+
+fn vector_stroke(size: f32, color: Color32) -> egui::Stroke {
+	egui::Stroke::new((size * 0.068).max(1.25), color)
+}
+
+fn paint_info(painter: &egui::Painter, rect: Rect, color: Color32) {
+	let size = rect.width();
+	let stroke = vector_stroke(size, color);
+	let radius = (size * 0.42).max(1.0);
+	let center = rect.center();
+	painter.circle_stroke(center, radius, stroke);
+	// Dot above short vertical stem matching Phosphor's regular `info` glyph.
+	painter.circle_filled(
+		center - Vec2::new(0.0, size * 0.19),
+		(size * 0.055).max(1.0),
+		color,
+	);
+	painter.line_segment(
+		[
+			center - Vec2::new(0.0, size * 0.03),
+			center + Vec2::new(0.0, size * 0.22),
+		],
+		stroke,
+	);
+}
+
+fn paint_error_circle(painter: &egui::Painter, rect: Rect, color: Color32) {
+	let size = rect.width();
+	let stroke = vector_stroke(size, color);
+	let radius = (size * 0.42).max(1.0);
+	let center = rect.center();
+	painter.circle_stroke(center, radius, stroke);
+	// Exclamation stem above bottom dot matching Phosphor's regular `warning-circle`.
+	painter.line_segment(
+		[
+			center - Vec2::new(0.0, size * 0.22),
+			center + Vec2::new(0.0, size * 0.05),
+		],
+		stroke,
+	);
+	painter.circle_filled(
+		center + Vec2::new(0.0, size * 0.20),
+		(size * 0.055).max(1.0),
+		color,
+	);
+}
+
+fn paint_boost(painter: &egui::Painter, rect: Rect, color: Color32) {
+	let size = rect.width();
+	let stroke = vector_stroke(size, color);
+	let c = rect.center();
+	// Clean faceted gem/diamond outline (no sparkles).
+	let top = egui::pos2(c.x, c.y - size * 0.42);
+	let upper_r = egui::pos2(c.x + size * 0.34, c.y - size * 0.12);
+	let lower_r = egui::pos2(c.x + size * 0.34, c.y + size * 0.12);
+	let bottom = egui::pos2(c.x, c.y + size * 0.42);
+	let lower_l = egui::pos2(c.x - size * 0.34, c.y + size * 0.12);
+	let upper_l = egui::pos2(c.x - size * 0.34, c.y - size * 0.12);
+	let outer = vec![top, upper_r, lower_r, bottom, lower_l, upper_l, top];
+	painter.add(egui::Shape::line(outer, stroke));
+	let inner_r = egui::pos2(c.x + size * 0.16, c.y);
+	let inner_l = egui::pos2(c.x - size * 0.16, c.y);
+	let inner_t = egui::pos2(c.x, c.y - size * 0.20);
+	let inner_b = egui::pos2(c.x, c.y + size * 0.20);
+	painter.add(egui::Shape::line(
+		vec![inner_t, inner_r, inner_b, inner_l, inner_t],
+		stroke,
+	));
+}
+
+fn paint_sign_out(painter: &egui::Painter, rect: Rect, color: Color32) {
+	let size = rect.width();
+	let stroke = vector_stroke(size, color);
+	let c = rect.center();
+	// Open door frame on the left matching Phosphor's regular `sign-out` glyph.
+	let door_top_r = egui::pos2(c.x - size * 0.02, c.y - size * 0.36);
+	let door_top_l = egui::pos2(c.x - size * 0.36, c.y - size * 0.36);
+	let door_bot_l = egui::pos2(c.x - size * 0.36, c.y + size * 0.36);
+	let door_bot_r = egui::pos2(c.x - size * 0.02, c.y + size * 0.36);
+	painter.add(egui::Shape::line(
+		vec![door_top_r, door_top_l, door_bot_l, door_bot_r],
+		stroke,
+	));
+	// Outward horizontal arrow extending to the right.
+	let shaft_l = egui::pos2(c.x - size * 0.10, c.y);
+	let tip = egui::pos2(c.x + size * 0.38, c.y);
+	painter.line_segment([shaft_l, tip], stroke);
+	let head_t = egui::pos2(c.x + size * 0.20, c.y - size * 0.18);
+	let head_b = egui::pos2(c.x + size * 0.20, c.y + size * 0.18);
+	painter.add(egui::Shape::line(vec![head_t, tip, head_b], stroke));
 }
 
 /// `icon` as an atom, so widgets built from atoms (buttons, combo boxes) can show it beside text.
@@ -552,12 +674,23 @@ pub fn channel(kind: u8) -> Icon {
 
 /// Square icon button that highlights on hover and exposes `label` to accessibility.
 pub fn button(ui: &mut egui::Ui, icon: Icon, size: f32, label: &str) -> Response {
-	button_with_tooltip(ui, icon, size, label, false)
+	button_with_tooltip(ui, icon, size, design::RADIUS_CONTROL, label, false)
+}
+
+/// Square icon button with an explicit corner radius for concentric compact controls.
+pub(crate) fn button_with_radius(
+	ui: &mut egui::Ui,
+	icon: Icon,
+	size: f32,
+	radius: u8,
+	label: &str,
+) -> Response {
+	button_with_tooltip(ui, icon, size, radius, label, false)
 }
 
 /// Message toolbar labels appear as soon as the pointer reaches the action.
 pub(crate) fn button_immediate(ui: &mut egui::Ui, icon: Icon, size: f32, label: &str) -> Response {
-	button_with_tooltip(ui, icon, size, label, true)
+	button_with_tooltip(ui, icon, size, design::RADIUS_CONTROL, label, true)
 }
 
 pub(crate) fn immediate_tooltip(response: Response, label: &str) -> Response {
@@ -574,6 +707,7 @@ fn button_with_tooltip(
 	ui: &mut egui::Ui,
 	icon: Icon,
 	size: f32,
+	radius: u8,
 	label: &str,
 	immediate: bool,
 ) -> Response {
@@ -582,11 +716,9 @@ fn button_with_tooltip(
 	let enabled = ui.is_enabled();
 	let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
 	if enabled && response.is_pointer_button_down_on() {
-		ui.painter()
-			.rect_filled(rect, design::RADIUS_CONTROL, colors.selected);
+		ui.painter().rect_filled(rect, radius, colors.selected);
 	} else if enabled && (response.hovered() || response.has_focus()) {
-		ui.painter()
-			.rect_filled(rect, design::RADIUS_CONTROL, colors.hover);
+		ui.painter().rect_filled(rect, radius, colors.hover);
 	}
 	let color = if !enabled {
 		colors.muted.gamma_multiply(0.5)
@@ -595,7 +727,7 @@ fn button_with_tooltip(
 	} else {
 		colors.muted
 	};
-	design::focus_outline(ui, &response, design::RADIUS_CONTROL);
+	design::focus_outline(ui, &response, radius);
 	paint(ui.painter(), icon, rect.shrink(size * 0.2), color);
 	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, &label));
 	if immediate {
@@ -666,18 +798,7 @@ pub(crate) fn composer(ui: &mut egui::Ui, icon: Icon, active: bool, label: &str)
 	};
 	let glyph = Rect::from_center_size(rect.center(), Vec2::splat(20.0))
 		.round_to_pixels(ui.ctx().pixels_per_point());
-	if icon == Icon::Gif {
-		ui.painter().rect_filled(glyph, 4, color);
-		ui.painter().text(
-			glyph.center(),
-			egui::Align2::CENTER_CENTER,
-			"GIF",
-			egui::FontId::new(9.5, design::semibold_family(ui.ctx())),
-			colors.base,
-		);
-	} else {
-		paint(ui.painter(), icon, glyph, color);
-	}
+	paint(ui.painter(), icon, glyph, color);
 	design::focus_outline(ui, &response, design::RADIUS_CONTROL);
 	response
 		.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, active, &label));
@@ -726,10 +847,18 @@ mod tests {
 		cells.sort_unstable();
 		cells.dedup();
 		assert_eq!(cells.len(), Icon::ALL.len(), "icons map to distinct cells");
+		const RETIRED_ATLAS_CELLS: [&str; 1] = ["sparkle"];
+		let active_index_lines = INDEX
+			.lines()
+			.filter(|line| {
+				line.split_once('\t')
+					.is_some_and(|(name, _)| !RETIRED_ATLAS_CELLS.contains(&name))
+			})
+			.count();
 		assert_eq!(
-			INDEX.lines().count(),
+			active_index_lines,
 			Icon::ALL.len(),
-			"index has no unused cells"
+			"index has no unexpected unused cells"
 		);
 		for icon in Icon::ALL {
 			// Every cell holds visible glyph pixels.
@@ -773,5 +902,39 @@ mod tests {
 		assert_eq!(first_atlas.id(), texture(&ctx).id());
 		assert_eq!(first_brand.id(), brand_texture(&ctx).id());
 		assert_eq!(first_brand.size(), [64, 64]);
+	}
+
+	#[test]
+	fn vector_icons_paint_within_their_bounds() {
+		let ctx = egui::Context::default();
+		let rect = Rect::from_min_size(egui::pos2(12.0, 12.0), Vec2::splat(24.0));
+		let mut output = ctx.run_ui(Default::default(), |ui| {
+			for icon in [Icon::Info, Icon::ErrorCircle, Icon::Boost, Icon::SignOut] {
+				paint(ui.painter(), icon, rect, Color32::WHITE);
+			}
+		});
+		let shapes = std::mem::take(&mut output.shapes);
+		output.drop_without_applying_deltas();
+		assert!(!shapes.is_empty());
+		for shape in &shapes {
+			let bounds = shape.shape.visual_bounding_rect();
+			assert!(
+				rect.expand(1.5).contains_rect(bounds),
+				"vector icon painted outside {rect:?}: {bounds:?}"
+			);
+		}
+		let output = ctx.run_ui(Default::default(), |ui| {
+			for icon in [Icon::Info, Icon::ErrorCircle, Icon::Boost, Icon::SignOut] {
+				assert_eq!(
+					button_with_radius(ui, icon, 22.0, design::RADIUS_MICRO, "action")
+						.rect
+						.size(),
+					Vec2::splat(22.0)
+				);
+			}
+		});
+		let has_shapes = !output.shapes.is_empty();
+		output.drop_without_applying_deltas();
+		assert!(has_shapes);
 	}
 }

@@ -255,33 +255,33 @@ fn rarity_label(rarity: BadgeRarity) -> (String, Color32) {
 
 fn rarity_pill(ui: &mut egui::Ui, rarity: BadgeRarity) {
 	let (label, color) = rarity_label(rarity);
+	if rarity == BadgeRarity::Common {
+		ui.label(
+			RichText::new(label)
+				.size(design::FONT_CAPTION)
+				.color(design::palette(ui).muted),
+		);
+		return;
+	}
 	let galley = ui.painter().layout_no_wrap(
-		label.to_uppercase(),
-		egui::FontId::new(11.0, design::semibold_family(ui.ctx())),
+		label,
+		egui::FontId::new(design::FONT_CAPTION, design::medium_family(ui.ctx())),
 		color,
 	);
-	let size = vec2(galley.size().x + 32.0, galley.size().y + 6.0);
+	let size = vec2(galley.size().x + 26.0, galley.size().y + 6.0);
 	let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
 	let painter = ui.painter();
-	painter.rect(
-		rect,
-		10,
-		color.gamma_multiply(0.18),
-		Stroke::new(1.0, color),
-		egui::StrokeKind::Inside,
-	);
-	painter.circle_filled(pos2(rect.left() + 12.0, rect.center().y), 3.5, color);
+	painter.rect_filled(rect, design::RADIUS_CONTROL, color.gamma_multiply(0.14));
+	painter.circle_filled(pos2(rect.left() + 10.0, rect.center().y), 3.0, color);
 	painter.galley(
-		pos2(rect.left() + 21.0, rect.center().y - galley.size().y * 0.5),
+		pos2(rect.left() + 18.0, rect.center().y - galley.size().y * 0.5),
 		galley,
 		color,
 	);
 }
 
 fn date(seconds: i64) -> Option<String> {
-	time::OffsetDateTime::from_unix_timestamp(seconds)
-		.ok()
-		.map(|date| crate::local_time::local(date).date().to_string())
+	crate::local_time::discord_timestamp(seconds, b'D')
 }
 
 enum MenuAction {
@@ -304,16 +304,13 @@ fn tile(
 	let hovered = response.hovered();
 	ui.painter().rect(
 		rect,
-		10,
+		design::RADIUS_CONTROL,
 		if hovered { colors.hover } else { colors.raised },
-		Stroke::new(
-			if selected { 1.5 } else { 1.0 },
-			if selected {
-				colors.accent
-			} else {
-				colors.border
-			},
-		),
+		if selected {
+			Stroke::new(1.5, colors.accent)
+		} else {
+			Stroke::NONE
+		},
 		egui::StrokeKind::Inside,
 	);
 	let icon = Rect::from_center_size(rect.center(), Vec2::splat(size * 0.58));
@@ -353,6 +350,8 @@ fn customize_menu(
 	demo: bool,
 ) -> (Rect, Option<MenuAction>) {
 	let mut picked = None;
+	let popup_width = design::clamped_popup_width(ctx, 344.0);
+	let max_height = (ctx.content_rect().height() - 48.0).clamp(120.0, 520.0);
 	let area = egui::Area::new(egui::Id::unique(("badge-customize", menu.user)))
 		.kind(egui::UiKind::Popup)
 		.order(egui::Order::Foreground)
@@ -363,137 +362,155 @@ fn customize_menu(
 			egui::Frame::new()
 				.fill(colors.raised)
 				.stroke(Stroke::new(1.0, colors.border))
-				.corner_radius(12)
+				.corner_radius(design::RADIUS_OVERLAY)
+				.shadow(ctx.style_of(ctx.theme()).visuals.popup_shadow)
 				.inner_margin(16)
 				.show(ui, |ui| {
-					ui.set_width(344.0);
-					ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-					ui.horizontal(|ui| {
-						icons::inline(ui, Icon::Sparkle, 16.0, colors.text_strong);
-						ui.label(
-							design::semibold(ui, translate("badges-customize-title"), 16.0)
-								.color(colors.text_strong),
-						);
-					});
-					ui.label(
-						RichText::new(translate("badges-customize-hint"))
-							.size(12.0)
-							.color(colors.muted),
-					);
-					let pinned_badges: Vec<&CatalogBadge> =
-						catalog.owned().filter(|entry| pinned(entry.id)).collect();
-					let ordered: Vec<(u32, bool)> = menu
-						.draft
-						.order
-						.iter()
-						.map(|id| (*id, false))
-						.chain(menu.draft.hidden.iter().map(|id| (*id, true)))
-						.collect();
-					let mut toggle = None;
-					let mut drop: Option<(u32, usize)> = None;
-					ui.horizontal_wrapped(|ui| {
-						ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-						for entry in &pinned_badges {
-							tile(
-								ui,
-								avatars,
-								entry,
-								TILE,
-								(false, false),
-								Sense::hover(),
-								demo,
-							)
-							.on_hover_text(translate("badges-always-visible"));
-						}
-						for (index, (id, hidden)) in ordered.iter().enumerate() {
-							let Some(entry) = catalog.get(*id) else {
-								continue;
-							};
-							let response = tile(
-								ui,
-								avatars,
-								entry,
-								TILE,
-								(*hidden, false),
-								Sense::click_and_drag(),
-								demo,
+					ui.set_width((popup_width - 32.0).max(1.0));
+					egui::ScrollArea::vertical()
+						.id_salt(("badge-customize-scroll", menu.user))
+						.max_height((max_height - 32.0).max(1.0))
+						.auto_shrink([false, true])
+						.show(ui, |ui| {
+							ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+							ui.horizontal(|ui| {
+								icons::inline(ui, Icon::Pencil, 16.0, colors.text_strong);
+								ui.label(
+									design::semibold(
+										ui,
+										translate("badges-customize-title"),
+										design::FONT_CHAT,
+									)
+									.color(colors.text_strong),
+								);
+							});
+							ui.label(
+								RichText::new(translate("badges-customize-hint"))
+									.size(design::FONT_CAPTION)
+									.color(colors.muted),
 							);
-							if !hidden {
-								response.dnd_set_drag_payload(Dragged(*id));
+							let pinned_badges: Vec<&CatalogBadge> =
+								catalog.owned().filter(|entry| pinned(entry.id)).collect();
+							let ordered: Vec<(u32, bool)> = menu
+								.draft
+								.order
+								.iter()
+								.map(|id| (*id, false))
+								.chain(menu.draft.hidden.iter().map(|id| (*id, true)))
+								.collect();
+							let mut toggle = None;
+							let mut drop: Option<(u32, usize)> = None;
+							ui.horizontal_wrapped(|ui| {
+								ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+								for entry in &pinned_badges {
+									tile(
+										ui,
+										avatars,
+										entry,
+										TILE,
+										(false, false),
+										Sense::hover(),
+										demo,
+									)
+									.on_hover_text(translate("badges-always-visible"));
+								}
+								for (index, (id, hidden)) in ordered.iter().enumerate() {
+									let Some(entry) = catalog.get(*id) else {
+										continue;
+									};
+									let response = tile(
+										ui,
+										avatars,
+										entry,
+										TILE,
+										(*hidden, false),
+										Sense::click_and_drag(),
+										demo,
+									);
+									if !hidden {
+										response.dnd_set_drag_payload(Dragged(*id));
+									}
+									if let Some(payload) = response.dnd_release_payload::<Dragged>()
+										&& payload.0 != *id
+									{
+										drop = Some((payload.0, index.min(menu.draft.order.len())));
+									}
+									if response.dnd_hover_payload::<Dragged>().is_some() {
+										ui.painter().rect_stroke(
+											response.rect.expand(2.0),
+											design::RADIUS_CONTROL + 2,
+											Stroke::new(2.0, colors.accent),
+											egui::StrokeKind::Outside,
+										);
+									}
+									let hint = if !hideable(*id) {
+										translate("badges-always-visible")
+									} else if *hidden {
+										translate("badges-click-show")
+									} else {
+										translate("badges-click-hide")
+									};
+									let response =
+										response.on_hover_text(format!("{}\n{hint}", entry.name));
+									if response.clicked() && hideable(*id) {
+										toggle = Some((*id, !hidden));
+									}
+								}
+							});
+							// The draft stays as sent until the service answers.
+							if let Some((id, hidden)) = toggle.filter(|_| !editor.saving) {
+								menu.draft.set_hidden(id, hidden);
 							}
-							if let Some(payload) = response.dnd_release_payload::<Dragged>()
-								&& payload.0 != *id
-							{
-								drop = Some((payload.0, index.min(menu.draft.order.len())));
+							if let Some((id, to)) = drop.filter(|_| !editor.saving) {
+								menu.draft.set_hidden(id, false);
+								menu.draft.reorder(id, to);
 							}
-							if response.dnd_hover_payload::<Dragged>().is_some() {
-								ui.painter().rect_stroke(
-									response.rect.expand(2.0),
-									12,
-									Stroke::new(2.0, colors.accent),
-									egui::StrokeKind::Outside,
+							if pinned_badges.is_empty() && ordered.is_empty() {
+								ui.label(
+									RichText::new(translate("badges-none"))
+										.size(design::FONT_BODY)
+										.color(colors.muted),
 								);
 							}
-							let hint = if !hideable(*id) {
-								translate("badges-always-visible")
-							} else if *hidden {
-								translate("badges-click-show")
-							} else {
-								translate("badges-click-hide")
-							};
-							let response =
-								response.on_hover_text(format!("{}\n{hint}", entry.name));
-							if response.clicked() && hideable(*id) {
-								toggle = Some((*id, !hidden));
+							if let Some(error) = editor.error_since(menu.errors) {
+								ui.label(
+									RichText::new(error)
+										.size(design::FONT_CAPTION)
+										.color(colors.danger),
+								);
 							}
-						}
-					});
-					// The draft stays as sent until the service answers.
-					if let Some((id, hidden)) = toggle.filter(|_| !editor.saving) {
-						menu.draft.set_hidden(id, hidden);
-					}
-					if let Some((id, to)) = drop.filter(|_| !editor.saving) {
-						menu.draft.set_hidden(id, false);
-						menu.draft.reorder(id, to);
-					}
-					if pinned_badges.is_empty() && ordered.is_empty() {
-						ui.label(
-							RichText::new(translate("badges-none"))
-								.size(13.0)
-								.color(colors.muted),
-						);
-					}
-					if let Some(error) = editor.error_since(menu.errors) {
-						ui.label(RichText::new(error).size(12.0).color(colors.danger));
-					}
-					let changed = menu.draft != menu.base;
-					if changed || editor.saving {
-						ui.columns(2, |columns| {
-							if design::secondary_button(&mut columns[0], &translate("badges-reset"))
-								.clicked() && !editor.saving
-							{
-								menu.draft = menu.base.clone();
-								menu.errors = editor.errors();
+							let changed = menu.draft != menu.base;
+							if changed || editor.saving {
+								ui.columns(2, |columns| {
+									if design::secondary_button(
+										&mut columns[0],
+										&translate("badges-reset"),
+									)
+									.clicked() && !editor.saving
+									{
+										menu.draft = menu.base.clone();
+										menu.errors = editor.errors();
+									}
+									let label = if editor.saving {
+										translate("badges-saving")
+									} else {
+										translate("badges-save")
+									};
+									if columns[1]
+										.add_enabled_ui(!editor.saving && changed, |ui| {
+											design::primary_button(ui, &label)
+										})
+										.inner
+										.clicked()
+									{
+										picked = Some(MenuAction::Save);
+									}
+								});
 							}
-							let label = if editor.saving {
-								translate("badges-saving")
-							} else {
-								translate("badges-save")
-							};
-							if columns[1]
-								.add_enabled_ui(!editor.saving && changed, |ui| {
-									design::primary_button(ui, &label)
-								})
-								.inner
-								.clicked()
-							{
-								picked = Some(MenuAction::Save);
+							if design::secondary_button(ui, &translate("badges-view")).clicked() {
+								picked = Some(MenuAction::View);
 							}
 						});
-					}
-					if design::secondary_button(ui, &translate("badges-view")).clicked() {
-						picked = Some(MenuAction::View);
-					}
 				});
 		});
 	ctx.move_to_top(area.response.layer_id);
@@ -524,15 +541,12 @@ fn directory_modal(
 	{
 		directory.selected = owned.first().or(earnable.first()).map(|entry| entry.id);
 	}
-	let width = (ctx.content_rect().width() - 48.0).clamp(1.0, 740.0);
+	let id = egui::Id::unique(("badge-directory", directory.user));
+	let width = (ctx.content_rect().width() - 48.0).clamp(1.0, design::SETTINGS_CONTENT_WIDTH);
 	let height = (ctx.content_rect().height() - 48.0).clamp(1.0, 520.0);
-	let modal = egui::Modal::new(egui::Id::unique(("badge-directory", directory.user)))
+	let modal = egui::Modal::new(id)
 		.backdrop_color(crate::dialog::backdrop(ctx))
-		.frame(
-			egui::Frame::new()
-				.fill(design::palette_for(ctx).sidebar)
-				.corner_radius(12),
-		)
+		.frame(crate::dialog::frame(ctx))
 		.show(ctx, |ui| {
 			ui.set_width(width);
 			let split = width >= 640.0;
@@ -544,6 +558,7 @@ fn directory_modal(
 				own,
 				complete: !catalog.limited,
 				width: list_width,
+				stacked: !split,
 			};
 			if split {
 				ui.horizontal_top(|ui| {
@@ -585,16 +600,35 @@ fn directory_modal(
 						directory_details(ui, directory, catalog, avatars, demo);
 					});
 			}
-			let corner = ui.min_rect().right_top() + vec2(-40.0, 12.0);
+			let corner = ui.min_rect().right_top() + vec2(-42.0, 14.0);
 			ui.scope_builder(
 				egui::UiBuilder::new().max_rect(Rect::from_min_size(corner, Vec2::splat(28.0))),
 				|ui| {
-					if icons::button(ui, Icon::Close, 28.0, &translate("badges-close")).clicked() {
+					if icons::button_with_radius(
+						ui,
+						Icon::Close,
+						28.0,
+						design::RADIUS_CONTROL,
+						&translate("badges-close"),
+					)
+					.clicked()
+					{
 						close = true;
 					}
 				},
 			);
 		});
+	let size = modal.response.rect.size();
+	let settle_key = id.with("dialog-size");
+	let settled = ctx
+		.data(|data| data.get_temp::<Vec2>(settle_key))
+		.is_some_and(|previous| (previous - size).length() < 0.5);
+	if !settled {
+		ctx.data_mut(|data| data.insert_temp(settle_key, size));
+		if !ctx.will_discard() {
+			ctx.request_discard("badge directory layout settling");
+		}
+	}
 	if modal.should_close() {
 		close = true;
 	}
@@ -608,6 +642,7 @@ struct DirectoryView<'a> {
 	own: bool,
 	complete: bool,
 	width: f32,
+	stacked: bool,
 }
 
 /// Badge grids; returns where to open the customize menu when its button was pressed.
@@ -620,69 +655,78 @@ fn directory_list(
 ) -> Option<Pos2> {
 	let colors = design::palette(ui);
 	let mut customize = None;
-	egui::Frame::new().inner_margin(24).show(ui, |ui| {
-		ui.set_width(view.width - 48.0);
-		ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-		let title = if view.own {
-			translate("badges-your")
-		} else {
-			translate_args("badges-user", &[("name", view.profile.user.name.as_str())])
-		};
-		ui.label(design::semibold(ui, &title, 20.0).color(colors.text_strong));
-		if view.own {
-			ui.label(
-				RichText::new(translate("badges-browse"))
-					.size(13.0)
-					.color(colors.muted),
-			);
-		}
-		ui.add_space(8.0);
-		let mut grid = |ui: &mut egui::Ui, entries: &[&CatalogBadge]| {
-			ui.horizontal_wrapped(|ui| {
-				ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-				for entry in entries {
-					let selected = directory.selected == Some(entry.id);
-					if tile(
-						ui,
-						avatars,
-						entry,
-						DIRECTORY_TILE,
-						(false, selected),
-						Sense::click(),
-						demo,
-					)
-					.on_hover_text(&entry.name)
-					.clicked()
-					{
-						directory.selected = Some(entry.id);
-						directory.levels = false;
-					}
-				}
-			});
-		};
-		if view.owned.is_empty() {
-			ui.label(
-				RichText::new(translate("badges-none"))
-					.size(13.0)
-					.color(colors.muted),
-			);
-		}
-		grid(ui, view.owned);
-		if !view.earnable.is_empty() {
-			ui.add_space(8.0);
-			ui.label(
-				design::semibold(ui, translate("badges-available"), 14.0).color(colors.text_strong),
-			);
-			grid(ui, view.earnable);
-		}
-		if view.own && view.complete && !view.owned.is_empty() {
-			ui.add_space(12.0);
-			let button = design::secondary_button(ui, &translate("badges-customize-button"));
-			if button.clicked() {
-				customize = Some(button.rect.left_bottom() + vec2(0.0, 8.0));
+	let right_margin = if view.stacked { 48 } else { 24 };
+	egui::Frame::new()
+		.inner_margin(egui::Margin {
+			left: 24,
+			right: right_margin,
+			top: 24,
+			bottom: 24,
+		})
+		.show(ui, |ui| {
+			ui.set_width((view.width - 24.0 - f32::from(right_margin)).max(1.0));
+			ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+			let title = if view.own {
+				translate("badges-your")
+			} else {
+				translate_args("badges-user", &[("name", view.profile.user.name.as_str())])
+			};
+			ui.label(design::semibold(ui, &title, 20.0).color(colors.text_strong));
+			if view.own {
+				ui.label(
+					RichText::new(translate("badges-browse"))
+						.size(13.0)
+						.color(colors.muted),
+				);
 			}
-		}
-	});
+			ui.add_space(8.0);
+			let mut grid = |ui: &mut egui::Ui, entries: &[&CatalogBadge]| {
+				ui.horizontal_wrapped(|ui| {
+					ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+					for entry in entries {
+						let selected = directory.selected == Some(entry.id);
+						if tile(
+							ui,
+							avatars,
+							entry,
+							DIRECTORY_TILE,
+							(false, selected),
+							Sense::click(),
+							demo,
+						)
+						.on_hover_text(&entry.name)
+						.clicked()
+						{
+							directory.selected = Some(entry.id);
+							directory.levels = false;
+						}
+					}
+				});
+			};
+			if view.owned.is_empty() {
+				ui.label(
+					RichText::new(translate("badges-none"))
+						.size(13.0)
+						.color(colors.muted),
+				);
+			}
+			grid(ui, view.owned);
+			if !view.earnable.is_empty() {
+				ui.add_space(8.0);
+				ui.label(
+					design::semibold(ui, translate("badges-available"), 14.0)
+						.color(colors.text_strong),
+				);
+				grid(ui, view.earnable);
+			}
+			if view.own && view.complete && !view.owned.is_empty() {
+				ui.add_space(12.0);
+				let button = design::secondary_button(ui, &translate("badges-customize-button"));
+				if button.clicked() {
+					customize = Some(button.rect.left_bottom() + vec2(0.0, 8.0));
+				}
+			}
+		});
 	customize
 }
 
@@ -700,11 +744,16 @@ fn directory_details(
 		.fill(design::palette(ui).chat)
 		.corner_radius(CornerRadius {
 			nw: 0,
-			ne: 12,
+			ne: crate::dialog::RADIUS,
 			sw: 0,
-			se: 12,
+			se: crate::dialog::RADIUS,
 		})
-		.inner_margin(24)
+		.inner_margin(egui::Margin {
+			left: 24,
+			right: 44,
+			top: 28,
+			bottom: 24,
+		})
 		.show(ui, |ui| {
 			ui.set_width(ui.available_width());
 			badge_details(ui, avatars, entry, &mut directory.levels, demo);
@@ -726,18 +775,26 @@ fn badge_details(
 		ui.add_space(6.0);
 		let (eyebrow, title) = titles(entry);
 		if let Some(eyebrow) = eyebrow {
-			ui.label(RichText::new(eyebrow).size(13.0).color(colors.muted));
+			ui.label(
+				RichText::new(eyebrow)
+					.size(design::FONT_BODY)
+					.color(colors.muted),
+			);
 		}
 		ui.label(design::semibold(ui, title.to_uppercase(), 22.0).color(colors.text_strong));
 		if let Some(info) = &entry.info {
-			ui.label(RichText::new(info).size(13.0).color(colors.muted));
+			ui.label(
+				RichText::new(info)
+					.size(design::FONT_BODY)
+					.color(colors.muted),
+			);
 		}
 	});
 	ui.add_space(10.0);
 	let card = |ui: &mut egui::Ui, content: &mut dyn FnMut(&mut egui::Ui)| {
 		egui::Frame::new()
 			.fill(colors.raised)
-			.corner_radius(10)
+			.corner_radius(design::RADIUS_CONTROL)
 			.inner_margin(12)
 			.show(ui, |ui| {
 				ui.set_width(ui.available_width());
@@ -1020,6 +1077,17 @@ mod tests {
 	#[test]
 	fn synthetic_catalog_is_a_valid_profile_catalog() {
 		assert!(synthetic_catalog().valid());
+	}
+
+	#[test]
+	fn badge_date_uses_localized_long_date_not_raw_iso() {
+		let _zone = crate::local_time::pin_timezone("UTC");
+		let formatted = date(1_776_556_800).expect("valid unix timestamp");
+		assert_ne!(formatted, "2026-04-19");
+		assert!(
+			formatted.contains("April") && formatted.contains("2026") && formatted.contains("19"),
+			"unexpected badge date: {formatted}"
+		);
 	}
 
 	#[test]

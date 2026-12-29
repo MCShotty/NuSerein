@@ -4,9 +4,6 @@ use model::Id;
 
 /// Preferred popover width; narrow windows clamp it through `design::clamped_popup_width`.
 const POPOVER_WIDTH: f32 = 520.0;
-/// One-shot entrance: opacity plus a short downward settle, skipped under reduced motion.
-const POPOVER_ENTRANCE_SECONDS: f64 = 0.14;
-const POPOVER_ENTRANCE_SLIDE: f32 = 5.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Tab {
@@ -685,17 +682,8 @@ impl MessagingUi {
 			)
 		});
 		let just_opened = self.inbox_opened_at.is_none();
-		let opened_at = *self.inbox_opened_at.get_or_insert(now);
-		let progress = if ctx.global_style().animation_time <= 0.0 || !focused {
-			1.0
-		} else {
-			((now - opened_at) / POPOVER_ENTRANCE_SECONDS).clamp(0.0, 1.0) as f32
-		};
-		let eased = design::ease_out_expo(progress);
-		if eased < 1.0 {
-			ctx.request_repaint();
-		}
-		// Slide subtly down with opacity while keeping fixed width so layout never reflows mid-frame.
+		self.inbox_opened_at.get_or_insert(now);
+		let _ = focused;
 		// A click on an enabled icon is that icon's own toggle, not an outside click.
 		let clicked_trigger = any_click
 			&& pointer.is_some_and(|pos| {
@@ -705,15 +693,12 @@ impl MessagingUi {
 					.any(|(rect, enabled)| *enabled && rect.contains(pos))
 			});
 		let area = egui::Area::new(egui::Id::unique("mentions-inbox"))
+			.kind(egui::UiKind::Popup)
 			.order(egui::Order::Foreground)
-			.fixed_pos(egui::pos2(
-				left,
-				top - (1.0 - eased) * POPOVER_ENTRANCE_SLIDE,
-			))
+			.fixed_pos(egui::pos2(left, top))
 			.constrain(true)
 			.fade_in(false)
 			.show(ctx, |ui| {
-				ui.multiply_opacity(0.85 + 0.15 * eased);
 				egui::Frame::popup(ui.style())
 					.inner_margin(14)
 					.corner_radius(design::RADIUS_OVERLAY)
@@ -743,7 +728,7 @@ impl MessagingUi {
 										} else {
 											"inbox-title"
 										}),
-										16.0,
+										design::FONT_TITLE,
 									)
 									.color(colors.text_strong),
 								)
@@ -771,85 +756,155 @@ impl MessagingUi {
 							changed_tab = true;
 						}
 						ui.add_space(8.0);
-						design::search_input(
-							ui,
-							"inbox-filter",
-							&mut self.inbox_controls.filter,
-							"inbox-filter",
+						let prev_mentions_filter = self.inbox_controls.mentions_filter(self.guild);
+						let filter_count = usize::from(self.inbox_controls.include_muted)
+							+ usize::from(self.inbox_controls.guild_only)
+							+ usize::from(
+								self.inbox_controls.tab == Tab::Mentions
+									&& !self.inbox_controls.mentions_everyone,
+							) + usize::from(
+							self.inbox_controls.tab == Tab::Mentions
+								&& !self.inbox_controls.mentions_roles,
+						);
+						ui.allocate_ui_with_layout(
+							egui::vec2(ui.available_width(), design::ROW_HEIGHT),
+							egui::Layout::right_to_left(egui::Align::Center),
+							|ui| {
+								ui.spacing_mut().item_spacing.x = 6.0;
+								let filter_label = if filter_count > 0 {
+									i18n::translate_args(
+										"search-pane-filter-count",
+										&[("count", &filter_count.to_string())],
+									)
+								} else {
+									i18n::translate("search-overlays-filters")
+								};
+								let trigger = design::compact_button(
+									ui,
+									&filter_label,
+									design::ButtonKind::Outline,
+								);
+								egui::Popup::menu(&trigger).show(|ui| {
+									ui.set_min_width(220.0);
+									design::switch(
+										ui,
+										&i18n::translate("inbox-include-muted"),
+										None,
+										&mut self.inbox_controls.include_muted,
+									);
+									design::switch(
+										ui,
+										&i18n::translate("inbox-current-place"),
+										None,
+										&mut self.inbox_controls.guild_only,
+									);
+									if self.inbox_controls.tab == Tab::Mentions {
+										design::switch(
+											ui,
+											&i18n::translate("inbox-include-everyone"),
+											None,
+											&mut self.inbox_controls.mentions_everyone,
+										);
+										design::switch(
+											ui,
+											&i18n::translate("inbox-include-roles"),
+											None,
+											&mut self.inbox_controls.mentions_roles,
+										);
+									}
+								});
+								design::search_input(
+									ui,
+									"inbox-filter",
+									&mut self.inbox_controls.filter,
+									"inbox-filter",
+								);
+							},
 						);
 						if self.inbox_controls.filter.chars().count() > 128 {
 							self.inbox_controls.filter =
 								self.inbox_controls.filter.chars().take(128).collect();
 						}
-						ui.add_space(6.0);
-						let prev_mentions_filter = self.inbox_controls.mentions_filter(self.guild);
-						ui.horizontal_wrapped(|ui| {
-							ui.spacing_mut().item_spacing = egui::vec2(14.0, 6.0);
-							ui.checkbox(
-								&mut self.inbox_controls.include_muted,
-								i18n::translate("inbox-include-muted"),
-							);
-							ui.checkbox(
-								&mut self.inbox_controls.guild_only,
-								i18n::translate("inbox-current-place"),
-							);
-							if self.inbox_controls.tab == Tab::Mentions {
-								ui.checkbox(
-									&mut self.inbox_controls.mentions_everyone,
-									i18n::translate("inbox-include-everyone"),
-								);
-								ui.checkbox(
-									&mut self.inbox_controls.mentions_roles,
-									i18n::translate("inbox-include-roles"),
-								);
-							}
-						});
 						let next_mentions_filter = self.inbox_controls.mentions_filter(self.guild);
 						if self.inbox_controls.tab == Tab::Mentions
 							&& next_mentions_filter != prev_mentions_filter
 						{
 							load = Some((None, next_mentions_filter));
 						}
-						ui.add_space(4.0);
+						ui.add_space(6.0);
 						design::card_divider(ui);
 						ui.add_space(6.0);
 						let footer = self.inbox_controls.tab != Tab::Unread || state.inbox.stale;
-						// Leave room for the refresh/paging footer below the scrolling list.
+						// Budget strictly inside remaining height so short viewports never overflow.
 						let list_height =
-							(ui.available_height() - if footer { 56.0 } else { 0.0 }).max(96.0);
+							(ui.available_height() - if footer { 56.0 } else { 0.0 }).max(0.0);
 						egui::ScrollArea::vertical()
 							.id_salt("inbox-items")
 							.auto_shrink([false, true])
 							.max_height(list_height)
 							.show(ui, |ui| {
 								let colors = design::palette(ui);
-								ui.spacing_mut().item_spacing.y = 8.0;
+								ui.spacing_mut().item_spacing.y = 6.0;
 								if state.inbox.loading {
-									ui.horizontal(|ui| {
-										ui.spacing_mut().item_spacing.x = 8.0;
-										ui.add(crate::design::Busy::new());
-										ui.label(
-											egui::RichText::new(i18n::translate("inbox-loading"))
-												.size(13.0)
-												.color(colors.muted),
-										);
-									});
+									design::skeleton_rows(ui, 3, 64.0, true);
 								}
 								if let Some(error) = state.inbox.error {
 									design::notice(ui, design::Level::Error, error);
 								}
 								let item_card =
-									|ui: &mut egui::Ui, add: &mut dyn FnMut(&mut egui::Ui)| {
-										egui::Frame::new()
-											.fill(colors.chat)
-											.stroke(egui::Stroke::new(1.0, colors.border))
-											.corner_radius(design::RADIUS_CONTROL)
+									|ui: &mut egui::Ui,
+									 id: egui::Id,
+									 a11y_label: Option<&str>,
+									 add: &mut dyn FnMut(&mut egui::Ui)| {
+										let rect_key = id.with("rect");
+										let bg = a11y_label.and_then(|_| {
+											let prev_rect =
+												ui.data(|d| d.get_temp::<egui::Rect>(rect_key));
+											prev_rect
+												.filter(|r| ui.is_rect_visible(*r))
+												.map(|r| ui.interact(r, id, egui::Sense::click()))
+										});
+										let hot = bg.as_ref().is_some_and(|r| {
+											ui.rect_contains_pointer(r.rect) || r.has_focus()
+										});
+										let frame = egui::Frame::new()
+											.fill(if hot {
+												design::row_highlight(ui, colors.hover, 1.0)
+											} else {
+												colors.chat
+											})
+											.corner_radius(design::inner_radius(
+												design::RADIUS_OVERLAY,
+												4,
+											))
 											.inner_margin(egui::Margin::symmetric(10, 8))
 											.show(ui, |ui| {
 												ui.set_width(ui.available_width());
 												ui.spacing_mut().item_spacing.y = 6.0;
 												add(ui);
 											});
+										if a11y_label.is_some() {
+											ui.data_mut(|d| {
+												d.insert_temp(rect_key, frame.response.rect)
+											});
+										}
+										if let (Some(bg), Some(label)) = (bg, a11y_label) {
+											bg.widget_info(|| {
+												egui::WidgetInfo::labeled(
+													egui::Role::Button,
+													true,
+													label,
+												)
+											});
+											design::focus_outline(
+												ui,
+												&bg,
+												design::inner_radius(design::RADIUS_OVERLAY, 4),
+											);
+											bg.clicked()
+										} else {
+											false
+										}
 									};
 								let mut shown = 0;
 								match self.inbox_controls.tab {
@@ -894,93 +949,61 @@ impl MessagingUi {
 										}
 										for &channel in shown_rows {
 											shown += 1;
-											item_card(ui, &mut |ui| {
-												let expanded = self
-													.inbox_controls
-													.expanded_unread
-													.contains(&channel.id);
-												ui.horizontal(|ui| {
-													if icons::button(
-														ui,
-														if expanded {
-															icons::Icon::ChevronDown
-														} else {
-															icons::Icon::ChevronRight
-														},
-														22.0,
-														&i18n::translate("inbox-toggle-preview"),
-													)
-													.clicked()
-													{
-														if expanded {
-															self.inbox_controls
-																.expanded_unread
-																.retain(|id| *id != channel.id);
-														} else {
-															if self
-																.inbox_controls
-																.expanded_unread
-																.len()
-																>= client_core::inbox::MAX_PREVIEW_CHANNELS
+											let mut action_hit = false;
+											let expanded = self
+												.inbox_controls
+												.expanded_unread
+												.contains(&channel.id);
+											let mut toggle_expand = false;
+											let card_clicked =
+												item_card(
+													ui,
+													ui.scope_id()
+														.with(("inbox-unread", channel.id)),
+													Some(channel.name.as_str()),
+													&mut |ui| {
+														ui.horizontal(|ui| {
+															if icons::button(
+																ui,
+																if expanded {
+																	icons::Icon::ChevronDown
+																} else {
+																	icons::Icon::ChevronRight
+																},
+																22.0,
+																&i18n::translate(
+																	"inbox-toggle-preview",
+																),
+															)
+															.clicked()
 															{
-																self.inbox_controls
-																	.expanded_unread
-																	.remove(0);
+																toggle_expand = true;
+																action_hit = true;
 															}
-															self.inbox_controls
-																.expanded_unread
-																.push(channel.id);
-															if !state
-																.inbox
-																.unread_previews
-																.contains_key(&channel.id) && state
-																.inbox
-																.preview_loading
-																.is_none_or(|(c, _)| {
-																	c != channel.id
-																}) {
-																preview_request = Some(channel.id);
-															}
+															place(ui, state, channel);
+														});
+														if let Some(error) =
+															state.read_state.status(channel.id)
+														{
+															dialog::notice(
+																ui,
+																dialog::Level::Warning,
+																error,
+															);
 														}
-													}
-													place(ui, state, channel);
-												});
-												if let Some(error) =
-													state.read_state.status(channel.id)
-												{
-													dialog::notice(
-														ui,
-														dialog::Level::Warning,
-														error,
-													);
-												}
-												if expanded {
-													ui.indent(
-														("unread-preview", channel.id),
-														|ui| {
-															if state
+														if expanded {
+															ui.indent(
+																("unread-preview", channel.id),
+																|ui| {
+																	if state
 																.inbox
 																.preview_loading
 																.is_some_and(|(c, _)| {
 																	c == channel.id
 																}) {
-																ui.horizontal(|ui| {
-																	ui.spacing_mut()
-																		.item_spacing
-																		.x = 8.0;
-																	ui.add(
-																		crate::design::Busy::new(),
-																	);
-																	ui.label(
-																		egui::RichText::new(
-																			i18n::translate(
-																				"inbox-loading",
-																			),
-																		)
-																		.size(13.0)
-																		.color(colors.muted),
-																	);
-																});
+																design::skeleton_rows(
+																	ui, 2, 40.0, true,
+																);
 															} else if let Some(entry) = state
 																.inbox
 																.unread_previews
@@ -1005,6 +1028,7 @@ impl MessagingUi {
 																		{
 																			preview_request =
 																				Some(channel.id);
+																			action_hit = true;
 																		}
 																	});
 																} else if entry.messages.is_empty()
@@ -1049,44 +1073,83 @@ impl MessagingUi {
 															.clicked()
 															{
 																preview_request = Some(channel.id);
+																action_hit = true;
 															}
-														},
-													);
+																},
+															);
+														}
+														ui.horizontal_wrapped(|ui| {
+															ui.spacing_mut().item_spacing =
+																egui::vec2(6.0, 6.0);
+															ui.style_mut().wrap_mode =
+																Some(egui::TextWrapMode::Extend);
+															if design::compact_button(
+																ui,
+																&i18n::translate(
+																	"inbox-open-conversation",
+																),
+																design::ButtonKind::Outline,
+															)
+															.clicked()
+															{
+																open = Some((
+																	channel.guild,
+																	channel.id,
+																	None,
+																));
+																action_hit = true;
+															}
+															if design::compact_button_enabled(
+																ui,
+																state.can_mark_channel_read(
+																	channel.id,
+																),
+																&i18n::translate("inbox-mark-read"),
+																design::ButtonKind::Neutral,
+															)
+															.clicked()
+															{
+																mark_read = Some(channel.id);
+																action_hit = true;
+															}
+														});
+													},
+												);
+											if toggle_expand || (card_clicked && !action_hit) {
+												if expanded {
+													self.inbox_controls
+														.expanded_unread
+														.retain(|id| *id != channel.id);
+												} else {
+													if self.inbox_controls.expanded_unread.len()
+														>= client_core::inbox::MAX_PREVIEW_CHANNELS
+													{
+														self.inbox_controls
+															.expanded_unread
+															.remove(0);
+													}
+													self.inbox_controls
+														.expanded_unread
+														.push(channel.id);
+													if !state
+														.inbox
+														.unread_previews
+														.contains_key(&channel.id) && state
+														.inbox
+														.preview_loading
+														.is_none_or(|(c, _)| c != channel.id)
+													{
+														preview_request = Some(channel.id);
+													}
 												}
-												ui.horizontal_wrapped(|ui| {
-													ui.spacing_mut().item_spacing =
-														egui::vec2(6.0, 6.0);
-													ui.style_mut().wrap_mode =
-														Some(egui::TextWrapMode::Extend);
-													if design::compact_button(
-														ui,
-														&i18n::translate("inbox-open-conversation"),
-														design::ButtonKind::Outline,
-													)
-													.clicked()
-													{
-														open =
-															Some((channel.guild, channel.id, None));
-													}
-													if design::compact_button_enabled(
-														ui,
-														state.can_mark_channel_read(channel.id),
-														&i18n::translate("inbox-mark-read"),
-														design::ButtonKind::Neutral,
-													)
-													.clicked()
-													{
-														mark_read = Some(channel.id);
-													}
-												});
-											});
+											}
 										}
 										if total > shown {
 											ui.label(
 												egui::RichText::new(i18n::translate(
 													"inbox-more-unread",
 												))
-												.size(12.5)
+												.size(design::FONT_CAPTION)
 												.color(colors.muted),
 											);
 										}
@@ -1102,109 +1165,25 @@ impl MessagingUi {
 												continue;
 											};
 											shown += 1;
-											item_card(ui, &mut |ui| {
-												place(ui, state, channel);
-												ui.push_id(("mention-msg", message.id), |ui| {
-													preview(
-														ui,
-														state,
-														&mut self.inbox_controls,
-														&mut self.avatars,
-														&mut self.profile,
-														&mut opening_link,
-														&mut channel_ref,
-														message,
-													);
-												});
-												ui.horizontal_wrapped(|ui| {
-													ui.spacing_mut().item_spacing =
-														egui::vec2(6.0, 6.0);
-													ui.style_mut().wrap_mode =
-														Some(egui::TextWrapMode::Extend);
-													if design::compact_button(
-														ui,
-														&i18n::translate("inbox-open-message"),
-														design::ButtonKind::Outline,
-													)
-													.clicked()
-													{
-														open = Some((
-															channel.guild,
-															channel.id,
-															Some(message.id),
-														));
-													}
-													if design::compact_button_enabled(
-														ui,
-														!state.inbox.loading,
-														&i18n::translate("inbox-dismiss"),
-														design::ButtonKind::Neutral,
-													)
-													.clicked()
-													{
-														action = Some(Action::Dismiss {
-															channel: channel.id,
-															message: message.id,
-														});
-													}
-													if design::compact_button_enabled(
-														ui,
-														!state.inbox.loading,
-														&i18n::translate("inbox-bookmark"),
-														design::ButtonKind::Outline,
-													)
-													.clicked()
-													{
-														action = Some(Action::Save {
-															channel: channel.id,
-															message: message.id,
-															due_at: None,
-														});
-													}
-												});
-											});
-										}
-									}
-									Tab::Saved => {
-										for saved in &state.inbox.saved {
-											// A stale saved body must never reveal a now-inaccessible channel.
-											if let Some(channel) =
-												state.channel(saved.channel).filter(|row| {
-													self.inbox_controls
-														.allows(state, row, self.guild)
-												}) {
-												shown += 1;
-												item_card(ui, &mut |ui| {
+											let mut action_hit = false;
+											let card_clicked = item_card(
+												ui,
+												ui.scope_id().with(("inbox-mention", message.id)),
+												Some(message.author.name.as_str()),
+												&mut |ui| {
 													place(ui, state, channel);
-													if let Some(message) = &saved.body {
-														ui.push_id(
-															("saved-msg", message.id),
-															|ui| {
-																preview(
-																	ui,
-																	state,
-																	&mut self.inbox_controls,
-																	&mut self.avatars,
-																	&mut self.profile,
-																	&mut opening_link,
-																	&mut channel_ref,
-																	message,
-																);
-															},
+													ui.push_id(("mention-msg", message.id), |ui| {
+														preview(
+															ui,
+															state,
+															&mut self.inbox_controls,
+															&mut self.avatars,
+															&mut self.profile,
+															&mut opening_link,
+															&mut channel_ref,
+															message,
 														);
-													} else {
-														ui.weak(i18n::translate(
-															"inbox-message-unavailable",
-														));
-													}
-													if let Some(due) = saved.due_at.and_then(|at| {
-														crate::local_time::discord_timestamp(
-															(at / 1_000_000_000) as i64,
-															b'f',
-														)
-													}) {
-														ui.weak(due);
-													}
+													});
 													ui.horizontal_wrapped(|ui| {
 														ui.spacing_mut().item_spacing =
 															egui::vec2(6.0, 6.0);
@@ -1220,9 +1199,178 @@ impl MessagingUi {
 															open = Some((
 																channel.guild,
 																channel.id,
-																Some(saved.message),
+																Some(message.id),
+															));
+															action_hit = true;
+														}
+														if design::compact_button_enabled(
+															ui,
+															!state.inbox.loading,
+															&i18n::translate("inbox-dismiss"),
+															design::ButtonKind::Neutral,
+														)
+														.clicked()
+														{
+															action = Some(Action::Dismiss {
+																channel: channel.id,
+																message: message.id,
+															});
+															action_hit = true;
+														}
+														if design::compact_button_enabled(
+															ui,
+															!state.inbox.loading,
+															&i18n::translate("inbox-bookmark"),
+															design::ButtonKind::Outline,
+														)
+														.clicked()
+														{
+															action = Some(Action::Save {
+																channel: channel.id,
+																message: message.id,
+																due_at: None,
+															});
+															action_hit = true;
+														}
+													});
+												},
+											);
+											if card_clicked && !action_hit {
+												open = Some((
+													channel.guild,
+													channel.id,
+													Some(message.id),
+												));
+											}
+										}
+									}
+									Tab::Saved => {
+										for saved in &state.inbox.saved {
+											// A stale saved body must never reveal a now-inaccessible channel.
+											if let Some(channel) =
+												state.channel(saved.channel).filter(|row| {
+													self.inbox_controls
+														.allows(state, row, self.guild)
+												}) {
+												shown += 1;
+												let mut action_hit = false;
+												let card_clicked = item_card(
+													ui,
+													ui.scope_id()
+														.with(("inbox-saved", saved.message)),
+													Some(channel.name.as_str()),
+													&mut |ui| {
+														place(ui, state, channel);
+														if let Some(message) = &saved.body {
+															ui.push_id(
+																("saved-msg", message.id),
+																|ui| {
+																	preview(
+																		ui,
+																		state,
+																		&mut self.inbox_controls,
+																		&mut self.avatars,
+																		&mut self.profile,
+																		&mut opening_link,
+																		&mut channel_ref,
+																		message,
+																	);
+																},
+															);
+														} else {
+															ui.weak(i18n::translate(
+																"inbox-message-unavailable",
 															));
 														}
+														if let Some(due) =
+															saved.due_at.and_then(|at| {
+																crate::local_time::discord_timestamp(
+																	(at / 1_000_000_000) as i64,
+																	b'f',
+																)
+															}) {
+															ui.weak(due);
+														}
+														ui.horizontal_wrapped(|ui| {
+															ui.spacing_mut().item_spacing =
+																egui::vec2(6.0, 6.0);
+															ui.style_mut().wrap_mode =
+																Some(egui::TextWrapMode::Extend);
+															if design::compact_button(
+																ui,
+																&i18n::translate(
+																	"inbox-open-message",
+																),
+																design::ButtonKind::Outline,
+															)
+															.clicked()
+															{
+																open = Some((
+																	channel.guild,
+																	channel.id,
+																	Some(saved.message),
+																));
+																action_hit = true;
+															}
+															if design::compact_button_enabled(
+																ui,
+																!state.inbox.loading,
+																&i18n::translate("inbox-unsave"),
+																design::ButtonKind::Neutral,
+															)
+															.clicked()
+															{
+																action = Some(Action::Unsave {
+																	channel: saved.channel,
+																	message: saved.message,
+																});
+																action_hit = true;
+															}
+															let prev_action = action.is_some();
+															let picked = self
+																.inbox_controls
+																.reminder_picker(
+																	ui,
+																	(saved.channel, saved.message),
+																	saved.due_at.is_some(),
+																	!state.inbox.loading,
+																	&mut action,
+																);
+															reminder_open |= picked;
+															if picked
+																|| (!prev_action
+																	&& action.is_some())
+															{
+																action_hit = true;
+															}
+														});
+													},
+												);
+												if card_clicked && !action_hit {
+													open = Some((
+														channel.guild,
+														channel.id,
+														Some(saved.message),
+													));
+												}
+											} else if self.inbox_controls.filter.is_empty()
+												&& !self.inbox_controls.guild_only && state
+												.channel(saved.channel)
+												.is_none_or(|channel| {
+													!state.can_read_history(channel.id)
+												}) {
+												shown += 1;
+												item_card(
+													ui,
+													ui.scope_id().with((
+														"inbox-saved-unavail",
+														saved.message,
+													)),
+													None,
+													&mut |ui| {
+														ui.weak(i18n::translate(
+															"inbox-message-unavailable",
+														));
 														if design::compact_button_enabled(
 															ui,
 															!state.inbox.loading,
@@ -1236,41 +1384,8 @@ impl MessagingUi {
 																message: saved.message,
 															});
 														}
-														reminder_open |=
-															self.inbox_controls.reminder_picker(
-																ui,
-																(saved.channel, saved.message),
-																saved.due_at.is_some(),
-																!state.inbox.loading,
-																&mut action,
-															);
-													});
-												});
-											} else if self.inbox_controls.filter.is_empty()
-												&& !self.inbox_controls.guild_only && state
-												.channel(saved.channel)
-												.is_none_or(|channel| {
-													!state.can_read_history(channel.id)
-												}) {
-												shown += 1;
-												item_card(ui, &mut |ui| {
-													ui.weak(i18n::translate(
-														"inbox-message-unavailable",
-													));
-													if design::compact_button_enabled(
-														ui,
-														!state.inbox.loading,
-														&i18n::translate("inbox-unsave"),
-														design::ButtonKind::Neutral,
-													)
-													.clicked()
-													{
-														action = Some(Action::Unsave {
-															channel: saved.channel,
-															message: saved.message,
-														});
-													}
-												});
+													},
+												);
 											}
 										}
 									}

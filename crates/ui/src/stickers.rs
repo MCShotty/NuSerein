@@ -14,6 +14,40 @@ pub(crate) enum Group {
 pub(crate) struct Browser {
 	pub query: String,
 	pub target: Option<Group>,
+	scroll: crate::scroll::Session,
+}
+
+fn paint_clock_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
+	let center = rect.center();
+	let radius = rect.width().min(rect.height()) * 0.4;
+	let stroke = egui::Stroke::new((rect.width() * 1.5 / 24.0).max(1.2), color);
+	painter.circle_stroke(center, radius, stroke);
+	painter.line_segment(
+		[center, egui::pos2(center.x, center.y - radius * 0.55)],
+		stroke,
+	);
+	painter.line_segment(
+		[
+			center,
+			egui::pos2(center.x + radius * 0.42, center.y + radius * 0.24),
+		],
+		stroke,
+	);
+}
+
+fn paint_sticker_skeleton(ui: &mut egui::Ui, columns: usize, size: f32) {
+	let fill = design::palette(ui).hover;
+	for _ in 0..2 {
+		ui.horizontal(|ui| {
+			for _ in 0..columns {
+				let (rect, _) =
+					ui.allocate_exact_size(egui::Vec2::splat(size), egui::Sense::hover());
+				if ui.is_rect_visible(rect) {
+					ui.painter().rect_filled(rect, design::RADIUS_CONTROL, fill);
+				}
+			}
+		});
+	}
 }
 
 struct Section<'a> {
@@ -88,8 +122,8 @@ impl Browser {
 		ui.horizontal_top(|ui| {
 			ui.vertical(|ui| {
 				ui.set_width(40.0);
-				egui::ScrollArea::vertical()
-					.id_salt("sticker-rail")
+				self.scroll
+					.attach(ui, "sticker-rail", egui::ScrollArea::vertical())
 					.show(ui, |ui| {
 						for section in &sections {
 							let response = ui
@@ -109,9 +143,50 @@ impl Browser {
 											state.demo,
 										)
 										.on_hover_text(section.name),
-									_ => ui
-										.add_sized([32.0, 32.0], egui::Button::new("◷"))
-										.on_hover_text(section.name),
+									_ => {
+										let (rect, response) = ui.allocate_exact_size(
+											egui::Vec2::splat(32.0),
+											egui::Sense::click(),
+										);
+										let selected = self.target == Some(section.id);
+										if selected || response.hovered() {
+											ui.painter().rect_filled(
+												rect,
+												design::RADIUS_CONTROL,
+												if selected {
+													colors.selected
+												} else {
+													design::row_highlight(ui, colors.hover, 1.0)
+												},
+											);
+										}
+										design::focus_outline(
+											ui,
+											&response,
+											design::RADIUS_CONTROL,
+										);
+										paint_clock_icon(
+											ui.painter(),
+											egui::Rect::from_center_size(
+												rect.center(),
+												egui::Vec2::splat(18.0),
+											),
+											if selected || response.hovered() {
+												colors.text_strong
+											} else {
+												colors.muted
+											},
+										);
+										response.widget_info(|| {
+											egui::WidgetInfo::selected(
+												egui::Role::Button,
+												ui.is_enabled(),
+												selected,
+												section.name,
+											)
+										});
+										response.on_hover_text(section.name)
+									}
 								})
 								.inner;
 							if response.clicked() {
@@ -130,9 +205,12 @@ impl Browser {
 					/ columns as f32)
 					.min(120.0);
 				let mut results = 0;
-				egui::ScrollArea::vertical()
-					.id_salt("sticker-groups")
-					.auto_shrink([false, false])
+				self.scroll
+					.attach(
+						ui,
+						"sticker-groups",
+						egui::ScrollArea::vertical().auto_shrink([false, false]),
+					)
 					.show(ui, |ui| {
 						for section in &sections {
 							// Bound search result allocation independently of the account catalog.
@@ -262,15 +340,21 @@ impl Browser {
 								break;
 							}
 						}
-						if results == 0 && !query.is_empty() {
-							ui.label(crate::i18n::translate("stickers-show-no-stickers-found"));
-						}
 						if state.stickers.loading {
-							ui.label(crate::i18n::translate("stickers-show-loading-sticker-packs"));
+							paint_sticker_skeleton(ui, columns, size);
+						} else if results == 0 && !query.is_empty() {
+							ui.label(
+								design::caption(
+									ui,
+									crate::i18n::translate("stickers-show-no-stickers-found"),
+								)
+								.color(colors.muted),
+							);
 						}
 					});
 			});
 		});
+		self.scroll.clear_if_unbound(ui.ctx());
 		chosen
 	}
 }
@@ -460,6 +544,7 @@ pub(crate) fn message(
 			});
 			if !detail.description.is_empty() {
 				egui::ScrollArea::vertical()
+					.id_salt(("sticker-details-description", sticker.id))
 					.max_height(120.0)
 					.show(ui, |ui| {
 						ui.label(

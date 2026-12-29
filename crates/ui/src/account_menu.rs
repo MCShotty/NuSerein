@@ -183,9 +183,11 @@ impl MessagingUi {
 			.show(|ui| {
 				ui.set_width(popout_width);
 				let height = (ui.ctx().content_rect().height() - 90.0).clamp(180.0, 620.0);
+				// Expand egui's default 400px Area allowance so the menu can show its full height.
+				ui.set_max_height(height);
 				egui::ScrollArea::vertical()
-					.min_scrolled_height(height)
 					.max_height(height)
+					.auto_shrink([false, true])
 					.show(ui, |ui| self.account_menu_contents(ui, state, commands));
 			});
 		self.account_menu.open = open && !std::mem::take(&mut self.account_menu.close);
@@ -352,12 +354,12 @@ impl MessagingUi {
 								crate::i18n::translate(
 									"account-menu-account-switcher-add-an-account",
 								),
-								14.0,
+								design::FONT_BODY,
 							)
 							.color(colors.text_strong),
 						)
 						.frame_when_inactive(false)
-						.corner_radius(6)
+						.corner_radius(design::RADIUS_CONTROL)
 						.min_size(vec2(width, 40.0)),
 				)
 			})
@@ -409,15 +411,20 @@ impl MessagingUi {
 			ui.spacing_mut().item_spacing.y = 0.0;
 			ui.add(
 				egui::Label::new(
-					design::medium(ui, account.label(), 14.0).color(colors.text_strong),
+					design::medium(ui, account.label(), design::FONT_BODY)
+						.color(colors.text_strong),
 				)
 				.truncate()
 				.selectable(false),
 			);
 			ui.add(
-				egui::Label::new(RichText::new(&account.name).size(12.0).color(colors.muted))
-					.truncate()
-					.selectable(false),
+				egui::Label::new(
+					RichText::new(&account.name)
+						.size(design::FONT_CAPTION)
+						.color(colors.muted),
+				)
+				.truncate()
+				.selectable(false),
 			);
 		});
 		// Registered after the contents so the row, not a label, receives the click.
@@ -431,15 +438,19 @@ impl MessagingUi {
 			ui.scope_id().with(("forget-account", account.id.0)),
 			egui::Sense::click(),
 		);
+		let row_radius = design::RADIUS_CONTROL;
+		let bin_radius = design::inner_radius(row_radius, 2);
 		let row_hot = enabled && (row.hovered() || row.has_focus());
 		let forget_hot = enabled && (forget.hovered() || forget.has_focus());
 		if row_hot {
-			ui.painter()
-				.set(bg_slot, egui::Shape::rect_filled(rect, 6, colors.hover));
+			ui.painter().set(
+				bg_slot,
+				egui::Shape::rect_filled(rect, row_radius, colors.hover),
+			);
 		}
 		if forget_hot {
 			ui.painter()
-				.rect_filled(bin, 6, colors.danger.gamma_multiply(0.16));
+				.rect_filled(bin, bin_radius, colors.danger.gamma_multiply(0.16));
 		}
 		// Same affordance as the sign-in screen's saved accounts.
 		icons::paint(
@@ -453,10 +464,10 @@ impl MessagingUi {
 			},
 		);
 		if row.has_focus() {
-			design::focus_outline(ui, &row, 6);
+			design::focus_outline(ui, &row, row_radius);
 		}
 		if forget.has_focus() {
-			design::focus_outline(ui, &forget, 6);
+			design::focus_outline(ui, &forget, bin_radius);
 		}
 		row.widget_info(|| {
 			egui::WidgetInfo::labeled(
@@ -502,7 +513,7 @@ impl MessagingUi {
 		let colors = design::palette(ui);
 		egui::Frame::new()
 			.fill(colors.base)
-			.corner_radius(8)
+			.corner_radius(design::RADIUS_CONTROL)
 			.inner_margin(12)
 			.show(ui, |ui| {
 				ui.set_width(ui.available_width());
@@ -514,13 +525,17 @@ impl MessagingUi {
 					.map(str::to_owned)
 					.unwrap_or_else(|| crate::i18n::translate("your-account"));
 				ui.add(
-					egui::Label::new(design::semibold(ui, &name, 20.0).color(colors.text_strong))
-						.wrap(),
+					egui::Label::new(
+						design::semibold(ui, &name, design::FONT_PAGE_COMPACT)
+							.color(colors.text_strong),
+					)
+					.wrap(),
 				);
 				if let Some(profile) = profile {
 					ui.add(
 						egui::Label::new(
-							design::medium(ui, &profile.username, 14.0).color(colors.muted),
+							design::medium(ui, &profile.username, design::FONT_BODY)
+								.color(colors.muted),
 						)
 						.wrap(),
 					);
@@ -528,7 +543,7 @@ impl MessagingUi {
 						ui.add(
 							egui::Label::new(
 								RichText::new(&profile.pronouns)
-									.size(12.0)
+									.size(design::FONT_CAPTION)
 									.color(colors.muted),
 							)
 							.wrap(),
@@ -542,32 +557,39 @@ impl MessagingUi {
 					ui.painter().rect_filled(line, 0, colors.border);
 					ui.add_space(10.0);
 					let mut clear_clicked = false;
-					ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-						ui.spacing_mut().item_spacing.x = 6.0;
-						if icons::button(
-							ui,
-							icons::Icon::Close,
-							22.0,
-							&crate::i18n::translate("profiles-status-clear"),
-						)
-						.clicked()
-						{
-							clear_clicked = true;
-						}
-						ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-							profiles::custom_status_row(
+					ui.allocate_ui_with_layout(
+						vec2(ui.available_width(), 24.0),
+						egui::Layout::right_to_left(egui::Align::Center),
+						|ui| {
+							ui.spacing_mut().item_spacing.x = 6.0;
+							if icons::button(
 								ui,
-								&mut self.avatars,
-								state.demo,
-								self.own_presence.emoji.as_ref(),
-								(!self.own_presence.custom_status.is_empty())
-									.then_some(self.own_presence.custom_status.as_str()),
-								14.0,
-								colors.text,
-								true,
+								icons::Icon::Close,
+								22.0,
+								&crate::i18n::translate("profiles-status-clear"),
+							)
+							.clicked()
+							{
+								clear_clicked = true;
+							}
+							ui.with_layout(
+								egui::Layout::left_to_right(egui::Align::Center),
+								|ui| {
+									profiles::custom_status_row(
+										ui,
+										&mut self.avatars,
+										state.demo,
+										self.own_presence.emoji.as_ref(),
+										(!self.own_presence.custom_status.is_empty())
+											.then_some(self.own_presence.custom_status.as_str()),
+										design::FONT_BODY,
+										colors.text,
+										true,
+									);
+								},
 							);
-						});
-					});
+						},
+					);
 					if clear_clicked {
 						self.clear_custom_status();
 					}
@@ -741,7 +763,7 @@ impl MessagingUi {
 		} else {
 			"account-menu-custom-status-set"
 		};
-		let text = design::medium(ui, crate::i18n::translate_if_key(label), 14.0)
+		let text = design::medium(ui, crate::i18n::translate_if_key(label), design::FONT_BODY)
 			.color(colors.text_strong);
 		let response = ui
 			.scope(|ui| {
@@ -751,7 +773,7 @@ impl MessagingUi {
 					egui::Button::new(())
 						.left_text(text)
 						.frame_when_inactive(false)
-						.corner_radius(6)
+						.corner_radius(design::RADIUS_CONTROL)
 						.min_size(vec2(width, 40.0)),
 				)
 			})
@@ -1035,7 +1057,7 @@ impl MessagingUi {
 				let used = self.account_menu.draft.chars().count();
 				ui.label(
 					RichText::new(format!("{used}/128"))
-						.size(12.0)
+						.font(design::numeric_font(design::FONT_CAPTION))
 						.color(if used > 112 {
 							colors.danger
 						} else {
@@ -1315,7 +1337,7 @@ mod tests {
 			}
 			let text = frame(&ctx, &mut view, &mut state, size, vec![]);
 			let listed = |label: &str| text.iter().any(|(value, _)| value == label);
-			assert!(listed("SWITCH ACCOUNTS"));
+			assert!(listed("Switch accounts"));
 			assert!(listed("Synthetic Alt"));
 			assert!(listed("synthetic-alt"));
 			assert!(listed("Add an account"));
@@ -1332,6 +1354,47 @@ mod tests {
 			assert!(!view.account_menu.open);
 			assert_eq!(view.switch_account_requested, None);
 		}
+	}
+
+	#[test]
+	fn account_menu_with_custom_status_stays_bounded_across_frames() {
+		let size = vec2(400.0, 900.0);
+		let ctx = egui::Context::default();
+		design::apply(&ctx);
+		let mut state = test_support::demo_state();
+		let own = state.user.as_ref().unwrap().clone();
+		state.own_profile.data = Some(profiles::synthetic(&own, None));
+		let mut view = MessagingUi {
+			accounts: vec![alt_account()],
+			..Default::default()
+		};
+		view.own_presence.custom_status = "Reviewing pull requests".into();
+		view.preview_account_menu(state.generation);
+		let mut last_text = Vec::new();
+		for _ in 0..6 {
+			last_text = frame(&ctx, &mut view, &mut state, size, vec![]);
+		}
+		let find_in_popup = |label: &str| {
+			last_text
+				.iter()
+				.find(|(text, rect)| text == label && rect.bottom() < 850.0)
+				.map(|(_, rect)| *rect)
+				.unwrap_or_else(|| panic!("Missing popup {label}: {last_text:?}"))
+		};
+		let status_rect = find_in_popup("Reviewing pull requests");
+		let add_rect = find_in_popup("Add an account");
+		assert!(
+			status_rect.height() < 40.0,
+			"custom status row blew up: {status_rect:?}"
+		);
+		assert!(
+			add_rect.top() > status_rect.bottom(),
+			"menu rows should sit below custom status: status={status_rect:?} add={add_rect:?}"
+		);
+		assert!(
+			add_rect.bottom() <= size.y,
+			"account menu overflowed viewport: {add_rect:?}"
+		);
 	}
 
 	#[test]
@@ -1473,7 +1536,13 @@ mod tests {
 					frame(&ctx, &mut view, &mut state, size, vec![]);
 				}
 				let text = frame(&ctx, &mut view, &mut state, size, vec![]);
-				click(&ctx, &mut view, &mut state, size, locate(&text, "Apply"));
+				click(
+					&ctx,
+					&mut view,
+					&mut state,
+					size,
+					locate(&text, "Save status"),
+				);
 				assert_eq!(view.own_presence.custom_status, "Synthetic status 🌙");
 				assert!(std::mem::take(&mut view.own_presence_changed));
 				let text = frame(&ctx, &mut view, &mut state, size, vec![]);

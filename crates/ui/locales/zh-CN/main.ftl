@@ -244,7 +244,7 @@ archives-active-threads = 活跃帖子
 # Context: show
 archives-show-active-threads-come-from-the-session-older-threads-load-25 = 活跃帖子来自本次会话；较旧的帖子每次加载 25 个。开启只会加载消息，不会加入。
 # Context: show
-archives-show-archives-active-threads = 归档中的活跃帖子
+archives-show-archives-active-threads = 活跃帖子
 # Context: show
 archives-show-archives-are-unavailable-while-disconnected-or-without-channel-access = 断线或无频道权限时无法使用归档。
 # Context: show
@@ -279,7 +279,7 @@ archives-thread-card-started-by = 发起人
 # Context: download_button
 attachments-download-button-a-download-is-already-active = 已有下载进行中
 # Context: download_button
-attachments-download-button-choose-where-to-save-this-file-up-to-100-mib = 选择这个文件的保存位置 · 上限 100 MiB
+attachments-download-button-choose-where-to-save-this-file-up-to-100-mib = 选择这个文件的保存位置 · 上限 100 MB
 # Context: download_button
 attachments-download-button-download = 下载
 # Context: download_button
@@ -756,7 +756,7 @@ design-account-row-with-remove-forget-this-account-on-this-device = 在这台设
 # Context: color_edit
 design-color-edit-hex-color-rrggbb-click-to-type-or-paste = 十六进位色彩：#RRGGBB。点击可输入或粘贴。
 # Context: save_bar
-design-save-bar-careful-you-have-unsaved-changes = 注意 — 你还有未保存的变更！
+design-save-bar-careful-you-have-unsaved-changes = 有未保存的更改
 design-save-bar-save-changes = 保存变更
 design-save-bar-reset = 重置
 
@@ -1053,7 +1053,7 @@ fonts-show-none-installed = 这台系统上找不到已安装的字体。
 # Context: show
 fonts-show-the-quick-brown-fox-jumps-over-the-lazy-dog-0123456789 = 灵巧的棕色狐狸跃过懒惰的狗。0123456789
 # Context: show
-fonts-show-ttf-or-otf-up-to-32-mib-saved-on-this = 这台设备已安装的字体，单一上限 32 MiB。会另存一份给 NuSerein 使用。代码仍用等宽字体。
+fonts-show-ttf-or-otf-up-to-32-mib-saved-on-this = 这台设备已安装的字体，单一上限 32 MB。会另存一份给 NuSerein 使用。代码仍用等宽字体。
 # Context: show
 fonts-show-typography = 文字排版
 
@@ -1435,7 +1435,7 @@ guild-folders-server-folders-move-up = 上移
 # Context: server_folders
 guild-folders-server-folders-name-this-folder-and-pick-the-colour-shown-on-the = 为该文件夹命名，并选择显示在服务器栏上的颜色。
 # Context: server_folders
-guild-folders-server-folders-refresh-folders-from-discord = 从 Discord 刷新文件夹
+guild-folders-server-folders-refresh-folders-from-discord = 刷新文件夹
 # Context: server_folders
 guild-folders-server-folders-retry = 重试
 # Context: server_folders
@@ -2828,7 +2828,7 @@ server-integrations-app-service = 服务
 # Context: app
 server-integrations-app-this-integration-is-no-longer-available = 此集成已不可用。
 # Context: copy_button
-server-integrations-copy-button-copied = 已复制！
+server-integrations-copy-button-copied = 已复制
 # Context: copy_button
 server-integrations-copy-button-copy-webhook-url = 复制 Webhook URL
 # Context: editor
@@ -2984,7 +2984,7 @@ server-invite-uses-label-no-limit = 无上限
 # Context: show
 server-invites-show-active-invite-links = 使用中的邀请链接
 # Context: show
-server-invites-show-copied = 已复制！
+server-invites-show-copied = 已复制
 # Context: show
 server-invites-show-copy-invite-link = 复制邀请链接
 # Context: show
@@ -3078,9 +3078,9 @@ server-roles-display-second-gradient-color = 第二个渐变颜色
 # Context: display
 server-roles-display-this-is-how-members-with-this-role-appear = 拥有这个身份组的成员看起来会像这样。
 # Context: display
-server-roles-display-upload-an-image-under-256-kib-or-choose-a-unicode = 上传 256 KiB 以下的图片，或选择一个 Unicode 表情符号。建议至少 64×64 像素。
+server-roles-display-upload-an-image-under-256-kib-or-choose-a-unicode = 上传 256 KB 以下的图片，或选择一个 Unicode 表情符号。建议至少 64×64 像素。
 # Context: editor
-server-roles-editor-back-to-roles = ← 返回身份组
+server-roles-editor-back-to-roles = 返回身份组
 # Context: editor
 server-roles-editor-choose-role = 选择身份组
 # Context: editor
@@ -3145,7 +3145,7 @@ server-roles-members-search-members = 搜索成员
 # Context: members
 server-roles-members-showing = 显示中
 # Context: navigation
-server-roles-navigation-back = ←  返回
+server-roles-navigation-back = 返回
 # Context: navigation
 server-roles-navigation-create-role = 创建身份组
 # Context: permissions
@@ -3411,7 +3411,7 @@ server-stickers-show-description-optional = 描述（选填）
 # Context: show
 server-stickers-show-edit = 编辑
 # Context: show
-server-stickers-show-for-example = 例如：🐀
+server-stickers-show-for-example = 例如：:rat:
 # Context: show
 server-stickers-show-loading = 加载中…
 # Context: show
@@ -3507,7 +3507,7 @@ settings-activity-status-request-failed = 无法发送设置更改请求，请�
 # Context: activity_settings
 settings-activity-current-game = 目前的游戏
 # Context: activity_settings
-settings-activity-now-playing = 正在玩！
+settings-activity-now-playing = 正在玩
 # Context: activity_settings
 settings-activity-stop-detecting-current = 不是这个游戏？停止检测它。
 # Context: activity_settings
@@ -3519,7 +3519,7 @@ settings-activity-turn-on-sharing = 请先开启上方的「分享游戏活动�
 # Context: activity_settings
 settings-activity-not-seeing-your-game = 看不到你的游戏？
 # Context: activity_settings
-settings-activity-add-it = 自行添加！
+settings-activity-add-it = 自行添加
 # Context: activity_settings
 settings-activity-added-games = 已新增的游戏
 # Context: activity_settings
@@ -3758,7 +3758,7 @@ theme-editor-cover-card-choose-cover = 选择封面
 # Context: cover_card
 theme-editor-cover-card-custom-cover = 自定义封面
 # Context: cover_card
-theme-editor-cover-card-png-or-jpeg-up-to-2-mib-this-image-does = PNG 或 JPEG，上限 2 MiB。此图不会改变聊天背景。
+theme-editor-cover-card-png-or-jpeg-up-to-2-mib-this-image-does = PNG 或 JPEG，上限 2 MB。此图不会改变聊天背景。
 # Context: cover_card
 theme-editor-cover-card-remove = 移除
 # Context: cover_card
@@ -3784,7 +3784,7 @@ theme-editor-image-card-no-image-selected = 未选择图片
 # Context: image_card
 theme-editor-image-card-pixels = 像素
 # Context: image_card
-theme-editor-image-card-png-or-jpeg-up-to-2-mib = PNG 或 JPEG，上限 2 MiB
+theme-editor-image-card-png-or-jpeg-up-to-2-mib = PNG 或 JPEG，上限 2 MB
 # Context: image_card
 theme-editor-image-card-remove = 移除
 # Context: image_card
@@ -4003,7 +4003,7 @@ timeline-show-with-scroll-display-limited-copy-message-for-the-full-text = 显�
 # Context: show_with_scroll
 timeline-show-with-scroll-edited = （已编辑）
 # Context: show_with_scroll
-timeline-show-with-scroll-forwarded = ↪ 已转发
+timeline-show-with-scroll-forwarded = 已转发
 # Context: show_with_scroll
 # Context: show_with_scroll
 timeline-show-with-scroll-history-is-not-available-yet-use-reload-to-try-again = 消息历史尚不可用。请使用重新加载重试。
@@ -4016,7 +4016,7 @@ timeline-show-with-scroll-message-history-is-unavailable-with-current-permission
 # Context: show_with_scroll
 timeline-show-with-scroll-no-messages-yet-start-the-conversation-below = 还没有消息。从下方开始聊天。
 # Context: show_with_scroll
-timeline-show-with-scroll-only-you-can-see-this = 只有你看得到这个  •
+timeline-show-with-scroll-only-you-can-see-this = 只有你看得到这个 ·
 # Context: show_with_scroll
 timeline-show-with-scroll-open-in-discord = 在 Discord 中打开
 # Context: show_with_scroll
@@ -4500,7 +4500,7 @@ pending-status-sending = 发送中…
 pending-status-unknown = 无法确认是否送达
 pending-status-not-sent = 未发送
 pending-status-sent = 已发送
-profiles-friend-action-remove = 朋友 ✓ · 点击移除
+profiles-friend-action-remove = 朋友
 profiles-friend-action-accept = 接受朋友邀请
 profiles-friend-action-sent = 已发送朋友邀请
 profiles-friend-action-loading = 正在加载朋友关系…
@@ -4670,7 +4670,7 @@ server-settings-page-safety = 安全设置
 
 server-settings-nav-title = 服务器设置
 
-server-settings-safety-subtitle = 决定谁能在这个服务器聊天，以及 Discord 要扫描哪些媒体的露骨内容。
+server-settings-safety-subtitle = 通过安全事件操作、验证规则和内容过滤器保护你的服务器。
 
 server-settings-safety-community-note = 社区服务器需要至少「低」验证等级，且必须扫描所有成员的媒体。
 
@@ -5293,11 +5293,11 @@ attachments-viewer-loading-image = 加载图片
 attachments-viewer-full-quality-unavailable = 无法获得完整质量
 attachments-viewer-view-image = 查看图片 { $name }
 attachments-viewer-enlarge-image = 放大图像
-attachments-viewer-previous = 上一页 (←)
-attachments-viewer-next = 下一页 (→)
+attachments-viewer-previous = 上一页
+attachments-viewer-next = 下一页
 video-provider-fullscreen = 全屏
 video-provider-exit-fullscreen = 退出全屏
-conversation-unsupported-type = 不支持的消息类型 { $kind } · 预览不可用
+conversation-unsupported-type = 不支持的消息 · 预览不可用
 conversation-poll-unavailable = 投票 · 预览不可用
 conversation-sticker-unavailable = 贴纸 · 无法预览
 conversation-components-unavailable = 组件 · 预览不可用
@@ -5655,9 +5655,9 @@ voice-fullscreen-exit-hint = 退出全屏 (Esc)
 
 # Explicit background refresh.
 force-sync-settings-title = 同步 Discord 数据
-force-sync-title = 强制同步
+force-sync-title = 同步 Discord 数据
 force-sync-account = 同步整个账号
-force-sync-server = 强制同步此服务器
+force-sync-server = 同步服务器数据
 force-sync-view-progress = 查看同步进度
 force-sync-scope-account = 整个账号
 force-sync-scope-server = 所选服务器

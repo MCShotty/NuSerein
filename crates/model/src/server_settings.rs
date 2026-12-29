@@ -30,7 +30,7 @@ impl Trait {
 			&& self
 				.emoji
 				.as_ref()
-				.is_none_or(|emoji| !emoji.is_empty() && text(emoji, 32, false))
+				.is_none_or(|emoji| !emoji.is_empty() && text(emoji, 80, false))
 	}
 }
 
@@ -401,4 +401,45 @@ fn valid_name(value: &str) -> bool {
 }
 fn valid_timeout(value: u32) -> bool {
 	matches!(value, 60 | 300 | 900 | 1800 | 3600)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn trait_emoji_accepts_76_char_discord_shortcode_and_keeps_bounds() {
+		let shortcode_76 =
+			"couple_with_heart_person_person_medium_light_skin_tone_medium_dark_skin_tone";
+		assert_eq!(shortcode_76.chars().count(), 76);
+		let valid_trait = Trait {
+			label: "Community".into(),
+			emoji: Some(shortcode_76.into()),
+		};
+		assert!(valid_trait.valid());
+		let settings = Settings {
+			guild: Id(1),
+			name: "Test Server".into(),
+			traits: vec![valid_trait.clone()],
+			..Settings::default()
+		};
+		assert!(settings.valid());
+		let edit = Edit {
+			traits: Some(vec![valid_trait]),
+			..Edit::default()
+		};
+		assert!(edit.valid());
+
+		let too_long = Trait {
+			label: "Community".into(),
+			emoji: Some("a".repeat(81)),
+		};
+		assert!(!too_long.valid());
+
+		let empty = Trait {
+			label: "Community".into(),
+			emoji: Some(String::new()),
+		};
+		assert!(!empty.valid());
+	}
 }

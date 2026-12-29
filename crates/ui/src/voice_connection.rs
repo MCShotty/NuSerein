@@ -806,9 +806,41 @@ fn ping(snapshot: Option<&ConnectionSnapshot>, websocket: bool, now: Instant) ->
 		|ping| format!("{ping} ms"),
 	)
 }
+fn format_bitrate(bps: u64) -> String {
+	if bps >= 1_000_000 {
+		format!("{:.1} Mbps", bps as f64 / 1_000_000.0)
+	} else {
+		format!("{:.1} kbps", bps as f64 / 1000.0)
+	}
+}
 fn row(ui: &mut egui::Ui, label: &str, value: impl Into<String>) {
-	ui.label(egui::RichText::new(label).color(design::palette(ui).muted));
-	ui.add(egui::Label::new(value.into()).wrap().selectable(true));
+	row_with_tip(ui, label, value, None, false);
+}
+fn metric_row(ui: &mut egui::Ui, label: &str, value: impl Into<String>) {
+	row_with_tip(ui, label, value, None, true);
+}
+fn metric_row_with_tip(ui: &mut egui::Ui, label: &str, value: impl Into<String>, tip: &str) {
+	row_with_tip(ui, label, value, Some(tip), true);
+}
+fn row_with_tip(
+	ui: &mut egui::Ui,
+	label: &str,
+	value: impl Into<String>,
+	tip: Option<&str>,
+	numeric: bool,
+) {
+	let response = ui.label(egui::RichText::new(label).color(design::palette(ui).muted));
+	if let Some(tip) = tip {
+		response.on_hover_text(tip);
+	}
+	let text = if numeric {
+		egui::RichText::new(value.into()).font(design::numeric_font(design::FONT_CAPTION))
+	} else {
+		egui::RichText::new(value.into())
+	};
+	ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+		ui.add(egui::Label::new(text).wrap().selectable(true));
+	});
 	ui.end_row();
 }
 fn overview(ui: &mut egui::Ui, snapshot: Option<&ConnectionSnapshot>, now: Instant) {
@@ -817,10 +849,11 @@ fn overview(ui: &mut egui::Ui, snapshot: Option<&ConnectionSnapshot>, now: Insta
 		.num_columns(2)
 		.spacing([12.0, 6.0])
 		.show(ui, |ui| {
-			row(
+			metric_row_with_tip(
 				ui,
 				&text("voice-connection-ping"),
 				ping(snapshot, false, now),
+				&text("voice-connection-history"),
 			);
 			row(
 				ui,
@@ -830,12 +863,18 @@ fn overview(ui: &mut egui::Ui, snapshot: Option<&ConnectionSnapshot>, now: Insta
 					|s| s.host().to_owned(),
 				),
 			);
-			row(
+			row_with_tip(
 				ui,
 				&text("voice-connection-region"),
 				server
 					.and_then(|s| s.inferred_region())
 					.map_or_else(|| text("voice-connection-unavailable"), str::to_owned),
+				server
+					.and_then(|s| s.inferred_region())
+					.is_some()
+					.then(|| text("voice-connection-inferred-region"))
+					.as_deref(),
+				false,
 			);
 		});
 }
@@ -897,12 +936,10 @@ fn graph(
 	let colors = design::palette(ui);
 	let (rect, response) =
 		ui.allocate_exact_size(egui::vec2(ui.available_width(), 80.0), egui::Sense::hover());
-	ui.painter().rect(
+	ui.painter().rect_filled(
 		rect,
-		design::RADIUS_CONTROL,
+		design::inner_radius(design::RADIUS_OVERLAY, 14),
 		colors.base,
-		egui::Stroke::new(1.0, colors.border),
-		egui::StrokeKind::Inside,
 	);
 	let samples: Vec<_> = history.samples().collect();
 	if samples.is_empty() {
@@ -910,16 +947,11 @@ fn graph(
 			rect.center(),
 			egui::Align2::CENTER_CENTER,
 			text("voice-connection-measuring"),
-			egui::FontId::proportional(12.0),
+			egui::FontId::proportional(design::FONT_CAPTION),
 			colors.muted,
 		);
 		return;
 	}
-	let axis_width = 42.0;
-	let inner = egui::Rect::from_min_max(
-		egui::pos2(rect.left() + axis_width, rect.top() + 8.0),
-		egui::pos2(rect.right() - 8.0, rect.bottom() - 8.0),
-	);
 	let max_u32 = samples
 		.iter()
 		.map(|s| s.milliseconds)
@@ -928,7 +960,20 @@ fn graph(
 		.max(50);
 	let maximum = max_u32 as f32;
 	let mid_u32 = max_u32 / 2;
-	let scale_font = egui::FontId::proportional(10.0);
+	let scale_font = design::numeric_font(design::FONT_CAPTION);
+	let axis_label_w = ui
+		.painter()
+		.layout_no_wrap(format!("{max_u32} ms"), scale_font.clone(), colors.muted)
+		.size()
+		.x;
+	let axis_width = (axis_label_w + 12.0).max(48.0);
+	if rect.width() <= axis_width + 8.0 || rect.height() <= 16.0 {
+		return;
+	}
+	let inner = egui::Rect::from_min_max(
+		egui::pos2(rect.left() + axis_width, rect.top() + 8.0),
+		egui::pos2(rect.right() - 8.0, rect.bottom() - 8.0),
+	);
 	let grid_stroke = egui::Stroke::new(1.0, colors.border.gamma_multiply(0.45));
 	for (frac, value) in [(1.0_f32, max_u32), (0.5, mid_u32), (0.0, 0)] {
 		let y = inner.bottom() - inner.height() * frac;
@@ -1062,29 +1107,30 @@ fn participant_options(state: &State, snapshot: Option<&ConnectionSnapshot>) -> 
 }
 
 fn incoming_rows(ui: &mut egui::Ui, packets: IncomingPackets, fresh: bool) {
-	row(
+	metric_row(
 		ui,
 		&text("voice-connection-peer-packets"),
 		format!(
-			"{} / {} B",
-			packets.received.packets, packets.received.bytes
+			"{} / {}",
+			packets.received.packets,
+			crate::attachments::format_size(packets.received.bytes)
 		),
 	);
-	row(
+	metric_row(
 		ui,
 		&text("voice-connection-peer-rate"),
 		if fresh {
-			format!("{:.1} kbit/s", packets.bitrate as f64 / 1000.0)
+			format_bitrate(packets.bitrate)
 		} else {
 			text("voice-connection-unavailable")
 		},
 	);
-	row(
+	metric_row_with_tip(
 		ui,
 		&text("voice-connection-peer-loss"),
 		if packets.finalized != 0 {
 			format!(
-				"{:.2}% ({} / {})",
+				"{:.1}% ({} / {})",
 				packets.missing as f64 * 100.0 / packets.finalized as f64,
 				packets.missing,
 				packets.finalized
@@ -1092,8 +1138,9 @@ fn incoming_rows(ui: &mut egui::Ui, packets: IncomingPackets, fresh: bool) {
 		} else {
 			text("voice-connection-unavailable")
 		},
+		&text("voice-connection-peer-loss-help"),
 	);
-	row(
+	metric_row(
 		ui,
 		&text("voice-connection-peer-duplicates"),
 		packets.duplicates.to_string(),
@@ -1121,14 +1168,13 @@ fn participant_details(
 	now: Instant,
 	fresh: bool,
 ) {
-	ui.small(text("voice-connection-peer-shared-route"));
-	ui.small(text("voice-connection-peer-loss-help"));
 	let Some(peer) = peer else {
-		ui.label(text("voice-connection-peer-no-data"));
+		ui.label(text("voice-connection-peer-no-data"))
+			.on_hover_text(text("voice-connection-peer-shared-route"));
 		return;
 	};
-	ui.separator();
-	ui.strong(text("voice-connection-peer-audio"));
+	ui.strong(text("voice-connection-peer-audio"))
+		.on_hover_text(text("voice-connection-peer-shared-route"));
 	if let Some(audio) = peer.audio {
 		egui::Grid::new("voice-debug-peer-audio")
 			.num_columns(2)
@@ -1136,7 +1182,7 @@ fn participant_details(
 			.show(ui, |ui| {
 				row(ui, &text("voice-connection-audio-codec"), "Opus · 48 kHz");
 				incoming_rows(ui, audio.packets, fresh);
-				row(
+				metric_row(
 					ui,
 					&text("voice-connection-peer-jitter"),
 					audio
@@ -1153,23 +1199,23 @@ fn participant_details(
 							|v| format!("{v:.2} ms"),
 						),
 				);
-				row(
+				metric_row(
 					ui,
 					&text("voice-connection-peer-audio-decoded"),
 					audio.decoded.to_string(),
 				);
-				row(
+				metric_row_with_tip(
 					ui,
 					&text("voice-connection-peer-concealed"),
 					audio.concealed.to_string(),
+					&text("voice-connection-peer-concealed-help"),
 				);
-				row(
+				metric_row(
 					ui,
 					&text("voice-connection-decoder-errors"),
 					audio.decoder_errors.to_string(),
 				);
 			});
-		ui.small(text("voice-connection-peer-concealed-help"));
 	} else {
 		ui.label(text("voice-connection-peer-no-audio"));
 	}
@@ -1198,7 +1244,7 @@ fn participant_details(
 					},
 				);
 				incoming_rows(ui, video.packets, fresh);
-				row(
+				metric_row(
 					ui,
 					&text("voice-connection-peer-decoded-size"),
 					video.dimensions.map_or_else(
@@ -1206,11 +1252,11 @@ fn participant_details(
 						|(w, h)| format!("{w} × {h}"),
 					),
 				);
-				row(
+				metric_row(
 					ui,
 					&text("voice-connection-decoded-fps"),
 					if fresh {
-						format!("{:.1}", video.decoded_fps_milli as f64 / 1000.0)
+						format!("{:.1} fps", video.decoded_fps_milli as f64 / 1000.0)
 					} else {
 						text("voice-connection-unavailable")
 					},
@@ -1236,7 +1282,7 @@ fn participant_details(
 					("voice-connection-queue-drops", video.queue_drops),
 					("voice-connection-stale", video.stale),
 				] {
-					row(ui, &text(key), value.to_string());
+					metric_row(ui, &text(key), value.to_string());
 				}
 			});
 	} else {
@@ -1457,11 +1503,16 @@ impl MessagingUi {
 		let Some(context) = call_context(state) else {
 			return;
 		};
+		let colors = design::palette(ui);
 		let response = ui.interact(
 			rect,
 			ui.make_persistent_id("voice-connection-trigger"),
 			egui::Sense::click(),
 		);
+		if response.hovered() || response.has_focus() {
+			ui.painter()
+				.rect_filled(rect.expand(4.0), design::RADIUS_CONTROL, colors.hover);
+		}
 		response.widget_info(|| {
 			egui::WidgetInfo::labeled(egui::Role::Button, true, text("voice-connection-title"))
 		});
@@ -1479,7 +1530,6 @@ impl MessagingUi {
 		}
 		let mut open = self.voice_connection_view.popup_open;
 		let mut debug = false;
-		let colors = design::palette(ui);
 		egui::Popup::menu(&response)
 			.open_bool(&mut open)
 			.width(design::clamped_popup_width(ui.ctx(), 320.0))
@@ -1493,11 +1543,15 @@ impl MessagingUi {
 			.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
 			.show(|ui| {
 				ui.spacing_mut().item_spacing.y = 8.0;
-				ui.label(design::semibold(ui, text("voice-connection-title"), 16.0));
+				ui.label(design::semibold(
+					ui,
+					text("voice-connection-title"),
+					design::FONT_TITLE,
+				));
 				if state.demo {
 					ui.label(
 						egui::RichText::new(text("voice-connection-synthetic"))
-							.size(12.0)
+							.size(design::FONT_CAPTION)
 							.color(colors.muted),
 					);
 				}
@@ -1588,15 +1642,20 @@ impl MessagingUi {
 				});
 		}
 		let mut open = true;
-		let width = (ctx.content_rect().width() - 32.0).clamp(280.0, 560.0);
-		let height = (ctx.content_rect().height() - 64.0).clamp(280.0, 680.0);
+		let viewport = ctx.content_rect();
+		let width = (viewport.width() - 24.0)
+			.clamp(200.0, 560.0)
+			.min(viewport.width().max(1.0));
+		let height = (viewport.height() - 24.0)
+			.clamp(200.0, 680.0)
+			.min(viewport.height().max(1.0));
 		egui::Window::new(text("voice-connection-debug"))
 			.id(egui::Id::unique("voice-connection-debug"))
 			.open(&mut open)
 			.default_width(width)
 			.default_height(height)
 			.max_width(width)
-			.max_height((ctx.content_rect().height() - 24.0).max(280.0))
+			.max_height(height)
 			.resizable(true)
 			.collapsible(false)
 			.show(ctx, |ui| {
@@ -1619,12 +1678,13 @@ impl MessagingUi {
 					.map(|(index, streamer, _)| (index, streamer))
 					.collect();
 				ui.horizontal_wrapped(|ui| {
-					if ui
-						.add(egui::Button::selectable(
-							self.voice_connection_view.selected == SelectedSource::Call,
-							text("voice-connection-call"),
-						))
-						.clicked()
+					ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+					if design::choice_chip(
+						ui,
+						self.voice_connection_view.selected == SelectedSource::Call,
+						&text("voice-connection-call"),
+					)
+					.clicked()
 					{
 						self.voice_connection_view.selected = SelectedSource::Call;
 					}
@@ -1633,22 +1693,22 @@ impl MessagingUi {
 						.get(context, ConnectionKind::ScreenSend)
 						.is_some();
 					if ui
-						.add_enabled(
-							sending_available,
-							egui::Button::selectable(
+						.add_enabled_ui(sending_available, |ui| {
+							design::choice_chip(
+								ui,
 								self.voice_connection_view.selected == SelectedSource::ScreenSend,
-								text("voice-connection-sending"),
-							),
-						)
+								&text("voice-connection-sending"),
+							)
+						})
+						.inner
 						.clicked()
 					{
 						self.voice_connection_view.selected = SelectedSource::ScreenSend;
 					}
 					if active_streams.is_empty() {
-						let _ = ui.add_enabled(
-							false,
-							egui::Button::selectable(false, text("voice-connection-watching")),
-						);
+						let _ = ui.add_enabled_ui(false, |ui| {
+							design::choice_chip(ui, false, &text("voice-connection-watching"))
+						});
 					} else {
 						for &(index, streamer) in &active_streams {
 							let label = match streamer {
@@ -1659,13 +1719,13 @@ impl MessagingUi {
 								),
 								None => text("voice-connection-watching"),
 							};
-							if ui
-								.add(egui::Button::selectable(
-									self.voice_connection_view.selected
-										== SelectedSource::ScreenReceive(index),
-									label,
-								))
-								.clicked()
+							if design::choice_chip(
+								ui,
+								self.voice_connection_view.selected
+									== SelectedSource::ScreenReceive(index),
+								&label,
+							)
+							.clicked()
 							{
 								self.voice_connection_view.selected =
 									SelectedSource::ScreenReceive(index);
@@ -1694,13 +1754,14 @@ impl MessagingUi {
 					self.voice_connection_view.participant = None;
 				}
 				ui.horizontal(|ui| {
-					ui.label(text("voice-connection-statistics"));
+					ui.label(text("voice-connection-statistics"))
+						.on_hover_text(text("voice-connection-peer-shared-route"));
 					egui::ComboBox::from_id_salt("voice-debug-participant")
 						.selected_text(self.voice_connection_view.participant.map_or_else(
 							|| text("voice-connection-whole-connection"),
 							|id| participant_name(state, context.1, id),
 						))
-						.width(ui.available_width().min(300.0))
+						.width(ui.available_width().min(design::CONTROL_DROPDOWN_WIDTH))
 						.show_ui(ui, |ui| {
 							ui.selectable_value(
 								&mut self.voice_connection_view.participant,
@@ -1739,20 +1800,12 @@ impl MessagingUi {
 							}
 						};
 						graph(ui, history, snapshot, now);
-						ui.small(text("voice-connection-history"));
 						if snapshot.is_none_or(|s| !s.fresh(now)) {
 							design::notice(
 								ui,
 								design::Level::Warning,
 								&text("voice-connection-no-current-data"),
 							);
-						}
-						if snapshot
-							.and_then(|s| s.server.as_ref())
-							.and_then(|s| s.inferred_region())
-							.is_some()
-						{
-							ui.small(text("voice-connection-inferred-region"));
 						}
 						if let Some(s) = snapshot {
 							ui.separator();
@@ -1771,53 +1824,60 @@ impl MessagingUi {
 											"voice-connection-no"
 										}),
 									);
-									row(
+									metric_row(
 										ui,
 										&text("voice-connection-websocket-ping"),
 										ping(Some(s), true, now),
 									);
-									row(
+									metric_row(
 										ui,
 										&text("voice-connection-session-duration"),
-										format!(
-											"{} s",
-											now.saturating_duration_since(s.started).as_secs()
+										crate::voice::call_duration(
+											now.saturating_duration_since(s.started).as_secs(),
 										),
 									);
-									row(
+									metric_row(
 										ui,
 										&text("voice-connection-udp-sent"),
-										format!("{} / {} B", s.sent.packets, s.sent.bytes),
+										format!(
+											"{} / {}",
+											s.sent.packets,
+											crate::attachments::format_size(s.sent.bytes)
+										),
 									);
-									row(
+									metric_row(
 										ui,
 										&text("voice-connection-udp-received"),
-										format!("{} / {} B", s.received.packets, s.received.bytes),
+										format!(
+											"{} / {}",
+											s.received.packets,
+											crate::attachments::format_size(s.received.bytes)
+										),
 									);
-									row(
+									metric_row(
 										ui,
 										&text("voice-connection-send-rate"),
 										if s.fresh(now) {
-											format!("{:.1} kbit/s", s.send_bps as f64 / 1000.0)
+											format_bitrate(s.send_bps)
 										} else {
 											text("voice-connection-unavailable")
 										},
 									);
-									row(
+									metric_row(
 										ui,
 										&text("voice-connection-receive-rate"),
 										if s.fresh(now) {
-											format!("{:.1} kbit/s", s.receive_bps as f64 / 1000.0)
+											format_bitrate(s.receive_bps)
 										} else {
 											text("voice-connection-unavailable")
 										},
 									);
-									row(
+									metric_row(
 										ui,
 										&text("voice-connection-send-errors"),
 										s.send_errors.to_string(),
 									);
-									row(
+									metric_row(
 										ui,
 										&text("voice-connection-loss"),
 										s.loss_percent(now).filter(|_| s.fresh(now)).map_or_else(
@@ -1832,23 +1892,20 @@ impl MessagingUi {
 											&text("voice-connection-video-codec"),
 											crate::voice::video_codec_name(v.codec),
 										);
-										row(
+										metric_row(
 											ui,
 											&text("voice-connection-video-size"),
 											format!("{} × {}", v.width, v.height),
 										);
-										row(
+										metric_row(
 											ui,
 											&text("voice-connection-configured-fps"),
-											v.fps.to_string(),
+											format!("{} fps", v.fps),
 										);
-										row(
+										metric_row(
 											ui,
 											&text("voice-connection-video-target"),
-											format!(
-												"{:.1} Mbit/s",
-												f64::from(v.target_bitrate) / 1_000_000.0
-											),
+											format_bitrate(u64::from(v.target_bitrate)),
 										);
 									}
 									if let Some(codec) = s.received_video_codec {
@@ -1870,11 +1927,14 @@ impl MessagingUi {
 											},
 										);
 									}
-									row(
+									metric_row(
 										ui,
 										&text("voice-connection-decoded-fps"),
 										if s.fresh(now) {
-											format!("{:.1}", s.decoded_fps_milli as f64 / 1000.0)
+											format!(
+												"{:.1} fps",
+												s.decoded_fps_milli as f64 / 1000.0
+											)
 										} else {
 											text("voice-connection-unavailable")
 										},
@@ -1923,13 +1983,19 @@ impl MessagingUi {
 										("voice-connection-local-drops", s.media.local_media_drops),
 										("voice-connection-stalls", s.media.media_stalls),
 									] {
-										row(ui, &text(key), value.to_string());
+										metric_row(ui, &text(key), value.to_string());
 									}
 								});
 						}
 					});
 				ui.separator();
-				if ui.button(text("voice-connection-copy")).clicked() {
+				if design::compact_button(
+					ui,
+					&text("voice-connection-copy"),
+					design::ButtonKind::Outline,
+				)
+				.clicked()
+				{
 					let mut copied = report(&self.voice_diagnostics, context, now);
 					if let Some(peer) = self.voice_connection_view.participant.and_then(|id| {
 						snapshot.and_then(|s| s.participants.iter().find(|p| p.user == id.0))

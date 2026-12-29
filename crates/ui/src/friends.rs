@@ -918,7 +918,7 @@ impl MessagingUi {
 			};
 			let mut send = false;
 			let mut field = |ui: &mut egui::Ui, width: f32| {
-				ui.allocate_ui(vec2(width, 40.0), |ui| {
+				ui.allocate_ui(vec2(width, design::BUTTON_HEIGHT), |ui| {
 					let input = design::input(
 						ui,
 						egui::TextEdit::singleline(&mut self.friends.username)
@@ -941,11 +941,15 @@ impl MessagingUi {
 			};
 			// The button claims its natural width at the right edge when wide and drops below otherwise.
 			if ui.available_width() >= 360.0 {
-				ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-					ui.spacing_mut().item_spacing.x = 8.0;
-					send |= action(ui);
-					send |= field(ui, ui.available_width().max(120.0));
-				});
+				ui.allocate_ui_with_layout(
+					vec2(ui.available_width(), design::BUTTON_HEIGHT),
+					egui::Layout::right_to_left(egui::Align::Center),
+					|ui| {
+						ui.spacing_mut().item_spacing.x = 8.0;
+						send |= action(ui);
+						send |= field(ui, ui.available_width().max(120.0));
+					},
+				);
 			} else {
 				send |= field(ui, ui.available_width());
 				ui.add_space(8.0);
@@ -1072,9 +1076,11 @@ impl MessagingUi {
 					.collect();
 				rows.sort_unstable_by(|a, b| a.0.name.cmp(&b.0.name).then(a.0.id.cmp(&b.0.id)));
 				if rows.is_empty() {
-					let (title, detail) = if !known {
-						("friends-requests-unavailable", "friends-loading-help")
-					} else if !query.is_empty() {
+					if !known {
+						design::skeleton_rows(ui, 4, ROW, true);
+						return;
+					}
+					let (title, detail) = if !query.is_empty() {
 						("friends-no-request-search", "friends-try-different")
 					} else {
 						(
@@ -1387,11 +1393,13 @@ impl MessagingUi {
 				if self.friends.list.is_empty() {
 					let restricted = self.friends.tab == Tab::Restricted;
 					let searching = !self.friends.query.trim().is_empty();
-					let (title, detail) = if restricted && !state.restricted_users_known() {
-						("friends-blocked-unavailable", "friends-loading-help")
-					} else if !restricted && !state.friends_known() {
-						("friends-unavailable", "friends-loading-help")
-					} else if searching {
+					if (restricted && !state.restricted_users_known())
+						|| (!restricted && !state.friends_known())
+					{
+						design::skeleton_rows(ui, 5, ROW, true);
+						return;
+					}
+					let (title, detail) = if searching {
 						(
 							if restricted {
 								"friends-no-blocked-search"
@@ -1720,66 +1728,100 @@ impl MessagingUi {
 		}
 		let mut open_dm = None;
 		let mut open_profile = None;
-		egui::ScrollArea::vertical()
-			.id_salt("friends-active-now-scroll")
-			.auto_shrink([false, false])
+		self.scroll
+			.attach(
+				ui,
+				"friends-active-now-scroll",
+				egui::ScrollArea::vertical().auto_shrink([false, false]),
+			)
 			.show(ui, |ui| {
 				ui.spacing_mut().item_spacing.y = 10.0;
 				for (user, activities, voice_channel) in &active {
-					design::card(ui, |ui| {
-						ui.horizontal(|ui| {
-							ui.spacing_mut().item_spacing.x = 8.0;
-							let avatar = self.avatars.show(ui, user, 32.0, state.demo);
-							if avatar.clicked() {
-								open_profile = Some(user.clone());
-							}
-							ui.vertical(|ui| {
-								ui.spacing_mut().item_spacing.y = 1.0;
-								ui.label(
-									design::semibold(ui, state.user_display_name(user), 14.0)
-										.color(colors.text_strong),
-								);
-								if let Some(channel_name) = voice_channel {
+					let card_id = ui.scope_id().with(("active-now-card", user.id));
+					let rect_key = card_id.with("rect");
+					let prev_rect = ui.data(|d| d.get_temp::<egui::Rect>(rect_key));
+					let bg = prev_rect
+						.filter(|r| ui.is_rect_visible(*r))
+						.map(|r| ui.interact(r, card_id, egui::Sense::click()));
+					let hot = bg
+						.as_ref()
+						.is_some_and(|r| ui.rect_contains_pointer(r.rect) || r.has_focus());
+					let frame = egui::Frame::new()
+						.fill(if hot {
+							design::row_highlight(ui, colors.hover, 1.0)
+						} else {
+							colors.raised
+						})
+						.corner_radius(design::RADIUS_OVERLAY)
+						.inner_margin(12)
+						.show(ui, |ui| {
+							ui.set_width(ui.available_width());
+							ui.horizontal(|ui| {
+								ui.spacing_mut().item_spacing.x = 8.0;
+								let avatar = self.avatars.show(ui, user, 32.0, state.demo);
+								if avatar.clicked() {
+									open_profile = Some(user.clone());
+								}
+								ui.vertical(|ui| {
+									ui.spacing_mut().item_spacing.y = 1.0;
 									ui.label(
-										RichText::new(crate::i18n::translate_args(
-											"friends-active-now-in-voice",
-											&[("channel", channel_name)],
-										))
-										.size(12.0)
-										.color(colors.positive),
+										design::semibold(
+											ui,
+											state.user_display_name(user),
+											design::FONT_BODY,
+										)
+										.color(colors.text_strong),
 									);
+									if let Some(channel_name) = voice_channel {
+										ui.label(
+											RichText::new(crate::i18n::translate_args(
+												"friends-active-now-in-voice",
+												&[("channel", channel_name)],
+											))
+											.size(design::FONT_CAPTION)
+											.color(colors.positive),
+										);
+									}
+								});
+							});
+							if let Some(first) = activities.first() {
+								ui.add_space(6.0);
+								profiles::activity_card(
+									ui,
+									first,
+									&mut self.avatars,
+									state.demo,
+									(colors.base, colors.muted),
+								);
+							}
+							ui.add_space(6.0);
+							ui.horizontal_wrapped(|ui| {
+								ui.spacing_mut().item_spacing.x = 6.0;
+								if design::compact_button(
+									ui,
+									&language.text("friends-active-now-message"),
+									design::ButtonKind::Outline,
+								)
+								.clicked()
+								{
+									open_dm = Some(user.id);
 								}
 							});
 						});
-						if let Some(first) = activities.first() {
-							ui.add_space(6.0);
-							profiles::activity_card(
-								ui,
-								first,
-								&mut self.avatars,
-								state.demo,
-								(colors.base, colors.muted),
-							);
-						}
-						ui.add_space(6.0);
-						ui.horizontal_wrapped(|ui| {
-							ui.spacing_mut().item_spacing.x = 6.0;
-							if design::button(
-								ui,
-								&language.text("friends-active-now-message"),
-								design::ButtonKind::Outline,
+					ui.data_mut(|d| d.insert_temp(rect_key, frame.response.rect));
+					if let Some(bg) = bg {
+						bg.widget_info(|| {
+							egui::WidgetInfo::labeled(
+								egui::Role::Button,
+								true,
+								state.user_display_name(user),
 							)
-							.clicked()
-							{
-								open_dm = Some(user.id);
-							}
-							if design::text_action(ui, &language.text("friends-active-now-profile"))
-								.clicked()
-							{
-								open_profile = Some(user.clone());
-							}
 						});
-					});
+						design::focus_outline(ui, &bg, design::RADIUS_OVERLAY);
+						if bg.clicked() && open_dm.is_none() {
+							open_profile = Some(user.clone());
+						}
+					}
 				}
 			});
 		if let Some(user_id) = open_dm
@@ -2031,13 +2073,13 @@ fn add_friend_button(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Re
 		(colors.raised, colors.muted)
 	};
 	let painter = ui.painter();
-	painter.rect_filled(rect, 6, fill);
+	painter.rect_filled(rect, design::RADIUS_CONTROL, fill);
 	painter.galley_with_override_text_color(
 		egui::pos2(rect.left() + 10.0, rect.center().y - galley.size().y / 2.0),
 		galley,
 		text,
 	);
-	design::focus_outline(ui, &response, 6);
+	design::focus_outline(ui, &response, design::RADIUS_CONTROL);
 	response
 }
 
@@ -2047,8 +2089,11 @@ fn direct_request_row(ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::Respo
 		ui.allocate_exact_size(vec2(ui.available_width(), 36.0), egui::Sense::click());
 	let hot = response.hovered() || response.has_focus();
 	if hot {
-		ui.painter()
-			.rect_filled(rect, 6, design::row_highlight(ui, colors.hover, 1.0));
+		ui.painter().rect_filled(
+			rect,
+			design::RADIUS_CONTROL,
+			design::row_highlight(ui, colors.hover, 1.0),
+		);
 	}
 	let icon_color = if hot {
 		colors.text_strong
@@ -2065,7 +2110,7 @@ fn direct_request_row(ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::Respo
 	let text_width = (rect.right() - 10.0 - text_left).max(1.0);
 	let mut job = egui::text::LayoutJob::simple_singleline(
 		label.to_owned(),
-		egui::FontId::new(14.0, design::medium_family(ui.ctx())),
+		egui::FontId::new(design::FONT_BODY, design::medium_family(ui.ctx())),
 		text_color,
 	);
 	job.wrap = egui::text::TextWrapping::truncate_at_width(text_width);
@@ -2076,7 +2121,7 @@ fn direct_request_row(ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::Respo
 		galley,
 		text_color,
 	);
-	design::focus_outline(ui, &response, 6);
+	design::focus_outline(ui, &response, design::RADIUS_CONTROL);
 	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
 	if elided {
 		response.on_hover_text(label)
@@ -2187,60 +2232,9 @@ fn paint_spam_preview_text(ui: &mut egui::Ui, content: &str) {
 	}
 }
 
-/// Height of the Friends and requests search fields.
-const SEARCH: f32 = 34.0;
-
-/// Rounded 34px search field with a leading search glyph and a trailing clear button.
+/// Rounded search field delegated to the shared `design::search_input_with_id`.
 fn search(ui: &mut egui::Ui, query: &mut String, id: egui::Id, hint: &str) -> egui::Response {
-	let colors = design::palette(ui);
-	let (rect, _) =
-		ui.allocate_exact_size(vec2(ui.available_width(), SEARCH), egui::Sense::hover());
-	ui.painter()
-		.rect_filled(rect, design::RADIUS_CONTROL, colors.base);
-	let mut field = ui.new_child(
-		egui::UiBuilder::new()
-			.max_rect(rect.shrink2(vec2(10.0, 0.0)))
-			.layout(egui::Layout::left_to_right(egui::Align::Center)),
-	);
-	field.spacing_mut().item_spacing.x = 6.0;
-	icons::inline(&mut field, Icon::Search, 16.0, colors.muted);
-	let clear_reserve = if query.is_empty() { 4.0 } else { 28.0 };
-	let mut edit = field.add(
-		egui::TextEdit::singleline(query)
-			.align(egui::Align2::LEFT_CENTER)
-			.id(id)
-			.hint_text(hint)
-			.char_limit(128)
-			.frame(egui::Frame::NONE)
-			.desired_width((field.available_width() - clear_reserve).max(40.0)),
-	);
-	if !query.is_empty() {
-		field.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-			if icons::button(
-				ui,
-				Icon::Close,
-				22.0,
-				&crate::i18n::translate("friends-search-clear-search"),
-			)
-			.clicked()
-			{
-				query.clear();
-				edit.mark_changed();
-				edit.request_focus();
-			}
-		});
-	}
-	ui.painter().rect_stroke(
-		rect,
-		design::RADIUS_CONTROL,
-		if edit.has_focus() {
-			egui::Stroke::new(2.0, colors.accent)
-		} else {
-			egui::Stroke::new(1.0, colors.border)
-		},
-		egui::StrokeKind::Inside,
-	);
-	edit
+	design::search_input_with_id(ui, id, query, hint)
 }
 
 #[cfg(test)]
@@ -2818,10 +2812,9 @@ mod tests {
 				.ends_with(&format!("\u{2014} {}", view.friends.list.len())),
 			"the section label counts the listed friends: {sections:?}"
 		);
-		assert_eq!(
-			sections[0].0,
-			sections[0].0.to_uppercase(),
-			"section labels are caps"
+		assert!(
+			sections[0].0.starts_with(&language.text("friends-online")),
+			"section labels keep sentence case: {sections:?}"
 		);
 		assert!(sections[0].1.top() > header[0].bottom());
 
@@ -2840,6 +2833,16 @@ mod tests {
 		);
 
 		let (labels, _) = friends_frame(&ctx, &mut view, &mut state, &mut time, vec![]);
+		let send_rect = topmost(&labels, &language.text("friends-send-request"));
+		let note_rect = topmost(&labels, &language.text("friends-request-note-label"));
+		assert!(
+			send_rect.height() <= design::BUTTON_HEIGHT,
+			"Add Friend row expanded unexpectedly: {send_rect:?}"
+		);
+		assert!(
+			note_rect.top() > send_rect.bottom() && note_rect.bottom() <= 720.0,
+			"Add a note should stay right below Add Friend row: send={send_rect:?} note={note_rect:?}"
+		);
 		let blocked = topmost(&labels, &language.text("friends-blocked-ignored"));
 		friends_frame(
 			&ctx,

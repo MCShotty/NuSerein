@@ -17,9 +17,9 @@ impl DiscordApi {
 			self.request_limited(Method::GET, "/users/@me", None, wire::MAX_OVERVIEW_WIRE)
 				.await?,
 		);
-		wire::overview(&bytes, user)
-			.map(Box::new)
-			.map_err(|_| Failure::ProtocolAt("Account details are unavailable or unsupported"))
+		wire::overview(&bytes, user).map(Box::new).map_err(|_| {
+			Failure::ProtocolAt("Could not load account details. Try again in a moment.")
+		})
 	}
 	async fn read_account_connections(&self) -> Result<Box<Connections>, Failure> {
 		// Own connections may contain third-party access tokens; never retain them.
@@ -32,9 +32,9 @@ impl DiscordApi {
 			)
 			.await?,
 		);
-		wire::connections(&bytes)
-			.map(Box::new)
-			.map_err(|_| Failure::ProtocolAt("Account connections are incomplete or unsupported"))
+		wire::connections(&bytes).map(Box::new).map_err(|_| {
+			Failure::ProtocolAt("Could not load connected accounts. Try again in a moment.")
+		})
 	}
 	pub(super) async fn account_connections(
 		&self,
@@ -98,9 +98,9 @@ impl DiscordApi {
 			)
 			.await?,
 		);
-		wire::authorized_apps(&bytes)
-			.map(Box::new)
-			.map_err(|_| Failure::ProtocolAt("Authorized apps are unavailable or unsupported"))
+		wire::authorized_apps(&bytes).map(Box::new).map_err(|_| {
+			Failure::ProtocolAt("Could not load authorized apps. Try again in a moment.")
+		})
 	}
 	pub(super) async fn authorized_apps(
 		&self,
@@ -137,7 +137,9 @@ impl DiscordApi {
 		);
 		wire::auth_sessions(&bytes, None)
 			.map(Box::new)
-			.map_err(|_| Failure::ProtocolAt("Active devices are unavailable or unsupported"))
+			.map_err(|_| {
+				Failure::ProtocolAt("Could not load active devices. Try again in a moment.")
+			})
 	}
 	pub(super) async fn auth_sessions(
 		&self,

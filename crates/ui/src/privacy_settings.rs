@@ -46,8 +46,8 @@ impl MessagingUi {
 		if let Some(error) = state.messaging_permissions.error {
 			design::notice(ui, design::Level::Error, &preference_error(error));
 			if !state.messaging_permissions.pending
-				&& design::text_action(ui, &tr("privacy-prefs-reload")).clicked()
-				&& let Some(command) = state.request_messaging_permissions()
+				&& design::button(ui, &tr("privacy-prefs-reload"), design::ButtonKind::Outline)
+					.clicked() && let Some(command) = state.request_messaging_permissions()
 			{
 				commands.push(command);
 			}
@@ -69,7 +69,7 @@ impl MessagingUi {
 			);
 			let draft = draft.clone();
 			ui.horizontal_wrapped(|ui| {
-				if design::compact_button_enabled(
+				if design::button_enabled(
 					ui,
 					!state.messaging_permissions.reload_required,
 					&tr("privacy-prefs-apply"),
@@ -85,6 +85,28 @@ impl MessagingUi {
 			});
 		}
 	}
+	pub(super) fn missing_preferences_state(
+		&mut self,
+		ui: &mut egui::Ui,
+		state: &mut State,
+		commands: &mut Vec<Command>,
+	) {
+		if state.messaging_permissions.pending {
+			design::card(ui, |ui| {
+				design::skeleton_rows(ui, 4, 42.0, false);
+			});
+		} else if state.messaging_permissions.error.is_none() {
+			design::card(ui, |ui| {
+				design::hint(ui, &tr("privacy-error-unconfirmed"));
+				ui.add_space(6.0);
+				if design::button(ui, &tr("privacy-prefs-reload"), design::ButtonKind::Outline)
+					.clicked() && let Some(command) = state.request_messaging_permissions()
+				{
+					commands.push(command);
+				}
+			});
+		}
+	}
 	pub(super) fn privacy_settings(
 		&mut self,
 		ui: &mut egui::Ui,
@@ -94,6 +116,7 @@ impl MessagingUi {
 	) {
 		self.account_preferences_header(ui, state, commands);
 		let Some(snapshot) = state.messaging_permissions.snapshot.as_ref() else {
+			self.missing_preferences_state(ui, state, commands);
 			return;
 		};
 		let settings = &snapshot.privacy;
@@ -134,7 +157,7 @@ impl MessagingUi {
 									kind.field(),
 									audience.index(),
 								))
-								.width(150.0)
+								.width(ui.available_width().min(design::CONTROL_DROPDOWN_WIDTH))
 								.selected_text(redaction_label(current))
 								.show_ui(ui, |ui| {
 									for level in
@@ -420,30 +443,30 @@ pub(super) fn animation_policy_label(policy: model::AnimationPolicy) -> String {
 
 fn optional_toggle(ui: &mut egui::Ui, key: &'static str, current: Option<bool>) -> Option<bool> {
 	let label = tr(key);
-	if let Some(mut value) = current {
-		return design::switch(ui, &label, None, &mut value)
-			.changed()
-			.then_some(value);
-	}
-	let mut value = None;
+	let mut selected = current;
+	let selected_text = match current {
+		Some(true) => tr("server-integrations-app-enabled"),
+		Some(false) => tr("server-integrations-app-disabled"),
+		None => tr("privacy-discord-default"),
+	};
 	design::row(ui, &label, None, |ui| {
 		egui::ComboBox::from_id_salt(("optional-privacy-setting", key))
-			.width(150.0)
-			.selected_text(tr("privacy-discord-default"))
+			.width(design::CONTROL_DROPDOWN_WIDTH)
+			.selected_text(selected_text)
 			.show_ui(ui, |ui| {
 				ui.selectable_value(
-					&mut value,
+					&mut selected,
 					Some(true),
 					tr("server-integrations-app-enabled"),
 				);
 				ui.selectable_value(
-					&mut value,
+					&mut selected,
 					Some(false),
 					tr("server-integrations-app-disabled"),
 				);
 			});
 	});
-	value
+	(selected != current).then_some(selected).flatten()
 }
 fn visibility_label(value: ProfileVisibility) -> String {
 	tr(match value {
@@ -720,7 +743,7 @@ mod privacy_tests {
 					},
 					|ui| view.privacy_settings(ui, &mut state, &mut commands, content_filters),
 				);
-				let title = language.text(title_key).to_uppercase();
+				let title = language.text(title_key);
 				assert!(
 					output
 						.platform_output

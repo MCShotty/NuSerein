@@ -671,12 +671,24 @@ impl SearchUi {
 			let colors = design::palette_for(ctx);
 			let bounds = ctx.content_rect().shrink(8.0);
 			let width = FILTER_WIDTH.min(bounds.width());
+			let below = (bounds.bottom() - (anchor.bottom() + 8.0) - 20.0).max(0.0);
+			let above = ((anchor.top() - 8.0) - bounds.top() - 20.0).max(0.0);
+			let flip_above = below < 160.0 && above > below;
+			let side_space = if flip_above { above } else { below };
+			let max_height = side_space.max(1.0).min((bounds.height() - 32.0).max(1.0));
+			let x = (anchor.right() - width).max(bounds.left());
+			let (pos, pivot) = if flip_above {
+				(
+					egui::pos2(x, (anchor.top() - 8.0).max(bounds.top())),
+					egui::Align2::LEFT_BOTTOM,
+				)
+			} else {
+				(egui::pos2(x, anchor.bottom() + 8.0), egui::Align2::LEFT_TOP)
+			};
 			let popup = egui::Area::new(egui::Id::unique("search-filters"))
 				.order(egui::Order::Foreground)
-				.fixed_pos(egui::pos2(
-					(anchor.right() - width).max(bounds.left()),
-					anchor.bottom() + 8.0,
-				))
+				.pivot(pivot)
+				.fixed_pos(pos)
 				.constrain_to(bounds)
 				.show(ctx, |ui| {
 					egui::Frame::popup(ui.style())
@@ -686,15 +698,15 @@ impl SearchUi {
 						.inner_margin(10)
 						.show(ui, |ui| {
 							ui.set_width((width - 20.0).max(1.0));
-							// An Area initially offers only 400 points. Expand that layout
-							// allowance so the popup can use available viewport space.
-							ui.set_max_height((bounds.height() - 32.0).max(1.0));
+							// Clamp popup height to the side of the anchor so constrain_to never
+							// pushes it back over the search input.
+							ui.set_max_height(max_height);
 							egui::ScrollArea::vertical()
 								.id_salt((
 									"search-suggestions",
 									filters::active_token(&self.query).map(|(_, key, _)| key),
 								))
-								.max_height((bounds.height() - 32.0).max(1.0))
+								.max_height(max_height)
 								.auto_shrink([false, true])
 								.show(ui, |ui| {
 									ui.spacing_mut().item_spacing.y = 4.0;
@@ -1401,21 +1413,7 @@ impl SearchUi {
 			.filter(|view| view.pins && Some(view.channel) == state.selected)
 		{
 			if view.loading {
-				ui.horizontal(|ui| {
-					ui.spacing_mut().item_spacing.x = 8.0;
-					ui.add(design::Busy::new());
-					ui.label(
-						RichText::new(crate::i18n::translate_if_key(
-							if view.pin_before.is_some() {
-								"search-pins-content-loading-older-pins"
-							} else {
-								"search-pins-content-loading-pinned-messages"
-							},
-						))
-						.size(13.0)
-						.color(colors.muted),
-					);
-				});
+				design::skeleton_rows(ui, 3, 72.0, true);
 			}
 			if let Some(error) = view.error {
 				design::notice(ui, design::Level::Error, error);
@@ -1567,9 +1565,11 @@ impl SearchUi {
 					{
 						self.open = false;
 					}
-					let reload = ui.add_enabled(
+					let reload = design::compact_button_enabled(
+						ui,
 						allowed,
-						egui::Button::new(crate::i18n::translate("search-pane-reload-pins")),
+						&crate::i18n::translate("search-pane-reload-pins"),
+						design::ButtonKind::Outline,
 					);
 					if self.focus {
 						reload.request_focus();
@@ -1618,14 +1618,16 @@ impl SearchUi {
 		});
 		let compact_header = ui.available_width() < 310.0;
 		if compact_header {
-			ui.label(design::semibold(ui, &title, 14.0).color(colors.text_strong));
+			ui.label(design::semibold(ui, &title, design::FONT_BODY).color(colors.text_strong));
 		}
 		ui.allocate_ui_with_layout(
 			egui::vec2(ui.available_width(), CHIP_HEIGHT),
 			egui::Layout::left_to_right(egui::Align::Center),
 			|ui| {
 				if !compact_header {
-					ui.label(design::semibold(ui, title, 14.0).color(colors.text_strong));
+					ui.label(
+						design::semibold(ui, title, design::FONT_BODY).color(colors.text_strong),
+					);
 				}
 				ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
 					ui.spacing_mut().item_spacing.x = if compact_header { 4.0 } else { 8.0 };
@@ -1635,14 +1637,19 @@ impl SearchUi {
 					let settings_label = crate::i18n::translate("search-pane-settings");
 					let settings = chip(ui, Chip::icon(icons::Icon::Gear, &settings_label));
 					egui::Popup::menu(&settings).show(|ui| {
-						ui.checkbox(
+						ui.set_min_width(240.0);
+						design::switch(
+							ui,
+							&crate::i18n::translate("search-pane-hide-matching-text-highlight"),
+							None,
 							&mut self.hide_highlight,
-							crate::i18n::translate("search-pane-hide-matching-text-highlight"),
 						);
 						let mut include_nsfw = state.search_include_nsfw;
-						ui.checkbox(
+						design::switch(
+							ui,
+							&crate::i18n::translate("search-pane-include-nsfw"),
+							None,
 							&mut include_nsfw,
-							crate::i18n::translate("search-pane-include-nsfw"),
 						);
 						if include_nsfw != state.search_include_nsfw {
 							state.search_include_nsfw = include_nsfw;
@@ -1753,23 +1760,25 @@ impl SearchUi {
 			);
 		}
 		if (view.error.is_some() || view.changed)
-			&& ui
-				.add_enabled(
-					allowed && !view.loading,
-					egui::Button::new(crate::i18n::translate("search-page-retry")),
-				)
-				.clicked()
+			&& design::compact_button_enabled(
+				ui,
+				allowed && !view.loading,
+				&crate::i18n::translate("search-page-retry"),
+				design::ButtonKind::Outline,
+			)
+			.clicked()
 		{
 			retry_page = Some(view.offset / model::SEARCH_PAGE_SIZE as u32);
 		}
 		match &view.page {
 			None if view.loading => {
-				design::empty_state(
-					ui,
-					icons::Icon::Search,
-					&crate::i18n::translate("search-pane-searching"),
-					&crate::i18n::translate("search-pane-looking-for-matching-messages"),
-				);
+				egui::ScrollArea::vertical()
+					.id_salt(("search-loading", view.request))
+					.auto_shrink([false, false])
+					.max_height((ui.available_height() - PAGER_HEIGHT).max(1.0))
+					.show(ui, |ui| {
+						design::skeleton_rows(ui, 4, 72.0, true);
+					});
 			}
 			None => {}
 			Some(page) => {
@@ -2383,12 +2392,13 @@ impl SearchUi {
 				{
 					media.video.stop();
 				}
-				if ui
-					.add_enabled(
-						state.can_search(),
-						egui::Button::new(crate::i18n::translate("inbox-open-message")),
-					)
-					.clicked()
+				if design::compact_button_enabled(
+					ui,
+					state.can_search(),
+					&crate::i18n::translate("inbox-open-message"),
+					design::ButtonKind::Outline,
+				)
+				.clicked()
 				{
 					*target = Some(hit.id);
 				}
@@ -2427,14 +2437,13 @@ impl SearchUi {
 		}
 		let frame = egui::Frame::new()
 			.fill(if hot { colors.hover } else { colors.raised })
-			.stroke(egui::Stroke::new(
-				1.0,
+			.stroke(
 				if background.as_ref().is_some_and(egui::Response::has_focus) {
-					colors.accent
+					egui::Stroke::new(2.0, colors.accent)
 				} else {
-					colors.border
+					egui::Stroke::NONE
 				},
-			))
+			)
 			.corner_radius(design::RADIUS_CONTROL)
 			.inner_margin(egui::Margin::symmetric(12, 10))
 			.show(ui, |ui| {
@@ -2464,8 +2473,12 @@ impl SearchUi {
 							crate::i18n::translate("search-result-reply-reference")
 						};
 						ui.add(
-							egui::Label::new(RichText::new(summary).size(11.5).color(colors.muted))
-								.truncate(),
+							egui::Label::new(
+								RichText::new(summary)
+									.size(design::FONT_CAPTION)
+									.color(colors.muted),
+							)
+							.truncate(),
 						);
 					});
 					ui.add_space(2.0);
@@ -2528,7 +2541,7 @@ impl SearchUi {
 													ui,
 													&hit.author,
 													author_name,
-													14.0,
+													design::FONT_BODY,
 													(
 														colors.text_strong,
 														state.forum_author_colors(
@@ -2548,7 +2561,7 @@ impl SearchUi {
 											ui.add(
 												egui::Label::new(
 													RichText::new(stamp)
-														.size(12.0)
+														.size(design::FONT_CAPTION)
 														.color(colors.muted),
 												)
 												.truncate(),
@@ -2562,7 +2575,9 @@ impl SearchUi {
 						if compact && let Some(stamp) = &stamp {
 							ui.add(
 								egui::Label::new(
-									RichText::new(stamp).size(12.0).color(colors.muted),
+									RichText::new(stamp)
+										.size(design::FONT_CAPTION)
+										.color(colors.muted),
 								)
 								.truncate(),
 							)
@@ -2577,7 +2592,7 @@ impl SearchUi {
 									RichText::new(crate::i18n::translate(
 										"search-result-forwarded",
 									))
-									.size(11.0)
+									.size(design::FONT_CAPTION)
 									.italics()
 									.color(colors.muted),
 								);
@@ -2633,9 +2648,11 @@ impl SearchUi {
 								ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
 								for sticker in hit.sticker_items.iter().take(4) {
 									egui::Frame::new()
-										.fill(colors.raised)
-										.stroke(egui::Stroke::new(1.0, colors.border))
-										.corner_radius(6)
+										.fill(colors.base)
+										.corner_radius(design::inner_radius(
+											design::RADIUS_CONTROL,
+											2,
+										))
 										.inner_margin(egui::Margin::symmetric(8, 3))
 										.show(ui, |ui| {
 											ui.horizontal(|ui| {
@@ -2648,7 +2665,7 @@ impl SearchUi {
 												);
 												ui.label(
 													RichText::new(&sticker.name)
-														.size(12.0)
+														.size(design::FONT_CAPTION)
 														.color(colors.text),
 												);
 											});
@@ -2663,11 +2680,12 @@ impl SearchUi {
 								crate::embeds::has_media_spoilers(&self.previews[&hit.id]);
 							let spoiler_revealed = self.revealed_media_spoilers.contains(&hit.id);
 							if has_spoilers && !spoiler_revealed {
-								if ui
-									.small_button(crate::i18n::translate(
-										"search-result-card-reveal-spoiler",
-									))
-									.clicked()
+								if design::compact_button(
+									ui,
+									&crate::i18n::translate("search-result-card-reveal-spoiler"),
+									design::ButtonKind::Outline,
+								)
+								.clicked()
 								{
 									if self.revealed_media_spoilers.len() >= MAX_REVEALED_SPOILERS {
 										self.revealed_media_spoilers.pop_first();
@@ -2676,11 +2694,12 @@ impl SearchUi {
 								}
 							} else {
 								if has_spoilers
-									&& ui
-										.small_button(crate::i18n::translate(
-											"search-result-card-hide-spoiler",
-										))
-										.clicked()
+									&& design::compact_button(
+										ui,
+										&crate::i18n::translate("search-result-card-hide-spoiler"),
+										design::ButtonKind::Outline,
+									)
+									.clicked()
 								{
 									self.revealed_media_spoilers.remove(&hit.id);
 								}
@@ -2742,17 +2761,19 @@ impl SearchUi {
 									let fill = if reaction.me {
 										colors.accent.gamma_multiply(0.2)
 									} else {
-										colors.raised
-									};
-									let stroke = if reaction.me {
-										colors.accent
-									} else {
-										colors.border
+										colors.base
 									};
 									egui::Frame::new()
 										.fill(fill)
-										.stroke(egui::Stroke::new(1.0, stroke))
-										.corner_radius(6)
+										.stroke(if reaction.me {
+											egui::Stroke::new(1.0, colors.accent)
+										} else {
+											egui::Stroke::NONE
+										})
+										.corner_radius(design::inner_radius(
+											design::RADIUS_CONTROL,
+											2,
+										))
 										.inner_margin(egui::Margin::symmetric(6, 2))
 										.show(ui, |ui| {
 											ui.label(
@@ -2761,7 +2782,7 @@ impl SearchUi {
 													reaction.emoji.label(),
 													reaction.count
 												))
-												.size(12.0)
+												.size(design::FONT_CAPTION)
 												.color(if reaction.me {
 													colors.text_strong
 												} else {

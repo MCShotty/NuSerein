@@ -122,7 +122,7 @@ pub(super) fn dot_stat(ui: &mut egui::Ui, color: egui::Color32, value: &str, lab
 	ui.add_space(-2.0);
 	ui.label(
 		egui::RichText::new(format!("{value} {}", crate::i18n::translate_if_key(label)))
-			.size(13.0)
+			.size(crate::design::FONT_CAPTION)
 			.color(colors.muted),
 	);
 }
@@ -184,15 +184,82 @@ pub fn show(
 				egui::vec2(width, CARD_HEIGHT),
 				egui::Layout::top_down(egui::Align::Min),
 				|ui| {
+					let loading = !demo && !failed && embed.is_none();
 					egui::Frame::new()
 						.fill(colors.raised)
-						.corner_radius(8)
+						.corner_radius(crate::design::RADIUS_OVERLAY)
 						.stroke(egui::Stroke::new(1.0, colors.border))
 						.inner_margin(16)
 						.show(ui, |ui| {
 							ui.set_width((width - 32.0).max(1.0));
 							ui.set_height((CARD_HEIGHT - 32.0).max(1.0));
 							ui.spacing_mut().item_spacing.y = 0.0;
+							if loading {
+								let fill = colors.hover;
+								let (kicker_rect, _) = ui.allocate_exact_size(
+									egui::vec2((width - 32.0).clamp(1.0, 148.0), 12.0),
+									egui::Sense::hover(),
+								);
+								ui.painter().rect_filled(
+									kicker_rect,
+									crate::design::RADIUS_MICRO,
+									fill,
+								);
+								ui.add_space(12.0);
+								ui.horizontal(|ui| {
+									ui.spacing_mut().item_spacing.x = 16.0;
+									let (icon_rect, _) = ui.allocate_exact_size(
+										egui::vec2(50.0, 50.0),
+										egui::Sense::hover(),
+									);
+									ui.painter().rect_filled(
+										icon_rect,
+										crate::design::RADIUS_CONTROL,
+										fill,
+									);
+									ui.with_layout(
+										egui::Layout::right_to_left(egui::Align::Center),
+										|ui| {
+											let (btn_rect, _) = ui.allocate_exact_size(
+												egui::vec2(72.0, crate::design::BUTTON_HEIGHT),
+												egui::Sense::hover(),
+											);
+											ui.painter().rect_filled(
+												btn_rect,
+												crate::design::RADIUS_CONTROL,
+												fill,
+											);
+											ui.with_layout(
+												egui::Layout::top_down(egui::Align::Min),
+												|ui| {
+													ui.spacing_mut().item_spacing.y = 8.0;
+													ui.add_space(6.0);
+													let avail = ui.available_width().max(1.0);
+													let (title_rect, _) = ui.allocate_exact_size(
+														egui::vec2((avail * 0.72).max(1.0), 15.0),
+														egui::Sense::hover(),
+													);
+													ui.painter().rect_filled(
+														title_rect,
+														crate::design::RADIUS_MICRO,
+														fill,
+													);
+													let (meta_rect, _) = ui.allocate_exact_size(
+														egui::vec2((avail * 0.5).max(1.0), 11.0),
+														egui::Sense::hover(),
+													);
+													ui.painter().rect_filled(
+														meta_rect,
+														crate::design::RADIUS_MICRO,
+														fill,
+													);
+												},
+											);
+										},
+									);
+								});
+								return;
+							}
 							let eyebrow = crate::i18n::translate_if_key(if member {
 								"invites-show-you-re-a-member-of"
 							} else if failed {
@@ -219,18 +286,34 @@ pub fn show(
 										Surface::Inline,
 									);
 								} else {
-									ui.painter().rect_filled(icon_rect, 16, colors.sidebar);
-									let initial = embed
+									ui.painter().rect_filled(
+										icon_rect,
+										crate::design::RADIUS_CONTROL,
+										colors.sidebar,
+									);
+									if let Some(initial) = embed
 										.and_then(|e| e.title.as_deref())
 										.and_then(|t| t.chars().next())
-										.map(|c| c.to_uppercase().to_string());
-									ui.painter().text(
-										icon_rect.center(),
-										egui::Align2::CENTER_CENTER,
-										initial.as_deref().unwrap_or("?"),
-										egui::FontId::proportional(20.0),
-										colors.text_strong,
-									);
+										.map(|c| c.to_uppercase().to_string())
+									{
+										ui.painter().text(
+											icon_rect.center(),
+											egui::Align2::CENTER_CENTER,
+											initial,
+											egui::FontId::proportional(20.0),
+											colors.text_strong,
+										);
+									} else {
+										crate::icons::paint(
+											ui.painter(),
+											crate::icons::Icon::Servers,
+											egui::Rect::from_center_size(
+												icon_rect.center(),
+												egui::Vec2::splat(24.0),
+											),
+											colors.muted,
+										);
+									}
 								}
 
 								// Action first so the text column gets whatever width remains.
@@ -259,13 +342,20 @@ pub fn show(
 												(colors.selected, colors.muted)
 											};
 											let button = egui::Button::new(
-												crate::design::semibold(ui, label, 14.0)
-													.color(text),
+												crate::design::semibold(
+													ui,
+													label,
+													crate::design::FONT_BODY,
+												)
+												.color(text),
 											)
 											.fill(fill)
 											.stroke(egui::Stroke::NONE)
-											.corner_radius(6)
-											.min_size(egui::vec2(72.0, 36.0));
+											.corner_radius(crate::design::RADIUS_CONTROL)
+											.min_size(egui::vec2(
+												72.0,
+												crate::design::BUTTON_HEIGHT,
+											));
 											if ui.add(button).clicked() {
 												*action = Some(
 													if let Some(preview) =
@@ -288,10 +378,8 @@ pub fn show(
 													.unwrap_or_else(|| {
 														crate::i18n::translate_if_key(if failed {
 															"invites-show-invite-expired-or-invalid"
-														} else if demo {
-															"invites-show-server-preview"
 														} else {
-															"invites-show-loading"
+															"invites-show-server-preview"
 														})
 													});
 												ui.add(
@@ -341,19 +429,17 @@ pub fn show(
 																crate::i18n::translate(
 																	"invites-show-preview-unavailable-offline",
 																)
-															} else if failed {
-																crate::i18n::translate(
-																	"invites-show-this-invite-may-have-expired",
-																)
 															} else {
 																crate::i18n::translate(
-																	"invites-show-fetching-server-details",
+																	"invites-show-this-invite-may-have-expired",
 																)
 															};
 															ui.add(
 																egui::Label::new(
 																	egui::RichText::new(&text)
-																		.size(13.0)
+																		.size(
+																			crate::design::FONT_CAPTION,
+																		)
 																		.color(if verification {
 																			colors.accent
 																		} else if join_error

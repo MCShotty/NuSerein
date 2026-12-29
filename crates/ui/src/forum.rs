@@ -230,7 +230,7 @@ impl ForumUi {
 							egui::Frame::new()
 								.fill(colors.raised)
 								.stroke(egui::Stroke::new(1.0, colors.border))
-								.corner_radius(10)
+								.corner_radius(design::RADIUS_OVERLAY)
 								.inner_margin(egui::Margin::symmetric(12, 8))
 								.show(ui, |ui| {
 									ui.set_width(ui.available_width());
@@ -298,7 +298,6 @@ impl ForumUi {
 							if self.sort_menu(ui) && state.can_load_posts(forum) {
 								server_search = true;
 							}
-							self.layout_switcher(ui);
 							self.tag_filter(ui, state, forum, images);
 						});
 						// Only tags the forum still offers filter; a removed one matches nothing.
@@ -473,7 +472,7 @@ impl ForumUi {
 		egui::Frame::new()
 			.fill(colors.raised)
 			.stroke(egui::Stroke::new(1.0, border_color))
-			.corner_radius(10)
+			.corner_radius(design::RADIUS_OVERLAY)
 			.inner_margin(egui::Margin::symmetric(12, 6))
 			.show(ui, |ui| {
 				ui.set_width(ui.available_width());
@@ -489,14 +488,14 @@ impl ForumUi {
 								design::semibold(
 									ui,
 									crate::i18n::translate("forum-toolbar-new-post"),
-									13.5,
+									design::FONT_BODY,
 								)
 								.color(colors.accent_text),
 							))
 							.gap(5.0)
 							.fill(colors.accent)
 							.stroke(egui::Stroke::NONE)
-							.corner_radius(8)
+							.corner_radius(design::inner_radius(design::RADIUS_OVERLAY, 6))
 							.min_size(egui::vec2(0.0, 32.0)),
 						);
 						let button = if can_new {
@@ -688,100 +687,6 @@ impl ForumUi {
 				}
 			});
 		sort_changed
-	}
-
-	/// Direct 1-click segmented toggle between List View and Gallery View.
-	fn layout_switcher(&mut self, ui: &mut egui::Ui) {
-		let colors = design::palette(ui);
-		let height = TAG_HEIGHT;
-		let seg_w = 30.0;
-		let total = egui::vec2(seg_w * 2.0 + 4.0, height);
-		let (outer, _) = ui.allocate_exact_size(total, egui::Sense::hover());
-		ui.painter().rect(
-			outer,
-			height / 2.0,
-			colors.raised,
-			egui::Stroke::new(1.0, colors.border),
-			egui::StrokeKind::Inside,
-		);
-		let inner = outer.shrink(2.0);
-		let left = egui::Rect::from_min_max(
-			inner.left_top(),
-			egui::pos2(inner.center().x, inner.bottom()),
-		);
-		let right = egui::Rect::from_min_max(
-			egui::pos2(inner.center().x, inner.top()),
-			inner.right_bottom(),
-		);
-		for (layout, rect, label, id_salt) in [
-			(
-				Layout::List,
-				left,
-				crate::i18n::translate("forum-sort-menu-list"),
-				"forum-layout-list",
-			),
-			(
-				Layout::Gallery,
-				right,
-				crate::i18n::translate("forum-sort-menu-gallery"),
-				"forum-layout-gallery",
-			),
-		] {
-			let selected = self.layout == layout;
-			let response = ui
-				.interact(rect, ui.scope_id().with(id_salt), egui::Sense::click())
-				.on_hover_cursor(egui::CursorIcon::PointingHand)
-				.on_hover_text(&label);
-			response.widget_info(|| {
-				egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, &label)
-			});
-			let hot = response.hovered() || response.has_focus();
-			if selected {
-				ui.painter()
-					.rect_filled(rect, (height - 4.0) / 2.0, colors.selected);
-			} else if hot {
-				ui.painter()
-					.rect_filled(rect, (height - 4.0) / 2.0, colors.hover);
-			}
-			let fg = if selected || hot {
-				colors.text_strong
-			} else {
-				colors.muted
-			};
-			let c = rect.center();
-			match layout {
-				Layout::List => {
-					for dy in [-4.0_f32, 0.0, 4.0] {
-						ui.painter().rect_filled(
-							egui::Rect::from_center_size(
-								egui::pos2(c.x, c.y + dy),
-								egui::vec2(12.0, 1.8),
-							),
-							0.9,
-							fg,
-						);
-					}
-				}
-				Layout::Gallery => {
-					for dx in [-3.2_f32, 3.2] {
-						for dy in [-3.2_f32, 3.2] {
-							ui.painter().rect_filled(
-								egui::Rect::from_center_size(
-									egui::pos2(c.x + dx, c.y + dy),
-									egui::vec2(4.6, 4.6),
-								),
-								1.2,
-								fg,
-							);
-						}
-					}
-				}
-			}
-			design::focus_outline(ui, &response, ((height - 4.0) / 2.0) as u8);
-			if response.clicked() {
-				self.layout = layout;
-			}
-		}
 	}
 
 	/// Discord's tag bar: the tags that fit as toggles, then a menu holding all of them.
@@ -1290,13 +1195,16 @@ impl ForumUi {
 											design::semibold(
 												ui,
 												crate::i18n::translate("forum-composer-post"),
-												13.5,
+												design::FONT_BODY,
 											)
 											.color(colors.accent_text),
 										)
 										.fill(colors.accent)
 										.stroke(egui::Stroke::NONE)
-										.corner_radius(8)
+										.corner_radius(design::inner_radius(
+											design::RADIUS_OVERLAY,
+											6,
+										))
 										.min_size(egui::vec2(88.0, 32.0)),
 									);
 									let post = if can_post {
@@ -1326,7 +1234,7 @@ impl ForumUi {
 											.chars()
 											.count()
 										))
-										.size(11.5)
+										.font(design::numeric_font(design::FONT_CAPTION))
 										.color(colors.muted),
 									);
 								},
@@ -1472,8 +1380,8 @@ fn media_box(
 	const GAP: f32 = 8.0;
 	const PAD: f32 = 8.0;
 	let tiles = staged.files.len() + usize::from(enabled);
-	let width = tiles as f32 * THUMB + (tiles - 1) as f32 * GAP + 2.0 * PAD;
-	let width = width.min(ui.ctx().viewport_rect().width() - 2.0 * PAD);
+	let width = tiles as f32 * THUMB + tiles.saturating_sub(1) as f32 * GAP + 2.0 * PAD;
+	let width = width.min((ui.ctx().content_rect().width() - 2.0 * PAD).max(1.0));
 	let mut tray_focused = false;
 	let tray_id = ui.scope_id().with("post-media-tray");
 	let shown = egui::Area::new(tray_id)
@@ -2357,7 +2265,7 @@ fn forum_card_frame(ui: &egui::Ui, response: &egui::Response) -> egui::Frame {
 	egui::Frame::new()
 		.fill(fill)
 		.stroke(egui::Stroke::new(1.0, stroke_color))
-		.corner_radius(10)
+		.corner_radius(design::RADIUS_OVERLAY)
 }
 
 /// A post's title; unread posts stay bright and read posts remain clearly legible.
@@ -2474,7 +2382,11 @@ fn stats_row(
 		}
 		if let Some(count) = post.message_count {
 			icons::inline(ui, icons::Icon::Forum, 14.0, colors.muted);
-			ui.label(design::medium(ui, count.to_string(), 12.5).color(colors.muted));
+			ui.label(
+				RichText::new(count.to_string())
+					.font(design::numeric_font(design::FONT_CAPTION))
+					.color(colors.muted),
+			);
 		}
 		if unread {
 			let label = match state.post_new_count(post) {
@@ -2626,7 +2538,7 @@ fn card(
 									);
 									ui.painter().rect_stroke(
 										shown.response.rect,
-										8,
+										design::inner_radius(design::RADIUS_OVERLAY, 6),
 										egui::Stroke::new(
 											1.0,
 											design::palette(ui).border.gamma_multiply(0.65),
@@ -2683,6 +2595,7 @@ fn tile(
 							inner,
 							cover_h + if text_cover { LATEST_H + META_GAP } else { 0.0 },
 						);
+						let inner_r = design::inner_radius(design::RADIUS_OVERLAY, 6);
 						if let Some(media) = media {
 							let shown = images.show_media(
 								ui,
@@ -2693,7 +2606,7 @@ fn tile(
 							);
 							ui.painter().rect_stroke(
 								shown.response.rect,
-								8,
+								inner_r,
 								egui::Stroke::new(1.0, colors.border.gamma_multiply(0.65)),
 								egui::StrokeKind::Inside,
 							);
@@ -2702,9 +2615,9 @@ fn tile(
 							let surface = design::mix(colors.sidebar, colors.chat, 0.35);
 							ui.painter().rect(
 								rect,
-								8,
+								inner_r,
 								surface,
-								egui::Stroke::new(1.0, colors.border.gamma_multiply(0.7)),
+								egui::Stroke::NONE,
 								egui::StrokeKind::Inside,
 							);
 							if let Some(latest) = latest {
@@ -2849,15 +2762,22 @@ fn posts_footer(ui: &mut egui::Ui, state: &State, forum: Id) -> bool {
 		return false;
 	}
 	let mut request = false;
+	if state.posts.loading {
+		ui.set_width(ui.available_width());
+		let fill = colors.hover;
+		for _ in 0..3 {
+			let (rect, _) = ui
+				.allocate_exact_size(egui::vec2(ui.available_width(), 88.0), egui::Sense::hover());
+			if ui.is_rect_visible(rect) {
+				ui.painter().rect_filled(rect, design::RADIUS_OVERLAY, fill);
+			}
+			ui.add_space(6.0);
+		}
+		return false;
+	}
 	ui.horizontal_wrapped(|ui| {
 		ui.spacing_mut().item_spacing.x = 8.0;
-		if state.posts.loading {
-			ui.label(
-				RichText::new(crate::i18n::translate("forum-posts-footer-loading-posts"))
-					.size(13.0)
-					.color(colors.muted),
-			);
-		} else if let Some(error) = state.posts.error {
+		if let Some(error) = state.posts.error {
 			ui.label(RichText::new(error).size(13.0).color(colors.danger));
 			request = design::compact_button_enabled(
 				ui,
@@ -2913,13 +2833,17 @@ fn archive_footer(
 				}
 			}
 			Some(view) if view.loading => {
-				ui.label(
-					RichText::new(crate::i18n::translate(
-						"forum-archive-footer-loading-archived-posts",
-					))
-					.size(13.0)
-					.color(colors.muted),
-				);
+				let fill = colors.hover;
+				for _ in 0..2 {
+					let (rect, _) = ui.allocate_exact_size(
+						egui::vec2(ui.available_width(), 72.0),
+						egui::Sense::hover(),
+					);
+					if ui.is_rect_visible(rect) {
+						ui.painter().rect_filled(rect, design::RADIUS_OVERLAY, fill);
+					}
+					ui.add_space(6.0);
+				}
 			}
 			Some(view) => {
 				if let Some(error) = view.error {

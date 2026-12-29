@@ -285,7 +285,7 @@ impl VideoUi {
 			// jump by 250+ pt and trigger offscreen hide/resume flicker on return.
 			let (rect, _) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::hover());
 			ui.painter()
-				.rect_filled(rect, 4, crate::design::palette(ui).canvas);
+				.rect_filled(rect, CORNER, crate::design::palette(ui).canvas);
 			return;
 		}
 		let (rect, _) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::hover());
@@ -336,7 +336,7 @@ impl VideoUi {
 		}
 	}
 	fn provider_stage(ui: &mut egui::Ui, player: &mut ProviderPlayback, rect: egui::Rect) {
-		ui.painter().rect_filled(rect, 4, egui::Color32::BLACK);
+		ui.painter().rect_filled(rect, CORNER, egui::Color32::BLACK);
 		let clipped = rect.intersect(ui.clip_rect());
 		if clipped.is_positive() {
 			player.bounds = Some(rect);
@@ -353,7 +353,7 @@ impl VideoUi {
 		};
 		let galley = ui.painter().layout(
 			text,
-			egui::FontId::proportional(14.0),
+			egui::FontId::proportional(crate::design::FONT_BODY),
 			egui::Color32::WHITE,
 			(rect.width() - 24.0).max(1.0),
 		);
@@ -382,16 +382,22 @@ impl VideoUi {
 		let modal = if fullscreen {
 			modal
 				.area(
-					egui::Modal::default_area(id).anchor(egui::Align2::LEFT_TOP, egui::Vec2::ZERO),
+					egui::Modal::default_area(id)
+						.anchor(egui::Align2::LEFT_TOP, egui::Vec2::ZERO)
+						.fade_in(false),
 				)
 				.backdrop_color(egui::Color32::BLACK)
 				.frame(egui::Frame::NONE)
 		} else {
 			modal
+				.area(egui::Modal::default_area(id).fade_in(false))
+				.backdrop_color(crate::dialog::backdrop(ctx))
+				.frame(crate::dialog::frame(ctx))
 		};
 		let response = modal.show(ctx, |ui| {
 			let width = if fullscreen {
 				ui.set_min_size(screen.size());
+				ui.set_max_size(screen.size());
 				screen.width()
 			} else {
 				(screen.width() - 64.0).clamp(1.0, 960.0)
@@ -941,15 +947,12 @@ impl VideoUi {
 					white,
 				);
 			} else {
-				painter.add(egui::Shape::convex_polygon(
-					vec![
-						center + egui::vec2(-8.0, -12.0),
-						center + egui::vec2(13.0, 0.0),
-						center + egui::vec2(-8.0, 12.0),
-					],
+				crate::icons::paint(
+					&painter,
+					crate::icons::Icon::Play,
+					egui::Rect::from_center_size(center, egui::Vec2::splat(26.0)),
 					white,
-					egui::Stroke::NONE,
-				));
+				);
 			}
 		}
 		if let VideoState::Failed(error) = state {
@@ -966,7 +969,7 @@ impl VideoUi {
 					ui.add(
 						egui::Label::new(
 							egui::RichText::new(&message)
-								.size(12.0)
+								.size(crate::design::FONT_CAPTION)
 								.color(egui::Color32::from_white_alpha(230)),
 						)
 						.wrap(),
@@ -976,7 +979,7 @@ impl VideoUi {
 			);
 		}
 		if (show_controls && state != VideoState::Playing) || (!active && hovered) {
-			let font = egui::FontId::proportional(12.0);
+			let font = egui::FontId::proportional(crate::design::FONT_CAPTION);
 			let galley = painter.layout(
 				attachment.filename.clone(),
 				font,
@@ -987,7 +990,11 @@ impl VideoUi {
 				stage.left_top() + egui::vec2(8.0, 8.0),
 				galley.size() + egui::vec2(12.0, 6.0),
 			);
-			painter.rect_filled(pill, 4, egui::Color32::from_black_alpha(150));
+			painter.rect_filled(
+				pill,
+				crate::design::RADIUS_MICRO,
+				egui::Color32::from_black_alpha(150),
+			);
 			painter.galley(pill.min + egui::vec2(6.0, 3.0), galley, white);
 		}
 		if state == VideoState::Idle
@@ -995,7 +1002,7 @@ impl VideoUi {
 		{
 			let galley = painter.layout_no_wrap(
 				timestamp(duration as f64 / 1000.0),
-				egui::FontId::proportional(12.0),
+				crate::design::numeric_font(crate::design::FONT_CAPTION),
 				white,
 			);
 			let badge = egui::Rect::from_min_size(
@@ -1005,7 +1012,11 @@ impl VideoUi {
 				),
 				galley.size() + egui::vec2(12.0, 6.0),
 			);
-			painter.rect_filled(badge, 4, egui::Color32::from_black_alpha(150));
+			painter.rect_filled(
+				badge,
+				crate::design::RADIUS_MICRO,
+				egui::Color32::from_black_alpha(150),
+			);
 			painter.galley(badge.min + egui::vec2(6.0, 3.0), galley, white);
 		}
 		let pointer_on_top_buttons = top_buttons_rect.is_some_and(|rect| {
@@ -1101,44 +1112,22 @@ impl VideoUi {
 						} else {
 							egui::Color32::from_white_alpha(220)
 						};
-						let c = glyph_rect.center();
-						match state {
-							VideoState::Playing => {
-								for x in [-3.5, 3.5] {
-									ui.painter().rect_filled(
-										egui::Rect::from_center_size(
-											c + egui::vec2(x, 0.0),
-											egui::vec2(3.5, 13.0),
-										),
-										1,
-										glyph_color,
-									);
-								}
-							}
+						let (icon, pad) = match state {
+							VideoState::Playing => (crate::icons::Icon::Pause, 3.0),
 							VideoState::Paused | VideoState::Idle => {
-								ui.painter().add(egui::Shape::convex_polygon(
-									vec![
-										c + egui::vec2(-5.0, -7.0),
-										c + egui::vec2(7.0, 0.0),
-										c + egui::vec2(-5.0, 7.0),
-									],
-									glyph_color,
-									egui::Stroke::NONE,
-								));
+								(crate::icons::Icon::Play, 3.0)
 							}
-							VideoState::Loading => crate::icons::paint(
-								ui.painter(),
-								crate::icons::Icon::Close,
-								glyph_rect.shrink(4.0),
-								glyph_color,
-							),
-							VideoState::Ended | VideoState::Failed(_) => crate::icons::paint(
-								ui.painter(),
-								crate::icons::Icon::Reload,
-								glyph_rect.shrink(3.0),
-								glyph_color,
-							),
-						}
+							VideoState::Loading => (crate::icons::Icon::Close, 4.0),
+							VideoState::Ended | VideoState::Failed(_) => {
+								(crate::icons::Icon::Reload, 3.0)
+							}
+						};
+						crate::icons::paint(
+							ui.painter(),
+							icon,
+							glyph_rect.shrink(pad),
+							glyph_color,
+						);
 						response |= glyph.clone();
 						if glyph.on_hover_text(label).clicked() {
 							self.toggle(message, attachment, state, original);
@@ -1153,7 +1142,7 @@ impl VideoUi {
 									"--:--".into()
 								}
 							))
-							.size(12.0)
+							.font(crate::design::numeric_font(crate::design::FONT_CAPTION))
 							.color(white),
 						);
 						ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1346,13 +1335,13 @@ impl VideoUi {
 								let speed_btn = ui
 									.add(
 										egui::Button::new(
-											egui::RichText::new(&speed_text).size(11.0).color(
-												if (self.speed - 1.0).abs() > 0.01 {
+											egui::RichText::new(&speed_text)
+												.size(crate::design::FONT_CAPTION)
+												.color(if (self.speed - 1.0).abs() > 0.01 {
 													colors.accent
 												} else {
 													white
-												},
-											),
+												}),
 										)
 										.frame(false)
 										.min_size(egui::vec2(28.0, 20.0)),
@@ -2064,8 +2053,7 @@ pub(super) fn estimated_height(attachment: &Attachment, width: f32) -> f32 {
 	stage_size(attachment, width.clamp(1.0, MAX_WIDTH)).y + 6.0
 }
 fn timestamp(seconds: f64) -> String {
-	let seconds = seconds.max(0.0) as u64;
-	format!("{}:{:02}", seconds / 60, seconds % 60)
+	crate::voice::call_duration(seconds.max(0.0) as u64)
 }
 
 #[cfg(test)]

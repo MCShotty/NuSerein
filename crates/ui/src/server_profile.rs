@@ -411,16 +411,7 @@ impl Editor {
 					reset = true;
 				}
 			});
-			if self.saved {
-				ui.colored_label(
-					design::palette(ui).positive,
-					crate::i18n::translate(if state.demo {
-						"server-profile-saved-preview"
-					} else {
-						"server-profile-saved"
-					}),
-				);
-			} else if dirty {
+			if dirty {
 				ui.weak(crate::i18n::translate("server-profile-unsaved-changes"));
 			}
 		});
@@ -563,13 +554,7 @@ fn form(
 	ui.add_space(8.0);
 	let mut theme = draft.values.theme_colors.is_some();
 	ui.add_enabled_ui(nitro || theme, |ui| {
-		if ui
-			.checkbox(
-				&mut theme,
-				crate::i18n::translate("server-profile-customize-theme"),
-			)
-			.changed()
-		{
+		if design::switch(ui, "server-profile-customize-theme", None, &mut theme).changed() {
 			draft.values.theme_colors = theme.then_some(
 				snapshot
 					.profile
@@ -601,10 +586,7 @@ pub(super) fn name_style_controls(
 	ui.add_space(10.0);
 	let mut enabled = value.is_some();
 	ui.add_enabled_ui(nitro || enabled, |ui| {
-		if ui
-			.checkbox(&mut enabled, crate::i18n::translate_if_key(label))
-			.changed()
-		{
+		if design::switch(ui, label, None, &mut enabled).changed() {
 			*value = enabled.then_some(model::ProfileNameStyle {
 				font: 11,
 				effect: 1,
@@ -725,13 +707,7 @@ fn text_override(
 	let heading = ui.label(design::eyebrow(ui, label, design::palette(ui).muted));
 	let mut inherit = value.is_none();
 	ui.add_enabled_ui(permissions.0 || (permissions.1 && value.is_some()), |ui| {
-		if ui
-			.checkbox(
-				&mut inherit,
-				crate::i18n::translate("server-profile-use-user-profile"),
-			)
-			.changed()
-		{
+		if design::switch(ui, "server-profile-use-user-profile", None, &mut inherit).changed() {
 			*value = (!inherit).then(|| fallback.chars().take(limit).collect());
 		}
 	});
@@ -855,13 +831,20 @@ fn preview(
 		design::card(ui, |ui| {
 			let (banner, _) = ui
 				.allocate_exact_size(egui::vec2(ui.available_width(), 96.0), egui::Sense::hover());
+			let banner_radius = design::inner_radius(design::RADIUS_OVERLAY, 8);
 			if let Some(texture) = texture(1) {
 				egui::Image::new(texture)
 					.fit_to_exact_size(banner.size())
-					.corner_radius(8)
+					.corner_radius(banner_radius)
 					.paint_at(ui, banner);
 			} else {
-				avatars.paint_banner(ui, &profile, banner, egui::CornerRadius::same(8), media.0);
+				avatars.paint_banner(
+					ui,
+					&profile,
+					banner,
+					egui::CornerRadius::same(banner_radius),
+					media.0,
+				);
 			}
 			ui.add_space(8.0);
 			if let Some(texture) = texture(0) {

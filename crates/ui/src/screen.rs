@@ -270,7 +270,9 @@ impl ScreenUi {
 			.selected_dimensions()
 			.is_none_or(|size| mode.dimensions(size).is_some());
 		let response = ui
-			.add_enabled_ui(allowed, |ui| segment(ui, label, self.resolution == mode))
+			.add_enabled_ui(allowed, |ui| {
+				crate::design::choice_chip(ui, self.resolution == mode, label)
+			})
 			.inner;
 		if response.clicked() {
 			self.resolution = mode;
@@ -354,9 +356,6 @@ impl ScreenUi {
 		};
 		let response =
 			crate::dialog::Dialog::new("screen-share-settings", crate::i18n::translate(title_key))
-				.subtitle(crate::i18n::translate(
-					"screen-show-choose-what-people-in-this-call-can-see",
-				))
 				.width(460.0)
 				.show(ctx, |d| {
 					// Keep the source and audio confirmation outside the scroller, above the actions.
@@ -466,17 +465,18 @@ impl ScreenUi {
 				)
 			});
 			if grouped {
-				for (group, label) in [
-					(SourceGroup::Applications, "screen-source-applications"),
-					(SourceGroup::Screens, "screen-source-screens"),
-				] {
-					if segment(
-						ui,
-						&crate::i18n::translate(label),
-						self.source_group == group,
-					)
-					.clicked() && self.source_group != group
-					{
+				let app_label = crate::i18n::translate("screen-source-applications");
+				let screen_label = crate::i18n::translate("screen-source-screens");
+				let selected = usize::from(self.source_group == SourceGroup::Screens);
+				if let Some(choice) =
+					crate::design::segmented(ui, &[&app_label, &screen_label], selected)
+				{
+					let group = if choice == 0 {
+						SourceGroup::Applications
+					} else {
+						SourceGroup::Screens
+					};
+					if self.source_group != group {
 						self.show_source_group(group);
 					}
 				}
@@ -514,16 +514,6 @@ impl ScreenUi {
 			crate::design::switch(ui, label, Some(description), &mut self.audio);
 		}
 		ui.add_space(4.0);
-		ui.add(
-			egui::Label::new(
-				egui::RichText::new(crate::i18n::translate(
-					"screen-body-your-call-microphone-keeps-its-current-settings",
-				))
-				.size(12.0)
-				.color(colors.muted),
-			)
-			.wrap(),
-		);
 		let quality = match self.resolution {
 			Resolution::Source => crate::i18n::translate("screen-body-source-resolution"),
 			Resolution::Preset(preset) => preset.label().to_owned(),
@@ -537,12 +527,11 @@ impl ScreenUi {
 		egui::CollapsingHeader::new(title)
 			.id_salt("screen-quality-options")
 			.show(ui, |ui| {
-				ui.add_space(14.0);
-				ui.label(crate::design::eyebrow(
-					ui,
-					crate::i18n::translate("screen-body-quality"),
-					colors.muted,
-				));
+				ui.add_space(10.0);
+				ui.label(
+					crate::design::medium(ui, "Resolution", crate::design::FONT_CAPTION)
+						.color(colors.muted),
+				);
 				ui.add_space(6.0);
 				ui.horizontal_wrapped(|ui| {
 					ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
@@ -565,56 +554,37 @@ impl ScreenUi {
 					}
 				});
 				ui.add_space(8.0);
-				ui.label(crate::design::eyebrow(
-					ui,
-					crate::i18n::translate("screen-body-frame-rate"),
-					colors.muted,
-				));
+				ui.label(
+					crate::design::medium(
+						ui,
+						crate::i18n::translate("screen-body-frame-rate"),
+						crate::design::FONT_CAPTION,
+					)
+					.color(colors.muted),
+				);
 				ui.add_space(6.0);
-				ui.horizontal_wrapped(|ui| {
-					ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-					for fps in [15, 30, 60] {
-						if segment(ui, &format!("{fps} fps"), self.fps == fps).clicked() {
-							self.fps = fps;
-						}
-					}
-				});
-				ui.add_space(4.0);
-				ui.add(
-					egui::Label::new(
-						egui::RichText::new(crate::i18n::translate(
-							"screen-body-quality-selection-does-not-require-nitro",
-						))
-						.size(12.0)
-						.color(colors.muted),
-					)
-					.wrap(),
-				);
-				ui.add_space(10.0);
+				let fps_options = [15, 30, 60];
+				let fps_selected = fps_options.iter().position(|&v| v == self.fps).unwrap_or(1);
+				if let Some(choice) =
+					crate::design::segmented(ui, &["15 fps", "30 fps", "60 fps"], fps_selected)
+				{
+					self.fps = fps_options[choice];
+				}
+				ui.add_space(6.0);
 				crate::design::hint(ui, "screen-adaptive-quality-hint");
-				ui.add(
-					egui::Label::new(
-						egui::RichText::new(crate::i18n::translate(
-							"screen-body-resolution-description",
-						))
-						.size(12.0)
-						.color(colors.muted),
-					)
-					.wrap(),
-				);
 			});
 		if !self.status.is_empty() {
 			ui.add_space(10.0);
 			egui::Frame::new()
 				.fill(colors.base)
-				.corner_radius(8)
+				.corner_radius(crate::design::RADIUS_CONTROL)
 				.inner_margin(egui::Margin::symmetric(12, 10))
 				.show(ui, |ui| {
 					ui.set_width(ui.available_width());
 					ui.add(
 						egui::Label::new(
 							egui::RichText::new(crate::i18n::translate_if_key(self.status))
-								.size(12.0)
+								.size(crate::design::FONT_CAPTION)
 								.color(colors.muted),
 						)
 						.wrap(),
@@ -628,9 +598,13 @@ impl ScreenUi {
 		let colors = crate::design::palette(ui);
 		let group = self.source_group;
 		if !self.sources.iter().any(|source| group.includes(source.id)) {
+			if self.status == "screen-source-status-loading" && self.sources.is_empty() {
+				crate::design::skeleton_rows(ui, 3, 48.0, false);
+				return;
+			}
 			egui::Frame::new()
 				.fill(colors.base)
-				.corner_radius(8)
+				.corner_radius(crate::design::RADIUS_CONTROL)
 				.inner_margin(egui::Margin::symmetric(12, 14))
 				.show(ui, |ui| {
 					ui.set_width(ui.available_width());
@@ -645,7 +619,7 @@ impl ScreenUi {
 									"screen-source-no-screens"
 								},
 							))
-							.size(13.0)
+							.size(crate::design::FONT_CAPTION)
 							.color(colors.muted),
 						)
 						.wrap(),
@@ -735,7 +709,7 @@ impl ScreenUi {
 					#[allow(unreachable_patterns)] // Portal may be absent outside Linux.
 					_ => crate::i18n::translate("screen-source-kind-portal"),
 				},
-				egui::FontId::proportional(11.0),
+				egui::FontId::proportional(crate::design::FONT_CAPTION),
 				colors.muted,
 			);
 			let total = name.size().y + kind.size().y;
@@ -792,49 +766,6 @@ fn screen_audio_opt_in_does_not_carry_to_system_audio() {
 		Some(AudioScope::System),
 		AudioScope::System
 	));
-}
-
-/// Compact segmented choice used by the quality and frame-rate rows.
-fn segment(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
-	let label = crate::i18n::translate_if_key(label);
-	let colors = crate::design::palette(ui);
-	let galley = ui.painter().layout_no_wrap(
-		label.to_owned(),
-		egui::FontId::new(13.0, crate::design::medium_family(ui.ctx())),
-		colors.text_strong,
-	);
-	let (rect, response) = ui.allocate_exact_size(
-		egui::vec2(galley.size().x + 24.0, 32.0),
-		egui::Sense::click(),
-	);
-	let fill = if selected {
-		colors.accent
-	} else if response.hovered() || response.has_focus() {
-		colors.hover
-	} else {
-		colors.base
-	};
-	ui.painter().rect_filled(rect, 8, fill);
-	crate::design::focus_outline(ui, &response, 8);
-	let color = if !ui.is_enabled() {
-		colors.muted
-	} else if selected {
-		colors.accent_text
-	} else {
-		colors.text
-	};
-	ui.painter().galley_with_override_text_color(
-		egui::pos2(
-			rect.center().x - galley.size().x * 0.5,
-			rect.center().y - galley.size().y * 0.5,
-		),
-		galley,
-		color,
-	);
-	response.widget_info(|| {
-		egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), selected, &label)
-	});
-	response
 }
 
 #[cfg(test)]

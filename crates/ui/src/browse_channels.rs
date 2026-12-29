@@ -150,7 +150,7 @@ impl Browser {
 		} else {
 			28.0
 		};
-		let width = (available.width() - margin * 2.0).clamp(120.0, 1000.0);
+		let width = (available.width() - margin * 2.0).clamp(120.0, 960.0);
 		let rect = egui::Rect::from_min_max(
 			egui::pos2(available.center().x - width * 0.5, available.top() + 20.0),
 			egui::pos2(
@@ -190,8 +190,7 @@ impl Browser {
 					};
 					ui.add(
 						egui::Label::new(
-							design::semibold(ui, i18n::translate(title_key), 24.0)
-								.color(colors.text_strong),
+							design::page_heading(ui, title_key, false).color(colors.text_strong),
 						)
 						.truncate(),
 					);
@@ -213,9 +212,12 @@ impl Browser {
 							&i18n::translate("browse-channels-more"),
 						);
 						egui::Popup::menu(&more).show(|ui| {
-							if ui
-								.button(i18n::translate("browse-channels-import-device"))
-								.clicked()
+							if design::compact_button(
+								ui,
+								&i18n::translate("browse-channels-import-device"),
+								design::ButtonKind::Neutral,
+							)
+							.clicked()
 							{
 								self.import = true;
 								ui.close();
@@ -265,13 +267,7 @@ impl Browser {
 				ui.add_space(4.0);
 				ui.separator();
 			}
-			let (slide_y, alpha) = design::destination_transition(
-				ui,
-				egui::Id::unique(("channels-roles-body", guild)),
-				egui::Id::unique(self.tab),
-			);
-			ui.multiply_opacity(alpha);
-			ui.add_space(8.0 + slide_y);
+			ui.add_space(8.0);
 			if self.tab == Tab::Customize && has_onboarding {
 				if onboarding.show_customize(ui, state, guild, avatars, commands) {
 					self.tab = Tab::Browse;
@@ -279,15 +275,6 @@ impl Browser {
 				}
 				return;
 			}
-			ui.add(
-				egui::Label::new(
-					RichText::new(i18n::translate("browse-channels-description"))
-						.size(14.0)
-						.color(colors.muted),
-				)
-				.wrap(),
-			);
-			ui.add_space(16.0);
 			let response = design::search_input(
 				ui,
 				("browse-channel-search", guild),
@@ -302,7 +289,7 @@ impl Browser {
 				self.anchor = None;
 				self.restore_offset = Some(0.0);
 			}
-			ui.add_space(10.0);
+			ui.add_space(8.0);
 			ui.horizontal_wrapped(|ui| {
 				ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
 				let before = (self.filter, self.muted_only);
@@ -332,32 +319,12 @@ impl Browser {
 						(Filter::Shown, "browse-channels-shown"),
 						(Filter::Hidden, "browse-channels-hidden"),
 					] {
-						if design::button(
-							ui,
-							key,
-							if self.filter == filter {
-								design::ButtonKind::Primary
-							} else {
-								design::ButtonKind::Outline
-							},
-						)
-						.clicked()
-						{
+						if design::choice_chip(ui, self.filter == filter, key).clicked() {
 							self.filter = filter;
 						}
 					}
 				}
-				if design::button(
-					ui,
-					"browse-channels-muted",
-					if self.muted_only {
-						design::ButtonKind::Primary
-					} else {
-						design::ButtonKind::Outline
-					},
-				)
-				.clicked()
-				{
+				if design::choice_chip(ui, self.muted_only, "browse-channels-muted").clicked() {
 					self.muted_only = !self.muted_only;
 				}
 				if before != (self.filter, self.muted_only) {
@@ -365,58 +332,36 @@ impl Browser {
 					self.restore_offset = Some(0.0);
 				}
 			});
-			ui.add_space(12.0);
-			egui::Frame::new()
-				.fill(colors.raised)
-				.stroke(egui::Stroke::new(1.0, colors.border))
-				.corner_radius(design::RADIUS_CONTROL)
-				.inner_margin(egui::Margin::symmetric(12, 10))
-				.show(ui, |ui| {
-					ui.set_width(ui.available_width());
-					// The page's two independent switches need a visible unchecked state.
-					ui.visuals_mut().widgets.inactive.bg_stroke =
-						egui::Stroke::new(1.0, colors.muted);
-					ui.horizontal_wrapped(|ui| {
-						let mut all = state.personally_shows_all_channels(guild);
-						let enabled = state.personal_channel_controls_available(guild);
-						if ui
-							.add_enabled(
-								enabled,
-								egui::Checkbox::new(
-									&mut all,
-									i18n::translate("browse-channels-show-all"),
-								),
-							)
-							.changed()
-						{
-							action = state.personal_show_all_change(guild, all);
-						}
-						ui.add_space(16.0);
-						let mut muted = state.hides_muted_channels(guild) == Some(true);
-						if ui
-							.add_enabled(
-								enabled && state.hides_muted_channels(guild).is_some(),
-								egui::Checkbox::new(
-									&mut muted,
-									i18n::translate("browse-channels-hide-muted"),
-								),
-							)
-							.changed()
-						{
-							action = Some(Action::HideMuted(muted));
-						}
-					});
-					if state.hides_muted_channels(guild).is_none() {
-						ui.small(i18n::translate("browse-channels-muted-unavailable"));
+			ui.add_space(8.0);
+			let mut all = state.personally_shows_all_channels(guild);
+			let enabled = state.personal_channel_controls_available(guild);
+			ui.add_enabled_ui(enabled, |ui| {
+				if design::switch(ui, "browse-channels-show-all", None, &mut all).changed() {
+					action = state.personal_show_all_change(guild, all);
+				}
+			});
+			let mut muted = state.hides_muted_channels(guild) == Some(true);
+			ui.add_enabled_ui(
+				enabled && state.hides_muted_channels(guild).is_some(),
+				|ui| {
+					if design::switch(ui, "browse-channels-hide-muted", None, &mut muted).changed()
+					{
+						action = Some(Action::HideMuted(muted));
 					}
-					if state.personally_shows_all_channels(guild) {
-						ui.label(
-							RichText::new(i18n::translate("browse-channels-showing-all"))
-								.size(12.0)
-								.color(colors.muted),
-						);
-					}
-				});
+				},
+			);
+			if state.hides_muted_channels(guild).is_none() {
+				ui.small(i18n::translate("browse-channels-muted-unavailable"));
+			}
+			if state.personally_shows_all_channels(guild) {
+				ui.label(
+					RichText::new(i18n::translate("browse-channels-showing-all"))
+						.size(design::FONT_CAPTION)
+						.color(colors.muted),
+				);
+			}
+			ui.add_space(4.0);
+			ui.separator();
 			preference_feedback(ui, state, guild, None, commands);
 			if let Some(error) = self.edit_error {
 				ui.add_space(6.0);
@@ -441,41 +386,19 @@ impl Browser {
 			}
 			if self.import {
 				ui.add_space(8.0);
-				egui::Frame::new()
-					.fill(colors.raised)
-					.stroke(egui::Stroke::new(1.0, colors.border))
-					.corner_radius(design::RADIUS_CONTROL)
-					.inner_margin(egui::Margin::same(12))
-					.show(ui, |ui| {
-						ui.set_width(ui.available_width());
-						ui.label(i18n::translate("browse-channels-import-confirm"));
-						ui.add_space(6.0);
-						ui.horizontal(|ui| {
-							if design::compact_button_enabled(
-								ui,
-								state.personal_channel_controls_available(guild),
-								"browse-channels-import-favorites",
-								design::ButtonKind::Primary,
-							)
-							.clicked()
-							{
-								action = state.personal_import_favorites(
-									guild,
-									view.ids(model::Shortcut::Favorite),
-								);
-								self.import = false;
-							}
-							if design::compact_button(
-								ui,
-								"channel-menu-show-cancel",
-								design::ButtonKind::Neutral,
-							)
-							.clicked()
-							{
-								self.import = false;
-							}
-						});
-					});
+				if let Some(confirmed) = design::inline_confirm(
+					ui,
+					"browse-channels-import-confirm",
+					"browse-channels-import-favorites",
+					"channel-menu-show-cancel",
+					false,
+				) {
+					if confirmed && state.personal_channel_controls_available(guild) {
+						action = state
+							.personal_import_favorites(guild, view.ids(model::Shortcut::Favorite));
+					}
+					self.import = false;
+				}
 			}
 			ui.add_space(12.0);
 			self.prepare_rows(state, guild, show_locked);
@@ -1457,7 +1380,7 @@ mod tests {
 		let labels = h.open_menu(&ctx);
 		let position = labels
 			.iter()
-			.find(|(label, _)| label == "Hide Channel")
+			.find(|(label, _)| label == "Hide channel")
 			.unwrap()
 			.1
 			.center();
@@ -1483,7 +1406,7 @@ mod tests {
 		let labels = h.open_menu(&ctx);
 		let position = labels
 			.iter()
-			.find(|(label, _)| label == "Hide Channel")
+			.find(|(label, _)| label == "Hide channel")
 			.unwrap()
 			.1
 			.center();
@@ -1767,7 +1690,7 @@ mod tests {
 				};
 				let muted = find("Muted");
 				let visible = find("Visible while open");
-				let hidden = find("Hide Muted Channels is on");
+				let hidden = find("Hide muted channels is on");
 				let next = find(&h.state.channel(Id(21)).unwrap().name);
 				assert!(
 					muted.bottom() <= visible.top()
@@ -2189,10 +2112,10 @@ mod tests {
 				h.frame_size(&ctx, vec![], size);
 				let labels = h.frame_size(&ctx, vec![], size);
 				for text in [
-					"Browse Channels",
-					"Show All Channels",
-					"Hide Muted Channels",
-					"Not In My Channel List",
+					"Browse channels",
+					"Show all channels",
+					"Hide muted channels",
+					"Not in my channel list",
 				] {
 					let rect = labels
 						.iter()

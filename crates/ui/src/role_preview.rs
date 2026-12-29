@@ -189,15 +189,21 @@ impl Preview {
 								continue;
 							};
 							let visible = row.bits.is_some_and(|bits| bits & p::VIEW_CHANNEL != 0);
+							let colors = crate::design::palette(ui);
 							ui.horizontal(|ui| {
 								ui.set_min_height(row_height);
-								ui.label(if visible {
-									"✓"
+								if visible {
+									crate::icons::inline(
+										ui,
+										crate::icons::Icon::Check,
+										14.0,
+										colors.positive,
+									);
 								} else if row.bits.is_some() {
-									"—"
+									ui.label(egui::RichText::new("—").color(colors.muted));
 								} else {
-									"?"
-								});
+									ui.label(egui::RichText::new("?").color(colors.muted));
+								}
 								if ui
 									.add(
 										egui::Button::selectable(
@@ -237,6 +243,7 @@ impl Preview {
 						|channel| channel.name.clone(),
 					));
 					if let Some((_, Some(result))) = &self.detail {
+						let colors = crate::design::palette(ui);
 						ui.horizontal_wrapped(|ui| {
 							for (bit, key) in [
 								(p::VIEW_CHANNEL, "role-preview-perm-view-channel"),
@@ -246,11 +253,20 @@ impl Preview {
 								(p::SPEAK, "role-preview-perm-speak"),
 								(p::MANAGE_CHANNELS, "role-preview-perm-manage-channel"),
 							] {
-								ui.label(format!(
-									"{} {}",
-									if result.bits & bit != 0 { "✓" } else { "—" },
-									crate::i18n::translate(key)
-								));
+								ui.horizontal(|ui| {
+									ui.spacing_mut().item_spacing.x = 4.0;
+									if result.bits & bit != 0 {
+										crate::icons::inline(
+											ui,
+											crate::icons::Icon::Check,
+											13.0,
+											colors.positive,
+										);
+									} else {
+										ui.label(egui::RichText::new("—").color(colors.muted));
+									}
+									ui.label(crate::i18n::translate(key));
+								});
 							}
 						});
 						explanation(ui, result);

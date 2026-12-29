@@ -22,7 +22,7 @@ impl Form {
 		self.confirm_remove = false;
 	}
 	pub(crate) fn overlay_open(&self) -> bool {
-		self.confirm_remove
+		false
 	}
 	fn queue_save(&mut self, endpoint: &str) {
 		self.request = Some(Request {
@@ -33,71 +33,78 @@ impl Form {
 
 	pub fn show(&mut self, ui: &mut egui::Ui, endpoint: &str, manual: bool) {
 		ui.collapsing(crate::i18n::translate("proxy-auth-heading"), |ui| {
-			ui.label(crate::i18n::translate("proxy-auth-description"));
-			ui.add_enabled_ui(manual && !self.busy, |ui| {
-				if url::Url::parse(endpoint).is_ok_and(|url| url.scheme() == "http") {
-					ui.label(crate::i18n::translate("proxy-auth-http-warning"));
-				}
-				credential_input(
-					ui,
-					&crate::i18n::translate("proxy-auth-username"),
-					&mut self.username,
-					false,
-					256,
-				);
-				credential_input(
-					ui,
-					&crate::i18n::translate("proxy-auth-password"),
-					&mut self.password,
-					true,
-					1024,
-				);
-				ui.horizontal(|ui| {
-					if design::button(ui, "proxy-auth-save", design::ButtonKind::Primary).clicked()
-					{
-						self.queue_save(endpoint);
+			design::card(ui, |ui| {
+				design::hint(ui, &crate::i18n::translate("proxy-auth-description"));
+				ui.add_space(6.0);
+				ui.add_enabled_ui(manual && !self.busy, |ui| {
+					if url::Url::parse(endpoint).is_ok_and(|url| url.scheme() == "http") {
+						design::notice(
+							ui,
+							design::Level::Warning,
+							&crate::i18n::translate("proxy-auth-http-warning"),
+						);
+						ui.add_space(6.0);
 					}
-					if design::button(ui, "proxy-auth-remove", design::ButtonKind::Danger).clicked()
-					{
-						self.confirm_remove = true;
-					}
+					credential_input(
+						ui,
+						&crate::i18n::translate("proxy-auth-username"),
+						&mut self.username,
+						false,
+						256,
+					);
+					ui.add_space(6.0);
+					credential_input(
+						ui,
+						&crate::i18n::translate("proxy-auth-password"),
+						&mut self.password,
+						true,
+						1024,
+					);
+					ui.add_space(8.0);
+					ui.horizontal_wrapped(|ui| {
+						if design::button(ui, "proxy-auth-save", design::ButtonKind::Primary)
+							.clicked()
+						{
+							self.queue_save(endpoint);
+						}
+						if design::button(ui, "proxy-auth-remove", design::ButtonKind::Danger)
+							.clicked()
+						{
+							self.confirm_remove = true;
+						}
+					});
 				});
-			});
-			if !manual {
-				ui.label(crate::i18n::translate("proxy-auth-url-mode-required"));
-			}
-			if !self.status.is_empty() {
-				ui.label(crate::i18n::translate_if_key(&self.status));
-			}
-		});
-		if self.confirm_remove {
-			if !manual {
-				self.confirm_remove = false;
-			} else {
-				match crate::dialog::Confirm::new(
-					"confirm-remove-proxy-credentials",
-					"proxy-auth-remove-confirm-title",
-					"proxy-auth-remove-confirm-message",
-				)
-				.danger()
-				.confirm_label("proxy-auth-remove-confirm-action")
-				.enabled(!self.busy)
-				.show(ui.ctx())
-				{
-					Some(crate::dialog::Choice::Confirmed) => {
-						self.clear_draft();
-						self.request = Some(Request {
-							endpoint: endpoint.into(),
-							credentials: None,
-						});
+				if !manual {
+					self.confirm_remove = false;
+					ui.add_space(4.0);
+					design::hint(ui, &crate::i18n::translate("proxy-auth-url-mode-required"));
+				} else if self.confirm_remove {
+					ui.add_space(6.0);
+					if let Some(confirmed) = crate::server_settings::inline_confirm_gated(
+						ui,
+						!self.busy,
+						"proxy-auth-remove-confirm-message",
+						"proxy-auth-remove-confirm-action",
+						"dialog-module-cancel",
+						true,
+					) {
+						if confirmed && !self.busy {
+							self.clear_draft();
+							self.request = Some(Request {
+								endpoint: endpoint.into(),
+								credentials: None,
+							});
+						} else if !confirmed {
+							self.confirm_remove = false;
+						}
 					}
-					Some(crate::dialog::Choice::Cancelled) => {
-						self.confirm_remove = false;
-					}
-					None => {}
 				}
-			}
-		}
+				if !self.status.is_empty() {
+					ui.add_space(4.0);
+					design::hint(ui, &crate::i18n::translate_if_key(&self.status));
+				}
+			});
+		});
 	}
 }
 
@@ -109,17 +116,21 @@ fn credential_input(
 	limit: usize,
 ) -> egui::Id {
 	let label = ui.label(label);
-	let mut edit = egui::TextEdit::singleline(&mut **value)
-		.align(egui::Align2::LEFT_CENTER)
-		.id_salt(("host-proxy-credential", password))
-		.password(password)
-		.char_limit(limit)
-		.show(ui);
+	let response = design::input(
+		ui,
+		egui::TextEdit::singleline(&mut **value)
+			.align(egui::Align2::LEFT_CENTER)
+			.id_salt(("host-proxy-credential", password))
+			.password(password)
+			.char_limit(limit),
+	);
+	let id = response.id;
 	// Password masking still records raw text in egui's persistent undo history.
-	edit.state.clear_undoer();
-	edit.state.store(ui.ctx(), edit.response.id);
-	let id = edit.response.id;
-	edit.response.response.labelled_by(label.id);
+	if let Some(mut state) = egui::text_edit::TextEditState::load(ui.ctx(), id) {
+		state.clear_undoer();
+		state.store(ui.ctx(), id);
+	}
+	response.labelled_by(label.id);
 	id
 }
 #[cfg(test)]

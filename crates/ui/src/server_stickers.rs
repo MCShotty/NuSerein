@@ -145,7 +145,11 @@ impl StickersUi {
 								design::button(
 									ui,
 									"server-stickers-show-upload-sticker",
-									design::ButtonKind::Primary,
+									if self.upload.is_none() {
+										design::ButtonKind::Primary
+									} else {
+										design::ButtonKind::Outline
+									},
 								)
 							},
 						)
@@ -158,12 +162,13 @@ impl StickersUi {
 		);
 		if let Some(error) = state.server_admin.error.or(self.error) {
 			design::notice(ui, design::Level::Error, error);
-			if ui
-				.add_enabled(
-					!state.server_admin.pending,
-					egui::Button::new(crate::i18n::translate("server-stickers-show-reload")),
-				)
-				.clicked() && let Some(command) =
+			if design::button_enabled(
+				ui,
+				!state.server_admin.pending,
+				"server-stickers-show-reload",
+				design::ButtonKind::Outline,
+			)
+			.clicked() && let Some(command) =
 				state.request_server_admin(guild, Action::LoadStickers)
 			{
 				commands.push(command);
@@ -205,7 +210,8 @@ impl StickersUi {
 					);
 					ui.vertical(|ui| {
 						crate::dialog::label(ui, "server-stickers-show-name");
-						ui.add(
+						design::input(
+							ui,
 							egui::TextEdit::singleline(&mut upload.name)
 								.align(egui::Align2::LEFT_CENTER)
 								.char_limit(30),
@@ -222,7 +228,8 @@ impl StickersUi {
 							{
 								upload.tags = emoji;
 							}
-							ui.add(
+							design::input(
+								ui,
 								egui::TextEdit::singleline(&mut upload.tags)
 									.align(egui::Align2::LEFT_CENTER)
 									.hint_text(crate::i18n::translate(
@@ -234,7 +241,8 @@ impl StickersUi {
 					});
 				});
 				crate::dialog::label(ui, "server-stickers-show-description-optional");
-				ui.add(
+				design::input(
+					ui,
 					egui::TextEdit::singleline(&mut upload.description)
 						.align(egui::Align2::LEFT_CENTER)
 						.char_limit(100),
@@ -474,7 +482,7 @@ impl StickersUi {
 					..
 				} => {
 					let label = crate::dialog::label(ui, "server-stickers-dialog-name");
-					crate::dialog::input(
+					design::input(
 						ui,
 						egui::TextEdit::singleline(name)
 							.align(egui::Align2::LEFT_CENTER)
@@ -484,7 +492,7 @@ impl StickersUi {
 					ui.add_space(12.0);
 					let label =
 						crate::dialog::label(ui, "server-stickers-dialog-description-optional");
-					crate::dialog::input(
+					design::input(
 						ui,
 						egui::TextEdit::singleline(description)
 							.align(egui::Align2::LEFT_CENTER)
@@ -503,7 +511,7 @@ impl StickersUi {
 						{
 							*tags = emoji;
 						}
-						crate::dialog::input(
+						design::input(
 							ui,
 							egui::TextEdit::singleline(tags)
 								.align(egui::Align2::LEFT_CENTER)

@@ -245,7 +245,7 @@ archives-active-threads = アクティブなスレッド
 # Context: show
 archives-show-active-threads-come-from-the-session-older-threads-load-25 = アクティブなスレッドはセッションから取得されます。古いスレッドは一度に 25 個ロードされます。開くと、参加せずにメッセージが読み込まれます。
 # Context: show
-archives-show-archives-active-threads = アクティブなスレッドをアーカイブする
+archives-show-archives-active-threads = アクティブなスレッド
 # Context: show
 archives-show-archives-are-unavailable-while-disconnected-or-without-channel-access = 接続されていないとき、またはチャンネルにアクセスできないときは、アーカイブは利用できません。
 # Context: show
@@ -279,7 +279,7 @@ archives-thread-card-started-by = によって開始されました
 # Context: download_button
 attachments-download-button-a-download-is-already-active = ダウンロードはすでにアクティブです
 # Context: download_button
-attachments-download-button-choose-where-to-save-this-file-up-to-100-mib = このファイルを保存する場所を選択してください · 最大 100 MiB
+attachments-download-button-choose-where-to-save-this-file-up-to-100-mib = このファイルを保存する場所を選択してください · 最大 100 MB
 # Context: download_button
 attachments-download-button-download = ダウンロード
 # Context: download_button
@@ -755,7 +755,7 @@ design-account-row-with-remove-forget-this-account-on-this-device = このデバ
 # Context: color_edit
 design-color-edit-hex-color-rrggbb-click-to-type-or-paste = 16 進カラー: #RRGGBB。クリックして入力または貼り付けます。
 # Context: save_bar
-design-save-bar-careful-you-have-unsaved-changes = 注意してください。保存されていない変更があります。
+design-save-bar-careful-you-have-unsaved-changes = 保存されていない変更があります
 design-save-bar-save-changes = 変更を保存
 design-save-bar-reset = リセット
 
@@ -1038,7 +1038,7 @@ fonts-show-reset = リセット
 # Context: show
 fonts-show-the-quick-brown-fox-jumps-over-the-lazy-dog-0123456789 = 素早い茶色のキツネが怠惰な犬を飛び越えます。 0123456789
 # Context: show
-fonts-show-ttf-or-otf-up-to-32-mib-saved-on-this = TTF または OTF、最大 32 MiB。このデバイスに保存されます。コードは等幅フォントを維持します。
+fonts-show-ttf-or-otf-up-to-32-mib-saved-on-this = TTF または OTF、最大 32 MB。このデバイスに保存されます。コードは等幅フォントを維持します。
 # Context: show
 fonts-show-typography = タイポグラフィ
 
@@ -1420,7 +1420,7 @@ guild-folders-server-folders-move-up = 上に移動
 # Context: server_folders
 guild-folders-server-folders-name-this-folder-and-pick-the-colour-shown-on-the = このフォルダーに名前を付け、サーバー レールに表示されている色を選択します。
 # Context: server_folders
-guild-folders-server-folders-refresh-folders-from-discord = Discordからフォルダーを更新する
+guild-folders-server-folders-refresh-folders-from-discord = フォルダーを更新
 # Context: server_folders
 guild-folders-server-folders-retry = リトライ
 # Context: server_folders
@@ -2798,7 +2798,7 @@ server-integrations-app-service = サービス
 # Context: app
 server-integrations-app-this-integration-is-no-longer-available = この統合は利用できなくなりました。
 # Context: copy_button
-server-integrations-copy-button-copied = コピーしました！
+server-integrations-copy-button-copied = コピーしました
 # Context: copy_button
 server-integrations-copy-button-copy-webhook-url = Webhook URLをコピー
 # Context: editor
@@ -2954,7 +2954,7 @@ server-invite-uses-label-no-limit = 制限なし
 # Context: show
 server-invites-show-active-invite-links = アクティブな招待リンク
 # Context: show
-server-invites-show-copied = コピーしました！
+server-invites-show-copied = コピーしました
 # Context: show
 server-invites-show-copy-invite-link = 招待リンクをコピーする
 # Context: show
@@ -3048,9 +3048,9 @@ server-roles-display-second-gradient-color = 2番目のグラデーションカ�
 # Context: display
 server-roles-display-this-is-how-members-with-this-role-appear = この役割を持つメンバーが登場します。
 # Context: display
-server-roles-display-upload-an-image-under-256-kib-or-choose-a-unicode = 256 KiB 未満の画像をアップロードするか、Unicode 絵文字を選択してください。少なくとも 64×64 ピクセルをお勧めします。
+server-roles-display-upload-an-image-under-256-kib-or-choose-a-unicode = 256 KB 未満の画像をアップロードするか、Unicode 絵文字を選択してください。少なくとも 64×64 ピクセルをお勧めします。
 # Context: editor
-server-roles-editor-back-to-roles = ← 役割に戻る
+server-roles-editor-back-to-roles = 役割に戻る
 # Context: editor
 server-roles-editor-choose-role = 役割の選択
 # Context: editor
@@ -3115,7 +3115,7 @@ server-roles-members-search-members = メンバーを検索する
 # Context: members
 server-roles-members-showing = 表示中
 # Context: navigation
-server-roles-navigation-back = ← 戻る
+server-roles-navigation-back = 戻る
 # Context: navigation
 server-roles-navigation-create-role = ロールの作成
 # Context: permissions
@@ -3381,7 +3381,7 @@ server-stickers-show-description-optional = 説明 (オプション)
 # Context: show
 server-stickers-show-edit = 編集
 # Context: show
-server-stickers-show-for-example = 例: 🐀
+server-stickers-show-for-example = 例: :rat:
 # Context: show
 server-stickers-show-loading = 読み込み中…
 # Context: show
@@ -3477,7 +3477,7 @@ settings-activity-status-request-failed = 設定の変更をリクエストで�
 # Context: activity_settings
 settings-activity-current-game = 現在のゲーム
 # Context: activity_settings
-settings-activity-now-playing = プレイ中!
+settings-activity-now-playing = プレイ中
 # Context: activity_settings
 settings-activity-stop-detecting-current = このゲームではありませんか?検出を停止します。
 # Context: activity_settings
@@ -3489,7 +3489,7 @@ settings-activity-turn-on-sharing = ゲームを検出するには、上の「�
 # Context: activity_settings
 settings-activity-not-seeing-your-game = ゲームが見つかりませんか?
 # Context: activity_settings
-settings-activity-add-it = 追加しましょう!
+settings-activity-add-it = 追加しましょう
 # Context: activity_settings
 settings-activity-added-games = 追加済みのゲーム
 # Context: activity_settings
@@ -3725,7 +3725,7 @@ theme-editor-cover-card-choose-cover = カバーを選択してください
 # Context: cover_card
 theme-editor-cover-card-custom-cover = カスタムカバー
 # Context: cover_card
-theme-editor-cover-card-png-or-jpeg-up-to-2-mib-this-image-does = PNG または JPEG、最大 2 MiB。この画像はチャットの背景を変更しません。
+theme-editor-cover-card-png-or-jpeg-up-to-2-mib-this-image-does = PNG または JPEG、最大 2 MB。この画像はチャットの背景を変更しません。
 # Context: cover_card
 theme-editor-cover-card-remove = 取り除く
 # Context: cover_card
@@ -3751,7 +3751,7 @@ theme-editor-image-card-no-image-selected = 画像が選択されていません
 # Context: image_card
 theme-editor-image-card-pixels = ピクセル
 # Context: image_card
-theme-editor-image-card-png-or-jpeg-up-to-2-mib = PNG または JPEG、最大 2 MiB
+theme-editor-image-card-png-or-jpeg-up-to-2-mib = PNG または JPEG、最大 2 MB
 # Context: image_card
 theme-editor-image-card-remove = 取り除く
 # Context: image_card
@@ -3965,7 +3965,7 @@ timeline-show-with-scroll-display-limited-copy-message-for-the-full-text = 表�
 # Context: show_with_scroll
 timeline-show-with-scroll-edited = (編集済み)
 # Context: show_with_scroll
-timeline-show-with-scroll-forwarded = ↪ 転送されました
+timeline-show-with-scroll-forwarded = 転送されました
 # Context: show_with_scroll
 # Context: show_with_scroll
 timeline-show-with-scroll-history-is-not-available-yet-use-reload-to-try-again = 履歴はまだ利用できません。リロードを使用して再試行してください。
@@ -3978,7 +3978,7 @@ timeline-show-with-scroll-message-history-is-unavailable-with-current-permission
 # Context: show_with_scroll
 timeline-show-with-scroll-no-messages-yet-start-the-conversation-below = まだメッセージはありません。以下で会話を始めてください。
 # Context: show_with_scroll
-timeline-show-with-scroll-only-you-can-see-this = これはあなただけが見ることができます •
+timeline-show-with-scroll-only-you-can-see-this = これはあなただけが見ることができます ·
 # Context: show_with_scroll
 timeline-show-with-scroll-open-in-discord = Discordで開く
 # Context: show_with_scroll
@@ -4462,7 +4462,7 @@ pending-status-sending = 送信中…
 pending-status-unknown = 配信状況不明
 pending-status-not-sent = 未送信
 pending-status-sent = 送信済み
-profiles-friend-action-remove = フレンド ✓ · クリックして削除
+profiles-friend-action-remove = フレンド
 profiles-friend-action-accept = フレンド申請を承認
 profiles-friend-action-sent = フレンド申請を送信済み
 profiles-friend-action-loading = フレンド状態を読み込み中…
@@ -4565,7 +4565,7 @@ server-settings-page-safety = 安全設定
 
 server-settings-nav-title = サーバー設定
 
-server-settings-safety-subtitle = このサーバーでチャットできる人と、Discordが不適切なコンテンツをスキャンするメディアを決めます。
+server-settings-safety-subtitle = インシデント対応、認証ルール、コンテンツフィルターでサーバーを保護します。
 
 server-settings-safety-community-note = コミュニティサーバーでは、認証レベルを「低」以上にし、すべてのメンバーのメディアをスキャンする必要があります。
 
@@ -5180,11 +5180,11 @@ attachments-viewer-loading-image = 画像の読み込み中
 attachments-viewer-full-quality-unavailable = 完全な品質は利用できません
 attachments-viewer-view-image = 画像を見る { $name }
 attachments-viewer-enlarge-image = 画像を拡大する
-attachments-viewer-previous = 前へ (←)
-attachments-viewer-next = 次へ(→)
+attachments-viewer-previous = 前へ
+attachments-viewer-next = 次へ
 video-provider-fullscreen = フルスクリーン
 video-provider-exit-fullscreen = 全画面表示を終了する
-conversation-unsupported-type = サポートされていないメッセージ タイプ { $kind } · プレビューは利用できません
+conversation-unsupported-type = サポートされていないメッセージ · プレビューは利用できません
 conversation-poll-unavailable = 投票・プレビューは利用できません
 conversation-sticker-unavailable = ステッカー・プレビュー不可
 conversation-components-unavailable = コンポーネント · プレビューは利用できません
@@ -5546,9 +5546,9 @@ voice-fullscreen-exit-hint = 全画面表示を終了 (Esc)
 
 # Explicit background refresh.
 force-sync-settings-title = Discordデータを同期
-force-sync-title = 強制同期
+force-sync-title = Discordのデータを同期
 force-sync-account = アカウント全体を同期
-force-sync-server = このサーバーを強制同期
+force-sync-server = サーバーデータを同期
 force-sync-view-progress = 同期状況を表示
 force-sync-scope-account = アカウント全体
 force-sync-scope-server = 選択したサーバー

@@ -1,5 +1,5 @@
 //! One bounded role draft backed by the existing server administration request lane.
-use crate::{avatars::Avatars, design, dialog, emoji_picker::Picker, icons};
+use crate::{avatars::Avatars, design, emoji_picker::Picker, icons};
 use client_core::{Command, State};
 use egui::{Color32, RichText};
 use model::{
@@ -104,7 +104,7 @@ impl RolesUi {
 		self.role_preview.active()
 	}
 	pub fn overlay_open(&self) -> bool {
-		self.preview_open() || self.delete.is_some() || self.switch_to.is_some()
+		self.preview_open()
 	}
 	pub fn overlays(&mut self, ctx: &egui::Context, state: &State) {
 		self.role_preview.show(ctx, state);
@@ -622,20 +622,12 @@ impl RolesUi {
 				));
 			});
 		}
+		self.confirmations(ui, state, guild, commands);
 		if self.selected.is_some() {
-			let width = ui.available_width().min(600.0);
-			ui.allocate_ui_with_layout(
-				egui::vec2(width, 0.0),
-				egui::Layout::top_down(egui::Align::Min),
-				|ui| {
-					ui.set_width(width);
-					self.editor(ui, state, guild, avatars, commands);
-				},
-			);
+			self.editor(ui, state, guild, avatars, commands);
 		} else {
 			self.list(ui, state, guild, commands);
 		}
-		self.confirmations(ui.ctx(), state, guild, commands);
 	}
 	fn list(
 		&mut self,
@@ -667,21 +659,34 @@ impl RolesUi {
 		};
 		let query = self.search.to_lowercase();
 		let count = catalog.items.iter().filter(|role| role.id != guild).count();
+		let count_w = (width * 0.48 - 116.0).max(48.0);
 		ui.horizontal(|ui| {
 			fixed_label(
 				ui,
 				&format!(
-					"{} — {count}",
-					crate::i18n::translate("server-roles-list-roles-2")
+					"{} · {count}",
+					crate::server_settings::sentence_case(&crate::i18n::translate(
+						"server-roles-list-roles-2"
+					))
 				),
 				width * 0.52,
 				true,
 			);
-			fixed_label(
-				ui,
-				&crate::i18n::translate("server-roles-list-members"),
-				(width * 0.48 - 108.0).max(48.0),
-				true,
+			ui.allocate_ui_with_layout(
+				egui::vec2(count_w, 36.0),
+				egui::Layout::right_to_left(egui::Align::Center),
+				|ui| {
+					ui.label(
+						design::semibold(
+							ui,
+							crate::server_settings::sentence_case(&crate::i18n::translate(
+								"server-roles-list-members",
+							)),
+							design::FONT_BODY,
+						)
+						.color(colors.muted),
+					);
+				},
 			);
 		});
 		ui.separator();
@@ -706,6 +711,16 @@ impl RolesUi {
 						if is_dragged {
 							ui.set_opacity(0.45);
 						}
+						let row_rect =
+							egui::Rect::from_min_size(ui.cursor().min, egui::vec2(width, 58.0));
+						let row_hot = ui.rect_contains_pointer(row_rect);
+						if row_hot {
+							ui.painter().rect_filled(
+								row_rect,
+								design::RADIUS_CONTROL,
+								design::row_highlight(ui, colors.hover, 1.0),
+							);
+						}
 						ui.horizontal(|ui| {
 							let color = if role.colors.primary == 0 {
 								colors.muted
@@ -721,11 +736,12 @@ impl RolesUi {
 									egui::Sense::click()
 								},
 							);
+							design::focus_outline(ui, &response, design::RADIUS_CONTROL);
 							let grip_offset = if can_drag {
 								paint_drag_grip(
 									ui.painter(),
 									rect.left_center() + egui::vec2(6.0, 0.0),
-									if response.hovered() || is_dragged {
+									if response.hovered() || row_hot || is_dragged {
 										colors.text
 									} else {
 										colors.muted.gamma_multiply(0.6)
@@ -738,7 +754,7 @@ impl RolesUi {
 							let name = crate::role_names::galley(
 								ui,
 								&role.name,
-								egui::FontId::proportional(16.0),
+								egui::FontId::proportional(design::FONT_CHAT),
 								Some(role.colors),
 								colors.chat,
 								colors.text,
@@ -779,15 +795,21 @@ impl RolesUi {
 									role: role.id,
 								});
 							}
-							fixed_label(
+							let count_w = (width * 0.48 - 116.0).max(48.0);
+							if design::numeric_cell(
 								ui,
-								&role.member_count.map_or_else(
+								count_w,
+								role.member_count.map_or_else(
 									|| crate::i18n::translate("server-roles-list-unknown"),
 									|count| count.to_string(),
 								),
-								(width * 0.48 - 116.0).max(48.0),
-								false,
-							);
+								colors.muted,
+							)
+							.interact(egui::Sense::click())
+							.clicked()
+							{
+								self.switch(Some(role.id), guild);
+							}
 							if boxed_icon(ui, icons::Icon::Pencil, "server-roles-list-edit-role-2")
 								.clicked()
 							{
@@ -795,92 +817,105 @@ impl RolesUi {
 							}
 							let menu =
 								boxed_icon(ui, icons::Icon::More, "server-roles-list-role-actions");
-							egui::Popup::menu(&menu).show(|ui| {
-								if state.guild_permission(guild, p::ADMINISTRATOR)
-									&& ui
-										.button(crate::i18n::translate(
+							egui::Popup::menu(&menu)
+								.frame(crate::server_menu::popup_frame(ui.ctx()))
+								.show(|ui| {
+									ui.set_min_width(180.0);
+									if state.guild_permission(guild, p::ADMINISTRATOR)
+										&& crate::server_menu::plain_menu_row(
+											ui,
 											"server-roles-list-view-as-role",
-										))
-										.clicked()
-								{
-									self.preview_as_role(state, guild, role.id);
-									ui.close();
-								}
-								if !role.managed
-									&& state.can_create_guild_role(guild)
-									&& ui
-										.button(crate::i18n::translate(
-											"server-roles-list-duplicate-role",
-										))
-										.clicked()
-								{
-									let base: String = role.name.chars().take(95).collect();
-									let name = crate::i18n::translate_args(
-										"server-roles-duplicate-name",
-										&[("name", &base)],
-									)
-									.replace(['\u{2068}', '\u{2069}'], "");
-									action = Some(Action::Create(Edit {
-										name: Some(name),
-										colors: Some(role.colors),
-										permissions: Some(role.permissions),
-										permission_mask: role.permissions,
-										hoist: Some(role.hoist),
-										mentionable: Some(role.mentionable),
-										unicode_emoji: role
-											.unicode_emoji
-											.clone()
-											.map_or(Patch::Absent, Patch::Value),
-										..Edit::default()
-									}));
-									ui.close();
-								}
-
-								if ui
-									.button(crate::i18n::translate("server-roles-list-edit-role-2"))
-									.clicked()
-								{
-									self.switch(Some(role.id), guild);
-									ui.close();
-								}
-								if state.can_move_guild_role(guild, role.id, role.position + 1)
-									&& ui
-										.button(crate::i18n::translate("server-roles-list-move-up"))
-										.clicked()
-								{
-									action = Some(Action::Move {
-										id: role.id,
-										position: role.position + 1,
-									});
-									ui.close();
-								}
-								if state.can_move_guild_role(guild, role.id, role.position - 1)
-									&& ui
-										.button(crate::i18n::translate(
-											"server-roles-list-move-down",
-										))
-										.clicked()
-								{
-									action = Some(Action::Move {
-										id: role.id,
-										position: role.position - 1,
-									});
-									ui.close();
-								}
-								if state.can_delete_guild_role(guild, role.id)
-									&& ui
-										.button(
-											RichText::new(crate::i18n::translate(
-												"server-roles-list-delete-role",
-											))
-											.color(colors.danger),
+											false,
 										)
 										.clicked()
-								{
-									self.delete = Some(role.id);
-									ui.close();
-								}
-							});
+									{
+										self.preview_as_role(state, guild, role.id);
+										ui.close();
+									}
+									if !role.managed
+										&& state.can_create_guild_role(guild)
+										&& crate::server_menu::plain_menu_row(
+											ui,
+											"server-roles-list-duplicate-role",
+											false,
+										)
+										.clicked()
+									{
+										let base: String = role.name.chars().take(95).collect();
+										let name = crate::i18n::translate_args(
+											"server-roles-duplicate-name",
+											&[("name", &base)],
+										)
+										.replace(['\u{2068}', '\u{2069}'], "");
+										action = Some(Action::Create(Edit {
+											name: Some(name),
+											colors: Some(role.colors),
+											permissions: Some(role.permissions),
+											permission_mask: role.permissions,
+											hoist: Some(role.hoist),
+											mentionable: Some(role.mentionable),
+											unicode_emoji: role
+												.unicode_emoji
+												.clone()
+												.map_or(Patch::Absent, Patch::Value),
+											..Edit::default()
+										}));
+										ui.close();
+									}
+
+									if crate::server_menu::plain_menu_row(
+										ui,
+										"server-roles-list-edit-role-2",
+										false,
+									)
+									.clicked()
+									{
+										self.switch(Some(role.id), guild);
+										ui.close();
+									}
+									if state.can_move_guild_role(guild, role.id, role.position + 1)
+										&& crate::server_menu::plain_menu_row(
+											ui,
+											"server-roles-list-move-up",
+											false,
+										)
+										.clicked()
+									{
+										action = Some(Action::Move {
+											id: role.id,
+											position: role.position + 1,
+										});
+										ui.close();
+									}
+									if state.can_move_guild_role(guild, role.id, role.position - 1)
+										&& crate::server_menu::plain_menu_row(
+											ui,
+											"server-roles-list-move-down",
+											false,
+										)
+										.clicked()
+									{
+										action = Some(Action::Move {
+											id: role.id,
+											position: role.position - 1,
+										});
+										ui.close();
+									}
+									if state.can_delete_guild_role(guild, role.id) {
+										crate::server_menu::menu_separator(ui);
+										if crate::server_menu::menu_row(
+											ui,
+											icons::Icon::Trash,
+											"server-roles-list-delete-role",
+											colors.danger,
+										)
+										.clicked()
+										{
+											self.delete = Some(role.id);
+											ui.close();
+										}
+									}
+								});
 						})
 						.response
 					})
@@ -953,7 +988,6 @@ impl RolesUi {
 		avatars: &mut Avatars,
 		commands: &mut Vec<Command>,
 	) {
-		ui.set_width(ui.available_width().min(600.0));
 		if ui.ctx().content_rect().width() < 752.0 {
 			let mut selected = self.selected;
 			ui.horizontal_wrapped(|ui| {
@@ -974,7 +1008,7 @@ impl RolesUi {
 								let name = crate::role_names::galley(
 									ui,
 									&role.name,
-									egui::FontId::proportional(14.0),
+									egui::FontId::proportional(design::FONT_BODY),
 									Some(role.colors),
 									ui.visuals().extreme_bg_color,
 									design::palette(ui).text,
@@ -994,50 +1028,37 @@ impl RolesUi {
 		};
 		let role = draft.id;
 		let colors = design::palette(ui);
-		ui.horizontal(|ui| {
-			ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-				if state.can_delete_guild_role(guild, role) {
-					let button = icons::button(
-						ui,
-						icons::Icon::More,
-						28.0,
-						&crate::i18n::translate("server-roles-editor-role-actions"),
-					);
-					egui::Popup::menu(&button).show(|ui| {
-						if ui
-							.button(
-								RichText::new(crate::i18n::translate(
-									"server-roles-editor-delete-role",
-								))
-								.color(colors.danger),
-							)
-							.clicked()
+		let heading = format!(
+			"{}: {}",
+			crate::i18n::translate("server-roles-editor-edit-role"),
+			draft.name
+		);
+		design::page_header(ui, &heading, None, |ui| {
+			if state.can_delete_guild_role(guild, role) {
+				let button = icons::button(
+					ui,
+					icons::Icon::More,
+					28.0,
+					&crate::i18n::translate("server-roles-editor-role-actions"),
+				);
+				egui::Popup::menu(&button)
+					.frame(crate::server_menu::popup_frame(ui.ctx()))
+					.show(|ui| {
+						ui.set_min_width(180.0);
+						if crate::server_menu::menu_row(
+							ui,
+							icons::Icon::Trash,
+							"server-roles-editor-delete-role",
+							colors.danger,
+						)
+						.clicked()
 						{
 							self.delete = Some(role);
 							ui.close();
 						}
 					});
-				}
-				ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-					ui.add(
-						egui::Label::new(
-							design::semibold(
-								ui,
-								format!(
-									"{} — {}",
-									crate::i18n::translate("server-roles-editor-edit-role"),
-									draft.name
-								),
-								19.0,
-							)
-							.color(colors.text_strong),
-						)
-						.truncate(),
-					);
-				});
-			});
+			}
 		});
-		ui.add_space(14.0);
 		let mut tabs: Vec<(Tab, String)> = Vec::with_capacity(3);
 		if role != guild {
 			tabs.push((
@@ -1571,15 +1592,20 @@ impl RolesUi {
 			&& self.error.is_none();
 		ui.horizontal_wrapped(|ui| {
 			let changed = ui
-				.allocate_ui(egui::vec2(220.0, 32.0), |ui| {
-					design::search_input(
-						ui,
-						("server-roles-member-search", guild, role),
-						&mut self.member_query.search,
-						"server-roles-members-search-members",
-					)
-					.changed()
-				})
+				.allocate_ui_with_layout(
+					egui::vec2(220.0, design::BUTTON_HEIGHT),
+					egui::Layout::left_to_right(egui::Align::Center),
+					|ui| {
+						ui.set_width(220.0);
+						design::search_input(
+							ui,
+							("server-roles-member-search", guild, role),
+							&mut self.member_query.search,
+							"server-roles-members-search-members",
+						)
+						.changed()
+					},
+				)
 				.inner;
 			if changed {
 				self.member_query.after = None;
@@ -1716,11 +1742,7 @@ impl RolesUi {
 										} else {
 											"server-roles-members-add"
 										}),
-										if assigned {
-											design::ButtonKind::Outline
-										} else {
-											design::ButtonKind::Primary
-										},
+										design::ButtonKind::Outline,
 									)
 								},
 							)
@@ -1895,11 +1917,7 @@ impl RolesUi {
 												} else {
 													"server-roles-gateway-members-add-role"
 												}),
-												if assigned {
-													design::ButtonKind::Outline
-												} else {
-													design::ButtonKind::Primary
-												},
+												design::ButtonKind::Outline,
 											)
 										},
 									)
@@ -1944,29 +1962,27 @@ impl RolesUi {
 	}
 	fn confirmations(
 		&mut self,
-		ctx: &egui::Context,
+		ui: &mut egui::Ui,
 		state: &mut State,
 		guild: Id,
 		commands: &mut Vec<Command>,
 	) {
 		if let Some(target) = self.switch_to {
-			match dialog::Confirm::new(
-				"discard-role-draft",
-				crate::i18n::translate("server-roles-discard-title"),
-				crate::i18n::translate("server-roles-discard-message"),
-			)
-			.danger()
-			.confirm_label(crate::i18n::translate("server-roles-discard-confirm"))
-			.cancel_label(crate::i18n::translate("server-roles-discard-cancel"))
-			.enabled(!state.server_admin.saving)
-			.show(ctx)
-			{
-				Some(dialog::Choice::Confirmed) => {
+			ui.add_space(8.0);
+			if let Some(confirmed) = crate::server_settings::inline_confirm_gated(
+				ui,
+				!state.server_admin.saving,
+				"server-roles-discard-message",
+				"server-roles-discard-confirm",
+				"server-roles-discard-cancel",
+				true,
+			) {
+				if confirmed && !state.server_admin.saving {
 					self.switch_to = None;
 					self.select(target, guild);
+				} else if !confirmed {
+					self.switch_to = None;
 				}
-				Some(dialog::Choice::Cancelled) => self.switch_to = None,
-				None => {}
 			}
 		}
 		if let Some(role) = self.delete {
@@ -1979,27 +1995,27 @@ impl RolesUi {
 					|| crate::i18n::translate("server-roles-delete-fallback-name"),
 					|role| role.name.clone(),
 				);
-			let mut confirm = dialog::Confirm::new(
-				"delete-server-role",
-				crate::i18n::translate("server-roles-delete-title"),
-				crate::i18n::translate_args("server-roles-delete-message", &[("name", &name)]),
-			)
-			.danger()
-			.confirm_label(crate::i18n::translate("server-roles-editor-delete-role"))
-			.enabled(
-				!state.server_admin.pending
-					&& !state.server_admin.needs_refresh
-					&& state.can_delete_guild_role(guild, role),
-			);
+			ui.add_space(8.0);
 			if let Some(error) = state.server_admin.error {
-				confirm = confirm.note(dialog::Level::Error, error);
+				design::notice(ui, design::Level::Error, error);
+				ui.add_space(4.0);
 			}
-			let choice = confirm.show(ctx);
-			if choice == Some(dialog::Choice::Cancelled) && !state.server_admin.saving {
-				self.delete = None;
-			}
-			if choice == Some(dialog::Choice::Confirmed) {
-				self.deleting = Self::dispatch(state, guild, Action::Delete(role), commands);
+			let enabled = !state.server_admin.pending
+				&& !state.server_admin.needs_refresh
+				&& state.can_delete_guild_role(guild, role);
+			if let Some(confirmed) = crate::server_settings::inline_confirm_gated(
+				ui,
+				enabled,
+				&crate::i18n::translate_args("server-roles-delete-message", &[("name", &name)]),
+				"server-roles-editor-delete-role",
+				"dialog-module-cancel",
+				true,
+			) {
+				if !confirmed && !state.server_admin.saving {
+					self.delete = None;
+				} else if confirmed && enabled {
+					self.deleting = Self::dispatch(state, guild, Action::Delete(role), commands);
+				}
 			}
 		}
 	}
@@ -2025,13 +2041,26 @@ fn boxed_icon(ui: &mut egui::Ui, icon: icons::Icon, label: &str) -> egui::Respon
 	let label = crate::i18n::translate_if_key(label);
 	let colors = design::palette(ui);
 	let response = ui.add_sized(
-		[36.0, 36.0],
+		[34.0, 34.0],
 		egui::Button::new(())
-			.fill(colors.raised)
-			.stroke(egui::Stroke::new(1.0, colors.border))
+			.fill(egui::Color32::TRANSPARENT)
+			.stroke(egui::Stroke::NONE)
 			.corner_radius(design::RADIUS_CONTROL),
 	);
-	icons::paint(ui.painter(), icon, response.rect.shrink(9.0), colors.text);
+	if response.hovered() || response.has_focus() {
+		ui.painter()
+			.rect_filled(response.rect, design::RADIUS_CONTROL, colors.hover);
+	}
+	icons::paint(
+		ui.painter(),
+		icon,
+		response.rect.shrink(8.0),
+		if response.hovered() {
+			colors.text_strong
+		} else {
+			colors.muted
+		},
+	);
 	design::focus_outline(ui, &response, design::RADIUS_CONTROL);
 	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &label));
 	response.on_hover_text(label)
@@ -2281,15 +2310,20 @@ fn permissions(
 		ui.spacing_mut().item_spacing.x = 8.0;
 		let clear_width = 148.0;
 		let field_width = (ui.available_width() - clear_width - 8.0).max(120.0);
-		ui.allocate_ui(egui::vec2(field_width, 32.0), |ui| {
-			design::search_input(
-				ui,
-				("server-roles-permissions-search", guild, role.id),
-				search,
-				"server-roles-permissions-search-permissions",
-			);
-		});
-		if design::compact_button_enabled(
+		ui.allocate_ui_with_layout(
+			egui::vec2(field_width, design::BUTTON_HEIGHT),
+			egui::Layout::left_to_right(egui::Align::Center),
+			|ui| {
+				ui.set_width(field_width);
+				design::search_input(
+					ui,
+					("server-roles-permissions-search", guild, role.id),
+					search,
+					"server-roles-permissions-search-permissions",
+				);
+			},
+		);
+		if design::button_enabled(
 			ui,
 			editable && role.permissions != 0,
 			&crate::i18n::translate("server-roles-permissions-clear-all"),

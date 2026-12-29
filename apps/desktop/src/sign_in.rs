@@ -446,7 +446,6 @@ impl Desktop {
 		egui::CentralPanel::default()
 			.frame(egui::Frame::NONE.fill(ui::design::window_palette(ui).canvas))
 			.show(ui, |ui| {
-				accent_glow(ui);
 				ui::design::window_drag(ui, ui.max_rect());
 				egui::Frame::NONE
 					.inner_margin(egui::Margin {
@@ -579,7 +578,6 @@ impl Desktop {
 		egui::CentralPanel::default()
 			.frame(egui::Frame::NONE.fill(ui::design::window_palette(ui).canvas))
 			.show(ui, |ui| {
-				accent_glow(ui);
 				egui::Panel::top("sign-in-header")
 					.exact_size(SIGN_IN_HEADER_HEIGHT)
 					.show_separator_line(false)

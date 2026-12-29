@@ -113,10 +113,6 @@ pub(super) fn show_shortcuts_modal(
 	if !*open {
 		return false;
 	}
-	if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
-		*open = false;
-		return false;
-	}
 	let colors = design::palette_for(ctx);
 	let mut open_settings = false;
 	let mut close = false;
@@ -125,9 +121,9 @@ pub(super) fn show_shortcuts_modal(
 		crate::i18n::translate("shortcuts-modal-title"),
 	)
 	.subtitle(crate::i18n::translate("shortcuts-modal-subtitle"))
-	.width(640.0)
+	.width(crate::dialog::WIDTH_WIDE)
 	.show(ctx, |dialog| {
-		dialog.scroll(440.0, |ui| {
+		dialog.scroll(200.0, |ui| {
 			let sections = [
 				("shortcuts-modal-navigation", REFERENCE_NAVIGATION),
 				("shortcuts-modal-chat", REFERENCE_CHAT),
@@ -146,10 +142,10 @@ pub(super) fn show_shortcuts_modal(
 						}
 						let chord = bindings.chord(action);
 						ui.horizontal(|ui| {
-							ui.set_min_height(32.0);
+							ui.set_min_height(design::ROW_HEIGHT);
 							ui.label(
 								RichText::new(action_label(action))
-									.size(13.0)
+									.size(design::FONT_BODY)
 									.color(colors.text),
 							);
 							ui.with_layout(
@@ -160,7 +156,7 @@ pub(super) fn show_shortcuts_modal(
 											RichText::new(crate::i18n::translate(
 												"keybinds-key-unassigned",
 											))
-											.size(11.5)
+											.size(design::FONT_CAPTION)
 											.color(colors.muted),
 										);
 									} else {
@@ -168,12 +164,12 @@ pub(super) fn show_shortcuts_modal(
 											egui::Frame::new()
 												.fill(colors.raised)
 												.stroke(egui::Stroke::new(1.0, colors.border))
-												.corner_radius(4)
+												.corner_radius(design::RADIUS_MICRO)
 												.inner_margin(egui::Margin::symmetric(6, 2))
 												.show(ui, |ui| {
 													ui.label(
 														RichText::new(part)
-															.size(11.0)
+															.size(design::FONT_CAPTION)
 															.color(colors.text_strong)
 															.family(design::medium_family(
 																ui.ctx(),
@@ -304,7 +300,6 @@ fn voice_section(
 struct ConflictNotice {
 	action: KeybindAction,
 	conflicting_action: KeybindAction,
-	time: f64,
 }
 
 impl Default for ConflictNotice {
@@ -312,7 +307,6 @@ impl Default for ConflictNotice {
 		Self {
 			action: KeybindAction::ShowShortcuts,
 			conflicting_action: KeybindAction::ShowShortcuts,
-			time: 0.0,
 		}
 	}
 }
@@ -406,14 +400,12 @@ fn binding_conflict(
 fn apply_binding(ui: &egui::Ui, bindings: &mut Keybinds, action: KeybindAction, chord: KeyChord) {
 	let id = egui::Id::unique("keybind_conflict");
 	if let Some(conflicting_action) = binding_conflict(bindings, action, &chord) {
-		let time = ui.input(|input| input.time);
 		ui.data_mut(|data| {
 			data.insert_temp(
 				id,
 				ConflictNotice {
 					action,
 					conflicting_action,
-					time,
 				},
 			)
 		});
@@ -456,38 +448,15 @@ fn row(
 	let active = *capturing == Some(action);
 	let notice: Option<ConflictNotice> =
 		ui.data(|data| data.get_temp(egui::Id::unique("keybind_conflict")));
-	let now = ui.input(|input| input.time);
-	let mut blink_factor = 0.0f32;
-	let mut fade_alpha = 0.0f32;
-	let mut conflict_text = None;
-
-	if let Some(n) = notice.filter(|n| n.action == action) {
-		let elapsed = (now - n.time) as f32;
-		const TOTAL_DURATION: f32 = 2.5;
-		const FADE_START: f32 = 1.0;
-		if elapsed < TOTAL_DURATION {
-			let blink_window = design::motion_duration(ui, 0.6);
-			ui.ctx().request_repaint();
-			if blink_window > 0.0 && elapsed < blink_window {
-				let pulse = (elapsed * std::f32::consts::PI * 5.0).sin().abs();
-				blink_factor = pulse * pulse;
-			}
-			if elapsed < FADE_START {
-				fade_alpha = 1.0;
-			} else {
-				fade_alpha =
-					(1.0 - (elapsed - FADE_START) / (TOTAL_DURATION - FADE_START)).clamp(0.0, 1.0);
-			}
-			conflict_text = Some(crate::i18n::translate_args(
-				"keybinds-row-already-bound",
-				&[("action", &action_label(n.conflicting_action))],
-			));
-		}
-	}
+	let conflict_text = notice.filter(|n| n.action == action).map(|n| {
+		crate::i18n::translate_args(
+			"keybinds-row-already-bound",
+			&[("action", &action_label(n.conflicting_action))],
+		)
+	});
 
 	let label = action_label(action);
-	let has_clear = action.is_optional() && !bindings.chord(action).is_empty();
-	let controls_width = if has_clear { 260.0 } else { 210.0 };
+	let controls_width = 260.0;
 	let narrow = ui.available_width() < controls_width + 170.0;
 	let show_global = action.is_global() && bindings.global_enabled;
 	let show_meta = |ui: &mut egui::Ui| {
@@ -495,17 +464,28 @@ fn row(
 		if show_global {
 			ui.label(
 				RichText::new(crate::i18n::translate("keybinds-row-global"))
-					.size(11.0)
+					.size(design::FONT_CAPTION)
 					.color(colors.link),
 			);
 		}
-		if let Some(ref msg) = conflict_text.filter(|_| fade_alpha > 0.0) {
-			let text_color = colors.danger.gamma_multiply(fade_alpha);
+		if let Some(ref msg) = conflict_text {
 			ui.add_space(6.0);
-			ui.label(RichText::new(msg).size(11.0).color(text_color));
+			ui.label(
+				RichText::new(msg)
+					.size(design::FONT_CAPTION)
+					.color(colors.danger),
+			);
 		}
 	};
 	let show_controls = |ui: &mut egui::Ui| {
+		// Pin the keycap control rightmost so optional "Clear" never shifts the column.
+		if shortcut_button(ui, &label, bindings.chord(action), active, 0.0).clicked() {
+			*capturing = Some(action);
+			ui.data_mut(|data| {
+				data.remove_temp::<ConflictNotice>(egui::Id::unique("keybind_conflict"));
+				data.insert_temp(capture_started_id(), CaptureStarted);
+			});
+		}
 		if design::text_action(ui, &crate::i18n::translate("keybinds-row-reset")).clicked() {
 			apply_binding(
 				ui,
@@ -516,6 +496,9 @@ fn row(
 			if *capturing == Some(action) {
 				*capturing = None;
 			}
+			ui.data_mut(|data| {
+				data.remove_temp::<ConflictNotice>(egui::Id::unique("keybind_conflict"));
+			});
 		}
 		if action.is_optional()
 			&& !bindings.chord(action).is_empty()
@@ -525,12 +508,8 @@ fn row(
 			if *capturing == Some(action) {
 				*capturing = None;
 			}
-		}
-		if shortcut_button(ui, &label, bindings.chord(action), active, blink_factor).clicked() {
-			*capturing = Some(action);
 			ui.data_mut(|data| {
 				data.remove_temp::<ConflictNotice>(egui::Id::unique("keybind_conflict"));
-				data.insert_temp(capture_started_id(), CaptureStarted);
 			});
 		}
 	};
@@ -539,7 +518,8 @@ fn row(
 		ui.vertical(|ui| {
 			ui.spacing_mut().item_spacing.y = 6.0;
 			ui.horizontal_wrapped(show_meta);
-			ui.with_layout(
+			ui.allocate_ui_with_layout(
+				egui::vec2(ui.available_width(), 32.0),
 				egui::Layout::right_to_left(egui::Align::Center),
 				show_controls,
 			);
@@ -552,7 +532,8 @@ fn row(
 				egui::Layout::left_to_right(egui::Align::Center),
 				show_meta,
 			);
-			ui.with_layout(
+			ui.allocate_ui_with_layout(
+				egui::vec2(controls_width, 46.0),
 				egui::Layout::right_to_left(egui::Align::Center),
 				show_controls,
 			);
@@ -752,7 +733,7 @@ fn shortcut_button(
 			colors.text_strong,
 		);
 	} else {
-		let normal_font = egui::FontId::new(11.0, design::medium_family(ui.ctx()));
+		let normal_font = egui::FontId::new(design::FONT_CAPTION, design::medium_family(ui.ctx()));
 		let natural_widths: Vec<f32> = labels
 			.iter()
 			.map(|part| {
@@ -828,7 +809,6 @@ fn shortcut_button(
 			x += cap_width + gap;
 		}
 	}
-	design::focus_outline(ui, &response, 6);
 	if truncated {
 		response.on_hover_text(chord_summary)
 	} else {
@@ -1481,11 +1461,50 @@ mod tests {
 			.collect::<Vec<_>>()
 			.join(" | ");
 		assert!(joined.contains("Keyboard Shortcuts"), "{joined}");
-		assert!(joined.contains("NAVIGATION"), "{joined}");
+		assert!(joined.contains("Navigation"), "{joined}");
 		assert!(joined.contains("Navigate Back"), "{joined}");
 		assert!(joined.contains("Unassigned"), "{joined}");
 		assert!(joined.contains("Customize Keybinds"), "{joined}");
 		assert!(open);
+	}
+
+	#[test]
+	fn narrow_mode_rows_stay_bounded_and_do_not_consume_scroll_height() {
+		let ctx = egui::Context::default();
+		design::apply(&ctx);
+		let mut bindings = Keybinds::default();
+		let mut capturing = None;
+		let mut max_scroll_content_h = 0.0f32;
+		for _ in 0..5 {
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(320.0, 900.0),
+					)),
+					..Default::default()
+				},
+				|ui| {
+					let resp = egui::ScrollArea::vertical()
+						.max_height(600.0)
+						.show(ui, |ui| {
+							row(
+								ui,
+								KeybindAction::NavigateBack,
+								&mut bindings,
+								&mut capturing,
+							);
+							row(ui, KeybindAction::ToggleMute, &mut bindings, &mut capturing);
+						});
+					max_scroll_content_h = resp.content_size.y;
+				},
+			);
+			output.drop_without_applying_deltas();
+		}
+		assert!(
+			max_scroll_content_h < 220.0,
+			"narrow keybinds rows expanded to {max_scroll_content_h}px"
+		);
 	}
 
 	#[test]

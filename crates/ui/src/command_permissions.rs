@@ -118,7 +118,11 @@ impl PermissionsUi {
 			return Some(m::Action::Load { application: app });
 		}
 		let Some(snapshot) = snapshot else {
-			ui.weak(crate::i18n::translate("command-permissions-not-loaded"));
+			if state.server_admin.pending {
+				crate::design::skeleton_rows(ui, 3, 44.0, false);
+			} else {
+				ui.weak(crate::i18n::translate("command-permissions-not-loaded"));
+			}
 			return action;
 		};
 		let mut selected = self.selected.unwrap_or(app);

@@ -138,7 +138,7 @@ impl OnboardingUi {
 			translate_args("onboarding-show-title", &[("server", &name)]),
 		)
 		.subtitle(translate("onboarding-show-subtitle"))
-		.icon(crate::icons::Icon::Sparkle)
+		.icon(crate::icons::Icon::Compass)
 		.width(540.0)
 		.show(ctx, |d| {
 			d.scroll(190.0, |ui| self.body(ui, flow, Some(avatars), demo));
@@ -308,7 +308,7 @@ impl OnboardingUi {
 		if prompts == 0 && form.verification.is_none() {
 			design::empty_state(
 				ui,
-				crate::icons::Icon::Sparkle,
+				crate::icons::Icon::Compass,
 				"channels-roles-empty-title",
 				"channels-roles-empty-detail",
 			);
@@ -383,11 +383,7 @@ impl OnboardingUi {
 			} else {
 				None
 			};
-			let (save, reset) = egui::Frame::new()
-				.fill(colors.raised)
-				.stroke(egui::Stroke::new(1.0, colors.border))
-				.corner_radius(8)
-				.inner_margin(egui::Margin::symmetric(14, 8))
+			let (save, reset) = crate::dialog::save_bar_frame(ui.ctx())
 				.show(ui, |ui| {
 					design::save_bar(
 						ui,
@@ -427,7 +423,7 @@ impl OnboardingUi {
 			} else {
 				"onboarding-prompt-pick-any"
 			}))
-			.size(12.5)
+			.size(design::FONT_CAPTION)
 			.color(colors.muted),
 		);
 		ui.add_space(2.0);
@@ -642,7 +638,7 @@ fn field_ui(ui: &mut egui::Ui, field: &Field, answer: &mut Answer) {
 	if let Some(description) = &field.description {
 		ui.label(
 			egui::RichText::new(description)
-				.size(12.5)
+				.size(design::FONT_CAPTION)
 				.color(colors.muted),
 		);
 	}
@@ -662,7 +658,7 @@ fn field_ui(ui: &mut egui::Ui, field: &Field, answer: &mut Answer) {
 					});
 				}
 			});
-			ui.checkbox(agreed, translate("onboarding-field-agree"));
+			design::switch(ui, "onboarding-field-agree", None, agreed);
 		}
 		(FieldKind::TextInput | FieldKind::Paragraph, Answer::Text(text)) => {
 			let editor = if field.kind == FieldKind::Paragraph {
@@ -749,7 +745,9 @@ pub(super) fn option_card(
 					if let Some(detail) = detail {
 						ui.add(
 							egui::Label::new(
-								egui::RichText::new(detail).size(12.5).color(colors.muted),
+								egui::RichText::new(detail)
+									.size(design::FONT_CAPTION)
+									.color(colors.muted),
 							)
 							.wrap(),
 						);
@@ -789,17 +787,9 @@ pub(super) fn option_card(
 	if enabled && response.hovered() && !selected {
 		ui.painter().rect(
 			response.rect,
-			8,
+			design::RADIUS_CONTROL,
 			colors.text.gamma_multiply(0.04),
 			egui::Stroke::new(1.0, colors.muted),
-			egui::StrokeKind::Inside,
-		);
-	}
-	if enabled && response.has_focus() {
-		ui.painter().rect_stroke(
-			response.rect.shrink(1.0),
-			8,
-			egui::Stroke::new(2.0, colors.accent),
 			egui::StrokeKind::Inside,
 		);
 	}
@@ -916,7 +906,7 @@ mod tests {
 			assert!(output.shapes.iter().any(|shape| matches!(
 				&shape.shape,
 				egui::Shape::Rect(border)
-					if border.rect == rect.get().shrink(1.0) && border.stroke.width == 2.0
+					if border.rect == rect.get() && border.stroke.width == 2.0
 			)));
 			output.drop_without_applying_deltas();
 			let output = render(vec![egui::Event::Key {
@@ -1101,22 +1091,14 @@ mod tests {
 				assert!(shown.iter().any(|t| t == title), "{title} in {shown:?}");
 			}
 			assert_eq!(view.chosen, vec![Id(9102), Id(9201), Id(9202)]);
-			assert!(
-				!shown
-					.iter()
-					.any(|t| t == "Careful — you have unsaved changes!")
-			);
+			assert!(!shown.iter().any(|t| t == "Unsaved changes"));
 			view.chosen.push(Id(9203));
 			let output = ctx.run_ui(page(width), |ui| {
 				view.show_customize(ui, &mut state, guild, &mut avatars, &mut commands);
 			});
 			let shown = texts(&output);
 			output.drop_without_applying_deltas();
-			assert!(
-				shown
-					.iter()
-					.any(|t| t == "Careful — you have unsaved changes!")
-			);
+			assert!(shown.iter().any(|t| t == "Unsaved changes"));
 			assert!(state.onboarding.flow.as_ref().is_some_and(|f| f.customize));
 		}
 	}

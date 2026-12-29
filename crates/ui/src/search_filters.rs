@@ -899,9 +899,6 @@ impl Draft {
 			"message-search-filter-dialog",
 			crate::i18n::translate("search-filters-show-filters"),
 		)
-		.subtitle(crate::i18n::translate(
-			"search-filters-show-narrow-this-search-down-to-the-messages-you-want",
-		))
 		.width(width)
 		.show(ctx, |d| {
 			d.scroll(230.0, |ui| {

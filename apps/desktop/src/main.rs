@@ -926,19 +926,26 @@ fn user_action_notice(event: &Event) -> Option<(ui::design::Level, &'static str)
 	else {
 		return None;
 	};
-	if matches!(
-		action,
-		client_core::user_actions::Action::SpamRequest { .. }
-	) {
-		return None; // The scoped review owns feedback; HTTP acceptance is not a success notice.
+	use client_core::user_actions::Action;
+	if matches!(action, Action::SpamRequest { .. }) {
+		return None; // The scoped review owns feedback; HTTP acceptance or error stays inline.
 	}
-	Some(match result {
-		Ok(()) if matches!(action, client_core::user_actions::Action::OpenDm(_)) => {
-			(ui::design::Level::Error, action.completion_label())
+	match result {
+		Err(failure) => Some((ui::design::Level::Error, failure.label())),
+		Ok(()) if matches!(action, Action::OpenDm(_)) => {
+			Some((ui::design::Level::Error, action.completion_label()))
 		}
-		Ok(()) => (ui::design::Level::Success, action.completion_label()),
-		Err(failure) => (ui::design::Level::Error, failure.label()),
-	})
+		Ok(())
+			if matches!(
+				action,
+				Action::AddFriend { .. } | Action::ProfileFriend { friend: true, .. }
+			) =>
+		{
+			Some((ui::design::Level::Success, action.completion_label()))
+		}
+		// All other successes already update inline UI state directly (Rule #32).
+		Ok(()) => None,
+	}
 }
 fn queue_channel_preferences(
 	cache: Option<&cache::Cache>,
@@ -1014,28 +1021,6 @@ fn hydrate_cache_result(state: &mut State, safety: &cache::HistorySafety, outcom
 	}
 }
 
-/// Soft radial accent glow behind the pre-session screens instead of a flat canvas.
-fn accent_glow(ui: &egui::Ui) {
-	let accent = ui::design::palette(ui).accent;
-	let rect = ui.max_rect();
-	let glow = rect.center() - egui::vec2(0.0, rect.height() * 0.1);
-	let radius = rect.width().max(rect.height()) * 0.55;
-	let mut mesh = egui::Mesh::default();
-	let alpha = if ui.visuals().dark_mode { 0.22 } else { 0.12 };
-	mesh.colored_vertex(glow, accent.gamma_multiply(alpha));
-	const SEGMENTS: u32 = 48;
-	for i in 0..=SEGMENTS {
-		let angle = i as f32 / SEGMENTS as f32 * std::f32::consts::TAU;
-		mesh.colored_vertex(
-			glow + egui::vec2(angle.cos(), angle.sin()) * radius,
-			egui::Color32::TRANSPARENT,
-		);
-	}
-	for i in 1..=SEGMENTS {
-		mesh.add_triangle(0, i, i + 1);
-	}
-	ui.painter().add(egui::Shape::mesh(mesh));
-}
 fn recovery_draft(state: &State, channel: model::Id) -> String {
 	state
 		.drafts
@@ -1378,7 +1363,7 @@ mod tests {
 
 	#[test]
 	fn user_action_results_use_toasts() {
-		let success = Event::UserAction(client_core::user_actions::Event::Written {
+		let nickname_saved = Event::UserAction(client_core::user_actions::Event::Written {
 			action: client_core::user_actions::Action::Nickname {
 				user: model::Id(2),
 				text: "Synthetic".into(),
@@ -1386,9 +1371,51 @@ mod tests {
 			request: 1,
 			result: Ok(()),
 		});
-		let (level, text) = user_action_notice(&success).unwrap();
+		assert!(user_action_notice(&nickname_saved).is_none());
+
+		let friend_added = Event::UserAction(client_core::user_actions::Event::Written {
+			action: client_core::user_actions::Action::ProfileFriend {
+				user: model::Id(2),
+				friend: true,
+			},
+			request: 2,
+			result: Ok(()),
+		});
+		let (level, text) = user_action_notice(&friend_added).unwrap();
 		assert!(matches!(level, ui::design::Level::Success));
-		assert_eq!(text, "Nickname saved");
+		assert_eq!(text, "Friend request sent");
+
+		let add_friend = Event::UserAction(client_core::user_actions::Event::Written {
+			action: client_core::user_actions::Action::AddFriend {
+				username: "synthetic".into(),
+				note: None,
+			},
+			request: 3,
+			result: Ok(()),
+		});
+		let (level, _) = user_action_notice(&add_friend).unwrap();
+		assert!(matches!(level, ui::design::Level::Success));
+
+		let failed = Event::UserAction(client_core::user_actions::Event::Written {
+			action: client_core::user_actions::Action::Nickname {
+				user: model::Id(2),
+				text: "Synthetic".into(),
+			},
+			request: 4,
+			result: Err(client_core::auth::Failure::Forbidden),
+		});
+		let (level, _) = user_action_notice(&failed).unwrap();
+		assert!(matches!(level, ui::design::Level::Error));
+
+		let spam_failed = Event::UserAction(client_core::user_actions::Event::Written {
+			action: client_core::user_actions::Action::SpamRequest {
+				channel: model::Id(3),
+				accept: false,
+			},
+			request: 5,
+			result: Err(client_core::auth::Failure::Forbidden),
+		});
+		assert!(user_action_notice(&spam_failed).is_none());
 	}
 	#[test]
 	fn frame_sample_is_bounded_demo_only_and_excludes_warmup() {

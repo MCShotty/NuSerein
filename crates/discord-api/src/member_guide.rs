@@ -18,8 +18,9 @@ impl DiscordApi {
 			.request_optional_limited(&format!("/guilds/{guild}/new-member-actions"), MAX_WIRE)
 			.await?
 			.unwrap_or_default();
-		wire::snapshot(guild, user, &guide, &progress)
-			.map_err(|_| Failure::ProtocolAt("Server Guide response was unsupported"))
+		wire::snapshot(guild, user, &guide, &progress).map_err(|_| {
+			Failure::ProtocolAt("Could not load the Server Guide. Try again in a moment.")
+		})
 	}
 	pub(super) async fn member_guide(
 		&self,

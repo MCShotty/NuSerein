@@ -181,9 +181,9 @@ impl Cards {
 						.map_or_else(|| translate("polls-card-in-progress"), format_remaining)
 				};
 				let footer = if poll.results_known {
-					format!("{} • {footer}", vote_label(poll.votes()))
+					format!("{} · {footer}", vote_label(poll.votes()))
 				} else {
-					format!("{} • {footer}", translate("polls-card-results-not-loaded"))
+					format!("{} · {footer}", translate("polls-card-results-not-loaded"))
 				};
 				ui.horizontal_wrapped(|ui| {
 					ui.spacing_mut().item_spacing.x = 12.0;
@@ -341,98 +341,118 @@ impl Cards {
 		.subtitle(poll.question.clone())
 		.width(460.0)
 		.show(ctx, |d| {
-			d.content(|ui| {
-				let colors = design::palette(ui);
-				let stacked = ui.available_width() < 360.0;
-				let mut show_answers = |ui: &mut egui::Ui, avatars: &mut Avatars| {
-					ui.spacing_mut().item_spacing.y = 2.0;
-					for answer in &poll.answers {
-						let selected = answer.id == active_answer;
-						let emoji = answer.media.emoji.as_ref().and_then(|emoji| {
+			let mut show_answers = |ui: &mut egui::Ui, avatars: &mut Avatars| {
+				ui.spacing_mut().item_spacing.y = 2.0;
+				for answer in &poll.answers {
+					let selected = answer.id == active_answer;
+					let emoji =
+						answer.media.emoji.as_ref().and_then(|emoji| {
 							emoji_image(ui.ctx(), avatars, emoji, 18.0, state.demo)
 						});
-						if voter_answer_row(ui, answer, emoji, selected).clicked() && !selected {
-							switch_answer = Some(answer.id);
-						}
+					if voter_answer_row(ui, answer, emoji, selected).clicked() && !selected {
+						switch_answer = Some(answer.id);
 					}
-				};
-				let mut show_roster = |ui: &mut egui::Ui, avatars: &mut Avatars| {
-					let roster = state.polls.voters.as_ref().filter(|v| {
-						v.channel == channel && v.message == message_id && v.answer == active_answer
-					});
-					match roster {
-						Some(roster) if roster.loading && roster.users.is_empty() => {
-							ui.horizontal(|ui| {
-								ui.add(design::Busy::new());
-								ui.label(translate("polls-voters-loading"));
-							});
-						}
-						Some(roster) if roster.error.is_some() && roster.users.is_empty() => {
-							dialog::notice(ui, dialog::Level::Error, roster.error.unwrap());
-						}
-						Some(roster) if roster.users.is_empty() => {
-							ui.weak(translate("polls-voters-empty"));
-						}
-						Some(roster) => {
-							egui::ScrollArea::vertical()
-								.max_height(280.0)
-								.show(ui, |ui| {
-									ui.spacing_mut().item_spacing.y = 6.0;
-									for user in &roster.users {
-										ui.horizontal(|ui| {
-											let _ = avatars.show_plain(ui, user, 28.0, state.demo);
-											ui.vertical(|ui| {
-												ui.label(
-													design::semibold(ui, &user.name, 14.0)
-														.color(colors.text_strong),
-												);
-												if let Some(username) = user
-													.username
-													.as_deref()
-													.filter(|u| *u != user.name)
-												{
-													ui.label(
-														RichText::new(format!("@{username}"))
-															.size(12.0)
-															.color(colors.muted),
-													);
-												}
-											});
-										});
-									}
-									if let Some(error) = roster.error {
-										dialog::notice(ui, dialog::Level::Error, error);
-									}
-									if roster.loading {
-										ui.horizontal(|ui| {
-											ui.add(design::Busy::new().size(14.0));
-											ui.label(translate("polls-voters-loading"));
-										});
-									} else if !roster.exhausted
-										&& let Some(last) = roster.users.last()
-										&& design::compact_button(
-											ui,
-											"polls-voters-load-more",
-											design::ButtonKind::Outline,
+				}
+			};
+			let mut show_roster_items =
+				|ui: &mut egui::Ui, avatars: &mut Avatars, roster: &client_core::polls::Voters| {
+					let colors = design::palette(ui);
+					ui.spacing_mut().item_spacing.y = 2.0;
+					for user in &roster.users {
+						let _ = design::list_row(
+							ui,
+							("poll-voter", active_answer, user.id),
+							44.0,
+							false,
+							|ui| {
+								ui.spacing_mut().item_spacing.x = 8.0;
+								let _ = avatars.show_plain(ui, user, 28.0, state.demo);
+								ui.vertical(|ui| {
+									ui.spacing_mut().item_spacing.y = 0.0;
+									ui.add(
+										egui::Label::new(
+											design::semibold(ui, &user.name, design::FONT_BODY)
+												.color(colors.text_strong),
 										)
-										.clicked()
+										.truncate()
+										.selectable(false),
+									);
+									if let Some(username) =
+										user.username.as_deref().filter(|u| *u != user.name)
 									{
-										load_more_after = Some(last.id);
+										ui.add(
+											egui::Label::new(
+												RichText::new(format!("@{username}"))
+													.size(design::FONT_CAPTION)
+													.color(colors.muted),
+											)
+											.truncate()
+											.selectable(false),
+										);
 									}
 								});
-						}
-						None => {
-							ui.weak(translate("polls-voters-empty"));
-						}
+							},
+							|_| {},
+						);
+					}
+					if let Some(error) = roster.error {
+						dialog::notice(ui, dialog::Level::Error, error);
+					}
+					if roster.loading {
+						design::skeleton_rows(ui, 2, 44.0, true);
+					} else if !roster.exhausted
+						&& let Some(last) = roster.users.last()
+						&& design::compact_button(
+							ui,
+							"polls-voters-load-more",
+							design::ButtonKind::Outline,
+						)
+						.clicked()
+					{
+						load_more_after = Some(last.id);
 					}
 				};
-				if stacked {
+			let mut show_roster = |ui: &mut egui::Ui, avatars: &mut Avatars, scroll_inner: bool| {
+				let roster = state.polls.voters.as_ref().filter(|v| {
+					v.channel == channel && v.message == message_id && v.answer == active_answer
+				});
+				match roster {
+					Some(roster) if roster.loading && roster.users.is_empty() => {
+						design::skeleton_rows(ui, 4, 44.0, true);
+					}
+					Some(roster) if roster.error.is_some() && roster.users.is_empty() => {
+						dialog::notice(ui, dialog::Level::Error, roster.error.unwrap());
+					}
+					Some(roster) if roster.users.is_empty() => {
+						ui.weak(translate("polls-voters-empty"));
+					}
+					Some(roster) if scroll_inner => {
+						egui::ScrollArea::vertical()
+							.id_salt(("poll-voters-roster", active_answer))
+							.max_height(280.0)
+							.show(ui, |ui| {
+								show_roster_items(ui, avatars, roster);
+							});
+					}
+					Some(roster) => {
+						show_roster_items(ui, avatars, roster);
+					}
+					None => {
+						ui.weak(translate("polls-voters-empty"));
+					}
+				}
+			};
+			let stacked = ctx.content_rect().width() < 432.0;
+			if stacked {
+				d.scroll(180.0, |ui| {
 					show_answers(ui, avatars);
 					ui.add_space(6.0);
 					design::card_divider(ui);
 					ui.add_space(6.0);
-					show_roster(ui, avatars);
-				} else {
+					show_roster(ui, avatars, false);
+				});
+			} else {
+				d.content(|ui| {
 					ui.horizontal_top(|ui| {
 						ui.spacing_mut().item_spacing.x = 12.0;
 						// Discord's answer rail: one left-aligned row per answer with its count, the
@@ -446,11 +466,11 @@ impl Cards {
 							},
 						);
 						ui.vertical(|ui| {
-							show_roster(ui, avatars);
+							show_roster(ui, avatars, true);
 						});
 					});
-				}
-			});
+				});
+			}
 			d.footer(|ui| {
 				if dialog::action(ui, "dialog-module-close", dialog::Action::Neutral).clicked() {
 					self.voters_dialog = None;
@@ -906,7 +926,7 @@ fn answer_row(
 			egui::pos2(right, y),
 			egui::Align2::RIGHT_CENTER,
 			format!("{:.0}%", fraction * 100.0),
-			egui::FontId::new(15.0, design::semibold_family(ui.ctx())),
+			design::numeric_font(design::FONT_CHAT),
 			p.text_strong,
 		);
 		painter.text(
@@ -924,7 +944,7 @@ fn answer_row(
 				egui::Align2::RIGHT_CENTER
 			},
 			count_text,
-			egui::FontId::proportional(12.0),
+			design::numeric_font(design::FONT_CAPTION),
 			if direct_vote && clickable_voters {
 				p.link
 			} else {
@@ -1016,29 +1036,61 @@ impl Creator {
 				body.footer(|ui| {
 					let ready =
 						!posting && draft.poll.valid() && state.can_create_poll(draft.channel);
-					if ui
-						.add_enabled_ui(ready, |ui| {
-							design::button(
-								ui,
-								if posting {
-									"polls-creator-posting"
-								} else {
-									"polls-creator-post"
-								},
-								design::ButtonKind::Primary,
-							)
-						})
-						.inner
-						.clicked()
-					{
-						action = Some(Action::Create(Box::new(draft.poll.clone())));
-						draft.posting = true;
+					let post_label = if posting {
+						"polls-creator-posting"
+					} else {
+						"polls-creator-post"
+					};
+					if narrow {
+						ui.allocate_ui_with_layout(
+							egui::vec2(ui.available_width(), design::BUTTON_HEIGHT),
+							egui::Layout::top_down(egui::Align::Min),
+							|ui| {
+								ui.spacing_mut().item_spacing.y = 6.0;
+								multiple_answers(ui, &mut draft.poll.multiselect, !posting);
+								ui.with_layout(
+									egui::Layout::right_to_left(egui::Align::Min),
+									|ui| {
+										if ui
+											.add_enabled_ui(ready, |ui| {
+												design::button(
+													ui,
+													post_label,
+													design::ButtonKind::Primary,
+												)
+											})
+											.inner
+											.clicked()
+										{
+											action =
+												Some(Action::Create(Box::new(draft.poll.clone())));
+											draft.posting = true;
+										}
+									},
+								);
+							},
+						);
+					} else {
+						if ui
+							.add_enabled_ui(ready, |ui| {
+								design::button(ui, post_label, design::ButtonKind::Primary)
+							})
+							.inner
+							.clicked()
+						{
+							action = Some(Action::Create(Box::new(draft.poll.clone())));
+							draft.posting = true;
+						}
+						// The switch takes the rest of the strip from the left edge and wraps
+						// rather than pushing the Post button out of narrow dialogs.
+						ui.allocate_ui_with_layout(
+							egui::vec2(ui.available_width().max(120.0), design::BUTTON_HEIGHT),
+							egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
+							|ui| {
+								multiple_answers(ui, &mut draft.poll.multiselect, !posting);
+							},
+						);
 					}
-					// The checkbox takes the rest of the strip from the left edge and wraps
-					// rather than pushing the Post button out of narrow dialogs.
-					ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-						multiple_answers(ui, &mut draft.poll.multiselect, !posting);
-					});
 				});
 			});
 		if response.close && !posting {
@@ -1060,7 +1112,7 @@ fn char_counter(ui: &mut egui::Ui, count: usize, limit: usize) {
 	};
 	ui.label(
 		RichText::new(format!("{count}/{limit}"))
-			.size(11.0)
+			.font(design::numeric_font(design::FONT_CAPTION))
 			.color(color),
 	);
 }
@@ -1237,7 +1289,11 @@ fn emoji_button(
 	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &label));
 	let hot = ui.is_enabled() && (response.hovered() || response.has_focus());
 	if hot || open {
-		ui.painter().rect_filled(rect, 6, p.hover);
+		ui.painter().rect_filled(
+			rect,
+			design::inner_radius(design::RADIUS_CONTROL, 4),
+			p.hover,
+		);
 	}
 	let art = egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(22.0));
 	match emoji {
@@ -1346,32 +1402,8 @@ fn duration_select(ui: &mut egui::Ui, duration: &mut u16) {
 }
 
 fn multiple_answers(ui: &mut egui::Ui, checked: &mut bool, enabled: bool) {
-	let p = design::palette(ui);
-	ui.scope(|ui| {
-		ui.spacing_mut().icon_width = 20.0;
-		ui.spacing_mut().icon_width_inner = 14.0;
-		let widgets = &mut ui.visuals_mut().widgets;
-		for widget in [
-			&mut widgets.inactive,
-			&mut widgets.hovered,
-			&mut widgets.active,
-			&mut widgets.noninteractive,
-		] {
-			widget.corner_radius = 4.into();
-			widget.bg_stroke = Stroke::new(1.5, p.muted);
-			widget.bg_fill = if *checked {
-				p.accent
-			} else {
-				egui::Color32::TRANSPARENT
-			};
-		}
-		ui.add_enabled(
-			enabled,
-			egui::Checkbox::new(
-				checked,
-				RichText::new(translate("polls-creator-multiple-answers")).size(14.0),
-			),
-		);
+	ui.add_enabled_ui(enabled, |ui| {
+		design::switch(ui, "polls-creator-multiple-answers", None, checked);
 	});
 }
 

@@ -445,7 +445,7 @@ impl ExtensionUi {
 					);
 					icons::paint(
 						ui.painter(),
-						icons::Icon::Sparkle,
+						icons::Icon::Sliders,
 						egui::Rect::from_center_size(icon.center(), egui::Vec2::splat(16.0)),
 						colors.accent,
 					);
@@ -552,7 +552,7 @@ impl ExtensionUi {
 		let mut requests = Vec::new();
 		let close = ui
 			.scope(|ui| {
-				ui.set_max_width(ui.available_width().min(720.0));
+				ui.set_max_width(ui.available_width().min(design::SETTINGS_CONTENT_WIDTH));
 				editor.toolbar(ui, self.busy, &mut requests)
 			})
 			.inner;
@@ -1360,7 +1360,7 @@ impl ExtensionUi {
 							ui.add(
 								egui::Label::new(
 									egui::RichText::new(&self.status)
-										.size(12.5)
+										.size(design::FONT_CAPTION)
 										.color(colors.text),
 								)
 								.wrap(),
@@ -1565,7 +1565,7 @@ impl ExtensionUi {
 						icons::paint(
 							ui.painter(),
 							if query.is_empty() {
-								icons::Icon::Sparkle
+								icons::Icon::Sliders
 							} else {
 								icons::Icon::Search
 							},
@@ -1583,7 +1583,7 @@ impl ExtensionUi {
 										(true, false) => "extensions-ui-settings-no-extensions-yet",
 									},
 								),
-								17.0,
+								design::FONT_TITLE,
 							)
 							.color(colors.text_strong),
 						);
@@ -1596,7 +1596,7 @@ impl ExtensionUi {
 									"extensions-ui-settings-try-a-different-name-or-creator"
 								},
 							))
-							.size(13.0)
+							.size(design::FONT_BODY)
 							.color(colors.muted),
 						);
 					});
@@ -1613,27 +1613,22 @@ impl ExtensionUi {
 			if !still_removable {
 				self.confirm_remove_theme = None;
 			} else {
-				match crate::dialog::Confirm::new(
-					"remove-local-theme",
-					"extensions-ui-remove-local-theme-title",
-					crate::i18n::translate_args(
+				ui.add_space(8.0);
+				if let Some(confirmed) = crate::server_settings::inline_confirm_gated(
+					ui,
+					!self.busy,
+					&crate::i18n::translate_args(
 						"extensions-ui-remove-local-theme-message",
 						&[("name", &name)],
 					),
-				)
-				.danger()
-				.confirm_label("extensions-ui-remove-local-theme-confirm")
-				.enabled(!self.busy)
-				.show(ui.ctx())
-				{
-					Some(crate::dialog::Choice::Confirmed) => {
-						self.confirm_remove_theme = None;
+					"extensions-ui-remove-local-theme-confirm",
+					"dialog-module-cancel",
+					true,
+				) {
+					self.confirm_remove_theme = None;
+					if confirmed && !self.busy {
 						disable = Some(id);
 					}
-					Some(crate::dialog::Choice::Cancelled) => {
-						self.confirm_remove_theme = None;
-					}
-					None => {}
 				}
 			}
 		}
@@ -1681,13 +1676,6 @@ impl ExtensionUi {
 							&crate::i18n::translate("extensions-ui-card-body-cleanup-pending"),
 							colors.warning,
 							design::mix(colors.raised, colors.warning, 0.16),
-						);
-					} else if entry.enabled && active {
-						badge(
-							ui,
-							&crate::i18n::translate("extensions-ui-card-body-active"),
-							colors.accent_text,
-							colors.accent,
 						);
 					} else if entry.enabled && entry.update_available {
 						update_requested = ui
@@ -1754,7 +1742,7 @@ impl ExtensionUi {
 									crate::i18n::translate("extensions-ui-card-body-by"),
 									entry.manifest.author
 								))
-								.size(12.0)
+								.size(design::FONT_CAPTION)
 								.color(colors.muted),
 							)
 							.truncate(),
@@ -1765,11 +1753,6 @@ impl ExtensionUi {
 			});
 		} else {
 			ui.horizontal(|ui| {
-				ui.label(design::eyebrow(
-					ui,
-					crate::i18n::translate("extensions-ui-card-body-plugin"),
-					colors.muted,
-				));
 				ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
 					ui.spacing_mut().item_spacing.x = 6.0;
 					if entry.cleanup_pending {
@@ -1779,21 +1762,13 @@ impl ExtensionUi {
 							colors.warning,
 							design::mix(colors.raised, colors.warning, 0.16),
 						);
-					} else if entry.enabled {
+					} else if entry.enabled && entry.update_available {
 						badge(
 							ui,
-							&crate::i18n::translate("extensions-ui-card-body-enabled"),
-							colors.positive,
-							design::mix(colors.raised, colors.positive, 0.16),
+							&crate::i18n::translate("extensions-ui-card-body-update"),
+							colors.link,
+							design::mix(colors.raised, colors.accent, 0.2),
 						);
-						if entry.update_available {
-							badge(
-								ui,
-								&crate::i18n::translate("extensions-ui-card-body-update"),
-								colors.link,
-								design::mix(colors.raised, colors.accent, 0.2),
-							);
-						}
 					}
 				});
 			});
@@ -1881,17 +1856,9 @@ impl ExtensionUi {
 								"extensions-ui-card-body-review-and-enable"
 							},
 							egui::vec2(width, FOOTER_HEIGHT),
-							if self.themes { neutral } else { colors.accent },
-							if self.themes {
-								outline
-							} else {
-								egui::Stroke::NONE
-							},
-							if self.themes {
-								colors.text_strong
-							} else {
-								colors.accent_text
-							},
+							neutral,
+							outline,
+							colors.text_strong,
 						)
 					})
 					.inner
@@ -1939,9 +1906,9 @@ impl ExtensionUi {
 								ui,
 								"extensions-ui-card-body-use-theme",
 								egui::vec2(width, FOOTER_HEIGHT),
-								colors.accent,
-								egui::Stroke::NONE,
-								colors.accent_text,
+								neutral,
+								outline,
+								colors.text_strong,
 							)
 						})
 						.inner
@@ -2121,7 +2088,7 @@ impl ExtensionUi {
 								ui.painter().rect_filled(rect, 6, colors.sidebar);
 								icons::paint(
 									ui.painter(),
-									icons::Icon::Sparkle,
+									icons::Icon::Sliders,
 									egui::Rect::from_center_size(
 										rect.center(),
 										egui::Vec2::splat(20.0),
@@ -2187,7 +2154,7 @@ impl ExtensionUi {
 									);
 									let size = format!(
 										"{:.1}",
-										consent.entry.download_bytes as f64 / 1024.0
+										consent.entry.download_bytes as f64 / 1000.0
 									);
 									badge(
 										ui,
@@ -2238,7 +2205,7 @@ impl ExtensionUi {
 									egui::RichText::new(crate::i18n::translate(
 										"extensions-ui-consent-modal-unreviewed-package-its-source-has-not-been-reviewed-for-the",
 									))
-									.size(12.5)
+									.size(design::FONT_CAPTION)
 									.color(colors.text),
 								);
 							});
@@ -2702,18 +2669,12 @@ fn draw_native_preview(
 	{
 		plate(0.0, 0.0, 1.0, 1.0, colors.chat, radius);
 		panel(0.08, 0.12, 0.84, 0.68, colors.raised);
-		let center = at(0.5, 0.40);
-		let r = rect.height() * 0.15;
-		painter.circle_filled(center, r, colors.accent);
-		for x in [-0.35, 0.35] {
-			painter.circle_filled(center + egui::vec2(r * x, -r * 0.2), r * 0.09, colors.chat);
-		}
-		painter.line_segment(
-			[
-				center + egui::vec2(-r * 0.3, r * 0.35),
-				center + egui::vec2(r * 0.3, r * 0.35),
-			],
-			egui::Stroke::new((r * 0.08).max(1.0), colors.chat),
+		let icon_size = (rect.height() * 0.28).clamp(16.0, 32.0);
+		icons::paint(
+			&painter,
+			icons::Icon::Image,
+			egui::Rect::from_center_size(at(0.5, 0.40), egui::Vec2::splat(icon_size)),
+			colors.muted,
 		);
 		if rect.width() >= 150.0 {
 			painter.text(
@@ -2897,7 +2858,7 @@ fn paint_button(
 	);
 	let mut job = egui::text::LayoutJob::simple_singleline(
 		label,
-		egui::FontId::new(13.5, design::medium_family(ui.ctx())),
+		egui::FontId::new(design::FONT_BODY, design::medium_family(ui.ctx())),
 		text,
 	);
 	job.wrap = egui::text::TextWrapping::truncate_at_width((rect.width() - 12.0).max(1.0));
@@ -2978,7 +2939,7 @@ fn quiet_action(
 fn badge(ui: &mut egui::Ui, text: &str, foreground: egui::Color32, background: egui::Color32) {
 	let galley = ui.painter().layout_no_wrap(
 		text.to_owned(),
-		egui::FontId::proportional(11.0),
+		egui::FontId::proportional(design::FONT_CAPTION),
 		foreground,
 	);
 	let (rect, _) =
@@ -3101,7 +3062,7 @@ pub(crate) fn render_elements(
 					.or_insert_with(|| checked.to_string());
 				let mut checked = value == "true";
 				if ui
-					.push_id(id, |ui| ui.checkbox(&mut checked, label))
+					.push_id(id, |ui| design::switch(ui, label, None, &mut checked))
 					.inner
 					.changed()
 				{

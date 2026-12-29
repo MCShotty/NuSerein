@@ -240,11 +240,11 @@ account-menu-status-invisible = Unsichtbar
 
 ## crates/ui/src/archives.rs
 # Context: show
-archives-active-threads = AKTIVE Threads
+archives-active-threads = Aktive Threads
 # Context: show
 archives-show-active-threads-come-from-the-session-older-threads-load-25 = Aktive Threads stammen aus der Sitzung. Ältere Threads laden jeweils 25. Beim Öffnen werden Nachrichten geladen, ohne beizutreten.
 # Context: show
-archives-show-archives-active-threads = Archiviert aktive Threads
+archives-show-archives-active-threads = aktive Threads
 # Context: show
 archives-show-archives-are-unavailable-while-disconnected-or-without-channel-access = Bei getrennter Verbindung oder ohne Kanalzugriff sind Archive nicht verfügbar.
 # Context: show
@@ -260,7 +260,7 @@ archives-show-no-older-threads-reported-by-the-service = Der Dienst hat keine ä
 # Context: show
 archives-show-no-older-threads-returned = Es wurden keine älteren Threads zurückgegeben.
 # Context: show
-archives-show-older-threads = ÄLTERE THEMEN
+archives-show-older-threads = Ältere Threads
 # Context: show
 archives-show-private-archives-require-permission-from-the-service = Für private Archive ist eine Genehmigung des Dienstes erforderlich.
 # Context: show
@@ -278,7 +278,7 @@ archives-thread-card-started-by = Begonnen von
 # Context: download_button
 attachments-download-button-a-download-is-already-active = Ein Download ist bereits aktiv
 # Context: download_button
-attachments-download-button-choose-where-to-save-this-file-up-to-100-mib = Wählen Sie, wo diese Datei gespeichert werden soll · bis zu 100 MiB
+attachments-download-button-choose-where-to-save-this-file-up-to-100-mib = Wählen Sie, wo diese Datei gespeichert werden soll · bis zu 100 MB
 # Context: download_button
 attachments-download-button-download = Herunterladen
 # Context: download_button
@@ -754,7 +754,7 @@ design-account-row-with-remove-forget-this-account-on-this-device = Vergessen Si
 # Context: color_edit
 design-color-edit-hex-color-rrggbb-click-to-type-or-paste = Hex-Farbe: #RRGGBB. Klicken Sie, um etwas einzugeben oder einzufügen.
 # Context: save_bar
-design-save-bar-careful-you-have-unsaved-changes = Vorsicht – Sie haben nicht gespeicherte Änderungen!
+design-save-bar-careful-you-have-unsaved-changes = Nicht gespeicherte Änderungen
 design-save-bar-save-changes = Änderungen speichern
 design-save-bar-reset = Zurücksetzen
 
@@ -1037,7 +1037,7 @@ fonts-show-reset = Zurücksetzen
 # Context: show
 fonts-show-the-quick-brown-fox-jumps-over-the-lazy-dog-0123456789 = Der schnelle Braunfuchs springt über den faulen Hund. 0123456789
 # Context: show
-fonts-show-ttf-or-otf-up-to-32-mib-saved-on-this = TTF oder OTF, bis zu 32 MiB. Auf diesem Gerät gespeichert. Code behält seine Monospace-Schriftart.
+fonts-show-ttf-or-otf-up-to-32-mib-saved-on-this = TTF oder OTF, bis zu 32 MB. Auf diesem Gerät gespeichert. Code behält seine Monospace-Schriftart.
 # Context: show
 fonts-show-typography = Typografie
 
@@ -1419,7 +1419,7 @@ guild-folders-server-folders-move-up = Bewegen Sie sich nach oben
 # Context: server_folders
 guild-folders-server-folders-name-this-folder-and-pick-the-colour-shown-on-the = Benennen Sie diesen Ordner und wählen Sie die Farbe aus, die auf der Serverschiene angezeigt wird.
 # Context: server_folders
-guild-folders-server-folders-refresh-folders-from-discord = Ordner von Discord aktualisieren
+guild-folders-server-folders-refresh-folders-from-discord = Ordner aktualisieren
 # Context: server_folders
 guild-folders-server-folders-retry = Wiederholen
 # Context: server_folders
@@ -2797,7 +2797,7 @@ server-integrations-app-service = Service
 # Context: app
 server-integrations-app-this-integration-is-no-longer-available = Diese Integration ist nicht mehr verfügbar.
 # Context: copy_button
-server-integrations-copy-button-copied = Kopiert!
+server-integrations-copy-button-copied = Kopiert
 # Context: copy_button
 server-integrations-copy-button-copy-webhook-url = Webhook-URL kopieren
 # Context: editor
@@ -2953,7 +2953,7 @@ server-invite-uses-label-no-limit = Keine Begrenzung
 # Context: show
 server-invites-show-active-invite-links = AKTIVE EINLADUNGSLINKS
 # Context: show
-server-invites-show-copied = Kopiert!
+server-invites-show-copied = Kopiert
 # Context: show
 server-invites-show-copy-invite-link = Einladungslink kopieren
 # Context: show
@@ -3047,9 +3047,9 @@ server-roles-display-second-gradient-color = Zweite Farbverlaufsfarbe
 # Context: display
 server-roles-display-this-is-how-members-with-this-role-appear = So erscheinen Mitglieder mit dieser Rolle.
 # Context: display
-server-roles-display-upload-an-image-under-256-kib-or-choose-a-unicode = Laden Sie ein Bild unter 256 KiB hoch oder wählen Sie ein Unicode-Emoji. Wir empfehlen mindestens 64×64 Pixel.
+server-roles-display-upload-an-image-under-256-kib-or-choose-a-unicode = Laden Sie ein Bild unter 256 KB hoch oder wählen Sie ein Unicode-Emoji. Wir empfehlen mindestens 64×64 Pixel.
 # Context: editor
-server-roles-editor-back-to-roles = ← Zurück zu Rollen
+server-roles-editor-back-to-roles = Zurück zu Rollen
 # Context: editor
 server-roles-editor-choose-role = Wählen Sie eine Rolle
 # Context: editor
@@ -3114,7 +3114,7 @@ server-roles-members-search-members = Mitglieder suchen
 # Context: members
 server-roles-members-showing = Zeigt
 # Context: navigation
-server-roles-navigation-back = ← ZURÜCK
+server-roles-navigation-back = Zurück
 # Context: navigation
 server-roles-navigation-create-role = Rolle erstellen
 # Context: permissions
@@ -3384,7 +3384,7 @@ server-stickers-show-description-optional = Beschreibung (optional)
 # Context: show
 server-stickers-show-edit = Bearbeiten
 # Context: show
-server-stickers-show-for-example = Zum Beispiel: 🐀
+server-stickers-show-for-example = Zum Beispiel: :rat:
 # Context: show
 server-stickers-show-loading = Laden…
 # Context: show
@@ -3480,7 +3480,7 @@ settings-activity-status-request-failed = Die Änderung konnte nicht angefordert
 # Context: activity_settings
 settings-activity-current-game = Aktuelles Spiel
 # Context: activity_settings
-settings-activity-now-playing = Spielt gerade!
+settings-activity-now-playing = Spielt gerade
 # Context: activity_settings
 settings-activity-stop-detecting-current = Nicht dieses Spiel? Erkennung beenden.
 # Context: activity_settings
@@ -3492,7 +3492,7 @@ settings-activity-turn-on-sharing = Aktiviere oben „Spielaktivitäten teilen�
 # Context: activity_settings
 settings-activity-not-seeing-your-game = Dein Spiel fehlt?
 # Context: activity_settings
-settings-activity-add-it = Füge es hinzu!
+settings-activity-add-it = Füge es hinzu
 # Context: activity_settings
 settings-activity-added-games = Hinzugefügte Spiele
 # Context: activity_settings
@@ -3731,7 +3731,7 @@ theme-editor-cover-card-choose-cover = Cover auswählen
 # Context: cover_card
 theme-editor-cover-card-custom-cover = Maßgeschneiderte Abdeckung
 # Context: cover_card
-theme-editor-cover-card-png-or-jpeg-up-to-2-mib-this-image-does = PNG oder JPEG, bis zu 2 MiB. Dieses Bild verändert den Chat-Hintergrund nicht.
+theme-editor-cover-card-png-or-jpeg-up-to-2-mib-this-image-does = PNG oder JPEG, bis zu 2 MB. Dieses Bild verändert den Chat-Hintergrund nicht.
 # Context: cover_card
 theme-editor-cover-card-remove = Entfernen
 # Context: cover_card
@@ -3757,7 +3757,7 @@ theme-editor-image-card-no-image-selected = Kein Bild ausgewählt
 # Context: image_card
 theme-editor-image-card-pixels = Pixel
 # Context: image_card
-theme-editor-image-card-png-or-jpeg-up-to-2-mib = PNG oder JPEG, bis zu 2 MiB
+theme-editor-image-card-png-or-jpeg-up-to-2-mib = PNG oder JPEG, bis zu 2 MB
 # Context: image_card
 theme-editor-image-card-remove = Entfernen
 # Context: image_card
@@ -3975,7 +3975,7 @@ timeline-show-with-scroll-display-limited-copy-message-for-the-full-text = Anzei
 # Context: show_with_scroll
 timeline-show-with-scroll-edited = (bearbeitet)
 # Context: show_with_scroll
-timeline-show-with-scroll-forwarded = ↪ Weitergeleitet
+timeline-show-with-scroll-forwarded = Weitergeleitet
 # Context: show_with_scroll
 # Context: show_with_scroll
 timeline-show-with-scroll-history-is-not-available-yet-use-reload-to-try-again = Der Verlauf ist noch nicht verfügbar. Verwenden Sie „Neu laden“, um es erneut zu versuchen.
@@ -3988,7 +3988,7 @@ timeline-show-with-scroll-message-history-is-unavailable-with-current-permission
 # Context: show_with_scroll
 timeline-show-with-scroll-no-messages-yet-start-the-conversation-below = Noch keine Nachrichten. Beginnen Sie das Gespräch unten.
 # Context: show_with_scroll
-timeline-show-with-scroll-only-you-can-see-this = Nur Sie können dies sehen •
+timeline-show-with-scroll-only-you-can-see-this = Nur Sie können dies sehen ·
 # Context: show_with_scroll
 timeline-show-with-scroll-open-in-discord = Im Discord öffnen
 # Context: show_with_scroll
@@ -4472,7 +4472,7 @@ pending-status-sending = Wird gesendet…
 pending-status-unknown = Zustellung unbekannt
 pending-status-not-sent = Nicht gesendet
 pending-status-sent = Gesendet
-profiles-friend-action-remove = Freunde ✓ · zum Entfernen klicken
+profiles-friend-action-remove = Freunde
 profiles-friend-action-accept = Freundschaftsanfrage annehmen
 profiles-friend-action-sent = Freundschaftsanfrage gesendet
 profiles-friend-action-loading = Freundschaftsstatus wird geladen…
@@ -4583,7 +4583,7 @@ server-settings-page-safety = Sicherheitseinstellungen
 
 server-settings-nav-title = Servereinstellungen
 
-server-settings-safety-subtitle = Legen Sie fest, wer auf diesem Server schreiben darf und welche Medien Discord auf explizite Inhalte prüft.
+server-settings-safety-subtitle = Schützen Sie Ihren Server mit Sicherheitsmaßnahmen, Verifizierungsregeln und Inhaltsfiltern.
 
 server-settings-safety-community-note = Community-Server benötigen mindestens die Verifizierungsstufe Niedrig und müssen Medien aller Mitglieder prüfen.
 
@@ -5201,11 +5201,11 @@ attachments-viewer-loading-image = Bild wird geladen
 attachments-viewer-full-quality-unavailable = Volle Qualität nicht verfügbar
 attachments-viewer-view-image = Bild { $name } ansehen
 attachments-viewer-enlarge-image = Bild vergrößern
-attachments-viewer-previous = Zurück (←)
-attachments-viewer-next = Weiter (→)
+attachments-viewer-previous = Zurück
+attachments-viewer-next = Weiter
 video-provider-fullscreen = Vollbild
 video-provider-exit-fullscreen = Beenden Sie den Vollbildmodus
-conversation-unsupported-type = Nicht unterstützter Nachrichtentyp { $kind } · Vorschau nicht verfügbar
+conversation-unsupported-type = Nicht unterstützte Nachricht · Vorschau nicht verfügbar
 conversation-poll-unavailable = Umfrage · Vorschau nicht verfügbar
 conversation-sticker-unavailable = Aufkleber · Vorschau nicht verfügbar
 conversation-components-unavailable = Komponenten · Vorschau nicht verfügbar
@@ -5567,9 +5567,9 @@ voice-fullscreen-exit-hint = Vollbild beenden (Esc)
 
 # Explicit background refresh.
 force-sync-settings-title = Discord-Daten synchronisieren
-force-sync-title = Synchronisierung erzwingen
+force-sync-title = Discord-Daten synchronisieren
 force-sync-account = Gesamtes Konto synchronisieren
-force-sync-server = Diesen Server synchronisieren
+force-sync-server = Serverdaten synchronisieren
 force-sync-view-progress = Fortschritt anzeigen
 force-sync-scope-account = Gesamtes Konto
 force-sync-scope-server = Ausgewählter Server

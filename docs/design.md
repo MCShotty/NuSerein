@@ -157,6 +157,44 @@ Search previews, profile code blocks, component modals and opaque component cont
 their normal card/code fills. Pending upload cards and their preview wells retain their
 palette surfaces in both message and forum composers, independently of chat transparency.
 
+## Interface discipline
+
+All workspace, chat, voice, and settings surfaces follow one shared set of rules in
+`crates/ui/src/design.rs` and `crates/ui/src/dialog.rs`:
+
+- **Font scale:** Use the shared `FONT_*` tokens (`12` caption/metadata, `14` UI body/controls,
+  `15` chat body, `18` section/workspace titles, `20` compact page titles, `24` page titles) and
+  semantic helpers (`caption`, `supporting`, `row_title`, `section_title`) rather than ad-hoc sizes.
+- **Concentric corners and fewer borders:** Compute nested corner radii via
+  `design::inner_radius(outer, pad)` (floor `RADIUS_MICRO`), with `RADIUS_OVERLAY` (`12`) on cards
+  and popovers and `RADIUS_CONTROL` (`8`) or inset radii inside. Separate groups with whitespace
+  and surface steps rather than stacked box borders; keep semantic left stripes strictly for
+  Discord embeds, mentions, replies, and forwarded quotes.
+- **Slim floating scrollbars:** Use `foreground_color: true`, `6px` bar / `4px` floating handle,
+  zero dormant/active track opacity, and a `32px` minimum handle length across all scroll areas.
+- **Non-modal settings and inline confirmations:** `SettingsShell` renders as a full-window
+  workspace sheet (`SETTINGS_CONTENT_WIDTH = 740px`, `CONTROL_DROPDOWN_WIDTH = 220px`) rather than
+  a dark-backdrop `egui::Modal`, so destructive confirmations and crop/upload/edit flows run inline
+  (`design::inline_confirm` or a Back subview) instead of nesting modals.
+- **Uniform controls and row states:** Use `design::switch` for settings booleans (full-row hover
+  fill, horizontal padding, full-row focus outline), `design::list_row` for clickable list items,
+  standardized heights (`BUTTON_HEIGHT = 36`, `COMPACT_BUTTON_HEIGHT = 28`, `ROW_HEIGHT = 34`),
+  one filled primary action per surface, and verb+object action button labels.
+- **Sentence-case labels, no decorative chrome:** Keep section headings, field labels, and group
+  titles in sentence case (no forced ALL-CAPS eyebrows). Keep chrome free of sparkles, decorative
+  emoji icons, arrows on action buttons (external URL links may keep `↗`), and unordered numbering.
+- **Immediate navigation and static skeletons:** View switches render immediately at full opacity
+  without fade-ins or slide-in entrance transitions. Render static neutral `design::skeleton_rows`
+  matching final row geometry while loading instead of flashing empty states or jumping layouts.
+- **Tabular numbers, dates, and units:** Right-align numeric columns with `design::numeric_cell` /
+  `numeric_font`, format dates through `local_time` using the active `DateOrder` (no comma between
+  date and clock, `"at"` on long timestamps), format durations with `local_time::format_duration`,
+  and use decimal `B / KB / MB / GB` (`local_time::format_bytes`) and `kbps / Mbps`.
+- **Plain copy and subtle toasts:** Use US English, plain customer words without raw HTTP paths or
+  internal jargon, specific error causes with next steps, and omit success toasts when the inline
+  UI already visibly reflects the change (reserving toasts for errors, warnings, and non-obvious
+  completions such as sending a friend request or copying).
+
 ## Brand mark and server rail
 
 The application mark is NuSerein’s Signal N (`assets/brand/`): an N and waveform in a speech
@@ -175,7 +213,7 @@ window/menu radius, softer than the 4px/8px pair the layout started from.
 Inter (Regular, Medium, SemiBold; SIL OFL 1.1) leads proportional text; egui's default faces and
 the bundled Noto CJK/Arabic fallbacks follow in every family. egui has no synthetic bold, so
 `design::semibold`/`design::medium` select the heavier families for author names, headings,
-unread/selected channel names and 12px eyebrows. Category names retain their original case;
+unread/selected channel names and 12px sentence-case labels. Category names retain their original case;
 read channel names use the regular face. Body stays at 15 points, with 12-point metadata and
 14-point supporting copy. Workspace headers use 18-point SemiBold; page and dialog titles use
 24 points or 20 when compact. Keep descriptions close to their titles, with a larger gap before

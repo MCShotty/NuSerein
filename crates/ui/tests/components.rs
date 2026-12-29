@@ -219,7 +219,7 @@ fn optional_modal_select_can_clear_a_default_and_submit() {
 	preview.labels.reverse();
 	preview.click("First");
 	preview.click("Clear selection");
-	preview.click("Submit");
+	preview.click("Send response");
 	assert!(matches!(&preview.interaction().data,
 		interactions::Data::Modal { components, .. }
 		if components[0].component.as_ref().unwrap().values.is_empty()));

@@ -90,13 +90,14 @@ fn render_guide_content(
 		dialog::notice(ui, dialog::Level::Error, error);
 	}
 	if state.member_guide.pending {
-		ui.add(crate::design::Busy::new());
+		design::skeleton_rows(ui, 3, 64.0, true);
 	}
 	if let Some(snapshot) = snapshot {
 		if !snapshot.guide.enabled {
 			ui.label(i18n::translate("member-guide-unavailable"));
 			return;
 		}
+		let colors = design::palette(ui);
 		let welcome = snapshot.guide.message.replace(
 			"[@username]",
 			state.user.as_ref().map_or("member", |u| &u.name),
@@ -105,48 +106,231 @@ fn render_guide_content(
 			avatars.show_guide_header(ui, guild, hash, state.demo);
 		}
 		welcome_authors(ui, state, guild, &snapshot.guide.authors, avatars);
-		ui.heading(welcome);
+		ui.label(design::semibold(ui, &welcome, design::FONT_TITLE).color(colors.text_strong));
 		design::section(ui, "community-new-member-actions", None);
 		for action in &snapshot.guide.actions {
 			ui.push_id(action.channel, |ui| {
-				design::card(ui, |ui| {
-					crate::community_admin::guide_icon(ui, avatars, action, false, state.demo);
-					let done = snapshot.completed.contains(&action.channel);
-					ui.strong(format!("{} {}", if done { "✓" } else { "○" }, action.title));
-					ui.label(&action.description);
-					if ui
-						.add_enabled(
-							state.can_view(action.channel),
-							egui::Button::new(i18n::translate(if action.action == 1 {
-								"member-guide-chat"
-							} else {
-								"member-guide-view"
-							})),
-						)
-						.clicked()
-					{
+				let can_view = state.can_view(action.channel);
+				let done = snapshot.completed.contains(&action.channel);
+				let card_id = ui.scope_id().with("guide-action");
+				let rect_key = card_id.with("rect");
+				let prev_rect = ui.data(|d| d.get_temp::<egui::Rect>(rect_key));
+				let bg = prev_rect
+					.filter(|r| can_view && ui.is_rect_visible(*r))
+					.map(|r| ui.interact(r, card_id, egui::Sense::click()));
+				let hot = bg
+					.as_ref()
+					.is_some_and(|r| ui.rect_contains_pointer(r.rect) || r.has_focus());
+				let button_label = i18n::translate(if action.action == 1 {
+					"member-guide-chat"
+				} else {
+					"member-guide-view"
+				});
+				let button_reserve = (ui
+					.painter()
+					.layout_no_wrap(
+						button_label.clone(),
+						egui::FontId::new(design::FONT_CAPTION, design::medium_family(ui.ctx())),
+						colors.text,
+					)
+					.size()
+					.x + 28.0)
+					.max(60.0) + 12.0;
+				let mut button_hit = false;
+				let frame = egui::Frame::new()
+					.fill(if hot {
+						design::row_highlight(ui, colors.hover, 1.0)
+					} else {
+						colors.raised
+					})
+					.corner_radius(design::RADIUS_OVERLAY)
+					.inner_margin(egui::Margin::same(12))
+					.show(ui, |ui| {
+						ui.set_width(ui.available_width());
+						ui.horizontal(|ui| {
+							ui.spacing_mut().item_spacing.x = 12.0;
+							crate::community_admin::guide_icon(
+								ui, avatars, action, false, state.demo,
+							);
+							let text_w = (ui.available_width() - button_reserve).max(40.0);
+							ui.allocate_ui_with_layout(
+								egui::vec2(text_w, 0.0),
+								egui::Layout::top_down(egui::Align::Min),
+								|ui| {
+									ui.set_width(text_w);
+									ui.spacing_mut().item_spacing.y = 2.0;
+									ui.horizontal(|ui| {
+										ui.spacing_mut().item_spacing.x = 6.0;
+										if done {
+											crate::icons::inline(
+												ui,
+												crate::icons::Icon::Check,
+												14.0,
+												colors.positive,
+											);
+										} else {
+											let (dot_rect, _) = ui.allocate_exact_size(
+												egui::Vec2::splat(14.0),
+												egui::Sense::hover(),
+											);
+											ui.painter().circle_stroke(
+												dot_rect.center(),
+												5.5,
+												egui::Stroke::new(1.5, colors.muted),
+											);
+										}
+										ui.add(
+											egui::Label::new(
+												design::semibold(
+													ui,
+													&action.title,
+													design::FONT_BODY,
+												)
+												.color(colors.text_strong),
+											)
+											.wrap(),
+										);
+									});
+									if !action.description.is_empty() {
+										ui.add(
+											egui::Label::new(
+												egui::RichText::new(&action.description)
+													.size(design::FONT_CAPTION)
+													.color(colors.muted),
+											)
+											.wrap(),
+										);
+									}
+								},
+							);
+							ui.with_layout(
+								egui::Layout::right_to_left(egui::Align::Center),
+								|ui| {
+									if design::compact_button_enabled(
+										ui,
+										can_view,
+										&button_label,
+										design::ButtonKind::Outline,
+									)
+									.clicked()
+									{
+										button_hit = true;
+										*visit = Some(action.channel);
+									}
+								},
+							);
+						});
+					});
+				ui.data_mut(|d| d.insert_temp(rect_key, frame.response.rect));
+				if let Some(bg) = bg {
+					bg.widget_info(|| {
+						egui::WidgetInfo::labeled(egui::Role::Button, can_view, &action.title)
+					});
+					design::focus_outline(ui, &bg, design::RADIUS_OVERLAY);
+					if bg.clicked() && !button_hit {
 						*visit = Some(action.channel);
 					}
-				});
+				}
 			});
 		}
 		design::section(ui, "community-resource-channels", None);
 		for resource in &snapshot.guide.resources {
 			ui.push_id(resource.channel, |ui| {
-				design::card(ui, |ui| {
-					crate::community_admin::guide_icon(ui, avatars, resource, true, state.demo);
-					ui.strong(&resource.title);
-					ui.label(&resource.description);
-					if ui
-						.add_enabled(
-							state.can_view(resource.channel),
-							egui::Button::new(i18n::translate("member-guide-view")),
-						)
-						.clicked()
-					{
+				let can_view = state.can_view(resource.channel);
+				let card_id = ui.scope_id().with("guide-resource");
+				let rect_key = card_id.with("rect");
+				let prev_rect = ui.data(|d| d.get_temp::<egui::Rect>(rect_key));
+				let bg = prev_rect
+					.filter(|r| can_view && ui.is_rect_visible(*r))
+					.map(|r| ui.interact(r, card_id, egui::Sense::click()));
+				let hot = bg
+					.as_ref()
+					.is_some_and(|r| ui.rect_contains_pointer(r.rect) || r.has_focus());
+				let button_label = i18n::translate("member-guide-view");
+				let button_reserve = (ui
+					.painter()
+					.layout_no_wrap(
+						button_label.clone(),
+						egui::FontId::new(design::FONT_CAPTION, design::medium_family(ui.ctx())),
+						colors.text,
+					)
+					.size()
+					.x + 28.0)
+					.max(60.0) + 12.0;
+				let mut button_hit = false;
+				let frame = egui::Frame::new()
+					.fill(if hot {
+						design::row_highlight(ui, colors.hover, 1.0)
+					} else {
+						colors.raised
+					})
+					.corner_radius(design::RADIUS_OVERLAY)
+					.inner_margin(egui::Margin::same(12))
+					.show(ui, |ui| {
+						ui.set_width(ui.available_width());
+						ui.horizontal(|ui| {
+							ui.spacing_mut().item_spacing.x = 12.0;
+							crate::community_admin::guide_icon(
+								ui, avatars, resource, true, state.demo,
+							);
+							let text_w = (ui.available_width() - button_reserve).max(40.0);
+							ui.allocate_ui_with_layout(
+								egui::vec2(text_w, 0.0),
+								egui::Layout::top_down(egui::Align::Min),
+								|ui| {
+									ui.set_width(text_w);
+									ui.spacing_mut().item_spacing.y = 2.0;
+									ui.add(
+										egui::Label::new(
+											design::semibold(
+												ui,
+												&resource.title,
+												design::FONT_BODY,
+											)
+											.color(colors.text_strong),
+										)
+										.wrap(),
+									);
+									if !resource.description.is_empty() {
+										ui.add(
+											egui::Label::new(
+												egui::RichText::new(&resource.description)
+													.size(design::FONT_CAPTION)
+													.color(colors.muted),
+											)
+											.wrap(),
+										);
+									}
+								},
+							);
+							ui.with_layout(
+								egui::Layout::right_to_left(egui::Align::Center),
+								|ui| {
+									if design::compact_button_enabled(
+										ui,
+										can_view,
+										&button_label,
+										design::ButtonKind::Outline,
+									)
+									.clicked()
+									{
+										button_hit = true;
+										*visit = Some(resource.channel);
+									}
+								},
+							);
+						});
+					});
+				ui.data_mut(|d| d.insert_temp(rect_key, frame.response.rect));
+				if let Some(bg) = bg {
+					bg.widget_info(|| {
+						egui::WidgetInfo::labeled(egui::Role::Button, can_view, &resource.title)
+					});
+					design::focus_outline(ui, &bg, design::RADIUS_OVERLAY);
+					if bg.clicked() && !button_hit {
 						*visit = Some(resource.channel);
 					}
-				});
+				}
 			});
 		}
 	} else if !state.member_guide.pending {
@@ -177,7 +361,6 @@ pub(super) fn show_inline(
 	let mut visit = None;
 	let mut close = false;
 	let mut reload = false;
-	let colors = design::palette(ui);
 	let available = ui.available_rect_before_wrap();
 	ui.set_min_size(available.size());
 	let margin = if available.width() < 500.0 {
@@ -194,7 +377,8 @@ pub(super) fn show_inline(
 		),
 	);
 	ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-		ui.horizontal(|ui| {
+		ui.horizontal_top(|ui| {
+			ui.spacing_mut().item_spacing.x = 8.0;
 			if crate::icons::button(
 				ui,
 				crate::icons::Icon::ArrowLeft,
@@ -205,25 +389,24 @@ pub(super) fn show_inline(
 			{
 				close = true;
 			}
-			ui.vertical(|ui| {
-				ui.label(
-					design::semibold(ui, i18n::translate("community-guide"), 22.0)
-						.color(colors.text_strong),
+			ui.allocate_ui(egui::vec2(ui.available_width().max(40.0), 0.0), |ui| {
+				design::page_header(
+					ui,
+					"community-guide",
+					(!name.is_empty()).then_some(name.as_str()),
+					|ui| {
+						if design::compact_button_enabled(
+							ui,
+							!state.member_guide.pending,
+							&i18n::translate("community-reload"),
+							design::ButtonKind::Outline,
+						)
+						.clicked()
+						{
+							reload = true;
+						}
+					},
 				);
-				if !name.is_empty() {
-					ui.label(egui::RichText::new(&name).size(13.0).color(colors.muted));
-				}
-			});
-			ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-				if ui
-					.add_enabled(
-						!state.member_guide.pending,
-						egui::Button::new(i18n::translate("community-reload")),
-					)
-					.clicked()
-				{
-					reload = true;
-				}
 			});
 		});
 		ui.add_space(8.0);
@@ -292,12 +475,13 @@ pub(super) fn show(
 			d.footer(|ui| {
 				close =
 					dialog::action(ui, "onboarding-show-close", dialog::Action::Neutral).clicked();
-				reload = ui
-					.add_enabled(
-						!state.member_guide.pending,
-						egui::Button::new(i18n::translate("community-reload")),
-					)
-					.clicked();
+				reload = design::button_enabled(
+					ui,
+					!state.member_guide.pending,
+					"community-reload",
+					design::ButtonKind::Outline,
+				)
+				.clicked();
 			});
 		});
 	if reload && let Some(command) = state.request_member_guide(Action::Load) {
