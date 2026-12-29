@@ -638,6 +638,7 @@ impl State {
 		self.guilds.retain(|g| g.id != guild);
 		self.remove_server_display(guild);
 		self.force_sync_banners.remove(&guild);
+		self.soundboard.remove_synced_guild_sounds(guild);
 		self.guild_clans.remove(&guild);
 		self.community.remove_guild_active_events(guild);
 		self.server_incidents.remove(&guild);

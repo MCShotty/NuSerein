@@ -326,34 +326,51 @@ impl Desktop {
 			}
 		}
 	}
+	pub(super) fn guild_cache_channels(&self, guild: model::Id) -> Vec<model::Id> {
+		let mut channels: Vec<_> = self
+			.state
+			.channels
+			.iter()
+			.filter(|channel| channel.guild == Some(guild) && channel.id.0 != 0)
+			.map(|channel| channel.id)
+			.take(client_core::MAX_NAV)
+			.collect();
+		channels.sort_unstable();
+		channels.dedup();
+		channels
+	}
 	pub(super) fn clear_channel_cache(&mut self, channel: model::Id) {
 		self.invalidate_cache_scope(cache::Operation::ClearChannel { channel });
 	}
-	pub(super) fn invalidate_cache_scope(&mut self, operation: cache::Operation) {
+	/// Returns `true` if scoped cleanup was queued directly (or no cache worker is active),
+	/// or `false` if it fell back to an async account-wide `request_history_clear`.
+	pub(super) fn invalidate_cache_scope(&mut self, operation: cache::Operation) -> bool {
 		if self.state.demo || self.fixture_only {
-			return;
+			return true;
 		}
 		let Some(account) = self.state.user.as_ref().map(|user| user.id) else {
-			return;
+			return true;
 		};
-		self.invalidate_cache_scope_for(self.state.generation, account, operation);
+		self.invalidate_cache_scope_for(self.state.generation, account, operation)
 	}
 	pub(super) fn invalidate_cache_scope_for(
 		&mut self,
 		generation: u64,
 		account: model::Id,
 		operation: cache::Operation,
-	) {
+	) -> bool {
 		if self.state.demo || self.fixture_only {
-			return;
+			return true;
 		}
 		let Some(cache) = &self.cache else {
-			return;
+			return true;
 		};
 		if cache.invalidate_scope(generation, account, operation) {
 			self.cache_pending += 1;
+			true
 		} else {
 			self.request_history_clear(account);
+			false
 		}
 	}
 	pub(super) fn queue_cache(&mut self, operation: cache::Operation) -> bool {
@@ -392,6 +409,7 @@ impl Desktop {
 				cache::Operation::LoadChannel { .. }
 					| cache::Operation::SaveChannel { .. }
 					| cache::Operation::SaveChanges { .. }
+					| cache::Operation::UpdateMessages { .. }
 			) && !cache.history.allows(cache.history.epoch())
 			{
 				return false;
@@ -424,6 +442,8 @@ impl Desktop {
 			self.force_sync = Default::default();
 			self.messaging.force_sync_progress = None;
 			self.messaging.force_sync_action = None;
+			self.messaging.force_sync_clear_rebuild = None;
+			self.pending_force_sync_rebuild = None;
 		}
 		if self.state.demo || self.fixture_only {
 			return;

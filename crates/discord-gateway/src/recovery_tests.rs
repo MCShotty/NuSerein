@@ -823,27 +823,33 @@ async fn protocol_errors_from_dispatch_are_retained_by_the_diagnostic_boundary()
 		Some((&endpoint, &endpoint)),
 	);
 	let server = async {
-		let (stream, _) = listener.accept().await.unwrap();
-		stream.set_nodelay(true).unwrap();
-		let mut socket = accept_async(stream).await.unwrap();
-		send(
-			&mut socket,
-			json!({"op":10,"d":{"heartbeat_interval":120000}}),
-		)
-		.await;
-		assert_eq!(packet(&mut socket).await["op"], 2);
-		send(&mut socket, ready(1, "synthetic-sensitive-session")).await;
-		acknowledge(&mut socket, 1).await;
-		send(
-			&mut socket,
-			json!({"op":99,"d":{"private":"SYNTHETIC_PRIVATE_PAYLOAD"}}),
-		)
-		.await;
+		for _ in 0..=RECOVERY_WAITS.len() {
+			let (stream, _) = listener.accept().await.unwrap();
+			stream.set_nodelay(true).unwrap();
+			let mut socket = accept_async(stream).await.unwrap();
+			send(
+				&mut socket,
+				json!({"op":10,"d":{"heartbeat_interval":120000}}),
+			)
+			.await;
+			assert_eq!(packet(&mut socket).await["op"], 2);
+			send(&mut socket, ready(1, "synthetic-sensitive-session")).await;
+			acknowledge(&mut socket, 1).await;
+			send(
+				&mut socket,
+				json!({"op":99,"d":{"private":"SYNTHETIC_PRIVATE_PAYLOAD"}}),
+			)
+			.await;
+		}
 		for _ in 0..100 {
 			tokio::task::yield_now().await;
 		}
 	};
-	let (result, ()) = tokio::join!(client, server);
+	let (result, ()) = timeout(Duration::from_secs(10), async {
+		tokio::join!(client, server)
+	})
+	.await
+	.unwrap();
 	assert_eq!(result, Err(Failure::Protocol));
 	let history = diagnostics.lock().unwrap();
 	assert_eq!(
@@ -996,4 +1002,162 @@ async fn rate_limited_opcode_one_never_blocks_heartbeats() {
 			gateway.stop(socket).await;
 		})
 		.await;
+}
+
+#[tokio::test]
+async fn unreadable_dispatch_after_ready_identifies_again_until_the_budget_is_spent() {
+	let gateway = Gateway::new().await;
+	gateway.manual.store(true, Ordering::Relaxed);
+	let reports = Arc::new(Mutex::new(Vec::new()));
+	let reports_sink = reports.clone();
+	let initial = format!("ws://{}/", gateway.initial.local_addr().unwrap());
+	let resume = format!("ws://{}/", gateway.resume.local_addr().unwrap());
+	let unreadable = || json!({"op":0,"t":"MESSAGE_CREATE","s":42,"d":{}});
+	timeout(Duration::from_secs(10), async {
+		let client = async {
+			let result = run_observed_with_proxy_report(
+				Arc::new(
+					SessionSecret::from_owner_input("synthetic-recovery-secret".into()).unwrap(),
+				),
+				"wss://gateway.discord.gg/".into(),
+				watch::channel(None).1,
+				mpsc::channel(1).1,
+				None,
+				Some(&gateway.reconnect),
+				None,
+				Arc::new(Mutex::new(ConnectionDiagnostics::default())),
+				None,
+				&|report| reports_sink.lock().unwrap().push(report),
+				|_, _| Ok(()),
+				Some((&initial, &resume)),
+			)
+			.await;
+			gateway.finished.notify_one();
+			result
+		};
+		let server = async {
+			let mut socket = gateway.socket(false, Some(2)).await;
+			let mut first = ready(41, "synthetic-recovery-session");
+			first["d"]["resume_gateway_url"] = json!("wss://gateway-resume.discord.gg/");
+			send(&mut socket, first).await;
+			acknowledge(&mut socket, 41).await;
+			for _ in 0..RECOVERY_WAITS.len() {
+				send(&mut socket, unreadable()).await;
+				socket = gateway.socket(false, Some(2)).await;
+				let mut next = ready(41, "synthetic-recovery-session");
+				next["d"]["resume_gateway_url"] = json!("wss://gateway-resume.discord.gg/");
+				send(&mut socket, next).await;
+				acknowledge(&mut socket, 41).await;
+			}
+			send(&mut socket, unreadable()).await;
+			tokio::select! {
+				() = gateway.finished.notified() => {},
+				_ = gateway.initial.accept() => panic!("a spent budget must not identify"),
+				_ = gateway.resume.accept() => panic!("a spent budget must not resume"),
+			}
+		};
+		let ((), result) = tokio::join!(server, client);
+		assert_eq!(
+			result,
+			Err(Failure::ProtocolAt(
+				"Gateway message payload could not be decoded"
+			))
+		);
+	})
+	.await
+	.unwrap();
+	let reports = reports.lock().unwrap();
+	let actions: Vec<_> = reports.iter().map(|report| report.action).collect();
+	assert!(matches!(
+		actions[..],
+		[
+			Action::Recovering { .. },
+			Action::Recovering { .. },
+			Action::Recovering { .. },
+			Action::BudgetSpent
+		]
+	));
+	assert!(
+		reports
+			.iter()
+			.all(|report| report.ready && report.dispatch == "MESSAGE_CREATE")
+	);
+}
+
+#[tokio::test]
+async fn stop_listed_close_4015_after_ready_is_not_recovered() {
+	let gateway = Gateway::new().await;
+	gateway.manual.store(true, Ordering::Relaxed);
+	let reports = Arc::new(Mutex::new(Vec::new()));
+	let reports_sink = reports.clone();
+	let initial = format!("ws://{}/", gateway.initial.local_addr().unwrap());
+	let resume = format!("ws://{}/", gateway.resume.local_addr().unwrap());
+	timeout(Duration::from_secs(10), async {
+		let client = async {
+			let result = run_observed_with_proxy_report(
+				Arc::new(
+					SessionSecret::from_owner_input("synthetic-recovery-secret".into()).unwrap(),
+				),
+				"wss://gateway.discord.gg/".into(),
+				watch::channel(None).1,
+				mpsc::channel(1).1,
+				None,
+				Some(&gateway.reconnect),
+				None,
+				Arc::new(Mutex::new(ConnectionDiagnostics::default())),
+				None,
+				&|report| reports_sink.lock().unwrap().push(report),
+				|_, _| Ok(()),
+				Some((&initial, &resume)),
+			)
+			.await;
+			gateway.finished.notify_one();
+			result
+		};
+		let server = async {
+			let mut socket = gateway.socket(false, Some(2)).await;
+			let mut first = ready(41, "synthetic-recovery-session");
+			first["d"]["resume_gateway_url"] = json!("wss://gateway-resume.discord.gg/");
+			send(&mut socket, first).await;
+			acknowledge(&mut socket, 41).await;
+			close(&mut socket, 4015).await;
+			tokio::select! {
+				() = gateway.finished.notified() => {},
+				_ = gateway.initial.accept() => panic!("4015 must not identify"),
+				_ = gateway.resume.accept() => panic!("4015 must not resume"),
+			}
+		};
+		let ((), result) = tokio::join!(server, client);
+		assert_eq!(result, Err(Failure::Protocol));
+	})
+	.await
+	.unwrap();
+	assert_eq!(
+		reports
+			.lock()
+			.unwrap()
+			.last()
+			.map(|report| (report.code, report.action)),
+		Some((Some(4015), Action::Stopped))
+	);
+}
+
+#[test]
+fn recovery_budget_refills_only_after_its_window() {
+	let mut budget = RecoveryBudget::default();
+	let start = Instant::now();
+	for _ in 0..RECOVERY_WAITS.len() {
+		assert!(budget.charge(start).is_some());
+	}
+	assert!(
+		budget
+			.charge(start + RECOVERY_WINDOW - Duration::from_secs(1))
+			.is_none()
+	);
+	assert_eq!(
+		budget
+			.charge(start + RECOVERY_WINDOW)
+			.map(|(count, _)| count),
+		Some(1)
+	);
 }

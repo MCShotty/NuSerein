@@ -75,7 +75,14 @@ impl State {
 		) {
 			if matches!(envelope.event, Event::Ready { .. } | Event::Resync) {
 				self.set_premium_type(0);
+				self.soundboard.clear_synced_guild_sounds();
+				self.force_sync_banners.clear();
+				self.reporting.close();
+			} else {
+				self.reporting.interrupt();
 			}
+			self.mfa.pending = None;
+			self.mfa.clear_cancel();
 			self.interrupt_channel_preferences();
 			self.interrupt_preloads();
 			self.interrupt_reaction_preferences();
@@ -85,7 +92,7 @@ impl State {
 			self.voice.status_edit_pending = None;
 			self.voice.status_edit_error = None;
 			self.interrupt_forum();
-			self.interrupt_gif_search();
+			self.interrupt_gif_favorites();
 			self.interactions.reset();
 			self.application_commands.clear();
 			self.local_game_activity = Default::default();
@@ -159,6 +166,7 @@ impl State {
 			self.invalidate_member_review(&envelope.event);
 		}
 		let access_changed = envelope.event.changes_access();
+		let is_resync = matches!(&envelope.event, Event::Resync);
 		if access_changed && self.search_access_changed(&envelope.event) {
 			self.clear_search();
 		}
@@ -939,7 +947,12 @@ impl State {
 						self.read_state.activity.observe_latest(channel.id, latest);
 					}
 					match patch.last_message {
-						Patch::Value(id) => channel.last_message = Some(id),
+						Patch::Value(id) => {
+							self.read_state.activity.observe_latest(channel.id, id);
+							if channel.last_message.is_none_or(|cur| id > cur) {
+								channel.last_message = Some(id);
+							}
+						}
 						Patch::Null => channel.last_message = None,
 						Patch::Absent => {}
 					}
@@ -1000,8 +1013,10 @@ impl State {
 					if let Patch::Value(kind) = patch.kind {
 						channel.kind = kind;
 					}
-					if let Patch::Value(count) = patch.message_count {
-						channel.message_count = Some(count);
+					match patch.message_count {
+						Patch::Value(count) => channel.message_count = Some(count),
+						Patch::Null => channel.message_count = None,
+						Patch::Absent => {}
 					}
 					match patch.tags {
 						Patch::Value(tags) => channel.tags = Some(tags),
@@ -1592,22 +1607,21 @@ impl State {
 				{
 					return;
 				}
+				let raw_count = messages.len();
 				messages.retain(|message| !message.ephemeral);
 				let mut ids = BTreeSet::new();
 				let has_deleted_reference = messages.iter().any(|message| message.reply_deleted);
-				if older != self.history_before.is_some()
-					|| messages.len() > 50
+				let targeted = self.history_navigation.target(channel, request).is_some();
+				let page_scope_error = older != self.history_before.is_some()
+					|| raw_count > 50
 					|| messages.iter().any(|message| {
 						message.channel != channel
-							|| ((has_deleted_reference
-								|| self.history_navigation.target(channel, request).is_some())
-								&& !Timeline::valid_message(message))
 							|| self
 								.history_before
 								.is_some_and(|before| message.id >= before)
 							|| self.history_after.is_some_and(|after| message.id <= after)
-							|| !ids.insert(message.id)
-					}) {
+					});
+				if page_scope_error {
 					if self.fail_history_navigation(auth::Failure::Protocol) {
 						return;
 					}
@@ -1616,9 +1630,35 @@ impl State {
 						channel,
 						auth::Failure::ProtocolAt("history-page-scope"),
 					);
-					self.fail(auth::Failure::Protocol);
+					self.freshness = Freshness::Stale;
+					self.status = "History page could not be validated; reload to retry";
 					return;
 				}
+				let mut dropped_invalid = false;
+				let mut kept = Vec::with_capacity(messages.len());
+				for message in messages {
+					if ((has_deleted_reference || targeted) && !Timeline::valid_message(&message))
+						|| !ids.insert(message.id)
+					{
+						dropped_invalid = true;
+						continue;
+					}
+					kept.push(message);
+				}
+				if dropped_invalid && (kept.is_empty() || has_deleted_reference) {
+					if self.fail_history_navigation(auth::Failure::Protocol) {
+						return;
+					}
+					self.cancel_history();
+					self.record_history_failure(
+						channel,
+						auth::Failure::ProtocolAt("history-page-scope"),
+					);
+					self.freshness = Freshness::Stale;
+					self.status = "History page could not be validated; reload to retry";
+					return;
+				}
+				let mut messages = kept;
 				if self
 					.prepare_target_history(channel, request, &messages, false)
 					.is_err()
@@ -1649,8 +1689,9 @@ impl State {
 				}
 				self.reactions.clear_history_touches();
 				self.older_exhausted = if older {
-					// A short page of older messages is the conversation's start.
-					messages.len() < 50
+					// A short raw page of older messages is the conversation's start; ephemeral
+					// filtering or dropped invalid rows must not falsely end pagination.
+					raw_count < 50 && !dropped_invalid
 				} else if let Some(after) = self.history_after {
 					// A newer page extends the loaded window; it keeps a start already reached.
 					after.0 == 0 || (self.older_exhausted && !self.timeline.is_empty())
@@ -1659,11 +1700,11 @@ impl State {
 					// proves the start; scrolling up loads older pages that do.
 					false
 				} else {
-					messages.len() < 50
+					raw_count < 50 && !dropped_invalid
 				};
 				if self.history_after.is_some() {
 					self.newer_cursor = messages.iter().map(|m| m.id).max();
-					self.newer_may_have_more = messages.len() == 50;
+					self.newer_may_have_more = raw_count == 50;
 				}
 				let jump = self.history_after.is_some() && self.timeline.is_empty();
 				if self.older_exhausted {
@@ -1781,13 +1822,26 @@ impl State {
 				self.parked_replies.forget_targets(channel, &[id]);
 				self.read_state.activity.delete(channel, id);
 				self.forget_pending_replies(channel, &[id]);
-				if let Some(channel) = self
+				if let Some(index) = self
 					.channels
-					.iter_mut()
-					.find(|c| c.id == channel && c.last_message == Some(id))
+					.iter()
+					.position(|c| c.id == channel && c.last_message == Some(id))
 				{
-					self.read_state.activity.observe_latest(channel.id, id);
-					channel.last_message = None;
+					self.read_state.activity.observe_latest(channel, id);
+					let fallback = if self.selected == Some(channel)
+						&& !self.history_targeted
+						&& self.history_after.is_none()
+						&& !self.timeline.has_provisional()
+					{
+						self.timeline
+							.iter()
+							.rev()
+							.find(|m| m.id != id)
+							.map(|m| m.id)
+					} else {
+						None
+					};
+					self.channels[index].last_message = fallback;
 				}
 				if self.selected == Some(channel) {
 					self.deleted_navigation_target(channel, id);
@@ -1827,13 +1881,26 @@ impl State {
 					}
 					self.forget_pending_replies(channel, &ids);
 				}
-				if let Some(channel) = self
-					.channels
-					.iter_mut()
-					.find(|c| c.id == channel && c.last_message.is_some_and(|id| ids.contains(&id)))
-					&& let Some(id) = channel.last_message.take()
+				if let Some(index) = self.channels.iter().position(|c| {
+					c.id == channel && c.last_message.is_some_and(|id| ids.contains(&id))
+				}) && let Some(id) = self.channels[index].last_message
 				{
-					self.read_state.activity.observe_latest(channel.id, id);
+					self.read_state.activity.observe_latest(channel, id);
+					let fallback = if ids.len() <= 100
+						&& self.selected == Some(channel)
+						&& !self.history_targeted
+						&& self.history_after.is_none()
+						&& !self.timeline.has_provisional()
+					{
+						self.timeline
+							.iter()
+							.rev()
+							.find(|m| !ids.contains(&m.id))
+							.map(|m| m.id)
+					} else {
+						None
+					};
+					self.channels[index].last_message = fallback;
 				}
 				if ids.len() > 100 {
 					Err("Bulk deletion exceeds safe capacity")
@@ -1871,7 +1938,7 @@ impl State {
 				self.apply_send_challenge(nonce, reply, *challenge);
 				Ok(())
 			}
-			Event::CommandRejected(command) => {
+			Event::CommandRejected(command) | Event::Rejected(command) => {
 				self.command_rejected(*command);
 				Ok(())
 			}
@@ -1892,8 +1959,10 @@ impl State {
 				);
 				self.member_search = Default::default();
 				self.member_labels.clear();
+				self.member_chunks.clear();
 				self.parked_members = None;
 				self.cancel_message_actions();
+				self.message_actions.clear_pins();
 				self.cancel_user_action();
 				self.cancel_server_action();
 				self.cancel_channel_action();
@@ -1919,6 +1988,11 @@ impl State {
 			}
 			Event::Resumed => {
 				self.member_search = Default::default();
+				self.member_chunks.clear();
+				self.message_actions.clear_pins();
+				// Re-request voice channel statuses on the next UI pass after resume.
+				self.voice.status_requested = None;
+				self.voice.status_retry = None;
 				// Keep member changes replayed before RESUMED; Disconnected retired old labels.
 				self.gateway_connected = true;
 				self.cancel_history();
@@ -1926,8 +2000,16 @@ impl State {
 				self.status = "";
 				Ok(())
 			}
-			Event::Resync | Event::PermissionsChanged => {
+			event @ (Event::Resync | Event::PermissionsChanged) => {
+				if matches!(event, Event::PermissionsChanged) {
+					self.interrupt_forum();
+					self.interrupt_gif_favorites();
+					self.reporting.close();
+					self.mfa.pending = None;
+					self.mfa.clear_cancel();
+				}
 				self.cancel_message_actions();
+				self.message_actions.clear_pins();
 				self.cancel_user_action();
 				self.cancel_server_action();
 				self.cancel_channel_action();
@@ -1945,9 +2027,12 @@ impl State {
 				self.read_state.cancel();
 				self.clear_profile();
 				self.profile_cache.clear();
-				self.disconnect_voice(
-					"Discord session or permissions changed; rejoin after refreshing",
-				);
+				let reason = "Discord session or permissions changed; rejoin after refreshing";
+				if matches!(event, Event::Resync) {
+					self.reset_voice_session(reason);
+				} else {
+					self.disconnect_voice(reason);
+				}
 				self.member_search = Default::default();
 				self.member_labels.clear();
 				self.parked_members = None;
@@ -2002,8 +2087,12 @@ impl State {
 		{
 			self.reply = None;
 		}
+		let resync_call = is_resync.then(|| self.voice.active.take()).flatten();
 		if access_changed {
 			self.reconcile_permissions(previous_access);
+			if let Some(call) = resync_call {
+				self.voice.active = Some(call);
+			}
 			self.prune_community();
 			if let Some(previous) = previous_member_list {
 				let current = self

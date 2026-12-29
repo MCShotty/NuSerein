@@ -345,6 +345,9 @@ impl Desktop {
 		}
 		if let Command::Interaction(request) = &command {
 			self.interaction_files.upload_nonce = Some(request.nonce.clone());
+			if let Some((_, uploads)) = self.interaction_files.fields.first_mut() {
+				uploads.sends(&request.nonce);
+			}
 		}
 		let request = crate::uploads::UploadRequest {
 			command,

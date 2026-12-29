@@ -55,6 +55,14 @@ impl View {
 			..Self::default()
 		};
 	}
+	pub(crate) fn interrupt(&mut self) {
+		if self.loading || self.submitting {
+			self.sequence = self.sequence.wrapping_add(1);
+			self.loading = false;
+			self.submitting = false;
+			self.error = Some(Failure::Network);
+		}
+	}
 }
 impl State {
 	pub fn report_message_preview(&self, target: Target) -> Option<&model::Message> {

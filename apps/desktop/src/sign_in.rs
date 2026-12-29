@@ -162,6 +162,8 @@ impl Desktop {
 		self.messaging.force_sync_progress = None;
 		self.messaging.force_sync_cache = None;
 		self.messaging.force_sync_action = None;
+		self.messaging.force_sync_clear_rebuild = None;
+		self.pending_force_sync_rebuild = None;
 		self.messaging.force_sync_open = false;
 		if !was_demo && intent.forgets() {
 			self.forgetting = self.store.as_ref().is_some_and(|store| {

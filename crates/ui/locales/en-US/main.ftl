@@ -476,6 +476,8 @@ channel-menu-context-invite-to-channel = Invite to channel
 # Context: context
 channel-menu-context-mark-as-read = Mark as read
 # Context: context
+channel-menu-reload-messages = Reload messages
+# Context: context
 channel-menu-context-mute-channel = Mute channel
 # Context: context
 channel-menu-context-notification-settings = Notification settings
@@ -6213,6 +6215,9 @@ force-sync-pause = Pause
 force-sync-resume = Resume
 force-sync-cancel = Cancel sync
 force-sync-retry = Retry failed sections
+force-sync-clear-rebuild = Clear & rebuild cached history
+force-sync-clear-rebuild-description = Clears locally cached message history for this scope and starts a fresh sync. Drafts, bookmarks, and settings are kept.
+force-sync-clear-rebuild-confirm = Clear and rebuild
 force-sync-cache-history = Database: { $used } MB
 force-sync-cache-metadata = Server and member data: { $used } MB
 force-sync-cache-media = Media: { $used } MB

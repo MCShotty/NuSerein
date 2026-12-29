@@ -24,7 +24,7 @@ mod video_sps;
 pub use crypto::Identity;
 pub use effects::{Effects, MAX_CLIP_SAMPLES};
 pub use transport::{
-	DISCONNECTED_BY_DISCORD, run, run_stream, run_with_identity, watch_stream,
+	CONNECTION_CLOSED, DISCONNECTED_BY_DISCORD, run, run_stream, run_with_identity, watch_stream,
 	watch_stream_controlled, watch_stream_on_adapter, watch_stream_with_hardware,
 };
 pub use video_receive::{RemoteFrame, RemotePicture, VideoSink};

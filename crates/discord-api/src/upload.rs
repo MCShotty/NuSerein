@@ -7,7 +7,10 @@ pub use voice::VoiceMessage;
 use crate::{DiscordApi, Failure};
 use client_core::{Command, Event};
 use reqwest::{Method, Url};
-use std::{path::PathBuf, time::SystemTime};
+use std::{
+	path::PathBuf,
+	time::{Duration, SystemTime},
+};
 use tokio::{fs::File, io::AsyncReadExt, sync::watch};
 
 pub const MAX_BYTES: u64 = 500_000_000;
@@ -17,6 +20,12 @@ const CHUNK_BYTES: usize = 64 * 1024;
 const MAX_FILENAME_BYTES: usize = 256;
 const SPOILER_PREFIX: &str = "SPOILER_";
 const MAX_RESPONSE: usize = 64 * 1024;
+/// Longest an upload may go without handing the connection a single new byte.
+pub(super) const STALL: Duration = Duration::from_secs(60);
+/// Longest storage may take to answer once it has been given the last byte. It reports the
+/// outcome only after the whole body, and the socket buffers hold some of it until then.
+pub(super) const STORAGE_REPLY: Duration = Duration::from_secs(120);
+pub(super) const STORAGE_REPLY_BODY: Duration = Duration::from_secs(30);
 const CANCELLED: &str = "Upload cancelled; no message was sent";
 const CHANGED: &str = "Selected file changed or disappeared; select it again";
 
@@ -611,7 +620,7 @@ impl DiscordApi {
 				Ok(Some((bytes, (file, sent))))
 			}
 		});
-		let mut response = client
+		let sending = client
 			.put(url)
 			.header(
 				reqwest::header::CONTENT_TYPE,
@@ -619,9 +628,15 @@ impl DiscordApi {
 			)
 			.header(reqwest::header::CONTENT_LENGTH, total)
 			.body(reqwest::Body::wrap_stream(stream))
-			.send()
-			.await
-			.map_err(|_| Failure::ProtocolAt("File upload failed; no message was sent"))?;
+			.send();
+		let mut response = tokio::select! {
+			biased;
+			response = sending => response
+				.map_err(|_| Failure::ProtocolAt("File upload failed; no message was sent"))?,
+			() = stalled(progress.subscribe(), completed + total) => {
+				return Err(Failure::ProtocolAt("File upload stalled; no message was sent"));
+			}
+		};
 		if !response.status().is_success() {
 			return Err(Failure::ProtocolAt(
 				"File upload rejected; no message was sent",
@@ -643,12 +658,18 @@ impl DiscordApi {
 			return Err(Failure::ProtocolAt("Upload response exceeded its limit"));
 		}
 		let mut received = 0;
-		while let Some(chunk) = response.chunk().await.map_err(|_| Failure::Network)? {
-			received += chunk.len();
-			if received > MAX_RESPONSE {
-				return Err(Failure::ProtocolAt("Upload response exceeded its limit"));
+		let drain = async {
+			while let Some(chunk) = response.chunk().await.map_err(|_| Failure::Network)? {
+				received += chunk.len();
+				if received > MAX_RESPONSE {
+					return Err(Failure::ProtocolAt("Upload response exceeded its limit"));
+				}
 			}
-		}
+			Ok(())
+		};
+		tokio::time::timeout(STORAGE_REPLY_BODY, drain)
+			.await
+			.map_err(|_| Failure::Network)??;
 		source.validate().await?;
 		if let Some(original) = original
 			&& !source.matches(
@@ -725,6 +746,33 @@ fn content_type(filename: &str) -> &'static str {
 	}
 }
 
+/// Completes only when an upload has stopped making progress. A healthy upload on a slow link
+/// takes minutes, so liveness is bytes handed to the connection, never elapsed time. Once every
+/// byte is out, storage gets `STORAGE_REPLY` to answer.
+pub(super) async fn stalled(progress: watch::Receiver<Status>, all_sent: u64) {
+	stalled_with(progress, all_sent, STALL, STORAGE_REPLY).await;
+}
+
+pub(super) async fn stalled_with(
+	mut progress: watch::Receiver<Status>,
+	all_sent: u64,
+	stall: Duration,
+	reply: Duration,
+) {
+	loop {
+		let limit = match *progress.borrow_and_update() {
+			Status::Uploading { sent, .. } if sent >= all_sent => reply,
+			_ => stall,
+		};
+		match tokio::time::timeout(limit, progress.changed()).await {
+			Err(_) => return,
+			Ok(Ok(())) => {}
+			// The sender is gone: the send is being abandoned elsewhere.
+			Ok(Err(_)) => std::future::pending().await,
+		}
+	}
+}
+
 async fn cancelled(cancel: &mut watch::Receiver<bool>) {
 	loop {
 		let requested = *cancel.borrow_and_update();
@@ -736,6 +784,57 @@ async fn cancelled(cancel: &mut watch::Receiver<bool>) {
 
 #[cfg(test)]
 mod tests {
+	#[tokio::test]
+	async fn the_stall_watch_follows_progress_not_elapsed_time() {
+		assert_eq!(super::STALL, Duration::from_secs(60));
+		assert_eq!(super::STORAGE_REPLY, Duration::from_secs(120));
+		assert_eq!(super::STORAGE_REPLY_BODY, Duration::from_secs(30));
+		let stall = Duration::from_millis(60);
+		let reply = Duration::from_millis(120);
+		let uploading = |sent| super::Status::Uploading { sent, total: 100 };
+		let (progress, status) = super::watch::channel(uploading(0));
+		let watch = super::stalled_with(status, 100, stall, reply);
+		tokio::pin!(watch);
+		// Steady progress outlasts both `stall` and `reply`.
+		for sent in 1..=20 {
+			tokio::select! {
+				biased;
+				() = &mut watch => panic!("a moving upload was called stalled"),
+				() = tokio::time::sleep(Duration::from_millis(10)) => {}
+			}
+			progress.send_replace(uploading(sent * 4));
+		}
+		// Once every byte is out, storage gets `reply` (longer than `stall`) to answer.
+		progress.send_replace(uploading(100));
+		tokio::select! {
+			biased;
+			() = &mut watch => panic!("storage was not given time to answer"),
+			() = tokio::time::sleep(stall + Duration::from_millis(10)) => {}
+		}
+		tokio::time::timeout(reply, &mut watch)
+			.await
+			.expect("an unanswered upload must end");
+		// Before the last byte, silence for one stall ends it.
+		let (_progress, status) = super::watch::channel(uploading(40));
+		tokio::time::timeout(
+			stall + Duration::from_millis(50),
+			super::stalled_with(status, 100, stall, reply),
+		)
+		.await
+		.expect("a stopped upload must end");
+		// Dropping the sender leaves the watch pending until the send is aborted elsewhere.
+		let (progress, status) = super::watch::channel(uploading(40));
+		drop(progress);
+		assert!(
+			tokio::time::timeout(
+				stall + Duration::from_millis(20),
+				super::stalled_with(status, 100, stall, reply),
+			)
+			.await
+			.is_err()
+		);
+	}
+
 	#[tokio::test]
 	async fn preview_reader_stops_when_a_source_grows_past_its_inspected_size() {
 		struct Growing {

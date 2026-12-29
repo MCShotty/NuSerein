@@ -2598,6 +2598,15 @@ fn malformed_snapshots_are_atomic_and_rejected_permission_events_fail_closed() {
 		state.timeline.is_empty(),
 		"Explicit unknown metadata invalidates a cached allow"
 	);
+	// An unknown owner may hold the owner bypass, so a role-derived denial is unproven,
+	// while a role-derived grant still reports Some(true).
+	{
+		let mut unknown_owner = snapshot();
+		unknown_owner.guilds[0].owner = None;
+		permission(&mut state, PermissionEvent::Snapshot(unknown_owner));
+		assert_eq!(state.permission(Id(20), p::VIEW_CHANNEL), Some(true));
+		assert_eq!(state.permission(Id(21), p::VIEW_CHANNEL), None);
+	}
 	permission(&mut state, PermissionEvent::Snapshot(snapshot()));
 	assert!(state.can_view(Id(20)));
 	permission(&mut state, PermissionEvent::Snapshot(oversized));
@@ -2894,18 +2903,16 @@ fn history_freshness_does_not_disable_authorized_sending() {
 fn optimistic_edits_and_pins_roll_back_without_overwriting_newer_content() {
 	let mut state = state();
 	let original = state.timeline.get(Id(100)).unwrap().content.clone();
-	let Some(Command::Edit { request, .. }) =
+	let Some(edit @ Command::Edit { .. }) =
 		state.prepare_edit(Id(20), Id(100), "Local edit".into())
 	else {
 		panic!()
 	};
 	assert_eq!(state.timeline.get(Id(100)).unwrap().content, "Local edit");
-	state.apply_edit_result(
-		Id(20),
-		Id(100),
-		request,
-		Err(crate::auth::Failure::Forbidden),
-	);
+	let auth = state.auth;
+	apply(&mut state, Event::Rejected(Box::new(edit)));
+	assert_eq!(state.auth, auth);
+	assert!(state.gateway_connected);
 	assert_eq!(state.timeline.get(Id(100)).unwrap().content, original);
 	assert_eq!(
 		state.message_actions.failed_edits.pop().unwrap().2,

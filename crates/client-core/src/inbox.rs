@@ -514,6 +514,7 @@ impl State {
 	}
 	pub(crate) fn interrupt_inbox(&mut self) {
 		let write = self.inbox.loading && self.inbox.operation.as_ref().is_some_and(Action::write);
+		// Disconnect/Resync/Ready retire the transport request, so do not leave detached_write spinning.
 		self.inbox.operation = None;
 		self.clear_mentions();
 		if write {

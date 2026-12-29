@@ -335,6 +335,8 @@ impl WatchedStreamUi {
 pub struct MessagingUi {
 	/// Explicit requests; the desktop owns synchronization and persistence.
 	pub force_sync_action: Option<force_sync::Action>,
+	pub force_sync_clear_rebuild: Option<force_sync::Scope>,
+	force_sync_clear_confirm: Option<(u64, force_sync::Scope)>,
 	pub force_sync_progress: Option<force_sync::Progress>,
 	pub force_sync_cache: Option<force_sync::CacheSummary>,
 	pub force_sync_open: bool,
@@ -401,7 +403,6 @@ pub struct MessagingUi {
 	composer_layout: composer_text::Layout,
 	channel_cache: categories::Cache,
 	dm_filter: String,
-	member_filter: String,
 	incoming_calls_shown_inline: bool,
 	channel_move: Option<(Id, client_core::channel_actions::Action)>,
 	search: search::SearchUi,

@@ -20,6 +20,52 @@ pub enum PageError {
 	Features,
 }
 
+fn decode_message_raw(raw: &RawValue, error: &mut PageError) -> Result<Message, PageError> {
+	match serde_json::from_str::<WireMessage<true>>(raw.get()) {
+		Ok(dto) => Ok(dto.into_model()),
+		Err(_) => {
+			let mut why = PageError::Message;
+			raw.deserialize_map(Recover(&mut why)).map_err(|_| {
+				*error = why;
+				why
+			})
+		}
+	}
+}
+
+/// Resiliently decode a single display message (e.g. live `MESSAGE_CREATE`) using the same
+/// bounds and optional-metadata recovery as [`page`]. Mutation readbacks still use `MessageDto`.
+pub fn message(bytes: &[u8]) -> Result<Message, PageError> {
+	if bytes.len() > crate::MAX_WIRE {
+		return Err(PageError::Limit);
+	}
+	let mut error = PageError::Message;
+	let mut json = serde_json::Deserializer::from_slice(bytes);
+	let raw: &RawValue =
+		serde::Deserialize::deserialize(&mut json).map_err(|_| PageError::Message)?;
+	json.end().map_err(|_| PageError::Message)?;
+	decode_message_raw(raw, &mut error)
+}
+
+/// Resiliently decode a single live `MESSAGE_UPDATE` patch, omitting individually malformed
+/// optional presentation fields (leaving them `Patch::Absent`) while keeping core identity,
+/// channel, flags, content, mentions, and timestamp strict.
+pub fn patch(bytes: &[u8]) -> Result<model::MessagePatch, PageError> {
+	if bytes.len() > crate::MAX_WIRE {
+		return Err(PageError::Limit);
+	}
+	let mut json = serde_json::Deserializer::from_slice(bytes);
+	let raw: &RawValue =
+		serde::Deserialize::deserialize(&mut json).map_err(|_| PageError::Message)?;
+	json.end().map_err(|_| PageError::Message)?;
+	if let Ok(dto) = serde_json::from_str::<crate::PatchDto>(raw.get()) {
+		return Ok(dto.into_model());
+	}
+	let mut error = PageError::Message;
+	raw.deserialize_map(RecoverPatch(&mut error))
+		.map_err(|_| error)
+}
+
 /// Keep element and byte ceilings independent. Do not return a partial page on error.
 pub fn page(bytes: &[u8]) -> Result<Vec<Message>, PageError> {
 	if bytes.len() > crate::MAX_WIRE {
@@ -38,16 +84,8 @@ pub fn page(bytes: &[u8]) -> Result<Vec<Message>, PageError> {
 					*self.0 = PageError::Limit;
 					return Err(A::Error::custom("history page limit"));
 				}
-				let message = match serde_json::from_str::<WireMessage<true>>(raw.get()) {
-					Ok(dto) => dto.into_model(),
-					Err(_) => {
-						let mut why = PageError::Message;
-						raw.deserialize_map(Recover(&mut why)).map_err(|_| {
-							*self.0 = why;
-							A::Error::custom("invalid history message")
-						})?
-					}
-				};
+				let message = decode_message_raw(raw, self.0)
+					.map_err(|_| A::Error::custom("invalid history message"))?;
 				rows.push(message);
 			}
 			Ok(rows)
@@ -136,6 +174,94 @@ impl<'de> Visitor<'de> for Recover<'_> {
 			row.reactions = None;
 		} // unknown, never an authoritative empty list
 		Ok(row) // omitted preview is Absent, never a deletion marker
+	}
+}
+
+struct RecoverPatch<'a>(&'a mut PageError);
+impl<'de> Visitor<'de> for RecoverPatch<'_> {
+	type Value = model::MessagePatch;
+	fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.write_str("a message update object")
+	}
+	fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<model::MessagePatch, A::Error> {
+		let mut fields = Vec::new();
+		let mut recovered = false;
+		let mut seen_optional = [false; 6];
+		let mut count = 0;
+		while let Some(key) = map.next_key::<String>()? {
+			count += 1;
+			if count > 128 || key.len() > 128 {
+				return Err(A::Error::custom("message update field limit"));
+			}
+			let value: &'de RawValue = map.next_value()?;
+			let (slot, valid) = match key.as_str() {
+				"reactions" => (
+					&mut seen_optional[0],
+					serde_json::from_str::<model::Patch<ReactionList>>(value.get()).is_ok(),
+				),
+				"poll" => (
+					&mut seen_optional[1],
+					serde_json::from_str::<model::Patch<crate::polls::PollDto>>(value.get())
+						.is_ok(),
+				),
+				"sticker_items" => (
+					&mut seen_optional[2],
+					serde_json::from_str::<model::Patch<crate::stickers::MessageStickers>>(
+						value.get(),
+					)
+					.is_ok(),
+				),
+				"stickers" => (
+					&mut seen_optional[3],
+					serde_json::from_str::<model::Patch<crate::stickers::MessageStickers>>(
+						value.get(),
+					)
+					.is_ok(),
+				),
+				"components" => (
+					&mut seen_optional[4],
+					serde_json::from_str::<model::Patch<model::ComponentList>>(value.get()).is_ok(),
+				),
+				"call" => (
+					&mut seen_optional[5],
+					serde_json::from_str::<model::Patch<crate::CallMessageDto>>(value.get())
+						.is_ok(),
+				),
+				_ => {
+					fields.push((key, value));
+					continue;
+				}
+			};
+			if *slot {
+				return Err(A::Error::custom("duplicate message update field"));
+			}
+			*slot = true;
+			if valid {
+				fields.push((key, value));
+			} else {
+				recovered = true;
+			}
+		}
+		if !recovered {
+			return Err(A::Error::custom("invalid message update"));
+		}
+		let dto: crate::PatchDto = serde_path_to_error::deserialize(MapDeserializer::<
+			_,
+			serde_json::Error,
+		>::new(fields.into_iter()))
+		.map_err(|error| {
+			if let Some(serde_path_to_error::Segment::Map { key }) = error.path().iter().next() {
+				*self.0 = match key.as_str() {
+					"mentions" => PageError::People,
+					"attachments" => PageError::Media(MediaIssue::AttachmentContext),
+					"embeds" => PageError::Media(MediaIssue::EmbedContext),
+					"poll" | "sticker_items" | "stickers" | "components" => PageError::Features,
+					_ => PageError::Message,
+				};
+			}
+			A::Error::custom("invalid message update")
+		})?;
+		Ok(dto.into_model())
 	}
 }
 
@@ -389,5 +515,56 @@ mod tests {
 			);
 			assert_eq!(page(body.as_bytes()).err(), Some(PageError::Message));
 		}
+	}
+	#[test]
+	fn single_message_and_patch_recover_optional_metadata_with_same_bounds() {
+		let mut row = reply();
+		row["reactions"] = json!([{"count":1,"emoji":{"name":"x"}}]);
+		row["referenced_message"] = json!({"id":"8","author":{"id":"3"}});
+		let bytes = serde_json::to_vec(&row).unwrap();
+		assert!(crate::decode::<MessageDto>(&bytes).is_err());
+		let msg = message(&bytes).unwrap();
+		assert_eq!(msg.id, model::Id(11));
+		assert_eq!(msg.content, "body");
+		assert!(msg.reactions.is_none() && msg.reply_preview.is_none() && !msg.reply_deleted);
+		row["id"] = json!("0");
+		assert_eq!(
+			message(&serde_json::to_vec(&row).unwrap()).err(),
+			Some(PageError::Message)
+		);
+		let mut trailing = serde_json::to_vec(&reply()).unwrap();
+		trailing.extend_from_slice(b" {}");
+		assert_eq!(message(&trailing).err(), Some(PageError::Message));
+		assert_eq!(
+			message(&vec![b' '; crate::MAX_WIRE + 1]).err(),
+			Some(PageError::Limit)
+		);
+
+		let bad_patch = serde_json::to_vec(&json!({
+			"id":"11",
+			"channel_id":"7",
+			"content":"updated",
+			"reactions":[{"count":1,"emoji":{"name":"x"}}],
+			"poll":"unsupported"
+		}))
+		.unwrap();
+		assert!(crate::decode::<crate::PatchDto>(&bad_patch).is_err());
+		let recovered = patch(&bad_patch).unwrap();
+		assert_eq!(recovered.id, model::Id(11));
+		assert_eq!(recovered.channel, model::Id(7));
+		assert!(matches!(recovered.content, model::Patch::Value(ref s) if s == "updated"));
+		assert!(matches!(recovered.reactions, model::Patch::Absent));
+		assert!(matches!(recovered.poll, model::Patch::Absent));
+		let core_bad = serde_json::to_vec(&json!({
+			"id":"0",
+			"channel_id":"7",
+			"reactions":"bad"
+		}))
+		.unwrap();
+		assert_eq!(patch(&core_bad).err(), Some(PageError::Message));
+		assert_eq!(
+			patch(br#"{"id":"11","channel_id":"7","reactions":[],"reactions":null}"#).err(),
+			Some(PageError::Message)
+		);
 	}
 }

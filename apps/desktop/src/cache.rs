@@ -173,6 +173,7 @@ pub enum Operation {
 	},
 	RemoveServer {
 		guild: Id,
+		channels: Vec<Id>,
 	},
 	RemoveMember {
 		guild: Id,
@@ -197,6 +198,12 @@ pub enum Operation {
 		messages: Vec<Message>,
 		retained: Vec<Id>,
 		start: bool,
+		contiguous: bool,
+	},
+	/// Updates already-cached rows in place without inserting new rows or changing ranges.
+	UpdateMessages {
+		channel: Id,
+		messages: Vec<Message>,
 	},
 	DeleteMessages {
 		channel: Id,
@@ -963,7 +970,9 @@ impl Cache {
 			Operation::SaveCustomFont(font) => font
 				.as_ref()
 				.map_or(0, |font| font.bytes().len() + font.name.capacity()),
-			Operation::SaveChannel { messages, .. } | Operation::SaveChanges { messages, .. } => {
+			Operation::SaveChannel { messages, .. }
+			| Operation::SaveChanges { messages, .. }
+			| Operation::UpdateMessages { messages, .. } => {
 				if messages.len() > 500
 					|| messages.iter().map(Message::bytes).sum::<usize>() > WINDOW_BYTES
 				{
@@ -1029,6 +1038,12 @@ impl Cache {
 				}
 				guilds.capacity() * size_of::<Id>()
 			}
+			Operation::RemoveServer { channels, .. } => {
+				if channels.len() > client_core::MAX_NAV || channels.iter().any(|id| id.0 == 0) {
+					return false;
+				}
+				channels.capacity() * size_of::<Id>()
+			}
 			Operation::SaveChanges { retained, .. } => {
 				if retained.len() > 500 {
 					return false;
@@ -1073,6 +1088,7 @@ impl Cache {
 				| Operation::LoadHistoryPage { .. }
 				| Operation::SaveChannel { .. }
 				| Operation::SaveChanges { .. }
+				| Operation::UpdateMessages { .. }
 				| Operation::LoadMembers { .. }
 				| Operation::SaveMembers(_)
 				| Operation::LoadExpressions { .. }
@@ -1090,14 +1106,24 @@ impl Cache {
 			.is_ok()
 	}
 	pub fn start(ctx: egui::Context) -> Self {
-		Self::start_inner(ctx, LocalStore::open_default)
+		Self::start_inner(ctx, LocalStore::open_default, LocalStore::open_default)
 	}
 	pub fn start_with_store(ctx: egui::Context, store: Result<LocalStore, StoreError>) -> Self {
-		Self::start_inner(ctx, move || store)
+		Self::start_inner(ctx, move || store, LocalStore::open_default)
+	}
+	#[cfg(test)]
+	pub(crate) fn start_with_opener(
+		ctx: egui::Context,
+		open: impl FnMut() -> Result<LocalStore, StoreError> + Send + 'static,
+	) -> Self {
+		let mut reopen = open;
+		let initial = reopen();
+		Self::start_inner(ctx, move || initial, reopen)
 	}
 	fn start_inner(
 		ctx: egui::Context,
 		open: impl FnOnce() -> Result<LocalStore, StoreError> + Send + 'static,
+		mut reopen: impl FnMut() -> Result<LocalStore, StoreError> + Send + 'static,
 	) -> Self {
 		let (send, commands) = mpsc::sync_channel::<(u64, Id, u64, Operation, Reservation)>(16);
 		let (events, receive) = mpsc::sync_channel(16);
@@ -1108,6 +1134,7 @@ impl Cache {
 		let worker_protected = protected_history.clone();
 		std::thread::spawn(move || {
 			let mut store = open();
+			let mut opened = std::time::Instant::now();
 			let disk_budget = local_store::data_dir()
 				.ok()
 				.map(|root| local_store::cache_budget::CacheBudget::for_root(&root));
@@ -1134,6 +1161,14 @@ impl Cache {
 							continue;
 						}
 					};
+				// A store that could not be opened is tried again, at most once a second, so a
+				// momentary refusal does not leave every later read and save failing until restart.
+				if matches!(store, Err(StoreError::Unavailable))
+					&& opened.elapsed() >= std::time::Duration::from_secs(1)
+				{
+					store = reopen();
+					opened = std::time::Instant::now();
+				}
 				let mut protected = *worker_protected
 					.lock()
 					.unwrap_or_else(|error| error.into_inner());
@@ -1305,7 +1340,8 @@ fn cache_write_reservation(operation: &Operation) -> Option<u64> {
 	let bytes = match operation {
 		Operation::SyncSavePage { messages, .. }
 		| Operation::SaveChannel { messages, .. }
-		| Operation::SaveChanges { messages, .. } => message_bytes(messages),
+		| Operation::SaveChanges { messages, .. }
+		| Operation::UpdateMessages { messages, .. } => message_bytes(messages),
 		Operation::SyncSaveMembers { rows, missing, .. } if !missing.is_empty() => {
 			return Some(
 				(rows.iter().map(model::MemberDisplay::bytes).sum::<usize>() as u64)
@@ -1396,6 +1432,9 @@ fn history_write(operation: &Operation) -> Option<(Id, &[Message])> {
 			channel, messages, ..
 		}
 		| Operation::SaveChanges {
+			channel, messages, ..
+		}
+		| Operation::UpdateMessages {
 			channel, messages, ..
 		} => Some((*channel, messages)),
 		_ => None,
@@ -1526,6 +1565,7 @@ fn execute_with_disk_budget(
 				&operation,
 				Operation::SaveChannel { .. }
 					| Operation::SaveChanges { .. }
+					| Operation::UpdateMessages { .. }
 					| Operation::SaveMembers(_)
 					| Operation::SaveExpressions(_)
 					| Operation::SaveStickerPackHints(_)
@@ -2060,6 +2100,7 @@ fn execute(
 		Operation::LoadChannel { .. }
 			| Operation::SaveChannel { .. }
 			| Operation::SaveChanges { .. }
+			| Operation::UpdateMessages { .. }
 			| Operation::SaveMembers(_)
 			| Operation::SaveExpressions(_)
 			| Operation::SaveStickerPackHints(_)
@@ -2123,9 +2164,9 @@ fn execute(
 		Operation::SaveDraft { .. } => {
 			"Could not save a draft; latest text may exist only in memory"
 		}
-		Operation::SaveChannel { .. } | Operation::SaveChanges { .. } => {
-			"Could not save cached history"
-		}
+		Operation::SaveChannel { .. }
+		| Operation::SaveChanges { .. }
+		| Operation::UpdateMessages { .. } => "Could not save cached history",
 		Operation::LoadDrafts => "Could not restore drafts from local storage",
 		Operation::LoadGifFavorites => "Could not restore GIF favorites from local storage",
 		Operation::LoadSoundFavorites => {
@@ -2252,8 +2293,8 @@ fn execute(
 				None => store.clear_expression_guild(account, guild),
 			}
 			.map(|_| Outcome::Saved),
-			Operation::RemoveServer { guild } => store
-				.clear_server_display(account, guild)
+			Operation::RemoveServer { guild, channels } => store
+				.clear_server_history(account, guild, &channels)
 				.map(|_| Outcome::Saved),
 			Operation::RemoveMember { guild, user } => match user {
 				Some(user) => store.remove_member_display(account, guild, user),
@@ -2276,8 +2317,12 @@ fn execute(
 				messages,
 				retained,
 				start,
+				contiguous,
 			} => store
-				.save_changes(account, channel, &messages, &retained, start)
+				.save_changes_contiguous(account, channel, &messages, &retained, start, contiguous)
+				.map(|_| Outcome::Saved),
+			Operation::UpdateMessages { channel, messages } => store
+				.update_cached_messages(account, channel, &messages)
 				.map(|_| Outcome::Saved),
 			Operation::SaveChannel {
 				channel,
@@ -3487,7 +3532,8 @@ mod tests {
 					channel,
 					messages: vec![edited],
 					retained: vec![Id(10)],
-					start: false
+					start: false,
+					contiguous: true,
 				}
 			),
 			Outcome::Saved
@@ -6376,5 +6422,153 @@ mod tests {
 				content: "still usable".into()
 			}
 		));
+	}
+
+	#[test]
+	fn unavailable_store_open_retries_after_one_second() {
+		let ctx = egui::Context::default();
+		let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+		let counter = attempts.clone();
+		let cache = Cache::start_with_opener(ctx, move || {
+			let n = counter.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+			if n == 0 {
+				Err(StoreError::Unavailable)
+			} else {
+				LocalStore::open(std::path::Path::new(":memory:"))
+			}
+		});
+		let account = Id(1);
+		assert!(cache.queue(1, account, Operation::LoadDrafts));
+		let (_, first, _) = cache
+			.receive
+			.recv_timeout(std::time::Duration::from_secs(2))
+			.unwrap();
+		assert!(matches!(first, Outcome::Failed { .. }));
+		assert_eq!(attempts.load(std::sync::atomic::Ordering::Acquire), 1);
+
+		// Within 1s, another command must not thrash open().
+		assert!(cache.queue(1, account, Operation::LoadDrafts));
+		let (_, second, _) = cache
+			.receive
+			.recv_timeout(std::time::Duration::from_secs(2))
+			.unwrap();
+		assert!(matches!(second, Outcome::Failed { .. }));
+		assert_eq!(attempts.load(std::sync::atomic::Ordering::Acquire), 1);
+
+		// After 1s, the worker retries open() and recovers.
+		std::thread::sleep(std::time::Duration::from_millis(1050));
+		assert!(cache.queue(1, account, Operation::LoadDrafts));
+		let (_, third, _) = cache
+			.receive
+			.recv_timeout(std::time::Duration::from_secs(2))
+			.unwrap();
+		assert!(matches!(third, Outcome::Drafts(_)));
+		assert_eq!(attempts.load(std::sync::atomic::Ordering::Acquire), 2);
+	}
+
+	#[test]
+	fn remove_server_clears_only_target_guild_history_and_checkpoints() {
+		const DISCORD_EPOCH_MS: i64 = 1_420_070_400_000;
+		let mut store = Ok(LocalStore::open(std::path::Path::new(":memory:")).unwrap());
+		let safety = HistorySafety::default();
+		let account = Id(1);
+		let guild_a = Id(10);
+		let guild_b = Id(20);
+		let ch_a = Id(100);
+		let ch_b = Id(200);
+		let dm = Id(300);
+		let cutoff = Id(1);
+		let upper = Id(u64::MAX);
+		let cutoff_ms = (cutoff.0 >> 22) as i64 + DISCORD_EPOCH_MS;
+		let started_ms = (upper.0.saturating_sub(1) >> 22) as i64 + DISCORD_EPOCH_MS;
+		store
+			.as_mut()
+			.unwrap()
+			.save_sync_checkpoint(
+				account,
+				&local_store::SyncCheckpoint {
+					job: 1,
+					scope: None,
+					started_ms,
+					cutoff_ms,
+					payload: b"{}".to_vec(),
+				},
+			)
+			.unwrap();
+		let msg = |id, channel| {
+			let mut m = test_support::message(id, channel);
+			m.content = format!("msg-{id}");
+			m
+		};
+		for (ch, guild, id) in [
+			(ch_a, Some(guild_a), 1),
+			(ch_b, Some(guild_b), 2),
+			(dm, None, 3),
+		] {
+			assert!(matches!(
+				execute(
+					&mut store,
+					&safety,
+					account,
+					safety.epoch(),
+					Operation::SyncSavePage {
+						job: 1,
+						request: id,
+						channel: ch,
+						guild,
+						parent: None,
+						messages: vec![msg(id, ch)],
+						coverage: local_store::HistoryCoverage {
+							job: 1,
+							request: id,
+							cutoff,
+							upper,
+							before: None,
+							next_before: None,
+							complete: true,
+							revision: 0,
+						},
+					}
+				),
+				Outcome::SyncPageSaved {
+					result: Ok(saved),
+					..
+				} if !saved.stale && saved.saved == 1
+			));
+		}
+		let ch_browsed = Id(102);
+		assert!(matches!(
+			execute(
+				&mut store,
+				&safety,
+				account,
+				safety.epoch(),
+				Operation::SaveChannel {
+					channel: ch_browsed,
+					messages: vec![msg(10, ch_browsed)],
+					start: true,
+				}
+			),
+			Outcome::Saved
+		));
+		assert!(matches!(
+			execute(
+				&mut store,
+				&safety,
+				account,
+				safety.epoch(),
+				Operation::RemoveServer {
+					guild: guild_a,
+					channels: vec![ch_a, ch_browsed, ch_b],
+				}
+			),
+			Outcome::Saved
+		));
+		let db = store.as_ref().unwrap();
+		assert!(db.load_channel(account, ch_a).unwrap().is_empty());
+		assert!(db.load_channel(account, ch_browsed).unwrap().is_empty());
+		assert_eq!(db.load_channel(account, ch_b).unwrap().len(), 1);
+		assert_eq!(db.load_channel(account, dm).unwrap().len(), 1);
+		assert!(db.load_sync_checkpoint(account).unwrap().is_some());
 	}
 }

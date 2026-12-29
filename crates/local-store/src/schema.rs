@@ -455,6 +455,8 @@ CREATE TABLE IF NOT EXISTS history_channels(account TEXT NOT NULL,channel TEXT N
 CREATE TABLE IF NOT EXISTS history_tombstones(account TEXT NOT NULL,channel TEXT NOT NULL,id TEXT NOT NULL,revision INTEGER NOT NULL CHECK(revision>=0),PRIMARY KEY(account,channel,id));
 CREATE INDEX IF NOT EXISTS history_tombstones_age ON history_tombstones(length(id),id);
 CREATE TABLE IF NOT EXISTS history_sync(account TEXT NOT NULL,channel TEXT NOT NULL,job TEXT NOT NULL,request TEXT NOT NULL,cutoff TEXT NOT NULL,upper_id TEXT NOT NULL,next_before TEXT,complete INTEGER NOT NULL CHECK(complete IN(0,1)),evicted INTEGER NOT NULL DEFAULT 0 CHECK(evicted IN(0,1)),PRIMARY KEY(account,channel));
+CREATE TABLE IF NOT EXISTS history_ranges(account TEXT NOT NULL CHECK(length(account) BETWEEN 1 AND 20),channel TEXT NOT NULL CHECK(length(channel) BETWEEN 1 AND 20),start_id TEXT NOT NULL CHECK(length(start_id) BETWEEN 1 AND 20),end_id TEXT NOT NULL CHECK(length(end_id) BETWEEN 1 AND 20),reaches_oldest INTEGER NOT NULL DEFAULT 0 CHECK(typeof(reaches_oldest)='integer' AND reaches_oldest IN (0,1)),PRIMARY KEY(account,channel,start_id));
+CREATE INDEX IF NOT EXISTS history_ranges_order ON history_ranges(account,channel,length(end_id),end_id);
 CREATE TABLE IF NOT EXISTS sync_checkpoints(account TEXT PRIMARY KEY,job TEXT NOT NULL,scope TEXT,started_ms INTEGER NOT NULL,cutoff_ms INTEGER NOT NULL,payload BLOB NOT NULL CHECK(length(payload)<=1048576));
 CREATE TABLE IF NOT EXISTS tombstone_totals(singleton INTEGER PRIMARY KEY CHECK(singleton=1),count INTEGER NOT NULL CHECK(count>=0));
 INSERT OR IGNORE INTO tombstone_totals SELECT 1,(SELECT count(*) FROM history_tombstones) WHERE NOT EXISTS(SELECT 1 FROM tombstone_totals WHERE singleton=1);
@@ -471,6 +473,19 @@ CREATE TRIGGER IF NOT EXISTS member_cache_delete AFTER DELETE ON member_displays
 CREATE TRIGGER IF NOT EXISTS member_cache_update AFTER UPDATE OF name,username,nick,search_key ON member_displays BEGIN UPDATE member_cache_totals SET bytes=bytes+256+length(CAST(new.name AS BLOB))+coalesce(length(CAST(new.username AS BLOB)),0)+coalesce(length(CAST(new.nick AS BLOB)),0)+length(CAST(new.search_key AS BLOB))-(256+length(CAST(old.name AS BLOB))+coalesce(length(CAST(old.username AS BLOB)),0)+coalesce(length(CAST(old.nick AS BLOB)),0)+length(CAST(old.search_key AS BLOB))) WHERE singleton=1; END;
 CREATE TABLE IF NOT EXISTS schema_stamp(singleton INTEGER PRIMARY KEY CHECK(singleton=1),user_version INTEGER NOT NULL,schema_version INTEGER NOT NULL);
 ")?;
+		if !fresh && version < 35 {
+			// Clear only un-ranged message cache rows so pre-v35 disjoint islands heal cleanly
+			// on first launch without touching drafts, credentials, preferences, or settings.
+			transaction.execute_batch(
+				"DROP TRIGGER IF EXISTS history_count_delete;
+				DELETE FROM messages;
+				DELETE FROM history_starts;
+				DELETE FROM history_sync;
+				DELETE FROM history_ranges;
+				INSERT OR REPLACE INTO history_totals(singleton,count) VALUES(1,0);
+				CREATE TRIGGER history_count_delete AFTER DELETE ON messages BEGIN UPDATE history_totals SET count=count-1 WHERE singleton=1; END;",
+			)?;
+		}
 		let schema_version: i64 =
 			transaction.pragma_query_value(None, "schema_version", |row| row.get(0))?;
 		transaction.execute(

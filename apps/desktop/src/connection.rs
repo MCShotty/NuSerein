@@ -115,12 +115,16 @@ pub struct Connection {
 	diagnostics: Arc<Mutex<discord_gateway::ConnectionDiagnostics>>,
 	diagnostic_revision: Arc<AtomicU64>,
 	diagnostic_copied: std::cell::Cell<u64>,
+	/// The Gateway's latest close, recovery or stop, independent of the event queue.
+	pub gateway_report: GatewayReportSlot,
 	foreground: std::cell::Cell<ForegroundRecovery>,
 	send_recovery_pending: std::cell::Cell<bool>,
 	generation: u64,
 	wake: UiWake,
 	task: JoinHandle<()>,
 }
+/// The latest Gateway report and when it was recorded.
+pub type GatewayReportSlot = Arc<Mutex<Option<(discord_gateway::Report, Instant)>>>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConfirmationFailure {
 	generation: u64,
@@ -202,7 +206,26 @@ impl Connection {
 			return;
 		}
 		if let Ok(diagnostics) = self.diagnostics.lock() {
-			messaging.connection_diagnostics = diagnostics.summary();
+			let mut summary = diagnostics.summary();
+			if let Ok(slot) = self.gateway_report.lock()
+				&& let Some((report, at)) = slot.as_ref()
+			{
+				use discord_gateway::Action;
+				use std::fmt::Write;
+				let label = match report.action {
+					Action::Reconnecting => "closed, reconnecting",
+					Action::Recovering { .. } => "recovering with fresh session",
+					Action::BudgetSpent => "recovery budget spent",
+					Action::Stopped => "stopped",
+				};
+				let _ = write!(
+					summary,
+					"\nGateway report: {label} · {} · {} s ago",
+					report.cause,
+					at.elapsed().as_secs()
+				);
+			}
+			messaging.connection_diagnostics = summary;
 			messaging.connection_reason = diagnostics.last_reason();
 			self.diagnostic_copied.set(revision);
 		}

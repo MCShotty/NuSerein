@@ -977,6 +977,26 @@ impl MessagingUi {
 				model::PreferenceEdit::Unchanged => {}
 			}
 		}
+		if let Some(channel) = self.channel_menu.reload_requested.take()
+			&& (state.demo || state.gateway_connected)
+			&& state.can_view(channel)
+			&& state.can_read_history(channel)
+		{
+			if state.selected != Some(channel) {
+				self.guild = state.channel(channel).and_then(|c| c.guild);
+				self.search.open = false;
+				if let Some(command) = state.select(channel) {
+					commands.push(command);
+				}
+			}
+			if state.selected == Some(channel)
+				&& !state.history_pending
+				&& state.freshness != Freshness::Loading
+			{
+				commands.push(state.history(None));
+			}
+			ctx.request_repaint();
+		}
 		self.show_voice_status_dialog(&ctx, state, &mut commands);
 		self.show_topic_modal(&ctx, state);
 		self.show_attachment_edit_dialog(&ctx, state);
@@ -1191,9 +1211,15 @@ impl MessagingUi {
 				} else {
 					self.members_narrow_open
 				});
-		let search_full = search_open && ui.available_width() < 540.0;
-		self.search.workspace_full = search_full;
-		if search_open {
+		let top_channel_header = search_open
+			|| (show_members
+				&& wide_members
+				&& !(state.selected.is_none() && self.guild.is_none())
+				&& !state
+					.selected
+					.is_some_and(|channel| state.spam_direct(channel))
+				&& self.dm_call_stage(state).is_none());
+		if top_channel_header {
 			self.channel_header(
 				ui,
 				state,
@@ -1203,6 +1229,10 @@ impl MessagingUi {
 				true,
 				&mut commands,
 			);
+		}
+		let search_full = search_open && ui.available_width() < 540.0;
+		self.search.workspace_full = search_full;
+		if search_open {
 			let workspace = ui.available_width().max(1.0);
 			let width = if workspace < 540.0 {
 				workspace
@@ -1419,8 +1449,8 @@ impl MessagingUi {
 					return;
 				}
 				// In a DM call the header moves onto the call stage, shown while hovered.
-				let header_in_call = !search_open && self.dm_call_stage(state).is_some();
-				if !search_open && !header_in_call {
+				let header_in_call = !top_channel_header && self.dm_call_stage(state).is_some();
+				if !top_channel_header && !header_in_call {
 					self.channel_header(
 						ui,
 						state,

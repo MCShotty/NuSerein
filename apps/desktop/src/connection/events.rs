@@ -22,12 +22,16 @@ pub(super) struct ReliableSender {
 struct Pressure {
 	blocked: tokio::sync::watch::Sender<discord_gateway::DeliveryState>,
 	revision: std::sync::atomic::AtomicU64,
+	presence_stale: std::sync::atomic::AtomicBool,
+	voice_status_stale: std::sync::atomic::AtomicBool,
 }
 impl Default for Pressure {
 	fn default() -> Self {
 		Self {
 			blocked: tokio::sync::watch::channel(discord_gateway::DeliveryState::default()).0,
 			revision: std::sync::atomic::AtomicU64::new(0),
+			presence_stale: std::sync::atomic::AtomicBool::new(false),
+			voice_status_stale: std::sync::atomic::AtomicBool::new(false),
 		}
 	}
 }
@@ -95,6 +99,24 @@ impl ReliableEvents {
 		// Recovery can complete while a frame is draining events. Do not reset the
 		// newly installed snapshot on the next frame's delayed pressure notification.
 		changed && self.awaiting_snapshot.is_some()
+	}
+	/// Returns `(presence_stale, voice_status_stale)` once queue pressure drops back below half,
+	/// clearing the latched flags so dropped ephemeral updates are refreshed instead of staying frozen.
+	pub fn take_dropped_ephemeral(&self) -> (bool, bool) {
+		if self.receive.len() > RELIABLE_ITEMS / 2
+			|| self.bytes.available_permits() < RELIABLE_BYTES / 2
+		{
+			return (false, false);
+		}
+		let presence = self
+			.pressure
+			.presence_stale
+			.swap(false, super::Ordering::AcqRel);
+		let voice_status = self
+			.pressure
+			.voice_status_stale
+			.swap(false, super::Ordering::AcqRel);
+		(presence, voice_status)
 	}
 	pub fn has_pending(&self) -> bool {
 		!self.receive.is_empty()
@@ -207,15 +229,26 @@ pub(super) fn emit_event_at(
 		return Ok(());
 	}
 	// Under background queue pressure (e.g., while minimized/occluded), shed non-critical
-	// high-volume ephemeral updates before they can saturate reliable capacity and force a resync.
-	if high_occupancy
-		&& matches!(
-			&envelope.event,
-			Event::MemberPresence { .. }
-				| Event::DirectPresence(_)
-				| Event::Voice(client_core::voice::Event::ChannelStatus { .. })
-		) {
-		return Ok(());
+	// high-volume ephemeral updates before they can saturate reliable capacity and force a resync,
+	// latching stale flags so the desktop refreshes them once pressure clears.
+	if high_occupancy {
+		match &envelope.event {
+			Event::MemberPresence { .. } | Event::DirectPresence(_) => {
+				reliable
+					.pressure
+					.presence_stale
+					.store(true, super::Ordering::Release);
+				return Ok(());
+			}
+			Event::Voice(client_core::voice::Event::ChannelStatus { .. }) => {
+				reliable
+					.pressure
+					.voice_status_stale
+					.store(true, super::Ordering::Release);
+				return Ok(());
+			}
+			_ => {}
+		}
 	}
 	let bytes = envelope.event.bytes();
 	let startup = matches!(&envelope.event, Event::Startup(_) | Event::Ready { .. });

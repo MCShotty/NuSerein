@@ -65,6 +65,7 @@ pub(super) struct ChannelMenu {
 	pub device_shortcut_requested: Option<crate::shortcuts::Intent>,
 	pub categories_collapsed_requested: Option<bool>,
 	pub spoiler_toggle_requested: Option<(Id, bool)>,
+	pub reload_requested: Option<Id>,
 	requested: Option<(Id, Intent)>,
 	requested_guild: Option<(Id, Kind)>,
 	requested_parent: model::Patch<Id>,
@@ -272,6 +273,19 @@ impl ChannelMenu {
 				.clicked()
 				{
 					intent = Some(Intent::Read);
+				}
+				if channel.supports_text() {
+					let can_reload = (state.demo || state.gateway_connected)
+						&& state.can_view(channel.id)
+						&& state.can_read_history(channel.id)
+						&& (state.selected != Some(channel.id)
+							|| (!state.history_pending
+								&& state.freshness != model::Freshness::Loading));
+					if row(ui, "channel-menu-reload-messages", can_reload, false).clicked() {
+						self.reload_requested = Some(channel.id);
+						self.generation = state.generation;
+						ui.close();
+					}
 				}
 				ui.separator();
 				if channel.kind != 4

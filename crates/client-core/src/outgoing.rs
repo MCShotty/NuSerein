@@ -549,21 +549,8 @@ impl State {
 						self.remember_sticker(sticker);
 					}
 					if !m.ephemeral {
+						self.observe_notification(&m);
 						self.observe_last_message(m.channel, m.id);
-						if self.can_view(m.channel)
-							&& self
-								.read_marker(m.channel)
-								.flatten()
-								.is_none_or(|read| m.id > read)
-						{
-							let _ = self.apply_read_state(crate::read_state::Event::Ack {
-								channel: m.channel,
-								message: Some(m.id),
-								manual: false,
-								mention_count: Some(0),
-								version: None,
-							});
-						}
 					}
 				}
 				let accepted_reference = correlated && self.accepts_reply_source(&m);

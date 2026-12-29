@@ -413,13 +413,13 @@ impl State {
 					message: request.message.unwrap_or(Id(0)),
 					answer,
 					request: request.request,
-					result: Err(auth::Failure::Capacity),
+					result: Err(crate::WRITE_QUEUE_FULL),
 				},
 				_ => polls::Event::Result {
 					channel: request.channel,
 					message: request.message,
 					request: request.request,
-					result: Err(auth::Failure::Capacity),
+					result: Err(crate::WRITE_QUEUE_FULL),
 				},
 			};
 			let _ = self.apply_poll(event);
@@ -858,7 +858,7 @@ impl State {
 			..
 		} = command
 		{
-			self.apply_edit_result(channel, message, request, Err(auth::Failure::Capacity));
+			self.apply_edit_result(channel, message, request, Err(crate::WRITE_QUEUE_FULL));
 			return;
 		}
 		if let Command::Pin {
@@ -875,7 +875,7 @@ impl State {
 					channel,
 					message,
 					pinned,
-					result: Err(auth::Failure::Capacity),
+					result: Err(crate::WRITE_QUEUE_FULL),
 				},
 			});
 			return;
@@ -1149,15 +1149,16 @@ impl State {
 				generation: self.generation,
 				event: Event::SendResult {
 					nonce,
-					result: Err(auth::Failure::ProtocolAt(
-						"Work queue full; message was not sent",
-					)),
+					result: Err(crate::SENDING_TOO_FAST),
 				},
 			});
 			return;
 		}
 		self.status = "Work queue full; action was not sent";
-		self.freshness = Freshness::Stale;
+		// Nothing was sent, so a refused delete leaves the shown history accurate.
+		if !matches!(command, Command::Delete { .. }) {
+			self.freshness = Freshness::Stale;
+		}
 	}
 }
 

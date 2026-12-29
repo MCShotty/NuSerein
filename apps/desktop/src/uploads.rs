@@ -441,6 +441,8 @@ struct Uploading {
 	progress: watch::Receiver<Status>,
 	cancel: watch::Sender<bool>,
 	cancelling: bool,
+	nonce: Option<String>,
+	scope: (u64, Id),
 }
 struct ExternalUploading {
 	result: mpsc::Receiver<Result<String, model::public_upload::Error>>,
@@ -875,7 +877,17 @@ impl Uploads {
 			if allowed && scope.0 == generation && keep(scope.1) && !self.selected.is_empty() {
 				self.park(scope);
 			}
-			self.remove();
+			let keep_upload = allowed
+				&& self.uploading.as_ref().is_some_and(|uploading| {
+					uploading.scope.0 == generation
+						&& uploading.nonce.is_some()
+						&& keep(uploading.scope.1)
+				});
+			if keep_upload {
+				self.drop_staged();
+			} else {
+				self.remove();
+			}
 			self.scope = None;
 		}
 		if let Some(parked) = restore {
@@ -918,6 +930,14 @@ impl Uploads {
 			.is_some_and(|scope| !allowed || Some(scope) != channel.map(|id| (generation, id)))
 		{
 			self.remove();
+		}
+		if self.uploading.as_ref().is_some_and(|uploading| {
+			!allowed
+				|| uploading.scope.0 != generation
+				|| (uploading.nonce.is_none()
+					&& Some(uploading.scope) != channel.map(|id| (generation, id)))
+		}) {
+			self.cancel_transfer();
 		}
 	}
 	pub fn poll(
@@ -1251,14 +1271,40 @@ impl Uploads {
 		self.cancel();
 		self.last = None;
 	}
+	/// Clears staged and loading files while letting a message upload already sent finish, so
+	/// leaving a channel or clearing the composer never cancels a send already made there.
+	pub fn drop_staged(&mut self) {
+		self.selected.clear();
+		self.previewing.clear();
+		self.dismiss_staged_view();
+		self.cancel_picks();
+		self.clear_finished_progress();
+	}
 	pub fn cancel(&mut self) {
 		self.dismiss_staged_view();
+		self.cancel_picks();
+		self.cancel_transfer();
+	}
+	/// The open channel no longer allows attachments. File picks and forum post uploads stop;
+	/// a sent message upload keeps going so Discord decides whether to accept or reject it.
+	pub fn attach_denied(&mut self) {
+		self.dismiss_staged_view();
+		self.cancel_picks();
+		if self
+			.uploading
+			.as_ref()
+			.is_some_and(|uploading| uploading.nonce.is_none())
+		{
+			self.cancel_transfer();
+		}
+	}
+	/// Cancels public uploads, image drafts and file picks in progress, never the message upload.
+	pub fn cancel_picks(&mut self) {
 		self.cancel_public();
 		self.image_draft = None;
 		for choosing in &self.choosing {
 			choosing.cancelled.store(true, Ordering::Release);
 		}
-		self.cancel_transfer();
 	}
 	/// Cancels only the message upload in flight, keeping files being added for the next one.
 	pub fn cancel_transfer(&mut self) {
@@ -1285,17 +1331,33 @@ impl Uploads {
 		progress: watch::Receiver<Status>,
 		cancel: watch::Sender<bool>,
 	) -> Result<(), &'static str> {
-		if self.busy() || !self.selected.is_empty() || self.scope.is_none() {
+		let Some(scope) = self
+			.scope
+			.filter(|_| !self.busy() && self.selected.is_empty())
+		else {
 			cancel.send_replace(true);
 			return Err("Attachment operation already active or no selection scope");
-		}
+		};
 		self.last = Some(progress.borrow().clone());
 		self.uploading = Some(Uploading {
 			progress,
 			cancel,
 			cancelling: false,
+			nonce: None,
+			scope,
 		});
 		Ok(())
+	}
+	/// Whether the upload in flight was sent from a channel other than `selected`.
+	pub fn sent_from_elsewhere(&self, generation: u64, selected: Option<Id>) -> bool {
+		self.uploading.as_ref().is_some_and(|uploading| {
+			Some(uploading.scope) != selected.map(|channel| (generation, channel))
+		})
+	}
+	pub fn sends(&mut self, nonce: &str) {
+		if let Some(uploading) = &mut self.uploading {
+			uploading.nonce = Some(nonce.to_owned());
+		}
 	}
 }
 impl Drop for Uploads {
@@ -2578,5 +2640,62 @@ mod tests {
 		uploads.poll(2, Some(Id(2)), true, &context);
 		assert!(!uploads.busy());
 		assert_eq!(uploads.take_notice(), None);
+	}
+
+	#[test]
+	fn a_message_upload_survives_navigation_but_not_a_lost_session() {
+		let context = egui::Context::default();
+		let (a, b) = (Id(1), Id(2));
+		let start_upload = |uploads: &mut Uploads, channel: Id| {
+			stage(uploads, 1, channel, 3);
+			assert!(uploads.take_source(1, channel).is_some());
+			let (progress, receive) = watch::channel(Status::Uploading { sent: 1, total: 3 });
+			let (cancel, cancelled) = watch::channel(false);
+			assert!(uploads.begin_upload(receive, cancel).is_ok());
+			uploads.sends("n1");
+			(progress, cancelled)
+		};
+
+		let mut uploads = Uploads::default();
+		let (progress, cancelled) = start_upload(&mut uploads, a);
+		assert!(!uploads.sent_from_elsewhere(1, Some(a)));
+		uploads.follow_conversation(1, Some(b), true, |_| true);
+		uploads.poll(1, Some(b), true, &context);
+		assert!(!*cancelled.borrow());
+		assert!(uploads.busy());
+		assert!(uploads.sent_from_elsewhere(1, Some(b)));
+		stage(&mut uploads, 1, b, 4);
+		uploads.drop_staged();
+		assert!(uploads.files().is_empty() && !*cancelled.borrow() && uploads.busy());
+		progress.send_replace(Status::Finished);
+		drop(progress);
+		uploads.poll(1, Some(b), true, &context);
+		assert!(!uploads.busy());
+		assert_eq!(uploads.take_notice(), None);
+
+		// Lost session cancels even after navigating to another channel.
+		let mut uploads = Uploads::default();
+		let (_progress, cancelled) = start_upload(&mut uploads, a);
+		uploads.follow_conversation(1, Some(b), true, |_| true);
+		uploads.poll(1, Some(b), true, &context);
+		assert!(!*cancelled.borrow());
+		uploads.follow_conversation(1, Some(b), false, |_| true);
+		uploads.poll(1, Some(b), false, &context);
+		assert!(*cancelled.borrow());
+
+		// A forum post upload (no nonce) still cancels on leaving its channel or losing attach.
+		let mut uploads = Uploads::default();
+		stage(&mut uploads, 1, a, 3);
+		assert!(uploads.take_source(1, a).is_some());
+		let (_progress, receive) = watch::channel(Status::Uploading { sent: 1, total: 3 });
+		let (cancel, cancelled) = watch::channel(false);
+		assert!(uploads.begin_upload(receive, cancel).is_ok());
+		uploads.follow_conversation(1, Some(b), true, |_| true);
+		assert!(*cancelled.borrow());
+
+		let mut uploads = Uploads::default();
+		let (_progress, cancelled) = start_upload(&mut uploads, a);
+		uploads.attach_denied();
+		assert!(!*cancelled.borrow());
 	}
 }

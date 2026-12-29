@@ -15,6 +15,10 @@ pub const MAX_ROSTER_BYTES: usize = 1024 * 1024;
 pub const MAX_CHANNEL_STATUSES: usize = 512;
 pub const MAX_CHANNEL_STATUS_BYTES: usize = 1024 * 1024;
 pub const MAX_CHANNEL_STATUS_CHARS: usize = 500;
+/// Why joined media dropped when the voice server closed it. Discord also closes it (4014)
+/// when it replaces the server or ends the Gateway session, so only the Gateway can say the
+/// account was removed.
+pub const CONNECTION_CLOSED: &str = "Discord voice connection closed; rejoin the call";
 use std::fmt;
 use zeroize::Zeroizing;
 
@@ -115,7 +119,12 @@ pub struct RosterEntry {
 }
 impl RosterEntry {
 	pub fn bytes(&self) -> usize {
-		size_of::<Self>() + self.member.as_ref().map_or(0, Member::bytes)
+		// The member is stored inline, so only its heap counts beyond `Self`.
+		size_of::<Self>()
+			+ self
+				.member
+				.as_ref()
+				.map_or(0, |m| m.bytes() - size_of::<Member>())
 	}
 }
 
@@ -404,6 +413,12 @@ pub enum Event {
 		moved: bool,
 	},
 	Departed {
+		channel: Id,
+		request: u64,
+	},
+	/// Discord moved this device's own session to another voice channel of the same server.
+	/// The call follows it; no join is sent.
+	Moved {
 		channel: Id,
 		request: u64,
 	},
@@ -1225,6 +1240,62 @@ impl ClientState {
 			Event::Departed { channel, request } => {
 				self.voice.departed = Some((channel, request));
 			}
+			Event::Moved { channel, request } => {
+				let Some((guild, previous)) =
+					self.voice
+						.active
+						.as_ref()
+						.filter(|call| {
+							call.request == request
+								&& call.guild.is_some() && call.phase != Phase::Failed
+						})
+						.map(|call| (call.guild, call.channel))
+				else {
+					return;
+				};
+				let target_ok = self.auth == AuthState::Authenticated
+					&& self.gateway_connected
+					&& self
+						.channel(channel)
+						.is_some_and(|c| c.guild == guild && matches!(c.kind, 2 | 13))
+					&& self.permission(
+						channel,
+						model::permissions::VIEW_CHANNEL | model::permissions::CONNECT,
+					) == Some(true);
+				if !target_ok {
+					self.end_voice_channel(previous);
+					self.status = "Moved to an unavailable voice channel";
+					return;
+				}
+				let new_mode = if self.is_stage(channel) {
+					MediaMode::Stage
+				} else {
+					MediaMode::Dave
+				};
+				if let Some(call) = &mut self.voice.active
+					&& call.request == request
+					&& call.channel == previous
+					&& call.phase != Phase::Failed
+				{
+					call.channel = channel;
+					call.channel_started_at = None;
+					// Video and watched streams belong to the channel left behind.
+					call.camera = false;
+					call.watched_streams.clear();
+					call.stream_viewers.clear();
+					if call.media_mode != new_mode {
+						call.media_mode = new_mode;
+						call.stage_consent = false;
+						call.stage_revision = call.stage_revision.wrapping_add(1);
+					}
+					self.voice.ring_error = None;
+					self.clear_voice_emoji_sending();
+					self.refresh_voice_participants();
+					if previous != channel {
+						self.invalidate_navigation();
+					}
+				}
+			}
 			Event::Snapshot {
 				partial,
 				guild,
@@ -1910,6 +1981,22 @@ impl ClientState {
 			self.clear_voice_emoji_sending();
 		}
 	}
+	/// A fresh Gateway session dropped every voice state this account had. A call this device
+	/// joined stays and waits to be rejoined, as Discord's client does; anything else fails.
+	pub fn reset_voice_session(&mut self, reason: &'static str) {
+		let joined = self.voice.active.take_if(|call| {
+			call.phase != Phase::Failed
+				&& (call.connected_at.is_some() || call.reconnecting.is_some())
+		});
+		self.disconnect_voice(reason);
+		if let Some(mut call) = joined {
+			call.participants.clear();
+			let request = call.request;
+			let attempt = call.reconnecting.map_or(1, |(attempt, _)| attempt);
+			self.voice.active = Some(call);
+			self.reconnect_call(request, attempt, CONNECTION_CLOSED);
+		}
+	}
 	pub fn disconnect_voice(&mut self, reason: &'static str) {
 		let changed = !self.voice.roster.is_empty()
 			|| self.voice.active.is_some()
@@ -2201,6 +2288,91 @@ mod tests {
 			moved: false,
 		});
 		assert_eq!(state.voice.active.as_ref().unwrap().request, next);
+	}
+	#[test]
+	fn moved_keeps_active_guild_call_alive_and_refreshes_roster() {
+		let mut state = stream_preview_state();
+		let mut destination = state.channels[0].clone();
+		destination.id = Id(21);
+		destination.name = "Voice 2".into();
+		state.channels.push(destination);
+		state.permissions.channels.insert(
+			Id(21),
+			model::permissions::Channel {
+				id: Id(21),
+				guild: Id(10),
+				overwrites: Some(vec![]),
+			},
+		);
+		state.permissions.clear_cache();
+		state.voice.roster.push(RosterEntry {
+			guild: Id(10),
+			channel: Id(21),
+			participant: Participant {
+				user: Id(44),
+				muted: true,
+				deafened: false,
+				server_muted: false,
+				server_deafened: false,
+				stage: Default::default(),
+				video: false,
+				streaming: false,
+			},
+			member: None,
+		});
+		state.start_call(Id(20), false).unwrap();
+		let request = state.voice.active.as_ref().unwrap().request;
+		{
+			let call = state.voice.active.as_mut().unwrap();
+			call.phase = Phase::Connected;
+			call.connected_at = Some(Instant::now());
+			call.camera = true;
+			state.voice.ring_error = Some((Id(20), request, "old ring error"));
+		}
+
+		// Mismatched request is ignored without disturbing the active call.
+		state.apply_voice(Event::Moved {
+			channel: Id(21),
+			request: request + 1,
+		});
+		assert_eq!(state.voice.active.as_ref().unwrap().channel, Id(20));
+
+		// Valid same-guild move keeps the call alive, clears ring_error/camera, and refreshes roster.
+		state.apply_voice(Event::Moved {
+			channel: Id(21),
+			request,
+		});
+		let call = state
+			.voice
+			.active
+			.as_ref()
+			.expect("moved call stays active");
+		assert_eq!(call.channel, Id(21));
+		assert_eq!(call.request, request);
+		assert_eq!(call.phase, Phase::Connected);
+		assert!(!call.camera);
+		assert!(state.voice.ring_error.is_none());
+		assert_eq!(
+			call.participants.iter().map(|p| p.user).collect::<Vec<_>>(),
+			vec![Id(44)]
+		);
+
+		// Explicit TakenOver still ends the call.
+		state.apply_voice(Event::TakenOver {
+			channel: Id(21),
+			request,
+			moved: false,
+		});
+		assert!(state.voice.active.is_none());
+
+		// Moving to an unpermitted / missing channel disconnects the call.
+		state.start_call(Id(20), false).unwrap();
+		let next = state.voice.active.as_ref().unwrap().request;
+		state.apply_voice(Event::Moved {
+			channel: Id(99),
+			request: next,
+		});
+		assert!(state.voice.active.is_none());
 	}
 	#[test]
 	fn stream_preview_is_scoped_to_the_current_streamer_request() {

@@ -108,6 +108,19 @@ pub const MAX_MEMBER_PRESENCE_BYTES: usize = 128 * 1024;
 pub const MAX_EVENT_BYTES: usize = 4 * 1024 * 1024;
 pub const EVENT_SLOTS: usize = 8; // UI drain batch; reliable events share a 32 MiB byte budget.
 pub const COMMAND_SLOTS: usize = 16; // ordinary commands <=16 KiB; bulk DM settings <=33 KiB; channel edit <=128 KiB; group icon <=350 KiB
+/// A write the full queue refused. Nothing was sent, so it must not end the session the way
+/// `Failure::Capacity` does in the write completion handlers.
+pub const WRITE_QUEUE_FULL: auth::Failure =
+	auth::Failure::ProtocolAt("Work queue full; action was not sent");
+/// Upper bound charged for a non-send command the write queue turned away (`Event::Rejected`):
+/// a sticker upload's 512 KiB file plus its bounded metadata is the largest one admitted.
+pub(crate) const REJECTED_COMMAND_BYTES: usize = 640 * 1024;
+/// Charge for rejected writes that carry only ids or one bounded message text (a mark-all-read
+/// batch is at most 1,024 id pairs, a poll vote at most 10 answer ids).
+pub(crate) const REJECTED_SMALL_COMMAND_BYTES: usize = 64 * 1024;
+/// A send the full write queue turned away; the connection reports it by nonce alone.
+pub const SENDING_TOO_FAST: auth::Failure =
+	auth::Failure::ProtocolAt("Sending too fast; message was not sent");
 
 pub struct Pending {
 	pub sticker: Option<Sticker>,
@@ -887,9 +900,21 @@ mod tests {
 		};
 		let nonce = nonce.clone();
 		state.selected = Some(Id(2));
-		state.command_rejected(command);
+		// The connection's full write queue bounces the send as an event; a send burst must
+		// not sign the session out (regression: #1297).
+		apply(&mut state, Event::Rejected(Box::new(command)));
+		// A delete turned away in the same burst leaves the shown history fresh.
+		apply(
+			&mut state,
+			Event::Rejected(Box::new(Command::Delete {
+				channel: Id(1),
+				message: Id(9),
+			})),
+		);
 		assert_eq!(state.pending[0].delivery, Delivery::Rejected);
 		assert_eq!(state.freshness, Freshness::Fresh);
+		assert_eq!(state.auth, auth::AuthState::Authenticated);
+		assert!(state.gateway_connected);
 		apply(
 			&mut state,
 			Event::SendResult {

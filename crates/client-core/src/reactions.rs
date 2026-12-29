@@ -1235,7 +1235,9 @@ impl State {
 						if users.len() > REACTION_USER_PAGE
 							|| users.iter().any(|user| user.id.0 == 0)
 						{
-							return Err("Invalid reaction users");
+							// Returning an error here would clear the conversation's history.
+							stream.error = Some(Failure::Protocol.label());
+							return Ok(());
 						}
 						let full_page = users.len() == REACTION_USER_PAGE;
 						if let Some(last) = users.last() {
@@ -2599,5 +2601,70 @@ mod tests {
 			state.read_marker(Id(10)).flatten().is_none(),
 			"A late success cannot record a revoked read marker"
 		);
+	}
+
+	#[test]
+	fn a_malformed_reaction_user_page_fails_only_its_own_list() {
+		let message = crate::tests::message(10);
+		let (channel, id) = (message.channel, message.id);
+		let emoji = ReactionEmoji {
+			id: None,
+			name: Some("x".into()),
+		};
+		let user = |id| User {
+			id: Id(id),
+			..message.author.clone()
+		};
+		for users in [
+			(1..=(REACTION_USER_PAGE as u64 + 1))
+				.map(user)
+				.collect::<Vec<_>>(),
+			vec![user(0)],
+		] {
+			let mut state = State {
+				selected: Some(channel),
+				gateway_connected: true,
+				auth: AuthState::Authenticated,
+				freshness: Freshness::Fresh,
+				..State::default()
+			};
+			state
+				.timeline
+				.insert(message.clone(), false, false)
+				.unwrap();
+			state.reactions.users = Some(ReactionUsers {
+				channel,
+				message: id,
+				emoji: emoji.clone(),
+				normal: ReactorStream {
+					loading: true,
+					request: Some(1),
+					..ReactorStream::default()
+				},
+				burst: ReactorStream::default(),
+				users: vec![],
+				open: true,
+				bytes: 0,
+			});
+			state.apply(crate::Envelope {
+				generation: state.generation,
+				event: crate::Event::Reactions(Event::Users {
+					channel,
+					message: id,
+					emoji: emoji.clone(),
+					burst: false,
+					request: 1,
+					result: Ok(users),
+				}),
+			});
+			assert!(state.timeline.get(id).is_some());
+			assert_eq!(state.freshness, Freshness::Fresh);
+			let details = state.reactions.users.as_ref().unwrap();
+			assert!(
+				details.normal.error.is_some()
+					&& details.users.is_empty()
+					&& !details.normal.loading
+			);
+		}
 	}
 }

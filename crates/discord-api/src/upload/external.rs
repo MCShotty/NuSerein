@@ -66,9 +66,10 @@ pub async fn upload(
 		.redirect(reqwest::redirect::Policy::none())
 		.retry(reqwest::retry::never())
 		.no_gzip()
+		// No total or read deadline: the host answers only after the whole body, so a
+		// fixed one ends every healthy upload that outlasts it. `super::stalled` ends
+		// an upload that stops moving instead.
 		.connect_timeout(Duration::from_secs(10))
-		.read_timeout(Duration::from_secs(30))
-		.timeout(Duration::from_secs(300))
 		.build()
 		.map_err(|_| Error::Prepare)?;
 	attempt(&client, endpoint(host), host, source, progress, &mut cancel).await
@@ -95,6 +96,30 @@ async fn transfer(
 	host: Host,
 	source: Source,
 	progress: watch::Sender<Status>,
+) -> Result<String, Error> {
+	transfer_with_limits(
+		client,
+		endpoint,
+		host,
+		source,
+		progress,
+		super::STALL,
+		super::STORAGE_REPLY,
+		super::STORAGE_REPLY_BODY,
+	)
+	.await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn transfer_with_limits(
+	client: &reqwest::Client,
+	endpoint: &str,
+	host: Host,
+	source: Source,
+	progress: watch::Sender<Status>,
+	stall: Duration,
+	reply: Duration,
+	reply_body: Duration,
 ) -> Result<String, Error> {
 	if !eligible(host, source.filename(), source.size()) {
 		return Err(Error::Unsupported);
@@ -185,7 +210,7 @@ async fn transfer(
 			}
 		},
 	);
-	let mut response = client
+	let sending = client
 		.post(endpoint)
 		.header(
 			reqwest::header::CONTENT_TYPE,
@@ -193,16 +218,22 @@ async fn transfer(
 		)
 		.header(reqwest::header::CONTENT_LENGTH, body_size)
 		.body(reqwest::Body::wrap_stream(stream))
-		.send()
-		.await
-		// A refused or unreachable host received nothing, unlike a transfer cut midway.
-		.map_err(|error| {
-			if error.is_connect() {
-				Error::Unavailable
-			} else {
-				Error::Failed
-			}
-		})?;
+		.send();
+	let mut response = tokio::select! {
+		biased;
+		response = sending => response
+			// A refused or unreachable host received nothing, unlike a transfer cut midway.
+			.map_err(|error| {
+				if error.is_connect() {
+					Error::Unavailable
+				} else {
+					Error::Failed
+				}
+			})?,
+		() = super::stalled_with(progress.subscribe(), total, stall, reply) => {
+			return Err(Error::Failed);
+		}
+	};
 	if response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
 		return Err(Error::Unavailable);
 	}
@@ -221,12 +252,18 @@ async fn transfer(
 		return Err(Error::ResponseLimit);
 	}
 	let mut bytes = Vec::new();
-	while let Some(chunk) = response.chunk().await.map_err(|_| Error::Interrupted)? {
-		if chunk.len() > RESPONSE_BYTES - bytes.len() {
-			return Err(Error::ResponseLimit);
+	let drain = async {
+		while let Some(chunk) = response.chunk().await.map_err(|_| Error::Interrupted)? {
+			if chunk.len() > RESPONSE_BYTES - bytes.len() {
+				return Err(Error::ResponseLimit);
+			}
+			bytes.extend_from_slice(&chunk);
 		}
-		bytes.extend_from_slice(&chunk);
-	}
+		Ok(())
+	};
+	tokio::time::timeout(reply_body, drain)
+		.await
+		.map_err(|_| Error::Interrupted)??;
 	// Recheck after the response too: an early or delayed server reply must not conceal a
 	// changed source. Writers restoring identical metadata remain outside observable checks.
 	source.validate().await.map_err(|_| Error::Changed)?;
@@ -563,5 +600,41 @@ mod tests {
 			"https://files.catbox.moe/abc123.png"
 		);
 		server.await.unwrap();
+	}
+
+	#[tokio::test]
+	async fn stalled_upload_fails_instead_of_hanging() {
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let endpoint = format!("http://{}/", listener.local_addr().unwrap());
+		let server = tokio::spawn(async move {
+			// Accept the connection and never read it again: socket buffers fill and sending stalls.
+			let held = listener.accept().await.unwrap();
+			tokio::time::sleep(Duration::from_secs(60)).await;
+			drop(held);
+		});
+		let (progress, _) = watch::channel(Status::Preparing);
+		let client = reqwest::Client::builder()
+			.no_proxy()
+			.redirect(reqwest::redirect::Policy::none())
+			.build()
+			.unwrap();
+		let source = Source::pasted_png(vec![b'x'; 24 * 1024 * 1024]).unwrap();
+		let result = tokio::time::timeout(
+			Duration::from_secs(5),
+			transfer_with_limits(
+				&client,
+				&endpoint,
+				Host::Catbox,
+				source,
+				progress,
+				Duration::from_millis(100),
+				Duration::from_millis(200),
+				Duration::from_millis(100),
+			),
+		)
+		.await
+		.expect("stalled external upload must abort");
+		assert_eq!(result.unwrap_err(), Error::Failed);
+		server.abort();
 	}
 }

@@ -6,11 +6,15 @@ use model::{Id, Member, MemberIdentity, Patch, permissions as p};
 #[derive(Default)]
 pub struct ServerBanners {
 	entries: std::collections::BTreeMap<Id, (u64, Option<String>)>,
+	member_counts: std::collections::BTreeMap<Id, (u64, u64)>,
+	reload_channel: Option<Id>,
 	bytes: usize,
 }
 impl ServerBanners {
 	pub(crate) fn clear(&mut self) {
 		self.entries.clear();
+		self.member_counts.clear();
+		self.reload_channel = None;
 		self.bytes = 0;
 	}
 	pub(crate) fn remove(&mut self, guild: &Id) {
@@ -18,6 +22,9 @@ impl ServerBanners {
 			self.bytes = self
 				.bytes
 				.saturating_sub(128 + value.as_ref().map_or(0, String::capacity));
+		}
+		if self.member_counts.remove(guild).is_some() {
+			self.bytes = self.bytes.saturating_sub(size_of::<(Id, u64, u64)>());
 		}
 	}
 }
@@ -49,6 +56,25 @@ impl State {
 		}
 		let (generation, hash) = self.force_sync_banners.entries.get(&guild)?;
 		(*generation == self.generation).then_some(hash.as_deref())
+	}
+	/// Latest generation-scoped server member count observed by Force Sync.
+	pub fn synced_guild_member_count(&self, guild: Id) -> Option<u64> {
+		if self.auth != AuthState::Authenticated
+			|| !self.gateway_connected
+			|| self.guild(guild).is_none()
+			|| !self
+				.channels
+				.iter()
+				.any(|channel| channel.guild == Some(guild) && self.can_view(channel.id))
+		{
+			return None;
+		}
+		let (generation, count) = self.force_sync_banners.member_counts.get(&guild)?;
+		(*generation == self.generation).then_some(*count)
+	}
+	/// Consume the currently open channel ID if Force Sync invalidated its resident/active history.
+	pub fn take_force_sync_reload_channel(&mut self) -> Option<Id> {
+		self.force_sync_banners.reload_channel.take()
 	}
 	pub(crate) fn force_sync_banner_bytes(&self) -> usize {
 		self.force_sync_banners.bytes
@@ -122,6 +148,22 @@ impl State {
 				}
 				if !self.observe_force_sync_banner(guild, value.banner) {
 					return false;
+				}
+				if let Some(count) = value.member_count
+					&& (self.force_sync_banners.member_counts.len() < 4096
+						|| self.force_sync_banners.member_counts.contains_key(&guild))
+				{
+					let added = !self.force_sync_banners.member_counts.contains_key(&guild);
+					self.force_sync_banners
+						.member_counts
+						.insert(guild, (self.generation, count));
+					if added {
+						self.force_sync_banners.bytes = self
+							.force_sync_banners
+							.bytes
+							.saturating_add(size_of::<(Id, u64, u64)>());
+						self.navigation_index.bytes.set(None);
+					}
 				}
 				apply(self, Event::GuildChanged(value.display));
 				for mut metadata in value.permissions.guilds {
@@ -280,21 +322,36 @@ impl State {
 				);
 			}
 			ReadResult::Sounds { guild, items } => {
-				if !model::soundboard::valid_sounds(&items)
+				if self.guild(guild).is_none()
+					|| !model::soundboard::valid_sounds(&items)
 					|| items.iter().any(|item| item.guild != Some(guild))
 				{
 					return false;
 				}
-				if let Some((current, catalog)) = &mut self.soundboard.guild
-					&& *current == guild
-				{
-					catalog.sounds = items;
-					catalog.loaded = true;
-					catalog.loading = false;
-					catalog.stale = false;
-					catalog.error = None;
-					self.revision = self.revision.wrapping_add(1);
+				self.soundboard
+					.store_synced_guild_sounds(guild, items.clone());
+				if let Some((current, catalog)) = &mut self.soundboard.guild {
+					if *current == guild {
+						catalog.sounds = items;
+						catalog.loaded = true;
+						catalog.loading = false;
+						catalog.stale = false;
+						catalog.error = None;
+					}
+				} else {
+					self.soundboard.guild = Some((
+						guild,
+						crate::soundboard::Catalog {
+							sounds: items,
+							loaded: true,
+							loading: false,
+							stale: false,
+							error: None,
+							..Default::default()
+						},
+					));
 				}
+				self.revision = self.revision.wrapping_add(1);
 			}
 			ReadResult::ActiveThreads {
 				guild,
@@ -334,10 +391,29 @@ impl State {
 					}) {
 					return false;
 				}
-				// A thread absent from the active endpoint may have been archived, not deleted.
-				// Explicit removals remain with Gateway; this read must not reset an open forum page.
+				let active_ids: std::collections::BTreeSet<Id> =
+					threads.iter().map(|thread| thread.id).collect();
 				for thread in threads {
 					apply(self, Event::ChannelCreated(thread));
+				}
+				// Only prune once the full active list for this parent has arrived, and keep
+				// the currently selected thread visible so active reading is never kicked out.
+				if next.is_none() {
+					let stale_threads: std::collections::BTreeSet<Id> = self
+						.channels
+						.iter()
+						.filter(|channel| {
+							channel.guild == Some(guild)
+								&& channel.parent_id == Some(parent)
+								&& matches!(channel.kind, 10..=12)
+								&& !active_ids.contains(&channel.id)
+								&& self.selected != Some(channel.id)
+						})
+						.map(|channel| channel.id)
+						.collect();
+					if !stale_threads.is_empty() {
+						self.remove_channels(&stale_threads);
+					}
 				}
 			}
 			ReadResult::Members {
@@ -379,9 +455,24 @@ impl State {
 					self.retire_force_sync_member(guild, user);
 				}
 			}
-			ReadResult::History(_)
-			| ReadResult::Archives(_)
-			| ReadResult::ActiveThreadsIndexing { .. } => return false,
+			ReadResult::History(page) => {
+				if page.channel.0 != 0 && self.invalidate_channel_history(page.channel) {
+					self.force_sync_banners.reload_channel = Some(page.channel);
+				}
+				return false;
+			}
+			ReadResult::Archives(page) => {
+				for thread in page.threads {
+					if thread.id.0 != 0 && self.invalidate_channel_history(thread.id) {
+						self.force_sync_banners.reload_channel = Some(thread.id);
+					}
+					if let Some(parent) = thread.parent_id {
+						self.resident.remove(parent);
+					}
+				}
+				return false;
+			}
+			ReadResult::ActiveThreadsIndexing { .. } => return false,
 		}
 		self.auth == AuthState::Authenticated
 	}
@@ -1406,5 +1497,121 @@ mod tests {
 		assert_eq!(state.synced_server_banner(Id(10)), None);
 		state.logout();
 		assert_eq!(state.force_sync_banner_bytes(), 0);
+	}
+
+	#[test]
+	fn force_sync_applies_member_count_sounds_thread_pruning_and_invalidates_history() {
+		let mut state = fixture(0);
+		state.guilds.push(Guild {
+			default_message_notifications: None,
+			stickers: None,
+			emojis: None,
+			id: Id(11),
+			name: "Other".into(),
+			icon: None,
+		});
+		let metadata = p::Guild {
+			id: Id(10),
+			owner: Some(Id(1)),
+			roles: Some(vec![p::Role {
+				id: Id(10),
+				name: "@everyone".into(),
+				bits: p::VIEW_CHANNEL | p::READ_MESSAGE_HISTORY,
+				color: 0,
+				secondary_color: None,
+				tertiary_color: None,
+				position: 0,
+				hoist: false,
+				icon: None,
+				unicode_emoji: None,
+			}]),
+			member: Some(p::Member {
+				roles: vec![],
+				timeout_until: None,
+			}),
+		};
+		assert!(state.apply_force_sync_result(ReadResult::Guild(Box::new(
+			crate::force_sync_read::GuildRead {
+				display: model::GuildPatch {
+					banner: Patch::Absent,
+					boost_count: Patch::Absent,
+					boost_tier: Patch::Absent,
+					boost_progress_visible: Patch::Absent,
+					boost_tier_override: Patch::Absent,
+					boost_game_servers: Patch::Absent,
+					features_mask: Patch::Absent,
+					id: Id(10),
+					name: Patch::Absent,
+					icon: Patch::Absent,
+					default_message_notifications: Patch::Absent,
+				},
+				permissions: p::Snapshot {
+					guilds: vec![metadata],
+					channels: vec![],
+				},
+				roles: model::server_roles::Catalog {
+					guild: Id(10),
+					items: vec![model::server_roles::Role {
+						id: Id(10),
+						name: "@everyone".into(),
+						permissions: p::VIEW_CHANNEL | p::READ_MESSAGE_HISTORY,
+						..Default::default()
+					}],
+					features: vec![],
+				},
+				self_member: Err(crate::auth::Failure::Network),
+				self_member_nick_known: false,
+				self_member_global_name: model::GlobalNameUpdate::Unchanged,
+				banner: Patch::Absent,
+				member_count: Some(1234),
+			},
+		))));
+		assert_eq!(state.synced_guild_member_count(Id(10)), Some(1234));
+
+		let sound = model::soundboard::Sound {
+			id: Id(901),
+			guild: Some(Id(11)),
+			name: "horn".into(),
+			volume: 1.0,
+			emoji_id: None,
+			emoji_name: None,
+			available: true,
+		};
+		assert!(state.apply_force_sync_result(ReadResult::Sounds {
+			guild: Id(11),
+			items: vec![sound.clone()],
+		}));
+		assert_eq!(
+			state.soundboard.synced_guild_sounds(Id(11)),
+			Some(&[sound][..])
+		);
+
+		// ActiveThreads prunes stale inactive threads when next is None while keeping selected.
+		state.channels.push(channel(31, Some(Id(20)), 11));
+		state.channels.push(channel(32, Some(Id(20)), 11));
+		state.selected = Some(Id(32));
+		assert!(state.apply_force_sync_result(ReadResult::ActiveThreads {
+			guild: Id(10),
+			parent: Id(20),
+			threads: vec![channel(33, Some(Id(20)), 11)],
+			next: None,
+		}));
+		assert!(state.channel(Id(31)).is_none(), "stale thread pruned");
+		assert!(state.channel(Id(32)).is_some(), "selected thread kept");
+		assert!(state.channel(Id(33)).is_some(), "active thread added");
+
+		// History result invalidates active/dormant history and sets reload cue.
+		assert!(!state.apply_force_sync_result(ReadResult::History(
+			crate::force_sync_read::HistoryPage {
+				channel: Id(32),
+				messages: vec![],
+				oldest: None,
+				boundary_reached: true,
+				channel_beginning: false,
+			},
+		)));
+		assert_eq!(state.take_force_sync_reload_channel(), Some(Id(32)));
+		assert!(state.timeline_unvalidated_load);
+		assert_eq!(state.take_force_sync_reload_channel(), None);
 	}
 }

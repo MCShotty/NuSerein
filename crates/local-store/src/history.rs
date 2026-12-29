@@ -10,6 +10,8 @@ const MESSAGE_SELECT_COLUMNS: &str = "SELECT id,author,name,content,edited,reply
 impl LocalStore {
 	/// Apply a bounded changed-row batch. `retained` describes the display window, not disk retention.
 	/// `start`: the saved window reaches the channel's first message.
+	/// Conservative default: never extends a disjoint earlier range; use
+	/// `save_changes_contiguous` when the caller knows the window is fresh at the live edge.
 	pub fn save_changes(
 		&mut self,
 		account: Id,
@@ -17,6 +19,19 @@ impl LocalStore {
 		messages: &[Message],
 		retained: &[Id],
 		start: bool,
+	) -> Result<()> {
+		self.save_changes_contiguous(account, channel, messages, retained, start, false)
+	}
+	/// Same as `save_changes`, but when `contiguous_with_latest` is true and `retained`
+	/// anchors inside the newest cached range, extends that range through the newly written rows.
+	pub fn save_changes_contiguous(
+		&mut self,
+		account: Id,
+		channel: Id,
+		messages: &[Message],
+		retained: &[Id],
+		start: bool,
+		contiguous_with_latest: bool,
 	) -> Result<()> {
 		if retained.len() > 500
 			|| messages.len() > 500
@@ -39,6 +54,17 @@ impl LocalStore {
 			.copied()
 			.filter(|id| !changed.contains_key(id))
 			.collect();
+		let start_first_hint = |store: &LocalStore| -> Result<Option<Id>> {
+			if !start {
+				return Ok(None);
+			}
+			let min_changed = changed.keys().next().copied();
+			let min_other = store.min_existing_id(account, channel, &other_retained)?;
+			Ok(match (min_changed, min_other) {
+				(Some(a), Some(b)) => Some(a.min(b)),
+				(a, b) => a.or(b),
+			})
+		};
 		// Check whether untouched retained neighbors can possibly push the display window past
 		// MAX_WINDOW_BYTES without JSON-decoding all 500 rows. Fall back to the exact full-load
 		// path only if the conservative SQL upper bound could exceed the window budget.
@@ -51,43 +77,163 @@ impl LocalStore {
 				.filter(|m| retained_set.contains(&m.id))
 				.map(|m| (m.id, m))
 				.collect();
-			for (id, message) in changed {
-				window.insert(id, message);
+			for (id, message) in &changed {
+				window.insert(*id, *message);
 			}
-			return self.save_channel_loaded(
+			let start_first = start_first_hint(self)?;
+			let changed_ids: Vec<Id> = changed.keys().copied().collect();
+			let transaction = self.0.transaction()?;
+			let additions = plan_change_ranges(
+				&transaction,
+				account,
+				channel,
+				&changed_ids,
+				retained,
+				start_first,
+				contiguous_with_latest,
+			)?;
+			write_messages_with_ranges(
+				&transaction,
 				account,
 				channel,
 				&window.into_values().collect::<Vec<_>>(),
 				&existing,
-				start,
-			);
+				start_first,
+				&additions,
+			)?;
+			transaction.commit()?;
+			return Ok(());
 		}
 		if account.0 == 0 || channel.0 == 0 {
 			return Err(StoreError::Capacity);
 		}
 		let changed_ids: Vec<Id> = changed.keys().copied().collect();
 		let existing_changed = self.load_messages_by_ids(account, channel, &changed_ids)?;
-		let start_first = if start {
-			let min_changed = changed.keys().next().copied();
-			let min_other = self.min_existing_id(account, channel, &other_retained)?;
-			match (min_changed, min_other) {
-				(Some(a), Some(b)) => Some(a.min(b)),
-				(a, b) => a.or(b),
-			}
-		} else {
-			None
-		};
+		let start_first = start_first_hint(self)?;
 		let transaction = self.0.transaction()?;
-		write_messages_with_start(
+		let additions = plan_change_ranges(
+			&transaction,
+			account,
+			channel,
+			&changed_ids,
+			retained,
+			start_first,
+			contiguous_with_latest,
+		)?;
+		write_messages_with_ranges(
 			&transaction,
 			account,
 			channel,
 			&changed_slice,
 			&existing_changed,
 			start_first,
+			&additions,
 		)?;
 		transaction.commit()?;
 		Ok(())
+	}
+	/// Update a single already-cached message in place without inserting rows or altering
+	/// contiguous history ranges (safe for edits, reactions, and background channels).
+	pub fn update_cached_message(
+		&mut self,
+		account: Id,
+		channel: Id,
+		message: &Message,
+	) -> Result<bool> {
+		Ok(self.update_cached_messages(account, channel, std::slice::from_ref(message))? > 0)
+	}
+	/// Update already-cached messages in place without inserting new rows or modifying
+	/// contiguous history ranges. Returns the number of rows actually updated.
+	pub fn update_cached_messages(
+		&mut self,
+		account: Id,
+		channel: Id,
+		messages: &[Message],
+	) -> Result<usize> {
+		if account.0 == 0 || channel.0 == 0 {
+			return Err(StoreError::Capacity);
+		}
+		if messages.is_empty() {
+			return Ok(0);
+		}
+		let refs: Vec<&Message> = messages.iter().collect();
+		validate_message_batch(channel, &refs)?;
+		let mut by_id: BTreeMap<Id, &Message> = BTreeMap::new();
+		for message in messages {
+			by_id.insert(message.id, message);
+		}
+		let ids: Vec<Id> = by_id.keys().copied().collect();
+		let existing = self.load_messages_by_ids(account, channel, &ids)?;
+		if existing.is_empty() {
+			return Ok(0);
+		}
+		let previous: BTreeMap<Id, &Message> = existing.iter().map(|m| (m.id, m)).collect();
+		let transaction = self.0.transaction()?;
+		let account_text = account.to_string();
+		let channel_text = channel.to_string();
+		let mut update = transaction.prepare_cached(
+			"UPDATE messages SET author=?4,name=?5,content=?6,edited=?7,reply=?8,unsupported=?9,avatar=?10,discriminator=?11,embeds=?12,embeds_suppressed=?13,attachments=?14,mentions=?15,extra_content=?16,message_kind=?17,reply_deleted=?18,webhook=?19,account_kind=?20,forwarded=?21,author_roles=?22,author_nick=?23,components=?24,application_id=?25,original_flags=?26,sticker_items=?27,interaction=?28,reactions=?29,verified_bot=?30 WHERE account=?1 AND channel=?2 AND id=?3",
+		)?;
+		let mut updated = 0;
+		for (id, message) in by_id {
+			let Some(old) = previous.get(&id) else {
+				continue;
+			};
+			if same_persisted_message(old, message) {
+				continue;
+			}
+			let EncodedMessage {
+				mentions,
+				author_roles,
+				sticker_items,
+				interaction,
+				reactions,
+				components,
+				embeds,
+				attachments,
+			} = encode_message(message)?;
+			let verified_bot = message.author.kind == model::AccountKind::VerifiedBot;
+			let account_kind = if verified_bot {
+				model::AccountKind::Bot
+			} else {
+				message.author.kind
+			};
+			updated += update.execute(params![
+				account_text,
+				channel_text,
+				message.id.to_string(),
+				message.author.id.to_string(),
+				message.author.name,
+				message.content,
+				message.edited,
+				message.reply_to.map(|id| id.to_string()),
+				message.unsupported,
+				message.author.avatar,
+				message.author.discriminator,
+				embeds,
+				message.embeds_suppressed,
+				attachments,
+				mentions,
+				message.extra_content.bits(),
+				message.kind,
+				message.reply_deleted,
+				message.author.webhook,
+				account_kind as u8,
+				message.forwarded,
+				author_roles,
+				message.author_nick.as_deref(),
+				components,
+				message.application_id.map(|id| id.to_string()),
+				message.flags.to_string(),
+				sticker_items,
+				interaction,
+				reactions,
+				verified_bot,
+			])?;
+		}
+		drop(update);
+		transaction.commit()?;
+		Ok(updated)
 	}
 	fn estimate_retained_bytes_upper(&self, account: Id, channel: Id, ids: &[Id]) -> Result<usize> {
 		if ids.is_empty() {
@@ -162,7 +308,12 @@ impl LocalStore {
 		id.map(|value| value.parse::<Id>().map_err(|_| StoreError::Incompatible))
 			.transpose()
 	}
-	fn load_messages_by_ids(&self, account: Id, channel: Id, ids: &[Id]) -> Result<Vec<Message>> {
+	pub(super) fn load_messages_by_ids(
+		&self,
+		account: Id,
+		channel: Id,
+		ids: &[Id],
+	) -> Result<Vec<Message>> {
 		if ids.is_empty() {
 			return Ok(Vec::new());
 		}
@@ -176,9 +327,9 @@ impl LocalStore {
 			for id in ids {
 				if let Some(row) = query
 					.query(params![account_text, channel_text, id.to_string()])?
-					.next()?
+					.next()? && let Some(message) = decode_message_row(channel, row)?
 				{
-					messages.push(decode_message_row(channel, row)?);
+					messages.push(message);
 				}
 			}
 		} else {
@@ -199,7 +350,9 @@ impl LocalStore {
 			let mut query = self.0.prepare(&sql)?;
 			let mut rows = query.query(rusqlite::params_from_iter(values))?;
 			while let Some(row) = rows.next()? {
-				messages.push(decode_message_row(channel, row)?);
+				if let Some(message) = decode_message_row(channel, row)? {
+					messages.push(message);
+				}
 			}
 		}
 		Ok(messages)
@@ -215,7 +368,12 @@ impl LocalStore {
 		if messages.len() > 500 {
 			return Err(StoreError::Capacity);
 		}
-		let existing = self.load_channel(account, channel)?;
+		let ids: Vec<Id> = messages.iter().map(|message| message.id).collect();
+		let existing = if messages.is_empty() {
+			Vec::new()
+		} else {
+			self.load_messages_by_ids(account, channel, &ids)?
+		};
 		self.save_channel_loaded(
 			account,
 			channel,
@@ -243,21 +401,19 @@ impl LocalStore {
 		let Some(first) = messages.iter().map(|message| message.id).min() else {
 			return Ok(false);
 		};
-		let saved: Option<String> = self
-			.0
-			.query_row(
-				"SELECT first FROM history_starts WHERE account=?1 AND channel=?2",
-				params![account.to_string(), channel.to_string()],
-				|row| row.get(0),
-			)
-			.optional()?;
-		Ok(saved.is_some_and(|saved| saved == first.to_string()))
+		crate::history_ranges::range_reaches_oldest(
+			&self.0,
+			&account.to_string(),
+			&channel.to_string(),
+			first,
+		)
 	}
-	/// Latest bounded view, in chronological order. Older synchronized pages stay on disk.
+	/// Latest bounded contiguous view, in chronological order. Older synchronized ranges stay on disk.
 	pub fn load_channel(&self, account: Id, channel: Id) -> Result<Vec<Message>> {
 		self.load_history_page(account, channel, crate::HistoryPageQuery::default())
 	}
-	/// Indexed, bounded history read; supplying `around` centers on that target when available.
+	/// Indexed, bounded history read restricted to the single contiguous range touching the
+	/// query cursor. Never returns disjoint islands adjacent to each other.
 	pub fn load_history_page(
 		&self,
 		account: Id,
@@ -275,11 +431,24 @@ impl LocalStore {
 		{
 			return Err(StoreError::Capacity);
 		}
+		let account_text = account.to_string();
+		let channel_text = channel.to_string();
+		let Some(range) = crate::history_ranges::select_range_for_query(
+			&self.0,
+			&account_text,
+			&channel_text,
+			page,
+		)?
+		else {
+			return Ok(Vec::new());
+		};
 		use rusqlite::types::Value;
 		let columns = MESSAGE_SELECT_COLUMNS;
 		let mut values = vec![
-			Value::Text(account.to_string()),
-			Value::Text(channel.to_string()),
+			Value::Text(account_text),
+			Value::Text(channel_text),
+			Value::Text(range.start_id.to_string()),
+			Value::Text(range.end_id.to_string()),
 		];
 		let sql = if let Some(around) = page.around {
 			values.extend([
@@ -289,32 +458,40 @@ impl LocalStore {
 				Value::Integer(page.limit as i64),
 			]);
 			format!(
-				"{columns} AND id IN (SELECT id FROM (SELECT id FROM messages WHERE account=?1 AND channel=?2 AND (length(id),id)<=(length(?3),?3) ORDER BY length(id) DESC,id DESC LIMIT ?4) UNION ALL SELECT id FROM (SELECT id FROM messages WHERE account=?1 AND channel=?2 AND (length(id),id)>(length(?3),?3) ORDER BY length(id),id LIMIT ?5)) ORDER BY length(id) DESC,id DESC LIMIT ?6"
+				"{columns} AND id IN (SELECT id FROM (SELECT id FROM messages WHERE account=?1 AND channel=?2 AND (length(id),id)>=(length(?3),?3) AND (length(id),id)<=(length(?5),?5) ORDER BY length(id) DESC,id DESC LIMIT ?6) UNION ALL SELECT id FROM (SELECT id FROM messages WHERE account=?1 AND channel=?2 AND (length(id),id)>(length(?5),?5) AND (length(id),id)<=(length(?4),?4) ORDER BY length(id),id LIMIT ?7)) ORDER BY length(id) DESC,id DESC LIMIT ?8"
 			)
 		} else if let Some(after) = page.after {
-			values.extend([
-				Value::Text(after.to_string()),
-				Value::Integer(page.limit as i64),
-			]);
-			format!("{columns} AND (length(id),id)>(length(?3),?3) ORDER BY length(id),id LIMIT ?4")
-		} else if let Some(before) = page.before {
-			values.extend([
-				Value::Text(before.to_string()),
-				Value::Integer(page.limit as i64),
-			]);
+			let lower = if after.0 == 0 {
+				range.start_id
+			} else {
+				Id(after.0 + 1).max(range.start_id)
+			};
+			values[2] = Value::Text(lower.to_string());
+			values.push(Value::Integer(page.limit as i64));
 			format!(
-				"{columns} AND (length(id),id)<(length(?3),?3) ORDER BY length(id) DESC,id DESC LIMIT ?4"
+				"{columns} AND (length(id),id)>=(length(?3),?3) AND (length(id),id)<=(length(?4),?4) ORDER BY length(id),id LIMIT ?5"
+			)
+		} else if let Some(before) = page.before {
+			let upper = Id(before.0.saturating_sub(1)).min(range.end_id);
+			values[3] = Value::Text(upper.to_string());
+			values.push(Value::Integer(page.limit as i64));
+			format!(
+				"{columns} AND (length(id),id)>=(length(?3),?3) AND (length(id),id)<=(length(?4),?4) ORDER BY length(id) DESC,id DESC LIMIT ?5"
 			)
 		} else {
 			values.push(Value::Integer(page.limit as i64));
-			format!("{columns} ORDER BY length(id) DESC,id DESC LIMIT ?3")
+			format!(
+				"{columns} AND (length(id),id)>=(length(?3),?3) AND (length(id),id)<=(length(?4),?4) ORDER BY length(id) DESC,id DESC LIMIT ?5"
+			)
 		};
 		let mut query = self.0.prepare_cached(&sql)?;
 		let mut rows = query.query(rusqlite::params_from_iter(values))?;
 		let mut messages = Vec::new();
 		let mut bytes = 0;
 		while let Some(row) = rows.next()? {
-			let message = decode_message_row(channel, row)?;
+			let Some(message) = decode_message_row(channel, row)? else {
+				continue;
+			};
 			bytes += message.bytes();
 			if bytes > MAX_WINDOW_BYTES {
 				if messages.is_empty() {
@@ -431,7 +608,7 @@ impl LocalStore {
 	}
 }
 
-fn decode_message_row(channel: Id, row: &rusqlite::Row<'_>) -> Result<Message> {
+fn decode_message_row(channel: Id, row: &rusqlite::Row<'_>) -> Result<Option<Message>> {
 	let mut account_kind = match row.get_ref(17)? {
 		rusqlite::types::ValueRef::Integer(0) => model::AccountKind::Human,
 		rusqlite::types::ValueRef::Integer(1) => model::AccountKind::Bot,
@@ -496,6 +673,20 @@ fn decode_message_row(channel: Id, row: &rusqlite::Row<'_>) -> Result<Message> {
 			return Err(StoreError::Capacity);
 		}
 	}
+	let flags_text = row
+		.get_ref(23)?
+		.as_str()
+		.map_err(|_| StoreError::Incompatible)?;
+	if flags_text.is_empty() || !flags_text.bytes().all(|b| b.is_ascii_digit()) {
+		return Err(StoreError::Incompatible);
+	}
+	let flags = flags_text
+		.parse::<u64>()
+		.map_err(|_| StoreError::Incompatible)?;
+	if flags & 64 != 0 {
+		// Skip persisted ephemeral rows instead of failing the whole channel load.
+		return Ok(None);
+	}
 	let embeds_raw = row
 		.get_ref(9)?
 		.as_str()
@@ -557,19 +748,6 @@ fn decode_message_row(channel: Id, row: &rusqlite::Row<'_>) -> Result<Message> {
 		}
 		_ => return Err(StoreError::Incompatible),
 	};
-	let flags_text = row
-		.get_ref(23)?
-		.as_str()
-		.map_err(|_| StoreError::Incompatible)?;
-	if flags_text.is_empty() || !flags_text.bytes().all(|b| b.is_ascii_digit()) {
-		return Err(StoreError::Incompatible);
-	}
-	let flags = flags_text
-		.parse::<u64>()
-		.map_err(|_| StoreError::Incompatible)?;
-	if flags & 64 != 0 {
-		return Err(StoreError::Incompatible);
-	}
 	let interaction = match row.get_ref(25)? {
 		rusqlite::types::ValueRef::Null => None,
 		rusqlite::types::ValueRef::Text(bytes) => {
@@ -680,7 +858,7 @@ fn decode_message_row(channel: Id, row: &rusqlite::Row<'_>) -> Result<Message> {
 	{
 		return Err(StoreError::Incompatible);
 	}
-	Ok(message)
+	Ok(Some(message))
 }
 
 fn validate_message_batch(channel: Id, messages: &[&Message]) -> Result<()> {
@@ -851,6 +1029,70 @@ pub(super) fn validate_before_prune(channel: Id, messages: &[&Message]) -> Resul
 	Ok(())
 }
 
+fn plan_change_ranges(
+	transaction: &rusqlite::Transaction<'_>,
+	account: Id,
+	channel: Id,
+	changed_ids: &[Id],
+	retained: &[Id],
+	start_first: Option<Id>,
+	contiguous_with_latest: bool,
+) -> Result<Vec<crate::history_ranges::HistoryRange>> {
+	if changed_ids.is_empty() {
+		return Ok(Vec::new());
+	}
+	let account_text = account.to_string();
+	let channel_text = channel.to_string();
+	if contiguous_with_latest {
+		let latest =
+			crate::history_ranges::latest_range(transaction, &account_text, &channel_text)?;
+		if let Some(latest) = latest {
+			let anchored = retained
+				.iter()
+				.any(|id| *id >= latest.start_id && *id <= latest.end_id);
+			if anchored {
+				let mut additions = Vec::new();
+				let mut extended_end = latest.end_id;
+				for id in changed_ids {
+					if *id >= latest.start_id {
+						extended_end = extended_end.max(*id);
+					} else {
+						additions.push(crate::history_ranges::HistoryRange {
+							start_id: *id,
+							end_id: *id,
+							reaches_oldest: start_first == Some(*id),
+						});
+					}
+				}
+				additions.push(crate::history_ranges::HistoryRange {
+					start_id: latest.start_id,
+					end_id: extended_end,
+					reaches_oldest: latest.reaches_oldest || start_first == Some(latest.start_id),
+				});
+				return Ok(additions);
+			}
+		} else if let (Some(min_id), Some(max_id)) = (
+			changed_ids.iter().copied().min(),
+			changed_ids.iter().copied().max(),
+		) {
+			return Ok(vec![crate::history_ranges::HistoryRange {
+				start_id: min_id,
+				end_id: max_id,
+				reaches_oldest: start_first == Some(min_id),
+			}]);
+		}
+	}
+	Ok(changed_ids
+		.iter()
+		.copied()
+		.map(|id| crate::history_ranges::HistoryRange {
+			start_id: id,
+			end_id: id,
+			reaches_oldest: start_first == Some(id),
+		})
+		.collect())
+}
+
 /// Shared transaction writer for ordinary windows and Force Sync pages. Absence from a
 /// small display window is not deletion evidence; only verified ranges or live deletes prune.
 pub(super) fn write_messages(
@@ -861,28 +1103,38 @@ pub(super) fn write_messages(
 	existing: &[Message],
 	start: bool,
 ) -> Result<usize> {
-	let start_first = messages
-		.iter()
-		.map(|message| message.id)
-		.min()
-		.filter(|_| start);
-	write_messages_with_start(
+	let min_id = messages.iter().map(|message| message.id).min();
+	let max_id = messages.iter().map(|message| message.id).max();
+	let start_first = min_id.filter(|_| start);
+	let additions = match (min_id, max_id) {
+		(Some(start_id), Some(end_id)) if start_id.0 > 0 && start_id <= end_id => {
+			vec![crate::history_ranges::HistoryRange {
+				start_id,
+				end_id,
+				reaches_oldest: start,
+			}]
+		}
+		_ => Vec::new(),
+	};
+	write_messages_with_ranges(
 		transaction,
 		account,
 		channel,
 		messages,
 		existing,
 		start_first,
+		&additions,
 	)
 }
 
-fn write_messages_with_start(
+pub(super) fn write_messages_with_ranges(
 	transaction: &rusqlite::Transaction<'_>,
 	account: Id,
 	channel: Id,
 	messages: &[&Message],
 	existing: &[Message],
 	start_first: Option<Id>,
+	ranges: &[crate::history_ranges::HistoryRange],
 ) -> Result<usize> {
 	validate_message_batch(channel, messages)?;
 	let account = account.to_string();
@@ -974,14 +1226,15 @@ fn write_messages_with_start(
 	drop(insert);
 	drop(tombstone_check);
 	transaction.execute("INSERT INTO channels VALUES(?1,?2,unixepoch('subsec')*1000) ON CONFLICT(account,channel) DO UPDATE SET touched=excluded.touched",params![account,channel])?;
+	crate::history_ranges::merge_ranges(transaction, &account, &channel, ranges)?;
 	// The start holds only while the window still begins at the same first message.
-	match start_first {
-		Some(first) => transaction.execute(
+	if let Some(first) = start_first {
+		transaction.execute(
 			"INSERT OR REPLACE INTO history_starts VALUES(?1,?2,?3)",
 			params![account, channel, first.to_string()],
-		)?,
-		None => 0,
-	};
+		)?;
+		crate::history_ranges::mark_range_reaches_oldest(transaction, &account, &channel, first)?;
+	}
 	let count: i64 = transaction.query_row(
 		"SELECT count FROM history_totals WHERE singleton=1",
 		[],
@@ -1044,6 +1297,7 @@ mod projection_tests {
 	fn fixture() -> (LocalStore, Message) {
 		let store = LocalStore::initialize(Connection::open_in_memory().unwrap()).unwrap();
 		store.0.execute("INSERT INTO messages(account,channel,id,author,name,content,edited,unsupported) VALUES('1','2','30','4','Display','body',0,0)",[]).unwrap();
+		store.0.execute("INSERT INTO history_ranges(account,channel,start_id,end_id,reaches_oldest) VALUES('1','2','30','30',0)",[]).unwrap();
 		let m = store.load_channel(Id(1), Id(2)).unwrap().remove(0);
 		store.0.execute_batch("CREATE TABLE write_count(n INTEGER); INSERT INTO write_count VALUES(0); CREATE TRIGGER count_messages AFTER INSERT ON messages BEGIN UPDATE write_count SET n=n+1; END; CREATE TRIGGER count_message_updates AFTER UPDATE ON messages BEGIN UPDATE write_count SET n=n+1; END;").unwrap();
 		(store, m)

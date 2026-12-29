@@ -262,9 +262,10 @@ pub(crate) fn upload_api_client(route: &proxy::ApiProxy) -> Result<Client, Failu
 	let builder = Client::builder()
 		.redirect(reqwest::redirect::Policy::none())
 		.retry(reqwest::retry::never())
+		// No total or read deadline: the storage target answers only after the whole
+		// body, so a fixed one ends every healthy upload that outlasts it. `upload::stalled`
+		// ends an upload that stops moving instead.
 		.connect_timeout(Duration::from_secs(10))
-		.read_timeout(Duration::from_secs(30))
-		.timeout(Duration::from_secs(300))
 		.pool_max_idle_per_host(1)
 		.pool_idle_timeout(Duration::from_secs(30))
 		.user_agent(client_core::fingerprint::user_agent());
@@ -726,6 +727,17 @@ fn reaction_users_path(
 		path.push_str(&format!("&after={after}"));
 	}
 	Some(path)
+}
+/// A 429 without a readable penalty (a block page, code 40333, or a body without `retry_after`).
+/// Not `RateLimited`, so requests are not resent automatically into an unexplained block.
+pub(crate) const BLOCKED_FOR_NOW: &str =
+	"Discord is limiting requests from this client. Wait a minute and try again.";
+/// The first service delay that is a real wait, so an invalid field cannot hide a usable one.
+pub(crate) fn usable_delay<const N: usize>(candidates: [Option<f64>; N]) -> Option<f64> {
+	candidates
+		.into_iter()
+		.flatten()
+		.find(|seconds| seconds.is_finite() && *seconds > 0.0 && *seconds <= 86400.0)
 }
 fn safe_delay(seconds: Option<f64>) -> Result<Duration, Failure> {
 	let seconds = seconds.unwrap_or(1.0);
@@ -3159,6 +3171,59 @@ mod tests {
 		}
 		assert!(safe_delay(Some(f64::NAN)).is_err());
 		assert!(safe_delay(Some(-1.0)).is_err());
+		// A zero, negative, non-finite or out-of-range field must not hide a later usable wait.
+		assert_eq!(
+			usable_delay([Some(0.0), Some(-1.0), Some(f64::NAN), Some(120.0)]),
+			Some(120.0)
+		);
+		assert_eq!(usable_delay([Some(86401.0), None]), None);
+	}
+
+	#[tokio::test]
+	async fn malformed_429_and_40333_hold_global_cooldown_without_stopping_or_retrying() {
+		for (body, extra_header, min_secs) in [
+			("{}", "", 30),
+			(r#"{"code":40333,"retry_after":120}"#, "", 100),
+			(r#"{"retry_after":0}"#, "Retry-After: 90\r\n", 75),
+		] {
+			let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+			let address = listener.local_addr().unwrap();
+			let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+			let server = tokio::spawn(async move {
+				loop {
+					let Ok((mut socket, _)) = listener.accept().await else {
+						break;
+					};
+					let mut req = [0u8; 4096];
+					let _ = socket.read(&mut req).await;
+					let _ = tx.send(()).await;
+					let response = format!(
+						"HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\n{extra_header}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+						body.len()
+					);
+					let _ = socket.write_all(response.as_bytes()).await;
+				}
+			});
+			let mut api = DiscordApi::new(Arc::new(
+				SessionSecret::from_owner_input("SYNTHETIC_40333_TOKEN".into()).unwrap(),
+			))
+			.unwrap();
+			api.base = format!("http://{address}");
+			assert_eq!(
+				api.current_user().await.map(|_| ()).unwrap_err(),
+				Failure::ProtocolAt(BLOCKED_FOR_NOW)
+			);
+			assert!(!api.stopped());
+			assert!(
+				api.cooldown.lock().await.global > Instant::now() + Duration::from_secs(min_secs)
+			);
+			server.abort();
+			assert!(rx.recv().await.is_some());
+			assert!(
+				rx.recv().await.is_none(),
+				"a blocked 429 must not be retried"
+			);
+		}
 	}
 
 	#[tokio::test]

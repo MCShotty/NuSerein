@@ -260,6 +260,15 @@ impl View {
 			self.access.invalidate();
 			self.automod = None;
 			self.community = None;
+			self.roles = None;
+			self.invites = None;
+			self.audit_log = None;
+			self.audit_query = None;
+			self.audit_limit_reached = false;
+			self.integrations = None;
+			self.vanity = None;
+			self.widget = None;
+			self.templates = None;
 			self.bans = None;
 			self.bans_query = None;
 			self.moderation_target = None;
@@ -1188,7 +1197,30 @@ impl State {
 	}
 	pub(crate) fn cancel_server_admin(&mut self) {
 		self.server_admin.webhook_url = None;
+		self.server_admin.member_review = None;
 		self.server_admin.member_review_loading = 0;
+		if !self.server_admin.saving {
+			self.server_admin.roles = None;
+			self.server_admin.invites = None;
+			self.server_admin.audit_log = None;
+			self.server_admin.audit_query = None;
+			self.server_admin.audit_limit_reached = false;
+			self.server_admin.integrations = None;
+			self.server_admin.bans = None;
+			self.server_admin.bans_query = None;
+			self.server_admin.emojis = None;
+			self.server_admin.stickers = None;
+			self.server_admin.sounds = None;
+			self.server_admin.members = None;
+			self.server_admin.member_page_current = false;
+			self.server_admin.automod = None;
+			self.server_admin.community = None;
+			self.server_admin.vanity = None;
+			self.server_admin.widget = None;
+			self.server_admin.templates = None;
+			self.server_admin.command_permissions = None;
+			self.server_admin.needs_refresh |= self.server_admin.guild.is_some();
+		}
 		if self.server_admin.pending {
 			if self.server_admin.saving
 				&& matches!(self.server_admin.action, Some(Action::Community(_)))

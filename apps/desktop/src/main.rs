@@ -716,6 +716,7 @@ struct Desktop {
 	/// The recent-page request whose cached window was already asked for.
 	cached_history_request: cache::HistoryLoad,
 	force_sync: force_sync::Sync,
+	pending_force_sync_rebuild: Option<ui::force_sync::Scope>,
 	member_cache_load: cache::HistoryLoad,
 	member_cache_search: member_cache_search::Search,
 	expression_cache: cache::ExpressionCacheSchedule,
@@ -1067,6 +1068,12 @@ fn confirmed_recovery_channel(state: &State, event: &Event) -> Option<model::Id>
 		.any(|pending| pending.channel == message.channel && pending.nonce == nonce)
 		.then_some(message.channel)
 }
+/// Events that revoke access to account-wide cached history. Routine `Event::Resync` revokes
+/// nothing (upstream #1167): the replacement READY snapshot re-derives navigation and permissions,
+/// while guild/channel/member removals clean their own scopes.
+fn wipes_history(_state: &State, event: &Event) -> bool {
+	matches!(event, Event::PermissionsChanged)
+}
 fn changes_active_history(state: &State, event: &Event) -> bool {
 	let channel = match event {
 		Event::History {
@@ -1084,7 +1091,20 @@ fn changes_active_history(state: &State, event: &Event) -> bool {
 		Event::Patch(patch) => &patch.channel,
 		Event::Edited { channel, .. }
 		| Event::Delete { channel, .. }
-		| Event::DeleteBulk { channel, .. } => channel,
+		| Event::DeleteBulk { channel, .. }
+		| Event::Reactions(
+			client_core::reactions::Event::Delta { channel, .. }
+			| client_core::reactions::Event::Cleared { channel, .. }
+			| client_core::reactions::Event::Changed { channel, .. },
+		)
+		| Event::Polls(
+			client_core::polls::Event::Vote { channel, .. }
+			| client_core::polls::Event::Result {
+				channel,
+				result: Ok(_),
+				..
+			},
+		) => channel,
 		_ => return false,
 	};
 	state.selected == Some(*channel)
@@ -1742,5 +1762,51 @@ mod tests {
 				ids: vec![model::Id(1000)]
 			}
 		));
+	}
+
+	#[test]
+	fn gateway_resync_keeps_cached_history_while_permissions_change_clears_it() {
+		let state = test_support::demo_state();
+		assert!(!wipes_history(&state, &Event::Resync));
+		assert!(!wipes_history(&state, &Event::Resumed));
+		assert!(wipes_history(&state, &Event::PermissionsChanged));
+	}
+
+	#[test]
+	fn changes_active_history_includes_reactions_and_polls() {
+		let state = test_support::demo_state();
+		let channel = state.selected.unwrap();
+		assert!(changes_active_history(
+			&state,
+			&Event::Reactions(client_core::reactions::Event::Changed {
+				channel,
+				message: model::Id(1000),
+			})
+		));
+		assert!(changes_active_history(
+			&state,
+			&Event::Polls(client_core::polls::Event::Vote {
+				channel,
+				message: model::Id(1000),
+				user: model::Id(1),
+				answer: 1,
+				add: true,
+			})
+		));
+	}
+
+	#[test]
+	fn should_reload_on_reconnect_preserves_scroll_anchor_and_includes_forums() {
+		let mut state = test_support::demo_state();
+		state.auth = AuthState::Authenticated;
+		assert!(desktop_events::should_reload_on_reconnect(&state));
+		state.history_targeted = true;
+		assert!(!desktop_events::should_reload_on_reconnect(&state));
+		state.history_targeted = false;
+		state.history_after = Some(model::Id(5));
+		assert!(!desktop_events::should_reload_on_reconnect(&state));
+		state.history_after = None;
+		state.history_before = Some(model::Id(5));
+		assert!(!desktop_events::should_reload_on_reconnect(&state));
 	}
 }
