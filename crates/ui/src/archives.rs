@@ -32,6 +32,7 @@ impl ArchivesUi {
 		let matches = |name: &str| filter.is_empty() || name.to_lowercase().contains(&filter);
 		let can_create = state.can_create_thread(parent) || state.can_create_private_thread(parent);
 		let action_pending = state.channel_action_pending();
+		let toolbar_stacked = std::cell::Cell::new(false);
 		let response = crate::dialog::Dialog::new(
 			"archived-threads",
 			crate::i18n::translate("archives-show-threads"),
@@ -41,13 +42,32 @@ impl ArchivesUi {
 		.show_with_toolbar(
 			ctx,
 			|d| {
+				let available_height = d.available_height();
 				d.content(|ui| {
 					let colors = crate::design::palette(ui);
 					let shown: Vec<_> = active
 						.iter()
 						.filter(|thread| matches(&thread.name))
 						.collect();
-					if !active.is_empty() {
+					let has_active = !active.is_empty();
+					let has_older_area = view.loading || view.page.is_some();
+					let chrome = 240.0
+						+ if toolbar_stacked.get() { 44.0 } else { 0.0 }
+						+ if has_active { 40.0 } else { 0.0 }
+						+ if !allowed { 48.0 } else { 0.0 }
+						+ if view.error.is_some() { 48.0 } else { 0.0 };
+					let list_budget = (available_height - chrome).clamp(120.0, 540.0);
+					let (active_max_height, older_max_height) = match (has_active, has_older_area) {
+						(true, true) => {
+							let min_each = (list_budget * 0.5).min(72.0);
+							let active_share = (list_budget * 0.48).clamp(min_each, 236.0);
+							let older_share = (list_budget - active_share).clamp(min_each, 304.0);
+							(active_share, older_share)
+						}
+						(true, false) => (list_budget.min(360.0), 0.0),
+						(false, _) => (0.0, list_budget.min(420.0)),
+					};
+					if has_active {
 						section(
 							ui,
 							&format!(
@@ -62,18 +82,22 @@ impl ArchivesUi {
 								ui,
 								"archives-show-no-active-thread-matches-this-search",
 							);
-						}
-						egui::ScrollArea::vertical()
-							.id_salt(("active-threads", parent))
-							.max_height(236.0)
-							.show(ui, |ui| {
-								for thread in &shown {
-									let card = thread_card(ui, state, thread, avatars, &colors);
-									if card.clicked() {
-										active_target = Some(thread.id);
+						} else {
+							egui::ScrollArea::vertical()
+								.id_salt(("active-threads", parent))
+								.max_height(active_max_height)
+								.auto_shrink([false, true])
+								.animated(false)
+								.show(ui, |ui| {
+									ui.spacing_mut().item_spacing.y = CARD_GAP;
+									for thread in &shown {
+										let card = thread_card(ui, state, thread, avatars, &colors);
+										if card.clicked() {
+											active_target = Some(thread.id);
+										}
 									}
-								}
-							});
+								});
+						}
 						ui.add_space(12.0);
 					}
 					ui.horizontal(|ui| {
@@ -169,36 +193,46 @@ impl ArchivesUi {
 						crate::dialog::notice(ui, crate::dialog::Level::Error, error);
 					}
 					if view.loading {
-						ui.horizontal(|ui| {
-							ui.add(crate::design::Busy::new());
-							ui.label(crate::i18n::translate(
-								"archives-show-loading-older-threads",
-							));
+						let skeletons = ((older_max_height / (CARD_HEIGHT + CARD_GAP)).floor()
+							as usize)
+							.clamp(1, 3);
+						ui.scope(|ui| {
+							ui.spacing_mut().item_spacing.y = CARD_GAP;
+							for index in 0..skeletons {
+								thread_card_skeleton(ui, &colors, index == 0);
+							}
 						});
-					}
-					if let Some(page) = &view.page {
+					} else if let Some(page) = &view.page {
 						let older: Vec<_> = page
 							.threads
 							.iter()
 							.filter(|thread| matches(&thread.name))
 							.collect();
-						egui::ScrollArea::vertical()
-							.id_salt(("archive-page", view.request))
-							.max_height(300.0)
-							.show_rows(ui, CARD_HEIGHT + CARD_GAP, older.len(), |ui, range| {
-								for thread in &older[range] {
-									ui.push_id(thread.id, |ui| {
-										ui.add_enabled_ui(allowed && !view.loading, |ui| {
-											if thread_card(ui, state, thread, avatars, &colors)
-												.clicked()
-											{
-												target = Some(thread.id);
-											}
-										});
+						if !older.is_empty() {
+							ui.scope(|ui| {
+								ui.spacing_mut().item_spacing.y = CARD_GAP;
+								egui::ScrollArea::vertical()
+									.id_salt(("archive-page", view.request))
+									.max_height(older_max_height)
+									.auto_shrink([false, true])
+									.animated(false)
+									.show_rows(ui, CARD_HEIGHT, older.len(), |ui, range| {
+										for thread in &older[range] {
+											ui.push_id(thread.id, |ui| {
+												ui.add_enabled_ui(allowed && !view.loading, |ui| {
+													if thread_card(
+														ui, state, thread, avatars, &colors,
+													)
+													.clicked()
+													{
+														target = Some(thread.id);
+													}
+												});
+											});
+										}
 									});
-								}
 							});
-						if older.is_empty() && !view.loading {
+						} else if !view.loading {
 							crate::dialog::hint(
 								ui,
 								if page.threads.is_empty() {
@@ -227,13 +261,19 @@ impl ArchivesUi {
 				// Long translated labels can move below the full-width field. Keep the
 				// same child ID and focus order in both arrangements.
 				let stacked = shared_width < 120.0;
+				toolbar_stacked.set(stacked);
 				let layout = if stacked {
 					egui::Layout::top_down(egui::Align::Min)
 				} else {
 					egui::Layout::left_to_right(egui::Align::Center)
 				};
 				let field_width = if stacked { available } else { shared_width };
-				ui.with_layout(layout, |ui| {
+				let row_height = if stacked {
+					crate::design::BUTTON_HEIGHT * 2.0 + 8.0
+				} else {
+					crate::design::BUTTON_HEIGHT
+				};
+				ui.allocate_ui_with_layout(egui::vec2(available, row_height), layout, |ui| {
 					ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
 					let field = ui
 						.allocate_ui_with_layout(
@@ -305,6 +345,41 @@ fn section(ui: &mut egui::Ui, label: &str, colors: &crate::design::Palette) {
 	ui.add_space(6.0);
 }
 
+fn thread_card_skeleton(ui: &mut egui::Ui, colors: &crate::design::Palette, announce: bool) {
+	let (rect, response) = ui.allocate_exact_size(
+		egui::vec2(ui.available_width(), CARD_HEIGHT),
+		egui::Sense::hover(),
+	);
+	if ui.is_rect_visible(rect) {
+		ui.painter()
+			.rect_filled(rect, crate::design::RADIUS_CONTROL, colors.raised);
+		let inner_width = (rect.width() - 28.0).max(40.0);
+		let title_bar = egui::Rect::from_min_size(
+			egui::pos2(rect.left() + 14.0, rect.top() + 13.0),
+			egui::vec2((inner_width * 0.56).min(240.0), 14.0),
+		);
+		let avatar = egui::pos2(rect.left() + 22.0, rect.top() + 44.0);
+		let meta_bar = egui::Rect::from_min_size(
+			egui::pos2(rect.left() + 36.0, rect.top() + 39.0),
+			egui::vec2((inner_width * 0.38).min(170.0), 11.0),
+		);
+		ui.painter()
+			.rect_filled(title_bar, crate::design::RADIUS_MICRO, colors.hover);
+		ui.painter().circle_filled(avatar, 8.0, colors.hover);
+		ui.painter()
+			.rect_filled(meta_bar, crate::design::RADIUS_MICRO, colors.hover);
+	}
+	if announce {
+		response.widget_info(|| {
+			egui::WidgetInfo::labeled(
+				egui::Role::ProgressIndicator,
+				ui.is_enabled(),
+				crate::i18n::translate("archives-show-loading-older-threads"),
+			)
+		});
+	}
+}
+
 /// Discord-style thread card: bold name, who started it (when the starter message is in the
 /// open channel) and relative activity. The whole card opens the thread.
 fn thread_card(
@@ -346,7 +421,7 @@ fn thread_card(
 								egui::RichText::new(crate::i18n::translate(
 									"archives-thread-card-started-by",
 								))
-								.size(12.5)
+								.size(12.0)
 								.color(colors.muted),
 							)
 							.selectable(false),
@@ -355,7 +430,7 @@ fn thread_card(
 							egui::Label::new(crate::role_names::galley(
 								ui,
 								state.message_author_name(starter),
-								egui::FontId::new(12.5, crate::design::medium_family(ui.ctx())),
+								egui::FontId::new(12.0, crate::design::medium_family(ui.ctx())),
 								state.message_author_colors(starter),
 								colors.raised,
 								colors.text_strong,
@@ -366,7 +441,7 @@ fn thread_card(
 						);
 						ui.add(
 							egui::Label::new(
-								egui::RichText::new("•").size(12.5).color(colors.muted),
+								egui::RichText::new("·").size(12.0).color(colors.muted),
 							)
 							.selectable(false),
 						);
@@ -374,7 +449,7 @@ fn thread_card(
 					ui.add(
 						egui::Label::new(
 							egui::RichText::new(crate::timeline::thread_activity(thread))
-								.size(12.5)
+								.size(12.0)
 								.color(colors.muted),
 						)
 						.truncate()
@@ -384,7 +459,6 @@ fn thread_card(
 			},
 		);
 	}
-	ui.add_space(CARD_GAP);
 	let label = format!(
 		"{} “{}”",
 		crate::i18n::translate("archives-thread-card-open-thread"),
@@ -852,5 +926,142 @@ mod tests {
 			state.archives.is_some(),
 			"ArchivesUi must stay open when a foreground modal handles Escape"
 		);
+	}
+
+	#[test]
+	fn archived_threads_modal_settles_without_runaway_growth() {
+		for viewport in [egui::vec2(1280.0, 720.0), egui::vec2(420.0, 480.0)] {
+			for loading in [false, true] {
+				let ctx = egui::Context::default();
+				crate::design::apply(&ctx);
+				let mut state = archive_state(0);
+				let guild = state.guilds[0].id;
+				let mut starter = test_support::message(16, Id(7));
+				starter.author.name = "Starter".into();
+				state.timeline.insert(starter, false, false).unwrap();
+				for id in 11..=16 {
+					let mut thread = channel(id, 11, Some(Id(7)));
+					thread.guild = Some(guild);
+					thread.name = format!("Active thread {id}");
+					state.channels.push(thread);
+				}
+				state.request_archives(Id(7), Kind::Public, None).unwrap();
+				if !loading {
+					let older = (21..=28)
+						.map(|id| {
+							let mut thread = channel(id, 11, Some(Id(7)));
+							thread.guild = Some(guild);
+							thread.name = format!("Older thread {id}");
+							thread
+						})
+						.collect();
+					let request = state.archives.as_ref().unwrap().request;
+					state.apply_archives(
+						Id(7),
+						request,
+						Ok(Page {
+							threads: older,
+							next: Some(Cursor::Time(1_700_000_000_000_000_000)),
+						}),
+					);
+				}
+				let mut archives = ArchivesUi::default();
+				let mut avatars = crate::avatars::Avatars::default();
+				let mut commands = Vec::new();
+				let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, viewport);
+				let mut heights = Vec::new();
+				let mut text = Vec::new();
+				let mut settled_without_discard = false;
+				for _ in 0..8 {
+					text.clear();
+					let output = ctx.run_ui(
+						egui::RawInput {
+							screen_rect: Some(screen),
+							focused: true,
+							..Default::default()
+						},
+						|_| archives.show(&ctx, &mut state, &mut commands, &mut avatars),
+					);
+					for shape in &output.shapes {
+						crate::test_ui::logical_text(&shape.shape, &mut text);
+					}
+					let modal_rect = ctx
+						.memory(|m| m.area_rect(egui::Id::unique("archived-threads")))
+						.expect("archived-threads modal rect");
+					heights.push(modal_rect.height());
+					settled_without_discard = !ctx.will_discard();
+					output.drop_without_applying_deltas();
+				}
+				let modal_rect = ctx
+					.memory(|m| m.area_rect(egui::Id::unique("archived-threads")))
+					.unwrap();
+				assert!(
+					modal_rect.width() <= screen.width() + 1.0,
+					"viewport={viewport:?} loading={loading}: modal {modal_rect:?} exceeds width"
+				);
+				assert!(
+					modal_rect.height() <= screen.height() + 1.0,
+					"viewport={viewport:?} loading={loading}: modal {modal_rect:?} exceeds height"
+				);
+				assert!(
+					modal_rect.top() >= screen.top() - 1.0
+						&& modal_rect.bottom() <= screen.bottom() + 1.0,
+					"viewport={viewport:?} loading={loading}: modal {modal_rect:?} clipped vertically"
+				);
+				let delta = (heights[heights.len() - 1] - heights[heights.len() - 4]).abs();
+				assert!(
+					delta < 1.0,
+					"viewport={viewport:?} loading={loading}: runaway height growth {heights:?}"
+				);
+				assert!(
+					settled_without_discard,
+					"viewport={viewport:?} loading={loading}: modal failed to settle without discard"
+				);
+				let header_title = crate::i18n::translate("archives-show-threads");
+				let search_hint = crate::i18n::translate("archives-show-search-for-thread-name");
+				let create_label = crate::i18n::translate("archives-show-create");
+				for expected in [header_title, search_hint, create_label] {
+					let (_, rect) = text
+						.iter()
+						.find(|(label, _)| label == &expected)
+						.unwrap_or_else(|| {
+							panic!(
+								"viewport={viewport:?} loading={loading}: missing {expected:?} in {text:?}"
+							)
+						});
+					assert!(
+						screen.expand(1.0).contains_rect(*rect)
+							&& modal_rect.expand(1.0).contains_rect(*rect),
+						"viewport={viewport:?} loading={loading}: {expected:?} rect {rect:?} outside screen={screen:?} modal={modal_rect:?}"
+					);
+				}
+				let (_, active_rect) = text
+					.iter()
+					.find(|(label, _)| label == "Active thread 16")
+					.expect("active thread card visible");
+				assert!(screen.expand(1.0).contains_rect(*active_rect));
+				assert!(
+					text.iter().any(|(label, _)| label == "·"),
+					"expected middle-dot separator on thread card with starter message"
+				);
+				assert!(
+					!text.iter().any(|(label, _)| label == "•"),
+					"bullet separator should be replaced with middle dot"
+				);
+				if loading {
+					assert!(
+						!text.iter().any(|(label, _)| label
+							== &crate::i18n::translate("archives-show-loading-older-threads")),
+						"loading state should use skeletons instead of bare loading text"
+					);
+				} else {
+					let (_, older_rect) = text
+						.iter()
+						.find(|(label, _)| label == "Older thread 21")
+						.expect("older thread card visible");
+					assert!(screen.expand(1.0).contains_rect(*older_rect));
+				}
+			}
+		}
 	}
 }

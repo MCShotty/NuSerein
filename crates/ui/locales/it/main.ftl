@@ -240,11 +240,11 @@ account-menu-status-invisible = Invisibile
 
 ## crates/ui/src/archives.rs
 # Context: show
-archives-active-threads = THREAD ATTIVI
+archives-active-threads = Thread attivi
 # Context: show
 archives-show-active-threads-come-from-the-session-older-threads-load-25 = I thread attivi provengono dalla sessione; i thread più vecchi ne caricano 25 alla volta. L'apertura carica i messaggi senza unirsi.
 # Context: show
-archives-show-archives-active-threads = archivia le discussioni attive
+archives-show-archives-active-threads = thread attivi
 # Context: show
 archives-show-archives-are-unavailable-while-disconnected-or-without-channel-access = Gli archivi non sono disponibili quando si è disconnessi o senza accesso al canale.
 # Context: show
@@ -260,7 +260,7 @@ archives-show-no-older-threads-reported-by-the-service = Nessun thread più vecc
 # Context: show
 archives-show-no-older-threads-returned = Nessun thread più vecchio restituito.
 # Context: show
-archives-show-older-threads = THREAD PRECEDENTI
+archives-show-older-threads = Thread precedenti
 # Context: show
 archives-show-private-archives-require-permission-from-the-service = Gli archivi privati ​​richiedono l'autorizzazione del servizio.
 # Context: show
@@ -278,7 +278,7 @@ archives-thread-card-started-by = Iniziato da
 # Context: download_button
 attachments-download-button-a-download-is-already-active = Un download è già attivo
 # Context: download_button
-attachments-download-button-choose-where-to-save-this-file-up-to-100-mib = Scegli dove salvare questo file · fino a 100 MiB
+attachments-download-button-choose-where-to-save-this-file-up-to-100-mib = Scegli dove salvare questo file · fino a 100 MB
 # Context: download_button
 attachments-download-button-download = Scaricamento
 # Context: download_button
@@ -754,7 +754,7 @@ design-account-row-with-remove-forget-this-account-on-this-device = Dimentica qu
 # Context: color_edit
 design-color-edit-hex-color-rrggbb-click-to-type-or-paste = Colore esadecimale: #RRGGBB. Fare clic per digitare o incollare.
 # Context: save_bar
-design-save-bar-careful-you-have-unsaved-changes = Attenzione: ci sono modifiche non salvate!
+design-save-bar-careful-you-have-unsaved-changes = Modifiche non salvate
 design-save-bar-save-changes = Salva modifiche
 design-save-bar-reset = Ripristina
 
@@ -1037,7 +1037,7 @@ fonts-show-reset = Reset
 # Context: show
 fonts-show-the-quick-brown-fox-jumps-over-the-lazy-dog-0123456789 = La veloce volpe marrone salta sopra il cane pigro. 0123456789
 # Context: show
-fonts-show-ttf-or-otf-up-to-32-mib-saved-on-this = TTF o OTF, fino a 32 MiB. Salvato su questo dispositivo. Il codice mantiene il carattere a spaziatura fissa.
+fonts-show-ttf-or-otf-up-to-32-mib-saved-on-this = TTF o OTF, fino a 32 MB. Salvato su questo dispositivo. Il codice mantiene il carattere a spaziatura fissa.
 # Context: show
 fonts-show-typography = Tipografia
 
@@ -2797,7 +2797,7 @@ server-integrations-app-service = Servizio
 # Context: app
 server-integrations-app-this-integration-is-no-longer-available = Questa integrazione non è più disponibile.
 # Context: copy_button
-server-integrations-copy-button-copied = Copiato!
+server-integrations-copy-button-copied = Copiato
 # Context: copy_button
 server-integrations-copy-button-copy-webhook-url = Copia l'URL del webhook
 # Context: editor
@@ -2953,7 +2953,7 @@ server-invite-uses-label-no-limit = Nessun limite
 # Context: show
 server-invites-show-active-invite-links = LINK DI INVITO ATTIVI
 # Context: show
-server-invites-show-copied = Copiato!
+server-invites-show-copied = Copiato
 # Context: show
 server-invites-show-copy-invite-link = Copia il link di invito
 # Context: show
@@ -3047,9 +3047,9 @@ server-roles-display-second-gradient-color = Secondo colore sfumato
 # Context: display
 server-roles-display-this-is-how-members-with-this-role-appear = Ecco come appaiono i membri con questo ruolo.
 # Context: display
-server-roles-display-upload-an-image-under-256-kib-or-choose-a-unicode = Carica un'immagine inferiore a 256 KiB o scegli un emoji Unicode. Consigliamo almeno 64×64 pixel.
+server-roles-display-upload-an-image-under-256-kib-or-choose-a-unicode = Carica un'immagine inferiore a 256 KB o scegli un emoji Unicode. Consigliamo almeno 64×64 pixel.
 # Context: editor
-server-roles-editor-back-to-roles = ← Torna ai Ruoli
+server-roles-editor-back-to-roles = Torna ai Ruoli
 # Context: editor
 server-roles-editor-choose-role = Scegli il ruolo
 # Context: editor
@@ -3114,7 +3114,7 @@ server-roles-members-search-members = Cerca membri
 # Context: members
 server-roles-members-showing = Mostrare
 # Context: navigation
-server-roles-navigation-back = ← INDIETRO
+server-roles-navigation-back = Indietro
 # Context: navigation
 server-roles-navigation-create-role = Crea ruolo
 # Context: permissions
@@ -3384,7 +3384,7 @@ server-stickers-show-description-optional = Descrizione (facoltativa)
 # Context: show
 server-stickers-show-edit = Modificare
 # Context: show
-server-stickers-show-for-example = Ad esempio: 🐀
+server-stickers-show-for-example = Ad esempio: :rat:
 # Context: show
 server-stickers-show-loading = Caricamento…
 # Context: show
@@ -3480,7 +3480,7 @@ settings-activity-status-request-failed = Impossibile richiedere la modifica. Ri
 # Context: activity_settings
 settings-activity-current-game = Gioco attuale
 # Context: activity_settings
-settings-activity-now-playing = In gioco ora!
+settings-activity-now-playing = In gioco ora
 # Context: activity_settings
 settings-activity-stop-detecting-current = Non è questo gioco? Smetti di rilevarlo.
 # Context: activity_settings
@@ -3492,7 +3492,7 @@ settings-activity-turn-on-sharing = Attiva Condividi l'attività di gioco qui so
 # Context: activity_settings
 settings-activity-not-seeing-your-game = Non vedi il tuo gioco?
 # Context: activity_settings
-settings-activity-add-it = Aggiungilo!
+settings-activity-add-it = Aggiungilo
 # Context: activity_settings
 settings-activity-added-games = Giochi aggiunti
 # Context: activity_settings
@@ -3731,7 +3731,7 @@ theme-editor-cover-card-choose-cover = Scegli la copertina
 # Context: cover_card
 theme-editor-cover-card-custom-cover = Copertina personalizzata
 # Context: cover_card
-theme-editor-cover-card-png-or-jpeg-up-to-2-mib-this-image-does = PNG o JPEG, fino a 2 MiB. Questa immagine non cambia lo sfondo della chat.
+theme-editor-cover-card-png-or-jpeg-up-to-2-mib-this-image-does = PNG o JPEG, fino a 2 MB. Questa immagine non cambia lo sfondo della chat.
 # Context: cover_card
 theme-editor-cover-card-remove = Rimuovere
 # Context: cover_card
@@ -3757,7 +3757,7 @@ theme-editor-image-card-no-image-selected = Nessuna immagine selezionata
 # Context: image_card
 theme-editor-image-card-pixels = pixel
 # Context: image_card
-theme-editor-image-card-png-or-jpeg-up-to-2-mib = PNG o JPEG, fino a 2 MiB
+theme-editor-image-card-png-or-jpeg-up-to-2-mib = PNG o JPEG, fino a 2 MB
 # Context: image_card
 theme-editor-image-card-remove = Rimuovere
 # Context: image_card
@@ -3975,7 +3975,7 @@ timeline-show-with-scroll-display-limited-copy-message-for-the-full-text = Visua
 # Context: show_with_scroll
 timeline-show-with-scroll-edited = (modificato)
 # Context: show_with_scroll
-timeline-show-with-scroll-forwarded = ↪ Inoltrato
+timeline-show-with-scroll-forwarded = Inoltrato
 # Context: show_with_scroll
 # Context: show_with_scroll
 timeline-show-with-scroll-history-is-not-available-yet-use-reload-to-try-again = La cronologia non è ancora disponibile. Utilizza Ricarica per riprovare.
@@ -3988,7 +3988,7 @@ timeline-show-with-scroll-message-history-is-unavailable-with-current-permission
 # Context: show_with_scroll
 timeline-show-with-scroll-no-messages-yet-start-the-conversation-below = Nessun messaggio ancora. Inizia la conversazione qui sotto.
 # Context: show_with_scroll
-timeline-show-with-scroll-only-you-can-see-this = Solo tu puoi vederlo •
+timeline-show-with-scroll-only-you-can-see-this = Solo tu puoi vederlo ·
 # Context: show_with_scroll
 timeline-show-with-scroll-open-in-discord = Apri in Discord
 # Context: show_with_scroll
@@ -4472,7 +4472,7 @@ pending-status-sending = Invio…
 pending-status-unknown = Consegna sconosciuta
 pending-status-not-sent = Non inviato
 pending-status-sent = Inviato
-profiles-friend-action-remove = Amici ✓ · fai clic per rimuovere
+profiles-friend-action-remove = Amici
 profiles-friend-action-accept = Accetta richiesta di amicizia
 profiles-friend-action-sent = Richiesta di amicizia inviata
 profiles-friend-action-loading = Caricamento stato amicizia…
@@ -5201,8 +5201,8 @@ attachments-viewer-loading-image = Caricamento immagine
 attachments-viewer-full-quality-unavailable = Qualità completa non disponibile
 attachments-viewer-view-image = Visualizza l'immagine { $name }
 attachments-viewer-enlarge-image = Ingrandisci l'immagine
-attachments-viewer-previous = Precedente (←)
-attachments-viewer-next = Successivo (→)
+attachments-viewer-previous = Precedente
+attachments-viewer-next = Successivo
 video-provider-fullscreen = Schermo intero
 video-provider-exit-fullscreen = Esci dallo schermo intero
 conversation-unsupported-type = Tipo di messaggio non supportato { $kind } · Anteprima non disponibile

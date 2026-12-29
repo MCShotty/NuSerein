@@ -145,7 +145,11 @@ impl StickersUi {
 								design::button(
 									ui,
 									"server-stickers-show-upload-sticker",
-									design::ButtonKind::Primary,
+									if self.upload.is_none() {
+										design::ButtonKind::Primary
+									} else {
+										design::ButtonKind::Outline
+									},
 								)
 							},
 						)

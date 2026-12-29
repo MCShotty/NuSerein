@@ -96,13 +96,13 @@ impl FileKind {
 /// Human file size in the units Discord shows next to attachments.
 pub fn format_size(bytes: u64) -> String {
 	const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
-	if bytes < 1024 {
+	if bytes < 1000 {
 		return format!("{bytes} bytes");
 	}
-	let mut value = bytes as f64 / 1024.0;
+	let mut value = bytes as f64 / 1000.0;
 	let mut unit = 0;
-	while value >= 1024.0 && unit + 1 < UNITS.len() {
-		value /= 1024.0;
+	while value >= 1000.0 && unit + 1 < UNITS.len() {
+		value /= 1000.0;
 		unit += 1;
 	}
 	if value >= 100.0 {
@@ -697,14 +697,15 @@ pub fn pending_card_with_meta(
 					ui.allocate_exact_size(egui::Vec2::splat(32.0), Sense::click());
 				let hot =
 					ui.is_enabled() && (trash_response.hovered() || trash_response.has_focus());
+				let inner_r = design::inner_radius(design::RADIUS_CONTROL, 2);
 				if hot {
 					ui.painter().rect_filled(
 						trash_rect,
-						design::RADIUS_CONTROL,
+						inner_r,
 						design::mix(colors.raised, colors.danger, 0.16),
 					);
 				}
-				design::focus_outline(ui, &trash_response, design::RADIUS_CONTROL);
+				design::focus_outline(ui, &trash_response, inner_r);
 				let trash_color = if !ui.is_enabled() {
 					colors.muted.gamma_multiply(0.5)
 				} else if hot {
@@ -796,7 +797,7 @@ fn file_card(
 						} else {
 							"attachments-preview-show"
 						});
-						let btn = ui.small_button(label);
+						let btn = design::compact_button(ui, &label, design::ButtonKind::Neutral);
 						if btn.clicked() {
 							toggle_preview = true;
 						}
@@ -887,26 +888,30 @@ fn file_card(
 							ui.with_layout(
 								egui::Layout::right_to_left(egui::Align::Center),
 								|ui| {
-									let copy_btn = ui.small_button(crate::i18n::translate(
-										if copied_recently {
+									let copy_btn = design::compact_button(
+										ui,
+										&crate::i18n::translate(if copied_recently {
 											"attachments-preview-copied"
 										} else {
 											"attachments-preview-copy"
-										},
-									));
+										}),
+										design::ButtonKind::Neutral,
+									);
 									if copy_btn.clicked() {
 										ui.ctx().copy_text(text.clone());
 										ui.data_mut(|d| d.insert_temp(copy_id, now));
 									}
 									surface.keep(&copy_btn);
 									if markdown.is_some() {
-										let mode_btn = ui.small_button(crate::i18n::translate(
-											if entry.render_markdown {
+										let mode_btn = design::compact_button(
+											ui,
+											&crate::i18n::translate(if entry.render_markdown {
 												"attachments-preview-source"
 											} else {
 												"attachments-preview-rendered"
-											},
-										));
+											}),
+											design::ButtonKind::Neutral,
+										);
 										if mode_btn.clicked() {
 											entry.render_markdown = !entry.render_markdown;
 										}
@@ -918,8 +923,8 @@ fn file_card(
 						ui.add_space(4.0);
 						egui::Frame::new()
 							.fill(colors.base)
-							.stroke(Stroke::new(1.0, colors.border))
-							.corner_radius(6)
+							.stroke(Stroke::NONE)
+							.corner_radius(design::inner_radius(design::RADIUS_CONTROL, 4))
 							.inner_margin(egui::Margin::same(8))
 							.show(ui, |ui| {
 								egui::ScrollArea::both()
@@ -2095,7 +2100,7 @@ fn viewer_with_mode(
 					pill.center(),
 					egui::Align2::CENTER_CENTER,
 					format!("{} / {count}", index + 1),
-					egui::FontId::proportional(13.0),
+					design::numeric_font(design::FONT_CAPTION),
 					Color32::from_gray(230),
 				);
 			}
@@ -2841,23 +2846,35 @@ mod tests {
 			};
 			frame(vec![]).drop_without_applying_deltas();
 			let output = frame(vec![]);
-			let rects: Vec<_> = output
-				.shapes
-				.iter()
-				.filter_map(|shape| match &shape.shape {
-					egui::Shape::Rect(shape)
-						if shape.corner_radius == egui::CornerRadius::same(5) =>
-					{
-						Some(shape.rect)
-					}
-					_ => None,
-				})
-				.collect();
 			let labels: Vec<_> = output
 				.shapes
 				.iter()
 				.filter_map(|shape| match &shape.shape {
 					egui::Shape::Text(shape) => Some(shape.galley.job.text.as_str()),
+					_ => None,
+				})
+				.collect();
+			let file_label_pos = output
+				.shapes
+				.iter()
+				.find_map(|shape| match &shape.shape {
+					egui::Shape::Text(shape) if shape.galley.job.text == "synthetic-report.pdf" => {
+						Some(shape.pos)
+					}
+					_ => None,
+				})
+				.expect("missing synthetic-report.pdf label");
+			let rects: Vec<_> = output
+				.shapes
+				.iter()
+				.filter_map(|shape| match &shape.shape {
+					egui::Shape::Rect(shape)
+						if shape.corner_radius
+							== egui::CornerRadius::same(design::RADIUS_CONTROL)
+							&& !shape.rect.contains(file_label_pos) =>
+					{
+						Some(shape.rect)
+					}
 					_ => None,
 				})
 				.collect();

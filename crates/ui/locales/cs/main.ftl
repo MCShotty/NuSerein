@@ -240,11 +240,11 @@ account-menu-status-invisible = Neviditelný
 
 ## crates/ui/src/archives.rs
 # Context: show
-archives-active-threads = AKTIVNÍ VLÁKNA
+archives-active-threads = Aktivní vlákna
 # Context: show
 archives-show-active-threads-come-from-the-session-older-threads-load-25 = Aktivní vlákna pocházejí z relace; starší vlákna se načítají 25 najednou. Otevření načte zprávy bez připojení.
 # Context: show
-archives-show-archives-active-threads = archivuje aktivní vlákna
+archives-show-archives-active-threads = aktivní vlákna
 # Context: show
 archives-show-archives-are-unavailable-while-disconnected-or-without-channel-access = Při odpojení nebo bez přístupu ke kanálu nejsou archivy dostupné.
 # Context: show
@@ -260,7 +260,7 @@ archives-show-no-older-threads-reported-by-the-service = Služba nenahlásila ž
 # Context: show
 archives-show-no-older-threads-returned = Nevrátila se žádná starší vlákna.
 # Context: show
-archives-show-older-threads = STARŠÍ VLÁKNA
+archives-show-older-threads = Starší vlákna
 # Context: show
 archives-show-private-archives-require-permission-from-the-service = Soukromé archivy vyžadují povolení od služby.
 # Context: show
@@ -278,7 +278,7 @@ archives-thread-card-started-by = Zahájil
 # Context: download_button
 attachments-download-button-a-download-is-already-active = Stahování je již aktivní
 # Context: download_button
-attachments-download-button-choose-where-to-save-this-file-up-to-100-mib = Vyberte, kam chcete tento soubor uložit · až 100 MiB
+attachments-download-button-choose-where-to-save-this-file-up-to-100-mib = Vyberte, kam chcete tento soubor uložit · až 100 MB
 # Context: download_button
 attachments-download-button-download = Stáhnout
 # Context: download_button
@@ -754,7 +754,7 @@ design-account-row-with-remove-forget-this-account-on-this-device = Zapomenout t
 # Context: color_edit
 design-color-edit-hex-color-rrggbb-click-to-type-or-paste = Barva hex: #RRGGBB. Klepnutím zadejte nebo vložte.
 # Context: save_bar
-design-save-bar-careful-you-have-unsaved-changes = Pozor – máte neuložené změny!
+design-save-bar-careful-you-have-unsaved-changes = Neuložené změny
 design-save-bar-save-changes = Uložit změny
 design-save-bar-reset = Obnovit
 
@@ -1048,7 +1048,7 @@ fonts-show-none-installed = V tomto systému nebyla nalezena žádná nainstalov
 # Context: show
 fonts-show-the-quick-brown-fox-jumps-over-the-lazy-dog-0123456789 = Rychlá hnědá liška přeskakuje líného psa. 0123456789
 # Context: show
-fonts-show-ttf-or-otf-up-to-32-mib-saved-on-this = Písma nainstalovaná v tomto zařízení, až 32 MiB. Kopie se uloží pro NuSerein. Kód si zachovává jednoprostorové písmo.
+fonts-show-ttf-or-otf-up-to-32-mib-saved-on-this = Písma nainstalovaná v tomto zařízení, až 32 MB. Kopie se uloží pro NuSerein. Kód si zachovává jednoprostorové písmo.
 # Context: show
 fonts-show-typography = Typografie
 
@@ -2810,7 +2810,7 @@ server-integrations-app-service = Servis
 # Context: app
 server-integrations-app-this-integration-is-no-longer-available = Tato integrace již není k dispozici.
 # Context: copy_button
-server-integrations-copy-button-copied = Zkopírováno!
+server-integrations-copy-button-copied = Zkopírováno
 # Context: copy_button
 server-integrations-copy-button-copy-webhook-url = Zkopírujte adresu URL webhooku
 # Context: editor
@@ -2966,7 +2966,7 @@ server-invite-uses-label-no-limit = Bez omezení
 # Context: show
 server-invites-show-active-invite-links = AKTIVNÍ ODKAZY NA POZVÁNÍ
 # Context: show
-server-invites-show-copied = Zkopírováno!
+server-invites-show-copied = Zkopírováno
 # Context: show
 server-invites-show-copy-invite-link = Zkopírovat odkaz na pozvánku
 # Context: show
@@ -3062,7 +3062,7 @@ server-roles-display-this-is-how-members-with-this-role-appear = Takto se objevu
 # Context: display
 server-roles-display-upload-an-image-under-256-kib-or-choose-a-unicode = Nahrajte obrázek do 256 kB nebo zvolte emotikony Unicode. Doporučujeme alespoň 64×64 pixelů.
 # Context: editor
-server-roles-editor-back-to-roles = ← Zpět na Role
+server-roles-editor-back-to-roles = Zpět na Role
 # Context: editor
 server-roles-editor-choose-role = Vyberte roli
 # Context: editor
@@ -3127,7 +3127,7 @@ server-roles-members-search-members = Hledat členy
 # Context: members
 server-roles-members-showing = Zobrazení
 # Context: navigation
-server-roles-navigation-back = ← ZPĚT
+server-roles-navigation-back = Zpět
 # Context: navigation
 server-roles-navigation-create-role = Vytvořit roli
 # Context: permissions
@@ -3393,7 +3393,7 @@ server-stickers-show-description-optional = Popis (volitelné)
 # Context: show
 server-stickers-show-edit = Upravit
 # Context: show
-server-stickers-show-for-example = Například: 🐀
+server-stickers-show-for-example = Například: :rat:
 # Context: show
 server-stickers-show-loading = Načítání…
 # Context: show
@@ -3489,7 +3489,7 @@ settings-activity-status-request-failed = Změnu nastavení se nepodařilo vyž�
 # Context: activity_settings
 settings-activity-current-game = Aktuální hra
 # Context: activity_settings
-settings-activity-now-playing = Právě hrajete!
+settings-activity-now-playing = Právě hrajete
 # Context: activity_settings
 settings-activity-stop-detecting-current = Není to tato hra? Přestaňte ji rozpoznávat.
 # Context: activity_settings
@@ -3501,7 +3501,7 @@ settings-activity-turn-on-sharing = Pro rozpoznávání her zapněte výše Sdí
 # Context: activity_settings
 settings-activity-not-seeing-your-game = Nevidíte svou hru?
 # Context: activity_settings
-settings-activity-add-it = Přidejte ji!
+settings-activity-add-it = Přidejte ji
 # Context: activity_settings
 settings-activity-added-games = Přidané hry
 # Context: activity_settings
@@ -3744,7 +3744,7 @@ theme-editor-cover-card-choose-cover = Vyberte kryt
 # Context: cover_card
 theme-editor-cover-card-custom-cover = Kryt na zakázku
 # Context: cover_card
-theme-editor-cover-card-png-or-jpeg-up-to-2-mib-this-image-does = PNG nebo JPEG, až 2 MiB. Tento obrázek nemění pozadí chatu.
+theme-editor-cover-card-png-or-jpeg-up-to-2-mib-this-image-does = PNG nebo JPEG, až 2 MB. Tento obrázek nemění pozadí chatu.
 # Context: cover_card
 theme-editor-cover-card-remove = Odstranit
 # Context: cover_card
@@ -3770,7 +3770,7 @@ theme-editor-image-card-no-image-selected = Nebyl vybrán žádný obrázek
 # Context: image_card
 theme-editor-image-card-pixels = pixelů
 # Context: image_card
-theme-editor-image-card-png-or-jpeg-up-to-2-mib = PNG nebo JPEG, až 2 MiB
+theme-editor-image-card-png-or-jpeg-up-to-2-mib = PNG nebo JPEG, až 2 MB
 # Context: image_card
 theme-editor-image-card-remove = Odstranit
 # Context: image_card
@@ -3989,7 +3989,7 @@ timeline-show-with-scroll-display-limited-copy-message-for-the-full-text = Omeze
 # Context: show_with_scroll
 timeline-show-with-scroll-edited = (upraveno)
 # Context: show_with_scroll
-timeline-show-with-scroll-forwarded = ↪ Přeposláno
+timeline-show-with-scroll-forwarded = Přeposláno
 # Context: show_with_scroll
 # Context: show_with_scroll
 timeline-show-with-scroll-history-is-not-available-yet-use-reload-to-try-again = Historie zatím není k dispozici. Použijte Znovu načíst a zkuste to znovu.
@@ -4002,7 +4002,7 @@ timeline-show-with-scroll-message-history-is-unavailable-with-current-permission
 # Context: show_with_scroll
 timeline-show-with-scroll-no-messages-yet-start-the-conversation-below = Zatím žádné zprávy. Začněte konverzaci níže.
 # Context: show_with_scroll
-timeline-show-with-scroll-only-you-can-see-this = Toto můžete vidět pouze vy •
+timeline-show-with-scroll-only-you-can-see-this = Toto můžete vidět pouze vy ·
 # Context: show_with_scroll
 timeline-show-with-scroll-open-in-discord = Otevřít v Discordu
 # Context: show_with_scroll
@@ -4499,7 +4499,7 @@ pending-status-sending = Odesílání…
 pending-status-unknown = Stav doručení neznámý
 pending-status-not-sent = Neodesláno
 pending-status-sent = Odesláno
-profiles-friend-action-remove = Přátelé ✓ · kliknutím odebrat
+profiles-friend-action-remove = Přátelé
 profiles-friend-action-accept = Přijmout žádost o přátelství
 profiles-friend-action-sent = Žádost o přátelství odeslána
 profiles-friend-action-loading = Načítání stavu přátelství…
@@ -5293,8 +5293,8 @@ attachments-viewer-loading-image = Načítání obrázku
 attachments-viewer-full-quality-unavailable = Plná kvalita nedostupná
 attachments-viewer-view-image = Zobrazit obrázek { $name }
 attachments-viewer-enlarge-image = Zvětšit obrázek
-attachments-viewer-previous = Předchozí (←)
-attachments-viewer-next = Další (→)
+attachments-viewer-previous = Předchozí
+attachments-viewer-next = Další
 video-provider-fullscreen = Celá obrazovka
 video-provider-exit-fullscreen = Ukončete celou obrazovku
 conversation-unsupported-type = Nepodporovaný typ zprávy { $kind } · Náhled není k dispozici

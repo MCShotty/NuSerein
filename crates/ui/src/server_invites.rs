@@ -1,5 +1,5 @@
 //! Visible, bounded invite directory using the shared administration and creation lanes.
-use crate::{avatars::Avatars, design, dialog, icons, server_invite::InviteDialog};
+use crate::{avatars::Avatars, design, icons, server_invite::InviteDialog};
 use client_core::{Command, State};
 use egui::{RichText, Vec2};
 use model::{
@@ -33,7 +33,7 @@ impl InvitesUi {
 		self.creation_pending
 	}
 	pub fn overlay_open(&self) -> bool {
-		self.create.is_some() || self.revoke.is_some()
+		self.create.is_some()
 	}
 	pub fn sync(&mut self, state: &State, guild: Id) {
 		if self.creation_pending && !state.server_action_pending() {
@@ -141,16 +141,7 @@ impl InvitesUi {
 			ui.add_space(4.0);
 			if ui
 				.add_enabled_ui(!state.server_admin.pending, |ui| {
-					// Centred on the header buttons' baseline.
-					egui::Frame::new()
-						.inner_margin(egui::Margin {
-							top: 5,
-							..Default::default()
-						})
-						.show(ui, |ui| {
-							design::text_action(ui, "server-invites-show-reload")
-						})
-						.inner
+					design::text_action(ui, "server-invites-show-reload")
 				})
 				.inner
 				.on_hover_text(crate::i18n::translate("server-invites-show-reload-invites"))
@@ -260,6 +251,40 @@ impl InvitesUi {
 					.collect();
 				self.filter_key = Some(key);
 			}
+			if let Some(code) = self.revoke.clone() {
+				if !state.can_revoke_invite(guild, self.scope, &code) {
+					self.revoke = None;
+				} else {
+					if let Some(error) = state.server_admin.error {
+						design::notice(ui, design::Level::Error, error);
+						ui.add_space(4.0);
+					}
+					let can_confirm =
+						!state.server_admin.pending && !state.server_admin.needs_refresh;
+					if let Some(confirmed) = crate::server_settings::inline_confirm_gated(
+						ui,
+						can_confirm,
+						&crate::i18n::translate_args(
+							"server-invites-revoke-message",
+							&[("code", &code)],
+						),
+						"server-invites-show-revoke-invite",
+						"dialog-module-cancel",
+						true,
+					) {
+						if confirmed && can_confirm {
+							action = Some(Action::Revoke {
+								channel: self.scope,
+								code,
+							});
+							self.revoking = true;
+						} else if !confirmed && !state.server_admin.saving {
+							self.revoke = None;
+						}
+					}
+					ui.add_space(8.0);
+				}
+			}
 			if !snapshot.items.is_empty() {
 				ui.weak(crate::i18n::translate_args(
 					"server-invites-match-count",
@@ -292,10 +317,6 @@ impl InvitesUi {
 				let rows = &self.matches;
 				let now = time::OffsetDateTime::now_utc().unix_timestamp_nanos();
 				let mut ticking = false;
-				if width < 640.0 {
-					ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
-					ui.spacing_mut().scroll.foreground_color = true;
-				}
 				egui::ScrollArea::horizontal()
 					.id_salt("invites-table-x")
 					.scroll_bar_visibility(if width < 640.0 {
@@ -403,7 +424,7 @@ impl InvitesUi {
 																	RichText::new(format!(
 																		"#{channel}"
 																	))
-																	.size(11.0)
+																	.size(design::FONT_CAPTION)
 																	.color(colors.muted),
 																)
 																.truncate(),
@@ -468,25 +489,45 @@ impl InvitesUi {
 											}
 										});
 										cell(ui, column(rect, &columns, 2), |ui| {
-											ui.add(
-												egui::Label::new(
-													RichText::new(uses(invite))
-														.monospace()
-														.size(13.0),
-												)
-												.truncate(),
+											ui.allocate_ui_with_layout(
+												ui.available_size(),
+												egui::Layout::right_to_left(egui::Align::Center),
+												|ui| {
+													ui.add(
+														egui::Label::new(
+															RichText::new(uses(invite)).font(
+																design::numeric_font(
+																	design::FONT_BODY,
+																),
+															),
+														)
+														.truncate(),
+													);
+												},
 											);
 										});
 										let (expiry, active) = expiry(invite, now);
 										ticking |= active;
 										cell(ui, column(rect, &columns, 3), |ui| {
-											ui.add(
-												egui::Label::new(
-													RichText::new(&expiry).monospace().size(13.0),
-												)
-												.truncate(),
-											)
-											.on_hover_text(invite_expiry_detail(invite, &expiry));
+											ui.allocate_ui_with_layout(
+												ui.available_size(),
+												egui::Layout::right_to_left(egui::Align::Center),
+												|ui| {
+													ui.add(
+														egui::Label::new(
+															RichText::new(&expiry).font(
+																design::numeric_font(
+																	design::FONT_BODY,
+																),
+															),
+														)
+														.truncate(),
+													)
+													.on_hover_text(
+														invite_expiry_detail(invite, &expiry),
+													);
+												},
+											);
 										});
 										if let Some(roles) = &invite.roles {
 											let names = roles
@@ -610,38 +651,6 @@ impl InvitesUi {
 				self.channel = None;
 			}
 		}
-		if let Some(code) = &self.revoke {
-			if !state.can_revoke_invite(guild, self.scope, code) {
-				self.revoke = None;
-				return;
-			}
-			let mut confirm = dialog::Confirm::new(
-				"revoke-server-invite",
-				"server-invites-revoke-title",
-				crate::i18n::translate_args("server-invites-revoke-message", &[("code", code)]),
-			)
-			.danger()
-			.confirm_label("server-invites-show-revoke-invite")
-			.enabled(!state.server_admin.pending && !state.server_admin.needs_refresh);
-			if let Some(error) = state.server_admin.error {
-				confirm = confirm.note(dialog::Level::Error, error);
-			}
-			let choice = confirm.show(ctx);
-			if choice == Some(dialog::Choice::Confirmed)
-				&& let Some(command) = state.request_server_admin(
-					guild,
-					server_admin::Action::Invites(Action::Revoke {
-						channel: self.scope,
-						code: code.clone(),
-					}),
-				) {
-				commands.push(command);
-				self.revoking = true;
-			}
-			if choice == Some(dialog::Choice::Cancelled) && !state.server_admin.saving {
-				self.revoke = None;
-			}
-		}
 	}
 }
 fn invite_matches(invite: &Invite, query: &str, state: &State) -> bool {
@@ -757,7 +766,7 @@ fn expiry(invite: &Invite, now: i128) -> (String, bool) {
 	}
 	(
 		if invite.max_age == Some(0) {
-			"∞"
+			"Never"
 		} else {
 			"Unknown"
 		}
@@ -787,7 +796,7 @@ mod tests {
 	#[test]
 	fn expiration_distinguishes_unlimited_unknown_expired_and_day_countdowns() {
 		let mut row = invite();
-		assert_eq!(expiry(&row, 0), ("∞".into(), false));
+		assert_eq!(expiry(&row, 0), ("Never".into(), false));
 		row.max_age = None;
 		assert_eq!(expiry(&row, 0), ("Unknown".into(), false));
 		row.created_at = Some(10_000_000_000);
@@ -969,13 +978,7 @@ mod tests {
 		state.permissions.guilds.get_mut(&guild).unwrap().owner = None;
 		state.permissions.guilds.get_mut(&guild).unwrap().member = None;
 		state.permissions.clear_cache();
-		view.overlays(
-			&ctx,
-			&mut state,
-			guild,
-			&mut Avatars::default(),
-			&mut commands,
-		);
+		frame(&ctx, &mut view, &mut state, &mut commands, vec![], "");
 		assert!(view.revoke.is_none());
 		assert!(commands.is_empty());
 	}

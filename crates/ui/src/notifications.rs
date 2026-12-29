@@ -183,7 +183,7 @@ fn badge_scaled(ui: &egui::Ui, center: egui::Pos2, count: u32, ring: Color32, sc
 	};
 	let rect = egui::Rect::from_center_size(center, badge_size(count) * scale);
 	ui.painter()
-		.rect_filled(rect.expand(2.0 * scale), (11.0 * scale) as u8, ring);
+		.rect_filled(rect.expand(2.0 * scale), (12.0 * scale) as u8, ring);
 	ui.painter().rect_filled(
 		rect,
 		(10.0 * scale) as u8,

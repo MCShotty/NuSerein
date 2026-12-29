@@ -241,11 +241,11 @@ account-menu-status-invisible = Görünmez
 
 ## crates/ui/src/archives.rs
 # Context: show
-archives-active-threads = AKTİF KONULAR
+archives-active-threads = Aktif konular
 # Context: show
 archives-show-active-threads-come-from-the-session-older-threads-load-25 = Etkin ileti dizileri oturumdan gelir; eski iş parçacıkları bir seferde 25 yükleniyor. Katılmadan mesajların açılması.
 # Context: show
-archives-show-archives-active-threads = aktif konuları arşivler
+archives-show-archives-active-threads = aktif konular
 # Context: show
 archives-show-archives-are-unavailable-while-disconnected-or-without-channel-access = Bağlantı kesildiğinde veya kanal erişimi olmadığında arşivler kullanılamaz.
 # Context: show
@@ -261,7 +261,7 @@ archives-show-no-older-threads-reported-by-the-service = Hizmet tarafından bild
 # Context: show
 archives-show-no-older-threads-returned = Daha eski ileti dizileri geri dönmedi.
 # Context: show
-archives-show-older-threads = ESKİ KONULAR
+archives-show-older-threads = Eski konular
 # Context: show
 archives-show-private-archives-require-permission-from-the-service = Özel arşivler hizmetten izin gerektirir.
 # Context: show
@@ -279,7 +279,7 @@ archives-thread-card-started-by = Başlatan
 # Context: download_button
 attachments-download-button-a-download-is-already-active = Bir indirme zaten etkin
 # Context: download_button
-attachments-download-button-choose-where-to-save-this-file-up-to-100-mib = Bu dosyanın nereye kaydedileceğini seçin · 100 MiB'a kadar
+attachments-download-button-choose-where-to-save-this-file-up-to-100-mib = Bu dosyanın nereye kaydedileceğini seçin · 100 MB'a kadar
 # Context: download_button
 attachments-download-button-download = İndirmek
 # Context: download_button
@@ -755,7 +755,7 @@ design-account-row-with-remove-forget-this-account-on-this-device = Bu hesabı b
 # Context: color_edit
 design-color-edit-hex-color-rrggbb-click-to-type-or-paste = Altıgen rengi: #RRGGBB. Yazmak veya yapıştırmak için tıklayın.
 # Context: save_bar
-design-save-bar-careful-you-have-unsaved-changes = Dikkatli olun; kaydedilmemiş değişiklikleriniz var!
+design-save-bar-careful-you-have-unsaved-changes = Kaydedilmemiş değişiklikler var
 design-save-bar-save-changes = Değişiklikleri Kaydet
 design-save-bar-reset = Sıfırla
 
@@ -1038,7 +1038,7 @@ fonts-show-reset = Sıfırla
 # Context: show
 fonts-show-the-quick-brown-fox-jumps-over-the-lazy-dog-0123456789 = Hızlı kahverengi tilki tembel köpeğin üzerinden atlıyor. 0123456789
 # Context: show
-fonts-show-ttf-or-otf-up-to-32-mib-saved-on-this = TTF veya OTF, 32 MiB'ye kadar. Bu cihaza kaydedildi. Kod tek aralıklı yazı tipini korur.
+fonts-show-ttf-or-otf-up-to-32-mib-saved-on-this = TTF veya OTF, 32 MB'ye kadar. Bu cihaza kaydedildi. Kod tek aralıklı yazı tipini korur.
 # Context: show
 fonts-show-typography = Tipografi
 
@@ -2798,7 +2798,7 @@ server-integrations-app-service = Hizmet
 # Context: app
 server-integrations-app-this-integration-is-no-longer-available = Bu entegrasyon artık mevcut değil.
 # Context: copy_button
-server-integrations-copy-button-copied = Kopyalandı!
+server-integrations-copy-button-copied = Kopyalandı
 # Context: copy_button
 server-integrations-copy-button-copy-webhook-url = Web Kancası URL'sini kopyala
 # Context: editor
@@ -2954,7 +2954,7 @@ server-invite-uses-label-no-limit = Sınır yok
 # Context: show
 server-invites-show-active-invite-links = AKTİF DAVET BAĞLANTILARI
 # Context: show
-server-invites-show-copied = Kopyalandı!
+server-invites-show-copied = Kopyalandı
 # Context: show
 server-invites-show-copy-invite-link = Davet bağlantısını kopyala
 # Context: show
@@ -3048,9 +3048,9 @@ server-roles-display-second-gradient-color = İkinci degrade rengi
 # Context: display
 server-roles-display-this-is-how-members-with-this-role-appear = Bu role sahip üyeler bu şekilde görünür.
 # Context: display
-server-roles-display-upload-an-image-under-256-kib-or-choose-a-unicode = 256 KiB'nin altında bir görsel yükleyin veya bir Unicode emoji seçin. En az 64×64 piksel öneriyoruz.
+server-roles-display-upload-an-image-under-256-kib-or-choose-a-unicode = 256 KB'nin altında bir görsel yükleyin veya bir Unicode emoji seçin. En az 64×64 piksel öneriyoruz.
 # Context: editor
-server-roles-editor-back-to-roles = ← Roller'e geri dön
+server-roles-editor-back-to-roles = Roller'e geri dön
 # Context: editor
 server-roles-editor-choose-role = Rol seç
 # Context: editor
@@ -3115,7 +3115,7 @@ server-roles-members-search-members = Üye ara
 # Context: members
 server-roles-members-showing = Gösterilen
 # Context: navigation
-server-roles-navigation-back = ← GERİ
+server-roles-navigation-back = Geri
 # Context: navigation
 server-roles-navigation-create-role = Rol Oluştur
 # Context: permissions
@@ -3381,7 +3381,7 @@ server-stickers-show-description-optional = Açıklama (isteğe bağlı)
 # Context: show
 server-stickers-show-edit = Düzenlemek
 # Context: show
-server-stickers-show-for-example = Örneğin: 🐀
+server-stickers-show-for-example = Örneğin: :rat:
 # Context: show
 server-stickers-show-loading = Yükleniyor…
 # Context: show
@@ -3477,7 +3477,7 @@ settings-activity-status-request-failed = Ayar değişikliği istenemedi. Tekrar
 # Context: activity_settings
 settings-activity-current-game = Mevcut Oyun
 # Context: activity_settings
-settings-activity-now-playing = Şimdi Oynuyor!
+settings-activity-now-playing = Şimdi Oynuyor
 # Context: activity_settings
 settings-activity-stop-detecting-current = Bu oyun değil mi? Algılamayı durdurun.
 # Context: activity_settings
@@ -3489,7 +3489,7 @@ settings-activity-turn-on-sharing = Oyunları algılamak için yukarıdan Oyun e
 # Context: activity_settings
 settings-activity-not-seeing-your-game = Oyununuzu göremiyor musunuz?
 # Context: activity_settings
-settings-activity-add-it = Ekleyin!
+settings-activity-add-it = Ekleyin
 # Context: activity_settings
 settings-activity-added-games = Eklenen Oyunlar
 # Context: activity_settings
@@ -3725,7 +3725,7 @@ theme-editor-cover-card-choose-cover = Kapak seç
 # Context: cover_card
 theme-editor-cover-card-custom-cover = Özel kapak
 # Context: cover_card
-theme-editor-cover-card-png-or-jpeg-up-to-2-mib-this-image-does = PNG veya JPEG, 2 MiB'a kadar. Bu resim sohbet arka planını değiştirmez.
+theme-editor-cover-card-png-or-jpeg-up-to-2-mib-this-image-does = PNG veya JPEG, 2 MB'a kadar. Bu resim sohbet arka planını değiştirmez.
 # Context: cover_card
 theme-editor-cover-card-remove = Kaldırmak
 # Context: cover_card
@@ -3751,7 +3751,7 @@ theme-editor-image-card-no-image-selected = Resim seçilmedi
 # Context: image_card
 theme-editor-image-card-pixels = piksel
 # Context: image_card
-theme-editor-image-card-png-or-jpeg-up-to-2-mib = PNG veya JPEG, 2 MiB'a kadar
+theme-editor-image-card-png-or-jpeg-up-to-2-mib = PNG veya JPEG, 2 MB'a kadar
 # Context: image_card
 theme-editor-image-card-remove = Kaldırmak
 # Context: image_card
@@ -3965,7 +3965,7 @@ timeline-show-with-scroll-display-limited-copy-message-for-the-full-text = Sın�
 # Context: show_with_scroll
 timeline-show-with-scroll-edited = (düzenlendi)
 # Context: show_with_scroll
-timeline-show-with-scroll-forwarded = ↪ İletildi
+timeline-show-with-scroll-forwarded = İletildi
 # Context: show_with_scroll
 # Context: show_with_scroll
 timeline-show-with-scroll-history-is-not-available-yet-use-reload-to-try-again = Geçmiş henüz mevcut değil. Tekrar denemek için Yeniden Yükle'yi kullanın.
@@ -3978,7 +3978,7 @@ timeline-show-with-scroll-message-history-is-unavailable-with-current-permission
 # Context: show_with_scroll
 timeline-show-with-scroll-no-messages-yet-start-the-conversation-below = Henüz mesaj yok. Aşağıdaki konuşmayı başlatın.
 # Context: show_with_scroll
-timeline-show-with-scroll-only-you-can-see-this = Bunu yalnızca siz görebilirsiniz •
+timeline-show-with-scroll-only-you-can-see-this = Bunu yalnızca siz görebilirsiniz ·
 # Context: show_with_scroll
 timeline-show-with-scroll-open-in-discord = Discord'da aç
 # Context: show_with_scroll
@@ -4462,7 +4462,7 @@ pending-status-sending = Gönderiliyor…
 pending-status-unknown = Teslimat bilinmiyor
 pending-status-not-sent = Gönderilmedi
 pending-status-sent = Gönderildi
-profiles-friend-action-remove = Arkadaşlar ✓ · kaldırmak için tıkla
+profiles-friend-action-remove = Arkadaşlar
 profiles-friend-action-accept = Arkadaşlık isteğini kabul et
 profiles-friend-action-sent = Arkadaşlık isteği gönderildi
 profiles-friend-action-loading = Arkadaşlık durumu yükleniyor…
@@ -5183,8 +5183,8 @@ attachments-viewer-loading-image = Resim yükleniyor
 attachments-viewer-full-quality-unavailable = Tam kalite mevcut değil
 attachments-viewer-view-image = Resmi görüntüle { $name }
 attachments-viewer-enlarge-image = Resmi büyüt
-attachments-viewer-previous = Önceki (←)
-attachments-viewer-next = Sonraki (→)
+attachments-viewer-previous = Önceki
+attachments-viewer-next = Sonraki
 video-provider-fullscreen = Tam ekran
 video-provider-exit-fullscreen = Tam ekrandan çık
 conversation-unsupported-type = Desteklenmeyen mesaj türü { $kind } · Önizleme kullanılamıyor

@@ -63,16 +63,7 @@ impl AuditLogUi {
 			|ui| {
 				if ui
 					.add_enabled_ui(available, |ui| {
-						// Centred on the header buttons' baseline.
-						egui::Frame::new()
-							.inner_margin(egui::Margin {
-								top: 5,
-								..Default::default()
-							})
-							.show(ui, |ui| {
-								design::text_action(ui, "server-audit-log-show-reload")
-							})
-							.inner
+						design::text_action(ui, "server-audit-log-show-reload")
 					})
 					.inner
 					.clicked()
@@ -392,8 +383,13 @@ impl AuditLogUi {
 							&summary,
 						)
 					});
-					if response.hovered() || response.has_focus() || expanded {
-						ui.painter().rect_filled(header, 5, colors.selected);
+					let header_radius = design::inner_radius(design::RADIUS_CONTROL, 4);
+					if expanded {
+						ui.painter()
+							.rect_filled(header, header_radius, colors.selected);
+					} else if response.hovered() || response.has_focus() {
+						ui.painter()
+							.rect_filled(header, header_radius, colors.hover);
 					}
 					if response.clicked() {
 						self.expanded = if expanded { None } else { Some(entry.id) };
@@ -560,18 +556,17 @@ fn timestamp(id: Id) -> String {
 }
 fn details(ui: &mut egui::Ui, entry: &Entry, state: &State, page: &Page) -> Option<Target> {
 	let colors = design::palette(ui);
-	let mut index = 1;
+	let mut any = false;
 	let mut line = |ui: &mut egui::Ui, text: String| {
 		ui.horizontal_top(|ui| {
 			ui.label(
-				RichText::new(format!("{index:02}  -"))
-					.monospace()
-					.size(11.0)
-					.color(colors.positive),
+				RichText::new("·")
+					.size(design::FONT_BODY)
+					.color(colors.muted),
 			);
 			ui.add(egui::Label::new(text).wrap());
 		});
-		index += 1;
+		any = true;
 	};
 	for change in &entry.changes {
 		line(ui, change_text(change, state));
@@ -582,7 +577,7 @@ fn details(ui: &mut egui::Ui, entry: &Entry, state: &State, page: &Page) -> Opti
 	if let Some(reason) = &entry.reason {
 		line(ui, format!("Reason: {reason}"));
 	}
-	if index == 1 {
+	if !any {
 		ui.weak(crate::i18n::translate(
 			"server-audit-log-details-no-additional-details-were-provided-for-this-event",
 		));

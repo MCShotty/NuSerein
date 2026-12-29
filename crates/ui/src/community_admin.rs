@@ -40,7 +40,7 @@ impl CommunityUi {
 			|| self.artwork_remove.is_some()
 	}
 	pub fn overlay_open(&self) -> bool {
-		self.artwork_remove.is_some()
+		false
 	}
 	pub fn take_artwork_request(&mut self) -> Option<(Option<Id>, bool, u64)> {
 		let (channel, resource) = self.artwork_requested.take()?;
@@ -224,7 +224,7 @@ impl CommunityUi {
 			egui::Frame::new()
 				.fill(design::palette(ui).raised)
 				.inner_margin(12)
-				.corner_radius(8)
+				.corner_radius(design::RADIUS_OVERLAY)
 				.show(ui, |ui| {
 					ui.strong(i18n::translate("community-admin-member-preview-title"));
 					ui.weak(i18n::translate("community-admin-member-preview-note"));
@@ -247,6 +247,37 @@ impl CommunityUi {
 			}
 			return;
 		};
+		if let Some((channel, resource)) = self.artwork_remove {
+			if let Some(Data::Guide(guide)) = &self.baseline {
+				ui.add_space(6.0);
+				if let Some(error) = state.server_admin.error {
+					design::notice(ui, design::Level::Error, error);
+				}
+				let can_confirm =
+					available && snapshot_current && !state.server_admin.needs_refresh;
+				if let Some(confirmed) = crate::server_settings::inline_confirm_gated(
+					ui,
+					can_confirm,
+					"community-remove-artwork-confirm-message",
+					"community-remove-artwork-confirm-action",
+					"dialog-module-cancel",
+					true,
+				) {
+					self.artwork_remove = None;
+					if confirmed && can_confirm {
+						action = Some(Action::Artwork {
+							channel,
+							resource,
+							before: artwork_hash(guide, channel, resource),
+							image: model::Patch::Null,
+						});
+					}
+				}
+				ui.add_space(6.0);
+			} else {
+				self.artwork_remove = None;
+			}
+		}
 		ui.add_enabled_ui(
 			available
 				&& state.can_edit_community_settings(guild, section)
@@ -258,38 +289,6 @@ impl CommunityUi {
 			},
 		);
 		self.draft = Some(draft);
-		if let Some((channel, resource)) = self.artwork_remove {
-			if let Some(Data::Guide(guide)) = &self.baseline {
-				let mut confirm = dialog::Confirm::new(
-					("confirm-remove-community-artwork", channel, resource),
-					"community-remove-artwork-confirm-title",
-					"community-remove-artwork-confirm-message",
-				)
-				.danger()
-				.confirm_label("community-remove-artwork-confirm-action")
-				.enabled(available && snapshot_current && !state.server_admin.needs_refresh);
-				if let Some(error) = state.server_admin.error {
-					confirm = confirm.note(dialog::Level::Error, error);
-				}
-				match confirm.show(ui.ctx()) {
-					Some(dialog::Choice::Confirmed) => {
-						self.artwork_remove = None;
-						action = Some(Action::Artwork {
-							channel,
-							resource,
-							before: artwork_hash(guide, channel, resource),
-							image: model::Patch::Null,
-						});
-					}
-					Some(dialog::Choice::Cancelled) => {
-						self.artwork_remove = None;
-					}
-					None => {}
-				}
-			} else {
-				self.artwork_remove = None;
-			}
-		}
 		if self.draft != self.baseline {
 			ui.add_space(16.0);
 			let (save, reset) = design::save_bar(
@@ -421,9 +420,11 @@ impl CommunityUi {
 			.map_or(1, |d| d.as_millis().min(u64::MAX as u128) as u64);
 		self.sequence = self.sequence.max(now);
 		if !customize {
-			ui.checkbox(
+			design::switch(
+				ui,
+				"community-onboarding-enabled",
+				None,
 				&mut config.enabled,
-				i18n::translate("community-onboarding-enabled"),
 			);
 			egui::ComboBox::from_id_salt("community-mode")
 				.selected_text(if config.mode == 1 {
@@ -573,14 +574,18 @@ impl CommunityUi {
 				);
 				ui.selectable_value(&mut prompt.kind, 1, i18n::translate("community-dropdown"));
 			});
-		ui.checkbox(
+		design::switch(
+			ui,
+			"community-single-select",
+			None,
 			&mut prompt.single_select,
-			i18n::translate("community-single-select"),
 		);
-		ui.checkbox(&mut prompt.required, i18n::translate("community-required"));
-		ui.checkbox(
+		design::switch(ui, "community-required", None, &mut prompt.required);
+		design::switch(
+			ui,
+			"community-show-on-join",
+			None,
 			&mut prompt.in_onboarding,
-			i18n::translate("community-show-on-join"),
 		);
 		let mut remove = None;
 		let mut shift = None;
@@ -659,10 +664,7 @@ impl CommunityUi {
 	}
 	fn screening(&mut self, ui: &mut egui::Ui, config: &mut m::Screening) {
 		let was_enabled = config.enabled;
-		ui.checkbox(
-			&mut config.enabled,
-			i18n::translate("community-screening-enabled"),
-		);
+		design::switch(ui, "community-screening-enabled", None, &mut config.enabled);
 		if !config.enabled
 			&& (was_enabled
 				|| self
@@ -675,16 +677,26 @@ impl CommunityUi {
 				dialog::Level::Warning,
 				"community-disable-screening-warning",
 			);
-			ui.radio_value(
-				&mut self.pending,
-				m::PendingApplications::Approve,
-				i18n::translate("community-approve-pending"),
-			);
-			ui.radio_value(
-				&mut self.pending,
-				m::PendingApplications::Reject,
-				i18n::translate("community-reject-pending"),
-			);
+			if design::radio_row(
+				ui,
+				self.pending == m::PendingApplications::Approve,
+				&i18n::translate("community-approve-pending"),
+				None,
+			)
+			.clicked()
+			{
+				self.pending = m::PendingApplications::Approve;
+			}
+			if design::radio_row(
+				ui,
+				self.pending == m::PendingApplications::Reject,
+				&i18n::translate("community-reject-pending"),
+				None,
+			)
+			.clicked()
+			{
+				self.pending = m::PendingApplications::Reject;
+			}
 		}
 		optional_input(
 			ui,
@@ -700,7 +712,7 @@ impl CommunityUi {
 				design::card(ui, |ui| {
 					if field.supported() {
 						input(ui, "community-field-label", &mut field.label, 300, false);
-						ui.checkbox(&mut field.required, i18n::translate("community-required"));
+						design::switch(ui, "community-required", None, &mut field.required);
 						optional_input(
 							ui,
 							"community-field-description",
@@ -813,10 +825,7 @@ impl CommunityUi {
 		avatars: &mut Avatars,
 		commands: &mut Vec<Command>,
 	) {
-		ui.checkbox(
-			&mut config.enabled,
-			i18n::translate("community-guide-enabled"),
-		);
+		design::switch(ui, "community-guide-enabled", None, &mut config.enabled);
 		input(
 			ui,
 			"community-welcome-message",
@@ -917,7 +926,15 @@ impl CommunityUi {
 			for row in &config.actions {
 				ui.horizontal(|ui| {
 					guide_icon(ui, avatars, row, false, state.demo);
-					ui.label(format!("☐ {}", row.title));
+					let (box_rect, _) =
+						ui.allocate_exact_size(egui::Vec2::splat(16.0), egui::Sense::hover());
+					ui.painter().rect_stroke(
+						box_rect.shrink(2.0),
+						3.0,
+						egui::Stroke::new(1.25, design::palette(ui).muted),
+						egui::StrokeKind::Inside,
+					);
+					ui.label(&row.title);
 				});
 			}
 			for row in &config.resources {
@@ -974,7 +991,7 @@ pub(super) fn guide_icon(
 	if key.is_some() {
 		avatars.show_icon(ui, key, 32.0, demo, &row.title);
 	} else if let Some(name) = &row.emoji.name {
-		ui.label(egui::RichText::new(name).size(26.0));
+		ui.label(egui::RichText::new(name).size(design::FONT_PAGE));
 	}
 }
 fn input(ui: &mut egui::Ui, key: &str, value: &mut String, max: usize, multiline: bool) -> bool {
@@ -1339,9 +1356,9 @@ fn member_preview(ui: &mut egui::Ui, state: &State, data: &Data) {
 				}));
 				for option in &prompt.options {
 					egui::Frame::new()
-						.fill(design::palette(ui).raised)
+						.fill(design::palette(ui).base)
 						.inner_margin(10)
-						.corner_radius(6)
+						.corner_radius(design::RADIUS_MICRO)
 						.show(ui, |ui| {
 							ui.strong(&option.title);
 							if let Some(description) = &option.description {
@@ -1799,14 +1816,21 @@ mod tests {
 				"clicking Remove image only opens confirmation"
 			);
 		}
-		assert!(editor.overlay_open());
+		assert!(editor.artwork_remove.is_some() && !editor.overlay_open());
 		let _ = step(&mut editor, &mut state, vec![]);
 		let (_, labels) = step(&mut editor, &mut state, vec![]);
 		for events in click(&labels, "Cancel") {
 			let (commands, _) = step(&mut editor, &mut state, events);
 			assert!(commands.is_empty());
 		}
-		assert!(!editor.overlay_open());
+		assert!(
+			editor.artwork_remove.is_none(),
+			"Cancel labels: {:?}",
+			labels
+				.iter()
+				.filter(|(t, _)| t == "Cancel" || t == "Delete image")
+				.collect::<Vec<_>>()
+		);
 
 		let (_, labels) = step(&mut editor, &mut state, vec![]);
 		for events in click(&labels, "Remove image") {

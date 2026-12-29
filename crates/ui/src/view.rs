@@ -41,7 +41,7 @@ impl MessagingUi {
 		let conversation = state
 			.channel(channel)
 			.map_or(fallback.as_str(), |c| c.name.as_str());
-		let mut confirm = dialog::Confirm::new(
+		let mut confirm = dialog::Confirm::with_action(
 			(
 				"delete-message",
 				state.generation,
@@ -54,9 +54,9 @@ impl MessagingUi {
 				"delete-message-confirm-body",
 				&[("conversation", conversation)],
 			),
+			self.language.text("delete-message-confirm-action"),
 		)
 		.danger()
-		.confirm_label(self.language.text("delete-message-confirm-action"))
 		.cancel_label(self.language.text("delete-message-keep-action"))
 		.enabled(allowed);
 		if !allowed {
@@ -451,7 +451,10 @@ impl MessagingUi {
 					ui.ctx().request_repaint();
 				}
 				Some(model::KeybindAction::ToggleSoundboard) => {
-					if state.soundboard_call_channel().is_some() {
+					if state.soundboard_call_channel().is_some()
+						&& !self.settings.open
+						&& ui.ctx().memory(|m| m.top_modal_layer().is_none())
+					{
 						self.soundboard_modal_open = !self.soundboard_modal_open;
 					}
 					ui.ctx().request_repaint();
@@ -477,7 +480,8 @@ impl MessagingUi {
 				commands.push(command);
 			}
 			self.screen.show(&ctx, state);
-			if self.user_action.is_some() || self.profile.open_user().is_some() {
+			if self.screen.open || self.user_action.is_some() || self.profile.open_user().is_some()
+			{
 				self.exit_voice_fullscreen();
 				ctx.request_repaint();
 			}
@@ -1368,16 +1372,6 @@ impl MessagingUi {
 					member_guide::show_inline(ui, state, &mut self.avatars, &mut commands);
 					return;
 				}
-				let (_, workspace_alpha) = design::destination_transition(
-					ui,
-					egui::Id::unique("workspace-destination"),
-					egui::Id::unique((
-						self.guild,
-						state.selected,
-						self.direct_requests_open(state),
-					)),
-				);
-				ui.multiply_opacity(workspace_alpha);
 				let message_surface =
 					design::section_surface(ui, background.chat, design::ImageSection::MessageList);
 				if design::has_section_background(ui)
@@ -2538,7 +2532,13 @@ impl MessagingUi {
 					}
 				}
 				Some(profiles::Action::RemoveFriend) => {
+					self.profile.close();
 					self.friend_removal = Some((state.generation, user.clone()));
+				}
+				Some(profiles::Action::RemoveFriendConfirmed(id)) => {
+					if let Some(command) = state.remove_friend(id) {
+						commands.push(command);
+					}
 				}
 				Some(profiles::Action::Menu(action)) => {
 					// Dispatched with the other user menus on the next frame.
@@ -2686,7 +2686,9 @@ impl MessagingUi {
 			) {
 			commands.push(command);
 		}
-		if let Some((generation, guild)) = self.boost_overview {
+		if state.mfa.pending.is_none()
+			&& let Some((generation, guild)) = self.boost_overview
+		{
 			if generation == state.generation
 				&& self.guild == Some(guild)
 				&& let Some(server) = state.guild(guild)
@@ -2696,185 +2698,105 @@ impl MessagingUi {
 					language.text("sidebar-server-boosts"),
 				)
 				.subtitle(server.name.clone())
-				.width(440.0)
+				.width(dialog::WIDTH_STANDARD)
 				.show(&ctx, |d| {
-					d.content(|ui| {
+					d.scroll(220.0, |ui| {
 						let colors = design::palette(ui);
-						let (_, grad_end, boost_text) = crate::panels::boost_accent(ui);
 						let goal = state.server_boost_goal(guild);
 						let count = state.server_boost_count(guild);
 						let tier = state.server_boost_tier(guild);
 
-						egui::Frame::new()
-							.fill(design::mix(colors.raised, grad_end, 0.05))
-							.stroke(egui::Stroke::new(
-								1.0,
-								design::mix(colors.border, grad_end, 0.35),
-							))
-							.corner_radius(10)
-							.inner_margin(14)
-							.show(ui, |ui| {
-								ui.set_width(ui.available_width());
-								ui.horizontal(|ui| {
-									ui.spacing_mut().item_spacing.x = 12.0;
-									let (emblem, _) = ui.allocate_exact_size(
-										egui::Vec2::splat(38.0),
-										egui::Sense::hover(),
-									);
-									ui.painter().circle_filled(
-										emblem.center(),
-										19.0,
-										grad_end.gamma_multiply(0.16),
-									);
-									crate::icons::paint(
-										ui.painter(),
-										crate::icons::Icon::Sparkle,
-										egui::Rect::from_center_size(
-											emblem.center(),
-											egui::Vec2::splat(20.0),
-										),
-										boost_text,
-									);
-									ui.vertical(|ui| {
-										ui.spacing_mut().item_spacing.y = 4.0;
-										if let Some(goal) = goal {
-											let summary = crate::panels::boost_goal_label(goal);
-											ui.label(
-												design::semibold(ui, &summary, 16.0)
-													.color(colors.text_strong),
-											);
-										} else if let Some(count) = count {
-											ui.label(
-												design::semibold(
-													ui,
-													crate::panels::boost_count_label(state, count),
-													16.0,
-												)
-												.color(colors.text_strong),
-											);
-										} else {
-											design::hint(ui, "sidebar-boost-unknown");
-										}
-										if let Some(tier) = tier {
-											let badge = crate::i18n::translate_args(
-												"sidebar-boost-tier",
-												&[("tier", &tier.to_string())],
-											);
-											egui::Frame::new()
-												.fill(if tier > 0 {
-													grad_end.gamma_multiply(0.16)
-												} else {
-													colors.base
-												})
-												.corner_radius(10)
-												.inner_margin(egui::Margin::symmetric(8, 2))
-												.show(ui, |ui| {
-													ui.label(
-														design::semibold(ui, &badge, 12.0).color(
-															if tier > 0 {
-																boost_text
-															} else {
-																colors.muted
-															},
-														),
-													);
-												});
-										}
-									});
-								});
+						ui.horizontal(|ui| {
+							ui.spacing_mut().item_spacing.x = 12.0;
+							crate::icons::inline(
+								ui,
+								crate::icons::Icon::Boost,
+								24.0,
+								colors.accent,
+							);
+							ui.vertical(|ui| {
+								ui.spacing_mut().item_spacing.y = 2.0;
 								if let Some(goal) = goal {
 									let summary = crate::panels::boost_goal_label(goal);
-									ui.add_space(10.0);
-									crate::panels::boost_goal_meter(ui, goal, &summary);
+									ui.label(
+										design::semibold(ui, &summary, design::FONT_TITLE)
+											.color(colors.text_strong),
+									);
+								} else if let Some(count) = count {
+									ui.label(
+										design::semibold(
+											ui,
+											crate::panels::boost_count_label(state, count),
+											design::FONT_TITLE,
+										)
+										.color(colors.text_strong),
+									);
+								} else {
+									design::hint(ui, "sidebar-boost-unknown");
+								}
+								if let Some(tier) = tier {
+									let badge = crate::i18n::translate_args(
+										"sidebar-boost-tier",
+										&[("tier", &tier.to_string())],
+									);
+									ui.label(
+										RichText::new(badge)
+											.size(design::FONT_CAPTION)
+											.color(colors.muted),
+									);
 								}
 							});
+						});
+						if let Some(goal) = goal {
+							let summary = crate::panels::boost_goal_label(goal);
+							ui.add_space(10.0);
+							crate::panels::boost_goal_meter(ui, goal, &summary);
+						}
 
 						if let Some(tier) = tier {
-							ui.add_space(10.0);
-							let gap = 8.0;
-							let avail = ui.available_width();
-							let stacked = avail < 280.0;
-							let tile_width = if stacked {
-								avail.max(60.0)
-							} else {
-								((avail - gap * 2.0) / 3.0).max(80.0)
-							};
-							let render_tiles = |ui: &mut egui::Ui| {
-								for (level, required) in [(1u8, 2u8), (2, 7), (3, 14)] {
-									let unlocked = tier >= level;
-									let fill = if unlocked {
-										design::mix(colors.raised, grad_end, 0.08)
-									} else {
-										colors.sidebar
-									};
-									let stroke = if unlocked {
-										design::mix(colors.border, grad_end, 0.45)
-									} else {
-										colors.border.gamma_multiply(0.65)
-									};
-									egui::Frame::new()
-										.fill(fill)
-										.stroke(egui::Stroke::new(1.0, stroke))
-										.corner_radius(8)
-										.inner_margin(10)
-										.show(ui, |ui| {
-											ui.set_width((tile_width - 22.0).max(40.0));
-											ui.vertical(|ui| {
-												ui.spacing_mut().item_spacing.y = 3.0;
-												ui.horizontal(|ui| {
-													ui.label(
-														design::semibold(
-															ui,
-															format!("LVL {level}"),
-															12.5,
-														)
-														.color(if unlocked {
-															boost_text
-														} else {
-															colors.muted
-														}),
-													);
-													if unlocked {
-														ui.with_layout(
-															egui::Layout::right_to_left(
-																egui::Align::Center,
-															),
-															|ui| {
-																crate::icons::inline(
-																	ui,
-																	crate::icons::Icon::Check,
-																	13.0,
-																	boost_text,
-																);
-															},
-														);
-													}
-												});
-												ui.label(
-													RichText::new(format!("{required} boosts"))
-														.size(12.0)
-														.color(if unlocked {
-															colors.text
-														} else {
-															colors.muted
-														}),
-												);
-											});
-										});
-								}
-							};
-							if stacked {
-								ui.vertical(|ui| {
-									ui.spacing_mut().item_spacing.y = gap;
-									render_tiles(ui);
-								});
-							} else {
+							design::divider(ui);
+							for (level, required) in [(1u8, 2u8), (2, 7), (3, 14)] {
+								let unlocked = tier >= level;
 								ui.horizontal(|ui| {
-									ui.spacing_mut().item_spacing.x = gap;
-									render_tiles(ui);
+									ui.spacing_mut().item_spacing.x = 8.0;
+									if unlocked {
+										crate::icons::inline(
+											ui,
+											crate::icons::Icon::Check,
+											14.0,
+											colors.positive,
+										);
+									} else {
+										ui.add_space(14.0);
+									}
+									ui.label(
+										design::semibold(
+											ui,
+											format!("Level {level}"),
+											design::FONT_BODY,
+										)
+										.color(if unlocked {
+											colors.text_strong
+										} else {
+											colors.muted
+										}),
+									);
+									ui.with_layout(
+										egui::Layout::right_to_left(egui::Align::Center),
+										|ui| {
+											ui.label(
+												RichText::new(format!("{required} boosts"))
+													.font(design::numeric_font(
+														design::FONT_CAPTION,
+													))
+													.color(colors.muted),
+											);
+										},
+									);
 								});
+								ui.add_space(4.0);
 							}
-							ui.add_space(8.0);
+							ui.add_space(6.0);
 							if let Some((next, required)) = next_boost_level(tier) {
 								ui.label(
 									RichText::new(crate::i18n::translate_args(
@@ -2884,7 +2806,7 @@ impl MessagingUi {
 											("count", &required.to_string()),
 										],
 									))
-									.size(12.5)
+									.size(design::FONT_CAPTION)
 									.color(colors.text),
 								);
 							} else if tier == 3 {
@@ -2892,30 +2814,20 @@ impl MessagingUi {
 							}
 						}
 
-						ui.add_space(8.0);
-						egui::Frame::new()
-							.fill(colors.base)
-							.corner_radius(8)
-							.inner_margin(10)
-							.show(ui, |ui| {
-								ui.set_width(ui.available_width());
-								ui.vertical(|ui| {
-									ui.spacing_mut().item_spacing.y = 4.0;
-									if goal.is_none() {
-										design::hint(
-											ui,
-											if !state.gateway_connected {
-												"sidebar-boost-goal-offline"
-											} else if state.freshness != model::Freshness::Fresh {
-												"sidebar-boost-goal-syncing"
-											} else {
-												"sidebar-boost-goal-unknown"
-											},
-										);
-									}
-									design::hint(ui, "sidebar-boost-level-allocation");
-								});
-							});
+						design::divider(ui);
+						if goal.is_none() {
+							design::hint(
+								ui,
+								if !state.gateway_connected {
+									"sidebar-boost-goal-offline"
+								} else if state.freshness != model::Freshness::Fresh {
+									"sidebar-boost-goal-syncing"
+								} else {
+									"sidebar-boost-goal-unknown"
+								},
+							);
+						}
+						design::hint(ui, "sidebar-boost-level-allocation");
 					});
 					d.footer(|ui| {
 						dialog::action(ui, "server-events-done", dialog::Action::Neutral).clicked()
@@ -2936,28 +2848,19 @@ impl MessagingUi {
 			self.apply_mod_view_intent(intent, state, &mut commands);
 			ctx.request_repaint();
 		}
-		self.show_force_sync(&ctx, state);
-		self.verification.show(&ctx, state);
+		let mfa_pending = state.mfa.pending.is_some();
+		if !mfa_pending {
+			self.show_force_sync(&ctx, state);
+			self.verification.show(&ctx, state);
+		}
 		self.mfa.show(&ctx, state, &mut commands);
-		// Discord's notice for a rate-limited send; the messages stay queued and go out on their own.
+		// Rate-limited send notice as a non-blocking warning toast instead of a modal.
 		if state.send_throttled {
-			let result = dialog::Dialog::new(
-				"send-throttled",
-				crate::i18n::translate("send-throttled-title"),
-			)
-			.subtitle(crate::i18n::translate("send-throttled-body"))
-			.width(400.0)
-			.show(&ctx, |d| {
-				let mut close = false;
-				d.footer(|ui| {
-					close = dialog::action(ui, "send-throttled-dismiss", dialog::Action::Primary)
-						.clicked();
-				});
-				close
-			});
-			if result.inner || result.close {
-				state.dismiss_send_throttle();
-			}
+			self.toasts.push(
+				design::Level::Warning,
+				crate::i18n::translate("send-throttled-body"),
+			);
+			state.dismiss_send_throttle();
 		}
 		self.onboarding
 			.show(&ctx, state, &mut self.avatars, &mut commands);
@@ -3088,9 +2991,9 @@ fn guild_banner_renders_taller_with_bottom_fade_and_unified_boost_card() {
 			banner: model::Patch::Value("a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4".into()),
 			boost_count: model::Patch::Value(8),
 			boost_tier: model::Patch::Value(2),
-			boost_progress_visible: model::Patch::Absent,
-			boost_tier_override: model::Patch::Absent,
-			boost_game_servers: model::Patch::Absent,
+			boost_progress_visible: model::Patch::Value(true),
+			boost_tier_override: model::Patch::Value(false),
+			boost_game_servers: model::Patch::Value(false),
 			features_mask: model::Patch::Absent,
 			default_message_notifications: model::Patch::Absent,
 			name: model::Patch::Absent,
@@ -3161,18 +3064,13 @@ fn guild_banner_renders_taller_with_bottom_fade_and_unified_boost_card() {
 	);
 	assert!(
 		labels.iter().any(|(text, _)| text == "Server Boosts"),
-		"expected Server Boosts title in sidebar card"
+		"expected Server Boosts title in sidebar strip"
 	);
 	assert!(
-		labels.iter().any(|(text, _)| text == "8"),
-		"expected compact boost count badge in sidebar card"
+		labels.iter().any(|(text, _)| text == "8/33"),
+		"expected compact boost goal count in sidebar strip: {labels:?}"
 	);
-	let expected_tier = crate::i18n::translate_args("sidebar-boost-tier", &[("tier", "2")]);
 	let old_hint = crate::i18n::translate_args("sidebar-boost-count", &[("count", "8")]);
-	assert!(
-		labels.iter().any(|(text, _)| text == &expected_tier),
-		"expected {expected_tier:?} label in sidebar card"
-	);
 	assert!(
 		!labels.iter().any(|(text, _)| text == &old_hint),
 		"old indented {old_hint:?} hint should no longer appear in the sidebar"
@@ -3185,10 +3083,15 @@ fn guild_banner_renders_taller_with_bottom_fade_and_unified_boost_card() {
 	for clipped in &modal_output.shapes {
 		inspect(&clipped.shape, &mut ignored, &mut modal_labels);
 	}
-	for tier_tag in ["LVL 1", "LVL 2", "LVL 3"] {
+	let expected_tier = crate::i18n::translate_args("sidebar-boost-tier", &[("tier", "2")]);
+	assert!(
+		modal_labels.iter().any(|(text, _)| text == &expected_tier),
+		"expected {expected_tier:?} label in Server Boosts overview modal"
+	);
+	for level_label in ["Level 1", "Level 2", "Level 3"] {
 		assert!(
-			modal_labels.iter().any(|(text, _)| text == tier_tag),
-			"expected {tier_tag} tile in Server Boosts overview modal"
+			modal_labels.iter().any(|(text, _)| text == level_label),
+			"expected {level_label} row in Server Boosts overview modal"
 		);
 	}
 }

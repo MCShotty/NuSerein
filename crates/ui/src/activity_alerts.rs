@@ -95,7 +95,7 @@ pub(super) fn show(
 	}
 	ui.menu_button("Review members", |ui| {
 		ui.set_max_width(310.0);
-		ui.weak("Choose a review filter. This alert does not identify which members match.");
+		ui.weak(crate::i18n::translate("activity-alerts-filter-hint"));
 		let mut choice = None;
 		if search {
 			for (label, filter) in [

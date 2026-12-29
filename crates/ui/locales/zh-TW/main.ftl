@@ -244,7 +244,7 @@ archives-active-threads = 活躍討論串
 # Context: show
 archives-show-active-threads-come-from-the-session-older-threads-load-25 = 活躍討論串來自本次工作階段；較舊的討論串每次載入 25 個。開啟只會載入訊息，不會加入。
 # Context: show
-archives-show-archives-active-threads = 封存中的活躍討論串
+archives-show-archives-active-threads = 活躍討論串
 # Context: show
 archives-show-archives-are-unavailable-while-disconnected-or-without-channel-access = 斷線或無頻道權限時無法使用封存。
 # Context: show
@@ -279,7 +279,7 @@ archives-thread-card-started-by = 發起人
 # Context: download_button
 attachments-download-button-a-download-is-already-active = 已有下載進行中
 # Context: download_button
-attachments-download-button-choose-where-to-save-this-file-up-to-100-mib = 選擇這個檔案的儲存位置 · 上限 100 MiB
+attachments-download-button-choose-where-to-save-this-file-up-to-100-mib = 選擇這個檔案的儲存位置 · 上限 100 MB
 # Context: download_button
 attachments-download-button-download = 下載
 # Context: download_button
@@ -756,7 +756,7 @@ design-account-row-with-remove-forget-this-account-on-this-device = 在這台裝
 # Context: color_edit
 design-color-edit-hex-color-rrggbb-click-to-type-or-paste = 十六進位色彩：#RRGGBB。點擊可輸入或貼上。
 # Context: save_bar
-design-save-bar-careful-you-have-unsaved-changes = 注意 — 你還有未儲存的變更！
+design-save-bar-careful-you-have-unsaved-changes = 有未儲存的變更
 design-save-bar-save-changes = 儲存變更
 design-save-bar-reset = 重設
 
@@ -1053,7 +1053,7 @@ fonts-show-none-installed = 這台系統上找不到已安裝的字型。
 # Context: show
 fonts-show-the-quick-brown-fox-jumps-over-the-lazy-dog-0123456789 = 靈巧的棕色狐狸躍過懶惰的狗。0123456789
 # Context: show
-fonts-show-ttf-or-otf-up-to-32-mib-saved-on-this = 這台裝置已安裝的字型，單一上限 32 MiB。會另存一份給 NuSerein 使用。程式碼仍用等寬字型。
+fonts-show-ttf-or-otf-up-to-32-mib-saved-on-this = 這台裝置已安裝的字型，單一上限 32 MB。會另存一份給 NuSerein 使用。程式碼仍用等寬字型。
 # Context: show
 fonts-show-typography = 文字排版
 
@@ -2828,7 +2828,7 @@ server-integrations-app-service = 服務
 # Context: app
 server-integrations-app-this-integration-is-no-longer-available = 此整合已無法使用。
 # Context: copy_button
-server-integrations-copy-button-copied = 已複製！
+server-integrations-copy-button-copied = 已複製
 # Context: copy_button
 server-integrations-copy-button-copy-webhook-url = 複製 Webhook URL
 # Context: editor
@@ -2984,7 +2984,7 @@ server-invite-uses-label-no-limit = 無上限
 # Context: show
 server-invites-show-active-invite-links = 使用中的邀請連結
 # Context: show
-server-invites-show-copied = 已複製！
+server-invites-show-copied = 已複製
 # Context: show
 server-invites-show-copy-invite-link = 複製邀請連結
 # Context: show
@@ -3078,9 +3078,9 @@ server-roles-display-second-gradient-color = 第二個漸層顏色
 # Context: display
 server-roles-display-this-is-how-members-with-this-role-appear = 擁有這個身分組的成員看起來會像這樣。
 # Context: display
-server-roles-display-upload-an-image-under-256-kib-or-choose-a-unicode = 上傳 256 KiB 以下的圖片，或選擇一個 Unicode 表情符號。建議至少 64×64 像素。
+server-roles-display-upload-an-image-under-256-kib-or-choose-a-unicode = 上傳 256 KB 以下的圖片，或選擇一個 Unicode 表情符號。建議至少 64×64 像素。
 # Context: editor
-server-roles-editor-back-to-roles = ← 返回身分組
+server-roles-editor-back-to-roles = 返回身分組
 # Context: editor
 server-roles-editor-choose-role = 選擇身分組
 # Context: editor
@@ -3145,7 +3145,7 @@ server-roles-members-search-members = 搜尋成員
 # Context: members
 server-roles-members-showing = 顯示中
 # Context: navigation
-server-roles-navigation-back = ←  返回
+server-roles-navigation-back = 返回
 # Context: navigation
 server-roles-navigation-create-role = 建立身分組
 # Context: permissions
@@ -3411,7 +3411,7 @@ server-stickers-show-description-optional = 描述（選填）
 # Context: show
 server-stickers-show-edit = 編輯
 # Context: show
-server-stickers-show-for-example = 例如：🐀
+server-stickers-show-for-example = 例如：:rat:
 # Context: show
 server-stickers-show-loading = 載入中…
 # Context: show
@@ -3507,7 +3507,7 @@ settings-activity-status-request-failed = 無法送出設定變更要求，請�
 # Context: activity_settings
 settings-activity-current-game = 目前的遊戲
 # Context: activity_settings
-settings-activity-now-playing = 正在玩！
+settings-activity-now-playing = 正在玩
 # Context: activity_settings
 settings-activity-stop-detecting-current = 不是這個遊戲？停止偵測它。
 # Context: activity_settings
@@ -3519,7 +3519,7 @@ settings-activity-turn-on-sharing = 請先開啟上方的「分享遊戲活動�
 # Context: activity_settings
 settings-activity-not-seeing-your-game = 看不到你的遊戲？
 # Context: activity_settings
-settings-activity-add-it = 自行加入！
+settings-activity-add-it = 自行加入
 # Context: activity_settings
 settings-activity-added-games = 已新增的遊戲
 # Context: activity_settings
@@ -3758,7 +3758,7 @@ theme-editor-cover-card-choose-cover = 選擇封面
 # Context: cover_card
 theme-editor-cover-card-custom-cover = 自訂封面
 # Context: cover_card
-theme-editor-cover-card-png-or-jpeg-up-to-2-mib-this-image-does = PNG 或 JPEG，上限 2 MiB。此圖不會改變聊天背景。
+theme-editor-cover-card-png-or-jpeg-up-to-2-mib-this-image-does = PNG 或 JPEG，上限 2 MB。此圖不會改變聊天背景。
 # Context: cover_card
 theme-editor-cover-card-remove = 移除
 # Context: cover_card
@@ -3784,7 +3784,7 @@ theme-editor-image-card-no-image-selected = 未選擇圖片
 # Context: image_card
 theme-editor-image-card-pixels = 像素
 # Context: image_card
-theme-editor-image-card-png-or-jpeg-up-to-2-mib = PNG 或 JPEG，上限 2 MiB
+theme-editor-image-card-png-or-jpeg-up-to-2-mib = PNG 或 JPEG，上限 2 MB
 # Context: image_card
 theme-editor-image-card-remove = 移除
 # Context: image_card
@@ -4003,7 +4003,7 @@ timeline-show-with-scroll-display-limited-copy-message-for-the-full-text = 顯�
 # Context: show_with_scroll
 timeline-show-with-scroll-edited = （已編輯）
 # Context: show_with_scroll
-timeline-show-with-scroll-forwarded = ↪ 已轉發
+timeline-show-with-scroll-forwarded = 已轉發
 # Context: show_with_scroll
 # Context: show_with_scroll
 timeline-show-with-scroll-history-is-not-available-yet-use-reload-to-try-again = 歷史訊息尚未可用。請用重新載入重試。
@@ -4016,7 +4016,7 @@ timeline-show-with-scroll-message-history-is-unavailable-with-current-permission
 # Context: show_with_scroll
 timeline-show-with-scroll-no-messages-yet-start-the-conversation-below = 還沒有訊息。從下方開始對話。
 # Context: show_with_scroll
-timeline-show-with-scroll-only-you-can-see-this = 只有你看得到這個  •
+timeline-show-with-scroll-only-you-can-see-this = 只有你看得到這個 ·
 # Context: show_with_scroll
 timeline-show-with-scroll-open-in-discord = 在 Discord 開啟
 # Context: show_with_scroll
@@ -4500,7 +4500,7 @@ pending-status-sending = 傳送中…
 pending-status-unknown = 無法確認是否送達
 pending-status-not-sent = 未傳送
 pending-status-sent = 已傳送
-profiles-friend-action-remove = 朋友 ✓ · 點擊移除
+profiles-friend-action-remove = 朋友
 profiles-friend-action-accept = 接受朋友邀請
 profiles-friend-action-sent = 已送出朋友邀請
 profiles-friend-action-loading = 正在載入朋友關係…
@@ -5293,8 +5293,8 @@ attachments-viewer-loading-image = 載入圖片
 attachments-viewer-full-quality-unavailable = 無法獲得完整質量
 attachments-viewer-view-image = 看圖 { $name }
 attachments-viewer-enlarge-image = 放大影像
-attachments-viewer-previous = 上一頁 (←)
-attachments-viewer-next = 下一頁 (→)
+attachments-viewer-previous = 上一頁
+attachments-viewer-next = 下一頁
 video-provider-fullscreen = 全螢幕
 video-provider-exit-fullscreen = 退出全螢幕
 conversation-unsupported-type = 不支援的訊息類型 { $kind } · 預覽不可用

@@ -977,8 +977,7 @@ fn select(
 				let mut job = egui::text::LayoutJob::default();
 				job.append(
 					&format!(
-						"{}{}{}",
-						if selected { "✓  " } else { "" },
+						"{}{}",
 						option
 							.and_then(|o| o.emoji.as_ref())
 							.filter(|e| e.id.is_none())
@@ -1009,13 +1008,19 @@ fn select(
 					.and_then(|option| option.emoji.as_ref())
 					.and_then(|emoji| emoji.id)
 					.and_then(|id| avatars.custom_image(ui.ctx(), id, 24.0, state.demo));
+				let check = selected
+					.then(|| crate::icons::atom(crate::icons::Icon::Check, 14.0, colors.accent));
 				// Options read as a left-aligned list, not a stack of raised buttons; the trailing
 				// grow atom keeps the label at the leading edge of the full-width row.
-				let button = if let Some(image) = image {
-					egui::Button::new((image, job, egui::Atom::grow()))
-						.image_tint_follows_text_color(false)
-				} else {
-					egui::Button::new((job, egui::Atom::grow()))
+				let button = match (check, image) {
+					(Some(check), Some(image)) => {
+						egui::Button::new((check, image, job, egui::Atom::grow()))
+							.image_tint_follows_text_color(false)
+					}
+					(Some(check), None) => egui::Button::new((check, job, egui::Atom::grow())),
+					(None, Some(image)) => egui::Button::new((image, job, egui::Atom::grow()))
+						.image_tint_follows_text_color(false),
+					(None, None) => egui::Button::new((job, egui::Atom::grow())),
 				};
 				if ui
 					.add_enabled(

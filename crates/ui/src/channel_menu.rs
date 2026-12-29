@@ -880,7 +880,7 @@ impl ChannelMenu {
 						egui::Frame::popup(ui.style())
 							.inner_margin(12)
 							.show(ui, |ui| {
-								ui.set_max_width(300.0);
+								ui.set_max_width(design::clamped_popup_width(ctx, 300.0));
 								crate::browse_channels::preference_feedback(
 									ui,
 									state,
@@ -1266,22 +1266,17 @@ impl ChannelMenu {
 			dialog.discard = true;
 			dismiss = false;
 		}
-		if dialog.discard {
-			match dialog::Confirm::new(
-				"discard-channel-settings",
-				"channel-menu-discard-title",
-				"channel-menu-discard-message",
-			)
-			.danger()
-			.confirm_label("channel-menu-discard-confirm")
-			.cancel_label("channel-menu-discard-keep")
-			.enabled(!state.server_admin.saving)
-			.show(ctx)
-			{
-				Some(dialog::Choice::Confirmed) => dismiss = true,
-				Some(dialog::Choice::Cancelled) => dialog.discard = false,
-				None => {}
-			}
+		let confirmed_discard = ctx
+			.data_mut(|data| {
+				data.remove_temp::<bool>(egui::Id::unique((
+					"channel-settings-discard",
+					dialog.channel,
+				)))
+			})
+			.unwrap_or(false);
+		if confirmed_discard {
+			dismiss = true;
+			dialog.discard = false;
 		}
 		if delete_requested {
 			self.requested = Some((dialog.channel, Intent::Dialog(Kind::Delete)));
@@ -1460,7 +1455,15 @@ impl Dialog {
 				ui.spacing_mut().item_spacing = egui::vec2(10.0, 4.0);
 				ui.horizontal_wrapped(|ui| {
 					for (kind, label, _) in create_choices {
-						ui.radio_value(&mut self.create_kind, kind, crate::i18n::translate(label));
+						if design::choice_chip(
+							ui,
+							self.create_kind == kind,
+							&crate::i18n::translate(label),
+						)
+						.clicked()
+						{
+							self.create_kind = kind;
+						}
 					}
 				});
 				if let Some((_, _, description)) = create_choices
@@ -1718,12 +1721,19 @@ impl Dialog {
 					}
 				});
 			dialog::label(ui, "channel-voice-video-quality");
-			ui.radio_value(
-				&mut voice.video_quality,
-				1,
-				crate::i18n::translate("channel-voice-automatic"),
-			);
-			ui.radio_value(&mut voice.video_quality, 2, "720p");
+			if design::radio_row(
+				ui,
+				voice.video_quality == 1,
+				&crate::i18n::translate("channel-voice-automatic"),
+				None,
+			)
+			.clicked()
+			{
+				voice.video_quality = 1;
+			}
+			if design::radio_row(ui, voice.video_quality == 2, "720p", None).clicked() {
+				voice.video_quality = 2;
+			}
 		}
 		if self.kind == Kind::Edit
 			&& let Some(channel) = channel
@@ -1975,7 +1985,7 @@ impl Dialog {
 		let unsaved = self.loaded && self.draft != self.before;
 		let mut delete = false;
 		let close = dialog::SettingsShell::new(("channel-settings", generation))
-			.save_bar(unsaved || self.submitted && pending)
+			.save_bar(unsaved || self.discard || self.submitted && pending)
 			.show(ctx, |ui, region| match region {
 				dialog::ShellRegion::Navigation { compact } => {
 					delete |= self.navigation(
@@ -1988,9 +1998,36 @@ impl Dialog {
 					);
 				}
 				dialog::ShellRegion::SaveBar => {
-					dialog::save_bar_frame(ctx).show(ui, |ui| {
-						self.save_bar(ui, state, commands, gate);
-					});
+					if self.discard {
+						dialog::save_bar_frame(ctx).show(ui, |ui| {
+							if let Some(confirmed) = crate::server_settings::inline_confirm_gated(
+								ui,
+								!state.server_admin.saving,
+								"channel-menu-discard-message",
+								"channel-menu-discard-confirm",
+								"channel-menu-discard-keep",
+								true,
+							) {
+								if confirmed {
+									ctx.data_mut(|data| {
+										data.insert_temp(
+											egui::Id::unique((
+												"channel-settings-discard",
+												self.channel,
+											)),
+											true,
+										);
+									});
+								} else {
+									self.discard = false;
+								}
+							}
+						});
+					} else {
+						dialog::save_bar_frame(ctx).show(ui, |ui| {
+							self.save_bar(ui, state, commands, gate);
+						});
+					}
 				}
 				dialog::ShellRegion::Body => {
 					let mut body = |this: &mut Self, ui: &mut egui::Ui| {
@@ -2069,7 +2106,7 @@ impl Dialog {
 	) {
 		match self.page {
 			Page::Permissions => {
-				design::page_title(ui, "server-roles-editor-permissions");
+				design::page_header(ui, "server-roles-editor-permissions", None, |_| {});
 				self.permissions
 					.show(ui, state, channel, &mut self.draft.overwrites, commands);
 			}
@@ -2081,7 +2118,7 @@ impl Dialog {
 					.show(ui, state, self.guild, avatars, commands);
 			}
 			Page::Overview => {
-				design::page_title(ui, "channel-menu-editor-overview");
+				design::page_header(ui, "channel-menu-editor-overview", None, |_| {});
 				ui.add_enabled_ui(can_delete, |ui| {
 					self.overview(ui, state, Some(channel));
 					if matches!(channel.kind, 15 | 16) {
@@ -2303,6 +2340,7 @@ mod tests {
 		prefs: ChannelPreferences,
 		commands: Vec<Command>,
 		copied: Vec<String>,
+		allow_radios: Vec<(String, Rect)>,
 		width: f32,
 	}
 	impl Harness {
@@ -2342,6 +2380,28 @@ mod tests {
 			let mut text = vec![];
 			for shape in &output.shapes {
 				labels(&shape.shape, &mut text);
+			}
+			self.allow_radios.clear();
+			let allow_prefix = format!(
+				"{} ",
+				crate::i18n::translate("channel-permissions-add-allow")
+			);
+			if let Some(update) = &output.platform_output.accesskit_update {
+				for (_, node) in &update.nodes {
+					if node.role() == egui::Role::RadioButton
+						&& let Some(label) = node.label()
+						&& label.starts_with(&allow_prefix)
+						&& let Some(bounds) = node.bounds()
+					{
+						self.allow_radios.push((
+							label.to_owned(),
+							Rect::from_min_max(
+								Pos2::new(bounds.x0 as f32, bounds.y0 as f32),
+								Pos2::new(bounds.x1 as f32, bounds.y1 as f32),
+							),
+						));
+					}
+				}
 			}
 			for command in &output.platform_output.commands {
 				if let egui::OutputCommand::CopyText(value) = command {
@@ -2467,6 +2527,7 @@ mod tests {
 			prefs: Default::default(),
 			commands: vec![],
 			copied: vec![],
+			allow_radios: vec![],
 			width: 1000.0,
 		};
 		h.menu.generation = h.state.generation;
@@ -2554,10 +2615,16 @@ mod tests {
 				forum: Default::default(),
 			};
 			let text = frame(&ctx, &mut dialog, &state, &channel, vec![]);
-			assert!(!text.iter().any(|(text, _)| text
-				== &crate::i18n::translate("channel-menu-overview-topic").to_uppercase()));
-			assert!(text.iter().any(|(text, _)| text
-				== &crate::i18n::translate("channel-menu-overview-slowmode").to_uppercase()));
+			assert!(
+				!text
+					.iter()
+					.any(|(text, _)| text == &crate::i18n::translate("channel-menu-overview-topic"))
+			);
+			assert!(
+				text.iter()
+					.any(|(text, _)| text
+						== &crate::i18n::translate("channel-menu-overview-slowmode"))
+			);
 			let switch = text
 				.iter()
 				.find(|(text, _)| {
@@ -2642,6 +2709,7 @@ mod tests {
 				prefs: Default::default(),
 				commands: vec![],
 				copied: vec![],
+				allow_radios: vec![],
 				width,
 			};
 			h.menu.generation = h.state.generation;
@@ -2761,6 +2829,7 @@ mod tests {
 		use model::server_integrations::Snapshot;
 		for width in [1280.0, 1120.0, 760.0, 640.0] {
 			let ctx = egui::Context::default();
+			ctx.enable_accesskit();
 			design::apply(&ctx);
 			let mut state = test_support::chat_demo_state();
 			let mut permissions = test_support::permission_snapshot(&state);
@@ -2774,6 +2843,7 @@ mod tests {
 				prefs: Default::default(),
 				commands: vec![],
 				copied: vec![],
+				allow_radios: vec![],
 				width,
 			};
 			h.menu.generation = h.state.generation;
@@ -2840,18 +2910,15 @@ mod tests {
 						}),
 					});
 				}
-				let (rect, delete, text) = measure(&mut h);
+				let (rect, delete, _) = measure(&mut h);
 				if page == "Permissions" {
-					let toggles = |text: &[(String, Rect)]| {
-						text.iter()
-							.filter(|(s, _)| s == "\u{2713}")
-							.map(|(_, r)| r.right())
-							.collect::<Vec<f32>>()
+					let toggles = |radios: &[(String, Rect)]| {
+						radios.iter().map(|(_, r)| r.right()).collect::<Vec<f32>>()
 					};
-					let mut rights = toggles(&text);
+					let mut rights = toggles(&h.allow_radios);
 					// Scroll the page so rows further down the list are measured too.
 					for _ in 0..4 {
-						let (_, text) = h.frame(
+						let _ = h.frame(
 							&ctx,
 							vec![
 								Event::PointerMoved(rect.center()),
@@ -2864,7 +2931,7 @@ mod tests {
 								},
 							],
 						);
-						rights.extend(toggles(&text));
+						rights.extend(toggles(&h.allow_radios));
 					}
 					assert!(rights.len() > 6, "width {width}: {rights:?}");
 					assert!(
@@ -3003,7 +3070,13 @@ mod tests {
 			);
 			let (_, _, text) = measure(&mut h);
 			assert!(h.menu.dialog.as_ref().is_some_and(|d| d.discard));
-			assert!(has(&text, &crate::i18n::translate("channel-menu-discard-title")).is_some());
+			assert!(
+				has(
+					&text,
+					&crate::i18n::translate("channel-menu-discard-message")
+				)
+				.is_some()
+			);
 		}
 	}
 
@@ -3039,6 +3112,7 @@ mod tests {
 				prefs: Default::default(),
 				commands: vec![],
 				copied: vec![],
+				allow_radios: vec![],
 				width,
 			};
 			let (row, _) = h.frame(&ctx, vec![]);
@@ -3054,8 +3128,8 @@ mod tests {
 				PointerButton::Primary,
 			);
 			let (_, text) = h.frame(&ctx, vec![]);
-			assert!(text.iter().any(|(s, _)| s == "CHANNEL NAME"));
-			assert!(!text.iter().any(|(s, _)| s == "CATEGORY NAME"));
+			assert!(text.iter().any(|(s, _)| s == "Channel name"));
+			assert!(!text.iter().any(|(s, _)| s == "Category name"));
 			let viewport = Rect::from_min_size(Pos2::ZERO, egui::vec2(width, 760.0));
 			for choice in ["Text", "Voice", "Forum"] {
 				assert!(viewport.contains_rect(text.iter().find(|(s, _)| s == choice).unwrap().1));
@@ -3089,6 +3163,7 @@ mod tests {
 		use model::permissions as p;
 		for (kind, width) in [(4, 1120.0), (0, 720.0), (2, 1120.0)] {
 			let ctx = egui::Context::default();
+			ctx.enable_accesskit();
 			design::apply(&ctx);
 			let mut state = test_support::chat_demo_state();
 			state
@@ -3108,6 +3183,7 @@ mod tests {
 				prefs: Default::default(),
 				commands: vec![],
 				copied: vec![],
+				allow_radios: vec![],
 				width,
 			};
 			let (row, _) = h.frame(&ctx, vec![]);
@@ -3181,16 +3257,28 @@ mod tests {
 					.center(),
 				PointerButton::Primary,
 			);
-			let (_, text) = h.frame(&ctx, vec![]);
-			h.click(
+			let _ = h.frame(
 				&ctx,
-				text.iter()
-					.find(|(s, _)| s == "\u{2713}")
-					.unwrap()
-					.1
-					.center(),
-				PointerButton::Primary,
+				vec![
+					Event::PointerMoved(egui::pos2(width / 2.0, 420.0)),
+					Event::MouseWheel {
+						phase: egui::TouchPhase::Move,
+						source: egui::MouseWheelSource::Unknown,
+						unit: egui::MouseWheelUnit::Point,
+						delta: egui::vec2(0.0, -240.0),
+						modifiers: Modifiers::NONE,
+					},
+				],
 			);
+			let _ = h.frame(&ctx, vec![]);
+			let allow = h
+				.allow_radios
+				.iter()
+				.find(|(label, _)| label.contains("View Channel"))
+				.unwrap()
+				.1
+				.center();
+			h.click(&ctx, allow, PointerButton::Primary);
 			let (_, text) = h.frame(&ctx, vec![]);
 			let save = text
 				.iter()
@@ -3210,10 +3298,15 @@ mod tests {
 				panic!("save must issue an edit")
 			};
 			assert_eq!(sent_before, before);
-			assert!(after.overwrites.contains(&p::Overwrite {
-				allow: preserved.allow | p::VIEW_CHANNEL,
-				..preserved
-			}));
+			assert!(
+				after.overwrites.contains(&p::Overwrite {
+					allow: preserved.allow | p::VIEW_CHANNEL,
+					..preserved
+				}),
+				"kind={kind} width={width} allow_pos={allow:?} after={:?} preserved={preserved:?} radios={:?}",
+				after.overwrites,
+				h.allow_radios,
+			);
 			assert!(
 				after.overwrites.iter().any(|o| o.id == guild
 					&& o.kind == 0 && o.deny & p::VIEW_CHANNEL != 0
@@ -3259,6 +3352,7 @@ mod tests {
 			prefs: Default::default(),
 			commands: vec![],
 			copied: vec![],
+			allow_radios: vec![],
 			width: 1000.0,
 		};
 		let (source, _) = h.frame(&ctx, vec![]);
@@ -3307,6 +3401,7 @@ mod tests {
 			},
 			commands: vec![],
 			copied: vec![],
+			allow_radios: vec![],
 			width: 320.0,
 		};
 		let (source, _) = h.frame(&ctx, vec![]);
@@ -3359,6 +3454,7 @@ mod tests {
 					prefs: ChannelPreferences::default(),
 					commands: vec![],
 					copied: vec![],
+					allow_radios: vec![],
 					width: 320.0,
 				};
 				let (row, _) = h.frame(&ctx, vec![]);

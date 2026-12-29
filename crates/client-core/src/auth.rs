@@ -51,18 +51,26 @@ impl Failure {
 	}
 	pub fn label(self) -> &'static str {
 		match self {
-			Self::Expired => "Session expired · reconnect explicitly; drafts remain in RAM",
-			Self::Challenged => "Security challenge · unsupported here; connection stopped",
+			Self::Expired => "Session expired. Sign in again; your unsent drafts are still open.",
+			Self::Challenged => {
+				"Security challenge required. Complete it in Discord; connection stopped."
+			}
 			Self::Forbidden => "Permission denied",
-			Self::RateLimited => "Rate limited · wait before retrying",
-			Self::Network => "Connection failed",
-			Self::Busy => "Operation busy · try again shortly",
-			Self::ResponseLimit => "Response exceeds this operation’s safe limit",
-			Self::Ambiguous => "Outcome unknown · check the official client before retrying",
-			Self::Protocol => "Unsupported service response",
+			Self::RateLimited => "Too many requests. Wait a moment and try again.",
+			Self::Network => "Could not reach Discord. Check your connection and try again.",
+			Self::Busy => "Another action is still in progress. Wait a moment and try again.",
+			Self::ResponseLimit => "Response was too large to load safely.",
+			Self::Ambiguous => "Outcome unknown. Check Discord before trying again.",
+			Self::Protocol => {
+				"Discord returned an unexpected response. Try reloading or updating NuSerein."
+			}
 			Self::ProtocolAt(stage) | Self::CapacityAt(stage) => stage,
-			Self::Capacity => "Safe capacity exceeded · connection stopped",
-			Self::InvalidCredential => "Invalid session input or bot account rejected",
+			Self::Capacity => {
+				"Connection paused because this session exceeded NuSerein’s memory limit. Reload or clear cached data to reconnect."
+			}
+			Self::InvalidCredential => {
+				"Invalid login token or bot account. Sign in with a regular Discord account."
+			}
 		}
 	}
 	pub fn ends_session(self) -> bool {

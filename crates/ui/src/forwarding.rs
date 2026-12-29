@@ -81,11 +81,16 @@ impl ForwardDialog {
 			"forward-message",
 			crate::i18n::translate("forwarding-show-forward-to"),
 		)
-		.subtitle(crate::i18n::translate(
-			"forwarding-show-select-where-you-want-to-share-this-message",
-		))
 		.width(480.0)
 		.show(ctx, |d| {
+			let budget = (d.available_height() - 280.0).clamp(120.0, 520.0);
+			let lower_needed = if submitted || self.error.is_some() {
+				200.0
+			} else {
+				120.0
+			};
+			let lower_max = (budget * 0.45).min(lower_needed).max(64.0);
+			let dest_max = (budget - lower_max).clamp(56.0, 280.0);
 			d.content(|ui| {
 				let input = design::input(
 					ui,
@@ -110,8 +115,10 @@ impl ForwardDialog {
 			});
 			d.content(|ui| {
 				egui::ScrollArea::vertical()
-					.max_height((ctx.content_rect().height() - 340.0).clamp(80.0, 280.0))
+					.id_salt("forward-destinations")
+					.max_height(dest_max)
 					.auto_shrink([false, true])
+					.animated(false)
 					.show(ui, |ui| {
 						let colors = design::palette(ui);
 						let now = ui.input(|input| input.time);
@@ -209,81 +216,93 @@ impl ForwardDialog {
 			d.content(|ui| {
 				crate::design::card_divider(ui);
 				ui.add_space(2.0);
-				if let Some(source) = state.timeline.get(message) {
-					if !self
-						.restricted
-						.show(ui, state, crate::restricted::Key::message(source))
-					{
-						return;
-					}
-					let preview: String = if source.content.contains("||") {
-						"[Spoiler hidden]".into()
-					} else {
-						source
-							.content
-							.chars()
-							.take(240)
-							.map(|c| if c.is_whitespace() { ' ' } else { c })
-							.collect()
-					};
-					if preview.is_empty() {
-						ui.label(crate::i18n::translate(
-							"forwarding-show-attachment-or-embedded-content",
-						));
-					} else {
-						ui.label(&preview);
-					}
-				} else {
-					ui.label(crate::i18n::translate(
-						"forwarding-show-source-message-is-no-longer-available",
-					));
-				}
-				ui.add_space(8.0);
-				ui.add_enabled_ui(!submitted, |ui| {
-					design::input(
-						ui,
-						egui::TextEdit::singleline(&mut self.note)
-							.align(egui::Align2::LEFT_CENTER)
-							.hint_text(crate::i18n::translate(
-								"forwarding-show-add-an-optional-message",
-							))
-							.char_limit(
-								state.content_limit() + model::message_options::PREFIX_ALLOWANCE,
-							)
-							.desired_width(f32::INFINITY),
-					)
-				});
-				if let Some(error) = self.error {
-					design::notice(ui, design::Level::Error, error);
-				}
-				if submitted {
-					for target in &self.targets {
-						let pending: Vec<_> = self
-							.sent
-							.iter()
-							.filter(|(id, _)| id == target)
-							.filter_map(|(_, nonce)| {
-								state.pending.iter().find(|p| &p.nonce == nonce)
-							})
-							.collect();
-						let status = crate::i18n::translate_if_key(
-							if pending.iter().any(|p| p.delivery == Delivery::Ambiguous) {
-								"forwarding-show-outcome-unknown-check-the-destination-before-resending"
-							} else if pending.iter().any(|p| p.delivery == Delivery::Rejected) {
-								"forwarding-show-a-message-failed-check-the-destination"
-							} else if pending.is_empty() {
-								"forwarding-show-sent"
+				egui::ScrollArea::vertical()
+					.id_salt("forward-details")
+					.max_height(lower_max)
+					.auto_shrink([false, true])
+					.animated(false)
+					.show(ui, |ui| {
+						if let Some(source) = state.timeline.get(message) {
+							if !self.restricted.show(
+								ui,
+								state,
+								crate::restricted::Key::message(source),
+							) {
+								return;
+							}
+							let preview: String = if source.content.contains("||") {
+								"[Spoiler hidden]".into()
 							} else {
-								"forwarding-show-sending"
-							},
-						);
-						let conversation = state.channel(*target).map_or_else(
-							|| crate::i18n::translate("forwarding-show-conversation"),
-							|c| c.name.clone(),
-						);
-						ui.label(format!("{conversation}: {status}"));
-					}
-				}
+								source
+									.content
+									.chars()
+									.take(240)
+									.map(|c| if c.is_whitespace() { ' ' } else { c })
+									.collect()
+							};
+							if preview.is_empty() {
+								ui.label(crate::i18n::translate(
+									"forwarding-show-attachment-or-embedded-content",
+								));
+							} else {
+								ui.label(&preview);
+							}
+						} else {
+							ui.label(crate::i18n::translate(
+								"forwarding-show-source-message-is-no-longer-available",
+							));
+						}
+						ui.add_space(8.0);
+						ui.add_enabled_ui(!submitted, |ui| {
+							design::input(
+								ui,
+								egui::TextEdit::singleline(&mut self.note)
+									.align(egui::Align2::LEFT_CENTER)
+									.hint_text(crate::i18n::translate(
+										"forwarding-show-add-an-optional-message",
+									))
+									.char_limit(
+										state.content_limit()
+											+ model::message_options::PREFIX_ALLOWANCE,
+									)
+									.desired_width(f32::INFINITY),
+							)
+						});
+						if let Some(error) = self.error {
+							design::notice(ui, design::Level::Error, error);
+						}
+						if submitted {
+							for target in &self.targets {
+								let pending: Vec<_> = self
+									.sent
+									.iter()
+									.filter(|(id, _)| id == target)
+									.filter_map(|(_, nonce)| {
+										state.pending.iter().find(|p| &p.nonce == nonce)
+									})
+									.collect();
+								let status = crate::i18n::translate_if_key(
+									if pending.iter().any(|p| p.delivery == Delivery::Ambiguous) {
+										"forwarding-show-outcome-unknown-check-the-destination-before-resending"
+									} else if pending
+										.iter()
+										.any(|p| p.delivery == Delivery::Rejected)
+									{
+										"forwarding-show-a-message-failed-check-the-destination"
+									} else if pending.is_empty() {
+										"forwarding-show-sent"
+									} else {
+										"forwarding-show-sending"
+									},
+								);
+								let conversation = state.channel(*target).map_or_else(
+									|| crate::i18n::translate("forwarding-show-conversation"),
+									|c| c.name.clone(),
+								);
+								ui.label(format!("{conversation}: {status}"));
+							}
+						}
+					});
 			});
 			d.footer(|ui| {
 				if !submitted {

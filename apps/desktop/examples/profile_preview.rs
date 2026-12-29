@@ -32,6 +32,7 @@ struct Preview {
 	metrics: Option<NativeMetrics>,
 	timeline_churn: bool,
 	call_soundboard: bool,
+	switcher_stage: u8,
 	smoke: bool,
 	messaging: ui::MessagingUi,
 	state: client_core::State,
@@ -56,6 +57,27 @@ impl eframe::App for Preview {
 		if !self.interactive && self.scroll.is_none() {
 			// A screenshot has no operator: the Xvfb pointer must not open hover tools.
 			raw_input.events.push(egui::Event::PointerGone);
+		}
+		// Trigger on the next real input hook after frame 0 so layout-settle discard passes cannot skip it.
+		if self.switcher_stage > 0 && self.frames >= 1 && self.switcher_stage < 3 {
+			raw_input
+				.events
+				.retain(|e| !matches!(e, egui::Event::WindowFocused(_)));
+			raw_input.focused = true;
+			let mods = egui::Modifiers {
+				ctrl: true,
+				command: true,
+				..Default::default()
+			};
+			raw_input.events.push(egui::Event::WindowFocused(true));
+			raw_input.events.push(egui::Event::Key {
+				key: egui::Key::K,
+				physical_key: Some(egui::Key::K),
+				pressed: self.switcher_stage == 1,
+				repeat: false,
+				modifiers: mods,
+			});
+			self.switcher_stage += 1;
 		}
 		if let Some((distance, at)) = self.scroll.filter(|_| (1..=3).contains(&self.frames)) {
 			raw_input.events.push(egui::Event::PointerMoved(at));
@@ -304,6 +326,33 @@ impl eframe::App for Preview {
 						)),
 					},
 				),
+				client_core::Command::Archives {
+					parent,
+					guild,
+					kind,
+					request,
+					..
+				} => client_core::Event::Archives {
+					parent,
+					request,
+					result: Ok(synthetic_archives_page(&self.state, parent, guild, kind)),
+				},
+				client_core::Command::Search {
+					channel,
+					guild,
+					request,
+					sort,
+					..
+				} => client_core::Event::Search {
+					channel,
+					request,
+					result: Ok(client_core::search::Outcome::Page(synthetic_search_page(
+						&self.state,
+						channel,
+						guild,
+						sort,
+					))),
+				},
 				_ => continue,
 			};
 			self.state.apply(client_core::Envelope {
@@ -1196,6 +1245,201 @@ fn prime_mfa(state: &mut client_core::State) -> client_core::mfa::Target {
 	target
 }
 
+fn prime_threads(state: &mut client_core::State) {
+	state.gateway_connected = true;
+	state.auth = client_core::auth::AuthState::Authenticated;
+	let Some(base) = state.channel(model::Id(28)).cloned() else {
+		return;
+	};
+	for (id, name, last_message, message_count) in [
+		(281, "Release checklist", 1_562_073_400_000_000_000, 14),
+		(
+			282,
+			"Keyboard navigation notes",
+			1_562_073_100_000_000_000,
+			7,
+		),
+	] {
+		let mut thread = base.clone();
+		thread.id = model::Id(id);
+		thread.name = name.into();
+		thread.last_message = Some(model::Id(last_message));
+		thread.message_count = Some(message_count);
+		state.channels.push(thread);
+	}
+	state.invalidate_navigation();
+}
+
+fn synthetic_archives_page(
+	state: &client_core::State,
+	parent: model::Id,
+	guild: model::Id,
+	kind: model::archives::Kind,
+) -> model::archives::Page {
+	let Some(base) = state.channel(model::Id(28)).cloned() else {
+		return model::archives::Page {
+			threads: vec![],
+			next: None,
+		};
+	};
+	let thread_kind = if kind == model::archives::Kind::Public {
+		11
+	} else {
+		12
+	};
+	let threads = [
+		(903, "Autumn meetup planning", 1_559_000_000_000_000_000, 29),
+		(902, "Theme contrast review", 1_556_000_000_000_000_000, 18),
+		(
+			901,
+			"Older changelog discussion",
+			1_553_000_000_000_000_000,
+			42,
+		),
+	]
+	.into_iter()
+	.map(|(id, name, last_message, message_count)| {
+		let mut thread = base.clone();
+		thread.id = model::Id(id);
+		thread.guild = Some(guild);
+		thread.parent_id = Some(parent);
+		thread.kind = thread_kind;
+		thread.name = name.into();
+		thread.last_message = Some(model::Id(last_message));
+		thread.message_count = Some(message_count);
+		thread
+	})
+	.collect();
+	model::archives::Page {
+		threads,
+		next: None,
+	}
+}
+
+fn synthetic_search_page(
+	_state: &client_core::State,
+	channel: model::Id,
+	_guild: Option<model::Id>,
+	sort: model::SearchSort,
+) -> model::SearchPage {
+	let mut items = [
+		(
+			1_562_072_894_668_800_000,
+			"Avery (synthetic)",
+			1,
+			"The new build feels noticeably steadier on narrow windows.",
+		),
+		(
+			1_562_073_146_327_040_000,
+			"Robin (synthetic)",
+			2,
+			"Posted a quick build checklist before we tag tonight.",
+		),
+		(
+			1_562_073_397_985_280_000,
+			"Avery (synthetic)",
+			1,
+			"Confirmed the offline build passes without extra flags.",
+		),
+	];
+	match sort {
+		model::SearchSort::Oldest => items.sort_by_key(|(id, _, _, _)| *id),
+		model::SearchSort::Newest | model::SearchSort::Relevant => {
+			items.sort_by_key(|(id, _, _, _)| std::cmp::Reverse(*id));
+		}
+	}
+	let hits = items
+		.into_iter()
+		.map(|(id, author_name, author_id, excerpt)| {
+			let mut msg = test_support::message(id, channel);
+			msg.author = test_support::message(author_id, channel).author;
+			msg.author.name = author_name.into();
+			msg.author.primary_guild = None;
+			msg.author.cosmetics = None;
+			model::SearchHit {
+				id: msg.id,
+				channel,
+				author: msg.author,
+				mentions: vec![],
+				excerpt: excerpt.into(),
+				attachments: vec![],
+				embeds: vec![],
+				embeds_suppressed: false,
+				forwarded: false,
+				reactions: vec![],
+				sticker_items: vec![],
+				reply_to: None,
+				reply_deleted: false,
+				reply_preview: None,
+			}
+		})
+		.collect();
+	model::SearchPage {
+		hits,
+		total: 3,
+		partial: false,
+		pin_cursor: None,
+	}
+}
+
+fn prime_member_guide(state: &mut client_core::State) {
+	state.gateway_connected = true;
+	state.auth = client_core::auth::AuthState::Authenticated;
+	let own = state.user.as_ref().expect("synthetic account").id;
+	let channel =
+		|id, action, title: &str, description: &str| model::community_admin::GuideChannel {
+			channel: model::Id(id),
+			action,
+			title: title.into(),
+			description: description.into(),
+			emoji: Default::default(),
+			icon: None,
+		};
+	state.member_guide.guild = Some(model::Id(10));
+	state.member_guide.open = true;
+	state.member_guide.snapshot = Some(model::member_guide::Snapshot {
+		guild: model::Id(10),
+		user: own,
+		guide: model::community_admin::Guide {
+			enabled: true,
+			authors: vec![own, model::Id(2)],
+			message: "Welcome, [@username]!".into(),
+			actions: vec![
+				channel(
+					20,
+					1,
+					"Say hello in general",
+					"Introduce yourself and share what you are working on.",
+				),
+				channel(
+					21,
+					0,
+					"Check announcements",
+					"Read recent updates and release notes.",
+				),
+			],
+			resources: vec![
+				channel(
+					21,
+					0,
+					"Community guidelines",
+					"How we keep discussions thoughtful and helpful.",
+				),
+				channel(
+					26,
+					0,
+					"Ideas forum",
+					"Post proposals, mockups, and feature feedback.",
+				),
+			],
+			header: None,
+			header_available: false,
+		},
+		completed: vec![model::Id(20)],
+		header_known: false,
+	});
+}
+
 const PREVIEW_PAGES: &[&str] = &[
 	"profile",
 	"events",
@@ -1266,13 +1510,18 @@ const PREVIEW_PAGES: &[&str] = &[
 	"bookmarks",
 	"emoji",
 	"gif-favorites",
+	"threads",
+	"switcher",
+	"account-menu",
+	"search",
+	"member-guide",
 ];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let args: Vec<_> = std::env::args().skip(1).collect();
 	let value = |prefix: &str| args.iter().find_map(|arg| arg.strip_prefix(prefix));
 	if !args.iter().any(|arg| arg == "--demo") {
-		return Err("Usage: profile_preview --demo [--output=PATH.png | --smoke | --interactive] [--page=events|event-detail|event-edit|stage|stickers|slash-commands|slash-command-search|slash-command-options|profile|conversation|markdown|embeds|channel-links|channel-link-replies|profile-card|collectibles|member-tags|dm-tags|account|appearance|storage|voice|general|chat|language|keybinds|extensions|server|server-engagement|server-safety|server-emoji|server-stickers|server-members|server-roles|server-invites|server-integrations|server-audit-log|server-soundboard|server-automod|server-moderation|server-applications|server-access|server-bans|server-mfa|mod-view|force-sync|channels|channels-roles|inbox|bookmarks|screen-share|emoji|gif-favorites] [--screen-audio-controls] [--video-backend=ffmpeg] [--video-codec=h264|h265|av1] [--camera-resolution=480p|720p|1080p|1440p|4k|8k] [--camera-fps=15|30|60] [--command=help|weather] [--themes] [--extension=ID] [--thumbnail] [--voice-debug | --voice-connection] [--voice-channel-status] [--lavasr] [--width=1120] [--height=760] [--scroll=PIXELS] [--light] [--compact] [--inline-media] [--conversation-qol] [--reaction-history] [--metrics=PATH.json] [--timeline-churn] [--media-embeds] [--provider-embed] [--transparency=0..100]".into());
+		return Err("Usage: profile_preview --demo [--output=PATH.png | --smoke | --interactive] [--page=events|event-detail|event-edit|stage|stickers|slash-commands|slash-command-search|slash-command-options|profile|conversation|markdown|embeds|channel-links|channel-link-replies|profile-card|collectibles|member-tags|dm-tags|account|appearance|storage|voice|general|chat|language|keybinds|extensions|server|server-engagement|server-safety|server-emoji|server-stickers|server-members|server-roles|server-invites|server-integrations|server-audit-log|server-soundboard|server-automod|server-moderation|server-applications|server-access|server-bans|server-mfa|mod-view|force-sync|channels|channels-roles|inbox|bookmarks|screen-share|emoji|gif-favorites|threads|switcher|account-menu|search|member-guide] [--screen-audio-controls] [--video-backend=ffmpeg] [--video-codec=h264|h265|av1] [--camera-resolution=480p|720p|1080p|1440p|4k|8k] [--camera-fps=15|30|60] [--command=help|weather] [--themes] [--extension=ID] [--thumbnail] [--voice-debug | --voice-connection] [--voice-channel-status] [--lavasr] [--width=1120] [--height=760] [--scroll=PIXELS] [--light] [--compact] [--inline-media] [--conversation-qol] [--reaction-history] [--metrics=PATH.json] [--timeline-churn] [--media-embeds] [--provider-embed] [--transparency=0..100]".into());
 	}
 	if args.iter().any(|arg| arg == "--list-pages") {
 		println!(
@@ -1928,6 +2177,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 			} else if page == "inbox" || page == "bookmarks" {
 				prime_conversation(&mut state, false);
 				messaging.preview_inbox(&mut state, page == "bookmarks");
+			} else if page == "threads" {
+				prime_conversation(&mut state, false);
+				prime_threads(&mut state);
+				messaging.preview_threads(model::Id(20));
+			} else if page == "switcher" {
+				prime_conversation(&mut state, false);
+			} else if page == "account-menu" {
+				prime_conversation(&mut state, false);
+				prime_profile(&mut state);
+				messaging.adopt_account_presence(model::OwnPresence {
+					status: model::PresenceStatus::Online,
+					custom_status: "Working on quiet layouts".into(),
+					emoji: None,
+					expires_at_ms: None,
+				});
+				messaging.preview_account_menu(state.generation);
+			} else if page == "search" {
+				prime_conversation(&mut state, false);
+				state.gateway_connected = true;
+				state.auth = client_core::auth::AuthState::Authenticated;
+				messaging.preview_search("build");
+			} else if page == "member-guide" {
+				prime_conversation(&mut state, false);
+				prime_member_guide(&mut state);
 			} else if page == "force-sync" {
 				messaging.preview_force_sync();
 			} else if page == "mod-view" {
@@ -2125,6 +2398,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 				inbox_demo: inbox_demo::Store::default(),
 				mfa_fixture_target,
 				call_soundboard: page == "call-soundboard",
+				switcher_stage: u8::from(page == "switcher"),
 				timeline_churn: args.iter().any(|arg| arg == "--timeline-churn"),
 				interactive,
 				metrics: args

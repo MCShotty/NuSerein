@@ -327,6 +327,12 @@ pub const RADIUS_CONTROL: u8 = 8;
 pub const RADIUS_OVERLAY: u8 = 12;
 pub const RADIUS_MODAL: u8 = 16;
 
+/// Concentric corner radius for content nested inside a container with `outer` radius and `pad` inset.
+pub const fn inner_radius(outer: u8, pad: u8) -> u8 {
+	let r = outer.saturating_sub(pad);
+	if r < RADIUS_MICRO { RADIUS_MICRO } else { r }
+}
+
 impl Palette {
 	/// Whether this palette renders dark surfaces, independent of egui's light/dark toggle
 	/// (for example when a dark-only preset like Eclipse, Slate, or Nightfall is active).
@@ -1215,11 +1221,23 @@ pub fn semibold(ui: &egui::Ui, text: impl Into<String>, size: f32) -> RichText {
 pub fn medium(ui: &egui::Ui, text: impl Into<String>, size: f32) -> RichText {
 	RichText::new(text).font(FontId::new(size, medium_family(ui.ctx())))
 }
+/// Disciplined typography scale shared across chrome, settings, and chat.
+pub const FONT_CAPTION: f32 = 12.0;
+pub const FONT_BODY: f32 = 14.0;
+pub const FONT_CHAT: f32 = 15.0;
+pub const FONT_TITLE: f32 = 18.0;
+pub const FONT_PAGE_COMPACT: f32 = 20.0;
+pub const FONT_PAGE: f32 = 24.0;
 /// Regular detail and metadata stay quieter than the destination title or body.
-pub(crate) const METADATA_SIZE: f32 = 12.0;
-pub(crate) const WORKSPACE_TITLE_SIZE: f32 = 18.0;
+pub(crate) const METADATA_SIZE: f32 = FONT_CAPTION;
+pub(crate) const WORKSPACE_TITLE_SIZE: f32 = FONT_TITLE;
 pub(crate) const WORKSPACE_INSET: i8 = 16;
-pub(crate) const SETTINGS_CONTENT_WIDTH: f32 = 720.0;
+/// Unified content width across User, Server, and Channel Settings pages.
+pub const SETTINGS_CONTENT_WIDTH: f32 = 740.0;
+/// Unified right-aligned dropdown/combo width inside settings rows.
+pub const CONTROL_DROPDOWN_WIDTH: f32 = 220.0;
+/// Unified single-line control and navigation row baseline height.
+pub const ROW_HEIGHT: f32 = 34.0;
 pub(crate) const HEADING_GAP: f32 = 4.0;
 
 /// Primary titles in fixed-height navigation and call chrome.
@@ -1230,11 +1248,72 @@ pub(crate) fn workspace_title(ui: &egui::Ui, text: impl Into<String>) -> RichTex
 /// Headings for pages, dialogs and the sign-in surface. The compact role leaves
 /// space for the close control and long localized text without shrinking body copy.
 pub fn page_heading(ui: &egui::Ui, text: impl Into<String>, compact: bool) -> RichText {
-	semibold(ui, text, if compact { 20.0 } else { 24.0 }).color(palette(ui).text_strong)
+	semibold(
+		ui,
+		text,
+		if compact {
+			FONT_PAGE_COMPACT
+		} else {
+			FONT_PAGE
+		},
+	)
+	.color(palette(ui).text_strong)
 }
 
 pub fn supporting_text(ui: &egui::Ui, text: impl Into<String>) -> RichText {
-	RichText::new(text).size(14.0).color(palette(ui).muted)
+	supporting(ui, text)
+}
+
+/// Muted caption/metadata text (`12pt` regular).
+pub fn caption(ui: &egui::Ui, text: impl Into<String>) -> RichText {
+	RichText::new(text)
+		.size(FONT_CAPTION)
+		.color(palette(ui).muted)
+}
+
+/// Muted supporting body text (`14pt` regular).
+pub fn supporting(ui: &egui::Ui, text: impl Into<String>) -> RichText {
+	RichText::new(text).size(FONT_BODY).color(palette(ui).muted)
+}
+
+/// Primary row/control title (`15pt` medium strong).
+pub fn row_title(ui: &egui::Ui, text: impl Into<String>) -> RichText {
+	medium(ui, text, FONT_CHAT).color(palette(ui).text_strong)
+}
+
+/// Section heading (`18pt` semibold strong).
+pub fn section_title(ui: &egui::Ui, text: impl Into<String>) -> RichText {
+	semibold(ui, text, FONT_TITLE).color(palette(ui).text_strong)
+}
+
+/// Monospace font for aligned numeric readouts and metric columns.
+pub fn numeric_font(size: f32) -> FontId {
+	FontId::monospace(size)
+}
+
+/// Right-aligned fixed-width numeric cell so counts, sizes, and latencies line up.
+pub fn numeric_cell(
+	ui: &mut egui::Ui,
+	width: f32,
+	text: impl Into<String>,
+	color: Color32,
+) -> egui::Response {
+	let width = width.max(0.0);
+	let height = ROW_HEIGHT.min(ui.spacing().interact_size.y.max(20.0));
+	let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+	if width < 1.0 || !ui.is_rect_visible(rect) {
+		return response;
+	}
+	let text = text.into();
+	let mut job = egui::text::LayoutJob::simple_singleline(text, numeric_font(FONT_BODY), color);
+	job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+	let galley = ui.painter().layout_job(job);
+	let pos = egui::pos2(
+		(rect.right() - galley.size().x).max(rect.left()),
+		rect.center().y - galley.size().y * 0.5,
+	);
+	ui.painter().galley(pos, galley, color);
+	response
 }
 
 /// Emoji-only messages: Discord paints their artwork at about three times the body size.
@@ -1244,15 +1323,10 @@ pub(crate) fn jumbo_emoji(ui: &mut egui::Ui) {
 		font.size *= 1.875;
 	}
 }
-/// Uppercase section heading used above channel categories and member groups.
+/// Sentence-case section or field label (`12pt` medium).
 pub fn eyebrow(ui: &egui::Ui, text: impl Into<String>, color: Color32) -> RichText {
 	let text = text.into();
-	semibold(
-		ui,
-		crate::i18n::translate_if_key(&text).to_uppercase(),
-		12.0,
-	)
-	.color(color)
+	medium(ui, crate::i18n::translate_if_key(&text), FONT_CAPTION).color(color)
 }
 
 fn is_activate_target(sense: egui::Sense) -> bool {
@@ -1459,42 +1533,6 @@ pub(crate) fn gliding_selection(ui: &egui::Ui, lane: egui::Id, item: egui::Id, r
 	selection_surface(ui, active_rect);
 }
 
-/// Subtle `(y_offset, alpha)` handoff (`+6px -> 0`, `0.88 -> 1.0`) when a workspace destination
-/// changes. Always starts from an already-visible state and snaps under Reduce interface motion.
-pub(crate) fn destination_transition(
-	ui: &egui::Ui,
-	lane: egui::Id,
-	destination: egui::Id,
-) -> (f32, f32) {
-	let duration = f64::from(motion_duration(ui, 0.17));
-	let (now, focused) = ui.input(|input| (input.time, input.focused));
-	let frame = ui.ctx().cumulative_frame_nr();
-	let raw = ui.ctx().data_mut(|data| {
-		let entry = data.get_temp_mut_or_insert_with(lane.with("destination-transition"), || {
-			(destination, frame, f64::NEG_INFINITY)
-		});
-		if !focused || duration <= 0.0 || frame.saturating_sub(entry.1) > 1 {
-			entry.2 = f64::NEG_INFINITY;
-		} else if entry.0 != destination {
-			entry.2 = now;
-		}
-		entry.0 = destination;
-		entry.1 = frame;
-		if duration > 0.0 {
-			((now - entry.2) / duration).clamp(0.0, 1.0) as f32
-		} else {
-			1.0
-		}
-	});
-	if raw < 1.0 {
-		ui.ctx().request_repaint();
-		let t = ease_out_expo(raw);
-		((1.0 - t) * 6.0, 0.88 + 0.12 * t)
-	} else {
-		(0.0, 1.0)
-	}
-}
-
 /// Brief scale pulse (`1.0 -> 1.18 -> 1.0`) when an unread/mention badge count increases.
 /// Snaps to `1.0` under Reduce interface motion and never repaints at rest.
 pub(crate) fn badge_pop(ui: &egui::Ui, id: egui::Id, count: u32) -> f32 {
@@ -1546,10 +1584,10 @@ pub fn tab_bar(
 	}
 	let p = palette(ui);
 	let id = ui.make_persistent_id(id_salt);
-	let font = FontId::new(14.0, medium_family(ui.ctx()));
-	let badge_font = FontId::new(11.0, semibold_family(ui.ctx()));
+	let font = FontId::new(FONT_BODY, medium_family(ui.ctx()));
+	let badge_font = FontId::new(FONT_CAPTION, semibold_family(ui.ctx()));
 	let enabled = ui.is_enabled();
-	let height = 28.0;
+	let height = COMPACT_BUTTON_HEIGHT;
 	let mut tabs = Vec::with_capacity(labels.len());
 	ui.horizontal(|ui| {
 		ui.spacing_mut().item_spacing.x = 4.0;
@@ -1587,19 +1625,10 @@ pub fn tab_bar(
 		let left = glide(ui, id.with("left"), target.left(), 0.18);
 		let right = glide(ui, id.with("right"), target.right(), 0.18);
 		let pill = egui::Rect::from_x_y_ranges(left..=right.max(left), target.y_range());
-		painter.rect(
+		painter.rect_filled(
 			pill,
 			RADIUS_CONTROL,
 			if enabled { p.selected } else { p.raised },
-			Stroke::new(
-				1.0,
-				if enabled {
-					mix(p.border, p.accent, 0.45)
-				} else {
-					p.border
-				},
-			),
-			egui::StrokeKind::Inside,
 		);
 	}
 	let mut clicked = None;
@@ -1742,15 +1771,21 @@ pub fn apply(ctx: &egui::Context) {
 		style.spacing.button_padding =
 			egui::vec2(f32::from(button_padding[0]), f32::from(button_padding[1]));
 		style.spacing.interact_size.y = f32::from(metrics.control_height.unwrap_or(32));
-		style.spacing.menu_margin = egui::Margin::same(8);
+		style.spacing.menu_margin = egui::Margin::same(4);
 		style.spacing.scroll = egui::style::ScrollStyle {
 			floating: true,
 			bar_width: 6.0,
-			floating_width: 2.5,
-			handle_min_length: 28.0,
-			bar_inner_margin: 3.0,
+			floating_width: 4.0,
+			handle_min_length: 32.0,
+			bar_inner_margin: 2.0,
 			bar_outer_margin: 2.0,
-			foreground_color: false,
+			foreground_color: true,
+			dormant_background_opacity: 0.0,
+			active_background_opacity: 0.0,
+			interact_background_opacity: 0.08,
+			dormant_handle_opacity: 0.0,
+			active_handle_opacity: 0.48,
+			interact_handle_opacity: 0.65,
 			..egui::style::ScrollStyle::floating()
 		};
 		style.visuals.panel_fill = p.chat;
@@ -1802,7 +1837,6 @@ pub fn apply(ctx: &egui::Context) {
 			widget.expansion = 0.0;
 		}
 		style.visuals.widgets.noninteractive.bg_fill = p.sidebar;
-		style.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
 		style.visuals.widgets.inactive.bg_fill = p.raised;
 		style.visuals.widgets.inactive.weak_bg_fill = p.raised;
 		style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, p.border);
@@ -2216,12 +2250,13 @@ fn wide_button(
 	response
 }
 /// Deterministic fallback avatar colours drawn from the Serein palette, keyed by the display name.
+/// Darkened through `accessible_white_fill` so white initials stay at >= 4.5:1 contrast.
 fn fallback_avatar_color(name: &str) -> Color32 {
-	const COLORS: [u32; 5] = [DEFAULT_PRIMARY_RGB, 0x6b7a94, 0x2fb87a, 0xe8a33d, 0xef5561];
+	const COLORS: [u32; 5] = [DEFAULT_PRIMARY_RGB, 0x6b7a94, 0x2fb87a, 0x9e6110, 0xef5561];
 	let hash = name
 		.bytes()
 		.fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
-	rgb(COLORS[(hash % COLORS.len() as u32) as usize])
+	accessible_white_fill(rgb(COLORS[(hash % COLORS.len() as u32) as usize]))
 }
 pub fn avatar(ui: &mut egui::Ui, name: &str, size: f32) -> egui::Response {
 	let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::click());
@@ -2271,21 +2306,14 @@ pub fn account_row_with_remove(
 		} else {
 			p.raised
 		};
-		let border = if hot {
-			p.accent.gamma_multiply(0.7)
-		} else {
-			p.border
-		};
-		ui.painter().rect(
+		ui.painter().rect_filled(
 			rect,
-			RADIUS_OVERLAY,
+			RADIUS_CONTROL,
 			if enabled {
 				fill
 			} else {
 				fill.gamma_multiply(0.6)
 			},
-			Stroke::new(1.0, border),
-			egui::StrokeKind::Inside,
 		);
 		let avatar = egui::Rect::from_center_size(
 			egui::pos2(rect.left() + 30.0, rect.center().y),
@@ -2299,12 +2327,12 @@ pub fn account_row_with_remove(
 		ui.scope_builder(egui::UiBuilder::new().max_rect(text), |ui| {
 			ui.spacing_mut().item_spacing.y = 1.0;
 			ui.add(
-				egui::Label::new(medium(ui, name, 15.0).color(p.text_strong))
+				egui::Label::new(medium(ui, name, FONT_CHAT).color(p.text_strong))
 					.truncate()
 					.selectable(false),
 			);
 			ui.add(
-				egui::Label::new(RichText::new(handle).size(12.0).color(p.muted))
+				egui::Label::new(RichText::new(handle).size(FONT_CAPTION).color(p.muted))
 					.truncate()
 					.selectable(false),
 			);
@@ -2320,7 +2348,7 @@ pub fn account_row_with_remove(
 				if hot { p.text } else { p.muted },
 			);
 		}
-		focus_outline(ui, &response, RADIUS_OVERLAY);
+		focus_outline(ui, &response, RADIUS_CONTROL);
 	}
 	response.widget_info(|| {
 		egui::WidgetInfo::labeled(egui::Role::Button, enabled, format!("{name} {handle}"))
@@ -2370,8 +2398,10 @@ pub fn disclosure(ui: &mut egui::Ui, label: &str, open: bool) -> egui::Response 
 	let label = crate::i18n::translate_if_key(label);
 	let p = palette(ui);
 	let enabled = ui.is_enabled();
-	let (rect, response) =
-		ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
+	let (rect, response) = ui.allocate_exact_size(
+		egui::vec2(ui.available_width(), ROW_HEIGHT),
+		egui::Sense::click(),
+	);
 	let mut elided = false;
 	if ui.is_rect_visible(rect) {
 		let hot = enabled && (response.hovered() || response.has_focus());
@@ -2408,7 +2438,7 @@ pub fn disclosure(ui: &mut egui::Ui, label: &str, open: bool) -> egui::Response 
 		};
 		let mut job = egui::text::LayoutJob::simple_singleline(
 			label.clone(),
-			FontId::new(13.0, medium_family(ui.ctx())),
+			FontId::new(FONT_BODY, medium_family(ui.ctx())),
 			text_color,
 		);
 		job.wrap = egui::text::TextWrapping::truncate_at_width((rect.width() - 38.0).max(0.0));
@@ -2930,30 +2960,30 @@ pub struct Build {
 	pub channel: Channel,
 	pub version: &'static str,
 }
-/// Gradient release pill with a glow, a channel glyph and the version. None for stable builds.
+/// Flat solid release pill with a channel glyph and the version. None for stable builds.
 pub fn build_badge(ui: &mut egui::Ui, build: Build) -> Option<egui::Response> {
-	let (label, hint, stops) = match build.channel {
+	let (label, hint, bg) = match build.channel {
 		Channel::Stable => return None,
 		Channel::Nightly => (
 			"NIGHTLY",
 			"Nightly build from the latest main. Unofficial client; live compatibility is unverified.",
-			[rgb(DEFAULT_PRIMARY_RGB), rgb(0x1367a8)],
+			accessible_white_fill(rgb(DEFAULT_PRIMARY_RGB)),
 		),
 		Channel::Dev => (
 			"DEV",
 			"Local development build. Unofficial client; live compatibility is unverified.",
-			[rgb(0xa35800), rgb(0xb83b0a)],
+			accessible_white_fill(rgb(0xa35800)),
 		),
 	};
-	let font = FontId::new(10.0, semibold_family(ui.ctx()));
+	let font = FontId::new(FONT_CAPTION, semibold_family(ui.ctx()));
 	let title = ui
 		.painter()
 		.layout_no_wrap(label.to_owned(), font, Color32::WHITE);
 	let version = (!build.version.is_empty()).then(|| {
 		ui.painter().layout_no_wrap(
 			format!("v{}", build.version),
-			FontId::monospace(10.0),
-			Color32::from_white_alpha(210),
+			numeric_font(FONT_CAPTION),
+			Color32::from_white_alpha(225),
 		)
 	});
 	const HEIGHT: f32 = 20.0;
@@ -2967,37 +2997,7 @@ pub fn build_badge(ui: &mut egui::Ui, build: Build) -> Option<egui::Response> {
 	let (rect, response) = ui.allocate_exact_size(egui::vec2(width, HEIGHT), egui::Sense::hover());
 	let painter = ui.painter();
 	let radius = HEIGHT / 2.0;
-	// Soft glow, then a pill whose caps carry the gradient end colours.
-	painter.rect_filled(
-		rect.expand(3.0),
-		radius + 3.0,
-		stops[0].gamma_multiply(0.14),
-	);
-	painter.rect_filled(
-		rect.expand(1.0),
-		radius + 1.0,
-		stops[0].gamma_multiply(0.22),
-	);
-	let left = egui::pos2(rect.left() + radius, rect.center().y);
-	let right = egui::pos2(rect.right() - radius, rect.center().y);
-	painter.circle_filled(left, radius, stops[0]);
-	painter.circle_filled(right, radius, stops[1]);
-	let mut mesh = egui::Mesh::default();
-	mesh.colored_vertex(egui::pos2(left.x, rect.top()), stops[0]);
-	mesh.colored_vertex(egui::pos2(right.x, rect.top()), stops[1]);
-	mesh.colored_vertex(egui::pos2(right.x, rect.bottom()), stops[1]);
-	mesh.colored_vertex(egui::pos2(left.x, rect.bottom()), stops[0]);
-	mesh.add_triangle(0, 1, 2);
-	mesh.add_triangle(0, 2, 3);
-	painter.add(egui::Shape::mesh(mesh));
-	// Top highlight line for a glassy edge.
-	painter.line_segment(
-		[
-			egui::pos2(rect.left() + radius, rect.top() + 1.0),
-			egui::pos2(rect.right() - radius, rect.top() + 1.0),
-		],
-		Stroke::new(1.0, Color32::from_white_alpha(56)),
-	);
+	painter.rect_filled(rect, radius, bg);
 	let glyph = egui::Rect::from_center_size(
 		egui::pos2(rect.left() + PAD + GLYPH / 2.0, rect.center().y),
 		egui::Vec2::splat(GLYPH),
@@ -3006,7 +3006,7 @@ pub fn build_badge(ui: &mut egui::Ui, build: Build) -> Option<egui::Response> {
 		Channel::Nightly => {
 			// Crescent moon: a white disc with a pill-coloured bite.
 			painter.circle_filled(glyph.center(), 4.6, Color32::WHITE);
-			painter.circle_filled(glyph.center() + egui::vec2(2.4, -1.8), 4.0, stops[0]);
+			painter.circle_filled(glyph.center() + egui::vec2(2.4, -1.8), 4.0, bg);
 		}
 		Channel::Dev | Channel::Stable => {
 			// Code chevrons: < >
@@ -3069,8 +3069,9 @@ pub fn switch(
 	let description = description.map(crate::i18n::translate_if_key);
 	let p = palette(ui);
 	let active = ui.is_enabled();
+	let pad_x = 8.0;
 	let width = ui.available_width();
-	let text_width = (width - 64.0).max(80.0);
+	let text_width = (width - 40.0 - 12.0 - pad_x * 2.0).max(1.0);
 	let title_color = if active {
 		p.text_strong
 	} else {
@@ -3083,14 +3084,14 @@ pub fn switch(
 	};
 	let title = ui.painter().layout(
 		label.to_owned(),
-		FontId::new(15.0, medium_family(ui.ctx())),
+		FontId::new(FONT_CHAT, medium_family(ui.ctx())),
 		title_color,
 		text_width,
 	);
 	let detail = description.map(|text| {
 		ui.painter().layout(
 			text.to_owned(),
-			FontId::proportional(13.0),
+			FontId::proportional(FONT_BODY),
 			detail_color,
 			text_width,
 		)
@@ -3111,15 +3112,27 @@ pub fn switch(
 	}
 	response
 		.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, active, *enabled, &label));
+	let hot = active && (response.hovered() || response.has_focus());
 	let painter = ui.painter();
+	if hot {
+		painter.rect_filled(rect, RADIUS_CONTROL, row_highlight(ui, p.hover, 1.0));
+	}
+	focus_outline(ui, &response, RADIUS_CONTROL);
 	let mut y = rect.top() + 8.0;
-	painter.galley(egui::pos2(rect.left(), y), title.clone(), title_color);
+	painter.galley(
+		egui::pos2(rect.left() + pad_x, y),
+		title.clone(),
+		title_color,
+	);
 	y += title.size().y + 4.0;
 	if let Some(detail) = detail {
-		painter.galley(egui::pos2(rect.left(), y), detail, detail_color);
+		painter.galley(egui::pos2(rect.left() + pad_x, y), detail, detail_color);
 	}
 	let pill = egui::Rect::from_center_size(
-		egui::pos2(rect.right() - 20.0, rect.top() + 8.0 + first_line_h * 0.5),
+		egui::pos2(
+			rect.right() - pad_x - 20.0,
+			rect.top() + 8.0 + first_line_h * 0.5,
+		),
 		egui::vec2(40.0, 24.0),
 	);
 	// The knob slides and the track tints over `animation_time`; settled switches are static.
@@ -3129,7 +3142,6 @@ pub fn switch(
 		ui.style().animation_time * 1.25,
 		egui::emath::easing::cubic_out,
 	);
-	let hot = active && (response.hovered() || response.has_focus());
 	let mut fill = p.base.lerp_to_gamma(p.accent, on);
 	if hot {
 		fill = if *enabled {
@@ -3165,21 +3177,13 @@ pub fn switch(
 		Color32::WHITE.gamma_multiply(if active { 1.0 } else { 0.65 }),
 		Stroke::new(1.0, Color32::from_black_alpha(if active { 38 } else { 18 })),
 	);
-	if active && response.has_focus() {
-		painter.rect_stroke(
-			pill.expand(2.0),
-			14,
-			Stroke::new(2.0, p.link),
-			egui::StrokeKind::Inside,
-		);
-	}
 	response
 }
 
 /// Height of every inline [`button`]; dialog footers size their action row from it.
-pub const BUTTON_HEIGHT: f32 = 38.0;
+pub const BUTTON_HEIGHT: f32 = 36.0;
 /// Height of compact inline actions used in dense popovers and card strips.
-pub const COMPACT_BUTTON_HEIGHT: f32 = 30.0;
+pub const COMPACT_BUTTON_HEIGHT: f32 = 28.0;
 
 /// Visual weight of an inline [`button`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -3216,14 +3220,14 @@ pub fn button_enabled(
 		label,
 		kind,
 		BUTTON_HEIGHT,
-		14.0,
+		FONT_BODY,
 		32.0,
 		92.0,
 		72.0,
 	)
 }
 
-/// Smaller inline action button (`30px` tall) sharing the exact tokens, focus ring, and
+/// Smaller inline action button (`28px` tall) sharing the exact tokens, focus ring, and
 /// contrast guarantees of [`button`], for dense popovers and list cards.
 pub fn compact_button(ui: &mut egui::Ui, label: &str, kind: ButtonKind) -> egui::Response {
 	compact_button_enabled(ui, true, label, kind)
@@ -3241,7 +3245,7 @@ pub fn compact_button_enabled(
 		label,
 		kind,
 		COMPACT_BUTTON_HEIGHT,
-		13.0,
+		FONT_CAPTION,
 		20.0,
 		60.0,
 		52.0,
@@ -3361,7 +3365,7 @@ fn button_sized(
 	response
 }
 
-/// Uppercase label above a form control.
+/// Sentence-case label above a form control.
 pub fn label(ui: &mut egui::Ui, text: &str) -> egui::Response {
 	let text = crate::i18n::translate_if_key(text);
 	let colors = palette(ui);
@@ -3375,7 +3379,7 @@ pub fn hint(ui: &mut egui::Ui, text: &str) {
 	let text = crate::i18n::translate_if_key(text);
 	let colors = palette(ui);
 	ui.add_space(4.0);
-	ui.add(egui::Label::new(RichText::new(text).size(12.0).color(colors.muted)).wrap());
+	ui.add(egui::Label::new(RichText::new(text).size(FONT_CAPTION).color(colors.muted)).wrap());
 }
 
 /// Text input with the dialog's inset fill and an accent focus ring.
@@ -3458,7 +3462,11 @@ pub fn search_input_with_id(
 					.align(egui::Align2::LEFT_CENTER)
 					.frame(egui::Frame::NONE)
 					.desired_width(edit_width)
-					.hint_text(RichText::new(&placeholder).size(14.0).color(colors.muted)),
+					.hint_text(
+						RichText::new(&placeholder)
+							.size(FONT_BODY)
+							.color(colors.muted),
+					),
 			);
 			if !query.is_empty() {
 				let (clear_rect, clear_resp) =
@@ -3530,15 +3538,15 @@ pub fn notice(ui: &mut egui::Ui, level: Level, text: &str) {
 	let text = crate::i18n::translate_if_key(text);
 	let colors = palette(ui);
 	let (tint, icon) = match level {
-		Level::Info => (colors.accent, crate::icons::Icon::Help),
+		Level::Info => (colors.accent, crate::icons::Icon::Info),
 		Level::Success => (colors.positive, crate::icons::Icon::Check),
 		Level::Warning => (colors.warning, crate::icons::Icon::ShieldWarning),
-		Level::Error => (colors.danger, crate::icons::Icon::ShieldWarning),
+		Level::Error => (colors.danger, crate::icons::Icon::ErrorCircle),
 	};
 	egui::Frame::new()
 		.fill(tint.gamma_multiply(0.13))
 		.stroke(Stroke::new(1.0, tint.gamma_multiply(0.45)))
-		.corner_radius(8)
+		.corner_radius(RADIUS_CONTROL)
 		.inner_margin(egui::Margin::symmetric(12, 10))
 		.show(ui, |ui| {
 			ui.set_width(ui.available_width());
@@ -3547,7 +3555,9 @@ pub fn notice(ui: &mut egui::Ui, level: Level, text: &str) {
 				let (rect, _) =
 					ui.allocate_exact_size(egui::Vec2::splat(16.0), egui::Sense::hover());
 				crate::icons::paint(ui.painter(), icon, rect, tint);
-				ui.add(egui::Label::new(RichText::new(text).size(13.0).color(colors.text)).wrap());
+				ui.add(
+					egui::Label::new(RichText::new(text).size(FONT_BODY).color(colors.text)).wrap(),
+				);
 			});
 		});
 }
@@ -3563,16 +3573,16 @@ pub fn dismissible_notice(
 	let dismiss_label = crate::i18n::translate_if_key(dismiss_label);
 	let colors = palette(ui);
 	let (tint, icon) = match level {
-		Level::Info => (colors.accent, crate::icons::Icon::Help),
+		Level::Info => (colors.accent, crate::icons::Icon::Info),
 		Level::Success => (colors.positive, crate::icons::Icon::Check),
 		Level::Warning => (colors.warning, crate::icons::Icon::ShieldWarning),
-		Level::Error => (colors.danger, crate::icons::Icon::ShieldWarning),
+		Level::Error => (colors.danger, crate::icons::Icon::ErrorCircle),
 	};
 	let mut dismissed = false;
 	egui::Frame::new()
 		.fill(tint.gamma_multiply(0.13))
 		.stroke(Stroke::new(1.0, tint.gamma_multiply(0.45)))
-		.corner_radius(8)
+		.corner_radius(RADIUS_CONTROL)
 		.inner_margin(egui::Margin::symmetric(12, 10))
 		.show(ui, |ui| {
 			ui.set_width(ui.available_width());
@@ -3581,18 +3591,28 @@ pub fn dismissible_notice(
 				let (rect, _) =
 					ui.allocate_exact_size(egui::Vec2::splat(16.0), egui::Sense::hover());
 				crate::icons::paint(ui.painter(), icon, rect, tint);
-				ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-					ui.spacing_mut().item_spacing.x = 6.0;
-					dismissed =
-						crate::icons::button(ui, crate::icons::Icon::Close, 20.0, &dismiss_label)
-							.clicked();
-					ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
+				let text_width = (ui.available_width() - 20.0 - 8.0).max(1.0);
+				ui.allocate_ui_with_layout(
+					egui::vec2(text_width, 0.0),
+					egui::Layout::top_down(egui::Align::Min),
+					|ui| {
+						ui.set_width(text_width);
 						ui.add(
-							egui::Label::new(RichText::new(text).size(13.0).color(colors.text))
-								.wrap(),
+							egui::Label::new(
+								RichText::new(text).size(FONT_BODY).color(colors.text),
+							)
+							.wrap(),
 						);
-					});
-				});
+					},
+				);
+				dismissed = crate::icons::button_with_radius(
+					ui,
+					crate::icons::Icon::Close,
+					20.0,
+					RADIUS_MICRO,
+					&dismiss_label,
+				)
+				.clicked();
 			});
 		});
 	dismissed
@@ -3605,11 +3625,11 @@ pub fn notice_banner(ui: &mut egui::Ui, text: &str) {
 	egui::Frame::new()
 		.fill(p.raised)
 		.stroke(Stroke::new(1.0, p.border))
-		.corner_radius(8)
+		.corner_radius(RADIUS_CONTROL)
 		.inner_margin(egui::Margin::symmetric(10, 8))
 		.show(ui, |ui| {
 			ui.set_width(ui.available_width());
-			ui.add(egui::Label::new(RichText::new(text).size(13.0).color(p.text)).wrap());
+			ui.add(egui::Label::new(RichText::new(text).size(FONT_BODY).color(p.text)).wrap());
 		});
 }
 
@@ -3708,12 +3728,11 @@ pub fn page_header(
 pub fn section(ui: &mut egui::Ui, title: &str, help: Option<&str>) {
 	let title = crate::i18n::translate_if_key(title);
 	let help = help.map(crate::i18n::translate_if_key);
-	let p = palette(ui);
 	ui.scope(|ui| {
 		ui.spacing_mut().item_spacing.y = HEADING_GAP;
-		ui.label(semibold(ui, title, 16.0).color(p.text_strong));
+		ui.label(section_title(ui, title));
 		if let Some(help) = help {
-			ui.add(egui::Label::new(RichText::new(help).size(13.0).color(p.muted)).wrap());
+			ui.add(egui::Label::new(supporting(ui, help)).wrap());
 		}
 	});
 	ui.add_space(8.0);
@@ -3727,12 +3746,18 @@ pub fn list_height(ui: &egui::Ui, reserved: f32) -> f32 {
 }
 
 /// Rounded settings card that groups related rows on the raised surface.
+/// Dark opaque themes separate surfaces by value alone without a redundant 1px border.
 pub fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
 	let p = palette(ui);
+	let stroke = if p.is_dark() && chat_alpha(ui) == 255 {
+		Stroke::NONE
+	} else {
+		hairline(ui)
+	};
 	egui::Frame::new()
 		.fill(p.raised)
-		.stroke(Stroke::new(1.0, p.border))
-		.corner_radius(RADIUS_CONTROL)
+		.stroke(stroke)
+		.corner_radius(RADIUS_OVERLAY)
 		.inner_margin(egui::Margin::symmetric(16, 12))
 		.show(ui, |ui| {
 			ui.set_width(ui.available_width());
@@ -3748,7 +3773,7 @@ pub fn interactive_card_frame(ui: &egui::Ui, response: &egui::Response) -> egui:
 	egui::Frame::new()
 		.fill(if hot { p.hover } else { p.raised })
 		.stroke(Stroke::new(1.0, if hot { p.accent } else { p.border }))
-		.corner_radius(RADIUS_CONTROL)
+		.corner_radius(RADIUS_OVERLAY)
 }
 
 /// Centered icon, title and explanation for empty, idle and loading views.
@@ -3770,11 +3795,9 @@ pub fn empty_state(ui: &mut egui::Ui, icon: crate::icons::Icon, title: &str, det
 					ui.allocate_exact_size(egui::Vec2::splat(32.0), egui::Sense::hover());
 				crate::icons::paint(ui.painter(), icon, rect.shrink(2.0), p.muted);
 				ui.add_space(8.0);
-				ui.add(egui::Label::new(semibold(ui, title, 18.0).color(p.text_strong)).wrap());
+				ui.add(egui::Label::new(section_title(ui, title)).wrap());
 				if !detail.is_empty() {
-					ui.add(
-						egui::Label::new(RichText::new(detail).size(13.0).color(p.muted)).wrap(),
-					);
+					ui.add(egui::Label::new(supporting(ui, detail)).wrap());
 				}
 			});
 		});
@@ -3794,7 +3817,7 @@ pub fn save_bar(
 	let p = palette(ui);
 	if ui.available_width() < 360.0 {
 		ui.vertical(|ui| {
-			ui.add(egui::Label::new(medium(ui, &saving, 14.0).color(p.text_strong)).wrap());
+			ui.add(egui::Label::new(medium(ui, &saving, FONT_BODY).color(p.text_strong)).wrap());
 			ui.horizontal_wrapped(|ui| {
 				ui.spacing_mut().item_spacing.x = 8.0;
 				let reset = ui
@@ -3832,7 +3855,8 @@ pub fn save_bar(
 					.clicked();
 				ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
 					ui.add(
-						egui::Label::new(medium(ui, &saving, 14.0).color(p.text_strong)).truncate(),
+						egui::Label::new(medium(ui, &saving, FONT_BODY).color(p.text_strong))
+							.truncate(),
 					);
 				});
 				(save, reset)
@@ -3854,7 +3878,7 @@ pub fn segmented(ui: &mut egui::Ui, labels: &[&str], selected: usize) -> Option<
 		.map(|label| crate::i18n::translate_if_key(label))
 		.collect();
 	let p = palette(ui);
-	let font = FontId::new(13.0, medium_family(ui.ctx()));
+	let font = FontId::new(FONT_BODY, medium_family(ui.ctx()));
 	let widths: Vec<f32> = labels
 		.iter()
 		.map(|label| {
@@ -3864,6 +3888,9 @@ pub fn segmented(ui: &mut egui::Ui, labels: &[&str], selected: usize) -> Option<
 				.x + 28.0
 		})
 		.collect();
+	const OUTER_RADIUS: u8 = 10;
+	const TRACK_PAD: u8 = 4;
+	const INNER_RADIUS: u8 = inner_radius(OUTER_RADIUS, TRACK_PAD);
 	let height = 32.0;
 	let total = widths.iter().sum::<f32>() + 8.0;
 	let (rect, base) = ui.allocate_exact_size(
@@ -3871,7 +3898,7 @@ pub fn segmented(ui: &mut egui::Ui, labels: &[&str], selected: usize) -> Option<
 		egui::Sense::hover(),
 	);
 	// Fit both the paint and hit targets into the track on narrow/localized pages.
-	let inset = 4.0_f32.min(rect.width() * 0.5);
+	let inset = f32::from(TRACK_PAD).min(rect.width() * 0.5);
 	let scale = ((rect.width() - inset * 2.0) / (total - 8.0)).min(1.0);
 	// Interact before painting so the whole group can be drawn in one pass.
 	let mut x = rect.left() + inset;
@@ -3892,7 +3919,7 @@ pub fn segmented(ui: &mut egui::Ui, labels: &[&str], selected: usize) -> Option<
 	let painter = ui.painter();
 	painter.rect(
 		rect,
-		10,
+		OUTER_RADIUS,
 		p.base.gamma_multiply(if enabled { 1.0 } else { 0.5 }),
 		Stroke::new(1.0, p.border),
 		egui::StrokeKind::Inside,
@@ -3901,21 +3928,19 @@ pub fn segmented(ui: &mut egui::Ui, labels: &[&str], selected: usize) -> Option<
 	if let Some((target, _)) = segments.get(selected) {
 		let left = glide(ui, base.id.with("left"), target.left(), 0.18);
 		let right = glide(ui, base.id.with("right"), target.right(), 0.18);
-		painter.rect(
+		painter.rect_filled(
 			egui::Rect::from_x_y_ranges(left..=right.max(left), target.y_range()),
-			RADIUS_CONTROL,
+			INNER_RADIUS,
 			p.selected,
-			Stroke::new(1.0, mix(p.border, p.accent, 0.45)),
-			egui::StrokeKind::Inside,
 		);
 	}
 	for (index, (segment, response)) in segments.iter().enumerate() {
 		let active = index == selected;
 		let hot = enabled && (response.hovered() || response.has_focus());
 		if hot && !active {
-			painter.rect_filled(*segment, RADIUS_CONTROL, p.hover);
+			painter.rect_filled(*segment, INNER_RADIUS, p.hover);
 		}
-		focus_outline(ui, response, RADIUS_CONTROL);
+		focus_outline(ui, response, INNER_RADIUS);
 		let color = if !enabled {
 			p.muted.gamma_multiply(0.5)
 		} else if active {
@@ -3987,11 +4012,14 @@ pub fn selection_row(
 		egui::pos2(rect.right() - 20.0, rect.center().y),
 		egui::Vec2::splat(20.0),
 	);
-	ui.painter()
-		.rect_filled(marker, 5, if selected { p.accent } else { p.base });
+	ui.painter().rect_filled(
+		marker,
+		RADIUS_MICRO,
+		if selected { p.accent } else { p.base },
+	);
 	ui.painter().rect_stroke(
 		marker,
-		5,
+		RADIUS_MICRO,
 		Stroke::new(1.5, if selected { p.accent } else { p.muted }),
 		egui::StrokeKind::Inside,
 	);
@@ -4018,10 +4046,10 @@ pub fn selection_row(
 	};
 	let name = line(
 		title,
-		FontId::new(15.0, semibold_family(ui.ctx())),
+		FontId::new(FONT_CHAT, semibold_family(ui.ctx())),
 		title_color,
 	);
-	let scope = line(detail, FontId::proportional(12.0), p.muted);
+	let scope = line(detail, FontId::proportional(FONT_CAPTION), p.muted);
 	let elided = name.elided || scope.elided;
 	ui.painter()
 		.galley(egui::pos2(left, rect.top() + 9.0), name, title_color);
@@ -4051,10 +4079,15 @@ pub fn row<R>(
 	let width = ui.available_width();
 	let text = |ui: &mut egui::Ui| {
 		ui.spacing_mut().item_spacing.y = 2.0;
-		ui.add(egui::Label::new(medium(ui, &title, 15.0).color(p.text_strong)).wrap());
+		ui.add(egui::Label::new(row_title(ui, &title)).wrap());
 		if let Some(detail) = &detail {
 			ui.add(
-				egui::Label::new(RichText::new(detail.as_str()).size(13.0).color(p.muted)).wrap(),
+				egui::Label::new(
+					RichText::new(detail.as_str())
+						.size(FONT_BODY)
+						.color(p.muted),
+				)
+				.wrap(),
 			);
 		}
 	};
@@ -4086,7 +4119,7 @@ pub fn text_action(ui: &mut egui::Ui, label: &str) -> egui::Response {
 	let p = palette(ui);
 	let galley = ui.painter().layout_no_wrap(
 		label.to_owned(),
-		FontId::new(13.0, medium_family(ui.ctx())),
+		FontId::new(FONT_BODY, medium_family(ui.ctx())),
 		p.muted,
 	);
 	let (rect, response) =
@@ -4136,14 +4169,14 @@ pub fn radio_row(
 	let text_width = (width - 52.0).max(80.0);
 	let title = ui.painter().layout(
 		label.to_owned(),
-		FontId::new(15.0, medium_family(ui.ctx())),
+		FontId::new(FONT_CHAT, medium_family(ui.ctx())),
 		p.text_strong,
 		text_width,
 	);
 	let detail = detail.map(|text| {
 		ui.painter().layout(
 			text.to_owned(),
-			FontId::proportional(13.0),
+			FontId::proportional(FONT_BODY),
 			p.muted,
 			text_width,
 		)
@@ -4291,16 +4324,23 @@ pub fn slider<T: egui::emath::Numeric>(
 		3,
 		p.accent.gamma_multiply(alpha),
 	);
-	if hot {
-		painter.circle_filled(knob, 13.0, p.accent.gamma_multiply(0.18));
-	}
 	painter.circle(
 		knob,
-		if response.dragged() { 9.0 } else { 8.0 },
+		if response.dragged() {
+			9.0
+		} else if hot {
+			8.5
+		} else {
+			8.0
+		},
 		Color32::WHITE.gamma_multiply(alpha),
 		Stroke::new(
 			1.0,
-			Color32::from_black_alpha(if enabled { 44 } else { 18 }),
+			Color32::from_black_alpha(if enabled {
+				if hot { 72 } else { 44 }
+			} else {
+				18
+			}),
 		),
 	);
 	if enabled && response.has_focus() {
@@ -4320,6 +4360,7 @@ pub fn slider<T: egui::emath::Numeric>(
 					.with_cross_justify(true),
 			),
 			|ui| {
+				ui.style_mut().override_font_id = Some(numeric_font(FONT_CAPTION));
 				ui.spacing_mut().interact_size.y = 20.0;
 				ui.spacing_mut().button_padding.y = 0.0;
 				ui.spacing_mut().button_padding.x = 4.0;
@@ -4445,12 +4486,11 @@ pub fn slider_row<T: egui::emath::Numeric>(
 	crate::settings::reveal_search_target(ui, title);
 	let title = crate::i18n::translate_if_key(title);
 	let detail = detail.map(crate::i18n::translate_if_key);
-	let p = palette(ui);
 	ui.scope(|ui| {
 		ui.spacing_mut().item_spacing.y = HEADING_GAP;
-		ui.add(egui::Label::new(medium(ui, &title, 15.0).color(p.text_strong)).wrap());
+		ui.add(egui::Label::new(row_title(ui, &title)).wrap());
 		if let Some(detail) = detail {
-			ui.add(egui::Label::new(RichText::new(detail).size(13.0).color(p.muted)).wrap());
+			ui.add(egui::Label::new(supporting(ui, detail)).wrap());
 		}
 		ui.add_space(4.0);
 		slider(ui, value, range, suffix)
@@ -4469,14 +4509,305 @@ pub fn card_divider(ui: &mut egui::Ui) {
 	ui.add_space(6.0);
 }
 
-/// Card body with a group title above it, the way every settings page introduces a group.
+/// Card body with a sentence-case group heading above it.
 pub fn group<R>(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
 	crate::settings::reveal_search_target(ui, title);
 	let title = crate::i18n::translate_if_key(title);
 	let p = palette(ui);
 	ui.add_space(4.0);
-	ui.label(eyebrow(ui, title, p.muted));
+	ui.label(semibold(ui, title, FONT_BODY).color(p.text_strong));
+	ui.add_space(6.0);
 	card(ui, add)
+}
+
+/// Full-width clickable list row with unified hover highlight, focus outline,
+/// left-aligned content slot, and optional right-aligned trailing controls.
+pub fn list_row<R>(
+	ui: &mut egui::Ui,
+	id_salt: impl std::hash::Hash + std::fmt::Debug,
+	height: f32,
+	selected: bool,
+	leading: impl FnOnce(&mut egui::Ui),
+	trailing: impl FnOnce(&mut egui::Ui) -> R,
+) -> (egui::Response, R) {
+	let p = palette(ui);
+	let enabled = ui.is_enabled();
+	let height = height.max(ROW_HEIGHT);
+	let (rect, response) = ui.allocate_exact_size(
+		egui::vec2(ui.available_width(), height),
+		egui::Sense::hover(),
+	);
+	let row_id = ui.make_persistent_id(id_salt);
+	let row_response = ui.interact(
+		rect,
+		row_id,
+		if enabled {
+			egui::Sense::click()
+		} else {
+			egui::Sense::hover()
+		},
+	);
+	let hot = enabled
+		&& (row_response.hovered() || row_response.has_focus() || response.contains_pointer());
+	if selected {
+		ui.painter().rect_filled(rect, RADIUS_CONTROL, p.selected);
+	} else if hot {
+		ui.painter()
+			.rect_filled(rect, RADIUS_CONTROL, row_highlight(ui, p.hover, 1.0));
+	}
+	focus_outline(ui, &row_response, RADIUS_CONTROL);
+	let inner_rect = rect.shrink2(egui::vec2(8.0, 0.0));
+	let mut trailing_result = None;
+	ui.scope_builder(
+		egui::UiBuilder::new()
+			.max_rect(inner_rect)
+			.layout(egui::Layout::right_to_left(egui::Align::Center)),
+		|ui| {
+			ui.spacing_mut().item_spacing.x = 8.0;
+			trailing_result = Some(trailing(ui));
+			let lead_w = ui.available_width().max(1.0);
+			ui.allocate_ui_with_layout(
+				egui::vec2(lead_w, inner_rect.height()),
+				egui::Layout::left_to_right(egui::Align::Center),
+				|ui| {
+					ui.set_max_width(lead_w);
+					leading(ui);
+				},
+			);
+		},
+	);
+	(
+		row_response,
+		trailing_result.expect("trailing closure always runs"),
+	)
+}
+
+/// Static neutral placeholder rows matching target list geometry while loading.
+/// Never pulses or fades so lists never jump or flash empty before data arrives.
+pub fn skeleton_rows(ui: &mut egui::Ui, count: usize, row_height: f32, with_avatar: bool) {
+	let p = palette(ui);
+	let fill = p.hover;
+	let width = ui.available_width().max(0.0);
+	let row_height = row_height.max(24.0);
+	ui.spacing_mut().item_spacing.y = 4.0;
+	for index in 0..count {
+		let (rect, _) = ui.allocate_exact_size(egui::vec2(width, row_height), egui::Sense::hover());
+		if !ui.is_rect_visible(rect) {
+			continue;
+		}
+		let painter = ui.painter();
+		let mut left = rect.left() + 8.0;
+		if with_avatar {
+			let avatar_size = (row_height - 12.0).clamp(20.0, 40.0);
+			if rect.width() >= avatar_size + 16.0 {
+				painter.circle_filled(
+					egui::pos2(left + avatar_size * 0.5, rect.center().y),
+					avatar_size * 0.5,
+					fill,
+				);
+				left += avatar_size + 10.0;
+			}
+		}
+		let usable = (rect.right() - 12.0 - left).max(0.0);
+		if usable < 4.0 {
+			continue;
+		}
+		let title_frac = match index % 3 {
+			0 => 0.42,
+			1 => 0.58,
+			_ => 0.34,
+		};
+		if row_height >= 40.0 {
+			let title_w = (usable * title_frac).clamp(4.0, usable);
+			let detail_w = (usable * (title_frac + 0.22).min(0.85)).clamp(4.0, usable);
+			painter.rect_filled(
+				egui::Rect::from_min_size(
+					egui::pos2(left, rect.center().y - 10.0),
+					egui::vec2(title_w, 10.0),
+				),
+				RADIUS_MICRO,
+				fill,
+			);
+			painter.rect_filled(
+				egui::Rect::from_min_size(
+					egui::pos2(left, rect.center().y + 4.0),
+					egui::vec2(detail_w, 8.0),
+				),
+				RADIUS_MICRO,
+				fill.gamma_multiply(0.7),
+			);
+		} else {
+			let bar_w = (usable * title_frac).clamp(4.0, usable);
+			painter.rect_filled(
+				egui::Rect::from_min_size(
+					egui::pos2(left, rect.center().y - 5.0),
+					egui::vec2(bar_w, 10.0),
+				),
+				RADIUS_MICRO,
+				fill,
+			);
+		}
+	}
+}
+
+/// Inline two-step confirmation strip replacing nested destructive confirmation modals.
+/// Returns `Some(true)` when confirmed, `Some(false)` when canceled, or `None` while pending.
+pub fn inline_confirm(
+	ui: &mut egui::Ui,
+	message: &str,
+	confirm_label: &str,
+	cancel_label: &str,
+	danger: bool,
+) -> Option<bool> {
+	let message = crate::i18n::translate_if_key(message);
+	let confirm_text = crate::i18n::translate_if_key(confirm_label);
+	let cancel_text = crate::i18n::translate_if_key(cancel_label);
+	let p = palette(ui);
+	let fill = if danger {
+		p.danger.gamma_multiply(0.12)
+	} else {
+		p.raised
+	};
+	let stroke = if danger { Stroke::NONE } else { hairline(ui) };
+	let confirm_kind = if danger {
+		ButtonKind::Danger
+	} else {
+		ButtonKind::Primary
+	};
+	let mut decision = None;
+	egui::Frame::new()
+		.fill(fill)
+		.stroke(stroke)
+		.corner_radius(RADIUS_CONTROL)
+		.inner_margin(egui::Margin::symmetric(12, 8))
+		.show(ui, |ui| {
+			let avail_w = ui.available_width().max(0.0);
+			ui.set_width(avail_w);
+			let btn_font = FontId::new(FONT_CAPTION, medium_family(ui.ctx()));
+			let confirm_w = (ui
+				.painter()
+				.layout_no_wrap(confirm_text.clone(), btn_font.clone(), p.text)
+				.size()
+				.x + 20.0)
+				.max(60.0);
+			let cancel_w = (ui
+				.painter()
+				.layout_no_wrap(cancel_text.clone(), btn_font, p.text)
+				.size()
+				.x + 20.0)
+				.max(52.0);
+			let actions_w = confirm_w + 8.0 + cancel_w;
+			if avail_w < 420.0 || actions_w + 120.0 > avail_w {
+				ui.vertical(|ui| {
+					ui.spacing_mut().item_spacing.y = 8.0;
+					ui.add(
+						egui::Label::new(RichText::new(&message).size(FONT_BODY).color(p.text))
+							.wrap(),
+					);
+					ui.horizontal_wrapped(|ui| {
+						ui.spacing_mut().item_spacing.x = 8.0;
+						if compact_button(ui, &confirm_text, confirm_kind).clicked() {
+							decision = Some(true);
+						}
+						if compact_button(ui, &cancel_text, ButtonKind::Neutral).clicked() {
+							decision = Some(false);
+						}
+					});
+				});
+			} else {
+				let gap = 12.0;
+				let text_w = (avail_w - actions_w - gap).max(1.0);
+				let msg_galley = ui.painter().layout(
+					message.clone(),
+					FontId::proportional(FONT_BODY),
+					p.text,
+					text_w,
+				);
+				let row_h = msg_galley.size().y.max(COMPACT_BUTTON_HEIGHT);
+				ui.horizontal_top(|ui| {
+					ui.spacing_mut().item_spacing.x = 0.0;
+					let (text_rect, _) =
+						ui.allocate_exact_size(egui::vec2(text_w, row_h), egui::Sense::hover());
+					ui.painter().galley(
+						egui::pos2(
+							text_rect.left(),
+							text_rect.center().y - msg_galley.size().y * 0.5,
+						),
+						msg_galley,
+						p.text,
+					);
+					ui.add_space(gap);
+					ui.allocate_ui_with_layout(
+						egui::vec2(actions_w, row_h),
+						egui::Layout::right_to_left(egui::Align::Center),
+						|ui| {
+							ui.spacing_mut().item_spacing.x = 8.0;
+							if compact_button(ui, &confirm_text, confirm_kind).clicked() {
+								decision = Some(true);
+							}
+							if compact_button(ui, &cancel_text, ButtonKind::Neutral).clicked() {
+								decision = Some(false);
+							}
+						},
+					);
+				});
+			}
+		});
+	decision
+}
+
+/// Compact selectable chip for wrapping preset grids, matching `segmented` styling.
+pub fn choice_chip(ui: &mut egui::Ui, selected: bool, label: &str) -> egui::Response {
+	let label = crate::i18n::translate_if_key(label);
+	let p = palette(ui);
+	let enabled = ui.is_enabled();
+	let max_w = ui.available_width().max(0.0);
+	let font = FontId::new(FONT_BODY, medium_family(ui.ctx()));
+	let mut job = egui::text::LayoutJob::simple_singleline(label.clone(), font, p.text);
+	job.wrap = egui::text::TextWrapping::truncate_at_width((max_w - 24.0).max(0.0));
+	let galley = ui.painter().layout_job(job);
+	let elided = galley.elided;
+	let size = egui::vec2(
+		(galley.size().x + 24.0).min(max_w).max(0.0),
+		COMPACT_BUTTON_HEIGHT,
+	);
+	let (rect, response) = ui.allocate_exact_size(
+		size,
+		if enabled {
+			egui::Sense::click()
+		} else {
+			egui::Sense::hover()
+		},
+	);
+	let radius = inner_radius(10, 4);
+	let hot = enabled && (response.hovered() || response.has_focus());
+	let (fill, stroke) = if selected {
+		(p.selected, Stroke::new(1.0, mix(p.border, p.accent, 0.65)))
+	} else if hot {
+		(p.hover, Stroke::new(1.0, mix(p.border, p.accent, 0.4)))
+	} else {
+		(p.raised, Stroke::new(1.0, p.border))
+	};
+	let fg = if !enabled {
+		p.muted.gamma_multiply(0.55)
+	} else if selected || hot {
+		p.text_strong
+	} else {
+		p.text
+	};
+	ui.painter()
+		.rect(rect, radius, fill, stroke, egui::StrokeKind::Inside);
+	focus_outline(ui, &response, radius);
+	ui.painter()
+		.galley(rect.center() - galley.size() * 0.5, galley, fg);
+	response.widget_info(|| {
+		egui::WidgetInfo::selected(egui::Role::RadioButton, enabled, selected, &label)
+	});
+	if elided {
+		response.on_hover_text(label)
+	} else {
+		response
+	}
 }
 
 /// Syntax colours for fenced code blocks: one dark and one light set, tuned to stay legible
@@ -5099,5 +5430,188 @@ mod sign_in_widget_tests {
 		]);
 		assert!(query.is_empty(), "clicking clear button must empty query");
 		assert!(changed, "clearing search input must mark response changed");
+	}
+
+	#[test]
+	fn inner_radius_respects_padding_and_micro_floor() {
+		assert_eq!(inner_radius(12, 4), 8);
+		assert_eq!(inner_radius(12, 6), 6);
+		assert_eq!(inner_radius(10, 4), 6);
+		assert_eq!(inner_radius(12, 10), RADIUS_MICRO);
+		assert_eq!(inner_radius(4, 8), RADIUS_MICRO);
+	}
+
+	#[test]
+	fn fallback_avatar_colors_meet_aa_contrast_with_white() {
+		for seed in [
+			"Alice", "Bob", "Carol", "Dave", "Eve", "Frank", "Grace", "Heidi",
+		] {
+			let bg = fallback_avatar_color(seed);
+			assert!(
+				contrast(Color32::WHITE, bg) >= 4.5,
+				"{seed}: bg={bg:?} contrast={:.2}",
+				contrast(Color32::WHITE, bg)
+			);
+		}
+	}
+
+	#[test]
+	fn wave2_shared_primitives_render_statically_with_no_fade() {
+		let ctx = egui::Context::default();
+		apply(&ctx);
+		let out = ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					egui::vec2(640.0, 480.0),
+				)),
+				focused: true,
+				..Default::default()
+			},
+			|ui| {
+				skeleton_rows(ui, 3, 44.0, true);
+				let _ = numeric_cell(ui, 80.0, "1,024", palette(ui).text);
+				let _ = list_row(
+					ui,
+					"sample-row",
+					ROW_HEIGHT,
+					false,
+					|ui| {
+						ui.label("Row");
+					},
+					|ui| compact_button(ui, "Open", ButtonKind::Neutral),
+				);
+				let _ = inline_confirm(ui, "Remove item?", "Remove", "Cancel", true);
+				let _ = choice_chip(ui, true, "Balanced");
+				ui.label(eyebrow(ui, "Field label", palette(ui).muted));
+			},
+		);
+		let mut texts = Vec::new();
+		for shape in &out.shapes {
+			crate::test_ui::logical_text(&shape.shape, &mut texts);
+		}
+		assert!(
+			texts.iter().any(|(text, _)| text == "Field label"),
+			"eyebrow must stay sentence-case"
+		);
+		out.drop_without_applying_deltas();
+	}
+
+	#[test]
+	fn scrollbars_use_foreground_color_and_minimal_track() {
+		let ctx = egui::Context::default();
+		apply(&ctx);
+		for theme in [egui::Theme::Dark, egui::Theme::Light] {
+			let scroll = ctx.style_of(theme).spacing.scroll;
+			assert!(scroll.foreground_color);
+			assert_eq!(scroll.bar_width, 6.0);
+			assert_eq!(scroll.floating_width, 4.0);
+			assert_eq!(scroll.handle_min_length, 32.0);
+			assert_eq!(scroll.dormant_background_opacity, 0.0);
+			assert_eq!(scroll.active_background_opacity, 0.0);
+			assert_eq!(scroll.active_handle_opacity, 0.48);
+		}
+	}
+
+	#[test]
+	fn inline_confirm_aligns_text_with_buttons_and_narrow_primitives_stay_bounded() {
+		let ctx = egui::Context::default();
+		apply(&ctx);
+		for width in [440.0_f32, 460.0_f32, 600.0_f32] {
+			let out = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(width, 200.0),
+					)),
+					focused: true,
+					..Default::default()
+				},
+				|ui| {
+					ui.scope_builder(
+						egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(
+							egui::Pos2::ZERO,
+							egui::vec2(width, 200.0),
+						)),
+						|ui| {
+							let _ = inline_confirm(ui, "Remove item?", "Remove", "Cancel", true);
+						},
+					);
+				},
+			);
+			let mut texts = Vec::new();
+			for shape in &out.shapes {
+				crate::test_ui::logical_text(&shape.shape, &mut texts);
+			}
+			let msg = texts
+				.iter()
+				.find(|(text, _)| text == "Remove item?")
+				.unwrap()
+				.1;
+			let cancel = texts.iter().find(|(text, _)| text == "Cancel").unwrap().1;
+			let confirm = texts.iter().find(|(text, _)| text == "Remove").unwrap().1;
+			if width >= 460.0 {
+				assert!(
+					(msg.center().y - cancel.center().y).abs() <= 2.5,
+					"width={width}: msg={msg:?} cancel={cancel:?}"
+				);
+				assert!(
+					msg.right() <= cancel.left() + 0.5,
+					"width={width}: msg={msg:?} overlaps cancel={cancel:?}"
+				);
+				assert!(
+					cancel.right() <= confirm.left() + 0.5,
+					"width={width}: cancel={cancel:?} overlaps confirm={confirm:?}"
+				);
+			} else {
+				assert!(
+					msg.bottom() <= cancel.top() + 0.5,
+					"width={width}: stacked msg={msg:?} should sit above cancel={cancel:?}"
+				);
+			}
+			out.drop_without_applying_deltas();
+		}
+
+		// Tiny containers and negative numeric_cell widths must stay bounded without panicking.
+		let out = ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					egui::vec2(72.0, 200.0),
+				)),
+				..Default::default()
+			},
+			|ui| {
+				ui.scope_builder(
+					egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(64.0, 200.0),
+					)),
+					|ui| {
+						skeleton_rows(ui, 2, 44.0, true);
+						let _ = numeric_cell(ui, -10.0, "42", palette(ui).text);
+						let avail = ui.available_width();
+						let chip = choice_chip(ui, false, "A very long preset option label");
+						assert!(
+							chip.rect.width() <= 64.5,
+							"avail={avail} chip.rect={:?}",
+							chip.rect
+						);
+						let mut on = true;
+						let _ = switch(ui, "A narrow switch label", Some("Detail"), &mut on);
+					},
+				);
+			},
+		);
+		for shape in &out.shapes {
+			if let egui::Shape::Rect(r) = &shape.shape {
+				assert!(
+					r.rect.right() <= 64.5,
+					"primitive rect overflowed 64px container: {:?}",
+					r.rect
+				);
+			}
+		}
+		out.drop_without_applying_deltas();
 	}
 }

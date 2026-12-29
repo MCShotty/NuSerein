@@ -459,7 +459,11 @@ impl TimelineView {
 										);
 									surface.keep(&reply_preview);
 									if failed {
-										let retry = ui.small_button(retry_label);
+										let retry = crate::design::compact_button(
+											ui,
+											&retry_label,
+											crate::design::ButtonKind::Neutral,
+										);
 										if retry.clicked() {
 											self.reply_retry = Some(reply);
 										}
@@ -705,7 +709,7 @@ impl TimelineView {
 											});
 											let btn = ui
 												.add_enabled_ui(!in_this_call, |ui| {
-													crate::design::button(
+													crate::design::compact_button(
 														ui,
 														&label,
 														crate::design::ButtonKind::Primary,
@@ -730,7 +734,7 @@ impl TimelineView {
 														.color(colors.danger),
 													);
 												});
-											let btn = crate::design::button(
+											let btn = crate::design::compact_button(
 												ui,
 												&crate::i18n::translate("call-history-call-back"),
 												crate::design::ButtonKind::Outline,
@@ -751,7 +755,7 @@ impl TimelineView {
 													.color(colors.muted),
 												);
 											}
-											let btn = crate::design::button(
+											let btn = crate::design::compact_button(
 												ui,
 												&crate::i18n::translate("call-history-call-back"),
 												crate::design::ButtonKind::Outline,
@@ -762,7 +766,7 @@ impl TimelineView {
 											}
 										}
 									} else {
-										let btn = crate::design::button(
+										let btn = crate::design::compact_button(
 											ui,
 											&crate::i18n::translate(if in_this_call {
 												"call-history-in-call"
@@ -1058,7 +1062,7 @@ impl TimelineView {
 													colors.border
 												},
 											))
-											.corner_radius(6)
+											.corner_radius(crate::design::RADIUS_CONTROL)
 											.inner_margin(egui::Margin::symmetric(8, 6))
 											.show(ui, |ui| {
 												let mut output =
@@ -1163,7 +1167,7 @@ impl TimelineView {
 												RichText::new(crate::i18n::translate(
 													"timeline-inline-edit-escape-prefix",
 												))
-												.size(11.5)
+												.size(crate::design::FONT_CAPTION)
 												.color(colors.muted),
 											);
 											if ui
@@ -1172,7 +1176,7 @@ impl TimelineView {
 														RichText::new(crate::i18n::translate(
 															"timeline-inline-edit-cancel",
 														))
-														.size(11.5)
+														.size(crate::design::FONT_CAPTION)
 														.color(colors.link),
 													)
 													.frame(false),
@@ -1186,7 +1190,7 @@ impl TimelineView {
 												RichText::new(crate::i18n::translate(
 													"timeline-inline-edit-enter-mid",
 												))
-												.size(11.5)
+												.size(crate::design::FONT_CAPTION)
 												.color(colors.muted),
 											);
 											if ui
@@ -1195,7 +1199,7 @@ impl TimelineView {
 														RichText::new(crate::i18n::translate(
 															"timeline-inline-edit-save",
 														))
-														.size(11.5)
+														.size(crate::design::FONT_CAPTION)
 														.color(colors.link),
 													)
 													.frame(false),
@@ -1214,7 +1218,7 @@ impl TimelineView {
 															"timeline-inline-edit-saving",
 														)
 													))
-													.size(11.5)
+													.size(crate::design::FONT_CAPTION)
 													.color(colors.muted),
 												);
 											}
@@ -1244,7 +1248,7 @@ impl TimelineView {
 														state.message_author_name(message),
 													)],
 												))
-												.size(14.5)
+												.size(crate::design::FONT_BODY)
 												.italics()
 												.color(colors.muted),
 											);
@@ -1633,7 +1637,7 @@ impl TimelineView {
 											}
 											if channel_name.is_some() && origin_time.is_some() {
 												ui.label(
-													RichText::new("•")
+													RichText::new("·")
 														.size(12.0)
 														.color(colors.muted),
 												);
@@ -1651,7 +1655,7 @@ impl TimelineView {
 											if can_jump && let Some(cid) = origin.channel_id {
 												if channel_name.is_some() || origin_time.is_some() {
 													ui.label(
-														RichText::new("•")
+														RichText::new("·")
 															.size(12.0)
 															.color(colors.muted),
 													);

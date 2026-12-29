@@ -132,7 +132,7 @@ impl Editor {
 									self.edits.level = Some(value);
 								}
 							}
-							design::card_divider(ui);
+							design::divider(ui);
 							for (label, original, edit) in [
 								(
 									"server-notifications-mute",
@@ -282,7 +282,7 @@ impl Editor {
 		guild: Id,
 		commands: &mut Vec<Command>,
 	) {
-		design::card_divider(ui);
+		design::divider(ui);
 		design::section(
 			ui,
 			&translate("qol-notification-overrides"),

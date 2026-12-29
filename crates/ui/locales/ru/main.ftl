@@ -241,11 +241,11 @@ account-menu-status-invisible = Невидимый
 
 ## crates/ui/src/archives.rs
 # Context: show
-archives-active-threads = АКТИВНЫЕ ВЕТКИ
+archives-active-threads = Активные ветки
 # Context: show
 archives-show-active-threads-come-from-the-session-older-threads-load-25 = Активные потоки исходят из сеанса; старые потоки загружают 25 одновременно. Открытие загружает сообщения без присоединения.
 # Context: show
-archives-show-archives-active-threads = архивирует активные темы
+archives-show-archives-active-threads = активные ветки
 # Context: show
 archives-show-archives-are-unavailable-while-disconnected-or-without-channel-access = Архивы недоступны при отключении или отсутствии доступа к каналу.
 # Context: show
@@ -261,7 +261,7 @@ archives-show-no-older-threads-reported-by-the-service = Служба не со�
 # Context: show
 archives-show-no-older-threads-returned = Ни одна старая тема не возвращена.
 # Context: show
-archives-show-older-threads = СТАРЫЕ ВЕТКИ
+archives-show-older-threads = Старые ветки
 # Context: show
 archives-show-private-archives-require-permission-from-the-service = Для частных архивов требуется разрешение службы.
 # Context: show
@@ -755,7 +755,7 @@ design-account-row-with-remove-forget-this-account-on-this-device = Забыть
 # Context: color_edit
 design-color-edit-hex-color-rrggbb-click-to-type-or-paste = Шестнадцатеричный цвет: #RRGGBB. Нажмите, чтобы ввести или вставить.
 # Context: save_bar
-design-save-bar-careful-you-have-unsaved-changes = Осторожно — у вас есть несохраненные изменения!
+design-save-bar-careful-you-have-unsaved-changes = Есть несохраненные изменения
 design-save-bar-save-changes = Сохранить изменения
 design-save-bar-reset = Сбросить
 
@@ -2798,7 +2798,7 @@ server-integrations-app-service = Услуга
 # Context: app
 server-integrations-app-this-integration-is-no-longer-available = Эта интеграция больше не доступна.
 # Context: copy_button
-server-integrations-copy-button-copied = Скопировано!
+server-integrations-copy-button-copied = Скопировано
 # Context: copy_button
 server-integrations-copy-button-copy-webhook-url = Скопировать URL-адрес вебхука
 # Context: editor
@@ -2954,7 +2954,7 @@ server-invite-uses-label-no-limit = Без ограничений
 # Context: show
 server-invites-show-active-invite-links = АКТИВНЫЕ ПРИГЛАШАЮЩИЕ ССЫЛКИ
 # Context: show
-server-invites-show-copied = Скопировано!
+server-invites-show-copied = Скопировано
 # Context: show
 server-invites-show-copy-invite-link = Скопировать ссылку-приглашение
 # Context: show
@@ -3048,9 +3048,9 @@ server-roles-display-second-gradient-color = Второй цвет градие�
 # Context: display
 server-roles-display-this-is-how-members-with-this-role-appear = Вот как выглядят участники с этой ролью.
 # Context: display
-server-roles-display-upload-an-image-under-256-kib-or-choose-a-unicode = Загрузите изображение размером до 256 КиБ или выберите смайлик Unicode. Мы рекомендуем размер не менее 64×64 пикселей.
+server-roles-display-upload-an-image-under-256-kib-or-choose-a-unicode = Загрузите изображение размером до 256 КБ или выберите смайлик Unicode. Мы рекомендуем размер не менее 64×64 пикселей.
 # Context: editor
-server-roles-editor-back-to-roles = ← Назад к Роли
+server-roles-editor-back-to-roles = Назад к Роли
 # Context: editor
 server-roles-editor-choose-role = Выберите роль
 # Context: editor
@@ -3115,7 +3115,7 @@ server-roles-members-search-members = Поиск участников
 # Context: members
 server-roles-members-showing = Показаны
 # Context: navigation
-server-roles-navigation-back = ← НАЗАД
+server-roles-navigation-back = Назад
 # Context: navigation
 server-roles-navigation-create-role = Создать роль
 # Context: permissions
@@ -3381,7 +3381,7 @@ server-stickers-show-description-optional = Описание (необязате
 # Context: show
 server-stickers-show-edit = Редактировать
 # Context: show
-server-stickers-show-for-example = Например: 🐀
+server-stickers-show-for-example = Например: :rat:
 # Context: show
 server-stickers-show-loading = Загрузка…
 # Context: show
@@ -3477,7 +3477,7 @@ settings-activity-status-request-failed = Не удалось запросить
 # Context: activity_settings
 settings-activity-current-game = Текущая игра
 # Context: activity_settings
-settings-activity-now-playing = Сейчас играете!
+settings-activity-now-playing = Сейчас играете
 # Context: activity_settings
 settings-activity-stop-detecting-current = Не та игра? Перестаньте её обнаруживать.
 # Context: activity_settings
@@ -3489,7 +3489,7 @@ settings-activity-turn-on-sharing = Включите выше «Делитесь
 # Context: activity_settings
 settings-activity-not-seeing-your-game = Не видите свою игру?
 # Context: activity_settings
-settings-activity-add-it = Добавьте её!
+settings-activity-add-it = Добавьте её
 # Context: activity_settings
 settings-activity-added-games = Добавленные игры
 # Context: activity_settings
@@ -3975,7 +3975,7 @@ timeline-show-with-scroll-display-limited-copy-message-for-the-full-text = От�
 # Context: show_with_scroll
 timeline-show-with-scroll-edited = (отредактировано)
 # Context: show_with_scroll
-timeline-show-with-scroll-forwarded = ↪ Переадресовано
+timeline-show-with-scroll-forwarded = Переадресовано
 # Context: show_with_scroll
 # Context: show_with_scroll
 timeline-show-with-scroll-history-is-not-available-yet-use-reload-to-try-again = История пока недоступна. Используйте «Обновить», чтобы повторить попытку.
@@ -3988,7 +3988,7 @@ timeline-show-with-scroll-message-history-is-unavailable-with-current-permission
 # Context: show_with_scroll
 timeline-show-with-scroll-no-messages-yet-start-the-conversation-below = Сообщений пока нет. Начните разговор ниже.
 # Context: show_with_scroll
-timeline-show-with-scroll-only-you-can-see-this = Это можете видеть только вы •
+timeline-show-with-scroll-only-you-can-see-this = Это можете видеть только вы ·
 # Context: show_with_scroll
 timeline-show-with-scroll-open-in-discord = Открыть в Discord
 # Context: show_with_scroll
@@ -4472,7 +4472,7 @@ pending-status-sending = Отправка…
 pending-status-unknown = Статус доставки неизвестен
 pending-status-not-sent = Не отправлено
 pending-status-sent = Отправлено
-profiles-friend-action-remove = Друзья ✓ · нажмите, чтобы удалить
+profiles-friend-action-remove = Друзья
 profiles-friend-action-accept = Принять запрос в друзья
 profiles-friend-action-sent = Запрос в друзья отправлен
 profiles-friend-action-loading = Загрузка статуса дружбы…
@@ -5200,8 +5200,8 @@ attachments-viewer-loading-image = Загрузка изображения
 attachments-viewer-full-quality-unavailable = Полное качество недоступно.
 attachments-viewer-view-image = Просмотреть изображение { $name }
 attachments-viewer-enlarge-image = Увеличить изображение
-attachments-viewer-previous = Предыдущий ( ← )
-attachments-viewer-next = Далее (→)
+attachments-viewer-previous = Предыдущий
+attachments-viewer-next = Далее
 video-provider-fullscreen = Полноэкранный режим
 video-provider-exit-fullscreen = Выйти из полноэкранного режима
 conversation-unsupported-type = Неподдерживаемый тип сообщения { $kind } · Предварительный просмотр недоступен.

@@ -35,6 +35,24 @@ impl ModerationUi {
 	pub fn overlay_open(&self) -> bool {
 		self.confirmation.is_some()
 	}
+	pub(crate) fn show_confirmation_only(
+		&mut self,
+		ctx: &egui::Context,
+		state: &mut State,
+		guild: Id,
+		commands: &mut Vec<Command>,
+	) {
+		let available = !state.server_admin.pending && (state.demo || state.gateway_connected);
+		if let Some(action) = self.show_confirmation(ctx, state, guild, available) {
+			let write = action.write();
+			if let Some(command) =
+				state.request_server_admin(guild, server_admin::Action::Moderation(action))
+			{
+				self.submitted = write;
+				commands.push(command);
+			}
+		}
+	}
 	pub fn load_bans(&mut self, state: &mut State, guild: Id) -> Option<Command> {
 		if !state.can_view_guild_bans(guild)
 			|| state.server_admin.pending
@@ -126,7 +144,7 @@ impl ModerationUi {
 		let available = !state.server_admin.pending && (state.demo || state.gateway_connected);
 		let mut action = None;
 		if !self.actions_only {
-			design::section(
+			design::page_header(
 				ui,
 				&i18n::translate(if self.bans_only {
 					"moderation-bans"
@@ -134,6 +152,7 @@ impl ModerationUi {
 					"moderation-title"
 				}),
 				None,
+				|_| {},
 			);
 		}
 		if let Some(error) = state.server_admin.error {
@@ -230,7 +249,7 @@ impl ModerationUi {
 								"{} {until}",
 								i18n::translate("moderation-timeout-until")
 							))
-							.size(12.5)
+							.size(design::FONT_CAPTION)
 							.color(colors.warning),
 						);
 					}
@@ -546,7 +565,7 @@ impl ModerationUi {
 													if let Some(reason) = &ban.reason {
 														ui.label(
 															egui::RichText::new(reason)
-																.size(12.5)
+																.size(design::FONT_CAPTION)
 																.color(colors.muted),
 														);
 													}
@@ -573,127 +592,8 @@ impl ModerationUi {
 				}
 			}
 		}
-		if let Some(confirmation) = self.confirmation {
-			let user = match confirmation {
-				Confirmation::Change(user, _) | Confirmation::Unban(user) => user,
-			};
-			let name = state
-				.server_admin
-				.moderation_target
-				.as_ref()
-				.filter(|member| member.user.id == user)
-				.map(|member| member.user.name.clone())
-				.or_else(|| {
-					state
-						.server_admin
-						.bans
-						.as_ref()
-						.and_then(|page| page.items.iter().find(|row| row.user.id == user))
-						.map(|ban| ban.user.name.clone())
-				})
-				.unwrap_or_else(|| user.to_string());
-			let (title, verb) = match confirmation {
-				Confirmation::Unban(_) => ("moderation-confirm-unban", "moderation-unban"),
-				Confirmation::Change(_, Change::Kick) => {
-					("moderation-confirm-kick", "moderation-kick")
-				}
-				Confirmation::Change(_, Change::Ban { .. }) => {
-					("moderation-confirm-ban", "moderation-ban")
-				}
-				Confirmation::Change(_, Change::Timeout { until: Some(_) }) => {
-					("moderation-confirm-timeout", "moderation-timeout")
-				}
-				Confirmation::Change(_, Change::Timeout { until: None }) => (
-					"moderation-confirm-remove-timeout",
-					"moderation-remove-timeout",
-				),
-			};
-			let request = match confirmation {
-				Confirmation::Unban(user) => Action::Unban {
-					user,
-					reason: self.reason.clone(),
-				},
-				Confirmation::Change(user, change) => Action::Change {
-					user,
-					change,
-					reason: self.reason.clone(),
-				},
-			};
-			let allowed = available
-				&& !state.server_admin.needs_refresh
-				&& state.server_admin_action_allowed(
-					guild,
-					&server_admin::Action::Moderation(request.clone()),
-				);
-			let mut confirm = false;
-			let mut cancel = false;
-			let response = dialog::Dialog::new("moderation-confirm", i18n::translate(title))
-				.danger()
-				.width(440.0)
-				.show(ui.ctx(), |body| {
-					body.content(|ui| {
-						ui.strong(&name);
-						design::hint(
-							ui,
-							&i18n::translate_args(
-								"moderation-confirm-target",
-								&[("id", &user.to_string())],
-							),
-						);
-						match confirmation {
-							Confirmation::Change(_, Change::Ban { delete_seconds: 0 }) => {
-								ui.label(i18n::translate("moderation-keep-messages"));
-							}
-							Confirmation::Change(_, Change::Ban { delete_seconds }) => {
-								ui.label(i18n::translate_args(
-									"moderation-confirm-delete-history",
-									&[("duration", &duration(delete_seconds))],
-								));
-							}
-							Confirmation::Change(_, Change::Timeout { until: Some(at) }) => {
-								let until = i64::try_from(at / 1_000_000_000)
-									.ok()
-									.and_then(|s| crate::local_time::discord_timestamp(s, b'f'))
-									.unwrap_or_else(|| {
-										i18n::translate("moderation-confirm-expiry-unavailable")
-									});
-								ui.label(i18n::translate_args(
-									"moderation-confirm-expires",
-									&[("expiry", &until)],
-								));
-							}
-							_ => {}
-						}
-						crate::server_automod::reason(ui, &mut self.reason);
-					});
-					body.footer(|ui| {
-						cancel =
-							dialog::action(ui, "dialog-module-cancel", dialog::Action::Neutral)
-								.clicked();
-						confirm = ui
-							.add_enabled_ui(allowed, |ui| {
-								dialog::action(ui, verb, dialog::Action::Danger)
-							})
-							.inner
-							.clicked();
-					});
-				});
-			if (response.close || cancel) && !state.server_admin.pending {
-				self.confirmation = None;
-			}
-			if confirm {
-				action = Some(match confirmation {
-					Confirmation::Unban(user) => Action::Unban {
-						user,
-						reason: self.reason.clone(),
-					},
-					Confirmation::Change(user, change) => Action::Change {
-						user,
-						change,
-						reason: self.reason.clone(),
-					},
-				});
-			}
+		if let Some(next) = self.show_confirmation(ui.ctx(), state, guild, available) {
+			action = Some(next);
 		}
 		if let Some(action) = action {
 			let write = action.write();
@@ -704,6 +604,120 @@ impl ModerationUi {
 				commands.push(command);
 			}
 		}
+	}
+	fn show_confirmation(
+		&mut self,
+		ctx: &egui::Context,
+		state: &State,
+		guild: Id,
+		available: bool,
+	) -> Option<Action> {
+		let confirmation = self.confirmation?;
+		let user = match confirmation {
+			Confirmation::Change(user, _) | Confirmation::Unban(user) => user,
+		};
+		let name = state
+			.server_admin
+			.moderation_target
+			.as_ref()
+			.filter(|member| member.user.id == user)
+			.map(|member| member.user.name.clone())
+			.or_else(|| {
+				state
+					.server_admin
+					.bans
+					.as_ref()
+					.and_then(|page| page.items.iter().find(|row| row.user.id == user))
+					.map(|ban| ban.user.name.clone())
+			})
+			.unwrap_or_else(|| user.to_string());
+		let (title, verb) = match confirmation {
+			Confirmation::Unban(_) => ("moderation-confirm-unban", "moderation-unban"),
+			Confirmation::Change(_, Change::Kick) => ("moderation-confirm-kick", "moderation-kick"),
+			Confirmation::Change(_, Change::Ban { .. }) => {
+				("moderation-confirm-ban", "moderation-ban")
+			}
+			Confirmation::Change(_, Change::Timeout { until: Some(_) }) => {
+				("moderation-confirm-timeout", "moderation-timeout")
+			}
+			Confirmation::Change(_, Change::Timeout { until: None }) => (
+				"moderation-confirm-remove-timeout",
+				"moderation-remove-timeout",
+			),
+		};
+		let request = match confirmation {
+			Confirmation::Unban(user) => Action::Unban {
+				user,
+				reason: self.reason.clone(),
+			},
+			Confirmation::Change(user, change) => Action::Change {
+				user,
+				change,
+				reason: self.reason.clone(),
+			},
+		};
+		let allowed = available
+			&& !state.server_admin.needs_refresh
+			&& state.server_admin_action_allowed(
+				guild,
+				&server_admin::Action::Moderation(request.clone()),
+			);
+		let mut confirm = false;
+		let mut cancel = false;
+		let response = dialog::Dialog::new("moderation-confirm", i18n::translate(title))
+			.danger()
+			.width(440.0)
+			.show(ctx, |body| {
+				body.content(|ui| {
+					ui.strong(&name);
+					design::hint(
+						ui,
+						&i18n::translate_args(
+							"moderation-confirm-target",
+							&[("id", &user.to_string())],
+						),
+					);
+					match confirmation {
+						Confirmation::Change(_, Change::Ban { delete_seconds: 0 }) => {
+							ui.label(i18n::translate("moderation-keep-messages"));
+						}
+						Confirmation::Change(_, Change::Ban { delete_seconds }) => {
+							ui.label(i18n::translate_args(
+								"moderation-confirm-delete-history",
+								&[("duration", &duration(delete_seconds))],
+							));
+						}
+						Confirmation::Change(_, Change::Timeout { until: Some(at) }) => {
+							let until = i64::try_from(at / 1_000_000_000)
+								.ok()
+								.and_then(|s| crate::local_time::discord_timestamp(s, b'f'))
+								.unwrap_or_else(|| {
+									i18n::translate("moderation-confirm-expiry-unavailable")
+								});
+							ui.label(i18n::translate_args(
+								"moderation-confirm-expires",
+								&[("expiry", &until)],
+							));
+						}
+						_ => {}
+					}
+					crate::server_automod::reason(ui, &mut self.reason);
+				});
+				body.footer(|ui| {
+					confirm = ui
+						.add_enabled_ui(allowed, |ui| {
+							dialog::action(ui, verb, dialog::Action::Danger)
+						})
+						.inner
+						.clicked();
+					cancel = dialog::action(ui, "dialog-module-cancel", dialog::Action::Neutral)
+						.clicked();
+				});
+			});
+		if (response.close || cancel) && !state.server_admin.pending {
+			self.confirmation = None;
+		}
+		confirm.then_some(request)
 	}
 }
 fn duration(seconds: u32) -> String {

@@ -96,6 +96,7 @@ pub(crate) struct ThemeEditor {
 	tab: EditorTab,
 	region: ImageRegion,
 	discard: bool,
+	confirmed_discard: bool,
 	show_errors: bool,
 	validation_error: Option<(EditorTab, &'static str)>,
 	reveal_advanced_colors: bool,
@@ -160,6 +161,7 @@ impl ThemeEditor {
 			tab: EditorTab::Basics,
 			region: ImageRegion::MessageList,
 			discard: false,
+			confirmed_discard: false,
 			show_errors: false,
 			validation_error: None,
 			reveal_advanced_colors: false,
@@ -449,6 +451,23 @@ impl ThemeEditor {
 				appearance_switch(ui, &mut self.dark);
 			}
 		});
+		if self.discard {
+			ui.add_space(8.0);
+			match design::inline_confirm(
+				ui,
+				&crate::i18n::translate("theme-editor-discard-message"),
+				&crate::i18n::translate("theme-editor-discard-confirm"),
+				&crate::i18n::translate("theme-editor-discard-cancel"),
+				true,
+			) {
+				Some(true) => {
+					self.discard = false;
+					self.confirmed_discard = true;
+				}
+				Some(false) => self.discard = false,
+				None => {}
+			}
+		}
 		ui.add_space(4.0);
 		design::card_divider(ui);
 		close
@@ -1049,21 +1068,8 @@ impl ThemeEditor {
 				}
 			}
 		});
-		if self.discard {
-			match dialog::Confirm::new(
-				"discard-theme-draft",
-				crate::i18n::translate("theme-editor-discard-title"),
-				crate::i18n::translate("theme-editor-discard-message"),
-			)
-			.confirm_label(crate::i18n::translate("theme-editor-discard-confirm"))
-			.cancel_label(crate::i18n::translate("theme-editor-discard-cancel"))
-			.danger()
-			.show(ui.ctx())
-			{
-				Some(dialog::Choice::Confirmed) => return true,
-				Some(dialog::Choice::Cancelled) => self.discard = false,
-				None => {}
-			}
+		if std::mem::take(&mut self.confirmed_discard) {
+			return true;
 		}
 		false
 	}
@@ -1661,59 +1667,8 @@ fn settings_row(
 	controls: impl FnOnce(&mut egui::Ui) -> bool,
 ) -> bool {
 	ui.push_id(label, |ui| {
-		let label = crate::i18n::translate_if_key(label);
-		let description = description.map(crate::i18n::translate_if_key);
 		ui.add_space(4.0);
-		let height = if description.is_some() { 54.0 } else { 42.0 };
-		let heading = |ui: &mut egui::Ui| {
-			ui.label(design::medium(ui, &label, 14.0).color(design::palette(ui).text_strong));
-			if let Some(description) = description {
-				ui.add(
-					egui::Label::new(
-						egui::RichText::new(description)
-							.size(12.0)
-							.color(design::palette(ui).muted),
-					)
-					.wrap(),
-				);
-			}
-		};
-		if ui.available_width() < 500.0 {
-			heading(ui);
-			ui.allocate_ui_with_layout(
-				egui::vec2(ui.available_width(), 42.0),
-				egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
-				controls,
-			)
-			.inner
-		} else {
-			ui.allocate_ui_with_layout(
-				egui::vec2(ui.available_width(), height),
-				egui::Layout::left_to_right(egui::Align::Center),
-				|ui| {
-					let width = 250.0;
-					let label_width =
-						(ui.available_width() - width - ui.spacing().item_spacing.x).max(1.0);
-					ui.allocate_ui_with_layout(
-						egui::vec2(label_width, height),
-						egui::Layout::top_down(egui::Align::Min)
-							.with_main_align(egui::Align::Center),
-						|ui| {
-							ui.set_min_width(label_width);
-							ui.set_min_height(height);
-							heading(ui);
-						},
-					);
-					ui.allocate_ui_with_layout(
-						egui::vec2(width, 42.0),
-						egui::Layout::left_to_right(egui::Align::Center),
-						controls,
-					)
-					.inner
-				},
-			)
-			.inner
-		}
+		design::row(ui, label, description, controls)
 	})
 	.inner
 }
@@ -1725,19 +1680,17 @@ fn text_field(
 	hint: &str,
 ) -> bool {
 	ui.push_id(label, |ui| {
-		let label = crate::i18n::translate_if_key(label);
 		let hint = crate::i18n::translate_if_key(hint);
-		let colors = design::palette(ui);
-		let label = ui.label(design::medium(ui, &label, 13.0).color(colors.text_strong));
+		let heading = design::label(ui, label);
 		let changed = design::input(
 			ui,
 			egui::TextEdit::singleline(value)
 				.align(egui::Align2::LEFT_CENTER)
 				.char_limit(limit)
-				.font(egui::FontId::proportional(15.0))
+				.font(egui::FontId::proportional(design::FONT_BODY))
 				.hint_text(hint),
 		)
-		.labelled_by(label.id)
+		.labelled_by(heading.id)
 		.changed();
 		ui.add_space(8.0);
 		changed

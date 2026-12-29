@@ -420,30 +420,30 @@ pub(super) fn animation_policy_label(policy: model::AnimationPolicy) -> String {
 
 fn optional_toggle(ui: &mut egui::Ui, key: &'static str, current: Option<bool>) -> Option<bool> {
 	let label = tr(key);
-	if let Some(mut value) = current {
-		return design::switch(ui, &label, None, &mut value)
-			.changed()
-			.then_some(value);
-	}
-	let mut value = None;
+	let mut selected = current;
+	let selected_text = match current {
+		Some(true) => tr("server-integrations-app-enabled"),
+		Some(false) => tr("server-integrations-app-disabled"),
+		None => tr("privacy-discord-default"),
+	};
 	design::row(ui, &label, None, |ui| {
 		egui::ComboBox::from_id_salt(("optional-privacy-setting", key))
-			.width(150.0)
-			.selected_text(tr("privacy-discord-default"))
+			.width(design::CONTROL_DROPDOWN_WIDTH)
+			.selected_text(selected_text)
 			.show_ui(ui, |ui| {
 				ui.selectable_value(
-					&mut value,
+					&mut selected,
 					Some(true),
 					tr("server-integrations-app-enabled"),
 				);
 				ui.selectable_value(
-					&mut value,
+					&mut selected,
 					Some(false),
 					tr("server-integrations-app-disabled"),
 				);
 			});
 	});
-	value
+	(selected != current).then_some(selected).flatten()
 }
 fn visibility_label(value: ProfileVisibility) -> String {
 	tr(match value {
@@ -720,7 +720,7 @@ mod privacy_tests {
 					},
 					|ui| view.privacy_settings(ui, &mut state, &mut commands, content_filters),
 				);
-				let title = language.text(title_key).to_uppercase();
+				let title = language.text(title_key);
 				assert!(
 					output
 						.platform_output

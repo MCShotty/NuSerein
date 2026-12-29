@@ -102,20 +102,16 @@ impl VoiceMessages {
 				}
 				ui.horizontal(|ui| {
 					ui.label(
-						RichText::new(format!(
-							"{}:{:02}",
-							self.elapsed_ms / 60_000,
-							(self.elapsed_ms / 1000) % 60
-						))
-						.size(28.0)
-						.color(colors.text_strong),
+						RichText::new(crate::voice::call_duration(self.elapsed_ms / 1000))
+							.font(design::numeric_font(design::FONT_PAGE))
+							.color(colors.text_strong),
 					);
 					ui.label(
 						RichText::new(format!(
-							"/ {}:{:02}",
-							config.max_duration_seconds / 60,
-							config.max_duration_seconds % 60
+							"/ {}",
+							crate::voice::call_duration(u64::from(config.max_duration_seconds))
 						))
+						.font(design::numeric_font(design::FONT_BODY))
 						.color(colors.muted),
 					);
 				});
@@ -123,7 +119,8 @@ impl VoiceMessages {
 					egui::vec2(ui.available_width(), 72.0),
 					egui::Sense::hover(),
 				);
-				ui.painter().rect_filled(rect, 8, colors.raised);
+				ui.painter()
+					.rect_filled(rect, design::RADIUS_MICRO, colors.raised);
 				let inner = rect.shrink(12.0);
 				if config.waveform_style == WaveformStyle::Line {
 					let points: Vec<_> = self
@@ -155,6 +152,21 @@ impl VoiceMessages {
 						);
 					}
 				}
+				if let Some((sent, total)) = self.progress {
+					let frac = (sent as f32 / total.max(1) as f32).clamp(0.0, 1.0);
+					let bar = egui::Rect::from_min_max(
+						egui::pos2(rect.left(), rect.bottom() - 4.0),
+						rect.right_bottom(),
+					);
+					ui.painter()
+						.rect_filled(bar, design::RADIUS_MICRO, colors.border);
+					let fill = egui::Rect::from_min_size(
+						bar.min,
+						egui::vec2(bar.width() * frac, bar.height()),
+					);
+					ui.painter()
+						.rect_filled(fill, design::RADIUS_MICRO, colors.accent);
+				}
 				let status = match self.phase {
 					Phase::Ready => "voice-message-ready",
 					Phase::Starting => "voice-message-starting",
@@ -162,43 +174,21 @@ impl VoiceMessages {
 					Phase::Recording => "voice-message-recording",
 					Phase::Finalizing => "voice-message-finalizing",
 					Phase::Review => "voice-message-review",
-					Phase::Sending => "voice-message-sending",
+					Phase::Sending => "voice-message-cancel-send",
 					Phase::Failed(error) => {
 						design::notice(ui, design::Level::Error, error);
 						"voice-message-retry"
 					}
 				};
-				ui.label(RichText::new(crate::i18n::translate(status)).color(colors.muted));
-				if let Some((sent, total)) = self.progress {
-					ui.add(egui::ProgressBar::new(sent as f32 / total.max(1) as f32));
-				}
+				ui.label(
+					RichText::new(crate::i18n::translate(status))
+						.size(design::FONT_CAPTION)
+						.color(colors.muted),
+				)
+				.on_hover_text(crate::i18n::translate("voice-message-private"));
 				if let Some(error) = self.review_error {
 					design::notice(ui, design::Level::Error, error);
 				}
-				if self.phase == Phase::Review {
-					let label = if self.reviewing {
-						"voice-message-stop-listening"
-					} else {
-						"voice-message-listen"
-					};
-					if ui
-						.add_enabled_ui(!state.demo, |ui| {
-							dialog::action(ui, label, dialog::Action::Neutral)
-						})
-						.inner
-						.clicked()
-					{
-						request = Some(if self.reviewing {
-							Request::StopListening
-						} else {
-							Request::Listen
-						});
-					}
-				}
-				if self.phase == Phase::Sending {
-					design::hint(ui, "voice-message-cancel-send");
-				}
-				design::hint(ui, "voice-message-private");
 			});
 			body.footer(|ui| {
 				match self.phase {
@@ -229,6 +219,24 @@ impl VoiceMessages {
 							.clicked()
 						{
 							request = Some(Request::Send);
+						}
+						let label = if self.reviewing {
+							"voice-message-stop-listening"
+						} else {
+							"voice-message-listen"
+						};
+						if ui
+							.add_enabled_ui(!state.demo, |ui| {
+								dialog::action(ui, label, dialog::Action::Neutral)
+							})
+							.inner
+							.clicked()
+						{
+							request = Some(if self.reviewing {
+								Request::StopListening
+							} else {
+								Request::Listen
+							});
 						}
 					}
 					Phase::Finalizing | Phase::Sending => {

@@ -464,7 +464,11 @@ impl SoundsUi {
 								design::button(
 									ui,
 									"server-sounds-upload-sound",
-									design::ButtonKind::Primary,
+									if self.upload.is_none() {
+										design::ButtonKind::Primary
+									} else {
+										design::ButtonKind::Outline
+									},
 								)
 							},
 						)
@@ -498,10 +502,6 @@ impl SoundsUi {
 					"server-sounds-loading"
 				}));
 			});
-		}
-		if can_create {
-			design::hint(ui, "server-sounds-hint");
-			ui.add_space(12.0);
 		}
 		if self.choosing {
 			ui.weak(crate::i18n::translate("server-sounds-preparing"));
@@ -893,7 +893,7 @@ fn waveform(ui: &mut egui::Ui, upload: &mut Upload, enabled: bool) {
 		egui::pos2(button.center().x, button.bottom() + 12.0),
 		egui::Align2::CENTER_CENTER,
 		format!("{:.2}s", (upload.end - upload.start) / 1000.0),
-		egui::FontId::proportional(11.0),
+		design::numeric_font(design::FONT_CAPTION),
 		if upload.end - upload.start > MAX_MS + 0.5 {
 			colors.warning
 		} else {

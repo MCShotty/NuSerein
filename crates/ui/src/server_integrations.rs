@@ -1,5 +1,5 @@
 //! Permission-aware integration cards and a single bounded webhook draft.
-use crate::{avatars::Avatars, design, dialog, icons};
+use crate::{avatars::Avatars, design, icons};
 use client_core::{Command, State};
 use egui::{RichText, Vec2};
 use model::{
@@ -43,6 +43,7 @@ struct Draft {
 	name: String,
 	channel: Option<Id>,
 }
+#[derive(Clone)]
 struct Deletion {
 	action: Action,
 	name: String,
@@ -174,7 +175,7 @@ impl IntegrationsUi {
 		matches!(self.page, Page::Overview | Page::Webhooks | Page::Follows)
 	}
 	pub fn overlay_open(&self) -> bool {
-		self.delete.is_some()
+		false
 	}
 	pub fn sync(&mut self, state: &State, guild: Id) {
 		if self.avatar_submitted && !state.server_admin.pending {
@@ -281,7 +282,6 @@ impl IntegrationsUi {
 	) {
 		let previous_page = self.page;
 		let mut action = None;
-		ui.set_max_width(ui.available_width().min(720.0));
 		if self.page != Page::Overview {
 			let back = !self.has_changes();
 			if ui
@@ -332,16 +332,7 @@ impl IntegrationsUi {
 			|ui| {
 				if ui
 					.add_enabled_ui(reload_enabled, |ui| {
-						// Centred on the header buttons' baseline.
-						egui::Frame::new()
-							.inner_margin(egui::Margin {
-								top: 5,
-								..Default::default()
-							})
-							.show(ui, |ui| {
-								design::text_action(ui, "server-integrations-show-reload")
-							})
-							.inner
+						design::text_action(ui, "server-integrations-show-reload")
 					})
 					.inner
 					.on_hover_text(crate::i18n::translate(
@@ -372,6 +363,42 @@ impl IntegrationsUi {
 					},
 				));
 			});
+		}
+		if let Some(deletion) = self.delete.clone() {
+			if !allowed(state, guild, &deletion.action) {
+				self.delete = None;
+			} else {
+				let integration = matches!(deletion.action, Action::DeleteIntegration { .. });
+				let message = crate::i18n::translate_args(
+					if integration {
+						"server-integrations-delete-integration-message"
+					} else {
+						"server-integrations-delete-webhook-message"
+					},
+					&[("name", &deletion.name)],
+				);
+				let can_confirm = writable(state) && !self.deleting;
+				if let Some(confirmed) = crate::server_settings::inline_confirm_gated(
+					ui,
+					can_confirm,
+					&message,
+					if integration {
+						"server-integrations-delete-remove"
+					} else {
+						"server-integrations-webhooks-delete"
+					},
+					"dialog-module-cancel",
+					true,
+				) {
+					if confirmed && can_confirm {
+						action = Some(deletion.action);
+						self.deleting = true;
+					} else if !confirmed && !self.deleting {
+						self.delete = None;
+					}
+				}
+				ui.add_space(8.0);
+			}
 		}
 		if self.page == Page::Editor {
 			ui.add_enabled_ui(!state.server_admin.pending, |ui| {
@@ -996,7 +1023,7 @@ impl IntegrationsUi {
 							design::button(
 								ui,
 								&crate::i18n::translate("server-integrations-editor-save-avatar"),
-								design::ButtonKind::Primary,
+								design::ButtonKind::Outline,
 							)
 						})
 						.inner
@@ -1159,52 +1186,7 @@ impl IntegrationsUi {
 		guild: Id,
 		commands: &mut Vec<Command>,
 	) {
-		let Some(deletion) = &self.delete else {
-			return;
-		};
-		if !allowed(state, guild, &deletion.action) {
-			self.delete = None;
-			return;
-		}
-		let integration = matches!(deletion.action, Action::DeleteIntegration { .. });
-		let mut confirm = dialog::Confirm::new(
-			"delete-server-integration",
-			crate::i18n::translate(if integration {
-				"server-integrations-delete-integration-title"
-			} else {
-				"server-integrations-delete-webhook-title"
-			}),
-			crate::i18n::translate_args(
-				if integration {
-					"server-integrations-delete-integration-message"
-				} else {
-					"server-integrations-delete-webhook-message"
-				},
-				&[("name", &deletion.name)],
-			),
-		)
-		.danger()
-		.confirm_label(crate::i18n::translate(if integration {
-			"server-integrations-delete-remove"
-		} else {
-			"server-integrations-webhooks-delete"
-		}))
-		.enabled(writable(state));
-		if let Some(error) = state.server_admin.error {
-			confirm = confirm.note(dialog::Level::Error, error);
-		}
-		let choice = confirm.show(ctx);
-		if choice == Some(dialog::Choice::Confirmed)
-			&& let Some(command) = state.request_server_admin(
-				guild,
-				server_admin::Action::Integrations(deletion.action.clone()),
-			) {
-			commands.push(command);
-			self.deleting = true;
-		}
-		if choice == Some(dialog::Choice::Cancelled) && !self.deleting {
-			self.delete = None;
-		}
+		let _ = (ctx, state, guild, commands);
 	}
 }
 fn allowed(state: &State, guild: Id, action: &Action) -> bool {

@@ -418,15 +418,16 @@ pub(super) fn contents_scoped(
 		}
 	} else if user.kind == model::AccountKind::Human && state.friend(user.id).is_some() {
 		let notify_on = friend_online_override_active(ui, user.id);
-		let notify_label = if notify_on {
-			format!(
-				"✓ {}",
-				crate::i18n::translate("notification-friend-online-user")
-			)
+		let notify_text = crate::i18n::translate("notification-friend-online-user");
+		let notify_button = if notify_on {
+			egui::Button::new((
+				crate::icons::atom(crate::icons::Icon::Check, 14.0, colors.accent),
+				notify_text,
+			))
 		} else {
-			crate::i18n::translate("notification-friend-online-user")
+			egui::Button::new(notify_text)
 		};
-		if ui.button(notify_label).clicked() {
+		if ui.add(notify_button).clicked() {
 			*action = Some(Action::ToggleFriendOnlineNotify(user.id));
 			ui.close();
 		}

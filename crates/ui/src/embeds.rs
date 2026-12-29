@@ -961,7 +961,7 @@ pub fn poll_result(ui: &mut egui::Ui, message: &Message, can_open: bool) -> bool
 			(
 				emoji.map_or_else(|| text.to_owned(), |emoji| format!("{emoji} {text}")),
 				Some(format!(
-					"{} • {percent}%",
+					"{} · {percent}%",
 					crate::i18n::translate("embeds-poll-result-winning-answer")
 				)),
 			)
@@ -1845,7 +1845,7 @@ pub fn show(
 							false,
 						);
 					}
-					// One footer line, as on Discord: circular icon, text, then " • " and the
+					// One footer line, as on Discord: circular icon, text, then " · " and the
 					// embed time in the chosen locale date + clock style.
 					let parsed_time = embed.timestamp.as_deref().and_then(|raw| {
 						time::OffsetDateTime::parse(
@@ -1870,7 +1870,7 @@ pub fn show(
 								images.show_embed_icon(ui, icon, 20.0, demo);
 							}
 							let line = match (footer_text, when.as_deref()) {
-								(Some(text), Some(when)) => format!("{text} • {when}"),
+								(Some(text), Some(when)) => format!("{text} · {when}"),
 								(Some(text), None) => text.to_owned(),
 								(None, Some(when)) => when.to_owned(),
 								(None, None) => String::new(),
@@ -2713,7 +2713,7 @@ mod tests {
 				};
 				frame(vec![]).drop_without_applying_deltas();
 				let output = frame(vec![]);
-				let expected_radius = egui::CornerRadius::same(if variant == 4 { 8 } else { 5 });
+				let expected_radius = egui::CornerRadius::same(crate::design::RADIUS_CONTROL);
 				let pos = output
 					.shapes
 					.iter()
@@ -3327,12 +3327,11 @@ mod tests {
 		output.drop_without_applying_deltas();
 		let footer = painted
 			.iter()
-			.find(|text| text.starts_with("X • "))
+			.find(|text| text.starts_with("X · "))
 			.unwrap_or_else(|| panic!("{painted:?}"));
 		// Tests pin UTC; the clock style is whatever the process last set.
 		assert!(
-			footer.contains("2026")
-				&& (footer.ends_with(", 17:37") || footer.ends_with(", 5:37 PM")),
+			footer.contains("2026") && (footer.ends_with(" 17:37") || footer.ends_with(" 5:37 PM")),
 			"{footer}"
 		);
 		assert!(painted.iter().any(|text| text == "Synthetic (@synthetic)"));

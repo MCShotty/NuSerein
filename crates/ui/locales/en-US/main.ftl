@@ -24,18 +24,18 @@ page-themes = Themes
 description-account = The Discord account signed in on this device.
 description-profile = Choose how you appear across Discord.
 description-general = Startup, window and graphics behavior on this device.
-description-appearance = Theme, colours, window effects and layout.
+description-appearance = Theme, colors, window effects and layout.
 description-chat = How messages, media, links and scrolling behave.
 sidebar-filter-dms = Filter direct messages
 description-messaging-permissions = Control who can contact you and how messages are filtered.
 description-notifications = Choose which notifications you receive and how they appear.
 description-registered-games = Share what you play, and fix or add the games NuSerein detects.
 description-voice = Microphone, speakers, camera and voice processing.
-description-keybinds = Keyboard shortcuts for NuSerein.
+description-keybinds = Configure global and in-app shortcuts.
 description-storage = Refresh Discord data and manage what NuSerein keeps on this device.
-description-updates = Keep NuSerein up to date on this device.
-description-extensions = Manage community plugins.
-description-themes = Choose a community theme.
+description-updates = Release channel, checks, and installs.
+description-extensions = Installed plugins, permissions, and imports.
+description-themes = Preview, apply, or import themes.
 theme-maker = Theme maker
 theme-maker-description = Make it yours. Preview changes in your conversations.
 search = Search
@@ -102,16 +102,16 @@ history-page-format = NuSerein expected a list of messages but received a differ
 history-message-format = NuSerein couldn’t read a message in this history page.
 history-people-format = NuSerein couldn’t read author, member, or mention details in this history page.
 history-media-format = NuSerein couldn’t read attachment or embed details in this history page.
-history-attachment-list = Couldn’t load this history page because an attachment list had an unexpected format. Try reloading. (H-A01)
-history-attachment-count = Couldn’t load this history page because a message contained more attachments than supported. Try reloading. (H-A02)
-history-attachment-object = Couldn’t load this history page because an attachment entry couldn’t be read. Try reloading. (H-A03)
-history-attachment-id = Couldn’t load this history page because an attachment was missing a valid ID. Try reloading. (H-A04)
-history-attachment-flags = Couldn’t load this history page because an attachment’s metadata couldn’t be read. Try reloading. (H-A05)
-history-attachment-duplicate = Couldn’t load this history page because an attachment repeated a field unexpectedly. Try reloading. (H-A06)
-history-attachment-fields = Couldn’t load this history page because an attachment exceeded the supported metadata limit. Try reloading. (H-A07)
-history-attachment-context = Couldn’t load this history page because a message’s attachments couldn’t be read. Try reloading. (H-A09)
-history-embed-list = Couldn’t load this history page because a message’s embeds had an unexpected format. Try reloading. (H-E01)
-history-embed-context = Couldn’t load this history page because a message’s embeds couldn’t be read. Try reloading. (H-E09)
+history-attachment-list = Couldn’t load older messages because an attachment list couldn’t be read. Reload to try again. (H-A01)
+history-attachment-count = Couldn’t load older messages because a message had too many attachments. Reload to try again. (H-A02)
+history-attachment-object = Couldn’t load older messages because an attachment couldn’t be read. Reload to try again. (H-A03)
+history-attachment-id = Couldn’t load older messages because an attachment was missing an ID. Reload to try again. (H-A04)
+history-attachment-flags = Couldn’t load older messages because an attachment’s details couldn’t be read. Reload to try again. (H-A05)
+history-attachment-duplicate = Couldn’t load older messages because an attachment had repeated details. Reload to try again. (H-A06)
+history-attachment-fields = Couldn’t load older messages because an attachment had too much data. Reload to try again. (H-A07)
+history-attachment-context = Couldn’t load older messages because a message’s attachments couldn’t be read. Reload to try again. (H-A09)
+history-embed-list = Couldn’t load older messages because an embed list couldn’t be read. Reload to try again. (H-E01)
+history-embed-context = Couldn’t load older messages because a message’s embeds couldn’t be read. Reload to try again. (H-E09)
 history-feature-format = NuSerein couldn’t read a poll, sticker, component, or forwarded message in this history page.
 history-page-scope = NuSerein couldn’t verify that this page matched the requested conversation and message range.
 history-response-too-large = Discord’s history response exceeded NuSerein’s size limit.
@@ -165,8 +165,8 @@ dm-requests-back-to-requests = Back to Message Requests
 dm-requests-reload-history = Reload messages
 dm-requests-review-unavailable = This conversation’s history is unavailable.
 dm-requests-review-text-only = Read-only review. Links in messages aren’t clickable, media is hidden, and you can’t reply or call here.
-dm-requests-review-manage-in-discord = To manage this request, open Discord and go to Home → Message Requests → Spam.
-dm-requests-review-report-in-discord = To report this request, open Discord and go to Home → Message Requests → Spam.
+dm-requests-review-manage-in-discord = To manage this request, open Discord and go to Home › Message Requests › Spam.
+dm-requests-review-report-in-discord = To report this request, open Discord and go to Home › Message Requests › Spam.
 dm-requests-review-accept = Accept request
 dm-requests-review-ignore = Ignore request
 dm-requests-review-ignore-title = Ignore this message request?
@@ -175,7 +175,7 @@ dm-requests-review-confirming = Waiting for Discord to confirm…
 dm-requests-review-manage-guide = How to manage message requests (opens browser)
 dm-requests-review-open-discord = Continue in Discord
 dm-requests-review-open-discord-title = Open Discord in your browser?
-dm-requests-review-open-discord-description = This opens Discord Home. Go to Message Requests → Spam to manage or report the request. NuSerein won’t send the conversation ID or take any action on the request.
+dm-requests-review-open-discord-description = This opens Discord Home. Go to Message Requests › Spam to manage or report the request. NuSerein won’t send the conversation ID or take any action on the request.
 dm-requests-review-open-discord-confirm = Open Discord
 dm-requests-review-no-history = No recent messages are available to review.
 dm-requests-review-hidden = Message content hidden.
@@ -252,7 +252,7 @@ account-menu-clears-at-at = at
 # Context: clears_at
 account-menu-clears-at-tomorrow = tomorrow
 # Context: custom_status_actions
-account-menu-custom-status-actions-apply = Apply
+account-menu-custom-status-actions-apply = Save status
 # Context: custom_status_actions
 account-menu-custom-status-actions-clear = Clear
 # Context: account_custom_status_row
@@ -290,17 +290,17 @@ account-menu-status-invisible = Invisible
 
 ## crates/ui/src/archives.rs
 # Context: show
-archives-active-threads = ACTIVE THREADS
+archives-active-threads = Active threads
 # Context: show
 archives-show-active-threads-come-from-the-session-older-threads-load-25 = Active threads come from the session; older threads load 25 at a time. Opening loads messages without joining.
 # Context: show
-archives-show-archives-active-threads = archives active threads
+archives-show-archives-active-threads = active threads
 # Context: show
 archives-show-archives-are-unavailable-while-disconnected-or-without-channel-access = Archives are unavailable while disconnected or without channel access.
 # Context: show
 archives-show-close = Close
 # Context: show
-archives-show-create = Create
+archives-show-create = Create thread
 # Context: show
 archives-show-loading-older-threads = Loading older threads…
 # Context: show
@@ -311,7 +311,7 @@ archives-show-no-older-threads-reported-by-the-service = No older threads report
 archives-show-no-older-threads-returned = No older threads returned.
 archives-show-no-older-thread-matches-this-search = No older thread matches this search.
 # Context: show
-archives-show-older-threads = OLDER THREADS
+archives-show-older-threads = Older threads
 # Context: show
 archives-show-private-archives-require-permission-from-the-service = Private archives require permission from the service.
 # Context: show
@@ -329,7 +329,7 @@ archives-thread-card-started-by = Started by
 # Context: download_button
 attachments-download-button-a-download-is-already-active = A download is already active
 # Context: download_button
-attachments-download-button-choose-where-to-save-this-file-up-to-100-mib = Choose where to save this file · up to 100 MiB
+attachments-download-button-choose-where-to-save-this-file-up-to-100-mib = Choose where to save this file · up to 100 MB
 # Context: download_button
 attachments-download-button-download = Download
 # Context: download_button
@@ -732,7 +732,7 @@ channel-permissions-targets-search-roles-or-loaded-members = Search roles or loa
 
 ## crates/ui/src/components.rs
 # Context: dialogs
-components-dialogs-submit = Submit
+components-dialogs-submit = Send response
 # Context: dialogs
 components-dialogs-submitting = Submitting…
 # Context: field
@@ -810,7 +810,7 @@ design-account-row-with-remove-forget-this-account-on-this-device = Forget this 
 # Context: color_edit
 design-color-edit-hex-color-rrggbb-click-to-type-or-paste = Hex color: #RRGGBB. Click to type or paste.
 # Context: save_bar
-design-save-bar-careful-you-have-unsaved-changes = Careful — you have unsaved changes!
+design-save-bar-careful-you-have-unsaved-changes = Unsaved changes
 design-save-bar-save-changes = Save Changes
 design-save-bar-reset = Reset
 
@@ -1046,7 +1046,7 @@ extensions-ui-settings-no-matches = No matches
 # Context: settings
 extensions-ui-settings-no-themes-yet = No themes yet
 # Context: settings
-extensions-ui-settings-refresh-the-catalog-or-import-a-creator-s-package-to = Refresh the catalog or import a creator's package to get started.
+extensions-ui-settings-refresh-the-catalog-or-import-a-creator-s-package-to = Refresh the catalog or import a creator's package.
 # Context: settings
 extensions-ui-settings-try-a-different-name-or-creator = Try a different name or creator.
 # Context: show_result
@@ -1111,7 +1111,7 @@ fonts-show-none-installed = No installed fonts were found on this system.
 # Context: show
 fonts-show-the-quick-brown-fox-jumps-over-the-lazy-dog-0123456789 = The quick brown fox jumps over the lazy dog. 0123456789
 # Context: show
-fonts-show-ttf-or-otf-up-to-32-mib-saved-on-this = Fonts installed on this device, up to 32 MiB. A copy is saved for NuSerein. Code keeps its monospace font.
+fonts-show-ttf-or-otf-up-to-32-mib-saved-on-this = Fonts installed on this device, up to 32 MB. A copy is saved for NuSerein. Code keeps its monospace font.
 # Context: show
 fonts-show-typography = Typography
 
@@ -1239,7 +1239,7 @@ forum-settings-show-help-people-organize-their-posts-into-subcategories-by-creat
 # Context: show
 forum-settings-show-hide-after-inactivity = Hide After Inactivity
 # Context: show
-forum-settings-show-let-everyone-know-how-to-use-this-channel = Let everyone know how to use this channel!
+forum-settings-show-let-everyone-know-how-to-use-this-channel = Post guidelines for this channel.
 # Context: show
 forum-settings-show-list-view = List View
 # Context: show
@@ -1271,7 +1271,7 @@ forum-settings-show-set-the-default-layout-view-to-a-media-focused-gallery = Set
 # Context: show
 forum-settings-show-set-the-default-sort-order-for-new-posts-members-will = Set the default sort order for new posts. Members will still be able to toggle between these options.
 # Context: show
-forum-settings-show-set-the-default-tag-matching-behaviour-members-will-still-be = Set the default tag matching behaviour. Members will still be able to toggle between these options.
+forum-settings-show-set-the-default-tag-matching-behaviour-members-will-still-be = Set the default tag matching behavior. Members will still be able to toggle between these options.
 # Context: show
 forum-settings-show-slowmode = Slowmode
 # Context: show
@@ -1398,19 +1398,19 @@ forwarding-show-destinations-selected = destinations selected
 # Context: show
 forwarding-show-direct-messages = Direct Messages
 # Context: show
-forwarding-show-done = Done
+forwarding-show-done = Close
 # Context: show
 forwarding-show-forward-to = Forward To
 # Context: show
 forwarding-show-no-matching-destinations = No matching destinations
 # Context: show
-forwarding-show-outcome-unknown-check-the-destination-before-resending = Outcome unknown — check the destination before resending
+forwarding-show-outcome-unknown-check-the-destination-before-resending = Outcome unknown. Check the destination before resending.
 # Context: show
 forwarding-show-search = Search
 # Context: show
-forwarding-show-select-where-you-want-to-share-this-message = Select where you want to share this message.
+forwarding-show-select-where-you-want-to-share-this-message = Pick up to 5 conversations.
 # Context: show
-forwarding-show-send = Send
+forwarding-show-send = Forward message
 # Context: show
 forwarding-show-sending = Sending…
 # Context: show
@@ -1456,7 +1456,7 @@ group-menu-show-choosing-image = Choosing image…
 # Context: show
 group-menu-show-edit-group = Edit Group
 # Context: show
-group-menu-show-give-this-group-a-name-and-an-icon-everyone-will = Give this group a name and an icon everyone will recognise.
+group-menu-show-give-this-group-a-name-and-an-icon-everyone-will = Give this group a name and an icon everyone will recognize.
 # Context: show
 group-menu-show-group-name = Group name
 # Context: show
@@ -1474,7 +1474,7 @@ guild-folders-server-folders-cancel = Cancel
 # Context: server_folders
 guild-folders-server-folders-collapsed = collapsed
 # Context: server_folders
-guild-folders-server-folders-colour = Colour
+guild-folders-server-folders-colour = Color
 # Context: server_folders
 guild-folders-server-folders-expanded = expanded
 # Context: server_folders
@@ -1492,7 +1492,7 @@ guild-folders-server-folders-move-outside-folders = Move outside folders
 # Context: server_folders
 guild-folders-server-folders-move-up = Move up
 # Context: server_folders
-guild-folders-server-folders-name-this-folder-and-pick-the-colour-shown-on-the = Name this folder and pick the colour shown on the server rail.
+guild-folders-server-folders-name-this-folder-and-pick-the-colour-shown-on-the = Name this folder and pick the color shown on the server rail.
 # Context: server_folders
 guild-folders-server-folders-refresh-folders-from-discord = Refresh folders from Discord
 # Context: server_folders
@@ -1586,7 +1586,7 @@ join-server-customize-back = Back
 # Context: customize
 join-server-customize-change-server-icon = Change server icon
 # Context: customize
-join-server-customize-create = Create
+join-server-customize-create = Create server
 # Context: customize
 join-server-customize-my-server = My server
 # Context: customize
@@ -1604,7 +1604,7 @@ join-server-show-join-back = Back
 # Context: show_join
 join-server-show-join-cancel = Cancel
 # Context: show_join
-join-server-show-join-enter-an-invite-below-to-join-an-existing-server = Enter an invite below to join an existing server.
+join-server-show-join-enter-an-invite-below-to-join-an-existing-server = Paste an invite link or code.
 # Context: show_join
 join-server-show-join-join-a-server = Join a Server
 # Context: body
@@ -1726,7 +1726,7 @@ main-sign-in-disclosures-sign-in-with-a-session-token = Sign in with a session t
 # Context: sign_in_header
 main-sign-in-header-continue-with-a-saved-account-or-sign-in-with-another = Continue with a saved account, or sign in with another one.
 # Context: sign_in_header
-main-sign-in-header-sign-in-with-your-discord-account-to-get-started = Sign in with your Discord account to get started.
+main-sign-in-header-sign-in-with-your-discord-account-to-get-started = Sign in with your Discord account.
 # Context: sign_in_header
 main-sign-in-header-welcome-back = Welcome back
 # Context: sign_in_header
@@ -2069,7 +2069,7 @@ post-menu-show-its-messages-will-be-permanently-deleted-this-cannot-be-undone = 
 # Context: show
 post-menu-show-save-changes = Save Changes
 # Context: show
-post-menu-show-the-action-could-not-be-started = The action could not be started.
+post-menu-show-the-action-could-not-be-started = Could not run this action right now. Wait for any in-progress request or check your connection.
 # Context: show
 post-menu-show-title = title
 # Context: show
@@ -2342,7 +2342,7 @@ screen-body-your-call-microphone-keeps-its-current-settings = Your call micropho
 # Context: show
 screen-show-cancel = Cancel
 # Context: show
-screen-show-choose-what-people-in-this-call-can-see = Choose what people in this call can see.
+screen-show-choose-what-people-in-this-call-can-see = Select a screen or window to share.
 # Context: show
 screen-show-share-screen = Share Screen
 # Context: show
@@ -2394,7 +2394,7 @@ search-filters-show-link = link
 # Context: show
 search-filters-show-link-2 = Link
 # Context: show
-search-filters-show-narrow-this-search-down-to-the-messages-you-want = Narrow this search down to the messages you want.
+search-filters-show-narrow-this-search-down-to-the-messages-you-want = Filter by sender, channel, or date.
 # Context: show
 search-filters-show-remove-dates = Remove dates
 # Context: show
@@ -2718,7 +2718,7 @@ server-audit-log-action-text-created-automod-rule = Created AutoMod rule
 # Context: action_text
 server-audit-log-action-text-created-channel = Created channel
 # Context: action_text
-server-audit-log-action-text-created-channel-permission-overwrite = Created channel permission overwrite
+server-audit-log-action-text-created-channel-permission-overwrite = Created channel permission override
 # Context: action_text
 server-audit-log-action-text-created-creator-monetization-request = Created creator monetization request
 # Context: action_text
@@ -2754,7 +2754,7 @@ server-audit-log-action-text-deleted-automod-rule = Deleted AutoMod rule
 # Context: action_text
 server-audit-log-action-text-deleted-channel = Deleted channel
 # Context: action_text
-server-audit-log-action-text-deleted-channel-permission-overwrite = Deleted channel permission overwrite
+server-audit-log-action-text-deleted-channel-permission-overwrite = Deleted channel permission override
 # Context: action_text
 server-audit-log-action-text-deleted-emoji = Deleted emoji
 # Context: action_text
@@ -2810,7 +2810,7 @@ server-audit-log-action-text-updated-automod-rule = Updated AutoMod rule
 # Context: action_text
 server-audit-log-action-text-updated-channel = Updated channel
 # Context: action_text
-server-audit-log-action-text-updated-channel-permission-overwrite = Updated channel permission overwrite
+server-audit-log-action-text-updated-channel-permission-overwrite = Updated channel permission override
 # Context: action_text
 server-audit-log-action-text-updated-emoji = Updated emoji
 # Context: action_text
@@ -2886,7 +2886,7 @@ server-integrations-app-service = Service
 # Context: app
 server-integrations-app-this-integration-is-no-longer-available = This integration is no longer available.
 # Context: copy_button
-server-integrations-copy-button-copied = Copied!
+server-integrations-copy-button-copied = Copied
 # Context: copy_button
 server-integrations-copy-button-copy-webhook-url = Copy Webhook URL
 # Context: editor
@@ -3042,7 +3042,7 @@ server-invite-uses-label-no-limit = No limit
 # Context: show
 server-invites-show-active-invite-links = ACTIVE INVITE LINKS
 # Context: show
-server-invites-show-copied = Copied!
+server-invites-show-copied = Copied
 # Context: show
 server-invites-show-copy-invite-link = Copy invite link
 # Context: show
@@ -3136,9 +3136,9 @@ server-roles-display-second-gradient-color = Second gradient color
 # Context: display
 server-roles-display-this-is-how-members-with-this-role-appear = This is how members with this role appear.
 # Context: display
-server-roles-display-upload-an-image-under-256-kib-or-choose-a-unicode = Upload an image under 256 KiB or choose a Unicode emoji. We recommend at least 64×64 pixels.
+server-roles-display-upload-an-image-under-256-kib-or-choose-a-unicode = Upload an image under 256 KB or choose a Unicode emoji. We recommend at least 64×64 pixels.
 # Context: editor
-server-roles-editor-back-to-roles = ← Back to Roles
+server-roles-editor-back-to-roles = Back to roles
 # Context: editor
 server-roles-editor-choose-role = Choose role
 # Context: editor
@@ -3203,7 +3203,7 @@ server-roles-members-search-members = Search members
 # Context: members
 server-roles-members-showing = Showing
 # Context: navigation
-server-roles-navigation-back = ←  BACK
+server-roles-navigation-back = Back
 # Context: navigation
 server-roles-navigation-create-role = Create Role
 # Context: permissions
@@ -3233,7 +3233,7 @@ server-settings-delete-dialog-are-you-sure-you-want-to-delete = Are you sure you
 # Context: delete_dialog
 server-settings-delete-dialog-cancel = Cancel
 # Context: delete_dialog
-server-settings-delete-dialog-delete = Delete
+server-settings-delete-dialog-delete = Delete server
 # Context: delete_dialog
 server-settings-delete-dialog-delete-server = Delete Server
 # Context: delete_dialog
@@ -3418,7 +3418,7 @@ server-sounds-slots = { $count } of { $limit } slots available
 # Context: server_sounds
 server-sounds-empty = No custom sounds yet
 # Context: server_sounds
-server-sounds-empty-detail = Upload a sound to get started.
+server-sounds-empty-detail = Upload a sound.
 # Context: server_sounds
 server-sounds-column-emoji = Emoji
 # Context: server_sounds
@@ -3473,7 +3473,7 @@ server-stickers-show-description-optional = Description (optional)
 # Context: show
 server-stickers-show-edit = Edit
 # Context: show
-server-stickers-show-for-example = For example: 🐀
+server-stickers-show-for-example = Example: :rat: or any emoji
 # Context: show
 server-stickers-show-loading = Loading…
 # Context: show
@@ -3569,7 +3569,7 @@ settings-activity-status-request-failed = Could not request the setting change. 
 # Context: activity_settings
 settings-activity-current-game = Current Game
 # Context: activity_settings
-settings-activity-now-playing = Now Playing!
+settings-activity-now-playing = Now playing
 # Context: activity_settings
 settings-activity-stop-detecting-current = Not this game? Stop detecting it.
 # Context: activity_settings
@@ -3581,7 +3581,7 @@ settings-activity-turn-on-sharing = Turn on Share game activity above to detect 
 # Context: activity_settings
 settings-activity-not-seeing-your-game = Not seeing your game?
 # Context: activity_settings
-settings-activity-add-it = Add it!
+settings-activity-add-it = Add game
 # Context: activity_settings
 settings-activity-added-games = Added Games
 # Context: activity_settings
@@ -3667,14 +3667,14 @@ settings-chat-settings-suggest-nitro-emojis-description = Offer animated and oth
 # Context: close_control
 settings-close-control-close-settings-esc = Close settings (Esc)
 # Context: colour_preset_settings
-settings-colour-preset-settings-colour-preset = Colour preset
+settings-colour-preset-settings-colour-preset = Color preset
 # Context: colour_preset_settings
 # Context: storage_page
 settings-storage-page-clear-cache = Clear cache
 # Context: storage_page
 settings-storage-page-local-storage = Local storage
 # Context: storage_page
-settings-storage-page-messages-and-drafts-are-cached-on-this-device-inside-bounded = Messages and drafts are cached on this device inside bounded, account-isolated files. Cache data is not encrypted by NuSerein; saved login tokens use the OS credential store.
+settings-storage-page-messages-and-drafts-are-cached-on-this-device-inside-bounded = Messages and drafts are stored separately for each account on this device, up to your storage limit. Cache data is not encrypted by NuSerein; saved login tokens use the OS credential store.
 # Context: storage_page
 settings-storage-page-removes-cached-messages-and-media-drafts-and-your-login-stay = Removes cached messages and media. Drafts and your login stay.
 # Context: storage_page
@@ -3823,7 +3823,7 @@ theme-editor-cover-card-choose-cover = Choose cover
 # Context: cover_card
 theme-editor-cover-card-custom-cover = Custom cover
 # Context: cover_card
-theme-editor-cover-card-png-or-jpeg-up-to-2-mib-this-image-does = PNG or JPEG, up to 2 MiB. This image does not change the chat background.
+theme-editor-cover-card-png-or-jpeg-up-to-2-mib-this-image-does = PNG or JPEG, up to 2 MB. This image does not change the chat background.
 # Context: cover_card
 theme-editor-cover-card-remove = Remove
 # Context: cover_card
@@ -3849,7 +3849,7 @@ theme-editor-image-card-no-image-selected = No image selected
 # Context: image_card
 theme-editor-image-card-pixels = pixels
 # Context: image_card
-theme-editor-image-card-png-or-jpeg-up-to-2-mib = PNG or JPEG, up to 2 MiB
+theme-editor-image-card-png-or-jpeg-up-to-2-mib = PNG or JPEG, up to 2 MB
 # Context: image_card
 theme-editor-image-card-remove = Remove
 # Context: image_card
@@ -3993,9 +3993,9 @@ theme-editor-toolbar-working = Working…
 # Context: show
 thread-create-show-cancel = Cancel
 # Context: show
-thread-create-show-create = Create
+thread-create-show-create = Create thread
 # Context: show
-thread-create-show-create-thread = Create Thread
+thread-create-show-create-thread = Create thread
 # Context: show
 thread-create-show-everyone-who-can-see-this-channel-can-see-the-thread = Everyone who can see this channel can see the thread.
 # Context: show
@@ -4067,7 +4067,7 @@ timeline-show-with-scroll-display-limited-copy-message-for-the-full-text = Displ
 # Context: show_with_scroll
 timeline-show-with-scroll-edited = (edited)
 # Context: show_with_scroll
-timeline-show-with-scroll-forwarded = ↪ Forwarded
+timeline-show-with-scroll-forwarded = Forwarded
 # Context: show_with_scroll
 # Context: show_with_scroll
 timeline-show-with-scroll-history-is-not-available-yet-use-reload-to-try-again = History is not available yet. Use Reload to try again.
@@ -4080,7 +4080,7 @@ timeline-show-with-scroll-message-history-is-unavailable-with-current-permission
 # Context: show_with_scroll
 timeline-show-with-scroll-no-messages-yet-start-the-conversation-below = No messages yet. Start the conversation below.
 # Context: show_with_scroll
-timeline-show-with-scroll-only-you-can-see-this = Only you can see this  •
+timeline-show-with-scroll-only-you-can-see-this = Only you can see this ·
 # Context: show_with_scroll
 timeline-show-with-scroll-open-in-discord = Open in Discord
 # Context: show_with_scroll
@@ -4262,7 +4262,7 @@ video-error-startup-timeout = Video took too long to start; retry or open the or
 # Context: show_player
 video-error-stall-timeout = Video buffering stalled; retry or open the original
 # Context: show_player
-video-error-limit = Video preview limit: 100 MiB
+video-error-limit = Video preview limit: 100 MB
 # Context: show_player
 video-error-unavailable = Video embed unavailable
 # Context: show_player
@@ -4644,7 +4644,7 @@ pending-status-sending = Sending…
 pending-status-unknown = Delivery unknown
 pending-status-not-sent = Not sent
 pending-status-sent = Sent
-profiles-friend-action-remove = Friends ✓ · click to remove
+profiles-friend-action-remove = Friends
 profiles-friend-action-accept = Accept Friend Request
 profiles-friend-action-sent = Friend Request Sent
 profiles-friend-action-loading = Loading friendship status…
@@ -4725,7 +4725,7 @@ onboarding-body-rejected = This server declined the application.
 # Context: body
 onboarding-body-loading = Loading server onboarding…
 # Context: body
-onboarding-body-all-set = You're all set. Nothing is left to complete here.
+onboarding-body-all-set = Server setup complete.
 # Context: prompt
 onboarding-prompt-pick-one = Pick one
 # Context: prompt
@@ -4743,7 +4743,7 @@ onboarding-field-agree = I have read and agree to the rules
 # Context: composer
 lib-composer-onboarding-rules-pending = Accept this server's rules to start chatting.
 # Context: composer
-lib-composer-onboarding-incomplete = Finish joining this server to unlock more channels.
+lib-composer-onboarding-incomplete = Finish joining this server to view all channels.
 # Context: composer
 lib-composer-onboarding-complete = Complete Onboarding
 profiles-message-placeholder = Message @{ $user }
@@ -4790,7 +4790,7 @@ public-upload-upload = Upload to { $host }
 public-upload-cancel = Cancel
 public-upload-draft-full = Draft is full; copy the public link before closing
 public-upload-leave = Leaving cancels public uploads and discards the dialog's link. Already uploaded files may remain on the file host; copy the link before continuing.
-public-upload-error-cancelled = Public upload cancelled; received bytes may remain on the file host
+public-upload-error-cancelled = Public upload canceled; received bytes may remain on the file host
 public-upload-error-prepare = Could not prepare public upload
 public-upload-error-changed = File changed or became unavailable; select it again
 public-upload-error-failed = Public upload failed; received bytes may remain on the file host
@@ -4923,7 +4923,7 @@ screen-body-resolution-description = Source uses native pixels. Presets preserve
 voice-video-hardware-title = Driver-reported hardware support
 voice-video-hardware-recheck = Recheck
 voice-video-hardware-checking = Checking…
-voice-video-hardware-unknown = Unknown — try Recheck
+voice-video-hardware-unknown = Unknown · try Recheck
 voice-video-hardware-unavailable = No hardware encoder
 voice-video-hardware-amf-runtime-unavailable = AMD AMF could not load; install a compatible AMD runtime and recheck
 voice-video-hardware-software-fallback = Software fallback
@@ -4934,14 +4934,14 @@ voice-video-hardware-codec-unavailable = Hardware support for this codec is not 
 voice-video-hardware-selection-unavailable = The drivers report no hardware encoder for your saved codec. H.265/AV1 require compatible hardware; H.264 retains software fallback.
 voice-video-hardware-query-description = Reported by the drivers. No frames are encoded during detection.
 voice-video-hardware-query-detail = Queries hardware codec capabilities without encoding. Reported support does not guarantee that an encoder will open with the current settings. Only confirmed codecs are selectable. Call compatibility is checked separately.
-voice-video-encoder-test-title = Encoder test — { $codec }
+voice-video-encoder-test-title = Encoder test: { $codec }
 voice-video-encoder-test-action = Test encoder
 voice-video-encoder-test-description = Optional: test the selected codec with synthetic camera and screen sharing frames. Results do not change the driver report.
 voice-video-encoder-test-detail = Tests hardware encoding at 640 × 480, 15 fps for the camera and 1280 × 720, 30 fps for screen sharing. Uses synthetic frames without opening your camera or starting a call. Success applies only to these settings.
 voice-video-encoder-test-running = Testing { $codec }…
 voice-video-encoder-test-checking = Testing…
 voice-video-encoder-test-not-tested = Not tested
-voice-video-encoder-test-incomplete = Test incomplete — try again
+voice-video-encoder-test-incomplete = Test incomplete. Try again.
 voice-video-encoder-test-no-success = No hardware encoder passed this test
 
 # Native voice-message recorder
@@ -4967,7 +4967,7 @@ settings-chat-box = Chat Box
 settings-convert-emoticons = Automatically convert emoticons in your messages to emoji
 settings-convert-emoticons-description = Convert standalone emoticons such as :) to 🙂 when sending or editing messages. Code and links stay unchanged.
 settings-preload-on-hover = Preload on hover
-settings-preload-on-hover-description = Load a conversation, a profile or the GIF picker while the pointer rests on it, so it opens instantly. Uses the same requests as opening it, at most 12 per minute for each kind.
+settings-preload-on-hover-description = Load a conversation, a profile or the GIF picker while the pointer rests on it, so it opens faster. Uses the same requests as opening it, at most 12 per minute for each kind.
 
 profiles-board = Board
 profiles-board-unavailable = This profile’s board is unavailable.
@@ -5159,8 +5159,8 @@ forum-composer-attached-files = { $count ->
    *[other] { $count } attached files
     }
 forum-composer-remove-file = Remove { $file }
-post-menu-post-action-failed = Post action failed
-post-menu-thread-action-failed = Thread action failed
+post-menu-post-action-failed = Could not update this post. Check your permissions and connection, then try again.
+post-menu-thread-action-failed = Could not update this thread. Check your permissions and connection, then try again.
 
 # Context: badges
 badges-nitro = Nitro
@@ -5197,9 +5197,9 @@ badges-your = Your badges
 # Context: badges
 badges-user = { $name }'s badges
 # Context: badges
-badges-browse = Browse your badges and discover new ones you can unlock.
+badges-browse = Browse your badges and view available badges.
 # Context: badges
-badges-available = Available to unlock
+badges-available = Available
 # Context: badges
 badges-customize-button = Customize Your Badges
 # Context: badges
@@ -5229,7 +5229,7 @@ time-format-24-hour = 24-hour
 profiles-status-edit = Edit status
 profiles-status-clear = Clear status
 send-throttled-title = Woah there. Way too spicy
-send-throttled-body = You're sending messages too quickly!
+send-throttled-body = Sending too fast. Wait a moment before sending again.
 send-throttled-dismiss = Enter the chill zone
 search-overlays-message-contains = Message Contains
 search-overlays-no-matching-content-types = No matching content types
@@ -5243,7 +5243,7 @@ game-mentions-retry = Retry
 profiles-private-profile = Private Profile
 profiles-private-notice = { $name }’s profile is private, so some info is hidden. Add them as a friend to see more.
 settings-cosmetics-name-styles = Name styles
-settings-cosmetics-name-styles-description = Nitro display name fonts, colours and effects.
+settings-cosmetics-name-styles-description = Nitro display name fonts, colors and effects.
 main-sign-in-rate-limited-detail = Discord is rate limiting this sign-in. Wait before trying again. Another attempt before that can make the wait longer.
 
 application-menu-title = Apps
@@ -5292,8 +5292,8 @@ page-content-filters = Content Filters
 page-connections = Connections
 page-accessibility = Accessibility
 description-privacy = Choose who can see your profile details and manage privacy preferences.
-description-content-filters = Manage the content filters Discord supports for your account.
-description-connections = Manage accounts connected to your Discord profile.
+description-content-filters = Sensitive media and spam filtering.
+description-connections = Linked services and visibility settings.
 description-accessibility = Adjust text, motion and scrolling for comfortable reading.
 
 # Server moderation and AutoMod
@@ -5301,12 +5301,12 @@ automod-title = AutoMod
 automod-description = Manage automatic filters and the actions Discord takes when they match.
 automod-name = Rule name
 automod-enabled = Enable rule
-automod-keywords = Keywords — one per line
-automod-regex = Regular expressions — one per line
+automod-keywords = Keywords (one per line)
+automod-regex = Regular expressions (one per line)
 automod-profanity = Profanity
 automod-sexual = Sexual content
 automod-slurs = Slurs
-automod-allow = Allow list — one per line
+automod-allow = Allow list (one per line)
 automod-mention-limit = Allowed unique mentions
 automod-raid = Detect mention raids
 automod-actions = Actions
@@ -5543,7 +5543,7 @@ group-members-add = Add
 group-members-remove = Remove
 group-members-remove-confirm = Remove { $name } from this group? They will need an invitation to rejoin.
 group-members-cancel = Cancel
-group-members-done = Done
+group-members-done = Close
 group-members-no-friends = No matching friends can be added. Groups allow up to 10 members.
 thread-create-private-detail = Only invited members and server members with Manage Threads can see this private thread.
 thread-create-public = Public thread
@@ -5674,7 +5674,7 @@ timezone-region = City or region
 timezone-fixed = Fixed UTC offset
 timezone-search = Search cities or regions…
 timezone-region-description = Daylight-saving changes are applied automatically.
-timezone-apply = Apply
+timezone-apply = Set timezone
 timezone-offset-invalid = Enter UTC±HH:MM between −14:00 and +14:00.
 timezone-updating = Updating time zone…
 timezone-system-unavailable = System timezone could not be detected. Showing UTC.
@@ -5710,7 +5710,7 @@ menu-reminder-invalid = Choose a future time within the next year and resolve an
 menu-report-demo-sent = Synthetic report completed. Nothing was sent to Discord.
 menu-report-sent = Your report was submitted.
 menu-report-next = Next
-menu-report-submit = Submit Report
+menu-report-submit = Send report
 menu-close = Close
 menu-back = Back
 menu-open-discord = Open in Discord
@@ -5793,7 +5793,7 @@ browse-channels-import-confirm = Add this device’s favorites to your Discord a
 browse-channels-import-favorites = Import favorites
 browse-channels-empty-title = No channels match
 browse-channels-empty-help = Choose All or clear your search to find a channel.
-browse-channels-queue-failed = This change could not be queued. Refresh your preferences and try again.
+browse-channels-queue-failed = Could not save this change. Wait a moment and try again.
 browse-channels-include-category-partial = Include { $name } (partially included)
 browse-channels-include-category = Include { $name }
 browse-channels-category-change-failed = This category could not be changed. Refresh first; large selections are limited to 1,024 entries.
@@ -5821,15 +5821,15 @@ attachments-viewer-loading-image = Loading image
 attachments-viewer-full-quality-unavailable = Full quality unavailable
 attachments-viewer-view-image = View image { $name }
 attachments-viewer-enlarge-image = Enlarge image
-attachments-viewer-previous = Previous (←)
-attachments-viewer-next = Next (→)
+attachments-viewer-previous = Previous
+attachments-viewer-next = Next
 conversation-unsupported-type = Unsupported message type { $kind } · Preview unavailable
 conversation-poll-unavailable = Poll · Preview unavailable
 conversation-sticker-unavailable = Sticker · Preview unavailable
 conversation-components-unavailable = Components · Preview unavailable
 composer-earlier-author = an earlier message
 composer-send-permission = You don't have permission to send messages in this channel.
-composer-paste-cancelled = Paste cancelled; focus the message and paste again
+composer-paste-cancelled = Paste canceled; focus the message and paste again
 composer-paste-too-large = Pasted text exceeds the draft limit
 composer-paste-image-too-large = Paste an image with at most 4 million pixels
 composer-restore-draft-budget = Draft storage is full. Clear an existing draft before restoring this message.
@@ -5842,15 +5842,15 @@ composer-sticker-edit = Finish or cancel the edit before sending a sticker.
 composer-sticker-upload = Wait for the upload before sending a sticker.
 composer-gif-edit = Finish or cancel the edit before sending a GIF.
 composer-gif-unavailable = Sending is unavailable with the current connection or permissions
-composer-mention-too-large = Mention will not fit. Shorten this message or free draft space.
-composer-emoji-too-large = Emoji will not fit. Shorten this message or free draft space.
-composer-formatting-too-large = Formatting will not fit. Shorten this message or free draft space.
+composer-mention-too-large = Mention will not fit. Shorten this message or clear an unsent draft in another channel.
+composer-emoji-too-large = Emoji will not fit. Shorten this message or clear an unsent draft in another channel.
+composer-formatting-too-large = Formatting will not fit. Shorten this message or clear an unsent draft in another channel.
 composer-edit-kept = Edit kept. Wait for your current message and connection, and enter nonempty text.
 composer-sticker-nitro = Nitro is required to use this sticker outside its server
 composer-sticker-unavailable = This sticker is unavailable in this conversation
 composer-attachment-count = Attach up to 10 files per message
 composer-attachment-name = Attachment filename is invalid or too long
-composer-send-budget = Message could not be queued. Free draft space or wait for pending messages to finish.
+composer-send-budget = Draft is too long. Shorten this message or clear an unsent draft in another channel.
 composer-send-failed = Message could not be sent. Check the connection and permissions.
 screen-source-kind-screen = Screen
 screen-source-kind-window = Window
@@ -5948,17 +5948,17 @@ privacy-redaction-block = Block
 privacy-unsupported-setting = Unsupported setting
 privacy-state-shown = shown
 privacy-state-hidden = hidden
-privacy-error-expired = Session expired · reconnect explicitly; drafts remain in RAM
-privacy-error-challenged = Security challenge · unsupported here; connection stopped
+privacy-error-expired = Session expired. Sign in again; your unsent drafts are still open.
+privacy-error-challenged = Security challenge required. Complete it in Discord; connection stopped.
 privacy-error-forbidden = Permission denied
-privacy-error-rate-limited = Rate limited · wait before retrying
-privacy-error-network = Connection failed
-privacy-error-busy = Operation busy · try again shortly
-privacy-error-response-limit = Response exceeds this operation’s safe limit
-privacy-error-ambiguous = Outcome unknown · check the official client before retrying
-privacy-error-protocol = Unsupported service response
-privacy-error-capacity = Safe capacity exceeded · connection stopped
-privacy-error-invalid = Invalid session input or bot account rejected
+privacy-error-rate-limited = Too many requests. Wait a moment and try again.
+privacy-error-network = Could not reach Discord. Check your connection and try again.
+privacy-error-busy = Another action is still in progress. Wait a moment and try again.
+privacy-error-response-limit = Response was too large to load safely.
+privacy-error-ambiguous = Outcome unknown. Check Discord before trying again.
+privacy-error-protocol = Discord returned an unexpected response. Try reloading or updating NuSerein.
+privacy-error-capacity = Connection paused because this session exceeded NuSerein’s memory limit. Reload or clear cached data to reconnect.
+privacy-error-invalid = Invalid login token or bot account. Sign in with a regular Discord account.
 privacy-error-connect = Connect to Discord to update messaging permissions
 privacy-error-unavailable = Discord messaging permissions are unavailable or unsupported
 privacy-error-unconfirmed = Messaging permissions were not confirmed; reload before retrying
@@ -5978,15 +5978,15 @@ admin-mfa-open-discord = Open Discord
 admin-mfa-completing = Completing the verified action…
 admin-mfa-expiry = Verification expires after five minutes. Nothing is saved.
 admin-mfa-error-permission = Permission denied
-admin-mfa-error-rate = Rate limited · wait before retrying
-admin-mfa-error-network = Connection failed
-admin-mfa-error-ambiguous = Outcome unknown · check the official client before retrying
-admin-mfa-error-protocol = Unsupported service response
-admin-mfa-error-expired = Session expired · reconnect explicitly; drafts remain in RAM
-admin-mfa-error-challenge = Security challenge · unsupported here; connection stopped
-admin-mfa-error-capacity = Safe capacity exceeded · connection stopped
-admin-mfa-error-credential = Invalid session input or bot account rejected
-admin-mfa-error-queue = Verification was not queued; try again
+admin-mfa-error-rate = Too many requests. Wait a moment and try again.
+admin-mfa-error-network = Could not reach Discord. Check your connection and try again.
+admin-mfa-error-ambiguous = Outcome unknown. Check Discord before trying again.
+admin-mfa-error-protocol = Discord returned an unexpected response. Try reloading or updating NuSerein.
+admin-mfa-error-expired = Session expired. Sign in again; your unsent drafts are still open.
+admin-mfa-error-challenge = Security challenge required. Complete it in Discord; connection stopped.
+admin-mfa-error-capacity = Connection paused because this session exceeded NuSerein’s memory limit. Reload or clear cached data to reconnect.
+admin-mfa-error-credential = Invalid login token or bot account. Sign in with a regular Discord account.
+admin-mfa-error-queue = Could not send verification. Wait a moment and try again.
 server-settings-discard-message = Your changes to this server will be lost.
 server-settings-discard-busy = Wait for the current save to finish before closing.
 
@@ -6045,7 +6045,7 @@ voice-call-error-already = You are already in this call.
 voice-call-error-permission = Joining this channel is unavailable with current permission information.
 voice-call-error-stale = Joining this call is no longer available.
 voice-switch-error-destination = The destination voice channel is no longer available.
-voice-switch-error-timeout = Call switch cancelled: the previous call did not finish disconnecting. Reconnect before calling again.
+voice-switch-error-timeout = Call switch canceled: the previous call did not finish disconnecting. Reconnect before calling again.
 admin-member-audit-save = Save or reset server settings before opening the member audit log.
 admin-member-review-save = Save or discard server settings changes before opening member review.
 admin-member-review-pending = Finish the current server action before opening member review.
@@ -6064,7 +6064,7 @@ action-msg-attachments = Send or remove the selected attachments before using /m
 action-msg-wait = Wait for the previous direct message to open.
 action-msg-open-first = Open a DM with this user first, or choose a friend with /msg.
 action-msg-existing-draft = This DM already has a draft. Your /msg text was kept in the original conversation.
-action-msg-draft-limit = Draft storage is full. Clear an existing draft before using /msg.
+action-msg-draft-limit = Too many unsent drafts open. Clear an existing draft before using /msg.
 action-msg-staged = Direct message opened. Review the message, then press Enter to send.
 action-command-busy = Wait for the current command or file selection to finish.
 action-command-choose = Choose a command from the list before running it.
@@ -6082,14 +6082,14 @@ action-app-refresh = Refresh the application command list first.
 action-app-channel = Choose an accessible channel of the requested type.
 action-app-channel-id = Enter a channel identifier.
 action-app-conversation = Choose a conversation first.
-action-app-start = Application interaction could not be started.
+action-app-start = Could not run that command. Check your connection and try again.
 action-app-value-length = Command value is too long.
 action-app-value-limits = Check the option's allowed choices and limits.
 action-app-subcommand = Choose a subcommand.
 action-app-required = Complete every required command option.
 action-app-size = The command exceeds its allowed size.
 action-app-invalid = The command or options are unavailable. Check them or refresh the command list.
-action-app-draft-space = Free some draft space before choosing a command.
+action-app-draft-space = Draft is too long. Shorten this message or clear an unsent draft in another channel.
 
 action-app-busy = Finish the current application interaction first.
 
@@ -6163,7 +6163,7 @@ voice-noise-on = Turn on noise suppression
 voice-noise-hint = Noise suppression reduces keyboard noise, breathing and fans locally.
 voice-noise-unavailable = Noise suppression is unavailable in this build or preview.
 voice-card-preview = Voice preview
-voice-card-failed = Call failed
+voice-card-failed = Voice call disconnected. Check your connection and try rejoining.
 voice-card-connected = Voice Connected
 voice-card-connecting = Connecting…
 
@@ -6203,7 +6203,7 @@ force-sync-status-paused = Paused
 force-sync-status-waiting = Waiting for connection or rate limit
 force-sync-status-complete = Sync completed
 force-sync-status-partial = Sync finished with gaps
-force-sync-status-cancelled = Sync cancelled
+force-sync-status-cancelled = Sync canceled
 force-sync-counts = Channels: { $done } / { $total } · Messages saved: { $messages }
 force-sync-cache-usage = Disk cache: { $used } GB / 3 GB
 force-sync-cache-limit = Total disk cache limit: 3 GB. Older, unused cache data is removed automatically.
@@ -6226,7 +6226,7 @@ force-sync-demo = Synthetic preview. No Discord data is requested.
 force-sync-error-permission = Discord did not permit this part of sync.
 force-sync-error-network = The connection failed. Retry to continue.
 force-sync-error-rate-limit = Discord asked this sync to wait; retry later.
-force-sync-error-capacity = This part could not fit within cache or queue limits.
+force-sync-error-capacity = Too much data to sync at once. Clear older cached data or try again.
 force-sync-error-unsupported = Discord returned data this version could not safely use.
 force-sync-error-storage = The local cache could not be updated; existing data was kept.
 force-sync-error-stale = This data changed repeatedly while syncing. Retry for a newer snapshot.
@@ -6321,7 +6321,7 @@ event-occurrence-continue = Continue occurrence draft
 event-occurrence-discard = Discard occurrence draft
 event-occurrence-different-server = An occurrence draft from another server is preserved.
 event-occurrence-review = Review occurrence change
-server-events-done = Done
+server-events-done = Close
 event-clock-start = Starts
 event-clock-end = Ends · required for external events
 event-clock-date = Date
@@ -6342,7 +6342,7 @@ sidebar-channels-roles = Channels & Roles
 sidebar-members-scope = Showing people in #{ $channel }, not the full server directory.
 sidebar-members-close = Close
 account-subscription-heading = Existing subscription
-account-subscription-handoff-help = In Discord, open User Settings → Subscriptions to manage your existing plan.
+account-subscription-handoff-help = In Discord, open User Settings › Subscriptions to manage your existing plan.
 account-subscription-handoff = Continue in Discord
 account-subscription-unavailable = Discord has not provided subscription status.
 sidebar-server-boosts = Server Boosts
@@ -6398,7 +6398,7 @@ stage-draft-target-conflict = This topic draft belongs to another Stage or event
 
 main-restoring-preparing-saved-account = Preparing your saved account
 voice-stream-audio-output-failed = Stream audio unavailable
-voice-stream-open-output-settings = Choose another Media output in Voice & Video
+voice-stream-open-output-settings = Choose another output device in Voice & Video
 
 server-settings-back-to-current-form = Back to current form
 
@@ -6687,7 +6687,7 @@ moderation-bulk-status-failed = Failed
 moderation-bulk-status-not-banned = Not currently banned
 moderation-bulk-status-unknown = Could not verify
 moderation-bulk-refresh-results = Refresh results
-moderation-bulk-done = Done
+moderation-bulk-done = Close
 moderation-bulk-confirm-title = Ban selected members?
 moderation-bulk-confirm-body =
     { $count ->
@@ -6757,7 +6757,7 @@ community-admin-choose-any-answers = Choose any answers
 community-admin-before-participate = Before you can participate
 community-admin-your-answer = Your answer
 community-admin-applications-require-review = Submitted applications require moderator review.
-community-admin-get-started = Get started
+community-admin-get-started = Set up Community
 community-admin-resources = Resources
 
 ## crates/ui/src/account_settings.rs
@@ -6800,7 +6800,7 @@ account-settings-display-activity = Display activity as a status
 account-settings-sync-friends = Sync friends
 account-settings-disconnect = Disconnect
 account-settings-disconnect-warning = Disconnecting removes this account from your Discord connections and may remove you from servers joined through its integrations.
-account-settings-confirm-disconnect = Confirm disconnect
+account-settings-confirm-disconnect = Disconnect account
 account-settings-cancel = Cancel
 account-settings-connect-another-heading = Connect another account
 account-settings-connect-another-hint = Link or reauthorize external accounts through official Discord. Reload this page after completing the connection.
@@ -6813,8 +6813,8 @@ account-settings-change-profile-details = profile details
 account-settings-change-activity-display = activity display
 account-settings-change-friend-sync = friend sync
 account-settings-change-disconnect = disconnect
-account-settings-connection-change-enabled = { $provider } · { $setting } — enabled
-account-settings-connection-change-disabled = { $provider } · { $setting } — disabled
+account-settings-connection-change-enabled = { $provider } · { $setting }: enabled
+account-settings-connection-change-disabled = { $provider } · { $setting }: disabled
 account-settings-connection-change-action = { $provider } · { $setting }
 
 ## crates/ui/src/server_profile.rs
@@ -7047,15 +7047,15 @@ join-server-show-join-please-wait = Please wait…
 join-server-show-join-confirm = Join Server
 join-server-show-join-check-invite = Check Invite
 join-server-picker-choose-title = Create Your Server
-join-server-picker-choose-subtitle = Your server is where you and your friends hang out. Make yours and start talking.
+join-server-picker-choose-subtitle = Create a server from a template or start from scratch.
 join-server-picker-audience-title = Tell Us More About Your Server
 join-server-picker-audience-subtitle = Is your new server for a few friends or a larger community?
 join-server-picker-customize-title = Customize Your Server
 join-server-picker-customize-subtitle = Give your new server a name and icon. You can change them later.
 join-server-audience-skip = Skip this question
-join-server-customize-unable-to-create = Unable to create this server right now.
+join-server-customize-unable-to-create = Could not create this server. Check your connection, server limit, or pending requests and try again.
 join-server-status-invalid-invite = Enter a valid Discord invite link or invite code.
-join-server-status-unable-to-proceed = Unable to proceed. Check your connection or try again after the current request.
+join-server-status-unable-to-proceed = Could not continue. Check your connection or wait for the current request to finish.
 
 # Context: server_admin
 server-admin-error-wait-emoji-preparing = Wait for the current emoji images to finish preparing or uploading.
@@ -7121,7 +7121,7 @@ extensions-ui-card-body-review-and-enable = Review & enable
 extensions-ui-card-body-use-theme = Use theme
 extensions-ui-card-body-edit-theme = Edit theme
 extensions-ui-card-body-disable = Disable
-extensions-ui-consent-modal-size-kib = { $size } KiB
+extensions-ui-consent-modal-size-kib = { $size } KB
 extensions-ui-show-result-default-title = Extension tool
 extensions-ui-show-result-rich-presence-subtitle = Create your activity, preview it, then apply when ready.
 extensions-ui-show-result-draft-changed = The draft changed or the proposal exceeds the draft limit.
@@ -7137,7 +7137,7 @@ extensions-ui-capability-appearance = Customize app colors, typography and contr
 extensions-ui-capability-message-events = Read live message events and text in the active conversation
 extensions-ui-capability-selected-message = Read the message I choose for an action
 extensions-ui-capability-composer = Read my draft and propose text changes
-extensions-ui-capability-storage = Store up to 1 MiB of local data for this account
+extensions-ui-capability-storage = Store up to 1 MB of local data for this account
 extensions-ui-capability-app-context = Read my account and current conversation details
 extensions-ui-capability-account-profile = Read my loaded profile, including biography and pronouns
 extensions-ui-capability-guild-directory = Read my loaded server names and identifiers
@@ -7169,7 +7169,7 @@ extensions-ui-capability-role-control = Propose server role changes for approval
 extensions-ui-capability-moderation-control = Propose member role, nickname, kick and prune actions for approval
 extensions-ui-capability-media-control = Propose camera, screen-share and local media-device changes for approval
 extensions-ui-capability-action-feedback = Receive whether a confirmed app action was accepted by NuSerein
-extensions-ui-capability-data-queries = Request and read bounded search, pin, thread, member, profile and GIF results
+extensions-ui-capability-data-queries = Search and read loaded pins, threads, members, profiles, and GIFs
 extensions-ui-capability-messaging-settings = Read and propose account messaging privacy changes for approval
 extensions-ui-capability-guild-folders = Read and propose server-folder changes for approval
 extensions-ui-capability-relationship-control = Propose friend, block, nickname and note changes for approval
@@ -7221,11 +7221,11 @@ channel-menu-context-hide-channel = Hide Channel
 channel-menu-context-show-channel = Show Channel
 channel-menu-feedback-preferences-full = Saved channel preferences are full. Remove a favorite or pin, or expand a category.
 channel-menu-feedback-updating = Updating channel settings…
-channel-menu-feedback-start-failed = The channel action could not be started.
+channel-menu-feedback-start-failed = Could not run this action right now. Wait for any in-progress request or check your connection.
 channel-menu-create-type-text = Text
 channel-menu-create-type-text-desc = Send messages, images, and files.
 channel-menu-create-type-voice = Voice
-channel-menu-create-type-voice-desc = Hang out and talk together.
+channel-menu-create-type-voice-desc = Talk with voice, video, and screen sharing.
 channel-menu-create-type-announcement = Announcement
 channel-menu-create-type-announcement-desc = Share updates. Requires a Community server.
 channel-menu-create-type-forum = Forum
@@ -7265,7 +7265,7 @@ search-filters-mentions-help = Mentions any of the selected users
 search-filters-author-type-heading = Author Type
 search-filters-author-type-help = Sent by any of the selected types of author
 search-filters-pinned-heading = Pinned
-search-filters-pinned-help = If the message is pinned or not
+search-filters-pinned-help = Pinned messages only.
 
 # Context: rich_presence
 rich-presence-profile-preview = Profile preview
@@ -7275,7 +7275,7 @@ rich-presence-empty-body = Enter an application ID and activity name, then choos
 rich-presence-activity-sharing-off = Activity sharing is off. Enable it in Settings > Registered Games to publish your presence.
 rich-presence-status-offline-demo = Offline demo. Nothing is published.
 rich-presence-status-offline = Offline. Your saved activity will wait for a connection.
-rich-presence-status-sharing-hint = Enable activity sharing in Settings > Registered Games. Invisible hides your activity.
+rich-presence-status-sharing-hint = Enable activity sharing in Settings › Registered Games. Invisible hides your activity.
 rich-presence-party-count = Party: { $current } / { $max }
 rich-presence-timer-elapsed-hint = Elapsed since starting; applying edits keeps the timer.
 rich-presence-timer-local-day-hint = Timer starts at local midnight.
@@ -7285,11 +7285,11 @@ navigation-forward = Forward
 sidebar-channel-list-not-synced = Channel list not synced
 sidebar-channel-list-not-synced-tooltip = Open Browse Channels to load or retry your saved channel list.
 guild-folders-server-folder = Server folder
-dm-requests-review-accept-in-discord = To accept this conversation or use options unavailable here, open Discord and go to Home → Message Requests → Spam.
+dm-requests-review-accept-in-discord = To accept this conversation or use options unavailable here, open Discord and go to Home › Message Requests › Spam.
 delete-message-this-conversation = this conversation
 delete-message-confirm-title = Delete message?
 delete-message-confirm-body = This permanently removes the selected message from { $conversation } for everyone.
-delete-message-confirm-action = Delete
+delete-message-confirm-action = Delete message
 delete-message-keep-action = Keep Message
 delete-message-unavailable = Deleting this message is unavailable.
 startup-warning-read-state = read status
@@ -7364,7 +7364,7 @@ event-link-label = Event link
 event-open = Open
 event-link-open-server-first = Open the link's server first
 event-link-invalid = Enter a canonical Discord event link
-event-all-events = ← All events
+event-all-events = All events
 event-unavailable = Event is unavailable or no longer visible.
 event-list-unavailable = Event information is unavailable. Use Refresh to try again.
 event-list-empty = No scheduled events. Use Refresh to check for new events.
@@ -7377,7 +7377,7 @@ event-frequency-daily = daily
 event-in-channel = In { $channel }
 event-channel-unavailable = Channel unavailable
 event-interested-count = { $count } interested
-event-rsvp-interested-checked = Interested ✓
+event-rsvp-interested-checked = Interested
 event-rsvp-interested = Interested
 event-rsvp-not-interested = Not interested
 event-copy-link = Copy event link
@@ -7434,7 +7434,7 @@ channels-roles-empty-detail = This server does not have any customization questi
 channels-roles-saving = Saving your changes…
 channels-roles-required = Answer all required questions before saving.
 
-friends-loading-help = Your list appears here once it finishes loading.
+friends-loading-help = Loading your friends list.
 friends-none-online-help = Friends who are online, idle or busy show up here. Check All to see everyone.
 friends-no-incoming-help = When someone sends you a friend request, it shows up here.
 friends-no-outgoing-help = Requests you send from Add Friend wait here until they are answered.
@@ -7461,7 +7461,7 @@ channel-topic-title = Channel topic
 
 composer-slowmode-enabled = Slowmode is enabled ({ $duration })
 composer-slowmode-bypassed = Slowmode is enabled ({ $duration } · bypassed)
-composer-slowmode-cooldown = Slowmode active — wait { $remaining } before sending
+composer-slowmode-cooldown = Slowmode active. Wait { $remaining } before sending.
 
 attachments-edit-button = Edit attachment (rename & alt text)
 attachments-edit-title = Modify attachment
@@ -7484,7 +7484,7 @@ attachments-preview-copy = Copy
 attachments-preview-copied = Copied
 attachments-preview-rendered = Rendered
 attachments-preview-source = Source
-attachments-preview-truncated = Preview truncated to 64 KiB
+attachments-preview-truncated = Preview truncated to 64 KB
 attachments-preview-unavailable = Preview unavailable
 
 timeline-forwarded-jump = Jump
@@ -7503,7 +7503,7 @@ pending-show-resend = Resend
 
 timeline-inline-edit-escape-prefix = escape to
 timeline-inline-edit-cancel = cancel
-timeline-inline-edit-enter-mid = • enter to
+timeline-inline-edit-enter-mid = · enter to
 timeline-inline-edit-save = save
 timeline-inline-edit-saving = Saving…
 
@@ -7530,7 +7530,7 @@ switcher-prefix-servers = Servers
 
 keybinds-row-clear = Clear
 shortcuts-modal-title = Keyboard Shortcuts
-shortcuts-modal-subtitle = Active shortcuts for navigation, chat, voice, and general actions.
+shortcuts-modal-subtitle = Navigation, chat, and voice shortcuts.
 shortcuts-modal-navigation = Navigation
 shortcuts-modal-chat = Chat
 shortcuts-modal-voice = Voice & Video
@@ -7611,7 +7611,7 @@ group-bulk-leave-selected-count = { $count } selected
 group-bulk-leave-empty = No Group DMs match this filter.
 group-bulk-leave-action = Leave Selected
 group-bulk-leave-confirm-text = Leave { $count } selected Group DMs? You will need a new invite to rejoin them.
-group-bulk-leave-confirm-action = Confirm Leave
+group-bulk-leave-confirm-action = Leave groups
 group-bulk-leave-progress = Leaving Group DMs ({ $done } / { $total })…
 
 ## Wave C — Voice, Video, Go Live, Soundboard & Stage Parity
@@ -7628,7 +7628,7 @@ notification-sound-moved = Moved to Another Voice Channel
 notification-sound-stage-invite = Invited to Speak on Stage
 
 voice-auto-sensitivity = Automatically determine input sensitivity
-voice-auto-sensitivity-desc = Adaptively separates speech from background room noise without a fixed dBFS threshold.
+voice-auto-sensitivity-desc = Separates speech from background room noise automatically without setting a manual sensitivity level.
 voice-attenuation-heading = Attenuation
 voice-attenuation-percent = Attenuation
 voice-attenuation-percent-desc = Lower other audio while someone is speaking in the call.
@@ -7640,10 +7640,10 @@ keybinds-action-ptt-priority = Push to Talk (Priority)
 
 screen-change-windows = Change Windows
 screen-change-source = Change Source
-screen-apply-changes = Apply Changes
+screen-apply-changes = Update stream
 screen-hide-local-preview = Hide Local Preview
 screen-show-local-preview = Show Preview
-screen-local-preview-hidden = Stream preview hidden locally — you are still live.
+screen-local-preview-hidden = Stream preview hidden locally. You are still live.
 screen-pause-stream = Pause Stream
 screen-resume-stream = Resume Stream
 screen-stream-paused-local = Stream paused locally
@@ -7721,24 +7721,24 @@ voice-sidebar-user-limit = { $count }/{ $limit }
 # Wave D — Account Security, Privacy, Appearance & Profiles
 
 page-authorized-apps = Authorized Apps
-description-authorized-apps = Third-party applications granted OAuth2 access to your Discord account.
+description-authorized-apps = Third-party apps connected to your Discord account.
 page-devices = Devices
 description-devices = Active sessions signed into your Discord account.
 page-streamer-mode = Streamer Mode
 description-streamer-mode = Hide sensitive details and silence alerts while broadcasting or screen-sharing.
 
-authorized-apps-unofficial-hint = Authorized app management uses unofficial Discord client endpoints (GET /oauth2/tokens, DELETE /oauth2/tokens/id).
+authorized-apps-unofficial-hint = Managing authorized apps is experimental and may stop working if Discord changes it.
 authorized-apps-loading = Loading authorized apps…
 authorized-apps-reload = Reload
 authorized-apps-empty = No authorized third-party applications were returned for this account.
 authorized-apps-permissions = Permissions
 authorized-apps-deauthorize = Deauthorize
-authorized-apps-deauthorize-confirm = Confirm deauthorize
+authorized-apps-deauthorize-confirm = Remove app
 authorized-apps-deauthorize-cancel = Cancel
 authorized-apps-deauthorizing = Deauthorizing…
-authorized-apps-deauthorize-prompt = Revoke OAuth2 access for { $name }?
+authorized-apps-deauthorize-prompt = Revoke access for { $name }?
 
-devices-unofficial-hint = Active session inspection and logout use unofficial Discord client endpoints (GET /auth/sessions, POST /auth/sessions/logout).
+devices-unofficial-hint = Viewing and logging out devices is experimental and may stop working if Discord changes it.
 devices-loading = Loading active devices…
 devices-reload = Reload
 devices-empty = No active sessions were returned for this account.
@@ -7748,15 +7748,15 @@ devices-other-heading = Other Devices
 devices-last-active = Last active { $time }
 devices-location-hidden = Location hidden in Streamer Mode
 devices-logout = Log out
-devices-logout-confirm = Confirm log out
+devices-logout-confirm = Log out device
 devices-logout-cancel = Cancel
 devices-logout-all = Log out all known devices
-devices-logout-all-confirm = Confirm log out all
+devices-logout-all-confirm = Log out other devices
 devices-logout-all-hint = Signs out every other listed session. Your current session stays signed in.
 devices-logging-out = Logging out…
 
 streamer-mode-enable = Enable Streamer Mode
-streamer-mode-enable-desc = Manually activate Streamer Mode across the application.
+streamer-mode-enable-desc = Hides personal details and alerts while streaming.
 streamer-mode-auto-detect = Automatically Enable/Disable
 streamer-mode-auto-detect-desc = Detect OBS, Streamlabs, or XSplit running locally and toggle Streamer Mode automatically.
 streamer-mode-detected = Broadcaster detected: { $app }
@@ -7768,7 +7768,7 @@ streamer-mode-hide-invites-desc = Mask server invite codes and invite links in d
 streamer-mode-disable-sounds = Disable Sounds
 streamer-mode-disable-sounds-desc = Silence notification sounds, ringtones, and text-to-speech playback while active.
 streamer-mode-disable-notifications = Disable Notifications
-streamer-mode-disable-notifications-desc = Suppress desktop notification toasts and taskbar attention flashes while active.
+streamer-mode-disable-notifications-desc = Suppress desktop notifications and taskbar attention flashes while active.
 streamer-mode-banner = Streamer Mode Enabled
 streamer-mode-banner-auto = Streamer Mode Enabled ({ $app } detected)
 streamer-mode-banner-settings = Settings
@@ -7787,7 +7787,7 @@ auto-idle-15 = 15 minutes
 auto-idle-30 = 30 minutes
 
 profile-server-tag-heading = Server Tag
-profile-server-tag-desc = Choose an eligible server tag badge to display next to your name (unofficial PUT /users/@me/clan).
+profile-server-tag-desc = Choose an eligible server tag badge to show next to your name.
 profile-server-tag-none = None
 profile-server-tag-empty = None of your current servers expose a selectable server tag yet.
 profile-server-tag-saving = Saving server tag…
@@ -7801,7 +7801,7 @@ profile-crop-avatar-subtitle = Drag to reposition and adjust zoom for your circu
 profile-crop-banner-subtitle = Drag to reposition and adjust zoom for your 5:2 profile banner.
 profile-crop-zoom = Zoom
 profile-crop-reset = Reset
-profile-crop-apply = Apply
+profile-crop-apply = Apply crop
 profile-crop-cancel = Cancel
 profiles-activity-party = { $current } of { $max }
 profiles-activity-listen-spotify = Listen on Spotify
@@ -7852,11 +7852,11 @@ chat-spoiler-moderated = On servers I moderate
 chat-spoiler-always = Always
 
 notification-hide-preview = Hide Message Preview in Desktop Notifications
-notification-hide-preview-desc = Replace message text with a generic preview in OS notification toasts.
+notification-hide-preview-desc = Replace message text with a generic preview in desktop notifications.
 notification-taskbar-flash = Taskbar Flash / Dock Bounce
 notification-taskbar-flash-desc = Request window attention on unread mentions and direct messages while unfocused.
 notification-friend-online = Notify When Friends Come Online
-notification-friend-online-desc = Show a desktop notification when friends transition from offline to online.
+notification-friend-online-desc = Show a desktop notification when friends come online.
 notification-friend-online-user = Notify when online
 notification-friend-online-body = { $name } is now online
 notification-preview-hidden = New message
@@ -7971,16 +7971,16 @@ join-server-customize-using-template = Using template: { $template }
 server-access-dm-spam-detected = DM spam detected at { $date }
 server-access-raid-detected = Raid activity detected at { $date }
 server-settings-banner-image-animated-hint = Boost Level 3 supports animated GIF server banners.
-server-settings-banner-image-hint = Recommended minimum 960×540 (16:9). Static PNG/JPEG/WebP, or GIF at Level 3.
+server-settings-banner-image-hint = Minimum 960×540 (16:9). PNG, JPEG, WebP, or GIF at Level 3.
 server-settings-banner-image-remove = Remove Banner
-server-settings-banner-image-tier-hint = Requires Server Boost Level 2 (or Banner feature) to upload a banner image.
+server-settings-banner-image-tier-hint = Requires Boost Level 2.
 server-settings-banner-image-upload = Upload Banner…
 server-settings-channel-picker-no-safety-channel = No safety alerts channel
 server-settings-copy-embed = Copy Embed HTML
 server-settings-copy-link = Copy Link
 server-settings-engagement-boost-bar = Show Boost Progress Bar
 server-settings-engagement-boost-bar-desc = Show the server boost progress bar at the top of the channel list.
-server-settings-engagement-boost-bar-help = Controls whether members see the boost progress indicator above the channel list.
+server-settings-engagement-boost-bar-help = Shown above channels for all members.
 server-settings-engagement-boost-bar-section = Boost Progress Bar
 server-settings-engagement-locale-desc = Primary language used for Discovery and community features.
 server-settings-engagement-locale-label = Preferred Locale
@@ -7995,11 +7995,11 @@ server-settings-safety-alerts-channel = Safety Alerts Channel
 server-settings-safety-alerts-channel-help = Channel where Discord sends automated raid and DM spam alerts.
 server-settings-safety-raid-alerts = Raid Protection Alerts
 server-settings-safety-raid-alerts-desc = Receive alerts in the Safety Alerts Channel when unusual join or DM activity is detected.
-server-settings-safety-raid-alerts-help = Manage raid protection alerts and incident alert routing for this server.
+server-settings-safety-raid-alerts-help = Sent to the Safety Alerts channel.
 server-settings-safety-raid-alerts-section = Raid Alerts
-server-settings-splash-hint = Shown behind server invite links. Requires Server Boost Level 1 or Invite Splash feature.
+server-settings-splash-hint = Shown behind server invite links.
 server-settings-splash-remove = Remove Invite Background
-server-settings-splash-tier-hint = Requires Server Boost Level 1 (or Invite Splash feature) to upload an invite background.
+server-settings-splash-tier-hint = Requires Boost Level 1.
 server-settings-splash-upload = Upload Invite Background…
 server-settings-template-create = Generate Template
 server-settings-template-delete = Delete Template
@@ -8007,7 +8007,7 @@ server-settings-template-desc-hint = Optional description of what this template 
 server-settings-template-description = Template Description
 server-settings-template-dirty = Unsynced server changes exist. Sync the template to include them.
 server-settings-template-name = Template Name
-server-settings-template-name-hint = Enter a name for this server template
+server-settings-template-name-hint = Template name
 server-settings-template-sync = Sync Template
 server-settings-templates-empty = No server template exists yet. Create one to share this server's channels and roles.
 server-settings-templates-subtitle = Share a reusable blueprint of this server's channels, roles, and settings.
@@ -8040,7 +8040,7 @@ moderation-bulk-previous-6-hours = Previous 6 Hours
 moderation-bulk-previous-12-hours = Previous 12 Hours
 moderation-bulk-previous-3-days = Previous 3 Days
 moderation-hackban-label = Ban by User ID (Hackban)
-moderation-hackban-hint = Enter a Discord User ID (snowflake) to ban even if they are not currently in this server.
+moderation-hackban-hint = Enter a Discord User ID to ban someone who isn’t in this server.
 moderation-hackban-delete = Delete message history
 moderation-hackban-submit = Ban User ID
 server-admin-dialog-ban-title = Ban { $name }?
@@ -8106,3 +8106,5 @@ voice-stream-mute-toggle = Mute Stream Audio
 voice-stream-unmute-toggle = Unmute Stream Audio
 
 
+typing-many-people = { $count } people are typing…
+activity-alerts-filter-hint = Choose a review filter. This alert does not identify which members match.

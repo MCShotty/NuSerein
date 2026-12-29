@@ -657,6 +657,9 @@ impl CommunityUi {
 			return;
 		}
 		self.stage_dialog(ctx, state, commands);
+		if self.stage_channel.is_some() {
+			return;
+		}
 		let Some(guild) = self.guild else {
 			return;
 		};
@@ -711,7 +714,7 @@ impl CommunityUi {
 		});
 		let response = crate::dialog::Dialog::new(("server-event-browser", self.generation, guild), crate::i18n::translate("server-events-title"))
 			.subtitle(server)
-			.width(640.0)
+			.width(crate::dialog::WIDTH_WIDE)
 			.show(ctx, |body| {
 				body.scroll(180.0, |ui| {
 					ui.horizontal_wrapped(|ui| {
@@ -904,9 +907,24 @@ impl CommunityUi {
 					let mut menu_action = None;
 					for event in events.iter().filter(|e| state.event_visible(e)) {
 						ui.push_id(event.id, |ui| {
-							egui::Frame::new()
-								.fill(crate::design::palette(ui).base)
-								.corner_radius(8)
+							let colors = crate::design::palette(ui);
+							let card_id = ui.scope_id().with(("event-card", event.id));
+							let prev_rect = ui.data(|d| d.get_temp::<egui::Rect>(card_id));
+							let card_resp = prev_rect.map(|rect| {
+								ui.interact(rect, card_id, egui::Sense::click())
+							});
+							let hovered = card_resp
+								.as_ref()
+								.is_some_and(|r| r.hovered() || r.has_focus());
+							let mut menu_clicked = false;
+							let card = egui::Frame::new()
+								.fill(colors.base)
+								.stroke(if hovered {
+									egui::Stroke::new(1.0, colors.accent.gamma_multiply(0.45))
+								} else {
+									egui::Stroke::NONE
+								})
+								.corner_radius(crate::design::RADIUS_OVERLAY)
 								.inner_margin(10)
 								.show(ui, |ui| {
 									ui.set_width(ui.available_width());
@@ -920,7 +938,10 @@ impl CommunityUi {
 											ui,
 											format!("event-cover-{}-{hash}", event.id),
 											rect,
-											6,
+											crate::design::inner_radius(
+												crate::design::RADIUS_OVERLAY,
+												10,
+											),
 											state.demo,
 										);
 										ui.add_space(6.0);
@@ -931,9 +952,10 @@ impl CommunityUi {
 										|ui| {
 											if let Some(action) = Self::event_menu(ui, state, event) {
 												menu_action = Some((event.clone(), action));
+												menu_clicked = true;
 											}
 											ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-												let title = crate::design::semibold(ui, &event.draft.name, 15.0);
+												let title = crate::design::semibold(ui, &event.draft.name, crate::design::FONT_CHAT);
 												if ui.add(egui::Button::new(title).frame(false).truncate()).on_hover_text(&event.draft.name).clicked() {
 													self.selected = Some(event.id);
 												}
@@ -941,8 +963,20 @@ impl CommunityUi {
 										},
 									);
 									ui.label(time_label(event.draft.start));
-									ui.small(event_status(event.status));
 								});
+							ui.data_mut(|d| d.insert_temp(card_id, card.response.rect));
+							if let Some(resp) = card_resp {
+								resp.widget_info(|| {
+									egui::WidgetInfo::labeled(
+										egui::Role::Button,
+										ui.is_enabled(),
+										&event.draft.name,
+									)
+								});
+								if resp.clicked() && !menu_clicked {
+									self.selected = Some(event.id);
+								}
+							}
 						});
 					}
 					if let Some((event, action)) = menu_action {
@@ -953,9 +987,6 @@ impl CommunityUi {
 				body.footer(|ui| {
 					use crate::dialog::{self, Action as Tone};
 					if self.replacement.is_some() {
-						if dialog::action(ui, "event-draft-keep", Tone::Neutral).clicked() {
-							self.replacement = None;
-						}
 						if ui.add_enabled_ui(!state.community.pending(), |ui| dialog::action(ui, "event-draft-replace", Tone::Danger)).inner.clicked()
 							&& let Some(replacement) = self.replacement.take()
 						{
@@ -972,6 +1003,9 @@ impl CommunityUi {
 								}
 							}
 						}
+						if dialog::action(ui, "event-draft-keep", Tone::Neutral).clicked() {
+							self.replacement = None;
+						}
 						false
 					} else if let Some(action) = confirm {
 						let tone = if matches!(
@@ -984,9 +1018,17 @@ impl CommunityUi {
 						} else {
 							Tone::Primary
 						};
+						let confirm_key = match action {
+							Action::Delete(_) => "event-menu-delete",
+							Action::Status { status: 2, .. } => "event-menu-start",
+							Action::Status { status: 3, .. } => "event-menu-end",
+							Action::Status { status: 4, .. }
+							| Action::EditOccurrence { canceled: true, .. } => "event-menu-cancel",
+							_ => "event-action-confirm",
+						};
 						if ui
 							.add_enabled_ui(!state.community.pending() && allowed, |ui| {
-								dialog::action(ui, "event-action-confirm", tone)
+								dialog::action(ui, confirm_key, tone)
 							})
 							.inner
 							.clicked()
@@ -1112,7 +1154,7 @@ impl CommunityUi {
 			} else {
 				"event-view-interested"
 			};
-			if stage_button(ui, !state.community.pending(), label, users_open) {
+			if stage_button(ui, !state.community.pending(), label, false) {
 				if users_open {
 					self.interested_open = None;
 				} else {
@@ -1200,7 +1242,7 @@ impl CommunityUi {
 					} else {
 						"event-rsvp-interested"
 					},
-					subscribed == Some(true),
+					false,
 				) {
 					submit(
 						state,
@@ -1582,9 +1624,11 @@ impl CommunityUi {
 			"event-clock-end",
 			&mut editor.end,
 		);
-		ui.checkbox(
+		crate::design::switch(
+			ui,
+			"event-occurrence-cancel-checkbox",
+			None,
 			&mut editor.canceled,
-			crate::i18n::translate("event-occurrence-cancel-checkbox"),
 		);
 		let current = state
 			.community
@@ -2418,7 +2462,7 @@ impl CommunityUi {
 								if *is_mod {
 									stage_mod_badge(ui);
 								}
-								if stage_button(ui, ready, "stage-invite-to-speak", true) {
+								if stage_button(ui, ready, "stage-invite-to-speak", false) {
 									submit(
 										state,
 										guild,
@@ -2501,7 +2545,9 @@ impl CommunityUi {
 									}
 									ui.add(
 										egui::Label::new(
-											egui::RichText::new(name).size(11.0).color(colors.text),
+											egui::RichText::new(name)
+												.size(crate::design::FONT_CAPTION)
+												.color(colors.text),
 										)
 										.truncate(),
 									);
@@ -2704,162 +2750,161 @@ impl CommunityUi {
 					.as_ref()
 					.is_some_and(|s| s.event != Some(id))
 			});
-		let mut open = true;
-		egui::Window::new(crate::i18n::translate(if exists {
-			"stage-topic"
-		} else {
-			"stage-start"
-		}))
-		.id(egui::Id::unique("stage-topic-editor"))
-		.open(&mut open)
-		.default_width(420.0)
-		.min_width((ctx.content_rect().width() - 32.0).clamp(1.0, 240.0))
-		.max_width((ctx.content_rect().width() - 32.0).max(1.0))
-		.show(ctx, |ui| {
-			ui.label(crate::i18n::translate("channel-menu-overview-topic"));
-			if self.stage_draft_conflict {
-				crate::design::notice(
-					ui,
-					crate::design::Level::Warning,
-					"stage-draft-target-conflict",
-				);
-			}
-			if let Some(event) = self.stage_event.and_then(|id| {
-				state
-					.community
-					.events
-					.as_ref()
-					.and_then(|p| p.events.iter().find(|e| e.id == id))
-			}) {
-				ui.label(crate::i18n::translate_args(
-					"stage-scheduled-event",
-					&[("name", &event.draft.name)],
-				));
-			}
-			let inputs = self.inputs.get_or_insert_with(|| {
-				TextInputStates::new(egui::Id::unique("community-inputs"), 8)
-			});
-			if owned_input(
-				inputs,
-				ui.add(
-					egui::TextEdit::multiline(&mut self.stage_topic)
-						.id(egui::Id::unique((
-							"community-topic",
-							self.generation,
-							channel,
-						)))
-						.char_limit(120)
-						.desired_rows(2)
-						.desired_width(f32::INFINITY),
-				),
-			)
-			.changed()
-			{
-				self.stage_dirty = true;
-			}
-			if !exists {
-				ui.add_space(4.0);
-				crate::design::switch(
-					ui,
-					"stage-notify-everyone",
-					Some("stage-notify-everyone-desc"),
-					&mut self.stage_notify_everyone,
-				);
-			}
-			if let Some(error) = state.community.error {
-				ui.colored_label(crate::design::palette(ui).danger, error);
-			}
-			if event_conflict {
-				ui.label(crate::i18n::translate("stage-event-conflict"));
-			}
-			if self.end_stage_confirm {
-				ui.label(crate::i18n::translate("stage-end-confirmation"));
-				ui.horizontal_wrapped(|ui| {
-					if ui
-						.add_enabled_ui(
-							!state.community.pending()
-								&& !state.community.stage_stale
-								&& !state.community.needs_refresh
-								&& state
-									.community_action_allowed(guild, &Action::EndStage(channel)),
-							|ui| {
-								crate::design::button(
-									ui,
-									"stage-end",
-									crate::design::ButtonKind::Danger,
-								)
-							},
-						)
-						.inner
-						.clicked()
-					{
-						self.stage_submitted =
-							submit(state, guild, Action::EndStage(channel), commands);
-						self.end_stage_confirm = false;
+		let response = crate::dialog::Dialog::new(
+			"stage-topic-editor",
+			crate::i18n::translate(if exists { "stage-topic" } else { "stage-start" }),
+		)
+		.width(crate::dialog::WIDTH_STANDARD)
+		.show(ctx, |body| {
+			body.scroll(180.0, |ui| {
+				ui.label(crate::i18n::translate("channel-menu-overview-topic"));
+				if self.stage_draft_conflict {
+					crate::design::notice(
+						ui,
+						crate::design::Level::Warning,
+						"stage-draft-target-conflict",
+					);
+				}
+				if let Some(event) = self.stage_event.and_then(|id| {
+					state
+						.community
+						.events
+						.as_ref()
+						.and_then(|p| p.events.iter().find(|e| e.id == id))
+				}) {
+					ui.label(crate::i18n::translate_args(
+						"stage-scheduled-event",
+						&[("name", &event.draft.name)],
+					));
+				}
+				let inputs = self.inputs.get_or_insert_with(|| {
+					TextInputStates::new(egui::Id::unique("community-inputs"), 8)
+				});
+				if owned_input(
+					inputs,
+					ui.add(
+						egui::TextEdit::multiline(&mut self.stage_topic)
+							.id(egui::Id::unique((
+								"community-topic",
+								self.generation,
+								channel,
+							)))
+							.char_limit(120)
+							.desired_rows(2)
+							.desired_width(f32::INFINITY),
+					),
+				)
+				.changed()
+				{
+					self.stage_dirty = true;
+				}
+				if !exists {
+					ui.add_space(4.0);
+					crate::design::switch(
+						ui,
+						"stage-notify-everyone",
+						Some("stage-notify-everyone-desc"),
+						&mut self.stage_notify_everyone,
+					);
+				}
+				if let Some(error) = state.community.error {
+					ui.colored_label(crate::design::palette(ui).danger, error);
+				}
+				if event_conflict {
+					ui.label(crate::i18n::translate("stage-event-conflict"));
+				}
+				if self.end_stage_confirm {
+					ui.label(crate::i18n::translate("stage-end-confirmation"));
+					ui.horizontal_wrapped(|ui| {
+						if ui
+							.add_enabled_ui(
+								!state.community.pending()
+									&& !state.community.stage_stale
+									&& !state.community.needs_refresh
+									&& state.community_action_allowed(
+										guild,
+										&Action::EndStage(channel),
+									),
+								|ui| {
+									crate::design::button(
+										ui,
+										"stage-end",
+										crate::design::ButtonKind::Danger,
+									)
+								},
+							)
+							.inner
+							.clicked()
+						{
+							self.stage_submitted =
+								submit(state, guild, Action::EndStage(channel), commands);
+							self.end_stage_confirm = false;
+						}
+						if stage_button(ui, true, "join-server-audience-back", false) {
+							self.end_stage_confirm = false;
+						}
+					});
+					return;
+				}
+				let action = if exists {
+					Action::EditStage {
+						channel,
+						topic: self.stage_topic.trim().to_owned(),
 					}
-					if stage_button(ui, true, "join-server-audience-back", false) {
-						self.end_stage_confirm = false;
+				} else {
+					Action::CreateStage {
+						channel,
+						topic: self.stage_topic.trim().to_owned(),
+						event: self.stage_event,
+						send_start_notification: self.stage_notify_everyone,
+					}
+				};
+				let allowed = state.community_action_allowed(guild, &action);
+				ui.horizontal_wrapped(|ui| {
+					if stage_button(
+						ui,
+						!state.community.pending()
+							&& !state.community.stage_stale
+							&& !state.community.needs_refresh
+							&& !event_conflict && allowed,
+						if exists {
+							"stage-save-topic"
+						} else {
+							"stage-start"
+						},
+						true,
+					) {
+						self.stage_dirty = true;
+						self.stage_submitted = submit(state, guild, action, commands);
+					}
+					if exists
+						&& stage_button(ui, !state.community.pending(), "stage-end-ellipsis", false)
+					{
+						self.end_stage_confirm = true;
 					}
 				});
-				return;
-			}
-			let action = if exists {
-				Action::EditStage {
-					channel,
-					topic: self.stage_topic.trim().to_owned(),
-				}
-			} else {
-				Action::CreateStage {
-					channel,
-					topic: self.stage_topic.trim().to_owned(),
-					event: self.stage_event,
-					send_start_notification: self.stage_notify_everyone,
-				}
-			};
-			let allowed = state.community_action_allowed(guild, &action);
-			ui.horizontal_wrapped(|ui| {
-				if stage_button(
-					ui,
-					!state.community.pending()
-						&& !state.community.stage_stale
-						&& !state.community.needs_refresh
-						&& !event_conflict && allowed,
-					if exists {
-						"stage-save-topic"
-					} else {
-						"stage-start"
-					},
-					true,
-				) {
-					self.stage_dirty = true;
-					self.stage_submitted = submit(state, guild, action, commands);
-				}
-				if exists
-					&& stage_button(ui, !state.community.pending(), "stage-end-ellipsis", false)
+				if self.stage_dirty
+					&& !state.community.pending()
+					&& stage_button(ui, true, "stage-discard-topic", false)
 				{
-					self.end_stage_confirm = true;
+					self.stage_topic = state
+						.community
+						.stage
+						.as_ref()
+						.filter(|s| s.channel == channel)
+						.map(|s| s.topic.clone())
+						.unwrap_or_default();
+					self.stage_event = None;
+					self.stage_notify_everyone = false;
+					self.stage_dirty = false;
+					self.inputs = None;
 				}
+				ui.small(crate::i18n::translate("stage-start-hint"));
 			});
-			if self.stage_dirty
-				&& !state.community.pending()
-				&& stage_button(ui, true, "stage-discard-topic", false)
-			{
-				self.stage_topic = state
-					.community
-					.stage
-					.as_ref()
-					.filter(|s| s.channel == channel)
-					.map(|s| s.topic.clone())
-					.unwrap_or_default();
-				self.stage_event = None;
-				self.stage_notify_everyone = false;
-				self.stage_dirty = false;
-				self.inputs = None;
-			}
-			ui.small(crate::i18n::translate("stage-start-hint"));
 		});
-		if !open {
+		if response.close {
 			self.stage_channel = None;
+			self.end_stage_confirm = false;
 		}
 	}
 }
@@ -2873,7 +2918,7 @@ fn stage_mod_badge(ui: &mut egui::Ui) {
 		.show(ui, |ui| {
 			ui.label(
 				egui::RichText::new(crate::i18n::translate("stage-moderator-badge"))
-					.size(10.0)
+					.size(crate::design::FONT_CAPTION)
 					.color(colors.accent),
 			);
 		});
@@ -2918,7 +2963,7 @@ fn stage_privacy_row(ui: &mut egui::Ui) {
 		ui.add(
 			egui::Label::new(
 				egui::RichText::new(crate::i18n::translate("stage-transport-privacy"))
-					.size(11.5)
+					.size(crate::design::FONT_CAPTION)
 					.color(colors.muted),
 			)
 			.wrap(),

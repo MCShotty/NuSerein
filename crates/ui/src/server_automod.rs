@@ -1,5 +1,5 @@
 //! Native rule editor; drafts survive rejected saves, and mutations need explicit actions.
-use crate::{design, dialog, i18n};
+use crate::{design, i18n};
 use client_core::{Command, State};
 use model::{
 	Id,
@@ -64,10 +64,10 @@ pub(super) struct AutoModUi {
 }
 impl AutoModUi {
 	pub fn has_changes(&self) -> bool {
-		self.draft.is_some() || self.overlay_open()
+		self.draft.is_some() || self.delete.is_some() || self.overlay_open()
 	}
 	pub(super) fn overlay_open(&self) -> bool {
-		self.delete.is_some()
+		false
 	}
 	fn begin_delete(&mut self, id: Id) {
 		self.reason.clear();
@@ -113,31 +113,35 @@ impl AutoModUi {
 				self.reason.clear();
 			}
 		}
-		ui.heading(i18n::translate("automod-title"));
-		ui.label(i18n::translate("automod-description"));
+		design::page_header(ui, "automod-title", Some("automod-description"), |ui| {
+			if ui
+				.add_enabled_ui(available && !self.overlay_open(), |ui| {
+					design::button(ui, "automod-refresh", design::ButtonKind::Outline)
+				})
+				.inner
+				.clicked()
+			{
+				action = Some(Action::Load);
+			}
+		});
 		if let Some(error) = state.server_admin.error {
-			ui.colored_label(design::palette(ui).danger, error);
+			design::notice(ui, design::Level::Error, error);
 		}
 		if state.server_admin.pending {
 			ui.add(crate::design::Busy::new());
-		}
-		if ui
-			.add_enabled(
-				available && !self.overlay_open(),
-				egui::Button::new(i18n::translate("automod-refresh")),
-			)
-			.clicked()
-		{
-			action = Some(Action::Load);
 		}
 
 		if let Some(draft) = &mut self.draft {
 			ui.add_enabled_ui(available, |ui| {
 				ui.label(i18n::translate("automod-name"));
-				ui.add(egui::TextEdit::singleline(&mut draft.after.name).char_limit(100));
+				design::input(
+					ui,
+					egui::TextEdit::singleline(&mut draft.after.name).char_limit(100),
+				);
 				let previous = draft.after.trigger;
 				ui.add_enabled_ui(draft.id.is_none(), |ui| {
 					egui::ComboBox::from_id_salt("automod-trigger")
+						.width(design::CONTROL_DROPDOWN_WIDTH)
 						.selected_text(trigger_name(draft.after.trigger))
 						.show_ui(ui, |ui| {
 							for kind in [1, 3, 4, 5, 6] {
@@ -160,7 +164,7 @@ impl AutoModUi {
 					draft.regex.clear();
 					draft.allow.clear();
 				}
-				ui.checkbox(&mut draft.after.enabled, i18n::translate("automod-enabled"));
+				design::switch(ui, "automod-enabled", None, &mut draft.after.enabled);
 				if matches!(draft.after.trigger, 1 | 6) {
 					lines(ui, "automod-keywords", &mut draft.keywords, 61000);
 					lines(ui, "automod-regex", &mut draft.regex, 2610);
@@ -172,7 +176,7 @@ impl AutoModUi {
 						(3, "automod-slurs"),
 					] {
 						let mut enabled = draft.after.metadata.presets.contains(&id);
-						if ui.checkbox(&mut enabled, i18n::translate(label)).changed() {
+						if design::switch(ui, label, None, &mut enabled).changed() {
 							draft.after.metadata.presets.retain(|value| *value != id);
 							if enabled {
 								draft.after.metadata.presets.push(id);
@@ -190,9 +194,11 @@ impl AutoModUi {
 							egui::DragValue::new(&mut draft.after.metadata.mentions).range(0..=50),
 						);
 					});
-					ui.checkbox(
+					design::switch(
+						ui,
+						"automod-raid",
+						None,
 						&mut draft.after.metadata.raid_protection,
-						i18n::translate("automod-raid"),
 					);
 				}
 				ui.separator();
@@ -521,8 +527,12 @@ impl AutoModUi {
 			}
 		}
 		if let Some(id) = self.delete {
-			let mut confirm = false;
-			let mut cancel = false;
+			if !state.server_admin.pending
+				&& ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+			{
+				self.cancel_delete();
+				return;
+			}
 			let delete = Action::Delete {
 				id,
 				reason: self.reason.clone(),
@@ -530,46 +540,38 @@ impl AutoModUi {
 			let allowed = available
 				&& !state.server_admin.needs_refresh
 				&& state.server_admin_action_allowed(guild, &server_admin::Action::AutoMod(delete));
-			let response =
-				dialog::Dialog::new("delete-automod", i18n::translate("automod-delete-confirm"))
-					.danger()
-					.width(440.0)
-					.show(ui.ctx(), |body| {
-						body.content(|ui| {
-							if let Some(rule) = state
-								.server_admin
-								.automod
-								.as_ref()
-								.and_then(|page| page.rules.iter().find(|rule| rule.id == id))
-							{
-								ui.strong(&rule.settings.name);
-							}
-							reason(ui, &mut self.reason);
+			ui.add_space(8.0);
+			design::card(ui, |ui| {
+				if let Some(rule) = state
+					.server_admin
+					.automod
+					.as_ref()
+					.and_then(|page| page.rules.iter().find(|rule| rule.id == id))
+				{
+					ui.strong(&rule.settings.name);
+				}
+				reason(ui, &mut self.reason);
+				ui.add_space(6.0);
+				let can_confirm = allowed && m::valid_reason(&self.reason);
+				if let Some(confirmed) = crate::server_settings::inline_confirm_gated(
+					ui,
+					can_confirm,
+					"automod-delete-confirm",
+					"automod-delete",
+					"automod-cancel",
+					true,
+				) {
+					if !confirmed && !state.server_admin.pending {
+						self.cancel_delete();
+					} else if confirmed && can_confirm {
+						action = Some(Action::Delete {
+							id,
+							reason: self.reason.clone(),
 						});
-						body.footer(|ui| {
-							confirm = ui
-								.add_enabled(
-									allowed && m::valid_reason(&self.reason),
-									egui::Button::new(i18n::translate("automod-delete")),
-								)
-								.clicked();
-							cancel = ui
-								.add_enabled(
-									!state.server_admin.pending,
-									egui::Button::new(i18n::translate("automod-cancel")),
-								)
-								.clicked();
-						});
-					});
-			if (response.close || cancel) && !state.server_admin.pending {
-				self.cancel_delete();
-			} else if confirm {
-				action = Some(Action::Delete {
-					id,
-					reason: self.reason.clone(),
-				});
-				self.submitted = true;
-			}
+						self.submitted = true;
+					}
+				}
+			});
 		}
 		if let Some(action) = action {
 			let write = action.write();
@@ -612,7 +614,7 @@ fn lines(ui: &mut egui::Ui, label: &str, value: &mut String, limit: usize) {
 }
 fn effect_toggle(ui: &mut egui::Ui, settings: &mut Settings, kind: u8, label: &str) {
 	let mut enabled = settings.effects.iter().any(|effect| effect.kind == kind);
-	if ui.checkbox(&mut enabled, i18n::translate(label)).changed() {
+	if design::switch(ui, label, None, &mut enabled).changed() {
 		settings.effects.retain(|effect| effect.kind != kind);
 		if enabled {
 			settings.effects.push(m::Effect {
@@ -825,7 +827,7 @@ mod tests {
 		let mut panel = AutoModUi::default();
 		panel.begin_delete(Id(100));
 		panel.reason = "Reason for first rule".into();
-		assert!(panel.overlay_open() && panel.has_changes());
+		assert!(!panel.overlay_open() && panel.has_changes() && panel.delete.is_some());
 		panel.cancel_delete();
 		assert!(!panel.overlay_open() && panel.reason.is_empty());
 		panel.begin_delete(Id(200));

@@ -1540,25 +1540,12 @@ impl MessagingUi {
 							}
 							let response = response.on_hover_text_with(|| {
 								format!(
-									"{} · {}{}{}{}{}",
+									"{} · {}{}{}{}",
 									channel.name,
 									crate::i18n::translate_if_key(kind_label(channel.kind)),
 									channel_marks::label(access),
 									if has_draft { " · Unsaved draft" } else { "" },
-									if state.channel_in_custom_list(channel.id) == Some(false) {
-										" · Outside your saved channel list; temporarily visible"
-									} else {
-										""
-									},
-									if unread && !forum && state.channel_unread(channel).is_none() {
-										" · Session activity; read sync unavailable"
-									} else if count > 0 {
-										" · Notification count may be a lower bound"
-									} else if !visible {
-										" · Unavailable with current permission information"
-									} else {
-										""
-									}
+									if !visible { " · Unavailable" } else { "" },
 								)
 							});
 							response.widget_info(|| {
@@ -1899,16 +1886,17 @@ fn jump_unread_pill(
 	} else {
 		"categories-jump-new-unreads"
 	});
-	let arrow = if top { "↑" } else { "↓" };
-	let text = format!("{arrow} {label}");
-	let font = egui::FontId::new(11.0, design::semibold_family(ui.ctx()));
+	let font = egui::FontId::new(design::FONT_CAPTION, design::semibold_family(ui.ctx()));
 	let text_color = if mentions {
 		egui::Color32::WHITE
 	} else {
 		colors.text_strong
 	};
-	let galley = ui.painter().layout_no_wrap(text.clone(), font, text_color);
-	let pill_w = (galley.size().x + 22.0).min((viewport.width() - 16.0).max(40.0));
+	let galley = ui.painter().layout_no_wrap(label.clone(), font, text_color);
+	let icon_size = 12.0;
+	let icon_gap = 4.0;
+	let pill_w =
+		(icon_size + icon_gap + galley.size().x + 20.0).min((viewport.width() - 16.0).max(40.0));
 	let pill_h = 24.0;
 	let y = if top {
 		viewport.top() + 6.0
@@ -1946,14 +1934,31 @@ fn jump_unread_pill(
 			egui::StrokeKind::Inside,
 		);
 	}
+	let content_w = icon_size + icon_gap + galley.size().x;
+	let start_x = rect.center().x - content_w * 0.5;
+	let clip = rect.shrink2(egui::vec2(6.0, 0.0));
+	let icon_rect = egui::Rect::from_center_size(
+		egui::pos2(start_x + icon_size * 0.5, rect.center().y),
+		egui::Vec2::splat(icon_size),
+	);
+	crate::icons::paint(
+		&ui.painter().with_clip_rect(clip),
+		if top {
+			crate::icons::Icon::ArrowUp
+		} else {
+			crate::icons::Icon::ArrowDown
+		},
+		icon_rect,
+		text_color,
+	);
 	let text_pos = egui::pos2(
-		rect.center().x - galley.size().x * 0.5,
+		start_x + icon_size + icon_gap,
 		rect.center().y - galley.size().y * 0.5,
 	);
 	ui.painter()
-		.with_clip_rect(rect.shrink2(egui::vec2(6.0, 0.0)))
+		.with_clip_rect(clip)
 		.galley(text_pos, galley, text_color);
-	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, text.clone()));
+	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label.clone()));
 	response.clicked()
 }
 
@@ -4145,6 +4150,24 @@ mod tests {
 				last_message: None,
 			});
 		}
+		state.gateway_connected = true;
+		state.freshness = model::Freshness::Fresh;
+		state.apply(client_core::Envelope {
+			generation: state.generation,
+			event: client_core::Event::GuildChanged(model::GuildPatch {
+				id: guild,
+				banner: model::Patch::Absent,
+				boost_count: model::Patch::Value(8),
+				boost_tier: model::Patch::Value(2),
+				boost_progress_visible: model::Patch::Value(true),
+				boost_tier_override: model::Patch::Value(false),
+				boost_game_servers: model::Patch::Value(false),
+				features_mask: model::Patch::Absent,
+				default_message_notifications: model::Patch::Absent,
+				name: model::Patch::Absent,
+				icon: model::Patch::Absent,
+			}),
+		});
 		state.invalidate_navigation();
 		state
 			.permissions

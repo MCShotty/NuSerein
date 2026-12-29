@@ -85,7 +85,11 @@ impl AudioUi {
 		let card = egui::Frame::new()
 			.fill(colors.raised)
 			.stroke(egui::Stroke::new(1.0, colors.border))
-			.corner_radius(if voice { 12 } else { 8 })
+			.corner_radius(if voice {
+				crate::design::RADIUS_OVERLAY
+			} else {
+				crate::design::RADIUS_CONTROL
+			})
 			.inner_margin(12)
 			.show(ui, |ui| {
 				ui.set_width((width - 26.0).max(1.0)); // Padding plus the one-point border.
@@ -117,8 +121,12 @@ impl AudioUi {
 						);
 						ui.add(
 							egui::Label::new(
-								crate::design::semibold(ui, &attachment.filename, 13.0)
-									.color(colors.text_strong),
+								crate::design::semibold(
+									ui,
+									&attachment.filename,
+									crate::design::FONT_BODY,
+								)
+								.color(colors.text_strong),
 							)
 							.truncate(),
 						)
@@ -148,43 +156,13 @@ impl AudioUi {
 						egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &label)
 					});
 					let center = play.rect.center();
-					match state {
-						AudioState::Playing => {
-							for x in [-4.0, 4.0] {
-								ui.painter().rect_filled(
-									egui::Rect::from_center_size(
-										center + egui::vec2(x, 0.0),
-										egui::vec2(3.0, 12.0),
-									),
-									1,
-									icon_color,
-								);
-							}
-						}
-						AudioState::Loading | AudioState::Ended | AudioState::Failed(_) => {
-							crate::icons::paint(
-								ui.painter(),
-								if state == AudioState::Loading {
-									crate::icons::Icon::Close
-								} else {
-									crate::icons::Icon::Reload
-								},
-								play.rect.shrink(7.0),
-								icon_color,
-							);
-						}
-						_ => {
-							ui.painter().add(egui::Shape::convex_polygon(
-								vec![
-									center + egui::vec2(-4.0, -6.0),
-									center + egui::vec2(6.0, 0.0),
-									center + egui::vec2(-4.0, 6.0),
-								],
-								icon_color,
-								egui::Stroke::NONE,
-							));
-						}
-					}
+					let icon = match state {
+						AudioState::Playing => crate::icons::Icon::Pause,
+						AudioState::Loading => crate::icons::Icon::Close,
+						AudioState::Ended | AudioState::Failed(_) => crate::icons::Icon::Reload,
+						_ => crate::icons::Icon::Play,
+					};
+					crate::icons::paint(ui.painter(), icon, play.rect.shrink(7.0), icon_color);
 					if play.has_focus() {
 						ui.painter().circle_stroke(
 							center,
@@ -257,19 +235,46 @@ impl AudioUi {
 					} else {
 						"--:--".into()
 					};
-					ui.label(
-						egui::RichText::new(if voice {
-							if duration > 0.0 {
-								timestamp((duration - position).max(0.0))
-							} else {
-								"--:--".into()
-							}
-						} else {
-							format!("{} / {duration_label}", timestamp(position))
-						})
-						.size(11.0)
-						.color(colors.muted),
-					);
+					match state {
+						AudioState::Loading => {
+							ui.add(
+								egui::Label::new(
+									egui::RichText::new(crate::i18n::translate(
+										"audio-show-loading-audio",
+									))
+									.size(crate::design::FONT_CAPTION)
+									.color(colors.muted),
+								)
+								.truncate(),
+							);
+						}
+						AudioState::Failed(error) => {
+							ui.add(
+								egui::Label::new(
+									egui::RichText::new(error)
+										.size(crate::design::FONT_CAPTION)
+										.color(colors.danger),
+								)
+								.truncate(),
+							)
+							.on_hover_text(error);
+						}
+						_ => {
+							ui.label(
+								egui::RichText::new(if voice {
+									if duration > 0.0 {
+										timestamp((duration - position).max(0.0))
+									} else {
+										"--:--".into()
+									}
+								} else {
+									format!("{} / {duration_label}", timestamp(position))
+								})
+								.font(crate::design::numeric_font(crate::design::FONT_CAPTION))
+								.color(colors.muted),
+							);
+						}
+					}
 					if voice {
 						ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
 							ui.spacing_mut().item_spacing.x = 8.0;
@@ -323,15 +328,6 @@ impl AudioUi {
 						});
 					}
 				});
-				match state {
-					AudioState::Loading => {
-						ui.small(crate::i18n::translate("audio-show-loading-audio"));
-					}
-					AudioState::Failed(error) => {
-						ui.colored_label(colors.danger, error);
-					}
-					_ => {}
-				}
 			});
 		if ui.is_rect_visible(card.response.rect)
 			&& self.active.as_ref().is_some_and(|(channel, id, file)| {
@@ -348,16 +344,19 @@ impl AudioUi {
 		card.response
 	}
 }
-/// The "1X" pill; each click moves to the next of Discord's speeds.
+/// The "1x" pill; each click moves to the next of Discord's speeds.
 fn speed_pill(ui: &mut egui::Ui, speed: f32, colors: &crate::design::Palette) -> Option<f32> {
 	let label = if speed.fract() == 0.0 {
-		format!("{speed:.0}X")
+		format!("{speed:.0}x")
 	} else {
-		format!("{speed}X")
+		format!("{speed}x")
 	};
 	let galley = ui.painter().layout_no_wrap(
 		label.clone(),
-		egui::FontId::new(11.0, crate::design::semibold_family(ui.ctx())),
+		egui::FontId::new(
+			crate::design::FONT_CAPTION,
+			crate::design::semibold_family(ui.ctx()),
+		),
 		colors.text_strong,
 	);
 	let size = egui::vec2(galley.size().x + 14.0, 20.0);
@@ -367,7 +366,11 @@ fn speed_pill(ui: &mut egui::Ui, speed: f32, colors: &crate::design::Palette) ->
 	} else {
 		colors.muted.gamma_multiply(0.25)
 	};
-	ui.painter().rect_filled(rect, 5, fill);
+	ui.painter().rect_filled(
+		rect,
+		crate::design::inner_radius(crate::design::RADIUS_OVERLAY, 12),
+		fill,
+	);
 	ui.painter().galley(
 		rect.center() - galley.size() * 0.5,
 		galley,
@@ -383,7 +386,7 @@ fn speed_pill(ui: &mut egui::Ui, speed: f32, colors: &crate::design::Palette) ->
 	})
 }
 
-/// The speaker icon; hovering it raises a vertical volume slider above, as on Discord.
+/// The speaker icon; hovering it raises a vertical volume slider above (or below near the top edge).
 fn volume_popup(
 	ui: &mut egui::Ui,
 	salt: impl std::hash::Hash + std::fmt::Debug,
@@ -441,16 +444,24 @@ fn volume_popup(
 	if open {
 		let mut value = changed.unwrap_or(volume);
 		let mut dragging = false;
+		let bounds = ui.ctx().content_rect();
+		let flip_below = rect.top() - bounds.top() < 116.0;
+		let (pivot, anchor) = if flip_below {
+			(egui::Align2::CENTER_TOP, rect.center_bottom())
+		} else {
+			(egui::Align2::CENTER_BOTTOM, rect.center_top())
+		};
 		let area = egui::Area::new(id.with("area"))
+			.kind(egui::UiKind::Popup)
 			.order(egui::Order::Foreground)
-			// Sits right on the icon, so moving up from it never crosses a gap.
-			.pivot(egui::Align2::CENTER_BOTTOM)
-			.fixed_pos(rect.center_top())
+			// Sits right on the icon, so moving onto it never crosses a gap.
+			.pivot(pivot)
+			.fixed_pos(anchor)
 			.show(ui.ctx(), |ui| {
 				egui::Frame::new()
 					.fill(colors.raised)
 					.stroke(egui::Stroke::new(1.0, colors.border))
-					.corner_radius(8)
+					.corner_radius(crate::design::RADIUS_CONTROL)
 					.inner_margin(egui::Margin::symmetric(8, 10))
 					.show(ui, |ui| {
 						ui.spacing_mut().slider_width = 84.0;
@@ -573,8 +584,7 @@ fn waveform(
 }
 
 fn timestamp(seconds: f64) -> String {
-	let seconds = seconds.max(0.0) as u64;
-	format!("{}:{:02}", seconds / 60, seconds % 60)
+	crate::voice::call_duration(seconds.max(0.0) as u64)
 }
 
 #[cfg(test)]
@@ -774,7 +784,7 @@ mod tests {
 			);
 			for shape in &output.shapes {
 				if let egui::Shape::Text(text) = &shape.shape
-					&& text.galley.job.text.ends_with('X')
+					&& text.galley.job.text.ends_with('x')
 				{
 					pill = Some(text.galley.rect.translate(text.pos.to_vec2()));
 				}
@@ -873,7 +883,7 @@ mod tests {
 				if let egui::Shape::Text(text) = &shape.shape {
 					let label = &text.galley.job.text;
 					assert!(!label.contains("widget ID"), "{label}");
-					if speaker.is_none() && label.ends_with('X') {
+					if speaker.is_none() && label.ends_with('x') {
 						let pill = text.galley.rect.translate(text.pos.to_vec2());
 						speaker = Some(egui::pos2(pill.right() + 26.0, pill.center().y));
 					}

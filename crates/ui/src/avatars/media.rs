@@ -553,7 +553,7 @@ struct Choice {
 	request: bool,
 }
 
-fn choose(slot: &Slot, motion: Motion, size: Size, now: Instant) -> Choice {
+fn choose(slot: &Slot, motion: Motion, size: Size, now: Instant, fade_secs: f32) -> Choice {
 	let wanted = size.longest();
 	let candidates = || {
 		slot.held
@@ -573,10 +573,15 @@ fn choose(slot: &Slot, motion: Motion, size: Size, now: Instant) -> Choice {
 			.filter(|(_, other)| other.size.longest() < held.size.longest())
 			.max_by_key(longest)
 			.map(|(index, _)| index);
-		let progress =
-			now.saturating_duration_since(held.arrived).as_secs_f32() / FADE.as_secs_f32();
-		return match below.filter(|_| progress < 1.0) {
-			Some(below) => Choice {
+		let fade = (fade_secs > 0.0)
+			.then(|| {
+				let progress =
+					now.saturating_duration_since(held.arrived).as_secs_f32() / fade_secs;
+				below.filter(|_| progress < 1.0).map(|b| (b, progress))
+			})
+			.flatten();
+		return match fade {
+			Some((below, progress)) => Choice {
 				base: Some(below),
 				fade: Some((index, progress)),
 				quality: Quality::Full,
@@ -660,6 +665,7 @@ impl MediaLibrary {
 		slot
 	}
 
+	#[cfg(test)]
 	fn want(
 		&mut self,
 		source: &Source,
@@ -667,6 +673,18 @@ impl MediaLibrary {
 		size: Size,
 		lane: Lane,
 		now: Instant,
+	) -> (Rendition, Choice) {
+		self.want_with_fade(source, may_animate, size, lane, now, FADE.as_secs_f32())
+	}
+
+	fn want_with_fade(
+		&mut self,
+		source: &Source,
+		may_animate: bool,
+		size: Size,
+		lane: Lane,
+		now: Instant,
+		fade_secs: f32,
 	) -> (Rendition, Choice) {
 		let slot = self.slot(source);
 		// Clamp animated requests to the worker's animation canvas so >2048 px WebP/GIF
@@ -689,9 +707,9 @@ impl MediaLibrary {
 		} else {
 			size
 		};
-		let mut choice = choose(slot, motion, target_size, now);
+		let mut choice = choose(slot, motion, target_size, now, fade_secs);
 		if motion == Motion::Animated && choice.base.is_none() {
-			choice.base = choose(slot, Motion::Still, target_size, now).base;
+			choice.base = choose(slot, Motion::Still, target_size, now, fade_secs).base;
 			if choice.base.is_some() {
 				choice.quality = Quality::Upgrading;
 			}
@@ -1634,10 +1652,8 @@ impl Avatars {
 		let viewer = surface == Surface::Viewer;
 		let radius = if surface == Surface::Icon {
 			(rect.width().min(rect.height()) * 0.5).ceil().min(255.0) as u8
-		} else if cover {
-			8
 		} else {
-			5
+			crate::design::RADIUS_CONTROL
 		};
 		let Some((source, may_animate)) = pick(media, self.animate_gifs)
 			.and_then(|(raw, may_animate)| Some((self.media.source(raw)?, may_animate)))
@@ -1677,14 +1693,17 @@ impl Avatars {
 			)
 		};
 		let lane = surface.lane();
+		let fade_secs = crate::design::motion_duration(ui, FADE.as_secs_f32());
 		self.media.viewer_painted |= viewer;
-		let (want, choice) = self
-			.media
-			.want(&source, may_animate && !demo, size, lane, now);
+		let (want, choice) =
+			self.media
+				.want_with_fade(&source, may_animate && !demo, size, lane, now, fade_secs);
 		#[cfg(any(test, feature = "demo"))]
 		let choice = if demo && choice.quality != Quality::Full {
 			self.media.accept_demo(ui.ctx(), &want);
-			self.media.want(&source, false, size, lane, now).1
+			self.media
+				.want_with_fade(&source, false, size, lane, now, fade_secs)
+				.1
 		} else {
 			choice
 		};
@@ -1721,9 +1740,13 @@ impl Avatars {
 		}
 		let mut texture = |index| self.media.texture(&source, index, ui.ctx(), playing, pass);
 		let base = choice.base.and_then(&mut texture);
-		let fade = choice
-			.fade
-			.and_then(|(index, progress)| Some((texture(index)?, progress)));
+		let fade = (fade_secs > 0.0)
+			.then(|| {
+				choice
+					.fade
+					.and_then(|(index, progress)| Some((texture(index)?, progress)))
+			})
+			.flatten();
 		let loading = matches!(
 			choice.quality,
 			Quality::Upgrading | Quality::Placeholder { failed: false }
@@ -1790,35 +1813,25 @@ impl Avatars {
 		if self.paint_placeholder(ui, &media.placeholder, rect, radius, cover) {
 			return StandIn::ThumbHash;
 		}
-		ui.painter().rect(
-			rect,
-			radius.max(5),
-			colors.hover,
-			egui::Stroke::new(1.0, colors.border),
-			egui::StrokeKind::Inside,
-		);
-		#[cfg(any(test, feature = "demo"))]
-		if demo {
-			let ridge = vec![
-				rect.left_bottom(),
-				rect.left_center(),
-				rect.center_top() + egui::vec2(0.0, rect.height() * 0.35),
-				rect.right_bottom(),
-			];
-			ui.painter().add(egui::Shape::convex_polygon(
-				ridge,
-				colors.accent.gamma_multiply(0.4),
-				egui::Stroke::NONE,
-			));
-			ui.painter().circle_filled(
-				rect.min + rect.size() * egui::vec2(0.8, 0.25),
-				rect.height() * 0.08,
-				colors.accent,
+		ui.painter().rect_filled(rect, radius, colors.raised);
+		let show_label = rect.width() >= 100.0 && rect.height() >= 56.0;
+		let icon_size = rect.size().min_elem().mul_add(0.4, 0.0).clamp(16.0, 28.0);
+		let icon_center = if show_label {
+			rect.center() - egui::vec2(0.0, 10.0)
+		} else {
+			rect.center()
+		};
+		if rect.width() >= 20.0 && rect.height() >= 20.0 {
+			crate::icons::paint(
+				ui.painter(),
+				crate::icons::Icon::Image,
+				egui::Rect::from_center_size(icon_center, egui::Vec2::splat(icon_size)),
+				colors.muted,
 			);
 		}
-		if rect.width() >= 100.0 && rect.height() >= 32.0 {
+		if show_label {
 			ui.painter().text(
-				rect.center(),
+				icon_center + egui::vec2(0.0, icon_size * 0.5 + 10.0),
 				egui::Align2::CENTER_CENTER,
 				if demo {
 					"Synthetic preview"
@@ -1827,7 +1840,7 @@ impl Avatars {
 				} else {
 					"Image preview"
 				},
-				egui::FontId::proportional(11.0),
+				egui::FontId::proportional(crate::design::FONT_CAPTION),
 				colors.muted,
 			);
 		}

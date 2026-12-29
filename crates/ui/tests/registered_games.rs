@@ -80,7 +80,7 @@ fn current_game_can_be_renamed_and_running_programs_added() {
 	}
 	for label in [
 		"Current Game",
-		"Now Playing!",
+		"Now playing",
 		"Added Games",
 		"No games added",
 	] {
@@ -117,9 +117,9 @@ fn current_game_can_be_renamed_and_running_programs_added() {
 	assert_eq!(view.registered_games[0].name, "Intel service");
 	assert_eq!(view.registered_games[0].application, Some(model::Id(7)));
 
-	// "Add it!" asks for the running programs and adds the chosen one.
+	// "Add game" asks for the running programs and adds the chosen one.
 	let texts = frame(&ctx, &mut view, &mut state, vec![]);
-	frame(&ctx, &mut view, &mut state, click(find(&texts, "Add it!")));
+	frame(&ctx, &mut view, &mut state, click(find(&texts, "Add game")));
 	assert!(view.running_processes_request);
 	view.running_processes = Some(vec!["/opt/My Game/mygame.x86_64".into()]);
 	let texts = frame(&ctx, &mut view, &mut state, vec![]);

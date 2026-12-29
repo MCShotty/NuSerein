@@ -72,6 +72,18 @@ impl Toasts {
 			self.items.remove(0);
 		}
 	}
+	/// Subtle confirmation for silent clipboard copy actions (e.g. context-menu link/ID copies).
+	pub fn push_copied(&mut self, label: impl Into<String>) {
+		let label = label.into();
+		self.push(
+			design::Level::Info,
+			if label.is_empty() {
+				"Copied".to_owned()
+			} else {
+				label
+			},
+		);
+	}
 	/// Draws the live toasts stacked under the window chrome. `top` is the inset that
 	/// clears whatever the caller draws above them.
 	pub fn show(&mut self, ctx: &egui::Context, top: f32) {
@@ -95,10 +107,10 @@ impl Toasts {
 				continue;
 			}
 			let (tint, icon) = match toast.level {
-				design::Level::Info => (colors.accent, icons::Icon::Help),
+				design::Level::Info => (colors.accent, icons::Icon::Info),
 				design::Level::Success => (colors.positive, icons::Icon::Check),
 				design::Level::Warning => (colors.warning, icons::Icon::ShieldWarning),
-				design::Level::Error => (colors.danger, icons::Icon::ShieldWarning),
+				design::Level::Error => (colors.danger, icons::Icon::ErrorCircle),
 			};
 			let mut dismissed = false;
 			let response = egui::Area::new(egui::Id::unique(("toast", toast.id)))
@@ -110,7 +122,7 @@ impl Toasts {
 					}
 					egui::Frame::new()
 						.fill(colors.raised.to_opaque())
-						.stroke(Stroke::new(1.0, tint.gamma_multiply(0.55)))
+						.stroke(Stroke::new(1.0, colors.border))
 						.corner_radius(design::RADIUS_OVERLAY)
 						.shadow(shadow)
 						.inner_margin(egui::Margin::symmetric(12, 8))
@@ -123,31 +135,30 @@ impl Toasts {
 									egui::Sense::hover(),
 								);
 								icons::paint(ui.painter(), icon, rect, tint);
-								ui.with_layout(
-									egui::Layout::right_to_left(egui::Align::Center),
+								let text_width = (ui.available_width() - 22.0 - 9.0).max(1.0);
+								ui.allocate_ui_with_layout(
+									egui::vec2(text_width, 0.0),
+									egui::Layout::top_down(egui::Align::Min),
 									|ui| {
-										dismissed |= icons::button(
-											ui,
-											icons::Icon::Close,
-											22.0,
-											&crate::i18n::translate("toasts-show-dismiss"),
-										)
-										.clicked();
-										ui.with_layout(
-											egui::Layout::left_to_right(egui::Align::Center),
-											|ui| {
-												ui.add(
-													egui::Label::new(
-														RichText::new(&toast.text)
-															.size(13.0)
-															.color(colors.text),
-													)
-													.wrap(),
-												);
-											},
+										ui.set_width(text_width);
+										ui.add(
+											egui::Label::new(
+												RichText::new(&toast.text)
+													.size(design::FONT_BODY)
+													.color(colors.text),
+											)
+											.wrap(),
 										);
 									},
 								);
+								dismissed |= icons::button_with_radius(
+									ui,
+									icons::Icon::Close,
+									22.0,
+									design::RADIUS_MICRO,
+									&crate::i18n::translate("toasts-show-dismiss"),
+								)
+								.clicked();
 							});
 						});
 				})
@@ -192,5 +203,51 @@ mod tests {
 		let retained = &notices.items[0].text;
 		assert!(retained.ends_with('…') && retained.len() <= MAX_TEXT_BYTES);
 		assert!(retained.capacity() <= MAX_TEXT_BYTES);
+	}
+
+	#[test]
+	fn multiline_toast_top_aligns_and_shrinks_back_to_single_line() {
+		let ctx = egui::Context::default();
+		design::apply(&ctx);
+		let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 480.0));
+		let mut toasts = Toasts::default();
+		toasts.push(
+			design::Level::Error,
+			"A long failure message that wraps across multiple lines inside the notification toast surface to confirm layout bounds.",
+		);
+		let multi_id = egui::Id::unique(("toast", 0u64));
+		for _ in 0..3 {
+			ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(screen),
+					time: Some(0.0),
+					..Default::default()
+				},
+				|ui| toasts.show(ui.ctx(), 24.0),
+			)
+			.drop_without_applying_deltas();
+		}
+		let multi_rect = ctx.memory(|m| m.area_rect(multi_id)).unwrap();
+		assert!(multi_rect.height() > 50.0 && multi_rect.height() < 160.0);
+
+		let mut short = Toasts::default();
+		short.push_copied("Copied link");
+		let short_id = egui::Id::unique(("toast", 0u64));
+		for _ in 0..3 {
+			ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(screen),
+					time: Some(1.0),
+					..Default::default()
+				},
+				|ui| short.show(ui.ctx(), 24.0),
+			)
+			.drop_without_applying_deltas();
+		}
+		let short_rect = ctx.memory(|m| m.area_rect(short_id)).unwrap();
+		assert!(
+			short_rect.height() < multi_rect.height() - 12.0,
+			"short={short_rect:?} multi={multi_rect:?}"
+		);
 	}
 }

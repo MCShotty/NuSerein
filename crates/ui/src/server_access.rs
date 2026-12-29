@@ -160,29 +160,47 @@ impl AccessUi {
 		}
 		let available = !state.server_admin.pending && (state.demo || state.gateway_connected);
 		let mut action = None;
-		ui.horizontal_wrapped(|ui| {
-			ui.heading(crate::i18n::translate(match page {
-				Page::Applications => "server-access-heading-applications",
-				Page::Safety => "server-access-heading-safety",
-				Page::Access => "server-access-heading-access",
-			}));
-			if ui
-				.add_enabled_ui(available, |ui| {
-					design::button(ui, "server-access-reload", design::ButtonKind::Outline)
-				})
-				.inner
-				.clicked()
-			{
-				action = Some(if page == Page::Applications {
-					Action::Applications {
-						status: self.status,
-						before: None,
+		if page == Page::Safety {
+			ui.horizontal(|ui| {
+				if ui
+					.add_enabled_ui(available, |ui| {
+						design::button(ui, "server-access-reload", design::ButtonKind::Outline)
+					})
+					.inner
+					.clicked()
+				{
+					action = Some(Action::Settings);
+				}
+			});
+		} else {
+			design::page_header(
+				ui,
+				match page {
+					Page::Applications => "server-access-heading-applications",
+					Page::Safety => "server-access-heading-safety",
+					Page::Access => "server-access-heading-access",
+				},
+				None,
+				|ui| {
+					if ui
+						.add_enabled_ui(available, |ui| {
+							design::button(ui, "server-access-reload", design::ButtonKind::Outline)
+						})
+						.inner
+						.clicked()
+					{
+						action = Some(if page == Page::Applications {
+							Action::Applications {
+								status: self.status,
+								before: None,
+							}
+						} else {
+							Action::Settings
+						});
 					}
-				} else {
-					Action::Settings
-				});
-			}
-		});
+				},
+			);
+		}
 		if state.server_admin.pending {
 			ui.add(crate::design::Busy::new());
 		}
@@ -537,33 +555,28 @@ impl AccessUi {
 			let dms_active = before.dms_until.is_some_and(|at| at > now);
 			let mut invites = self.invites.unwrap_or(invites_active);
 			let mut dms = self.dms.unwrap_or(dms_active);
-			if ui
-				.checkbox(
-					&mut invites,
-					crate::i18n::translate("server-access-pause-invitations"),
-				)
-				.changed()
-			{
+			if design::switch(ui, "server-access-pause-invitations", None, &mut invites).changed() {
 				self.invites = (invites != invites_active).then_some(invites);
 				self.change_invite_expiry = false;
 			}
-			if ui
-				.checkbox(&mut dms, crate::i18n::translate("server-access-pause-dms"))
-				.changed()
-			{
+			if design::switch(ui, "server-access-pause-dms", None, &mut dms).changed() {
 				self.dms = (dms != dms_active).then_some(dms);
 				self.change_dm_expiry = false;
 			}
 			if invites && invites_active {
-				ui.checkbox(
+				design::switch(
+					ui,
+					"safety-change-invite-expiry",
+					None,
 					&mut self.change_invite_expiry,
-					crate::i18n::translate("safety-change-invite-expiry"),
 				);
 			}
 			if dms && dms_active {
-				ui.checkbox(
+				design::switch(
+					ui,
+					"safety-change-dm-expiry",
+					None,
 					&mut self.change_dm_expiry,
-					crate::i18n::translate("safety-change-dm-expiry"),
 				);
 			}
 			crate::design::hint(ui, "safety-duration-scope");
@@ -736,9 +749,11 @@ impl AccessUi {
 			});
 		}
 		ui.add_enabled_ui(available && !state.server_admin.needs_refresh, |ui| {
-			ui.checkbox(
+			design::switch(
+				ui,
+				"server-access-enable-community",
+				None,
 				&mut after.community,
-				crate::i18n::translate("server-access-enable-community"),
 			);
 			channel_picker(
 				ui,
@@ -1026,11 +1041,26 @@ impl AccessUi {
 					} | Confirmation::Mfa { after: 0, .. }
 						| Confirmation::Transfer { .. }
 				);
+				let action_key = match &confirmation {
+					Confirmation::Decision {
+						status: Status::Approved,
+						..
+					} => "server-access-approve",
+					Confirmation::Decision {
+						status: Status::Rejected,
+						..
+					} => "server-access-reject",
+					Confirmation::Mfa { after: 0, .. } => "server-access-remove-mfa",
+					Confirmation::Mfa { .. } => "server-access-require-mfa",
+					Confirmation::Transfer { .. } => "server-access-transfer-heading",
+					Confirmation::Incident { .. } => "server-access-save-changes",
+					_ => "server-access-confirm",
+				};
 				if ui
 					.add_enabled_ui(ready && name_matches && incident_ready, |ui| {
 						dialog::action(
 							ui,
-							"server-access-confirm",
+							action_key,
 							if destructive {
 								dialog::Action::Danger
 							} else {
@@ -1090,7 +1120,7 @@ impl AccessUi {
 		egui::Frame::new()
 			.fill(design::palette(ui).raised)
 			.inner_margin(10)
-			.corner_radius(6)
+			.corner_radius(design::RADIUS_OVERLAY)
 			.show(ui, |ui| {
 				ui.horizontal_wrapped(|ui| {
 					for (key, until) in [

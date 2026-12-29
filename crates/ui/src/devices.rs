@@ -204,9 +204,24 @@ impl MessagingUi {
 			let (icon_rect, _) = ui.allocate_exact_size(vec2(32.0, 32.0), egui::Sense::hover());
 			ui.painter()
 				.circle_filled(icon_rect.center(), 16.0, colors.base);
+			let device_icon = {
+				let os = session.os.to_ascii_lowercase();
+				let platform = session.platform.to_ascii_lowercase();
+				if os.contains("ios")
+					|| os.contains("android")
+					|| platform.contains("mobile")
+					|| platform.contains("phone")
+				{
+					icons::Icon::DeviceMobile
+				} else if platform.contains("web") || platform.contains("browser") {
+					icons::Icon::Globe
+				} else {
+					icons::Icon::Television
+				}
+			};
 			icons::paint(
 				ui.painter(),
-				icons::Icon::Gear,
+				device_icon,
 				icon_rect.shrink(8.0),
 				if session.is_current {
 					colors.accent
@@ -218,22 +233,12 @@ impl MessagingUi {
 				ui.set_width(ui.available_width());
 				ui.horizontal_wrapped(|ui| {
 					ui.label(
-						design::semibold(ui, device_title(session), 14.0).color(colors.text_strong),
+						design::semibold(ui, device_title(session), design::FONT_BODY)
+							.color(colors.text_strong),
 					);
-					if session.is_current {
-						egui::Frame::new()
-							.fill(colors.accent)
-							.corner_radius(10)
-							.inner_margin(egui::Margin::symmetric(8, 2))
-							.show(ui, |ui| {
-								ui.label(
-									RichText::new(crate::i18n::translate("devices-current-badge"))
-										.size(11.0)
-										.strong()
-										.color(colors.accent_text),
-								);
-							});
-					} else if let Some(target) = logout_one {
+					if !session.is_current
+						&& let Some(target) = logout_one
+					{
 						ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
 							let confirming = self.settings.devices.confirm_session.as_deref()
 								== Some(session.id_hash.as_str());

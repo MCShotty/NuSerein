@@ -22,7 +22,7 @@ impl Form {
 		self.confirm_remove = false;
 	}
 	pub(crate) fn overlay_open(&self) -> bool {
-		self.confirm_remove
+		false
 	}
 	fn queue_save(&mut self, endpoint: &str) {
 		self.request = Some(Request {
@@ -64,40 +64,33 @@ impl Form {
 				});
 			});
 			if !manual {
-				ui.label(crate::i18n::translate("proxy-auth-url-mode-required"));
-			}
-			if !self.status.is_empty() {
-				ui.label(crate::i18n::translate_if_key(&self.status));
-			}
-		});
-		if self.confirm_remove {
-			if !manual {
 				self.confirm_remove = false;
-			} else {
-				match crate::dialog::Confirm::new(
-					"confirm-remove-proxy-credentials",
-					"proxy-auth-remove-confirm-title",
+				ui.label(crate::i18n::translate("proxy-auth-url-mode-required"));
+			} else if self.confirm_remove {
+				ui.add_space(6.0);
+				if let Some(confirmed) = crate::server_settings::inline_confirm_gated(
+					ui,
+					!self.busy,
 					"proxy-auth-remove-confirm-message",
-				)
-				.danger()
-				.confirm_label("proxy-auth-remove-confirm-action")
-				.enabled(!self.busy)
-				.show(ui.ctx())
-				{
-					Some(crate::dialog::Choice::Confirmed) => {
+					"proxy-auth-remove-confirm-action",
+					"dialog-module-cancel",
+					true,
+				) {
+					if confirmed && !self.busy {
 						self.clear_draft();
 						self.request = Some(Request {
 							endpoint: endpoint.into(),
 							credentials: None,
 						});
-					}
-					Some(crate::dialog::Choice::Cancelled) => {
+					} else if !confirmed {
 						self.confirm_remove = false;
 					}
-					None => {}
 				}
 			}
-		}
+			if !self.status.is_empty() {
+				ui.label(crate::i18n::translate_if_key(&self.status));
+			}
+		});
 	}
 }
 

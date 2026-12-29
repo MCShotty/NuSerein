@@ -282,7 +282,11 @@ impl Admin {
 									design::button(
 										ui,
 										"server-admin-emojis-upload-emoji",
-										design::ButtonKind::Primary,
+										if self.uploads.is_empty() {
+											design::ButtonKind::Primary
+										} else {
+											design::ButtonKind::Outline
+										},
 									)
 								},
 							)
@@ -927,7 +931,7 @@ impl Admin {
 			);
 		}
 		if let Some(members) = state.server_admin.member_page(guild, &self.query) {
-			if ui.available_width() < 820.0 {
+			if ui.available_width() < 680.0 {
 				for member in &members.items {
 					ui.push_id(member.user.id, |ui| {
 						self.member_card(
@@ -1000,7 +1004,7 @@ impl Admin {
 																.as_deref()
 																.unwrap_or(&member.user.name),
 														)
-														.size(11.0)
+														.size(design::FONT_CAPTION)
 														.color(colors.muted),
 													)
 													.truncate(),
@@ -1391,10 +1395,10 @@ impl Admin {
 					}) {
 						let mut assigned = member.roles.contains(&role.role.id);
 						if ui
-							.add_enabled(
-								!state.server_admin.pending,
-								egui::Checkbox::new(&mut assigned, &role.role.name),
-							)
+							.add_enabled_ui(!state.server_admin.pending, |ui| {
+								design::switch(ui, &role.role.name, None, &mut assigned)
+							})
+							.inner
 							.changed()
 						{
 							*action = Some(Action::SetRole {
@@ -1594,10 +1598,10 @@ impl Admin {
 										let can_select = selected
 											|| roles.len() < model::server_admin::MAX_EMOJI_ROLES;
 										if ui
-											.add_enabled(
-												can_select,
-												egui::Checkbox::new(&mut selected, &role.name),
-											)
+											.add_enabled_ui(can_select, |ui| {
+												design::switch(ui, &role.name, None, &mut selected)
+											})
+											.inner
 											.changed()
 										{
 											if selected {
@@ -1733,13 +1737,15 @@ impl Admin {
 													|| include_roles.len()
 														< model::server_admin::MAX_PRUNE_ROLES;
 												if ui
-													.add_enabled(
-														allowed,
-														egui::Checkbox::new(
-															&mut selected,
+													.add_enabled_ui(allowed, |ui| {
+														design::switch(
+															ui,
 															&role.role.name,
-														),
-													)
+															None,
+															&mut selected,
+														)
+													})
+													.inner
 													.changed()
 												{
 													include_roles.retain(|id| *id != role.role.id);

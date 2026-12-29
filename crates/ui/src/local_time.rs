@@ -144,6 +144,18 @@ impl DateOrder {
 			Self::YearMonthDayDashes => format!("{year}-{month:02}-{day:02}"),
 		}
 	}
+
+	fn long_date(self, date: time::Date) -> String {
+		match self {
+			Self::MonthDayYear => format!("{} {}, {}", date.month(), date.day(), date.year()),
+			Self::YearMonthDay | Self::YearMonthDayDashes => {
+				format!("{} {} {}", date.year(), date.month(), date.day())
+			}
+			Self::DayMonthYear | Self::DayMonthYearDots => {
+				format!("{} {} {}", date.day(), date.month(), date.year())
+			}
+		}
+	}
 }
 
 /// A locale tag's lowercase language and uppercase two-letter region, ignoring encodings.
@@ -237,7 +249,7 @@ pub(crate) fn pin_now(now: time::OffsetDateTime) -> impl Drop {
 }
 
 /// Renders a Discord `<t:seconds:style>` reference the way the official client does: absolute
-/// styles in the viewer's zone, `R` as a coarse relative phrase that refreshes on every frame.
+/// styles in the viewer's zone and date order, `R` as a coarse relative phrase.
 pub fn discord_timestamp(seconds: i64, style: u8) -> Option<String> {
 	let instant = time::OffsetDateTime::from_unix_timestamp(seconds).ok()?;
 	if style == b'R' {
@@ -246,22 +258,18 @@ pub fn discord_timestamp(seconds: i64, style: u8) -> Option<String> {
 	let at = local(instant);
 	let date = at.date();
 	let clock = clock(at);
-	let short_date = DateOrder::current().date(date);
+	let order = DateOrder::current();
+	let short_date = order.date(date);
+	let long_date = order.long_date(date);
 	Some(match style {
 		b't' => clock,
 		b'T' => clock_seconds(at),
 		b'd' => short_date,
 		b's' => format!("{short_date} {clock}"),
 		b'S' => format!("{short_date} {}", clock_seconds(at)),
-		b'D' => format!("{} {}, {}", date.month(), date.day(), date.year()),
-		b'F' => format!(
-			"{}, {} {}, {} {clock}",
-			date.weekday(),
-			date.month(),
-			date.day(),
-			date.year()
-		),
-		_ => format!("{} {}, {} {clock}", date.month(), date.day(), date.year()),
+		b'D' => long_date,
+		b'F' => format!("{}, {long_date} at {clock}", date.weekday()),
+		_ => format!("{long_date} at {clock}"),
 	})
 }
 /// A message header's time as Discord writes it: just the time today, "Yesterday at 11:22", and
@@ -302,40 +310,12 @@ pub fn full(utc: time::OffsetDateTime) -> String {
 fn format_full(at: time::OffsetDateTime, twelve: bool, order: DateOrder) -> String {
 	let date = at.date();
 	let clock = format_clock(at, false, twelve);
-	match order {
-		DateOrder::MonthDayYear => format!(
-			"{}, {} {}, {} at {clock}",
-			date.weekday(),
-			date.month(),
-			date.day(),
-			date.year()
-		),
-		DateOrder::YearMonthDay | DateOrder::YearMonthDayDashes => format!(
-			"{}, {} {} {} at {clock}",
-			date.weekday(),
-			date.year(),
-			date.month(),
-			date.day()
-		),
-		DateOrder::DayMonthYear | DateOrder::DayMonthYearDots => format!(
-			"{}, {} {} {} at {clock}",
-			date.weekday(),
-			date.day(),
-			date.month(),
-			date.year()
-		),
-	}
+	format!("{}, {} at {clock}", date.weekday(), order.long_date(date))
 }
 
-/// Compact date without converting a search boundary to a different day.
+/// Compact numeric date using the active locale order, without shifting a calendar day.
 pub(crate) fn short_date(date: time::Date) -> String {
-	let order = DateOrder::current();
-	if order == DateOrder::MonthDayYear {
-		let month = date.month().to_string();
-		format!("{} {}, {}", &month[..3], date.day(), date.year())
-	} else {
-		order.date(date)
-	}
+	DateOrder::current().date(date)
 }
 
 /// Discord's calendar time: "Today at 2:05 PM", "Yesterday at 14:05", else locale date + clock.
@@ -348,9 +328,44 @@ pub fn calendar(utc: time::OffsetDateTime) -> String {
 	} else if today.previous_day() == Some(at.date()) {
 		crate::i18n::translate_args("search-result-yesterday-at", &[("time", &clock)])
 	} else {
-		format!("{}, {clock}", DateOrder::current().date(at.date()))
+		format!("{} {clock}", DateOrder::current().date(at.date()))
 	}
 }
+
+/// Elapsed duration as `M:SS` under an hour, or `H:MM:SS` at one hour and above.
+pub fn format_duration(seconds: u64) -> String {
+	let hours = seconds / 3600;
+	let minutes = (seconds % 3600) / 60;
+	let secs = seconds % 60;
+	if hours > 0 {
+		format!("{hours}:{minutes:02}:{secs:02}")
+	} else {
+		format!("{minutes}:{secs:02}")
+	}
+}
+
+/// Decimal byte size using `B`, `KB`, `MB`, `GB`, or `TB` (base 1000).
+pub fn format_bytes(bytes: u64) -> String {
+	const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+	if bytes < 1_000 {
+		return format!("{bytes} B");
+	}
+	let mut value = bytes as f64 / 1_000.0;
+	let mut unit = UNITS[0];
+	for next in &UNITS[1..] {
+		if value < 1_000.0 {
+			break;
+		}
+		value /= 1_000.0;
+		unit = next;
+	}
+	if value < 99.95 {
+		format!("{value:.1} {unit}")
+	} else {
+		format!("{value:.0} {unit}")
+	}
+}
+
 /// "… ago" for a past instant, measured against the current clock.
 pub(crate) fn ago(instant: time::OffsetDateTime) -> String {
 	relative(instant - time::OffsetDateTime::now_utc())
@@ -467,8 +482,8 @@ mod tests {
 		let label = super::calendar(older);
 		let expected_date = super::DateOrder::current().date(super::local(older).date());
 		assert!(
-			label == format!("{expected_date}, 03:42")
-				|| label == format!("{expected_date}, 3:42 AM"),
+			label == format!("{expected_date} 03:42")
+				|| label == format!("{expected_date} 3:42 AM"),
 			"{label}"
 		);
 	}
@@ -683,7 +698,7 @@ mod tests {
 		let _clock = super::pin_now(at + time::Duration::days(2));
 		assert_eq!(
 			super::calendar(at),
-			format!("{}, {clock}", super::DateOrder::current().date(at.date()))
+			format!("{} {clock}", super::DateOrder::current().date(at.date()))
 		);
 		assert_eq!(super::DateOrder::MonthDayYear.date(at.date()), "10/12/2026");
 		assert_eq!(super::DateOrder::DayMonthYear.date(at.date()), "12/10/2026");
@@ -703,8 +718,8 @@ mod tests {
 			(b's', "11/14/2023 22:13"),
 			(b'S', "11/14/2023 22:13:20"),
 			(b'D', "November 14, 2023"),
-			(b'f', "November 14, 2023 22:13"),
-			(b'F', "Tuesday, November 14, 2023 22:13"),
+			(b'f', "November 14, 2023 at 22:13"),
+			(b'F', "Tuesday, November 14, 2023 at 22:13"),
 		] {
 			assert_eq!(
 				super::discord_timestamp(at, style).as_deref(),
@@ -715,22 +730,49 @@ mod tests {
 			model::TimeFormat::TwentyFourHour,
 			crate::i18n::Language::German,
 		);
+		for (style, expected) in [
+			(b'd', "14.11.2023"),
+			(b's', "14.11.2023 22:13"),
+			(b'S', "14.11.2023 22:13:20"),
+			(b'D', "14 November 2023"),
+			(b'f', "14 November 2023 at 22:13"),
+			(b'F', "Tuesday, 14 November 2023 at 22:13"),
+		] {
+			assert_eq!(
+				super::discord_timestamp(at, style).as_deref(),
+				Some(expected)
+			);
+		}
 		assert_eq!(
-			super::discord_timestamp(at, b'd').as_deref(),
-			Some("14.11.2023")
-		);
-		assert_eq!(
-			super::discord_timestamp(at, b's').as_deref(),
-			Some("14.11.2023 22:13")
-		);
-		assert_eq!(
-			super::discord_timestamp(at, b'S').as_deref(),
-			Some("14.11.2023 22:13:20")
+			super::short_date(
+				time::Date::from_calendar_date(2025, time::Month::April, 14).unwrap()
+			),
+			"14.04.2025"
 		);
 		super::set_format(
 			model::TimeFormat::TwentyFourHour,
 			crate::i18n::Language::English,
 		);
+		assert_eq!(
+			super::short_date(
+				time::Date::from_calendar_date(2025, time::Month::April, 14).unwrap()
+			),
+			"04/14/2025"
+		);
 		assert_eq!(super::discord_timestamp(i64::MAX, b'f'), None);
+	}
+
+	#[test]
+	fn formats_durations_and_decimal_bytes_consistently() {
+		assert_eq!(super::format_duration(0), "0:00");
+		assert_eq!(super::format_duration(75), "1:15");
+		assert_eq!(super::format_duration(3725), "1:02:05");
+		assert_eq!(super::format_bytes(0), "0 B");
+		assert_eq!(super::format_bytes(999), "999 B");
+		assert_eq!(super::format_bytes(1_500), "1.5 KB");
+		assert_eq!(super::format_bytes(99_949), "99.9 KB");
+		assert_eq!(super::format_bytes(99_950), "100 KB");
+		assert_eq!(super::format_bytes(512_000), "512 KB");
+		assert_eq!(super::format_bytes(1_500_000_000), "1.5 GB");
 	}
 }

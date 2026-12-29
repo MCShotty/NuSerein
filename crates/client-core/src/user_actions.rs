@@ -121,7 +121,7 @@ impl Action {
 			Self::OpenDm(_) => "Direct message was not confirmed; try opening it again",
 			Self::Note { .. } => "Note saved",
 			Self::Nickname { .. } => "Nickname saved",
-			Self::AddFriend { .. } => "Friend request sent · waiting for service update",
+			Self::AddFriend { .. } => "Friend request sent",
 			Self::ProfileFriend { friend: true, .. } => "Friend request sent",
 			Self::ProfileFriend { friend: false, .. } => "Friend removed",
 			Self::ResolveFriend { accept: true, .. } => "Friend request accepted",
@@ -1278,8 +1278,7 @@ impl State {
 			if matches!(action, Action::Block { .. } | Action::Ignore { .. }) {
 				self.user_actions.bump_view();
 			}
-			self.user_actions.status =
-				Some("Outcome unknown · check the official client before retrying");
+			self.user_actions.status = Some("Outcome unknown. Check Discord before trying again.");
 		}
 	}
 	pub(crate) fn observe_dm_reopened(&mut self, channel: Id) {

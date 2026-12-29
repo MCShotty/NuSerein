@@ -464,7 +464,7 @@ mod tests {
 			}
 			for error in [
 				"Permission denied",
-				"Rate limited · wait before retrying",
+				"Too many requests. Wait a moment and try again.",
 				"Connection failed",
 				"Verification was not queued; try again",
 			] {

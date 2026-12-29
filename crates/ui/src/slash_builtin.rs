@@ -17,14 +17,20 @@ pub(super) fn status_text(status: &str) -> String {
 		}
 		"Finish editing or uploading before using a slash command." => "action-command-finish-edit",
 		"Slash command exceeds the session input budget. Your draft was kept."
-		| "Clear some draft space before using /msg. Your draft was kept." => "composer-send-budget",
+		| "Clear some draft space before using /msg. Your draft was kept."
+		| "Draft is too long. Shorten this message or clear an unsent draft in another channel." => {
+			"composer-send-budget"
+		}
 		"Send or remove the selected attachments before using /msg." => "action-msg-attachments",
 		"Wait for the previous direct message to open." => "action-msg-wait",
 		"Open a DM with this user first, or choose a friend with /msg." => "action-msg-open-first",
 		"This DM already has a draft. Your /msg text was kept in the original conversation." => {
 			"action-msg-existing-draft"
 		}
-		"Draft budget full. Clear an existing draft before using /msg." => "action-msg-draft-limit",
+		"Draft budget full. Clear an existing draft before using /msg."
+		| "Too many unsent drafts open. Clear an existing draft before using /msg." => {
+			"action-msg-draft-limit"
+		}
 		"Direct message opened. Review the message, then press Enter to send." => {
 			"action-msg-staged"
 		}
@@ -522,7 +528,7 @@ impl crate::MessagingUi {
 				if state.draft_bytes() + source.capacity() + text.capacity() > MAX_DRAFT_BYTES {
 					self.action_notice(
 						state,
-						"Clear some draft space before using /msg. Your draft was kept.",
+						"Draft is too long. Shorten this message or clear an unsent draft in another channel.",
 						crate::design::Level::Warning,
 					);
 					return true;
@@ -608,7 +614,7 @@ impl crate::MessagingUi {
 			&& state.drafts.len() >= 64
 			&& self.draft_restore_pending
 		{
-			return Err("Draft budget full. Clear an existing draft before using /msg.");
+			return Err("Too many unsent drafts open. Clear an existing draft before using /msg.");
 		}
 		let source_bytes = state
 			.drafts
@@ -617,7 +623,9 @@ impl crate::MessagingUi {
 		if state.draft_bytes().saturating_sub(source_bytes) + pending.text.capacity()
 			> MAX_DRAFT_BYTES
 		{
-			return Err("Clear some draft space before using /msg. Your draft was kept.");
+			return Err(
+				"Draft is too long. Shorten this message or clear an unsent draft in another channel.",
+			);
 		}
 		Ok(())
 	}
@@ -629,11 +637,6 @@ impl crate::MessagingUi {
 			self.draft_changes.push(target);
 		}
 		self.focus_switched_composer = true;
-		self.action_notice(
-			state,
-			"Direct message opened. Review the message, then press Enter to send.",
-			crate::design::Level::Info,
-		);
 	}
 }
 

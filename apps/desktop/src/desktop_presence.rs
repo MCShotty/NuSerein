@@ -155,9 +155,6 @@ impl Desktop {
 		self.messaging.own_presence.custom_status.clear();
 		self.messaging.own_presence.emoji = None;
 		self.messaging.own_presence_changed = true;
-		self.messaging
-			.toasts
-			.push(ui::design::Level::Info, "Custom status cleared");
 	}
 	pub(super) fn sync_game_activity(&mut self, ctx: &egui::Context) {
 		let previous_sharing = (

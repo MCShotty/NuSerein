@@ -139,7 +139,7 @@ impl crate::MessagingUi {
 			crate::i18n::translate(title_key),
 		)
 		.show(ctx, |dialog| {
-			dialog.content(|ui| {
+			dialog.scroll(170.0, |ui| {
 				if state.reporting.loading {
 					ui.add(crate::design::Busy::new());
 				}
@@ -236,6 +236,7 @@ impl crate::MessagingUi {
 												egui::TextEdit::multiline(&mut values[0])
 													.hint_text(placeholder)
 													.char_limit(*limit)
+													.desired_width(f32::INFINITY)
 													.desired_rows(3),
 											);
 										}

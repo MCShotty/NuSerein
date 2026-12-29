@@ -168,7 +168,7 @@ impl ModViewUi {
 					if let Some(username) = member.user.username.as_deref() {
 						ui.label(
 							egui::RichText::new(format!("@{username} · {user}"))
-								.size(12.5)
+								.size(crate::design::FONT_CAPTION)
 								.color(colors.muted),
 						);
 					} else {
@@ -177,7 +177,7 @@ impl ModViewUi {
 								"mod-view-account-id",
 								&[("id", &user.to_string())],
 							))
-							.size(12.5)
+							.size(crate::design::FONT_CAPTION)
 							.color(colors.muted),
 						);
 					}
@@ -302,11 +302,11 @@ impl ModViewUi {
 			if member.flags.is_none() && member.unusual_dm_until.is_none() {
 				ui.label(
 					egui::RichText::new(crate::i18n::translate("mod-view-no-safety-info"))
-						.size(12.5)
+						.size(crate::design::FONT_CAPTION)
 						.color(colors.muted),
 				);
 			}
-			crate::design::card_divider(ui);
+			crate::design::divider(ui);
 			egui::CollapsingHeader::new(
 				crate::design::semibold(
 					ui,
@@ -354,7 +354,7 @@ impl ModViewUi {
 					if !state.can_view(row.channel) {
 						continue;
 					}
-					crate::design::card_divider(ui);
+					crate::design::divider(ui);
 					ui.weak(state.channel(row.channel).map_or_else(
 						|| crate::i18n::translate("mod-view-channel-fallback"),
 						|channel| channel.name.clone(),
@@ -419,7 +419,7 @@ impl ModViewUi {
 						ui.weak(crate::i18n::translate("mod-view-no-audit-entries"));
 					}
 					for entry in &review.audit {
-						crate::design::card_divider(ui);
+						crate::design::divider(ui);
 						ui.label(crate::i18n::translate_if_key(
 							crate::server_audit_log::action_text(entry.action),
 						));
@@ -441,7 +441,7 @@ impl ModViewUi {
 					}
 				});
 			}
-			crate::design::card_divider(ui);
+			crate::design::divider(ui);
 			let available = !state.server_admin.pending && !state.server_admin.needs_refresh;
 			if state.can_edit_guild_nickname(guild, user) {
 				let actual = member.nick.as_deref().unwrap_or_default();
@@ -536,7 +536,14 @@ impl ModViewUi {
 										&& role.role.name.to_lowercase().contains(&query)
 								}) {
 									let mut assigned = member.roles.contains(&role.role.id);
-									if ui.checkbox(&mut assigned, &role.role.name).changed() {
+									if crate::design::switch(
+										ui,
+										&role.role.name,
+										None,
+										&mut assigned,
+									)
+									.changed()
+									{
 										member_action = Some(server_admin::Action::SetRole {
 											user,
 											role: role.role.id,
@@ -582,12 +589,16 @@ impl ModViewUi {
 					.auto_shrink([false, false])
 					.show(ui, &mut content);
 			});
+		} else if has_child {
+			// Render only moderation-confirm so the fallback Mod View dialog never stacks underneath.
+			self.actions
+				.show_confirmation_only(ctx, state, guild, commands);
 		} else {
 			let response = crate::dialog::Dialog::new(
 				("member-mod-view", generation, guild, user),
 				crate::i18n::translate("mod-view-title"),
 			)
-			.width(440.0)
+			.width(crate::dialog::WIDTH_STANDARD)
 			.show(ctx, |d| {
 				d.scroll(142.0, &mut content);
 			});

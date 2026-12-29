@@ -1035,7 +1035,7 @@ impl MessagingUi {
 		}
 		if let Some(error) = state.folders_error {
 			let tooltip = format!(
-				"{} — {}",
+				"{} · {}",
 				crate::i18n::translate("guild-folders-server-folders-retry"),
 				crate::i18n::translate_if_key(error),
 			);

@@ -376,6 +376,7 @@ pub enum Action {
 	},
 	AddFriend(Id),
 	RemoveFriend,
+	RemoveFriendConfirmed(Id),
 	AcceptFriend(Id),
 	Profile(User),
 	/// Open a mutual server picked from the card.
@@ -2032,7 +2033,7 @@ fn mutuals_panel(
 						egui::ScrollArea::vertical()
 							.id_salt(("profile-mutuals", user, title))
 							.max_height((bounds.height() - 80.0).clamp(88.0, 360.0))
-							.min_scrolled_height((bounds.height() - 80.0).clamp(88.0, 360.0))
+							.auto_shrink([false, true])
 							.show(ui, |ui| {
 								action = mutual_rows(ui, kind, data, state, avatars, theme);
 							});
@@ -2156,7 +2157,7 @@ fn connection_icons(
 		};
 		let mut tip = format!("{label}: {}", connection.name);
 		if connection.verified {
-			tip.push_str(" ✓");
+			tip.push_str(" (verified)");
 		}
 		for (meta_key, meta_value) in &connection.metadata {
 			tip.push('\n');
@@ -2551,16 +2552,44 @@ fn role_chips(
 								} else {
 									rgb(role.color)
 								};
-								let row = ui
-									.horizontal(|ui| {
-										let (dot_rect, _) = ui.allocate_exact_size(
-											Vec2::splat(10.0),
-											egui::Sense::hover(),
-										);
-										ui.painter().circle_filled(dot_rect.center(), 4.0, dot);
-										ui.button(&role.name)
-									})
-									.inner;
+								let (rect, row) = ui.allocate_exact_size(
+									vec2(ui.available_width().max(1.0), 30.0),
+									egui::Sense::click(),
+								);
+								let hot = row.hovered() || row.has_focus();
+								if hot {
+									ui.painter().rect_filled(
+										rect,
+										design::RADIUS_MICRO,
+										design::row_highlight(ui, theme.chip_hover, 1.0),
+									);
+								}
+								ui.painter().circle_filled(
+									pos2(rect.left() + 12.0, rect.center().y),
+									4.0,
+									dot,
+								);
+								let mut job = egui::text::LayoutJob::simple_singleline(
+									role.name.clone(),
+									egui::FontId::proportional(design::FONT_BODY),
+									theme.text,
+								);
+								job.wrap = egui::text::TextWrapping::truncate_at_width(
+									(rect.width() - 34.0).max(1.0),
+								);
+								let galley = ui.painter().layout_job(job);
+								ui.painter().galley(
+									pos2(
+										rect.left() + 24.0,
+										rect.center().y - galley.size().y * 0.5,
+									),
+									galley,
+									theme.text,
+								);
+								design::focus_outline(ui, &row, design::RADIUS_MICRO);
+								row.widget_info(|| {
+									egui::WidgetInfo::labeled(egui::Role::Button, true, &role.name)
+								});
 								if row.clicked() {
 									role_action = Some(Action::Menu(
 										crate::user_menu::Action::SetMemberRole {
@@ -2629,11 +2658,15 @@ fn board_text(ui: &mut egui::Ui, game: &model::ProfileGame, name: &str, theme: &
 			for tag in &game.tags {
 				let tag = sentence(&tag.replace('_', " "));
 				egui::Frame::new()
-					.stroke(Stroke::new(1.0, theme.border))
-					.corner_radius(8)
+					.fill(theme.chip)
+					.corner_radius(design::inner_radius(design::RADIUS_OVERLAY, 6))
 					.inner_margin(egui::Margin::symmetric(10, 4))
 					.show(ui, |ui| {
-						ui.label(RichText::new(tag).size(13.0).color(theme.muted));
+						ui.label(
+							RichText::new(tag)
+								.size(design::FONT_CAPTION)
+								.color(theme.muted),
+						);
 					});
 			}
 		});
@@ -2763,19 +2796,27 @@ fn full_panel(
 			),
 			(
 				FullTab::Friends,
-				format!(
-					"{} {}",
-					data.map_or(0, |p| p.mutual_friends.len()),
+				if let Some(p) = data {
+					format!(
+						"{} {}",
+						p.mutual_friends.len(),
+						crate::i18n::translate("profiles-show-mutual-friends")
+					)
+				} else {
 					crate::i18n::translate("profiles-show-mutual-friends")
-				),
+				},
 			),
 			(
 				FullTab::Servers,
-				format!(
-					"{} {}",
-					data.map_or(0, |p| p.mutual_guilds.len()),
+				if let Some(p) = data {
+					format!(
+						"{} {}",
+						p.mutual_guilds.len(),
+						crate::i18n::translate("profiles-show-mutual-servers")
+					)
+				} else {
 					crate::i18n::translate("profiles-show-mutual-servers")
-				),
+				},
 			),
 		] {
 			let selected = *tab == value;
@@ -2821,7 +2862,7 @@ fn full_panel(
 	ui.push_id(("full-profile-tab", *tab as u8), |ui| {
 		ui.spacing_mut().item_spacing.y = 12.0;
 		if *tab != FullTab::Activity && view.is_none_or(|view| view.loading) && data.is_none() {
-			ui.add(crate::design::Busy::new());
+			design::skeleton_rows(ui, 3, 48.0, true);
 			return;
 		}
 		match tab {
@@ -2975,6 +3016,8 @@ pub struct ProfileSession {
 	hovered: Option<(Id, bool)>,
 	/// Badge customize menu and directory over the open card.
 	badges: crate::badges::BadgePanels,
+	/// Inline two-step confirm state for removing a friend from the full profile modal.
+	confirm_remove_friend: Option<(u64, Id)>,
 }
 
 pub enum ProfileEffect {
@@ -2992,6 +3035,7 @@ impl ProfileSession {
 		self.note_target = None;
 		self.note_draft = String::new();
 		self.note_dirty = false;
+		self.confirm_remove_friend = None;
 	}
 
 	fn reconcile_card_input(&mut self, generation: u64, user: Id) {
@@ -3843,7 +3887,7 @@ pub fn show_with_session(
 			let response = ui.scope_builder(UiBuilder::new().max_rect(pill), |ui| {
 				egui::Frame::new()
 					.fill(theme.panel)
-					.corner_radius(RADIUS)
+					.corner_radius(design::inner_radius(RADIUS, 4))
 					.inner_margin(6)
 					.show(ui, |ui| {
 						ui.set_width(width - 12.0);
@@ -3861,7 +3905,7 @@ pub fn show_with_session(
 							if manage_badges {
 								let response = icons::button(
 									ui,
-									Icon::Sparkle,
+									Icon::Pencil,
 									BADGE,
 									&crate::i18n::translate("badges-manage"),
 								);
@@ -3907,7 +3951,7 @@ pub fn show_with_session(
 					} else {
 						theme.panel
 					})
-					.corner_radius(RADIUS)
+					.corner_radius(design::inner_radius(RADIUS, 4))
 					.inner_margin(if full { 0 } else { 12 })
 					.show(ui, |ui| {
 						ui.set_width(ui.available_width());
@@ -3959,7 +4003,11 @@ pub fn show_with_session(
 									// Like Discord, the profile name stays neutral (roles show as
 									// chips) unless the account wears a Nitro name style.
 									let name_font = egui::FontId::new(
-										if full { 26.0 } else { 20.0 },
+										if full {
+											design::FONT_PAGE
+										} else {
+											design::FONT_PAGE_COMPACT
+										},
 										design::semibold_family(ui.ctx()),
 									);
 									let name_style = crate::name_styles::style(
@@ -4049,7 +4097,9 @@ pub fn show_with_session(
 							// Username, pronouns, server tag and badges share one wrapping row.
 							ui.horizontal_wrapped(|ui| {
 								ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
-								ui.label(RichText::new(identity.join(" • ")).size(15.0));
+								ui.label(
+									RichText::new(identity.join(" · ")).size(design::FONT_BODY),
+								);
 								if let Some(clan) = clan
 									&& let Some(target) =
 										clan_chip(ui, &theme, avatars, clan, state)
@@ -4068,7 +4118,7 @@ pub fn show_with_session(
 								if manage_badges {
 									let response = icons::button(
 										ui,
-										Icon::Sparkle,
+										Icon::Pencil,
 										22.0,
 										&crate::i18n::translate("badges-manage"),
 									);
@@ -4080,8 +4130,8 @@ pub fn show_with_session(
 						} else {
 							design::truncated_label(
 								ui,
-								RichText::new(identity.join(" • "))
-									.size(14.0)
+								RichText::new(identity.join(" · "))
+									.size(design::FONT_BODY)
 									.color(theme.muted),
 							);
 							if thought.is_some() && (!icon_badges.is_empty() || manage_badges) {
@@ -4099,7 +4149,7 @@ pub fn show_with_session(
 									if manage_badges {
 										let response = icons::button(
 											ui,
-											Icon::Sparkle,
+											Icon::Pencil,
 											20.0,
 											&crate::i18n::translate("badges-manage"),
 										);
@@ -4145,6 +4195,32 @@ pub fn show_with_session(
 									}
 								});
 							});
+							if matches!(action, Some(Action::RemoveFriend)) {
+								session.confirm_remove_friend = Some((state.generation, user.id));
+								action = None;
+							}
+							if session.confirm_remove_friend == Some((state.generation, user.id)) {
+								ui.add_space(8.0);
+								match design::inline_confirm(
+									ui,
+									&crate::i18n::translate_args(
+										"profiles-remove-friend-message",
+										&[("user", &user.name)],
+									),
+									"profiles-more-menu-remove-friend",
+									"dialog-module-cancel",
+									true,
+								) {
+									Some(true) => {
+										session.confirm_remove_friend = None;
+										action = Some(Action::RemoveFriendConfirmed(user.id));
+									}
+									Some(false) => {
+										session.confirm_remove_friend = None;
+									}
+									None => {}
+								}
+							}
 							ui.add_space(12.0);
 						}
 						if !text_badges.is_empty() {
@@ -4154,10 +4230,13 @@ pub fn show_with_session(
 								for badge in &text_badges {
 									egui::Frame::new()
 										.fill(theme.chip)
-										.corner_radius(6)
+										.corner_radius(design::RADIUS_MICRO)
 										.inner_margin(egui::Margin::symmetric(6, 2))
 										.show(ui, |ui| {
-											ui.label(RichText::new(&badge.description).size(11.0));
+											ui.label(
+												RichText::new(&badge.description)
+													.size(design::FONT_CAPTION),
+											);
 										})
 										.response
 										.on_hover_text(&badge.id);
@@ -4218,23 +4297,17 @@ pub fn show_with_session(
 						}
 						if !user.webhook && view.is_none_or(|v| v.loading) {
 							ui.add_space(4.0);
-							ui.horizontal(|ui| {
-								ui.add(crate::design::Busy::new());
-								ui.label(
-									RichText::new(crate::i18n::translate(
-										"profiles-show-loading-profile",
-									))
-									.size(13.0)
-									.color(theme.muted),
-								);
-							});
+							design::skeleton_rows(ui, 2, 24.0, false);
 						}
 						if let Some(error) = view.and_then(|v| v.error) {
 							ui.add_space(4.0);
-							if ui
-								.small_button(crate::i18n::translate("profiles-show-retry-profile"))
-								.on_hover_text(error)
-								.clicked()
+							if design::compact_button(
+								ui,
+								&crate::i18n::translate("profiles-show-retry-profile"),
+								design::ButtonKind::Outline,
+							)
+							.on_hover_text(error)
+							.clicked()
 							{
 								action = Some(Action::Retry);
 							}
@@ -4273,7 +4346,7 @@ pub fn show_with_session(
 									// The service withheld the rest; say so, like Discord.
 									egui::Frame::new()
 										.fill(theme.chip)
-										.corner_radius(RADIUS)
+										.corner_radius(design::inner_radius(RADIUS, 4))
 										.inner_margin(12)
 										.show(ui, |ui| {
 											ui.set_width(ui.available_width());
@@ -4382,7 +4455,7 @@ pub fn show_with_session(
 														|g| g.name.clone(),
 													);
 												ui.label(
-													RichText::new("•")
+													RichText::new("·")
 														.size(body)
 														.color(theme.muted),
 												);
@@ -4532,14 +4605,14 @@ pub fn show_with_session(
 				if state.user.as_ref().is_some_and(|own| own.id == user.id) {
 					if ui
 						.add_sized(
-							[ui.available_width(), 32.0],
+							[ui.available_width(), design::BUTTON_HEIGHT],
 							egui::Button::new(
 								RichText::new(crate::i18n::translate("profiles-show-edit-profile"))
 									.color(colors.accent_text),
 							)
 							.fill(colors.accent)
 							.stroke(Stroke::NONE)
-							.corner_radius(RADIUS),
+							.corner_radius(design::RADIUS_CONTROL),
 						)
 						.clicked()
 					{
@@ -4552,15 +4625,15 @@ pub fn show_with_session(
 				} else if user.webhook
 					&& ui
 						.add_sized(
-							[ui.available_width(), 32.0],
+							[ui.available_width(), design::BUTTON_HEIGHT],
 							egui::Button::new(
 								RichText::new(crate::i18n::translate(
 									"profiles-show-copy-webhook-id",
 								))
-								.size(13.0)
+								.size(design::FONT_BODY)
 								.strong(),
 							)
-							.corner_radius(RADIUS),
+							.corner_radius(design::RADIUS_CONTROL),
 						)
 						.clicked()
 				{
@@ -5623,7 +5696,12 @@ mod tests {
 		for webhook in [false, true] {
 			for dark in [false, true] {
 				for (error, limited) in [
-					(Some("Unsupported service response"), false),
+					(
+						Some(
+							"Discord returned an unexpected response. Try reloading or updating NuSerein.",
+						),
+						false,
+					),
 					(None, true),
 					(None, false),
 				] {
@@ -5678,7 +5756,9 @@ mod tests {
 					assert!(!painted.contains("Copy user ID"));
 					// No open DM in this fixture, so non-webhook profiles have no footer action.
 					assert!(!painted.contains("Message"));
-					assert!(!painted.contains("Unsupported service response"));
+					assert!(!painted.contains(
+						"Discord returned an unexpected response. Try reloading or updating NuSerein."
+					));
 					assert_eq!(
 						painted.contains("Unable to load parts of profile"),
 						!webhook && (error.is_some() || limited)

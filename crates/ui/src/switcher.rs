@@ -28,6 +28,7 @@ pub(super) struct Switcher {
 	/// Bounded `(channel_id, visit_count)` ordered oldest to most recently visited.
 	visited_generation: u64,
 	visited: Vec<(Id, u32)>,
+	scroll: crate::scroll::Session,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -676,23 +677,6 @@ pub(super) fn recent_first<T, K: Ord>(items: &mut Vec<T>, limit: usize, rank: im
 	items.sort_by_key(|item| std::cmp::Reverse(rank(item)));
 }
 
-/// Small rounded chip that names a key in the footer legend.
-fn key_hint(ui: &mut egui::Ui, keys: &str, colors: design::Palette) {
-	egui::Frame::new()
-		.fill(colors.raised)
-		.stroke(egui::Stroke::new(1.0, colors.border))
-		.corner_radius(4)
-		.inner_margin(egui::Margin::symmetric(5, 1))
-		.show(ui, |ui| {
-			ui.label(
-				egui::RichText::new(keys)
-					.size(11.0)
-					.color(colors.text)
-					.family(design::medium_family(ui.ctx())),
-			);
-		});
-}
-
 /// One result: kind glyph or avatar, name, scope line, unread/mention badges, and "Current" tag.
 fn result_row(
 	ui: &mut egui::Ui,
@@ -795,16 +779,12 @@ fn result_row(
 	let painter = ui.painter();
 	let mut right = rect.right() - 10.0;
 	if choice.current {
-		let font = egui::FontId::new(10.0, design::semibold_family(ui.ctx()));
-		let galley = painter.layout_no_wrap("CURRENT".to_owned(), font, colors.accent_text);
+		let font = egui::FontId::new(design::FONT_CAPTION, design::medium_family(ui.ctx()));
+		let galley = painter.layout_no_wrap("Current".to_owned(), font, dim);
 		let size = galley.size();
-		let tag = egui::Rect::from_center_size(
-			egui::pos2(right - size.x / 2.0 - 6.0, rect.center().y),
-			size + egui::vec2(12.0, 6.0),
-		);
-		painter.rect_filled(tag, design::RADIUS_MICRO, colors.accent);
-		painter.galley(tag.min + egui::vec2(6.0, 3.0), galley, colors.accent_text);
-		right = tag.left() - 8.0;
+		let pos = egui::pos2(right - size.x, rect.center().y - size.y * 0.5);
+		painter.galley(pos, galley, dim);
+		right = pos.x - 8.0;
 	}
 	if choice.mentions > 0 {
 		let badge_text = if choice.mentions > 99 {
@@ -997,78 +977,27 @@ impl Switcher {
 			);
 			ui.spacing_mut().item_spacing.y = 8.0;
 			ui.label(
-				design::semibold(ui, crate::i18n::translate("find-conversation"), 16.0)
-					.color(colors.text_strong),
+				design::semibold(
+					ui,
+					crate::i18n::translate("find-conversation"),
+					design::FONT_TITLE,
+				)
+				.color(colors.text_strong),
 			);
-			// Search field: inset pill with a leading glyph and an accent focus ring.
-			let mut changed = false;
-			egui::Frame::new()
-				.fill(colors.base)
-				.stroke(if query_focused {
-					egui::Stroke::new(2.0, colors.accent)
-				} else {
-					egui::Stroke::new(1.0, colors.border)
-				})
-				.corner_radius(design::RADIUS_CONTROL)
-				.inner_margin(egui::Margin::symmetric(10, 0))
-				.show(ui, |ui| {
-					ui.set_height(44.0);
-					ui.horizontal_centered(|ui| {
-						ui.spacing_mut().item_spacing.x = 8.0;
-						icons::inline(
-							ui,
-							icons::Icon::Search,
-							18.0,
-							if query_focused {
-								colors.text
-							} else {
-								colors.muted
-							},
-						);
-						let input = ui.add(
-							egui::TextEdit::singleline(&mut self.query)
-								.align(egui::Align2::LEFT_CENTER)
-								.id(egui::Id::unique("conversation-switcher-query"))
-								.event_filter(egui::EventFilter {
-									horizontal_arrows: true,
-									vertical_arrows: true,
-									escape: true,
-									..Default::default()
-								})
-								.frame(egui::Frame::NONE)
-								.font(egui::FontId::proportional(16.0))
-								.hint_text(crate::i18n::translate("switcher-search-placeholder"))
-								.char_limit(QUERY_CHARS)
-								.desired_width(ui.available_width().max(60.0)),
-						);
-						let input =
-							input.accessible_name(crate::i18n::translate("find-conversation"));
-						if self.focus {
-							input.request_focus();
-							self.focus = false;
-						}
-						changed = input.changed();
-					});
-				});
-			if !narrow {
-				ui.horizontal_wrapped(|ui| {
-					ui.spacing_mut().item_spacing.x = 4.0;
-					for (glyph, label_key) in [
-						("@", "switcher-prefix-users"),
-						("#", "switcher-prefix-text"),
-						("!", "switcher-prefix-voice"),
-						("*", "switcher-prefix-servers"),
-					] {
-						key_hint(ui, glyph, colors);
-						ui.label(
-							egui::RichText::new(crate::i18n::translate(label_key))
-								.size(11.0)
-								.color(colors.muted),
-						);
-						ui.add_space(6.0);
-					}
-				});
+			let query_id = egui::Id::unique("conversation-switcher-query");
+			let input = design::search_input_with_id(
+				ui,
+				query_id,
+				&mut self.query,
+				"switcher-search-placeholder",
+			);
+			let _ = query_focused;
+			let input = input.accessible_name(crate::i18n::translate("find-conversation"));
+			if self.focus {
+				input.request_focus();
+				self.focus = false;
 			}
+			let changed = input.changed();
 			if self.query.chars().count() > QUERY_CHARS {
 				self.query = bounded(&self.query);
 			}
@@ -1085,7 +1014,7 @@ impl Switcher {
 					egui::RichText::new(crate::i18n::translate(
 						"switcher-show-finish-composing-text-before-opening-or-closing",
 					))
-					.size(12.0)
+					.size(design::FONT_CAPTION)
 					.color(colors.warning),
 				);
 			}
@@ -1146,8 +1075,13 @@ impl Switcher {
 					"switcher-show-try-a-channel-server-or-person-name",
 				);
 			}
-			egui::ScrollArea::vertical()
-				.max_height((ctx.content_rect().height() - 260.0).clamp(88.0, 400.0))
+			self.scroll
+				.attach(
+					ui,
+					"conversation-switcher-results",
+					egui::ScrollArea::vertical()
+						.max_height((ctx.content_rect().height() - 220.0).clamp(88.0, 400.0)),
+				)
 				.show(ui, |ui| {
 					ui.set_width(ui.available_width());
 					for (index, choice) in choices.iter().enumerate() {
@@ -1171,29 +1105,13 @@ impl Switcher {
 						}
 					}
 				});
-			ui.add_space(6.0);
-			ui.spacing_mut().item_spacing.y = 8.0;
-			// Footer: key hints on the left, close on the right.
-			ui.horizontal(|ui| {
-				ui.spacing_mut().item_spacing.x = 4.0;
-				if !narrow {
-					for (keys, action) in [
-						("↑↓", "switcher-footer-choose"),
-						("↵", "switcher-footer-open"),
-						("Esc", "switcher-show-close"),
-					] {
-						key_hint(ui, keys, colors);
-						ui.label(
-							egui::RichText::new(crate::i18n::translate(action))
-								.size(12.0)
-								.color(colors.muted),
-						);
-						ui.add_space(6.0);
-					}
-				}
-				ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+			ui.allocate_ui_with_layout(
+				egui::vec2(ui.available_width().max(0.0), design::COMPACT_BUTTON_HEIGHT),
+				egui::Layout::right_to_left(egui::Align::Center),
+				|ui| {
+					ui.spacing_mut().item_spacing.x = 8.0;
 					ui.add_enabled_ui(!blocked, |ui| {
-						if design::button(
+						if design::compact_button(
 							ui,
 							&crate::i18n::translate("switcher-show-close"),
 							design::ButtonKind::Outline,
@@ -1203,8 +1121,26 @@ impl Switcher {
 							cancel = true;
 						}
 					});
-				});
-			});
+					if !narrow {
+						ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+							ui.add(
+								egui::Label::new(
+									egui::RichText::new(format!(
+										"@ {} · # {} · ! {} · * {}",
+										crate::i18n::translate("switcher-prefix-users"),
+										crate::i18n::translate("switcher-prefix-text"),
+										crate::i18n::translate("switcher-prefix-voice"),
+										crate::i18n::translate("switcher-prefix-servers"),
+									))
+									.size(design::FONT_CAPTION)
+									.color(colors.muted),
+								)
+								.truncate(),
+							);
+						});
+					}
+				},
+			);
 		});
 		if !blocked && response.backdrop_response.clicked() {
 			cancel = true;
@@ -1544,6 +1480,8 @@ mod tests {
 			switcher.open(&ctx);
 			switcher.query = "Room 17".into();
 			frame(&mut switcher, vec![]);
+			// Tab order with non-empty query: Clear search -> Room 17 -> Close.
+			frame(&mut switcher, vec![key(egui::Key::Tab)]);
 			frame(&mut switcher, vec![key(egui::Key::Tab)]);
 			frame(&mut switcher, vec![key(egui::Key::Tab)]);
 			assert_eq!(

@@ -1066,7 +1066,7 @@ fn field(
 				ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
 					ui.label(
 						egui::RichText::new(format!("{} / {limit}", value.chars().count()))
-							.size(11.0)
+							.size(design::FONT_CAPTION)
 							.color(colors.muted),
 					);
 				});

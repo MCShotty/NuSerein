@@ -75,7 +75,8 @@ fn segments(state: &State, channel: Id, now: Instant) -> Option<Vec<(String, boo
 			if count == 1 {
 				"Someone is typing…".into()
 			} else {
-				format!("{count} people are typing…")
+				crate::i18n::translate_count("typing-many-people", count, &[])
+					.replace(['\u{2068}', '\u{2069}'], "")
 			},
 			false,
 		)]);

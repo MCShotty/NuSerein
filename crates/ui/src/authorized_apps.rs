@@ -216,12 +216,13 @@ impl MessagingUi {
 									let label = scope_label(scope);
 									egui::Frame::new()
 										.fill(colors.base)
-										.stroke(egui::Stroke::new(1.0, colors.border))
-										.corner_radius(10)
+										.corner_radius(design::RADIUS_MICRO)
 										.inner_margin(egui::Margin::symmetric(8, 3))
 										.show(ui, |ui| {
 											ui.label(
-												RichText::new(label).size(12.0).color(colors.text),
+												RichText::new(label)
+													.size(design::FONT_CAPTION)
+													.color(colors.text),
 											);
 										})
 										.response

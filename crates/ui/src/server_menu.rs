@@ -50,7 +50,7 @@ impl ServerMenu {
 		if state.guild(guild).is_some()
 			&& menu_row(
 				ui,
-				icons::Icon::Sparkle,
+				icons::Icon::Boost,
 				"sidebar-server-boosts",
 				design::palette(ui).accent,
 			)
@@ -1303,7 +1303,7 @@ mod tests {
 						.1;
 					let footer = text
 						.iter()
-						.find(|(t, _)| t == "OR, SEND A SERVER INVITE LINK TO A FRIEND")
+						.find(|(t, _)| t == "Or, send a server invite link to a friend")
 						.unwrap()
 						.1;
 					assert!(

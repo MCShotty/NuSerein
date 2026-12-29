@@ -176,7 +176,7 @@ impl PermissionsUi {
 						design::button(
 							ui,
 							&crate::i18n::translate("channel-permissions-sync-now"),
-							design::ButtonKind::Primary,
+							design::ButtonKind::Outline,
 						)
 					})
 					.inner
@@ -1007,10 +1007,10 @@ fn tri_state(ui: &mut egui::Ui, value: &mut i8, label: &str) {
 		egui::Stroke::new(1.0, colors.border),
 		egui::StrokeKind::Inside,
 	);
-	for (index, (choice, glyph, name, tint)) in [
-		(-1, "×", "channel-permissions-add-deny", colors.danger),
-		(0, "/", "channel-permissions-add-inherit", colors.muted),
-		(1, "✓", "channel-permissions-add-allow", colors.positive),
+	for (index, (choice, name, tint)) in [
+		(-1, "channel-permissions-add-deny", colors.danger),
+		(0, "channel-permissions-add-inherit", colors.muted),
+		(1, "channel-permissions-add-allow", colors.positive),
 	]
 	.into_iter()
 	.enumerate()
@@ -1025,11 +1025,17 @@ fn tri_state(ui: &mut egui::Ui, value: &mut i8, label: &str) {
 		response.widget_info(|| {
 			egui::WidgetInfo::selected(egui::Role::RadioButton, enabled, selected, &accessible)
 		});
-		let radius = egui::CornerRadius {
+		let outer_radius = egui::CornerRadius {
 			nw: if index == 0 { 6 } else { 0 },
 			sw: if index == 0 { 6 } else { 0 },
 			ne: if index == 2 { 6 } else { 0 },
 			se: if index == 2 { 6 } else { 0 },
+		};
+		let inner_radius = egui::CornerRadius {
+			nw: if index == 0 { 5 } else { 0 },
+			sw: if index == 0 { 5 } else { 0 },
+			ne: if index == 2 { 5 } else { 0 },
+			se: if index == 2 { 5 } else { 0 },
 		};
 		let fill = if selected {
 			fade(tint)
@@ -1038,11 +1044,12 @@ fn tri_state(ui: &mut egui::Ui, value: &mut i8, label: &str) {
 		} else {
 			egui::Color32::TRANSPARENT
 		};
-		ui.painter().rect_filled(cell.shrink(1.0), radius, fill);
+		ui.painter()
+			.rect_filled(cell.shrink(1.0), inner_radius, fill);
 		if response.has_focus() {
 			ui.painter().rect_stroke(
 				cell,
-				radius,
+				outer_radius,
 				egui::Stroke::new(2.0, colors.accent),
 				egui::StrokeKind::Inside,
 			);
@@ -1052,13 +1059,20 @@ fn tri_state(ui: &mut egui::Ui, value: &mut i8, label: &str) {
 		} else {
 			fade(tint)
 		};
-		ui.painter().text(
-			cell.center(),
-			egui::Align2::CENTER_CENTER,
-			glyph,
-			egui::FontId::proportional(18.0),
-			color,
-		);
+		let icon_rect = egui::Rect::from_center_size(cell.center(), egui::Vec2::splat(14.0));
+		match choice {
+			-1 => crate::icons::paint(ui.painter(), crate::icons::Icon::Close, icon_rect, color),
+			0 => {
+				ui.painter().line_segment(
+					[
+						egui::pos2(icon_rect.left() + 3.0, icon_rect.bottom() - 2.0),
+						egui::pos2(icon_rect.right() - 3.0, icon_rect.top() + 2.0),
+					],
+					egui::Stroke::new(1.75, color),
+				);
+			}
+			_ => crate::icons::paint(ui.painter(), crate::icons::Icon::Check, icon_rect, color),
+		}
 		if response.on_hover_text(accessible).clicked() {
 			*value = choice;
 		}

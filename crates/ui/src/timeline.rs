@@ -485,7 +485,7 @@ fn system_icon(kind: u8, colors: &crate::design::Palette) -> (crate::icons::Icon
 		5 => (Icon::Image, colors.muted),
 		6 => (Icon::Pin, colors.muted),
 		8..=11 => (
-			Icon::Sparkle,
+			Icon::Boost,
 			crate::design::role_name_color(BOOST_RGB, colors.chat, colors.accent),
 		),
 		12 | 27..=31 => (Icon::Megaphone, colors.muted),
@@ -591,8 +591,8 @@ fn thread_card(
 		let text_right = rect.right() - 16.0;
 		let open_width = painter
 			.layout_no_wrap(
-				"View thread ›".to_owned(),
-				egui::FontId::proportional(13.0),
+				"View thread".to_owned(),
+				egui::FontId::proportional(crate::design::FONT_CAPTION),
 				colors.link,
 			)
 			.size()
@@ -600,13 +600,14 @@ fn thread_card(
 		painter.text(
 			egui::pos2(text_right, rect.center().y),
 			egui::Align2::RIGHT_CENTER,
-			"View thread ›",
-			egui::FontId::proportional(13.0),
+			"View thread",
+			egui::FontId::proportional(crate::design::FONT_CAPTION),
 			colors.link,
 		);
 		let name_width = (text_right - open_width - 12.0 - text_left).max(40.0);
 		let name = egui::WidgetText::from(
-			crate::design::semibold(ui, thread.name.as_str(), 14.5).color(colors.text_strong),
+			crate::design::semibold(ui, thread.name.as_str(), crate::design::FONT_BODY)
+				.color(colors.text_strong),
 		)
 		.into_galley(
 			ui,
@@ -619,14 +620,17 @@ fn thread_card(
 			name,
 			colors.text_strong,
 		);
-		let activity =
-			egui::WidgetText::from(RichText::new(&activity_text).size(12.5).color(colors.muted))
-				.into_galley(
-					ui,
-					Some(egui::TextWrapMode::Truncate),
-					name_width,
-					egui::FontSelection::Default,
-				);
+		let activity = egui::WidgetText::from(
+			RichText::new(&activity_text)
+				.size(crate::design::FONT_CAPTION)
+				.color(colors.muted),
+		)
+		.into_galley(
+			ui,
+			Some(egui::TextWrapMode::Truncate),
+			name_width,
+			egui::FontSelection::Default,
+		);
 		activity_elided = activity.elided;
 		painter.galley(
 			egui::pos2(text_left, rect.top() + 30.0),
@@ -1152,7 +1156,7 @@ fn dm_intro(
 							.size(14.0)
 							.color(colors.muted),
 					);
-					ui.label(RichText::new("•").color(colors.muted));
+					ui.label(RichText::new("·").color(colors.muted));
 				}
 				let enabled = crate::profiles::actions_enabled(state);
 				let button = |ui: &mut egui::Ui,
@@ -6310,12 +6314,7 @@ mod tests {
 				}
 				output.drop_without_applying_deltas();
 			}
-			for label in [
-				"Robin",
-				"\u{21aa} Forwarded",
-				"Forwarded caption",
-				"Synthetic.mp3",
-			] {
+			for label in ["Robin", "Forwarded", "Forwarded caption", "Synthetic.mp3"] {
 				assert!(
 					painted.iter().any(|text| text == label),
 					"missing {label}: {painted:?}"
