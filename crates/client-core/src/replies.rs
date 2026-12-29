@@ -560,11 +560,7 @@ impl State {
 				return Ok(None);
 			}
 		}
-		if self.selected != Some(channel)
-			&& self
-				.resident_timeline(channel)
-				.is_some_and(|timeline| timeline.is_deleted(message))
-		{
+		if self.selected != Some(channel) && self.resident_known_deleted(channel, message) {
 			self.status = "This message was deleted";
 			return Err(self.status);
 		}

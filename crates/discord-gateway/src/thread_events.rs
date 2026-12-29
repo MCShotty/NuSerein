@@ -39,21 +39,17 @@ pub(super) fn decode_event(
 			{
 				return Err(Failure::Protocol);
 			}
-			Some(
-				if update.patch.is_obfuscated()
-					|| update.thread_metadata.is_some_and(|m| m.archived)
-				{
-					Event::ThreadRemoved {
-						guild: update.guild_id,
-						id: update.patch.id,
-					}
-				} else {
-					Event::ThreadChanged {
-						guild: update.guild_id,
-						patch: update.patch.into_model(),
-					}
-				},
-			)
+			Some(if update.patch.is_obfuscated() {
+				Event::ThreadRemoved {
+					guild: update.guild_id,
+					id: update.patch.id,
+				}
+			} else {
+				Event::ThreadChanged {
+					guild: update.guild_id,
+					patch: update.patch.into_model(),
+				}
+			})
 		}
 		"THREAD_LIST_SYNC" => {
 			let sync = decode::<discord_protocol::threads::ThreadListSync>(bytes)
@@ -225,5 +221,16 @@ mod tests {
 			)
 			.is_err()
 		);
+		assert!(matches!(
+			decode_event(
+				"THREAD_UPDATE",
+				br#"{"id":"3","guild_id":"1","parent_id":"2","type":11,"name":"Archived","thread_metadata":{"archived":true}}"#,
+				Some(Id(9))
+			),
+			Ok(Some(Event::ThreadChanged {
+				guild: Id(1),
+				patch
+			})) if patch.id == Id(3)
+		));
 	}
 }

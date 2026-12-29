@@ -105,6 +105,40 @@ impl State {
 		self.cancel_reply_navigation();
 		self.history_navigation.clear_back();
 	}
+	/// Drop any dormant window for `channel`. Returns `true` when `channel` is currently open
+	/// (and marks its loaded window unvalidated) so callers can schedule a live-edge reload.
+	pub fn invalidate_channel_history(&mut self, channel: Id) -> bool {
+		self.resident.remove(channel);
+		self.preload.conversations.touch(Some(channel));
+		if self.selected == Some(channel) {
+			self.timeline_unvalidated_load = true;
+			self.revision = self.revision.wrapping_add(1);
+			return true;
+		}
+		false
+	}
+	/// Drop dormant windows for every channel belonging to `guild`. Returns `true` when the
+	/// currently open conversation belongs to `guild`.
+	pub fn invalidate_guild_history(&mut self, guild: Id) -> bool {
+		let channels: Vec<Id> = self
+			.channels
+			.iter()
+			.filter(|channel| channel.guild == Some(guild))
+			.map(|channel| channel.id)
+			.collect();
+		let mut selected = false;
+		for channel in channels {
+			selected |= self.invalidate_channel_history(channel);
+		}
+		selected
+	}
+	/// Mark every dormant window stale and touch preload state so returning channels revalidate.
+	pub fn invalidate_all_resident_history(&mut self) {
+		for entry in &mut self.resident.entries {
+			entry.stale = true;
+		}
+		self.preload.conversations.touch(None);
+	}
 	/// Number of dormant windows, excluding the active timeline.
 	pub fn resident_window_count(&self) -> usize {
 		self.resident.entries.len()
@@ -125,6 +159,24 @@ impl State {
 	/// Inspect an eligible dormant window without changing the active conversation.
 	pub(crate) fn resident_timeline(&self, channel: Id) -> Option<&Timeline> {
 		self.resident_window(channel).map(|entry| &entry.timeline)
+	}
+	/// Deletion tombstones remain authoritative even after a dormant window becomes stale.
+	pub(crate) fn resident_known_deleted(&self, channel: Id, id: Id) -> bool {
+		let Some(current) = self
+			.channels
+			.iter()
+			.find(|entry| entry.id == channel && entry.supports_text())
+		else {
+			return false;
+		};
+		if self.archived_thread == Some(channel) || !self.can_read_history(channel) {
+			return false;
+		}
+		self.resident
+			.entries
+			.iter()
+			.find(|entry| entry.identity == Identity::from(current))
+			.is_some_and(|entry| entry.timeline.is_deleted(id))
 	}
 	/// Whether an exact target may use a previously validated resident snapshot.
 	/// Unlike `current`, this permits an older reading window, but never a changed preview.
@@ -395,13 +447,20 @@ impl State {
 				.entries
 				.iter_mut()
 				.find(|w| w.identity.id == channel)
-				&& ids
+			{
+				window.stale = true;
+				if ids
 					.iter()
 					.try_for_each(|id| window.timeline.delete(*id))
 					.is_err()
-			{
-				self.resident.remove(channel);
+				{
+					self.resident.remove(channel);
+				}
 			}
+			return;
+		}
+		if matches!(event, Event::Disconnected | Event::Resumed) {
+			self.invalidate_all_resident_history();
 			return;
 		}
 		let channel = match event {
@@ -438,6 +497,7 @@ impl State {
 				self.resident.remove(channel);
 				return;
 			}
+			let prev_latest = self.channel(channel).and_then(|c| c.last_message);
 			let Some(window) = self
 				.resident
 				.entries
@@ -446,12 +506,22 @@ impl State {
 			else {
 				return;
 			};
+			let was_stale = window.stale;
 			// A bounded visible preview is useful while a fresh page loads. Even a complete
 			// mutation is not proof that every dormant-channel dispatch was delivered.
 			window.stale = true;
 			let result = match event {
 				Event::Message(message) if !message.ephemeral => {
-					window.timeline.insert(message.clone(), true, false)
+					let window_tail = window.timeline.iter().next_back().map(|m| m.id);
+					let at_live_edge = !was_stale
+						&& !window.timeline.has_provisional()
+						&& window_tail == prev_latest
+						&& prev_latest.is_none_or(|last| message.id > last);
+					if at_live_edge {
+						window.timeline.insert(message.clone(), true, false)
+					} else {
+						Ok(())
+					}
 				}
 				Event::Patch(patch) => window.timeline.patch(patch.clone()),
 				Event::Reactions(
@@ -932,9 +1002,11 @@ mod tests {
 				apply(&mut state, event);
 				if delete {
 					assert_eq!(state.resident_window_count(), 2);
-					// Deletions apply in place, so the window still ends at the latest message.
-					assert!(state.select(Id(1)).is_none());
-					assert_eq!(state.freshness, Freshness::Fresh);
+					assert!(!state.resident_target_current(Id(1)));
+					// Deletions apply in place for preview and mark the dormant window stale so
+					// returning to the channel revalidates against the service.
+					assert!(state.select(Id(1)).is_some());
+					assert_eq!(state.freshness, Freshness::Loading);
 					assert!(state.timeline.get_display(Id(1001)).is_none());
 					assert!(state.timeline.get(Id(1001)).is_none());
 					assert_eq!(state.timeline.row_count(), 50);
@@ -1356,6 +1428,8 @@ mod tests {
 			assert!(state.resident_history_rows() <= MAX_ROWS);
 			assert!(state.resident_history_bytes() <= MAX_BYTES);
 		}
+		// First live message marks the dormant window stale (50 -> 51); subsequent arrivals do not
+		// splice into an already-stale window so no interior gap can accumulate.
 		assert_eq!(
 			state
 				.resident
@@ -1365,7 +1439,7 @@ mod tests {
 				.unwrap()
 				.timeline
 				.row_count(),
-			500
+			51
 		);
 		// An unsafe mutation drops its own preview, never another valid conversation.
 		let mut invalid = patch(1);
@@ -1422,5 +1496,29 @@ mod tests {
 		assert_eq!(state.search_target, Some(Id(1015)));
 		assert!(state.restore_scroll);
 		assert_eq!(state.reading(Id(1)).unwrap().inset, 4.0);
+	}
+
+	#[test]
+	fn disconnected_resumed_mark_stale_and_non_contiguous_messages_do_not_splice() {
+		let mut state = state();
+		load(&mut state, 1);
+		load(&mut state, 2);
+		apply(&mut state, Event::Disconnected);
+		assert!(!state.resident_target_current(Id(1)));
+		apply(&mut state, Event::Resumed);
+		assert!(!state.resident_target_current(Id(1)));
+		// A live message arriving while the dormant window is already stale must NOT splice in.
+		apply(&mut state, Event::Message(message(1, 2500)));
+		assert!(state.select(Id(1)).is_some());
+		assert_eq!(state.freshness, Freshness::Loading);
+		assert!(state.timeline.get(Id(2500)).is_none());
+		assert_eq!(state.timeline.row_count(), 50);
+
+		// Calling invalidate_channel_history drops the dormant window and flags the open channel.
+		assert!(state.invalidate_channel_history(Id(1)));
+		assert!(state.timeline_unvalidated_load);
+		load(&mut state, 3);
+		assert!(!state.invalidate_channel_history(Id(1)));
+		assert!(state.resident_timeline(Id(1)).is_none());
 	}
 }

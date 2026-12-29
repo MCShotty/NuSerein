@@ -602,6 +602,9 @@ impl State {
 	pub(crate) fn interrupt_forum(&mut self) {
 		self.posts.clear_summaries();
 		self.posts.loading = false;
+		self.posts.parent = None;
+		self.posts.more = false;
+		self.posts.loaded = 0;
 		self.posts.request = self.posts.request.wrapping_add(1);
 		self.posts.summary_request = self.posts.summary_request.wrapping_add(1);
 		if self.posting.pending.take().is_some() {

@@ -209,49 +209,56 @@ impl LocalStore {
 			.iter()
 			.filter(|message| message.id >= coverage.cutoff)
 			.collect();
-		let existing = self.load_history_page(
-			account,
-			channel,
-			HistoryPageQuery {
-				before: coverage.before,
-				after: None,
-				around: None,
-				limit: 50,
-			},
-		)?;
+		let retained_ids: Vec<Id> = retained.iter().map(|message| message.id).collect();
+		let existing = self.load_messages_by_ids(account, channel, &retained_ids)?;
+		let upper = coverage
+			.before
+			.map(|id| Id(id.0.saturating_sub(1)))
+			.unwrap_or(coverage.upper)
+			.min(coverage.upper);
 		// Only an accepted, complete page proves absence in this interval. Failed or
 		// truncated reads never reach here, and live changes fence the whole response.
-		let prune = if let Some(lower) = if coverage.complete {
-			Some(coverage.cutoff)
+		let verified_range = if coverage.complete {
+			Some((coverage.cutoff, upper))
 		} else {
-			retained.iter().map(|message| message.id).min()
-		} {
-			let upper = coverage
-				.before
-				.map(|id| Id(id.0.saturating_sub(1)))
-				.unwrap_or(coverage.upper)
-				.min(coverage.upper);
+			retained
+				.iter()
+				.map(|message| message.id)
+				.min()
+				.map(|lower| (lower, upper))
+		};
+		let prune = if let Some((lower, upper)) = verified_range {
 			let keep = retained
 				.iter()
 				.map(|message| message.id.to_string())
 				.collect::<Vec<_>>();
-			let mut sql = "DELETE FROM messages WHERE account=?1 AND channel=?2 AND (length(id),id)>=(length(?3),?3) AND (length(id),id)<=(length(?4),?4)".to_owned();
+			let (mut sql, mut values) = if coverage.complete {
+				(
+					"DELETE FROM messages WHERE account=?1 AND channel=?2 AND (length(id),id)<=(length(?3),?3)".to_owned(),
+					vec![account.to_string(), channel.to_string(), upper.to_string()],
+				)
+			} else {
+				(
+					"DELETE FROM messages WHERE account=?1 AND channel=?2 AND (length(id),id)>=(length(?3),?3) AND (length(id),id)<=(length(?4),?4)".to_owned(),
+					vec![
+						account.to_string(),
+						channel.to_string(),
+						lower.to_string(),
+						upper.to_string(),
+					],
+				)
+			};
 			if !keep.is_empty() {
+				let start_index = values.len() + 1;
 				sql.push_str(" AND id NOT IN (");
 				for index in 0..keep.len() {
 					if index > 0 {
 						sql.push(',');
 					}
-					sql.push_str(&format!("?{}", index + 5));
+					sql.push_str(&format!("?{}", index + start_index));
 				}
 				sql.push(')');
 			}
-			let mut values = vec![
-				account.to_string(),
-				channel.to_string(),
-				lower.to_string(),
-				upper.to_string(),
-			];
 			values.extend(keep);
 			self.prune_large_verified_range(account, channel, &sql, &values, &retained)?;
 			Some((sql, values))
@@ -262,13 +269,32 @@ impl LocalStore {
 		if let Some((sql, values)) = prune {
 			transaction.execute(&sql, rusqlite::params_from_iter(values))?;
 		}
-		let saved = super::history::write_messages(
+		if coverage.complete {
+			crate::history_ranges::prune_ranges_before(
+				&transaction,
+				&account.to_string(),
+				&channel.to_string(),
+				coverage.cutoff,
+			)?;
+		}
+		let additions = verified_range
+			.filter(|(start_id, end_id)| start_id.0 > 0 && start_id <= end_id)
+			.map(|(start_id, end_id)| {
+				vec![crate::history_ranges::HistoryRange {
+					start_id,
+					end_id,
+					reaches_oldest: false,
+				}]
+			})
+			.unwrap_or_default();
+		let saved = super::history::write_messages_with_ranges(
 			&transaction,
 			account,
 			channel,
 			&retained,
 			&existing,
-			false,
+			None,
+			&additions,
 		)?;
 		// Unscoped legacy callers cannot erase a known archived-parent relationship.
 		transaction.execute("INSERT INTO history_scopes(account,channel,guild,parent) VALUES(?1,?2,?3,?4) ON CONFLICT(account,channel) DO UPDATE SET guild=CASE WHEN excluded.guild IS NULL THEN history_scopes.guild ELSE excluded.guild END,parent=CASE WHEN excluded.guild IS NULL THEN history_scopes.parent ELSE excluded.parent END",params![account.to_string(),channel.to_string(),guild.map(|id|id.to_string()),parent.map(|id|id.to_string())])?;
@@ -552,15 +578,20 @@ impl LocalStore {
 		drop(rows);
 		drop(statement);
 		let transaction = self.0.transaction()?;
-		let mut channels = std::collections::BTreeSet::new();
+		let mut channels: std::collections::BTreeMap<(&str, &str), Vec<Id>> =
+			std::collections::BTreeMap::new();
 		for (account, channel, id) in &victims {
 			transaction.execute(
 				"DELETE FROM messages WHERE account=?1 AND channel=?2 AND id=?3",
 				params![account, channel, id],
 			)?;
-			channels.insert((account, channel));
+			let parsed = id.parse::<Id>().map_err(|_| StoreError::Incompatible)?;
+			channels
+				.entry((account.as_str(), channel.as_str()))
+				.or_default()
+				.push(parsed);
 		}
-		for (account, channel) in channels {
+		for ((account, channel), evicted_ids) in channels {
 			transaction.execute(
 				"UPDATE history_sync SET complete=0,evicted=1 WHERE account=?1 AND channel=?2",
 				params![account, channel],
@@ -568,6 +599,12 @@ impl LocalStore {
 			transaction.execute(
 				"DELETE FROM history_starts WHERE account=?1 AND channel=?2",
 				params![account, channel],
+			)?;
+			crate::history_ranges::trim_ranges_after_eviction(
+				&transaction,
+				account,
+				channel,
+				&evicted_ids,
 			)?;
 		}
 		transaction.commit()?;
@@ -753,6 +790,14 @@ pub(super) fn observe_change(
 				message.to_string()
 			],
 		)?;
+		transaction.execute(
+			"UPDATE history_ranges SET reaches_oldest=0 WHERE account=?1 AND channel=?2 AND start_id=?3",
+			params![
+				account.to_string(),
+				channel.to_string(),
+				message.to_string()
+			],
+		)?;
 		let count: i64 = transaction.query_row(
 			"SELECT count FROM tombstone_totals WHERE singleton=1",
 			[],
@@ -791,10 +836,15 @@ mod tests {
 	fn message(store: &LocalStore, id: u64, channel: u64) -> Message {
 		// Decode the same bounded persisted projection used by application reads.
 		store.0.execute("INSERT INTO messages(account,channel,id,author,name,content,edited,unsupported) VALUES('99','99',?1,'4','Display','body',0,0)",[id.to_string()]).unwrap();
+		store.0.execute("INSERT OR REPLACE INTO history_ranges(account,channel,start_id,end_id,reaches_oldest) VALUES('99','99',?1,?1,0)",[id.to_string()]).unwrap();
 		let mut result = store.load_channel(Id(99), Id(99)).unwrap().pop().unwrap();
 		store
 			.0
 			.execute("DELETE FROM messages WHERE account='99'", [])
+			.unwrap();
+		store
+			.0
+			.execute("DELETE FROM history_ranges WHERE account='99'", [])
 			.unwrap();
 		result.id = Id(id);
 		result.channel = Id(channel);
@@ -1365,6 +1415,12 @@ mod tests {
 					.execute(params![id.to_string(), "x".repeat(4096)])
 					.unwrap();
 			}
+			transaction
+				.execute(
+					"INSERT OR REPLACE INTO history_ranges(account,channel,start_id,end_id,reaches_oldest) VALUES('1','2','1','1000',0)",
+					[],
+				)
+				.unwrap();
 		}
 		transaction.commit().unwrap();
 		store
@@ -1418,6 +1474,11 @@ mod tests {
 				.unwrap(),
 			0
 		);
+		// Upgrading from schema 31 to 35 clears un-ranged cached messages while preserving user data.
+		assert!(store.load_channel(Id(1), Id(2)).unwrap().is_empty());
+		assert_eq!(store.load_drafts(Id(1)).unwrap()[&Id(2)], "legacy draft");
+		assert_eq!(store.appearance().unwrap(), crate::Appearance::Dark);
+		fill_physical_history(&mut store);
 		let required = store.cache_layout_migration_bytes().unwrap().unwrap();
 		assert!(required >= std::fs::metadata(&path).unwrap().len() * 3 + 8 * 1024 * 1024);
 		let version = store
@@ -1491,7 +1552,7 @@ mod tests {
 			.save_draft(Id(1), Id(2), "preserved near-ceiling draft")
 			.unwrap();
 		store.save_appearance(crate::Appearance::Dark).unwrap();
-		store.0.execute_batch("DROP TRIGGER history_count_insert; DROP TRIGGER history_count_delete; DROP TRIGGER member_cache_insert; DROP TRIGGER member_cache_delete; DROP TRIGGER member_cache_update; DROP TABLE cache_cleanup; DROP TABLE history_channels; DROP TABLE history_tombstones; DROP TABLE history_sync; DROP TABLE sync_checkpoints; DROP TABLE tombstone_totals; DROP TABLE history_totals; DROP TABLE member_cache_totals; ALTER TABLE member_displays DROP COLUMN search_key; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE; PRAGMA auto_vacuum=NONE; VACUUM; PRAGMA user_version=31; PRAGMA max_page_count=16384; CREATE TABLE synthetic_legacy_padding(marker TEXT,payload BLOB); INSERT INTO synthetic_legacy_padding VALUES('preserved',zeroblob(66060288));").unwrap();
+		store.0.execute_batch("DROP TRIGGER history_count_insert; DROP TRIGGER history_count_delete; DROP TRIGGER member_cache_insert; DROP TRIGGER member_cache_delete; DROP TRIGGER member_cache_update; DROP TABLE cache_cleanup; DROP TABLE history_channels; DROP TABLE history_tombstones; DROP TABLE history_sync; DROP TABLE history_ranges; DROP TABLE sync_checkpoints; DROP TABLE tombstone_totals; DROP TABLE history_totals; DROP TABLE member_cache_totals; ALTER TABLE member_displays DROP COLUMN search_key; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE; PRAGMA auto_vacuum=NONE; VACUUM; PRAGMA user_version=31; PRAGMA max_page_count=16384; CREATE TABLE synthetic_legacy_padding(marker TEXT,payload BLOB); INSERT INTO synthetic_legacy_padding VALUES('preserved',zeroblob(66060288));").unwrap();
 		for _ in 0..1024 {
 			let pages: i64 = store
 				.0
@@ -1525,7 +1586,7 @@ mod tests {
 		assert!(store.cache_layout_migration_bytes().unwrap().is_some());
 		store.migrate_cache_layout().unwrap();
 		assert_eq!(store.cache_layout_migration_bytes().unwrap(), None);
-		assert_eq!(store.load_channel(Id(1), Id(2)).unwrap()[0].id, Id(100));
+		assert!(store.load_channel(Id(1), Id(2)).unwrap().is_empty());
 		assert_eq!(
 			store.load_drafts(Id(1)).unwrap()[&Id(2)],
 			"preserved near-ceiling draft"

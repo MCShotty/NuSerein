@@ -122,6 +122,8 @@ impl Scope {
 	}
 }
 
+const PENDING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 #[derive(Default)]
 pub struct ReadState {
 	pub(crate) activity: crate::notifications::Activity,
@@ -130,6 +132,7 @@ pub struct ReadState {
 	version: Option<u64>,
 	revision: u64,
 	pending: Option<Pending>,
+	pending_since: Option<std::time::Instant>,
 	/// A capped or reconnect-interrupted bulk acknowledgement asks for its next batch.
 	continue_all: Option<Scope>,
 	pub(crate) status: Option<(Id, &'static str)>,
@@ -138,6 +141,21 @@ impl ReadState {
 	/// True once a complete service snapshot arrived, so a channel without a row was never read.
 	pub(crate) fn known(&self) -> bool {
 		self.known
+	}
+	fn pending_active(&self) -> bool {
+		self.pending.is_some()
+			&& self
+				.pending_since
+				.is_none_or(|at| at.elapsed() < PENDING_TIMEOUT)
+	}
+	fn expire_pending(&mut self) {
+		if self.pending.is_some()
+			&& self
+				.pending_since
+				.is_some_and(|at| at.elapsed() >= PENDING_TIMEOUT)
+		{
+			self.cancel();
+		}
 	}
 	pub fn status(&self, channel: Id) -> Option<&'static str> {
 		self.status
@@ -155,6 +173,7 @@ impl ReadState {
 	pub fn cancel(&mut self) {
 		self.activity.clear_notifications();
 		self.status = None;
+		self.pending_since = None;
 		if let Some(Pending::All {
 			scope, channels, ..
 		}) = self.pending.take()
@@ -620,22 +639,24 @@ impl State {
 			|| self.freshness != Freshness::Fresh
 			|| !self.gateway_connected
 			|| !self.can_read_history(channel)
+			|| self.timeline.has_provisional()
 		{
 			return None;
 		}
 		let latest = self.channel(channel)?.last_message?;
+		let newest_live_verified = || {
+			self.timeline
+				.verified_row_ids()
+				.rev()
+				.find_map(|id| self.timeline.get(id).map(|m| m.id))
+		};
 		if self.history_before.is_some() {
-			return self
-				.timeline
-				.iter()
-				.next_back()
-				.is_some_and(|newest| newest.id == latest)
+			return newest_live_verified()
+				.is_some_and(|newest| newest == latest)
 				.then_some(latest);
 		}
-		self.timeline
-			.iter()
-			.next_back()
-			.is_none_or(|newest| newest.id <= latest)
+		newest_live_verified()
+			.is_none_or(|newest| newest <= latest)
 			.then_some(latest)
 	}
 	pub fn can_load_newer(&self) -> bool {
@@ -673,9 +694,9 @@ impl State {
 	}
 	fn forward_cursor(&self) -> Option<Id> {
 		self.timeline
-			.iter()
-			.next_back()
-			.map(|m| m.id)
+			.verified_row_ids()
+			.rev()
+			.find_map(|id| self.timeline.get(id).map(|m| m.id))
 			.max(self.newer_cursor)
 	}
 	fn open_after_window(&mut self, after: Id) -> crate::Command {
@@ -690,7 +711,7 @@ impl State {
 		self.auth == AuthState::Authenticated
 			&& self.gateway_connected
 			&& self.freshness == Freshness::Fresh
-			&& self.read_state.pending.is_none()
+			&& !self.read_state.pending_active()
 			&& (self
 				.timeline
 				.get(message)
@@ -719,7 +740,7 @@ impl State {
 		}
 		self.auth == AuthState::Authenticated
 			&& self.gateway_connected
-			&& self.read_state.pending.is_none()
+			&& !self.read_state.pending_active()
 			&& !self.spam_direct(channel)
 			&& self
 				.channel(channel)
@@ -730,6 +751,7 @@ impl State {
 		if self.channel(channel).is_some_and(|source| source.kind == 4) {
 			return self.prepare_bulk_ack(Scope::Category(channel));
 		}
+		self.read_state.expire_pending();
 		if !self.can_mark_channel_read(channel) {
 			return None;
 		}
@@ -743,9 +765,10 @@ impl State {
 		channel: Id,
 		message: Id,
 	) -> Option<crate::Command> {
+		self.read_state.expire_pending();
 		if self.auth != AuthState::Authenticated
 			|| !self.gateway_connected
-			|| self.read_state.pending.is_some()
+			|| self.read_state.pending_active()
 			|| self.spam_direct(channel)
 			|| self
 				.channel(channel)?
@@ -763,7 +786,7 @@ impl State {
 		self.auth == AuthState::Authenticated
 			&& self.gateway_connected
 			&& self.freshness == Freshness::Fresh
-			&& self.read_state.pending.is_none()
+			&& !self.read_state.pending_active()
 			&& message.0 > 0
 			&& self
 				.timeline
@@ -779,6 +802,7 @@ impl State {
 			})
 	}
 	pub fn prepare_mark_unread(&mut self, message: Id) -> Option<crate::Command> {
+		self.read_state.expire_pending();
 		if !self.can_mark_unread(message) {
 			return None;
 		}
@@ -872,7 +896,7 @@ impl State {
 	pub fn can_mark_guild_read(&self, guild: Id) -> bool {
 		self.auth == AuthState::Authenticated
 			&& self.gateway_connected
-			&& self.read_state.pending.is_none()
+			&& !self.read_state.pending_active()
 			&& self.guilds.iter().any(|g| g.id == guild)
 			&& self.channels.iter().any(|channel| {
 				channel.guild == Some(guild)
@@ -881,6 +905,7 @@ impl State {
 			})
 	}
 	pub fn prepare_mark_guild_read(&mut self, guild: Id) -> Option<crate::Command> {
+		self.read_state.expire_pending();
 		if !self.can_mark_guild_read(guild) {
 			return None;
 		}
@@ -898,6 +923,7 @@ impl State {
 			request,
 			channels,
 		});
+		self.read_state.pending_since = Some(std::time::Instant::now());
 		self.read_state.status = None;
 		Some(crate::Command::MarkGuildRead { guild, request })
 	}
@@ -923,7 +949,7 @@ impl State {
 	fn can_bulk_ack(&self, scope: &Scope) -> bool {
 		self.auth == AuthState::Authenticated
 			&& self.gateway_connected
-			&& self.read_state.pending.is_none()
+			&& !self.read_state.pending_active()
 			&& self.unread_acks(scope).next().is_some()
 	}
 	pub fn can_mark_all_read(&self) -> bool {
@@ -952,6 +978,7 @@ impl State {
 		self.prepare_bulk_ack(Scope::Inbox(channels.into()))
 	}
 	fn prepare_bulk_ack(&mut self, scope: Scope) -> Option<crate::Command> {
+		self.read_state.expire_pending();
 		if !self.can_bulk_ack(&scope) {
 			return None;
 		}
@@ -975,6 +1002,7 @@ impl State {
 			scope,
 			more,
 		});
+		self.read_state.pending_since = Some(std::time::Instant::now());
 		self.read_state.continue_all = None;
 		self.read_state.status = None;
 		Some(crate::Command::MarkAllRead {
@@ -984,11 +1012,12 @@ impl State {
 	}
 	/// Next batch after a capped bulk acknowledgement succeeded or a reconnect interrupted one.
 	pub fn continue_mark_all_read(&mut self) -> Option<crate::Command> {
+		self.read_state.expire_pending();
 		// Kept while another read or a reconnect is in progress.
 		if self.read_state.continue_all.is_none()
 			|| self.auth != AuthState::Authenticated
 			|| !self.gateway_connected
-			|| self.read_state.pending.is_some()
+			|| self.read_state.pending_active()
 		{
 			return None;
 		}
@@ -1010,6 +1039,10 @@ impl State {
 				..
 			}) if *pending_guild == guild && *pending_request == request
 		)
+	}
+	/// Clear an expired pending read-state request so subsequent marks are never wedged.
+	pub fn expire_stale_read_state(&mut self) {
+		self.read_state.expire_pending();
 	}
 	fn mark_read_command(
 		&mut self,
@@ -1033,6 +1066,7 @@ impl State {
 			manual,
 			mention_count,
 		});
+		self.read_state.pending_since = Some(std::time::Instant::now());
 		self.read_state.status = None;
 		crate::Command::MarkRead {
 			channel,
@@ -1123,6 +1157,13 @@ impl State {
 				{
 					return Ok(());
 				}
+				// Automatic ACKs may race an HTTP read acknowledgement. Keep that request
+				// eligible to advance the cursor, but never cross a manual-unread update.
+				let previous_epoch = self
+					.read_state
+					.entries
+					.get(&channel)
+					.map_or(0, |(_, epoch)| *epoch);
 				self.read_state.version = version.or(self.read_state.version);
 				self.read_state.revision = self.read_state.revision.wrapping_add(1);
 				let current = self
@@ -1146,6 +1187,38 @@ impl State {
 				self.read_state
 					.entries
 					.insert(channel, (message, self.read_state.revision));
+				if !manual {
+					let revision = self.read_state.revision;
+					let advance = |epoch: &mut u64, target: Id| {
+						if *epoch == previous_epoch && message.is_none_or(|id| id < target) {
+							*epoch = revision;
+						}
+					};
+					match &mut self.read_state.pending {
+						Some(Pending::Channel {
+							channel: pending,
+							message: target,
+							epoch,
+							manual: false,
+							..
+						}) if *pending == channel => advance(epoch, *target),
+						Some(Pending::Guild { channels, .. }) => {
+							for (pending, epoch, target) in channels {
+								if *pending == channel {
+									advance(epoch, *target);
+								}
+							}
+						}
+						Some(Pending::All { channels, .. }) => {
+							for (pending, epoch, target) in channels.iter_mut().flatten() {
+								if *pending == channel {
+									advance(epoch, *target);
+								}
+							}
+						}
+						_ => {}
+					}
+				}
 				if self.read_state.status(channel).is_some() {
 					self.read_state.status = None;
 				}
@@ -1163,7 +1236,12 @@ impl State {
 								.observe_latest(channel.id, previous);
 						}
 						match latest {
-							Patch::Value(id) => channel.last_message = Some(id),
+							Patch::Value(id) => {
+								self.read_state.activity.observe_latest(channel.id, id);
+								if channel.last_message.is_none_or(|current| id > current) {
+									channel.last_message = Some(id);
+								}
+							}
 							Patch::Null => channel.last_message = None,
 							Patch::Absent => {}
 						}
@@ -1193,6 +1271,7 @@ impl State {
 					return Ok(());
 				}
 				self.read_state.pending = None;
+				self.read_state.pending_since = None;
 				if !self.can_view(channel) {
 					self.read_state.status = None;
 					return Ok(());
@@ -1218,11 +1297,12 @@ impl State {
 							} else {
 								Some(message).max(current)
 							};
-							self.read_state.activity.ack(
-								channel,
-								next,
-								if manual { mention_count } else { None },
-							);
+							if manual {
+								self.read_state.activity.ack(channel, next, mention_count);
+							} else {
+								let latest = self.channel(channel).and_then(|c| c.last_message);
+								self.read_state.activity.ack_local(channel, message, latest);
+							}
 							self.read_state
 								.entries
 								.insert(channel, (next, self.read_state.revision));
@@ -1273,6 +1353,7 @@ impl State {
 				let Some(Pending::Guild { channels, .. }) = self.read_state.pending.take() else {
 					return Ok(());
 				};
+				self.read_state.pending_since = None;
 				self.finish_bulk_ack(channels, result);
 			}
 			Event::AllAck {
@@ -1292,6 +1373,7 @@ impl State {
 				else {
 					return Ok(());
 				};
+				self.read_state.pending_since = None;
 				let failed = channels.split_off(acked.min(channels.len()));
 				self.finish_bulk_ack(channels.into_iter().flatten().collect(), Ok(()));
 				match result {
@@ -1304,6 +1386,7 @@ impl State {
 		}
 		Ok(())
 	}
+	/// Confirm only channel epochs still belonging to this successful bulk request.
 	fn finish_bulk_ack(&mut self, channels: Vec<(Id, u64, Id)>, result: Result<(), Failure>) {
 		match result {
 			Ok(()) => {
@@ -1327,10 +1410,8 @@ impl State {
 					{
 						continue;
 					}
-					self.read_state
-						.activity
-						// Messages newer than this cursor keep their badge until the Gateway ACK.
-						.ack(channel, Some(message), None);
+					let latest = self.channel(channel).and_then(|c| c.last_message);
+					self.read_state.activity.ack_local(channel, message, latest);
 					self.read_state
 						.entries
 						.insert(channel, (Some(message), revision));
@@ -2199,5 +2280,223 @@ mod navigation_tests {
 		);
 		assert_eq!(state.next_guild_in_rail(Some(Id(20)), false), Some(None));
 		assert_eq!(state.next_guild_in_rail(None, true), Some(Some(Id(20))));
+	}
+
+	#[test]
+	fn send_result_reconciles_own_read_state_without_flashing_unread_directs() {
+		let mut state = state(Some(Id(500)));
+		assert_eq!(state.unread_directs(None), Vec::<Id>::new());
+		assert_eq!(state.channel_unread(&state.channels[0]), Some(false));
+
+		let Command::Send { nonce, .. } = state.prepare_send().unwrap() else {
+			panic!("expected send command");
+		};
+		let mut sent = message(501);
+		sent.author = state.user.clone().unwrap();
+		sent.channel = Id(1);
+		sent.nonce = Some(nonce.clone());
+
+		apply(
+			&mut state,
+			CoreEvent::SendResult {
+				nonce,
+				result: Ok(sent.clone()),
+			},
+		);
+		assert_eq!(state.channel_unread(&state.channels[0]), Some(false));
+		assert_eq!(state.unread_directs(None), Vec::<Id>::new());
+
+		apply(&mut state, CoreEvent::Message(sent));
+		assert_eq!(state.channel_unread(&state.channels[0]), Some(false));
+		assert_eq!(state.unread_directs(None), Vec::<Id>::new());
+
+		let mut incoming = message(502);
+		incoming.author = model::User {
+			member_avatar: None,
+			username: None,
+			primary_guild: None,
+			cosmetics: None,
+			id: Id(999),
+			name: "Recipient".into(),
+			avatar: None,
+			webhook: false,
+			kind: Default::default(),
+			discriminator: 0,
+		};
+		incoming.channel = Id(1);
+		apply(&mut state, CoreEvent::Message(incoming));
+		assert_eq!(state.channel_unread(&state.channels[0]), Some(true));
+		assert_eq!(state.unread_directs(None), vec![Id(1)]);
+	}
+
+	#[test]
+	fn bulk_reads_survive_older_automatic_acks_but_not_manual_updates() {
+		for guild in [false, true] {
+			for manual in [false, true] {
+				let mut state = state(Some(Id(100)));
+				let Command::MarkAllRead { request, .. } = state.prepare_mark_all_read().unwrap()
+				else {
+					panic!("bulk read")
+				};
+				if guild {
+					let Some(Pending::All { channels, .. }) = state.read_state.pending.take()
+					else {
+						panic!("pending bulk")
+					};
+					state.read_state.pending = Some(Pending::Guild {
+						guild: Id(42),
+						request,
+						channels: channels.into_iter().flatten().collect(),
+					});
+				}
+				if manual {
+					state
+						.apply_read_state(Event::Ack {
+							channel: Id(1),
+							message: Some(Id(99)),
+							manual: true,
+							mention_count: None,
+							version: None,
+						})
+						.unwrap();
+				}
+				state
+					.apply_read_state(Event::Ack {
+						channel: Id(1),
+						message: Some(Id(100)),
+						manual: false,
+						mention_count: Some(1),
+						version: None,
+					})
+					.unwrap();
+				state
+					.apply_read_state(if guild {
+						Event::GuildAck {
+							guild: Id(42),
+							request,
+							result: Ok(()),
+						}
+					} else {
+						Event::AllAck {
+							request,
+							acked: 1,
+							result: Ok(()),
+						}
+					})
+					.unwrap();
+				assert_eq!(
+					state.read_marker(Id(1)),
+					Some(Some(Id(if manual { 100 } else { 500 })))
+				);
+				assert_eq!(state.unread(Id(1)), Some(manual));
+			}
+		}
+	}
+
+	#[test]
+	fn stale_latest_metadata_cannot_clear_a_newer_service_baseline_or_rewind_last_message() {
+		for latest in [Patch::Value(Id(500)), Patch::Null] {
+			let mut state = state(Some(Id(100)));
+			let Command::MarkRead {
+				channel,
+				message,
+				request,
+				..
+			} = state.prepare_mark_read(Id(500)).unwrap()
+			else {
+				panic!("read")
+			};
+			state.observe_last_message(channel, Id(600));
+			state
+				.apply_read_state(Event::Ack {
+					channel,
+					message: Some(Id(100)),
+					manual: false,
+					mention_count: Some(2),
+					version: None,
+				})
+				.unwrap();
+			let is_value = matches!(latest, Patch::Value(Id(500)));
+			state
+				.apply_read_state(Event::Latest(vec![(channel, latest)]))
+				.unwrap();
+			if is_value {
+				assert_eq!(state.channels[0].last_message, Some(Id(600)));
+			}
+			state
+				.apply_read_state(Event::Result {
+					channel,
+					message,
+					request,
+					result: Ok(()),
+				})
+				.unwrap();
+			assert_eq!(state.mention_count(channel), 2);
+		}
+	}
+
+	#[test]
+	fn automatic_ack_racing_read_result_does_not_restore_unread() {
+		for manual_unread in [false, true] {
+			let mut state = state(Some(Id(100)));
+			let mut other = state.channels[0].clone();
+			other.id = Id(2);
+			state.channels.push(other);
+			let Command::MarkRead {
+				channel,
+				message,
+				request,
+				..
+			} = state.prepare_mark_read(Id(500)).unwrap()
+			else {
+				panic!("expected read acknowledgement");
+			};
+			if manual_unread {
+				state
+					.apply_read_state(Event::Ack {
+						channel,
+						message: Some(Id(99)),
+						manual: true,
+						mention_count: None,
+						version: None,
+					})
+					.unwrap();
+			}
+			state
+				.apply_read_state(Event::Ack {
+					channel,
+					message: Some(Id(100)),
+					manual: false,
+					mention_count: None,
+					version: None,
+				})
+				.unwrap();
+			state.select(Id(2));
+			state
+				.apply_read_state(Event::Result {
+					channel,
+					message,
+					request,
+					result: Ok(()),
+				})
+				.unwrap();
+			state.select(channel);
+			assert_eq!(
+				state.read_marker(channel),
+				Some(Some(Id(if manual_unread { 100 } else { 500 })))
+			);
+			assert_eq!(state.unread(channel), Some(manual_unread));
+		}
+	}
+
+	#[test]
+	fn expired_pending_read_state_unsticks_automatically() {
+		let mut state = state(Some(Id(100)));
+		assert!(state.prepare_mark_read(Id(500)).is_some());
+		assert!(!state.can_mark_read(Id(500)));
+		state.read_state.pending_since =
+			Some(std::time::Instant::now() - PENDING_TIMEOUT - std::time::Duration::from_secs(1));
+		assert!(state.can_mark_read(Id(500)));
+		assert!(state.prepare_mark_read(Id(500)).is_some());
 	}
 }

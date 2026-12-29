@@ -202,9 +202,10 @@ mod tests {
 			assert!(change.matches(&result.unwrap()));
 			for (status, expected) in [(403, Failure::Forbidden), (429, Failure::RateLimited), (500, Failure::Ambiguous)] {
 				let api = make_api();
+				let body = if status == 429 { r#"{"retry_after":0.05}"# } else { "{}" };
 				let server = async {
 					reply(&listener, get, None, 200, &current).await;
-					reply(&listener, patch, Some(json!({"visibility":0})), status, "{}").await;
+					reply(&listener, patch, Some(json!({"visibility":0})), status, body).await;
 				};
 				let (result, ()) = tokio::join!(api.account_connections(Some(change.clone())), server);
 				assert_eq!(result.err(), Some(expected));

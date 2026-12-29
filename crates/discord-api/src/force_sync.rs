@@ -1,7 +1,7 @@
 //! Ordinary-member read adapters for explicit background synchronization.
 use crate::{DiscordApi, Failure, SPECULATIVE};
 use client_core::force_sync_read::{self as sync, GuildRead, HistoryPage, Read, ReadResult};
-use discord_protocol::{ChannelDto, MemberDto, MessageDto, decode};
+use discord_protocol::{ChannelDto, MemberDto, decode};
 use futures_util::{StreamExt, stream};
 use model::{Id, Member, Patch};
 use reqwest::Method;
@@ -432,7 +432,13 @@ fn history_page(
 	cutoff_ms: i64,
 	end_ms: i64,
 ) -> Result<HistoryPage, Failure> {
-	let rows: Vec<MessageDto> = decode(bytes).map_err(|_| Failure::Protocol)?;
+	let rows = discord_protocol::history::page(bytes).map_err(|error| {
+		if matches!(error, discord_protocol::history::PageError::Limit) {
+			Failure::ResponseLimit
+		} else {
+			Failure::Protocol
+		}
+	})?;
 	if rows.len() > sync::PAGE_MESSAGES {
 		return Err(Failure::ResponseLimit);
 	}
@@ -441,17 +447,20 @@ fn history_page(
 	let mut messages = Vec::new();
 	let mut oldest = None;
 	let mut crossed = false;
-	for row in rows {
-		if row.channel_id != channel || row.id.0 == 0 || row.id >= before || !seen.insert(row.id) {
+	for message in rows {
+		if message.channel != channel
+			|| message.id.0 == 0
+			|| message.id >= before
+			|| !seen.insert(message.id)
+		{
 			return Err(Failure::Protocol);
 		}
-		oldest = Some(oldest.map_or(row.id, |old: Id| old.min(row.id)));
-		let at = sync::timestamp_ms(row.id);
+		oldest = Some(oldest.map_or(message.id, |old: Id| old.min(message.id)));
+		let at = sync::timestamp_ms(message.id);
 		crossed |= at < cutoff_ms;
 		if at < cutoff_ms || at > end_ms {
 			continue;
 		}
-		let message = row.into_model();
 		if !sync::valid_history_message(&message) || message.flags & 64 != 0 {
 			return Err(Failure::Protocol);
 		}
@@ -1164,5 +1173,40 @@ mod tests {
 		})
 		.await
 		.unwrap();
+	}
+
+	#[test]
+	fn history_page_recovers_malformed_optional_metadata() {
+		let target = Id(((1_700_000_000_000i64 - sync::DISCORD_EPOCH_MS) as u64) << 22);
+		let before = Id(target.0 + 100);
+		let payload = serde_json::to_vec(&json!([
+			{
+				"id": target.0.to_string(),
+				"channel_id": "4",
+				"type": 19,
+				"author": {"id": "1", "username": "fixture"},
+				"content": "kept",
+				"message_reference": {"channel_id": "4", "message_id": (target.0 - 10).to_string()},
+				"reactions": [{"count": 1, "emoji": {"name": "x"}}],
+				"referenced_message": {"id": (target.0 - 10).to_string(), "author": {"id": "2"}},
+				"attachments": [{"id": "21", "filename": "clip.mp4", "width": -1}]
+			}
+		]))
+		.unwrap();
+		let page = history_page(
+			&payload,
+			Id(4),
+			before,
+			1_699_000_000_000,
+			1_701_000_000_000,
+		)
+		.expect("malformed optional metadata must not drop the whole Force Sync channel");
+		assert_eq!(page.messages.len(), 1);
+		assert_eq!(page.messages[0].content, "kept");
+		assert!(page.messages[0].reactions.is_none());
+		assert!(page.messages[0].reply_preview.is_none());
+		assert!(!page.messages[0].reply_deleted);
+		assert_eq!(page.messages[0].attachments.len(), 1);
+		assert_eq!(page.messages[0].attachments[0].filename, "Attachment");
 	}
 }

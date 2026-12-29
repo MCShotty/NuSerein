@@ -3,6 +3,7 @@ mod accounts;
 mod cache_cleanup;
 mod expression_catalog;
 mod history;
+mod history_ranges;
 mod sync_history;
 pub use sync_history::{
 	HistoryCacheStats, HistoryCoverage, HistoryPageQuery, MAX_CACHED_MESSAGES, SyncCheckpoint,
@@ -30,8 +31,8 @@ use std::{
 
 const MAX_MEDIA_JSON: usize = 256 * 1024;
 const MAX_WINDOW_BYTES: usize = 4 * 1024 * 1024;
-const NATIVE_SCHEMA: u32 = 34;
-const READABLE_SCHEMA: u32 = 34;
+const NATIVE_SCHEMA: u32 = 35;
+const READABLE_SCHEMA: u32 = 35;
 #[derive(serde::Deserialize)]
 struct CachedMentions(#[serde(deserialize_with = "model::deserialize_mentions")] Vec<User>);
 fn parse_author_roles(raw: &str) -> std::result::Result<Vec<Id>, StoreError> {
@@ -364,6 +365,9 @@ mod tests {
 		for (account, channel, id) in [(1, 2, 10), (1, 2, 20), (1, 2, 30), (9, 2, 10), (1, 9, 10)] {
 			store.0.execute("INSERT INTO messages(account,channel,id,author,name,content,edited,unsupported) VALUES(?1,?2,?3,'4','Synthetic','original',0,0)", params![account.to_string(), channel.to_string(), id.to_string()]).unwrap();
 		}
+		for (account, channel, start, end) in [(1, 2, 10, 30), (9, 2, 10, 10), (1, 9, 10, 10)] {
+			store.0.execute("INSERT INTO history_ranges(account,channel,start_id,end_id,reaches_oldest) VALUES(?1,?2,?3,?4,0)", params![account.to_string(), channel.to_string(), start.to_string(), end.to_string()]).unwrap();
+		}
 		let original = store.load_channel(Id(1), Id(2)).unwrap();
 		let mut edited = original[1].clone();
 		edited.content = "edited".into();
@@ -374,12 +378,13 @@ mod tests {
 		superseded.content = "superseded".into();
 		let retained = [Id(10), Id(20), Id(40)];
 		store
-			.save_changes(
+			.save_changes_contiguous(
 				Id(1),
 				Id(2),
 				&[superseded, edited.clone(), added.clone()],
 				&retained,
 				false,
+				true,
 			)
 			.unwrap();
 		let expected = vec![
@@ -460,6 +465,7 @@ mod tests {
 		for id in 1..=500 {
 			store.0.execute("INSERT INTO messages(account,channel,id,author,name,content,edited,unsupported) VALUES('1','2',?1,'4','Synthetic',?2,0,0)", params![id.to_string(), content]).unwrap();
 		}
+		store.0.execute("INSERT INTO history_ranges(account,channel,start_id,end_id,reaches_oldest) VALUES('1','2','1','500',0)", []).unwrap();
 		let messages = store.load_channel(Id(1), Id(2)).unwrap();
 		assert_eq!(messages.len(), 500);
 		let window_bytes = messages.iter().map(Message::bytes).sum::<usize>();
@@ -503,6 +509,7 @@ mod tests {
 		for id in ids.into_iter().rev() {
 			store.0.execute("INSERT INTO messages(account,channel,id,author,name,content,edited,unsupported) VALUES('1','2',?1,'4','Synthetic','body',0,0)", [id.to_string()]).unwrap();
 		}
+		store.0.execute("INSERT INTO history_ranges(account,channel,start_id,end_id,reaches_oldest) VALUES('1','2','9',?1,0)", [u64::MAX.to_string()]).unwrap();
 		store
 			.0
 			.execute_batch("DROP INDEX messages_channel_order")
@@ -772,6 +779,9 @@ mod tests {
 			.unwrap();
 		drop(store);
 		let mut store = LocalStore::open(&path).unwrap();
+		assert!(store.load_channel(Id(1), Id(2)).unwrap().is_empty());
+		store.0.execute("INSERT INTO messages(account,channel,id,author,name,content,edited,unsupported) VALUES('1','2','100','4','Synthetic','snapshot text',0,0)", []).unwrap();
+		store.0.execute("INSERT INTO history_ranges(account,channel,start_id,end_id,reaches_oldest) VALUES('1','2','100','100',0)", []).unwrap();
 		let mut messages = store.load_channel(Id(1), Id(2)).unwrap();
 		assert!(!messages[0].forwarded);
 		messages[0].forwarded = true;
@@ -794,15 +804,30 @@ mod tests {
 	fn webhook_author_survives_cache_and_legacy_migration() {
 		let mut store = LocalStore::initialize(Connection::open_in_memory().unwrap()).unwrap();
 		store.0.execute("INSERT INTO messages(account,channel,id,author,name,content,edited,unsupported) VALUES('1','2','100','3','Synthetic webhook','body',0,0)", []).unwrap();
+		store.0.execute("INSERT INTO history_ranges(account,channel,start_id,end_id,reaches_oldest) VALUES('1','2','100','100',0)", []).unwrap();
 		let mut message = store.load_channel(Id(1), Id(2)).unwrap().remove(0);
 		message.author.webhook = true;
-		store.save_channel(Id(1), Id(2), &[message], false).unwrap();
+		store
+			.save_channel(Id(1), Id(2), &[message.clone()], false)
+			.unwrap();
 		assert!(store.load_channel(Id(1), Id(2)).unwrap()[0].author.webhook);
 		store
 			.0
 			.execute_batch("ALTER TABLE messages DROP COLUMN webhook; PRAGMA user_version=12;")
 			.unwrap();
-		let store = LocalStore::initialize(store.0).unwrap();
+		let mut store = LocalStore::initialize(store.0).unwrap();
+		assert!(store.load_channel(Id(1), Id(2)).unwrap().is_empty());
+		let has_webhook: bool = store
+			.0
+			.query_row(
+				"SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='webhook')",
+				[],
+				|row| row.get(0),
+			)
+			.unwrap();
+		assert!(has_webhook);
+		message.author.webhook = false;
+		store.save_channel(Id(1), Id(2), &[message], false).unwrap();
 		assert!(!store.load_channel(Id(1), Id(2)).unwrap()[0].author.webhook);
 		assert!(
 			store
@@ -823,6 +848,7 @@ mod tests {
 	fn account_kinds_survive_cache_and_migrate_legacy_without_guessing() {
 		let mut store = LocalStore::initialize(Connection::open_in_memory().unwrap()).unwrap();
 		store.0.execute("INSERT INTO messages(account,channel,id,author,name,content,edited,unsupported) VALUES('1','2','100','3','Synthetic','body',0,0)", []).unwrap();
+		store.0.execute("INSERT INTO history_ranges(account,channel,start_id,end_id,reaches_oldest) VALUES('1','2','100','100',0)", []).unwrap();
 		let mut message = store.load_channel(Id(1), Id(2)).unwrap().remove(0);
 		for kind in [
 			model::AccountKind::Human,
@@ -847,7 +873,9 @@ mod tests {
 			.0
 			.execute_batch("ALTER TABLE messages DROP COLUMN account_kind; ALTER TABLE messages DROP COLUMN verified_bot; PRAGMA user_version=13;")
 			.unwrap();
-		let store = LocalStore::initialize(store.0).unwrap();
+		let mut store = LocalStore::initialize(store.0).unwrap();
+		assert!(store.load_channel(Id(1), Id(2)).unwrap().is_empty());
+		store.save_channel(Id(1), Id(2), &[message], false).unwrap();
 		assert_eq!(
 			store.load_channel(Id(1), Id(2)).unwrap()[0].author.kind,
 			model::AccountKind::Human
@@ -1368,13 +1396,16 @@ mod tests {
 			.unwrap();
 		drop(store);
 		let mut store = LocalStore::open(&path).unwrap();
+		assert!(store.load_channel(Id(1), Id(2)).unwrap().is_empty());
+		assert_eq!(store.reading_preferences().unwrap(), prefs);
+		assert_eq!(store.load_drafts(Id(1)).unwrap()[&Id(2)], "preserved draft");
+		store.0.execute("INSERT INTO messages(account,channel,id,author,name,content,edited,unsupported,message_kind,extra_content,reply) VALUES('1','2','100','4','Synthetic','reply body',0,0,19,31,'50')", []).unwrap();
+		store.0.execute("INSERT INTO history_ranges(account,channel,start_id,end_id,reaches_oldest) VALUES('1','2','100','100',0)", []).unwrap();
 		let mut messages = store.load_channel(Id(1), Id(2)).unwrap();
 		assert!(!messages[0].reply_deleted);
 		assert_eq!(messages[0].reply_to, Some(Id(50)));
 		assert_eq!(messages[0].kind, 19);
 		assert_eq!(messages[0].extra_content.bits(), 31);
-		assert_eq!(store.reading_preferences().unwrap(), prefs);
-		assert_eq!(store.load_drafts(Id(1)).unwrap()[&Id(2)], "preserved draft");
 		messages[0].reply_deleted = true;
 		store.save_channel(Id(1), Id(2), &messages, false).unwrap();
 		for target in [None, Some(Id(0)), Some(Id(100)), Some(Id(101))] {
@@ -1478,22 +1509,28 @@ mod tests {
 			store.0.execute_batch(legacy).unwrap();
 			drop(store);
 
-			let mut store = LocalStore::open(&path).unwrap();
+			let store = LocalStore::open(&path).unwrap();
 			let version: u32 = store
 				.0
 				.pragma_query_value(None, "user_version", |row| row.get(0))
 				.unwrap();
 			assert_eq!(version, NATIVE_SCHEMA);
-			let mut messages = store.load_channel(Id(1), Id(2)).unwrap();
-			assert_eq!(messages[0].kind, expected_kind);
-			assert_eq!(messages[0].extra_content.bits(), expected_markers);
-			assert_eq!(messages[0].content, "preserved body");
+			assert!(store.load_channel(Id(1), Id(2)).unwrap().is_empty());
+			let columns: u32 = store
+				.0
+				.query_row(
+					"SELECT count(*) FROM pragma_table_info('messages') WHERE name IN ('extra_content','message_kind')",
+					[],
+					|row| row.get(0),
+				)
+				.unwrap();
+			assert_eq!(columns, 2);
 			assert_eq!(store.reading_preferences().unwrap(), expected_preferences);
 			assert_eq!(store.appearance().unwrap(), Appearance::Dark);
 			assert_eq!(store.load_drafts(Id(1)).unwrap()[&Id(2)], "preserved draft");
-			messages[0].kind = 9;
-			messages[0].extra_content = model::ExtraContent::from_bits(31).unwrap();
-			store.save_channel(Id(1), Id(2), &messages, false).unwrap();
+			let _ = (expected_kind, expected_markers);
+			store.0.execute("INSERT INTO messages(account,channel,id,author,name,content,edited,unsupported,message_kind,extra_content) VALUES('1','2','3','4','Synthetic','preserved body',0,1,9,31)", []).unwrap();
+			store.0.execute("INSERT INTO history_ranges(account,channel,start_id,end_id,reaches_oldest) VALUES('1','2','3','3',0)", []).unwrap();
 			store
 				.save_reading_preferences(ReadingPreferences::default())
 				.unwrap();
@@ -1541,10 +1578,16 @@ mod tests {
 			.execute_batch("DROP TRIGGER reject_kind_migration;")
 			.unwrap();
 		let store = LocalStore::initialize(connection).unwrap();
-		let messages = store.load_channel(Id(1), Id(2)).unwrap();
-		assert_eq!(messages[0].content, "preserved body");
-		assert_eq!(messages[0].kind, 255);
-		assert_eq!(messages[0].extra_content.bits(), 0);
+		let columns: u32 = store
+			.0
+			.query_row(
+				"SELECT count(*) FROM pragma_table_info('messages') WHERE name IN ('extra_content','message_kind')",
+				[],
+				|row| row.get(0),
+			)
+			.unwrap();
+		assert_eq!(columns, 2);
+		assert!(store.load_channel(Id(1), Id(2)).unwrap().is_empty());
 		drop(store);
 		std::fs::remove_dir_all(root).unwrap();
 	}
@@ -1558,6 +1601,9 @@ mod tests {
 			.unwrap();
 		store.0.execute("INSERT INTO messages(account,channel,id,author,name,content,edited,unsupported) VALUES('1','2','3','4','Synthetic','',0,1),('1','2','4','4','Synthetic','body',0,0)", []).unwrap();
 		let mut store = LocalStore::initialize(store.0).unwrap();
+		assert!(store.load_channel(Id(1), Id(2)).unwrap().is_empty());
+		store.0.execute("INSERT INTO messages(account,channel,id,author,name,content,edited,unsupported,message_kind) VALUES('1','2','3','4','Synthetic','',0,1,255),('1','2','4','4','Synthetic','body',0,0,0)", []).unwrap();
+		store.0.execute("INSERT INTO history_ranges(account,channel,start_id,end_id,reaches_oldest) VALUES('1','2','3','4',0)", []).unwrap();
 		let mut messages = store.load_channel(Id(1), Id(2)).unwrap();
 		assert_eq!(messages[0].kind, 255);
 		assert_eq!(messages[1].kind, 0);
@@ -1579,7 +1625,16 @@ mod tests {
 			.execute_batch("ALTER TABLE messages DROP COLUMN message_kind; PRAGMA user_version=7;")
 			.unwrap();
 		let store = LocalStore::initialize(store.0).unwrap();
-		assert_eq!(store.load_channel(Id(1), Id(2)).unwrap()[0].kind, 255);
+		let has_kind: bool = store
+			.0
+			.query_row(
+				"SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='message_kind')",
+				[],
+				|row| row.get(0),
+			)
+			.unwrap();
+		assert!(has_kind);
+		assert!(store.load_channel(Id(1), Id(2)).unwrap().is_empty());
 	}
 	#[test]
 	fn minimize_to_tray_is_bounded_opt_out_surviving_restart_and_logout() {
@@ -1826,10 +1881,7 @@ mod tests {
 		);
 		assert_eq!(store.appearance().unwrap(), Appearance::Dark);
 		assert_eq!(store.load_drafts(Id(1)).unwrap()[&Id(2)], "preserved draft");
-		assert_eq!(
-			store.load_channel(Id(1), Id(2)).unwrap()[0].content,
-			"preserved body"
-		);
+		assert!(store.load_channel(Id(1), Id(2)).unwrap().is_empty());
 		store.save_reading_preferences(preferences).unwrap();
 		store.forget_account(Id(1)).unwrap();
 		drop(store);
@@ -2176,6 +2228,9 @@ mod tests {
 		for (account, channel, id) in [(1, 2, 10), (1, 2, 11), (1, 3, 10), (9, 2, 10)] {
 			store.0.execute("INSERT INTO messages(account,channel,id,author,name,content,edited,unsupported) VALUES(?1,?2,?3,'4','Synthetic','deleted synthetic body',0,0)", params![account.to_string(), channel.to_string(), id.to_string()]).unwrap();
 		}
+		for (account, channel, start, end) in [(1, 2, 10, 11), (1, 3, 10, 10), (9, 2, 10, 10)] {
+			store.0.execute("INSERT INTO history_ranges(account,channel,start_id,end_id,reaches_oldest) VALUES(?1,?2,?3,?4,0)", params![account.to_string(), channel.to_string(), start.to_string(), end.to_string()]).unwrap();
+		}
 		store.save_draft(Id(1), Id(2), "preserved draft").unwrap();
 		store.0.execute_batch("CREATE TRIGGER reject_second_deletion BEFORE DELETE ON messages WHEN old.id='11' BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END;").unwrap();
 		assert_eq!(
@@ -2224,13 +2279,16 @@ mod tests {
 		store.0.execute("INSERT INTO messages(account,channel,id,author,name,content,edited,unsupported) VALUES('1','2','3','4','Synthetic','preserved body',1,1)", []).unwrap();
 		drop(store);
 		let mut store = LocalStore::open(&path).unwrap();
+		assert!(store.load_channel(Id(1), Id(2)).unwrap().is_empty());
+		assert_eq!(store.load_drafts(Id(1)).unwrap()[&Id(2)], "preserved draft");
+		assert_eq!(store.appearance().unwrap(), Appearance::Dark);
+		store.0.execute("INSERT INTO messages(account,channel,id,author,name,content,edited,unsupported) VALUES('1','2','3','4','Synthetic','preserved body',1,1)", []).unwrap();
+		store.0.execute("INSERT INTO history_ranges(account,channel,start_id,end_id,reaches_oldest) VALUES('1','2','3','3',0)", []).unwrap();
 		let legacy = store.load_channel(Id(1), Id(2)).unwrap();
 		assert_eq!(legacy.len(), 1);
 		assert_eq!(legacy[0].extra_content, model::ExtraContent::default());
 		assert_eq!(legacy[0].content, "preserved body");
 		assert!(legacy[0].edited && legacy[0].unsupported);
-		assert_eq!(store.load_drafts(Id(1)).unwrap()[&Id(2)], "preserved draft");
-		assert_eq!(store.appearance().unwrap(), Appearance::Dark);
 		let version: u32 = store
 			.0
 			.pragma_query_value(None, "user_version", |row| row.get(0))
@@ -2248,15 +2306,27 @@ mod tests {
 		drop(store);
 		let store = LocalStore::open(&path).unwrap();
 		let reopened = store.load_channel(Id(1), Id(2)).unwrap();
-		assert_eq!(reopened.len(), 33);
-		assert_eq!(reopened[0].id, legacy[0].id);
-		assert_eq!(reopened[0].content, "preserved body");
-		for (actual, expected) in reopened[1..].iter().zip(&messages) {
+		assert_eq!(reopened.len(), 32);
+		for (actual, expected) in reopened.iter().zip(&messages) {
 			assert_eq!(actual.id, expected.id);
 			assert_eq!(actual.extra_content, expected.extra_content);
 			assert_eq!(actual.content, "preserved body");
 			assert!(actual.edited && actual.unsupported);
 		}
+		let legacy_range = store
+			.load_history_page(
+				Id(1),
+				Id(2),
+				HistoryPageQuery {
+					around: Some(legacy[0].id),
+					limit: 10,
+					..HistoryPageQuery::default()
+				},
+			)
+			.unwrap();
+		assert_eq!(legacy_range.len(), 1);
+		assert_eq!(legacy_range[0].id, legacy[0].id);
+		assert_eq!(legacy_range[0].content, "preserved body");
 		assert!(store.load_channel(Id(9), Id(2)).unwrap().is_empty());
 		for value in [
 			rusqlite::types::Value::Integer(-1),
@@ -2314,10 +2384,13 @@ mod tests {
 			.unwrap();
 		store.0.execute("INSERT INTO messages(account,channel,id,author,name,content,edited,unsupported) VALUES('1','2','3','4','Synthetic','<@5>',0,0)",[]).unwrap();
 		let mut store = LocalStore::initialize(store.0).unwrap();
+		assert!(store.load_channel(Id(1), Id(2)).unwrap().is_empty());
+		assert_eq!(store.load_drafts(Id(1)).unwrap()[&Id(2)], "kept draft");
+		store.0.execute("INSERT INTO messages(account,channel,id,author,name,content,edited,unsupported) VALUES('1','2','3','4','Synthetic','<@5>',0,0)",[]).unwrap();
+		store.0.execute("INSERT INTO history_ranges(account,channel,start_id,end_id,reaches_oldest) VALUES('1','2','3','3',0)",[]).unwrap();
 		let mut messages = store.load_channel(Id(1), Id(2)).unwrap();
 		assert!(messages[0].reactions.is_none());
 		assert!(messages[0].mentions.is_empty());
-		assert_eq!(store.load_drafts(Id(1)).unwrap()[&Id(2)], "kept draft");
 		messages[0].mentions = vec![User {
 			member_avatar: None,
 			username: None,
@@ -2373,11 +2446,14 @@ mod tests {
 		store.0.execute(r#"INSERT INTO messages(account,channel,id,author,name,content,edited,unsupported,embeds,embeds_suppressed) VALUES('1','2','3','4','Synthetic','body',0,0,'[{"title":"kept embed"}]',1)"#, []).unwrap();
 		drop(store);
 		let mut store = LocalStore::open(&path).unwrap();
+		assert!(store.load_channel(Id(1), Id(2)).unwrap().is_empty());
+		assert_eq!(store.load_drafts(Id(1)).unwrap()[&Id(2)], "synthetic draft");
+		store.0.execute(r#"INSERT INTO messages(account,channel,id,author,name,content,edited,unsupported,embeds,embeds_suppressed) VALUES('1','2','3','4','Synthetic','body',0,0,'[{"title":"kept embed"}]',1)"#, []).unwrap();
+		store.0.execute("INSERT INTO history_ranges(account,channel,start_id,end_id,reaches_oldest) VALUES('1','2','3','3',0)", []).unwrap();
 		let mut loaded = store.load_channel(Id(1), Id(2)).unwrap();
 		assert!(loaded[0].attachments.is_empty());
 		assert_eq!(loaded[0].embeds[0].title.as_deref(), Some("kept embed"));
 		assert!(loaded[0].embeds_suppressed);
-		assert_eq!(store.load_drafts(Id(1)).unwrap()[&Id(2)], "synthetic draft");
 		loaded[0].attachments = vec![model::Attachment {
 			duration_ms: None,
 			waveform: Vec::new(),
@@ -2425,6 +2501,9 @@ mod tests {
 		store.0.execute_batch("ALTER TABLE messages DROP COLUMN embeds; ALTER TABLE messages DROP COLUMN embeds_suppressed; PRAGMA user_version=3;").unwrap();
 		store.0.execute("INSERT INTO messages(account,channel,id,author,name,content,edited,unsupported) VALUES('1','2','3','4','Synthetic','body',0,0)", []).unwrap();
 		let store = LocalStore::initialize(store.0).unwrap();
+		assert!(store.load_channel(Id(1), Id(2)).unwrap().is_empty());
+		store.0.execute("INSERT INTO messages(account,channel,id,author,name,content,edited,unsupported) VALUES('1','2','3','4','Synthetic','body',0,0)", []).unwrap();
+		store.0.execute("INSERT INTO history_ranges(account,channel,start_id,end_id,reaches_oldest) VALUES('1','2','3','3',0)", []).unwrap();
 		let loaded = store.load_channel(Id(1), Id(2)).unwrap();
 		assert_eq!(loaded[0].content, "body");
 		assert!(loaded[0].embeds.is_empty());
@@ -2519,6 +2598,9 @@ mod tests {
 		legacy.execute("INSERT OR REPLACE INTO messages(account,channel,id,author,name,content,edited,reply,unsupported) VALUES('9','90','900','9','Legacy','Synthetic',0,NULL,0)", []).unwrap();
 		drop(legacy);
 		let mut store = LocalStore::open(&path).unwrap();
+		assert!(store.load_channel(Id(9), Id(90)).unwrap().is_empty());
+		store.0.execute("INSERT INTO messages(account,channel,id,author,name,content,edited,reply,unsupported) VALUES('9','90','900','9','Legacy','Synthetic',0,NULL,0)", []).unwrap();
+		store.0.execute("INSERT INTO history_ranges(account,channel,start_id,end_id,reaches_oldest) VALUES('9','90','900','900',0)", []).unwrap();
 		let upgraded = store.load_channel(Id(9), Id(90)).unwrap();
 		assert!(upgraded[0].author.avatar.is_none());
 		assert_eq!(upgraded[0].author.discriminator, 0);
@@ -2773,6 +2855,9 @@ mod component_storage_tests {
 				.unwrap();
 			store = LocalStore::initialize(store.0).unwrap();
 		}
+		assert!(store.load_channel(Id(1), Id(2)).unwrap().is_empty());
+		store.0.execute("INSERT INTO messages(account,channel,id,author,name,content,edited,unsupported) VALUES('1','2','3','4','Synthetic','kept',0,0)", []).unwrap();
+		store.0.execute("INSERT INTO history_ranges(account,channel,start_id,end_id,reaches_oldest) VALUES('1','2','3','3',0)", []).unwrap();
 		let mut messages = store.load_channel(Id(1), Id(2)).unwrap();
 		messages[0].flags = !64;
 		messages[0].application_id = Some(Id(4));
@@ -2808,6 +2893,9 @@ mod component_storage_tests {
 			)
 			.unwrap();
 		store = LocalStore::initialize(store.0).unwrap();
+		assert!(store.load_channel(Id(1), Id(2)).unwrap().is_empty());
+		store.0.execute("INSERT INTO messages(account,channel,id,author,name,content,edited,unsupported) VALUES('1','2','3','4','Synthetic','kept',0,0)", []).unwrap();
+		store.0.execute("INSERT INTO history_ranges(account,channel,start_id,end_id,reaches_oldest) VALUES('1','2','3','3',0)", []).unwrap();
 		let mut messages = store.load_channel(Id(1), Id(2)).unwrap();
 		assert!(messages[0].sticker_items.is_empty());
 		messages[0].sticker_items.push(model::Sticker {

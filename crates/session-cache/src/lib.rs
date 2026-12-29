@@ -167,6 +167,7 @@ impl Timeline {
 				};
 				if let Some((id, old)) = item {
 					self.member_changes.remove(&id);
+					self.provisional.remove(&id);
 					if let Some(old) = old {
 						self.bytes -= old.bytes();
 						self.payload_count -= 1;
@@ -254,6 +255,7 @@ impl Timeline {
 			};
 			if let Some((id, old)) = old {
 				self.member_changes.remove(&id);
+				self.provisional.remove(&id);
 				if let Some(old) = old {
 					self.bytes -= old.bytes();
 					self.payload_count -= 1;
@@ -337,6 +339,25 @@ impl Timeline {
 	pub fn row_ids(&self) -> impl DoubleEndedIterator<Item = Id> {
 		self.messages.keys().copied()
 	}
+	/// Whether any unverified provisional cached rows are currently staged in RAM.
+	pub fn has_provisional(&self) -> bool {
+		!self.provisional.is_empty()
+	}
+	/// Reading positions excluding unverified provisional rows staged during loading.
+	pub fn verified_row_ids(&self) -> impl DoubleEndedIterator<Item = Id> + '_ {
+		self.messages
+			.keys()
+			.copied()
+			.filter(|id| !self.provisional.contains(id))
+	}
+	/// Oldest verified row ID, excluding unverified provisional rows.
+	pub fn oldest_verified_id(&self) -> Option<Id> {
+		self.verified_row_ids().next()
+	}
+	/// Newest verified row ID, excluding unverified provisional rows.
+	pub fn newest_verified_id(&self) -> Option<Id> {
+		self.verified_row_ids().next_back()
+	}
 	/// Capacity eviction removed rows that an exhausted history page had covered.
 	pub fn older_evicted(&self) -> bool {
 		self.older_evicted
@@ -354,6 +375,20 @@ impl Timeline {
 	}
 	fn row_bytes(&self) -> usize {
 		self.bytes + self.row_count() * size_of::<Option<Box<Message>>>()
+	}
+	fn remove_message_row(&mut self, id: Id) {
+		self.member_changes.remove(&id);
+		if let Some(Some(message)) = self.messages.remove(&id) {
+			self.bytes -= message.bytes();
+			self.payload_count -= 1;
+		}
+	}
+	fn evict_provisional(&mut self) {
+		for id in std::mem::take(&mut self.provisional) {
+			if !self.deleted.contains(&id) {
+				self.remove_message_row(id);
+			}
+		}
 	}
 	/// Conservative retained allocation estimate, including reconciliation state and
 	/// B-tree node slack. This is a budget charge, not an allocator/RSS measurement.
@@ -376,7 +411,7 @@ impl Timeline {
 		self.loading = true;
 		self.changed.clear();
 		self.member_changes.clear();
-		self.provisional.clear();
+		self.evict_provisional();
 		self.patches.clear();
 		self.patch_bytes = 0;
 	}
@@ -386,17 +421,17 @@ impl Timeline {
 		self.loading = true;
 		self.changed.clear();
 		self.member_changes.clear();
-		self.provisional.clear();
+		self.evict_provisional();
 		self.patches.clear();
 		self.patch_bytes = 0;
 	}
 	pub fn cancel_page(&mut self) {
-		// Failure stops reconciliation, but preserves the window the user is reading.
-		// Starting a recent-page request restores newest-first retention.
+		// Failure stops reconciliation, drops unverified provisional rows, and preserves
+		// the verified window the user was reading.
 		self.loading = false;
+		self.evict_provisional();
 		self.changed.clear();
 		self.member_changes.clear();
-		self.provisional.clear();
 		self.patches.clear();
 		self.patch_bytes = 0;
 	}
@@ -497,6 +532,7 @@ impl Timeline {
 			};
 			if let Some((id, old)) = item {
 				self.member_changes.remove(&id);
+				self.provisional.remove(&id);
 				if let Some(old) = old {
 					self.bytes -= old.bytes();
 					self.payload_count -= 1;
@@ -576,10 +612,19 @@ impl Timeline {
 			return Err("Invalid cached history page");
 		}
 		self.replace |= replace;
-		self.provisional.clear();
+		self.evict_provisional();
 		for item in items {
-			self.provisional.insert(item.id);
-			self.insert(item, false, self.retain_older)?;
+			let id = item.id;
+			if self.messages.contains_key(&id) || self.deleted.contains(&id) {
+				continue;
+			}
+			if let Err(err) = self.insert(item, false, self.retain_older) {
+				self.evict_provisional();
+				return Err(err);
+			}
+			if self.messages.contains_key(&id) {
+				self.provisional.insert(id);
+			}
 		}
 		Ok(())
 	}
@@ -593,28 +638,20 @@ impl Timeline {
 			return Err("Message exceeds safe capacity");
 		}
 		self.retain_older = older;
-		// A full page proves only the interval it actually reached. A shorter
-		// page proves the end in the requested direction. Live changes win.
+		// Evict every unverified provisional row not confirmed by this authoritative service page
+		// so disjoint SQLite islands can never remain spliced across an uncached gap.
 		if !self.provisional.is_empty() {
 			let returned: BTreeSet<_> = items.iter().map(|item| item.id).collect();
-			let oldest = returned.first().copied();
-			let newest = returned.last().copied();
-			for id in std::mem::take(&mut self.provisional) {
-				let covered = self.replace
-					|| items.len() < 50
-					|| if older {
-						oldest.is_some_and(|oldest| id >= oldest)
-					} else {
-						newest.is_some_and(|newest| id <= newest)
-					};
-				if covered
-					&& !returned.contains(&id)
-					&& !self.changed.contains(&id)
-					&& !self.deleted.contains(&id)
-					&& let Some(Some(message)) = self.messages.remove(&id)
-				{
-					self.bytes -= message.bytes();
-					self.payload_count -= 1;
+			let unconfirmed: Vec<Id> = self
+				.provisional
+				.iter()
+				.copied()
+				.filter(|id| !returned.contains(id))
+				.collect();
+			for id in unconfirmed {
+				self.provisional.remove(&id);
+				if !self.deleted.contains(&id) {
+					self.remove_message_row(id);
 				}
 			}
 		}
@@ -641,6 +678,7 @@ impl Timeline {
 				}
 				keep
 			});
+			self.provisional.retain(|id| self.messages.contains_key(id));
 		}
 		for item in items {
 			if let Err(err) = self.insert(item, false, older) {
@@ -2399,9 +2437,10 @@ mod tests {
 			"the returned interval covers the missing row"
 		);
 		assert!(
-			full.get(Id(200)).is_some(),
-			"a full page does not prove the later row was deleted"
+			full.get(Id(200)).is_none(),
+			"unconfirmed provisional row beyond the full page must be evicted to prevent gaps"
 		);
+		assert!(!full.has_provisional());
 	}
 
 	#[test]
@@ -2688,5 +2727,103 @@ mod tests {
 		assert!(!row.mention_everyone);
 		assert_eq!(row.revision, rev_before);
 		assert_eq!(t2.bytes(), bytes_before);
+	}
+
+	#[test]
+	fn full_page_finish_evicts_disjoint_provisional_rows_in_both_directions() {
+		// Reproduces the 06/28/2025 -> 12/08/2026 gap leak on older == true pagination.
+		let old_2025 = 1_388_620_800_000_000_000_u64;
+		let dec_2026_base = 1_579_000_000_000_000_000_u64;
+		let dec_2026_live = dec_2026_base + 100;
+		let mut older = Timeline::default();
+		older.insert(message(dec_2026_live), false, false).unwrap();
+		older.begin_page(true);
+		older
+			.seed_cached_page(vec![message(old_2025)], false)
+			.unwrap();
+		assert!(older.has_provisional());
+		assert_eq!(older.oldest_verified_id(), Some(Id(dec_2026_live)));
+		assert_eq!(older.newest_verified_id(), Some(Id(dec_2026_live)));
+		let verified_ids: Vec<Id> = older.verified_row_ids().collect();
+		assert_eq!(verified_ids, vec![Id(dec_2026_live)]);
+		let page: Vec<Message> = (dec_2026_base..dec_2026_base + 50).map(message).collect();
+		older.finish_page(page, true).unwrap();
+		assert!(older.get(Id(old_2025)).is_none());
+		assert!(!older.has_provisional());
+		assert_eq!(older.len(), 51);
+		assert_eq!(older.oldest_verified_id(), Some(Id(dec_2026_base)));
+		assert_eq!(older.newest_verified_id(), Some(Id(dec_2026_live)));
+		assert_eq!(
+			older.bytes(),
+			older.iter().map(Message::bytes).sum::<usize>()
+		);
+
+		// Reproduces the mirror leak on older == false (forward) pagination.
+		let mut newer = Timeline::default();
+		newer.insert(message(old_2025), false, false).unwrap();
+		newer.begin_append();
+		newer
+			.seed_cached_page(vec![message(dec_2026_live)], false)
+			.unwrap();
+		assert!(newer.has_provisional());
+		assert_eq!(newer.oldest_verified_id(), Some(Id(old_2025)));
+		assert_eq!(newer.newest_verified_id(), Some(Id(old_2025)));
+		let forward_page: Vec<Message> = (old_2025 + 1..old_2025 + 51).map(message).collect();
+		newer.finish_page(forward_page, false).unwrap();
+		assert!(newer.get(Id(dec_2026_live)).is_none());
+		assert!(!newer.has_provisional());
+		assert_eq!(newer.len(), 51);
+		assert_eq!(newer.oldest_verified_id(), Some(Id(old_2025)));
+		assert_eq!(newer.newest_verified_id(), Some(Id(old_2025 + 50)));
+		assert_eq!(
+			newer.bytes(),
+			newer.iter().map(Message::bytes).sum::<usize>()
+		);
+	}
+
+	#[test]
+	fn cancel_page_removes_provisional_rows_and_restores_byte_counts() {
+		let mut timeline = Timeline::default();
+		let verified = message(1_000);
+		timeline.insert(verified.clone(), false, false).unwrap();
+		let bytes_before = timeline.bytes();
+		let retained_before = timeline.retained_bytes();
+		assert!(!timeline.has_provisional());
+
+		timeline.begin_page(true);
+		// Includes both a brand-new provisional gap row and an already-verified row ID.
+		timeline
+			.seed_cached_page(vec![message(50), message(1_000)], false)
+			.unwrap();
+		assert!(timeline.has_provisional());
+		assert!(timeline.get(Id(50)).is_some());
+		assert_eq!(timeline.oldest_verified_id(), Some(Id(1_000)));
+		assert_eq!(timeline.newest_verified_id(), Some(Id(1_000)));
+
+		// Provisional patch on row 50 must not keep row 50 alive after cancel_page.
+		let mut patch = empty_patch(50);
+		patch.content = Patch::Value("edited provisional".into());
+		timeline.patch(patch).unwrap();
+
+		timeline.cancel_page();
+		assert!(!timeline.has_provisional());
+		assert!(timeline.get(Id(50)).is_none());
+		assert!(timeline.get(Id(1_000)).is_some());
+		assert_eq!(timeline.len(), 1);
+		assert_eq!(timeline.bytes(), bytes_before);
+		assert_eq!(timeline.retained_bytes(), retained_before);
+		assert_eq!(timeline.payload_count, 1);
+
+		// Replacing seed_cached_page also cleans up provisional rows when cancelled.
+		timeline.begin_page(false);
+		timeline
+			.seed_cached_page(vec![message(2_000)], true)
+			.unwrap();
+		assert!(timeline.has_provisional());
+		timeline.cancel_page();
+		assert!(!timeline.has_provisional());
+		assert!(timeline.get(Id(2_000)).is_none());
+		assert!(timeline.get(Id(1_000)).is_some());
+		assert_eq!(timeline.bytes(), bytes_before);
 	}
 }

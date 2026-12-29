@@ -147,11 +147,216 @@ pub enum Reconnect {
 	Identify,
 	Stop,
 }
+/// 4015 (unofficial: too many user-account sessions) stops too, since every identify adds one.
 pub fn close_action(code: u16) -> Reconnect {
 	match code {
-		4004 | 4010..=4014 | 1008 | 1009 => Reconnect::Stop,
+		4004 | 4010..=4015 | 1008 | 1009 => Reconnect::Stop,
 		1000 | 1001 | 4003 | 4005 | 4007 | 4009 => Reconnect::Identify,
 		_ => Reconnect::Resume,
+	}
+}
+
+/// Where a failure came from. Only traffic the service sent and this client could not read is
+/// retried with a fresh session; a stop-listed close and this client's own faults are not.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Site {
+	/// This client's inputs, invariants and event sink.
+	#[default]
+	Local,
+	/// No socket reached HELLO within the initial login's attempts.
+	Connect,
+	Hello,
+	Frame,
+	Packet,
+	Opcode(u8),
+	Dispatch(&'static str),
+	Close(u16),
+}
+impl Site {
+	fn recoverable(self) -> bool {
+		!matches!(self, Self::Local | Self::Connect | Self::Close(_))
+	}
+	fn cause(self) -> &'static str {
+		match self {
+			Self::Local => "local input or event sink",
+			Self::Connect => "no connection",
+			Self::Hello => "unsupported hello",
+			Self::Frame => "unreadable frame",
+			Self::Packet => "unreadable packet",
+			Self::Opcode(_) => "unsupported opcode or payload",
+			Self::Dispatch(_) => "unreadable dispatch",
+			Self::Close(_) => "close code",
+		}
+	}
+	fn code(self) -> Option<u16> {
+		match self {
+			Self::Opcode(op) => Some(op.into()),
+			Self::Close(code) => Some(code),
+			_ => None,
+		}
+	}
+	fn dispatch(self) -> &'static str {
+		match self {
+			Self::Dispatch(name) => name,
+			_ => "",
+		}
+	}
+}
+
+/// The site of the step in progress. A mutex only so the session future stays `Send`.
+#[derive(Default)]
+struct SiteCell(Mutex<Site>);
+impl SiteCell {
+	fn set(&self, site: Site) {
+		if let Ok(mut current) = self.0.lock() {
+			*current = site;
+		}
+	}
+	fn get(&self) -> Site {
+		self.0.lock().map_or(Site::Local, |site| *site)
+	}
+}
+
+/// The dispatch name as a constant for reports: handled names only, never wire text.
+fn dispatch_label(name: &str) -> &'static str {
+	const HANDLED: &[&str] = &[
+		"READY",
+		"READY_SUPPLEMENTAL",
+		"RESUMED",
+		"RATE_LIMITED",
+		"GUILD_MEMBERS_CHUNK",
+		"CALL_CREATE",
+		"CALL_UPDATE",
+		"CALL_DELETE",
+		"CHANNEL_INFO",
+		"VOICE_CHANNEL_START_TIME_UPDATE",
+		"VOICE_CHANNEL_STATUS_UPDATE",
+		"VOICE_STATE_UPDATE",
+		"VOICE_SERVER_UPDATE",
+		"STREAM_CREATE",
+		"STREAM_SERVER_UPDATE",
+		"STREAM_UPDATE",
+		"STREAM_DELETE",
+		"THREAD_MEMBER_LIST_UPDATE",
+		"GUILD_MEMBER_LIST_UPDATE",
+		"PRESENCE_UPDATE",
+		"TYPING_START",
+		"CHANNEL_RECIPIENT_ADD",
+		"CHANNEL_RECIPIENT_REMOVE",
+		"USER_NOTE_UPDATE",
+		"RELATIONSHIP_ADD",
+		"RELATIONSHIP_UPDATE",
+		"RELATIONSHIP_REMOVE",
+		"USER_UPDATE",
+		"USER_GUILD_SETTINGS_UPDATE",
+		"SESSIONS_REPLACE",
+		"USER_SETTINGS_PROTO_UPDATE",
+		"INTERACTION_SUCCESS",
+		"INTERACTION_FAILURE",
+		"INTERACTION_MODAL_CREATE",
+		"APPLICATION_COMMAND_AUTOCOMPLETE_RESPONSE",
+		"MESSAGE_CREATE",
+		"MESSAGE_ACK",
+		"PASSIVE_UPDATE_V2",
+		"MESSAGE_POLL_VOTE_ADD",
+		"MESSAGE_POLL_VOTE_REMOVE",
+		"MESSAGE_UPDATE",
+		"MESSAGE_REACTION_ADD",
+		"MESSAGE_REACTION_REMOVE",
+		"MESSAGE_REACTION_REMOVE_ALL",
+		"MESSAGE_REACTION_REMOVE_EMOJI",
+		"MESSAGE_DELETE",
+		"MESSAGE_DELETE_BULK",
+		"CHANNEL_DELETE",
+		"CHANNEL_CREATE",
+		"CHANNEL_UPDATE",
+		"CHANNEL_PINS_UPDATE",
+		"THREAD_CREATE",
+		"THREAD_UPDATE",
+		"THREAD_DELETE",
+		"THREAD_LIST_SYNC",
+		"THREAD_MEMBERS_UPDATE",
+		"GUILD_STICKERS_UPDATE",
+		"GUILD_EMOJIS_UPDATE",
+		"VOICE_CHANNEL_EFFECT_SEND",
+		"GUILD_SOUNDBOARD_SOUND_CREATE",
+		"GUILD_SOUNDBOARD_SOUND_UPDATE",
+		"GUILD_SOUNDBOARD_SOUND_DELETE",
+		"GUILD_SOUNDBOARD_SOUNDS_UPDATE",
+		"GUILD_CREATE",
+		"GUILD_UPDATE",
+		"GUILD_MEMBER_UPDATE",
+		"GUILD_MEMBER_REMOVE",
+		"GUILD_DELETE",
+		"GUILD_ROLE_CREATE",
+		"GUILD_ROLE_UPDATE",
+		"GUILD_ROLE_DELETE",
+		"GUILD_BULK_BAN_UPDATE",
+	];
+	HANDLED
+		.iter()
+		.copied()
+		.find(|known| *known == name)
+		.unwrap_or("other")
+}
+
+/// What the Gateway did about a close or failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+	/// The socket closed and ordinary recovery continues.
+	Reconnecting,
+	/// A fresh session follows after this many seconds.
+	Recovering {
+		wait_secs: u16,
+	},
+	/// The fresh-session budget is spent, so the session ends.
+	BudgetSpent,
+	Stopped,
+}
+
+/// One Gateway close, recovery or stop, for the diagnostics log and report. Fixed vocabulary
+/// only: no identifiers, credentials or remote text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Report {
+	pub cause: &'static str,
+	/// A handled dispatch name or "other"; empty outside a dispatch.
+	pub dispatch: &'static str,
+	/// The close code or opcode, when the cause has one.
+	pub code: Option<u16>,
+	/// Whether this connection had reached READY.
+	pub ready: bool,
+	/// Fresh-session recoveries charged in the current window.
+	pub recoveries: u8,
+	pub action: Action,
+}
+
+/// Fresh sessions allowed after unreadable traffic. A local limit, not a verified service
+/// quota: a decoder that keeps failing must stop instead of identifying in a loop.
+const RECOVERY_WINDOW: Duration = Duration::from_secs(30 * 60);
+#[cfg(not(test))]
+const RECOVERY_WAITS: [Duration; 3] = [
+	Duration::from_secs(30),
+	Duration::from_secs(60),
+	Duration::from_secs(120),
+];
+#[cfg(test)]
+const RECOVERY_WAITS: [Duration; 3] = [Duration::from_millis(20); 3];
+#[derive(Default)]
+struct RecoveryBudget {
+	charged: [Option<Instant>; RECOVERY_WAITS.len()],
+}
+impl RecoveryBudget {
+	/// Charges one recovery and returns its number and wait, or `None` while the window is
+	/// spent. A READY in between does not refund it.
+	fn charge(&mut self, now: Instant) -> Option<(u8, Duration)> {
+		for slot in &mut self.charged {
+			if slot.is_some_and(|at| now.duration_since(at) >= RECOVERY_WINDOW) {
+				*slot = None;
+			}
+		}
+		let used = self.charged.iter().flatten().count();
+		*self.charged.iter_mut().find(|slot| slot.is_none())? = Some(now);
+		Some((used as u8 + 1, RECOVERY_WAITS[used]))
 	}
 }
 pub fn validated_url(value: &str) -> Result<String, Failure> {
@@ -220,17 +425,6 @@ fn reaction_event(
 		channel: target.channel_id,
 		message: target.message_id,
 	})
-}
-
-fn catalog_scope(bytes: &[u8]) -> Option<Id> {
-	#[derive(serde::Deserialize)]
-	struct Scope {
-		guild_id: Id,
-	}
-	decode::<Scope>(bytes)
-		.ok()
-		.map(|s| s.guild_id)
-		.filter(|id| id.0 != 0)
 }
 
 #[derive(Default)]
@@ -1751,7 +1945,7 @@ where
 	A: Fn(ActivityObservation) -> Result<(), Failure> + Sync,
 	F: Fn(Event, u64) -> Result<(), Failure>,
 {
-	run_observed_with_proxy(
+	run_observed_with_proxy_report(
 		secret,
 		initial_url,
 		subscriptions,
@@ -1770,6 +1964,64 @@ where
 		Some(delivery),
 		diagnostics,
 		proxy,
+		&|_| {},
+		emit,
+		#[cfg(test)]
+		None,
+	)
+	.await
+}
+
+/// As `run_with_activity_recovery_diagnostics_sync_proxy_presence`, reporting each Gateway
+/// close, post-READY fresh-session recovery, or stop through `report`.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub async fn run_with_activity_recovery_diagnostics_sync_proxy_presence_report<F, A, R>(
+	secret: Arc<SessionSecret>,
+	initial_url: String,
+	subscriptions: watch::Receiver<Option<MemberSubscription>>,
+	controls: mpsc::Receiver<client_core::voice::Command>,
+	reconnect: Arc<Notify>,
+	activity: (
+		watch::Receiver<Option<discord_protocol::rpc::Activity>>,
+		watch::Receiver<model::OwnPresence>,
+		watch::Receiver<[Option<client_core::member_search::Request>; 2]>,
+		watch::Receiver<Option<discord_protocol::spotify::Activity>>,
+	),
+	presence_ready: Option<PresenceGate>,
+	member_watches: Option<watch::Receiver<Option<MemberWatch>>>,
+	roster: Option<roster::RosterInput>,
+	delivery: watch::Receiver<DeliveryState>,
+	diagnostics: Arc<Mutex<ConnectionDiagnostics>>,
+	proxy: Option<watch::Receiver<Option<discord_api::ApiProxy>>>,
+	observe: A,
+	report: R,
+	emit: F,
+) -> Result<(), Failure>
+where
+	A: Fn(ActivityObservation) -> Result<(), Failure> + Sync,
+	R: Fn(Report) + Sync,
+	F: Fn(Event, u64) -> Result<(), Failure>,
+{
+	run_observed_with_proxy_report(
+		secret,
+		initial_url,
+		subscriptions,
+		controls,
+		Some(ActivityInput {
+			receiver: activity.0,
+			own_presence: activity.1,
+			presence_ready,
+			member_queries: activity.2,
+			member_watches,
+			roster,
+			spotify: activity.3,
+			observe: &observe,
+		}),
+		Some(&reconnect),
+		Some(delivery),
+		diagnostics,
+		proxy,
+		&report,
 		emit,
 		#[cfg(test)]
 		None,
@@ -1869,7 +2121,7 @@ pub(crate) async fn run_observed_with_proxy(
 	secret: Arc<SessionSecret>,
 	initial_url: String,
 	subscriptions: watch::Receiver<Option<MemberSubscription>>,
-	mut voice_controls: mpsc::Receiver<client_core::voice::Command>,
+	voice_controls: mpsc::Receiver<client_core::voice::Command>,
 	activity: Option<ActivityInput<'_>>,
 	reconnect: Option<&Notify>,
 	delivery: Option<watch::Receiver<DeliveryState>>,
@@ -1878,10 +2130,51 @@ pub(crate) async fn run_observed_with_proxy(
 	emit: impl Fn(Event, u64) -> Result<(), Failure>,
 	#[cfg(test)] test_endpoints: Option<(&str, &str)>,
 ) -> Result<(), Failure> {
+	run_observed_with_proxy_report(
+		secret,
+		initial_url,
+		subscriptions,
+		voice_controls,
+		activity,
+		reconnect,
+		delivery,
+		diagnostics,
+		proxy,
+		&|_| {},
+		emit,
+		#[cfg(test)]
+		test_endpoints,
+	)
+	.await
+}
+#[allow(clippy::too_many_arguments)]
+async fn run_observed_with_proxy_report(
+	secret: Arc<SessionSecret>,
+	initial_url: String,
+	subscriptions: watch::Receiver<Option<MemberSubscription>>,
+	mut voice_controls: mpsc::Receiver<client_core::voice::Command>,
+	activity: Option<ActivityInput<'_>>,
+	reconnect: Option<&Notify>,
+	delivery: Option<watch::Receiver<DeliveryState>>,
+	diagnostics: Arc<Mutex<ConnectionDiagnostics>>,
+	proxy: Option<watch::Receiver<Option<discord_api::ApiProxy>>>,
+	report: &(dyn Fn(Report) + Sync),
+	emit: impl Fn(Event, u64) -> Result<(), Failure>,
+	#[cfg(test)] test_endpoints: Option<(&str, &str)>,
+) -> Result<(), Failure> {
 	let limits = Arc::new(Mutex::new(outgoing::Cooldowns::default()));
+	let site = SiteCell::default();
+	let sink_failed = std::sync::atomic::AtomicBool::new(false);
+	let emit = |event, epoch| {
+		emit(event, epoch)
+			.inspect_err(|_| sink_failed.store(true, std::sync::atomic::Ordering::Relaxed))
+	};
+	let mut established = false;
+	let mut budget = RecoveryBudget::default();
 	let mut recovering = false;
 	let mut recovery_attempt = 0;
 	let result = loop {
+		site.set(Site::Local);
 		let started = Instant::now();
 		let epoch = delivery.as_ref().map_or(0, |d| d.borrow().generation);
 		let result = run_observed_inner(
@@ -1896,6 +2189,9 @@ pub(crate) async fn run_observed_with_proxy(
 			proxy.clone(),
 			limits.clone(),
 			recovering,
+			&mut established,
+			&site,
+			report,
 			|event| emit(event, epoch),
 			#[cfg(test)]
 			test_endpoints,
@@ -1903,7 +2199,66 @@ pub(crate) async fn run_observed_with_proxy(
 		.await;
 		let permission_refresh = result == Err(Failure::ProtocolAt(PERMISSION_REFRESH));
 		if result != Err(Failure::Busy) && !permission_refresh {
-			break result;
+			match result {
+				Ok(()) => break Ok(()),
+				Err(failure) => {
+					let failed_site = site.get();
+					let outcome = Report {
+						cause: failed_site.cause(),
+						dispatch: failed_site.dispatch(),
+						code: failed_site.code(),
+						ready: established,
+						recoveries: 0,
+						action: Action::Stopped,
+					};
+					if !established
+						|| !failed_site.recoverable()
+						|| sink_failed.load(std::sync::atomic::Ordering::Relaxed)
+						|| !matches!(failure, Failure::Protocol | Failure::ProtocolAt(_))
+					{
+						report(outcome);
+						break Err(failure);
+					}
+					let Some((recoveries, wait)) = budget.charge(Instant::now()) else {
+						report(Report {
+							recoveries: RECOVERY_WAITS.len() as u8,
+							action: Action::BudgetSpent,
+							..outcome
+						});
+						break Err(failure);
+					};
+					report(Report {
+						recoveries,
+						action: Action::Recovering {
+							wait_secs: wait.as_secs() as u16,
+						},
+						..outcome
+					});
+					if let Ok(mut history) = diagnostics.lock() {
+						history.record(ConnectionReason::Protocol, failed_site.code(), 0, (0, 0));
+					}
+					let epoch = delivery.as_ref().map_or(0, |d| d.borrow().generation);
+					loop {
+						match emit(Event::Disconnected, epoch) {
+							Ok(()) => break,
+							Err(Failure::Busy) => sleep(Duration::from_millis(250)).await,
+							Err(err) => return Err(err),
+						}
+					}
+					let wait =
+						sleep(wait + Duration::from_millis(jitter_ms(wait.as_millis() as u64 / 6)));
+					tokio::pin!(wait);
+					let mut controls_open = true;
+					loop {
+						tokio::select! {
+							() = &mut wait => break,
+							control = voice_controls.recv(), if controls_open => controls_open = control.is_some(),
+						}
+					}
+					recovering = true;
+					continue;
+				}
+			}
 		}
 		if let Ok(mut history) = diagnostics.lock() {
 			history.record(
@@ -2028,6 +2383,9 @@ async fn run_observed_inner(
 	mut proxy: Option<watch::Receiver<Option<discord_api::ApiProxy>>>,
 	limits: Arc<Mutex<outgoing::Cooldowns>>,
 	recovering: bool,
+	established: &mut bool,
+	site: &SiteCell,
+	report: &(dyn Fn(Report) + Sync),
 	emit: impl Fn(Event) -> Result<(), Failure>,
 	#[cfg(test)] test_endpoints: Option<(&str, &str)>,
 ) -> Result<(), Failure> {
@@ -2305,6 +2663,7 @@ async fn run_observed_inner(
 		}
 		if let Ok(Ok(Frame::Close(close))) = &hello {
 			let code = close.as_ref().map_or(1006, |f| u16::from(f.code));
+			site.set(Site::Close(code));
 			record(
 				if code == 4008 {
 					ConnectionReason::RateLimited
@@ -2340,6 +2699,7 @@ async fn run_observed_inner(
 			attempt = next_attempt(attempt, None);
 			continue;
 		};
+		site.set(Site::Hello);
 		let packet: BorrowedGatewayPacket<'_> =
 			decode_gateway_borrowed(text.as_bytes()).map_err(|_| Failure::Protocol)?;
 		if packet.op != 10 {
@@ -2349,6 +2709,7 @@ async fn run_observed_inner(
 		if !(1000..=120_000).contains(&hello.heartbeat_interval) {
 			return Err(Failure::Protocol);
 		}
+		site.set(Site::Local);
 		let hello_at = Instant::now();
 		if state.session.is_none()
 			&& let Some(mut gate) = presence_ready.take()
@@ -2483,6 +2844,8 @@ async fn run_observed_inner(
 		let mut member_ticket = 0;
 		outgoing_activity.reconnect();
 		loop {
+			site.set(Site::Local);
+			roster_worker.flush_stalled();
 			if delivery.as_ref().is_some_and(|d| {
 				let state = *d.borrow();
 				state.blocked || state.generation != delivery_epoch
@@ -2817,9 +3180,14 @@ async fn run_observed_inner(
 						calls.rollback_command(command);
 						break;
 					}
-					if let Some(packet)=packet && !matches!(timeout(Duration::from_secs(5),writer.send(packet)).await,Ok(Ok(()))) {
-						calls.rollback_command(command);
-						break;
+					if let Some(packet)=packet {
+						if !matches!(timeout(Duration::from_secs(5),writer.send(packet)).await,Ok(Ok(()))) {
+							calls.rollback_command(command);
+							break;
+						}
+						if matches!(command,client_core::voice::Command::StopWatching{..}) {
+							calls.watch_stop_sent();
+						}
 					}
 					if let Some(channel)=connect && let Some(packet)=calls.channel_info_packet(channel)
 						&& !matches!(timeout(Duration::from_secs(5),writer.send(packet)).await,Ok(Ok(()))) {break;}
@@ -2840,6 +3208,9 @@ async fn run_observed_inner(
 					writer.clear_roster();
 					let request = if roster_open { roster_input.as_mut().and_then(|input| *input.receive.borrow_and_update()) } else { None };
 					roster_worker.update(request);
+				}
+				() = roster_worker.wait_for_space(), if roster_worker.is_stalled() => {
+					roster_worker.flush_stalled();
 				}
 				_ = tokio::time::sleep_until(roster_retry_at.unwrap_or_else(Instant::now)), if roster_worker.pending() && ready_at.is_some() && writer.optional_capacity(1) => {
 					let current = roster_input
@@ -2981,19 +3352,14 @@ async fn run_observed_inner(
 					}
 				}
 				frame = async {match pending_frame.take() {Some(frame)=>frame,None=>incoming.next().await}} => {
+					site.set(Site::Frame);
 					let frame = match frame {
 						Some(Ok(frame)) => match compression.frame(frame) {
 							Ok(Some(frame)) => Some(Ok(frame)),
 							Ok(None) => continue,
 							Err(failure) => {
-								if ready_at.is_none() {
-									return Err(failure);
-								}
-								// Recover from a corrupt or desynchronized zlib stream during a live
-								// session by reconnecting rather than permanently terminating auth.
 								record(ConnectionReason::Protocol, None, attempt, writer.occupancy());
-								state.failed();
-								break;
+								return Err(failure);
 							}
 						},
 						Some(Err(error)) => {
@@ -3014,7 +3380,13 @@ async fn run_observed_inner(
 					};
 					match frame {
 						Some(Ok(Frame::Text(text))) => {
+							site.set(Site::Packet);
 							let packet: BorrowedGatewayPacket<'_> = decode_gateway_borrowed(text.as_bytes()).map_err(|_| diagnosed(emit, Failure::Protocol, diagnose_packet(text.as_bytes())))?;
+							site.set(if packet.op == 0 {
+								Site::Dispatch(dispatch_label(packet.t.as_deref().unwrap_or("")))
+							} else {
+								Site::Opcode(packet.op)
+							});
 							// Every dispatch shares one monotonic replay cursor. READY starts a new session.
 							if packet.op == 0 && packet.t.as_deref()!=Some("READY")
 								&& packet.s.zip(state.sequence).is_some_and(|(next,last)|next<=last) {continue;}
@@ -3056,6 +3428,7 @@ async fn run_observed_inner(
 									"READY" => {
 										direct_presence=presence::Pending::default();
 										replayed_presence.clear();
+										retired_lists.clear();
 										active_members=None;members_deadline=None;sent_members = !subscriptions_open;
 										let envelope = ready::decode(packet.d.get().as_bytes()).map_err(|_| diagnosed(emit, Failure::ProtocolAt("Gateway login: invalid READY identity or relationships"), ready::diagnose(packet.d.get().as_bytes())))?;
 										if envelope.user.bot { return Err(Failure::InvalidCredential); }
@@ -3080,14 +3453,15 @@ async fn run_observed_inner(
 										calls.remember_users(std::mem::take(&mut ready.users));
 										known_guilds=channel_events::ready_calls(&ready,&mut calls)?;
 										let mut participants = Vec::new();
-										let mut roster_bytes = 0;
+										let mut roster_bytes = 0usize;
 										for guild in &mut ready.guilds {
 											if guild.voice_states.is_empty() { continue; }
-											if let Event::Voice(client_core::voice::Event::Snapshot { participants: mut rows, .. }) = calls.snapshot(guild, false)? {
-												roster_bytes += rows.iter().map(client_core::voice::RosterEntry::bytes).sum::<usize>();
-												if participants.len() + rows.len() > client_core::voice::MAX_ROSTER { return Err(Failure::CapacityAt("Voice roster participant limit exceeded")); }
-												if roster_bytes > client_core::voice::MAX_ROSTER_BYTES { return Err(Failure::CapacityAt("Voice roster byte limit exceeded")); }
-												participants.append(&mut rows);
+											if let Event::Voice(client_core::voice::Event::Snapshot { participants: rows, .. }) = calls.snapshot(guild, false) {
+												for row in rows {
+													if participants.len() == client_core::voice::MAX_ROSTER || roster_bytes.saturating_add(row.bytes()) > client_core::voice::MAX_ROSTER_BYTES { break; }
+													roster_bytes += row.bytes();
+													participants.push(row);
+												}
 											}
 										}
 										let mut message_requests = Vec::new();
@@ -3165,6 +3539,7 @@ async fn run_observed_inner(
 										// A new session does not replay settings changed while disconnected.
 										if was_ready { emit(Event::AccountSettings { status: true, folders: true })?; }
 										was_ready = true;
+										*established = true;
 										immediate_reconnect_used=false;
 										emit(Event::Onboarding(client_core::onboarding::Event::Gates { snapshot: true, gates }))?;
 
@@ -3227,18 +3602,19 @@ async fn run_observed_inner(
 
 										if extra.guilds.len() > MAX_NAV || extra.merged_members.len() > MAX_NAV { return Err(Failure::CapacityAt("Supplemental login exceeds 131,072 server groups; connection stopped")); }
 										let mut participants = Vec::new();
-										let mut roster_bytes = 0;
+										let mut roster_bytes = 0usize;
 										for (index, guild) in extra.guilds.iter_mut().enumerate() {
 											if let Some(members) = extra.merged_members.get_mut(index) { guild.members.append(members); }
-											if let Event::Voice(client_core::voice::Event::Snapshot { participants: mut rows, .. }) = calls.snapshot(guild, true)? {
-												roster_bytes += rows.iter().map(client_core::voice::RosterEntry::bytes).sum::<usize>();
-												if participants.len() + rows.len() > client_core::voice::MAX_ROSTER { return Err(Failure::CapacityAt("Voice roster participant limit exceeded")); }
-												if roster_bytes > client_core::voice::MAX_ROSTER_BYTES { return Err(Failure::CapacityAt("Voice roster byte limit exceeded")); }
-												participants.append(&mut rows);
+											if let Event::Voice(client_core::voice::Event::Snapshot { participants: rows, .. }) = calls.snapshot(guild, true) {
+												for row in rows {
+													if participants.len() == client_core::voice::MAX_ROSTER || roster_bytes.saturating_add(row.bytes()) > client_core::voice::MAX_ROSTER_BYTES { break; }
+													roster_bytes += row.bytes();
+													participants.push(row);
+												}
 											}
 										}
 										if !participants.is_empty() { emit(Event::Voice(client_core::voice::Event::Snapshot { partial: true, guild: None, participants }))?; }
-										calls.users.clear();
+										// Keep bounded `calls.users` across lazy `GUILD_CREATE` arrival so voice states keep user lookup.
 									}
 									"RESUMED" => {
 										record(ConnectionReason::Resumed,None,attempt,writer.occupancy()); emit(Event::Interaction(client_core::interactions::Event::Session(state.session.clone().ok_or(Failure::Protocol)?)))?; emit(Event::Resumed)?; state.failures = 0;
@@ -3414,7 +3790,7 @@ async fn run_observed_inner(
 										if frecency.as_ref().map_or(true, |touched| touched.reactions) {
 											emit(Event::ReactionPreferencesChanged)?;
 										}
-										if frecency.is_ok_and(|touched| touched.favorites) {
+										if frecency.as_ref().map_or(true, |touched| touched.favorites) {
 											emit(Event::GifFavoritesChanged)?;
 										}
 										if let Some(touched) = discord_protocol::settings_update::decode(packet.d.get().as_bytes()).unwrap_or(Some(discord_protocol::settings_update::Touched { status: true, folders: true }))
@@ -3425,23 +3801,16 @@ async fn run_observed_inner(
 									}
 									"INTERACTION_SUCCESS" | "INTERACTION_FAILURE" | "INTERACTION_MODAL_CREATE" | "APPLICATION_COMMAND_AUTOCOMPLETE_RESPONSE" => { if let Some(event) = interactions::event(packet.t.as_deref().unwrap_or_default(),packet.d.get().as_bytes())? { emit(event)?; } },
 									"MESSAGE_CREATE" => {
-										match decode::<MessageDto>(packet.d.get().as_bytes()) {
-											Ok(dto) => {
-												let message = dto.into_model();
-												if message.ephemeral { emit(Event::Interaction(client_core::interactions::Event::Ephemeral(Box::new(message))))?; }
-												else { emit(Event::Message(message))?; }
-											}
-											Err(_) => gateway_diagnostics.record("skipped unsupported MESSAGE_CREATE payload"),
-										}
+										let message = discord_protocol::history::message(packet.d.get().as_bytes()).map_err(|_| Failure::ProtocolAt("Gateway message payload could not be decoded"))?;
+										if message.ephemeral { emit(Event::Interaction(client_core::interactions::Event::Ephemeral(Box::new(message))))?; }
+										else { emit(Event::Message(message))?; }
 									},
 									"MESSAGE_ACK" => {
-										match decode::<read_state::Ack>(packet.d.get().as_bytes()) {
-											Ok(ack) => emit(Event::ReadState(client_core::read_state::Event::Ack{channel:ack.channel_id,message:ack.message_id,manual:ack.manual,mention_count:ack.mention_count,version:ack.version}))?,
-											Err(_) => gateway_diagnostics.record("skipped unsupported MESSAGE_ACK payload"),
-										}
+										let ack: read_state::Ack = decode(packet.d.get().as_bytes()).map_err(|_| Failure::ProtocolAt("Gateway message ack payload could not be decoded"))?;
+										emit(Event::ReadState(client_core::read_state::Event::Ack{channel:ack.channel_id,message:ack.message_id,manual:ack.manual,mention_count:ack.mention_count,version:ack.version}))?;
 									}
 									"PASSIVE_UPDATE_V2" => {
-										let envelope = ready::passive(packet.d.get().as_bytes()).map_err(|_|Failure::Protocol)?;
+										let mut envelope = ready::passive(packet.d.get().as_bytes()).map_err(|_| Failure::ProtocolAt("Gateway passive update payload could not be decoded"))?;
 										if let Some(owner)=owner_id && let Some((guild,roles,timeout_until))=envelope.permissions(owner).map_err(|_|Failure::ProtocolAt(PERMISSION_REFRESH))? {
 											emit(Event::Permissions(client_core::permissions::Event::Member {guild,roles,timeout_until}))?;
 										}
@@ -3449,18 +3818,17 @@ async fn run_observed_inner(
 											if let Some(active) = &mut active_members { active.identity(&update); }
 											emit(Event::MemberIdentity(Box::new(update)))?;
 										}
-										if let Ok(mut update) = envelope.voice() {
-											let latest = std::mem::take(&mut update.updated_channels);
-											match calls.passive(update, owner_id, &emit) {
+										let latest = envelope.take_updated_channels();
+										emit(Event::ReadState(client_core::read_state::Event::Latest(latest.into_iter().map(|c|(c.id,c.last_message_id)).collect())))?;
+										match envelope.voice() {
+											Ok(update) => match calls.passive(update, owner_id, &emit) {
 												Ok(()) => {}
 												Err(failure @ (Failure::Busy | Failure::Expired | Failure::Challenged | Failure::InvalidCredential)) => {
 													return Err(failure);
 												}
 												Err(_) => gateway_diagnostics.record("skipped unsupported PASSIVE_UPDATE_V2 voice block"),
-											}
-											emit(Event::ReadState(client_core::read_state::Event::Latest(latest.into_iter().map(|c|(c.id,c.last_message_id)).collect())))?;
-										} else {
-											gateway_diagnostics.record("skipped partial PASSIVE_UPDATE_V2 voice/channel block");
+											},
+											Err(_) => gateway_diagnostics.record("skipped partial PASSIVE_UPDATE_V2 voice block"),
 										}
 									}
 									"MESSAGE_POLL_VOTE_ADD" | "MESSAGE_POLL_VOTE_REMOVE" => {
@@ -3474,10 +3842,8 @@ async fn run_observed_inner(
 										}
 									}
 									"MESSAGE_UPDATE" => {
-										match decode::<PatchDto>(packet.d.get().as_bytes()) {
-											Ok(patch) => emit(Event::Patch(patch.into_model()))?,
-											Err(_) => gateway_diagnostics.record("skipped unsupported MESSAGE_UPDATE payload"),
-										}
+										let patch = discord_protocol::history::patch(packet.d.get().as_bytes()).map_err(|_| Failure::ProtocolAt("Gateway message update payload could not be decoded"))?;
+										emit(Event::Patch(patch))?;
 									}
 									"MESSAGE_REACTION_ADD" | "MESSAGE_REACTION_REMOVE" | "MESSAGE_REACTION_REMOVE_ALL" | "MESSAGE_REACTION_REMOVE_EMOJI" => {
 										if let Ok(event) = reaction_event(packet.t.as_deref().unwrap_or(""), packet.d.get().as_bytes(), packet.s.is_some()) {
@@ -3488,18 +3854,15 @@ async fn run_observed_inner(
 									}
 									"RECENT_MENTION_DELETE" | "SAVED_MESSAGE_CREATE" | "SAVED_MESSAGE_UPDATE" | "SAVED_MESSAGE_DELETE" => { emit(Event::InboxInvalidated)?; }
 									"MESSAGE_DELETE" => {
-										if let Ok(d) = decode::<Deleted>(packet.d.get().as_bytes()) {
-											emit(Event::Delete { channel:d.channel_id, id:d.id })?;
-										} else {
-											gateway_diagnostics.record("skipped unsupported MESSAGE_DELETE payload");
-										}
+										let d: Deleted = decode(packet.d.get().as_bytes()).map_err(|_| Failure::ProtocolAt("Gateway message delete payload could not be decoded"))?;
+										emit(Event::Delete { channel:d.channel_id, id:d.id })?;
 									}
 									"MESSAGE_DELETE_BULK" => {
-										if let Ok(d) = decode::<BulkDeleted>(packet.d.get().as_bytes()) && d.ids.len() <= 100 {
-											emit(Event::DeleteBulk { channel:d.channel_id, ids: d.ids })?;
-										} else {
-											gateway_diagnostics.record("skipped unsupported MESSAGE_DELETE_BULK payload");
+										let d: BulkDeleted = decode(packet.d.get().as_bytes()).map_err(|_| Failure::ProtocolAt("Gateway bulk delete payload could not be decoded"))?;
+										if d.ids.len() > 100 {
+											return Err(Failure::ProtocolAt("Gateway bulk delete payload could not be decoded"));
 										}
+										emit(Event::DeleteBulk { channel:d.channel_id, ids: d.ids })?;
 									}
 									// Only the auth-session hash changed; revocation arrives as HTTP 401 or close 4004.
 									"AUTH_SESSION_CHANGE" => {}
@@ -3541,11 +3904,11 @@ async fn run_observed_inner(
 									"GUILD_STICKERS_UPDATE" => {
 										let update=decode::<discord_protocol::stickers::GuildStickersUpdate>(packet.d.get().as_bytes()).and_then(|u|discord_protocol::stickers::guild_catalog(u.stickers.0,u.guild_id).map(|stickers|(u.guild_id,stickers)));
 										if let Ok((guild,stickers))=update {emit(Event::GuildStickers{guild,stickers})?;}
-										else {if let Some(guild)=catalog_scope(packet.d.get().as_bytes()){emit(Event::GuildStickers{guild,stickers:Vec::new()})?;}gateway_diagnostics.record("sticker catalog unavailable; invalidated");}
+										else {gateway_diagnostics.record("skipped unsupported sticker catalog update; kept existing cache");}
 									}
 									"GUILD_EMOJIS_UPDATE" => {
 										if let Ok(update)=decode::<GuildEmojisUpdate>(packet.d.get().as_bytes()) {emit(Event::GuildEmojis { guild:update.guild_id,emojis:update.emojis.0})?;}
-										else {if let Some(guild)=catalog_scope(packet.d.get().as_bytes()){emit(Event::GuildEmojis{guild,emojis:Vec::new()})?;}gateway_diagnostics.record("emoji catalog unavailable; invalidated");}
+										else {gateway_diagnostics.record("skipped unsupported emoji catalog update; kept existing cache");}
 									}
 									// Best-effort playback metadata: an unsupported effect never ends the session.
 									"VOICE_CHANNEL_EFFECT_SEND" => {
@@ -3561,7 +3924,7 @@ async fn run_observed_inner(
 									"GUILD_CREATE" => {
 										member_diagnostics.record("guild refresh received");
 										let permissions=owner_id.map(|owner|permissions::guild(packet.d.get().as_bytes(),owner)).transpose().map_err(|_|Failure::ProtocolAt(PERMISSION_REFRESH))?;
-										let mut guild: GuildDto = decode(packet.d.get().as_bytes()).map_err(|_| Failure::ProtocolAt("Gateway guild refresh: unsupported guild payload"))?;
+										let mut guild: GuildDto = decode_gateway(packet.d.get().as_bytes()).map_err(|_| Failure::ProtocolAt("Gateway guild refresh: unsupported guild payload"))?;
 										let display = guild.display_patch();
 										if guild.channels.len() + calls.allowed.len() > MAX_NAV { return Err(Failure::Capacity); }
 										if !known_guilds.contains(&guild.id) {
@@ -3598,11 +3961,7 @@ async fn run_observed_inner(
 											}
 											emit(event)?;
 										}
-										if let Ok(snapshot) = calls.snapshot(&mut guild, false) {
-											emit(snapshot)?;
-										} else {
-											gateway_diagnostics.record("skipped unsupported GUILD_CREATE voice snapshot");
-										}
+										emit(calls.snapshot(&mut guild, false))?;
 										if let Some(stickers) = guild.stickers {
 											if let Ok(stickers) = discord_protocol::stickers::guild_catalog(stickers.0, guild.id) {
 												emit(Event::GuildStickers { guild: guild.id, stickers })?;
@@ -3683,9 +4042,18 @@ async fn run_observed_inner(
 						}
 						Some(Ok(Frame::Close(close))) => {
 							let code = close.map_or(1006, |f| u16::from(f.code));
+							site.set(Site::Close(code));
 							record(if code==4008 {ConnectionReason::RateLimited}else{ConnectionReason::ServerClose},Some(code),attempt,writer.occupancy());
 							if code==4008 {limits.lock().map_err(|_|Failure::Network)?.connection_until=Some(Instant::now()+Duration::from_secs(60));}
 							state.close(code)?;
+							report(Report {
+								cause: Site::Close(code).cause(),
+								dispatch: "",
+								code: Some(code),
+								ready: was_ready,
+								recoveries: 0,
+								action: Action::Reconnecting,
+							});
 							break;
 						}
 						Some(Ok(Frame::Ping(_))) => {
@@ -3720,6 +4088,7 @@ async fn run_observed_inner(
 			attempt = next_attempt(attempt, ready_at.map(|ready| ready.elapsed()));
 		}
 	}
+	site.set(Site::Connect);
 	if let Some(detail) = last_dial_detail {
 		return Err(diagnosed(emit, Failure::Network, detail));
 	}
@@ -3860,6 +4229,7 @@ mod tests {
 		}
 		assert_eq!(close_action(1006), Reconnect::Resume);
 		assert_eq!(close_action(4004), Reconnect::Stop);
+		assert_eq!(close_action(4015), Reconnect::Stop);
 	}
 	#[test]
 	fn notification_settings_forward_explicit_mention_suppression() {
@@ -4105,7 +4475,8 @@ mod tests {
 			};
 			let ((), result) = tokio::join!(server, client);
 			assert_eq!(result, Err(Failure::Expired));
-			assert_eq!(*favorites_changed.lock().unwrap(), 2);
+			// `"agA="`, malformed `"!"` (defaults to invalidation), and full reset `""`.
+			assert_eq!(*favorites_changed.lock().unwrap(), 3);
 		})
 		.await
 		.unwrap();
@@ -4983,11 +5354,12 @@ mod tests {
             let (result,())=tokio::join!(client,server);
             assert_eq!(result,Err(Failure::Expired));
             let state=state.into_inner().unwrap();
-            assert_eq!(state.channels.len(),1);
-            assert_eq!(state.channels[0].id,Id(4));
-            assert_eq!(state.channels[0].parent_id,None);
-            assert_eq!(state.channels[0].position,0);
-            assert_eq!(state.channels[0].name,"Synthetic channel");
+            assert_eq!(state.channels.len(),2);
+            let channel = state.channels.iter().find(|c| c.id == Id(4)).unwrap();
+            assert_eq!(channel.parent_id,None);
+            assert_eq!(channel.position,0);
+            assert_eq!(channel.name,"Synthetic channel");
+            assert!(state.channels.iter().any(|c| c.id == Id(7)));
             assert_eq!(state.read_marker(Id(4)),Some(Some(Id(8))));
             assert_eq!(state.unread(Id(4)),Some(true));
             assert_eq!(permission_changes.load(std::sync::atomic::Ordering::Relaxed),11);
@@ -6764,65 +7136,69 @@ mod member_tests {
 		let observed_notes = Arc::new(Mutex::new(Vec::new()));
 		let observed_clone = observed_notes.clone();
 		let server = async move {
-			let (stream, _) = listener.accept().await.unwrap();
-			let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
-			socket
-				.send(Frame::Text(
-					serde_json::json!({"op":10,"d":{"heartbeat_interval":60000}})
+			for attempt in 0..=RECOVERY_WAITS.len() {
+				let (stream, _) = listener.accept().await.unwrap();
+				let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+				socket
+					.send(Frame::Text(
+						serde_json::json!({"op":10,"d":{"heartbeat_interval":60000}})
+							.to_string()
+							.into(),
+					))
+					.await
+					.unwrap();
+				let _ = socket.next().await.unwrap().unwrap();
+				socket
+					.send(Frame::Text(
+						serde_json::json!({
+							"op": 0,
+							"t": "READY",
+							"s": 1,
+							"d": {
+								"user": {"id": "1", "username": "Synthetic"},
+								"session_id": "synthetic-note-session",
+								"resume_gateway_url": "wss://gateway.discord.gg/",
+								"users": [],
+								"guilds": [],
+								"private_channels": []
+							}
+						})
 						.to_string()
 						.into(),
-				))
-				.await
-				.unwrap();
-			let _ = socket.next().await.unwrap().unwrap();
-			socket
-				.send(Frame::Text(
-					serde_json::json!({
-						"op": 0,
-						"t": "READY",
-						"s": 1,
-						"d": {
-							"user": {"id": "1", "username": "Synthetic"},
-							"session_id": "synthetic-note-session",
-							"resume_gateway_url": "wss://gateway.discord.gg/",
-							"users": [],
-							"guilds": [],
-							"private_channels": []
-						}
-					})
-					.to_string()
-					.into(),
-				))
-				.await
-				.unwrap();
-			let long_note = format!("hello\r\nworld\u{0000}{}", "🌙".repeat(80));
-			socket
-				.send(Frame::Text(
-					serde_json::json!({
-						"op": 0,
-						"t": "USER_NOTE_UPDATE",
-						"s": 2,
-						"d": {"id": "42", "note": long_note}
-					})
-					.to_string()
-					.into(),
-				))
-				.await
-				.unwrap();
-			socket
-				.send(Frame::Text(
-					serde_json::json!({
-						"op": 0,
-						"t": "USER_NOTE_UPDATE",
-						"s": 3,
-						"d": {"id": "0", "note": "invalid"}
-					})
-					.to_string()
-					.into(),
-				))
-				.await
-				.unwrap();
-			while socket.next().await.is_some() {}
+					))
+					.await
+					.unwrap();
+				if attempt == 0 {
+					let long_note = format!("hello\r\nworld\u{0000}{}", "🌙".repeat(80));
+					socket
+						.send(Frame::Text(
+							serde_json::json!({
+								"op": 0,
+								"t": "USER_NOTE_UPDATE",
+								"s": 2,
+								"d": {"id": "42", "note": long_note}
+							})
+							.to_string()
+							.into(),
+						))
+						.await
+						.unwrap();
+				}
+				socket
+					.send(Frame::Text(
+						serde_json::json!({
+							"op": 0,
+							"t": "USER_NOTE_UPDATE",
+							"s": if attempt == 0 { 3 } else { 2 },
+							"d": {"id": "0", "note": "invalid"}
+						})
+						.to_string()
+						.into(),
+					))
+					.await
+					.unwrap();
+				while socket.next().await.is_some() {}
+			}
 		};
 		let client = run_inner(
 			Arc::new(SessionSecret::from_owner_input("synthetic-note-secret".into()).unwrap()),

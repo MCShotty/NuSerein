@@ -107,8 +107,10 @@ impl State {
 			let id = message?;
 			let source = self.timeline.get(id)?;
 			let poll = source.poll.as_ref()?;
-			let connected =
-				self.demo || (self.auth == AuthState::Authenticated && self.gateway_connected);
+			let connected = self.demo
+				|| (self.auth == AuthState::Authenticated
+					&& self.gateway_connected
+					&& self.freshness == Freshness::Fresh);
 			if !connected
 				|| source.channel != channel
 				|| !self.can_read_history(channel)
@@ -303,9 +305,15 @@ impl State {
 					return Ok(());
 				}
 				match result {
-					Ok(mut users) => {
-						let full_page = users.len() >= MAX_VOTERS;
-						users.truncate(MAX_VOTERS);
+					Ok(users) => {
+						if users.len() > MAX_VOTERS || users.iter().any(|user| user.id.0 == 0) {
+							if let Some(roster) = self.polls.voters.as_mut() {
+								roster.loading = false;
+								roster.error = Some(Failure::Protocol.label());
+							}
+							return Ok(());
+						}
+						let full_page = users.len() == MAX_VOTERS;
 						if let Some(roster) = self.polls.voters.as_mut() {
 							roster.loading = false;
 							roster.error = None;
@@ -598,8 +606,8 @@ mod tests {
 			})
 			.unwrap();
 		assert!(state.polls.voters.as_ref().is_some_and(|v| v.loading));
-		// Valid response truncates at MAX_VOTERS.
-		let oversized: Vec<_> = (0..120)
+		// Full page succeeds at MAX_VOTERS.
+		let full_page: Vec<_> = (0..MAX_VOTERS as u64)
 			.map(|i| {
 				let mut u = state.user.clone().unwrap();
 				u.id = Id(100 + i);
@@ -612,11 +620,81 @@ mod tests {
 				message: Id(50),
 				answer: 1,
 				request: req.request,
-				result: Ok(oversized),
+				result: Ok(full_page),
 			})
 			.unwrap();
 		let roster = state.polls.voters.as_ref().expect("voters roster");
 		assert!(!roster.loading);
 		assert_eq!(roster.users.len(), MAX_VOTERS);
+	}
+
+	#[test]
+	fn a_malformed_voter_page_fails_only_its_own_list() {
+		let message = crate::tests::message(10);
+		let (channel, id) = (message.channel, message.id);
+		let user = |id| model::User {
+			id: Id(id),
+			..message.author.clone()
+		};
+		for users in [
+			(1..=(MAX_VOTERS as u64 + 1)).map(user).collect::<Vec<_>>(),
+			vec![user(0)],
+		] {
+			let mut state = State {
+				selected: Some(channel),
+				gateway_connected: true,
+				auth: AuthState::Authenticated,
+				freshness: Freshness::Fresh,
+				channels: vec![model::Channel {
+					nsfw: false,
+					last_pin_timestamp: None,
+					topic: None,
+					rate_limit_per_user: 0,
+					user_limit: 0,
+					id: channel,
+					guild: None,
+					kind: 1,
+					name: "Synthetic DM".into(),
+					parent_id: None,
+					position: 0,
+					recipients: vec![],
+					last_message: None,
+					icon: None,
+					member_list_id: None,
+					tags: None,
+					message_count: None,
+				}],
+				..State::default()
+			};
+			state
+				.timeline
+				.insert(message.clone(), false, false)
+				.unwrap();
+			state.polls.voters = Some(Voters {
+				channel,
+				message: id,
+				answer: 1,
+				users: vec![],
+				loading: true,
+				exhausted: false,
+				error: None,
+				bytes: 0,
+				request: 1,
+			});
+			state.apply(crate::Envelope {
+				generation: state.generation,
+				event: crate::Event::Polls(Event::Voters {
+					channel,
+					message: id,
+					answer: 1,
+					request: 1,
+					result: Ok(users),
+				}),
+			});
+			assert!(state.timeline.get(id).is_some());
+			assert_eq!(state.freshness, Freshness::Fresh);
+			let voters = state.polls.voters.as_ref().unwrap();
+			assert!(voters.error.is_some() && voters.users.is_empty() && !voters.loading);
+		}
 	}
 }

@@ -21,6 +21,7 @@ const CHUNK_BYTES: usize = 4 * 1024 * 1024;
 const MAX_MEMBERS: usize = 250_000;
 const MAX_CHUNKS: usize = MAX_MEMBERS;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const BACKPRESSURE_TIMEOUT: Duration = Duration::from_secs(30);
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,24 +84,38 @@ struct Queue {
 	terminal: Option<Event>,
 }
 
+enum PushOutcome {
+	Pushed,
+	Full(Event),
+	Closed,
+}
+
 pub struct RosterHandle {
 	send: watch::Sender<Option<Request>>,
 	queue: Arc<Mutex<Queue>>,
+	drained: Arc<tokio::sync::Notify>,
 }
 #[derive(Clone)]
 pub struct RosterInput {
 	pub(super) receive: watch::Receiver<Option<Request>>,
 	queue: Arc<Mutex<Queue>>,
+	drained: Arc<tokio::sync::Notify>,
 }
 pub fn channel() -> (RosterHandle, RosterInput) {
 	let (send, receive) = watch::channel(None);
 	let queue = Arc::new(Mutex::new(Queue::default()));
+	let drained = Arc::new(tokio::sync::Notify::new());
 	(
 		RosterHandle {
 			send,
 			queue: queue.clone(),
+			drained: drained.clone(),
 		},
-		RosterInput { receive, queue },
+		RosterInput {
+			receive,
+			queue,
+			drained,
+		},
 	)
 }
 impl RosterHandle {
@@ -124,7 +139,9 @@ impl RosterHandle {
 			request: Some(request),
 			..Queue::default()
 		};
+		drop(queue);
 		self.send.send_replace(Some(request));
+		self.drained.notify_waiters();
 		Ok(())
 	}
 	pub fn cancel(&self) {
@@ -132,19 +149,27 @@ impl RosterHandle {
 		if let Ok(mut queue) = self.queue.lock() {
 			*queue = Queue::default();
 		}
+		self.drained.notify_waiters();
 	}
 	pub fn try_recv(&self) -> Option<Event> {
-		let mut queue = self.queue.lock().ok()?;
-		if let Some(event) = queue.rows.pop_front() {
-			queue.bytes = queue.bytes.saturating_sub(event.bytes());
-			return Some(event);
+		let result = {
+			let mut queue = self.queue.lock().ok()?;
+			if let Some(event) = queue.rows.pop_front() {
+				queue.bytes = queue.bytes.saturating_sub(event.bytes());
+				Some(event)
+			} else {
+				let terminal = queue.terminal.take();
+				if let Some(terminal) = &terminal {
+					queue.bytes = queue.bytes.saturating_sub(terminal.bytes());
+					queue.request = None;
+				}
+				terminal
+			}
+		};
+		if result.is_some() {
+			self.drained.notify_waiters();
 		}
-		let terminal = queue.terminal.take();
-		if let Some(terminal) = &terminal {
-			queue.bytes = queue.bytes.saturating_sub(terminal.bytes());
-			queue.request = None;
-		}
-		terminal
+		result
 	}
 }
 impl Drop for RosterHandle {
@@ -153,32 +178,63 @@ impl Drop for RosterHandle {
 	}
 }
 impl RosterInput {
-	fn push(&self, request: Request, event: Event) -> bool {
-		let Ok(mut queue) = self.queue.lock() else {
-			return false;
+	fn can_fit(&self, bytes: usize) -> bool {
+		let Ok(queue) = self.queue.lock() else {
+			return true;
 		};
-		if queue.request != Some(request) || queue.terminal.is_some() {
-			return false;
+		if queue.request.is_none() || queue.terminal.is_some() {
+			return true;
 		}
-		let bytes = event.bytes();
-		if queue.rows.len() == QUEUE_ITEMS
-			|| queue
+		if queue.rows.is_empty() && queue.bytes == 0 {
+			return true;
+		}
+		queue.rows.len() < QUEUE_ITEMS
+			&& queue
 				.bytes
 				.saturating_add(bytes)
 				.saturating_add(size_of::<Event>())
-				> QUEUE_BYTES
+				<= QUEUE_BYTES
+	}
+	fn push(&self, request: Request, event: Event) -> PushOutcome {
+		let Ok(mut queue) = self.queue.lock() else {
+			return PushOutcome::Closed;
+		};
+		if queue.request != Some(request) || queue.terminal.is_some() {
+			return PushOutcome::Closed;
+		}
+		let bytes = event.bytes();
+		let empty_queue = queue.rows.is_empty() && queue.bytes == 0;
+		if !empty_queue
+			&& (queue.rows.len() == QUEUE_ITEMS
+				|| queue
+					.bytes
+					.saturating_add(bytes)
+					.saturating_add(size_of::<Event>())
+					> QUEUE_BYTES)
 		{
-			let terminal = Event::Failed {
-				request,
-				failure: Failure::Busy,
-			};
-			queue.bytes = queue.bytes.saturating_add(terminal.bytes());
-			queue.terminal = Some(terminal);
-			return false;
+			return PushOutcome::Full(event);
 		}
 		queue.bytes += bytes;
 		queue.rows.push_back(event);
-		true
+		PushOutcome::Pushed
+	}
+	fn try_finish(&self, request: Request, users: Vec<Id>) -> Result<(), Vec<Id>> {
+		let Ok(mut queue) = self.queue.lock() else {
+			return Ok(());
+		};
+		if queue.request != Some(request) || queue.terminal.is_some() {
+			return Ok(());
+		}
+		let event = Event::Finished { request, users };
+		if queue.bytes.saturating_add(event.bytes()) > QUEUE_BYTES {
+			let Event::Finished { users, .. } = event else {
+				unreachable!();
+			};
+			return Err(users);
+		}
+		queue.bytes = queue.bytes.saturating_add(event.bytes());
+		queue.terminal = Some(event);
+		Ok(())
 	}
 	fn finish(&self, request: Request, result: Result<Vec<Id>, Failure>) {
 		if let Ok(mut queue) = self.queue.lock()
@@ -245,18 +301,28 @@ struct Active {
 pub(super) struct Worker {
 	input: Option<RosterInput>,
 	active: Option<Active>,
+	/// At most one parsed chunk held outside the queue while waiting for consumer drain.
+	stalled: Option<(Request, Event, Instant)>,
+	/// Completion token held until `stalled` (or byte capacity) clears.
+	pending_finish: Option<(Request, Vec<Id>, Instant)>,
 }
 impl Worker {
 	pub fn new(input: Option<RosterInput>) -> Self {
 		Self {
 			input,
 			active: None,
+			stalled: None,
+			pending_finish: None,
 		}
 	}
 	pub fn update(&mut self, request: Option<Request>) {
-		if self.active.as_ref().map(|active| active.request) == request {
+		if self.active.as_ref().map(|active| active.request) == request
+			|| (request.is_some() && self.pending_finish.as_ref().map(|p| p.0) == request)
+		{
 			return;
 		}
+		self.stalled = None;
+		self.pending_finish = None;
 		self.active = request.map(|request| Active {
 			request,
 			queued: false,
@@ -269,6 +335,63 @@ impl Worker {
 	}
 	pub fn pending(&self) -> bool {
 		self.active.as_ref().is_some_and(|active| !active.queued)
+	}
+	pub fn is_stalled(&self) -> bool {
+		self.stalled.is_some() || self.pending_finish.is_some()
+	}
+	fn can_push_stalled(&self) -> bool {
+		let Some(input) = &self.input else {
+			return false;
+		};
+		if let Some((_, event, _)) = &self.stalled {
+			input.can_fit(event.bytes())
+		} else if let Some((_, users, _)) = &self.pending_finish {
+			input.can_fit(size_of::<Event>() + users.capacity() * size_of::<Id>())
+		} else {
+			false
+		}
+	}
+	/// Cancel-safe wait until the consumer drains queue space or cancels.
+	pub async fn wait_for_space(&self) {
+		if let Some(input) = &self.input
+			&& self.is_stalled()
+		{
+			let notified = input.drained.notified();
+			tokio::pin!(notified);
+			notified.as_mut().enable();
+			if self.can_push_stalled() {
+				return;
+			}
+			notified.await;
+		} else {
+			std::future::pending::<()>().await;
+		}
+	}
+	pub fn flush_stalled(&mut self) {
+		let Some(input) = self.input.clone() else {
+			self.stalled = None;
+			self.pending_finish = None;
+			return;
+		};
+		if let Some((request, event, deadline)) = self.stalled.take() {
+			match input.push(request, event) {
+				PushOutcome::Pushed => {}
+				PushOutcome::Full(event) => {
+					self.stalled = Some((request, event, deadline));
+					return;
+				}
+				PushOutcome::Closed => {
+					self.active = None;
+					self.pending_finish = None;
+					return;
+				}
+			}
+		}
+		if let Some((request, users, deadline)) = self.pending_finish.take()
+			&& let Err(users) = input.try_finish(request, users)
+		{
+			self.pending_finish = Some((request, users, deadline));
+		}
 	}
 	pub fn frame(&self) -> Option<Frame> {
 		let active = self.active.as_ref().filter(|active| !active.queued)?;
@@ -289,24 +412,60 @@ impl Worker {
 		}
 	}
 	pub fn deadline(&self) -> Option<Instant> {
-		let active = self.active.as_ref()?;
-		Some(active.deadline?.min(active.sent? + TOTAL_TIMEOUT))
+		let active_deadline = self
+			.active
+			.as_ref()
+			.and_then(|active| Some(active.deadline?.min(active.sent? + TOTAL_TIMEOUT)));
+		let stall_deadline = self
+			.stalled
+			.as_ref()
+			.map(|(_, _, at)| *at)
+			.or_else(|| self.pending_finish.as_ref().map(|(_, _, at)| *at));
+		match (active_deadline, stall_deadline) {
+			(Some(a), Some(b)) => Some(a.min(b)),
+			(a, b) => a.or(b),
+		}
 	}
 	pub fn expire(&mut self) {
+		let now = Instant::now();
 		if self
-			.deadline()
-			.is_some_and(|deadline| deadline <= Instant::now())
+			.stalled
+			.as_ref()
+			.is_some_and(|(_, _, deadline)| *deadline <= now)
+			|| self
+				.pending_finish
+				.as_ref()
+				.is_some_and(|(_, _, deadline)| *deadline <= now)
 		{
+			let request = self
+				.stalled
+				.take()
+				.map(|(request, _, _)| request)
+				.or_else(|| self.pending_finish.take().map(|(request, _, _)| request));
+			self.pending_finish = None;
+			self.active = None;
+			if let (Some(request), Some(input)) = (request, &self.input) {
+				input.finish(request, Err(Failure::Busy));
+			}
+			return;
+		}
+		if self.deadline().is_some_and(|deadline| deadline <= now) {
 			self.fail(Failure::ProtocolAt(
 				"Member roster refresh timed out; retry to continue",
 			));
 		}
 	}
 	pub fn fail(&mut self, failure: Failure) {
-		if let Some(active) = self.active.take()
-			&& let Some(input) = &self.input
-		{
-			input.finish(active.request, Err(failure));
+		let stalled_request = self.stalled.take().map(|(request, _, _)| request);
+		let pending_request = self.pending_finish.take().map(|(request, _, _)| request);
+		let request = self
+			.active
+			.take()
+			.map(|active| active.request)
+			.or(stalled_request)
+			.or(pending_request);
+		if let (Some(request), Some(input)) = (request, &self.input) {
+			input.finish(request, Err(failure));
 		}
 	}
 	pub fn limited(&mut self, guild: Option<Id>, nonce: Option<&str>) {
@@ -319,6 +478,7 @@ impl Worker {
 	}
 	/// Returns true only for a matching refresh chunk; ordinary searches keep their own parser.
 	pub fn chunk(&mut self, bytes: &[u8]) -> bool {
+		self.flush_stalled();
 		let Some(active) = &mut self.active else {
 			return false;
 		};
@@ -335,6 +495,10 @@ impl Worker {
 			|| scope.nonce.as_deref() != Some(active.request.nonce().as_str())
 		{
 			return false;
+		}
+		if self.stalled.is_some() {
+			self.fail(Failure::Busy);
+			return true;
 		}
 		if bytes.len() > CHUNK_BYTES {
 			self.fail(Failure::ResponseLimit);
@@ -421,28 +585,46 @@ impl Worker {
 		active.deadline = Some(Instant::now() + IDLE_TIMEOUT);
 		let request = active.request;
 		let complete = active.chunks.iter().all(|seen| *seen);
-		if let Some(input) = &self.input {
-			if !input.push(
+		if let Some(input) = self.input.clone() {
+			let event = Event::Chunk {
 				request,
-				Event::Chunk {
-					request,
-					index: chunk.chunk_index,
-					total: chunk.chunk_count,
-					members,
-					nick_unknown,
-					global_names,
-				},
-			) {
-				self.active = None;
-				return true;
-			}
-			if complete {
-				let users = self
-					.active
-					.take()
-					.expect("completed roster is active")
-					.users;
-				input.finish(request, Ok(users));
+				index: chunk.chunk_index,
+				total: chunk.chunk_count,
+				members,
+				nick_unknown,
+				global_names,
+			};
+			match input.push(request, event) {
+				PushOutcome::Pushed => {
+					if complete {
+						let users = self
+							.active
+							.take()
+							.expect("completed roster is active")
+							.users;
+						if let Err(users) = input.try_finish(request, users) {
+							self.pending_finish =
+								Some((request, users, Instant::now() + BACKPRESSURE_TIMEOUT));
+						}
+					}
+				}
+				PushOutcome::Full(event) => {
+					let deadline = Instant::now() + BACKPRESSURE_TIMEOUT;
+					self.stalled = Some((request, event, deadline));
+					if complete {
+						let users = self
+							.active
+							.take()
+							.expect("completed roster is active")
+							.users;
+						self.pending_finish = Some((request, users, deadline));
+					}
+				}
+				PushOutcome::Closed => {
+					self.active = None;
+					self.stalled = None;
+					self.pending_finish = None;
+				}
 			}
 		}
 		true
@@ -583,11 +765,40 @@ mod tests {
 		assert!(handle.try_recv().is_none());
 	}
 	#[test]
-	fn queue_exhaustion_is_a_roster_failure_after_accepted_chunks() {
+	fn queue_applies_backpressure_and_delivers_all_chunks_on_drain() {
 		let (handle, mut worker, request) = fixture();
-		for index in 0..9 {
+		for index in 0..=QUEUE_ITEMS {
 			assert!(worker.chunk(&chunk(request, index, 10, 1)));
 		}
+		assert!(worker.is_stalled());
+		assert!(worker.stalled.is_some());
+		for index in 0..QUEUE_ITEMS {
+			assert!(matches!(
+				handle.try_recv(),
+				Some(Event::Chunk { index: actual, .. }) if actual == index
+			));
+		}
+		worker.flush_stalled();
+		assert!(!worker.is_stalled());
+		assert!(worker.stalled.is_none());
+		assert!(worker.chunk(&chunk(request, 9, 10, 1)));
+		for index in QUEUE_ITEMS..10 {
+			assert!(matches!(
+				handle.try_recv(),
+				Some(Event::Chunk { index: actual, .. }) if actual == index
+			));
+		}
+		assert!(matches!(handle.try_recv(), Some(Event::Finished { .. })));
+		assert!(!worker.pending());
+
+		let (handle, mut worker, request) = fixture();
+		for index in 0..=QUEUE_ITEMS {
+			assert!(worker.chunk(&chunk(request, index, 10, 1)));
+		}
+		if let Some((_, _, deadline)) = worker.stalled.as_mut() {
+			*deadline = Instant::now() - Duration::from_secs(1);
+		}
+		worker.expire();
 		for _ in 0..QUEUE_ITEMS {
 			assert!(matches!(handle.try_recv(), Some(Event::Chunk { .. })));
 		}
@@ -598,7 +809,81 @@ mod tests {
 				..
 			})
 		));
-		assert!(!worker.pending());
+	}
+	#[test]
+	fn fail_delivers_error_when_final_chunk_is_in_pending_finish() {
+		let (handle, mut worker, request) = fixture();
+		let total = QUEUE_ITEMS + 1;
+		for index in 0..total {
+			assert!(worker.chunk(&chunk(request, index, total, 1)));
+		}
+		assert!(worker.active.is_none());
+		assert!(worker.stalled.is_some());
+		assert!(worker.pending_finish.is_some());
+		worker.fail(Failure::Network);
+		assert!(worker.stalled.is_none());
+		assert!(worker.pending_finish.is_none());
+		for index in 0..QUEUE_ITEMS {
+			assert!(matches!(
+				handle.try_recv(),
+				Some(Event::Chunk { index: actual, .. }) if actual == index
+			));
+		}
+		assert!(matches!(
+			handle.try_recv(),
+			Some(Event::Failed {
+				request: failed_request,
+				failure: Failure::Network,
+			}) if failed_request == request
+		));
+	}
+	#[test]
+	fn empty_queue_accepts_single_chunk_even_above_queue_bytes() {
+		let (handle, input) = channel();
+		let request = Request {
+			guild: Id(9),
+			job: 7,
+		};
+		handle.queue.lock().unwrap().request = Some(request);
+		let mut members = Vec::new();
+		while members.capacity() * size_of::<Member>() <= QUEUE_BYTES {
+			members.push(Member {
+				user: model::User {
+					kind: model::AccountKind::Human,
+					webhook: false,
+					id: Id(members.len() as u64 + 1),
+					name: String::new(),
+					username: None,
+					avatar: None,
+					member_avatar: None,
+					discriminator: 0,
+					primary_guild: None,
+					cosmetics: None,
+				},
+				nick: None,
+				roles: Vec::new(),
+				status: None,
+				custom_status: None,
+				custom_status_emoji: None,
+				activities: Vec::new(),
+				clients: model::ClientPlatforms::default(),
+			});
+		}
+		let oversized = Event::Chunk {
+			request,
+			index: 0,
+			total: 1,
+			members,
+			nick_unknown: Vec::new(),
+			global_names: Vec::new(),
+		};
+		assert!(oversized.bytes() > QUEUE_BYTES);
+		assert!(input.can_fit(oversized.bytes()));
+		assert!(matches!(
+			input.push(request, oversized),
+			PushOutcome::Pushed
+		));
+		assert!(matches!(handle.try_recv(), Some(Event::Chunk { .. })));
 	}
 	#[test]
 	fn inconsistent_oversized_and_missing_chunks_fail_explicitly() {

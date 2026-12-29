@@ -163,7 +163,8 @@ pub(crate) mod tests {
 			assert_eq!(result.err(), Some(Failure::Ambiguous));
 			for (status, expected) in [(403, Failure::Forbidden), (429, Failure::RateLimited), (500, Failure::Ambiguous)] {
 				let api = make_api();
-				let (result, ()) = tokio::join!(api.own_server_profile(Id(1), Id(2), Some(Box::new(edit.clone()))), reply(&listener, member, Some(json!({"nick":"Server name"})), status, "{}"));
+				let body = if status == 429 { r#"{"retry_after":0.05}"# } else { "{}" };
+				let (result, ()) = tokio::join!(api.own_server_profile(Id(1), Id(2), Some(Box::new(edit.clone()))), reply(&listener, member, Some(json!({"nick":"Server name"})), status, body));
 				assert_eq!(result.err(), Some(expected));
 			}
 			let pronouns = Edit { pronouns: Patch::Value("they/them".into()), ..Edit::default() };

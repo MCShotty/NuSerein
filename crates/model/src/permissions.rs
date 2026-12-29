@@ -256,8 +256,11 @@ impl Snapshot {
 }
 
 /// Compute explicit bits, or None when the available metadata cannot establish them.
-/// Owners and administrators bypass overwrites and timeouts. No implicit action mask
-/// (such as SEND_MESSAGES versus SEND_MESSAGES_IN_THREADS) is applied here.
+/// A known owner or administrator bypasses overwrites and timeouts; an unknown owner
+/// does not block the role calculation (owner identity is often absent from READY for
+/// large guilds, and Discord remains authoritative for the actual owner bypass). No
+/// implicit action mask (such as SEND_MESSAGES versus SEND_MESSAGES_IN_THREADS) is
+/// applied here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PermissionSource {
 	Owner,
@@ -405,10 +408,6 @@ fn evaluate(
 	if bits & ADMINISTRATOR != 0 {
 		record(&mut trace, PermissionSource::Administrator, bits, u128::MAX);
 		return Some(u128::MAX);
-	}
-	// A role-only preview intentionally does not inherit the real account's ownership.
-	if user.is_some() {
-		guild.owner?;
 	}
 	let overwrites = overwrites?;
 	if overwrites.len() > MAX_OVERWRITES {
@@ -706,9 +705,17 @@ mod tests {
 		let valid = guild();
 		assert!(effective(&valid, Id(7), Some(&[]), 0).is_some());
 		assert_eq!(effective(&valid, Id(7), None, 0), None);
+		// An unknown owner must not make otherwise complete role/member/overwrite metadata
+		// unusable: regular members in large guilds often arrive without owner_id.
+		let mut unknown_owner = valid.clone();
+		unknown_owner.owner = None;
+		assert_eq!(
+			effective(&unknown_owner, Id(7), Some(&[]), 0),
+			effective(&valid, Id(7), Some(&[]), 0)
+		);
 		for invalid in [
 			Guild {
-				owner: None,
+				owner: Some(Id(0)),
 				..valid.clone()
 			},
 			Guild {

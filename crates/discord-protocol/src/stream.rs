@@ -6,6 +6,36 @@ use serde::Deserialize;
 pub struct Key {
 	pub stream_key: String,
 }
+impl Key {
+	/// Parses `call:<channel>:<user>` or `guild:<guild>:<channel>:<user>` stream keys.
+	pub fn target(&self) -> Option<(Option<Id>, Id, Id)> {
+		if self.stream_key.len() > 128 {
+			return None;
+		}
+		let parse_id = |part: &str| {
+			let value = part.parse::<u64>().ok()?;
+			(value != 0).then_some(Id(value))
+		};
+		let mut parts = self.stream_key.split(':');
+		match parts.next()? {
+			"call" => {
+				let channel = parse_id(parts.next()?)?;
+				let user = parse_id(parts.next()?)?;
+				parts.next().is_none().then_some((None, channel, user))
+			}
+			"guild" => {
+				let guild = parse_id(parts.next()?)?;
+				let channel = parse_id(parts.next()?)?;
+				let user = parse_id(parts.next()?)?;
+				parts
+					.next()
+					.is_none()
+					.then_some((Some(guild), channel, user))
+			}
+			_ => None,
+		}
+	}
+}
 
 #[derive(Deserialize)]
 pub struct Created {

@@ -607,6 +607,9 @@ impl PassiveEnvelope<'_> {
 	) -> Result<Option<permissions::MemberUpdate>, DecodeError> {
 		permissions::passive_fields(self.guild_id, self.updated_members.get().as_bytes(), user)
 	}
+	pub fn take_updated_channels(&mut self) -> Vec<read_state::LatestChannel> {
+		std::mem::take(&mut self.updated_channels)
+	}
 	pub fn voice(self) -> Result<crate::PassiveVoiceUpdate, DecodeError> {
 		#[derive(Deserialize)]
 		struct Members(

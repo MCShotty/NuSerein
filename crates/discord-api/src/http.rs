@@ -1,9 +1,9 @@
 //! REST admission, response limits, cooldown and protected-request handling.
 use super::{
-	ADMIN_READ, AUTHORIZATION, CONTENT_TYPE, Client, DiscordApi, FOREGROUND_PERMITS, Failure,
-	HeaderValue, Instant, MAX_RATE_LIMIT_WAIT, Method, Ordering, READ_RATE_LIMIT_RETRIES,
-	RequestContent, ResponsePolicy, SPECULATIVE, StatusCode, api_client, invite_captcha, mfa,
-	proxy, safe_delay, sleep_until, upload_api_client,
+	ADMIN_READ, AUTHORIZATION, BLOCKED_FOR_NOW, CONTENT_TYPE, Client, DiscordApi, Duration,
+	FOREGROUND_PERMITS, Failure, HeaderValue, Instant, MAX_RATE_LIMIT_WAIT, Method, Ordering,
+	READ_RATE_LIMIT_RETRIES, RequestContent, ResponsePolicy, SPECULATIVE, StatusCode, api_client,
+	invite_captcha, mfa, proxy, safe_delay, sleep_until, upload_api_client, usable_delay,
 };
 #[cfg(not(test))]
 use super::{API_ON_TEST_HOST, API_ORIGINS, api_v10_base};
@@ -543,19 +543,24 @@ impl DiscordApi {
 							}
 							return Err(Failure::RateLimited);
 						}
-						let delay = safe_delay(retry_header.or(reset).or(Some(60.0)))?;
+						let delay = safe_delay(usable_delay([retry_header, reset]).or(Some(60.0)))?;
 						self.cooldown
 							.lock()
 							.await
 							.observe(&route, None, Some(delay), true)?;
 						return Err(Failure::RateLimited);
 					}
-					let delay = safe_delay(retry_header.or(reset))?;
+					let usable = usable_delay([retry_header, reset]);
+					let delay = safe_delay(usable.or(Some(60.0)))?;
 					self.cooldown.lock().await.observe(
 						&route,
-						bucket.as_deref(),
+						if usable.is_some() {
+							bucket.as_deref()
+						} else {
+							None
+						},
 						Some(delay),
-						global_header,
+						global_header || usable.is_none(),
 					)?;
 				}
 				return Err(overflow);
@@ -670,7 +675,7 @@ impl DiscordApi {
 						return Err(Failure::RateLimited);
 					}
 					// A block page has no JSON penalty. The short read retry must not run.
-					let delay = safe_delay(retry_header.or(reset).or(Some(60.0)))?;
+					let delay = safe_delay(usable_delay([retry_header, reset]).or(Some(60.0)))?;
 					self.cooldown
 						.lock()
 						.await
@@ -678,9 +683,21 @@ impl DiscordApi {
 					return Err(Failure::RateLimited);
 				}
 				if status == StatusCode::TOO_MANY_REQUESTS {
+					let readable_penalty = usable_delay([error.retry_after]).is_some();
+					if error.code == Some(40333) || !readable_penalty {
+						let delay =
+							safe_delay(usable_delay([error.retry_after, retry_header, reset]))
+								.unwrap_or(Duration::from_secs(60))
+								.max(Duration::from_secs(60));
+						self.cooldown
+							.lock()
+							.await
+							.observe(&route, None, Some(delay), true)?;
+						return Err(Failure::ProtocolAt(BLOCKED_FOR_NOW));
+					}
 					// The body is the penalty Discord documents. A missing or shorter reset
 					// header must not send the retry early.
-					let delay = safe_delay(error.retry_after.or(retry_header).or(reset))?;
+					let delay = safe_delay(usable_delay([error.retry_after, retry_header, reset]))?;
 					{
 						self.cooldown.lock().await.observe(
 							&route,

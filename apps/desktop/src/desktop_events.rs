@@ -3,12 +3,27 @@ use super::{
 	AuthState, Delivery, Desktop, Duration, Envelope, Event, Failure, access_candidates, avatars,
 	cache, changes_active_history, confirmed_recovery_channel, connection, credentials, egui,
 	extension_data_events, extension_events, hydrate_cache_result, recovery_draft,
-	user_action_notice, voice,
+	user_action_notice, voice, wipes_history,
 };
 use std::time::Instant;
 
 /// Transient Gateway drops shorter than this window stay silent in the UI and keep REST active.
 pub(super) const DISCONNECT_GRACE: Duration = Duration::from_secs(20);
+
+/// Reloads the selected conversation on reconnect only when the reader is at the live edge
+/// (never snapping scrolled-up / targeted / forward-paginating readers back to the bottom)
+/// and includes forum channels.
+pub(super) fn should_reload_on_reconnect(state: &client_core::State) -> bool {
+	state.auth == AuthState::Authenticated
+		&& !state.history_targeted
+		&& state.history_after.is_none()
+		&& state.history_before.is_none()
+		&& state.selected.is_some_and(|selected| {
+			state.channels.iter().any(|channel| {
+				channel.id == selected && (channel.supports_text() || state.is_forum(selected))
+			})
+		})
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct DisconnectGrace {
@@ -473,13 +488,11 @@ impl Desktop {
 					{
 						match result {
 							Ok(rows) => {
-								if !rows.is_empty() {
-									self.member_cache_load.member_result(
-										(generation, *guild, 0, *epoch),
-										*revision,
-										&self.state,
-									);
-								}
+								self.member_cache_load.member_result(
+									(generation, *guild, 0, *epoch),
+									*revision,
+									&self.state,
+								);
 								self.state
 									.hydrate_member_displays(*guild, *revision, rows.clone())
 							}
@@ -657,8 +670,11 @@ impl Desktop {
 					draft_restore,
 					history_cleanup,
 				} => {
-					if *history_cleanup && let Some(cache) = &self.cache {
-						self.cache_clears.acknowledge(&cache.history);
+					if *history_cleanup {
+						self.pending_force_sync_rebuild = None;
+						if let Some(cache) = &self.cache {
+							self.cache_clears.acknowledge(&cache.history);
+						}
 					}
 					let _ = error;
 					self.cache_error = true;
@@ -723,12 +739,23 @@ impl Desktop {
 				cache::Outcome::HistoryCleared => {
 					if let Some(cache) = &self.cache
 						&& self.cache_clears.acknowledge(&cache.history)
-						&& !self.cache_error
 					{
 						if cache.history.allows(cache.history.epoch()) {
-							self.cache_status = "Cached history cleared; saved drafts preserved";
+							if !self.cache_error {
+								self.cache_status =
+									"Cached history cleared; saved drafts preserved";
+							}
+							if self.state.auth == AuthState::Authenticated
+								&& let Some(scope) = self.pending_force_sync_rebuild.take()
+							{
+								self.messaging.force_sync_action =
+									Some(ui::force_sync::Action::Start(scope));
+							}
 						} else {
-							self.cache_status = "Requested history cleanup completed; history cache remains disabled until restart after a storage failure";
+							self.pending_force_sync_rebuild = None;
+							if !self.cache_error {
+								self.cache_status = "Requested history cleanup completed; history cache remains disabled until restart after a storage failure";
+							}
 						}
 					}
 					continue;
@@ -886,6 +913,8 @@ impl Desktop {
 		let mut events = Vec::new();
 		let mut terminal = None;
 		let mut delivery_pressure = false;
+		let mut dropped_presence = false;
+		let mut dropped_voice_status = false;
 		if let Some(connection) = &mut self.connection {
 			delivery_pressure = connection.events.take_pressure();
 			for _ in 0..64 {
@@ -917,9 +946,26 @@ impl Desktop {
 				events.push((failure, None));
 			}
 			delivery_pressure |= connection.events.take_pressure();
+			let (presence_stale, voice_status_stale) = connection.events.take_dropped_ephemeral();
+			dropped_presence = presence_stale;
+			dropped_voice_status = voice_status_stale;
 			terminal = *connection.terminal.borrow();
 			if terminal.is_some() {
 				connection.copy_diagnostics_to(&mut self.messaging);
+			}
+		}
+		self.state.expire_stale_read_state();
+		if !delivery_pressure
+			&& self.state.gateway_connected
+			&& self.state.auth == AuthState::Authenticated
+		{
+			if dropped_presence {
+				self.state.retire_transient_member_labels();
+			}
+			if dropped_voice_status
+				&& let Some(command) = self.state.request_voice_channel_statuses()
+			{
+				self.command(command);
 			}
 		}
 		if delivery_pressure {
@@ -947,6 +993,8 @@ impl Desktop {
 		let mut persist_timeline = false;
 		let mut full_window = false;
 		let mut changed_messages = std::collections::BTreeSet::new();
+		let mut update_only_messages = std::collections::BTreeSet::new();
+		let mut background_updates: Vec<(model::Id, model::Message)> = Vec::new();
 		let mut member_cleanup = cache::MemberDisplayCleanup::default();
 		for (mut event, epoch) in events {
 			if epoch.is_some_and(|epoch| {
@@ -959,13 +1007,14 @@ impl Desktop {
 			if event.generation != self.state.generation {
 				continue;
 			}
+			let mut silent_resume = false;
 			match &event.event {
 				Event::Disconnected => {
 					if let DisconnectDisposition::Deferred { remaining } = self
 						.pending_disconnect
 						.on_disconnected(&mut self.state, event.generation, now, self.fixture_only)
 					{
-						self.observe_force_sync_event(&event.event);
+						// Do not cancel active Force Sync roster jobs during a brief grace drop.
 						ctx.request_repaint_after(remaining);
 						continue;
 					}
@@ -976,19 +1025,7 @@ impl Desktop {
 						.on_resumed(&mut self.state, event.generation)
 						== ResumeDisposition::Silent
 					{
-						if let Some(connection) = &self.connection {
-							connection.gateway_recovered();
-						}
-						if self.state.auth == AuthState::Authenticated
-							&& self.state.selected.is_some_and(|selected| {
-								self.state.channels.iter().any(|channel| {
-									channel.id == selected && channel.supports_text()
-								})
-							}) {
-							let command = self.state.history(None);
-							self.command(command);
-						}
-						continue;
+						silent_resume = true;
 					}
 				}
 				Event::Startup(_) | Event::Ready { .. } => {
@@ -1004,10 +1041,13 @@ impl Desktop {
 				_ => {}
 			}
 			if let Event::GuildRemoved(guild) = &event.event {
-				self.invalidate_cache_scope(cache::Operation::RemoveServer { guild: *guild });
-				// Legacy history has no guild mapping. On confirmed removal, retire
-				// account history too so archived channels cannot remain orphaned.
-				self.invalidate_cache_scope(cache::Operation::ClearHistory);
+				let channels = self.guild_cache_channels(*guild);
+				self.state.invalidate_guild_history(*guild);
+				self.invalidate_cache_scope(cache::Operation::RemoveServer {
+					guild: *guild,
+					channels,
+				});
+				self.force_sync.reset_revision_wait();
 			}
 			let user_action_notice = user_action_notice(&event.event);
 			self.observe_force_sync_event(&event.event);
@@ -1062,7 +1102,7 @@ impl Desktop {
 			};
 			let mut removed_channels = access_candidates(&self.state, &event.event);
 			removed_channels.retain(|id| self.state.can_read_history(*id));
-			let invalidate = matches!(event.event, Event::Resync | Event::PermissionsChanged);
+			let invalidate = wipes_history(&self.state, &event.event);
 			let scoped_loss = match &event.event {
 				Event::Unavailable(channel) | Event::ThreadRemoved { id: channel, .. } => {
 					Some(*channel)
@@ -1108,6 +1148,16 @@ impl Desktop {
 						.map(|guild| (*id, guild))
 				})
 				.collect();
+			if let Event::Polls(client_core::polls::Event::Result {
+				channel,
+				result: Ok(message),
+				..
+			}) = &event.event
+				&& self.state.selected != Some(*channel)
+				&& background_updates.len() < 16
+			{
+				background_updates.push((*channel, (**message).clone()));
+			}
 			let history_changed = changes_active_history(&self.state, &event.event);
 			if history_changed {
 				match &event.event {
@@ -1125,10 +1175,24 @@ impl Desktop {
 						changed_messages.insert(sent.1.id);
 					}
 					Event::Edited { message, .. } => {
-						changed_messages.insert(*message);
+						update_only_messages.insert(*message);
 					}
 					Event::Patch(patch) => {
-						changed_messages.insert(patch.id);
+						update_only_messages.insert(patch.id);
+					}
+					Event::Reactions(
+						client_core::reactions::Event::Delta { message, .. }
+						| client_core::reactions::Event::Cleared { message, .. }
+						| client_core::reactions::Event::Changed { message, .. },
+					)
+					| Event::Polls(client_core::polls::Event::Vote { message, .. }) => {
+						update_only_messages.insert(*message);
+					}
+					Event::Polls(client_core::polls::Event::Result {
+						result: Ok(message),
+						..
+					}) => {
+						update_only_messages.insert(message.id);
 					}
 					_ => full_window = true,
 				}
@@ -1146,7 +1210,8 @@ impl Desktop {
 				}) => self.state.pending_all_ack(*request),
 				_ => false,
 			};
-			if event.generation == self.state.generation
+			if !silent_resume
+				&& event.generation == self.state.generation
 				&& (invalidate
 					|| event.event.changes_access()
 					|| guild_ack || matches!(
@@ -1249,7 +1314,9 @@ impl Desktop {
 					}
 				}
 			}
-			self.state.apply(event);
+			if !silent_resume {
+				self.state.apply(event);
+			}
 			self.member_cache_cleared.observe(
 				&self.state,
 				member_observation_guild,
@@ -1404,49 +1471,74 @@ impl Desktop {
 					}
 				}
 			}
-			if (ready || resumed)
-				&& self.state.auth == AuthState::Authenticated
-				&& self.state.selected.is_some_and(|selected| {
-					self.state
-						.channels
-						.iter()
-						.any(|channel| channel.id == selected && channel.supports_text())
-				}) {
+			if (ready || resumed) && should_reload_on_reconnect(&self.state) {
 				let command = self.state.history(None);
+				self.command(command);
+			}
+			if resumed
+				&& self.state.auth == AuthState::Authenticated
+				&& let Some(command) = self.state.request_voice_channel_statuses()
+			{
 				self.command(command);
 			}
 		}
 		if let Some((generation, account, operation)) = member_cleanup.take() {
 			self.invalidate_cache_scope_for(generation, account, operation);
 		}
+		for (channel, message) in background_updates {
+			if self.state.can_read_history(channel) {
+				self.queue_cache(cache::Operation::UpdateMessages {
+					channel,
+					messages: vec![message],
+				});
+			}
+		}
 		if persist_timeline
 			&& self.state.freshness == model::Freshness::Fresh
+			&& !self.state.timeline.has_provisional()
 			&& let Some(channel) = self.state.selected
 			&& self.state.can_read_history(channel)
 		{
-			let messages = self
-				.state
-				.timeline
-				.iter()
-				.filter(|m| full_window || changed_messages.contains(&m.id))
-				.cloned()
-				.collect();
 			let start = self.state.older_exhausted && !self.state.timeline.older_evicted();
-			let operation = if full_window {
-				cache::Operation::SaveChannel {
-					channel,
-					messages,
-					start,
+			let contiguous = !self.state.history_targeted
+				&& self.state.history_after.is_none()
+				&& self.state.history_before.is_none();
+			if full_window || !changed_messages.is_empty() {
+				let messages = self
+					.state
+					.timeline
+					.iter()
+					.filter(|m| full_window || changed_messages.contains(&m.id))
+					.cloned()
+					.collect();
+				let operation = if full_window {
+					cache::Operation::SaveChannel {
+						channel,
+						messages,
+						start,
+					}
+				} else {
+					cache::Operation::SaveChanges {
+						channel,
+						messages,
+						retained: self.state.timeline.iter().map(|m| m.id).collect(),
+						start,
+						contiguous,
+					}
+				};
+				self.queue_cache(operation);
+			} else if !update_only_messages.is_empty() {
+				let messages: Vec<_> = self
+					.state
+					.timeline
+					.iter()
+					.filter(|m| update_only_messages.contains(&m.id))
+					.cloned()
+					.collect();
+				if !messages.is_empty() {
+					self.queue_cache(cache::Operation::UpdateMessages { channel, messages });
 				}
-			} else {
-				cache::Operation::SaveChanges {
-					channel,
-					messages,
-					retained: self.state.timeline.iter().map(|m| m.id).collect(),
-					start,
-				}
-			};
-			self.queue_cache(operation);
+			}
 		}
 
 		if let Some(failure) = terminal {

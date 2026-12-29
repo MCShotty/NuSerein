@@ -75,6 +75,15 @@ fn end_negotiation(channel: Id, request: u64, established: bool) -> voice::Comma
 }
 
 const DEVICE_OPEN_TIMEOUT: Duration = Duration::from_secs(20);
+const MOVE_WINDOW: Duration = Duration::from_secs(10);
+const MOVE_GRACE: Duration = Duration::from_secs(2);
+
+struct NewServer {
+	at: Instant,
+	token: Secret,
+	endpoint: String,
+	revision: Option<u64>,
+}
 
 fn device_wait(
 	deadline: &mut Option<Instant>,
@@ -110,6 +119,8 @@ struct Pending {
 	server: Option<(Secret, String)>,
 	started: Instant,
 	candidate_error: Option<&'static str>,
+	followed_move: bool,
+	local_join_cued: bool,
 }
 impl Pending {
 	fn timeout_reason(&self) -> &'static str {
@@ -203,6 +214,9 @@ struct Live {
 	cues: CallCues,
 	session: Zeroizing<String>,
 	negotiation_revision: u64,
+	moved: Option<Instant>,
+	closed: Option<Instant>,
+	server_changed: Option<NewServer>,
 	// Retained only until Gateway acknowledges the server-accepted local transport candidate.
 	negotiation: Option<Pending>,
 	media_ready: bool,
@@ -665,6 +679,8 @@ impl Voice {
 			server: None,
 			started: Instant::now(),
 			candidate_error: None,
+			followed_move: false,
+			local_join_cued: false,
 		});
 		Ok(())
 	}
@@ -758,9 +774,62 @@ impl Voice {
 	pub fn observe(&mut self, state: &State, event: &mut Event) -> Option<&'static str> {
 		self.screen.observe(state, event);
 		self.watch.observe(state, event);
+		if matches!(event, Event::Resync) {
+			let live = self.live.as_mut().filter(|live| {
+				live.generation == state.generation
+					&& state.voice.active.as_ref().is_some_and(|call| {
+						call.channel == live.channel
+							&& call.request == live.request
+							&& (live.cues.joined
+								|| call.connected_at.is_some()
+								|| matches!(call.phase, Phase::Connected | Phase::Waiting))
+					})
+			});
+			let replacing = self.pending.as_ref().is_some_and(|pending| {
+				pending.generation == state.generation
+					&& pending.followed_move
+					&& pending.local_join_cued
+			});
+			if !state.gateway_connected || (live.is_none() && !replacing) {
+				return None;
+			}
+			if let Some(live) = live {
+				live.moved = None;
+				live.server_changed = None;
+				// A connected call rejoins even while its cues wait for audio devices.
+				live.cues.joined = true;
+			}
+			return Some(voice::CONNECTION_CLOSED);
+		}
 		let Event::Voice(event) = event else {
 			return None;
 		};
+		if let voice::Event::Moved { channel, request } = event {
+			if let Some(live) = self.live.as_mut().filter(|live| {
+				live.generation == state.generation
+					&& live.request == *request
+					&& state
+						.voice
+						.active
+						.as_ref()
+						.is_some_and(|call| call.request == *request)
+			}) {
+				live.channel = *channel;
+				live.moved = Some(Instant::now());
+				live.server_changed = None;
+				if let Some(negotiation) = &mut live.negotiation {
+					negotiation.channel = *channel;
+				}
+				self.moved_cue = true;
+			} else if let Some(pending) = self.pending.as_mut().filter(|pending| {
+				pending.generation == state.generation && pending.request == *request
+			}) {
+				pending.channel = *channel;
+				pending.followed_move = true;
+				self.moved_cue = true;
+			}
+			return None;
+		}
 		if let voice::Event::TakenOver {
 			channel,
 			request,
@@ -859,6 +928,8 @@ impl Voice {
 			self.stop();
 			self.pending = pending;
 		}
+		let mut server_changed = false;
+		let mut movable = false;
 		if let Some(live) = &self.live {
 			match event {
 				voice::Event::State {
@@ -884,16 +955,59 @@ impl Voice {
 					}
 				}
 				voice::Event::Server {
-					request, channel, ..
+					request,
+					channel,
+					endpoint,
+					negotiation_revision,
+					..
 				} if live.generation == state.generation
 					&& *request == live.request
 					&& *channel == live.channel
-					&& live.negotiation.is_none() =>
+					&& live.negotiation.is_none()
+					// The same revision names the token and endpoint already in use.
+					&& (*negotiation_revision != Some(live.negotiation_revision)
+						|| live.moved.is_some_and(|at| at.elapsed() < MOVE_WINDOW)) =>
 				{
-					return Some("Voice server changed; start a new encrypted call");
+					server_changed = true;
+					// Only a guild session can be moved, and after a null endpoint (the old
+					// server is gone) there is nothing to hold for a move.
+					movable = state
+						.voice
+						.active
+						.as_ref()
+						.is_some_and(|call| call.guild.is_some())
+						&& endpoint.is_some();
 				}
 				_ => {}
 			}
+		}
+		// A move's new voice server is taken below, by the negotiation that follows the move.
+		if server_changed && !self.follow_move(state) {
+			// No move yet: it may still follow, and the gateway then names this server again
+			// for the new channel. `poll` switches to it once the grace has passed.
+			if movable
+				&& let Some(live) = self.live.as_mut()
+				&& let voice::Event::Server {
+					token,
+					endpoint,
+					negotiation_revision,
+					..
+				} = event && let Some((token, endpoint)) = token.take().zip(endpoint.take())
+			{
+				let at = live
+					.server_changed
+					.as_ref()
+					.map_or_else(Instant::now, |server| server.at);
+				live.server_changed = Some(NewServer {
+					at,
+					token,
+					endpoint,
+					revision: *negotiation_revision,
+				});
+				return None;
+			}
+			// No move can follow: restart on this server, or wait for its replacement.
+			self.restart_media(state, None);
 		}
 		let pending = self.pending.as_mut()?;
 		if pending.generation != state.generation
@@ -949,6 +1063,56 @@ impl Voice {
 		}
 		None
 	}
+	/// Discord moved this session a moment ago and is replacing its voice server: restart media
+	/// for the new channel with the same session.
+	fn follow_move(&mut self, state: &State) -> bool {
+		self.live
+			.as_ref()
+			.is_some_and(|live| live.moved.is_some_and(|at| at.elapsed() < MOVE_WINDOW))
+			&& self.restart_media(state, None)
+	}
+	/// Restart media for the established call on its Gateway session, for a channel move or a
+	/// replacement voice server: `server` if already named, else the next one the gateway
+	/// reports. A join would be ignored, and a leave would drop the account from a channel it
+	/// may not be able to enter by itself.
+	fn restart_media(&mut self, state: &State, server: Option<NewServer>) -> bool {
+		let Some(live) = self
+			.live
+			.as_ref()
+			.filter(|live| live.generation == state.generation)
+		else {
+			return false;
+		};
+		let Ok(session) = Secret::new(live.session.to_string()) else {
+			return false;
+		};
+		let (channel, request, guild, mode) = match state.voice.active.as_ref() {
+			Some(call) => (call.channel, call.request, call.guild, call.media_mode),
+			None => (live.channel, live.request, None, voice::MediaMode::Dave),
+		};
+		let local_join_cued = live.cues.joined;
+		let pending = Pending {
+			mode,
+			video_settings: live.video_settings,
+			generation: live.generation,
+			channel,
+			request,
+			ring: false,
+			user: live.user,
+			peer: live.peer,
+			guild,
+			session: Some(session),
+			negotiation_revision: server.as_ref().and_then(|server| server.revision),
+			server: server.map(|server| (server.token, server.endpoint)),
+			started: Instant::now(),
+			candidate_error: None,
+			followed_move: true,
+			local_join_cued,
+		};
+		self.stop();
+		self.pending = Some(pending);
+		true
+	}
 	fn end_control(&self, channel: Id, request: u64) -> Command {
 		let established = self.live.as_ref().is_some_and(|live| {
 			live.channel == channel && live.request == request && live.negotiation.is_none()
@@ -982,18 +1146,31 @@ impl Voice {
 	/// Media for the active call failed. A call this device had joined rejoins automatically
 	/// within the attempt budget; anything else fails as before.
 	pub fn fail_or_rejoin(&mut self, state: &mut State, message: &'static str) -> Option<Command> {
+		// Discord closes the old voice socket when it moves a session; the server it names next
+		// carries the call on.
+		if message == voice::CONNECTION_CLOSED && self.follow_move(state) {
+			return None;
+		}
 		let call = state.voice.active.as_ref()?;
 		let (channel, request, camera) = (call.channel, call.request, call.camera);
-		let joined = self.live.as_ref().is_some_and(|live| {
-			live.cues.joined && live.generation == state.generation && live.channel == channel
+		let followed_pending = self.pending.as_ref().filter(|pending| {
+			pending.followed_move
+				&& pending.channel == channel
+				&& (pending.guild.is_none() || state.can_call(channel))
 		});
+		let followed = followed_pending.is_some();
+		let followed_cued = followed_pending.is_some_and(|pending| pending.local_join_cued);
+		let joined = followed_cued
+			|| self.live.as_ref().is_some_and(|live| {
+				live.cues.joined && live.generation == state.generation && live.channel == channel
+			});
 		let previous = self
 			.rejoin
 			.take()
 			.filter(|rejoin| rejoin.generation == state.generation && rejoin.channel == channel);
 		let attempt = match &previous {
 			Some(rejoin) => rejoin.attempt + 1,
-			None if joined => 1,
+			None if joined || followed => 1,
 			None => return self.fail(state, message),
 		};
 		if message == discord_voice::DISCONNECTED_BY_DISCORD
@@ -1266,7 +1443,10 @@ impl Voice {
 		// A rejoin hears back over the main gateway, so an outage there loses Discord's answer.
 		// Ask again once the gateway is back instead of spending an attempt on the outage.
 		if (!state.gateway_connected || self.gateway_grace)
-			&& self.pending.is_some()
+			&& self
+				.pending
+				.as_ref()
+				.is_some_and(|pending| !pending.followed_move)
 			&& let Some(rejoin) = self.rejoin.as_mut()
 			&& rejoin.at.is_none()
 		{
@@ -1751,16 +1931,51 @@ impl Voice {
 					.map(Id),
 			);
 		}
+		// A new voice server waits for a move until the grace is over; the old transport may
+		// close because of it meanwhile, even right after a rejoin. A terminal close wins.
+		if failure != Some(discord_voice::DISCONNECTED_BY_DISCORD)
+			&& let Some(at) = self
+				.live
+				.as_ref()
+				.and_then(|live| live.server_changed.as_ref())
+				.map(|server| server.at)
+		{
+			match MOVE_GRACE.checked_sub(at.elapsed()) {
+				Some(left) if !left.is_zero() => {
+					ctx.request_repaint_after(left);
+					if failure.is_some() {
+						return None;
+					}
+				}
+				_ => {
+					let server = self
+						.live
+						.as_mut()
+						.and_then(|live| live.server_changed.take());
+					self.restart_media(state, server);
+					ctx.request_repaint();
+					return None;
+				}
+			}
+		}
 		// Discord removed this account mid-rejoin; never wait for or retry a replacement.
-		if failure == Some(discord_voice::DISCONNECTED_BY_DISCORD) && self.rejoin.is_some() {
+		if failure == Some(discord_voice::DISCONNECTED_BY_DISCORD)
+			&& self
+				.rejoin
+				.as_ref()
+				.is_some_and(|rejoin| rejoin.recovered.is_none())
+		{
 			return self.give_up_rejoin(state, discord_voice::DISCONNECTED_BY_DISCORD, true);
 		}
 		if let Some(error) = failure
 			&& self
 				.live
 				.as_ref()
-				.is_some_and(|live| live.negotiation.is_some())
-		{
+				.and_then(|live| live.negotiation.as_ref())
+				// A terminal close of a replacement for an established call ends it.
+				.is_some_and(|pending| {
+					error != discord_voice::DISCONNECTED_BY_DISCORD || !pending.followed_move
+				}) {
 			let mut pending = self.live.as_mut().unwrap().negotiation.take().unwrap();
 			pending.candidate_error = Some(error);
 			self.stop();
@@ -1769,6 +1984,21 @@ impl Voice {
 			state.status = "Waiting for current voice connection details";
 			ctx.request_repaint_after(Duration::from_millis(50));
 			return None;
+		}
+		// Discord closes the socket for a move, a replacement server or a removal, and the
+		// gateway may report which a moment later: wait for it before rejoining.
+		if failure == Some(voice::CONNECTION_CLOSED)
+			&& let Some(live) = self.live.as_mut()
+			// A move that kept its socket long ago says nothing about this close.
+			&& live.moved.is_none_or(|at| at.elapsed() >= MOVE_WINDOW)
+		{
+			let closed = *live.closed.get_or_insert_with(Instant::now);
+			if let Some(left) = MOVE_GRACE.checked_sub(closed.elapsed())
+				&& !left.is_zero()
+			{
+				ctx.request_repaint_after(left);
+				return None;
+			}
 		}
 		if let Some(error) = failure {
 			self.fail_or_rejoin(state, error)
@@ -2450,11 +2680,17 @@ impl Voice {
 			peer: pending.peer,
 			session: session_copy,
 			negotiation_revision,
+			moved: None,
+			closed: None,
+			server_changed: None,
 			media_ready: false,
 			waiting_for_peer: false,
 			identity,
 			ring_pending: pending.ring,
-			cues: CallCues::default(),
+			cues: CallCues {
+				joined: pending.local_join_cued,
+				..CallCues::default()
+			},
 			audio,
 			controls,
 			events,
@@ -3613,6 +3849,9 @@ mod tests {
 			cues: CallCues::default(),
 			session: Zeroizing::new("synthetic-session".into()),
 			negotiation_revision: 2,
+			moved: None,
+			closed: None,
+			server_changed: None,
 			negotiation: Some(pending),
 			media_ready: false,
 			waiting_for_peer: false,
@@ -3994,5 +4233,253 @@ mod tests {
 		let mut selected = None;
 		remap_audio_device(&mut selected, &available, None);
 		assert_eq!(selected.as_deref(), Some("dev-hdmi"));
+	}
+
+	#[test]
+	fn a_dropped_voice_connection_or_gateway_session_rejoins_the_call() {
+		let runtime = Runtime::new().unwrap();
+		let mut ui = ui::MessagingUi::default();
+		let ctx = egui::Context::default();
+		let make_live = |pending: Pending, request: u64| {
+			let (capture, _) = mpsc::sync_channel(8);
+			let (_, playback) = mpsc::sync_channel(8);
+			let audio = Audio::start(Devices::default(), capture, playback, |_| {}).unwrap();
+			let (controls, _) = watch::channel(Controls::default());
+			let (_, events) = mpsc::sync_channel(8);
+			let (_, speakers) = watch::channel([0; 64]);
+			let (camera_frames, _) = tokio::sync::mpsc::channel(1);
+			let stream_audio = std::array::from_fn(|_| mpsc::sync_channel(8).0);
+			Live {
+				generation: pending.generation,
+				channel: pending.channel,
+				request,
+				user: pending.user,
+				peer: pending.peer,
+				ring_pending: false,
+				cues: CallCues::default(),
+				session: Zeroizing::new("synthetic-session".into()),
+				negotiation_revision: 2,
+				moved: None,
+				closed: None,
+				server_changed: None,
+				negotiation: None,
+				media_ready: true,
+				waiting_for_peer: false,
+				identity: discord_voice::Identity::generate(),
+				audio,
+				controls,
+				events,
+				diagnostics: watch::channel(None).1,
+				failure: Arc::new(OnceLock::new()),
+				speakers,
+				task: runtime.spawn(std::future::pending::<()>()),
+				devices: Devices::default(),
+				device_deadline: None,
+				camera_frames,
+				camera_negotiated: false,
+				video_settings: Default::default(),
+				remote_video: Arc::new(std::sync::Mutex::new(Vec::new())),
+				remote_hdr: Arc::new(std::sync::Mutex::new(Vec::new())),
+				stream_audio,
+				effects: Default::default(),
+			}
+		};
+
+		for gateway_reset in [false, true] {
+			let mut state = test_support::demo_state();
+			state.demo = false;
+			state.gateway_connected = true;
+			state.start_call(Id(25), false).unwrap();
+			let request = state.voice.active.as_ref().unwrap().request;
+			state.voice.active.as_mut().unwrap().connected_at = Some(Instant::now());
+			let mut manager = Voice::default();
+			manager.begin(&state, false).unwrap();
+			let pending = manager.pending.take().unwrap();
+			let mut live = make_live(pending, request);
+			if gateway_reset {
+				live.moved = Some(Instant::now());
+			} else {
+				live.cues.joined = true;
+				live.failure.set(voice::CONNECTION_CLOSED).unwrap();
+				live.closed = Instant::now().checked_sub(MOVE_GRACE);
+			}
+			manager.live = Some(live);
+			if gateway_reset {
+				let generation = state.generation;
+				let mut event = Event::Resync;
+				let failure = manager.observe(&state, &mut event).unwrap();
+				state.apply(client_core::Envelope { generation, event });
+				assert!(manager.fail_or_rejoin(&mut state, failure).is_none());
+			} else {
+				let _ = manager.poll(&runtime, &mut state, &mut ui, &ctx);
+			}
+			let call = state.voice.active.as_ref().expect("the call is kept");
+			assert!(call.phase != Phase::Failed && call.reconnecting.is_some());
+			assert!(manager.live.is_none() && manager.pending.is_none());
+			assert!(
+				manager
+					.rejoin
+					.as_ref()
+					.is_some_and(|rejoin| rejoin.attempt == 1)
+			);
+		}
+
+		// Terminal close beats a waiting NewServer.
+		let mut state = test_support::demo_state();
+		state.demo = false;
+		state.gateway_connected = true;
+		state.start_call(Id(25), false).unwrap();
+		let request = state.voice.active.as_ref().unwrap().request;
+		state.voice.active.as_mut().unwrap().connected_at = Some(Instant::now());
+		let mut manager = Voice::default();
+		manager.begin(&state, false).unwrap();
+		let pending = manager.pending.take().unwrap();
+		let mut live = make_live(pending, request);
+		live.server_changed = Some(NewServer {
+			at: Instant::now(),
+			token: Secret::new("next".into()).unwrap(),
+			endpoint: "next.discord.media".into(),
+			revision: Some(3),
+		});
+		live.failure
+			.set(discord_voice::DISCONNECTED_BY_DISCORD)
+			.unwrap();
+		manager.live = Some(live);
+		let _ = manager.poll(&runtime, &mut state, &mut ui, &ctx);
+		assert_eq!(state.voice.active.as_ref().unwrap().phase, Phase::Failed);
+		assert!(manager.live.is_none() && manager.pending.is_none());
+
+		// A new server restarts media after MOVE_GRACE instead of failing terminally.
+		let mut state = test_support::demo_state();
+		state.demo = false;
+		state.gateway_connected = true;
+		state.start_call(Id(25), false).unwrap();
+		let request = state.voice.active.as_ref().unwrap().request;
+		let mut manager = Voice::default();
+		manager.begin(&state, false).unwrap();
+		let pending = manager.pending.take().unwrap();
+		manager.live = Some(make_live(pending, request));
+		let mut server = Event::Voice(voice::Event::Server {
+			request,
+			channel: Id(25),
+			negotiation_revision: Some(3),
+			token: Some(Secret::new("next".into()).unwrap()),
+			endpoint: Some("next.discord.media".into()),
+		});
+		assert!(manager.observe(&state, &mut server).is_none());
+		manager
+			.live
+			.as_mut()
+			.unwrap()
+			.server_changed
+			.as_mut()
+			.unwrap()
+			.at = Instant::now().checked_sub(MOVE_GRACE).unwrap();
+		let _ = manager.poll(&runtime, &mut state, &mut ui, &ctx);
+		assert!(manager.live.is_none());
+		assert!(manager.pending.as_ref().is_some_and(|pending| {
+			pending
+				.server
+				.as_ref()
+				.is_some_and(|(token, _)| token.expose() == "next")
+		}));
+	}
+
+	#[test]
+	fn a_moved_call_follows_the_new_server_without_stopping_or_manual_flag() {
+		let runtime = Runtime::new().unwrap();
+		let mut state = test_support::demo_state();
+		state.demo = false;
+		state.gateway_connected = true;
+		state.start_call(Id(25), false).unwrap();
+		let request = state.voice.active.as_ref().unwrap().request;
+		let mut manager = Voice::default();
+		manager.begin(&state, false).unwrap();
+		let pending = manager.pending.take().unwrap();
+		let (capture, _) = mpsc::sync_channel(8);
+		let (_, playback) = mpsc::sync_channel(8);
+		let audio = Audio::start(Devices::default(), capture, playback, |_| {}).unwrap();
+		let (controls, _) = watch::channel(Controls::default());
+		let (_, events) = mpsc::sync_channel(8);
+		let (_, speakers) = watch::channel([0; 64]);
+		let (camera_frames, _) = tokio::sync::mpsc::channel(1);
+		let stream_audio = std::array::from_fn(|_| mpsc::sync_channel(8).0);
+		manager.live = Some(Live {
+			generation: pending.generation,
+			channel: Id(25),
+			request,
+			user: pending.user,
+			peer: pending.peer,
+			ring_pending: false,
+			cues: CallCues {
+				joined: true,
+				..CallCues::default()
+			},
+			session: Zeroizing::new("synthetic-session".into()),
+			negotiation_revision: 2,
+			moved: None,
+			closed: None,
+			server_changed: None,
+			negotiation: None,
+			media_ready: true,
+			waiting_for_peer: false,
+			identity: discord_voice::Identity::generate(),
+			audio,
+			controls,
+			events,
+			diagnostics: watch::channel(None).1,
+			failure: Arc::new(OnceLock::new()),
+			speakers,
+			task: runtime.spawn(std::future::pending::<()>()),
+			devices: Devices::default(),
+			device_deadline: None,
+			camera_frames,
+			camera_negotiated: false,
+			video_settings: Default::default(),
+			remote_video: Arc::new(std::sync::Mutex::new(Vec::new())),
+			remote_hdr: Arc::new(std::sync::Mutex::new(Vec::new())),
+			stream_audio,
+			effects: Default::default(),
+		});
+
+		let mut moved_channel = state
+			.channels
+			.iter()
+			.find(|channel| channel.id == Id(25))
+			.unwrap()
+			.clone();
+		moved_channel.id = Id(26);
+		moved_channel.name = "Moved room".into();
+		state.channels.push(moved_channel);
+		let mut moved = Event::Voice(voice::Event::Moved {
+			channel: Id(26),
+			request,
+		});
+		assert!(manager.observe(&state, &mut moved).is_none());
+		let Event::Voice(moved_event) = moved else {
+			unreachable!()
+		};
+		state.apply_voice(moved_event);
+		assert_eq!(state.voice.active.as_ref().unwrap().channel, Id(26));
+		assert!(manager.live.is_some());
+		assert!(manager.moved_cue);
+		let mut server = Event::Voice(voice::Event::Server {
+			request,
+			channel: Id(26),
+			negotiation_revision: Some(2),
+			token: Some(Secret::new("moved-tok".into()).unwrap()),
+			endpoint: Some("moved.discord.media".into()),
+		});
+		assert!(manager.observe(&state, &mut server).is_none());
+		assert!(manager.live.is_none());
+		let pending = manager
+			.pending
+			.as_ref()
+			.expect("follow_move should restart media");
+		assert_eq!(pending.channel, Id(26));
+		assert!(pending.followed_move && pending.local_join_cued);
+		assert!(pending.server.as_ref().is_some_and(|(token, endpoint)| {
+			token.expose() == "moved-tok" && endpoint == "moved.discord.media"
+		}));
 	}
 }

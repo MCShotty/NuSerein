@@ -440,108 +440,9 @@ impl MessagingUi {
 		let reset_scroll = self.member_extent.is_none_or(|(key, _)| key != member_key);
 		if reset_scroll {
 			self.member_extent = Some((member_key, 100));
-			self.member_filter.clear();
-		}
-		if has_entry {
-			egui::Frame::new()
-				.inner_margin(egui::Margin {
-					left: 8,
-					right: 8,
-					top: 6,
-					bottom: 6,
-				})
-				.show(ui, |ui| {
-					design::search_input(
-						ui,
-						("member-list-filter", guild_or_channel),
-						&mut self.member_filter,
-						"server-roles-members-search-members",
-					);
-				});
-		}
-		let filter_query = self.member_filter.trim().to_lowercase();
-		let filtered_slots: Option<Vec<&model::MemberSlot>> =
-			(!filter_query.is_empty()).then(|| {
-				let mut seen = std::collections::BTreeSet::new();
-				let mut matches = Vec::new();
-				let mut accept = |slot: &model::MemberSlot| -> bool {
-					let model::MemberSlot::Person(member) = slot else {
-						return false;
-					};
-					if !seen.insert(member.user.id) {
-						return false;
-					}
-					let nick = state
-						.member_nickname(channel, member.user.id)
-						.unwrap_or(member.nick.as_deref());
-					let display = state.user_display_name(&member.user);
-					nick.is_some_and(|n| n.to_lowercase().contains(&filter_query))
-						|| display.to_lowercase().contains(&filter_query)
-						|| member.user.name.to_lowercase().contains(&filter_query)
-						|| member
-							.user
-							.username
-							.as_deref()
-							.is_some_and(|u| u.to_lowercase().contains(&filter_query))
-				};
-				if complete_roster {
-					for slot in list.slots.iter().flatten() {
-						if accept(slot) {
-							matches.push(slot);
-						}
-					}
-				} else if lazy {
-					let scan = self
-						.member_extent
-						.unwrap()
-						.1
-						.min(list.total.min(250_000) as usize);
-					for index in 0..scan {
-						if let Some(slot) = state.member_slot(index).or_else(|| {
-							(index >= start)
-								.then(|| list.slots.get(index - start).and_then(Option::as_ref))
-								.flatten()
-						}) && accept(slot)
-						{
-							matches.push(slot);
-						}
-					}
-				} else if let Some(rows) = &thread_rows {
-					for (slot, _) in rows {
-						let slot = slot.as_ref();
-						if accept(slot) {
-							matches.push(slot);
-						}
-					}
-				} else {
-					for slot in list.slots.iter().flatten() {
-						if accept(slot) {
-							matches.push(slot);
-						}
-					}
-				}
-				matches
-			});
-		if let Some(matches) = &filtered_slots
-			&& matches.is_empty()
-		{
-			egui::Frame::new()
-				.inner_margin(egui::Margin::symmetric(12, 8))
-				.show(ui, |ui| {
-					ui.label(
-						RichText::new(crate::i18n::translate(
-							"search-filters-user-picker-no-matching-users",
-						))
-						.small()
-						.color(colors.muted),
-					);
-				});
-			return;
 		}
 		let total = list.total.min(250_000) as usize;
-		let row_count = if let Some(matches) = &filtered_slots {
-			matches.len()
-		} else if lazy {
+		let row_count = if lazy {
 			self.member_extent.unwrap().1.min(total)
 		} else {
 			thread_rows.as_ref().map_or(list.slots.len(), Vec::len)
@@ -559,9 +460,7 @@ impl MessagingUi {
 			.show_rows(ui, 42.0, row_count, |ui, range| {
 				visible = range.clone();
 				for index in range {
-					let slot = if let Some(matches) = &filtered_slots {
-						matches.get(index).copied()
-					} else if complete_roster {
+					let slot = if complete_roster {
 						list.slots.get(index).and_then(Option::as_ref)
 					} else if lazy {
 						state.member_slot(index).or_else(|| {
@@ -880,9 +779,7 @@ impl MessagingUi {
 				}
 			});
 		ui.spacing_mut().item_spacing.y = row_spacing;
-		let is_filtered = filtered_slots.is_some();
-		drop(filtered_slots);
-		if lazy && !is_filtered && !visible.is_empty() {
+		if lazy && !visible.is_empty() {
 			let first = visible.start;
 			let mut last = visible.end.saturating_sub(1);
 			if row_count < total
@@ -2051,33 +1948,24 @@ impl MessagingUi {
 							}
 						}
 					}
-					let needs_reload = !state.gateway_connected
-						|| state.freshness != Freshness::Fresh
-						|| state.history_failure.is_some()
-						|| state.history_targeted
-						|| state.history_after.is_some()
-						|| state.status.starts_with("Could not ")
-						|| state.status.starts_with("Original message");
 					let enabled =
 						Self::can_reload_history(state) || Self::can_reconnect_gateway(state);
-					if needs_reload {
-						let reload = ui
-							.add_enabled_ui(enabled, |ui| {
-								icons::button(
-									ui,
-									icons::Icon::Reload,
-									32.0,
-									&language.text(if Self::can_reconnect_gateway(state) {
-										"history-reconnect-action"
-									} else {
-										"reload-history"
-									}),
-								)
-							})
-							.inner;
-						if reload.clicked() {
-							self.reload_history(state, commands);
-						}
+					let reload = ui
+						.add_enabled_ui(enabled, |ui| {
+							icons::button(
+								ui,
+								icons::Icon::Reload,
+								32.0,
+								&language.text(if Self::can_reconnect_gateway(state) {
+									"history-reconnect-action"
+								} else {
+									"reload-history"
+								}),
+							)
+						})
+						.inner;
+					if reload.clicked() {
+						self.reload_history(state, commands);
 					}
 				}
 				if let Some(channel) = state.selected.filter(|_| {

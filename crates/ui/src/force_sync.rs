@@ -295,7 +295,19 @@ impl MessagingUi {
 		if !self.force_sync_open {
 			return;
 		}
+		if self
+			.force_sync_clear_confirm
+			.is_some_and(|(generation, _)| generation != state.generation)
+		{
+			self.force_sync_clear_confirm = None;
+		}
 		let progress = self.force_sync_progress.as_ref();
+		let available = state.demo || state.gateway_connected;
+		let active = progress.is_some_and(|p| p.status.active());
+		let clear_scope = progress.map_or(Scope::Account, |p| p.scope);
+		if !available || active {
+			self.force_sync_clear_confirm = None;
+		}
 		let response =
 			dialog::Dialog::new("force-sync-progress", i18n::translate("force-sync-title"))
 				.subtitle(i18n::translate("force-sync-background"))
@@ -387,6 +399,50 @@ impl MessagingUi {
 								design::hint(ui, "force-sync-preparing");
 							}
 						});
+						if available && !active {
+							ui.add_space(8.0);
+							if self.force_sync_clear_confirm
+								== Some((state.generation, clear_scope))
+							{
+								design::card(ui, |ui| {
+									design::hint(ui, "force-sync-clear-rebuild-description");
+									ui.add_space(6.0);
+									ui.horizontal_wrapped(|ui| {
+										ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+										if design::button(
+											ui,
+											"force-sync-clear-rebuild-confirm",
+											design::ButtonKind::Danger,
+										)
+										.clicked()
+										{
+											self.force_sync_clear_confirm = None;
+											if self.force_sync_clear_rebuild.is_none() {
+												self.force_sync_clear_rebuild = Some(clear_scope);
+											}
+										}
+										if design::button(
+											ui,
+											"dialog-module-cancel",
+											design::ButtonKind::Neutral,
+										)
+										.clicked()
+										{
+											self.force_sync_clear_confirm = None;
+										}
+									});
+								});
+							} else if design::button(
+								ui,
+								"force-sync-clear-rebuild",
+								design::ButtonKind::Outline,
+							)
+							.clicked()
+							{
+								self.force_sync_clear_confirm =
+									Some((state.generation, clear_scope));
+							}
+						}
 					});
 					dialog.footer(|ui| {
 						ui.horizontal_wrapped(|ui| {
@@ -400,6 +456,7 @@ impl MessagingUi {
 				});
 		if response.close {
 			self.force_sync_open = false;
+			self.force_sync_clear_confirm = None;
 		}
 	}
 }
@@ -685,5 +742,128 @@ mod tests {
 			view.force_sync_progress.as_ref().unwrap().status,
 			Status::Running
 		);
+	}
+
+	#[test]
+	fn clear_and_rebuild_requires_inline_confirmation_and_resets_on_close_or_generation() {
+		crate::i18n::set_current(crate::i18n::Language::English);
+		let ctx = egui::Context::default();
+		design::apply(&ctx);
+		let mut state = test_support::chat_demo_state();
+		let mut view = MessagingUi {
+			force_sync_open: true,
+			force_sync_progress: Some(progress(Status::Complete)),
+			..Default::default()
+		};
+		let run = |view: &mut MessagingUi, state: &client_core::State, events: Vec<egui::Event>| {
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(520.0, 760.0),
+					)),
+					events,
+					..Default::default()
+				},
+				|ui| view.show_force_sync(ui.ctx(), state),
+			);
+			let mut labels = Vec::new();
+			for shape in &output.shapes {
+				crate::test_ui::logical_text(&shape.shape, &mut labels);
+			}
+			output.drop_without_applying_deltas();
+			labels
+		};
+		let click = |pos| {
+			vec![
+				egui::Event::PointerMoved(pos),
+				egui::Event::PointerButton {
+					pos,
+					button: egui::PointerButton::Primary,
+					pressed: true,
+					modifiers: egui::Modifiers::NONE,
+				},
+				egui::Event::PointerButton {
+					pos,
+					button: egui::PointerButton::Primary,
+					pressed: false,
+					modifiers: egui::Modifiers::NONE,
+				},
+			]
+		};
+		for _ in 0..2 {
+			run(&mut view, &state, vec![]);
+		}
+		let labels = run(&mut view, &state, vec![]);
+		let pos = labels
+			.iter()
+			.find(|(s, _)| s == "Clear & rebuild cached history")
+			.expect("clear & rebuild button visible when complete")
+			.1
+			.center();
+		run(&mut view, &state, click(pos));
+		assert_eq!(view.force_sync_clear_rebuild, None);
+		assert_eq!(view.force_sync_action, None);
+		assert_eq!(
+			view.force_sync_clear_confirm,
+			Some((state.generation, Scope::Server(Id(10))))
+		);
+		let labels = run(&mut view, &state, vec![]);
+		let cancel_pos = labels
+			.iter()
+			.find(|(s, _)| s == "Cancel")
+			.expect("inline cancel visible")
+			.1
+			.center();
+		run(&mut view, &state, click(cancel_pos));
+		assert_eq!(view.force_sync_clear_confirm, None);
+		assert_eq!(view.force_sync_clear_rebuild, None);
+
+		let labels = run(&mut view, &state, vec![]);
+		let pos = labels
+			.iter()
+			.find(|(s, _)| s == "Clear & rebuild cached history")
+			.unwrap()
+			.1
+			.center();
+		run(&mut view, &state, click(pos));
+		state.generation += 1;
+		run(&mut view, &state, vec![]);
+		assert_eq!(view.force_sync_clear_confirm, None);
+
+		let labels = run(&mut view, &state, vec![]);
+		let pos = labels
+			.iter()
+			.find(|(s, _)| s == "Clear & rebuild cached history")
+			.unwrap()
+			.1
+			.center();
+		run(&mut view, &state, click(pos));
+		let labels = run(&mut view, &state, vec![]);
+		let confirm_pos = labels
+			.iter()
+			.find(|(s, _)| s == "Clear and rebuild")
+			.expect("inline confirm visible")
+			.1
+			.center();
+		run(&mut view, &state, click(confirm_pos));
+		assert_eq!(view.force_sync_clear_confirm, None);
+		assert_eq!(view.force_sync_clear_rebuild, Some(Scope::Server(Id(10))));
+		assert_eq!(view.force_sync_action, None);
+		// Closing via Escape clears any pending inline confirmation.
+		view.force_sync_clear_confirm = Some((state.generation, Scope::Server(Id(10))));
+		run(
+			&mut view,
+			&state,
+			vec![egui::Event::Key {
+				key: egui::Key::Escape,
+				physical_key: None,
+				pressed: true,
+				repeat: false,
+				modifiers: egui::Modifiers::NONE,
+			}],
+		);
+		assert!(!view.force_sync_open);
+		assert_eq!(view.force_sync_clear_confirm, None);
 	}
 }

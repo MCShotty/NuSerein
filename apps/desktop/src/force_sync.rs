@@ -12,7 +12,7 @@ use ui::force_sync::{Action, Outcome, Progress, Scope, Section, Stage, Status};
 const MAX_TARGETS: usize = 10_000;
 const MAX_CHECKPOINT: usize = 1024 * 1024;
 const LAST_STEP: u8 = 11;
-const MAX_STALE_RETRIES: u8 = 3;
+const MAX_STALE_RETRIES: u8 = 6;
 const MAX_READ_RETRIES: u8 = 2;
 const MAX_ACTIVE_PAGES: usize = 400;
 static NEXT_JOB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -601,6 +601,7 @@ pub(super) struct Sync {
 	pending_page: Option<PageCommit>,
 	revision_requested: bool,
 	revision: Option<u64>,
+	revision_target: Option<(u64, u64, Id)>,
 	checkpoint_loaded: Option<(u64, Id)>,
 	clear_checkpoint: bool,
 	metadata_revision: u64,
@@ -628,6 +629,26 @@ pub(super) struct Sync {
 }
 
 impl Sync {
+	pub(super) fn reset_revision_wait(&mut self) {
+		self.revision = None;
+		self.revision_requested = false;
+		self.revision_target = None;
+	}
+	fn reset_transient(&mut self, clear_resume: bool) {
+		self.active = None;
+		self.pending_page = None;
+		self.reset_revision_wait();
+		self.retry_read = None;
+		self.stale_retries = 0;
+		self.read_retries = 0;
+		self.preference = None;
+		self.preference_due = None;
+		self.next_read = None;
+		if clear_resume {
+			self.resume = None;
+			self.needs_revalidate = false;
+		}
+	}
 	fn history_change(&self, event: &Event) -> Option<(Id, Id)> {
 		self.job
 			.as_ref()?
@@ -643,14 +664,17 @@ impl Sync {
 		}
 	}
 	fn reject_stale(&mut self, job: &mut Job, read: &Read) {
-		self.revision = None;
-		self.revision_requested = false;
+		self.reset_revision_wait();
 		self.stale_retries = self.stale_retries.saturating_add(1);
 		if self.stale_retries >= MAX_STALE_RETRIES {
 			job.record(job.stage(), Outcome::Partial);
 			job.details[Job::stage_index(job.stage())] = 7;
 			job.skip_read(read);
 			self.retry_read = None;
+			self.next_read = None;
+		} else {
+			let delay = Duration::from_secs(u64::from(self.stale_retries).min(5));
+			self.next_read = Some(Instant::now() + delay);
 		}
 		self.dirty = true;
 	}
@@ -682,7 +706,73 @@ impl Sync {
 	}
 }
 
+fn finish_server_rebuild(
+	queued_scoped: bool,
+	guild: Id,
+	pending_rebuild: &mut Option<Scope>,
+) -> Option<Action> {
+	if queued_scoped {
+		Some(Action::Start(Scope::Server(guild)))
+	} else {
+		*pending_rebuild = Some(Scope::Server(guild));
+		None
+	}
+}
+
 impl Desktop {
+	fn reload_channel_after_force_sync(&mut self, channel: Id) {
+		if self.state.auth == AuthState::Authenticated
+			&& self.state.selected == Some(channel)
+			&& !self.state.history_targeted
+			&& self.state.history_after.is_none()
+			&& self.state.history_before.is_none()
+			&& self.state.can_read_history(channel)
+		{
+			self.state.invalidate_channel_history(channel);
+			let command = self.state.history(None);
+			self.command(command);
+		}
+	}
+	fn handle_force_sync_clear_rebuild(&mut self, account: Id, scope: Scope) {
+		match scope {
+			Scope::Server(guild) => {
+				let reload = self
+					.state
+					.selected
+					.filter(|id| self.state.channel(*id).and_then(|c| c.guild) == Some(guild));
+				let channels = self.guild_cache_channels(guild);
+				self.state.invalidate_guild_history(guild);
+				let queued_scoped =
+					self.invalidate_cache_scope(cache::Operation::RemoveServer { guild, channels });
+				self.force_sync.reset_revision_wait();
+				if let Some(channel) = reload {
+					self.reload_channel_after_force_sync(channel);
+				}
+				if let Some(action) = finish_server_rebuild(
+					queued_scoped,
+					guild,
+					&mut self.pending_force_sync_rebuild,
+				) {
+					self.force_sync_action(action);
+				}
+			}
+			Scope::Account => {
+				let reload = self.state.selected;
+				let waits_for_clear =
+					!self.state.demo && !self.fixture_only && self.cache.is_some();
+				self.request_history_clear(account);
+				self.state.invalidate_all_resident_history();
+				if let Some(channel) = reload {
+					self.reload_channel_after_force_sync(channel);
+				}
+				if waits_for_clear {
+					self.pending_force_sync_rebuild = Some(Scope::Account);
+				} else {
+					self.force_sync_action(Action::Start(Scope::Account));
+				}
+			}
+		}
+	}
 	pub(super) fn poll_force_sync(&mut self, ctx: &eframe::egui::Context) {
 		let Some(account) = self.state.user.as_ref().map(|u| u.id) else {
 			if let Some(cache) = &self.cache {
@@ -752,6 +842,9 @@ impl Desktop {
 			self.force_sync.needs_revalidate = true;
 			self.force_sync.job = Some(job);
 		}
+		if let Some(scope) = self.messaging.force_sync_clear_rebuild.take() {
+			self.handle_force_sync_clear_rebuild(account, scope);
+		}
 		if let Some(action) = self.messaging.force_sync_action.take() {
 			self.force_sync_action(action);
 		}
@@ -780,8 +873,7 @@ impl Desktop {
 			job.roster_started = false;
 			self.cancel_force_sync_roster();
 			self.force_sync.active = None;
-			self.force_sync.revision = None;
-			self.force_sync.revision_requested = false;
+			self.force_sync.reset_revision_wait();
 			self.force_sync.dirty = true;
 		}
 		if self.state.gateway_connected && job.status == 2 {
@@ -860,7 +952,7 @@ impl Desktop {
 	fn force_sync_action(&mut self, action: Action) {
 		match action {
 			Action::Start(scope) => {
-				if self.force_sync.job.as_ref().is_some_and(|j| j.status < 3) {
+				if self.force_sync.job.as_ref().is_some_and(|j| j.status == 0) {
 					return;
 				}
 				if self.state.demo {
@@ -872,13 +964,7 @@ impl Desktop {
 					// Explicit sync retries presentation writes after storage pressure clears.
 					self.server_cache_failed = false;
 					self.cancel_force_sync_roster();
-					self.force_sync.active = None;
-					self.force_sync.pending_page = None;
-					self.force_sync.revision = None;
-					self.force_sync.revision_requested = false;
-					self.force_sync.retry_read = None;
-					self.force_sync.next_read = None;
-					self.force_sync.preference_due = None;
+					self.force_sync.reset_transient(true);
 					self.force_sync.job = Some(job);
 					self.force_sync.dirty = true;
 				}
@@ -887,9 +973,7 @@ impl Desktop {
 				if let Some(j) = &mut self.force_sync.job {
 					j.status = 1;
 				}
-				self.force_sync.active = None;
-				self.force_sync.revision = None;
-				self.force_sync.revision_requested = false;
+				self.force_sync.reset_transient(false);
 				self.force_sync.dirty = true;
 				self.cancel_force_sync_roster();
 			}
@@ -921,11 +1005,7 @@ impl Desktop {
 				if let Some(j) = &mut self.force_sync.job {
 					j.status = 4;
 				}
-				self.force_sync.active = None;
-				self.force_sync.pending_page = None;
-				self.force_sync.preference = None;
-				self.force_sync.preference_due = None;
-				self.force_sync.next_read = None;
+				self.force_sync.reset_transient(true);
 				self.force_sync.dirty = false;
 				self.force_sync.clear_checkpoint = true;
 				self.cancel_force_sync_roster();
@@ -1044,6 +1124,7 @@ impl Desktop {
 							channel: target.id,
 						}) {
 						self.force_sync.revision_requested = true;
+						self.force_sync.revision_target = Some((job.id, job.request, target.id));
 					}
 					return;
 				}
@@ -1161,16 +1242,13 @@ impl Desktop {
 				if self.force_sync.defer_read(failure, Instant::now()) {
 					return;
 				}
-				if matches!(read, Read::Channels { .. }) {
+				if matches!(read, Read::Channels { .. }) && job.targets.is_empty() {
+					// Preserve fallback targets without masking the failed channel refresh as Updated.
 					job.discover(&self.state);
-					if !job.targets.is_empty() {
-						job.record(stage, Outcome::Updated);
-					}
 				}
 				job.record_failure(stage, failure);
 				job.skip_read(&read);
-				self.force_sync.revision = None;
-				self.force_sync.revision_requested = false;
+				self.force_sync.reset_revision_wait();
 				self.force_sync.retry_read = None;
 				self.force_sync.next_read = None;
 				return;
@@ -1293,8 +1371,10 @@ impl Desktop {
 					job.record_failure(Stage::History, Failure::Busy);
 					job.next_channel();
 				}
-				self.force_sync.revision = None;
-				self.force_sync.revision_requested = false;
+				if let Some(channel) = self.state.take_force_sync_reload_channel() {
+					self.reload_channel_after_force_sync(channel);
+				}
+				self.force_sync.reset_revision_wait();
 			}
 			ReadResult::Archives(page) => {
 				let Read::Archives {
@@ -1426,6 +1506,9 @@ impl Desktop {
 					job.record(Stage::Members, Outcome::Partial);
 				}
 				let applied = self.state.apply_force_sync_result(other);
+				if let Some(channel) = self.state.take_force_sync_reload_channel() {
+					self.reload_channel_after_force_sync(channel);
+				}
 				for channel in previously_readable {
 					if !self.state.can_read_history(channel)
 						&& let Some(cache) = &self.cache
@@ -1545,17 +1628,18 @@ impl Desktop {
 				epoch,
 				result,
 			} => {
-				if generation == self.state.generation
+				let matches_job = generation == self.state.generation
 					&& self.force_sync.job.as_ref().is_some_and(|j| {
 						j.id == *job
 							&& j.request == *request
 							&& j.targets
 								.get(j.channel_index)
 								.is_some_and(|t| t.id == *channel)
-					}) {
+					});
+				if matches_job {
 					match result {
 						Ok(revision) if self.force_sync_epoch_valid(generation, *epoch) => {
-							self.force_sync.revision = Some(*revision)
+							self.force_sync.revision = Some(*revision);
 						}
 						_ => {
 							if let Some(j) = &mut self.force_sync.job {
@@ -1563,9 +1647,17 @@ impl Desktop {
 								j.details[Job::stage_index(Stage::History)] = 6;
 								j.next_channel();
 							}
-							self.force_sync.revision_requested = false;
+							self.force_sync.reset_revision_wait();
 						}
 					}
+				} else if self
+					.force_sync
+					.revision_target
+					.is_none_or(|target| target == (*job, *request, *channel))
+				{
+					// Clear a superseded wait flag without clobbering a newer job's request.
+					self.force_sync.revision_requested = false;
+					self.force_sync.revision_target = None;
 				}
 				true
 			}
@@ -1586,6 +1678,7 @@ impl Desktop {
 				{
 					let page = self.force_sync.pending_page.take().expect("page checked");
 					let current_epoch = self.force_sync_epoch_valid(generation, *epoch);
+					let mut reload = None;
 					let j = self.force_sync.job.as_mut().expect("job checked");
 					match result {
 						_ if !current_epoch => {
@@ -1595,10 +1688,14 @@ impl Desktop {
 						}
 						Ok(saved) if !saved.stale => {
 							self.force_sync.stale_retries = 0;
+							self.force_sync.next_read = None;
 							j.messages_saved += saved.saved as u64;
 							if page.done {
 								j.record(Stage::History, Outcome::Updated);
 								j.next_channel();
+								if self.state.selected == Some(page.channel) {
+									reload = Some(page.channel);
+								}
 							} else {
 								j.before = page.next;
 							}
@@ -1611,6 +1708,12 @@ impl Desktop {
 								j.details[Job::stage_index(Stage::History)] = 7;
 								j.next_channel();
 								self.force_sync.retry_read = None;
+								self.force_sync.next_read = None;
+							} else {
+								let delay = Duration::from_secs(
+									u64::from(self.force_sync.stale_retries).min(5),
+								);
+								self.force_sync.next_read = Some(Instant::now() + delay);
 							}
 						}
 						Err(error) => {
@@ -1619,6 +1722,9 @@ impl Desktop {
 						}
 					}
 					self.force_sync.dirty = true;
+					if let Some(channel) = reload {
+						self.reload_channel_after_force_sync(channel);
+					}
 				}
 				true
 			}
@@ -1719,8 +1825,7 @@ impl Desktop {
 		{
 			// A missing disk fence cannot permit an old page to overwrite a live edit.
 			self.force_sync.active = None;
-			self.force_sync.revision = None;
-			self.force_sync.revision_requested = false;
+			self.force_sync.reset_revision_wait();
 			if let Some(job) = &mut self.force_sync.job {
 				job.record(Stage::History, Outcome::Partial);
 				job.next_channel();
@@ -3512,5 +3617,84 @@ mod tests {
 			own,
 			Some(guild)
 		));
+	}
+
+	#[test]
+	fn force_sync_transient_reset_and_superseded_revision_clear() {
+		let mut sync = Sync {
+			revision: Some(7),
+			revision_requested: true,
+			revision_target: Some((1, 2, Id(3))),
+			stale_retries: 4,
+			read_retries: 2,
+			next_read: Some(Instant::now() + Duration::from_secs(5)),
+			preference: Some(9),
+			preference_due: Some(Instant::now() + Duration::from_secs(10)),
+			needs_revalidate: true,
+			..Default::default()
+		};
+
+		// Partial reset (Pause) keeps needs_revalidate while clearing transient fields.
+		sync.reset_transient(false);
+		assert!(
+			sync.revision.is_none() && !sync.revision_requested && sync.revision_target.is_none()
+		);
+		assert_eq!(sync.stale_retries, 0);
+		assert_eq!(sync.read_retries, 0);
+		assert!(
+			sync.next_read.is_none() && sync.preference.is_none() && sync.preference_due.is_none()
+		);
+		assert!(sync.needs_revalidate);
+
+		// Full reset (Start/Cancel) clears needs_revalidate too.
+		sync.reset_transient(true);
+		assert!(!sync.needs_revalidate);
+
+		// Stale retries back off up to MAX_STALE_RETRIES before skipping.
+		let state = test_support::demo_state();
+		let mut job = Job::new(&state, Scope::Account).unwrap();
+		let read = Read::Guild {
+			guild: Id(1),
+			user: job.account,
+		};
+		for expected in 1..MAX_STALE_RETRIES {
+			sync.reject_stale(&mut job, &read);
+			assert_eq!(sync.stale_retries, expected);
+			assert!(sync.next_read.is_some());
+		}
+		sync.reject_stale(&mut job, &read);
+		assert!(sync.next_read.is_none());
+		assert!(sync.retry_read.is_none());
+	}
+
+	#[test]
+	fn clear_rebuild_server_waits_for_history_cleared_on_fallback() {
+		let guild = Id(10);
+		let cache = cache::Cache::start_with_store(
+			eframe::egui::Context::default(),
+			Err(local_store::StoreError::Unavailable),
+		);
+		let mut pending = None;
+		assert_eq!(
+			finish_server_rebuild(true, guild, &mut pending),
+			Some(Action::Start(Scope::Server(guild)))
+		);
+		assert_eq!(pending, None);
+
+		cache.history.block();
+		let queued_scoped = cache.invalidate_scope(
+			1,
+			Id(1),
+			cache::Operation::RemoveServer {
+				guild,
+				channels: vec![Id(100)],
+			},
+		);
+		assert!(!queued_scoped);
+		assert_eq!(
+			finish_server_rebuild(queued_scoped, guild, &mut pending),
+			None
+		);
+		assert_eq!(pending, Some(Scope::Server(guild)));
 	}
 }

@@ -112,7 +112,8 @@ mod tests {
 			let server=async{reply(&listener,inventory,None,200,&purchases).await;reply(&listener,profile,None,200,&current).await;reply(&listener,"PATCH /users/@me/profile",Some(json!({"collectibles_sku_ids":["7","8"]})),200,"{}").await;reply(&listener,profile,None,200,&saved).await;};
 			let api=make_api();let(result,())=tokio::join!(api.owned_cosmetics(Id(1),None,Some(change),false),server);assert_eq!(result.unwrap().current.equipped(Kind::Effect),Some(Id(8)));
 			for(status,expected)in[(403,Failure::Forbidden),(429,Failure::RateLimited),(500,Failure::Ambiguous)]{
-				let api=make_api();let server=async{reply(&listener,inventory,None,200,&purchases).await;reply(&listener,profile,None,200,&current).await;reply(&listener,"PATCH /users/@me/profile",Some(json!({"collectibles_sku_ids":["7","8"]})),status,"{}").await;};
+				let body=if status==429{r#"{"retry_after":0.05}"#}else{"{}"};
+				let api=make_api();let server=async{reply(&listener,inventory,None,200,&purchases).await;reply(&listener,profile,None,200,&current).await;reply(&listener,"PATCH /users/@me/profile",Some(json!({"collectibles_sku_ids":["7","8"]})),status,body).await;};
 				let(result,())=tokio::join!(api.owned_cosmetics(Id(1),None,Some(change),false),server);assert_eq!(result.err(),Some(expected));
 			}
 			let api=make_api();let server=async{reply(&listener,inventory,None,200,"[]").await;reply(&listener,profile,None,200,&current).await;};

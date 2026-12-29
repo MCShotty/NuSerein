@@ -529,6 +529,9 @@ pub struct View {
 	cancel: Option<u64>,
 }
 impl View {
+	pub(crate) fn clear_cancel(&mut self) {
+		self.cancel = None;
+	}
 	pub fn bytes(&self) -> usize {
 		self.pending.as_ref().map_or(0, |p| {
 			// The suspended transport retains its task-local target while the notice's

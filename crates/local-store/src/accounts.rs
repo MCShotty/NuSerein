@@ -235,6 +235,10 @@ mod tests {
 				"INSERT INTO messages(account,channel,id,author,name,content,edited,unsupported) VALUES(?1,'2','10','4','Synthetic','cached',0,0)",
 				[account.to_string()],
 			).unwrap();
+			store.0.execute(
+				"INSERT INTO history_ranges(account,channel,start_id,end_id,reaches_oldest) VALUES(?1,'2','10','10',0)",
+				[account.to_string()],
+			).unwrap();
 		}
 		store.save_draft(Id(1), Id(2), "pruned draft").unwrap();
 		store.save_draft(Id(2), Id(2), "retained draft").unwrap();

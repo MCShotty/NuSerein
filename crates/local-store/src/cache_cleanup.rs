@@ -11,6 +11,7 @@ const CACHE_TABLES: &[&str] = &[
 	"server_displays",
 	"channels",
 	"history_starts",
+	"history_ranges",
 	"history_channels",
 	"history_tombstones",
 	"history_sync",
@@ -122,6 +123,7 @@ impl LocalStore {
 				"messages",
 				"channels",
 				"history_starts",
+				"history_ranges",
 				"history_tombstones",
 				"history_sync",
 			] {
@@ -132,6 +134,68 @@ impl LocalStore {
 			self.delete_cache_rows("history_scopes", account, Some(("channel", channel)))?;
 			path.pop();
 		}
+		Ok(())
+	}
+	/// Remove cached history, member displays, expression catalogs, and server display
+	/// hints belonging only to `(account, guild)`. Unions channels recorded in
+	/// `history_scopes` for `(account, guild)` with the caller-provided `channels` slice
+	/// so ordinarily browsed channels (never written to `history_scopes`) are wiped too.
+	/// Other guilds, DMs, other accounts, and account-wide Force Sync checkpoints are preserved.
+	pub fn clear_server_history(&mut self, account: Id, guild: Id, channels: &[Id]) -> Result<()> {
+		if account.0 == 0 || guild.0 == 0 || channels.iter().any(|id| id.0 == 0) {
+			return Err(StoreError::Capacity);
+		}
+		let account_text = account.to_string();
+		let guild_text = guild.to_string();
+		let mut targets: std::collections::BTreeSet<Id> = channels.iter().copied().collect();
+		loop {
+			let next: Option<String> = self
+				.0
+				.query_row(
+					"SELECT channel FROM history_scopes WHERE account=?1 AND guild=?2 ORDER BY channel LIMIT 1",
+					params![account_text, guild_text],
+					|row| {
+						let text = row.get_ref(0)?.as_str()?;
+						if text.is_empty() || text.len() > 20 {
+							return Err(rusqlite::Error::InvalidQuery);
+						}
+						Ok(text.to_owned())
+					},
+				)
+				.optional()?;
+			let Some(channel) = next else {
+				break;
+			};
+			let channel = channel
+				.parse::<Id>()
+				.map_err(|_| StoreError::Incompatible)?;
+			targets.remove(&channel);
+			self.cleanup_channel_descendants(account, channel)?;
+		}
+		for channel in targets {
+			let scoped_guild: Option<Option<String>> = self
+				.0
+				.query_row(
+					"SELECT guild FROM history_scopes WHERE account=?1 AND channel=?2",
+					params![account_text, channel.to_string()],
+					|row| row.get(0),
+				)
+				.optional()?;
+			if let Some(existing_guild) = scoped_guild
+				&& existing_guild.as_deref() != Some(guild_text.as_str())
+			{
+				continue;
+			}
+			self.cleanup_channel_descendants(account, channel)?;
+		}
+		for table in ["member_displays", "expression_catalogs", "server_displays"] {
+			self.delete_cache_rows(table, account, Some(("guild", guild)))?;
+		}
+		self.0.execute(
+			"DELETE FROM sync_checkpoints WHERE account=?1 AND scope=?2",
+			params![account_text, guild_text],
+		)?;
+		self.reclaim_history_space()?;
 		Ok(())
 	}
 	fn advance_cleanup_revision(&self, account: Id, channel: Id) -> Result<()> {
@@ -229,6 +293,7 @@ mod tests {
 		let mut store = store();
 		for (account, channel) in [(1, 2), (1, 3), (9, 2)] {
 			store.0.execute("INSERT INTO messages(account,channel,id,author,name,content,edited,unsupported) VALUES(?1,?2,'10','4','Display','cached',0,0)",params![account.to_string(),channel.to_string()]).unwrap();
+			store.0.execute("INSERT INTO history_ranges(account,channel,start_id,end_id,reaches_oldest) VALUES(?1,?2,'10','10',0)",params![account.to_string(),channel.to_string()]).unwrap();
 		}
 		store
 			.save_draft(Id(1), Id(2), "draft survives cache cleanup")
@@ -257,7 +322,7 @@ mod tests {
 	#[test]
 	fn failed_cleanup_keeps_intent_and_forget_recovers_without_other_account_loss() {
 		let mut store = store();
-		store.0.execute_batch("INSERT INTO messages(account,channel,id,author,name,content,edited,unsupported) VALUES('1','2','9','4','Display','cached',0,0); INSERT INTO messages(account,channel,id,author,name,content,edited,unsupported) VALUES('9','2','9','4','Other','cached',0,0); CREATE TRIGGER reject_cache_delete BEFORE DELETE ON messages WHEN old.account='1' BEGIN SELECT RAISE(ABORT,'synthetic failure'); END;").unwrap();
+		store.0.execute_batch("INSERT INTO messages(account,channel,id,author,name,content,edited,unsupported) VALUES('1','2','9','4','Display','cached',0,0); INSERT INTO history_ranges(account,channel,start_id,end_id,reaches_oldest) VALUES('1','2','9','9',0); INSERT INTO messages(account,channel,id,author,name,content,edited,unsupported) VALUES('9','2','9','4','Other','cached',0,0); INSERT INTO history_ranges(account,channel,start_id,end_id,reaches_oldest) VALUES('9','2','9','9',0); CREATE TRIGGER reject_cache_delete BEFORE DELETE ON messages WHEN old.account='1' BEGIN SELECT RAISE(ABORT,'synthetic failure'); END;").unwrap();
 		store.save_draft(Id(1), Id(2), "remove on forget").unwrap();
 		store
 			.save_draft(Id(9), Id(2), "preserve other account")

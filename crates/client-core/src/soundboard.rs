@@ -195,6 +195,9 @@ pub struct Soundboard {
 	pub default: Catalog,
 	/// Sounds of the one server whose voice channel was last shown.
 	pub guild: Option<(Id, Catalog)>,
+	/// Bounded cache of soundboard catalogs received from Force Sync for other servers.
+	synced_sounds: std::collections::BTreeMap<Id, Vec<Sound>>,
+	synced_sounds_bytes: usize,
 	// An explicitly chosen source for this call only. No catalog fan-out.
 	external: Option<ExternalCatalog>,
 	// Per-account identities only. Restoring a favorite never admits audio playback.
@@ -215,10 +218,55 @@ pub struct Soundboard {
 	active_effects: Vec<ActiveEffect>,
 	pub error: Option<&'static str>,
 }
+const MAX_SYNCED_SOUND_GUILDS: usize = 16;
+const MAX_SYNCED_SOUND_BYTES: usize = 1024 * 1024;
 impl Soundboard {
 	fn next_request(&mut self) -> u64 {
 		self.sequence = self.sequence.wrapping_add(1).max(1);
 		self.sequence
+	}
+	pub(crate) fn store_synced_guild_sounds(&mut self, guild: Id, sounds: Vec<Sound>) {
+		let bytes = model::soundboard::sound_bytes(&sounds);
+		if bytes > MAX_SYNCED_SOUND_BYTES {
+			return;
+		}
+		if let Some(old) = self.synced_sounds.remove(&guild) {
+			self.synced_sounds_bytes = self
+				.synced_sounds_bytes
+				.saturating_sub(model::soundboard::sound_bytes(&old));
+		}
+		while self.synced_sounds.len() >= MAX_SYNCED_SOUND_GUILDS
+			|| self.synced_sounds_bytes.saturating_add(bytes) > MAX_SYNCED_SOUND_BYTES
+		{
+			let Some((_, evicted)) = self.synced_sounds.pop_first() else {
+				break;
+			};
+			self.synced_sounds_bytes = self
+				.synced_sounds_bytes
+				.saturating_sub(model::soundboard::sound_bytes(&evicted));
+		}
+		self.synced_sounds_bytes = self.synced_sounds_bytes.saturating_add(bytes);
+		self.synced_sounds.insert(guild, sounds);
+	}
+	pub(crate) fn remove_synced_guild_sounds(&mut self, guild: Id) {
+		if let Some(old) = self.synced_sounds.remove(&guild) {
+			self.synced_sounds_bytes = self
+				.synced_sounds_bytes
+				.saturating_sub(model::soundboard::sound_bytes(&old));
+		}
+	}
+	pub(crate) fn clear_synced_guild_sounds(&mut self) {
+		self.synced_sounds.clear();
+		self.synced_sounds_bytes = 0;
+	}
+	pub fn synced_guild_sounds(&self, guild: Id) -> Option<&[Sound]> {
+		if let Some((current, catalog)) = &self.guild
+			&& *current == guild
+			&& catalog.loaded
+		{
+			return Some(&catalog.sounds);
+		}
+		self.synced_sounds.get(&guild).map(Vec::as_slice)
 	}
 	pub fn is_favorite(&self, sound: &Sound) -> bool {
 		self.favorites.contains(&(sound.guild, sound.id))

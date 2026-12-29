@@ -1208,6 +1208,7 @@ impl Desktop {
 			window,
 			cached_history_request: Default::default(),
 			force_sync: Default::default(),
+			pending_force_sync_rebuild: None,
 			member_cache_load: Default::default(),
 			member_cache_search: Default::default(),
 			expression_cache: Default::default(),

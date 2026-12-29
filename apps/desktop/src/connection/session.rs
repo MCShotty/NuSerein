@@ -37,7 +37,17 @@ fn queue_write(
 	match sender.try_send(command) {
 		Ok(()) => Ok(()),
 		Err(mpsc::error::TrySendError::Full(command)) => {
-			emit(Event::CommandRejected(Box::new(command)))
+			// A send needs only its nonce back, so its text and budget charge stay small.
+			let event = match command {
+				Command::Send { nonce, .. }
+				| Command::VerifiedSend { nonce, .. }
+				| Command::Forward { nonce, .. } => Event::SendResult {
+					nonce,
+					result: Err(client_core::SENDING_TOO_FAST),
+				},
+				command => Event::Rejected(Box::new(command)),
+			};
+			emit(event)
 		}
 		Err(mpsc::error::TrySendError::Closed(_)) => Err(Failure::Network),
 	}
@@ -582,6 +592,7 @@ fn session_ending_failure(event: &Event) -> Option<Failure> {
 		| Event::PermissionsChanged
 		| Event::Permissions(_)
 		| Event::CommandRejected(_)
+		| Event::Rejected(_)
 		| Event::MemberSearchCooldown { .. } => None,
 	}
 }
@@ -703,6 +714,8 @@ impl Connection {
 		let diagnostic_revision = diagnostics.revision();
 		let diagnostics = Arc::new(Mutex::new(diagnostics));
 		let gateway_diagnostics = diagnostics.clone();
+		let gateway_report: super::GatewayReportSlot = Arc::new(Mutex::new(None));
+		let report_slot = gateway_report.clone();
 		let status_changed = Arc::new(tokio::sync::Notify::new());
 		let status_refresh = status_changed.clone();
 		let (community_fence, community_scope) = watch::channel(0u64);
@@ -776,9 +789,13 @@ impl Connection {
                 let gateway_delivery_gate=delivery_gate.clone();
                 let spotify_presence=presence_receive.clone();
                 let mut gateway_task=AbortTask(tokio::spawn(async move {
-					let error=discord_gateway::run_with_activity_recovery_diagnostics_sync_proxy_presence(secret,discord_gateway::DEFAULT_GATEWAY_URL.to_owned(),member_receive,voice_receive,gateway_reconnect,(activity_receive,presence_receive,member_query_receive,spotify_receive),Some(presence_gate),Some(member_watch_receive),Some(sync_roster_input),gateway_delivery_gate,gateway_diagnostics,Some(gateway_proxy),move |observation| {
+					let error=discord_gateway::run_with_activity_recovery_diagnostics_sync_proxy_presence_report(secret,discord_gateway::DEFAULT_GATEWAY_URL.to_owned(),member_receive,voice_receive,gateway_reconnect,(activity_receive,presence_receive,member_query_receive,spotify_receive),Some(presence_gate),Some(member_watch_receive),Some(sync_roster_input),gateway_delivery_gate,gateway_diagnostics,Some(gateway_proxy),move |observation| {
                         if activity_observed.send_if_modified(|current| { if *current == observation { false } else { *current = observation; true } }) { activity_wake.request_repaint(); }
                         Ok(())
+                    },move |report| {
+                        if let Ok(mut slot) = report_slot.lock() {
+                            *slot = Some((report, Instant::now()));
+                        }
                     },|event,epoch|{
                         if pre_bootstrap_gateway_event_ignored(&event, gateway_owner_slot.get().is_some()) {
                             if let Some(gateway_api) = gateway_api_slot.get() {
@@ -1263,7 +1280,19 @@ impl Connection {
                             if matches!(command,Command::Mentions{..}|Command::InboxAction{..}|Command::UnreadPreview{..}) {
                                 let write=matches!(&command,Command::InboxAction{action,..} if action.write());
                                 if !inbox.can_start(write) {
-                                    if let Command::InboxAction{request,..}=command {emit(Event::InboxAction{request,result:Err(Failure::ProtocolAt("An Inbox change is still pending; refresh after it finishes"))})?;}
+                                    match command {
+                                        Command::InboxAction { request, .. } => {
+                                            emit(Event::InboxAction{request,result:Err(Failure::ProtocolAt("An Inbox change is still pending; refresh after it finishes"))})?;
+                                        }
+                                        Command::Mentions { request, .. } => {
+                                            emit(Event::Mentions { request, result: Err(Failure::Busy) })?;
+                                        }
+                                        Command::UnreadPreview { channel, request, .. } => {
+                                            emit(Event::UnreadPreview { channel, request, result: Err(Failure::Busy) })?;
+                                        }
+                                        _ => {}
+                                    }
+                                    wake.request_repaint();
                                     continue;
                                 }
                                 if !write {inbox.cancel_read();}
@@ -1424,8 +1453,19 @@ impl Connection {
                             }
                             if let Command::SetCallRegion { channel, region } = command {
                                 let api = api.clone();
+                                let emit = emit.clone();
+                                let finished = finished.clone();
+                                let wake = wake.clone();
                                 tokio::spawn(async move {
-                                    let _ = api.set_call_region(channel, region.as_deref()).await;
+                                    if let Err(failure) = api.set_call_region(channel, region.as_deref()).await {
+                                        let terminal = failure.ends_session().then_some(failure);
+                                        let error = emit(Event::Rejected(Box::new(Command::SetCallRegion { channel, region }))).err().or(terminal);
+                                        if let Some(error) = error {
+                                            api.stop();
+                                            let _ = finished.send(Some(error));
+                                        }
+                                        wake.request_repaint();
+                                    }
                                 });
                                 continue;
                             }
@@ -1470,8 +1510,15 @@ impl Connection {
                                 continue;
                             }
 							if let Command::Voice(control @ client_core::voice::Command::Sync { channel }) = &command {
-								if *voice_availability.borrow() && dm_channels.lock().map_err(|_|Failure::Protocol)?.contains_key(channel)
-									&& let Err(mpsc::error::TrySendError::Full(control))=voice_send.try_send(*control) {emit(Event::CommandRejected(Box::new(Command::Voice(control))))?;}
+								if !*voice_availability.borrow()
+									|| !dm_channels.lock().map_err(|_|Failure::Protocol)?.contains_key(channel)
+								{
+									emit(Event::Rejected(Box::new(Command::Voice(*control))))?;
+									wake.request_repaint();
+								} else if let Err(mpsc::error::TrySendError::Full(control)) = voice_send.try_send(*control) {
+									emit(Event::Rejected(Box::new(Command::Voice(control))))?;
+									wake.request_repaint();
+								}
 								continue;
 							}
 							if let Command::Voice(control @ (client_core::voice::Command::StartStream{..}|client_core::voice::Command::StopStream{..}))=&command {
@@ -1647,7 +1694,7 @@ impl Connection {
                                 } else {
                                     match voice_send.try_send(control) {
                                         Ok(())=>{},
-                                        Err(mpsc::error::TrySendError::Full(control))=>emit(Event::CommandRejected(Box::new(Command::Voice(control))))?,
+                                        Err(mpsc::error::TrySendError::Full(control))=>emit(Event::Rejected(Box::new(Command::Voice(control))))?,
                                         Err(mpsc::error::TrySendError::Closed(_))=>return Err(Failure::Network),
                                     }
                                 }
@@ -1816,6 +1863,7 @@ impl Connection {
 			diagnostics,
 			diagnostic_revision,
 			diagnostic_copied: std::cell::Cell::new(0),
+			gateway_report,
 			foreground: std::cell::Cell::new(super::ForegroundRecovery::new(Instant::now())),
 			send_recovery_pending: std::cell::Cell::new(false),
 			generation,
@@ -2469,5 +2517,90 @@ mod tests {
 			}),
 			Some(Failure::Expired)
 		);
+	}
+
+	#[test]
+	fn full_write_queue_rejects_sends_with_sending_too_fast_and_others_with_rejected() {
+		let (send, _recv) = mpsc::channel(1);
+		send.try_send(Command::CancelSearch).unwrap();
+		let emitted = std::cell::RefCell::new(Vec::new());
+		let emit = |event| {
+			emitted.borrow_mut().push(event);
+			Ok(())
+		};
+		queue_write(
+			&send,
+			Command::Send {
+				sticker: None,
+				channel: model::Id(1),
+				content: "hi".into(),
+				nonce: "n-full".into(),
+				reply: None,
+				tts: false,
+			},
+			&emit,
+		)
+		.unwrap();
+		assert!(matches!(
+			emitted.borrow_mut().pop(),
+			Some(Event::SendResult {
+				nonce,
+				result: Err(error),
+			}) if nonce == "n-full" && error == client_core::SENDING_TOO_FAST
+		));
+		queue_write(
+			&send,
+			Command::Delete {
+				channel: model::Id(1),
+				message: model::Id(9),
+			},
+			&emit,
+		)
+		.unwrap();
+		assert!(matches!(
+			emitted.borrow_mut().pop(),
+			Some(Event::Rejected(cmd)) if matches!(*cmd, Command::Delete { .. })
+		));
+	}
+
+	#[test]
+	fn ephemeral_drop_under_pressure_latches_and_clears_stale_flags() {
+		let wake = super::super::UiWake::default();
+		let (reliable, mut events) = super::super::reliable_events(wake.clone());
+		let (typing_send, _typing_recv) = mpsc::channel(8);
+		let mut held = Vec::new();
+		for _ in 0..=(super::super::RELIABLE_ITEMS / 2) {
+			let permit = reliable.bytes.clone().try_acquire_owned().unwrap();
+			let (tx, _rx) = (reliable.send.clone(), ());
+			tx.try_send((
+				Envelope {
+					generation: 1,
+					event: Event::Disconnected,
+				},
+				permit,
+				0,
+			))
+			.unwrap();
+			held.push(());
+		}
+		super::super::emit_event_at(
+			&reliable,
+			&typing_send,
+			Envelope {
+				generation: 1,
+				event: Event::Voice(client_core::voice::Event::ChannelStatus {
+					guild: model::Id(1),
+					channel: model::Id(7),
+					status: Some("busy".into()),
+				}),
+			},
+			&wake,
+			Some(0),
+		)
+		.unwrap();
+		assert_eq!(events.take_dropped_ephemeral(), (false, false));
+		while events.receive.try_recv().is_ok() {}
+		assert_eq!(events.take_dropped_ephemeral(), (false, true));
+		assert_eq!(events.take_dropped_ephemeral(), (false, false));
 	}
 }

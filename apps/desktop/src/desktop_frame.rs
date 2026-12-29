@@ -589,7 +589,7 @@ impl Desktop {
 			self.clipboard = None;
 		}
 		if !can_attach {
-			self.uploads.cancel();
+			self.uploads.attach_denied();
 		}
 		let state = &self.state;
 		self.uploads.follow_conversation(
@@ -604,6 +604,9 @@ impl Desktop {
 			self.state.user.is_some() && self.state.gateway_connected,
 			&ctx,
 		);
+		let upload_sent_elsewhere = self
+			.uploads
+			.sent_from_elsewhere(self.state.generation, self.state.selected);
 		if let Some(command) = self.uploads.image_send(&mut self.state, can_attach)
 			&& !self.state.demo
 		{
@@ -612,7 +615,9 @@ impl Desktop {
 			self.messaging.attachment_files = self.uploads.files();
 			self.messaging.attachment_spoilers = self.uploads.attachment_spoilers();
 			self.messaging.attachment_descriptions = self.uploads.attachment_descriptions();
-			self.messaging.stage_pending_upload(&ctx, &command);
+			if !upload_sent_elsewhere {
+				self.messaging.stage_pending_upload(&ctx, &command);
+			}
 			if let Command::Send { channel, .. } = &command {
 				self.messaging.draft_changes.push(*channel);
 			}
@@ -681,7 +686,7 @@ impl Desktop {
 		if let Some(notice) = self.uploads.take_notice() {
 			self.messaging.toasts.push(ui::design::Level::Error, notice);
 		}
-		if !self.state.demo {
+		if !self.state.demo && !upload_sent_elsewhere {
 			let (progress, sending) = self.uploads.transfer_progress();
 			self.messaging.update_upload_progress(progress, sending);
 		}
@@ -1124,7 +1129,7 @@ impl Desktop {
 			if !self.state.selected.is_some_and(|channel| {
 				self.state.can_attach(channel) || self.state.can_attach_post(channel)
 			}) {
-				self.uploads.cancel();
+				self.uploads.attach_denied();
 			}
 			if let Some((generation, channel, key, spoiler)) =
 				self.messaging.attachment_spoiler_request.take()
@@ -1215,7 +1220,7 @@ impl Desktop {
 				}
 			}
 			if std::mem::take(&mut self.messaging.remove_attachment_requested) {
-				self.uploads.remove();
+				self.uploads.drop_staged();
 				self.messaging.attachment = None;
 				self.messaging.attachment_files.clear();
 				self.messaging.attachment_spoilers.clear();

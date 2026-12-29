@@ -270,6 +270,8 @@ pub struct Actions {
 	friends_known: bool,
 	restricted: BTreeMap<Id, (model::User, String, bool)>,
 	restricted_known: bool,
+	/// Committed status survives missing display profiles; bounded independently.
+	ignored: BTreeMap<Id, bool>,
 	relationships: BTreeMap<Id, bool>,
 	message_requests: BTreeSet<Id>,
 	spam_directs: BTreeSet<Id>,
@@ -1023,6 +1025,37 @@ impl State {
 			.get(&user)
 			.map(|(_, name)| name.as_str())
 	}
+	/// Committed relationship snapshots only; optimistic toggles cannot prove server eligibility.
+	pub(crate) fn service_author_excluded(&self, user: Id) -> Option<bool> {
+		let blocked = self
+			.user_actions
+			.relationships
+			.get(&user)
+			.copied()
+			.or_else(|| (self.demo || self.user_actions.known).then_some(false));
+		let ignored = self
+			.user_actions
+			.ignored
+			.get(&user)
+			.copied()
+			.or_else(|| self.user_actions.restricted.get(&user).map(|entry| entry.2))
+			.or_else(|| (self.demo || self.user_actions.restricted_known).then_some(false));
+		match (blocked, ignored) {
+			(Some(true), _) | (_, Some(true)) => Some(true),
+			(Some(false), Some(false)) => {
+				let changing = matches!(
+					&self.user_actions.pending,
+					Some((
+						Action::Block { user: target, .. } | Action::Ignore { user: target, .. },
+						_,
+						_,
+					)) if *target == user
+				);
+				(!changing).then_some(false)
+			}
+			_ => None,
+		}
+	}
 	pub fn user_blocked(&self, user: Id) -> Option<bool> {
 		if let Some((
 			Action::Block {
@@ -1056,10 +1089,33 @@ impl State {
 		{
 			return Some(*ignored);
 		}
+		if let Some(ignored) = self.user_actions.ignored.get(&user) {
+			return Some(*ignored);
+		}
 		if let Some((_, _, ignored)) = self.user_actions.restricted.get(&user) {
 			return Some(*ignored);
 		}
 		(self.demo || self.user_actions.restricted_known).then_some(false)
+	}
+	/// Record a committed ignore/unignore without requiring a display profile.
+	fn store_ignored(&mut self, user: Id, ignored: bool) -> Result<(), &'static str> {
+		const MAX_IGNORED_BYTES: usize = 512 * 1024;
+		const IGNORED_ENTRY_BYTES: usize = size_of::<(Id, bool)>() + 64;
+		if user.0 == 0 {
+			return Err("Invalid restricted user update");
+		}
+		let actions = &mut self.user_actions;
+		if !actions.ignored.contains_key(&user) {
+			while actions.ignored.len() >= MAX_RELATIONSHIPS
+				|| (actions.ignored.len() + 1) * IGNORED_ENTRY_BYTES > MAX_IGNORED_BYTES
+			{
+				actions.ignored.pop_first();
+				// An evicted profile-less status must become unknown, never implicitly unignored.
+				actions.restricted_known = false;
+			}
+		}
+		actions.ignored.insert(user, ignored);
+		Ok(())
 	}
 	/// A known restriction only; unavailable relationship metadata never invents a block.
 	pub fn user_content_restriction(&self, user: Id) -> Option<ContentRestriction> {
@@ -1686,6 +1742,7 @@ impl State {
 			}
 			Event::Restrictions(entries) => {
 				self.user_actions.restricted.clear();
+				self.user_actions.ignored.clear();
 				self.user_actions.restricted_known = false;
 				if let Some(entries) = entries {
 					if entries.len() > MAX_RELATIONSHIPS
@@ -1706,9 +1763,16 @@ impl State {
 								.is_some()
 						{
 							self.user_actions.restricted.clear();
+							self.user_actions.ignored.clear();
 							return Err("Restricted users contain invalid or duplicate profiles");
 						}
 					}
+					self.user_actions.ignored = self
+						.user_actions
+						.restricted
+						.iter()
+						.map(|(id, entry)| (*id, entry.2))
+						.collect();
 					self.user_actions.restricted_known = true;
 				}
 			}
@@ -1724,6 +1788,7 @@ impl State {
 					*observed = true;
 				}
 				let Some(ignored) = ignored else {
+					self.store_ignored(user, false)?;
 					self.user_actions.restricted.remove(&user);
 					return Ok(());
 				};
@@ -1757,6 +1822,7 @@ impl State {
 				} else if let Some(entry) = self.user_actions.restricted.get_mut(&user) {
 					entry.2 = ignored;
 				}
+				self.store_ignored(user, ignored)?;
 			}
 			Event::Relationships(entries) => {
 				if let Some((Action::Block { .. }, _, observed)) = &mut self.user_actions.pending {

@@ -558,7 +558,7 @@ impl Permissions {
 				if let Patch::Value(roles) = roles {
 					if let Some(member) = &mut guild.member {
 						member.roles = roles;
-					} else if !matches!(timeout_until, Patch::Absent) {
+					} else {
 						guild.member = Some(p::Member {
 							roles,
 							timeout_until: None,
@@ -854,9 +854,11 @@ impl State {
 					0
 				},
 			)
-			.map(|permissions| {
+			.and_then(|permissions| {
 				let required = bits | p::VIEW_CHANNEL;
-				permissions & required == required
+				let granted = permissions & required == required;
+				// An unknown owner may hold an owner bypass, so a denial is not proven.
+				(granted || guild.owner.is_some()).then_some(granted)
 			})
 	}
 	pub(crate) fn permission_time() -> i64 {
@@ -1379,9 +1381,12 @@ impl State {
 		{
 			self.voice.preview = None;
 		}
-		if let Some(channel) = self.voice.active.as_ref().map(|call| call.channel)
-			&& !self.has_voice_access(channel)
+		// A call waiting to rejoin a new Gateway session is judged once READY brings permissions.
+		if let Some(call) = &self.voice.active
+			&& (call.reconnecting.is_none() || self.gateway_connected)
+			&& !self.has_voice_access(call.channel)
 		{
+			let channel = call.channel;
 			self.end_voice_channel(channel);
 		}
 	}

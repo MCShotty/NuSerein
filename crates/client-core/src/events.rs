@@ -348,6 +348,9 @@ pub enum Event {
 	Permissions(permissions::Event),
 	/// Returns one already-bounded transport command to the existing rejection path.
 	CommandRejected(Box<crate::Command>),
+	/// A command the connection's full write queue turned away. Only that command fails; the
+	/// session stays up, so a burst of sends is held back instead of disconnecting.
+	Rejected(Box<crate::Command>),
 	/// A queued query remains pending until this service cooldown expires.
 	MemberSearchCooldown {
 		request: member_search::Request,
@@ -440,9 +443,20 @@ impl Event {
 	pub fn bytes(&self) -> usize {
 		size_of::<Self>()
 			+ match self {
-				// Admitted desktop commands are at most 350 KiB; charge a conservative
-				// MiB including the boxed command instead of undercounting its payload.
-				Self::CommandRejected(_) => 1024 * 1024,
+				Self::CommandRejected(command) | Self::Rejected(command) => match **command {
+					crate::Command::Edit { .. }
+					| crate::Command::Delete { .. }
+					| crate::Command::Pin { .. }
+					| crate::Command::MarkRead { .. }
+					| crate::Command::MarkGuildRead { .. }
+					| crate::Command::MarkAllRead { .. }
+					| crate::Command::Reactions(_)
+					| crate::Command::Polls(polls::Request {
+						action: polls::Action::Vote(_) | polls::Action::End | polls::Action::Read,
+						..
+					}) => crate::REJECTED_SMALL_COMMAND_BYTES,
+					_ => crate::REJECTED_COMMAND_BYTES,
+				},
 				Self::Mfa(event) => event.bytes(),
 				Self::Report(event) => event.result.as_ref().map_or(0, reporting::Outcome::bytes),
 				Self::Interaction(event) => event.bytes(),

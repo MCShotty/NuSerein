@@ -1236,6 +1236,8 @@ async fn run_inner(
 							},
 							13=>{
 								let user=id(data,"user_id")?;mixer.remove(user);receivers.remove(user);if let Some(decoder)=decoder.as_ref(){remove_decoder(decoder,user);}
+								// Own removal: only the Gateway can say whether it was deliberate.
+								if user==credentials.user.0 {return Err(CONNECTION_CLOSED);}
 								if !stage && decoder.is_some() {sink_wants_dirty = true;}
 								if stage {stage_sources.retain(|id|*id!=user);continue;}
 								let was_group_member=dave.is_group_member(user);
@@ -1385,9 +1387,10 @@ async fn run_inner(
 						}
 					},
 					Message::Ping(data)=>ws_tx.push(Message::Pong(data))?,
-					// 4014: kicked, moved or the channel was deleted; Discord says not to reconnect.
-					Message::Close(Some(frame)) if u16::from(frame.code)==4014=>return Err(DISCONNECTED_BY_DISCORD),
-					Message::Close(_)=>return Err("Discord voice connection closed; rejoin the call"),
+					// Rate limited or call terminated: Discord says not to reconnect. Any other
+					// close, 4014 included, ends the call only if the Gateway removed this account.
+					Message::Close(Some(frame)) if matches!(u16::from(frame.code),4021|4022)=>return Err(DISCONNECTED_BY_DISCORD),
+					Message::Close(_)=>return Err(CONNECTION_CLOSED),
 					Message::Pong(_)=>{},
 					_=>return Err("Unsupported voice websocket frame"),
 				}
@@ -1501,8 +1504,13 @@ fn soundshare_unavailable(audio: &mut Option<StreamAudio>, ssrc: u32) -> Option<
 	was_speaking.then(|| json!({"op":5,"d":{"speaking":0,"delay":0,"ssrc":ssrc}}))
 }
 
-/// The voice server ended this device's session on purpose; rejoining automatically is wrong.
+/// Discord ended this device's place in the call on purpose (rate limited, or the call was
+/// terminated); rejoining automatically is wrong.
 pub const DISCONNECTED_BY_DISCORD: &str = "Discord disconnected this device from the call";
+/// Why joined media dropped when the voice server closed it. Discord also closes it (4014)
+/// when it replaces the server or ends the Gateway session, so only the Gateway can say the
+/// account was removed.
+pub const CONNECTION_CLOSED: &str = "Discord voice connection closed; rejoin the call";
 
 /// Whether a heartbeat acknowledgement names the latest outstanding nonce or one of the
 /// `missed` heartbeats sent before it; a late acknowledgement still proves liveness.
@@ -4254,7 +4262,7 @@ mod tests {
 					.await
 					.unwrap()
 					.unwrap(),
-				Err(DISCONNECTED_BY_DISCORD)
+				Err(CONNECTION_CLOSED)
 			);
 			drop(control_tx);
 		} else {
@@ -4263,6 +4271,104 @@ mod tests {
 			done_tx.send(()).unwrap();
 		}
 		server.await.unwrap();
+	}
+
+	#[tokio::test]
+	async fn voice_close_4021_4022_are_terminal_and_own_opcode_13_is_close() {
+		use client_core::voice::Secret;
+		use model::Id;
+		use tokio::net::TcpListener;
+		enum Event {
+			Close(u16),
+			OwnDisconnect,
+		}
+		for (event, expected) in [
+			(Event::Close(4021), DISCONNECTED_BY_DISCORD),
+			(Event::Close(4022), DISCONNECTED_BY_DISCORD),
+			(Event::Close(4014), CONNECTION_CLOSED),
+			(Event::OwnDisconnect, CONNECTION_CLOSED),
+		] {
+			let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+			let address = listener.local_addr().unwrap();
+			let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+			let port = udp.local_addr().unwrap().port();
+			let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+			let server = tokio::spawn(async move {
+				let (tcp, _) = listener.accept().await.unwrap();
+				let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+				let _identify = ws.next().await.unwrap().unwrap();
+				ws.send(Message::Text(
+					json!({"op":8,"d":{"heartbeat_interval":5000}})
+						.to_string()
+						.into(),
+				))
+				.await
+				.unwrap();
+				ws.send(Message::Text(
+					json!({"op":2,"d":{"ssrc":42,"ip":"127.0.0.1","port":port,"modes":[MODE]}})
+						.to_string()
+						.into(),
+				))
+				.await
+				.unwrap();
+				match event {
+					Event::Close(code) => {
+						ws.send(Message::Close(Some(
+							tokio_tungstenite::tungstenite::protocol::CloseFrame {
+								code: code.into(),
+								reason: "synthetic close".into(),
+							},
+						)))
+						.await
+						.unwrap();
+					}
+					Event::OwnDisconnect => {
+						ws.send(Message::Text(
+							json!({"op":13,"d":{"user_id":"1"}}).to_string().into(),
+						))
+						.await
+						.unwrap();
+					}
+				}
+				let _ = done_rx.await;
+			});
+			let credentials = VoiceConnection {
+				mode: Default::default(),
+				channel: Id(3),
+				user: Id(1),
+				peer: None,
+				guild: Some(Id(30)),
+				session: Secret::new("synthetic-session".into()).unwrap(),
+				token: Secret::new("synthetic-token".into()).unwrap(),
+				endpoint: "not-used-in-test".into(),
+				request: 1,
+			};
+			let (_capture_tx, capture) = std::sync::mpsc::sync_channel(1);
+			let (playback, _playback_rx) = std::sync::mpsc::sync_channel(1);
+			let (_control_tx, control_rx) = watch::channel(Controls::default());
+			let result = timeout(
+				Duration::from_secs(5),
+				run_inner(
+					credentials,
+					capture,
+					playback,
+					control_rx,
+					None,
+					None,
+					None,
+					None,
+					|_| Ok(()),
+					Identity::generate(),
+					format!("ws://{address}"),
+					true,
+				),
+			)
+			.await
+			.unwrap();
+			let _ = done_tx.send(());
+			assert_eq!(result, Err(expected));
+			server.await.unwrap();
+		}
 	}
 
 	#[tokio::test]
