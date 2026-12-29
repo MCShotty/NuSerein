@@ -1551,7 +1551,7 @@ mod tests {
 		}
 		let (_, menu) = find_labels(vec![], true);
 		assert!(
-			menu.iter().any(|(t, _)| t == "Remove All Reactions"),
+			menu.iter().any(|(t, _)| t == "Remove all reactions"),
 			"moderator context menu must include Remove All Reactions: {menu:?}"
 		);
 		let remove_emoji_pos = menu
@@ -2142,13 +2142,13 @@ mod tests {
 		let remove_emoji = rect_of("Remove Emoji Reactions");
 		let user_row = rect_of("Avery");
 		let close = rect_of("Close");
-		let remove_all = rect_of("Remove All Reactions");
+		let remove_all = rect_of("Remove all reactions");
 		for (name, rect) in [
 			("Reactions", title),
 			("Remove Emoji Reactions", remove_emoji),
 			("Avery", user_row),
 			("Close", close),
-			("Remove All Reactions", remove_all),
+			("Remove all reactions", remove_all),
 		] {
 			assert!(
 				rect.top() >= 0.0 && rect.bottom() <= screen.height(),

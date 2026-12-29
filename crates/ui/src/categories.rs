@@ -4220,7 +4220,7 @@ mod tests {
 		let initial = run(&mut view, &mut state, vec![]);
 		let boost_before = initial
 			.iter()
-			.find(|(text, _)| text == "Server Boosts")
+			.find(|(text, _)| text == "Server boosts")
 			.expect("Server Boosts should be visible at scroll top")
 			.1;
 		assert!(
@@ -4248,7 +4248,7 @@ mod tests {
 		let scrolled = run(&mut view, &mut state, vec![]);
 		let boost_after = scrolled
 			.iter()
-			.find(|(text, _)| text == "Server Boosts")
+			.find(|(text, _)| text == "Server boosts")
 			.map(|(_, rect)| *rect);
 		assert!(
 			boost_after.is_none_or(|rect| rect.top() < boost_before.top() - 100.0),

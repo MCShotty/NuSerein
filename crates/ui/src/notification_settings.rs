@@ -103,11 +103,11 @@ mod tests {
 				assert!(!labels.iter().any(|(s, _)| s == label), "stale {label}");
 			}
 			for (label, sound) in [
-				("Outgoing Ring", Sound::OutgoingRing),
-				("Camera On", Sound::CameraOn),
-				("Screen Share Started", Sound::ScreenShareOn),
-				("Call Joined", Sound::UserJoin),
-				("User Left Call", Sound::UserLeave),
+				("Outgoing ring", Sound::OutgoingRing),
+				("Camera on", Sound::CameraOn),
+				("Screen share started", Sound::ScreenShareOn),
+				("Call joined", Sound::UserJoin),
+				("User left call", Sound::UserLeave),
 			] {
 				let expected = format!("Preview Sound: {label}");
 				let point = buttons
@@ -135,7 +135,7 @@ mod tests {
 			let (_, buttons) = render(&mut view, vec![]);
 			let point = buttons
 				.iter()
-				.find(|(text, _)| text == "Preview Sound: New Message")
+				.find(|(text, _)| text == "Preview Sound: New message")
 				.unwrap()
 				.1
 				.center();
@@ -297,62 +297,62 @@ impl MessagingUi {
 			design::card_divider(ui);
 			let sounds = vec![
 				(
-					"New Message",
+					"notification-sound-message",
 					&mut self.notification_options.new_message,
 					Sound::Message,
 				),
 				(
-					"New Message in the channel I'm currently reading",
+					"notification-sound-current-channel",
 					&mut self.notification_options.current_channel,
 					Sound::CurrentChannel,
 				),
 				(
-					"Incoming Ring",
+					"notification-sound-incoming-ring",
 					&mut self.notification_options.incoming_ring,
 					Sound::IncomingRing,
 				),
 				(
-					"Outgoing Ring",
+					"notification-sound-outgoing-ring",
 					&mut self.notification_options.outgoing_ring,
 					Sound::OutgoingRing,
 				),
 				(
-					"Microphone Muted",
+					"notification-sound-mute",
 					&mut self.notification_options.mute,
 					Sound::Mute,
 				),
 				(
-					"Microphone Unmuted",
+					"notification-sound-unmute",
 					&mut self.notification_options.unmute,
 					Sound::Unmute,
 				),
 				(
-					"Deafen",
+					"notification-sound-deafen",
 					&mut self.notification_options.deafen,
 					Sound::Deafen,
 				),
 				(
-					"Undeafen",
+					"notification-sound-undeafen",
 					&mut self.notification_options.undeafen,
 					Sound::Undeafen,
 				),
 				(
-					"Camera On",
+					"notification-sound-camera-on",
 					&mut self.notification_options.camera_on,
 					Sound::CameraOn,
 				),
 				(
-					"Screen Share Started",
+					"notification-sound-screen-share-on",
 					&mut self.notification_options.screen_share_on,
 					Sound::ScreenShareOn,
 				),
 				(
-					"Call Joined",
+					"notification-sound-user-join",
 					&mut self.notification_options.user_join,
 					Sound::UserJoin,
 				),
 				(
-					"User Left Call",
+					"notification-sound-user-leave",
 					&mut self.notification_options.user_leave,
 					Sound::UserLeave,
 				),

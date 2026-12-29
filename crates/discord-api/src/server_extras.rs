@@ -19,16 +19,24 @@ impl DiscordApi {
 		}
 		match action {
 			Action::LoadVanity => {
-				let bytes = self
-					.request_limited(
-						Method::GET,
+				// Unofficial/unverified issue-tracker reports note non-VANITY_URL guilds may return 400/404.
+				let Some(bytes) = self
+					.request_optional_limited(
 						&format!("/guilds/{guild}/vanity-url"),
-						None,
 						MAX_EXTRAS_WIRE,
 					)
-					.await?;
-				let vanity = wire::decode_vanity(guild, &bytes)
-					.map_err(|_| Failure::ProtocolAt("Vanity URL response was unsupported"))?;
+					.await
+					.map_err(|f| {
+						f.protocol_at("Custom invite link is unavailable for this server.")
+					})?
+				else {
+					return Err(Failure::ProtocolAt(
+						"Custom invite link is unavailable for this server.",
+					));
+				};
+				let vanity = wire::decode_vanity(guild, &bytes).map_err(|_| {
+					Failure::ProtocolAt("Could not load custom invite link. Try again in a moment.")
+				})?;
 				Ok(ExtrasResult::Vanity(vanity))
 			}
 			Action::SaveVanity { code } => {
@@ -41,8 +49,11 @@ impl DiscordApi {
 						MAX_EXTRAS_WIRE,
 					)
 					.await?;
-				let vanity = wire::decode_vanity(guild, &bytes)
-					.map_err(|_| Failure::ProtocolAt("Vanity URL response was unsupported"))?;
+				let vanity = wire::decode_vanity(guild, &bytes).map_err(|_| {
+					Failure::ProtocolAt(
+						"Could not confirm the custom invite link change. Reload to check.",
+					)
+				})?;
 				Ok(ExtrasResult::Vanity(vanity))
 			}
 			Action::LoadWidget => {
@@ -54,8 +65,11 @@ impl DiscordApi {
 						MAX_EXTRAS_WIRE,
 					)
 					.await?;
-				let widget = wire::decode_widget(guild, &bytes)
-					.map_err(|_| Failure::ProtocolAt("Server widget response was unsupported"))?;
+				let widget = wire::decode_widget(guild, &bytes).map_err(|_| {
+					Failure::ProtocolAt(
+						"Could not load server widget settings. Try again in a moment.",
+					)
+				})?;
 				Ok(ExtrasResult::Widget(widget))
 			}
 			Action::SaveWidget {
@@ -74,8 +88,11 @@ impl DiscordApi {
 						MAX_EXTRAS_WIRE,
 					)
 					.await?;
-				let widget = wire::decode_widget(guild, &bytes)
-					.map_err(|_| Failure::ProtocolAt("Server widget response was unsupported"))?;
+				let widget = wire::decode_widget(guild, &bytes).map_err(|_| {
+					Failure::ProtocolAt(
+						"Could not confirm the server widget change. Reload to check.",
+					)
+				})?;
 				Ok(ExtrasResult::Widget(widget))
 			}
 			Action::LoadTemplates => {
@@ -88,7 +105,7 @@ impl DiscordApi {
 					)
 					.await?;
 				let templates = wire::decode_templates(guild, &bytes).map_err(|_| {
-					Failure::ProtocolAt("Server templates response was unsupported")
+					Failure::ProtocolAt("Could not load server templates. Try again in a moment.")
 				})?;
 				Ok(ExtrasResult::Templates(templates))
 			}
@@ -162,5 +179,72 @@ impl DiscordApi {
 				Ok(ExtrasResult::Templates(templates))
 			}
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::SessionSecret;
+	use std::{sync::Arc, time::Duration};
+	use tokio::{
+		io::{AsyncReadExt, AsyncWriteExt},
+		net::TcpListener,
+	};
+
+	#[tokio::test]
+	async fn load_vanity_maps_400_404_null_uses_and_empty_204_cleanly() {
+		tokio::time::timeout(Duration::from_secs(10), async {
+			for (status, body, expected_code) in [
+				("200 OK", r#"{"code":null,"uses":null}"#, Ok(None)),
+				("204 No Content", "", Ok(None)),
+				(
+					"400 Bad Request",
+					r#"{"code":50020,"message":"synthetic"}"#,
+					Err(Failure::ProtocolAt(
+						"Custom invite link is unavailable for this server.",
+					)),
+				),
+				(
+					"404 Not Found",
+					r#"{"message":"synthetic"}"#,
+					Err(Failure::ProtocolAt(
+						"Custom invite link is unavailable for this server.",
+					)),
+				),
+			] {
+				let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+				let mut api = DiscordApi::new(Arc::new(
+					SessionSecret::from_owner_input("SYNTHETIC_EXTRAS_TOKEN".into()).unwrap(),
+				))
+				.unwrap();
+				api.base = format!("http://{}", listener.local_addr().unwrap());
+				let server = tokio::spawn(async move {
+					let (mut socket, _) = listener.accept().await.unwrap();
+					let mut buf = [0u8; 4096];
+					let n = socket.read(&mut buf).await.unwrap();
+					let req = String::from_utf8_lossy(&buf[..n]);
+					assert!(req.starts_with("GET /guilds/10/vanity-url "));
+					let reply = format!(
+						"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+						body.len()
+					);
+					socket.write_all(reply.as_bytes()).await.unwrap();
+				});
+				let result = api.server_extras_action(Id(10), &Action::LoadVanity).await;
+				server.await.unwrap();
+				match (result, expected_code) {
+					(Ok(ExtrasResult::Vanity(vanity)), Ok(code)) => {
+						assert_eq!(vanity.guild, Id(10));
+						assert_eq!(vanity.code.as_deref(), code);
+						assert_eq!(vanity.uses, 0);
+					}
+					(Err(actual), Err(expected)) => assert_eq!(actual, expected),
+					other => panic!("unexpected vanity result: {other:?}"),
+				}
+			}
+		})
+		.await
+		.unwrap();
 	}
 }

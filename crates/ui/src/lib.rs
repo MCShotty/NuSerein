@@ -2509,7 +2509,7 @@ mod composer_tests {
 				click(rect.center(), egui::PointerButton::Secondary),
 			);
 			let labels = frame(&mut view, &mut state, vec![]);
-			for item in ["Cut", "Copy", "Select All"] {
+			for item in ["Cut", "Copy", "Select all"] {
 				assert!(
 					labels.iter().any(|(text, _)| text == item),
 					"{item}: {labels:?}"
@@ -4767,7 +4767,7 @@ mod composer_tests {
 		for _ in 0..3 {
 			frame(&mut view, &mut state, vec![], "");
 		}
-		let add = frame(&mut view, &mut state, vec![], "Add Reaction").expect("message menu");
+		let add = frame(&mut view, &mut state, vec![], "Add reaction").expect("message menu");
 		frame(
 			&mut view,
 			&mut state,
@@ -5899,7 +5899,7 @@ mod composer_tests {
 				let mut activated = false;
 				for _ in 0..80 {
 					let labels = frame(&mut view, &mut state, vec![edit_key(egui::Key::Tab)]);
-					if labels.iter().any(|(text, _)| text == "Edit Message") {
+					if labels.iter().any(|(text, _)| text == "Edit message") {
 						frame(&mut view, &mut state, vec![edit_key(egui::Key::Enter)]);
 						activated = true;
 						break;

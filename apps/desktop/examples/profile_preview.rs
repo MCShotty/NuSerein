@@ -41,6 +41,9 @@ struct Preview {
 	frames: u8,
 	/// Wheel distance and pointer position injected over the first frames, for pages below the fold.
 	scroll: Option<(f32, egui::Pos2)>,
+	/// Synthetic pointer click injected across frames after frame 0 to open menus cleanly.
+	click: Option<(egui::Pos2, egui::PointerButton)>,
+	click_stage: u8,
 	requested: bool,
 	screenshot: Option<std::sync::mpsc::Receiver<Arc<egui::ColorImage>>>,
 	writer: Option<JoinHandle<Result<(), String>>>,
@@ -54,7 +57,26 @@ impl eframe::App for Preview {
 	}
 
 	fn raw_input_hook(&mut self, _: &egui::Context, raw_input: &mut egui::RawInput) {
-		if !self.interactive && self.scroll.is_none() {
+		if let Some((at, button)) = self.click
+			&& self.frames >= 1
+			&& self.click_stage < 4
+		{
+			raw_input
+				.events
+				.retain(|e| !matches!(e, egui::Event::WindowFocused(_)));
+			raw_input.focused = true;
+			raw_input.events.push(egui::Event::WindowFocused(true));
+			raw_input.events.push(egui::Event::PointerMoved(at));
+			if matches!(self.click_stage, 2 | 3) {
+				raw_input.events.push(egui::Event::PointerButton {
+					pos: at,
+					button,
+					pressed: self.click_stage == 2,
+					modifiers: egui::Modifiers::NONE,
+				});
+			}
+			self.click_stage += 1;
+		} else if !self.interactive && self.scroll.is_none() {
 			// A screenshot has no operator: the Xvfb pointer must not open hover tools.
 			raw_input.events.push(egui::Event::PointerGone);
 		}
@@ -1475,6 +1497,7 @@ const PREVIEW_PAGES: &[&str] = &[
 	"keybinds",
 	"extensions",
 	"server",
+	"server-profile",
 	"server-settings-search",
 	"server-engagement",
 	"server-stickers",
@@ -1485,13 +1508,19 @@ const PREVIEW_PAGES: &[&str] = &[
 	"server-invites",
 	"server-integrations",
 	"server-audit-log",
+	"server-audit-log-expanded",
 	"server-soundboard",
 	"server-automod",
 	"server-moderation",
 	"server-applications",
 	"server-access",
+	"server-vanity",
+	"server-widget",
+	"server-templates",
 	"server-bans",
 	"server-mfa",
+	"server-menu",
+	"channel-menu",
 	"mod-view",
 	"force-sync",
 	"forum",
@@ -1521,7 +1550,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let args: Vec<_> = std::env::args().skip(1).collect();
 	let value = |prefix: &str| args.iter().find_map(|arg| arg.strip_prefix(prefix));
 	if !args.iter().any(|arg| arg == "--demo") {
-		return Err("Usage: profile_preview --demo [--output=PATH.png | --smoke | --interactive] [--page=events|event-detail|event-edit|stage|stickers|slash-commands|slash-command-search|slash-command-options|profile|conversation|markdown|embeds|channel-links|channel-link-replies|profile-card|collectibles|member-tags|dm-tags|account|appearance|storage|voice|general|chat|language|keybinds|extensions|server|server-engagement|server-safety|server-emoji|server-stickers|server-members|server-roles|server-invites|server-integrations|server-audit-log|server-soundboard|server-automod|server-moderation|server-applications|server-access|server-bans|server-mfa|mod-view|force-sync|channels|channels-roles|inbox|bookmarks|screen-share|emoji|gif-favorites|threads|switcher|account-menu|search|member-guide] [--screen-audio-controls] [--video-backend=ffmpeg] [--video-codec=h264|h265|av1] [--camera-resolution=480p|720p|1080p|1440p|4k|8k] [--camera-fps=15|30|60] [--command=help|weather] [--themes] [--extension=ID] [--thumbnail] [--voice-debug | --voice-connection] [--voice-channel-status] [--lavasr] [--width=1120] [--height=760] [--scroll=PIXELS] [--light] [--compact] [--inline-media] [--conversation-qol] [--reaction-history] [--metrics=PATH.json] [--timeline-churn] [--media-embeds] [--provider-embed] [--transparency=0..100]".into());
+		return Err("Usage: profile_preview --demo [--output=PATH.png | --smoke | --interactive] [--page=events|event-detail|event-edit|stage|stickers|slash-commands|slash-command-search|slash-command-options|profile|conversation|markdown|embeds|channel-links|channel-link-replies|profile-card|collectibles|member-tags|dm-tags|account|appearance|storage|voice|general|chat|language|keybinds|extensions|server|server-profile|server-engagement|server-safety|server-emoji|server-stickers|server-members|server-roles|server-invites|server-integrations|server-audit-log|server-audit-log-expanded|server-soundboard|server-automod|server-moderation|server-applications|server-access|server-vanity|server-widget|server-templates|server-bans|server-mfa|server-menu|channel-menu|mod-view|force-sync|channels|channels-roles|inbox|bookmarks|screen-share|emoji|gif-favorites|threads|switcher|account-menu|search|member-guide] [--screen-audio-controls] [--video-backend=ffmpeg] [--video-codec=h264|h265|av1] [--camera-resolution=480p|720p|1080p|1440p|4k|8k] [--camera-fps=15|30|60] [--command=help|weather] [--themes] [--extension=ID] [--thumbnail] [--voice-debug | --voice-connection] [--voice-channel-status] [--lavasr] [--width=1120] [--height=760] [--scroll=PIXELS] [--light] [--compact] [--inline-media] [--conversation-qol] [--reaction-history] [--metrics=PATH.json] [--timeline-churn] [--media-embeds] [--provider-embed] [--transparency=0..100]".into());
 	}
 	if args.iter().any(|arg| arg == "--list-pages") {
 		println!(
@@ -1830,6 +1859,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 				prime_conversation(&mut state, args.iter().any(|arg| arg == "--inline-media"));
 			}
 			let mut messaging = ui::MessagingUi::default();
+			let mut click = None;
 			let mut mfa_fixture_target = None;
 			if styled {
 				messaging.cosmetics.name_styles = true;
@@ -2205,6 +2235,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 				messaging.preview_force_sync();
 			} else if page == "mod-view" {
 				prime_mod_view(&mut state, &mut messaging);
+			} else if page == "server-menu" {
+				prime_conversation(&mut state, false);
+				state.apply(client_core::Envelope {
+					generation: state.generation,
+					event: client_core::Event::NotificationPreferences(
+						client_core::notifications::Event::Updates {
+							entries: vec![model::guild_preferences::Update {
+								guild: Some(model::Id(10)),
+								full: true,
+								fields: model::guild_preferences::Fields {
+									flags: model::Patch::Value(
+										model::channel_visibility::OPT_IN_CHANNELS_OFF,
+									),
+									muted: model::Patch::Value(false),
+									hide_muted: model::Patch::Value(true),
+									..Default::default()
+								},
+								channels: Some(vec![]),
+								..Default::default()
+							}],
+							replace: false,
+						},
+					),
+				});
+				click = Some((egui::pos2(165.0, 24.0), egui::PointerButton::Primary));
+			} else if page == "channel-menu" {
+				prime_conversation(&mut state, false);
+				click = Some((egui::pos2(150.0, 204.0), egui::PointerButton::Secondary));
 			} else if page.starts_with("server") {
 				server_settings_demo::open(&mut state, &mut messaging);
 				if page == "server-mfa" {
@@ -2215,7 +2273,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 					messaging.preview_server_engagement();
 				} else if page == "server-safety" {
 					messaging.preview_server_safety();
-				} else if page != "server"
+				} else if !matches!(page.as_str(), "server" | "server-profile")
 					&& let Some(client_core::Command::ServerAdmin {
 						guild,
 						request,
@@ -2412,6 +2470,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 				thumbnail,
 				frames: 0,
 				scroll,
+				click,
+				click_stage: 0,
 				requested: false,
 				screenshot: None,
 				writer: None,

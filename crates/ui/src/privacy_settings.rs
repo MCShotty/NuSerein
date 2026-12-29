@@ -46,8 +46,8 @@ impl MessagingUi {
 		if let Some(error) = state.messaging_permissions.error {
 			design::notice(ui, design::Level::Error, &preference_error(error));
 			if !state.messaging_permissions.pending
-				&& design::text_action(ui, &tr("privacy-prefs-reload")).clicked()
-				&& let Some(command) = state.request_messaging_permissions()
+				&& design::button(ui, &tr("privacy-prefs-reload"), design::ButtonKind::Outline)
+					.clicked() && let Some(command) = state.request_messaging_permissions()
 			{
 				commands.push(command);
 			}
@@ -69,7 +69,7 @@ impl MessagingUi {
 			);
 			let draft = draft.clone();
 			ui.horizontal_wrapped(|ui| {
-				if design::compact_button_enabled(
+				if design::button_enabled(
 					ui,
 					!state.messaging_permissions.reload_required,
 					&tr("privacy-prefs-apply"),
@@ -85,6 +85,28 @@ impl MessagingUi {
 			});
 		}
 	}
+	pub(super) fn missing_preferences_state(
+		&mut self,
+		ui: &mut egui::Ui,
+		state: &mut State,
+		commands: &mut Vec<Command>,
+	) {
+		if state.messaging_permissions.pending {
+			design::card(ui, |ui| {
+				design::skeleton_rows(ui, 4, 42.0, false);
+			});
+		} else if state.messaging_permissions.error.is_none() {
+			design::card(ui, |ui| {
+				design::hint(ui, &tr("privacy-error-unconfirmed"));
+				ui.add_space(6.0);
+				if design::button(ui, &tr("privacy-prefs-reload"), design::ButtonKind::Outline)
+					.clicked() && let Some(command) = state.request_messaging_permissions()
+				{
+					commands.push(command);
+				}
+			});
+		}
+	}
 	pub(super) fn privacy_settings(
 		&mut self,
 		ui: &mut egui::Ui,
@@ -94,6 +116,7 @@ impl MessagingUi {
 	) {
 		self.account_preferences_header(ui, state, commands);
 		let Some(snapshot) = state.messaging_permissions.snapshot.as_ref() else {
+			self.missing_preferences_state(ui, state, commands);
 			return;
 		};
 		let settings = &snapshot.privacy;
@@ -134,7 +157,7 @@ impl MessagingUi {
 									kind.field(),
 									audience.index(),
 								))
-								.width(150.0)
+								.width(ui.available_width().min(design::CONTROL_DROPDOWN_WIDTH))
 								.selected_text(redaction_label(current))
 								.show_ui(ui, |ui| {
 									for level in

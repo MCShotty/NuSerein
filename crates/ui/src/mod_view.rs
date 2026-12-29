@@ -488,7 +488,7 @@ impl ModViewUi {
 						.char_limit(32)
 						.hint_text(crate::i18n::translate("mod-view-nickname-hint")),
 				);
-				if crate::design::compact_button_enabled(
+				if crate::design::button_enabled(
 					ui,
 					available && !conflict && self.nickname != actual,
 					"mod-view-save-nickname",

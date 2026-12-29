@@ -23,8 +23,8 @@ impl VanityUrl {
 	}
 	pub fn valid(&self) -> bool {
 		self.guild.0 != 0
-			&& self.code.as_deref().is_none_or(valid_vanity_code)
-			&& self.heap_bytes() <= 128
+			&& self.code.as_deref().is_none_or(valid_read_vanity_code)
+			&& self.code.as_deref().is_none_or(|c| c.len() <= 128)
 	}
 }
 
@@ -213,6 +213,11 @@ impl Result {
 	}
 }
 
+/// Unofficial/unverified live readback may include mixed-case, 1-char, >32-char, or legacy slugs.
+pub fn valid_read_vanity_code(code: &str) -> bool {
+	(1..=64).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_graphic())
+}
+
 pub fn valid_vanity_code(code: &str) -> bool {
 	(2..=32).contains(&code.len())
 		&& code
@@ -253,6 +258,23 @@ mod tests {
 		assert!(!valid_vanity_code("-bad"));
 		assert!(!valid_vanity_code("BadUpper"));
 		assert!(!valid_vanity_code("a"));
+		assert!(valid_read_vanity_code("MyServer"));
+		assert!(valid_read_vanity_code("a"));
+		assert!(valid_read_vanity_code("legacy_slug"));
+		assert!(!valid_read_vanity_code(""));
+		assert!(!valid_read_vanity_code("has space"));
+		assert!(!valid_read_vanity_code("bad\nctrl"));
+		assert!(!valid_read_vanity_code(&"x".repeat(65)));
+		let mut over_allocated = String::with_capacity(256);
+		over_allocated.push_str("MyServer");
+		assert!(
+			VanityUrl {
+				guild: Id(10),
+				code: Some(over_allocated),
+				uses: 1,
+			}
+			.valid()
+		);
 		assert!(valid_template_code("2TffvPucqHkN"));
 		assert!(!valid_template_code("bad/code"));
 		let mut action = Action::SaveVanity {

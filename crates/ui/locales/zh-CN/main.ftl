@@ -1435,7 +1435,7 @@ guild-folders-server-folders-move-up = 上移
 # Context: server_folders
 guild-folders-server-folders-name-this-folder-and-pick-the-colour-shown-on-the = 为该文件夹命名，并选择显示在服务器栏上的颜色。
 # Context: server_folders
-guild-folders-server-folders-refresh-folders-from-discord = 从 Discord 刷新文件夹
+guild-folders-server-folders-refresh-folders-from-discord = 刷新文件夹
 # Context: server_folders
 guild-folders-server-folders-retry = 重试
 # Context: server_folders
@@ -4670,7 +4670,7 @@ server-settings-page-safety = 安全设置
 
 server-settings-nav-title = 服务器设置
 
-server-settings-safety-subtitle = 决定谁能在这个服务器聊天，以及 Discord 要扫描哪些媒体的露骨内容。
+server-settings-safety-subtitle = 通过安全事件操作、验证规则和内容过滤器保护你的服务器。
 
 server-settings-safety-community-note = 社区服务器需要至少「低」验证等级，且必须扫描所有成员的媒体。
 
@@ -5297,7 +5297,7 @@ attachments-viewer-previous = 上一页
 attachments-viewer-next = 下一页
 video-provider-fullscreen = 全屏
 video-provider-exit-fullscreen = 退出全屏
-conversation-unsupported-type = 不支持的消息类型 { $kind } · 预览不可用
+conversation-unsupported-type = 不支持的消息 · 预览不可用
 conversation-poll-unavailable = 投票 · 预览不可用
 conversation-sticker-unavailable = 贴纸 · 无法预览
 conversation-components-unavailable = 组件 · 预览不可用
@@ -5655,9 +5655,9 @@ voice-fullscreen-exit-hint = 退出全屏 (Esc)
 
 # Explicit background refresh.
 force-sync-settings-title = 同步 Discord 数据
-force-sync-title = 强制同步
+force-sync-title = 同步 Discord 数据
 force-sync-account = 同步整个账号
-force-sync-server = 强制同步此服务器
+force-sync-server = 同步服务器数据
 force-sync-view-progress = 查看同步进度
 force-sync-scope-account = 整个账号
 force-sync-scope-server = 所选服务器

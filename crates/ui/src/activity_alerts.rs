@@ -93,50 +93,80 @@ pub(super) fn show(
 	if !search && !member {
 		return;
 	}
-	ui.menu_button("Review members", |ui| {
-		ui.set_max_width(310.0);
-		ui.weak(crate::i18n::translate("activity-alerts-filter-hint"));
-		let mut choice = None;
-		if search {
-			for (label, filter) in [
-				("Joined in the last 24 hours", Filter::RecentJoins),
-				("Unusual DM activity", Filter::UnusualDm),
-				("Quarantined names", Filter::Quarantined),
-				("Pending membership", Filter::Pending),
-			] {
-				if ui.button(label).clicked() {
-					choice = Some(Choice::Members(filter));
-				}
-			}
-		}
-		if member {
+	let button = crate::design::button(
+		ui,
+		&crate::i18n::translate("activity-alerts-review-members"),
+		crate::design::ButtonKind::Outline,
+	);
+	let popup_id = button.id.with("review-members-menu");
+	egui::Popup::menu(&button)
+		.id(popup_id)
+		.frame(crate::server_menu::popup_frame(ui.ctx()))
+		.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+		.show(|ui| {
+			ui.set_width(crate::design::clamped_popup_width(ui.ctx(), 280.0));
+			ui.spacing_mut().item_spacing.y = 2.0;
+			egui::Frame::new()
+				.inner_margin(egui::Margin {
+					left: 8,
+					right: 8,
+					top: 4,
+					bottom: 4,
+				})
+				.show(ui, |ui| {
+					ui.add(
+						egui::Label::new(
+							egui::RichText::new(crate::i18n::translate(
+								"activity-alerts-filter-hint",
+							))
+							.size(crate::design::FONT_CAPTION)
+							.color(crate::design::palette(ui).muted),
+						)
+						.wrap(),
+					);
+				});
+			let mut choice = None;
 			if search {
-				ui.separator();
-			}
-			for user in message
-				.mentions
-				.iter()
-				.filter(|u| u.kind == model::AccountKind::Human && !u.webhook)
-				.take(8)
-			{
-				if ui
-					.button(format!("Review mentioned member: {}", user.name))
-					.clicked()
-				{
-					choice = Some(Choice::Member(user.id));
+				for (key, filter) in [
+					("activity-alerts-recent-joins", Filter::RecentJoins),
+					("activity-alerts-unusual-dm", Filter::UnusualDm),
+					("activity-alerts-quarantined", Filter::Quarantined),
+					("activity-alerts-pending", Filter::Pending),
+				] {
+					if crate::server_menu::plain_menu_row(ui, key, false).clicked() {
+						choice = Some(Choice::Members(filter));
+					}
 				}
 			}
-		}
-		if let Some(choice) = choice {
-			*pending = Some(Request {
-				generation: state.generation,
-				channel: message.channel,
-				message: message.id,
-				choice,
-			});
-			ui.close();
-		}
-	});
+			if member {
+				if search {
+					ui.separator();
+				}
+				for user in message
+					.mentions
+					.iter()
+					.filter(|u| u.kind == model::AccountKind::Human && !u.webhook)
+					.take(8)
+				{
+					let label = crate::i18n::translate_args(
+						"activity-alerts-review-member",
+						&[("name", &user.name)],
+					);
+					if crate::server_menu::plain_menu_row(ui, &label, false).clicked() {
+						choice = Some(Choice::Member(user.id));
+					}
+				}
+			}
+			if let Some(choice) = choice {
+				*pending = Some(Request {
+					generation: state.generation,
+					channel: message.channel,
+					message: message.id,
+					choice,
+				});
+				ui.close();
+			}
+		});
 }
 
 #[cfg(test)]

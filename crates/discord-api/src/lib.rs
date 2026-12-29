@@ -357,18 +357,20 @@ impl DiscordApi {
 		let bytes = self
 			.request(Method::GET, "/gateway", None)
 			.await
-			.map_err(|f| f.protocol_at("Gateway discovery: HTTP response rejected"))?;
+			.map_err(|f| f.protocol_at("Could not connect to Discord. Try again in a moment."))?;
 		decode::<GatewayLocation>(&bytes)
 			.map(|g| g.url)
-			.map_err(|_| Failure::ProtocolAt("Gateway discovery: response format unsupported"))
+			.map_err(|_| {
+				Failure::ProtocolAt("Could not connect to Discord. Try again in a moment.")
+			})
 	}
 	pub async fn current_user(&self) -> Result<User, Failure> {
 		let bytes = self
 			.request(Method::GET, "/users/@me", None)
 			.await
-			.map_err(|f| f.protocol_at("Account verification: HTTP response rejected"))?;
+			.map_err(|f| f.protocol_at("Could not verify your account. Try again in a moment."))?;
 		let user = decode::<UserDto>(&bytes).map_err(|_| {
-			Failure::ProtocolAt("Account verification: user response format unsupported")
+			Failure::ProtocolAt("Could not verify your account. Try again in a moment.")
 		})?;
 		if user.bot {
 			self.stop();
@@ -2999,12 +3001,12 @@ mod tests {
 			(
 				"302 Found",
 				"",
-				Failure::ProtocolAt("Account verification: HTTP response rejected"),
+				Failure::ProtocolAt("Could not verify your account. Try again in a moment."),
 			),
 			(
 				"200 OK",
 				"{\"synthetic_private_field\":\"must-not-appear-in-error\"}",
-				Failure::ProtocolAt("Account verification: user response format unsupported"),
+				Failure::ProtocolAt("Could not verify your account. Try again in a moment."),
 			),
 			("401 Unauthorized", "{}", Failure::Expired),
 			(

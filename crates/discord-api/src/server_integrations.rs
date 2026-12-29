@@ -23,7 +23,7 @@ impl DiscordApi {
 			.await?;
 		let bytes = zeroize::Zeroizing::new(bytes);
 		wire::webhook_url(&bytes, guild, webhook, channel).map_err(|_| {
-			Failure::ProtocolAt("Webhook URL was unavailable or did not match this channel")
+			Failure::ProtocolAt("Could not copy the webhook URL. Reload and try again.")
 		})
 	}
 
@@ -51,9 +51,7 @@ impl DiscordApi {
 				.await?;
 			page.integrations = wire::integrations(&bytes, guild)
 				.map_err(|_| {
-					Failure::ProtocolAt(
-						"Integrations exceeded safe bounds or used an unsupported response",
-					)
+					Failure::ProtocolAt("Could not load integrations. Try again in a moment.")
 				})?
 				.integrations;
 		}
@@ -67,9 +65,7 @@ impl DiscordApi {
 				.await?;
 			page.webhooks = wire::webhooks(&bytes, guild)
 				.map_err(|_| {
-					Failure::ProtocolAt(
-						"Webhooks exceeded safe bounds or used an unsupported response",
-					)
+					Failure::ProtocolAt("Could not load webhooks. Try again in a moment.")
 				})?
 				.webhooks;
 		}

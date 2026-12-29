@@ -125,12 +125,9 @@ impl TimelineView {
 
 		if new_day {
 			let date = timestamp(id);
-			divider(
-				ui,
-				format!("{} {}, {}", date.month(), date.day(), date.year()),
-				false,
-				self.compact_messages,
-			);
+			let label = crate::local_time::discord_timestamp(date.unix_timestamp(), b'D')
+				.unwrap_or_else(|| crate::local_time::short_date(date.date()));
+			divider(ui, label, false, self.compact_messages);
 		}
 		if self.unread_boundary == Some(id) {
 			divider(ui, "New messages".into(), true, self.compact_messages);
@@ -1559,9 +1556,8 @@ impl TimelineView {
 								{
 									if unknown_system {
 										ui.label(
-											RichText::new(crate::i18n::translate_args(
+											RichText::new(crate::i18n::translate(
 												"conversation-unsupported-type",
-												&[("kind", &message.kind.to_string())],
 											))
 											.small()
 											.color(colors.muted),

@@ -142,11 +142,14 @@ pub enum Icon {
 	ErrorCircle,
 	/// Vector-painted geometric gem/diamond for Server Boosts (replaces Sparkle).
 	Boost,
+	/// Vector-painted exit door and outward arrow for leave/sign-out actions.
+	SignOut,
 }
 
 impl Icon {
-	/// Canonical atlas cells; Forward reuses the mirrored Reply cell, and Info/ErrorCircle/Boost
-	/// are vector-painted. The retired `sparkle` atlas slot stays unused until the next asset regen.
+	/// Canonical atlas cells; Forward reuses the mirrored Reply cell, and
+	/// Info/ErrorCircle/Boost/SignOut are vector-painted. The retired `sparkle` atlas slot stays
+	/// unused until the next asset regen.
 	pub const ALL: [Icon; 111] = [
 		Icon::ChevronDown,
 		Icon::ChevronRight,
@@ -374,7 +377,7 @@ impl Icon {
 			Icon::Pause => "pause",
 			Icon::Play => "play",
 			Icon::ExitFullscreen => "corners-in",
-			Icon::Info | Icon::ErrorCircle | Icon::Boost => "",
+			Icon::Info | Icon::ErrorCircle | Icon::Boost | Icon::SignOut => "",
 		}
 	}
 	fn cell(self) -> usize {
@@ -383,7 +386,7 @@ impl Icon {
 		}
 		debug_assert!(!matches!(
 			self,
-			Self::Info | Self::ErrorCircle | Self::Boost
+			Self::Info | Self::ErrorCircle | Self::Boost | Self::SignOut
 		));
 		// Resolved once from the bundled index, then a plain array lookup per paint.
 		static CELLS: OnceLock<[usize; Icon::ALL.len()]> = OnceLock::new();
@@ -535,6 +538,10 @@ pub fn paint(painter: &egui::Painter, icon: Icon, rect: Rect, color: Color32) {
 			paint_boost(painter, rect, color);
 			return;
 		}
+		Icon::SignOut => {
+			paint_sign_out(painter, rect, color);
+			return;
+		}
 		_ => {}
 	}
 	let texture = texture(painter.ctx());
@@ -621,6 +628,28 @@ fn paint_boost(painter: &egui::Painter, rect: Rect, color: Color32) {
 		vec![inner_t, inner_r, inner_b, inner_l, inner_t],
 		stroke,
 	));
+}
+
+fn paint_sign_out(painter: &egui::Painter, rect: Rect, color: Color32) {
+	let size = rect.width();
+	let stroke = vector_stroke(size, color);
+	let c = rect.center();
+	// Open door frame on the left matching Phosphor's regular `sign-out` glyph.
+	let door_top_r = egui::pos2(c.x - size * 0.02, c.y - size * 0.36);
+	let door_top_l = egui::pos2(c.x - size * 0.36, c.y - size * 0.36);
+	let door_bot_l = egui::pos2(c.x - size * 0.36, c.y + size * 0.36);
+	let door_bot_r = egui::pos2(c.x - size * 0.02, c.y + size * 0.36);
+	painter.add(egui::Shape::line(
+		vec![door_top_r, door_top_l, door_bot_l, door_bot_r],
+		stroke,
+	));
+	// Outward horizontal arrow extending to the right.
+	let shaft_l = egui::pos2(c.x - size * 0.10, c.y);
+	let tip = egui::pos2(c.x + size * 0.38, c.y);
+	painter.line_segment([shaft_l, tip], stroke);
+	let head_t = egui::pos2(c.x + size * 0.20, c.y - size * 0.18);
+	let head_b = egui::pos2(c.x + size * 0.20, c.y + size * 0.18);
+	painter.add(egui::Shape::line(vec![head_t, tip, head_b], stroke));
 }
 
 /// `icon` as an atom, so widgets built from atoms (buttons, combo boxes) can show it beside text.
@@ -878,10 +907,24 @@ mod tests {
 	#[test]
 	fn vector_icons_paint_within_their_bounds() {
 		let ctx = egui::Context::default();
-		let output = ctx.run_ui(Default::default(), |ui| {
-			let rect = Rect::from_min_size(egui::pos2(12.0, 12.0), Vec2::splat(24.0));
-			for icon in [Icon::Info, Icon::ErrorCircle, Icon::Boost] {
+		let rect = Rect::from_min_size(egui::pos2(12.0, 12.0), Vec2::splat(24.0));
+		let mut output = ctx.run_ui(Default::default(), |ui| {
+			for icon in [Icon::Info, Icon::ErrorCircle, Icon::Boost, Icon::SignOut] {
 				paint(ui.painter(), icon, rect, Color32::WHITE);
+			}
+		});
+		let shapes = std::mem::take(&mut output.shapes);
+		output.drop_without_applying_deltas();
+		assert!(!shapes.is_empty());
+		for shape in &shapes {
+			let bounds = shape.shape.visual_bounding_rect();
+			assert!(
+				rect.expand(1.5).contains_rect(bounds),
+				"vector icon painted outside {rect:?}: {bounds:?}"
+			);
+		}
+		let output = ctx.run_ui(Default::default(), |ui| {
+			for icon in [Icon::Info, Icon::ErrorCircle, Icon::Boost, Icon::SignOut] {
 				assert_eq!(
 					button_with_radius(ui, icon, 22.0, design::RADIUS_MICRO, "action")
 						.rect
@@ -890,7 +933,8 @@ mod tests {
 				);
 			}
 		});
-		assert!(!output.shapes.is_empty());
+		let has_shapes = !output.shapes.is_empty();
 		output.drop_without_applying_deltas();
+		assert!(has_shapes);
 	}
 }

@@ -86,21 +86,33 @@ impl MessagingUi {
 			nav.guild = None;
 		}
 		if ui.available_width() < 500.0 {
-			ui.horizontal_wrapped(|ui| {
-				for tab in Tab::ALL {
-					if ui
-						.selectable_label(
-							nav.active == tab,
-							crate::i18n::translate_if_key(tab.label()),
-						)
-						.clicked()
+			let labels: Vec<&str> = Tab::ALL.iter().map(|tab| tab.label()).collect();
+			let selected = Tab::ALL
+				.iter()
+				.position(|tab| *tab == nav.active)
+				.unwrap_or(0);
+			egui::ScrollArea::horizontal()
+				.id_salt("messaging-permissions-narrow-tabs-scroll")
+				.show(ui, |ui| {
+					if let Some(index) = design::tab_bar(
+						ui,
+						"messaging-permissions-narrow-tabs",
+						&labels,
+						&[],
+						selected,
+					) && let Some(&tab) = Tab::ALL.get(index)
 					{
 						nav.jump = Some(tab);
 					}
-				}
-			});
+				});
+			ui.add_space(6.0);
 		}
 		let busy = state.messaging_permissions.pending;
+		if state.messaging_permissions.snapshot.is_none() {
+			self.missing_preferences_state(ui, state, commands);
+			return;
+		}
+		let nav = &mut self.settings.messaging_permissions;
 		let Some(settings) = state.messaging_permissions.snapshot.as_ref() else {
 			return;
 		};
@@ -160,7 +172,7 @@ impl MessagingUi {
 					|ui| {
 						egui::ComboBox::from_id_salt("messaging-permissions-guild")
 							.selected_text(label)
-							.width(ui.available_width().min(260.0))
+							.width(ui.available_width().min(design::CONTROL_DROPDOWN_WIDTH))
 							.height(280.0)
 							.show_ui(ui, |ui| {
 								ui.selectable_value(

@@ -156,6 +156,8 @@ impl CommunityUi {
 			(Section::Screening, _) => "community-screening",
 			(Section::Guide, _) => "community-guide",
 		};
+		let available = !state.server_admin.pending && (state.demo || state.gateway_connected);
+		let mut action = None;
 		design::page_header(
 			ui,
 			title,
@@ -164,10 +166,33 @@ impl CommunityUi {
 				Section::Screening => "community-screening-description",
 				Section::Guide => "community-guide-description",
 			}),
-			|_| {},
+			|ui| {
+				if design::button_enabled(
+					ui,
+					self.draft.is_some(),
+					if self.preview {
+						"community-admin-hide-member-preview"
+					} else {
+						"community-admin-preview-member-experience"
+					},
+					design::ButtonKind::Outline,
+				)
+				.clicked()
+				{
+					self.preview = !self.preview;
+				}
+				if design::button_enabled(
+					ui,
+					available,
+					"community-reload",
+					design::ButtonKind::Outline,
+				)
+				.clicked()
+				{
+					action = Some(Action::Load(section));
+				}
+			},
 		);
-		let available = !state.server_admin.pending && (state.demo || state.gateway_connected);
-		let mut action = None;
 		if !self.attempted && available {
 			self.attempted = true;
 			action = Some(Action::Load(section));
@@ -178,7 +203,7 @@ impl CommunityUi {
 		if let Some(error) = self.error {
 			dialog::notice(ui, dialog::Level::Error, error);
 		}
-		if self.draft.is_some() && !snapshot_current {
+		if self.draft.is_some() && (!snapshot_current || state.server_admin.needs_refresh) {
 			dialog::notice(ui, dialog::Level::Warning, "community-refresh-required");
 		}
 		if state.server_admin.pending {
@@ -187,52 +212,18 @@ impl CommunityUi {
 				ui.label(i18n::translate("community-loading"));
 			});
 		}
-		ui.horizontal_wrapped(|ui| {
-			if ui
-				.add_enabled_ui(available, |ui| {
-					design::button(ui, "community-reload", design::ButtonKind::Outline)
-				})
-				.inner
-				.clicked()
-			{
-				action = Some(Action::Load(section));
-			}
-			if ui
-				.add_enabled_ui(self.draft.is_some(), |ui| {
-					design::button(
-						ui,
-						if self.preview {
-							"community-admin-hide-member-preview"
-						} else {
-							"community-admin-preview-member-experience"
-						},
-						design::ButtonKind::Outline,
-					)
-				})
-				.inner
-				.clicked()
-			{
-				self.preview = !self.preview;
-			}
-			if state.server_admin.needs_refresh {
-				ui.weak(i18n::translate("community-refresh-required"));
-			}
-		});
 		if self.preview
 			&& let Some(data) = &self.draft
 		{
-			egui::Frame::new()
-				.fill(design::palette(ui).raised)
-				.inner_margin(12)
-				.corner_radius(design::RADIUS_OVERLAY)
-				.show(ui, |ui| {
-					ui.strong(i18n::translate("community-admin-member-preview-title"));
-					ui.weak(i18n::translate("community-admin-member-preview-note"));
-					egui::ScrollArea::vertical()
-						.id_salt("community-member-preview")
-						.max_height(320.0)
-						.show(ui, |ui| member_preview(ui, state, data));
-				});
+			design::card(ui, |ui| {
+				ui.strong(i18n::translate("community-admin-member-preview-title"));
+				ui.weak(i18n::translate("community-admin-member-preview-note"));
+				egui::ScrollArea::vertical()
+					.id_salt("community-member-preview")
+					.max_height(320.0)
+					.show(ui, |ui| member_preview(ui, state, data));
+			});
+			ui.add_space(12.0);
 		}
 		if !state.can_edit_community_settings(guild, section) {
 			dialog::notice(
@@ -855,10 +846,12 @@ impl CommunityUi {
 			config.authors.push(own.id);
 		}
 		ui.horizontal_wrapped(|ui| {
-			ui.add(
+			design::input_width(
+				ui,
 				egui::TextEdit::singleline(&mut self.author_search)
 					.char_limit(100)
 					.hint_text(i18n::translate("community-find-author")),
+				220.0,
 			);
 			if design::button(ui, "community-search", design::ButtonKind::Outline).clicked()
 				&& let Some(command) = state.request_server_admin(
@@ -1001,7 +994,7 @@ fn input(ui: &mut egui::Ui, key: &str, value: &mut String, max: usize, multiline
 	} else {
 		egui::TextEdit::singleline(value)
 	};
-	ui.add(edit.char_limit(max).desired_width(f32::INFINITY))
+	design::input(ui, edit.char_limit(max))
 		.labelled_by(label.id)
 		.changed()
 }
@@ -1078,7 +1071,8 @@ fn channel_picker(
 	))
 	.id_salt(salt)
 	.show(ui, |ui| {
-		ui.add(
+		design::input(
+			ui,
 			egui::TextEdit::singleline(search)
 				.char_limit(100)
 				.hint_text(i18n::translate("community-filter-channels")),
@@ -1185,13 +1179,12 @@ fn emoji_picker(ui: &mut egui::Ui, state: &State, guild: Id, emoji: &mut m::Emoj
 	ui.horizontal_wrapped(|ui| {
 		ui.label(i18n::translate("community-emoji"));
 		let mut name = emoji.name.clone().unwrap_or_default();
-		if ui
-			.add(
-				egui::TextEdit::singleline(&mut name)
-					.char_limit(128)
-					.desired_width(110.0),
-			)
-			.changed()
+		if design::input_width(
+			ui,
+			egui::TextEdit::singleline(&mut name).char_limit(128),
+			110.0,
+		)
+		.changed()
 		{
 			emoji.name = (!name.is_empty()).then_some(name);
 			emoji.id = None;
@@ -1438,7 +1431,9 @@ fn member_preview(ui: &mut egui::Ui, state: &State, data: &Data) {
 						.placeholder
 						.clone()
 						.unwrap_or_else(|| i18n::translate("community-admin-your-answer"));
-					ui.add_enabled(false, egui::TextEdit::singleline(&mut placeholder));
+					ui.add_enabled_ui(false, |ui| {
+						design::input(ui, egui::TextEdit::singleline(&mut placeholder));
+					});
 				}
 				ui.add_space(12.0);
 			}

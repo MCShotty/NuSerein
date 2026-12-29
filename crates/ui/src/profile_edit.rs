@@ -999,25 +999,32 @@ fn form(
 	ui.add_space(12.0);
 	design::row(
 		ui,
-		"Profile banner",
+		"profile-edit-banner-title",
 		Some(&crate::i18n::translate("profile-banner-hint")),
 		|ui| {
 			ui.horizontal_wrapped(|ui| {
-				if design::compact_button_enabled(
+				if design::button_enabled(
 					ui,
 					nitro && !choosing,
-					"Change banner",
+					&crate::i18n::translate("profile-edit-banner-change"),
 					design::ButtonKind::Outline,
 				)
 				.clicked()
 				{
 					action = Some(AvatarAction::PickBanner);
 				}
-				if draft.banner.is_some() && design::text_action(ui, "Undo").clicked() {
+				if draft.banner.is_some()
+					&& design::text_action(ui, &crate::i18n::translate("profile-edit-banner-undo"))
+						.clicked()
+				{
 					action = Some(AvatarAction::UndoBanner);
 				}
 				if (profile.banner.is_some() || matches!(draft.banner, Some(Some(_))))
-					&& design::text_action(ui, "Remove").clicked()
+					&& design::text_action(
+						ui,
+						&crate::i18n::translate("profile-edit-banner-remove"),
+					)
+					.clicked()
 				{
 					action = Some(AvatarAction::RemoveBanner);
 				}
@@ -1026,7 +1033,7 @@ fn form(
 	);
 	let mut custom_theme = draft.theme.is_some();
 	ui.add_enabled_ui(nitro || custom_theme, |ui| {
-		if design::switch(ui, "Customize profile theme", None, &mut custom_theme).changed() {
+		if design::switch(ui, "profile-edit-theme-title", None, &mut custom_theme).changed() {
 			draft.theme =
 				custom_theme.then_some(profile.theme_colors.unwrap_or([0x5865f2, 0x232428]));
 		}
@@ -1037,14 +1044,14 @@ fn form(
 	if !nitro {
 		design::hint(
 			ui,
-			"Full Nitro is required to set a profile banner or theme.",
+			&crate::i18n::translate("profile-edit-nitro-banner-note"),
 		);
 	}
 	crate::server_profile::name_style_controls(
 		ui,
 		&mut draft.name_style,
 		nitro,
-		"Customize display name",
+		"profile-edit-display-name-title",
 	);
 	action
 }

@@ -2120,11 +2120,13 @@ impl MessagingUi {
 						self.settings.timezone_fixed_for = Some(minutes);
 					}
 					ui.horizontal_wrapped(|ui| {
-						ui.add(
+						design::input_width(
+							ui,
 							egui::TextEdit::singleline(&mut self.settings.timezone_fixed)
-								.desired_width(140.0)
+								.align(egui::Align2::LEFT_CENTER)
 								.char_limit(9)
 								.hint_text("UTC+03:00"),
+							140.0,
 						);
 						let parsed =
 							model::TimeZonePreference::parse_fixed(&self.settings.timezone_fixed);
@@ -2156,11 +2158,14 @@ impl MessagingUi {
 						.selected_text(selected.replace('_', " "))
 						.width(ui.available_width().min(300.0))
 						.show_ui(ui, |ui| {
-							ui.add(
+							design::input(
+								ui,
 								egui::TextEdit::singleline(&mut self.settings.timezone_query)
+									.align(egui::Align2::LEFT_CENTER)
 									.char_limit(128)
 									.hint_text(language.text("timezone-search")),
 							);
+							ui.add_space(4.0);
 							let query = self
 								.settings
 								.timezone_query

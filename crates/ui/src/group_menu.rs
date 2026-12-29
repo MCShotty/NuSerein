@@ -78,74 +78,112 @@ impl GroupMenu {
 		if channel.guild.is_some() || channel.kind != 3 {
 			return;
 		}
-		ui.set_width(224.0);
-		let colors = design::palette(ui);
-		let enabled = (state.demo || state.gateway_connected)
-			&& !state.group_action_pending()
-			&& !state.user_action_pending();
-		let pinned = view.contains(Shortcut::Pinned, channel.id);
-		if ui
-			.add_enabled_ui(view.available(), |ui| {
-				row(
+		crate::server_menu::menu_body(ui, |ui| {
+			let colors = design::palette(ui);
+			let enabled = (state.demo || state.gateway_connected)
+				&& !state.group_action_pending()
+				&& !state.user_action_pending();
+			let pinned = view.contains(Shortcut::Pinned, channel.id);
+			if ui
+				.add_enabled_ui(view.available(), |ui| {
+					crate::server_menu::menu_row(
+						ui,
+						icons::Icon::Pin,
+						if pinned {
+							"group-menu-menu-unpin-dm"
+						} else {
+							"group-menu-menu-pin-dm"
+						},
+						colors.text,
+					)
+				})
+				.inner
+				.on_hover_text(crate::i18n::translate(
+					"group-menu-menu-pinned-direct-messages-are-saved-on-this-device",
+				))
+				.clicked()
+			{
+				self.pin_requested = Some(view.toggle(Shortcut::Pinned, channel.id));
+				ui.close();
+			}
+			crate::server_menu::menu_separator(ui);
+			ui.add_enabled_ui(enabled, |ui| {
+				if crate::server_menu::menu_row(
 					ui,
-					if pinned {
-						"group-menu-menu-unpin-dm"
-					} else {
-						"group-menu-menu-pin-dm"
-					},
+					icons::Icon::People,
+					"group-members-title",
 					colors.text,
 				)
-			})
-			.inner
-			.on_hover_text(crate::i18n::translate(
-				"group-menu-menu-pinned-direct-messages-are-saved-on-this-device",
-			))
-			.clicked()
-		{
-			self.pin_requested = Some(view.toggle(Shortcut::Pinned, channel.id));
-			ui.close();
-		}
-		ui.separator();
-		ui.add_enabled_ui(enabled, |ui| {
-			if row(ui, "group-members-title", colors.text).clicked() {
-				self.members.open(state, channel.id);
-				ui.close();
-			}
-			if row(ui, "group-menu-menu-invite-link", colors.text).clicked() {
-				self.open_invite(state, channel.id);
-				ui.close();
-			}
-			if row(ui, "group-menu-menu-edit-group", colors.text).clicked() {
-				self.open(state, channel, true);
-				ui.close();
-			}
-			ui.separator();
-			let muted = state.dm_muted(channel.id) == Some(true);
-			if muted && row(ui, "group-menu-menu-unmute-conversation", colors.text).clicked() {
-				self.mute = Some((
-					state.generation,
-					channel.id,
-					client_core::channel_actions::Mute::Unmute,
+				.clicked()
+				{
+					self.members.open(state, channel.id);
+					ui.close();
+				}
+				if crate::server_menu::menu_row(
+					ui,
+					icons::Icon::Link,
+					"group-menu-menu-invite-link",
+					colors.text,
+				)
+				.clicked()
+				{
+					self.open_invite(state, channel.id);
+					ui.close();
+				}
+				if crate::server_menu::menu_row(
+					ui,
+					icons::Icon::Pencil,
+					"group-menu-menu-edit-group",
+					colors.text,
+				)
+				.clicked()
+				{
+					self.open(state, channel, true);
+					ui.close();
+				}
+				crate::server_menu::menu_separator(ui);
+				let muted = state.dm_muted(channel.id) == Some(true);
+				if muted
+					&& crate::server_menu::menu_row(
+						ui,
+						icons::Icon::Bell,
+						"group-menu-menu-unmute-conversation",
+						colors.text,
+					)
+					.clicked()
+				{
+					self.mute = Some((
+						state.generation,
+						channel.id,
+						client_core::channel_actions::Mute::Unmute,
+					));
+					ui.close();
+				}
+				if let Some(mute) =
+					crate::server_menu::mute_submenu_row(ui, "group-menu-menu-mute-conversation")
+				{
+					self.mute = Some((state.generation, channel.id, mute));
+					ui.close();
+				}
+				crate::server_menu::menu_separator(ui);
+				if crate::server_menu::menu_row(
+					ui,
+					icons::Icon::SignOut,
+					"group-menu-menu-leave-group",
+					colors.danger,
+				)
+				.clicked()
+				{
+					self.open(state, channel, false);
+					ui.close();
+				}
+			});
+			if !enabled {
+				ui.small(crate::i18n::translate(
+					"group-menu-menu-group-actions-unavailable-while-disconnected-or-busy",
 				));
-				ui.close();
-			}
-			if let Some(mute) =
-				crate::server_notifications::mute_menu(ui, "group-menu-menu-mute-conversation")
-			{
-				self.mute = Some((state.generation, channel.id, mute));
-				ui.close();
-			}
-			ui.separator();
-			if row(ui, "group-menu-menu-leave-group", colors.danger).clicked() {
-				self.open(state, channel, false);
-				ui.close();
 			}
 		});
-		if !enabled {
-			ui.small(crate::i18n::translate(
-				"group-menu-menu-group-actions-unavailable-while-disconnected-or-busy",
-			));
-		}
 	}
 	pub fn context(
 		&mut self,
@@ -155,6 +193,7 @@ impl GroupMenu {
 		view: ShortcutView<'_>,
 	) {
 		crate::user_menu::popup(response, response.id.with((state.generation, channel.id)))
+			.frame(crate::server_menu::popup_frame(&response.ctx))
 			.show(|ui| self.menu(ui, state, channel, view));
 	}
 	pub fn dropdown(
@@ -172,6 +211,7 @@ impl GroupMenu {
 		);
 		egui::Popup::menu(&response)
 			.id(response.id.with((state.generation, channel.id)))
+			.frame(crate::server_menu::popup_frame(ui.ctx()))
 			.show(|ui| self.menu(ui, state, channel, view));
 	}
 	pub fn accept_icon(
@@ -606,16 +646,6 @@ impl MessagingUi {
 		Ok(())
 	}
 }
-fn row(ui: &mut egui::Ui, label: &str, color: egui::Color32) -> egui::Response {
-	let label = crate::i18n::translate_if_key(label);
-	ui.add_sized(
-		[ui.available_width(), 40.0],
-		egui::Button::new(())
-			.left_text(design::medium(ui, label, 14.0).color(color))
-			.frame_when_inactive(false)
-			.corner_radius(4),
-	)
-}
 
 #[cfg(test)]
 mod tests {
@@ -735,13 +765,13 @@ mod tests {
 			vec![],
 			&mut commands,
 		);
-		assert!(!text.iter().any(|(text, _)| text == "Edit Group"));
+		assert!(!text.iter().any(|(text, _)| text == "Edit group"));
 		assert!(commands.is_empty());
 	}
 	#[test]
 	fn group_menu_edit_mute_leave_and_stale_picker() {
 		for (light, width) in [(false, 640.0), (true, 320.0)] {
-			for action in ["Edit Group", "Mute Conversation", "Leave Group"] {
+			for action in ["Edit group", "Mute conversation", "Leave group"] {
 				let ctx = egui::Context::default();
 				design::apply(&ctx);
 				ctx.set_visuals(if light {
@@ -781,7 +811,7 @@ mod tests {
 					vec![],
 					&mut commands,
 				);
-				for expected in ["Edit Group", "Mute Conversation", "Leave Group"] {
+				for expected in ["Edit group", "Mute conversation", "Leave group"] {
 					assert!(text.iter().any(|(s, _)| s == expected));
 				}
 				assert!(
@@ -811,11 +841,11 @@ mod tests {
 					vec![],
 					&mut commands,
 				);
-				if action == "Mute Conversation" {
+				if action == "Mute conversation" {
 					assert!(commands.is_empty(), "opening mute choices does not write");
 					let position = text
 						.iter()
-						.find(|(text, _)| text == "Until I Turn It Back On")
+						.find(|(text, _)| text == "Until I turn it back on")
 						.unwrap()
 						.1
 						.center();
@@ -838,7 +868,7 @@ mod tests {
 					commands.is_empty(),
 					"opening edit/leave must not send a write"
 				);
-				if action == "Edit Group" {
+				if action == "Edit group" {
 					let icon = text.iter().find(|(s, _)| s == "icon").unwrap().1.center();
 					for pressed in [true, false] {
 						frame(
@@ -857,10 +887,10 @@ mod tests {
 					menu.dialog.as_mut().unwrap().name = "Renamed group".into();
 					assert!(commands.is_empty(), "selecting an icon never saves");
 				}
-				let label = if action == "Edit Group" {
+				let label = if action == "Edit group" {
 					"Save"
 				} else {
-					"Leave Group"
+					"Leave group"
 				};
 				let text = frame(
 					&ctx,
@@ -914,7 +944,7 @@ mod tests {
 					&mut commands,
 				);
 				assert!(menu.dialog.as_ref().unwrap().error.is_some());
-				if action == "Edit Group" {
+				if action == "Edit group" {
 					assert_eq!(menu.dialog.as_ref().unwrap().name, "Renamed group");
 				}
 				let stale = (state.generation, channel, menu.revision);

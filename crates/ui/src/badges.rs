@@ -281,9 +281,7 @@ fn rarity_pill(ui: &mut egui::Ui, rarity: BadgeRarity) {
 }
 
 fn date(seconds: i64) -> Option<String> {
-	time::OffsetDateTime::from_unix_timestamp(seconds)
-		.ok()
-		.map(|date| crate::local_time::local(date).date().to_string())
+	crate::local_time::discord_timestamp(seconds, b'D')
 }
 
 enum MenuAction {
@@ -1079,6 +1077,17 @@ mod tests {
 	#[test]
 	fn synthetic_catalog_is_a_valid_profile_catalog() {
 		assert!(synthetic_catalog().valid());
+	}
+
+	#[test]
+	fn badge_date_uses_localized_long_date_not_raw_iso() {
+		let _zone = crate::local_time::pin_timezone("UTC");
+		let formatted = date(1_776_556_800).expect("valid unix timestamp");
+		assert_ne!(formatted, "2026-04-19");
+		assert!(
+			formatted.contains("April") && formatted.contains("2026") && formatted.contains("19"),
+			"unexpected badge date: {formatted}"
+		);
 	}
 
 	#[test]

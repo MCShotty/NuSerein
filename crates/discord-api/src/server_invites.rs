@@ -15,8 +15,9 @@ impl DiscordApi {
 				wire::MAX_WIRE,
 			)
 			.await?;
-		wire::features(&bytes, guild)
-			.map_err(|_| Failure::ProtocolAt("Invite settings are unavailable or unsupported"))
+		wire::features(&bytes, guild).map_err(|_| {
+			Failure::ProtocolAt("Could not load invite settings. Try again in a moment.")
+		})
 	}
 	async fn invite_snapshot(&self, guild: Id, channel: Option<Id>) -> Result<Snapshot, Failure> {
 		let features = if channel.is_some() {
@@ -32,9 +33,7 @@ impl DiscordApi {
 			.request_limited(Method::GET, &path, None, wire::MAX_WIRE)
 			.await?;
 		wire::snapshot(&bytes, guild, channel, features).map_err(|_| {
-			Failure::ProtocolAt(
-				"Server invites exceeded safe bounds or used an unsupported response",
-			)
+			Failure::ProtocolAt("Could not load server invites. Try again in a moment.")
 		})
 	}
 	pub(super) async fn server_invite_action(

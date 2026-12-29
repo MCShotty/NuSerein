@@ -817,92 +817,105 @@ impl RolesUi {
 							}
 							let menu =
 								boxed_icon(ui, icons::Icon::More, "server-roles-list-role-actions");
-							egui::Popup::menu(&menu).show(|ui| {
-								if state.guild_permission(guild, p::ADMINISTRATOR)
-									&& ui
-										.button(crate::i18n::translate(
+							egui::Popup::menu(&menu)
+								.frame(crate::server_menu::popup_frame(ui.ctx()))
+								.show(|ui| {
+									ui.set_min_width(180.0);
+									if state.guild_permission(guild, p::ADMINISTRATOR)
+										&& crate::server_menu::plain_menu_row(
+											ui,
 											"server-roles-list-view-as-role",
-										))
-										.clicked()
-								{
-									self.preview_as_role(state, guild, role.id);
-									ui.close();
-								}
-								if !role.managed
-									&& state.can_create_guild_role(guild)
-									&& ui
-										.button(crate::i18n::translate(
-											"server-roles-list-duplicate-role",
-										))
-										.clicked()
-								{
-									let base: String = role.name.chars().take(95).collect();
-									let name = crate::i18n::translate_args(
-										"server-roles-duplicate-name",
-										&[("name", &base)],
-									)
-									.replace(['\u{2068}', '\u{2069}'], "");
-									action = Some(Action::Create(Edit {
-										name: Some(name),
-										colors: Some(role.colors),
-										permissions: Some(role.permissions),
-										permission_mask: role.permissions,
-										hoist: Some(role.hoist),
-										mentionable: Some(role.mentionable),
-										unicode_emoji: role
-											.unicode_emoji
-											.clone()
-											.map_or(Patch::Absent, Patch::Value),
-										..Edit::default()
-									}));
-									ui.close();
-								}
-
-								if ui
-									.button(crate::i18n::translate("server-roles-list-edit-role-2"))
-									.clicked()
-								{
-									self.switch(Some(role.id), guild);
-									ui.close();
-								}
-								if state.can_move_guild_role(guild, role.id, role.position + 1)
-									&& ui
-										.button(crate::i18n::translate("server-roles-list-move-up"))
-										.clicked()
-								{
-									action = Some(Action::Move {
-										id: role.id,
-										position: role.position + 1,
-									});
-									ui.close();
-								}
-								if state.can_move_guild_role(guild, role.id, role.position - 1)
-									&& ui
-										.button(crate::i18n::translate(
-											"server-roles-list-move-down",
-										))
-										.clicked()
-								{
-									action = Some(Action::Move {
-										id: role.id,
-										position: role.position - 1,
-									});
-									ui.close();
-								}
-								if state.can_delete_guild_role(guild, role.id)
-									&& ui
-										.button(
-											RichText::new(crate::i18n::translate(
-												"server-roles-list-delete-role",
-											))
-											.color(colors.danger),
+											false,
 										)
 										.clicked()
-								{
-									self.delete = Some(role.id);
-									ui.close();
-								}
-							});
+									{
+										self.preview_as_role(state, guild, role.id);
+										ui.close();
+									}
+									if !role.managed
+										&& state.can_create_guild_role(guild)
+										&& crate::server_menu::plain_menu_row(
+											ui,
+											"server-roles-list-duplicate-role",
+											false,
+										)
+										.clicked()
+									{
+										let base: String = role.name.chars().take(95).collect();
+										let name = crate::i18n::translate_args(
+											"server-roles-duplicate-name",
+											&[("name", &base)],
+										)
+										.replace(['\u{2068}', '\u{2069}'], "");
+										action = Some(Action::Create(Edit {
+											name: Some(name),
+											colors: Some(role.colors),
+											permissions: Some(role.permissions),
+											permission_mask: role.permissions,
+											hoist: Some(role.hoist),
+											mentionable: Some(role.mentionable),
+											unicode_emoji: role
+												.unicode_emoji
+												.clone()
+												.map_or(Patch::Absent, Patch::Value),
+											..Edit::default()
+										}));
+										ui.close();
+									}
+
+									if crate::server_menu::plain_menu_row(
+										ui,
+										"server-roles-list-edit-role-2",
+										false,
+									)
+									.clicked()
+									{
+										self.switch(Some(role.id), guild);
+										ui.close();
+									}
+									if state.can_move_guild_role(guild, role.id, role.position + 1)
+										&& crate::server_menu::plain_menu_row(
+											ui,
+											"server-roles-list-move-up",
+											false,
+										)
+										.clicked()
+									{
+										action = Some(Action::Move {
+											id: role.id,
+											position: role.position + 1,
+										});
+										ui.close();
+									}
+									if state.can_move_guild_role(guild, role.id, role.position - 1)
+										&& crate::server_menu::plain_menu_row(
+											ui,
+											"server-roles-list-move-down",
+											false,
+										)
+										.clicked()
+									{
+										action = Some(Action::Move {
+											id: role.id,
+											position: role.position - 1,
+										});
+										ui.close();
+									}
+									if state.can_delete_guild_role(guild, role.id) {
+										crate::server_menu::menu_separator(ui);
+										if crate::server_menu::menu_row(
+											ui,
+											icons::Icon::Trash,
+											"server-roles-list-delete-role",
+											colors.danger,
+										)
+										.clicked()
+										{
+											self.delete = Some(role.id);
+											ui.close();
+										}
+									}
+								});
 						})
 						.response
 					})
@@ -1028,20 +1041,22 @@ impl RolesUi {
 					28.0,
 					&crate::i18n::translate("server-roles-editor-role-actions"),
 				);
-				egui::Popup::menu(&button).show(|ui| {
-					if ui
-						.button(
-							RichText::new(crate::i18n::translate(
-								"server-roles-editor-delete-role",
-							))
-							.color(colors.danger),
+				egui::Popup::menu(&button)
+					.frame(crate::server_menu::popup_frame(ui.ctx()))
+					.show(|ui| {
+						ui.set_min_width(180.0);
+						if crate::server_menu::menu_row(
+							ui,
+							icons::Icon::Trash,
+							"server-roles-editor-delete-role",
+							colors.danger,
 						)
 						.clicked()
-					{
-						self.delete = Some(role);
-						ui.close();
-					}
-				});
+						{
+							self.delete = Some(role);
+							ui.close();
+						}
+					});
 			}
 		});
 		let mut tabs: Vec<(Tab, String)> = Vec::with_capacity(3);
@@ -1577,15 +1592,20 @@ impl RolesUi {
 			&& self.error.is_none();
 		ui.horizontal_wrapped(|ui| {
 			let changed = ui
-				.allocate_ui(egui::vec2(220.0, 32.0), |ui| {
-					design::search_input(
-						ui,
-						("server-roles-member-search", guild, role),
-						&mut self.member_query.search,
-						"server-roles-members-search-members",
-					)
-					.changed()
-				})
+				.allocate_ui_with_layout(
+					egui::vec2(220.0, design::BUTTON_HEIGHT),
+					egui::Layout::left_to_right(egui::Align::Center),
+					|ui| {
+						ui.set_width(220.0);
+						design::search_input(
+							ui,
+							("server-roles-member-search", guild, role),
+							&mut self.member_query.search,
+							"server-roles-members-search-members",
+						)
+						.changed()
+					},
+				)
 				.inner;
 			if changed {
 				self.member_query.after = None;
@@ -2290,15 +2310,20 @@ fn permissions(
 		ui.spacing_mut().item_spacing.x = 8.0;
 		let clear_width = 148.0;
 		let field_width = (ui.available_width() - clear_width - 8.0).max(120.0);
-		ui.allocate_ui(egui::vec2(field_width, 32.0), |ui| {
-			design::search_input(
-				ui,
-				("server-roles-permissions-search", guild, role.id),
-				search,
-				"server-roles-permissions-search-permissions",
-			);
-		});
-		if design::compact_button_enabled(
+		ui.allocate_ui_with_layout(
+			egui::vec2(field_width, design::BUTTON_HEIGHT),
+			egui::Layout::left_to_right(egui::Align::Center),
+			|ui| {
+				ui.set_width(field_width);
+				design::search_input(
+					ui,
+					("server-roles-permissions-search", guild, role.id),
+					search,
+					"server-roles-permissions-search-permissions",
+				);
+			},
+		);
+		if design::button_enabled(
 			ui,
 			editable && role.permissions != 0,
 			&crate::i18n::translate("server-roles-permissions-clear-all"),

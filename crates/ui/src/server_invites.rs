@@ -197,12 +197,13 @@ impl InvitesUi {
 		ui.add_space(18.0);
 		if let Some(error) = state.server_admin.error {
 			design::notice(ui, design::Level::Error, error);
-			if ui
-				.add_enabled(
-					!state.server_admin.pending,
-					egui::Button::new(crate::i18n::translate("server-invites-show-reload-invites")),
-				)
-				.clicked()
+			if design::button_enabled(
+				ui,
+				!state.server_admin.pending,
+				"server-invites-show-reload-invites",
+				design::ButtonKind::Outline,
+			)
+			.clicked()
 			{
 				action = Some(Action::Load {
 					channel: self.scope,
@@ -222,16 +223,22 @@ impl InvitesUi {
 			});
 		}
 		if let Some(snapshot) = &state.server_admin.invites {
-			if ui
-				.add(
-					egui::TextEdit::singleline(&mut self.search)
-						.id_salt("invite-directory-search")
-						.char_limit(100)
-						.hint_text(crate::i18n::translate("server-invites-search"))
-						.desired_width(width.min(420.0)),
-				)
-				.changed()
-			{
+			let changed = ui
+				.scope(|ui| {
+					ui.set_max_width(width.min(420.0));
+					design::search_input(
+						ui,
+						"invite-directory-search",
+						&mut self.search,
+						"server-invites-search",
+					)
+					.changed()
+				})
+				.inner;
+			if self.search.chars().count() > 100 {
+				self.search = self.search.chars().take(100).collect();
+			}
+			if changed {
 				self.filter_key = None;
 			}
 			let key = (

@@ -1264,11 +1264,7 @@ fn app_avatar(ui: &mut egui::Ui, integration: &Integration, avatars: &mut Avatar
 	}
 }
 fn chip(ui: &mut egui::Ui, text: &str) {
-	ui.add(
-		egui::Button::new(RichText::new(text).size(12.0))
-			.sense(egui::Sense::hover())
-			.corner_radius(3),
-	);
+	design::status_pill(ui, text, design::StatusTone::Neutral);
 }
 // The card already reserves its full row; child contents must not move the parent cursor.
 fn card_contents(

@@ -29,8 +29,7 @@ impl DevicesUi {
 fn format_last_active(raw: &str) -> String {
 	if let Ok(dt) = time::OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc3339)
 	{
-		let local = crate::local_time::local(dt);
-		format!("{} {}", local.date(), crate::local_time::clock(local))
+		crate::local_time::calendar(dt)
 	} else {
 		raw.to_owned()
 	}
@@ -41,7 +40,7 @@ fn device_title(session: &AuthSession) -> String {
 		(false, false) => format!("{} · {}", session.os, session.platform),
 		(false, true) => session.os.clone(),
 		(true, false) => session.platform.clone(),
-		(true, true) => "Unknown device".into(),
+		(true, true) => crate::i18n::translate("devices-unknown-device"),
 	}
 }
 
@@ -60,8 +59,46 @@ impl MessagingUi {
 		{
 			commands.push(command);
 		}
-		design::hint(ui, &crate::i18n::translate("devices-unofficial-hint"));
-		if state.account_settings.auth_sessions_pending {
+		let pending = state.account_settings.auth_sessions_pending;
+		let mut reload = false;
+		let width = ui.available_width();
+		if width < 400.0 {
+			design::hint(ui, &crate::i18n::translate("devices-unofficial-hint"));
+			if design::button_enabled(
+				ui,
+				!pending,
+				&crate::i18n::translate("devices-reload"),
+				design::ButtonKind::Outline,
+			)
+			.clicked()
+			{
+				reload = true;
+			}
+		} else {
+			ui.horizontal(|ui| {
+				ui.spacing_mut().item_spacing.x = 12.0;
+				ui.allocate_ui_with_layout(
+					vec2((width - 140.0).max(160.0), 0.0),
+					egui::Layout::top_down(egui::Align::Min),
+					|ui| {
+						design::hint(ui, &crate::i18n::translate("devices-unofficial-hint"));
+					},
+				);
+				ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+					if design::button_enabled(
+						ui,
+						!pending,
+						&crate::i18n::translate("devices-reload"),
+						design::ButtonKind::Outline,
+					)
+					.clicked()
+					{
+						reload = true;
+					}
+				});
+			});
+		}
+		if pending {
 			ui.horizontal(|ui| {
 				ui.add(design::Busy::new().size(14.0));
 				ui.label(crate::i18n::translate(
@@ -76,16 +113,17 @@ impl MessagingUi {
 		if let Some(error) = state.account_settings.auth_sessions_error {
 			design::notice(ui, design::Level::Error, error);
 		}
-		if !state.account_settings.auth_sessions_pending
-			&& design::text_action(ui, &crate::i18n::translate("devices-reload")).clicked()
-		{
+		if reload && let Some(command) = state.request_auth_sessions() {
 			self.settings.devices.confirm_session = None;
 			self.settings.devices.confirm_all = false;
-			if let Some(command) = state.request_auth_sessions() {
-				commands.push(command);
-			}
+			commands.push(command);
 		}
 		let Some(sessions) = state.account_settings.auth_sessions.clone() else {
+			if pending {
+				design::card(ui, |ui| {
+					design::skeleton_rows(ui, 3, 56.0, true);
+				});
+			}
 			return;
 		};
 		if sessions.items.is_empty() {
@@ -97,8 +135,6 @@ impl MessagingUi {
 			});
 			return;
 		}
-		let colors = design::palette(ui);
-		let pending = state.account_settings.auth_sessions_pending;
 		let hide_personal = self.streamer_mode_hides_personal_info();
 		let current: Vec<&AuthSession> = sessions
 			.items
@@ -135,50 +171,36 @@ impl MessagingUi {
 					self.device_row(ui, session, hide_personal, pending, Some(&mut logout_one));
 				}
 				design::card_divider(ui);
-				design::hint(ui, &crate::i18n::translate("devices-logout-all-hint"));
-				ui.add_space(6.0);
-				ui.horizontal_wrapped(|ui| {
-					if self.settings.devices.confirm_all {
-						if ui
-							.add_enabled(
-								!pending,
-								egui::Button::new(
-									RichText::new(crate::i18n::translate(
-										"devices-logout-all-confirm",
-									))
-									.color(egui::Color32::WHITE),
-								)
-								.fill(colors.danger_fill())
-								.corner_radius(6),
-							)
-							.clicked()
-						{
+				if self.settings.devices.confirm_all {
+					if let Some(confirmed) = crate::server_settings::inline_confirm_gated(
+						ui,
+						!pending,
+						"devices-logout-all-hint",
+						"devices-logout-all-confirm",
+						"devices-logout-cancel",
+						true,
+					) {
+						if confirmed && !pending {
 							logout_all = true;
-							self.settings.devices.confirm_all = false;
-							self.settings.devices.confirm_session = None;
 						}
-						if design::text_action(ui, &crate::i18n::translate("devices-logout-cancel"))
-							.clicked()
-						{
-							self.settings.devices.confirm_all = false;
-						}
-					} else if ui
-						.add_enabled(
-							!pending,
-							egui::Button::new(
-								RichText::new(crate::i18n::translate("devices-logout-all"))
-									.color(colors.danger),
-							)
-							.fill(colors.base)
-							.stroke(egui::Stroke::new(1.0, colors.danger))
-							.corner_radius(6),
-						)
-						.clicked()
+						self.settings.devices.confirm_all = false;
+						self.settings.devices.confirm_session = None;
+					}
+				} else {
+					design::hint(ui, &crate::i18n::translate("devices-logout-all-hint"));
+					ui.add_space(6.0);
+					if design::button_enabled(
+						ui,
+						!pending,
+						&crate::i18n::translate("devices-logout-all"),
+						design::ButtonKind::Danger,
+					)
+					.clicked()
 					{
 						self.settings.devices.confirm_all = true;
 						self.settings.devices.confirm_session = None;
 					}
-				});
+				}
 			});
 		}
 		if let Some(hash) = logout_one
@@ -243,43 +265,33 @@ impl MessagingUi {
 							let confirming = self.settings.devices.confirm_session.as_deref()
 								== Some(session.id_hash.as_str());
 							if confirming {
-								if ui
-									.add_enabled(
-										!pending,
-										egui::Button::new(
-											RichText::new(crate::i18n::translate(
-												"devices-logout-confirm",
-											))
-											.color(egui::Color32::WHITE),
-										)
-										.fill(colors.danger_fill())
-										.corner_radius(6),
-									)
-									.clicked()
+								if design::button_enabled(
+									ui,
+									!pending,
+									&crate::i18n::translate("devices-logout-confirm"),
+									design::ButtonKind::Danger,
+								)
+								.clicked()
 								{
 									*target = Some(session.id_hash.clone());
 									self.settings.devices.confirm_session = None;
 								}
-								if design::text_action(
+								if design::button(
 									ui,
 									&crate::i18n::translate("devices-logout-cancel"),
+									design::ButtonKind::Neutral,
 								)
 								.clicked()
 								{
 									self.settings.devices.confirm_session = None;
 								}
-							} else if ui
-								.add_enabled(
-									!pending,
-									egui::Button::new(
-										RichText::new(crate::i18n::translate("devices-logout"))
-											.color(colors.danger),
-									)
-									.fill(colors.base)
-									.stroke(egui::Stroke::new(1.0, colors.danger))
-									.corner_radius(6),
-								)
-								.clicked()
+							} else if design::button_enabled(
+								ui,
+								!pending,
+								&crate::i18n::translate("devices-logout"),
+								design::ButtonKind::Danger,
+							)
+							.clicked()
 							{
 								self.settings.devices.confirm_session =
 									Some(session.id_hash.clone());
@@ -291,7 +303,7 @@ impl MessagingUi {
 				let location = if hide_personal {
 					crate::i18n::translate("devices-location-hidden")
 				} else if session.location.is_empty() {
-					"Unknown location".into()
+					crate::i18n::translate("devices-unknown-location")
 				} else {
 					session.location.clone()
 				};

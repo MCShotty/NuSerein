@@ -558,11 +558,12 @@ impl DiscordApi {
 					f
 				}
 			})?;
-		let mut response: UploadResponse = serde_json::from_slice(&response)
-			.map_err(|_| Failure::ProtocolAt("Upload preparation response unsupported"))?;
+		let mut response: UploadResponse = serde_json::from_slice(&response).map_err(|_| {
+			Failure::ProtocolAt("Could not start the file upload. No message was sent.")
+		})?;
 		if response.attachments.len() != 1 {
 			return Err(Failure::ProtocolAt(
-				"Upload preparation response unsupported",
+				"Could not start the file upload. No message was sent.",
 			));
 		}
 		let target = response.attachments.remove(0);
@@ -575,7 +576,7 @@ impl DiscordApi {
 			|| target.upload_filename.chars().any(char::is_control)
 		{
 			return Err(Failure::ProtocolAt(
-				"Upload preparation response unsupported",
+				"Could not start the file upload. No message was sent.",
 			));
 		}
 		let url = self.upload_url(&target.upload_url)?;

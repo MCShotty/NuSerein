@@ -336,4 +336,21 @@ mod tests {
 				.is_empty()
 		);
 	}
+
+	#[test]
+	fn decode_settings_preserves_bare_shortcode_trait_names() {
+		let profile = br#"{"id":"10","name":"Synthetic","icon_hash":null,"description":null,"brand_color_primary":null,"traits":[{"label":"pc","emoji_name":"desktop","emoji_id":null,"emoji_animated":false,"position":0},{"label":"gaming","emoji_name":"video_game","emoji_id":null,"emoji_animated":false,"position":1},{"label":"space","emoji_name":"telescope","emoji_id":null,"emoji_animated":null,"position":2},{"label":"mobile","emoji_name":"mobile_phone","position":3},{"label":"dev","emoji_name":"computer","emoji_id":null,"emoji_animated":false,"position":4}]}"#;
+		let decoded = decode_settings(Id(10), GUILD, profile).unwrap();
+		let emojis: Vec<Option<&str>> = decoded.traits.iter().map(|t| t.emoji.as_deref()).collect();
+		assert_eq!(
+			emojis,
+			vec![
+				Some("desktop"),
+				Some("video_game"),
+				Some("telescope"),
+				Some("mobile_phone"),
+				Some("computer"),
+			]
+		);
+	}
 }

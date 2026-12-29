@@ -4572,27 +4572,32 @@ impl MessagingUi {
 				egui::Stroke::new(1.0, colors.accent),
 				egui::StrokeKind::Inside,
 			);
-			if let Some(emoji) = effect.emoji_name.as_deref() {
-				if let Some(image) = effect
-					.emoji_id
-					.is_none()
-					.then(|| crate::emoji::image(ui.ctx(), emoji, 16.0))
-					.flatten()
-				{
-					image.paint_at(
-						ui,
-						egui::Rect::from_center_size(pill.center(), egui::vec2(16.0, 16.0)),
-					);
-				} else {
-					ui.painter().text(
-						pill.center(),
-						egui::Align2::CENTER_CENTER,
-						emoji,
-						egui::FontId::proportional(design::FONT_BODY),
-						colors.text_strong,
-					);
-				}
-			} else {
+			let painted = match effect.emoji_id {
+				Some(id) => self
+					.avatars
+					.custom_image(ui.ctx(), id, 16.0, state.demo)
+					.map(|image| {
+						image.paint_at(
+							ui,
+							egui::Rect::from_center_size(pill.center(), egui::vec2(16.0, 16.0)),
+						)
+					})
+					.is_some(),
+				None => effect
+					.emoji_name
+					.as_deref()
+					.and_then(|emoji| {
+						crate::emoji_picker::resolve_unicode_image(ui.ctx(), emoji, 16.0)
+					})
+					.map(|image| {
+						image.paint_at(
+							ui,
+							egui::Rect::from_center_size(pill.center(), egui::vec2(16.0, 16.0)),
+						)
+					})
+					.is_some(),
+			};
+			if !painted {
 				crate::icons::paint(
 					ui.painter(),
 					crate::icons::Icon::Soundboard,
@@ -10443,7 +10448,9 @@ fn sound_button(
 		None => sound
 			.emoji_name
 			.as_deref()
-			.and_then(|name| crate::emoji::image(ui.ctx(), name, glyph.width()))
+			.and_then(|name| {
+				crate::emoji_picker::resolve_unicode_image(ui.ctx(), name, glyph.width())
+			})
 			.map(|image| image.paint_at(ui, glyph))
 			.is_some(),
 	};

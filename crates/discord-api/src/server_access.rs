@@ -19,7 +19,7 @@ impl DiscordApi {
 			)
 			.await?;
 		wire::settings(&bytes, guild).map_err(|_| {
-			Failure::ProtocolAt("Server access settings are unavailable or incompatible")
+			Failure::ProtocolAt("Could not load server access settings. Try again in a moment.")
 		})
 	}
 	async fn access_application(
@@ -36,7 +36,7 @@ impl DiscordApi {
 			)
 			.await?;
 		wire::application(&bytes, guild, request).map_err(|_| {
-			Failure::ProtocolAt("The application was removed or its response is incompatible")
+			Failure::ProtocolAt("Could not load this application. It may have been removed.")
 		})
 	}
 	pub(super) async fn server_access_action(
@@ -61,7 +61,7 @@ impl DiscordApi {
 					.map(Outcome::Applications)
 					.map_err(|_| {
 						Failure::ProtocolAt(
-							"Applications exceeded their limits or used an unsupported response",
+							"Could not load member applications. Try again in a moment.",
 						)
 					})
 			}

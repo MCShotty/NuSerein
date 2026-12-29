@@ -372,16 +372,19 @@ impl Admin {
 								egui::Image::from_texture(&upload.texture)
 									.fit_to_exact_size(egui::Vec2::splat(32.0)),
 							);
-							ui.add_enabled(
-								!self.uploading,
-								egui::TextEdit::singleline(&mut upload.name)
-									.align(egui::Align2::LEFT_CENTER)
-									.desired_width((ui.available_width() - 130.0).max(60.0))
-									.char_limit(32),
-							)
-							.on_hover_text(crate::i18n::translate(
-								"server-admin-emojis-emoji-name-232-letters-numbers-or-underscores",
-							));
+							ui.add_enabled_ui(!self.uploading, |ui| {
+								let w = (ui.available_width() - 130.0).max(60.0);
+								design::input_width(
+									ui,
+									egui::TextEdit::singleline(&mut upload.name)
+										.align(egui::Align2::LEFT_CENTER)
+										.char_limit(32),
+									w,
+								)
+								.on_hover_text(crate::i18n::translate(
+									"server-admin-emojis-emoji-name-232-letters-numbers-or-underscores",
+								));
+							});
 							ui.weak(crate::i18n::translate_if_key(if upload.animated {
 								"server-admin-emojis-animated"
 							} else {
@@ -452,32 +455,17 @@ impl Admin {
 		let Some(catalog) = state.server_admin.emojis.as_ref() else {
 			return;
 		};
-		let search_width = (ui.available_width() - 44.0).clamp(120.0, 280.0);
-		ui.horizontal(|ui| {
-			egui::Frame::new()
-				.stroke(egui::Stroke::new(1.0, colors.border))
-				.corner_radius(7)
-				.inner_margin(egui::Margin::symmetric(8, 5))
-				.show(ui, |ui| {
-					ui.horizontal(|ui| {
-						icons::inline(ui, icons::Icon::Search, 14.0, colors.muted);
-						ui.add(
-							egui::TextEdit::singleline(&mut self.emoji_query)
-								.align(egui::Align2::LEFT_CENTER)
-								.frame(egui::Frame::NONE)
-								.font(egui::FontId::proportional(13.0))
-								.hint_text(crate::i18n::translate(
-									"server-admin-emojis-search-placeholder",
-								))
-								.desired_width(search_width)
-								.char_limit(64),
-						);
-					});
-				});
-			if !self.emoji_query.is_empty()
-				&& design::text_action(ui, "server-admin-emojis-clear-search").clicked()
-			{
-				self.emoji_query.clear();
+		let search_width = ui.available_width().clamp(120.0, 320.0);
+		ui.scope(|ui| {
+			ui.set_max_width(search_width);
+			design::search_input(
+				ui,
+				"server-admin-emoji-search",
+				&mut self.emoji_query,
+				"server-admin-emojis-search-placeholder",
+			);
+			if self.emoji_query.chars().count() > 64 {
+				self.emoji_query = self.emoji_query.chars().take(64).collect();
 			}
 		});
 		ui.add_space(12.0);
@@ -608,42 +596,46 @@ impl Admin {
 											"server-admin-emojis-emoji-actions",
 										),
 									);
-									egui::Popup::menu(&button).show(|ui| {
-										if ui
-											.button(crate::i18n::translate(
+									egui::Popup::menu(&button)
+										.frame(crate::server_menu::popup_frame(ui.ctx()))
+										.show(|ui| {
+											ui.set_min_width(180.0);
+											if crate::server_menu::plain_menu_row(
+												ui,
 												"server-admin-emojis-rename",
-											))
-											.clicked()
-										{
-											let mut roles =
-												row.emoji.roles.clone().unwrap_or_default();
-											roles.retain(|id| *id != guild);
-											roles.sort_unstable();
-											roles.dedup();
-											self.dialog = Some(Dialog::Rename {
-												id: row.emoji.id,
-												name: row.emoji.name.clone(),
-												original_roles: roles.clone(),
-												roles,
-											});
-											ui.close();
-										}
-										if ui
-											.button(
-												RichText::new(crate::i18n::translate(
-													"server-admin-emojis-delete-emoji",
-												))
-												.color(colors.danger),
+												false,
 											)
 											.clicked()
-										{
-											self.dialog = Some(Dialog::Delete {
-												id: row.emoji.id,
-												name: row.emoji.name.clone(),
-											});
-											ui.close();
-										}
-									});
+											{
+												let mut roles =
+													row.emoji.roles.clone().unwrap_or_default();
+												roles.retain(|id| *id != guild);
+												roles.sort_unstable();
+												roles.dedup();
+												self.dialog = Some(Dialog::Rename {
+													id: row.emoji.id,
+													name: row.emoji.name.clone(),
+													original_roles: roles.clone(),
+													roles,
+												});
+												ui.close();
+											}
+											crate::server_menu::menu_separator(ui);
+											if crate::server_menu::menu_row(
+												ui,
+												icons::Icon::Trash,
+												"server-admin-emojis-delete-emoji",
+												colors.danger,
+											)
+											.clicked()
+											{
+												self.dialog = Some(Dialog::Delete {
+													id: row.emoji.id,
+													name: row.emoji.name.clone(),
+												});
+												ui.close();
+											}
+										});
 								}
 							});
 						});
@@ -689,35 +681,32 @@ impl Admin {
 			ui.add_space(24.0);
 		}
 		design::section(ui, "server-admin-members-recent-members", None);
-		let search_width = (ui.available_width() - 44.0).clamp(100.0, 260.0);
+		let search_width = ui.available_width().clamp(120.0, 280.0);
 		ui.horizontal_wrapped(|ui| {
 			ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-			egui::Frame::new()
-				.stroke(egui::Stroke::new(1.0, colors.border))
-				.corner_radius(7)
-				.inner_margin(egui::Margin::symmetric(8, 5))
-				.show(ui, |ui| {
-					ui.horizontal(|ui| {
-						icons::inline(ui, icons::Icon::Search, 14.0, colors.muted);
-						if ui
-							.add(
-								egui::TextEdit::singleline(&mut self.query.search)
-									.align(egui::Align2::LEFT_CENTER)
-									.frame(egui::Frame::NONE)
-									.font(egui::FontId::proportional(13.0))
-									.hint_text(crate::i18n::translate(
-										"server-admin-members-search-by-username-or-id",
-									))
-									.desired_width(search_width)
-									.char_limit(100),
-							)
-							.changed()
-						{
-							self.query.after = None;
-							self.query_changed = Some(ui.input(|input| input.time));
-						}
-					});
-				});
+			let changed = ui
+				.allocate_ui_with_layout(
+					egui::vec2(search_width, design::BUTTON_HEIGHT),
+					egui::Layout::left_to_right(egui::Align::Center),
+					|ui| {
+						ui.set_width(search_width);
+						design::search_input(
+							ui,
+							"server-admin-member-search",
+							&mut self.query.search,
+							"server-admin-members-search-by-username-or-id",
+						)
+						.changed()
+					},
+				)
+				.inner;
+			if self.query.search.chars().count() > 100 {
+				self.query.search = self.query.search.chars().take(100).collect();
+			}
+			if changed {
+				self.query.after = None;
+				self.query_changed = Some(ui.input(|input| input.time));
+			}
 			let before = self.query.sort;
 			let sorts = [
 				crate::i18n::translate("server-admin-members-newest-members"),
@@ -1241,9 +1230,11 @@ impl Admin {
 						28.0,
 						&crate::i18n::translate("server-admin-member-card-member-actions"),
 					);
-					egui::Popup::menu(&button).show(|ui| {
-						self.member_menu(ui, state, guild, member, roles, profile, action)
-					});
+					egui::Popup::menu(&button)
+						.frame(crate::server_menu::popup_frame(ui.ctx()))
+						.show(|ui| {
+							self.member_menu(ui, state, guild, member, roles, profile, action)
+						});
 				})
 				.response;
 			user_menu::popup(&row, row.id.with("member-menu"))
@@ -1305,14 +1296,15 @@ impl Admin {
 		profile: &mut crate::profiles::ProfileSession,
 		action: &mut Option<Action>,
 	) {
-		ui.set_width(190.0);
+		ui.set_width(210.0);
 		let colors = design::palette(ui);
 		if state.can_open_mod_view(guild)
-			&& ui
-				.button(crate::i18n::translate(
-					"server-admin-member-menu-open-mod-view",
-				))
-				.clicked()
+			&& crate::server_menu::plain_menu_row(
+				ui,
+				"server-admin-member-menu-open-mod-view",
+				false,
+			)
+			.clicked()
 		{
 			self.user_action = Some(user_menu::Action::ModView {
 				guild,
@@ -1321,8 +1313,7 @@ impl Admin {
 			ui.close();
 		}
 
-		if ui
-			.button(crate::i18n::translate("server-admin-member-menu-profile"))
+		if crate::server_menu::plain_menu_row(ui, "server-admin-member-menu-profile", false)
 			.clicked()
 		{
 			profile.command_open(member.user.clone());
@@ -1334,20 +1325,20 @@ impl Admin {
 					.recipients
 					.iter()
 					.any(|user| user.id == member.user.id)
-		}) && ui
-			.button(crate::i18n::translate("server-admin-member-menu-message"))
+		}) && crate::server_menu::plain_menu_row(ui, "server-admin-member-menu-message", false)
 			.clicked()
 		{
 			self.message = Some(dm.id);
 			ui.close();
 		}
-		ui.separator();
+		crate::server_menu::menu_separator(ui);
 		if state.can_edit_guild_nickname(guild, member.user.id)
-			&& ui
-				.button(crate::i18n::translate(
-					"server-admin-member-menu-change-nickname",
-				))
-				.clicked()
+			&& crate::server_menu::plain_menu_row(
+				ui,
+				"server-admin-member-menu-change-nickname",
+				false,
+			)
+			.clicked()
 		{
 			self.dialog = Some(Dialog::Nickname {
 				user: member.user.id,
@@ -1362,17 +1353,19 @@ impl Admin {
 		{
 			let blocked = state.user_blocked(member.user.id) == Some(true);
 			if ui
-				.add_enabled(
-					!state.user_action_pending(),
-					egui::Button::new(
-						RichText::new(crate::i18n::translate_if_key(if blocked {
+				.add_enabled_ui(!state.user_action_pending(), |ui| {
+					crate::server_menu::menu_row(
+						ui,
+						icons::Icon::ShieldWarning,
+						if blocked {
 							"server-admin-member-menu-unblock"
 						} else {
 							"server-admin-member-menu-block"
-						}))
-						.color(colors.danger),
-					),
-				)
+						},
+						colors.danger,
+					)
+				})
+				.inner
 				.clicked()
 			{
 				self.user_action = Some(user_menu::Action::Block {
@@ -1386,7 +1379,7 @@ impl Admin {
 			.iter()
 			.any(|role| state.can_edit_member_role(guild, member.user.id, role.role.id))
 		{
-			ui.separator();
+			crate::server_menu::menu_separator(ui);
 			ui.menu_button(
 				crate::i18n::translate("server-admin-member-menu-roles"),
 				|ui| {
@@ -1412,21 +1405,24 @@ impl Admin {
 				},
 			);
 		}
+		let has_mod_action = state.can_timeout_guild_member(guild, member.user.id)
+			|| state.can_kick_guild_member(guild, member.user.id)
+			|| state.can_ban_guild_member(guild, member.user.id);
+		if has_mod_action {
+			crate::server_menu::menu_separator(ui);
+		}
 		if state.can_timeout_guild_member(guild, member.user.id) {
 			let timed_out = member.timeout_until.is_some();
-			if ui
-				.button(
-					RichText::new(format!(
-						"{} {}",
-						crate::i18n::translate(if timed_out {
-							"moderation-remove-timeout"
-						} else {
-							"moderation-timeout"
-						}),
-						member.user.name
-					))
-					.color(colors.danger),
-				)
+			let label = format!(
+				"{} {}",
+				crate::i18n::translate(if timed_out {
+					"moderation-remove-timeout"
+				} else {
+					"moderation-timeout"
+				}),
+				member.user.name
+			);
+			if crate::server_menu::menu_row(ui, icons::Icon::ShieldWarning, &label, colors.danger)
 				.clicked()
 			{
 				self.dialog = Some(Dialog::Timeout {
@@ -1439,51 +1435,49 @@ impl Admin {
 				ui.close();
 			}
 		}
-		if state.can_kick_guild_member(guild, member.user.id)
-			&& ui
-				.button(
-					RichText::new(format!(
-						"{} {}",
-						crate::i18n::translate("server-admin-member-menu-kick"),
-						member.user.name
-					))
-					.color(colors.danger),
-				)
+		if state.can_kick_guild_member(guild, member.user.id) {
+			let label = format!(
+				"{} {}",
+				crate::i18n::translate("server-admin-member-menu-kick"),
+				member.user.name
+			);
+			if crate::server_menu::menu_row(ui, icons::Icon::ShieldWarning, &label, colors.danger)
 				.clicked()
-		{
-			self.dialog = Some(Dialog::Kick {
-				user: member.user.id,
-				name: member.user.name.clone(),
-				reason: String::new(),
-			});
-			ui.close();
+			{
+				self.dialog = Some(Dialog::Kick {
+					user: member.user.id,
+					name: member.user.name.clone(),
+					reason: String::new(),
+				});
+				ui.close();
+			}
 		}
-		if state.can_ban_guild_member(guild, member.user.id)
-			&& ui
-				.button(
-					RichText::new(format!(
-						"{} {}",
-						crate::i18n::translate("moderation-ban"),
-						member.user.name
-					))
-					.color(colors.danger),
-				)
+		if state.can_ban_guild_member(guild, member.user.id) {
+			let label = format!(
+				"{} {}",
+				crate::i18n::translate("moderation-ban"),
+				member.user.name
+			);
+			if crate::server_menu::menu_row(ui, icons::Icon::ShieldWarning, &label, colors.danger)
 				.clicked()
-		{
-			self.dialog = Some(Dialog::Ban {
-				user: member.user.id,
-				name: member.user.name.clone(),
-				delete_seconds: 0,
-				reason: String::new(),
-			});
-			ui.close();
+			{
+				self.dialog = Some(Dialog::Ban {
+					user: member.user.id,
+					name: member.user.name.clone(),
+					delete_seconds: 0,
+					reason: String::new(),
+				});
+				ui.close();
+			}
 		}
-		ui.separator();
-		if ui
-			.button(crate::i18n::translate(
-				"server-admin-member-menu-copy-user-id",
-			))
-			.clicked()
+		crate::server_menu::menu_separator(ui);
+		if crate::server_menu::menu_row(
+			ui,
+			icons::Icon::Copy,
+			"server-admin-member-menu-copy-user-id",
+			colors.text,
+		)
+		.clicked()
 		{
 			ui.ctx().copy_text(member.user.id.to_string());
 			ui.close();
@@ -2042,15 +2036,11 @@ fn date(millis: Option<i128>) -> String {
 		.and_then(|nanos| time::OffsetDateTime::from_unix_timestamp_nanos(nanos).ok())
 		.map_or_else(
 			|| crate::i18n::translate("server-admin-date-unknown"),
-			|date| {
-				let date = crate::local_time::local(date);
-				format!(
-					"{} {}, {}\n{}",
-					&date.month().to_string()[..3],
-					date.day(),
-					date.year(),
-					crate::local_time::clock(date)
-				)
+			|utc| {
+				let day = crate::local_time::discord_timestamp(utc.unix_timestamp(), b'D')
+					.unwrap_or_else(|| crate::i18n::translate("server-admin-date-unknown"));
+				let clock = crate::local_time::clock(crate::local_time::local(utc));
+				format!("{day}\n{clock}")
 			},
 		)
 }

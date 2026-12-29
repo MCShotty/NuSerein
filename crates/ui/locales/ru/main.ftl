@@ -1420,7 +1420,7 @@ guild-folders-server-folders-move-up = Вверх
 # Context: server_folders
 guild-folders-server-folders-name-this-folder-and-pick-the-colour-shown-on-the = Назовите эту папку и выберите цвет, показанный на направляющей сервера.
 # Context: server_folders
-guild-folders-server-folders-refresh-folders-from-discord = Обновить папки из Discord
+guild-folders-server-folders-refresh-folders-from-discord = Обновить папки
 # Context: server_folders
 guild-folders-server-folders-retry = Повторить попытку
 # Context: server_folders
@@ -4585,7 +4585,7 @@ server-settings-page-safety = Настройка безопасности
 
 server-settings-nav-title = Настройки сервера
 
-server-settings-safety-subtitle = Решите, кто может общаться на этом сервере и какие медиафайлы Discord проверяет на откровенный контент.
+server-settings-safety-subtitle = Защитите сервер с помощью мер безопасности, правил проверки и фильтров контента.
 
 server-settings-safety-community-note = Серверам сообщества нужен как минимум низкий уровень проверки и проверка медиафайлов всех участников.
 
@@ -5204,7 +5204,7 @@ attachments-viewer-previous = Предыдущий
 attachments-viewer-next = Далее
 video-provider-fullscreen = Полноэкранный режим
 video-provider-exit-fullscreen = Выйти из полноэкранного режима
-conversation-unsupported-type = Неподдерживаемый тип сообщения { $kind } · Предварительный просмотр недоступен.
+conversation-unsupported-type = Неподдерживаемое сообщение · Предварительный просмотр недоступен
 conversation-poll-unavailable = Опрос · Предварительный просмотр недоступен
 conversation-sticker-unavailable = Наклейка · Предварительный просмотр недоступен
 conversation-components-unavailable = Компоненты · Предварительный просмотр недоступен
@@ -5566,9 +5566,9 @@ voice-fullscreen-exit-hint = Выйти из полноэкранного реж
 
 # Explicit background refresh.
 force-sync-settings-title = Синхронизация данных Discord
-force-sync-title = Принудительная синхронизация
+force-sync-title = Синхронизировать данные Discord
 force-sync-account = Синхронизировать весь аккаунт
-force-sync-server = Синхронизировать этот сервер
+force-sync-server = Синхронизировать данные сервера
 force-sync-view-progress = Показать ход синхронизации
 force-sync-scope-account = Весь аккаунт
 force-sync-scope-server = Выбранный сервер

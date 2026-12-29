@@ -441,15 +441,7 @@ fn game_detail(game: &RegisteredGame, today: time::Date) -> String {
 			} else {
 				crate::i18n::translate_args(
 					"settings-activity-last-played",
-					&[(
-						"date",
-						&format!(
-							"{}-{:02}-{:02}",
-							date.year(),
-							u8::from(date.month()),
-							date.day()
-						),
-					)],
+					&[("date", &crate::local_time::short_date(date))],
 				)
 			}
 		});

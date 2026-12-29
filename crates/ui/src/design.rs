@@ -3384,16 +3384,23 @@ pub fn hint(ui: &mut egui::Ui, text: &str) {
 
 /// Text input with the dialog's inset fill and an accent focus ring.
 pub fn input(ui: &mut egui::Ui, edit: egui::TextEdit<'_>) -> egui::Response {
+	input_styled(ui, edit.desired_width(f32::INFINITY))
+}
+
+/// Same styling as [`input`], preserving the caller-supplied `width`.
+pub fn input_width(ui: &mut egui::Ui, edit: egui::TextEdit<'_>, width: f32) -> egui::Response {
+	input_styled(ui, edit.desired_width(width))
+}
+
+fn input_styled(ui: &mut egui::Ui, edit: egui::TextEdit<'_>) -> egui::Response {
 	let colors = palette(ui);
 	let response = ui.add(
-		edit.desired_width(f32::INFINITY)
-			.background_color(colors.base)
-			.frame(
-				egui::Frame::new()
-					.fill(colors.base)
-					.corner_radius(RADIUS_CONTROL)
-					.inner_margin(egui::Margin::symmetric(12, 9)),
-			),
+		edit.background_color(colors.base).frame(
+			egui::Frame::new()
+				.fill(colors.base)
+				.corner_radius(RADIUS_CONTROL)
+				.inner_margin(egui::Margin::symmetric(12, 9)),
+		),
 	);
 	let stroke = if response.has_focus() {
 		Stroke::new(2.0, colors.accent)
@@ -3407,6 +3414,87 @@ pub fn input(ui: &mut egui::Ui, edit: egui::TextEdit<'_>) -> egui::Response {
 		egui::StrokeKind::Inside,
 	);
 	response
+}
+
+/// Semantic tone for [`status_pill`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StatusTone {
+	Neutral,
+	Accent,
+	Success,
+	Warning,
+	Danger,
+}
+
+/// Compact rounded pill badge using `palette(ui)` tokens with guaranteed >= 4.5:1 text contrast.
+pub fn status_pill(ui: &mut egui::Ui, label: &str, tone: StatusTone) -> egui::Response {
+	let label = crate::i18n::translate_if_key(label);
+	let colors = palette(ui);
+	let (fill, border, fg) = status_pill_colors(colors, tone);
+	let font = FontId::new(FONT_CAPTION, medium_family(ui.ctx()));
+	let galley = ui.painter().layout_no_wrap(label.clone(), font, fg);
+	let height = (galley.size().y + 5.0).max(20.0);
+	let size = egui::vec2(galley.size().x + 16.0, height);
+	let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+	let radius = (rect.height() * 0.5).ceil().clamp(1.0, 255.0) as u8;
+	ui.painter()
+		.rect(rect, radius, fill, border, egui::StrokeKind::Inside);
+	ui.painter().galley(
+		egui::pos2(rect.left() + 8.0, rect.center().y - galley.size().y * 0.5),
+		galley,
+		fg,
+	);
+	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), &label));
+	response
+}
+
+fn status_pill_colors(colors: Palette, tone: StatusTone) -> (Color32, Stroke, Color32) {
+	let surface = match colors.backdrop {
+		Some([a, b]) => mix(a, b, 0.5).to_opaque().blend(colors.raised),
+		None => colors.raised.to_opaque(),
+	};
+	let (tint, tint_weight, stroke_alpha) = match tone {
+		StatusTone::Neutral => (colors.muted, 0.14, 0.35),
+		StatusTone::Accent => (colors.accent, 0.16, 0.42),
+		StatusTone::Success => (colors.positive, 0.15, 0.40),
+		StatusTone::Warning => (colors.warning, 0.16, 0.42),
+		StatusTone::Danger => (colors.danger, 0.16, 0.42),
+	};
+	let fill = mix(surface, tint.to_opaque(), tint_weight);
+	let border = if tone == StatusTone::Neutral {
+		Stroke::new(1.0, colors.border)
+	} else {
+		Stroke::new(1.0, tint.gamma_multiply(stroke_alpha))
+	};
+	let fallback = if luminance(fill) < 0.25 {
+		Color32::WHITE
+	} else {
+		Color32::BLACK
+	};
+	let mut fg = if tone == StatusTone::Neutral {
+		colors.text
+	} else {
+		tint.to_opaque()
+	};
+	if contrast(fg, fill) < 4.5 {
+		fg = ensure_contrast(fg, fill, fallback);
+	}
+	(fill, border, fg)
+}
+
+fn ensure_contrast(color: Color32, bg: Color32, fallback: Color32) -> Color32 {
+	for step in 1..=16u32 {
+		let ch = |a: u8, b: u8| ((u32::from(a) * (16 - step) + u32::from(b) * step) / 16) as u8;
+		let candidate = Color32::from_rgb(
+			ch(color.r(), fallback.r()),
+			ch(color.g(), fallback.g()),
+			ch(color.b(), fallback.b()),
+		);
+		if contrast(candidate, bg) >= 4.5 {
+			return candidate;
+		}
+	}
+	fallback
 }
 
 /// Unified Signal Desk search field: inset base surface, `8px` radius, leading search glyph,
@@ -3435,11 +3523,6 @@ pub fn search_input_with_id(
 	let mut clear_rect_hit = false;
 	let frame = egui::Frame::new()
 		.fill(colors.base)
-		.stroke(if focused {
-			Stroke::new(2.0, colors.accent)
-		} else {
-			Stroke::new(1.0, colors.border)
-		})
 		.corner_radius(RADIUS_CONTROL)
 		.inner_margin(egui::Margin::symmetric(10, 4));
 	let inner = frame.show(ui, |ui| {
@@ -3447,20 +3530,23 @@ pub fn search_input_with_id(
 		ui.spacing_mut().interact_size.y = 26.0;
 		ui.horizontal(|ui| {
 			ui.set_min_height(26.0);
-			ui.spacing_mut().item_spacing.x = 6.0;
+			ui.spacing_mut().item_spacing.x = 8.0;
 			crate::icons::inline(
 				ui,
 				crate::icons::Icon::Search,
 				15.0,
 				if focused { colors.text } else { colors.muted },
 			);
-			let clear_reserve = if query.is_empty() { 0.0 } else { 24.0 };
+			let clear_reserve = if query.is_empty() { 0.0 } else { 28.0 };
 			let edit_width = (ui.available_width() - clear_reserve).max(40.0);
 			let response = ui.add(
 				egui::TextEdit::singleline(query)
 					.id(id)
 					.align(egui::Align2::LEFT_CENTER)
-					.frame(egui::Frame::NONE)
+					.frame(egui::Frame::NONE.inner_margin(egui::Margin {
+						left: 4,
+						..egui::Margin::ZERO
+					}))
 					.desired_width(edit_width)
 					.hint_text(
 						RichText::new(&placeholder)
@@ -3506,6 +3592,18 @@ pub fn search_input_with_id(
 		})
 		.inner
 	});
+	// Draw the border inside the stable frame rect so focus never shifts layout bounds.
+	let stroke = if focused {
+		Stroke::new(2.0, colors.accent)
+	} else {
+		Stroke::new(1.0, colors.border)
+	};
+	ui.painter().rect_stroke(
+		inner.response.rect,
+		RADIUS_CONTROL,
+		stroke,
+		egui::StrokeKind::Inside,
+	);
 	let mut response = inner.inner;
 	if !clear_rect_hit
 		&& ui.is_enabled()
@@ -5613,5 +5711,119 @@ mod sign_in_widget_tests {
 			}
 		}
 		out.drop_without_applying_deltas();
+	}
+
+	#[test]
+	fn search_input_separates_icon_from_text_and_keeps_bounds_on_focus() {
+		let ctx = egui::Context::default();
+		apply(&ctx);
+		let id = egui::Id::unique("search-spacing-test");
+		let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(260.0, 120.0));
+		let render = |focused: bool| {
+			let mut query = String::new();
+			let mut edit_rect = egui::Rect::NOTHING;
+			let mut outer_rect = egui::Rect::NOTHING;
+			let out = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(area),
+					focused: true,
+					..Default::default()
+				},
+				|ui| {
+					if focused {
+						ui.memory_mut(|m| m.request_focus(id));
+					}
+					ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
+						let before = ui.cursor().top();
+						edit_rect = search_input_with_id(ui, id, &mut query, "Search").rect;
+						outer_rect = egui::Rect::from_min_max(
+							egui::pos2(area.left(), before),
+							egui::pos2(area.right(), ui.min_rect().bottom()),
+						);
+					});
+				},
+			);
+			let icon_right = out
+				.shapes
+				.iter()
+				.filter_map(|s| {
+					matches!(s.shape, egui::Shape::Mesh(_))
+						.then(|| s.shape.visual_bounding_rect())
+						.filter(|rect| rect.width() <= 20.0)
+						.map(|rect| rect.right())
+				})
+				.next()
+				.expect("Icon::Search mesh is painted");
+			// Logical 15px icon ends at frame.left + 10 (inner_margin) + 15 = 25.0.
+			let logical_icon_right = area.left() + 10.0 + 15.0;
+			assert!(
+				edit_rect.left() - icon_right >= 6.0,
+				"focused={focused}: TextEdit left ({}) must be >= 6px clear of Icon::Search mesh right ({icon_right})",
+				edit_rect.left()
+			);
+			assert!(
+				edit_rect.left() - logical_icon_right >= 8.0,
+				"focused={focused}: TextEdit left ({}) must be >= 8px clear of logical icon right ({logical_icon_right})",
+				edit_rect.left()
+			);
+			out.drop_without_applying_deltas();
+			outer_rect
+		};
+		let unfocused_rect = render(false);
+		let focused_rect = render(true);
+		assert!(
+			(unfocused_rect.width() - focused_rect.width()).abs() < 0.01
+				&& (unfocused_rect.height() - focused_rect.height()).abs() < 0.01,
+			"focus border must not shift search_input bounds: {unfocused_rect:?} vs {focused_rect:?}"
+		);
+	}
+
+	#[test]
+	fn input_width_preserves_requested_width() {
+		let ctx = egui::Context::default();
+		apply(&ctx);
+		let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480.0, 120.0));
+		let mut value = String::new();
+		let mut width = 0.0;
+		let out = ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(area),
+				..Default::default()
+			},
+			|ui| {
+				ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
+					let resp = input_width(ui, egui::TextEdit::singleline(&mut value), 160.0);
+					width = resp.rect.width();
+				});
+			},
+		);
+		out.drop_without_applying_deltas();
+		assert!(
+			(width - 160.0).abs() <= 1.0,
+			"expected input_width(160) to stay at requested width 160.0, got {width}"
+		);
+	}
+
+	#[test]
+	fn status_pill_meets_aa_contrast_across_all_variants() {
+		for dark in [true, false] {
+			for variant in Variant::ALL {
+				let colors = builtin_colors(dark, variant);
+				for tone in [
+					StatusTone::Neutral,
+					StatusTone::Accent,
+					StatusTone::Success,
+					StatusTone::Warning,
+					StatusTone::Danger,
+				] {
+					let (fill, _, fg) = status_pill_colors(colors, tone);
+					let ratio = contrast(fg, fill);
+					assert!(
+						ratio >= 4.5,
+						"dark={dark} variant={variant:?} tone={tone:?}: contrast={ratio:.2} (fg={fg:?} fill={fill:?})"
+					);
+				}
+			}
+		}
 	}
 }

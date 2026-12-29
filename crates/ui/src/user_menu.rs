@@ -293,25 +293,28 @@ pub(super) fn contents_scoped(
 ) {
 	let colors = crate::design::palette(ui);
 	ui.set_min_width(200.0);
+	ui.spacing_mut().button_padding = egui::vec2(8.0, 4.0);
+	ui.spacing_mut().item_spacing.y = 2.0;
 	if let Some(guild) = guild.filter(|guild| state.can_open_mod_view(*guild))
 		&& !user.webhook
 		&& state.user.as_ref().is_some_and(|own| own.id != user.id)
-		&& ui
+	{
+		if ui
 			.button(crate::i18n::translate("user-menu-contents-open-mod-view"))
 			.clicked()
-	{
-		*action = Some(Action::ModView {
-			guild,
-			user: user.id,
-		});
-		ui.close();
+		{
+			*action = Some(Action::ModView {
+				guild,
+				user: user.id,
+			});
+			ui.close();
+		}
+		ui.separator();
 	}
 
 	if !user.webhook {
 		application_menu(ui, state, 2, user.id, action);
 	}
-	ui.spacing_mut().button_padding = egui::vec2(8.0, 4.0);
-	ui.spacing_mut().item_spacing.y = 2.0;
 	if ui
 		.button(crate::i18n::translate("user-menu-contents-profile"))
 		.clicked()
@@ -459,12 +462,12 @@ pub(super) fn contents_scoped(
 	if ui
 		.add_enabled(
 			enabled && state.friends().any(|friend| friend.id == user.id),
-			egui::Button::new(crate::i18n::translate_if_key(
-				&(if state.friend_nickname(user.id).is_some() {
-					crate::i18n::translate("user-menu-contents-edit-friend-nickname")
+			egui::Button::new(crate::i18n::translate(
+				if state.friend_nickname(user.id).is_some() {
+					"user-menu-contents-edit-friend-nickname"
 				} else {
-					crate::i18n::translate("user-menu-contents-add-friend-nickname")
-				}),
+					"user-menu-contents-add-friend-nickname"
+				},
 			)),
 		)
 		.on_disabled_hover_text(crate::i18n::translate(
@@ -482,13 +485,11 @@ pub(super) fn contents_scoped(
 			if ui
 				.add_enabled(
 					view.available(),
-					egui::Button::new(crate::i18n::translate_if_key(
-						&(if pinned {
-							crate::i18n::translate("user-menu-contents-unpin-dm")
-						} else {
-							crate::i18n::translate("user-menu-contents-pin-dm")
-						}),
-					)),
+					egui::Button::new(crate::i18n::translate(if pinned {
+						"user-menu-contents-unpin-dm"
+					} else {
+						"user-menu-contents-pin-dm"
+					})),
 				)
 				.on_hover_text(crate::i18n::translate(
 					"user-menu-contents-pinned-direct-messages-are-saved-on-this-device",
@@ -645,7 +646,7 @@ mod tests {
 				"Profile",
 				"Mention",
 				"Message",
-				"Mute Conversation",
+				"Mute conversation",
 				"Close DM",
 				"Block",
 			] {
@@ -694,10 +695,10 @@ mod tests {
 					"Profile",
 					"Mention",
 					"Message",
-					"Start a Call",
-					"Add Note",
-					"Add Friend Nickname",
-					"Mute Conversation",
+					"Start a call",
+					"Add note",
+					"Add friend nickname",
+					"Mute conversation",
 					"Close DM",
 					"Block",
 				] {
@@ -722,12 +723,12 @@ mod tests {
 						&mut action,
 					);
 				}
-				if label == "Mute Conversation" {
+				if label == "Mute conversation" {
 					assert!(action.is_none(), "opening mute choices does not write");
 					let (_, text) = frame(&ctx, &state, user, vec![], &mut profile, &mut action);
 					let pos = text
 						.iter()
-						.find(|(text, _)| text == "Until I Turn It Back On")
+						.find(|(text, _)| text == "Until I turn it back on")
 						.unwrap()
 						.1
 						.center();
@@ -746,7 +747,7 @@ mod tests {
 					"Profile" => assert_eq!(profile.open_user().unwrap().id, user.id),
 					"Mention" => assert_eq!(action, Some(Action::Mention(user.clone()))),
 					"Message" => assert_eq!(action, Some(Action::Message(user.clone()))),
-					"Mute Conversation" => assert_eq!(
+					"Mute conversation" => assert_eq!(
 						action,
 						Some(Action::Mute {
 							channel: dm.id,
@@ -869,12 +870,12 @@ mod tests {
 					Some(Action::Message(user.clone()))
 				);
 				assert_eq!(
-					click_menu_action(&state, &user, "Start a Call", light, keyboard, true),
+					click_menu_action(&state, &user, "Start a call", light, keyboard, true),
 					None,
 					"Demo never starts a call"
 				);
 				assert_eq!(
-					click_menu_action(&state, &user, "Add Friend", light, keyboard, true),
+					click_menu_action(&state, &user, "Add friend", light, keyboard, true),
 					Some(Action::AddFriend(user.clone()))
 				);
 				apply_user_event(
@@ -885,7 +886,7 @@ mod tests {
 					click_menu_action(
 						&state,
 						&user,
-						"Accept Friend Request",
+						"Accept friend request",
 						light,
 						keyboard,
 						true
@@ -897,7 +898,7 @@ mod tests {
 					UserEvent::Requests(Some(vec![(user.clone(), "synthetic".into(), false)])),
 				);
 				assert_eq!(
-					click_menu_action(&state, &user, "Friend Request Sent", light, keyboard, true),
+					click_menu_action(&state, &user, "Friend request sent", light, keyboard, true),
 					None
 				);
 				apply_user_event(&mut state, UserEvent::Requests(Some(vec![])));
@@ -906,16 +907,16 @@ mod tests {
 				state.gateway_connected = true;
 				state.auth = client_core::auth::AuthState::Authenticated;
 				assert_eq!(
-					click_menu_action(&state, &user, "Start a Call", light, keyboard, true),
+					click_menu_action(&state, &user, "Start a call", light, keyboard, true),
 					Some(Action::StartCall(user.clone()))
 				);
 				assert_eq!(
-					click_menu_action(&state, &user, "Start a Call", light, keyboard, false),
+					click_menu_action(&state, &user, "Start a call", light, keyboard, false),
 					None,
 					"Builds without voice never offer a call"
 				);
 				state.gateway_connected = false;
-				for label in ["Message", "Start a Call", "Add Friend"] {
+				for label in ["Message", "Start a call", "Add friend"] {
 					assert_eq!(
 						click_menu_action(&state, &user, label, light, keyboard, true),
 						None
@@ -926,14 +927,14 @@ mod tests {
 					&mut state,
 					UserEvent::Relationships(Some(vec![(user.id, true)])),
 				);
-				for label in ["Message", "Start a Call", "Add Friend"] {
+				for label in ["Message", "Start a call", "Add friend"] {
 					assert_eq!(
 						click_menu_action(&state, &user, label, light, keyboard, true),
 						None
 					);
 				}
 				apply_user_event(&mut state, UserEvent::Relationships(None));
-				for label in ["Message", "Start a Call", "Add Friend"] {
+				for label in ["Message", "Start a call", "Add friend"] {
 					assert_eq!(
 						click_menu_action(&state, &user, label, light, keyboard, true),
 						None
@@ -941,7 +942,7 @@ mod tests {
 				}
 				apply_user_event(&mut state, UserEvent::Relationships(Some(vec![])));
 				assert!(prepare(Action::AddFriend(user.clone()), &mut state).is_some());
-				for label in ["Message", "Start a Call", "Add Friend"] {
+				for label in ["Message", "Start a call", "Add friend"] {
 					assert_eq!(
 						click_menu_action(&state, &user, label, light, keyboard, true),
 						None
@@ -995,12 +996,12 @@ mod tests {
 					reconnecting: None,
 				});
 				assert_eq!(
-					click_menu_action(&state, &user, "Start a Call", light, keyboard, true),
+					click_menu_action(&state, &user, "Start a call", light, keyboard, true),
 					Some(Action::StartCall(user.clone()))
 				);
 				state.voice.active.as_mut().unwrap().channel = channel;
 				assert_eq!(
-					click_menu_action(&state, &user, "Start a Call", light, keyboard, true),
+					click_menu_action(&state, &user, "Start a call", light, keyboard, true),
 					None
 				);
 			}
@@ -1015,10 +1016,10 @@ mod tests {
 			assert!(
 				!menu_labels(&state, friend)
 					.iter()
-					.any(|label| label == "Add Friend")
+					.any(|label| label == "Add friend")
 			);
 			assert_eq!(
-				click_menu_action(&state, friend, "Add Friend", light, false, true),
+				click_menu_action(&state, friend, "Add friend", light, false, true),
 				None
 			);
 			let own = state.user.as_ref().unwrap();
@@ -1026,7 +1027,7 @@ mod tests {
 			webhook.webhook = true;
 			for user in [own, &webhook] {
 				let text = menu_labels(&state, user);
-				for label in ["Message", "Start a Call", "Add Friend"] {
+				for label in ["Message", "Start a call", "Add friend"] {
 					assert!(!text.iter().any(|text| text == label));
 					assert_eq!(
 						click_menu_action(&state, user, label, light, false, true),
@@ -1135,7 +1136,7 @@ mod tests {
 		let friend = state.friends().next().unwrap().clone();
 		let friend_labels = menu_labels(&state, &friend);
 		assert!(
-			friend_labels.iter().any(|label| label == "Remove Friend"),
+			friend_labels.iter().any(|label| label == "Remove friend"),
 			"friend context menu must show Remove Friend: {friend_labels:?}"
 		);
 		let mut stranger = friend.clone();
@@ -1143,7 +1144,7 @@ mod tests {
 		stranger.name = "Not a friend".into();
 		let stranger_labels = menu_labels(&state, &stranger);
 		assert!(
-			!stranger_labels.iter().any(|label| label == "Remove Friend"),
+			!stranger_labels.iter().any(|label| label == "Remove friend"),
 			"non-friend context menu must not show Remove Friend: {stranger_labels:?}"
 		);
 	}

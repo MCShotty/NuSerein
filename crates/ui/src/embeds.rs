@@ -2754,7 +2754,7 @@ mod tests {
 					.drop_without_applying_deltas();
 				}
 				let output = frame(vec![]);
-				let label = if copy { "Copy Image" } else { "Save Image" };
+				let label = if copy { "Copy image" } else { "Save image" };
 				let target = output
 					.shapes
 					.iter()

@@ -986,10 +986,10 @@ mod tests {
 			output.drop_without_applying_deltas();
 		}
 		let texts: Vec<_> = [
-			"Copy Text",
-			"Bookmark Message",
-			"Create Reminder",
-			"Open Link",
+			"Copy text",
+			"Bookmark message",
+			"Create reminder",
+			"Open link",
 		]
 		.map(|label| labels.iter().find(|(text, _)| text == label).unwrap().1)
 		.into();

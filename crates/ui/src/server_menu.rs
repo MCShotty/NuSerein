@@ -52,7 +52,7 @@ impl ServerMenu {
 				ui,
 				icons::Icon::Boost,
 				"sidebar-server-boosts",
-				design::palette(ui).accent,
+				design::palette(ui).text,
 			)
 			.clicked()
 		{
@@ -171,6 +171,7 @@ impl ServerMenu {
 					icons::Icon::EyeSlash,
 					"channel-menu-sidebar-context-hide-muted-channels",
 					&mut hide,
+					Some("server-menu-hide-muted-channels-tip"),
 				)
 			})
 			.inner
@@ -189,6 +190,7 @@ impl ServerMenu {
 					icons::Icon::Hash,
 					"browse-channels-show-all",
 					&mut show_all,
+					Some("server-menu-show-all-channels-tip"),
 				)
 			})
 			.inner && let Some(action) = state.personal_show_all_change(guild, show_all)
@@ -307,7 +309,7 @@ impl ServerMenu {
 				menu_row(
 					ui,
 					icons::Icon::Check,
-					&crate::i18n::translate("server-menu-read-item-mark-as-read"),
+					"server-menu-read-item-mark-as-read",
 					design::palette(ui).text,
 				)
 			})
@@ -427,7 +429,7 @@ impl ServerMenu {
 			&& menu_row(
 				ui,
 				icons::Icon::Gear,
-				&crate::i18n::translate("server-menu-settings-item-server-settings"),
+				"server-menu-settings-item-server-settings",
 				design::palette(ui).text,
 			)
 			.clicked()
@@ -449,8 +451,8 @@ impl ServerMenu {
 			.add_enabled_ui(available, |ui| {
 				menu_row(
 					ui,
-					icons::Icon::ArrowRight,
-					&crate::i18n::translate("server-menu-leave-item-leave-server"),
+					icons::Icon::SignOut,
+					"server-menu-leave-item-leave-server",
 					design::palette(ui).danger,
 				)
 			})
@@ -490,7 +492,7 @@ impl ServerMenu {
 				menu_row(
 					ui,
 					icons::Icon::AddPeople,
-					&crate::i18n::translate("server-menu-header-create-invite"),
+					"server-menu-header-create-invite",
 					design::palette(ui).accent,
 				)
 			})
@@ -603,7 +605,6 @@ impl ServerMenu {
 			.fallback_text_color(text_color)
 			.measure(ui, button.rect.size())
 			.paint_at(ui, button.rect);
-			design::focus_outline(ui, &button, 6);
 			button.widget_info(|| {
 				egui::WidgetInfo::labeled(
 					egui::Role::Button,
@@ -631,7 +632,6 @@ impl ServerMenu {
 						self.create_event_item(ui, state, guild);
 						menu_separator(ui);
 						self.guide_item(ui, state, guild);
-						self.force_sync_item(ui, state, guild);
 						if menu_row(
 							ui,
 							icons::Icon::Compass,
@@ -651,6 +651,7 @@ impl ServerMenu {
 						self.privacy_item(ui, state, guild);
 						self.profile_item(ui, state, guild);
 						menu_separator(ui);
+						self.force_sync_item(ui, state, guild);
 						self.copy_id_item(ui, guild);
 						self.leave_item(ui, state, guild);
 						if !available {
@@ -891,7 +892,13 @@ pub(super) fn menu_row(
 	.inner
 }
 
-fn menu_toggle_row(ui: &mut egui::Ui, icon: icons::Icon, label: &str, checked: &mut bool) -> bool {
+fn menu_toggle_row(
+	ui: &mut egui::Ui,
+	icon: icons::Icon,
+	label: &str,
+	checked: &mut bool,
+	tooltip: Option<&str>,
+) -> bool {
 	let label = crate::i18n::translate_if_key(label);
 	let colors = design::palette(ui);
 	let enabled = ui.is_enabled();
@@ -923,7 +930,7 @@ fn menu_toggle_row(ui: &mut egui::Ui, icon: icons::Icon, label: &str, checked: &
 			ui.spacing_mut().button_padding = egui::vec2(8.0, 3.0);
 			ui.visuals_mut().widgets.hovered.bg_stroke = egui::Stroke::NONE;
 			ui.visuals_mut().widgets.active.bg_stroke = egui::Stroke::NONE;
-			let response = ui.add(
+			let mut response = ui.add(
 				egui::Button::new((
 					icons::atom(icon, MENU_ICON_SIZE, colors.text),
 					design::medium(ui, &label, MENU_FONT_SIZE).color(colors.text),
@@ -936,6 +943,9 @@ fn menu_toggle_row(ui: &mut egui::Ui, icon: icons::Icon, label: &str, checked: &
 				.frame_when_inactive(false)
 				.corner_radius(design::RADIUS_CONTROL),
 			);
+			if let Some(tip) = tooltip {
+				response = response.on_hover_text(crate::i18n::translate(tip));
+			}
 			if enabled && response.hovered() {
 				ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
 			}
@@ -958,10 +968,9 @@ fn muted_bell_atom(color: egui::Color32, open: bool) -> egui::Atom<'static> {
 	egui::Atom::paint(egui::Vec2::splat(MENU_ICON_SIZE), move |ui, args| {
 		let rect = args.rect;
 		let colors = design::palette(ui);
-		let hovered = ui
-			.ctx()
-			.pointer_hover_pos()
-			.is_some_and(|pos| pos.y >= rect.top() - 6.0 && pos.y <= rect.bottom() + 6.0);
+		let hovered = ui.ctx().pointer_hover_pos().is_some_and(|pos| {
+			ui.max_rect().x_range().contains(pos.x) && rect.y_range().contains(pos.y)
+		});
 		let surface = if open {
 			colors.selected.to_opaque()
 		} else if hovered {
@@ -1073,7 +1082,7 @@ pub(super) fn plain_menu_row(ui: &mut egui::Ui, label: &str, selected: bool) -> 
 	};
 	ui.scope(|ui| {
 		ui.spacing_mut().interact_size.y = MENU_ROW_HEIGHT;
-		ui.spacing_mut().button_padding = egui::vec2(10.0, 3.0);
+		ui.spacing_mut().button_padding = egui::vec2(8.0, 3.0);
 		ui.visuals_mut().widgets.hovered.bg_stroke = egui::Stroke::NONE;
 		ui.visuals_mut().widgets.active.bg_stroke = egui::Stroke::NONE;
 		let mut atoms = egui::Atoms::default();
@@ -1207,17 +1216,14 @@ mod tests {
 				labels(&shape.shape, &mut text);
 			}
 			assert_eq!(
-				text.iter().any(|(label, _)| label == "Server Settings"),
+				text.iter().any(|(label, _)| label == "Server settings"),
 				owner && known
 			);
 			assert_eq!(
 				text.iter().any(|(label, _)| label == "Leave server"),
 				!owner && known
 			);
-			assert!(
-				text.iter()
-					.any(|(label, _)| label == "Force Sync This Server")
-			);
+			assert!(text.iter().any(|(label, _)| label == "Sync server data"));
 			assert!(menu.force_sync_requested.is_none());
 			assert!(menu.settings_requested.is_none() && menu.dialog.is_none());
 			output.drop_without_applying_deltas();
@@ -1315,7 +1321,7 @@ mod tests {
 					let position = text
 						.iter()
 						.rev()
-						.find(|(t, _)| t == "Leave Server")
+						.find(|(t, _)| t == "Leave server")
 						.unwrap()
 						.1
 						.center();
@@ -1400,16 +1406,17 @@ mod tests {
 		}
 		let (_, text) = frame(&ctx, 800.0, &mut menu, &mut state, vec![], &mut commands);
 		let required = [
-			"Mark As Read",
-			"Server Boosts",
-			"Browse Channels",
-			"Show All Channels",
-			"Hide Muted Channels",
-			"Notification Settings",
-			"Mute Server",
-			"Privacy Settings",
-			"Edit Per-Server Profile",
-			"Copy Server ID",
+			"Mark as read",
+			"Server boosts",
+			"Browse channels",
+			"Show all channels",
+			"Hide muted channels",
+			"Notification settings",
+			"Mute server",
+			"Privacy settings",
+			"Edit server profile",
+			"Sync server data",
+			"Copy server ID",
 		];
 		let rects: Vec<_> = required
 			.iter()
@@ -1437,5 +1444,130 @@ mod tests {
 				rect.height()
 			);
 		}
+	}
+
+	#[test]
+	fn server_menu_single_accent_utility_sync_and_sign_out_icon() {
+		fn text_colors(shape: &egui::Shape, out: &mut Vec<(String, Rect, egui::Color32)>) {
+			match shape {
+				egui::Shape::Text(t) => {
+					let color = t
+						.galley
+						.job
+						.sections
+						.first()
+						.map(|s| s.format.color)
+						.unwrap_or(t.fallback_color);
+					out.push((
+						t.galley.job.text.clone(),
+						t.galley.rect.translate(t.pos.to_vec2()),
+						color,
+					));
+				}
+				egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| text_colors(s, out)),
+				_ => {}
+			}
+		}
+		fn count_vector_strokes(shape: &egui::Shape, clip: Rect, count: &mut usize) {
+			match shape {
+				egui::Shape::LineSegment { points, .. } => {
+					if clip.contains(points[0]) && clip.contains(points[1]) {
+						*count += 1;
+					}
+				}
+				egui::Shape::Path(path) => {
+					if path.points.iter().any(|p| clip.contains(*p)) {
+						*count += 1;
+					}
+				}
+				egui::Shape::Vec(shapes) => {
+					shapes
+						.iter()
+						.for_each(|s| count_vector_strokes(s, clip, count));
+				}
+				_ => {}
+			}
+		}
+
+		let ctx = egui::Context::default();
+		design::apply(&ctx);
+		let colors = design::palette_for(&ctx);
+		let mut state = test_support::chat_demo_state();
+		let mut menu = ServerMenu::default();
+		let mut commands = Vec::new();
+		let (trigger, _) = frame(&ctx, 800.0, &mut menu, &mut state, vec![], &mut commands);
+		for pressed in [true, false] {
+			frame(
+				&ctx,
+				800.0,
+				&mut menu,
+				&mut state,
+				pointer(trigger.rect.center(), pressed),
+				&mut commands,
+			);
+		}
+		let output = ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 550.0))),
+				..Default::default()
+			},
+			|ui| {
+				menu.header(ui, &mut state, Id(10), "Synthetic server");
+				menu.show(
+					ui.ctx(),
+					&mut state,
+					Some(Id(10)),
+					&mut commands,
+					&mut Avatars::default(),
+				);
+			},
+		);
+		let mut items = Vec::new();
+		for shape in &output.shapes {
+			text_colors(&shape.shape, &mut items);
+		}
+		let find = |label: &str| {
+			items
+				.iter()
+				.find(|(text, _, _)| text == label)
+				.unwrap_or_else(|| panic!("missing menu row {label:?} in {items:?}"))
+		};
+		let invite = find("Create invite");
+		let boosts = find("Server boosts");
+		assert_eq!(invite.2, colors.accent, "Create invite keeps accent color");
+		assert_eq!(boosts.2, colors.text, "Server boosts uses neutral text");
+		let accent_labels: Vec<_> = items
+			.iter()
+			.filter(|(label, _, color)| *color == colors.accent && label != "Synthetic server")
+			.map(|(label, _, _)| label.as_str())
+			.collect();
+		assert_eq!(
+			accent_labels,
+			vec!["Create invite"],
+			"only Create invite should use accent color"
+		);
+
+		let profile_y = find("Edit server profile").1.center().y;
+		let sync_y = find("Sync server data").1.center().y;
+		let copy_y = find("Copy server ID").1.center().y;
+		let leave = find("Leave server");
+		assert!(
+			profile_y < sync_y && sync_y < copy_y && copy_y < leave.1.center().y,
+			"Sync server data should live in utility group before Copy server ID and Leave server"
+		);
+
+		let leave_icon_area = Rect::from_min_max(
+			Pos2::new(leave.1.left() - 32.0, leave.1.top() - 8.0),
+			Pos2::new(leave.1.left(), leave.1.bottom() + 8.0),
+		);
+		let mut strokes = 0;
+		for shape in &output.shapes {
+			count_vector_strokes(&shape.shape, leave_icon_area, &mut strokes);
+		}
+		assert!(
+			strokes >= 3,
+			"Leave server should paint vector SignOut icon, found {strokes} strokes"
+		);
+		output.drop_without_applying_deltas();
 	}
 }

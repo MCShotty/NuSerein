@@ -3063,7 +3063,7 @@ fn guild_banner_renders_taller_with_bottom_fade_and_unified_boost_card() {
 		"expected tall guild banner with textured opacity fade down to alpha=0"
 	);
 	assert!(
-		labels.iter().any(|(text, _)| text == "Server Boosts"),
+		labels.iter().any(|(text, _)| text == "Server boosts"),
 		"expected Server Boosts title in sidebar strip"
 	);
 	assert!(

@@ -182,6 +182,52 @@ pub(crate) fn discord_names() -> &'static [(&'static str, &'static str, &'static
 	})
 }
 
+fn discord_shortcode_map() -> &'static std::collections::HashMap<&'static str, &'static str> {
+	static NAMES: OnceLock<std::collections::HashMap<&'static str, &'static str>> = OnceLock::new();
+	NAMES.get_or_init(|| {
+		let mut names = std::collections::HashMap::new();
+		for &(text, primary, aliases) in discord_names() {
+			names.insert(text, text);
+			names.insert(primary, text);
+			for alias in aliases.split(',') {
+				if !alias.is_empty() {
+					names.insert(alias, text);
+				}
+			}
+		}
+		names
+	})
+}
+
+/// Resolve a Discord shortcode (bare or `:wrapped:`) or Unicode emoji to its bundled glyph.
+pub(crate) fn resolve_shortcode(name: &str) -> Option<&'static str> {
+	let trimmed = name.trim_matches(':');
+	if trimmed.is_empty() || trimmed.len() > 128 {
+		return None;
+	}
+	let names = discord_shortcode_map();
+	if let Some(&glyph) = names.get(trimmed) {
+		return Some(glyph);
+	}
+	if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+		let lower = trimmed.to_ascii_lowercase();
+		return names.get(lower.as_str()).copied();
+	}
+	None
+}
+
+/// Resolve a Unicode glyph or bare/`:wrapped:` Discord shortcode to its Twemoji image.
+pub(crate) fn resolve_unicode_image(
+	ctx: &egui::Context,
+	value: &str,
+	size: f32,
+) -> Option<egui::Image<'static>> {
+	let glyph = crate::emoji::lookup(value)
+		.map(|_| value)
+		.or_else(|| resolve_shortcode(value))?;
+	crate::emoji::image(ctx, glyph, size)
+}
+
 pub(crate) fn synced_reaction(state: &State, key: &str) -> Option<model::ReactionEmoji> {
 	if let Ok(id) = key.parse::<u64>() {
 		let (_, emoji) = state.custom_emoji(Id(id))?;
@@ -190,19 +236,7 @@ pub(crate) fn synced_reaction(state: &State, key: &str) -> Option<model::Reactio
 			name: Some(emoji.name.clone()),
 		});
 	}
-	static NAMES: OnceLock<std::collections::HashMap<&'static str, &'static str>> = OnceLock::new();
-	let names = NAMES.get_or_init(|| {
-		let mut names = std::collections::HashMap::new();
-		for &(text, primary, aliases) in discord_names() {
-			names.insert(text, text);
-			names.insert(primary, text);
-			for alias in aliases.split(',') {
-				names.insert(alias, text);
-			}
-		}
-		names
-	});
-	let name = *names.get(key.trim_matches(':'))?;
+	let name = resolve_shortcode(key)?;
 	Some(model::ReactionEmoji {
 		id: None,
 		name: Some(name.into()),
@@ -773,35 +807,68 @@ impl Picker {
 		selected: &mut Option<String>,
 		removable: bool,
 	) {
+		let mut hover = crate::i18n::translate("emoji-picker-unicode-button-with-choose-emoji");
+		let mut from_icon_button = false;
 		let button = if let Some(image) = selected
 			.as_deref()
-			.and_then(|emoji| crate::emoji::image(ui.ctx(), emoji, 22.0))
+			.and_then(|emoji| resolve_unicode_image(ui.ctx(), emoji, 22.0))
 		{
 			ui.add(
 				egui::Button::image(image)
 					.frame(false)
 					.min_size(egui::Vec2::splat(28.0)),
 			)
-		} else if selected.is_none() {
-			crate::icons::button(
-				ui,
-				crate::icons::Icon::Smile,
-				28.0,
-				&crate::i18n::translate("emoji-picker-unicode-button-with-choose-emoji"),
-			)
-		} else if let Some(selected) = selected.as_deref() {
-			ui.add_sized([28.0, 28.0], egui::Button::new(selected).frame(false))
+		} else if let Some(value) = selected.as_deref() {
+			let trimmed = value.trim_matches(':');
+			let is_ascii_shortcode = !trimmed.is_empty()
+				&& trimmed
+					.bytes()
+					.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'+');
+			if is_ascii_shortcode {
+				hover = format!(":{trimmed}:");
+				from_icon_button = true;
+				crate::icons::button(ui, crate::icons::Icon::Smile, 28.0, &hover)
+			} else {
+				let (rect, response) =
+					ui.allocate_exact_size(egui::Vec2::splat(28.0), egui::Sense::click());
+				let colors = crate::design::palette(ui);
+				if ui.is_enabled() && response.is_pointer_button_down_on() {
+					ui.painter()
+						.rect_filled(rect, crate::design::RADIUS_CONTROL, colors.selected);
+				} else if ui.is_enabled() && (response.hovered() || response.has_focus()) {
+					ui.painter()
+						.rect_filled(rect, crate::design::RADIUS_CONTROL, colors.hover);
+				}
+				crate::design::focus_outline(ui, &response, crate::design::RADIUS_CONTROL);
+				let mut job = egui::text::LayoutJob::simple_singleline(
+					value.to_owned(),
+					egui::FontId::proportional(16.0),
+					colors.text_strong,
+				);
+				job.wrap = egui::text::TextWrapping {
+					max_width: 24.0,
+					max_rows: 1,
+					break_anywhere: false,
+					overflow_character: Some('…'),
+				};
+				let galley = ui.painter().layout_job(job);
+				let painter = ui.painter().with_clip_rect(rect.shrink(2.0));
+				painter.galley(
+					rect.center() - galley.size() * 0.5,
+					galley,
+					colors.text_strong,
+				);
+				response
+			}
 		} else {
-			crate::icons::button(
-				ui,
-				crate::icons::Icon::Smile,
-				28.0,
-				&crate::i18n::translate("emoji-picker-unicode-button-with-choose-emoji"),
-			)
-		}
-		.on_hover_text(crate::i18n::translate(
-			"emoji-picker-unicode-button-with-choose-emoji",
-		));
+			from_icon_button = true;
+			crate::icons::button(ui, crate::icons::Icon::Smile, 28.0, &hover)
+		};
+		let button = if from_icon_button {
+			button
+		} else {
+			button.on_hover_text(&hover)
+		};
 		button.widget_info(|| {
 			egui::WidgetInfo::labeled(
 				egui::Role::Button,
@@ -4935,6 +5002,51 @@ mod tests {
 				uv,
 				egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0))
 			);
+		}
+	}
+
+	#[test]
+	fn resolve_shortcode_maps_discord_names_case_insensitively() {
+		assert_eq!(resolve_shortcode("desktop"), Some("🖥️"));
+		assert_eq!(resolve_shortcode("video_game"), Some("🎮"));
+		assert_eq!(resolve_shortcode("telescope"), Some("🔭"));
+		assert_eq!(resolve_shortcode("mobile_phone"), Some("📱"));
+		assert_eq!(resolve_shortcode("computer"), Some("💻"));
+		assert_eq!(resolve_shortcode("duck"), Some("🦆"));
+		assert_eq!(resolve_shortcode(":desktop:"), Some("🖥️"));
+		assert_eq!(resolve_shortcode("DESKTOP"), Some("🖥️"));
+		assert_eq!(resolve_shortcode("unknown_long_shortcode_name"), None);
+		assert_eq!(resolve_shortcode(""), None);
+		assert_eq!(resolve_shortcode(":::"), None);
+	}
+
+	#[test]
+	fn unicode_button_stays_single_line_for_shortcodes_and_unknown_values() {
+		let ctx = egui::Context::default();
+		crate::design::apply(&ctx);
+		let mut picker = Picker::default();
+		for sample in ["mobile_phone", "unknown_long_shortcode_name", "😀✨🎉🌟🔥"] {
+			let mut selected = Some(sample.to_owned());
+			let mut height = 0.0_f32;
+			let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(36.0, 120.0));
+			let out = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(area),
+					..Default::default()
+				},
+				|ui| {
+					ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
+						picker.unicode_button(ui, &mut selected);
+						height = ui.min_rect().height();
+					});
+				},
+			);
+			out.drop_without_applying_deltas();
+			assert!(
+				height <= 32.0,
+				"unicode_button for {sample:?} wrapped to height {height}px"
+			);
+			assert_eq!(selected.as_deref(), Some(sample));
 		}
 	}
 }

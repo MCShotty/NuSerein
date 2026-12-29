@@ -1419,7 +1419,7 @@ guild-folders-server-folders-move-up = Vai su
 # Context: server_folders
 guild-folders-server-folders-name-this-folder-and-pick-the-colour-shown-on-the = Assegna un nome a questa cartella e scegli il colore mostrato sulla guida del server.
 # Context: server_folders
-guild-folders-server-folders-refresh-folders-from-discord = Aggiorna le cartelle da Discord
+guild-folders-server-folders-refresh-folders-from-discord = Aggiorna cartelle
 # Context: server_folders
 guild-folders-server-folders-retry = Riprova
 # Context: server_folders
@@ -4583,7 +4583,7 @@ server-settings-page-safety = Configurazione sicurezza
 
 server-settings-nav-title = Impostazioni server
 
-server-settings-safety-subtitle = Decidi chi può scrivere in questo server e quali contenuti multimediali Discord analizza alla ricerca di contenuti espliciti.
+server-settings-safety-subtitle = Proteggi il tuo server con azioni di sicurezza, regole di verifica e filtri dei contenuti.
 
 server-settings-safety-community-note = I server community richiedono almeno la verifica bassa e devono analizzare i contenuti multimediali di tutti i membri.
 
@@ -5205,7 +5205,7 @@ attachments-viewer-previous = Precedente
 attachments-viewer-next = Successivo
 video-provider-fullscreen = Schermo intero
 video-provider-exit-fullscreen = Esci dallo schermo intero
-conversation-unsupported-type = Tipo di messaggio non supportato { $kind } · Anteprima non disponibile
+conversation-unsupported-type = Messaggio non supportato · Anteprima non disponibile
 conversation-poll-unavailable = Sondaggio · Anteprima non disponibile
 conversation-sticker-unavailable = Adesivo · Anteprima non disponibile
 conversation-components-unavailable = Componenti · Anteprima non disponibile
@@ -5567,9 +5567,9 @@ voice-fullscreen-exit-hint = Esci da schermo intero (Esc)
 
 # Explicit background refresh.
 force-sync-settings-title = Sincronizza i dati di Discord
-force-sync-title = Forza sincronizzazione
+force-sync-title = Sincronizza i dati di Discord
 force-sync-account = Sincronizza tutto l’account
-force-sync-server = Sincronizza questo server
+force-sync-server = Sincronizza i dati del server
 force-sync-view-progress = Mostra avanzamento
 force-sync-scope-account = Intero account
 force-sync-scope-server = Server selezionato

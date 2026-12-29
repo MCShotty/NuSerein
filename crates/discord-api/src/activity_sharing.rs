@@ -13,7 +13,7 @@ impl DiscordApi {
 			)
 			.await?;
 		activity_sharing::decode_response(&bytes).map_err(|_| {
-			Failure::ProtocolAt("Discord activity sharing settings are unavailable or unsupported")
+			Failure::ProtocolAt("Could not load activity sharing settings. Try again in a moment.")
 		})
 	}
 
@@ -40,13 +40,11 @@ impl DiscordApi {
 			)
 			.await?;
 		let saved = activity_sharing::decode_response(&bytes).map_err(|_| {
-			Failure::ProtocolAt(
-				"Discord activity sharing was not confirmed; refresh before retrying",
-			)
+			Failure::ProtocolAt("Could not confirm activity sharing changes. Refresh to check.")
 		})?;
 		if saved.enabled != enabled {
 			return Err(Failure::ProtocolAt(
-				"Discord activity sharing was not confirmed; refresh before retrying",
+				"Could not confirm activity sharing changes. Refresh to check.",
 			));
 		}
 		Ok(saved.enabled)
@@ -55,7 +53,7 @@ impl DiscordApi {
 	pub async fn account_presence(&self) -> Result<model::OwnPresence, Failure> {
 		let settings = self.read_activity_sharing().await?;
 		activity_sharing::account_presence(&settings).map_err(|_| {
-			Failure::ProtocolAt("Discord status settings are unavailable or unsupported")
+			Failure::ProtocolAt("Could not load status settings. Try again in a moment.")
 		})
 	}
 
@@ -84,15 +82,15 @@ impl DiscordApi {
 			)
 			.await?;
 		let saved = activity_sharing::decode_response(&bytes).map_err(|_| {
-			Failure::ProtocolAt("Discord status was not confirmed; refresh before retrying")
+			Failure::ProtocolAt("Could not confirm your status change. Refresh to check.")
 		})?;
 		let confirmed = activity_sharing::account_presence(&saved).map_err(|_| {
-			Failure::ProtocolAt("Discord status was not confirmed; refresh before retrying")
+			Failure::ProtocolAt("Could not confirm your status change. Refresh to check.")
 		})?;
 		if confirmed.status != presence.status || confirmed.custom_status != presence.custom_status
 		{
 			return Err(Failure::ProtocolAt(
-				"Discord status was not confirmed; refresh before retrying",
+				"Could not confirm your status change. Refresh to check.",
 			));
 		}
 		Ok(())

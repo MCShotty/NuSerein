@@ -1420,7 +1420,7 @@ guild-folders-server-folders-move-up = Yukarı taşı
 # Context: server_folders
 guild-folders-server-folders-name-this-folder-and-pick-the-colour-shown-on-the = Bu klasöre bir ad verin ve sunucu rayında gösterilen rengi seçin.
 # Context: server_folders
-guild-folders-server-folders-refresh-folders-from-discord = Discord'dan klasörleri yenile
+guild-folders-server-folders-refresh-folders-from-discord = Klasörleri yenile
 # Context: server_folders
 guild-folders-server-folders-retry = Yeniden dene
 # Context: server_folders
@@ -4567,7 +4567,7 @@ server-settings-page-safety = Güvenlik Kurulumu
 
 server-settings-nav-title = Sunucu Ayarları
 
-server-settings-safety-subtitle = Bu sunucuda kimlerin sohbet edebileceğine ve Discord'un hangi medyaları müstehcen içerik için tarayacağına karar verin.
+server-settings-safety-subtitle = Sunucunuzu olay eylemleri, doğrulama kuralları ve içerik filtreleriyle koruyun.
 
 server-settings-safety-community-note = Topluluk sunucuları en az Düşük doğrulama gerektirir ve tüm üyelerin medyasını taramalıdır.
 
@@ -5187,7 +5187,7 @@ attachments-viewer-previous = Önceki
 attachments-viewer-next = Sonraki
 video-provider-fullscreen = Tam ekran
 video-provider-exit-fullscreen = Tam ekrandan çık
-conversation-unsupported-type = Desteklenmeyen mesaj türü { $kind } · Önizleme kullanılamıyor
+conversation-unsupported-type = Desteklenmeyen mesaj · Önizleme kullanılamıyor
 conversation-poll-unavailable = Anket · Önizleme kullanılamıyor
 conversation-sticker-unavailable = Çıkartma · Önizleme kullanılamıyor
 conversation-components-unavailable = Bileşenler · Önizleme kullanılamıyor
@@ -5549,9 +5549,9 @@ voice-fullscreen-exit-hint = Tam ekrandan çık (Esc)
 
 # Explicit background refresh.
 force-sync-settings-title = Discord verilerini eşitle
-force-sync-title = Eşitlemeyi zorla
+force-sync-title = Discord verilerini eşitle
 force-sync-account = Tüm hesabı eşitle
-force-sync-server = Bu sunucuyu eşitle
+force-sync-server = Sunucu verilerini eşitle
 force-sync-view-progress = İlerlemeyi görüntüle
 force-sync-scope-account = Tüm hesap
 force-sync-scope-server = Seçili sunucu

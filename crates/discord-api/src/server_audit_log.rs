@@ -23,9 +23,8 @@ impl DiscordApi {
 		let bytes = self
 			.request_limited(Method::GET, &path, None, wire::MAX_WIRE)
 			.await?;
-		wire::page(&bytes, guild, query).map_err(|_| {
-			Failure::ProtocolAt("Audit log exceeded safe bounds or returned unexpected entries")
-		})
+		wire::page(&bytes, guild, query)
+			.map_err(|_| Failure::ProtocolAt("Could not load the audit log. Try reloading."))
 	}
 }
 #[cfg(test)]

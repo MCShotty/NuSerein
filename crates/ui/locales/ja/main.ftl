@@ -1420,7 +1420,7 @@ guild-folders-server-folders-move-up = 上に移動
 # Context: server_folders
 guild-folders-server-folders-name-this-folder-and-pick-the-colour-shown-on-the = このフォルダーに名前を付け、サーバー レールに表示されている色を選択します。
 # Context: server_folders
-guild-folders-server-folders-refresh-folders-from-discord = Discordからフォルダーを更新する
+guild-folders-server-folders-refresh-folders-from-discord = フォルダーを更新
 # Context: server_folders
 guild-folders-server-folders-retry = リトライ
 # Context: server_folders
@@ -4565,7 +4565,7 @@ server-settings-page-safety = 安全設定
 
 server-settings-nav-title = サーバー設定
 
-server-settings-safety-subtitle = このサーバーでチャットできる人と、Discordが不適切なコンテンツをスキャンするメディアを決めます。
+server-settings-safety-subtitle = インシデント対応、認証ルール、コンテンツフィルターでサーバーを保護します。
 
 server-settings-safety-community-note = コミュニティサーバーでは、認証レベルを「低」以上にし、すべてのメンバーのメディアをスキャンする必要があります。
 
@@ -5184,7 +5184,7 @@ attachments-viewer-previous = 前へ
 attachments-viewer-next = 次へ
 video-provider-fullscreen = フルスクリーン
 video-provider-exit-fullscreen = 全画面表示を終了する
-conversation-unsupported-type = サポートされていないメッセージ タイプ { $kind } · プレビューは利用できません
+conversation-unsupported-type = サポートされていないメッセージ · プレビューは利用できません
 conversation-poll-unavailable = 投票・プレビューは利用できません
 conversation-sticker-unavailable = ステッカー・プレビュー不可
 conversation-components-unavailable = コンポーネント · プレビューは利用できません
@@ -5546,9 +5546,9 @@ voice-fullscreen-exit-hint = 全画面表示を終了 (Esc)
 
 # Explicit background refresh.
 force-sync-settings-title = Discordデータを同期
-force-sync-title = 強制同期
+force-sync-title = Discordのデータを同期
 force-sync-account = アカウント全体を同期
-force-sync-server = このサーバーを強制同期
+force-sync-server = サーバーデータを同期
 force-sync-view-progress = 同期状況を表示
 force-sync-scope-account = アカウント全体
 force-sync-scope-server = 選択したサーバー

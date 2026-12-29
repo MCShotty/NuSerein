@@ -1,5 +1,5 @@
 //! Native application review and explicit server security/access controls.
-use crate::{design, dialog, local_time};
+use crate::{design, dialog, icons, local_time};
 use client_core::{Command, State};
 use model::{
 	Id,
@@ -35,6 +35,8 @@ pub(super) struct AccessUi {
 	submitted: bool,
 	open_interview: Option<Id>,
 	pub opened_channel: Option<Id>,
+	pub show_back_to_members: bool,
+	pub back_to_members_clicked: bool,
 	invites: Option<bool>,
 	dms: Option<bool>,
 	pub open_safety_requirements: bool,
@@ -160,34 +162,36 @@ impl AccessUi {
 		}
 		let available = !state.server_admin.pending && (state.demo || state.gateway_connected);
 		let mut action = None;
-		if page == Page::Safety {
-			ui.horizontal(|ui| {
-				if ui
-					.add_enabled_ui(available, |ui| {
-						design::button(ui, "server-access-reload", design::ButtonKind::Outline)
-					})
-					.inner
-					.clicked()
-				{
-					action = Some(Action::Settings);
-				}
-			});
-		} else {
+		if page != Page::Safety {
 			design::page_header(
 				ui,
 				match page {
 					Page::Applications => "server-access-heading-applications",
-					Page::Safety => "server-access-heading-safety",
-					Page::Access => "server-access-heading-access",
+					Page::Access | Page::Safety => "server-access-heading-access",
 				},
-				None,
+				Some(match page {
+					Page::Applications => "server-access-subtitle-applications",
+					Page::Access | Page::Safety => "server-access-subtitle-access",
+				}),
 				|ui| {
-					if ui
-						.add_enabled_ui(available, |ui| {
-							design::button(ui, "server-access-reload", design::ButtonKind::Outline)
-						})
-						.inner
+					if page == Page::Applications
+						&& self.show_back_to_members
+						&& design::button(
+							ui,
+							"server-settings-applications-back-to-members",
+							design::ButtonKind::Outline,
+						)
 						.clicked()
+					{
+						self.back_to_members_clicked = true;
+					}
+					if design::button_enabled(
+						ui,
+						available,
+						"server-access-reload",
+						design::ButtonKind::Outline,
+					)
+					.clicked()
 					{
 						action = Some(if page == Page::Applications {
 							Action::Applications {
@@ -201,7 +205,21 @@ impl AccessUi {
 				},
 			);
 		}
-		if state.server_admin.pending {
+		let missing_data = match page {
+			Page::Applications => state
+				.server_admin
+				.access
+				.applications
+				.as_ref()
+				.is_none_or(|v| v.guild != guild || v.status != self.status),
+			Page::Safety | Page::Access => state
+				.server_admin
+				.access
+				.settings
+				.as_ref()
+				.is_none_or(|v| v.guild != guild),
+		};
+		if state.server_admin.pending && !missing_data {
 			ui.add(crate::design::Busy::new());
 		}
 		if let Some(error) = self.error.or(state.server_admin.error) {
@@ -276,106 +294,132 @@ impl AccessUi {
 				dialog::Level::Info,
 				"server-access-applications-changed",
 			);
+			ui.add_space(8.0);
 		}
 		if self.selected == state.server_admin.access.removed_application && self.selected.is_some()
 		{
 			ui.weak(crate::i18n::translate("server-access-application-removed"));
 			self.selected = None;
 		}
-		let before = self.status;
-		ui.add_enabled_ui(available, |ui| {
-			ui.horizontal_wrapped(|ui| {
-				for status in [Status::Pending, Status::Approved, Status::Rejected] {
-					ui.selectable_value(&mut self.status, status, status_label(status));
-				}
-			});
-		});
-		if before != self.status {
-			self.selected = None;
-			self.reason.clear();
-			*action = Some(Action::Applications {
-				status: self.status,
-				before: None,
-			});
-		}
-		let Some(page) = state
+		let applications = state
 			.server_admin
 			.access
 			.applications
 			.as_ref()
-			.filter(|v| v.guild == guild && v.status == self.status)
-		else {
-			if !state.server_admin.pending && action.is_none() {
-				ui.weak(crate::i18n::translate(
-					"server-access-applications-not-loaded",
-				));
-			}
-			return;
-		};
-		if let Some(total) = page.total {
-			let key = match page.status {
-				Status::Pending => "server-access-applications-count-pending",
-				Status::Approved => "server-access-applications-count-approved",
-				Status::Rejected => "server-access-applications-count-rejected",
-			};
-			ui.weak(crate::i18n::translate_count(
-				key,
-				usize::try_from(total).unwrap_or(usize::MAX),
-				&[],
-			));
-		}
-		if page.items.is_empty() {
-			ui.label(crate::i18n::translate("server-access-applications-empty"));
-		}
-		egui::ScrollArea::vertical()
-			.id_salt("application-rows")
-			.max_height(300.0)
-			.show_rows(ui, 48.0, page.items.len(), |ui, range| {
-				for row in &page.items[range] {
-					let name = row
-						.user
-						.as_ref()
-						.map(|u| u.name.clone())
-						.unwrap_or_else(|| {
-							crate::i18n::translate_args(
-								"server-access-user-fallback",
-								&[("id", &row.user_id.to_string())],
-							)
-						});
-					let response = ui.add_enabled(
-						available,
-						egui::Button::new(())
-							.left_text(format!("{name}\n{}", date(Some(row.created_at))))
-							.selected(self.selected == Some(row.id))
-							.frame_when_inactive(false)
-							.corner_radius(8)
-							.min_size(egui::vec2(ui.available_width(), 44.0)),
-					);
-					if response.clicked() {
-						self.selected = Some(row.id);
-						self.reason.clear();
-						*action = Some(Action::Application(row.id));
+			.filter(|v| v.guild == guild && v.status == self.status);
+		let before = self.status;
+		design::card(ui, |ui| {
+			ui.add_enabled_ui(available, |ui| {
+				ui.horizontal_wrapped(|ui| {
+					for status in [Status::Pending, Status::Approved, Status::Rejected] {
+						ui.selectable_value(&mut self.status, status, status_label(status));
 					}
-				}
+				});
 			});
-		if let Some(before) = page.next
-			&& ui
-				.add_enabled_ui(available, |ui| {
-					design::button(
+			if before != self.status {
+				self.selected = None;
+				self.reason.clear();
+				*action = Some(Action::Applications {
+					status: self.status,
+					before: None,
+				});
+			}
+			design::card_divider(ui);
+			let Some(page) = applications else {
+				if state.server_admin.pending {
+					design::skeleton_rows(ui, 4, 48.0, false);
+				} else if action.is_none() {
+					ui.weak(crate::i18n::translate(
+						"server-access-applications-not-loaded",
+					));
+					ui.add_space(8.0);
+					if design::button_enabled(
 						ui,
-						"server-access-older-applications",
+						available,
+						"server-access-reload",
 						design::ButtonKind::Outline,
 					)
-				})
-				.inner
+					.clicked()
+					{
+						*action = Some(Action::Applications {
+							status: self.status,
+							before: None,
+						});
+					}
+				}
+				return;
+			};
+			if let Some(total) = page.total {
+				let key = match page.status {
+					Status::Pending => "server-access-applications-count-pending",
+					Status::Approved => "server-access-applications-count-approved",
+					Status::Rejected => "server-access-applications-count-rejected",
+				};
+				ui.weak(crate::i18n::translate_count(
+					key,
+					usize::try_from(total).unwrap_or(usize::MAX),
+					&[],
+				));
+				ui.add_space(4.0);
+			}
+			if page.items.is_empty() {
+				design::empty_state(
+					ui,
+					icons::Icon::FileText,
+					"server-access-applications-empty",
+					"",
+				);
+			} else {
+				egui::ScrollArea::vertical()
+					.id_salt("application-rows")
+					.max_height(300.0)
+					.show_rows(ui, 48.0, page.items.len(), |ui, range| {
+						for row in &page.items[range] {
+							let name =
+								row.user
+									.as_ref()
+									.map(|u| u.name.clone())
+									.unwrap_or_else(|| {
+										crate::i18n::translate_args(
+											"server-access-user-fallback",
+											&[("id", &row.user_id.to_string())],
+										)
+									});
+							let response = ui.add_enabled(
+								available,
+								egui::Button::new(())
+									.left_text(format!("{name}\n{}", date(Some(row.created_at))))
+									.selected(self.selected == Some(row.id))
+									.frame_when_inactive(false)
+									.corner_radius(8)
+									.min_size(egui::vec2(ui.available_width(), 44.0)),
+							);
+							if response.clicked() {
+								self.selected = Some(row.id);
+								self.reason.clear();
+								*action = Some(Action::Application(row.id));
+							}
+						}
+					});
+			}
+			if let Some(before) = page.next {
+				ui.add_space(8.0);
+				if design::button_enabled(
+					ui,
+					available,
+					"server-access-older-applications",
+					design::ButtonKind::Outline,
+				)
 				.clicked()
-		{
-			*action = Some(Action::Applications {
-				status: self.status,
-				before: Some(before),
-			});
-			self.selected = None;
-		}
+				{
+					*action = Some(Action::Applications {
+						status: self.status,
+						before: Some(before),
+					});
+					self.selected = None;
+				}
+			}
+		});
 		let Some(row) = self.selected.and_then(|id| {
 			state
 				.server_admin
@@ -386,97 +430,126 @@ impl AccessUi {
 		}) else {
 			return;
 		};
-		ui.separator();
-		if let Some(user) = &row.user {
-			ui.strong(&user.name);
-			if let Some(username) = &user.username {
-				ui.weak(format!("@{username}"));
-			}
-		}
-		ui.label(crate::i18n::translate_args(
-			"server-access-application-submitted",
-			&[
-				("status", &status_label(row.status)),
-				("date", &date(Some(row.created_at))),
-			],
-		));
-		ui.weak(crate::i18n::translate_args(
-			"server-access-account-created",
-			&[("date", &snowflake_date(row.user_id))],
-		));
-		if row.answers.is_empty() {
-			ui.weak(crate::i18n::translate("server-access-no-answers"));
-		}
-		for answer in &row.answers {
-			ui.strong(&answer.label);
-			ui.label(&answer.answer);
-			ui.add_space(8.0);
-		}
-		if let Some(reason) = &row.reason {
+		ui.add_space(16.0);
+		design::card(ui, |ui| {
+			ui.horizontal(|ui| {
+				ui.vertical(|ui| {
+					if let Some(user) = &row.user {
+						ui.strong(&user.name);
+						if let Some(username) = &user.username {
+							ui.weak(format!("@{username}"));
+						}
+					}
+				});
+				ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+					design::status_pill(
+						ui,
+						&status_label(row.status),
+						match row.status {
+							Status::Pending => design::StatusTone::Warning,
+							Status::Approved => design::StatusTone::Success,
+							Status::Rejected => design::StatusTone::Danger,
+						},
+					);
+				});
+			});
+			ui.add_space(4.0);
 			ui.label(crate::i18n::translate_args(
-				"server-access-rejection-reason",
-				&[("reason", reason)],
-			));
-		}
-		if let Some(moderator) = &row.moderator {
-			ui.weak(crate::i18n::translate_args(
-				"server-access-reviewed-by",
+				"server-access-application-submitted",
 				&[
-					("moderator", &moderator.name),
-					("date", &date(row.reviewed_at)),
+					("status", &status_label(row.status)),
+					("date", &date(Some(row.created_at))),
 				],
 			));
-		}
-		ui.add_enabled_ui(
-			available
-				&& !state.server_admin.needs_refresh
-				&& !state.server_admin.access.applications_changed,
-			|ui| {
-				ui.horizontal_wrapped(|ui| {
-					if row.status == Status::Pending {
-						if design::button(ui, "server-access-approve", design::ButtonKind::Primary)
+			ui.weak(crate::i18n::translate_args(
+				"server-access-account-created",
+				&[("date", &snowflake_date(row.user_id))],
+			));
+			design::card_divider(ui);
+			if row.answers.is_empty() {
+				ui.weak(crate::i18n::translate("server-access-no-answers"));
+			}
+			for answer in &row.answers {
+				ui.strong(&answer.label);
+				ui.label(&answer.answer);
+				ui.add_space(8.0);
+			}
+			if let Some(reason) = &row.reason {
+				ui.label(crate::i18n::translate_args(
+					"server-access-rejection-reason",
+					&[("reason", reason)],
+				));
+			}
+			if let Some(moderator) = &row.moderator {
+				ui.weak(crate::i18n::translate_args(
+					"server-access-reviewed-by",
+					&[
+						("moderator", &moderator.name),
+						("date", &date(row.reviewed_at)),
+					],
+				));
+			}
+			ui.add_space(8.0);
+			ui.add_enabled_ui(
+				available
+					&& !state.server_admin.needs_refresh
+					&& !state.server_admin.access.applications_changed,
+				|ui| {
+					ui.horizontal_wrapped(|ui| {
+						if row.status == Status::Pending {
+							if design::button(
+								ui,
+								"server-access-approve",
+								design::ButtonKind::Primary,
+							)
 							.clicked()
-						{
-							self.confirmation = Some(Confirmation::Decision {
-								request: row.id,
-								status: Status::Approved,
-							});
-						}
-						if design::button(ui, "server-access-reject", design::ButtonKind::Danger)
+							{
+								self.confirmation = Some(Confirmation::Decision {
+									request: row.id,
+									status: Status::Approved,
+								});
+							}
+							if design::button(
+								ui,
+								"server-access-reject",
+								design::ButtonKind::Danger,
+							)
 							.clicked()
-						{
-							self.confirmation = Some(Confirmation::Decision {
-								request: row.id,
-								status: Status::Rejected,
-							});
+							{
+								self.confirmation = Some(Confirmation::Decision {
+									request: row.id,
+									status: Status::Rejected,
+								});
+							}
+							if design::button(
+								ui,
+								if row.interview.is_some() {
+									"server-access-open-interview"
+								} else {
+									"server-access-create-interview"
+								},
+								design::ButtonKind::Outline,
+							)
+							.clicked()
+							{
+								*action = Some(Action::Interview { request: row.id });
+							}
 						}
 						if design::button(
 							ui,
-							if row.interview.is_some() {
-								"server-access-open-interview"
-							} else {
-								"server-access-create-interview"
-							},
+							"server-access-reload-application",
 							design::ButtonKind::Outline,
 						)
 						.clicked()
 						{
-							*action = Some(Action::Interview { request: row.id });
+							*action = Some(Action::Application(row.id));
 						}
-					}
-					if design::button(
-						ui,
-						"server-access-reload-application",
-						design::ButtonKind::Outline,
-					)
-					.clicked()
-					{
-						*action = Some(Action::Application(row.id));
-					}
-				});
-			},
-		);
-		ui.weak(crate::i18n::translate("server-access-interview-note"));
+					});
+				},
+			);
+			ui.add_space(4.0);
+			ui.weak(crate::i18n::translate("server-access-interview-note"));
+		});
 	}
 	fn safety(
 		&mut self,
@@ -486,6 +559,7 @@ impl AccessUi {
 		available: bool,
 		action: &mut Option<Action>,
 	) {
+		design::section(ui, "server-access-heading-safety", None);
 		let Some(settings) = state
 			.server_admin
 			.access
@@ -493,6 +567,24 @@ impl AccessUi {
 			.as_ref()
 			.filter(|v| v.guild == guild)
 		else {
+			design::card(ui, |ui| {
+				if state.server_admin.pending {
+					design::skeleton_rows(ui, 4, 48.0, false);
+				} else {
+					ui.weak(crate::i18n::translate("server-access-incident-unavailable"));
+					ui.add_space(8.0);
+					if design::button_enabled(
+						ui,
+						available,
+						"server-access-reload",
+						design::ButtonKind::Outline,
+					)
+					.clicked()
+					{
+						*action = Some(Action::Settings);
+					}
+				}
+			});
 			return;
 		};
 		let now = time::OffsetDateTime::now_utc().unix_timestamp_nanos();
@@ -509,9 +601,23 @@ impl AccessUi {
 			.any(|v| v == model::server_invites::PAUSED_FEATURE)
 		{
 			dialog::notice(ui, dialog::Level::Info, "server-access-invites-also-paused");
+			ui.add_space(8.0);
 		}
 		let Some(before) = settings.incident else {
-			ui.weak(crate::i18n::translate("server-access-incident-unavailable"));
+			design::card(ui, |ui| {
+				ui.weak(crate::i18n::translate("server-access-incident-unavailable"));
+				ui.add_space(8.0);
+				if design::button_enabled(
+					ui,
+					available,
+					"server-access-reload",
+					design::ButtonKind::Outline,
+				)
+				.clicked()
+				{
+					*action = Some(Action::Settings);
+				}
+			});
 			return;
 		};
 		if let Some(at) = settings.raid_detected_at {
@@ -523,6 +629,7 @@ impl AccessUi {
 					&[("date", &date(Some(at)))],
 				),
 			);
+			ui.add_space(8.0);
 		}
 		if let Some(at) = settings.dm_spam_detected_at {
 			dialog::notice(
@@ -533,167 +640,242 @@ impl AccessUi {
 					&[("date", &date(Some(at)))],
 				),
 			);
+			ui.add_space(8.0);
 		}
-		for (label_key, until) in [
-			("server-access-invitations", before.invites_until),
-			("server-access-non-friend-dms-full", before.dms_until),
-		] {
-			let label = crate::i18n::translate(label_key);
-			ui.label(match until.filter(|v| *v > now) {
-				Some(v) => crate::i18n::translate_args(
-					"server-access-status-paused-until",
-					&[("label", &label), ("date", &date(Some(v)))],
-				),
-				None => crate::i18n::translate_args(
-					"server-access-status-not-paused",
-					&[("label", &label)],
-				),
-			});
-		}
-		ui.add_enabled_ui(available && !state.server_admin.needs_refresh, |ui| {
-			let invites_active = before.invites_until.is_some_and(|at| at > now);
-			let dms_active = before.dms_until.is_some_and(|at| at > now);
-			let mut invites = self.invites.unwrap_or(invites_active);
-			let mut dms = self.dms.unwrap_or(dms_active);
-			if design::switch(ui, "server-access-pause-invitations", None, &mut invites).changed() {
-				self.invites = (invites != invites_active).then_some(invites);
-				self.change_invite_expiry = false;
-			}
-			if design::switch(ui, "server-access-pause-dms", None, &mut dms).changed() {
-				self.dms = (dms != dms_active).then_some(dms);
-				self.change_dm_expiry = false;
-			}
-			if invites && invites_active {
-				design::switch(
-					ui,
-					"safety-change-invite-expiry",
-					None,
-					&mut self.change_invite_expiry,
-				);
-			}
-			if dms && dms_active {
-				design::switch(
-					ui,
-					"safety-change-dm-expiry",
-					None,
-					&mut self.change_dm_expiry,
-				);
-			}
-			crate::design::hint(ui, "safety-duration-scope");
-			egui::ComboBox::from_id_salt("incident-duration")
-				.selected_text(duration(self.duration))
-				.show_ui(ui, |ui| {
-					for seconds in [900, 3600, 14400, 86400] {
-						ui.selectable_value(&mut self.duration, seconds, duration(seconds));
+		design::card(ui, |ui| {
+			for (idx, (label_key, until)) in [
+				("server-access-invitations", before.invites_until),
+				("server-access-non-friend-dms-full", before.dms_until),
+			]
+			.into_iter()
+			.enumerate()
+			{
+				if idx > 0 {
+					ui.add_space(6.0);
+				}
+				let active_until = until.filter(|v| *v > now);
+				let label = crate::i18n::translate(label_key);
+				let detail = active_until.map(|v| {
+					crate::i18n::translate_args(
+						"server-access-status-paused-until",
+						&[("label", &label), ("date", &date(Some(v)))],
+					)
+				});
+				design::row(ui, label_key, detail.as_deref(), |ui| {
+					if active_until.is_some() {
+						design::status_pill(
+							ui,
+							"server-access-status-paused",
+							design::StatusTone::Warning,
+						);
+					} else {
+						design::status_pill(
+							ui,
+							"server-access-status-not-paused",
+							design::StatusTone::Neutral,
+						);
 					}
 				});
-			if design::button(
-				ui,
-				"server-access-apply-security-actions",
-				design::ButtonKind::Primary,
-			)
-			.clicked()
-			{
-				let until = now + i128::from(self.duration) * 1_000_000_000;
-				let after = Incident {
-					invites_until: incident_choice(
-						before.invites_until,
-						self.invites,
-						self.change_invite_expiry,
-						now,
-						until,
-					),
-					dms_until: incident_choice(
-						before.dms_until,
-						self.dms,
-						self.change_dm_expiry,
-						now,
-						until,
-					),
-				};
-				if after != active_incident(before, now) {
-					self.confirmation = Some(Confirmation::Incident { before, after });
-				}
 			}
-			ui.horizontal_wrapped(|ui| {
-				if before.invites_until.is_some_and(|v| v > now)
-					&& design::button(
+			design::card_divider(ui);
+			ui.add_enabled_ui(available && !state.server_admin.needs_refresh, |ui| {
+				let invites_active = before.invites_until.is_some_and(|at| at > now);
+				let dms_active = before.dms_until.is_some_and(|at| at > now);
+				let mut invites = self.invites.unwrap_or(invites_active);
+				let mut dms = self.dms.unwrap_or(dms_active);
+				if design::switch(
+					ui,
+					"server-access-pause-invitations",
+					Some("server-access-pause-invites-desc"),
+					&mut invites,
+				)
+				.changed()
+				{
+					self.invites = (invites != invites_active).then_some(invites);
+					self.change_invite_expiry = false;
+				}
+				if design::switch(
+					ui,
+					"server-access-pause-dms",
+					Some("server-access-pause-dms-desc"),
+					&mut dms,
+				)
+				.changed()
+				{
+					self.dms = (dms != dms_active).then_some(dms);
+					self.change_dm_expiry = false;
+				}
+				if invites && invites_active {
+					design::switch(
 						ui,
-						"server-access-resume-invitations-now",
-						design::ButtonKind::Outline,
+						"safety-change-invite-expiry",
+						None,
+						&mut self.change_invite_expiry,
+					);
+				}
+				if dms && dms_active {
+					design::switch(
+						ui,
+						"safety-change-dm-expiry",
+						None,
+						&mut self.change_dm_expiry,
+					);
+				}
+				design::card_divider(ui);
+				design::row(
+					ui,
+					"server-access-safety-pause-duration",
+					Some("safety-duration-scope"),
+					|ui| {
+						egui::ComboBox::from_id_salt("incident-duration")
+							.width(design::CONTROL_DROPDOWN_WIDTH.min(ui.available_width()))
+							.selected_text(duration(self.duration))
+							.show_ui(ui, |ui| {
+								for seconds in [900, 3600, 14400, 86400] {
+									ui.selectable_value(
+										&mut self.duration,
+										seconds,
+										duration(seconds),
+									);
+								}
+							});
+					},
+				);
+				ui.add_space(10.0);
+				ui.horizontal_wrapped(|ui| {
+					if design::button(
+						ui,
+						"server-access-apply-security-actions",
+						design::ButtonKind::Primary,
 					)
 					.clicked()
-				{
-					self.confirmation = Some(Confirmation::Incident {
-						before,
-						after: resume_incident(before, true, false, now),
-					});
-				}
-				if before.dms_until.is_some_and(|v| v > now)
-					&& design::button(
-						ui,
-						"server-access-resume-dms-now",
-						design::ButtonKind::Outline,
-					)
-					.clicked()
-				{
-					self.confirmation = Some(Confirmation::Incident {
-						before,
-						after: resume_incident(before, false, true, now),
-					});
-				}
-				if before.active(now)
-					&& design::button(
-						ui,
-						"server-access-resume-both-now",
-						design::ButtonKind::Outline,
-					)
-					.clicked()
-				{
-					self.confirmation = Some(Confirmation::Incident {
-						before,
-						after: Incident::default(),
-					});
-				}
+					{
+						let until = now + i128::from(self.duration) * 1_000_000_000;
+						let after = Incident {
+							invites_until: incident_choice(
+								before.invites_until,
+								self.invites,
+								self.change_invite_expiry,
+								now,
+								until,
+							),
+							dms_until: incident_choice(
+								before.dms_until,
+								self.dms,
+								self.change_dm_expiry,
+								now,
+								until,
+							),
+						};
+						if after != active_incident(before, now) {
+							self.confirmation = Some(Confirmation::Incident { before, after });
+						}
+					}
+					if before.invites_until.is_some_and(|v| v > now)
+						&& design::button(
+							ui,
+							"server-access-resume-invitations-now",
+							design::ButtonKind::Outline,
+						)
+						.clicked()
+					{
+						self.confirmation = Some(Confirmation::Incident {
+							before,
+							after: resume_incident(before, true, false, now),
+						});
+					}
+					if before.dms_until.is_some_and(|v| v > now)
+						&& design::button(
+							ui,
+							"server-access-resume-dms-now",
+							design::ButtonKind::Outline,
+						)
+						.clicked()
+					{
+						self.confirmation = Some(Confirmation::Incident {
+							before,
+							after: resume_incident(before, false, true, now),
+						});
+					}
+					if before.active(now)
+						&& design::button(
+							ui,
+							"server-access-resume-both-now",
+							design::ButtonKind::Outline,
+						)
+						.clicked()
+					{
+						self.confirmation = Some(Confirmation::Incident {
+							before,
+							after: Incident::default(),
+						});
+					}
+				});
 			});
 		});
-		ui.separator();
-		ui.strong(crate::i18n::translate(
-			"server-access-moderator-verification",
-		));
-		ui.label(crate::i18n::translate(if settings.mfa_level == 1 {
-			"server-access-mfa-required-desc"
-		} else {
-			"server-access-mfa-not-required-desc"
-		}));
-		if state.owns_guild(guild) {
-			if ui
-				.add_enabled_ui(available && !state.server_admin.needs_refresh, |ui| {
-					design::button(
-						ui,
-						if settings.mfa_level == 1 {
-							"server-access-remove-mfa"
-						} else {
-							"server-access-require-mfa"
-						},
-						if settings.mfa_level == 1 {
-							design::ButtonKind::Danger
-						} else {
-							design::ButtonKind::Outline
-						},
-					)
-				})
-				.inner
-				.clicked()
-			{
-				self.confirmation = Some(Confirmation::Mfa {
-					before: settings.mfa_level,
-					after: 1 - settings.mfa_level,
+		ui.add_space(16.0);
+		design::card(ui, |ui| {
+			ui.horizontal(|ui| {
+				ui.label(design::row_title(
+					ui,
+					crate::i18n::translate("server-access-moderator-verification"),
+				));
+				ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+					if settings.mfa_level == 1 {
+						design::status_pill(
+							ui,
+							"server-access-status-required",
+							design::StatusTone::Success,
+						);
+					} else {
+						design::status_pill(
+							ui,
+							"server-access-status-not-required",
+							design::StatusTone::Neutral,
+						);
+					}
 				});
+			});
+			ui.add_space(4.0);
+			ui.add(
+				egui::Label::new(
+					egui::RichText::new(crate::i18n::translate(if settings.mfa_level == 1 {
+						"server-access-mfa-required-desc"
+					} else {
+						"server-access-mfa-not-required-desc"
+					}))
+					.size(design::FONT_BODY)
+					.color(design::palette(ui).muted),
+				)
+				.wrap(),
+			);
+			ui.add_space(8.0);
+			if state.owns_guild(guild) {
+				if design::button_enabled(
+					ui,
+					available && !state.server_admin.needs_refresh,
+					if settings.mfa_level == 1 {
+						"server-access-remove-mfa"
+					} else {
+						"server-access-require-mfa"
+					},
+					if settings.mfa_level == 1 {
+						design::ButtonKind::Danger
+					} else {
+						design::ButtonKind::Outline
+					},
+				)
+				.clicked()
+				{
+					self.confirmation = Some(Confirmation::Mfa {
+						before: settings.mfa_level,
+						after: 1 - settings.mfa_level,
+					});
+				}
+			} else {
+				design::hint(ui, "server-access-owner-only-mfa");
 			}
-		} else {
-			ui.weak(crate::i18n::translate("server-access-owner-only-mfa"));
-		}
+		});
 		let _ = action;
 	}
 	fn access(
@@ -704,6 +886,10 @@ impl AccessUi {
 		available: bool,
 		action: &mut Option<Action>,
 	) {
+		let community_heading = crate::server_settings::sentence_case(&crate::i18n::translate(
+			"server-settings-section-community",
+		));
+		design::section(ui, &community_heading, None);
 		let Some(settings) = state
 			.server_admin
 			.access
@@ -711,6 +897,24 @@ impl AccessUi {
 			.as_ref()
 			.filter(|v| v.guild == guild)
 		else {
+			design::card(ui, |ui| {
+				if state.server_admin.pending {
+					design::skeleton_rows(ui, 4, 48.0, false);
+				} else if action.is_none() {
+					ui.weak(crate::i18n::translate("server-access-action-unavailable"));
+					ui.add_space(8.0);
+					if design::button_enabled(
+						ui,
+						available,
+						"server-access-reload",
+						design::ButtonKind::Outline,
+					)
+					.clicked()
+					{
+						*action = Some(Action::Settings);
+					}
+				}
+			});
 			return;
 		};
 		if self.baseline.is_none() || self.draft == self.baseline {
@@ -722,6 +926,7 @@ impl AccessUi {
 		let conflicted = settings.configuration != before;
 		if conflicted {
 			dialog::notice(ui, dialog::Level::Warning, "server-access-conflict-notice");
+			ui.add_space(6.0);
 			ui.add_enabled_ui(available && !state.server_admin.needs_refresh, |ui| {
 				ui.horizontal_wrapped(|ui| {
 					if design::button(
@@ -747,88 +952,97 @@ impl AccessUi {
 					}
 				});
 			});
+			ui.add_space(10.0);
 		}
-		ui.add_enabled_ui(available && !state.server_admin.needs_refresh, |ui| {
-			design::switch(
-				ui,
-				"server-access-enable-community",
-				None,
-				&mut after.community,
-			);
-			channel_picker(
-				ui,
-				state,
-				guild,
-				"server-access-rules-channel",
-				&mut after.rules,
-			);
-			channel_picker(
-				ui,
-				state,
-				guild,
-				"server-access-updates-channel",
-				&mut after.updates,
-			);
-			channel_picker(
-				ui,
-				state,
-				guild,
-				"server-access-alerts-channel",
-				&mut after.alerts,
-			);
+		let prerequisites =
+			!after.community || settings.verification_level >= 1 && settings.content_filter == 2;
+		design::card(ui, |ui| {
+			ui.add_enabled_ui(available && !state.server_admin.needs_refresh, |ui| {
+				design::switch(
+					ui,
+					"server-access-enable-community",
+					Some("server-access-community-desc"),
+					&mut after.community,
+				);
+				design::card_divider(ui);
+				channel_picker(
+					ui,
+					state,
+					guild,
+					"server-access-rules-channel",
+					"server-access-rules-desc",
+					&mut after.rules,
+				);
+				ui.add_space(6.0);
+				channel_picker(
+					ui,
+					state,
+					guild,
+					"server-access-updates-channel",
+					"server-access-updates-desc",
+					&mut after.updates,
+				);
+				ui.add_space(6.0);
+				channel_picker(
+					ui,
+					state,
+					guild,
+					"server-access-alerts-channel",
+					"server-access-safety-alerts-desc",
+					&mut after.alerts,
+				);
+			});
+			if !prerequisites {
+				design::card_divider(ui);
+				dialog::notice(
+					ui,
+					dialog::Level::Warning,
+					"server-access-community-prerequisites",
+				);
+				ui.add_space(8.0);
+				if design::button_enabled(
+					ui,
+					available,
+					"access-fix-prerequisites",
+					design::ButtonKind::Outline,
+				)
+				.clicked()
+				{
+					self.open_safety_requirements = true;
+				}
+			}
 		});
 		// Conflict choices above replace the draft; do not overwrite that choice
 		// with this frame's old values.
 		if self.baseline == Some(before) {
 			self.draft = Some(after);
 		}
-		let prerequisites =
-			!after.community || settings.verification_level >= 1 && settings.content_filter == 2;
-		if !prerequisites {
-			ui.colored_label(
-				design::palette(ui).danger,
-				crate::i18n::translate("server-access-community-prerequisites"),
-			);
-			if ui
-				.add_enabled_ui(available, |ui| {
-					design::button(ui, "access-fix-prerequisites", design::ButtonKind::Outline)
-				})
-				.inner
-				.clicked()
-			{
-				self.open_safety_requirements = true;
-			}
-		}
 		if before != after {
+			ui.add_space(10.0);
 			ui.horizontal_wrapped(|ui| {
-				if ui
-					.add_enabled_ui(
-						available
-							&& !state.server_admin.needs_refresh
-							&& !conflicted && after.valid()
-							&& prerequisites && state.server_admin_action_allowed(
-							guild,
-							&server_admin::Action::Access(Action::Configure { before, after }),
-						),
-						|ui| {
-							design::button(
-								ui,
-								"server-access-save-changes",
-								design::ButtonKind::Primary,
-							)
-						},
-					)
-					.inner
-					.clicked()
+				if design::button_enabled(
+					ui,
+					available
+						&& !state.server_admin.needs_refresh
+						&& !conflicted && after.valid()
+						&& prerequisites && state.server_admin_action_allowed(
+						guild,
+						&server_admin::Action::Access(Action::Configure { before, after }),
+					),
+					"server-access-save-changes",
+					design::ButtonKind::Primary,
+				)
+				.clicked()
 				{
 					*action = Some(Action::Configure { before, after });
 				}
-				if ui
-					.add_enabled_ui(available, |ui| {
-						design::button(ui, "server-access-reset", design::ButtonKind::Neutral)
-					})
-					.inner
-					.clicked()
+				if design::button_enabled(
+					ui,
+					available,
+					"server-access-reset",
+					design::ButtonKind::Neutral,
+				)
+				.clicked()
 				{
 					self.draft = Some(before);
 				}
@@ -837,74 +1051,85 @@ impl AccessUi {
 		if !state.owns_guild(guild) {
 			return;
 		}
-		ui.separator();
-		ui.heading(crate::i18n::translate("server-access-transfer-heading"));
-		ui.weak(crate::i18n::translate("server-access-transfer-warning"));
-		ui.add_enabled_ui(available && !state.server_admin.needs_refresh, |ui| {
-			ui.horizontal_wrapped(|ui| {
-				ui.label(crate::i18n::translate("server-access-new-owner-id"));
-				ui.add(
-					egui::TextEdit::singleline(&mut self.recipient)
-						.char_limit(20)
-						.desired_width(190.0),
-				);
-				if ui
-					.add_enabled_ui(self.recipient.parse::<Id>().is_ok(), |ui| {
-						design::button(
-							ui,
-							"server-access-verify-member",
-							design::ButtonKind::Outline,
-						)
-					})
-					.inner
+		ui.add_space(24.0);
+		design::section(ui, "server-access-transfer-heading", None);
+		design::card(ui, |ui| {
+			dialog::notice(ui, dialog::Level::Warning, "server-access-transfer-warning");
+			ui.add_space(10.0);
+			ui.add_enabled_ui(available && !state.server_admin.needs_refresh, |ui| {
+				dialog::label(ui, "server-access-new-owner-id");
+				ui.horizontal_wrapped(|ui| {
+					ui.spacing_mut().item_spacing.x = 8.0;
+					design::input_width(
+						ui,
+						egui::TextEdit::singleline(&mut self.recipient)
+							.char_limit(20)
+							.hint_text(crate::i18n::translate("moderation-user-id-placeholder")),
+						design::CONTROL_DROPDOWN_WIDTH,
+					);
+					if design::button_enabled(
+						ui,
+						self.recipient.parse::<Id>().is_ok(),
+						"server-access-verify-member",
+						design::ButtonKind::Outline,
+					)
 					.clicked()
+					{
+						*action = self.recipient.parse().ok().map(Action::Recipient);
+					}
+				});
+				if let Some(members) = &state.server_admin.members {
+					ui.add_space(8.0);
+					design::row(ui, "server-access-choose-loaded-member", None, |ui| {
+						egui::ComboBox::from_id_salt("owner-member")
+							.width(design::CONTROL_DROPDOWN_WIDTH.min(ui.available_width()))
+							.selected_text(crate::i18n::translate(
+								"server-access-choose-loaded-member",
+							))
+							.show_ui(ui, |ui| {
+								for member in &members.items {
+									if member.user.id != settings.owner
+										&& member.user.kind == model::AccountKind::Human
+										&& ui.selectable_label(false, &member.user.name).clicked()
+									{
+										self.recipient = member.user.id.to_string();
+										*action = Some(Action::Recipient(member.user.id));
+									}
+								}
+							});
+					});
+				}
+				if let Some(member) = state
+					.server_admin
+					.access
+					.recipient
+					.as_ref()
+					.filter(|v| self.recipient.parse::<Id>() == Ok(v.user.id))
 				{
-					*action = self.recipient.parse().ok().map(Action::Recipient);
+					design::card_divider(ui);
+					ui.strong(crate::i18n::translate_args(
+						"server-access-verified-member",
+						&[("name", &member.user.name)],
+					));
+					if let Some(username) = &member.user.username {
+						ui.weak(format!("@{username}"));
+					}
+					ui.add_space(8.0);
+					if design::button(
+						ui,
+						"server-access-transfer-action",
+						design::ButtonKind::Danger,
+					)
+					.clicked()
+					{
+						self.transfer_name.clear();
+						self.confirmation = Some(Confirmation::Transfer {
+							owner: settings.owner,
+							recipient: member.user.id,
+						});
+					}
 				}
 			});
-			if let Some(members) = &state.server_admin.members {
-				egui::ComboBox::from_id_salt("owner-member")
-					.selected_text(crate::i18n::translate("server-access-choose-loaded-member"))
-					.show_ui(ui, |ui| {
-						for member in &members.items {
-							if member.user.id != settings.owner
-								&& member.user.kind == model::AccountKind::Human
-								&& ui.selectable_label(false, &member.user.name).clicked()
-							{
-								self.recipient = member.user.id.to_string();
-								*action = Some(Action::Recipient(member.user.id));
-							}
-						}
-					});
-			}
-			if let Some(member) = state
-				.server_admin
-				.access
-				.recipient
-				.as_ref()
-				.filter(|v| self.recipient.parse::<Id>() == Ok(v.user.id))
-			{
-				ui.strong(crate::i18n::translate_args(
-					"server-access-verified-member",
-					&[("name", &member.user.name)],
-				));
-				if let Some(username) = &member.user.username {
-					ui.weak(format!("@{username}"));
-				}
-				if design::button(
-					ui,
-					"server-access-transfer-action",
-					design::ButtonKind::Danger,
-				)
-				.clicked()
-				{
-					self.transfer_name.clear();
-					self.confirmation = Some(Confirmation::Transfer {
-						owner: settings.owner,
-						recipient: member.user.id,
-					});
-				}
-			}
 		});
 	}
 	fn confirm(
@@ -1015,7 +1240,10 @@ impl AccessUi {
 					));
 					dialog::hint(ui, "access-confirm-transfer-impact");
 					ui.label(crate::i18n::translate("server-access-confirm-type-name"));
-					ui.add(egui::TextEdit::singleline(&mut self.transfer_name).char_limit(100));
+					dialog::input(
+						ui,
+						egui::TextEdit::singleline(&mut self.transfer_name).char_limit(100),
+					);
 				}
 			});
 			body.footer(|ui| {
@@ -1276,29 +1504,42 @@ fn channel_picker(
 	state: &State,
 	guild: Id,
 	label_key: &str,
+	desc_key: &str,
 	selected: &mut Option<Id>,
 ) {
-	let name = selected
-		.and_then(|id| state.channel(id))
-		.map(|c| format!("#{}", c.name))
-		.unwrap_or_else(|| {
-			crate::i18n::translate(if selected.is_some() {
-				"server-access-unavailable-channel"
-			} else {
-				"server-access-none"
-			})
-		});
-	ui.label(crate::i18n::translate(label_key));
-	egui::ComboBox::from_id_salt(("access-channel", label_key))
-		.selected_text(name)
-		.show_ui(ui, |ui| {
-			ui.selectable_value(selected, None, crate::i18n::translate("server-access-none"));
-			for channel in state.channels.iter().filter(|c| {
-				c.guild == Some(guild) && matches!(c.kind, 0 | 5) && state.can_view(c.id)
-			}) {
-				ui.selectable_value(selected, Some(channel.id), format!("#{}", channel.name));
-			}
-		});
+	let muted = design::palette(ui).muted;
+	let current = selected.and_then(|id| state.channel(id));
+	let name = current.map(|c| c.name.clone()).unwrap_or_else(|| {
+		crate::i18n::translate(if selected.is_some() {
+			"server-access-unavailable-channel"
+		} else {
+			"server-access-none"
+		})
+	});
+	let mut label = egui::Atoms::new(name);
+	if let Some(channel) = current {
+		label.push_left(icons::atom(icons::channel(channel.kind), 16.0, muted));
+	}
+	design::row(ui, label_key, Some(desc_key), |ui| {
+		egui::ComboBox::from_id_salt(("access-channel", label_key))
+			.width(design::CONTROL_DROPDOWN_WIDTH.min(ui.available_width()))
+			.selected_text(label)
+			.show_ui(ui, |ui| {
+				ui.selectable_value(selected, None, crate::i18n::translate("server-access-none"));
+				for channel in state.channels.iter().filter(|c| {
+					c.guild == Some(guild) && matches!(c.kind, 0 | 5) && state.can_view(c.id)
+				}) {
+					ui.selectable_value(
+						selected,
+						Some(channel.id),
+						(
+							icons::atom(icons::channel(channel.kind), 16.0, muted),
+							channel.name.as_str(),
+						),
+					);
+				}
+			});
+	});
 }
 fn date(at: Option<i128>) -> String {
 	at.and_then(|at| i64::try_from(at / 1_000_000_000).ok())

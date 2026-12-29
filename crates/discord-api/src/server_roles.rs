@@ -16,8 +16,9 @@ impl DiscordApi {
 				members_wire::MAX_WIRE,
 			)
 			.await?;
-		let mut catalog = wire::catalog(&bytes, guild)
-			.map_err(|_| Failure::ProtocolAt("Role catalog is unavailable or unsupported"))?;
+		let mut catalog = wire::catalog(&bytes, guild).map_err(|_| {
+			Failure::ProtocolAt("Could not load server roles. Try again in a moment.")
+		})?;
 		match self
 			.request_limited(
 				Method::GET,
@@ -64,7 +65,7 @@ impl DiscordApi {
 				.await?;
 			let metadata = self.admin_metadata(guild).await?;
 			let page = members_wire::members(&bytes, guild, metadata).map_err(|_| {
-				Failure::ProtocolAt("Role member search is unavailable or still indexing")
+				Failure::ProtocolAt("Could not load role members right now. Try again in a moment.")
 			})?;
 			if role.is_some_and(|role| {
 				role != guild

@@ -207,8 +207,8 @@ fn ordinary_members_open_notification_settings_from_header_and_rail() {
 			h.click("Synthetic server");
 		}
 		let text = h.settle();
-		assert!(!text.iter().any(|(text, _)| text == "Server Settings"));
-		h.click("Notification Settings");
+		assert!(!text.iter().any(|(text, _)| text == "Server settings"));
+		h.click("Notification settings");
 		assert!(h.shown());
 		assert_eq!(h.view.guild, Some(Id(10)));
 		assert!(
@@ -342,12 +342,12 @@ fn ordinary_member_can_choose_a_timed_mute_without_changing_other_fields() {
 			h.state.server_notification_settings(Id(10)).muted,
 			Some(true)
 		);
-		h.click("Until I Turn It Back On");
+		h.click("Until I turn it back on");
 		if keyboard {
 			h.key(egui::Key::ArrowDown);
 			h.key(egui::Key::Enter);
 		} else {
-			h.click("For 15 Minutes");
+			h.click("For 15 minutes");
 		}
 		assert!(!egui::Popup::is_any_open(&h.ctx));
 		let request = h.write();
@@ -391,11 +391,11 @@ fn quick_server_mute_requires_a_known_baseline_and_offers_an_explicit_refresh() 
 			assert!(h.state.can_update_server_notifications(Id(10)));
 			assert_eq!(h.state.server_notification_settings(Id(10)).muted, None);
 			h.open_menu();
-			h.click("Mute Server");
+			h.click("Mute server");
 			assert!(
 				!h.settle()
 					.iter()
-					.any(|(label, _)| label == "For 15 Minutes"),
+					.any(|(label, _)| label == "For 15 minutes"),
 				"unloaded preferences must not offer an action the queue rejects"
 			);
 			assert!(h.commands.is_empty());
@@ -435,8 +435,8 @@ fn quick_server_mute_queues_a_sparse_save_for_an_ordinary_member() {
 					.unwrap();
 			}
 			h.open_menu();
-			h.click("Mute Server");
-			h.click("For 15 Minutes");
+			h.click("Mute server");
+			h.click("For 15 minutes");
 			assert!(h.commands.is_empty());
 			assert_eq!(
 				h.state.server_notification_settings(Id(10)).muted,
@@ -487,11 +487,11 @@ fn quick_server_mute_keeps_refresh_loading_and_failure_visible() {
 	});
 	h.open_menu();
 	assert!(h.settle().iter().any(|(label, _)| label == "Not confirmed"));
-	h.click("Mute Server");
+	h.click("Mute server");
 	assert!(
 		!h.settle()
 			.iter()
-			.any(|(label, _)| label == "For 15 Minutes")
+			.any(|(label, _)| label == "For 15 minutes")
 	);
 	h.open_menu();
 	h.click("Refresh");
@@ -509,8 +509,8 @@ fn quick_server_mute_rechecks_connection_and_account_before_the_click_finishes()
 		h.state.auth = client_core::auth::AuthState::Authenticated;
 		h.state.gateway_connected = true;
 		h.open_menu();
-		h.click("Mute Server");
-		let point = h.point("For 15 Minutes");
+		h.click("Mute server");
+		let point = h.point("For 15 minutes");
 		h.frame(vec![
 			egui::Event::PointerMoved(point),
 			egui::Event::PointerButton {
@@ -611,7 +611,7 @@ fn narrow_notification_dialog_keeps_close_visible_and_scrolls_controls() {
 		let mut h = Harness::new(320.0, 550.0, light);
 		h.open();
 		let screen = Rect::from_min_size(Pos2::ZERO, h.size);
-		for label in ["Notification Settings", "Use server default", "Close"] {
+		for label in ["Notification settings", "Use server default", "Close"] {
 			assert!(
 				screen.contains(h.point(label)),
 				"{label} must stay in the viewport"

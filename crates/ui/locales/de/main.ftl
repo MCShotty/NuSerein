@@ -1419,7 +1419,7 @@ guild-folders-server-folders-move-up = Bewegen Sie sich nach oben
 # Context: server_folders
 guild-folders-server-folders-name-this-folder-and-pick-the-colour-shown-on-the = Benennen Sie diesen Ordner und wählen Sie die Farbe aus, die auf der Serverschiene angezeigt wird.
 # Context: server_folders
-guild-folders-server-folders-refresh-folders-from-discord = Ordner von Discord aktualisieren
+guild-folders-server-folders-refresh-folders-from-discord = Ordner aktualisieren
 # Context: server_folders
 guild-folders-server-folders-retry = Wiederholen
 # Context: server_folders
@@ -4583,7 +4583,7 @@ server-settings-page-safety = Sicherheitseinstellungen
 
 server-settings-nav-title = Servereinstellungen
 
-server-settings-safety-subtitle = Legen Sie fest, wer auf diesem Server schreiben darf und welche Medien Discord auf explizite Inhalte prüft.
+server-settings-safety-subtitle = Schützen Sie Ihren Server mit Sicherheitsmaßnahmen, Verifizierungsregeln und Inhaltsfiltern.
 
 server-settings-safety-community-note = Community-Server benötigen mindestens die Verifizierungsstufe Niedrig und müssen Medien aller Mitglieder prüfen.
 
@@ -5205,7 +5205,7 @@ attachments-viewer-previous = Zurück
 attachments-viewer-next = Weiter
 video-provider-fullscreen = Vollbild
 video-provider-exit-fullscreen = Beenden Sie den Vollbildmodus
-conversation-unsupported-type = Nicht unterstützter Nachrichtentyp { $kind } · Vorschau nicht verfügbar
+conversation-unsupported-type = Nicht unterstützte Nachricht · Vorschau nicht verfügbar
 conversation-poll-unavailable = Umfrage · Vorschau nicht verfügbar
 conversation-sticker-unavailable = Aufkleber · Vorschau nicht verfügbar
 conversation-components-unavailable = Komponenten · Vorschau nicht verfügbar
@@ -5567,9 +5567,9 @@ voice-fullscreen-exit-hint = Vollbild beenden (Esc)
 
 # Explicit background refresh.
 force-sync-settings-title = Discord-Daten synchronisieren
-force-sync-title = Synchronisierung erzwingen
+force-sync-title = Discord-Daten synchronisieren
 force-sync-account = Gesamtes Konto synchronisieren
-force-sync-server = Diesen Server synchronisieren
+force-sync-server = Serverdaten synchronisieren
 force-sync-view-progress = Fortschritt anzeigen
 force-sync-scope-account = Gesamtes Konto
 force-sync-scope-server = Ausgewählter Server

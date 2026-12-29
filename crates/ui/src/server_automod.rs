@@ -221,7 +221,10 @@ impl AutoModUi {
 					match effect.kind {
 						1 => {
 							ui.label(i18n::translate("automod-block-explanation"));
-							ui.add(egui::TextEdit::singleline(&mut effect.message).char_limit(150));
+							design::input(
+								ui,
+								egui::TextEdit::singleline(&mut effect.message).char_limit(150),
+							);
 						}
 						2 => {
 							egui::ComboBox::from_id_salt("automod-alert-channel")
@@ -279,11 +282,15 @@ impl AutoModUi {
 				}
 				ui.separator();
 				ui.collapsing(i18n::translate("automod-exempt-roles"), |ui| {
-					ui.add(
-						egui::TextEdit::singleline(&mut draft.role_search)
-							.hint_text(i18n::translate("automod-search-roles"))
-							.char_limit(100),
+					design::search_input(
+						ui,
+						"automod-role-search",
+						&mut draft.role_search,
+						"automod-search-roles",
 					);
+					if draft.role_search.chars().count() > 100 {
+						draft.role_search = draft.role_search.chars().take(100).collect();
+					}
 					let query = draft.role_search.trim().to_lowercase();
 					if let Some(roles) = state
 						.permissions
@@ -326,11 +333,15 @@ impl AutoModUi {
 					}
 				});
 				ui.collapsing(i18n::translate("automod-exempt-channels"), |ui| {
-					ui.add(
-						egui::TextEdit::singleline(&mut draft.channel_search)
-							.hint_text(i18n::translate("automod-search-channels"))
-							.char_limit(100),
+					design::search_input(
+						ui,
+						"automod-channel-search",
+						&mut draft.channel_search,
+						"automod-search-channels",
 					);
+					if draft.channel_search.chars().count() > 100 {
+						draft.channel_search = draft.channel_search.chars().take(100).collect();
+					}
 					let query = draft.channel_search.trim().to_lowercase();
 					let mut found = false;
 					for channel in state.channels.iter().filter(|row| {
@@ -382,12 +393,13 @@ impl AutoModUi {
 				if let Some(changes) = draft
 					.settings()
 					.and_then(|after| latest.settings.reapply(&draft.before, &after))
-					&& ui
-						.add_enabled(
-							available,
-							egui::Button::new(i18n::translate("automod-reapply")),
-						)
-						.clicked()
+					&& design::button_enabled(
+						ui,
+						available,
+						"automod-reapply",
+						design::ButtonKind::Outline,
+					)
+					.clicked()
 				{
 					let reason = std::mem::take(&mut draft.reason);
 					*draft = Draft::new(Some(id), changes);
@@ -418,19 +430,19 @@ impl AutoModUi {
 				});
 			let mut cancel = false;
 			ui.horizontal(|ui| {
-				if ui
-					.add_enabled(can_save, egui::Button::new(i18n::translate("automod-save")))
+				if design::button_enabled(ui, can_save, "automod-save", design::ButtonKind::Primary)
 					.clicked()
 				{
 					action = request;
 					self.submitted = true;
 				}
-				cancel = ui
-					.add_enabled(
-						!state.server_admin.pending,
-						egui::Button::new(i18n::translate("automod-cancel")),
-					)
-					.clicked();
+				cancel = design::button_enabled(
+					ui,
+					!state.server_admin.pending,
+					"automod-cancel",
+					design::ButtonKind::Outline,
+				)
+				.clicked();
 			});
 			if !can_save && available {
 				ui.weak(i18n::translate("automod-invalid"));
@@ -440,12 +452,13 @@ impl AutoModUi {
 			}
 		} else {
 			ui.horizontal(|ui| {
-				if ui
-					.add_enabled(
-						available && !state.server_admin.needs_refresh,
-						egui::Button::new(i18n::translate("automod-create")),
-					)
-					.clicked()
+				if design::button_enabled(
+					ui,
+					available && !state.server_admin.needs_refresh,
+					"automod-create",
+					design::ButtonKind::Primary,
+				)
+				.clicked()
 				{
 					self.draft = Some(Draft::new(None, Settings::default()));
 				}
@@ -500,21 +513,23 @@ impl AutoModUi {
 							});
 						});
 						ui.horizontal(|ui| {
-							if ui
-								.add_enabled(
-									available,
-									egui::Button::new(i18n::translate("automod-edit")),
-								)
-								.clicked()
+							if design::button_enabled(
+								ui,
+								available,
+								"automod-edit",
+								design::ButtonKind::Outline,
+							)
+							.clicked()
 							{
 								edit = Some(Draft::new(Some(rule.id), rule.settings.clone()));
 							}
-							if ui
-								.add_enabled(
-									available,
-									egui::Button::new(i18n::translate("automod-delete")),
-								)
-								.clicked()
+							if design::button_enabled(
+								ui,
+								available,
+								"automod-delete",
+								design::ButtonKind::Danger,
+							)
+							.clicked()
 							{
 								self.begin_delete(rule.id);
 							}
@@ -589,7 +604,7 @@ impl AutoModUi {
 }
 pub(super) fn reason(ui: &mut egui::Ui, value: &mut String) {
 	ui.label(i18n::translate("moderation-reason"));
-	ui.add(egui::TextEdit::singleline(value).char_limit(512));
+	design::input(ui, egui::TextEdit::singleline(value).char_limit(512));
 }
 fn trigger_name(kind: u8) -> String {
 	i18n::translate(match kind {

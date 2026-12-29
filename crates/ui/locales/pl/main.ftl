@@ -1419,7 +1419,7 @@ guild-folders-server-folders-move-up = Podnieść
 # Context: server_folders
 guild-folders-server-folders-name-this-folder-and-pick-the-colour-shown-on-the = Nazwij ten folder i wybierz kolor pokazany na szynie serwera.
 # Context: server_folders
-guild-folders-server-folders-refresh-folders-from-discord = Odśwież foldery z Discorda
+guild-folders-server-folders-refresh-folders-from-discord = Odśwież foldery
 # Context: server_folders
 guild-folders-server-folders-retry = Spróbować ponownie
 # Context: server_folders
@@ -4584,7 +4584,7 @@ server-settings-page-safety = Konfiguracja bezpieczeństwa
 
 server-settings-nav-title = Ustawienia serwera
 
-server-settings-safety-subtitle = Zdecyduj, kto może pisać na tym serwerze i które multimedia Discord skanuje pod kątem treści dla dorosłych.
+server-settings-safety-subtitle = Chroń swój serwer za pomocą działań awaryjnych, zasad weryfikacji i filtrów treści.
 
 server-settings-safety-community-note = Serwery społeczności wymagają co najmniej niskiego poziomu weryfikacji i skanowania multimediów od wszystkich członków.
 
@@ -5203,7 +5203,7 @@ attachments-viewer-previous = Poprzedni
 attachments-viewer-next = Dalej
 video-provider-fullscreen = Pełny ekran
 video-provider-exit-fullscreen = Wyjdź z pełnego ekranu
-conversation-unsupported-type = Nieobsługiwany typ wiadomości { $kind } · Podgląd niedostępny
+conversation-unsupported-type = Nieobsługiwana wiadomość · Podgląd niedostępny
 conversation-poll-unavailable = Sonda · Podgląd niedostępny
 conversation-sticker-unavailable = Naklejka · Podgląd niedostępny
 conversation-components-unavailable = Komponenty · Podgląd niedostępny
@@ -5565,9 +5565,9 @@ voice-fullscreen-exit-hint = Zamknij pełny ekran (Esc)
 
 # Explicit background refresh.
 force-sync-settings-title = Synchronizacja danych Discorda
-force-sync-title = Wymuś synchronizację
+force-sync-title = Synchronizuj dane Discorda
 force-sync-account = Synchronizuj całe konto
-force-sync-server = Synchronizuj ten serwer
+force-sync-server = Synchronizuj dane serwera
 force-sync-view-progress = Pokaż postęp
 force-sync-scope-account = Całe konto
 force-sync-scope-server = Wybrany serwer

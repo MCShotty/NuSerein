@@ -1118,7 +1118,10 @@ fn more_menu(
 		.and_then(|channel| channel.guild)
 		.filter(|guild| state.can_open_mod_view(*guild))
 		&& ui
-			.add_enabled(enabled, egui::Button::new("Open Mod View"))
+			.add_enabled(
+				enabled,
+				egui::Button::new(crate::i18n::translate("user-menu-contents-open-mod-view")),
+			)
 			.clicked()
 	{
 		action = Some(Action::Menu(crate::user_menu::Action::ModView {
@@ -1142,12 +1145,12 @@ fn more_menu(
 	if ui
 		.add_enabled(
 			enabled && friend,
-			egui::Button::new(crate::i18n::translate_if_key(
-				&(if state.friend_nickname(user.id).is_some() {
-					crate::i18n::translate("profiles-more-menu-edit-friend-nickname")
+			egui::Button::new(crate::i18n::translate(
+				if state.friend_nickname(user.id).is_some() {
+					"profiles-more-menu-edit-friend-nickname"
 				} else {
-					crate::i18n::translate("profiles-more-menu-add-friend-nickname")
-				}),
+					"profiles-more-menu-add-friend-nickname"
+				},
 			)),
 		)
 		.on_disabled_hover_text(crate::i18n::translate(
@@ -1166,13 +1169,11 @@ fn more_menu(
 		if ui
 			.add_enabled(
 				enabled,
-				egui::Button::new(crate::i18n::translate_if_key(
-					&(if muted {
-						crate::i18n::translate("profiles-more-menu-unmute")
-					} else {
-						crate::i18n::translate("profiles-more-menu-mute")
-					}),
-				)),
+				egui::Button::new(crate::i18n::translate(if muted {
+					"profiles-more-menu-unmute"
+				} else {
+					"profiles-more-menu-mute"
+				})),
 			)
 			.on_hover_text(crate::i18n::translate(
 				"profiles-more-menu-mute-this-direct-message-s-notifications-until-you-unmute-it",
@@ -1214,13 +1215,11 @@ fn more_menu(
 		.add_enabled(
 			enabled,
 			egui::Button::new(
-				RichText::new(crate::i18n::translate_if_key(
-					&(if blocked {
-						crate::i18n::translate("profiles-more-menu-unblock")
-					} else {
-						crate::i18n::translate("profiles-more-menu-block")
-					}),
-				))
+				RichText::new(crate::i18n::translate(if blocked {
+					"profiles-more-menu-unblock"
+				} else {
+					"profiles-more-menu-block"
+				}))
 				.color(colors.danger),
 			),
 		)
@@ -2348,9 +2347,7 @@ fn creation_date(id: Id) -> Option<String> {
 	local_date(((id.0 >> 22) + 1_420_070_400_000) as i64 / 1000)
 }
 fn local_date(seconds: i64) -> Option<String> {
-	time::OffsetDateTime::from_unix_timestamp(seconds)
-		.ok()
-		.map(|date| crate::local_time::local(date).date().to_string())
+	crate::local_time::discord_timestamp(seconds, b'D')
 }
 
 fn role_chips(
@@ -4459,10 +4456,27 @@ pub fn show_with_session(
 														.size(body)
 														.color(theme.muted),
 												);
+												let joined_display = time::OffsetDateTime::parse(
+													joined,
+													&time::format_description::well_known::Rfc3339,
+												)
+												.ok()
+												.and_then(|dt| {
+													crate::local_time::discord_timestamp(
+														dt.unix_timestamp(),
+														b'D',
+													)
+												})
+												.unwrap_or_else(|| {
+													joined
+														.split('T')
+														.next()
+														.unwrap_or(joined)
+														.to_owned()
+												});
 												ui.label(
 													RichText::new(format!(
-														"{server} {}",
-														joined.split('T').next().unwrap_or(joined)
+														"{server} {joined_display}"
 													))
 													.size(body),
 												);
@@ -5533,7 +5547,7 @@ mod tests {
 				.shapes
 				.iter()
 				.find_map(|s| match &s.shape {
-					egui::Shape::Text(t) if t.galley.job.text == "Remove Friend" => {
+					egui::Shape::Text(t) if t.galley.job.text == "Remove friend" => {
 						Some(t.pos + t.galley.size() * 0.5)
 					}
 					_ => None,

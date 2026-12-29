@@ -475,10 +475,10 @@ pub(super) fn show(
 			d.footer(|ui| {
 				close =
 					dialog::action(ui, "onboarding-show-close", dialog::Action::Neutral).clicked();
-				reload = design::compact_button_enabled(
+				reload = design::button_enabled(
 					ui,
 					!state.member_guide.pending,
-					&i18n::translate("community-reload"),
+					"community-reload",
 					design::ButtonKind::Outline,
 				)
 				.clicked();

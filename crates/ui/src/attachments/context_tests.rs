@@ -154,7 +154,7 @@ fn select_media_menu(
 			);
 		output.drop_without_applying_deltas();
 	}
-	if label == "Copy Message ID" {
+	if label == "Copy message ID" {
 		assert!(
 			copied_owner,
 			"media must copy its message ID, not attachment 42"
@@ -188,7 +188,7 @@ fn image_menus_copy_the_owning_message_id_in_the_card_and_viewer() {
 			viewer,
 			false,
 			DownloadUi::default(),
-			"Copy Message ID",
+			"Copy message ID",
 			None,
 			false,
 		);
@@ -204,13 +204,13 @@ fn image_video_and_viewer_context_menus_copy_or_save_the_attachment() {
 				if video {
 					"Copy video".to_owned()
 				} else {
-					"Copy Image".to_owned()
+					"Copy image".to_owned()
 				}
 			} else {
 				if video {
 					"Save video as…".to_owned()
 				} else {
-					"Save Image".to_owned()
+					"Save image".to_owned()
 				}
 			};
 			let download = select_media_menu(
@@ -239,12 +239,12 @@ fn media_context_menus_disable_transfers_in_demo_and_while_busy() {
 				if video {
 					"Copy video".to_owned()
 				} else {
-					"Copy Image".to_owned()
+					"Copy image".to_owned()
 				},
 				if video {
 					"Save video as…".to_owned()
 				} else {
-					"Save Image".to_owned()
+					"Save image".to_owned()
 				},
 			] {
 				let request = (mode == 2).then(|| previous.clone());
@@ -277,7 +277,7 @@ fn media_context_menus_disable_transfers_in_demo_and_while_busy() {
 fn media_menus_open_from_keyboard() {
 	for video in [false, true] {
 		let attachment = attachment(video);
-		let label = if video { "Copy video" } else { "Copy Image" };
+		let label = if video { "Copy video" } else { "Copy image" };
 		let download = select_media_menu(
 			&attachment,
 			false,

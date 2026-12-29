@@ -1430,7 +1430,7 @@ guild-folders-server-folders-move-up = Posuňte se nahoru
 # Context: server_folders
 guild-folders-server-folders-name-this-folder-and-pick-the-colour-shown-on-the = Pojmenujte tuto složku a vyberte barvu zobrazenou na liště serveru.
 # Context: server_folders
-guild-folders-server-folders-refresh-folders-from-discord = Obnovte složky z Discordu
+guild-folders-server-folders-refresh-folders-from-discord = Obnovit složky
 # Context: server_folders
 guild-folders-server-folders-retry = Zkuste to znovu
 # Context: server_folders
@@ -4676,7 +4676,7 @@ server-settings-page-safety = Bezpečnost
 
 server-settings-nav-title = Nastavení serveru
 
-server-settings-safety-subtitle = Určete, kdo může na tomto serveru psát a která média Discord kontroluje kvůli explicitnímu obsahu.
+server-settings-safety-subtitle = Chraňte svůj server pomocí bezpečnostních akcí, pravidel ověřování a filtrů obsahu.
 
 server-settings-safety-community-note = Komunitní servery vyžadují alespoň nízkou úroveň ověření a kontrolu médií od všech členů.
 
@@ -5297,7 +5297,7 @@ attachments-viewer-previous = Předchozí
 attachments-viewer-next = Další
 video-provider-fullscreen = Celá obrazovka
 video-provider-exit-fullscreen = Ukončete celou obrazovku
-conversation-unsupported-type = Nepodporovaný typ zprávy { $kind } · Náhled není k dispozici
+conversation-unsupported-type = Nepodporovaná zpráva · Náhled není k dispozici
 conversation-poll-unavailable = Anketa · Náhled není k dispozici
 conversation-sticker-unavailable = Nálepka · Náhled není k dispozici
 conversation-components-unavailable = Komponenty · Náhled není k dispozici
@@ -5653,9 +5653,9 @@ voice-fullscreen-exit-hint = Ukončit celou obrazovku (Esc)
 
 # Explicit background refresh.
 force-sync-settings-title = Synchronizovat data Discordu
-force-sync-title = Vynutit synchronizaci
+force-sync-title = Synchronizovat data Discordu
 force-sync-account = Synchronizovat celý účet
-force-sync-server = Synchronizovat tento server
+force-sync-server = Synchronizovat data serveru
 force-sync-view-progress = Zobrazit průběh
 force-sync-scope-account = Celý účet
 force-sync-scope-server = Vybraný server

@@ -386,41 +386,19 @@ impl Browser {
 			}
 			if self.import {
 				ui.add_space(8.0);
-				egui::Frame::new()
-					.fill(colors.raised)
-					.stroke(egui::Stroke::new(1.0, colors.border))
-					.corner_radius(design::RADIUS_CONTROL)
-					.inner_margin(egui::Margin::same(12))
-					.show(ui, |ui| {
-						ui.set_width(ui.available_width());
-						ui.label(i18n::translate("browse-channels-import-confirm"));
-						ui.add_space(6.0);
-						ui.horizontal(|ui| {
-							if design::compact_button_enabled(
-								ui,
-								state.personal_channel_controls_available(guild),
-								"browse-channels-import-favorites",
-								design::ButtonKind::Primary,
-							)
-							.clicked()
-							{
-								action = state.personal_import_favorites(
-									guild,
-									view.ids(model::Shortcut::Favorite),
-								);
-								self.import = false;
-							}
-							if design::compact_button(
-								ui,
-								"channel-menu-show-cancel",
-								design::ButtonKind::Neutral,
-							)
-							.clicked()
-							{
-								self.import = false;
-							}
-						});
-					});
+				if let Some(confirmed) = design::inline_confirm(
+					ui,
+					"browse-channels-import-confirm",
+					"browse-channels-import-favorites",
+					"channel-menu-show-cancel",
+					false,
+				) {
+					if confirmed && state.personal_channel_controls_available(guild) {
+						action = state
+							.personal_import_favorites(guild, view.ids(model::Shortcut::Favorite));
+					}
+					self.import = false;
+				}
 			}
 			ui.add_space(12.0);
 			self.prepare_rows(state, guild, show_locked);
@@ -1402,7 +1380,7 @@ mod tests {
 		let labels = h.open_menu(&ctx);
 		let position = labels
 			.iter()
-			.find(|(label, _)| label == "Hide Channel")
+			.find(|(label, _)| label == "Hide channel")
 			.unwrap()
 			.1
 			.center();
@@ -1428,7 +1406,7 @@ mod tests {
 		let labels = h.open_menu(&ctx);
 		let position = labels
 			.iter()
-			.find(|(label, _)| label == "Hide Channel")
+			.find(|(label, _)| label == "Hide channel")
 			.unwrap()
 			.1
 			.center();
@@ -1712,7 +1690,7 @@ mod tests {
 				};
 				let muted = find("Muted");
 				let visible = find("Visible while open");
-				let hidden = find("Hide Muted Channels is on");
+				let hidden = find("Hide muted channels is on");
 				let next = find(&h.state.channel(Id(21)).unwrap().name);
 				assert!(
 					muted.bottom() <= visible.top()
@@ -2134,10 +2112,10 @@ mod tests {
 				h.frame_size(&ctx, vec![], size);
 				let labels = h.frame_size(&ctx, vec![], size);
 				for text in [
-					"Browse Channels",
-					"Show All Channels",
-					"Hide Muted Channels",
-					"Not In My Channel List",
+					"Browse channels",
+					"Show all channels",
+					"Hide muted channels",
+					"Not in my channel list",
 				] {
 					let rect = labels
 						.iter()
